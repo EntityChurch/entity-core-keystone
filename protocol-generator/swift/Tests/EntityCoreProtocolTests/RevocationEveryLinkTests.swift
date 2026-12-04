@@ -139,6 +139,26 @@ final class RevocationEveryLinkTests: XCTestCase {
                        "a sibling path that merely shares the prefix is not in the subtree")
     }
 
+    // S-7 grow-only under concurrency (2026-10-06, ported from go b0554cae): `revoke` writes
+    // its marker through `Store.bindIfAbsent`, the check and the write in ONE actor step.
+    // PLANT (run 2026-10-06): bindIfAbsent as an unconditional `bind` + `return true` → this
+    // test's two last asserts fail, and testS7MarkerSubtreeGrowOnly's no-overwrite assert too.
+    func testS7BindIfAbsentKeepsTheFirstBinding() async throws {
+        let store = Store()
+        let path = "/" + local.peerID + "/system/capability/revocations/aa"
+        let first = try Model.make(type: "system/capability/revocation",
+                                   data: .textMap([("token", .bytes([0x01])), ("revoked_at", .uint(1))]))
+        let second = try Model.make(type: "system/capability/revocation",
+                                    data: .textMap([("token", .bytes([0x01])), ("revoked_at", .uint(2))]))
+        XCTAssertNotEqual(first.hash, second.hash, "ANTECEDENT: the two markers must differ")
+        let boundFirst = await store.bindIfAbsent(path: path, first.entity)
+        XCTAssertTrue(boundFirst, "bindIfAbsent on an empty path must bind")
+        let boundSecond = await store.bindIfAbsent(path: path, second.entity)
+        XCTAssertFalse(boundSecond, "bindIfAbsent on a bound path must report false")
+        let now = await store.hashAt(path: path)
+        XCTAssertEqual(now, first.hash, "the first binding must survive the second call")
+    }
+
     // PLANTS R3, R4.
     func testS7GranterRevokesOwnLink() async throws {
         let c = try await chain()

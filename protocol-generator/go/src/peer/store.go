@@ -124,10 +124,26 @@ func (s *Store) GetByHash(h []byte) (Entity, bool) {
 // Bind binds path to entity e (putting e in the content store first). Fires
 // tree consumers outside the lock when the binding changes.
 func (s *Store) Bind(path string, e Entity) {
+	s.bindWhen(path, e, false)
+}
+
+// BindIfAbsent binds path to e only if nothing is bound there, as one step under
+// the store lock, and reports whether it bound. The grow-only revocation set (S-7)
+// needs the check and the write together: two revokes racing through a separate
+// check-then-Bind could each overwrite the other's marker.
+func (s *Store) BindIfAbsent(path string, e Entity) bool {
+	return s.bindWhen(path, e, true)
+}
+
+func (s *Store) bindWhen(path string, e Entity, onlyIfAbsent bool) bool {
 	s.PutEntity(e)
 	next := hexOf(e.Hash)
 	s.mu.Lock()
-	prev := s.tree[path]
+	prev, had := s.tree[path]
+	if onlyIfAbsent && had {
+		s.mu.Unlock()
+		return false
+	}
 	s.tree[path] = next
 	changed := prev != next
 	consumers := append([](func(TreeEvent)){}, s.treeConsumers...)
@@ -138,6 +154,7 @@ func (s *Store) Bind(path string, e Entity) {
 			fn(ev)
 		}
 	}
+	return true
 }
 
 // Unbind removes the binding at path. Fires a delete event when one was present.

@@ -67,7 +67,34 @@ public enum Capability {
         return true
     }
 
-
+    /// Post-0.8.3.25 rev 3 S-13, the `delegation_caveats` half of "a restriction a
+    /// verifier does not understand denies" (K-29): the block, when present and not
+    /// null, is a map whose every key is one this peer implements, each of its type —
+    /// `no_delegation` a bool, `max_delegation_depth` / `max_delegation_ttl` a uint; a
+    /// known caveat that is null reads as absent (§5.7's pseudocode). Any other key, an
+    /// ill-typed value, or a non-map block is unreadable and the link denies. Landed §5.7
+    /// let an unknown field go unenforced and `checkDelegationCaveats` reads a malformed
+    /// one as "no caveat": both widened a link past what its delegator wrote. Checked per
+    /// LINK by `verifyChain`, so the presented token — which has no child — is covered.
+    public static func delegationCaveatsReadable(_ link: Entity) -> Bool {
+        guard let caveats = link.data.mapValue("delegation_caveats") else { return true }
+        if case .null = caveats { return true }
+        guard case .map(let pairs) = caveats else { return false }
+        for (k, v) in pairs {
+            guard case .text(let key) = k else { return false }
+            switch (key, v) {
+            case ("no_delegation", .null), ("max_delegation_depth", .null), ("max_delegation_ttl", .null):
+                continue
+            case ("no_delegation", .bool):
+                continue
+            case ("max_delegation_depth", .uint), ("max_delegation_ttl", .uint):
+                continue
+            default:
+                return false
+            }
+        }
+        return true
+    }
 
     // MARK: §1.4 / §5.4 pattern matching
 
@@ -870,7 +897,11 @@ public enum Capability {
             // quorum signatures, temporal, grantee). A multi-sig token at the root is
             // skipped here; one anywhere but the chain root is rejected.
             if isMultiSig(current) {
-                if i == chain.count - 1 { continue }
+                // S-13 is per LINK, so the multi-sig root is not exempt from it.
+                if i == chain.count - 1 {
+                    if !delegationCaveatsReadable(current) { return .authzDeny(code: "capability_denied") }
+                    continue
+                }
                 return .authzDeny(code: "capability_denied")
             }
             // Signature (single-sig): find by target, verify signer == granter.
@@ -891,6 +922,9 @@ public enum Capability {
             // which cannot tell "absent" from "present but not a uint"; that
             // ambiguity is exactly the fail-open.
             if !temporalFieldsRepresentable(current) { return .authzDeny(code: "capability_denied") }
+            // S-13 (post-0.8.3.25 rev 3): a restriction this peer cannot read denies —
+            // checked on every link, including the presented one, which has no child.
+            if !delegationCaveatsReadable(current) { return .authzDeny(code: "capability_denied") }
             if let nb = current.data.uintAt("not_before"), now < nb { return .authzDeny(code: "capability_denied") }
             if let ea = current.data.uintAt("expires_at"), ea < now { return .authzDeny(code: "capability_denied") }
 

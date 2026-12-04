@@ -93,7 +93,17 @@
 #         (every-link isRevoked: 2 antecedents + intermediate revoked + parent not) · S7b 1
 #         (unresolvable link = revoked) · S7c 6 (grow-only marker, revoked_by, subtree
 #         predicate incl. the sibling-prefix negative) · S7d 6 (granterMayRevoke table).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1043}"
+#   1053 = + 10, post-0.8.3.25 rev 3 S-13 delegation_caveats half (2026-10-06, `s13Cases`,
+#         ported from go b2321ec3): 5 antecedents allow (none · known · no_delegation
+#         false · known on the presented token · null known) + 5 deny (unknown on parent ·
+#         unknown on the presented token · ill-typed depth · ill-typed no_delegation ·
+#         non-map). Red first: 1048 · 5 fail before the fix. PROOF_FLOOR 44 unchanged
+#         (`walk_allow_cons` + `walk_allow_head` destructure the new conjunct; none added).
+#   1056 = + 3, S-7 grow-only under concurrency (2026-10-06, `s7Cases` S7e, ported from go
+#         b0554cae): Store.bindIfAbsent binds an empty path, reports false on a bound one, and
+#         the first binding survives; revoke writes its marker through it (one modifyGet).
+#         PROOF_FLOOR 44 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1056}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

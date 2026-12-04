@@ -1004,9 +1004,9 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity) ~(caller_c
       | None -> err 400 "unexpected_params" ~message:"revoke: missing token"
       | Some token_h when is_zero_hash token_h -> err 400 "unexpected_params" ~message:"revoke: zero token"
       (* S-7 (post-0.8.3.25 rev 3): grow-only -- a marker already bound is never
-         overwritten (a second revoke answers 200 and changes nothing). *)
-      | Some token_h when Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store token_h ->
-          ok Wire.empty_params
+         overwritten (a second revoke answers 200 and changes nothing). The check and
+         the write are ONE store step ([Store.bind_if_absent]): a separate
+         exists-then-bind lets two racing revokes both pass the check. *)
       | Some token_h ->
           (* The marker records who revoked ([revoked_by], the EXECUTE's author) and
              the revoked capability's [expires_at] when it resolves -- the bound past
@@ -1021,7 +1021,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity) ~(caller_c
                   @ (match author with Some a -> [ (Cbor.Text "revoked_by", Cbor.Bytes a) ] | None -> [])
                   @ match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> []))
           in
-          Store.bind t.store ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer token_h) marker;
+          ignore (Store.bind_if_absent t.store ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer token_h) marker);
           ok Wire.empty_params)
   | "configure" -> (
       let configure_entry pp =

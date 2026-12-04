@@ -107,7 +107,10 @@ run() {
 #   547 = 2026-10-06, post-0.8.3.25 rev 3 S-7 (revocation at every link, grow-only
 #         markers, a granter revokes its own link), +12 RevocationEveryLinkSpec
 #         examples (5 rows, the 6-row granterMayRevoke table, 1 dispatch row).
-FLOOR="${HS_TEST_FLOOR:-547}"
+#   557 = 2026-10-06, post-0.8.3.25 rev 3 S-13 (delegation_caveats fail closed: an
+#         unknown, ill-typed or non-map caveat denies, on every link), +10
+#         RestrictionFailClosedSpec examples (5 antecedents, 5 deny rows).
+FLOOR="${HS_TEST_FLOOR:-557}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

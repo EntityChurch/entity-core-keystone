@@ -105,6 +105,18 @@ public actor Store {
         }
     }
 
+    /// Bind `path → entity` only if nothing is bound at `path`, and report whether it
+    /// bound. One actor-isolated step with no suspension point between the check and
+    /// the write, so two concurrent callers cannot both pass the check — the grow-only
+    /// revocation set (S-7) needs exactly that. When it binds, it is `bind` (same
+    /// Store step, same tree-change event).
+    @discardableResult
+    public func bindIfAbsent(path: String, _ e: Entity) -> Bool {
+        if tree[path] != nil { return false }
+        bind(path: path, e)
+        return true
+    }
+
     /// Operational unbind (§6.10 deleted). Fires a "deleted" tree-change event.
     public func unbind(path: String) {
         let previous = tree[path]

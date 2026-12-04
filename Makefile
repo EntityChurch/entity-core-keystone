@@ -298,14 +298,16 @@ lint:
 	@# plant worked. Left visible, `make lint` reads as broken while passing. The exit code
 	@# is the verdict; on a failure re-run the one that failed without the redirection:
 	@#   python3 tools/<name>-gate.py --self-test
-	@python3 tools/harness-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/coherence-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/kind-c-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/skip-provenance-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/keystone-spec-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/ascii-wire-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/spec-pin-gate.py --self-test >/dev/null 2>&1
-	@python3 tools/doc-standard-gate.py --self-test >/dev/null 2>&1
+	@# Each failure NAMES its gate (2026-10-06): until then a failing self-test ended `make lint`
+	@# with a bare `Error 1` and nothing said which of the eight it was.
+	@python3 tools/harness-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: harness-gate — re-run: python3 tools/harness-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/coherence-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: coherence-gate — re-run: python3 tools/coherence-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/kind-c-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kind-c-gate — re-run: python3 tools/kind-c-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/skip-provenance-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: skip-provenance-gate — re-run: python3 tools/skip-provenance-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/keystone-spec-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: keystone-spec-gate — re-run: python3 tools/keystone-spec-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/ascii-wire-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: ascii-wire-gate — re-run: python3 tools/ascii-wire-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/spec-pin-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: spec-pin-gate — re-run: python3 tools/spec-pin-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/doc-standard-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: doc-standard-gate — re-run: python3 tools/doc-standard-gate.py --self-test" >&2; exit 1; }
 	@echo "lint: 8 gate self-tests OK (harness, coherence, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard)"
 	@echo "lint: gating the Kind C publication boundary (read-only)…"
 	@# The tenth gate, and the newest kind of thing in the tree. Kind C is a check

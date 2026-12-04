@@ -162,8 +162,24 @@ let s7d ~check =
       (c.z, "Z", c.l2, "l2", false, "Z is l2's grantee and granted nothing");
       (c.z, "Z", c.root, "root", false, "Z granted nothing on root's chain") ]
 
+(* ── S7e -- Store.bind_if_absent: check and write in one critical section ───────
+   (2026-10-06, ported from go b0554cae). revoke writes its marker through it, so two
+   racing revokes cannot both pass an exists-check and overwrite each other. PLANT (run
+   2026-10-06): bind_if_absent as [bind] + [true] -> 4 of 1026 FAILED (S7e's second and
+   third rows, plus S7c's two no-overwrite rows). *)
+let s7e ~check =
+  let st = Store.create () in
+  let path = "/p/system/capability/revocations/aa" in
+  let mk n = Model.make ~typ:"system/capability/revocation"
+      (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes "\x01"); (Cbor.Text "revoked_at", Cbor.Uint n) ]) in
+  let first = mk 1L and second = mk 2L in
+  rowb ~check "S7e bind_if_absent on an empty path binds" (Store.bind_if_absent st ~path first) true;
+  rowb ~check "S7e bind_if_absent on a bound path reports false" (Store.bind_if_absent st ~path second) false;
+  check "S7e the first binding survives the second call" (Store.hash_at st ~path = Some first.Model.hash)
+
 let s7 ~check =
   s7a ~check;
   s7b ~check;
   s7c ~check;
-  s7d ~check
+  s7d ~check;
+  s7e ~check

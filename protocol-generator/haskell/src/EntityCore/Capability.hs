@@ -79,6 +79,8 @@ module EntityCore.Capability
   , addTtl
   , minDefined
   , temporalFieldsRepresentable
+    -- * post-0.8.3.25 rev 3 S-13: delegation_caveats fail closed
+  , delegationCaveatsReadable
   ) where
 
 import Data.ByteString (ByteString)
@@ -1005,6 +1007,25 @@ isAttenuated localPeer childPeer parentPeer child parent =
         (Nothing, _) -> True
    in scopeOk && ttlOk
 
+-- | Post-0.8.3.25 rev 3 S-13's fail-closed rule for @delegation_caveats@: the
+-- block, when present (and not null), is a map whose every key is one this peer
+-- implements, each of its type. Landed §5.7 let an unknown field go unenforced, and
+-- a non-map or ill-typed value read as "no caveat"; both widened a link past what
+-- its delegator wrote. A null value for a known key reads as absent (§5.7).
+delegationCaveatsReadable :: Entity -> Bool
+delegationCaveatsReadable link = case field link "delegation_caveats" of
+  Nothing -> True
+  Just VNull -> True
+  Just (VMap kvs) -> all ok kvs
+  Just _ -> False
+  where
+    ok (VText k, v)
+      | k `elem` ["no_delegation", "max_delegation_depth", "max_delegation_ttl"], VNull <- v = True
+    ok (VText "no_delegation", VBool _) = True
+    ok (VText "max_delegation_depth", VUInt _) = True
+    ok (VText "max_delegation_ttl", VUInt _) = True
+    ok _ = False
+
 -- | §5.7 delegation caveats — parent's caveats constrain its direct child.
 checkDelegationCaveats :: Entity -> Entity -> Int -> Bool
 checkDelegationCaveats parent child depth =
@@ -1148,7 +1169,11 @@ verifyCapabilityChainRootedAt localPeer rootPeer nowMs resolve included capabili
                                         && checkDelegationCaveats parent current i
                                     _ -> False
                           | otherwise = True
-                     in (granteeUnres, sigOk && temporalOk && linkOk)
+                        -- S-13 (post-0.8.3.25 rev 3): a restriction this peer
+                        -- cannot read denies — checked on every link, including the
+                        -- presented one, which has no child.
+                        caveatsOk = delegationCaveatsReadable current
+                     in (granteeUnres, sigOk && temporalOk && caveatsOk && linkOk)
                   results = zipWith step [0 ..] chain
                   -- §5.5: an unresolvable grantee anywhere raises the 401 carve-out,
                   -- which takes precedence over a plain Deny.

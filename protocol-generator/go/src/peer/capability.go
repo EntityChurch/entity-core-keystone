@@ -892,6 +892,43 @@ func temporalFieldsRepresentable(tok Entity) bool {
 
 // checkDelegationCaveats (§5.7): parent's delegation_caveats constrain its direct
 // child. Returns true if the child is admissible.
+// delegationCaveatsReadable is S-13's fail-closed rule for delegation_caveats: the
+// block, when present, is a map whose every key is one this peer implements, each of
+// its type. Landed §5.7 let an unknown field go unenforced, and a non-map or ill-typed
+// value read as "no caveat"; both widened a link past what its delegator wrote.
+func delegationCaveatsReadable(link Entity) bool {
+	caveats, ok := link.Field("delegation_caveats")
+	if !ok || caveats.Kind == cbor.KindNull {
+		return true
+	}
+	if caveats.Kind != cbor.KindMap {
+		return false
+	}
+	for _, pair := range caveats.Map {
+		if pair.Key.Kind != cbor.KindText {
+			return false
+		}
+		known := pair.Key.Text == "no_delegation" || pair.Key.Text == "max_delegation_depth" ||
+			pair.Key.Text == "max_delegation_ttl"
+		if known && pair.Val.Kind == cbor.KindNull {
+			continue // §5.7's pseudocode reads a null caveat as absent
+		}
+		switch pair.Key.Text {
+		case "no_delegation":
+			if pair.Val.Kind != cbor.KindBool {
+				return false
+			}
+		case "max_delegation_depth", "max_delegation_ttl":
+			if pair.Val.Kind != cbor.KindUint {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func checkDelegationCaveats(parent, child Entity, depth uint64) bool {
 	caveats, ok := parent.Field("delegation_caveats")
 	if !ok || caveats.Kind != cbor.KindMap {
@@ -1176,6 +1213,11 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 		// cannot tell "absent" from "present but not a uint" — so on its own it
 		// would skip the check and honor the token (fail-open).
 		if !temporalFieldsRepresentable(current) {
+			return VerdictAuthzDeny
+		}
+		// S-13 (post-0.8.3.25 rev 3): a restriction this peer cannot read denies —
+		// checked on every link, including the presented one, which has no child.
+		if !delegationCaveatsReadable(current) {
 			return VerdictAuthzDeny
 		}
 		if nb, ok := current.Uint("not_before"); ok && now < nb {

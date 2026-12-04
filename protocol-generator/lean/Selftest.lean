@@ -4076,6 +4076,24 @@ def s7Cases : IO (List (String × Bool × Bool)) := do
     ("S7c the subtree itself is inside it", EntityCore.Peer.inRevocationSubtree p.localPeer dir, true),
     ("S7c a sibling that merely shares the prefix (…/revocationsX) is not",
       EntityCore.Peer.inRevocationSubtree p.localPeer (dir ++ "X"), false) ]
+  -- S7e: Store.bindIfAbsent — check and write in one critical section (2026-10-06, ported
+  -- from go b0554cae); revoke writes its marker through it, so two racing revokes cannot
+  -- both pass an exists-check and overwrite each other. PLANT (run 2026-10-06): the absence
+  -- check replaced by `false` → 1053 · 3 fail (both S7e rows below + S7c's second-revoke row).
+  let st ← EntityCore.Store.create
+  let ePath := "/p/system/capability/revocations/aa"
+  let mkM (n : UInt64) := make "system/capability/revocation"
+    (Value.map [(.text "token", .bytes (ByteArray.mk #[1])), (.text "revoked_at", .uint n)])
+  let m1 := mkM 1
+  let m2 := mkM 2
+  let b1 ← EntityCore.Store.bindIfAbsent st ePath m1
+  let b2 ← EntityCore.Store.bindIfAbsent st ePath m2
+  let now ← EntityCore.Store.hashAt st ePath
+  rows := rows ++ [
+    ("S7e bindIfAbsent on an empty path binds", b1, true),
+    ("S7e bindIfAbsent on a bound path reports false", b2, false),
+    ("S7e the first binding survives the second call",
+      (match now with | some h => baEq h m1.hash | none => false), true) ]
   -- S7d: S-7 (b), a granter at or above the target may revoke with no capability.
   let c ← newS7
   let table : List (String × EntityCore.Identity.Self × Entity × Bool) :=
@@ -4089,6 +4107,72 @@ def s7Cases : IO (List (String × Bool × Bool)) := do
     let exec := s7RevokeExec by_ tok
     let got ← EntityCore.Peer.granterMayRevoke c.peer (c.env exec) exec
     rows := rows ++ [(s!"S7d granterMayRevoke -> {want}: {why}", got, want)]
+  pure rows
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Post-0.8.3.25 rev 3 S-13 — a restriction a verifier does not understand denies (K-29),
+-- the delegation_caveats half. Ported from the go peer (keystone b2321ec3,
+-- restriction_fail_closed_test.go; same 10 rows). Landed §5.7 let an unknown caveat
+-- field go unenforced, and a non-map or ill-typed block read as "no caveat"; S-13 makes
+-- every such link deny. The rule is read per LINK — including the presented token, which
+-- has no child, so the landed parent→child check never looked at its caveats. A known
+-- caveat that is null reads as absent (§5.7's pseudocode). The constraints half is held
+-- (L-17), as in go.
+--
+-- BEFORE (these rows against the pre-fix tree, run 2026-10-06): the five antecedents
+-- passed and all five deny rows FAILED (got allow, expected deny):
+--   FAIL: S13 -> deny: an unknown caveat on a parent  (got false, expected true)
+--   FAIL: S13 -> deny: an unknown caveat on the presented token (no child to check it against)  (got false, expected true)
+--   FAIL: S13 -> deny: a known caveat of the wrong type  (got false, expected true)
+--   FAIL: S13 -> deny: no_delegation that is not a bool  (got false, expected true)
+--   FAIL: S13 -> deny: delegation_caveats that is not a map  (got false, expected true)
+--   verdict-core selftest: 1048 pass · 5 fail (of 1053)
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def s13Token (rootPeer : String) (granter grantee : ByteArray) (parent : Option ByteArray)
+    (caveats : Option Value) : Entity :=
+  make "system/capability/token" (.map
+    ([ (.text "granter", .bytes granter), (.text "grantee", .bytes grantee),
+       (.text "grants", .array [EntityCore.Peer.grantV ["*"] ["/" ++ rootPeer ++ "/*"] ["*"] (some ["*"])]),
+       (.text "created_at", .uint 1) ]
+     ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])
+     ++ (match caveats with | some c => [(.text "delegation_caveats", c)] | none => [])))
+
+/-- local → X (root) → Y (leaf, presented), each link signed by its granter; the
+verdict on the leaf through the same resolve layer `verifyRequest` uses. -/
+def s13Verdict (rootCav leafCav : Option Value) : IO String := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let root := s13Token peer.localPeer me.identityHash xSelf.identityHash none rootCav
+  let leaf := s13Token peer.localPeer xSelf.identityHash ySelf.identityHash (some root.hash) leafCav
+  let sign := EntityCore.Identity.signEntity
+  let es := [me.peerEntity, xSelf.peerEntity, ySelf.peerEntity, root, leaf, sign me root, sign xSelf leaf]
+  chainVerdict peer { root := leaf, included := es.map (fun e => (e.hash, e)) } leaf
+
+def s13Cases : IO (List (String × Bool × Bool)) := do
+  let kv1 (k : String) (v : Value) : Option Value := some (.map [(.text k, v)])
+  let unknown := kv1 "max_hops_by_region" (.uint 1)
+  let known := kv1 "max_delegation_depth" (.uint 5)
+  let illTyped := kv1 "max_delegation_depth" (.text "5")
+  let notMap : Option Value := some (.text "no_delegation")
+  let ndFalse := kv1 "no_delegation" (.bool false)
+  let ndIllTyped := kv1 "no_delegation" (.uint 0)
+  let nullKnown := kv1 "max_delegation_depth" .null
+  let table : List (Option Value × Option Value × String × String) :=
+    [ (none, none, "allow", "antecedent: no caveats anywhere"),
+      (known, none, "allow", "antecedent: a known, well-typed caveat the child satisfies"),
+      (ndFalse, none, "allow", "antecedent: no_delegation false"),
+      (none, known, "allow", "antecedent: a known caveat on the presented token"),
+      (nullKnown, none, "allow", "antecedent: a known caveat that is null reads as absent (§5.7)"),
+      (unknown, none, "deny", "an unknown caveat on a parent"),
+      (none, unknown, "deny", "an unknown caveat on the presented token (no child to check it against)"),
+      (illTyped, none, "deny", "a known caveat of the wrong type"),
+      (ndIllTyped, none, "deny", "no_delegation that is not a bool"),
+      (notMap, none, "deny", "delegation_caveats that is not a map") ]
+  let mut rows : List (String × Bool × Bool) := []
+  for (rc, lc, want, why) in table do
+    let got ← s13Verdict rc lc
+    rows := rows ++ [(s!"S13 -> {want}: {why}", got == want, true)]
   pure rows
 
 def main : IO Unit := do
@@ -4111,7 +4195,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

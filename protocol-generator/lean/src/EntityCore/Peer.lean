@@ -1152,8 +1152,9 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
      | some tokenH =>
        if isZeroHash tokenH then pure (err 400 "unexpected_params" (some "revoke: zero token"))
        else do
-         -- S-7: grow-only — a marker already bound is never overwritten.
-         if ← revocationMarkerExists peer tokenH then return ok EntityCore.Wire.emptyParams
+         -- S-7: grow-only — a marker already bound is never overwritten. The check and
+         -- the write are ONE store step (`Store.bindIfAbsent`): a separate
+         -- exists-then-bind lets two racing revokes both pass the check.
          let now ← EntityCore.Net.nowMs ()
          -- The marker records who revoked (`revoked_by`, the EXECUTE's author) and, when
          -- the token resolves, its `expires_at` (§3.6's revocation type as S-7 amends it).
@@ -1163,7 +1164,7 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
            (Value.map ([(.text "token", .bytes tokenH), (.text "revoked_at", .uint now)]
                   ++ (match author with | some a => [(.text "revoked_by", .bytes a)] | none => [])
                   ++ (match expiresAt with | some e => [(.text "expires_at", .uint e)] | none => [])))
-         EntityCore.Store.bind peer.store (revocationMarkerPath peer.localPeer tokenH) marker
+         let _ ← EntityCore.Store.bindIfAbsent peer.store (revocationMarkerPath peer.localPeer tokenH) marker
          pure (ok EntityCore.Wire.emptyParams))
   | "configure" =>
     (match params.bind (fun p => textField p "peer_pattern") with

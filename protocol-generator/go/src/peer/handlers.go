@@ -793,10 +793,6 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	case isZeroHash(tokenH):
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
 	default:
-		// S-7: grow-only — a marker already bound is never overwritten.
-		if revocationMarkerExists(p.localPeer, p.store, tokenH) {
-			return okOutcome(EmptyParams())
-		}
 		entries := []cbor.Pair{
 			cbor.Entry("token", cbor.Bytes(tokenH)),
 			cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
@@ -810,7 +806,9 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 			}
 		}
 		marker := mustEntity("system/capability/revocation", cbor.NewMap(entries...))
-		p.store.Bind(revocationMarkerPath(p.localPeer, tokenH), marker)
+		// S-7: grow-only — a marker already bound is never overwritten, and the check
+		// and the write are one step (BindIfAbsent), so racing revokes cannot clobber.
+		p.store.BindIfAbsent(revocationMarkerPath(p.localPeer, tokenH), marker)
 		return okOutcome(EmptyParams())
 	}
 }

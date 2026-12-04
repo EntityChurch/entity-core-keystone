@@ -693,6 +693,8 @@ let () =
   (* post-0.8.3.25 rev 3 S-7 (2026-10-06): revocation at every link, grow-only markers,
      a granter revokes what it granted. *)
   M1_s7.s7 ~check;
+  (* post-0.8.3.25 rev 3 S-13 (2026-10-06): delegation_caveats fail closed, on every link. *)
+  M1_s13.s13 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -764,8 +766,14 @@ let () =
      link is revoked), S7c 10 (grow-only: no overwrite by revoke, tree put refused 403
      permission_denied, subtree predicate incl. a sibling-prefix negative), S7d 6
      (granter_may_revoke table).
+     1023 = 1013 + 10 (2026-10-06, post-0.8.3.25 rev 3 S-13, test/m1_s13.ml): 5 antecedents
+     Allow + 5 Deny -- a delegation_caveats block with an unknown key, an ill-typed known
+     value, or that is not a map denies, on every link including the presented token.
+     1026 = 1023 + 3 (2026-10-06, S-7 grow-only under concurrency, test/m1_s7.ml S7e):
+     Store.bind_if_absent binds an empty path, reports false on a bound one, and the
+     first binding survives -- revoke writes its marker through it (go b0554cae).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1013 in
+  let floor = 1026 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

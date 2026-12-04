@@ -110,25 +110,45 @@ let get_by_hash (t : t) (h : string) : Model.entity option =
 
 (* §6.10 Bind step: a tree-change event fires when the binding at the path changes
    (no event on a re-bind to the current hash). [bind] runs Store then Bind. *)
-let bind (t : t) ~(path : string) (e : Model.entity) : unit =
+(* [bind_when ~only_if_absent] is the one body of [bind] and [bind_if_absent]: the
+   absence check, the Store step and the Bind step are ONE critical section. Returns
+   whether it bound; events fire outside the lock exactly as [bind]'s do. *)
+let bind_when (t : t) ~(only_if_absent : bool) ~(path : string) (e : Model.entity) : bool =
   (* Store step and Bind step are ONE critical section: a concurrent reader must not be
      able to see the path bound to an entity the content store does not hold yet. *)
-  let cevs, tevs =
+  let r =
     with_lock t (fun () ->
-      let cevs = put_entity_locked t e in
       let previous = Hashtbl.find_opt t.tree path in
-      let changed =
-        match previous with None -> true | Some h -> not (String.equal h e.hash) in
-      Hashtbl.replace t.tree path e.hash;
-      let tevs =
-        if changed then
-          [ { event_type = derive_event_type previous (Some e.hash);
-              path; new_hash = Some e.hash; previous_hash = previous } ]
-        else [] in
-      (cevs, tevs))
+      if only_if_absent && previous <> None then None
+      else begin
+        let cevs = put_entity_locked t e in
+        let changed =
+          match previous with None -> true | Some h -> not (String.equal h e.hash) in
+        Hashtbl.replace t.tree path e.hash;
+        let tevs =
+          if changed then
+            [ { event_type = derive_event_type previous (Some e.hash);
+                path; new_hash = Some e.hash; previous_hash = previous } ]
+          else [] in
+        Some (cevs, tevs)
+      end)
   in
-  fire_content t cevs;
-  List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs
+  match r with
+  | None -> false
+  | Some (cevs, tevs) ->
+      fire_content t cevs;
+      List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs;
+      true
+
+let bind (t : t) ~(path : string) (e : Model.entity) : unit =
+  ignore (bind_when t ~only_if_absent:false ~path e)
+
+(* [bind_if_absent] binds [path] only when nothing is bound there, and reports whether
+   it bound -- check and write under ONE lock acquisition. The grow-only revocation set
+   (S-7) needs this: two revokes racing through a separate check-then-[bind] could each
+   pass the check and the second overwrite the first marker. *)
+let bind_if_absent (t : t) ~(path : string) (e : Model.entity) : bool =
+  bind_when t ~only_if_absent:true ~path e
 
 let unbind (t : t) ~(path : string) : unit =
   let tevs =

@@ -96,7 +96,13 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         R-m, R-u, Q-3, Q-5 (2), Q-8 (3), Q-R R5 (3), V1h -- each asserted superseded text.
 #  1013 = 989 + 24 (2026-10-06, post-0.8.3.25 rev 3 S-7; test/m1_s7.ml): S7a 7, S7b 1,
 #         S7c 10, S7d 6 -- every-link revocation, grow-only markers, granter may revoke.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1013}"
+#  1023 = 1013 + 10 (2026-10-06, post-0.8.3.25 rev 3 S-13; test/m1_s13.ml): 5 antecedents
+#         Allow + 5 Deny -- delegation_caveats fail closed (unknown key, ill-typed value,
+#         non-map block), checked on every link including the presented token.
+#  1026 = 1023 + 3 (2026-10-06, S-7 grow-only under concurrency; test/m1_s7.ml S7e):
+#         Store.bind_if_absent -- binds an empty path, false on a bound one, first binding
+#         survives. revoke writes its marker through it (one lock; go b0554cae).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1026}"
 
 core() {
   local out

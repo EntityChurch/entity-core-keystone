@@ -95,6 +95,33 @@ def bind (s : Store) (path : String) (e : Entity) : IO Unit := do
     else ([], d'))
   for act in toFire do act
 
+/-- Bind `path → e` only if nothing is bound at `path`, and report whether it bound.
+The absence check, the Store step and the Bind step are ONE `modifyGet` under the store
+mutex, so two concurrent callers cannot both pass the check — the grow-only revocation
+set (S-7) needs exactly that (a separate check-then-`bind` lets two racing revokes each
+overwrite the other's marker). When it binds, the events are `bind`'s: a content event
+when the entity is new, then a `created` tree event. -/
+def bindIfAbsent (s : Store) (path : String) (e : Entity) : IO Bool := do
+  let r : Option (List (IO Unit)) ← s.mutex.atomically (modifyGet fun d =>
+    if d.tree.contains path then (none, d)
+    else
+      let key := hex e.hash
+      let newContent := !d.content.contains key
+      let cActs : List (IO Unit) :=
+        if newContent then d.contentConsumers.map (fun f => f { hash := e.hash, entity := e }) else []
+      let ev : TreeChangeEvent :=
+        { eventType := deriveEventType none (some e.hash), path,
+          newHash := some e.hash, previousHash := none }
+      let tActs : List (IO Unit) := d.treeConsumers.map (fun f => f ev)
+      let d' := { d with content := if newContent then d.content.insert key e else d.content,
+                         tree := d.tree.insert path e.hash }
+      (some (cActs ++ tActs), d'))
+  match r with
+  | none => pure false
+  | some acts => do
+      for act in acts do act
+      pure true
+
 def unbind (s : Store) (path : String) : IO Unit := do
   let toFire ← s.mutex.atomically (modifyGet fun d =>
     let previous := d.tree.get? path

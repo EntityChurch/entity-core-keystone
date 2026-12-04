@@ -870,6 +870,25 @@ let is_attenuated ~local_peer ~child_peer ~parent_peer (child : Model.entity) (p
       | Some pe, Some ce -> Int64.unsigned_compare ce pe <= 0
       | None, _ -> true)
 
+(* [delegation_caveats_readable link] is post-0.8.3.25 rev 3 S-13's fail-closed rule
+   for delegation_caveats: the block, when present (and not null), is a map whose
+   every key is one this peer implements, each of its type. Landed §5.7 let an unknown
+   field go unenforced, and a non-map or ill-typed value read as "no caveat"; both
+   widened a link past what its delegator wrote. A null value for a known key reads as
+   absent (§5.7's pseudocode). *)
+let delegation_caveats_readable (link : Model.entity) : bool =
+  match Model.field link "delegation_caveats" with
+  | None | Some Cbor.Null -> true
+  | Some (Cbor.Map kvs) ->
+      List.for_all
+        (function
+          | Cbor.Text ("no_delegation" | "max_delegation_depth" | "max_delegation_ttl"), Cbor.Null -> true
+          | Cbor.Text "no_delegation", Cbor.Bool _ -> true
+          | Cbor.Text ("max_delegation_depth" | "max_delegation_ttl"), Cbor.Uint _ -> true
+          | _ -> false)
+        kvs
+  | Some _ -> false
+
 (* check_delegation_caveats (§5.7) — parent's caveats constrain its direct child. *)
 let check_delegation_caveats ~(parent : Model.entity) ~(child : Model.entity) ~(depth : int) : bool =
   match Model.field parent "delegation_caveats" with
@@ -1113,6 +1132,10 @@ let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.en
                  present non-uint one, so on its own it silently skips the check
                  and honours the token (fail-open). Absent stays legal. *)
               if not (temporal_fields_representable current) then ok := false;
+              (* S-13 (post-0.8.3.25 rev 3): a restriction this peer cannot read
+                 denies -- checked on every link, including the presented one,
+                 which has no child. *)
+              if not (delegation_caveats_readable current) then ok := false;
               let t = now_ms () in
               (match Model.uint_field current "not_before" with
                | Some nb when Int64.unsigned_compare t nb < 0 -> ok := false | _ -> ());

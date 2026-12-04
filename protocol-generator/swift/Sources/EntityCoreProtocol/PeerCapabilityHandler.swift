@@ -231,10 +231,9 @@ extension Peer {
         }
         // S-7: the revocation set is grow-only — a marker already bound is never
         // overwritten (a second revoke is a no-op success, and keeps the first record).
+        // The check and the write are ONE actor step (`bindIfAbsent`): a separate
+        // isBound-then-bind lets two racing revokes both pass the check.
         let markerPath = revocationMarkerPath(token)
-        if await store.isBound(path: markerPath) {
-            return try okResponse(requestID: requestID, result: try Model.emptyParams())
-        }
         var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
         // §3.6 (S-7): who revoked, and the revoked token's own `expires_at` (when it
         // resolves) — the latter is what bounds the marker's eventual removal.
@@ -243,7 +242,7 @@ extension Peer {
         if revokedToken == nil { revokedToken = await store.getByHash(token) }
         if let exp = revokedToken?.data.uintAt("expires_at") { fields.append(("expires_at", .uint(exp))) }
         let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
-        await store.bind(path: markerPath, marker.entity)
+        _ = await store.bindIfAbsent(path: markerPath, marker.entity)
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)
     }

@@ -604,6 +604,30 @@ def temporalFieldsRepresentable (e : Entity) : Bool :=
     | some (.uint _) => true  -- representable
     | some _ => false)        -- present but undecodable as uint64
 
+/-- Post-0.8.3.25 rev 3 S-13, the `delegation_caveats` half of "a restriction a verifier
+does not understand denies" (K-29): the block, when present and not null, is a map whose
+every key is one this peer implements, each of its type — `no_delegation` a bool,
+`max_delegation_depth` / `max_delegation_ttl` a uint; a known caveat that is null reads
+as absent (§5.7's pseudocode). Any other key, an ill-typed value, or a non-map block is
+unreadable, and a link carrying it denies. Landed §5.7 let an unknown field go
+unenforced and `checkDelegationCaveats` reads a malformed one as "no caveat": both
+widened a link past what its delegator wrote. Checked per LINK by `walk`, so the
+presented token — which has no child — is covered too. -/
+def delegationCaveatsReadable (e : Entity) : Bool :=
+  match field e "delegation_caveats" with
+  | none => true
+  | some .null => true
+  | some (.map kvs) => kvs.all (fun kv =>
+      match kv.1, kv.2 with
+      | .text "no_delegation", .null => true
+      | .text "max_delegation_depth", .null => true
+      | .text "max_delegation_ttl", .null => true
+      | .text "no_delegation", .bool _ => true
+      | .text "max_delegation_depth", .uint _ => true
+      | .text "max_delegation_ttl", .uint _ => true
+      | _, _ => false)
+  | some _ => false
+
 /-- §5.6 rule 3: convert a DURATION term to an absolute timestamp, or `none` when
 it contributes no ceiling. An overflowing conversion is treated as ABSENT exactly
 as a null term is -- never wrapped, never saturated (saturating manufactures
@@ -660,7 +684,9 @@ def walk (localPeer : String) (now : UInt64) : Nat → List ResolvedLink → Cha
   | depth, link :: rest =>
       if !link.granteeResolvable then .unresolvableGrantee
       else
-        let here := temporalOk link.entity now
+        -- S-13: an unreadable delegation_caveats denies, on every link (next to the
+        -- CAP-6a representability check `temporalOk` runs first).
+        let here := temporalOk link.entity now && delegationCaveatsReadable link.entity
           && (match rest with
               | []          => if link.isMultiSig then true else link.sigValid   -- root: quorum handled by rootAuthorityOk
               | parent :: _ => !link.isMultiSig && link.sigValid && edgeOk localPeer depth link parent)

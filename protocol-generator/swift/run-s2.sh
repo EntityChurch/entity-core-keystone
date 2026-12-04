@@ -28,6 +28,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 282 -> 283 (2026-10-06): RevocationEveryLinkTests +1, testS7BindIfAbsentKeepsTheFirstBinding —
+# S-7 grow-only under concurrency: revoke binds its marker via Store.bindIfAbsent (one actor step,
+# ported from go b0554cae); a second call on a bound path reports false and the first binding survives.
+# RAISED 280 -> 282 (2026-10-06): RestrictionFailClosedTests 2 — post-0.8.3.25 rev 3 S-13, the
+# delegation_caveats half (ported from go b2321ec3, same 10 rows): 5 antecedents allow, 5
+# unreadable-caveat rows deny (unknown key on parent / on the presented token, ill-typed
+# depth, ill-typed no_delegation, non-map). Red first: all five deny rows verified allow.
 # RAISED 276 -> 280 (2026-10-06): RevocationEveryLinkTests 4 — post-0.8.3.25 rev 3 S-7 (K-23):
 # revocation at every link (unresolvable = revoked), grow-only markers + the revocations/ subtree
 # predicate, and S-7 (b) granterMayRevoke's 6-row table. Plants R1 R3 R4 in its header.
@@ -97,7 +104,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-280}"
+FLOOR="${SWIFT_TEST_FLOOR:-283}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).
