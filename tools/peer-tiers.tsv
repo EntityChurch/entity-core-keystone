@@ -52,11 +52,11 @@
 #   the readers and says nothing about how they parse.
 #
 peer	tier	last_measured_pin	spec_pin	note
-go	M1	765b37a	0.8.3.20	clean-room; independence check on the generator
-haskell	M1	765b37a	0.8.3.20	STM substrate; cleanest conformance record
-lean	M1	765b37a	0.8.3.20	the proof vector — the only formal-methods discovery channel
-ocaml	M1	765b37a	0.8.3.20	the proven headline finder (A-OC-007)
-swift	M1	765b37a	0.8.3.20	sharpest string/grapheme instrument; adoption anchor
+go	M1	765b37a	0.8.3.23	clean-room; independence check on the generator
+haskell	M1	765b37a	0.8.3.23	STM substrate; cleanest conformance record
+lean	M1	765b37a	0.8.3.23	the proof vector — the only formal-methods discovery channel
+ocaml	M1	765b37a	0.8.3.23	the proven headline finder (A-OC-007)
+swift	M1	765b37a	0.8.3.23	sharpest string/grapheme instrument; adoption anchor
 common-lisp	M2	78db4a9	0.8.2.31	proven finder (A-CL-009); pure-language full crypto
 csharp	M2	78db4a9	0.8.2.31	major ecosystem
 elixir	M2	78db4a9	0.8.2.31	production BEAM; native agility

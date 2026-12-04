@@ -152,7 +152,7 @@ applied, so it generalises to every optional field and to nothing required.
 | R4 | one request with an unreadable dimension AND a non-canonical `peers` value | `400 invalid_request` (readability first, then the `peers` form test, then the subset bound) | lean/haskell/ocaml already; confirm go/swift |
 | R5 | a Base58 `peer_pattern` that decodes canonically but is shorter than 46 chars | `400 invalid_request` (it fails `is_peer_id`, so it is none of the three forms). The hex test runs FIRST, so a string that is a valid hex form is the hex form | swift `unsupported_key_type`; lean/ocaml `invalid_request` |
 | R6 | a grant with ANY unreadable dimension, at a dispatch that never consults that dimension (go's input: `{handlers:{include:["*"]}, operations:{include:["*"]}, resources: 7}`, EXECUTE with no `resource`) | **satisfies nothing** (the proposal's prose — *"a grant whose scope in any dimension is unreadable satisfies no dispatch"* — over its pseudocode, which only checks inside `matches_scope`). Readability is checked per grant up front | go refuses; others unmeasured |
-| R7 | a delegation chain whose child (or parent) link carries an unreadable grant | `scope_subset` **fails** (proposal: *"an unreadable scope on either side fails the subset test"*), so the chain does not verify. Do not drop the grant and continue | ocaml drops and verifies; others unmeasured |
+| R7 | a delegation chain where a link carries an unreadable grant | **per grant pair**, as §5.6's `grant_subset` is: an unreadable CHILD grant is covered by no parent grant, so the chain does not verify; an unreadable PARENT grant covers nothing, but another readable parent grant may still cover the child (parent `[good, {…operations: 7}]`, child `[good-narrower]` → verifies). Never drop an unreadable child grant and continue. ⚠ **Corrected 2026-10-03:** this row first said *"child (or parent) … the chain does not verify"*, which overstates the parent side; ocaml built the whole-link reading from it, swift the per-grant one | ocaml dropped and verified; swift verified `[good, 7]` children |
 | R8 | a **signed** non-connect EXECUTE on a connection that never completed the handshake | **`401 authentication_failed`** (§4.2's third pre-authorization rule; §4.7's 0.8.2.5 note; `.23` text, not the proposal). Q-5's invalid-path row and the foreign-namespace row still answer first. A pre-existing defect: go, haskell, ocaml serve it (200/404) | measure lean, swift |
 
 **Not reconciled here, reported as unsure:** the hex-form length (haskell now also accepts 98-char SHA-384 hex; the
@@ -285,6 +285,82 @@ _Porter, 2026-10-03. All seven items BUILT; no `amended-because`. Plants each in
   5. *Plant note — E2:* not plantable as a single defect here (see Q-6); arch's §P-6 point stands — admission of `f7`
      depends on the decoder's in-memory representation.
 
+#### Q-R
+
+_Porter, 2026-10-03. Every R-row answers as the table says; nothing `amended-because`. "Was" = `QReconciliationTests`
+run against the unchanged HEAD peer in a scratch copy (every row prints `QR-ROW`). Rows over the wire (real `Server` +
+handshaken `PeerClient`, or a raw dialed socket for R8) unless marked unit. Plants each in a fresh scratch COPY
+(`output/scratch/swift-qr-<plant>-<random>/`), all caught. **`run-s2.sh` OK — 251 XCTest cases, 0 failures (floor 243 →
+251)**; `run-s3.sh` smoke 11 pass / 0 fail._
+
+- **R1 was:** `peers: null` → mint **400 invalid_request** (configure + request), dispatch **403**; also `peers.exclude:
+  null` → mint **400** (`mintPeersRefusal` read a null exclude as a non-array). **Site:** `Capability.peersValue(of:)`
+  (`Capability.swift`; null → absent), read by `GrantEntry.from`, `mintReadabilityRefusal`, `mintPeersRefusal` (+ null
+  exclude skipped there). **Now:** 200 at both mints, dispatch 200 on the local target; unit: the default covers local,
+  not a foreign target.
+- **R2 was:** `null` already 400 / 403; **MISSING** `handlers`/`operations`/`resources` → mint **200** at configure and
+  request (read as an empty include, ⊆ anything); dispatch with `resources` missing and no resource target → **200**;
+  chain child with `operations` missing → `.allow`. **Site:** `Scope.from(nil)` is now UNREADABLE (its only absent
+  callers are the three required dims; `peers` goes through `peersValue`); `mintReadabilityRefusal` asks the three
+  required dims unconditionally. **Now:** 400 invalid_request / 403 / deny everywhere, `include: null` 400 too.
+- **R3 was:** `request` with `grants` absent / `7` / `{}` → **400 `bad_request`**; `configure` same → **200 (stored)**;
+  `[7]` → 400 invalid_request already. **Site:** `capabilityRequest` / `capabilityConfigure`
+  (`PeerCapabilityHandler.swift`). **Now:** 400 invalid_request at both; `grants: []` (withdrawal) 200 control.
+  (`bad_request` survives in `system/tree` put — not a grants row, untouched.)
+- **R4 was:** unreadable dim + SHA-256 `peers` in one grant, and split across two grants → 400 invalid_request
+  already; **but MISSING `handlers` + SHA-256 `peers` → 400 `unsupported_key_type`** (the R2 defect). **Now:** all 400
+  invalid_request; SHA-256 alone → `unsupported_key_type`, well-typed excess → 403, SHA-256 + excess → `unsupported_key_type`.
+- **R5 was:** short Base58 decoding canonically (`Base58([0x01,0x00,0xAA,0xBB])`) and non-canonically
+  (`[0x01,0x01,0xAA,0xBB]`) → **400 unsupported_key_type**. **Site:** `Capability.policyPeerPatternRefusal`
+  (`PeerScope.swift`): `is_peer_id` (Base58, ≥ 46) first. **Now:** both 400 invalid_request; full SHA-256 form
+  `unsupported_key_type`; 66×`a` (valid hex AND Base58) → the hex form, 200. `PolicyPatternTests`' short-Base58 row
+  re-pointed `unsupported_key_type` → `invalid_request` (it pinned the first port's reading, finding 1 above).
+- **R6 was:** go's input (`resources: 7`, EXECUTE with no resource) → **403 already** (`GrantEntry.wellFormed` asked up
+  front since the 0.8.3.23 reconciliation); **but a grant whose `peers` held `"notapeer"` or a SHA-256 form satisfied
+  `check_path_permission` (unit, `true`)** — that site never consults `peers` and `wellFormed` judged `peers` by shape
+  only. **Site:** `GrantEntry.wellFormed` now applies the whole `peersScopeReadable`. **Now:** 403 / `false`.
+- **R7 was:** child `[good, resources: 7]` / `[good, exclude "x"]` → deny already; **child `[good, 7]` (non-map) and
+  `[good, operations missing]` → `.allow`** (unit) and **200 over the wire** (presented two-link chain); child `[good,
+  peers ["notapeer"]]` → `.allow`. **Site:** `Capability.grantSubset` asks both sides' `wellFormed` first (+ R2).
+  **Now:** deny / 403. Antecedents allow / 200.
+- **R8 was (first measurement on swift):** a SIGNED echo EXECUTE with a valid capability on a raw connection that never
+  sent hello → **200, served** (own-namespace and relative uri). **Site:** `dispatchInner` (`Peer.swift`), `!sess.established
+  → 401 authentication_failed` after Q-5's invalid-path row and the foreign-namespace row, before `verify_request`.
+  **Now:** 401; `/foo/…` still 400 invalid_path, foreign still 400 invalid_request; same socket after a raw handshake → 200.
+  **Reentry kept:** the initiator's connection was never "established" on its serve peer (all `PeerClient`s shared
+  connID `-1`), so the responder's reentrant EXECUTE would be 401 — `PeerClient.connect` now marks it established
+  (`Peer.markInitiatorEstablished`) on a per-dial negative id (`allocateInitiatorConnID`). Control: smoke in a scratch
+  copy WITHOUT that line → `dispatch-outbound — value passthrough` FAILS (10/1); with it 11/0. **Re-pointed (they
+  asserted the defect as a precondition — signed requests dispatched on a never-handshaken `connID`):** CallerPath,
+  TagAndOrder, GrantDispatch, HashFormat, Reconciliation, OneForm, StoreHeldCapability, OwnSignature now handshake
+  first (`Peer.dispatchEstablished`, a real hello/authenticate through `dispatch`); `ReentryFixture` (Deadline,
+  BoundedClose) handshakes on its raw socket (`rawHandshake`). What each measures is unchanged.
+- **Other re-points (R2):** credential fixtures carrying `grants: [{}]` or a grant without its required dims (PD2 ×5,
+  PeerIDOf ×2, Reconciliation's and OneForm's relaxation credentials, PolicyPattern's configure grant) now carry a
+  readable grant (`readableAnyGrant`) — otherwise every "relaxes nothing" row would hold for the adjacent R2 reason.
+  `MintReadabilityTests.testQ1ScopeReadableClauses`' `Scope.from(nil)` row inverted (absent REQUIRED dim unreadable).
+- **Rows:** `QReconciliationTests.swift` (8 tests; R1 15 mint+dispatch+unit, R2 23, R3 10, R4 10, R5 5, R6 2 wire + 6
+  unit, R7 9 unit + 3 wire, R8 5 raw-socket + handshake precondition).
+- **Plants (all caught):** **R1p** (null peers unreadable) → configure/request `peers: null` 400, dispatch 403. **R2p**
+  (missing → empty) → 6 R2 mint rows 200, R2 dispatch `resources` missing 200, both R4 missing-handlers rows
+  `unsupported_key_type`, R7 `[good, 7]` / `[good, operations missing]` allow, wire chain `[good, 7]` 200. **R6p**
+  (up-front `wellFormed` dropped at `checkPermission` + `checkPathPermission`) → go input 200, R2 dispatch `resources`
+  missing / null 200, 4 `check_path_permission` peers rows `true`. **R7p** (filter unreadable grants out in
+  `isAttenuated`) → 5 child-side unit rows allow + 2 wire chain rows 200. **R8p** (guard removed) → both pre-handshake
+  signed rows 200.
+- **Findings (with input):**
+  1. *Unsure — R7, parent side:* parent `[good, {…, resources: 7}]`, child `[good]` → **`.allow`** here (pinned by a
+     row): §5.6 `grant_covered_by` is pairwise, the unreadable parent grant covers nothing and the readable one covers.
+     The table's "a delegation chain whose … parent link carries an unreadable grant → the chain does not verify",
+     read literally, would deny. Not bent; the parent-only-unreadable case denies.
+  2. *Plant now unobservable — `OneFormTests` B1* (`peers` subset compared with the path matcher): a `peers` value is
+     now readable only if `*` or a peer-id, and on those the two matchers agree, so the row's `/*/*` caller grant is
+     refused as unreadable before the matcher is reached. The row still answers 403 — for the R7 reason.
+  3. *Impl observation:* the smoke's `dispatch-outbound reentry → 200` row passes when the reentrant leg is 401 (the
+     relay is 200); only the passthrough row caught the missing initiator establishment.
+  4. *Not touched:* a SHORT Base58 value in a grant's `peers` that decodes canonically still passes
+     `is_canonical_peer_id` (the R5 floor is the policy path's only); the table scopes R5 to `peer_pattern`.
+
 ### lean
 
 _Porter, 2026-10-03. All edits inside `protocol-generator/lean/`. Plants ran in scratch COPIES of the peer
@@ -389,6 +465,78 @@ line naming the items. Rows below are `Selftest.lean` names, prefixed `P-<n>`._
    nor admitted. Also the hex form is pinned to 66 chars (the one format computed here), though §6.9a.1 says impls MUST
    NOT assume a fixed length — pre-existing, not changed.
 4. **P-1 re-confirm divergences** (see Q-2): absent `include` / null `exclude`, both fail-closed; aligned.
+
+#### Q-R
+
+_Porter, 2026-10-03. "Was" = the Q-R rows added to `Selftest.lean` FIRST and run against the unchanged
+source (40 of the then-114 rows red; R8's rows over a socket served by the real `Transport.serveConnection`).
+Plants in scratch COPIES (`output/scratch/lean-qr-<random>/<plant>/lean`; the copied file sha256-checked against the
+tree before planting, the copied selftest binary deleted before the build; the runner exits non-zero on a failed
+planted build — its own control `XBUILD`, a planted syntax error, exits 3). Rows are `Selftest.lean` names, prefix
+`Q-R R<n>`, in `qrCases` / `qrWire`._
+
+- **R1 — was:** `peers: null` UNREADABLE — `400 invalid_request` at configure/request/delegate, denied at all three
+  dispatch sites, wire `403`, chain denies; `exclude: null` already absent (admitted). **Now:** absent. Site:
+  `Capability.optField` (§1's present-null-on-an-OPTIONAL-field rule, one function) used by `dimReadable` (`peers`),
+  `parseGrant` (`peers`), `scopeWellTyped` + `parsePeersScope` (`exclude`), `Peer.mintPeersRefusal`,
+  `Peer.mintReadabilityRefusal`. Rows 21 (mint 3 ops × {absent, null, `exclude: null`}; 3 sites; PD-2 toward a
+  FOREIGN target: null denies exactly as absent does, `*` allows; wire; chain incl. null-under-`[z]`-only denies).
+  Re-pinned: `P-1 re-confirm: peers PRESENT null` (deny → allow). **R1p** (`optField` = identity) → 16 red. Caught.
+- **R2 — was:** null → `400` at mint (already); **MISSING → minted `200` at all three ops**; missing read as an empty
+  scope, so fail-closed where the dimension is consulted but **fail-OPEN where it is not** (missing `resources` +
+  an EXECUTE with no resource → allowed) and on the chain (a child missing `operations` attenuated — empty include ⊆
+  anything). **Now:** unreadable. Site: `Capability.requiredDims` + `dimReadable` (required → present and
+  `scopeReadable`); `grantWellTyped` = map ∧ every dimension `dimReadable`; `mintReadabilityRefusal` asks
+  `dimReadable`. Rows 31. Re-pointed: `mkGrant` (the `cases` attenuation rows) gains `handlers`/`operations` `*`.
+  **R2p** (`none => true`) → 13 red (9 mint, the missing-`resources` wire row, chain, R6, R7). ⚠ The six "R2
+  dispatch: X missing → denies at all three sites" rows stay GREEN under R2p and are not claimed as its evidence —
+  they use a request that consults every dimension, where an empty scope also denies.
+- **R3 — was:** `grants: [7]`, `[ok, 7]`, absent, `"x"`, `{}` → all **`200`** (an empty token minted / empty policy
+  stored) at all three ops and through the real dispatch. **Now:** `400 invalid_request`. Sites:
+  `Peer.grantsArrayRefusal` (absent / not an array; in `configure` after `peerPatternRefusal`, in `request`, in
+  `delegate` after its `parent` checks) and `mintReadabilityRefusal`'s "grant: not a map". Rows 20. No named plant.
+- **R4 — was:** already `400 invalid_request`. **Now:** unchanged. Rows 8 (incl. SHA-256 `peers` on a grant that
+  ALSO exceeds the caller → `400 unsupported_key_type`, never `403`: the form test before the subset bound).
+- **R5 — was:** already `400 invalid_request`; hex test already first. **Now:** unchanged. Rows 4, incl. a 66-char
+  string that is lowercase hex AND decoding Base58 (`0x00`/`0x01`, non-canonical — the Base58 reading would be
+  `unsupported_key_type`): admitted as the hex form and stored.
+- **R6 — was:** go's input (`resources: 7`, no resource) already denied (`wellTyped` is per grant, up front, in
+  `checkPermission`); **missing `resources`, no resource → ALLOWED** (R2's fail-open). **Now:** denied by R2's
+  site; no R6-specific change. Rows 10 (incl. per grant: `[go's input, open]` → the readable grant allows).
+  **R6p** (`checkPermission` without its up-front `g.wellTyped`) → 17 red. Caught.
+- **R7 — was:** unreadable child or parent grant already fails `grantSubset` (no drop); a child with **`operations`
+  MISSING → verified** (R2). **Now:** denies via R2's site; no R7-specific change. Rows 7 (child `[narrow,
+  UNREADABLE]`, child `[UNREADABLE]` alone, child missing, parent `[UNREADABLE]`, antecedent; wire leaf `[narrow,
+  UNREADABLE]` → `403`). **R7p** (`isAttenuated` filters unreadable grants from both links) → 18 red. Caught.
+- **R8 — was (measured, unchanged peer, over a socket):** a signed, covered EXECUTE at the own namespace AND at the
+  peer-relative spelling before any hello → **`200` served**; half-open (hello answered, no authenticate) → **`200`**;
+  in-process on a never-handshaken `Conn` → `200`. **Now:** `401 authentication_failed`. Site: `Peer.dispatch`, after
+  the P-5 invalid-path arm and the foreign-namespace arm, before `verifyRequest`: `!conn.established` → 401. Rows 14,
+  incl. the seam: on an established socket, `dispatch-outbound`'s outbound EXECUTE reaches the client over the same
+  connection, the client RE-ENTERS with a signed EXECUTE (→ `200`) before answering, and the dispatch completes `200`
+  correlated. **Rows that asserted the defect, re-pointed:** `rdSendParams` / `rzaSend` / `stubConn` dispatched on a
+  never-handshaken `Conn` (now `establishedConn`); the R-u (7), RZ R1 ×3 and P-3 local-spelling socket antecedents
+  sent signed EXECUTEs with no handshake and asserted `200` (now hello + authenticate first). `run-s4.sh` has no smoke
+  rows. **R8p** (the arm removed) → 4 red. Caught.
+
+**Floor:** `selftest-floor.sh` **725 → 840** (+115: R1 21 · R2 31 · R3 20 · R4 8 · R5 4 · R6 10 · R7 7 · R8 14),
+dated line. `run-s2.sh`: corpus 71/71 · selftest **840 · 0 fail (of 840)** · proofs 44 graded, standard axioms.
+`run-s3.sh`: 840/0.
+
+**Finding (unsure, R7):** a PARENT link carrying `[UNREADABLE, open]` over a child `[narrow]` — lean VERIFIES (per-pair
+`grant_subset`: the open parent grant covers). That is equivalent to dropping the unreadable parent grant and
+continuing, which R7 forbids; but R6's "readability is checked per grant" reads it as correct. The row does not settle
+it, so it is measured (`QR-INFO`), not asserted.
+
+**R7 parent side asserted (2026-10-03):** the R7 row's corrected reading (per grant pair) settles the finding above;
+lean already behaved that way, so no source change. The `QR-INFO` line is replaced by 4 rows (`Q-R R7 parent…`):
+parent `[good, {operations: 7}]` over child `[operations echo]` (resources `/*/*`) → ALLOW in-process at
+`isAttenuated` and echo `200` over the wire with the leaf presented; parent `[{operations: 7}]` alone → DENY
+in-process and `403 capability_denied` over the wire. **R7w** (`isAttenuated` fails the link if any parent grant is
+unreadable) → 2 red, the two ALLOW rows. **R7u** (an unreadable parent grant reads as covering) → 18 red, incl. the two
+new DENY rows (plus 14 RZA ill-typed-parent rows, `Q-R R2 chain: parent resources MISSING`, `Q-R R7: parent
+[UNREADABLE] alone`). Both caught. Floor **840 → 844**, dated line. `run-s2.sh`: corpus 71/71 · selftest **844 · 0
+fail (of 844)** · proofs 44 graded, standard axioms. `run-s3.sh`: 844/0.
 
 ### haskell
 
@@ -519,6 +667,95 @@ the caller connected; the only hello-sending client is the S3 test driver `test/
    nested arrays around a scalar are admitted and 65 refused; the proposal text does not say whether the scalar leaf is a
    level, and a seat counting items rather than heads refuses the 64-array frame. Input: `0x81`×64 `0x00`.
 
+#### Q-R
+
+_Porter, 2026-10-03. "Was" = the committed first port (HEAD `dfdfcb09`), driven over the wire by the new
+`test/ReconcileSpec.hs` (20 examples, every row on a socket via `WireHarness`: real hello + authenticate, then signed
+EXECUTEs under peer-granted capabilities; each R-id carries its antecedent control). Plants in a scratch copy via
+`output/scratch/haskell-plants/plant.py qr qr.py` (working-tree sha256 asserted unchanged before/after; unplanted copy
+green first). `run-s2.sh` floor 462 → **482** (dated line); `./run-s2.sh` **482 examples, 0 failures, 0 pending**;
+`./run-s3.sh` **smoke 16/16**. No census run._
+
+- **R1** was: mint `peers: null` and `peers.exclude: null` → **400 invalid_request** at all three ops; dispatch under a
+  grant with `peers: null` → **403** (unreadable). Now 200 / 200 (default `{include:[local]}`). Sites:
+  `Capability.parseGrant` (null `peers` → `Nothing`) + new `grantReadable` (null peers readable);
+  `Peer.mintPeersRefusal` (null `peers` and null `peers.exclude` skipped); `mintReadabilityRefusal` (null peers not
+  tested). Rows: R1 mint ×3 ops (3 rows each) + R1 dispatch. **R1p** caught (4 examples red).
+- **R2** was: a MISSING `handlers`/`resources`/`operations` **minted 200** at all three ops (null was already 400); at
+  dispatch a grant with no `resources` **AUTHORIZED** a resource-less request (200 — fail-open; null resources was 403).
+  Now mint 400 `invalid_request`, dispatch 403. Sites: `grantReadable` (required dimension missing/null → unreadable;
+  `grWellTyped` now reads it); `mintReadabilityRefusal` (missing/null required dimension). Rows: R2 mint ×3 (6 + control)
+  + R2 dispatch (missing, null, control). **R2p** caught (4 red).
+- **R3** was: `grants: [7]`, `[<own>, 7]`, `["*"]`, absent, `7`, `{}` → **200** at configure/request/delegate (stored /
+  minted an unreadable or empty grant list). Now 400 `invalid_request`. Sites: new `Peer.grantsFieldRefusal` (absent /
+  not an array) at all three ops; `mintReadabilityRefusal` (a non-map element); at dispatch a non-map grant is unreadable
+  through `grantReadable`. Rows: R3 ×3 ops (6 + control). Extra plant **R3p** caught (3 red).
+- **R4** was already 400 `invalid_request` (readability first) at all three ops; rows added (both / peers-form alone →
+  `unsupported_key_type` / readability alone), no code change, no plant named.
+- **R5** was: `peer_pattern` = Base58 of `(0x01, 0x00, 4-byte digest)` (8 chars; decodes AND `is_canonical_peer_id`,
+  which pins no digest length) → **200, stored**. Now 400 `invalid_request`. Site: `Peer.policyPatternRefusal` —
+  `Cap.isPeerId` (≥ 46 Base58 chars) before decoding, after the hex test. Row R5 (+ control: the full canonical id →
+  200). Extra plant **R5p** caught.
+- **R6** go's input (`resources: 7`, resource-less) was already **403** here (`grWellTyped` checked up front in
+  `checkPermission`). But a second R6 surface was **fail-open**: a root listing (`get /<local>/system/tree`, no
+  resource) under `[narrow grant that satisfies check_permission, wide grant whose peers is {include:["not-a-peer-id"]}]`
+  → **count 1** (the wide grant admitted entries at `check_path_permission`, which never consults `peers`;
+  `grWellTyped` only type-checked peers). Now count 0. Site: `grantReadable`'s peers clause (`scopeWellTyped` AND
+  `peersScopeReadable`). Rows: R6 go's input (+ non-array exclude, + control) and R6 listing (two unreadable-peers
+  shapes + control count > 0). **R6p-a** (peers readability only inside `peersMatch`) → the listing row red; **R6p-b**
+  (`checkPermission` reads readability only inside the resource match) → R6 go's input + R2 dispatch + IllTypedScopeSpec
+  "R2 through dispatch" red. Caught.
+- **R7** was: child `[unreadable, good]` → 403 (already), but parent `[unreadable, good]` → **200**, child `[7, good]` →
+  **200**, parent `[7, good]` → **200** (per-pair subset = drop-and-continue on the parent side; a non-map element parsed
+  as three empty scopes and passed vacuously). Now all 403. Site: `Capability.isAttenuated` — every grant of BOTH links
+  must be `grWellTyped` before the per-pair test. Reading stated: **read per LINK**, as the row says ("child (or parent)
+  link carries an unreadable grant → the chain does not verify"); per pair alone the parent side is indistinguishable
+  from drop-and-continue. Row R7 (5 chains: control + 4). **R7p** caught (R7 + 4 AttenuationTypedSpec child rows red).
+  ⚠ **Corrected 2026-10-03 (the row was corrected after this build) — now PER GRANT PAIR, as §5.6's `grant_subset`
+  is.** The whole-link reading above overstated the parent side: it refused parent `[unreadable, good]` outright.
+  Site: `Capability.isAttenuated` is now `all (\c -> any (\p -> grantSubset … c p) pg) cg` — the up-front
+  whole-link `readable` test is gone, and both readability tests are `grantSubset`'s own `grWellTyped child` /
+  `grWellTyped parent` guards (one layer, so a plant at it is observable): an unreadable child grant is covered by
+  nothing → the link fails; an unreadable parent grant covers nothing, but a readable sibling may still cover.
+  **Re-pointed** (`test/ReconcileSpec.hs`, wire): parent `[unreadable, good]` and parent `[7, good]` with child
+  `[good]` → **200** (were asserted 403). No AttenuationTypedSpec row re-pointed — its parent rows carry ONE grant
+  per link, so they still Deny. **Added:** wire — the ALLOW row (parent `[{h *, ops *, res /*/*}, {h *, ops: 7,
+  res /*/*}]`, child `[{h *, ops [request], res /*/*}]` → 200; `echo` narrowed to the dispatched op so the leaf
+  authorizes the request) and the only-unreadable-parent DENY row (parent `[unreadable]` / `[7]` / `[{… ops: 7}]` →
+  403); in-process (`AttenuationTypedSpec`, `verifyCapabilityChain`) — the recipe's exact input with `echo` →
+  `Allow`, only-unreadable parent → `Deny`, child `[7, good]` / `[{… ops: 7}, good]` → `Deny`. The R7 wire row is
+  now 4 rows (child DENY · parent re-pointed 200 · ALLOW · only-unreadable-parent DENY). Plants
+  (`output/scratch/haskell-plants/plant.py qr qr7.py`, unplanted 488/0 first, working tree sha256 unchanged):
+  **R7p** (drop an unreadable child grant and continue) → 6 red (wire child row, in-process child row, 4 AT child
+  rows); **R7w** (whole-link on the parent side — the first build) → 3 red (both ALLOW rows + the re-pointed parent
+  row); **R7u** (an unreadable parent grant read as covering) → 6 red (both only-unreadable-parent rows + 4 AT
+  parent rows). Floor 482 → **488** (dated line); `./run-s2.sh` **488 examples, 0 failures, 0 pending**;
+  `./run-s3.sh` **smoke 16/16**.
+- **R8** was: signed pre-handshake `system/capability request` → **200**; signed pre-handshake unregistered own path →
+  **404**. Now 401 `authentication_failed`; invalid path (`/foo/…` → 400 `invalid_path`) and canonical foreign
+  namespace (400 `invalid_request`) still answer first. Site: `Peer.dispatch`, after the foreign-namespace gate, before
+  `verifyRequest`. Rows: R8 (2 pre + 2 post-handshake controls 200 / 404) + R8 ordering. **R8p** caught.
+  **Seams, checked:** (a) the S3 smoke's reentry leg arrives on the DIALER's `runWithConn` connection, which this
+  library never marks established (no initiator, Q-4) — `test/Smoke.hs` now marks its own connection established after
+  ITS authenticate answers 200 (the driver stands in for the missing initiator); without that the 7b reentry would be
+  refused, correctly. (b) **Tests that asserted the defect, re-pointed (not inverted):** `LiveSpec`'s `withLive` rows
+  (R-j 1/2/3, R-h H/V0–V3) sent signed EXECUTEs on a never-handshaken socket and asserted them served — they now
+  handshake first; and because the connection is then authenticated, the dispatch-outbound destination becomes the
+  client's peer-id (FOREIGN), so they now carry a client-minted reentry credential (§7a.2a), exactly as the smoke does.
+  ⚠ **Finding from this:** before R8 the pre-handshake reentry fell back to the LOCAL peer as its destination
+  (`connHelloPeerId` empty), so Dimension 4 passed vacuously on the handler grant's default `peers` — a seam that R8 now
+  makes unreachable. (c) `PeerHarness.H` gains `hAuthConn` (established; `callAs` and the in-process authorization rows
+  in ConstraintAttenuation/AttenuationTyped/OneForm/IllTypedScope dispatch on it); `hConn` stays un-established for the
+  handshake rows.
+- **R2 consequence, fixtures re-pointed:** a reentry credential whose grant omits the required dimensions (PD2Spec's
+  `[{}]`, IllTypedScopeSpec's `[{operations: …}]`) is now unreadable and relaxes nothing; both fixtures now carry wide
+  `handlers`/`resources` (and `operations`) and still omit `peers`, which is what those rows test.
+
+**Unsure, input given:** R5's fix is the `is_peer_id` length floor only — a ≥ 46-char Base58 `(0x01, 0x00, digest)` with
+a digest that is NOT 32 bytes still passes `is_canonical_peer_id` (the text's predicate pins no length) and is stored.
+Input: `formatPeerId (PeerIdParts 0x01 0x00 (replicate 40 7))`. The mint-side `peers` element test still reads "decodes"
+(a short canonical-decoding value there → `unsupported_key_type`, not `invalid_request`); R5 names `peer_pattern` only.
+
 ### go
 
 _2026-10-03, porter (go). All eight items built; none amended. Floor `run-s2.sh` 128 → **143** (15 new top-level tests;
@@ -643,6 +880,65 @@ BEFORE: the first three **handshook successfully**; no-nonce sent `authenticate`
    from answering deeper than its caller's bound, which a bounded caller then refuses. Raised as a question, no input measured.
 9. **unsure (P-8), same as haskell's 4:** hex/Base58 overlap — a 64×`a` `peer_pattern` takes the Base58 arm here too
    (by code read, not driven: only an exactly-66 lowercase-hex string takes the hex arm).
+
+#### Q-R
+
+_2026-10-03, porter (go). All eight rows answer as the table says; none amended. One new file
+`src/peer/qr_reconcile_test.go` (8 top-level tests, every row OVER THE WIRE on a listening responder, each with its
+antecedent). Every WAS below was DRIVEN: the new file against `HEAD`'s `src/` in a scratch copy. Floor `run-s2.sh`
+143 → **151** (dated line). `./run-s2.sh` OK 151 passed / 0 skipped; `./run-s3.sh` smoke 11/11 PASS; `gofmt -l` clean;
+`cmd/` vets. Plants in scratch COPIES via `output/plant_copy.py` at snapshot `605d2abc…`, unplanted control GREEN._
+
+- **R1** WAS: `peers: null`, `handlers/operations.exclude: null` → 200 at mint and `peers: null` admitted at dispatch
+  (already) — **but `peers: {include:[p], exclude: null}` → `400 invalid_request` at configure/request/delegate**
+  (`mintPeersRefusal` read the null side as "not an array"). NOW 200 at all three. Site: `mintPeersRefusal`
+  (`peer_scope.go`) skips a null `exclude`. Rows: 4 × 3 mint + 4 dispatch (control `peers: 7` → 403).
+  **R1p** (null `peers` parsed as present, `parseGrant`) → `TestQRR1…`, `TestQ1ScopeReadability`, `TestQ2…`.
+- **R2** WAS: a MISSING `handlers`/`operations`/`resources` → **STORED/MINTED 200** at all three; a missing `resources`
+  **ADMITTED** a resource-less dispatch (200); null required → 400/403 already. NOW 400 `invalid_request` at mint, 403
+  at dispatch, fails `scope_subset`. Site: `parseGrant` (`capability.go`) — an absent required dimension is
+  `illTyped`; `mintReadabilityRefusal` now reads each grant THROUGH `parseGrant` (one predicate for mint, dispatch and
+  subset). Rows: 3 dims × {missing, null} × 3 ops + 6 dispatch. **R2p** (absent → empty scope) →
+  `TestQRR2…`, `TestQRR4…`, `TestQRR7…`.
+- **R3** WAS: `grants` absent / `7` / `{}` / `null` → **200** at all three (read as `[]`: empty token minted, empty entry
+  stored); `[7]`, `["x"]` → 400 already. NOW 400 `invalid_request`; `grants: []` stays 200 (antecedent; §6.2 CAP-2).
+  Sites: `reqGrants` returns the field verbatim (zero Value when absent); `mintReadabilityRefusal` refuses a
+  non-array; `configure` always calls it. Extra plant **R3p** → `TestQRR3…`.
+- **R4** WAS: one grant with both defects → 400 `invalid_request` already; **the defects in TWO grants, non-canonical
+  `peers` first → `400 unsupported_key_type`** (fixed by R2's site: readability now runs over the whole request, and
+  the missing-resources grant is unreadable). NOW 400 `invalid_request`; controls: each defect alone answers its own
+  code. No plant named.
+- **R5** WAS: Base58(`0x01 0x00` ‖ 1 / 8 / 31 bytes) — 3, 13, 44 chars, canonical — **STORED 200**. NOW 400
+  `invalid_request`; 66×`a` → 200 (hex first). Site: `configure`'s Base58 arm tests `isPeerID` (≥ 46) first. Extra
+  plant **R5p** → `TestQRR5…`.
+- **R6** WAS: every row already 403 (the first port checked `resources` up front). NOW `grantReadable` (new,
+  `capability.go`: three required dims + `peers` via `peersScopeReadable`) is checked per grant up front in
+  `checkPermission` and the §1.4 PD-2 gate. Rows: 5 unreadable shapes (incl. go's input, a `peers` exclude naming no
+  peer-id) → 403; [unreadable, readable] → 200. **R6p** (up-front check removed from `checkPermission`) →
+  `TestQRR6…`, `TestQRR2…`, `TestQ1ScopeReadability`.
+- **R7** WAS: every row 403 except **`child [readable, resources missing]` → 200** (the R2 defect). NOW all 403. Rows
+  (wire, chain root responder→x ← child x→x): parent `operations.exclude: "delete"` / `[7]` / missing resources;
+  child `[readable, exclude [7]]`, `[readable, resources missing]`, `[exclude "delete"]`; antecedent 200. Plants:
+  **R7p-a** (`grantsOfToken` drops an unreadable grant) → `TestQRR7…`, `TestQ1…`, `TestPeersSubsetIsIdScope`;
+  **R7p-b** (`parseScope` drops an unreadable exclude) → `TestQRR7…`, `TestQRR6…`, `TestQ2…`, `TestRecon…`;
+  **R7p-c** (`scopeSubset` ignores readability) → `TestQRR7…`, `TestQ1…`, `TestRecon…`.
+- **R8** WAS: a SIGNED `get` with x's valid capability on a never-handshaken AND a half-open connection **SERVED** —
+  tree 200, capability 501. NOW `401 authentication_failed`; Q-5's invalid path (400 `invalid_path`) and the foreign
+  namespace (400 `invalid_request`) still answer first; antecedent: same envelope on the established connection → 200.
+  Site: `runChain` (`peer.go`), `!c.established` → 401 after the two address rows, before `verifyRequest`. No existing
+  test asserted the defect (no re-pointing needed); only `transport.go` builds a `conn`, dispatch-outbound re-enters
+  on the established inbound connection, and the dialer never dispatches inbound EXECUTEs. **R8p** → `TestQRR8…`.
+
+**Findings (go, Q-R):**
+1. **tooling:** `plant_copy.py` reported a plant **SURVIVED** when the host hit ENOSPC and the suite printed nothing
+   (R7p-c, first run). Fixed in the gitignored runner: no `ok`/`FAIL` line → `NO RESULT`. R7p-c re-run: CAUGHT.
+2. **unsure (R7, parent side):** a parent link `[G readable, U unreadable]` with child `[G′ ⊆ G]` verifies here
+   (`is_attenuated` finds G; U fails only its own pair). "Do not drop and continue" is read per grant pair, not as
+   "any unreadable parent grant fails the chain". Not asserted.
+3. **left unchanged:** §6.3 `checkPathPermission` does not apply `peers` readability (it does not consult `peers`);
+   a missing required dimension is unreadable there too, through `parseGrant`.
+4. **by code read, not driven:** a `peers` VALUE (not `peer_pattern`) that decodes canonically but is shorter than 46
+   characters passes `isCanonicalPeerID` (it tests no length) and would mint. R5 covers `peer_pattern` only.
 
 ### ocaml
 
@@ -791,3 +1087,95 @@ Q-6 25, Q-8 12), dated comment in both. `./run-s2.sh` green: ECF corpus 71/71, s
 11. **observed, not changed, same as go's 6:** a SIGNED non-connect EXECUTE on a never-handshaken connection is served —
     driven: `r_recon`'s "R1 authenticated ANTECEDENT" (fresh `conn`, signed, canonical local uri) → 404 from resolution.
     Q-5's arm reads `conn.established` only for the path test.
+
+#### Q-R
+
+_Porter, 2026-10-03. All rows in `test/m1_qr.ml` (new; `qr`, called from `test/selftest.ml`). Wire rows go over a real
+socket to `Transport.listen`+`accept_loop` on a `--validate` (conformance) peer; the client does a real `hello` +
+`authenticate`, then sends a signed EXECUTE with its cap bundle. `delegate` rows are in-process (same-peer only, as Q-2).
+**WAS** = the same 95 rows against the unchanged source (`QR_TABLE=1` prints each observed answer): **39 of 95 red**, nothing
+outside them. Plants ran in `output/scratch/ocaml-qr-08696844/` (`base/` pristine, `work/` planted, each revert sha256-checked
+against `base/`, work == base re-verified at the end). The unplanted copy ran 772/772 green._
+
+- **R1** — WAS: `peers: null` unreadable everywhere: check_permission DENY even for a local target; wire echo `403
+  capability_denied`; mint `400 invalid_request` at all three ops. `peers {include:[*], exclude: null}` at mint was ALSO
+  `400` (`mint_peers_refusal` read a null exclude as "not an array"). Dispatch `exclude: null` was already absent (Q-1).
+  NOW absent → default. Sites: `Capability.parse_grant` (null → `None`), `grant_well_formed` (optional `peers`: absent or
+  null passes), `Peer.mint_readability_refusal`, `mint_peers_refusal` (null side → none). Rows 14 (incl. a chain row: child
+  `peers: null` under a parent with `peers` absent → verifies; control `peers: 7` → 403 over the wire). **R1p** → 6 red
+  (the null-`peers` rows; the null-exclude mint rows are the `mint_peers_refusal` site, which R1p does not touch).
+- **R2** — WAS: null required dimension already unreadable (mint 400, dispatch DENY); a MISSING one was read as empty:
+  **minted 200** at configure / request / delegate for each of the three, and a grant with no `resources` **admitted** an
+  EXECUTE carrying no `resource` (check_permission ALLOW; wire echo **200**). NOW unreadable: mint `400 invalid_request`,
+  dispatch satisfies nothing. Sites: `grant_well_formed` (new `required_dims`: missing → false), `mint_readability_refusal`
+  (missing required → refused). Rows 30. **R2p** → 12 red (the 9 MISSING mint rows, the resources-missing check_permission
+  and wire rows, and R7's "child carries a grant with operations MISSING").
+- **R3** — WAS: `grants: [7]` already 400 (Q-2's non-map element); `grants` **absent, `7`, or `{}` → 200** at all three ops
+  (request/delegate minted an empty token, configure stored an entry). NOW `400 invalid_request`. Site: `Peer.req_grants_of`
+  returns a result; `mint_bounded` and `configure_entry` refuse on its error, before readability. Rows 15 (antecedent
+  `grants: []` → 200 at each op). No named plant for R3.
+- **R4** — WAS already `400 invalid_request` at all three ops for one grant carrying both defects and for two grants
+  (SHA-256 `peers` first, `operations: 7` second); control (the SHA-256 `peers` alone) `400 unsupported_key_type`. No change.
+  Rows 9.
+- **R5** — WAS already: a short Base58 that decodes → `400 invalid_request`, not stored; `"1"`×66 (valid hex AND a decoding
+  Base58, `0x00/0x00`) → 200 stored (hex test first); `"1"`×46 → `400 unsupported_key_type`. No change. Rows 5 (over the wire).
+- **R6** — WAS already: go's input `{handlers *, operations *, resources: 7}` with no `resource` → DENY / wire echo `403`
+  (`grants_of_token` filters every grant up front). No change; rows 4 (incl. `resources.exclude: "x"`). **R6p** (filter
+  removed; readability checked per consulted dimension inside `check_permission`) → 7 red: the 3 R6 rows + the 4 R2
+  resources-missing/null dispatch rows.
+- **R7** — WAS (finding 4 above, measured): a child carrying only an unreadable grant, a readable + an unreadable grant,
+  or a readable + a grant missing `operations`, all **verified**; a parent carrying a wide grant + an unreadable one
+  **verified**; over the wire the leaf of such a chain was served (**echo 200**). Parent carrying ONLY an unreadable grant was
+  already refused. NOW the link fails attenuation whenever either token carries ANY unreadable grant (the recipe's "carries an
+  unreadable grant → the chain does not verify", applied to the whole link, not grant by grant). Site:
+  `Capability.is_attenuated` + new `all_grants_readable`. Rows 9 (6 in-process, 3 wire). **R7p** → 6 red.
+  **⚠ CORRECTED 2026-10-03 to PER GRANT PAIR** (the R7 row's corrected reading; finding 12 below): `is_attenuated`
+  now checks `all_grants_readable child` only — an unreadable CHILD grant still fails the link (never dropped and
+  continued); an unreadable PARENT grant is dropped by `grants_of_token`, so it covers nothing while a readable sibling
+  still may, and a parent whose ONLY grant is unreadable leaves nothing to cover the child. **Re-pointed (they asserted
+  the whole-link answer):** "R7 chain: parent carries a wide readable grant AND an unreadable one" DENY → **ALLOW**;
+  "R7 wire: the parent link carries a wide grant AND an unreadable grant" 403 → **200**. **Added 4:** the exact input
+  (parent `[{h *, o *, r /*/*}, {h *, o: 7, r /*/*}]`, child `[{h *, o echo, r /*/*}]`) → ALLOW in-process and echo
+  200 over the wire; the same child under the parent's unreadable grant ALONE → DENY in-process and 403
+  `capability_denied` over the wire. Rows now 13 (8 in-process, 5 wire). Plants in `output/scratch/ocaml-r7-a84de2c6/`
+  (`base/` sha256-checked against the tree, revert sha256-checked, work == base at the end, deleted after; unplanted
+  776/776): **R7p** (drop the child readability check) → 4 red, the four child rows (3 in-process, 1 wire); **R7w**
+  (whole link: `&& all_grants_readable parent` restored) → 4 red, the two re-pointed rows and the two new ALLOW rows.
+- **R8** — WAS: a signed echo on a never-handshaken connection **200**, after `hello` only **200**; a signed capability
+  `request` pre-handshake **minted 200**; in-process a fresh `conn` → 200 echo / **404** on a local uri with no handler. Q-5's
+  invalid-path row and the foreign-namespace row already answered first. NOW `401 authentication_failed` — a new arm in
+  `Peer.dispatch` after the invalid-path and foreign-namespace rows, before `verify_request`, on `not conn.established`
+  (signed or not). The reentry seam is not touched: responses are routed by the transport before `dispatch`, and the
+  connection dispatch-outbound re-enters is established. Rows 9 (6 wire incl. both "answers first" rows, 3 in-process).
+  **R8p** → 5 red. **Re-pointed, and it asserted the defect:** `M1_rules.drive` dispatched on a FRESH `Peer.new_conn ()`, so
+  every row through it (R-d, R-e, `r_recon`'s R1 "authenticated" rows) was a signed pre-handshake request, and `r_recon`'s
+  "R1 authenticated ANTECEDENT" (404) asserted serving it. `drive` now takes the connection through a real in-process
+  `hello`+`authenticate` (`M1_rules.establish`) unless a row passes `~conn`; every answer through it is unchanged.
+- **Fixtures re-pointed by R2 (count unchanged):** `selftest.ml`'s PD-2 CONTRAST/COMPOSE credential and the K-of-N quorum
+  cap carried `grants: [{}]`, and `m1_sweep23.ml`'s R-u PD-2 relaxation credential carried a grant with only `peers` — none
+  has the three required dimensions, so under R2 they relax nothing for that reason (two rows went red; the quorum row
+  stayed green for the wrong reason, which its own comment warns about). Each now carries `handlers`/`operations`/`resources`.
+
+**Floor:** `selftest.ml` `floor` and `run-s2.sh` `SELFTEST_FLOOR` **677 → 772** (+95: R1 14, R2 30, R3 15, R4 9, R5 5, R6 4,
+R7 9, R8 9), dated line in both. `./run-s2.sh` green: ECF corpus 71/71, selftest **772/772 (floor 772)**, type registry 53/53,
+agility 25/25. `./run-s3.sh` green: 772/772. Census not run.
+**Floor (R7 correction, 2026-10-03): 772 → 776** (+4, the R7 rows above), dated line in both. `./run-s2.sh` green: ECF
+corpus 71/71, selftest **776/776 (floor 776)**, type registry 53/53, agility 25/25. `./run-s3.sh` green: 776/776. Census
+not run. Files: `src/capability.ml` (`is_attenuated` + comment), `test/m1_qr.ml`, `test/selftest.ml`, `run-s2.sh`.
+
+**Files:** `src/capability.ml` (`parse_grant`, `required_dims`, `grant_well_formed`, `all_grants_readable`, `is_attenuated`),
+`src/peer.ml` (`mint_peers_refusal`, `mint_readability_refusal`, `req_grants_of`, `mint_bounded`, `configure_entry`,
+`dispatch`), `test/m1_qr.ml` (new), `test/m1_rules.ml` (`establish`, `drive ?conn`), `test/m1_sweep23.ml`, `test/selftest.ml`,
+`run-s2.sh`.
+
+**Findings (ocaml, Q-R):**
+12. **reading (R7, whole link vs per grant) — RESOLVED 2026-10-03, per grant pair (see R7 above):** a PARENT carrying a wide readable grant plus an unreadable one now fails the
+    link even though the child is covered by the readable grant. A per-grant reading (the unreadable parent grant just
+    cannot be the covering one) would verify it. The row's text ("a link carries an unreadable grant → does not verify") was
+    built as written. Input: parent `[{handlers *, operations *, resources /*/*}, {…, operations: 7}]`, child
+    `[{handlers *, operations echo, resources /*/*}]`.
+13. **for the census (R8):** the new 401 arm applies to any non-connect EXECUTE on a non-established connection; a check
+    that sends signed requests without a handshake would now read 401 here. None of this peer's own rows did once `drive`
+    was re-pointed.
+14. **not reconciled, left as was:** a received TOKEN (dispatch or chain) whose `grants` is absent or not an array still
+    reads as no grants (confers nothing; a chain link with no grants attenuates vacuously). R3 names mint only.

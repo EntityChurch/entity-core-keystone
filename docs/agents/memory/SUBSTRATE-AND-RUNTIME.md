@@ -560,3 +560,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `run-s4.sh` with `ORACLE` pointed at its wrapper; recipe `SWEEP-RECIPE-0.8.3.13-to-0.8.3.19.md` R-S1. **The
   other 41 peers were not asked** (their images are pruned on this host); c, cpp and fortran's net shim carry
   explicit handling, the rest are unknown, not clean.
+- **A RECEIVED-NESTING PROBE SIZED BELOW THE FRAME LIMIT MISSES THE CRASH ON A GROWABLE-STACK RUNTIME** Found
+  2026-10-03, driven on all five M1 peers before the P-7 bound was added: `0x81`×20 000 `0x00` was a coded
+  `400 invalid_request` on all five, which reads as "no exposure". Sized up to the frame limit (`0x81`×16 777 215 `0x00`,
+  exactly `MaxFrame`, so it is ADMITTED), **go** died `fatal error: stack overflow` (goroutine stacks grow until the
+  1 GiB cap) and **lean** died `Stack overflow detected` (exit 134, also at 1 MB), both pre-authentication; **ocaml**
+  survived after ~33 s CPU and ~1 GiB of stack per walk, twice; **haskell** survived at 3.1 GiB resident in ~8 s;
+  **swift** refused cleanly (its decoder already had an off-by-one bound, which the unbounded plant turns into SIGSEGV).
+  A source grep for a depth bound had found none on any of the five, which was also not a measurement. **Rule: a
+  resource probe is sized to the largest input the peer ADMITS, not to a number that sounds big; a growable stack
+  moves the cliff, it does not remove it.** Enforcement point: each M1 peer's Q-7 unit gate drives the `MaxFrame`-sized
+  nest and a follow-up request (recipe `SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1.md` Q-7); the check set's C-1 is
+  the cohort-wide gate, owed by go. **The other 41 peers were not probed** — unknown, not clean.

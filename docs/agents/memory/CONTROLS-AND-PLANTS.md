@@ -657,3 +657,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   planting in a scratch COPY of the peer (go's `output/plant.py`, ocaml's `/tmp` copy) over planting in place.
   Enforcement point: none yet; every porter prompt carries the rule. Candidate for a shared `tools/plant.py` that
   copies, plants, runs and never writes to the working tree.
+- **A PLANT RUNNER THAT FALLS BACK TO THE PREVIOUS BINARY WHEN THE PLANTED BUILD FAILS PRINTS A FALSE GREEN**
+  2026-10-03, the post-`.23` proposal port on lean: the first runner ran the OLD selftest binary after the planted build
+  errored, and printed `606 pass · 0 fail` over a build failure, which reads exactly like "the plant survived". The same
+  shape as a skip counting as a pass. **Rule: a plant runner exits non-zero on a failed planted build, and reports
+  `build-failed` as its own outcome, never as caught and never as survived.** Second occurrence of the plant-runner class
+  (after the shared `/tmp` backup above), different mechanism, same root: **the runner is a control with no control on
+  it.** Enforcement point: none yet; the shared `tools/plant.py` candidate above should own both rules (copy, never write
+  the tree; fail closed on a failed build). Go now has `protocol-generator/go/output/plant_copy.py` (gitignored) as a
+  starting point. **Third shape, same day (go, Q-R):** the host disk filled (ENOSPC, five porters building at once against
+  ~31 GB free) and a planted suite printed NOTHING, which go's runner read as SURVIVED. Fixed there: a run with no
+  `ok`/`FAIL` line is `NO RESULT`. **So the rule is three outcomes plus one: caught · survived · build-failed ·
+  no-result, and only a run that printed a verdict line may be scored.**

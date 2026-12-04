@@ -497,11 +497,11 @@ This is not hypothetical and it is not new. The figures in this file's historica
 
 | Peer | Maint.⁴ | Spec¹² | Oracle pin⁶ | `--profile core`² | Codec | Crypto floor (Ed25519 + SHA-256) | Ed448 / SHA-384 agility | Publish |
 |------|:----:|:----:|---------------|:----------------:|-------|----------------------------------|-------------------------|---------|
-| **OCaml** | **M1** | `0.8.3.20` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — mirage-crypto-ec + digestif | **FFI-hybrid** (opt-in `entitycore_agility`) | opam, `0.1.0-pre` |
-| **Swift** | **M1** | `0.8.3.20` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — swift-crypto | deferred (→ FFI when scoped) | SPM, `0.1.0-pre` |
-| **Haskell** | **M1** | `0.8.3.20` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — crypton | **native** — crypton (Ed448) | Cabal, `0.1.0-pre` |
-| **Go** (clean-room) | **M1** | `0.8.3.20` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — stdlib `crypto/ed25519` | deferred (→ FFI when scoped) | Go module, `0.1.0-pre` |
-| **Lean** | **M1** | `0.8.3.20` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | **pure-Lean proven core** + FFI crypto | **FFI** — C-ABI `ec_ed25519_*` | FFI (deferred) | Lake, `0.1.0-pre` |
+| **OCaml** | **M1** | `0.8.3.23` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — mirage-crypto-ec + digestif | **FFI-hybrid** (opt-in `entitycore_agility`) | opam, `0.1.0-pre` |
+| **Swift** | **M1** | `0.8.3.23` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — swift-crypto | deferred (→ FFI when scoped) | SPM, `0.1.0-pre` |
+| **Haskell** | **M1** | `0.8.3.23` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — crypton | **native** — crypton (Ed448) | Cabal, `0.1.0-pre` |
+| **Go** (clean-room) | **M1** | `0.8.3.23` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | native hand-rolled | native — stdlib `crypto/ed25519` | deferred (→ FFI when scoped) | Go module, `0.1.0-pre` |
+| **Lean** | **M1** | `0.8.3.23` | `b210e9b3…` | 797 · **0F** — 347P/336W/0F/114S ⁵ | **pure-Lean proven core** + FFI crypto | **FFI** — C-ABI `ec_ed25519_*` | FFI (deferred) | Lake, `0.1.0-pre` |
 | **C#** | M2 | `0.8.2.31` ¹⁴ | `7aa6f3de…` | **778 · 0F** — 336P/335W/0F/107S ✅ *(was an INVALID MEASUREMENT at 698/755 with 9 starved categories; fixed 2026-08-22 — §1c. Run time 18m20s → **7.2s**.)* | native (Cbor Ctap2 + handroll) | native — NSec | managed — BouncyCastle | NuGet, `0.1.0-pre` |
 | **TypeScript** | M2 | `0.8.2.31` ¹⁴ | `7aa6f3de…` | **778 · 0F** — 335P/336W/0F/107S ✅ *(was 84F = 3 real + 81 cascade; fixed 2026-08-22 — §1b. The one WARN off the 336P row is `concurrency/t1_1_concurrent_demux`, the timing-ratio check — see footnote ¹¹.)* | native (cborg + handroll) | native — @noble | managed — @noble | npm, `0.1.0-pre` |
 | **Java** | M2 | `0.8.2.31` ¹⁴ | `7aa6f3de…` | **778 · 0F** — 335P/336W/0F/107S ✅ *(was 3F; CAP fix 2026-08-22)* | native hand-rolled | native — JDK SunEC | JDK / BouncyCastle | Maven, `0.1.0-pre` |

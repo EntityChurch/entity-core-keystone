@@ -232,10 +232,10 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
 spec snapshot — **`v0.8.3.23` is the newest vendored**, unreleased `dev` text the M1 catch-up targets;
-arch HOLDS core there until the cohort reports, and `.21` deletes most of what `.20` added (every M1 peer owes `.21`–`.23`). `v0.8.3` is the released `0.8.2.32` text
+arch HOLDS core there and folds its post-`.23` proposal once as `0.8.3.24`; M1 is built to `.23` plus that proposal's draft (rev 1), and the other 41 catch up at the fold, not to `.23`. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
-**`0.8.3.20` on the 5 M1 rows, `0.8.2.31` on 29 and `0.8.2.25` on 12** (`spec_pin` per peer, counts
+**`0.8.3.23` on the 5 M1 rows, `0.8.2.31` on 29 and `0.8.2.25` on 12** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on the 41 non-M1 rows (M1 has all six) and NONE is gated by the retired 778-check set
