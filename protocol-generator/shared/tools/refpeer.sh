@@ -64,6 +64,15 @@ _transport_flag() {  # $1 = binary
     [ "${SESSION:-0}" = 1 ] || printf '%s' "-temporary-plaintext"
   elif printf '%s\n' "$_tf_help" | grep -q -- '^  -session$'; then
     [ "${SESSION:-0}" = 1 ] && printf '%s' "-session"
+  elif ! grep -q 'Noise_NN' "$1" 2>/dev/null; then
+    # Zeroth generation: a binary from BEFORE the session (e.g. 78db4a9, the retired 778
+    # set the lower tiers are measured at) also declares neither flag, and the branch
+    # below read it as session-only and refused every plaintext run. Its -h cannot tell
+    # the two apart, so ask its content: no Noise handshake compiled in, no session.
+    if [ "${SESSION:-0}" = 1 ]; then
+      echo "refpeer: ERROR $1 predates the session (no Noise handshake in it); run without SESSION=1" >&2
+      exit 3
+    fi
   elif [ "${SESSION:-0}" != 1 ]; then
     echo "refpeer: ERROR $1 has no plaintext mode (session only); run with SESSION=1" >&2
     exit 3

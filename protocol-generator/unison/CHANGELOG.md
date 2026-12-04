@@ -56,11 +56,21 @@ byte-unchanged across the V7→V8 cutover). ECF codec corpus `conformance-vector
   *nothing* (not erroring) on any failure; the §7a.2a merged in-band bundle keyed by content
   hash; the connection's remote peer as the target fallback on a peer-relative uri; and
   `403 capability_denied` as the refusal, never a transport class.
-- **A local PD-2 suite wired into the S3 gate with a tested exit code** — nineteen unit cases
-  plus three live-wire cases, counted into one `SMOKE 30/30` verdict that `run-s3.sh` matches
+- **A local PD-2 suite wired into the S3 gate with a tested exit code** — twenty-one unit cases
+  plus three live-wire cases, counted into one `SMOKE 32/32` verdict that `run-s3.sh` matches
   exactly. The rule it guards has **no wire-observable surface**: the oracle's
   `dispatch_outbound_*` checks going green is not evidence for it, so a census cannot stand
   in and a dropped case must fail the floor rather than quietly stop measuring.
+  **Measured, not only written:** the sweep typechecks and runs green (`SMOKE 32/32`), and
+  sixteen planted defects — one per gate dimension, the multi-signature guard, the root
+  frame, each relaxation clause, the path strip, the own-grant width, the fail-closed
+  absent grant, the refusal code, the all-or-none triple and the plural carriers — each
+  turned named cases red. Two cases were added after a plant showed that removing the root
+  frame check entirely reddened only the quorum rows: a locally-minted credential presented
+  for a foreign target must relax nothing, and the self-minted fixture must verify locally
+  (the antecedent that makes the self-minted refusal row discriminate). Against the
+  `0.8.2.25`-era check set (778 checks, executed-set digest `7aa6f3de…`) the peer scores
+  `778 · 335P/336W/0F/107S`, no budget exhaustion, and **no check moved severity**.
 
 ### Changed
 

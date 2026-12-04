@@ -74,7 +74,7 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
   localhost/entity-core-keystone/unison-toolchain:latest \
   ucm transcript transcripts/conformance.md
 
-# peer smoke + the local §1.4 PD-2 suite (30/30)
+# peer smoke + the local §1.4 PD-2 suite (32/32)
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
   -w /work/protocol-generator/unison \
   localhost/entity-core-keystone/unison-toolchain:latest \
@@ -83,7 +83,7 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z \
 
 `./run-s3.sh` is the gated form of the second one: it drives the transcript from a scratch
 copy (so the committed golden outputs are not rewritten) and requires the exact verdict
-`SMOKE 30/30`. Nineteen of those thirty cases are the §1.4 outbound sub-dispatch gate,
+`SMOKE 32/32`. Twenty-one of those thirty-two cases are the §1.4 outbound sub-dispatch gate,
 whose defect class is invisible on the wire — the conformance run cannot report on them,
 so the count is the only thing that can go red when one is dropped.
 

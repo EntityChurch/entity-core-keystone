@@ -19,10 +19,10 @@
 -- it dials, runs its own dispatcher on the bidirectional connection (so the reentry
 -- leg works), and signs as a distinct identity. Green = the peer talks the wire.
 --
--- Plus 19 LOCAL §1.4 PD-2 unit cases (`pd2Cases`), counted into the same verdict. Their
+-- Plus 21 LOCAL §1.4 PD-2 unit cases (`pd2Cases`), counted into the same verdict. Their
 -- defect class is WIRE-INVISIBLE — §6.8: "both readings produce a well-formed response and
 -- differ only in which authority was consulted" — so no census measures them and this
--- suite is the only thing that does. Total: SMOKE 30/30.
+-- suite is the only thing that does. Total: SMOKE 32/32.
 
 type Client =
   { clIdent : Identity
@@ -553,7 +553,19 @@ pd2Cases localI targetI =
     -- cannot measure this clause -- with target == local the root frame is local too, so
     -- root trust already refuses it and deleting the clause reddens nothing.
   , ( "pd2-self-minted-relaxes-nothing"
-    , pd2RelaxesNothing (pd2Relax local local incSelf credSelf) ) ]
+    , pd2RelaxesNothing (pd2Relax local local incSelf credSelf) )
+    -- C26(b): the ANTECEDENT for the row above. The self-minted chain must actually VERIFY
+    -- in the local frame, or "relaxes nothing" is answered by a chain that failed for some
+    -- other reason and clause 1 is not the deciding clause.
+  , ( "pd2-self-minted-verifies-locally"
+    , pd2VerdictAllows (verifyCapabilityChain local 1000 (pd2Resolver incSelf) incSelf credSelf) )
+    -- R7: the ROOT FRAME is the target's. The same locally-minted, locally-verifying
+    -- credential presented for a FOREIGN target must relax nothing, because its single-sig
+    -- root's granter is the local peer, not the target. Added 2026-10-25: planting
+    -- `rootAtPeer`'s check away (`if not rootOk` -> `if false`) reddened ONLY the two
+    -- quorum rows above -- no single-sig row measured the frame at all.
+  , ( "pd2-local-minted-relaxes-nothing-for-target"
+    , pd2RelaxesNothing (pd2Relax local target incSelf credSelf) ) ]
 
 -- ── result formatting ──────────────────────────────────────────────────────────
 

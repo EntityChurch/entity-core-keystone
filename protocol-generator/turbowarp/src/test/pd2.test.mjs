@@ -779,4 +779,29 @@ async function runSeamCase() {
     if (resp.statusCode !== 403) return "expected 403, got " + resp.statusCode;
     return eq(Ecf.optText(resp.result.data, "code"), "capability_denied", "code");
   });
+
+  // A handler body that THROWS must still answer (§4.11: never a silent drop). Until
+  // 2026-10-25 `runHandlerBody` caught every throw and returned "", and `sendResponse("")`
+  // returns silently — so on the block path a throwing handler produced no response at all,
+  // while the node harness answers 500 internal_error for the same input. The input is
+  // the one the 2026-09-28 sweep worker found: `params` with no `target`.
+  await checkAsync("seam — a THROWING handler body still answers (never a silent drop)", async () => {
+    const Utils = globalThis.EntityCoreUtils;
+    const utils = new Utils(null);
+    utils.kernel = createKernel({ validate: true });
+    const execute = Execute.build({
+      requestId: "pd2-seam-throw",
+      uri: "/" + local.peerId + "/" + DO_PATTERN,
+      operation: "dispatch",
+      params: Entity.create(TypeNames.PrimitiveAny, Ecf.map(["operation", Ecf.text("echo")])),
+    });
+    const handle = utils._ref({ _exec: true, env: new Envelope(execute.entity, []), execute });
+    const session = newSession(utils.kernel, () => {});
+    utils.conns.set("1", { buffer: new Uint8Array(0), session });
+    const respHandle = await utils.runHandlerBody({ PATTERN: DO_PATTERN, H: handle, CONN: "1" });
+    if (respHandle === "") return 'runHandlerBody returned "" — a throwing handler got no response';
+    const resp = new ExecuteResponse(utils.h.get(respHandle).env.root);
+    if (resp.statusCode < 400) return "expected an error status, got " + resp.statusCode;
+    return eq(resp.requestId, "pd2-seam-throw", "request_id");
+  });
 }

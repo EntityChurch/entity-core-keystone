@@ -72,7 +72,30 @@ run_gate ffi-smoke
 run_gate wire-test
 run_gate identity-test
 run_gate dispatch-test
-run_gate pd2-test
+
+# pd2-test carries BOTH of R16's mechanisms (recipe C10): the exit code catches a case that
+# BREAKS, and this floor catches a case that is DELETED — which leaves the module exiting 0
+# with nothing red. The module prints `pd2-test: CASES <n>`; the floor lives HERE and not in
+# the .wat whose cases it counts (C33), so deleting a case and its floor is two files, not one.
+# Output goes to a file, never through a pipe: a pipe reports the reader's status, not make's.
+# PD2_FLOOR = the real case count present (31: the 29 the sweep authored plus 55 and 65, added 2026-10-25 when a plant showed the target-frame root compare unguarded).
+PD2_FLOOR=31
+pd2_log="$(mktemp)"
+echo "── pd2-test ──"
+set +e
+make pd2-test >"$pd2_log" 2>&1
+pd2_rc=$?
+set -e
+cat "$pd2_log"
+pd2_n="$(sed -n 's/^pd2-test: CASES \([0-9][0-9]*\)$/\1/p' "$pd2_log" | tail -n 1)"
+rm -f "$pd2_log"
+echo "    pd2-test: rc=${pd2_rc} cases=${pd2_n:-none} floor=${PD2_FLOOR}"
+[ "$pd2_rc" -ne 0 ] && rc_all=1
+if [ -z "$pd2_n" ] || [ "$pd2_n" -lt "$PD2_FLOOR" ]; then
+  echo "    pd2-test: BELOW FLOOR (${pd2_n:-no CASES line} < ${PD2_FLOOR}) — a case was dropped"
+  rc_all=1
+fi
+echo
 
 echo "=============================================================="
 if [ "$rc_all" -eq 0 ]; then

@@ -18,9 +18,14 @@
 # pin on `ascent` says NOTHING about its macro sibling: when `ascent_macro 0.8.1` published,
 # cargo paired it with the 0.8.0 library and the `ascent!` expansion referenced
 # `ascent::internal::run_rule`, absent in 0.8.0. The image failed cold-build on 2026-09-27
-# without one byte of this recipe changing. `Cargo.lock` is now COMMITTED beside this file
-# with ascent, ascent_base and ascent_macro all at 0.8.0, and the selftest builds `--locked`.
-# A claimed lockfile is not a lockfile.
+# without one byte of this recipe changing.
+#
+# ⛔ CORRECTED AGAIN 2026-10-25. The fix above said `Cargo.lock` was "now COMMITTED beside this
+# file" — it never was: `**/Cargo.lock` in .gitignore swallowed it, so every clean-tree build
+# died at `cannot create the lock file ... because --locked was passed`. The lock is now
+# DERIVED at image build from the peer's committed protocol-generator/datalog/Cargo.lock
+# (same single dependency, same closure) by ../derive-gogate-lock.py. A claimed lockfile is
+# not a lockfile — and a lockfile on disk is not a lockfile in the tree.
 [package]
 name    = "datalog-gogate"
 version = "0.1.0"

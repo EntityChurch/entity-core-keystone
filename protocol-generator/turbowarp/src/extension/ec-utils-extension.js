@@ -395,7 +395,14 @@ class EntityCoreUtils {
       const result = await res.native.handle(ctx);
       const resp = ExecuteResponse.build(execute.requestId, result.status, result.result);
       return this._ref({ _resp: true, env: new Envelope(resp.entity, result.included) });
-    } catch (_) { return ""; }
+    } catch (e) {
+      // §4.11: a handler that throws still answers. This returned "", and sendResponse("")
+      // is silent, so the block path dropped the request; the node harness and the parent
+      // dispatcher both answer 500 internal_error here.
+      const resp = ExecuteResponse.error(o.execute.requestId, Status.InternalError, "internal_error",
+        e instanceof Error ? e.message : String(e));
+      return this._ref({ _resp: true, env: new Envelope(resp.entity, []) });
+    }
   }
 
   // ---- §6.3 tree-handler mechanics (the store/path/CAS the Scratch tree logic calls) ----

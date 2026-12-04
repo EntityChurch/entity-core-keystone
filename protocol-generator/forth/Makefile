@@ -74,7 +74,7 @@ $(CODEC_BUILD)/libentitycore_codec.so: $(CODEC_DEPS)
 # for `codec` (builds libentitycore_codec.so; the libcc crypto wrapper warms on first load).
 ffi: codec
 
-# Full pinned-corpus conformance gate (69 vectors, byte-identical encode+decode+hash).
+# Full pinned-corpus conformance gate (71 vectors, byte-identical encode+decode+hash).
 test: codec
 	$(CLEAR_CACHE)
 	$(FFI_ENV) $(GFORTH) -e "warnings off" test/conformance.fs $(CORPUS)

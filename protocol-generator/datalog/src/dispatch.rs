@@ -586,10 +586,8 @@ impl Peer {
             None,
             own_grants_for(bh.pattern),
         );
-        self.store.bind(
-            &grant_path_for(&self.local_peer, bh.pattern),
-            &minted.token,
-        );
+        self.store
+            .bind(&grant_path_for(&self.local_peer, bh.pattern), &minted.token);
         // §3.5's invariant pointer, alongside the grant exactly as `handler_register`
         // writes it — a self-issued token in the store whose signature is nowhere is a
         // shape no other write of this peer produces.
@@ -1238,7 +1236,10 @@ impl Peer {
         let grantee_is_local = cred
             .bytes_field("grantee")
             .and_then(|g| self.resolve(env, g))
-            .and_then(|ge| ge.bytes_field("public_key").map(identity::peer_id_of_pubkey))
+            .and_then(|ge| {
+                ge.bytes_field("public_key")
+                    .map(identity::peer_id_of_pubkey)
+            })
             .map(|pid| pid == self.local_peer)
             .unwrap_or(false);
         if !grantee_is_local {
@@ -2124,8 +2125,10 @@ impl Peer {
         // scheme is not a path at all.
         let rel_target = peer_relative_of(&target);
         let res_rel = format!("system/handler/{rel_target}");
-        let gate_resource =
-            cbor_host::map(vec![("targets", cbor_host::text_array(&[res_rel.as_str()]))]);
+        let gate_resource = cbor_host::map(vec![(
+            "targets",
+            cbor_host::text_array(&[res_rel.as_str()]),
+        )]);
 
         // R4 + R5 — THE EXECUTING HANDLER'S OWN GRANT, AND REFUSE WHEN IT IS ABSENT.
         // §6.8 (0.8.2.24): the grant "is never absent [MUST]", a missing or invalid one is
@@ -2162,7 +2165,10 @@ impl Peer {
         // `e.hash` is the only key there is and a mis-keyed entry is unrepresentable.
         let mut bundle = env_in.clone();
         if let Some(c) = &cred {
-            for e in std::iter::once(c).chain(granters.iter()).chain(cap_sigs.iter()) {
+            for e in std::iter::once(c)
+                .chain(granters.iter())
+                .chain(cap_sigs.iter())
+            {
                 bundle.included.insert(e.hash.clone(), e.clone());
             }
         }
@@ -3707,14 +3713,8 @@ mod spec0831 {
         ];
         if let Some((cred, granter, sig)) = triple {
             kv.push(("reentry_capability", cred.to_cbor()));
-            kv.push((
-                "reentry_granters",
-                Value::Array(vec![granter.to_cbor()]),
-            ));
-            kv.push((
-                "reentry_cap_signatures",
-                Value::Array(vec![sig.to_cbor()]),
-            ));
+            kv.push(("reentry_granters", Value::Array(vec![granter.to_cbor()])));
+            kv.push(("reentry_cap_signatures", Value::Array(vec![sig.to_cbor()])));
         }
         Entity::make("primitive/any", cbor_host::map(kv))
     }
@@ -3774,8 +3774,10 @@ mod spec0831 {
             .get_at(&grant_path_for(&p.local_peer, OUTBOUND_PATTERN))
             .expect("§6.8: the executing handler's own grant is never absent [MUST]");
         let res_rel = format!("system/handler/{rel_target}");
-        let resource =
-            cbor_host::map(vec![("targets", cbor_host::text_array(&[res_rel.as_str()]))]);
+        let resource = cbor_host::map(vec![(
+            "targets",
+            cbor_host::text_array(&[res_rel.as_str()]),
+        )]);
         p.check_outbound_sub_dispatch(target_peer, rel_target, operation, &own, &resource, relax)
     }
 
@@ -3908,7 +3910,13 @@ mod spec0831 {
         // and the LOCAL peer as target, Dimension 4's absent-scope default
         // {include: [local]} is satisfied and the gate ALLOWS. Without this row a gate that
         // simply denied everything would pass the whole rest of this module.
-        assert!(gate(&p, &p.local_peer, "system/validate/echo", "echo", None));
+        assert!(gate(
+            &p,
+            &p.local_peer,
+            "system/validate/echo",
+            "echo",
+            None
+        ));
     }
 
     #[test]
@@ -4115,6 +4123,51 @@ mod spec0831 {
         ));
     }
 
+    #[test]
+    fn pd2_a_credential_minted_by_a_third_peer_relaxes_nothing() {
+        // (d) THE ROOT-GRANTER REFUSAL — R7's root-trust test itself. A credential minted
+        // by a THIRD peer C, naming us as grantee, with no `peers` scope, presented for a
+        // sub-dispatch to B. Clause 5's absent-`peers` default reads as "the target", so
+        // nothing downstream of clause 2 stops it: if the root's granter is not checked
+        // against the frame peer, ANY peer can mint a reentry credential FOR ANY TARGET.
+        //
+        // ⛔ PLANTED 2026-10-25: with the `root_granter_ok` conjunct dropped from
+        // `push_chain_facts`, all 26 earlier `pd2_` cases and all 83 lib tests stayed
+        // green — the acceptance case (c) passes, the quorum case (b) never reaches the
+        // single-sig arm, and every other fixture is target-minted. This case is the one
+        // that reddens.
+        let p = local(7);
+        let b = remote(9);
+        let c = remote(11);
+        let m = mint_token(
+            &c,
+            &p.identity.identity_hash,
+            None,
+            one_grant(
+                &["system/validate/echo"],
+                &["system/handler/system/validate/echo"],
+                &["echo"],
+                None,
+            ),
+        );
+        let env = bundle(vec![
+            m.token.clone(),
+            c.peer_entity.clone(),
+            b.peer_entity.clone(),
+            m.signature,
+        ]);
+        // THE ANTECEDENT — the chain is otherwise sound: rooted at its real minter it
+        // verifies, so the refusal below is the root-granter test and nothing else.
+        assert!(p.verify_chain_rooted_at(&env, &m.token, &c.peer_id));
+        assert!(
+            !p.verify_chain_rooted_at(&env, &m.token, &b.peer_id),
+            "a root minted by C must not verify in the target B's frame"
+        );
+        let (relaxed, _) = p.target_minted_peers_relaxation(&env, &b.peer_id, &m.token);
+        assert!(!relaxed, "a third-party mint relaxes nothing");
+        assert!(!gate(&p, &b.peer_id, "system/validate/echo", "echo", None));
+    }
+
     // ── R9 — the relaxation ladder, fail-closed on every clause ────────────────
 
     #[test]
@@ -4208,7 +4261,10 @@ mod spec0831 {
         let b = remote(9);
         let (cred, sig) = target_minted(&b, &p);
         let complete = bundle(vec![cred.clone(), b.peer_entity.clone(), sig]);
-        assert!(p.target_minted_peers_relaxation(&complete, &b.peer_id, &cred).0);
+        assert!(
+            p.target_minted_peers_relaxation(&complete, &b.peer_id, &cred)
+                .0
+        );
         let no_sig = bundle(vec![cred.clone(), b.peer_entity.clone()]);
         assert!(
             !p.target_minted_peers_relaxation(&no_sig, &b.peer_id, &cred)
@@ -4272,7 +4328,11 @@ mod spec0831 {
         let (cred, sig) = target_minted(&b, &p);
         let mut conn = conn_with_seam(&b.peer_id);
         // Peer-relative target + an operation the grant does not cover: must still refuse.
-        let pr = params("system/validate/echo", "put", Some((&cred, &b.peer_entity, &sig)));
+        let pr = params(
+            "system/validate/echo",
+            "put",
+            Some((&cred, &b.peer_entity, &sig)),
+        );
         assert_eq!(
             drive(&p, &mut conn, pr),
             (403, "capability_denied".into()),
@@ -4280,7 +4340,11 @@ mod spec0831 {
         );
         // And the covered operation on the same peer-relative target still ALLOWS, so the
         // fallback is not simply denying the whole spelling.
-        let pr = params("system/validate/echo", "echo", Some((&cred, &b.peer_entity, &sig)));
+        let pr = params(
+            "system/validate/echo",
+            "echo",
+            Some((&cred, &b.peer_entity, &sig)),
+        );
         assert_eq!(
             drive(&p, &mut conn, pr),
             (504, "outbound_no_response".into())

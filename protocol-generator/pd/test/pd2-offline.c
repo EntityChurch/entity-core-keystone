@@ -30,6 +30,34 @@
  * each other and deleting either reddens nothing. The per-dimension rows therefore call the
  * pure gate predicate directly with mismatched (pattern, resource) pairs.
  *
+ * THE PLANTS, EXECUTED 2026-10-25 (each applied to src/ecodec/ecodec.c alone, run through
+ * `./run-s3.sh pd2`, then restored). A plant whose victims are not named here was not run.
+ *   drop Dimension 2 (operations)          -> pd2_bypass_operation_refuses,
+ *                                             pd2_bypass_dim2_operation_only_refuses
+ *   drop Dimension 1 / Dimension 3          -> pd2_bypass_dim1_handler_only_refuses /
+ *                                             pd2_bypass_dim3_resource_only_refuses
+ *   Dimension 4 relaxes unconditionally     -> pd2_ambient_foreign_target_refuses,
+ *     (`if (!d4) d4 = 1`)                     pd2_quorum_rooted_credential_refuses,
+ *                                             pd2_bypass_dim4_peers_only_refuses,
+ *                                             r9_revoked_credential_refuses
+ *   the relaxation's scope ignored          -> pd2_dim4_relax_scope_naming_another_peer_refuses
+ *     (`d4 = 1` under have_relax)             ONLY; its antecedent stays green. At 65 cases
+ *                                             this plant reddened NOTHING — C16's row was
+ *                                             missing (the old dim4 row passes have_relax=0,
+ *                                             which is the ambient default) — so it was added.
+ *   foreign-frame root-granter check        -> r7_third_party_chain_refused_in_the_target_frame,
+ *     (`return 1`, R7)                        r7_third_party_credential_refuses / _relaxes_nothing.
+ *                                             Also reddened NOTHING at 65 cases: no fixture was
+ *                                             minted by anyone but the target or us; added.
+ *   R8's frame guard dropped                -> pd2_quorum_rooted_credential_refuses /
+ *                                             _relaxes_nothing, r8b_quorum_refused_in_the_target_frame;
+ *                                             r8a_* (its antecedents) stay green
+ *   hash_ok forced to 1                     -> r6_lying_content_hash_relaxes_nothing
+ *   hash_ok forced to 0                     -> every relaxing row (pd2_compose_*, r5_*, dim4
+ *                                             antecedents, r9_revocation_lifted_*): 9 fail
+ *   R9 clause 1 dropped                     -> r9c1_self_targeted_credential_relaxes_nothing
+ *   one case deleted from this file         -> the FLOOR (73 ran, 74 required), rc != 0
+ *
  * Build + run via `make pd2kat`, or `./run-s3.sh`.
  */
 #include <stdarg.h>
@@ -294,7 +322,7 @@ static int rung_gate(void)
 
 /* ── THE FLOOR. Every check below is counted; a DROPPED case is a failure, not a smaller
  * number nobody reads. Raise this deliberately when you add a case. ─────────────────── */
-#define PD2_PASS_FLOOR 65
+#define PD2_PASS_FLOOR 74
 
 int main(void)
 {
@@ -310,6 +338,9 @@ int main(void)
     wbuf qcred = {0}, qsig_p = {0}, qsig_b = {0};
     wbuf other = {0}, other_sig = {0}, expd = {0}, expd_sig = {0};
     wbuf nogrants = {0}, nogrants_sig = {0}, wrongsig = {0};
+    wbuf pcred_b = {0}, pcred_b_sig = {0}, pcred_c = {0}, pcred_c_sig = {0};
+    unsigned char pcred_b_h[33], pcred_c_h[33], ccred_h[33];
+    wbuf ccred = {0}, ccred_sig = {0};
     uint64_t now = wall_ms();
 
     memset(&g_kat_self, 0, sizeof g_kat_self);
@@ -467,6 +498,27 @@ int main(void)
         build_token(&q, &qcred, qcred_h);
         build_sig(&qsig_p, sh, &P, qcred_h);
         build_sig(&qsig_b, sh, &B, qcred_h);
+
+        /* C16's Dimension-4 fixtures: target-minted credentials that DO carry a `peers`
+         * scope. One names the target (B) — the antecedent — and one names a THIRD peer
+         * (C), so the relaxation is real, verified, and does not cover the target. Without
+         * the second, a gate that ignores the relaxation's scope and relaxes Dimension 4
+         * for ANY valid credential stays green on every other row (measured 2026-10-25:
+         * planting `d4 = 1` under `have_relax` reddened nothing at 65 cases). */
+        t.granter = B.h; t.grantee = P.h; t.ngrants = 1; t.expires_at = 0;
+        t.peers = B.pid; build_token(&t, &pcred_b, pcred_b_h);
+        build_sig(&pcred_b_sig, sh, &B, pcred_b_h);
+        t.peers = C.pid; build_token(&t, &pcred_c, pcred_c_h);
+        build_sig(&pcred_c_sig, sh, &B, pcred_c_h);
+        t.peers = NULL;
+
+        /* minted by a THIRD peer (C), to us, valid in C's own frame — the fixture for the
+         * FOREIGN-FRAME ROOT-GRANTER test (R7). Presented for a dispatch to B, it must
+         * relax nothing: a root B did not grant is not B's word. Without it, planting
+         * that comparison to `return 1` reddened nothing (measured 2026-10-25). */
+        t.granter = C.h; build_token(&t, &ccred, ccred_h);
+        build_sig(&ccred_sig, sh, &C, ccred_h);
+        t.granter = B.h;
     }
 
     framespec base = {0};
@@ -596,6 +648,24 @@ int main(void)
         rung_params();
         ck("pd2_quorum_rooted_credential_refuses", rung_gate(), 0);
         ck("pd2_quorum_rooted_credential_relaxes_nothing", g_ob.relaxed, 0);
+
+        /* CASE 5 — C16: DIMENSION 4's OWN BYPASS ROW. A VALID target-minted credential
+         * whose relaxation scope does NOT name the target -> REFUSE. This is not the
+         * ambient row (that tests the absent-`peers` DEFAULT); it tests that the
+         * relaxation is evaluated against its scope rather than granted for being valid.
+         * Antecedent first, through the same rungs: the same shape with the scope naming
+         * the target allows, by the relaxation. */
+        f = base; f.cred = &pcred_b; f.csig[0] = &pcred_b_sig;
+        install_frame(&f);
+        rung_params();
+        ck("pd2_dim4_relax_scope_naming_target_allows", rung_gate(), 1);
+        ck("pd2_dim4_relax_scope_naming_target_relaxed", g_ob.relaxed, 1);
+        f = base; f.cred = &pcred_c; f.csig[0] = &pcred_c_sig;
+        install_frame(&f);
+        ck("pd2_dim4_relax_scope_naming_another_peer_params_ok", rung_params(), 1);
+        ck("pd2_dim4_relax_scope_naming_another_peer_refuses", rung_gate(), 0);
+        /* and the credential is VALID — the refusal is the scope's, not a chain fault */
+        ck("pd2_dim4_relax_scope_naming_another_peer_still_relaxes", g_ob.relaxed, 1);
     }
 
     /* ══ R10, ONE BYPASS ROW PER DIMENSION (field correction C2) ═══════════════════════
@@ -734,6 +804,24 @@ int main(void)
             free(b.p);
             rung_gate();
             ck("r9c1_self_targeted_credential_relaxes_nothing", g_ob.relaxed, 0);
+        }
+
+        /* clause 2 — R7's ROOT-GRANTER test in a FOREIGN frame. A credential minted by a
+         * THIRD peer C, presented for a dispatch to B. Antecedent: the chain verifies when
+         * rooted at C, so a refusal at B is the root test's doing and not a broken
+         * fixture. */
+        {
+            wbuf b = {0};
+            f = base; f.cred = &ccred; f.gran[0] = &C.ent; f.csig[0] = &ccred_sig;
+            install_frame(&f); rung_params();
+            if (ob_build_bundle(&b) != 0) die("third-party bundle");
+            ck("r7_third_party_chain_verifies_in_its_own_frame",
+               ec_verify_cap_chain_rooted_at(b.p, b.len, g_ob.cap_h, C.pid), 1);
+            ck("r7_third_party_chain_refused_in_the_target_frame",
+               ec_verify_cap_chain_rooted_at(b.p, b.len, g_ob.cap_h, B.pid), 0);
+            free(b.p);
+            ck("r7_third_party_credential_refuses", rung_gate(), 0);
+            ck("r7_third_party_credential_relaxes_nothing", g_ob.relaxed, 0);
         }
     }
 

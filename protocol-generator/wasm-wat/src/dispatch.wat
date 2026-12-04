@@ -4142,6 +4142,13 @@
           ;; an ed25519 public key (identity.wat: identity_hash = content_hash of the canonical
           ;; {key_type, public_key} map), so the two agree wherever $peerid_of succeeded — and it
           ;; must have, or the walk returned above.
+          ;;
+          ;; ⚠ PLANT RESULT (2026-10-25), stated so nobody mistakes it for a tested guard: deleting
+          ;; the identity-hash compare below reddens NOTHING, by construction — it is the same
+          ;; predicate as the peer_id compare after it, through that bijection. It is a belt, not
+          ;; a measured check. The peer_id compare IS measured: delete it and pd2-test case 55 (a
+          ;; third-party root walked in the TARGET frame) goes red while 50-54 stay green; delete
+          ;; both and case 51 goes red.
           (if (local.get $rootlocal)
             (then (if (i32.eqz (call $streq (local.get $grp) (i32.const 33) (i32.const 0x440000) (i32.const 33)))
                     (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))))
@@ -5739,7 +5746,7 @@
     (local $rell i32) (local $gpl i32) (local $resl i32) (local $tpl i32)
     (local $incl i32) (local $bundle i32) (local $grant i32) (local $gtd i32) (local $relax i32)
     (local $opp i32) (local $oplen i32) (local $opf i32) (local $hpl i32) (local $slot i32)
-    (local $eil i32) (local $rdlen i32) (local $blen i32) (local $nincl i32) (local $k i32)
+    (local $eil i32) (local $rdlen i32) (local $blen i32) (local $nincl i32) (local $k i32) (local $ggr i32)
     ;; §5.2 ladder (matches serve_register): 401 no author / 403 no-or-invalid cap.
     (local.set $e (call $verify_auth (local.get $edp) (local.get $in) (local.get $out) (local.get $rid) (local.get $rlen)))
     (if (local.get $e) (then (return (local.get $e))))
@@ -5835,6 +5842,23 @@
     (if (i32.eqz (local.get $grant)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
     (local.set $gtd (call $map_find (local.get $grant) (i32.const 0x460010) (i32.const 4)))
     (if (i32.eq (local.get $gtd) (i32.const -1)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    ;; ...and NOT SELF-ISSUED → REFUSE. A handler's own grant is one WE minted, so its `granter`
+    ;; is our identity hash; anything else at this path is not our grant (§6.8 "missing OR
+    ;; INVALID"). This is the check that makes recipe C32 OBSERVABLE here. Measured 2026-10-25:
+    ;; with the --validate block planted back ABOVE the identity derivation in host.wat, the
+    ;; grant was minted granted-by-all-zeroes and the census was BYTE-IDENTICAL to the clean one
+    ;; (778 · 335P/336W/0F/107S, all three reentry checks PASS) — because nothing read the
+    ;; granter, the zero grant gated exactly as the real one did. With this test the same plant
+    ;; refuses every outbound sub-dispatch and the reentry checks go red. (It checks the granter
+    ;; only, not the grant's signature — recipe C7(a): no peer verifies that, and neither does
+    ;; this one.)
+    (local.set $ggr (call $map_find (local.get $gtd) (i32.const 0x461240) (i32.const 7)))    ;; granter
+    (if (i32.eq (local.get $ggr) (i32.const -1)) (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    (local.set $ggr (call $rd_head (local.get $ggr)))
+    (if (i32.or (i32.ne (global.get $g_major) (i32.const 2)) (i64.ne (global.get $g_arg) (i64.const 33)))
+      (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
+    (if (i32.eqz (call $streq (local.get $ggr) (i32.const 33) (i32.const 0x440000) (i32.const 33)))
+      (then (return (call $err_capden (local.get $out) (local.get $rid) (local.get $rlen)))))
     ;; ---- R6: the merged in-band bundle, and R9 over it ---------------------------------------
     ;; R9 — COMPUTED FIRST, CONSULTED LAST (inside the gate, at Dimension 4 and nowhere else), so
     ;; that no credential can stand in for Dimensions 1–3. $g_relaxp is reset by the callee; it is

@@ -1,5 +1,34 @@
 # Changelog — entity-core-protocol-datalog
 
+## Unreleased — the `0.8.2.25 → 0.8.2.31` rule sweep, built and measured
+
+- **§1.4's outbound sub-dispatch (PD-2) gate as rules** — a third `ascent!` program,
+  `OutboundGate` (`src/authority.rs`): four dimensions conjoined within ONE grant entry
+  of the executing handler's own grant, and the presented target-minted credential
+  entering through exactly one relation that discharges Dimension 4 and nothing else.
+  `src/dispatch.rs` is rebuilt around it (peer-relative target normalization, the
+  target-frame chain verifier, the multi-signature-root refusal, the relaxation ladder,
+  the narrow scaffold grant, plural credential carriers, merged bundle).
+- **Local evidence:** `run-s3.sh pd2` — **27 `pd2_` cases, floor 27**, exit code and
+  count both asserted; `tests/loopback.rs` drives a live two-peer §6.11 reentry round
+  trip through the gate. 84 lib tests + loopback + Go-interop green; `clippy -D
+  warnings` and `fmt --check` clean.
+- **The cases have teeth.** Each of these defects, planted one at a time, turns named
+  cases red: dropping any one of Dimensions 1–4 from the rule body (or relaxing
+  Dimension 4 unconditionally); admitting a K-of-N root in the target frame; checking
+  the root granter against the local peer instead of the target; dropping the
+  root-granter check entirely; stripping the first path segment unconditionally;
+  widening the scaffold grant's operations to `*`; and refusing every relaxation (the
+  live loopback round trip goes 403).
+- **Added `pd2_a_credential_minted_by_a_third_peer_relaxes_nothing`** — with the
+  root-granter check dropped, all 26 earlier cases and every lib test stayed green, so
+  a credential minted by ANY peer for ANY target relaxed Dimension 4 unmeasured.
+- **Conformance, unchanged by the sweep:** `validate-peer --profile core` on the retired
+  778-check set (executed-set digest `7aa6f3de…`) — **778 · 336 P / 335 W / 0 F / 107 S**,
+  every check's severity identical to the pre-sweep measurement (0 of 778 moved). The
+  107 skips include 1 that the oracle counts as a failure; it is the same skip as
+  before the sweep.
+
 ## v0.1.0-pre (2026-07-16)
 
 Initial core peer — **tracks ENTITY-CORE-PROTOCOL v0.8.0 / V8** (Layers 0–4).

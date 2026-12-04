@@ -10,7 +10,7 @@
 # workspace) and run the corpus gate + unit suites.
 
 APL         := apl
-APL_ROOT    ?= /opt/apl-1.9
+APL_ROOT    ?= /opt/apl-2.0
 APL_SRC     ?= $(APL_ROOT)/src
 CXX         := g++
 # native-fn shims need BOTH the build root (configure-generated config.h) and the
@@ -56,7 +56,7 @@ $(SHIM_SO): $(SHIM_SRC) $(CODEC_LIB)
 
 # ── S2 conformance corpus driver (the gate) ──
 # Load modules + the driver into one workspace; the driver prints a greppable
-# CONFORMANCE: ALL PASS marker on 69/69. The grep IS the gate (fails make on any FAIL).
+# CONFORMANCE: ALL PASS marker on 71/71. The grep IS the gate (fails make on any FAIL).
 # NB: apl output is REDIRECTED to a file, not piped — GNU APL does not exit cleanly
 # when its stdout is a pipe (it hangs after )OFF); a file redirect exits fine.
 conf: $(SHIM_SO)

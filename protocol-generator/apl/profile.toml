@@ -37,7 +37,7 @@ name              = "APL (GNU APL)"
 tier              = "alien-substrate-probe"   # not a Tier-1..5 cohort slot; the ARRAY/value-model probe
 package_name      = "entity-core-protocol-apl"   # keystone peer id
 runtime           = "apl-toolchain"           # references containers/apl-toolchain/Containerfile
-interpreter       = "GNU APL 1.9 (built from the SHA-256-pinned GNU source tarball; NOT in fedora:43 dnf — A-APL-001/004). ISO/IEC 13751 'Extended APL'. Native-function (⎕FX) C++ FFI + ⎕FIO Berkeley sockets."
+interpreter       = "GNU APL 2.0 (built from the SHA-256-pinned GNU source tarball; NOT in fedora:43 dnf — A-APL-001/004). ISO/IEC 13751 'Extended APL'. Native-function (⎕FX) C++ FFI + ⎕FIO Berkeley sockets."
 
 [codec]
 # strategy: FFI-HYBRID (codec_strategy = "ffi"). Hand-rolled canonical CBOR VALUE
@@ -162,7 +162,7 @@ value_model       = "nested array (⊂ enclose / ⊃ disclose) with an integer m
 # shim; (3) run tests. The peer itself is launched by loading the workspace into apl.
 build_tool        = "make"                    # drives the native-fn shim g++ compile + codec build + tests; the .apl source is interpreted, not compiled
 build_command     = "make            # build libentitycore_codec (CMake) + compile src/ext/ec_native.cc -> ec_native.so"
-compile_flags     = "g++ -shared -fPIC -std=gnu++17 -I$(APL_SRC) (native-fn shim; APL_SRC=/opt/apl-1.9/src, the retained source tree)"
+compile_flags     = "g++ -shared -fPIC -std=gnu++17 -I$(APL_SRC) (native-fn shim; APL_SRC=/opt/apl-2.0/src, the retained source tree)"
 link_flags        = "-L<codec-build-dir> -lentitycore_codec (native-fn shim; apl resolves its own symbols at ⎕FX load via -export-dynamic)"
 run_command       = "apl --script -f bin/peer.apl --   # load the workspace + enter the ⎕FIO select loop"
 test_command      = "make test       # hand-rolled conformance corpus driver (test/conformance.apl) + unit suites"
@@ -223,19 +223,19 @@ silent_double_promotion = true                # A-APL-003: at/above 2^63 APL SIL
 octet_array_carrier     = true                # A-APL-002: the uint64 tower [2^63,2^64-1] lives as an 8-octet big-endian int64-cell VECTOR end-to-end; NEVER 256⊥'d into a scalar. The array IS the fixed-width carrier.
 no_native_float_bits    = true                # A-APL-005: APL has NO bit-reinterpret primitive (no `transfer`); f64/f32 IEEE bit access is hand-rolled arithmetic (Rexx-family) or an ec_* native-fn helper.
 native_fn_ffi           = true                # crypto/framing/base58 bind libentitycore_codec via a GNU APL NATIVE FUNCTION (`soname ⎕FX funname`) C++ shim; apl -export-dynamic resolves its symbols at load. Verified in-container (strlen probe; ec_* spike separately).
-retained_apl_source     = true                # A-APL-009: native-fn shims MUST compile against apl's source-tree headers (Value.hh/Cell.hh/…); `make install` ships only libapl.h → the toolchain image RETAINS /opt/apl-1.9.
+retained_apl_source     = true                # A-APL-009: native-fn shims MUST compile against apl's source-tree headers (Value.hh/Cell.hh/…); `make install` ships only libapl.h → the toolchain image RETAINS /opt/apl-2.0.
 qfio_native_sockets     = true                # A-APL-006: sockets ride GNU APL's ⎕FIO Berkeley-socket family NATIVELY — NO C net-shim (unlike COBOL/Fortran). Runs without --safe.
 case_sensitive_names    = true                # APL is case-sensitive; primitives are glyphs, only user names are named. PascalCase fns / camelCase vars / UPPERCASE consts (A-APL-007).
 tagged_array_value      = true                # A-APL-011: APL arrays do NOT carry the CBOR major type; the value model is a nested array with an explicit integer discriminant cell (int-vs-float AND byte-vs-text intent explicit — never inferred from APL storage).
 interpreted_no_static_gate = true             # INTERPRETED: no compile-time type gate on the .apl source (unlike Fortran's gfortran static gate); errors surface at runtime → the hand-rolled harness + conformance corpus are the gate.
-apl_version             = "GNU APL 1.9 (ISO/IEC 13751 Extended APL; built from pinned GNU source, not fedora dnf)"
+apl_version             = "GNU APL 2.0 (ISO/IEC 13751 Extended APL; built from pinned GNU source, not fedora dnf)"
 
 [deps]
 # Exact pins (S11; all ≥ 30 days old at 2026-07-12). Toolchain pins mirrored in
 # containers/apl-toolchain/Containerfile. Third-party RUNTIME surface: GNU APL
 # (interpreter, source-built) + libentitycore_codec (crypto floor .so) + the native-
 # fn shim (built here). CBOR/varint hand-rolled pure APL; base58/peer-id ride C-ABI.
-gnu_apl           = "1.9 (2024-06-29; sha256 291867f1b1937693abb57be7d9a37618b0376e3e2709574854a7bbe52bb28eb8) — built from ftp.gnu.org GNU source; NOT in fedora dnf (A-APL-001). apl-2.0 (2026-06-24) DECLINED: only ~18d old, violates the S11 30-day floor (A-APL-004)."
+gnu_apl           = "2.0 (2026-06-24; sha256 24bbb744fce47e62837234a053bdeecee51b9ea61c82c79f7cc191bc6a54c0a1) — built from ftp.gnu.org GNU source; NOT in fedora dnf (A-APL-001). Authored on 1.9 (sha256 291867f1…), with 2.0 declined at authoring as too new; re-pinned when GNU withdrew 1.9, and every gate re-run green on 2.0 (A-APL-004)."
 gcc               = "15.2.1 (fedora:43) — builds GNU APL, the native-fn shim, and lowers the C-ABI codec"
 libentitycore_codec = "C-ABI 1.1"             # the crypto floor .so (pinned at the ffi-generator layer). The native-fn shim links it.
 libsodium         = "1.0.22 (image-provided, fedora:43) — statically + privately linked into libentitycore_codec by its CMake"

@@ -12,10 +12,10 @@
 # THE SUCCESS MARKER IS THE RENDERED RESULT, NOT THE WORD "PASS". A ucm transcript ECHOES
 # ITS OWN SOURCE, so grepping the output for PASS/FAIL matches the checker's own definition
 # and is green whatever happened (the standing lesson from the 2026-09-02 S2 sweep). The
-# transcript ends `run smokeMain` -> "SMOKE 30/30"; that string is the verdict.
+# transcript ends `run smokeMain` -> "SMOKE 32/32"; that string is the verdict.
 #
 # ⛔ THE COUNT IS THE FLOOR, AND IT IS THE ONLY THING MEASURING §1.4's PD-2 GATE.
-# `SMOKE_EXPECTED` is an EXACT match, not a ">= 8": 19 of the 30 cases are the local PD-2
+# `SMOKE_EXPECTED` is an EXACT match, not a ">= 8": 21 of the 32 cases are the local PD-2
 # unit suite, whose defect class is WIRE-INVISIBLE (§6.8 — "both readings produce a
 # well-formed response and differ only in which authority was consulted"), so the oracle's
 # `dispatch_outbound_*` checks going green is NOT evidence for them and no census can stand
@@ -26,7 +26,7 @@
 #   ./run-s3.sh
 set -euo pipefail
 
-SMOKE_EXPECTED="${SMOKE_EXPECTED:-SMOKE 30/30}"
+SMOKE_EXPECTED="${SMOKE_EXPECTED:-SMOKE 32/32}"
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"

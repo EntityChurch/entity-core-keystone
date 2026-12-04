@@ -52,7 +52,7 @@ LOOPBACK='cargo test --release --offline --test loopback -- --nocapture'
 # selects nothing, so "rc == 0" alone certifies an empty run. Raise PD2_FLOOR when adding a
 # `pd2_` test; never lower it to make a red run green.
 PD2='
-PD2_FLOOR=26
+PD2_FLOOR=27
 set +e
 out=$(cargo test --release --offline --lib pd2_ -- --nocapture 2>&1)
 rc=$?

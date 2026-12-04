@@ -14,10 +14,12 @@
 \   R3  peer-relative-of — with the ABSOLUTE non-peer-id first segment, not the inert case
 \   R4  grant-path-for — both spellings, and a READ-BACK of what bootstrap actually bound
 \   R5  the own-grant fail-closed branch, driven by UNBINDING the grant
-\   R6  the credential resolves out of the merged bundle; dropping its signature breaks it
+\   R6  the credential resolves out of the merged bundle; dropping its signature breaks it;
+\       and bundle-build itself supplies OUR identity (C20), driven with an empty `included`
 \   R7  both arms of the parameterized root (refusal AND acceptance)
 \   R8  three cases: quorum verifies locally · refused in the target frame · single-sig relaxes
-\   R9  the relaxation, with a clause-1 fixture that is SELF-minted (a foreign one proves it)
+\   R9  the relaxation, with a clause-1 fixture that is SELF-minted (a foreign one proves it),
+\       and clause 3 (revocation): bound -> refused, unbound -> relaxes again
 \   R10 COMPOSE · one BYPASS row PER DIMENSION · AMBIENT · quorum · and two ALLOW controls
 \   R11 all three target_peer inputs, including the peer-relative one
 \   R12 the ambient arm's EXECUTE omits `capability` entirely
@@ -353,7 +355,25 @@ create tb2 256 allot
   credB set-nosig
   credB 2@ drop incB-addr incB-len incB-n id-peerid pidB 2@ verify-chain-rooted-at
     VERDICT-ALLOW <>
-    s" R6 ⭐: drop the cap signature from the bundle and the chain becomes unverifiable" check ;
+    s" R6 ⭐: drop the cap signature from the bundle and the chain becomes unverifiable" check
+  \ C20 THROUGH bundle-build ITSELF. set1's `peers-in` stands in for the line that adds OUR
+  \ identity, so every row above stays green with that line deleted (planted 2026-10-25: 55/55).
+  \ Here the inbound `included` is EMPTY and the carriers are exactly what a counterpart ships —
+  \ the credential, the target's identity, the signature — so the grantee (us) resolves only if
+  \ bundle-build supplied it.
+  credB 2@ drop rc-cap !
+  peerB @ rg-ents !  1 rg-n !
+  credB-sig 2@ drop rs-ents !  1 rs-n !
+  0 incA-n !
+  incA-addr incA-len incA-n bundle-build
+  credB 2@ drop bundle-addr bundle-len bundle-n id-peerid pidB 2@ target-minted-relaxation nip
+    s" C20/R6 ⭐: bundle-build supplies OUR identity — a credential minted for us relaxes with an EMPTY inbound included" check
+  0 rc-cap !  0 rg-n !  0 rs-n ! ;
+
+\ rev-path-of ( ent -- pa pu )  where cap-revoke binds a marker for this entity's hash.
+create rvhex 160 allot
+: rev-path-of { e -- pa pu }
+  e ent-hash rvhex hexlc { xa xu }  s" revocations/" xa xu cap-abs2 ;
 
 \ ══ R9 — the relaxation, fail-closed per clause ══
 : t-relaxation ( -- )
@@ -373,7 +393,18 @@ create tb2 256 allot
   set-quorum
   msTok 2@ drop incB-addr incB-len incB-n id-peerid pidB 2@ target-minted-relaxation
     nip 0=
-    s" R9/R8: a K-of-N-rooted credential relaxes nothing" check ;
+    s" R9/R8: a K-of-N-rooted credential relaxes nothing" check
+  \ Clause 3 (§5.1 revocation). verify-link does NOT check revocation on this peer, so clause 3
+  \ is NOT discharged inside the walk (C27) and is a live guard of its own — which had no row
+  \ (planted away 2026-10-25: 55/55). The antecedent is the first row of this word (credB
+  \ relaxes); the marker is then bound on credB's OWN hash, and unbinding it must restore the
+  \ relaxation, so the refusal is attributable to the marker and the store is left as found.
+  credB 2@ drop rev-path-of  peerB @ peerB-len @  store-bind
+  credB credB-sig relax-of nip 0=
+    s" R9 ⭐: a REVOKED target-minted credential relaxes nothing (clause 3)" check
+  credB 2@ drop rev-path-of store-unbind
+  credB credB-sig relax-of nip
+    s" R9: ... and the same credential relaxes again once the marker is unbound" check ;
 
 \ ══ R10 — the four-dimension gate ══
 \ ⭐ ONE BYPASS ROW PER DIMENSION, and each row WIDENS every dimension it is not testing.
@@ -471,7 +502,7 @@ create tb2 256 allot
 \ pass == total and exits 0 — the shape recorded on smalltalk, whose make targets each printed
 \ their own verdict while nothing read it. `swift` took the floor route and `prolog` the
 \ exit-code route; this takes both, because there is no wire-observable surface to fall back on.
-55 constant PD2-FLOOR
+58 constant PD2-FLOOR
 
 : run-pd2 ( -- )
   0 pass ! 0 total !
@@ -481,7 +512,7 @@ create tb2 256 allot
   t-quorum  t-bundle  t-relaxation  t-gate  t-ambient-exec  t-handler
   cr ." PD2 " pass @ 0 .r ." /" total @ 0 .r cr
   total @ PD2-FLOOR < if
-    ." PD2 FLOOR NOT MET: expected at least " PD2-FLOOR 0 .r ." cases, ran " total @ 0 .r cr
+    ." PD2 FLOOR NOT MET: expected at least " PD2-FLOOR 0 .r ."  cases, ran " total @ 0 .r cr
     1 (bye)
   then
   pass @ total @ = if 0 else 1 then (bye) ;

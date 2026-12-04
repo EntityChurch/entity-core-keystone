@@ -142,7 +142,45 @@ Legend: **[decision]** a build/profile choice · **[finding]** something the sub
   with the operation hardcoded Dimension 2's BYPASS row could never be driven from the wire. This
   is the one change in the sweep with wire-visible potential; `c` already behaves this way.
 
-  **Owed: a census.** Everything above is verified by READING plus the offline `pd2-test`
-  assertions. The recipe's own meta-lesson applies — `io` passed 96 of its own cases and 29 of 29
-  planted defects and still crashed on the wire. A worker's green suite is not a measurement, and
-  `spec_pin` does not move on this entry.
+  **Verified 2026-10-25 — assembled, run, planted, censused.** *(This paragraph used to read
+  "Owed: a census … verified by READING plus the offline `pd2-test` assertions". The assertions
+  had in fact never run: nothing was assembled during the sweep.)*
+
+  - **First assembly.** `dispatch.wat`, `host.wat` and the other modules assembled and validated
+    clean on the first try. `pd2-test` did NOT: it exited **50** (case 50, the R7 acceptance arm)
+    because of **two fixture-layout defects in the test, not in the peer** — every fixture length
+    was stored at `ch+4`, INSIDE its own 33-byte content hash, and every chain entity sat `0x100`
+    below its hash while a capability token is ~313 bytes. Both corrupted the leaf key, so
+    `$included_find_by_key` missed at the first link. Traced by instrumenting a scratch copy
+    (a miss was a key match whose §3.1 bind failed; the recomputed hash diverged at byte 4). Lengths
+    now sit at `ch+0x40` and entities in their own 1 KiB slots. Static analysis cannot see either.
+  - **R16 now carries both mechanisms (C10).** The sweep wired the exit code only. Every expect now
+    counts itself, the module prints `pd2-test: CASES <n>`, and `run-s2.sh` holds it to a floor of
+    **31** (read from a file, not a pipe — C33). `./run-s2.sh`: all five gates rc=0, `pd2-test`
+    **31/31 at floor 31**.
+  - **Two cases added because a plant found a hole.** Deleting the peer_id root compare in
+    `$verify_cap_rooted_at` reddened NOTHING in 10–54: case 51 refuses a foreign root only in the
+    LOCAL frame, where the redundant identity-hash compare also catches it. **Case 55** (a
+    third-party C→L root walked in T's frame → refuse) and **case 65** (the same credential relaxes
+    nothing toward T) close it. The identity-hash compare itself remains unplantable by
+    construction — the same predicate through the bijection — and the site says so.
+  - **Plants, each in a scratch copy, first red case named** (every earlier case — antecedents
+    included — therefore green): drop D1 → **41** · drop D2 → **42** · drop D3 → **43** · D4 relaxes
+    unconditionally → **44** · drop the peer_id root compare → **55** · drop both root compares →
+    **51** · drop the R8 `$rootlocal` guard → **54** (53 green) · drop R9 clause 1 → **60** · drop
+    the identity-hash compare alone → **nothing** (by construction, above).
+  - **C32 planted on the wire, and it was INVISIBLE.** With the `--validate` block moved back above
+    the identity derivation, the scaffold grant was minted granted-by-all-zeroes and the full core
+    census was **byte-identical** to the clean one (`778 · 335P/336W/0F/107S`, all three reentry
+    checks PASS). The prediction above — that the zero grant "authorizes nothing" — was wrong for
+    this peer: R5 checked the grant's PRESENCE only, nothing read its `granter`, and the zero grant
+    gated exactly like the real one. **Fixed:** R5 now also refuses a grant whose `granter` is not
+    our identity hash (§6.8 "missing OR invalid"; the signature is still not verified — C7(a)).
+    Re-planted: `dispatch_outbound_reentry` and `t1_2_concurrent_reentry` go **FAIL**
+    (`778 · 333P/336W/2F/107S`); restored → clean.
+  - **Census @ `78db4a9`** (retired 778-check pin, executed set `7aa6f3de0c67…`, check-set gate
+    PASS, no `budget_exhausted`, default budget): **`778 · 335P/336W/0F/107S`, moved 0 of 778**
+    against the 2026-09-16 baseline. `validate_echo_dispatch`, `dispatch_outbound_reentry` and
+    `t1_2_concurrent_reentry` PASS. That set carries one check on this seam
+    (`dispatch_outbound_reentry`, the positive) — the PD-2 gate's refusals are measured by
+    `pd2-test` and by nothing in the pinned set. `spec_pin` moves in the batch, not here.

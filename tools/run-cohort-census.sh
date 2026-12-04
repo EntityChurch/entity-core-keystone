@@ -109,11 +109,12 @@ hostout_for() {
 # HOST. Passing the wrong form makes the peer's own oracle-existence preflight exit
 # 3 — which reads as "the probe is missing" and is really "the probe is somewhere
 # else". Derived from the script itself rather than from a second dispatch table.
-oracle_for() {
+oracle_for() {  # $1 = peer, $2 = binary (default $PROBE); directory is $ORACLE_SUB
+  local bin="${2:-$PROBE}" sub="${ORACLE_SUB:-s4-oracles}"
   if grep -q 'ORACLE:-\$REPO_ROOT' "$REPO_ROOT/protocol-generator/$1/run-s4.sh" 2>/dev/null; then
-    echo "$REPO_ROOT/output/s4-oracles/$PROBE"
+    echo "$REPO_ROOT/output/$sub/$bin"
   else
-    echo "/work/output/s4-oracles/$PROBE"
+    echo "/work/output/$sub/$bin"
   fi
 }
 
@@ -182,7 +183,8 @@ census_one() {
   local log="$LOGS/$peer.log"
   local jout; jout="$(jout_for "$peer")"
   echo "=== $peer starting $(date -u +%H:%M:%S) [dest=$DEST${SESSION:+ session=1}] ===" > "$log"
-  if [ "$DEST" = "probe" ]; then ORACLE="$(oracle_for "$peer")"; export ORACLE; fi
+  if [ "$DEST" = "probe" ]; then ORACLE="$(oracle_for "$peer")"; export ORACLE
+  elif [ -n "${CENSUS_PIN:-}" ]; then ORACLE="$(oracle_for "$peer" validate-peer)"; export ORACLE; fi
   # When this run started. Used below to tell "this run wrote a report" from "a report
   # from some EARLIER run is sitting there" -- see the STALE JSON branch.
   local t0; t0=$(date +%s)
@@ -486,9 +488,43 @@ CUR_REF="$(awk -F= '/^ref[ \t]*=/{gsub(/[ \t]/,"",$2); print $2; exit}' "$REPO_R
 # this script already runs it. But it catches it as "42 peers are not comparable",
 # which reads as a peer problem and sends you looking in the wrong place after a
 # multi-hour run. Ask the cheap question first, before spending the hours.
+#
+# CENSUS_PIN=<ref> — measure at a RETIRED pin (added 2026-10-25). The tier policy leaves
+# lower tiers behind the pin on purpose, and a backlog sweep is accepted against the set
+# its peers' tracked reports were measured at: `0 of N moved` against a different set is
+# not a statement. Before this, the only route was ORACLE=<other binary>, which the run
+# announced and then stamped the roster with the CURRENT ref anyway, and gated against the
+# current digest. This mode makes the retired ref the label, the stamp and the gate:
+#   * <ref> must be a `retired_ref_N` in oracle-pin.env, and its executed-set digest is
+#     resolved from there and handed to check-set-gate.py (CHECK_SET_EXPECT);
+#   * the oracle is output/s4-oracles-<ref>/ (build it with ORACLE_OUT=<that dir> REPIN=1
+#     ORACLE_REF=<ref> tools/oracle-bootstrap.sh), and its PROVENANCE commit must be <ref>;
+#   * the validator AND the reference peer come from that directory (refpeer.sh follows
+#     ORACLE). Exclusive with ORACLE= and with --probe.
+CENSUS_PIN="${CENSUS_PIN:-}"
+if [ -n "$CENSUS_PIN" ]; then
+  [ "$DEST" != "probe" ] || { echo "census: CENSUS_PIN and --probe are exclusive" >&2; exit 2; }
+  [ -z "${ORACLE:-}" ] || { echo "census: CENSUS_PIN and ORACLE= are exclusive" >&2; exit 2; }
+  RLINE="$(grep -E "^retired_ref_[0-9]+ *= *$CENSUS_PIN( |$)" "$REPO_ROOT/tools/oracle-pin.env" | head -1)"
+  [ -n "$RLINE" ] || { echo "census: CENSUS_PIN=$CENSUS_PIN is not a retired_ref in tools/oracle-pin.env" >&2; exit 2; }
+  PFX="$(printf '%s' "$RLINE" | sed -n 's/.*core_executed_check_set_digest \([0-9a-f]\{8,\}\).*/\1/p')"
+  CHECK_SET_EXPECT="$(awk -F'= *' -v p="$PFX" '/^retired_core_executed_check_set_digest/ { d=$2; sub(/ .*/, "", d); if (p != "" && index(d, p) == 1) { print d; exit } }' "$REPO_ROOT/tools/oracle-pin.env")"
+  [ "${#CHECK_SET_EXPECT}" -eq 64 ] || { echo "census: cannot resolve the executed-set digest for $CENSUS_PIN (prefix '${PFX:-none}')" >&2; exit 2; }
+  ORACLE_SUB="s4-oracles-$CENSUS_PIN"
+  PROV="$REPO_ROOT/output/$ORACLE_SUB/PROVENANCE.txt"
+  [ -f "$PROV" ] || { echo "census: no $PROV — build it: ORACLE_OUT=$REPO_ROOT/output/$ORACLE_SUB REPIN=1 ORACLE_REF=$CENSUS_PIN tools/oracle-bootstrap.sh" >&2; exit 3; }
+  HAVE_REF="$(awk -F'= *' '/^commit/{print $2; exit}' "$PROV" | awk '{print $1}')"
+  case "$HAVE_REF" in "$CENSUS_PIN"*) ;; *)
+    echo "census: ERROR output/$ORACLE_SUB holds $HAVE_REF, not $CENSUS_PIN — refusing to run." >&2; exit 3 ;; esac
+  CUR_REF="$CENSUS_PIN"
+  export CENSUS_PIN ORACLE_SUB CHECK_SET_EXPECT
+  echo "census: RETIRED PIN $CENSUS_PIN — oracle output/$ORACLE_SUB, expecting executed set ${CHECK_SET_EXPECT:0:8}…; the roster is stamped @ $CENSUS_PIN"
+fi
 PIN_CS="$(awk -F'= *' '/^check_set_digest/{print $2; exit}' "$REPO_ROOT/tools/oracle-pin.env" | awk '{print $1}')"
-PROV="$REPO_ROOT/output/s4-oracles/PROVENANCE.txt"
-if [ -n "$PIN_CS" ] && [ -f "$PROV" ]; then
+[ -z "$CENSUS_PIN" ] && PROV="$REPO_ROOT/output/s4-oracles/PROVENANCE.txt"
+if [ -n "$CENSUS_PIN" ]; then
+  :   # verified against its own retired entry above
+elif [ -n "$PIN_CS" ] && [ -f "$PROV" ]; then
   HAVE_CS="$(awk -F'= *' '/^check_set_digest/{print $2; exit}' "$PROV" | awk '{print $1}')"
   if [ -n "$HAVE_CS" ] && [ "$HAVE_CS" != "$PIN_CS" ]; then
     echo "census: ERROR the installed oracle is not the pinned oracle — refusing to run." >&2

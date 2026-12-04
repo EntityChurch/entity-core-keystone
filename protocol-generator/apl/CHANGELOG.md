@@ -43,6 +43,30 @@ and drivable (§7a.1's plural credential carriers).
 **No conformance number is claimed for this change.** It has not been built or censused here —
 the peer's `spec_pin` moves on the coordinator's census and per-check diff, never on this entry.
 
+### The sweep, executed — first run on GNU APL 2.0 (2026-10-25)
+
+The source above was written by reading alone; this is the first time it ran, and the first
+run of this peer on GNU APL 2.0 (the toolchain image was forced off 1.9 when GNU withdrew it).
+**No source change was needed** — every gate passed on its first execution:
+
+- S2: corpus `CONFORMANCE: ALL PASS (71/71)` + `UNIT: ALL PASS`.
+- S3: `SELFTEST: PASS (97/97)` at a floor of 97 + `SMOKE: PASS (5/5)`.
+- S4, executed check set `7aa6f3de0c67…`: **778 · 334P/337W/0F/107S**, not budget-exhausted,
+  and **no check's severity moved** (0 of 778) against this peer's pre-sweep measurement on the
+  same set. That set drives exactly one check on this seam (`dispatch_outbound_reentry`, the
+  positive case), so it is evidence that the gate does not over-deny the legitimate reentry —
+  nothing more. The PD-2 rule itself is measured only by the self-test.
+- The self-test was shown to have teeth by planting defects one at a time and restoring each:
+  deleting the multi-signature-root guard in `VerifyChainRootedAt` reddens exactly the two R8
+  rule rows (`R8 (b)` and the quorum-relaxes-nothing row) while both antecedents stay green;
+  dropping each of Dimensions 1, 2 and 3 from `CapCheckOutboundSubDispatch` reddens that
+  dimension's BYPASS row (Dimension 2 also the live wire bypass); an unconditional
+  Dimension-4 relaxation reddens only the D4 row; skipping the absent-`peers` default reddens
+  the D4, AMBIENT and wire-ambient rows; removing the relaxation's clause 1 reddens only the
+  self-minted discriminator; widening the scaffold grant to `operations = *` reddens the R14
+  value row and both D2 bypass rows; and dropping a test function trips the check-count floor.
+- `Makefile`'s default `APL_ROOT` now names `/opt/apl-2.0` (the image's `ENV` already did).
+
 ## [0.1.0-pre] — 2026-07-12
 
 First pre-release. **Tracks ENTITY-CORE-PROTOCOL v0.8.0 (V8)** (core wire byte-unchanged

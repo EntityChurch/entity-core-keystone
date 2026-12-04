@@ -47,7 +47,9 @@
 ;;        also carries the credential in the parent envelope, so a peer building the bundle with
 ;;        the wrong keys still passes the wire probe, working off a copy nobody put there.
 ;;
-;; EXIT CODES (0 = PASS; the code IS the assert id):
+;; EXIT CODES (0 = PASS; the code IS the assert id). On PASS the module's last line is
+;; `pd2-test: CASES <n>`, every expect having counted itself; run-s2.sh holds n to a FLOOR, so a
+;; DELETED case reddens the gate as surely as a broken one (recipe C10 — both mechanisms).
 ;;    1  fixture: seed_to_pubkey / format_peer_id / identity_hash failed
 ;;   10  R3 peer-relative input not returned unchanged            [INERT — see header]
 ;;   11  R3 ABSOLUTE non-peer-id first segment was stripped       [THE DISCRIMINATOR]
@@ -73,11 +75,13 @@
 ;;   52  R7 self-minted root refused in the LOCAL frame  [the default path must still accept]
 ;;   53  R8(a) the quorum did NOT verify in the LOCAL frame  [ANTECEDENT]
 ;;   54  R8(b) the quorum was ACCEPTED in the TARGET frame   [THE RULE]
+;;   55  R7 a THIRD-PARTY-minted root (C→L) was accepted in the TARGET frame   [ROOT TRUST]
 ;;   60  R9 clause 1: target == local relaxed something
 ;;   61  R9 a valid target-minted credential relaxed nothing
 ;;   62  R9 absent `peers` did not answer "the target itself" (scope should be 0)
 ;;   63  R9 clause 4: a credential granted to SOMEONE ELSE relaxed something
 ;;   64  R6/R9 a chain whose cap signature is missing from the bundle relaxed something
+;;   65  R9 clause 2: a THIRD-PARTY-minted credential (C→L) relaxed Dimension 4 toward T
 
 (module
   (import "codec" "memory" (memory 17))
@@ -107,6 +111,7 @@
   (import "dispatch" "check_outbound_sub_dispatch"
           (func $gate (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (import "wasi_snapshot_preview1" "fd_write"  (func $fd_write (param i32 i32 i32 i32) (result i32)))
 
   ;; Three distinct seeds → three distinct identities. L is the LOCAL peer (it takes the peer's
   ;; own 0x420000/0x420200/0x440000 slots, exactly as host.wat sets them at startup).
@@ -120,6 +125,7 @@
   (data $u_hother "system/handler/system/tree")                   ;; 26
   (data $u_put    "put")                                          ;; 3
   (data $u_gkey   "system/capability/grants/system/validate/echo") ;; 45
+  (data $u_cases  "pd2-test: CASES ")                             ;; 16
 
   ;; ── memory map, all inside 0x470000..0x47FFFF (between dispatch's rodata, which ends at
   ;; ── 0x466D40, and host.wat's event-loop tables at 0x480000 — neither of which this unit
@@ -132,20 +138,36 @@
   ;;   0x470500 peerL entity (+len @0x4705C0)
   ;;   0x470600 peerT entity (+len @0x4706C0)
   ;;   0x470700 peerC entity (+len @0x4707C0)
-  ;;   0x470800 credT (T→L)  ch @0x470900 len @0x470904     0x470A00 sigT  ch @0x470B00 len @0x470B04
-  ;;   0x470C00 credL (L→L)  ch @0x470D00 len @0x470D04     0x470E00 sigL  ch @0x470F00 len @0x470F04
-  ;;   0x471000 credQ (K-of-2 [L,T] → L) ch @0x471100 len @0x471104
-  ;;   0x471200 sigQL ch @0x471300 len @0x471304   0x471400 sigQT ch @0x471500 len @0x471504
-  ;;   0x471600 credX (T→C)  ch @0x471700 len @0x471704     0x471800 sigX  ch @0x471900 len @0x471904
+  ;;   content hashes + lengths of the chain fixtures (each entity lives in its own 1 KiB slot
+  ;;   in 0x479000.., below):
+  ;;     credT (T→L) ch @0x470900 len @0x470940     sigT  ch @0x470B00 len @0x470B40
+  ;;     credL (L→L) ch @0x470D00 len @0x470D40     sigL  ch @0x470F00 len @0x470F40
+  ;;     credQ (K-of-2 [L,T] → L) ch @0x471100 len @0x471140
+  ;;     sigQL ch @0x471300 len @0x471340           sigQT ch @0x471500 len @0x471540
+  ;;     credX (T→C) ch @0x471700 len @0x471740     sigX  ch @0x471900 len @0x471940
+  ;;     credC (C→L) ch @0x471B00 len @0x471B40     sigC  ch @0x471D00 len @0x471D40
+  ;;   ⚠ TWO LAYOUT DEFECTS, found 2026-10-25 by the first ASSEMBLED run (the sweep authored this
+  ;;   file from static analysis only, which cannot see either). Both made case 50 fail at the
+  ;;   very first link, with $included_find_by_key MISSING because the bundle filed the leaf
+  ;;   under a key it no longer hashed to:
+  ;;     (1) each length was stored at ch+4 — INSIDE its own 33-byte content hash — so storing
+  ;;         the length overwrote hash bytes 4..7 after the hash had been computed;
+  ;;     (2) each entity sat 0x100 below its hash (credT at 0x470800), and a capability token
+  ;;         entity is ~313 bytes (credQ more), so writing it overran the hash too.
+  ;;   Lengths now live at ch+0x40 and entities in their own 1 KiB slots.
   ;;   0x472000 bundle build table (12 B/slot)
   ;;   0x472100 bundleT   0x473000 bundleL   0x474000 bundleQ   0x475000 bundleX   0x476000 bundleNS
   ;;   0x477000 narrow grant   0x477400 grant with an explicit `peers`
   ;;   0x477800 relax scope {include:[pidT]}   0x477C00 relax scope {include:[pidC]}
-  ;;   0x478000 uri/path literals   0x478200.. runtime-built uris
+  ;;   0x478000 uri/path literals   0x478200.. runtime-built uris (4 × 0x200)
+  ;;   0x479000 credT  0x479400 sigT  0x479800 credL  0x479C00 sigL
+  ;;   0x47A000 credQ  0x47A400 sigQL 0x47A800 sigQT  0x47AC00 credX  0x47B000 sigX   (1 KiB each)
+  ;;   0x47B400 credC  0x47B800 sigC   0x47C000 bundleCF (L, C, credC, sigC)
   ;;   0x47D000 peer_relative_of out   0x47D400 / 0x47D800 grant_path_for outs
   ;;   0x47DC00 extract_peer_of out (+len @0x47DC80)
   ;;   0x47E000 mk_peer staging   0x47E400 sig64 staging   0x47E800 mk_sig staging
   ;;   0x47EC00 mk_cred staging   0x47F000 verify_cap_rooted_at throwaway `out`
+  ;;   0x47FC00 the CASES report line   0x47FD00 its iovec
 
   ;; the {data,type,content_hash} nested-entity shape, byte-identical to dispatch's $w_entity
   ;; (which is internal). Canonical key order: data(4) < type(4) < content_hash(12).
@@ -155,13 +177,42 @@
     (call $w_text (i32.const 0x460020) (i32.const 4))  (call $w_text  (local.get $tp) (local.get $tl))
     (call $w_text (i32.const 0x460030) (i32.const 12)) (call $w_bstr  (local.get $ch) (i32.const 33)))
 
+  ;; THE CASE COUNT — the second of R16's two mechanisms (recipe C10). The exit code catches a
+  ;; case that BREAKS; it cannot catch a case that is DELETED, because nothing goes red and the
+  ;; module still exits 0. So every expect counts itself, and _start's last act is to print
+  ;;   pd2-test: CASES <n>
+  ;; which run-s2.sh holds to a FLOOR. The floor lives in the harness, not here (C33): a floor
+  ;; in the file whose cases it counts is edited in the same diff that deletes the case.
+  (global $cases (mut i32) (i32.const 0))
   (func $expect_eq (param $got i32) (param $gl i32) (param $want i32) (param $wl i32) (param $code i32)
+    (global.set $cases (i32.add (global.get $cases) (i32.const 1)))
     (if (i32.eqz (call $streq (local.get $got) (local.get $gl) (local.get $want) (local.get $wl)))
       (then (call $exit (local.get $code)))))
   (func $expect1 (param $v i32) (param $code i32)
+    (global.set $cases (i32.add (global.get $cases) (i32.const 1)))
     (if (i32.eqz (local.get $v)) (then (call $exit (local.get $code)))))
   (func $expect0 (param $v i32) (param $code i32)
+    (global.set $cases (i32.add (global.get $cases) (i32.const 1)))
     (if (local.get $v) (then (call $exit (local.get $code)))))
+
+  ;; write "pd2-test: CASES <n>\n" to stdout (n < 1000). Staging at 0x47FC00, iovec at 0x47FD00.
+  (func $report_cases
+    (local $p i32) (local $n i32)
+    (memory.init $u_cases (i32.const 0x47FC00) (i32.const 0) (i32.const 16))
+    (local.set $p (i32.const 0x47FC10))
+    (local.set $n (global.get $cases))
+    (if (i32.ge_u (local.get $n) (i32.const 100))
+      (then (i32.store8 (local.get $p) (i32.add (i32.const 0x30) (i32.div_u (local.get $n) (i32.const 100))))
+            (local.set $p (i32.add (local.get $p) (i32.const 1)))))
+    (if (i32.ge_u (local.get $n) (i32.const 10))
+      (then (i32.store8 (local.get $p) (i32.add (i32.const 0x30)
+                          (i32.rem_u (i32.div_u (local.get $n) (i32.const 10)) (i32.const 10))))
+            (local.set $p (i32.add (local.get $p) (i32.const 1)))))
+    (i32.store8 (local.get $p) (i32.add (i32.const 0x30) (i32.rem_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.add (local.get $p) (i32.const 1)) (i32.const 0x0a))
+    (i32.store (i32.const 0x47FD00) (i32.const 0x47FC00))
+    (i32.store (i32.const 0x47FD04) (i32.sub (i32.add (local.get $p) (i32.const 2)) (i32.const 0x47FC00)))
+    (drop (call $fd_write (i32.const 1) (i32.const 0x47FD00) (i32.const 1) (i32.const 0x47FD08))))
 
   ;; system/peer ENTITY for the pubkey at $pub: identity hash → $idh (33), entity → $ent.
   ;; Returns the entity length. The key `included` will file it under IS $idh, so
@@ -313,7 +364,7 @@
     (local $n i32) (local $m i32) (local $lpl i32) (local $tpl i32) (local $cpl i32)
     (local $bT i32) (local $bL i32) (local $bQ i32) (local $bX i32) (local $bNS i32)
     (local $gN i32) (local $gP i32) (local $sT i32) (local $sC i32)
-    (local $uA i32) (local $uB i32) (local $uC i32) (local $uD i32) (local $k i32)
+    (local $uA i32) (local $uB i32) (local $uC i32) (local $uD i32) (local $k i32) (local $bCF i32)
     ;; 256 pages = 16 MiB. COUPLED TO dispatch.wat's MEMORY MAP: it keeps its store index at
     ;; 0xA00000 and grows the entity arena upward from 0xA10000, so a smaller grow runs off the
     ;; end on the first store write with an out-of-bounds trap that has no code-table entry and
@@ -491,15 +542,15 @@
 
     ;; ── R7 / R8 · the chain, in two frames ───────────────────────────────────────────────
     ;; credT: minted BY T, granted TO L — the genuine reentry credential.
-    (i32.store (i32.const 0x470904) (call $mk_cred (i32.const 0x440000) (i32.const 0x470200) (i32.const 0)
+    (i32.store (i32.const 0x470940) (call $mk_cred (i32.const 0x440000) (i32.const 0x470200) (i32.const 0)
                                                    (i32.const 0) (i32.const 0)
-                                                   (i32.const 0x470900) (i32.const 0x470800)))
-    (i32.store (i32.const 0x470B04) (call $mk_sig (i32.const 0x470020) (i32.const 0x470200) (i32.const 0x470900)
-                                                  (i32.const 0x470B00) (i32.const 0x470A00)))
+                                                   (i32.const 0x470900) (i32.const 0x479000)))
+    (i32.store (i32.const 0x470B40) (call $mk_sig (i32.const 0x470020) (i32.const 0x470200) (i32.const 0x470900)
+                                                  (i32.const 0x470B00) (i32.const 0x479400)))
     (call $bt (i32.const 0) (i32.const 0x440000) (i32.const 0x470500) (i32.load (i32.const 0x4705C0)))   ;; peer L
     (call $bt (i32.const 1) (i32.const 0x470200) (i32.const 0x470600) (i32.load (i32.const 0x4706C0)))   ;; peer T
-    (call $bt (i32.const 2) (i32.const 0x470900) (i32.const 0x470800) (i32.load (i32.const 0x470904)))   ;; credT
-    (call $bt (i32.const 3) (i32.const 0x470B00) (i32.const 0x470A00) (i32.load (i32.const 0x470B04)))   ;; sigT
+    (call $bt (i32.const 2) (i32.const 0x470900) (i32.const 0x479000) (i32.load (i32.const 0x470940)))   ;; credT
+    (call $bt (i32.const 3) (i32.const 0x470B00) (i32.const 0x479400) (i32.load (i32.const 0x470B40)))   ;; sigT
     (local.set $bT (call $mk_bundle (i32.const 4) (i32.const 0x472100)))
     ;; 50 — THE ACCEPTANCE ARM. Rooted at T, the target-minted chain verifies end to end. Without
     ;;      this case the refusal at 51 is satisfied by a stub that denies everything — the arm
@@ -515,13 +566,13 @@
                                         (i32.const 0x47F000) (i32.const 0x462400) (i32.const 0)) (i32.const 51))
     ;; 52 — and the DEFAULT path is unchanged: a self-minted root still verifies in the local
     ;;      frame. This is the regression guard on the parameterization itself.
-    (i32.store (i32.const 0x470D04) (call $mk_cred (i32.const 0x440000) (i32.const 0x440000) (i32.const 0)
+    (i32.store (i32.const 0x470D40) (call $mk_cred (i32.const 0x440000) (i32.const 0x440000) (i32.const 0)
                                                    (i32.const 0) (i32.const 0)
-                                                   (i32.const 0x470D00) (i32.const 0x470C00)))
-    (i32.store (i32.const 0x470F04) (call $mk_sig (i32.const 0x420000) (i32.const 0x440000) (i32.const 0x470D00)
-                                                  (i32.const 0x470F00) (i32.const 0x470E00)))
-    (call $bt (i32.const 2) (i32.const 0x470D00) (i32.const 0x470C00) (i32.load (i32.const 0x470D04)))
-    (call $bt (i32.const 3) (i32.const 0x470F00) (i32.const 0x470E00) (i32.load (i32.const 0x470F04)))
+                                                   (i32.const 0x470D00) (i32.const 0x479800)))
+    (i32.store (i32.const 0x470F40) (call $mk_sig (i32.const 0x420000) (i32.const 0x440000) (i32.const 0x470D00)
+                                                  (i32.const 0x470F00) (i32.const 0x479C00)))
+    (call $bt (i32.const 2) (i32.const 0x470D00) (i32.const 0x479800) (i32.load (i32.const 0x470D40)))
+    (call $bt (i32.const 3) (i32.const 0x470F00) (i32.const 0x479C00) (i32.load (i32.const 0x470F40)))
     (local.set $bL (call $mk_bundle (i32.const 4) (i32.const 0x473000)))
     (call $expect0 (call $verify_rooted (i32.const 0x470D00) (i32.const 0x440000) (local.get $bL)
                                         (i32.const 0x420200) (local.get $lpl)
@@ -530,16 +581,16 @@
     ;; ⭐ The target GENUINELY CO-SIGNED this root. That is the discriminating input: a probe that
     ;; only drives "listed but not signed" finds the root refused by §5.5's M6 and wrongly
     ;; concludes the R8 branch is sound.
-    (i32.store (i32.const 0x471104) (call $mk_cred (i32.const 0x440000) (i32.const 0) (i32.const 1)
+    (i32.store (i32.const 0x471140) (call $mk_cred (i32.const 0x440000) (i32.const 0) (i32.const 1)
                                                    (i32.const 0x440000) (i32.const 0x470200)
-                                                   (i32.const 0x471100) (i32.const 0x471000)))
-    (i32.store (i32.const 0x471304) (call $mk_sig (i32.const 0x420000) (i32.const 0x440000) (i32.const 0x471100)
-                                                  (i32.const 0x471300) (i32.const 0x471200)))
-    (i32.store (i32.const 0x471504) (call $mk_sig (i32.const 0x470020) (i32.const 0x470200) (i32.const 0x471100)
-                                                  (i32.const 0x471500) (i32.const 0x471400)))
-    (call $bt (i32.const 2) (i32.const 0x471100) (i32.const 0x471000) (i32.load (i32.const 0x471104)))
-    (call $bt (i32.const 3) (i32.const 0x471300) (i32.const 0x471200) (i32.load (i32.const 0x471304)))
-    (call $bt (i32.const 4) (i32.const 0x471500) (i32.const 0x471400) (i32.load (i32.const 0x471504)))
+                                                   (i32.const 0x471100) (i32.const 0x47A000)))
+    (i32.store (i32.const 0x471340) (call $mk_sig (i32.const 0x420000) (i32.const 0x440000) (i32.const 0x471100)
+                                                  (i32.const 0x471300) (i32.const 0x47A400)))
+    (i32.store (i32.const 0x471540) (call $mk_sig (i32.const 0x470020) (i32.const 0x470200) (i32.const 0x471100)
+                                                  (i32.const 0x471500) (i32.const 0x47A800)))
+    (call $bt (i32.const 2) (i32.const 0x471100) (i32.const 0x47A000) (i32.load (i32.const 0x471140)))
+    (call $bt (i32.const 3) (i32.const 0x471300) (i32.const 0x47A400) (i32.load (i32.const 0x471340)))
+    (call $bt (i32.const 4) (i32.const 0x471500) (i32.const 0x47A800) (i32.load (i32.const 0x471540)))
     (local.set $bQ (call $mk_bundle (i32.const 5) (i32.const 0x474000)))
     ;; 53 — (a) THE ANTECEDENT: the same quorum DOES verify in the LOCAL frame. §5.5's M6 is
     ;;      satisfied — the frame peer is among the signers and has signed.
@@ -556,6 +607,26 @@
     (call $expect1 (call $verify_rooted (i32.const 0x471100) (i32.const 0x440000) (local.get $bQ)
                                         (i32.const 0x470300) (local.get $tpl)
                                         (i32.const 0x47F000) (i32.const 0x462400) (i32.const 0)) (i32.const 54))
+    ;; 55 — ROOT TRUST IN THE TARGET FRAME, which nothing above isolates. 51 refuses a foreign root
+    ;;      only in the LOCAL frame, where $verify_cap_rooted_at keeps a second, redundant test (the
+    ;;      identity-hash compare under $rootlocal), so deleting the peer_id root compare left 50-54
+    ;;      ALL GREEN — measured 2026-10-25 by planting it away. The discriminating input is a chain
+    ;;      that is valid in every other respect, minted by a THIRD party C and granted to us, walked
+    ;;      in T's frame: only the root compare can refuse it. 50 is its antecedent (same shape,
+    ;;      minted by T, accepted).
+    (i32.store (i32.const 0x471B40) (call $mk_cred (i32.const 0x440000) (i32.const 0x470240) (i32.const 0)
+                                                   (i32.const 0) (i32.const 0)
+                                                   (i32.const 0x471B00) (i32.const 0x47B400)))
+    (i32.store (i32.const 0x471D40) (call $mk_sig (i32.const 0x470040) (i32.const 0x470240) (i32.const 0x471B00)
+                                                  (i32.const 0x471D00) (i32.const 0x47B800)))
+    (call $bt (i32.const 0) (i32.const 0x440000) (i32.const 0x470500) (i32.load (i32.const 0x4705C0)))   ;; peer L
+    (call $bt (i32.const 1) (i32.const 0x470240) (i32.const 0x470700) (i32.load (i32.const 0x4707C0)))   ;; peer C
+    (call $bt (i32.const 2) (i32.const 0x471B00) (i32.const 0x47B400) (i32.load (i32.const 0x471B40)))   ;; credC
+    (call $bt (i32.const 3) (i32.const 0x471D00) (i32.const 0x47B800) (i32.load (i32.const 0x471D40)))   ;; sigC
+    (local.set $bCF (call $mk_bundle (i32.const 4) (i32.const 0x47C000)))
+    (call $expect1 (call $verify_rooted (i32.const 0x471B00) (i32.const 0x440000) (local.get $bCF)
+                                        (i32.const 0x470300) (local.get $tpl)
+                                        (i32.const 0x47F000) (i32.const 0x462400) (i32.const 0)) (i32.const 55))
 
     ;; ── R9 · the relaxation, clause by clause ────────────────────────────────────────────
     ;; 60 — clause 1: target == local relaxes NOTHING. ⚠ UNOBSERVABLE WITH A FOREIGN-MINTED
@@ -572,13 +643,13 @@
     ;;      present conflation in the direction that REFUSES A VALID REENTRY.
     (call $expect0 (global.get $g_relaxp) (i32.const 62))
     ;; 63 — clause 4: a credential minted by T but granted to C relaxes NOTHING for us.
-    (i32.store (i32.const 0x471704) (call $mk_cred (i32.const 0x470240) (i32.const 0x470200) (i32.const 0)
+    (i32.store (i32.const 0x471740) (call $mk_cred (i32.const 0x470240) (i32.const 0x470200) (i32.const 0)
                                                    (i32.const 0) (i32.const 0)
-                                                   (i32.const 0x471700) (i32.const 0x471600)))
-    (i32.store (i32.const 0x471904) (call $mk_sig (i32.const 0x470020) (i32.const 0x470200) (i32.const 0x471700)
-                                                  (i32.const 0x471900) (i32.const 0x471800)))
-    (call $bt (i32.const 2) (i32.const 0x471700) (i32.const 0x471600) (i32.load (i32.const 0x471704)))
-    (call $bt (i32.const 3) (i32.const 0x471900) (i32.const 0x471800) (i32.load (i32.const 0x471904)))
+                                                   (i32.const 0x471700) (i32.const 0x47AC00)))
+    (i32.store (i32.const 0x471940) (call $mk_sig (i32.const 0x470020) (i32.const 0x470200) (i32.const 0x471700)
+                                                  (i32.const 0x471900) (i32.const 0x47B000)))
+    (call $bt (i32.const 2) (i32.const 0x471700) (i32.const 0x47AC00) (i32.load (i32.const 0x471740)))
+    (call $bt (i32.const 3) (i32.const 0x471900) (i32.const 0x47B000) (i32.load (i32.const 0x471940)))
     (call $bt (i32.const 4) (i32.const 0x470240) (i32.const 0x470700) (i32.load (i32.const 0x4707C0)))  ;; peer C
     (local.set $bX (call $mk_bundle (i32.const 5) (i32.const 0x475000)))
     (call $expect0 (call $target_minted_relax (local.get $bX) (i32.const 0x471700)
@@ -589,10 +660,15 @@
     ;;      the wrong keys still passes the wire probe, working off a copy nobody put there.
     (call $bt (i32.const 0) (i32.const 0x440000) (i32.const 0x470500) (i32.load (i32.const 0x4705C0)))
     (call $bt (i32.const 1) (i32.const 0x470200) (i32.const 0x470600) (i32.load (i32.const 0x4706C0)))
-    (call $bt (i32.const 2) (i32.const 0x470900) (i32.const 0x470800) (i32.load (i32.const 0x470904)))
+    (call $bt (i32.const 2) (i32.const 0x470900) (i32.const 0x479000) (i32.load (i32.const 0x470940)))
     (local.set $bNS (call $mk_bundle (i32.const 3) (i32.const 0x476000)))
     (call $expect0 (call $target_minted_relax (local.get $bNS) (i32.const 0x470900)
                                               (i32.const 0x470300) (local.get $tpl)) (i32.const 64))
+    ;; 65 — 55's consequence at the relaxation: a C-minted credential granted to us is not "minted
+    ;;      by the target" and relaxes NOTHING toward T. 61 is its antecedent (T-minted → relaxes).
+    (call $expect0 (call $target_minted_relax (local.get $bCF) (i32.const 0x471B00)
+                                              (i32.const 0x470300) (local.get $tpl)) (i32.const 65))
 
+    (call $report_cases)
     (call $exit (i32.const 0)))
 )

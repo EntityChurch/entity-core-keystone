@@ -27,9 +27,9 @@ cd "$GOGATE_DIR"
 # nothing about its macro sibling, so when `ascent_macro 0.8.1` published, cargo paired a
 # 0.8.1 macro with a 0.8.0 library and the expansion referenced
 # `ascent::internal::run_rule` — a symbol that does not exist in 0.8.0. The recipe had not
-# changed; the registry had. Cargo.lock now sits beside this crate with the whole ascent
-# family at 0.8.0, and --locked makes a drifted lock a BUILD FAILURE instead of a silent
-# re-resolution.
+# changed; the registry had. Cargo.lock (derived at image build from the peer's committed
+# lock by derive-gogate-lock.py — the whole ascent family at 0.8.0) sits beside this crate,
+# and --locked makes a drifted lock a BUILD FAILURE instead of a silent re-resolution.
 cargo build --release --offline --locked 2>/dev/null || cargo build --release --locked
 
 echo "== running GO-gate =="

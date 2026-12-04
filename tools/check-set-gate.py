@@ -68,7 +68,7 @@ Refresh a tracked report with `tools/run-cohort-census.sh --to-status <peer>`. I
 MEASUREMENT -- never hand-copy a census JSON onto a tracked report.
 """
 from __future__ import annotations
-import sys, json, hashlib, pathlib, collections
+import os, sys, json, hashlib, pathlib, collections
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PIN = REPO / "tools" / "oracle-pin.env"
@@ -108,6 +108,13 @@ def starved(doc):
 
 
 def pinned_digest():
+    # A census at a RETIRED pin (run-cohort-census.sh CENSUS_PIN=<ref>) is gated against
+    # THAT pin's executed digest, which the census resolves from oracle-pin.env's retired
+    # entries and hands over here. Never set by hand: a wrong value is the gate agreeing
+    # with whatever ran.
+    override = os.environ.get("CHECK_SET_EXPECT", "").strip()
+    if override:
+        return override
     if not PIN.exists():
         return None
     for line in PIN.read_text().splitlines():

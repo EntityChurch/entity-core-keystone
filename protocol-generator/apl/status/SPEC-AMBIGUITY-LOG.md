@@ -68,6 +68,12 @@ floor. 1.9 is S11-clean AND builds clean on GCC 15 (verified).
 **Rationale:** the supply-chain cool-down is non-negotiable; 1.9 is the newest compliant
 release. Re-evaluate 2.0 on the next rebuild once it clears 30 days.
 **Escalation:** operator — S11 pin decision (recorded).
+**Superseded (2026-08-27, measured 2026-10-25):** GNU removed 1.9 from its ftp tree, so the
+1.9 pin was unfetchable and the image was re-pinned to **2.0** (by then past the 30-day
+floor). The peer source was not changed for 2.0; on its first 2.0 run every gate passed
+unchanged — S2 71/71 + unit, S3 self-test 97/97 + smoke 5/5, S4 778 · 0F with no severity
+moved. The 1.9-specific traps recorded in A-APL-012…017 were not re-derived on 2.0; the code
+written around them runs green there, which is all this entry claims.
 
 ## A-APL-005: no native float-bits reinterpret (no `transfer`) → hand-rolled f64/f32 bits
 

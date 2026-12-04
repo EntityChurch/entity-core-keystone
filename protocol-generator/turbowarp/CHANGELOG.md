@@ -4,6 +4,23 @@ Versions track peer maturity, not the spec (spec surface: entity-core v0.8.0 / V
 
 ## [Unreleased]
 
+### Measured — the sweep holds at the 778 set, and the block path no longer drops a request
+
+- **First execution of the sweep's 57 PD-2 cases (2026-10-25): 57/57.** Two plants into the
+  inherited `checkOutboundSubDispatch` each reddened their named rows: dropping Dimension 2 → the
+  D2 bypass, the R10/R13 wire bypass and the seam row; Dimension 4 relaxing unconditionally → 10
+  rows, including the self-minted (C4) and wrong-`peers` (C16) rows. Census at the retired 778
+  set: `778 · 335P/336W/0F/107S`, 0 of 778 severities moved against the pre-sweep report.
+- **Fixed: `runHandlerBody` swallowed every exception and returned `""`**, and `sendResponse("")`
+  returns silently — so on the block path a throwing handler produced no response at all, which
+  is §4.11's silent drop. The node harness and the parent dispatcher answer `500 internal_error`
+  for the same input; the block path now does too. A 58th PD-2 case (`params` with no `target`)
+  was red before the fix and is green after it; the floor is 58. The census does not reach this
+  path, and its numbers did not move.
+- **Kept, decided:** the sweep's `EC_DEBUG_OPEN_GRANTS` hunk (default on). The measured
+  configuration stays byte-identical and `ec-peer-node.js` already carries the same switch, so
+  dropping it would make the two harnesses differ for no gain.
+
 ### Swept `0.8.2.25` → `0.8.2.31` — §1.4's PD-2 gate on the outbound sub-dispatch seam
 
 **Nothing about the peer's wire behaviour changed, and that is the finding, not a shortcut.**

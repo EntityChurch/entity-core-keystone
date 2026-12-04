@@ -53,10 +53,7 @@ fn mint_reentry_credential(target: &Peer, grantee_hash: &[u8]) -> (Entity, Entit
         .unwrap_or(0);
     let grants = Value::Array(vec![cbor_host::map(vec![
         ("handlers", scope(&["system/validate/echo"])),
-        (
-            "resources",
-            scope(&["system/handler/system/validate/echo"]),
-        ),
+        ("resources", scope(&["system/handler/system/validate/echo"])),
         ("operations", scope(&["echo"])),
     ])]);
     let token = Entity::make(
@@ -187,8 +184,7 @@ fn two_peer_loopback_over_real_tcp() {
     // R14's narrow scaffold grant — all of which must COMPOSE to an allow here. A 403 on
     // this leg is the gate refusing its own legitimate probe, which is R14's empty-grant
     // failure mode, and it is LOUD on purpose.
-    let (cred, cred_sig) =
-        mint_reentry_credential(&initiator, &responder.identity.identity_hash);
+    let (cred, cred_sig) = mint_reentry_credential(&initiator, &responder.identity.identity_hash);
     let reentry_params = Entity::make(
         "primitive/any",
         cbor_host::map(vec![

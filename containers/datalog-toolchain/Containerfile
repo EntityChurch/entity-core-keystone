@@ -105,24 +105,41 @@ ENV CARGO_HOME=/cargo \
 # ── Build the C-ABI codec (libentitycore_codec) from the in-repo C source ─────
 # The peer's canonical CBOR + Ed25519/Ed448 + SHA all cross this .so via FFI. Build
 # it self-contained (static libsodium) and stage the .so + header at $ENTITY_CODEC_DIR.
-COPY ffi-generator/c-abi/entity-core-codec-ffi-c /opt/codec-src
+# The codec's CMakeLists reads the DRAFT §4.7 session header IN PLACE from its
+# sibling ../spec (spec/entitycore_session_draft.h — not copied into include/, it is
+# deleted when §4.7 leaves DRAFT). Copy the c-abi tree with its shape intact, or
+# src/session.c dies on `entitycore_session_draft.h: No such file or directory`.
+COPY ffi-generator/c-abi/spec /opt/c-abi/spec
+COPY ffi-generator/c-abi/entity-core-codec-ffi-c /opt/c-abi/codec-src
 # Build parallelism is BOUNDED, not derived from nproc: `podman build` takes a memory
 # cap but no usable cpu cap here (rootless cpuset is undelegated; --cpus does not change
 # nproc), so `-j$(nproc)` starts one compiler per HOST core inside --memory=4g and the OOM
 # killer takes cc1plus. It gets worse on a bigger machine, not better. Override for a
 # roomier host with --build-arg BUILD_JOBS=N.
 ARG BUILD_JOBS=4
-RUN cmake -S /opt/codec-src -B /opt/codec-src/build-img -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build /opt/codec-src/build-img --target entitycore_codec -j"${BUILD_JOBS}" \
+RUN cmake -S /opt/c-abi/codec-src -B /opt/c-abi/codec-src/build-img -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /opt/c-abi/codec-src/build-img --target entitycore_codec -j"${BUILD_JOBS}" \
     && mkdir -p "${ENTITY_CODEC_DIR}/include" \
-    && cp /opt/codec-src/build-img/libentitycore_codec.so "${ENTITY_CODEC_DIR}/" \
-    && cp /opt/codec-src/include/entitycore_codec.h "${ENTITY_CODEC_DIR}/include/" \
+    && cp /opt/c-abi/codec-src/build-img/libentitycore_codec.so "${ENTITY_CODEC_DIR}/" \
+    && cp /opt/c-abi/codec-src/include/entitycore_codec.h "${ENTITY_CODEC_DIR}/include/" \
     && echo "codec exports:" && nm -D "${ENTITY_CODEC_DIR}/libentitycore_codec.so" | grep -c ' T ec_'
 
 # ── GO-GATE self-test: embedded Datalog fixpoint + FFI codec KAT + 8-bit TCP echo ─
 # Bakes the S1 GO gate into every image build, run in the REAL peer substrate (Rust +
 # Ascent + libentitycore_codec). FATAL on any failure.
+#
+# THE GO-GATE LOCKFILE IS DERIVED FROM THE PEER'S OWN, NOT COMMITTED BESIDE THE CRATE.
+# gogate/Cargo.toml (and the selftest) claimed a committed gogate/Cargo.lock; none was
+# ever tracked — `**/Cargo.lock` in .gitignore swallowed it — so every clean-tree build
+# died at `cannot create the lock file ... because --locked was passed`. The gogate has
+# exactly the peer's dependency set (`ascent =0.8.0`, default-features off), so its
+# closure IS the peer's committed protocol-generator/datalog/Cargo.lock with the root
+# package renamed: one lockfile, one closure, nothing to drift apart. A drifted peer
+# lock still fails --locked here, which is the point.
 COPY containers/datalog-toolchain/gogate /opt/gogate
+COPY protocol-generator/datalog/Cargo.lock /opt/dl-lock/Cargo.lock
+COPY containers/datalog-toolchain/derive-gogate-lock.py /usr/local/bin/derive-gogate-lock.py
+RUN python3 /usr/local/bin/derive-gogate-lock.py /opt/dl-lock/Cargo.lock /opt/gogate/Cargo.lock
 COPY containers/datalog-toolchain/gogate-selftest.sh /usr/local/bin/gogate-selftest.sh
 RUN chmod +x /usr/local/bin/gogate-selftest.sh && /usr/local/bin/gogate-selftest.sh
 

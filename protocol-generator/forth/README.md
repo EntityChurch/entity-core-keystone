@@ -9,10 +9,13 @@ byte-floor's own encoder/decoder), with crypto + SHA sourced over the codec C-AB
 call, **no subprocess / FIFO / co-process** (contrast Rexx's `ecnet` daemon), and **native
 BSD sockets** in-process.
 
-**Conformance badge:** `validate-peer --profile core` — **Result: PASS · 682 total · 0 FAIL**
-(291 pass / 295 warn / 96 skip; all 96 skips are §9.0 auto-allowlisted extension carve-outs,
-none fail-counting), oracle **`entity-core-go @cc1970f`** — **exact parity with the Rexx peer
-(#24, `682·0F`)**. Codec: **69/69** byte-identical to `conformance-vectors`; §9.5 **53/53**
+**Conformance badge:** `validate-peer --profile core` at executed check set `7aa6f3de…` —
+**778 total · 334 pass / 337 warn / 0 FAIL / 107 skip**. 106 of the skips are §9.0
+auto-allowlisted extension carve-outs; **one is not** (`connectivity.connect_ping_before_hello`,
+which presumes the extension `ping` op this peer does not serve), and the validator counts it
+against the run, so its own verdict line reads `FAIL (un-allowlisted skips)`. The figure is the
+machine-readable [`status/CONFORMANCE-REPORT.json`](status/CONFORMANCE-REPORT.json).
+Codec: **71/71** byte-identical to `conformance-vectors`; §9.5 **53/53**
 type floor byte-identical; origination-core **3/3** over a real two-peer connection
 (`dispatch_outbound_reentry`); genuine 2-of-3 multisig accept-path
 (`valid_2of3_peer_signed_accepted`). Full report:
@@ -86,14 +89,14 @@ scripts are. There is **no host gforth dependency**. Cap every `podman run` per
 [`RESOURCE-CAPS.md`](../../RESOURCE-CAPS.md) (`. tools/podman-caps.sh` → `$PODMAN_RUN_CAPS`).
 
 ```sh
-# S2 — FFI-hybrid codec wire-conformance (69/69 byte-identical) + crypto accept-path
+# S2 — FFI-hybrid codec wire-conformance (71/71 byte-identical) + crypto accept-path
 #      + uint64 [2^63, 2^64-1] boundary self-test (make ffi builds the codec + warms libcc)
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/forth-toolchain:latest \
   protocol-generator/forth/run-s2.sh
 
-# S3 — peer machinery: foundation self-test 20/20 + the §1.4 PD-2 outbound-sub-dispatch gate
-#      test (`make pd2`, the only thing that measures a wire-invisible rule) + the two-peer
+# S3 — peer machinery: foundation self-test 23/23 + the §1.4 PD-2 outbound-sub-dispatch gate
+#      test 58/58 (`make pd2`, the only thing that measures a wire-invisible rule) + the two-peer
 #      loopback smoke 6/6
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/forth-toolchain:latest \
@@ -110,8 +113,9 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
 ```
 
 The S4/origination oracles (`output/s4-oracles/{validate-peer,entity-peer}`) are
-`CGO_ENABLED=0` Go ELFs built from `entity-core-go @cc1970f`; they are vendored gitignored and
-rebuilt per [`status/CONFORMANCE-REPORT.md`](status/CONFORMANCE-REPORT.md).
+`CGO_ENABLED=0` Go ELFs built from `entity-core-go`; they are gitignored local tools, and a
+result is comparable only when its executed check-set digest matches the one recorded in
+[`status/CONFORMANCE-REPORT.json`](status/CONFORMANCE-REPORT.json).
 
 ### Run the peer
 

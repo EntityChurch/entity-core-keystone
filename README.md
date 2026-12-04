@@ -242,7 +242,7 @@ measurement at the pin it names, and no row is compared across the two:
 > **Two pins move independently here, and a reader outside this repo cannot tell them apart from a
 > version string alone.** `v0.8.3.29` (M1) and `v0.8.2.11` (the rest) are what the *conformance oracle* measures against;
 > `tools/peer-tiers.tsv`'s `spec_pin` column is the revision each peer's *source* has been swept to,
-> currently `0.8.3.29` on tier M1, `0.8.2.31` on 29 peers and `0.8.2.25` on 12. A peer can implement a rule the pinned oracle has no vector for — that is
+> currently `0.8.3.29` on tier M1, `0.8.2.31` on 36 peers and `0.8.2.25` on 5. A peer can implement a rule the pinned oracle has no vector for — that is
 > most of what the `0.8.2.x` arc has been — so the source pin runs ahead of the measurement pin by
 > design, and a conformance number is only ever a claim about the second one.
 
