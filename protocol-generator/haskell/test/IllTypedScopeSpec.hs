@@ -45,7 +45,7 @@ import EntityCore.Capability (Scope (..), Verdict (..), checkOutboundSubDispatch
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), dispatch)
+import EntityCore.Peer (Conn (..))
 import EntityCore.Wire (makeExecute)
 import PeerHarness
 
@@ -148,7 +148,7 @@ callRaw h signed grants uri op params = do
         [(idIdentityHash cl, idPeerEntity cl)]
           ++ [(entHash execSig, execSig) | signed]
           ++ [(entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
-  menv <- dispatch (hPeer h) (hConn h) (Envelope exec inc)
+  menv <- dispatchRecorded (hPeer h) (hConn h) (Envelope exec inc)
   pure $ case menv of
     Nothing -> (-1, Nothing)
     Just env ->
@@ -226,7 +226,12 @@ spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
       got <- mapM (\d -> (,) d . rStatus <$> call h [grantWith base d (bad d)] "system/validate/echo" "echo" ping Nothing) dims
       ok' <- rStatus <$> call h [grantWith base "peers" (VMap [(VText "include", texts ["*"])])] "system/validate/echo" "echo" ping Nothing
       (got, ok') `shouldBe` ([(d, 403) | d <- dims], 200)
-    it "R2 PD-2 relaxation: a target-minted credential with operations exclude:[7] relaxes nothing; well-typed antecedent relaxes" $ do
+    -- RE-POINTED 2026-11-19 by -I DRAFT 1 (I1, its §6 unreadable-grant rows): what a
+    -- target-minted credential covers, readable or not, is the TARGET's to decide on
+    -- arrival; the sender relaxes Dimension 4 to the target on provenance alone. So
+    -- the ill-typed credential now relaxes exactly as the well-typed one (was:
+    -- relaxes nothing, gate refuses).
+    it "R2 PD-2 relaxation (-I): a target-minted credential with operations exclude:[7] relaxes to the target like the well-typed one; the gate admits both" $ do
       let credOf opsV =
             makeEntity "system/capability/token"
               (VMap [ (VText "granter", VBytes (idIdentityHash x)), (VText "grantee", VBytes (idIdentityHash local))
@@ -241,7 +246,7 @@ spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
                      ownNoPeers (VMap [(VText "targets", texts ["system/handler/system/validate/echo"])]) (Just c)
           good = credOf (VMap [(VText "include", texts ["*"])])
           bad = credOf (VMap [(VText "include", texts ["*"]), (VText "exclude", VArray [VUInt 7])])
-      (relax good, gate good, relax bad, gate bad) `shouldBe` (Just [idPeerId x], True, Nothing, False)
+      (relax good, gate good, relax bad, gate bad) `shouldBe` (Just [idPeerId x], True, Just [idPeerId x], True)
 
   describe "R3 mint refuses an ill-typed `peers` side with 400 invalid_request" $ do
     let bad =

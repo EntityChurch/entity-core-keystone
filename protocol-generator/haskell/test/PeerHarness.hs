@@ -32,6 +32,8 @@ module PeerHarness
   , handshakeEnvCarrying
   , dispatchAuthored
   , onSessionOf
+  , recordSignedRoots
+  , dispatchRecorded
   ) where
 
 import qualified Data.ByteString as BS
@@ -155,6 +157,7 @@ callAs h (cap, capSig) extra rel op params resource = do
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
           ++ [(entHash e, e) | e <- extra]
+  recordSignedRoots (hPeer h) (map snd included)
   menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
   pure $ case menv of
     Nothing -> Reply (-1) Nothing Nothing
@@ -162,6 +165,43 @@ callAs h (cap, capSig) extra rel op params resource = do
       let st = maybe (-1) fromIntegral (uintField (envRoot env) "status")
           res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
        in Reply st (res >>= (`textField` "code")) res
+
+-- | -K K3, the off-protocol road (post-0.8.3.33 -K DRAFT 2 §3.2): "A root the peer's
+-- key signs outside any operation of the peer ... is recorded by the act that signs
+-- it, through a tree write to its record path." Every fixture here that builds a
+-- root with the peer's own key (it knows the seed) IS such an act, so the harness
+-- records each one it is about to present — a ROOT (no @parent@) whose @granter@ is
+-- the peer's identity. Children are never recorded. The rows that ask what happens
+-- WITHOUT a record ("K-DRAFT2Spec") dispatch with raw 'dispatch' instead.
+recordSignedRoots :: Peer -> [Entity] -> IO ()
+recordSignedRoots p es =
+  mapM_
+    ( \e ->
+        Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/issued/" <> hexOf (entHash e)) e
+    )
+    [ e
+    | e <- es
+    , entType e == "system/capability/token"
+    , bytesField e "parent" == Nothing
+    , signedByPeer e
+    ]
+  where
+    self = idIdentityHash (peerIdentity p)
+    -- a single granter that is the peer, or a §3.6 multi-granter listing it among
+    -- its signers ("the local peer holds its record of having signed it")
+    signedByPeer e = case field e "granter" of
+      Just (VBytes g) -> g == self
+      Just g@(VMap _) -> case mapGet g "signers" of
+        Just (VArray ss) -> VBytes self `elem` ss
+        _ -> False
+      _ -> False
+
+-- | 'dispatch' after 'recordSignedRoots' over the envelope's @included@ — for the
+-- fixtures that build their own envelopes around a root signed with the peer's key.
+dispatchRecorded :: Peer -> Conn -> Envelope -> IO (Maybe Envelope)
+dispatchRecorded p conn env = do
+  recordSignedRoots p (map snd (envIncluded env))
+  dispatch p conn env
 
 treeGetResource :: [Text] -> [Text] -> Value
 treeGetResource targets excl =
@@ -252,7 +292,7 @@ dispatchAuthored p env = do
     Just a | Just e <- lookup a (envIncluded env) ->
       writeIORef (connRemote conn) (Just (Remote (maybe "" id (peerIdOf e)) a e))
     _ -> pure ()
-  dispatch p conn env
+  dispatchRecorded p conn env
 
 -- | @conn@, unless it is the harness's shared established session ('hAuthConn',
 -- whose peer is the client) and @by@ is someone else: then a session of @by@'s own.

@@ -10,6 +10,11 @@
 
 open Entitycore_codec
 
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
+
 let text_arr l = Cbor.Array (List.map (fun s -> Cbor.Text s) l)
 let scope incl = Cbor.Map [ (Cbor.Text "include", text_arr incl) ]
 let grant ~handlers ~operations ~resources =
@@ -604,12 +609,11 @@ let r_b ~check =
                            sign_as local l448 ms; Identity.sign_entity other ms ])));
   (* (a''') §1.4's grantee-is-local clause. A target-minted credential whose grantee is
      the local key under ed448 relaxes NOTHING. The antecedent is selftest's "PD-2
-     CONTRAST" row. PLANT B5: derive Ed25519 in target_minted_peers_relaxation. *)
+     CONTRAST" row. PLANT B5: derive Ed25519 in target_minted_presented. *)
   let tcap = cap_token ~granter:other.Identity.identity_hash ~grantee:l448.Model.hash () in
   check "R-b a target-minted credential whose grantee is the local key under ed448 relaxes nothing"
-    (Capability.target_minted_peers_relaxation ~local_peer:lp ~target_peer:other.Identity.peer_id ~store tcap
-       (inc [ l448; other.Identity.peer_entity; Identity.sign_entity other tcap ])
-     = None);
+    (not (Capability.target_minted_presented ~local_peer:lp ~target_peer:other.Identity.peer_id ~store tcap
+       (inc [ l448; other.Identity.peer_entity; Identity.sign_entity other tcap ])));
   (* (a4) §PR-8's dispatch frame (granter_frame; resolve_granter_peer_id until
      2026-10-11). Unobservable on the wire -- a granter with no peer_id fails the root
      check before check_permission reads the frame -- so it is asserted at the function,

@@ -31,6 +31,11 @@
      X10p the no-seam arm back to `no_outbound_seam`            -> X10a *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 open M1_qr
 

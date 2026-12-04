@@ -27,8 +27,24 @@ package peer
 // bind.
 
 import (
+	"errors"
 	"sync"
 )
+
+// ErrStorage and ErrStorageFull are the two ways a CHECKED write can fail (§3.3's `500
+// storage_error` and `507 storage_full`). THIS STORE HAS NO FAILURE MODE OF ITS OWN: it is
+// two Go maps under a mutex, so Bind, Unbind, GetAt, HashAt and Listing cannot fail and
+// return no error. The only producer of these errors is the injected StoreFault below,
+// which exists so the operations whose contract is "if the write fails, the operation
+// fails and delivers nothing" (core post-0.8.3.33 -K DRAFT 2 K3: the issuance record) can
+// be driven against a failure at all. It is a test seam, not a backend.
+var (
+	ErrStorage     = errors.New("storage_error")
+	ErrStorageFull = errors.New("storage_full")
+)
+
+// StoreFault decides whether a checked write at path fails. nil = never.
+type StoreFault func(op, path string) error
 
 // TreeEvent is a tree-change event (§6.10).
 type TreeEvent struct {
@@ -67,8 +83,34 @@ type Store struct {
 	// target, so a target is retained while ANY of its owners is bound at some path.
 	retained map[string]map[string]bool
 
-	treeConsumers    []func(TreeEvent)
+	treeConsumers    []func(TreeEvent) error
 	contentConsumers []func(ContentEvent)
+
+	// fault is the injected failure of a CHECKED write (BindChecked). See ErrStorage.
+	fault StoreFault
+}
+
+// SetFault installs (or, with nil, clears) the injected write failure. Test seam only.
+func (s *Store) SetFault(f StoreFault) {
+	s.mu.Lock()
+	s.fault = f
+	s.mu.Unlock()
+}
+
+// BindChecked is Bind for a write whose failure fails the operation that makes it: the
+// issuance record (-K K3). It answers the injected fault's error, if any, and binds
+// nothing then; otherwise it binds exactly as Bind does.
+func (s *Store) BindChecked(path string, e Entity) error {
+	s.mu.RLock()
+	f := s.fault
+	s.mu.RUnlock()
+	if f != nil {
+		if err := f("bind", path); err != nil {
+			return err
+		}
+	}
+	s.Bind(path, e)
+	return nil
 }
 
 // NewStore constructs an empty store.
@@ -81,8 +123,21 @@ func NewStore() *Store {
 }
 
 // RegisterTreeConsumer registers a tree-event consumer (§6.10 consumer-
-// registration primitive). Reachable any time, including post-bootstrap.
+// registration primitive). Reachable any time, including post-bootstrap. A consumer
+// registered here cannot signal a halt; one registered with RegisterHaltingTreeConsumer
+// can.
 func (s *Store) RegisterTreeConsumer(fn func(TreeEvent)) {
+	s.RegisterHaltingTreeConsumer(func(ev TreeEvent) error { fn(ev); return nil })
+}
+
+// RegisterHaltingTreeConsumer registers a Phase 1 tree-event consumer whose failure is
+// carried back to the write (core post-0.8.3.33 -K DRAFT 2 K7, §6.10: "The registration
+// primitive carries the consumer's failure back to the write. The write then answers
+// `207`"). A consumer runs AFTER the binding commits, so its error never reverses the
+// binding: the bind reports it (BindReport / UnbindReport) and tree:put answers 207.
+// BEFORE (until 2026-11-19): every consumer was func(TreeEvent), with no return, so a
+// consumer's failure had no road back to the write.
+func (s *Store) RegisterHaltingTreeConsumer(fn func(TreeEvent) error) {
 	s.mu.Lock()
 	s.treeConsumers = append(s.treeConsumers, fn)
 	s.mu.Unlock()
@@ -151,7 +206,15 @@ func (s *Store) GetByHash(h []byte) (Entity, bool) {
 // holding junk was reclaimed by one that did, and a verified binding was never displaced.
 // tree:put answered a refused bind 400 signature_path_conflict. All of it is withdrawn.
 func (s *Store) Bind(path string, e Entity) bool {
-	return s.bindWhen(path, e, false)
+	bound, _ := s.bindWhen(path, e, false)
+	return bound
+}
+
+// BindReport is Bind answering whether a registered Phase 1 consumer halted on the
+// event the bind produced (K7). The binding is committed either way.
+func (s *Store) BindReport(path string, e Entity) (halted bool) {
+	_, halted = s.bindWhen(path, e, false)
+	return halted
 }
 
 // BindIfAbsent binds path to e only if nothing is bound there, as one step under
@@ -161,44 +224,62 @@ func (s *Store) Bind(path string, e Entity) bool {
 // other's marker. (This is the handler's own rule, not a reservation: a caller whose
 // token covers the path may still write or delete there through tree:put.)
 func (s *Store) BindIfAbsent(path string, e Entity) bool {
-	return s.bindWhen(path, e, true)
+	bound, _ := s.bindWhen(path, e, true)
+	return bound
 }
 
-func (s *Store) bindWhen(path string, e Entity, onlyIfAbsent bool) bool {
+// fireTree delivers ev to every consumer and reports whether any halted. Every consumer
+// runs: one consumer's halt does not stop the others seeing the event (the binding is
+// already committed).
+func fireTree(consumers []func(TreeEvent) error, ev TreeEvent) (halted bool) {
+	for _, fn := range consumers {
+		if fn(ev) != nil {
+			halted = true
+		}
+	}
+	return halted
+}
+
+func (s *Store) bindWhen(path string, e Entity, onlyIfAbsent bool) (bound, halted bool) {
 	next := hexOf(e.Hash)
 	s.PutEntity(e)
 	s.mu.Lock()
 	prev, had := s.tree[path]
 	if onlyIfAbsent && had {
 		s.mu.Unlock()
-		return false
+		return false, false
 	}
 	s.tree[path] = next
 	changed := prev != next
-	consumers := append([](func(TreeEvent)){}, s.treeConsumers...)
+	consumers := append([](func(TreeEvent) error){}, s.treeConsumers...)
 	s.mu.Unlock()
 	if changed {
 		ev := TreeEvent{EventType: deriveEventType(prev, next), Path: path, NewHash: next, PreviousHash: prev}
-		for _, fn := range consumers {
-			fn(ev)
-		}
+		halted = fireTree(consumers, ev)
 	}
-	return true
+	return true, halted
 }
 
 // Unbind removes the binding at path. Fires a delete event when one was present.
 func (s *Store) Unbind(path string) {
+	s.UnbindReport(path)
+}
+
+// UnbindReport is Unbind answering whether a registered Phase 1 consumer halted (K7).
+// The unbind itself cannot fail — this store has no failure mode (see ErrStorage) — so
+// -K K8's "a failed unbind answers 500 storage_error, never 404" has no failed unbind to
+// answer here; tree:put's 404 is answered only when nothing was bound.
+func (s *Store) UnbindReport(path string) (halted bool) {
 	s.mu.Lock()
 	prev, had := s.tree[path]
 	delete(s.tree, path)
-	consumers := append([](func(TreeEvent)){}, s.treeConsumers...)
+	consumers := append([](func(TreeEvent) error){}, s.treeConsumers...)
 	s.mu.Unlock()
 	if had {
 		ev := TreeEvent{EventType: "deleted", Path: path, NewHash: "", PreviousHash: prev}
-		for _, fn := range consumers {
-			fn(ev)
-		}
+		halted = fireTree(consumers, ev)
 	}
+	return halted
 }
 
 // HashAt returns the hex content_hash bound at path, or "".
@@ -307,6 +388,11 @@ func (s *Store) BoundEntities(prefix string) []Entity {
 // added if absent), sorted by segment. Each row carries the hex hash bound
 // directly at the segment (empty if it is only an interior node) and whether it
 // has children (§3.9).
+//
+// -K DRAFT 2 §11.1 ("a listing whose store read fails partway answers 500
+// storage_error, never a shorter 200") binds nothing here: the listing is one pass over
+// an in-memory map under the read lock, with no I/O, no paging and no error path, so it
+// cannot fail partway. It returns every row or does not return.
 func (s *Store) Listing(prefix string) []listingRow {
 	if len(prefix) == 0 || prefix[len(prefix)-1] != '/' {
 		prefix += "/"

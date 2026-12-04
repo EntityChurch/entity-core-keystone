@@ -219,7 +219,6 @@ public enum TypeRegistry {
             ("capability", opt(ref("system/hash"))),
             ("deliver_to", opt(ref("system/delivery-spec"))),
             ("deliver_token", opt(ref("system/hash"))),
-            ("durability_request", opt(ref("system/durability-request"))),
             ("resource", opt(ref("system/protocol/resource-target"))),
             // Carried-request §3, §6 (post-0.8.3.26 proposal A, DRAFT 7): the author's signed
             // deadline (ms since the epoch) and its at-most-once request.
@@ -235,7 +234,6 @@ public enum TypeRegistry {
             ("request_id", ref("primitive/string")),
             ("result", ref("core/entity")),
             ("status", ref("primitive/uint")),
-            ("durability", opt(ref("system/durability-result"))),
             // Carried-request §3a (DRAFT 6/7): the NAME of the envelope answered. Optional in
             // the type: a refusal at or before the receive boundary names nothing.
             ("request", opt(ref("system/hash"))),

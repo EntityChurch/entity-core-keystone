@@ -162,8 +162,7 @@ final class PeerIDOfTests: XCTestCase {
             return Capability.targetMintedPeersRelaxation(
                 cap.entity, included: inc, localPeerID: local.peerID, targetPeerID: foreign.peerID, now: 0,
                 resolve: { inc[HashKey($0)] },
-                granterPeerID: { c in c.data.bytesAt("granter").flatMap { inc[HashKey($0)] }.flatMap(Capability.peerIDOf) },
-                isRevoked: { _ in false })
+                granterPeerID: { c in c.data.bytesAt("granter").flatMap { inc[HashKey($0)] }.flatMap(Capability.peerIDOf) })
         }
         XCTAssertNotNil(try relax(local.peerEntity), "ANTECEDENT: the ed25519 local grantee relaxes")
         XCTAssertNil(try relax(peerEntity(local.publicKey, "ed448")))

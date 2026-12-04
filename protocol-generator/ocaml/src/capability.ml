@@ -1339,6 +1339,44 @@ let verify_multisig_root ~local_peer ~resolve_fn
         valid
       && Int64.compare (Int64.of_int (List.length valid)) mg.threshold >= 0)
 
+(* The revocation set (§5.1, post-0.8.3.25 rev 3 S-7): one marker per revoked
+   capability, at [revocations/<hex hash>] under this peer. Markers are the SOLE
+   revocation authority -- a capability's own storage path is an index, never read
+   as evidence either way. *)
+let revocation_marker_path ~local_peer (h : string) : string =
+  "/" ^ local_peer ^ "/system/capability/revocations/" ^ Model.hex h
+
+(* A MARKER is a system/capability/revocation naming that token. Anything else bound at
+   the path -- a deletion marker a covering token wrote, say -- is not one: revision 11
+   deletes the reservation, so writes there are governed by the ordinary capability
+   check, and un-revoking is what a token covering that path grants. *)
+let revocation_marker_exists ~local_peer ~store (h : string) : bool =
+  match Store.get_at store ~path:(revocation_marker_path ~local_peer h) with
+  | Some m -> String.equal m.Model.typ "system/capability/revocation" && Model.bytes_field m "token" = Some h
+  | None -> false
+
+(* ── core -K DRAFT 2 (post-0.8.3.33): the issuance record ──────────────────────
+   K3 / §5.1: every presentable root the local key signs is bound at
+   system/capability/issued/{hex(h)} -> the root itself (content hash h) BEFORE it leaves
+   the peer ([Peer.mint_token] is the one signing site and writes it). K2 / §5.5 root
+   trust: a chain whose root's granter is the LOCAL peer is honoured only while that
+   record is held -- bound, and the bound entity's content hash is h:
+
+     holds_issuance_record(h, ctx):
+       record = ctx.entity_tree.get("system/capability/issued/" || hex(h))
+       return record is not null and record.content_hash == h
+
+   A store read failure is [Store.Storage_error] raised through (500 storage_error at
+   dispatch), never an absent record. A record is NOT authority: it is read only after
+   the granter test, and the signature and chain walk still run. *)
+let issuance_record_path ~local_peer (h : string) : string =
+  "/" ^ local_peer ^ "/system/capability/issued/" ^ Model.hex h
+
+let holds_issuance_record ~local_peer ~store (h : string) : bool =
+  match Store.get_at store ~path:(issuance_record_path ~local_peer h) with
+  | Some r -> String.equal r.Model.hash h
+  | None -> false
+
 (* ── §5.5 verify_capability_chain, with S-8's codes ─────────────────────────────
    [chain_verdict] is the chain walk WITHOUT revocation, answering which 403 a failure
    is: a structural failure anywhere (signature, linkage, root, attenuation, caveats,
@@ -1346,7 +1384,10 @@ let verify_multisig_root ~local_peer ~resolve_fn
    otherwise any link NOT YET VALID is [Chain_not_yet_valid]. The structural failure
    wins because no remedy of time cures it. [verify_capability_chain] is
    [chain_verdict = Chain_ok], kept for every caller that needs only allow/deny. *)
-type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid
+(* [Chain_revoked] (core -K DRAFT 2, §3.3's pin): the root has NO issuance record and a
+   link of the chain carries a held revocation marker -- 403 capability_revoked, decided
+   in the chain step. With no record and no marker the chain is [Chain_denied]. *)
+type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid | Chain_revoked
 
 (* A WELL-FORMED system/hash (B5): a minimal varint format code this peer knows the
    digest length of (0x00 SHA-256, 0x01 SHA-384), exactly that many digest bytes, and
@@ -1406,6 +1447,22 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
              | None -> false)
       in
       if not root_ok then Chain_denied
+      (* core -K DRAFT 2 K2 (§5.5 Root trust, after the granter test): where the root
+         roots at the LOCAL peer, the local peer must hold its issuance record of it. With
+         none the chain is refused -- 403 capability_revoked when ANY link carries a held
+         marker (DRAFT 2's pin: a revoked root whose record was dropped stays revoked),
+         else 403 capability_denied. NOT on the presented-authority arm (§1.4 PD-2,
+         [root_peer] = the target): that root is the target's, and the target checks its
+         own record on arrival. A multi-sig root is read at the same path (the record of
+         having signed it). A store read failure raises (500), never reads as absent.
+         PLANTS (2026-11-19, measured): P-K2PIN, answer Chain_denied whatever the markers
+         -> 5 m1_k2 rows red (the three K-REV-DROP rows, both K-READ marker rows); P-K2,
+         drop this arm -> 9 red (K-DROP x2, K-OFF x2, K5 x2, K-READ record, both CHAIN). *)
+      else if String.equal root_peer local_peer
+              && not (holds_issuance_record ~local_peer ~store root.Model.hash) then
+        (if List.exists (fun (c : Model.entity) -> revocation_marker_exists ~local_peer ~store c.Model.hash) chain
+         then Chain_revoked
+         else Chain_denied)
       else begin
         let n = List.length chain in
         let ok = ref true in
@@ -1472,22 +1529,6 @@ let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.en
     (included : (string * Model.entity) list) : verdict =
   if chain_verdict ?root_peer ~local_peer ~store capability included = Chain_ok then Allow else Deny
 
-(* The revocation set (§5.1, post-0.8.3.25 rev 3 S-7): one marker per revoked
-   capability, at [revocations/<hex hash>] under this peer. Markers are the SOLE
-   revocation authority -- a capability's own storage path is an index, never read
-   as evidence either way. *)
-let revocation_marker_path ~local_peer (h : string) : string =
-  "/" ^ local_peer ^ "/system/capability/revocations/" ^ Model.hex h
-
-(* A MARKER is a system/capability/revocation naming that token. Anything else bound at
-   the path -- a deletion marker a covering token wrote, say -- is not one: revision 11
-   deletes the reservation, so writes there are governed by the ordinary capability
-   check, and un-revoking is what a token covering that path grants. *)
-let revocation_marker_exists ~local_peer ~store (h : string) : bool =
-  match Store.get_at store ~path:(revocation_marker_path ~local_peer h) with
-  | Some m -> String.equal m.Model.typ "system/capability/revocation" && Model.bytes_field m "token" = Some h
-  | None -> false
-
 (* is_revoked (§5.1) as revision 12 S-7 restates it: a chain is revoked if ANY link
    carries a marker. A link that does not resolve through the request's view is revoked
    (fail closed), and so is a cycle. Markers are the only revocation authority: no key
@@ -1529,6 +1570,7 @@ let is_revoked ~local_peer ~store (capability : Model.entity)
 type req_verdict =
   | Req_allow | Req_authn_fail | Req_authz_deny | Req_chain_too_deep | Req_expired | Req_not_yet_valid
   | Req_request_expired
+  | Req_revoked  (* core -K DRAFT 2: no issuance record, a held marker on a link *)
 
 (* §5.5's one validity predicate on the author's deadline: expired at or past
    `expires_at + S`. Unsigned arithmetic ([Cbor.Uint] carries the unsigned bits), and a
@@ -1568,6 +1610,7 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                     | _ -> (
                         match chain_verdict ~local_peer ~store capability included with
                         | Chain_denied -> Req_authz_deny
+                        | Chain_revoked -> Req_revoked
                         | Chain_expired -> Req_expired
                         | Chain_not_yet_valid -> Req_not_yet_valid
                         | Chain_ok -> Req_allow)
@@ -1614,50 +1657,60 @@ let grant_path_for ~(local_peer : string) (pattern : string) : string =
   in
   "/" ^ local_peer ^ "/system/capability/grants/" ^ rel
 
-(* Verify a presented reentry credential against §1.4's clauses and, where they all
-   hold, answer the [peers] scope Dimension 4 relaxes to. [None] relaxes nothing.
-
-   Every clause is required and failing any relaxes nothing:
-     - the chain ROOT granter resolves to the TARGET peer, and is NOT a multi-signature
-       root -- a K-of-N root is a GROUP's authority and never relaxes Dimension 4
-       ([verify_capability_chain] refuses the quorum arm in a foreign frame, which is
-       where that rule lands);
-     - the LEAF grantee is the local peer;
-     - valid (per-link signatures, temporal, attenuation, caveats) and not revoked. *)
-let target_minted_peers_relaxation ~(local_peer : string) ~(target_peer : string) ~store
-    (cred : Model.entity) (included : (string * Model.entity) list) : scope option =
+(* §1.4 PD-2 as core -I DRAFT 1 (amended 2026-11-17) leaves it: is [cred] PRESENTED
+   AUTHORITY, i.e. did the TARGET mint it for this peer? Exactly three clauses, each the
+   sender can decide alone, and failing any relaxes nothing:
+     - the chain VERIFIES (§5.5's signature and attenuation walk): [chain_verdict] in
+       the target's frame is not [Chain_denied]. An unreadable grant on a delegated CHILD
+       link fails attenuation ([is_attenuated] -> [all_grants_readable], §3.6 rule 2),
+       so it is denied here, unchanged (-I §6's last row);
+     - its ROOT is a SINGLE-signature root whose granter is the TARGET
+       ([chain_verdict] refuses the quorum arm in a foreign frame);
+     - its LEAF grantee is the LOCAL peer.
+   REMOVED by -I I1 ("The sender MUST NOT refuse a credential that passes them on its own
+   handlers, operations, peers or resources, its expiry, or its revocation"):
+     - expiry / not-yet-valid: [Chain_expired] and [Chain_not_yet_valid] are presented
+       authority -- the target's clock decides;
+     - revocation: [is_revoked] is no longer read here -- the target's markers decide;
+     - the credential's own grants: neither their coverage nor their readability (an
+       unreadable `peers` or `constraints` in a target-minted single grant) is read --
+       the target applies §3.6 rule 2 on arrival.
+   The issuance record (core -K K2) is NOT read either: root trust is relaxed on this arm
+   and the record is the target's ([chain_verdict]'s [root_peer <> local_peer]).
+   BEFORE (until 2026-11-19, E1 / 0.8.2.19's coverage clause): verified, not revoked, and
+   the relaxation was the credential's first readable grant's `peers` -- so an expired,
+   revoked, non-covering or unreadable-peers/constraints credential was refused HERE.
+   PLANT P-I1 (measured 2026-11-19): refuse [Chain_expired] here -> 1 m1_k2 row red,
+   "I a target-minted credential that is EXPIRED -> sent". *)
+let target_minted_presented ~(local_peer : string) ~(target_peer : string) ~store
+    (cred : Model.entity) (included : (string * Model.entity) list) : bool =
   (* Nothing to relax -- the default already covers this peer. Treating a
      self-targeted credential as a relaxation would make the exemption reachable with
      no foreign mint at all. *)
-  if String.equal target_peer local_peer then None
+  if String.equal target_peer local_peer then false
   else
-    let verdict =
+    let verifies =
       (* An unresolvable grantee inside the credential raises rather than denying; a
          credential we cannot fully verify relaxes NOTHING, and it must not turn the
-         sub-dispatch into a 401 about someone else's chain. *)
-      try verify_capability_chain ~root_peer:target_peer ~local_peer ~store cred included
-      with _ -> Deny
+         sub-dispatch into a 401 about someone else's chain. A STORE failure is not
+         that, and is raised through (500 storage_error). *)
+      try
+        match chain_verdict ~root_peer:target_peer ~local_peer ~store cred included with
+        | Chain_ok | Chain_expired | Chain_not_yet_valid -> true
+        | Chain_denied | Chain_revoked -> false
+      with
+      | (Store.Storage_error _ | Store.Storage_full _) as e -> raise e
+      | _ -> false
     in
-    if verdict <> Allow then None
-    else if is_revoked ~local_peer ~store cred included then None
-    else
-      let resolve_fn = resolve included store in
-      let grantee_is_local =
-        match Model.bytes_field cred "grantee" with
-        | Some gh -> (
-            match resolve_fn gh with
-            | Some ge -> Identity.peer_id_of ge = Some local_peer   (* §7.4 peer_id_of *)
-            | None -> false)
-        | None -> false
-      in
-      if not grantee_is_local then None
-      else
-        (* The credential's own [peers] scope is what Dimension 4 relaxes TO. Absent
-           means the granter -- the target peer -- which is the ordinary reentry
-           shape: "you may dispatch back to me". *)
-        match grants_of_token cred with
-        | g :: _ -> Some (Option.value ~default:{ incl = [ target_peer ]; excl = [] } g.peers)
-        | [] -> None
+    verifies
+    &&
+    let resolve_fn = resolve included store in
+    match Model.bytes_field cred "grantee" with
+    | Some gh -> (
+        match resolve_fn gh with
+        | Some ge -> Identity.peer_id_of ge = Some local_peer   (* §7.4 peer_id_of *)
+        | None -> false)
+    | None -> false
 
 (* §1.4's PD-2 gate: check_permission run BEFORE a locally-originated sub-dispatch
    LEAVES the peer, with all four dimensions applied.
@@ -1665,9 +1718,9 @@ let target_minted_peers_relaxation ~(local_peer : string) ~(target_peer : string
    ONE GATE AND ONE EXEMPTION, in §1.4's own words:
      - the EXECUTING HANDLER'S GRANT decides all four dimensions (§6.8), evaluated in
        the LOCAL frame, with Dimension 1's pattern the target uri's PEER-RELATIVE path;
-     - a valid capability MINTED BY THE TARGET PEER naming this peer as grantee relaxes
-       Dimension 4 (peers) AND ONLY DIMENSION 4, to the peers that capability covers,
-       evaluated in the TARGET's frame.
+     - a capability MINTED BY THE TARGET PEER naming this peer as grantee
+       ([target_minted_presented]) relaxes Dimension 4 (peers) AND ONLY DIMENSION 4, to
+       the target (core -I I1); what it covers is the target's.
 
    "The target answers WHERE; the handler's grant answers WHAT." A credential is NOT a
    grant: with no handler grant there is nothing to supply Dimensions 1-3, so the
@@ -1694,16 +1747,18 @@ let check_outbound_sub_dispatch ~(local_peer : string) ~(target_peer : string)
     ~(resource : Cbor.t) ~(cred : Model.entity option)
     (included : (string * Model.entity) list) : bool =
   (* Computed FIRST and consulted LAST, so no credential can stand in for 1-3. *)
-  let relax_to =
+  (* COMPOSE / BYPASS unchanged (-I §5's §9 row): a credential the target minted, presented
+     to a handler whose own grant does not cover Dimensions 1-3, is refused. *)
+  let presented =
     match cred with
-    | None -> None
-    | Some c -> target_minted_peers_relaxation ~local_peer ~target_peer ~store c included
+    | None -> false
+    | Some c -> target_minted_presented ~local_peer ~target_peer ~store c included
   in
   (* V-4 (0.8.3.24): readability is a PRECONDITION, checked before any relaxation.
      [grants_of_token] runs [grant_readable] -- the peers-value test included -- over
      the handler grant, so a grant with an unreadable `peers` never reaches the
-     [|| relax_to] below and no credential rescues it; the credential's own grant goes
-     through the same [grants_of_token] in [target_minted_peers_relaxation]. *)
+     [|| presented] below and no credential rescues it. The CREDENTIAL's grants are no
+     longer read at all (core -I I1). *)
   let grant_ok (g : grant) =
     matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
     && matches_scope ~local_peer ~kind:Id_scope operation g.operations
@@ -1711,13 +1766,11 @@ let check_outbound_sub_dispatch ~(local_peer : string) ~(target_peer : string)
     (* Dimension 4. §5.2's default for an absent [peers] scope is
        {include: [local_peer_id]}, so a foreign target fails unless this grant names it
        or a target-minted credential relaxes it. *)
-    (* Every `peers` matcher runs §5.2's three steps (0.8.3.21) -- the grant's own
-       scope and the credential's relaxation alike. An unreadable relaxation relaxes
-       nothing. *)
+    (* Every `peers` matcher runs §5.2's three steps (0.8.3.21). -I I1: a credential
+       the target minted for this peer relaxes Dimension 4 -- and only Dimension 4 -- TO
+       THE TARGET; what it covers is the target's to decide, on arrival. *)
     && (peers_match ~local_peer target_peer
           (Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers)
-        || (match relax_to with
-            | Some s -> peers_match ~local_peer target_peer s
-            | None -> false))
+        || presented)
   in
   List.exists grant_ok (grants_of_token handler_grant)

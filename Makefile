@@ -188,6 +188,12 @@ lint:
 	@# reported but do not fail the gate (disclosed debt, matrix §3); the gated set is
 	@# the publishable one, so this can only ratchet tighter.
 	@python3 tools/check-set-gate.py --tracked --quiet
+	@# Core -K's restart row cannot run in the oracle's census (a validator cannot restart a peer it
+	@# did not launch), so tools/k-probe/ measures it across two harness runs under one peer key.
+	@# Arch asked for it standing (A-17e-3): every M1 peer carries status/K-PROBE-REPORT.json taken
+	@# at the pinned oracle commit, HOLDS in both phases — a re-pin that skips the probe fails here.
+	@# Regression suite: `python3 tools/kprobe-gate.py --self-test`.
+	@python3 tools/kprobe-gate.py
 	@echo "lint: gating PUBLISHED conformance anchors (read-only)…"
 	@# Third root-level invariant. A published number must be anchored by a digest of
 	@# the oracle's content, not by a commit: [ADR-0027] authors published commits fresh
@@ -330,7 +336,8 @@ lint:
 	@python3 tools/spec-pin-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: spec-pin-gate — re-run: python3 tools/spec-pin-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/doc-standard-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: doc-standard-gate — re-run: python3 tools/doc-standard-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/watermark-scan.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: watermark-scan — re-run: python3 tools/watermark-scan.py --self-test" >&2; exit 1; }
-	@echo "lint: 11 gate self-tests OK (harness, zlabel, coherence, review-authority, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard, watermark-scan)"
+	@python3 tools/kprobe-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kprobe-gate — re-run: python3 tools/kprobe-gate.py --self-test" >&2; exit 1; }
+	@echo "lint: 13 gate self-tests OK (harness, zlabel, coherence, review-authority, verdict, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard, watermark-scan, kprobe)"
 	@echo "lint: gating the Kind C publication boundary (read-only)…"
 	@# The tenth gate, and the newest kind of thing in the tree. Kind C is a check
 	@# THIS repo authors, from the spec, at the same normative target as the oracle

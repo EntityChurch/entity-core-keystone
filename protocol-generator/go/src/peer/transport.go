@@ -1234,7 +1234,12 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	}
 	var included []Entity
 	if cc.serve != nil {
-		token, sig := cc.serve.mintHandshakeToken(responder, cc.expectPeer)
+		// -K DRAFT 2 K3: the reciprocal grant is a root this key signs, recorded before
+		// it leaves; a failed record write aborts the handshake before anything is sent.
+		token, sig, err := cc.serve.mintHandshakeToken(responder, cc.expectPeer)
+		if err != nil {
+			return &HandshakeError{Step: "authenticate", Code: "storage_error"}
+		}
 		// A bare value record, never an entity envelope (NTS §2.8): the member's type_ref
 		// names `system/capability/grant`, not `core/entity`.
 		params = append(params, cbor.Entry("grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))))

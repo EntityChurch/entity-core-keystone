@@ -146,8 +146,24 @@ final class KC15Tests: XCTestCase {
         XCTAssertEqual(got, want, "\(what): L held", file: file, line: line)
     }
 
+    /// -K DRAFT 2 (post-0.8.3.33) K3: the grant `register` mints is a presentable root, so it is
+    /// RECORDED, and "a record holds its token, as every binding does … §6.2's held test needs no
+    /// exception for `issued/`". After `unregister` (or a replacement) the grant is still bound —
+    /// at its record — so the authority the retention serves is still bound and L stays held
+    /// until the peer drops that record. This drops every record of a grant minted under `cap`.
+    func dropGrantRecords(_ peer: Peer, mintedUnder cap: BuiltEntity) async {
+        let issued = lp + "system/capability/issued/"
+        for b in await peer.store.allBindings() where b.path.hasPrefix(issued)
+            && (b.entity.data.bytesAt("minted_under")?.elementsEqual(cap.hash) ?? false) {
+            await peer.store.unbind(path: b.path)
+        }
+    }
+
     // MARK: - C DRAFT 10 item 3c: register
 
+    /// -K DRAFT 2: the ending rows now read "held while the grant's issuance record is held, not
+    /// held once it is dropped". BEFORE (0.8.3.33): not held immediately after the unbinding
+    /// write.
     func testRegisterRetentionEnds() async throws {
         let c = try chains()
         // unregister ends it.
@@ -155,14 +171,18 @@ final class KC15Tests: XCTestCase {
         expect(try await register(peer, cap: c.L, c.viaLInc, scope: [tget], rid: "a1"), 200, "register under a chain containing L")
         await assertHeld(peer, c.L, true, "after register")
         expect(try await unregister(peer, cap: c.L, c.viaLInc, rid: "a2"), 200, "unregister")
-        await assertHeld(peer, c.L, false, "after unregister")
+        await assertHeld(peer, c.L, true, "after unregister, the grant's issuance record still held")
+        await dropGrantRecords(peer, mintedUnder: c.L)
+        await assertHeld(peer, c.L, false, "after unregister and the grant's record dropped")
 
         // A replacement at the same pattern whose chain does not contain L ends it.
         peer = try await Peer(seed: localSeed)
         expect(try await register(peer, cap: c.L, c.viaLInc, scope: [tget], rid: "b1"), 200, "register under a chain containing L")
         expect(try await register(peer, cap: c.direct, c.directInc, scope: [tget], rid: "b2"), 200,
                "re-register at the same pattern under a chain without L")
-        await assertHeld(peer, c.L, false, "after a replacement without L")
+        await assertHeld(peer, c.L, true, "after a replacement without L, the old grant's record still held")
+        await dropGrantRecords(peer, mintedUnder: c.L)
+        await assertHeld(peer, c.L, false, "after a replacement without L and the old grant's record dropped")
 
         // Control, per target: a replacement whose chain contains L releases nothing of it. A
         // different requested_scope, so the replacement grant is a different entity (a new owner).

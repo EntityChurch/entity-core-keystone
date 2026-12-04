@@ -74,7 +74,7 @@ import EntityCore.Transport
 import EntityCore.Codec.Varint (varintDecode)
 import qualified EntityCore.Tls13 as Tls
 import EntityCore.Wire (envelopeOfFrame, executeMistyped, frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength, preAdmissionRefusal)
-import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity)
+import PeerHarness (H (..), capFor, dispatchRecorded, grantOf, newH, relPath, seedIdentity)
 
 -- ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -146,7 +146,7 @@ scripted p chan ls out andThen = do
           conn <- newConn
           writeIORef (connBinding conn) h
           writeIORef (connChannel conn) chan
-          resp <- dispatch p conn auth
+          resp <- dispatchRecorded p conn auth
           mapM_ (\o -> signResponseEnv p (Just (envelopeName auth)) o >>= writeEnv ch) resp
           andThen ch >>= putMVar out
           threadDelay 5000000
@@ -195,7 +195,7 @@ reqWith h cap chain extra signer = do
       exec = withFields (makeExecute "al1" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))) extra
       sig = signEntity signer exec
       inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sig, sig), (entHash cap, cap), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))] ++ [(entHash e, e) | e <- chain]
-  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+  answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)
 
 -- | 'reqWith' naming the operation.
 reqOp :: H -> Text -> Entity -> [Entity] -> [(Value, Value)] -> Identity -> IO (Int, Maybe Text)
@@ -205,7 +205,7 @@ reqOp h op cap chain extra signer = do
       exec = withFields (makeExecute "fd1" (relPath h "system/tree") op (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))) extra
       sig = signEntity signer exec
       inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sig, sig), (entHash cap, cap), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))] ++ [(entHash e, e) | e <- chain]
-  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+  answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)
 
 treeGet :: Value
 treeGet = grantOf ["system/tree"] ["get"] ["system/type/*"]
@@ -401,7 +401,7 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
           noAuthor = makeEntity (entType exec) (case entData exec of
             VMap kvs -> VMap ([kv | kv@(k, _) <- kvs, k /= VText "author", k /= VText "capability"] ++ [(VText "once", VBool True), (VText "expires_at", VUInt future)])
             v -> v)
-      answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope noAuthor []) `shouldReturn` (400, Just "invalid_request")
+      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope noAuthor []) `shouldReturn` (400, Just "invalid_request")
 
   describe "FD-3 (§5.2 member types, F126): every declared member of an EXECUTE, and only those" $ do
     let exec extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d3"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ extra))

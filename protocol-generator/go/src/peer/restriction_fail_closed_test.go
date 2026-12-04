@@ -82,7 +82,7 @@ func TestS13DelegationCaveatsFailClosed(t *testing.T) {
 	for _, r := range rows {
 		c, leaf := s13Chain(t, r.root, r.leaf)
 		p := c.f.p
-		if got := verifyCapabilityChain(p.localPeer, p.store, leaf, c.inc); got != r.want {
+		if got := fixtureVerifyChain(p.localPeer, p.store, leaf, c.inc); got != r.want {
 			t.Errorf("verify = %v, want %v: %s", got, r.want, r.why)
 		}
 	}

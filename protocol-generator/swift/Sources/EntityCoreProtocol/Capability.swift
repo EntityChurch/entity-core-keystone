@@ -1055,10 +1055,21 @@ public enum Capability {
     /// confer the whole group's grant, which is E3/F66's over-acceptance. §5.5's M6
     /// also requires the LOCAL peer to be a signer that has signed, so the quorum arm
     /// has no meaning in a foreign frame even on its own terms.
+    ///
+    /// ROOT TRUST ALSO REQUIRES THE ISSUER'S RECORD (post-0.8.3.33 -K DRAFT 2 K2, §5.5 *Root
+    /// trust*): where the root's granter is the LOCAL peer, `issuanceRecordHeld` is whether this
+    /// peer holds `system/capability/issued/{hex(root)}` bound to the root's hash (the caller
+    /// reads it; the walk is synchronous). With no record the chain is refused `403
+    /// capability_denied` — UNLESS a link of the chain carries a held revocation marker
+    /// (`chainMarked`), and then `403 capability_revoked` (K4, DRAFT 2's marker pin: "A root
+    /// with a marker answers `capability_revoked` whether or not its record is held").
+    /// `nil` asks nothing — the presented-authority arm (§1.4 PD-2, `rootPeerID` = the target),
+    /// where root trust is relaxed and the record is the target's to check on arrival.
     public static func verifyChainDetailed(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
         resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
-        discardRecord: UInt64 = R_DISCARD_RECORD_MS
+        discardRecord: UInt64 = R_DISCARD_RECORD_MS,
+        issuanceRecordHeld: Bool? = nil, chainMarked: Bool = false
     ) -> ChainOutcome {
         let deny = ChainOutcome(verdict: .authzDeny(code: "capability_denied"), validity: .valid)
         let rootPeer = rootPeerID ?? localPeerID
@@ -1083,6 +1094,14 @@ public enum Capability {
         } else {
             guard let rootGranter = root.data.bytesAt("granter"), resolve(rootGranter) != nil,
                   granterPeerID(root) == rootPeer else { return deny }
+        }
+        // -K K2 (`verify_capability_chain`, "in each root-check branch, after the granter
+        // test"): the issuer's record of the root, asked only where the root is this peer's.
+        if rootPeer == localPeerID, let held = issuanceRecordHeld, !held {
+            if chainMarked {
+                return ChainOutcome(verdict: .authzDeny(code: "capability_revoked"), validity: .valid)
+            }
+            return deny
         }
 
         for i in 0..<chain.count {
@@ -1483,40 +1502,46 @@ public enum Capability {
         return "/" + localPeerID + "/system/capability/grants/" + rel
     }
 
-    /// Verify a presented reentry credential against §1.4's clauses and, where they
-    /// all hold, answer the `peers` scope Dimension 4 relaxes to. `nil` relaxes
-    /// nothing.
+    /// Decide whether a presented credential is PRESENTED AUTHORITY (§1.4 PD-2 as amended by
+    /// post-0.8.3.33 -I DRAFT 1, I1) and, if it is, answer the scope Dimension 4 relaxes to:
+    /// THE TARGET, and only the target. `nil` relaxes nothing.
     ///
-    /// Every clause is required and failing any relaxes nothing:
+    /// -I keeps exactly three clauses, all of them about the credential's ORIGIN, which the
+    /// sender can decide alone:
     ///
-    /// * the chain ROOT `granter` resolves to the TARGET peer, and is NOT a
-    ///   multi-signature root — a K-of-N root is a GROUP's authority and never
-    ///   relaxes Dimension 4 (`verifyChain` refuses the quorum arm in a foreign
-    ///   frame, which is where that rule lands);
-    /// * the LEAF `grantee` is the local peer;
-    /// * valid (per-link signatures, temporal, attenuation, caveats) and not revoked.
+    /// * the CHAIN VERIFIES (§5.5's signature and attenuation walk): every link's signature
+    ///   by its granter, grantee resolution, parent linkage, and `grant_subset` between links
+    ///   — so an UNREADABLE grant on a delegated CHILD link still fails attenuation (§3.6
+    ///   rule 2 inside `grantSubset`) and the credential is not presented authority;
+    /// * the ROOT is a SINGLE-signature root whose `granter` is the TARGET (`verifyChain`
+    ///   refuses the K-of-N arm in a foreign frame — 0.8.2.19's multi-signature rule stands);
+    /// * the LEAF `grantee` is this peer.
+    ///
+    /// "The sender MUST NOT refuse a credential that passes them on its own `handlers`,
+    /// `operations`, `peers` or `resources`, its expiry, or its revocation." So, against the
+    /// code this replaces: the chain's VALIDITY (S-8: expired / not yet valid) is no longer
+    /// read — `verifyChainDetailed`'s structural verdict alone; REVOCATION is no longer read
+    /// (the `isRevoked` input is deleted); and the credential's own GRANTS are no longer read
+    /// at all — not their coverage, and not their readability (`wellFormed`), so a single
+    /// target-minted grant whose `peers` or `constraints` is unreadable is SENT, and the target
+    /// decides. BEFORE (0.8.3.33): valid + not revoked + `grants.first.wellFormed`, relaxing to
+    /// the credential's own `peers` scope (default: the target).
     public static func targetMintedPeersRelaxation(
         _ cred: Entity, included: [HashKey: Entity], localPeerID: String, targetPeerID: String,
-        now: UInt64, resolve: Resolver, granterPeerID: (Entity) -> String?,
-        isRevoked: (Entity) -> Bool
+        now: UInt64, resolve: Resolver, granterPeerID: (Entity) -> String?
     ) -> Scope? {
         // Nothing to relax — the default already covers this peer. Treating a
         // self-targeted credential as a relaxation would make the exemption reachable
         // with no foreign mint at all.
         guard targetPeerID != localPeerID else { return nil }
-        guard verifyChain(cred, included: included, localPeerID: localPeerID, now: now,
-                          resolve: resolve, granterPeerID: granterPeerID,
-                          rootPeerID: targetPeerID) == .allow else { return nil }
-        guard !isRevoked(cred) else { return nil }
+        // -I §6: "the root-trust rule, in the target's frame" — the issuance record (-K K2) is
+        // the target's to check on arrival, so none is asked here (`issuanceRecordHeld: nil`).
+        guard verifyChainDetailed(cred, included: included, localPeerID: localPeerID, now: now,
+                                  resolve: resolve, granterPeerID: granterPeerID,
+                                  rootPeerID: targetPeerID).verdict == .allow else { return nil }
         guard let granteeHash = cred.data.bytesAt("grantee"), let grantee = resolve(granteeHash),
               peerIDOf(grantee) == localPeerID else { return nil }
-        // The credential's own `peers` scope is what Dimension 4 relaxes TO. Absent
-        // means the granter — the target peer — which is the ordinary reentry shape:
-        // "you may dispatch back to me."
-        // An ill-typed credential grant relaxes nothing (the reconciliation's fail-closed
-        // rule; its `peers` scope alone was already refused by `peersScopeReadable`).
-        guard let g = grants(of: cred).first, g.wellFormed else { return nil }
-        return g.peers ?? Scope(include: [targetPeerID])
+        return Scope(include: [targetPeerID])
     }
 
     /// §1.4's PD-2 gate: `check_permission` run before a locally-originated
@@ -1528,8 +1553,8 @@ public enum Capability {
     ///   in the LOCAL frame, with Dimension 1's pattern the target uri's
     ///   PEER-RELATIVE path;
     /// * a valid capability MINTED BY THE TARGET PEER naming this peer as `grantee`
-    ///   relaxes Dimension 4 (`peers`) AND ONLY DIMENSION 4, to the peers that
-    ///   capability covers, evaluated in the TARGET's frame.
+    ///   relaxes Dimension 4 (`peers`) AND ONLY DIMENSION 4, to the TARGET (-I I1: "What the
+    ///   credential covers is the target's to decide, on arrival").
     ///
     /// *"The target answers WHERE; the handler's grant answers WHAT."* A credential
     /// is NOT a grant: with no handler grant there is nothing to supply Dimensions
@@ -1556,13 +1581,13 @@ public enum Capability {
         localPeerID: String, targetPeerID: String, handlerPattern: String, operation: String,
         handlerGrant: Entity, resource: ResourceTarget, cred: Entity?,
         included: [HashKey: Entity], now: UInt64, resolve: Resolver,
-        granterPeerID: (Entity) -> String?, isRevoked: (Entity) -> Bool
+        granterPeerID: (Entity) -> String?
     ) -> Bool {
         // Computed FIRST and consulted LAST, so no credential can stand in for 1-3.
         let relaxTo: Scope? = cred.flatMap {
             targetMintedPeersRelaxation($0, included: included, localPeerID: localPeerID,
                                         targetPeerID: targetPeerID, now: now, resolve: resolve,
-                                        granterPeerID: granterPeerID, isRevoked: isRevoked)
+                                        granterPeerID: granterPeerID)
         }
         for g in grants(of: handlerGrant) {
             guard g.wellFormed else { continue }   // ill-typed in any dimension: satisfies nothing

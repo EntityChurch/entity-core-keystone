@@ -150,7 +150,7 @@ final class ReconciliationTests: XCTestCase {
             localPeerID: local.peerID, targetPeerID: local.peerID, handlerPattern: "system/validate/echo",
             operation: "echo", handlerGrant: own.entity, resource: echoResource,
             cred: nil, included: [:], now: 0, resolve: { _ in nil },
-            granterPeerID: { _ in nil }, isRevoked: { _ in false })
+            granterPeerID: { _ in nil })
     }
 
     func pathPermission(_ g: CBORValue) -> Bool {
@@ -225,13 +225,15 @@ final class ReconciliationTests: XCTestCase {
                 localPeerID: local.peerID, targetPeerID: x.peerID, handlerPattern: "system/validate/echo",
                 operation: "echo", handlerGrant: own.entity, resource: echoResource, cred: c.entity,
                 included: inc, now: 0, resolve: { inc[HashKey($0)] },
-                granterPeerID: { c in c.data.bytesAt("granter").flatMap { inc[HashKey($0)] }.flatMap { Capability.peerIDOf($0) } },
-                isRevoked: { _ in false })
+                granterPeerID: { c in c.data.bytesAt("granter").flatMap { inc[HashKey($0)] }.flatMap { Capability.peerIDOf($0) } })
         }
         let (good, gi) = try cred(.textMap([("include", .array([.text("*")]))]))
         XCTAssertTrue(admits(good, gi), "antecedent: a well-typed target-minted credential did not relax Dimension 4")
+        // INVERTED by -I DRAFT 1 (I1): the sender MUST NOT refuse a target-minted credential "on
+        // its own `handlers`, `operations`, `peers` or `resources`" — an ill-typed `operations` is
+        // the target's to judge on arrival. BEFORE (0.8.3.33): XCTAssertFalse.
         let (bad, bi) = try cred(.textMap([("include", .array([.text("*")])), ("exclude", .array([.uint(7)]))]))
-        XCTAssertFalse(admits(bad, bi), "a credential with operations exclude [7] relaxed Dimension 4")
+        XCTAssertTrue(admits(bad, bi), "-I: a target-minted credential with operations exclude [7] was refused at the sender")
     }
 
     // End to end through Peer.dispatch: a signed capability whose `operations` exclude

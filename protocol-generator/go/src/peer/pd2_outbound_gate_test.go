@@ -236,7 +236,7 @@ func TestPD2MultisigRootNeverRelaxesDimension4(t *testing.T) {
 	// Antecedent control: the quorum is well-formed and DOES verify in the local
 	// frame. If this fails, the case below refuses for a structural reason and
 	// measures nothing — which is exactly the state the first version was in.
-	if verifyCapabilityChainRootedAt(local.localPeer, local.localPeer, local.store, credMulti, inMulti) != VerdictAllow {
+	if fixtureVerifyChainRootedAt(local.localPeer, local.localPeer, local.store, credMulti, inMulti) != VerdictAllow {
 		t.Fatal("the quorum does not verify even locally — this case cannot discriminate the " +
 			"foreign-frame rule from an ordinary M3/M4/M6 refusal")
 	}

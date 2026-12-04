@@ -430,7 +430,7 @@ func TestV3GrantSubsetReadsPeers(t *testing.T) {
 		for _, e := range []Entity{root, rootSig, child, x.SignEntity(child), p.identity.PeerEntity(), x.PeerEntity()} {
 			inc.Add(e)
 		}
-		got := verifyCapabilityChain(L, p.store, child, inc) == VerdictAllow
+		got := fixtureVerifyChain(L, p.store, child, inc) == VerdictAllow
 		if got != r.want {
 			t.Errorf("chain verifies [%s] = %v, want %v", r.what, got, r.want)
 		}
@@ -439,8 +439,12 @@ func TestV3GrantSubsetReadsPeers(t *testing.T) {
 
 // ── V-4 ─────────────────────────────────────────────────────────────────────
 
-// TestV4RelaxationNeedsReadableGrant — V4a: a target-minted credential whose grant is
-// unreadable relaxes nothing; the readable control relaxes Dimension 4. PLANT V4p.
+// TestV4RelaxationNeedsReadableGrant — SUPERSEDED by core post-0.8.3.33 -I DRAFT 1 (§6, the
+// amended row): a target-minted credential, a single grant whose `peers` or `constraints`
+// is unreadable, is SENT — the sender no longer decides authority from the credential's
+// grants, so it has no grant to apply §3.6 rule 2 to; the target does, on arrival. Every
+// row now relaxes Dimension 4 to the target. BEFORE (V4a, until 2026-11-19): the three
+// unreadable rows relaxed nothing (want false). PLANT V4p is retired with them.
 func TestV4RelaxationNeedsReadableGrant(t *testing.T) {
 	local, remote := twoPeers(t)
 	own, ok := local.store.GetAt(grantPathFor(local.localPeer, "system/validate/dispatch-outbound"))
@@ -472,9 +476,9 @@ func TestV4RelaxationNeedsReadableGrant(t *testing.T) {
 	}{
 		{"control: peers absent (→ the target)", "", nil, true},
 		{"control: peers {include:[*]}", "peers", ptr(scopeCbor([]string{"*"}, nil)), true},
-		{"V4a peers {include:[*], exclude:[\"garbage\"]}", "peers", ptr(scopeCbor([]string{"*"}, []string{"garbage"})), false},
-		{"V4a peers {include:[\"garbage\", *]}", "peers", ptr(scopeCbor([]string{"garbage", "*"}, nil)), false},
-		{"V4a constraints: 7 (peers absent)", "constraints", ptr(cbor.Uint(7)), false},
+		{"V4a peers {include:[*], exclude:[\"garbage\"]}", "peers", ptr(scopeCbor([]string{"*"}, []string{"garbage"})), true}, // -I: sent
+		{"V4a peers {include:[\"garbage\", *]}", "peers", ptr(scopeCbor([]string{"garbage", "*"}, nil)), true},                // -I: sent
+		{"V4a constraints: 7 (peers absent)", "constraints", ptr(cbor.Uint(7)), true},                                         // -I: sent
 	} {
 		cred, inc := mint(r.k, r.v)
 		got := checkOutboundSubDispatch(local.localPeer, remote.localPeer, echo, "echo", local.store,

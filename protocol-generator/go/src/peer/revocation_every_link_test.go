@@ -83,7 +83,7 @@ func (c s7Chain) revoke(by Identity, token Entity) {
 func TestS7IntermediateLink(t *testing.T) {
 	c := newS7(t)
 	p := c.f.p
-	if verifyCapabilityChain(p.localPeer, p.store, c.l2, c.inc) != VerdictAllow {
+	if fixtureVerifyChain(p.localPeer, p.store, c.l2, c.inc) != VerdictAllow {
 		t.Fatal("antecedent: the three-link chain must verify")
 	}
 	if isRevoked(p.localPeer, p.store, c.l2, c.inc) {

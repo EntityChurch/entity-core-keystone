@@ -74,7 +74,7 @@ echoBy h by audience uri = do
         , (entHash tokSig, tokSig)
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
-  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+  menv <- dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)
   pure (answer menv)
 
 answer :: Maybe Envelope -> (Int, Maybe Text)
@@ -146,7 +146,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       h <- newH True
       let exec = makeExecuteTo (Just (peerLocal (hPeer h))) "sp" (relPath h "system/validate/echo") "echo" ping Nothing (idIdentityHash (hClient h)) Nothing
           bad = signEntity stranger exec
-      menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec [(idIdentityHash (hClient h), idPeerEntity (hClient h)), (entHash bad, bad), (idIdentityHash stranger, idPeerEntity stranger)])
+      menv <- dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec [(idIdentityHash (hClient h), idPeerEntity (hClient h)), (entHash bad, bad), (idIdentityHash stranger, idPeerEntity stranger)])
       answer menv `shouldBe` (401, Just "authentication_failed")
 
   describe "§4.7 the initiator's eight checks on the responder's first frame" $ do
@@ -249,7 +249,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       env <- initiatorAuthenticate (hPeer a) ChanEcs testBinding remoteB "ia"
       conn <- newConn
       writeIORef (connBinding conn) testBinding
-      answer <$> dispatch (hPeer b) conn env `shouldReturn` (200, Nothing)
+      answer <$> dispatchRecorded (hPeer b) conn env `shouldReturn` (200, Nothing)
       fmap remotePeerId <$> readIORef (connRemote conn) `shouldReturn` Just (peerLocal (hPeer a))
       g <- readIORef (connPeerGrant conn)
       fmap entType g `shouldBe` Just "system/capability/grant"
@@ -260,7 +260,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       env <- initiatorAuthenticate (hPeer a) ChanEcs testBinding remoteB "ia"
       conn <- newConn
       writeIORef (connBinding conn) (BS.replicate 32 0x01)
-      answer <$> dispatch (hPeer b) conn env `shouldReturn` (401, Just "authentication_failed")
+      answer <$> dispatchRecorded (hPeer b) conn env `shouldReturn` (401, Just "authentication_failed")
 
   describe "§4.4 a dead matched policy entry, at authenticate and renew" $
     it "(D1) an expired entry for the caller grants nothing beyond the floor; its ttl_ms still applies" $ do
@@ -277,7 +277,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
               )
       bindAt h ("system/capability/policy/" <> idPeerId (hClient h)) entry
       env <- handshakeEnv (hPeer h) (hConn h) (hClient h)
-      renewed <- dispatch (hPeer h) (hConn h) (Envelope (renewExec "r") [])
+      renewed <- dispatchRecorded (hPeer h) (hConn h) (Envelope (renewExec "r") [])
       let tokOf e = do
             res <- field (envRoot e) "result" >>= either (const Nothing) Just . entityOfCbor
             th <- bytesField res "token"
@@ -296,7 +296,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
           attempt n = do
             let exhaust k = admitHandshake (hPeer h) >>= \ok -> if ok && k < 4 * handshakesPerSecond then exhaust (k + 1) else pure ()
             exhaust (0 :: Int)
-            r <- answer <$> dispatch (hPeer h) (hConn h) (Envelope (renewExec "r") [])
+            r <- answer <$> dispatchRecorded (hPeer h) (hConn h) (Envelope (renewExec "r") [])
             if r /= (429, Just "rate_limited") && n > 0 then attempt (n - 1) else pure r
       attempt 3 `shouldReturn` (429, Just "rate_limited")
     it "(e) past the bound the OLDEST unauthenticated session is dropped" $ do
@@ -376,21 +376,21 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       a <- newH False
       b <- newH False
       (env, conn) <- authOn a b testBinding
-      answer <$> dispatch (hPeer b) conn env `shouldReturn` (200, Nothing)
+      answer <$> dispatchRecorded (hPeer b) conn env `shouldReturn` (200, Nothing)
       readIORef (connEstablished conn) `shouldReturn` True
     it "(P2) two session proofs, one of them valid -> 401 authentication_failed, not established" $ do
       a <- newH False
       b <- newH False
       (env, conn) <- authOn a b testBinding
       let pr = extraProof a
-      answer <$> dispatch (hPeer b) conn env {envIncluded = envIncluded env ++ [(entHash pr, pr)]} `shouldReturn` (401, Just "authentication_failed")
+      answer <$> dispatchRecorded (hPeer b) conn env {envIncluded = envIncluded env ++ [(entHash pr, pr)]} `shouldReturn` (401, Just "authentication_failed")
       readIORef (connEstablished conn) `shouldReturn` False
     it "(P3) zero session proofs -> 401 authentication_failed" $ do
       a <- newH False
       b <- newH False
       (env, conn) <- authOn a b testBinding
       let noProof = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e /= "system/protocol/connect/session-proof"]}
-      answer <$> dispatch (hPeer b) conn noProof `shouldReturn` (401, Just "authentication_failed")
+      answer <$> dispatchRecorded (hPeer b) conn noProof `shouldReturn` (401, Just "authentication_failed")
     it "(P4) the responder's first frame with two proofs (one valid) or none -> the initiator ends the session" $ do
       h <- newH False
       env <- firstFrame h testBinding
@@ -404,7 +404,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
     let unauthored h uri = do
           let exec0 = makeExecuteTo (Just (peerLocal (hPeer h))) "na" uri "echo" ping Nothing (idIdentityHash (hClient h)) Nothing
               exec = makeEntity (entType exec0) (dropK "author" (entData exec0))
-          answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec [])
+          answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec [])
     it "(N1) no author, own namespace -> 401 authentication_failed (C-14)" $ do
       h <- newH True
       unauthored h (relPath h "system/validate/echo") `shouldReturn` (401, Just "authentication_failed")

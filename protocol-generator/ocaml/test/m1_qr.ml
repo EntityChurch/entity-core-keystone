@@ -24,6 +24,11 @@
      R8p serve a signed pre-handshake EXECUTE       -> the R8 rows *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 let table = Sys.getenv_opt "QR_TABLE" = Some "1"
@@ -177,6 +182,9 @@ let chain_echo_env (p : Peer.t) child_gs parent_gs =
   in
   let root = tok ~granter:p.Peer.identity.Identity.identity_hash ~grantee:x_e.Model.hash parent_gs in
   let child = tok ~granter:x_e.Model.hash ~grantee:who.Identity.identity_hash ~parent:root.Model.hash child_gs in
+  (* core -K DRAFT 2: the key holder records the root it signed (test/keyholder.ml); this
+     envelope goes over the wire, past the in-process dispatch shadow. *)
+  Keyholder.record p [ root ];
   signed ~cap:child ~bundle:[ root; Identity.sign_entity p.Peer.identity root; x_e; sign_as other x_e child ] p
     "system/validate/echo" "echo" Wire.empty_params
 

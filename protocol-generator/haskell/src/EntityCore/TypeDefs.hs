@@ -266,7 +266,10 @@ allTypes =
       , ("capability", opt (fref "system/hash"))
       , ("deliver_to", opt (fref "system/delivery-spec"))
       , ("deliver_token", opt (fref "system/hash"))
-      , ("durability_request", opt (fref "system/durability-request"))
+        -- EXTENSION-DURABILITY is retired (deprecated and archived by architecture,
+        -- 2026-11-17): `durability_request` is no longer declared, so a received one
+        -- is an unknown EXECUTE member and is ignored (MUST-ignore). Nothing in this
+        -- peer ever read it.
         -- §3.2 (0.8.3.27; was carried-request DRAFT 2 §3, §4.2b): the author's deadline (ms
         -- since the epoch) and at-most-once at the author's request
       , ("expires_at", opt (fref "primitive/uint"))
@@ -281,7 +284,7 @@ allTypes =
       [ ("request_id", fref "primitive/string")
       , ("result", fref "core/entity")
       , ("status", fref "primitive/uint")
-      , ("durability", opt (fref "system/durability-result"))
+        -- (`durability` removed with EXTENSION-DURABILITY, 2026-11-17.)
         -- §3.3 (0.8.3.27; was carried-request DRAFT 2 §3a): the content hash of the EXECUTE
         -- answered. Optional in the TYPE because §4.11's uncorrelated refusal has
         -- none; the rule requires it on every other response.

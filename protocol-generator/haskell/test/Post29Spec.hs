@@ -111,7 +111,7 @@ authoredWith h grants rel op resource arrange = do
         , inc capSig
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
-  reply <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec (arrange exec cap capSig honest))
+  reply <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec (arrange exec cap capSig honest))
 
 getRes :: [Text] -> [Text] -> Maybe Value
 getRes ts ex = Just (treeGetResource ts ex)
@@ -298,7 +298,7 @@ spec = describe "K-33/K-34/K-35: 0.8.3.29 + post-0.8.3.29 DRAFT 2" $ do
                       ]
                 exec = makeConnectExecute "c-authenticate" "authenticate" auth
                 base = [(idIdentityHash who, idPeerEntity who), inc proof]
-            fst . reply <$> dispatch p conn (Envelope exec (arrange base (inc (signEntity who proof)) (inc (forged 0x05 who proof))))
+            fst . reply <$> dispatchRecorded p conn (Envelope exec (arrange base (inc (signEntity who proof)) (inc (forged 0x05 who proof))))
       a <- run (\bs g d -> bs ++ [d, g])
       b <- run (\bs g d -> bs ++ [g, d])
       c <- run (\bs _ d -> bs ++ [d])

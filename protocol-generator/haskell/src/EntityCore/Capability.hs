@@ -66,6 +66,13 @@ module EntityCore.Capability
   , Rev (..)
   , noRev
   , pureCtx
+    -- * -K K2/K3: the issuance record (post-0.8.3.33 DRAFT 2)
+  , RecordRead
+  , holdsIssuanceRecord
+  , issuedRecordPath
+  , issuedBase
+    -- * -I (post-0.8.3.33 DRAFT 1): the presented credential's provenance
+  , presentedProvenance
     -- * §5.1 / §6.2 revocation (post-0.8.3.25 S-7: every link)
   , isRevoked
   , collectChain
@@ -143,6 +150,12 @@ data ReqVerdict
   | ReqAuthzDeny
   | ReqUnresolvable
   | ReqChainTooDeep
+  | ReqChainRefused Text
+    -- ^ -K K2: refused AT THE CHAIN STEP with this 403 code (@capability_denied@ for
+    -- a root with no issuance record; @capability_revoked@ when a link of it also
+    -- carries a held marker — the DRAFT 2 marker pin)
+  | ReqStorageError
+    -- ^ a record or marker read failed: @500 storage_error@
   deriving (Eq, Show)
 
 -- | A pure entity resolver: included set ∪ content-store snapshot. (N8: the
@@ -982,27 +995,56 @@ hasDuplicateSigners = go []
 -- | The revocation state a verdict reads: S-7's markers, on every link. (Revision 12
 -- withdrew S-9, peer-key revocation, entirely: there is no key predicate. A marker
 -- is the only revocation authority.)
-newtype Rev = Rev
+--
+-- @rvFault@ (-K DRAFT 2 §7): the marker READ for this hash failed. "A store failure on
+-- either read is @500 storage_error@, never ... an absent marker", so a faulted read
+-- is never answered as unmarked (nor as marked): the chain verdict is
+-- 'ChainStorageError'.
+data Rev = Rev
   { rvMarked :: ByteString -> Bool
+  , rvFault :: ByteString -> Bool
   }
 
 noRev :: Rev
-noRev = Rev (const False)
+noRev = Rev (const False) (const False)
+
+-- | The issuance-record read (-K K2, §5.1 / §5.5 as DRAFT 2 amends them): for a root's
+-- content hash @h@, the hash bound at @system/capability/issued/{hex(h)}@ ('Right
+-- Nothing': unbound), or 'Left' when the read FAILED.
+type RecordRead = ByteString -> Either () (Maybe ByteString)
 
 -- | What a chain verdict is judged against: the local peer's peer-id (landed §5.5
 -- M6 compares a multi-granter root's verified signers with it), the validity clock
--- @F@, and the revocation state.
+-- @F@, the revocation state, and — -K K2 — the issuer's own issuance records.
+--
+-- @vcRecord@ is 'Nothing' exactly where root trust is RELAXED or no tree state is
+-- held: the pure API and §1.4's presented-authority arm (-K §3.2: "Where root trust
+-- is relaxed, the check of the record goes with it ... the sender verifies a root
+-- the target signed and cannot hold the target's record").
 data VCtx = VCtx
   { vcLocal :: Text
   , vcNow :: Word64
   , vcRev :: Rev
+  , vcRecord :: Maybe RecordRead
   }
 
 -- | A context for callers that hold no tree state (unit tests, the old pure API):
--- no revocations, and the local hash found among the resolvable @system/peer@
--- entities of the bundle.
+-- no revocations, no record check, and the local hash found among the resolvable
+-- @system/peer@ entities of the bundle.
 pureCtx :: Text -> Word64 -> [(ByteString, Entity)] -> VCtx
-pureCtx localPeer nowMs _included = VCtx localPeer nowMs noRev
+pureCtx localPeer nowMs _included = VCtx localPeer nowMs noRev Nothing
+
+-- | -K K2's @holds_issuance_record@: the record is bound AND binds exactly @h@ ("record
+-- is not null and record.content_hash == h"). 'Left': the read failed.
+holdsIssuanceRecord :: RecordRead -> ByteString -> Either () Bool
+holdsIssuanceRecord rd h = (== Just h) <$> rd h
+
+-- | The path of root @h@'s issuance record at @localPeer@ (-K K3).
+issuedRecordPath :: Text -> ByteString -> Text
+issuedRecordPath localPeer h = issuedBase localPeer <> "/" <> hexOf h
+
+issuedBase :: Text -> Text
+issuedBase localPeer = "/" <> localPeer <> "/system/capability/issued"
 
 -- | §3.6 M3 structure of a multi-signature root — root-only; a real quorum
 -- (n ≥ 2); a usable threshold (2 ≤ threshold ≤ n); distinct signers. (Revision 12
@@ -1330,6 +1372,14 @@ data ChainVerdict
   | ChainExpired
   | ChainNotYetValid
   | ChainRevoked
+  | ChainNoRecord
+    -- ^ -K K2: a locally-rooted chain whose root has no issuance record here, and no
+    -- link carrying a held marker — @403 capability_denied@, AT THE CHAIN STEP
+  | ChainNoRecordRevoked
+    -- ^ -K DRAFT 2's marker pin: no record, AND a link carries a held marker — @403
+    -- capability_revoked@ at the chain step ("a peer that holds the marker knows")
+  | ChainStorageError
+    -- ^ a record or marker read failed: @500 storage_error@, never an absence
   deriving (Eq, Show)
 
 verifyChain :: VCtx -> Text -> Resolver -> [(ByteString, Entity)] -> Entity -> ChainVerdict
@@ -1423,9 +1473,36 @@ verifyChain ctx rootPeer resolve included capability =
             (x : _) -> Just x
             [] -> Nothing
           revoked = isRevoked (rvMarked (vcRev ctx)) resolve capability
+          -- A marker read that FAILED, on any link: never read as unmarked.
+          markFault = any (rvFault (vcRev ctx) . entHash) chain
+          -- -K K2 (post-0.8.3.33 DRAFT 2, §5.5 Root trust): where the root's granter
+          -- is the LOCAL peer — never on §1.4's presented-authority arm, where the
+          -- root is the target's (rootPeer /= localPeer, and vcRecord is Nothing
+          -- there) — root trust also requires the local peer's issuance record of
+          -- the root, bound and binding exactly its content hash. A multi-sig root
+          -- is read the same way: "the local peer holds its record of having signed
+          -- it".
+          --
+          -- THE MARKER PIN (DRAFT 2's delta, §3.3 / §6.5): with no record, a chain
+          -- any link of which carries a held marker answers capability_revoked, not
+          -- capability_denied — "a peer that holds the marker knows". Without the
+          -- pin a revoked root whose record was dropped (by revoke, by eviction, by
+          -- a tree:put) answered capability_denied, because the chain step runs
+          -- before revocation.
+          recordVerdict = case vcRecord ctx of
+            Just rd | rootPeer == localPeer -> case holdsIssuanceRecord rd (entHash root) of
+              Left () -> Just ChainStorageError
+              Right True -> Nothing
+              Right False
+                | markFault -> Just ChainStorageError
+                | revoked -> Just ChainNoRecordRevoked
+                | otherwise -> Just ChainNoRecord
+            _ -> Nothing
        in if not rootOk
             then ChainDenied
-            else
+            else case recordVerdict of
+             Just v -> v
+             Nothing ->
               if any fst results
                 then ChainUnresolvable -- §5.5: the 401 carve-out takes precedence
                 else
@@ -1435,7 +1512,10 @@ verifyChain ctx rootPeer resolve included capability =
                       Just Unrepresentable -> ChainDenied
                       Just Expired -> ChainExpired
                       Just NotYetValid -> ChainNotYetValid
-                      _ -> if revoked then ChainRevoked else ChainOk
+                      _
+                        | markFault -> ChainStorageError
+                        | revoked -> ChainRevoked
+                        | otherwise -> ChainOk
 
 -- | §5.1 @is_revoked@ as post-0.8.3.25 rev 3 S-7 restates it (caller supplies the
 -- membership predicate over @system/capability/revocations/{hash_hex}@): a chain is
@@ -1527,6 +1607,10 @@ verifyRequest ctx resolve env =
                                     ChainNotYetValid -> ReqAllowRevoked "capability_not_yet_valid"
                                     ChainRevoked -> ReqAllowRevoked "capability_revoked"
                                     ChainOk -> ReqAllow
+                                    -- -K K2, §6.5's chain step as DRAFT 2 amends it.
+                                    ChainNoRecord -> ReqChainRefused "capability_denied"
+                                    ChainNoRecordRevoked -> ReqChainRefused "capability_revoked"
+                                    ChainStorageError -> ReqStorageError
 
 -- ── §1.4 PD-2: outbound sub-dispatch authorization ────────────────────────────
 
@@ -1580,28 +1664,53 @@ grantPathFor localPeer pattern =
 --     relaxes Dimension 4 ('verifyCapabilityChainRootedAt' refuses the quorum arm
 --     in a foreign frame, which is where that rule lands);
 --   * the LEAF @grantee@ is the local peer;
---   * valid (per-link signatures, temporal, attenuation, caveats) and not revoked.
+--   * the chain verifies: per-link signatures, linkage and the attenuation walk
+--     (§5.5 / §5.6 — a delegated CHILD link with an unreadable grant fails
+--     @grant_subset@ there, so it is not presented authority).
+--
+-- -I DRAFT 1 (amended 2026-11-17), I1 / §5: "relaxes Dimension 4 — and only
+-- Dimension 4 — to the TARGET. What the credential covers is the target's to
+-- decide, on arrival." and "The sender MUST NOT refuse a credential that passes them
+-- on its own handlers, operations, peers or resources, its expiry, or its
+-- revocation". So the relaxation is always @{include: [target]}@, and nothing about
+-- the credential's OWN grants, its validity or its markers is read here.
+-- SUPERSEDED (0.8.2.19's E1 coverage clause, here until 2026-11-19): the relaxation
+-- was the credential's own @peers@ scope, an ill-typed credential grant relaxed
+-- nothing, and an expired or revoked credential relaxed nothing — the sender refused
+-- on what only the target can judge (§6 of -I: the unreadable-peers and
+-- unreadable-constraints rows, the expired, revoked and non-covering rows).
+--
+-- The @nowMs@ and revocation arguments are kept for the callers' shape; neither
+-- decides anything here any more (-K §3.2: the record check is the issuer's too, and
+-- is relaxed with root trust on this arm).
 targetMintedPeersRelaxation ::
   Text -> Text -> Word64 -> (ByteString -> Bool) -> Resolver -> [(ByteString, Entity)] -> Entity -> Maybe Scope
-targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included cred
+targetMintedPeersRelaxation localPeer targetPeer nowMs _revoked resolve included cred
+  | presentedProvenance localPeer targetPeer nowMs resolve included cred = Just (Scope [targetPeer] [])
+  | otherwise = Nothing
+
+-- | -I's provenance test (§1.4 *The presented credential MUST be verified*, as -I
+-- DRAFT 1 §5 replaces its list): "The capability chain verifies (§5.5); its ROOT is
+-- a single-signature root whose granter resolves to the target peer's identity
+-- (§3.6); and its leaf grantee resolves to the local peer's identity."
+--
+-- "Chain verifies" is the signature and attenuation walk ('verifyChain' against the
+-- target's root, no record read — 'pureCtx'); its VALIDITY verdicts
+-- ('ChainExpired', 'ChainNotYetValid') are the target's to judge on arrival and are
+-- accepted here, as revocation is (no marker is read). Everything structural still
+-- refuses: a broken signature or linkage, an unattenuated or unreadable child link,
+-- unreadable delegation caveats, @minted_under@, a malformed temporal field, an
+-- unresolvable grantee.
+presentedProvenance :: Text -> Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> Bool
+presentedProvenance localPeer targetPeer nowMs resolve included cred
   -- Nothing to relax — the default already covers this peer. Treating a
   -- self-targeted credential as a relaxation would make the exemption reachable
   -- with no foreign mint at all.
-  | targetPeer == localPeer = Nothing
+  | targetPeer == localPeer = False
   | otherwise =
-      case verifyCapabilityChainRootedAt localPeer targetPeer nowMs resolve included cred of
-        (Allow, False)
-          | not (isRevoked revoked resolve cred)
-          , granteeIsLocal ->
-              -- The credential's own `peers` scope is what Dimension 4 relaxes TO.
-              -- Absent means the granter — the target peer — which is the ordinary
-              -- reentry shape: "you may dispatch back to me."
-              case grantsOfToken cred of
-                -- R2: an ill-typed credential grant relaxes nothing.
-                (g : _) | grWellTyped g -> Just (fromMaybe (Scope [targetPeer] []) (grPeers g))
-                (_ : _) -> Nothing
-                [] -> Nothing
-        _ -> Nothing
+      granteeIsLocal
+        && verifyChain (pureCtx localPeer nowMs included) targetPeer resolve included cred
+          `elem` [ChainOk, ChainExpired, ChainNotYetValid]
   where
     -- §7.4 peer_id_of (0.8.3.1).
     granteeIsLocal = case bytesField cred "grantee" of
@@ -1616,9 +1725,11 @@ targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included 
 --   * the EXECUTING HANDLER'S GRANT decides all four dimensions (§6.8), evaluated
 --     in the LOCAL frame, with Dimension 1's pattern the target uri's
 --     PEER-RELATIVE path;
---   * a valid capability MINTED BY THE TARGET PEER naming this peer as @grantee@
---     relaxes Dimension 4 (@peers@) AND ONLY DIMENSION 4, to the peers that
---     capability covers, evaluated in the TARGET's frame.
+--   * a capability MINTED BY THE TARGET PEER naming this peer as @grantee@, whose
+--     chain verifies, relaxes Dimension 4 (@peers@) AND ONLY DIMENSION 4, to the
+--     target (-I DRAFT 1 I1; it was "to the peers that capability covers" until
+--     2026-11-19). What the credential covers, and whether it is still valid or
+--     revoked, is the target's to decide on arrival.
 --
 -- /"The target answers WHERE; the handler's grant answers WHAT."/ A credential is
 -- NOT a grant: with no handler grant there is nothing to supply Dimensions 1-3, so

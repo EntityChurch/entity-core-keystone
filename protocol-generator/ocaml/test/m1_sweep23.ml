@@ -9,6 +9,11 @@
    check against its floor. *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 (* ── R-u — one peer-id per identity (0.8.3.21; §1.5, §3.6, §4.6 step 3, §4.7 step 7,
@@ -169,7 +174,10 @@ let r_u ~check =
   let shaped = cred_with [ (Cbor.Text "peers", scope [ sha256_form x ]) ] in
   check "R-u PD-2 relaxation: a target-minted credential, peers [X] -> relaxes to X (antecedent)" (relax canon);
   ignore (stored p x);
-  check "R-u PD-2 relaxation: the same credential, peers [X SHA-256] (X recorded) -> relaxes nothing" (not (relax shaped));
+  (* core -I I1 (2026-11-19): the credential's own `peers` is the TARGET's to read, so a
+     form the sender would not match no longer stops the relaxation (to the target).
+     BEFORE: "-> relaxes nothing". *)
+  check "R-u PD-2 relaxation: the same credential, peers [X SHA-256] (X recorded) -> -I: still relaxes to the target" (relax shaped);
   (* ── (6) mint ── *)
   let caller_cap = token_of [ peers_grant [ "*" ] ] in
   let mint_grants peers =

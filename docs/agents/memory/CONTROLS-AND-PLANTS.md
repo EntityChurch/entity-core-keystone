@@ -34,6 +34,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A GUARD THAT WAS NEVER EXECUTED IS NOT A GUARD — and "it's just a preflight" is exactly how one ships unrun
 - A GATE'S SCOPE STATEMENT IS ITSELF UNGATED, AND IT IS THE ONE SENTENCE THAT EXEMPTS YOU FROM A CHECK
 - PLANTS CHOSEN BY THE CODE'S AUTHOR SHARE THE CODE'S BLIND SPOTS — the independent plant is the one that finds the missing row
+- A FIXTURE THAT SATISFIES A NEW RULE FOR EVERY OLD TEST BLINDS THE OLD SUITE TO THE RULE'S ABSENCE
 
 ---
 
@@ -188,6 +189,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   decoy's own signature verifies, its `peer_id` matches) so a fixture that silently loses one fails as a fixture.
   **Enforcement point:** those precondition assertions, now in each peer's F170 test; there is no cross-peer gate
   for the rule yet.
+  **Second and third occurrences, 2026-11-19, in a new shape: a rule added AHEAD of the one under test.** Under
+  core -K an unrecorded root is refused at root trust, before §3.6 rule 2, and with the same `403
+  capability_denied`. So arch's owed target-side row (a peer-minted root whose grant is unreadable) passes a
+  fail-open peer if the probe does not write the record first; and go's own multi-sig accept rows all went red for
+  the record's absence, never reaching M3/M4. **When a draft adds a refusal, re-read every row whose input now meets
+  it first.** **Enforcement point:** `tools/k-probe/k_probe.go` writes the record and runs a readable, recorded twin
+  (`ctl_X_record_written`, `K_off_protocol_root_recorded_is_admitted`) as the control for both unreadable arms.
 - **AN ORDER-OBSERVATION LOOP MUST BE BOUNDED ON EVERY ORDER IT ASSERTS — AND A PER-PROCESS HASH SEED CAN MAKE ONE
   ORDER UNREACHABLE AT ONE CAPACITY (2026-10-21).** swift's rebuilt F170 test passed for its builder and six times
   in isolation, then failed on the merged tree's full suite: *"no trial examined the decoy first"*. Its loop ran
@@ -751,3 +759,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   peer, planted red), and `tree_operations/cleanup` WARN→PASS in the executed-set diff at the 553f837 re-pin.
   For the other 41 peers, the 41-peer tranche reads `tree_operations/cleanup` per peer. The grep count is a
   lead only, not a census.
+- **A FIXTURE THAT SATISFIES A NEW RULE FOR EVERY OLD TEST BLINDS THE OLD SUITE TO THE RULE'S ABSENCE (2026-11-19).**
+  Core -K refuses an unrecorded root, and every M1 peer's existing suite hand-signs local roots with the peer's own
+  key (ocaml 125 red, lean 411 of 2261). Each peer fixed that with a test-only key-holder fixture that records those
+  roots — correct, because -K says the signing act records them. But the fixture also records whatever the PEER
+  failed to record, so after it no old test can see a missing K3 write. The new -K rows bypass the fixture and are
+  now the only gate for K3 (ocaml's plant P-K3, record write removed: 38 red, all in the new rows). **When a new rule
+  needs a fixture across the old suite, the new rows must not use it, and a plant must prove they still go red.**
+  **Enforcement point:** per peer — the kd/KDraft2 rows use raw create/dispatch; no cross-peer gate.
+

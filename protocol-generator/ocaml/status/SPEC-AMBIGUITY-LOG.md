@@ -386,3 +386,63 @@ C5-AUTH's not-published / exactly-54 rows (D3).
 **Plants (2026-11-01, K-C-13), each in place then restored; nothing outside `m1_k13` reddened except where named:** P-K13-EP (the old local fallback in `extract_peer`) → 7 EP rows red; P-K13-DO (drop dispatch-outbound's `NO_PEER` arm) → EP-DO (a) red (`403 capability_denied` instead of `400 invalid_path`); P-K13-CAS (CAS above the path check) → 4 PUT-H rows red (zero-hash bound ×2, different-hash ×2: `409` for `403`); P-K13-BIND (binding test above CAS) → the PUT and PUT-H precondition-first rows red (`404` for `409`); P-K13-PATH (binding test above the path check) → 4 rows red; P-K13-NOOP (unbound removal answers `200`) → 2 PUT rows and 2 C6-REMOVE rows red; P-K13-HASHAUTH (a matching `expected_hash` skips the path check) → 4 PUT-H guessed-hash (bound entity's hash) rows red. Suite 2408 → 2477.
 
 **Plants (2026-10-26):** `Store.held` reading the content store → C6-HELD's two rows red; removal refused (`400 unexpected_params`) → 11 C6-REMOVE rows red; `unsupported_key_type` → `signature_unverified` → C5-SHAPE ed448 and both C6-KT rows red; keep types unpublished → 2 C5-AUTH rows red; links not retained → 4 B5 rows red (an unretained link is not held, so keep refuses its signature). Each restored; the suite green at 2408.
+
+## A-OC-014: core -K DRAFT 2 (+ §11.1) and core -I DRAFT 1 (amended 2026-11-17), post-0.8.3.33 · BUILT (2026-11-19), provisional — four readings taken
+
+Built from the draft texts, not from the oracle or another peer. Rows: `test/m1_k2.ml`
+(83, real `Peer.dispatch`); plants and the oracle A/B are in that file's header.
+EXTENSION-DURABILITY is retired in the same change (architecture, 2026-11-17): the two
+execute types no longer declare `durability_request` / `durability`, and a received
+`durability_request` is an unknown EXECUTE member, ignored. No handler ever read it here.
+
+**What "can fail" means on this peer.** `Store` is one in-memory `Hashtbl` pair under one
+mutex: no bind, unbind or read can report failure, and `Store.listing` builds its whole
+answer inside one `with_lock` over one `Hashtbl.iter`, so it cannot fail partway (§11.1).
+`Store.fault` is a TEST seam (`None` in every peer the host builds) raising
+`Store.Storage_error` / `Store.Storage_full`, which `Peer.dispatch` answers `500
+storage_error` / `507 storage_full`. K7's seam is `Store.register_{tree,content}_consumer`
+(sync-inline, §6.13(c)); a consumer that raises is a halt recorded per thread
+(`Store.take_halts`). No consumer is registered in the core peer, so K7 is in-process only.
+
+1. **Which handler grants are recorded (K3).** Proposed §5.1: *"Every root whose granter is
+   the local peer … and which the peer would honor if presented to it, is recorded"*, and
+   in the same paragraph: *"The handler grants the peer mints for itself (§6.8) are roots of
+   this kind."* A handler grant `register` mints at a CALLER's request carries
+   `minted_under` (§6.2 rule 3), and §5.2 step 3 refuses a presented chain with
+   `minted_under` on any link, so the peer would NOT honour it if presented. Under the
+   first sentence it is not recorded; under the second it is. **Built:** not recorded
+   (`Peer.mint_token` records only roots with no `parent` and no `minted_under`); the
+   bootstrap handler grants and a `register` with no caller ARE recorded. §3.2 also says a
+   stored `minted_under` entry *"does not read its root's record"*, which fits. **Ask:**
+   say which, in §5.1's text.
+2. **What 207 carries, and where it applies (K7).** Proposed §6.10: *"The write then
+   answers `207` (§3.3), naming the consumer that halted."* §3.3's 207 row points at
+   SYSTEM-COMPOSITION §2.7A's `system/tree/partial-result`, which is not in the core text
+   this peer is built to. **Built:** 207 with the write's own result; the halted names are
+   not on the wire. Every non-connect EXECUTE that would answer 200 answers 207 when one of
+   its own writes halted a consumer, including `request` whose halted write was its
+   issuance record. **The connect path keeps 200**: authenticate's only write is its
+   token's record, and a 207 there reads to the initiator as a refused handshake while the
+   responder has established the session. **Ask:** name the carrier in core, and say
+   whether the handshake is in scope.
+3. **K5 and equal bytes.** §3.4: *"A memory-only peer meets the second branch for free. It
+   starts with no records and honors nothing it issued before the restart"*; §3.2: *"Two
+   grants minted with the same fields are one token with one record."* A handshake token
+   here is `{granter, grantee, grants, created_at}` with `created_at` in milliseconds, so a
+   restarted peer that re-mints for the same identity in the SAME millisecond reproduces a
+   pre-restart token's bytes and records it again, and that token, revoked before the
+   restart or not, is live again. A real restart takes far longer than a millisecond, so
+   this peer is not exposed in practice. The test row was, on timing alone: it went red
+   under an unrelated plant until the re-handshake was taken a few ms later and the
+   distinctness asserted. **Ask:** is the clock argument enough, or does K5's second branch
+   need *"a root minted after the restart is never byte-equal to one minted before it"*
+   (for example `created_at` strictly after the start)?
+4. **-I: what "the chain verifies" keeps.** Proposed §1.4: *"The sender MUST NOT refuse a
+   credential that passes them on its own `handlers`, `operations`, `peers` or `resources`,
+   its expiry, or its revocation."* **Built:** `Capability.target_minted_presented` accepts
+   `Chain_ok`, `Chain_expired` and `Chain_not_yet_valid`. A `not_before` in the future and a
+   future-dated link are read as the same clock as expiry. Delegation caveats
+   (`check_delegation_caveats`) stay part of the structural walk. The sender reads neither
+   `is_revoked` nor the credential's grants, readability included (-I §6). Per -K §3.2 it
+   reads no issuance record (`chain_verdict` skips the record when `root_peer` is not the
+   local peer). **Ask:** confirm `not_before` is in "its expiry".

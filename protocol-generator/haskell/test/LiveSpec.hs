@@ -42,7 +42,7 @@ import EntityCore.Session (newChannel, releaseOps, responderHandshake)
 import EntityCore.Transport (Dialed (..), acceptLoop, dialSession, listenOn, pendingCount, sendOverWithin, socketStream)
 import EntityCore.Wire (frameHeader, frameOfEnvelope, makeExecute, makeResponse, maxFrame)
 import PeerHarness (H (..), capFor, grantOf)
-import WireHarness (Got (..), WConn, closeW, dialSessionRaw, mkWConn, readFrameW, sendCloseW, sendFrameRaw, wireHandshakeAs)
+import WireHarness (Got (..), WConn, closeW, dialSessionRaw, mkWConn, readFrameW, registerTestPeer, sendCloseW, sendFrameRaw, wireHandshakeAs)
 
 -- ── bounded session helpers ───────────────────────────────────────────────────
 
@@ -80,6 +80,7 @@ ident b = either error id (identityOfSeed (BS.replicate 32 (fromIntegral b)))
 withLive :: (H -> WConn -> IO a) -> IO a
 withLive act = do
   p <- createPeer (BS.replicate 32 0x61) SeedPolicyStandard True
+  registerTestPeer p
   c <- newConn
   let h = H p c (ident 0x61) (ident 0x62) c
   bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) ->
@@ -196,6 +197,7 @@ withSeam :: (WConn -> (Maybe Word64 -> Envelope -> IO OutboundResult) -> IO Int 
 withSeam act = do
   p <- createPeer (BS.replicate 32 0x71) SeedPolicyStandard False
   remotePeer <- createPeer (BS.replicate 32 0x72) SeedPolicyStandard False
+  registerTestPeer p >> registerTestPeer remotePeer
   bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) -> do
     accepted <- newEmptyMVar
     _ <- forkIO $ do

@@ -6,6 +6,11 @@
 
 open Entitycore_codec
 
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
+
 let fails = ref 0
 
 (* [ran] counts EXECUTED checks. A suite that examined zero things prints exactly
@@ -371,7 +376,7 @@ let () =
      first `go` version shipped, and only planting caught it. *)
   let target_peer = id2.Identity.peer_id in
   (* The 2-of-3 quorum again, but carrying a NON-EMPTY grants list. [cap] above has
-     `grants: []`, and target_minted_peers_relaxation answers None for an empty list
+     `grants: []`, and target_minted_peers_relaxation (now target_minted_presented) answered None for an empty list
      BEFORE it ever reaches §1.4 -- so the "relaxes nothing" assertion below would have
      passed for a reason unrelated to the rule, and a plant that removes the §1.4
      refusal would leave it green. Measured: with [cap] it reddened one case; with this
@@ -387,8 +392,7 @@ let () =
     (Capability.verify_capability_chain ~root_peer:target_peer ~local_peer:local ~store:ms_store cap ms_inc
      = Capability.Deny);
   check "PD-2 a multi-signature root therefore relaxes NOTHING"
-    (Capability.target_minted_peers_relaxation ~local_peer:local ~target_peer ~store:ms_store cap ms_inc
-     = None);
+    (not (Capability.target_minted_presented ~local_peer:local ~target_peer ~store:ms_store cap ms_inc));
   (* CONTRAST: a SINGLE-signature root minted by the target DOES relax. The granter
      form is the only variable against the case above, which is what says the refusal
      is about the quorum and not about foreign rooting generally. *)
@@ -412,9 +416,8 @@ let () =
   let tsig = Identity.sign_entity id2 tcap in
   let tinc = [ peer_inc id1; peer_inc id2; sig_inc tsig ] in
   check "PD-2 CONTRAST: a single-sig target-minted credential DOES relax Dimension 4"
-    (match Capability.target_minted_peers_relaxation ~local_peer:local ~target_peer ~store:ms_store tcap tinc with
-     | Some sc -> sc.Capability.incl = [ target_peer ]
-     | None -> false);
+    (* core -I I1: the relaxation is TO THE TARGET, and is a yes/no on provenance. *)
+    (Capability.target_minted_presented ~local_peer:local ~target_peer ~store:ms_store tcap tinc);
   (* One gate and one exemption (§6.8 confused-deputy). The BYPASS case is the only
      input that separates the two readings: both obvious vectors agree under either one
      (sources agree -> allow, no source -> refuse). *)
@@ -799,6 +802,11 @@ let () =
      a get of the one path P it names, signs as the author, and is held only at P.
      test/m1_v32.ml. *)
   M1_v32.v32 ~check;
+  (* core -K DRAFT 2 + §11.1 and core -I DRAFT 1 amended (2026-11-19, post-0.8.3.33, not
+     folded): issuance records, root trust's record and marker pin, the restart, the
+     sweep, K7/K8/§11.1 under an injected store failure, and -I's sender rows.
+     test/m1_k2.ml (real Peer.dispatch, no key-holder shadow). *)
+  M1_k2.k2 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1020,8 +1028,13 @@ let () =
      2579 = 2514 + 65 (2026-11-09, core 0.8.3.32 X-12 and X-2; test/m1_v32.ml 63, m1_c5
        C5-AUTH +2). Re-pointed, count unchanged: every other C5 / C6 keep row to the
        peer's OWN keep road (Peer.signature_keep_own). See run-s2.sh.
+     2662 = 2579 + 83 (2026-11-19, core -K DRAFT 2 + §11.1 and core -I DRAFT 1 amended;
+       test/m1_k2.ml 83). Re-pointed, count unchanged: the pre-K fixtures that sign roots
+       with the peer's own key record them through test/keyholder.ml; KC15's held rows
+       read the root as held by its record; the -I rows in m1_v24 V4a (3), m1_sweep23 R-u
+       (1) and selftest PD-2 (2) to "sent". See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2579 in
+  let floor = 2662 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

@@ -132,7 +132,8 @@ def dialAs (addr : String) (self : EntityCore.Identity.Self) :
       | .handshake => s!"dial: the {b.name} exchange failed"
       | .responder why => s!"handshake: responder's first frame: {why}"
       | .refused _ => "handshake: authenticate refused"
-      | .noAnswer => "handshake: no verified authenticate response")
+      | .noAnswer => "handshake: no verified authenticate response"
+      | .grantUnrecorded why => s!"dial: this peer's grant could not be recorded ({why})")
 
 def freshSelf : IO EntityCore.Identity.Self := do
   pure (EntityCore.Identity.ofSeed (← IO.getRandomBytes 32))

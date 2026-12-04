@@ -82,12 +82,15 @@ final class QReconciliationTests: XCTestCase {
 
     // MARK: fixtures
 
+    let signer = PeerBox()
+
     func withClient(_ body: (Peer, PeerClient) async throws -> Void) async throws {
         let responder = try await Peer(seed: seed, seedPolicy: policy, conformanceHandlers: true)
         let server = try Server(peer: responder, port: 0)
         await server.start()
         let port = await server.port
         let me = x
+        signer.peer = responder   // -K §3.2: this test's signing act records what it signs
         let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(responder, client)
         await client.close()
@@ -134,6 +137,7 @@ final class QReconciliationTests: XCTestCase {
     func dispatchEcho(_ client: PeerClient, _ rid: String, _ grants: [CBORValue]) async throws -> (UInt64, String) {
         let env = try echoEnvelope(rid, cap: try cap(grants))
         let conn = client.connection
+        await signer.record(envelope: env)
         let r = try await bounded(10, rid) { try await conn.execute(env, requestID: rid) }
         return (status(r), status(r) == 200 ? "" : code(r))
     }
@@ -369,7 +373,8 @@ final class QReconciliationTests: XCTestCase {
                 let env = try echoEnvelope(rid, cap: child, extra: [
                     try x.signatureEntity(target: child.hash), root, try local.signatureEntity(target: root.hash)])
                 let conn = client.connection
-                let r = try await bounded(10, rid) { try await conn.execute(env, requestID: rid) }
+                await signer.record(envelope: env)
+        let r = try await bounded(10, rid) { try await conn.execute(env, requestID: rid) }
                 return (status(r), status(r) == 200 ? "" : code(r))
             }
             check(&f, "R7", "wire chain, child [good] (control)", try await chain([good], "r7-ok"), (200, ""))
@@ -393,6 +398,7 @@ final class QReconciliationTests: XCTestCase {
         let port = await server.port
         let pid = await responder.localPeerID
         let c = try cap([echoGrant()])
+        await responder.recordOffProtocolRoots([c])   // -K §3.2: the signing act records it
         func send(_ s: SessionChannel, _ rid: String, _ bytes: [UInt8]) async throws -> (UInt64, String) {
             _ = await onBlockingThread { s.writeFrame(bytes) }
             guard let a = try await readRemote(s, within: 10, rid) else { return (0, "no frame") }

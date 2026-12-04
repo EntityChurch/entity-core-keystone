@@ -569,7 +569,7 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         let x = try Wire.buildExecute(requestID: "k1-auth", uri: "system/protocol/connect", operation: "authenticate",
                                       params: try authenticateParams(client))
         let env = try Wire.encodeEnvelope(root: x, included: [client.peerEntity, proof, try client.signatureEntity(target: proof.hash)])
-        let a = await p.dispatch(try Wire.decodeEnvelope(env), connID: 31, outbound: nil)
+        let a = await p.dispatchRecorded(try Wire.decodeEnvelope(env), connID: 31, outbound: nil)
         XCTAssertEqual(a.response.entity.data.uintAt("status"), 401, "a proof without channel/declarations is refused")
         XCTAssertEqual(a.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), "authentication_failed")
         let hello = try Model.make(type: "system/protocol/connect/hello", fields: [

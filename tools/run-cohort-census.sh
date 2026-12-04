@@ -220,7 +220,7 @@ census_one() {
       unison)
         # Entered directly, so the repo is at /work here regardless of what
         # unison's own host-side REPO_ROOT resolution would have chosen.
-        ORACLE=/work/output/s4-oracles/$PROBE; export ORACLE
+        ORACLE=/work/output/${ORACLE_SUB:-s4-oracles}/$PROBE; export ORACLE
         run_podman "$peer" localhost/entity-core-keystone/unison-toolchain:latest \
           --network=none -e INCONTAINER=1 >>"$log" 2>&1; rc=$?; probed=1 ;;
     esac
@@ -411,9 +411,12 @@ while [ "$#" -gt 0 ]; do
       # Optional NAME argument. A bare `--probe` keeps the p47 default so the
       # original invocation in the 2026-08-30 session notes still works verbatim.
       case "${1:-}" in ""|-*) : ;; *) PROBE="$1"; shift ;; esac
-      [ -n "$PROBE" ] && [ -f "$REPO_ROOT/output/s4-oracles/$PROBE" ] &&
-        [ -x "$REPO_ROOT/output/s4-oracles/$PROBE" ] || {
-        echo "run-cohort-census: no probe BINARY at output/s4-oracles/${PROBE:-<empty>}" >&2
+      # The directory is ORACLE_SUB's, the same one oracle_for hands the peer (2026-11-19: this
+      # read output/s4-oracles/ whatever ORACLE_SUB said, so a candidate-pin probe had to have the
+      # PINNED binary copied in to pass a check about a binary it would not run).
+      [ -n "$PROBE" ] && [ -f "$REPO_ROOT/output/${ORACLE_SUB:-s4-oracles}/$PROBE" ] &&
+        [ -x "$REPO_ROOT/output/${ORACLE_SUB:-s4-oracles}/$PROBE" ] || {
+        echo "run-cohort-census: no probe BINARY at output/${ORACLE_SUB:-s4-oracles}/${PROBE:-<empty>}" >&2
         echo "  (-f as well as -x: [ -x <directory> ] is true, so an empty name passed)" >&2
         exit 2; }
       mkdir -p "$REPO_ROOT/output/scratch/$PROBE" ;;
@@ -476,6 +479,11 @@ fi
 
 RUN_T0=$(date +%s)   # the roster stamp and the staleness tests key off this
 CUR_REF="$(awk -F= '/^ref[ \t]*=/{gsub(/[ \t]/,"",$2); print $2; exit}' "$REPO_ROOT/tools/oracle-pin.env")"
+# A probe against another oracle directory is labelled with THAT directory's commit, never the
+# pin's: the banner used to stamp a candidate run "@ oracle <pinned ref>" (2026-11-19).
+if [ "$DEST" = "probe" ] && [ -n "${ORACLE_SUB:-}" ] && [ -f "$REPO_ROOT/output/$ORACLE_SUB/PROVENANCE.txt" ]; then
+  CUR_REF="$(awk -F'= *' '/^commit/{print substr($2,1,7); exit}' "$REPO_ROOT/output/$ORACLE_SUB/PROVENANCE.txt")"
+fi
 
 # PREFLIGHT — is the INSTALLED oracle the pinned one? (added 2026-08-23)
 #

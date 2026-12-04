@@ -82,6 +82,11 @@ spec = describe "A-HS-009: §9.5 54-type registry render byte-diff" $ do
 -- render; the brief had said primitive/string). The three digests below are the
 -- candidate oracle's own (go 8dab8b9, its type_system WARN's "local" hash), so this
 -- peer's render is byte-identical to the oracle's for all three.
+--
+-- EXTENSION-DURABILITY retired (2026-11-17): execute loses `durability_request` and
+-- execute/response loses `durability`. The two digests below are the candidate
+-- oracle's own render (its type_system WARN's "local" hash before this change), so
+-- both are byte-identical to the oracle's again.
 aheadOfCorpus :: [(Text, (Maybe Text, Text))]
 aheadOfCorpus =
   [ ( "system/capability/policy-entry"
@@ -98,7 +103,7 @@ aheadOfCorpus =
   , ("system/capability/token", (Just "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326"))
   , -- spike/plain (carried-request DRAFT 2): + expires_at, + once
     ( "system/protocol/execute"
-    , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921")
+    , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38")
     )
   , -- post-0.8.3.30 C DRAFT 5 §2 item 7a: `algorithm` removed from the type
     ( "system/signature"
@@ -106,7 +111,7 @@ aheadOfCorpus =
     )
   , -- spike/plain §3a: + request (system/hash, optional)
     ( "system/protocol/execute/response"
-    , (Just "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5", "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02")
+    , (Just "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5", "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2")
     )
   ]
 

@@ -324,7 +324,12 @@ kat() {
 #         asserted the withdrawn remote rule (any signer, no resource, held anywhere).
 #         Plants P-X12-LL, -CC, -DL, -FB, P-X2-GET, -SIGNER, -SIGPATH, -HELD each turned
 #         named rows red (test/m1_v32.ml's header).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2579}"
+#  2662 = 2579 + 83 (2026-11-19, core -K DRAFT 2 + §11.1 and core -I DRAFT 1 amended;
+#         test/m1_k2.ml 83): issuance records (K3), root trust's record and marker pin
+#         (K2), revoke unbinds nothing (K4), the off-protocol road, the restart (K5), the
+#         sweep, K7 / K8 / §11.1 under an injected store failure, -I's sender rows.
+#         Plant P-K2PIN (no marker pin) turned the 5 K-REV-DROP / K-READ-marker rows red.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2662}"
 
 core() {
   local out

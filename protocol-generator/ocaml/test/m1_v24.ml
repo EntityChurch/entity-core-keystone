@@ -23,6 +23,11 @@
      V4p  PD-2 handler grants filtered without the peers-value test -> V4b *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 open M1_qr
 
@@ -221,13 +226,16 @@ let v4 ~check =
   in
   let good = cred_with (scope [ xi ]) in
   rowv ~check "V4a ANTECEDENT: handler grant (peers default), credential peers [X] -> relaxes, admitted" (allow (gate ~handler:(h ()) good)) "ALLOW";
-  rowv ~check "V4a credential whose grant has peers [\"garbage\"] -> refused" (allow (gate ~handler:(h ()) (cred_with (scope [ "garbage" ])))) "DENY";
-  rowv ~check "V4a credential whose grant has peers {include:[X], exclude:[Ed25519 33-byte]} -> refused"
-    (allow (gate ~handler:(h ()) (cred_with (m [ ("include", text_arr [ xi ]); ("exclude", text_arr [ ed_long ]) ])))) "DENY";
-  rowv ~check "V4a credential whose grant has constraints: 7 -> refused"
+  (* core -I I1 (2026-11-19): a target-minted credential's own grants are the TARGET's to
+     read -- readability included (-I §6, "sent; refused at the target"). These three rows
+     were "-> refused ... DENY". The V4b rows below (the HANDLER grant unreadable) stand. *)
+  rowv ~check "V4a credential whose grant has peers [\"garbage\"] -> -I: sent" (allow (gate ~handler:(h ()) (cred_with (scope [ "garbage" ])))) "ALLOW";
+  rowv ~check "V4a credential whose grant has peers {include:[X], exclude:[Ed25519 33-byte]} -> -I: sent"
+    (allow (gate ~handler:(h ()) (cred_with (m [ ("include", text_arr [ xi ]); ("exclude", text_arr [ ed_long ]) ])))) "ALLOW";
+  rowv ~check "V4a credential whose grant has constraints: 7 -> -I: sent"
     (allow (gate ~handler:(h ()) (Model.make ~typ:"system/capability/token"
        (m [ ("granter", Cbor.Bytes x.Identity.identity_hash); ("grantee", Cbor.Bytes me.Identity.identity_hash);
-            ("grants", Cbor.Array [ gr ~set:[ ("peers", scope [ xi ]); ("constraints", Cbor.Uint 7L) ] () ]) ])))) "DENY";
+            ("grants", Cbor.Array [ gr ~set:[ ("peers", scope [ xi ]); ("constraints", Cbor.Uint 7L) ] () ]) ])))) "ALLOW";
   (* lean's shape: the HANDLER grant is unreadable in `peers`; a valid credential must
      not rescue it *)
   rowv ~check "V4b handler grant with peers [\"garbage\"] + a valid credential relaxing to X -> refused"

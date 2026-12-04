@@ -368,6 +368,12 @@ errOc status code = Outcome status (errorResult Nothing code) []
 errMsg :: Int -> Text -> Text -> Outcome
 errMsg status code msg = Outcome status (errorResult (Just msg) code) []
 
+-- | §3.3: a failed store operation is @500 storage_error@ (@507 storage_full@), never
+-- an answer of absence (-K K8).
+storageFault :: Store.StoreFault -> Outcome
+storageFault Store.FaultFull = errOc 507 "storage_full"
+storageFault Store.FaultError = errOc 500 "storage_error"
+
 nowMs :: IO Word64
 nowMs = round . (* 1000) <$> getPOSIXTime
 
@@ -521,6 +527,71 @@ policyEntryTtl e
 firstJustM :: Monad m => [m (Maybe a)] -> m (Maybe a)
 firstJustM [] = pure Nothing
 firstJustM (m : ms) = m >>= \case Just x -> pure (Just x); Nothing -> firstJustM ms
+
+-- ── -K K3: the issuance record (post-0.8.3.33 DRAFT 2, §5.1) ──────────────────
+--
+-- "Every root whose granter is the local peer ... that the peer would honor if
+-- presented to it, is recorded by binding @system/capability/issued/{hex(h)}@ to its
+-- content hash @h@. The operation that signs the root writes the record BEFORE the
+-- root leaves the peer. If the write fails, the operation fails (@500
+-- storage_error@, @507 storage_full@) and delivers nothing." The bound entity is the
+-- token itself.
+--
+-- THE SITES, found by subject (every 'mintTokenLinked' whose granter is this peer and
+-- that has no @parent@):
+--
+--   * @authenticate@ / @renew@, and the initiator's own @authenticate.grant@ —
+--     'mintGrantFor' (this peer never hands back a cached token: it mints afresh at
+--     every authenticate, so the reuse clause has no site here);
+--   * @capability:request@ — 'mintBounded' with no parent (a @delegate@ child is NOT
+--     recorded: its chain's root is);
+--   * the built-in handlers' own grants at boot — 'installBootstrapHandler';
+--   * the §6.9a L0 owner capability — 'createPeer'.
+--
+-- Examined and NOT a site: the handler grant @register@ mints ('registerHandler'):
+-- it carries @minted_under@, so presented it is refused (§5.2 step 3, C-10) — not a
+-- root "the peer would honor if presented to it" (A-HS-K-1). No other root is signed
+-- by this peer: the remaining 'signEntity' calls sign EXECUTEs, responses and
+-- session proofs, never a capability.
+--
+-- A record is not authority (root trust still needs the signature and chain). It
+-- holds its token (it is a binding), as K3 intends.
+recordIssued :: Peer -> Entity -> IO (Either Outcome ())
+recordIssued p token = do
+  t <- nowMs
+  sweepIssuedRecords p t
+  r <- Store.tryBind (peerStore p) (Cap.issuedRecordPath (peerLocal p) (entHash token)) token
+  pure $ case r of
+    Right _halted -> Right () -- a Phase 1 halt is not a failed write (K7)
+    Left Store.FaultFull -> Left (errMsg 507 "storage_full" "issuance record write failed")
+    Left Store.FaultError -> Left (errMsg 500 "storage_error" "issuance record write failed")
+
+-- | -K §3.2 / §5.1 (SHOULD): "After @expires_at + S@ a record decides nothing, and a
+-- peer SHOULD drop it. A root with no @expires_at@ keeps its record." Run at every
+-- record write, so the record set is bounded by the live roots it issued. A read
+-- that fails drops NOTHING; an unbind that fails stops the sweep. Dropping only
+-- narrows (an unrecorded root is refused), so the discard record R
+-- ('Cap.discardRecordR') need not move for it.
+--
+-- THE THRESHOLD IS @expires_at + S_MAX@, not @+ S@ (A-HS-K-2 in the ambiguity log): a
+-- record does still decide something after @expires_at + S@ — with it an expired root
+-- answers @403 capability_expired@ (after scope), without it @403 capability_denied@
+-- (at the chain step), and @expires_at + S@ is exactly the instant the root first
+-- reads as expired. "After" admits any later instant, so the sweep waits @S_MAX@
+-- (300 s) and the expired answer stays observable for that long.
+sweepIssuedRecords :: Peer -> Word64 -> IO ()
+sweepIssuedRecords p t = do
+  r <- Store.tryBindingsUnder (peerStore p) (Cap.issuedBase (peerLocal p) <> "/")
+  case r of
+    Left _ -> pure ()
+    Right recs -> go [path | (path, tok) <- recs, Just ex <- [uintField tok "expires_at"], t >= ex, t - ex >= Cap.skewSMax]
+  where
+    go [] = pure ()
+    go (path : rest) = do
+      u <- Store.tryUnbindIfBound (peerStore p) path
+      case u of
+        Left _ -> pure ()
+        Right _ -> go rest
 
 -- | Mint a root capability token granted by us to @granteeHash@. Signs it,
 -- returns @(token, signature)@.
@@ -698,10 +769,15 @@ connectHandler p conn exec included = do
         Right (claimed, publicKey, mgrant) -> do
           let remotePeer = peerEntityOfPubkey publicKey
               remote = Remote claimed (entHash remotePeer) remotePeer
-          writeIORef (connRemote conn) (Just remote)
-          writeIORef (connPeerGrant conn) mgrant
-          writeIORef (connEstablished conn) True
-          deliverGrant remote
+          -- -K K3: the token is minted and RECORDED first; a failed record write
+          -- fails the authenticate (500/507) and the session is NOT established.
+          mintGrantFor p remotePeer claimed >>= \case
+            Left refusal -> pure refusal
+            Right minted -> do
+              writeIORef (connRemote conn) (Just remote)
+              writeIORef (connPeerGrant conn) mgrant
+              writeIORef (connEstablished conn) True
+              pure (grantOutcome minted)
 
     -- §4.4 connect:renew: what the authenticate exchange would deliver now, on the
     -- session's peer; counts against §4.10(h), 429 rate_limited past it.
@@ -720,12 +796,14 @@ connectHandler p conn exec included = do
     -- entry for that identity", the matched entry's ttl_ms as its lifetime, live or
     -- dead, and a live entry's expires_at as its ceiling. A dead matched entry
     -- grants nothing beyond the floor (§6.2).
-    deliverGrant remote = do
-      (token, sgn) <- mintGrantFor p (remotePeerEntity remote) (remotePeerId remote)
+    deliverGrant remote =
+      -- -K K3: the record write failed, so the mint failed: 500 / 507, no token.
+      either id grantOutcome <$> mintGrantFor p (remotePeerEntity remote) (remotePeerId remote)
+
+    grantOutcome (token, sgn) =
       let grantResult =
             makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
-      pure $
-        okI
+       in okI
           [ (entHash token, token)
           , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
           , (entHash sgn, sgn)
@@ -855,11 +933,16 @@ connectStructureRefusal exec
 -- | The grant this peer delivers to an identity (§4.4: floor ∪ its policy entry for
 -- that identity), minted now. Shared by @authenticate@, @renew@ and the
 -- initiator's @authenticate.grant@.
-mintGrantFor :: Peer -> Entity -> Text -> IO (Entity, Entity)
+--
+-- -K K3 / its §4.2 text: "The token it mints, at authenticate or renew, is recorded
+-- before the response is sent" — 'Left' is the failed record write, and then no token
+-- is delivered.
+mintGrantFor :: Peer -> Entity -> Text -> IO (Either Outcome (Entity, Entity))
 mintGrantFor p remotePeer remotePid = do
   t <- nowMs
   (grants, ttl, entryExp) <- deriveSeedGrants p t remotePeer remotePid
-  handshakeMintCapped p t (entHash remotePeer) grants ttl entryExp
+  minted@(token, _) <- handshakeMintCapped p t (entHash remotePeer) grants ttl entryExp
+  fmap (const minted) <$> recordIssued p token
 
 -- ── the session's frames (§4.1, §4.4, §4.6, §4.7) ─────────────────────────────
 
@@ -1016,34 +1099,46 @@ verifyResponderFrame chan binding dialed env = do
 initiatorAuthenticate :: Peer -> ChannelKind -> ByteString -> Remote -> Text -> IO Envelope
 initiatorAuthenticate p chan binding remote requestId = do
   t <- nowMs
-  (token, tokSig) <- mintGrantFor p (remotePeerEntity remote) (remotePeerId remote)
+  -- -K K3: the grant this dialer offers is a root it signs, so it is recorded before
+  -- it leaves. `grant` is OPTIONAL in authenticate (§3.8): when the record write
+  -- fails, the mint fails and the authenticate goes out WITHOUT a grant — nothing
+  -- unrecorded is delivered, and the session itself does not depend on it.
+  minted <- mintGrantFor p (remotePeerEntity remote) (remotePeerId remote)
   let ident = peerIdentity p
-      grant = makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
+      grantFields = case minted of
+        Right (token, _) ->
+          [(VText "grant", entData (makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])))]
+        Left _ -> []
+      grantCarried = case minted of
+        Right (token, tokSig) -> [(entHash token, token), (entHash tokSig, tokSig)]
+        Left _ -> []
       auth =
         makeEntity
           "system/protocol/connect/authenticate"
           ( VMap
-              [ (VText "peer_id", VText (peerLocal p))
-              , (VText "public_key", VBytes (idPublicKey ident))
-              , (VText "key_type", VText "ed25519")
-              , (VText "protocols", VArray [VText "entity-core/1.0"])
-              , (VText "timestamp", VUInt t)
-              , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
-              , (VText "key_types", VArray [VText "ed25519"])
-              , (VText "grant", entData grant) -- a bare record, never an envelope (NTS §2.8)
-              ]
+              ( [ (VText "peer_id", VText (peerLocal p))
+                , (VText "public_key", VBytes (idPublicKey ident))
+                , (VText "key_type", VText "ed25519")
+                , (VText "protocols", VArray [VText "entity-core/1.0"])
+                , (VText "timestamp", VUInt t)
+                , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
+                , (VText "key_types", VArray [VText "ed25519"])
+                ]
+                  -- the grant: a bare record, never an envelope (NTS §2.8)
+                  ++ grantFields
+              )
           )
       (proof, sgn) = sessionProof p "initiator" chan (entHash auth) binding
       exec = makeConnectExecute requestId "authenticate" auth
   pure
     ( Envelope
         exec
-        [ (idIdentityHash ident, idPeerEntity ident)
-        , (entHash proof, proof)
-        , (entHash sgn, sgn)
-        , (entHash token, token)
-        , (entHash tokSig, tokSig)
-        ]
+        ( [ (idIdentityHash ident, idPeerEntity ident)
+          , (entHash proof, proof)
+          , (entHash sgn, sgn)
+          ]
+            ++ grantCarried
+        )
     )
 
 -- | §3.13 (0.8.3.26) as ruled by post-0.8.3.25 close-out B, C-2: connection
@@ -1226,8 +1321,15 @@ entryVisible p ctx dir segment =
 -- covers children but not the node above them, which is the ordinary shape of a
 -- narrowed grant.
 buildListing :: Peer -> DispatchCtx -> Text -> IO Outcome
-buildListing p ctx path = do
-  entries0 <- Store.listing (peerStore p) path
+buildListing p ctx path =
+  -- -K §11.1 (2026-11-18): "never a listing missing what the store could not read" —
+  -- a read that fails partway is 500 storage_error, never a shorter 200.
+  Store.tryListing (peerStore p) path >>= \case
+    Left fault -> pure (storageFault fault)
+    Right entries0 -> buildListingFrom p ctx path entries0
+
+buildListingFrom :: Peer -> DispatchCtx -> Text -> [(Text, Maybe ByteString, Bool)] -> IO Outcome
+buildListingFrom p ctx path entries0 = do
   entries1 <-
     filterM
       ( \(_, mh, hasChildren) -> case mh of
@@ -1530,15 +1632,43 @@ treePut p ctx = do
     -- signature_path_conflict (a held slot, a verified binding never displaced), and
     -- D8's 'bindCarriedSignatures' (0.8.3.26 §6.5's first bullet, "an operation that
     -- binds an entity binds the verified signatures included carries over it").
+    --
+    -- -K (post-0.8.3.33 DRAFT 2) at the tree write, both arms through the store's
+    -- fallible operations:
+    --   * K8 / §3.3's 500 row: a bind or an unbind that FAILS is 500 storage_error
+    --     (507 storage_full) — never 404, which is an answer of absence;
+    --   * K7 / §6.10: a registered Phase 1 consumer that halts after the commit is
+    --     207, the binding PRESENT, the halted consumers named — never a refusal.
+    -- A tree:put to system/capability/issued/{hex(h)} is an ordinary write here, as
+    -- every path is (-K §3.2 "Who may write it": under the caller's capability).
     bindPut path e = do
-      Store.bind (peerStore p) path e
-      pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
+      r <- Store.tryBind (peerStore p) path e
+      pure $ case r of
+        Left fault -> storageFault fault
+        Right [] -> ok (makeEntity "system/hash" (VBytes (entHash e)))
+        Right halted -> partial (Just (entHash e)) halted
     removeAt path = do
-      removed <- Store.unbindIfBound (peerStore p) path
-      pure $
-        if removed
-          then ok (makeEntity "system/tree/put-result" (VMap [(VText "removed", VBool True)]))
-          else errMsg 404 "not_found" path
+      r <- Store.tryUnbindIfBound (peerStore p) path
+      pure $ case r of
+        Left fault -> storageFault fault
+        Right (True, []) -> ok (makeEntity "system/tree/put-result" (VMap [(VText "removed", VBool True)]))
+        Right (True, halted) -> partial Nothing halted
+        Right (False, _) -> errMsg 404 "not_found" path
+    -- §3.3's 207 row names SYSTEM-COMPOSITION §2.7A's system/tree/partial-result,
+    -- which is not in the vendored snapshot: its fields here are this peer's
+    -- (A-HS-K-3 in the ambiguity log) — what was bound, and who halted.
+    partial mh halted =
+      Outcome
+        207
+        ( makeEntity
+            "system/tree/partial-result"
+            ( VMap
+                ( maybe [] (\h -> [(VText "hash", VBytes h)]) mh
+                    ++ [(VText "halted", VArray (map VText halted))]
+                )
+            )
+        )
+        []
 
 treeHandler :: Peer -> DispatchCtx -> IO Outcome
 treeHandler p ctx = case fromMaybe "" (textField (dcExec ctx) "operation") of
@@ -1716,13 +1846,21 @@ mintBounded p bound boundFrame policy reqGrants reqTtlMs granteeHash parent = do
           expiresAt = Cap.minDefined [boundExpiry, entryTtlExpiry, entryExpiry, reqExpiry]
           (token, sgn) = mintTokenAt p createdAt granteeHash parent expiresAt reqGrants
       let grantResult = makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
-      pure $
-        okI
-          [ (entHash token, token)
-          , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
-          , (entHash sgn, sgn)
-          ]
-          grantResult
+          delivered =
+            okI
+              [ (entHash token, token)
+              , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
+              , (entHash sgn, sgn)
+              ]
+              grantResult
+      -- -K K3 / its §6.2 request step 4: "The handler writes the token's issuance
+      -- record before it returns it" — a ROOT only (`request`, no parent). A
+      -- `delegate` child is not recorded ("children are not recorded: their chain's
+      -- root is"), and `delegate` still writes nothing. A failed write: 500 / 507,
+      -- no token.
+      case parent of
+        Just _ -> pure delivered
+        Nothing -> either id (const delivered) <$> recordIssued p token
 
 -- | The subset test landed §6.2 applies to @capability:request@ (§5.2
 -- @matches_scope@ per grant pair): every requested grant is covered by some grant of
@@ -1881,6 +2019,11 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                 -- A marker already bound is never overwritten (an atomic
                 -- bind-if-absent, so two concurrent revokes cannot race past it): a
                 -- repeat is idempotent.
+                --
+                -- -K K4 (its §6.2 revoke text): "It unbinds nothing: a marker revokes
+                -- whatever is bound (§5.1), and a root's issuance record stays until
+                -- the peer drops it." The marker is the ONLY write; the record of the
+                -- revoked root is not touched (DRAFT 1's optional unbind is deleted).
                 _ <- Store.bindIfAbsent (peerStore p) markerPath marker
                 pure (ok emptyParams)
     "configure" -> case params >>= (`textField` "peer_pattern") of
@@ -2372,6 +2515,20 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
                 plan = persistPlan resolve included callerCap
             if not (all (ownCovers p ownGrant) writes)
               then pure (errMsg 403 "capability_denied" "handlers handler: own grant does not cover the write")
+              -- -K K3 — NOT RECORDED, by the by-subject rule's own qualifier: a root
+              -- "the peer would honor if presented to it". This grant carries
+              -- minted_under, and a presented link carrying minted_under is refused
+              -- 403 capability_denied at §5.2 step 3 (C-10), so this peer never
+              -- honors it presented; it is decided by §6.8's own-grant validation,
+              -- which reads no record. Recording it would also keep the grant BOUND
+              -- (a record holds its token) after unregister, and so keep every link
+              -- of the registrant's chain retained for ever (C DRAFT 10 item 3c ends
+              -- a retention when its owner is bound nowhere) — measured red on
+              -- KC15Spec RT1/RT2. A-HS-K-1 in the ambiguity log: -K §3.2 names "the
+              -- handler grants the peer mints for itself" as recorded, for a peer that
+              -- PRESENTS them (NETWORK's self-execute); this core peer has no road
+              -- that does. The built-in handlers' grants carry no minted_under and ARE
+              -- recorded ('installBootstrapHandler').
               else do
                 -- B5: what verifying the grant's parent later needs — retained against
                 -- the grant (C DRAFT 10 item 3c), its signatures kept once the grant is
@@ -2858,14 +3015,25 @@ internalErrorResponse env =
 -- function of a fixed chain state. Every reader of a request's entities — the
 -- author, a granter or grantee @system/peer@, a chain parent, a signer — resolves
 -- through this, and a 'Nothing' from it is a refusal at every consumer.
-buildResolver :: Peer -> Envelope -> IO (ByteString -> Maybe Entity, ByteString -> Bool)
-buildResolver p env = do
+--
+-- -K K2 reads from the same snapshot: the marker reads
+-- with their faults ('Cap.Rev') and the issuance-record read ('Cap.RecordRead'). A
+-- marker read that FAILED reads as marked to the boolean predicate (fail closed)
+-- and is flagged in 'Cap.rvFault', so the chain verdict answers 500 storage_error.
+buildView :: Peer -> Envelope -> IO (ByteString -> Maybe Entity, Cap.Rev, Cap.RecordRead)
+buildView p env = do
   contentSnapshot <- Store.snapshotContentFn (peerStore p)
-  treeSnapshot <- Store.snapshotTreeMember (peerStore p)
+  treeRead <- Store.snapshotTreeRead (peerStore p)
   let included = envIncluded env
       resolve h = case lookup h included of Just e -> Just e; Nothing -> contentSnapshot h
-      revoked h = treeSnapshot (Cap.revocationMarkerPath (peerLocal p) h)
-  pure (resolve, revoked)
+      markerRead h = treeRead (Cap.revocationMarkerPath (peerLocal p) h)
+      rev =
+        Cap.Rev
+          { Cap.rvMarked = \h -> either (const True) isJust (markerRead h)
+          , Cap.rvFault = \h -> either (const True) (const False) (markerRead h)
+          }
+      record h = either (const (Left ())) Right (treeRead (Cap.issuedRecordPath (peerLocal p) h))
+  pure (resolve, rev, record)
 
 dispatch :: Peer -> Conn -> Envelope -> IO (Maybe Envelope)
 dispatch p conn env = do
@@ -2921,7 +3089,8 @@ dispatch p conn env = do
           then connectHandler p conn exec (envIncluded env)
           else do
             -- D8 / S-10: nothing carried is ingested — carrying persists nothing.
-            (resolve, revoked) <- buildResolver p env
+            (resolve, rev, recordRead) <- buildView p env
+            let revoked = Cap.rvMarked rev
             t <- nowMs
             -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate
             -- used to sit inside the ReqAllow arm, so a pre-establishment EXECUTE naming a
@@ -3011,7 +3180,9 @@ dispatch p conn env = do
                       Cap.VCtx
                         { Cap.vcLocal = peerLocal p
                         , Cap.vcNow = t
-                        , Cap.vcRev = Cap.Rev revoked
+                        , Cap.vcRev = rev
+                          -- -K K2: root trust at this peer reads its own records.
+                        , Cap.vcRecord = Just recordRead
                         }
                     authorized pendingRevoked = do
                       -- (The §1.4 address gate that used to sit here has moved ABOVE the
@@ -3144,6 +3315,10 @@ dispatch p conn env = do
                   ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
                   ReqAuthzDeny -> pure (errOc 403 "capability_denied")
+                  -- -K K2 at the chain step: no issuance record (capability_denied),
+                  -- or no record and a held marker (capability_revoked, the pin).
+                  ReqChainRefused code -> pure (errOc 403 code)
+                  ReqStorageError -> pure (errMsg 500 "storage_error" "a record or marker read failed")
                   ReqAllow -> authorized Nothing
                   ReqAllowRevoked code -> authorized (Just code)
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)
@@ -3302,8 +3477,22 @@ installBootstrapHandler p (pattern, name, ops) = do
   -- byte-identical empty grant.
   when (not (declaresNoScope pattern)) $ do
     (token, sgn) <- mintToken p (idIdentityHash (peerIdentity p)) Nothing internal
+    -- -K K3: a handler grant the peer mints for itself is a presentable root (its
+    -- grantee is this peer, no minted_under), so it is recorded. A failed write at
+    -- boot fails the boot ('bootRecord').
+    bootRecord p token
     Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/grants/" <> pattern) token
     Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/signature/" <> hexOf (entHash token)) sgn
+
+-- | -K K3 at boot (the built-in handler grants, the §6.9a L0 owner capability —
+-- its §6.9a item 4: "each with its issuance record"). There is no request to answer
+-- at boot, so a failed record write fails 'createPeer' itself: a peer that cannot
+-- record what it signs does not start honouring it.
+bootRecord :: Peer -> Entity -> IO ()
+bootRecord p token =
+  recordIssued p token >>= \case
+    Right () -> pure ()
+    Left _ -> ioError (userError "boot: issuance record write failed (storage_error)")
 
 -- | B-2: a built-in that declares no scope — no internal_scope and no (or an
 -- empty) max_scope. Such a handler receives no grant.
@@ -3364,6 +3553,8 @@ createPeer seed seedPolicy conformance = do
   -- + default seed-policy entry. Read back by authenticate (dual-form lookup).
   let policyBase = "/" <> localPeer <> "/system/capability/policy/"
   (ownerToken, ownerSig) <- mintToken p (idIdentityHash identity) Nothing (ownerGrants p)
+  -- -K K3 / §6.9a item 4: the L0 seed capability entity, with its issuance record.
+  bootRecord p ownerToken
   Store.bind store (policyBase <> hexOf (idIdentityHash identity)) ownerToken
   Store.bind store ("/" <> localPeer <> "/system/signature/" <> hexOf (entHash ownerToken)) ownerSig
   let defaultGrants = case seedPolicy of
@@ -3380,4 +3571,11 @@ createPeer seed seedPolicy conformance = do
   -- at boot, and no pre-B-2 empty own-handler grant. This peer's store is
   -- in-memory only ('Store.newStore' above — nothing is loaded from a previous
   -- run), so both hold by construction and there is nothing to unbind.
+  --
+  -- -K K5 ("Across a restart, one of two"): the SECOND branch, for free. Nothing is
+  -- persisted — no issuance record, no revocation marker, no stored entry carrying
+  -- minted_under — and the only thing read from disk is the key (--name). So a
+  -- restart under the same key starts with exactly the records written above (for
+  -- roots signed again by this boot's own act) and refuses every root it issued
+  -- before: its holders re-establish (§4.4).
   pure p

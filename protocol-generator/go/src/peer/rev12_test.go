@@ -129,7 +129,7 @@ func TestRev12MultiGranterCountIsVerifiedSignatures(t *testing.T) {
 	gr := newR4Group(t)
 	L := gr.p.identity
 	verdict := func(root Entity, inc Included) Verdict {
-		v := verifyCapabilityChain(gr.p.localPeer, gr.p.store, root, inc)
+		v := fixtureVerifyChain(gr.p.localPeer, gr.p.store, root, inc)
 		if v == VerdictAllow && isRevoked(gr.p.localPeer, gr.p.store, root, inc) {
 			return VerdictRevoked
 		}

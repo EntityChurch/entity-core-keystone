@@ -113,7 +113,7 @@ func opSpecCbor(in, out string) cbor.Value {
 // bootstrapHandlerEntities writes the §6.9 tree entities for a handler: the
 // handler entity at the pattern path, the interface at the discovery index, and
 // a bootstrap grant.
-func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
+func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) error {
 	local := p.localPeer
 	if p.handlerOps == nil {
 		p.handlerOps = map[string]map[string]bool{}
@@ -159,15 +159,24 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 		}
 		p.noGrant[spec.pattern] = true
 		p.store.Unbind("/" + local + "/system/capability/grants/" + spec.pattern)
-		return
+		return nil
 	}
 	// The SIGNATURE is bound too (R-d, 0.8.3.13): §6.8's dispatch-time validation
 	// verifies the grant against the local key, and this discarded it (`token, _`)
 	// until 2026-10-01 — harmless while nothing validated, and the moment dispatch
 	// did, every bootstrap handler would answer 403 permission_denied.
 	token, sig := p.mintToken(p.identity.IdentityHash(), grants, nil, nil)
+	// -K DRAFT 2 K3 (§3.2, §6.8): the handler grants the peer mints for itself are roots
+	// of the recorded kind. (Nothing in this peer presents one — its own grant is read
+	// from grants/ by validateOwnGrantCode, never through root trust — but the rule is by
+	// subject.) Bootstrap runs before any fault can be installed; a failure would
+	// surface from NewPeer.
+	if err := p.recordIssued(token); err != nil {
+		return err
+	}
 	p.store.Bind("/"+local+"/system/capability/grants/"+spec.pattern, token)
 	p.store.Bind("/"+local+"/system/signature/"+hexOf(token.Hash), sig)
+	return nil
 }
 
 // declaresNoScope reports whether a compiled handler declares no scope at all (B-2): its
@@ -200,7 +209,9 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	// instantiate + register the MUST handlers + write their tree entities.
 	for _, spec := range coreBootstrapSpecs() {
 		p.handlers[spec.pattern] = spec.make(p)
-		p.bootstrapHandlerEntities(spec)
+		if err := p.bootstrapHandlerEntities(spec); err != nil {
+			return nil, err
+		}
 	}
 
 	// publish the V7 §9.5 core type-registry floor (system/type/{name}).
@@ -213,6 +224,13 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	// degenerate [default -> *].
 	policyBase := "/" + p.localPeer + "/system/capability/policy/"
 	ownerToken, ownerSig := p.mintToken(identity.IdentityHash(), grantsCbor(p.ownerGrants()...), nil, nil)
+	// -K DRAFT 2 K3 (§6.9a item 4): the L0 seed capability entity, with its issuance
+	// record. Re-issued under a NEW record at every start (K5: configured authority is
+	// issued again by the peer's own act) — and, being byte-identical only within the same
+	// millisecond, a restart's owner token is a different root.
+	if err := p.recordIssued(ownerToken); err != nil {
+		return nil, err
+	}
 	p.store.Bind(policyBase+hexOf(identity.IdentityHash()), ownerToken)
 	p.store.Bind("/"+p.localPeer+"/system/signature/"+hexOf(ownerToken.Hash), ownerSig)
 
@@ -232,7 +250,9 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	if p.conformance {
 		for _, spec := range conformanceBootstrapSpecs() {
 			p.handlers[spec.pattern] = spec.make(p)
-			p.bootstrapHandlerEntities(spec)
+			if err := p.bootstrapHandlerEntities(spec); err != nil {
+				return nil, err
+			}
 		}
 	}
 

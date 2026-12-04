@@ -546,3 +546,70 @@ deferral. **No blocking items at S5 exit.**
 **§6.2 register / unregister pattern.** *It used to read:* a raw `system/handler/` prefix test on `resource.targets[0]` as sent (`resourceTarget`, now deleted), so `/{local}/system/handler/x` and `entity://{local}/system/handler/x` answered `400 invalid_resource`, and a second target was silently ignored. **Now** `registerPattern` reads `effective_targets(EXECUTE.resource, local_peer_id)[0]` (`Cap.effectiveTargets`), canonicalizes it, and requires the `/{local}/system/handler/` prefix; another peer's namespace is `400 invalid_resource`. **Open, not built (parity with go's `registerPattern`):** §6.2 (ENTITY-CORE-PROTOCOL.md v0.8.3.29, the register/unregister *"Resource carries the install path"* paragraph) also says *zero* effective targets → `400 path_required` and a single pattern target → `400 malformed_resource`; this peer, like go, answers `ambiguous_resource` for every count other than one and has no pattern arm here.
 
 **Pinned by** KC15Spec RT1–RT6, PO1–PO2, RP1. **Plants (2026-11-03), each in a scratch copy against the full `conformance` suite after an unplanted copy ran `1071 examples, 0 failures`:** P1 (`held` ignores whether an owner is bound) → RT1, RT2, RT4, RT5 · P2 (`retain` prunes the owner it is recording) → RT1, RT3, RT4, RT6 and Rev14Spec B5's two `[RED]` rows · P3 (admission after the precondition) → PO1 · P4 (admission before the path check) → PO2 · P5 (the raw prefix test) → RP1. Nothing outside the named rows reddened. Suite `1062 → 1071`, floor raised.
+
+
+## M1, 2026-11-19 — core post-0.8.3.33 -I DRAFT 1 (amended 2026-11-17) and -K DRAFT 2 + §11.1 built; EXTENSION-DURABILITY retired
+
+**Built.** -I: the presented-authority arm of §1.4 PD-2 judges provenance only (`Cap.presentedProvenance`;
+`Cap.targetMintedPeersRelaxation` relaxes Dimension 4 to the target, and to nothing else). -K: issuance
+records written before a root leaves (`Peer.recordIssued`, at `mintGrantFor` — authenticate, renew and the
+initiator's own `authenticate.grant` — at `mintBounded` for `request`, at `installBootstrapHandler` and at
+`createPeer` for the L0 owner capability), root trust reading them with the DRAFT 2 marker pin
+(`Cap.verifyChain`'s `recordVerdict`), every record or marker read failure `500 storage_error`
+(`Cap.ChainStorageError`), revoke unbinding nothing, the SHOULD sweep (`Peer.sweepIssuedRecords`), §11.1's
+listing (`Store.tryListing`), K8's unbind (`Store.tryUnbindIfBound`) and K7's halting consumers
+(`Store.registerTreeConsumerHalting`, 207 from `treePut`). The store is in-memory `TVar` maps and cannot fail
+on its own; every failure arm is driven through the test-only fault seam (`Store.Faults`, `noFaults` in
+production). EXTENSION-DURABILITY: `durability_request` / `durability` are no longer declared on
+`system/protocol/execute{,/response}` (`TypeDefs`), and nothing ever read them. **Pinned by** KDraft2Spec
+(K3a–K3h, K2a–K2f, K4a, R1–R2, L1, U1, C1–C2, S1–S3, W1–W3, D1) and IDraft1Spec (I0–I5, N1–N6); IllTypedScopeSpec
+R2-relaxation and Fold24Spec V4a re-pointed to -I. **Plant:** the marker pin removed → exactly K2c and K2e red;
+restored → green. Suite `1077 → 1117`.
+
+**A-HS-K-1 — which handler grants K3 records.** -K §7's §5.1 text: *"The handler grants the peer mints for
+itself (§6.8) are roots of this kind."* — and the by-subject sentence it hangs from: *"Every root whose granter
+is the local peer ... and which the peer would honor if presented to it"*. The grant `register` mints carries
+`minted_under`, and a presented link carrying `minted_under` is refused `403 capability_denied` (§5.2 step 3,
+C-10), so this peer never honors it presented. Recording it also keeps it BOUND after `unregister` (*"a record
+holds its token"*), and C DRAFT 10 item 3c ends a retention only when its owner is bound nowhere — so every link
+of the registrant's chain stayed retained for ever (measured: KC15Spec RT1/RT2 red). **Reading taken:** the
+registered handler grant is NOT recorded (the qualifier decides); the built-in handlers' grants (no
+`minted_under`, grantee this peer) ARE. Route: does §6.8's "handler grants" in K3 mean the grants a peer
+PRESENTS (NETWORK self-execute), or every handler grant?
+
+**A-HS-K-2 — *"After `expires_at + S` a record decides nothing"* (-K §3.2, and §5.1's SHOULD).** It decides one
+thing: K2 puts the record check at the CHAIN step, ahead of validity, so an expired root WITH its record answers
+`403 capability_expired` (after scope) and WITHOUT it `403 capability_denied`; and `expires_at + S` is exactly the
+instant the root first reads as expired (§5.5's predicate). A sweep at `+ S` therefore turns every expired-root
+answer into `capability_denied` as soon as another mint runs. **Reading taken:** sweep at `expires_at + S_MAX`
+(300 s) — still "after", so the SHOULD is met — and W3 pins that a just-expired root keeps answering
+`capability_expired`. Route: the sentence, or the order.
+
+**A-HS-K-3 — the 207 body (K7).** §3.3's 207 row points at SYSTEM-COMPOSITION §2.7A's
+`system/tree/partial-result`, which is not in the vendored snapshot, and -K §7's §6.10 text says the write
+answers 207 *"naming the consumer that halted"* without naming a field. **Reading taken:**
+`system/tree/partial-result {hash?, halted: [name]}` — this peer's shape, not a claim about §2.7A.
+
+**A-HS-K-4 — what "the chain verifies" keeps on -I's arm.** -I §5: *"The capability chain verifies (§5.5) ...
+The sender MUST NOT refuse a credential that passes them on its own handlers, operations, peers or resources,
+its expiry, or its revocation"*. §5.5's walk also carries validity. **Reading taken:** signatures, linkage, the
+attenuation walk (`grant_subset`, so an unreadable CHILD link still fails, as -I §6 says), `delegation_caveats`
+readability and `minted_under` stay; the validity verdicts expired AND not-yet-valid are the target's (accepted);
+a present-but-unrepresentable temporal field stays a refusal (CAP-6a malformation, not "its expiry"). Not-yet-
+valid and malformed are not named by -I either way.
+
+**A-HS-K-5 — the pin answers at a different step than revocation does.** With its record, a revoked root is
+refused `capability_revoked` only AFTER scope (§5.2's one order: out of scope and revoked is
+`capability_denied`); with its record dropped, the pin answers `capability_revoked` AT THE CHAIN STEP (-K §7's
+`verify_capability_chain` text, and its §6.5 insertion). So an out-of-scope revoked root answers
+`capability_denied` with its record and `capability_revoked` without it. Built as written; not routed as a
+defect, recorded so the asymmetry is not rediscovered.
+
+**A-HS-K-6 — a failed record write at `authenticate`.** -K: *"the operation fails ... and delivers nothing"*.
+**Reading taken:** the authenticate answers 500/507 and the session is NOT established (KDraft2Spec K3g); on the
+initiator's side, where `grant` is optional in authenticate, the grant is omitted rather than the dial failed.
+
+**Note (not an ambiguity) — same bytes, one record.** `handshakeMint` mints byte-identical tokens for one key in
+one millisecond (its revocation step-back is unchanged); a record dropped for such a token is re-written by the
+next identical mint. -K §3.2 accepts this (*"a peer that means two grants to end separately mints them
+distinct"*); this peer has no road that needs two to end separately.

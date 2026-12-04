@@ -234,7 +234,12 @@ public actor Peer {
             }
             return
         }
-        let grant = try selfGrant(grants: own)
+        // -K DRAFT 2 K3 (§3.2, §11 row 1): a handler grant the peer mints for itself is a
+        // presentable root and is RECORDED before it is bound; a failed record write fails the
+        // install (bootstrap throws). Distinct bytes from every root already recorded
+        // (`mintDistinctSelfGrant`), so ending one grant never ends another.
+        let grant = try await mintDistinctSelfGrant(grants: own)
+        guard await recordIssuance(grant) else { throw IssuanceError.recordWriteFailed }
         await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
         // 4. grant-signature at system/signature/{grant_hash} (§3.5 / §6.2 convergence).
         let sig = try identity.signatureEntity(target: grant.hash)
@@ -308,15 +313,87 @@ public actor Peer {
 
     /// A self-issued cap token (granter = grantee = local identity). §6.8 grant
     /// issuance contract: granter is local, signed by local key.
-    private func selfGrant(grants: [CBORValue], ttlMs: UInt64? = nil) throws(CodecError) -> BuiltEntity {
+    private func selfGrant(grants: [CBORValue], ttlMs: UInt64? = nil, createdAt: UInt64? = nil) throws(CodecError) -> BuiltEntity {
         var fields: [(String, CBORValue)] = [
             ("grants", .array(grants)),
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(identity.identityHash)),
-            ("created_at", .uint(nowMillis())),
+            ("created_at", .uint(createdAt ?? nowMillis())),
         ]
         if let t = ttlMs { fields.append(("ttl_ms", .uint(t))) }
         return try Model.make(type: "system/capability/token", data: .textMap(fields))
+    }
+
+    // MARK: - Issuance records (post-0.8.3.33 -K DRAFT 2, K2–K5)
+
+    /// A record write failed: the mint fails and delivers nothing (K3: `500 storage_error`).
+    enum IssuanceError: Error { case recordWriteFailed }
+
+    /// K3's record path: `system/capability/issued/{hex(h)}`, `h` the root's content hash.
+    nonisolated func issuanceRecordPath(_ h: [UInt8]) -> String {
+        "/" + identity.peerID + "/system/capability/issued/" + Hex.encode(h)
+    }
+
+    /// K3: bind the root's record — the bound entity IS the token, so the record is one path
+    /// and its content hash is `h` — BEFORE the root leaves the peer. `false` is a failed write;
+    /// every caller then fails its mint and delivers nothing. Every site that signs a root whose
+    /// granter is this peer calls this (by subject: authenticate/renew and the initiator's
+    /// `authenticate.grant` via `mintGrant`, `request`, the seed capability entities, and the
+    /// handler grants the peer mints for itself at install and at `register`). `delegate` does
+    /// not: a child's chain root carries the record.
+    func recordIssuance(_ root: BuiltEntity) async -> Bool {
+        guard await store.bind(path: issuanceRecordPath(root.hash), root.entity) else { return false }
+        recordsSinceSweep += 1
+        if recordsSinceSweep >= Peer.recordSweepEvery {
+            recordsSinceSweep = 0
+            await sweepIssuanceRecords(now: nowMillis())
+        }
+        return true
+    }
+
+    /// K2's `holds_issuance_record(h)`: a record is bound at the path AND its content hash is
+    /// `h`. A record of some other entity there is no record of `h`. (The store's reads cannot
+    /// fail — `Store.hashAt` is a dictionary lookup — so there is no `500` arm to take here.)
+    func holdsIssuanceRecord(_ h: [UInt8]) async -> Bool {
+        guard let bound = await store.hashAt(path: issuanceRecordPath(h)) else { return false }
+        return bound.elementsEqual(h)
+    }
+
+    /// Mints since the last sweep, and how many mints trigger one (K3 *When a record ends*).
+    private var recordsSinceSweep = 0
+    static let recordSweepEvery = 64
+
+    /// K3 (§3.2 *When a record ends*, §7 §5.1): "After `expires_at + S` a record decides
+    /// nothing, and a peer SHOULD drop it. A root with no `expires_at` keeps its record."
+    /// `S` is this peer's clock-skew constant (`Capability.SKEW_S_MS`), and "past `expires_at +
+    /// S`" is §5.5's ONE validity predicate on the `expires_at` end (`Capability.validity`:
+    /// expired iff `max(F, R) ≥ expires_at + S`) — the instant from which the root itself can
+    /// no longer verify, so the record decides nothing. A record whose bound entity does not
+    /// read (no entity, no uint `expires_at`) is KEPT — the sweep never drops on a read it
+    /// could not make. Dropping is not revocation and writes no marker.
+    func sweepIssuanceRecords(now: UInt64) async {
+        let prefix = "/" + identity.peerID + "/system/capability/issued/"
+        for e in await store.listing(prefix: prefix) where !e.hasChildren {
+            guard let h = e.hash, let root = await store.getByHash(h),
+                  let ea = root.data.uintAt("expires_at") else { continue }
+            if Capability.validity(start: nil, end: ea, f: now) == .expired {
+                await store.unbind(path: prefix + e.segment)
+            }
+        }
+    }
+
+    /// A self-issued root (`selfGrant`) whose bytes differ from every root this peer already
+    /// holds a record of (K3 *Dropping a record*: "A peer that means two grants to end
+    /// separately mints them distinct … by stepping `created_at`"). Two handler grants or two
+    /// seed entries with equal fields minted in one millisecond would otherwise be ONE token
+    /// with one record and one marker.
+    func mintDistinctSelfGrant(grants: [CBORValue], ttlMs: UInt64? = nil) async throws -> BuiltEntity {
+        var createdAt = nowMillis()
+        while true {
+            let g = try selfGrant(grants: grants, ttlMs: ttlMs, createdAt: createdAt)
+            if await store.hashAt(path: issuanceRecordPath(g.hash)) == nil { return g }
+            createdAt += 1
+        }
     }
 
     /// §6.9a: write the self-owner cap (full scope over /{peer}/*) + the default
@@ -326,7 +403,10 @@ public actor Peer {
         let selfHashHex = Hex.encode(identity.identityHash)
         // self-owner cap: root cap, full scope over the local namespace, grantee = self.
         let ownerGrant = SeedGrant(handlers: ["*"], resources: ["/" + p + "/*"], operations: ["*"]).toValue()
-        let ownerCap = try selfGrant(grants: [ownerGrant])
+        // -K K3 (§6.9a item 4 as amended: "— each with its issuance record"): every seed
+        // capability entity is recorded before it is bound; a failed write fails bootstrap.
+        let ownerCap = try await mintDistinctSelfGrant(grants: [ownerGrant])
+        guard await recordIssuance(ownerCap) else { throw IssuanceError.recordWriteFailed }
         await store.bind(path: "/" + p + "/system/capability/policy/" + selfHashHex, ownerCap.entity)
         let ownerSig = try identity.signatureEntity(target: ownerCap.hash)
         await store.bind(path: "/" + p + "/system/signature/" + Hex.encode(ownerCap.hash), ownerSig.entity)
@@ -339,7 +419,8 @@ public actor Peer {
             // A-49 (rev-11 M1 round, B2): the seed entry's optional `ttl_ms` is written
             // into the policy entry — landed §3.6's ceiling on what is minted under it, and
             // the handshake mint's lifetime.
-            let cap = try selfGrant(grants: grantValues, ttlMs: entry.ttlMs)
+            let cap = try await mintDistinctSelfGrant(grants: grantValues, ttlMs: entry.ttlMs)
+            guard await recordIssuance(cap) else { throw IssuanceError.recordWriteFailed }
             await store.bind(path: "/" + p + "/system/capability/policy/" + key, cap.entity)
             let sig = try identity.signatureEntity(target: cap.hash)
             await store.bind(path: "/" + p + "/system/signature/" + Hex.encode(cap.hash), sig.entity)
@@ -1076,9 +1157,25 @@ public actor Peer {
         if Capability.chainExceedsDepth(cap, resolve: resolver) { return .chainTooDeep }
         // A K-of-N root counts the constituent signatures that verify (landed §5.5 M4);
         // the rev-11 "belongs to an unrevoked key" term is deleted with S-9.
+        // -K DRAFT 2 K2 — THE ROOT-TRUST SITE. The chain step reads the issuer's record of the
+        // root (`holdsIssuanceRecord`) and, for the record-less arm, whether any link carries a
+        // held marker (K4's pin). Both are store reads made here because the walk is
+        // synchronous; `verifyChainDetailed` consults them only where the root's granter is this
+        // peer. (The store's reads cannot fail — in-memory dictionary lookups — so neither read
+        // has a `500 storage_error` arm to take.)
+        let walked = Capability.collectChain(cap, resolve: resolver) ?? [cap]
+        var recordHeld = false
+        if let rootHash = walked.last?.contentHash { recordHeld = await holdsIssuanceRecord(rootHash) }
+        var chainMarked = false
+        if !recordHeld {
+            for link in walked {
+                if let h = link.contentHash, await revocationMarkerExists(h) { chainMarked = true; break }
+            }
+        }
         let outcome = Capability.verifyChainDetailed(
             cap, included: env.included, localPeerID: localPeerID, now: nowMillis(),
-            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) })
+            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
+            issuanceRecordHeld: recordHeld, chainMarked: chainMarked)
         // The chain's per-link unresolvable-grantee (§5.5, 401) — the leaf's is the
         // author's own, which did not resolve.
         guard outcome.verdict == .allow else { return outcome.verdict }
@@ -1215,6 +1312,11 @@ public actor Peer {
                 // `404 handler_not_found`".
                 return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
             }
+        } catch is IssuanceError {
+            // -K K3: a mint whose issuance-record write failed fails `500 storage_error` and
+            // delivers nothing (`register`'s handler grant; `request` answers it in place).
+            pendingIncluded = []
+            return (try? errorResponse(requestID: requestID, status: 500, code: "storage_error")) ?? fallbackError()
         } catch {
             return (try? errorResponse(requestID: requestID, status: 500, code: "internal_error")) ?? fallbackError()
         }
@@ -1229,6 +1331,20 @@ public actor Peer {
 
     func okResponse(requestID: String, result: BuiltEntity) throws(CodecError) -> BuiltEntity {
         try Wire.buildResponse(requestID: requestID, status: 200, result: result)
+    }
+
+    /// -K K7 (§6.10 as amended): a write whose binding committed and a registered Phase 1
+    /// consumer then halted answers `207` (§3.3 "Partial success — binding committed but cascade
+    /// halted"), naming the consumers that halted. PROVISIONAL BODY: the envelope §3.3 points at
+    /// (`system/tree/partial-result`, SYSTEM-COMPOSITION.md §2.7A) is not in this peer's vendored
+    /// snapshot, so the result is a `primitive/any` `{result, halted}` — `result` the value the
+    /// `200` would have carried, `halted` the consumer names (SPEC-AMBIGUITY-LOG A-K-K7-1).
+    func partialResponse(requestID: String, result: BuiltEntity, halted: [String]) throws(CodecError) -> BuiltEntity {
+        let body = try Model.make(type: "primitive/any", data: .textMap([
+            ("result", try Wire.decodedValue(result.bytes)),
+            ("halted", .array(halted.map { .text($0) })),
+        ]))
+        return try Wire.buildResponse(requestID: requestID, status: 207, result: body)
     }
 
     func fallbackError() -> BuiltEntity {

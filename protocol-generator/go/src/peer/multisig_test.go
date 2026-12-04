@@ -93,7 +93,7 @@ func TestMultisigAcceptPath(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			capEnt, inc := msBuild(t, tc.signers, tc.thr, grantee, tc.signBy)
-			if got := verifyCapabilityChain(local, store, capEnt, inc); got != tc.want {
+			if got := fixtureVerifyChain(local, store, capEnt, inc); got != tc.want {
 				t.Fatalf("verdict = %v, want %v", got, tc.want)
 			}
 		})

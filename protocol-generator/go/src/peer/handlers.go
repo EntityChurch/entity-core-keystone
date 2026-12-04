@@ -233,7 +233,10 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if !bindsPeerID(claimed, pub) {
 		return errOutcome(401, "identity_mismatch", "")
 	}
-	token, tsig := p.mintHandshakeToken(remotePeer, claimed)
+	token, tsig, err := p.mintHandshakeToken(remotePeer, claimed)
+	if err != nil {
+		return storageFailure(err) // -K K3: no record, no token, no session
+	}
 	c.remotePeerID = claimed
 	c.remotePeer = remotePeer
 	c.receivedGrant = grant
@@ -299,7 +302,10 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 	if !p.takeHandshake() {
 		return errOutcome(429, "rate_limited", "")
 	}
-	token, tsig := p.mintHandshakeToken(c.remotePeer, c.remotePeerID)
+	token, tsig, err := p.mintHandshakeToken(c.remotePeer, c.remotePeerID)
+	if err != nil {
+		return storageFailure(err) // -K K3
+	}
 	return okOutcome(
 		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
 		token,
@@ -324,7 +330,12 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 //
 // BEFORE (until 2026-10-11): every handshake token carried no expires_at, whatever the
 // entry said (landed §3.6 typed ttl_ms as a ceiling on the `request` path only).
-func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entity, Entity) {
+//
+// -K DRAFT 2 K3 (§4.2): the token is RECORDED before it is returned — its issuance record
+// at system/capability/issued/{hex(h)} — and a failed record write is the error, with no
+// token. Nothing here reuses an earlier token (every exchange mints), so §4.2's reuse
+// clause ("only if ... its issuance record is held") has no reuse path to gate.
+func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entity, Entity, error) {
 	entry, matched := p.matchedPolicyEntry(remotePeer, remotePeerID)
 	grants := p.deriveSeedGrants(remotePeer, remotePeerID)
 	createdAt := nowMillis()
@@ -347,7 +358,10 @@ func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entit
 		}
 		token, sig := p.mintTokenAt(createdAt, remotePeer.Hash, grants, nil, expiresAt)
 		if !revocationMarkerExists(p.localPeer, p.store, token.Hash) || i >= 1_000_000 || createdAt == 0 {
-			return token, sig
+			if err := p.recordIssued(token); err != nil {
+				return Entity{}, Entity{}, err
+			}
+			return token, sig, nil
 		}
 		createdAt--
 	}
@@ -767,8 +781,8 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 		if current == "" {
 			return errOutcome(404, "not_found", path)
 		}
-		p.store.Unbind(path)
-		return okOutcome(mustEntity("system/tree/put-result", cbor.NewMap(cbor.Entry("removed", cbor.Bool(true)))))
+		halted := p.store.UnbindReport(path)
+		return haltAware(okOutcome(mustEntity("system/tree/put-result", cbor.NewMap(cbor.Entry("removed", cbor.Bool(true))))), halted)
 	}
 	// (Revision 12: a `put` under system/peer/… — the former S-9 revocations/ and deny/
 	// subtrees — is an ordinary authorized write of an entity with no type-specific
@@ -783,8 +797,22 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	// signature_path_conflict), the signer's system/peer was copied from `included` into
 	// the content store so the slot check could resolve it, and bindCarriedSignatures
 	// bound every verifying signature `included` carried over the put entity.
-	p.store.Bind(path, entity)
-	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
+	halted := p.store.BindReport(path, entity)
+	return haltAware(okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash))))), halted)
+}
+
+// haltAware is -K DRAFT 2 K7 (§6.10): a registered Phase 1 consumer that fails after the
+// commit is a HALT, never a refusal of the write — the write answers 207 (§3.3 "binding
+// committed but cascade halted") with the binding present and the result it would have
+// answered 200 with. The 207 body SYSTEM-COMPOSITION §2.7A names (`system/tree/partial-
+// result`) is not in this peer's vendored spec set and is not invented here
+// (SPEC-AMBIGUITY-LOG A-K2-3). A core-only peer registers zero consumers, so on the wire
+// this is never reached; it is driven in-process (k_draft2_test.go).
+func haltAware(o outcome, halted bool) outcome {
+	if halted && o.status == 200 {
+		o.status = 207
+	}
+	return o
 }
 
 // ── capability handler (§6.2) ───────────────────────────────────────────────
@@ -942,6 +970,17 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 		expiryPtr = &expiresAt
 	}
 	token, sig := p.mintTokenAt(createdAt, granteeHash, reqGrantsV, parent, expiryPtr)
+	// -K DRAFT 2 K3 (§6.2 `request` step 4): a ROOT (`request`, parent == nil) is
+	// recorded before it is returned; a failed write fails the mint and returns no token.
+	// A `delegate` child is not recorded — its chain's root carries the record.
+	// BEFORE (until 2026-11-19): `request` wrote nothing (0.8.3.33 *Self-namespace
+	// authorization*: "request and delegate operations return tokens inline — no tree
+	// writes").
+	if parent == nil {
+		if err := p.recordIssued(token); err != nil {
+			return storageFailure(err)
+		}
+	}
 	return okOutcome(
 		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
 		token,
@@ -1063,6 +1102,9 @@ func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
 // marker at that instant revives the chain if the clock is set back.
 // BEFORE (until 2026-10-12): any grant covering system/capability:revoke revoked any
 // token; `resources` was not consulted unless the EXECUTE carried a resource.
+//
+// -K DRAFT 2 K4: revoke unbinds nothing — the marker revokes whatever is bound, and the
+// root's issuance record (system/capability/issued/) stays until the peer drops it.
 func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	p, exec := h.p, ctx.exec
 	params, _ := paramsEntity(exec)
@@ -1320,6 +1362,16 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	}
 	if !planOK || !p.ownPutAll(ctx, writes) {
 		return errOutcome(403, "permission_denied", "register: outside the handlers handler's own grant")
+	}
+	// -K DRAFT 2 K3: a handler grant the peer mints for ITSELF is a root its key signs,
+	// recorded before anything is bound; a failed write fails the registration and binds
+	// nothing. A grant minted at a caller's request carries `minted_under` and is never
+	// honoured when presented (§5.2 step 3), so it is not a presentable root and is not
+	// recorded (SPEC-AMBIGUITY-LOG A-K2-2).
+	if parentH == nil {
+		if err := p.recordIssued(token); err != nil {
+			return storageFailure(err)
+		}
 	}
 
 	// (1) handler manifest at the pattern path.

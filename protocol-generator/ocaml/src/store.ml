@@ -53,6 +53,21 @@ type tree_change_event = {
    the lock and emits them outside it. Internal `*_locked` helpers exist because `bind`
    performs the Store step and the Bind step as ONE critical section — a reader must never
    see a path bound to an entity the content store does not yet hold. *)
+(* ── store failure (core -K DRAFT 2 §3.3 / §8; §11.1) ────────────────────────────
+
+   THIS STORE CANNOT FAIL. Every operation below is a [Hashtbl] lookup or update under
+   one mutex, in memory; none can report a failed bind, unbind or read, and [listing]
+   builds its whole answer in ONE critical section ([with_lock] around one
+   [Hashtbl.iter]), so it cannot fail partway either (§11.1). The two exceptions are
+   what a failing store WOULD raise, and [fault] is the one place they come from: a
+   TEST seam, [None] in every peer the host builds. The peer maps them at its dispatch
+   boundary ([Peer.dispatch]): [Storage_error] -> 500 storage_error, [Storage_full] ->
+   507 storage_full, never an answer of absence (404) and never a shorter listing. *)
+exception Storage_error of string
+exception Storage_full of string
+
+type fault_op = [ `Bind | `Unbind | `Read | `List ]
+
 type t = {
   mu : Mutex.t;                                (* guards `content` and `tree` *)
   content : (string, Model.entity) Hashtbl.t;  (* content_hash bytes → entity *)
@@ -65,13 +80,48 @@ type t = {
        handler grant `register` binds): target hash -> owner hash -> (). C DRAFT 10 item
        3c: "A retention ends when the authority it serves is no longer bound", decided per
        target, so a target is retained while ANY of its owners is bound at some path. *)
-  mutable content_consumers : (content_store_event -> unit) list;
-  mutable tree_consumers : (tree_change_event -> unit) list;
+  mutable content_consumers : (string * (content_store_event -> unit)) list;
+  mutable tree_consumers : (string * (tree_change_event -> unit)) list;
+  mutable fault : (fault_op -> string -> exn option) option;
+    (* TEST ONLY (see above): [Some f] makes the operation [op] at [path] raise [f op
+       path] when that is [Some e]. *)
+  halt_mu : Mutex.t;
+  halts : (int, string list) Hashtbl.t;
+    (* core -K DRAFT 2 K7: a registered Phase 1 consumer that fails AFTER the commit is a
+       HALT, recorded here against the thread whose write fired it (one thread runs one
+       EXECUTE, transport.ml), and the write answers 207. Never a refusal of the write. *)
 }
 
 let create () : t =
   { mu = Mutex.create (); content = Hashtbl.create 512; tree = Hashtbl.create 512;
-    retained = Hashtbl.create 64; content_consumers = []; tree_consumers = []; }
+    retained = Hashtbl.create 64; content_consumers = []; tree_consumers = []; fault = None;
+    halt_mu = Mutex.create (); halts = Hashtbl.create 8; }
+
+(* [check_fault t op path] raises what the test seam says the store does at [path]. *)
+let check_fault (t : t) (op : fault_op) (path : string) : unit =
+  match t.fault with
+  | None -> ()
+  | Some f -> ( match f op path with Some e -> raise e | None -> ())
+
+(* K7: the halts the CURRENT thread's writes recorded since [take_halts] last ran. *)
+let take_halts (t : t) : string list =
+  let id = Thread.id (Thread.self ()) in
+  Mutex.lock t.halt_mu;
+  let l = Option.value ~default:[] (Hashtbl.find_opt t.halts id) in
+  Hashtbl.remove t.halts id;
+  Mutex.unlock t.halt_mu;
+  List.rev l
+
+let note_halt (t : t) (name : string) : unit =
+  let id = Thread.id (Thread.self ()) in
+  Mutex.lock t.halt_mu;
+  Hashtbl.replace t.halts id (name :: Option.value ~default:[] (Hashtbl.find_opt t.halts id));
+  Mutex.unlock t.halt_mu
+
+(* Deliver [ev] to each consumer; one that raises has HALTED (K7) and the rest still run.
+   The binding it was told about is already committed and stays. *)
+let deliver (t : t) consumers ev =
+  List.iter (fun (name, f) -> try f ev with _ -> note_halt t name) consumers
 
 (* Run [f] under the store lock, releasing it on the exception path too. *)
 let with_lock (t : t) (f : unit -> 'a) : 'a =
@@ -82,11 +132,11 @@ let with_lock (t : t) (f : unit -> 'a) : 'a =
 
 (* Register an emit consumer (§6.10 consumer-registration primitive). Reachable any
    time, incl. post-bootstrap. Delivery is sync-inline (impl-defined per §9.4). *)
-let register_content_consumer (t : t) (f : content_store_event -> unit) : unit =
-  t.content_consumers <- f :: t.content_consumers
+let register_content_consumer ?(name = "consumer") (t : t) (f : content_store_event -> unit) : unit =
+  t.content_consumers <- (name, f) :: t.content_consumers
 
-let register_tree_consumer (t : t) (f : tree_change_event -> unit) : unit =
-  t.tree_consumers <- f :: t.tree_consumers
+let register_tree_consumer ?(name = "consumer") (t : t) (f : tree_change_event -> unit) : unit =
+  t.tree_consumers <- (name, f) :: t.tree_consumers
 
 let derive_event_type previous_hash new_hash =
   match previous_hash, new_hash with
@@ -106,7 +156,7 @@ let put_entity_locked (t : t) (e : Model.entity) : content_store_event list =
   end else []
 
 let fire_content (t : t) (evs : content_store_event list) : unit =
-  List.iter (fun ev -> List.iter (fun f -> f ev) t.content_consumers) evs
+  List.iter (fun ev -> deliver t t.content_consumers ev) evs
 
 let put_entity (t : t) (e : Model.entity) : unit =
   fire_content t (with_lock t (fun () -> put_entity_locked t e))
@@ -135,7 +185,7 @@ let bind_locked (t : t) ~(path : string) ~previous (e : Model.entity) =
 
 let fire_bound (t : t) (cevs, tevs) =
   fire_content t cevs;
-  List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs
+  List.iter (fun ev -> deliver t t.tree_consumers ev) tevs
 
 (* ── a signature pointer is an ordinary path (core proposal C DRAFT 2) ──────────
 
@@ -156,6 +206,7 @@ let fire_bound (t : t) (cevs, tevs) =
 (* [bind_core ?keep ~path e]: [`Present] when the current binding satisfies [keep]
    (then nothing is written); otherwise the Store and Bind steps, one critical section. *)
 let bind_core (t : t) ?keep ~(path : string) (e : Model.entity) : [ `Bound | `Present ] =
+  check_fault t `Bind path;
   let r =
     with_lock t (fun () ->
       let previous = Hashtbl.find_opt t.tree path in
@@ -181,6 +232,7 @@ let bind_unless (t : t) ~(keep : Model.entity -> bool) ~(path : string) (e : Mod
   bind_core t ~keep ~path e = `Bound
 
 let unbind (t : t) ~(path : string) : unit =
+  check_fault t `Unbind path;
   let tevs =
     with_lock t (fun () ->
       let previous = Hashtbl.find_opt t.tree path in
@@ -190,7 +242,7 @@ let unbind (t : t) ~(path : string) : unit =
       | Some _ ->
           [ { event_type = "deleted"; path; new_hash = None; previous_hash = previous } ])
   in
-  List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs
+  List.iter (fun ev -> deliver t t.tree_consumers ev) tevs
 
 (* Caller holds t.mu: the set of content hashes bound at some path. *)
 let bound_set_locked (t : t) : (string, unit) Hashtbl.t =
@@ -246,9 +298,11 @@ let held (t : t) (h : string) : bool =
         | Some owners -> Hashtbl.fold (fun o () acc -> acc || Hashtbl.mem bound o) owners false))
 
 let hash_at (t : t) ~(path : string) : string option =
+  check_fault t `Read path;
   with_lock t (fun () -> Hashtbl.find_opt t.tree path)
 
 let get_at (t : t) ~(path : string) : Model.entity option =
+  check_fault t `Read path;
   (* One critical section, not `hash_at` then `get_by_hash`: two separately-locked
      lookups can straddle a concurrent unbind/rebind and answer from a torn view. *)
   with_lock t (fun () ->
@@ -263,6 +317,7 @@ let get_at (t : t) ~(path : string) : Model.entity option =
 let listing (t : t) ~(prefix : string) : (string * string option * bool) list =
   let prefix = if String.length prefix > 0 && prefix.[String.length prefix - 1] = '/'
     then prefix else prefix ^ "/" in
+  check_fault t `List prefix;
   let plen = String.length prefix in
   (* child-segment → (bound hash option, has deeper children) *)
   let acc : (string, string option ref * bool ref) Hashtbl.t = Hashtbl.create 64 in

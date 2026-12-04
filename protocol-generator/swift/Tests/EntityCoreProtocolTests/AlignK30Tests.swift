@@ -74,7 +74,7 @@ final class AlignK30Tests: XCTestCase {
         await p.openSession(connID, binding: h, role: .responder, channel: channel, suite: suite)
         let env = try Wire.decodeEnvelope(try authenticateEnvelope(id, binding: h, requestID: "k30-auth",
                                                                    proofChannel: channel.rawValue))
-        let r = await p.dispatch(env, connID: connID, outbound: nil)
+        let r = await p.dispatchRecorded(env, connID: connID, outbound: nil)
         XCTAssertEqual(r.response.entity.data.uintAt("status"), 200, "precondition: authenticate over \(channel)")
     }
 
@@ -87,19 +87,19 @@ final class AlignK30Tests: XCTestCase {
         let (wide, wi) = try token(to: client, operations: ["get", "frob"])
         let (narrow, ni) = try token(to: client, operations: ["get"])
         // Antecedent: `frob` is permitted and not implemented → 501 unsupported_operation.
-        var r = st(await p.dispatch(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "frob"), connID: 1, outbound: nil))
+        var r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "frob"), connID: 1, outbound: nil))
         XCTAssertEqual(r.0, 501); XCTAssertEqual(r.1, "unsupported_operation", "antecedent")
         // THE ROW: `once` on that operation is operation-existence's refusal, not the once step's.
-        r = st(await p.dispatch(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "frob",
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "frob",
                                                  expiresAt: later, once: true), connID: 1, outbound: nil))
         XCTAssertEqual(r.0, 501)
         XCTAssertEqual(r.1, "unsupported_operation", "the once step comes after operation-existence (§5.2, §4.2b item 3)")
         // An implemented operation reaches the once step: this peer offers no `once`.
-        r = st(await p.dispatch(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "get",
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "get",
                                                  expiresAt: later, once: true), connID: 1, outbound: nil))
         XCTAssertEqual(r.0, 501); XCTAssertEqual(r.1, "once_unsupported")
         // Permission before both: `frob` outside the grant is 403, implemented or not.
-        r = st(await p.dispatch(try treeEnvelope(author: client, cap: narrow, inc: ni, operation: "frob",
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: narrow, inc: ni, operation: "frob",
                                                  expiresAt: later, once: true), connID: 1, outbound: nil))
         XCTAssertEqual(r.0, 403, "every 501 only after check_permission"); XCTAssertEqual(r.1, "capability_denied")
     }
@@ -110,13 +110,13 @@ final class AlignK30Tests: XCTestCase {
         let p = try await Peer(seed: localSeed)
         try await established(p, 2, as: client, channel: .ecs)
         let (cap, ci) = try token(to: client)
-        var r = st(await p.dispatch(try treeEnvelope(author: client, cap: cap, inc: ci, once: false), connID: 2, outbound: nil))
+        var r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: cap, inc: ci, once: false), connID: 2, outbound: nil))
         XCTAssertEqual(r.0, 200, "own, no expires_at, once: false (\(r.1 ?? ""))")
         let (oc, oi) = try token(to: other)
-        r = st(await p.dispatch(try treeEnvelope(author: other, cap: oc, inc: oi, expiresAt: now() + 60_000, once: false),
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: other, cap: oc, inc: oi, expiresAt: now() + 60_000, once: false),
                                 connID: 2, outbound: nil))
         XCTAssertEqual(r.0, 200, "carried, once: false (\(r.1 ?? ""))")
-        r = st(await p.dispatch(try treeEnvelope(author: client, cap: cap, inc: ci, once: true), connID: 2, outbound: nil))
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: cap, inc: ci, once: true), connID: 2, outbound: nil))
         XCTAssertEqual(r.0, 400, "antecedent: once: true with no expires_at is structure"); XCTAssertEqual(r.1, "invalid_request")
     }
 
@@ -127,11 +127,11 @@ final class AlignK30Tests: XCTestCase {
         try await established(p, 3, as: client, channel: .plain, suite: nil)
         try await established(p, 4, as: client, channel: .ecs)
         let (cap, ci) = try token(to: client)
-        var r = st(await p.dispatch(try treeEnvelope(author: client, cap: cap, inc: ci), connID: 3, outbound: nil))
+        var r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: cap, inc: ci), connID: 3, outbound: nil))
         XCTAssertEqual(r.0, 400, "plain: the session's own request with no expires_at"); XCTAssertEqual(r.1, "invalid_request")
-        r = st(await p.dispatch(try treeEnvelope(author: client, cap: cap, inc: ci, expiresAt: now() + 60_000), connID: 3, outbound: nil))
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: cap, inc: ci, expiresAt: now() + 60_000), connID: 3, outbound: nil))
         XCTAssertEqual(r.0, 200, "plain: with expires_at it runs under the session's grant (\(r.1 ?? ""))")
-        r = st(await p.dispatch(try treeEnvelope(author: client, cap: cap, inc: ci), connID: 4, outbound: nil))
+        r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: cap, inc: ci), connID: 4, outbound: nil))
         XCTAssertEqual(r.0, 200, "ecs: the own request is protected and needs none (\(r.1 ?? ""))")
     }
 

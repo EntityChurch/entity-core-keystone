@@ -52,7 +52,7 @@ import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Store as Store
 import EntityCore.Transport
 import EntityCore.Wire (envelopeOfFrame, executeMistyped, makeConnectExecute, makeExecute, makeExecuteTo, preAdmissionRefusal, senderRefusal)
-import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity)
+import PeerHarness (H (..), capFor, dispatchRecorded, grantOf, newH, relPath, seedIdentity)
 import WireHarness
 
 -- ── helpers ──────────────────────────────────────────────────────────────────
@@ -143,7 +143,7 @@ authWith w rid extra =
 connectOn :: H -> Text -> [(Value, Value)] -> IO (Int, Maybe Text)
 connectOn h op extra = do
   let exec = setMembers (makeConnectExecute ("c-" <> op) op (makeEntity "primitive/any" (VMap []))) extra
-  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec [])
+  answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec [])
 
 -- | A tree get by the harness client with the given signatures in the given order.
 withSigs :: H -> (Entity -> [Entity]) -> IO (Int, Maybe Text)
@@ -155,7 +155,7 @@ withSigs h sigsFor = do
       inc =
         [(idIdentityHash cl, idPeerEntity cl), (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
           ++ [(entHash s, s) | s <- sigsFor exec]
-  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+  answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)
 
 -- | A signature entity by @signer@ (hash) over @target@ with the given bytes.
 sigEnt :: BS.ByteString -> BS.ByteString -> BS.ByteString -> Entity
@@ -297,7 +297,7 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
       -- the signed form, through dispatch with the author's signature carried
       let exec = setMembers (makeConnectExecute "c-sig" "renew" (makeEntity "primitive/any" (VMap []))) [(VText "author", aH), (VText "audience", VText (peerLocal (hPeer h)))]
           sg = signEntity cl exec
-      d <- answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg)])
+      d <- answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg)])
       [a, b, c, d] `shouldBe` replicate 4 (400, Just "invalid_request")
     it "(D6b) the antecedent: a bare renew -> 200; and §4.7's order: an unimplemented op + author -> 501, a second authenticate + author -> 409" $ do
       h <- newH False
@@ -399,7 +399,7 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
           exec = makeExecute "f135" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash tok))
           sg = signEntity cl exec
           inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg), (entHash tok, tok), (entHash tokSig, tokSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
-      answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc) `shouldReturn` (401, Just "unresolvable_grantee")
+      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc) `shouldReturn` (401, Just "unresolvable_grantee")
 
   -- ── Part B ───────────────────────────────────────────────────────────────
   describe "Part B: a compiled handler's grant scope, and its absent or failing grant" $ do
@@ -446,4 +446,4 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
           exec = makeExecute "pb" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))
           sg = signEntity cl exec
           inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg), (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
-      answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec inc)

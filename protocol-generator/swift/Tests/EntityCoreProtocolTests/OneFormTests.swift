@@ -83,7 +83,7 @@ final class OneFormTests: XCTestCase {
             localPeerID: local.peerID, targetPeerID: target, handlerPattern: "system/validate/echo",
             operation: "echo", handlerGrant: own.entity, resource: echoResource,
             cred: nil, included: [:], now: 0, resolve: { _ in nil },
-            granterPeerID: { _ in nil }, isRevoked: { _ in false })
+            granterPeerID: { _ in nil })
     }
 
     func bothDeny(_ what: String, target: String, include: [String], exclude: [String]? = nil,
@@ -160,7 +160,7 @@ final class OneFormTests: XCTestCase {
         let env = try Wire.decodeEnvelope(try authenticateEnvelope(x, binding: h.binding, requestID: "ru", params: params,
                                                                    proofPeerID: peerID, includeSignature: sign,
                                                                    includeProof: sign))
-        let r = await h.p.dispatch(env, connID: h.connID, outbound: nil).response.entity.data
+        let r = await h.p.dispatchRecorded(env, connID: h.connID, outbound: nil).response.entity.data
         let st = r.uintAt("status")
         return (st, st == 200 ? nil : r.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
@@ -280,13 +280,16 @@ final class OneFormTests: XCTestCase {
                 localPeerID: local.peerID, targetPeerID: x.peerID, handlerPattern: "system/validate/echo",
                 operation: "echo", handlerGrant: own.entity, resource: echoResource, cred: c.entity,
                 included: inc, now: 0, resolve: { inc[HashKey($0)] },
-                granterPeerID: { c in c.data.bytesAt("granter").flatMap { inc[HashKey($0)] }.flatMap { Capability.peerIDOf($0) } },
-                isRevoked: { _ in false })
+                granterPeerID: { c in c.data.bytesAt("granter").flatMap { inc[HashKey($0)] }.flatMap { Capability.peerIDOf($0) } })
         }
         let (good, gi) = try cred(exclude: y.peerID)
         XCTAssertTrue(gate(good, gi), "antecedent: X's credential with a canonical exclude did not relax Dimension 4")
+        // INVERTED by -I DRAFT 1 (I1, §6 "a single grant whose `peers` … is unreadable … sent;
+        // refused at the target"): the credential's own `peers` is no longer read at the sender,
+        // so an unreadable exclude in it relaxes Dimension 4 to the target like any other
+        // target-minted credential. BEFORE (0.8.3.33): XCTAssertFalse — it relaxed nothing.
         let (bad, bi) = try cred(exclude: sha(y))
-        XCTAssertFalse(gate(bad, bi), "a relaxation whose exclude is not a peer-id admitted the dispatch")
+        XCTAssertTrue(gate(bad, bi), "-I: a target-minted credential whose exclude is not a peer-id was refused at the sender")
     }
 
     // End to end through `Peer.dispatch` (INVERTED from PeerScopeTests' wire row): a

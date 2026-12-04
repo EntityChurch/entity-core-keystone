@@ -570,7 +570,16 @@ final class Rev11Tests: XCTestCase {
         // The §3.13 0.8.3.26 session entry `system/connection/{W}/{session}` is the one binding
         // that names W: it describes the (now closed) session, not W's key or authority.
         let session = "/" + local.peerID + "/system/connection/" + w.peerID + "/"
-        let bindings = await peer.store.allBindings().filter { !$0.path.hasPrefix(session) }
+        // -K DRAFT 2 K3 (§4.2 as amended): "The token it mints, at `authenticate` or `renew`, is
+        // recorded before the response is sent (§5.1)." So authenticate writes exactly one thing
+        // naming W: the issuance record of the token it minted FOR W (grantee W) — a record of
+        // what this peer signed, not of W's key or authority. Exactly one, and nothing else.
+        let issued = "/" + local.peerID + "/system/capability/issued/"
+        let records = await peer.store.allBindings().filter {
+            $0.path.hasPrefix(issued) && ($0.entity.data.bytesAt("grantee")?.elementsEqual(w.identityHash) ?? false)
+        }
+        XCTAssertEqual(records.count, 1, "authenticate recorded the token it minted for W, once")
+        let bindings = await peer.store.allBindings().filter { !$0.path.hasPrefix(session) && !$0.path.hasPrefix(issued) }
         for (path, e) in bindings {
             XCTAssertFalse(path.contains(w.peerID) || path.contains(hex), "a binding about W: \(path)")
             for k in ["granter", "grantee", "peer", "signer"] {

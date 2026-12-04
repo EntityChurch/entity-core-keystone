@@ -63,6 +63,7 @@ type t = {
   conformance : bool;      (* --validate: register the system/validate/* conformance handlers (§7a) *)
   handshakes : limiter;    (* §4.10(h) *)
   conn_lock : Mutex.t;     (* §3.13 / C-2: serializes a session's connection-entry write and unbind *)
+  mutable last_sweep : float;  (* core -K DRAFT 2: when [sweep_issued] last ran (Unix time, s) *)
 }
 
 (* An in-process session has no key exchange; its binding is a fixed test value. The
@@ -401,6 +402,47 @@ let derive_seed_grants (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : 
 
 let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
 
+(* core -K DRAFT 2 §3.2 / §5.1 (SHOULD): a record whose root expired past
+   [expires_at + S] decides nothing more and is dropped. [S] is this peer's clock-skew
+   constant, [Capability.skew_ms] (30 s), and the predicate is §5.5's one validity
+   predicate ([Capability.request_expired]: at or past [expires_at + S], saturating). A
+   root with NO expires_at keeps its record (the cost of issuing one). A FAILED READ
+   NEVER DROPS: a listing or a get that raises leaves every record in place. Returns how
+   many records it dropped. *)
+let issued_prefix (t : t) = "/" ^ t.local_peer ^ "/system/capability/issued/"
+
+let sweep_issued ?now (t : t) : int =
+  let now = match now with Some n -> n | None -> now_ms () in
+  let failed = function Store.Storage_error _ | Store.Storage_full _ -> true | _ -> false in
+  match Store.listing t.store ~prefix:(issued_prefix t) with
+  | exception e when failed e -> 0
+  | entries ->
+      List.fold_left
+        (fun n (seg, hash, _) ->
+          match hash with
+          | None -> n
+          | Some _ -> (
+              let path = issued_prefix t ^ seg in
+              match Store.get_at t.store ~path with
+              | exception e when failed e -> n
+              | None -> n
+              | Some r -> (
+                  match Model.uint_field r "expires_at" with
+                  | Some e when Capability.request_expired ~now e -> (
+                      match Store.unbind t.store ~path with
+                      | () -> n + 1
+                      | exception e when failed e -> n)
+                  | _ -> n)))
+        0 entries
+
+(* Run the sweep from the mint path at most once a minute. *)
+let maybe_sweep_issued (t : t) : unit =
+  let now = Unix.gettimeofday () in
+  if now -. t.last_sweep >= 60. then begin
+    t.last_sweep <- now;
+    ignore (sweep_issued t)
+  end
+
 (* Mint a root capability token granted by us to [grantee_hash]. Signs it and
    returns (token, signature). *)
 (* [mint_token] mints + signs a capability token granted by us to [grantee_hash].
@@ -427,7 +469,35 @@ let mint_token (t : t) ~grantee_hash ?parent ?minted_under ?created_at ?expires_
     @ (match minted_under with Some m -> [ (Cbor.Text "minted_under", Cbor.Bytes m) ] | None -> [])
   in
   let token = Model.make ~typ:"system/capability/token" (Cbor.Map data) in
-  (token, Identity.sign_entity t.identity token)
+  let sgn = Identity.sign_entity t.identity token in
+  (* core -K DRAFT 2 K3 (§5.1 Issuance records [MUST]): a PRESENTABLE ROOT this key signs
+     is recorded at system/capability/issued/{hex(h)} -> the token, here, BEFORE any
+     caller can deliver it. [mint_token] is the ONE site in this peer that signs a
+     capability token (the by-subject sweep: every other [Identity.sign_entity] signs an
+     EXECUTE, a response or a session proof), so every root mint passes this bind:
+     authenticate / renew ([mint_session_grant]), the initiator's reciprocal `grant`
+     (transport.ml [dial]), `request` ([mint_bounded], no parent), `register`'s handler
+     grant when the peer registers for itself (no minted_under), the bootstrap handler
+     grants and the §6.9a L0 self-owner capability ([create]).
+     NOT recorded:
+       - a `delegate` child ([?parent]): its chain's root carries the record (§5.1);
+       - a grant minted at a caller's request ([?minted_under], `register` under a
+         caller): it is never honoured if presented -- [Capability.chain_verdict] refuses
+         a chain with `minted_under` on any link -- so it is not a presentable root, and
+         §3.2 says a stored minted_under entry does not read its root's record.
+     A failed bind raises [Store.Storage_error] / [Store.Storage_full] out of here, so
+     the mint fails (500 storage_error / 507 storage_full at dispatch) and NOTHING is
+     delivered: every caller hands the token out only after this returns.
+     Two grants meant to end separately are minted DISTINCT by [created_at]: this peer
+     mints none that must (no ROLE / IDENTITY extension here), and equal fields are one
+     token with one record (§3.2), as they always were one marker.
+     PLANT P-K3 (measured 2026-11-19): drop this bind -> 38 m1_k2 rows red and the run
+     short of its floor (every K3 row, and every row whose antecedent is a minted token). *)
+  if parent = None && minted_under = None then begin
+    maybe_sweep_issued t;
+    Store.bind t.store ~path:(Capability.issuance_record_path ~local_peer:t.local_peer token.Model.hash) token
+  end;
+  (token, sgn)
 
 (* ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -2739,6 +2809,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         included = [] }
   end
   else begin
+    ignore (Store.take_halts t.store);
     let request_id = Option.value ~default:"" (Model.text_field exec "request_id") in
     let uri = Option.value ~default:"" (Model.text_field exec "uri") in
     let outcome =
@@ -2883,6 +2954,9 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         (* §5.2's order: the author's deadline, immediately after the signature. *)
         | Capability.Req_request_expired -> err 403 "request_expired"
         | Capability.Req_authz_deny -> err 403 "capability_denied"
+        (* core -K DRAFT 2 (§5.5 / §6.5's chain step): no issuance record AND a held
+           marker on a link -- the chain step answers capability_revoked. *)
+        | Capability.Req_revoked -> err 403 "capability_revoked"
         | Capability.Req_chain_too_deep -> err 400 "chain_depth_exceeded"
         | (Capability.Req_allow | Capability.Req_expired | Capability.Req_not_yet_valid) as verdict -> (
             (* S-6: an expired link is 403 capability_expired, a not-yet-valid one 403
@@ -3035,7 +3109,28 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
       | Model.Bad_entity _ -> err 400 "invalid_request"
       | Model.Hash_mismatch _ -> err 400 "hash_mismatch"
       | Model.Unsupported_hash_format _ -> err 400 "unsupported_content_hash_format"
+      (* core -K DRAFT 2 §3.3's `500` row (and §11.1): a store bind, unbind or read that
+         failed is 500 storage_error -- never an answer of absence (404), never a shorter
+         listing -- and a full store is 507 storage_full. This store cannot fail (see
+         Store's header); these arms are what its test seam raises. *)
+      | Store.Storage_error m -> err 500 "storage_error" ~message:m
+      | Store.Storage_full m -> err 507 "storage_full" ~message:m
       | _ -> err 500 "internal_error"
+    in
+    (* core -K DRAFT 2 K7 (§6.10): a registered Phase 1 consumer that failed AFTER the
+       commit HALTED; the write stands and answers 207 (§3.3 "binding committed but
+       cascade halted"). A refusal is not turned into a 207: only a 200 is. The draft's
+       "naming the consumer that halted" has no carrier in the core text this peer is
+       built to (§3.3 points at SYSTEM-COMPOSITION §2.7A's system/tree/partial-result,
+       which is not vendored), so the result is the write's own and the halted names are
+       not put on the wire (SPEC-AMBIGUITY-LOG A-K2-3). Halts were cleared when this
+       EXECUTE began, so only its own writes count. *)
+    let halts = Store.take_halts t.store in
+    (* NOT on the connect path: authenticate's own write is its token's issuance record,
+       and a 207 there would read to the initiator as a refused handshake while this end
+       has established the session. The halt is recorded and dropped (A-K2-3). *)
+    let outcome =
+      if outcome.status = 200 && halts <> [] && not (is_connect_uri t uri) then { outcome with status = 207 } else outcome
     in
     let response = Wire.make_response ~request_id ~status:outcome.status ~result:outcome.result in
     Some { Model.root = response; included = outcome.included }
@@ -3054,7 +3149,7 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
   let t =
     { identity; store; local_peer; open_grants; conformance;
       handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second };
-      conn_lock = Mutex.create () }
+      conn_lock = Mutex.create (); last_sweep = Unix.gettimeofday () }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;

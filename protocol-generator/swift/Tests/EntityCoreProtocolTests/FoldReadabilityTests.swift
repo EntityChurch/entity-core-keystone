@@ -89,12 +89,15 @@ final class FoldReadabilityTests: XCTestCase {
 
     // MARK: fixtures
 
+    let signer = PeerBox()
+
     func withClient(_ body: (PeerClient) async throws -> Void) async throws {
         let responder = try await Peer(seed: seed, seedPolicy: policy, conformanceHandlers: true)
         let server = try Server(peer: responder, port: 0)
         await server.start()
         let port = await server.port
         let me = x
+        signer.peer = responder   // -K §3.2: this test's signing act records what it signs
         let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(client)
         await client.close()
@@ -126,6 +129,7 @@ final class FoldReadabilityTests: XCTestCase {
                                   try local.signatureEntity(target: c.hash)]
         let env = try Wire.encodeEnvelope(root: exec, included: inc)
         let conn = client.connection
+        await signer.record(envelope: env)
         let r = try await bounded(10, rid) { try await conn.execute(env, requestID: rid) }
         return (status(r), status(r) == 200 ? "" : code(r))
     }
@@ -190,8 +194,7 @@ final class FoldReadabilityTests: XCTestCase {
             handlerPattern: "system/validate/echo", operation: "echo", handlerGrant: hg.entity,
             resource: Capability.ResourceTarget(targets: ["system/handler/system/validate/echo"], exclude: []),
             cred: cred, included: snapshot, now: 0, resolve: { snapshot[HashKey($0)] },
-            granterPeerID: { c in c.data.bytesAt("granter").flatMap { snapshot[HashKey($0)] }.flatMap { Capability.peerIDOf($0) } },
-            isRevoked: { _ in false })
+            granterPeerID: { c in c.data.bytesAt("granter").flatMap { snapshot[HashKey($0)] }.flatMap { Capability.peerIDOf($0) } })
     }
 
     // MARK: - V-1 — a peer-id has the digest length its form fixes
@@ -307,7 +310,8 @@ final class FoldReadabilityTests: XCTestCase {
         check(&f, "V2d", "check_path_permission (control)", pathOK(listGrant), true)
         let own = Peer.ownGrants(for: "system/validate/dispatch-outbound")
         check(&f, "V2e", "PD-2 handler grant constraints: 7", try pd2(handlerGrants: own.map { put($0, "constraints", .uint(7)) }, credGrants: [readableAnyGrant]), false)
-        check(&f, "V2e", "PD-2 credential grant allowances: \"x\"", try pd2(handlerGrants: own, credGrants: [put(readableAnyGrant, "allowances", .text("x"))]), false)
+        // -I DRAFT 1 (I1, §6): the CREDENTIAL's grants are the target's to read — sent. BEFORE: false.
+        check(&f, "V2e", "PD-2 credential grant allowances: \"x\" (-I: sent)", try pd2(handlerGrants: own, credGrants: [put(readableAnyGrant, "allowances", .text("x"))]), true)
         check(&f, "V2e", "PD-2 handler + credential readable (control)", try pd2(handlerGrants: own, credGrants: [readableAnyGrant]), true)
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
@@ -337,8 +341,11 @@ final class FoldReadabilityTests: XCTestCase {
               try pd2(handlerGrants: own.map { put($0, "peers", scope(["garbage"])) }, credGrants: [readableAnyGrant]), false)
         check(&f, "V4a", "handler grant peers {include:[Ed25519 33 B]} + valid credential",
               try pd2(handlerGrants: own.map { put($0, "peers", scope([ed25519Long])) }, credGrants: [readableAnyGrant]), false)
-        check(&f, "V4a", "credential grant peers {include:[garbage]}",
-              try pd2(handlerGrants: own, credGrants: [put(readableAnyGrant, "peers", scope(["garbage"]))]), false)
+        // -I DRAFT 1 (I1, §6 "a single grant whose `peers` … is unreadable … sent; refused at the
+        // target"). The handler-grant rows above are unchanged: the handler's grant still gates.
+        // BEFORE: false.
+        check(&f, "V4a", "credential grant peers {include:[garbage]} (-I: sent)",
+              try pd2(handlerGrants: own, credGrants: [put(readableAnyGrant, "peers", scope(["garbage"]))]), true)
         check(&f, "V4a", "handler readable + credential readable (control)", try pd2(handlerGrants: own, credGrants: [readableAnyGrant]), true)
         check(&f, "V4a", "handler readable, no credential (ambient, foreign target)", try pd2(handlerGrants: own, credGrants: nil), false)
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))

@@ -275,7 +275,9 @@ public final class PeerClient: @unchecked Sendable {
         ]
         var grantIncluded: [BuiltEntity] = []
         if let sp = servePeer {
-            let minted = await sp.mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID)
+            // -K K3: a failed record write fails the mint, and the authenticate then carries no
+            // grant — an unrecorded token is never delivered.
+            let minted = (try? await sp.mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID)) ?? nil
             if let m = minted {
                 fields.append(("grant", .textMap([("token", .bytes(m.token.hash))])))
                 // The granter is this peer, whose `system/peer` is already carried.

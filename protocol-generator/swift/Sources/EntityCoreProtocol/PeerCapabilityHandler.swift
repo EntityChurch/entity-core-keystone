@@ -140,23 +140,39 @@ extension Peer {
             if let v = manifest?.mapValue(key) { handlerFields.append((key, v)) }
         }
         let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
+        // 3 (built first). grant at system/capability/grants/{pattern}. An ABSENT scope falls
+        // through; an explicit `[]` is KEPT ("MAY be empty").
+        let grantScope = declaredGrantScope(request) ?? []
+        func buildGrant(_ at: UInt64) throws -> BuiltEntity {
+            var grantFields: [(String, CBORValue)] = [
+                ("grants", .array(grantScope)),
+                ("granter", .bytes(identity.identityHash)),
+                ("grantee", .bytes(identity.identityHash)),
+                ("created_at", .uint(at)),
+            ]
+            if let cap = presented {
+                if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
+                // B C-10: S-15 rule 3's link is `minted_under`, never §5.5's `parent`.
+                if let h = cap.contentHash { grantFields.append(("minted_under", .bytes(h))) }
+            }
+            return try Model.make(type: "system/capability/token", data: .textMap(grantFields))
+        }
+        // -K DRAFT 2 K3 (§11 row 1): the handler grant the peer mints is a presentable root
+        // ("the handler grants the peer mints for itself (§6.8) are roots of this kind"), so it
+        // is RECORDED — FIRST, before any of the five writes, so a failed record write fails the
+        // registration with nothing written (`IssuanceError`, answered `500 storage_error`).
+        // Distinct bytes from any root already recorded (two equal grants minted in one
+        // millisecond would be one token, ended together).
+        var at = createdAt ?? nowMillis()
+        var grant = try buildGrant(at)
+        while await store.hashAt(path: issuanceRecordPath(grant.hash)) != nil {
+            at += 1
+            grant = try buildGrant(at)
+        }
+        guard await recordIssuance(grant) else { throw IssuanceError.recordWriteFailed }
+        // 1. manifest at pattern path.
         await store.bind(path: "/" + p + "/" + pattern, handlerEntity.entity)
         // 2. (types installed per register-request.types — none in the minimal core path.)
-        // 3. grant at system/capability/grants/{pattern}. An ABSENT scope falls through; an
-        // explicit `[]` is KEPT ("MAY be empty").
-        let grantScope = declaredGrantScope(request) ?? []
-        var grantFields: [(String, CBORValue)] = [
-            ("grants", .array(grantScope)),
-            ("granter", .bytes(identity.identityHash)),
-            ("grantee", .bytes(identity.identityHash)),
-            ("created_at", .uint(createdAt ?? nowMillis())),
-        ]
-        if let cap = presented {
-            if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
-            // B C-10: S-15 rule 3's link is `minted_under`, never §5.5's `parent`.
-            if let h = cap.contentHash { grantFields.append(("minted_under", .bytes(h))) }
-        }
-        let grant = try Model.make(type: "system/capability/token", data: .textMap(grantFields))
         let grantPath = "/" + p + "/system/capability/grants/" + pattern
         // S-10 (B5): what verifying `minted_under` later needs, persisted as the grant binds —
         // each link retained against this grant (C DRAFT 10 item 3c), then the grant bound, then
@@ -453,6 +469,14 @@ extension Peer {
         if let e = expiresAt { tokenFields.append(("expires_at", .uint(e))) }
         let token = try Model.make(type: "system/capability/token", data: .textMap(tokenFields))
         let tokenSig = try identity.signatureEntity(target: token.hash)
+        // -K K3 (§6.2 `request` step 4 as amended): "The handler writes the token's issuance
+        // record (§5.1) before it returns it." A failed write fails the mint, `500
+        // storage_error`, and nothing is delivered. BEFORE (0.8.3.33): `request` wrote nothing
+        // ("returns tokens inline — no tree writes").
+        guard await recordIssuance(token) else {
+            pendingIncluded = []
+            return try errorResponse(requestID: requestID, status: 500, code: "storage_error")
+        }
         let grant = try Model.make(type: "system/capability/grant", fields: [("token", .bytes(token.hash))])
         pendingIncluded = [token, identity.peerEntity, tokenSig]
         return try okResponse(requestID: requestID, result: grant)
@@ -501,8 +525,13 @@ extension Peer {
         var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
         if let r = p.textAt("reason") { fields.append(("reason", .text(r))) }
         let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
-        // Never overwrites: one actor step (`bindIfAbsent`).
-        _ = await store.bindIfAbsent(path: path, marker.entity)
+        // Never overwrites: one actor step (`bindIfAbsent`). A store refusal of the marker write
+        // is `500 storage_error` (§3.3), never a success. -K K4: `revoke` unbinds NOTHING — not
+        // the target's binding and not its issuance record (DRAFT 2 deletes DRAFT 1's optional
+        // unbind-the-record-first, which turned every revocation into `capability_denied`).
+        if case .failed = await store.bindIfAbsentReporting(path: path, marker.entity) {
+            return try errorResponse(requestID: requestID, status: 500, code: "storage_error")
+        }
         return try okResponse(requestID: requestID, result: try Model.emptyParams())
     }
 
@@ -948,18 +977,14 @@ extension Peer {
         let relTarget = Capability.peerRelativeOf(target)
         let resource = Capability.ResourceTarget(
             targets: ["system/handler/" + relTarget], exclude: [])
-        // Revocation is an async store read and the gate is sync, so it is resolved
-        // HERE and handed in as an already-decided fact.
-        var credRevoked = false
-        if let c = cred, let ch = c.contentHash {
-            credRevoked = await isRevoked(cap: c, capHash: ch, snapshot: snapshot)
-        }
+        // -I DRAFT 1 (I1): the credential's revocation is the TARGET's to judge on arrival, so
+        // this peer reads no marker for it. BEFORE (0.8.3.33): `isRevoked` over the credential,
+        // resolved here and handed in, refused a credential this peer held a marker for.
         return Capability.checkOutboundSubDispatch(
             localPeerID: localPeerID, targetPeerID: targetPeerID, handlerPattern: relTarget,
             operation: operation, handlerGrant: ownGrant, resource: resource, cred: cred,
             included: snapshot, now: nowMillis(), resolve: resolver,
-            granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
-            isRevoked: { _ in credRevoked })
+            granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) })
     }
 
     /// Rebuild a `BuiltEntity` (with wire bytes + content_hash) from an `Entity`

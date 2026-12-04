@@ -69,7 +69,7 @@ func rbPeer(t *testing.T) (*Peer, []byte) {
 func TestRbEd25519RootVerifies(t *testing.T) {
 	p, seed := rbPeer(t)
 	tok, inc := chainRootedAt(t, p, seed, peerEntityAs(p.identity.PublicKey(), "ed25519"))
-	if v := verifyCapabilityChain(p.localPeer, p.store, tok, inc); v != VerdictAllow {
+	if v := fixtureVerifyChain(p.localPeer, p.store, tok, inc); v != VerdictAllow {
 		t.Fatalf("antecedent: an ed25519 root carrying the local key did not verify (%v)", v)
 	}
 }
@@ -79,7 +79,7 @@ func TestRbEd25519RootVerifies(t *testing.T) {
 func TestRbUnsupportedKeyTypeRootDenies(t *testing.T) {
 	p, seed := rbPeer(t)
 	tok, inc := chainRootedAt(t, p, seed, peerEntityAs(p.identity.PublicKey(), "ed448"))
-	if v := verifyCapabilityChain(p.localPeer, p.store, tok, inc); v == VerdictAllow {
+	if v := fixtureVerifyChain(p.localPeer, p.store, tok, inc); v == VerdictAllow {
 		t.Fatal("a root whose system/peer has key_type ed448 verified as the local root — peer_id was derived without key_type")
 	}
 }

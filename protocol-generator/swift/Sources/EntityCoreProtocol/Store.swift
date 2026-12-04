@@ -65,17 +65,56 @@ public actor Store {
     // extension can register without the peer being rebuilt (§6.13(c) MUST). A
     // core-only peer registers zero. Consumers are `@Sendable` closures.
     private var contentConsumers: [@Sendable (ContentStoreEvent) -> Void] = []
-    private var treeConsumers: [@Sendable (TreeChangeEvent) -> Void] = []
+    /// Phase 1 tree consumers, each with the name a halt reports (-K DRAFT 2 K7, §6.10: "A
+    /// registered Phase 1 consumer can signal a halt. The registration primitive carries the
+    /// consumer's failure back to the write"). A consumer answers `true` when it processed the
+    /// event and `false` when it halted. BEFORE (until 2026-11-19): `@Sendable (TreeChangeEvent)
+    /// -> Void`, so a consumer had no way to report a failure and the write could not learn of
+    /// one.
+    private var treeConsumers: [(name: String, f: @Sendable (TreeChangeEvent) -> Bool)] = []
+
+    /// TEST-ONLY FAULT INJECTION (-K DRAFT 2 §8: "Write these rows from the contract against an
+    /// injected failure"). This store is an in-memory map whose writes cannot fail on their own,
+    /// so a write under any prefix listed here is REFUSED — nothing is written and the write
+    /// reports the failure — exactly as a store whose medium refused it would. Empty in every
+    /// peer the host builds; set only through `injectWriteFault` from the test target.
+    private var writeFaultPrefixes: [String] = []
 
     public init() {}
+
+    func injectWriteFault(prefix: String) { writeFaultPrefixes.append(prefix) }
+    func clearWriteFaults() { writeFaultPrefixes.removeAll() }
+    private func writeFaulted(_ path: String) -> Bool { writeFaultPrefixes.contains { path.hasPrefix($0) } }
 
     // MARK: emit registration (§6.10) — reachable any time, incl. post-bootstrap.
 
     public func registerContentConsumer(_ f: @escaping @Sendable (ContentStoreEvent) -> Void) {
         contentConsumers.append(f)
     }
+    /// A consumer that cannot fail (it never halts).
     public func registerTreeConsumer(_ f: @escaping @Sendable (TreeChangeEvent) -> Void) {
-        treeConsumers.append(f)
+        treeConsumers.append((name: "", f: { f($0); return true }))
+    }
+    /// A named Phase 1 consumer that can halt (K7): it answers `false` to halt, and the write
+    /// that fired the event then reports `name` among the consumers that halted.
+    public func registerTreeConsumer(name: String, _ f: @escaping @Sendable (TreeChangeEvent) -> Bool) {
+        treeConsumers.append((name: name, f: f))
+    }
+
+    /// What a write did (K7/K8, §3.3's `500` row as -K amends it): `failed` — the store refused
+    /// the write and nothing changed; `committed` — the binding update is in place, and
+    /// `halted` names every Phase 1 consumer that signalled a halt AFTER the commit. A halt
+    /// never reverses the binding (§6.10: "a Phase 1 consumer's error signal does not reverse
+    /// the binding update").
+    public enum WriteOutcome: Sendable, Equatable {
+        case failed
+        case committed(halted: [String])
+    }
+
+    private func fire(_ ev: TreeChangeEvent) -> [String] {
+        var halted: [String] = []
+        for c in treeConsumers where !c.f(ev) { halted.append(c.name) }
+        return halted
     }
 
     // MARK: content store (§6.10 Store step)
@@ -118,20 +157,30 @@ public actor Store {
     /// No path is reserved here any more (rev-11 M1 round, D6): the grow-only reservation
     /// over revocations/, withdrawals/, peer/revocations/ and peer/successions/ is deleted
     /// — those writes are governed by the ordinary capability check, like every path.
+    ///
+    /// Answers `false` also when the store refuses the write (`writeFaultPrefixes`); a caller
+    /// that must not deliver on a failed write (an issuance record, -K K3) reads it.
     @discardableResult
     public func bind(path: String, _ e: Entity) -> Bool {
-        guard let h = e.contentHash else { return false }
+        if case .committed = bindReporting(path: path, e) { return true }
+        return false
+    }
+
+    /// `bind`, reporting the outcome (K7: the consumers that halted after the commit).
+    public func bindReporting(path: String, _ e: Entity) -> WriteOutcome {
+        guard let h = e.contentHash, !writeFaulted(path) else { return .failed }
         putEntity(e)
         let previous = tree[path]
         let changed = previous.map { !$0.elementsEqual(h) } ?? true
         tree[path] = h
+        var halted: [String] = []
         if changed {
             let ev = TreeChangeEvent(
                 eventType: deriveEventType(previous: previous, new: h),
                 path: path, newHash: h, previousHash: previous)
-            for f in treeConsumers { f(ev) }
+            halted = fire(ev)
         }
-        return true
+        return .committed(halted: halted)
     }
 
     // MARK: §3.5's read recipe — "did B sign H", answered at the invariant pointer
@@ -190,6 +239,14 @@ public actor Store {
         return bind(path: path, e)
     }
 
+    /// `bindIfAbsent` that tells a store refusal (`.failed`) apart from a path already bound
+    /// (`.committed(halted: [])`, nothing written) — `revoke` answers the first `500
+    /// storage_error` and the second as an idempotent success.
+    public func bindIfAbsentReporting(path: String, _ e: Entity) -> WriteOutcome {
+        if tree[path] != nil { return .committed(halted: []) }
+        return bindReporting(path: path, e)
+    }
+
     /// Every binding, as (path, entity) — what a persisted tree would hand back at a
     /// restart. Read by the restart test.
     func allBindings() -> [(path: String, entity: Entity)] {
@@ -197,13 +254,19 @@ public actor Store {
     }
 
     /// Operational unbind (§6.10 deleted). Fires a "deleted" tree-change event.
-    public func unbind(path: String) {
+    @discardableResult
+    public func unbind(path: String) -> WriteOutcome {
+        // K8 (§3.3 as -K amends it): a store failure on unbind is `storage_error`, never an
+        // answer of absence. The caller sees `.failed` and the binding stays.
+        if writeFaulted(path) { return .failed }
         let previous = tree[path]
         tree.removeValue(forKey: path)
+        var halted: [String] = []
         if previous != nil {
             let ev = TreeChangeEvent(eventType: "deleted", path: path, newHash: nil, previousHash: previous)
-            for f in treeConsumers { f(ev) }
+            halted = fire(ev)
         }
+        return .committed(halted: halted)
     }
 
     /// Record `h` as held by a declared effect (see `retained`) on behalf of `owner`, the entity
@@ -258,6 +321,12 @@ public actor Store {
 
     // MARK: listing (§3.9) — one level under a prefix path
 
+    /// §11.1 of -K DRAFT 2 ("a listing whose store read fails partway answers `500
+    /// storage_error`, never a shorter `200`") has no input here: the listing is ONE
+    /// actor-isolated, synchronous pass over the in-memory `tree` dictionary, with no I/O, no
+    /// paging and no suspension point, so it reads every binding under the prefix or does not
+    /// run. There is no partial read to report.
+    ///
     /// One-level listing under `prefix` (a path ending in "/"). Returns
     /// `(segment, hash?, hasChildren)` per `system/tree/listing-entry` (§3.9). A
     /// bound direct child contributes a hash; a path that is also a prefix of

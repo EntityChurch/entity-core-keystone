@@ -66,9 +66,19 @@ let chains seed =
 (* Both stored links (root and L) are asserted, never L alone: a defect that drops the
    owner of every link but the last retained (P2) is then visible whatever order the
    links are retained in. *)
+(* core -K DRAFT 2 §3.2: "A record holds its token ... A root stays held for as long as it
+   is issued here, whatever else releases it. That is intended, and §6.2's held test needs
+   no exception for issued/." The ROOT here is P's own, recorded by the key holder when it
+   is first presented, so once recorded it stays held whatever the retention does; the
+   retention rows ask the question of L, and of the root only until its record is written.
+   BEFORE (until 2026-11-19): both links read [want], the root's release included. *)
 let held_row ~check (p : Peer.t) (links : Model.entity list) want what =
+  let recorded (e : Model.entity) =
+    Store.hash_at p.Peer.store ~path:(Capability.issuance_record_path ~local_peer:p.Peer.local_peer e.Model.hash)
+    = Some e.Model.hash
+  in
   check (Printf.sprintf "%s: root and L held = %b" what want)
-    (List.for_all (fun (e : Model.entity) -> Store.held p.Peer.store e.Model.hash = want) links)
+    (List.for_all (fun (e : Model.entity) -> Store.held p.Peer.store e.Model.hash = (want || recorded e)) links)
 
 let register (p : Peer.t) conn ~(by : Identity.t) ((cap : Model.entity), carry) ?extra ?(target = "system/handler/app/kc15/h") () =
   wire p conn ~by ~uri:"system/handler" ~op:"register" ~params:(M1_rev14.reg_req ?extra "app/kc15/h") ~target

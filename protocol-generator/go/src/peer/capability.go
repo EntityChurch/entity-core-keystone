@@ -52,6 +52,10 @@ const (
 	// (-> 403 capability_revoked). (Revision 12 withdrew S-9: no key is revoked, so
 	// VerdictPeerRevoked and its 403 peer_revoked are deleted.)
 	VerdictRevoked
+	// VerdictRevokedInChain — -K DRAFT 2 K2/K4: the root has no issuance record and a
+	// link carries a held marker. A CHAIN-STEP refusal (§6.5's list, -K §7), answered
+	// at once as 403 capability_revoked — not deferred past scope like VerdictRevoked.
+	VerdictRevokedInChain
 )
 
 // ── S-8: one validity predicate, on the verifier's clock ─────────────────────
@@ -1403,6 +1407,23 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			return VerdictAuthzDeny
 		}
 	}
+	// -K DRAFT 2 K2 (§5.5 *Root trust*, verify_capability_chain): where the root is the
+	// LOCAL peer's — single-signature granter == local, or a quorum root this peer signed
+	// — the local peer must also hold its issuance record of the root. With no record the
+	// chain is refused capability_denied, UNLESS a link of the chain carries a held
+	// revocation marker, which answers capability_revoked (DRAFT 2's pin, K4: "a root
+	// with a marker answers capability_revoked whether or not its record is held"). The
+	// record is the issuer's, so where root trust is relaxed — the PD-2 presented arm,
+	// rootPeer == the target — it is not read (§3.2 *Who reads it*).
+	// BEFORE (until 2026-11-19, 0.8.3.33): root trust read the granter only; "a missing or
+	// rebound path is evidence of nothing", so a peer that lost its tree honoured every
+	// root its key had signed.
+	if rootPeer == localPeer && !holdsIssuanceRecord(localPeer, store, root.Hash) {
+		if isRevoked(localPeer, store, capability, included) {
+			return VerdictRevokedInChain
+		}
+		return VerdictAuthzDeny
+	}
 
 	now := nowMillis()
 	temporal := VerdictAllow
@@ -1595,6 +1616,8 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	switch v := verifyCapabilityChain(localPeer, store, cap, included); v {
 	case VerdictAuthzDeny:
 		return VerdictAuthzDeny
+	case VerdictRevokedInChain:
+		return VerdictRevokedInChain
 	case VerdictUnresolvableGrantee:
 		return VerdictUnresolvableGrantee
 	case VerdictAllow, VerdictExpired, VerdictNotYetValid:
@@ -1805,9 +1828,11 @@ func checkPathPermissionIn(localPeer, grantFrame, operation, path string, token 
 //   - The EXECUTING HANDLER'S GRANT decides all four dimensions (§6.8),
 //     evaluated in the LOCAL frame. Dimension 1's pattern is the target uri's
 //     PEER-RELATIVE path.
-//   - A valid capability MINTED BY THE TARGET PEER naming this peer as `grantee`
-//     relaxes Dimension 4 (`peers`) AND ONLY DIMENSION 4, to the peers that
-//     capability covers. It is evaluated in the TARGET's frame.
+//   - A capability MINTED BY THE TARGET PEER for this peer (its chain verifies, its
+//     root is a single-signature root granted by the target, its leaf grantee is this
+//     peer) relaxes Dimension 4 (`peers`) AND ONLY DIMENSION 4, to THE TARGET (-I
+//     DRAFT 1). What it covers, its expiry and its revocation are the target's to
+//     decide, on arrival; the sender does not read them.
 //
 // "The target answers WHERE; the handler's grant answers WHAT." A credential is
 // NOT a grant: with no handler grant there is nothing to supply Dimensions 1-3,
@@ -1882,18 +1907,34 @@ func checkOutboundSubDispatch(
 	return false
 }
 
-// targetMintedPeersRelaxation verifies a presented reentry credential against
-// §1.4's clauses and, where they all hold, answers the `peers` scope Dimension 4
-// relaxes to.
+// targetMintedPeersRelaxation decides whether a presented reentry credential is
+// PRESENTED AUTHORITY (core post-0.8.3.33 -I DRAFT 1, amended 2026-11-17, §1.4 PD-2),
+// and if so answers the `peers` scope Dimension 4 relaxes to: THE TARGET, and nothing
+// wider (I1: "relaxes Dimension 4 — and only Dimension 4 — to the target").
 //
-// Every clause is required and failing any relaxes nothing:
-//   - the chain ROOT `granter` resolves to the TARGET peer, and is NOT a
-//     multi-signature root — a K-of-N root is a GROUP's authority and never
-//     relaxes Dimension 4 (verifyCapabilityChainRootedAt refuses the quorum arm
-//     in a foreign frame, which is where that rule lands);
-//   - the LEAF `grantee` is the local peer;
-//   - valid (per-link signatures, temporal, attenuation, caveats) and not
-//     revoked.
+// The sender checks the credential's ORIGIN only, three clauses, failing any relaxes
+// nothing:
+//   - the chain VERIFIES: per-link signatures by each granter, grantee resolution, the
+//     structural attenuation walk (grantSubset — an unreadable grant on a delegated
+//     CHILD link fails it, §3.6 rule 2, -I §6's last row), and §5.7's caveats;
+//   - the ROOT is a single-signature root whose `granter` is the TARGET peer (a K-of-N
+//     root never relaxes — verifyCapabilityChainRootedAt refuses the quorum arm in a
+//     foreign frame);
+//   - the LEAF `grantee` is the local peer.
+//
+// "The sender MUST NOT refuse a credential that passes them on its own handlers,
+// operations, peers or resources, its expiry, or its revocation" (-I §5). So the
+// temporal verdicts the chain walk defers (expired, not yet valid) relax, no marker is
+// read, and the credential's grants are never read — an unreadable `peers` or
+// `constraints` in a target-minted single grant is SENT, and the target decides.
+// The root's ISSUANCE RECORD is not asked either (-K DRAFT 2 §3.2 *Who reads it*): it is
+// the target's, and verifyCapabilityChainRootedAt reads it only when rootPeer is local.
+//
+// BEFORE (until 2026-11-19, 0.8.3.33's text): the credential additionally had to
+// authorize the request on its own four dimensions — it was refused here when expired
+// (any non-Allow chain verdict), revoked (isRevoked at the sender), or when its first
+// readable grant's `peers` did not name the target; an unreadable grant was skipped, so
+// a single unreadable grant relaxed nothing.
 func targetMintedPeersRelaxation(localPeer, targetPeer string, store *Store, cred Entity, included Included) (*scope, bool) {
 	if targetPeer == localPeer {
 		// Nothing to relax — the default already covers this peer. Treating a
@@ -1901,10 +1942,9 @@ func targetMintedPeersRelaxation(localPeer, targetPeer string, store *Store, cre
 		// reachable with no foreign mint at all.
 		return nil, false
 	}
-	if verifyCapabilityChainRootedAt(localPeer, targetPeer, store, cred, included) != VerdictAllow {
-		return nil, false
-	}
-	if isRevoked(localPeer, store, cred, included) {
+	switch verifyCapabilityChainRootedAt(localPeer, targetPeer, store, cred, included) {
+	case VerdictAllow, VerdictExpired, VerdictNotYetValid:
+	default:
 		return nil, false
 	}
 	geh, ok := cred.Bytes("grantee")
@@ -1919,26 +1959,8 @@ func targetMintedPeersRelaxation(localPeer, targetPeer string, store *Store, cre
 	if pid, pidOK := peerIDOf(ge); !pidOK || pid != localPeer {
 		return nil, false
 	}
-	// The credential's own `peers` scope is what Dimension 4 relaxes TO. Absent
-	// means the granter — the target peer — which is the ordinary reentry shape:
-	// "you may dispatch back to me."
-	//
-	// Readability is a precondition (§3.6, 0.8.3.24): an unreadable credential grant
-	// relaxes nothing — it is skipped before its `peers` is read. BEFORE (until
-	// 2026-10-05): the FIRST grant was taken whatever its readability, so a grant with
-	// `constraints: 7` relaxed Dimension 4 to its readable `peers` (an unreadable
-	// `peers` was already refused, by peersMatch's own readability step).
-	for _, g := range grantsOfToken(cred) {
-		if !grantReadable(g) {
-			continue
-		}
-		if g.peers != nil {
-			return g.peers, true
-		}
-		s := scope{incl: []string{targetPeer}}
-		return &s, true
-	}
-	return nil, false
+	s := scope{incl: []string{targetPeer}}
+	return &s, true
 }
 
 // grantPathFor is the store key of a handler's OWN grant (§6.8:

@@ -96,7 +96,7 @@ final class AmendDraft2Tests: XCTestCase {
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
         await p.openSession(connID, binding: h, role: .responder)
         let env = try Wire.decodeEnvelope(try authenticateEnvelope(id, binding: h, requestID: "d2-auth"))
-        let r = await p.dispatch(env, connID: connID, outbound: nil)
+        let r = await p.dispatchRecorded(env, connID: connID, outbound: nil)
         XCTAssertEqual(r.response.entity.data.uintAt("status"), 200, "precondition: authenticate")
     }
 
@@ -128,33 +128,33 @@ final class AmendDraft2Tests: XCTestCase {
         try await established(p, 1, as: client)
         let (narrow, ni) = try token(to: client, resources: ["system/type/*"])
         // Antecedent: an admissible target the token covers → 200; one it does not → 403.
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-a", cap: narrow, author: client), author: client, inc: [narrow] + ni),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-a", cap: narrow, author: client), author: client, inc: [narrow] + ni),
                                          connID: 1, outbound: nil)), 200, nil, "antecedent")
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-b", cap: narrow, author: client, targets: ["system/tree"]),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-b", cap: narrow, author: client, targets: ["system/tree"]),
                                                  author: client, inc: [narrow] + ni), connID: 1, outbound: nil)),
                      403, "capability_denied", "antecedent: out of scope")
         // THE ROW: `../system/tree` is 400 invalid_path whatever the caller holds …
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-c", cap: narrow, author: client, targets: ["../system/tree"]),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-c", cap: narrow, author: client, targets: ["../system/tree"]),
                                                  author: client, inc: [narrow] + ni), connID: 1, outbound: nil)),
                      400, "invalid_path", "a `../` target, out of scope (was 403 capability_denied)")
         let (wide, wi) = try token(to: client)
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-d", cap: wide, author: client, targets: ["../system/tree"]),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-d", cap: wide, author: client, targets: ["../system/tree"]),
                                                  author: client, inc: [wide] + wi), connID: 1, outbound: nil)),
                      400, "invalid_path", "a `../` target, a caller holding everything")
         // … and whether or not a handler exists (was 404 handler_not_found).
         let noHandler = "/" + local.peerID + "/no/handler/here"
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-e", uri: noHandler, cap: wide, author: client,
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-e", uri: noHandler, cap: wide, author: client,
                                                                     targets: ["../system/tree"]),
                                                  author: client, inc: [wide] + wi), connID: 1, outbound: nil)),
                      400, "invalid_path", "a `../` target at a path with no handler")
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-f", uri: noHandler, cap: wide, author: client),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-f", uri: noHandler, cap: wide, author: client),
                                                  author: client, inc: [wide] + wi), connID: 1, outbound: nil)),
                      404, "handler_not_found", "antecedent: an admissible target at no handler")
         // Handler resolution precedes validity: an EXPIRED capability at no handler is 404.
         let (expired, ei) = try token(to: client, expiresAt: now() - 120_000)
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-g", cap: expired, author: client), author: client, inc: [expired] + ei),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-g", cap: expired, author: client), author: client, inc: [expired] + ei),
                                          connID: 1, outbound: nil)), 403, "capability_expired", "antecedent: expired at a handler")
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f128-h", uri: noHandler, cap: expired, author: client),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f128-h", uri: noHandler, cap: expired, author: client),
                                                  author: client, inc: [expired] + ei), connID: 1, outbound: nil)),
                      404, "handler_not_found", "handler resolution before validity (§5.2 as amended)")
     }
@@ -168,26 +168,26 @@ final class AmendDraft2Tests: XCTestCase {
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
         await p.openSession(1, binding: h, role: .responder)
         // A mistyped `audience` on the first `authenticate`: 400, not established.
-        let r1 = await p.dispatch(try rawAuthenticate(client, binding: h, [("audience", .uint(5))]), connID: 1, outbound: nil)
+        let r1 = await p.dispatchRecorded(try rawAuthenticate(client, binding: h, [("audience", .uint(5))]), connID: 1, outbound: nil)
         assertAnswer(st(r1), 400, "invalid_request", "pre-establishment authenticate, audience: 5")
         XCTAssertFalse(r1.endSession, "an authenticate is answered")
         let established1 = await p.isEstablished(1)
         XCTAssertFalse(established1, "a refused authenticate establishes nothing")
         // A `uri` that is not text is not an `authenticate`: the session ends with no frame.
         await p.openSession(2, binding: h, role: .responder)
-        let r2 = await p.dispatch(try raw([("request_id", .text("d1-u")), ("uri", .uint(5)),
+        let r2 = await p.dispatchRecorded(try raw([("request_id", .text("d1-u")), ("uri", .uint(5)),
                                            ("operation", .text("authenticate")), ("params", try emptyParamsValue())]),
                                   connID: 2, outbound: nil)
         XCTAssertTrue(r2.endSession, "uri not text before establishment ends the session")
-        let r2b = await p.dispatch(try raw([("request_id", .text("d1-o")), ("uri", .text("system/protocol/connect")),
+        let r2b = await p.dispatchRecorded(try raw([("request_id", .text("d1-o")), ("uri", .text("system/protocol/connect")),
                                             ("operation", .bytes([1])), ("params", try emptyParamsValue())]),
                                    connID: 2, outbound: nil)
         XCTAssertTrue(r2b.endSession, "operation not text before establishment ends the session")
         // Established: a second `authenticate` with a mistyped `audience` is step 1a's 400, not 409.
         try await established(p, 3, as: client)
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(client, binding: h, []), connID: 3, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(client, binding: h, []), connID: 3, outbound: nil)),
                      409, "connection_already_established", "antecedent")
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(client, binding: h, [("audience", .uint(5))]), connID: 3, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(client, binding: h, [("audience", .uint(5))]), connID: 3, outbound: nil)),
                      400, "invalid_request", "a second authenticate, audience mistyped: step 1a before step 3")
     }
 
@@ -199,7 +199,7 @@ final class AmendDraft2Tests: XCTestCase {
         try await established(p, 1, as: client)
         let (cap, ci) = try token(to: client)
         func ask(_ rid: String, _ extra: [(String, CBORValue)], targets: [String]? = ["system/type/system/peer"]) async throws -> (UInt64?, String?) {
-            st(await p.dispatch(try raw(try authoredFields(rid, cap: cap, author: client, targets: targets, extra: extra),
+            st(await p.dispatchRecorded(try raw(try authoredFields(rid, cap: cap, author: client, targets: targets, extra: extra),
                                         author: client, inc: [cap] + ci), connID: 1, outbound: nil))
         }
         assertAnswer(try await ask("d2-ok", []), 200, nil, "antecedent")
@@ -312,22 +312,22 @@ final class AmendDraft2Tests: XCTestCase {
         for i in 0..<16 {
             let fill = UInt8(i * 16 + 1)
             // An extra author-FORGED signature beside the genuine one.
-            let a = st(await p.dispatch(try raw(try authoredFields("d5-a\(i)", cap: cap, author: client), author: client,
+            let a = st(await p.dispatchRecorded(try raw(try authoredFields("d5-a\(i)", cap: cap, author: client), author: client,
                                                 inc: [cap] + ci, extraSigs: { [try forged($0, by: self.client, fill)] }),
                                         connID: 1, outbound: nil))
             assertAnswer(a, 200, nil, "D-5: a forged author signature beside the genuine one (variant \(i))")
             // An extra VALID signature by another signer, and a forged one by another.
-            let b = st(await p.dispatch(try raw(try authoredFields("d5-b\(i)", cap: cap, author: client), author: client,
+            let b = st(await p.dispatchRecorded(try raw(try authoredFields("d5-b\(i)", cap: cap, author: client), author: client,
                                                 inc: [cap, other.peerEntity] + ci,
                                                 extraSigs: { [try self.other.signatureEntity(target: $0.hash), try forged($0, by: self.other, fill)] }),
                                         connID: 1, outbound: nil))
             assertAnswer(b, 200, nil, "D-5: other signers' signatures are ignored (variant \(i))")
         }
         // Fail-closed: only a forged author signature → 401; only another's valid one → 401.
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("d5-c", cap: cap, author: client), author: client, sign: false,
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("d5-c", cap: cap, author: client), author: client, sign: false,
                                                  inc: [cap] + ci, extraSigs: { [try forged($0, by: self.client, 9)] }), connID: 1, outbound: nil)),
                      401, "authentication_failed", "no verifying author signature")
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("d5-d", cap: cap, author: client), author: client, sign: false,
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("d5-d", cap: cap, author: client), author: client, sign: false,
                                                  inc: [cap, other.peerEntity] + ci,
                                                  extraSigs: { [try self.other.signatureEntity(target: $0.hash)] }), connID: 1, outbound: nil)),
                      401, "authentication_failed", "a valid signature by someone else is not the author's")
@@ -341,7 +341,7 @@ final class AmendDraft2Tests: XCTestCase {
         let p = try await Peer(seed: localSeed)
         try await established(p, 1, as: client)
         let (cap, ci) = try token(to: client)
-        assertAnswer(st(await p.dispatch(try connect("d6-ok", "renew"), connID: 1, outbound: nil)), 200, nil, "antecedent: a bare renew")
+        assertAnswer(st(await p.dispatchRecorded(try connect("d6-ok", "renew"), connID: 1, outbound: nil)), 200, nil, "antecedent: a bare renew")
         let author: [(String, CBORValue)] = [("author", .bytes(client.identityHash))]
         let rows: [(String, [(String, CBORValue)], [BuiltEntity], String)] = [
             ("d6-a", author, [client.peerEntity], "renew + author"),
@@ -350,22 +350,22 @@ final class AmendDraft2Tests: XCTestCase {
             ("d6-c", [("capability", .bytes(cap.hash))], [cap] + ci, "renew + capability and its chain"),
         ]
         for (rid, extra, inc, why) in rows {
-            assertAnswer(st(await p.dispatch(try connect(rid, "renew", extra, inc: inc), connID: 1, outbound: nil)), 400, "invalid_request", why)
+            assertAnswer(st(await p.dispatchRecorded(try connect(rid, "renew", extra, inc: inc), connID: 1, outbound: nil)), 400, "invalid_request", why)
         }
         // renew + author + a signature by the author over the root.
         var f: [(String, CBORValue)] = [("request_id", .text("d6-d")), ("uri", .text("system/protocol/connect")),
                                         ("operation", .text("renew")), ("params", try emptyParamsValue())]
         f += author
-        assertAnswer(st(await p.dispatch(try raw(f, author: client), connID: 1, outbound: nil)), 400, "invalid_request", "renew + author, signed")
+        assertAnswer(st(await p.dispatchRecorded(try raw(f, author: client), connID: 1, outbound: nil)), 400, "invalid_request", "renew + author, signed")
         // Earlier steps first: unimplemented → 501; a second authenticate → 409.
-        assertAnswer(st(await p.dispatch(try connect("d6-e", "frob", author, inc: [client.peerEntity]), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d6-e", "frob", author, inc: [client.peerEntity]), connID: 1, outbound: nil)),
                      501, "unsupported_operation", "step 2 before step 4")
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(client, binding: h, author), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(client, binding: h, author), connID: 1, outbound: nil)),
                      409, "connection_already_established", "step 3 before step 4")
         // Before establishment: an authored `authenticate` is refused at step 4, and establishes nothing.
         await p.openSession(2, binding: h, role: .responder)
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(client, binding: h, author), connID: 2, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(client, binding: h, author), connID: 2, outbound: nil)),
                      400, "invalid_request", "pre-establishment authenticate + author")
         let established2 = await p.isEstablished(2)
         XCTAssertFalse(established2)
@@ -396,16 +396,16 @@ final class AmendDraft2Tests: XCTestCase {
         let p = try await Peer(seed: localSeed)
         try await established(p, 1, as: client)
         let once: [(String, CBORValue)] = [("once", .bool(true))]
-        assertAnswer(st(await p.dispatch(try connect("d7-a", "frob", once), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d7-a", "frob", once), connID: 1, outbound: nil)),
                      501, "unsupported_operation", "unimplemented connect op + once (was 400)")
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(client, binding: h, once), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(client, binding: h, once), connID: 1, outbound: nil)),
                      409, "connection_already_established", "a second authenticate + once (was 400)")
-        assertAnswer(st(await p.dispatch(try connect("d7-c", "renew", once), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d7-c", "renew", once), connID: 1, outbound: nil)),
                      400, "invalid_request", "renew + once")
-        assertAnswer(st(await p.dispatch(try connect("d7-d", "renew", [("once", .bool(false))]), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d7-d", "renew", [("once", .bool(false))]), connID: 1, outbound: nil)),
                      200, nil, "renew + once: false is renew")
-        assertAnswer(st(await p.dispatch(try connect("d7-e", "frob", [("once", .uint(5))]), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d7-e", "frob", [("once", .uint(5))]), connID: 1, outbound: nil)),
                      400, "invalid_request", "once: 5 is step 1a's, before 501")
     }
 
@@ -474,7 +474,7 @@ final class AmendDraft2Tests: XCTestCase {
         for (k, v) in [("deliver_token", CBORValue.text("not a hash")), ("x_extension_member", .uint(5))] {
             let env = try raw(try authoredFields("d9-\(k)", cap: cap, author: client, extra: [(k, v)]), author: client, sign: false, inc: [cap] + ci)
             XCTAssertFalse(Wire.executeMistyped(env.root), "\(k) is not a §3.2 member")
-            assertAnswer(st(await p.dispatch(env, connID: 1, outbound: nil)), 401, "authentication_failed", "\(k), bad signature")
+            assertAnswer(st(await p.dispatchRecorded(env, connID: 1, outbound: nil)), 401, "authentication_failed", "\(k), bad signature")
         }
     }
 
@@ -485,10 +485,10 @@ final class AmendDraft2Tests: XCTestCase {
         let p = try await Peer(seed: localSeed)
         try await established(p, 1, as: client)
         let (zero, zi) = try token(to: client, granteeHash: [0x00] + [UInt8](repeating: 0, count: 32))
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f135", cap: zero, author: client), author: client, inc: [zero] + zi),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f135", cap: zero, author: client), author: client, inc: [zero] + zi),
                                          connID: 1, outbound: nil)), 401, "unresolvable_grantee", "zero-hash grantee")
         let (mis, mi) = try token(to: other)
-        assertAnswer(st(await p.dispatch(try raw(try authoredFields("f135-b", cap: mis, author: client), author: client, inc: [mis] + mi),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try authoredFields("f135-b", cap: mis, author: client), author: client, inc: [mis] + mi),
                                          connID: 1, outbound: nil)), 403, "capability_denied", "antecedent: a well-formed other grantee")
     }
 
@@ -514,7 +514,7 @@ final class AmendDraft2Tests: XCTestCase {
         try await established(p, 1, as: client)
         let (cap, ci) = try token(to: client)
         func ask(_ rid: String, _ rel: String, _ op: String) async throws -> (UInt64?, String?) {
-            st(await p.dispatch(try raw(try authoredFields(rid, uri: "/" + local.peerID + "/" + rel, operation: op, cap: cap,
+            st(await p.dispatchRecorded(try raw(try authoredFields(rid, uri: "/" + local.peerID + "/" + rel, operation: op, cap: cap,
                                                            author: client, targets: nil,
                                                            extra: [("params", try emptyParamsValue())]),
                                         author: client, inc: [cap] + ci), connID: 1, outbound: nil))

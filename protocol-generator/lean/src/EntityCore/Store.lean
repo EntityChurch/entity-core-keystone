@@ -35,6 +35,21 @@ structure TreeChangeEvent where
   newHash : Option ByteArray
   previousHash : Option ByteArray
 
+/-- THE FAULT SEAM (post-0.8.3.33 -K DRAFT 2 §8: *"write these rows from the contract against
+an injected failure"*). This store is an in-memory `Std.HashMap` under one mutex: in
+production no bind, unbind or read can fail, and a listing is ONE atomic `treeSnapshot`, so it
+cannot fail partway. The seam exists so the `500 storage_error` arms the text requires are
+MEASURED rather than asserted: a path that starts with a listed prefix fails the matching
+`try*` operation. It is empty unless a test sets it (`Store.injectFaults`). It is not a
+backend: nothing here persists, and no production road sets it. -/
+structure Faults where
+  bindFail : List String := []
+  /-- A bind under one of these prefixes answers `storage_full` rather than `storage_error`. -/
+  fullFail : List String := []
+  unbindFail : List String := []
+  readFail : List String := []
+  deriving Inhabited
+
 structure Data where
   content : Std.HashMap String Entity   -- hex(hash) → entity
   tree : Std.HashMap String ByteArray   -- path → bound hash bytes
@@ -48,23 +63,41 @@ structure Data where
   BEFORE (until 2026-11-03, C DRAFT 6–9): `Std.HashMap String Unit`, a flat set with no owner
   and no release. -/
   retained : Std.HashMap String (List String)
-  contentConsumers : List (ContentStoreEvent → IO Unit)
-  treeConsumers : List (TreeChangeEvent → IO Unit)
+  /-- Registered §6.10 Phase 1 consumers, each with the NAME a halt reports (-K K7). -/
+  contentConsumers : List (String × (ContentStoreEvent → IO Unit))
+  treeConsumers : List (String × (TreeChangeEvent → IO Unit))
 
 structure Store where
   mutex : Std.Mutex Data
+  faults : IO.Ref Faults
 
 def create : IO Store := do
   let m ← Std.Mutex.new
     { content := (∅ : Std.HashMap String Entity), tree := (∅ : Std.HashMap String ByteArray),
       retained := (∅ : Std.HashMap String (List String)), contentConsumers := [], treeConsumers := [] }
-  pure { mutex := m }
+  pure { mutex := m, faults := ← IO.mkRef {} }
+
+/-- Set the fault seam (tests only; see `Faults`). -/
+def injectFaults (s : Store) (f : Faults) : IO Unit := s.faults.set f
 
 -- ── emit consumer registration (§6.10) — reachable any time, incl. post-bootstrap ──
-def registerContentConsumer (s : Store) (f : ContentStoreEvent → IO Unit) : IO Unit :=
-  s.mutex.atomically (modify fun d => { d with contentConsumers := f :: d.contentConsumers })
-def registerTreeConsumer (s : Store) (f : TreeChangeEvent → IO Unit) : IO Unit :=
-  s.mutex.atomically (modify fun d => { d with treeConsumers := f :: d.treeConsumers })
+def registerContentConsumer (s : Store) (f : ContentStoreEvent → IO Unit)
+    (name : String := "content-consumer") : IO Unit :=
+  s.mutex.atomically (modify fun d => { d with contentConsumers := (name, f) :: d.contentConsumers })
+def registerTreeConsumer (s : Store) (f : TreeChangeEvent → IO Unit)
+    (name : String := "tree-consumer") : IO Unit :=
+  s.mutex.atomically (modify fun d => { d with treeConsumers := (name, f) :: d.treeConsumers })
+
+/-- Run Phase 1 consumer actions AFTER the commit, each isolated: a consumer that fails is a
+HALT (post-0.8.3.33 -K K7, §6.10: *"A consumer's failure after the commit is a halt, never a
+refusal of the write"*). Its exception is caught here and its name reported; the remaining
+consumers still run. BEFORE (until 2026-11-19): `for act in acts do act`, so a throwing
+consumer escaped `bind` as an exception after the binding had committed. -/
+def runConsumers (acts : List (String × IO Unit)) : IO (List String) := do
+  let mut halted : List String := []
+  for (name, act) in acts do
+    try act catch _ => halted := halted ++ [name]
+  pure halted
 
 def deriveEventType (previous new : Option ByteArray) : String :=
   match previous, new with
@@ -82,9 +115,9 @@ def putEntity (s : Store) (e : Entity) : IO Unit := do
   let toFire ← s.mutex.atomically (modifyGet fun d =>
     let key := hex e.hash
     if d.content.contains key then ([], d)
-    else (d.contentConsumers.map (fun f => f { hash := e.hash, entity := e }),
+    else (d.contentConsumers.map (fun (n, f) => (n, f { hash := e.hash, entity := e })),
           { d with content := d.content.insert key e }))
-  for act in toFire do act
+  let _ ← runConsumers toFire
 
 def getByHash (s : Store) (h : ByteArray) : IO (Option Entity) :=
   s.mutex.atomically do pure ((← get).content.get? (hex h))
@@ -107,9 +140,11 @@ here. `onlyIfAbsent` refuses any LIVE bound path (S-7: `revoke` never overwrites
 existing marker). The absence check, the Store step and the Bind step are ONE `modifyGet`
 under the mutex, so two racing writers cannot both pass the check. Reports whether it
 bound. Events: a content event when the entity is new, then a tree event when the binding
-changed. -/
-def bindCore (s : Store) (path : String) (e : Entity) (onlyIfAbsent : Bool) : IO Bool := do
-  let r : Option (List (IO Unit)) ← s.mutex.atomically (modifyGet fun d =>
+changed. Answers `none` when `onlyIfAbsent` refused, else the names of the Phase 1 consumers
+that halted after the commit (-K K7; empty when none did). -/
+def bindCoreReport (s : Store) (path : String) (e : Entity) (onlyIfAbsent : Bool) :
+    IO (Option (List String)) := do
+  let r : Option (List (String × IO Unit)) ← s.mutex.atomically (modifyGet fun d =>
     -- `onlyIfAbsent`: a path bound to a DELETION MARKER is absent (a delete is how a
     -- holder whose token covers the path unbinds it; revision 11 round, D6).
     let boundLive := match d.tree.get? path with
@@ -122,23 +157,24 @@ def bindCore (s : Store) (path : String) (e : Entity) (onlyIfAbsent : Bool) : IO
       let key := hex e.hash
       let (cActs, content) :=
         if d.content.contains key then ([], d.content)
-        else (d.contentConsumers.map (fun f => f { hash := e.hash, entity := e }),
+        else (d.contentConsumers.map (fun (n, f) => (n, f { hash := e.hash, entity := e })),
               d.content.insert key e)
       let previous := d.tree.get? path
       let changed := match previous with | none => true | some h => !(baEq h e.hash)
-      let tActs : List (IO Unit) :=
+      let tActs : List (String × IO Unit) :=
         if changed then
           let ev : TreeChangeEvent :=
             { eventType := deriveEventType previous (some e.hash), path,
               newHash := some e.hash, previousHash := previous }
-          d.treeConsumers.map (fun f => f ev)
+          d.treeConsumers.map (fun (n, f) => (n, f ev))
         else []
       (some (cActs ++ tActs), { d with content, tree := d.tree.insert path e.hash }))
   match r with
-  | none => pure false
-  | some acts => do
-      for act in acts do act
-      pure true
+  | none => pure none
+  | some acts => some <$> runConsumers acts
+
+def bindCore (s : Store) (path : String) (e : Entity) (onlyIfAbsent : Bool) : IO Bool := do
+  pure (← bindCoreReport s path e onlyIfAbsent).isSome
 
 /-- §6.10 Bind step: Store then Bind; fires a tree event when the binding changes. Always
 binds — at a §3.5 invariant pointer too (post-0.8.3.30 C: nothing is permanent there). -/
@@ -153,7 +189,8 @@ overwrite the other's marker). -/
 def bindIfAbsent (s : Store) (path : String) (e : Entity) : IO Bool :=
   bindCore s path e true
 
-def unbind (s : Store) (path : String) : IO Unit := do
+/-- Unbind `path`, answering the Phase 1 consumers that halted after the commit (-K K7). -/
+def unbindReport (s : Store) (path : String) : IO (List String) := do
   let toFire ← s.mutex.atomically (modifyGet fun d =>
     let previous := d.tree.get? path
     let d' := { d with tree := d.tree.erase path }
@@ -161,8 +198,11 @@ def unbind (s : Store) (path : String) : IO Unit := do
     | none => ([], d')
     | some _ =>
         let ev : TreeChangeEvent := { eventType := "deleted", path, newHash := none, previousHash := previous }
-        (d.treeConsumers.map (fun f => f ev), d'))
-  for act in toFire do act
+        (d.treeConsumers.map (fun (n, f) => (n, f ev)), d'))
+  runConsumers toFire
+
+def unbind (s : Store) (path : String) : IO Unit := do
+  let _ ← unbindReport s path
 
 def hashAt (s : Store) (path : String) : IO (Option ByteArray) :=
   s.mutex.atomically do pure ((← get).tree.get? path)
@@ -218,6 +258,44 @@ def held (s : Store) (h : ByteArray) : IO Bool :=
 def entitiesOfType (s : Store) (typ : String) : IO (List Entity) :=
   s.mutex.atomically do
     pure ((← get).content.toList.filterMap (fun kv => if kv.2.typ == typ then some kv.2 else none))
+
+-- ── the fallible surface (-K DRAFT 2 + §11.1; see `Faults`) ─────────────────────
+--
+-- `Except String` carries the §3.3 code: `storage_error`, or `storage_full` for a bind. A
+-- failure here is NEVER an answer of absence: a caller maps it to `500 storage_error` (`507`).
+
+/-- Bind with a report: `.error code` when the seam fails the bind (nothing is bound), else
+the Phase 1 consumers that halted after the commit. -/
+def tryBindReport (s : Store) (path : String) (e : Entity) : IO (Except String (List String)) := do
+  let f ← s.faults.get
+  if f.fullFail.any (fun pfx => path.startsWith pfx) then return .error "storage_full"
+  if f.bindFail.any (fun pfx => path.startsWith pfx) then return .error "storage_error"
+  pure (.ok ((← bindCoreReport s path e false).getD []))
+
+def tryBind (s : Store) (path : String) (e : Entity) : IO (Except String Unit) := do
+  pure ((← tryBindReport s path e).map (fun _ => ()))
+
+/-- Unbind with a report: `.error "storage_error"` when the seam fails it (the binding stays). -/
+def tryUnbindReport (s : Store) (path : String) : IO (Except String (List String)) := do
+  if (← s.faults.get).unbindFail.any (fun pfx => path.startsWith pfx) then return .error "storage_error"
+  pure (.ok (← unbindReport s path))
+
+/-- A tree read that can fail: `.error` is a read that did not happen, never "not bound". -/
+def tryHashAt (s : Store) (path : String) : IO (Except String (Option ByteArray)) := do
+  if (← s.faults.get).readFail.any (fun pfx => path.startsWith pfx) then return .error "storage_error"
+  pure (.ok (← hashAt s path))
+
+/-- The read a listing makes of ONE entry it already holds the hash of (its bound entity), which
+can fail (§11.1: a listing whose read fails partway). `path` is the entry's path. -/
+def tryEntryAt (s : Store) (path : String) (h : ByteArray) : IO (Except String (Option Entity)) := do
+  if (← s.faults.get).readFail.any (fun pfx => path.startsWith pfx) then return .error "storage_error"
+  pure (.ok (← getByHash s h))
+
+def tryGetAt (s : Store) (path : String) : IO (Except String (Option Entity)) := do
+  match ← tryHashAt s path with
+  | .error c => pure (.error c)
+  | .ok none => pure (.ok none)
+  | .ok (some h) => pure (.ok (← getByHash s h))
 
 /-- Snapshot of the full tree (path × hash) for one-level listing (§3.9). -/
 def treeSnapshot (s : Store) : IO (List (String × ByteArray)) :=

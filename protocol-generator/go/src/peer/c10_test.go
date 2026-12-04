@@ -39,7 +39,7 @@ func TestC10PresentedMintedUnderIsRefused(t *testing.T) {
 		inc.Add(caller.PeerEntity())
 		inc.Add(tok)
 		inc.Add(sig)
-		if got := verifyCapabilityChain(p.localPeer, p.store, tok, inc); got != row.want {
+		if got := fixtureVerifyChain(p.localPeer, p.store, tok, inc); got != row.want {
 			t.Errorf("%s: verdict %v, want %v", row.what, got, row.want)
 		}
 	}

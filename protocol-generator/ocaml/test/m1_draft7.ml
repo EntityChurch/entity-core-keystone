@@ -32,6 +32,11 @@
      P-S  responses unsigned                                  -> B rows red *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 let row ~check name got want = check (name ^ " -> " ^ want) (String.equal got want)

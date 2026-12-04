@@ -345,7 +345,13 @@ run() {
 #         not in the floor. Re-pointed, not added: PostCSpec KP1-KP3, KP5, KP6, KP9, KP10 ask
 #         the peer's OWN keep (ownKeep); KP3's carried-target row and KP4 the remote road
 #         (KP4: keep grant alone 200 -> 403, keep + get P -> 200). Seven plants, each red.
-FLOOR="${HS_TEST_FLOOR:-1077}"
+#   1117 = 2026-11-19, core post-0.8.3.33 -I DRAFT 1 (amended) and -K DRAFT 2 + 11.1, +28
+#         KDraft2Spec (issuance records at every site, the marker pin, store failures as
+#         500/507 never absence, the 11.1 listing, K7's 207, K8's unbind, the restart, the
+#         sweep) and +12 IDraft1Spec (the -I section-6 rows through the PD-2 gate).
+#         Re-pointed to -I: IllTypedScopeSpec R2-relaxation, Fold24Spec V4a. Plant: the
+#         marker pin removed -> K2c and K2e red.
+FLOOR="${HS_TEST_FLOOR:-1117}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

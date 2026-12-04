@@ -10,6 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- TWO HARNESS RUNS ARE A RESTART: SAME PEER KEY, NONE OF THE STATE — and that is the only restart a validator can drive at a peer it did not launch
 - READINESS WAS A 10-SECOND BUDGET THAT FELL THROUGH SILENTLY, SO A SLOW START WAS MEASURED AS `connection refused` AND READ AS A CONFORMANCE FAIL — 18 harnesses
 - THE PEER'S DYING WORDS MAY NOT BE ON STDERR — CHECK WHICH STREAM THE RUNTIME USES BEFORE TRUSTING A CAPTURE THAT PRINTS NOTHING
 - A GATE MUST NOT REWRITE A COMMITTED ARTIFACT — and on 36 of 46 peers a bare `./run-s4.sh` DOES
@@ -812,3 +813,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   red for a reason unrelated to the tree. Fixed on `spike/plain` (`10daf687`): an unreadable sibling is skipped, not
   fatal. **It reaches `dev` with the M1 carry**; until then, run `make lint` for a `/tmp` worktree from a checkout
   beside the real siblings, or expect this.
+- **TWO HARNESS RUNS ARE A RESTART: SAME PEER KEY, NONE OF THE STATE (2026-11-19).** Every cohort harness writes
+  the same seed to `~/.entity/peers/conformance/keypair` and starts the peer `--name conformance` with its tree in
+  memory, so two invocations are one peer key with an empty second tree. That is the restart core -K's K5 is about,
+  and the only one a validator can drive at a peer it did not launch (it cannot restart a process it does not own;
+  the fleet also forbids killing one). `tools/k-probe/` uses it: phase A saves tokens and the client seed to the
+  mounted repo, phase B runs in a fresh container and refuses to report unless the peer id is unchanged. The
+  reference peer is driven the same way, one `--rm` container per phase. **Enforcement point:** `tools/kprobe-gate.py`
+  in `make lint` — every M1 peer carries `status/K-PROBE-REPORT.json` at the pinned oracle commit, HOLDS both phases.
+

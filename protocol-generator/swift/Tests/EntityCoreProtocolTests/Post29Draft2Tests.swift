@@ -130,13 +130,13 @@ final class Post29Draft2Tests: XCTestCase {
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
         await p.openSession(connID, binding: h, role: .responder)
         let env = try Wire.decodeEnvelope(try authenticateEnvelope(client, binding: h, requestID: "p29-auth"))
-        let r = await p.dispatch(env, connID: connID, outbound: nil)
+        let r = await p.dispatchRecorded(env, connID: connID, outbound: nil)
         XCTAssertEqual(r.response.entity.data.uintAt("status"), 200, "precondition: authenticate")
     }
 
     /// A get from `client` under `cap` (+ its chain) with `resource`, on an established session.
     func get(_ p: Peer, _ rid: String, _ cap: (BuiltEntity, [BuiltEntity]), _ resource: CBORValue?) async throws -> (UInt64?, String?) {
-        st(await p.dispatch(try raw(try treeGet(rid, cap: cap.0, resource: resource), author: client, inc: [cap.0] + cap.1),
+        st(await p.dispatchRecorded(try raw(try treeGet(rid, cap: cap.0, resource: resource), author: client, inc: [cap.0] + cap.1),
                             connID: 1, outbound: nil))
     }
 
@@ -157,13 +157,13 @@ final class Post29Draft2Tests: XCTestCase {
                               extraSigs: { h in execHash = h; return [try self.junkSig(h, by: self.client)] })
             let honest = try client.signatureEntity(target: execHash)
             seen.note(env.included, candidate: sigOver(execHash, by: client), isDecoy: isJunk(honest))
-            assertAnswer(st(await p.dispatch(env, connID: 1, outbound: nil)), 200, nil, "F159: decoy beside the author's signature (trial \(i))")
+            assertAnswer(st(await p.dispatchRecorded(env, connID: 1, outbound: nil)), 200, nil, "F159: decoy beside the author's signature (trial \(i))")
         }
         seen.assertBoth("F159 request signature")
         let only = try raw(try treeGet("f159-only", cap: cap.0, resource: targets(["system/type/system/peer"])),
                            author: client, inc: [cap.0] + cap.1, honestSig: false,
                            extraSigs: { h in [try self.junkSig(h, by: self.client)] })
-        assertAnswer(st(await p.dispatch(only, connID: 1, outbound: nil)), 401, "authentication_failed",
+        assertAnswer(st(await p.dispatchRecorded(only, connID: 1, outbound: nil)), 401, "authentication_failed",
                      "paired refusal: only a signature that does not verify")
     }
 
@@ -255,13 +255,13 @@ final class Post29Draft2Tests: XCTestCase {
             let env = try Wire.decodeEnvelope(try authenticateEnvelope(client, binding: h, requestID: "f160-2-\(i)", params: params,
                                                                        extra: [try junkSig(proof.hash, by: client)]))
             seen.note(env.included, candidate: sigOver(proof.hash, by: client), isDecoy: isJunk(honest))
-            assertAnswer(st(await p.dispatch(env, connID: 1, outbound: nil)), 200, nil, "F160.2: decoy beside the initiator's proof signature (trial \(i))")
+            assertAnswer(st(await p.dispatchRecorded(env, connID: 1, outbound: nil)), 200, nil, "F160.2: decoy beside the initiator's proof signature (trial \(i))")
             // Paired refusal: only the decoy.
             await p.openSession(2, binding: h, role: .responder)
             let onlyEnv = try Wire.decodeEnvelope(try authenticateEnvelope(client, binding: h, requestID: "f160-2o-\(i)", params: params,
                                                                            includeSignature: false,
                                                                            extra: [try junkSig(proof.hash, by: client)]))
-            assertAnswer(st(await p.dispatch(onlyEnv, connID: 2, outbound: nil)), 401, "authentication_failed",
+            assertAnswer(st(await p.dispatchRecorded(onlyEnv, connID: 2, outbound: nil)), 401, "authentication_failed",
                          "paired refusal: only a proof signature that does not verify (trial \(i))")
         }
         seen.assertBoth("F160.2 session proof, responder side")
@@ -567,7 +567,7 @@ final class Post29Draft2Tests: XCTestCase {
         // A tree write: refused with the control character, round-trips with C1 and SPACE.
         let v = try Model.make(type: "primitive/any", fields: [("d16", .text("v"))])
         for (path, ok) in [("d16/a\u{1}b", false), ("d16/a\u{7F}b", false), ("d16/a\u{85}b", true), ("d16/a b", true)] {
-            let put = st(await p.dispatch(try raw(try treePut("d16-p-\(path)", cap: wide.0, target: path, entity: v), author: client,
+            let put = st(await p.dispatchRecorded(try raw(try treePut("d16-p-\(path)", cap: wide.0, target: path, entity: v), author: client,
                                                   inc: [wide.0] + wide.1), connID: 1, outbound: nil))
             if ok {
                 assertAnswer(put, 200, nil, "put \(path.debugDescription)")

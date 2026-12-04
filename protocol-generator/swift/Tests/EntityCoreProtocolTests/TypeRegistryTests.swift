@@ -74,10 +74,17 @@ final class TypeRegistryTests: XCTestCase {
     /// EXECUTE's digest is the CANDIDATE ORACLE'S render (go 8dab8b9, the census's
     /// type_system_protocol_execute_match `local:` digest) — `audience` declared,
     /// `system/peer-id`, optional. BEFORE: 19c7f122… (no `audience`), which the census
-    /// reported as WARN. EXECUTE_RESPONSE is unchanged.
+    /// reported as WARN.
+    ///
+    /// EXTENSION-DURABILITY RETIRED (architecture, 2026-11-17: deprecated and archived): neither
+    /// type declares its field any more — EXECUTE drops `durability_request`, EXECUTE_RESPONSE
+    /// drops `durability` — so a received `durability_request` is an undeclared member and is
+    /// ignored (MUST-ignore). Both digests below are the candidate oracle's renders (its
+    /// type_system_protocol_execute{,_response}_match `local:` digests, which WARNed on the extra
+    /// field). BEFORE: 43e08459… and 10774ace….
     static let carriedRenders: [String: String] = [
-        "system/protocol/execute": "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921",
-        "system/protocol/execute/response": "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
+        "system/protocol/execute": "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
+        "system/protocol/execute/response": "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2",
     ]
 
     /// K-29-1: the EXECUTE and EXECUTE_RESPONSE field sets DRAFT 7 declares, and the render pinned.

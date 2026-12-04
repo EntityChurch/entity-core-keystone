@@ -1,0 +1,209 @@
+{
+  "peer": "swift",
+  "oracle_commit": "77673ac9cc8b2209ff7e572fba9fe69636d492d7",
+  "written_by": "tools/k-probe/run.sh --to-status",
+  "phases": {
+    "A": {
+      "peer": "swift",
+      "phase": "A",
+      "peer_id": "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg",
+      "arms": [
+        {
+          "name": "ctl_C0_admitted",
+          "control": true,
+          "want": "2xx",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "ctl_R_admitted",
+          "control": true,
+          "want": "2xx",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "ctl_R2_admitted",
+          "control": true,
+          "want": "2xx",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "ctl_R2_revoke",
+          "control": true,
+          "want": "200",
+          "status": 0,
+          "ok": true
+        },
+        {
+          "name": "ctl_R2_revoked",
+          "control": true,
+          "want": "403 capability_revoked",
+          "status": 403,
+          "code": "capability_revoked",
+          "ok": true
+        },
+        {
+          "name": "ctl_R2_record_held_and_dropped",
+          "control": true,
+          "want": "200 (a 404 is the K3 write missing)",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "K_marked_root_record_dropped_is_revoked",
+          "control": false,
+          "want": "403 capability_revoked",
+          "status": 403,
+          "code": "capability_revoked",
+          "ok": true
+        },
+        {
+          "name": "ctl_R2_record_rebound",
+          "control": true,
+          "want": "200",
+          "status": 0,
+          "ok": true
+        },
+        {
+          "name": "K_marked_root_record_rebound_is_revoked",
+          "control": false,
+          "want": "403 capability_revoked",
+          "status": 403,
+          "code": "capability_revoked",
+          "ok": true
+        },
+        {
+          "name": "ctl_R3_admitted",
+          "control": true,
+          "want": "2xx",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "ctl_R3_record_dropped",
+          "control": true,
+          "want": "200",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "K_unrevoked_root_record_dropped_is_denied",
+          "control": false,
+          "want": "403 capability_denied",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true
+        },
+        {
+          "name": "K_off_protocol_root_unrecorded_is_denied",
+          "control": false,
+          "want": "403 capability_denied",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true
+        },
+        {
+          "name": "ctl_X_record_written",
+          "control": true,
+          "want": "200",
+          "status": 0,
+          "ok": true
+        },
+        {
+          "name": "K_off_protocol_root_recorded_is_admitted",
+          "control": false,
+          "want": "2xx",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "ctl_U_constraints_record_written",
+          "control": true,
+          "want": "200",
+          "status": 0,
+          "ok": true
+        },
+        {
+          "name": "I_target_refuses_recorded_root_with_unreadable_constraints",
+          "control": false,
+          "want": "403",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true
+        },
+        {
+          "name": "ctl_U_peers_record_written",
+          "control": true,
+          "want": "200",
+          "status": 0,
+          "ok": true
+        },
+        {
+          "name": "I_target_refuses_recorded_root_with_unreadable_peers",
+          "control": false,
+          "want": "403",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true
+        }
+      ],
+      "controls_hold": true,
+      "verdict": "HOLDS: 7 of 7 measured arms as -K DRAFT 2 requires",
+      "started_at": "2026-11-19T18:36:03Z"
+    },
+    "B": {
+      "peer": "swift",
+      "phase": "B",
+      "peer_id": "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg",
+      "arms": [
+        {
+          "name": "ctl_same_peer_key_across_restart",
+          "control": true,
+          "want": "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg",
+          "status": 0,
+          "ok": true,
+          "note": "phase B peer 2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg"
+        },
+        {
+          "name": "ctl_new_C1_admitted",
+          "control": true,
+          "want": "2xx",
+          "status": 200,
+          "ok": true
+        },
+        {
+          "name": "K_restart_unrevoked_request_root_is_denied",
+          "control": false,
+          "want": "403 capability_denied",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true,
+          "note": " token 0015c1bb7abaac93"
+        },
+        {
+          "name": "K_restart_revoked_request_root_is_denied",
+          "control": false,
+          "want": "403 capability_denied",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true,
+          "note": " token 0090b17aadf4afe9"
+        },
+        {
+          "name": "K_restart_old_handshake_token_is_denied",
+          "control": false,
+          "want": "403 capability_denied",
+          "status": 403,
+          "code": "capability_denied",
+          "ok": true,
+          "note": " token 00d4e2b4e85ac522"
+        }
+      ],
+      "controls_hold": true,
+      "verdict": "HOLDS: 3 of 3 measured arms as -K DRAFT 2 requires",
+      "started_at": "2026-11-19T18:36:06Z"
+    }
+  }
+}

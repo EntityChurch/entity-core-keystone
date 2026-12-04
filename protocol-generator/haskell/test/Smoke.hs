@@ -39,7 +39,8 @@ import System.Timeout (timeout)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), DialTarget (..), Remote (..), createPeer)
+import EntityCore.Peer (Conn (..), DialTarget (..), Peer (..), Remote (..), createPeer)
+import qualified EntityCore.Store as Store
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Transport (ConnIOHandle, Dialed (..), acceptLoop, closeSession, dialSession, listenOn, sendOver)
 import EntityCore.Wire (makeConnectExecute, makeExecuteTo)
@@ -292,6 +293,11 @@ main = withSocketsDo $ do
                   ]
               )
           dispRes = VMap [(VText "targets", VArray [VText "system/validate/dispatch-outbound"])]
+      -- -K K3 (post-0.8.3.33 DRAFT 2 §3.2): this runner signs the reentry root with
+      -- the client peer's key OUTSIDE any operation of that peer, so "it is recorded
+      -- by the act that signs it" -- here -- or the client refuses it, 403
+      -- capability_denied, when the server presents it back.
+      Store.bind (peerStore clientPeer) ("/" <> peerLocal clientPeer <> "/system/capability/issued/" <> hexOf (entHash reentryCap)) reentryCap
       rDisp <- sendAuthed cl "system/validate/dispatch-outbound" "dispatch" dispParams (Just dispRes)
       okDispStatus <- assertEq "dispatch-outbound reentry → 200" 200 (statusOf rDisp)
       -- the relayed echo result.value must equal what we sent (value pass-through)

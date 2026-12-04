@@ -14,6 +14,11 @@
    S7a "a marker on the intermediate link l1 revokes the chain presented at l2", S7b. *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 let rowb ~check name got want = check (Printf.sprintf "%s -> %b" name want) (got = want)

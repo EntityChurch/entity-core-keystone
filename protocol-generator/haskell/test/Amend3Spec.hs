@@ -40,7 +40,7 @@ import EntityCore.Peer
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Transport
 import EntityCore.Wire (envelopeOfFrame, executeMistyped, makeConnectExecute, makeExecuteTo, preAdmissionRefusal, senderRefusal)
-import PeerHarness (H (..), grantOf, newH, seedIdentity)
+import PeerHarness (H (..), dispatchRecorded, grantOf, newH, seedIdentity)
 import WireHarness
 
 -- ── helpers (the shape of Amend2Spec's) ──────────────────────────────────────
@@ -129,7 +129,7 @@ targets ts ex =
 connectOn :: H -> Text -> [(Value, Value)] -> IO (Int, Maybe Text)
 connectOn h op extra = do
   let exec = setMembers (makeConnectExecute ("c-" <> op) op (makeEntity "primitive/any" (VMap []))) extra
-  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec [])
+  answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec [])
 
 boundary :: Value -> (Int, Text)
 boundary v = either (preAdmissionRefusal . Right) (const (0, "decoded")) (envelopeOfFrame (encode v))

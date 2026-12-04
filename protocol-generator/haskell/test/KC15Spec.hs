@@ -55,6 +55,14 @@ chain h =
       leaf = tok x (hClient h) (Just root) [registerGrant, configureGrant] []
    in (root, leaf, [root, signEntity (hOwner h) root, idPeerEntity x, idPeerEntity (hOwner h)])
 
+-- | -K K3: the harness records the chain's ROOT when it presents it (the fixture signs
+-- it with the peer's key, outside any operation of the peer), and "a record holds its
+-- token" (-K §3.2). These rows ask about the RETENTION a stored authority declares,
+-- so the record is dropped once the authority is stored ("a peer MAY drop a record
+-- at any time"); what holds the root afterwards is then the retention alone.
+dropRecord :: H -> Entity -> IO ()
+dropRecord h root = unbindAt h ("system/capability/issued/" <> hexOf (entHash root))
+
 heldBoth :: H -> Entity -> Entity -> IO (Bool, Bool)
 heldBoth h root leaf = do
   let st = peerStore (hPeer h)
@@ -96,6 +104,7 @@ spec = describe "K-C-15 (C DRAFT 10 item 3c, D DRAFT 3 item 2, section 6.2 regis
       h <- newH False
       let (root, leaf, extra) = chain h
       a <- registerUnder h (leaf, signEntity x leaf) extra "kc" Nothing
+      dropRecord h root
       heldPre <- heldBoth h root leaf
       b <- unregisterApp h "system/handler/app/kc"
       heldPost <- heldBoth h root leaf
@@ -104,6 +113,7 @@ spec = describe "K-C-15 (C DRAFT 10 item 3c, D DRAFT 3 item 2, section 6.2 regis
       h <- newH False
       let (root, leaf, extra) = chain h
       a <- registerUnder h (leaf, signEntity x leaf) extra "kc" Nothing
+      dropRecord h root
       b <- registerUnder h (clientTok h [registerGrant, configureGrant] []) [] "kc" Nothing
       heldPost <- heldBoth h root leaf
       (a, b, heldPost) `shouldBe` ((200, Nothing), (200, Nothing), (False, False))
@@ -122,6 +132,7 @@ spec = describe "K-C-15 (C DRAFT 10 item 3c, D DRAFT 3 item 2, section 6.2 regis
       h <- newH False
       let (root, leaf, extra) = chain h
       a <- configureUnder h (leaf, signEntity x leaf) extra []
+      dropRecord h root
       heldPre <- heldBoth h root leaf
       unbindAt h ("system/capability/policy/" <> clientHex h)
       heldPost <- heldBoth h root leaf
@@ -130,6 +141,7 @@ spec = describe "K-C-15 (C DRAFT 10 item 3c, D DRAFT 3 item 2, section 6.2 regis
       h <- newH False
       let (root, leaf, extra) = chain h
       a <- configureUnder h (leaf, signEntity x leaf) extra []
+      dropRecord h root
       b <- configureUnder h (clientTok h [registerGrant, configureGrant] []) [] []
       heldPost <- heldBoth h root leaf
       (a, b, heldPost) `shouldBe` ((200, Nothing), (200, Nothing), (False, False))

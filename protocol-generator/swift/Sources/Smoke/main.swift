@@ -144,6 +144,13 @@ struct SmokeMain {
             ("created_at", .uint(1)),
         ]))
         let reentryCapSig = try initiatorID.signatureEntity(target: reentryCap.hash)
+        // -K DRAFT 2 §3.2: this root is signed with the initiator peer's key OUTSIDE any of
+        // that peer's operations (the smoke runner holds the key), so "it is recorded by the act
+        // that signs it" — here, the runner binding its issuance record at the initiator peer.
+        // Unrecorded, the initiator would refuse the reentry `403 capability_denied` (K2).
+        await initiatorServePeer.store.bind(
+            path: "/" + initiatorID.peerID + "/system/capability/issued/" + Hex.encode(reentryCap.hash),
+            reentryCap.entity)
         // The reentry authority entities ride in-band as FULL materialized entities
         // (Go ruling (a) / §7a.2a) — the responder bundles them into the outbound
         // EXECUTE's `included`. `value` IS the echo params data (passed THROUGH,

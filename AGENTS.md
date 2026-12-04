@@ -212,14 +212,12 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   + peer-manager interop. `--validate` enables the `system/validate/*` conformance
   handlers, **off by default** (`dispatch-outbound` is a standing dialer, never live in
   production). `--debug-open-grants` = seed policy `default→*`, deprecated. Opt-in at all 46 (forth, smalltalk, turbowarp ignored it until 11-06).
-- **Origination-core probes are reference-peer-gated, and they run inside `run-s4.sh`.**
-  ⛔ **The separate `run-origination-core.sh` axis is RETIRED — the script is deleted on all
-  31 peers that had one and there is no shim.** It existed for 31 of 46 peers, so the three
-  §6.11 reentry checks were only ever asked of the peers that happened to have a harness;
-  they are now part of the ordinary census for all 46. Without the reference peer up, a
-  single-peer `run-s4` honest-SKIPs them — and a skip counts as a failure.
-  ✅ The corrective pass is DONE (2026-09-27); its lesson — a pass scoped by file type misses
-  BUILD files — is in [`memory/COHORT-SWEEPS.md`](docs/agents/memory/COHORT-SWEEPS.md).
+- **Origination-core probes run inside `run-s4.sh` and need the reference peer up**, or they
+  honest-SKIP, and a skip counts as a failure. `run-origination-core.sh` is RETIRED, with no shim
+  → [`memory/COHORT-SWEEPS.md`](docs/agents/memory/COHORT-SWEEPS.md).
+- **A re-pin also re-runs the restart: `tools/k-probe/run.sh --to-status <M1 peers>`.** A validator
+  cannot restart a peer it did not launch, so core -K's restart row lives outside the census, and
+  `kprobe-gate` fails lint until every M1 peer HOLDS at the new pin.
 
 **No green report → no publish** (the shared standard's conformance gate).
 

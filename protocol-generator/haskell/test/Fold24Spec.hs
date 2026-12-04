@@ -398,8 +398,14 @@ spec = describe "0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24): V-1 
       b <- chainDispatch [callerGrant] [setF "peers" (sc [idPeerId peerOwner]) callerGrant]
       (a, b) `shouldBe` (Answer 403 "capability_denied" "c", Answer 200 "" "c")
 
-  describe "V-4 no rescue of an unreadable grant through the target-minted relaxation" $ do
-    it "V4a a target-minted credential whose grant is unreadable relaxes nothing and the gate refuses: peers [33 B], peers [garbage], constraints: 7, operations: 7 (control: readable -> relaxes, admitted)" $ do
+  -- RE-POINTED 2026-11-19 by -I DRAFT 1 (amended 2026-11-17), §6: "a credential the
+  -- target minted, a single grant whose peers or constraints is unreadable — sent;
+  -- refused at the target". V4a asserted the sender's refusal (keystone V4a,
+  -- 0.8.3.24); under -I the sender reads no grant of the credential, so each
+  -- unreadable target-minted single grant relaxes Dimension 4 to the TARGET and the
+  -- gate admits it — the row that changes, not the peer (-I §6's last paragraph).
+  describe "V-4 (as -I re-points it): an unreadable grant on a target-minted single grant is the target's to judge" $ do
+    it "V4a (-I) a target-minted credential whose grant is unreadable is SENT: peers [33 B], peers [garbage], constraints: 7, operations: 7 each relax to the target and the gate admits (control: readable -> the same)" $ do
       let good = setF "peers" (sc [idPeerId pdTarget]) credBase
           bads =
             [ setF "peers" (sc [ed33]) credBase
@@ -407,7 +413,7 @@ spec = describe "0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24): V-1 
             , setF "constraints" (VUInt 7) good
             , setF "operations" (VUInt 7) good
             ]
-      (map relaxes bads, map (pd2 echoGrant . Just) bads) `shouldBe` (map (const Nothing) bads, map (const False) bads)
+      (map relaxes bads, map (pd2 echoGrant . Just) bads) `shouldBe` (map (const (Just [idPeerId pdTarget])) bads, map (const True) bads)
       (relaxes good, pd2 echoGrant (Just good)) `shouldBe` (Just [idPeerId pdTarget], True)
 
   describe "V-5 a hex peer_pattern's width (§6.2) — as AMENDED by post-0.8.3.24 rev 1 X-1: always 00 + 64 hex (Post24Spec X1a-X1c); the inputs below answer the same under both" $

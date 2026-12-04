@@ -37,6 +37,11 @@
      P-C7  Identity.verify_signature refuses a present `algorithm` <> key_type -> C-ALG rows *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 let show (s, c) = Printf.sprintf "%d %s" s c

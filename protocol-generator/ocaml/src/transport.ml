@@ -655,7 +655,14 @@ let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.in
       conn.Peer.remote_peer_id <- Some expect;
       conn.Peer.remote_peer <- Some responder;
       wire_seam io conn;
-      let grant = Peer.mint_session_grant peer ~remote_peer:responder ~remote_peer_id:expect in
+      (* core -K DRAFT 2 K3: this reciprocal grant is a root this key signs, so its
+         issuance record is written by [mint_session_grant] BEFORE the authenticate that
+         carries it is built. A failed record write fails the dial and sends nothing. *)
+      match Peer.mint_session_grant peer ~remote_peer:responder ~remote_peer_id:expect with
+      | exception ((Store.Storage_error _ | Store.Storage_full _) as e) ->
+          (try Session.close_transport s with _ -> ());
+          Error ("authenticate: the grant's issuance record could not be written: " ^ Printexc.to_string e)
+      | grant ->
       (* F108: the authenticate's request_id comes from the one random allocator too. *)
       let auth_rid = Peer.random_request_id () in
       let auth =

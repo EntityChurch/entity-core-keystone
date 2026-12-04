@@ -23,6 +23,11 @@
      P-D14  resource_inadmissible admits targets only            -> D14 rows *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 let row = M1_draft7.row

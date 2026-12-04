@@ -62,6 +62,8 @@ import qualified KC15Spec
 import qualified Core32Spec
 import qualified PTSpec
 import qualified ExporterVectorSpec
+import qualified KDraft2Spec
+import qualified IDraft1Spec
 import qualified TypeRegistrySpec
 
 main :: IO ()
@@ -127,3 +129,5 @@ main = hspec $ do
   Core32Spec.spec
   PTSpec.spec
   ExporterVectorSpec.spec
+  KDraft2Spec.spec
+  IDraft1Spec.spec

@@ -125,11 +125,11 @@ final class SessionConnectTests: XCTestCase {
     /// is "anything else" and ends the session.
     func testRenewDeliversTheCurrentGrant() async throws {
         let p = try await Peer(seed: localSeed)
-        let pre = await p.dispatch(try Wire.decodeEnvelope(try renewBytes("r0")), connID: 41, outbound: nil)
+        let pre = await p.dispatchRecorded(try Wire.decodeEnvelope(try renewBytes("r0")), connID: 41, outbound: nil)
         XCTAssertTrue(pre.endSession, "renew before establishment was served")
         let est = try await p.authenticateSession(42, as: client)
         XCTAssertEqual(est.response.entity.data.uintAt("status"), 200)
-        let r = await p.dispatch(try Wire.decodeEnvelope(try renewBytes("r1")), connID: 42, outbound: nil)
+        let r = await p.dispatchRecorded(try Wire.decodeEnvelope(try renewBytes("r1")), connID: 42, outbound: nil)
         XCTAssertEqual(r.response.entity.data.uintAt("status"), 200)
         XCTAssertEqual(r.response.entity.data.mapValue("result")?.textAt("type"), "system/capability/grant")
         let tok = try XCTUnwrap(r.included.first { $0.entity.type == "system/capability/token" })
@@ -157,7 +157,7 @@ final class SessionConnectTests: XCTestCase {
             XCTAssertEqual(tok.data.uintAt("expires_at"), created + 60_000, "\(what): the ttl_ms term was not kept, or expires_at applied")
         }
         try check(try await p.authenticateSession(43, as: client), "handshake")
-        try check(await p.dispatch(try Wire.decodeEnvelope(try renewBytes("r2")), connID: 43, outbound: nil), "renew")
+        try check(await p.dispatchRecorded(try Wire.decodeEnvelope(try renewBytes("r2")), connID: 43, outbound: nil), "renew")
     }
 
     /// PLANT C5. renew counts against §4.10(h): past it, 429 rate_limited.
@@ -165,9 +165,9 @@ final class SessionConnectTests: XCTestCase {
         let p = try await Peer(seed: localSeed)
         _ = try await p.authenticateSession(44, as: client)
         await p.setHandshakeRateLimit(1)
-        let a = await p.dispatch(try Wire.decodeEnvelope(try renewBytes("r3")), connID: 44, outbound: nil)
+        let a = await p.dispatchRecorded(try Wire.decodeEnvelope(try renewBytes("r3")), connID: 44, outbound: nil)
         XCTAssertEqual(a.response.entity.data.uintAt("status"), 200)
-        let b = await p.dispatch(try Wire.decodeEnvelope(try renewBytes("r4")), connID: 44, outbound: nil)
+        let b = await p.dispatchRecorded(try Wire.decodeEnvelope(try renewBytes("r4")), connID: 44, outbound: nil)
         XCTAssertEqual(b.response.entity.data.uintAt("status"), 429)
         XCTAssertEqual(b.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), "rate_limited")
     }
@@ -188,7 +188,7 @@ final class SessionConnectTests: XCTestCase {
         let sig = try author.signatureEntity(target: badSignature ? tok.hash : exec.hash)
         var seen = Set<HashKey>()
         let inc = ([sig, author.peerEntity] + grant.included + extra).filter { seen.insert(HashKey($0.hash)).inserted }
-        let r = await p.dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc)),
+        let r = await p.dispatchRecorded(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc)),
                                  connID: conn, outbound: nil).response.entity.data
         return (r.uintAt("status"), r.mapValue("result")?.mapValue("data")?.textAt("code"))
     }

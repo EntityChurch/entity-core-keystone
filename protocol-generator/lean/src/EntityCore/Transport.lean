@@ -555,6 +555,9 @@ inductive DialError where
   | refused (resp : Envelope)
   /-- The session ended before `authenticate` was answered. -/
   | noAnswer
+  /-- -K K3: this peer's grant for the responder could not be recorded, so it was not minted
+  and nothing was sent (the local refusal). -/
+  | grantUnrecorded (refusal : String)
   deriving Inhabited
 
 /-- Dial `port` as the INITIATOR, naming the peer it dials (`dialed`, §4.7 "A dial names a
@@ -604,6 +607,10 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
     | .error why => return ← fail (.responder why)
   -- this peer's grant to the responder: floor ∪ its policy entry for that identity
   let g ← EntityCore.Peer.currentGrant peer respPeer dialed
+  -- -K K3: the grant is a root this key signs; recorded before it leaves (`currentGrant`). A
+  -- failed record write mints nothing, so `authenticate` is never sent.
+  if g.status != 200 then
+    return ← fail (.grantUnrecorded s!"{g.status} {(textField g.result "code").getD ""}")
   -- F108: `authenticate`'s request_id is minted like every other (16 random bytes, hex).
   let authRid ← EntityCore.Peer.freshRequestId
   let auth ← EntityCore.Peer.authenticateEnvelope peer authRid sio.binding

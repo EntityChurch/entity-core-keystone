@@ -28,6 +28,11 @@
      P-EX  the exporter label misspelled                       -> L "exporter = from scratch" *)
 
 open Entitycore_codec
+
+(* core -K DRAFT 2: the key holder records the own roots this file's fixtures sign
+   (test/keyholder.ml). *)
+module Peer = Keyholder.Peer_k
+module Capability = Keyholder.Capability_k
 open M1_rules
 
 let row = M1_draft7.row

@@ -30,6 +30,17 @@ module EntityCore.Store
   , newStore
   , registerContentConsumer
   , registerTreeConsumer
+  , registerTreeConsumerHalting
+    -- * -K (post-0.8.3.33 DRAFT 2 + its 11.1): fallible operations and the fault seam
+  , StoreFault (..)
+  , Faults (..)
+  , noFaults
+  , setFaults
+  , tryBind
+  , tryUnbindIfBound
+  , tryListing
+  , tryBindingsUnder
+  , snapshotTreeRead
   , putEntity
   , getByHash
   , bind
@@ -49,9 +60,11 @@ module EntityCore.Store
   ) where
 
 import Control.Concurrent.STM
-import Control.Monad (forM_, when)
+import Control.Exception (SomeException, try)
+import Control.Monad (forM, forM_, when)
 import Data.ByteString (ByteString)
 import Data.List (sortOn)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -91,12 +104,40 @@ data Store = Store
   -- retention ends when the authority it serves is no longer bound", decided per
   -- target, so a target is retained while ANY of its owners is bound at some path.
   , stContentConsumers :: TVar [ContentStoreEvent -> IO ()]
-  , stTreeConsumers :: TVar [TreeChangeEvent -> IO ()]
+  , stTreeConsumers :: TVar [(Text, TreeChangeEvent -> IO (Either Text ()))]
+    -- ^ Phase 1 tree consumers, each NAMED so that a halt can name it (-K K7)
+  , stFaults :: TVar Faults
   }
+
+-- | What a failed store operation reports (§3.3's @500 storage_error@ and @507
+-- storage_full@). Never an answer of absence.
+data StoreFault = FaultError | FaultFull
+  deriving (Eq, Show)
+
+-- | THE FAULT SEAM (-K DRAFT 2 §8: "write these rows ... against an injected
+-- failure"). This store is a set of in-memory 'TVar' maps: a bind, an unbind and a
+-- read are total functions over an atomic snapshot and CANNOT fail on their own.
+-- 'noFaults' is the only value production ever installs ('newStore'); the seam
+-- exists so the failure arms the protocol requires (a mint whose record write fails,
+-- an unbind that fails, a listing whose read fails partway, a record or marker read
+-- that fails) are each driven by a test instead of argued from source. It is not a
+-- backend: nothing is stored differently with a fault installed.
+data Faults = Faults
+  { fWrite :: Text -> Maybe StoreFault -- ^ a bind at this path fails so
+  , fUnbind :: Text -> Bool -- ^ an unbind at this path fails (storage_error)
+  , fRead :: Text -> Bool -- ^ a read of this path fails (storage_error)
+  }
+
+noFaults :: Faults
+noFaults = Faults (const Nothing) (const False) (const False)
+
+setFaults :: Store -> Faults -> IO ()
+setFaults st f = atomically (writeTVar (stFaults st) f)
 
 newStore :: IO Store
 newStore =
   Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO []
+    <*> newTVarIO noFaults
 
 -- | Register an emit consumer (§6.10 consumer-registration primitive). Reachable
 -- any time, incl. post-bootstrap. Delivery is sync-inline (impl-defined §9.4).
@@ -104,7 +145,28 @@ registerContentConsumer :: Store -> (ContentStoreEvent -> IO ()) -> IO ()
 registerContentConsumer st f = atomically (modifyTVar' (stContentConsumers st) (f :))
 
 registerTreeConsumer :: Store -> (TreeChangeEvent -> IO ()) -> IO ()
-registerTreeConsumer st f = atomically (modifyTVar' (stTreeConsumers st) (f :))
+registerTreeConsumer st f = registerTreeConsumerHalting st "consumer" (\e -> Right <$> f e)
+
+-- | -K K7 (post-0.8.3.33 DRAFT 2, its §6.10 text): "A registered Phase 1 consumer can
+-- signal a halt. The registration primitive carries the consumer's failure back to
+-- the write." A consumer answers @Left reason@ to halt; one that THROWS has halted
+-- too. Either way the binding stays committed: the write reports the halt (207), it
+-- is never refused. BEFORE (to 2026-11-19): consumers were @IO ()@ callbacks with no
+-- failure channel; an exception escaped the bind after the commit and the dispatcher
+-- answered the request as failed while its binding stood.
+registerTreeConsumerHalting :: Store -> Text -> (TreeChangeEvent -> IO (Either Text ())) -> IO ()
+registerTreeConsumerHalting st name f = atomically (modifyTVar' (stTreeConsumers st) (++ [(name, f)]))
+
+-- | Run every tree consumer on @ev@, post-commit; answer the names of those that
+-- halted (a @Left@, or an exception).
+runTreeConsumers :: Store -> TreeChangeEvent -> IO [Text]
+runTreeConsumers st ev = do
+  ts <- readTVarIO (stTreeConsumers st)
+  fmap catMaybes . forM ts $ \(name, f) -> do
+    r <- try (f ev) :: IO (Either SomeException (Either Text ()))
+    pure $ case r of
+      Right (Right ()) -> Nothing
+      _ -> Just name
 
 deriveEventType :: Maybe ByteString -> Maybe ByteString -> Text
 deriveEventType previous newH = case (previous, newH) of
@@ -162,7 +224,12 @@ bindIfAbsent = bindWhen (== Nothing)
 
 -- | THE bind. Every exported bind reaches the tree through here, and only here.
 bindWhen :: (Maybe ByteString -> Bool) -> Store -> Text -> Entity -> IO Bool
-bindWhen admit st path e = do
+bindWhen admit st path e = isJust <$> bindWhenH admit st path e
+
+-- | 'bindWhen', answering the Phase 1 consumers that halted ('Nothing': not
+-- admitted, nothing bound).
+bindWhenH :: (Maybe ByteString -> Bool) -> Store -> Text -> Entity -> IO (Maybe [Text])
+bindWhenH admit st path e = do
   r <- atomically $ do
     tm <- readTVar (stTree st)
     cm0 <- readTVar (stContent st)
@@ -176,16 +243,24 @@ bindWhen admit st path e = do
         writeTVar (stTree st) (Map.insert path (entHash e) tm)
         pure (Just (isNew, prev, chg))
   case r of
-    Nothing -> pure False
+    Nothing -> pure Nothing
     Just (isNew, previous, changed) -> do
       when isNew $ do
         cs <- readTVarIO (stContentConsumers st)
         forM_ cs $ \f -> f (ContentStoreEvent (entHash e) e)
-      when changed $ do
-        ts <- readTVarIO (stTreeConsumers st)
-        forM_ ts $ \f ->
-          f (TreeChangeEvent (deriveEventType previous (Just (entHash e))) path (Just (entHash e)) previous)
-      pure True
+      if changed
+        then Just <$> runTreeConsumers st (TreeChangeEvent (deriveEventType previous (Just (entHash e))) path (Just (entHash e)) previous)
+        else pure (Just [])
+
+-- | A bind that can fail (-K K3: "If the write fails, the operation fails"; §3.3's
+-- 500/507). 'Right' carries the Phase 1 consumers that halted after the commit (K7):
+-- the binding is present either way.
+tryBind :: Store -> Text -> Entity -> IO (Either StoreFault [Text])
+tryBind st path e = do
+  f <- readTVarIO (stFaults st)
+  case fWrite f path of
+    Just fault -> pure (Left fault)
+    Nothing -> Right . fromMaybe [] <$> bindWhenH (const True) st path e
 
 unbind :: Store -> Text -> IO ()
 unbind st path = do
@@ -196,26 +271,32 @@ unbind st path = do
     pure prev
   case previous of
     Nothing -> pure ()
-    Just _ -> do
-      ts <- readTVarIO (stTreeConsumers st)
-      forM_ ts $ \f -> f (TreeChangeEvent "deleted" path Nothing previous)
+    Just _ -> () <$ runTreeConsumers st (TreeChangeEvent "deleted" path Nothing previous)
 
 -- | §6.3's removal: unbind @path@ only if something is bound there, decided in the
 -- same transaction as the delete; True iff it unbound (and the "deleted" tree event
 -- fired). The entity stays in the content store.
 unbindIfBound :: Store -> Text -> IO Bool
-unbindIfBound st path = do
+unbindIfBound st path = fst <$> unbindIfBoundH st path
+
+unbindIfBoundH :: Store -> Text -> IO (Bool, [Text])
+unbindIfBoundH st path = do
   previous <- atomically $ do
     tm <- readTVar (stTree st)
     let !prev = Map.lookup path tm
     when (prev /= Nothing) $ writeTVar (stTree st) (Map.delete path tm)
     pure prev
   case previous of
-    Nothing -> pure False
-    Just _ -> do
-      ts <- readTVarIO (stTreeConsumers st)
-      forM_ ts $ \f -> f (TreeChangeEvent "deleted" path Nothing previous)
-      pure True
+    Nothing -> pure (False, [])
+    Just _ -> (,) True <$> runTreeConsumers st (TreeChangeEvent "deleted" path Nothing previous)
+
+-- | -K K8 (its §3.3 @500@ row: "a content-store or tree bind, unbind or read failed. A
+-- store failure is this code, never an answer of absence (@404@)"): an unbind that
+-- can fail. @Right (removed, halted)@.
+tryUnbindIfBound :: Store -> Text -> IO (Either StoreFault (Bool, [Text]))
+tryUnbindIfBound st path = do
+  f <- readTVarIO (stFaults st)
+  if fUnbind f path then pure (Left FaultError) else Right <$> unbindIfBoundH st path
 
 -- | Record @h@ as held by a declared effect (see 'stRetained') on behalf of
 -- @owner@, the content hash of the entity whose binding is the authority the
@@ -283,6 +364,38 @@ snapshotTreeMember :: Store -> IO (Text -> Bool)
 snapshotTreeMember st = do
   m <- readTVarIO (stTree st)
   pure (`Map.member` m)
+
+-- | A path -> bound-hash read over ONE atomic snapshot of the tree, each read able to
+-- fail through the fault seam ('Faults'). -K DRAFT 2 §7: "A store failure on either
+-- read [the issuance record, the marker] is @500 storage_error@, never an absent
+-- record or an absent marker" -- so the reader answers 'Left', never 'Nothing', for a
+-- read that did not happen.
+snapshotTreeRead :: Store -> IO (Text -> Either StoreFault (Maybe ByteString))
+snapshotTreeRead st = do
+  (tm, f) <- atomically ((,) <$> readTVar (stTree st) <*> readTVar (stFaults st))
+  pure (\p -> if fRead f p then Left FaultError else Right (Map.lookup p tm))
+
+-- | -K §11.1 (amended 2026-11-18): a listing whose read fails PARTWAY is @500
+-- storage_error@, never a shorter 200. This store's listing is one pure fold over one
+-- atomic snapshot ('listing'), so it cannot fail partway of itself; through the fault
+-- seam a failed read of ANY path under the prefix fails the whole listing -- no entry
+-- read so far is answered as if it were all of them.
+tryListing :: Store -> Text -> IO (Either StoreFault [(Text, Maybe ByteString, Bool)])
+tryListing st prefix0 = do
+  (tm, f) <- atomically ((,) <$> readTVar (stTree st) <*> readTVar (stFaults st))
+  let prefix = if not (T.null prefix0) && T.last prefix0 == '/' then prefix0 else prefix0 <> "/"
+  if fRead f prefix0 || any (\p -> prefix `T.isPrefixOf` p && fRead f p) (Map.keys tm)
+    then pure (Left FaultError)
+    else Right <$> listing st prefix0
+
+-- | 'bindingsUnder' through the fault seam: any failed read under the prefix fails
+-- it ('Left'), never a shorter list.
+tryBindingsUnder :: Store -> Text -> IO (Either StoreFault [(Text, Entity)])
+tryBindingsUnder st prefix = do
+  (tm, f) <- atomically ((,) <$> readTVar (stTree st) <*> readTVar (stFaults st))
+  if any (\p -> prefix `T.isPrefixOf` p && fRead f p) (Map.keys tm)
+    then pure (Left FaultError)
+    else Right <$> bindingsUnder st prefix
 
 -- | One-level listing under @prefix@ (a path ending in "/"). Returns
 -- @(segment, hash?, has_children)@ per @system/tree/listing-entry@ (§3.9). A

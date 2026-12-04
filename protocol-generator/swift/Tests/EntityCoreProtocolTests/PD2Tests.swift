@@ -106,7 +106,7 @@ final class PD2Tests: XCTestCase {
         XCTAssertNil(
             Capability.targetMintedPeersRelaxation(
                 cap.entity, included: inc, localPeerID: localPeer, targetPeerID: targetPeer,
-                now: 0, resolve: resolve, granterPeerID: granterPeerID(inc), isRevoked: { _ in false }),
+                now: 0, resolve: resolve, granterPeerID: granterPeerID(inc)),
             "and so it relaxes nothing")
     }
 
@@ -119,7 +119,7 @@ final class PD2Tests: XCTestCase {
         let resolve: Capability.Resolver = { h in inc[HashKey(h)] }
         let relax = Capability.targetMintedPeersRelaxation(
             cap.entity, included: inc, localPeerID: localPeer, targetPeerID: targetPeer,
-            now: 0, resolve: resolve, granterPeerID: granterPeerID(inc), isRevoked: { _ in false })
+            now: 0, resolve: resolve, granterPeerID: granterPeerID(inc))
         XCTAssertEqual(relax?.include, [targetPeer])
     }
 
@@ -135,7 +135,7 @@ final class PD2Tests: XCTestCase {
             handlerPattern: "system/validate/echo", operation: operation,
             handlerGrant: narrowGrant.entity, resource: echoResource,
             cred: cred ?? nil, included: inc, now: 0, resolve: resolve,
-            granterPeerID: granterPeerID(inc), isRevoked: { _ in false })
+            granterPeerID: granterPeerID(inc))
     }
 
     func testComposeAllowsWhenTheHandlerGrantCovers() throws {

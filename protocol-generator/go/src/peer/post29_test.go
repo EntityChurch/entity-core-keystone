@@ -115,7 +115,7 @@ func TestPost29F159SignatureVerifiesAnyCandidate(t *testing.T) {
 	// A single-sig chain link (§5.5): local → X → Y → Z, a decoy by each granter.
 	c := newS7(t)
 	local, store := c.f.p.localPeer, c.f.p.store
-	if v := verifyCapabilityChain(local, store, c.l2, c.inc); v != VerdictAllow {
+	if v := fixtureVerifyChain(local, store, c.l2, c.inc); v != VerdictAllow {
 		t.Fatalf("F159 chain control: %v, want allow", v)
 	}
 	var seenLink orderSeen
@@ -124,7 +124,7 @@ func TestPost29F159SignatureVerifiesAnyCandidate(t *testing.T) {
 	for i := 0; i < orderRuns; i++ {
 		inc := p29Copy(c.inc, decoyL2, p29Forged(c.l1.Hash, c.f.x.IdentityHash()), p29Forged(c.root.Hash, c.f.p.identity.IdentityHash()))
 		seenLink.observe(inc, decoyL2.Hash, honestL2.Hash)
-		if v := verifyCapabilityChain(local, store, c.l2, inc); v != VerdictAllow {
+		if v := fixtureVerifyChain(local, store, c.l2, inc); v != VerdictAllow {
 			t.Fatalf("F159 chain link, run %d: a forged decoy by each granter → %v, want allow", i, v)
 		}
 	}
@@ -132,7 +132,7 @@ func TestPost29F159SignatureVerifiesAnyCandidate(t *testing.T) {
 	only := p29Copy(c.inc)
 	delete(only, hexOf(honestL2.Hash))
 	only.Add(decoyL2)
-	if v := verifyCapabilityChain(local, store, c.l2, only); v == VerdictAllow {
+	if v := fixtureVerifyChain(local, store, c.l2, only); v == VerdictAllow {
 		t.Error("F159 chain link: only a forged signature by the granter → allow, want deny")
 	}
 
@@ -145,7 +145,7 @@ func TestPost29F159SignatureVerifiesAnyCandidate(t *testing.T) {
 	for i := 0; i < orderRuns; i++ {
 		inc := p29Copy(inc0, decoyA, p29Forged(root.Hash, b.IdentityHash()))
 		seenMS.observe(inc, decoyA.Hash, a.SignEntity(root).Hash)
-		if v := verifyCapabilityChain(a.PeerID(), NewStore(), root, inc); v != VerdictAllow {
+		if v := fixtureVerifyChain(a.PeerID(), NewStore(), root, inc); v != VerdictAllow {
 			t.Fatalf("F159 multi-sig, run %d: a decoy by each constituent → %v, want allow", i, v)
 		}
 	}
@@ -153,7 +153,7 @@ func TestPost29F159SignatureVerifiesAnyCandidate(t *testing.T) {
 	below := p29Copy(inc0, decoyA)
 	delete(below, hexOf(b.SignEntity(root).Hash))
 	below.Add(p29Forged(root.Hash, b.IdentityHash()))
-	if v := verifyCapabilityChain(a.PeerID(), NewStore(), root, below); v == VerdictAllow {
+	if v := fixtureVerifyChain(a.PeerID(), NewStore(), root, below); v == VerdictAllow {
 		t.Error("F159 multi-sig: b's only signature forged (one verifying of 2) → allow, want deny")
 	}
 

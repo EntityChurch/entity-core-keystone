@@ -80,7 +80,7 @@ final class AmendDraft3Tests: XCTestCase {
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
         await p.openSession(connID, binding: h, role: .responder)
         let env = try Wire.decodeEnvelope(try authenticateEnvelope(client, binding: h, requestID: "d3-auth"))
-        let r = await p.dispatch(env, connID: connID, outbound: nil)
+        let r = await p.dispatchRecorded(env, connID: connID, outbound: nil)
         XCTAssertEqual(r.response.entity.data.uintAt("status"), 200, "precondition: authenticate")
     }
 
@@ -113,20 +113,20 @@ final class AmendDraft3Tests: XCTestCase {
         try await established(p, 1)
         // A narrowed child: it covers `system/type/*` and not the root.
         let (narrow, ni) = try token(to: client, resources: ["system/type/*"])
-        assertAnswer(st(await p.dispatch(try raw(try treeGet("d10-a", cap: narrow, resource: targets([""])), author: client,
+        assertAnswer(st(await p.dispatchRecorded(try raw(try treeGet("d10-a", cap: narrow, resource: targets([""])), author: client,
                                                  inc: [narrow] + ni), connID: 1, outbound: nil)),
                      403, "capability_denied", "antecedent: the root NAMED is refused at dispatch")
-        assertAnswer(st(await p.dispatch(try raw(try treeGet("d10-b", cap: narrow, resource: nil), author: client,
+        assertAnswer(st(await p.dispatchRecorded(try raw(try treeGet("d10-b", cap: narrow, resource: nil), author: client,
                                                  inc: [narrow] + ni), connID: 1, outbound: nil)),
                      403, "capability_denied", "D-10: the root ABSENT is refused the same (was 200, count 0)")
-        assertAnswer(st(await p.dispatch(try raw(try treeGet("d10-c", cap: narrow, resource: targets(["system/type/system/peer"])),
+        assertAnswer(st(await p.dispatchRecorded(try raw(try treeGet("d10-c", cap: narrow, resource: targets(["system/type/system/peer"])),
                                                  author: client, inc: [narrow] + ni), connID: 1, outbound: nil)),
                      200, nil, "antecedent: the narrowed child is served what it covers")
         // A catch-all grant: absent and `targets: [""]` give the same 200 and the same count.
         let (wide, wi) = try token(to: client)
-        let named = await p.dispatch(try raw(try treeGet("d10-d", cap: wide, resource: targets([""])), author: client,
+        let named = await p.dispatchRecorded(try raw(try treeGet("d10-d", cap: wide, resource: targets([""])), author: client,
                                              inc: [wide] + wi), connID: 1, outbound: nil)
-        let absent = await p.dispatch(try raw(try treeGet("d10-e", cap: wide, resource: nil), author: client,
+        let absent = await p.dispatchRecorded(try raw(try treeGet("d10-e", cap: wide, resource: nil), author: client,
                                               inc: [wide] + wi), connID: 1, outbound: nil)
         assertAnswer(st(named), 200, nil, "catch-all, targets: [\"\"]")
         assertAnswer(st(absent), 200, nil, "catch-all, resource absent (CORE-RESOURCE-TWO-EMPTIES-1 arm (a))")
@@ -145,7 +145,7 @@ final class AmendDraft3Tests: XCTestCase {
         try await established(p, 1)
         let (cap, ci) = try token(to: client)
         func ask(_ f: [(String, CBORValue)], signed: Bool = true) async throws -> (UInt64?, String?) {
-            st(await p.dispatch(try raw(f, author: signed ? client : nil, inc: [cap] + ci + (signed ? [] : [client.peerEntity])),
+            st(await p.dispatchRecorded(try raw(f, author: signed ? client : nil, inc: [cap] + ci + (signed ? [] : [client.peerEntity])),
                                 connID: 1, outbound: nil))
         }
         assertAnswer(try await ask(try treeGet("d11-a", cap: cap, resource: targets([]))), 400, "invalid_request",
@@ -156,7 +156,7 @@ final class AmendDraft3Tests: XCTestCase {
         // `targets: []` with an `exclude` beside it is the same.
         assertAnswer(try await ask(try treeGet("d11-c", cap: cap, resource: targets([], exclude: ["system/tree"]))), 400, "invalid_request",
                      "targets: [], exclude: [P]")
-        let emptyID = await p.dispatch(try raw(try treeGet("", cap: cap, resource: targets(["system/type/system/peer"])),
+        let emptyID = await p.dispatchRecorded(try raw(try treeGet("", cap: cap, resource: targets(["system/type/system/peer"])),
                                                author: client, inc: [cap] + ci), connID: 1, outbound: nil)
         assertAnswer(st(emptyID), 400, "invalid_request", "request_id: \"\"")
         XCTAssertEqual(emptyID.response.entity.data.mapValue("request_id")?.textValue, "",
@@ -248,7 +248,7 @@ final class AmendDraft3Tests: XCTestCase {
     func testD13ConnectExecuteCarriesNoAuthoringMember() async throws {
         let p = try await Peer(seed: localSeed)
         try await established(p, 1)
-        assertAnswer(st(await p.dispatch(try connect("d13-ok", "renew"), connID: 1, outbound: nil)), 200, nil, "antecedent: a bare renew")
+        assertAnswer(st(await p.dispatchRecorded(try connect("d13-ok", "renew"), connID: 1, outbound: nil)), 200, nil, "antecedent: a bare renew")
         let rows: [(String, [(String, CBORValue)], String)] = [
             ("d13-a", [("audience", .text(local.peerID))], "renew + audience only (was 200)"),
             ("d13-b", [("expires_at", .uint(now() + 60_000))], "renew + a future expires_at only (was 200)"),
@@ -257,35 +257,35 @@ final class AmendDraft3Tests: XCTestCase {
             ("d13-e", [("author", .bytes(client.identityHash))], "renew + author (D-6)"),
         ]
         for (rid, extra, why) in rows {
-            assertAnswer(st(await p.dispatch(try connect(rid, "renew", extra, inc: [client.peerEntity]), connID: 1, outbound: nil)),
+            assertAnswer(st(await p.dispatchRecorded(try connect(rid, "renew", extra, inc: [client.peerEntity]), connID: 1, outbound: nil)),
                          400, "invalid_request", "D-13: \(why)")
         }
         // Earlier steps first, whatever these members hold.
         let all4: [(String, CBORValue)] = [("audience", .text(local.peerID)), ("expires_at", .uint(now() - 60_000))]
-        assertAnswer(st(await p.dispatch(try connect("d13-f", "frob", all4), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d13-f", "frob", all4), connID: 1, outbound: nil)),
                      501, "unsupported_operation", "unimplemented + audience/expires_at: step 2 before step 4")
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(binding: h, all4), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(binding: h, all4), connID: 1, outbound: nil)),
                      409, "connection_already_established", "second authenticate + audience/expires_at: step 3 before step 4")
         // Order guards (G-K32-1): `once` + `author` + `expires_at`.
         let guardM: [(String, CBORValue)] = [("once", .bool(true)), ("author", .bytes(client.identityHash)),
                                              ("expires_at", .uint(now() + 60_000))]
-        assertAnswer(st(await p.dispatch(try connect("d13-g", "frob", guardM, inc: [client.peerEntity]), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try connect("d13-g", "frob", guardM, inc: [client.peerEntity]), connID: 1, outbound: nil)),
                      501, "unsupported_operation", "G-K32-1: once+author+expires_at on an unimplemented op")
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(binding: h, guardM), connID: 1, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(binding: h, guardM), connID: 1, outbound: nil)),
                      409, "connection_already_established", "G-K32-1: once+author+expires_at on a second authenticate")
         // Before establishment: an `authenticate` with `expires_at` is refused at step 4.
         await p.openSession(2, binding: h, role: .responder)
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(binding: h, [("expires_at", .uint(now() + 60_000))]), connID: 2, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(binding: h, [("expires_at", .uint(now() + 60_000))]), connID: 2, outbound: nil)),
                      400, "invalid_request", "pre-establishment authenticate + expires_at")
         let e2 = await p.isEstablished(2)
         XCTAssertFalse(e2, "a refused authenticate establishes nothing")
         await p.openSession(3, binding: h, role: .responder)
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(binding: h, [("audience", .text(local.peerID))]), connID: 3, outbound: nil)),
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(binding: h, [("audience", .text(local.peerID))]), connID: 3, outbound: nil)),
                      400, "invalid_request", "pre-establishment authenticate + audience")
         // Antecedent: the bare authenticate establishes.
         await p.openSession(4, binding: h, role: .responder)
-        assertAnswer(st(await p.dispatch(try rawAuthenticate(binding: h, []), connID: 4, outbound: nil)), 200, nil, "antecedent: bare authenticate")
+        assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(binding: h, []), connID: 4, outbound: nil)), 200, nil, "antecedent: bare authenticate")
     }
 
     /// D-13's sender half (MUST): a connect EXECUTE is SENT with none of `author`, `capability`,
@@ -321,7 +321,7 @@ final class AmendDraft3Tests: XCTestCase {
         func ask(_ rid: String, _ cap: BuiltEntity, _ inc: [BuiltEntity], _ r: CBORValue, uri: String? = nil) async throws -> (UInt64?, String?) {
             var f = try treeGet(rid, cap: cap, resource: r)
             if let u = uri { f.removeAll { $0.0 == "uri" }; f.append(("uri", .text(u))) }
-            return st(await p.dispatch(try raw(f, author: client, inc: inc), connID: 1, outbound: nil))
+            return st(await p.dispatchRecorded(try raw(f, author: client, inc: inc), connID: 1, outbound: nil))
         }
         let t = "system/type/system/peer"
         assertAnswer(try await ask("d14-ok", wide, wi + [wide], targets([t], exclude: ["system/type/x"])), 200, nil, "antecedent: a well-formed exclude")

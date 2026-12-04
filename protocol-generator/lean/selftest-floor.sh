@@ -472,7 +472,24 @@
 #         granter frame) · PCk4 +2 (keep grant alone -> 403, nothing stored). The PCk1-3 and PCh
 #         identity/key/bytes/junk/held rows re-pointed at the peer's OWN keep (`c5KeepOwn`), not
 #         counted; PCk4's keep-alone -> 200 row rewritten to keep + get P -> 200.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2261}"
+#   2322 = 2261 + 61 (2026-11-19, post-0.8.3.33 -K DRAFT 2 + §11.1 and -I DRAFT 1 amended
+#         11-17): `kdCases` — kdKCases 34 (K3 at authenticate/request/boot/seed/register, delegate
+#         child unrecorded; K2 dropped record -> denied; K4 revoke unbinds nothing; the marker
+#         pin: marked + record held / DROPPED / re-bound -> revoked; failed record write at
+#         request (500, 507) and authenticate (500, no token, no session); a failed record or
+#         marker read -> 500; the off-protocol root denied until tree:put records it; K5
+#         restart, same key, fresh memory: every root issued before -> denied) · kdStoreCases 16
+#         (K7 207 with the binding present, on a write and a removal; K8 a failed unbind -> 500
+#         not 404, a failed get/bind -> 500; §11.1 a listing failing partway -> 500, never a
+#         shorter 200; the record sweep) · kdICases 11 (-I §6: expired / revoked / non-covering /
+#         unreadable-peers / unreadable-constraints target-minted credentials SENT;
+#         foreign-rooted, wrong grantee, unreadable delegated child, COMPOSE/BYPASS refused).
+#         PLANTED red, one at a time: the marker pin removed -> exactly the two-condition row;
+#         the -I walk timed again (`verifyChainRootedAt`) -> exactly KD-I1.
+#         The 2261 rows before it pass behind the -K OFF-PROTOCOL FIXTURE (`tRecord`, Selftest
+#         header): the test records the roots it signs with a peer's key; K29's two type hashes
+#         re-pinned (EXTENSION-DURABILITY retired), not counted.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2322}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

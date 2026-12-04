@@ -166,7 +166,7 @@ final class Rev12Tests: XCTestCase {
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
             try who.signatureEntity(target: exec.hash), who.peerEntity, local.peerEntity, tok,
             try local.signatureEntity(target: tok.hash)]))
-        let d = await peer.dispatch(env, connID: conn, outbound: nil).response.entity.data
+        let d = await peer.dispatchRecorded(env, connID: conn, outbound: nil).response.entity.data
         return (d.uintAt("status"), d.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
 

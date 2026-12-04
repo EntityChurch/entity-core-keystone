@@ -54,7 +54,7 @@ import EntityCore.Transport
 import qualified EntityCore.Tls13 as Tls
 import EntityCore.Codec.CBOR (encode)
 import EntityCore.Wire (envelopeOfFrame, frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength)
-import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity, testBinding)
+import PeerHarness (H (..), capFor, dispatchRecorded, grantOf, newH, relPath, seedIdentity, testBinding)
 
 -- ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -147,7 +147,7 @@ scripted p chan ls andThen = do
           conn <- newConn
           writeIORef (connBinding conn) h
           writeIORef (connChannel conn) chan
-          resp <- dispatch p conn auth
+          resp <- dispatchRecorded p conn auth
           mapM_ (\out -> signResponseEnv p (Just (envelopeName auth)) out >>= writeEnv ch) resp
           andThen ch
           -- Hold the socket past every caller deadline the rows use (1.5 s): once this
@@ -199,7 +199,7 @@ reqOn h conn grants extra signer = do
       exec = withFields (makeExecute "o" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))) extra
       sig = signEntity signer exec
       inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sig, sig), (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
-  answer <$> dispatch (hPeer h) conn (Envelope exec inc)
+  answer <$> dispatchRecorded (hPeer h) conn (Envelope exec inc)
 
 spec :: Spec
 spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried requests" $ do
@@ -214,7 +214,7 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                   conn <- newConn
                   writeIORef (connBinding conn) testBinding
                   writeIORef (connChannel conn) chan
-                  answer <$> dispatch (hPeer b) conn env
+                  answer <$> dispatchRecorded (hPeer b) conn env
             env <- initiatorAuthenticate (hPeer a) chan testBinding remoteB "ia"
             -- altered after the proof was made: the proof names the old params' hash
             let params = maybe (error "params") id (entityField (envRoot env) "params")
@@ -433,7 +433,7 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
     it "(O7) once on an EXECUTE with no author -> 400 invalid_request, not 401" $ do
       h <- onSession ChanEcs
       let exec = withFields (makeExecuteTo' h) [(VText "once", VBool True), (VText "expires_at", VUInt future)]
-      answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec []) `shouldReturn` (400, Just "invalid_request")
+      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec []) `shouldReturn` (400, Just "invalid_request")
   where
     makeExecuteTo' h =
       makeEntity

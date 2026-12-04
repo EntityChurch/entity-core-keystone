@@ -46,14 +46,18 @@ var floorTypeHashes = map[string]string{
 	"system/protocol/connect/hello":         "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
 	"system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
 	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
-	"system/protocol/execute":               "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921",
-	"system/protocol/execute/response":      "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
-	"system/protocol/resource-target":       "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
-	"system/capability/grant":               "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
-	"system/capability/grant-entry":         "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",
-	"system/capability/id-scope":            "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
-	"system/capability/path-scope":          "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",
-	"system/capability/request":             "ed632487bd13c3bd7d4fa1aab52c45c9392efc81784769f51d92d793d2eec8bc",
+	// EXTENSION-DURABILITY retired (architecture, 2026-11-17): `durability_request` and
+	// `durability` removed from execute and its response. THIS PEER'S RENDER, confirmed by the
+	// oracle's type_system_protocol_execute{,_response}_match; with the fields they were
+	// 43e08459…3921 and 10774ace…3d02.
+	"system/protocol/execute":          "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
+	"system/protocol/execute/response": "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2",
+	"system/protocol/resource-target":  "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
+	"system/capability/grant":          "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
+	"system/capability/grant-entry":    "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",
+	"system/capability/id-scope":       "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
+	"system/capability/path-scope":     "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",
+	"system/capability/request":        "ed632487bd13c3bd7d4fa1aab52c45c9392efc81784769f51d92d793d2eec8bc",
 	// The CORPUS vector again (type-registry-vectors.diag): revision 13 withdrew the
 	// marker's `expires_at` (with it, revision 12, this peer rendered 7eabc485…cf5b).
 	"system/capability/revocation":         "959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584",

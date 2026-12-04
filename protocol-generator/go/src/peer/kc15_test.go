@@ -40,9 +40,17 @@ func kc15Chains(t *testing.T) (s7Chain, Entity) {
 
 // kc15Held asserts every stored link of the chain, not L alone: a planted defect that
 // depends on the order links are retained in (P2) is caught whatever the hash order.
+//
+// -K DRAFT 2 (§3.2 *A record holds its token*): c.root is a root the local key signed, so
+// its issuance record binds it and it is held "for as long as it is issued here, whatever
+// else releases it" — asserted held whatever the retention says. BEFORE (until
+// 2026-11-19): the root's retention ended with the others.
 func kc15Held(t *testing.T, c s7Chain, want bool, what string) {
 	t.Helper()
-	for _, e := range []Entity{c.root, c.l1, c.l2} {
+	if !c.f.p.store.Held(c.root.Hash) {
+		t.Errorf("%s: the recorded root %s is not held", what, hexOf(c.root.Hash)[:12])
+	}
+	for _, e := range []Entity{c.l1, c.l2} {
 		if got := c.f.p.store.Held(e.Hash); got != want {
 			t.Errorf("%s: link %s held = %v, want %v", what, hexOf(e.Hash)[:12], got, want)
 		}

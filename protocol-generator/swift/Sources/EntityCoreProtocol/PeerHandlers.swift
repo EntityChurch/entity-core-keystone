@@ -230,7 +230,16 @@ extension Peer {
     /// written by `configure` was never consulted at the handshake) and no token carried
     /// `expires_at`.
     func mintAuthenticateGrant(requestID: String, remoteIdentityHash: [UInt8], remotePeerID: String) async -> BuiltEntity {
-        guard let m = await mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID),
+        // -K K3: the token is recorded before the response is sent; a failed record write fails
+        // the mint, `500 storage_error`, and NOTHING is delivered (no token in `included`).
+        let minted: (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)?
+        do {
+            minted = try await mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID)
+        } catch {
+            pendingIncluded = []
+            return (try? errorResponse(requestID: requestID, status: 500, code: "storage_error")) ?? fallbackError()
+        }
+        guard let m = minted,
               let grant = try? Model.make(type: "system/capability/grant", fields: [("token", .bytes(m.token.hash))]),
               let resp = try? Wire.buildResponse(requestID: requestID, status: 200, result: grant) else {
             return fallbackError()
@@ -243,7 +252,13 @@ extension Peer {
     /// The grant this peer delivers to `remoteIdentityHash` now (§4.4: both ends grant by one
     /// rule, floor ∪ the granter's policy entry for that identity). Used by `authenticate`,
     /// `renew`, and an initiator that serves (its `authenticate.grant`).
-    func mintGrant(remoteIdentityHash: [UInt8], remotePeerID: String) async
+    ///
+    /// -K DRAFT 2 K3: the token is a presentable root whose granter is this peer, so its
+    /// issuance record is written HERE, before any caller can deliver it; a failed write throws
+    /// `IssuanceError.recordWriteFailed` and the token is returned to no one. This peer never
+    /// hands back a previously minted token (every handshake mints fresh), so there is no reuse
+    /// path to gate on a held record.
+    func mintGrant(remoteIdentityHash: [UInt8], remotePeerID: String) async throws(IssuanceError)
         -> (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)? {
         let matched = await matchedPolicyEntry(identityHashHex: Hex.encode(remoteIdentityHash), peerID: remotePeerID)
         var grantValues = SeedPolicy.discoveryFloor.map { $0.toValue() }
@@ -262,6 +277,7 @@ extension Peer {
         }
         guard let token = try? Model.make(type: "system/capability/token", data: .textMap(fields)),
               let tokenSig = try? identity.signatureEntity(target: token.hash) else { return nil }
+        guard await recordIssuance(token) else { throw .recordWriteFailed }
         return (token, identity.peerEntity, tokenSig)
     }
 
@@ -551,9 +567,19 @@ extension Peer {
                 guard await store.isBound(path: canon) else {
                     return try errorResponse(requestID: requestID, status: 404, code: "not_found")
                 }
-                await store.unbind(path: canon)
-                let removed = try Model.make(type: "system/tree/put-result", fields: [("removed", .bool(true))])
-                return try okResponse(requestID: requestID, result: removed)
+                // -K K8 (§3.3's `500` row as amended: "a content-store or tree bind, unbind or
+                // read failed … never an answer of absence (`404`)"): a failed unbind is `500
+                // storage_error`, and the binding stays. K7: a Phase 1 consumer that halts after
+                // the commit makes it `207`, the binding removed.
+                let removedResult = try Model.make(type: "system/tree/put-result", fields: [("removed", .bool(true))])
+                switch await store.unbind(path: canon) {
+                case .failed:
+                    return try errorResponse(requestID: requestID, status: 500, code: "storage_error")
+                case let .committed(halted) where !halted.isEmpty:
+                    return try partialResponse(requestID: requestID, result: removedResult, halted: halted)
+                case .committed:
+                    return try okResponse(requestID: requestID, result: removedResult)
+                }
             }
             // post-0.8.3.30 C DRAFT 2 §2 items 1, 3, 6: a put under `system/signature/` is an
             // ordinary write, governed by the caller's capability (checked above, before this
@@ -565,10 +591,22 @@ extension Peer {
             // that verified there and never displaced a verified one (else 400
             // signature_path_conflict), and the put then bound every verified carried signature
             // over its entity at that signature's slot (`bindCarriedSignatures`, deleted).
-            await store.bind(path: canon, entity)
+            // -K: a store refusal of the bind is `500 storage_error` (§3.3), never a 200; a
+            // Phase 1 consumer's halt after the commit is `207`, the binding present (K7).
+            // A put to `system/capability/issued/{hex(h)}` is an ordinary write here (-K §3.2,
+            // *Who may write it*): it re-admits an unrevoked root this peer signed outside any of
+            // its operations, under whatever authority covers the path.
+            let outcome = await store.bindReporting(path: canon, entity)
             // §6.3 put result: the bound entity's hash.
             let result = try Model.make(type: "system/hash", data: .bytes(entity.contentHash ?? []))
-            return try okResponse(requestID: requestID, result: result)
+            switch outcome {
+            case .failed:
+                return try errorResponse(requestID: requestID, status: 500, code: "storage_error")
+            case let .committed(halted) where !halted.isEmpty:
+                return try partialResponse(requestID: requestID, result: result, halted: halted)
+            case .committed:
+                return try okResponse(requestID: requestID, result: result)
+            }
 
         default:
             return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")

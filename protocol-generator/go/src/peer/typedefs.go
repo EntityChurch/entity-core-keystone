@@ -254,7 +254,6 @@ func coreTypeDefs() []typeDef {
 			f("capability", opt(fref("system/hash"))),
 			f("deliver_to", opt(fref("system/delivery-spec"))),
 			f("deliver_token", opt(fref("system/hash"))),
-			f("durability_request", opt(fref("system/durability-request"))),
 			f("resource", opt(fref("system/protocol/resource-target"))),
 			// SPIKE plain (carried-request DRAFT 2 §3, §6): the author's signed deadline
 			// and its at-most-once request.
@@ -265,7 +264,11 @@ func coreTypeDefs() []typeDef {
 			f("request_id", fref("primitive/string")),
 			f("result", fref("core/entity")),
 			f("status", fref("primitive/uint")),
-			f("durability", opt(fref("system/durability-result"))),
+			// EXTENSION-DURABILITY is retired (deprecated and archived by architecture,
+			// 2026-11-17): neither execute nor its response declares a durability member
+			// any more, so a received `durability_request` is an unknown EXECUTE member and
+			// is ignored (MUST-ignore). BEFORE: `durability_request` here and `durability`
+			// on the response, optional, typed system/durability-{request,result}.
 			// SPIKE plain (carried-request DRAFT 2 §3a): the content hash of the EXECUTE
 			// answered. Optional in the type: §4.11's uncorrelated refusal has none.
 			f("request", opt(fref("system/hash"))),

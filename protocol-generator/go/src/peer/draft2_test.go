@@ -628,6 +628,8 @@ func TestDraft2D9OnlyCoreMembers(t *testing.T) {
 	for what, extra := range map[string]cbor.Pair{
 		"deliver_token: 5":  cbor.Entry("deliver_token", cbor.Uint(5)),
 		"x_unknown: [true]": cbor.Entry("x_unknown", valList(cbor.Bool(true))),
+		// EXTENSION-DURABILITY retired (2026-11-17): durability_request is an unknown member.
+		"durability_request: 7": cbor.Entry("durability_request", cbor.Uint(7)),
 	} {
 		env := authoredEnv(f, tree, "get", EmptyParams().ToCbor(), []cbor.Pair{res, extra})
 		for k, e := range env.Included {

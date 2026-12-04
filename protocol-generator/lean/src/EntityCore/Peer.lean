@@ -339,6 +339,21 @@ def mintToken (peer : Peer) (granteeHash : ByteArray) (parent : Option ByteArray
   let now ← EntityCore.Net.nowMs ()
   pure (mintTokenAt peer now granteeHash parent none grants)
 
+/-- A ROOT minted DISTINCT from every root this peer already holds a record of (-K §3.2: equal
+fields are one token with one record, so *"a peer that means two grants to end separately mints
+them distinct"*): `created_at` steps forward one millisecond past a hash already recorded. Used
+where two grants of equal scope are distinct authorities (handler grants: one per pattern). -/
+def mintDistinctRootAt (peer : Peer) (now : UInt64) (granteeHash : ByteArray)
+    (expiresAt : Option UInt64) (grants : List Value) (mintedUnder : Option ByteArray := none) :
+    IO (Entity × Entity) := do
+  let mut createdAt := now
+  for _ in [0:64] do
+    let (token, sgn) := mintTokenAt peer createdAt granteeHash none expiresAt grants mintedUnder
+    let path := "/" ++ peer.localPeer ++ "/system/capability/issued/" ++ hex token.hash
+    if (← EntityCore.Store.hashAt peer.store path).isNone then return (token, sgn)
+    createdAt := createdAt + 1
+  pure (mintTokenAt peer createdAt granteeHash none expiresAt grants mintedUnder)
+
 -- ── §6.9a seed policy ─────────────────────────────────────────────────────────
 
 /-- §3.5's read recipe at an invariant pointer (post-0.8.3.30 C DRAFT 5, §2 item 2): did
@@ -526,34 +541,113 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
 def revocationMarkerPath (localPeer : String) (h : ByteArray) : String :=
   "/" ++ localPeer ++ "/system/capability/revocations/" ++ hex h
 
+/-- A marker read that can fail (-K DRAFT 2 §7: *"A store failure on either read is `500
+storage_error`, never an absent record or an absent marker"*). `.error` = the read did not
+happen. -/
+def revocationMarkerExistsE (peer : Peer) (h : ByteArray) : IO (Except String Bool) := do
+  match ← EntityCore.Store.tryGetAt peer.store (revocationMarkerPath peer.localPeer h) with
+  | .error c => pure (.error c)
+  | .ok (some e) => pure (.ok (e.typ != "system/deletion-marker"))
+  | .ok none => pure (.ok false)
+
+/-- `revocationMarkerExistsE`, a failed read fail-CLOSED (read as a marker) for the callers
+that only decide whether to refuse. -/
 def revocationMarkerExists (peer : Peer) (h : ByteArray) : IO Bool := do
-  match ← EntityCore.Store.getAt peer.store (revocationMarkerPath peer.localPeer h) with
-  | some e => pure (e.typ != "system/deletion-marker")
-  | none => pure false
+  match ← revocationMarkerExistsE peer h with
+  | .ok b => pure b
+  | .error _ => pure true
 
 /-- §5.1 `is_revoked` as post-0.8.3.25 rev 3 S-7 restates it: a chain is revoked if ANY
 link carries a marker — not only the presented token and the root, which is all this
 checked until K-23 measured it red. A link that does not resolve is revoked (fail
 closed), and so is a cycle. Markers are the sole authority; a capability's own storage
 path is never read. Store read — the A-LEAN-2 boundary, kept OUT of the pure core.
+`.error` = a marker read failed (-K: `500 storage_error`, never "no marker").
 
 Termination is by FUEL, not `partial`: `collectChain` admits at most 65 links (depth
 0‥64), so 64 + 1 steps reach any root it accepts, and running out reads as revoked. -/
-def isRevoked (peer : Peer) (env : Envelope) (cap : Entity) : IO Bool := do
+def isRevokedE (peer : Peer) (env : Envelope) (cap : Entity) : IO (Except String Bool) := do
   go (64 + 1) cap []
 where
-  go : Nat → Entity → List ByteArray → IO Bool
-  | 0, _, _ => pure true
+  go : Nat → Entity → List ByteArray → IO (Except String Bool)
+  | 0, _, _ => pure (.ok true)
   | fuel + 1, current, visited => do
-    if visited.any (baEq · current.hash) then return true            -- cycle
+    if visited.any (baEq · current.hash) then return .ok true        -- cycle
     -- Revision 12 S-7: markers are the ONLY revocation authority. Every link is read (no
     -- ancestor short-circuit, no cache); S-9's key-revocation term is withdrawn.
-    if ← revocationMarkerExists peer current.hash then return true
+    match ← revocationMarkerExistsE peer current.hash with
+    | .error c => return .error c
+    | .ok true => return .ok true
+    | .ok false => pure ()
     match bytesField current "parent" with
-    | none => pure false                                             -- root reached
+    | none => pure (.ok false)                                       -- root reached
     | some ph => match ← resolveHash peer env ph with
-                 | none => pure true                                 -- unresolvable link
+                 | none => pure (.ok true)                           -- unresolvable link
                  | some parent => go fuel parent (current.hash :: visited)
+
+/-- `isRevokedE`, a failed marker read fail-closed (revoked). -/
+def isRevoked (peer : Peer) (env : Envelope) (cap : Entity) : IO Bool := do
+  match ← isRevokedE peer env cap with
+  | .ok b => pure b
+  | .error _ => pure true
+
+-- ── -K DRAFT 2: the issuance record (§5.1, §5.5 root trust; post-0.8.3.33) ──────────────
+
+/-- K3's record path: `/{local}/system/capability/issued/{hex(h)}`, `h` the root's content
+hash. The bound entity IS the token, so the record is one path in the tree. -/
+def issuanceRecordPath (localPeer : String) (h : ByteArray) : String :=
+  "/" ++ localPeer ++ "/system/capability/issued/" ++ hex h
+
+/-- K3 (post-0.8.3.33 -K DRAFT 2 §5.1): *"Every root whose granter is the local peer … and
+which the peer would honor if presented to it, is recorded by binding
+`system/capability/issued/{hex(h)}` to its content hash `h`. The operation that signs the root
+writes the record BEFORE the root leaves the peer. If the write fails, the operation fails
+(`500 storage_error`, `507 storage_full`) and delivers nothing."* The ONE writer of a record by
+a peer operation; every K3 site calls it and returns its refusal unchanged. A peer-level write
+(like `keep`'s store at a pointer, §6.8), not a write under the minting handler's own grant:
+the record is the act of signing, not something a handler does on a caller's behalf. -/
+def recordIssuance (peer : Peer) (token : Entity) : IO (Except Outcome Unit) := do
+  match ← EntityCore.Store.tryBind peer.store (issuanceRecordPath peer.localPeer token.hash) token with
+  | .ok () => pure (.ok ())
+  | .error "storage_full" =>
+    pure (.error (err 507 "storage_full" (some "the issuance record could not be written: nothing was minted")))
+  | .error c =>
+    pure (.error (err 500 c (some "the issuance record could not be written: nothing was minted")))
+
+/-- `recordIssuance` where no request is being answered (bootstrap, §6.9a's L0 write-set): a
+failed write fails the act itself. -/
+def recordIssuanceOrThrow (peer : Peer) (token : Entity) : IO Unit := do
+  match ← recordIssuance peer token with
+  | .ok () => pure ()
+  | .error _ => throw (IO.userError "storage_error: issuance record write failed at bootstrap")
+
+/-- K2's `holds_issuance_record(h)`: the record path is bound and its content hash is `h`.
+`.error` = the read failed — `500 storage_error`, never "no record". -/
+def holdsIssuanceRecord (peer : Peer) (h : ByteArray) : IO (Except String Bool) := do
+  match ← EntityCore.Store.tryHashAt peer.store (issuanceRecordPath peer.localPeer h) with
+  | .error c => pure (.error c)
+  | .ok (some bound) => pure (.ok (baEq bound h))
+  | .ok none => pure (.ok false)
+
+/-- The record sweep (§5.1, SHOULD): drop each record whose root's `expires_at + S` has passed
+(`S` = `Capability.SKEW_S_MS`, this peer's declared skew — at that point the record decides
+nothing, since the root is EXPIRED at every `F ≥ end + S`). A root with no `expires_at` keeps its
+record. A record whose entity cannot be read is KEPT: a failed read never drops one. Dropping
+only narrows (an absent record refuses), so it raises no discard record `R`. -/
+def sweepIssuanceRecords (peer : Peer) (now : UInt64) : IO Nat := do
+  let pfx := "/" ++ peer.localPeer ++ "/system/capability/issued/"
+  let mut dropped := 0
+  for (path, _) in (← EntityCore.Store.treeSnapshot peer.store) do
+    if path.startsWith pfx then
+      match ← EntityCore.Store.tryGetAt peer.store path with
+      | .ok (some tok) =>
+        match uintField tok "expires_at" with
+        | some x =>
+          if decide (x.toNat + EntityCore.Capability.SKEW_S_MS ≤ now.toNat) then
+            if let .ok _ ← EntityCore.Store.tryUnbindReport peer.store path then dropped := dropped + 1
+        | none => pure ()
+      | _ => pure ()
+  pure dropped
 
 /-- The request-free view: DURABLE state only (the store), no `included`. What a reader of
 stored authority resolves through (S-10: "decided against durable state, not the request's
@@ -815,6 +909,12 @@ pinned order holds: chain, scope and expiry (403), then revocation of every link
 (403) — an out-of-scope capability answers `capability_denied` whatever else is wrong. -/
 inductive ReqVerdict | allow | authnFail | authzDeny | chainTooDeep | unresolvableGrantee
   | expired | notYetValid | revoked
+  /-- -K DRAFT 2: a record or marker read failed at root trust — `500 storage_error`. -/
+  | storageError
+  /-- -K DRAFT 2 K2/K4: the root has NO issuance record and a link carries a held marker —
+  `403 capability_revoked`, answered AT the chain step (§6.5's list, where the record check
+  sits), not deferred past scope as an ordinary revocation is. -/
+  | revokedUnrecorded
   deriving BEq
 
 /-- §5.2 step 2, author authentication (signature over the exec) — the 401 class.
@@ -855,6 +955,41 @@ def wellFormedHash (h : ByteArray) : Bool :=
   | some (0, n) => h.size == n + 32 && !h.data.all (· == 0)
   | _ => false
 
+/-- -K DRAFT 2 K2, §5.5 *Root trust* (post-0.8.3.33), for a chain checked against THIS peer —
+`verify_capability_chain`'s root-check branch, after the granter test:
+
+```
+    if not holds_issuance_record(root.content_hash, ctx):
+        if is_revoked(capability, ctx): return AUTHZ_DENY(capability_revoked)
+        return DENY
+```
+
+`none` = root trust does not refuse here (the granter test failed — the walk denies that, as
+before — or the record is held). With the granter test passed and NO record: `revoked` when ANY
+link of the chain carries a held marker (THE MARKER PIN, DRAFT 2's delta: *"A root with a marker
+answers `capability_revoked` whether or not its record is held"*), else `authzDeny`
+(`403 capability_denied`). A failed read of the record or of a marker is `storageError`
+(`500 storage_error`), never an absence. A multi-signature root's record is the local peer's
+record of having signed it (the same path, keyed by the root's hash).
+
+Only THIS site reads a record. The §1.4 PD-2 presented-authority arm
+(`targetMintedPeersRelaxation`) verifies a root the TARGET signed and cannot hold its record; a
+stored entry carrying `minted_under` (`parentValid`) reads its link, not the root's record
+(§3.2); a handler's own grant is §6.8's validation, not this walk. -/
+def rootTrustRecord (peer : Peer) (env : Envelope) (cap : Entity) (chain : List Entity) :
+    IO (Option ReqVerdict) := do
+  let some root := chain.getLast? | return none
+  let auth ← rootAuthorityOf peer env root
+  if !EntityCore.Capability.rootAuthorityOk auth then return none
+  match ← holdsIssuanceRecord peer root.hash with
+  | .error _ => pure (some .storageError)
+  | .ok true => pure none
+  | .ok false =>
+    match ← isRevokedE peer env cap with
+    | .error _ => pure (some .storageError)
+    | .ok true => pure (some .revokedUnrecorded)   -- THE MARKER PIN
+    | .ok false => pure (some .authzDeny)
+
 /-- The resolve layer: envelope → ResolvedChain → pure `Capability.classifyChain`,
 plus §5.2 author authn (crypto, shell) + revocation (store, shell).
 
@@ -890,6 +1025,9 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
             -- `minted_under` marks a grant minted at a caller's request (the handler's own
             -- dispatch authority, grantee = this peer); it is never a bearer credential.
             if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
+            -- -K K2 (root trust, §5.5): the issuance record, in the root-check branch AFTER the
+            -- granter test (`rootTrustRecord`).
+            if let some v ← rootTrustRecord peer env cap chain then return v
             match ← chainOutcomeOf peer env chain with
             | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
             | .deny => pure .authzDeny
@@ -900,8 +1038,10 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
               if !granteeOk then pure .authzDeny
               else if o == .expired then pure .expired
               else if o == .notYetValid then pure .notYetValid
-              else if ← isRevoked peer env cap then pure .revoked
-              else pure .allow
+              else match ← isRevokedE peer env cap with
+                | .error _ => pure .storageError
+                | .ok true => pure .revoked
+                | .ok false => pure .allow
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -1174,7 +1314,15 @@ policy entry, minted with that entry's lifetime — one function for `authentica
 `renew`, so the two cannot drift. -/
 def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome := do
   let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer remotePeerId
+  -- §5.1's record sweep (SHOULD) rides the handshake: each authenticate/renew may add a record,
+  -- so this is where expired ones are dropped.
+  let _ ← sweepIssuanceRecords peer (← EntityCore.Net.nowMs ())
   let (token, sgn) ← handshakeMint peer remotePeer.hash grants ttl entryExp
+  -- -K K3 (§4.2): *"The token it mints, at `authenticate` or `renew`, is recorded before the
+  -- response is sent."* A failed record write fails the mint: `500 storage_error` / `507`, no
+  -- token delivered. This peer reuses no token (`handshakeMintAt` mints fresh every time), so
+  -- §4.2's reuse clause — *"its issuance record is held"* — has no road here.
+  if let .error refusal ← recordIssuance peer token then return refusal
   let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
   pure (ok grantResult [ (token.hash, token),
                          (peer.identity.identityHash, peer.identity.peerEntity),
@@ -1260,6 +1408,9 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
   -- §4.6 step 3 — identity binding, derived and compared in the one form.
   if !EntityCore.Identity.bindsPeerId claimedPeer publicKey then return err 401 "identity_mismatch"
   let out ← currentGrant peer identity claimedPeer
+  -- -K K3: a mint whose record could not be written delivered nothing, and the session is
+  -- NOT established on it.
+  if out.status != 200 then return out
   conn.remotePeer.set (some identity)
   conn.remotePeerId.set (some claimedPeer)
   conn.remoteGrant.set grantE
@@ -1534,11 +1685,23 @@ but not the node above them, which is the ordinary shape of a narrowed grant. -/
 def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome := do
   let snap ← EntityCore.Store.treeSnapshot peer.store
   let entries0 := treeListing snap path
-  -- filter deletion-marker-bound leaves (CORE-TREE-DELETE-1)
-  let entries1 ← entries0.filterM (fun (_, hash, hasChildren) => do
+  -- filter deletion-marker-bound leaves (CORE-TREE-DELETE-1). -K §11.1 (§3.3's `500` row,
+  -- *"never a listing missing what the store could not read"*): the snapshot is ONE atomic read
+  -- of an in-memory map (`Store.treeSnapshot`) and cannot fail partway in production; each
+  -- entry's own read goes through the fault seam (`Store.tryEntryAt`), and a failure there
+  -- answers the WHOLE listing `500 storage_error` — never a shorter `200`.
+  let dir := if path.endsWith "/" then path else path ++ "/"
+  let mut entries1 : List (String × Option ByteArray × Bool) := []
+  for ent in entries0 do
+    let (seg, hash, hasChildren) := ent
     match hash with
-    | some h => if !hasChildren && (← isDeletionMarker peer h) then pure false else pure true
-    | none => pure true)
+    | some h =>
+      match ← EntityCore.Store.tryEntryAt peer.store (dir ++ seg) h with
+      | .error c => return err 500 c (some (dir ++ seg))
+      | .ok e =>
+        let marker := match e with | some x => x.typ == "system/deletion-marker" | none => false
+        if !(!hasChildren && marker) then entries1 := entries1 ++ [ent]
+    | none => entries1 := entries1 ++ [ent]
   let entries ← entries1.filterM (fun (seg, _, _) => entryVisible peer ctx path seg)
   let entryMap := entries.map (fun (seg, hash, hasChildren) =>
     (Value.text seg,
@@ -1683,12 +1846,14 @@ def treeGet (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       if !(← callerPathAllowed peer ctx "get" path) then
         pure (err 403 "capability_denied" (some path))
       else
-      match ← EntityCore.Store.getAt peer.store path with
-      | some e =>
+      -- §3.3's `500` row (-K K8): a failed read is `storage_error`, never `404`.
+      match ← EntityCore.Store.tryGetAt peer.store path with
+      | .error c => pure (err 500 c (some path))
+      | .ok (some e) =>
         let mode := (entityField ctx.exec "params").bind (fun p => textField p "mode")
         if mode == some "hash" then pure (ok (make "system/hash" (.bytes e.hash)))
         else pure (ok e)
-      | none => pure (err 404 "not_found" (some path))
+      | .ok none => pure (err 404 "not_found" (some path))
   | _ => pure (err 400 "ambiguous_resource" (some "tree: more than one effective target"))
 
 -- (post-0.8.3.30 C DRAFT 2, §2 item 3, 2026-10-25) `bindCarriedSignatures` is DELETED:
@@ -1697,6 +1862,17 @@ def treeGet (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
 -- exception — a caller with a fresh key per signature made that storage unbounded. A
 -- `tree:put` stores the one entity it names, at the one path it names, and nothing from
 -- `included`.
+
+/-- -K K7 (§6.10, §3.3's `207` row): the write COMMITTED and a registered Phase 1 consumer
+halted after it — `207`, naming the consumers that halted. §3.3 points to SYSTEM-COMPOSITION
+§2.7A for the `system/tree/partial-result` envelope, which is not vendored with the core
+snapshot; this peer's render is `{halted: [names], hash?}` (the bound hash on a write; absent on
+a removal) — logged as an ambiguity (A-LEAN-K-3). -/
+def partialResult (bound : Option ByteArray) (halted : List String) : Outcome :=
+  { status := 207, included := [],
+    result := make "system/tree/partial-result" (.map
+      ([(.text "halted", .array (halted.map (.text ·)))]
+       ++ (match bound with | some h => [(.text "hash", .bytes h)] | none => []))) }
 
 /-- `put` (§6.3). The same ladder as `treeGet`, with the two empties COLLAPSED rather
 than split: EXTENSION-TREE §2.2a (v4.11) declares `put` resource-REQUIRED, so §3.3's
@@ -1737,7 +1913,10 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
         | some raw => (admitPut raw).map some
       if let .error refusal := admitted then return refusal
       let write : Option Entity := match admitted with | .ok w => w | .error _ => none
-      let current ← EntityCore.Store.hashAt peer.store path
+      -- -K K8 / §3.3's `500` row: a failed read is `storage_error`, never an absence.
+      let current ← match ← EntityCore.Store.tryHashAt peer.store path with
+        | .ok c => pure c
+        | .error c => return err 500 c (some path)
       let zero33 := ByteArray.mk (List.replicate 33 (0 : UInt8)).toArray
       let casOk := match expected with
         | none => true
@@ -1752,11 +1931,14 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
            -- A-K41-1). `Store.unbind` emits the tree `deleted` event.
            -- BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing entity" —
            -- every removal refused.
+           -- -K K8: a FAILED unbind is `500 storage_error` (the binding stays), never `404`;
+           -- K7: a Phase 1 consumer that halts after the commit is `207`, the removal done.
            | none =>
              if current.isNone then pure (err 404 "not_found" (some path))
-             else do
-               EntityCore.Store.unbind peer.store path
-               pure (ok (make "system/tree/put-result" (.map [(.text "removed", .bool true)])))
+             else match ← EntityCore.Store.tryUnbindReport peer.store path with
+               | .error c => pure (err 500 c (some path))
+               | .ok [] => pure (ok (make "system/tree/put-result" (.map [(.text "removed", .bool true)])))
+               | .ok halted => pure (partialResult none halted)
            -- post-0.8.3.30 C DRAFT 2 (§2 items 1, 3, 6): a write under `system/signature/`
            -- is an ordinary write, governed by the caller's capability (checked above,
            -- `callerPathAllowed`) like any other path — no signature-slot predicate, no
@@ -1764,9 +1946,14 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
            -- The write is never relocated, and NOTHING carried in `included` is stored.
            -- (Revision 12: S-9 withdrawn — a `system/peer/…` entity bound here is an
            -- ordinary authorized write with no type-specific meaning.)
+           -- (-K item 4: a put at `system/capability/issued/{hex(h)}` is this ordinary write —
+           -- the off-protocol road's record, under whatever authority covers the path.)
            | some e => do
-             EntityCore.Store.bind peer.store path e
-             pure (ok (make "system/hash" (.bytes e.hash)))
+             match ← EntityCore.Store.tryBindReport peer.store path e with
+             | .error "storage_full" => pure (err 507 "storage_full" (some path))
+             | .error c => pure (err 500 c (some path))
+             | .ok [] => pure (ok (make "system/hash" (.bytes e.hash)))
+             | .ok halted => pure (partialResult (some e.hash) halted)
   | _ => pure (err 400 "ambiguous_resource" (some "tree: more than one effective target"))
 
 /-- RESOLVE THE OPERATION FIRST; only then run the §3.3 ladder. A peer that validates
@@ -1960,6 +2147,11 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     let entryEnd := policy.bind (fun e => uintField e "expires_at")
     let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry, entryExpiry, entryEnd]
     let (token, sgn) := mintTokenAt peer createdAt granteeHash parent expiresAt reqGrants
+    -- -K K3 (§6.2 `request` step 4): a ROOT (`parent` none — `request`) is recorded before it
+    -- is returned; a failed write is `500`/`507` and no token. A CHILD (`delegate`, `parent`
+    -- set) is not recorded: its chain's root carries the record.
+    if parent.isNone then
+      if let .error refusal ← recordIssuance peer token then return refusal
     pure (ok (make "system/capability/grant" (.map [(.text "token", .bytes token.hash)]))
              [(token.hash, token), (peer.identity.identityHash, peer.identity.peerEntity), (sgn.hash, sgn)])
 
@@ -2247,8 +2439,11 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
         -- is the presented capability's (none if that has none) and its `minted_under` the
         -- capability's content hash, both set by the peer; it carries no `parent` (§5.5's
         -- chain link only). The peer's own registration carries neither.
-        let (token, sgn) := mintTokenAt peer now peer.identity.identityHash
-          none (callerCap.bind (fun c => uintField c "expires_at")) grantScope
+        -- -K §3.2 (*"A peer that means two grants to end separately mints them distinct"*):
+        -- two handler grants of one scope minted in one millisecond would be ONE token with
+        -- one record, so a grant already recorded steps `created_at` (`mintDistinctRootAt`).
+        let (token, sgn) ← mintDistinctRootAt peer now peer.identity.identityHash
+          (callerCap.bind (fun c => uintField c "expires_at")) grantScope
           (callerCap.map (·.hash))
         let typeRels : List String := match field req "types" with
           | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text tn => some ("system/type/" ++ tn) | _ => none)
@@ -2258,6 +2453,16 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
         -- the grant is bound (C DRAFT 7 item 3c — the peer's own handlers keep through keep).
         for rel in [pattern, interfaceRel, "system/capability/grants/" ++ pattern] ++ typeRels do
           if !(← ownWriteOk peer "system/handler" (abs rel)) then return ownWriteRefusal (abs rel)
+        -- -K K3 (§6.8, DRAFT 2 §11 R1): the handler grant the peer mints for itself is a root
+        -- the local key signs, so it is recorded — FIRST of this operation's writes, so a
+        -- failed record write is `500`/`507` with nothing bound. BY SUBJECT (*"that the peer
+        -- would honor if presented to it"*): a grant minted at a CALLER's request carries
+        -- `minted_under`, and a presented chain carrying `minted_under` is refused 403 (B
+        -- C-10, `verifyRequest`), so it is never a presentable root and is NOT recorded —
+        -- recording it would also keep its owner bound after `unregister`, and with it the
+        -- retention of the caller's chain (C DRAFT 10 item 3c). Logged: A-LEAN-K-2.
+        if token |> (bytesField · "minted_under") |>.isNone then
+          if let .error refusal ← recordIssuance peer token then return refusal
         -- B5: `parent` must resolve when dispatch reads the grant (S-7: unresolvable = revoked).
         -- C DRAFT 10 item 3c: the chain is retained against the handler GRANT (`token`), the
         -- authority it serves; its signatures are kept only once the grant is bound, below.
@@ -2491,15 +2696,28 @@ def echoHandler (_peer : Peer) (exec : Entity) : IO Outcome := do
   | some p => pure (ok p)
   | none => pure (err 400 "invalid_params" (some "echo requires a params entity"))
 
-/-- §1.4's PD-2 presented-authority arm: verify the reentry credential the caller
-nested in params and answer the `peers` scope Dimension 4 relaxes to.
+/-- §1.4's PD-2 presented-authority arm, as post-0.8.3.33 -I DRAFT 1 (amended 11-17) narrows it:
+the sender checks that the TARGET MINTED the credential FOR THIS PEER, and nothing else, and
+answers the `peers` scope Dimension 4 relaxes to — the TARGET (I1: *"relaxes Dimension 4 — and
+only Dimension 4 — to the target. What the credential covers is the target's to decide, on
+arrival."*).
 
-Every clause is required and failing any relaxes NOTHING:
-* the chain ROOT `granter` resolves to the TARGET peer, and is NOT a multi-signature
-  root — a K-of-N root is a GROUP's authority and never relaxes Dimension 4
-  (`verifyChainRootedAt` refuses the quorum arm in a foreign frame);
-* the LEAF `grantee` is the local peer;
-* valid (per-link signatures, temporal, attenuation, caveats) and not revoked. -/
+Every clause is required and failing any relaxes NOTHING (*"not presented authority"*, the
+handler's grant decides unrelaxed):
+* the CHAIN VERIFIES (§5.5's signature and attenuation walk, `Capability.provenanceVerdict`):
+  every link's signature, linkage, `grant_subset` attenuation — so an UNREADABLE grant on a
+  delegated CHILD link still fails (§3.6 rule 2 in `grant_subset`; -I §6's last row) — and
+  §5.7's caveats;
+* the ROOT is a single-signature root whose `granter` resolves to the TARGET peer (a K-of-N
+  root is a GROUP's authority and never relaxes Dimension 4 — the 0.8.2.19 rule, unchanged);
+* the LEAF `grantee` is the local peer.
+
+DELETED by -I (2026-11-19), each now SENT and the target's to judge (-I §6): the credential's
+own `handlers`/`operations`/`peers`/`resources` (the relaxation used to be the credential's
+`peers` scope, absent → the target); its EXPIRY (the walk was `verifyChainRootedAt`, which
+runs the temporal range test); its REVOCATION (`isRevoked` at the sender); and the READABILITY
+of a target-minted single grant (`g.wellTyped`: an unreadable `peers` value or `constraints: 7`
+relaxed nothing). No issuance record is read here: the root is the target's (-K §3.2). -/
 def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : String)
     (cred : Entity) : IO (Option EntityCore.Capability.Scope) := do
   -- Nothing to relax — the default already covers this peer. Treating a
@@ -2513,29 +2731,16 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
       let auth ← match chain.getLast? with
         | some root => rootAuthorityOf peer env root targetPeer
         | none => pure (.single false)
-      let now ← EntityCore.Net.nowMs ()
-      match EntityCore.Capability.verifyChainRootedAt { links, rootAuthority := auth }
-              peer.localPeer now (frameIsLocal := false) with
+      match EntityCore.Capability.provenanceVerdict { links, rootAuthority := auth }
+              peer.localPeer (frameIsLocal := false) with
       | .allow =>
-          if ← isRevoked peer env cred then pure none
-          else
-            -- The LEAF grantee must be this peer.
-            let granteeLocal ← match bytesField cred "grantee" with
-              | some gh => match ← resolveHash peer env gh with
-                           | some ge => pure (EntityCore.Identity.peerIdOf ge == some peer.localPeer)   -- §7.4
-                           | none => pure false
-              | none => pure false
-            if !granteeLocal then pure none
-            else
-              -- The credential's own `peers` scope is what Dimension 4 relaxes TO.
-              -- Absent means the granter -- the target peer -- which is the ordinary
-              -- reentry shape: "you may dispatch back to me".
-              -- An UNREADABLE credential grant (§5.2 `grant_readable`, 0.8.3.24: any
-              -- dimension, a `peers` value, `constraints`/`allowances`) relaxes nothing.
-              match EntityCore.Capability.grantsOfToken cred with
-              | g :: _ => pure (if g.wellTyped then some (g.peers.getD { incl := [targetPeer], excl := [] })
-                                else none)
-              | []     => pure none
+          -- The LEAF grantee must be this peer.
+          let granteeLocal ← match bytesField cred "grantee" with
+            | some gh => match ← resolveHash peer env gh with
+                         | some ge => pure (EntityCore.Identity.peerIdOf ge == some peer.localPeer)   -- §7.4
+                         | none => pure false
+            | none => pure false
+          pure (if granteeLocal then some { incl := [targetPeer], excl := [] } else none)
       | _ => pure none
 
 /-- The largest `deadline_ms` this peer honours: 10 minutes. Above it the invocation
@@ -2952,6 +3157,8 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         | .unresolvableGrantee => pure (err 401 "unresolvable_grantee")
         | .authnFail => pure (err 401 "authentication_failed")
         | .authzDeny => pure (err 403 "capability_denied")
+        | .revokedUnrecorded => pure (err 403 "capability_revoked")
+        | .storageError => pure (err 500 "storage_error")
         | .chainTooDeep => pure (err 400 "chain_depth_exceeded")
         | .allow | .expired | .notYetValid | .revoked => do
           -- (The §1.4 address gate that used to sit here has moved ABOVE the verdict —
@@ -3073,7 +3280,11 @@ def bootstrapHandler (peer : Peer)
   -- B-2: a built-in that declares no scope receives NO grant — nothing minted, nothing written.
   -- (The store is in-memory, so no pre-B-2 empty grant from an earlier run can be at boot.)
   if ownDeclaresNoScope pattern then return
-  let (token, sgn) ← mintToken peer peer.identity.identityHash none (ownGrantsFor pattern)
+  -- -K K3: the handler grant is a root the local key signs — recorded (distinct per pattern),
+  -- before it is bound. K5: re-issued by this act on every start, under a new record.
+  let (token, sgn) ← mintDistinctRootAt peer (← EntityCore.Net.nowMs ()) peer.identity.identityHash
+    none (ownGrantsFor pattern)
+  recordIssuanceOrThrow peer token
   EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/capability/grants/" ++ pattern) token
   EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/signature/" ++ hex token.hash) sgn
 
@@ -3097,6 +3308,9 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
   -- §6.9a Peer Authority Bootstrap (L0): self-owner cap (detached-sig shape) + default policy
   let policyBase := "/" ++ peer.localPeer ++ "/system/capability/policy/"
   let (ownerToken, ownerSig) ← mintToken peer identity.identityHash none (ownerGrants peer)
+  -- -K K3, §6.9a's L0 write-set item 4: the seed capability entity, *"each with its issuance
+  -- record"*.
+  recordIssuanceOrThrow peer ownerToken
   EntityCore.Store.bind store (policyBase ++ hex identity.identityHash) ownerToken
   EntityCore.Store.bind store ("/" ++ peer.localPeer ++ "/system/signature/" ++ hex ownerToken.hash) ownerSig
   let defaultGrants := if openGrants then openGrantsScope else discoveryFloor

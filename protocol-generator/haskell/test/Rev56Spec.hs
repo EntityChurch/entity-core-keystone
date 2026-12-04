@@ -44,7 +44,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, newConn)
+import EntityCore.Peer (Conn (..), Peer (..), createPeer, newConn)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
@@ -123,7 +123,7 @@ callOn h conn by cap extra rel op params resource = do
         ]
           ++ [(entHash e, e) | e <- extra]
   conn' <- onSessionOf h conn by
-  menv <- dispatch (hPeer h) conn' (Envelope exec included)
+  menv <- dispatchRecorded (hPeer h) conn' (Envelope exec included)
   pure $ case menv of
     Nothing -> Reply (-1) Nothing Nothing
     Just env ->

@@ -89,12 +89,15 @@ final class AddressFloorTests: XCTestCase {
 
     // MARK: fixtures — a real Server and a handshaken PeerClient as `x`
 
+    let signer = PeerBox()
+
     func withClient(_ body: (PeerClient) async throws -> Void) async throws {
         let responder = try await Peer(seed: seed, seedPolicy: policy, conformanceHandlers: true)
         let server = try Server(peer: responder, port: 0)
         await server.start()
         let port = await server.port
         let me = x
+        signer.peer = responder   // -K §3.2: this test's signing act records what it signs
         let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(client)
         await client.close()
@@ -128,6 +131,7 @@ final class AddressFloorTests: XCTestCase {
         let inc: [BuiltEntity] = [sig, x.peerEntity, c, local.peerEntity, try local.signatureEntity(target: c.hash)]
         let env = try Wire.encodeEnvelope(root: exec, included: inc)
         let conn = client.connection
+        await signer.record(envelope: env)
         let r = try await bounded(10, rid) { try await conn.execute(env, requestID: rid) }
         return answer(r)
     }
@@ -156,7 +160,7 @@ final class AddressFloorTests: XCTestCase {
     func connect(_ c: Conn, _ op: String, _ params: BuiltEntity, included: [BuiltEntity] = []) async throws -> (UInt64, String) {
         let exec = try Wire.buildExecute(requestID: "x-\(op)", uri: "system/protocol/connect", operation: op, params: params)
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))
-        let res = await c.peer.dispatch(env, connID: c.connID, outbound: nil)
+        let res = await c.peer.dispatchRecorded(env, connID: c.connID, outbound: nil)
         if res.endSession { return (0, "session ended, no frame") }
         let r = res.response
         let st = r.entity.data.uintAt("status") ?? 0
@@ -170,7 +174,7 @@ final class AddressFloorTests: XCTestCase {
         let env = try Wire.decodeEnvelope(try authenticateEnvelope(x, binding: c.binding, requestID: "x-authenticate",
                                                                    params: params, proofPeerID: peerID,
                                                                    includeSignature: signed, includeProof: signed))
-        let res = await c.peer.dispatch(env, connID: c.connID, outbound: nil)
+        let res = await c.peer.dispatchRecorded(env, connID: c.connID, outbound: nil)
         let r = res.response
         let st = r.entity.data.uintAt("status") ?? 0
         return (st, st == 200 ? "" : (r.entity.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? ""))
@@ -364,7 +368,7 @@ final class AddressFloorTests: XCTestCase {
         let exec = try Wire.buildExecute(requestID: "x3a", uri: "system/tree", operation: "get",
                                          params: try Model.make(type: "system/tree/get-request", fields: []))
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec))
-        let res = await c.peer.dispatch(env, connID: c.connID, outbound: nil)
+        let res = await c.peer.dispatchRecorded(env, connID: c.connID, outbound: nil)
         check(&f, "X3a", "pre-establishment RELATIVE own-namespace EXECUTE ends the session, no frame", res.endSession, true)
         check(&f, "X10", "authenticate (antecedent)", try await authenticate(c, peerID: x.peerID), (200, ""))
         check(&f, "X10", "hello after establishment (501, step 2)", try await connect(c, "hello", try Model.emptyParams()), (501, "unsupported_operation"))

@@ -35,10 +35,13 @@ module WireHarness
   , peerOwner
   , execFrame
   , execFrameAs
+  , registerTestPeer
   ) where
 
 import Control.Concurrent (forkIO, killThread)
 import Control.Exception (bracket)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -55,6 +58,7 @@ import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session hiding (Stream (..))
 import EntityCore.Transport (acceptLoop, listenOn, socketStream)
 import EntityCore.Wire (envelopeOfFrame, frameHeader, makeConnectExecute, makeExecuteTo, parseFrameLength)
+import PeerHarness (recordSignedRoots)
 
 -- | What came back for one frame: status, code (empty on 200) and request_id — or no
 -- coded frame at all (closed, dropped or nothing within the bound).
@@ -70,6 +74,7 @@ instance Show Answer where
 withListeningPeer :: (Peer -> Int -> IO a) -> IO a
 withListeningPeer act = do
   p <- createPeer (BS.replicate 32 0xC0) SeedPolicyStandard False
+  registerTestPeer p
   bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) ->
     bracket (forkIO (acceptLoop p ls)) killThread $ \_ -> act p port
 
@@ -144,8 +149,40 @@ readFrameW us w = do
   pure (fromMaybe GotTimeout r)
 
 -- | Write raw frame-stream bytes as one atomic run of DATA messages.
+--
+-- -K K3's off-protocol road, for the wire fixtures: every root a fixture builds with
+-- a peer's own key ('execFrameAs' with 'peerOwner', 'PeerHarness.capFor', ...) is
+-- signed OUTSIDE any operation of that peer, and "is recorded by the act that signs
+-- it" (-K DRAFT 2 §3.2). The act here is the fixture, so before the bytes leave, each
+-- whole frame in them is decoded and its peer-signed roots are recorded at every
+-- 'registerTestPeer'-ed peer whose key signed them ('recordSignedRoots'). The rows
+-- that ask what happens WITHOUT a record do not go through here.
 sendFrameRaw :: WConn -> BS.ByteString -> IO Bool
-sendFrameRaw w = sendFrameBytes (wChan w)
+sendFrameRaw w bs = do
+  recordFrameRoots bs
+  sendFrameBytes (wChan w) bs
+
+-- | Peers whose fixture-signed roots 'sendFrameRaw' records (test-only registry).
+{-# NOINLINE testPeers #-}
+testPeers :: IORef [Peer]
+testPeers = unsafePerformIO (newIORef [])
+
+registerTestPeer :: Peer -> IO ()
+registerTestPeer p = atomicModifyIORef' testPeers (\ps -> (take 32 (p : ps), ()))
+
+recordFrameRoots :: BS.ByteString -> IO ()
+recordFrameRoots bs
+  | BS.length bs < 4 = pure ()
+  | otherwise = do
+      let n = parseFrameLength (BS.take 4 bs)
+          body = BS.take n (BS.drop 4 bs)
+      if n <= 0 || BS.length body < n
+        then pure ()
+        else do
+          case envelopeOfFrame body of
+            Right env -> readIORef testPeers >>= mapM_ (\p -> recordSignedRoots p (map snd (envIncluded env)))
+            Left _ -> pure ()
+          recordFrameRoots (BS.drop (4 + n) bs)
 
 -- | Write one length-prefixed payload, read one frame back (5 s bound).
 rxSend :: WConn -> BS.ByteString -> IO Answer

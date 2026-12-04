@@ -54,7 +54,7 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity, signatureAtPointer, verifySignature)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), dispatch, newConn, ownKeep, responseSignedBy)
+import EntityCore.Peer (Peer (..), newConn, ownKeep, responseSignedBy)
 import qualified EntityCore.Signature as Sig
 import qualified EntityCore.Store as Store
 import qualified EntityCore.TypeDefs as TypeDefs
@@ -142,7 +142,7 @@ authored h rid (cap, capSig) fixSig arrange = do
       exec = makeExecute rid (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just (treeGetResource ["system/type/primitive/any"] [])) (idIdentityHash cl) (Just (entHash cap))
       execSig = fixSig (signEntity cl exec)
       included = [inc (idPeerEntity cl), inc execSig, inc cap, inc capSig, inc (idPeerEntity (hOwner h))]
-  reply <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec (arrange included))
+  reply <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec (arrange included))
 
 putVia :: H -> [Value] -> [Entity] -> Text -> Entity -> IO (Int, Maybe Text)
 putVia h grants extra path e = do
@@ -441,7 +441,7 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
                 exec = makeExecute "hp1" (relPath h "system/handler") "register" req (Just (treeGetResource ["system/handler/app/hp1"] [])) (idIdentityHash cl) (Just (entHash cap))
                 honest = [inc (idPeerEntity cl), inc (signEntity cl exec), inc cap, inc capSig, inc (idPeerEntity (hOwner h))]
                 included = if first then map inc decoys ++ honest else honest ++ map inc decoys
-            r <- reply <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
+            r <- reply <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec included)
             b <- boundAt h (ptrOf (hOwner h) cap)
             pure (r, b == Just (entHash capSig))
       rs <- mapM run [True, False]

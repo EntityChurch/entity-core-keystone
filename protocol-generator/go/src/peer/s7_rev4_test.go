@@ -94,7 +94,7 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 	// Revision 12: the count is the constituent signatures that verify (§5.5 M4); the
 	// rev-11 "by an unrevoked key" term went with S-9 (TestRev12MultiGranterCount…).
 	verdict := func(root Entity, inc Included) Verdict {
-		v := verifyCapabilityChain(gr.p.localPeer, gr.p.store, root, inc)
+		v := fixtureVerifyChain(gr.p.localPeer, gr.p.store, root, inc)
 		if v == VerdictAllow && isRevoked(gr.p.localPeer, gr.p.store, root, inc) {
 			return VerdictRevoked
 		}

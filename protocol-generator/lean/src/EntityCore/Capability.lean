@@ -718,7 +718,10 @@ theorem skew_within_max : SKEW_S_MS ≤ SKEW_S_MAX_MS := by decide
 /-- `R`, the discard record (S-5 rev 5): durable, never decreasing, the highest `end +
 S_MAX` of every record the peer has discarded. **R rises only when state is discarded;
 this peer discards nothing** (it removes no marker, peer revocation or request record on
-its own decision; a holder whose token covers the path may, and that is not a discard), so `R` never rises, and its constant initial value is a build-time
+its own decision; a holder whose token covers the path may, and that is not a discard. The -K
+issuance-record sweep, `Peer.sweepIssuanceRecords`, drops a record only past its root's
+`expires_at + S`, and dropping a record only NARROWS — an absent record refuses — so it is not
+a discard that could re-admit anything, and it does not raise `R`), so `R` never rises, and its constant initial value is a build-time
 timestamp (2026-10-08T00:00:00Z). `D`, the discard guard, is not built: nothing reads it. -/
 def DISCARD_RECORD_R_MS : Nat := 1791417600000
 
@@ -884,6 +887,20 @@ def verifyChainRootedAt (rc : ResolvedChain) (localPeer : String) (now : UInt64)
     (frameIsLocal : Bool) : ChainVerdict :=
   if !frameIsLocal && rootIsMultiSig rc.rootAuthority then .deny
   else verifyChain rc localPeer now
+
+/-- Post-0.8.3.33 -I DRAFT 1 (§1.4 PD-2, *"The presented credential MUST be verified"*): the
+sender's PROVENANCE check on a credential the target minted — *"the capability chain verifies
+(§5.5); its ROOT is a single-signature root whose granter resolves to the target peer"* — and
+NOTHING the target alone can judge: no `now` parameter, because the credential's expiry is the
+target's (-I §6: an expired credential the target minted is SENT). `walkUntimed` keeps every
+structural test of the walk: per-link signature, linkage, `grant_subset` attenuation (an
+unreadable grant on a delegated link fails it), §5.7 caveats, CAP-6a representability (a
+malformed temporal field is a malformed chain, not an expiry). A WRAPPER for the reason
+`verifyChainRootedAt` is one: `verifyChain` and `walk` are T4/T5a proof surfaces. -/
+def provenanceVerdict (rc : ResolvedChain) (localPeer : String) (frameIsLocal : Bool) : ChainVerdict :=
+  if !frameIsLocal && rootIsMultiSig rc.rootAuthority then .deny
+  else if !rootAuthorityOk rc.rootAuthority then .deny
+  else walkUntimed localPeer 0 rc.links
 
 /-- §4.10(b) structural pre-check: does the chain exceed the max depth (64)?
 Purely structural (counts links), gated BEFORE the authz walk so an over-deep
@@ -1217,9 +1234,10 @@ ONE GATE AND ONE EXEMPTION, in §1.4's own words:
 
 * the EXECUTING HANDLER'S GRANT decides all four dimensions (§6.8), evaluated in
   the LOCAL frame, with Dimension 1's pattern the target uri's PEER-RELATIVE path;
-* a valid capability MINTED BY THE TARGET PEER naming this peer as `grantee`
-  relaxes Dimension 4 (`peers`) AND ONLY DIMENSION 4, to the peers that capability
-  covers, evaluated in the TARGET's frame.
+* a capability MINTED BY THE TARGET PEER naming this peer as `grantee` (its chain
+  verifying) relaxes Dimension 4 (`peers`) AND ONLY DIMENSION 4, to the TARGET
+  (post-0.8.3.33 -I I1; until 2026-11-19: to the peers that capability covers). What the
+  credential covers, its expiry and its revocation are the target's to decide on arrival.
 
 *"The target answers WHERE; the handler's grant answers WHAT."* A credential is NOT
 a grant: with no handler grant there is nothing to supply Dimensions 1-3, so the

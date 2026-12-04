@@ -112,9 +112,19 @@ final class ReentryFixture: @unchecked Sendable {
     let peer: Peer
     let conn: Connection
     let remote: SessionChannel
+    /// The client's capability for `dispatch`, a root signed with the peer's key by this
+    /// fixture — so the fixture records it (-K §3.2, `recordOffProtocolRoots`).
+    let cap: BuiltEntity
 
     init() async throws {
         peer = try await Peer(seed: Array(repeating: 0xC1, count: 32), conformanceHandlers: true)
+        cap = try Model.make(type: "system/capability/token", data: .textMap([
+            ("grants", .array([SeedGrant(handlers: ["system/validate/dispatch-outbound"], resources: [],
+                                         operations: ["dispatch"]).toValue()])),
+            ("granter", .bytes(local.identityHash)), ("grantee", .bytes(client.identityHash)),
+            ("created_at", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
+        ]))
+        await peer.recordOffProtocolRoots([cap])
         let (c, r) = try await responderSession(peer: peer, connID: 900)
         conn = c
         remote = r
@@ -125,12 +135,6 @@ final class ReentryFixture: @unchecked Sendable {
     func close() async { await conn.abort(); remote.close() }
 
     func requestDispatchOutbound(_ id: String, deadlineMs: CBORValue? = nil) throws -> [UInt8] {
-        let cap = try Model.make(type: "system/capability/token", data: .textMap([
-            ("grants", .array([SeedGrant(handlers: ["system/validate/dispatch-outbound"], resources: [],
-                                         operations: ["dispatch"]).toValue()])),
-            ("granter", .bytes(local.identityHash)), ("grantee", .bytes(client.identityHash)),
-            ("created_at", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
-        ]))
         let reentryCap = try Model.make(type: "system/capability/token", data: .textMap([
             ("grants", .array([.textMap([
                 ("handlers", .textMap([("include", .array([.text("system/validate/echo")]))])),
@@ -283,7 +287,62 @@ func dialSession(port: UInt16, as id: Identity, expecting peerID: String) async 
     return ch
 }
 
+/// The peer a socket fixture serves, held so a test that signs a root with that peer's key can
+/// record it before the envelope goes on the wire (`recordOffProtocolRoots(envelope:)`).
+final class PeerBox: @unchecked Sendable {
+    var peer: Peer?
+    func record(envelope bytes: [UInt8]) async { await peer?.recordOffProtocolRoots(envelope: bytes) }
+}
+
 extension Peer {
+    /// -K DRAFT 2 §3.2, *a root signed outside any operation of the peer's own*: "Such a root
+    /// is recorded by the act that signs it, through a tree write to its record path … Until
+    /// it is recorded, it is refused here." Fixtures in this suite sign capability ROOTS with
+    /// the peer's own key in-process — exactly that act — so a fixture that means its root to
+    /// be honoured records it, through here. Every root (`parent` absent) among `entities`
+    /// whose single `granter` is this peer, or whose multi-granter lists it as a signer, gets
+    /// its record bound at `system/capability/issued/{hex(h)}`. A record authorizes nothing by
+    /// itself (signature and chain are still checked), so recording a root the peer never
+    /// signed changes no verdict.
+    ///
+    /// The -K rows themselves (`KDraft2Tests`) never come through here: they write or omit the
+    /// record explicitly.
+    func recordOffProtocolRoots(_ entities: [Entity]) async {
+        let local = identity.identityHash
+        for e in entities where e.type == "system/capability/token" && e.data.mapValue("parent") == nil {
+            let mine: Bool
+            if let g = e.data.bytesAt("granter") {
+                mine = g.elementsEqual(local)
+            } else if let mg = Capability.multiGranter(of: e) {
+                mine = mg.signers.contains { $0.elementsEqual(local) }
+            } else {
+                mine = false
+            }
+            guard mine, let h = e.contentHash ?? (try? e.computeContentHash()) else { continue }
+            await store.bind(path: issuanceRecordPath(h), Entity(type: e.type, data: e.data, contentHash: h))
+        }
+    }
+
+    func recordOffProtocolRoots(_ built: [BuiltEntity]) async {
+        await recordOffProtocolRoots(built.map { Entity(type: $0.type, data: $0.data, contentHash: $0.hash) })
+    }
+
+    func recordOffProtocolRoots(_ env: Envelope) async {
+        await recordOffProtocolRoots(Array(env.included.values))
+    }
+
+    /// The same, for an envelope a test is about to put on the wire.
+    func recordOffProtocolRoots(envelope bytes: [UInt8]) async {
+        if let env = try? Wire.decodeEnvelope(bytes) { await recordOffProtocolRoots(env) }
+    }
+
+    /// `dispatch`, after the fixture's signing act has recorded the roots it signed with this
+    /// peer's key (`recordOffProtocolRoots`).
+    func dispatchRecorded(_ env: Envelope, connID: Int, outbound: OutboundDispatch?) async -> DispatchResult {
+        await recordOffProtocolRoots(env)
+        return await dispatch(env, connID: connID, outbound: outbound)
+    }
+
     /// Open session `connID` with a fresh binding (as a key exchange would) and run
     /// `authenticate` as `id` through `dispatch` (`extra` rides in its `included`).
     func authenticateSession(_ connID: Int, as id: Identity, extra: [BuiltEntity] = [],
@@ -306,7 +365,7 @@ extension Peer {
                                     connID: connID, outbound: nil)
             XCTAssertEqual(ar.response.entity.data.uintAt("status"), 200, "precondition: authenticate as \(id.peerID)")
         }
-        return await dispatch(env, connID: connID, outbound: nil)
+        return await dispatchRecorded(env, connID: connID, outbound: nil)
     }
 }
 

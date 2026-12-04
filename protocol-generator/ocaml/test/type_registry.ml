@@ -64,8 +64,14 @@ let parse_diag (path : string) : (string, string) Hashtbl.t =
    are the ORACLE'S render (validate-peer at go 8dab8b9, the `local:` hash its
    type_system_*_match WARN printed against our previous render), not a hand computation. *)
 let overrides =
-  [ ("system/protocol/execute", "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921");
-    ("system/protocol/execute/response", "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02");
+  (* EXTENSION-DURABILITY retired (2026-11-19; deprecated and archived by architecture
+     2026-11-17): execute loses `durability_request` (43e08459... -> 0168a521...) and
+     execute/response loses `durability` (10774ace... -> 5dc73695...). Computed by this
+     codec from the edited definitions, and equal to the `local:` digests the candidate
+     oracle (go 77673ac) printed in its type_system_protocol_execute{,_response}_match WARN
+     against the previous render. *)
+  [ ("system/protocol/execute", "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38");
+    ("system/protocol/execute/response", "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2");
     ("system/capability/policy-entry", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c");
     ("system/capability/token", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326");
     ("system/protocol/connect/hello", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652");

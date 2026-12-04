@@ -270,6 +270,16 @@ func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor
 	return token, sig
 }
 
+// fixtureSigningAct is a TEST-FIXTURE seam and nil in every build of the peer. The unit
+// tests sign roots with a peer's key directly — p.mintToken, or a token built by hand and
+// signed with the peer's Identity — which is an act outside any operation of the peer,
+// and -K DRAFT 2 K3 refuses such a root until "the act that signs it" records it
+// (§3.2). main_test.go's TestMain installs a hook, run as each request enters runChain,
+// that records every such root the request carries: it is that act, done by the fixture.
+// The -K tests (k_draft2_test.go) switch it off to drive the unrecorded road.
+// Production records only at the operations that sign (issuance.go).
+var fixtureSigningAct func(p *Peer, env Envelope)
+
 // ── §6.9a seed policy (authenticate-time grant derivation) ──────────────────
 
 // seedEntryGrants returns the raw grants list from a seed-policy entry, handling
@@ -665,6 +675,9 @@ func (p *Peer) dispatch(c *conn, env Envelope) (Envelope, bool) {
 
 func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome {
 	operation, _ := exec.Text("operation")
+	if fixtureSigningAct != nil {
+		fixtureSigningAct(p, env)
+	}
 
 	// The connect handler is reached pre-authentication (the handshake itself).
 	// (Revision 12 withdrew S-9: no envelope's `included` is read for a key's
@@ -802,6 +815,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(401, "unresolvable_grantee", "")
 	case VerdictAuthzDeny:
 		return errOutcome(403, "capability_denied", "")
+	case VerdictRevokedInChain:
+		// -K DRAFT 2: no issuance record, and a link carries a held marker (chain step).
+		return errOutcome(403, "capability_revoked", "")
 	case VerdictChainTooDeep:
 		return errOutcome(400, "chain_depth_exceeded", "")
 	case VerdictExpired:

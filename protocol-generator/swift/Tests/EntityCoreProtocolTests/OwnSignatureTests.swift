@@ -47,7 +47,16 @@ final class OwnSignatureTests: XCTestCase {
         XCTAssertFalse(capBound, "D8: a carried capability signature was bound in the tree")
         let capStored = await p.store.getByHash(capSig.hash)
         XCTAssertNil(capStored, "D8: a carried capability signature was put in the content store")
-        let capTokStored = await p.store.getByHash(cap.hash)
-        XCTAssertNil(capTokStored, "D8: the carried capability itself was put in the content store")
+        // -K DRAFT 2 §3.2: `cap` is a root this test signed with the PEER's key outside any of the
+        // peer's operations, so the test's signing act recorded it (`dispatchEstablished` →
+        // `recordOffProtocolRoots`) — and "a record holds its token". The token is therefore in
+        // the store through exactly ONE binding, its issuance record, which the signing act wrote
+        // before the dispatch; the dispatch itself persisted nothing carried (D8).
+        // BEFORE (0.8.3.33, no records): `XCTAssertNil(p.store.getByHash(cap.hash))`.
+        let capPaths = await p.store.allBindings()
+            .filter { (try? $0.entity.computeContentHash()) == cap.hash }.map { $0.path }
+        let recordPath = p.issuanceRecordPath(cap.hash)
+        XCTAssertEqual(capPaths, [recordPath],
+                       "D8: the carried capability is bound anywhere but its issuance record")
     }
 }
