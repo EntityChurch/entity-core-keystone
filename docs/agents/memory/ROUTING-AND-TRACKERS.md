@@ -22,6 +22,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - FOURTH OCCURRENCE — SIX SEATS TRACKED US AND WE KEPT FIVE, AND THE TWO MISSING BOTH HAD OPEN ITEMS
 - READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines
 - "NOTHING DIFFERS FROM WHAT YOU BUILT" IS AN EXCULPATION ABOUT YOUR CODE — check it rule by rule against the source, and check your own "built" the same way
+- A DEADLINE WRITTEN INTO A TRACKER IS NOT WATCHED BY ANYTHING — K-10's "by the next re-pin" lapsed across three re-pins unnoticed
 
 ---
 
@@ -307,3 +308,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   body a row. Scan **every** tracker's counterpart each session, not only the ones expected to write `To:` us.
   Candidate for a check: a tracker whose watermark date is older than the newest packet naming us anywhere.
 
+- **A DEADLINE WRITTEN INTO A TRACKER IS NOT WATCHED BY ANYTHING — K-10's "by the next re-pin"
+  lapsed across three re-pins unnoticed (2026-11-29).** On 2026-09-16 we accepted formalization's
+  offer to prove `IdPatternTrans`, and wrote a deadline: *if the patch has not landed by the next
+  oracle re-pin, we hand-roll it*. Re-pins then landed at `e4ca216` (11-12), at the `.39` pin and at
+  `14ac2151`, and each session's re-pin checklist (`oracle-bootstrap.sh`, `kprobe-gate`, the tracker
+  catch-up) read nothing in this tracker's prose. It surfaced only because arch's status note listed
+  K-10 as outstanding and the operator asked. **Mechanism:** a deadline keyed to an EVENT (a re-pin)
+  rather than a date has no clock to compare against, and the event's own procedure does not know
+  the deadline exists. Same family as *"a register that records non-receipt without re-checking"*.
+  **Enforcement point, until it is a tool:** every conditional commitment of ours goes in the
+  tracker with the literal tag `⏱ DEADLINE:` and its trigger event, and the re-pin procedure greps
+  `docs/status/TRACKER-*.md` for `⏱ DEADLINE:` before it closes. Candidate for a check in
+  `oracle-bootstrap.sh`: refuse "nothing to do" while an open deadline names the re-pin. First
+  occurrence, so an anti-pattern entry, not a discipline.

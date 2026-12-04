@@ -575,3 +575,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   grant or to a granter it is. The peer as a whole is never the subject of a narrowing check. Second
   shape of the bucket entry above (*"the peer's own acts"* as a self-selected bucket). **Enforcement
   point:** none yet; a review question. A drive at go is asked (K-H4-8).
+
+- **A REFUSAL'S CODE IS CHOSEN BY A SECOND WALK, AND THAT WALK CAN DROP A RULE'S CLOCK HALF.**
+  2026-11-28, lean (F299 → arch `-27-j` K-27a-6). §5.7's `max_delegation_ttl` measures from
+  `min(created_at, now + S)`. Measuring from `created_at` is the same number wherever a link can PASS,
+  so the verdict and its proofs were right. But the code was picked by a time-free copy of the walk
+  (*"would it verify but for its intervals?"*), and in that copy the clamp is gone. A forward-dated link
+  breaking the clamped cap therefore read *"only the clock is wrong"*, and got `not_yet_valid` where
+  §5.2's order says `capability_denied`. **Rule:** when a classifier re-runs a check with time removed, list
+  every rule that reads the clock *inside* a structural check (a clamp, a `now + S` bound) and keep those
+  halves in the classifier, because they belong to the earlier step. **The census never saw it** (967 · 0F
+  before and after, 0 checks moved), so the selftest row is the only gate: lean F39-T/F39-T2, with a
+  plant that removes the clamp. **Enforcement point:** that row at lean only. The other four M1 peers have
+  not been read for this input, and that read is owed with the 0.8.3.40 catch-up.

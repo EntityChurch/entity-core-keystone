@@ -505,7 +505,14 @@
 #         `/*` 3, exact 2, `/P/*/*` 2, never-match 2, patterns_overlap 5. PLANTED red, one at a
 #         time: the every-position arm restored -> 3 (K2-1, K2-3, K2-16); `afterPeerSegs [_] => []`
 #         -> 1 (K2-23); `patternsOverlapTail` on `matchesSeg` -> 1 (K2-24). PROOF_FLOOR 51 -> 66.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2415}"
+#   2416 = 2415 + 1 (2026-11-28, arch -27-j K-27a-6 / A-27j-4, F299): `classifyChain` applies §5.7's
+#         `min(created_at, now + S)` clamp before it hands out a validity code, so a forward-dated
+#         link that breaks the clamped `max_delegation_ttl` fails §5.2's chain step first: 403
+#         capability_denied (was capability_not_yet_valid). F39-T flipped to the new code, F39-T2
+#         (+1) keeps the not-yet-valid arm inside the clamped cap. PLANT `chainTtlClampedOk` removed
+#         -> F39-T red, F39-T2 green (2415 · 1 fail). PROOF_FLOOR 66 -> 67
+#         (`checkPermission_no_grants_deny_keys`, formalization -27-a's L3 ask).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2416}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

@@ -60,9 +60,9 @@ reality directly (all confirmed):
 The proof check is `lake build EntityCoreProofs` **plus the axiom grading in `run-s2.sh`**, which
 asserts that no declaration depends on `sorryAx` or on any axiom outside the Lean-standard three,
 and that the number of graded declarations meets a floor (a module that stopped emitting
-`#print axioms` would otherwise pass every name check vacuously). Measured: **40 declarations
-graded** (37 until 2026-09-06; the three §5.5a companion theorems below took it to 40, and the
-floor moved with it), all on `[propext, Classical.choice, Quot.sound]` or a subset — no `sorryAx`.
+`#print axioms` would otherwise pass every name check vacuously). Measured: **76 declarations
+graded** (2026-11-29; 37 until 2026-09-06, 40 after the three §5.5a companion theorems below; every
+move since, with its reason, is in `run-s2.sh` beside the floor, which moves with it), all on `[propext, Classical.choice, Quot.sound]` or a subset — no `sorryAx`.
 Regression-tested by planting a `sorry` and by raising the floor above reality; both are caught.
 
 **§5.5a now has a theorem per pattern form (2026-09-06).** Adopted from

@@ -56,7 +56,7 @@ def peerIdKeyType (pid : String) : Option Nat := do
     match fuel with
     | 0 => none
     | fuel + 1 =>
-      if h : i < bytes.size then
+      if i < bytes.size then
         let byte := bytes[i]!.toNat
         let acc := acc + (byte % 128) * (2 ^ shift)
         if byte < 128 then some acc else go (i + 1) (shift + 7) acc fuel

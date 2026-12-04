@@ -11883,8 +11883,13 @@ def f38Cases : IO (List (String × Bool × Bool)) := do
 -- THIS PEER'S CAVEAT (`Capability.checkDelegationCaveats`) already measured `E − C` at every
 -- site, and the sender's walk (`Capability.provenanceVerdict`, -I DRAFT 1) was already
 -- untimed, so -37-A changed no code here: these rows pin what was already built. At the target
--- the forward-dated link is refused by the walk's clock (`linkValidity`, 403
--- capability_not_yet_valid), so `min(C, now + S)` is `C` wherever a link can pass.
+-- the forward-dated link is refused by the walk's clock (`linkValidity`), so `min(C, now + S)`
+-- is `C` wherever a link can pass. The CODE is §5.2's order (arch `-27-j` K-27a-6, F299): A-b's
+-- link also breaks the caveat once measured from `now + S` (≈ 65 min over a 10 min cap), and
+-- the chain step comes before validity, so it is `capability_denied`. Until 2026-11-28 this
+-- peer answered `capability_not_yet_valid` there and F39-T asserted it; F39-T2 is the link
+-- forward-dated but inside the clamped cap, which is still `capability_not_yet_valid`.
+-- PLANT (2026-11-28): `classifyChain` without `chainTtlClampedOk` -> F39-T red, F39-T2 green.
 --
 -- An ABSOLUTE resource pattern: §5.5a canonicalizes each link in its granter's frame, so a bare
 -- `*` at the delegate is not within the target's `*` and the control would fail closed.
@@ -11978,9 +11983,15 @@ def f39Cases : IO (List (String × Bool × Bool)) := do
   let (qr0, ql0, qrs0, qls0) := f39Chain qSelf clientSelf.identityHash now rootExp now (now + 5 * mn)
   EntityCore.Store.bind q.store (kdIssued q qr0.hash) qr0
   let eQ0 ← kdEcho q ql0 (r4Pairs [qr0, qrs0, qls0, qSelf.peerEntity, f39D.peerEntity])
+  -- Forward-dated 2 min (past S), E − C 5 min: E − (now + S) is 6.5 min, inside the 10 min cap.
+  let (qr2, ql2, qrs2, qls2) := f39Chain qSelf clientSelf.identityHash now rootExp (now + 2 * mn) (now + 7 * mn)
+  EntityCore.Store.bind q.store (kdIssued q qr2.hash) qr2
+  let eQ2 ← kdEcho q ql2 (r4Pairs [qr2, qrs2, qls2, qSelf.peerEntity, f39D.peerEntity])
   rows := rows ++ [
-    (s!"F39-T at the TARGET, A-b's forward-dated link -> 403 capability_not_yet_valid (its clock counts; got {eQ})",
-      kdIs eQ 403 "capability_not_yet_valid", true),
+    (s!"F39-T at the TARGET, A-b's forward-dated link: E − min(C, now + S) breaks the cap, and §5.2's chain step precedes validity -> 403 capability_denied (got {eQ})",
+      kdIs eQ 403 "capability_denied", true),
+    (s!"F39-T2 at the TARGET, forward-dated 2 min with the clamped ttl inside the cap -> 403 capability_not_yet_valid (got {eQ2})",
+      kdIs eQ2 403 "capability_not_yet_valid", true),
     (s!"F39-T control: at the target, the ordinary delegated link -> 200 (got {eQ0})", eQ0.1 == 200, true) ]
   -- ── GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` ──
   let (root, leaf, rs, ls) := f39Chain xSelf me now rootExp (now + hr) (now + hr + 5 * mn)

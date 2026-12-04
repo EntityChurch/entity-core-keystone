@@ -433,6 +433,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   (conformance vectors never flag that gap); the proof covers the authority *logic interior*
   — crypto, the IO/concurrency shell, and the adversarial-input parser stay owned by KATs,
   race tests, and fuzzing. Ship the peer mathlib-free; proofs live in a `proofs/` target.
+  **String lemmas in Lean 4.29 (K-10, 2026-11-29): go through BYTES, not characters.** The
+  character-level `ForwardSliceSearcher.startsWith_iff` is declared in a `module` without
+  `public`, so it is *Unknown constant* from `proofs/` even though it is in the toolchain source —
+  and there is no backward-pattern lemma at all. What IS public: `memcmpSlice_eq_true_iff`
+  (both `startsWith` and `endsWith` unfold to it, giving `extract` equalities on `toByteArray`),
+  `Slice.Pos.splits_prev_right` + `prevn.eq_2` (`dropEnd 1` = everything but the last char),
+  and `UInt8.isUTF8FirstByte_getElem_utf8EncodeChar` (an ASCII last byte forces a one-byte
+  char). `IdPatternTrans` went from "a from-scratch string theory" (our 09-15 note) to ~150
+  lines on that route. **Before declining a string proof as too costly, grep the toolchain for
+  the `memcmp` lemma, and run `#check` on every lemma you plan to use**: "it is in the source"
+  is not "it is importable".
 
 - **Visual/dataflow paradigms: author the protocol IN the language, don't wrap it.** A peer whose
   §6.5 collapses to one delegated `dispatch(frame)` call with a few façade blocks is a *wrapper*,

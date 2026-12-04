@@ -298,7 +298,7 @@ theorem matchesSegNM_trans : ∀ (x y z : List String),
   · by_cases hy : y = neverMatch
     · simp [hy] at hxy
     · by_cases hz : z = neverMatch
-      · simp [hy, hz] at hyz
+      · simp [hz] at hyz
       · simp [hx, hy, hz] at hxy hyz ⊢
         exact matchesSeg_trans x y z hxy hyz
 
@@ -336,6 +336,12 @@ theorem all_any_compose {α} {R_AB R_BC R_AC : α → α → Bool} {xs ys zs : L
 rather than a derived fact — a documented scope boundary, stated so the theorems
 below say exactly what they assume.
 
+⭐ DISCHARGED 2026-11-29 (K-10): `idPatternTrans_holds : IdPatternTrans`, mathlib-free, on
+the standard three axioms. The abbrev and every theorem taking it keep their statements
+(the seam cites them); `allowed_chain_leaf_atten_root_of_matchable` is the capstone with
+both id hypotheses supplied. The two notes below say why it STARTED as a hypothesis, and
+are kept as that record.
+
 WHY IT IS A HYPOTHESIS. `scopeSubset` became TYPED at 0.8.2.16 (F50): `handlers` and
 `resources` compare with the §5.4 segment matcher, `operations` and `peers` with
 §3.6's LITERAL matcher, because "an implementation on the canonicalizing reading is
@@ -344,7 +350,7 @@ through `matchesSeg`, so the theorems below covered all four — but they covere
 against a matcher the spec forbids. The code is now conformant and the two id
 dimensions need a different lemma.
 
-WHY IT IS NOT DERIVED HERE. `matchesIdPattern`'s wildcard arm is
+WHY IT WAS NOT DERIVED HERE (until K-10). `matchesIdPattern`'s wildcard arm is
 `value.startsWith (pattern.dropEnd 1)`, and in this toolchain `String.startsWith`
 routes through the `String.Slice.Pattern.ForwardPattern` typeclass. Deriving prefix
 transitivity plus the length reasoning the proof needs is a from-scratch string
@@ -359,6 +365,11 @@ the hypothesis gives `y.startsWith (Q ++ "/")`, and since `y` is either a litera
 the one-character `"*"`, so the case is vacuous), or `P ++ "/*"`, in which case
 `Q ++ "/"` is a proper prefix of `P ++ "/*"` (they differ in their last character),
 hence `|Q| ≤ |P|`, hence `Q ++ "/"` prefixes `P ++ "/"` and so prefixes `x`.
+
+HOW IT WAS DERIVED. Not by a character-level string theory: over UTF-8 BYTES, where the
+public API characterizes `startsWith`/`endsWith` through `memcmpSlice_eq_true_iff`, and
+the one decoding fact needed is that `*` (a UTF-8 first byte) can only end a one-byte
+encoding. See the `IdPattern` section below `IdPatternRefl`.
 
 SOUNDNESS vs COMPLETENESS, since this file insists on the distinction: assuming this
 makes the theorems below CONDITIONAL, not wrong. Nothing here asserts the id arm
@@ -379,7 +390,7 @@ TYPED BY SCOPE KIND (F50, 0.8.2.16). The `.path` branch is unconditional and lif
 `matchesSegNM_trans` — the §5.4-GUARDED wrapper, which is what makes this theorem
 describe the matcher the peer actually runs after RULE F moved the sentinel onto this
 path. The `.id` branch lifts `IdPatternTrans`; see its note for why that one is a
-hypothesis. -/
+hypothesis, and `idPatternTrans_holds` for its discharge. -/
 theorem scopeSubset_trans (kind : ScopeKind) (hid : IdPatternTrans)
     (fA fB fC : String) (A B C : Scope)
     (h1 : scopeSubset kind fA fB A B = true) (h2 : scopeSubset kind fB fC B C = true) :
@@ -465,7 +476,7 @@ theorem attenuationSubset_refl (g : Grant)
 THE FOUR DIMENSIONS NO LONGER COMPOSE THROUGH ONE MATCHER, and the signature is where
 that shows. `handlers`/`resources` are PATH-scope and compose unconditionally;
 `operations`/`peers` are ID-scope (F50, 0.8.2.16) and compose through
-`IdPatternTrans`, which this file carries as a hypothesis rather than deriving — see
+`IdPatternTrans`, taken as a hypothesis and discharged by `idPatternTrans_holds` — see
 its note. Before F50 all four went through the segment matcher and this theorem was
 unconditional; it was also, for two of the four, a theorem about a matcher §3.6 calls
 non-conformant. Conditional-and-about-the-right-function is the better of the two,
@@ -489,8 +500,8 @@ covered by one of `C` (fA/fC) — via `grantSubset_trans` through `all_any_compo
 leaf capability's GRANTS are a subset of the root's — delegation never broadens scope.
 
 CONDITIONAL ON `IdPatternTrans` since F50 (0.8.2.16) typed `scope_subset`: the two
-ID-scope dimensions compose through §3.6's literal matcher, whose transitivity this
-file carries as a hypothesis rather than deriving. See `IdPatternTrans`. -/
+ID-scope dimensions compose through §3.6's literal matcher, whose transitivity is taken
+as a hypothesis here and discharged by `idPatternTrans_holds`. See `IdPatternTrans`. -/
 theorem grantsCovered_trans (hid : IdPatternTrans) (lp fA fB fC : String)
     (A B C : EntityCore.Model.Entity)
     (h1 : grantsCovered lp fA fB A B = true) (h2 : grantsCovered lp fB fC B C = true) :
@@ -702,6 +713,15 @@ theorem checkPermission_no_grants_deny (lp gp : String)
     checkPermission lp gp exec token hp = .deny := by
   unfold checkPermission; rw [h]; rfl
 
+/-- **Deny-by-default, at every `declaredKeys`.** The dispatch site passes the handler's
+real declared constraint keys, never the default `[]`, so the statement above covers no
+call that runs. This one quantifies over them (formalization `-27-a`, the L3 ask). -/
+theorem checkPermission_no_grants_deny_keys (lp gp : String)
+    (exec token : EntityCore.Model.Entity)
+    (hp : String) (keys : List String) (h : grantsOfToken token = []) :
+    checkPermission lp gp exec token hp keys = .deny := by
+  unfold checkPermission; rw [h]; rfl
+
 /-- **Excludes cannot be bypassed** (path-scope). If a value falls in a scope's exclude
 set, the scope does not match it — the exclude overrides any include (§5.4
 deny-override). -/
@@ -731,8 +751,207 @@ theorem matchesIdPattern_literal (value pattern : String)
 derives. `matchesIdPattern x x` is true in all three arms — `"*"` by the first, a
 literal by the equality arm, and `P ++ "/*"` because a string starts with itself minus
 its last character — but that last arm is again `String.startsWith` over the Slice
-API. Same boundary as `IdPatternTrans`, same reason. -/
+API. Same boundary as `IdPatternTrans`, same reason, and the same discharge (K-10):
+`idPatternRefl_holds`, directly below. -/
 abbrev IdPatternRefl : Prop := ∀ x : String, matchesIdPattern x x = true
+
+-- ── K-10: `IdPatternTrans` and `IdPatternRefl` DISCHARGED, mathlib-free ───────
+--
+-- Route (2) of formalization's K-10 (keystone's decision 2026-09-16: their patch, or
+-- ours if it had not landed by the next oracle re-pin; it had not). The informal
+-- argument recorded at `IdPatternTrans` is transcribed here, but over UTF-8 BYTES rather
+-- than characters: this toolchain's public String API characterizes `startsWith` and
+-- `endsWith` only through `memcmpSlice_eq_true_iff` (the character-level
+-- `startsWith_iff` is module-private), and the byte form needs no decoding argument
+-- beyond one fact — a byte that is a UTF-8 FIRST byte can only end a one-byte
+-- encoding. Nothing here touches `matchesIdPattern`; the peer is byte-unchanged.
+
+section IdPattern
+open String
+
+/-- The UTF-8 bytes of a string, as a list. -/
+def idpBytes (s : String) : List UInt8 := s.toByteArray.data.toList
+
+theorem idp_ba_prefix (A B : ByteArray) :
+    A.extract 0 B.size = B.extract 0 B.size ↔ B.data.toList <+: A.data.toList := by
+  rw [List.prefix_iff_eq_take, ByteArray.ext_iff]
+  simp [ByteArray.data_extract]
+  rw [← Array.toList_inj, Array.toList_extract]
+  simp [List.extract_eq_take_drop]
+  constructor <;> intro h <;> exact h.symm
+
+/-- `startsWith` against a slice is a byte-prefix test. -/
+theorem idp_startsWith_bytes (v : String) (s : Slice) :
+    v.startsWith s = true ↔ idpBytes s.copy <+: idpBytes v := by
+  show String.Slice.Pattern.ForwardSliceSearcher.startsWith s v.toSlice = true ↔ _
+  unfold String.Slice.Pattern.ForwardSliceSearcher.startsWith
+  split
+  · rw [String.Slice.Pattern.Internal.memcmpSlice_eq_true_iff]
+    simp only [idpBytes]
+    simpa using idp_ba_prefix v.toByteArray s.copy.toByteArray
+  · rename_i h
+    simp only [Bool.false_eq_true, false_iff]
+    intro hp
+    apply h
+    have := hp.length_le
+    simp only [idpBytes, Array.length_toList, ByteArray.size_data] at this
+    rw [String.Slice.utf8ByteSize_eq_size_toByteArray_copy, utf8ByteSize_toSlice,
+      ← size_toByteArray]
+    exact this
+
+/-- `endsWith "/*"` means the last two bytes are `/` (47) and `*` (42). -/
+theorem idp_endsWith_slashstar (p : String) (h : p.endsWith "/*" = true) :
+    ∃ Q, idpBytes p = Q ++ [47, 42] := by
+  change String.Slice.Pattern.BackwardSliceSearcher.endsWith "/*".toSlice p.toSlice = true at h
+  unfold String.Slice.Pattern.BackwardSliceSearcher.endsWith at h
+  split at h
+  · rw [String.Slice.Pattern.Internal.memcmpSlice_eq_true_iff] at h
+    simp at h
+    rename_i hle
+    have h2 : "/*".utf8ByteSize = 2 := by decide
+    have hb : "/*".toByteArray.data.toList = [47, 42] := by decide
+    simp only [utf8ByteSize_toSlice, h2] at hle h
+    refine ⟨(idpBytes p).take (p.utf8ByteSize - 2), ?_⟩
+    have hd : (idpBytes p).drop (p.utf8ByteSize - 2) = [47, 42] := by
+      have := congrArg (fun a : ByteArray => a.data.toList) h
+      simp only [ByteArray.data_extract, Array.toList_extract, List.extract_eq_take_drop] at this
+      rw [hb] at this
+      have hlen : ((idpBytes p).drop (p.utf8ByteSize - 2)).length = 2 := by
+        simp [idpBytes, String.size_toByteArray]; omega
+      have e : p.utf8ByteSize - 2 + 2 - (p.utf8ByteSize - 2) = 2 := by omega
+      rw [e, List.take_of_length_le (by simpa [idpBytes] using Nat.le_of_eq hlen)] at this
+      simpa [idpBytes] using this
+    rw [← hd, List.take_append_drop]
+  · simp at h
+
+/-- A non-empty string is `dropEnd 1` followed by the encoding of one character. -/
+theorem idp_dropEnd_one_split (p : String) (hne : p.toSlice.endPos ≠ p.toSlice.startPos) :
+    ∃ c : Char, idpBytes p = idpBytes (p.dropEnd 1).copy ++ String.utf8EncodeChar c := by
+  have hd : p.dropEnd 1 = p.toSlice.sliceTo (p.toSlice.endPos.prev hne) := by
+    show p.toSlice.sliceTo (p.toSlice.endPos.prevn 1) = _
+    rw [Slice.Pos.prevn.eq_2, dif_pos hne, Slice.Pos.prevn.eq_1]
+  have hs := (Slice.Pos.splits_prev_right p.toSlice.endPos hne)
+  refine ⟨(p.toSlice.endPos.prev hne).get Slice.Pos.prev_ne_endPos, ?_⟩
+  have heq := hs.eq_append
+  have hr : (p.toSlice.sliceFrom p.toSlice.endPos).copy = "" := by simp
+  rw [hr, String.append_empty, copy_toSlice] at heq
+  rw [hd]
+  conv => lhs; rw [heq]
+  simp [idpBytes, List.utf8Encode_singleton]
+
+/-- If a character's encoding ends in `*` (42) — a UTF-8 FIRST byte — the encoding is
+that one byte: every later byte of a multi-byte encoding is a continuation byte. -/
+theorem idp_last_byte_first (B Q : List UInt8) (c : Char)
+    (h : B ++ String.utf8EncodeChar c = Q ++ [47, 42]) :
+    String.utf8EncodeChar c = [42] ∧ B = Q ++ [47] := by
+  have hpos := Char.utf8Size_pos c
+  have hlen := String.length_utf8EncodeChar c
+  have hL : ∃ hi : (String.utf8EncodeChar c).length - 1 < (String.utf8EncodeChar c).length,
+      (String.utf8EncodeChar c)[(String.utf8EncodeChar c).length - 1] = 42 := by
+    have hl := congrArg List.length h
+    simp at hl
+    have h1 := congrArg (fun l => l[l.length - 1]?) h
+    simp only [List.length_append] at h1
+    rw [List.getElem?_append_right (by omega)] at h1
+    rw [List.getElem?_append_right (by simp)] at h1
+    have e : B.length + (utf8EncodeChar c).length - 1 - B.length =
+        (utf8EncodeChar c).length - 1 := by omega
+    rw [e] at h1
+    simp at h1
+    refine ⟨by omega, ?_⟩
+    rw [List.getElem?_eq_getElem (by omega)] at h1
+    simpa using h1
+  obtain ⟨hi, h42⟩ := hL
+  have hfirst : (String.utf8EncodeChar c)[(String.utf8EncodeChar c).length - 1].IsUTF8FirstByte := by
+    rw [h42]; decide
+  have h0 := (UInt8.isUTF8FirstByte_getElem_utf8EncodeChar (hi := hi)).1 hfirst
+  have h1len : (String.utf8EncodeChar c).length = 1 := by omega
+  have hsing : String.utf8EncodeChar c = [42] := by
+    have h42' : (String.utf8EncodeChar c)[(String.utf8EncodeChar c).length - 1]? = some 42 := by
+      rw [List.getElem?_eq_getElem hi, h42]
+    obtain ⟨a, ha⟩ := List.length_eq_one_iff.1 h1len
+    rw [ha] at h42' ⊢
+    simpa using h42'
+  refine ⟨hsing, ?_⟩
+  rw [hsing, show (Q ++ [47, 42]) = (Q ++ [47]) ++ [42] by simp] at h
+  exact (List.append_inj' h rfl).1
+
+/-- The wildcard arm's shape, in bytes: `p` is its prefix `p.dropEnd 1` plus `*`, and
+that prefix ends in `/`. The `/` is what makes the case analysis below close. -/
+theorem idp_wild_bytes (p : String) (h : p.endsWith "/*" = true) :
+    idpBytes p = idpBytes (p.dropEnd 1).copy ++ [42] ∧
+      ∃ Q, idpBytes (p.dropEnd 1).copy = Q ++ [47] := by
+  obtain ⟨Q0, hQ0⟩ := idp_endsWith_slashstar p h
+  have hne : p.toSlice.endPos ≠ p.toSlice.startPos := by
+    intro he
+    have := congrArg (fun q => q.offset.byteIdx) he
+    have hl := congrArg List.length hQ0
+    simp [idpBytes, String.size_toByteArray] at this hl
+    subst this
+    simp at hl
+  obtain ⟨c, hc⟩ := idp_dropEnd_one_split p hne
+  rw [hQ0] at hc
+  obtain ⟨h42, h47⟩ := idp_last_byte_first _ _ c hc.symm
+  exact ⟨by rw [hQ0, h47]; simp, Q0, h47⟩
+
+theorem idp_bytes_star : idpBytes "*" = [42] := by decide
+
+end IdPattern
+
+/-- **`IdPatternTrans` holds** — §3.6's literal id-scope matcher is transitive. The case
+split is the one recorded at `IdPatternTrans`: `z = "*"` is immediate; a literal `z`
+forces `y = z`; for a wildcard `z = Q/*`, `y`'s bytes start with `Q/`, so `y = "*"` is
+vacuous (`Q/` cannot prefix the one byte `*`), a literal `y` forces `x = y`, and a
+wildcard `y = P/*` has `Q/` as a prefix of `P/*` that is not all of it (it ends in `/`,
+not `*`), hence a prefix of `P/` and so of `x`. -/
+theorem idPatternTrans_holds : IdPatternTrans := by
+  intro x y z hxy hyz
+  by_cases hz : z = "*"
+  · simp [matchesIdPattern, hz]
+  by_cases hzw : z.length ≥ 2 ∧ z.endsWith "/*" = true
+  · simp only [matchesIdPattern, hz, hzw, beq_iff_eq, if_false, decide_true, Bool.true_and,
+      if_true] at hyz ⊢
+    obtain ⟨_, Qz, hQz⟩ := idp_wild_bytes z hzw.2
+    rw [idp_startsWith_bytes] at hyz ⊢
+    by_cases hy : y = "*"
+    · subst hy
+      rw [idp_bytes_star, hQz] at hyz
+      rcases Qz with _ | ⟨a, Qz⟩
+      · exact absurd hyz (by decide)
+      · have := hyz.length_le
+        simp at this
+    by_cases hyw : y.length ≥ 2 ∧ y.endsWith "/*" = true
+    · simp only [matchesIdPattern, hy, hyw, beq_iff_eq, if_false, decide_true, Bool.true_and,
+        if_true] at hxy
+      rw [idp_startsWith_bytes] at hxy
+      obtain ⟨hyb, _⟩ := idp_wild_bytes y hyw.2
+      rw [hyb, List.prefix_concat_iff] at hyz
+      rcases hyz with heq | hpre
+      · rw [hQz] at heq
+        have := (List.append_inj' heq rfl).2
+        simp at this
+      · exact hpre.trans hxy
+    · have hyw' : ¬((decide (y.length ≥ 2) && y.endsWith "/*") = true) := by simpa using hyw
+      simp [matchesIdPattern, hy, hyw'] at hxy
+      subst hxy
+      exact hyz
+  · have hzw' : ¬((decide (z.length ≥ 2) && z.endsWith "/*") = true) := by simpa using hzw
+    simp [matchesIdPattern, hz, hzw'] at hyz ⊢
+    subst hyz
+    simpa [matchesIdPattern, hz, hzw'] using hxy
+
+/-- **`IdPatternRefl` holds** — a wildcard pattern starts with itself minus its `*`. -/
+theorem idPatternRefl_holds : IdPatternRefl := by
+  intro x
+  by_cases hx : x = "*"
+  · simp [matchesIdPattern, hx]
+  by_cases hxw : x.length ≥ 2 ∧ x.endsWith "/*" = true
+  · simp only [matchesIdPattern, hx, hxw, beq_iff_eq, if_false, decide_true, Bool.true_and,
+      if_true]
+    rw [idp_startsWith_bytes, (idp_wild_bytes x hxw.2).1]
+    exact List.prefix_append _ _
+  · have hxw' : ¬((decide (x.length ≥ 2) && x.endsWith "/*") = true) := by simpa using hxw
+    simp [matchesIdPattern, hx, hxw']
 
 /-- A scope carries no §5.4-UNMATCHABLE pattern under frame `f`.
 
@@ -845,7 +1064,8 @@ widened back; it is left at grants, its statement unchanged. Time is ALSO bounde
 
 THE THREE NEW HYPOTHESES ARE THE F50/RULE-F BOUNDARY REACHING THE CAPSTONE, and each
 is only used where it is needed. `IdPatternTrans` and `IdPatternRefl` are the two
-§3.6 literal-matcher facts this file carries rather than derives (see their notes).
+§3.6 literal-matcher facts, DISCHARGED since K-10 (`idPatternTrans_holds`,
+`idPatternRefl_holds`); `allowed_chain_leaf_atten_root_of_matchable` below supplies them.
 The `entityMatchable` condition is USED ONLY at the induction's base — the
 single-link chain, where the statement degenerates to "the leaf is an attenuation of
 ITSELF". Since RULE F moved §5.4's sentinel onto the attenuation path, self-subset is
@@ -880,10 +1100,25 @@ theorem allowed_chain_leaf_atten_root (hid : IdPatternTrans) (hidr : IdPatternRe
     -- getLast? (leaf :: snd :: tl) = getLast? (snd :: tl)
     rw [List.getLast?_cons_cons] at *; exact hlast
 
+/-- **The capstone with both §3.6 hypotheses discharged** (K-10): an allowed chain's
+leaf grants are covered by its root's, on all four dimensions, and the only condition
+left is `entityMatchable` — which excludes exactly the capabilities §5.4 rules INVALID.
+`IdPatternTrans`/`IdPatternRefl` are supplied by `idPatternTrans_holds` /
+`idPatternRefl_holds`; the conditional form above keeps its statement. -/
+theorem allowed_chain_leaf_atten_root_of_matchable (lp : String) (now : UInt64)
+    (rest : List ResolvedLink) (leaf : ResolvedLink) (d : Nat) (lf : String)
+    (hwalk : walk lp now d (leaf :: rest) = .allow) (hlf : leaf.granterPeer = some lf)
+    (hm : ∀ l ∈ (leaf :: rest), ∀ f, l.granterPeer = some f → entityMatchable lp f l.entity) :
+    ∃ root rf, (leaf :: rest).getLast? = some root ∧ root.granterPeer = some rf ∧
+      grantsCovered lp lf rf leaf.entity root.entity = true :=
+  allowed_chain_leaf_atten_root idPatternTrans_holds idPatternRefl_holds lp now rest leaf d lf
+    hwalk hlf hm
+
 #print axioms walk_allow_cons
 #print axioms walk_allow_leaf_attenuated
 #print axioms matchesSeg_refl
 #print axioms checkPermission_no_grants_deny
+#print axioms checkPermission_no_grants_deny_keys
 #print axioms matchesScope_excl_override
 #print axioms matchesScope_id_excl_override
 #print axioms matchesIdPattern_literal
@@ -891,6 +1126,16 @@ theorem allowed_chain_leaf_atten_root (hid : IdPatternTrans) (hidr : IdPatternRe
 #print axioms isAttenuated_refl
 #print axioms edgeOk_atten
 #print axioms allowed_chain_leaf_atten_root
+#print axioms idp_ba_prefix
+#print axioms idp_startsWith_bytes
+#print axioms idp_endsWith_slashstar
+#print axioms idp_dropEnd_one_split
+#print axioms idp_last_byte_first
+#print axioms idp_wild_bytes
+#print axioms idp_bytes_star
+#print axioms idPatternTrans_holds
+#print axioms idPatternRefl_holds
+#print axioms allowed_chain_leaf_atten_root_of_matchable
 
 -- ── Completeness: the verdict applies the FULL per-link check (not just edgeOk) ─
 -- walk's gate is `here = sigValid && temporalOk && edgeOk`; the capstone extracted

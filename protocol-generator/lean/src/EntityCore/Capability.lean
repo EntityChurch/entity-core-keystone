@@ -874,16 +874,45 @@ inductive ChainOutcome where
   | notYetValid
   deriving DecidableEq, Repr, Inhabited
 
+/-- §5.7's `max_delegation_ttl` with the verifier's clamp: `child_ttl = expires_at −
+min(created_at, now + S)`. `checkDelegationCaveats` measures from `created_at` alone, which is
+the same number wherever a link can PASS (`linkValidity` refuses a `created_at` later than
+`now + S`), so the walk and its proofs keep the clock-free form. The clamp matters only for
+the CODE of a refusal: a forward-dated link whose clamped ttl breaks the caveat fails §5.2's
+chain step, which comes before validity, so it is `403 capability_denied`, not
+`capability_not_yet_valid` (arch `-27-j` K-27a-6, F299). `true` when the parent carries no
+such caveat; the absent-`expires_at` arm is `checkDelegationCaveats`'s and is not repeated. -/
+def ttlCaveatClampedOk (parent child : Entity) (now : UInt64) : Bool :=
+  match field parent "delegation_caveats" with
+  | none => true
+  | some caveats =>
+      match mapGet caveats "max_delegation_ttl", uintField child "expires_at", uintField child "created_at" with
+      | some (.uint maxttl), some ex, some cr =>
+          decide (ex.toNat - min cr.toNat (now.toNat + SKEW_S_MS) ≤ maxttl.toNat)
+      | _, _, _ => true
+
+/-- `ttlCaveatClampedOk` over every (child, parent) edge, leaf → root. -/
+def chainTtlClampedOk (now : UInt64) : List ResolvedLink → Bool
+  | link :: parent :: rest =>
+      ttlCaveatClampedOk parent.entity link.entity now && chainTtlClampedOk now (parent :: rest)
+  | _ => true
+
 /-- `verifyChain`, then — only on a denial — whether the chain would verify but for its
 links' validity intervals. A link that is EXPIRED anywhere on the chain makes the answer
 `expired` (the remedy is to renew from whoever issued it); otherwise one not yet valid makes
-it `notYetValid` (wait). PURE, like `verifyChain`; `now` is the one sampled `F`. -/
+it `notYetValid` (wait). PURE, like `verifyChain`; `now` is the one sampled `F`.
+
+The untimed walk alone is not "would verify but for its intervals": §5.7's ttl caveat reads
+the clock through its `min(created_at, now + S)` clamp, and that half belongs to the chain
+step, so `chainTtlClampedOk` is part of the test (since 2026-11-28; BEFORE: a forward-dated
+link breaking the clamped caveat answered `capability_not_yet_valid`). -/
 def classifyChain (rc : ResolvedChain) (localPeer : String) (now : UInt64) : ChainOutcome :=
   match verifyChain rc localPeer now with
   | .allow => .allow
   | .unresolvableGrantee => .unresolvableGrantee
   | .deny =>
-    if rootAuthorityOk rc.rootAuthority && walkUntimed localPeer 0 rc.links == .allow then
+    if rootAuthorityOk rc.rootAuthority && walkUntimed localPeer 0 rc.links == .allow
+        && chainTtlClampedOk now rc.links then
       let vs := rc.links.map (fun l => linkValidity l.entity now)
       if vs.contains .expired then .expired
       else if vs.contains .notYetValid then .notYetValid

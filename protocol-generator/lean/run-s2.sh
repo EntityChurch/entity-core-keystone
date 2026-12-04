@@ -110,7 +110,17 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # `matchesLit_imp_matchesSeg` (15 graded) and `lead_cases` (gated, but it depends on NO axiom,
 # so Lean prints "does not depend on any axioms" and it is not counted here: 67 gated, 66 graded).
 # `ms_lead` and `ms_lit` are RESTATED (right-hand side `matchesLit`, was `matchesSeg`).
-PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=66
+# 66 → 67 on 2026-11-28: `checkPermission_no_grants_deny_keys` — deny-by-default at every
+# `declaredKeys`, since the dispatch site never passes the default `[]` (formalization `-27-a`).
+# 67 → 76 on 2026-11-29 (K-10, route 2 — formalization's patch had not landed by the
+# re-pin our 09-16 decision named): `IdPatternTrans`/`IdPatternRefl` DISCHARGED, mathlib-free,
+# over UTF-8 bytes. + `idp_ba_prefix`, `idp_startsWith_bytes`, `idp_endsWith_slashstar`,
+# `idp_dropEnd_one_split`, `idp_last_byte_first`, `idp_wild_bytes`, `idPatternTrans_holds`,
+# `idPatternRefl_holds`, `allowed_chain_leaf_atten_root_of_matchable` (9 graded) and
+# `idp_bytes_star` (gated; `decide`, no axiom, not counted: 78 gated, 76 graded). No existing
+# statement moved. Control: planting `endsWith "*"` (non-transitive on "ab"/"a*"/"a**") turns
+# the build red.
+PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=76
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {
   echo "run-s2: ERROR EntityCoreProofs failed to build" >&2; cat "$proof_log" >&2; rm -f "$proof_log"; exit 1; }
