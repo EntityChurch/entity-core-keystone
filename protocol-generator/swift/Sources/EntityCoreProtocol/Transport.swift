@@ -56,8 +56,11 @@ public actor Connection {
         self.connID = connID
     }
 
-    /// Start the reader loop. Returns immediately; the loop runs until EOF/close.
-    public func start() {
+    /// Start the reader loop. Returns immediately; the loop runs until EOF/close. Registers
+    /// this connection's closer with the peer first (S-9: binding a revocation ends every
+    /// session with that key).
+    public func start() async {
+        await peer.registerConnectionCloser(connID) { [weak self] in await self?.close() }
         readerTask = Task { [weak self] in
             await self?.readLoop()
         }

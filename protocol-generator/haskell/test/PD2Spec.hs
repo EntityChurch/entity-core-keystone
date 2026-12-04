@@ -70,9 +70,12 @@ mkMultiCap signers threshold grantee grants =
     ( VMap
         [ ( VText "granter"
           , VMap
-              [ (VText "signers", VArray (map VBytes signers))
-              , (VText "threshold", VUInt threshold)
-              ]
+              ( [ (VText "signers", VArray (map VBytes signers))
+                , (VText "threshold", VUInt threshold)
+                ]
+                  -- rev 6: the required audience (the first signer).
+                  ++ [(VText "audience", VBytes a) | (a : _) <- [signers]]
+              )
           )
         , (VText "grantee", VBytes (idIdentityHash grantee))
         , (VText "grants", VArray grants)

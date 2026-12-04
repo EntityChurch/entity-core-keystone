@@ -171,7 +171,7 @@ final class RevocationEveryLinkTests: XCTestCase {
             (z, c.root, false, "Z granted nothing on root's chain"),
         ]
         for (by, target, want, why) in rows {
-            let got = await c.peer.granterMayRevoke(execute: try revokeExec(by: by, target).entity, included: c.inc)
+            let got = await c.peer.granterMayRevoke(execute: try revokeExec(by: by, target).entity, included: c.inc) != nil
             XCTAssertEqual(got, want, "granterMayRevoke: \(why)")
         }
     }

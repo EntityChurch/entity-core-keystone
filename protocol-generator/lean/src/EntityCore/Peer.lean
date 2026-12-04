@@ -28,15 +28,43 @@ open EntityCore (Value)
 open EntityCore.Model
 open EntityCore.Store (Store)
 
+/-- S-7's quota counts (rev 5/6), PRIVATE state (S-5): never bound in the tree, never
+served. `byGrantee` is the declared quota of the party a write is charged to (a chain's
+root grantee, or a pre-threshold withdrawal's constituent), keyed by hex(system/peer);
+`byRevoker` is this peer's per-revoker SUB-LIMIT (kept from rev 4), keyed by hex(author).
+Rebuilt at start from `charged_to` in the `revocations/` and `withdrawals/` subtrees. -/
+structure QuotaState where
+  byGrantee : Std.HashMap String Nat := ∅
+  byRevoker : Std.HashMap String Nat := ∅
+
+/-- A live, authenticated session (S-9: "binding a revocation ends every session with that
+key"): its id, hex(the authenticated key's system/peer), and how to end it. -/
+structure LiveSession where
+  id : Nat
+  key : String
+  close : IO Unit
+
 structure Peer where
   identity : EntityCore.Identity.Self
   store : Store
   localPeer : String
   openGrants : Bool
   conformance : Bool
-  /-- S-7 rev 4: case-(b) writes (markers + withdrawals) per revoker, keyed by
-  hex(author). Reserved and released under the mutex (`reserveCaseB`). -/
-  caseBQuota : Std.Mutex (Std.HashMap String Nat)
+  /-- S-7 (rev 4 → 6): the case-(b) / withdrawal / chain-named peer-revocation quota.
+  Reserved and released under the mutex (`reserveQuota`). -/
+  caseBQuota : Std.Mutex QuotaState
+  /-- S-9's floor-only tier: revocations of keys holding nothing a fresh identity could
+  not have here, kept in a BOUNDED cache (`PEER_REVOCATION_CACHE_SIZE`), newest first:
+  `(hex(peer), the signed revocation)`. Consulted wherever the subtree is. -/
+  revocationCache : Std.Mutex (List (String × Entity))
+  /-- Every live authenticated session, so a revocation can end them (S-9). -/
+  sessions : Std.Mutex (Nat × List LiveSession)
+  /-- `MULTI_GRANTER_AUDIENCE_REV6` — rev 6's multi-granter `audience` rule (S-7). Held
+  until the oracle sends rev 6's `system/hash` audience (go's revision-6 validator); flip
+  it at that re-pin. Off = the pre-rev-4 shape: `audience` is not read at all — not
+  required, not compared, not a condition of a pre-threshold withdrawal. M6's "local
+  listed AND signed" holds either way. On = rev 6 as built (`rootAuthorityOf`). -/
+  multiGranterAudienceRev6 : Bool := false
 
 /-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
 per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
@@ -60,11 +88,19 @@ structure Conn where
   per-request deadline in milliseconds — owned by the call, never by the connection. -/
   outbound : IO.Ref (Option (Envelope → Option Nat → IO OutboundResult))
   outCounter : IO.Ref Nat
+  /-- How the transport ends this connection (S-9: a revoked key's sessions end). Set by
+  the transport; `none` in-process. -/
+  closer : IO.Ref (Option (IO Unit))
+  /-- The `system/peer` hash this connection authenticated (S-9), once established. -/
+  remoteKey : IO.Ref (Option ByteArray)
+  /-- This connection's entry in `Peer.sessions`, once registered. -/
+  sessionId : IO.Ref (Option Nat)
 
 def Conn.new : IO Conn := do
   pure { established := ← IO.mkRef false, issuedNonce := ← IO.mkRef none,
          helloPeerId := ← IO.mkRef none, helloDone := ← IO.mkRef false, outbound := ← IO.mkRef none,
-         outCounter := ← IO.mkRef 0 }
+         outCounter := ← IO.mkRef 0, closer := ← IO.mkRef none, remoteKey := ← IO.mkRef none,
+         sessionId := ← IO.mkRef none }
 
 /-- A fresh outbound request_id for this connection, taken ATOMICALLY (`modifyGet`). It
 was `modify` then a separate `get`: two concurrent sub-dispatches could read the same value
@@ -276,7 +312,7 @@ evaluates was minted there. The quorum arm is UNCHANGED and still resolves M6
 against the LOCAL peer — §1.4 refuses a multi-signature root in a foreign frame
 outright, and `Capability.verifyChainRootedAt` is where that lands. -/
 def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
-    (rootPeer : String := peer.localPeer) (countWithdrawals : Bool := true) :
+    (rootPeer : String := peer.localPeer) :
     IO EntityCore.Capability.RootAuthority := do
   match field root "granter" with
   | some (.map _) => do
@@ -289,10 +325,20 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
       let threshold : Nat :=
         match mg.bind (fun g => mapGet g "threshold") with | some (.uint t) => t.toNat | _ => 0
       let parentNull := (bytesField root "parent").isNone
+      -- rev 6 `audience` (`system/hash`, REQUIRED, a member of `signers`): M6 holds only
+      -- where it is the content hash of the LOCAL peer's `system/peer`. Absent, not local,
+      -- not in `signers`, or in revision 5's `system/peer-id` form → no signer is local
+      -- here, so M6 — and the root — fails (403 capability_denied).
+      -- HELD behind `multiGranterAudienceRev6` (default OFF): off, `audience` is not read
+      -- at all, and M6 is the pre-rev-4 "local listed AND signed".
+      let audienceOk := if !peer.multiGranterAudienceRev6 then true else
+        match mg.bind (fun g => mapGet g "audience") with
+        | some (.bytes a) => baEq a peer.identity.identityHash && signersHashes.any (baEq · a)
+        | _ => false
       let sigs := findSignatures env root.hash
       let signers ← signersHashes.mapM (fun sh => do
         let p ← resolveHash peer env sh
-        let isLocal := match p with
+        let isLocal := audienceOk && match p with
           | some pe => EntityCore.Identity.peerIdOf pe == some peer.localPeer   -- §7.4
           | none => false
         let verified := match p with
@@ -300,15 +346,11 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
               (match bytesField sgn "signer" with | some s => baEq s sh | none => false)
               && EntityCore.Identity.verifySignature sgn pe)
           | none => false
-        -- S-7 rev 4: the M4 count is over signatures that verify AND are not withdrawn
-        -- (`system/capability/withdrawals/{hex(root)}/{hex(signer)}`). Case (b) asks
-        -- with `countWithdrawals := false`: revoking or withdrawing from a dead root is
-        -- harmless. (S-9 is not built here yet: a revoked constituent key will also not
-        -- count, S-9.)
-        let withdrawn ← if countWithdrawals && verified then
-            withdrawalExists peer root.hash sh else pure false
-        let signed := verified && !withdrawn
-        pure ({ key := hex sh, isLocal, signed, verified } : EntityCore.Capability.ResolvedSigner))
+        -- §5.5 M4 counts the signatures it VERIFIED for this request, found in `included`
+        -- (rev 6: never only those already bound). Withdrawals and revoked constituent
+        -- keys take a signature out of the LIVE count, which is S-7's `is_revoked`
+        -- (`multiRootLive`), not chain verification — a root killed that way is REVOKED.
+        pure ({ key := hex sh, isLocal, signed := verified, verified } : EntityCore.Capability.ResolvedSigner))
       pure (.multi signers threshold parentNull)
   | _ => do
       -- single-sig: existing behavior
@@ -340,10 +382,141 @@ def inWithdrawalSubtree (localPeer path : String) : Bool :=
   let dir := "/" ++ localPeer ++ "/system/capability/withdrawals"
   path == dir || path.startsWith (dir ++ "/")
 
+/-- `/{local}/{rel}` and below, never a sibling sharing the prefix (`…/{rel}X`). -/
+def inLocalSubtree (localPeer rel path : String) : Bool :=
+  let dir := "/" ++ localPeer ++ "/" ++ rel
+  path == dir || path.startsWith (dir ++ "/")
+
+/-- S-9's grow-only set of peer key revocations: `system/peer/revocations/`. -/
+def inPeerRevocationSubtree (localPeer path : String) : Bool :=
+  inLocalSubtree localPeer "system/peer/revocations" path
+
 /-- Every grow-only subtree a tree write is refused under (S-7, rev 4: "the reservation
-binds every write path … and it covers `system/capability/withdrawals/`"). -/
+binds every write path … and it covers `system/capability/withdrawals/`,
+`system/peer/revocations/`, `system/peer/successions/` and the signature slots"). The
+signature slots are S-10's, enforced at the store's one bind (`Store.bindCore`). S-14's
+`successions/` is reserved though nothing here writes it. -/
 def inGrowOnlySubtree (localPeer path : String) : Bool :=
   inRevocationSubtree localPeer path || inWithdrawalSubtree localPeer path
+  || inPeerRevocationSubtree localPeer path
+  || inLocalSubtree localPeer "system/peer/successions" path
+
+-- ── S-9: peer key revocation state (post-0.8.3.25 rev 4/5/6) ─────────────────────
+
+/-- `system/peer/revocations/{hex(peer)}` — the grow-only home of a bound revocation. -/
+def peerRevocationPath (localPeer : String) (h : ByteArray) : String :=
+  "/" ++ localPeer ++ "/system/peer/revocations/" ++ hex h
+
+/-- `system/peer/deny/{hex(peer)}` — the operator's local refusal. -/
+def peerDenyPath (localPeer : String) (h : ByteArray) : String :=
+  "/" ++ localPeer ++ "/system/peer/deny/" ++ hex h
+
+/-- The floor-only tier's cache size (S-9: "a bounded cache of declared size"). -/
+def PEER_REVOCATION_CACHE_SIZE : Nat := 1024
+
+/-- A deny entry for `h`, if one is bound: `some none` = deny everything (no `before`),
+`some (some b)` = deny links and statements created at or before `b`. A bound entry whose
+`before` is present but not a uint denies everything (fail closed). -/
+def peerDenyOf (peer : Peer) (h : ByteArray) : IO (Option (Option UInt64)) := do
+  match ← EntityCore.Store.getAt peer.store (peerDenyPath peer.localPeer h) with
+  | none => pure none
+  | some e =>
+    if e.typ == "system/deletion-marker" then pure none
+    else match field e "before" with
+      | some (.uint b) => pure (some (some b))
+      | _ => pure (some none)
+
+/-- S-9 "a key that is revoked, or denied without `before`": a bound revocation, a cached
+one, or a deny entry with no `before`. -/
+def peerKeyRevoked (peer : Peer) (h : ByteArray) : IO Bool := do
+  if (← EntityCore.Store.hashAt peer.store (peerRevocationPath peer.localPeer h)).isSome then return true
+  let hx := hex h
+  if (← peer.revocationCache.atomically get).any (·.1 == hx) then return true
+  return (← peerDenyOf peer h) == some none
+
+/-- A key's revocation as it applies to a link or statement created at `createdAt`: revoked
+(total, S-9 rev 4 — "every statement the key ever signed stops counting, whatever its
+`created_at`"), or denied with `before` and created at or before it (an absent `created_at`
+cannot be shown to be after it: denied). -/
+def keyRevokedFor (peer : Peer) (h : ByteArray) (createdAt : Option UInt64) : IO Bool := do
+  if ← peerKeyRevoked peer h then return true
+  match ← peerDenyOf peer h with
+  | some (some b) => pure (match createdAt with | some c => decide (c ≤ b) | none => true)
+  | _ => pure false
+
+/-- S-7's `any_key_revoked` for ONE link: its single `granter` or its `grantee` is
+revoked (S-9). A multi-granter root's constituents are not asked here — a revoked
+constituent's signature only stops counting toward `threshold` (`multiRootLive`). -/
+def linkKeysRevoked (peer : Peer) (link : Entity) : IO Bool := do
+  let c := uintField link "created_at"
+  if let some g := bytesField link "granter" then
+    if ← keyRevokedFor peer g c then return true
+  if let some g := bytesField link "grantee" then
+    if ← keyRevokedFor peer g c then return true
+  return false
+
+/-- S-7 (rev 4): a multi-granter root is valid while at least `threshold` of its
+constituent signatures VERIFY (for this request, from `included`), belong to keys that are
+not revoked (S-9), and have not been WITHDRAWN. `none` when `root` is not a multi-granter. -/
+def multiRootLive (peer : Peer) (env : Envelope) (root : Entity) : IO (Option Bool) := do
+  match ← rootAuthorityOf peer env root with
+  | .multi signers threshold _ =>
+    let signersHashes : List ByteArray :=
+      match (field root "granter").bind (fun g => mapGet g "signers") with
+      | some (.array xs) => xs.filterMap (fun x => match x with | .bytes b => some b | _ => none)
+      | _ => []
+    let mut live := 0
+    for (sg, sh) in signers.zip signersHashes do
+      if sg.verified then
+        if !(← withdrawalExists peer root.hash sh) then
+          if !(← keyRevokedFor peer sh (uintField root "created_at")) then
+            live := live + 1
+    pure (some (threshold ≤ live))
+  | .single _ => pure none
+
+/-- Lexicographic (bytewise ascending) order on byte strings. -/
+def baLt (a b : ByteArray) : Bool := Id.run do
+  let n := min a.size b.size
+  for i in [0:n] do
+    if a.get! i < b.get! i then return true
+    if a.get! i > b.get! i then return false
+  return a.size < b.size
+
+/-- Insertion sort, bytewise ascending (a group's `signers` are few). -/
+def sortBytes (xs : List ByteArray) : List ByteArray :=
+  xs.foldl (fun acc x =>
+    let (lo, hi) := acc.partition (fun y => baLt y x)
+    lo ++ [x] ++ hi) []
+
+/-- S-7 rev 6 "A group the local peer holds": the existing §3.6
+`system/capability/multi-granter` type, `{signers, threshold}`, with `signers` sorted
+bytewise ascending. A root's group is this entity built from the root's own fields. -/
+def groupEntityOf (root : Entity) : Option Entity :=
+  match field root "granter" with
+  | some g@(.map _) =>
+    let signers : List ByteArray := match mapGet g "signers" with
+      | some (.array xs) => xs.filterMap (fun x => match x with | .bytes b => some b | _ => none)
+      | _ => []
+    match mapGet g "threshold" with
+    | some (.uint t) => some (make "system/capability/multi-granter" (.map
+        [(.text "signers", .array ((sortBytes signers).map Value.bytes)), (.text "threshold", .uint t)]))
+    | _ => none
+  | _ => none
+
+/-- `system/capability/multi-granters/{hex(content_hash)}`. -/
+def groupPath (localPeer : String) (h : ByteArray) : String :=
+  "/" ++ localPeer ++ "/system/capability/multi-granters/" ++ hex h
+
+/-- The local peer holds `root`'s group: one lookup at the computed hash, and the hash
+BOUND there must equal it — a binding under the right key with other content is not the
+group (rev 6). -/
+def groupHeld (peer : Peer) (root : Entity) : IO Bool := do
+  match groupEntityOf root with
+  | none => pure false
+  | some g =>
+    match ← EntityCore.Store.hashAt peer.store (groupPath peer.localPeer g.hash) with
+    | some h => pure (baEq h g.hash)
+    | none => pure false
 
 /-- §5.1 `is_revoked` as post-0.8.3.25 rev 3 S-7 restates it: a chain is revoked if ANY
 link carries a marker — not only the presented token and the root, which is all this
@@ -361,6 +534,10 @@ where
   | fuel + 1, current, visited => do
     if visited.any (baEq · current.hash) then return true            -- cycle
     if ← revocationMarkerExists peer current.hash then return true
+    -- S-7 `any_key_revoked` (S-9): every granter and the grantee; for a multi-granter
+    -- root, fewer than `threshold` live, unwithdrawn signatures.
+    if ← linkKeysRevoked peer current then return true
+    if let some false ← multiRootLive peer env current then return true
     match bytesField current "parent" with
     | none => pure false                                             -- root reached
     | some ph => match ← resolveHash peer env ph with
@@ -380,8 +557,12 @@ def chainVerdictOf (peer : Peer) (env : Envelope) (chain : List Entity) :
   pure (EntityCore.Capability.verifyChain { links, rootAuthority := auth } peer.localPeer now)
 
 /-- §5.2 request verdict (the §4.6/F20 401-vs-403 split + 400 depth + the §5.5
-401 unresolvable-grantee carve-out). -/
+401 unresolvable-grantee carve-out). `expired`, `notYetValid` (S-6/S-8) and `revoked`
+(L-18) are 403s DECIDED here and ANSWERED by `dispatch` after `check_permission`, so the
+pinned order holds: chain, scope and expiry (403), then revocation of every link and key
+(403) — an out-of-scope capability answers `capability_denied` whatever else is wrong. -/
 inductive ReqVerdict | allow | authnFail | authzDeny | chainTooDeep | unresolvableGrantee
+  | expired | notYetValid | revoked
   deriving BEq
 
 /-- §5.2 step 2, author authentication (signature over the exec) — the 401 class.
@@ -400,7 +581,17 @@ def authenticateExec (env : Envelope) : Option ByteArray :=
     | some a, some author => if EntityCore.Identity.verifySignature sgn author then some a else none
     | _, _ => none
 
-/-- The resolve layer: envelope → ResolvedChain → pure `Capability.verifyChain`,
+/-- The §5.5 verdict with S-6's validity codes, on a collected chain rooted at THIS peer. -/
+def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) :
+    IO EntityCore.Capability.ChainOutcome := do
+  let links ← chain.mapM (resolveLink peer env)
+  let auth ← match chain.getLast? with
+    | some root => rootAuthorityOf peer env root
+    | none => pure (.single false)
+  let now ← EntityCore.Net.nowMs ()
+  pure (EntityCore.Capability.classifyChain { links, rootAuthority := auth } peer.localPeer now)
+
+/-- The resolve layer: envelope → ResolvedChain → pure `Capability.classifyChain`,
 plus §5.2 author authn (crypto, shell) + revocation (store, shell). -/
 def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
   let exec := env.root
@@ -416,30 +607,38 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
           | .error .tooDeep => pure .chainTooDeep         -- §4.10(b) → 400
           | .error .unreachable => pure .authzDeny        -- broken chain → 403
           | .ok chain =>
-            match ← chainVerdictOf peer env chain with
+            match ← chainOutcomeOf peer env chain with
             | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
             | .deny => pure .authzDeny
-            | .allow =>
-              -- §5.2: grantee == author, then revocation (store).
+            | o =>
+              -- §5.2: grantee == author (the chain step), then expiry, then revocation.
               let granteeOk := match bytesField cap "grantee", authorH with
                 | some g, some a => baEq g a | _, _ => false
               if !granteeOk then pure .authzDeny
-              else if ← isRevoked peer env cap then pure .authzDeny
+              else if o == .expired then pure .expired
+              else if o == .notYetValid then pure .notYetValid
+              else if ← isRevoked peer env cap then pure .revoked
               else pure .allow
 
 /-- §6.2 case (b), the chain step for a `revoke` whose `capability` IS its target
-(post-0.8.3.25 rev 4 S-7, "How case (b) is carried"): the target's chain verifies to
-this peer by signature and root only — `Capability.verifyChainForRevoke`, with the
-multi-granter count taken WITHOUT withdrawals; expiry and revocation are not checked —
-and `author` is a granter of a link at or above the target: the single `granter` of the
-target or of any upstream link (compared as bytes). When the target IS a multi-granter
-root, `author` qualifies by being in its `signers` with a verifying signature on it —
-that revoke is a WITHDRAWAL of its own signature (the handler writes it).
+(post-0.8.3.25 S-7, "How case (b) is carried", rev 4/5/6).
 
-OUR READING (reported upstream): a constituent of a multi-granter root is a granter ONLY
-for withdrawing its own signature from that root, never "a granter of a link above" a
-descendant of it — a multi-granter's `granter` is a map, `bytesField` reads none, and a
-root's constituents are consulted only when the target is the root itself.
+A SINGLE-GRANTER target: its chain verifies to this peer by signature and root only —
+`Capability.verifyChainForRevoke`; expiry and revocation are not checked — and `author` is
+a granter of a link at or above the target (the single `granter` of the target or of any
+upstream link, compared as bytes). A constituent of a multi-granter root is never "a
+granter above" a link below that root (rev 5: one of N gets no veto).
+
+A MULTI-GRANTER ROOT as the target is a constituent WITHDRAWING its own signature:
+`author` is in `signers` and its own signature on the root verifies. Then, rev 6:
+* the root is VALID HERE (M3, M6 with rev 6's `audience` local and the local peer signed,
+  and `threshold` live — verified, unwithdrawn, unrevoked signatures) → accepted; or
+* it is not (a PRE-THRESHOLD withdrawal) → accepted only when M3 holds, `audience` is the
+  local peer (only with `multiGranterAudienceRev6` on — off, `audience` is no condition),
+  and the local peer HOLDS the root's group (`groupHeld`).
+OUR READING (reported upstream): "pre-threshold" is decided by whether the root is valid
+HERE, not by a bare signature count — a root `threshold` OTHER constituents signed but the
+local peer did not is not valid here, and is pre-threshold.
 
 `chainTooDeep` keeps §4.10(b)'s 400 (go does the same); every other failure is the 403. -/
 def caseBVerdict (peer : Peer) (env : Envelope) (target : Entity) (author : ByteArray) :
@@ -450,19 +649,45 @@ def caseBVerdict (peer : Peer) (env : Envelope) (target : Entity) (author : Byte
   | .ok chain =>
     let links ← chain.mapM (resolveLink peer env)
     let auth ← match chain.getLast? with
-      | some root => rootAuthorityOf peer env root (countWithdrawals := false)
+      | some root => rootAuthorityOf peer env root
       | none => pure (.single false)
-    if !EntityCore.Capability.verifyChainForRevoke { links, rootAuthority := auth } peer.localPeer then
-      return .authzDeny
-    let singleGranter := chain.any (fun link => match bytesField link "granter" with
-      | some g => baEq g author
-      | none => false)
-    -- The target is the root of a one-link chain exactly when it is a multi-granter
-    -- root (M3: multi-granter is root-only).
-    let constituent := match chain, auth with
-      | [_], .multi signers _ _ => signers.any (fun sg => sg.key == hex author && sg.signed)
-      | _, _ => false
-    pure (if singleGranter || constituent then .allow else .authzDeny)
+    match chain, auth with
+    | [root], .multi signers threshold parentNull =>
+      if !signers.any (fun sg => sg.key == hex author && sg.verified) then return .authzDeny
+      let live := (← multiRootLive peer env root) == some true
+      if EntityCore.Capability.multiSigRootOk signers threshold parentNull && live then return .allow
+      -- pre-threshold: M3 structure, the local peer is the `audience`, the group is held
+      let m3 := parentNull && 2 ≤ signers.length && 2 ≤ threshold && threshold ≤ signers.length
+        && EntityCore.Capability.noDupKeys signers
+      -- `audience` is a condition only with rev 6's rule switched on (it is not read off).
+      let audienceLocal := !peer.multiGranterAudienceRev6 || signers.any (·.isLocal)
+      if m3 && audienceLocal && (← groupHeld peer root) then pure .allow else pure .authzDeny
+    | _, _ =>
+      if !EntityCore.Capability.verifyChainForRevoke { links, rootAuthority := auth } peer.localPeer then
+        return .authzDeny
+      let singleGranter := chain.any (fun link => match bytesField link "granter" with
+        | some g => baEq g author
+        | none => false)
+      pure (if singleGranter then .allow else .authzDeny)
+
+/-- Who a case-(b) write is CHARGED to (S-7 rev 5/6): a marker, and a withdrawal from a
+root valid here, to the chain's ROOT GRANTEE; a pre-threshold withdrawal to the
+withdrawing constituent (`author`). `none` when the chain does not resolve. -/
+def caseBChargedTo (peer : Peer) (env : Envelope) (target : Entity) (author : ByteArray) :
+    IO (Option ByteArray) := do
+  match ← collectChain peer env target with
+  | .error _ => pure none
+  | .ok chain =>
+    match chain.getLast? with
+    | none => pure none
+    | some root =>
+      match ← rootAuthorityOf peer env root with
+      | .multi signers threshold parentNull =>
+        let live := (← multiRootLive peer env root) == some true
+        if EntityCore.Capability.multiSigRootOk signers threshold parentNull && live then
+          pure (bytesField root "grantee")
+        else pure (some author)
+      | .single _ => pure (bytesField root "grantee")
 
 /-- Case (b)'s predicate on the target named by `params.token` (resolved from `included`,
 then the store) for the EXECUTE's author. `verifyRevokeByGranter` is the wire path; this
@@ -484,26 +709,214 @@ def verifyRevokeByGranter (peer : Peer) (env : Envelope) : IO ReqVerdict := do
     | none => pure .authzDeny
     | some target => caseBVerdict peer env target author
 
-/-- S-7 rev 4: "Case-(b) markers count against a declared per-revoker quota (past it,
-429 `rate_limited`)". One holder of a delegable capability can mint links offline without
-limit, and every marker it writes is permanent. Withdrawals count too, per author, across
-both kinds. -/
+-- ── S-7 quota (rev 4 → 6) ─────────────────────────────────────────────────────
+
+/-- The declared quota of the party a chain-made durable write is CHARGED to (S-7 rev 5:
+"every durable write a chain makes possible — a case-(b) marker, a withdrawal, a peer
+revocation bound because a chain names its key — counts against a declared quota of that
+root link's grantee"; rev 6: a pre-threshold withdrawal counts against its constituent's).
+Past it, 429 `rate_limited` and nothing is written. -/
+def ROOT_GRANTEE_QUOTA : Nat := 2048
+
+/-- This peer's per-REVOKER sub-limit (S-7 rev 5: "a peer MAY also apply a per-revoker
+sub-limit"), kept from rev 4's per-revoker quota. One revoker can still spend its
+siblings' share of the root grantee's quota; the remedy is the root's operator's case (a). -/
 def CASE_B_QUOTA_PER_REVOKER : Nat := 1024
 
-/-- Take one unit of `author`'s case-(b) quota, atomically (check and increment under one
-mutex step, so concurrent revokes cannot overshoot). `false` = exhausted. -/
-def reserveCaseB (peer : Peer) (author : ByteArray) : IO Bool :=
-  peer.caseBQuota.atomically (modifyGet fun m =>
-    let k := hex author
-    let n := m.getD k 0
-    if n ≥ CASE_B_QUOTA_PER_REVOKER then (false, m) else (true, m.insert k (n + 1)))
+/-- Take one unit charged to `chargedTo` (and, when given, one of `revoker`'s sub-limit),
+atomically — check and increment under one mutex step, so concurrent writes cannot
+overshoot either limit. `false` = exhausted, nothing taken. -/
+def reserveQuota (peer : Peer) (chargedTo : ByteArray) (revoker : Option ByteArray) : IO Bool :=
+  peer.caseBQuota.atomically (modifyGet fun q =>
+    let g := hex chargedTo
+    let ng := q.byGrantee.getD g 0
+    if ng ≥ ROOT_GRANTEE_QUOTA then (false, q)
+    else match revoker with
+      | none => (true, { q with byGrantee := q.byGrantee.insert g (ng + 1) })
+      | some r =>
+        let rk := hex r
+        let nr := q.byRevoker.getD rk 0
+        if nr ≥ CASE_B_QUOTA_PER_REVOKER then (false, q)
+        else (true, { byGrantee := q.byGrantee.insert g (ng + 1), byRevoker := q.byRevoker.insert rk (nr + 1) }))
 
 /-- Give back a unit reserved for a write that did not happen (the slot was already
 bound: grow-only, nothing written, nothing counted). -/
-def releaseCaseB (peer : Peer) (author : ByteArray) : IO Unit :=
-  peer.caseBQuota.atomically (modify fun m =>
-    let k := hex author
-    m.insert k ((m.getD k 0) - 1))
+def releaseQuota (peer : Peer) (chargedTo : ByteArray) (revoker : Option ByteArray) : IO Unit :=
+  peer.caseBQuota.atomically (modify fun q =>
+    let g := hex chargedTo
+    { byGrantee := q.byGrantee.insert g ((q.byGrantee.getD g 0) - 1),
+      byRevoker := match revoker with
+        | some r => q.byRevoker.insert (hex r) ((q.byRevoker.getD (hex r) 0) - 1)
+        | none => q.byRevoker })
+
+/-- The count charged to `h` (hex of its `system/peer`), from private state. -/
+def quotaChargedTo (peer : Peer) (h : ByteArray) : IO Nat :=
+  peer.caseBQuota.atomically (do pure ((← get).byGrantee.getD (hex h) 0))
+
+/-- S-7 rev 6, "the count survives a restart": rebuild the quota from the tree — every
+marker and withdrawal the quota charged records the charged party in `charged_to`
+(and its writer in `revoked_by` / `signer`, for the sub-limit). A peer revocation bound
+because a chain names its key carries no such field (it is the key's own signed statement),
+so its share is private state only and is not rebuilt here. -/
+def rebuildQuota (store : Store) (localPeer : String) : IO QuotaState := do
+  let snap ← EntityCore.Store.treeSnapshot store
+  let mut q : QuotaState := {}
+  for (path, h) in snap do
+    let isMarker := inRevocationSubtree localPeer path
+    if isMarker || inWithdrawalSubtree localPeer path then
+      if let some e ← EntityCore.Store.getByHash store h then
+        if let some c := bytesField e "charged_to" then
+          let g := hex c
+          q := { q with byGrantee := q.byGrantee.insert g ((q.byGrantee.getD g 0) + 1) }
+          if let some r := bytesField e (if isMarker then "revoked_by" else "signer") then
+            let rk := hex r
+            q := { q with byRevoker := q.byRevoker.insert rk ((q.byRevoker.getD rk 0) + 1) }
+  pure q
+
+/-- The peer as a fresh process over the same durable store would be (S-7 rev 6's restart):
+private state rebuilt — the quota from `charged_to` — and nothing else carried over (no
+live session survives a restart, and the floor-only cache is volatile by definition). -/
+def Peer.restart (peer : Peer) : IO Peer := do
+  pure { peer with caseBQuota := ← Std.Mutex.new (← rebuildQuota peer.store peer.localPeer),
+                   revocationCache := ← Std.Mutex.new [],
+                   sessions := ← Std.Mutex.new (0, []) }
+
+-- ── S-9 sessions ─────────────────────────────────────────────────────────────
+
+/-- Record an authenticated session (S-9), so a revocation of its key can end it. -/
+def registerSession (peer : Peer) (conn : Conn) (key : ByteArray) : IO Unit := do
+  conn.remoteKey.set (some key)
+  let closer := (← conn.closer.get).getD (pure ())
+  let id ← peer.sessions.atomically (modifyGet fun (n, l) =>
+    (n, (n + 1, { id := n, key := hex key, close := closer } :: l)))
+  conn.sessionId.set (some id)
+
+/-- Forget a session that ended. -/
+def unregisterSession (peer : Peer) (conn : Conn) : IO Unit := do
+  if let some id ← conn.sessionId.get then
+    peer.sessions.atomically (modify fun (n, l) => (n, l.filter (·.id != id)))
+
+/-- S-9 (rev 4): "Binding a revocation, or a deny entry without `before`, ends every
+session with that key" — they close (§4.0's truncated close is this transport's shutdown). -/
+def endSessionsOfHex (peer : Peer) (hx : String) : IO Unit := do
+  let victims ← peer.sessions.atomically (modifyGet fun (n, l) =>
+    (l.filter (·.key == hx), (n, l.filter (·.key != hx))))
+  for v in victims do
+    try v.close catch _ => pure ()
+
+def endSessionsOf (peer : Peer) (h : ByteArray) : IO Unit := endSessionsOfHex peer (hex h)
+
+-- ── S-9: accepting a peer key revocation (post-0.8.3.25 rev 4/5/6) ───────────────
+
+/-- A `system/peer/revocation {peer, revoked_at, reason?}` that counts: `peer` names a
+`system/peer` (resolved from `included`, then the store, and REHASHED), and a signature
+over the revocation whose `signer` IS `peer` verifies against that key (S-9: "signed by
+the revoked key itself"). Answers the revoked key's hash and its `system/peer`. -/
+def verifyPeerRevocation (peer : Peer) (env : Envelope) (rev : Entity) :
+    IO (Option (ByteArray × Entity)) := do
+  if rev.typ != "system/peer/revocation" then return none
+  let some ph := bytesField rev "peer" | return none
+  if (uintField rev "revoked_at").isNone then return none
+  let some pe ← resolveHash peer env ph | return none
+  if pe.typ != "system/peer" || !baEq pe.hash ph then return none
+  -- the signature: in `included`, or already bound at the key's own slot
+  let fromInc := (findSignatures env rev.hash).filter (fun sg =>
+    (bytesField sg "signer").map (baEq · ph) == some true)
+  let bound ← match EntityCore.Identity.peerIdOf pe with
+    | some pid => EntityCore.Store.getAt peer.store ("/" ++ pid ++ "/system/signature/" ++ hex rev.hash)
+    | none => pure none
+  let cands := fromInc ++ (match bound with
+    | some sg => if (bytesField sg "signer").map (baEq · ph) == some true then [sg] else []
+    | none => [])
+  if cands.any (fun sg => EntityCore.Identity.verifySignature sg pe) then pure (some (ph, pe))
+  else pure none
+
+/-- S-9's DURABLE / EXPIRING tiers, as far as this peer's own tree shows them: the key is
+named in a policy entry (`policy/{hex}` or `policy/{peer_id}`) or a deny entry, or it
+holds or granted a STORED capability link — one bound in this peer's tree (rev 6: "the
+rule is the binding, not the directory"; content-store presence is never storage). Both
+tiers BIND (this peer discards nothing, so "may be removed later" never happens). Not
+built: "signed a statement whose S-10 floor the peer keeps" — this peer keeps no §7.8
+floor. -/
+def keyHasStoredAuthority (peer : Peer) (h : ByteArray) (pe : Entity) : IO Bool := do
+  let base := "/" ++ peer.localPeer ++ "/system/capability/policy/"
+  if (← EntityCore.Store.hashAt peer.store (base ++ hex h)).isSome then return true
+  if let some pid := EntityCore.Identity.peerIdOf pe then
+    if (← EntityCore.Store.hashAt peer.store (base ++ pid)).isSome then return true
+  if (← EntityCore.Store.hashAt peer.store (peerDenyPath peer.localPeer h)).isSome then return true
+  let snap ← EntityCore.Store.treeSnapshot peer.store
+  for (_, bh) in snap do
+    if let some e ← EntityCore.Store.getByHash peer.store bh then
+      if e.typ == "system/capability/token" then
+        let names (k : String) : Bool := (bytesField e k).map (baEq · h) == some true
+        if names "granter" || names "grantee" then return true
+  return false
+
+/-- S-9 rev 5, the second tier's last clause: the revocation arrives BESIDE a chain rooted
+at this peer that verifies here and names the key (a link's `granter` or `grantee`, or a
+multi-granter root's signer). Answers that chain's ROOT GRANTEE, whose quota it counts
+against. -/
+def chainNamesKey (peer : Peer) (env : Envelope) (h : ByteArray) : IO (Option ByteArray) := do
+  let some cap := (bytesField env.root "capability").bind (includedGet env) | return none
+  let .ok chain ← collectChain peer env cap | return none
+  if (← chainVerdictOf peer env chain) != .allow then return none
+  let names (e : Entity) : Bool :=
+    (bytesField e "granter").map (baEq · h) == some true
+    || (bytesField e "grantee").map (baEq · h) == some true
+    || (match (field e "granter").bind (fun g => mapGet g "signers") with
+        | some (.array xs) => xs.any (fun x => match x with | .bytes b => baEq b h | _ => false)
+        | _ => false)
+  if !chain.any names then return none
+  pure ((chain.getLast?).bind (fun r => bytesField r "grantee"))
+
+/-- Keep `rev` (verified, for key `h`) as S-9 decides by the authority the key holds here:
+BIND it in the grow-only subtree (durable, expiring, or a chain-named key charged to that
+chain's root grantee), or — the floor-only tier — hold it in the BOUNDED cache. Then end
+every live session with that key. -/
+def admitPeerRevocation (peer : Peer) (env : Envelope) (h : ByteArray) (pe : Entity) (rev : Entity) :
+    IO Unit := do
+  EntityCore.Store.putEntity peer.store pe
+  for sg in findSignatures env rev.hash do EntityCore.Store.putEntity peer.store sg
+  let path := peerRevocationPath peer.localPeer h
+  if (← EntityCore.Store.hashAt peer.store path).isNone then
+    let bound ← if ← keyHasStoredAuthority peer h pe then
+        EntityCore.Store.bindIfAbsent peer.store path rev
+      else match ← chainNamesKey peer env h with
+        | some rg =>
+          -- a durable write a chain made possible: charged to its root grantee (private
+          -- state only — the revocation is the key's own statement and carries no
+          -- `charged_to`); past the quota it falls to the cache.
+          if ← reserveQuota peer rg none then
+            if ← EntityCore.Store.bindIfAbsent peer.store path rev then pure true
+            else do releaseQuota peer rg none; pure false
+          else pure false
+        | none => pure false
+    if !bound && (← EntityCore.Store.hashAt peer.store path).isNone then
+      let hx := hex h
+      peer.revocationCache.atomically (modify fun l =>
+        if l.any (·.1 == hx) then l
+        else ((hx, rev) :: l).take PEER_REVOCATION_CACHE_SIZE)
+  endSessionsOf peer h
+
+/-- S-9: "a peer that receives a `system/peer/revocation` — in the `included` of ANY
+envelope, including one whose request is then refused — verifies [it]". Run on every
+inbound EXECUTE before anything can refuse it. -/
+def acceptPeerRevocations (peer : Peer) (env : Envelope) : IO Unit := do
+  for (_, e) in env.included do
+    if e.typ == "system/peer/revocation" then
+      if let some (h, pe) ← verifyPeerRevocation peer env e then
+        admitPeerRevocation peer env h pe e
+
+/-- S-9: a cached revocation is "bound if the key gains authority while cached". Asked
+after every write that can give a key authority here (`configure`, `tree:put`). -/
+def promoteCachedRevocations (peer : Peer) : IO Unit := do
+  let cached ← peer.revocationCache.atomically get
+  for (hx, rev) in cached do
+    let some h := bytesField rev "peer" | continue
+    let some pe ← EntityCore.Store.getByHash peer.store h | continue
+    if ← keyHasStoredAuthority peer h pe then
+      let _ ← EntityCore.Store.bindIfAbsent peer.store (peerRevocationPath peer.localPeer h) rev
+      peer.revocationCache.atomically (modify fun l => l.filter (·.1 != hx))
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -693,9 +1106,14 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
     | some h => h == claimedPeer
   if !helloOk then return err 401 "identity_mismatch"
   let remotePeer := EntityCore.Identity.peerEntityOfPubkey publicKey
+  -- S-9 (post-0.8.3.25 rev 4): a key that is revoked — bound, cached, or denied without
+  -- `before` — does not authenticate: 401 peer_revoked. After the proof of possession and
+  -- the binding, so the refusal is about THIS key and no one else can provoke it.
+  if ← peerKeyRevoked peer remotePeer.hash then return err 401 "peer_revoked"
   let grants ← deriveSeedGrants peer remotePeer claimedPeer
   let (token, sgn) ← mintToken peer remotePeer.hash none grants
   conn.established.set true
+  registerSession peer conn remotePeer.hash
   let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
   pure (ok grantResult [ (token.hash, token),
                          (peer.identity.identityHash, peer.identity.peerEntity),
@@ -1036,9 +1454,33 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       let path := canonPath peer.localPeer target
       if !(← callerPathAllowed peer ctx "put" path) then
         pure (err 403 "capability_denied" (some path))
+      -- S-9 (rev 5): "a `tree:put` at `system/peer/revocations/` is authorized like any
+      -- other `tree:put`" — and the subtree is grow-only (S-7's reservation). So a put
+      -- binds only a revocation that COUNTS (signed by the key it revokes, verified) at
+      -- that key's own EMPTY slot; an overwrite, a delete, a junk or misplaced entry is
+      -- 403 permission_denied, for every caller.
+      else if inPeerRevocationSubtree peer.localPeer path then do
+        let env : Envelope := { root := ctx.exec, included := ctx.included }
+        let refuse := err 403 "permission_denied"
+          (some "tree: system/peer/revocations/ binds only a key's own signed revocation, at its empty slot")
+        let entity := (entityField ctx.exec "params").bind (fun p => field p "entity")
+        match entity.map admitPut with
+        | some (.error refusal) => pure refusal
+        | some (.ok e) =>
+          if (← EntityCore.Store.hashAt peer.store path).isSome then return refuse
+          match ← verifyPeerRevocation peer env e with
+          | some (h, pe) =>
+            if path != peerRevocationPath peer.localPeer h then return refuse
+            EntityCore.Store.putEntity peer.store pe
+            if !(← EntityCore.Store.bindIfAbsent peer.store path e) then return refuse
+            peer.revocationCache.atomically (modify fun l => l.filter (·.1 != hex h))
+            endSessionsOf peer h
+            pure (ok (make "system/hash" (.bytes e.hash)))
+          | none => pure refuse
+        | none => pure (err 400 "unexpected_params" (some "put: missing entity"))
       -- S-7: the revocation set is grow-only and written only by `revoke`, so a tree
       -- put there — bind, overwrite or delete — is refused for every caller. Rev 4: the
-      -- reservation covers `system/capability/withdrawals/` too.
+      -- reservation covers `system/capability/withdrawals/` (and S-14's successions/).
       else if inGrowOnlySubtree peer.localPeer path then
         pure (err 403 "permission_denied" (some "tree: the revocation and withdrawal sets are written only by revoke"))
       else do
@@ -1060,6 +1502,11 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
              -- displaces a verified one. The refusal is 403 permission_denied (arch).
              | .ok e => do
                if ← EntityCore.Store.bindChecked peer.store path e (ctx.included.map (·.2)) then
+                 -- S-9: a deny entry WITHOUT `before` ends every session with that key;
+                 -- and any write may give a cached key authority here (bind it then).
+                 if inLocalSubtree peer.localPeer "system/peer/deny" path && (field e "before").isNone then
+                   endSessionsOfHex peer ((path.splitOn "/").getLast!)
+                 promoteCachedRevocations peer
                  pure (ok (make "system/hash" (.bytes e.hash)))
                else
                  pure (err 403 "permission_denied"
@@ -1271,38 +1718,62 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
          -- the write are ONE store step (`Store.bindIfAbsent`): a separate
          -- exists-then-bind lets two racing revokes both pass the check.
          let now ← EntityCore.Net.nowMs ()
-         let target ← resolveHash peer { root := exec, included } tokenH
-         -- The marker records who revoked (`revoked_by`, the EXECUTE's author) and, when
-         -- the token resolves, its `expires_at` (§3.6's revocation type as S-7 amends it).
-         let expiresAt := target.bind (fun t => uintField t "expires_at")
+         let env : Envelope := { root := exec, included }
+         let target ← resolveHash peer env tokenH
+         -- S-7 (rev 5): "a marker's `expires_at` is the EARLIEST `expires_at` on the
+         -- target's chain (absent only if no link has one), because the chain dies when its
+         -- first link does". The chain resolves from `included`, then the store; one that
+         -- does not resolve contributes the target's own.
+         let chainExpiry ← match target with
+           | none => pure none
+           | some t => do
+             match ← collectChain peer env t with
+             | .ok chain => pure (EntityCore.Capability.minDefined (chain.map (uintField · "expires_at")))
+             | .error _ => pure (uintField t "expires_at")
          let isMultiRoot := match target.bind (fun t => field t "granter") with
            | some (.map _) => true | _ => false
+         let a := author.getD ByteArray.empty
+         -- Rev 5/6: who a case-(b) write is CHARGED to — the chain's root grantee, or a
+         -- pre-threshold withdrawal's constituent. Case (a) charges no one.
+         let charged ← if caseB then
+             match target with
+             | some t => caseBChargedTo peer env t a
+             | none => pure none
+           else pure none
+         let chargedField : List (Value × Value) :=
+           match charged with | some c => [(.text "charged_to", .bytes c)] | none => []
          -- Rev 4: a case-(b) revoke of a multi-granter root withdraws the author's own
-         -- signature (`verifyRevokeByGranter` admitted it as a signer that signed);
-         -- everything else binds a marker.
+         -- signature (`verifyRevokeByGranter` admitted it); everything else binds a marker.
+         -- Rev 5's withdrawal type: {token, signer, revoked_at, expires_at? (the root's,
+         -- copied), charged_to? (rev 6)}.
          let (path, record) :=
            if caseB && isMultiRoot then
-             (withdrawalPath peer.localPeer tokenH (author.getD ByteArray.empty),
+             (withdrawalPath peer.localPeer tokenH a,
               make "system/capability/withdrawal"
-                (Value.map ([(.text "token", .bytes tokenH)]
-                  ++ (match author with | some a => [(.text "signer", .bytes a)] | none => [])
-                  ++ [(.text "revoked_at", .uint now)])))
+                (Value.map ([(.text "token", .bytes tokenH), (.text "signer", .bytes a),
+                             (.text "revoked_at", .uint now)]
+                  ++ (match target.bind (fun t => uintField t "expires_at") with
+                      | some e => [(.text "expires_at", .uint e)] | none => [])
+                  ++ chargedField)))
            else
              (revocationMarkerPath peer.localPeer tokenH,
               make "system/capability/revocation"
                 (Value.map ([(.text "token", .bytes tokenH), (.text "revoked_at", .uint now)]
-                  ++ (match author with | some a => [(.text "revoked_by", .bytes a)] | none => [])
-                  ++ (match expiresAt with | some e => [(.text "expires_at", .uint e)] | none => []))))
+                  ++ (match author with | some au => [(.text "revoked_by", .bytes au)] | none => [])
+                  ++ (match chainExpiry with | some e => [(.text "expires_at", .uint e)] | none => [])
+                  ++ chargedField)))
          if !caseB then
            let _ ← EntityCore.Store.bindIfAbsent peer.store path record
            return ok EntityCore.Wire.emptyParams
-         -- Case (b): reserve a unit of the author's quota first (429 and nothing written
-         -- past it), then the grow-only bind; a slot already bound writes nothing and
-         -- gives the unit back.
-         let a := author.getD ByteArray.empty
-         if !(← reserveCaseB peer a) then
-           return err 429 "rate_limited" (some "revoke: per-revoker case-(b) quota exhausted")
-         if !(← EntityCore.Store.bindIfAbsent peer.store path record) then releaseCaseB peer a
+         -- Case (b): reserve a unit charged to the root grantee (or the constituent) AND
+         -- one of the revoker's sub-limit first (429 and nothing written past either),
+         -- then the grow-only bind; a slot already bound writes nothing and gives the
+         -- units back.
+         let some c := charged
+           | return err 403 "capability_denied" (some "revoke: the target's chain does not resolve")
+         if !(← reserveQuota peer c (some a)) then
+           return err 429 "rate_limited" (some "revoke: case-(b) quota exhausted")
+         if !(← EntityCore.Store.bindIfAbsent peer.store path record) then releaseQuota peer c (some a)
          pure (ok EntityCore.Wire.emptyParams))
   | "configure" =>
     (match params.bind (fun p => textField p "peer_pattern") with
@@ -1317,6 +1788,8 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
        else match params with
             | some p => do
                 EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/capability/policy/" ++ pp) p
+                -- S-9: a key named in a policy entry now holds durable authority here.
+                promoteCachedRevocations peer
                 pure (ok EntityCore.Wire.emptyParams)
             | none => pure (err 400 "unexpected_params"))
   | other => pure (err 501 "unsupported_operation" (some s!"capability: {other}"))
@@ -1421,11 +1894,13 @@ def unregister (peer : Peer) (exec : Entity) : IO Outcome := do
                     abs ("system/capability/grants/" ++ pattern)]
     if targets.any (inGrowOnlySubtree peer.localPeer) then
       return err 403 "permission_denied" (some "unregister: the revocation and withdrawal sets are written only by revoke")
-    match ← EntityCore.Store.getAt peer.store (abs ("system/capability/grants/" ++ pattern)) with
-    | some g => do
-        EntityCore.Store.unbind peer.store (abs ("system/signature/" ++ hex g.hash))
-        EntityCore.Store.unbind peer.store (abs ("system/capability/grants/" ++ pattern))
-    | none => pure ()
+    -- Post-0.8.3.25 rev 5 (§6.2/§6.13(a)): `unregister` unbinds the manifest, the interface
+    -- and the grant at `system/capability/grants/{pattern}`, and REMOVES NO SIGNATURE — a
+    -- signature is not authority (markers are, S-7) and a verified binding is never
+    -- displaced (S-10). The landed removal deleted the signature over WHATEVER token
+    -- `grants/{pattern}` named, a path anyone holding a capability on it can rebind, so a
+    -- rebind then an unregister deleted any token's verified signature.
+    EntityCore.Store.unbind peer.store (abs ("system/capability/grants/" ++ pattern))
     EntityCore.Store.unbind peer.store (abs pattern)
     EntityCore.Store.unbind peer.store (abs ("system/handler/" ++ pattern))
     pure (ok EntityCore.Wire.emptyParams)
@@ -1819,6 +2294,9 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
   else do
     let requestId := (textField exec "request_id").getD ""
     let uri := (textField exec "uri").getD ""
+    -- S-9: a peer revocation is accepted from the `included` of ANY envelope — including
+    -- one whose request is then refused — so it is read before anything can refuse.
+    acceptPeerRevocations peer env
     let outcome ← do
       if uri == "system/protocol/connect" then connectHandler peer conn exec env.included
       else do
@@ -1871,12 +2349,37 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         let caseB ← if ← isCaseBRevoke peer addr exec then
             pure ((← verifyRevokeByGranter peer env) == .allow)
           else pure false
-        match ← (if caseB then pure .allow else verifyRequest peer env) with
+        let verdict ← if caseB then pure .allow else verifyRequest peer env
+        -- S-9: "a request it authors is 403 peer_revoked" — the revocation step of the
+        -- pinned order, so it is DEFERRED with the other validity answers below. A deny
+        -- entry with `before` applies to a request whose `issued_at` is at or before it; a
+        -- request carrying no `issued_at` (S-5 is not built here) cannot be dated, and the
+        -- authority it presents is still checked link by link.
+        let authorRevoked ← match bytesField exec "author" with
+          | some au => do
+            if ← peerKeyRevoked peer au then pure true
+            else match ← peerDenyOf peer au, uintField exec "issued_at" with
+              | some (some b), some ia => pure (decide (ia ≤ b))
+              | _, _ => pure false
+          | none => pure false
+        -- The answers verify_request DECIDED but the pinned order defers past
+        -- `check_permission` (post-0.8.3.25 rev 3 S-5: chain, scope and expiry (403), then
+        -- revocation of every link and key (403)): S-6's validity codes, S-9's
+        -- peer_revoked, L-18's capability_revoked.
+        let deferred : Option Outcome :=
+          match verdict with
+          | .expired => some (err 403 "capability_expired")
+          | .notYetValid => some (err 403 "capability_not_yet_valid")
+          | _ =>
+            if authorRevoked then some (err 403 "peer_revoked")
+            else if verdict == .revoked then some (err 403 "capability_revoked")
+            else none
+        match verdict with
         | .unresolvableGrantee => pure (err 401 "unresolvable_grantee")
         | .authnFail => pure (err 401 "authentication_failed")
         | .authzDeny => pure (err 403 "capability_denied")
         | .chainTooDeep => pure (err 400 "chain_depth_exceeded")
-        | .allow => do
+        | .allow | .expired | .notYetValid | .revoked => do
           -- (The §1.4 address gate that used to sit here has moved ABOVE the verdict —
           -- §4.7 0.8.2.6 orders it before authentication. Reaching this arm at all now
           -- means the path is local, or names no peer.)
@@ -1892,7 +2395,8 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
           | none => pure (err 400 "invalid_path" (some uri))
           | some path =>
           match ← resolveHandler peer path with
-          | none => pure (err 404 "handler_not_found" (some path))
+          -- No handler, so no scope to evaluate: a decided validity answer stands.
+          | none => pure (deferred.getD (err 404 "handler_not_found" (some path)))
           | some (pattern, _suffix) =>
             let callerCap := (bytesField exec "capability").bind (includedGet env)
             match callerCap with
@@ -1909,7 +2413,8 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               let permitted := caseB ||
                 EntityCore.Capability.checkPermission peer.localPeer granterPeer exec cap
                   (stripLocal peer pattern) declared == .allow
-              if !permitted then pure (err 403 "capability_denied") else do
+              if !permitted then pure (err 403 "capability_denied") else
+              if let some d := deferred then pure d else do
               -- §6.5 (0.8.3.13): the handler grant is validated AFTER
               -- check_permission — so a caller check_permission refuses sees one
               -- answer whatever the grant's state — and BEFORE the handler step, for
@@ -2008,8 +2513,13 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
     | some s => pure (EntityCore.Identity.ofSeed s)
     | none => EntityCore.Identity.generate
   let store ← EntityCore.Store.create
-  let caseBQuota ← Std.Mutex.new (∅ : Std.HashMap String Nat)
-  let peer : Peer := { identity, store, localPeer := identity.peerId, openGrants, conformance, caseBQuota }
+  -- S-7 rev 6: the quota is private state, rebuilt at start from `charged_to` (an empty
+  -- store here; `Peer.restart` is the same rebuild over a store that persisted).
+  let caseBQuota ← Std.Mutex.new (← rebuildQuota store identity.peerId)
+  let revocationCache ← Std.Mutex.new ([] : List (String × Entity))
+  let sessions ← Std.Mutex.new ((0 : Nat), ([] : List LiveSession))
+  let peer : Peer := { identity, store, localPeer := identity.peerId, openGrants, conformance,
+                       caseBQuota, revocationCache, sessions }
   -- local identity entity in the store (root-granter resolution)
   EntityCore.Store.putEntity store identity.peerEntity
   -- publish the 53 core types (§9.5)

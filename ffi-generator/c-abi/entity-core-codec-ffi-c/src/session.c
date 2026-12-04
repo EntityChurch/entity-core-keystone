@@ -609,7 +609,7 @@ uint64_t ec_session_counter(const ec_session_t *s, int32_t direction) {
 
 static int name_printable(const uint8_t *p, size_t len) {
     for (size_t i = 0; i < len; i++)
-        if (p[i] < 0x20 || p[i] > 0x7E) return 0;
+        if (p[i] < 0x21 || p[i] > 0x7E) return 0; /* rev 5 Q-24: no space */
     return 1;
 }
 

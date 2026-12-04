@@ -238,10 +238,14 @@ func s10RawBind(s *Store, path string, e Entity) {
 	s.mu.Unlock()
 }
 
-// §6.13 unregister, as landed: it unbinds the grant signature register created for
-// the pattern's grant, at the LOCAL slot (Q-33 asks arch to rule on it; behaviour
-// kept). Register's own bind passes the S-10 check.
-func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterRemovesIt(t *testing.T) {
+// §6.2/§6.13(a) unregister as post-0.8.3.25 rev 5 S-7 amends it: it unbinds the
+// manifest, the interface and the grant, and REMOVES NO SIGNATURE — a signature is not
+// authority (markers are) and a verified binding is never displaced (S-10). Register's
+// own bind passes the S-10 check.
+//
+// BEFORE (until rev 5, 2026-10-08): the landed text removed the grant signature at the
+// LOCAL slot (Q-33 asked arch to rule), and this test pinned that removal.
+func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterKeepsIt(t *testing.T) {
 	f := newRG(t)
 	p := f.p
 	man := mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(
@@ -267,7 +271,10 @@ func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterRemovesIt(t *testing
 	if o := (handlersHandler{p}).unregister(&dispatchCtx{exec: un}); o.status != 200 {
 		t.Fatalf("unregister: %d %q", o.status, ocCode(o))
 	}
-	if _, ok := p.store.GetAt(s10Slot(p.localPeer, g)); ok {
-		t.Error("landed §6.13: unregister removes the grant signature register created")
+	if _, ok := p.store.GetAt(s10Slot(p.localPeer, g)); !ok {
+		t.Error("rev 5: unregister removes no signature, and the grant's verified signature was removed")
+	}
+	if _, ok := p.store.GetAt(grantPathFor(p.localPeer, "app/s10")); ok {
+		t.Error("unregister must still unbind the grant")
 	}
 }

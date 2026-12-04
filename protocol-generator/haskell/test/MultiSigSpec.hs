@@ -32,9 +32,13 @@ mkMultiCap :: [ByteString] -> Word64 -> Maybe ByteString -> Entity
 mkMultiCap signers threshold parent =
   let granter =
         VMap
-          [ (VText "signers", VArray (map VBytes signers))
-          , (VText "threshold", VUInt threshold)
-          ]
+          ( [ (VText "signers", VArray (map VBytes signers))
+            , (VText "threshold", VUInt threshold)
+            ]
+              -- rev 6 (post-0.8.3.25): a required audience, the system/peer hash of
+              -- the one peer the root is valid at — here the first signer.
+              ++ [(VText "audience", VBytes a) | (a : _) <- [signers]]
+          )
       fields =
         [ (VText "granter", granter)
         , (VText "grantee", VBytes granteeHash)

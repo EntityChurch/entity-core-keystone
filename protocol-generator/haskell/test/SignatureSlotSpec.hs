@@ -202,7 +202,9 @@ spec = describe "S-10 (post-0.8.3.25 rev 4): a signature is bound at its slot on
   -- signature: a verified signature over the same grant at ANOTHER signer's slot
   -- survives. (Landed §6.13: unregister removes the grant signature it created; that
   -- is left as is, Q-33.)
-  it "(10) register binds a verifying grant signature; unregister removes only its own (guard)" $ do
+  -- Re-pointed 2026-10-08 (post-0.8.3.25 rev 5, §6.2/§6.13(a)): unregister removes NO
+  -- signature — its own grant's signature now stays bound too (ownAfter).
+  it "(10) register binds a verifying grant signature; unregister removes no signature (rev 5)" $ do
     h <- newH False
     st0 <- registerApp h "s10" []
     let grantPath = relPath h "system/capability/grants/app/s10"
@@ -220,7 +222,7 @@ spec = describe "S-10 (post-0.8.3.25 rev 4): a signature is bound at its slot on
         ownAfter <- boundAt h own
         otherAfter <- boundAt h other
         (st0, ownBound, fst r, rStatus u, ownAfter, otherAfter)
-          `shouldBe` (200, Just (entHash (signEntity (hOwner h) g)), 200, 200, Nothing, Just (entHash (signEntity (hClient h) g)))
+          `shouldBe` (200, Just (entHash (signEntity (hOwner h) g)), 200, 200, Just (entHash (signEntity (hOwner h) g)), Just (entHash (signEntity (hClient h) g)))
 
   -- (11)-(13) The verdict itself, over a slot whose current binding is given — the
   -- reclaim case cannot be reached through the store once the check is in place.

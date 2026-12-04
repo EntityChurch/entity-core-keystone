@@ -85,7 +85,11 @@ groupRoot signers k grantee grants =
     "system/capability/token"
     ( VMap
         [ ( VText "granter"
-          , VMap [(VText "signers", VArray (map (VBytes . idIdentityHash) signers)), (VText "threshold", VUInt k)]
+          , VMap
+              ( [(VText "signers", VArray (map (VBytes . idIdentityHash) signers)), (VText "threshold", VUInt k)]
+                  -- rev 6 (re-pointed 2026-10-08): the required audience, the first signer.
+                  ++ [(VText "audience", VBytes (idIdentityHash a)) | (a : _) <- [signers]]
+              )
           )
         , (VText "grantee", VBytes (idIdentityHash grantee))
         , (VText "grants", VArray grants)
@@ -266,7 +270,8 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
           bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g] ++ peers [w, hClient h]
       sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (200, Nothing)
       sc <$> revokeB h (hClient h) g bundle `shouldReturn` (200, Nothing)
-      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_denied")
+      -- L-18 (re-pointed 2026-10-08): a withdrawal-killed root is capability_revoked.
+      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_revoked")
 
     it "[RED] 2-of-3 signed by all three: one withdrawal leaves it valid, a second kills it" $ do
       h <- newH True
@@ -275,7 +280,7 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       sc <$> revokeB h (hClient h) g bundle `shouldReturn` (200, Nothing)
       sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (200, Nothing)
       sc <$> revokeB h x g bundle `shouldReturn` (200, Nothing)
-      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_denied")
+      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_revoked")
 
     it "[RED] M6: the local peer listed but NOT signed -> Deny, even with threshold met by others" $ do
       let local = identOf 0xD1
@@ -390,12 +395,12 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
           bundle = cBundle c ++ peers [hClient h]
       echoBy h w (cLink c) bundle `shouldReturn` (200, Nothing)
       sc <$> revokeB h (hClient h) (cLink c) (cBundle c) `shouldReturn` (200, Nothing)
-      echoBy h w (cLink c) bundle `shouldReturn` (403, Just "capability_denied")
+      echoBy h w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")
       let rel = "system/capability/revocations/" <> hexOf (entHash (cLink c))
       sc <$> unreg h rel `shouldReturn` (403, Just "permission_denied")
       getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isJust)
-      echoBy h w (cLink c) bundle `shouldReturn` (403, Just "capability_denied")
-      echoBy h v (cLink2 c) (bundle ++ peers [v]) `shouldReturn` (403, Just "capability_denied")
+      echoBy h w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")
+      echoBy h v (cLink2 c) (bundle ++ peers [v]) `shouldReturn` (403, Just "capability_revoked")
 
     it "[RED] unregister naming a withdrawal (and the bare withdrawals/ base): 403, withdrawal intact, the root stays dead" $ do
       h <- newH True
@@ -407,4 +412,4 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       sc <$> unreg h rel `shouldReturn` (403, Just "permission_denied")
       sc <$> unreg h "system/capability/withdrawals" `shouldReturn` (403, Just "permission_denied")
       getAt h (withdrawalPath h g (hClient h)) >>= (`shouldSatisfy` isJust)
-      echoBy h w g bundle `shouldReturn` (403, Just "capability_denied")
+      echoBy h w g bundle `shouldReturn` (403, Just "capability_revoked")

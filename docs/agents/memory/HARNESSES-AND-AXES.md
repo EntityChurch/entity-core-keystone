@@ -768,7 +768,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `ORACLE`; only the check-set gate further down said otherwise. Fixed: `REFPEER` forwarded at all five
   `podman run` sites and exported; the header says `OVERRIDDEN: ORACLE=…` and names `REFPEER`; `refpeer.sh`
   echoes the binary it starts, so `grep 'refpeer: starting' output/scratch/census-logs/<peer>.log` is the
-  evidence. **The class is the 2026-09-06 one recurring on the next variable:** every env override is a
+  evidence. **It recurred 2026-10-08 in a second shape** — a hand-written candidate script outside the cohort
+  runner set `ORACLE` only — **so the REFPEER half is now a check, not prose:** `refpeer.sh` defaults the
+  reference peer to the directory `ORACLE` came from, and warns `mixed oracle` when an explicit `REFPEER` points
+  elsewhere. Proved by a run with only `ORACLE` set to a candidate: `refpeer: starting …/s4-oracles-cand5/entity-peer`. **The class is the 2026-09-06 one recurring on the next variable:** every env override is a
   boundary crossing, and the discriminator is OUTPUT that names what actually ran — not the command line that
   asked for it. `oracle-bootstrap.sh` gained `ORACLE_OUT` for the same reason (a candidate built beside the
   pin, never over it). **Benign noise to recognise, not chase:** a candidate build prints `go: … cannot find

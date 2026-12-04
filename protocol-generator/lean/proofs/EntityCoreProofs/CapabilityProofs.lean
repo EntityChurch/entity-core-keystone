@@ -326,42 +326,84 @@ theorem grantSubset_trans (hid : IdPatternTrans) (lp fA fB fC : String) (A B C :
          scopeSubset_trans .id hid lp lp lp _ _ _ h1p h2p⟩,
         attenuationSubset_trans A B C h1c h2c⟩
 
-/-- **T5a, the entity-level security theorem.** §5.6 attenuation composes along a
-delegation chain: if entity `A` is an attenuation of granter `B` (in frames
-fA/fB), and `B` of granter `C` (fB/fC), then `A` is an attenuation of `C`
-(fA/fC). Grant coverage composes via `grantSubset_trans` through
-`all_any_compose`; the expiry bound composes by transitivity of `≤` in the
-finite-or-∞ lattice (a finite parent forbids an infinite child). Hence a leaf
-capability's effective authority is a subset of the root's — delegation never
-broadens.
+/-- **T5a, grant coverage composes.** If every grant of `A` is covered by a grant of `B`
+(frames fA/fB), and every grant of `B` by one of `C` (fB/fC), then every grant of `A` is
+covered by one of `C` (fA/fC) — via `grantSubset_trans` through `all_any_compose`. Hence a
+leaf capability's GRANTS are a subset of the root's — delegation never broadens scope.
 
 CONDITIONAL ON `IdPatternTrans` since F50 (0.8.2.16) typed `scope_subset`: the two
 ID-scope dimensions compose through §3.6's literal matcher, whose transitivity this
-file carries as a hypothesis rather than deriving. The path dimensions and the whole
-expiry half are unconditional. See `IdPatternTrans` for the argument that the
-hypothesis holds and for why it is not discharged here. -/
+file carries as a hypothesis rather than deriving. See `IdPatternTrans`. -/
+theorem grantsCovered_trans (hid : IdPatternTrans) (lp fA fB fC : String)
+    (A B C : EntityCore.Model.Entity)
+    (h1 : grantsCovered lp fA fB A B = true) (h2 : grantsCovered lp fB fC B C = true) :
+    grantsCovered lp fA fC A C = true := by
+  unfold grantsCovered at h1 h2 ⊢
+  exact all_any_compose
+    (R_AB := fun c p => grantSubset lp fA fB c p)
+    (R_BC := fun c p => grantSubset lp fB fC c p)
+    (R_AC := fun c p => grantSubset lp fA fC c p)
+    (fun x y z hxy hyz => grantSubset_trans hid lp fA fB fC x y z hxy hyz)
+    h1 h2
+
+/-- S-8's `expires_at` rule composes ONLY THROUGH A MIDDLE LINK THAT HAS ONE. Since
+2026-10-08 (post-0.8.3.25 rev 5) an absent `expires_at` is "not a later value": a child
+with none is accepted under a finite parent. So `A.exp = 100, B.exp = ∅, C.exp = 50`
+passes both edges and `A.exp ≤ C.exp` fails — the expiry half of T5a is no longer an
+unconditional transitivity, and this theorem states the exact condition under which it
+still is. The chain is nevertheless bounded by every ancestor's expiry, by a different
+route: `walk` checks `temporalOk` on EVERY link (`walk_allow_link_facts`), so a leaf is
+dead whenever any ancestor is — which is the text's own justification ("the link is dead
+when its parent is, because every link is checked"). -/
+theorem expiryNotLater_trans (A B C : EntityCore.Model.Entity)
+    (hB : EntityCore.Model.uintField B "expires_at" = none →
+      EntityCore.Model.uintField A "expires_at" = none ∨ EntityCore.Model.uintField C "expires_at" = none)
+    (h1 : expiryNotLater A B = true) (h2 : expiryNotLater B C = true) :
+    expiryNotLater A C = true := by
+  unfold expiryNotLater at h1 h2 ⊢
+  cases hc : EntityCore.Model.uintField C "expires_at" with
+  | none => rfl
+  | some ce =>
+    cases ha : EntityCore.Model.uintField A "expires_at" with
+    | none => rfl
+    | some ae =>
+      cases hb : EntityCore.Model.uintField B "expires_at" with
+      | none =>
+        rcases hB hb with h | h
+        · rw [ha] at h; exact absurd h (by simp)
+        · rw [hc] at h; exact absurd h (by simp)
+      | some be =>
+        rw [ha, hb] at h1; rw [hb, hc] at h2
+        simp only [decide_eq_true_eq] at h1 h2 ⊢
+        exact UInt64.le_trans h1 h2
+
+/-- §5.6 + S-8 attenuation composes along a delegation chain under `expiryNotLater_trans`'s
+condition on the middle link. Grant coverage composes unconditionally (`grantsCovered_trans`);
+the expiry half needs the middle link to carry an `expires_at` whenever both ends do (see
+`expiryNotLater_trans` for why, and for what bounds the chain without it). -/
 theorem isAttenuated_trans (hid : IdPatternTrans) (lp fA fB fC : String)
     (A B C : EntityCore.Model.Entity)
+    (hB : EntityCore.Model.uintField B "expires_at" = none →
+      EntityCore.Model.uintField A "expires_at" = none ∨ EntityCore.Model.uintField C "expires_at" = none)
     (h1 : isAttenuated lp fA fB A B = true) (h2 : isAttenuated lp fB fC B C = true) :
     isAttenuated lp fA fC A C = true := by
   unfold isAttenuated at h1 h2 ⊢
   simp only [Bool.and_eq_true] at h1 h2 ⊢
-  obtain ⟨h1g, h1e⟩ := h1
-  obtain ⟨h2g, h2e⟩ := h2
-  refine ⟨?_, ?_⟩
-  · exact all_any_compose
-      (R_AB := fun c p => grantSubset lp fA fB c p)
-      (R_BC := fun c p => grantSubset lp fB fC c p)
-      (R_AC := fun c p => grantSubset lp fA fC c p)
-      (fun x y z hxy hyz => grantSubset_trans hid lp fA fB fC x y z hxy hyz)
-      h1g h2g
-  · -- expiry: A.exp ≤ B.exp ≤ C.exp in the {finite < ∞} lattice ⇒ A.exp ≤ C.exp.
-    -- `none` = ∞ = top; a finite parent (some) forbids an infinite child (none).
-    split at h1e <;> split at h2e <;> split <;> simp_all <;>
-      exact UInt64.le_trans (by assumption) (by assumption)
+  exact ⟨grantsCovered_trans hid lp fA fB fC A B C h1.1 h2.1,
+         expiryNotLater_trans A B C hB h1.2 h2.2⟩
+
+/-- The relaxation is real, not an artefact of the statement: a child with NO `expires_at`
+under a parent that has one passes S-8's expiry half (rev 5). -/
+theorem expiryNotLater_absent_child (child parent : EntityCore.Model.Entity)
+    (hc : EntityCore.Model.uintField child "expires_at" = none) :
+    expiryNotLater child parent = true := by
+  unfold expiryNotLater; rw [hc]; split <;> simp_all
 
 #print axioms grantSubset_trans
+#print axioms grantsCovered_trans
+#print axioms expiryNotLater_trans
 #print axioms isAttenuated_trans
+#print axioms expiryNotLater_absent_child
 
 -- ── T4: verdict factoring & time-stability ───────────────────────────────────
 
@@ -393,18 +435,21 @@ theorem verifyChain_time_stable (rc : ResolvedChain) (lp : String) (n₁ n₂ : 
   unfold verifyChain
   rw [walk_time_stable lp n₁ n₂ rc.links 0 h]
 
-/-- Corollary: a chain with NO temporal bounds (`not_before`/`expires_at` absent
-on every link) yields a verdict fully independent of `now`. Time only ever
-matters at an actual TTL boundary — confirming A-LEAN-1's reading that the
-verdict's apparent time-dependence is entirely localized to declared expiries. -/
+/-- Corollary: a chain with NO temporal bounds (`not_before`/`expires_at`/`created_at`
+absent on every link) yields a verdict fully independent of `now`. Time only ever
+matters at an actual interval boundary — confirming A-LEAN-1's reading that the
+verdict's apparent time-dependence is entirely localized to declared bounds.
+(2026-10-08: S-8 makes `created_at` the interval's start when `not_before` is absent, so
+a future-dated link is not yet valid; the hypothesis gained that third field.) -/
 theorem verifyChain_time_independent (rc : ResolvedChain) (lp : String) (n₁ n₂ : UInt64)
     (h : ∀ link ∈ rc.links,
       EntityCore.Model.uintField link.entity "not_before" = none ∧
-      EntityCore.Model.uintField link.entity "expires_at" = none) :
+      EntityCore.Model.uintField link.entity "expires_at" = none ∧
+      EntityCore.Model.uintField link.entity "created_at" = none) :
     verifyChain rc lp n₁ = verifyChain rc lp n₂ :=
   verifyChain_time_stable rc lp n₁ n₂ (fun link hl => by
-    obtain ⟨hnb, hex⟩ := h link hl
-    simp [temporalOk, hnb, hex])
+    obtain ⟨hnb, hex, hcr⟩ := h link hl
+    simp [temporalOk, linkValidity, intervalValidity, hnb, hex, hcr])
 
 -- ── T5b: termination & the depth pre-check ───────────────────────────────────
 -- `walk`/`verifyChain` are accepted as TOTAL `def`s (structural recursion on the
@@ -449,7 +494,7 @@ theorem multiSigRootOk_quorum (signers : List ResolvedSigner) (k : Nat) (pn : Bo
 #print axioms multiSigRootOk_quorum
 
 -- ── The verdict ENFORCES the per-edge check (the bridge to the security heart) ─
--- isAttenuated_trans says the §5.6 check COMPOSES *if applied per edge*. These
+-- grantsCovered_trans says the §5.6 grant check COMPOSES *if applied per edge*. These
 -- close the loop: an `allow` verdict PROVABLY means every adjacent edge passed
 -- `edgeOk` (which contains `isAttenuated`). Step + bridge ⇒ leaf ⊆ root is then a
 -- mechanical fold over the chain (reflexivity base below).
@@ -479,7 +524,7 @@ theorem walk_allow_cons (lp : String) (now : UInt64) (d : Nat)
 /-- The leaf's immediate delegation is genuinely attenuated: an allowed chain whose
 leaf is granted by a resolvable granter has `isAttenuated` holding between leaf and
 its parent under their §5.5a granter frames. (Combine with `walk_allow_cons` +
-`isAttenuated_trans` to fold to leaf ⊆ root.) -/
+`grantsCovered_trans` to fold to leaf ⊆ root.) -/
 theorem walk_allow_leaf_attenuated (lp : String) (now : UInt64) (d : Nat)
     (child parent : ResolvedLink) (rest : List ResolvedLink) (cf pf : String)
     (hcf : child.granterPeer = some cf) (hpf : parent.granterPeer = some pf)
@@ -612,15 +657,21 @@ theorem grantSubset_refl (hidr : IdPatternRefl) (lp f : String) (g : Grant)
          scopeSubset_refl .id hidr _ _ (by intro h; exact ScopeKind.noConfusion h)⟩,
         attenuationSubset_refl g hm.2.2.2.1 hm.2.2.2.2⟩
 
+theorem grantsCovered_refl (hidr : IdPatternRefl) (lp f : String)
+    (e : EntityCore.Model.Entity) (hm : entityMatchable lp f e) :
+    grantsCovered lp f f e e = true := by
+  unfold grantsCovered
+  rw [List.all_eq_true]; intro x hx; rw [List.any_eq_true]
+  exact ⟨x, hx, grantSubset_refl hidr lp f x (hm x hx)⟩
+
 theorem isAttenuated_refl (hidr : IdPatternRefl) (lp f : String)
     (e : EntityCore.Model.Entity) (hm : entityMatchable lp f e) :
     isAttenuated lp f f e e = true := by
   unfold isAttenuated
   rw [Bool.and_eq_true]
-  refine ⟨?_, ?_⟩
-  · rw [List.all_eq_true]; intro x hx; rw [List.any_eq_true]
-    exact ⟨x, hx, grantSubset_refl hidr lp f x (hm x hx)⟩
-  · split <;> first | rfl | simp_all | exact decide_eq_true (UInt64.le_refl _)
+  refine ⟨grantsCovered_refl hidr lp f e hm, ?_⟩
+  unfold expiryNotLater
+  split <;> first | rfl | simp_all | exact decide_eq_true (UInt64.le_refl _)
 
 -- ── Edge-frame extraction ────────────────────────────────────────────────────
 
@@ -640,13 +691,19 @@ theorem edgeOk_atten (lp : String) (d : Nat) (child parent : ResolvedLink)
 -- ── THE CAPSTONE: an allowed chain has leaf authority ⊆ root authority ────────
 
 /-- **End-to-end verdict soundness.** If the §5.5 walk allows a chain (leaf at the
-head, root at the tail), then the leaf entity is provably an `isAttenuated`
-attenuation of the root entity, under their respective §5.5a granter frames. The
-verdict cannot return `allow` for a chain whose leaf broadens the root's
-authority — `walk_allow_cons` extracts each edge's `isAttenuated`, and
-`isAttenuated_trans` folds them. Combined with `verifyChain`'s root-granter-local
-check, this is the closed statement of "a requester only ever wields authority the
-local peer actually delegated."
+head, root at the tail), then the leaf's GRANTS are provably covered by the root's
+(`grantsCovered`), under their respective §5.5a granter frames. The verdict cannot
+return `allow` for a chain whose leaf broadens the root's scope — `walk_allow_cons`
+extracts each edge's `isAttenuated`, whose grant half `grantsCovered_trans` folds.
+Combined with `verifyChain`'s root-granter-local check, this is the closed statement of
+"a requester only ever wields authority the local peer actually delegated."
+
+THE CONCLUSION NARROWED FROM `isAttenuated` TO `grantsCovered` ON 2026-10-08, and that is
+S-8 (post-0.8.3.25 rev 5), not a weakening of the check: an absent `expires_at` under a
+finite parent is now accepted, so the expiry half does not fold leaf-to-root
+(`expiryNotLater_trans` states when it does). Time is bounded instead per link —
+`walk_allow_link_facts` gives `temporalOk` on EVERY link of an allowed chain, so the leaf
+is valid only while every ancestor is.
 
 THE THREE NEW HYPOTHESES ARE THE F50/RULE-F BOUNDARY REACHING THE CAPSTONE, and each
 is only used where it is needed. `IdPatternTrans` and `IdPatternRefl` are the two
@@ -664,13 +721,13 @@ theorem allowed_chain_leaf_atten_root (hid : IdPatternTrans) (hidr : IdPatternRe
     walk lp now d (leaf :: rest) = .allow → leaf.granterPeer = some lf →
     (∀ l ∈ (leaf :: rest), ∀ f, l.granterPeer = some f → entityMatchable lp f l.entity) →
     ∃ root rf, (leaf :: rest).getLast? = some root ∧ root.granterPeer = some rf ∧
-      isAttenuated lp lf rf leaf.entity root.entity = true := by
+      grantsCovered lp lf rf leaf.entity root.entity = true := by
   intro rest
   induction rest with
   | nil =>
     intro leaf _ lf _ hlf hm
     exact ⟨leaf, lf, rfl, hlf,
-      isAttenuated_refl hidr lp lf leaf.entity (hm leaf (List.mem_cons_self ..) lf hlf)⟩
+      grantsCovered_refl hidr lp lf leaf.entity (hm leaf (List.mem_cons_self ..) lf hlf)⟩
   | cons snd tl ih =>
     intro leaf d lf hwalk hlf hm
     obtain ⟨hedge, hwalk'⟩ := walk_allow_cons lp now d leaf snd tl hwalk
@@ -679,7 +736,9 @@ theorem allowed_chain_leaf_atten_root (hid : IdPatternTrans) (hidr : IdPatternRe
     rw [hlf] at hcf; injection hcf with hcfeq; subst hcfeq
     -- recurse on the tail chain (snd :: tl), whose leaf is snd with frame pf
     obtain ⟨root, rf, hlast, hrf, hsnd⟩ := ih snd (d + 1) pf hwalk' hpf (fun l hl f hf => hm l (List.mem_cons_of_mem _ hl) f hf)
-    refine ⟨root, rf, ?_, hrf, isAttenuated_trans hid lp lf pf rf leaf.entity snd.entity root.entity hatten hsnd⟩
+    have hcov : grantsCovered lp lf pf leaf.entity snd.entity = true := by
+      unfold isAttenuated at hatten; simp only [Bool.and_eq_true] at hatten; exact hatten.1
+    refine ⟨root, rf, ?_, hrf, grantsCovered_trans hid lp lf pf rf leaf.entity snd.entity root.entity hcov hsnd⟩
     -- getLast? (leaf :: snd :: tl) = getLast? (snd :: tl)
     rw [List.getLast?_cons_cons] at *; exact hlast
 
@@ -690,6 +749,7 @@ theorem allowed_chain_leaf_atten_root (hid : IdPatternTrans) (hidr : IdPatternRe
 #print axioms matchesScope_excl_override
 #print axioms matchesScope_id_excl_override
 #print axioms matchesIdPattern_literal
+#print axioms grantsCovered_refl
 #print axioms isAttenuated_refl
 #print axioms edgeOk_atten
 #print axioms allowed_chain_leaf_atten_root

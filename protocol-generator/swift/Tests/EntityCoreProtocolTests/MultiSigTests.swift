@@ -25,6 +25,8 @@ final class MultiSigTests: XCTestCase {
         let granter = CBORValue.textMap([
             ("signers", .array(signers.map { .bytes($0.identityHash) })),
             ("threshold", .uint(threshold)),
+            // rev 6: `audience` (system/hash) — the local peer, the one place it is valid.
+            ("audience", .bytes(id1.identityHash)),
         ])
         var fields: [(String, CBORValue)] = [
             ("granter", granter),

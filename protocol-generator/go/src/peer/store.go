@@ -63,6 +63,11 @@ type Store struct {
 
 	treeConsumers    []func(TreeEvent)
 	contentConsumers []func(ContentEvent)
+
+	// peerRevCache is S-9's bounded cache of floor-only peer revocations. It lives
+	// beside the tree because it is "consulted wherever the subtree is": every reader
+	// of system/peer/revocations/ reads it through peerRevocationHeld.
+	peerRevCache revCache
 }
 
 // NewStore constructs an empty store.
@@ -278,6 +283,21 @@ func (s *Store) GetAt(path string) (Entity, bool) {
 	e, ok := s.content[h]
 	s.mu.RUnlock()
 	return e, ok
+}
+
+// BoundEntities snapshots every entity bound at a path under prefix (any depth).
+func (s *Store) BoundEntities(prefix string) []Entity {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Entity
+	for path, h := range s.tree {
+		if startsWith(prefix, path) {
+			if e, ok := s.content[h]; ok {
+				out = append(out, e)
+			}
+		}
+	}
+	return out
 }
 
 // Listing returns a one-level listing under prefix (a path; a trailing "/" is

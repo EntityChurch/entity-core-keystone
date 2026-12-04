@@ -238,6 +238,12 @@ extension Peer {
         guard let remotePeer = try? Model.make(type: "system/peer", fields: [
             ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
         ]) else { return fallbackError() }
+        // S-9: a key that is revoked (bound, or held in the cache), or denied without
+        // `before`: its authenticate is 401 peer_revoked — after the proof, so only the
+        // key's holder learns it; a revocation carried in THIS envelope was taken in first.
+        if await isKeyRevoked(remotePeer.hash) {
+            return connectRefusal(requestID, 401, "peer_revoked")
+        }
         // The stored remote id is the PRESENTED one, which is canonical by construction
         // (step 7 / step 3's place refused every other form) — there is no
         // canonicalize-on-acceptance any more (0.8.3.21).
@@ -420,9 +426,26 @@ extension Peer {
             // S-7: the revocation set is grow-only and written only by `revoke`, so a tree
             // put there — bind, overwrite or delete — is refused for every caller. Rev 4:
             // the withdrawal set (`system/capability/withdrawals/`) likewise.
-            if inGrowOnlySubtree(canon) {
+            if inRevocationSubtree(canon) || inWithdrawalSubtree(canon) {
                 return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
                                          message: "tree: the revocation and withdrawal sets are written only by revoke")
+            }
+            // S-9: `system/peer/revocations/` is grow-only too, but a put there "is authorized
+            // like any other tree:put" — so a put that CREATES the entry for a key, carrying
+            // that key's own verified revocation, binds; an overwrite, a delete, or anything
+            // else is 403 permission_denied (as is `system/peer/successions/`, reserved).
+            var peerRevocation: (peer: [UInt8], sig: Entity, key: Entity)?
+            if inGrowOnlySubtree(canon) {
+                let refuse = { [self] in
+                    try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
+                                      message: "tree: the reserved grow-only subtrees are never overwritten or deleted")
+                }
+                let prefix = "/" + localPeerID + "/system/peer/revocations/"
+                guard canon.hasPrefix(prefix), !(await store.isBound(path: canon)),
+                      let raw = params(ctx.execute)?.mapValue("entity"), case let .admitted(e) = admitPut(raw),
+                      let v = await verifiedRevocation(e, included: ctx.included),
+                      canon == peerRevocationPath(v.peer) else { return try refuse() }
+                peerRevocation = v
             }
             // params is a system/tree/put-request: the entity to bind lives at
             // params.data.entity (§6.3); expected_hash drives §3.9 CAS.
@@ -467,6 +490,19 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
                                          message: "tree: a signature slot binds only a signature that verifies for that signer and target, and never displaces a verified one")
             }
+            // S-9: binding a revocation, or a deny entry without `before`, ends every session
+            // with that key; a write may also give a cached revocation's key authority.
+            if let v = peerRevocation {
+                await store.putEntity(v.key)
+                dropFromCache(HashKey(v.peer))
+                endSessions(of: v.peer)
+            }
+            let denyPrefix = "/" + localPeerID + "/system/peer/deny/"
+            if canon.hasPrefix(denyPrefix), entity.type == "system/peer/deny", let peer = entity.data.bytesAt("peer"),
+               canon == peerDenyPath(peer), entity.data.uintAt("before") == nil {
+                endSessions(of: peer)
+            }
+            await promoteCachedRevocations()
             // §6.3 put result: the bound entity's hash.
             let result = try Model.make(type: "system/hash", data: .bytes(entity.contentHash ?? []))
             return try okResponse(requestID: requestID, result: result)

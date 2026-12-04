@@ -289,7 +289,7 @@ tokens, ML-KEM-768 per FIPS 203. Token processing, as revision 4's §4.0 now wri
 | `ec_session_open(session, ct, ct_len, out_type, body, body_cap, body_len)` | Decrypt one ciphertext (without its length prefix) under the next receive nonce; strip trailing zeros; return the type and body. **Opening a `REKEY` calls `Rekey()` on the receive cipher state after decrypting it.** A tag failure, an all-zero plaintext, an unknown type, a `REKEY` or `CLOSE` with a non-empty body, anything after a `CLOSE`, a key's 2¹⁶-th message that is not a `REKEY`, or `ct_len` < 17 → `EC_SESSION_FAILED` (terminal, as above). |
 | `ec_session_key_uses(session, direction)` | Messages the **current** key in that direction has protected (`0` after the handshake and after each `Rekey()`), so the host knows when to send `REKEY`; it also owns the 10-minute bound, since the library holds no clock. |
 | `ec_session_counter(session, direction)` | Messages carried in that direction (the nonce, which continues across `Rekey()`), so the host can enforce the 2⁶⁴ − 1 bound and its replacement policy. |
-| `ec_offer_encode` / `ec_offer_parse` | The flight-1 offer: `"ECS" 0x01 ‖ n ‖ n × (len ‖ name)`, with the malformed-offer rules (n 1–16, names 1–64 printable ASCII, no duplicates). Parse reports bytes consumed. |
+| `ec_offer_encode` / `ec_offer_parse` | The flight-1 offer: `"ECS" 0x01 ‖ n ‖ n × (len ‖ name)`, with the malformed-offer rules (n 1–16, names 1–64 bytes in `0x21`–`0x7E`, no duplicates). Parse reports bytes consumed. |
 
 **Test-only.** `ec_session_new_seeded(role, prologue, prologue_len, x25519_ephemeral32, mlkem_seed64,
 encaps_coins32, out_session)` replaces the CSPRNG for known-answer vectors. It is compiled only when the
@@ -331,8 +331,8 @@ when the two were written, and is settled here):
   value no counter reaches — never `0`, which reads as a fresh session.
 - **Offer codec.** Encode: a `NULL` pointer → `EC_INVALID_ARGUMENT`; a rule violation (count, length,
   non-printable, duplicate) → `EC_ENCODE_ERROR`. Parse: any violation or truncation → `EC_DECODE_ERROR`; trailing
-  bytes are left unread and reported through `consumed`. *Printable ASCII* is `0x20`–`0x7E`, space included ⚑ (the
-  core text does not say; a stricter reading is `0x21`–`0x7E`). A duplicate is a byte-equal name.
+  bytes are left unread and reported through `consumed`. A name's bytes are `0x21`–`0x7E`: printable
+  ASCII **without the space**, so no reader trims one (core revision 5 settled it; this ABI accepted `0x20` before). A duplicate is a byte-equal name.
 - **The empty payloads are still processed**: message 1's `EncryptAndHash(empty)` is a `MixHash` of nothing and
   moves `h`; message 2's carries a 16-byte tag. Skipping either is the most likely way an implementation diverges.
 - **The ek check runs where the ek is read** (the responder's `ec_session_read_handshake` of `M1`), so every refusal

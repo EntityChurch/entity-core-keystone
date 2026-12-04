@@ -70,15 +70,22 @@ let link ?parent ?(extra = []) (granter : Identity.t) (grantee : Identity.t) =
   in
   (t, Identity.sign_entity granter t)
 
-(* A K-of-N root (§3.6 M3) over [signers], granted to [grantee], signed by [signed_by]. *)
-let group_root ?(extra = []) ~(signers : Identity.t list) ~threshold ~(grantee : Identity.t) (signed_by : Identity.t list) =
+(* A K-of-N root (§3.6 M3) over [signers], granted to [grantee], signed by [signed_by].
+   Rev 6 (S-7 "A multi-granter root", M6): the root carries `audience`, a system/hash --
+   the system/peer of the one peer at which it is valid. [?audience] defaults to the
+   FIRST signer, and every fixture in this file lists the local peer first, so each root
+   here is addressed to the peer under test. (Re-pointed 2026-10-08: these fixtures
+   carried no audience, which rev 6 refuses.) *)
+let group_root ?audience ?(extra = []) ~(signers : Identity.t list) ~threshold ~(grantee : Identity.t) (signed_by : Identity.t list) =
+  let audience = match audience, signers with Some a, _ -> Some a | None, s :: _ -> Some s | None, [] -> None in
   let r =
     Model.make ~typ:"system/capability/token"
       (Cbor.Map
          ([ (Cbor.Text "granter",
              Cbor.Map
-               [ (Cbor.Text "signers", Cbor.Array (List.map (fun i -> Cbor.Bytes (h i)) signers));
-                 (Cbor.Text "threshold", Cbor.Uint threshold) ]);
+               ([ (Cbor.Text "signers", Cbor.Array (List.map (fun i -> Cbor.Bytes (h i)) signers));
+                  (Cbor.Text "threshold", Cbor.Uint threshold) ]
+                @ match audience with Some a -> [ (Cbor.Text "audience", Cbor.Bytes (h a)) ] | None -> []));
             (Cbor.Text "grantee", Cbor.Bytes (h grantee)); (Cbor.Text "grants", Cbor.Array all_grants) ]
           @ extra))
   in
@@ -243,8 +250,13 @@ let w ~check =
   check "G5 the withdrawal is unchanged after the refused puts"
     (Store.hash_at p.Peer.store ~path:(withdrawal_path p r.Model.hash (h a)) = before);
   (* N: the count. *)
+  (* Full verification is the chain AND not revoked (§5.1). Re-pointed 2026-10-08 (rev 5/6):
+     a withdrawal is now read by is_revoked's count -- a withdrawal-killed root answers
+     capability_revoked, not capability_denied -- so the chain walk alone no longer sees it. *)
   let verify cap inc_l =
-    try Capability.verify_capability_chain ~local_peer:lp ~store:p.Peer.store cap (inc inc_l) = Capability.Allow
+    try
+      Capability.verify_capability_chain ~local_peer:lp ~store:p.Peer.store cap (inc inc_l) = Capability.Allow
+      && not (Capability.is_revoked ~local_peer:lp ~store:p.Peer.store cap (inc inc_l))
     with Capability.Unresolvable_grantee -> false
   in
   (* R was signed by exactly threshold (L, A); A has withdrawn -> dead. *)

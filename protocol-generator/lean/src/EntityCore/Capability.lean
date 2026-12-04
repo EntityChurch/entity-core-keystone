@@ -497,17 +497,33 @@ def grantSubset (localPeer childFrame parentFrame : String) (child parent : Gran
       scopeSubset .id localPeer localPeer cp pp)
   && attenuationSubset child parent
 
-/-- §5.6 attenuation: every child grant is covered by some parent grant, and the
-child's expiry does not exceed the parent's (a finite parent forbids an infinite
-child). -/
-def isAttenuated (localPeer childFrame parentFrame : String) (child parent : Entity) : Bool :=
+/-- §5.6 grant coverage: every child grant is covered by some parent grant. -/
+def grantsCovered (localPeer childFrame parentFrame : String) (child parent : Entity) : Bool :=
   let cg := grantsOfToken child
   let pg := grantsOfToken parent
   cg.all (fun c => pg.any (fun p => grantSubset localPeer childFrame parentFrame c p))
-  && (match uintField parent "expires_at", uintField child "expires_at" with
-      | some _,  none    => false
-      | some pe, some ce => ce ≤ pe
-      | none,    _       => true)
+
+/-- S-8 (post-0.8.3.25 rev 5, §5.7): a link is refused when its `expires_at` is later than
+its parent's — "compared exactly — two fields, no clock". **An absent field is not a later
+value**: a link with no `expires_at` under a parent that has one is accepted (rev 5; the
+link is dead when its parent is, because every link is checked — `temporalOk` in `walk`).
+Until 2026-10-08 a finite parent refused an absent child here; that refusal now lives ONLY
+under a `max_delegation_ttl` caveat (`checkDelegationCaveats`). No other field of the
+parent is compared: in particular not its `created_at` ("it reads two issuers' clocks and
+adds no bound the future-dating rule does not"). -/
+def expiryNotLater (child parent : Entity) : Bool :=
+  match uintField parent "expires_at", uintField child "expires_at" with
+  | some pe, some ce => ce ≤ pe
+  | _,       _       => true
+
+/-- §5.6 attenuation: every child grant is covered by some parent grant, and the
+child's `expires_at` is not later than the parent's (S-8: absent on either side is not
+later). Because an absent child expiry no longer inherits the parent's here, the EXPIRY
+half no longer composes across a link that has none — the chain's effective expiry is
+the per-link `temporalOk` on every link, not this relation (see the proofs). -/
+def isAttenuated (localPeer childFrame parentFrame : String) (child parent : Entity) : Bool :=
+  grantsCovered localPeer childFrame parentFrame child parent
+  && expiryNotLater child parent
 
 /-- §5.7 delegation caveats: a parent's caveats constrain its direct child. -/
 def checkDelegationCaveats (parent child : Entity) (depth : Nat) : Bool :=
@@ -520,10 +536,17 @@ def checkDelegationCaveats (parent child : Entity) (depth : Nat) : Bool :=
         let depthOk := match mapGet caveats "max_delegation_depth" with
           | some (.uint m) => (UInt64.ofNat depth) < m
           | _ => true
+        -- S-8 (rev 5): under the caveat a link with no `expires_at` is refused, and
+        -- `child_ttl` runs from `min(created_at, F + S)`. That minimum IS `created_at`
+        -- wherever the link can pass: `walk` refuses a link whose `created_at` is later
+        -- than `F + S` (`linkValidity`, the same link, same `F`), so measuring from
+        -- `created_at` here keeps the caveat clock-free — `now` still enters `walk` only
+        -- through `temporalOk` (T4). Natural-number difference: an `expires_at` before
+        -- `created_at` is a ttl of 0, and that empty interval is refused by `temporalOk`.
         let ttlOk := match mapGet caveats "max_delegation_ttl" with
           | some (.uint maxttl) =>
               (match uintField child "expires_at", uintField child "created_at" with
-               | some ex, some cr => (ex - cr) ≤ maxttl
+               | some ex, some cr => decide (ex.toNat - cr.toNat ≤ maxttl.toNat)
                | some _,  none    => true
                | none,    _       => false)
           | _ => true
@@ -661,15 +684,75 @@ def minDefined (terms : List (Option UInt64)) : Option UInt64 :=
     | x, none => x
     | some a, some b => some (if b < a then b else a)) none
 
+-- ── S-8: one validity predicate, on the verifier's clock (post-0.8.3.25 rev 5) ──
+
+/-- `S`, this peer's declared clock skew, in milliseconds (S-5/S-8: RECOMMENDED 30 s). -/
+def SKEW_S_MS : Nat := 30000
+
+/-- `S_MAX`, the protocol constant bounding every declared `S` (S-5: 300 s). -/
+def SKEW_S_MAX_MS : Nat := 300000
+
+/-- `S ≤ S_MAX`, checked at build time. -/
+theorem skew_within_max : SKEW_S_MS ≤ SKEW_S_MAX_MS := by decide
+
+/-- `R`, the discard record (S-5 rev 5): durable, never decreasing, the highest `end +
+S_MAX` of every record the peer has discarded. **R rises only when state is discarded;
+this peer discards nothing** (no marker, withdrawal, peer revocation or request record is
+ever removed), so `R` never rises, and its constant initial value is a build-time
+timestamp (2026-10-08T00:00:00Z). `D`, the discard guard, is not built: nothing reads it. -/
+def DISCARD_RECORD_R_MS : Nat := 1791417600000
+
+/-- What S-8's one predicate answers for an interval. -/
+inductive Validity where
+  | valid
+  | notYetValid
+  | expired
+  deriving DecidableEq, Repr, Inhabited
+
+/-- S-8 (post-0.8.3.25 rev 5), §5.5's ONE validity predicate: a statement with interval
+`[start, end)` is valid at `F` iff `start < end ∧ start − S ≤ F ∧ max(F, R) < end + S`.
+Below `start − S` is NOT YET VALID; at or past `end + S` is EXPIRED. An absent bound is no
+bound. An EMPTY interval (`start ≥ end`, CAP-6 rule 2's `ttl_ms: 0`) is valid at no instant;
+this peer answers it EXPIRED (the remedy is to renew — our reading, the text names no code
+for it). Natural-number arithmetic: no underflow at `start − S`, no wrap at `end + S`. -/
+def intervalValidity (start end_ : Option Nat) (f r s : Nat) : Validity :=
+  let emptyIv := match start, end_ with
+    | some a, some b => !(decide (a < b))
+    | _, _ => false
+  if emptyIv then .expired
+  else if (match start with | some a => decide (f + s < a) | none => false) then .notYetValid
+  else if (match end_ with | some b => decide (b + s ≤ max f r) | none => false) then .expired
+  else .valid
+
+/-- S-8 for a capability or link: `start = not_before` if present else `created_at`, and
+`end = expires_at`. The verifier's `F` is `now`; `R` and `S` are this peer's constants.
+
+Plus §5.7's future-dating rule (S-8, rev 5): "a link is refused when its `created_at` is
+later than `F + S`" — whatever its `not_before`. With no `not_before` that is already the
+interval's own not-yet-valid test; with an earlier `not_before` it is not, and before
+2026-10-08 such a link (created an hour ahead, `not_before` in the past) was admitted. It
+answers NOT YET VALID (our reading: the link becomes acceptable once `F + S` reaches its
+`created_at`, which is exactly what that code means). -/
+def linkValidity (e : Entity) (now : UInt64) : Validity :=
+  let startU : Option UInt64 := match uintField e "not_before" with
+    | some nb => some nb
+    | none => uintField e "created_at"
+  let iv := intervalValidity (startU.map UInt64.toNat) ((uintField e "expires_at").map UInt64.toNat)
+    now.toNat DISCARD_RECORD_R_MS SKEW_S_MS
+  match iv, uintField e "created_at" with
+  | .valid, some c => if now.toNat + SKEW_S_MS < c.toNat then .notYetValid else .valid
+  | v, _ => v
+
 /-- Per-link temporal validity (§5.5) against the single explicit `now`.
 
-CAP-6a runs FIRST and must: the two range checks use `uintField`, which cannot
-tell "absent" from "present but not a uint" -- exactly the ambiguity that made an
-unrepresentable field fail open. -/
+CAP-6a runs FIRST and must: the range checks use `uintField`, which cannot tell "absent"
+from "present but not a uint" -- exactly the ambiguity that made an unrepresentable field
+fail open. Since 2026-10-08 the range check is S-8's one predicate (`linkValidity`): a skew
+`S` either side, `created_at` as the start when `not_before` is absent (a future-dated link
+is not yet valid), and an empty interval never valid. Until then it was `not_before ≤ now ≤
+expires_at` exactly, with no skew and no `created_at` test. -/
 def temporalOk (e : Entity) (now : UInt64) : Bool :=
-  temporalFieldsRepresentable e
-  && (match uintField e "not_before" with | some nb => !(now < nb) | none => true)
-  && (match uintField e "expires_at" with | some ex => !(ex < now) | none => true)
+  temporalFieldsRepresentable e && linkValidity e now == .valid
 
 /-- Structural linkage + attenuation + §5.7 caveats for one (child, parent) edge
 under the per-link granter frames. A `none` granter frame on either side hard-fails
@@ -710,6 +793,47 @@ entry point (T4). -/
 def verifyChain (rc : ResolvedChain) (localPeer : String) (now : UInt64) : ChainVerdict :=
   if !rootAuthorityOk rc.rootAuthority then .deny
   else walk localPeer now 0 rc.links
+
+/-- `walk` with the temporal RANGE test removed (CAP-6a representability is kept: an
+unrepresentable field is malformed, never "expired"). Used only to CLASSIFY a denial —
+`classifyChain` — so a chain refused for nothing but its validity interval gets S-6's code.
+A copy rather than a flag on `walk`, which is a T4/T5a proof surface. -/
+def walkUntimed (localPeer : String) : Nat → List ResolvedLink → ChainVerdict
+  | _,     []              => .allow
+  | depth, link :: rest =>
+      if !link.granteeResolvable then .unresolvableGrantee
+      else
+        let here := temporalFieldsRepresentable link.entity && delegationCaveatsReadable link.entity
+          && (match rest with
+              | []          => if link.isMultiSig then true else link.sigValid
+              | parent :: _ => !link.isMultiSig && link.sigValid && edgeOk localPeer depth link parent)
+        if here then walkUntimed localPeer (depth + 1) rest else .deny
+
+/-- The §5.2 chain step's outcome with S-6's validity codes: `expired` / `notYetValid`
+when the chain is refused ONLY for a link's interval (S-8), `deny` for anything else. -/
+inductive ChainOutcome where
+  | allow
+  | deny
+  | unresolvableGrantee
+  | expired
+  | notYetValid
+  deriving DecidableEq, Repr, Inhabited
+
+/-- `verifyChain`, then — only on a denial — whether the chain would verify but for its
+links' validity intervals. A link that is EXPIRED anywhere on the chain makes the answer
+`expired` (the remedy is to renew from whoever issued it); otherwise one not yet valid makes
+it `notYetValid` (wait). PURE, like `verifyChain`; `now` is the one sampled `F`. -/
+def classifyChain (rc : ResolvedChain) (localPeer : String) (now : UInt64) : ChainOutcome :=
+  match verifyChain rc localPeer now with
+  | .allow => .allow
+  | .unresolvableGrantee => .unresolvableGrantee
+  | .deny =>
+    if rootAuthorityOk rc.rootAuthority && walkUntimed localPeer 0 rc.links == .allow then
+      let vs := rc.links.map (fun l => linkValidity l.entity now)
+      if vs.contains .expired then .expired
+      else if vs.contains .notYetValid then .notYetValid
+      else .deny
+    else .deny
 
 /-- Post-0.8.3.25 rev 4 S-7, §6.2 case (b): the TARGET of a granter's revoke is checked
 "by signature and root" — and by nothing else. Per link: its signature verifies, and its

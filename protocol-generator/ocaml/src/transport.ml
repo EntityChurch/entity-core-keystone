@@ -259,6 +259,10 @@ let serve_connection (peer : Peer.t) (fd : Unix.file_descr) : unit =
   let conn = Peer.new_conn () in
   conn.Peer.outbound <- Some (fun req -> outbound io req);
   conn.Peer.outbound_within <- Some (fun req deadline_s -> outbound_within io req ~deadline_s);
+  (* S-9: binding a revocation of this session's key ends the session. A shutdown makes
+     the reader's next read return EOF, so the loop below ends and the socket closes; a
+     response still being written fails like any write to a closed peer. *)
+  conn.Peer.close_session <- Some (fun () -> try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
   let on_execute env =
     (* Per-request isolation: an exception on one adversarial request must NOT tear
        down the connection (§3.3 every EXECUTE receives a response). *)
@@ -268,6 +272,7 @@ let serve_connection (peer : Peer.t) (fd : Unix.file_descr) : unit =
     | None -> ()
   in
   read_loop io ~on_execute;
+  Peer.session_closed peer conn;
   close_io io;
   (try Unix.close fd with _ -> ())
 

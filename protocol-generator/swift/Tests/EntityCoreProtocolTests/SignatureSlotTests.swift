@@ -213,9 +213,10 @@ final class SignatureSlotTests: XCTestCase {
 
     // MARK: - 4. unregister and the reservation (C-1 / Q-33)
 
-    /// landed §6.13 unregister removes the grant signature IT created (its own slot);
-    /// it touches no other signer's slot over the same grant.
-    func testUnregisterRemovesOnlyItsOwnGrantSignature() async throws {
+    /// post-0.8.3.25 rev 5 (§6.2 / §6.13(a)): unregister removes NO signature — not its own
+    /// grant's, not another signer's. (Until 2026-10-08 this row asserted landed §6.13's
+    /// "the grant-signature is removed"; rev 5 deleted that clause.)
+    func testUnregisterRemovesNoSignature() async throws {
         let peer = try await Peer(seed: localSeed)
         try await peer.registerHandler(pattern: "app/s10u")
         guard let g = await peer.store.getAt(path: "/" + local.peerID + "/system/capability/grants/app/s10u"),
@@ -224,7 +225,7 @@ final class SignatureSlotTests: XCTestCase {
         let (st, _) = try await put(peer, try sig(gh, signer: x), at: slot(x, gh), rid: "s10-u")
         XCTAssertEqual(st, 200, "precondition: x's own signature over the grant binds at x's slot")
         try await peer.unregisterHandler(pattern: "app/s10u")
-        do { let v = await peer.store.isBound(path: slot(local, gh)); XCTAssertFalse(v, "§6.13: unregister removes its own grant signature") }
+        do { let v = await peer.store.isBound(path: slot(local, gh)); XCTAssertTrue(v, "rev 5: unregister removes no signature, its own grant's included") }
         do { let v = await peer.store.isBound(path: slot(x, gh)); XCTAssertTrue(v, "another signer's verified signature is untouched") }
     }
 }

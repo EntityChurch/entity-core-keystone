@@ -28,12 +28,18 @@ module EntityCore.Peer
   , maxDeadlineMs
     -- * §6.3 serve bound (0.8.3.2) — exported for the R-c/R-a gate tests
   , serveBound
+    -- * private state (post-0.8.3.25 S-5 rev 6 / S-7)
+  , rebuildPrivateQuota
+    -- * S-9 sessions
+  , forgetSession
   ) where
 
-import Control.Monad (forM_, guard, when)
+import Control.Monad (forM_, guard, join, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
+import Data.List (partition)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -85,6 +91,18 @@ data Peer = Peer
   , peerLocal :: Text
   , peerSeedPolicy :: SeedPolicy
   , peerConformance :: Bool -- ^ --validate: register the system/validate/* §7a handlers
+  , peerRevCache :: IORef Cap.RevCache
+    -- ^ S-9's bounded cache: revocations of keys with only the floor, a session or a
+    -- record here (never bound — that would let any identity grow the store)
+  , peerRevCacheEnt :: IORef (Map.Map ByteString Entity)
+    -- ^ the cached revocations themselves, so one is BOUND if its key gains authority
+  , peerSessions :: IORef [(ByteString, Conn)]
+    -- ^ every established session, by the system/peer hash it authenticated (S-9:
+    -- binding a revocation ends every session with that key)
+  , peerAudienceRev6 :: Bool
+    -- ^ read rev 6's multi-granter @audience@; 'Cap.multiGranterAudienceRev6' (OFF,
+    -- held until the oracle sends rev 6's system/hash audience) unless a test turns
+    -- it on
   }
 
 -- | Per-connection state (§4.2). Mutable handshake fields + the §6.13(b)
@@ -100,6 +118,11 @@ data Conn = Conn
   , connOutbound :: IORef (Maybe (Maybe Word64 -> Envelope -> IO OutboundResult))
     -- ^ the §6.13(b) seam: an optional PER-REQUEST deadline in ms, then the request
   , connOutCounter :: IORef Int
+  , connClose :: IORef (IO ())
+    -- ^ ends this connection (S-9: binding a revocation ends every session with that
+    -- key). The transport sets it; in-process it is a no-op.
+  , connPeerKey :: IORef (Maybe ByteString)
+    -- ^ the system/peer hash this connection authenticated, once established
   }
 
 -- | What one outbound EXECUTE through the §6.11 reentry seam came to.
@@ -116,7 +139,7 @@ data OutboundResult
     OutTimedOut
 
 newConn :: IO Conn
-newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef False <*> newIORef Nothing <*> newIORef 0
+newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef False <*> newIORef Nothing <*> newIORef 0 <*> newIORef (pure ()) <*> newIORef Nothing
 
 -- | A handler outcome: status, result entity, any protocol entities to bundle.
 data Outcome = Outcome
@@ -506,21 +529,33 @@ connectHandler p conn exec included = do
         if isJust helloPid && helloPid /= Just claimed
           then pure (errOc 401 "identity_mismatch")
           else do
-            -- success: mint the §4.4 / §6.9a initial cap from the declared seed
-            -- policy (UNION discovery floor), looked up by the (canonical) id.
             let remotePeer = peerEntityOfPubkey publicKey
-            grants <- deriveSeedGrants p remotePeer claimed
-            (token, sgn) <- mintToken p (entHash remotePeer) Nothing grants
-            writeIORef (connEstablished conn) True
-            let grantResult =
-                  makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
-            pure $
-              okI
-                [ (entHash token, token)
-                , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
-                , (entHash sgn, sgn)
-                ]
-                grantResult
+                kh = entHash remotePeer
+            -- S-9: "A key that is revoked, or denied without before: its
+            -- authenticate is 401 peer_revoked" — after the proof (the key is now
+            -- known to be the presenter's), before anything is minted.
+            (keyRevoked, _) <- verdictState p
+            if keyRevoked kh Nothing
+              then pure (errOc 401 "peer_revoked")
+              else do
+                -- success: mint the §4.4 / §6.9a initial cap from the declared seed
+                -- policy (UNION discovery floor), looked up by the (canonical) id.
+                grants <- deriveSeedGrants p remotePeer claimed
+                (token, sgn) <- mintToken p kh Nothing grants
+                writeIORef (connEstablished conn) True
+                -- S-9: the session is registered by its key, so that binding a
+                -- revocation can end it.
+                writeIORef (connPeerKey conn) (Just kh)
+                atomicModifyIORef' (peerSessions p) (\ss -> ((kh, conn) : ss, ()))
+                let grantResult =
+                      makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
+                pure $
+                  okI
+                    [ (entHash token, token)
+                    , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
+                    , (entHash sgn, sgn)
+                    ]
+                    grantResult
 
 -- | §4.7 step 4's "a @peer_id@ that does not decode": exactly §7.4's
 -- @decode_peer_id@ — not Base58, a malformed varint, or an empty digest. It does NOT
@@ -872,6 +907,12 @@ treePut p ctx = do
             -- Rev 4: the reservation also covers system/capability/withdrawals/.
             else if Cap.inGrowOnlySubtree (peerLocal p) path
             then pure (errMsg 403 "permission_denied" "tree: the revocation and withdrawal sets are written only by revoke")
+            -- S-9: system/peer/revocations/ is grow-only too (rev 4), but a tree:put
+            -- there is "authorized like any other tree:put": it binds a NEW
+            -- revocation, signed by the key it names, at that key's path — and never
+            -- overwrites or unbinds one.
+            else if Cap.inPeerRevocationSubtree (peerLocal p) path
+            then putPeerRevocation p ctx path (entityField exec "params" >>= (`field` "entity"))
             else do
               let params = entityField exec "params"
                   entity = params >>= (`field` "entity")
@@ -896,9 +937,46 @@ treePut p ctx = do
                       Store.bindChecked (peerStore p) (`lookup` dcIncluded ctx) path e >>= \case
                         Left Store.SlotTaken -> pure (errMsg 403 "permission_denied" "tree: the signature slot already holds a verified signature")
                         Left _ -> pure (errMsg 403 "permission_denied" "tree: a signature slot binds only a signature by its signer over its target that verifies")
-                        Right () -> pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
+                        Right () -> do
+                          afterTreeBind p path e
+                          pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
                   Nothing -> pure (errMsg 400 "unexpected_params" "put: missing entity")
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
+
+-- | A tree:put under @system/peer/revocations/@ (S-9).
+putPeerRevocation :: Peer -> DispatchCtx -> Text -> Maybe Value -> IO Outcome
+putPeerRevocation p ctx path entity = do
+  current <- Store.hashAt (peerStore p) path
+  mkey <- case entity of
+    Just raw | Right e <- admitPut raw -> fmap (\kh -> (kh, e)) <$> selfSignedRevocation p (dcIncluded ctx) e
+    _ -> pure Nothing
+  case mkey of
+    Just (kh, e)
+      | current == Nothing
+      , path == Cap.peerRevocationPath (peerLocal p) kh -> do
+          forM_ (lookup kh (dcIncluded ctx)) (Store.putEntity (peerStore p))
+          bound <- Store.bindIfAbsent (peerStore p) path e
+          if bound
+            then do
+              endSessions p kh
+              pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
+            else pure refusal
+    _ -> pure refusal
+  where
+    refusal = errMsg 403 "permission_denied" "tree: system/peer/revocations/ binds only a NEW revocation signed by the key it names, at that key's path"
+
+-- | After an ordinary tree:put binds @e@ at @path@: a deny entry WITHOUT @before@
+-- ends the key's sessions (S-9, rev 4); a capability link naming a key whose
+-- revocation is cached binds that revocation (the key has gained authority).
+afterTreeBind :: Peer -> Text -> Entity -> IO ()
+afterTreeBind p path e = do
+  when ((("/" <> peerLocal p <> "/system/peer/deny/") `T.isPrefixOf` path) && entType e == "system/peer/deny" && uintField e "before" == Nothing) $
+    forM_ (bytesField e "peer") (endSessions p)
+  when (entType e == "system/capability/token") $
+    promoteCached p
+      ( [g | Just g <- [bytesField e "granter", bytesField e "grantee"]]
+          ++ maybe [] Cap.mgSigners (Cap.multiGranterOfEntity e)
+      )
 
 treeHandler :: Peer -> DispatchCtx -> IO Outcome
 treeHandler p ctx = case fromMaybe "" (textField (dcExec ctx) "operation") of
@@ -1107,16 +1185,23 @@ grantsFieldRefusal params = case params >>= (`field` "grants") of
 reqTtlOf :: Maybe Entity -> Maybe Word64
 reqTtlOf params = params >>= \pe -> uintField pe "ttl_ms"
 
--- | Post-0.8.3.25 rev 4 S-7: "Case-(b) markers count against a declared
--- per-revoker quota (past it, 429 rate_limited)" — one holder of a delegable
--- capability can mint links offline without limit, and every marker it writes is
--- permanent. Counted per author (its system/peer hash), across markers AND
--- withdrawals, atomically with the write ('Store.bindIfAbsentQuota'). Case (a)
--- writes are not counted: they are authorized by a capability this peer issued.
-caseBQuotaPerRevoker :: Int
-caseBQuotaPerRevoker = 1024
+-- | Post-0.8.3.25 S-7 (rev 5): "every durable write a chain makes possible — a
+-- case-(b) marker, a withdrawal, a peer revocation bound because a chain names its
+-- key — counts against a declared quota of that ROOT LINK'S GRANTEE (past it, 429
+-- rate_limited)". One holder of a delegable capability mints fresh keys offline
+-- without limit, so a per-revoker quota alone bounds nothing. Rev 6: a
+-- pre-threshold withdrawal is charged to its constituent instead. Counted
+-- atomically with the write ('Store.bindIfAbsentQuota'). Case (a) writes are not
+-- counted: they are authorized by a capability this peer issued.
+rootGranteeQuota :: Int
+rootGranteeQuota = 1024
 
-capabilityHandler :: Peer -> Resolver -> Maybe Cap.CaseB -> Entity -> Maybe Entity -> IO Outcome
+-- | Rev 5: "a peer MAY also apply a per-revoker sub-limit". This peer keeps its rev-4
+-- per-revoker quota as that sub-limit: a case-(b) write must pass BOTH.
+perRevokerSubLimit :: Int
+perRevokerSubLimit = 1024
+
+capabilityHandler :: Peer -> Resolver -> Maybe Cap.CaseBPlan -> Entity -> Maybe Entity -> IO Outcome
 capabilityHandler p resolve caseB exec callerCap = do
   let op = fromMaybe "" (textField exec "operation")
       params = entityField exec "params"
@@ -1141,40 +1226,59 @@ capabilityHandler p resolve caseB exec callerCap = do
       Just tokenH | isZeroHash tokenH -> pure (errMsg 400 "unexpected_params" "revoke: zero token")
       Just tokenH -> do
         t <- nowMs
-        -- S-7 (post-0.8.3.25 rev 3): the marker records who revoked and, when the
-        -- revoked token resolves (included ∪ store), its expires_at.
-        let marker =
+        -- S-7 (rev 3, 5, 6): the marker records who revoked; its expires_at is the
+        -- EARLIEST on the target's chain (absent only if no link has one — the chain
+        -- dies when its first link does); a case-(b) marker names whose quota it
+        -- counts against in charged_to, so that share is rebuilt from the subtree.
+        let marker expiresAt chargedTo =
               makeEntity
                 "system/capability/revocation"
                 ( VMap
                     ( [(VText "token", VBytes tokenH), (VText "revoked_at", VUInt t)]
                         ++ [(VText "revoked_by", VBytes a) | Just a <- [author]]
-                        ++ [(VText "expires_at", VUInt ex) | Just ex <- [resolve tokenH >>= (`uintField` "expires_at")]]
+                        ++ [(VText "expires_at", VUInt ex) | Just ex <- [expiresAt]]
+                        ++ [(VText "charged_to", VBytes c) | Just c <- [chargedTo]]
                     )
                 )
-            withdrawal a =
+            -- Rev 5 §3.6: system/capability/withdrawal {token, signer, revoked_at,
+            -- expires_at? (the root's, copied by the handler), charged_to? (rev 6)}.
+            withdrawal a plan =
               makeEntity
                 "system/capability/withdrawal"
-                (VMap [(VText "token", VBytes tokenH), (VText "signer", VBytes a), (VText "revoked_at", VUInt t)])
-            -- Case (b) (rev 4): counted against the author's quota, in the same
-            -- transaction as the bind-if-absent. An already-bound path writes and
-            -- counts nothing and answers 200, as case (a) does.
-            counted a path e =
-              Store.bindIfAbsentQuota (peerStore p) a caseBQuotaPerRevoker path e >>= \case
-                Store.QOverQuota -> pure (errMsg 429 "rate_limited" "revoke: per-revoker case-(b) quota reached")
-                _ -> pure (ok emptyParams)
+                ( VMap
+                    ( [(VText "token", VBytes tokenH), (VText "signer", VBytes a), (VText "revoked_at", VUInt t)]
+                        ++ [(VText "expires_at", VUInt ex) | Just ex <- [Cap.cbExpiresAt plan]]
+                        ++ [(VText "charged_to", VBytes (Cap.cbChargedTo plan))]
+                    )
+                )
+            -- Case (b): counted against the charged party's quota AND the revoker's
+            -- sub-limit, in the same transaction as the bind-if-absent. An
+            -- already-bound path writes and counts nothing and answers 200.
+            counted a plan path e =
+              Store.bindIfAbsentQuota
+                (peerStore p)
+                [ (Store.granteeQuotaKey (Cap.cbChargedTo plan), rootGranteeQuota)
+                , (Store.revokerQuotaKey a, perRevokerSubLimit)
+                ]
+                path
+                e
+                >>= \case
+                  Store.QOverQuota -> pure (errMsg 429 "rate_limited" "revoke: the case-(b) quota is spent")
+                  _ -> pure (ok emptyParams)
         case (caseB, author) of
           -- A constituent withdraws its own signature from a multi-granter root:
           -- a withdrawal, never a revocation marker.
-          (Just Cap.CaseBWithdrawal, Just a) ->
-            counted a (Cap.withdrawalPath (peerLocal p) tokenH a) (withdrawal a)
-          (Just Cap.CaseBMarker, Just a) ->
-            counted a (Cap.revocationMarkerPath (peerLocal p) tokenH) marker
+          (Just plan@(Cap.CaseBPlan Cap.CaseBWithdrawal _ _), Just a) ->
+            counted a plan (Cap.withdrawalPath (peerLocal p) tokenH a) (withdrawal a plan)
+          (Just plan@(Cap.CaseBPlan Cap.CaseBMarker _ _), Just a) ->
+            counted a plan (Cap.revocationMarkerPath (peerLocal p) tokenH)
+              (marker (Cap.cbExpiresAt plan) (Just (Cap.cbChargedTo plan)))
           (Just _, Nothing) -> pure (errOc 403 "capability_denied") -- unreachable: verified author
           -- Case (a). Grow-only: a marker already bound is never overwritten (an
           -- atomic bind-if-absent, so two concurrent revokes cannot race past it).
           (Nothing, _) -> do
-            _ <- Store.bindIfAbsent (peerStore p) (Cap.revocationMarkerPath (peerLocal p) tokenH) marker
+            let expiresAt = resolve tokenH >>= Cap.chainExpiryOf resolve
+            _ <- Store.bindIfAbsent (peerStore p) (Cap.revocationMarkerPath (peerLocal p) tokenH) (marker expiresAt Nothing)
             pure (ok emptyParams)
     "configure" -> case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
@@ -1190,6 +1294,9 @@ capabilityHandler p resolve caseB exec callerCap = do
                   | Just o <- mintPeersRefusal (reqGrantsOf params) -> pure o
                 Just prm -> do
                   Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/policy/" <> pp) prm
+                  -- S-9: a key named in a policy entry holds durable authority; a
+                  -- cached revocation of it is bound now.
+                  promoteByPattern p pp
                   pure (ok emptyParams)
                 Nothing -> pure (errOc 400 "unexpected_params")
     other -> pure (errMsg 501 "unsupported_operation" ("capability: " <> other))
@@ -1296,8 +1403,14 @@ registerHandler p exec = case registerPattern exec of
 absPathOf :: Peer -> Text -> Text
 absPathOf p rel = "/" <> peerLocal p <> "/" <> rel
 
--- | unregister (§6.2): reverse all five writes; grant-signature removed alongside
--- the grant (writer symmetry). Installed types left in place (A-OC-009).
+-- | unregister (§6.2 / §6.13(a) as post-0.8.3.25 rev 5 edits them): unbind the
+-- manifest, the interface and the grant at @system/capability/grants/{pattern}@.
+-- It REMOVES NO SIGNATURE: a signature is not authority (markers are, S-7) and a
+-- verified signature binding is never displaced (S-10). Until rev 5 this removed the
+-- signature over whatever token @grants/{pattern}@ named — a path anyone with a
+-- capability on it can rebind, so rebinding it to another token this peer signed and
+-- unregistering deleted THAT token's verified signature. Installed types are left
+-- in place (A-OC-009).
 unregisterHandler :: Peer -> Entity -> IO Outcome
 unregisterHandler p exec = case registerPattern exec of
   Left e -> pure e
@@ -1307,17 +1420,13 @@ unregisterHandler p exec = case registerPattern exec of
     -- a pattern landing under system/capability/{revocations,withdrawals}/ would
     -- delete a marker and revive the revoked chain. The same guard tree put uses,
     -- applied to every path this handler unbinds that the pattern positions.
-    | any (Cap.inGrowOnlySubtree (peerLocal p) . absPathOf p)
+    -- S-9 (rev 4): system/peer/revocations/ joins the reservation.
+    | any (Cap.inReservedSubtree (peerLocal p) . absPathOf p)
         [pattern, "system/handler/" <> pattern, "system/capability/grants/" <> pattern] ->
-        pure (errMsg 403 "permission_denied" "handler: the revocation and withdrawal sets are written only by revoke")
+        pure (errMsg 403 "permission_denied" "handler: the revocation, withdrawal and peer-revocation sets are grow-only")
   Right pattern -> do
     let absPath = absPathOf p
-    mg <- Store.getAt (peerStore p) (absPath ("system/capability/grants/" <> pattern))
-    case mg of
-      Just g -> do
-        Store.unbind (peerStore p) (absPath ("system/signature/" <> hexOf (entHash g)))
-        Store.unbind (peerStore p) (absPath ("system/capability/grants/" <> pattern))
-      Nothing -> pure ()
+    Store.unbind (peerStore p) (absPath ("system/capability/grants/" <> pattern))
     Store.unbind (peerStore p) (absPath pattern)
     Store.unbind (peerStore p) (absPath ("system/handler/" <> pattern))
     pure (ok emptyParams)
@@ -1646,12 +1755,212 @@ validateOwnGrant p now pattern = do
                     && bytesField sgn "signer" == Just local
                     && verifySignature sgn (idPeerEntity (peerIdentity p))
                 Nothing -> False
-              temporalOk =
-                Cap.temporalFieldsRepresentable g
-                  && maybe True (now >=) (uintField g "not_before")
-                  && maybe True (>= now) (uintField g "expires_at")
+              -- S-8: the one validity predicate (CAP-6a first, inside it).
+              temporalOk = Cap.validityAt now g == Cap.Valid
           pure (if sigOk && temporalOk then Just g else Nothing)
     _ -> pure Nothing
+
+-- ── post-0.8.3.25 S-9: peer key revocation ───────────────────────────────────
+
+-- | One snapshot of the state a verdict reads beyond markers and withdrawals: S-9's
+-- key predicate (a bound revocation, the bounded cache, a deny entry) and rev 6's
+-- held-group predicate.
+verdictState :: Peer -> IO (Cap.KeyRevoked, Cap.MultiGranter -> Bool)
+verdictState p = do
+  getE <- Store.snapshotGetFn (peerStore p)
+  cache <- readIORef (peerRevCache p)
+  let local = peerLocal p
+      keyRevoked h mdate =
+        isJust (getE (Cap.peerRevocationPath local h))
+          || Cap.revCacheMember h cache
+          || case getE (Cap.peerDenyPath local h) of
+            -- "denied without before" is everything; with before, the links and
+            -- statements created at or before it. An undated request is neither.
+            Just d | entType d == "system/peer/deny" -> case uintField d "before" of
+              Nothing -> True
+              Just b -> maybe False (<= b) mdate
+            _ -> False
+      -- rev 6: the group is HELD when the multi-granter entity of the root's
+      -- (sorted) signers and threshold is bound at multi-granters/{hex(its hash)} —
+      -- by its hash, not merely by a binding under the right key.
+      groupHeld mg =
+        fmap entHash (getE (Cap.heldGroupPath local mg)) == Just (entHash (Cap.heldGroupEntity mg))
+  pure (keyRevoked, groupHeld)
+
+-- | The key a @system/peer/revocation@ revokes, when the bundle carries its
+-- signature by THAT key (signer == peer) and it verifies against it. Anything else
+-- is not the key's statement and is ignored.
+selfSignedRevocation :: Peer -> [(ByteString, Entity)] -> Entity -> IO (Maybe ByteString)
+selfSignedRevocation p included rv
+  | entType rv /= "system/peer/revocation" = pure Nothing
+  | otherwise = case bytesField rv "peer" of
+      Nothing -> pure Nothing
+      Just kh -> do
+        mpeer <- maybe (Store.getByHash (peerStore p) kh) (pure . Just) (lookup kh included)
+        let signedByKey = case mpeer of
+              Just pe
+                | entType pe == "system/peer" ->
+                    any
+                      ( \(_, sg) ->
+                          entType sg == "system/signature"
+                            && bytesField sg "target" == Just (entHash rv)
+                            && bytesField sg "signer" == Just kh
+                            && verifySignature sg pe
+                      )
+                      included
+              _ -> False
+        pure (if signedByKey then Just kh else Nothing)
+
+-- | S-9: "A peer that receives a system/peer/revocation — in the included of any
+-- envelope, including one whose request is then refused — verifies that its
+-- signature's signer is peer and that it verifies against that key." Then it is
+-- kept as long as the authority it cancels ('retainPeerRevocation'), and every
+-- session with the key ends.
+ingestPeerRevocations :: Peer -> Envelope -> IO ()
+ingestPeerRevocations p env =
+  forM_ [e | (_, e) <- envIncluded env, entType e == "system/peer/revocation"] $ \rv ->
+    selfSignedRevocation p (envIncluded env) rv >>= \case
+      Nothing -> pure ()
+      Just kh -> do
+        -- The statement and its key stay resolvable beside the binding.
+        Store.putEntity (peerStore p) rv
+        forM_ (includedGet env kh) (Store.putEntity (peerStore p))
+        retainPeerRevocation p env kh rv
+        endSessions p kh
+
+-- | What the peer keeps is decided by the authority the key holds HERE (S-9, rev 5):
+--
+--   * durable — named in a policy or deny entry, or holding / having granted a
+--     STORED capability link (rev 6: one bound in this peer's own tree, never mere
+--     content-store presence): bound in the grow-only subtree. A link with
+--     @expires_at@ is the "expiring" tier, which MAY be discarded later; this peer
+--     discards nothing, so both are bound and permanent;
+--   * expiring, by a chain — it arrives beside a chain rooted here that verifies by
+--     signature and root and names the key: bound, and charged to that chain's ROOT
+--     GRANTEE's quota in private state only (the statement is the key's own and
+--     carries no field it did not sign, so no charged_to). Past the quota it is
+--     cached instead — still enforced;
+--   * only the floor, a session or a record: the bounded cache.
+retainPeerRevocation :: Peer -> Envelope -> ByteString -> Entity -> IO ()
+retainPeerRevocation p env kh rv = do
+  let st = peerStore p
+      path = Cap.peerRevocationPath (peerLocal p) kh
+  bound <- isJust <$> Store.hashAt st path
+  unless bound $ do
+    durable <- holdsAuthority p kh
+    if durable
+      then () <$ Store.bindIfAbsent st path rv
+      else do
+        (resolve, _, _) <- buildResolver p env
+        t <- nowMs
+        let ctx = Cap.VCtx (peerLocal p) (idIdentityHash (peerIdentity p)) t Cap.noRev (const False) (peerAudienceRev6 p)
+            presented = [c | Just c <- [bytesField (envRoot env) "capability" >>= includedGet env]]
+            others = [e | (_, e) <- envIncluded env, entType e == "system/capability/token"]
+            named = listToMaybe (catMaybes [Cap.chainNamingKey ctx resolve (envIncluded env) kh c | c <- presented ++ others])
+        case named of
+          Just rootGrantee ->
+            Store.bindIfAbsentQuota st [(Store.granteeQuotaKey rootGrantee, rootGranteeQuota)] path rv >>= \case
+              Store.QOverQuota -> cacheRevocation p kh rv
+              _ -> pure ()
+          Nothing -> cacheRevocation p kh rv
+
+-- | Durable authority (S-9's first tier, and the stored-link half of the second).
+holdsAuthority :: Peer -> ByteString -> IO Bool
+holdsAuthority p kh = do
+  let st = peerStore p
+      local = peerLocal p
+      policy = "/" <> local <> "/system/capability/policy/"
+  mpe <- Store.getByHash st kh
+  let named = (policy <> hexOf kh) : Cap.peerDenyPath local kh : [policy <> pid | Just pe <- [mpe], Just pid <- [peerIdOf pe]]
+  inPolicy <- or <$> mapM (fmap isJust . Store.hashAt st) named
+  if inPolicy
+    then pure True
+    else any (namesKey kh . snd) <$> Store.bindingsUnder st ("/" <> local <> "/")
+
+-- | A capability link that names the key as granter, grantee or group signer.
+namesKey :: ByteString -> Entity -> Bool
+namesKey kh e =
+  entType e == "system/capability/token"
+    && ( bytesField e "granter" == Just kh
+           || bytesField e "grantee" == Just kh
+           || maybe False ((kh `elem`) . Cap.mgSigners) (Cap.multiGranterOfEntity e)
+       )
+
+-- | Hold a revocation in the bounded cache (the oldest is evicted past its size).
+cacheRevocation :: Peer -> ByteString -> Entity -> IO ()
+cacheRevocation p kh rv = do
+  c <- atomicModifyIORef' (peerRevCache p) (\c0 -> let c1 = Cap.revCacheInsert kh c0 in (c1, c1))
+  atomicModifyIORef' (peerRevCacheEnt p) (\m -> (Map.filterWithKey (\k _ -> Cap.revCacheMember k c) (Map.insert kh rv m), ()))
+
+-- | "...and bound if the key gains authority while cached" (S-9): called where this
+-- peer binds something that names keys (a capability link, a policy entry).
+promoteCached :: Peer -> [ByteString] -> IO ()
+promoteCached p khs = do
+  m <- readIORef (peerRevCacheEnt p)
+  forM_ [(kh, rv) | kh <- khs, Just rv <- [Map.lookup kh m]] $ \(kh, rv) ->
+    Store.bindIfAbsent (peerStore p) (Cap.peerRevocationPath (peerLocal p) kh) rv
+
+-- | The keys a just-bound policy pattern names: the hex form decodes to the hash; a
+-- Base58 peer-id is matched against the cached keys' own system/peer entities.
+promoteByPattern :: Peer -> Text -> IO ()
+promoteByPattern p pp = do
+  m <- readIORef (peerRevCacheEnt p)
+  byId <- fmap catMaybes . mapM (\kh -> (\me -> if (me >>= peerIdOf) == Just pp then Just kh else Nothing) <$> Store.getByHash (peerStore p) kh) $ Map.keys m
+  promoteCached p (maybe [] pure (unhexText pp) ++ byId)
+
+unhexText :: Text -> Maybe ByteString
+unhexText t
+  | T.null t || odd (T.length t) || not (T.all (`elem` ("0123456789abcdef" :: String)) t) = Nothing
+  | otherwise = Just (BS.pack (go (T.unpack t)))
+  where
+    go (a : b : rest) = fromIntegral (nib a * 16 + nib b) : go rest
+    go _ = []
+    nib c = length (takeWhile (/= c) "0123456789abcdef")
+
+-- | S-9 (rev 4): "Binding a revocation, or a deny entry without before, ends every
+-- session with that key": its sessions close (truncated, §4.0), and the connection is
+-- no longer established, so nothing more is served on it.
+endSessions :: Peer -> ByteString -> IO ()
+endSessions p kh = do
+  hit <- atomicModifyIORef' (peerSessions p) (\ss -> let (a, b) = partition ((== kh) . fst) ss in (b, a))
+  forM_ hit $ \(_, c) -> do
+    writeIORef (connEstablished c) False
+    join (readIORef (connClose c))
+
+-- | Drop a closed connection from the session registry (the transport calls this).
+forgetSession :: Peer -> Conn -> IO ()
+forgetSession p conn =
+  atomicModifyIORef' (peerSessions p) (\ss -> (filter (\(_, c) -> connEstablished c /= connEstablished conn) ss, ()))
+
+-- | Post-0.8.3.25 S-5 rev 6: the quota counts are PRIVATE state — never bound in the
+-- tree, never served. A marker or withdrawal the quota charged records the charged
+-- party in @charged_to@, so the counts are rebuilt from the two subtrees: the charged
+-- party's count (root grantee, or a pre-threshold withdrawal's constituent) from
+-- @charged_to@, and the per-revoker sub-limit from the marker's @revoked_by@ / the
+-- withdrawal's @signer@. A peer revocation charged because a chain named its key
+-- carries no @charged_to@ (it is the key's own statement); its charge lives in
+-- private state only, and this peer's private state is in memory, as its store is.
+rebuildPrivateQuota :: Peer -> IO ()
+rebuildPrivateQuota p = do
+  let st = peerStore p
+      local = peerLocal p
+  ms <- Store.bindingsUnder st (Cap.revocationMarkerPath local "" )
+  ws <- Store.bindingsUnder st ("/" <> local <> "/system/capability/withdrawals/")
+  let charges =
+        [ k
+        | (_, e) <- ms ++ ws
+        , Just c <- [bytesField e "charged_to"]
+        , k <-
+            Store.granteeQuotaKey c
+              : [ Store.revokerQuotaKey r
+                | Just r <-
+                    [ if entType e == "system/capability/withdrawal"
+                        then bytesField e "signer"
+                        else bytesField e "revoked_by"
+                    ]
+                ]
+        ]
+  Store.setPrivateQuota st (Map.fromListWith (+) [(k, 1) | k <- charges])
 
 -- ── dispatch chain (§6.5) ──────────────────────────────────────────────────────
 
@@ -1711,9 +2020,15 @@ dispatch p conn env = do
           uri = fromMaybe "" (textField exec "uri")
       outcome <-
         if uri == "system/protocol/connect"
-          then connectHandler p conn exec (envIncluded env)
+          then do
+            -- S-9: a revocation is accepted from the included of ANY envelope.
+            ingestPeerRevocations p env
+            connectHandler p conn exec (envIncluded env)
           else do
             ingestSignatures p env
+            -- S-9: before anything is decided — so a revocation is taken even from an
+            -- envelope whose request is then refused, and applies to this request.
+            ingestPeerRevocations p env
             (resolve, revoked, withdrawn) <- buildResolver p env
             t <- nowMs
             -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate
@@ -1763,12 +2078,32 @@ dispatch p conn env = do
               else if not established
               then pure (errOc 401 "authentication_failed")
               else do
+               (keyRevoked, groupHeld) <- verdictState p
+               sessionKey <- readIORef (connPeerKey conn)
+               -- S-9 (rev 4): "a key that is revoked mid-session authenticates nothing
+               -- more on that session than on a new one". Binding ends the session
+               -- ('endSessions'); this is the belt for a session that a revocation
+               -- reached some other way (a deny entry, the cache).
+               if maybe False (`keyRevoked` Nothing) sessionKey
+                then do
+                  mapM_ (endSessions p) sessionKey
+                  pure (errOc 401 "peer_revoked")
+                else do
                 -- Rev 4 S-7: a revoke at system/capability whose capability IS its
                 -- target is case (b) when the case-(b) predicate holds, decided in
                 -- verify_request's chain step; otherwise it is case (a) and arrives
                 -- here as ReqAllow, to be decided by check_permission below.
                 let atCapability = addrPath == "/" <> peerLocal p <> "/system/capability"
-                    authorized caseB = do
+                    ctx =
+                      Cap.VCtx
+                        { Cap.vcLocal = peerLocal p
+                        , Cap.vcLocalHash = idIdentityHash (peerIdentity p)
+                        , Cap.vcNow = t
+                        , Cap.vcRev = Cap.Rev revoked withdrawn keyRevoked
+                        , Cap.vcGroupHeld = groupHeld
+                        , Cap.vcAudienceRev6 = peerAudienceRev6 p
+                        }
+                    authorized caseB pendingRevoked = do
                       -- (The §1.4 address gate that used to sit here has moved ABOVE the
                       -- verdict — §4.7 0.8.2.6 orders it before authentication, and since
                       -- post-0.8.3.24 rev 1 X-2 invalid_path is there too, in every state.
@@ -1806,6 +2141,13 @@ dispatch p conn env = do
                                         Nothing -> checkPermissionDeclaring declared (peerLocal p) granterPeer exec cap pattern
                                   case verdict of
                                     Deny -> pure (errOc 403 "capability_denied")
+                                    -- S-5's one order: chain, then scope, then expiry /
+                                    -- not-yet-valid, then revocation of every link and key.
+                                    -- A capability whose chain holds but which is expired,
+                                    -- not yet valid or revoked is refused here, after scope
+                                    -- (S-6 capability_expired / capability_not_yet_valid;
+                                    -- L-18 capability_revoked; S-9 peer_revoked).
+                                    Allow | Just code <- pendingRevoked -> pure (errOc 403 code)
                                     -- §6.5 (0.8.3.13): the handler grant is validated AFTER
                                     -- check_permission — so a caller check_permission refuses
                                     -- sees one answer whatever the grant's state — and BEFORE
@@ -1837,13 +2179,17 @@ dispatch p conn env = do
                                       "system/validate/dispatch-outbound" ->
                                         dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
                                       _ -> entityNativeDispatch p pattern
-                case verifyRequest (peerLocal p) t revoked withdrawn atCapability resolve env of
+                case verifyRequest ctx atCapability resolve env of
                   ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
                   ReqAuthzDeny -> pure (errOc 403 "capability_denied")
+                  -- S-9: peer_revoked on a case-(b) revoke by a revoked key. (Expiry is
+                  -- deferred past check_permission, in ReqAllowRevoked.)
+                  ReqDenyCode code -> pure (errOc 403 code)
                   ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
-                  ReqAllow -> authorized Nothing
-                  ReqAllowCaseB k -> authorized (Just k)
+                  ReqAllow -> authorized Nothing Nothing
+                  ReqAllowRevoked code -> authorized Nothing (Just code)
+                  ReqAllowCaseB k -> authorized (Just k) Nothing
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)
       pure (Just (Envelope response (ocIncluded outcome)))
 
@@ -1939,8 +2285,11 @@ createPeer :: ByteString -> SeedPolicy -> Bool -> IO Peer
 createPeer seed seedPolicy conformance = do
   identity <- either error pure (identityOfSeed seed)
   store <- Store.newStore
+  cache <- newIORef (Cap.emptyRevCache Cap.peerRevocationCacheSize)
+  cacheEnt <- newIORef Map.empty
+  sessions <- newIORef []
   let localPeer = idPeerId identity
-      p = Peer identity store localPeer seedPolicy conformance
+      p = Peer identity store localPeer seedPolicy conformance cache cacheEnt sessions Cap.multiGranterAudienceRev6
   -- local identity entity in the store (root-granter resolution)
   Store.putEntity store (idPeerEntity identity)
   -- §9.5 type floor (render-from-model seam; minimal seed at S3, A-HS-009)
@@ -1968,4 +2317,6 @@ createPeer seed seedPolicy conformance = do
       [ ("system/validate/echo", "validate-echo", [("echo", (Nothing, Nothing))])
       , ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [("dispatch", (Nothing, Nothing))])
       ]
+  -- S-5 rev 6: the quota counts are private state rebuilt from the subtrees.
+  rebuildPrivateQuota p
   pure p

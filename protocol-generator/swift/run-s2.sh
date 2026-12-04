@@ -28,6 +28,26 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 331 -> 337 (2026-10-08, M1 fix-up after the go 7f10079 census): Rev56Tests +6 —
+# testAudienceRuleOffDoesNotReadAudience (A: rev 6's audience rule HELD behind
+# Capability.MULTI_GRANTER_AUDIENCE_REV6 = false; testRev6AudienceRequiredInSignersAndLocal
+# now runs with it on), testS8FutureDatedLinkIsRefused, testS8NilChildExpiryUnderFiniteParentIsAccepted,
+# testS8ChildCreatedBeforeParentIsNotRefused, testS8MaxDelegationTTL (B: S-8's section 5.7 edits),
+# testAuthzExpired1 (D: go's row, traced). C: revoke answers the empty params entity again;
+# testRevokeAnswersTheRecordItBound became testRevokeAnswersEmptyAndTreeGetReadsTheBoundRecord.
+# Red first: 8 failures in 4 tests (A-off 4 with the switch forced on, B future-dated 2,
+# B nil-child 1, D 1); the created_at and max_delegation_ttl rows were green before (pins).
+# RAISED 307 -> 331 (2026-10-08): Rev56Tests 24 — core post-0.8.3.25 REVISIONS 5 + 6 on M1:
+# S-6/S-8 validity codes with skew S (capability_expired / capability_not_yet_valid /
+# capability_revoked, S-5's chain->scope->expiry->revocation order), unregister removes no
+# signature, the withdrawal record (its revoke-response half reverted 2026-10-08), the marker's earliest expires_at and
+# charged_to, S-9 peer key revocation (intake from any included, tiers, bounded cache,
+# authenticate 401 / request 403 peer_revoked, chain + K-of-N count, deny entries, session
+# end, grow-only), rev 6 multi-granter audience, root-grantee quota + held group +
+# pre-threshold withdrawal + restart rebuild, K-of-N count over included. Red first: 22 of 24
+# failing, 64 assertions (the 2 green: item 8's confirmation and a bad-signature control).
+# Fixtures in MultiSig/PD2/PeerIDOf/RevocationRev4 gained `audience`; SignatureSlotTests'
+# unregister row now asserts rev 5 (no signature removed).
 # RAISED 306 -> 307 (2026-10-07): RevocationRev4Tests +1, testSelfHeldRevokeIsCaseA — a target-carried
 # revoke whose case-(b) predicate fails is CASE (A) (go 9695805, Q-31): Z presenting its own
 # revoke-capable l2 -> 200 + marker; Z's own tree:get-only token -> 403. Red first: 2 failures (403,
@@ -126,7 +146,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-307}"
+FLOOR="${SWIFT_TEST_FLOOR:-337}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

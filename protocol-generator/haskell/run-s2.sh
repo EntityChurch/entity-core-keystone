@@ -131,7 +131,28 @@ run() {
 #         to ordinary verification + check_permission. RevocationRev4Spec's one
 #         "GRANTEE is not a granter: 403" row split in two: token granting revoke on
 #         itself -> 200 + marker (red first: 403), token without revoke scope -> 403.
-FLOOR="${HS_TEST_FLOOR:-595}"
+#   634 = 2026-10-08, post-0.8.3.25 revisions 5 + 6 (go validator 7f10079), +39 Rev56Spec
+#         examples: S-6/S-8/L-18 validity codes 8 (incl. rev 5's absent-under-finite
+#         link); rev 5 unregister keeps signatures 2; the withdrawal record by tree:get 1;
+#         the marker 2; S-9 peer key revocation 14; rev 6 audience 5; root-grantee quota,
+#         held group and restart rebuild 6; the K-of-N count over included 1.
+#         Re-pointed, not added: MultiSigSpec / PD2Spec / PeerIdOfSpec / RevocationRev4Spec
+#         group roots gain the rev-6 audience; RevocationRev4Spec's withdrawal-killed and
+#         revoked rows 403 capability_denied -> capability_revoked; SignatureSlotSpec (10)
+#         unregister now leaves its own grant's signature bound.
+#   642 = 2026-10-08, the rev 5 + 6 fix-up after the first census (go 7f10079), +8
+#         Rev56Spec: the rev-6 audience held behind Cap.multiGranterAudienceRev6 (OFF;
+#         the audience / held-group / K-of-N rows now run with it ON), +1 switch-off
+#         row; S-8 §5.7 delegation edits +6 (no parent-created_at comparison, created_at
+#         > F + S refused, within-S admitted, expires_at <= parent's, absent-under-finite
+#         outside the caveat, max_delegation_ttl from min(created_at, F + S)); +1 go's
+#         authz_expired_1 in process (403 capability_expired).
+#   645 = 2026-10-08, S-5's ONE order for every M1 peer (chain, scope, expiry, revocation):
+#         expiry / not-yet-valid deferred past check_permission, +3 Rev56Spec: expired AND
+#         out-of-scope -> capability_denied, not-yet-valid AND out-of-scope -> capability_denied,
+#         (D)'s `/*/*` in-scope variant -> capability_expired; re-pointed, not added: (D)'s
+#         bare-`*` child (out of scope by §5.5a) capability_expired -> capability_denied.
+FLOOR="${HS_TEST_FLOOR:-645}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

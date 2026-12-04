@@ -138,7 +138,33 @@
 #         self-held token WITHOUT revoke scope -> 403 + nothing written. Routing: dispatch takes
 #         case (b) only when `verifyRevokeByGranter` allows, else `verifyRequest` +
 #         check_permission. Red first: 1168 · 2 fail of 1170. PROOF_FLOOR 44 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1170}"
+#   1273 = + 103, post-0.8.3.25 REVISIONS 5 + 6 (2026-10-08, `r56Cases`): S8 8 (pure K-24
+#         boundaries) + S9 wire 2 · V 14 (S-6/S-8/L-18 codes, skew, ttl 0, a future-dated
+#         created_at, chain/scope/expiry before revocation) · U 5 (unregister removes no
+#         signature) · W 8 (the withdrawal record by tree:get: the A1 trace, expires_at,
+#         charged_to) · M 6 (the marker's earliest expires_at, charged_to on case (b) only)
+#         · P 33 (S-9: any envelope, tiers, 401/403 peer_revoked, chain links, the K-of-N
+#         count, sessions end, the grow-only subtree, deny entries, the bounded cache) · A 5
+#         (rev 6 audience) · Q 20 (root-grantee quota over a per-revoker sub-limit, the held
+#         group, pre-threshold withdrawals, restart) · K 2 (the count over `included`).
+#         RED: 1213 pass · 50 fail of 1263 before the fix (the S8/S9-wire 10 were added with
+#         it). Re-pointed, not counted: S10r (unregister keeps the signature), R4n x3
+#         (deny -> revoked: a withdrawn root is S-7-revoked, M4 counts verified signatures),
+#         R4w w5 (a dead root's withdrawal is pre-threshold -> 403 without a held group), and
+#         the r4MultiRoot / rbQuorum fixtures gain rev 6's `audience`. PROOF_FLOOR 44
+#         unchanged (`verifyChain_time_independent` gains a `created_at` hypothesis: S-8's
+#         start is `created_at` when `not_before` is absent).
+#   1295 = + 22, the rev 5/6 fix-up after go `7f10079`'s census (2026-10-08): A +6 (rev 6's
+#         audience HELD behind `multiGranterAudienceRev6`, default off: the 5 rev-6 rows run
+#         with it on, Q's h4 too; off -> no audience / another constituent / rev 5's peer-id
+#         form all 200, M6 still 403, a pre-threshold withdrawal with no audience 200, and
+#         the default is off) · B 10 (S-8's §5.7 edits: no expires_at under a finite parent
+#         accepted outside a max_delegation_ttl caveat, refused under one; parent's
+#         created_at not compared; created_at > F + S refused; expires_at later than the
+#         parent's refused, equal accepted; child_ttl from created_at) · D 6 (authz_expired_1
+#         reproduced + its A1 trace). RED: 1283 pass · 9 fail of 1292 (A 4, B 3, D 2; D's
+#         rows were then re-pinned to the trace, +3). PROOF_FLOOR 44 -> 48.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1295}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

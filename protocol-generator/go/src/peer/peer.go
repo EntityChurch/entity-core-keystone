@@ -34,6 +34,16 @@ type Peer struct {
 	// hex. caseBMu also makes check-quota-then-bind one step (see capability revoke).
 	caseBMu    sync.Mutex
 	caseBCount map[string]int
+	// S-7 rev 5/6 chain quota: durable writes a chain makes possible, by the charged
+	// party's hex — the chain's ROOT GRANTEE, or a pre-threshold withdrawal's
+	// constituent. Private state (S-5): never bound in the tree; rebuilt at start from
+	// `charged_to` (rebuildQuotaCounts). Guarded by caseBMu.
+	chargeCount map[string]int
+
+	// S-9: live sessions, so binding a revocation can end every one authenticated as
+	// the revoked key.
+	connsMu sync.Mutex
+	conns   map[*conn]struct{}
 }
 
 // Identity returns the peer's identity.
@@ -57,6 +67,12 @@ type conn struct {
 	// deadline rather than silently waiting without it.
 	outboundWithin func(req Envelope, d time.Duration) (Envelope, bool, bool)
 	outCounter     atomic.Uint64 // taken only through nextOutRequestID
+
+	// S-9: the key this session authenticated as, the transport's close, and whether a
+	// revocation of that key ended it.
+	remoteHash []byte
+	closeFn    func()
+	ended      atomic.Bool
 }
 
 // nextOutRequestID is a fresh outbound request_id for this connection, taken
@@ -505,6 +521,15 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	operation, _ := exec.Text("operation")
 
 	// The connect handler is reached pre-authentication (the handshake itself).
+	// S-9: a peer revocation is accepted from the `included` of ANY envelope — the
+	// handshake's too — before the request is decided, and whether or not it is then
+	// refused.
+	p.ingestPeerRevocations(env)
+	if c != nil && c.ended.Load() {
+		// The session's key was revoked: it authenticates nothing more here.
+		return errOutcome(401, "peer_revoked", "")
+	}
+
 	if uri == "system/protocol/connect" {
 		h := p.handlers["system/protocol/connect"]
 		return h.handleOp(operation, &dispatchCtx{exec: exec, conn: c, included: env.Included})
@@ -580,6 +605,11 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if pat, ok := p.resolveHandler(addrPath); ok && isCaseBRevoke(exec, p.stripLocal(pat)) {
 		caseB = granterMayRevoke(p.localPeer, p.store, exec, env.Included)
 	}
+	// S-5's pinned order: … → chain, scope and expiry (403) → revocation of every link
+	// and key (403). The four deferred verdicts are answered only after the scope step
+	// (check_permission, below) passes; a scope failure is capability_denied first.
+	var deferred outcome
+	hasDeferred := false
 	switch verifyRequest(p.localPeer, p.store, env, caseB) {
 	case VerdictAuthnFail:
 		return errOutcome(401, "authentication_failed", "")
@@ -589,6 +619,14 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(400, "chain_depth_exceeded", "")
 	case VerdictUnresolvableGrantee:
 		return errOutcome(401, "unresolvable_grantee", "")
+	case VerdictExpired:
+		deferred, hasDeferred = errOutcome(403, "capability_expired", ""), true
+	case VerdictNotYetValid:
+		deferred, hasDeferred = errOutcome(403, "capability_not_yet_valid", ""), true
+	case VerdictRevoked:
+		deferred, hasDeferred = errOutcome(403, "capability_revoked", ""), true
+	case VerdictPeerRevoked:
+		deferred, hasDeferred = errOutcome(403, "peer_revoked", ""), true
 	}
 	// VerdictAllow:
 	// §1.4 dispatch_path: the WHOLE validate_absolute_path runs on the canonicalized
@@ -604,6 +642,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// is local.)
 	pattern, ok := p.resolveHandler(path)
 	if !ok {
+		if hasDeferred {
+			return deferred // verify_request answers before handler resolution
+		}
 		return errOutcome(404, "handler_not_found", path)
 	}
 	capH, _ := exec.Bytes("capability")
@@ -625,6 +666,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern)) {
 			return errOutcome(403, "capability_denied", "")
 		}
+	}
+	if hasDeferred {
+		return deferred
 	}
 	// §6.5 (0.8.3.13): the handler grant is validated AFTER check_permission — so a
 	// caller check_permission refuses sees one answer whatever the grant's state —

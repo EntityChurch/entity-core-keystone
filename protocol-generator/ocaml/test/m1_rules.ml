@@ -616,7 +616,10 @@ let r_b ~check =
               [ (Cbor.Text "signers",
                  Cbor.Array (List.map (fun h -> Cbor.Bytes h)
                                [ l448.Model.hash; other.Identity.identity_hash; id3.Identity.identity_hash ]));
-                (Cbor.Text "threshold", Cbor.Uint 2L) ]);
+                (Cbor.Text "threshold", Cbor.Uint 2L);
+                (* rev 6: `audience` names the ed448-filed member -- a signer, but not the
+                   local peer's system/peer, so M6 is still what refuses it. *)
+                (Cbor.Text "audience", Cbor.Bytes l448.Model.hash) ]);
            (Cbor.Text "grantee", Cbor.Bytes local.Identity.identity_hash);
            (Cbor.Text "grants", Cbor.Array all_grants) ])
   in

@@ -54,7 +54,7 @@ extension Peer {
                            "/" + p + "/system/handler/" + pattern]
             if unbound.contains(where: inGrowOnlySubtree) {
                 return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
-                    message: "unregister: the revocation and withdrawal sets are written only by revoke")
+                    message: "unregister: the reserved grow-only subtrees are never unbound")
             }
             try await unregisterHandler(pattern: pattern)
             let ok = try Model.emptyParams()
@@ -118,13 +118,15 @@ extension Peer {
         await store.bind(path: "/" + p + "/system/handler/" + pattern, iface.entity)
     }
 
-    /// `unregister` reverses all five writes (§6.2).
+    /// `unregister` (post-0.8.3.25 rev 5, §6.2 / §6.13(a)): unbinds the manifest, the
+    /// interface and the grant at `system/capability/grants/{pattern}`. **It removes no
+    /// signature**: a signature is not authority (markers are, S-7) and a verified
+    /// signature binding is never displaced (S-10); an orphaned one is harmless. BEFORE
+    /// (2026-10-08): it unbound `system/signature/{hex(grant)}` for whatever token the
+    /// grant path named at the time — a path anyone with a capability on it can rebind
+    /// to another token this peer signed, deleting that token's verified signature.
     func unregisterHandler(pattern: String) async throws {
         let p = identity.peerID
-        // recover grant hash to unbind its signature.
-        if let grant = await store.getAt(path: "/" + p + "/system/capability/grants/" + pattern), let gh = grant.contentHash {
-            await store.unbind(path: "/" + p + "/system/signature/" + Hex.encode(gh))
-        }
         await store.unbind(path: "/" + p + "/" + pattern)
         await store.unbind(path: "/" + p + "/system/capability/grants/" + pattern)
         await store.unbind(path: "/" + p + "/system/handler/" + pattern)
@@ -230,8 +232,17 @@ extension Peer {
         return try okResponse(requestID: requestID, result: grant)
     }
 
-    /// §6.2 revoke: write a revocation marker — the sole revocation authority (S-7); a
-    /// capability's storage path is never touched.
+    /// §6.2 revoke: write a revocation marker — the sole revocation authority (S-7) — or,
+    /// for a constituent's case-(b) revoke of a K-of-N root, a withdrawal; a capability's
+    /// storage path is never touched.
+    ///
+    /// THE RESPONSE IS THE EMPTY PARAMS ENTITY (`primitive/any`), not the record. Landed
+    /// §3.6/§6.2 declares no output type for `revoke` and the proposal adds none; the
+    /// record is read where it is bound (`tree:get` of the marker / withdrawal path). An
+    /// oracle row that reads the record from the revoke RESPONSE assumes an output the
+    /// text does not declare — that is reported upstream, not matched here (2026-10-08:
+    /// answering the bound record was built and reverted, so the five M1 peers answer
+    /// alike).
     func capabilityRevoke(requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
         guard let p = params(ctx.execute), let token = p.bytesAt("token") else {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
@@ -241,52 +252,75 @@ extension Peer {
         if token.allSatisfy({ $0 == 0 }) {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        // S-7: the revocation set is grow-only — a marker already bound is never
-        // overwritten (a second revoke is a no-op success, and keeps the first record).
-        // The check and the write are ONE actor step (`bindIfAbsent`): a separate
-        // isBound-then-bind lets two racing revokes both pass the check.
         let author = ctx.execute.data.bytesAt("author")
         var revokedToken = ctx.included[HashKey(token)]
         if revokedToken == nil { revokedToken = await store.getByHash(token) }
-        // Post-0.8.3.25 rev 4 S-7: case (b) was decided ONCE, by `verifyRequest`'s case-(b)
-        // predicate (the dispatcher ran no check_permission for it), and is carried here in
-        // the context. Its writes count against the per-revoker quota. A target-carried
-        // revoke the predicate refused and check_permission authorized is case (a): a plain
-        // marker, never a withdrawal, never charged. (This read `isCaseBRevoke(execute)` —
-        // the request's SHAPE — which would have charged case (a) as (b).)
-        let caseB = ctx.revokeCaseB
-        if caseB, let author, let target = revokedToken, Capability.isMultiSig(target) {
+        let now = nowMillis()
+
+        // Case (b) was decided ONCE, by `verifyRequest`'s predicate (no check_permission
+        // ran for it), and is carried here with its charged party. A target-carried revoke
+        // the predicate refused and check_permission authorized is case (a): a plain
+        // marker, never a withdrawal, never charged.
+        let plan = ctx.caseB
+        let quota: (Store.CountedBind?) throws -> BuiltEntity? = { [self] outcome in
+            outcome == .overQuota ? try errorResponse(requestID: requestID, status: 429, code: "rate_limited") : nil
+        }
+        if let plan, plan.withdrawal, let author, let target = revokedToken {
             // A constituent's case-(b) revoke of a K-of-N root WITHDRAWS its own signature
-            // (`caseBPermits` admitted it only as a signer with a verifying signature) —
-            // a withdrawal, never a revocation marker.
-            let record = try Model.make(type: "system/capability/withdrawal", data: .textMap([
-                ("token", .bytes(token)), ("signer", .bytes(author)), ("revoked_at", .uint(nowMillis())),
-            ]))
-            let outcome = await store.bindIfAbsentCounted(path: withdrawalPath(token, signer: author), record.entity,
-                                                          revoker: author, limit: caseBQuotaPerRevoker)
-            if outcome == .overQuota {
-                return try errorResponse(requestID: requestID, status: 429, code: "rate_limited")
-            }
+            // — `system/capability/withdrawal` (rev 5), never a revocation marker.
+            var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("signer", .bytes(author)),
+                                                 ("revoked_at", .uint(now))]
+            if let exp = target.data.uintAt("expires_at") { fields.append(("expires_at", .uint(exp))) }
+            fields.append(("charged_to", .bytes(plan.chargedTo)))
+            let record = try Model.make(type: "system/capability/withdrawal", data: .textMap(fields))
+            let path = withdrawalPath(token, signer: author)
+            let outcome = await store.bindIfAbsentCharged(path: path, record.entity, charges: charges(plan, author))
+            if let refusal = try quota(outcome) { return refusal }
             return try okResponse(requestID: requestID, result: try Model.emptyParams())
         }
         let markerPath = revocationMarkerPath(token)
-        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
-        // §3.6 (S-7): who revoked, and the revoked token's own `expires_at` (when it
-        // resolves) — the latter is what bounds the marker's eventual removal.
+        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(now))]
         if let author { fields.append(("revoked_by", .bytes(author))) }
-        if let exp = revokedToken?.data.uintAt("expires_at") { fields.append(("expires_at", .uint(exp))) }
+        // S-7 rev 5: the EARLIEST `expires_at` on the target's chain (absent only if no
+        // link has one) — the chain dies when its first link does.
+        if let target = revokedToken, let exp = await earliestExpiry(onChainOf: target, included: ctx.included) {
+            fields.append(("expires_at", .uint(exp)))
+        }
+        if let plan { fields.append(("charged_to", .bytes(plan.chargedTo))) }   // rev 6, case (b) only
         let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
-        if caseB, let author {
-            let outcome = await store.bindIfAbsentCounted(path: markerPath, marker.entity,
-                                                          revoker: author, limit: caseBQuotaPerRevoker)
-            if outcome == .overQuota {
-                return try errorResponse(requestID: requestID, status: 429, code: "rate_limited")
-            }
+        if let plan, let author {
+            let outcome = await store.bindIfAbsentCharged(path: markerPath, marker.entity, charges: charges(plan, author))
+            if let refusal = try quota(outcome) { return refusal }
         } else {
+            // S-7: grow-only — a marker already bound is never overwritten (a second revoke
+            // is a no-op success and keeps the first record). One actor step.
             _ = await store.bindIfAbsent(path: markerPath, marker.entity)
         }
-        let ok = try Model.emptyParams()
-        return try okResponse(requestID: requestID, result: ok)
+        return try okResponse(requestID: requestID, result: try Model.emptyParams())
+    }
+
+    /// Rev 5/6 quota: the declared quota of the CHARGED party (the chain's root grantee,
+    /// or a pre-threshold withdrawal's constituent), and this peer's per-revoker
+    /// sub-limit (kept from rev 4: one revoker can then spend at most that much of a
+    /// sibling's share).
+    func charges(_ plan: CaseBPlan, _ revoker: [UInt8]) -> [(account: String, limit: Int)] {
+        [(Store.chargedAccount(plan.chargedTo), chainQuotaPerRootGrantee),
+         (Store.revokerAccount(revoker), caseBQuotaPerRevoker)]
+    }
+
+    /// The earliest `expires_at` over `target` and its ancestors (resolved from
+    /// `included`, then the store); nil when no resolvable link has one.
+    func earliestExpiry(onChainOf target: Entity, included: [HashKey: Entity]) async -> UInt64? {
+        var current: Entity? = target
+        var out: UInt64?
+        for _ in 0..<256 {
+            guard let c = current else { break }
+            if let e = c.data.uintAt("expires_at") { out = min(out ?? e, e) }
+            guard let parent = c.data.bytesAt("parent") else { break }
+            current = included[HashKey(parent)]
+            if current == nil { current = await store.getByHash(parent) }
+        }
+        return out
     }
 
     /// §6.2 configure: write a policy entry at system/capability/policy/{peer_pattern}.
@@ -319,6 +353,9 @@ extension Peer {
         let entity = Entity(type: "system/capability/policy-entry", data: p,
                             contentHash: try? ContentHash.contentHash(type: "system/capability/policy-entry", data: p))
         await store.bind(path: "/" + localPeerID + "/system/capability/policy/" + peerPattern, entity)
+        // S-9: a key named in a policy entry holds durable authority — a cached revocation
+        // of it is bound now.
+        await promoteCachedRevocations()
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)
     }

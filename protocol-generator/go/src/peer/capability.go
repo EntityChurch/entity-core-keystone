@@ -36,7 +36,70 @@ const (
 	// VerdictUnresolvableGrantee — a grantee that cannot be resolved (§5.5 401
 	// carve-out, distinct from a 403 authz denial).
 	VerdictUnresolvableGrantee
+	// The four below are DEFERRED 403s (post-0.8.3.25 rev 5/6, S-5's pinned
+	// verify_request order: chain, scope and expiry → revocation of every link and key).
+	// verifyRequest returns them only once the chain verified structurally; the
+	// dispatcher still runs check_permission (scope) first, and a scope failure answers
+	// capability_denied in their place.
+	//
+	// VerdictExpired — S-6/S-8: a link is expired (-> 403 capability_expired).
+	VerdictExpired
+	// VerdictNotYetValid — S-6/S-8: a link is not yet valid (-> 403
+	// capability_not_yet_valid).
+	VerdictNotYetValid
+	// VerdictRevoked — S-7/S-9 (L-18): a marker on a link, a withdrawal-killed
+	// multi-granter root, or a revoked key on a link (-> 403 capability_revoked).
+	VerdictRevoked
+	// VerdictPeerRevoked — S-9: the request's author key is revoked or denied
+	// (-> 403 peer_revoked).
+	VerdictPeerRevoked
 )
+
+// ── S-8: one validity predicate, on the verifier's clock ─────────────────────
+
+// VALIDITY_SKEW_MS is S, this peer's declared skew (S-5/S-8: RECOMMENDED 30 s).
+const VALIDITY_SKEW_MS uint64 = 30_000
+
+// S_MAX_MS is the protocol constant S_MAX (S-5): S ≤ S_MAX.
+const S_MAX_MS uint64 = 300_000
+
+// A compile-time assertion that S ≤ S_MAX: a negative constant does not convert to uint64.
+const _ = uint64(S_MAX_MS - VALIDITY_SKEW_MS)
+
+// DISCARD_RECORD_MS is R, S-5's discard record, held CONSTANT at its first value — the
+// build time of this revision (2026-10-08T00:00:00Z). R rises only when state is
+// discarded; M1 discards nothing (no marker, withdrawal, record or floor is ever
+// removed), so R never moves and D (the discard guard) is not built.
+const DISCARD_RECORD_MS uint64 = 1_791_417_600_000
+
+// validityVerdict is §5.5's predicate as S-8 restates it, for one capability or link:
+// valid iff start < end ∧ start − S ≤ F ∧ max(F, R) < end + S, with start = not_before
+// if present else created_at, end = expires_at (absent: no end). Below start − S is
+// not yet valid; at or past end + S is expired. An empty interval (start ≥ end, e.g.
+// ttl_ms 0) is valid at no instant and answers expired.
+func validityVerdict(e Entity, F uint64) Verdict {
+	start, hasStart := e.Uint("not_before")
+	if !hasStart {
+		start, hasStart = e.Uint("created_at")
+	}
+	end, hasEnd := e.Uint("expires_at")
+	if hasStart && hasEnd && start >= end {
+		return VerdictExpired
+	}
+	if hasStart && F+VALIDITY_SKEW_MS < start { // F < start − S, without underflow
+		return VerdictNotYetValid
+	}
+	if hasEnd {
+		m := F
+		if DISCARD_RECORD_MS > m {
+			m = DISCARD_RECORD_MS
+		}
+		if m >= end+VALIDITY_SKEW_MS {
+			return VerdictExpired
+		}
+	}
+	return VerdictAllow
+}
 
 // resolveFn resolves a content_hash to an entity (included-first, then store).
 type resolveFn func(h []byte) (Entity, bool)
@@ -773,16 +836,19 @@ func isAttenuated(localPeer, childPeer, parentPeer string, child, parent Entity)
 			return false
 		}
 	}
+	// S-8 (post-0.8.3.25 rev 5, §5.7): a link's expires_at later than its parent's is
+	// refused — two fields, compared exactly, no clock. A link with NO expires_at under a
+	// parent that has one is accepted outside a max_delegation_ttl caveat (that caveat
+	// refuses it, checkDelegationCaveats): an absent field is not a later value, and the
+	// link is dead when its parent is, because every link is checked.
+	// BEFORE (until the rev-5 fix-up, 2026-10-08): `parent finite, child absent` was
+	// refused here as an attenuation failure (capability_denied).
 	pe, pok := parent.Uint("expires_at")
 	ce, cok := child.Uint("expires_at")
-	switch {
-	case pok && !cok:
-		return false // child infinite, parent finite
-	case pok && cok:
+	if pok && cok {
 		return ce <= pe
-	default:
-		return true
 	}
+	return true
 }
 
 func cborTrue(v cbor.Value) bool { return v.Kind == cbor.KindBool && v.Bool }
@@ -962,7 +1028,12 @@ func delegationCaveatsReadable(link Entity) bool {
 	return true
 }
 
-func checkDelegationCaveats(parent, child Entity, depth uint64) bool {
+// checkDelegationCaveats — max_delegation_ttl (S-8, rev 5): a link with no expires_at is refused, and child_ttl
+// is measured from min(created_at, F + S) — F + S when created_at is absent — so a
+// delegator cannot buy lifetime by writing a later created_at. BEFORE (until the rev-5
+// fix-up): child_ttl = expires_at − created_at, and an absent created_at was admitted
+// ("cannot bound").
+func checkDelegationCaveats(parent, child Entity, depth, F uint64) bool {
 	caveats, ok := parent.Field("delegation_caveats")
 	if !ok || caveats.Kind != cbor.KindMap {
 		return true
@@ -977,16 +1048,15 @@ func checkDelegationCaveats(parent, child Entity, depth uint64) bool {
 	}
 	if mt, ok := MapField(caveats, "max_delegation_ttl"); ok && mt.Kind == cbor.KindUint {
 		ex, exok := child.Uint("expires_at")
-		cr, crok := child.Uint("created_at")
-		switch {
-		case exok && crok:
-			if ex-cr > mt.Uint {
-				return false
-			}
-		case exok:
-			// created_at absent — cannot bound, admit
-		default:
+		if !exok {
 			return false // infinite child lifetime exceeds any limit
+		}
+		from := F + VALIDITY_SKEW_MS
+		if cr, ok := child.Uint("created_at"); ok && cr < from {
+			from = cr
+		}
+		if ex > from && ex-from > mt.Uint {
+			return false
 		}
 	}
 	return true
@@ -1066,87 +1136,261 @@ func isMultisig(cap Entity) bool {
 	return ok && v.Kind == cbor.KindMap
 }
 
-// multisigRootOK verifies a §3.6 / §5.5 multi-signature quorum root: M3
-// structure (root-only, N>=2, 2<=threshold<=N, distinct signers), §5.5 M6 (the
-// local peer is one of the signers), §5.5 M4 (at least threshold DISTINCT
-// signers each carry a valid signature over the root content hash).
+// MultiGranterAudienceRev6 switches on revision 6's multi-granter `audience` rule
+// (post-0.8.3.25 S-7, "A multi-granter root"; a `system/hash`, a member of `signers`, the
+// local peer's `system/peer`).
 //
-// withdrawn (post-0.8.3.25 rev 4, S-7 "A multi-granter root"): a constituent
-// signature that has been WITHDRAWN does not count toward threshold. nil = withdrawals
-// are not consulted (the case-(b) "by signature and root" predicate). A revoked
-// constituent KEY will not count either once S-9 lands on M1 (not built yet).
+// Held until the oracle sends rev 6's `system/hash` audience (go's revision-6 validator);
+// flip it at that re-pin. Off = the pre-rev-4 shape: `audience` is not read at all.
 //
-// M6 is the landed text (§5.5 root trust): the local peer is in `signers` AND HAS
-// SIGNED. BEFORE (until 2026-10-07): only membership was checked, so a root the
-// local peer never signed verified on two other constituents' signatures.
-func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included Included, withdrawn func(signer []byte) bool) bool {
+// Off is the default because the pinned oracle (go 7f10079) sends revision 5's
+// `system/peer-id` form on every multi-granter root, so building the rule refused every
+// positive control in the `multisig.*` category (a proposal rule that contradicts a
+// pinned check is HELD, not built red). §5.5 M6 — the local peer is listed in `signers`
+// AND has signed — stays in force either way. A variable rather than a const only so the
+// unit tests that pin the rule can run it on; nothing else assigns it.
+var MultiGranterAudienceRev6 = false
+
+// msShape is a multi-granter root's quorum after M3 (and, with MultiGranterAudienceRev6,
+// rev 6's `audience` checks).
+type msShape struct {
+	signers   [][]byte
+	threshold uint64
+	// audience: the rev-6 `audience` (nil when MultiGranterAudienceRev6 is off).
+	audience []byte
+	// local: the constituent that is the local peer — the audience when the rev-6 rule is
+	// on, else the signer whose system/peer resolves to localPeer (nil: not listed, so
+	// M6 fails).
+	local []byte
+}
+
+// multisigShape checks a §3.6 multi-granter root's STRUCTURE: M3 (root-only, N ≥ 2,
+// [the `audience` half below runs only with MultiGranterAudienceRev6 on — off, it is skipped]
+// 2 ≤ threshold ≤ N, distinct signers) and the rev-6 `audience` (post-0.8.3.25 S-7, "A
+// multi-granter root"): REQUIRED, a `system/hash`, a MEMBER OF `signers`, and — §5.5
+// M6 as amended — the content hash of the LOCAL peer's `system/peer` (it resolves to a
+// system/peer whose peer_id is localPeer). A group that wants authority at several
+// peers issues one root per peer.
+//
+// BEFORE (until rev 6, 2026-10-08): no audience was read; a root was valid at EVERY
+// constituent that signed it, so a fully signed root naming another constituent (or
+// none) was admitted here. Revision 5's peer-id form of `audience` is refused (it is
+// not a system/hash) — the two forms are not both accepted.
+func multisigShape(localPeer string, resolve resolveFn, root Entity) (msShape, bool) {
 	gv, ok := root.Field("granter")
 	if !ok || gv.Kind != cbor.KindMap {
-		return false
+		return msShape{}, false
 	}
 	sv, ok := MapField(gv, "signers")
 	if !ok || sv.Kind != cbor.KindArray {
-		return false
+		return msShape{}, false
 	}
 	tv, ok := MapField(gv, "threshold")
 	if !ok || tv.Kind != cbor.KindUint {
-		return false
+		return msShape{}, false
 	}
-	threshold := tv.Uint
-	signers := make([][]byte, 0, len(sv.Array))
+	sh := msShape{threshold: tv.Uint}
 	for _, e := range sv.Array {
 		if e.Kind != cbor.KindBytes {
-			return false
+			return msShape{}, false
 		}
-		signers = append(signers, e.Bytes)
+		sh.signers = append(sh.signers, e.Bytes)
 	}
-	n := uint64(len(signers))
-	// M3: root-only, quorum shape, distinct signers.
+	n := uint64(len(sh.signers))
 	if _, ok := root.Bytes("parent"); ok {
-		return false // multi-sig is root-only
+		return msShape{}, false // multi-sig is root-only
 	}
-	if n < 2 || threshold < 2 || threshold > n {
-		return false
+	if n < 2 || sh.threshold < 2 || sh.threshold > n {
+		return msShape{}, false
 	}
-	for i := 0; i < len(signers); i++ {
-		for j := i + 1; j < len(signers); j++ {
-			if bytesEqual(signers[i], signers[j]) {
-				return false // duplicate signer
+	for i := 0; i < len(sh.signers); i++ {
+		for j := i + 1; j < len(sh.signers); j++ {
+			if bytesEqual(sh.signers[i], sh.signers[j]) {
+				return msShape{}, false // duplicate signer
 			}
 		}
 	}
-	// M6: the local peer MUST be a quorum member AND have signed.
-	localSigned := false
-	for _, sh := range signers {
-		if s, ok := resolve(sh); ok {
-			if pid, ok := peerIDOf(s); ok && pid == localPeer {
-				if sgn, ok := findSignatureBy(root.Hash, sh, included); ok && VerifySignature(sgn, s) {
-					localSigned = true
+	if !MultiGranterAudienceRev6 {
+		// `audience` is not read: not required, not compared. M6's "local listed" is
+		// found by resolving each signer (multisigRootOK requires it AND signed).
+		for _, s := range sh.signers {
+			if sp, ok := resolve(s); ok {
+				if pid, ok := peerIDOf(sp); ok && pid == localPeer {
+					sh.local = s
+					break
 				}
-				break
 			}
 		}
+		return sh, true
 	}
-	if !localSigned {
+	av, ok := MapField(gv, "audience")
+	if !ok || av.Kind != cbor.KindBytes {
+		return msShape{}, false // absent, or not a system/hash (rev 5's peer-id form)
+	}
+	member := false
+	for _, s := range sh.signers {
+		if bytesEqual(s, av.Bytes) {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return msShape{}, false
+	}
+	ap, ok := resolve(av.Bytes)
+	if !ok || ap.Type != "system/peer" {
+		return msShape{}, false
+	}
+	if pid, ok := peerIDOf(ap); !ok || pid != localPeer {
+		return msShape{}, false
+	}
+	sh.audience = av.Bytes
+	sh.local = av.Bytes
+	return sh, true
+}
+
+// multisigSigned: signer has a signature over root, in `included`, that verifies.
+// Rev 6: the signatures counted are the ones §5.5 M4 verified FOR THIS REQUEST, found in
+// `included` as find_signature_by_signer finds them — never only the ones already bound
+// in the store, which would refuse a valid root on its first use.
+func multisigSigned(resolve resolveFn, root Entity, signer []byte, included Included) bool {
+	s, ok := resolve(signer)
+	if !ok {
 		return false
 	}
-	// M4: count DISTINCT signers with a valid, unwithdrawn signature over the root
-	// content hash. (signers are already distinct by M3, so each contributes at most
-	// once.)
+	sgn, ok := findSignatureBy(root.Hash, signer, included)
+	return ok && VerifySignature(sgn, s)
+}
+
+// multisigCount is M4's count: DISTINCT signers (distinct by M3) with a verifying
+// signature in `included`, skipping any `excluded` reports (nil: none).
+func multisigCount(resolve resolveFn, root Entity, sh msShape, included Included, excluded func(signer []byte) bool) uint64 {
 	valid := uint64(0)
-	for _, sh := range signers {
-		s, ok := resolve(sh)
-		if !ok {
+	for _, s := range sh.signers {
+		if excluded != nil && excluded(s) {
 			continue
 		}
-		if withdrawn != nil && withdrawn(sh) {
-			continue
-		}
-		if sgn, ok := findSignatureBy(root.Hash, sh, included); ok && VerifySignature(sgn, s) {
+		if multisigSigned(resolve, root, s, included) {
 			valid++
 		}
 	}
-	return valid >= threshold
+	return valid
+}
+
+// multisigRootOK verifies a §3.6 / §5.5 multi-signature quorum root: multisigShape (M3
+// + audience), M6 (the local peer — the audience — HAS SIGNED), M4 (at least threshold
+// verifying signatures, less any `excluded`).
+//
+// excluded: nil = every verifying signature counts (the chain step and the case-(b)
+// "by signature and root" predicate). The live count — signatures withdrawn, or by a
+// revoked key (S-9), do not count — is S-7's "revocation and key revocation are one
+// count", and it is asked by isRevoked and multisigValidHere, so a withdrawal-killed
+// root is capability_revoked rather than capability_denied.
+func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included Included, excluded func(signer []byte) bool) bool {
+	sh, ok := multisigShape(localPeer, resolve, root)
+	if !ok {
+		return false
+	}
+	if sh.local == nil || !multisigSigned(resolve, root, sh.local, included) {
+		return false // M6: the local peer is listed AND has signed
+	}
+	return multisigCount(resolve, root, sh, included, excluded) >= sh.threshold
+}
+
+// multisigLiveExcluded is the S-7 rev 4 live-count exclusion at this peer: a signature
+// WITHDRAWN (system/capability/withdrawals/{root}/{signer}) or by a key revoked or
+// denied (S-9) does not count toward threshold.
+func multisigLiveExcluded(localPeer string, store *Store, root Entity) func(signer []byte) bool {
+	return func(signer []byte) bool {
+		return withdrawalExists(localPeer, store, root.Hash, signer) || keyRevokedFor(localPeer, store, signer, root)
+	}
+}
+
+// multisigValidHere: the root is VALID HERE under M6 — shape, the local peer signed,
+// and threshold live signatures (unwithdrawn, unrevoked keys). This, and not a bare
+// signature count, decides whether a withdrawal is PRE-threshold (our reading, routed
+// upstream: a root that threshold OTHER constituents signed but the local peer did not
+// confers nothing here, so its withdrawal is charged to the constituent).
+func multisigValidHere(localPeer string, store *Store, resolve resolveFn, root Entity, included Included) bool {
+	return multisigRootOK(localPeer, resolve, root, included, multisigLiveExcluded(localPeer, store, root))
+}
+
+// MULTI_GRANTERS_DIR is rev 6's held-group directory: a peer holds a multi-granter group
+// when the §3.6 `system/capability/multi-granter` entity {signers sorted bytewise
+// ascending, threshold} is bound at system/capability/multi-granters/{hex(content_hash)}.
+const MULTI_GRANTERS_DIR = "system/capability/multi-granters/"
+
+// groupEntityOf builds the held-group entity of a root's quorum: its signers sorted
+// bytewise ascending, and its threshold (no audience — a root names its set, and one
+// group issues one root per audience).
+func groupEntityOf(sh msShape) Entity {
+	sorted := append([][]byte(nil), sh.signers...)
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0 && bytesLess(sorted[j], sorted[j-1]); j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+	vs := make([]cbor.Value, len(sorted))
+	for i, h := range sorted {
+		vs[i] = cbor.Bytes(h)
+	}
+	return mustEntity("system/capability/multi-granter", cbor.NewMap(
+		cbor.Entry("signers", cbor.Value{Kind: cbor.KindArray, Array: vs}),
+		cbor.Entry("threshold", cbor.Uint(sh.threshold)),
+	))
+}
+
+func bytesLess(a, b []byte) bool {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+// groupHeld: one lookup, no scan — and the BOUND hash must equal the computed one: an
+// entity bound under the right key with different content is not the group.
+func groupHeld(localPeer string, store *Store, sh msShape) bool {
+	g := groupEntityOf(sh)
+	return store.HashAt("/"+localPeer+"/"+MULTI_GRANTERS_DIR+hexOf(g.Hash)) == hexOf(g.Hash)
+}
+
+// withdrawalDecision is S-7's acceptance of a constituent's withdrawal from a
+// multi-granter root (rev 5 + rev 6): `audience` is the local peer (multisigShape), the
+// author is in `signers` and its own signature on the root verifies. A root VALID HERE
+// is a post-validity withdrawal (charged to the root grantee). Otherwise it is
+// PRE-THRESHOLD, accepted only when the local peer HOLDS THE ROOT'S GROUP, and charged
+// to the withdrawing constituent (pre = true).
+func withdrawalDecision(localPeer string, store *Store, root Entity, author []byte, included Included) (ok, pre bool) {
+	resolve := capResolve(included, store)
+	sh, ok := multisigShape(localPeer, resolve, root)
+	if !ok {
+		return false, false
+	}
+	// A revoke authored by the audience's own key with `capability` = the root is case
+	// (a) (rev 5): the audience's operator revokes the whole root, never withdraws.
+	// With the rev-6 rule off, `audience` is not read and this split is not made.
+	if sh.audience != nil && bytesEqual(author, sh.audience) {
+		return false, false
+	}
+	member := false
+	for _, s := range sh.signers {
+		if bytesEqual(s, author) {
+			member = true
+			break
+		}
+	}
+	if !member || !multisigSigned(resolve, root, author, included) {
+		return false, false
+	}
+	if multisigValidHere(localPeer, store, resolve, root, included) {
+		return true, false
+	}
+	if !groupHeld(localPeer, store, sh) {
+		return false, false
+	}
+	return true, true
 }
 
 // findSignatureBy returns the signature over target authored by signerHash.
@@ -1205,9 +1449,10 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 		if rootPeer != localPeer {
 			return VerdictAuthzDeny
 		}
-		// §3.6 / §5.5 K-of-N quorum root (M3/M4/M6). No single granter.
-		withdrawn := func(signer []byte) bool { return withdrawalExists(localPeer, store, root.Hash, signer) }
-		if !multisigRootOK(localPeer, resolve, root, included, withdrawn) {
+		// §3.6 / §5.5 K-of-N quorum root (M3/M4/M6 + rev-6 audience). No single granter.
+		// Every verifying signature counts HERE; withdrawals and revoked keys are the
+		// revocation step's (isRevoked), so a root they kill answers capability_revoked.
+		if !multisigRootOK(localPeer, resolve, root, included, nil) {
 			return VerdictAuthzDeny
 		}
 	} else {
@@ -1226,6 +1471,7 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 	}
 
 	now := nowMillis()
+	temporal := VerdictAllow
 	n := len(chain)
 	for i := 0; i < n; i++ {
 		current := chain[i]
@@ -1269,11 +1515,12 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 		if !delegationCaveatsReadable(current) {
 			return VerdictAuthzDeny
 		}
-		if nb, ok := current.Uint("not_before"); ok && now < nb {
-			return VerdictAuthzDeny
-		}
-		if ex, ok := current.Uint("expires_at"); ok && ex < now {
-			return VerdictAuthzDeny
+		// S-8's one predicate. Expiry is DEFERRED, not returned here: S-5 orders chain,
+		// scope and expiry, so a later structural failure on this chain still answers
+		// capability_denied. BEFORE (until rev 5): `now < not_before` and `expires_at <
+		// now` denied as capability_denied, with no skew and no created_at start.
+		if temporal == VerdictAllow {
+			temporal = validityVerdict(current, now)
 		}
 		// delegation link to parent
 		if i < n-1 {
@@ -1287,12 +1534,20 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			cg, cgok := current.Bytes("granter")
 			if !pgok || !cgok || !bytesEqual(pg, cg) ||
 				!isAttenuated(localPeer, childPeer, parentPeer, current, parent) ||
-				!checkDelegationCaveats(parent, current, uint64(i)) {
+				!checkDelegationCaveats(parent, current, uint64(i), now) {
+				return VerdictAuthzDeny
+			}
+			// S-8 (rev 5, §5.7): a link whose created_at is later than F + S is refused
+			// (future-dated). OUR READING: it is a §5.7 delegation refusal, answered as
+			// its sibling (expires_at later than the parent's) is — capability_denied;
+			// the text names no code for it. The parent's created_at is NOT compared:
+			// it reads two issuers' clocks and adds no bound this rule does not.
+			if cr, ok := current.Uint("created_at"); ok && cr > now+VALIDITY_SKEW_MS {
 				return VerdictAuthzDeny
 			}
 		}
 	}
-	return VerdictAllow
+	return temporal
 }
 
 // isRevoked is §5.1 is_revoked as post-0.8.3.25 rev 3 S-7 restates it: a chain is
@@ -1312,6 +1567,22 @@ func isRevoked(localPeer string, store *Store, capability Entity, included Inclu
 		visited[key] = true
 		if revocationMarkerExists(localPeer, store, current.Hash) {
 			return true
+		}
+		// S-9 any_key_revoked: every granter and the grantee of every link; for a
+		// multi-granter root, fewer than `threshold` live, unwithdrawn signatures by
+		// unrevoked keys (S-7 rev 4: one count). A revoked constituent does NOT kill the
+		// root outright — its signature simply stops counting.
+		if ge, ok := current.Bytes("grantee"); ok && keyRevokedFor(localPeer, store, ge, current) {
+			return true
+		}
+		if gr, ok := current.Bytes("granter"); ok {
+			if keyRevokedFor(localPeer, store, gr, current) {
+				return true
+			}
+		} else if isMultisig(current) {
+			if !multisigRootOK(localPeer, resolve, current, included, multisigLiveExcluded(localPeer, store, current)) {
+				return true
+			}
 		}
 		ph, ok := current.Bytes("parent")
 		if !ok {
@@ -1378,11 +1649,19 @@ func granterMayRevoke(localPeer string, store *Store, exec Entity, included Incl
 	}
 	resolve := capResolve(included, store)
 	target, ok := resolve(tokenH)
-	if !ok || !chainVerifiesBySignatureAndRoot(localPeer, store, target, included) {
+	if !ok {
 		return false
 	}
+	// A multi-granter root target: a constituent WITHDRAWS its own signature (rev 5/6),
+	// accepted before threshold too, when the local peer holds the root's group.
+	// BEFORE (rev 4): the root had to pass threshold here, so no withdrawal could be
+	// made during the approval window, and `audience` was not read.
 	if isMultisig(target) {
-		return constituentSigned(resolve, target, author, included)
+		ok, _ := withdrawalDecision(localPeer, store, target, author, included)
+		return ok
+	}
+	if !chainVerifiesBySignatureAndRoot(localPeer, store, target, included) {
+		return false
 	}
 	chain, ok := collectChain(target, resolve)
 	if !ok {
@@ -1497,9 +1776,13 @@ func withdrawalExists(localPeer string, store *Store, root, signer []byte) bool 
 // grow-only sets (S-7): the revocation markers (rev 3) and the multi-granter
 // withdrawals (rev 4). Only `revoke` writes there; every other write path refuses.
 // Segment-bounded: `…/withdrawalsX` is not inside.
+//
+// S-9 (rev 4) adds system/peer/revocations/: a bound peer revocation is never
+// overwritten or unbound, by any caller or write path. (A NEW one may be bound by a
+// capability-authorized tree:put, which treeHandler.put routes before this test.)
 func inGrowOnlySubtree(localPeer, path string) bool {
-	for _, sub := range []string{"revocations", "withdrawals"} {
-		prefix := "/" + localPeer + "/system/capability/" + sub + "/"
+	for _, sub := range []string{"system/capability/revocations", "system/capability/withdrawals", "system/peer/revocations"} {
+		prefix := "/" + localPeer + "/" + sub + "/"
 		if path == prefix[:len(prefix)-1] || startsWith(prefix, path) {
 			return true
 		}
@@ -1551,6 +1834,11 @@ func verifyRequest(localPeer string, store *Store, env Envelope, caseB bool) Ver
 			return VerdictChainTooDeep
 		}
 		if granterMayRevoke(localPeer, store, exec, included) {
+			// Case (b) checks no expiry and no revocation of the target's chain, but a
+			// request authored by a revoked key is refused like any other (S-9).
+			if authorRevoked(localPeer, store, exec) {
+				return VerdictPeerRevoked
+			}
 			return VerdictAllow
 		}
 		return VerdictAuthzDeny
@@ -1564,18 +1852,27 @@ func verifyRequest(localPeer string, store *Store, env Envelope, caseB bool) Ver
 	if chainExceedsDepth(store, cap, included) {
 		return VerdictChainTooDeep
 	}
-	switch verifyCapabilityChain(localPeer, store, cap, included) {
+	// S-5's pinned order: chain, scope and expiry (403) → revocation of every link and
+	// key (403). Scope is check_permission, which the dispatcher runs on every deferred
+	// verdict below before answering it.
+	switch v := verifyCapabilityChain(localPeer, store, cap, included); v {
 	case VerdictAuthzDeny:
 		return VerdictAuthzDeny
 	case VerdictUnresolvableGrantee:
 		return VerdictUnresolvableGrantee
-	case VerdictAllow:
+	case VerdictAllow, VerdictExpired, VerdictNotYetValid:
 		grantee, ok := cap.Bytes("grantee")
 		if !ok || !bytesEqual(grantee, authorH) {
 			return VerdictAuthzDeny
 		}
+		if v != VerdictAllow {
+			return v // capability_expired / capability_not_yet_valid
+		}
+		if authorRevoked(localPeer, store, exec) {
+			return VerdictPeerRevoked
+		}
 		if isRevoked(localPeer, store, cap, included) {
-			return VerdictAuthzDeny
+			return VerdictRevoked // L-18: capability_revoked (was capability_denied)
 		}
 		return VerdictAllow
 	default:

@@ -60,7 +60,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 
 import EntityCore.Model (Entity (..), Envelope (..), textField)
-import EntityCore.Peer (Conn (..), OutboundResult (..), Peer, dispatch, internalErrorResponse, newConn)
+import EntityCore.Peer (Conn (..), OutboundResult (..), Peer, dispatch, forgetSession, internalErrorResponse, newConn)
 import EntityCore.Wire (FramingRefusal (..), frameOfEnvelope, envelopeOfFrame, preAdmissionRefusal, salvageRequestId, makeResponse, errorResult, maxFrame, parseFrameLength)
 
 -- | Per-connection IO state.
@@ -317,6 +317,10 @@ serveConnection peer sock = do
   cio <- makeConnIO sock
   conn <- newConn
   writeIORef (connOutbound conn) (Just (outboundWithin cio))
+  -- S-9 (post-0.8.3.25 rev 4): binding a revocation ends every session with that
+  -- key. A shutdown makes the blocked read return EOF, so the read loop ends and the
+  -- connection closes as it does on any EOF.
+  writeIORef (connClose conn) (void (try (shutdown sock ShutdownBoth) :: IO (Either SomeException ())))
   let onExecute env = do
         -- Per-request isolation: an exception on one adversarial request must NOT
         -- tear down the connection (§3.3 every EXECUTE receives a response).
@@ -329,6 +333,7 @@ serveConnection peer sock = do
           Nothing -> pure ()
   readLoop cio onExecute
   closeConnIO cio
+  forgetSession peer conn
   void (try (close sock) :: IO (Either SomeException ()))
 
 -- | Listen on 127.0.0.1:port (0 = auto). Returns the socket + the bound port.

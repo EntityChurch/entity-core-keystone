@@ -76,7 +76,8 @@ final class RevocationRev4Tests: XCTestCase {
     func groupRoot(signers: [Identity], threshold: UInt64, grantee: Identity) throws -> BuiltEntity {
         try Model.make(type: "system/capability/token", fields: [
             ("granter", .textMap([("signers", .array(signers.map { .bytes($0.identityHash) })),
-                                  ("threshold", .uint(threshold))])),
+                                  ("threshold", .uint(threshold)),
+                                  ("audience", .bytes(local.identityHash))])),   // rev 6
             ("grantee", .bytes(grantee.identityHash)),
             ("grants", .array([wideGrant()])),
             ("created_at", .uint(now - 10_000)),

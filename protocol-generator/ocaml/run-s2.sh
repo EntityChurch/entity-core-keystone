@@ -120,7 +120,16 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #  1157 = 1156 + 1 (2026-10-07; test/m1_rev4.ml B3): a self-held revoke failing the
 #         case-(b) predicate is case (a) (go alignment, Q-31) + its marker row.
 #         Red first: "selftest: 2 of 1157 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1157}"
+#  1279 = 1157 + 122 (2026-10-08, post-0.8.3.25 core proposal revisions 5 + 6;
+#         test/m1_rev56.ml): V 26, U 5, W 7, M 7, K 44, G 6, Q 25, N 2. Multi-granter
+#         fixtures re-pointed to carry `audience` (count unchanged).
+#         Red first: "selftest: 58 of 1277 FAILED".
+#  1299 = 1279 + 20 (2026-10-08, the rev 5/6 fix-up after go 7f10079's census;
+#         test/m1_rev56.ml): G7-G9 3 (MULTI_GRANTER_AUDIENCE_REV6 held OFF: `audience`
+#         not read; G1-G6 and Q8's audience row run with it ON), L 12 (S-8's section 5.7
+#         delegation edits), E 5 (go's authz_expired_1 reproduced; the A1 trace).
+#         Red first: "selftest: 7 of 1297 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1299}"
 
 core() {
   local out

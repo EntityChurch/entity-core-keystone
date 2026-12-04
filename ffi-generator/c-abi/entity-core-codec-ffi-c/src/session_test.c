@@ -689,6 +689,13 @@ static void offer_tests(void) {
     CHECK(ec_offer_encode(nm, ln, 2, buf, 3, &ol) == EC_OUT_OF_SPACE && ol == 13, "offer: OUT_OF_SPACE reports 13");
     const uint8_t *dup[2] = {nm[0], nm[0]};
     CHECK(ec_offer_encode(dup, ln, 2, buf, sizeof buf, &ol) == EC_ENCODE_ERROR, "offer: duplicate refused (encode)");
+    {
+        const uint8_t sp[] = {'a', 0x20, 'b'}, ex[] = {'!', '~'};
+        const uint8_t *spn[] = {sp}, *exn[] = {ex};
+        size_t spl[] = {3}, exl[] = {2};
+        CHECK(ec_offer_encode(spn, spl, 1, buf, sizeof buf, &ol) == EC_ENCODE_ERROR, "offer: a space (0x20) refused (encode)");
+        CHECK(ec_offer_encode(exn, exl, 1, buf, sizeof buf, &ol) == EC_OK, "offer: 0x21 and 0x7E accepted (encode)");
+    }
     uint8_t ok[] = {'E', 'C', 'S', 1, 2, 1, 'a', 2, 'b', 'c', 0xAA, 0xBB};
     CHECK(ec_offer_parse(ok, sizeof ok, &n, &c) == EC_OK && n == 2 && c == 10, "offer: parse reports consumed 10 of 12");
     uint8_t t1[] = {'E', 'C', 'X', 1, 1, 1, 'a'};
@@ -701,11 +708,13 @@ static void offer_tests(void) {
     uint8_t t8[] = {'E', 'C', 'S', 1, 2, 1, 'a', 1, 'a'};
     uint8_t t9[] = {'E', 'C', 'S', 1, 2, 1, 'a'};
     uint8_t t10[] = {'E', 'C', 'S', 1, 1, 3, 'a'};
+    uint8_t t11[] = {'E', 'C', 'S', 1, 1, 3, 'a', 0x20, 'b'}; /* rev 5 Q-24: 0x21–0x7E, no space */
     struct { const uint8_t *p; size_t l; const char *what; } bad[] = {
         {t1, sizeof t1, "wrong prefix"}, {t2, sizeof t2, "wrong version"}, {t3, sizeof t3, "n=0"},
         {t4, sizeof t4, "n=17"}, {t5, sizeof t5, "name len 0"}, {t6, sizeof t6, "name len 65"},
         {t7, sizeof t7, "non-printable"}, {t8, sizeof t8, "duplicate"}, {t9, sizeof t9, "truncated (missing name)"},
         {t10, sizeof t10, "truncated (short name)"}, {ok, 4, "truncated (prefix only)"},
+        {t11, sizeof t11, "a space (0x20)"},
     };
     for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++)
         CHECK(ec_offer_parse(bad[k].p, bad[k].l, &n, &c) == EC_DECODE_ERROR, "offer: parse refuses %s", bad[k].what);

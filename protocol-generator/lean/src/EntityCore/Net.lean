@@ -15,6 +15,9 @@ namespace EntityCore.Net
 @[extern "ec_tcp_send"]        opaque tcpSendRaw (fd : UInt32) (data : @& ByteArray) : IO Unit
 @[extern "ec_tcp_recv_exact"]  opaque tcpRecvExact (fd : UInt32) (n : UInt32) : IO ByteArray
 @[extern "ec_tcp_close"]       opaque tcpClose (fd : UInt32) : IO Unit
+/-- `shutdown(fd, SHUT_RDWR)`: ends a connection from another thread — the reader's
+blocking recv returns EOF (S-9: a revoked key's sessions end). -/
+@[extern "ec_tcp_shutdown"]    opaque tcpShutdown (fd : UInt32) : IO Unit
 
 /-- Wall-clock epoch milliseconds (§4.6 timestamps / the verdict `now`). -/
 @[extern "ec_now_ms"]          opaque nowMs (u : Unit) : IO UInt64

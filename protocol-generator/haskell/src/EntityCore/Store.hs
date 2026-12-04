@@ -47,6 +47,14 @@ module EntityCore.Store
   , listing
   , snapshotContentFn
   , snapshotTreeMember
+    -- * private state (S-5 rev 6): quota counts, never bound in the tree
+  , granteeQuotaKey
+  , revokerQuotaKey
+  , quotaCount
+  , dropPrivateQuota
+  , setPrivateQuota
+  , bindingsUnder
+  , snapshotGetFn
   ) where
 
 import Control.Concurrent.STM
@@ -87,8 +95,10 @@ data Store = Store
   , stContentConsumers :: TVar [ContentStoreEvent -> IO ()]
   , stTreeConsumers :: TVar [TreeChangeEvent -> IO ()]
   , stQuota :: TVar (Map ByteString Int)
-    -- ^ per-key write counts for 'bindIfAbsentQuota' (the S-7 rev 4 per-revoker
-    -- quota). In memory, as the store itself is.
+    -- ^ per-key write counts for 'bindIfAbsentQuota': post-0.8.3.25 S-7's root-grantee
+    -- quota and per-revoker sub-limit ('granteeQuotaKey' / 'revokerQuotaKey'). PRIVATE
+    -- state (S-5 rev 6): never bound in the tree, rebuilt at start from @charged_to@.
+    -- In memory, as the store itself is.
   }
 
 newStore :: IO Store
@@ -147,7 +157,7 @@ bind st path e = () <$ bindWhen (const True) st path e
 -- transaction, so the binding stays verifiable.
 bindChecked :: Store -> (ByteString -> Maybe Entity) -> Text -> Entity -> IO (Either SlotVerdict ())
 bindChecked st extra path e =
-  bindWhenQuota (const True) Nothing extra st path e >>= \case
+  bindWhenQuota (const True) [] extra st path e >>= \case
     QSignatureRefused v -> pure (Left v)
     _ -> pure (Right ())
 
@@ -222,26 +232,26 @@ bindIfAbsent :: Store -> Text -> Entity -> IO Bool
 bindIfAbsent = bindWhen (== Nothing)
 
 bindWhen :: (Maybe ByteString -> Bool) -> Store -> Text -> Entity -> IO Bool
-bindWhen admit st path e = (== QBound) <$> bindWhenQuota admit Nothing (const Nothing) st path e
+bindWhen admit st path e = (== QBound) <$> bindWhenQuota admit [] (const Nothing) st path e
 
 -- | What 'bindIfAbsentQuota' did. 'QSignatureRefused' is S-10's refusal, which
 -- any bind can meet.
 data QuotaBind = QBound | QAlreadyBound | QOverQuota | QSignatureRefused SlotVerdict
   deriving (Eq, Show)
 
--- | 'bindIfAbsent' that also counts against @key@'s quota of @limit@ writes, in ONE
+-- | 'bindIfAbsent' that also counts against EVERY @(key, limit)@ quota given, in ONE
 -- transaction: a bound path is 'QAlreadyBound' (nothing written, nothing counted);
--- otherwise a key already at @limit@ is 'QOverQuota' (nothing written); otherwise
--- the bind happens and the count goes up. No check-then-act window, so concurrent
--- writers cannot overshoot the limit at all (post-0.8.3.25 rev 4 S-7's per-revoker
--- quota rests on this).
-bindIfAbsentQuota :: Store -> ByteString -> Int -> Text -> Entity -> IO QuotaBind
-bindIfAbsentQuota st key limit = bindWhenQuota (== Nothing) (Just (key, limit)) (const Nothing) st
+-- otherwise any key already at its @limit@ is 'QOverQuota' (nothing written, nothing
+-- counted); otherwise the bind happens and every count goes up. No check-then-act
+-- window, so concurrent writers cannot overshoot a limit at all (post-0.8.3.25 S-7:
+-- the root grantee's quota and the per-revoker sub-limit rest on this).
+bindIfAbsentQuota :: Store -> [(ByteString, Int)] -> Text -> Entity -> IO QuotaBind
+bindIfAbsentQuota st quotas = bindWhenQuota (== Nothing) quotas (const Nothing) st
 
 -- | THE bind. Every exported bind reaches the tree through here, and only here.
 bindWhenQuota ::
   (Maybe ByteString -> Bool) ->
-  Maybe (ByteString, Int) ->
+  [(ByteString, Int)] ->
   (ByteString -> Maybe Entity) ->
   Store ->
   Text ->
@@ -257,8 +267,10 @@ bindWhenQuota admit quota extra st path e = do
     -- The quota map is read only by a quota'd bind, so ordinary binds never
     -- conflict with it.
     overQuota <- case quota of
-      Just (k, limit) -> (>= limit) . Map.findWithDefault 0 k <$> readTVar (stQuota st)
-      Nothing -> pure False
+      [] -> pure False
+      qs -> do
+        qm <- readTVar (stQuota st)
+        pure (any (\(k, limit) -> Map.findWithDefault 0 k qm >= limit) qs)
     if not (admit prev)
       then pure (Left QAlreadyBound)
       else if verdict == SlotUnverified || verdict == SlotTaken
@@ -349,3 +361,40 @@ listing st prefix0 = do
         (maybe hOld Just hNew, dOld || dNew)
       acc = Map.foldlWithKey' step Map.empty tm
   pure $ sortOn (\(s, _, _) -> s) [(seg, h, d) | (seg, (h, d)) <- Map.toList acc]
+
+-- ── private state: the quota counts (post-0.8.3.25 S-5 rev 6, S-7) ────────────
+
+-- | The quota key of a chain ROOT GRANTEE (rev 5: case-(b) growth is charged there),
+-- or of a pre-threshold withdrawal's constituent (rev 6).
+granteeQuotaKey :: ByteString -> ByteString
+granteeQuotaKey h = BS.cons 0x47 h -- 'G'
+
+-- | The quota key of a per-revoker sub-limit (rev 5 permits one; this peer keeps the
+-- rev 4 limit as it).
+revokerQuotaKey :: ByteString -> ByteString
+revokerQuotaKey h = BS.cons 0x52 h -- 'R'
+
+quotaCount :: Store -> ByteString -> IO Int
+quotaCount st key = Map.findWithDefault 0 key <$> readTVarIO (stQuota st)
+
+-- | Drop every count, as a restart drops in-memory state (the test seam for
+-- "the count survives a restart").
+dropPrivateQuota :: Store -> IO ()
+dropPrivateQuota st = atomically (writeTVar (stQuota st) Map.empty)
+
+-- | Replace every count (the rebuild at start, from the subtrees' @charged_to@).
+setPrivateQuota :: Store -> Map ByteString Int -> IO ()
+setPrivateQuota st m = atomically (writeTVar (stQuota st) m)
+
+-- | Every binding at or under @prefix@, with its entity (a path whose content is
+-- missing is skipped).
+bindingsUnder :: Store -> Text -> IO [(Text, Entity)]
+bindingsUnder st prefix = do
+  (tm, cm) <- atomically ((,) <$> readTVar (stTree st) <*> readTVar (stContent st))
+  pure [(p, e) | (p, h) <- Map.toList tm, prefix `T.isPrefixOf` p, Just e <- [Map.lookup h cm]]
+
+-- | A pure path → entity lookup over one atomic snapshot of tree and content.
+snapshotGetFn :: Store -> IO (Text -> Maybe Entity)
+snapshotGetFn st = do
+  (tm, cm) <- atomically ((,) <$> readTVar (stTree st) <*> readTVar (stContent st))
+  pure (\p -> Map.lookup p tm >>= (`Map.lookup` cm))

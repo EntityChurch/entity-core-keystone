@@ -270,8 +270,16 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 	withdraw := func(root Entity, s Identity) {
 		gr.p.store.BindIfAbsent(r4WithdrawalPath(gr.p, root.Hash, s), mustEntity("primitive/any", emptyMap()))
 	}
+	// Rev 5/6: the chain step counts every verifying signature; withdrawals are the
+	// revocation step's (one live count), so a withdrawal-killed root is REVOKED
+	// (capability_revoked), not a chain failure. BEFORE (rev 4): the chain step skipped
+	// withdrawn signatures and the root answered capability_denied.
 	verdict := func(root Entity, inc Included) Verdict {
-		return verifyCapabilityChain(gr.p.localPeer, gr.p.store, root, inc)
+		v := verifyCapabilityChain(gr.p.localPeer, gr.p.store, root, inc)
+		if v == VerdictAllow && isRevoked(gr.p.localPeer, gr.p.store, root, inc) {
+			return VerdictRevoked
+		}
+		return v
 	}
 
 	// Signed by 3 of threshold 2: survives one withdrawal, dies at the second.
@@ -284,7 +292,7 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 		t.Error("one withdrawal from a root with slack must not kill it")
 	}
 	withdraw(root, gr.c)
-	if verdict(root, inc) != VerdictAuthzDeny {
+	if verdict(root, inc) != VerdictRevoked {
 		t.Error("a root with fewer than threshold unwithdrawn signatures must not verify")
 	}
 
@@ -295,7 +303,7 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 		t.Fatal("antecedent: a 3-of-3 root signed by all three verifies")
 	}
 	withdraw(exact, gr.b)
-	if verdict(exact, incE) != VerdictAuthzDeny {
+	if verdict(exact, incE) != VerdictRevoked {
 		t.Error("a root signed by exactly threshold dies when one constituent withdraws")
 	}
 

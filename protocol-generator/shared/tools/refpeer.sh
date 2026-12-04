@@ -35,7 +35,16 @@
 # ENV: RPORT (default PORT+1), REFPEER (default the pinned entity-peer).
 
 RPORT="${RPORT:-$((${PORT:-7777} + 1))}"
-REFPEER="${REFPEER:-/work/output/s4-oracles/entity-peer}"
+# The reference peer defaults to the one BESIDE the validator in use, never to the pinned
+# directory: a candidate validator paired with the pinned reference peer is a mixed oracle,
+# and its numbers describe neither. That pairing happened twice — the cohort runner not
+# forwarding REFPEER (2026-10-01) and a hand-written candidate script (2026-10-08) — so the
+# default now follows ORACLE, and an explicit REFPEER from another directory is announced.
+_ORACLE_DIR=$(dirname "${ORACLE:-/work/output/s4-oracles/validate-peer}")
+REFPEER="${REFPEER:-$_ORACLE_DIR/entity-peer}"
+if [ "$(dirname "$REFPEER")" != "$_ORACLE_DIR" ]; then
+  echo "refpeer: WARNING mixed oracle — validator from $_ORACLE_DIR, reference peer from $(dirname "$REFPEER")" >&2
+fi
 REFPEER_FLAG=""
 REFPEER_LOG="${REFPEER_LOG:-/tmp/ref.err}"
 

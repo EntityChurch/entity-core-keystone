@@ -20,6 +20,22 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   author's validator carries the new reading and M1 is re-pinned to it. **Find these before building:** for each new
   MUST, grep the pinned oracle's source (`git grep <code-or-field> <pin> -- cmd/internal/validate`) for a check that
   asserts the old behaviour — a source read before a build is cheaper than a red census after it.
+  **Second shape, 2026-10-08 — a held rule built red blinds every row that uses it as a POSITIVE CONTROL.** Rev 6's
+  `system/hash` multi-granter `audience` was built and enforced on M1 against go `7f10079`, which sends rev 5's
+  `system/peer-id`. Expected: one held row red. Measured: **all eight `multisig.*` rows red**, because each one's
+  positive control mints a valid root with the old `audience`, so the withdrawal, held-group and listed-not-signed
+  work the unit added went unmeasured. **The hold therefore takes the form of a named switch, OFF = the rule is not
+  read at all** (never "check it when present"), with the unit tests run with it ON, and the switch flipped at the
+  re-pin. Before enforcing anything the pin contradicts, grep the pinned validator for how many rows *construct* the
+  shape, not only how many *assert* it.
+- **TRACE WHAT A ROW READS BEFORE MATCHING IT — two of go `7f10079`'s rows asserted something the text does not say.**
+  2026-10-08. `multisig.withdrawal_*` failed on all five M1 peers with *"withdrawal answered a primitive/any record"*;
+  the brief assumed a `tree:get` of the binding, and all five builders' A1 traces found the binding correct and the
+  `primitive/any` to be `revoke`'s own empty response — the row decodes the operation's response, for which the text
+  declares no output type. One builder changed `revoke` to answer the record (matching the oracle); the other four
+  did not; the cohort was made to agree on the text. Likewise `authz_expired_1`'s child carries a bare `*` that
+  landed §5.5a puts out of scope, so a scope-before-expiry seat cannot pass it. **Both went to go as findings, not
+  into the peers.** Enforcement point: none yet — the brief template now says *trace which read the row makes*.
 
 - RATIFIED, FIFTH OCCURRENCE — PLAN AROUND IT: `core_gate_fingerprint` DOES NOT MOVE WHEN THE CORE GATE GAINS CHECKS, AND "the spec delta is minor" IS A JUDGEMENT ABOUT TEXT WHEN THE QUESTION IS ABOUT THE WIRE
 - A score is only a score if every peer was measured on the same checks — and that is now ENFORCED, not assumed

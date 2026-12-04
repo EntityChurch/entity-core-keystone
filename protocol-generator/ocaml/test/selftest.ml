@@ -277,7 +277,10 @@ let () =
     let granter =
       Cbor.Map
         [ (Cbor.Text "signers", Cbor.Array (List.map (fun s -> Cbor.Bytes s) signers));
-          (Cbor.Text "threshold", Cbor.Uint threshold) ]
+          (Cbor.Text "threshold", Cbor.Uint threshold);
+          (* rev 6 M6: `audience` is the local peer's system/peer (id1 is the local key).
+             Re-pointed 2026-10-08: a root without one is refused. *)
+          (Cbor.Text "audience", Cbor.Bytes id1.Identity.identity_hash) ]
     in
     let fields =
       [ (Cbor.Text "granter", granter);
@@ -293,7 +296,8 @@ let () =
          [ (Cbor.Text "granter",
             Cbor.Map
               [ (Cbor.Text "signers", Cbor.Array (List.map (fun s -> Cbor.Bytes s) signers));
-                (Cbor.Text "threshold", Cbor.Uint threshold) ]);
+                (Cbor.Text "threshold", Cbor.Uint threshold);
+                (Cbor.Text "audience", Cbor.Bytes id1.Identity.identity_hash) ]);
            (Cbor.Text "grantee", Cbor.Bytes id1.Identity.identity_hash);
            (* Q-R R2 (2026-10-03): was [Cbor.Map []]. With the three required dimensions
               absent the grant is UNREADABLE, so grants_of_token drops it and the
@@ -702,6 +706,11 @@ let () =
   (* post-0.8.3.25 rev 4 S-10 (2026-10-07): verify-before-bind at every signature slot,
      the F-1 wrong-slot shape; core proposal Y-2: one encoding per varint. *)
   M1_s10.s10 ~check;
+  (* post-0.8.3.25 core proposal revisions 5 + 6 (2026-10-08): validity codes and S-8's
+     skewed predicate, unregister keeps signatures, the withdrawal record, marker
+     expiry/charged_to, S-9 peer key revocation, the multi-granter audience, the
+     root-grantee quota and the held group, the K-of-N count over included. *)
+  M1_rev56.rev56 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -792,8 +801,19 @@ let () =
      staged with Store.bind_raw and asserted).
      1157 = 1156 + 1 (2026-10-07, test/m1_rev4.ml B3: a self-held revoke that fails the
      case-(b) predicate is case (a) -- go-the-reference alignment, Q-31; + the marker row).
+     1279 = 1157 + 122 (2026-10-08, post-0.8.3.25 core proposal revisions 5 + 6,
+     test/m1_rev56.ml): V 26 (S-6/L-18/S-8 validity codes and the skewed predicate),
+     U 5 (unregister removes no signature), W 7 (the withdrawal record; the A1 tree:get
+     trace), M 7 (marker expires_at = chain's earliest; charged_to), K 44 (S-9 peer key
+     revocation), G 6 (multi-granter audience), Q 25 (root-grantee quota, held group,
+     pre-threshold withdrawal, restart), N 2 (the K-of-N count over included).
+     Re-pointed, count unchanged: every multi-granter fixture now carries `audience`
+     (m1_rev4 group_root, selftest mk_cap / mk_cap_grants, m1_rules R-b's ed448 quorum),
+     and m1_rev4's N rows read full verification (chain AND not is_revoked).
+     Red first: "selftest: 58 of 1277 FAILED" (K20's 2 rows were added after, and
+     planted red).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1157 in
+  let floor = 1279 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

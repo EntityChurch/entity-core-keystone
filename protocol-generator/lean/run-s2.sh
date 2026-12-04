@@ -80,7 +80,15 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # 41 → 44 on 2026-10-02: `attenuationSubset_{iff,trans,refl}` — §5.5a constraint
 # retention + allowance containment (0.8.3.23) joined `grantSubset`, and T5a
 # (`grantSubset_trans` → `isAttenuated_trans`) now carries it through the chain.
-PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=44
+# 44 → 48 on 2026-10-08: S-8 (post-0.8.3.25 rev 5) relaxed §5.7 — a link with no
+# `expires_at` under a finite parent is accepted outside a `max_delegation_ttl` caveat — so
+# `isAttenuated`'s expiry half no longer composes unconditionally. Split into
+# `grantsCovered` + `expiryNotLater`: + `grantsCovered_trans`, `grantsCovered_refl`,
+# `expiryNotLater_trans` (the exact condition: a middle link with an expiry), and
+# `expiryNotLater_absent_child`; `isAttenuated_trans` carries that condition and the
+# capstone `allowed_chain_leaf_atten_root` now concludes `grantsCovered` (time is bounded
+# per link by `walk_allow_link_facts`).
+PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=48
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {
   echo "run-s2: ERROR EntityCoreProofs failed to build" >&2; cat "$proof_log" >&2; rm -f "$proof_log"; exit 1; }

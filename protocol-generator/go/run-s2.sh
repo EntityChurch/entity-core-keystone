@@ -91,7 +91,23 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        through tree:put at the local slot and at the caller's own slot, through envelope
 #        ingest; the F-1 wrong-signer slot; target/signer/algorithm-as-entity-type; never
 #        displaced and junk reclaimed; register/unregister's grant signature (Q-33 pin).
-FLOOR="${GO_TEST_FLOOR:-194}"
+#  207 = post-0.8.3.25 revisions 5 + 6 (2026-10-08): + twelve in rev56_test.go — S-6/S-8
+#        validity codes with skew S, capability_revoked after scope and expiry, the
+#        marker's earliest expires_at and charged_to, the withdrawal record, rev-6
+#        multi-granter audience, a withdrawal-killed root revoked (first use from
+#        included), pre-threshold withdrawals and the held group, the root-grantee
+#        quota, S-9 retention / every-link enforcement / grow-only subtree / the wire
+#        (authenticate 401 peer_revoked, a live session ended) — + one in
+#        rev56_restart_test.go (the quota count survives a restart). Inverted in place,
+#        not added: TestS10RegisterBindsVerifiedGrantSignatureAnd{UnregisterRemovesIt →
+#        UnregisterKeepsIt} (rev 5: unregister removes no signature).
+#  214 = rev 5 + 6 fix-up (2026-10-08): + seven in rev56_fixup_test.go — the rev-6
+#        audience rule HELD off by default (one test; the two audience tests run with
+#        it on), S-8's §5.7 delegation edits (no-expiry child accepted outside the
+#        max_delegation_ttl caveat, refused under it, child_ttl from min(created_at,
+#        F + S), future-dated created_at refused, parent created_at not compared), and
+#        go's authz_expired_1 reproduced.
+FLOOR="${GO_TEST_FLOOR:-214}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

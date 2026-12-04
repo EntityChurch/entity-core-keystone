@@ -729,8 +729,8 @@ impl Drop for Session {
 const OFFER_PREFIX: &[u8; 4] = b"ECS\x01";
 
 fn name_ok(name: &[u8]) -> bool {
-    // "printable ASCII": 0x20–0x7E (C isprint), length 1–64.
-    (1..=64).contains(&name.len()) && name.iter().all(|&b| (0x20..=0x7E).contains(&b))
+    // 0x21–0x7E (core rev 5, Q-24: no space, so no reader trims one), length 1–64.
+    (1..=64).contains(&name.len()) && name.iter().all(|&b| (0x21..=0x7E).contains(&b))
 }
 
 pub fn offer_encode(names: &[&[u8]]) -> Option<Vec<u8>> {
@@ -1148,6 +1148,10 @@ mod unit {
         assert!(offer_encode(&[&[b'a'; 65]]).is_none());
         assert!(offer_encode(&[&[b'a'; 64]]).is_some());
         assert!(offer_encode(&[b"a\x7f"]).is_none());
+        // rev 5 Q-24: suite-name bytes are 0x21–0x7E — no space, so no reader trims one.
+        assert!(offer_encode(&[b"a b"]).is_none());
+        assert!(offer_encode(&[b"!~"]).is_some());
+        assert!(offer_parse(b"ECS\x01\x01\x03a b").is_none());
         let many: Vec<Vec<u8>> = (0..17).map(|i| format!("s{i}").into_bytes()).collect();
         let r: Vec<&[u8]> = many.iter().map(|v| &v[..]).collect();
         assert!(offer_encode(&r[..16]).is_some());

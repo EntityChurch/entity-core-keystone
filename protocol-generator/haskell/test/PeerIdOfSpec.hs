@@ -120,7 +120,7 @@ quorum kt =
         makeEntity
           "system/capability/token"
           ( VMap
-              [ (VText "granter", VMap [(VText "signers", VArray [VBytes (entHash me), VBytes (entHash them)]), (VText "threshold", VUInt 2)])
+              [ (VText "granter", VMap [(VText "signers", VArray [VBytes (entHash me), VBytes (entHash them)]), (VText "threshold", VUInt 2), (VText "audience", VBytes (entHash me))])
               , (VText "grantee", VBytes (idIdentityHash local))
               , (VText "grants", VArray [VMap []])
               ]

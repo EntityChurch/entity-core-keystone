@@ -136,6 +136,7 @@ test-suite conformance
     RevocationEveryLinkSpec
     RestrictionFailClosedSpec
     RevocationRev4Spec
+    Rev56Spec
   default-language: Haskell2010
   build-depends:
       base

@@ -46,6 +46,7 @@ final class PD2Tests: XCTestCase {
             ("granter", .textMap([
                 ("signers", .array(signers.map { .bytes($0.identityHash) })),
                 ("threshold", .uint(threshold)),
+                ("audience", .bytes(local.identityHash)),   // rev 6: the local peer
             ])),
             ("grantee", .bytes(grantee.identityHash)),
             ("grants", .array([readableAnyGrant])),
