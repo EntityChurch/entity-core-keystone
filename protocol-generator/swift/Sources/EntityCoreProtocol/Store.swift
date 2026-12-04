@@ -53,8 +53,13 @@ public actor Store {
     private var tree: [String: [UInt8]] = [:]
     /// Content hashes held by an effect a specification declares (C DRAFT 6/7 item 3c: "retained
     /// as an effect a specification declares (an extension's stored authority …)"). Here: the
-    /// links of a chain a built-in handler stores for later (`persistAuthority`).
-    private var retained: Set<HashKey> = []
+    /// links of a chain a built-in handler stores for later (`persistAuthority`), each recorded
+    /// against the OWNER it serves — the handler grant `register` binds, the policy entry
+    /// `configure` binds: target → its owners. C DRAFT 10 item 3c: "A retention ends when the
+    /// authority it serves is no longer bound", decided per target, so a target is retained
+    /// while ANY of its owners is bound at some path.
+    /// BEFORE (until 2026-11-03, C DRAFT 6–9): a flat `Set<HashKey>` with no release (F199).
+    private var retained: [HashKey: Set<HashKey>] = [:]
     // Emit consumers (§6.10 consumer-registration primitive). The hook is LIVE even
     // with zero consumers — events are produced and discarded — so a future
     // extension can register without the peer being rebuilt (§6.13(c) MUST). A
@@ -201,20 +206,45 @@ public actor Store {
         }
     }
 
-    /// Record `h` as held by a declared effect (see `retained`). No release: the only retaining
-    /// effect here is a stored chain, and nothing removes one.
-    public func retain(_ h: [UInt8]) { retained.insert(HashKey(h)) }
+    /// Record `h` as held by a declared effect (see `retained`) on behalf of `owner`, the entity
+    /// whose binding is the authority the retention serves. The retention ends when `owner` is
+    /// bound at no path: `unregister`, a policy entry's removal, a replacing `register` or
+    /// `configure` (a new grant or entry, so a new owner) — all without a hook, because `held`
+    /// reads the tree: the release follows the write that unbinds the owner, never precedes it.
+    /// A replacement whose chain holds the same link retains it again under the new owner, so
+    /// it releases nothing of it (per target).
+    ///
+    /// Owners no longer bound are dropped here, so the record does not grow with
+    /// re-registrations — never `owner` itself, which its handler binds only AFTER every link
+    /// is retained.
+    ///
+    /// BEFORE (until 2026-11-03, C DRAFT 6–9): `retain(_ h:)` inserted into a flat set and
+    /// nothing released, so every re-registration grew what the peer held and what `keep`
+    /// accepted over it (F199).
+    public func retain(_ h: [UInt8], owner: [UInt8]) {
+        let ok = HashKey(owner)
+        let bound = boundSet()
+        for (t, owners) in retained {
+            let live = owners.filter { bound.contains($0) || $0 == ok }
+            retained[t] = live.isEmpty ? nil : live
+        }
+        retained[HashKey(h), default: []].insert(ok)
+    }
+
+    private func boundSet() -> Set<HashKey> { Set(tree.values.map(HashKey.init)) }
 
     /// C DRAFT 6/7's *held*: `h` is bound at some path in the tree, or retained by a declared
-    /// effect. Content-store presence alone is NOT held — "Content in the content store for no
-    /// declared reason is not held … keep never reads it."
+    /// effect whose owner is still bound (C DRAFT 10 item 3c). Content-store presence alone is
+    /// NOT held — "Content in the content store for no declared reason is not held … keep never
+    /// reads it."
     ///
     /// BEFORE (2026-10-25, DRAFT 5): keep read `getByHash`, content-store presence, which DRAFT 6
     /// removes because collection is implementation-defined (§6.3) and two peers split after a
-    /// delete.
+    /// delete. BEFORE (until 2026-11-03, DRAFT 6–9): any retention held, with no owner read.
     public func held(_ h: [UInt8]) -> Bool {
-        if retained.contains(HashKey(h)) { return true }
-        return tree.values.contains { $0.elementsEqual(h) }
+        let bound = boundSet()
+        if bound.contains(HashKey(h)) { return true }
+        return retained[HashKey(h)]?.contains { bound.contains($0) } ?? false
     }
 
     public func hashAt(path: String) -> [UInt8]? { tree[path] }

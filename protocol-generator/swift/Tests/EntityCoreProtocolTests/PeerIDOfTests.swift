@@ -133,7 +133,7 @@ final class PeerIDOfTests: XCTestCase {
             ("grants", .array([])), ("created_at", .uint(1)),
         ])
         let sig = try sign(key, link.hash, as: signer)
-        await peer.persistAuthority(link.entity, view: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity])
+        await peer.persistAuthorityOwned(link.entity, view: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity])
         return await peer.store.isBound(path: "/" + key.peerID + "/system/signature/" + Hex.encode(link.hash))
     }
 

@@ -476,11 +476,19 @@ type chainPlan struct {
 	sigs  []struct{ sig, identity Entity }
 }
 
-func (c chainPlan) apply(p *Peer) {
+// retain stores and retains every link against owner, the entity whose binding the chain
+// serves (C DRAFT 10 item 3c): the policy entry configure binds, or the handler grant
+// register binds. The handler then binds owner, and only then calls keepSigs: keep refuses
+// a target that is not held, and a link retained for an owner not yet bound is not held.
+// BEFORE (until 2026-11-03): one apply() retained with no owner and kept in the same pass.
+func (c chainPlan) retain(p *Peer, owner Entity) {
 	for _, e := range c.links {
 		p.store.PutEntity(e)
-		p.store.Retain(e.Hash)
+		p.store.Retain(e.Hash, owner.Hash)
 	}
+}
+
+func (c chainPlan) keepSigs(p *Peer) {
 	for _, s := range c.sigs {
 		if kr, ok := keepRequestOf(s.sig, s.identity); ok {
 			p.keepVerified(kr) // verified already by chainPersistPlan; keep re-judges it

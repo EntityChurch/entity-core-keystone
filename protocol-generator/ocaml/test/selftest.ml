@@ -788,6 +788,11 @@ let () =
      dispatch_path (NO_PEER), check_grant_covers, dispatch-outbound's refused target, and
      §6.3's put-order rows. test/m1_k13.ml. *)
   M1_k13.k13 ~check;
+  (* Core proposals C DRAFT 10 item 3c and D DRAFT 3 item 2 (2026-11-03, K-C-15): a core
+     retention ends when the grant or entry it serves is no longer bound; put admission
+     after the path check and before the precondition; register's pattern from the
+     effective target. test/m1_kc15.ml. *)
+  M1_kc15.kc15 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1003,8 +1008,11 @@ let () =
        C6-HELD 5, C6-REMOVE 17, C6-KT 5 -- + m1_rev14 B5 2 + m1_c5 C5-AUTH 1). See run-s2.sh.
      2477 = 2408 + 69 (2026-11-01, K-C-13, core proposal D DRAFT 2 items 1 and 2;
        test/m1_k13.ml): EP 20, PUT 29, PUT-H 20. See run-s2.sh.
+     2514 = 2477 + 37 (2026-11-03, K-C-15, core proposals C DRAFT 10 item 3c and D DRAFT 3
+       item 2, and §6.2's register pattern; test/m1_kc15.ml): REG 13, CFG 11, PUT 4,
+       PUT-H 3, PATTERN 7. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2477 in
+  let floor = 2514 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

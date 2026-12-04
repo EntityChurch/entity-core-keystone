@@ -381,7 +381,7 @@ def resolveHash (peer : Peer) (env : Envelope) (h : ByteArray) : IO (Option Enti
 
 /-- ALL `system/signature` entities in `included` targeting `target`. A LIST, never a pick: it
 locates, it decides nothing — every check that a named signer signed is `signatureVerifies`
-below. (Its one other reader is `persistAuthority`, which keeps a link's signature only after
+below. (Its one other reader is `keepAuthoritySigs`, which keeps a link's signature only after
 §3.5's read-recipe checks — target, the expected granter, the math.) -/
 def findSignatures (env : Envelope) (target : ByteArray) : List Entity :=
   (env.included.filter (fun ke =>
@@ -595,7 +595,7 @@ def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
 /-- `system/signature:keep`'s steps b–f (post-0.8.3.30 C §2 item 3c; the ORDER is ruled at
 DRAFT 6: *"It checks in this order, and answers the first that fails"*), shared by the keep
 operation (`signatureHandler`, after its step a) and the peer's own handlers
-(`persistAuthority`, `register` — C DRAFT 7 item 3c: *"a handler of the peer's own keeps one
+(`keepAuthoritySigs`, `register` — C DRAFT 7 item 3c: *"a handler of the peer's own keeps one
 through `keep` as well"*). `sigKvs` / `idKvs` are the two maps AS CARRIED.
 
 b. `identity` is the identity `signer` names only when its RAW map has EXACTLY the two members
@@ -654,26 +654,41 @@ def keepEntity (peer : Peer) (sig identity : Entity) : IO Outcome :=
 to wield or present after the request stores, as its own effect, every link, and then keeps
 each link's signature with its granter's identity (system/signature:keep, which stores the
 identity). The links are held for as long as the authority is."* `register` and `configure`
-call this on the caller's PRESENTED capability before recording its hash as `parent`:
-* every link of its chain (leaf → root) into the content store, RETAINED (`Store.retain` — the
-  declared retention C DRAFT 6's *held* reads);
-* each `system/signature` over a link, LOCATED in `included` by `target` (the link) and
-  `signer` (one of THAT LINK's granters, resolved through the request's view to a
-  `system/peer`), kept through `keepEntity` with that granter's identity — `keep` re-judges
-  it (b–f) and stores the identity. A carried signature by anyone else is never offered.
+call these on the caller's PRESENTED capability before recording its hash as `parent`, in
+THREE steps (C DRAFT 10 item 3c):
+1. `retainAuthority`: every link of its chain (leaf → root) into the content store, RETAINED
+   against `owner` (`Store.retain` — the declared retention C DRAFT 6's *held* reads), where
+   `owner` is the entity whose binding is the authority the chain serves: the policy entry
+   `configure` binds, or the handler grant `register` binds;
+2. the handler binds `owner`;
+3. `keepAuthoritySigs`: each `system/signature` over a link, LOCATED in `included` by `target`
+   (the link) and `signer` (one of THAT LINK's granters, resolved through the request's view to
+   a `system/peer`), kept through `keepEntity` with that granter's identity — `keep` re-judges
+   it (b–f) and stores the identity. A carried signature by anyone else is never offered.
+THE ORDER IS LOAD-BEARING: `keep` refuses a target that is not held (step e), and a link
+retained for an owner not yet bound is not held — keeping before step 2 answers every link
+`404 target_not_held` and stores no signature.
 No `system/peer` is stored as a separate step: a carried identity that signs no link (the leaf
 grantee) is not stored.
+BEFORE (until 2026-11-03): one `persistAuthority` retained with no owner and kept in the same
+pass (C DRAFT 6–9: a retention never ended).
 BEFORE (2026-10-25, DRAFT 5): every granter AND grantee `system/peer` was stored as its own
 step, and each verified signature was bound at its pointer directly, under a
 `/*/system/signature/*` grant in the writing handler's own scope (`ownWriteOk`). C DRAFT 7
-item 3c: no grant over any `system/signature/` path, the peer's own handlers included. -/
-def persistAuthority (peer : Peer) (env : Envelope) (cap : Entity) : IO Unit := do
+item 3c: no grant over any `system/signature/` path, the peer's own handlers included.
+Returns the chain (empty when it does not collect), for `keepAuthoritySigs`. -/
+def retainAuthority (peer : Peer) (env : Envelope) (cap owner : Entity) : IO (List Entity) := do
   match ← collectChain peer env cap with
-  | .error _ => pure ()
+  | .error _ => pure []
   | .ok chain =>
     for link in chain do
       EntityCore.Store.putEntity peer.store link
-      EntityCore.Store.retain peer.store link.hash
+      EntityCore.Store.retain peer.store link.hash owner.hash
+    pure chain
+
+/-- Step 3 of the B5 persistence (see `retainAuthority`): keep each link's signature, located
+in `included`, with its granter's identity — only once the owner is bound. -/
+def keepAuthoritySigs (peer : Peer) (env : Envelope) (chain : List Entity) : IO Unit := do
     for link in chain do
       let granterHashes : List ByteArray := match field link "granter" with
         | some (.bytes g) => [g]
@@ -1688,6 +1703,17 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       let params := entityField ctx.exec "params"
       let entity := params.bind (fun p => field p "entity")
       let expected := params.bind (fun p => bytesField p "expected_hash")
+      -- D DRAFT 3 item 2 (post-0.8.3.30): path check (above), then, for a WRITE, `put`
+      -- admission (structure, then hash), then the expected_hash precondition, then, for a
+      -- removal, the binding test. A submission that is not an entity fails on every retry,
+      -- so it answers 400 ahead of a 409 the caller could win by retrying.
+      -- BEFORE (until 2026-11-03): admission ran last, after the precondition, so a tampered
+      -- entity with a stale expected_hash answered 409 (F200).
+      let admitted : Except Outcome (Option Entity) := match entity with
+        | none | some .null => .ok none
+        | some raw => (admitPut raw).map some
+      if let .error refusal := admitted then return refusal
+      let write : Option Entity := match admitted with | .ok w => w | .error _ => none
       let current ← EntityCore.Store.hashAt peer.store path
       let zero33 := ByteArray.mk (List.replicate 33 (0 : UInt8)).toArray
       let casOk := match expected with
@@ -1695,7 +1721,7 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
         | some h => if baEq h zero33 then current.isNone
                     else match current with | some c => baEq c h | none => false
       if !casOk then pure (err 409 "hash_mismatch" (some path))
-      else match entity with
+      else match write with
            -- §6.3: "When `entity` is absent or null: removes the binding at the path. The
            -- entity remains in the content store." The result shape and an unbound path are
            -- not stated in core; this follows the reference (404 not_found;
@@ -1703,23 +1729,21 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
            -- A-K41-1). `Store.unbind` emits the tree `deleted` event.
            -- BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing entity" —
            -- every removal refused.
-           | none | some .null =>
+           | none =>
              if current.isNone then pure (err 404 "not_found" (some path))
              else do
                EntityCore.Store.unbind peer.store path
                pure (ok (make "system/tree/put-result" (.map [(.text "removed", .bool true)])))
-           | some raw => match admitPut raw with
-             | .error refusal => pure refusal
-             -- post-0.8.3.30 C DRAFT 2 (§2 items 1, 3, 6): a write under `system/signature/`
-             -- is an ordinary write, governed by the caller's capability (checked above,
-             -- `callerPathAllowed`) like any other path — no signature-slot predicate, no
-             -- held slot, no `400 signature_path_conflict` (removed from §3.3's code set).
-             -- The write is never relocated, and NOTHING carried in `included` is stored.
-             -- (Revision 12: S-9 withdrawn — a `system/peer/…` entity bound here is an
-             -- ordinary authorized write with no type-specific meaning.)
-             | .ok e => do
-               EntityCore.Store.bind peer.store path e
-               pure (ok (make "system/hash" (.bytes e.hash)))
+           -- post-0.8.3.30 C DRAFT 2 (§2 items 1, 3, 6): a write under `system/signature/`
+           -- is an ordinary write, governed by the caller's capability (checked above,
+           -- `callerPathAllowed`) like any other path — no signature-slot predicate, no
+           -- held slot, no `400 signature_path_conflict` (removed from §3.3's code set).
+           -- The write is never relocated, and NOTHING carried in `included` is stored.
+           -- (Revision 12: S-9 withdrawn — a `system/peer/…` entity bound here is an
+           -- ordinary authorized write with no type-specific meaning.)
+           | some e => do
+             EntityCore.Store.bind peer.store path e
+             pure (ok (make "system/hash" (.bytes e.hash)))
   | _ => pure (err 400 "ambiguous_resource" (some "tree: more than one effective target"))
 
 /-- RESOLVE THE OPERATION FIRST; only then run the §3.3 ladder. A peer that validates
@@ -2052,23 +2076,40 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
                     ++ [(.text "minted_under", .bytes cap.hash)]
                 let entry := make "system/capability/policy-entry" (.map (kvs ++ bound))
                 -- B5: `parent` must resolve later (an unresolvable parent is revoked, S-7).
-                if let some cap := callerCap then
-                  persistAuthority peer { root := exec, included } cap
+                -- C DRAFT 10 item 3c: retain the chain against `entry`, bind `entry`, THEN keep
+                -- the links' signatures (keep refuses a target not held, and a link retained
+                -- for an owner not yet bound is not held). BEFORE (until 2026-11-03): one
+                -- `persistAuthority` before the bind, retaining with no owner.
+                let env : Envelope := { root := exec, included }
+                let chain ← match callerCap with
+                  | some cap => retainAuthority peer env cap entry
+                  | none => pure []
                 EntityCore.Store.bind peer.store path entry
+                keepAuthoritySigs peer env chain
                 pure (ok EntityCore.Wire.emptyParams)
             | none => pure (err 400 "unexpected_params"))
   | other => pure (err 501 "unsupported_operation" (some s!"capability: {other}"))
 
 -- ── handlers handler (§6.13(a)) — register/unregister ─────────────────────────
 
-def registerPattern (exec : Entity) : Except Outcome String :=
-  match resourceTarget exec with
-  | none => .error (err 400 "ambiguous_resource" (some "register/unregister require exactly one resource target"))
-  | some target =>
-    let pfx := "system/handler/"
+/-- The install pattern, from effective_targets(EXECUTE.resource, local_peer_id)[0] (§6.2:
+"read as effective_targets(EXECUTE.resource, local_peer_id)[0]"), CANONICALIZED, so
+`system/handler/x`, `/{local}/system/handler/x` and `entity://{local}/system/handler/x` name one
+pattern. A target in another peer's namespace installs nothing here.
+BEFORE (until 2026-11-03): a raw `system/handler/` prefix test on `resource.targets[0]` as sent,
+so the absolute and URI spellings of the local path answered 400 invalid_resource (go 06dc70d's
+C DRAFT 10 register row is the first to send the absolute form). -/
+def registerPattern (localPeer : String) (exec : Entity) : Except Outcome String :=
+  match EntityCore.Capability.effectiveTargets localPeer exec with
+  | ([target0], _) =>
+    -- survivors are normalized, not canonical (as in `treePut`); `canonicalizePath`
+    -- normalizes (D-15) and roots a peer-relative target at the local peer.
+    let target := EntityCore.Capability.canonicalizePath localPeer target0
+    let pfx := "/" ++ localPeer ++ "/system/handler/"
     if !target.startsWith pfx || target.length == pfx.length then
       .error (err 400 "invalid_resource" (some "resource target MUST be system/handler/{pattern}"))
     else .ok (target.drop pfx.length).toString
+  | _ => .error (err 400 "ambiguous_resource" (some "register/unregister require exactly one resource target"))
 
 -- §6.2: user-installed handlers MUST NOT register at reserved system/* patterns.
 def isReservedSystemPattern (pattern : String) : Bool :=
@@ -2078,7 +2119,7 @@ def isReservedSystemPattern (pattern : String) : Bool :=
 carries it); `none` is the peer registering a handler on its own decision (in-process). -/
 def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
     (included : List (ByteArray × Entity) := []) : IO Outcome := do
-  match registerPattern exec with
+  match registerPattern peer.localPeer exec with
   | .error e => pure e
   | .ok pattern =>
     if isReservedSystemPattern pattern then
@@ -2158,8 +2199,13 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
         for rel in [pattern, interfaceRel, "system/capability/grants/" ++ pattern] ++ typeRels do
           if !(← ownWriteOk peer "system/handler" (abs rel)) then return ownWriteRefusal (abs rel)
         -- B5: `parent` must resolve when dispatch reads the grant (S-7: unresolvable = revoked).
-        if let some cap := callerCap then
-          persistAuthority peer { root := exec, included } cap
+        -- C DRAFT 10 item 3c: the chain is retained against the handler GRANT (`token`), the
+        -- authority it serves; its signatures are kept only once the grant is bound, below.
+        -- BEFORE (until 2026-11-03): `persistAuthority` retained with no owner and kept here.
+        let env : Envelope := { root := exec, included }
+        let chain ← match callerCap with
+          | some cap => retainAuthority peer env cap token
+          | none => pure []
         EntityCore.Store.bind peer.store (abs pattern) handlerE
         -- (2) associated types
         (match field req "types" with
@@ -2171,6 +2217,7 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
         -- (3) self-issued signed grant + (4) its signature kept at the §3.5 pointer through
         -- keep. BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant.
         EntityCore.Store.bind peer.store (abs ("system/capability/grants/" ++ pattern)) token
+        keepAuthoritySigs peer env chain   -- after the owner is bound (C DRAFT 10 item 3c)
         let _ ← keepEntity peer sgn peer.identity.peerEntity
         -- (5) handler interface entity (discovery index)
         let ifaceE := make "system/handler/interface"
@@ -2180,7 +2227,7 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
           (.map [(.text "pattern", .text pattern), (.text "grant", token.data)])))
 
 def unregister (peer : Peer) (exec : Entity) : IO Outcome := do
-  match registerPattern exec with
+  match registerPattern peer.localPeer exec with
   | .error e => pure e
   | .ok pattern => do
     let abs (rel : String) : String := "/" ++ peer.localPeer ++ "/" ++ rel

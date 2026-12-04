@@ -1117,13 +1117,6 @@ data HelloArr = ArrAbsent | ArrBad | ArrOk [Text]
 
 -- ── tree handler (§6.3) ───────────────────────────────────────────────────────
 
-resourceTarget :: Entity -> Maybe Text
-resourceTarget exec = case field exec "resource" of
-  Just r -> case mapGet r "targets" of
-    Just (VArray (VText t : _)) -> Just t
-    _ -> Nothing
-  Nothing -> Nothing
-
 -- | Every path the caller writes in @resource@ — each @targets@ entry and, since
 -- amendment DRAFT 3's D-14, each @exclude@ entry — that is text (member types has
 -- already refused a non-text one), for resource admission (F128, D-14).
@@ -1485,32 +1478,43 @@ treePut p ctx = do
             -- round the revocation and withdrawal sets refused every caller 403.)
             else do
               let params = entityField exec "params"
-                  entity = params >>= (`field` "entity")
                   expected = params >>= (`bytesField` "expected_hash")
-              current <- Store.hashAt (peerStore p) path
-              let zero33 = BS.replicate 33 0
-                  casOk = case expected of
-                    Nothing -> True
-                    Just h | h == zero33 -> current == Nothing
-                    Just h -> current == Just h
-              if not casOk
-                then pure (errMsg 409 "hash_mismatch" path)
-                else case entity of
-                  -- Revision 12 (S-9 withdrawn): a put under system/peer/… is an
-                  -- ordinary authorized write of an entity; no type has a special
-                  -- meaning there.
                   -- §6.3: "When `entity` is absent or null: removes the binding at
-                  -- the path. The entity remains in the content store." The result
-                  -- shape and an unbound path are not stated in core; this follows
-                  -- the reference (404 not_found; system/tree/put-result {removed:
-                  -- true}) and is logged (SPEC-AMBIGUITY-LOG, A-K41-1).
-                  -- BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing
-                  -- entity" — every removal refused.
-                  Just VNull -> removeAt path
-                  Nothing -> removeAt path
-                  Just raw -> case admitPut raw of
-                    Left refusal -> pure refusal
-                    Right e -> bindPut path e
+                  -- the path." Nothing = a removal; Just raw = a write.
+                  write = case params >>= (`field` "entity") of
+                    Nothing -> Nothing
+                    Just VNull -> Nothing
+                    Just raw -> Just raw
+              -- D DRAFT 3 item 2 (post-0.8.3.30): path check (above), then, for a
+              -- write, `put` admission (structure, then hash), then the expected_hash
+              -- precondition, then, for a removal, the binding test. A submission
+              -- that is not an entity fails on every retry, so it answers 400 ahead
+              -- of a 409 the caller could win by retrying.
+              -- BEFORE (until 2026-11-03): admission ran last, after the precondition,
+              -- so a tampered entity with a stale expected_hash answered 409 (F200).
+              case traverse admitPut write of
+                Left refusal -> pure refusal
+                Right admitted -> do
+                  current <- Store.hashAt (peerStore p) path
+                  let zero33 = BS.replicate 33 0
+                      casOk = case expected of
+                        Nothing -> True
+                        Just h | h == zero33 -> current == Nothing
+                        Just h -> current == Just h
+                  if not casOk
+                    then pure (errMsg 409 "hash_mismatch" path)
+                    else case admitted of
+                      -- Revision 12 (S-9 withdrawn): a put under system/peer/… is an
+                      -- ordinary authorized write of an entity; no type has a special
+                      -- meaning there.
+                      -- The result shape of a removal and an unbound path are not
+                      -- stated in core; this follows the reference (404 not_found;
+                      -- system/tree/put-result {removed: true}) and is logged
+                      -- (SPEC-AMBIGUITY-LOG, A-K41-1).
+                      -- BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put:
+                      -- missing entity" — every removal refused.
+                      Nothing -> removeAt path
+                      Just e -> bindPut path e
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
   where
     -- Post-0.8.3.30 C DRAFT 2 §2 items 1, 3, 6: a put under system/signature/ is an
@@ -1890,8 +1894,10 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                   if not (ownCovers p ownGrant path)
                     then pure (errMsg 403 "capability_denied" "capability handler: own grant does not cover the write")
                     else do
-                      persistAuthority p plan
+                      -- C DRAFT 10 item 3c: retain against the entry, bind it, THEN keep.
+                      retainAuthority p plan entry
                       Store.bind (peerStore p) path entry
+                      keepAuthoritySigs p plan
                       pure (ok emptyParams)
                 Nothing -> pure (errOc 400 "unexpected_params")
     other -> pure (errMsg 501 "unsupported_operation" ("capability: " <> other))
@@ -1951,14 +1957,24 @@ persistPlan resolve included mcap =
   where
     dedupe = foldr (\e acc -> if any ((== entHash e) . entHash) acc then acc else e : acc) []
 
--- | Write a 'PersistPlan': store and retain each link, then keep each signature
--- through 'keepWith' (keep's steps b–f; 'persistPlan' located it, keep re-judges it).
-persistAuthority :: Peer -> PersistPlan -> IO ()
-persistAuthority p plan = do
+-- | Write a 'PersistPlan', first half: store each link and retain it against
+-- @owner@, the entity whose binding the chain serves (C DRAFT 10 item 3c) — the
+-- policy entry @configure@ binds, or the handler grant @register@ binds. The handler
+-- then binds @owner@, and only then calls 'keepAuthoritySigs': keep refuses a target
+-- that is not held, and a link retained for an owner not yet bound is not held.
+--
+-- BEFORE (until 2026-11-03): one @persistAuthority@ retained with no owner and kept
+-- each signature in the same pass, before the owner was bound.
+retainAuthority :: Peer -> PersistPlan -> Entity -> IO ()
+retainAuthority p plan owner =
   forM_ (ppLinks plan) $ \l -> do
     Store.putEntity (peerStore p) l
-    Store.retain (peerStore p) (entHash l)
-  forM_ (ppSigs plan) $ \(sg, ident) -> keepEntity p sg ident
+    Store.retain (peerStore p) (entHash l) (entHash owner)
+
+-- | Second half, AFTER the owner is bound: keep each signature through 'keepWith'
+-- (keep's steps b–f; 'persistPlan' located it, keep re-judges it).
+keepAuthoritySigs :: Peer -> PersistPlan -> IO ()
+keepAuthoritySigs p plan = forM_ (ppSigs plan) $ \(sg, ident) -> keepEntity p sg ident
 
 -- | The peer's own handlers' keep: a signature entity and the identity entity that
 -- signed it, through keep's steps b–f. A refusal stores nothing and is not reported
@@ -2096,14 +2112,26 @@ isFloorIdentity kvs signer =
 
 -- ── handlers handler (§6.2 / §6.13(a)) — register/unregister ──────────────────
 
-registerPattern :: Entity -> Either Outcome Text
-registerPattern exec = case resourceTarget exec of
-  Nothing -> Left (errMsg 400 "ambiguous_resource" "register/unregister require exactly one resource target")
-  Just target ->
-    let prefix = "system/handler/"
-     in if not (prefix `T.isPrefixOf` target) || T.length target == T.length prefix
+-- | The install pattern, from @effective_targets(EXECUTE.resource,
+-- local_peer_id)[0]@ (§6.2: "read as effective_targets(EXECUTE.resource,
+-- local_peer_id)[0]"), canonicalized — so @system/handler/x@,
+-- @/{local}/system/handler/x@ and @entity://{local}/system/handler/x@ name one
+-- pattern, and a target in another peer's namespace installs nothing here.
+--
+-- BEFORE (until 2026-11-03): a raw @system/handler/@ prefix test on the first target
+-- as sent, so the absolute and URI spellings of the local path answered 400
+-- invalid_resource (go 06dc70d's C DRAFT 10 register row is the first to send the
+-- absolute form), and a second target was silently ignored.
+registerPattern :: Text -> Entity -> Either Outcome Text
+registerPattern localPeer exec = case Cap.effectiveTargets localPeer exec of
+  ([target], True) ->
+    -- survivors are normalized, not canonical (as in 'treePut')
+    let prefix = "/" <> localPeer <> "/system/handler/"
+        path = canonicalize localPeer target
+     in if not (prefix `T.isPrefixOf` path) || T.length path == T.length prefix
           then Left (errMsg 400 "invalid_resource" "resource target MUST be system/handler/{pattern}")
-          else Right (T.drop (T.length prefix) target)
+          else Right (T.drop (T.length prefix) path)
+  _ -> Left (errMsg 400 "ambiguous_resource" "register/unregister require exactly one resource target")
 
 -- | §6.2: user-installed handlers MUST NOT register at system/* paths.
 isReservedSystemPattern :: Text -> Bool
@@ -2118,7 +2146,7 @@ isReservedSystemPattern pattern = pattern == "system" || "system/" `T.isPrefixOf
 -- (none if it has none), @parent@ its content hash — and what verifying that later
 -- needs is persisted (B5). Every write goes under this handler's OWN grant (B1).
 registerHandler :: Peer -> Resolver -> Entity -> [(ByteString, Entity)] -> Maybe Entity -> Entity -> IO Outcome
-registerHandler p resolve ownGrant included callerCap exec = case registerPattern exec of
+registerHandler p resolve ownGrant included callerCap exec = case registerPattern (peerLocal p) exec of
   Left e -> pure e
   Right pattern
     | isReservedSystemPattern pattern ->
@@ -2205,8 +2233,10 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
             if not (all (ownCovers p ownGrant) writes)
               then pure (errMsg 403 "capability_denied" "handlers handler: own grant does not cover the write")
               else do
-                -- B5: what verifying the grant's parent later needs.
-                persistAuthority p plan
+                -- B5: what verifying the grant's parent later needs — retained against
+                -- the grant (C DRAFT 10 item 3c), its signatures kept once the grant is
+                -- bound, below.
+                retainAuthority p plan token
                 -- (1) manifest at the pattern path.
                 Store.bind (peerStore p) (absPath pattern) handlerE
                 -- (2) associated types at system/type/{type_name}.
@@ -2215,6 +2245,7 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
                 -- kept through keep once the grant is bound (so it is held).
                 -- BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant.
                 Store.bind (peerStore p) (absPath ("system/capability/grants/" <> pattern)) token
+                keepAuthoritySigs p plan
                 keepEntity p sgn (idPeerEntity (peerIdentity p))
                 -- (5) interface index.
                 let ifaceE =
@@ -2242,7 +2273,7 @@ absPathOf p rel = "/" <> peerLocal p <> "/" <> rel
 -- unregistering deleted THAT token's verified signature. Installed types are left
 -- in place (A-OC-009).
 unregisterHandler :: Peer -> Entity -> Entity -> IO Outcome
-unregisterHandler p ownGrant exec = case registerPattern exec of
+unregisterHandler p ownGrant exec = case registerPattern (peerLocal p) exec of
   Left e -> pure e
   -- D6 (M1 round): no reserved subtree. unregister is authorized by the capability
   -- check alone, as register is; the paths it unbinds are the caller's to name.

@@ -247,7 +247,7 @@ final class PseudocodeTranscriptionTests: XCTestCase {
         let peer = try await Peer(seed: [UInt8](repeating: 0x33, count: 32))
         let l = link(granter: a)
         let s = try a.signatureEntity(target: l.hash)
-        await peer.persistAuthority(l.entity, view: inc([a.peerEntity.entity, s.entity]))
+        await peer.persistAuthorityOwned(l.entity, view: inc([a.peerEntity.entity, s.entity]))
         let held = await peer.store.hashAt(path: "/" + a.peerID + "/system/signature/" + Hex.encode(l.hash))
         XCTAssertEqual(held, s.hash)
         let peerKept = await peer.store.getByHash(a.identityHash)
@@ -265,7 +265,7 @@ final class PseudocodeTranscriptionTests: XCTestCase {
             ("A's bytes relabeled to B", sigEntity(target: l.hash, signer: b.identityHash, signature: try a.sign(contentHash: l.hash))),
         ]
         for (what, c) in candidates {
-            await peer.persistAuthority(l.entity, view: inc([a.peerEntity.entity, b.peerEntity.entity, c]))
+            await peer.persistAuthorityOwned(l.entity, view: inc([a.peerEntity.entity, b.peerEntity.entity, c]))
             for who in [a, b] {
                 let bound = await peer.store.isBound(path: "/" + who.peerID + "/system/signature/" + Hex.encode(l.hash))
                 XCTAssertFalse(bound, "\(what): kept at \(who.peerID)'s pointer")
@@ -282,14 +282,14 @@ final class PseudocodeTranscriptionTests: XCTestCase {
         let junk = sigEntity(target: l.hash, signer: a.identityHash, signature: [UInt8](repeating: 0, count: 64))
         await peer.store.bind(path: p, junk)
         let s = try a.signatureEntity(target: l.hash)
-        await peer.persistAuthority(l.entity, view: inc([a.peerEntity.entity, s.entity]))
+        await peer.persistAuthorityOwned(l.entity, view: inc([a.peerEntity.entity, s.entity]))
         var held = await peer.store.hashAt(path: p)
         XCTAssertEqual(held, s.hash, "nothing is permanent: the verified signature replaces the junk")
         // Already found → left alone (a second verifying entity, algorithm absent, is not written).
         let other = try Model.make(type: "system/signature", fields: [
             ("target", .bytes(l.hash)), ("signer", .bytes(a.identityHash)),
             ("signature", .bytes(try a.sign(contentHash: l.hash)))])
-        await peer.persistAuthority(l.entity, view: inc([a.peerEntity.entity, other.entity]))
+        await peer.persistAuthorityOwned(l.entity, view: inc([a.peerEntity.entity, other.entity]))
         held = await peer.store.hashAt(path: p)
         XCTAssertEqual(held, s.hash, "a pointer the read recipe already finds is left as it is")
     }

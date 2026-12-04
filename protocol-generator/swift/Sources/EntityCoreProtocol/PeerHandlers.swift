@@ -499,9 +499,18 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 400, code: "bad_request")
             }
             // §6.3: "When `entity` is absent or null: removes the binding at the path. The entity
-            // remains in the content store." Decided here, admitted after CAS (below).
+            // remains in the content store." Decided here; the binding test runs after the CAS.
             // BEFORE (v0.8.0 → 2026-10-26): an absent `entity` was 400 bad_request and a null
             // one was refused by admitPut — every removal refused.
+            //
+            // D DRAFT 3 item 2 (post-0.8.3.30, core @ eed0a1d): the path check (above), then, for
+            // a write, `put` admission (structure, then hash), then the expected_hash precondition
+            // (409), then, for a removal, the binding test (404). A submission that is not an
+            // entity fails on every retry, so it answers 400 ahead of a 409 the caller could win
+            // by retrying; and admission reads `params.data`, which no authority step reads, so
+            // it follows the path check. This peer already ran this order (admission after the
+            // path check, before the CAS); DRAFT 3 rules it and KC15Tests pins it. BEFORE (this
+            // comment, until 2026-11-03): "admitted after CAS (below)" — wrong about the code.
             let rawEntity = p.mapValue("entity")
             let removing: Bool
             if let r = rawEntity, r != .null { removing = false } else { removing = true }

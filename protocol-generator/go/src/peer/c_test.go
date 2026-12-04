@@ -248,7 +248,10 @@ func TestCStoredAuthorityKeepsOnlyExpectedSigners(t *testing.T) {
 	}
 	// Item 20 (DRAFT 7): keep stores only the identity of a signature it keeps, so a
 	// carried stranger identity is never stored once the plan is applied.
-	plan2.apply(p)
+	owner := s10Target("c-stored-authority-owner") // C DRAFT 10 item 3c: retained while bound
+	plan2.retain(p, owner)
+	p.store.Bind("/"+p.localPeer+"/test/c-owner", owner)
+	plan2.keepSigs(p)
 	for _, id := range strangers {
 		if _, ok := p.store.GetByHash(id.PeerEntity().Hash); ok {
 			t.Error("persisted a stranger's identity")

@@ -306,7 +306,16 @@ kat() {
 #         binding test), PUT-H 20 (the same through the tree handler, where the path check is
 #         the handler's). Nothing re-pointed. Plants P-K13-EP, -DO, -CAS, -BIND, -PATH, -NOOP,
 #         -HASHAUTH each turned named rows red, nothing else.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2477}"
+#  2514 = 2477 + 37 (2026-11-03, K-C-15, core proposals C DRAFT 10 item 3c and D DRAFT 3
+#         item 2 (entity-core-protocol @ eed0a1d), and §6.2's register pattern;
+#         test/m1_kc15.ml): REG 13 / CFG 11 (a stored chain's links are retained against the
+#         grant or entry they serve and released when it is unbound -- unregister, the
+#         entry's removal, a replacement without the link; controls: a replacement WITH it),
+#         PUT 4 / PUT-H 3 (admission after the path check, before the precondition),
+#         PATTERN 7 (register reads effective_targets[0], canonicalized). Nothing re-pointed.
+#         Plants P1-P5 each turned named rows red (P2 also the four m1_rev14 B5 retention
+#         rows, which read the same retention); see the test file's header.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2514}"
 
 core() {
   local out

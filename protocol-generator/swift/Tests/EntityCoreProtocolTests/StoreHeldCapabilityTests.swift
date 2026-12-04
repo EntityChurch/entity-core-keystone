@@ -123,7 +123,7 @@ final class StoreHeldCapabilityTests: XCTestCase {
         let f = try await fixture()
         var view: [HashKey: Entity] = [:]
         for b in [f.cap, f.capSig, f.localPeer, client.peerEntity] { view[HashKey(b.hash)] = b.entity }
-        await f.peer.persistAuthority(f.cap.entity, view: view)
+        await f.peer.persistAuthorityOwned(f.cap.entity, view: view)
         let persisted = await f.peer.store.getByHash(f.cap.hash)
         XCTAssertNotNil(persisted, "antecedent: persistAuthority did not store the link")
         let (status, code) = try await get(f, path: "public/x", includeCap: false)

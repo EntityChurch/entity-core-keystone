@@ -728,6 +728,21 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	params, _ := paramsEntity(exec)
 	rawEntity, hasEntity := params.Field("entity")
 	expected, hasExpected := params.Bytes("expected_hash")
+	removal := !hasEntity || rawEntity.Kind == cbor.KindNull
+	// D DRAFT 3 item 2 (post-0.8.3.30): path check (above), then, for a write, `put`
+	// admission, then the expected_hash precondition, then, for a removal, the binding
+	// test. A submission that is not an entity fails on every retry, so it answers 400
+	// ahead of a 409 the caller could win by retrying.
+	// BEFORE (until 2026-11-03): admission ran last, after the precondition, so a tampered
+	// entity with a stale expected_hash answered 409 (F200).
+	var entity Entity
+	if !removal {
+		var refusal outcome
+		var admitted bool
+		if entity, refusal, admitted = admitPut(rawEntity); !admitted {
+			return refusal
+		}
+	}
 	current := p.store.HashAt(path)
 
 	casOK := true
@@ -748,16 +763,12 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	// and is logged (SPEC-AMBIGUITY-LOG, A-K41-1).
 	// BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing entity" — every
 	// removal refused. Nothing measured it until go's DRAFT 6 held row asserted on a delete.
-	if !hasEntity || rawEntity.Kind == cbor.KindNull {
+	if removal {
 		if current == "" {
 			return errOutcome(404, "not_found", path)
 		}
 		p.store.Unbind(path)
 		return okOutcome(mustEntity("system/tree/put-result", cbor.NewMap(cbor.Entry("removed", cbor.Bool(true)))))
-	}
-	entity, refusal, admitted := admitPut(rawEntity)
-	if !admitted {
-		return refusal
 	}
 	// (Revision 12: a `put` under system/peer/… — the former S-9 revocations/ and deny/
 	// subtrees — is an ordinary authorized write of an entity with no type-specific
@@ -1146,8 +1157,9 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	if !ok || !p.ownPut(ctx, path) {
 		return errOutcome(403, "permission_denied", "configure: outside the capability handler's own grant")
 	}
-	plan.apply(p)
+	plan.retain(p, entry)
 	p.store.Bind(path, entry)
+	plan.keepSigs(p)
 	return okOutcome(EmptyParams())
 }
 
@@ -1166,14 +1178,21 @@ func (h handlersHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	}
 }
 
-// registerPattern derives the install pattern from resource.targets[0].
-func registerPattern(exec Entity) (string, outcome, bool) {
-	target, ok := execResourceTarget(exec)
-	if !ok {
+// registerPattern derives the install pattern from effective_targets(EXECUTE.resource,
+// local_peer_id)[0] (§6.2: "read as effective_targets(EXECUTE.resource, local_peer_id)[0]"),
+// so `system/handler/x`, `/{local}/system/handler/x` and `entity://{local}/system/handler/x`
+// name one pattern. A target in another peer's namespace installs nothing here.
+// BEFORE (until 2026-11-03): a raw prefix test on the target as sent, so the absolute and
+// URI spellings of the local path answered 400 invalid_resource (go 06dc70d's C DRAFT 10
+// register row is the first to send the absolute form).
+func registerPattern(localPeer string, exec Entity) (string, outcome, bool) {
+	eff, hasResource := effectiveTargets(localPeer, exec)
+	if !hasResource || len(eff) != 1 {
 		return "", errOutcome(400, "ambiguous_resource", "register/unregister require exactly one resource target"), false
 	}
-	prefix := "system/handler/"
-	if !startsWith(prefix, target) || len(target) == len(prefix) {
+	prefix := "/" + localPeer + "/system/handler/"
+	target, ok := canonicalize(localPeer, eff[0]) // survivors are normalized, not canonical (as in put)
+	if !ok || !startsWith(prefix, target) || len(target) == len(prefix) {
 		return "", errOutcome(400, "invalid_resource", "resource target MUST be system/handler/{pattern}"), false
 	}
 	return target[len(prefix):], outcome{}, true
@@ -1187,7 +1206,7 @@ func isReservedSystemPattern(pattern string) bool {
 
 func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	p, exec := h.p, ctx.exec
-	pattern, bad, ok := registerPattern(exec)
+	pattern, bad, ok := registerPattern(p.localPeer, exec)
 	if !ok {
 		return bad
 	}
@@ -1313,8 +1332,9 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 
 	// (3) the handler grant + (4) its signature at §3.5, with the chain its `parent`
 	// names (B5) persisted first, so the grant's parent resolves the moment it binds.
-	plan.apply(p)
+	plan.retain(p, token)
 	p.store.Bind(abs("system/capability/grants/"+pattern), token)
+	plan.keepSigs(p)
 	if kr, ok := keepRequestOf(sig, p.identity.PeerEntity()); ok {
 		p.keepVerified(kr) // BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant
 	}
@@ -1336,7 +1356,7 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 
 func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {
 	p, exec := h.p, ctx.exec
-	pattern, bad, ok := registerPattern(exec)
+	pattern, bad, ok := registerPattern(p.localPeer, exec)
 	if !ok {
 		return bad
 	}

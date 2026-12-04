@@ -82,17 +82,21 @@ data TreeChangeEvent = TreeChangeEvent
 data Store = Store
   { stContent :: TVar (Map ByteString Entity) -- ^ content_hash → entity
   , stTree :: TVar (Map Text ByteString) -- ^ path → content_hash
-  , stRetained :: TVar (Set ByteString)
+  , stRetained :: TVar (Map ByteString (Set ByteString))
   -- ^ content hashes held by an effect a specification declares (C DRAFT 6/7 item
   -- 3c: "retained as an effect a specification declares (an extension's stored
-  -- authority …)"). Here: the links of a chain a built-in handler stores for later.
+  -- authority …)"). Here: the links of a chain a built-in handler stores for later,
+  -- each recorded against the OWNER it serves (the policy entry @configure@ binds,
+  -- the handler grant @register@ binds): target → owners. C DRAFT 10 item 3c: "A
+  -- retention ends when the authority it serves is no longer bound", decided per
+  -- target, so a target is retained while ANY of its owners is bound at some path.
   , stContentConsumers :: TVar [ContentStoreEvent -> IO ()]
   , stTreeConsumers :: TVar [TreeChangeEvent -> IO ()]
   }
 
 newStore :: IO Store
 newStore =
-  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO [] <*> newTVarIO []
+  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO []
 
 -- | Register an emit consumer (§6.10 consumer-registration primitive). Reachable
 -- any time, incl. post-bootstrap. Delivery is sync-inline (impl-defined §9.4).
@@ -213,24 +217,47 @@ unbindIfBound st path = do
       forM_ ts $ \f -> f (TreeChangeEvent "deleted" path Nothing previous)
       pure True
 
--- | Record @h@ as held by a declared effect (see 'stRetained'). No release: the only
--- retaining effect here is a stored chain, and nothing removes one.
-retain :: Store -> ByteString -> IO ()
-retain st h = atomically (modifyTVar' (stRetained st) (Set.insert h))
+-- | Record @h@ as held by a declared effect (see 'stRetained') on behalf of
+-- @owner@, the content hash of the entity whose binding is the authority the
+-- retention serves. The retention ends when @owner@ is bound at no path:
+-- @unregister@, a policy entry's removal, a replacing @register@ / @configure@ (a
+-- new grant or entry, so a new owner) — all without a hook: the release follows the
+-- write that unbinds the owner, never precedes it. A replacement whose chain
+-- contains the same link retains it again under the new owner, so it releases
+-- nothing of it (per target).
+--
+-- Owners no longer bound are pruned here, so the record does not grow with
+-- re-registrations — never @owner@ itself, which its handler binds only AFTER every
+-- link is retained.
+--
+-- BEFORE (until 2026-11-03, C DRAFT 6–9): @stRetained@ was a flat set with no
+-- release, so every re-registration grew what the peer held and what keep accepted
+-- over it (F199).
+retain :: Store -> ByteString -> ByteString -> IO ()
+retain st h owner = atomically $ do
+  bound <- boundSet st
+  let live o = o == owner || Set.member o bound
+  modifyTVar' (stRetained st) $ \r ->
+    Map.insertWith Set.union h (Set.singleton owner) (Map.filter (not . Set.null) (Map.map (Set.filter live) r))
+
+-- | Every content hash bound at some path.
+boundSet :: Store -> STM (Set ByteString)
+boundSet st = Set.fromList . Map.elems <$> readTVar (stTree st)
 
 -- | C DRAFT 6/7's /held/: @h@ is bound at some path in the tree, or retained by a
--- declared effect. Content-store presence alone is NOT held — "Content in the
--- content store for no declared reason is not held … keep never reads it."
+-- declared effect whose owner is still bound at some path (C DRAFT 10 item 3c).
+-- Content-store presence alone is NOT held — "Content in the content store for no
+-- declared reason is not held … keep never reads it."
 --
 -- BEFORE (2026-10-25, DRAFT 5): keep read 'getByHash', content-store presence, which
 -- DRAFT 6 removes because collection is implementation-defined (§6.3) and two peers
--- split after a delete.
+-- split after a delete. BEFORE (until 2026-11-03, C DRAFT 6–9): a retained @h@ was
+-- held whatever had become of the authority it served.
 held :: Store -> ByteString -> IO Bool
 held st h = atomically $ do
-  r <- readTVar (stRetained st)
-  if Set.member h r
-    then pure True
-    else elem h . Map.elems <$> readTVar (stTree st)
+  bound <- boundSet st
+  owners <- Map.findWithDefault Set.empty h <$> readTVar (stRetained st)
+  pure (Set.member h bound || any (`Set.member` bound) (Set.toList owners))
 
 hashAt :: Store -> Text -> IO (Maybe ByteString)
 hashAt st path = Map.lookup path <$> readTVarIO (stTree st)

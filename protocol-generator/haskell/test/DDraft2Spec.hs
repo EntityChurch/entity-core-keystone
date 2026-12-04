@@ -15,7 +15,7 @@
 --        (bound 200, unbound 404). The zero hash never removes.
 --
 -- Each row names its PLANT.
-module DDraft2Spec (spec) where
+module DDraft2Spec (spec, narrowTreeBound, writer) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS

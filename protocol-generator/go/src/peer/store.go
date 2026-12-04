@@ -60,8 +60,12 @@ type Store struct {
 	tree    map[string]string // path -> hash-hex
 	// retained: content hashes held by an effect a specification declares (C DRAFT 6/7
 	// item 3c: "retained as an effect a specification declares (an extension's stored
-	// authority …)"). Here: the links of a chain a built-in handler stores for later.
-	retained map[string]bool
+	// authority …)"). Here: the links of a chain a built-in handler stores for later,
+	// each recorded against the OWNER it serves (the policy entry configure binds, the
+	// handler grant register binds): target hex -> owner hex -> true. C DRAFT 10 item 3c:
+	// "A retention ends when the authority it serves is no longer bound", decided per
+	// target, so a target is retained while ANY of its owners is bound at some path.
+	retained map[string]map[string]bool
 
 	treeConsumers    []func(TreeEvent)
 	contentConsumers []func(ContentEvent)
@@ -72,7 +76,7 @@ func NewStore() *Store {
 	return &Store{
 		content: make(map[string]Entity),
 		tree:    make(map[string]string),
-		retained: make(map[string]bool),
+		retained: make(map[string]map[string]bool),
 	}
 }
 
@@ -198,17 +202,52 @@ func (s *Store) Unbind(path string) {
 }
 
 // HashAt returns the hex content_hash bound at path, or "".
-// Retain records h as held by a declared effect (see Store.retained). No release: the
-// only retaining effect here is a stored chain, and nothing removes one.
-func (s *Store) Retain(h []byte) {
+// Retain records h as held by a declared effect (see Store.retained) on behalf of owner,
+// the entity whose binding is the authority the retention serves. The retention ends
+// when owner is bound at no path: unregister, a policy entry's removal, a replacing
+// register/configure (a new grant or entry, so a new owner), all without a hook — the
+// release follows the write that unbinds the owner, never precedes it. A replacement
+// whose chain contains the same link retains it again under the new owner, so it
+// releases nothing of it (per target).
+//
+// BEFORE (until 2026-11-03, C DRAFT 6–9): retained was a flat set with no release, so
+// every re-registration grew what the peer held and what keep accepted over it (F199).
+func (s *Store) Retain(h, owner []byte) {
+	k := hexOf(h)
 	s.mu.Lock()
-	s.retained[hexOf(h)] = true
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	// Drop owners no longer bound, so the record does not grow with re-registrations —
+	// never this owner, which its handler binds only after every link is retained.
+	ok := hexOf(owner)
+	bound := s.boundSetLocked()
+	for t, owners := range s.retained {
+		for o := range owners {
+			if !bound[o] && o != ok {
+				delete(owners, o)
+			}
+		}
+		if len(owners) == 0 {
+			delete(s.retained, t)
+		}
+	}
+	if s.retained[k] == nil {
+		s.retained[k] = make(map[string]bool)
+	}
+	s.retained[k][ok] = true
+}
+
+func (s *Store) boundSetLocked() map[string]bool {
+	bound := make(map[string]bool, len(s.tree))
+	for _, v := range s.tree {
+		bound[v] = true
+	}
+	return bound
 }
 
 // Held is C DRAFT 6/7's *held*: h is bound at some path in the tree, or retained by a
-// declared effect. Content-store presence alone is NOT held — "Content in the content
-// store for no declared reason is not held … keep never reads it."
+// declared effect whose owner is still bound (C DRAFT 10 item 3c). Content-store presence
+// alone is NOT held — "Content in the content store for no declared reason is not held …
+// keep never reads it."
 //
 // BEFORE (2026-10-25, DRAFT 5): keep read GetByHash, content-store presence, which DRAFT 6
 // removes because collection is implementation-defined (§6.3) and two peers split after a
@@ -217,11 +256,12 @@ func (s *Store) Held(h []byte) bool {
 	k := hexOf(h)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.retained[k] {
+	bound := s.boundSetLocked()
+	if bound[k] {
 		return true
 	}
-	for _, v := range s.tree {
-		if v == k {
+	for o := range s.retained[k] {
+		if bound[o] {
 			return true
 		}
 	}

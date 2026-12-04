@@ -10672,6 +10672,198 @@ def d2Cases : IO (List (String × Bool × Bool)) := do
     (s!"D2p control: then get -> 404 not_found (got {outcomeAnswer oG})", outcomeAnswer oG == (404, "not_found"), true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- K-C-15 — post-0.8.3.30 C DRAFT 10 item 3c, D DRAFT 3 item 2, and §6.2's register pattern
+-- (core entity-core-protocol @ eed0a1d, not yet folded; `kc15Cases`).
+--
+-- C DRAFT 10 item 3c: "A retention ends when the authority it serves is no longer bound
+-- [MUST] … the operation that ends it (unregister, a policy entry's removal), a plain removal
+-- of the binding, or a write that replaces it (a register at the same pattern, a configure at
+-- the same key …). The release follows the write that ends the binding … It is decided per
+-- target: a target that an authority still bound relies on stays held." Here the authority is
+-- the grant `register` binds and the entry `configure` binds; each stored link is retained
+-- against it (`Store.retain`'s owner). The chain is newS7's local → X → Y → Z, presented by Z
+-- as l2, so l1 is the delegated link L that nothing else holds; `direct` is a root from the
+-- local peer straight to Z, a chain without L.
+--   KR  register: unregister ends it; a re-register at the same pattern under `direct` ends
+--       it; control — a re-register under l2 with a different requested_scope (a new grant,
+--       so a new owner) keeps it; and L's signature is kept at X's pointer (keep after bind).
+--   KC  configure: the entry's removal (CAP-3, a plain unbind) ends it; a configure at the
+--       same key under `direct` ends it; control — the same key under l2 with different
+--       grants (a new entry, a new owner) keeps it.
+-- D DRAFT 3 item 2: put checks the path, then (for a write) admission, then the expected_hash
+-- precondition, then (for a removal) the binding test. At the handler seam (`RaFix.run`):
+--   KP  a writable P, a tampered entity (content_hash ≠ its content) and a stale expected_hash
+--       → 400 hash_mismatch, nothing changes; control: a well-formed entity → 409.
+--   KQ  an unwritable P, a tampered entity → 403; control: writable P → 400 hash_mismatch.
+-- §6.2: register/unregister read the pattern from effective_targets(resource, local)[0],
+-- canonicalized:
+--   KN  system/handler/x, /{local}/system/handler/x and entity://{local}/system/handler/x each
+--       install (and unregister) their pattern; a target in another peer's namespace installs
+--       nothing (on the wire, and at the handler seam → 400 invalid_resource).
+--
+-- PLANTS (scratch copy; each must redden the named rows and nothing else):
+--   P1 Store.held ignores whether an owner is bound (any owner → held) → KR/KC "ends it" rows
+--   P2 Store.retain prunes the owner it is recording                    → KR/KC "held after
+--                                                                          register/configure"
+--   P3 treePut admits after the precondition (the old order)            → KP
+--   P4 treePut admits before the path check                             → KQ
+--   P5 registerPattern back to the raw `system/handler/` prefix test    → KN
+-- MEASURED 2026-11-03 (scratch copies, shared vectors copied beside them; the unplanted copy
+-- 2202 · 0 fail): P1 → 4 (KR/KC unregister, removal, both replacements-without-L) · P2 → 5
+-- (KR/KC held after the write, both controls, and L's signature kept — keep refuses a link
+-- that is not held) · P3 → 1 (KP) · P4 → 1 (KQ) · P5 → 4 (KN absolute and entity://, register
+-- and unregister). Nothing outside kc15Cases reddened.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- Z presents `cap` (with the s7 bundle and `extra`) for `op` at the local `rel`. -/
+def kc15Send (c : S7Chain) (cap : ByteArray) (rel op : String) (params : Entity)
+    (resource : Option Value) (extra : List Entity := []) : IO (Nat × String) :=
+  r4Run c.peer zSelf (tExec "kc15" (localAbs c.peer rel) op params zSelf.identityHash (some cap) resource)
+    (c.inc ++ r4Pairs extra)
+
+def kc15Register (c : S7Chain) (cap : ByteArray) (target : String) (scope : Option (List Value) := none)
+    (extra : List Entity := []) : IO (Nat × String) :=
+  kc15Send c cap "system/handler" "register" (m11RegReq "kc15" scope) (some (targetsV [target])) extra
+
+def kc15Unregister (c : S7Chain) (cap : ByteArray) (target : String) (extra : List Entity := []) :
+    IO (Nat × String) :=
+  kc15Send c cap "system/handler" "unregister" EntityCore.Wire.emptyParams (some (targetsV [target])) extra
+
+def kc15Configure (c : S7Chain) (cap : ByteArray) (pp : String) (grants : List Value)
+    (extra : List Entity := []) : IO (Nat × String) :=
+  kc15Send c cap "system/capability" "configure" (m11Entry pp grants) none extra
+
+/-- A fresh newS7 chain, and `direct`: a root from the local peer to Z (with its signature),
+whose chain does not contain l1. -/
+def kc15Chains : IO (S7Chain × Entity × List Entity) := do
+  let c ← newS7
+  let me := c.peer.identity
+  let direct := s7Token c.peer.localPeer me.identityHash zSelf.identityHash none
+  pure (c, direct, [direct, EntityCore.Identity.signEntity me direct])
+
+def kc15Held (c : S7Chain) : IO Bool := EntityCore.Store.held c.peer.store c.l1.hash
+
+/-- A put-request whose entity does not hash to its content_hash. -/
+def kc15Tampered (expected : Option ByteArray) : Entity :=
+  let other := (make "primitive/any" (.map [(.text "v", .text "other")])).hash
+  make "system/tree/put-request" (.map
+    ([(.text "entity", .map [(.text "type", .text "primitive/any"),
+                             (.text "data", .map [(.text "w", .uint 1)]),
+                             (.text "content_hash", .bytes other)])]
+     ++ (match expected with | some h => [(.text "expected_hash", .bytes h)] | none => [])))
+
+/-- KR + KC (split from `kc15Cases`: a long do-block hits Lean's recursion limit). -/
+def kc15Retention : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let pat := "system/handler/app/kc15"
+  -- ── KR: register ────────────────────────────────────────────────────────────────
+  let (c, _, _) ← kc15Chains
+  let r1 ← kc15Register c c.l2.hash pat
+  let h1 ← kc15Held c
+  let lSig ← EntityCore.Store.hashAt c.peer.store (s10SlotOf xSelf.peerId c.l1.hash)
+  let u1 ← kc15Unregister c c.l2.hash pat
+  let h1u ← kc15Held c
+  let (c, direct, dx) ← kc15Chains
+  let r2 ← kc15Register c c.l2.hash pat
+  let r2b ← kc15Register c direct.hash pat none dx
+  let h2 ← kc15Held c
+  let (c, _, _) ← kc15Chains
+  let r3 ← kc15Register c c.l2.hash pat
+  let r3b ← kc15Register c c.l2.hash pat (some [gV ["system/tree"] [localAbs c.peer "app/*"] ["get"]])
+  let h3 ← kc15Held c
+  rows := rows ++ [
+    (s!"KR register under a chain containing L -> 200 (got {r1})", r4Is r1 200 "", true),
+    ("KR ... L is held after register", h1, true),
+    ("KR ... and L's signature is kept at X's pointer (keep runs after the grant is bound)", lSig.isSome, true),
+    (s!"KR unregister -> 200 (got {u1})", r4Is u1 200 "", true),
+    ("KR ... unregister ends it: L is not held", h1u, false),
+    (s!"KR re-register at the same pattern under a chain without L -> 200 (got {r2} {r2b})",
+      r4Is r2 200 "" && r4Is r2b 200 "", true),
+    ("KR ... a replacement without L ends it", h2, false),
+    (s!"KR control: re-register at the same pattern under the same chain, a new grant -> 200 (got {r3} {r3b})",
+      r4Is r3 200 "" && r4Is r3b 200 "", true),
+    ("KR control: ... a replacement whose chain contains L keeps it held", h3, true) ]
+  -- ── KC: configure ───────────────────────────────────────────────────────────────
+  let k := selfOfByte 0xE7
+  let (c, _, _) ← kc15Chains
+  let c1 ← kc15Configure c c.l2.hash k.peerId []
+  let hc1 ← kc15Held c
+  EntityCore.Store.unbind c.peer.store (localAbs c.peer ("system/capability/policy/" ++ k.peerId))
+  let hc1u ← kc15Held c
+  let (c, direct, dx) ← kc15Chains
+  let c2 ← kc15Configure c c.l2.hash k.peerId []
+  let c2b ← kc15Configure c direct.hash k.peerId [] dx
+  let hc2 ← kc15Held c
+  let (c, _, _) ← kc15Chains
+  let c3 ← kc15Configure c c.l2.hash k.peerId []
+  let c3b ← kc15Configure c c.l2.hash k.peerId [gV ["system/tree"] [localAbs c.peer "app/*"] ["get"]]
+  let hc3 ← kc15Held c
+  rows := rows ++ [
+    (s!"KC configure under a chain containing L -> 200 (got {c1})", r4Is c1 200 "", true),
+    ("KC ... L is held after configure", hc1, true),
+    ("KC ... the entry's removal ends it: L is not held", hc1u, false),
+    (s!"KC configure at the same key under a chain without L -> 200 (got {c2} {c2b})",
+      r4Is c2 200 "" && r4Is c2b 200 "", true),
+    ("KC ... a replacement without L ends it", hc2, false),
+    (s!"KC control: configure at the same key under the same chain, different grants -> 200 (got {c3} {c3b})",
+      r4Is c3 200 "" && r4Is c3b 200 "", true),
+    ("KC control: ... a replacement whose chain contains L keeps it held", hc3, true) ]
+  pure rows
+
+def kc15Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows ← kc15Retention
+  -- ── KP / KQ: put order ──────────────────────────────────────────────────────────
+  let f ← newRA ["get", "put"] ["app/a/*"]
+  let stale := (make "primitive/any" (.map [(.text "v", .text "stale")])).hash
+  let before ← EntityCore.Store.hashAt f.peer.store (localAbs f.peer "app/a/x")
+  let kp ← f.run "put" (targetsV ["app/a/x"]) (some (kc15Tampered (some stale)))
+  let after ← EntityCore.Store.hashAt f.peer.store (localAbs f.peer "app/a/x")
+  let w := make "primitive/any" (.map [(.text "w", .uint 1)])
+  let kpc ← f.run "put" (targetsV ["app/a/x"]) (some (d2PutReq (some w) (some stale)))
+  let kq ← f.run "put" (targetsV ["app/c/x"]) (some (kc15Tampered none))
+  let kqc ← f.run "put" (targetsV ["app/a/x"]) (some (kc15Tampered none))
+  rows := rows ++ [
+    (s!"KP writable P, tampered entity, stale expected_hash -> 400 hash_mismatch, not 409 (got {outcomeAnswer kp})",
+      outcomeAnswer kp == (400, "hash_mismatch"), true),
+    ("KP ... and the binding is unchanged",
+      (match before, after with | some a, some b => baEq a b | _, _ => false), true),
+    (s!"KP control: a well-formed entity, the same stale expected_hash -> 409 hash_mismatch (got {outcomeAnswer kpc})",
+      outcomeAnswer kpc == (409, "hash_mismatch"), true),
+    (s!"KQ unwritable P, tampered entity -> 403 capability_denied at the handler (got {outcomeAnswer kq})",
+      outcomeAnswer kq == (403, "capability_denied"), true),
+    (s!"KQ control: writable P, tampered entity -> 400 hash_mismatch (got {outcomeAnswer kqc})",
+      outcomeAnswer kqc == (400, "hash_mismatch"), true) ]
+  -- ── KN: the register pattern is the effective target, canonicalized ──────────────
+  let (c, _, _) ← kc15Chains
+  let lp := c.peer.localPeer
+  let spellings := [("relative", "system/handler/app/kc15a", "app/kc15a"),
+                    ("absolute", "/" ++ lp ++ "/system/handler/app/kc15b", "app/kc15b"),
+                    ("entity://", "entity://" ++ lp ++ "/system/handler/app/kc15c", "app/kc15c")]
+  for (name, target, rel) in spellings do
+    let r ← kc15Register c c.l2.hash target
+    let installed ← m11Bound c.peer rel
+    let granted ← m11Bound c.peer ("system/capability/grants/" ++ rel)
+    let u ← kc15Unregister c c.l2.hash target
+    let gone ← m11Bound c.peer rel
+    rows := rows ++ [
+      (s!"KN register at the {name} spelling of a local path -> 200, the handler and its grant at {rel} (got {r})",
+        r4Is r 200 "" && installed && granted, true),
+      (s!"KN ... unregister at the same spelling -> 200, unbound (got {u})", r4Is u 200 "" && !gone, true) ]
+  let other := selfOfByte 0xE8
+  let foreign := "/" ++ other.peerId ++ "/system/handler/app/kc15d"
+  let rf ← kc15Register c c.l2.hash foreign
+  let wireNone := !(← m11Bound c.peer "app/kc15d")
+  let seam ← EntityCore.Peer.handlersHandler c.peer
+    (tExec "kc15" (localAbs c.peer "system/handler") "register" (m11RegReq "kc15" none)
+      c.peer.identity.identityHash none (some (targetsV [foreign])))
+  let seamNone := !(← m11Bound c.peer "app/kc15d")
+  rows := rows ++ [
+    (s!"KN a target in another peer's namespace installs nothing (got {rf})", rf.1 != 200 && wireNone, true),
+    (s!"KN ... at the handler seam -> 400 invalid_resource (got {outcomeAnswer seam})",
+      outcomeAnswer seam == (400, "invalid_resource") && seamNone, true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -10691,7 +10883,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

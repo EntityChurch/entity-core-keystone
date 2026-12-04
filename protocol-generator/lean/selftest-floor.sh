@@ -457,7 +457,14 @@
 #         at a time: old extract_peer fallback -> 5 · CAS before the path check -> 4 · binding
 #         test before CAS -> 1 · a CAS-matching expected_hash skipping the path check -> 8 · a
 #         removal skipping the path check -> 6; nothing outside d2Cases reddened.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2173}"
+#   2202 = 2173 + 29 (2026-11-03, K-C-15, post-0.8.3.30 C DRAFT 10 item 3c + D DRAFT 3 item 2 +
+#         §6.2's register pattern): `kc15Cases` KR 9 (register retention: unregister and a
+#         replacement without L end it, a replacement with L keeps it, L's signature kept after
+#         the grant binds) · KC 7 (configure retention: removal and replacement end it, control
+#         keeps it) · KP 3 + KQ 2 (put: admission before the precondition, after the path
+#         check) · KN 8 (relative/absolute/entity:// spellings install and unregister; a foreign
+#         namespace installs nothing, wire and seam). PLANTED red: see kc15Cases's header.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2202}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

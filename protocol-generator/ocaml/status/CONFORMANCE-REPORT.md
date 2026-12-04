@@ -1,6 +1,6 @@
-<!-- current-pin-banner:1d8f974a2951 -->
-> **CURRENT (2026-11-02) — spec snapshot `v0.8.3.29`, executed check set `1d8f974a2951…`.**
-> `validate-peer --profile core` → **PASS, 0 FAIL** · **939 total · 486 pass · 337 warn · 0 FAIL · 116 skip** (elapsed 12392 ms).
+<!-- current-pin-banner:1634746f8579 -->
+> **CURRENT (2026-11-03) — spec snapshot `v0.8.3.29`, executed check set `1634746f8579…`.**
+> `validate-peer --profile core` → **PASS, 0 FAIL** · **942 total · 489 pass · 337 warn · 0 FAIL · 116 skip** (elapsed 11721 ms).
 >
 > That digest is the pinned `core_executed_check_set_digest`, so this number is
 > comparable to every other row in `CONFORMANCE-MATRIX.md` §1 — and it is a CONTENT

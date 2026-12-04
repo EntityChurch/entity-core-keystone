@@ -334,7 +334,12 @@ run() {
 #         (put order path -> expected_hash -> binding test, both unwritable shapes), DX1-DX2
 #         (dispatch-outbound: a refused target is 400 invalid_path, nothing dispatched).
 #         Seven plants, each red on its named rows only.
-FLOOR="${HS_TEST_FLOOR:-1062}"
+#   1071 = 2026-11-03, K-C-15 (post-0.8.3.30 C DRAFT 10, D DRAFT 3; core eed0a1d), +9
+#         KC15Spec: RT1-RT6 (a core retention ends when the grant / entry it serves is
+#         unbound or replaced, per target, with controls), PO1-PO2 (put: path ->
+#         admission -> expected_hash), RP1 (register / unregister read the pattern from
+#         the effective target, canonicalized). Five plants, each red on its named rows.
+FLOOR="${HS_TEST_FLOOR:-1071}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

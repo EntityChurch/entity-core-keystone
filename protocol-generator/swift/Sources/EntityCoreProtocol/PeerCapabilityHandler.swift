@@ -14,12 +14,13 @@ extension Peer {
     func handlersHandler(operation: String, requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
         switch operation {
         case "register":
-            // §6.2: pattern from EXECUTE.resource.targets[0] (system/handler/{pattern}).
-            guard let targets = ctx.resourceTarget?.targets, targets.count == 1, let first = targets.first else {
-                return try errorResponse(requestID: requestID, status: 400, code: "ambiguous_resource")
+            // §6.2: pattern from effective_targets(EXECUTE.resource, local_peer_id)[0]
+            // (system/handler/{pattern}), canonicalized (`handlerPattern`).
+            let pattern: String
+            switch handlerPattern(ctx.execute) {
+            case let .pattern(pt): pattern = pt
+            case let .refused(status, code): return try errorResponse(requestID: requestID, status: status, code: code)
             }
-            // resource is "system/handler/{pattern}" → derive {pattern}.
-            let pattern = patternFromHandlerResource(first)
             // §6.2: user-installed handlers MUST NOT register at system/* paths.
             if isReservedSystemPattern(pattern) {
                 // ASCII-ONLY IN A WIRE-VISIBLE STRING (AGENTS.md, ratified on two
@@ -68,10 +69,11 @@ extension Peer {
             return try okResponse(requestID: requestID, result: result)
 
         case "unregister":
-            guard let targets = ctx.resourceTarget?.targets, targets.count == 1, let first = targets.first else {
-                return try errorResponse(requestID: requestID, status: 400, code: "ambiguous_resource")
+            let pattern: String
+            switch handlerPattern(ctx.execute) {
+            case let .pattern(pt): pattern = pt
+            case let .refused(status, code): return try errorResponse(requestID: requestID, status: status, code: code)
             }
-            let pattern = patternFromHandlerResource(first)
             // §6.2 `unregister` (0.8.3.26): "A path that holds no `system/handler` entity
             // answers `404 not_registered` and nothing is unbound" — so a revocation marker or
             // a policy entry is never removed through it. Checked first: nothing is written.
@@ -136,8 +138,6 @@ extension Peer {
             if let v = manifest?.mapValue(key) { handlerFields.append((key, v)) }
         }
         let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
-        // S-10 (B5): what verifying `parent` later needs, before the grant that names it.
-        if let cap = presented { await persistAuthority(cap, view: view) }
         await store.bind(path: "/" + p + "/" + pattern, handlerEntity.entity)
         // 2. (types installed per register-request.types — none in the minimal core path.)
         // 3. grant at system/capability/grants/{pattern}. An ABSENT scope falls through; an
@@ -155,7 +155,16 @@ extension Peer {
             if let h = cap.contentHash { grantFields.append(("minted_under", .bytes(h))) }
         }
         let grant = try Model.make(type: "system/capability/token", data: .textMap(grantFields))
-        await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
+        let grantPath = "/" + p + "/system/capability/grants/" + pattern
+        // S-10 (B5): what verifying `minted_under` later needs, persisted as the grant binds —
+        // each link retained against this grant (C DRAFT 10 item 3c), then the grant bound, then
+        // each link's signature kept (`persistAuthority`'s order). BEFORE (until 2026-11-03): the
+        // chain was persisted ahead of the manifest write and retained with no owner.
+        if let cap = presented {
+            await persistAuthority(cap, view: view, owner: grant.entity, at: grantPath)
+        } else {
+            await store.bind(path: grantPath, grant.entity)
+        }
         // 4. grant-signature at system/signature/{grant_hash} (§3.5 invariant pointer), kept
         // through `keep` with the peer's own identity now that the grant is bound (held).
         // BEFORE (DRAFT 5): bound directly at the pointer under the handler's own grant.
@@ -191,25 +200,41 @@ extension Peer {
     /// separate step, the math was checked here, and each signature was bound at its pointer
     /// directly — under a `system/signature/*` grant in the handlers handler's own scope. C DRAFT
     /// 7 item 3c: no grant over any `system/signature/` path, the peer's own handlers included.
-    func persistAuthority(_ cap: Entity, view: [HashKey: Entity]) async {
+    ///
+    /// C DRAFT 10 item 3c (post-0.8.3.30, core @ eed0a1d): each link is retained against `owner`,
+    /// the entity whose binding the chain serves — the handler grant `register` binds at
+    /// `system/capability/grants/{pattern}`, the policy entry `configure` binds — and is held only
+    /// while that owner is bound somewhere (`Store.held`). So this binds `owner` at `ownerPath`
+    /// itself, in the one order that works: RETAIN every link → BIND the owner → KEEP each link's
+    /// signature. `keep` refuses a target that is not held, and a link retained for an owner not
+    /// yet bound is not held, so the signatures are kept only once the owner is bound.
+    /// BEFORE (until 2026-11-03): one pass retained with no owner and kept as it walked, and the
+    /// caller bound its grant or entry afterwards.
+    func persistAuthority(_ cap: Entity, view: [HashKey: Entity], owner: Entity, at ownerPath: String) async {
         func resolve(_ h: [UInt8]) async -> Entity? {
             if let e = await store.getByHash(h) { return e }
             return view[HashKey(h)]
         }
+        let ownerHash = owner.contentHash ?? []
+        var toKeep: [(sig: Entity, identity: Entity)] = []
         var current: Entity? = cap
         var seen = Set<HashKey>()
         for _ in 0..<256 {
-            guard let link = current, let lh = link.contentHash, seen.insert(HashKey(lh)).inserted else { return }
+            guard let link = current, let lh = link.contentHash, seen.insert(HashKey(lh)).inserted else { break }
             if await store.getByHash(lh) == nil { await store.putEntity(link) }
-            await store.retain(lh)
+            await store.retain(lh, owner: ownerHash)
             let signers = Capability.multiGranter(of: link)?.signers ?? (link.data.bytesAt("granter").map { [$0] } ?? [])
             for sig in Capability.signaturesTargeting(lh, in: view) {
                 guard let sh = sig.data.bytesAt("signer"), signers.contains(where: { $0.elementsEqual(sh) }),
                       let sp = await resolve(sh), sp.type == "system/peer" else { continue }
-                await keep(signature: sig, identity: sp)  // keep judges; a refusal stores nothing
+                toKeep.append((sig, sp))
             }
-            guard let ph = link.data.bytesAt("parent") else { return }
+            guard let ph = link.data.bytesAt("parent") else { break }
             current = await resolve(ph)
+        }
+        await store.bind(path: ownerPath, owner)
+        for k in toKeep {
+            await keep(signature: k.sig, identity: k.identity)  // keep judges; a refusal stores nothing
         }
     }
 
@@ -263,11 +288,29 @@ extension Peer {
         }
     }
 
-    func patternFromHandlerResource(_ resource: String) -> String {
-        // "system/handler/{pattern}" → "{pattern}"; tolerate a leading peer prefix.
-        var s = resource
-        if let r = s.range(of: "system/handler/") { s = String(s[r.upperBound...]) }
-        return s
+    enum HandlerPatternDerivation { case pattern(String), refused(UInt64, String) }
+
+    /// The install pattern `register` and `unregister` act on: §6.2 "read as
+    /// `effective_targets(EXECUTE.resource, local_peer_id)[0]`", canonicalized in the local frame
+    /// (as `put` does), so `system/handler/x`, `/{local}/system/handler/x` and
+    /// `entity://{local}/system/handler/x` name one pattern `x`. A target in another peer's
+    /// namespace, or outside `system/handler/`, installs nothing here: 400 invalid_resource.
+    /// Exactly one effective target, else 400 ambiguous_resource (unchanged).
+    ///
+    /// BEFORE (until 2026-11-03): `patternFromHandlerResource` took `resource.targets[0]` as sent
+    /// — never the effective list — and cut it after the first `system/handler/` it found
+    /// anywhere, so `/{other}/system/handler/x` installed `x` HERE, and a target with no
+    /// `system/handler/` segment was installed as a pattern verbatim.
+    func handlerPattern(_ execute: Entity) -> HandlerPatternDerivation {
+        guard let eff = Capability.effectiveTargets(execute, localPeerID: localPeerID), eff.count == 1 else {
+            return .refused(400, "ambiguous_resource")
+        }
+        let prefix = "/" + localPeerID + "/system/handler/"
+        let target = Capability.canonicalize(eff[0], frame: localPeerID)
+        guard target.hasPrefix(prefix), target.count > prefix.count else {
+            return .refused(400, "invalid_resource")
+        }
+        return .pattern(String(target.dropFirst(prefix.count)))
     }
 
     /// §6.2: user-installed handlers MUST NOT register at system/* paths.
@@ -571,10 +614,15 @@ extension Peer {
         guard await ownGrantPermits(ctx, paths: [path]) else {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }
-        // S-10 (B5): what verifying `parent` later needs.
-        if let cap = ctx.callerCapability { await persistAuthority(cap, view: ctx.included) }
         let entry = try Model.make(type: "system/capability/policy-entry", data: .textMap(fields))
-        await store.bind(path: path, entry.entity)
+        // S-10 (B5): what verifying `minted_under` later needs, each link retained against this
+        // entry (C DRAFT 10 item 3c) — retain, bind the entry, then keep (`persistAuthority`).
+        // BEFORE (until 2026-11-03): persisted with no owner, before the entry was built.
+        if let cap = ctx.callerCapability {
+            await persistAuthority(cap, view: ctx.included, owner: entry.entity, at: path)
+        } else {
+            await store.bind(path: path, entry.entity)
+        }
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)
     }

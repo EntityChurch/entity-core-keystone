@@ -37,7 +37,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A DEFAULT IS A VALUE, NOT AN ABSENCE — a subset or attenuation check that reads an omitted dimension as "covers nothing" refuses the shape every SDK writes
 - A THROW OUT OF A MATCHER IS A CONTROL-FLOW ANSWER TO A QUESTION THAT HAS A VALUE ANSWER, AND IT SURFACES AS `500 internal_error`
 - ONE NARROWING SEAM, READ BY BOTH SIDES — a dispatch check and a handler that each derive the subject independently are a gap §6.3 cannot close
-- A HANDLER PREDICATE MUST ACCEPT EVERY §1.4 SPELLING OF THE PATH, AND THE ONE THE ORACLE USES IS THE BARE PEER-RELATIVE FORM
+- RATIFIED, SECOND OCCURRENCE IN A NEW SHAPE (2026-11-03) — A HANDLER THAT PARSES ITS OWN RESOURCE MUST DO IT THROUGH `effective_targets` + canonicalize, BECAUSE THE ORACLE'S SPELLING IS PER ROW, NOT PER ORACLE
 - Content-addressed mint timestamps: ms precision is CORRECTNESS, not formatting
 - A GRANT MINTED BEFORE THE IDENTITY EXISTS SATISFIES "NEVER ABSENT" AND AUTHORIZES NOTHING — a dormant ordering hazard presents as an authorization bug, not a startup bug
 - TWO ROUTES RESOLVE THE PRESENTED CAPABILITY AND ONLY ONE WAS CHECKED — a verifier that accepts a store-held capability and a dispatcher that authorizes only an `included` one is a scope bypass the wire suite cannot see
@@ -433,8 +433,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   spell it `target == "" || target ends with "/"` in a single arm, and that `""` is doing work no
   reader would guess.
 
-- **A HANDLER PREDICATE MUST ACCEPT EVERY §1.4 SPELLING OF THE PATH, AND THE ONE THE ORACLE USES IS
-  THE BARE PEER-RELATIVE FORM.** Candidate (2026-09-08, `asm-x86_64` then ported to three more).
+- **RATIFIED, SECOND OCCURRENCE IN A NEW SHAPE (2026-11-03) — A HANDLER THAT PARSES ITS OWN RESOURCE MUST
+  DO IT THROUGH `effective_targets` + canonicalize, BECAUSE THE ORACLE'S SPELLING IS PER ROW, NOT PER
+  ORACLE.** *This entry used to say "the one the oracle uses is the bare peer-relative form". That held
+  per row and was read as a property of the oracle.* **Second shape:** M1 go's `register`/`unregister` did a
+  raw `system/handler/` prefix test on the target as sent (§6.2 says *"read as `effective_targets(
+  EXECUTE.resource, local_peer_id)[0]`"*), so `/{local}/system/handler/x` answered `400 invalid_resource`.
+  Every register row for months sent the relative form; go `06dc70d`'s C DRAFT 10 register-retention row is
+  the first to send the absolute one, and the defect surfaced as a FAIL on a row about *retention*, not
+  about addressing — read the message, not the row name. **Enforcement:** each M1 peer's K-C-15 test
+  registers at all three spellings and a foreign one (`TestKC15RegisterPatternIsTheEffectiveTarget` in go;
+  the same row in the other four), with plant P5 restoring the raw prefix test. **Owed:** the 41 non-M1
+  peers were not checked; a cohort grep for a literal `"system/handler/"` prefix test near
+  `register` is the cheap first pass.
+  **First shape** — candidate (2026-09-08, `asm-x86_64` then ported to three more):
   §4.7's row 10 — *an operation name the responder does not implement, in any state* → `400
   invalid_request` — has to be scoped to the CONNECT handler, because the same unknown operation on
   `system/tree` is `501 unsupported_operation` and on an unregistered path `404 handler_not_found`.

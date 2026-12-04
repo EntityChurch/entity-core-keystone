@@ -40,8 +40,14 @@ structure Data where
   tree : Std.HashMap String ByteArray   -- path → bound hash bytes
   /-- hex(hash) of content held by an effect a specification declares (C DRAFT 6/7 item 3c:
   *"retained as an effect a specification declares (an extension's stored authority …)"*).
-  Here: the links of a chain a built-in handler stores for later (`Peer.persistAuthority`). -/
-  retained : Std.HashMap String Unit
+  Here: the links of a chain a built-in handler stores for later (`Peer.retainAuthority`),
+  each recorded against the OWNER it serves — the policy entry `configure` binds, the handler
+  grant `register` binds: target hex → owner hexes. C DRAFT 10 item 3c: *"A retention ends when
+  the authority it serves is no longer bound"*, decided per target, so a target is retained
+  while ANY of its owners is bound at some path.
+  BEFORE (until 2026-11-03, C DRAFT 6–9): `Std.HashMap String Unit`, a flat set with no owner
+  and no release. -/
+  retained : Std.HashMap String (List String)
   contentConsumers : List (ContentStoreEvent → IO Unit)
   treeConsumers : List (TreeChangeEvent → IO Unit)
 
@@ -51,7 +57,7 @@ structure Store where
 def create : IO Store := do
   let m ← Std.Mutex.new
     { content := (∅ : Std.HashMap String Entity), tree := (∅ : Std.HashMap String ByteArray),
-      retained := (∅ : Std.HashMap String Unit), contentConsumers := [], treeConsumers := [] }
+      retained := (∅ : Std.HashMap String (List String)), contentConsumers := [], treeConsumers := [] }
   pure { mutex := m }
 
 -- ── emit consumer registration (§6.10) — reachable any time, incl. post-bootstrap ──
@@ -166,21 +172,46 @@ def getAt (s : Store) (path : String) : IO (Option Entity) := do
   | some h => getByHash s h
   | none => pure none
 
-/-- Record `h` as held by a declared effect (`Data.retained`). No release: the only retaining
-effect here is a stored chain, and nothing removes one. -/
-def retain (s : Store) (h : ByteArray) : IO Unit :=
-  s.mutex.atomically (modify fun d => { d with retained := d.retained.insert (hex h) () })
+/-- The set of hex hashes bound at some path (the tree's values). -/
+def boundSet (d : Data) : Std.HashMap String Unit :=
+  d.tree.fold (fun acc _ v => acc.insert (hex v) ()) ∅
+
+/-- Record `h` as held by a declared effect (`Data.retained`) on behalf of `owner`, the entity
+whose binding is the authority the retention serves. The retention ends when `owner` is bound at
+no path: `unregister`, a policy entry's removal, a replacing `register`/`configure` (a new grant
+or entry, so a new owner) — all without a hook: the release follows the write that unbinds the
+owner, never precedes it. A replacement whose chain contains the same link retains it again under
+the new owner, so it releases nothing of it (per target). C DRAFT 10 item 3c.
+
+Owners no longer bound are pruned here, so the record does not grow with re-registrations —
+NEVER `owner` itself, which its handler binds only after every link is retained.
+
+BEFORE (until 2026-11-03, C DRAFT 6–9): `retain (h)` inserted into a flat set with no release,
+so every re-registration grew what the peer held and what `keep` accepted over it (F199). -/
+def retain (s : Store) (h owner : ByteArray) : IO Unit :=
+  s.mutex.atomically (modify fun d =>
+    let ok := hex owner
+    let bound := boundSet d
+    let pruned : Std.HashMap String (List String) := d.retained.fold (fun acc t owners =>
+      match owners.filter (fun o => bound.contains o || o == ok) with
+      | [] => acc
+      | os => acc.insert t os) ∅
+    let k := hex h
+    let cur := (pruned.get? k).getD []
+    { d with retained := pruned.insert k (if cur.contains ok then cur else ok :: cur) })
 
 /-- C DRAFT 6/7's *held*: `h` is bound at some path in the tree, or retained by a declared
-effect. Content-store presence alone is NOT held — *"Content in the content store for no
-declared reason is not held … `keep` never reads it."*
+effect whose owner is still bound (C DRAFT 10 item 3c). Content-store presence alone is NOT
+held — *"Content in the content store for no declared reason is not held … `keep` never reads
+it."*
 BEFORE (2026-10-25, DRAFT 5): `keep` read `getByHash`, content-store presence, which DRAFT 6
 removes because collection is implementation-defined (§6.3) and two peers split after a
-delete. -/
+delete. BEFORE (until 2026-11-03, DRAFT 6–9): any retention held, its owner unconsulted. -/
 def held (s : Store) (h : ByteArray) : IO Bool :=
   s.mutex.atomically do
     let d ← get
-    pure (d.retained.contains (hex h) || d.tree.fold (fun acc _ v => acc || baEq v h) false)
+    let bound := boundSet d
+    pure (bound.contains (hex h) || ((d.retained.get? (hex h)).getD []).any bound.contains)
 
 /-- Every content-store entity of type `typ` (a scan: no type index; the caller is
 §1.5 resolution of a SHA-256-form peer-id, which is rare). -/

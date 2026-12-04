@@ -1281,6 +1281,23 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
             let params = entity_field exec "params" in
             let entity = Option.bind params (fun p -> Model.field p "entity") in
             let expected = Option.bind params (fun p -> Model.bytes_field p "expected_hash") in
+            (* D DRAFT 3 item 2 (post-0.8.3.30): the path check (above), then, for a write,
+               `put` admission (structure, then hash), then the expected_hash precondition,
+               then, for a removal, the binding test. A submission that is not an entity
+               fails on every retry, so it answers 400 ahead of a 409 the caller could win
+               by retrying; the path check reads no part of `entity`, so it stays first.
+               BEFORE (until 2026-11-03): admission ran last, after the precondition, so a
+               tampered entity with a stale expected_hash answered 409 (F200).
+               PLANTS: P3 admission after the precondition, P4 admission before the path
+               check -> test/m1_kc15.ml "KC15 PUT" rows red. *)
+            let admitted =
+              match entity with
+              | None | Some Cbor.Null -> Ok None
+              | Some raw -> Result.map Option.some (admit_put raw)
+            in
+            begin match admitted with
+            | Error refusal -> refusal
+            | Ok admitted ->
             (* §3.9 CAS: zero-hash = create-only; non-zero must match current binding. *)
             let current = Store.hash_at t.store ~path in
             let zero33 = String.make 33 '\000' in
@@ -1292,7 +1309,7 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
             in
             if not cas_ok then err 409 "hash_mismatch" ~message:path
             else (
-              match entity with
+              match admitted with
               (* §6.3: "When `entity` is absent or null: removes the binding at the path. The
                  entity remains in the content store." The result shape and an unbound path
                  are not stated in core; built to the reference's reading (404 not_found;
@@ -1300,26 +1317,24 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
                  A-K41-1). [Store.unbind] fires the tree "deleted" event.
                  BEFORE (v0.8.0 -> 2026-10-26): 400 unexpected_params "put: missing entity"
                  -- every removal refused. *)
-              | None | Some Cbor.Null ->
+              | None ->
                   if current = None then err 404 "not_found" ~message:path
                   else (
                     Store.unbind t.store ~path;
                     ok (Model.make ~typ:"system/tree/put-result" (Cbor.Map [ (Cbor.Text "removed", Cbor.Bool true) ])))
-              | Some raw -> (
-                  match admit_put raw with
-                  | Error refusal -> refusal
-                  | Ok e ->
-                      (* Core proposal C DRAFT 2 items 1 and 6: a write under
-                         system/signature/ is an ordinary write, governed by the caller's
-                         capability (the caller-path check above) like any other path. The
-                         D-17 slot predicate and its 400 signature_path_conflict (no
-                         condition raises that code now), and S-10's verify-before-bind /
-                         never-displaced store rule, are deleted. Nothing carried in
-                         `included` is persisted (§6.5, C item 3). PLANT P-C1: refuse a
-                         non-verifying entity at a signature pointer -> test/m1_c.ml
-                         "C-NOWRITE" rows red. *)
-                      Store.bind t.store ~path e;
-                      ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))))
+              | Some e ->
+                  (* Core proposal C DRAFT 2 items 1 and 6: a write under
+                     system/signature/ is an ordinary write, governed by the caller's
+                     capability (the caller-path check above) like any other path. The
+                     D-17 slot predicate and its 400 signature_path_conflict (no
+                     condition raises that code now), and S-10's verify-before-bind /
+                     never-displaced store rule, are deleted. Nothing carried in
+                     `included` is persisted (§6.5, C item 3). PLANT P-C1: refuse a
+                     non-verifying entity at a signature pointer -> test/m1_c.ml
+                     "C-NOWRITE" rows red. *)
+                  Store.bind t.store ~path e;
+                  ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash)))
+            end
   | other -> err 501 "unsupported_operation" ~message:("tree: " ^ other)
 
 (* ── a handler's OWN grant (§6.8), and what it may reach ───────────────────────
@@ -1407,7 +1422,7 @@ let own_writes (t : t) ~(pattern : string) (paths : string list) : outcome optio
 (* [keep_verified t ~sigm ~idm] is system/signature:keep's steps b-f (core proposal C
    DRAFT 6/7 item 3c), over a system/signature DATA map [sigm] and the identity map AS
    CARRIED [idm]. Shared by the keep operation ([signature_keep], after its step a) and the
-   peer's own handlers ([persist_authority], register's grant signature): "a handler of the
+   peer's own handlers ([keep_authority_sigs], register's grant signature): "a handler of the
    peer's own keeps one through keep as well" (DRAFT 7). *)
 let keep_verified (t : t) ~(sigm : Cbor.t) ~(idm : Cbor.t) : outcome =
   let unverified why = err 400 "signature_unverified" ~message:("keep: " ^ why) in
@@ -1468,13 +1483,15 @@ let keep_verified (t : t) ~(sigm : Cbor.t) ~(idm : Cbor.t) : outcome =
 
    [authority_to_persist] walks the presented capability's chain through the request's
    view and answers (links, (signature, identity) pairs):
-     - each LINK -- [persist_authority] puts it in the content store and RETAINS it
-       ([Store.retain], the declared retention C DRAFT 6's *held* reads);
+     - each LINK -- [retain_authority] puts it in the content store and RETAINS it
+       against the grant or entry it serves ([Store.retain ~owner], the declared retention
+       C DRAFT 6's *held* reads, ended when that owner is no longer bound, C DRAFT 10
+       item 3c);
      - for each link, one verifying signature per EXPECTED signer (its granter, or each of
        a K-of-N root's signers) with that signer's identity as carried -- the signature
        that SATISFIES the check (Capability.verifying_signature, post-0.8.3.29 DRAFT 2
        F160 item 6), never a signature by a party the link does not name, which would let
-       the caller choose what is stored. [persist_authority] keeps each through
+       the caller choose what is stored. [keep_authority_sigs] keeps each through
        [keep_verified] (steps b-f), which stores the signer's identity.
    No system/peer is stored as a separate step: a carried identity that signs no link (the
    leaf grantee) is not stored.
@@ -1507,8 +1524,17 @@ let authority_to_persist (t : t) ~(included : (string * Model.entity) list) (cap
   let uniq l = List.sort_uniq (fun (a : Model.entity) (b : Model.entity) -> compare a.Model.hash b.Model.hash) l in
   (uniq chain, List.concat_map per_link chain)
 
-let persist_authority (t : t) (links, sigs) : unit =
-  List.iter (fun (l : Model.entity) -> Store.put_entity t.store l; Store.retain t.store l.Model.hash) links;
+(* [retain_authority t (links, _) ~owner] stores and retains every link against [owner],
+   the entity whose binding the chain serves (C DRAFT 10 item 3c): the policy entry
+   `configure` binds, or the handler grant `register` binds. The handler then binds
+   [owner], and only then calls [keep_authority_sigs]: keep refuses a target that is not
+   held, and a link retained for an owner not yet bound is not held.
+   BEFORE (until 2026-11-03): one [persist_authority] retained with no owner and kept the
+   signatures in the same pass. *)
+let retain_authority (t : t) (links, _) ~(owner : Model.entity) : unit =
+  List.iter (fun (l : Model.entity) -> Store.put_entity t.store l; Store.retain t.store l.Model.hash ~owner:owner.Model.hash) links
+
+let keep_authority_sigs (t : t) (_, sigs) : unit =
   List.iter
     (fun ((sg : Model.entity), (id : Model.entity)) ->
       (* verified already by [authority_to_persist]; keep re-judges it *)
@@ -1853,8 +1879,9 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                         match own_writes t ~pattern:"system/capability" [ path ] with
                         | Some refusal -> refusal
                         | None ->
-                            persist_authority t persist;
+                            retain_authority t persist ~owner:entry;
                             Store.bind t.store ~path entry;
+                            keep_authority_sigs t persist;
                             ok Wire.empty_params))))
         | None -> err 400 "unexpected_params"
       in
@@ -1896,16 +1923,28 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
 
 (* ── handlers handler (§6.2 / §6.13(a)) — register/unregister ──────────────── *)
 
-(* Derive the install pattern from EXECUTE.resource.targets[0] (system/handler/{pattern}).
-   Exactly one target is required — else 400 ambiguous_resource (§6.2). *)
-let register_pattern (exec : Model.entity) : (string, outcome) result =
-  match resource_target exec with
-  | None -> Error (err 400 "ambiguous_resource" ~message:"register/unregister require exactly one resource target")
-  | Some target ->
-      let prefix = "system/handler/" in
+(* Derive the install pattern from effective_targets(EXECUTE.resource, local_peer_id)[0]
+   (§6.2: "read as `effective_targets(EXECUTE.resource, local_peer_id)[0]`", and "never
+   from `EXECUTE.resource.targets[0]`"), canonicalized, so `system/handler/x`,
+   `/{local}/system/handler/x` and `entity://{local}/system/handler/x` name one pattern. A
+   target in another peer's namespace installs nothing here. Exactly one effective target
+   is required -- else 400 ambiguous_resource, for zero as for many (unchanged here; §6.2
+   names zero 400 path_required and a single pattern target 400 malformed_resource, which
+   this function does not yet distinguish -- left for a sweep, not decided in K-C-15).
+   BEFORE (until 2026-11-03): a raw `system/handler/` prefix test on targets[0] as sent,
+   so the absolute and URI spellings of the local path answered 400 invalid_resource, and
+   a caller-excluded first target was still read (go 06dc70d's C DRAFT 10 register row is
+   the first to send the absolute form).
+   PLANT P5: back to the raw prefix test -> test/m1_kc15.ml "KC15 PATTERN" rows red. *)
+let register_pattern ~(local_peer : string) (exec : Model.entity) : (string, outcome) result =
+  match Capability.effective_targets ~local_peer exec with
+  | [ target ], true ->
+      let prefix = "/" ^ local_peer ^ "/system/handler/" in
+      let target = Capability.canonicalize ~local_peer target in
       if not (Capability.starts_with ~prefix target) || String.length target = String.length prefix then
         Error (err 400 "invalid_resource" ~message:"resource target MUST be system/handler/{pattern}")
       else Ok (String.sub target (String.length prefix) (String.length target - String.length prefix))
+  | _ -> Error (err 400 "ambiguous_resource" ~message:"register/unregister require exactly one resource target")
 
 (* §6.2: user-installed handlers MUST NOT register at system/* paths. *)
 let is_reserved_system_pattern (pattern : string) : bool =
@@ -1915,7 +1954,7 @@ let is_reserved_system_pattern (pattern : string) : bool =
    [?caller_cap] is the caller's PRESENTED capability on a wire request; [None] is the
    peer registering a handler itself (bootstrap, local configuration). *)
 let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcome =
-  match register_pattern exec with
+  match register_pattern ~local_peer:t.local_peer exec with
   | Error e -> e
   | Ok pattern when is_reserved_system_pattern pattern ->
       err 403 "forbidden_pattern"
@@ -2010,7 +2049,9 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
           match own_writes t ~pattern:"system/handler" paths with
           | Some refusal -> refusal
           | None ->
-          persist_authority t persist;
+          (* C DRAFT 10 item 3c: the chain is retained against the grant (3), whose binding is
+             the authority it serves; its signatures are kept once the grant is bound. *)
+          retain_authority t persist ~owner:token;
           Store.bind t.store ~path:(abs pattern) handler_e;
           (* (2) associated types at system/type/{type_name}. *)
           List.iter (fun (tn, v) -> Store.bind t.store ~path:(abs ("system/type/" ^ tn)) (Model.make ~typ:"system/type" v)) types;
@@ -2018,6 +2059,7 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
              the grant is bound (held). BEFORE (DRAFT 5): bound directly at the pointer
              under the handler's /*/system/signature/* grant. *)
           Store.bind t.store ~path:(abs ("system/capability/grants/" ^ pattern)) token;
+          keep_authority_sigs t persist;
           ignore (keep_verified t ~sigm:sgn.Model.data ~idm:t.identity.Identity.peer_entity.Model.data);
           (* (5) handler interface entity (discovery index). *)
           let iface_e =
@@ -2040,7 +2082,7 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
    or a policy entry." The pattern path is read first; anything but a system/handler
    there -- nothing, a marker, a policy entry -- is 404 and no path is touched. *)
 let unregister (t : t) (exec : Model.entity) : outcome =
-  match register_pattern exec with
+  match register_pattern ~local_peer:t.local_peer exec with
   | Error e -> e
   | Ok pattern ->
       let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
@@ -2087,7 +2129,7 @@ let handlers_handler (t : t) ?caller_cap ?included (exec : Model.entity) : outco
    -> 400 invalid_params; (b) identity is the identity `signer` names -> 400
    signature_unverified; (c) key_type verifiable -> 400 unsupported_key_type; (d) the bytes
    verify -> 400 signature_unverified; then (e) held -> 404 target_not_held. Steps b-f are
-   [keep_verified], shared with the peer's own handlers ([persist_authority], register).
+   [keep_verified], shared with the peer's own handlers ([keep_authority_sigs], register).
 
    Authority is on the OPERATION (dispatch's check_permission over handler
    system/signature + operation keep); the pointer write below is the peer's own write

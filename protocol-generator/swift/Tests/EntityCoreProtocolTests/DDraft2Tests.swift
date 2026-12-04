@@ -18,7 +18,7 @@
 //           first) and on `treeHandler` directly (the handler's own order is observable only
 //           there, because the dispatch check covers the same single target).
 //
-// No row depends on admitPut running before the CAS (an unruled input, routed upstream):
+// No row here depends on admitPut running before the CAS (D DRAFT 3 rules it; KC15Tests pins it):
 // every write carries an admissible entity.
 
 import XCTest
