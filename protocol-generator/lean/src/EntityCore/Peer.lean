@@ -1464,7 +1464,13 @@ def admitPut (v : Value) : Except Outcome Entity :=
         | some (.bytes carried) =>
           match EntityCore.Codec.Varint.varintDecode carried with
           | none => refuse "invalid_request" "put: entity.content_hash is not a well-formed system/hash"
-          | some (code, n) => match hashDigestLen code with
+          | some (code, n) =>
+            -- §6.3 step 1 (0.8.3.27): an EMPTY digest does not decode -> invalid_request,
+            -- judged before whether the code is one we run (A-LEAN-K32-2; the receive
+            -- boundary's `Model.wireHashForm` already reads it so).
+            if carried.size == n then
+              refuse "invalid_request" "put: entity.content_hash has an empty digest"
+            else match hashDigestLen code with
             -- §1.2 / §4.7 row 5 — well-formed, but this peer cannot interpret
             -- it. NOT invalid_request: the shape is fine, the algorithm is what
             -- we lack.

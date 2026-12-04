@@ -532,12 +532,13 @@ checkResourceScope localPeer granterPeer resource s =
       callerExcl = maybe [] textList (mapGet resource "exclude")
       coveredLocal pats v = any (\p -> matchesPattern v (canonicalize localPeer p)) pats
       coveredGrant pats v = any (\p -> matchesPattern v (canonicalize granterPeer p)) pats
-   in not (null targets)
-        -- An unmatchable GRANT exclude excludes everything (0.8.2.21). FIRST, before
-        -- any target: the coverage test below is correct in isolation and is simply
-        -- never reached on a sentinel, because matchesPattern answers False.
-        && not (excludeIsUnmatchable granterPeer (scExcl s))
-        && all
+   in -- §5.2 (pinned .29 pseudocode): a loop over effective_targets that returns true
+      -- when there is nothing to check. SUPERSEDED (2026-10-24, PT CRS12/CRS13): this
+      -- used to refuse an absent/empty `targets` and to test an unmatchable GRANT
+      -- exclude ONCE, before the loop. The pseudocode does neither: the NEVER_MATCH
+      -- refusal lives only inside the loop, in both arms, so an empty effective set
+      -- under such a grant is vacuously true.
+      all
           ( \tgt ->
               let ct = canonicalize localPeer tgt
                   isPat = T.any (== '*') ct
@@ -560,7 +561,15 @@ checkResourceScope localPeer granterPeer resource s =
                                          && (not (patternsOverlap ct cge) || coveredLocal callerExcl cge)
                                )
                                (scExcl s)
-                           else not (coveredGrant (scExcl s) ct)
+                           else
+                             -- §5.2's concrete arm: NEVER_MATCH before matches_pattern
+                             -- (an unmatchable exclude excludes everything, 0.8.2.21).
+                             all
+                               ( \ge ->
+                                   let cge = canonicalize granterPeer ge
+                                    in cge /= neverMatch && not (matchesPattern ct cge)
+                               )
+                               (scExcl s)
                        )
           )
           -- The subject is effective_targets (§5.2), never a second inline derivation

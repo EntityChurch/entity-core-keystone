@@ -769,6 +769,10 @@ let () =
   (* K-33-1 / K-34 / K-35-1 (2026-10-20): 0.8.3.29 (F156, F157, F159) and post-0.8.3.29
      DRAFT 2 (F160 items 1/3/4/6, D-15, D-16, F164, D-17; C-5 proved). test/m1_post29.ml. *)
   M1_post29.post29 ~check;
+  (* PT (2026-10-24): pseudocode transcription of §5.2 signature_verifies,
+     effective_targets and check_resource_scope at v0.8.3.29, one row per arm not
+     already covered exactly. test/m1_pt.ml. *)
+  M1_pt.pt ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -953,8 +957,15 @@ let () =
      2117 = 2062 + 55 (2026-10-18, K-32-1, amendment DRAFT 3 Part D; test/m1_amend3.ml):
        D10 8, D11 12, D12 8, D13 16, D14 11. Nothing re-pointed. Plants P-D10, P-D11, P-D12,
        P-D13, P-D13S, P-D14 each turned named rows red.
+     2134 = 2117 + 17 (2026-10-24, PT: pseudocode transcription of §5.2
+       signature_verifies, effective_targets, check_resource_scope at v0.8.3.29;
+       test/m1_pt.ml): SV 6, ET 3, CRS 8. Nothing re-pointed. Plants P-PT-SV, P-PT-ET,
+       P-PT-CRS each turned named rows red.
+     2136 = 2134 + 2 (2026-10-24, PT follow-up: check_resource_scope's hoisted
+       unmatchable-grant-exclude test and empty-targets guard removed, §5.2;
+       test/m1_pt.ml): PT CRS12, PT CRS13. Plants P-PT-CRS12, P-PT-CRS13 each red.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2117 in
+  let floor = 2136 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

@@ -46,7 +46,7 @@ force. Full ledger below; all theorems pass `#print axioms` with **no `sorryAx`*
 | T5a | attenuation monotone (leaf ⊆ root) | verdict | **PROVED (S3)** | `grantsCovered_trans` via `scopeSubset_trans`/`grantSubset_trans` + `all_any_compose`: delegation never broadens. The §5.5a granter frame is load-bearing (A-LEAN-3). Since 2026-10-08 (S-8, rev 5: no `expires_at` under a finite parent is accepted outside a `max_delegation_ttl` caveat) the EXPIRY half composes only through a middle link that has one (`expiryNotLater_trans`); `isAttenuated_trans` carries that condition, and time is bounded per link (`walk_allow_link_facts`) |
 | T5b | depth pre-check = structural length test; root short-circuit | verdict | **PROVED (S3)** | `chainExceedsDepth_iff` (`[propext]`) + `verifyChain_foreign_root`; `walk`/`verifyChain` total by acceptance (structural recursion) |
 | **T5c** | **the verdict ENFORCES the per-edge check, end-to-end** | verdict | **PROVED (S3)** | `walk_allow_cons` (allow ⇒ each edge `edgeOk`) + `edgeOk_atten` + the reflexivity chain + the closed **`allowed_chain_leaf_atten_root`** (allow ⇒ leaf grants ⊆ root grants — `grantsCovered` since 2026-10-08, S-8). Closes the loop from "the step composes" to "the verdict runs the step" |
-| T6 | §5.2 dispatch-gate defaults + full per-link extraction | verdict | **PROVED (S3)** | `checkPermission_no_grants_deny` + `matchesScope_excl_override` + `checkResourceScope_no_targets_deny`; `walk_allow_link_facts` (allow ⇒ every link signed/temporal/grantee-resolvable) + `edgeOk_caveats` (§5.7) |
+| T6 | §5.2 dispatch-gate defaults + full per-link extraction | verdict | **PROVED (S3)** | `checkPermission_no_grants_deny` + `matchesScope_excl_override` + `checkResourceScope_no_targets_vacuous` (restated 2026-10-24: no targets ⇒ the resource gate passes, per §5.2); `walk_allow_link_facts` (allow ⇒ every link signed/temporal/grantee-resolvable) + `edgeOk_caveats` (§5.7) |
 | **T7** | **§PR-8 dispatch frame split (the V2(a) invariant)** | verdict | **PROVED (S3)** | `grantPattern_namespace_isolation`: a granter-framed grant resource can't authorize a different peer's namespace (the 6-way-FAIL surface). `matchesSeg_head_lit` `[propext]`-clean; `canonSegs`-roots-relative-at-granter is the documented canonicalization contract |
 
 ## What S2 taught us about the spec
@@ -239,8 +239,10 @@ dispatch gate (the other half of authority). Both gaps are now closed:
   with no grants is denied (deny-by-default — no authority without an explicit
   grant). `matchesScope_excl_override` proves a value in a scope's exclude set is
   never matched — **an exclude cannot be bypassed by any include** (§5.4
-  deny-override). `checkResourceScope_no_targets_deny` adds the resource gate's own
-  deny-by-default (no targets ⇒ no access). These are the security-critical
+  deny-override). `checkResourceScope_no_targets_vacuous` states the resource gate's
+  empty case: no targets ⇒ nothing to check ⇒ `true` (§5.2 as pinned at 0.8.3.29; until
+  2026-10-24 this was `_no_targets_deny`, from a `!targets.isEmpty` guard the pseudocode
+  does not carry — removed). These are the security-critical
   defaults of the §5.2 gate. **Completeness:** `walk_allow_link_facts` (allow ⇒
   every link is signed, temporally valid, grantee-resolvable) and `edgeOk_caveats`
   (§5.7) close the "the verdict applies the *full* per-link check" story — the

@@ -963,13 +963,16 @@ theorem wildcardPattern_peer_agnostic (pt rest : List String) (c1 c2 : String) :
   | nil => simp [matchesSeg]
   | cons a t => simp [matchesSeg]
 
-/-- The resource gate's OWN deny-by-default: with no request targets, no resource
-access is authorized (`checkResourceScope` returns `false` via the `!targets.isEmpty`
-guard) — independent of the operations/handlers/peers deny-by-default. -/
-theorem checkResourceScope_no_targets_deny (lp gp : String) (resource : EntityCore.Value)
+/-- With no request targets the resource gate has nothing to check and answers `true`
+(§5.2 `check_resource_scope` loops over `effective_targets` and returns true on an empty
+set). Until 2026-10-24 this was `checkResourceScope_no_targets_deny` (`= false`, via a
+`!targets.isEmpty` guard the pinned pseudocode does not carry and the reference does not
+implement); the guard was removed and the theorem restated to what the gate now does.
+A request with no targets is still bounded by the operations/handlers/peers dimensions. -/
+theorem checkResourceScope_no_targets_vacuous (lp gp : String) (resource : EntityCore.Value)
     (s : Scope) (h : EntityCore.Model.mapGet resource "targets" = none) :
-    checkResourceScope lp gp resource s = false := by
-  unfold checkResourceScope; simp [h]
+    checkResourceScope lp gp resource s = true := by
+  unfold checkResourceScope effectiveSurvivors; simp [h]
 
 #print axioms matchesSeg_head_lit
 #print axioms head?_some_cons
@@ -977,6 +980,6 @@ theorem checkResourceScope_no_targets_deny (lp gp : String) (resource : EntityCo
 #print axioms canonSegs_absolute_frame_independent
 #print axioms absolutePattern_names_one_peer
 #print axioms wildcardPattern_peer_agnostic
-#print axioms checkResourceScope_no_targets_deny
+#print axioms checkResourceScope_no_targets_vacuous
 
 end EntityCore.Capability.Proofs

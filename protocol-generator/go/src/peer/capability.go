@@ -528,21 +528,17 @@ func checkResourceScope(localPeer, granterPeer string, resource cbor.Value, s sc
 	targets := textElems(targetsV)
 	exclV, _ := MapField(resource, "exclude")
 	callerExcl := textElems(exclV)
-	if len(targets) == 0 {
-		return false
-	}
-	// An unmatchable GRANT exclude excludes everything (0.8.2.21). FIRST, before any
-	// target: the coverage test below is correct in isolation and is simply never
-	// reached on a sentinel, because matchesPattern answers false.
+	// NO up-front tests on `targets` or on the grant excludes (2026-10-24, PT CRS12/13):
+	// §5.2 loops over effective_targets and answers true when there is nothing to
+	// check, and its NEVER_MATCH grant-exclude refusal lives INSIDE the loop, in both
+	// arms — so an empty effective set is admitted even under an unmatchable grant
+	// exclude. BEFORE (2026-10-24): `len(targets) == 0` returned false, and an
+	// unmatchable grant exclude was refused before the loop (excludeIsUnmatchable),
+	// so an all-caller-excluded request was refused where the pseudocode admits it.
 	//
-	// UNGUARDED ON PURPOSE, unlike matchesScope's (0.8.2.24): `s` here is always
-	// the RESOURCES dimension, which §5.2 fixes as path-scope, so the type test
-	// this call site would perform is a constant. Naming the dimension in the
-	// signature is what makes that checkable — a frame argument on an id-scope
-	// call site is the defect.
-	if excludeIsUnmatchable(granterPeer, s.excl) {
-		return false
-	}
+	// The `s` here is always the RESOURCES dimension, which §5.2 fixes as path-scope,
+	// so the in-loop NEVER_MATCH tests are unguarded by a type test on purpose
+	// (0.8.2.24) — unlike matchesScope's.
 	coveredLocal := func(pats []string, v string) bool {
 		for _, p := range pats {
 			if matchesPattern(v, canon(localPeer, p)) {
@@ -595,8 +591,17 @@ func checkResourceScope(localPeer, granterPeer string, resource cbor.Value, s sc
 					return false
 				}
 			}
-		case coveredGrant(s.excl, ct):
-			return false
+		default:
+			// §5.2's concrete arm: an unmatchable grant exclude excludes everything
+			// (0.8.2.21), tested BEFORE matches_pattern, which answers false on it.
+			for _, ge := range s.excl {
+				if canon(granterPeer, ge) == neverMatch {
+					return false
+				}
+			}
+			if coveredGrant(s.excl, ct) {
+				return false
+			}
 		}
 	}
 	return true

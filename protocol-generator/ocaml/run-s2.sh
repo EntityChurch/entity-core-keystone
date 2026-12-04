@@ -263,7 +263,13 @@ kat() {
 #         exclude row (F156) and m1_s10 S10w/S10x (D-17: 400 signature_path_conflict).
 #         Plants P-F156, P-F157, P-D16, P-D16S, P-D15, P-D15A, P-F159R, P-F159L, P-F159M,
 #         P-F160-1, P-F160-3, P-F160-4, P-F160-6, P-F164G, P-D17 each turned named rows red.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2254}"
+#  2271 = 2254 + 17 (2026-10-24, PT: pseudocode transcription of §5.2 signature_verifies,
+#         effective_targets, check_resource_scope at v0.8.3.29; test/m1_pt.ml): SV 6, ET 3,
+#         CRS 8. Nothing re-pointed. Plants P-PT-SV, P-PT-ET, P-PT-CRS each turned named rows red.
+#  2273 = 2271 + 2 (2026-10-24, PT follow-up: check_resource_scope's hoisted unmatchable
+#         grant-exclude test and empty-targets guard removed, §5.2; test/m1_pt.ml): PT CRS12,
+#         PT CRS13. Plants P-PT-CRS12, P-PT-CRS13 each turned its named row red.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2273}"
 
 core() {
   local out

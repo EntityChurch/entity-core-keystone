@@ -470,17 +470,17 @@ let check_resource_scope ~local_peer ~granter_peer (resource : Cbor.t) (s : scop
   let covered_local pats v = List.exists (fun p -> matches_pattern v (canonicalize ~local_peer p)) pats in
   (* granter frame: the grant's own resource patterns (§PR-8) *)
   let covered_grant pats v = List.exists (fun p -> matches_pattern v (canonicalize ~local_peer:granter_peer p)) pats in
-  targets <> [] &&
-  (* An unmatchable GRANT exclude excludes everything (0.8.2.21). FIRST, before any
-     target: the coverage test below is correct in isolation and is simply never
-     reached on a sentinel, because matches_pattern answers false.
-
-     UNGUARDED ON PURPOSE, unlike [matches_scope]'s (0.8.2.24): [s] here is always
-     the RESOURCES dimension, which §5.2 fixes as path-scope, so the type test this
-     call site would perform is a constant. Naming the dimension in the signature is
-     what makes that checkable -- a frame argument on an id-scope call site is the
-     defect. Do NOT "fix" this by copying the [kind = Path_scope &&] guard across. *)
-  not (exclude_is_unmatchable ~frame:granter_peer s.excl) &&
+  (* PT follow-up (2026-10-24): §5.2's loop, nothing before it. Two departures removed,
+     both shared by the five M1 peers and by neither the text nor the reference
+     CheckResourceScope: (a) an up-front `not (exclude_is_unmatchable s.excl)` that ran
+     once, before any target -- so an EMPTY effective set (every target caller-excluded)
+     under a grant carrying a NEVER_MATCH exclude refused, where the text loops over
+     nothing and answers true; (b) a leading `targets <> [] &&` -- an empty list is
+     §3.2's 400 invalid_request at admission (D-11), not a scope refusal here. The
+     sentinel refusal now lives ONLY in the per-target loop, in both arms, first.
+     UNGUARDED by dimension on purpose, unlike [matches_scope]'s: [s] here is always the
+     RESOURCES dimension (§5.2 fixes it as path-scope). PLANTS: re-hoist (a) -> PT CRS12
+     red; re-add (b) -> PT CRS13 red. *)
   List.for_all
     (fun tgt ->
       let ct = canonicalize ~local_peer tgt in
@@ -495,7 +495,13 @@ let check_resource_scope ~local_peer ~granter_peer (resource : Cbor.t) (s : scop
             (not (String.equal cge never_match))
             && ((not (patterns_overlap ct cge)) || covered_local caller_excl cge))
           s.excl
-      else not (covered_grant s.excl ct))                (* in grant exclude → deny (granter frame) *)
+      else
+        (* concrete: must not be in grant exclude; the sentinel is tested first (granter frame) *)
+        List.for_all
+          (fun ge ->
+            let cge = canonicalize ~local_peer:granter_peer ge in
+            (not (String.equal cge never_match)) && not (matches_pattern ct cge))
+          s.excl)
     (effective_survivors ~local_peer targets caller_excl)
 
 (* granter_frame (§PR-8 / §5.5a) — the frame a presented capability's resource patterns

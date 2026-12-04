@@ -32,10 +32,22 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   targets under catch-all grants, where the paraphrase and the text agree; and §6.3's handler re-check refused
   what the scope check let through, so nothing reached the wire. **The same build found the F160 class at all
   five (§4.7's identity selected before judged)**, which no site list named — the same shape: a check set built
-  from the inputs someone pictured is blind to the paraphrase. **Enforcement point (OWED, not built):** a
+  from the inputs someone pictured is blind to the paraphrase. **Enforcement point (BUILT 2026-10-24 on all five M1 peers):** a
   pseudocode-transcription unit test per M1 peer, rows taken from the arms of §5.2's `check_resource_scope`,
-  `effective_targets` and `signature_verifies` — each arm one input, refused beside admitted. Until it exists,
-  this entry is a candidate and the K-33 follow-up's per-peer `CRS` tests are the only coverage.
+  `effective_targets` and `signature_verifies` — each arm one input, refused beside admitted. One shared arm
+  list (SV1–SV8, ET1–ET7, CRS1–CRS11, read off the pinned `0.8.3.29` pseudocode) so every peer asks the same
+  arms; arms already covered exactly map to the existing row by name. Files: go★ `src/peer/pt_test.go`,
+  haskell `test/PTSpec.hs`, lean `Selftest.lean` `ptCases`, ocaml `test/m1_pt.ml`, swift
+  `PseudocodeTranscriptionTests.swift`; each floor raised; every peer planted red per function. **Its first
+  run found what the census could not:** at lean, two of three plants turned **no other row** red — those
+  arms were ungated — and the read-through surfaced one cohort-wide departure from the pseudocode that no arm
+  in the list named (§5.2 `check_resource_scope` hoists the unmatchable-grant-exclude test before the target
+  loop, and four of five refuse an empty `targets`; the reference does neither). **Fixed the same day on all
+  five, with arms CRS12/CRS13 planted red**; census unchanged (no oracle row drives either input). The comment
+  at four sites cited the spec's *"THIS ARM IS FIRST"* — which means first *inside the per-target exclude loop*
+  — as licence to hoist: one misreading, copied down a shared generation lineage. **The arm list itself is a list someone
+  authored**, so it inherits this file's own lesson: a transcription test covers the arms you enumerated, and
+  the read-through beside it is what finds the rest.
 
 ---
 

@@ -999,6 +999,14 @@ def reCases : IO (List (String × Bool × Bool)) := do
        | .error o => outcomeAnswer o == (400, "unsupported_content_hash_format") | .ok _ => false), true),
     ("R-e (1) control: put under 0x00 with the right digest is admitted",
       (match EntityCore.Peer.admitPut (carrying reEntity reEntity.hash) with | .ok _ => true | .error _ => false), true),
+    -- A-LEAN-K32-2. PLANT Re5: drop the empty-digest guard in admitPut — 0x02 alone
+    -- then reads unsupported_content_hash_format, disagreeing with the boundary (K29 width).
+    ("R-e (1e): put of a code we do NOT run with an EMPTY digest (0x02 alone) -> 400 invalid_request",
+      (match EntityCore.Peer.admitPut (carrying reEntity (ByteArray.mk #[0x02])) with
+       | .error o => outcomeAnswer o == (400, "invalid_request") | .ok _ => false), true),
+    ("R-e (1e): put of a code we run with an EMPTY digest (0x00 alone) -> 400 invalid_request",
+      (match EntityCore.Peer.admitPut (carrying reEntity (ByteArray.mk #[0x00])) with
+       | .error o => outcomeAnswer o == (400, "invalid_request") | .ok _ => false), true),
     -- PLANT Re1: drop the format test in ofCborE — it then reads hashMismatch.
     ("R-e (2): ingest of a carried 0x02 content_hash -> unsupportedHashFormat, not hashMismatch",
       refusalOf (ofCborE (carrying reEntity (reHash 0x02 64))) == "unsupportedHashFormat", true),
@@ -9829,6 +9837,94 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
     (s!"K33 F160-6 antecedent: a plain dial ({dlPlainOk}, {dlPlainRec})", dlPlainOk && dlPlainRec, true) ]
 
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- PT — pseudocode transcription of §5.2 (pinned v0.8.3.29): `signature_verifies`,
+-- `effective_targets`, `check_resource_scope`, one row per arm (2026-10-24). Every refusal
+-- row sits beside an admitted control differing only in the arm's input. Arms already
+-- covered EXACTLY by an existing row carry no PT row:
+--   ET1 "effectiveTargets TWO EMPTIES: absent resource is ([], false)" ·
+--   ET3 "K33 F156 effective_targets: exclude [../nope] covers every target ..." (+3 siblings) ·
+--   ET5 "effectiveTargets ACCEPT: a survivor comes back in the caller's OWN spelling" ·
+--   CRS1 "K33 CRS concrete target the grant covers -> true (antecedent)" ·
+--   CRS4 "K33 CRS pattern target overlapping a grant exclude, no caller exclude -> false"
+--        + "K33 CRS ... the caller excludes it -> true" ·
+--   CRS11 "K33 CRS subject is effective_targets: an unmatchable caller exclude empties it -> true".
+-- PLANTS (2026-10-24): SV — `signatureVerifies` drops the signer conjunct (PT SV4 red);
+-- ET — `effectiveSurvivors` drops a NEVER_MATCH target (PT ET6 red); CRS — the concrete arm's
+-- grant-exclude test dropped (PT CRS7 red).
+-- CRS12/CRS13 (2026-10-24) came with the fix that moved the NEVER_MATCH grant-exclude test
+-- into the per-target loop and dropped the empty-targets refusal. PLANTS: the hoisted
+-- check re-inserted (PT CRS12 red); the `!targets.isEmpty` guard re-inserted (PT CRS13 red).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def ptCases : List (String × Bool × Bool) :=
+  -- ── signature_verifies ──
+  let tE := make "primitive/any" (.map [(.text "pt", .uint 1)])
+  let xE := make "primitive/any" (.map [(.text "pt", .uint 2)])
+  let h := tE.hash
+  let sv (inc : List Entity) : Bool :=
+    EntityCore.Peer.signatureVerifies { root := tE, included := inc.map (fun e => (e.hash, e)) }
+      h ySelf.identityHash ySelf.peerEntity
+  let genuine := EntityCore.Identity.signEntity ySelf tE
+  let overX := EntityCore.Identity.signEntity ySelf xE                       -- target X ≠ H
+  let otherSigner := k33Reattr genuine zSelf.identityHash                     -- signer names z
+  let badBytes := k33Reattr (EntityCore.Identity.signEntity zSelf tE) ySelf.identityHash
+  let zValid := EntityCore.Identity.signEntity zSelf tE                       -- z's own, over H
+  let wrongType := make "system/not-a-signature" genuine.data
+  -- ── effective_targets / check_resource_scope ──
+  let lq := clientSelf.peerId
+  let et (r : Value) : List String := (effectiveTargets lq (execRes r)).1
+  let crs (r : Value) (incl excl : List String) : Bool :=
+    checkResourceScope lq lq r { incl := incl, excl := excl }
+  let del := k33Ch 0x7F
+  [
+    ("PT SV1 one genuine system/signature over H by the signer -> true", sv [genuine], true),
+    ("PT SV2 no system/signature in included (empty; only another type) -> false",
+      sv [] || sv [tE], false),
+    ("PT SV3 the signer's GENUINE signature over a different hash X -> false (control SV1)",
+      sv [overX], false),
+    ("PT SV4 signer field names another identity, bytes by the signer's key over H -> false",
+      sv [otherSigner], false),
+    ("PT SV5 target and signer match, signature bytes do not verify -> false", sv [badBytes], false),
+    ("PT SV6 a non-verifying same-target same-signer decoy BEFORE the genuine -> true, AFTER -> true",
+      sv [badBytes, genuine] && sv [genuine, badBytes], true),
+    ("PT SV7 another signer's valid signature over H first, genuine present -> true; alone -> false",
+      sv [zValid, genuine] && !sv [zValid], true),
+    ("PT SV8 another type carrying matching target/signer/signature, alone -> false (ignored)",
+      sv [wrongType], false),
+    ("PT ET2 targets absent / empty -> []",
+      et (.map []) == [] && et (targetsV []) == [], true),
+    ("PT ET4 a target covered by a caller exclude is skipped, the sibling kept; no exclude keeps both",
+      et (targetsExclV ["app/a", "app/b"] ["app/b"]) == ["app/a"]
+        && et (targetsV ["app/a", "app/b"]) == ["app/a", "app/b"], true),
+    ("PT ET6 a NEVER_MATCH target is not removed by a caller exclude (../x kept; control app/x removed)",
+      et (targetsExclV ["../x"] ["/*"]) == ["../x"] && et (targetsExclV ["app/x"] ["/*"]) == [], true),
+    ("PT ET7 several survivors keep the caller's order",
+      et (targetsExclV ["app/c", "app/a", "app/z", "app/b"] ["app/z"]) == ["app/c", "app/a", "app/b"], true),
+    ("PT CRS2 concrete target failing validate_absolute_path (a DEL byte) -> false (control CRS1, app/x)",
+      crs (targetsV ["app/a" ++ del ++ "b"]) ["app/*"] [], false),
+    ("PT CRS3 target not covered by the grant include -> false (control CRS1)",
+      crs (targetsV ["other/x"]) ["app/*"] [], false),
+    ("PT CRS5 pattern target, a NON-overlapping grant exclude -> true",
+      crs (targetsV ["app/*"]) ["app/*"] ["logs/secret"], true),
+    ("PT CRS6 pattern target, a grant exclude canonicalizing to NEVER_MATCH -> false (control CRS5)",
+      crs (targetsV ["app/*"]) ["app/*"] ["../x"], false),
+    ("PT CRS7 concrete target matching a grant exclude -> false (control CRS1: no exclude)",
+      crs (targetsV ["app/x"]) ["app/*"] ["app/x"], false),
+    ("PT CRS8 concrete target, a NEVER_MATCH grant exclude -> false (control CRS1)",
+      crs (targetsV ["app/x"]) ["app/*"] ["../x"], false),
+    ("PT CRS9 a target outside the grant but caller-excluded is not checked -> true (covered sibling)",
+      crs (targetsExclV ["app/x", "outside"] ["outside"]) ["app/*"] [], true),
+    ("PT CRS10 one bad target among good -> false (control CRS9)",
+      crs (targetsV ["app/x", "outside", "app/y"]) ["app/*"] [], false),
+    ("PT CRS12 empty effective set (every target caller-excluded), NEVER_MATCH grant exclude -> true; one target not excluded -> false",
+      crs (targetsExclV ["app/x"] ["app/x"]) ["app/*"] ["../x"]
+        && !crs (targetsExclV ["app/x", "app/y"] ["app/x"]) ["app/*"] ["../x"], true),
+    ("PT CRS13 empty / absent targets -> true (controls: CRS1's covered target -> true, an uncovered one -> false)",
+      crs (targetsV []) ["app/*"] [] && crs (.map []) ["app/*"] []
+        && crs (targetsV ["app/x"]) ["app/*"] [] && !crs (targetsV ["other/x"]) ["app/*"] [], true)
+  ]
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -9848,7 +9944,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ ptCases
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

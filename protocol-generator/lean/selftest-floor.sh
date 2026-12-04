@@ -383,7 +383,22 @@
 #         fails AT §4.7, the signing-decoy dial observed last; i3both/dlBoth superseded in place).
 #         Planted red: the DRAFT 2 "otherwise the first" fallback (3 fail), the floor-hash
 #         conjunct dropped (5 fail). PROOF_FLOOR 51 unchanged (no proof states the selection).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1992}"
+#   1994  2026-10-24, A-LEAN-K32-2: `put` admission reads an EMPTY digest as invalid_request
+#         before the run-this-code test (§6.3 step 1, 0.8.3.27), matching the receive boundary
+#         (+2 R-e (1e) rows: 0x02 alone, 0x00 alone). Planted red (Re5): the guard dropped.
+#   2014  2026-10-24, PT — pseudocode transcription of §5.2 (pinned 0.8.3.29), `ptCases`: one
+#         row per arm not already covered exactly (+20: SV1-SV8, ET2/4/6/7, CRS2/3/5-10; ET1/3/5
+#         and CRS1/4/11 map to existing rows, named in the group header). Planted red, one row
+#         each: signatureVerifies' signer conjunct dropped (PT SV4), effectiveSurvivors dropping a
+#         NEVER_MATCH target (PT ET6), check_resource_scope's concrete grant-exclude test dropped
+#         (PT CRS7) — no other row went red on any of the three. PROOF_FLOOR 51 unchanged.
+#   2016  2026-10-24, check_resource_scope to the §5.2 pseudocode (pinned 0.8.3.29): the
+#         NEVER_MATCH grant-exclude test moves from one hoisted test into each arm's per-target
+#         loop (the concrete arm gains it inline), and the empty-targets refusal goes (+2: PT
+#         CRS12, CRS13). Plants: hoisted check back (CRS12 red); empty guard back (CRS13 red).
+#         PROOF_FLOOR 51 unchanged: `checkResourceScope_no_targets_deny` is restated as
+#         `checkResourceScope_no_targets_vacuous` (= true), same count.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2016}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

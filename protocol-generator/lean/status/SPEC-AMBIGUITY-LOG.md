@@ -238,7 +238,7 @@ that peer-id test — no NUL, no empty / `.` / `..` segment, canonical form not 
 `a//b`, `./y`, `../x`, `*/x` are `400 invalid_path` and `/*/secret` is admitted. Wants one sentence
 saying which path rule admits an exclude entry beyond `NEVER_MATCH`.
 
-### A-LEAN-K32-2 — D-12 classifies "as `put` admission orders it", and this peer's two classifiers differ on a code with an empty digest → **OPEN (not changed)**
+### A-LEAN-K32-2 — D-12 classifies "as `put` admission orders it", and this peer's two classifiers differ on a code with an empty digest → **RESOLVED 2026-10-24 (the text already said it)**
 D-12: *"Each hash is classified as §6.3's `put` admission already orders it: a hash that does not
 decode is `invalid_request`; one whose format the peer does not run is
 `unsupported_content_hash_format`, whatever its length"*. A hash that is a format code and nothing
@@ -249,6 +249,13 @@ then asks only whether it runs the code). Either reading of *"does not decode"* 
 cross-reference makes them one rule, and this peer has two. No measured row drives the empty-digest
 case at either site. Not changed in K-32-1 (the boundary reading is what DRAFT 7 states); wants the
 text to say whether an empty digest *decodes*.
+**Resolved 2026-10-24.** The text says it, and has since `0.8.3.27`, which this peer's `0.8.3.29` pin
+includes: §6.3 `put` step 1, *"A `system/hash` that does not decode (a truncated varint, an empty digest)
+is `400 invalid_request`"*, judged before *"a code it does not run … whatever the length"*. So the
+boundary reading was right and `Peer.admitPut` was not: it now refuses an empty digest
+`invalid_request` before `hashDigestLen`. Rows `R-e (1e)` (0x02 alone; 0x00 alone as control) in
+`reCases`; planted red (guard dropped → the 0x02 row fails, 1 of 1994). Floor 1992 → 1994. **The
+miss was ours:** this entry asked the text a question the vendored snapshot already answered.
 
 ### A-LEAN-K32-3 — D-10 says `check_path_permission`; the handler's row-1 check is `check_caller_path` → **NOTE (no degree of freedom here)**
 D-10: *"the handler checks the subject the request ranges over … with `check_path_permission`"*,

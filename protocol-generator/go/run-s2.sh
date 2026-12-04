@@ -224,7 +224,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        D-17, C-5 — eleven plants each red. Inverted in place, not added: the S-10 slot
 #        refusals (403 permission_denied → 400 signature_path_conflict, D-17).
 #  363 = + TestPost29CheckResourceScopeIsThePseudocode (K-33 follow-up: effective_targets subject, the pattern arm).
-FLOOR="${GO_TEST_FLOOR:-363}"
+#  364 = + TestPT (2026-10-24, pt_test.go): §5.2 pseudocode transcription — 19 rows, one per arm
+#        of signature_verifies / effective_targets / check_resource_scope not already covered
+#        (SV2–SV8, ET1 ET2 ET6 ET7, CRS2 CRS3 CRS5–CRS10); the floor counts top-level tests.
+#  364 (unchanged, 2026-10-24): + PT CRS12 CRS13 as SUBTESTS of TestPT (checkResourceScope fixed
+#        to the pseudocode: no hoisted grant-exclude test, no empty-targets refusal) — subtests
+#        do not move a top-level floor, so it is NOT raised.
+FLOOR="${GO_TEST_FLOOR:-364}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

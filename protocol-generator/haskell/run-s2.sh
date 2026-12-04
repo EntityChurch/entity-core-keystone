@@ -302,7 +302,13 @@ run() {
 #         signature_path_conflict, D-17); OneFormSpec (7)'s SHA-256-form resource target (400
 #         invalid_path -> 403 capability_denied, answered by scope, F164).
 #   997 = + the CRS example (K-33 follow-up: check_resource_scope is §5.2's pseudocode whole).
-FLOOR="${HS_TEST_FLOOR:-997}"
+#   1020 = 2026-10-24, + the twenty-three PT (pseudocode transcription) examples (PTSpec): one
+#         row per §5.2 arm of signature_verifies (SV1-SV8), effective_targets (ET2 ET4 ET6
+#         ET7; ET1 ET3 ET5 already covered) and check_resource_scope (CRS1-CRS11).
+#   1022 = 2026-10-24, + PT CRS12 (empty effective set under a NEVER_MATCH grant exclude -> true)
+#         and CRS13 (empty/absent targets -> true): check_resource_scope no longer hoists the
+#         unmatchable-grant-exclude test or refuses an empty targets list (§5.2 pseudocode).
+FLOOR="${HS_TEST_FLOOR:-1022}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

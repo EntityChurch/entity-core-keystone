@@ -33,6 +33,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # before and after the honest entity (both asserted seen), and the kept entity must be the floor
 # identity entity; a signature naming a non-floor `system/peer` is now REFUSED. Plants (no floor
 # guard + lowest hash; no floor guard + first seen) each reddened all three.
+# RAISED 528 -> 530 (2026-10-24, PT CRS12/CRS13): checkResourceScope's NEVER_MATCH grant-exclude
+# test moved from above the target loop into both arms of it, as §5.2 places it; no empty-targets
+# refusal. Plants (re-hoist; add an empty-targets guard) reddened CRS12 and CRS13 respectively.
+# RAISED 506 -> 528 (2026-10-24, PT: §5.2 pseudocode transcription at v0.8.3.29). +22
+# PseudocodeTranscriptionTests, one row per arm of signature_verifies (SV1-SV8),
+# effective_targets (ET2/4/6/7) and check_resource_scope (CRS1-CRS10); ET1/3/5 and CRS11 were
+# already exact in ScopeAlgebraTests. Plants (signer equality; caller-exclude skip; pattern-arm
+# coverage verdict) and the rows each reddened are in that file's header.
 # RAISED 491 -> 505 (2026-10-20, K-33-1/K-34/K-35-1: 0.8.3.29 + post-0.8.3.29 DRAFT 2), then 506 (the K-33 follow-up: checkResourceScope derives its subject from effectiveTargets, §5.2). +12
 # Post29Draft2Tests (F157+F164 admission; F159 request / chain link / multi-sig constituent,
 # F160.4 response, F160.2 the §4.6 proof — each with a non-verifying decoy, 24 trials, both
@@ -319,7 +327,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-506}"
+FLOOR="${SWIFT_TEST_FLOOR:-530}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

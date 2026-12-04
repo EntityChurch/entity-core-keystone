@@ -981,11 +981,11 @@ def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : 
     pats.any (fun p => matchesSegNM ct (canonSegs localPeer p))
   let coveredGrant (pats : List String) (ct : List String) : Bool :=
     pats.any (fun p => matchesSegNM ct (canonSegs granterPeer p))
-  -- An unmatchable GRANT exclude excludes everything (0.8.2.21). FIRST, before any
-  -- target: the coverage test below is correct in isolation and is simply never
-  -- reached on a sentinel, because matchesSegNM answers false.
-  !excludeUnmatchable granterPeer s.excl &&
-  !targets.isEmpty &&
+  -- An unmatchable GRANT exclude excludes everything (0.8.2.21) — PER TARGET, inside the
+  -- loop, as the pseudocode places it: first test in each arm's grant-exclude loop. Until
+  -- 2026-10-24 it ran once BEFORE the loop and an empty `targets` returned false; §5.2
+  -- loops over effective_targets and returns true when there is nothing to check, and
+  -- the reference's CheckResourceScope does the same (PT CRS12, CRS13).
   (effectiveSurvivors localPeer targets callerExcl).all (fun tgt =>
     let ct := canonSegs localPeer tgt
     -- Concrete targets are validated at the protocol boundary, the verdict consumed.
@@ -996,7 +996,11 @@ def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : 
       s.excl.all (fun ge =>
         let cge := canonSegs granterPeer ge
         cge != neverMatch && (!patternsOverlapSegs ct cge || coveredLocal callerExcl cge))
-    else !coveredGrant s.excl ct)
+    else
+      -- concrete target: a NEVER_MATCH grant exclude refuses before matches_pattern
+      s.excl.all (fun ge =>
+        let cge := canonSegs granterPeer ge
+        cge != neverMatch && !matchesSegNM ct cge))
 
 /-- Post-0.8.3.25 rev 4 S-13, the `constraints` half: every key of a grant entry's
 `constraints` map is one the TARGET handler declares (`constraint_keys`, §3.6

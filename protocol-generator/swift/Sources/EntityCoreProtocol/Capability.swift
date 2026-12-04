@@ -563,17 +563,22 @@ public enum Capability {
         // refused here, never skipped. FIRST, before any grant is consulted.
         guard rt.readable else { return false }
         let callerExclude = rt.exclude
-        // An unmatchable GRANT exclude excludes everything (0.8.2.21). FIRST, before
-        // any target: the coverage tests below are correct in isolation and are simply
-        // never reached on a sentinel, because matchesPattern answers false.
+        // An unmatchable GRANT exclude excludes everything (0.8.2.21) — but ONLY inside the
+        // per-target loop, at both arms, exactly as §5.2's pseudocode places it (v0.8.3.29).
+        // BEFORE (2026-10-24, found by PT): this test ran once, up front, before any target,
+        // reading the spec's "THIS ARM IS FIRST" as first-in-the-function. It means first
+        // inside the pattern arm's grant-exclude loop (before patterns_overlap). Hoisted, it
+        // refused an EMPTY effective set (every target caller-excluded) that §5.2 admits:
+        // there is nothing to check, so the loop returns true (PT CRS12).
         //
         // UNGUARDED ON PURPOSE, unlike `matchesScope`'s (0.8.2.24): `grantResources` is
         // always the RESOURCES dimension, which §5.2 fixes as path-scope, so the type
-        // test this call site would perform is a constant. Naming the dimension in the
-        // signature is what makes that checkable — a frame argument on an id-scope call
-        // site is the defect. Do NOT "fix" this by copying the `kind == .path` guard
-        // across.
-        if excludeIsUnmatchable(grantResources.exclude, frame: granterFrame) { return false }
+        // test this call site would perform is a constant. Do NOT copy the `kind == .path`
+        // guard across.
+        //
+        // No empty-`targets` refusal here, deliberately (PT CRS13): §5.2 loops over the
+        // effective set and answers true when it is empty. An empty `targets` on the WIRE is
+        // malformed (§3.2) and is refused before this, as unreadable (`rt.readable`, above).
         // §5.2: "THE AUTHORIZER AND THE HANDLER MUST BOTH DERIVE THEIR SUBJECT FROM THIS ONE
         // FUNCTION" — the loop runs over `effectiveTargets`, never over a second, inline
         // derivation (keystone K-33 follow-up: this loop used to skip caller-excluded targets
@@ -586,12 +591,14 @@ public enum Capability {
             if isPattern(ct) {
                 for ge in grantResources.exclude {
                     let cge = canonicalize(ge, frame: granterFrame)
+                    if cge == neverMatch { return false }   // FIRST: overlap CONTINUEs on it
                     if !patternsOverlap(ct, cge) { continue }
                     if !isCoveredBy(cge, callerExclude, frame: localPeerID) { return false }
                 }
             } else {
                 for ge in grantResources.exclude {
                     let cge = canonicalize(ge, frame: granterFrame)
+                    if cge == neverMatch { return false }   // matchesPattern answers false on it
                     if matchesPattern(ct, cge) { return false }
                 }
             }
