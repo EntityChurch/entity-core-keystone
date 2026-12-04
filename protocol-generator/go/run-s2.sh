@@ -258,7 +258,12 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  374 = C DRAFTs 6 and 7 (2026-10-26): + TestCKeepHeldIsVisibleRetention (held is a binding
 #        or a declared retention) + TestTreePutWithoutEntityRemovesTheBinding (§6.3 removal,
 #        refused since v0.8.0). Both planted red.
-FLOOR="${GO_TEST_FLOOR:-374}"
+#  380 = D DRAFT 2 (post-0.8.3.30, 2026-11-01): + six in peer/kc13_test.go —
+#        TestKC13ExtractPeer, TestKC13GrantCoversDeniesNoPeer,
+#        TestKC13OutboundRefusedTargetIsInvalidPath (item 1, §5.2 extract_peer through
+#        dispatch_path, NO_PEER), TestKC13RemovalRows, TestKC13PutPathBeforeCASAtTheHandler,
+#        TestKC13PutPreconditionBeforeBindingTest (item 2, §6.3 put order). Five plants, each red.
+FLOOR="${GO_TEST_FLOOR:-380}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

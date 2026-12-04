@@ -329,7 +329,12 @@ run() {
 #         TR1 (§6.3 tree:put with entity absent / null removes; refused since v0.8.0).
 #         KP10 and TR1 planted red. Inverted in place: KP8 (the keep types ARE published,
 #         56 bound); Rev14Spec B1 scopes and B5 (links retained, granters only).
-FLOOR="${HS_TEST_FLOOR:-1049}"
+#   1062 = 2026-11-01, post-0.8.3.30 D DRAFT 2, +11 DDraft2Spec, +2 LiveSpec: EP1-EP5
+#         (extract_peer through dispatch_path; NO_PEER; check_permission DENY), PO1-PO6
+#         (put order path -> expected_hash -> binding test, both unwritable shapes), DX1-DX2
+#         (dispatch-outbound: a refused target is 400 invalid_path, nothing dispatched).
+#         Seven plants, each red on its named rows only.
+FLOOR="${HS_TEST_FLOOR:-1062}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

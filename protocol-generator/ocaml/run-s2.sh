@@ -298,7 +298,15 @@ kat() {
 #         every granter (was granter + grantee), the C5 fixtures hold by binding. Plants
 #         P-C6-HELD (Store.held reads the content store), P-C6-RM (removal refused), P-C6-KT,
 #         P-C6-TYPES, P-C6-RETAIN each turned named rows red.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2408}"
+#  2477 = 2408 + 69 (2026-11-01, K-C-13, core proposal D DRAFT 2 items 1 and 2; test/m1_k13.ml):
+#         EP 20 (extract_peer through dispatch_path -> NO_PEER; check_grant_covers and
+#         check_permission DENY on it; dispatch-outbound's refused target 400 invalid_path,
+#         nothing dispatched), PUT 29 (wire: removal of nothing, unwritable unbound removal,
+#         zero-hash x4, guessed-hash x4, zero hash never removes, precondition before the
+#         binding test), PUT-H 20 (the same through the tree handler, where the path check is
+#         the handler's). Nothing re-pointed. Plants P-K13-EP, -DO, -CAS, -BIND, -PATH, -NOOP,
+#         -HASHAUTH each turned named rows red, nothing else.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2477}"
 
 core() {
   local out

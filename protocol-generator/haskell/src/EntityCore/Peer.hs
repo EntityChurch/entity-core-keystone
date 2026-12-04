@@ -2430,6 +2430,14 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
             | Left why <- parseDeadlineMs prm -> pure (errMsg 400 "invalid_params" why)
             | nPresent /= 0 && nPresent /= 3 ->
                 pure (errMsg 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none")
+            -- Post-0.8.3.30 D DRAFT 2 item 1: a `target` §1.4's dispatch_path refuses
+            -- (`entity://X/...`, X not a peer_id) targets NO peer — 400 invalid_path,
+            -- and nothing is dispatched. It is never read as local and so never
+            -- rewritten to the connection's remote below. SUPERSEDED (to
+            -- 2026-11-01): extract_peer read it as LOCAL, and the seam then aimed it
+            -- at the caller.
+            | isNothing (Cap.dispatchPath (peerLocal p) target) ->
+                pure (errMsg 400 "invalid_path" target)
             | otherwise -> do
                 let hasCred = nPresent == 3
                     granterPeers = if hasCred then fromMaybe [] mgranters else []
@@ -2774,7 +2782,10 @@ dispatch p conn env = do
             -- address reads the signature, the capability or the connection state.
             -- Canonicalization computes the DISPATCH PATH only; verify_request still
             -- hashes execute.data.uri as sent.
-            let addrPath = canonicalize (peerLocal p) (normalizeUri uri)
+            -- §1.4 dispatch_path, the ONE parser ('Cap.dispatchPath'; extract_peer
+            -- calls it too, post-0.8.3.30 D DRAFT 2 item 1).
+            let mAddrPath = Cap.dispatchPath (peerLocal p) uri
+                addrPath = fromMaybe Cap.neverMatch mAddrPath
                 author = bytesField exec "author"
             mremote <- readIORef (connRemote conn)
             chanK <- readIORef (connChannel conn)
@@ -2789,7 +2800,7 @@ dispatch p conn env = do
                 carried = isJust author && (author /= (remoteIdentity <$> mremote) || not (chanSecure chanK))
                 expired = maybe False (\e -> t >= e + Cap.skewS) expAt
                 isBoolV v = case v of VBool _ -> True; _ -> False
-            if not (Cap.validateAbsolutePath addrPath)
+            if isNothing mAddrPath
               then pure (errMsg 400 "invalid_path" uri)
               else if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
               then pure (errMsg 400 "invalid_request" "not local peer")

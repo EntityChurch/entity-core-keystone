@@ -364,10 +364,6 @@ let is_peer_id seg =
   String.length seg >= 46
   && String.for_all (fun c -> String.contains Base58.alphabet c) seg
 
-let extract_peer ~local_peer (uri : string) : string =
-  let first = first_segment (normalize_uri uri) in
-  if is_peer_id first then first else local_peer
-
 (* §5.4 validate_absolute_path's 0.8.3.21 arm, NARROWED by the post-0.8.3.23 proposal
    rev 1 (P-3): an absolute path whose first segment DECODES (§7.4) as (kt, ht, _)
    names no peer -- "400 invalid_path" at every call site -- only when kt HAS A
@@ -421,6 +417,44 @@ let path_rules_hold (path : string) : bool =
 let validate_absolute_path (path : string) : bool =
   path_rules_hold path
   && starts_with ~prefix:"/" path && is_peer_id (first_segment path) && not (non_canonical_peer_segment path)
+
+(* §1.4 dispatch_path, as ONE function: normalize -> canonicalize (total; may yield
+   NEVER_MATCH) -> validate_absolute_path, the verdict CONSUMED. [None] is §1.4's
+   `error(400, "invalid_path")`. The wire address gate (Peer.dispatch), the
+   dispatch-outbound target and [extract_peer] all call THIS, so the parser that decides
+   what a uri names is the same parser everywhere (post-0.8.3.30 D DRAFT 2 item 1).
+   [canonicalize] normalizes first itself (D-15); the explicit [normalize_uri] is the
+   pseudocode's first line and the identity on its own output. *)
+let dispatch_path ~local_peer (uri : string) : string option =
+  let canonical = canonicalize ~local_peer (normalize_uri uri) in
+  if validate_absolute_path canonical then Some canonical else None
+
+(* NO_PEER (D DRAFT 2 item 1): what [extract_peer] answers for a uri [dispatch_path]
+   refuses. It is NOT a peer-id -- the empty string fails [is_peer_id] and
+   [Peer_id.is_canonical] by length -- so §3.6's "a comparand that is not a peer-id
+   satisfies no grant" refuses it at every `peers` matcher ([peers_match] tests
+   [is_canonical_peer_id target] before any pattern, so not even "*" covers it), and it
+   never equals [local_peer], so no caller reads it as local. *)
+let no_peer = ""
+
+(* §5.2 extract_peer, REPLACED by post-0.8.3.30 D DRAFT 2 item 1 (core @ 16cf700, not
+   yet folded):
+     canonical = dispatch_path(uri, local_peer_id)
+     if canonical is error: return NO_PEER
+     return split(canonical[1:], "/")[0]
+   A peer-relative uri targets the local peer because canonicalization qualifies it; a
+   uri dispatch_path refuses (`entity://X/...` with X not a peer_id, an absolute
+   `/system/tree`, a non-canonical peer segment, NEVER_MATCH) targets NO peer and is
+   never read as local.
+   BEFORE (v0.8.0 -> 2026-11-01): the first segment of the normalized uri if it was
+   peer-id-SHAPED, else LOCAL -- so `entity://not-a-peer/system/tree` was the local peer,
+   satisfied the absent-`peers` default {include: [local]}, and on dispatch-outbound was
+   then rewritten to the connection's remote (the caller). F195.
+   PLANT P-K13-EP: restore that fallback -> m1_k13 "EP" rows red. *)
+let extract_peer ~local_peer (uri : string) : string =
+  match dispatch_path ~local_peer uri with
+  | None -> no_peer
+  | Some canonical -> first_segment canonical
 
 (* The survivors of a [resource]'s targets after the caller's own excludes -- §5.2
    [effective_targets], the ONE derivation the authorizer (below) and the handler
@@ -580,6 +614,17 @@ let constraints_declared ~(constraint_keys : string list) (g : grant) : bool =
       List.for_all (fun (k, _) -> match k with Cbor.Text k -> List.mem k constraint_keys | _ -> false) kvs
   | Some _ -> false
 
+(* The per-grant scope test both of them share (§5.2: "Implementations MAY share the
+   scope-matching inner loop between check_grant_covers and check_permission"). *)
+let grant_covers ~local_peer ~granter_peer ~operation ~handler_pattern ~target_peer ~resource (g : grant) : bool =
+  matches_scope ~local_peer ~kind:Id_scope operation g.operations
+  && matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
+  && (let peers = Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers in
+      peers_match ~local_peer target_peer peers)
+  && (match resource with
+      | None -> true
+      | Some r -> check_resource_scope ~local_peer ~granter_peer r g.resources)
+
 (* [constraint_keys] -- the keys the target handler declares (S-13 rev 4), read by the
    dispatcher from its stored system/handler; [] (the default) = declares none, which
    is every built-in handler's declaration. *)
@@ -590,16 +635,32 @@ let check_permission ?(constraint_keys = []) ~local_peer ~granter_peer (exec : M
   let target_peer = extract_peer ~local_peer uri in
   let resource = Model.field exec "resource" in
   let grant_ok g =
-    matches_scope ~local_peer ~kind:Id_scope operation g.operations
-    && matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
-    && (let peers = Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers in
-        peers_match ~local_peer target_peer peers)
-    && (match resource with
-        | None -> true
-        | Some r -> check_resource_scope ~local_peer ~granter_peer r g.resources)
+    constraints_declared ~constraint_keys g
+    && grant_covers ~local_peer ~granter_peer ~operation ~handler_pattern ~target_peer ~resource g
   in
-  let grant_ok g = constraints_declared ~constraint_keys g && grant_ok g in
   if List.exists grant_ok (grants_of_token token) then Allow else Deny
+
+(* §5.2 check_grant_covers: the grant-probe helper -- check_permission's scope loop with
+   the target tuple supplied directly. [handler_path] is the uri the dispatch WOULD
+   target and serves both as the handler pattern and, through [extract_peer], as the
+   source of the target peer -- so a [handler_path] dispatch_path refuses yields NO_PEER
+   and DENIES under every grant (D DRAFT 2 item 1; §3.6 rule 2), the absent-`peers`
+   default {include: [local]} included. An absent capability, or one that is not a
+   capability token, has no grants: DENY (0.8.3.19). The resource dimension is judged in
+   the local frame (the pseudocode's `local_peer_id`). Added 2026-11-01 (K-C-13): §5.2
+   says implementations SHOULD expose it, and this peer had none. *)
+let check_grant_covers ~local_peer ~(handler_path : string) ~(operation : string)
+    ~(resource_target : Cbor.t option) (capability : Model.entity option) : verdict =
+  match capability with
+  | Some token when String.equal token.Model.typ "system/capability/token" ->
+      let target_peer = extract_peer ~local_peer handler_path in
+      if List.exists
+           (grant_covers ~local_peer ~granter_peer:local_peer ~operation ~handler_pattern:handler_path ~target_peer
+              ~resource:resource_target)
+           (grants_of_token token)
+      then Allow
+      else Deny
+  | _ -> Deny
 
 (* ── §5.2 effective targets and §6.3 check_path_permission ─────────────────── *)
 

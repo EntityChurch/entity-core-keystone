@@ -1520,7 +1520,15 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	// destination is the connection's remote, so that is the fallback — without it
 	// Dimension 4 would pass vacuously on the default `{include: [local]}` and the
 	// exemption would never be exercised.
+	//
+	// D DRAFT 2 item 1 (post-0.8.3.30, F195): a target dispatch_path refuses names NO
+	// peer — 400 invalid_path, nothing dispatched, and never rewritten to the caller.
+	// BEFORE (until 2026-11-01): extractPeer read such a target as LOCAL, and the
+	// fallback below then rewrote it to the connection's remote.
 	targetPeer := extractPeer(p.localPeer, target)
+	if targetPeer == noPeer {
+		return errOutcome(400, "invalid_path", target)
+	}
 	if targetPeer == p.localPeer && ctx.conn.remotePeerID != "" {
 		targetPeer = ctx.conn.remotePeerID
 	}

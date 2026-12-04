@@ -507,12 +507,38 @@ func inBase58Alphabet(c byte) bool {
 	return false
 }
 
-func extractPeer(localPeer, uri string) string {
-	first := firstSegment(normalizeURI(uri))
-	if isPeerID(first) {
-		return first
+// dispatchPath is §1.4's dispatch_path: normalize, canonicalize, then CONSUME
+// validate_absolute_path's verdict. The one parser the dispatch chain uses — the wire
+// address gate and extractPeer both go through it. false = 400 invalid_path.
+func dispatchPath(localPeer, uri string) (string, bool) {
+	c, _ := canonicalize(localPeer, normalizeURI(uri))
+	if !validAbsolutePath(c) {
+		return "", false
 	}
-	return localPeer
+	return c, true
+}
+
+// noPeer is §5.2's NO_PEER (post-0.8.3.30 D DRAFT 2 item 1): what extractPeer answers
+// for a uri dispatch_path refuses. It is NOT a peer-id ('<' is outside Base58, so
+// isPeerID and isCanonicalPeerID both refuse it), so §3.6's "a comparand that is not
+// a peer-id satisfies no grant" denies it at every peers matcher (peersMatch), `*`
+// included.
+const noPeer = "<no-peer>"
+
+// extractPeer is §5.2's extract_peer as D DRAFT 2 item 1 replaces it: the first
+// segment of dispatch_path(uri), or noPeer when dispatch_path refuses. A peer-relative
+// uri targets the local peer because canonicalization qualifies it; a refused uri
+// targets NO peer and is never read as local.
+// BEFORE (until 2026-11-01, F195): `firstSegment(normalizeURI(uri))`, and LOCAL for any
+// first segment that is not a peer_id — so `entity://X/system/tree` with X not a
+// peer_id was read as a local target, passed the default `peers` scope, and at
+// dispatch-outbound was then rewritten to the caller's peer.
+func extractPeer(localPeer, uri string) string {
+	canonical, ok := dispatchPath(localPeer, uri)
+	if !ok {
+		return noPeer
+	}
+	return firstSegment(canonical)
 }
 
 // checkResourceScope is the concrete-target subset check. The grant's own

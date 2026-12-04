@@ -833,11 +833,54 @@ public enum Capability {
         return isCoveredBy(canonicalize(path, frame: localPeerID), excl, frame: localPeerID)
     }
 
-    /// §5.2 extract_peer: first segment if a peer_id, else local.
+    /// §1.4 `dispatch_path`: normalize (strip `entity://`), canonicalize against the local
+    /// peer (§5.4, total — may yield `neverMatch`), and CONSUME `validate_absolute_path`'s
+    /// verdict. `nil` is the `error(400, "invalid_path")` arm. The ONE parser the wire
+    /// address gate (`Peer.dispatch`), `extractPeer` and dispatch-outbound's target all use.
+    public static func dispatchPath(_ uri: String, localPeerID: String) -> String? {
+        let canonical = canonicalize(uri, frame: localPeerID)    // canonicalize normalizes first
+        return validateAbsolutePath(canonical) ? canonical : nil
+    }
+
+    /// `extract_peer`'s NO_PEER (post-0.8.3.30 D DRAFT 2 item 1): the answer for a uri
+    /// `dispatchPath` refuses. NOT a peer-id by construction (it carries `/`, outside
+    /// Base58), so `peersMatch` — §3.6 rule 2, "a comparand that is not a peer-id satisfies
+    /// no grant" — refuses it in every grant and every relaxation, and it is never equal to
+    /// `localPeerID`, so no caller can read it as local.
+    public static let noPeer = "/no-peer"
+
+    /// §5.2 extract_peer, as post-0.8.3.30 D DRAFT 2 item 1 replaces it:
+    ///
+    ///     canonical = dispatch_path(uri, local_peer_id)
+    ///     if canonical is error: return NO_PEER
+    ///     return split(canonical[1:], "/")[0]
+    ///
+    /// A peer-relative uri targets the local peer because canonicalization qualifies it; a
+    /// uri `dispatch_path` refuses (`entity://X/...`, X not a peer_id) targets NO peer.
+    /// BEFORE (K-C-13, F195): first segment of the RAW uri if it looked like a peer_id, else
+    /// LOCAL — so a refused uri read as local, and because nothing normalized, a schemed
+    /// `entity://P/...` had first segment `entity:` and ALSO read as local (P ignored; on
+    /// dispatch-outbound the target then became the caller).
     public static func extractPeer(_ uri: String, localPeerID: String) -> String {
-        let trimmed = uri.hasPrefix("/") ? String(uri.dropFirst()) : uri
-        let first = String(trimmed.split(separator: "/", omittingEmptySubsequences: false).first ?? "")
-        return isPeerID(first) ? first : localPeerID
+        guard let canonical = dispatchPath(uri, localPeerID: localPeerID) else { return noPeer }
+        return String(canonical.dropFirst().split(separator: "/", omittingEmptySubsequences: false).first ?? "")
+    }
+
+    /// §5.2 `check_grant_covers(handler_path, operation, resource_target, capability,
+    /// local_peer_id)`: the grant probe for a caller that holds a target tuple rather than an
+    /// EXECUTE. An absent or non-capability `capability` is DENY (0.8.3.19). Same scope
+    /// matching as `checkPermission`, with `target_peer = extract_peer(handler_path)` — so a
+    /// `handler_path` `dispatch_path` refuses is NO_PEER, which no `peers` scope covers.
+    public static func checkGrantCovers(
+        handlerPath: String, operation: String, resourceTarget: ResourceTarget?,
+        capability: Entity?, localPeerID: String
+    ) -> Bool {
+        guard let cap = capability, cap.type == "system/capability/token" else { return false }
+        return checkPermission(
+            operation: operation, handlerPattern: handlerPath,
+            targetPeer: extractPeer(handlerPath, localPeerID: localPeerID),
+            resourceTarget: resourceTarget, grants: grants(of: cap),
+            localPeerID: localPeerID, granterFrame: localPeerID)
     }
 
     // MARK: §3.6 multi-signature granter (K-of-N quorum root)

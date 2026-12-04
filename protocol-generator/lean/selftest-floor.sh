@@ -448,7 +448,16 @@
 #         grantee is NOT stored). Fixtures that made a keep target "held" by putEntity now bind
 #         it (`c5Hold`). PLANTED red: Store.held reading the content store + removal refusing
 #         400 unexpected_params -> 11 fail (PCh 3, TPr 8). PROOF_FLOOR 51 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2147}"
+#   2173 = 2147 + 26 (2026-11-01, K-C-13, post-0.8.3.30 D DRAFT 2): `d2Cases` D2x 11 (item 1:
+#         extract_peer through dispatch_path, NO_PEER for a refused uri, check_permission DENY on
+#         it, dispatch-outbound 400 invalid_path on it + an echo control that reaches the seam) ·
+#         D2z/D2g/D2u/D2p 15 (item 2: zero-hash and guessed-hash writes and removals by a caller
+#         that may not write P -> 403 all eight, its plain removals -> 403, CAS before the
+#         binding test -> 409 not 404, a bound removal -> 200 then get -> 404). PLANTED red, one
+#         at a time: old extract_peer fallback -> 5 · CAS before the path check -> 4 · binding
+#         test before CAS -> 1 · a CAS-matching expected_hash skipping the path check -> 8 · a
+#         removal skipping the path check -> 6; nothing outside d2Cases reddened.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2173}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

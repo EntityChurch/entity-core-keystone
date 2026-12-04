@@ -704,8 +704,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// connection state. BEFORE (2026-10-05): on an ESTABLISHED connection the
 	// invalid-path arm ran AFTER verify_request (P-5's "established: nothing moves"),
 	// so an invalid path with a bad signature answered 401 authentication_failed.
-	addrPath, _ := canonicalize(p.localPeer, normalizeURI(uri))
-	if !validAbsolutePath(addrPath) {
+	addrPath, addrOK := dispatchPath(p.localPeer, uri)
+	if !addrOK {
 		return errOutcome(400, "invalid_path", uri)
 	}
 	if extractPeer(p.localPeer, addrPath) != p.localPeer {

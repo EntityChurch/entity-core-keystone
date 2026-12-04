@@ -661,12 +661,11 @@ public actor Peer {
         // fails validate_absolute_path is 400 invalid_path; a foreign namespace, or an
         // `audience` that is not the local peer, is 400 invalid_request. Nothing here reads the
         // signature, the capability or the session.
-        let canonURI = Capability.canonicalize(uri, frame: localPeerID)
-        let targetPeer = Capability.extractPeer(canonURI, localPeerID: localPeerID)
-        let pathValid = Capability.validateAbsolutePath(canonURI)
-        if !pathValid {
+        // §1.4 dispatch_path — the same parser `extractPeer` runs (D DRAFT 2 item 1).
+        guard let canonURI = Capability.dispatchPath(uri, localPeerID: localPeerID) else {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
         }
+        let targetPeer = Capability.extractPeer(canonURI, localPeerID: localPeerID)
         if targetPeer != localPeerID {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }

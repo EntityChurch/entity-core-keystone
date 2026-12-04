@@ -10541,6 +10541,137 @@ def c67Cases : IO (List (String × Bool × Bool)) := do
       rc.1 == 409 && rc.2.1 == "hash_mismatch" && stays, true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- D DRAFT 2 (post-0.8.3.30, core @ 16cf700, not yet folded; `d2Cases`).
+-- Item 1 — §5.2 extract_peer is dispatch_path's first segment, and a refused uri is NO_PEER:
+--   D2x  (i) entity://{local}/system/tree -> local; (ii) peer-relative system/tree -> local;
+--        (iii) entity://{other}/x -> other; (iv) entity://X/system/tree, X not a peer_id ->
+--        NO_PEER (and /system/tree, whose first segment is "system", likewise — §1.4: a
+--        leading `/` is absolute, so it is NOT the peer-relative form);
+--        (v) check_permission on (iv) with no `peers` scope -> DENY (control: local -> ALLOW);
+--        (a) dispatch-outbound with target (iv) -> 400 invalid_path, nothing dispatched
+--        (control: entity://{local}/system/validate/echo is dispatched -> the seam's 503).
+--        PLANT D2-1: restore the old fallback (first segment if isPeerId, else local).
+-- Item 2 — §6.3 put order: path check (403) -> expected_hash (409) -> binding test (404):
+--   D2z  a caller that may NOT write P, zero expected_hash, write and removal, P bound and
+--        unbound -> 403 all four, nothing changes.
+--   D2g  same caller, P bound, the bound hash and another non-zero hash, write and removal
+--        -> 403 all four, nothing changes.
+--   D2u  that caller's plain removal, P bound and unbound -> 403.
+--   D2p  a caller that MAY write P: removal with a non-zero expected_hash on unbound P -> 409,
+--        not 404; control: removal of a bound P -> 200, then get -> 404.
+--        PLANT D2-2: CAS before the path check. PLANT D2-3: binding test before CAS.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def d2PutReq (entity : Option Entity) (expected : Option ByteArray) : Entity :=
+  make "system/tree/put-request" (.map
+    ((match entity with | some e => [(.text "entity", toCbor e)] | none => [])
+     ++ (match expected with | some h => [(.text "expected_hash", .bytes h)] | none => [])))
+
+/-- dispatch-outbound through the real dispatch (its own grant re-minted with `peers` *),
+aimed at `target` verbatim. A target that passes reaches the seam this unit has none of. -/
+def d2Outbound (target : String) (op : String := "echo") : IO (Nat × String) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let dout := "system/validate/dispatch-outbound"
+  let g := match EntityCore.Peer.ownGrantsFor dout with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV ["*"] [])])
+    | _ => .null
+  let (tk, sg) := EntityCore.Peer.mintTokenAt peer 1 peer.identity.identityHash none none [g]
+  EntityCore.Store.bind peer.store (grantPathFor peer.localPeer dout) tk
+  EntityCore.Store.bind peer.store (sigPathOf peer tk.hash) sg
+  let params := make "primitive/any" (.map
+    [ (.text "target", .text target),
+      (.text "operation", .text op), (.text "value", .map [(.text "x", .uint 1)]) ])
+  rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" params
+
+def d2Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  -- ── item 1 ──────────────────────────────────────────────────────────────────────
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let lp := p.localPeer
+  let otherPeer := zSelf.peerId
+  let xp := "entity://notapeer/system/tree"
+  let ep := EntityCore.Capability.extractPeer lp
+  let np := EntityCore.Capability.noPeer
+  let execAt (uri : String) : Entity := make "system/protocol/execute"
+    (.map [(.text "operation", .text "get"), (.text "uri", .text uri)])
+  let tok := tokenWith [gV ["system/tree"] ["*"] ["get"]]
+  let perm (uri : String) : EntityCore.Capability.Verdict :=
+    EntityCore.Capability.checkPermission lp lp (execAt uri) tok "system/tree"
+  rows := rows ++ [
+    ("D2x (i) extract_peer entity://{local}/system/tree -> local", ep ("entity://" ++ lp ++ "/system/tree") == lp, true),
+    ("D2x (ii) extract_peer peer-relative system/tree -> local", ep "system/tree" == lp, true),
+    ("D2x (iii) extract_peer entity://{other valid peer}/x -> that peer", ep ("entity://" ++ otherPeer ++ "/x") == otherPeer, true),
+    (s!"D2x (iv) extract_peer entity://X/system/tree, X not a peer_id -> NO_PEER (got {ep xp})", ep xp == np, true),
+    ("D2x (iv) ... and /system/tree (first segment \"system\" is not a peer_id) -> NO_PEER", ep "/system/tree" == np, true),
+    ("D2x NO_PEER is not a peer-id", EntityCore.PeerId.isCanonicalPeerId np, false),
+    ("D2x (v) check_permission on entity://X/system/tree, grant with no peers scope -> DENY",
+      perm xp == .deny, true),
+    ("D2x (v) control: the same grant on entity://{local}/system/tree -> ALLOW",
+      perm ("entity://" ++ lp ++ "/system/tree") == .allow, true) ]
+  -- The control's target must be one the handler's own grant covers (PD-2), or it is
+  -- refused 403 before the seam: dispatch-outbound's grant names system/validate/echo, so
+  -- the dispatched pair is the echo pair; the system/tree row is the brief's literal uri.
+  let oBad ← d2Outbound xp "get"
+  let oBadE ← d2Outbound "entity://notapeer/system/validate/echo"
+  let oCtl ← d2Outbound ("entity://" ++ lp ++ "/system/validate/echo")
+  rows := rows ++ [
+    (s!"D2x (a) dispatch-outbound target entity://X/system/tree -> 400 invalid_path, nothing dispatched (got {oBad})",
+      oBad == (400, "invalid_path"), true),
+    (s!"D2x (a) dispatch-outbound target entity://X/system/validate/echo -> 400 invalid_path, nothing dispatched (got {oBadE})",
+      oBadE == (400, "invalid_path"), true),
+    (s!"D2x (a) control: target entity://(local)/system/validate/echo is dispatched -> the seam's 503 service_unavailable (got {oCtl})",
+      oCtl == (503, "service_unavailable"), true) ]
+  -- ── item 2 ──────────────────────────────────────────────────────────────────────
+  let f ← newRA ["get", "put"] ["app/a/*"]
+  let pb := "app/c/x"        -- bound (newRA binds it), not writable by the caller
+  let pu := "app/c/z"        -- unbound, not writable
+  let bound ← EntityCore.Store.hashAt f.peer.store (localAbs f.peer pb)
+  let bh := bound.getD ByteArray.empty
+  let zero := ByteArray.mk (List.replicate 33 (0 : UInt8)).toArray
+  let guess := (make "primitive/any" (.map [(.text "v", .text "guess")])).hash
+  let w := make "primitive/any" (.map [(.text "w", .uint 1)])
+  let still (path : String) (want : Option ByteArray) : IO Bool := do
+    let h ← EntityCore.Store.hashAt f.peer.store (localAbs f.peer path)
+    pure (match h, want with | some a, some b => baEq a b | none, none => true | _, _ => false)
+  rows := rows ++ [("D2z antecedent: P is bound", bound.isSome, true)]
+  let cases : List (String × String × Option Entity × Option ByteArray) := [
+      ("D2z zero expected_hash, WRITE, P bound", pb, some w, some zero),
+      ("D2z zero expected_hash, REMOVAL, P bound", pb, none, some zero),
+      ("D2z zero expected_hash, WRITE, P unbound", pu, some w, some zero),
+      ("D2z zero expected_hash, REMOVAL, P unbound", pu, none, some zero),
+      ("D2g the bound hash, WRITE, P bound", pb, some w, some bh),
+      ("D2g the bound hash, REMOVAL, P bound", pb, none, some bh),
+      ("D2g another non-zero hash, WRITE, P bound", pb, some w, some guess),
+      ("D2g another non-zero hash, REMOVAL, P bound", pb, none, some guess),
+      ("D2u plain REMOVAL, P bound", pb, none, none),
+      ("D2u plain REMOVAL, P unbound", pu, none, none) ]
+  let pbEnt ← EntityCore.Store.getByHash f.peer.store bh
+  for (name, path, ent, exp) in cases do
+    -- each row starts from the same state (P bound as newRA bound it; P' unbound), so a
+    -- planted defect reddens the rows it is about and does not cascade into the next one
+    if let some e := pbEnt then EntityCore.Store.bind f.peer.store (localAbs f.peer pb) e
+    if (← EntityCore.Store.hashAt f.peer.store (localAbs f.peer pu)).isSome then
+      EntityCore.Store.unbind f.peer.store (localAbs f.peer pu)
+    let o ← f.run "put" (targetsV [path]) (some (d2PutReq ent exp))
+    let unchanged ← still path (if path == pb then bound else none)
+    rows := rows ++ [(s!"{name}, caller may not write P -> 403 capability_denied, nothing changes (got {outcomeAnswer o})",
+      outcomeAnswer o == (403, "capability_denied") && unchanged, true)]
+  -- precondition before the binding test, by a caller that MAY write P
+  let pw := "app/a/zz"
+  let oP ← f.run "put" (targetsV [pw]) (some (d2PutReq none (some guess)))
+  let pwEmpty ← still pw none
+  -- control: removal of a bound writable P -> 200, then get -> 404
+  let oR ← f.run "put" (targetsV ["app/a/x"]) (some (d2PutReq none none))
+  let oG ← f.get "app/a/x"
+  rows := rows ++ [
+    (s!"D2p removal, non-zero expected_hash, unbound writable P -> 409 hash_mismatch, not 404 (got {outcomeAnswer oP})",
+      outcomeAnswer oP == (409, "hash_mismatch"), true),
+    ("D2p ... and nothing is bound there", pwEmpty, true),
+    (s!"D2p control: removal of a bound writable P -> 200 (got {oR.status})", oR.status == 200, true),
+    (s!"D2p control: then get -> 404 not_found (got {outcomeAnswer oG})", outcomeAnswer oG == (404, "not_found"), true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -10560,7 +10691,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

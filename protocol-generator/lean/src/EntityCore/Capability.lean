@@ -943,9 +943,26 @@ def dispatchPath (localPeer uri : String) : Option String :=
   let c := canonicalizePath localPeer (normalizeUri uri)
   if validateAbsolutePath c then some c else none
 
+/-- §5.2 `NO_PEER` (post-0.8.3.30 D DRAFT 2 item 1): what `extract_peer` answers for a uri
+`dispatch_path` refuses. It is NOT a peer-id (`!` is outside base58), so `isCanonicalPeerId`
+refuses it and §3.6's "a comparand that is not a peer-id satisfies no grant" makes every
+`peers` comparison against it a DENY (`peersMatch`), whatever the scope says. -/
+def noPeer : String := "!no-peer"
+
+/-- §5.2 `extract_peer`, the D DRAFT 2 pseudocode (F195):
+```
+canonical = dispatch_path(uri, local_peer_id)   ; §1.4 — the SAME parser the dispatch chain uses
+if canonical is error: return NO_PEER
+return split(canonical[1:], "/")[0]
+```
+A peer-relative uri targets the local peer because canonicalization qualifies it; a uri
+`dispatch_path` refuses (`entity://X/...`, X not a peer_id) targets NO peer and is never read
+as local. BEFORE (to 2026-11-01): the first segment if `isPeerId`, else `localPeer` — a
+refused uri fell back to LOCAL, and `dispatch-outbound` then rewrote that to the caller. -/
 def extractPeer (localPeer uri : String) : String :=
-  let first := firstSegment (normalizeUri uri)
-  if isPeerId first then first else localPeer
+  match dispatchPath localPeer uri with
+  | none => noPeer
+  | some canonical => (((canonical.drop 1).toString.splitOn "/").head?).getD noPeer
 
 /-- §5.2 `effective_targets`' set, as one function the authorizer (`checkResourceScope`)
 and the handler (`effectiveTargets`) share — §5.2: "THE AUTHORIZER AND THE HANDLER MUST

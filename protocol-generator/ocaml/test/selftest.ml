@@ -784,6 +784,10 @@ let () =
   (* Core proposal C DRAFTs 6 and 7 (2026-10-26): held is a binding or a declared
      retention, §6.3's tree:put removal, unsupported_key_type at keep. test/m1_c6.ml. *)
   M1_c6.c6 ~check;
+  (* Core proposal D DRAFT 2 items 1 and 2 (2026-11-01, K-C-13): extract_peer through
+     dispatch_path (NO_PEER), check_grant_covers, dispatch-outbound's refused target, and
+     §6.3's put-order rows. test/m1_k13.ml. *)
+  M1_k13.k13 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -997,8 +1001,10 @@ let () =
      2408 = 2378 (run-s2.sh's floor; this one was left at 2369: + 9, the M1 DRAFT 5
        agreement) + 30 (2026-10-26, core proposal C DRAFTs 6 and 7; test/m1_c6.ml 27 --
        C6-HELD 5, C6-REMOVE 17, C6-KT 5 -- + m1_rev14 B5 2 + m1_c5 C5-AUTH 1). See run-s2.sh.
+     2477 = 2408 + 69 (2026-11-01, K-C-13, core proposal D DRAFT 2 items 1 and 2;
+       test/m1_k13.ml): EP 20, PUT 29, PUT-H 20. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2408 in
+  let floor = 2477 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

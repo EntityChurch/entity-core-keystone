@@ -474,6 +474,9 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
       let request_id = next_out_request_id conn in
       (* The audience is the peer the uri names; a peer-relative uri names the
          session's other end, where the request is sent. *)
+      (* [uri] has passed dispatch_path at the one caller (dispatch-outbound refuses a
+         NO_PEER target with 400 invalid_path before it gets here), so [named] is a
+         peer-id. *)
       let named = Capability.extract_peer ~local_peer:t.local_peer uri in
       let audience =
         if String.equal named t.local_peer then Option.value ~default:named conn.remote_peer_id else named
@@ -2303,7 +2306,18 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
              PEER-RELATIVE there is no peer in it and the §6.11 seam's destination is
              the connection's remote, so that is the fallback — without it Dimension 4
              passes vacuously. *)
+          (* D DRAFT 2 item 1 (post-0.8.3.30, K-C-13): extract_peer goes THROUGH
+             dispatch_path, and a [target] dispatch_path refuses -- `entity://X/...` with X
+             not a peer_id -- names NO peer. It is 400 invalid_path here and NOTHING is
+             dispatched; it is never read as local, so it is never rewritten to the
+             connection's remote (the caller) below. UNTIL K-C-13 extract_peer fell back to
+             LOCAL for a non-peer-id first segment, and the fallback just below then
+             replaced that with the caller: a malformed target was sent to whoever asked.
+             PLANT P-K13-DO: drop this arm -> m1_k13 "EP-DO" rows red. *)
           let uri_peer = Capability.extract_peer ~local_peer:t.local_peer target in
+          if String.equal uri_peer Capability.no_peer then
+            err 400 "invalid_path" ~message:"dispatch-outbound target fails dispatch_path"
+          else
           let target_peer =
             if String.equal uri_peer t.local_peer then
               Option.value ~default:uri_peer conn.remote_peer_id
@@ -2594,7 +2608,12 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            address that retry cannot succeed at any authentication state — so the 401 names
            a remedy that does not exist." §6.5 step 3 calls it "a gate, not an ordering
            preference" and §1.4 makes the downstream permission check unreachable here. *)
-        let addr_path = Capability.canonicalize ~local_peer:t.local_peer (Capability.normalize_uri uri) in
+        (* §1.4 dispatch_path is ONE function (Capability.dispatch_path), shared with
+           extract_peer and the dispatch-outbound target since D DRAFT 2 item 1
+           (K-C-13): the parser that decides what a uri names is the one this gate runs.
+           [None] = validate_absolute_path refused the canonical form. *)
+        let dispatched = Capability.dispatch_path ~local_peer:t.local_peer uri in
+        let addr_path = Option.value ~default:Capability.never_match dispatched in
         (* §1.4 dispatch_path: "if validate_absolute_path(canonical) is error: return
            error(400, "invalid_path")" -- the WHOLE validator, consumed (0.8.2.20).
            Its 0.8.3.21 arm refuses a first segment in a form §1.5 does not admit,
@@ -2607,7 +2626,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            it ahead of authentication before the handshake only; X-2 (below) moves it
            ahead of verification in every state. A malformed path is still not a
            foreign namespace: invalid_path answers first. *)
-        let path_valid = Capability.validate_absolute_path addr_path in
+        let path_valid = Option.is_some dispatched in
         (* THE ADDRESS IS READ BEFORE THE SIGNATURE IN EVERY STATE (post-0.8.3.24
            proposal rev 1, X-2; §6.5's chain redrawn: canonicalize -> validate_absolute_path
            -> the local-peer test, ABOVE the connection-state fork, then verify_request on

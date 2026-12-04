@@ -2472,6 +2472,12 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
         -- there is no peer in it and the §6.11 seam's destination is the connection's
         -- remote, so that is the fallback -- without it Dimension 4 passes vacuously.
         let uriPeer := EntityCore.Capability.extractPeer peer.localPeer target
+        -- D DRAFT 2 item 1: a `target` dispatch_path refuses names NO peer. It is answered
+        -- `400 invalid_path` and nothing is dispatched; it is never read as local, so it is
+        -- never rewritten to the connection's remote below.
+        if uriPeer == EntityCore.Capability.noPeer then
+          pure (err 400 "invalid_path" (some target))
+        else do
         let targetPeer ← if uriPeer == peer.localPeer then
                             pure ((← conn.remotePeerId.get).getD uriPeer)
                           else pure uriPeer

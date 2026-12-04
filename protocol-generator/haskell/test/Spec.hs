@@ -12,6 +12,7 @@ import qualified HashTypeSpec
 import qualified Level2Spec
 import qualified OwnSignatureSpec
 import qualified PostCSpec
+import qualified DDraft2Spec
 import qualified OutRequestIdSpec
 import qualified NonCanonicalSpec
 import qualified MultiSigSpec
@@ -85,6 +86,7 @@ main = hspec $ do
   Level2Spec.spec
   OwnSignatureSpec.spec
   PostCSpec.spec
+  DDraft2Spec.spec
   OutRequestIdSpec.spec
   NonCanonicalSpec.spec
   HelloTimestampSpec.spec

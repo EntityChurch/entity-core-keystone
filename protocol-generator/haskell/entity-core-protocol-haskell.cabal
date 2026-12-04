@@ -137,6 +137,7 @@ test-suite conformance
     Level2Spec
     OwnSignatureSpec
     PostCSpec
+    DDraft2Spec
     OutRequestIdSpec
     NonCanonicalSpec
     HelloTimestampSpec

@@ -28,6 +28,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 564 -> 571 (2026-11-01, post-0.8.3.30 D DRAFT 2, K-C-13): DDraft2Tests, 7 cases —
+# extract_peer through dispatch_path (NO_PEER), check_grant_covers on NO_PEER, dispatch-outbound's
+# refused target (400 invalid_path, nothing sent), and §6.3 put's order (403 before 409 before 404,
+# zero-hash and guessed-hash rows, wire and handler arms). Each named plant reddens its rows.
 # RAISED 561 -> 564 (2026-10-26, post-0.8.3.30 C DRAFTs 6 and 7): SignatureKeepTests + three —
 # testKeepHeldIsVisibleRetention (held is a binding or a declared retention),
 # testKeepUnverifiableKeyTypeIsUnsupportedKeyType (ml-dsa-65, slh-dsa-sha2-128s, ed448, unknown →
@@ -341,7 +345,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-564}"
+FLOOR="${SWIFT_TEST_FLOOR:-571}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

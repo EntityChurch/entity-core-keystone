@@ -88,6 +88,8 @@ module EntityCore.Capability
   , isPeerId
   , parsePeerIdKt
   , extractPeer
+  , dispatchPath
+  , noPeer
   , firstSegment
     -- * §5.6 temporal ceiling (CAP-5 / CAP-6) + §6.2 CAP-6a ingest
   , addTtl
@@ -492,10 +494,40 @@ parsePeerIdKt pid = case PeerId.parsePeerId (TE.encodeUtf8 pid) of
   Right parts -> Just (PeerId.pidKeyType parts)
   Left _ -> Nothing
 
+-- | §1.4 @dispatch_path@: normalize, canonicalize (total — may yield 'neverMatch'),
+-- and CONSUME 'validateAbsolutePath''s verdict. 'Nothing' is §1.4's @400
+-- invalid_path@. The ONE parser: the wire address gate and 'extractPeer' both call
+-- it (post-0.8.3.30 D DRAFT 2 item 1).
+dispatchPath :: Text -> Text -> Maybe Text
+dispatchPath localPeer uri =
+  let canonical = canonicalize localPeer (normalizeUri uri)
+   in if validateAbsolutePath canonical then Just canonical else Nothing
+
+-- | §5.2's @NO_PEER@ (post-0.8.3.30 D DRAFT 2 item 1): what 'extractPeer' answers
+-- for a uri 'dispatchPath' refuses. NOT a peer-id — @-@ is outside the Base58
+-- alphabet, so neither 'isPeerId' nor 'isCanonicalPeerIdT' holds — and so §3.6's
+-- "a comparand that is not a peer-id satisfies no grant" refuses it in
+-- 'peersMatch', under every @peers@ scope, @*@ included. It is also never equal to
+-- a local peer-id, so no caller can read it as local.
+noPeer :: Text
+noPeer = "-no-peer-"
+
+-- | §5.2 @extract_peer@, as post-0.8.3.30 D DRAFT 2 item 1 replaces it:
+--
+-- > canonical = dispatch_path(uri, local_peer_id)
+-- > if canonical is error: return NO_PEER
+-- > return split(canonical[1:], "/")[0]
+--
+-- A peer-relative uri targets the local peer because canonicalization qualifies
+-- it; a uri 'dispatchPath' refuses (@entity://X/...@ with X not a peer_id) targets
+-- NO peer and is never read as local. SUPERSEDED (v0.8.0 → 2026-11-01): the
+-- first segment of the NORMALIZED uri if 'isPeerId', else the LOCAL peer — so
+-- @entity://X/system/tree@ was the local peer and a grant with no @peers@ scope
+-- covered it (F195).
 extractPeer :: Text -> Text -> Text
-extractPeer localPeer uri =
-  let first = firstSegment (normalizeUri uri)
-   in if isPeerId first then first else localPeer
+extractPeer localPeer uri = case dispatchPath localPeer uri of
+  Nothing -> noPeer
+  Just canonical -> firstSegment canonical
 
 -- | §PR-8 frame discipline: the GRANT's resource patterns (@s.incl@/@s.excl@)
 -- canonicalize against the GRANTER's peer_id (@granterPeer@), NOT the verifier's.

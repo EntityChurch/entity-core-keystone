@@ -684,6 +684,15 @@ extension Peer {
         let capSigs = hasCred ? (capSigEnts ?? []) : []
         let outParams = try Model.primitiveAny(value)
 
+        // §1.4 dispatch_path on the sub-dispatch's target (post-0.8.3.30 D DRAFT 2 item 1):
+        // a target it refuses — `entity://X/...`, X not a peer_id — names NO peer, so it is
+        // 400 invalid_path and nothing is dispatched. It is never read as local and so never
+        // rewritten to the caller below. BEFORE (K-C-13): `extractPeer` read it as LOCAL, the
+        // §6.11 fallback replaced local with the caller, and the reentry was sent.
+        guard Capability.dispatchPath(target, localPeerID: identity.peerID) != nil else {
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_path")
+        }
+
         // §1.4 PD-2: check_permission runs BEFORE the sub-dispatch leaves the peer,
         // all four dimensions, on THIS handler's own grant — with a target-minted
         // credential relaxing Dimension 4 and nothing else. Consulting only the
@@ -812,6 +821,9 @@ extension Peer {
         // peer on the other end of the connection we reenter — so that is the fallback.
         // Without it Dimension 4 passes vacuously on the default {include: [local]} and
         // the exemption is never exercised.
+        // NO_PEER (a target dispatch_path refuses) is never equal to `localPeerID`, so it never
+        // takes the caller-fallback below, and `peersMatch` refuses it in every grant. The
+        // handler answers it 400 invalid_path before this gate is reached (D DRAFT 2 item 1).
         var targetPeerID = Capability.extractPeer(target, localPeerID: localPeerID)
         if targetPeerID == localPeerID, let callerHash = ctx.callerIdentityHash {
             // The caller's `system/peer` resolves through the REQUEST'S VIEW (D8). One that

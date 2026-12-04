@@ -26,6 +26,7 @@ import Control.Exception (bracket)
 import qualified Data.ByteString as BS
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Network.Socket
@@ -274,6 +275,62 @@ spec = do
         case g of
           GotEof -> pure ()
           other -> expectationFailure ("expected the session to end with no byte, got " ++ show other)
+
+  -- Post-0.8.3.30 D DRAFT 2 item 1, §4 row (a), live: "nothing is dispatched" is
+  -- observable here as no reentry EXECUTE reaching the client's socket. The target is
+  -- system/validate/echo, not the row's system/tree, because dispatch-outbound's own
+  -- grant is NARROW BY DESIGN (echo only) and the control must be able to dispatch.
+  -- PLANT DX-guard (drop dispatch-outbound's dispatch_path test, extract_peer as
+  -- built): DX1 answers 403 capability_denied (NO_PEER satisfies no peers scope).
+  -- PLANT DX-guard + EP-old (item 1 wholly reverted): DX1 answers 403 too — the
+  -- target read as LOCAL and was re-aimed at the caller, but the mangled handler
+  -- pattern "not-a-peer/system/validate/echo" is outside this handler's narrow
+  -- grant; under a wider grant it would have been dispatched. DX2 stays green.
+  describe "D DRAFT 2 item 1: a dispatch-outbound target dispatch_path refuses is 400 invalid_path and dispatches nothing" $ do
+    let paramsTo h target =
+          makeEntity
+            "primitive/any"
+            ( VMap
+                ( [ (VText "target", VText target)
+                  , (VText "operation", VText "echo")
+                  , (VText "value", VMap [(VText "ping", VUInt 1)])
+                  ]
+                    ++ reentryCred h
+                )
+            )
+    it "(DX1) target entity://X/system/validate/echo, X not a peer_id -> 400 invalid_path, and no reentry EXECUTE reaches the caller" $
+      withLive $ \h sock -> do
+        sendEnv sock (execEnv h "dx1" "system/validate/dispatch-outbound" "dispatch" (paramsTo h "entity://not-a-peer/system/validate/echo"))
+        g <- readFrameT bound sock
+        first' <- case g of
+          GotEnv env | entType (envRoot env) == "system/protocol/execute" -> pure ("", -2, Just "a reentry EXECUTE was dispatched")
+          GotEnv env -> pure (statusCode env)
+          other -> pure ("", -1, Just (T.pack (show other)))
+        -- The handler sends its reentry EXECUTE BEFORE it answers, so a 400 arriving
+        -- first already says nothing left; the follow-up echo's answer being the very
+        -- next frame says no stray EXECUTE arrived after it either, and that the
+        -- session is still serving. (A short-timeout read is not usable here: this
+        -- harness's read reports an interrupted read as GotEof.)
+        sendEnv sock (execEnv h "dx1b" "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])))
+        g2 <- readFrameT bound sock
+        next' <- case g2 of
+          GotEnv env | entType (envRoot env) == "system/protocol/execute" -> pure ("", -2, Just "a reentry EXECUTE was dispatched")
+          GotEnv env -> pure (statusCode env)
+          other -> pure ("", -1, Just (T.pack (show other)))
+        (first', next') `shouldBe` (("dx1", 400, Just "invalid_path"), ("dx1b", 200, Nothing))
+    it "(DX2) control: target entity://{local}/system/validate/echo -> dispatched: the reentry EXECUTE reaches the caller, and its answer is relayed 200" $
+      withLive $ \h sock -> do
+        let l = peerLocal (hPeer h)
+        sendEnv sock (execEnv h "dx2" "system/validate/dispatch-outbound" "dispatch" (paramsTo h ("entity://" <> l <> "/system/validate/echo")))
+        g <- readFrameT bound sock
+        case g of
+          GotEnv env | entType (envRoot env) == "system/protocol/execute" -> do
+            answer (hClient h) sock (Just env)
+            g2 <- readFrameT bound sock
+            case g2 of
+              GotEnv r -> let (rid, st, _) = statusCode r in (rid, st) `shouldBe` ("dx2", 200)
+              other -> expectationFailure ("expected the dispatch-outbound answer, got " ++ show other)
+          other -> expectationFailure ("expected the reentry EXECUTE, got " ++ show other)
 
   describe "§4.0 close: the other end's CLOSE" $
     -- PLANT C1: resolve outstanding requests as broken (connection_broken) at the
