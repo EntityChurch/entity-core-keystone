@@ -180,9 +180,15 @@ public final class PeerClient: @unchecked Sendable {
     /// a decoy `system/peer` (same key, an extra data member: same peer_id, another hash) seen
     /// first ended the handshake, and on the accept path the recorded identity hash could be the
     /// decoy's. Two `system/peer` entities in the frame are not refused (§4.4's "exactly one" is
-    /// the session-proof's). Where two candidates both satisfy, the one with the lowest content
-    /// hash is kept (deterministic; keystone F170 — the text does not say which; both derive the
-    /// same peer_id, which is what the session records).
+    /// the session-proof's). DRAFT 3 (F170): the candidate is THE IDENTITY ENTITY — a
+    /// `system/peer` whose content hash is the floor hash of its own `{public_key, key_type}`
+    /// (§4.5a item 1a). A `system/peer` with any further data member derives the same peer_id
+    /// under another hash and is NOT the identity entity, even when its own signature over the
+    /// proof verifies. So at most one candidate per key satisfies, and there is no tie-break.
+    /// BEFORE (DRAFT 2 build): any same-key `system/peer` whose signature verified satisfied, and
+    /// of two satisfying candidates the one with the LOWEST content hash was kept — so a decoy
+    /// carrying its own verifying signature and a hash sorting below the honest one was the
+    /// entity the session recorded.
     static func authenticateFirstFrame(_ env: Envelope, expecting dialed: String, binding h: [UInt8],
                                        channel: ChannelBinding = .ecs) -> FirstFrameOutcome {
         func fail(_ s: String) -> FirstFrameOutcome { .defect(s) }
@@ -219,12 +225,19 @@ public final class PeerClient: @unchecked Sendable {
         var satisfied: [(hash: [UInt8], entity: Entity)] = []
         for c in verifiable {
             guard let ch = try? Entity(type: c.type, data: c.data).computeContentHash(),
-                  let pk = c.data.bytesAt("public_key") else { continue }
+                  let pk = c.data.bytesAt("public_key"), let kt = c.data.textAt("key_type") else { continue }
+            // F170 (DRAFT 3): THE IDENTITY ENTITY — its hash is the floor hash of its OWN
+            // `{public_key, key_type}` (§4.5a item 1a), rebuilt here from this candidate's key.
+            guard let floor = try? Model.make(type: "system/peer", fields: [
+                ("public_key", .bytes(pk)), ("key_type", .text(kt)),
+            ]), floor.hash.elementsEqual(ch) else { continue }
             if Capability.signatureVerifies(target: proofHash, signerID: ch, publicKey: pk, included: env.included) {
                 satisfied.append((ch, c))
             }
         }
-        guard let chosen = satisfied.min(by: { $0.hash.lexicographicallyPrecedes($1.hash) }) else {
+        // At most one: `included` is keyed by content hash and the floor hash is a function of
+        // the key. No tie-break and no fallback — none satisfying fails the frame.
+        guard let chosen = satisfied.first else {
             return fail("no signature by the responder over its proof")
         }
         // 7. the hello's peer_id equals the proof's, and is canonical (§5.2).

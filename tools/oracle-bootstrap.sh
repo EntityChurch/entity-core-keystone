@@ -101,8 +101,27 @@ die(){ echo "oracle-bootstrap: ERROR $*" >&2; exit 1; }
 # removing it would be a second, benefit-free method change in the same commit and
 # would make this pin's delta harder to attribute.)
 #
+# 2026-10-21: the FOURTH blindness, and the same shape as the third. (b) resolved a
+# const only if its NAME began with `name`; go declares rows as
+# `r.Declare(rowIngestHeldSlot, …)` with `const rowIngestHeldSlot = "…"`. Measured: at
+# go dc839a4 (the pin) five declared rows were invisible — session_hello_decoy_
+# identity_initiator_completes (F170's row), liveness_plain_dial_carries_expires_at and
+# three relay_hop_* — and the b8ce950 candidate's NEW row signature_ingestion_skips_a_
+# held_slot was the sixth, so the candidate printed the PIN's digest while adding a
+# check. Pattern (c) resolves the identifier each Declare site passes, by whatever
+# name. The executed-set digest saw all six on every run; this anchor did not.
+# The same pass found a FIFTH form, measured the same way (every non-literal-or-odd first
+# argument of a Declare site at b8ce950, listed and counted): a complete literal with a
+# character outside [a-z0-9_] — `"v9_local-name_supersedes_chain"`, `"type_system/
+# continuation/…"`, `"tree_entity_method_POST_405"` — was dropped by (a)'s class. (a2) takes
+# it when it is the whole argument. What remains unread is only what no static extraction
+# can read: names computed at run time (`"type_"+ty.short`, `"handler_op_"+op`,
+# `"vector_"+v.ID`), plus checks recorded without a Declare at all — 514 of the 870 names
+# M1 executed at b8ce950, by an executed-minus-declared count. That is why
+# core_executed_check_set_digest, not this one, is the per-row anchor.
+#
 # CONSEQUENCE FOR COMPARISON: values from this method are NOT comparable to any
-# recorded before 2026-09-01. See the re-pin block in tools/oracle-pin.env for the
+# recorded before 2026-10-21 (nor, a fortiori, before 2026-09-01). See the re-pin block in tools/oracle-pin.env for the
 # previous pin recomputed under this method.
 check_set_digest() {
   cs_tmp=$(mktemp)
@@ -110,13 +129,54 @@ check_set_digest() {
   {
     # (a) literal: .Declare("x" / .DeclareSelf("x"
     grep -oE '\.Declare(Self)?\("[a-z0-9_]+"' "$cs_tmp" | sed 's/.*("//; s/"//'
+    # (a2) literal with any other character — `"v9_local-name_…"`, `"type_system/continuation"`,
+    #     `"tree_entity_method_POST_405"` — taken only when it is the WHOLE argument (followed by
+    #     `,` or `)`), so a concatenation such as `"type_"+ty.short` adds no new fragment.
+    grep -oE '\.Declare(Self)?\("[^"]*[^a-z0-9_"][^"]*"[[:space:]]*[,)]' "$cs_tmp" \
+      | sed -E 's/^\.Declare(Self)?\("//; s/"[[:space:]]*[,)]$//'
     # (b) const/var: `const name… = "x"` / `name… := "x"`, where the literal is the
     #     WHOLE right-hand side. The end-anchor is what excludes a concatenation
     #     fragment such as `name := "handler_" + expected.name + suffix`.
     grep -oE '(const|var)?[[:space:]]*name[A-Za-z0-9_]*[[:space:]]*:?=[[:space:]]*"[a-z0-9_]+"[[:space:]]*$' "$cs_tmp" \
       | sed 's/.*"\([a-z0-9_]*\)"[[:space:]]*$/\1/'
+    # (c) identifier argument: .Declare(rowX, … / .DeclareSelf(rowX, … — resolve EACH
+    #     identifier the Declare sites actually pass to its whole-literal definition,
+    #     whatever its name. (b) alone keyed on the `name…` prefix and was blind to
+    #     `const rowIngestHeldSlot = "…"` (see the 2026-10-21 note above).
+    grep -oE '\.Declare(Self)?\([A-Za-z_][A-Za-z0-9_]*[,)]' "$cs_tmp" \
+      | sed -E 's/.*\(//; s/[,)]$//' | sort -u \
+      | while IFS= read -r id; do
+          grep -oE "(^|[^A-Za-z0-9_])$id[[:space:]]*:?=[[:space:]]*\"[^\"]+\"[[:space:]]*\$" "$cs_tmp" \
+            | sed 's/.*"\([^"]*\)"[[:space:]]*$/\1/'
+        done
   } | sort -u | sha256sum | cut -d' ' -f1
   rm -f "$cs_tmp"
+}
+
+# declare_unread — the ENFORCEMENT POINT for check_set_digest's blindness (2026-10-21, after the
+# fourth and fifth forms). Reads the same sources on stdin and prints every Declare first
+# argument the extraction above does not read: a bare identifier with no whole-literal
+# definition, or anything that is neither a literal, an identifier, nor a run-time
+# concatenation (`+`, which no static extraction can read and which is disclosed, not hidden).
+# Empty output = every statically declared name is in the digest.
+declare_unread() {
+  du_tmp=$(mktemp)
+  cat > "$du_tmp"
+  grep -oE '\.Declare(Self)?\([^,)]*' "$du_tmp" | sed -E 's/^\.Declare(Self)?\(//' | sort -u \
+    | while IFS= read -r arg; do
+        case "$arg" in
+          \"*\") ;;                                   # literal: (a) or (a2)
+          *+*) ;;                                       # computed at run time: unreadable by design
+          *)
+            if printf '%s' "$arg" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$'; then
+              grep -qE "(^|[^A-Za-z0-9_])$arg[[:space:]]*:?=[[:space:]]*\"[^\"]+\"[[:space:]]*\$" "$du_tmp" \
+                || echo "identifier with no literal definition: $arg"
+            else
+              echo "unclassified Declare argument: $arg"
+            fi ;;
+        esac
+      done
+  rm -f "$du_tmp"
 }
 
 # validate_sources — the digest's INPUT, and the whole reason it is a function.
@@ -192,6 +252,12 @@ SHORT=$(printf '%s' "$COMMIT" | cut -c1-7)
 CORE_FP=$(git -C "$GO_REPO" show "$ARCHIVE_REF:$CORE_GATE" | core_gate_fingerprint)
 CORE_SHA=$(git -C "$GO_REPO" show "$ARCHIVE_REF:$CORE_GATE" | sha256sum | cut -d' ' -f1)
 CHECK_SET=$(validate_sources "$ARCHIVE_REF" | check_set_digest)
+UNREAD=$(validate_sources "$ARCHIVE_REF" | declare_unread)
+if [ -n "$UNREAD" ]; then
+  echo "oracle-bootstrap: WARN check_set_digest cannot read these Declare sites — the extraction is blind" >&2
+  echo "  to a registration form again; fix check_set_digest before trusting a carry-forward:" >&2
+  printf '%s\n' "$UNREAD" | sed 's/^/    /' >&2
+fi
 EXPECT_CS=""
 [ -f "$PIN_FILE" ] && EXPECT_CS=$(awk -F'= *' '/^check_set_digest/{print $2; exit}' "$PIN_FILE" | awk '{print $1}')
 if [ -n "$EXPECT_CS" ] && [ "$EXPECT_CS" != "$CHECK_SET" ]; then

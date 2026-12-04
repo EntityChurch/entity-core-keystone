@@ -38,6 +38,31 @@ func PeerEntityOfPublicKey(publicKey []byte) Entity {
 	))
 }
 
+// isFloorIdentityEntity is §4.5a item 1a's identity entity, as post-0.8.3.29 DRAFT 3
+// (F170) makes §4.7's candidate: a system/peer whose content hash is the floor hash of
+// its OWN {public_key, key_type} — rebuilt from those two fields alone under the floor
+// format (MakeEntity) and compared by hash. A system/peer with any further data member
+// derives the same peer_id under another hash and is NOT the identity entity, however
+// its own signature verifies (§3.5: it carries two fields, not three).
+func isFloorIdentityEntity(e Entity) bool {
+	if e.Type != "system/peer" {
+		return false
+	}
+	pk, ok := e.Bytes("public_key")
+	if !ok {
+		return false
+	}
+	kt, ok := e.Text("key_type")
+	if !ok {
+		return false
+	}
+	floor, err := MakeEntity("system/peer", cbor.NewMap(
+		cbor.Entry("public_key", cbor.Bytes(pk)),
+		cbor.Entry("key_type", cbor.Text(kt)),
+	))
+	return err == nil && bytesEqual(floor.Hash, e.Hash)
+}
+
 // peerIDOfPublicKey derives the canonical Ed25519 peer_id (§1.5 identity-
 // multihash; A-GO/cohort: NOT the stale §7.4 SHA256(pubkey)).
 func peerIDOfPublicKey(publicKey []byte) string {

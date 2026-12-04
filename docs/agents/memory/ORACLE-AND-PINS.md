@@ -53,6 +53,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - The core-gate FINGERPRINT does not certify the gate — the CHECK-SET DIGEST does
 - Never raise `-timeout` to make a red run green — and read the human output, not just the JSON, to find out whether the budget held
 - An anchor is only as good as its INPUT — `check_set_digest` was reading go's test fixtures
+- RATIFIED (FOURTH AND FIFTH BLINDNESS) — `check_set_digest`'s EXTRACTION MISSES A REGISTRATION FORM, AND A CANDIDATE THEN PRINTS THE PIN'S OWN DIGEST WHILE ADDING A CHECK
 - RATIFIED (third occurrence — and a FOURTH landed 2026-08-21 at `de8f807 → c1b0708`): an upstream that is "all extension work" can still move the core gate through ONE file — attribute new checks BY CATEGORY, never by commit message
 - `-category <name>` OVERRIDES the `--profile core` carve-out — a category driven directly is NOT the same measurement as that category inside a core run
 - NEVER ANCHOR THE `strings | grep` THAT CONFIRMS A CHECK COMPILED IN — Go packs string literals with no separator
@@ -492,6 +493,24 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   consequence:** every digest recorded before this fix (`43c23708…`, `3cfd272f…`, `f3a1516d…`,
   `8574f9d6…`) used the old method and is NOT comparable to a new one — `de8f807` recomputed under the
   new method is `06ca8e10…` (1120 names). Never diff across the method boundary.
+
+- **RATIFIED (FOURTH AND FIFTH BLINDNESS) — `check_set_digest`'s EXTRACTION MISSES A REGISTRATION FORM, AND A
+  CANDIDATE THEN PRINTS THE PIN'S OWN DIGEST WHILE ADDING A CHECK (2026-10-21).** The go `b8ce950` candidate added
+  `security/signature_ingestion_skips_a_held_slot` and printed `a24b86c3…`, byte-identical to the pin. Its row is
+  `r.Declare(rowIngestHeldSlot, …)` with `const rowIngestHeldSlot = "…"`, and pattern (b) resolved a const only if
+  its NAME began with `name`. Measured, not guessed: five more `row*` names were already invisible at the pin (the
+  F170 decoy row among them), and in the same pass a fifth form — a complete literal with a character outside
+  `[a-z0-9_]` (`"v9_local-name_…"`, `"type_system/continuation"`, `"…_POST_405"`) — hid 33 more. Earlier ones:
+  `.DeclareSelf(` (2026-08-16), `_test.go` input (2026-08-21), `const name = …` (2026-09-01). **Mechanism:** a
+  regex that enumerates registration forms is a list of sites, and each new form is a site the list does not
+  name — the same shape as the spec's D-class findings. **Enforcement point (new):** `declare_unread()` in
+  `oracle-bootstrap.sh` lists every `Declare` argument the extraction cannot read (an identifier with no literal
+  definition, or anything neither literal, identifier, nor a `+` concatenation) and WARNs at every bootstrap; it is
+  silent at `b8ce950` and names both planted forms. **What it still cannot read is disclosed, not hidden:** names
+  computed at run time and checks recorded with no `Declare` — 514 of the 870 names M1 executed at `b8ce950`, by
+  an executed-minus-declared count. That gap is why `core_executed_check_set_digest`, not this digest, is the
+  per-row anchor, and why the executed-set diff (+1, none removed, no verdict moved) is the re-pin's evidence.
+  **Comparison:** the method changed; the `dc839a4` pin recomputes to `57e61801…` under it. Never diff across.
 
 - **RATIFIED (third occurrence — and a FOURTH landed 2026-08-21 at `de8f807 → c1b0708`): an upstream
   that is "all extension work" can still move the

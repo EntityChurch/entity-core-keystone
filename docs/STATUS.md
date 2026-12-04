@@ -696,8 +696,8 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 911-check set `96437c8d…` (2026-10-20, encrypted-session mode, the session in the core
-profile), **0F on all five** — `457P/338W/0F/116S` on four, `458P/337W/0F/116S` on `lean`; the other 41 at
+at the current 912-check set `23552437…` (2026-10-21, encrypted-session mode, the session in the core
+profile), **0F on all five** — `458P/338W/0F/116S` on four, `459P/337W/0F/116S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
@@ -713,6 +713,18 @@ why. Nothing is carried forward from an earlier pin.
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
 deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
+
+**Tier M1 went `911 · 0F` → `912 · 0F` on 2026-10-21, on the amendment's next draft, which changes wording only.**
+A signature an operation carries whose slot already holds a different verifying one is not bound, and the operation is
+not refused for it; and the responder identity a session accepts is the identity entity, whose hash is derived from its
+own key — not another `system/peer` carrying the same key, even one whose own signature verifies. Against the 911 set: 1
+check added (in `security`), PASS on all five; none removed; one tightened to assert the code; no verdict moved. Measured
+before the source change, every row was already `912 · 0F`. **The identity rule is not reachable by a `--profile core`
+check, and building it found every one of these peers keeping the wrong entity:** three took the first satisfying
+candidate, one the lowest hash, and one fell back to the first when the derived entity was absent. Every unit test for it
+planted a decoy that signed nothing, and so could not see the rule; each now plants a decoy that signs, in both orders,
+and turns red with the fix reverted. `458P/338W/0F/116S` on four and `459P/337W/0F/116S` on `lean`, executed set
+`23552437…`, identical on all five; 75 of 75 pair-bindings interoperate.
 
 **Tier M1 went `905 · 0F` → `911 · 0F` on 2026-10-20, built to the folded `0.8.3.29` and the first proposed amendment to it.**
 The fold ruled two more resource-admission choices (an `exclude` entry is judged on the same path rules as a target, and an

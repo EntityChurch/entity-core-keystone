@@ -252,6 +252,9 @@ kat() {
 #  2117 = 2062 + 55 (2026-10-18, K-32-1, amendment DRAFT 3 of the same proposal, Part D;
 #         test/m1_amend3.ml): D10 8, D11 12, D12 8, D13 16, D14 11. Nothing re-pointed.
 #         Plants P-D10, P-D11, P-D12, P-D13, P-D13S, P-D14 each turned named rows red.
+#  2254 = 2235 + 19 (2026-10-21, post-0.8.3.29 DRAFT 3 F170: §4.7's candidate is the
+#         identity entity; test/m1_post29.ml f170): a decoy with its OWN verifying signature,
+#         planted first and last in list and wire order. Plant P-F170 turned 5 rows red.
 #  2235 = 2229 + 6 (2026-10-20, K-33 follow-up: check_resource_scope is §5.2's pseudocode whole —
 #    its subject is effective_targets, a concrete target is validated, the pattern arm exists).
 #  2229 = 2117 + 112 (2026-10-20, K-33-1 / K-34 / K-35-1: 0.8.3.29 F156 F157 F159 and
@@ -260,7 +263,7 @@ kat() {
 #         exclude row (F156) and m1_s10 S10w/S10x (D-17: 400 signature_path_conflict).
 #         Plants P-F156, P-F157, P-D16, P-D16S, P-D15, P-D15A, P-F159R, P-F159L, P-F159M,
 #         P-F160-1, P-F160-3, P-F160-4, P-F160-6, P-F164G, P-D17 each turned named rows red.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2235}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2254}"
 
 core() {
   local out

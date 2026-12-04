@@ -18,6 +18,7 @@ package peer
 //   P-F157   admission drops path_rules_hold (NEVER_MATCH only)          → TestPost29F157…
 //   P-F159   signatureVerifies returns at the FIRST target+signer match  → TestPost29F159…, …F160Item1…, …Item4…
 //   P-I3     authenticateResponder takes the first matching system/peer  → TestPost29F160Item3…
+//   P-F170   authenticateResponder drops the floor-identity-hash guard   → TestPost29F160Item3… (DRAFT 3)
 //   P-I1g    acceptDeliveredGrant takes the first signature over the token → TestPost29F160Item1DeliveredGrant…
 //   P-D15a   admission tests the raw (un-normalized) entry               → TestPost29D15…
 //   P-D15b   canonicalize does not normalize                             → TestPost29D15…
@@ -28,6 +29,7 @@ package peer
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"io"
 	"testing"
 
@@ -261,13 +263,26 @@ func TestPost29F160Item1DeliveredGrantAcceptance(t *testing.T) {
 // Item 3: "some system/peer in included has peer_id_of equal to it and a key_type the
 // initiator can verify, and a signature in included over the proof, whose signer is that
 // entity's content hash, verifies against that entity's key. The three hold of one
-// candidate; the frame passes if any candidate satisfies all three." The decoy is a
-// system/peer with the same public_key and key_type and an extra data member: the same
-// peer_id under a different content hash. Item 1 (§4.7): a forged proof signature by the
-// honest entity beside the honest one. Item 6: the identity returned — what the session
-// records and verifies every response against — is the honest entity.
+// candidate; the frame passes if any candidate satisfies all three." DRAFT 3 (F170): the
+// candidate is the identity entity — "whose content hash is the floor hash of its own
+// {public_key, key_type} (§4.5a item 1a)".
+//
+// The decoy carries EVERY property but the one under test: the same public_key and
+// key_type (so the same peer_id), an extra data member (so another content hash), and
+// its OWN verifying signature over the proof (signer = the decoy's hash). A decoy that
+// signs nothing cannot see F170 — the any-candidate loop skips it on the signature
+// clause and the floor-hash guard is never asked. Item 1 (§4.7): a forged proof
+// signature by the honest entity sits beside the honest one too. Item 6: the identity
+// returned — what the session records as remotePeer and verifies every response
+// against — is the honest derived entity in either order, and a response the honest
+// identity signs is then accepted on it.
+//
+// PLANT P-F170: drop the isFloorIdentityEntity guard from authenticateResponder's
+// decision loop → the decoy is kept whenever map order examines it first (red here),
+// and the decoy alone completes the handshake (red at the paired refusal).
 func TestPost29F160Item3ResponderIdentityOneCandidate(t *testing.T) {
-	p, err := NewPeer(fixedSeed(0x96))
+	seed := fixedSeed(0x96)
+	p, err := NewPeer(seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,35 +296,80 @@ func TestPost29F160Item3ResponderIdentityOneCandidate(t *testing.T) {
 	if pid, _ := peerIDOf(decoyPeer); pid != p.localPeer || bytes.Equal(decoyPeer.Hash, honestPeer.Hash) {
 		t.Fatal("fixture: the decoy must derive the same peer_id under another content hash")
 	}
+	if !isFloorIdentityEntity(honestPeer) || isFloorIdentityEntity(decoyPeer) {
+		t.Fatal("fixture: the honest entity is the floor identity entity and the decoy is not")
+	}
+	proofOf := func(env Envelope) Entity {
+		for _, e := range env.Included {
+			if e.Type == "system/protocol/connect/session-proof" {
+				return e
+			}
+		}
+		t.Fatal("fixture: no session-proof")
+		return Entity{}
+	}
+	// The decoy's own signature over the proof: the honest key's bytes, signer = the
+	// decoy's hash. It VERIFIES against the decoy (same public_key).
+	decoySig := func(proof Entity) Entity {
+		sig := ed25519.Sign(ed25519.NewKeyFromSeed(seed), proof.Hash)
+		e := mustEntity("system/signature", cbor.NewMap(
+			cbor.Entry("target", cbor.Bytes(proof.Hash)),
+			cbor.Entry("signer", cbor.Bytes(decoyPeer.Hash)),
+			cbor.Entry("algorithm", cbor.Text("ed25519")),
+			cbor.Entry("signature", cbor.Bytes(sig))))
+		if !VerifySignature(e, decoyPeer) {
+			t.Fatal("fixture: the decoy's own proof signature must verify")
+		}
+		return e
+	}
+	respRoot := MakeResponse("f170", 200, EmptyParams())
+	honestResp := NewEnvelope(respRoot, p.identity.SignEntity(respRoot))
+	recordedVerifies := func(rec Entity) bool {
+		tio := &transportIO{c: &conn{remotePeer: rec}}
+		return tio.signedBySessionPeer(honestResp)
+	}
+
+	// Admitted control: the honest first frame, no decoy → completes, records honest.
+	if got, why := authenticateResponder(firstFrameWith(p, h, nil, nil), p.localPeer, session.ChannelECS, h); why != "" || !bytes.Equal(got.Hash, honestPeer.Hash) {
+		t.Fatalf("F170 control: the honest first frame → %q / %x, want completion with the honest entity", why, got.Hash)
+	}
+
 	var seen orderSeen
 	for i := 0; i < orderRuns; i++ {
 		env := firstFrameWith(p, h, nil, nil)
-		var proof Entity
-		for _, e := range env.Included {
-			if e.Type == "system/protocol/connect/session-proof" {
-				proof = e
-			}
-		}
+		proof := proofOf(env)
 		env.Included.Add(decoyPeer)
+		env.Included.Add(decoySig(proof))
 		env.Included.Add(p29Forged(proof.Hash, honestPeer.Hash)) // item 1 at §4.7
 		seen.observe(env.Included, decoyPeer.Hash, honestPeer.Hash)
 		got, why := authenticateResponder(env, p.localPeer, session.ChannelECS, h)
 		if why != "" {
-			t.Fatalf("F160 item 3, run %d: a decoy system/peer beside the honest one ended the handshake: %s", i, why)
+			t.Fatalf("F160 item 3, run %d: a signing decoy system/peer beside the honest one ended the handshake: %s", i, why)
 		}
 		if !bytes.Equal(got.Hash, honestPeer.Hash) {
-			t.Fatalf("F160 item 6, run %d: recorded identity %x, want the candidate that verified %x", i, got.Hash, honestPeer.Hash)
+			t.Fatalf("F170 / item 6, run %d: recorded identity %x, want the floor identity entity %x (decoy %x)", i, got.Hash, honestPeer.Hash, decoyPeer.Hash)
+		}
+		if !recordedVerifies(got) {
+			t.Fatalf("F170 / item 6, run %d: a response signed by the honest identity is discarded on the recorded entity", i)
 		}
 	}
-	seen.done(t, "F160 item 3")
-	// Paired refusals: the decoy alone (its hash is not the signature's signer), and the
-	// honest entity with only a forged proof signature.
+	seen.done(t, "F160 item 3 / F170")
+
+	// Paired refusals. (a) The decoy alone, WITH its own verifying proof signature: it
+	// satisfies peer_id_of, key_type and the signature, and is not the identity entity.
 	env := firstFrameWith(p, h, nil, nil)
-	delete(env.Included, hexOf(honestPeer.Hash))
-	env.Included.Add(decoyPeer)
-	if _, why := authenticateResponder(env, p.localPeer, session.ChannelECS, h); why != "proof signature" {
-		t.Errorf("F160 item 3: only the decoy system/peer → %q, want \"proof signature\"", why)
+	proof := proofOf(env)
+	for k, e := range env.Included {
+		if bytes.Equal(e.Hash, honestPeer.Hash) || e.Type == "system/signature" {
+			delete(env.Included, k)
+		}
 	}
+	env.Included.Add(decoyPeer)
+	env.Included.Add(decoySig(proof))
+	if got, why := authenticateResponder(env, p.localPeer, session.ChannelECS, h); why != "proof signature" {
+		t.Errorf("F170: only the decoy system/peer, signing the proof itself → %q (kept %x), want \"proof signature\"", why, got.Hash)
+	}
+	// (b) The honest entity with only a forged proof signature.
 	env = firstFrameWith(p, h, nil, nil)
 	for k, e := range env.Included {
 		if e.Type == "system/signature" {

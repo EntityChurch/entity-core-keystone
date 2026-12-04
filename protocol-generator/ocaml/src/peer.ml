@@ -636,13 +636,19 @@ let verify_first_frame ?(channel = "ecs") ~(expect : string) ~(binding : string)
      member, so the same peer_id under another hash) ended the handshake. Two system/peer
      entities are NOT refused -- §4.4's "exactly one" is the session-proof's.
      F160 item 6: the candidate that satisfied the check is the identity answered (and so
-     recorded by the transport); nothing downstream re-selects from `included`. Where two
-     satisfy, the first in `included` order is kept -- both derive the dialed peer_id and
-     both signed the proof, so the recorded peer_id is the same either way (keystone F170:
-     the text does not say which entity to keep).
-     PLANT P-F160-3: the single-system/peer selection back -> m1_post29 "F160-3" rows red. *)
+     recorded by the transport); nothing downstream re-selects from `included`.
+     DRAFT 3 (F170): the candidate is THE IDENTITY ENTITY -- a system/peer "whose content
+     hash is the floor hash of its own {public_key, key_type} (§4.5a item 1a)". Until
+     DRAFT 3 this peer kept the FIRST satisfying system/peer in `included` order, so a
+     decoy (same key, an extra data member, its own verifying signature over the proof)
+     listed first was kept, and every later response -- signed under the honest hash --
+     was then discarded. Now at most one candidate per key satisfies, so there is no
+     tie-break to choose; `find_opt` meets at most one match for the dialed key.
+     PLANT P-F160-3: the single-system/peer selection back -> m1_post29 "F160-3" rows red.
+     PLANT P-F170: drop the is_identity_entity guard -> m1_post29 "F170" rows red. *)
   let satisfies (peer : Model.entity) =
-    Identity.peer_id_of peer = Some expect
+    Identity.is_identity_entity peer
+    && Identity.peer_id_of peer = Some expect
     && Model.text_field peer "key_type" = Some "ed25519"
     && proof_signed ~target:proof.Model.hash ~signer:peer env.Model.included
   in

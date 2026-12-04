@@ -26,6 +26,7 @@ module EntityCore.Identity
   , peerEntityOfPubkey
   , peerIdOfPubkey
   , peerIdOf
+  , isIdentityEntity
   , bindsPeerId
   , signEntity
   , verifySignature
@@ -86,6 +87,22 @@ peerIdOf :: Entity -> Maybe Text
 peerIdOf peer = case (textField peer "key_type", bytesField peer "public_key") of
   (Just "ed25519", Just pk) -> Just (peerIdOfPubkey pk)
   _ -> Nothing
+
+-- | Post-0.8.3.29 DRAFT 3 F160 item 3 (F170): is @c@ THE identity entity — a
+-- @system/peer@ whose content hash is the floor hash (§4.5a item 1a) of its OWN
+-- @{public_key, key_type}@? The entity is rebuilt from the candidate's two fields
+-- under ECFv1-SHA-256 and the hashes compared, so a @system/peer@ with any further
+-- data member (it derives the same peer_id under another hash) is not it, however
+-- well it signs. The hash compared is the one RECOMPUTED from the candidate's data
+-- by the caller ('makeEntity'), never a hash the envelope claims for it.
+isIdentityEntity :: Entity -> Bool
+isIdentityEntity c =
+  entType c == "system/peer"
+    && case (bytesField c "public_key", textField c "key_type") of
+      (Just pk, Just kt) ->
+        authorContentHash peerIdentityFloorFormat "system/peer" (VMap [(VText "public_key", VBytes pk), (VText "key_type", VText kt)])
+          == Right (entHash c)
+      _ -> False
 
 -- | §4.6 step 3, identity binding: is @presented@ the peer-id derived from this
 -- Ed25519 @public_key@ in its key_type's canonical form (§1.5 / §7.4)? A presented

@@ -279,12 +279,36 @@ final class Post29Draft2Tests: XCTestCase {
         ])
     }
 
-    /// A first frame from `responder`; `extra` beside its peer, proof and signature.
+    /// A signature over `target` whose `signer` is `signerEntity`'s hash, made with `key` — it
+    /// VERIFIES whenever `signerEntity` carries `key`'s public key.
+    static func sigNaming(_ signerEntity: BuiltEntity, over target: [UInt8], key: Identity) throws -> BuiltEntity {
+        try Model.make(type: "system/signature", fields: [
+            ("target", .bytes(target)), ("signer", .bytes(signerEntity.hash)),
+            ("algorithm", .text("ed25519")), ("signature", .bytes(try key.sign(contentHash: target))),
+        ])
+    }
+
+    /// F170's decoy: EVERY property but the one under test. Same key and key_type as the
+    /// responder's identity, one extra data member (so another content hash, the same peer_id),
+    /// and ITS OWN signature over the proof (signer = the decoy's hash), which verifies. The only
+    /// thing it lacks is being the floor identity entity of its `{public_key, key_type}`.
+    static func signingDecoy(_ id: Identity) -> (BuiltEntity) throws -> [BuiltEntity] {
+        { proof in
+            let d = try decoyPeer(id)
+            return [d, try sigNaming(d, over: proof.hash, key: id)]
+        }
+    }
+
+    /// A first frame from `responder`; `extra` beside its peer, proof and signature, and
+    /// `extraFor(proof)` — entities built over the proof (a decoy's own signature).
     func firstFrame(_ responder: Identity, binding h: [UInt8], extra: [BuiltEntity] = [],
+                    extraFor: ((BuiltEntity) throws -> [BuiltEntity])? = nil, omitHonest: Bool = false,
                     peerEntity: BuiltEntity? = nil, signer: (BuiltEntity, Identity)? = nil) throws -> (bytes: [UInt8], proof: BuiltEntity) {
-        try Self.firstFrame(responder, binding: h, extra: extra, peerEntity: peerEntity, signer: signer)
+        try Self.firstFrame(responder, binding: h, extra: extra, extraFor: extraFor, omitHonest: omitHonest,
+                            peerEntity: peerEntity, signer: signer)
     }
     static func firstFrame(_ responder: Identity, binding h: [UInt8], extra: [BuiltEntity] = [],
+                           extraFor: ((BuiltEntity) throws -> [BuiltEntity])? = nil, omitHonest: Bool = false,
                            peerEntity: BuiltEntity? = nil, signer: (BuiltEntity, Identity)? = nil) throws -> (bytes: [UInt8], proof: BuiltEntity) {
         let now = UInt64(Date().timeIntervalSince1970 * 1000)
         let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
@@ -294,7 +318,9 @@ final class Post29Draft2Tests: XCTestCase {
         ])
         let proof = try Peer.sessionProof(role: "responder", peerID: responder.peerID, binding: h, declarations: hello.hash)
         var inc: [BuiltEntity] = [peerEntity ?? responder.peerEntity, proof]
-        if let (signerEntity, key) = signer {
+        if omitHonest {
+            inc = [proof]
+        } else if let (signerEntity, key) = signer {
             inc.append(try Model.make(type: "system/signature", fields: [
                 ("target", .bytes(proof.hash)), ("signer", .bytes(signerEntity.hash)),
                 ("algorithm", .text("ed25519")), ("signature", .bytes(try key.sign(contentHash: proof.hash))),
@@ -303,36 +329,77 @@ final class Post29Draft2Tests: XCTestCase {
         } else {
             inc.append(try responder.signatureEntity(target: proof.hash))
         }
-        return (try Wire.encodeEnvelope(root: hello, included: inc + extra), proof)
+        let built = try extraFor?(proof) ?? []
+        return (try Wire.encodeEnvelope(root: hello, included: inc + extra + built), proof)
     }
 
-    /// F160 item 3: a decoy `system/peer` (same key, an extra member — same peer_id, another
-    /// content hash) placed beside the honest one must not end the handshake, whichever is
-    /// examined first; the candidate returned is the honest one (the one the signature names).
-    /// Two `system/peer` entities are NOT refused.
+    /// F160 item 3 + DRAFT 3 (F170): a decoy `system/peer` carrying EVERY property but the one under
+    /// test — the responder's key and key_type, an extra data member (same peer_id, another content
+    /// hash) and its OWN signature over the proof (signer = the decoy's hash), which verifies —
+    /// placed beside the honest identity entity must not end the handshake, and the entity kept is
+    /// THE HONEST ONE, the floor hash of `{public_key, key_type}`. The decoy is planted with its hash
+    /// sorting BEFORE the honest one (the case a lowest-hash tie-break keeps the decoy) and AFTER
+    /// it, and with `included`'s iteration examining each first; the test asserts all four were
+    /// observed. Two `system/peer` entities are NOT refused.
     func testF160Item3DecoySystemPeerDoesNotEndTheHandshake() throws {
         let responder = local
+        let honest = responder.peerEntity.hash
         let h = [UInt8](repeating: 0x5C, count: 32)
         let seen = OrderSeen()
-        for i in 0..<trials {
-            let (bytes, _) = try firstFrame(responder, binding: h, extra: [try decoyPeer(responder)])
-            let env = try Wire.decodeEnvelope(bytes)
+        var sortedBefore = 0, sortedAfter = 0
+        var i = 0
+        // At least `trials`, and keep going (bounded) until both hash orders have been planted
+        // AND both iteration orders observed — the loop must wait on every order it asserts
+        // below, or the assertion fails on a run whose first `trials` happened not to mix
+        // (seen once on the merged tree, 2026-10-21, under the full suite).
+        while i < trials || ((sortedBefore == 0 || sortedAfter == 0
+                              || seen.decoyFirst == 0 || seen.honestFirst == 0) && i < 256) {
+            let (bytes, _) = try firstFrame(responder, binding: h, extraFor: Self.signingDecoy(responder))
+            let decoded = try Wire.decodeEnvelope(bytes)
+            // Re-home `included` at a capacity that varies by trial. Hashing is seeded per
+            // process, so at one capacity the honest key can sit in bucket 0 for the whole run,
+            // and then no decoy is ever iterated before it; the bucket layout moves with capacity.
+            var rehomed = [HashKey: Entity](minimumCapacity: 8 << (i % 6))
+            for (k, v) in decoded.included { rehomed[k] = v }
+            let env = Envelope(root: decoded.root, included: rehomed)
+            let peers = env.included.values.filter { $0.type == "system/peer" && Capability.peerIDOf($0) == responder.peerID }
+            XCTAssertEqual(peers.count, 2, "the frame carries the honest entity and the decoy (trial \(i))")
+            guard let decoy = peers.first(where: { !($0.contentHash?.elementsEqual(honest) ?? false) }),
+                  let dh = decoy.contentHash else { XCTFail("no decoy planted (trial \(i))"); i += 1; continue }
+            // The decoy's own signature is present and VERIFIES — every property but the floor hash.
+            XCTAssertTrue(Capability.signatureVerifies(target: env.included.values.first { $0.type == "system/protocol/connect/session-proof" }!.contentHash!,
+                                                       signerID: dh, publicKey: responder.publicKey, included: env.included),
+                          "the decoy's own signature over the proof verifies (trial \(i))")
+            if dh.lexicographicallyPrecedes(honest) { sortedBefore += 1 } else { sortedAfter += 1 }
             seen.note(env.included, candidate: { $0.type == "system/peer" && Capability.peerIDOf($0) == responder.peerID },
                       isDecoy: isJunk(responder.peerEntity))
             switch PeerClient.authenticateFirstFrame(env, expecting: responder.peerID, binding: h) {
             case let .authenticated(r):
-                XCTAssertEqual(r.contentHash, responder.peerEntity.hash, "F160.3/6: the satisfying candidate is the honest entity (trial \(i))")
+                XCTAssertEqual(r.contentHash, honest,
+                               "F170: the kept entity is the floor identity entity, not the decoy (trial \(i); decoy sorted \(dh.lexicographicallyPrecedes(honest) ? "before" : "after"))")
             case let .defect(d):
                 XCTFail("F160.3: a decoy system/peer ended the handshake (trial \(i)): \(d)")
             }
+            i += 1
         }
+        XCTAssertGreaterThan(sortedBefore, 0, "F170: no trial planted a decoy whose hash sorts before the honest one — the test asked nothing")
+        XCTAssertGreaterThan(sortedAfter, 0, "F170: no trial planted a decoy whose hash sorts after the honest one")
         seen.assertBoth("F160.3 decoy system/peer")
+        // Admitted control: no decoy → completes, keeping the honest entity.
+        let (plain, _) = try firstFrame(responder, binding: h)
+        guard case let .authenticated(r) = PeerClient.authenticateFirstFrame(try Wire.decodeEnvelope(plain), expecting: responder.peerID, binding: h) else {
+            return XCTFail("control: an honest first frame with no decoy was refused")
+        }
+        XCTAssertEqual(r.contentHash, honest, "control: the honest entity is kept")
     }
 
     /// F160 item 3's paired refusals: the three clauses must hold of ONE candidate. An identity
     /// that derives (the honest key, no signature of its own) beside a signature that verifies by
     /// a DIFFERENT entity (another key, which derives another peer_id) satisfies each clause
-    /// separately and is refused. And a decoy that is the signer itself (same key) is accepted.
+    /// separately and is refused. DRAFT 3 (F170): a same-key `system/peer` with an extra member is
+    /// NOT the identity entity, so a frame whose only verifying signature names it is refused
+    /// (DRAFT 2's build ACCEPTED it and returned the decoy) — and so is a frame carrying the decoy
+    /// and its signature alone, with the honest entity absent. No fallback.
     func testF160Item3TheThreeClausesHoldOfOneCandidate() throws {
         let responder = local
         let h = [UInt8](repeating: 0x5D, count: 32)
@@ -341,14 +408,25 @@ final class Post29Draft2Tests: XCTestCase {
             return XCTFail("identity by one entity, signature by another: accepted")
         }
         XCTAssertEqual(d, "no signature by the responder over its proof")
-        // Admitted pair: the signature names the decoy entity, which carries the same key — that
-        // candidate satisfies all three, so the frame passes, and it is THAT candidate returned.
+        // F170 refusal: the signature names the decoy (same key, extra member); the honest entity
+        // is carried but signs nothing. The decoy is not the identity entity → refused.
         let decoy = try decoyPeer(responder)
         let (byDecoy, _) = try firstFrame(responder, binding: h, signer: (decoy, responder))   // carries both peers
-        guard case let .authenticated(r) = PeerClient.authenticateFirstFrame(try Wire.decodeEnvelope(byDecoy), expecting: responder.peerID, binding: h) else {
-            return XCTFail("a same-key candidate the signature names was refused")
+        guard case let .defect(d2) = PeerClient.authenticateFirstFrame(try Wire.decodeEnvelope(byDecoy), expecting: responder.peerID, binding: h) else {
+            return XCTFail("F170: a signature naming a non-floor system/peer satisfied §4.7")
         }
-        XCTAssertEqual(r.contentHash, decoy.hash, "the candidate that satisfied the check is the one returned")
+        XCTAssertEqual(d2, "no signature by the responder over its proof")
+        // F170 refusal: only the decoy and its own verifying signature — no honest entity at all.
+        let (decoyOnly, _) = try firstFrame(responder, binding: h, extraFor: Self.signingDecoy(responder), omitHonest: true)
+        guard case .defect = PeerClient.authenticateFirstFrame(try Wire.decodeEnvelope(decoyOnly), expecting: responder.peerID, binding: h) else {
+            return XCTFail("F170: a decoy alone, signing for itself, satisfied §4.7")
+        }
+        // Admitted pair: the honest identity entity and its signature.
+        let (honestFrame, _) = try firstFrame(responder, binding: h, signer: (responder.peerEntity, responder))
+        guard case let .authenticated(r) = PeerClient.authenticateFirstFrame(try Wire.decodeEnvelope(honestFrame), expecting: responder.peerID, binding: h) else {
+            return XCTFail("the floor identity entity with its own signature was refused")
+        }
+        XCTAssertEqual(r.contentHash, responder.peerEntity.hash, "the candidate that satisfied the check is the one returned")
     }
 
     /// F160 item 6, end to end: a real initiator dials a raw responder whose first frame carries a
@@ -365,8 +443,11 @@ final class Post29Draft2Tests: XCTestCase {
                       let ch = await onBlockingThread({ SessionChannel.respond(s, budget: ByteBudget()) }) else { return false }
                 defer { ch.close() }
                 let me = try Identity(seed: responderSeed)
+                // F170: the decoy signs the proof for itself, so a peer that keeps the decoy
+                // (lowest hash, or first seen) records it — and then discards the response below,
+                // which is signed under the honest hash.
                 let (bytes, _) = try Post29Draft2Tests.firstFrame(me, binding: ch.binding,
-                                                                 extra: [try Post29Draft2Tests.decoyPeer(me)])
+                                                                 extraFor: Post29Draft2Tests.signingDecoy(me))
                 _ = ch.writeFrame(bytes)
                 guard case let .frame(ab) = try await readFrameBounded(ch, "authenticate") else { return false }
                 let aenv = try Wire.decodeEnvelope(ab)

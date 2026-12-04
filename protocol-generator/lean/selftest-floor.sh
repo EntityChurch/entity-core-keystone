@@ -377,7 +377,13 @@
 #         counted (the fail-OPEN caller-exclude row; five S10t 403 rows -> 400). Every group
 #         planted red (16 plants). PROOF_FLOOR 51 unchanged (the `canonSegs` theorem re-checked).
 #   1985  2026-10-20, K-33 follow-up: checkResourceScope is §5.2's pseudocode whole (+6 CRS rows).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1985}"
+#   1992  2026-10-21, post-0.8.3.29 DRAFT 3 F170: §4.7's candidate is the floor identity entity
+#         (+7 net in k33Cases' F160-3/F170 group: order-observed, signing-decoy antecedent, the
+#         signing decoy both orders kept-honest, signing-decoy-only refused both orders, its dial
+#         fails AT §4.7, the signing-decoy dial observed last; i3both/dlBoth superseded in place).
+#         Planted red: the DRAFT 2 "otherwise the first" fallback (3 fail), the floor-hash
+#         conjunct dropped (5 fail). PROOF_FLOOR 51 unchanged (no proof states the selection).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1992}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

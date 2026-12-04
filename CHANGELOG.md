@@ -9,6 +9,16 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed in ways that can break an existing caller
 
+- **Tier M1's five peers are built to the next draft of that amendment** (wording only, no ruling reversed):
+  - **A dialer accepts the responder's identity only as the identity entity**, the `system/peer` whose content hash is
+    derived from its own `{public_key, key_type}`. A responder whose first frame carries its key only in a
+    `system/peer` with any further member is refused, even when that entity's own signature over the proof verifies.
+    Before, each peer kept some satisfying `system/peer` (the first, or the lowest hash) and could record a planted one.
+  - **A signature an operation carries in `included`, whose slot already holds a different verifying signature, is
+    skipped and the operation succeeds**; a write that names that slot is still `400 signature_path_conflict`.
+- Measured at the 912-check set `23552437…`: **0F on all five** (`458P/338W/0F/116S`, `lean`
+  `459P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
+
 - **Tier M1's five peers are built to spec `0.8.3.29`** (unreleased) **and to the first proposed amendment to it:**
   - **Any signature by the named signer that verifies satisfies a check** — the request's, each chain link's and
     constituent's, the session proof in both directions, a response's, and a delivered grant's. A third party who adds a

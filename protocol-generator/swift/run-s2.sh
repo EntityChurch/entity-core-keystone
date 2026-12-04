@@ -28,6 +28,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# UNCHANGED at 506 (2026-10-21, post-0.8.3.29 DRAFT 3 F170): three Post29Draft2Tests changed in
+# place — the §4.7 decoy now signs the proof for itself (signer = its own hash), is planted sorted
+# before and after the honest entity (both asserted seen), and the kept entity must be the floor
+# identity entity; a signature naming a non-floor `system/peer` is now REFUSED. Plants (no floor
+# guard + lowest hash; no floor guard + first seen) each reddened all three.
 # RAISED 491 -> 505 (2026-10-20, K-33-1/K-34/K-35-1: 0.8.3.29 + post-0.8.3.29 DRAFT 2), then 506 (the K-33 follow-up: checkResourceScope derives its subject from effectiveTargets, §5.2). +12
 # Post29Draft2Tests (F157+F164 admission; F159 request / chain link / multi-sig constituent,
 # F160.4 response, F160.2 the §4.6 proof — each with a non-verifying decoy, 24 trials, both

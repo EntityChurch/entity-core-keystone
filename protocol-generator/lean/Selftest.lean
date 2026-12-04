@@ -9342,6 +9342,26 @@ def k33Dial (pa pb : EntityCore.Peer.Peer) (edit : Envelope → Envelope) :
   | some (.ok d) => pure (some d)
   | _ => pure none
 
+/-- `k33Dial`, keeping WHY a dial ended (`none` = it never answered within the bound). -/
+def k33DialE (pa pb : EntityCore.Peer.Peer) (edit : Envelope → Envelope) :
+    IO (Option (Except EntityCore.Transport.DialError EntityCore.Transport.Dialed)) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection pb s (firstFrameEdit := edit)) .dedicated
+  within 8000 (EntityCore.Transport.dial pa port pb.localPeer)
+
+/-- `included` in ECF key order (every key a 33-byte content hash, so byte-lexicographic):
+the order the wire delivers it in, so a list position IS the order a reader iterates. -/
+def k33Ecf (inc : List (ByteArray × Entity)) : List (ByteArray × Entity) :=
+  (inc.toArray.qsort (fun a b => k33Lt a.1 b.1)).toList
+
+/-- `e`'s position in `inc` (999 = absent): which of two candidates a reader meets first. -/
+def k33Pos (inc : List (ByteArray × Entity)) (e : Entity) : Nat :=
+  (inc.findIdx? (fun kv => baEq kv.1 e.hash)).getD 999
+
 set_option maxRecDepth 16000 in
 def k33Cases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
@@ -9561,28 +9581,64 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
   let f4first := named ((rForged.hash, rForged) :: rGen)
   let f4last := named (rGen ++ [(rForged.hash, rForged)])
   let f4only := named [(rForged.hash, rForged)]
-  -- ══ F160 item 3 (DRAFT 2): §4.7 — one condition over ONE candidate.
+  -- ══ F160 item 3 (DRAFT 2) + DRAFT 3 (F170): §4.7 — ONE condition over ONE candidate, and
+  -- the candidate is THE identity entity: a system/peer whose content hash is the floor hash
+  -- of its own {public_key, key_type} (§4.5a item 1a).
   -- PLANT K33-F160-3: authenticateResponderFrame selects the first system/peer deriving the
-  -- dialed peer, then judges its key_type and signature — the decoy-first row is refused.
+  -- dialed peer, then judges its key_type and signature — the decoy-first rows are refused.
+  -- PLANT K33-F170a: the floor-hash conjunct dropped (any satisfying candidate, first found) —
+  -- the SIGNING decoy sorted first is kept, and the signing-decoy-only frame passes.
+  -- PLANT K33-F170b: DRAFT 2's tie-break reinstated ("the floor identity when one satisfies,
+  -- OTHERWISE THE FIRST") — the signing-decoy-only frame passes, and records the decoy.
   let (sc, first?) ← peerSession peer
   let first := first?.getD default
   let h := sc.binding
   let honest := peer.identity.peerEntity
   let fProof := (EntityCore.Peer.theSessionProof first).getD default
   let fSig := (first.included.filter (fun kv => kv.2.typ == "system/signature")).map (·.2)
+  let proofSig := (fSig.find? (fun s => match bytesField s "target" with
+    | some t => baEq t fProof.hash | none => false)).getD default
   let noPeers := first.included.filter (fun kv => kv.2.typ != "system/peer")
   let arf (inc : List (ByteArray × Entity)) :=
     EntityCore.Peer.authenticateResponderFrame { first with included := inc } lp h
   let chosenIs (r : Except String Entity) (e : Entity) : Bool :=
     match r with | .ok p => baEq p.hash e.hash | .error _ => false
+  let refused (r : Except String Entity) : Bool := match r with | .error _ => true | .ok _ => false
   let dFirst := k33Decoy honest true
   let dLast := k33Decoy honest false
-  let i3first := arf ([(dFirst.hash, dFirst), (honest.hash, honest)] ++ noPeers)
-  let i3last := arf ([(honest.hash, honest), (dLast.hash, dLast)] ++ noPeers)
+  -- the SIGNING decoy's own signature over the proof: signer = the decoy's hash, the same key,
+  -- so it verifies — the decoy then carries EVERY property of the identity entity but one,
+  -- the floor hash (an extra data member: another content hash, the same peer_id).
+  let dSigF := k33Reattr proofSig dFirst.hash
+  let dSigL := k33Reattr proofSig dLast.hash
+  let i3firstInc := k33Ecf ([(dFirst.hash, dFirst), (honest.hash, honest)] ++ noPeers)
+  let i3lastInc := k33Ecf ([(honest.hash, honest), (dLast.hash, dLast)] ++ noPeers)
+  let i3first := arf i3firstInc
+  let i3last := arf i3lastInc
   let i3plain := arf first.included
-  -- a decoy whose OWN copied signature verifies (two candidates satisfy): the honest one is kept
-  let dSig := k33Reattr (fSig.head?.getD default) dFirst.hash
-  let i3both := arf ([(dFirst.hash, dFirst), (dSig.hash, dSig), (honest.hash, honest)] ++ noPeers)
+  let sgFirstInc := k33Ecf ([(dFirst.hash, dFirst), (dSigF.hash, dSigF), (honest.hash, honest)] ++ noPeers)
+  let sgLastInc := k33Ecf ([(dLast.hash, dLast), (dSigL.hash, dSigL), (honest.hash, honest)] ++ noPeers)
+  let sgFirst := arf sgFirstInc
+  let sgLast := arf sgLastInc
+  -- the order each row was ACTUALLY iterated in (the grind can fail; this does not trust it)
+  let obsFirst := k33Pos i3firstInc dFirst < k33Pos i3firstInc honest
+    && k33Pos sgFirstInc dFirst < k33Pos sgFirstInc honest
+  let obsLast := k33Pos i3lastInc dLast > k33Pos i3lastInc honest
+    && k33Pos sgLastInc dLast > k33Pos sgLastInc honest && k33Pos sgLastInc honest != 999
+  -- antecedent: the signing decoy has every property but the floor hash — so a row that keeps
+  -- the honest entity is answering the one property under test, not a weaker decoy
+  let decoyHasAllBut (d dSig : Entity) (inc : List (ByteArray × Entity)) : Bool :=
+    !baEq d.hash honest.hash
+    && !baEq (EntityCore.Identity.peerEntityOfPubkey ((bytesField d "public_key").getD default)).hash d.hash
+    && EntityCore.Identity.peerIdOf d == some lp
+    && textField d "key_type" == some "ed25519"
+    && (inc.any (fun kv => baEq kv.1 dSig.hash))
+    && EntityCore.Peer.signatureVerifies { first with included := inc } fProof.hash d.hash d
+  let antF := decoyHasAllBut dFirst dSigF sgFirstInc
+  let antL := decoyHasAllBut dLast dSigL sgLastInc
+  -- the case DRAFT 2's fallback got wrong: ONLY the signing decoy, no honest entity -> refused
+  let sgOnlyF := arf (k33Ecf ([(dFirst.hash, dFirst), (dSigF.hash, dSigF)] ++ noPeers))
+  let sgOnlyL := arf (k33Ecf ([(dLast.hash, dLast), (dSigL.hash, dSigL)] ++ noPeers))
   -- a decoy with a key_type nobody verifies, sorted first
   let dKt := make "system/peer" (.map [(.text "public_key", .bytes peer.identity.publicKey), (.text "key_type", .text "x-none")])
   let i3kt := arf ([(dKt.hash, dKt), (honest.hash, honest)] ++ noPeers)
@@ -9599,23 +9655,36 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
   let pa ← EntityCore.Peer.create (openGrants := false) (conformance := true)
   let pb ← EntityCore.Peer.create (openGrants := true) (conformance := true)
   let hb := pb.identity.peerEntity
-  let addDecoy (withSig : Bool) (sortFirst : Bool) (e : Envelope) : Envelope :=
-    let d := k33Decoy hb sortFirst
+  let dbF := k33Decoy hb true
+  let dbL := k33Decoy hb false
+  let addDecoy (d : Entity) (withSig : Bool) (dropHonest : Bool) (e : Envelope) : Envelope :=
     let sigs := (e.included.filter (fun kv => kv.2.typ == "system/signature")).map (·.2)
     let copies : List (ByteArray × Entity) :=
       if withSig then sigs.map (fun s => let c := k33Reattr s d.hash; (c.hash, c)) else []
-    { e with included := e.included ++ ((d.hash, d) :: copies) }
-  let dialRow (edit : Envelope → Envelope) : IO (Bool × Bool) := do
+    let kept := if dropHonest then e.included.filter (fun kv => !baEq kv.1 hb.hash) else e.included
+    { e with included := kept ++ ((d.hash, d) :: copies) }
+  -- (established, recorded the honest identity, the decoy met BEFORE the honest one in the
+  -- frame the initiator actually checked — `Dialed.firstFrame`, as decoded off the wire)
+  let dialRow (d : Entity) (edit : Envelope → Envelope) : IO (Bool × Bool × Bool) := do
     match ← k33Dial pa pb edit with
-    | some d =>
-      let recd := baEq d.responder.hash hb.hash && d.responderId == pb.localPeer
-      let _ ← within 5000 d.close
-      pure (true, recd)
-    | none => pure (false, false)
-  let (dlFirstOk, dlFirstRec) ← dialRow (addDecoy false true)
-  let (dlLastOk, dlLastRec) ← dialRow (addDecoy false false)
-  let (dlBothOk, dlBothRec) ← dialRow (addDecoy true true)
-  let (dlPlainOk, dlPlainRec) ← dialRow id
+    | some dd =>
+      let recd := baEq dd.responder.hash hb.hash && dd.responderId == pb.localPeer
+      let inc := dd.firstFrame.included
+      let before := k33Pos inc d < k33Pos inc hb
+      let _ ← within 5000 dd.close
+      pure (true, recd, before)
+    | none => pure (false, false, false)
+  let (dlFirstOk, dlFirstRec, dlFirstBefore) ← dialRow dbF (addDecoy dbF false false)
+  let (dlLastOk, dlLastRec, dlLastBefore) ← dialRow dbL (addDecoy dbL false false)
+  let (dsFirstOk, dsFirstRec, dsFirstBefore) ← dialRow dbF (addDecoy dbF true false)
+  let (dsLastOk, dsLastRec, dsLastBefore) ← dialRow dbL (addDecoy dbL true false)
+  let (dlPlainOk, dlPlainRec, _) ← dialRow dbF id
+  -- only the signing decoy on the wire: §4.7 itself refuses (a `.responder` reason), not a
+  -- later discard of an answer signed under the honest hash (which is what keeping it gives)
+  let dsOnlyAt47 ← match ← k33DialE pa pb (addDecoy dbF true true) with
+    | some (.error (.responder _)) => pure true
+    | some (.ok dd) => do let _ ← within 5000 dd.close; pure false
+    | _ => pure false
   -- (F160 item 5 — no core helper returns ONE candidate — is checked by the build: the two
   -- removed names no longer exist; `signatureVerifies` is the one predicate.)
   pure [
@@ -9729,22 +9798,34 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
     (s!"K33 F160-4 a response: a forged signature by the peer asked, first -> accepted ({f4first})", f4first, true),
     (s!"K33 F160-4 ... last -> accepted ({f4last})", f4last, true),
     (s!"K33 F160-4 paired: only the forged signature -> discarded ({f4only})", !f4only, true),
+    (s!"K33 F160-3/F170 order observed: each decoy met BEFORE the honest entity in its 'first' rows ({obsFirst}) and AFTER it in its 'last' rows ({obsLast})",
+      obsFirst && obsLast, true),
     (s!"K33 F160-3 §4.7: a same-key decoy system/peer FIRST -> authenticated, the honest one chosen ({chosenIs i3first honest})",
       chosenIs i3first honest, true),
     (s!"K33 F160-3 ... the decoy LAST -> authenticated, the honest one chosen ({chosenIs i3last honest})", chosenIs i3last honest, true),
-    (s!"K33 F160-3 antecedent: the real first frame -> the honest one ({chosenIs i3plain honest})", chosenIs i3plain honest, true),
-    (s!"K33 F160-3 two candidates satisfy (the decoy's own copied signature verifies): the honest one is kept (F170) ({chosenIs i3both honest})",
-      chosenIs i3both honest, true),
+    (s!"K33 F160-3 admitted control: the real first frame -> the honest one ({chosenIs i3plain honest})", chosenIs i3plain honest, true),
+    (s!"K33 F170 antecedent: the signing decoy has every property but the floor hash — same peer_id, ed25519, its own signature over the proof present and verifying (first {antF}, last {antL})",
+      antF && antL, true),
+    (s!"K33 F170 a signing decoy sorted FIRST -> authenticated, the floor identity kept ({chosenIs sgFirst honest})",
+      chosenIs sgFirst honest, true),
+    (s!"K33 F170 ... sorted LAST -> authenticated, the floor identity kept ({chosenIs sgLast honest})",
+      chosenIs sgLast honest, true),
+    ("K33 F170 ONLY the signing decoy, no honest entity (decoy hash below the honest one) -> refused (DRAFT 2's 'otherwise the first' kept it)",
+      refused sgOnlyF, true),
+    ("K33 F170 ... the decoy hash above the honest one -> refused", refused sgOnlyL, true),
     (s!"K33 F160-3 a decoy with an unverifiable key_type, first -> the honest one ({chosenIs i3kt honest})", chosenIs i3kt honest, true),
     ("K33 F160-3 guard: identity by one entity and signature by ANOTHER -> refused (the three hold of ONE candidate)",
-      (match i3split with | .error _ => true | .ok _ => false), true),
-    ("K33 F160-3 paired: only the decoy, no signature names it -> refused",
-      (match i3none with | .error _ => true | .ok _ => false), true),
-    (s!"K33 F160-6 a dial whose responder carries a decoy sorted FIRST establishes ({dlFirstOk}) and records the honest identity ({dlFirstRec})",
-      dlFirstOk && dlFirstRec, true),
-    (s!"K33 F160-6 ... the decoy sorted LAST ({dlLastOk}, {dlLastRec})", dlLastOk && dlLastRec, true),
-    (s!"K33 F160-6 ... the decoy with its own verifying signature, sorted first ({dlBothOk}) records the honest identity ({dlBothRec})",
-      dlBothOk && dlBothRec, true),
+      refused i3split, true),
+    ("K33 F160-3 paired: only the decoy, no signature names it -> refused", refused i3none, true),
+    (s!"K33 F160-6 a dial whose responder carries a decoy, observed FIRST ({dlFirstBefore}), establishes ({dlFirstOk}) and records the honest identity ({dlFirstRec})",
+      dlFirstOk && dlFirstRec && dlFirstBefore, true),
+    (s!"K33 F160-6 ... the decoy observed LAST ({!dlLastBefore}): {dlLastOk}, {dlLastRec}", dlLastOk && dlLastRec && !dlLastBefore, true),
+    (s!"K33 F160-6/F170 ... the decoy with its own verifying signature, observed FIRST ({dsFirstBefore}): establishes ({dsFirstOk}), records the honest identity ({dsFirstRec})",
+      dsFirstOk && dsFirstRec && dsFirstBefore, true),
+    (s!"K33 F160-6/F170 ... observed LAST ({!dsLastBefore}): establishes ({dsLastOk}), records the honest identity ({dsLastRec})",
+      dsLastOk && dsLastRec && !dsLastBefore, true),
+    (s!"K33 F170 a dial whose responder carries ONLY the signing decoy fails AT §4.7 (a responder reason), no session ({dsOnlyAt47})",
+      dsOnlyAt47, true),
     (s!"K33 F160-6 antecedent: a plain dial ({dlPlainOk}, {dlPlainRec})", dlPlainOk && dlPlainRec, true) ]
 
 

@@ -14,6 +14,8 @@
 --   F160 item 1   the class rule: the request signature, multi-sig constituents, the
 --                 session proof (§4.6), every signature check — signatureVerifies
 --   F160 item 3   §4.7: one candidate system/peer satisfies all three; a decoy first
+--                 (DRAFT 3 F170: the candidate is the identity entity — a decoy that
+--                 signs the proof itself is never kept, in either order)
 --   F160 item 4   the EXECUTE_RESPONSE arm: signatureVerifies over the root
 --   F160 item 6   the identity recorded is the candidate that satisfied the check
 --   D-15          canonicalize normalizes first; entity://{p}/x answers as /{p}/x
@@ -45,7 +47,7 @@ import EntityCore.Capability
   , verifyCapabilityChain
   )
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (Identity (..), peerIdOf, signEntity, signatureVerifies)
+import EntityCore.Identity (Identity (..), isIdentityEntity, peerIdOf, signEntity, signatureVerifies)
 import EntityCore.Model
 import EntityCore.Peer
 import EntityCore.SeedPolicy (SeedPolicy (..))
@@ -307,34 +309,61 @@ spec = describe "K-33/K-34/K-35: 0.8.3.29 + post-0.8.3.29 DRAFT 2" $ do
       [a, b, c] `shouldBe` [200, 200, 401]
 
   -- ── F160 items 3 and 6 ───────────────────────────────────────────────────
-  describe "F160 items 3/6 (DRAFT 2 §4.7): one system/peer satisfies all three; the one recorded" $ do
-    it "(F160-3a) a decoy system/peer (same key, extra member: same peer_id, other hash) first AND last -> passes, recording the honest entity" $ do
+  describe "F160 items 3/6 (DRAFT 3 §4.7, F170): the candidate is the identity entity; the one recorded" $ do
+    -- The decoy carries EVERY property but the one under test: the honest key and
+    -- key_type (so the same peer_id), an extra data member (so another content
+    -- hash), and ITS OWN VERIFYING signature over the proof (signer = the decoy's
+    -- hash). The one property it lacks is F170's: its hash is not the floor hash of
+    -- its own {public_key, key_type}. A decoy that signs nothing (the DRAFT 2 row)
+    -- is refused by the signature clause alone and cannot see F170.
+    let decoyOf p =
+          let me = idPeerEntity (peerIdentity p)
+              d = withFields me [(VText "x", VUInt 1)]
+           in (me, d, (peerIdentity p) {idIdentityHash = entHash d, idPeerEntity = d})
+        proofOf env = [e | (_, e) <- envIncluded env, entType e == "system/protocol/connect/session-proof"]
+        pos h l = lookup h (zip (map fst l) [0 :: Int ..])
+        recorded = fmap (\rm -> (remotePeerId rm, remoteIdentity rm, entHash (remotePeerEntity rm)))
+    it "(F160-3a) a decoy that derives the peer_id AND signs the proof, planted first AND last -> passes, recording the honest derived entity; no decoy -> passes" $ do
       p <- createPeer (BS.replicate 32 0x71) SeedPolicyStandard False
       env <- responderFirstFrame p ChanEcs testBinding
-      let me = idPeerEntity (peerIdentity p)
-          decoy = withFields me [(VText "x", VUInt 1)]
-          with arrange = env {envIncluded = arrange (envIncluded env)}
-          rs =
-            [ verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) (with (inc decoy :))
-            , verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) (with (++ [inc decoy]))
-            ]
-      ( (peerIdOf decoy == Just (peerLocal p), entHash decoy /= entHash me)
-        , [fmap (\rm -> (remotePeerId rm, remoteIdentity rm, entHash (remotePeerEntity rm))) r | r <- rs]
+      let (me, decoy, decoyId) = decoyOf p
+          proof = case proofOf env of (pr : _) -> pr; [] -> makeEntity "no-proof" (VMap [])
+          decoySig = signEntity decoyId proof
+          planted = [inc decoy, inc decoySig]
+          orders = [planted ++ envIncluded env, envIncluded env ++ planted]
+          verifyIn l = verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) env {envIncluded = l}
+      -- the decoy has every property but F170's
+      ( ( peerIdOf decoy == Just (peerLocal p)
+        , bytesField decoy "public_key" == bytesField me "public_key"
+        , entHash decoy /= entHash me
+        , signatureVerifies (entHash proof) (entHash decoy) decoy planted
+        , (isIdentityEntity me, isIdentityEntity decoy)
         )
-        `shouldBe` ((True, True), replicate 2 (Right (peerLocal p, entHash me, entHash me)))
-    it "(F160-3b) the decoy alone (it signed nothing) -> refused; an identity that derives beside a signature by a DIFFERENT entity -> refused" $ do
+        -- both orders were actually observed: decoy before the honest entity, then after
+        , [(<) <$> pos (entHash decoy) l <*> pos (entHash me) l | l <- orders]
+        -- the admitted control, then both decoy orders: the honest entity is kept
+        , recorded (verifyIn (envIncluded env))
+        , map (recorded . verifyIn) orders
+        )
+        `shouldBe` ( (True, True, True, True, (True, False))
+                   , [Just True, Just False]
+                   , Right (peerLocal p, entHash me, entHash me)
+                   , replicate 2 (Right (peerLocal p, entHash me, entHash me))
+                   )
+    it "(F160-3b) the signing decoy ALONE (honest system/peer and its signature removed) -> refused; an identity that derives beside a signature by a DIFFERENT entity -> refused" $ do
       p <- createPeer (BS.replicate 32 0x72) SeedPolicyStandard False
       env <- responderFirstFrame p ChanEcs testBinding
-      let me = idPeerEntity (peerIdentity p)
-          decoy = withFields me [(VText "x", VUInt 1)]
-          noHonest = [e | e <- envIncluded env, fst e /= entHash me] ++ [inc decoy]
+      let (me, decoy, decoyId) = decoyOf p
+          proofs = proofOf env
+          nonPeer = [e | e <- envIncluded env, entType (snd e) /= "system/signature", fst e /= entHash me]
+          -- every property but F170's, and no identity entity beside it
+          decoyAlone = nonPeer ++ [inc decoy] ++ [inc (signEntity decoyId pr) | pr <- proofs]
           -- a stranger's system/peer signs the proof: the signature verifies by an
           -- entity that does not derive the dialed peer_id, and the deriving one
           -- (the decoy) signed nothing — two halves by two candidates
-          proofs = [e | (_, e) <- envIncluded env, entType e == "system/protocol/connect/session-proof"]
-          split = [e | e <- envIncluded env, entType (snd e) /= "system/signature", fst e /= entHash me] ++ [inc decoy, (idIdentityHash stranger, idPeerEntity stranger)] ++ [inc (signEntity stranger pr) | pr <- proofs]
+          split = nonPeer ++ [inc decoy, (idIdentityHash stranger, idPeerEntity stranger)] ++ [inc (signEntity stranger pr) | pr <- proofs]
           isLeft' = either (const True) (const False)
-      ( isLeft' (verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) env {envIncluded = noHonest})
+      ( isLeft' (verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) env {envIncluded = decoyAlone})
         , isLeft' (verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) env {envIncluded = split})
         , isLeft' (verifyResponderFrame ChanEcs testBinding (Just (peerLocal p)) env)
         )

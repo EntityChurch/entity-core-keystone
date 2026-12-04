@@ -927,11 +927,16 @@ then judged its `key_type` and its signature, so a decoy — the same key with a
 member, so the same `peer_id` under another content hash — examined first ended the handshake.
 Two `system/peer` entities in one frame are not refused (§4.4's "exactly one" is the proof).
 
-**Which candidate is recorded when two satisfy all three** (keystone F170 — the text does not
-say): the one whose content hash is the identity rebuilt from its own `{public_key, key_type}`
-(`peerEntityOfPubkey`) when one is, else the first satisfying one. Every satisfying candidate
-derives the dialed `peer_id` and verifies under the same key, so the `peer_id` recorded is one
-value whichever is kept. -/
+**DRAFT 3 (F170) — the candidate is THE identity entity.** *"some `system/peer` in `included`
+whose content hash is the floor hash of its own `{public_key, key_type}` (§4.5a item 1a), with
+`peer_id_of` …"*: the floor-hash condition is a FOURTH conjunct of the one condition, not a
+tie-break among satisfying candidates. A `system/peer` with any further data member derives the
+same `peer_id` under another hash and is NOT the identity entity, even when its own signature
+over the proof verifies — so at most one candidate per key satisfies, and item 6's reader has one
+entity to take. Until DRAFT 3 this kept the floor-hash candidate when one satisfied, **otherwise
+the first satisfying one** — so a frame carrying only a same-key decoy with its own verifying
+signature passed, and the session recorded the decoy (every later response, signed under the
+honest hash, then discarded). That fallback is gone: no floor identity, no pass. -/
 def authenticateResponderFrame (env : Envelope) (dialed : String) (h : ByteArray)
     (channel : EntityCore.Channel.Binding := .ecs) : Except String Entity := Id.run do
   -- (1) the root is a hello
@@ -947,18 +952,22 @@ def authenticateResponderFrame (env : Envelope) (dialed : String) (h : ByteArray
   -- (5′) its `channel` names the binding the initiator dialed, and its `declarations` is
   -- the content hash of the `hello` it arrived with (0.8.3.27)
   if let some fault := proofChannelDeclarationsFault proof env.root channel then return .error fault
-  -- (3)+(4)+(6), ONE condition over ONE candidate (F160 item 3): peer_id_of the candidate is
-  -- the dialed peer, its key_type is one this initiator can verify, and a signature over the
-  -- proof by THAT entity's content hash verifies against THAT entity's key.
-  let sat := (includedOfType env "system/peer").filter (fun p =>
-    EntityCore.Identity.peerIdOf p == some dialed
-    && textField p "key_type" == some "ed25519"
+  -- (3)+(4)+(6), ONE condition over ONE candidate (F160 item 3, DRAFT 3 F170): the candidate
+  -- IS the identity entity — its content hash is the floor hash of its own `{public_key,
+  -- key_type}` (§4.5a item 1a; `peerEntityOfPubkey` is that entity for the one key_type this
+  -- initiator verifies) — its peer_id_of is the dialed peer, its key_type is one this initiator
+  -- can verify, and a signature over the proof by THAT entity's content hash verifies against
+  -- THAT entity's key. No fallback: a candidate that is not the floor identity never satisfies.
+  let isFloorIdentity (p : Entity) : Bool := match bytesField p "public_key" with
+    | some k => baEq (EntityCore.Identity.peerEntityOfPubkey k).hash p.hash
+    | none => false
+  let chosen := (includedOfType env "system/peer").find? (fun p =>
+    textField p "key_type" == some "ed25519"
+    && isFloorIdentity p
+    && EntityCore.Identity.peerIdOf p == some dialed
     && signatureVerifies env proof.hash p.hash p)
-  let chosen := (sat.find? (fun p => match bytesField p "public_key" with
-      | some k => baEq (EntityCore.Identity.peerEntityOfPubkey k).hash p.hash
-      | none => false)).orElse (fun _ => sat.head?)
   let some sysPeer := chosen
-    | return .error "no system/peer that derives the dialed peer, has a verifiable key_type and verifies the proof's signature"
+    | return .error "no system/peer that is the floor identity entity, derives the dialed peer, has a verifiable key_type and verifies the proof's signature"
   -- (7) the hello's peer_id equals the proof's and is canonical
   if textField env.root "peer_id" != some dialed then return .error "hello names another peer"
   if !EntityCore.PeerId.isCanonicalPeerId dialed then return .error "hello peer_id not canonical"

@@ -56,6 +56,24 @@ let peer_id_of (peer : Model.entity) : string option =
   | Some 0x01, Some pk -> Some (peer_id_of_pubkey pk)
   | _ -> None
 
+(* [is_identity_entity peer] is §4.5a item 1a's derive-to-meet identity entity, as
+   post-0.8.3.29 DRAFT 3 (F170) makes §4.7's candidate: a system/peer "whose content hash
+   is the floor hash of its own {public_key, key_type}". The entity is REBUILT from that
+   candidate's own two fields under the floor format (Model.make is ecfv1-sha256) and the
+   hashes compared: a system/peer with any further data member derives the same peer_id
+   under another hash and is not the identity entity. Absent either field: false.
+   PLANT P-F170: drop this guard at Peer.verify_first_frame -> m1_post29 "F170" rows red. *)
+let is_identity_entity (peer : Model.entity) : bool =
+  String.equal peer.Model.typ "system/peer"
+  &&
+  match Model.field peer "public_key", Model.field peer "key_type" with
+  | Some (Cbor.Bytes _ as pk), Some (Cbor.Text _ as kt) ->
+      let rebuilt =
+        Model.make ~typ:"system/peer" (Cbor.Map [ (Cbor.Text "public_key", pk); (Cbor.Text "key_type", kt) ])
+      in
+      String.equal rebuilt.Model.hash peer.Model.hash
+  | _ -> false
+
 (* [binds_peer_id presented public_key] is §4.6 step 3 (0.8.3.21): "derives and
    compares in the one form". §1.5 admits one peer-id per identity, so the binding is
    BYTE EQUALITY with the canonical derivation. A non-canonical spelling never

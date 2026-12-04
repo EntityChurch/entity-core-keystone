@@ -18,6 +18,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A PROBE COUNT IS NOT A SYMBOL COUNT, AND A DIFFERENTIAL IS SILENT ABOUT EXACTLY THE SURFACE IT DOES NOT DRIVE
 - A LEAK PROBE MUST CROSS THE PUBLIC BOUNDARY ONLY — the shipped test binaries' leak output is the HARNESS's and reads exactly like the library's
 - Conformance-green can be vacuous
+- A DECOY THAT LACKS A PROPERTY THE CHECK ALREADY TESTS IS REFUSED FOR THAT PROPERTY, SO THE ROW NEVER REACHES THE ONE UNDER TEST — at all five M1 peers and at the reference
+- AN ORDER-OBSERVATION LOOP MUST BE BOUNDED ON EVERY ORDER IT ASSERTS — AND A PER-PROCESS HASH SEED CAN MAKE ONE ORDER UNREACHABLE AT ONE CAPACITY
 - A PROBE THAT FORWARDS MATERIAL IT DID NOT AUTHOR MUST VERIFY THAT MATERIAL AGAINST ITS OWN KEY, OR A SLICING BUG AND A PEER DEFECT ARE THE SAME OBSERVATION
 - A PREDICATE TEST BUILT ONLY FROM DENY CASES IS INDISTINGUISHABLE FROM ONE ASSERTING `False == False` — AND THE FIXTURE IS WHERE IT BREAKS, NOT THE PREDICATE
 - A GATE THAT PROVES EVERY WRITE AND NEVER READS BACK THROUGH THE SURFACE UNDER TEST HAS MEASURED HALF A FEATURE — and the missing half is the half the feature is FOR
@@ -166,6 +168,27 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   bytes/pass) and only then against HEAD (0 · 0.00). A detector that has never fired has
   measured nothing — and the RSS instrument needed its OWN control, because the ASan control
   validates ASan and says nothing about RSS sensitivity.
+
+- **A DECOY THAT LACKS A PROPERTY THE CHECK ALREADY TESTS IS REFUSED FOR THAT PROPERTY, SO THE ROW NEVER REACHES THE
+  ONE UNDER TEST — at all five M1 peers and at the reference (2026-10-21).** Every §4.7 decoy test in M1 (and go's
+  own unit and wire rows) planted a same-key `system/peer` that **signed nothing**. The signature clause refused it
+  before the question F170 asks (which satisfying entity is kept) could arise, so all five were green while four
+  kept the first satisfying entity, one the lowest hash, and one fell back to the first. Rebuilt with a decoy that
+  signs the proof itself, the planted defect turned each red. **Rule (go stated it first, we adopt it): an
+  adversarial input carries every property but the one under test**, and the fixture ASSERTS those properties (the
+  decoy's own signature verifies, its `peer_id` matches) so a fixture that silently loses one fails as a fixture.
+  **Enforcement point:** those precondition assertions, now in each peer's F170 test; there is no cross-peer gate
+  for the rule yet.
+- **AN ORDER-OBSERVATION LOOP MUST BE BOUNDED ON EVERY ORDER IT ASSERTS — AND A PER-PROCESS HASH SEED CAN MAKE ONE
+  ORDER UNREACHABLE AT ONE CAPACITY (2026-10-21).** swift's rebuilt F170 test passed for its builder and six times
+  in isolation, then failed on the merged tree's full suite: *"no trial examined the decoy first"*. Its loop ran
+  until both HASH orders were planted, never until both ITERATION orders were seen. And Swift seeds hashing per
+  process, so at a fixed dictionary capacity the honest key can sit in bucket 0 for the whole run, where no decoy is
+  ever iterated before it — more trials cannot help. Fixed: the loop waits on all four orders, and each trial
+  re-homes `included` at a capacity that varies with the trial. **The re-run of every merged suite on the merged
+  tree (COHORT-SWEEPS) is what caught it** — the builder's own green run was a single draw. **Enforcement point:**
+  that re-run; the other fixed-count `assertBoth` loops in the same file carry the same per-process exposure and
+  are not yet changed.
 
 - **Conformance-green can be vacuous.** A rejection-only oracle category lets a fail-closed
   peer pass without implementing the primitive — and a non-core category never gates. The

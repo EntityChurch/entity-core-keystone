@@ -288,16 +288,20 @@ Selftest `k33Cases`, one group per ruling, each planted red. What was built:
   permission_denied`), nothing bound anywhere. The store's slot test (`Store.verifiesAtSlot`)
   already compared the target. Ingestion unchanged (`bindCarriedSignatures` skips).
 
-### A-LEAN-K33-1 — two candidates satisfy §4.7 and the session must record one → **OPEN (chosen; = keystone F170)**
+### A-LEAN-K33-1 — two candidates satisfy §4.7 and the session must record one → **RESOLVED (post-0.8.3.29 DRAFT 3, F170)**
 DRAFT 2 F160 item 6: *"A reader downstream of the check … takes the candidate that satisfied the
-check"* — and item 3 lets more than one satisfy: a decoy `system/peer` with the honest key and an
+check"* — and item 3 let more than one satisfy: a decoy `system/peer` with the honest key and an
 extra data member, plus a copy of the honest signature re-attributed to the decoy's hash, satisfies
-all three clauses (Ed25519 signs the target, not the `signer` field). The text does not say which
-is recorded. **Chosen here:** the candidate whose content hash is the identity rebuilt from its own
-`{public_key, key_type}` (`peerEntityOfPubkey`) when one is, else the first satisfying one. It is
-not cosmetic: this peer verifies every later response by `signer == responder.hash`, so recording
-the decoy discards every honest response on the session (planted: `K33-F170`, the dial fails). The
-`peer_id` is one value either way. Wants the text to say which entity a session keeps.
+all three clauses (Ed25519 signs the target, not the `signer` field). **This entry used to record
+the choice made here:** the floor-hash candidate when one satisfied, *else the first satisfying
+one* — and that fallback was a defect, not a neutral tie-break: a frame carrying ONLY the signing
+decoy passed §4.7 and the session recorded the decoy. **DRAFT 3 resolves it from the definition:**
+the candidate is *"some `system/peer` in `included` whose content hash is the floor hash of its own
+`{public_key, key_type}` (§4.5a item 1a), with `peer_id_of` …"*, so at most one candidate per key
+satisfies. `Peer.authenticateResponderFrame` now carries the floor-hash test as a conjunct of the
+one condition, with no fallback. Gated by `k33Cases`' F170 rows (signing decoy both orders, order
+observed; signing-decoy-only refused, in memory and at the dial); planted `K33-F170a` (conjunct
+dropped, 5 rows red) and `K33-F170b` (fallback reinstated, 3 rows red).
 
 ### A-LEAN-K33-2 — §1.4's path rules do not include `.`/`..` segments, and the tree handler refuses them → **NOTE**
 §1.4 (as D-16 rewrites it) and §6.5 admission name control characters and empty segments only.

@@ -1362,13 +1362,20 @@ func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Enti
 	// system/peer entities are never refused (§4.4's "exactly one" is the proof's).
 	// Item 6: the identity returned — what the session records as its peer and the key
 	// every response is later verified against — is the candidate that satisfied all
-	// three. Where two would (one public_key, one peer_id, two hashes), the one returned
-	// is one the proof's signature names, since its signer IS that candidate's hash
-	// (keystone F170: the text does not say which; both carry the same key).
-	// BEFORE (2026-10-20): the FIRST system/peer whose peer_id_of matched (`break`) was
-	// THE peer, and its key_type and the signature were judged on it alone, so a decoy
-	// with the same key and an extra data member ended the handshake whenever map order
-	// put it first.
+	// three.
+	// DRAFT 3 (F170): the candidate is the identity entity — "some system/peer in
+	// included whose content hash is the floor hash of its own {public_key, key_type}
+	// (§4.5a item 1a), with peer_id_of …". So at most one candidate per key satisfies the
+	// clause, and item 6's reader has one entity to take (isFloorIdentityEntity).
+	// BEFORE DRAFT 3 (2026-10-21): the decision loop kept the FIRST candidate, in map
+	// order, with a matching peer_id_of, key_type ed25519 and a verifying proof signature
+	// by its own hash — so a decoy with the same key, an extra data member and its OWN
+	// verifying signature over the proof was recorded as the session's peer whenever map
+	// order put it first, and every later response (signed under the honest hash) was
+	// then discarded.
+	// BEFORE DRAFT 2 (2026-10-20): the FIRST system/peer whose peer_id_of matched
+	// (`break`) was THE peer, and its key_type and the signature were judged on it alone,
+	// so such a decoy ended the handshake whenever map order put it first.
 	derives, verifiable := false, false
 	for _, e := range env.Included {
 		if e.Type != "system/peer" {
@@ -1405,6 +1412,9 @@ func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Enti
 			continue
 		}
 		if kt, _ := e.Text("key_type"); kt != "ed25519" {
+			continue
+		}
+		if !isFloorIdentityEntity(e) { // F170: the candidate is the identity entity
 			continue
 		}
 		if _, ok := signatureVerifies(proof.Hash, e.Hash, e, env.Included); ok {

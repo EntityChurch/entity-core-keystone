@@ -16,6 +16,8 @@
              first does not end the handshake; two system/peer entities are not refused
      F160-4  the response arm: any verifying signature by the peer asked
      F160-6  readers downstream take the candidate that satisfied the check
+     F170    (DRAFT 3) §4.7's candidate is the identity entity: a decoy with its OWN verifying
+             signature, planted first and last (list and wire order), is never kept
      D15     canonicalize normalizes first: entity://{p}/x answers as /{p}/x
      D16     path_rules_hold: U+0000-U+001F and U+007F refused, at admission (before scope)
              and at a tree write; U+0085 and SPACE admitted and round-trip
@@ -38,6 +40,7 @@
      P-F160-3 verify_first_frame: exactly one system/peer, judged   -> F160-3 rows
      P-F160-4 the response arm first-match by signer                -> F160-4 row
      P-F160-6 persist the first signature by the signer             -> F160-6 rows
+     P-F170   drop verify_first_frame's is_identity_entity guard    -> F170 rows
      P-F164G  the tree get tests the first segment again            -> F164 get row
      P-D17    403 permission_denied back                            -> D17 rows (+ S10w/S10x) *)
 
@@ -347,6 +350,87 @@ let f160_3 ~check =
   row ~check "F160-3 a system/peer with an unverifiable key_type alone, the signature naming it -> ends"
     (v [ unverifiable; pr; sign_as id unverifiable pr ]) "end"
 
+(* ── F170 (DRAFT 3): §4.7's candidate is the identity entity ───────────────
+
+   The F160-3 decoy above signs NOTHING, so it cannot see F170: a reader that keeps "the
+   first satisfying system/peer" passes it, because the decoy never satisfies. This decoy
+   carries every property but the one under test -- the same public_key and key_type (so
+   the same peer_id_of), one extra data member (so another content hash, NOT the floor hash
+   of its own {public_key, key_type}), and its OWN verifying signature over the proof,
+   `signer` = the decoy's hash. It is planted before AND after the honest entity, in-process
+   (list order) and over the wire (ECF map order, the decoy's extra member ground so its
+   hash sorts first, then last); each order is asserted observed, and the entity kept is
+   asserted to be the honest, derived one. *)
+
+let f170 ~check =
+  let id = Identity.of_seed (String.make 32 '\x71') in
+  let b = String.make 32 'r' in
+  let hello =
+    Model.make ~typ:"system/protocol/connect/hello"
+      (m [ ("peer_id", Cbor.Text id.Identity.peer_id); ("protocols", texts [ "entity-core/1.0" ]); ("timestamp", Cbor.Uint (Peer.now_ms ())) ])
+  in
+  let pr = Peer.session_proof ~channel:"ecs" ~declarations:hello.Model.hash ~role:"responder" ~peer_id:id.Identity.peer_id ~binding:b () in
+  let honest = id.Identity.peer_entity in
+  let sg = Identity.sign_entity id pr in
+  let decoy_n n =
+    match honest.Model.data with
+    | Cbor.Map kvs -> Model.make ~typ:"system/peer" (Cbor.Map (kvs @ [ (Cbor.Text "zz-decoy", Cbor.Uint (Int64.of_int n)) ]))
+    | _ -> assert false
+  in
+  (* grind the extra member until the decoy's hash sorts [before] / after the honest one *)
+  let rec grind ~before n =
+    let d = decoy_n n in
+    if (String.compare d.Model.hash honest.Model.hash < 0) = before then d else grind ~before (n + 1)
+  in
+  let d_lo = grind ~before:true 0 and d_hi = grind ~before:false 0 in
+  let dsig d = sign_as id d pr in
+  let kept (env : Model.envelope) =
+    match Peer.verify_first_frame ~expect:id.Identity.peer_id ~binding:b env with
+    | Ok e ->
+        if e.Model.hash = honest.Model.hash then "honest"
+        else if e.Model.typ = "system/peer" && e.Model.hash <> honest.Model.hash then "decoy" else "other"
+    | Error _ -> "end"
+  in
+  let frame l = { Model.root = hello; included = inc l } in
+  let wire l = Wire.envelope_of_frame (Wire.frame_of_envelope (frame l)) in
+  let pos (env : Model.envelope) h =
+    let rec go i = function [] -> -1 | (k, _) :: t -> if String.equal k h then i else go (i + 1) t in
+    go 0 env.Model.included
+  in
+  (* the fixture bites: every property but the one under test *)
+  List.iter
+    (fun (nm, d) ->
+      check ("F170 fixture (" ^ nm ^ "): the decoy derives the dialed peer_id under another hash")
+        (Identity.peer_id_of d = Some id.Identity.peer_id && d.Model.hash <> honest.Model.hash);
+      check ("F170 fixture (" ^ nm ^ "): the decoy's OWN signature over the proof verifies, signer = its hash")
+        (Capability.signature_verifies ~target:pr.Model.hash ~signer_id:d.Model.hash ~signer:d (inc [ dsig d ]));
+      check ("F170 fixture (" ^ nm ^ "): the decoy is NOT the identity entity; the honest one is")
+        ((not (Identity.is_identity_entity d)) && Identity.is_identity_entity honest))
+    [ ("lo", d_lo); ("hi", d_hi) ];
+  (* admitted control: no decoy -> completes, the honest identity *)
+  row ~check "F170 ANTECEDENT: honest entity + its signature, no decoy -> honest" (kept (frame [ honest; pr; sg ])) "honest";
+  row ~check "F170 ANTECEDENT over the wire -> honest" (kept (wire [ honest; pr; sg ])) "honest";
+  (* in-process: list order is the iteration order *)
+  let first = frame [ d_lo; dsig d_lo; honest; pr; sg ] and last = frame [ honest; pr; sg; d_lo; dsig d_lo ] in
+  check "F170 in-process order observed: decoy BEFORE honest" (pos first d_lo.Model.hash < pos first honest.Model.hash);
+  row ~check "F170 in-process, signing decoy FIRST -> the honest identity is kept" (kept first) "honest";
+  check "F170 in-process order observed: decoy AFTER honest" (pos last d_lo.Model.hash > pos last honest.Model.hash);
+  row ~check "F170 in-process, signing decoy LAST -> the honest identity is kept" (kept last) "honest";
+  (* over the wire: ECF map order is by key; the ground hashes put the decoy first, then last *)
+  let w_lo = wire [ honest; pr; sg; d_lo; dsig d_lo ] and w_hi = wire [ d_hi; dsig d_hi; honest; pr; sg ] in
+  check "F170 wire order observed: decoy (ground low) decoded BEFORE honest"
+    (pos w_lo d_lo.Model.hash >= 0 && pos w_lo d_lo.Model.hash < pos w_lo honest.Model.hash);
+  row ~check "F170 wire, signing decoy sorted FIRST -> the honest identity is kept" (kept w_lo) "honest";
+  check "F170 wire order observed: decoy (ground high) decoded AFTER honest"
+    (pos w_hi d_hi.Model.hash > pos w_hi honest.Model.hash);
+  row ~check "F170 wire, signing decoy sorted LAST -> the honest identity is kept" (kept w_hi) "honest";
+  (* the decoy alone, with its own verifying signature: not the identity entity -> ends *)
+  row ~check "F170 the signing decoy ALONE (no honest entity) -> the session ends" (kept (frame [ d_lo; pr; dsig d_lo ])) "end";
+  row ~check "F170 ... over the wire -> the session ends" (kept (wire [ d_hi; pr; dsig d_hi ])) "end";
+  (* item 6: the honest entity present but only the decoy signed -> ends (no fallback) *)
+  row ~check "F170 honest entity unsigned beside a signing decoy -> the session ends (no fallback)"
+    (kept (frame [ d_lo; dsig d_lo; honest; pr ])) "end"
+
 (* ── F160 item 4: the response arm ──────────────────────────────────────── *)
 
 let f160_4 ~check =
@@ -510,6 +594,7 @@ let post29 ~check =
   f159 ~check;
   f160_1 ~check;
   f160_3 ~check;
+  f170 ~check;
   f160_4 ~check;
   d15 ~check;
   d16 ~check;

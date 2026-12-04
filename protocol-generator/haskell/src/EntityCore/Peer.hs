@@ -110,7 +110,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.ContentHash (contentHash)
-import EntityCore.Identity (Identity (..), bindsPeerId, identityOfSeed, peerEntityOfPubkey, peerIdOf, signEntity, signatureVerifies, verifySignature)
+import EntityCore.Identity (Identity (..), bindsPeerId, identityOfSeed, isIdentityEntity, peerEntityOfPubkey, peerIdOf, signEntity, signatureVerifies, verifySignature)
 import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), parsePeerId)
 import EntityCore.SeedPolicy (SeedPolicy (..))
@@ -958,23 +958,31 @@ verifyResponderFrame chan binding dialed env = do
   -- whose peer_id_of matched and judged it: a decoy with the same key and an extra
   -- data member (same peer_id, different hash) placed first ended the handshake.
   -- Item 6: the Remote recorded is THE candidate that satisfied the check — never
-  -- re-selected from included. Where two satisfy, both derive the dialed peer_id;
-  -- the entity kept is the one the proof's verifying signature names (keystone
-  -- F170: the text does not say which entity; the peer_id is what is recorded).
-  -- Two system/peer entities in one frame are NOT refused (§4.4's "exactly one"
-  -- is the session-proof's).
+  -- re-selected from included. DRAFT 3 (F170): the candidate is THE IDENTITY
+  -- ENTITY — "some system/peer in included whose content hash is the floor hash
+  -- of its own {public_key, key_type} (§4.5a item 1a), with peer_id_of …"
+  -- ('isIdentityEntity'). A system/peer with a further data member derives the
+  -- same peer_id under another hash and is not it, EVEN IF its own signature over
+  -- the proof verifies; so at most one candidate per key satisfies, and no
+  -- tie-break exists. (Superseded: through DRAFT 2 this peer kept the FIRST
+  -- satisfying candidate in included order — a decoy with an extra member that
+  -- also signed the proof, planted first, was recorded as the responder's
+  -- identity, and every later response, signed under the honest hash, was
+  -- discarded.) Two system/peer entities in one frame are NOT refused (§4.4's
+  -- "exactly one" is the session-proof's).
   let candidates =
         [ makeEntity (entType e) (entData e) -- hash recomputed
         | e <- inc
         , entType e == "system/peer"
         ]
       satisfies c =
-        peerIdOf c == Just ppid
+        isIdentityEntity c
+          && peerIdOf c == Just ppid
           && textField c "key_type" == Just "ed25519"
           && signatureVerifies (entHash proof) (entHash c) c (envIncluded env)
   peer <- case filter satisfies candidates of
     (c : _) -> Right c
-    [] -> Left "no included system/peer that derives the proof's peer_id, has a verifiable key_type and signed the proof"
+    [] -> Left "no included system/peer that is the identity entity, derives the proof's peer_id, has a verifiable key_type and signed the proof"
   -- (7) the hello's peer_id equals the proof's and is canonical
   req "hello peer_id is not the proof's" (textField root "peer_id" == Just ppid)
   req "hello peer_id is not canonical" (Cap.isCanonicalPeerIdT ppid)
