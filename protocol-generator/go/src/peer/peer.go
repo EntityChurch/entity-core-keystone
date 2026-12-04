@@ -13,6 +13,7 @@ package peer
 
 import (
 	"crypto/rand"
+	"time"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
@@ -43,7 +44,11 @@ type conn struct {
 	issuedNonce []byte // nonce we issued in our hello response
 	helloPeerID string // initiator's claimed peer_id from hello
 	outbound    outboundFn
-	outCounter  int
+	// outboundWithin is the same seam with a per-request deadline (R-h). nil on a
+	// connection that cannot honour one — the caller then refuses a requested
+	// deadline rather than silently waiting without it.
+	outboundWithin func(req Envelope, d time.Duration) (Envelope, bool, bool)
+	outCounter     int
 }
 
 // outboundFn sends an EXECUTE envelope over the connection and awaits its
@@ -74,6 +79,11 @@ type dispatchCtx struct {
 	included  Included
 	callerCap Entity
 	hasCap    bool
+
+	// ownGrant is the handler's OWN grant as dispatch VALIDATED it (§6.8, R-d). A
+	// handler reads it from here rather than re-resolving the store, so the grant it
+	// spends is the one that was validated. Zero on the pre-auth connect route.
+	ownGrant Entity
 
 	// The two values §6.3's `check_path_permission` needs and the dispatch check
 	// already computed. They are carried rather than recomputed because the
@@ -273,9 +283,11 @@ func (p *Peer) deriveSeedGrants(remotePeer Entity, remotePeerID string) cbor.Val
 // of that map — a granter left out is a link the verifier cannot reach, which
 // fails closed as ChainUnreachable and would read as the peer refusing the
 // credential form rather than as a carrier we truncated.
-func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, capability Entity, granterPeers, capSigs []Entity, resource cbor.Value) (Envelope, bool) {
+// deadline > 0 applies GUIDE-CONFORMANCE §7a.1b's per-request deadline; timedOut
+// reports its expiry, which the caller surfaces as recv_timeout.
+func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, capability Entity, granterPeers, capSigs []Entity, resource cbor.Value, deadline time.Duration) (env Envelope, ok bool, timedOut bool) {
 	if c.outbound == nil {
-		return Envelope{}, false
+		return Envelope{}, false, false
 	}
 	c.outCounter++
 	requestID := "out-" + itoa(c.outCounter)
@@ -302,8 +314,15 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 	}
 	included = append(included, p.identity.PeerEntity())
 	included = append(included, execSig)
-	env := NewEnvelope(exec, included...)
-	return c.outbound(env)
+	req := NewEnvelope(exec, included...)
+	if deadline > 0 {
+		if c.outboundWithin == nil {
+			return Envelope{}, false, false
+		}
+		return c.outboundWithin(req, deadline)
+	}
+	env, ok = c.outbound(req)
+	return env, ok, false
 }
 
 // ── dispatcher-level signature ingestion (§6.5) ─────────────────────────────
@@ -324,9 +343,8 @@ func (p *Peer) ingestSignatures(env Envelope) {
 		}
 		p.store.PutEntity(signerPeer)
 		target, tok := e.Bytes("target")
-		pk, pok := signerPeer.Bytes("public_key")
-		if tok && pok {
-			pid := peerIDOfPublicKey(pk)
+		// peer_id_of (§7.4): a signer whose key_type has no peer_id is not bound.
+		if pid, pok := peerIDOf(signerPeer); tok && pok {
 			p.store.Bind("/"+pid+"/system/signature/"+hexOf(target), e)
 		}
 	}
@@ -366,14 +384,20 @@ func (p *Peer) entityNativeDispatch(handlerPath string) outcome {
 	if !ok {
 		return errOutcome(404, "handler_not_found", handlerPath)
 	}
+	// §6.1 (0.8.3.6) "No runnable body": a handler that resolves but cannot be
+	// executed here — no body bound and no expression_path; an expression_path that
+	// names nothing; an expression this peer cannot evaluate — answers 501
+	// unsupported_operation, after check_permission and the grant validation, and
+	// "never 404". These were three private spellings (no_handler_body,
+	// expression_not_found 404, unsupported_expression) until 2026-10-01.
 	exprPath, ok := he.Text("expression_path")
 	if !ok {
-		return errOutcome(501, "no_handler_body", handlerPath)
+		return errOutcome(501, "unsupported_operation", "no runnable body: "+handlerPath)
 	}
 	abs, _ := canonicalize(p.localPeer, exprPath)
 	expr, ok := p.store.GetAt(abs)
 	if !ok {
-		return errOutcome(404, "expression_not_found", abs)
+		return errOutcome(501, "unsupported_operation", "expression_path names nothing: "+abs)
 	}
 	if expr.Type == "compute/literal" {
 		if value, ok := expr.Field("value"); ok {
@@ -384,7 +408,7 @@ func (p *Peer) entityNativeDispatch(handlerPath string) outcome {
 		}
 		return errOutcome(400, "unexpected_params", "compute/literal missing value")
 	}
-	return errOutcome(501, "unsupported_expression", expr.Type)
+	return errOutcome(501, "unsupported_operation", "unsupported expression kind: "+expr.Type)
 }
 
 // ── dispatch chain (§6.5) ───────────────────────────────────────────────────
@@ -484,15 +508,24 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if granterPeer == "" {
 		granterPeer = p.localPeer
 	}
-	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern) {
+	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.store) {
 		return errOutcome(403, "capability_denied", "")
+	}
+	// §6.5 (0.8.3.13): the handler grant is validated AFTER check_permission — so a
+	// caller check_permission refuses sees one answer whatever the grant's state —
+	// and BEFORE the handler step, for every handler: "a missing grant is never
+	// passed over" (§9.1). A request failing both the grant and the body is
+	// permission_denied, never 501.
+	ownGrant, ok := p.validateOwnGrant(pattern)
+	if !ok {
+		return errOutcome(403, "permission_denied", "")
 	}
 	stripped := p.stripLocal(pattern)
 	if inst, ok := p.handlers[stripped]; ok {
 		return inst.handleOp(operation, &dispatchCtx{
 			exec: exec, conn: c, included: env.Included,
 			callerCap: callerCap, hasCap: true,
-			pattern: pattern,
+			pattern: pattern, ownGrant: ownGrant,
 		})
 	}
 	return p.entityNativeDispatch(pattern)

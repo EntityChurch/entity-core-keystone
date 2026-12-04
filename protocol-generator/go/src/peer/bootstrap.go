@@ -120,16 +120,26 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 	)))
 	// §6.8: the handler's own grant MUST exist at
 	// `system/capability/grants/{pattern}` and a handler with no valid grant does
-	// not run — so this bind is not optional bookkeeping, it is the ceiling row 1
-	// intersects against. An empty grants array is a valid entity that authorizes
-	// nothing, which is the right default for a handler that never dispatches
-	// onward and the WRONG one for a handler that does.
-	grants := cbor.Value{Kind: cbor.KindArray}
+	// not run — so this bind is not optional bookkeeping.
+	//
+	// A handler that declares NO scope takes §6.8's pinned DEFAULT SELF-GRANT
+	// (0.8.2.3), never `[]`. This bound `[]` until 2026-10-01, on the reasoning that
+	// an empty grant suits a handler that never dispatches onward. That was harmless
+	// while nothing read the grant as a ceiling, and wrong by the text throughout:
+	// "an implementation that reads `[]` literally produces handlers that cannot
+	// function". Under 0.8.3.2 the grant IS the serve bound of every handler that
+	// declares no max_scope, so `[]` on system/tree refuses every row-1 tree access.
+	grants := defaultSelfGrant()
 	if spec.ownGrants != nil {
 		grants = spec.ownGrants(p)
 	}
-	token, _ := p.mintToken(p.identity.IdentityHash(), grants, nil, nil)
+	// The SIGNATURE is bound too (R-d, 0.8.3.13): §6.8's dispatch-time validation
+	// verifies the grant against the local key, and this discarded it (`token, _`)
+	// until 2026-10-01 — harmless while nothing validated, and the moment dispatch
+	// did, every bootstrap handler would answer 403 permission_denied.
+	token, sig := p.mintToken(p.identity.IdentityHash(), grants, nil, nil)
 	p.store.Bind("/"+local+"/system/capability/grants/"+spec.pattern, token)
+	p.store.Bind("/"+local+"/system/signature/"+hexOf(token.Hash), sig)
 }
 
 // NewPeer constructs + bootstraps a peer from a 32-byte Ed25519 seed.

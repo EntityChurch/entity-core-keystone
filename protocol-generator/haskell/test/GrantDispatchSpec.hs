@@ -1,0 +1,224 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | R-d of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — the handler's own grant is
+-- validated at DISPATCH (§6.5/§6.8, 0.8.3.13): after check_permission, before the
+-- handler step, for every handler. Missing/invalid -> 403 permission_denied; a
+-- resolved handler with no runnable body -> 501 unsupported_operation (§6.1,
+-- 0.8.3.6).
+--
+-- Every row goes through the peer's real 'dispatch'. No wire seam unbinds a grant
+-- and the oracle implements no 0.8.3.x rule: these are the gate. Each row names
+-- its PLANT; row numbers follow the recipe's table. The antecedent (A) must stay
+-- green under every plant except the TRAP plant, which is what it exists to catch.
+module GrantDispatchSpec (spec) where
+
+import Data.Text (Text)
+import Test.Hspec
+
+import EntityCore.Capability (grantPathFor)
+import EntityCore.Codec.Value (Value (..))
+import EntityCore.Identity (Identity (..), signEntity)
+import EntityCore.Model
+import EntityCore.Peer (Peer (..))
+import qualified EntityCore.Store as Store
+import PeerHarness
+
+openGrants :: [Value]
+openGrants = [grantOf ["*"] ["*"] ["*", "/*/*"]]
+
+ping :: Entity
+ping = makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])
+
+-- | Status and code of @op@ at @rel@ under the given caller grants.
+hit :: H -> [Value] -> Text -> Text -> IO (Int, Maybe Text)
+hit h grants rel op = do
+  r <- call h grants rel op ping Nothing
+  pure (rStatus r, rCode r)
+
+grantAt :: H -> Text -> IO Entity
+grantAt h rel = do
+  mg <- Store.getAt (peerStore (hPeer h)) (grantPathFor (peerLocal (hPeer h)) rel)
+  maybe (fail ("no own grant for " <> show rel)) pure mg
+
+sigPathOf :: Entity -> Text
+sigPathOf g = "system/signature/" <> hexOf (entHash g)
+
+-- | Replace the own grant at @rel@ with @tok@, signed by @signer@.
+rebindGrant :: H -> Text -> Entity -> Identity -> IO ()
+rebindGrant h rel tok signer = do
+  bindAt h ("system/capability/grants/" <> rel) tok
+  bindAt h (sigPathOf tok) (signEntity signer tok)
+
+tokenWith :: H -> [(Value, Value)] -> Value -> Entity
+tokenWith h extra grants =
+  makeEntity
+    "system/capability/token"
+    ( VMap
+        ( [ (VText "granter", VBytes (idIdentityHash (hOwner h)))
+          , (VText "grantee", VBytes (idIdentityHash (hOwner h)))
+          , (VText "grants", grants)
+          , (VText "created_at", VUInt 1)
+          ]
+            ++ extra
+        )
+    )
+
+outboundParams :: Text -> Text -> Entity
+outboundParams target op =
+  makeEntity
+    "primitive/any"
+    (VMap [(VText "target", VText target), (VText "operation", VText op), (VText "value", VMap [])])
+
+spec :: Spec
+spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§6.8, 0.8.3.13)" $ do
+  -- (A) antecedent. TRAP PLANT: discard the bootstrap grant's signature again
+  -- (`(token, _)` in installBootstrapHandler) — every bootstrap handler then
+  -- answers 403 permission_denied, and this row is what says so.
+  it "(A) antecedent: valid grant, body present, caller covered -> 200" $ do
+    h <- newH True
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (200, Nothing)
+
+  -- (1)/(5) a LANGUAGE-NATIVE handler whose grant is absent, caller covered.
+  -- PLANT D1: skip validateOwnGrant. PLANT D5: exempt language-native handlers.
+  it "(1)/(5) a native handler with NO own grant -> 403 permission_denied" $ do
+    h <- newH True
+    unbindAt h "system/capability/grants/system/validate/echo"
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (403, Just "permission_denied")
+
+  -- (2) a valid grant and a caller check_permission refuses -> capability_denied.
+  -- Pairs with (1): one code for both would pass either alone.
+  it "(2) valid grant, caller NOT covered -> 403 capability_denied" $ do
+    h <- newH True
+    hit h [grantOf ["system/tree"] ["get"] ["*"]] "system/validate/echo" "echo"
+      `shouldReturn` (403, Just "capability_denied")
+
+  -- (3) caller not covered AND grant missing -> capability_denied: validation runs
+  -- AFTER check_permission, so a refused caller learns nothing about the grant.
+  -- PLANT D3: validate the grant before check_permission.
+  it "(3) caller NOT covered and grant missing -> 403 capability_denied (order)" $ do
+    h <- newH True
+    unbindAt h "system/capability/grants/system/validate/echo"
+    hit h [grantOf ["system/tree"] ["get"] ["*"]] "system/validate/echo" "echo"
+      `shouldReturn` (403, Just "capability_denied")
+
+  -- (4) covered caller, no grant AND no body -> permission_denied, never 501.
+  -- PLANT D4: test the body before the grant.
+  it "(4) no grant AND no body -> 403 permission_denied, never 501" $ do
+    h <- newH True
+    registerApp h "rd-nobody" [] `shouldReturn` 200
+    unbindAt h "system/capability/grants/app/rd-nobody"
+    hit h openGrants "app/rd-nobody" "run" `shouldReturn` (403, Just "permission_denied")
+
+  -- (4') antecedent of (4): grant present, no body -> 501 unsupported_operation.
+  -- PLANT D4': restore the private spelling 501 no_handler_body.
+  it "(4') grant valid, no runnable body -> 501 unsupported_operation" $ do
+    h <- newH True
+    registerApp h "rd-nobody" [] `shouldReturn` 200
+    hit h openGrants "app/rd-nobody" "run" `shouldReturn` (501, Just "unsupported_operation")
+
+  -- (6a) grant present, its signature is not: invalid is missing.
+  -- PLANT D6a: drop the signature lookup (treat a missing signature as valid).
+  it "(6a) grant present, signature ABSENT -> 403 permission_denied" $ do
+    h <- newH True
+    g <- grantAt h "system/validate/echo"
+    unbindAt h (sigPathOf g)
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (403, Just "permission_denied")
+
+  -- (6b) a grant whose granter is NOT the local identity, signed by the LOCAL key
+  -- so only the granter field is wrong. PLANT D6b: drop the granter == local check.
+  it "(6b) granter is not the local identity -> 403 permission_denied" $ do
+    h <- newH True
+    g <- grantAt h "system/validate/echo"
+    let forged =
+          makeEntity
+            "system/capability/token"
+            ( VMap
+                [ (VText "granter", VBytes (idIdentityHash (hClient h)))
+                , (VText "grantee", VBytes (idIdentityHash (hOwner h)))
+                , (VText "grants", maybe (VArray []) id (field g "grants"))
+                , (VText "created_at", VUInt 1)
+                ]
+            )
+    rebindGrant h "system/validate/echo" forged (hOwner h)
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (403, Just "permission_denied")
+
+  -- (6c) an EXPIRED grant, correctly signed. PLANT D6c: drop the expires_at check.
+  it "(6c) an expired grant -> 403 permission_denied" $ do
+    h <- newH True
+    g <- grantAt h "system/validate/echo"
+    let tok = tokenWith h [(VText "expires_at", VUInt 2)] (maybe (VArray []) id (field g "grants"))
+    rebindGrant h "system/validate/echo" tok (hOwner h)
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (403, Just "permission_denied")
+
+  -- (6c') the temporal arm's antecedent: the SAME re-minted grant with no expiry
+  -- serves, so (6c) is about expires_at and not about the re-mint.
+  it "(6c') the same re-minted grant WITHOUT expiry -> 200" $ do
+    h <- newH True
+    g <- grantAt h "system/validate/echo"
+    let tok = tokenWith h [] (maybe (VArray []) id (field g "grants"))
+    rebindGrant h "system/validate/echo" tok (hOwner h)
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (200, Nothing)
+
+  -- (6d) a signature entity that NAMES the grant and the local signer but whose
+  -- bytes do not verify. Carried from the go vanguard, where plant D6 (drop only
+  -- the cryptographic verify) survived every other row: each of them removed or
+  -- mis-addressed the signature, so the lookup refused before the verify ran.
+  -- PLANT D6d: drop the verifySignature call.
+  it "(6d) a signature naming grant and local signer with BAD BYTES -> 403 permission_denied" $ do
+    h <- newH True
+    g <- grantAt h "system/validate/echo"
+    let other = signEntity (hOwner h) (makeEntity "primitive/any" (VMap [(VText "x", VUInt 7)]))
+        forged =
+          makeEntity
+            "system/signature"
+            ( VMap
+                [ (VText "target", VBytes (entHash g))
+                , (VText "signer", VBytes (idIdentityHash (hOwner h)))
+                , (VText "algorithm", VText "ed25519")
+                , (VText "signature", maybe (VBytes "") VBytes (bytesField other "signature"))
+                ]
+            )
+    bindAt h (sigPathOf g) forged
+    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (403, Just "permission_denied")
+
+  -- (7) a valid grant whose expression_path names nothing -> 501, never 404.
+  -- PLANT D7: restore 404 expression_not_found.
+  it "(7) expression_path names nothing -> 501 unsupported_operation (never 404)" $ do
+    h <- newH True
+    registerApp h "rd-dangling" [(VText "expression_path", VText "app/rd-nothing-here")] `shouldReturn` 200
+    hit h openGrants "app/rd-dangling" "run" `shouldReturn` (501, Just "unsupported_operation")
+
+  -- (7b) an expression of a kind this peer cannot evaluate -> 501, same code.
+  -- PLANT D7b: restore the private spelling 501 unsupported_expression.
+  it "(7b) an expression kind this peer cannot evaluate -> 501 unsupported_operation" $ do
+    h <- newH True
+    bindAt h "app/rd-expr" (makeEntity "compute/lambda" (VMap [(VText "body", VText "?")]))
+    registerApp h "rd-kind" [(VText "expression_path", VText "app/rd-expr")] `shouldReturn` 200
+    hit h openGrants "app/rd-kind" "run" `shouldReturn` (501, Just "unsupported_operation")
+
+  -- (7') antecedent of (7)/(7b): a runnable entity-native body answers 200.
+  it "(7') antecedent: a compute/literal body -> 200" $ do
+    h <- newH True
+    bindAt h "app/rd-lit" (makeEntity "compute/literal" (VMap [(VText "value", VUInt 42)]))
+    registerApp h "rd-ok" [(VText "expression_path", VText "app/rd-lit")] `shouldReturn` 200
+    fst <$> hit h openGrants "app/rd-ok" "run" `shouldReturn` 200
+
+  -- .31 R5 SUPERSEDED: dispatch-outbound's own grant ABSENT is now dispatch's
+  -- 403 permission_denied, not the in-body 403 capability_denied it was.
+  -- PLANT: same as D1 (skip validation) — the handler then runs with no grant.
+  it "R5 superseded: dispatch-outbound with NO own grant -> 403 permission_denied" $ do
+    h <- newH True
+    unbindAt h "system/capability/grants/system/validate/dispatch-outbound"
+    r <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/validate/echo" "echo") Nothing
+    (rStatus r, rCode r) `shouldBe` (403, Just "permission_denied")
+
+  -- R13 STANDS: a VALID own grant that does not cover the onward dispatch is
+  -- capability_denied (§3.3, 0.8.3.13). Antecedent: the covered onward dispatch
+  -- passes the gate and reaches the seam (503 — no reentrant connection here).
+  -- PLANT: answer permission_denied for the PD-2 gate's refusal.
+  it "R13 stands: a valid grant NOT covering the onward dispatch -> 403 capability_denied" $ do
+    h <- newH True
+    ok' <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/validate/echo" "echo") Nothing
+    no <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/tree" "put") Nothing
+    ((rStatus ok', rCode ok'), (rStatus no, rCode no))
+      `shouldBe` ((503, Just "no_outbound_seam"), (403, Just "capability_denied"))

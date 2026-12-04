@@ -18,8 +18,11 @@ package peer
 // outside it).
 
 import (
+	stdio "io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
@@ -32,6 +35,12 @@ type transportIO struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan Envelope // request_id -> response channel
 	closed    bool
+
+	// inflight counts ADMITTED inbound requests not yet answered (R-j, §4.11):
+	// "where any admitted request is in flight on that connection … the peer MUST
+	// NOT close". Incremented on the read loop BEFORE the request's goroutine
+	// starts, so there is no window in which a dispatched request is uncounted.
+	inflight atomic.Int64
 }
 
 func newTransportIO(c net.Conn) *transportIO {
@@ -92,6 +101,46 @@ func (io *transportIO) outbound(req Envelope) (Envelope, bool) {
 	return env, ok
 }
 
+// outboundWithin is outbound with a PER-REQUEST deadline (R-h; §6.11(c): "Per-request
+// deadlines MUST be enforced at the request layer, not via connection-wide deadline
+// primitives … that would race across concurrent in-flight requests on the same
+// connection"). The timer belongs to THIS call only — a select against its own
+// response channel, never SetDeadline on the shared socket. On expiry the pending
+// entry is removed (by outbound's own cleanup, below) so a late reply is dropped by
+// routeResponse rather than delivered to nobody or mis-routed. d <= 0 means no
+// deadline: identical to outbound.
+func (io *transportIO) outboundWithin(req Envelope, d time.Duration) (Envelope, bool, bool) {
+	if d <= 0 {
+		env, ok := io.outbound(req)
+		return env, ok, false
+	}
+	requestID, _ := req.Root.Text("request_id")
+	ch := make(chan Envelope, 1)
+	io.pendingMu.Lock()
+	if io.closed {
+		io.pendingMu.Unlock()
+		return Envelope{}, false, false
+	}
+	io.pending[requestID] = ch
+	io.pendingMu.Unlock()
+	defer func() {
+		io.pendingMu.Lock()
+		delete(io.pending, requestID)
+		io.pendingMu.Unlock()
+	}()
+	if err := io.writeFramed(req); err != nil {
+		return Envelope{}, false, false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case env, ok := <-ch:
+		return env, ok, false
+	case <-timer.C:
+		return Envelope{}, false, true
+	}
+}
+
 // closeIO marks the connection closed and wakes all awaiting callers.
 func (io *transportIO) closeIO() {
 	io.pendingMu.Lock()
@@ -133,17 +182,24 @@ func (io *transportIO) refusePreAdmission(requestID string, status uint64, code 
 // own goroutine (§4.8). onExecute handles one inbound EXECUTE + writes its reply.
 func (io *transportIO) readLoop(onExecute func(Envelope)) {
 	for {
-		payload, err := ReadFrame(io.conn)
+		payload, declared, err := readFrameDeclared(io.conn)
 		if err != nil {
-			// The stream is desynchronized on both refusable arms — an oversize
-			// body was never drained, a truncated one never arrived — so the
-			// coded frame goes out and THEN the loop ends. §4.11 makes the frame
-			// mandatory and leaves the close to us; closing is the only sound
-			// choice once the framing is lost, and it is a choice rather than an
-			// alternative to answering.
 			if framingRefusal(err) {
 				status, code := preAdmissionRefusal(err)
 				io.refusePreAdmission("", status, code)
+			}
+			// OVERSIZE (R-j, §4.11 0.8.2.29): the length prefix COMPLETED, so the
+			// stream is resynchronizable — and "where the close is a choice, it is
+			// bounded by what it costs": with an admitted request in flight the
+			// peer MUST NOT close. Stream-discard exactly the declared length (never
+			// buffer it — §4.10(a) still binds) and keep serving. With nothing in
+			// flight the close stays our choice, and we take it: an idle
+			// connection announcing a 4 GiB body costs one close, not a drain.
+			// The TRUNCATED arm never resynchronizes and always ends the loop.
+			if err == ErrFrameTooLarge && io.inflight.Load() > 0 {
+				if _, derr := stdio.CopyN(stdio.Discard, io.conn, int64(declared)); derr == nil {
+					continue
+				}
 			}
 			return
 		}
@@ -172,7 +228,11 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 		if env.Root.Type == "system/protocol/execute/response" {
 			io.routeResponse(env)
 		} else {
-			go onExecute(env) // §4.8 inbound on its own goroutine
+			io.inflight.Add(1)
+			go func() { // §4.8 inbound on its own goroutine
+				defer io.inflight.Add(-1)
+				onExecute(env)
+			}()
 		}
 	}
 }
@@ -221,6 +281,7 @@ func (l *Listener) serveConnection(c net.Conn) {
 	cn := &conn{}
 	// wire the §6.13(b) outbound seam to this connection's io (§6.11 reentry).
 	cn.outbound = tio.outbound
+	cn.outboundWithin = tio.outboundWithin
 	onExecute := func(env Envelope) {
 		// per-request isolation: a panic on one adversarial request must NOT tear
 		// down the connection (§4.9 no-crash; §3.3 every EXECUTE gets a response).

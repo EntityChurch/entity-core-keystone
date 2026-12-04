@@ -12,9 +12,42 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# THE COUNT IS ASSERTED, NOT JUST PRINTED (R-W of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13,
+# added 2026-10-01). `go test` exits 0 for a package whose tests were deleted, and the
+# 0.8.3.x rules have NO oracle check — their unit tests are the only thing that
+# measures them. Counted on TOP-LEVEL `--- PASS` lines (subtests are not counted, so a
+# table that shrinks does not hide behind its rows). Any `--- SKIP` fails: a skip
+# counts as a failure. Raise the floor in the same commit as the tests.
+#   32 = the suite on 2026-10-01 including the seven R-c serve-bound tests.
+#   38 = + six R-a check_caller_path tests (caller_path_test.go).
+#   49 = + eleven R-d dispatch grant-validation tests (grant_dispatch_test.go).
+#   54 = + five R-e reserved-code tests (hash_format_test.go).
+#   58 = + four R-b peer_id_of tests (peer_id_of_test.go).
+#   66 = + eight R-g resolve_peer_scope tests (peer_scope_test.go).
+#   70 = + four R-i binding-not-form tests (binding_test.go).
+#   75 = + five R-k/R-l regression pins (tag_and_order_test.go).
+#   77 = + two R-j bounded-close tests (bounded_close_test.go).
+#   83 = + six R-h deadline_ms tests (deadline_test.go).
+FLOOR="${GO_TEST_FLOOR:-83}"
+
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.
-podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
+# No pipe: `cmd | tee` reports the exit status of tee.
+out="$(podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
   -v "$REPO_ROOT":/work:Z -w /work/protocol-generator/go/src \
   entity-core-keystone/go:latest \
-  bash -lc 'CGO_ENABLED=0 GOWORK=off go test ./...'
+  bash -lc 'CGO_ENABLED=0 GOWORK=off go test -v -count=1 ./...' 2>&1)" || {
+  echo "$out"; echo "run-s2: go test FAILED" >&2; exit 1; }
+echo "$out" | grep -E '^(ok|FAIL|---)' || true
+
+skipped="$(printf '%s\n' "$out" | grep -c '^ *--- SKIP' || true)"
+if [ "$skipped" -ne 0 ]; then
+  echo "run-s2: $skipped test(s) SKIPPED — a skip counts as a failure" >&2
+  exit 1
+fi
+ran="$(printf '%s\n' "$out" | grep -c '^--- PASS' || true)"
+if [ "$ran" -lt "$FLOOR" ]; then
+  echo "run-s2: $ran top-level tests passed, floor is $FLOOR — the suite SHRANK" >&2
+  exit 1
+fi
+echo "run-s2: OK — $ran top-level tests passed, 0 skipped (floor $FLOOR)"

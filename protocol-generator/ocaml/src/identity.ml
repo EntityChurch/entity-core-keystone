@@ -33,6 +33,31 @@ let peer_entity_of_pubkey (public_key : string) : Model.entity =
 let peer_id_of_pubkey (public_key : string) : string =
   Peer_id.format { key_type = 0x01; hash_type = 0x00; digest = public_key }
 
+(* [peer_id_of] is §7.4's peer_id_of (0.8.3.1): the peer_id of a RESOLVED system/peer
+   entity, DERIVED through its key_type, never read and never assumed:
+
+     peer_id_of(peer):
+       code = key_type_code(peer.data.key_type)   ; §1.5 string -> code table
+       if code is null: return null               ; unallocated key_type -- no peer_id
+       return derive_peer_id(peer.data.public_key, code)
+
+   "A system/peer's peer_id is derived, never read [MUST] (0.8.3.1). ... each call
+   site treats a null peer_id as it treats an unresolvable entity (a root check
+   denies; ingestion does not bind). An implementation MUST derive with the same
+   key_type table it verifies signatures with."
+
+   This peer VERIFIES Ed25519 only ([Sign] is Ed25519; the agility key-type table in
+   src/agility/ is not linked into the peer), so the table here is {"ed25519" -> 0x01}
+   and EVERYTHING ELSE -- an absent key_type included -- has no peer_id. Every site
+   derived Ed25519 from public_key and ignored key_type until 2026-10-01. *)
+let key_type_code (key_type : string) : int option =
+  match key_type with "ed25519" -> Some 0x01 | _ -> None
+
+let peer_id_of (peer : Model.entity) : string option =
+  match Option.bind (Model.text_field peer "key_type") key_type_code, Model.bytes_field peer "public_key" with
+  | Some 0x01, Some pk -> Some (peer_id_of_pubkey pk)
+  | _ -> None
+
 let of_seed (seed : string) : t =
   let public_key = Sign.public_of_seed seed in
   let peer_entity = peer_entity_of_pubkey public_key in

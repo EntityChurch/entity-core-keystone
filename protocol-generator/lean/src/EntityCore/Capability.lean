@@ -641,6 +641,23 @@ def checkPathPermission (localPeer operation path : String) (token : Entity)
     && matchesScope localPeer operation g.operations .id
     && matchesScope localPeer path g.resources .path)
 
+/-- §6.3's `check_caller_path` (0.8.3.1; ceiling 0.8.3.2): §6.8 ROW 1, an access that
+serves a caller's request. TWO authorities, ONE frame — `check_path_permission` on the
+PRINCIPAL's capability, then on the CEILING (the handler's serve bound, a `grants`
+list), both with the same `handlerPattern` (the handler that OWNS the operation).
+"A single `check_path_permission` call on either set alone is not row 1": on the
+principal alone it omits the ceiling; on the handler's grant alone it is the
+substitution §6.8 forbids.
+
+The ceiling is wrapped as a token-shaped entity only so `checkPathPermission` can read
+it; it is never signed, never stored, and confers nothing (its hash is empty). -/
+def checkCallerPath (localPeer operation path : String) (principal : Entity)
+    (ceiling : List Value) (handlerPattern : String) : Bool :=
+  checkPathPermission localPeer operation path principal handlerPattern
+  && checkPathPermission localPeer operation path
+       { typ := "system/capability/token", data := .map [(.text "grants", .array ceiling)],
+         hash := ByteArray.empty } handlerPattern
+
 -- ── §1.4 PD-2: outbound sub-dispatch authorization ───────────────────────────
 
 /-- Strip the §1.4 scheme and leading peer segment, answering the PEER-RELATIVE path.

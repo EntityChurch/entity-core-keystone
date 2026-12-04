@@ -159,6 +159,13 @@ case** (proposal §3) — no census sees it.
 
 **ORDER.** After R-c. **SIZE.** Small per peer (one function, ~3 call sites); the expansion test is
 the only new logic.
+**go DONE 2026-10-01:** `checkCallerPath` + `callerExcludes`/`coveredByCallerExclude`
+(`serve_bound.go`); tree get, put and `entryVisible` routed through `treeHandler.callerPathAllowed`.
+`caller_path_test.go`: 6 tests (including R-c's case 3, *reach never authorizes*); 5 plants, all
+caught. Census moved 0 of 778 / 790. **Found on the way, carry to the other four:** `serveBound`
+must strip an ABSOLUTE pattern (the tree walk hands the handler `/{peer}/system/tree`). Without
+that, a declared `max_scope` is silently skipped and the default own grant answers, so the bound
+"works" for the wrong reason. Plant A3 is what found it.
 
 ## R-b — `peer_id_of`: a `system/peer`'s peer_id is DERIVED with the key_type table, never read
 
@@ -212,7 +219,14 @@ to a peer that verifies only Ed25519 — say so in the test, do not fake it.
 
 **SEEN IN.** The proposal records every ground-up seat as already deriving (`Impact`); not re-read.
 
-**ORDER.** Independent; first is fine. **SIZE.** Small — one helper, ~5 call sites, one `null` arm each.
+**ORDER.** Independent; first is fine. **SIZE.** Small — one helper, ~5 call sites, one `null` arm each. **go DONE
+2026-10-01:** `peerIDOf` (`identity.go`, table `{"ed25519"}`, absent `key_type` → none) at six sites
+(`ingestSignatures`, `resolveGranterPeerID`, `linkGranterPeer`, M6 membership, root granter, grantee
+check). The authenticate binding in `handlers.go` derives from the request's own key fields, not a
+resolved `system/peer`, and is R-i's. `peer_id_of_test.go`: 4 tests, 3 plants caught. The fixture that
+discriminates is the **local** key under `key_type: "ed448"`: every signature still verifies, so
+only the key-type rule can refuse it. Census moved 0 of 778 / 790, so the oracle always sends
+`key_type`.
 
 ## R-c — The ceiling is the SERVE BOUND: `max_scope` when declared, else the handler's own grant
 
@@ -248,19 +262,34 @@ to its own work; the serve bound is how far a caller may **direct** it, and conf
 `TypeRegistry.swift`. The function lands in each capability module; it is fed from the resolved
 manifest at the dispatch site (go `runChain`, hs/lean/ml `dispatch`, sw `Peer.dispatchInner`).
 
-⛔ **THE TREE'S OWN GRANT IS EMPTY ON ALL FIVE, SO R-a WITHOUT R-c REFUSES EVERY TREE ACCESS.** Each
-peer's bootstrap own-grant table returns `[]` for `system/tree` (go `bootstrapSpec.ownGrants`,
-hs/lean `ownGrantsFor`, ml `Peer.create`/`own_grants_for`, sw `Peer.ownGrants(for:)`). With no
-`max_scope` the serve bound *is* that empty grant, and every row-1 tree read and listing entry is
-refused — loud and red on the census (the tree vectors are in the 778), the C19 shape. **The fix is
-to DECLARE the tree's reach as `max_scope` on its manifest — NOT to widen its own grant**, which row 2
-would then spend with no principal in the loop (the defect `0.8.3.2` exists to remove). **The value
-is a keystone convention, not spec** (CONTRACT-LAYERS kind 1, a spec-delegated gap): the natural
-candidate is the reach the tree actually serves — `handlers ⊇ system/tree`, `operations ⊇
-{get, put}`, `resources` the whole local namespace. **Decide it once at the coordinator and record it
-in each peer's `SPEC-AMBIGUITY-LOG.md`**; five workers choosing five values is a partition. Same
-question for any other handler that serves caller-named paths (`dispatch-outbound` does not: its
-onward dispatch is row 2).
+⛔ **THE TREE'S OWN GRANT IS EMPTY ON ALL FIVE — AND THAT IS A `0.8.2.3` DEFECT, NOT A GAP FOR A
+CONVENTION.** *(Corrected 2026-10-01 at the go vanguard. This paragraph said to DECLARE the tree's
+reach as `max_scope` and called the value "a keystone convention, not spec". That was wrong.)* §6.8
+pins a **default self-grant** for every handler that declares neither `requested_scope` nor
+`internal_scope`, normative since `0.8.2.3` and quoted from the vendored text:
+
+> ```
+> grant_scope = manifest.data.requested_scope
+>            or manifest.data.internal_scope
+>            or [ { handlers:   {include: ["*"]}
+>                 , operations: {include: ["*"]}
+>                 , resources:  {include: ["/*/*"]}
+>                 ; peers: OMITTED — defaults to {include: [local_peer_id]} (§3.6)
+>                 } ]
+> ```
+>
+> *"…an implementation that reads `[]` literally produces handlers that cannot function."*
+
+All five bind `[]` for the bootstrap handlers (go: `bootstrapHandlerEntities` when
+`spec.ownGrants == nil`), and go's `register` also defaulted to `[]` **and dropped a declared
+`max_scope`** from the handler entity. Nothing read the grant as a ceiling until R-a, which is why
+it never showed. **So R-c is three things, all spec-derived:** (i) the default self-grant at both
+sites, with an explicit `[]` kept (*"MAY be empty"*); (ii) `register` carries `max_scope` onto the
+handler entity; (iii) `serve_bound`. **No `max_scope` is declared for the tree.** With the default
+grant it is `/*/*`, and `EXTENSION-TREE` §8.5 says the same: *"a handler whose own grant is a
+wildcard pays no practical cost for the second check."* **Measured on go: the change moved 0 of 778
+and 0 of 790 checks.** The only reader of an own grant today is the `dispatch-outbound` PD-2 gate,
+which keeps its explicit narrow grant.
 
 **EVIDENCE.** Proposal §7's four, each a pair:
 
@@ -277,8 +306,8 @@ onward dispatch is row 2).
 `advertisedServedScope` (`core/peer/peer.go`) putting `MaxScope` verbatim into the authenticate
 advertisement, and py's builder passing `max_scope=internal_scope` — one object in a mislabelled slot.
 
-**ORDER.** First of the authority arc (before R-a). **SIZE.** Small code; the convention decision is
-the real cost.
+**ORDER.** First of the authority arc (before R-a). **SIZE.** Small. **go DONE 2026-10-01:**
+`serve_bound.go` + `serve_bound_test.go` (7 tests, 8 plants all caught), `run-s2.sh` floor 32.
 
 ## R-d — The handler's own grant is validated at DISPATCH: missing/invalid → `403 permission_denied`; resolved but bodiless → `501 unsupported_operation`
 
@@ -380,7 +409,15 @@ grant in `Peer._authorize_handler_grant` (`packages/entity-core/src/entity_core/
 defined code today."* So: none yet.
 
 **ORDER.** After R-c/R-a is not required; R-d is independent of the authority arc but **must land with
-the signature bind in the same change**. Before R-l (which it subsumes). **SIZE.** Medium: one
+the signature bind in the same change**. **go DONE 2026-10-01:** bootstrap signature bound; `validateOwnGrant` (`serve_bound.go`) in
+`runChain` after `checkPermission`; grant carried as `dispatchCtx.ownGrant`, and `dispatch-outbound`'s
+in-body absent branch deleted (R5 superseded). Three no-body spellings → `501 unsupported_operation`.
+`grant_dispatch_test.go`: 11 tests over a live loopback, 11 plants all caught, including the TRAP plant
+(an unbound signature reddens the antecedent). **Carry to the other four: row 6 needs a case with a
+signature that NAMES the grant and the local signer but whose bytes do not verify.** Without it, plant
+D6 (drop only the cryptographic verify) survived every other row: each of them removed or
+mis-addressed the signature, so the lookup refused first. Census moved 0 of 778 / 790; the oracle's
+no-body checks accept the defined code. Before R-l (which it subsumes). **SIZE.** Medium: one
 validation step + the signature bind + three code renames; the signature verify reuses the chain
 verifier's primitive.
 
@@ -438,7 +475,15 @@ accepted (proposal §5 case 3).
 **SEEN IN.** Proposal §3 census: rust `core/hash` `digest_len_for_format` supports `0x00`/`0x01`
 only; py's verify path refuses `0x02`, its construction path still mints it.
 
-**ORDER.** Independent. **SIZE.** Small (one branch at ingest per peer, plus swift's audit).
+**ORDER.** Independent. **SIZE.** Small (one branch at ingest per peer, plus swift's audit). **go DONE 2026-10-01:**
+`ErrUnsupportedHashFormat` in `EntityOfCbor` (`model.go`), decided before the recompute, mapped in
+`preAdmissionRefusal`. `hash_format_test.go`: 5 tests, 5 plants caught. **Carry to the other four:**
+(i) the format is a **varint**, so decode it with the codec, never by reading the first byte (plant E3:
+a truncated varint would read as "unsupported" instead of malformed); (ii) **audit existing fixtures
+for an accidental format code.** go's `TestDecodeBoundaryCauseSplit` "tampered" hash was 33 × `0x22`,
+which names format `0x22`, and it reached `hash_mismatch` only because nothing checked the format
+first. The fixture was corrected to flip a digest byte of the real `0x00` hash; the assertion is
+unchanged. Census moved 0 of 778 / 790.
 
 ## R-f — ⛔ HELD — DO NOT APPLY — total connect refusal order; `501` for an unimplemented connect op
 
@@ -521,7 +566,14 @@ include is dropped → refused.
 **SEEN IN.** none yet — 0 files in `entity-core-{go,rust,py}`.
 
 **ORDER.** After R-b (reuses the key-type table). **SIZE.** Small–medium (needs a store-backed
-resolver threaded into a pure matcher — pass it as a parameter, as `.31`'s C27 did for revocation).
+resolver threaded into a pure matcher — pass it as a parameter, as `.31`'s C27 did for revocation). **go DONE 2026-10-01:** `peer_scope.go` (`canonicalPeerID`, `resolvePeerScope`,
+`Store.peerEntities`); `checkPermission` gains a `store` parameter; the PD-2 gate resolves the grant's
+`peers` **and** the credential's relaxation. `peer_scope_test.go`: 8 tests, 5 plants caught.
+**Carry to the other four: plant G2 (keep an unresolvable include verbatim instead of dropping it)
+survived every row the recipe lists**, because a verbatim SHA-256 string can never match an
+identity-form target. The discriminating row spells the **target** in that same SHA-256 form. Census
+moved 0 of 778 / 790. *Not acted on:* the target peer from the URI is not form-canonicalized; that is
+§1.4's URI canonicalization, not R-g.
 
 ## R-h — `deadline_ms` on `dispatch-outbound`, enforced at the REQUEST layer (`GUIDE-CONFORMANCE` §7a.1b, fn ¹⁴(b))
 
@@ -566,6 +618,16 @@ target: a local loopback stub, not the reference peer.
 **ORDER.** Independent. **SIZE.** ⚠ **The largest item here** — a new concurrency primitive per
 substrate. Estimate ~½–1 worker-day per peer, ocaml and lean the most.
 
+**go DONE 2026-10-01:** `transportIO.outboundWithin` (a per-call `time.Timer` in a `select` on the
+call's own channel, never `SetDeadline`; the pending entry is removed on expiry); `conn.outboundWithin`;
+`outboundDispatch` gains a deadline and reports expiry; the handler validates `deadline_ms` (absent
+means unchanged; `0` or a non-uint is 400; above `maxDeadlineMs` = 10 min is 400, never clamped) and
+maps expiry to `503 recv_timeout`. `deadline_test.go`: 6 tests (3 transport over `net.Pipe`, 3
+handler); plants *ignore d*, **connection-wide `SetReadDeadline`**, *clamp*, *ignore `deadline_ms`*,
+*expiry as `no_outbound_seam`* and *pending not removed* all caught. **Carry to the other four: bound
+every call in the test itself, preconditions included.** An unbounded precondition first turned two
+plants into a 60-second test-binary timeout instead of a named failure. Census moved 0 of 778 / 790.
+
 ## R-i — §4.6 step 3 tests the BINDING, not the FORM (fn ¹⁴(c))
 
 **RULE.** In `authenticate`, derive the peer-id **in the `hash_type` the presented `peer_id`
@@ -599,7 +661,12 @@ hello in canonical form, authenticate in SHA-256 form, same key → accepted.
 
 **SEEN IN.** not checked in the ground-up trees.
 
-**ORDER.** After R-b. **SIZE.** Small.
+**ORDER.** After R-b. **SIZE.** Small. **go DONE 2026-10-01:** `bindsPeerID` (`identity.go`) derives in the
+declared `hash_type`; `authenticate` compares the hello id canonically and **overwrites
+`conn.helloPeerID` with the canonical form**, because that field is later read as the remote's identity
+(the PD-2 target fallback). A parse failure stays `identity_mismatch` (unchanged); the strict-`400`
+path is not taken. `binding_test.go`: 4 tests, driven in-process so the stored id is asserted; 6
+plants caught. Census moved 0 of 778 / 790.
 
 ## R-j — §4.11: where the close is a choice, it is BOUNDED by what is in flight (fn ¹⁴(d))
 
@@ -631,7 +698,14 @@ row with an undecodable frame is already expected to pass (regression row).
 
 **SEEN IN.** The spec records all three ground-up implementations as carrying the arm-(a) split.
 
-**ORDER.** Independent. **SIZE.** Small–medium (drain loop; the counter if option (b)).
+**ORDER.** Independent. **SIZE.** Small–medium (drain loop; the counter if option (b)). **Coordinator's call: (b).**
+It meets the MUST exactly and keeps a DoS-sized prefix cheap on an idle connection. **go DONE
+2026-10-01:** `transportIO.inflight`, incremented on the read loop **before** the request's goroutine
+starts; on `ErrFrameTooLarge` with requests in flight, `CopyN(Discard, declared)` and continue
+(`readFrameDeclared` returns the declared length; the `ErrFrameTooLarge` sentinel is unchanged).
+`bounded_close_test.go`: 2 live-loopback tests (a slow handler held in flight; an idle antecedent);
+plants *unconditional close*, *always drain* and *never decrement* all caught. The truncated arm is
+unchanged and not driven. Census moved 0 of 778 / 790.
 
 ## R-k — Tag policy at ANY nesting depth, tag 55799 a member (fn ¹⁴(e))
 
@@ -655,7 +729,9 @@ case 55799 as transparent → (2) red, (1) green; PLANT: tag check only at depth
 `tools/pa-probe`'s `D5` arm; if pa-probe already drives it per peer, cite that run instead of
 duplicating.
 
-**ORDER.** Any. **SIZE.** Tests only.
+**ORDER.** Any. **SIZE.** Tests only. **go DONE 2026-10-01:** `tag_and_order_test.go` splices tags into otherwise-valid frames
+(tag 0 three deep in `included`; 55799 wrapping a root's `data`) plus an untagged antecedent; plants
+*depth-0 only* and *55799 transparent*, both caught in `internal/cbor`.
 
 ## R-l — `501` is reachable only AFTER `check_permission` (fn ¹⁴(f)) — overlaps R-d
 
@@ -682,7 +758,9 @@ does not implement → `403 capability_denied`; antecedent: a grant covering the
 `501` — PLANT: test the manifest before `check_permission`. ⚠ Attribute the candidate check **by
 category against `coreProfileCategories`** before counting it in a core number — not verified here.
 
-**ORDER.** With R-d. **SIZE.** Tests only (plus S-1 on swift).
+**ORDER.** With R-d. **SIZE.** Tests only (plus S-1 on swift). **go DONE 2026-10-01:** two loopback rows in
+`tag_and_order_test.go` (`frobnicate` on `system/tree`: 403 outside the grant, 501 inside); plant
+*existence before permission* caught. **swift's S-1 is fixed** (`aa995c2b`), so the swift caveat above is discharged.
 
 ## R-W — Wire every rule's test into the harness: a tested exit code AND a count floor
 
@@ -834,8 +912,12 @@ every number after this sweep must equal these unless a rule's own row says why 
   unimplemented connect operation against **`400 invalid_request`**. Per arch, `0.8.2.30` already made
   it `501`, and `0.8.3.10` restates it. The vector contradicts the text: route to `entity-core-go` with
   the R-f hold. Until it moves, a peer that implements the `501` goes RED.
-- **S-1 re-verified by hand 2026-10-01 (still NOT driven):** the two quoted lines are in `Peer.swift`
-  as stated. The scope check is guarded by `if let cap = caller` with `caller = env.included(…)`.
+- **S-1 DRIVEN AND FIXED 2026-10-01.** Real: a `public/*` read capability, presented by hash (token
+  omitted, signature and granter carried), read `private/secret` with **200**. Fixed in
+  `Peer.dispatchInner`, gated by `StoreHeldCapabilityTests` (floor 76 → 80), and the census moved 0 of
+  778/790 at both oracles, so **no oracle check sees it**. See `memory/AUTHORITY-AND-SCOPE.md`. Owed:
+  the same question asked of go/haskell/lean/ocaml (the subagent's "403 when not in `included`" is
+  still a read), and a wire vector from `entity-core-go`.
 - **Stale harness comment (swift):** `run-s2.sh`'s floor comment says *"RAISED 35 -> 69"* while the
   default is `76`.
 - **R5's EVIDENCE sentence in `SWEEP-RECIPE-0.8.2.25-to-31.md`** is wrong as of `.13` (R-d). That file

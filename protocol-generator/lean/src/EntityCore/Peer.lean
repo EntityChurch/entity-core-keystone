@@ -96,6 +96,19 @@ def openGrantsScope : List Value :=
 def ownerGrants (peer : Peer) : List Value :=
   [ grantV ["*"] ["*"] ["*"] (some [peer.localPeer]) ]
 
+/-- §6.8's pinned DEFAULT SELF-GRANT for a handler that declares neither
+`requested_scope` nor `internal_scope` (ENTITY-CORE-PROTOCOL 0.8.2.3):
+
+```
+[ { handlers: {include: ["*"]}, operations: {include: ["*"]},
+    resources: {include: ["/*/*"]} } ]   ; peers OMITTED -> local peer only (§3.6)
+```
+
+`resources` spans every namespace of the LOCAL store; `peers` is what keeps it local,
+and it is deliberately ABSENT, not `["*"]`. An explicit `[]` scope is kept (it "MAY
+be empty"); this is the default for ABSENT only. -/
+def defaultSelfGrant : List Value := [ grantV ["*"] ["/*/*"] ["*"] ]
+
 -- ── token minting (§6.9 / §6.2) ───────────────────────────────────────────────
 
 /-- Mint a root capability token granted by us to `granteeHash`; sign it. -/
@@ -191,9 +204,7 @@ def linkGranterPeer (peer : Peer) (env : Envelope) (cap : Entity) : IO (Option S
   match bytesField cap "granter" with
   | none => pure (some peer.localPeer)
   | some gh => match ← resolveHash peer env gh with
-               | some g => match bytesField g "public_key" with
-                           | some pk => pure (some (EntityCore.Identity.peerIdOfPubkey pk))
-                           | none => pure none
+               | some g => pure (EntityCore.Identity.peerIdOf g)   -- §7.4 peer_id_of
                | none => pure none
 
 /-- Resolve one chain entity into a `Capability.ResolvedLink` (granter frame, sig
@@ -244,9 +255,7 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
       let signers ← signersHashes.mapM (fun sh => do
         let p ← resolveHash peer env sh
         let isLocal := match p with
-          | some pe => (match bytesField pe "public_key" with
-                        | some pk => EntityCore.Identity.peerIdOfPubkey pk == peer.localPeer
-                        | none => false)
+          | some pe => EntityCore.Identity.peerIdOf pe == some peer.localPeer   -- §7.4
           | none => false
         let signed := match p with
           | some pe => sigs.any (fun sgn =>
@@ -260,9 +269,7 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
       let isLocal ← (do
         match bytesField root "granter" with
         | some gh => match ← resolveHash peer env gh with
-                     | some g => match bytesField g "public_key" with
-                                 | some pk => pure (EntityCore.Identity.peerIdOfPubkey pk == rootPeer)
-                                 | none => pure false
+                     | some g => pure (EntityCore.Identity.peerIdOf g == some rootPeer)   -- §7.4
                      | none => pure false
         | none => pure false)
       pure (.single isLocal)
@@ -560,20 +567,78 @@ structure DispatchCtx where
   callerCap : Option Entity
   pattern : String
 
-/-- §6.3's path check, applied only where a caller capability exists. An
-unauthenticated context is the bootstrap/internal path and is NOT filtered: the
-filter's subject is "the caller's verified capability", and where there is none there
-is no caller to narrow. -/
-def pathPermitted (peer : Peer) (ctx : DispatchCtx) (operation path : String) : Bool :=
-  match ctx.callerCap with
-  | none => true
-  | some cap =>
-    EntityCore.Capability.checkPathPermission peer.localPeer operation path cap ctx.pattern
+/-- §6.3's `serve_bound` (0.8.3.2): the CEILING of §6.8 row 1 — how far a caller may
+DIRECT this handler. The handler entity's `max_scope` when declared, otherwise the
+handler's own grant's `grants`. A BOUND, never an authority: it is only ever the
+ceiling half of `check_caller_path`, and nothing authorizes on it alone.
 
-/-- §6.3's per-entry listing check for one child segment (0.8.2.21/.22). -/
-def entryVisible (peer : Peer) (ctx : DispatchCtx) (dir segment : String) : Bool :=
+`none` means the handler has NO own grant — §6.8 makes that a refusal (R-d), never
+"no ceiling". The pattern may arrive ABSOLUTE (§6.6's tree walk answers store keys)
+and is stripped first: without the strip a declared `max_scope` is silently skipped
+and the own grant answers instead, so the bound "works" for the wrong reason (go
+vanguard, plant A3). -/
+def serveBound (peer : Peer) (pattern : String) : IO (Option (List Value)) := do
+  let pfx := "/" ++ peer.localPeer ++ "/"
+  let rel := if pattern.startsWith pfx then (pattern.drop pfx.length).toString else pattern
+  let declared ← do
+    match ← EntityCore.Store.getAt peer.store (pfx ++ rel) with
+    | some h => match field h "max_scope" with
+                | some (.array l) => pure (some l)
+                | _ => pure none
+    | none => pure none
+  match declared with
+  | some l => pure (some l)
+  | none =>
+    match ← EntityCore.Store.getAt peer.store (EntityCore.Capability.grantPathFor peer.localPeer rel) with
+    | some g => match field g "grants" with
+                | some (.array l) => pure (some l)
+                | _ => pure none
+    | none => pure none
+
+/-- §6.8 ROW 1 at a tree access: `check_caller_path` (§6.3, 0.8.3.1/.2) against the
+verified caller capability AND this handler's serve bound (R-a of
+SWEEP-RECIPE-0.8.2.31-to-0.8.3.13). Every tree `get`, `put` and listing entry goes
+through here; no single-authority `checkPathPermission` call remains at a row-1 site.
+
+A context with NO capability is §6.8's peer-root row ("A peer-root dispatch → no
+check") — the bootstrap/internal path — and stays unchecked: that is not row 1. A
+handler with no serve bound (no own grant) answers DENY: "never absent" is a refusal,
+never "unbounded". -/
+def callerPathAllowed (peer : Peer) (ctx : DispatchCtx) (operation path : String) : IO Bool := do
+  match ctx.callerCap with
+  | none => pure true
+  | some cap =>
+    match ← serveBound peer ctx.pattern with
+    | none => pure false
+    | some bound =>
+      pure (EntityCore.Capability.checkCallerPath peer.localPeer operation path cap bound ctx.pattern)
+
+/-- The request's OWN `resource.exclude` (§5.4, 0.8.3.1), read raw from the EXECUTE. -/
+def callerExcludes (exec : Entity) : List String :=
+  match field exec "resource" with
+  | some r => match mapGet r "exclude" with
+              | some a => EntityCore.Capability.textList a
+              | none => []
+  | none => []
+
+/-- `is_covered_by` against the request's own excludes, local frame. The caller arm is
+fail-OPEN on an unmatchable pattern (0.8.2.21): `canonSegs` answers the sentinel,
+`matchesSegNM` answers false, and the path survives — the same primitives
+`effectiveTargets` uses, so the asymmetry is inherited rather than restated. -/
+def coveredByCallerExclude (localPeer path : String) (excl : List String) : Bool :=
+  let cp := EntityCore.Capability.canonSegs localPeer path
+  excl.any (fun x => EntityCore.Capability.matchesSegNM cp (EntityCore.Capability.canonSegs localPeer x))
+
+/-- §6.3's per-entry listing check for one child segment (0.8.2.21/.22; 0.8.3.1).
+
+A listing is an EXPANSION of a prefix, so §5.4 (0.8.3.1) binds it: "a path the
+request's own `resource.exclude` covers (`is_covered_by`) MUST NOT be acted on" — the
+entry is OMITTED, no code added, whether or not there is a capability. Then the entry
+is checked under row 1, `check_caller_path`, never one `check_path_permission`. -/
+def entryVisible (peer : Peer) (ctx : DispatchCtx) (dir segment : String) : IO Bool := do
   let child := (if dir.isEmpty || dir.endsWith "/" then dir else dir ++ "/") ++ segment
-  pathPermitted peer ctx "get" child
+  if coveredByCallerExclude peer.localPeer child (callerExcludes ctx.exec) then pure false
+  else callerPathAllowed peer ctx "get" child
 
 /-- Render a directory listing, FILTERED per §6.3 (0.8.2.21/.22).
 
@@ -599,7 +664,7 @@ def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome 
     match hash with
     | some h => if !hasChildren && (← isDeletionMarker peer h) then pure false else pure true
     | none => pure true)
-  let entries := entries1.filter (fun (seg, _, _) => entryVisible peer ctx path seg)
+  let entries ← entries1.filterM (fun (seg, _, _) => entryVisible peer ctx path seg)
   let entryMap := entries.map (fun (seg, hash, hasChildren) =>
     (Value.text seg,
      toCbor (make "system/tree/listing-entry"
@@ -717,7 +782,7 @@ def treeGet (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       -- §6.3: the handler MUST verify the CALLER's capability covers the path it is
       -- about to read. Not a secondary check — the dispatch-level check never saw
       -- this path if the caller excluded it.
-      if !pathPermitted peer ctx "get" path then
+      if !(← callerPathAllowed peer ctx "get" path) then
         pure (err 403 "capability_denied" (some path))
       else
       match ← EntityCore.Store.getAt peer.store path with
@@ -749,7 +814,7 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       pure (err 400 "malformed_resource" (some target))
     else do
       let path := canonPath peer.localPeer target
-      if !pathPermitted peer ctx "put" path then
+      if !(← callerPathAllowed peer ctx "put" path) then
         pure (err 403 "capability_denied" (some path))
       else do
       let params := entityField ctx.exec "params"
@@ -907,17 +972,26 @@ def register (peer : Peer) (exec : Entity) : IO Outcome := do
         let operations := (mapGet manifest "operations").getD (.map [])
         let expressionPath := match mapGet manifest "expression_path" with | some (.text s) => some s | _ => none
         let internalScope := mapGet manifest "internal_scope"
+        -- max_scope is the handler's SERVE BOUND (§6.3, 0.8.3.2): it must survive onto
+        -- the handler entity or `serveBound` cannot see it. Declared in the type floor
+        -- and carried nowhere until 2026-10-01.
+        let maxScope := match mapGet manifest "max_scope" with
+          | some v@(.array _) => some v | _ => none
+        -- §6.13 `grant_scope = requested_scope or internal_scope or <default>`: absent
+        -- falls through, an explicit `[]` is KEPT ("MAY be empty — a valid scoping").
+        -- The final arm is §6.8's pinned default self-grant (0.8.2.3), not `[]`.
         let grantScope : List Value := match field req "requested_scope", internalScope with
           | some (.array l), _ => l
           | _, some (.array l) => l
-          | _, _ => []
+          | _, _ => defaultSelfGrant
         let interfaceRel := "system/handler/" ++ pattern
         let abs (rel : String) : String := "/" ++ peer.localPeer ++ "/" ++ rel
         -- (1) handler manifest at the pattern path
         let handlerE := make "system/handler"
           (.map ((.text "interface", .text interfaceRel) ::
                  (match expressionPath with | some p => [(.text "expression_path", .text p)] | none => [])
-                 ++ (match internalScope with | some s => [(.text "internal_scope", s)] | none => [])))
+                 ++ (match internalScope with | some s => [(.text "internal_scope", s)] | none => [])
+                 ++ (match maxScope with | some s => [(.text "max_scope", s)] | none => [])))
         EntityCore.Store.bind peer.store (abs pattern) handlerE
         -- (2) associated types
         (match field req "types" with
@@ -958,23 +1032,30 @@ def handlersHandler (peer : Peer) (exec : Entity) : IO Outcome := do
   | other => pure (err 501 "unsupported_operation" (some s!"handler: {other}"))
 
 /-- Entity-native dispatch (§6.13(a)): a registered handler's body at its
-expression_path; the minimal compute/literal seam (A-OC-010). -/
+expression_path; the minimal compute/literal seam (A-OC-010).
+
+§6.1 (0.8.3.6) "No runnable body": a handler that resolves but cannot be executed
+here — no body bound and no `expression_path`; an `expression_path` that names
+nothing; an expression this peer cannot evaluate — answers 501
+`unsupported_operation`, after `check_permission` and the grant validation, and
+"never 404". These were three private spellings (`no_handler_body`, 404
+`expression_not_found`, `unsupported_expression`) until 2026-10-01. -/
 def entityNativeDispatch (peer : Peer) (handlerPath : String) : IO Outcome := do
   match ← EntityCore.Store.getAt peer.store handlerPath with
   | none => pure (err 404 "handler_not_found" (some handlerPath))
   | some he => match textField he "expression_path" with
-    | none => pure (err 501 "no_handler_body" (some handlerPath))
+    | none => pure (err 501 "unsupported_operation" (some ("no runnable body: " ++ handlerPath)))
     | some exprPath => do
         let abs := canonPath peer.localPeer exprPath
         match ← EntityCore.Store.getAt peer.store abs with
-        | none => pure (err 404 "expression_not_found" (some abs))
+        | none => pure (err 501 "unsupported_operation" (some ("expression_path names nothing: " ++ abs)))
         | some expr =>
           if expr.typ == "compute/literal" then
             match field expr "value" with
             | some value => pure (ok (make "compute/result"
                 (.map [(.text "value", value), (.text "expression", .bytes expr.hash)])))
             | none => pure (err 400 "unexpected_params" (some "compute/literal missing value"))
-          else pure (err 501 "unsupported_expression" (some expr.typ))
+          else pure (err 501 "unsupported_operation" (some ("unsupported expression kind: " ++ expr.typ)))
 
 def typesHandler (_peer : Peer) (exec : Entity) : IO Outcome := do
   let op := (textField exec "operation").getD ""
@@ -997,9 +1078,9 @@ def ingestSignatures (peer : Peer) (env : Envelope) : IO Unit := do
       | some signerH => match includedGet env signerH with
         | some signerPeer => do
             EntityCore.Store.putEntity peer.store signerPeer
-            match bytesField e "target", bytesField signerPeer "public_key" with
-            | some target, some pk =>
-                let pid := EntityCore.Identity.peerIdOfPubkey pk
+            -- §7.4 peer_id_of: a signer whose key_type has no peer_id is NOT bound.
+            match bytesField e "target", EntityCore.Identity.peerIdOf signerPeer with
+            | some target, some pid =>
                 EntityCore.Store.bind peer.store ("/" ++ pid ++ "/system/signature/" ++ hex target) e
             | _, _ => pure ()
         | none => pure ()
@@ -1029,9 +1110,9 @@ def stripLocal (peer : Peer) (pattern : String) : String :=
 def dispatchGranterPeer (peer : Peer) (env : Envelope) (cap : Entity) : IO String := do
   match bytesField cap "granter" with
   | some gh => match ← resolveHash peer env gh with
-    | some g => match bytesField g "public_key" with
-                | some pk => pure (EntityCore.Identity.peerIdOfPubkey pk)
-                | none => pure peer.localPeer
+    -- §7.4 peer_id_of. A `none` keeps this function's existing fallback; the chain
+    -- verifier (`linkGranterPeer`) has already hard-failed such a leaf before here.
+    | some g => pure ((EntityCore.Identity.peerIdOf g).getD peer.localPeer)
     | none => pure peer.localPeer
   | none => pure peer.localPeer
 
@@ -1073,9 +1154,7 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
             -- The LEAF grantee must be this peer.
             let granteeLocal ← match bytesField cred "grantee" with
               | some gh => match ← resolveHash peer env gh with
-                           | some ge => match bytesField ge "public_key" with
-                                        | some pk => pure (EntityCore.Identity.peerIdOfPubkey pk == peer.localPeer)
-                                        | none => pure false
+                           | some ge => pure (EntityCore.Identity.peerIdOf ge == some peer.localPeer)   -- §7.4
                            | none => pure false
               | none => pure false
             if !granteeLocal then pure none
@@ -1089,7 +1168,7 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
       | _ => pure none
 
 def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
-    (handlerPattern : String) (env : Envelope) : IO Outcome := do
+    (_handlerPattern : String) (env : Envelope) (ownGrant : Entity) : IO Outcome := do
   match entityField exec "params" with
   | none => pure (err 400 "invalid_params" (some "dispatch-outbound requires a params entity"))
   | some p =>
@@ -1171,12 +1250,14 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
         let relaxTo ← match cred with
           | some c => targetMintedPeersRelaxation peer bundle targetPeer c
           | none => pure none
-        match ← EntityCore.Store.getAt peer.store
-                 (EntityCore.Capability.grantPathFor peer.localPeer handlerPattern) with
-        -- §6.8: a handler with no valid grant does not run. Fail closed rather than
-        -- falling back to the credential, which is the substitution §6.8 forbids.
-        | none => pure (err 403 "capability_denied" (some ("no handler grant for " ++ handlerPattern)))
-        | some ownGrant =>
+        --
+        -- R-d (0.8.3.13) SUPERSEDES the in-body absent-grant branch that stood here
+        -- (`403 capability_denied`, .31 recipe R5): dispatch now validates the grant
+        -- BEFORE this handler runs and answers 403 permission_denied, so the branch
+        -- was unreachable. `ownGrant` is the grant dispatch VALIDATED, carried rather
+        -- than re-read (which is also what .31's C7(b) asked for). A VALID grant that
+        -- does not cover the onward dispatch stays capability_denied (R13; §3.3).
+        do
           if !EntityCore.Capability.checkOutboundSubDispatch peer.localPeer targetPeer
                relTarget operation ownGrant resource relaxTo then
             -- §7a.1a: the surfaced code is the AUTHORIZATION domain's code. A generic
@@ -1196,6 +1277,40 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
                 let resultCbor := (field renv.root "result").getD (.map [])
                 pure (ok (make "primitive/any"
                   (.map [(.text "status", .uint status), (.text "result", resultCbor)])))
+
+-- ── §6.8 dispatch-time handler-grant validation (R-d, 0.8.3.13) ───────────────
+
+/-- §6.8's validation of the handler's OWN grant, run at dispatch AFTER
+`check_permission` and BEFORE the handler step, for every handler — language-native
+or entity-native (§6.5, 0.8.3.13; §9.1 "a missing grant is never passed over"):
+
+1. presence at `system/capability/grants/{pattern}`;
+2. authority — `granter` equals the local identity hash;
+3. signature — the `system/signature` at `system/signature/{hex(grant hash)}` names
+   the grant as `target` and the local identity as `signer`, AND its bytes verify
+   against the local public key;
+4. temporal validity — CAP-6a representability first, then `not_before`/`expires_at`.
+
+Any failure is treated as a missing grant: `none`, which dispatch answers 403
+`permission_denied` — never a fallback to the caller's capability. -/
+def validateOwnGrant (peer : Peer) (pattern : String) : IO (Option Entity) := do
+  match ← EntityCore.Store.getAt peer.store (EntityCore.Capability.grantPathFor peer.localPeer pattern) with
+  | none => pure none
+  | some g =>
+    let localId := peer.identity.identityHash
+    let granterOk := g.typ == "system/capability/token"
+      && (match bytesField g "granter" with | some gr => baEq gr localId | none => false)
+    if !granterOk then pure none
+    else match ← EntityCore.Store.getAt peer.store ("/" ++ peer.localPeer ++ "/system/signature/" ++ hex g.hash) with
+    | none => pure none
+    | some sgn =>
+      let named := (match bytesField sgn "target" with | some t => baEq t g.hash | none => false)
+        && (match bytesField sgn "signer" with | some sr => baEq sr localId | none => false)
+      if !named then pure none
+      else if !EntityCore.Identity.verifySignature sgn peer.identity.peerEntity then pure none
+      else
+        let now ← EntityCore.Net.nowMs ()
+        if EntityCore.Capability.temporalOk g now then pure (some g) else pure none
 
 -- ── dispatch chain (§6.5) ─────────────────────────────────────────────────────
 
@@ -1267,10 +1382,18 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               let granterPeer ← dispatchGranterPeer peer env cap
               match EntityCore.Capability.checkPermission peer.localPeer granterPeer exec cap (stripLocal peer pattern) with
               | .deny => pure (err 403 "capability_denied")
-              -- §6.3 needs the OWNING handler's pattern and the caller's
-              -- capability; both were just computed here, so they are CARRIED
-              -- rather than recomputed (0.8.2.23).
-              | .allow => match stripLocal peer pattern with
+              -- §6.5 (0.8.3.13): the handler grant is validated AFTER
+              -- check_permission — so a caller check_permission refuses sees one
+              -- answer whatever the grant's state — and BEFORE the handler step, for
+              -- every handler. A request failing both the grant and the body is
+              -- permission_denied, never 501.
+              | .allow => do
+               match ← validateOwnGrant peer pattern with
+               | none => pure (err 403 "permission_denied")
+               -- §6.3 needs the OWNING handler's pattern and the caller's
+               -- capability; both were just computed here, so they are CARRIED
+               -- rather than recomputed (0.8.2.23).
+               | some ownGrant => match stripLocal peer pattern with
                 | "system/tree" =>
                   treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern }
                 | "system/capability" => capabilityHandler peer exec callerCap
@@ -1281,7 +1404,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
                 -- 1 is matched peer-relative) and the parent envelope (the §7a.2a
                 -- bundle base). Both were computed above, so they are CARRIED.
                 | "system/validate/dispatch-outbound" =>
-                    dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env
+                    dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env ownGrant
                 | _ => entityNativeDispatch peer pattern
     let response := EntityCore.Wire.makeResponse requestId outcome.status outcome.result
     pure (some { root := response, included := outcome.included })
@@ -1316,14 +1439,21 @@ NARROW BY DESIGN for `dispatch-outbound`, and the narrowness is what makes the
 intersection MEASURABLE. GUIDE-CONFORMANCE §7a.1 makes it a scaffold-contract
 requirement: with a wide grant, consulting it and skipping it give the same answer on
 every input, so the confused-deputy discriminator cannot fire and a bypass reads as
-conformant. Every other handler keeps the empty list, which is the right default for a
-handler that never dispatches onward. -/
+conformant.
+
+EVERY OTHER HANDLER TAKES §6.8's DEFAULT SELF-GRANT (0.8.2.3), never `[]`. This
+bound `[]` until 2026-10-01 on the reasoning that an empty grant suits a handler that
+never dispatches onward — harmless while nothing read the grant as a ceiling, and
+wrong by the text throughout ("an implementation that reads `[]` literally produces
+handlers that cannot function"). Under 0.8.3.2 the own grant IS the serve bound of
+every handler that declares no `max_scope`, so `[]` on `system/tree` would refuse
+every row-1 tree access (R-c of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13). -/
 def ownGrantsFor (pattern : String) : List Value :=
   if pattern == "system/validate/dispatch-outbound" then
     [ .map [ (.text "handlers", .map [(.text "include", .array [.text "system/validate/echo"])]),
              (.text "operations", .map [(.text "include", .array [.text "echo"])]),
              (.text "resources", .map [(.text "include", .array [.text "system/handler/system/validate/echo"])]) ] ]
-  else []
+  else defaultSelfGrant
 
 /-- Bootstrap one handler's tree entities (manifest at pattern, interface at index,
 own grant) — shared by the core handlers and the §7a conformance handlers. -/
@@ -1336,8 +1466,13 @@ def bootstrapHandler (peer : Peer)
   let interfaceE := make "system/handler/interface"
     (.map [(.text "pattern", .text pattern), (.text "name", .text name), (.text "operations", operations)])
   EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/handler/" ++ pattern) interfaceE
-  let (token, _) ← mintToken peer peer.identity.identityHash none (ownGrantsFor pattern)
+  -- The SIGNATURE is bound too (R-d, 0.8.3.13): §6.8's dispatch-time validation
+  -- verifies the grant against the local key, and this discarded it (`let (token, _)`)
+  -- until 2026-10-01 — harmless while nothing validated, and the moment dispatch did,
+  -- every bootstrap handler would answer 403 permission_denied.
+  let (token, sgn) ← mintToken peer peer.identity.identityHash none (ownGrantsFor pattern)
   EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/capability/grants/" ++ pattern) token
+  EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/signature/" ++ hex token.hash) sgn
 
 def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := none) : IO Peer := do
   -- A `--name` seed gives a *persistent* identity (deterministic peer_id);

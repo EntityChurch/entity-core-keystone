@@ -114,10 +114,18 @@ func TestDecodeBoundaryCauseSplit(t *testing.T) {
 
 	// A CORRECTLY keyed entry whose entity carries a wrong content_hash is the
 	// same class (§1.8 item 1) and takes the same code.
+	//
+	// The wrong hash is the REAL 0x00 hash with one digest byte flipped. Until
+	// 2026-10-01 it was 33 bytes of 0x22 — a well-formed varint naming hash FORMAT
+	// 0x22, which under 0.8.3.12 is a code in an address and answers
+	// unsupported_content_hash_format (R-e). The fixture reached its intended
+	// cause only because nothing checked the format first.
+	wrong := append([]byte(nil), good.Hash...)
+	wrong[len(wrong)-1] ^= 0xFF
 	tampered := cbor.NewMap(
 		cbor.Entry("type", cbor.Text(good.Type)),
 		cbor.Entry("data", good.Data),
-		cbor.Entry("content_hash", cbor.Bytes(bytes.Repeat([]byte{0x22}, 33))),
+		cbor.Entry("content_hash", cbor.Bytes(wrong)),
 	)
 	if _, err := EntityOfCbor(tampered); err != ErrHashMismatch {
 		t.Errorf("tampered content_hash: expected ErrHashMismatch, got %v", err)

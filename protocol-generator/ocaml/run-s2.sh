@@ -42,7 +42,34 @@ CORE='set -e
 
 AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 
+# THE COUNT IS ASSERTED HERE TOO, NOT ONLY INSIDE THE EXECUTABLE (R-W of
+# SWEEP-RECIPE-0.8.2.31-to-0.8.3.13, added 2026-10-01). selftest.exe carries its own
+# floor, but that floor lives in the file whose checks it counts -- a deletion that
+# also lowers it reads clean. The 0.8.3.x rules have NO oracle check; selftest's
+# M1_rules rows are the only thing that measures them. The exit code is read
+# directly (captured, never piped: `cmd | tee` reports tee's status), then the
+# rendered count is held to this floor. This suite has no skip mechanism -- every
+# `check` runs or the executable dies non-zero -- so there is no SKIP to count.
+#   137 = 80 before the sweep + 57 M1 rule checks (R-c 7, R-a 10, R-d 17, R-e 12, R-b 11;
+#         test/m1_rules.ml). Raise it in the commit that adds checks.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-137}"
+
+core() {
+  local out
+  out="$(run "$CORE" 2>&1)" || { echo "$out"; echo "run-s2: CORE suite FAILED" >&2; return 1; }
+  echo "$out"
+  local n
+  n="$(printf '%s\n' "$out" | sed -n 's/^selftest: all \([0-9][0-9]*\) uncovered-range checks PASS$/\1/p')"
+  if [ -z "$n" ]; then
+    echo "run-s2: selftest printed no pass count — cannot tell all-green from nothing-ran" >&2; return 1
+  fi
+  if [ "$n" -lt "$SELFTEST_FLOOR" ]; then
+    echo "run-s2: selftest ran $n checks, floor is $SELFTEST_FLOOR — the suite SHRANK" >&2; return 1
+  fi
+  echo "run-s2: OK — selftest $n checks passed (floor $SELFTEST_FLOOR)"
+}
+
 case "${1:-all}" in
   agility) run "$AGILITY" ;;
-  *)       run "$CORE" && run "$AGILITY" ;;
+  *)       core && run "$AGILITY" ;;
 esac

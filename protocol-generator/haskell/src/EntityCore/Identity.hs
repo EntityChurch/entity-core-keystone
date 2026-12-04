@@ -25,6 +25,7 @@ module EntityCore.Identity
   , identityOfSeed
   , peerEntityOfPubkey
   , peerIdOfPubkey
+  , peerIdOf
   , signEntity
   , verifySignature
   , ed25519VerifyRaw
@@ -36,7 +37,7 @@ import qualified Data.Text.Encoding as TE
 
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.ContentHash (authorContentHash, peerIdentityFloorFormat)
-import EntityCore.Model (Entity (..), bytesField, makeEntity)
+import EntityCore.Model (Entity (..), bytesField, makeEntity, textField)
 import EntityCore.PeerId (derivePeerId, formatPeerId)
 import qualified EntityCore.Signature as Sig
 
@@ -61,6 +62,28 @@ peerEntityOfPubkey publicKey =
 -- hash_type 0x00, digest = the raw public key.
 peerIdOfPubkey :: ByteString -> Text
 peerIdOfPubkey publicKey = TE.decodeUtf8 (formatPeerId (derivePeerId 0x01 publicKey))
+
+-- | §7.4's @peer_id_of@ (0.8.3.1): the peer_id of a resolved @system/peer@,
+-- DERIVED from @(public_key, key_type)@ and never read from a field.
+--
+-- @
+-- peer_id_of(peer):
+--   code = key_type_code(peer.data.key_type)   ; §1.5 string → code table
+--   if code is null: return null               ; unallocated key_type — no peer_id
+--   return derive_peer_id(peer.data.public_key, code)
+-- @
+--
+-- /"An implementation MUST derive with the same @key_type@ table it verifies
+-- signatures with"/ — and this peer verifies Ed25519 only on the wire
+-- ('verifySignature'; Ed448 lives in the agility test corpus, not here), so the
+-- table is @{"ed25519" -> 0x01}@ and EVERYTHING else, absent included, has no
+-- peer_id. Each call site treats 'Nothing' "as it treats an unresolvable entity (a
+-- root check denies; ingestion does not bind)". Until 2026-10-01 every site
+-- derived Ed25519 from @public_key@ and ignored @key_type@.
+peerIdOf :: Entity -> Maybe Text
+peerIdOf peer = case (textField peer "key_type", bytesField peer "public_key") of
+  (Just "ed25519", Just pk) -> Just (peerIdOfPubkey pk)
+  _ -> Nothing
 
 -- | Build the local identity from a 32-byte seed. Errors only on a malformed
 -- seed length (caught at host startup, not on the wire).

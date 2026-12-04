@@ -87,6 +87,13 @@ inductive EnvelopeRefusal where
   /-- Bytes that never become an Envelope: a shape violation in the envelope or
   entity wrapper. §4.11's framing arm — `400 invalid_request`. -/
   | malformed
+  /-- §1.2 (0.8.3.8/.12): a carried `content_hash` whose FORMAT CODE — a well-formed
+  varint — names an algorithm this peer does not compute (a Reserved code, or any
+  code other than `0x00`, the only one recomputed here). "What is emitted and refused
+  is a CODE in an address", so this is `400 unsupported_content_hash_format`, decided
+  BEFORE the recompute: nothing was mis-hashed. It read `hash_mismatch` until
+  2026-10-01 (R-e of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13). -/
+  | unsupportedHashFormat
   deriving Repr, Inhabited, BEq
 
 def ofCborE (v : Value) : Except EnvelopeRefusal Entity :=
@@ -97,7 +104,16 @@ def ofCborE (v : Value) : Except EnvelopeRefusal Entity :=
       -- §1.8 fidelity is the SAME RESOLUTION-INTEGRITY CAUSE as a mis-keyed
       -- `included` entry, one level in: canonical encoding, no tag, and the false
       -- thing is the hash claim.
-      | some (.bytes h) => if baEq h e.hash then .ok e else .error .hashMismatch
+      --
+      -- The format is a VARINT (§1.2), so it is decoded with the codec, never read as
+      -- a first byte: a MALFORMED prefix keeps its old answer (the carried hash cannot
+      -- bind), and only a well-formed code other than 0x00 is "a code we do not run".
+      | some (.bytes h) =>
+        match EntityCore.Codec.Varint.varintDecode h with
+        | some (code, _) =>
+          if code != 0x00 then .error .unsupportedHashFormat
+          else if baEq h e.hash then .ok e else .error .hashMismatch
+        | none => if baEq h e.hash then .ok e else .error .hashMismatch
       | _ => .ok e
   | _, _ => .error .malformed
 

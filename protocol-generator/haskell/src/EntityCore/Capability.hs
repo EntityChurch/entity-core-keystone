@@ -26,6 +26,12 @@ module EntityCore.Capability
     -- * §5.2 effective targets + §6.3 handler-level path check
   , effectiveTargets
   , checkPathPermission
+    -- * §6.8 default self-grant + §6.3 serve bound (0.8.2.3 / 0.8.3.2)
+  , defaultSelfGrant
+  , serveBoundOf
+    -- * §6.3 check_caller_path — §6.8 row 1 (0.8.3.1 / 0.8.3.2)
+  , checkCallerPath
+  , coveredByCallerExclude
   , resolveGranterPeerId
   , grantsOfToken
   , parseGrant
@@ -70,7 +76,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (peerIdOfPubkey, verifySignature)
+import EntityCore.Identity (peerIdOf, verifySignature)
 import EntityCore.Model
 import qualified EntityCore.PeerId as PeerId
 
@@ -350,9 +356,7 @@ resolveGranterPeerId :: Resolver -> Entity -> Maybe Text
 resolveGranterPeerId resolve cap =
   case bytesField cap "granter" of
     Nothing -> Nothing
-    Just gh -> case resolve gh of
-      Just g -> peerIdOfPubkey <$> bytesField g "public_key"
-      Nothing -> Nothing
+    Just gh -> resolve gh >>= peerIdOf -- §7.4 peer_id_of: no peer_id -> unresolvable
 
 -- | Gate the wire request at the dispatch authorization boundary. @granterPeer@
 -- is the §PR-8 frame for the cap's grant resource patterns; every other dimension
@@ -463,6 +467,104 @@ checkPathPermission localPeer operation path token handlerPattern =
           && matchesScope localPeer cp (grResources g) PathScope
    in any grantOk (grantsOfToken token)
 
+-- ── §6.8 default self-grant + §6.3 serve bound ────────────────────────────────
+
+-- | §6.8's pinned DEFAULT SELF-GRANT (normative since ENTITY-CORE-PROTOCOL
+-- 0.8.2.3), the grant a handler takes when its manifest declares neither
+-- @requested_scope@ nor @internal_scope@:
+--
+-- @
+-- grant_scope = manifest.data.requested_scope
+--            or manifest.data.internal_scope
+--            or [ { handlers:   {include: ["*"]}
+--                 , operations: {include: ["*"]}
+--                 , resources:  {include: ["/*/*"]}
+--                 ; peers: OMITTED — defaults to {include: [local_peer_id]} (§3.6)
+--                 } ]
+-- @
+--
+-- /"…an implementation that reads @[]@ literally produces handlers that cannot
+-- function."/ @resources@ spans every namespace of the LOCAL store; @peers@ is what
+-- keeps it local, and it is deliberately ABSENT (§3.6 default), not @["*"]@. This
+-- peer bound @[]@ for every bootstrap handler and defaulted @register@ to @[]@
+-- until 2026-10-01 — harmless while nothing read the grant as a ceiling, and wrong
+-- by the text throughout. Under 0.8.3.2 the own grant IS the serve bound of every
+-- handler without @max_scope@, so @[]@ on @system/tree@ refuses every row-1 access.
+defaultSelfGrant :: [Value]
+defaultSelfGrant =
+  [ VMap
+      [ (VText "handlers", VMap [(VText "include", VArray [VText "*"])])
+      , (VText "operations", VMap [(VText "include", VArray [VText "*"])])
+      , (VText "resources", VMap [(VText "include", VArray [VText "/*/*"])])
+      ]
+  ]
+
+-- | §6.3's @serve_bound@ (0.8.3.2): §6.8 row 1's CEILING — how far a caller may
+-- DIRECT this handler.
+--
+-- @
+-- serve_bound(handler, handler_grant):
+--   if handler.data.max_scope is present:
+--     return {data: {grants: handler.data.max_scope}}
+--   return handler_grant
+-- @
+--
+-- /"A bound is not an authority: it is only ever intersected with a principal's
+-- capability, so it is not signed and confers nothing."/ It is consumed ONLY as
+-- the ceiling half of 'checkCallerPath', never as a substitute for the principal.
+--
+-- 'Nothing' means the handler has no own grant: §6.8 says the bound is "never
+-- absent", and a handler with no grant does not run (R-d) — so the absence is a
+-- REFUSAL at every consumer, never "no ceiling". Reading it as unbounded is the
+-- EXTENSION-TREE §8.5 reduction §6.8 names.
+serveBoundOf :: Maybe Entity -> Maybe Entity -> Maybe Entity
+serveBoundOf mhandler mgrant = case mhandler >>= (`field` "max_scope") of
+  Just ms@(VArray _) -> Just (makeEntity "system/capability/token" (VMap [(VText "grants", ms)]))
+  _ -> case mgrant of
+    Just g | Just (VArray _) <- field g "grants" -> Just g
+    _ -> Nothing
+
+-- | §6.3's @check_caller_path@ (0.8.3.1; ceiling 0.8.3.2) — §6.8 ROW 1, an
+-- access that serves a caller's request. TWO authorities, one frame:
+--
+-- @
+-- check_caller_path(operation, path, principal_capability, ceiling, handler_pattern, local_peer_id):
+--   if check_path_permission(operation, path, principal_capability, handler_pattern, local_peer_id) != ALLOW:
+--     return DENY
+--   return check_path_permission(operation, path, ceiling, handler_pattern, local_peer_id)
+-- @
+--
+-- /"A single @check_path_permission@ call on either set alone is not row 1: on the
+-- principal's capability alone it omits the ceiling, and on the handler's grant
+-- alone it is the substitution §6.8 forbids."/ Both calls use the SAME
+-- @handler_pattern@ — the handler that OWNS the operation.
+--
+-- The ceiling is 'serveBoundOf''s answer; 'Nothing' (the handler has no own grant)
+-- is DENY, never "unbounded" — §6.8: the bound is "never absent".
+checkCallerPath :: Text -> Text -> Text -> Entity -> Maybe Entity -> Text -> Bool
+checkCallerPath localPeer operation path principal mceiling handlerPattern =
+  checkPathPermission localPeer operation path principal handlerPattern
+    && case mceiling of
+      Just bound -> checkPathPermission localPeer operation path bound handlerPattern
+      Nothing -> False
+
+-- | §5.4 (0.8.3.1): /"Where a handler expands a subject into paths — a pattern
+-- target, a prefix — … a path the request's own @resource.exclude@ covers
+-- (@is_covered_by@) MUST NOT be acted on [MUST]. … An excluded member is omitted,
+-- as the listing filter omits; no code is added."/ A directory listing is the
+-- expansion of a prefix.
+--
+-- The request's OWN excludes, read raw from the EXECUTE, in the local frame. The
+-- caller arm is fail-OPEN on an unmatchable pattern (0.8.2.21): 'canonicalize'
+-- answers the sentinel, 'matchesPattern' answers False, and the path survives.
+coveredByCallerExclude :: Text -> Text -> Entity -> Bool
+coveredByCallerExclude localPeer path exec =
+  let excl = case field exec "resource" of
+        Just r@(VMap _) -> maybe [] textList (mapGet r "exclude")
+        _ -> []
+      cp = canonicalize localPeer path
+   in any (\x -> matchesPattern cp (canonicalize localPeer x)) excl
+
 -- ── §3.6 M3 multi-signature granter ────────────────────────────────────────────
 -- The capability @granter@ field is a union (§3.6): a single @system/hash@ (bytes,
 -- single-sig — the existing behavior) OR a @{signers: [system/hash], threshold:
@@ -525,7 +627,7 @@ verifyMultiSigRoot localPeer nowMs resolve included cap mg =
   let signers = mgSigners mg
       n = length signers
       threshold = mgThreshold mg
-      peerIdOf h = resolve h >>= \p -> peerIdOfPubkey <$> bytesField p "public_key"
+      peerIdOfSigner h = resolve h >>= peerIdOf -- §7.4 peer_id_of
       -- §3.6 M3 structure — root-only; a real quorum (n ≥ 2); a usable threshold
       -- (2 ≤ threshold ≤ n); distinct signers.
       structureOk =
@@ -535,7 +637,7 @@ verifyMultiSigRoot localPeer nowMs resolve included cap mg =
           && threshold <= fromIntegral n
           && not (hasDuplicateSigners signers)
       -- §5.5 M6 root-at-local — the local peer MUST be a quorum member.
-      localInSigners = any (\s -> peerIdOf s == Just localPeer) signers
+      localInSigners = any (\s -> peerIdOfSigner s == Just localPeer) signers
       -- temporal validity + grantee resolution (as for any root).
       temporalOk =
         temporalFieldsRepresentable cap   -- CAP-6a: see the chain-walk note below
@@ -588,9 +690,9 @@ linkGranterPeer :: Resolver -> Text -> Entity -> Maybe Text
 linkGranterPeer resolve localPeer cap =
   case bytesField cap "granter" of
     Nothing -> Just localPeer -- multi-sig root (M3) → local frame
-    Just gh -> case resolve gh of
-      Just g -> peerIdOfPubkey <$> bytesField g "public_key"
-      Nothing -> Nothing -- unresolvable granter → deny
+    -- §7.4 peer_id_of: an unresolvable granter, or one whose key_type has no
+    -- peer_id, → deny.
+    Just gh -> resolve gh >>= peerIdOf
 
 -- | §5.6: every child include covered by parent include; child inherits all
 -- parent excludes. §5.5a: each side's patterns canonicalize against THAT side's
@@ -752,11 +854,9 @@ verifyCapabilityChainRootedAt localPeer rootPeer nowMs resolve included capabili
               | rootPeer /= localPeer -> False
               | otherwise -> verifyMultiSigRoot localPeer nowMs resolve included root mg
             Nothing -> case bytesField root "granter" of
-              Just gh -> case resolve gh of
-                Just g -> case bytesField g "public_key" of
-                  Just pk -> peerIdOfPubkey pk == rootPeer
-                  Nothing -> False
-                Nothing -> False
+              -- §7.4 peer_id_of: a root whose system/peer has no peer_id (an
+              -- unsupported key_type) is unresolvable, and a root check denies.
+              Just gh -> (resolve gh >>= peerIdOf) == Just rootPeer
               Nothing -> False
        in if not rootOk
             then (Deny, False)
@@ -934,12 +1034,9 @@ targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included 
                 [] -> Nothing
         _ -> Nothing
   where
+    -- §7.4 peer_id_of (0.8.3.1).
     granteeIsLocal = case bytesField cred "grantee" of
-      Just gh -> case resolve gh of
-        Just ge -> case bytesField ge "public_key" of
-          Just pk -> peerIdOfPubkey pk == localPeer
-          Nothing -> False
-        Nothing -> False
+      Just gh -> (resolve gh >>= peerIdOf) == Just localPeer
       Nothing -> False
 
 -- | §1.4's PD-2 gate: @check_permission@ run before a locally-originated

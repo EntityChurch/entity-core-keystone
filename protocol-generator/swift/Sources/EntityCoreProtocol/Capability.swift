@@ -456,6 +456,78 @@ public enum Capability {
         return false
     }
 
+    // MARK: §6.3 serve_bound and check_caller_path (0.8.3.1 / 0.8.3.2)
+
+    /// §6.8's pinned DEFAULT SELF-GRANT (normative since 0.8.2.3) for a handler that
+    /// declares neither `requested_scope` nor `internal_scope`:
+    ///
+    ///     [ { handlers: {include: ["*"]}, operations: {include: ["*"]},
+    ///         resources: {include: ["/*/*"]} } ]   ; peers OMITTED -> local only
+    ///
+    /// `resources` spans every namespace of the LOCAL store; `peers` is what keeps it
+    /// local, and it is deliberately ABSENT (§3.6 default), never `["*"]` — §6.8 names
+    /// that as "the one direction that must not be widened". This peer bound `[]`
+    /// until 2026-10-01, which "produces handlers that cannot function" once anything
+    /// reads the grant: under 0.8.3.2 it is the serve bound of every handler that
+    /// declares no `max_scope`, so `[]` on `system/tree` refuses every row-1 access.
+    public static var defaultSelfGrant: [CBORValue] {
+        [.textMap([
+            ("handlers", .textMap([("include", .array([.text("*")]))])),
+            ("operations", .textMap([("include", .array([.text("*")]))])),
+            ("resources", .textMap([("include", .array([.text("/*/*")]))])),
+        ])]
+    }
+
+    /// §6.3 `serve_bound(handler, handler_grant)` (0.8.3.2): §6.8 ROW 1's CEILING —
+    /// how far a caller may DIRECT this handler. The handler entity's `max_scope` when
+    /// declared, otherwise the handler's own grant's `grants`.
+    ///
+    /// A BOUND, NEVER AN AUTHORITY: it is only ever the ceiling half of
+    /// `checkCallerPath`, never a substitute for the principal. `nil` means there is
+    /// no own grant and no declared reach — §6.8 makes that a REFUSAL, never "no
+    /// ceiling" (the EXTENSION-TREE §8.5 reduction §6.8 names as the misreading).
+    ///
+    /// A `max_scope` that is PRESENT but not an array is a declaration this peer cannot
+    /// read; it fails CLOSED (an empty bound, which denies every path) rather than
+    /// falling through to the own grant, because "present" is the text's test.
+    public static func serveBound(handler: Entity?, handlerGrant: Entity?) -> [GrantEntry]? {
+        if let ms = handler?.data.mapValue("max_scope") {
+            return (ms.arrayValue ?? []).map { GrantEntry.from($0) }
+        }
+        guard let g = handlerGrant, let gs = g.data.arrayAt("grants") else { return nil }
+        return gs.map { GrantEntry.from($0) }
+    }
+
+    /// §6.3 `check_caller_path` (0.8.3.1; ceiling 0.8.3.2) — §6.8 ROW 1, an access
+    /// that serves a caller's request. TWO authorities, ONE frame: check_path_permission
+    /// on the PRINCIPAL's capability, then on the CEILING (the serve bound), both with
+    /// the same `handlerPattern` (the handler that OWNS the operation). *"A single
+    /// `check_path_permission` call on either set alone is not row 1"* — on the caller
+    /// alone it omits the ceiling; on the handler's grant alone it is the substitution
+    /// §6.8 forbids. `checkPathPermission` itself stays single-authority (row 2).
+    public static func checkCallerPath(
+        operation: String, path: String, principal: [GrantEntry], ceiling: [GrantEntry],
+        handlerPattern: String, localPeerID: String
+    ) -> Bool {
+        guard checkPathPermission(operation: operation, path: path, handlerPattern: handlerPattern,
+                                  grants: principal, localPeerID: localPeerID) else { return false }
+        return checkPathPermission(operation: operation, path: path, handlerPattern: handlerPattern,
+                                   grants: ceiling, localPeerID: localPeerID)
+    }
+
+    /// §5.4 (0.8.3.1): where a handler EXPANDS a subject into paths — a pattern, a
+    /// prefix, a directory listing — a path the request's OWN `resource.exclude` covers
+    /// (`is_covered_by`) MUST NOT be acted on; it is omitted, as the listing filter
+    /// omits, with no code added. Local frame. The caller arm is fail-OPEN on an
+    /// unmatchable pattern (0.8.2.21): `canonicalize` answers `neverMatch`,
+    /// `matchesPattern` answers false, and the path survives.
+    public static func coveredByCallerExclude(_ path: String, execute: Entity, localPeerID: String) -> Bool {
+        guard let r = execute.data.mapValue("resource"), case .map = r else { return false }
+        let excl = (r.arrayAt("exclude") ?? []).compactMap { $0.textValue }
+        guard !excl.isEmpty else { return false }
+        return isCoveredBy(canonicalize(path, frame: localPeerID), excl, frame: localPeerID)
+    }
+
     /// §5.2 extract_peer: first segment if a peer_id, else local.
     public static func extractPeer(_ uri: String, localPeerID: String) -> String {
         let trimmed = uri.hasPrefix("/") ? String(uri.dropFirst()) : uri
@@ -806,12 +878,35 @@ public enum Capability {
 
     // MARK: signature verification
 
-    /// Derive a resolved `system/peer` entity's peer_id from its `public_key`
-    /// (§1.5 identity-multihash for Ed25519). Returns nil when the entity has no
-    /// usable key → the caller denies (never a silent fallback).
+    /// §7.4 `peer_id_of(peer)` (0.8.3.1): the peer_id of a resolved `system/peer`,
+    /// DERIVED from `(public_key, key_type)` and never read from a field. §3.5's type is
+    /// `{public_key, key_type}` and carries no peer_id.
+    ///
+    /// `key_type` maps through §1.5's string → code table — and through the SAME table
+    /// this peer verifies signatures with (§7.4: "a recovery narrower than that table
+    /// does not fail — it binds a signature at a different path"). This peer verifies
+    /// Ed25519 only, so the table is `{"ed25519" → 0x01}`; every other key_type,
+    /// ABSENT included, has no peer_id here and answers `nil`. Each call site treats
+    /// `nil` as an unresolvable entity: a root check DENIES, ingestion does NOT BIND.
+    ///
+    /// Until 2026-10-01 this read `public_key` alone and derived Ed25519 regardless of
+    /// `key_type`, so the LOCAL key filed under `key_type: "ed448"` resolved as the
+    /// local peer. `PeerIDOfTests` is the gate.
     public static func peerIDOf(_ peer: Entity) -> String? {
+        guard let code = keyTypeCode(peer.data.textAt("key_type")) else { return nil }
         guard let pk = peer.data.bytesAt("public_key") else { return nil }
-        return try? PeerID.fromEd25519(publicKey: pk).format()
+        switch code {
+        case 0x01: return try? PeerID.fromEd25519(publicKey: pk).format()
+        default: return nil
+        }
+    }
+
+    /// §1.5's `key_type` string → code table, restricted to what this peer VERIFIES.
+    static func keyTypeCode(_ keyType: String?) -> UInt64? {
+        switch keyType {
+        case "ed25519": return 0x01
+        default: return nil
+        }
     }
 
     /// Verify a `system/signature` entity against the signer's `system/peer` entity.

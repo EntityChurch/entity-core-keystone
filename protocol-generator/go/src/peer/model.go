@@ -173,6 +173,14 @@ var ErrBadEntity = errors.New("peer: bad entity")
 // refusal until 0.8.2.24 (measured on the wire: arc-probe B1/B2).
 var ErrHashMismatch = errors.New("peer: content_hash does not bind (400 hash_mismatch)")
 
+// ErrUnsupportedHashFormat signals a carried content_hash whose FORMAT byte this
+// peer does not compute (§1.2, 0.8.3.8/.12): a Reserved code, or any format other
+// than 0x00 — the only one this peer recomputes at ingest. "What is emitted and
+// refused is a CODE in an address", so this is 400 unsupported_content_hash_format,
+// and it is decided BEFORE the recompute: nothing was mis-hashed, the address names
+// an algorithm we do not run. Until 2026-10-01 it read 400 hash_mismatch.
+var ErrUnsupportedHashFormat = errors.New("peer: content_hash names an unsupported format (400 unsupported_content_hash_format)")
+
 // EntityOfCbor parses a wire entity map, recomputes the hash from {type, data},
 // and validates it against the carried content_hash (§1.8 fidelity:
 // validate-before-trust). The recomputed hash is trusted, not the wire bytes.
@@ -190,6 +198,12 @@ func EntityOfCbor(m cbor.Value) (Entity, error) {
 		return Entity{}, err
 	}
 	if carried, ok := MapField(m, "content_hash"); ok && carried.Kind == cbor.KindBytes {
+		// The format is a VARINT (§1.2), so decode it with the codec rather than
+		// reading a byte: a malformed one keeps its old answer (the carried hash
+		// cannot bind), a well-formed one other than 0x00 is a code we do not run.
+		if code, _, err := entitycore.DecodeHashFormat(carried.Bytes); err == nil && code != 0x00 {
+			return Entity{}, ErrUnsupportedHashFormat // §1.2: a code in an address
+		}
 		if !bytesEqual(carried.Bytes, e.Hash) {
 			return Entity{}, ErrHashMismatch // §1.8 content_hash mismatch
 		}

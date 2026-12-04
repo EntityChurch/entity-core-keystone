@@ -30,8 +30,8 @@ if [ "${INCONTAINER:-0}" != "1" ]; then
     echo "    -w /work/ffi-generator/c-abi/entity-core-codec-ffi-rust \\" >&2
     echo "    localhost/entity-core-keystone/cargo:latest cargo build --release" >&2
     exit 2; }
-  exec podman run $PODMAN_RUN_CAPS --rm --network=none \
-    -e INCONTAINER=1 -e PROOF_FLOOR="${PROOF_FLOOR:-}" \
+  exec podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
+    -e INCONTAINER=1 -e PROOF_FLOOR="${PROOF_FLOOR:-}" -e SELFTEST_FLOOR="${SELFTEST_FLOOR:-}" \
     -v "$HOSTREPO":/work:Z \
     -v "$HOSTREPO/$CODEC_DIR_HOST_REL":/codec:z,ro \
     -w /work/protocol-generator/lean -e LD_LIBRARY_PATH=/codec \
@@ -44,8 +44,8 @@ lake build
 [ "${1:-test}" = "build" ] && exit 0
 echo "── ECF conformance corpus ──"
 .lake/build/bin/conformance "$CORPUS"
-echo "── uncovered-range selftests ──"
-.lake/build/bin/selftest
+echo "── uncovered-range selftests (count asserted: selftest-floor.sh) ──"
+sh ./selftest-floor.sh .lake/build/bin/selftest
 
 # ── the proofs: THE proof check, and until 2026-09-03 nothing ran it ──────────
 # `lake build EntityCoreProofs` is called "the proof check" in three keystone

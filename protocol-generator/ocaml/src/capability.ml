@@ -284,10 +284,9 @@ let resolve_granter_peer_id ~resolve_fn (cap : Model.entity) : string option =
   | None -> None
   | Some gh ->
       (match resolve_fn gh with
-       | Some g ->
-           (match Model.bytes_field g "public_key" with
-            | Some pk -> Some (Identity.peer_id_of_pubkey pk)
-            | None -> None)                                (* multisig / no single key → local *)
+       (* §7.4 peer_id_of (0.8.3.1): derived through key_type; an unsupported or
+          absent key_type is unresolvable, which here is the local frame. *)
+       | Some g -> Identity.peer_id_of g                   (* multisig / no single key → local *)
        | None -> None)                                     (* unresolvable granter → local *)
 
 (* check_permission gates the wire request at the dispatch authorization boundary.
@@ -432,6 +431,86 @@ let check_path_permission ~local_peer ~(operation : string) ~(path : string)
       && matches_scope ~local_peer ~kind:Path_scope cp g.resources)
     (grants_of_token token)
 
+(* ── §6.3 serve_bound and check_caller_path (0.8.3.1 / 0.8.3.2) ──────────────── *)
+
+(* [serve_bound] is §6.3's serve_bound (0.8.3.2), the CEILING of §6.8 row 1 -- how
+   far a caller may DIRECT this handler:
+
+     serve_bound(handler, handler_grant):
+       if handler.data.max_scope is present:
+         return {data: {grants: handler.data.max_scope}}
+       return handler_grant
+
+   The handler entity's [max_scope] when declared, otherwise the handler's OWN
+   grant's [grants]. It is a BOUND, never an authority: "it is only ever intersected
+   with a principal's capability, so it is not signed and confers nothing".
+
+   [None] means the handler has no own grant. §6.8 says the bound is "never absent",
+   and a missing grant is a refusal (R-d), NEVER "no ceiling" -- the EXTENSION-TREE
+   §8.5 reduction §6.8 names as the misreading.
+
+   THE PATTERN MAY ARRIVE ABSOLUTE. §6.6's tree walk answers [/{local}/system/tree]
+   because store keys are absolute; the handler entity is keyed by the same absolute
+   path but must be built from the RELATIVE pattern or the lookup doubles the peer
+   segment. Without the strip a declared max_scope is silently skipped and the own
+   grant answers instead -- the bound then "works" for the wrong reason (found on the
+   [go] vanguard by its plant A3). *)
+let serve_bound ~(local_peer : string) ~store (pattern : string) : Cbor.t list option =
+  let prefix = "/" ^ local_peer ^ "/" in
+  let rel =
+    if starts_with ~prefix pattern then
+      String.sub pattern (String.length prefix) (String.length pattern - String.length prefix)
+    else pattern
+  in
+  let declared =
+    match Store.get_at store ~path:(prefix ^ rel) with
+    | Some h -> ( match Model.field h "max_scope" with Some (Cbor.Array l) -> Some l | _ -> None)
+    | None -> None
+  in
+  match declared with
+  | Some l -> Some l
+  | None -> (
+      match Store.get_at store ~path:(prefix ^ "system/capability/grants/" ^ rel) with
+      | Some g -> ( match Model.field g "grants" with Some (Cbor.Array l) -> Some l | _ -> None)
+      | None -> None)
+
+(* [check_caller_path] is §6.3's check_caller_path (0.8.3.1; ceiling 0.8.3.2), §6.8
+   ROW 1 -- an access that serves a caller's request:
+
+     check_caller_path(operation, path, principal_capability, ceiling, handler_pattern, local_peer_id):
+       if check_path_permission(operation, path, principal_capability, handler_pattern, local_peer_id) != ALLOW:
+         return DENY
+       return check_path_permission(operation, path, ceiling, handler_pattern, local_peer_id)
+
+   TWO authorities, ONE frame: both calls take the same [handler_pattern], the
+   handler that OWNS the operation. "A single check_path_permission call on either
+   set alone is not row 1: on the principal's capability alone it omits the ceiling,
+   and on the handler's grant alone it is the substitution §6.8 forbids."
+   [check_path_permission] itself stays single-authority. *)
+let check_caller_path ~local_peer ~(operation : string) ~(path : string)
+    ~(principal : Model.entity) ~(ceiling : Cbor.t list) ~(handler_pattern : string) : bool =
+  check_path_permission ~local_peer ~operation ~path ~token:principal ~handler_pattern
+  && (let bound =
+        Model.make ~typ:"system/capability/token" (Cbor.Map [ (Cbor.Text "grants", Cbor.Array ceiling) ])
+      in
+      check_path_permission ~local_peer ~operation ~path ~token:bound ~handler_pattern)
+
+(* [covered_by_caller_exclude] -- §5.4 (0.8.3.1): "where a handler expands a subject
+   into paths -- a pattern target, a prefix -- ... a path the request's own
+   resource.exclude covers (is_covered_by) MUST NOT be acted on [MUST]. ... An
+   excluded member is omitted, as the listing filter omits; no code is added."
+   The caller-exclude arm is fail-OPEN on an unmatchable pattern (0.8.2.21):
+   [canonicalize] answers [never_match], [matches_pattern] answers false, and the
+   path survives. Read raw from the EXECUTE, on the local frame. *)
+let caller_excludes (exec : Model.entity) : string list =
+  match Model.field exec "resource" with
+  | Some (Cbor.Map _ as r) -> ( match Model.map_get r "exclude" with Some a -> text_list a | None -> [])
+  | _ -> []
+
+let covered_by_caller_exclude ~local_peer (path : string) (excl : string list) : bool =
+  let cp = canonicalize ~local_peer path in
+  List.exists (fun x -> matches_pattern cp (canonicalize ~local_peer x)) excl
+
 (* ── §5.5 / §5.6 chain verification + attenuation ─────────────────────────── *)
 
 let hash_equals = String.equal
@@ -465,10 +544,9 @@ let link_granter_peer ~resolve_fn ~local_peer (cap : Model.entity) : string opti
   | None -> Some local_peer                          (* multi-sig root (M3) → local frame *)
   | Some gh ->
       (match resolve_fn gh with
-       | Some g ->
-           (match Model.bytes_field g "public_key" with
-            | Some pk -> Some (Identity.peer_id_of_pubkey pk)
-            | None -> None)                           (* present identity, no key → deny *)
+       (* §7.4 peer_id_of (0.8.3.1): no key, or a key_type outside the table this
+          peer verifies with, is no peer_id → deny. *)
+       | Some g -> Identity.peer_id_of g             (* present identity, no peer_id → deny *)
        | None -> None)                                (* unresolvable granter → deny *)
 
 (* scope_subset (§5.6): every child include covered by parent include; child
@@ -649,14 +727,8 @@ let find_signatures_targeting ~(target : string) (included : (string * Model.ent
 let verify_multisig_root ~local_peer ~resolve_fn (cap : Model.entity) (mg : multi_granter)
     (included : (string * Model.entity) list) : bool =
   let n = List.length mg.signers in
-  let peer_id_of h =
-    match resolve_fn h with
-    | Some p -> (
-        match Model.bytes_field p "public_key" with
-        | Some pk -> Some (Identity.peer_id_of_pubkey pk)
-        | None -> None)
-    | None -> None
-  in
+  (* §7.4 peer_id_of (0.8.3.1) — derived through key_type, never assumed Ed25519. *)
+  let peer_id_of h = Option.bind (resolve_fn h) Identity.peer_id_of in
   (* §3.6 M3 structure — root-only; real quorum (n ≥ 2); usable threshold
      (2 ≤ threshold ≤ n); distinct signers. *)
   Model.bytes_field cap "parent" = None
@@ -742,10 +814,11 @@ let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.en
              | Some gh ->
                  (match resolve_fn gh with
                   | Some g ->
-                      (* granter identity's derived peer_id must equal root_peer *)
-                      (match Model.bytes_field g "public_key" with
-                       | Some pk -> String.equal (Identity.peer_id_of_pubkey pk) root_peer
-                       | None -> false)
+                      (* granter identity's DERIVED peer_id must equal root_peer
+                         (§7.4 peer_id_of, 0.8.3.1): a key_type outside the table
+                         this peer verifies with has no peer_id, and the root check
+                         DENIES -- even when every signature verifies. *)
+                      Identity.peer_id_of g = Some root_peer
                   | None -> false)
              | None -> false)
       in
@@ -957,10 +1030,7 @@ let target_minted_peers_relaxation ~(local_peer : string) ~(target_peer : string
         match Model.bytes_field cred "grantee" with
         | Some gh -> (
             match resolve_fn gh with
-            | Some ge -> (
-                match Model.bytes_field ge "public_key" with
-                | Some pk -> String.equal (Identity.peer_id_of_pubkey pk) local_peer
-                | None -> false)
+            | Some ge -> Identity.peer_id_of ge = Some local_peer   (* §7.4 peer_id_of *)
             | None -> false)
         | None -> false
       in

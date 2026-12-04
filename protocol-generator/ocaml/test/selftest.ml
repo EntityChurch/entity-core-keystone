@@ -231,8 +231,12 @@ let () =
       (Cbor.Map [ (Cbor.Text "operation", Cbor.Text "dispatch"); (Cbor.Text "params", Model.to_cbor do_params) ])
   in
   let dout =
-    Peer.dispatch_outbound_handler cpeer conn do_exec
-      ~handler_pattern:"system/validate/dispatch-outbound" ~included:[]
+    (* The own grant is now validated by [dispatch] and CARRIED (R-d, 0.8.3.13), so a
+       direct handler call passes the bootstrapped grant it would have read itself --
+       and a grant that does not validate is a red check here, not a crash. *)
+    match Peer.validate_own_grant cpeer "system/validate/dispatch-outbound" with
+    | None -> Peer.err 0 "dispatch-outbound's bootstrapped own grant did not validate"
+    | Some own_grant -> Peer.dispatch_outbound_handler cpeer conn do_exec ~own_grant ~included:[]
   in
   (* The round-tripped entity's DATA *is* the value — not a {value: …} map.
      §7a.1 passes the `value` field through as the outbound params entity data
@@ -623,12 +627,22 @@ let () =
   check "read_frame: an over-max length prefix is Frame_too_large"
     (read_after "\xff\xff\xff\xff" = Some Wire.Frame_too_large);
 
+  (* ── SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 (tier M1): R-c, R-a, R-d, R-e, R-b ──
+     The 0.8.3.x rules have NO oracle check; these are their only gate. *)
+  M1_rules.r_c ~check;
+  M1_rules.r_a ~check;
+  M1_rules.r_d ~check;
+  M1_rules.r_e ~check;
+  M1_rules.r_b ~check;
+
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
      were dropped — the examined-zero-things class, which this repo has now hit
      seven times. The floor is raised when checks are added; it is deliberately a
-     floor rather than an equality so adding one does not fail the gate. *)
-  let floor = 68 in
+     floor rather than an equality so adding one does not fail the gate.
+     137 = 80 (2026-10-01, before the sweep) + 57 SWEEP-RECIPE-0.8.2.31-to-0.8.3.13
+     checks (test/m1_rules.ml). MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
+  let floor = 137 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

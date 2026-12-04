@@ -17,7 +17,7 @@
 #
 # About the "0 tests in 0 suites" line at the end of the output: that is the
 # swift-testing runner, which Swift 6 runs alongside XCTest. This package has no
-# `@Test` functions — all five test files are XCTestCase — so it correctly reports
+# `@Test` functions — every test file is XCTestCase — so it correctly reports
 # an empty run. It is not a broken target and not a silent skip; the 69 XCTest
 # cases below it are the suite. If swift-testing cases are ever added, that line
 # changes and the XCTest floor here still holds.
@@ -28,11 +28,19 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 130 -> 131 (2026-10-01): HashFormatTests.testRootWithWrongDigestIsHashMismatch, the row the
+# coordinator added when a plant on admitReceived's digest comparison survived.
+# RAISED 80 -> 130 (2026-10-01) with the 0.8.3.13 sweep's first five rules, 50 cases:
+# ServeBoundTests 9 (R-c), CallerPathTests 7 (R-a), GrantDispatchTests 16 (R-d),
+# HashFormatTests 11 (R-e), PeerIDOfTests 7 (R-b). No oracle check gates any of them;
+# this floor and the suite's exit code are the only gate they have (recipe R-W).
+# RAISED 76 -> 80 (2026-10-01) with StoreHeldCapabilityTests (4 cases, S-1).
+# Earlier: 69 -> 76 with the PD-2 suite (the comment below predates it).
 # RAISED 35 -> 69 with the 0.8.2.20/.21/.24/.25 scope-algebra suite
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-76}"
+FLOOR="${SWIFT_TEST_FLOOR:-131}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

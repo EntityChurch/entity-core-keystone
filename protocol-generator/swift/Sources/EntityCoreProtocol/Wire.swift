@@ -110,23 +110,69 @@ public enum Wire {
             throw .malformed("envelope missing root")
         }
         let root = try entityFromValue(rootVal)
+        _ = try admitReceived(root)
         var included: [HashKey: Entity] = [:]
         if let inc = value.mapValue("included"), case let .map(pairs) = inc {
             for pair in pairs {
                 guard case let .bytes(key) = pair.key else { throw .malformed("included key not bytes") }
                 let e = try entityFromValue(pair.value)
+                let computed = try admitReceived(e)
                 // §3.1 key != content_hash — §1.8's resolution-integrity obligation,
                 // mechanism (a) "bind the key": refuse the entry whose key is not
                 // content_hash({type, data}) of the entity under it, which fails the
                 // envelope closed at ONE site. §5.2a's code for this arm is
                 // `hash_mismatch`, not the structural `invalid_request` beside it.
-                if let ch = e.contentHash, !ch.elementsEqual(key) {
-                    throw .hashMismatch("included content_hash != map key")
+                //
+                // THE KEY IS BOUND TO THE RECOMPUTED HASH, NOT TO THE CARRIED ONE. Until
+                // 2026-10-01 this compared the key with the entity's CARRIED
+                // `content_hash` and never recomputed either, so an entry whose key and
+                // carried hash agreed with each other but not with its `{type, data}`
+                // was admitted — and the chain verifier finds a link's signature BY that
+                // carried hash, so a genuine signature over a real capability vouched
+                // for edited `grants`. `HashFormatTests` drives it.
+                if !computed.elementsEqual(key) {
+                    throw .hashMismatch("included map key != content_hash({type, data})")
                 }
                 included[HashKey(key)] = e
             }
         }
         return Envelope(root: root, included: included)
+    }
+
+    /// §1.8 item 1, "validate on receipt", for an entity received AS AN ENTITY (the
+    /// root, every `included` entry). Answers the recomputed `content_hash({type, data})`.
+    ///
+    /// Order, and why (§1.2, 0.8.3.8/.12 — R-e):
+    ///
+    /// 1. A carried `content_hash` whose FORMAT is a well-formed varint naming any code
+    ///    other than `0x00` is `.unsupportedHashFormat` → 400
+    ///    `unsupported_content_hash_format`. *"What is emitted and refused is a CODE in
+    ///    an address"*: nothing was mis-hashed — the address names an algorithm this
+    ///    peer does not recompute at ingest — so `hash_mismatch` would send the caller
+    ///    to the wrong remedy. `0x00` is the only code recomputed here; `0x01` is
+    ///    Validated ("MAY support") and is refused with the defined code rather than
+    ///    mis-reported. Decided BEFORE the recompute.
+    /// 2. The format is a VARINT (§1.2), decoded with the codec — never "the first
+    ///    byte". A malformed one (`0x80`, truncated) is not "a code we do not run"; it
+    ///    cannot bind, and falls through to the mismatch below.
+    /// 3. A supported format whose digest is wrong is `.hashMismatch` → 400
+    ///    `hash_mismatch` (§1.8's table: MUST, both surfaces).
+    ///
+    /// An entity carrying NO `content_hash` is not checked here: an `included` entry is
+    /// then bound by its KEY (the caller compares the key with the value answered), and
+    /// the root keeps `verify_request` step 1's handling. The precedence of these
+    /// refusals against OTHER failures is §4.7's refusal order, held with R-f; the
+    /// code for the single-failure input is not held.
+    static func admitReceived(_ e: Entity) throws(CodecError) -> [UInt8] {
+        let computed = try ContentHash.contentHash(formatCode: 0x00, type: e.type, data: e.data)
+        guard let carried = e.contentHash else { return computed }
+        if let (code, _) = try? Varint.decode(carried, at: 0), code != 0x00 {
+            throw .unsupportedHashFormat(code)
+        }
+        guard carried.elementsEqual(computed) else {
+            throw .hashMismatch("content_hash != content_hash({type, data})")
+        }
+        return computed
     }
 
     /// Map a pre-admission failure to the (status, code) §4.11 (0.8.2.25) assigns its
@@ -138,7 +184,10 @@ public enum Wire {
     ///                                                                     connect handler's,
     ///                                                                     not this function's)
     ///     envelope over the configured max    413 payload_too_large      (§4.10(a), N14)
-    ///     resolution integrity (mis-keyed)    400 hash_mismatch          (§5.2a, §1.8)
+    ///     resolution integrity (mis-keyed,
+    ///       or carried hash != recomputed)    400 hash_mismatch          (§5.2a, §1.8)
+    ///     carried hash names an unsupported
+    ///       format code                       400 unsupported_content_hash_format (§1.2)
     ///     framing / never becomes an Envelope 400 invalid_request        (§4.7, §4.11)
     ///     root neither EXECUTE nor
     ///       EXECUTE_RESPONSE                  400 invalid_request        (§3.3, §4.11 — in
@@ -157,6 +206,8 @@ public enum Wire {
         switch e {
         case .frameTooLarge: return (413, "payload_too_large")
         case .hashMismatch: return (400, "hash_mismatch")
+        // §1.2 (0.8.3.8/.12): a code in an address this peer does not recompute.
+        case .unsupportedHashFormat: return (400, "unsupported_content_hash_format")
         case .tagRejected: return (400, "non_canonical_ecf")
         default: return (400, "invalid_request")
         }

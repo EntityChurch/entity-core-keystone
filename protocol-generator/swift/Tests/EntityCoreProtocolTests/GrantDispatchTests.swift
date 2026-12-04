@@ -1,0 +1,260 @@
+// GrantDispatchTests.swift — R-d of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13: the handler's
+// own grant is validated at DISPATCH (§6.5/§6.8, 0.8.3.13) — after check_permission,
+// before the handler step, for every handler. Missing or invalid → 403
+// `permission_denied`; a resolved handler with no runnable body → 501
+// `unsupported_operation` (§6.1, 0.8.3.6).
+//
+// Every row drives the whole dispatch chain (`Peer.dispatch` with a signed EXECUTE and
+// an included capability). No wire seam unbinds a grant and no oracle implements a
+// 0.8.3.x rule: these are the gate. Row numbers follow the recipe's table; each names
+// its PLANT, and the antecedent (A) must stay green under every plant.
+//
+// Row 6 has SIX inputs, not one, because each validation clause needs an input that
+// ONLY it refuses: on the go vanguard, dropping the cryptographic verify alone survived
+// every row that removed or mis-addressed the signature (the lookup refused first). The
+// forged-bytes row, the wrong-target row and the wrong-signer row are what make the
+// verify, target and signer clauses individually observable.
+//
+// This peer has no entity-native evaluator, so rows 4′ and 7 reach the same arm: any
+// handler with no language-native body is 501. Row 7 is kept because §6.1 names the
+// dangling expression_path input separately and register now carries the field.
+
+import XCTest
+import Foundation
+@testable import EntityCoreProtocol
+
+final class GrantDispatchTests: XCTestCase {
+
+    let seed = Array(repeating: UInt8(0x61), count: 32)
+    let client = try! Identity(seed: Array(repeating: 0x62, count: 32))
+    let local = try! Identity(seed: Array(repeating: UInt8(0x61), count: 32))
+
+    func now() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
+
+    func peer() async throws -> Peer { try await Peer(seed: seed, conformanceHandlers: true) }
+
+    /// A capability the peer grants to `client` over `handlers` × `ops` (no resources:
+    /// these EXECUTEs carry no `resource`, so Dimension 3 is not consulted).
+    func cap(_ handlers: [String], _ ops: [String]) throws -> BuiltEntity {
+        try Model.make(type: "system/capability/token", data: .textMap([
+            ("grants", .array([SeedGrant(handlers: handlers, resources: [], operations: ops).toValue()])),
+            ("granter", .bytes(local.identityHash)),
+            ("grantee", .bytes(client.identityHash)),
+            ("created_at", .uint(now())),
+        ]))
+    }
+
+    /// Dispatch `op` at the local `rel` path under `capability`; answers (status, code).
+    func send(_ p: Peer, _ rel: String, _ op: String, _ capability: BuiltEntity) async throws -> (UInt64?, String?) {
+        let params = try Model.make(type: "primitive/any", fields: [("ping", .uint(1))])
+        let exec = try Wire.buildExecute(requestID: "rd-\(rel)-\(op)", uri: "/" + local.peerID + "/" + rel,
+                                         operation: op, params: params,
+                                         author: client.identityHash, capability: capability.hash)
+        let included = [try client.signatureEntity(target: exec.hash), client.peerEntity, capability,
+                        try local.signatureEntity(target: capability.hash), local.peerEntity]
+        let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))
+        let resp = await p.dispatch(env, connID: 1, outbound: nil).response
+        return (resp.entity.data.uintAt("status"), resp.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"))
+    }
+
+    func echoCap() throws -> BuiltEntity { try cap(["system/validate/echo"], ["echo"]) }
+    func grantPath(_ rel: String) -> String { Capability.grantPath(localPeerID: local.peerID, pattern: rel) }
+    func sigPath(_ hash: [UInt8]) -> String { "/" + local.peerID + "/system/signature/" + Hex.encode(hash) }
+
+    func unbindGrant(_ p: Peer, _ rel: String) async { await p.store.unbind(path: grantPath(rel)) }
+
+    /// Replace the grant at `rel` with `fields` (its `grants` kept), signed by `signer`'s
+    /// KEY with `signer` named — so only the deliberately-wrong clause is wrong.
+    func rebindGrant(_ p: Peer, _ rel: String, _ fields: [(String, CBORValue)]) async throws -> BuiltEntity {
+        let old = await p.store.getAt(path: grantPath(rel))
+        var data: [(String, CBORValue)] = [("grants", old?.data.mapValue("grants") ?? .array([]))]
+        data += fields
+        let g = try Model.make(type: "system/capability/token", data: .textMap(data))
+        await p.store.bind(path: grantPath(rel), g.entity)
+        await p.store.bind(path: sigPath(g.hash), try local.signatureEntity(target: g.hash).entity)
+        return g
+    }
+
+    func registerNoBody(_ p: Peer, _ rel: String, expressionPath: String? = nil) async throws {
+        var manifest: [(String, CBORValue)] = [("name", .text(rel)), ("operations", .textMap([("run", .map([]))]))]
+        if let e = expressionPath { manifest.append(("expression_path", .text(e))) }
+        try await p.registerHandler(pattern: rel, request: .textMap([("manifest", .textMap(manifest))]))
+    }
+
+    func assertAnswer(_ r: (UInt64?, String?), _ status: UInt64, _ code: String, _ why: String,
+                      file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(r.0, status, "\(why): answered \(r.0.map(String.init) ?? "nil") \(r.1 ?? "")", file: file, line: line)
+        XCTAssertEqual(r.1, code, why, file: file, line: line)
+    }
+
+    // (A) antecedent: valid grant, body present, caller covered → 200.
+    // TRAP PLANT: stop binding the grant signature in `installHandler` — every request to
+    // every bootstrap handler then answers permission_denied, and this row goes red.
+    func testAntecedentValidGrantServes() async throws {
+        let p = try await peer()
+        let r = try await send(p, "system/validate/echo", "echo", try echoCap())
+        XCTAssertEqual(r.0, 200, "antecedent: \(r.1 ?? "")")
+    }
+
+    // (1)/(5) a LANGUAGE-NATIVE handler whose grant is absent, caller covered.
+    // PLANTS: skip the validation; or exempt language-native (`system/*`) handlers.
+    func testMissingGrantOnNativeHandlerIsPermissionDenied() async throws {
+        let p = try await peer()
+        await unbindGrant(p, "system/validate/echo")
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 1/5")
+    }
+
+    // (1b) THE .31 RECIPE'S R5 RE-POINTED. R5 pinned `403 capability_denied` for an
+    // unbound dispatch-outbound grant; under 0.8.3.13 that input never reaches the
+    // handler and dispatch answers `permission_denied`. (This suite never had an R5 row;
+    // this is its replacement, stated so the superseded code is not re-added.)
+    // PLANT: skip the validation (the in-body arm then folds it into capability_denied).
+    func testMissingDispatchOutboundGrantIsPermissionDeniedNotCapabilityDenied() async throws {
+        let p = try await peer()
+        await unbindGrant(p, "system/validate/dispatch-outbound")
+        let c = try cap(["system/validate/dispatch-outbound"], ["dispatch"])
+        assertAnswer(try await send(p, "system/validate/dispatch-outbound", "dispatch", c), 403, "permission_denied", "row 1b (R5)")
+    }
+
+    // (2) a valid grant, a caller check_permission refuses → capability_denied. Pairs
+    // with (1): one code for both would pass either alone.
+    func testUncoveredCallerIsCapabilityDenied() async throws {
+        let p = try await peer()
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try cap(["system/tree"], ["get"])),
+                     403, "capability_denied", "row 2")
+    }
+
+    // (3) caller not covered AND grant missing → capability_denied: validation runs AFTER
+    // check_permission. PLANT: validate the grant before check_permission.
+    func testUncoveredCallerBeatsMissingGrant() async throws {
+        let p = try await peer()
+        await unbindGrant(p, "system/validate/echo")
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try cap(["system/tree"], ["get"])),
+                     403, "capability_denied", "row 3")
+    }
+
+    // (4) covered caller, no grant AND no body → permission_denied, never 501.
+    // PLANT: test the body before the grant.
+    func testNoGrantAndNoBodyIsPermissionDenied() async throws {
+        let p = try await peer()
+        try await registerNoBody(p, "app/rd-nobody")
+        await unbindGrant(p, "app/rd-nobody")
+        assertAnswer(try await send(p, "app/rd-nobody", "run", try cap(["app/rd-nobody"], ["run"])),
+                     403, "permission_denied", "row 4")
+    }
+
+    // (4′) antecedent of (4): grant present, no body → 501 unsupported_operation.
+    // PLANT: answer the no-body arm with 404 handler_not_found.
+    func testNoBodyIsUnsupportedOperation() async throws {
+        let p = try await peer()
+        try await registerNoBody(p, "app/rd-nobody")
+        assertAnswer(try await send(p, "app/rd-nobody", "run", try cap(["app/rd-nobody"], ["run"])),
+                     501, "unsupported_operation", "row 4′")
+    }
+
+    // (7) a valid grant whose expression_path names nothing → 501, never 404.
+    // PLANT: as (4′).
+    func testDanglingExpressionPathIsUnsupportedOperation() async throws {
+        let p = try await peer()
+        try await registerNoBody(p, "app/rd-dangling", expressionPath: "app/rd-nothing-here")
+        let h = await p.store.getAt(path: "/" + local.peerID + "/app/rd-dangling")
+        XCTAssertEqual(h?.data.textAt("expression_path"), "app/rd-nothing-here", "precondition: register carried expression_path")
+        assertAnswer(try await send(p, "app/rd-dangling", "run", try cap(["app/rd-dangling"], ["run"])),
+                     501, "unsupported_operation", "row 7")
+    }
+
+    // (6a) the grant is present and its signature binding is not.
+    // PLANT: drop the signature lookup/checks from validateOwnGrant.
+    func testUnsignedGrantIsPermissionDenied() async throws {
+        let p = try await peer()
+        let g = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let gh = try XCTUnwrap(g?.contentHash)
+        await p.store.unbind(path: sigPath(gh))
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6a (no signature)")
+    }
+
+    // (6b) a grant whose `granter` is another identity, signed with the LOCAL key, so only
+    // the granter field is wrong. PLANT: drop the granter == local check.
+    func testForeignGranterIsPermissionDenied() async throws {
+        let p = try await peer()
+        _ = try await rebindGrant(p, "system/validate/echo", [
+            ("granter", .bytes(client.identityHash)), ("grantee", .bytes(local.identityHash)),
+            ("created_at", .uint(now())),
+        ])
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6b (granter)")
+    }
+
+    // (6c) an expired grant, correctly signed. PLANT: drop the expires_at check.
+    func testExpiredGrantIsPermissionDenied() async throws {
+        let p = try await peer()
+        _ = try await rebindGrant(p, "system/validate/echo", [
+            ("granter", .bytes(local.identityHash)), ("grantee", .bytes(local.identityHash)),
+            ("created_at", .uint(0)), ("expires_at", .uint(1)),
+        ])
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6c (expired)")
+    }
+
+    // (6c′) a grant not yet valid, correctly signed. PLANT: drop the not_before check.
+    func testNotYetValidGrantIsPermissionDenied() async throws {
+        let p = try await peer()
+        _ = try await rebindGrant(p, "system/validate/echo", [
+            ("granter", .bytes(local.identityHash)), ("grantee", .bytes(local.identityHash)),
+            ("created_at", .uint(now())), ("not_before", .uint(now() + 3_600_000)),
+        ])
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6c′ (not_before)")
+    }
+
+    // (6c″) CAP-6a: a temporal field present but not a uint — `uintAt` cannot tell it
+    // from absent, which is the fail-open. PLANT: drop the representability check.
+    func testUnrepresentableTemporalFieldIsPermissionDenied() async throws {
+        let p = try await peer()
+        _ = try await rebindGrant(p, "system/validate/echo", [
+            ("granter", .bytes(local.identityHash)), ("grantee", .bytes(local.identityHash)),
+            ("created_at", .uint(now())), ("expires_at", .text("never")),
+        ])
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6c″ (CAP-6a)")
+    }
+
+    // (6d) a signature entity that NAMES the grant and the local signer but whose bytes
+    // do not verify (go's lesson: without this row, dropping only the verify survives).
+    // PLANT: drop the `verifySignature` call.
+    func testForgedSignatureBytesArePermissionDenied() async throws {
+        let p = try await peer()
+        let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let g = try XCTUnwrap(grant?.contentHash)
+        let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(7))]).hash)
+        let forged = try Model.make(type: "system/signature", fields: [
+            ("target", .bytes(g)), ("signer", .bytes(local.identityHash)),
+            ("algorithm", .text("ed25519")), ("signature", .bytes(try XCTUnwrap(other.data.bytesAt("signature")))),
+        ])
+        await p.store.bind(path: sigPath(g), forged.entity)
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6d (bad bytes)")
+    }
+
+    // (6e) a GENUINE local signature over some OTHER entity, bound at the grant's
+    // signature path. It verifies cryptographically and proves nothing about the grant.
+    // PLANT: drop the target == grant-hash check.
+    func testSignatureOverAnotherEntityIsPermissionDenied() async throws {
+        let p = try await peer()
+        let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let g = try XCTUnwrap(grant?.contentHash)
+        let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(8))]).hash)
+        await p.store.bind(path: sigPath(g), other.entity)
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6e (target)")
+    }
+
+    // (6f) the local key's genuine signature over the grant, but the binding names
+    // ANOTHER identity as signer. PLANT: drop the signer == local check.
+    func testSignatureNamingAnotherSignerIsPermissionDenied() async throws {
+        let p = try await peer()
+        let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let g = try XCTUnwrap(grant?.contentHash)
+        let genuine = try local.signatureEntity(target: g)
+        let misnamed = try Model.make(type: "system/signature", fields: [
+            ("target", .bytes(g)), ("signer", .bytes(client.identityHash)),
+            ("algorithm", .text("ed25519")), ("signature", .bytes(try XCTUnwrap(genuine.data.bytesAt("signature")))),
+        ])
+        await p.store.bind(path: sigPath(g), misnamed.entity)
+        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6f (signer)")
+    }
+}

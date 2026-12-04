@@ -370,17 +370,14 @@ func resolveGranterPeerID(resolve resolveFn, cap Entity) string {
 	if !ok {
 		return ""
 	}
-	pk, ok := g.Bytes("public_key")
-	if !ok {
-		return ""
-	}
-	return peerIDOfPublicKey(pk)
+	pid, _ := peerIDOf(g) // §7.4: no peer_id -> "" -> unresolvable
+	return pid
 }
 
 // checkPermission gates the wire request at the dispatch authorization boundary
 // (§3.2.3). granterPeer is the §PR-8 canonicalization frame for the cap's grant
 // resource patterns; every other dimension stays on the local frame.
-func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string) bool {
+func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string, store *Store) bool {
 	operation, _ := exec.Text("operation")
 	uri, _ := exec.Text("uri")
 	targetPeer := extractPeer(localPeer, uri)
@@ -396,6 +393,12 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 		peers := scope{incl: []string{localPeer}}
 		if g.peers != nil {
 			peers = *g.peers
+		}
+		// R-g: §5.2 resolve_peer_scope before the literal match; a null scope
+		// skips this grant (another may still authorize).
+		peers, ok := resolvePeerScope(peers, store)
+		if !ok {
+			continue
 		}
 		if !matchesScope(localPeer, targetPeer, peers, kindID) {
 			continue
@@ -697,11 +700,7 @@ func linkGranterPeer(resolve resolveFn, localPeer string, cap Entity) (string, b
 	if !ok {
 		return "", false
 	}
-	pk, ok := g.Bytes("public_key")
-	if !ok {
-		return "", false
-	}
-	return peerIDOfPublicKey(pk), true
+	return peerIDOf(g) // §7.4
 }
 
 // collectChain walks to the root via parent hashes, returning the chain
@@ -807,7 +806,7 @@ func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included I
 	localIn := false
 	for _, sh := range signers {
 		if s, ok := resolve(sh); ok {
-			if pk, ok := s.Bytes("public_key"); ok && peerIDOfPublicKey(pk) == localPeer {
+			if pid, ok := peerIDOf(s); ok && pid == localPeer {
 				localIn = true
 				break
 			}
@@ -896,7 +895,7 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 		rootOK := false
 		if gh, ok := root.Bytes("granter"); ok {
 			if g, ok := resolve(gh); ok {
-				if pk, ok := g.Bytes("public_key"); ok && peerIDOfPublicKey(pk) == rootPeer {
+				if pid, ok := peerIDOf(g); ok && pid == rootPeer {
 					rootOK = true
 				}
 			}
@@ -1236,11 +1235,15 @@ func checkOutboundSubDispatch(
 		if g.peers != nil {
 			peers = *g.peers
 		}
-		if matchesScope(localPeer, targetPeer, peers, kindID) {
+		// R-g: every `peers` matcher resolves first — the grant's own scope and the
+		// credential's relaxation alike. A null relaxation relaxes nothing.
+		if rp, ok := resolvePeerScope(peers, store); ok && matchesScope(localPeer, targetPeer, rp, kindID) {
 			return true
 		}
-		if relaxTo != nil && matchesScope(localPeer, targetPeer, *relaxTo, kindID) {
-			return true
+		if relaxTo != nil {
+			if rr, ok := resolvePeerScope(*relaxTo, store); ok && matchesScope(localPeer, targetPeer, rr, kindID) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1280,7 +1283,7 @@ func targetMintedPeersRelaxation(localPeer, targetPeer string, store *Store, cre
 	if !ok {
 		return nil, false
 	}
-	if pk, pkOK := ge.Bytes("public_key"); !pkOK || peerIDOfPublicKey(pk) != localPeer {
+	if pid, pidOK := peerIDOf(ge); !pidOK || pid != localPeer {
 		return nil, false
 	}
 	// The credential's own `peers` scope is what Dimension 4 relaxes TO. Absent

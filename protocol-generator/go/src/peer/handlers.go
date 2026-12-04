@@ -7,6 +7,7 @@ package peer
 
 import (
 	"crypto/ed25519"
+	"time"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -191,13 +192,23 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if !sigOK {
 		return errOutcome(401, "authentication_failed", "")
 	}
-	// step 3: identity binding
-	if claimed == "" || claimed != peerIDOfPublicKey(pub) {
+	// step 3: identity binding — the BINDING, not the FORM (R-i, 0.8.2.29). The
+	// canonical form is what every later comparison and lookup uses.
+	canonical, binds := bindsPeerID(claimed, pub)
+	if !binds {
 		return errOutcome(401, "identity_mismatch", "")
 	}
-	if c.helloPeerID != "" && c.helloPeerID != claimed {
-		return errOutcome(401, "identity_mismatch", "")
+	// hello vs authenticate: compare in canonical form — a hello in one well-formed
+	// spelling and an authenticate in another, for the same key, are one identity.
+	if c.helloPeerID != "" {
+		if hc, ok := bindsPeerID(c.helloPeerID, pub); !ok || hc != canonical {
+			return errOutcome(401, "identity_mismatch", "")
+		}
 	}
+	// Canonicalize on acceptance (§1.5): the remote id this connection carries from
+	// here on — the PD-2 target fallback reads it — is the canonical form.
+	c.helloPeerID = canonical
+	claimed = canonical
 	// success: mint the §4.4 / §6.9a initial capability for the remote.
 	remotePeer := PeerEntityOfPublicKey(pub)
 	grants := p.deriveSeedGrants(remotePeer, claimed)
@@ -341,8 +352,13 @@ func (h treeHandler) buildListing(ctx *dispatchCtx, path string) outcome {
 // An unauthenticated context (no capability) is the bootstrap/internal path and
 // is not filtered — the filter's subject is "the caller's verified capability",
 // and where there is none there is no caller to narrow.
+//
+// R-a (0.8.3.1): the entry check is check_caller_path — the caller's capability AND
+// the tree's serve bound — and a child the request's own resource.exclude covers is
+// OMITTED, whether or not there is a capability: a listing is an expansion of a
+// prefix, and §5.4 says an excluded member of an expansion is not acted on.
 func (h treeHandler) entryVisible(ctx *dispatchCtx, dir, segment string) bool {
-	if ctx == nil || !ctx.hasCap {
+	if ctx == nil {
 		return true
 	}
 	child := dir
@@ -350,7 +366,26 @@ func (h treeHandler) entryVisible(ctx *dispatchCtx, dir, segment string) bool {
 		child += "/"
 	}
 	child += segment
-	return checkPathPermission(h.p.localPeer, "get", child, ctx.callerCap, ctx.pattern)
+	if coveredByCallerExclude(h.p.localPeer, child, callerExcludes(ctx.exec)) {
+		return false
+	}
+	return h.callerPathAllowed(ctx, "get", child)
+}
+
+// callerPathAllowed is §6.8 row 1 at a tree access: check_caller_path against the
+// verified caller capability and this handler's serve bound. A context with no
+// capability is §6.8's peer-root row ("no check") — reachable only on the
+// pre-authentication connect dispatch, never at the tree. A handler with no serve
+// bound (no own grant) answers DENY: "never absent" is a refusal, not "unbounded".
+func (h treeHandler) callerPathAllowed(ctx *dispatchCtx, operation, path string) bool {
+	if !ctx.hasCap {
+		return true
+	}
+	bound, ok := h.p.serveBound(ctx.pattern)
+	if !ok {
+		return false
+	}
+	return checkCallerPath(h.p.localPeer, operation, path, ctx.callerCap, bound, ctx.pattern)
 }
 
 // isPatternPath reports whether a resource target is a §5.4 PATTERN rather than
@@ -416,7 +451,7 @@ func (h treeHandler) get(ctx *dispatchCtx) outcome {
 		// §6.3: the handler MUST verify the CALLER's capability covers the path
 		// it is about to read. Not a secondary check — the dispatch-level check
 		// never saw this path if the caller excluded it.
-		if ctx.hasCap && !checkPathPermission(p.localPeer, "get", path, ctx.callerCap, ctx.pattern) {
+		if !h.callerPathAllowed(ctx, "get", path) {
 			return errOutcome(403, "capability_denied", path)
 		}
 		e, ok := p.store.GetAt(path)
@@ -530,7 +565,7 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "malformed_resource", target)
 	}
 	path, _ := canonicalize(p.localPeer, target)
-	if ctx.hasCap && !checkPathPermission(p.localPeer, "put", path, ctx.callerCap, ctx.pattern) {
+	if !h.callerPathAllowed(ctx, "put", path) {
 		return errOutcome(403, "capability_denied", path)
 	}
 	params, _ := paramsEntity(exec)
@@ -634,8 +669,8 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	createdAt := nowMillis()
 	params, _ := paramsEntity(ctx.exec)
 	expiresAt, hasExpiry := minDefinedExpiry(
-		term(p.parentExpiry(ctx, parent)),          // absolute
-		term(callerCapExpiry(ctx)),                 // absolute
+		term(p.parentExpiry(ctx, parent)),               // absolute
+		term(callerCapExpiry(ctx)),                      // absolute
 		term(durationTerm(createdAt, params, "ttl_ms")), // duration -> absolute
 	)
 	var expiryPtr *uint64
@@ -777,7 +812,12 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	exprPath, hasExpr := MapField(manifest, "expression_path")
 	internalScope, hasInternal := MapField(manifest, "internal_scope")
 
-	grantScope := cbor.Value{Kind: cbor.KindArray}
+	maxScope, hasMax := MapField(manifest, "max_scope")
+
+	// §6.13 `grant_scope = requested_scope or internal_scope or <default>`: absent
+	// falls through, an explicit `[]` is kept ("MAY be empty — a valid scoping").
+	// The final arm is §6.8's pinned default self-grant (0.8.2.3), not `[]`.
+	grantScope := defaultSelfGrant()
 	if rs, ok := req.Field("requested_scope"); ok && rs.Kind == cbor.KindArray {
 		grantScope = rs
 	} else if hasInternal && internalScope.Kind == cbor.KindArray {
@@ -791,6 +831,12 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	}
 	if hasInternal {
 		handlerPairs = append(handlerPairs, cbor.Entry("internal_scope", internalScope))
+	}
+	// max_scope is the handler's SERVE BOUND (§6.3, 0.8.3.2): it must survive onto
+	// the handler entity or serveBound cannot see it. This bind dropped it until
+	// 2026-10-01 — declared in the type floor and carried nowhere.
+	if hasMax && maxScope.Kind == cbor.KindArray {
+		handlerPairs = append(handlerPairs, cbor.Entry("max_scope", maxScope))
 	}
 	p.store.Bind(abs(pattern), mustEntity("system/handler", cbor.NewMap(handlerPairs...)))
 
@@ -861,6 +907,10 @@ func (h echoHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 
 type dispatchOutboundHandler struct{ p *Peer }
 
+// maxDeadlineMs is the largest deadline_ms this peer honours (10 minutes). §7a.1b
+// requires refusing what cannot be honoured, not any particular ceiling.
+const maxDeadlineMs = 10 * 60 * 1000
+
 func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	if op != "dispatch" {
 		return op501(op)
@@ -917,6 +967,22 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	if !hasValue {
 		return errOutcome(400, "invalid_params", "dispatch-outbound requires value")
 	}
+	// GUIDE-CONFORMANCE §7a.1b (R-h): an optional per-request deadline for THIS
+	// invocation's outbound reentry EXECUTE, independent of the triple's
+	// all-or-none rule. 0 or a non-integer is 400 invalid_params; a value this peer
+	// cannot honour is 400 invalid_params too — "It MUST NOT apply a different
+	// value" — so a value above the ceiling is refused, never clamped.
+	var deadline time.Duration
+	if dv, present := params.Field("deadline_ms"); present {
+		ms, isUint := params.Uint("deadline_ms")
+		if dv.Kind != cbor.KindUint || !isUint || ms == 0 {
+			return errOutcome(400, "invalid_params", "deadline_ms must be a positive integer")
+		}
+		if ms > maxDeadlineMs {
+			return errOutcome(400, "invalid_params", "deadline_ms exceeds what this peer can honour")
+		}
+		deadline = time.Duration(ms) * time.Millisecond
+	}
 	if nPresent != 0 && nPresent != 3 {
 		return errOutcome(400, "invalid_params", "dispatch-outbound reentry authority is all-or-none")
 	}
@@ -945,13 +1011,13 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	// the absolute form yields a doubled peer segment, the lookup misses, and the
 	// handler fails closed with "no handler grant" on a peer whose grant is right
 	// there — a 403 that reads as an authority verdict and is a path bug.
-	ownGrant, hasOwn := p.store.GetAt(grantPathFor(p.localPeer, ctx.pattern))
-	if !hasOwn {
-		// §6.8: a handler with no valid grant does not run. Fail closed rather
-		// than falling back to the credential, which is the substitution the
-		// section forbids by name.
-		return errOutcome(403, "capability_denied", "no handler grant for "+ctx.pattern)
-	}
+	//
+	// R-d (0.8.3.13) SUPERSEDES the in-body absent-grant branch that stood here
+	// (`403 capability_denied`, .31 recipe R5): dispatch now validates the grant
+	// before this handler runs and answers 403 permission_denied, so the branch was
+	// unreachable. The grant is the one dispatch VALIDATED, read from the context —
+	// which is also what ".31's C7(b), carry it rather than re-read it" asked for.
+	ownGrant := ctx.ownGrant
 	// §7a.2a: the presented-authority arm verifies against a BUNDLE MERGED FROM THE
 	// PARENT ENVELOPE'S `included`. The credential, its granters and its link
 	// signatures arrive NESTED IN PARAMS (GUIDE-CONFORMANCE §7a.2a ratified shape
@@ -991,7 +1057,11 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return errOutcome(403, "capability_denied", "outbound sub-dispatch not authorized by the handler grant")
 	}
 
-	env, ok := p.outboundDispatch(ctx.conn, target, operation, inner, capability, granterPeers, capSigs, resource)
+	env, ok, timedOut := p.outboundDispatch(ctx.conn, target, operation, inner, capability, granterPeers, capSigs, resource, deadline)
+	if timedOut {
+		// §6.11(c) expiry surfaces as recv_timeout (§7a.1b).
+		return errOutcome(503, "recv_timeout", "outbound reentry exceeded deadline_ms")
+	}
 	if !ok {
 		return errOutcome(503, "no_outbound_seam", "no live section 6.11 reentry connection")
 	}

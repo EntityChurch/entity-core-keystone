@@ -27,6 +27,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A HANDLER PREDICATE MUST ACCEPT EVERY §1.4 SPELLING OF THE PATH, AND THE ONE THE ORACLE USES IS THE BARE PEER-RELATIVE FORM
 - Content-addressed mint timestamps: ms precision is CORRECTNESS, not formatting
 - A GRANT MINTED BEFORE THE IDENTITY EXISTS SATISFIES "NEVER ABSENT" AND AUTHORIZES NOTHING — a dormant ordering hazard presents as an authorization bug, not a startup bug
+- TWO ROUTES RESOLVE THE PRESENTED CAPABILITY AND ONLY ONE WAS CHECKED — a verifier that accepts a store-held capability and a dispatcher that authorizes only an `included` one is a scope bypass the wire suite cannot see
 
 ---
 
@@ -457,3 +458,26 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the promotion available, and not yet taken, is a gate assertion that **no scaffold grant's granter
   is the zero id** — that is cheap, cohort-wide, and would make the class unrepresentable rather
   than merely documented.
+
+- **TWO ROUTES RESOLVE THE PRESENTED CAPABILITY AND ONLY ONE WAS CHECKED — a verifier that accepts a
+  store-held capability and a dispatcher that authorizes only an `included` one is a scope bypass the
+  wire suite cannot see.** Found on `swift` 2026-10-01 (recipe S-1), from a source read, then DRIVEN.
+  `verifyRequest` resolved the capability from `included` **or the store**; `dispatchInner` ran
+  `check_permission` only `if let cap = env.included(...)`, and the handler then saw
+  `callerCapability == nil`, which `pathPermitted` reads as the peer-root row. A `public/*` read
+  capability presented by hash, with its token omitted and its signature and granter carried, read
+  `private/secret`: **200**. ⚠ **The first version of the test also omitted the signature, and its
+  store-route ANTECEDENT went 403 — the chain verifier reads link signatures from `included` only — so
+  the out-of-scope 403 beside it was meaningless.** The antecedent is what said so; without it the test
+  would have passed and certified the bypass absent. **Mechanism, generalized:** one value resolved at
+  two sites by two different lookups, where the authorizing site uses the narrower one and treats "not
+  found" as "nothing to check". Same family as *one narrowing seam, read by both sides* above, applied
+  to the credential instead of the subject. **The oracle cannot see it:** the fix moved 0 of 778 / 790
+  checks, because no vector presents a capability by hash with the token omitted. **Enforcement:**
+  `swift/Tests/EntityCoreProtocolTests/StoreHeldCapabilityTests.swift` (4 cases, two antecedents),
+  under `run-s2.sh`'s floor (80). The fix authorizes the capability `verifyRequest` resolved, by either
+  route, and fails closed when none resolves. **Not yet asked of the other 45 peers.** That needs a
+  cohort grep for a store fallback in capability resolution next to an `included`-only permission
+  check, and a wire vector from `entity-core-go`. Until both exist, *"the cohort does not have this"*
+  is unknown, not no.
+

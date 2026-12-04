@@ -18,6 +18,8 @@
 -- "the predicate denies".
 module ScopeAlgebraSpec (spec) where
 
+import Data.Bits (xor)
+import qualified Data.ByteString as BS
 import Data.Text (Text)
 import Test.Hspec
 
@@ -76,6 +78,11 @@ envelopeWithIncludedKey key =
       e = makeEntity "primitive/any" (VMap [(VText "x", VUInt 1)])
       wire x = VMap [(VText "type", VText (entType x)), (VText "data", entData x), (VText "content_hash", VBytes (entHash x))]
    in VMap [(VText "root", wire root), (VText "included", VMap [(key, wire e)])]
+
+-- | A content_hash with its last digest byte flipped: the format stays 0x00, so
+-- the only false thing is the digest.
+flipLast :: BS.ByteString -> BS.ByteString
+flipLast h = BS.init h `BS.snoc` (BS.last h `xor` 0xFF)
 
 -- | The content_hash the entry in 'envelopeWithIncludedKey' is owed.
 correctIncludedKey :: Value
@@ -330,12 +337,19 @@ spec = do
       -- §1.8 entity fidelity, one level in from the mis-keyed entry: the encoding
       -- is canonical, no tag, and the false thing is the hash claim. This answered
       -- non_canonical_ecf too.
+      --
+      -- The tampered hash is the REAL 0x00 hash with its last digest byte flipped.
+      -- Until 2026-10-01 it was the ASCII bytes "tampered-not-the-real-digest",
+      -- whose first byte 0x74 is a well-formed varint naming hash FORMAT 0x74 —
+      -- under 0.8.3.12 a code in an address, answered
+      -- unsupported_content_hash_format (R-e). The fixture reached its intended
+      -- cause only because nothing checked the format first. Assertion unchanged.
       either
         (preAdmissionRefusal . Right)
         (const (0 :: Int, "decoded" :: Text))
         ( envelopeOfCbor
             ( VMap
-                [ (VText "root", VMap [(VText "type", VText "primitive/any"), (VText "data", VMap []), (VText "content_hash", VBytes "tampered-not-the-real-digest")])
+                [ (VText "root", VMap [(VText "type", VText "primitive/any"), (VText "data", VMap []), (VText "content_hash", VBytes (flipLast (entHash (makeEntity "primitive/any" (VMap [])))))])
                 ]
             )
         )

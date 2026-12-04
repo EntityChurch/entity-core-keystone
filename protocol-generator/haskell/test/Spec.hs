@@ -3,11 +3,16 @@ module Main (main) where
 import Test.Hspec
 
 import qualified AgilitySpec
+import qualified CallerPathSpec
 import qualified ConformanceSpec
+import qualified GrantDispatchSpec
+import qualified HashFormatSpec
 import qualified MultiSigSpec
 import qualified PD2Spec
+import qualified PeerIdOfSpec
 import qualified PropertySpec
 import qualified ScopeAlgebraSpec
+import qualified ServeBoundSpec
 import qualified SelftestSpec
 import qualified TypeRegistrySpec
 
@@ -21,3 +26,8 @@ main = hspec $ do
   PropertySpec.spec
   AgilitySpec.spec
   TypeRegistrySpec.spec
+  ServeBoundSpec.spec
+  CallerPathSpec.spec
+  GrantDispatchSpec.spec
+  HashFormatSpec.spec
+  PeerIdOfSpec.spec

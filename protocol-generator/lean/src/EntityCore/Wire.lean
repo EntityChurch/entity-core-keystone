@@ -67,6 +67,8 @@ inductive PreAdmission where
   | hashMismatch
   /-- Bytes that never become an Envelope. -/
   | malformed
+  /-- §1.2 (0.8.3.12): a content_hash naming a format code this peer does not run. -/
+  | unsupportedHashFormat
   deriving Repr, Inhabited, BEq
 
 /-- The (status, code) §4.11 assigns a pre-admission refusal's CAUSE (0.8.2.25).
@@ -83,6 +85,7 @@ THE FRAME OBLIGATION BELONGS TO THE CLASS; THE CODE BELONGS TO THE CAUSE [MUST].
 connect-auth proof-of-possession    401 authentication_failed  (the connect handler's)
 envelope over the configured max     413 payload_too_large      (§4.10(a), N14)
 resolution integrity (mis-keyed)     400 hash_mismatch          (§5.2a, §1.8)
+content_hash format not computed     400 unsupported_content_hash_format (§1.2, 0.8.3.12)
 framing / never becomes an Envelope  400 invalid_request        (§4.7, §4.11)
 root neither EXECUTE nor RESPONSE    400 invalid_request        (§3.3, N12/N17 — in
                                                                  dispatch, not here)
@@ -102,6 +105,7 @@ def preAdmissionRefusal : PreAdmission → Nat × String
   | .tagRejected => (400, "non_canonical_ecf")
   | .hashMismatch => (400, "hash_mismatch")
   | .malformed => (400, "invalid_request")
+  | .unsupportedHashFormat => (400, "unsupported_content_hash_format")
 
 /-- Parse a CBOR payload to an envelope, keeping the §4.11 CAUSE. -/
 def envelopeOfPayloadE (payload : ByteArray) : Except PreAdmission Envelope :=
@@ -113,6 +117,7 @@ def envelopeOfPayloadE (payload : ByteArray) : Except PreAdmission Envelope :=
     | .ok e => .ok e
     | .error .hashMismatch => .error .hashMismatch
     | .error .malformed => .error .malformed
+    | .error .unsupportedHashFormat => .error .unsupportedHashFormat
 
 -- ── builders ─────────────────────────────────────────────────────────────────
 

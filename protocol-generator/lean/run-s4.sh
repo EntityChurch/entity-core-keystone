@@ -50,7 +50,7 @@ if [ "${INCONTAINER:-0}" != "1" ]; then
   # put-admission sweep. `${VAR:+...}` so an unset var adds no flag and the inner
   # default still decides -- forwarding, never policy.
   exec podman run ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} ${RPORT:+-e RPORT="$RPORT"} ${JSON_OUT:+-e JSON_OUT="$JSON_OUT"} ${NOBUILD:+-e NOBUILD="$NOBUILD"} ${VALIDATE:+-e VALIDATE="$VALIDATE"} \
-    $PODMAN_RUN_CAPS --rm \
+    $PODMAN_RUN_CAPS --rm --security-opt label=disable \
     -e INCONTAINER=1 \
     -v "$HOSTREPO":/work:Z \
     -v "$HOSTREPO/$CODEC_DIR_HOST_REL":/codec:z,ro \

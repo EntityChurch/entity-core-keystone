@@ -113,6 +113,8 @@ data FramingRefusal
 --                                                                 handler's, not here)
 -- envelope over the configured max     413 payload_too_large      (§4.10(a), N14)
 -- resolution integrity (mis-keyed)     400 hash_mismatch          (§5.2a, §1.8)
+-- carried hash format not computed     400 unsupported_content_hash_format (§1.2,
+--                                                                 0.8.3.8\/.12)
 -- framing \/ never becomes an Envelope  400 invalid_request        (§4.7, §4.11)
 -- root neither EXECUTE nor RESPONSE    400 invalid_request        (§3.3, N12\/N17 —
 --                                                                 in dispatch, not here)
@@ -131,6 +133,9 @@ preAdmissionRefusal (Left FrameTooLarge) = (413, "payload_too_large")
 preAdmissionRefusal (Left FrameTruncated) = (400, "invalid_request")
 preAdmissionRefusal (Right e) = case e of
   HashMismatch _ -> (400, "hash_mismatch")
+  -- §1.2 (0.8.3.8/.12): a content_hash naming a format this peer does not compute
+  -- is a CODE IN AN ADDRESS, refused with the table's unsupported code.
+  UnsupportedHashFormat _ -> (400, "unsupported_content_hash_format")
   TagRejected _ -> (400, "non_canonical_ecf")
   _ -> (400, "invalid_request")
 

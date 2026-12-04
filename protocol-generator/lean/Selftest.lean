@@ -253,6 +253,7 @@ def decodeAnswer (v : Value) : Nat × String :=
   | .ok _ => (200, "decoded")
   | .error .hashMismatch => EntityCore.Wire.preAdmissionRefusal .hashMismatch
   | .error .malformed => EntityCore.Wire.preAdmissionRefusal .malformed
+  | .error .unsupportedHashFormat => EntityCore.Wire.preAdmissionRefusal .unsupportedHashFormat
 
 def scopeCases : List (String × Bool × Bool) := [
   -- ── §5.2 effective targets (0.8.2.20/.21, N11) ──
@@ -469,9 +470,533 @@ def ioCases (peer : EntityCore.Peer.Peer) : IO (List (String × Bool × Bool)) :
       nonExecCorrelated == "r-1", true)
   ]
 
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- SWEEP-RECIPE-0.8.2.31-to-0.8.3.13. NO ORACLE CHECK SEES ANY OF THESE RULES: the
+-- pinned and candidate oracles implement no 0.8.3.x rule, so the rows below ARE the
+-- gate. Every row names the PLANT that must turn it red; a refusal row is paired
+-- with an antecedent through the same call (C26).
+-- ════════════════════════════════════════════════════════════════════════════
+
+/-- Canonical ECF bytes of a value, for byte-exact comparisons (`Value` has no BEq). -/
+def ecf (v : Value) : ByteArray := EntityCore.Codec.encode v
+
+def localAbs (peer : EntityCore.Peer.Peer) (rel : String) : String := "/" ++ peer.localPeer ++ "/" ++ rel
+
+/-- The `grants` array of a handler's own grant at `system/capability/grants/{pattern}`. -/
+def ownGrantsAt (peer : EntityCore.Peer.Peer) (pattern : String) : IO (Option Value) := do
+  match ← EntityCore.Store.getAt peer.store (grantPathFor peer.localPeer pattern) with
+  | some g => pure (field g "grants")
+  | none => pure none
+
+/-- Register `app/...` through the real `register` with the given extra manifest pairs. -/
+def registerDemo (peer : EntityCore.Peer.Peer) (pattern : String)
+    (extra : List (Value × Value) := []) : IO Nat := do
+  let manifest : Value := .map ([(.text "name", .text pattern), (.text "operations", .map [])] ++ extra)
+  let req := make "system/handler/register-request" (.map [(.text "manifest", manifest)])
+  let exec := EntityCore.Wire.makeExecute "rc" (localAbs peer "system/handler") "register" req
+    peer.identity.identityHash none (some (targetsV ["system/handler/" ++ pattern]))
+  let out ← EntityCore.Peer.register peer exec
+  pure out.status
+
+def gV (h r o : List String) : Value := EntityCore.Peer.grantV h r o
+
+-- ── R-c: the serve bound (§6.3, 0.8.3.2) and §6.8's default self-grant (0.8.2.3) ──
+-- Proposal §7 case (3), "reach never authorizes", needs check_caller_path and lands
+-- with R-a. Case (4), standing authority: N/A — this peer has no continuation
+-- extension, so there is no dispatch_capability to arm. Stated, not invented.
+def rcCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let dflt := ecf (.array EntityCore.Peer.defaultSelfGrant)
+  -- PLANT Rc1: bind `[]` again for a handler with no declared scope (`ownGrantsFor`).
+  let treeG ← ownGrantsAt peer "system/tree"
+  -- PLANT Rc2: add `(some ["*"])` peers to `defaultSelfGrant`.
+  let shape := match EntityCore.Peer.defaultSelfGrant with
+    | [g] => let pg := parseGrant g
+             pg.peers.isNone && pg.handlers.incl == ["*"] && pg.operations.incl == ["*"]
+               && pg.resources.incl == ["/*/*"]
+    | _ => false
+  -- PLANT Rc3: default `grantScope` to `[]` in `register`.
+  let s3 ← registerDemo peer "app/rc-default"
+  let g3 ← ownGrantsAt peer "app/rc-default"
+  -- PLANT Rc4: treat an explicit empty `internal_scope` as absent.
+  let s4 ← registerDemo peer "app/rc-empty" [(.text "internal_scope", .array [])]
+  let g4 ← ownGrantsAt peer "app/rc-empty"
+  -- PLANT Rc5: drop the `max_scope` arm of `serveBound` (or stop carrying it in register).
+  let reach := gV ["system/tree"] ["app/rc/*"] ["get"]
+  let s5 ← registerDemo peer "app/rc-reach" [(.text "internal_scope", .array []), (.text "max_scope", .array [reach])]
+  let b5 ← EntityCore.Peer.serveBound peer "app/rc-reach"
+  -- PLANT Rc6: answer "no ceiling" (`none`, or a wildcard) when max_scope is absent —
+  -- the EXTENSION-TREE §8.5 reduction §6.8 names.
+  let b6 ← EntityCore.Peer.serveBound peer "app/rc-empty"
+  -- PLANT Rc7: answer a wildcard bound when the own grant is missing.
+  let peer7 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  EntityCore.Store.unbind peer7.store (grantPathFor peer7.localPeer "system/tree")
+  let b7 ← EntityCore.Peer.serveBound peer7 "system/tree"
+  pure [
+    ("R-c: bootstrap system/tree's own grant is §6.8's default self-grant, not []",
+      (match treeG with | some v => baEq (ecf v) dflt | none => false), true),
+    ("R-c: the default self-grant is {handlers *, operations *, resources /*/*}, peers OMITTED",
+      shape, true),
+    ("R-c: register with neither requested_scope nor internal_scope takes the default",
+      s3 == 200 && (match g3 with | some v => baEq (ecf v) dflt | none => false), true),
+    ("R-c: register with an EXPLICIT internal_scope [] keeps it (default is for absent)",
+      s4 == 200 && (match g4 with | some (.array []) => true | _ => false), true),
+    ("R-c (1): the serve bound is the declared max_scope, carried by register",
+      s5 == 200 && (match b5 with | some l => baEq (ecf (.array l)) (ecf (.array [reach])) | none => false), true),
+    ("R-c (2): with no max_scope the serve bound is the own grant (here: empty)",
+      (match b6 with | some [] => true | _ => false), true),
+    ("R-c: no own grant is NO bound (a refusal), never unbounded",
+      b7.isNone, true)
+  ]
+
+
+-- ── R-a: row 1 is TWO authorities — check_caller_path (§6.3, 0.8.3.1/.2) ──────
+-- Wire-invisible in the both-ALLOW case (proposal §3). The serve bound is narrowed by
+-- declaring a max_scope on the tree's own handler entity: the tree ships with the
+-- default self-grant, which covers every local path.
+
+structure RaFix where
+  peer : EntityCore.Peer.Peer
+  cap : Entity
+
+def newRA (callerOps : List String) (callerRes : List String) : IO RaFix := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  for path in ["app/a/x", "app/a/y", "app/c/x", "app/c/y"] do
+    EntityCore.Store.bind peer.store (localAbs peer path) (make "primitive/any" (.map [(.text "v", .text path)]))
+  pure { peer, cap := tokenWith [gV ["system/tree"] callerRes callerOps] }
+
+def RaFix.declareTreeReach (f : RaFix) (res : List String) : IO Unit :=
+  EntityCore.Store.bind f.peer.store (localAbs f.peer "system/tree") (make "system/handler"
+    (.map [(.text "interface", .text "system/handler/system/tree"),
+           (.text "max_scope", .array [gV ["system/tree"] res ["get", "put"]])]))
+
+def RaFix.run (f : RaFix) (op : String) (resource : Value) (params : Option Entity := none) :
+    IO EntityCore.Peer.Outcome :=
+  let exec := make "system/protocol/execute"
+    (.map ([(.text "operation", .text op), (.text "uri", .text "system/tree"), (.text "resource", resource)]
+           ++ (match params with | some p => [(.text "params", toCbor p)] | none => [])))
+  EntityCore.Peer.treeHandler f.peer { exec, callerCap := some f.cap, pattern := "system/tree" }
+
+def RaFix.get (f : RaFix) (target : String) (excl : List String := []) : IO EntityCore.Peer.Outcome :=
+  f.run "get" (if excl.isEmpty then targetsV [target] else targetsExclV [target] excl)
+
+def RaFix.put (f : RaFix) (target : String) : IO EntityCore.Peer.Outcome :=
+  let e := make "primitive/any" (.map [(.text "put", .text target)])
+  f.run "put" (targetsV [target]) (some (make "system/tree/put-request" (.map [(.text "entity", toCbor e)])))
+
+/-- The sorted entry names of a listing outcome; `none` when it is not a 200 listing. -/
+def listed (o : EntityCore.Peer.Outcome) : Option (List String) :=
+  if o.status != 200 || o.result.typ != "system/tree/listing" then none
+  else match field o.result "entries" with
+    | some (.map kvs) => some ((kvs.filterMap (fun kv => match kv.1 with | .text t => some t | _ => none)).toArray.qsort (· < ·)).toList
+    | _ => none
+
+def raCases : IO (List (String × Bool × Bool)) := do
+  -- (1′) antecedent: caller covers P, the default bound covers P.
+  let f1 ← newRA ["get"] ["app/a/*"]
+  let o1a ← f1.get "app/a/x"
+  -- (1) the ceiling binds. PLANT Ra1: return after the caller check in checkCallerPath.
+  f1.declareTreeReach ["app/c/*"]
+  let o1 ← f1.get "app/a/x"
+  -- R-c case (3): reach never authorizes. PLANT Ra2: authorize on the bound alone.
+  let f3 ← newRA ["get"] ["app/c/*"]
+  f3.declareTreeReach ["app/a/*"]
+  let o3 ← f3.get "app/a/x"
+  -- The absolute-pattern hazard. PLANT Ra3: drop the prefix strip in serveBound.
+  let b4 ← EntityCore.Peer.serveBound f1.peer (localAbs f1.peer "system/tree")
+  -- (2) the listing filter takes both sets. PLANT Ra4: filter entries on the caller only.
+  let f5 ← newRA ["get"] ["app/a/*"]
+  let l5a := listed (← f5.get "app/a/")
+  f5.declareTreeReach ["app/a/y"]
+  let l5 := listed (← f5.get "app/a/")
+  -- (3) the caller's own exclude binds the expansion. PLANT Ra5: delete the
+  -- coveredByCallerExclude test in entryVisible.
+  let f6 ← newRA ["get"] ["app/c/*"]
+  let l6a := listed (← f6.get "app/c/")
+  let l6 := listed (← f6.get "app/c/" ["app/c/x"])
+  -- put is row 1 too. PLANT Ra6: put on the caller capability alone.
+  let f7 ← newRA ["put"] ["app/a/*"]
+  let o7a ← f7.put "app/a/x"
+  f7.declareTreeReach ["app/c/*"]
+  let o7 ← f7.put "app/a/y"
+  pure [
+    ("R-a (1′): caller AND serve bound both cover the path -> 200", o1a.status == 200, true),
+    ("R-a (1): caller covers, serve bound (max_scope) does not -> 403 capability_denied",
+      outcomeAnswer o1 == (403, "capability_denied"), true),
+    ("R-a / R-c (3): serve bound covers, caller does not -> 403 (reach never authorizes)",
+      outcomeAnswer o3 == (403, "capability_denied"), true),
+    ("R-a: serveBound reads max_scope from an ABSOLUTE pattern",
+      (match b4 with | some [g] => (parseGrant g).resources.incl == ["app/c/*"] | _ => false), true),
+    ("R-a (2) antecedent: under the default bound both entries list",
+      l5a == some ["x", "y"], true),
+    ("R-a (2): the listing filters on caller AND serve bound",
+      l5 == some ["y"], true),
+    ("R-a (3) antecedent: with no exclude both entries list", l6a == some ["x", "y"], true),
+    ("R-a (3): the request's own resource.exclude omits a listing entry",
+      l6 == some ["y"], true),
+    ("R-a put antecedent: caller and bound cover -> 200", o7a.status == 200, true),
+    ("R-a put: caller covers, serve bound does not -> 403 capability_denied",
+      outcomeAnswer o7 == (403, "capability_denied"), true)
+  ]
+
+
+-- ── R-d: the handler's own grant is validated at DISPATCH (§6.5/§6.8, 0.8.3.13) ──
+-- Driven through the REAL `dispatch` with a signed EXECUTE and a capability the peer
+-- minted, so the whole chain runs: resolution → check_permission → grant validation
+-- → handler. No wire seam unbinds a grant: these rows are the gate. Row numbers
+-- follow the recipe's table.
+
+def clientSelf : EntityCore.Identity.Self :=
+  EntityCore.Identity.ofSeed (ByteArray.mk (List.replicate 32 (0x62 : UInt8)).toArray)
+
+/-- Dispatch `op` at local `rel` as `clientSelf`, holding a capability the peer minted
+with `grants`. Answers (status, code). -/
+def rdSend (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : String) : IO (Nat × String) := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
+  let params := make "primitive/any" (.map [(.text "ping", .uint 1)])
+  let exec := EntityCore.Wire.makeExecute "rd-1" (localAbs peer rel) op params
+    clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  let conn ← EntityCore.Peer.Conn.new
+  match ← EntityCore.Peer.dispatch peer conn env with
+  | none => pure (0, "SILENTLY DROPPED")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+def rdPeer : IO EntityCore.Peer.Peer := EntityCore.Peer.create (openGrants := false) (conformance := true)
+
+def unbindOwnGrant (peer : EntityCore.Peer.Peer) (rel : String) : IO Unit :=
+  EntityCore.Store.unbind peer.store (grantPathFor peer.localPeer rel)
+
+def ownGrantOf (peer : EntityCore.Peer.Peer) (rel : String) : IO Entity := do
+  pure ((← EntityCore.Store.getAt peer.store (grantPathFor peer.localPeer rel)).getD default)
+
+def sigPathOf (peer : EntityCore.Peer.Peer) (h : ByteArray) : String :=
+  localAbs peer ("system/signature/" ++ hex h)
+
+def rdCases : IO (List (String × Bool × Bool)) := do
+  let openG := EntityCore.Peer.openGrantsScope
+  let floorG := EntityCore.Peer.discoveryFloor
+  let echo := "system/validate/echo"
+  -- (A) antecedent. TRAP PLANT Rd0: unbind the bootstrap grant signature again.
+  let pA ← rdPeer
+  let rA ← rdSend pA openG echo "echo"
+  -- (1)/(5) language-native handler, grant absent, caller covered.
+  -- PLANT Rd1: skip validateOwnGrant / exempt language-native handlers.
+  let p1 ← rdPeer
+  unbindOwnGrant p1 echo
+  let r1 ← rdSend p1 openG echo "echo"
+  -- (2) valid grant, caller NOT covered (discovery floor) — pairs with (1).
+  let p2 ← rdPeer
+  let r2 ← rdSend p2 floorG echo "echo"
+  -- (3) caller not covered AND grant missing. PLANT Rd3: validate before check_permission.
+  let p3 ← rdPeer
+  unbindOwnGrant p3 echo
+  let r3 ← rdSend p3 floorG echo "echo"
+  -- (4) covered caller, no grant AND no body. PLANT Rd4: dispatch entity-native
+  -- (test the body) before validating the grant.
+  let p4 ← rdPeer
+  let _ ← registerDemo p4 "app/rd-nobody"
+  unbindOwnGrant p4 "app/rd-nobody"
+  let r4 ← rdSend p4 openG "app/rd-nobody" "run"
+  -- (4′) grant present, no body. PLANT Rd4b: restore `501 no_handler_body`.
+  let p4b ← rdPeer
+  let _ ← registerDemo p4b "app/rd-nobody"
+  let r4b ← rdSend p4b openG "app/rd-nobody" "run"
+  -- (6) grant present, signature absent. PLANT Rd6: drop the signature lookup.
+  let p6 ← rdPeer
+  let g6 ← ownGrantOf p6 echo
+  EntityCore.Store.unbind p6.store (sigPathOf p6 g6.hash)
+  let r6 ← rdSend p6 openG echo "echo"
+  -- (6b) foreign granter, signed by the LOCAL key so only the granter is wrong.
+  -- PLANT Rd6b: drop the granter == local check.
+  let p6b ← rdPeer
+  let g6b ← ownGrantOf p6b echo
+  let forged := make "system/capability/token" (.map
+    [ (.text "granter", .bytes clientSelf.identityHash), (.text "grantee", .bytes p6b.identity.identityHash),
+      (.text "grants", (field g6b "grants").getD (.array [])), (.text "created_at", .uint 1) ])
+  EntityCore.Store.bind p6b.store (grantPathFor p6b.localPeer echo) forged
+  EntityCore.Store.bind p6b.store (sigPathOf p6b forged.hash) (EntityCore.Identity.signEntity p6b.identity forged)
+  let r6b ← rdSend p6b openG echo "echo"
+  -- (6c) expired, correctly signed. PLANT Rd6c: drop the temporal check.
+  let p6c ← rdPeer
+  let g6c ← ownGrantOf p6c echo
+  let (tok6c, sig6c) := EntityCore.Peer.mintTokenAt p6c 1 p6c.identity.identityHash none (some 2)
+    (match field g6c "grants" with | some (.array l) => l | _ => [])
+  EntityCore.Store.bind p6c.store (grantPathFor p6c.localPeer echo) tok6c
+  EntityCore.Store.bind p6c.store (sigPathOf p6c tok6c.hash) sig6c
+  let r6c ← rdSend p6c openG echo "echo"
+  -- (6d) a signature that NAMES the grant and the local signer, whose BYTES do not
+  -- verify (go vanguard: without this row, dropping only the cryptographic verify
+  -- survived). PLANT Rd6d: drop the verifySignature call.
+  let p6d ← rdPeer
+  let g6d ← ownGrantOf p6d echo
+  let other := EntityCore.Identity.signEntity p6d.identity (make "primitive/any" (.map [(.text "x", .uint 7)]))
+  let badSig := make "system/signature" (.map
+    [ (.text "target", .bytes g6d.hash), (.text "signer", .bytes p6d.identity.identityHash),
+      (.text "algorithm", .text "ed25519"), (.text "signature", .bytes ((bytesField other "signature").getD ByteArray.empty)) ])
+  EntityCore.Store.bind p6d.store (sigPathOf p6d g6d.hash) badSig
+  let r6d ← rdSend p6d openG echo "echo"
+  -- (6e) a VALID local signature over a DIFFERENT entity, filed at the grant's
+  -- signature path: the bytes verify, against the wrong target.
+  -- PLANT Rd6e: drop the target == grant hash check.
+  let p6e ← rdPeer
+  let g6e ← ownGrantOf p6e echo
+  let otherE := EntityCore.Identity.signEntity p6e.identity (make "primitive/any" (.map [(.text "x", .uint 8)]))
+  EntityCore.Store.bind p6e.store (sigPathOf p6e g6e.hash) otherE
+  let r6e ← rdSend p6e openG echo "echo"
+  -- (6f) the local key's VALID bytes over the grant, but the `signer` field names
+  -- another identity. Added after plant Rd6f (drop only the signer == local check)
+  -- survived every other row. PLANT Rd6f: drop the signer check.
+  let p6f ← rdPeer
+  let g6f ← ownGrantOf p6f echo
+  let good := EntityCore.Identity.signEntity p6f.identity g6f
+  let misSigned := make "system/signature" (.map
+    [ (.text "target", .bytes g6f.hash), (.text "signer", .bytes clientSelf.identityHash),
+      (.text "algorithm", .text "ed25519"), (.text "signature", .bytes ((bytesField good "signature").getD ByteArray.empty)) ])
+  EntityCore.Store.bind p6f.store (sigPathOf p6f g6f.hash) misSigned
+  let r6f ← rdSend p6f openG echo "echo"
+  -- (7) valid grant, expression_path names nothing. PLANT Rd7: restore 404 expression_not_found.
+  let p7 ← rdPeer
+  let _ ← registerDemo p7 "app/rd-dangling" [(.text "expression_path", .text "app/rd-nothing-here")]
+  let r7 ← rdSend p7 openG "app/rd-dangling" "run"
+  -- (7b) valid grant, an expression kind this peer cannot evaluate.
+  -- PLANT Rd7b: restore `501 unsupported_expression`.
+  let p7b ← rdPeer
+  let _ ← registerDemo p7b "app/rd-kind" [(.text "expression_path", .text "app/rd-expr")]
+  EntityCore.Store.bind p7b.store (localAbs p7b "app/rd-expr") (make "compute/lambda" (.map []))
+  let r7b ← rdSend p7b openG "app/rd-kind" "run"
+  -- (A2) antecedent for the entity-native rows: a literal body runs.
+  let pA2 ← rdPeer
+  let _ ← registerDemo pA2 "app/rd-lit" [(.text "expression_path", .text "app/rd-lit-expr")]
+  EntityCore.Store.bind pA2.store (localAbs pA2 "app/rd-lit-expr") (make "compute/literal" (.map [(.text "value", .uint 5)]))
+  let rA2 ← rdSend pA2 openG "app/rd-lit" "run"
+  pure [
+    ("R-d (A): valid grant, body, covered caller -> 200", rA.1 == 200, true),
+    ("R-d (1)/(5): language-native handler with NO grant -> 403 permission_denied", r1 == (403, "permission_denied"), true),
+    ("R-d (2): valid grant, uncovered caller -> 403 capability_denied", r2 == (403, "capability_denied"), true),
+    ("R-d (3): uncovered caller AND missing grant -> 403 capability_denied (validation runs after)",
+      r3 == (403, "capability_denied"), true),
+    ("R-d (4): no grant AND no body -> 403 permission_denied, never 501", r4 == (403, "permission_denied"), true),
+    ("R-d (4'): grant present, no runnable body -> 501 unsupported_operation", r4b == (501, "unsupported_operation"), true),
+    ("R-d (6): grant present, signature absent -> 403 permission_denied", r6 == (403, "permission_denied"), true),
+    ("R-d (6b): granter is not the local identity -> 403 permission_denied", r6b == (403, "permission_denied"), true),
+    ("R-d (6c): expired grant -> 403 permission_denied", r6c == (403, "permission_denied"), true),
+    ("R-d (6d): signature names grant and signer but bytes do not verify -> 403 permission_denied",
+      r6d == (403, "permission_denied"), true),
+    ("R-d (6e): a valid signature over a DIFFERENT target -> 403 permission_denied",
+      r6e == (403, "permission_denied"), true),
+    ("R-d (6f): valid bytes, but the signer field is not the local identity -> 403 permission_denied",
+      r6f == (403, "permission_denied"), true),
+    ("R-d (7): expression_path names nothing -> 501 unsupported_operation, never 404",
+      r7 == (501, "unsupported_operation"), true),
+    ("R-d (7b): unsupported expression kind -> 501 unsupported_operation", r7b == (501, "unsupported_operation"), true),
+    ("R-d (A2): an entity-native literal body runs -> 200", rA2.1 == 200, true)
+  ]
+
+
+-- ── R-e: a Reserved code is refused AS A CODE IN AN ADDRESS (§1.2, 0.8.3.8/.12) ──
+-- (Its precedence against OTHER failures is §4.7 step 1, held with R-f; the code for
+-- the single-failure input is not held.) Fixture audit, per the go vanguard: the
+-- existing `decode:` rows tamper the `included` KEY, never an entity's carried
+-- content_hash, so none of them names a format code by accident.
+
+def reEntity : Entity := make "primitive/any" (.map [(.text "v", .uint 1)])
+
+def carrying (e : Entity) (h : ByteArray) : Value :=
+  .map [(.text "type", .text e.typ), (.text "data", e.data), (.text "content_hash", .bytes h)]
+
+def reHash (fmt : UInt8) (n : Nat) : ByteArray := ByteArray.mk ((fmt :: List.replicate n (0xAB : UInt8)).toArray)
+
+def refusalOf (r : Except EnvelopeRefusal Entity) : String :=
+  match r with
+  | .ok _ => "ok"
+  | .error .hashMismatch => "hashMismatch"
+  | .error .malformed => "malformed"
+  | .error .unsupportedHashFormat => "unsupportedHashFormat"
+
+/-- A hello EXECUTE through the real connect handler on a fresh connection. -/
+def helloWith (peer : EntityCore.Peer.Peer) (peerId : String) (hashFormats : List String) : IO (Nat × String) := do
+  let hello := make "system/protocol/connect/hello" (.map
+    [ (.text "peer_id", .text peerId), (.text "nonce", .bytes (reHash 7 31)),
+      (.text "protocols", .array [.text "entity-core/1.0"]), (.text "timestamp", .uint 1),
+      (.text "hash_formats", .array (hashFormats.map (.text ·))), (.text "key_types", .array [.text "ed25519"]) ])
+  let exec := EntityCore.Wire.makeExecute "h-1" "system/protocol/connect" "hello" hello clientSelf.identityHash none
+  let conn ← EntityCore.Peer.Conn.new
+  pure (outcomeAnswer (← EntityCore.Peer.connectHandler peer conn exec []))
+
+def reCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let wrong := ByteArray.mk (reEntity.hash.data.set! 32 (reEntity.hash.data[32]! ^^^ 0xFF))
+  -- (2c) the same Reserved code on an `included` entity, through the FRAME decoder.
+  let h2 := reHash 0x02 64
+  let envV : Value := .map [(.text "root", toCbor reEntity), (.text "included", .map [(.bytes h2, carrying reEntity h2)])]
+  let viaFrame := match EntityCore.Wire.envelopeOfPayloadE (EntityCore.Codec.encode envV) with
+    | .ok _ => (200, "decoded")
+    | .error c => EntityCore.Wire.preAdmissionRefusal c
+  -- (3)/(4) hello: a reserved identifier in the OFFER is not refused; a reserved key
+  -- type in the ADDRESS (peer_id) is.
+  let r3 ← helloWith peer clientSelf.peerId ["ecfv1-sha512", "ecfv1-sha256"]
+  let pid4 := EntityCore.PeerId.formatPeerId 0x04 0x00 clientSelf.publicKey
+  let r4 ← helloWith peer pid4 ["ecfv1-sha256"]
+  pure [
+    -- PLANT Re4: make hashDigestLen accept 0x02 (64 bytes) at put.
+    ("R-e (1): put of an entity under Reserved 0x02 -> 400 unsupported_content_hash_format",
+      (match EntityCore.Peer.admitPut (carrying reEntity (reHash 0x02 64)) with
+       | .error o => outcomeAnswer o == (400, "unsupported_content_hash_format") | .ok _ => false), true),
+    ("R-e (1) control: put under 0x00 with the right digest is admitted",
+      (match EntityCore.Peer.admitPut (carrying reEntity reEntity.hash) with | .ok _ => true | .error _ => false), true),
+    -- PLANT Re1: drop the format test in ofCborE — it then reads hashMismatch.
+    ("R-e (2): ingest of a carried 0x02 content_hash -> unsupportedHashFormat, not hashMismatch",
+      refusalOf (ofCborE (carrying reEntity (reHash 0x02 64))) == "unsupportedHashFormat", true),
+    -- PLANT Re2: refuse every carried hash that does not bind as unsupported.
+    ("R-e (2) antecedent: 0x00 with a WRONG digest stays hashMismatch",
+      refusalOf (ofCborE (carrying reEntity wrong)) == "hashMismatch", true),
+    -- PLANT Re3: compare the first byte instead of decoding the varint.
+    ("R-e (2) antecedent: a MALFORMED format varint is not 'unsupported'",
+      refusalOf (ofCborE (carrying reEntity (ByteArray.mk #[0x80]))) == "hashMismatch", true),
+    ("R-e (2) control: 0x00 with the right digest is accepted",
+      refusalOf (ofCborE (carrying reEntity reEntity.hash)) == "ok", true),
+    -- PLANT Re7: map the cause to hash_mismatch in envelopeOfPayloadE.
+    ("R-e (2c): a 0x02 `included` entity refuses the frame 400 unsupported_content_hash_format",
+      viaFrame == (400, "unsupported_content_hash_format"), true),
+    -- PLANT Re5: refuse the hello when hash_formats names any unknown identifier.
+    ("R-e (3): hello offering [ecfv1-sha512, ecfv1-sha256] is accepted (no intersection != refusal)",
+      r3.1 == 200, true),
+    -- PLANT Re6: drop the initiator peer_id key-type check.
+    ("R-e (4): hello whose peer_id encodes Reserved key type 0x04 -> 400 unsupported_key_type",
+      r4 == (400, "unsupported_key_type"), true)
+  ]
+
+
+-- ── R-b: peer_id_of (§7.4, 0.8.3.1) — derived with the key_type table ────────
+-- The discriminating fixture carries the LOCAL public key under key_type "ed448":
+-- every signature over it still verifies (the key IS the local Ed25519 key), so only
+-- the key-type rule can refuse it. The proposal's other discriminator — a
+-- non-Ed25519 signer whose signature is bound and found at one path — is NOT
+-- APPLICABLE: this peer verifies Ed25519 only, so there is no non-Ed25519 signature
+-- to bind. Stated rather than faked.
+
+def peerEntityAs (pub : ByteArray) (keyType : String) : Entity :=
+  make "system/peer" (.map [(.text "public_key", .bytes pub), (.text "key_type", .text keyType)])
+
+/-- A signature by the LOCAL KEY over `target`, attributed to `signer`. -/
+def signAs (peer : EntityCore.Peer.Peer) (target signer : Entity) : Entity :=
+  make "system/signature" (.map
+    [ (.text "target", .bytes target.hash), (.text "signer", .bytes signer.hash),
+      (.text "algorithm", .text "ed25519"),
+      (.text "signature", .bytes (EntityCore.Crypto.ed25519Sign peer.identity.priv target.hash)) ])
+
+def rbToken (granter grantee : ByteArray) (parent : Option ByteArray) : Entity :=
+  make "system/capability/token" (.map
+    ([ (.text "granter", .bytes granter), (.text "grantee", .bytes grantee),
+       (.text "grants", .array [gV ["system/tree"] ["app/*"] ["get"]]), (.text "created_at", .uint 1) ]
+     ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])))
+
+/-- The §5.5 verdict on `cap`, through the same resolve layer `verifyRequest` uses. -/
+def chainVerdict (peer : EntityCore.Peer.Peer) (env : Envelope) (cap : Entity) : IO String := do
+  match ← EntityCore.Peer.collectChain peer env cap with
+  | .error _ => pure "unreachable"
+  | .ok chain =>
+    let links ← chain.mapM (EntityCore.Peer.resolveLink peer env)
+    let auth ← match chain.getLast? with
+      | some root => EntityCore.Peer.rootAuthorityOf peer env root
+      | none => pure (.single false)
+    let now ← EntityCore.Net.nowMs ()
+    pure (match verifyChain { links, rootAuthority := auth } peer.localPeer now with
+          | .allow => "allow" | .deny => "deny" | .unresolvableGrantee => "unresolvable")
+
+/-- ONE link rooted at a `system/peer` carrying the local key under `keyType`:
+isolates the ROOT check (`rootAuthorityOf`; a single link has no edge). -/
+def rbRoot (peer : EntityCore.Peer.Peer) (keyType : String) : IO String := do
+  let g := peerEntityAs peer.identity.publicKey keyType
+  let tok := rbToken g.hash peer.identity.identityHash none
+  let env : Envelope := { root := tok, included :=
+    [ (tok.hash, tok), (g.hash, g), ((signAs peer tok g).hash, signAs peer tok g),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  chainVerdict peer env tok
+
+/-- TWO links, local → X → local, where X carries the local key under `keyType`:
+the root is genuinely local, so this isolates the per-link granter frame
+(`linkGranterPeer`) of the leaf. -/
+def rbLink (peer : EntityCore.Peer.Peer) (keyType : String) : IO String := do
+  let me := peer.identity.peerEntity
+  let x := peerEntityAs peer.identity.publicKey keyType
+  let root := rbToken me.hash x.hash none
+  let leaf := rbToken x.hash me.hash (some root.hash)
+  let env : Envelope := { root := leaf, included :=
+    [ (leaf.hash, leaf), (root.hash, root), (x.hash, x), (me.hash, me),
+      ((signAs peer root me).hash, signAs peer root me), ((signAs peer leaf x).hash, signAs peer leaf x) ] }
+  chainVerdict peer env leaf
+
+/-- A §3.6 2-of-2 multi-signature ROOT whose signers are X (the local key under
+`keyType`) and `clientSelf`: M6 needs a LOCAL signer, so this isolates the quorum
+arm's membership derivation in `rootAuthorityOf`. -/
+def rbQuorum (peer : EntityCore.Peer.Peer) (keyType : String) : IO String := do
+  let x := peerEntityAs peer.identity.publicKey keyType
+  let y := clientSelf.peerEntity
+  let tok := make "system/capability/token" (.map
+    [ (.text "granter", .map [(.text "signers", .array [.bytes x.hash, .bytes y.hash]), (.text "threshold", .uint 2)]),
+      (.text "grantee", .bytes peer.identity.identityHash),
+      (.text "grants", .array [gV ["system/tree"] ["app/*"] ["get"]]), (.text "created_at", .uint 1) ])
+  let sx := signAs peer tok x
+  let sy := EntityCore.Identity.signEntity clientSelf tok
+  let env : Envelope := { root := tok, included :=
+    [ (tok.hash, tok), (x.hash, x), (y.hash, y), (sx.hash, sx), (sy.hash, sy),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  chainVerdict peer env tok
+
+/-- Ingestion binds an `included` signer's signature under its derived peer_id. -/
+def rbIngest (peer : EntityCore.Peer.Peer) (keyType : String) : IO Bool := do
+  let signer := peerEntityAs peer.identity.publicKey keyType
+  let target := make "primitive/any" (.map [(.text "rb", .text keyType)])
+  let sig := signAs peer target signer
+  -- the envelope ROOT is a different entity: a signature over the root is the
+  -- ephemeral request signature, which ingestion deliberately skips.
+  let root := make "primitive/any" (.map [(.text "rb-root", .text keyType)])
+  EntityCore.Peer.ingestSignatures peer { root, included := [(signer.hash, signer), (sig.hash, sig)] }
+  pure (← EntityCore.Store.getAt peer.store (localAbs peer ("system/signature/" ++ hex target.hash))).isSome
+
+def rbCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let rootOk ← rbRoot peer "ed25519"
+  let rootBad ← rbRoot peer "ed448"
+  let linkOk ← rbLink peer "ed25519"
+  let linkBad ← rbLink peer "ed448"
+  let qOk ← rbQuorum peer "ed25519"
+  let qBad ← rbQuorum peer "ed448"
+  let ingOk ← rbIngest (← EntityCore.Peer.create (openGrants := false) (conformance := false)) "ed25519"
+  let ingBad ← rbIngest (← EntityCore.Peer.create (openGrants := false) (conformance := false)) "ed448"
+  pure [
+    ("R-b (a) antecedent: the local key under ed25519 roots the chain locally", rootOk == "allow", true),
+    -- PLANT Rb1: ignore key_type in peerIdOf. PLANT Rb2: derive from public_key at
+    -- the single-root site of rootAuthorityOf.
+    ("R-b (a): the local key under key_type ed448 is NOT the local root -> deny", rootBad == "deny", true),
+    ("R-b link antecedent: local -> X(ed25519) -> local verifies", linkOk == "allow", true),
+    -- PLANT Rb1; PLANT Rb3: derive from public_key in linkGranterPeer.
+    ("R-b link: an intermediate granter with key_type ed448 has no frame -> deny", linkBad == "deny", true),
+    ("R-b quorum antecedent: a 2-of-2 root with a local ed25519 signer verifies", qOk == "allow", true),
+    -- PLANT Rb1; PLANT Rb5: derive from public_key at the quorum (M6) site.
+    ("R-b quorum: the local key under ed448 is not a LOCAL signer (M6) -> deny", qBad == "deny", true),
+    ("R-b (b) antecedent: an ed25519 signer's signature is bound under its peer_id", ingOk, true),
+    -- PLANT Rb1; PLANT Rb4: derive from public_key in ingestSignatures.
+    ("R-b (b): an ed448 signer's signature is NOT bound", ingBad, false)
+  ]
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
+  let rc ← rcCases
+  let ra ← raCases
+  let rd ← rdCases
+  let re ← reCases
+  let rb ← rbCases
+  let io := io ++ rc ++ ra ++ rd ++ re ++ rb
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

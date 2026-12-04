@@ -14,6 +14,7 @@ package peer
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -41,6 +42,54 @@ func PeerEntityOfPublicKey(publicKey []byte) Entity {
 // multihash; A-GO/cohort: NOT the stale §7.4 SHA256(pubkey)).
 func peerIDOfPublicKey(publicKey []byte) string {
 	return entitycore.PeerIDFromPublicKey(publicKey, entitycore.KeyTypeEd25519)
+}
+
+// peerIDOf is §7.4's peer_id_of (0.8.3.1): the peer_id of a resolved system/peer,
+// DERIVED from (public_key, key_type) and never read from a field. key_type maps
+// through the SAME table this peer verifies signatures with — "ed25519" -> 0x01 and
+// nothing else (Ed25519 is the only algorithm verified on the wire). Any other
+// key_type, absent included, has no peer_id: ok == false, and each call site treats
+// that as unresolvable (a root check denies; ingestion does not bind). Until
+// 2026-10-01 every site derived Ed25519 from public_key and ignored key_type.
+func peerIDOf(peer Entity) (string, bool) {
+	kt, ok := peer.Text("key_type")
+	if !ok || kt != "ed25519" {
+		return "", false
+	}
+	pk, ok := peer.Bytes("public_key")
+	if !ok {
+		return "", false
+	}
+	return peerIDOfPublicKey(pk), true
+}
+
+// bindsPeerID is §4.6 step 3 (0.8.2.29): "This step tests the BINDING, not the
+// FORM [MUST]" — derive the peer-id from `publicKey` IN THE hash_type THE
+// PRESENTED peer_id DECLARES and compare, so a well-formed non-canonical form
+// (SHA-256-form, hash_type 0x01, for an Ed25519 key) that decodes to the key
+// binds. On success it returns the CANONICAL form ("canonicalize on acceptance",
+// §1.5). ok == false is different key material (or an unparseable id): the caller
+// answers 401 identity_mismatch, as before. Until 2026-10-01 the presented string
+// was compared to the canonical derivation, refusing a correct binding.
+func bindsPeerID(presented string, publicKey []byte) (string, bool) {
+	id, err := entitycore.ParsePeerID(presented)
+	if err != nil || id.KeyType != entitycore.KeyTypeEd25519 {
+		return "", false
+	}
+	switch id.HashType {
+	case entitycore.HashTypeIdentity:
+		if !bytesEqual(id.Digest, publicKey) {
+			return "", false
+		}
+	case entitycore.HashTypeSHA256:
+		d := sha256.Sum256(publicKey)
+		if !bytesEqual(id.Digest, d[:]) {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	return peerIDOfPublicKey(publicKey), true
 }
 
 // MakeIdentity constructs an identity from a 32-byte Ed25519 seed.

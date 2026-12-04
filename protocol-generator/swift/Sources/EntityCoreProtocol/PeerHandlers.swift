@@ -243,11 +243,23 @@ extension Peer {
     /// resolved, and recomputing invites the two to drift (§6.8 — the authority is
     /// selected by who named the path). For the tree handler owner and runner coincide,
     /// so the distinction is not observable here.
+    ///
+    /// ROW 1 IS TWO AUTHORITIES (0.8.3.1; ceiling 0.8.3.2): this is `check_caller_path`
+    /// — the caller's verified capability AND the handler's SERVE BOUND, both with the
+    /// same owning-handler pattern. It was one `check_path_permission` call on the
+    /// caller's capability until 2026-10-01, which omits the ceiling; the defect is
+    /// wire-invisible whenever both allow, which is why `CallerPathTests` is its gate.
+    ///
+    /// The no-capability arm is §6.8's PEER-ROOT row ("no check"), not row 1. Since the
+    /// S-1 fix `dispatchInner` never builds a context without a capability, so the arm
+    /// is reached only by internal callers. A context with no serve bound DENIES:
+    /// "never absent" is a refusal, not "unbounded".
     func pathPermitted(_ operation: String, _ path: String, _ ctx: HandlerContext) -> Bool {
         guard let cap = ctx.callerCapability else { return true }
-        return Capability.checkPathPermission(
-            operation: operation, path: path, handlerPattern: ctx.pattern,
-            grants: Capability.grants(of: cap), localPeerID: localPeerID)
+        guard let bound = ctx.serveBound else { return false }
+        return Capability.checkCallerPath(
+            operation: operation, path: path, principal: Capability.grants(of: cap),
+            ceiling: bound, handlerPattern: ctx.pattern, localPeerID: localPeerID)
     }
 
     func treeHandler(operation: String, requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
@@ -431,8 +443,16 @@ extension Peer {
             if !e.hasChildren, let h = e.hash, let bound = await store.getByHash(h),
                bound.type == "system/deletion-marker" { continue }
             // §6.3's per-entry check. The subject is `dir + segment`, never the
-            // directory.
-            if let ctx, !pathPermitted("get", dir + e.segment, ctx) { continue }
+            // directory. Two filters, both 0.8.3.1:
+            //  * §5.4 — a listing EXPANDS a prefix, so a child the request's OWN
+            //    `resource.exclude` covers is omitted (no code added);
+            //  * §6.3 — the entry check is `check_caller_path`: the caller's capability
+            //    AND the serve bound (`pathPermitted`), never the caller alone.
+            if let ctx {
+                let child = dir + e.segment
+                if Capability.coveredByCallerExclude(child, execute: ctx.execute, localPeerID: localPeerID) { continue }
+                if !pathPermitted("get", child, ctx) { continue }
+            }
             var fields: [(String, CBORValue)] = [("has_children", .bool(e.hasChildren))]
             if let h = e.hash { fields.append(("hash", .bytes(h))) }
             entryPairs.append((.text(e.segment), .textMap(fields)))

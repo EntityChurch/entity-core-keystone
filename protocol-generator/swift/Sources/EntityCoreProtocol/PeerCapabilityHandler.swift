@@ -32,7 +32,7 @@ extension Peer {
                     message: "section 6.2: user-installed handlers MUST NOT register at system/* paths: " + pattern)
             }
             // The five §6.13a writes (manifest, types, grant, grant-sig, interface).
-            try await registerHandler(pattern: pattern)
+            try await registerHandler(pattern: pattern, request: params(ctx.execute))
             // register-result.
             let result = try Model.make(type: "system/handler/register-result", fields: [
                 ("pattern", .text(pattern)), ("registered", .bool(true)),
@@ -53,16 +53,44 @@ extension Peer {
         }
     }
 
-    /// The five §6.13a/§6.2 normative writes for `register`.
-    func registerHandler(pattern: String) async throws {
+    /// The five §6.13a/§6.2 normative writes for `register`. `request` is the
+    /// `system/handler/register-request` data (`manifest`, `requested_scope`, ...);
+    /// `nil` is a register with no request body, which declares nothing.
+    func registerHandler(pattern: String, request: CBORValue? = nil) async throws {
         let p = identity.peerID
-        // 1. manifest at pattern path.
-        let manifest = try Model.make(type: "system/handler", fields: [("interface", .text("system/handler/" + pattern))])
-        await store.bind(path: "/" + p + "/" + pattern, manifest.entity)
+        // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
+        // a materialized `{type, data}` wrapper is tolerated and unwrapped.
+        var manifest = request?.mapValue("manifest")
+        if let m = manifest, m.mapValue("type")?.textValue != nil, let d = m.mapValue("data") { manifest = d }
+        // 1. manifest at pattern path. §6.13 process_registration carries `max_scope`,
+        // `internal_scope` and `expression_path` onto the handler entity. `max_scope`
+        // is the handler's SERVE BOUND (§6.3, 0.8.3.2): dropped here, `serveBound` can
+        // never see it. It was declared in the type floor and carried nowhere until
+        // 2026-10-01. Each is carried only when present — absent stays absent.
+        var handlerFields: [(String, CBORValue)] = [("interface", .text("system/handler/" + pattern))]
+        for key in ["max_scope", "internal_scope", "expression_path"] {
+            if let v = manifest?.mapValue(key) { handlerFields.append((key, v)) }
+        }
+        let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
+        await store.bind(path: "/" + p + "/" + pattern, handlerEntity.entity)
         // 2. (types installed per register-request.types — none in the minimal core path.)
-        // 3. grant at system/capability/grants/{pattern}.
+        // 3. grant at system/capability/grants/{pattern}. §6.13:
+        //      grant_scope = requested_scope or internal_scope or <default self-grant>
+        // An ABSENT scope falls through; an explicit `[]` is KEPT ("MAY be empty — a
+        // valid scoping indicating the handler has no impure authority"). The last arm is
+        // §6.8's pinned default (0.8.2.3), not `[]` — this bound `[]` unconditionally
+        // until 2026-10-01. `requested_scope` is read off the request (§3.12's type) or
+        // the manifest (§6.13's pseudocode spells it there).
+        let grantScope: [CBORValue]
+        if let rs = request?.mapValue("requested_scope")?.arrayValue ?? manifest?.mapValue("requested_scope")?.arrayValue {
+            grantScope = rs
+        } else if let ins = manifest?.mapValue("internal_scope")?.arrayValue {
+            grantScope = ins
+        } else {
+            grantScope = Capability.defaultSelfGrant
+        }
         let grant = try Model.make(type: "system/capability/token", data: .textMap([
-            ("grants", .array([])),
+            ("grants", .array(grantScope)),
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(identity.identityHash)),
             ("created_at", .uint(nowMillis())),
@@ -374,12 +402,16 @@ extension Peer {
         capSigs: [Entity], ctx: HandlerContext
     ) async throws -> Bool {
         let localPeerID = identity.peerID
-        // §6.8: a handler with no valid grant does not run. Fail closed rather than
-        // falling back to the credential, which is the substitution §6.8 forbids.
-        // `ctx.pattern` is already PEER-RELATIVE (the dispatcher resolved it), and
-        // `grantPath` tolerates either spelling regardless.
-        guard let ownGrant = await store.getAt(
-            path: Capability.grantPath(localPeerID: localPeerID, pattern: ctx.pattern)) else { return false }
+        // R-d (0.8.3.13) SUPERSEDES the in-body absent-grant arm that stood here (it
+        // re-read the store and folded "no grant" into this gate's `false`, i.e. 403
+        // `capability_denied` — the .31 recipe's R5). Dispatch now VALIDATES the grant
+        // before any handler runs and answers 403 `permission_denied`, so that input
+        // never reaches this line. The grant spent here is the one dispatch validated,
+        // read from the context — which also discharges .31's C7(b), "carry it rather
+        // than re-read it". R13 stands: a VALID grant that does not cover the onward
+        // dispatch is still `capability_denied` (§3.3, 0.8.3.13), below. `nil` is only
+        // an internal context that never passed dispatch; it fails closed.
+        guard let ownGrant = ctx.handlerGrant else { return false }
 
         // §1.4: target_peer = extract_peer(uri, local_peer_id). The validator sends the
         // absolute form, so the URI names the target. Where the uri is PEER-RELATIVE

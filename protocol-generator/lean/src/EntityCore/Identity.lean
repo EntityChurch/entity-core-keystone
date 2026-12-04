@@ -26,6 +26,22 @@ open EntityCore.Model
 def peerIdOfPubkey (publicKey : ByteArray) : String :=
   EntityCore.PeerId.formatPeerId 0x01 0x00 publicKey
 
+/-- §7.4's `peer_id_of` (0.8.3.1): the peer_id of a resolved `system/peer`, DERIVED
+from `(public_key, key_type)` and never read from a field. `key_type` maps through
+the SAME table this peer verifies signatures with — `"ed25519"` → `0x01` and nothing
+else (Ed25519 is the only algorithm `verifySignature` runs). Any other `key_type`,
+ABSENT included, has no peer_id: `none`, which every call site treats as
+unresolvable — a root check denies, ingestion does not bind. "A recovery narrower
+than that table does not fail — it binds a signature at a different path."
+
+Until 2026-10-01 every site called `peerIdOfPubkey` on `public_key` and ignored
+`key_type` (R-b of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13). Do not widen this table
+without widening `verifySignature` in the same change. -/
+def peerIdOf (peer : Entity) : Option String :=
+  match textField peer "key_type", bytesField peer "public_key" with
+  | some "ed25519", some pk => some (peerIdOfPubkey pk)
+  | _, _ => none
+
 /-- The `key_type` of a Base58 peer_id (its leading LEB128 varint), for the §4.6
 unsupported-key-type gate (AGILITY-UNKNOWN-1: a peer_id carrying key_type 0xFD is
 rejected at authenticate even though the field still says "ed25519"). `none` if

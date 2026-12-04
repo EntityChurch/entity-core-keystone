@@ -9,15 +9,18 @@
 # where that class is found, so the inventory has to be complete before the coverage
 # number means anything. Added 2026-09-08.
 #
+# The exit code AND the row count are asserted (selftest-floor.sh, where the floor
+# lives): a selftest whose rows were deleted exits 0. R-W, 2026-10-01.
+#
 #   ./run-s3.sh
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
-podman run $PODMAN_RUN_CAPS --rm --network=none \
+podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
   -v "$REPO_ROOT":/work:Z \
   -v "$REPO_ROOT/ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release":/codec:z,ro \
-  -e LD_LIBRARY_PATH=/codec \
+  -e LD_LIBRARY_PATH=/codec -e SELFTEST_FLOOR="${SELFTEST_FLOOR:-}" \
   localhost/entity-core-keystone/lean-toolchain:latest \
-  bash -lc 'cd /work/protocol-generator/lean && lake exe selftest'
+  bash -lc 'cd /work/protocol-generator/lean && lake build selftest && sh ./selftest-floor.sh .lake/build/bin/selftest'

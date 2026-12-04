@@ -30,12 +30,45 @@ WORKDIR="/work/protocol-generator/haskell"
 # WITHOUT -Werror (a downstream GHC bump must not break a consumer); the gate is
 # where warnings-as-errors belongs.
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none \
+  podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
     -v "$REPO_ROOT":/work:Z -w "$WORKDIR" "$IMAGE" \
     sh -c "$1"
 }
 
+# THE COUNT IS ASSERTED, NOT JUST PRINTED (R-W of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13,
+# added 2026-10-01). A suite whose examples were deleted still exits 0, and the
+# 0.8.3.x rules have NO oracle check — these hspec examples are the only thing that
+# measures them. The floor is hspec's own `N examples, 0 failures` line; any
+# `pending` example fails the gate (a skip counts as a failure). Raise the floor in
+# the same change that adds examples.
+#   224 = the suite on 2026-10-01 including the eight R-c serve-bound examples;
+#   231 = + the seven R-a check_caller_path examples;
+#   247 = + the sixteen R-d dispatch-time grant-validation examples;
+#   254 = + the seven R-e hash-format examples;
+#   260 = + the six R-b peer_id_of examples.
+FLOOR="${HS_TEST_FLOOR:-260}"
+
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;
-  *)     run 'cabal test conformance --offline -f dev --test-show-details=direct' ;;
+  *)
+    # No pipe: `cmd | tee` reports the exit status of tee. Capture, then read rc.
+    rc=0
+    out="$(run 'cabal test conformance --offline -f dev --test-show-details=direct' 2>&1)" || rc=$?
+    printf '%s\n' "$out"
+    if [ "$rc" -ne 0 ]; then
+      echo "run-s2: cabal test FAILED (rc=$rc)" >&2; exit 1
+    fi
+    summary="$(printf '%s\n' "$out" | grep -E '^[0-9]+ examples, 0 failures' | tail -n 1 || true)"
+    if [ -z "$summary" ]; then
+      echo "run-s2: no '<N> examples, 0 failures' line — the suite did not report" >&2; exit 1
+    fi
+    case "$summary" in
+      *pending*) echo "run-s2: $summary — a pending example counts as a failure" >&2; exit 1 ;;
+    esac
+    ran="${summary%% examples*}"
+    if [ "$ran" -lt "$FLOOR" ]; then
+      echo "run-s2: $ran examples, floor is $FLOOR — the suite SHRANK" >&2; exit 1
+    fi
+    echo "run-s2: OK — $ran examples, 0 failures, 0 pending (floor $FLOOR)"
+    ;;
 esac

@@ -53,22 +53,30 @@ var ErrTruncatedFrame = errors.New("peer: truncated inbound frame (400 invalid_r
 // (§4.10(a)). A clean io.EOF at a frame boundary propagates unchanged; anything
 // that ends mid-frame becomes ErrTruncatedFrame.
 func ReadFrame(r io.Reader) ([]byte, error) {
+	b, _, err := readFrameDeclared(r)
+	return b, err
+}
+
+// readFrameDeclared is ReadFrame that also reports the DECLARED length, which an
+// oversize refusal needs to resynchronize the stream (R-j, §4.11): the prefix
+// completed, so discarding exactly that many bytes lands on the next frame.
+func readFrameDeclared(r io.Reader) ([]byte, uint32, error) {
 	var hdr [4]byte
 	if n, err := io.ReadFull(r, hdr[:]); err != nil {
 		if n > 0 {
-			return nil, ErrTruncatedFrame // partial length prefix
+			return nil, 0, ErrTruncatedFrame // partial length prefix
 		}
-		return nil, err // nothing read: an ordinary close, not a refusal
+		return nil, 0, err // nothing read: an ordinary close, not a refusal
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
 	if n > MaxFrame {
-		return nil, ErrFrameTooLarge // §4.10(a): reject before buffering
+		return nil, n, ErrFrameTooLarge // §4.10(a): reject before buffering
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, ErrTruncatedFrame // declared n, delivered fewer
+		return nil, n, ErrTruncatedFrame // declared n, delivered fewer
 	}
-	return body, nil
+	return body, n, nil
 }
 
 // WriteFrame writes payload as a length-prefixed frame.
@@ -121,6 +129,8 @@ func preAdmissionRefusal(err error) (uint64, string) {
 		return 413, "payload_too_large"
 	case err == ErrHashMismatch:
 		return 400, "hash_mismatch"
+	case err == ErrUnsupportedHashFormat:
+		return 400, "unsupported_content_hash_format"
 	case errors.Is(err, cbor.ErrTagRejected):
 		return 400, "non_canonical_ecf"
 	default:

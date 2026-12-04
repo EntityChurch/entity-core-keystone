@@ -12,6 +12,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - No platform CBOR lib suffices for canonical ECF
 - Integer head-form is a fixed-width artifact, not a protocol property
+- A KEY THAT MATCHES ITS CLAIMED HASH IS NOT A HASH THAT MATCHES ITS ENTITY — an `included` map checked key-against-carried-hash and never recomputed admits an edited capability under its original signature
 - RATIFIED, cohort-wide, first landed 2026-08-21 in all five M1 peers: §6.3's rejection is a STATUS, not silence — "Rejection returns `400 non_canonical_ecf`" is the second half of the sentence and every peer was ignoring it
 - AN OP LADDER THAT DISPATCHES ON LENGTH MUST FALL THROUGH TO THE UNKNOWN-OP ANSWER, NEVER TO `return` — and a §4.9(c) silent drop bills the CALLER, so it presents as the peer being slow or under-resourced rather than wrong
 - A FIXED BUFFER FILLED FROM WIRE DATA WITHOUT A SIZE TEST IS A REMOTELY-TRIGGERABLE PROCESS KILL, AND HARDENED libc MAKES IT LOOK LIKE A CRASH WITH NO CAUSE
@@ -571,3 +572,24 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `rust-wasm`/`rust-wasm-wasmtime` carry neither string yet return **401** (they are thin
   transport seams over the `rust` crate and inherit its fix — corroboration, not independent
   data points). Ask the running peer.
+
+- **A KEY THAT MATCHES ITS CLAIMED HASH IS NOT A HASH THAT MATCHES ITS ENTITY — an `included` map
+  checked key-against-carried-hash and never recomputed admits an edited capability under its original
+  signature.** Found on `swift` 2026-10-01 by the R-e port worker, then DRIVEN against the pre-change
+  source, and **independently reproduced by the coordinator's plant** (skip admission for `included`
+  → the same test reads `200`). `Wire.decodeEnvelope` compared each `included` entry's map key with the
+  entity's own `content_hash` and stopped. Nothing recomputed `content_hash({type, data})`. A
+  `public/*` read capability with its `grants` edited, carried under its ORIGINAL hash, key and
+  signature, read `private/secret`. **The chain verifier finds a link's signature BY THE CARRIED HASH,
+  so the signature still "verified" — over bytes that were no longer there.** §1.8 item 1 requires
+  included entities to be validated on receipt (self-consistency plus resolution integrity). **Two
+  layers, and they mask each other in a test suite:** the key check and the recompute each catch an
+  edited `included` entry, so a plant on the recompute alone survives every `included` row. Only the
+  **root** (which has no key) isolates it, and that row is
+  `HashFormatTests.testRootWithWrongDigestIsHashMismatch`. **The census cannot see it:** 0 of 778 /
+  790 moved before and after. **Enforcement:** swift's `Wire.admitReceived` at both the root and
+  `included` sites; `HashFormatTests` (12 rows, including the end-to-end bypass) under `run-s2.sh`'s
+  floor. **Cohort status:** go, haskell, lean and ocaml recompute at ingest (recipe R-e site table, a
+  source read). **The other 41 peers are unknown, not clean.** A wire vector is asked of
+  `entity-core-go` (tracker G-A4).
+

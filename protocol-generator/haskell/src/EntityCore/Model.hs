@@ -47,6 +47,7 @@ import Numeric (showHex)
 
 import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
+import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.ContentHash (entityContentHash)
 
 -- | A materialized entity. @entHash@ is the 33-byte content_hash (format byte
@@ -133,6 +134,21 @@ entityOfCbor c = do
     Nothing -> Left (Unsupported "entity: missing data")
   let !e = makeEntity typ dataV
   case mapGet c "content_hash" of
+    -- §1.2 (0.8.3.8/.12): "What is emitted and refused is a CODE in an address —
+    -- a hash, a key, a peer_id", and a peer "MUST refuse one it receives with the
+    -- table's unsupported code — 400 unsupported_content_hash_format". A carried
+    -- hash whose FORMAT is anything but 0x00 (the only format this peer recomputes
+    -- at ingest) is refused as that, decided BEFORE the recompute: nothing was
+    -- mis-hashed, the address names an algorithm we do not run. It read
+    -- 400 hash_mismatch until 2026-10-01.
+    --
+    -- The format is a VARINT (§7.3), so it is DECODED, never read as a first byte:
+    -- a malformed varint is not "a code we do not run" and keeps its old answer
+    -- (the carried hash cannot bind -> hash_mismatch below).
+    Just (VBytes h)
+      | Right (code, _) <- varintDecode h
+      , code /= 0x00 ->
+          Left (UnsupportedHashFormat code)
     -- §1.8 fidelity is the SAME RESOLUTION-INTEGRITY CAUSE as a mis-keyed
     -- `included` entry, one level in: the encoding is canonical and carries no
     -- tag, and what is false is the claim the content_hash makes. §5.2a pins that

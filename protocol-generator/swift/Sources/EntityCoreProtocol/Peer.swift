@@ -49,15 +49,26 @@ public final class HandlerContext: @unchecked Sendable {
     public let resourceTarget: Capability.ResourceTarget?
     public let callerIdentityHash: [UInt8]?
     public let callerCapability: Entity?
+    /// The handler's OWN grant as dispatch VALIDATED it (§6.8, 0.8.3.13 — R-d): a
+    /// handler reads `ctx.handler_grant` from here rather than re-resolving the store,
+    /// so the grant it spends is the one that was validated. `nil` only on an internal
+    /// context that never went through dispatch.
+    public let handlerGrant: Entity?
+    /// §6.3 `serve_bound` (0.8.3.2) for the executing handler — row 1's CEILING, read by
+    /// handler code as `ctx.serve_bound` beside `handler_grant` and `caller_capability`
+    /// (§6.7). A bound, never an authority. `nil` = no bound, which DENIES.
+    public let serveBound: [Capability.GrantEntry]?
     /// §6.13b: originate an outbound EXECUTE back over the inbound connection.
     public let outbound: OutboundDispatch?
 
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
-         callerCapability: Entity?, outbound: OutboundDispatch?) {
+         callerCapability: Entity?, handlerGrant: Entity? = nil,
+         serveBound: [Capability.GrantEntry]?, outbound: OutboundDispatch?) {
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
+        self.handlerGrant = handlerGrant; self.serveBound = serveBound
         self.outbound = outbound
     }
 }
@@ -147,9 +158,9 @@ public actor Peer {
         //
         // §6.8: the grant MUST exist at `system/capability/grants/{pattern}` and a
         // handler with no valid grant does not run — so this bind is the ceiling row 1
-        // intersects against, not bookkeeping. An empty grants list is the right
-        // default for a handler that never dispatches onward and the WRONG one for a
-        // handler that does, which is why `dispatch-outbound` gets a NARROW one: with a
+        // intersects against, not bookkeeping. A handler declaring no scope takes
+        // §6.8's DEFAULT SELF-GRANT (0.8.2.3; this bound `[]` until 2026-10-01), and
+        // `dispatch-outbound` gets a NARROW one: with a
         // wide grant, consulting it and skipping it give the same answer on every
         // input, so the confused-deputy discriminator cannot fire and a bypass reads as
         // conformant (GUIDE-CONFORMANCE §7a.1 makes the narrowness a scaffold-contract
@@ -162,11 +173,16 @@ public actor Peer {
     }
 
     /// A handler's OWN grant (§6.8) — the authority it spends when it dispatches
-    /// onward, as distinct from any capability a caller presents. §6.8 row 1: an access
-    /// in service of a caller's request needs the caller's verified capability AND this
-    /// grant, and BOTH must pass. Narrow for `dispatch-outbound`; empty otherwise.
+    /// onward, as distinct from any capability a caller presents. Narrow for
+    /// `dispatch-outbound`; every other bootstrap handler declares no scope and so takes
+    /// §6.8's pinned DEFAULT SELF-GRANT (0.8.2.3), never `[]` — see
+    /// `Capability.defaultSelfGrant`. With no `max_scope` declared, this grant is also
+    /// the handler's serve bound (row 1's ceiling, 0.8.3.2), and `[]` there refused
+    /// every row-1 access. No `max_scope` is declared for the tree: with the default
+    /// grant its bound is `/*/*`, and EXTENSION-TREE §8.5 notes a wildcard own grant
+    /// "pays no practical cost for the second check".
     static func ownGrants(for pattern: String) -> [CBORValue] {
-        guard pattern == "system/validate/dispatch-outbound" else { return [] }
+        guard pattern == "system/validate/dispatch-outbound" else { return Capability.defaultSelfGrant }
         return [.textMap([
             ("handlers", .textMap([("include", .array([.text("system/validate/echo")]))])),
             ("operations", .textMap([("include", .array([.text("echo")]))])),
@@ -331,10 +347,25 @@ public actor Peer {
 
         // check_permission (§5.2) — handler + operation + peer + resource. The
         // handler pattern is the relative form ("system/tree") used in grants.
-        let caller = env.included(root.data.bytesAt("capability") ?? [])
+        //
+        // THE CAPABILITY CHECKED HERE IS THE ONE verifyRequest RESOLVED, BY EITHER ROUTE.
+        // verifyRequest takes the presented capability from `included` or, failing that,
+        // from the store. This line used to read `included` only and run the check
+        // `if let cap`, so a store-resolved capability passed the chain walk, SKIPPED
+        // check_permission, and reached the handler as `callerCapability == nil` — which
+        // `pathPermitted` reads as the peer-root row. Driven 2026-10-01: a `public/*`
+        // read capability, presented by hash with its signature, read `private/secret`
+        // (200). StoreHeldCapabilityTests is the gate; fail closed if nothing resolves.
+        let capHash = root.data.bytesAt("capability") ?? []
+        var resolvedCap = env.included(capHash)
+        if resolvedCap == nil, !capHash.isEmpty { resolvedCap = await store.getByHash(capHash) }
+        guard let cap = resolvedCap else {
+            return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
+        }
+        let caller: Entity? = cap
         let resourceTarget = Capability.ResourceTarget.from(root.data.mapValue("resource"))
         let handlerPatternRel = patternRelative(resolved.pattern)
-        if let cap = caller {
+        do {
             let granterFrame = (await granterPeerID(of: cap)) ?? localPeerID
             let permitted = Capability.checkPermission(
                 operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
@@ -345,12 +376,73 @@ public actor Peer {
             }
         }
 
+        // §6.5/§6.8 (0.8.3.13) — THE HANDLER'S OWN GRANT IS VALIDATED HERE: AFTER
+        // check_permission, so a caller check_permission refuses gets one answer whatever
+        // the grant's state, and BEFORE the handler step, for every handler — language-
+        // native or not: "a missing grant is never passed over" (§9.1). Absent or invalid
+        // (granter, signature, temporal) is 403 `permission_denied`, the code §3.3 gives
+        // a failure where no coverage check ran — never a fallback to the caller's
+        // capability. A request failing both the grant and the body is therefore
+        // `permission_denied`, never 501. This peer did no validation at all until
+        // 2026-10-01; the grant's signature was already bound by `installHandler` and
+        // `registerHandler`, so landing it refused nothing that was valid.
+        guard let ownGrant = await validateOwnGrant(pattern: handlerPatternRel) else {
+            return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
+        }
+
+        // §6.3 serve_bound (0.8.3.2), carried in the context beside the caller's
+        // capability: row 1's ceiling for every caller-serving path check the handler
+        // makes. The own-grant fallback is the grant just VALIDATED.
+        let bound = await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
+
         // Build context + dispatch to the resolved handler body.
         let ctx = HandlerContext(
             execute: root, included: env.included, pattern: handlerPatternRel, suffix: resolved.suffix,
             resourceTarget: resourceTarget, callerIdentityHash: root.data.bytesAt("author"),
-            callerCapability: caller, outbound: outbound)
+            callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, outbound: outbound)
         return await invokeHandler(pattern: handlerPatternRel, operation: operation, requestID: reqID, ctx: ctx)
+    }
+
+    /// §6.8's dispatch-time handler-grant validation (0.8.3.13 order: after
+    /// check_permission, before the handler step): PRESENCE at
+    /// `system/capability/grants/{pattern}` · AUTHORITY (`granter` == the local identity
+    /// hash) · SIGNATURE (the `system/signature/{hex(grant hash)}` binding names the grant
+    /// and the local signer, and its bytes verify against the local key) · TEMPORAL
+    /// validity (CAP-6a representability first, then `not_before` / `expires_at`).
+    /// "A grant that fails any check is treated identically to a missing grant" — `nil`.
+    func validateOwnGrant(pattern: String) async -> Entity? {
+        let local = identity.identityHash
+        guard let g = await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)),
+              g.type == "system/capability/token", let gh = g.contentHash else { return nil }
+        guard let granter = g.data.bytesAt("granter"), granter.elementsEqual(local) else { return nil }
+        guard let sig = await store.getAt(path: "/" + localPeerID + "/system/signature/" + Hex.encode(gh)),
+              sig.type == "system/signature" else { return nil }
+        // The binding must NAME this grant: a genuine local signature over some OTHER
+        // entity, bound at this grant's path, verifies cryptographically and proves
+        // nothing about the grant.
+        guard let target = sig.data.bytesAt("target"), target.elementsEqual(gh) else { return nil }
+        guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(local) else { return nil }
+        guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return nil }
+        guard Capability.temporalFieldsRepresentable(g) else { return nil }
+        let now = nowMillis()
+        if let nb = g.data.uintAt("not_before"), now < nb { return nil }
+        if let ea = g.data.uintAt("expires_at"), ea < now { return nil }
+        return g
+    }
+
+    /// §6.3 `serve_bound` for the handler at `pattern`, given its own grant.
+    ///
+    /// `pattern` is accepted ABSOLUTE or PEER-RELATIVE. The tree walk answers the
+    /// absolute form (`/{peer}/system/tree`) and the handler entity's key is built from
+    /// the relative one; concatenating the wrong spelling misses the handler entity,
+    /// the declared `max_scope` is silently skipped, and the own grant answers instead —
+    /// so the bound "works" for the wrong reason. (Found by a plant on the go vanguard,
+    /// carried here and gated by `ServeBoundTests`.)
+    func serveBound(pattern: String, handlerGrant: Entity?) async -> [Capability.GrantEntry]? {
+        let prefix = "/" + localPeerID + "/"
+        let rel = pattern.hasPrefix(prefix) ? String(pattern.dropFirst(prefix.count)) : pattern
+        let handler = await store.getAt(path: prefix + rel)
+        return Capability.serveBound(handler: handler, handlerGrant: handlerGrant)
     }
 
     // MARK: - verify_request (§5.2)
@@ -453,9 +545,8 @@ public actor Peer {
     nonisolated func granterPeerIDFrom(_ cap: Entity, snapshot: [HashKey: Entity]) -> String? {
         guard let granterHash = cap.data.bytesAt("granter") else { return nil }
         if granterHash.elementsEqual(identity.identityHash) { return identity.peerID }
-        if let peer = snapshot[HashKey(granterHash)], let pk = peer.data.bytesAt("public_key") {
-            return try? PeerID.fromEd25519(publicKey: pk).format()
-        }
+        // §7.4 peer_id_of: derived through key_type, nil for a key_type we do not verify.
+        if let peer = snapshot[HashKey(granterHash)] { return Capability.peerIDOf(peer) }
         return nil
     }
 
@@ -491,6 +582,13 @@ public actor Peer {
             case "system/validate/echo": return try await echoHandler(operation: operation, requestID: requestID, ctx: ctx)
             case "system/validate/dispatch-outbound": return try await dispatchOutboundHandler(operation: operation, requestID: requestID, ctx: ctx)
             default:
+                // §6.1 "No runnable body" (0.8.3.6): a handler that resolves but cannot be
+                // executed here — no language-native body bound to it; an
+                // `expression_path` (this peer has no entity-native evaluator, so every
+                // expression is "of a kind this peer cannot evaluate", and one naming no
+                // entity lands here too) — answers 501 `unsupported_operation`, after
+                // check_permission and the handler-grant validation, and "never
+                // `404 handler_not_found`".
                 return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
             }
         } catch {
@@ -537,9 +635,10 @@ public actor Peer {
             guard let signerHash = e.data.bytesAt("signer"), let target = e.data.bytesAt("target") else { continue }
             // recover signer peer_id; ingest its peer entity if present.
             let signerPeer = (await store.getByHash(signerHash)) ?? env.included(signerHash)
-            guard let sp = signerPeer, let pk = sp.data.bytesAt("public_key") else { continue }
+            guard let sp = signerPeer, sp.data.bytesAt("public_key") != nil else { continue }
             await store.putEntity(sp)
-            guard let peerID = try? PeerID.fromEd25519(publicKey: pk).format() else { continue }
+            // §7.4 peer_id_of: a signer whose key_type has no peer_id is NOT bound.
+            guard let peerID = Capability.peerIDOf(sp) else { continue }
             let path = "/" + peerID + "/system/signature/" + Hex.encode(target)
             if await store.hashAt(path: path) == nil {
                 await store.bind(path: path, e)
@@ -554,12 +653,12 @@ public actor Peer {
     func granterPeerID(of cap: Entity) async -> String? {
         guard let granterHash = cap.data.bytesAt("granter") else { return nil }
         let peer = await store.getByHash(granterHash)
-        guard let pk = peer?.data.bytesAt("public_key") else {
+        guard let peer, peer.data.bytesAt("public_key") != nil else {
             // self-cap: granter is our own identity.
             if granterHash.elementsEqual(identity.identityHash) { return localPeerID }
             return nil
         }
-        return try? PeerID.fromEd25519(publicKey: pk).format()
+        return Capability.peerIDOf(peer)   // §7.4: nil for a key_type we do not verify
     }
 
 }

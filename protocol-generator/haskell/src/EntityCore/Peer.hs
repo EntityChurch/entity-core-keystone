@@ -23,6 +23,8 @@ module EntityCore.Peer
   , dispatch
   , internalErrorResponse
   , outboundDispatch
+    -- * §6.3 serve bound (0.8.3.2) — exported for the R-c/R-a gate tests
+  , serveBound
   ) where
 
 import Control.Monad (forM_, guard, when)
@@ -41,7 +43,11 @@ import EntityCore.Capability
   ( ReqVerdict (..)
   , Verdict (..)
   , canonicalize
+  , checkCallerPath
   , checkPermission
+  , coveredByCallerExclude
+  , defaultSelfGrant
+  , serveBoundOf
   , extractPeer
   , findSignature
   , grantsOfToken
@@ -59,7 +65,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.ContentHash (contentHash)
-import EntityCore.Identity (Identity (..), ed25519VerifyRaw, identityOfSeed, peerEntityOfPubkey, peerIdOfPubkey, signEntity, verifySignature)
+import EntityCore.Identity (Identity (..), ed25519VerifyRaw, identityOfSeed, peerEntityOfPubkey, peerIdOf, peerIdOfPubkey, signEntity, verifySignature)
 import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), parsePeerId)
 import EntityCore.SeedPolicy (SeedPolicy (..))
@@ -492,6 +498,11 @@ data DispatchCtx = DispatchCtx
     -- and runner coincide, so the distinction is not observable on the wire here —
     -- the field is named for the owner anyway, because that is the reading.
     dcPattern :: Text
+  , -- | The OWNING handler's SERVE BOUND (§6.3 @serve_bound@, 0.8.3.2), resolved at
+    -- the dispatch site from the handler entity + its own grant and carried beside
+    -- the caller capability. It is a BOUND, never an authority: it is read only as
+    -- the ceiling half of 'checkCallerPath'. 'Nothing' (no own grant) denies.
+    dcServeBound :: Maybe Entity
   }
 
 -- | §6.3's per-entry listing check for one child segment (0.8.2.21/.22).
@@ -499,12 +510,17 @@ data DispatchCtx = DispatchCtx
 -- An UNAUTHENTICATED context (no capability) is the bootstrap/internal path and is
 -- NOT filtered: the filter's subject is "the caller's verified capability", and
 -- where there is none there is no caller to narrow.
+--
+-- R-a (0.8.3.1/.2): the entry check is §6.8 ROW 1 — 'checkCallerPath', the
+-- caller's capability AND the tree's serve bound (via 'pathPermitted') — and a
+-- child the request's OWN @resource.exclude@ covers is OMITTED, capability or not:
+-- a listing is the expansion of a prefix, and §5.4 says an excluded member of an
+-- expansion is not acted on.
 entryVisible :: Peer -> DispatchCtx -> Text -> Text -> Bool
-entryVisible p ctx dir segment = case dcCallerCap ctx of
-  Nothing -> True
-  Just cap ->
-    let child = (if T.null dir || T.last dir == '/' then dir else dir <> "/") <> segment
-     in Cap.checkPathPermission (peerLocal p) "get" child cap (dcPattern ctx)
+entryVisible p ctx dir segment =
+  let child = (if T.null dir || T.last dir == '/' then dir else dir <> "/") <> segment
+   in not (coveredByCallerExclude (peerLocal p) child (dcExec ctx))
+        && pathPermitted p ctx "get" child
 
 -- | Render a directory listing, FILTERED per §6.3 (0.8.2.21/.22).
 --
@@ -719,12 +735,18 @@ treeGet p ctx = do
                 Nothing -> pure (errMsg 404 "not_found" path)
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
 
--- | §6.3's path check, applied only where a caller capability exists (the
--- bootstrap/internal path has no caller to narrow).
+-- | §6.8 ROW 1 at a tree access: §6.3's @check_caller_path@ (0.8.3.1; ceiling
+-- 0.8.3.2) — the caller's verified capability, then the handler's serve bound,
+-- one frame. Until 2026-10-01 this was ONE @check_path_permission@ call on the
+-- caller's capability, which §6.3 now names as not row 1.
+--
+-- A context with NO capability is §6.8's peer-root row (/"A peer-root dispatch →
+-- no check"/) — the bootstrap/internal path, which the wire never reaches (dispatch
+-- refuses a capability-less EXECUTE before any handler). It stays as it was.
 pathPermitted :: Peer -> DispatchCtx -> Text -> Text -> Bool
 pathPermitted p ctx operation path = case dcCallerCap ctx of
   Nothing -> True
-  Just cap -> Cap.checkPathPermission (peerLocal p) operation path cap (dcPattern ctx)
+  Just cap -> checkCallerPath (peerLocal p) operation path cap (dcServeBound ctx) (dcPattern ctx)
 
 -- | @put@ (§6.3). The same ladder as 'treeGet', with the two empties COLLAPSED
 -- rather than split: EXTENSION-TREE §2.2a (v4.11) declares @put@ resource-REQUIRED,
@@ -921,10 +943,20 @@ registerHandler p exec = case registerPattern exec of
               operations = fromMaybe (VMap []) (mapGet manifest "operations")
               exprPath = case mapGet manifest "expression_path" of Just (VText s) -> Just s; _ -> Nothing
               internalScope = mapGet manifest "internal_scope"
+              -- max_scope is the handler's SERVE BOUND (§6.3, 0.8.3.2): it must
+              -- survive onto the handler entity or 'serveBound' cannot see it. It was
+              -- declared in the type floor and dropped here until 2026-10-01.
+              maxScope = case mapGet manifest "max_scope" of
+                Just ms@(VArray _) -> Just ms
+                _ -> Nothing
+              -- §6.13 `grant_scope = requested_scope or internal_scope or <default>`:
+              -- ABSENT falls through, an explicit `[]` is kept ("MAY be empty — a
+              -- valid scoping"). The final arm is §6.8's pinned default self-grant
+              -- (0.8.2.3), not `[]`.
               grantScope = case (field req "requested_scope", internalScope) of
                 (Just (VArray l), _) -> l
                 (_, Just (VArray l)) -> l
-                _ -> []
+                _ -> defaultSelfGrant
               interfaceRel = "system/handler/" <> pattern
               absPath rel = "/" <> peerLocal p <> "/" <> rel
               handlerE =
@@ -934,6 +966,7 @@ registerHandler p exec = case registerPattern exec of
                       ( (VText "interface", VText interfaceRel)
                           : maybe [] (\pp -> [(VText "expression_path", VText pp)]) exprPath
                           ++ maybe [] (\s -> [(VText "internal_scope", s)]) internalScope
+                          ++ maybe [] (\ms -> [(VText "max_scope", ms)]) maxScope
                       )
                   )
           -- (1) manifest at the pattern path.
@@ -993,13 +1026,20 @@ entityNativeDispatch p handlerPath = do
   mhe <- Store.getAt (peerStore p) handlerPath
   case mhe of
     Nothing -> pure (errMsg 404 "handler_not_found" handlerPath)
+    -- §6.1 (0.8.3.6) "No runnable body [MUST]": a handler that resolves but cannot
+    -- be executed here — no body bound and no expression_path; an expression_path
+    -- that names no entity; an expression of a kind this peer cannot evaluate —
+    -- answers 501 unsupported_operation, after check_permission and the grant
+    -- validation, and "It is never 404 handler_not_found". These were three
+    -- private spellings (501 no_handler_body, 404 expression_not_found, 501
+    -- unsupported_expression) until 2026-10-01.
     Just he -> case textField he "expression_path" of
-      Nothing -> pure (errMsg 501 "no_handler_body" handlerPath)
+      Nothing -> pure (errMsg 501 "unsupported_operation" ("no runnable body: " <> handlerPath))
       Just exprPath -> do
         let absP = canonicalize (peerLocal p) exprPath
         mexpr <- Store.getAt (peerStore p) absP
         case mexpr of
-          Nothing -> pure (errMsg 404 "expression_not_found" absP)
+          Nothing -> pure (errMsg 501 "unsupported_operation" ("expression_path names nothing: " <> absP))
           Just expr
             | entType expr == "compute/literal" -> case field expr "value" of
                 Just value ->
@@ -1011,7 +1051,7 @@ entityNativeDispatch p handlerPath = do
                         )
                     )
                 Nothing -> pure (errMsg 400 "unexpected_params" "compute/literal missing value")
-            | otherwise -> pure (errMsg 501 "unsupported_expression" (entType expr))
+            | otherwise -> pure (errMsg 501 "unsupported_operation" ("unsupported expression kind: " <> entType expr))
 
 typesHandler :: Peer -> Entity -> IO Outcome
 typesHandler _ exec =
@@ -1032,13 +1072,13 @@ echoHandler _ exec = case entityField exec "params" of
 -- back to the caller, return the downstream response verbatim (generic relay).
 dispatchOutboundHandler ::
   Peer -> Conn -> Entity ->
-  Text ->                   -- this handler's PEER-RELATIVE pattern (§6.6 resolved it)
+  Entity ->                 -- this handler's OWN grant, as dispatch VALIDATED it (§6.8)
   Word64 ->                 -- now_ms
   Resolver ->
   (ByteString -> Bool) ->   -- revocation membership
   [(ByteString, Entity)] -> -- the parent envelope's `included`
   IO Outcome
-dispatchOutboundHandler p conn exec relPattern t resolve revoked baseIncluded = case entityField exec "params" of
+dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = case entityField exec "params" of
   Nothing -> pure (errMsg 400 "invalid_params" "dispatch-outbound requires a params entity")
   Just prm ->
     let target = fromMaybe "" (textField prm "target")
@@ -1124,13 +1164,18 @@ dispatchOutboundHandler p conn exec relPattern t resolve revoked baseIncluded = 
                 -- target-minted credential relaxing Dimension 4 and nothing else.
                 -- Consulting only the presented credential here is the §6.8
                 -- confused-deputy bypass.
-                mOwnGrant <- Store.getAt (peerStore p) (grantPathFor (peerLocal p) relPattern)
-                case mOwnGrant of
-                  -- §6.8: a handler with no valid grant does not run. Fail closed
-                  -- rather than falling back to the credential, which is the
-                  -- substitution §6.8 forbids.
-                  Nothing -> pure (errMsg 403 "capability_denied" ("no handler grant for " <> relPattern))
-                  Just ownGrant
+                --
+                -- R-d (0.8.3.13) SUPERSEDES the in-body absent-grant branch that stood
+                -- here (`403 capability_denied`, .31 recipe R5): dispatch now validates
+                -- the grant before this handler runs and answers 403
+                -- permission_denied, so the branch was unreachable. The grant is the
+                -- one dispatch VALIDATED, carried in rather than re-read — which is
+                -- also what .31's C7(b), "carry it rather than re-read it", asked for.
+                -- A VALID grant that does not cover the onward dispatch stays
+                -- capability_denied (§3.3: "A valid handler grant that does not cover
+                -- an access is therefore capability_denied, never permission_denied").
+                case () of
+                  _
                     | not (checkOutboundSubDispatch (peerLocal p) targetPeer relTarget operation t revoked resolve' bundle ownGrant resource mcred) ->
                         -- §7a.1a: the surfaced code is the AUTHORIZATION domain's code.
                         -- A generic transport- or gateway-class code would launder an
@@ -1160,9 +1205,12 @@ ingestSignatures p env =
         Just signerH -> case includedGet env signerH of
           Just signerPeer -> do
             Store.putEntity (peerStore p) signerPeer
-            case (bytesField e "target", bytesField signerPeer "public_key") of
-              (Just target, Just pk) -> do
-                let pid = peerIdOfPubkey pk
+            -- §7.4 peer_id_of (0.8.3.1): a signer whose key_type has no peer_id
+            -- is not bound — "ingestion does not bind". A recovery narrower or
+            -- wider than the verification table binds at a path the later lookup
+            -- misses.
+            case (bytesField e "target", peerIdOf signerPeer) of
+              (Just target, Just pid) ->
                 Store.bind (peerStore p) ("/" <> pid <> "/system/signature/" <> hexOf target) e
               _ -> pure ()
           Nothing -> pure ()
@@ -1188,6 +1236,59 @@ stripLocal :: Peer -> Text -> Text
 stripLocal p pattern =
   let prefix = "/" <> peerLocal p <> "/"
    in if prefix `T.isPrefixOf` pattern then T.drop (T.length prefix) pattern else pattern
+
+-- | §6.3's @serve_bound@ (0.8.3.2) for the handler at @pattern@, read from the
+-- store: the handler entity's @max_scope@ when declared, otherwise the handler's
+-- own grant ('serveBoundOf'). 'Nothing' — no own grant — is a refusal at every
+-- consumer, never "unbounded".
+--
+-- The pattern is STRIPPED to its peer-relative form first. §6.6's tree walk
+-- answers an ABSOLUTE pattern (@/{peer}/system/tree@) and the handler entity's key
+-- is built from the relative one: without the strip a declared @max_scope@ is
+-- silently skipped and the own grant answers instead, so the bound "works" for
+-- the wrong reason (found by plant A3 on the go vanguard).
+serveBound :: Peer -> Text -> IO (Maybe Entity)
+serveBound p pattern = do
+  let rel = stripLocal p pattern
+  mh <- Store.getAt (peerStore p) ("/" <> peerLocal p <> "/" <> rel)
+  mg <- Store.getAt (peerStore p) (grantPathFor (peerLocal p) rel)
+  pure (serveBoundOf (mh >>= \h -> if entType h == "system/handler" then Just h else Nothing) mg)
+
+-- | §6.8's dispatch-time handler-grant validation (0.8.3.13 order: AFTER
+-- check_permission, BEFORE the handler step, language-native or entity-native
+-- alike):
+--
+--   1. __Presence.__ @system/capability/grants/{pattern}@ resolves to a token.
+--   2. __Authority.__ "The @granter@ field equals the local peer's identity hash."
+--   3. __Signature.__ "The signature verifies against the local peer's public key"
+--      — the §3.5 pointer @system/signature/{hex(grant hash)}@, whose @target@ is
+--      the grant and whose @signer@ is the local identity.
+--   4. __Temporal validity__ (CAP-6a first, then @not_before@/@expires_at@).
+--
+-- "A grant that fails any check is treated identically to a missing grant:
+-- dispatch MUST return 403 @permission_denied@ (§3.3)" — 'Nothing' is that
+-- refusal, never a fallback to the caller's capability.
+validateOwnGrant :: Peer -> Word64 -> Text -> IO (Maybe Entity)
+validateOwnGrant p now pattern = do
+  let local = idIdentityHash (peerIdentity p)
+  mg <- Store.getAt (peerStore p) (grantPathFor (peerLocal p) pattern)
+  case mg of
+    Just g
+      | entType g == "system/capability/token"
+      , bytesField g "granter" == Just local -> do
+          msig <- Store.getAt (peerStore p) ("/" <> peerLocal p <> "/system/signature/" <> hexOf (entHash g))
+          let sigOk = case msig of
+                Just sgn ->
+                  bytesField sgn "target" == Just (entHash g)
+                    && bytesField sgn "signer" == Just local
+                    && verifySignature sgn (idPeerEntity (peerIdentity p))
+                Nothing -> False
+              temporalOk =
+                Cap.temporalFieldsRepresentable g
+                  && maybe True (now >=) (uintField g "not_before")
+                  && maybe True (>= now) (uintField g "expires_at")
+          pure (if sigOk && temporalOk then Just g else Nothing)
+    _ -> pure Nothing
 
 -- ── dispatch chain (§6.5) ──────────────────────────────────────────────────────
 
@@ -1284,12 +1385,25 @@ dispatch p conn env = do
                             let granterPeer = fromMaybe (peerLocal p) (resolveGranterPeerId resolve cap)
                             case checkPermission (peerLocal p) granterPeer exec cap pattern of
                               Deny -> pure (errOc 403 "capability_denied")
-                              -- §6.3 needs the OWNING handler's pattern and the
-                              -- caller's capability; both were just computed here,
-                              -- so they are CARRIED rather than recomputed
-                              -- (0.8.2.23).
-                              Allow -> case stripLocal p pattern of
-                                "system/tree" -> treeHandler p (DispatchCtx exec callerCap pattern)
+                              -- §6.5 (0.8.3.13): the handler grant is validated AFTER
+                              -- check_permission — so a caller check_permission refuses
+                              -- sees one answer whatever the grant's state — and BEFORE
+                              -- the handler step, for EVERY handler, language-native or
+                              -- entity-native: "a missing grant is never passed over"
+                              -- (§9.1). A request failing both the grant and the body is
+                              -- permission_denied, never 501.
+                              Allow -> validateOwnGrant p t pattern >>= \case
+                               Nothing -> pure (errOc 403 "permission_denied")
+                               -- §6.3 needs the OWNING handler's pattern and the
+                               -- caller's capability; both were just computed here,
+                               -- so they are CARRIED rather than recomputed
+                               -- (0.8.2.23). So is the validated own grant.
+                               Just ownGrant -> case stripLocal p pattern of
+                                "system/tree" -> do
+                                  -- §6.3 serve_bound, fed from the resolved handler at
+                                  -- the dispatch site and carried (0.8.3.2).
+                                  bound <- serveBound p pattern
+                                  treeHandler p (DispatchCtx exec callerCap pattern bound)
                                 "system/capability" -> capabilityHandler p exec callerCap
                                 "system/handler" -> handlersHandler p exec
                                 "system/type" -> typesHandler p exec
@@ -1300,7 +1414,7 @@ dispatch p conn env = do
                                 -- parent `included` (the §7a.2a bundle base). All four were
                                 -- computed above, so they are CARRIED rather than recomputed.
                                 "system/validate/dispatch-outbound" ->
-                                  dispatchOutboundHandler p conn exec (stripLocal p pattern) t resolve revoked (envIncluded env)
+                                  dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
                                 _ -> entityNativeDispatch p pattern
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)
       pure (Just (Envelope response (ocIncluded outcome)))
@@ -1349,9 +1463,12 @@ bootstrapHandlers =
 -- answer on every input, so the confused-deputy discriminator cannot fire and a
 -- bypass reads as conformant.
 --
--- Every other bootstrap handler keeps the empty list, which is the right default
--- for a handler that never dispatches onward and the WRONG one for a handler that
--- does.
+-- Every other bootstrap handler takes §6.8's pinned DEFAULT SELF-GRANT (0.8.2.3),
+-- never `[]`. This bound `[]` until 2026-10-01, on the reasoning that an empty
+-- grant suits a handler that never dispatches onward — harmless while nothing read
+-- the grant as a ceiling, and wrong by the text throughout: "an implementation
+-- that reads `[]` literally produces handlers that cannot function". Under 0.8.3.2
+-- the grant IS the serve bound of every handler declaring no max_scope.
 ownGrantsFor :: Text -> [Value]
 ownGrantsFor "system/validate/dispatch-outbound" =
   [ VMap
@@ -1360,7 +1477,7 @@ ownGrantsFor "system/validate/dispatch-outbound" =
       , (VText "resources", VMap [(VText "include", VArray [VText "system/handler/system/validate/echo"])])
       ]
   ]
-ownGrantsFor _ = []
+ownGrantsFor _ = defaultSelfGrant
 
 -- | Install a handler's three bootstrap entities (manifest at pattern, interface
 -- index, own grant).
@@ -1377,8 +1494,14 @@ installBootstrapHandler p (pattern, name, ops) = do
   -- §6.8: the grant MUST exist at `system/capability/grants/{pattern}` and a
   -- handler with no valid grant does not run — so this bind is the ceiling row 1
   -- intersects against, not bookkeeping.
-  (token, _) <- mintToken p (idIdentityHash (peerIdentity p)) Nothing (ownGrantsFor pattern)
+  --
+  -- The SIGNATURE is bound too (R-d, 0.8.3.13): §6.8's dispatch-time validation
+  -- verifies the grant against the local key, and this discarded it (`(token, _)`)
+  -- until 2026-10-01 — harmless while nothing validated, and the moment dispatch
+  -- did, every bootstrap handler would answer 403 permission_denied.
+  (token, sgn) <- mintToken p (idIdentityHash (peerIdentity p)) Nothing (ownGrantsFor pattern)
   Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/grants/" <> pattern) token
+  Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/signature/" <> hexOf (entHash token)) sgn
 
 -- | Build a peer from a 32-byte seed + seed policy. Materializes the §6.9 core
 -- handlers, the §9.5 type floor (seam), and the §6.9a Peer Authority Bootstrap

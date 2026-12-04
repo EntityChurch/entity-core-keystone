@@ -74,6 +74,17 @@ exception Bad_entity of string
    which §4.11 answers `400 invalid_request`. *)
 exception Hash_mismatch of string
 
+(* [Unsupported_hash_format] -- §1.2 (0.8.3.8 / 0.8.3.12): a carried content_hash
+   whose FORMAT CODE this peer does not recompute. "A peer MUST NOT emit a reserved
+   code and MUST refuse one it receives with the table's unsupported code -- 400
+   unsupported_content_hash_format here ... What is emitted and refused is a CODE in
+   an address -- a hash, a key, a peer_id (0.8.3.12)." An `included` entity's or the
+   root's content_hash IS an address, and nothing about it was mis-hashed: the format
+   is what we lack. This peer answered hash_mismatch here until 2026-10-01 (it
+   recomputed under 0x00 and compared), including for a valid 0x01 hash, which is
+   Validated (MAY support) and so may be refused -- but under this code. *)
+exception Unsupported_hash_format of string
+
 let of_cbor (c : Cbor.t) : entity =
   let typ = match map_get c "type" with
     | Some (Cbor.Text s) -> s
@@ -83,8 +94,19 @@ let of_cbor (c : Cbor.t) : entity =
     | None -> raise (Bad_entity "entity: missing data") in
   let e = make ~typ data in
   (match map_get c "content_hash" with
-   | Some (Cbor.Bytes h) when not (String.equal h e.hash) ->
-       raise (Hash_mismatch "entity: content_hash mismatch (§1.8 fidelity)")
+   | Some (Cbor.Bytes h) ->
+       (* The format is decided BEFORE the recompute, and it is a VARINT (§7.3 N1):
+          decoded with the codec, never by reading the first byte, or a truncated
+          varint would read as "unsupported" rather than as a malformed hash. A
+          malformed varint keeps its old answer (the digest comparison below). A
+          supported format (0x00) with a wrong digest stays hash_mismatch. *)
+       (match Varint.decode h 0 with
+        | exception _ -> ()
+        | code, _ when code <> 0 ->
+            raise (Unsupported_hash_format "entity: unsupported content_hash_format")
+        | _ -> ());
+       if not (String.equal h e.hash) then
+         raise (Hash_mismatch "entity: content_hash mismatch (§1.8 fidelity)")
    | _ -> ());
   e
 

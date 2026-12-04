@@ -89,6 +89,7 @@ let envelope_of_frame (payload : string) : Model.envelope =
                                                                     not this function's)
      envelope over the configured max    413 payload_too_large      (§4.10(a), N14)
      resolution integrity (mis-keyed)    400 hash_mismatch          (§5.2a, §1.8)
+     unsupported format in an address    400 unsupported_content_hash_format (§1.2)
      framing / never becomes an Envelope 400 invalid_request        (§4.7, §4.11)
      root neither EXECUTE nor
        EXECUTE_RESPONSE                  400 invalid_request        (§3.3, §4.11 -- in
@@ -107,6 +108,8 @@ let pre_admission_refusal (e : exn) : int * string =
   match e with
   | Frame_too_large -> (413, "payload_too_large")
   | Model.Hash_mismatch _ -> (400, "hash_mismatch")
+  (* §1.2 (0.8.3.8/.12): a format code in an address this peer does not support. *)
+  | Model.Unsupported_hash_format _ -> (400, "unsupported_content_hash_format")
   | Cbor.Tag_rejected -> (400, "non_canonical_ecf")
   | _ -> (400, "invalid_request")
 
