@@ -17,8 +17,9 @@ import (
 // it — there is no second spelling left to resolve — and so `{include:[X SHA-256]}`
 // against target X now DENIES where 0.8.3.20 allowed it.
 
-// isCanonicalPeerID is §5.2's is_canonical_peer_id: p decodes (§7.4 decode_peer_id),
-// its key_type is allocated (§1.5), and its hash_type is that key_type's canonical one.
+// isCanonicalPeerID is §5.2's is_canonical_peer_id (0.8.3.24): p decodes (§7.4
+// decode_peer_id), its key_type is allocated (§1.5), and it is in_declared_form — the
+// key_type's canonical hash_type AND the digest length that form fixes.
 func isCanonicalPeerID(p string) bool { return entitycore.IsCanonicalPeerID(p) }
 
 // peersScopeReadable is §5.2's peers_scope_readable: every value, include AND

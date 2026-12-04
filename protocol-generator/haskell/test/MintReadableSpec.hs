@@ -1,6 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Q-2 of SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1 — proposal P-2: at mint
+-- | Q-2 of SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1 — proposal P-2, folded as
+-- §3.6 rule 1 in 0.8.3.24 (the same predicate, §5.2 @grant_readable@, now also
+-- governs every dispatch-side check — see Fold24Spec V-2): at mint
 -- (@configure@, @request@, @delegate@) a requested grant any of whose dimensions is
 -- unreadable (§5.2 @scope_readable@), or whose @constraints@ / @allowances@ is
 -- present, not null and not a map, is @400 invalid_request@ BEFORE the subset bound,

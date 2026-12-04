@@ -116,7 +116,9 @@ data Grant = Grant
   -- 0.8.3.23 sweep, R2).
   , grConstraints :: Maybe Value
   -- ^ §5.5a: the received @constraints@ value VERBATIM, 'Nothing' when absent.
-  -- Not validated here: a non-map is kept so 'grantSubset' can refuse it.
+  -- A non-map makes the grant unreadable ('grantReadable', 0.8.3.24), so
+  -- 'grWellTyped' refuses it at every site; 'grantSubset''s 'caMap' test stays as
+  -- the text's net.
   , grAllowances :: Maybe Value
   -- ^ §5.5a: the received @allowances@ value VERBATIM, 'Nothing' when absent.
   }
@@ -145,7 +147,14 @@ parseGrant c =
         (mapGet c "constraints")
         (mapGet c "allowances")
 
--- | Is a received grant-entry READABLE, every dimension, decided per grant UP FRONT
+-- | §5.2's @grant_readable@ (0.8.3.24) — THE ONE readability predicate: every site
+-- that decides authority from a grant reads it through 'grWellTyped'
+-- (check_permission, check_path_permission and so every listing, grant_subset, the
+-- PD-2 gate and its target-minted relaxation). Mint has its own refusal
+-- ('EntityCore.Peer.mintReadabilityRefusal') only because it must tell
+-- @invalid_request@ from @unsupported_key_type@.
+--
+-- Is a received grant-entry READABLE, every dimension, decided per grant UP FRONT
 -- (post-first-port reconciliation Q-R, 2026-10-03). The basis is the .23 grant type
 -- (§3.6): @handlers@, @resources@ and @operations@ are REQUIRED, @peers@ optional,
 -- and §1 makes a present @null@ on an optional field absent. So:
@@ -157,7 +166,8 @@ parseGrant c =
 --     dispatch, since check_permission does not consult resources without one);
 --   * @peers@ absent or @null@ is readable and takes its default (R1 — a null used to
 --     be unreadable); present, it must be 'scopeWellTyped' AND every value @*@ or
---     @is_canonical_peer_id@ (§5.2 @scope_readable@'s peers clause).
+--     @is_canonical_peer_id@ (§5.2 @scope_readable@'s peers clause);
+--   * @constraints@ / @allowances@ absent, @null@ or a map (0.8.3.24).
 --
 -- R6: the peers clause sits HERE and not only inside 'peersMatch', because
 -- @check_path_permission@ (the listing filter, §6.3) never consults @peers@ — a
@@ -169,6 +179,18 @@ grantReadable c@(VMap _) =
       Nothing -> True
       Just VNull -> True
       Just v -> scopeWellTyped v && peersScopeReadable (parsePeersScope v)
+    -- 0.8.3.24 (§3.6, §5.2 grant_readable's last clause): `constraints` and
+    -- `allowances`, if present and not null, are maps. Until then a non-map was
+    -- refused only at mint and in 'grantSubset' ('caMap'), so a received grant with
+    -- `constraints: 7` AUTHORIZED at check_permission, check_path_permission (every
+    -- listing) and the PD-2 gate — fail-open at every site that does not attenuate.
+    && all caReadable ["constraints", "allowances"]
+  where
+    caReadable k = case mapGet c k of
+      Nothing -> True
+      Just VNull -> True
+      Just (VMap _) -> True
+      Just _ -> False
 grantReadable _ = False
 
 -- | A received scope is WELL-TYPED when it is a map whose @include@ and @exclude@,
@@ -490,9 +512,10 @@ peersMatch localPeer targetPeer s =
 
 -- | @validate_absolute_path@'s 0.8.3.21 arm (§5.4), as the post-0.8.3.23 proposal's
 -- P-3 narrows it: an absolute path whose first segment DECODES (§7.4) as
--- @(key_type, hash_type, _)@, where @key_type@ has a DECLARED canonical form (§1.5's
--- canonical-form table, reserved codes included) and @hash_type@ is not that form,
--- names no peer. A key_type with NO declared form is left to 'isPeerId' — the
+-- @(key_type, hash_type, digest)@, where @key_type@ has a DECLARED canonical form (§1.5's
+-- canonical-form table, reserved codes included) and is not 'PeerId.inDeclaredForm'
+-- — a different @hash_type@, or (0.8.3.24) a digest of a length other than the one
+-- that form fixes — names no peer. A key_type with NO declared form is left to 'isPeerId' — the
 -- universal address space addresses identities this peer cannot verify (§1.4), and
 -- §1.5's agility path requires it. A segment that does not decode at all is the
 -- other arms' business.
@@ -506,7 +529,8 @@ nonCanonicalPeerSegment :: Text -> Bool
 nonCanonicalPeerSegment path =
   "/" `T.isPrefixOf` path
     && case PeerId.parsePeerId (TE.encodeUtf8 (firstSegment path)) of
-      Right (PeerId.PeerIdParts kt ht _) -> maybe False (/= ht) (PeerId.declaredCanonicalHashType kt)
+      -- 0.8.3.24: §5.2 in_declared_form — the declared hash_type AND digest length.
+      Right (PeerId.PeerIdParts kt ht digest) -> PeerId.hasDeclaredForm kt && not (PeerId.inDeclaredForm kt ht digest)
       Left _ -> False
 
 -- | §5.4's @validate_absolute_path@, whole: absolute, a first segment that

@@ -26,6 +26,8 @@ module EntityCore.PeerId
   , allocatedKeyType
   , isCanonicalPeerId
   , declaredCanonicalHashType
+  , declaredForm
+  , inDeclaredForm
   , hasDeclaredForm
   ) where
 
@@ -72,43 +74,61 @@ parsePeerId b58 = do
 allocatedKeyType :: Integer -> Bool
 allocatedKeyType kt = kt == 0x01 || kt == 0x02 || kt == 0x03
 
--- | §5.2's @is_canonical_peer_id@ (0.8.3.21): @p@ decodes (§7.4), its key_type is
--- allocated (§1.5), and its hash_type is that key_type's canonical one. ONE FORM
--- PER KEY_TYPE: a value that decodes in any other form — the SHA-256 form of an
--- Ed25519 key — is not a peer-id, so equal identities are equal strings and no
--- comparison of peer-ids needs a public key.
+-- | §5.2's @is_canonical_peer_id@ (0.8.3.21; digest length 0.8.3.24): @p@ decodes
+-- (§7.4), its key_type is allocated (§1.5), and it is 'inDeclaredForm' — the
+-- key_type's canonical hash_type AND the digest length that hash_type fixes. ONE
+-- FORM PER KEY_TYPE: a value that decodes in any other form — the SHA-256 form of an
+-- Ed25519 key, or an Ed25519 identity form over 33 bytes — is not a peer-id, so equal
+-- identities are equal strings and no comparison of peer-ids needs a public key.
+-- Until 0.8.3.24 this compared the hash_type only, so a 31- or 33-byte Ed25519
+-- "identity" was a peer-id here (mint stored it, a received grant naming it was
+-- readable, the path guard let it through).
 isCanonicalPeerId :: BS.ByteString -> Bool
 isCanonicalPeerId p = case parsePeerId p of
-  Right (PeerIdParts kt ht _) -> allocatedKeyType kt && ht == canonicalHashType kt
+  Right (PeerIdParts kt ht digest) -> allocatedKeyType kt && inDeclaredForm kt ht digest
   Left _ -> False
 
--- | §1.5's CANONICAL-FORM TABLE, read whole (post-0.8.3.23 proposal P-3): the
--- declared canonical @hash_type@ of every code the table lists — allocated AND
--- reserved, whose form is "fixed in advance so that allocation needs no second
--- decision" — and 'Nothing' for a code it does not list (@0x00@, @0x0B@–@0xFD@,
--- @0xFF@ and beyond). This is NOT 'allocatedKeyType': knowing a code's form is a
--- fact about the protocol version this peer implements, not about which algorithms
--- it can sign or verify. Read only by @validate_absolute_path@'s guard
--- ('EntityCore.Capability.nonCanonicalPeerSegment'); 'isCanonicalPeerId' keeps the
--- allocated cut.
-declaredCanonicalHashType :: Integer -> Maybe Integer
-declaredCanonicalHashType kt = case kt of
-  0x01 -> Just 0x00 -- Ed25519, identity-multihash
-  0x02 -> Just 0x01 -- Ed448
-  0x03 -> Just 0x01 -- ML-DSA-65
-  0x04 -> Just 0x00 -- SLH-DSA-SHA2-128s (Reserved), identity-multihash
-  0x05 -> Just 0x01 -- ML-DSA-44 (Reserved)
-  0x06 -> Just 0x01 -- ML-DSA-87 (Reserved)
-  0x07 -> Just 0x01 -- FALCON-512 (Reserved)
-  0x08 -> Just 0x01 -- SLH-DSA-SHA2-192s (Reserved)
-  0x09 -> Just 0x00 -- secp256k1 (Reserved), identity-multihash
-  0x0A -> Just 0x00 -- P-256 (Reserved), identity-multihash
-  0xFE -> Just 0x01 -- experimental-test
+-- | §1.5's CANONICAL-FORM TABLE, read whole, AS DATA (post-0.8.3.23 proposal P-3;
+-- digest length 0.8.3.24): for every code the table lists — allocated AND reserved,
+-- whose form is "fixed in advance so that allocation needs no second decision" — the
+-- declared canonical @hash_type@ and the digest length that hash_type fixes: the
+-- public-key size (the table's Pubkey column) for identity-multihash @0x00@, 32 bytes
+-- for SHA-256-form @0x01@. 'Nothing' for a code the table does not list (@0x00@,
+-- @0x0B@–@0xFD@, @0xFF@ and beyond). This is NOT 'allocatedKeyType': knowing a code's
+-- form is a fact about the protocol version this peer implements, not about which
+-- algorithms it can sign or verify.
+declaredForm :: Integer -> Maybe (Integer, Int)
+declaredForm kt = case kt of
+  0x01 -> Just (0x00, 32) -- Ed25519, identity-multihash, 32 B public key
+  0x02 -> Just (0x01, 32) -- Ed448, SHA-256-form
+  0x03 -> Just (0x01, 32) -- ML-DSA-65, SHA-256-form
+  0x04 -> Just (0x00, 32) -- SLH-DSA-SHA2-128s (Reserved), identity-multihash, 32 B
+  0x05 -> Just (0x01, 32) -- ML-DSA-44 (Reserved)
+  0x06 -> Just (0x01, 32) -- ML-DSA-87 (Reserved)
+  0x07 -> Just (0x01, 32) -- FALCON-512 (Reserved)
+  0x08 -> Just (0x01, 32) -- SLH-DSA-SHA2-192s (Reserved)
+  0x09 -> Just (0x00, 33) -- secp256k1 (Reserved), identity-multihash, 33 B compressed
+  0x0A -> Just (0x00, 33) -- P-256 (Reserved), identity-multihash, 33 B compressed
+  0xFE -> Just (0x01, 32) -- experimental-test, SHA-256-form
   _ -> Nothing
+
+-- | The declared canonical @hash_type@ alone ('declaredForm''s first half).
+declaredCanonicalHashType :: Integer -> Maybe Integer
+declaredCanonicalHashType = fmap fst . declaredForm
+
+-- | §5.2's @in_declared_form(key_type, hash_type, digest)@ (0.8.3.24): the
+-- declared canonical hash_type AND the declared digest length. 'False' for a
+-- key_type with no declared form. Read by 'isCanonicalPeerId' (behind its allocated
+-- cut) and by @validate_absolute_path@'s guard
+-- ('EntityCore.Capability.nonCanonicalPeerSegment', behind 'hasDeclaredForm').
+inDeclaredForm :: Integer -> Integer -> BS.ByteString -> Bool
+inDeclaredForm kt ht digest = case declaredForm kt of
+  Just (cht, len) -> ht == cht && BS.length digest == len
+  Nothing -> False
 
 -- | P-3's @has_declared_form(key_type)@: the code is in §1.5's canonical-form table.
 hasDeclaredForm :: Integer -> Bool
-hasDeclaredForm = maybe False (const True) . declaredCanonicalHashType
+hasDeclaredForm = maybe False (const True) . declaredForm
 
 -- | The canonical @hash_type@ for a @key_type@ (§1.5): Ed25519 → 0x00
 -- identity-multihash; everything else → 0x01 SHA-256-form.

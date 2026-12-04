@@ -28,6 +28,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 251 -> 261 (2026-10-05): SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24 (the fold,
+# 0.8.3.24), V-1..V-5, +10: FoldReadabilityTests 10 (V-1 digest length in in_declared_form at mint,
+# peer_pattern, received peers, path guard + positive control + input check; V-2 non-map
+# constraints/allowances unreadable at dispatch, listing, PD-2; V-3 one predicate at listing and
+# subset; V-4 no PD-2 rescue; V-5 hex peer_pattern active length). Plants V1p1 V1p2 V2p V3p V4p V5p
+# in its header.
 # RAISED 243 -> 251 (2026-10-03): the post-0.8.3.23 proposal's Q-R reconciliation (R1-R8), +8:
 # QReconciliationTests 8 (R1 null peers absent, R2 missing/null required dimension, R3 grants
 # shape, R4 readability first, R5 short Base58 peer_pattern, R6 unreadable-never-consulted,
@@ -79,7 +85,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-251}"
+FLOOR="${SWIFT_TEST_FLOOR:-261}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -173,7 +173,9 @@ public enum Capability {
     /// whose form is known. A key_type with no declared form is left to `is_peer_id`
     /// (Base58, ≥ 46): the universal address space addresses identities this peer cannot
     /// verify (§1.4), and refusing them would make an older peer refuse every path rooted
-    /// at a future algorithm's peer-ids (§1.5 agility).
+    /// at a future algorithm's peer-ids (§1.5 agility). 0.8.3.24: "any other hash_type"
+    /// is now `!in_declared_form` — a wrong DIGEST LENGTH for a declared key_type is the
+    /// same second spelling (`01 00 ‖ 33 B`, `02 01 ‖ 31 B` → 400 invalid_path).
     ///
     /// THIS DOES NOT CALL `isCanonicalPeerID`, on purpose. Until this sweep it did (the
     /// LITERAL guard, `!is_canonical_peer_id`), so the check set's synthetic foreign id
@@ -184,10 +186,8 @@ public enum Capability {
     static func nonCanonicalPeerSegment(_ path: String) -> Bool {
         guard path.hasPrefix("/") else { return false }
         let first = String(path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).first ?? "")
-        guard let id = try? PeerID.parse(first), let declared = PeerID.declaredCanonicalHashType(id.keyType) else {
-            return false
-        }
-        return id.hashType != declared
+        guard let id = try? PeerID.parse(first), PeerID.hasDeclaredForm(id.keyType) else { return false }
+        return !PeerID.inDeclaredForm(keyType: id.keyType, hashType: id.hashType, digest: id.digest)
     }
 
     // MARK: §5.2 matches_scope (typed by scope kind — 0.8.1, F40)
@@ -308,8 +308,12 @@ public enum Capability {
         /// `mapPairs ?? []` — which is the fail-open reading on whichever side is ITERATED:
         /// a parent whose `constraints` was `"x"` imposed nothing on its child, and a child
         /// whose `allowances` was `"x"` claimed nothing to check (driven: allow at the chain
-        /// walk, 200 at the `request` mint check). Asked by `grantSubset` only; dispatch
-        /// does not read either field.
+        /// walk, 200 at the `request` mint check). 0.8.3.24 (§5.2 `grant_readable`, §3.6):
+        /// readability is a property of the GRANT, so this clause is part of `wellFormed`
+        /// and every authority check refuses it — dispatch, listing, PD-2, `grantSubset` —
+        /// not only the subset test. (Until 0.8.3.24 it was asked by `grantSubset` only, on
+        /// the reading that dispatch does not read either field; a received grant with
+        /// `constraints: 7` then authorized dispatch.)
         public let extrasWellTyped: Bool
 
         /// ILL-TYPED IN ANY DIMENSION FAILS CLOSED (M1 cohort reconciliation, 2026-10-02).
@@ -331,9 +335,16 @@ public enum Capability {
         /// BEFORE (driven 2026-10-03) a grant whose `peers` held `"notapeer"` or a SHA-256
         /// form satisfied `check_path_permission`, which never asks `peers`, and passed
         /// `scope_subset` as a chain child.
+        ///
+        /// THIS IS §5.2 `grant_readable` (0.8.3.24), the ONE predicate every grant loop
+        /// calls (`checkPermission`, `checkPathPermission`, `grantSubset`,
+        /// `checkOutboundSubDispatch`, `targetMintedPeersRelaxation`): the three required
+        /// scopes readable, `peers` (if present, non-null) readable with only `*` and
+        /// canonical peer-ids, and `constraints`/`allowances` absent, null or maps.
         public var wellFormed: Bool {
             handlers.wellFormed && resources.wellFormed && operations.wellFormed
                 && (peers.map { Capability.peersScopeReadable($0) } ?? true)
+                && extrasWellTyped
         }
 
         public static func from(_ v: CBORValue) -> GrantEntry {
@@ -953,7 +964,8 @@ public enum Capability {
         let pp = parent.peers ?? Scope(include: [localPeerID])
         if !scopeSubset(cp, pp, childFrame: localPeerID, parentFrame: localPeerID, kind: .id) { return false }
         // Constraints and allowances default to {} and MUST be maps: a present non-map on
-        // EITHER side fails the link, never reads as empty (§5.6, 0.8.3.23).
+        // EITHER side fails the link, never reads as empty (§5.6, 0.8.3.23). Since 0.8.3.24
+        // `wellFormed` (grant_readable) above already refuses it; this is §5.6's net.
         if !child.extrasWellTyped || !parent.extrasWellTyped { return false }
         // Constraint key retention + byte equality.
         for (k, v) in parent.constraints {

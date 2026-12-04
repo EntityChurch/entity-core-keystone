@@ -50,7 +50,7 @@ rows =
   , ("(6) the empty string", "", inv, "400 invalid_request")
   , ("(7) default", "default", ok, "200")
   , ("(8) hex form, ECFv1-SHA-256 (66 chars)", hexOf (idIdentityHash helloIdentity), ok, "200")
-  , ("(9) hex form, ECFv1-SHA-384 (98 chars)", "01" <> T.replicate 96 "a", ok, "200")
+  , ("(9) 98-char hex (ECFv1-SHA-384's length): not the ACTIVE format's -> 400 invalid_request (0.8.3.24 §6.2; RE-POINTED, was 200)", "01" <> T.replicate 96 "a", inv, "400 invalid_request")
   , ("(10) Base58 that does not decode", "3", inv, "400 invalid_request")
   , ("(11) hex of the wrong length (64 chars, format byte 00)", "00" <> T.replicate 62 "a", inv, "400 invalid_request")
   , ("(11′) 64 chars of 'a': not the hex form (wrong length), but it DECODES as Base58 (see the SITES finding)", T.replicate 64 "a", uk, "400 unsupported_key_type")

@@ -366,11 +366,13 @@ func isPeerID(seg string) bool {
 	return true
 }
 
-// nonCanonicalPeerSegment is validate_absolute_path's 0.8.3.21 arm (§5.4) as the
-// post-0.8.3.23 proposal's P-3 narrows it: an absolute path whose first segment
-// DECODES (§7.4), whose key_type HAS A DECLARED canonical form (§1.5's table: 0x01–0x0A
-// and 0xFE), and whose hash_type is not that form, names no peer — 400 invalid_path at
-// every call site. A key_type with NO declared form (0x00, 0x0B–0xFD, …) is left to
+// nonCanonicalPeerSegment is validate_absolute_path's 0.8.3.21 arm (§5.4) as 0.8.3.24
+// states it: an absolute path whose first segment DECODES (§7.4), whose key_type
+// has_declared_form (§1.5's table: 0x01–0x0A and 0xFE), and which is NOT
+// in_declared_form — a hash_type other than that form, OR a digest of any length other
+// than the one that form fixes (0.8.3.24; until 2026-10-05 only the hash_type was
+// compared, so /Base58(01 00 ‖ 33 B)/… was addressable) — names no peer: 400
+// invalid_path at every call site. A key_type with NO declared form (0x00, 0x0B–0xFD, …) is left to
 // is_peer_id: the universal address space addresses identities this peer cannot
 // verify (§1.4), and refusing them is an agility regression.
 //
@@ -387,8 +389,8 @@ func nonCanonicalPeerSegment(path string) bool {
 	if err != nil {
 		return false
 	}
-	h, declared := entitycore.DeclaredHashType(id.KeyType)
-	return declared && id.HashType != h
+	_, declared := entitycore.DeclaredHashType(id.KeyType)
+	return declared && !entitycore.InDeclaredForm(id)
 }
 
 // validAbsolutePath is §5.4's validate_absolute_path in full: absolute, a first
@@ -494,14 +496,26 @@ func resolveGranterPeerID(resolve resolveFn, cap Entity) string {
 	return pid
 }
 
-// grantReadable is §5.2 scope_readable over EVERY dimension of one grant, as the
-// post-0.8.3.23 proposal's widened §3.6 rule 2 reads (recipe Q-R R6): the three
-// required dimensions present and readable, and `peers`, where present, readable
-// with its element test (`*` or a canonical peer-id). An absent `peers` takes the
-// default, which is readable by construction. A grant failing it satisfies no
-// dispatch, whichever dimensions the dispatch would have consulted.
+// grantReadable is §5.2's grant_readable (0.8.3.24) — THE one readability predicate,
+// called before any dimension is matched by every loop that decides authority from a
+// grant: checkPermission, checkPathPermission (and through it every listing and
+// checkCallerPath), grantSubset, and the PD-2 gate with its target-minted relaxation.
+// Readable: the three required dimensions present and scope_readable; `peers`, where
+// present and not null, readable with its element test (`*` or a canonical peer-id);
+// and `constraints` / `allowances`, where present and not null, maps. An absent `peers`
+// takes the default, readable by construction. A grant failing it satisfies nothing,
+// whichever dimension carries the defect.
+//
+// BEFORE (until 2026-10-05): no constraints/allowances clause — a non-map was refused
+// at mint and in grantSubset only, so a received grant with `constraints: 7` authorized
+// a dispatch; and checkPathPermission / grantSubset did not call this at all (recipe
+// V-2, V-3).
 func grantReadable(g grantRec) bool {
 	if g.handlers.illTyped || g.resources.illTyped || g.operations.illTyped {
+		return false
+	}
+	// grantMapField reads absent or null as {}, so a non-map here was present.
+	if g.constraints.Kind != cbor.KindMap || g.allowances.Kind != cbor.KindMap {
 		return false
 	}
 	return g.peers == nil || peersScopeReadable(*g.peers)
@@ -633,6 +647,13 @@ func patternCovers(outer, inner string, kind scopeKind, outerFrame, innerFrame s
 }
 
 func grantSubset(localPeer, childPeer, parentPeer string, child, parent grantRec) bool {
+	// §5.6 (0.8.3.24): per grant pair, grant_readable on both sides first. An unreadable
+	// child is covered by nothing; an unreadable parent covers nothing, but a readable
+	// sibling parent may. BEFORE (until 2026-10-05): scopeSubset tested illTyped only,
+	// so a child `peers:{include:["garbage"]}` was covered by a parent `["*"]` (V-3).
+	if !grantReadable(child) || !grantReadable(parent) {
+		return false
+	}
 	if !scopeSubset(localPeer, localPeer, child.handlers, parent.handlers, kindPath) {
 		return false
 	}
@@ -1368,6 +1389,12 @@ func checkPathPermission(localPeer, operation, path string, token Entity, handle
 	// matched against anything.
 	cp := canon(localPeer, path)
 	for _, g := range grantsOfToken(token) {
+		// §6.3 (0.8.3.24): grant_readable before any dimension — listings inherit it.
+		// BEFORE (until 2026-10-05): no readability test here, so a grant with an
+		// unreadable `peers` or a non-map `constraints` made a path listable.
+		if !grantReadable(g) {
+			continue
+		}
 		if !matchesScope(localPeer, handlerPattern, g.handlers, kindPath) {
 			continue
 		}
@@ -1510,7 +1537,16 @@ func targetMintedPeersRelaxation(localPeer, targetPeer string, store *Store, cre
 	// The credential's own `peers` scope is what Dimension 4 relaxes TO. Absent
 	// means the granter — the target peer — which is the ordinary reentry shape:
 	// "you may dispatch back to me."
+	//
+	// Readability is a precondition (§3.6, 0.8.3.24): an unreadable credential grant
+	// relaxes nothing — it is skipped before its `peers` is read. BEFORE (until
+	// 2026-10-05): the FIRST grant was taken whatever its readability, so a grant with
+	// `constraints: 7` relaxed Dimension 4 to its readable `peers` (an unreadable
+	// `peers` was already refused, by peersMatch's own readability step).
 	for _, g := range grantsOfToken(cred) {
+		if !grantReadable(g) {
+			continue
+		}
 		if g.peers != nil {
 			return g.peers, true
 		}

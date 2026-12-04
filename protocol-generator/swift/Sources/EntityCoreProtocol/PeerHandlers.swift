@@ -58,6 +58,11 @@ extension Peer {
     /// the wrong length for its DECLARED types. Only an allocated (key_type, hash_type)
     /// pair declares a length (Ed25519: 32); an unallocated code, or a non-canonical form
     /// (0.8.3.21), is not structure but a key-type fact (step 7 / §4.6 step 3).
+    /// 0.8.3.24: §1.5 now also says a wrong digest length "is not a peer-id" and lists a
+    /// `peer_id` field's refusal as `unsupported_key_type`, while §1.2 keeps "a digest of the
+    /// wrong length for its declared types" as `invalid_request` (does not decode). This
+    /// keeps §1.2's reading for Ed25519 (the one key type this peer speaks; every other
+    /// key_type is `unsupported_key_type` at step 7 regardless) — reported, not chosen.
     static func peerIDDecodes(_ s: String) -> PeerID? {
         guard let id = try? PeerID.parse(s) else { return nil }
         if id.keyType == 0x01 && allocatedHashType(id.hashType) && id.digest.count != 32 { return nil }

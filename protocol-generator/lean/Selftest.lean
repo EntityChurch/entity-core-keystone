@@ -1976,8 +1976,15 @@ def ruCases : IO (List (String × Bool × Bool)) := do
       ("empty digest (does not decode, §7.4)", isC (pid 1 0 0), false),
       ("not Base58", isC "0OIl", false),
       ("*", isC "*", false) ]
-  -- derive_peer_id never constructs a non-canonical id, whatever the key's size.
-  let derive := isC (EntityCore.Identity.peerIdOfPubkey (ByteArray.mk (Array.replicate 40 0x22)))
+  -- derive_peer_id takes the hash_type from the TABLE, whatever the key's size.
+  -- Re-pinned 2026-10-05 (0.8.3.24, V-1), not counted: this asserted `isC` of the derived
+  -- id, and the digest length is now part of the form, so a 40-byte "Ed25519 key" names no
+  -- peer-id at all (`isC` answers false, which the V-1 rows assert). What the row is for —
+  -- the hash_type comes from §1.5's table, not from the size — is asserted directly.
+  let derive := match EntityCore.PeerId.parsePeerId
+      (EntityCore.Identity.peerIdOfPubkey (ByteArray.mk (Array.replicate 40 0x22))) with
+    | some (1, 0, _) => true
+    | _ => false
   -- (1) / (1b) the handshake.
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let ch ← EntityCore.Peer.Conn.new
@@ -2063,7 +2070,7 @@ def ruCases : IO (List (String × Bool × Bool)) := do
   let w7a ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/system/validate/echo"))
   EntityCore.Net.tcpClose c
   pure (predRows.map (fun (w, g, e) => (s!"R-u is_canonical_peer_id: {w}", g, e)) ++ [
-    ("R-u derive_peer_id: an Ed25519 key of 40 bytes still derives the canonical form (the table, not the size)",
+    ("R-u derive_peer_id: an Ed25519 key of 40 bytes still derives the table's hash_type 0x00 (the table, not the size)",
       derive, true),
     -- PLANT U1.
     ("R-u (1) hello: an Ed25519 SHA-256-form peer_id -> 400 unsupported_key_type, not recorded as answered",
@@ -3309,8 +3316,12 @@ def qrCases : IO (List (String × Bool × Bool)) := do
   let rHex ← q8Configure pm qrHexBase58
   let storedHex ← EntityCore.Store.getAt pm.store ("/" ++ pm.localPeer ++ "/system/capability/policy/" ++ qrHexBase58)
   rows := rows ++ [
-    ("Q-R R5 antecedent: the short value decodes, is canonical by key/hash type, and is < 46 chars",
-      EntityCore.PeerId.isCanonicalPeerId shortPid && shortPid.length < 46, true),
+    -- Re-pinned 2026-10-05 (0.8.3.24, V-1), not counted: "canonical by key/hash type" is
+    -- no longer canonical — the 16-byte digest fails the form's length. The antecedent is
+    -- what R5 needs: it DECODES as Ed25519 identity-form and is under the 46-char floor.
+    ("Q-R R5 antecedent: the short value decodes as Ed25519 identity-form, is < 46 chars (and, 0.8.3.24, is NOT canonical)",
+      (match EntityCore.PeerId.parsePeerId shortPid with | some (1, 0, _) => true | _ => false)
+        && shortPid.length < 46 && !EntityCore.PeerId.isCanonicalPeerId shortPid, true),
     (s!"Q-R R5: configure peer_pattern a short canonical Base58 -> 400 invalid_request (got {rShort.1} {rShort.2})",
       rShort == (400, "invalid_request"), true),
     ("Q-R R5 antecedent: the overlap string is 66-char lowercase hex AND decodes as a NON-canonical Base58 peer-id",
@@ -3482,6 +3493,248 @@ def qrWire : IO (List (String × Bool × Bool)) := do
     (s!"Q-R R8 seam: dispatch-outbound completes -> 200 correlated (got {final})", final == some (200, "qr-seam"), true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- 0.8.3.24 — SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24 (2026-10-05). Every gap fails
+-- OPEN. No oracle check drives any of these; these rows are the gate.
+--   V-1 a peer-id has the digest length its form fixes (`in_declared_form`)
+--   V-2 a non-map `constraints`/`allowances` makes the grant unreadable at EVERY site
+--   V-3 ONE `grant_readable` (with the `peers`-value test) at listing and `grant_subset`
+--   V-4 no rescue of an unreadable handler grant by the PD-2 credential relaxation
+--   V-5 a hex `peer_pattern` is the ACTIVE format's length (row only)
+-- PLANTS (scratch copies, each must turn its rows red):
+--   V1p1 drop the length test from `inDeclaredForm`       → V1a, V1c, V1d, V1g (+ predicate rows)
+--   V1p2 the length test only for hash_type 0x00          → V1e (predicate + the 33-byte path)
+--   V2p  drop `attenMapsReadable` from `grantReadable`     → V2a, V2b, V2d, V2e (V2c stays green)
+--   V3p  skip the `peers` test at the listing site only    → V3a
+--   V4p  the relaxation before the readability test (PD-2) → V4a
+--   V5p  accept the SHA-384 hex length too                 → V5a
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- An Ed25519 identity-form value with an `n`-byte digest. -/
+def v1Ed (n : Nat) : String := EntityCore.PeerId.formatPeerId 1 0 (ByteArray.mk (Array.replicate n 0x33))
+/-- An Ed448 SHA-256-form value with an `n`-byte digest. -/
+def v1Ed448 (n : Nat) : String := EntityCore.PeerId.formatPeerId 2 1 (ByteArray.mk (Array.replicate n 0x44))
+def v1Kt (kt ht n : Nat) : String := EntityCore.PeerId.formatPeerId kt ht (ByteArray.mk (Array.replicate n 0x55))
+
+/-- The dispatch-outbound handler's own grant with `extra` members, re-minted and bound
+(signed), then `dispatch-outbound` to `zSelf` through the real dispatch. A gate that passes
+reaches the seam this unit has none of: 503 no_outbound_seam. -/
+def v24Outbound (extra : List (Value × Value)) : IO (Nat × String) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let dout := "system/validate/dispatch-outbound"
+  let g := match EntityCore.Peer.ownGrantsFor dout with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV ["*"] [])] ++ extra)
+    | _ => .null
+  let (tk, sg) := EntityCore.Peer.mintTokenAt peer 1 peer.identity.identityHash none none [g]
+  EntityCore.Store.bind peer.store (grantPathFor peer.localPeer dout) tk
+  EntityCore.Store.bind peer.store (sigPathOf peer tk.hash) sg
+  let params := make "primitive/any" (.map
+    [ (.text "target", .text ("/" ++ zSelf.peerId ++ "/system/validate/echo")),
+      (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ])
+  rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" params
+
+/-- The PD-2 gate (pure) toward `pd2Bob` from `pd2Alice`, the dispatch-outbound handler
+grant carrying `extra`, relaxed to `relax`. -/
+def v4Gate (extra : List (Value × Value)) (relax : Option Scope) : Bool :=
+  let g := match EntityCore.Peer.ownGrantsFor "system/validate/dispatch-outbound" with
+    | [.map kvs] => .map (kvs ++ extra)
+    | _ => .null
+  checkOutboundSubDispatch pd2Alice pd2Bob "system/validate/echo" "echo"
+    (make "system/capability/token" (.map [(.text "grants", .array [g])])) pd2Resource relax
+
+def v24Cases : IO (List (String × Bool × Bool)) := do
+  let isC := EntityCore.PeerId.isCanonicalPeerId
+  let ndf := EntityCore.PeerId.nonDeclaredFormSegment
+  let ed33 := v1Ed 33
+  let ed31 := v1Ed 31
+  let e448s := v1Ed448 31
+  let e448l := v1Ed448 33
+  let ops := ["configure", "request", "delegate"]
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mut rows : List (String × Bool × Bool) := [
+    -- the table, as data
+    ("V-1 antecedent: declared_digest_length over 0x01-0x0A, 0xFE is [32,32,32,32,32,32,32,32,33,33,32]",
+      ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFE].map EntityCore.PeerId.declaredDigestLength)
+        == [32, 32, 32, 32, 32, 32, 32, 32, 33, 33, 32].map some, true),
+    ("V-1 antecedent: the 33-byte Ed25519 / Ed448 values and the 0x0B values pass is_peer_id (>= 46)",
+      [ed33, e448l, v1Kt 0x0B 0x00 33, v1Ed 32].all EntityCore.Capability.isPeerId, true),
+    ("V-1 antecedent: the 31-byte Ed25519 / Ed448 values are under is_peer_id's floor (< 46)",
+      ed31.length < 46 && e448s.length < 46, true),
+    ("V-1 antecedent: every V-1 value DECODES (§7.4)",
+      [ed33, ed31, e448s, e448l].all (fun p => (EntityCore.PeerId.parsePeerId p).isSome), true),
+    -- is_canonical_peer_id / in_declared_form
+    ("V-1 is_canonical_peer_id: Ed25519 identity, 33-byte digest -> false", isC ed33, false),
+    ("V-1 is_canonical_peer_id: Ed25519 identity, 31-byte digest -> false", isC ed31, false),
+    ("V-1 is_canonical_peer_id: Ed448 SHA-256-form, 31-byte digest -> false", isC e448s, false),
+    ("V-1 is_canonical_peer_id: Ed448 SHA-256-form, 33-byte digest -> false", isC e448l, false),
+    ("V-1 in_declared_form: 0x09 identity 33 B -> true, 32 B -> false",
+      EntityCore.PeerId.inDeclaredForm 0x09 0x00 (ByteArray.mk (Array.replicate 33 1))
+        && !EntityCore.PeerId.inDeclaredForm 0x09 0x00 (ByteArray.mk (Array.replicate 32 1)), true),
+    ("V1e path guard (predicate): Ed448 SHA-256-form 31 B is not in its declared form", ndf e448s, true),
+    ("V1e path guard (predicate): Ed448 SHA-256-form 33 B is not in its declared form", ndf e448l, true),
+    ("V1d path guard (predicate): Ed25519 identity 33 B is not in its declared form", ndf ed33, true),
+    ("V1f path guard (predicate): 0x0B (no declared form), 33 B -> not refused", ndf (v1Kt 0x0B 0x00 33), false),
+    ("V1f path guard (predicate): 0x0B, 7 B -> not refused", ndf (v1Kt 0x0B 0x01 7), false),
+    ("V-1 path guard (predicate): 0x09 identity 33 B (its declared form) -> not refused", ndf (v1Kt 0x09 0x00 33), false),
+    ("V-1 path guard (predicate): 0x09 identity 32 B -> refused", ndf (v1Kt 0x09 0x00 32), true),
+    -- V1i positive controls
+    ("V1i: the peer's own id is canonical", isC pm.localPeer, true),
+    ("V1i: clientSelf / xSelf / ySelf / zSelf are canonical",
+      [clientSelf.peerId, xSelf.peerId, ySelf.peerId, zSelf.peerId].all isC, true),
+    ("V1i: pd2Alice / pd2Bob / lp (oracle-shaped fixtures) are canonical", [pd2Alice, pd2Bob, lp].all isC, true),
+    ("V1i: Ed448 SHA-256-form 32 B and ML-DSA-65 SHA-256-form 32 B are canonical",
+      isC (v1Ed448 32) && isC (v1Kt 3 1 32), true),
+    ("V1i: Ed25519 identity 32 B is canonical, and validate_absolute_path passes it",
+      isC (v1Ed 32) && validateAbsolutePath ("/" ++ v1Ed 32 ++ "/system/tree"), true) ]
+  -- V1a / V1b at mint, with a control
+  for op in ops do
+    let a ← ruMint pm op (ruMintGrants [ed33] [])
+    let b ← ruMint pm op (ruMintGrants [ed31] [])
+    let ax ← ruMint pm op (ruMintGrants ["*"] [ed33])
+    let ok ← ruMint pm op (ruMintGrants [xSelf.peerId] [])
+    rows := rows ++ [
+      (s!"V1a {op}: peers include [Ed25519 identity 33 B] -> 400 unsupported_key_type (got {a.1} {a.2})",
+        a == (400, "unsupported_key_type"), true),
+      (s!"V1a {op}: peers exclude [Ed25519 identity 33 B] -> 400 unsupported_key_type (got {ax.1} {ax.2})",
+        ax == (400, "unsupported_key_type"), true),
+      (s!"V1b {op}: peers include [Ed25519 identity 31 B] -> 400 unsupported_key_type (got {b.1} {b.2})",
+        b == (400, "unsupported_key_type"), true),
+      (s!"V1a {op} control: peers include [canonical] -> 200 (got {ok.1} {ok.2})", ok.1 == 200, true) ]
+  -- V1c a RECEIVED signed grant: the three sites (pure) and the real dispatch
+  let bad := rzTok (qrG [("peers", scopeV ["*"] [ed33])])
+  let good := rzTok (qrG [("peers", scopeV ["*"] [ySelf.peerId])])
+  let (bP, bD, bL) := rzSites bad
+  let (gP, gD, gL) := rzSites good
+  let pw ← rdPeer
+  let echo := "system/validate/echo"
+  let wBad ← rdSend pw [qrG [("peers", scopeV ["*"] [ed33])]] echo "echo"
+  let wGood ← rdSend pw [qrG [("peers", scopeV ["*"] [ySelf.peerId])]] echo "echo"
+  rows := rows ++ [
+    ("V1c check_permission: peers {*, exclude [Ed25519 33 B]} -> satisfies nothing", bP, false),
+    ("V1c PD-2: the same grant -> satisfies nothing", bD, false),
+    ("V1c check_path_permission: the same grant -> satisfies nothing", bL, false),
+    ("V1c control: exclude [a canonical id] -> all three sites allow", gP && gD && gL, true),
+    (s!"V1c wire: caller grant peers \{*, exclude [Ed25519 33 B]} -> 403 (got {wBad.1} {wBad.2})", wBad.1 == 403, true),
+    (s!"V1c wire control: exclude [a canonical id] -> 200 (got {wGood.1} {wGood.2})", wGood.1 == 200, true) ]
+  -- V1d / V1e / V1f the path guard: validate_absolute_path, pathFlexOk, and over a socket
+  let segs : List (String × String × Bool) :=
+    [ ("V1d Ed25519 identity 33 B", ed33, false),
+      ("V1e Ed448 SHA-256-form 31 B (also under is_peer_id's floor)", e448s, false),
+      ("V1e' Ed448 SHA-256-form 33 B", e448l, false),
+      ("V1f 0x0B (no declared form) 33 B", v1Kt 0x0B 0x00 33, true),
+      ("V1f' 0x0B (no declared form) hash 0x01, 40 B", v1Kt 0x0B 0x01 40, true) ]
+  for (w, seg, want) in segs do
+    rows := rows ++ [
+      (s!"{w}: validate_absolute_path -> {if want then "passes" else "fails"}",
+        validateAbsolutePath ("/" ++ seg ++ "/system/tree"), want),
+      (s!"{w}: resource target (pathFlexOk) -> {if want then "passes" else "invalid_path"}",
+        EntityCore.Peer.pathFlexOk ("/" ++ seg ++ "/app/x"), want) ]
+  let ps ← rdPeer
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection ps s) .dedicated
+  let _ ← q5Establish c
+  for (w, seg, want) in segs do
+    let r ← rxSendRead c (← ruFrame ps ("/" ++ seg ++ "/system/validate/echo"))
+    let ok := match r with
+      | some (400, cd, _) => cd == (if want then "invalid_request" else "invalid_path")
+      | _ => false
+    rows := rows ++ [(s!"{w} wire: signed EXECUTE rooted there -> 400 {if want then "invalid_request (foreign namespace, addressable)" else "invalid_path"} ({rxShow r})", ok, true)]
+  EntityCore.Net.tcpClose c
+  -- V1g / V1h peer_pattern at configure
+  let g1 ← q8Configure pm ed33
+  let g2 ← q8Configure pm e448l
+  let h1 ← q8Configure pm ed31
+  let h2 ← q8Configure pm e448s
+  rows := rows ++ [
+    (s!"V1g configure peer_pattern Ed25519 identity 33 B -> 400 unsupported_key_type (got {g1.1} {g1.2})",
+      g1 == (400, "unsupported_key_type"), true),
+    (s!"V1g configure peer_pattern Ed448 SHA-256-form 33 B -> 400 unsupported_key_type (got {g2.1} {g2.2})",
+      g2 == (400, "unsupported_key_type"), true),
+    (s!"V1h configure peer_pattern Ed25519 identity 31 B (< 46) -> 400 invalid_request (got {h1.1} {h1.2})",
+      h1 == (400, "invalid_request"), true),
+    (s!"V1h configure peer_pattern Ed448 SHA-256-form 31 B (< 46) -> 400 invalid_request (got {h2.1} {h2.2})",
+      h2 == (400, "invalid_request"), true) ]
+  -- V-2 constraints / allowances at every site
+  let cases2 : List (String × List (String × Value) × Bool) :=
+    [ ("V2a constraints: 7", [("constraints", .uint 7)], false),
+      ("V2b allowances: \"x\"", [("allowances", .text "x")], false),
+      ("V2 constraints: [] (an array)", [("constraints", .array [])], false),
+      ("V2c constraints: null (absent)", [("constraints", .null)], true),
+      ("V2c allowances: null (absent)", [("allowances", .null)], true),
+      ("V2 control constraints: {} (a map)", [("constraints", .map [])], true),
+      ("V2 control (no constraints)", [], true) ]
+  for (w, kv, want) in cases2 do
+    let tk := rzTok (qrG kv)
+    let (p, d, l) := rzSites tk
+    rows := rows ++ [
+      (s!"{w}: check_permission -> {if want then "allows" else "denies"}", p, want),
+      (s!"{w}: PD-2 gate -> {if want then "allows" else "denies"}", d, want),
+      (s!"{w}: check_path_permission (listing) -> {if want then "allows" else "denies"}", l, want),
+      (s!"{w}: check_caller_path -> {if want then "allows" else "denies"}",
+        checkCallerPath xSelf.peerId "get" "app/x" tk [qrG []] "system/tree", want) ]
+  let w2a ← rdSend pw [qrG [("constraints", .uint 7)]] echo "echo"
+  let w2b ← rdSend pw [qrG [("allowances", .text "x")]] echo "echo"
+  let w2c ← rdSend pw [qrG [("constraints", .null)]] echo "echo"
+  let o2a ← v24Outbound [(.text "constraints", .uint 7)]
+  let o2b ← v24Outbound [(.text "allowances", .text "x")]
+  let o2c ← v24Outbound []
+  rows := rows ++ [
+    (s!"V2a wire: caller grant constraints 7 -> 403 (got {w2a.1} {w2a.2})", w2a.1 == 403, true),
+    (s!"V2b wire: caller grant allowances \"x\" -> 403 (got {w2b.1} {w2b.2})", w2b.1 == 403, true),
+    (s!"V2c wire: caller grant constraints null -> 200 (got {w2c.1} {w2c.2})", w2c.1 == 200, true),
+    (s!"V2e wire PD-2: own grant constraints 7 -> 403 (got {o2a.1} {o2a.2})", o2a == (403, "capability_denied"), true),
+    (s!"V2e wire PD-2: own grant allowances \"x\" -> 403 (got {o2b.1} {o2b.2})", o2b == (403, "capability_denied"), true),
+    (s!"V2e wire PD-2 control: own grant peers [*] -> gate passes, 503 no_outbound_seam (got {o2c.1} {o2c.2})",
+      o2c == (503, "no_outbound_seam"), true) ]
+  -- V-3 the listing site and grant_subset
+  let lst (incl : List String) : Bool :=
+    checkPathPermission xSelf.peerId "get" "app/x" (rzTok (qrG [("peers", scopeV incl [])])) "system/tree"
+  let sub (child parent : List String) : Bool :=
+    grantSubset xSelf.peerId xSelf.peerId xSelf.peerId
+      (parseGrant (qrG [("peers", scopeV child [])])) (parseGrant (qrG [("peers", scopeV parent [])]))
+  rows := rows ++ [
+    ("V3a listing: peers {include:[\"garbage\"]} -> not listable", lst ["garbage"], false),
+    ("V3a listing: peers {include:[Ed25519 33 B]} -> not listable", lst [ed33], false),
+    ("V3a listing: peers {include:[Ed25519 SHA-256 form]} -> not listable", lst [shaForm xSelf], false),
+    ("V3a listing control: peers {include:[local]} -> listable", lst [xSelf.peerId], true),
+    ("V3b grant_subset: child peers [\"garbage\"] under parent [*] -> not a subset", sub ["garbage"] ["*"], false),
+    ("V3b grant_subset: child peers [Ed25519 33 B] under parent [*] -> not a subset", sub [ed33] ["*"], false),
+    ("V3b grant_subset: child [canonical] under parent [*, garbage] -> not a subset", sub [zSelf.peerId] ["*", "garbage"], false),
+    ("V3b grant_subset control: child [canonical] under parent [*] -> a subset", sub [zSelf.peerId] ["*"], true),
+    ("V3b chain: leaf peers [\"garbage\"] under root peers [*] -> does not verify",
+      qrChain [qrG [("peers", scopeV ["garbage"] [])]] [qrG [("peers", scopeV ["*"] [])]] == .allow, false),
+    ("V3b chain control: leaf peers [canonical] under root peers [*] -> verifies",
+      qrChain [qrG [("peers", scopeV [zSelf.peerId] [])]] [qrG [("peers", scopeV ["*"] [])]] == .allow, true),
+    ("V3c one predicate: Grant.wellTyped is grantReadable on every V-1..V-3 grant shape",
+      ([qrG [("peers", scopeV ["garbage"] [])], qrG [("constraints", .uint 7)], qrG [("constraints", .null)],
+        qrG [("peers", scopeV ["*"] [ed33])], qrG []].all
+        (fun v => (parseGrant v).wellTyped == grantReadable v)), true) ]
+  -- V-4 no rescue: the PD-2 gate, handler grant unreadable, a target-minted relaxation present
+  let relaxB : Option Scope := some { incl := [pd2Bob], excl := [] }
+  let pV (xs : List String) : List (Value × Value) := [(.text "peers", scopeV xs [])]
+  rows := rows ++ [
+    ("V4a PD-2: handler grant peers [\"garbage\"] + credential relaxing to the target -> refused",
+      v4Gate (pV ["garbage"]) relaxB, false),
+    ("V4a PD-2: handler grant peers [Ed25519 33 B] + credential relaxing to the target -> refused",
+      v4Gate (pV [ed33]) relaxB, false),
+    ("V4a PD-2: handler grant constraints 7 + credential relaxing to the target -> refused",
+      v4Gate [(.text "constraints", .uint 7)] relaxB, false),
+    ("V4a PD-2: readable handler grant + a credential whose peers is unreadable -> refused",
+      v4Gate [] (some { incl := ["garbage"], excl := [] }), false),
+    ("V4a PD-2 control: handler grant peers [local] (readable) + the same credential -> admitted",
+      v4Gate (pV [pd2Alice]) relaxB, true),
+    ("V4a PD-2 control: handler grant peers absent + the same credential -> admitted",
+      v4Gate [] relaxB, true) ]
+  -- V-5 row only
+  let hex98 := "02" ++ String.mk (List.replicate 96 'a')
+  let v5a ← q8Configure pm hex98
+  let v5b ← q8Configure pm (hex xSelf.identityHash)
+  rows := rows ++ [
+    (s!"V5a configure peer_pattern 98-char lowercase hex (SHA-384 length) -> 400 invalid_request (got {v5a.1} {v5a.2})",
+      v5a == (400, "invalid_request"), true),
+    (s!"V5b control: the active format's 66-char hex -> 200 (got {v5b.1} {v5b.2})", v5b.1 == 200, true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -3502,7 +3755,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

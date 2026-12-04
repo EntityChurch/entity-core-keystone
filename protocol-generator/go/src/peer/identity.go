@@ -59,7 +59,10 @@ func peerIDOf(peer Entity) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return peerIDOfPublicKey(pk), true
+	// A key whose identity-form digest is not the declared length has no peer-id
+	// (0.8.3.24): derive answers "", which is "no peer_id" here too.
+	pid := peerIDOfPublicKey(pk)
+	return pid, pid != ""
 }
 
 // bindsPeerID is §4.6 step 3, identity binding: `presented` is the peer-id derived

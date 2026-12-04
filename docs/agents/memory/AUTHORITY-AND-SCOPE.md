@@ -29,6 +29,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A GRANT MINTED BEFORE THE IDENTITY EXISTS SATISFIES "NEVER ABSENT" AND AUTHORIZES NOTHING — a dormant ordering hazard presents as an authorization bug, not a startup bug
 - TWO ROUTES RESOLVE THE PRESENTED CAPABILITY AND ONLY ONE WAS CHECKED — a verifier that accepts a store-held capability and a dispatcher that authorizes only an `included` one is a scope bypass the wire suite cannot see
 - CANONICALIZING ONE OPERAND OF A MATCH IS AN EXCLUDE BYPASS ON THE OTHER — and an identity-form id carries the key that decides it
+- A PRECONDITION ON THE GRANT IS DEFEATED BY ANYTHING THAT ORs IN AFTER IT — the PD-2 relaxation rescued unreadable grants on three of five
 
 ---
 
@@ -491,3 +492,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   holding. Recipe R-T; routed as N-2. **Enforcement point:** the R-T rows (target in SHA-256 form against an
   identity-form exclude, key stored AND not stored) once landed; until then nothing gates it — go's oracle has no
   vector.
+
+- **A PRECONDITION ON THE GRANT IS DEFEATED BY ANYTHING THAT ORs IN AFTER IT — the PD-2 relaxation
+  rescued unreadable grants on three of five.** 2026-10-05, building `0.8.3.24`'s `grant_readable`.
+  lean and ocaml computed Dimension 4 as `peersMatch(g.peers) || peersMatch(relaxTo)`: a handler grant
+  with `peers:["garbage"]` (or `constraints: 7`) was unreadable, its own match failed, and a valid
+  target-minted credential's relaxation turned the OR true → ALLOW. go's `targetMintedPeersRelaxation`
+  took the credential's FIRST grant whatever its readability, so the credential side leaked the same way.
+  A matcher-level readability test cannot see it, because the rescue is outside the matcher. **Rule:**
+  readability is tested once per grant at the top of the loop, and every relaxation, default or rescue
+  reads only grants that passed it. **Enforcement:** plant `V4p` (relaxation before readability) in each
+  M1 peer's unit gate turns `V4a` red; the check-set ask is in our `-10-05-a` §6.

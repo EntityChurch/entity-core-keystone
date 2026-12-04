@@ -216,8 +216,16 @@ spec = describe "R-u: one peer-id per identity (§1.5, §3.6, §4.6, §4.7, §5.
                    ]
     -- derive_peer_id never constructs a non-canonical id (§1.5, §7.4): the form is
     -- the TABLE's, not the key size's.
-    it "derive_peer_id(Ed25519, 40-byte key) is canonical (form by table, not by size)" $
-      isCanonicalPeerIdT (TE.decodeUtf8 (formatPeerId (derivePeerId 0x01 (BS.replicate 40 7)))) `shouldBe` True
+    -- 0.8.3.24 RE-POINTED: the declared form also fixes the digest length (§1.5, §5.2
+    -- in_declared_form), so a 40-byte "Ed25519 key" names no key: derive_peer_id still
+    -- takes the TABLE's hash_type (0x00), and the result is not a peer-id. The 32-byte
+    -- key is (control).
+    it "derive_peer_id(Ed25519, 40-byte key) takes the table's hash_type 0x00 (form by table, not by size) and is NOT a peer-id at 0.8.3.24 (the 32-byte key is)" $
+      ( pidHashType (derivePeerId 0x01 (BS.replicate 40 7))
+      , isCanonicalPeerIdT (TE.decodeUtf8 (formatPeerId (derivePeerId 0x01 (BS.replicate 40 7))))
+      , isCanonicalPeerIdT (TE.decodeUtf8 (formatPeerId (derivePeerId 0x01 (BS.replicate 32 7))))
+      )
+        `shouldBe` (0x00, False, True)
 
   describe "(1) / (1b) the handshake" $ do
     -- PLANT U1.

@@ -14,7 +14,7 @@ amended, so **an item a peer cannot build as written is reported `amended-becaus
 **Operator rulings (2026-10-03):** P-5 is accepted as written (pre-establishment invalid path → `400 invalid_path`,
 not our former `401`). Nothing else needed a decision.
 
-**Oracle:** the pinned 797-check set (`b210e9b3…`, go `765b37a`). It predates this proposal, so the unit gates are
+**Oracle:** the then-current 797-check set (`b210e9b3…`, go `765b37a`; retired 2026-10-05). It predates this proposal, so the unit gates are
 the evidence for every item. **No movement is predicted from a source read** (the `.23` sweep's prediction was wrong);
 the census is measured and every moved check is attributed by category.
 

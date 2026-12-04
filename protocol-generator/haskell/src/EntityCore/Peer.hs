@@ -939,17 +939,20 @@ mintPeersRefusal grants =
         | otherwise -> Just (errMsg 400 "invalid_request" ("peers: " <> t))
       _ -> Just (errMsg 400 "invalid_request" "peers: not a text value")
 
--- | Post-0.8.3.23 proposal P-2, §3.6 rule 1 as drafted: @configure@, @request@ and
--- @delegate@ refuse a requested grant any of whose dimensions is unreadable (§5.2
--- @scope_readable@: not a map · @include@ not an array · @exclude@ present, non-null,
--- not an array · a non-text element · a @peers@ element neither @*@ nor a DECODING
--- peer-id), or whose @constraints@ / @allowances@ is present, not @null@ and not a
--- map: @400 invalid_request@, BEFORE the subset bound — so @403
--- scope_exceeds_authority@ is only ever real excess. An ABSENT dimension is readable
--- (it takes its default). A @peers@ element that decodes but is not canonical is not
--- this refusal: it is 'mintPeersRefusal''s @400 unsupported_key_type@, checked
--- after this one. Until this sweep an ill-typed @operations@, a non-map
--- @constraints@ and the like answered 403 — they failed the subset bound.
+-- | §3.6 rule 1 at mint, the grant-readability instance (0.8.3.24; built as the
+-- post-0.8.3.23 proposal's P-2, reconciled by Q-R): @configure@, @request@ and
+-- @delegate@ refuse a requested grant that §5.2's @grant_readable@ rejects — not a
+-- map; a REQUIRED dimension (@handlers@, @resources@, @operations@) absent or
+-- @null@; a present dimension that is not @scope_readable@ (not a map · @include@ not
+-- an array · @exclude@ present, non-null, not an array · a non-text element · a
+-- @peers@ element neither @*@ nor a DECODING peer-id); @constraints@ / @allowances@
+-- present, not @null@ and not a map — @400 invalid_request@, BEFORE the subset bound,
+-- so @403 scope_exceeds_authority@ is only ever real excess. An absent or @null@
+-- @peers@ is readable (it takes its default). A @peers@ element that decodes but is
+-- not canonical (wrong hash_type, or — 0.8.3.24 — wrong digest length) is not this
+-- refusal: it is 'mintPeersRefusal''s @400 unsupported_key_type@, checked after this
+-- one. This is the mint-side spelling of 'Cap.grantReadable', separate only because
+-- the @peers@ clause splits into two codes here.
 mintReadabilityRefusal :: [Value] -> Maybe Outcome
 mintReadabilityRefusal grants =
   listToMaybe
@@ -988,8 +991,8 @@ mintReadabilityRefusal grants =
 
 -- | §6.2's @{peer_pattern}@ at @configure@, as the post-0.8.3.23 proposal's P-8
 -- pins it: exactly one of the three forms — @default@; the hex form (the lowercase
--- hex of a content_hash, a format-code byte plus that format's digest: 66 chars for
--- ECFv1-SHA-256, 98 for ECFv1-SHA-384, the two formats this peer computes); or a
+-- hex of a content_hash under the ACTIVE format, ecfv1-sha256: a @00@ format byte and
+-- a 32-byte digest, 66 chars — 0.8.3.24; any other length is @400 invalid_request@); or a
 -- Base58 peer-id. A Base58 value that DECODES (§7.4) but is not
 -- @is_canonical_peer_id@ — the SHA-256 form of an Ed25519 key, go's 0x00-keyed
 -- fixture — is @400 unsupported_key_type@ (§1.5's one-form rule at this position);
@@ -1014,17 +1017,28 @@ policyPatternRefusal pp
       Left _ -> Just (errMsg 400 "invalid_request" ("peer_pattern is none of default / hex / a Base58 peer-id: " <> pp))
   where
     isHexDigit c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    -- 0.8.3.24 (§6.2): the hex form is the ACTIVE content_hash_format's — §4.5a keeps
+    -- one per peer, and this peer's is ecfv1-sha256 — so its format byte and its
+    -- length (66 chars). An entry of another format's length could never match.
+    -- Until then any format 'hashDigestLen' verifies counted, so a 98-char SHA-384
+    -- hex was STORED.
     isHexForm =
       T.all isHexDigit pp
-        && even (T.length pp)
-        && T.length pp >= 2
-        && case readHexByte (T.take 2 pp) of
-          Just fc -> hashDigestLen fc == Just ((T.length pp - 2) `div` 2)
-          Nothing -> False
+        && T.length pp == 2 + 2 * activeDigestLen
+        && readHexByte (T.take 2 pp) == Just activeFormatCode
     readHexByte t = case T.unpack t of
       [a, b] -> Just (toInteger (16 * hexVal a + hexVal b))
       _ -> Nothing
     hexVal c = if c <= '9' then fromEnum c - fromEnum '0' else fromEnum c - fromEnum 'a' + 10
+
+-- | This peer's ACTIVE @content_hash_format@ (§4.5a: one per peer): ecfv1-sha256,
+-- format code @0x00@, a 32-byte digest. The hello advertises only it and every
+-- entity this peer authors is hashed under it.
+activeFormatCode :: Integer
+activeFormatCode = 0x00
+
+activeDigestLen :: Int
+activeDigestLen = 32
 
 -- | The one mint path of @request@ and @delegate@. P-2's readability refusal, then
 -- §3.6 rule 1's @peers@ refusal, sit FIRST, before the subset check: a minted

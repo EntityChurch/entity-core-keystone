@@ -136,9 +136,15 @@ func TestRuIsCanonicalPeerID(t *testing.T) {
 			t.Errorf("%s: is_canonical_peer_id = %v, want %v", c.what, got, c.want)
 		}
 	}
-	// derive_peer_id never constructs a non-canonical id (§1.5, §7.4).
-	if got := entitycore.PeerIDFromPublicKey(make([]byte, 40), entitycore.KeyTypeEd25519); !isCanonicalPeerID(got) {
-		t.Errorf("derive_peer_id(Ed25519, 40-byte key) = %q, not canonical — the form was chosen by key size", got)
+	// derive_peer_id never constructs a non-canonical id (§1.5, §7.4). A 40-byte
+	// "Ed25519" key has NO peer-id at 0.8.3.24 (identity form fixes a 32-byte digest),
+	// so the derivation answers "" — it used to answer the 40-byte identity form, and
+	// before 0.8.3.21 the SHA-256 form (chosen by key size).
+	if got := entitycore.PeerIDFromPublicKey(make([]byte, 40), entitycore.KeyTypeEd25519); got != "" {
+		t.Errorf("derive_peer_id(Ed25519, 40-byte key) = %q, want \"\" (no peer-id in the declared form)", got)
+	}
+	if got := entitycore.PeerIDFromPublicKey(make([]byte, 32), entitycore.KeyTypeEd25519); !isCanonicalPeerID(got) {
+		t.Errorf("derive_peer_id(Ed25519, 32-byte key) = %q, not canonical", got)
 	}
 }
 

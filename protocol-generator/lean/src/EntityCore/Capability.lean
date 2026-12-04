@@ -68,9 +68,9 @@ structure Grant where
   resources : Scope
   operations : Scope
   peers : Option Scope
-  /-- Every present scope is well-typed (`grantWellTyped`). An ill-typed grant
-  satisfies NO dispatch — `checkPermission`, the PD-2 gate and `checkPathPermission`
-  all require it (cohort reconciliation R2, 2026-10-02). -/
+  /-- §5.2 `grant_readable` (`grantReadable`, 0.8.3.24). An unreadable grant satisfies
+  NOTHING — `checkPermission`, the PD-2 gate, `checkPathPermission` and `grantSubset`
+  all require it first. -/
   wellTyped : Bool := true
   /-- §5.5a `constraints` as ECF-encoded `(key, value)` byte pairs: `some []` when
   absent (`or {}`), `none` when present and NOT a map — which `grantSubset` refuses on
@@ -164,12 +164,55 @@ def dimReadable (g : Value) (d : String) : Bool :=
     | none => true
     | some s => scopeWellTyped s
 
-/-- Every dimension of a grant is readable: the grant is a map, its three required
-dimensions are present and readable, and `peers` is absent, null or readable. A grant
-that is not a map (`grants: [7]`) has no readable dimension. -/
-def grantWellTyped (v : Value) : Bool :=
+/-- The `peers`-VALUE clause of §5.2 `scope_readable(grant.peers, true)` (0.8.3.21,
+0.8.3.24): every element, include and exclude, is `"*"` or `is_canonical_peer_id` — which
+now includes the digest length (V-1). Absent or null `peers` → readable (it takes the
+default). The STRUCTURE of the scope is `dimReadable`'s; this is only the element test,
+kept apart so mint can give the structural refusal (`invalid_request`) and the form
+refusal (`unsupported_key_type`) their own codes. -/
+def peersValuesReadable (g : Value) : Bool :=
+  match optField (mapGet g "peers") with
+  | none => true
+  | some sv =>
+    let side (k : String) : List Value :=
+      match (if k == "exclude" then optField (mapGet sv k) else mapGet sv k) with
+      | some (.array xs) => xs
+      | _ => []
+    (side "include" ++ side "exclude").all (fun x => match x with
+      | .text "*" => true
+      | .text t => EntityCore.PeerId.isCanonicalPeerId t
+      | _ => false)
+
+/-- §5.2 `grant_readable`'s last clause (0.8.3.24, V-2): `constraints` and `allowances`,
+if present and not null, are maps. -/
+def attenMapsReadable (g : Value) : Bool :=
+  ["constraints", "allowances"].all (fun k =>
+    match mapGet g k with
+    | none => true
+    | some .null => true
+    | some (.map _) => true
+    | some _ => false)
+
+/-- §5.2 `grant_readable` (0.8.3.24) — THE ONE readability predicate. A PRECONDITION on
+the grant, checked before any dimension is matched, by every algorithm that decides
+authority from a grant: `checkPermission`, `checkPathPermission` (every listing and
+`checkCallerPath`), `grantSubset` (chain walk and request/delegate mint), the PD-2 gate
+`checkOutboundSubDispatch`, and the shell's credential relaxation. Each reads it as
+`Grant.wellTyped` (set by `parseGrant` from this function and nothing else). The grant is
+a map; its three required dimensions are present and `scope_readable`; `peers` is absent,
+null, or `scope_readable` with every value `*` or a canonical peer-id; `constraints` and
+`allowances` are absent, null or maps.
+
+0.8.3.24 (V-2, V-3, 2026-10-05): the last two clauses JOINED here. Before, this function
+asked the structure only: the `peers` values were tested by `peersMatch` at dispatch and
+PD-2 but not at the listing site or in `grantSubset` (a child `peers:{include:["garbage"]}`
+under a parent `["*"]` attenuated), and a `constraints: 7` grant was refused at mint and in
+`grantSubset` but authorized dispatch, listing and PD-2. -/
+def grantReadable (v : Value) : Bool :=
   (match v with | .map _ => true | _ => false)
   && ["handlers", "resources", "operations", "peers"].all (dimReadable v)
+  && peersValuesReadable v
+  && attenMapsReadable v
 
 /-- A `constraints`/`allowances` field as `grant_subset` reads it: absent → `{}`
 (`some []`); a PRESENT CBOR `null` → `{}` too (the pseudocode's `x or {}`, and §1's
@@ -190,7 +233,7 @@ def parseGrant (v : Value) : Grant :=
     match mapGet v key with | some s => parseScope s | none => { incl := [], excl := [] }
   { handlers := sc "handlers", resources := sc "resources", operations := sc "operations",
     peers := match optField (mapGet v "peers") with | some s => some (parsePeersScope s) | none => none,
-    wellTyped := grantWellTyped v,
+    wellTyped := grantReadable v,
     constraints := parseAttenMap (mapGet v "constraints"),
     allowances := parseAttenMap (mapGet v "allowances") }
 
@@ -432,8 +475,8 @@ RESOURCES use the §5.5a per-link granter frames (`childFrame`/`parentFrame`). T
 scope KIND is named per dimension alongside the frame: `handlers`/`resources` are
 path-scope, `operations`/`peers` id-scope (§3.6, F40/F50).
 
-An ILL-TYPED grant on EITHER side is never a subset (cohort reconciliation,
-attenuation, 2026-10-02). The parsed scopes are LOSSY — `parseScope` drops a
+An UNREADABLE grant on EITHER side (§5.2 `grant_readable` — since 0.8.3.24 including the
+`peers` values, V-3) is never a subset (cohort reconciliation, attenuation, 2026-10-02). The parsed scopes are LOSSY — `parseScope` drops a
 non-array side and a non-text entry — so a parent `operations exclude:"delete"` read
 as no exclude at all, and a wider, well-typed child `{operations include:["*"]}` was
 judged within it: fail-open across a delegation chain, invisible to the dispatch-site
@@ -840,7 +883,7 @@ def checkPathPermission (localPeer operation path : String) (token : Entity)
     (handlerPattern : String) : Bool :=
   token.typ == "system/capability/token" &&
   (grantsOfToken token).any (fun g =>
-    g.wellTyped
+    g.wellTyped   -- §5.2 `grant_readable`, the same predicate dispatch calls (0.8.3.24, V-3)
     && matchesScope localPeer handlerPattern g.handlers .path
     && matchesScope localPeer operation g.operations .id
     && matchesScope localPeer path g.resources .path)
@@ -930,8 +973,14 @@ def checkOutboundSubDispatch
     (localPeer targetPeer handlerPattern operation : String)
     (handlerGrant : Entity) (resource : Value) (relaxTo : Option Scope) : Bool :=
   let grantOk (g : Grant) : Bool :=
-    g.wellTyped
-    && matchesScope localPeer handlerPattern g.handlers .path
+    -- READABILITY FIRST (§5.2 `grant_readable`, 0.8.3.24, V-4): an unreadable handler
+    -- grant satisfies nothing, and the credential relaxation below CANNOT rescue it.
+    -- Until 2026-10-05 `wellTyped` did not carry the `peers`-value test, which lived
+    -- only in `peersMatch`, so `peersMatch g.peers || peersMatch relaxTo` let a
+    -- target-minted credential satisfy Dimension 4 for a grant whose own `peers` was
+    -- unreadable (`{include:["garbage"]}`).
+    if !g.wellTyped then false else
+    matchesScope localPeer handlerPattern g.handlers .path
     && matchesScope localPeer operation g.operations .id
     && checkResourceScope localPeer localPeer resource g.resources
     -- Dimension 4. §5.2's default for an absent `peers` scope is

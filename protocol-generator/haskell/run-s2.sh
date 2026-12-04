@@ -87,7 +87,13 @@ run() {
 #         (child DENY; parent [unreadable, good] -> 200, RE-POINTED from 403; the ALLOW
 #         row; the only-unreadable-parent DENY row) and AttenuationTypedSpec +3
 #         in-process rows (ALLOW, only-unreadable-parent DENY, child [7, good] DENY).
-FLOOR="${HS_TEST_FLOOR:-488}"
+#   509 = 2026-10-05, 0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24), V-1 V-2
+#         V-5 built, V-3 V-4 confirmed by rows, +21 Fold24Spec examples (V-1 13, V-2 3,
+#         V-3 3, V-4 1, V-5 1); re-pointed, not added: OneFormSpec's 40-byte Ed25519
+#         derive row (now not a peer-id), PolicyPatternSpec row (9) (98-char hex 200 ->
+#         400), ConstraintAttenuationSpec's caller-side non-map mint rows (403
+#         scope_exceeds_authority -> 403 capability_denied: the caller's cap is unreadable).
+FLOOR="${HS_TEST_FLOOR:-509}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

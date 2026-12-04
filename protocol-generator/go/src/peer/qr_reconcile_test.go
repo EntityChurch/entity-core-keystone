@@ -343,8 +343,11 @@ func TestQRR5ShortBase58PeerPattern(t *testing.T) {
 			d[i] = byte(0xA0 + i)
 		}
 		s := entitycore.PeerID{KeyType: entitycore.KeyTypeEd25519, HashType: entitycore.HashTypeIdentity, Digest: d}.Format()
-		if len(s) >= 46 || !entitycore.IsCanonicalPeerID(s) {
-			t.Fatalf("fixture: %q (len %d) is not a short canonically-decoding Base58 string", s, len(s))
+		// It decodes in Ed25519's canonical hash_type. Since 0.8.3.24 a digest of the
+		// wrong length is not in_declared_form either (V-1), but the is_peer_id floor
+		// answers first, so the code stays 400 invalid_request (V1h).
+		if _, err := entitycore.ParsePeerID(s); len(s) >= 46 || err != nil {
+			t.Fatalf("fixture: %q (len %d) is not a short decoding Base58 string", s, len(s))
 		}
 		return s
 	}

@@ -184,13 +184,17 @@ mintVerdict ok = if ok then (200, Nothing) else (403, Just "scope_exceeds_author
 -- | Post-0.8.3.23 proposal P-2 (2026-10-03): at mint, a REQUESTED grant whose
 -- @constraints@ / @allowances@ is present, not null and not a map is @400
 -- invalid_request@ BEFORE the subset bound — it used to answer 403 by failing it.
--- A non-map on the CALLER's (parent) side is still the bound's 403.
-mintExpect :: Value -> Bool -> (Int, Maybe Text)
-mintExpect child ok
-  | any unreadable ["constraints", "allowances"] = (400, Just "invalid_request")
+-- 0.8.3.24 (§5.2 grant_readable, V-2): a non-map on the CALLER's (parent) side makes
+-- the caller's own capability grant unreadable, so the dispatch to
+-- @system/capability@ is refused first, @403 capability_denied@ — RE-POINTED from
+-- the bound's @403 scope_exceeds_authority@, which the request no longer reaches.
+mintExpect :: Value -> Value -> Bool -> (Int, Maybe Text)
+mintExpect parent child ok
+  | any (unreadable parent) ["constraints", "allowances"] = (403, Just "capability_denied")
+  | any (unreadable child) ["constraints", "allowances"] = (400, Just "invalid_request")
   | otherwise = mintVerdict ok
   where
-    unreadable k = case mapGet child k of
+    unreadable g k = case mapGet g k of
       Nothing -> False
       Just VNull -> False
       Just (VMap _) -> False
@@ -210,6 +214,6 @@ spec = describe "§5.5a grant_subset — constraint / allowance attenuation (0.8
       ( \(g, rows) ->
           it ("CA mint " <> g <> " rows") $ do
             got <- sequence [(,,) op n <$> mint op p c | op <- ["request", "delegate"], (n, p, c, _) <- rows]
-            got `shouldBe` [(op, n, mintExpect c ok) | op <- ["request", "delegate"], (n, _, c, ok) <- rows]
+            got `shouldBe` [(op, n, mintExpect p c ok) | op <- ["request", "delegate"], (n, p, c, ok) <- rows]
       )
       groups

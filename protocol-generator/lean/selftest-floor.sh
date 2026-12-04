@@ -69,7 +69,16 @@
 #         pair): parent [good, operations-7] over child [operations echo] ALLOWS, parent
 #         [operations-7] alone DENIES — in-process at the attenuation check and over the
 #         wire (echo 200 / 403). Replaces the QR-INFO measurement line.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-844}"
+#   955 = + 111, 0.8.3.24 (2026-10-05, SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24):
+#         V-1 58 (in_declared_form: 4 antecedents + 12 predicate rows + 5 V1i controls +
+#         12 mint rows (3 ops x 33 B include/exclude, 31 B, control) + 6 V1c (3 sites +
+#         control + 2 wire) + 15 path-guard (5 segments x validate_absolute_path/pathFlexOk/
+#         wire) + 4 peer_pattern V1g/V1h) · V-2 34 (7 shapes x 4 sites + 6 wire incl. PD-2) ·
+#         V-3 11 (4 listing + 4 grant_subset + 2 chain + 1 one-predicate) · V-4 6 · V-5 2.
+#         Re-pinned, not counted: R-u's derive_peer_id row (asserts the table's hash_type;
+#         a 40-byte key no longer derives a peer-id) and Q-R R5's antecedent (a 16-byte
+#         digest is no longer "canonical by key/hash type").
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-955}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

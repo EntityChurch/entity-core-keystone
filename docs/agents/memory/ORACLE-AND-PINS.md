@@ -53,7 +53,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A score is only a score if every peer was measured on the same checks — and that is now
   ENFORCED, not assumed.** `tools/check-set-gate.py` requires every report in a census to have
   executed the identical check set, pinned as `core_executed_check_set_digest` in
-  `tools/oracle-pin.env` (**`b210e9b3…` = 797 checks @ `765b37a`**, re-pinned 2026-10-01 — the then-current `7aa6f3de…` = 778 checks @ `78db4a9` is retired, and the lower tiers stay there by policy; the retired values are recorded
+  `tools/oracle-pin.env` (**`8c590c56…` = 798 checks @ `ab75f1a`**, re-pinned 2026-10-05 — the then-current `b210e9b3…` = 797 checks @ `765b37a` (2026-10-01) is retired, as is `7aa6f3de…` = 778 checks @ `78db4a9`, where the lower tiers stay by policy; the retired values are recorded
   as `retired_core_executed_check_set_digest*` in that same file — **no two are comparable, so never
   diff a row across a re-pin**. This sentence itself named the 755-check set as current for three
   flips; `coherence-gate` check 6 now gates the class and found it here), and hard-fails on any

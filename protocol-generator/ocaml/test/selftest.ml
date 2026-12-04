@@ -686,6 +686,7 @@ let () =
   M1_post23.q8 ~check;
   (* the same recipe's Q-R (2026-10-03): the reconciliation after the first port, R1-R8. *)
   M1_qr.qr ~check;
+  M1_v24.v24 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -735,8 +736,16 @@ let () =
      PARENT grant covers nothing but a readable sibling still may -- the exact
      [good, {..operations: 7..}] parent ALLOW and the only-unreadable-parent DENY, each
      in-process and over the wire; two parent rows re-pointed DENY/403 -> ALLOW/200.
+     872 = 776 + 96 (2026-10-05, SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24, spec
+     0.8.3.24, test/m1_v24.ml): V-1 46 (a peer-id has the digest length its form
+     fixes: mint, received grant, path guard, peer_pattern, positive controls), V-2 22
+     (a non-map constraints/allowances is unreadable at dispatch, listing, PD-2), V-3 16
+     (one grant_readable with the peers-value test: listing, chain, the predicate), V-4 7
+     (no relaxation rescues an unreadable grant), V-5 5 (hex peer_pattern length; row
+     only). Re-pointed, count unchanged: m1_sweep23's "derive_peer_id(Ed25519, a 40-byte
+     key)" row (0.8.3.24: that digest names no key).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 776 in
+  let floor = 872 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

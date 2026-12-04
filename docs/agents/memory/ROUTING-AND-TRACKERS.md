@@ -22,6 +22,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - FOURTH OCCURRENCE — SIX SEATS TRACKED US AND WE KEPT FIVE, AND THE TWO MISSING BOTH HAD OPEN ITEMS
 - READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines
 - A WATERMARK THAT SAYS "THROUGH <TODAY>" DOES NOT COVER THE REST OF TODAY — compare the tip, not the date
+- "NOTHING DIFFERS FROM WHAT YOU BUILT" IS AN EXCULPATION ABOUT YOUR CODE — check it rule by rule against the source, and check your own "built" the same way
 
 ---
 
@@ -121,6 +122,22 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   them and never checks whether their own answers LANDED — and they named it first. **A register
   with no memory reports absence of a row as absence of the work, in whichever direction it is
   pointed.**)*
+
+- **"NOTHING DIFFERS FROM WHAT YOU BUILT" IS AN EXCULPATION ABOUT YOUR CODE — check it rule by rule
+  against the source, and check your own "built" the same way.** 2026-10-05. Arch's `0.8.3.24` fold
+  packet told us *"Nothing in revision 2 differs from what M1 built, as far as your report shows."* The
+  qualifier is the whole problem: their only evidence was **our** report, and our report had said
+  *"P-1 — built"* after reading the dispatch site only. A per-rule read of the folded text against all
+  five peers found three rev-2 rules on 0 of 5 and a fourth fail-open the build turned up — **every one
+  open, none visible to the oracle**. Their packet even contradicted itself (its §1 listed U-1 as a rev-2
+  change; our own report had said U-1 passed on all five). So the exculpation was built from our
+  overclaim and handed back to us as reassurance. **Mechanism:** a "built" that names a rule but not
+  every SITE the rule binds (every grant loop, not the first one) survives any review that reads the
+  claim instead of the code. **Enforcement:** the fold step of every sweep recipe is a delta matrix —
+  rule × peer, each cell `(symbol, path)` — produced from the folded text before vendoring is called
+  done (`SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24.md` is the first); and a packet's "built" names
+  the sites. Third occurrence of the exculpation shape → still the ratified rule above, now pointed at
+  a counterpart's claim **about us**.
 
 - **RATIFIED, and it BROADENS the routed-claim rule: the exculpation most likely to be wrong is the
   one WE wrote, because nothing routes it back for review.** Second occurrence 2026-08-30, in the

@@ -696,13 +696,23 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 797-check set `b210e9b3…` (2026-10-01), all five `347P/336W/0F/114S`; the other 41 at
+at the current 798-check set `8c590c56…` (2026-10-05), all five `347P/336W/0F/115S`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
 
-**The set moved on 2026-10-01 for tier M1: `778 → 797`.** The oracle now measures against spec snapshot
-`v0.8.3.19`, and M1's source is swept to `0.8.3.20`. Fourteen checks are new in core categories. **Three
+**The set moved on 2026-10-05 for tier M1: `797 → 798`.** The oracle now measures against spec snapshot
+`v0.8.3.23`, and M1's source is swept to `0.8.3.24`. Every moved check is attributed by category, both
+core: `peer_canonicalization` gained `peer_canon_2_sha256_form_is_not_a_peer_id` (all five M1 rows PASS)
+and lost `peer_canon_2_canonicalize_on_storage` (its rule was withdrawn at spec 0.8.3.21);
+`tree_operations` gained `merge_canonical_byte_fidelity` and `merge_noncanonical_ecf_refused` and lost
+`merge_noncanonical_byte_fidelity`, all three SKIPs under the §9.0 EXTENSION-TREE carve-out — the same
+kind as the existing ones, so the skip count goes 114 → 115. `core_gate_fingerprint` is unchanged for
+the seventh time; `check_set_digest` moved `7eeafd21…` → `8eb83ba0…`. The 797-check set `b210e9b3…`
+(2026-10-01, all five `347P/336W/0F/114S`) was then-current.
+
+**The set moved on 2026-10-01 for tier M1: `778 → 797`.** The oracle then measured against spec snapshot
+`v0.8.3.19`, and M1's source was swept to `0.8.3.20`. Fourteen checks are new in core categories. **Three
 checks in both sets reverse their verdict** (`connect_unknown_operation`, its established-state twin,
 and `agility_unknown_1`): they pass on the old set exactly when a peer has NOT implemented §4.7's total
 refusal order (0.8.3.14), and fail on the new one. So the 41 lower-tier rows hold their 0-FAIL at the
@@ -777,7 +787,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Today it withholds nothing — all
-forty-six peers have a green report at the pin their row names (M1 at the 797-check pin, 2026-10-01; the other 41 at the then-current 778-check pin, 2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+forty-six peers have a green report at the pin their row names (M1 at the 798-check pin, 2026-10-05; the other 41 at the then-current 778-check pin, 2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes

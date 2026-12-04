@@ -8,7 +8,7 @@ diff of the core text was read in full for this file, every hunk, not summarized
 fixed:** arch's `ROUTING-2026-10-02-b-entity-core-go-core-is-held-at-0-8-3-23-build-it-report-what-you-hit-and-tranche-a-is-l2`
 holds core at `.23` until the cohort reports. There is no build order across `.21`–`.23`.
 
-**Oracle:** the pinned 797-check set (`b210e9b3…`, go `765b37a`). **No go oracle has `.21`–`.23` yet**, so every rule
+**Oracle:** the then-current 797-check set (`b210e9b3…`, go `765b37a`; retired 2026-10-05). **No go oracle has `.21`–`.23` yet**, so every rule
 here is invisible to the oracle. A source read of the pinned check set (2026-10-02) found **no check that `.21`
 reverses for a generated peer**: its SHA-256-form inputs are local computations (`peer_canon_2`), a hex probe path
 (`peer_mut_2`), or the canonical form of `0xFE`/Ed448; its lazy-mint checks send an identity-form id, which `.21`

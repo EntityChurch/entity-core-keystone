@@ -44,9 +44,14 @@ let r_u ~check =
        Peer_id.format { Peer_id.key_type = 0xfe; hash_type = 0x01; digest = String.make 32 '\x01' }, false);
       ("not Base58", "0OIl", false);
       ("*", "*", false) ];
-  check "R-u derive_peer_id(Ed25519, a 40-byte key) is canonical: the form comes from the table, not the size"
+  (* RE-POINTED 2026-10-05 (spec 0.8.3.24, SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24
+     V-1): this row asserted the 40-byte derivation IS canonical. 0.8.3.24's
+     in_declared_form also fixes the digest LENGTH (Ed25519: 32 B), so a 40-byte
+     identity digest names no key. What the row was for -- the hash_type comes from the
+     table, not the key size -- is still asserted; the canonicity half is inverted. *)
+  check "R-u derive_peer_id(Ed25519, a 40-byte key): the form comes from the table (identity, 0x00), and the 40-byte digest is NOT a peer-id (0.8.3.24)"
     (match Peer_id.derive ~key_type:0x01 (String.make 40 '\x03') with
-     | Some p -> Capability.is_canonical_peer_id p
+     | Some p -> (Peer_id.parse p).Peer_id.hash_type = 0x00 && not (Capability.is_canonical_peer_id p)
      | None -> false);
   (* ── (1) / (1b) the handshake, in-process through the connect handler ── *)
   let me = Identity.of_seed (String.make 32 '\x83') in

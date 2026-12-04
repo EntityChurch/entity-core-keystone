@@ -55,7 +55,7 @@ let parse_peers_scope (c : Cbor.t) : scope =
     | None -> []
     | Some (Cbor.Array l) -> List.map (function Cbor.Text s -> s | _ -> unreadable_peer) l
     (* P-1: a present `null` exclude is absent. (A null include never gets here:
-       [grant_well_formed] has already dropped the grant.) *)
+       [grant_readable] has already dropped the grant.) *)
     | Some Cbor.Null -> []
     | Some _ -> [ unreadable_peer ]
   in
@@ -91,9 +91,10 @@ let parse_grant (c : Cbor.t) : grant =
      `exclude` present, not null, not an array   -> unreadable
      an include/exclude element not a text string -> unreadable
      [peer_value_ok] false for a `peers` element other than "*" -> unreadable
-   [peer_value_ok] is [fun _ -> true] for handlers / operations / resources. At
-   dispatch the `peers` elements' canonicity is [peers_scope_readable]'s step (below,
-   unchanged); at MINT (P-2) the caller passes "decodes as a peer-id", because a
+   [peer_value_ok] is [fun _ -> true] for handlers / operations / resources. On a
+   RECEIVED grant [grant_readable] passes [Peer_id.is_canonical] (0.8.3.24, V-3: one
+   predicate at every grant loop; [peers_scope_readable] below stays as a net inside
+   [peers_match]); at MINT (P-2) the caller passes "decodes as a peer-id", because a
    value that decodes in a form §1.5 does not admit is 400 unsupported_key_type there,
    not invalid_request.
 
@@ -132,18 +133,43 @@ let scope_readable ?(peer_value_ok : (string -> bool) option) (sc : Cbor.t) : bo
    PLANT R2p (a missing required dimension -> true) -> the R2 "MISSING" rows. *)
 let required_dims = [ "handlers"; "operations"; "resources" ]
 
-let grant_well_formed (c : Cbor.t) : bool =
+(* [grant_readable g] is §5.2's grant_readable (0.8.3.24), whole, and the ONE
+   predicate every grant loop calls -- dispatch (check_permission), the listing path
+   (check_path_permission), the PD-2 gate and its relaxation, the chain walk's
+   [grant_subset] (via [grants_of_token] and [all_grants_readable]) and the mint-time
+   subset bound's parent side. A grant that fails it satisfies nothing, whichever
+   dimension and position carries the defect:
+     - not a map;
+     - a REQUIRED dimension (handlers / operations / resources) missing, null or not
+       scope_readable;
+     - `peers` present, not null, and not scope_readable WITH the peers-value test --
+       every value "*" or is_canonical_peer_id (V-3);
+     - `constraints` / `allowances` present, not null, and not a map (V-2).
+   UNTIL 0.8.3.24 (this was [grant_well_formed]) the peers-value test ran only inside
+   [peers_match], so the LISTING path -- which matches no peers dimension -- and
+   [grant_subset] (a child `peers:{include:["garbage"]}` under a parent ["*"] passed
+   scope_subset's id match) honoured a grant the text says satisfies nothing; and a
+   non-map constraints / allowances was refused only at mint and in grant_subset, so
+   it granted at dispatch, at listing and at the PD-2 gate.
+   PLANTS V2p (drop the constraints/allowances clause), V3p (skip the peers-value test
+   at the listing site only). *)
+let grant_readable (c : Cbor.t) : bool =
+  let is_map_or_absent k = match Model.map_get c k with None | Some Cbor.Null | Some (Cbor.Map _) -> true | Some _ -> false in
   match c with
   | Cbor.Map _ ->
       List.for_all
         (fun dim -> match Model.map_get c dim with None -> false | Some sc -> scope_readable sc)
         required_dims
-      && (match Model.map_get c "peers" with None | Some Cbor.Null -> true | Some sc -> scope_readable sc)
+      && (match Model.map_get c "peers" with
+          | None | Some Cbor.Null -> true
+          | Some sc -> scope_readable ~peer_value_ok:Peer_id.is_canonical sc)
+      && is_map_or_absent "constraints"
+      && is_map_or_absent "allowances"
   | _ -> false
 
 let grants_of_token (token : Model.entity) : grant list =
   match Model.field token "grants" with
-  | Some (Cbor.Array l) -> List.filter_map (fun g -> if grant_well_formed g then Some (parse_grant g) else None) l
+  | Some (Cbor.Array l) -> List.filter_map (fun g -> if grant_readable g then Some (parse_grant g) else None) l
   | _ -> []
 
 (* ── §6.2 CAP-6a: unrepresentable temporal fields on INGEST ────────────────── *)
@@ -442,10 +468,10 @@ let non_canonical_peer_segment (path : string) : bool =
   let seg = first_segment path in
   match Peer_id.parse seg with
   | exception _ -> false
-  | { Peer_id.key_type; hash_type; _ } -> (
-      match Peer_id.declared_hash_type key_type with
-      | Some declared -> hash_type <> declared
-      | None -> false)
+  | { Peer_id.key_type; hash_type; digest } ->
+      (* 0.8.3.24: has_declared_form(kt) and not in_declared_form(kt, ht, digest) --
+         the declared digest LENGTH too, not the hash_type alone (V-1). *)
+      Peer_id.has_declared_form key_type && not (Peer_id.in_declared_form ~key_type ~hash_type digest)
 
 (* §5.4 validate_absolute_path, whole: absolute, a peer-id-shaped first segment, and
    not a non-canonical spelling of one. NEVER_MATCH fails by construction. *)
@@ -829,7 +855,7 @@ let grant_subset ~local_peer ~child_peer ~parent_peer (child : grant) (parent : 
    parent ALLOW rows. *)
 let all_grants_readable (token : Model.entity) : bool =
   match Model.field token "grants" with
-  | Some (Cbor.Array l) -> List.for_all grant_well_formed l
+  | Some (Cbor.Array l) -> List.for_all grant_readable l
   | _ -> true
 
 let is_attenuated ~local_peer ~child_peer ~parent_peer (child : Model.entity) (parent : Model.entity) : bool =
@@ -1310,6 +1336,11 @@ let check_outbound_sub_dispatch ~(local_peer : string) ~(target_peer : string)
     | None -> None
     | Some c -> target_minted_peers_relaxation ~local_peer ~target_peer ~store c included
   in
+  (* V-4 (0.8.3.24): readability is a PRECONDITION, checked before any relaxation.
+     [grants_of_token] runs [grant_readable] -- the peers-value test included -- over
+     the handler grant, so a grant with an unreadable `peers` never reaches the
+     [|| relax_to] below and no credential rescues it; the credential's own grant goes
+     through the same [grants_of_token] in [target_minted_peers_relaxation]. *)
   let grant_ok (g : grant) =
     matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
     && matches_scope ~local_peer ~kind:Id_scope operation g.operations

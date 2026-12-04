@@ -65,7 +65,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        missing required dimension unreadable, grants shape, readability before the peers
 #        form, short Base58 peer_pattern, up-front grant readability, unreadable chain link,
 #        signed pre-handshake EXECUTE → 401.
-FLOOR="${GO_TEST_FLOOR:-151}"
+#  162 = 0.8.3.24 fold (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24, 2026-10-05):
+#        + eleven V-1…V-5 tests (fold_0824_test.go): V-1 in_declared_form's digest
+#        length (unit, mint, received grant, path guard, peer_pattern), V-2 non-map
+#        constraints/allowances unreadable (dispatch, listing, PD-2), V-3 grant_readable
+#        at check_path_permission and grant_subset, V-4 no relaxation from an unreadable
+#        credential grant, V-5 hex peer_pattern at the active length.
+FLOOR="${GO_TEST_FLOOR:-162}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

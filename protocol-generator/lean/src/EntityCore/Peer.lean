@@ -1047,9 +1047,16 @@ def peerPatternRefusal (pp : String) : Option Outcome :=
   let isHex := pp.length == 66 && pp.toList.all (fun c => (c ≥ '0' && c ≤ '9') || (c ≥ 'a' && c ≤ 'f'))
   if pp == "default" || isHex then none
   else if (EntityCore.PeerId.parsePeerId pp).isSome then
-    if EntityCore.Capability.isPeerId pp && EntityCore.PeerId.isCanonicalPeerId pp then none
-    else if EntityCore.PeerId.isCanonicalPeerId pp then
+    -- 0.8.3.24 (V-1, V1h): `is_peer_id`'s length floor FIRST. A decoding value under it
+    -- is none of the three forms → `invalid_request` (Q-R R5, unchanged). It used to be
+    -- asked only of a CANONICAL short value; with the digest length now part of the
+    -- form, a short Ed25519 value is no longer canonical, and asking the form first
+    -- would have moved R5's input to `unsupported_key_type`. The code for a short
+    -- wrong-length value therefore differs from `peers` at mint (`unsupported_key_type`,
+    -- no floor there) — routed to arch, not decided here.
+    if !EntityCore.Capability.isPeerId pp then
       some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
+    else if EntityCore.PeerId.isCanonicalPeerId pp then none
     else some (err 400 "unsupported_key_type" (some s!"peer_pattern: {pp}"))
   else some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
 
@@ -1337,7 +1344,8 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
               -- The credential's own `peers` scope is what Dimension 4 relaxes TO.
               -- Absent means the granter -- the target peer -- which is the ordinary
               -- reentry shape: "you may dispatch back to me".
-              -- An ILL-TYPED credential grant (any dimension) relaxes nothing (R2).
+              -- An UNREADABLE credential grant (§5.2 `grant_readable`, 0.8.3.24: any
+              -- dimension, a `peers` value, `constraints`/`allowances`) relaxes nothing.
               match EntityCore.Capability.grantsOfToken cred with
               | g :: _ => pure (if g.wellTyped then some (g.peers.getD { incl := [targetPeer], excl := [] })
                                 else none)

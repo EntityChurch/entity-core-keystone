@@ -68,26 +68,54 @@ func ParsePeerID(s string) (PeerID, error) {
 	return PeerID{KeyType: keyType, HashType: hashType, Digest: digest}, nil
 }
 
+// declaredForm is one row of §1.5's canonical-form table (0.8.3.24): the canonical
+// hash_type for a key_type and the public-key size, from which the digest length
+// that form fixes follows — the key itself for identity-multihash (0x00), 32 bytes
+// for SHA-256-form (0x01). `allocated` is §1.5's seed-table status as THIS peer reads
+// it: Production / Validated / Allocated-validation-deferred (0x01–0x03). Reserved
+// codes carry a form fixed in advance but no peer supports them, and 0xFE stays
+// unallocated here (see the 0xFE note on IsCanonicalPeerID).
+type declaredForm struct {
+	hashType  uint64
+	pubkey    int
+	allocated bool
+}
+
+// canonicalFormTable is §1.5's canonical-form table, declared ONCE, as data. Every
+// question about a peer-id's form — has_declared_form, canonical_hash_type,
+// declared_digest_length, in_declared_form, "allocated" — reads this map.
+var canonicalFormTable = map[uint64]declaredForm{
+	0x01: {HashTypeIdentity, 32, true},  // Ed25519
+	0x02: {HashTypeSHA256, 57, true},    // Ed448
+	0x03: {HashTypeSHA256, 1952, true},  // ML-DSA-65
+	0x04: {HashTypeIdentity, 32, false}, // SLH-DSA-SHA2-128s (Reserved)
+	0x05: {HashTypeSHA256, 1312, false}, // ML-DSA-44 (Reserved)
+	0x06: {HashTypeSHA256, 2592, false}, // ML-DSA-87 (Reserved)
+	0x07: {HashTypeSHA256, 897, false},  // FALCON-512 (Reserved)
+	0x08: {HashTypeSHA256, 48, false},   // SLH-DSA-SHA2-192s (Reserved)
+	0x09: {HashTypeIdentity, 33, false}, // secp256k1 (Reserved)
+	0x0A: {HashTypeIdentity, 33, false}, // P-256 (Reserved)
+	0xFE: {HashTypeSHA256, 64, false},   // experimental-test (refused here; §1.5)
+}
+
 // CanonicalHashType is §1.5's canonical-form table for the ALLOCATED key types —
 // Production, Validated, and Allocated-validation-deferred (§1.2's Status column).
 // Reserved codes have a canonical form fixed in advance but are not usable, and the
 // experimental 0xFE / 0xF0–0xFD range is deployment-local and refused here; neither
 // is a peer-id this peer recognizes. ok == false: not allocated.
 func CanonicalHashType(keyType uint64) (uint64, bool) {
-	switch keyType {
-	case KeyTypeEd25519:
-		return HashTypeIdentity, true
-	case KeyTypeEd448, KeyTypeMLDSA65:
-		return HashTypeSHA256, true
+	f, ok := canonicalFormTable[keyType]
+	if !ok || !f.allocated {
+		return 0, false
 	}
-	return 0, false
+	return f.hashType, true
 }
 
 // DeclaredHashType is §1.5's canonical-form table AS DECLARED — has_declared_form
-// and canonical_hash_type of the post-0.8.3.23 proposal's P-3 — for every code the
-// table of the implemented protocol version (0.8.3.23) lists: 0x01–0x0A and 0xFE,
-// Reserved codes included, because their form is "fixed in advance … so that
-// allocation needs no second decision". ok == false: no declared form.
+// and canonical_hash_type (§5.2, 0.8.3.24) — for every code the table lists:
+// 0x01–0x0A and 0xFE, Reserved codes included, because their form is "fixed in
+// advance … so that allocation needs no second decision". ok == false: no declared
+// form.
 //
 // It is NOT CanonicalHashType. That one answers "is this a peer-id this peer
 // recognizes" (allocated = 0x01/0x02/0x03; is_canonical_peer_id). This one answers
@@ -95,26 +123,58 @@ func CanonicalHashType(keyType uint64) (uint64, bool) {
 // §5.4's path guard may ask, since a path is an address, not an authentication, and
 // an older peer must still address a future algorithm's namespace (§1.4, §1.5).
 func DeclaredHashType(keyType uint64) (uint64, bool) {
-	switch keyType {
-	case 0x01, 0x04, 0x09, 0x0A: // Ed25519, SLH-DSA-SHA2-128s, secp256k1, P-256
-		return HashTypeIdentity, true
-	case 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0xFE: // Ed448, ML-DSA-65/44/87, FALCON-512, SLH-DSA-SHA2-192s, experimental-test
-		return HashTypeSHA256, true
-	}
-	return 0, false
+	f, ok := canonicalFormTable[keyType]
+	return f.hashType, ok
 }
 
-// IsCanonicalPeerID is §5.2's is_canonical_peer_id (0.8.3.21): s decodes, its
-// key_type is allocated, and its hash_type is the canonical one for that key_type.
-// One form per key_type (§1.5): a value that decodes in any other form — the
-// SHA-256 form of an Ed25519 key, say — is not a peer-id.
+// DeclaredDigestLength is §5.2's declared_digest_length (0.8.3.24): the digest
+// length key_type's canonical hash_type fixes — the public-key size for
+// identity-multihash, 32 for SHA-256-form. ok == false: no declared form.
+func DeclaredDigestLength(keyType uint64) (int, bool) {
+	f, ok := canonicalFormTable[keyType]
+	if !ok {
+		return 0, false
+	}
+	if f.hashType == HashTypeIdentity {
+		return f.pubkey, true
+	}
+	return sha256.Size, true
+}
+
+// InDeclaredForm is §5.2's in_declared_form (0.8.3.24): the hash_type is key_type's
+// canonical one AND the digest is the length that hash_type fixes. A digest of any
+// other length names no key. False for a key_type with no declared form.
+func InDeclaredForm(id PeerID) bool {
+	h, ok := DeclaredHashType(id.KeyType)
+	if !ok || id.HashType != h {
+		return false
+	}
+	n, _ := DeclaredDigestLength(id.KeyType)
+	return len(id.Digest) == n
+}
+
+// IsCanonicalPeerID is §5.2's is_canonical_peer_id (0.8.3.24): s decodes, its
+// key_type is allocated, and it is in_declared_form — the canonical hash_type AND
+// the digest length that form fixes (§1.5 "One form per key_type"). A value that
+// decodes in any other form — the SHA-256 form of an Ed25519 key, or an Ed25519
+// identity-form digest of 31 or 33 bytes — is not a peer-id.
+//
+// BEFORE (0.8.3.21–.23 text, until 2026-10-05): only the hash_type was compared, so
+// Base58(01 00 ‖ 33 B) was a canonical peer-id — minted into `peers`, stored as a
+// policy peer_pattern, and readable in a received grant.
+//
+// 0xFE: 0.8.3.24's pseudocode calls experimental codes allocated; this peer does not
+// implement 0xFE and keeps answering false (§1.5 "refusal is conformant") — the
+// allocated set is unchanged (recipe V-1; the reading is routed to arch).
 func IsCanonicalPeerID(s string) bool {
 	id, err := ParsePeerID(s)
 	if err != nil {
 		return false
 	}
-	h, ok := CanonicalHashType(id.KeyType)
-	return ok && id.HashType == h
+	if _, ok := CanonicalHashType(id.KeyType); !ok {
+		return false
+	}
+	return InDeclaredForm(id)
 }
 
 // PeerIDFromPublicKey is §7.4's derive_peer_id: the hash_type is
@@ -123,10 +183,15 @@ func IsCanonicalPeerID(s string) bool {
 // Implementations MUST NOT construct a non-canonical id (§1.5, 0.8.3.21): until
 // then this chose the form by key length, so an Ed25519 system/peer carrying a
 // key longer than 32 bytes derived the SHA-256 form. An unallocated key_type has
-// no canonical form and derives nothing: "".
+// no canonical form and derives nothing: "". Nor does a key whose identity-form
+// digest would not be the declared length (0.8.3.24, in_declared_form): until
+// 2026-10-05 a 40-byte "Ed25519" key derived a 40-byte identity-form id.
 func PeerIDFromPublicKey(pub []byte, keyType uint64) string {
 	h, ok := CanonicalHashType(keyType)
 	if !ok {
+		return ""
+	}
+	if n, _ := DeclaredDigestLength(keyType); h == HashTypeIdentity && len(pub) != n {
 		return ""
 	}
 	if h == HashTypeIdentity {
