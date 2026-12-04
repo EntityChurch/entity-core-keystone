@@ -17,6 +17,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on the crate that holds the fix looks exactly like inheriting it
 - A CORRECTIVE PASS SCOPED BY FILE TYPE MISSES WHATEVER TYPE IS NOT ON THE LIST — the `run-origination-core.sh` retirement sweep
 - RATIFIED, SECOND OCCURRENCE — PARALLEL BUILDERS SPLIT WHEREVER THE TEXT IS SILENT OR DISAGREES WITH ITSELF, AND ONLY A ROW PER PEER SHOWS WHO
+- A SPIKE BUILT TO A DRAFT'S END STATE ENFORCES WHAT THE DRAFT PHASES IN — CARRYING IT TO `dev` UNCHANGED CUTS OFF EVERY SEAT STILL MID-PHASE
 
 ---
 
@@ -225,3 +226,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   codec build at `ffi-generator/c-abi/entity-core-codec-ffi-c/build/`, and swift's needs `.build/` (its
   dependency checkouts). Both are gitignored, so a `git worktree add` has neither, and the first run fails for a
   reason that is not the change. Copy them in from the main checkout before the first build.
+
+- **A SPIKE BUILT TO A DRAFT'S END STATE ENFORCES WHAT THE DRAFT PHASES IN — CARRYING IT TO `dev` UNCHANGED CUTS OFF EVERY SEAT STILL MID-PHASE (2026-10-15, candidate).** `spike/plain` was built to the channel
+  and carried-request drafts as if folded: the caller discards an unsigned response and the
+  responder refuses a proof without K-1/K-2 **on every binding**. Channel DRAFT 4 §3/§10 (F113)
+  phases that in — *emit first, enforce second*: enforced from the first build over `plain`, only
+  from the fold over `ecs`/`tls13`, so rust and py stay audible over `ecs` while they build. Every
+  measurement against go stayed green, because go already signs and already sends both fields, so
+  **no row we run can see the difference; only a seat that has not built yet can.** The mechanism:
+  a spike answers *"is the end state implementable"*, and its strictness is invisible to an
+  oracle that is itself at the end state. **Enforcement point (owed):** when K-27-4 carries the
+  drafts onto M1, a test per peer that an **unsigned** `ecs` response and an `ecs` proof **without**
+  `channel`/`declarations` are still accepted, and the same pair over `plain` refused — plant: the
+  spike's unconditional check, which must turn the `ecs` arm red.
+

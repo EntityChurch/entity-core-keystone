@@ -31,9 +31,12 @@ module EntityCore.Tls13
     -- * the server's certificate
   , ServerCred
   , newServerCred
+  , serverCredOfSeed
+  , serverCredCertDer
     -- * handshakes
   , TLS.Context
   , tlsServer
+  , tlsServerWith
   , tlsClient
   , exporterBinding
     -- * the byte stream inside TLS
@@ -43,6 +46,7 @@ module EntityCore.Tls13
 
 import Control.Exception (SomeException, try)
 import Control.Monad (void)
+import Crypto.Error (CryptoFailable (..))
 import qualified Crypto.PubKey.Ed25519 as Ed25519
 import Crypto.Random (getRandomBytes)
 import Data.ASN1.OID (getObjectID)
@@ -105,6 +109,24 @@ newServerCred :: IO ServerCred
 newServerCred = do
   sk <- Ed25519.generateSecretKey
   serial <- getRandomBytes 8 :: IO ByteString
+  pure (credOf sk serial)
+
+-- | A certificate fixed by its inputs: the Ed25519 key from a 32-byte seed and the
+-- serial (any bytes). Ed25519 signing is deterministic, so the certificate is too
+-- (the tls13 exporter vector commits it).
+serverCredOfSeed :: ByteString -> ByteString -> Either String ServerCred
+serverCredOfSeed seed serial = case Ed25519.secretKey seed of
+  CryptoPassed sk -> Right (credOf sk serial)
+  CryptoFailed e -> Left (show e)
+
+-- | The DER of the certificate the credential presents.
+serverCredCertDer :: ServerCred -> ByteString
+serverCredCertDer (ServerCred (CertificateChain cs, _)) = case cs of
+  (c : _) -> encodeSignedObject c
+  [] -> BS.empty
+
+credOf :: Ed25519.SecretKey -> ByteString -> ServerCred
+credOf sk serial =
   let pk = Ed25519.toPublic sk
       alg = SignatureALG_IntrinsicHash PubKeyALG_Ed25519
       dn = DistinguishedName [(getObjectID DnCommonName, ASN1CharacterString UTF8 "entity-core")]
@@ -122,7 +144,7 @@ newServerCred = do
           }
       signer bytes = (BA.convert (Ed25519.sign sk pk bytes), alg, ())
       (signed, ()) = objectToSignedExact signer cert
-  pure (ServerCred (CertificateChain [signed], PrivKeyEd25519 sk))
+   in ServerCred (CertificateChain [signed], PrivKeyEd25519 sk)
 
 -- ── handshakes ──────────────────────────────────────────────────────────────
 
@@ -130,10 +152,16 @@ newServerCred = do
 -- context and its binding once the handshake completed AND every check passed;
 -- on 'Left' the caller closes the socket (nothing of ours was sent).
 tlsServer :: TlsOpts -> ServerCred -> Socket -> IO (Either String (TLS.Context, ByteString))
-tlsServer o (ServerCred cred) sock = do
+tlsServer = tlsServerWith def
+
+-- | 'tlsServer' under the given 'TLS.DebugParams' — a fixed 'TLS.debugSeed' and a
+-- key logger, for the exporter vector only. The peer itself passes 'def'.
+tlsServerWith :: TLS.DebugParams -> TlsOpts -> ServerCred -> Socket -> IO (Either String (TLS.Context, ByteString))
+tlsServerWith dbg o (ServerCred cred) sock = do
   let params =
         (TLS.defaultParamsServer :: TLS.ServerParams)
-          { TLS.serverWantClientCert = False
+          { TLS.serverDebug = dbg
+          , TLS.serverWantClientCert = False
           , TLS.serverShared =
               def
                 { TLS.sharedCredentials = TLS.Credentials [cred]

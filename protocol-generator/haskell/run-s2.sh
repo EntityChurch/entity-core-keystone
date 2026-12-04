@@ -242,7 +242,10 @@ run() {
 #         smoke's row 10 401 not_session_author -> 400 invalid_request (carried, no
 #         expiry); TypeRegistrySpec pins execute, execute/response and session-proof
 #         ahead of the corpus; LiveSpec's scripted remotes sign their responses (§3a).
-FLOOR="${HS_TEST_FLOOR:-833}"
+#   839 = spike/plain K-27-1 (carried-request DRAFT 3 §3a, F114): +6 PlainSpec (U1 a mistyped
+#         root refused before the signature, signed, request_id and no request, x 3
+#         bindings; U2-U4 the caller's request_id-only match of a refusal).
+FLOOR="${HS_TEST_FLOOR:-839}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

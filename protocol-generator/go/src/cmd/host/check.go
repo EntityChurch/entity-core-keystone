@@ -118,8 +118,17 @@ func runCheck(address string) int {
 	r.row("expired", s == 403 && c == "request_expired" && v, fmt.Sprintf("%d %s", s, c))
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: peer.NoExpiry, Once: true})
 	r.row("once_no_expiry", s == 400 && c == "invalid_request" && v, fmt.Sprintf("%d %s", s, c))
+	// K-27-1 (arch -15-b §5): the row's arm is the hello's. A responder that declares
+	// once_max_ms offers `once`, and a 60 s expires_at past its longest lifetime is 400;
+	// one that does not declares no `once` and refuses it 501, never executing it.
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: later, Once: true})
-	r.row("once_unsupported", s == 501 && c == "once_unsupported" && v, fmt.Sprintf("%d %s", s, c))
+	if max, ok := cc.RemoteOnceMaxMs(); ok && max < 60000 {
+		r.row("once_unsupported", s == 400 && c == "invalid_request" && v, fmt.Sprintf("%d %s (once_max_ms %d < 60000: want 400 invalid_request)", s, c, max))
+	} else if ok {
+		r.row("once_unsupported", s == 200 && v, fmt.Sprintf("%d %s (once_max_ms %d: want 200, executed once)", s, c, max))
+	} else {
+		r.row("once_unsupported", s == 501 && c == "once_unsupported" && v, fmt.Sprintf("%d %s (no once_max_ms: want 501 once_unsupported)", s, c))
+	}
 
 	// A second identity B takes its own grant on its own session, and closes.
 	b, _ := freshIdentity()

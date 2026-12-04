@@ -15,6 +15,7 @@ module EntityCore.Wire
   , parseFrameLength
   , envelopeOfFrame
   , salvageRequestId
+  , executeMistyped
     -- * §4.11 pre-admission refusals (0.8.2.25)
   , FramingRefusal (..)
   , preAdmissionRefusal
@@ -37,6 +38,30 @@ import EntityCore.Codec.CBOR (decode, decodeSalvage, encode)
 import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model
+
+-- | Carried-request DRAFT 3 §3 / §3a (F110, F114): an EXECUTE root that decoded as
+-- an entity but whose fields do not type as an EXECUTE — a member the type
+-- declares, present with another type. Structure is the order's first step after
+-- the address gate (400, before the signature's 401), and such a root is answered
+-- as one that did not decode: a signed 400 carrying the @request_id@ if it reads
+-- as text, and no @request@ (go's reading, go
+-- ROUTING-2026-10-15-g-entity-core-keystone-entity-system-architecture-go-s-four-changes-are-built-re-measure-show-f108-on-the-wire-and-the-tls13-vector-is-the-fold-s-one-blocker
+-- §4 item 1). An ABSENT member is not judged here; dispatch refuses what its
+-- absence breaks, as before.
+executeMistyped :: Entity -> Bool
+executeMistyped e =
+  entType e == "system/protocol/execute"
+    && ( any (not . present isText) ["request_id", "uri", "operation", "audience"]
+           || any (not . present isBytes) ["author", "capability", "deliver_token"]
+           || not (present isUInt "expires_at")
+           || not (present isBool "once")
+       )
+  where
+    present ok k = maybe True ok (field e k)
+    isText v = case v of VText _ -> True; _ -> False
+    isBytes v = case v of VBytes _ -> True; _ -> False
+    isUInt v = case v of VUInt _ -> True; _ -> False
+    isBool v = case v of VBool _ -> True; _ -> False
 
 -- | §1.6 SHOULD bound — 16 MiB.
 maxFrame :: Int

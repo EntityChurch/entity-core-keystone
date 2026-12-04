@@ -15,6 +15,10 @@
 --   * What CLOSE proves — on @plain@ an outstanding request ends outcome-unknown
 --     (connection_broken); on @ecs@ it was not admitted.
 --   * Carried-request DRAFT 2 — expires_at / once refusals in the spike's order.
+--   * Carried-request DRAFT 3 §3a (F114) — a root whose fields do not type as an
+--     EXECUTE is refused before the signature, signed, with its request_id and no
+--     request; the caller matches such a refusal by request_id alone, only when
+--     signed by the session's peer, only at status >= 400.
 --
 -- PLANTS (each must redden a named example):
 --   drop the K-2 check at the responder           → "(K2-R …)"
@@ -22,9 +26,11 @@
 --   accept an unsigned response                   → "(S1)"
 --   resolve outstanding requests as not admitted on a plain CLOSE → "(C1)"
 --   evaluate once before authorization            → "(O4)"
+--   drop the mistyped-root check at the responder  → "(U1 …)"
+--   drop the request_id-only match at the caller   → "(U1 …)", "(U2)"
 module PlainSpec (spec) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (SomeException, bracket, try)
 import qualified Data.ByteString as BS
 import Data.IORef
@@ -41,6 +47,7 @@ import EntityCore.Peer
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (Channel, PlainRead (..), newChannel, newClearChannel, plainBindingValue, plainResponder, readPlain, releaseOps, responderHandshake, sendCloseMsg, sendFrameBytes)
 import EntityCore.Transport
+import qualified EntityCore.Tls13 as Tls
 import EntityCore.Wire (envelopeOfFrame, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength)
 import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity, testBinding)
 
@@ -138,6 +145,11 @@ scripted p chan ls andThen = do
           resp <- dispatch p conn auth
           mapM_ (\out -> signResponseEnv p (Just (entHash (envRoot auth))) out >>= writeEnv ch) resp
           andThen ch
+          -- Hold the socket past every caller deadline the rows use (1.5 s): once this
+          -- thread ends nothing references `sock`, and its finalizer may close it under
+          -- GC, so a row expecting "timed out" saw connection_broken (1 run in 3).
+          threadDelay 5000000
+          close sock
 
 -- | A real initiator established against 'scripted' over @chan@; the outcome of
 -- one renew sent after it, the responder having run @onRequest@ on that request.
@@ -282,6 +294,48 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
         genuine <- signResponseEnv p (Just (entHash (envRoot req))) (forged req Nothing [])
         writeEnv ch genuine >> pure ()
       take 5 (label r) `shouldBe` "reply"
+
+  describe "carried-request DRAFT 3 §3a (F114): a root that does not type as an EXECUTE" $ do
+    mapM_
+      ( \(name, serveM, bnd) ->
+          it ("(U1 " ++ name ++ ") unsigned, operation an integer -> a signed 400 with its request_id and no request, matched by request_id alone") $ within $ do
+            server <- peerOf 0x96
+            client <- peerOf 0x97
+            serve <- serveM
+            withListener server serve $ \port -> do
+              Right d <- dialSessionVia bnd client "127.0.0.1" port (DialPeer (peerLocal server))
+              let bad =
+                    makeEntity
+                      "system/protocol/execute"
+                      ( VMap
+                          [ (VText "request_id", VText "u-mistyped")
+                          , (VText "uri", VText ("entity://" <> peerLocal server <> "/system/tree"))
+                          , (VText "operation", VUInt 5)
+                          ]
+                      )
+              r <- sendOverWithin (dHandle d) (Just 3000) (Envelope bad [])
+              case r of
+                OutReply e -> do
+                  answer (Just e) `shouldBe` (400, Just "invalid_request")
+                  textField (envRoot e) "request_id" `shouldBe` Just "u-mistyped"
+                  bytesField (envRoot e) "request" `shouldBe` Nothing
+                  responseSignedBy (remotePeerEntity (dRemote d)) e `shouldReturn` True
+                other -> expectationFailure ("want a reply, got " ++ label other)
+      )
+      [ ("ecs", pure ServeEcs, BindEcs)
+      , ("plain", pure ServePlain, BindPlain)
+      , ("tls13", ServeTls13 Tls.defaultTlsOpts <$> Tls.newServerCred, BindTls13 Tls.defaultTlsOpts)
+      ]
+    let idOnly name status signer want = it name $ within $ do
+          r <- outcomeWith ChanPlain $ \p ch req -> do
+            let rid = maybe "" id (textField (envRoot req) "request_id")
+                root = makeResponse rid status (makeEntity "primitive/any" (VMap []))
+                s = signEntity (maybe (peerIdentity p) id signer) root
+            writeEnv ch (Envelope root [(entHash s, s)]) >> pure ()
+          take (length want) (label r) `shouldBe` want
+    idOnly "(U2) a signed 400 naming no request, its request_id outstanding once -> the answer (not admitted)" 400 Nothing "reply"
+    idOnly "(U3) the same signed by another key -> discarded, timed out" 400 (Just (seedIdentity 0x99)) "timed out"
+    idOnly "(U4) a signed 200 naming no request -> discarded, timed out (only a refusal matches by id)" 200 Nothing "timed out"
 
   describe "what a received CLOSE proves (channel DRAFT 3 §3)" $ do
     it "(C1) plain: a request outstanding at the other end's CLOSE is outcome-unknown (connection_broken)" $ within $ do

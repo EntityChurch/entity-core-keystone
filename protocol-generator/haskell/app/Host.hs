@@ -361,7 +361,14 @@ checkMode addr = do
               exchange (authoredGet aud credA credA "chk-own-exp" future) >>= expect "own_with_expiry" ((== 200) . fst)
               exchange (authoredGet aud credA credA "chk-expired" past) >>= expect "expired" (== (403, Just "request_expired"))
               exchange (authoredGet aud credA credA "chk-once-noexp" onceT) >>= expect "once_no_expiry" (== (400, Just "invalid_request"))
-              exchange (authoredGet aud credA credA "chk-once" (onceT ++ future)) >>= expect "once_unsupported" (== (501, Just "once_unsupported"))
+              -- K-27-1 (arch -15-b §5): the row's arm is the hello's. A responder that
+              -- declares once_max_ms offers `once`, and a 60 s expires_at past its
+              -- longest lifetime is 400; one that does not refuses it 501.
+              let onceWant = case uintField (dHello d) "once_max_ms" of
+                    Just m | m < 60000 -> (== (400, Just "invalid_request"))
+                    Just _ -> ((== 200) . fst)
+                    Nothing -> (== (501, Just "once_unsupported"))
+              exchange (authoredGet aud credA credA "chk-once" (onceT ++ future)) >>= expect "once_unsupported" onceWant
               -- a second identity B: its own session, its own grant, closed
               (identB, db) <- dialFresh
               case db >>= \dB -> maybe (Left "B received no grant") (\c -> Right (dB, c)) (credOf identB dB) of

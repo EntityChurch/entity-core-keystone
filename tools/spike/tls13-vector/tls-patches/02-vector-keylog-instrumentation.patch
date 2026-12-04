@@ -1,0 +1,38 @@
+--- a/Network/TLS/Handshake/Key.hs	2026-10-15 16:25:27.340609103 -0500
++++ b/Network/TLS/Handshake/Key.hs	2026-10-15 16:25:27.358300534 -0500
+@@ -17,6 +17,7 @@
+     getLocalPublicKey,
+     satisfiesEcPredicate,
+     logKey,
++    VectorLog (..),
+ ) where
+ 
+ import Control.Monad.State.Strict
+@@ -165,6 +166,13 @@
+ instance LogLabel (ClientTrafficSecret ApplicationSecret) where
+     labelAndKey (ClientTrafficSecret key) = ("CLIENT_TRAFFIC_SECRET_0", key)
+ 
++-- | ENTITY-CORE KEYSTONE tls13 VECTOR INSTRUMENTATION (log-only; changes no computed
++-- value): a labelled secret the stock key log does not carry.
++newtype VectorLog = VectorLog (String, Secret)
++
++instance LogLabel VectorLog where
++    labelAndKey (VectorLog p) = p
++
+ -- NSS Key Log Format
+ -- See https://developer.mozilla.org/en-US/docs/Mozilla/Projects/NSS/Key_Log_Format
+ logKey :: LogLabel a => Context -> a -> IO ()
+--- a/Network/TLS/Handshake/Common13.hs	2026-10-15 16:25:27.340583876 -0500
++++ b/Network/TLS/Handshake/Common13.hs	2026-10-15 16:25:35.889243074 -0500
+@@ -532,6 +532,11 @@
+         serverApplicationSecret0 = deriveSecret usedHash applicationSecret "s ap traffic" hChSf
+         exporterSecret = deriveSecret usedHash applicationSecret "exp master" hChSf
+     usingState_ ctx $ setTLS13ExporterSecret exporterSecret
++    -- ENTITY-CORE KEYSTONE tls13 VECTOR INSTRUMENTATION (log-only)
++    let TranscriptHash thChSf = hChSf
++    logKey ctx (VectorLog ("ENTITY_VECTOR_MASTER_SECRET", applicationSecret))
++    logKey ctx (VectorLog ("ENTITY_VECTOR_TRANSCRIPT_HASH_CH_SF", convert thChSf))
++    logKey ctx (VectorLog ("EXPORTER_SECRET", exporterSecret))
+     let sts0 =
+             ServerTrafficSecret serverApplicationSecret0
+                 :: ServerTrafficSecret ApplicationSecret
