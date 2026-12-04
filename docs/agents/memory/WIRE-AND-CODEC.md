@@ -618,8 +618,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   everywhere else. haskell↔haskell `tls13` passed; go↔haskell failed on the session proof's binding; one argument
   fixed it (8/8). The desk census had counted the stack as having the exporter — **an API census is a census of
   claims; a binding value is only known correct against a second implementation.** **Enforcement:**
-  `tools/spike/tls13-interop.sh` on branch `spike/tls13` (cross-library pairs, both directions); before any peer's
-  `tls13` is called done, run it against the go peer. Candidate for a gate when `tls13` leaves the spike branch.
+  `tools/spike/tls13-interop.sh` (cross-library pairs, both directions); before any peer's `tls13` is called
+  done, run it against the go peer. **`tls13` left the spike branch on 2026-10-16 (K-29-1) and the instrument
+  caught it again:** `dev`'s haskell builds STOCK `tls` 2.4.3 (the patch lives only in the spike's
+  `tools/spike/build-hosts.sh`), and `tools/spike/plain-check-interop.sh` on the main-line hosts is 10 of 12 —
+  both cross-library `tls13` pairs fail on the proof's binding, every `ecs` and `plain` pair passes. It fails
+  closed (no session), so it is an interop gap, not a hole. Candidate for a gate: that driver over the main-line
+  hosts, in the M1 re-pin checklist.
 - **A new check on the CALLER's side locks out every counterpart that has not built the sender's side yet
   (2026-10-15, F113).** The `plain` spike made both M1 spike peers discard unsigned responses (§3a). Against go's
   oracle at `03e8b27` both went from 3 F to 9 F: the six were reentry rows, where the peer dials out and the

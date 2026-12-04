@@ -15,6 +15,7 @@ module EntityCore.Wire
   , parseFrameLength
   , envelopeOfFrame
   , salvageRequestId
+  , salvageIsResponse
   , executeMistyped
     -- * §4.11 pre-admission refusals (0.8.2.25)
   , FramingRefusal (..)
@@ -109,6 +110,18 @@ salvageRequestId payload = case decodeSalvage payload of
     case rid of
       VText t -> Just t
       _ -> Nothing
+
+-- | K-29-1 AL-3: does a frame the strict decoder REFUSED read, liberally, as a
+-- response? It decodes as CBOR (the well-formedness pass, as 'salvageRequestId')
+-- and its root map's @type@ is the text @system/protocol/execute/response@. Such a
+-- frame is DISCARDED and counted with no frame written back (§3.1: "a caller
+-- discards a response whose wrapper is not this shape"; a response is not a
+-- request, and a refusal of it answers nothing). Anything else that fails is
+-- §4.11's coded 400, unchanged.
+salvageIsResponse :: ByteString -> Bool
+salvageIsResponse payload = case decodeSalvage payload of
+  Left _ -> False
+  Right v -> (mapGet v "root" >>= (`mapGet` "type")) == Just (VText "system/protocol/execute/response")
 
 -- | §4.11's pre-admission refusal causes (0.8.2.25) that arise BELOW the decoder —
 -- at the framing layer, where there is no 'CodecError' to carry them because no

@@ -1,0 +1,325 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | K-29-1 alignment (output/scratch/align-brief.md): ONE reading per point the M1
+-- builders split on, a row per reading. The census sees none of these.
+--
+--   AL-1 the deadline's place: 403 request_expired right after the request's own
+--        signature, ahead of 401 unresolvable_grantee and 400 chain_depth_exceeded.
+--   AL-2 @once: true@ with no @author@ is 400 invalid_request on ANY EXECUTE, a
+--        connect operation (@renew@, @ping@) included.
+--   AL-3 a frame that reads liberally as a response and fails the receive boundary
+--        is discarded and counted, and NO frame is written back.
+--   AL-4 a response is matched only when its @request_id@ AND its @request@ are the
+--        outstanding call's.
+--   AL-5 the fold trigger's legacy arm: "carries a signature" means one whose
+--        @target@ is the response root's hash.
+--   AL-6 a mistyped EXECUTE is 400 invalid_request after 503 session_closing and
+--        before the address gate.
+--   (AL-7 is TypeRegistrySpec's three pinned digests, now the oracle's render.)
+--
+-- PLANTS (each executed in a scratch copy, each must redden the rows named):
+--   AL-1 judge the deadline after the chain step again           → (A1a) (A1b)
+--   AL-2 drop the connect-arm once/author check                  → (A2)
+--   AL-3 answer a boundary-failing response with §4.11's 400     → (A3)
+--   AL-4 match by name alone                                     → (A4)
+--   AL-5 'bareResponse' counts ANY signature in included          → (A5a)
+--   AL-6 judge the mistyped root before session_closing          → (A6a)
+--   AL-6 run the address gate ahead of the mistyped check        → (A6b)
+module Align291Spec (spec) where
+
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.MVar
+import Control.Exception (bracket)
+import qualified Data.ByteString as BS
+import Data.IORef
+import Data.Word (Word64)
+import Data.Text (Text)
+import Network.Socket
+import System.Timeout (timeout)
+import Test.Hspec
+
+import EntityCore.Codec.CBOR (encode)
+import EntityCore.Codec.Value (Value (..))
+import EntityCore.Identity (Identity (..), signEntity)
+import EntityCore.Model
+import EntityCore.Peer
+import EntityCore.SeedPolicy (SeedPolicy (..))
+import EntityCore.Session (Channel, PlainRead (..), newChannel, newClearChannel, plainResponder, readPlain, releaseOps, responderHandshake, sendFrameBytes)
+import EntityCore.Transport
+import EntityCore.Wire (envelopeOfFrame, frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength)
+import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity)
+
+-- ── helpers ──────────────────────────────────────────────────────────────────
+
+answer :: Maybe Envelope -> (Int, Maybe Text)
+answer menv = case menv of
+  Nothing -> (-1, Nothing)
+  Just env ->
+    let root = envRoot env
+        res = field root "result" >>= either (const Nothing) Just . entityOfCbor
+     in (maybe (-1) fromIntegral (uintField root "status"), res >>= (`textField` "code"))
+
+within :: IO a -> IO a
+within io = timeout (20 * 1000000) io >>= maybe (expectationFailure "timed out" >> error "timed out") pure
+
+peerOf :: Int -> IO Peer
+peerOf b = createPeer (BS.replicate 32 (fromIntegral b)) SeedPolicyStandard False
+
+withListener :: Peer -> (Int -> IO a) -> IO a
+withListener p act =
+  bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) -> do
+    _ <- forkIO (acceptLoopOn ServeEcs p ls)
+    act port
+
+readEnv :: Channel -> IO (Maybe Envelope)
+readEnv ch = do
+  hdr <- readPlain ch True 4
+  case hdr of
+    PlainOk b -> do
+      body <- readPlain ch False (parseFrameLength b)
+      pure $ case body of
+        PlainOk p -> either (const Nothing) Just (envelopeOfFrame p)
+        _ -> Nothing
+    _ -> pure Nothing
+
+writeEnv :: Channel -> Envelope -> IO Bool
+writeEnv ch = sendFrameBytes ch . frameOfEnvelope
+
+label :: OutboundResult -> String
+label r = case r of
+  OutReply e -> "reply " ++ show (answer (Just e))
+  OutBroken -> "connection_broken"
+  OutNotAdmitted -> "not admitted"
+  OutTimedOut -> "timed out"
+  _ -> "unavailable"
+
+-- | A scripted responder over @chan@ (as PlainSpec's): the channel, a genuine first
+-- frame, @authenticate@ through the peer's real dispatch answered SIGNED, then
+-- @andThen@ on the next request; its result is put in @out@.
+scripted :: Peer -> ChannelKind -> Socket -> MVar a -> (Channel -> IO a) -> IO ()
+scripted p chan ls out andThen = do
+  (sock, _) <- accept ls
+  let st = socketStream sock
+  mch <- case chan of
+    ChanPlain -> either (const Nothing) Just <$> plainResponder st >>= traverse (\h -> (,) h <$> newClearChannel st)
+    _ -> do
+      hs <- responderHandshake releaseOps st
+      case hs of
+        Right (s, h) -> Just . (,) h <$> newChannel s st
+        Left _ -> pure Nothing
+  case mch of
+    Nothing -> close sock
+    Just (h, ch) -> do
+      first <- responderFirstFrame p chan h
+      _ <- writeEnv ch first
+      mauth <- readEnv ch
+      case mauth of
+        Nothing -> close sock
+        Just auth -> do
+          conn <- newConn
+          writeIORef (connBinding conn) h
+          writeIORef (connChannel conn) chan
+          resp <- dispatch p conn auth
+          mapM_ (\o -> signResponseEnv p (Just (envelopeName auth)) o >>= writeEnv ch) resp
+          andThen ch >>= putMVar out
+          threadDelay 5000000
+          close sock
+
+-- | A real initiator established against 'scripted'; one renew with a 1.5 s
+-- deadline. The responder runs @onRequest@ on it. Answers the outcome, the
+-- initiator's discard count after the responder's step finished, and that step's
+-- result.
+outcomeWith :: ChannelKind -> (Peer -> Channel -> Envelope -> IO a) -> IO (OutboundResult, Int, a)
+outcomeWith chan onRequest = do
+  server <- peerOf 0xa2
+  client <- peerOf 0xa3
+  out <- newEmptyMVar
+  bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) -> do
+    _ <- forkIO (scripted server chan ls out (\ch -> readEnv ch >>= maybe (error "no request") (onRequest server ch)))
+    Right d <- dialSessionVia (if chan == ChanPlain then BindPlain else BindEcs) client "127.0.0.1" port (DialPeer (peerLocal server))
+    r <- sendOverWithin (dHandle d) (Just 1500) (Envelope (makeConnectExecute "r-out" "renew" (makeEntity "primitive/any" (VMap []))) [])
+    a <- takeMVar out
+    n <- discardCount (dHandle d)
+    pure (r, n, a)
+
+-- | Does a frame come back within 2.5 s (past the caller's 1.5 s deadline)?
+frameBack :: Channel -> IO Bool
+frameBack ch = maybe False (maybe False (const True)) <$> timeout 2500000 (readEnv ch)
+
+-- | A 200 to @req@ with request_id @rid@, unsigned, naming nothing.
+respTo :: Text -> Envelope
+respTo rid = Envelope (makeResponse rid 200 (makeEntity "primitive/any" (VMap []))) []
+
+ridOf :: Envelope -> Text
+ridOf req = maybe "" id (textField (envRoot req) "request_id")
+
+-- ── in-process: authored requests on the harness's established session ──────
+
+future, past :: Word64
+future = 4102444800000
+past = 1000
+
+-- | A tree get by the harness client under capability @cap@ (its chain in
+-- @chain@), with @extra@ data members, signed by @signer@.
+reqWith :: H -> Entity -> [Entity] -> [(Value, Value)] -> Identity -> IO (Int, Maybe Text)
+reqWith h cap chain extra signer = do
+  let cl = hClient h
+      res = VMap [(VText "targets", VArray [VText "system/type/primitive/any"])]
+      exec = withFields (makeExecute "al1" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))) extra
+      sig = signEntity signer exec
+      inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sig, sig), (entHash cap, cap), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))] ++ [(entHash e, e) | e <- chain]
+  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+
+treeGet :: Value
+treeGet = grantOf ["system/tree"] ["get"] ["system/type/*"]
+
+-- | A root token by the peer whose grantee is the all-zero hash (not well formed:
+-- 401 unresolvable_grantee at the chain step), and its signature.
+unresolvableCap :: H -> (Entity, Entity)
+unresolvableCap h =
+  let tok =
+        makeEntity
+          "system/capability/token"
+          ( VMap
+              [ (VText "granter", VBytes (idIdentityHash (hOwner h)))
+              , (VText "grantee", VBytes (BS.replicate 33 0))
+              , (VText "grants", VArray [treeGet])
+              , (VText "created_at", VUInt 1)
+              ]
+          )
+   in (tok, signEntity (hOwner h) tok)
+
+-- | A chain of 67 tokens (66 parents above the leaf: over §4.10(b)'s 64). Answers
+-- the leaf and every ancestor.
+deepChain :: H -> (Entity, [Entity])
+deepChain h =
+  let (root, rootSig) = capFor h [treeGet]
+      step prev _ =
+        makeEntity
+          "system/capability/token"
+          ( VMap
+              [ (VText "granter", VBytes (idIdentityHash (hClient h)))
+              , (VText "grantee", VBytes (idIdentityHash (hClient h)))
+              , (VText "grants", VArray [treeGet])
+              , (VText "created_at", VUInt 1)
+              , (VText "parent", VBytes (entHash prev))
+              ]
+          )
+      toks = scanl step root [1 .. 66 :: Int]
+   in (last toks, rootSig : init toks)
+
+spec :: Spec
+spec = describe "K-29-1 alignment: one reading per split (AL-1 .. AL-6)" $ do
+  describe "AL-1: 403 request_expired is judged right after the request's own signature" $ do
+    it "(A1a) expired, the capability's grantee does not resolve -> 403 request_expired (unexpired: 401 unresolvable_grantee)" $ do
+      h <- newH False
+      let (cap, capSig) = unresolvableCap h
+      reqWith h cap [capSig] [(VText "expires_at", VUInt future)] (hClient h) `shouldReturn` (401, Just "unresolvable_grantee")
+      reqWith h cap [capSig] [(VText "expires_at", VUInt past)] (hClient h) `shouldReturn` (403, Just "request_expired")
+    it "(A1b) expired, the chain over-deep -> 403 request_expired (unexpired: 400 chain_depth_exceeded)" $ do
+      h <- newH False
+      let (leaf, chain) = deepChain h
+      reqWith h leaf chain [(VText "expires_at", VUInt future)] (hClient h) `shouldReturn` (400, Just "chain_depth_exceeded")
+      reqWith h leaf chain [(VText "expires_at", VUInt past)] (hClient h) `shouldReturn` (403, Just "request_expired")
+    it "(A1c) expired, the author's signature bad -> 401 authentication_failed (unchanged)" $ do
+      h <- newH False
+      let (cap, capSig) = unresolvableCap h
+      reqWith h cap [capSig] [(VText "expires_at", VUInt past)] (seedIdentity 0x98) `shouldReturn` (401, Just "authentication_failed")
+
+  describe "AL-2: once with no author is 400 invalid_request, connect operations included" $
+    it "(A2) an established session's renew (and ping) carrying once: true -> 400 invalid_request, signed and named; once: false is absent -> 200" $ within $ do
+      server <- peerOf 0xa4
+      client <- peerOf 0xa5
+      withListener server $ \port -> do
+        Right d <- dialSessionVia BindEcs client "127.0.0.1" port (DialPeer (peerLocal server))
+        let renew rid extra = Envelope (withFields (makeConnectExecute rid "renew" (makeEntity "primitive/any" (VMap []))) extra) []
+            ping = Envelope (withFields (makeConnectExecute "a2-ping" "ping" (makeEntity "primitive/any" (VMap []))) [(VText "once", VBool True), (VText "expires_at", VUInt future)]) []
+            ask env = do
+              r <- sendOverWithin (dHandle d) (Just 3000) env
+              case r of
+                OutReply e -> do
+                  bytesField (envRoot e) "request" `shouldBe` Just (envelopeName env)
+                  responseSignedBy (remotePeerEntity (dRemote d)) e `shouldReturn` True
+                  pure (answer (Just e))
+                other -> expectationFailure ("want a reply, got " ++ label other) >> pure (-1, Nothing)
+        fst <$> ask (renew "a2-false" [(VText "once", VBool False)]) `shouldReturn` 200
+        ask (renew "a2-true" [(VText "once", VBool True)]) `shouldReturn` (400, Just "invalid_request")
+        ask (renew "a2-true-exp" [(VText "once", VBool True), (VText "expires_at", VUInt future)]) `shouldReturn` (400, Just "invalid_request")
+        ask ping `shouldReturn` (400, Just "invalid_request")
+
+  describe "AL-3: a response that fails the receive boundary is discarded and counted, with no frame back" $ do
+    it "(A3) a genuine signed, named response with an extra key in its envelope map -> no frame written back, timed out, the discard counter rises" $ within $ do
+      (r, n, back) <- outcomeWith ChanPlain $ \p ch req -> do
+        genuine <- signResponseEnv p (Just (envelopeName req)) (respTo (ridOf req))
+        let payload = case envelopeToCbor genuine of
+              VMap kvs -> encode (VMap (kvs ++ [(VText "zz", VUInt 1)]))
+              v -> encode v
+        _ <- sendFrameBytes ch (frameHeader (BS.length payload) <> payload)
+        frameBack ch
+      (label r, back, n >= 1) `shouldBe` ("timed out", False, True)
+    it "(A3′) antecedent: a frame that is not CBOR at all is still answered (§4.11's 400)" $ within $ do
+      (_, _, back) <- outcomeWith ChanPlain $ \_ ch _ -> do
+        _ <- sendFrameBytes ch (frameHeader 3 <> BS.pack [0xff, 0xff, 0xff])
+        frameBack ch
+      back `shouldBe` True
+
+  describe "AL-4: a response is matched by request_id AND request" $ do
+    it "(A4) a signed response naming the outstanding envelope but carrying another request_id -> discarded, timed out" $ within $ do
+      (r, n, ()) <- outcomeWith ChanPlain $ \p ch req -> do
+        e <- signResponseEnv p (Just (envelopeName req)) (respTo "not-r-out")
+        writeEnv ch e >> pure ()
+      (label r, n >= 1) `shouldBe` ("timed out", True)
+    it "(A4′) antecedent: the same with the outstanding request_id -> accepted" $ within $ do
+      (r, n, ()) <- outcomeWith ChanPlain $ \p ch req -> do
+        e <- signResponseEnv p (Just (envelopeName req)) (respTo (ridOf req))
+        writeEnv ch e >> pure ()
+      (take 5 (label r), n) `shouldBe` ("reply", 0)
+
+  describe "AL-5: the legacy arm's \"carries a signature\" is one over the response root" $ do
+    it "(A5a) ecs, trigger off: no request, included holds a signature over some OTHER entity -> heard by request_id" $ within $ do
+      (r, _, ()) <- outcomeWith ChanEcs $ \p ch req -> do
+        let other = makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.cons 0x00 (BS.replicate 32 0x5a)))])
+            s = signEntity (peerIdentity p) other
+            Envelope root _ = respTo (ridOf req)
+        writeEnv ch (Envelope root [(entHash other, other), (entHash s, s)]) >> pure ()
+      take 5 (label r) `shouldBe` "reply"
+    it "(A5b) ecs, trigger off: no request, a signature over the ROOT -> held to both, discarded" $ within $ do
+      (r, n, ()) <- outcomeWith ChanEcs $ \p ch req -> do
+        let Envelope root _ = respTo (ridOf req)
+            s = signEntity (peerIdentity p) root
+        writeEnv ch (Envelope root [(entHash s, s)]) >> pure ()
+      (label r, n >= 1) `shouldBe` ("timed out", True)
+    it "(A5c) the arm, by target: legacyArm off/ecs on the other-target response is True, on the root-signed one False" $ do
+      let Envelope root _ = respTo "x"
+          other = makeEntity "primitive/any" (VMap [(VText "k", VUInt 1)])
+          sOther = signEntity (seedIdentity 0x44) other
+          sRoot = signEntity (seedIdentity 0x44) root
+      ( legacyArm False ChanEcs (Envelope root [(entHash other, other), (entHash sOther, sOther)])
+        , legacyArm False ChanEcs (Envelope root [(entHash sRoot, sRoot)]) )
+        `shouldBe` (True, False)
+
+  describe "AL-6: a mistyped EXECUTE, after session_closing and before the address gate" $ do
+    let mistyped uri =
+          makeEntity
+            "system/protocol/execute"
+            (VMap [(VText "request_id", VText "a6"), (VText "uri", VText uri), (VText "operation", VUInt 5)])
+    it "(A6a) the admission decision: closing + mistyped -> 503 session_closing; open + mistyped -> 400 invalid_request; after this side's CLOSE -> discarded" $
+      [admission False True (mistyped "/x"), admission False False (mistyped "/x"), admission True True (mistyped "/x")]
+        `shouldBe` [AdmitRefuse 503 "session_closing", AdmitRefuse 400 "invalid_request", AdmitDiscard]
+    it "(A6b) a mistyped operation whose uri also fails the address gate -> 400 invalid_request, signed and named (well-typed: 400 invalid_path)" $ within $ do
+      server <- peerOf 0xa6
+      client <- peerOf 0xa7
+      withListener server $ \port -> do
+        Right d <- dialSessionVia BindEcs client "127.0.0.1" port (DialPeer (peerLocal server))
+        let bad = Envelope (mistyped "/foo/bar") []
+            typed = Envelope (makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "a6t"), (VText "uri", VText "/foo/bar"), (VText "operation", VText "get"), (VText "params", entityToCbor (makeEntity "primitive/any" (VMap [])))])) []
+            ask env = do
+              r <- sendOverWithin (dHandle d) (Just 3000) env
+              case r of
+                OutReply e -> do
+                  bytesField (envRoot e) "request" `shouldBe` Just (envelopeName env)
+                  responseSignedBy (remotePeerEntity (dRemote d)) e `shouldReturn` True
+                  pure (answer (Just e))
+                other -> expectationFailure ("want a reply, got " ++ label other) >> pure (-1, Nothing)
+        ask typed `shouldReturn` (400, Just "invalid_path")
+        ask bad `shouldReturn` (400, Just "invalid_request")

@@ -289,15 +289,16 @@ final class ScopeAlgebraTests: XCTestCase {
     /// ends with no byte; with no CLOSE the transport was truncated.
     func testPartialLengthPrefixIsTruncated() async throws {
         guard case .failed = try await readAfter([0, 0], close: true) else { return XCTFail("expected .failed") }
-        guard case .ended = try await readAfter([0, 0], close: false) else { return XCTFail("expected .ended") }
+        // K-29-1, (a2): with a partial frame buffered the end is `.endedMidFrame` (changed in place).
+        guard case .endedMidFrame = try await readAfter([0, 0], close: false) else { return XCTFail("expected .endedMidFrame") }
     }
 
     func testPrefixDeclaringMoreThanArrivesIsTruncated() async throws {
         guard case .failed = try await readAfter([0, 0, 0, 0x64, 0x61, 0x62], close: true) else {
             return XCTFail("expected .failed")
         }
-        guard case .ended = try await readAfter([0, 0, 0, 0x64, 0x61, 0x62], close: false) else {
-            return XCTFail("expected .ended")
+        guard case .endedMidFrame = try await readAfter([0, 0, 0, 0x64, 0x61, 0x62], close: false) else {
+            return XCTFail("expected .endedMidFrame")
         }
     }
 
@@ -305,6 +306,10 @@ final class ScopeAlgebraTests: XCTestCase {
     func testPrefixWithNoBodyAtAllIsStillTruncated() async throws {
         guard case .failed = try await readAfter([0, 0, 0, 0x64], close: true) else {
             return XCTFail("expected .failed")
+        }
+        // K-29-1 (a2): with no CLOSE, the transport ended mid-frame (the prefix was read).
+        guard case .endedMidFrame = try await readAfter([0, 0, 0, 0x64], close: false) else {
+            return XCTFail("expected .endedMidFrame")
         }
     }
 

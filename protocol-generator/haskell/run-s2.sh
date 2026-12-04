@@ -260,7 +260,15 @@ run() {
 #         PlainSpec T1-T5 (the fold trigger, F113: emit first, enforce second; plants FT1-FT3).
 #         Absence rows inverted in place on ecs/tls13: ConnectOrderSpec (K-2) absent -> 200,
 #         PlainSpec K2-R / K2-I by 'enforced'.
-FLOOR="${HS_TEST_FLOOR:-877}"
+#   890 = K-29-1 alignment (align-brief AL-1..AL-7), +13 Align291Spec: AL-1 3 (A1a expired over an
+#         unresolvable grantee, A1b over an over-deep chain -> 403 request_expired; A1c bad
+#         signature -> 401), AL-2 1 (A2 renew/ping once:true no author -> 400), AL-3 2 (A3 a
+#         boundary-failing response: no frame back, counted; A3′ non-CBOR still 400), AL-4 2 (A4
+#         another request_id -> discarded; A4′ antecedent), AL-5 3 (A5a-c the legacy arm by
+#         signature target), AL-6 2 (A6a closing before mistyped; A6b mistyped before the address
+#         gate). AL-7 re-pointed, not added: TypeRegistrySpec's execute / hello / authenticate pins
+#         are now the oracle's render digests.
+FLOOR="${HS_TEST_FLOOR:-890}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

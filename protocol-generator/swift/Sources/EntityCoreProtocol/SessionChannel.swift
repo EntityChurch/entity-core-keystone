@@ -62,6 +62,10 @@ enum ChannelRead: Sendable {
     case closeReceived
     /// The transport ended without `CLOSE` — truncated (§4.0 (4)).
     case ended
+    /// The transport ended without `CLOSE` with a PARTIAL frame buffered: it ended mid-frame
+    /// at a transport-message boundary (0.8.3.26 CORE-PREADMISSION-REFUSAL-1 (a2)). Our write
+    /// side may still be open, so (a2)'s best-effort `400 invalid_request` is reachable.
+    case endedMidFrame
     /// A message failed to decrypt or was malformed, or a bound was exceeded: the session ends
     /// with no byte sent (§4.0).
     case failed(SessionError)
@@ -301,7 +305,7 @@ public final class SessionChannel: @unchecked Sendable {
             case .close:
                 return buffered == 0 ? .closeReceived : .failed(.malformedMessage("CLOSE not on a frame boundary"))
             case .ended:
-                return .ended
+                return buffered == 0 ? .ended : .endedMidFrame
             case .failed(let e):
                 return .failed(e)
             }
@@ -325,6 +329,8 @@ public final class SessionChannel: @unchecked Sendable {
         guard len < Wire.maxFrame else { return .refused(.frameTooLarge, declared: len) }
         if let r = fill(len) {
             if case .closeReceived = r { return .failed(.malformedMessage("CLOSE not on a frame boundary")) }
+            // The prefix is consumed, so an end here is mid-frame even with nothing buffered.
+            if case .ended = r { return .endedMidFrame }
             return r
         }
         return .frame(take(len))

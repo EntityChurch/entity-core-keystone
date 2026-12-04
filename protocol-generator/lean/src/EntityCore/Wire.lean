@@ -66,6 +66,25 @@ def salvageIsAuthenticate (payload : ByteArray) : Bool :=
       | none => false
     | none => false
 
+/-- K-29-1 alignment AL-3: does a frame the strict decoder REJECTED read as a RESPONSE?
+True when the bytes decode as CBOR (by the same liberal well-formedness pass as
+`salvageRequestId`, so a non-canonical frame counts) and the root map's `type` is the
+text `system/protocol/execute/response`, read BEFORE any wrapper or shape check (an open
+wrapper, `included: {}`, a root with no `content_hash`, a width or binding failure all
+still read). Such a frame is discarded and counted with NO frame written back
+(carried-request §3.1: "a caller discards a response whose wrapper is not this shape"; a
+response is not a request, and a refusal of it answers nothing). Bytes that do not decode
+as CBOR, or whose root is anything else, keep §4.11's coded refusal. -/
+def salvageIsResponse (payload : ByteArray) : Bool :=
+  match EntityCore.Codec.decodeSalvage payload with
+  | .error _ => false
+  | .ok v =>
+    match mapGet v "root" with
+    | some r => match mapGet r "type" with
+      | some (.text t) => t == "system/protocol/execute/response"
+      | _ => false
+    | none => false
+
 /-- Parse a CBOR payload to an envelope (`none` on malformed bytes). Retained for
 callers with no error channel; the reader loop uses `envelopeOfPayloadE`, because a
 caller that discards the CAUSE cannot answer the code §4.11 assigns it. -/
@@ -159,12 +178,32 @@ def errorResult (code : String) (message : Option String := none) : Entity :=
 /-- Empty-params shape (§3.2): primitive/any whose data is the canonical empty map. -/
 def emptyParams : Entity := make "primitive/any" (.map [])
 
-/-- EXECUTE_RESPONSE builder (§3.3). -/
-def makeResponse (requestId : String) (status : Nat) (result : Entity) : Entity :=
+/-- EXECUTE_RESPONSE builder (§3.3). `request` (carried-request DRAFT 6/7 §3a) is the
+NAME of the envelope answered (`envelopeName`); absent on every refusal made at or before
+the receive boundary, which names nothing. -/
+def makeResponse (requestId : String) (status : Nat) (result : Entity)
+    (request : Option ByteArray := none) : Entity :=
   make "system/protocol/execute/response"
-    (.map [(.text "request_id", .text requestId),
-           (.text "status", .uint (UInt64.ofNat status)),
-           (.text "result", toCbor result)])
+    (.map ([(.text "request_id", .text requestId),
+            (.text "status", .uint (UInt64.ofNat status)),
+            (.text "result", toCbor result)]
+           ++ (match request with | some r => [(.text "request", .bytes r)] | none => [])))
+
+/-- Carried-request §3 / §3a (F110, F114; DRAFT 6/7): every EXECUTE field this peer reads,
+WHERE PRESENT, has its declared type — `request_id`, `uri`, `operation`, `audience` text;
+`author`, `capability`, `deliver_token` byte strings; `expires_at` an unsigned integer;
+`once` a boolean. Absence is not judged here (dispatch refuses what an absence breaks).
+A root that fails it passed the receive boundary, so its `400 invalid_request` is named. -/
+def executeFieldsTyped (exec : Entity) : Bool :=
+  let is (k : String) (ok : Value → Bool) : Bool :=
+    match field exec k with | none => true | some v => ok v
+  let isText (v : Value) : Bool := match v with | .text _ => true | _ => false
+  let isBytes (v : Value) : Bool := match v with | .bytes _ => true | _ => false
+  let isUInt (v : Value) : Bool := match v with | .uint _ => true | _ => false
+  let isBool (v : Value) : Bool := match v with | .bool _ => true | _ => false
+  ["request_id", "uri", "operation", "audience"].all (is · isText)
+    && ["author", "capability", "deliver_token"].all (is · isBytes)
+    && is "expires_at" isUInt && is "once" isBool
 
 /-- EXECUTE builder (§3.2) — the §6.13(b) handler outbound seam.
 

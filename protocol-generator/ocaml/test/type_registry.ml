@@ -53,11 +53,24 @@ let parse_diag (path : string) : (string, string) Hashtbl.t =
    absence is still accepted on the wire (A-79 is not ruled); the proposal text writes
    `channel` without `optional`. Same hand method, outside this codec, which first reproduces
    the three earlier pins and the corpus token digest from the pre-change definitions. *)
+(* K-29-1 (2026-10-16, M1 to carried-request DRAFT 7, §3 / §6 / §3a): system/protocol/execute
+   gains the optional `expires_at` (primitive/uint) and `once` (primitive/bool)
+   (corpus 71dd3207... -> 19c7f122...); system/protocol/execute/response gains the optional
+   `request` (system/hash) (corpus abb33f58... -> 10774ace...). Same hand method, outside this
+   codec (Python cbor2, canonical), which first reproduces both corpus digests from the
+   unmodified bytes. *)
+(* K-29-1 alignment AL-7 (2026-10-16): execute gains `audience` (system/peer-id, optional;
+   19c7f122... -> 43e08459...), hello and authenticate gain `once_max_ms` (primitive/uint,
+   optional; 71cc75da... -> 83872d91..., c3b51a03... -> 5fc0a6a1...). These three digests
+   are the ORACLE'S render (validate-peer at go 8dab8b9, the `local:` hash its
+   type_system_*_match WARN printed against our previous render), not a hand computation. *)
 let overrides =
-  [ ("system/capability/policy-entry", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c");
+  [ ("system/protocol/execute", "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921");
+    ("system/protocol/execute/response", "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02");
+    ("system/capability/policy-entry", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c");
     ("system/capability/token", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326");
-    ("system/protocol/connect/hello", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3");
-    ("system/protocol/connect/authenticate", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371");
+    ("system/protocol/connect/hello", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652");
+    ("system/protocol/connect/authenticate", "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398");
     ("system/protocol/connect/session-proof", "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335") ]
 
 let () =

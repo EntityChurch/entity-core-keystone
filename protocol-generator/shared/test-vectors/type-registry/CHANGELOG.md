@@ -35,6 +35,16 @@ never a drop-list.
 
 ---
 
+## 2026-10-16 — still stale, four more types ahead of it; not regenerated
+
+**No artifact changed.** At the next oracle pin (`check_set_digest` `28a375c8…`) four more core types moved,
+from a proposed revision tier M1 implements ahead of its fold: `system/protocol/execute` (optional `expires_at`,
+`once` and `audience`), `system/protocol/execute/response` (optional `request`), and
+`system/protocol/connect/hello` and `…/authenticate` (optional `once_max_ms`). The five tier-M1 peers render
+each identically, and the oracle's own type checks for all four PASS on all five: `execute` `43e08459…`, `hello` `83872d91…`, `authenticate` `5fc0a6a1…`, and
+`execute/response` `10774ace…`. They are pinned in each peer's own type-registry test, not here, for the
+reason the entry below gives.
+
 ## 2026-10-15 — known stale; not regenerated
 
 **No artifact changed. This entry records that the corpus is behind the reference registry, by how much,

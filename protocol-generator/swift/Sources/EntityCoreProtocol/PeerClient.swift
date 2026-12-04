@@ -23,8 +23,6 @@ public final class PeerClient: @unchecked Sendable {
     public private(set) var capabilityHash: [UInt8]?
     /// The full included set from the authenticate response (token, granter, sig).
     public private(set) var capabilityIncluded: [HashKey: Entity] = [:]
-    private var seq: UInt64 = 0
-    private let seqLock = NSLockBox()
 
     /// Dial `port`, expecting `peerID`, and establish the session. `servePeer` (optional) makes
     /// this initiator ALSO serve the EXECUTEs the responder sends on the session, and sends the
@@ -91,9 +89,11 @@ public final class PeerClient: @unchecked Sendable {
         self.remoteHello = remoteHello
     }
 
-    func nextRequestID() -> String {
-        seqLock.withLock { seq += 1; return "c-\(seq)" }
-    }
+    /// A fresh `request_id` per call: 16 random bytes, hex (F108, `Wire.freshRequestID`). A
+    /// resend is a new request, so an id never repeats — across concurrent calls and across a
+    /// reconnect. BEFORE: a per-client counter (`c-1`, `c-2`, …) that restarted with each new
+    /// client, so a resend on a new connection reused its first send's id.
+    func nextRequestID() -> String { Wire.freshRequestID() }
 
     /// The `system/peer` in `included` whose `peer_id_of` (§7.4) is `peerID`.
     static func responderPeer(_ env: Envelope, peerID: String) -> Entity? {

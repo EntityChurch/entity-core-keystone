@@ -212,6 +212,9 @@ func coreTypeDefs() []typeDef {
 			f("hash_formats", opt(farray(spString))),
 			f("key_types", opt(farray(spString))),
 			f("grant", opt(fref("system/capability/grant"))),
+			// K-29-1 AL-7 (carried-request §4.2b item 7, DRAFT 2 F103): declared in the
+			// type; this peer does not offer `once`, so it never sends a value.
+			f("once_max_ms", opt(fref("primitive/uint"))),
 		),
 		def("system/protocol/connect/hello").withFields(
 			f("peer_id", fref("system/peer-id")),
@@ -220,6 +223,7 @@ func coreTypeDefs() []typeDef {
 			f("hash_formats", opt(farray(spString))),
 			f("key_types", opt(farray(spString))),
 			f("skew_ms", opt(fref("primitive/uint"))),
+			f("once_max_ms", opt(fref("primitive/uint"))), // K-29-1 AL-7, as authenticate
 		),
 		def("system/protocol/connect/session-proof").withFields(
 			f("role", fref("primitive/string")),
@@ -242,6 +246,8 @@ func coreTypeDefs() []typeDef {
 			f("request_id", fref("primitive/string")),
 			f("uri", fref("system/tree/path")),
 			f("author", opt(fref("system/hash"))),
+			// K-29-1 AL-7: §3.2's `audience`, the peer the request is for.
+			f("audience", opt(fref("system/peer-id"))),
 			f("bounds", opt(fref("system/bounds"))),
 			f("capability", opt(fref("system/hash"))),
 			f("deliver_to", opt(fref("system/delivery-spec"))),

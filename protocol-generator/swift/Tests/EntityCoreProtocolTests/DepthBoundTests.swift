@@ -66,6 +66,18 @@ final class DepthBoundTests: XCTestCase {
         return [0xa2] + env.dropFirst() + (try CBOR.encode(.text("xdeep"))) + deepBytes
     }
 
+    /// The deep value in an `included` entity's `data` — env(1) included(2) entity(3), so a
+    /// value of `k` containers makes total depth `k + 3`. An open position in a CLOSED wrapper
+    /// (carried-request DRAFT 7, F121): since the wrapper closed, an unknown envelope key such
+    /// as `envelopeDeep`'s `xdeep` is itself `400 invalid_request`, so it can no longer carry a
+    /// frame AT the bound that must be admitted; this position can.
+    func includedDeep(_ rid: String, total: Int, leaf: Bool) throws -> [UInt8] {
+        let carried = try Model.make(type: "primitive/any", data: nestValue(total - 3, leaf: leaf))
+        return try Wire.encodeEnvelope(root: try Wire.buildExecute(
+            requestID: rid, uri: "system/protocol/connect", operation: "renew", params: try Model.emptyParams()),
+            included: [carried])
+    }
+
     /// Hello params: env(1) root(2) data(3) params(4) params.data(5), so `xdeep` of `k`
     /// containers makes total depth `k + 5`.
     func paramsDeep(_ rid: String, total: Int, leaf: Bool) throws -> [UInt8] {
@@ -117,8 +129,10 @@ final class DepthBoundTests: XCTestCase {
         var failures: [String] = []
         try await withServer { port, pid in
             for leaf in [true, false] {
-                try await drive(port, pid, "envelope depth 64 (leaf \(leaf))",
-                                try envelopeDeep("q7-e64-\(leaf)", nest(63, leaf: leaf)),
+                // CHANGED IN PLACE (K-29-1, F121): the envelope-level position moved from an
+                // unknown envelope key (now refused by the closed wrapper) into `included`.
+                try await drive(port, pid, "included depth 64 (leaf \(leaf))",
+                                try includedDeep("q7-e64-\(leaf)", total: 64, leaf: leaf),
                                 wantCode: nil, rid: "q7-e64-\(leaf)", failures: &failures)
                 try await drive(port, pid, "params depth 64 (leaf \(leaf))",
                                 try paramsDeep("q7-p64-\(leaf)", total: 64, leaf: leaf),
@@ -155,6 +169,12 @@ final class DepthBoundTests: XCTestCase {
         var failures: [String] = []
         try await withServer { port, pid in
             for leaf in [true, false] {
+                try await drive(port, pid, "included depth 65 (leaf \(leaf))",
+                                try includedDeep("q7-i65-\(leaf)", total: 65, leaf: leaf),
+                                wantCode: "invalid_request", rid: "", failures: &failures)
+                // (Since F121 an unknown envelope key is invalid_request on its own; this row
+                // still holds, and the `included` and params rows are the ones that
+                // discriminate the bound.)
                 try await drive(port, pid, "envelope depth 65 (leaf \(leaf))",
                                 try envelopeDeep("q7-e65-\(leaf)", nest(64, leaf: leaf)),
                                 wantCode: "invalid_request", rid: "", failures: &failures)

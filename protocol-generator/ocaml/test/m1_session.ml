@@ -429,9 +429,13 @@ let s2 ~check =
   (* ── S4 on the same listener ── *)
   let c = M1_rx.dial ~who port in
   row ~check "S4 ANTECEDENT: an EXECUTE authored by the session's peer" (sc (Sess.rpc c (echo_by who))) "200";
-  row ~check "S4 an EXECUTE authored by another identity on this session" (sc (Sess.rpc c (echo_by other))) "401 not_session_author";
-  row ~check "S4 ... with a bad signature too: authorship answers before the signature"
-    (sc (Sess.rpc c (echo_by ~bad:true other))) "401 not_session_author";
+  (* Re-pointed 2026-10-16 (carried-request DRAFT 7, §4.2a replaced): 401
+     not_session_author is DELETED. Another identity's request on this session is a
+     CARRIED request: with no expires_at it is refused at the structure step, 400
+     invalid_request, before the signature is read. *)
+  row ~check "S4 an EXECUTE authored by another identity on this session, no expires_at" (sc (Sess.rpc c (echo_by other))) "400 invalid_request";
+  row ~check "S4 ... with a bad signature too: structure answers before the signature"
+    (sc (Sess.rpc c (echo_by ~bad:true other))) "400 invalid_request";
   row ~check "S4 order: an invalid path answers before authorship" (sc (Sess.rpc c (echo_by ~uri:"/foo/app/x" other))) "400 invalid_path";
   row ~check "S4 order: a foreign namespace answers before authorship"
     (sc (Sess.rpc c (echo_by ~uri:("/" ^ other.Identity.peer_id ^ "/app/x") other))) "400 invalid_request";
@@ -636,8 +640,8 @@ let s6 ~check =
          the session on such a first frame.
      A2  close-out B C-14: an established-session EXECUTE to a non-connect path with
          no `author` is 401 authentication_failed (§5.2's signature step is what an
-         absent author fails), after the address gate; a present foreign `author` stays
-         401 not_session_author (S4).
+         absent author fails), after the address gate; a present foreign `author` is a
+         carried request since carried-request DRAFT 7 (S4; test/m1_draft7.ml).
      A3  close-out B C-2: system/connection/{peer_id}/{session} lives exactly as long
          as its session -- written on establishment, REMOVED at close or failure, no
          closed entry kept, none at boot.

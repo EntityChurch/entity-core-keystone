@@ -222,10 +222,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   host; every absolute scratch path is shared. **Enforcement point, until it is a tool:** a parallel builder's
   prompt names its scratch directory **inside its own worktree** (`output/scratch/`), and after a parallel sweep
   every merged peer's suite is re-run on the merged tree before the census, whatever its builder reported.
-- **A fresh per-peer worktree is missing gitignored build inputs (2026-10-15).** ocaml's `run-s2.sh` needs the
-  codec build at `ffi-generator/c-abi/entity-core-codec-ffi-c/build/`, and swift's needs `.build/` (its
-  dependency checkouts). Both are gitignored, so a `git worktree add` has neither, and the first run fails for a
-  reason that is not the change. Copy them in from the main checkout before the first build.
+- **A fresh per-peer worktree is missing gitignored build inputs (2026-10-15; widened 2026-10-16).** ocaml's
+  `run-s2.sh` needs the codec build at `ffi-generator/c-abi/entity-core-codec-ffi-c/build/`, swift's needs
+  `.build/` (its dependency checkouts), lean's needs `.lake/` and the rust codec's
+  `ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release/`, and every census needs `output/s4-oracles/`.
+  All are gitignored, so a `git worktree add` has none, and the first run fails for a reason that is not the
+  change. Copy them in from the main checkout before the first build. **`output/s4-oracles/` must be the PINNED
+  oracle, never a candidate copied over it:** `run-cohort-census.sh` compares its `PROVENANCE.txt` with
+  `tools/oracle-pin.env` and refuses to run (*"the installed oracle is not the pinned oracle"*) — that refusal
+  caught it on 2026-10-16, when four worktrees were seeded with the candidate in both places. A candidate goes
+  to `output/s4-oracles-cand/` and is selected with `ORACLE=`; the refusal is the enforcement point.
 
 - **A SPIKE BUILT TO A DRAFT'S END STATE ENFORCES WHAT THE DRAFT PHASES IN — CARRYING IT TO `dev` UNCHANGED CUTS OFF EVERY SEAT STILL MID-PHASE (2026-10-15, candidate).** `spike/plain` was built to the channel
   and carried-request drafts as if folded: the caller discards an unsigned response and the
@@ -235,8 +241,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   measurement against go stayed green, because go already signs and already sends both fields, so
   **no row we run can see the difference; only a seat that has not built yet can.** The mechanism:
   a spike answers *"is the end state implementable"*, and its strictness is invisible to an
-  oracle that is itself at the end state. **Enforcement point (owed):** when K-27-4 carries the
-  drafts onto M1, a test per peer that an **unsigned** `ecs` response and an `ecs` proof **without**
-  `channel`/`declarations` are still accepted, and the same pair over `plain` refused — plant: the
-  spike's unconditional check, which must turn the `ecs` arm red.
+  oracle that is itself at the end state. **Enforcement point (landed 2026-10-16, K-29-1; this entry
+  said "owed" until then):** one named fold trigger per M1 peer, OFF on `dev`, and a row per peer that a
+  BARE `ecs` response (neither a signature over its root nor `request`) and an `ecs` proof without
+  `channel`/`declarations` are accepted with it OFF and refused with it ON, and that `plain` refuses both —
+  go `TestFoldTriggerResponse`/`TestFoldTriggerProof`, haskell `PlainSpec` T1–T5, and lean/ocaml/swift's own
+  trigger rows. Plants on go and haskell: FT1 (enforce unconditionally, the spike's behaviour) reddens the OFF
+  arm, FT2 (ignore the trigger) the ON arm, FT3 (treat `plain` as secure) the `plain` arm. The fold flips one
+  switch per peer; nothing else changes.
 

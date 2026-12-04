@@ -2412,7 +2412,14 @@ dispatch p conn env = do
           uri = fromMaybe "" (textField exec "uri")
       outcome <-
         if isConnectUri p uri
-          then connectHandler p conn exec (envIncluded env)
+          -- K-29-1 AL-2 (carried-request §4 step 1, the structure step: "`once`
+          -- with no `expires_at` or no `author`"): ANY EXECUTE carrying `once:
+          -- true` and no `author` is 400 invalid_request, a connect operation
+          -- (`renew`, `ping`) included. `once: false` is read as absent.
+          then
+            if field exec "once" == Just (VBool True) && isNothing (bytesField exec "author")
+              then pure (errMsg 400 "invalid_request" "once on an EXECUTE with no author")
+              else connectHandler p conn exec (envIncluded env)
           else do
             -- D8 / S-10: nothing carried is ingested — carrying persists nothing.
             (resolve, revoked) <- buildResolver p env
@@ -2590,13 +2597,20 @@ dispatch p conn env = do
                                         dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
                                       _ -> entityNativeDispatch p pattern
                 case verifyRequest ctx resolve env of
-                  ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
-                  ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
                   -- Spike §4 step 3: the author's deadline, after the signature
                   -- and before the capability check (§5.5's predicate: expired at
                   -- or past expires_at + S).
+                  --
+                  -- K-29-1 AL-1: IMMEDIATELY after the request's own signature
+                  -- (proposal §3: "signature (401) → the author's deadline → chain
+                  -- linkage, signatures, attenuation and caveats"), so ahead of 401
+                  -- unresolvable_grantee (core §3.3: structurally authz, surfaces as
+                  -- 401 — a carve-out of the CHAIN step) and of 400
+                  -- chain_depth_exceeded. Until K-29-1 both answered first.
                   _ | expired -> pure (errOc 403 "request_expired")
+                  ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
+                  ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
                   ReqAuthzDeny -> pure (errOc 403 "capability_denied")
                   ReqAllow -> authorized Nothing
                   ReqAllowRevoked code -> authorized (Just code)

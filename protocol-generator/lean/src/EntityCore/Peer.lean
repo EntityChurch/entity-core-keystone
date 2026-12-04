@@ -117,13 +117,17 @@ def Conn.new : IO Conn := do
          remoteGrant := ← IO.mkRef none, closing := ← IO.mkRef false,
          outbound := ← IO.mkRef none, outCounter := ← IO.mkRef 0 }
 
-/-- A fresh outbound request_id for this connection, taken ATOMICALLY (`modifyGet`). It
-was `modify` then a separate `get`: two concurrent sub-dispatches could read the same value
-and send the same request_id, so one reply reached the wrong caller (§6.11(b) cross-talk;
-observed on the haskell peer, which had the same shape, 2026-10-01). -/
-def Conn.nextOutRequestId (conn : Conn) : IO String := do
-  let n ← conn.outCounter.modifyGet (fun c => (c + 1, c + 1))
-  pure s!"out-{n}"
+/-- A fresh request_id: 16 random bytes, lowercase hex (F108, carried-request §4.2a: a
+resend is a new request, so an id never repeats). EVERY allocator in this peer takes it —
+the §6.11 outbound seam and the initiator's `authenticate`. -/
+def freshRequestId : IO String := do
+  pure (hex (← IO.getRandomBytes 16))
+
+/-- A fresh outbound request_id (`freshRequestId`). It was a per-connection counter
+(`out-N`, made atomic after a cross-talk race, 2026-10-01); a counter that restarts with
+each connection gives a resend after a reconnect its first send's id, so a kept answer to
+the first verifies on the second (F108). `conn` is kept for the call sites. -/
+def Conn.nextOutRequestId (_conn : Conn) : IO String := freshRequestId
 
 /-- A handler outcome: status, result entity, and bundled protocol entities. -/
 structure Outcome where
@@ -2297,10 +2301,22 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
     -- refused `503 session_closing` (not admitted; the caller MAY send it elsewhere).
     if ← conn.closing.get then
       return respond (err 503 "session_closing")
+    -- Carried-request §3 / §3a (F110, F114): an EXECUTE whose fields do not type passed
+    -- the receive boundary, so its 400 is NAMED (the transport names every response to a
+    -- decoded envelope). Structure needs no signature to judge.
+    if !EntityCore.Wire.executeFieldsTyped exec then
+      return respond (err 400 "invalid_request" (some "an EXECUTE field is not of its declared type"))
+    -- `once` reads true only as the boolean `true`; `once: false` asks for nothing.
+    let onceSet := field exec "once" matches some (.bool true)
+    let expiresAt := uintField exec "expires_at"
     let outcome ← do
       -- §6.5 (established): the connection path goes to the connection handler, no
       -- authentication required (§4.2).
-      if isConnect then connectHandler peer conn exec env.included
+      if isConnect then
+        -- §4.2b item 1 (O-7): `once` on an EXECUTE with no `author` has no key. The
+        -- session's own operations carry no author.
+        if onceSet then pure (err 400 "invalid_request" (some "once on an EXECUTE with no author"))
+        else connectHandler peer conn exec env.included
       else do
         -- §4.7 / §6.5 — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION, in every state:
         -- canonicalize + validate_absolute_path (400 invalid_path), then a foreign
@@ -2328,27 +2344,61 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         if !audienceOk then
           pure (err 400 "invalid_request" (some "audience is not this peer"))
         else
-        -- §4.2a 0.8.3.26: an EXECUTE on a session has no `author` and targets
-        -- system/protocol/connect, or has `author` equal to the session's peer; otherwise
-        -- 401 not_session_author, after the address gate and before the signature check
-        -- (§5.2). The connect path was answered above.
-        -- Close-out B C-14 (post-0.8.3.25 B, DRAFT 2): a non-connect EXECUTE with NO
-        -- `author` is 401 authentication_failed, not not_session_author — §5.2's
-        -- signature step is what an absent author fails. A present author that is not
-        -- the session's peer stays not_session_author.
-        let sessionRefusal : Option String ← match bytesField exec "author", field exec "author" with
-          | _, none => pure (some "authentication_failed")
-          | some a, _ => do
-            match ← conn.remotePeer.get with
-            | some rp => pure (if baEq a rp.hash then none else some "not_session_author")
-            | none => pure (some "not_session_author")
-          | none, some _ => pure (some "not_session_author")
-        if let some code := sessionRefusal then
-          pure (err 401 code)
+        -- §5.2's order (carried-request DRAFT 3+, F110): address gate (above) →
+        -- STRUCTURE (400 invalid_request) → signature (401) → the author's deadline
+        -- (403 request_expired) → chain/capability (403) → scope → validity/revocation →
+        -- … → the `once` step LAST → the handler.
+        --
+        -- §4.2a REPLACED (carried-request DRAFT 2+): 0.8.3.26's 401 not_session_author is
+        -- DELETED. An authored EXECUTE on a session is verified on its own author,
+        -- capability, audience and signature, whoever sent it, and runs under its OWN
+        -- `capability` only — this peer never resolves authority through the session (no
+        -- session grant, floor or policy entry is consulted at dispatch; verify_request's
+        -- grantee == author refuses a carrier's grant).
+        --
+        -- STRUCTURE. `once` with no `author` (it has no key, O-7) or no `expires_at`;
+        -- an UNPROTECTED request with no `expires_at`. Unprotected (on `ecs`, the only
+        -- binding here, which is secure): `author` is not the session's peer.
+        let authorH := bytesField exec "author"
+        let sessionPeer ← conn.remotePeer.get
+        let unprotected := match authorH, sessionPeer with
+          | some a, some rp => !baEq a rp.hash
+          | some _, none => true
+          | none, _ => false
+        if onceSet && authorH.isNone then
+          pure (err 400 "invalid_request" (some "once on an EXECUTE with no author"))
+        else if onceSet && expiresAt.isNone then
+          pure (err 400 "invalid_request" (some "once requires expires_at"))
+        else if unprotected && expiresAt.isNone then
+          pure (err 400 "invalid_request" (some "an unprotected request carries expires_at"))
         else
+        -- Close-out B C-14: a non-connect EXECUTE with NO `author` is 401
+        -- authentication_failed — §5.2's signature step is what an absent author fails.
+        if authorH.isNone then pure (err 401 "authentication_failed")
+        -- SIGNATURE (401), then THE AUTHOR'S DEADLINE: `expires_at` is the author's only
+        -- once the signature says the author wrote it, so it is judged after it, and
+        -- before the chain. Expired at `now ≥ expires_at + S` (§5.5's predicate, S our
+        -- declared skew).
+        -- K-29-1 alignment AL-1: the deadline is judged IMMEDIATELY after the request's
+        -- own signature check and BEFORE `401 unresolvable_grantee` and `400
+        -- chain_depth_exceeded` (proposal §3: "signature (401) → the author's deadline →
+        -- chain linkage, signatures, attenuation and caveats"; core §3.3 classes
+        -- `unresolvable_grantee` as structurally authz surfacing as 401 — part of the
+        -- chain step). It used to sit after `unresolvable_grantee`, as both spike peers
+        -- placed it.
+        else if (authenticateExec env).isNone then pure (err 401 "authentication_failed")
+        else do
+        let nowE ← EntityCore.Net.nowMs ()
+        if (match expiresAt with
+            | some e => decide (nowE.toNat ≥ e.toNat + EntityCore.Capability.SKEW_S_MS)
+            | none => false) then
+          pure (err 403 "request_expired")
+        else do
+        let verdict ← verifyRequest peer env
         -- Every request, `revoke` included, is verified the one way (landed §6.2: no
         -- carve-out, no granter-identity check; case (b) is deleted, revision 11 round).
-        let verdict ← verifyRequest peer env
+        -- (`verdict` is computed after the deadline, so every chain answer — its 401
+        -- carve-out, its 400 and its 403s — follows it.)
         -- The answers verify_request DECIDED but the pinned order defers past
         -- `check_permission` (chain, scope and expiry (403), then revocation of every link
         -- (403)): S-6's validity codes and L-18's capability_revoked. (Revision 12 withdraws
@@ -2403,10 +2453,14 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               -- permission_denied, never 501.
               match ← validateOwnGrant peer pattern with
               | .error code => pure (err 403 code)
+              -- THE `once` STEP, LAST before the handler (§4.2b item 2, F110): this peer
+              -- does not offer `once` (it declares no `once_max_ms`), so it refuses it —
+              -- never executing it as if the field were absent — and only after every
+              -- refusal that could stop the handler (a 501 only after check_permission).
               -- §6.3 needs the OWNING handler's pattern and the caller's
               -- capability; both were just computed here, so they are CARRIED
               -- rather than recomputed (0.8.2.23). The granter frame too (rev 14 §5).
-              | .ok ownGrant => match stripLocal peer pattern with
+              | .ok ownGrant => if onceSet then pure (err 501 "once_unsupported") else match stripLocal peer pattern with
                | "system/tree" =>
                  treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern, included := env.included,
                                     granterPeer := some granterPeer }

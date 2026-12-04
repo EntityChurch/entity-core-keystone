@@ -297,7 +297,26 @@
 #         own step. S6 PROOF_HASH and B3's policy-entry pin re-rendered. Plants in place (each
 #         reddened its rows, then restored): C-10 refusal removed (C-10 ×2), K check removed at
 #         the responder (K-1, K-2 ×2) and at the initiator (S2 K ×2). PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1549}"
+#   1657 = + 108, K-29-1: carried-request DRAFT 7 on `ecs` (post-0.8.3.26 A; `k29Cases`): the
+#         name KAT and key order, F122's encoder, F121's closed wrapper, F119 and the width
+#         rule at the receive boundary (48 codec rows), §5.2's new order, the carried
+#         request and `once` (23 dispatch rows), every response signed and named only past
+#         the boundary, (a2) included (20 wire rows), and the caller under F113's switch
+#         and F108's allocators (17 rows). 4 rows re-pointed, not counted (3 S4
+#         not_session_author rows, 1 mis-keyed-entry fixture).
+#   1680 = + 23, K-29-1 alignment (`alCases`, one reading per split, AL-1..AL-7): AL-1 the
+#         deadline right after the signature (expired + unresolvable grantee, expired +
+#         over-deep chain -> 403 request_expired; 2 antecedents, 1 bad-signature row);
+#         AL-2 `once` with no author on renew/ping (renew over the wire, signed+named) and
+#         once:false as absent; AL-3 a response failing the receive boundary is discarded
+#         and counted with no frame back (4 rows); AL-4 routing by request_id AND name
+#         (+1 antecedent); AL-5 the legacy arm's signature is one over the ROOT (+1
+#         antecedent); AL-6 the mistyped EXECUTE after 503 and before the address gate
+#         (4 rows); AL-7 hello/authenticate declare once_max_ms (3 hash rows). The two S6
+#         field-list rows and HELLO_HASH/AUTH_HASH re-pointed, not counted. Red on the carry
+#         and fixed: AL-1, AL-3, AL-7. Green from start, each planted red: AL1-D, AL2, AL4,
+#         AL5, AL6-C, AL6-A.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1680}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

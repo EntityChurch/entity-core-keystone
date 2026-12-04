@@ -55,16 +55,50 @@ final class TypeRegistryTests: XCTestCase {
     /// `grant`), and `session-proof`, which the corpus does not carry at all. Their digests are
     /// THIS PEER'S OWN RENDER of 4.7 (`connectRenders` below), diffed against the oracle's at the
     /// re-pin.
+    ///
+    /// `system/protocol/execute` and `system/protocol/execute/response` carry the carried-request
+    /// proposal's fields (post-0.8.3.26 proposal A, DRAFT 7 — K-29-1): EXECUTE's optional
+    /// `expires_at` and `once`, EXECUTE_RESPONSE's optional `request`. Pinned in `carriedRenders`.
     static let aheadOfCorpus: Set<String> = [
         "system/capability/policy-entry", "system/capability/token",
         "system/protocol/connect/hello", "system/protocol/connect/authenticate",
         "system/protocol/connect/session-proof",
+        "system/protocol/execute", "system/protocol/execute/response",
     ]
 
-    /// This peer's render of the three 0.8.3.26 connect types (NOT corpus vectors).
+    /// This peer's render of the two carried-request types (NOT corpus vectors). K-29-1 AL-7:
+    /// EXECUTE's digest is the CANDIDATE ORACLE'S render (go 8dab8b9, the census's
+    /// type_system_protocol_execute_match `local:` digest) — `audience` declared,
+    /// `system/peer-id`, optional. BEFORE: 19c7f122… (no `audience`), which the census
+    /// reported as WARN. EXECUTE_RESPONSE is unchanged.
+    static let carriedRenders: [String: String] = [
+        "system/protocol/execute": "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921",
+        "system/protocol/execute/response": "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
+    ]
+
+    /// K-29-1: the EXECUTE and EXECUTE_RESPONSE field sets DRAFT 7 declares, and the render pinned.
+    func testCarriedRequestTypesAreTheDraft7Shapes() throws {
+        func fields(_ n: String) -> [String: Bool]? {
+            TypeRegistry.allTypes.first(where: { $0.name == n }).map {
+                Dictionary(uniqueKeysWithValues: $0.fields.map { ($0.0, $0.1.optional) }) }
+        }
+        let x = try XCTUnwrap(fields("system/protocol/execute"))
+        XCTAssertEqual(x["expires_at"], true); XCTAssertEqual(x["once"], true)
+        XCTAssertEqual(x["audience"], true, "K-29-1 AL-7: audience declared, optional")
+        XCTAssertEqual(try XCTUnwrap(fields("system/protocol/execute/response"))["request"], true)
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        for (n, d) in Self.carriedRenders {
+            XCTAssertEqual(digests[n], d, "\(n): this peer's render moved")
+        }
+    }
+
+    /// This peer's render of the three 0.8.3.26 connect types (NOT corpus vectors). K-29-1
+    /// AL-7: `hello` and `authenticate` declare `once_max_ms` (primitive/uint, optional;
+    /// carried-request §4.2b item 7), and both digests are the candidate oracle's render
+    /// (go 8dab8b9). BEFORE: c3b51a03… / 71cc75da…, each a census WARN.
     static let connectRenders: [String: String] = [
-        "system/protocol/connect/authenticate": "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
-        "system/protocol/connect/hello": "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
+        "system/protocol/connect/authenticate": "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
+        "system/protocol/connect/hello": "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
         "system/protocol/connect/session-proof": "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335",
     ]
 
@@ -100,9 +134,9 @@ final class TypeRegistryTests: XCTestCase {
             TypeRegistry.allTypes.first(where: { $0.name == n }).map { Set($0.fields.map { $0.0 }) }
         }
         XCTAssertEqual(fields("system/protocol/connect/hello"),
-                       ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"])
+                       ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms", "once_max_ms"])
         XCTAssertEqual(fields("system/protocol/connect/authenticate"),
-                       ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"])
+                       ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant", "once_max_ms"])
         XCTAssertEqual(fields("system/protocol/connect/session-proof"), ["role", "peer_id", "channel", "declarations", "binding"])
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
         for (n, d) in Self.connectRenders {

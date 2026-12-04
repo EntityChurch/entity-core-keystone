@@ -705,8 +705,12 @@ extension Peer {
         // field and the bundle carries no cap, granter or cap-signature. An empty hash
         // would NOT do — that is a present field resolving to nothing, which §5.2 reads
         // as an unresolvable capability rather than as its absence.
+        // F108 (carried-request DRAFT 3 §4.2a): the outbound request_id is FRESH — 16 random
+        // bytes, hex — never derived from the inbound one. BEFORE: `requestID + "-reentry"`,
+        // so a caller that re-sent its dispatch under the same id had this peer originate the
+        // same request_id again, and a kept answer to the first would name the second.
         let outExec = try Wire.buildExecute(
-            requestID: requestID + "-reentry", uri: target, operation: op, params: outParams,
+            requestID: Wire.freshRequestID(), uri: target, operation: op, params: outParams,
             author: identity.identityHash, capability: hasCred ? capEnt?.contentHash : nil,
             resourceTargets: nil, audience: ctx.sessionPeerID)
         let execSig = try identity.signatureEntity(target: outExec.hash)

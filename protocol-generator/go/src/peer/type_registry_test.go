@@ -35,11 +35,14 @@ var floorTypeHashes = map[string]string{
 	// (both optional, as go 03e8b27 types them; A-79): was f5a4482d…4e79 before them.
 	// The carry: execute + `expires_at`, `once` (optional; was 71dd3207…da77);
 	// execute/response + `request` (system/hash, optional; was abb33f58…eb5).
-	"system/protocol/connect/authenticate":  "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
-	"system/protocol/connect/hello":         "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
+	// K-29-1 AL-7: execute + `audience` (system/peer-id, optional; was 19c7f122…4ed3);
+	// hello and authenticate + `once_max_ms` (primitive/uint, optional; were 71cc75da…79f3
+	// and c3b51a03…4371).
+	"system/protocol/connect/authenticate":  "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
+	"system/protocol/connect/hello":         "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
 	"system/protocol/connect/session-proof": "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335",
 	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
-	"system/protocol/execute":               "19c7f122be129e60923149a94465ab4533e8be72d8cb66a38f175850af1a4ed3",
+	"system/protocol/execute":               "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921",
 	"system/protocol/execute/response":      "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
 	"system/protocol/resource-target":       "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
 	"system/capability/grant":               "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",

@@ -628,6 +628,7 @@ let () =
       | `Oversize n -> `Oversize n
       | exception Session.Abort _ -> `Abort
       | exception Session.Ended -> `Ended
+      | exception Session.Truncated -> `Truncated
     in
     Session.close_transport a; Session.close_transport b;
     r
@@ -638,8 +639,13 @@ let () =
     (read_after "\x00\x00\x00\x64ab" = `Abort);
   check "read_frame: a CLOSE after a prefix with NO body at all is malformed" (read_after "\x00\x00\x00\x64" = `Abort);
   check "read_frame: an over-max length prefix is answered as oversize" (read_after "\xff\xff\xff\xff" = `Oversize 0xffffffff);
-  check "read_frame: the transport ending mid-frame with no CLOSE is truncated"
-    (read_after ~close:false "\x00\x00\x00\x64ab" = `Ended);
+  (* (a2) (carried-request DRAFT 5 §12b, keystone's reading): EOF MID-FRAME is its own
+     outcome, [Truncated], which the frame loop answers best-effort 400 invalid_request;
+     EOF at a boundary stays [Ended]. Re-pointed 2026-10-16 from `Ended. *)
+  check "read_frame: the transport ending mid-frame with no CLOSE is truncated (a2)"
+    (read_after ~close:false "\x00\x00\x00\x64ab" = `Truncated);
+  check "read_frame: ... and ending at a frame boundary with no CLOSE is Ended, nothing to refuse"
+    (read_after ~close:false "" = `Ended);
 
   (* ── SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 (tier M1): R-c, R-a, R-d, R-e, R-b ──
      The 0.8.3.x rules have NO oracle check; these are their only gate. *)
@@ -725,6 +731,13 @@ let () =
      grant; delegate's subset is not proper; a persisted token is never presented. *)
   M1_rev15.rev15 ~check;
   M1_repin.repin ~check;
+  (* K-29-1 (2026-10-16): M1 to carried-request DRAFT 7 on `ecs` -- signed, named responses,
+     the closed wrapper, F119 and the width rule, §5.2's new order, the carried request, the
+     caller's fold trigger, F108 and (a2). test/m1_draft7.ml. *)
+  M1_draft7.draft7 ~check;
+  (* K-29-1 alignment (2026-10-16): one reading per split for the M1 cohort, AL-1..AL-7.
+     test/m1_align.ml. *)
+  M1_align.align ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -883,8 +896,15 @@ let () =
      A3 7 -> 9 (the connection entry is removed at close, none at boot), B2 12 (an own
      no-scope handler holds no grant and admits nothing). A2 re-pointed to 401
      authentication_failed (C-14). Red first: "selftest: 7 of 1659 FAILED".
+     1798 = 1676 (run-s2.sh's floor at dev 43c74816; this one was left at 1659) + 1 (the
+     (a2) boundary-EOF row beside the re-pointed mid-frame row) + 121 (2026-10-16, K-29-1,
+     carried-request DRAFT 7, test/m1_draft7.ml). Re-pointed, count unchanged: m1_session
+     S4's two not_session_author rows -> 400 invalid_request (a carried request with no
+     expires_at); the mid-frame EOF row -> Truncated.
+     1837 = 1798 + 39 (2026-10-16, K-29-1 alignment AL-1..AL-7, test/m1_align.ml). Red
+     first on the DRAFT 7 source: 17 rows. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1659 in
+  let floor = 1837 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

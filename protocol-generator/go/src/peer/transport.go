@@ -373,18 +373,40 @@ func (io *transportIO) closeIO() {
 	close(io.ended)
 }
 
+// rootReadsAsResponse is AL-3's liberal read of a frame the strict decoder refused: it
+// decodes as CBOR (non-canonical members and tags read through) and its root map's
+// `type` is the text "system/protocol/execute/response". Nothing else is read out of it.
+func rootReadsAsResponse(payload []byte) bool {
+	v, err := cbor.DecodeSalvage(payload)
+	if err != nil {
+		return false
+	}
+	if v = untag(v); v.Kind != cbor.KindMap {
+		return false
+	}
+	root, ok := MapField(v, "root")
+	if root = untag(root); !ok || root.Kind != cbor.KindMap {
+		return false
+	}
+	typ, ok := MapField(root, "type")
+	typ = untag(typ)
+	return ok && typ.Kind == cbor.KindText && typ.Text == "system/protocol/execute/response"
+}
+
 // executeFieldsTyped reports whether every EXECUTE field the dispatch reads, where
 // present, has its declared type. Absence is the dispatch's to judge (a missing `uri`
 // is §6.5's invalid_path, not a decode failure).
 func executeFieldsTyped(exec Entity) bool {
 	kinds := map[string][]cbor.Kind{
-		"request_id": {cbor.KindText},
-		"uri":        {cbor.KindText},
-		"operation":  {cbor.KindText},
-		"author":     {cbor.KindBytes},
-		"capability": {cbor.KindBytes},
-		"expires_at": {cbor.KindUint},
-		"once":       {cbor.KindBool},
+		"request_id":    {cbor.KindText},
+		"uri":           {cbor.KindText},
+		"operation":     {cbor.KindText},
+		"audience":      {cbor.KindText}, // K-29-1 AL-6
+		"author":        {cbor.KindBytes},
+		"capability":    {cbor.KindBytes},
+		"deliver_token": {cbor.KindBytes}, // K-29-1 AL-6
+		"expires_at":    {cbor.KindUint},
+		"once":          {cbor.KindBool},
 	}
 	for k, want := range kinds {
 		v, ok := exec.Field(k)
@@ -490,6 +512,15 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 		}
 		env, err := EnvelopeOfFrame(payload)
 		if err != nil {
+			// K-29-1 AL-3 (§3.1 "a caller discards a response whose wrapper is not this
+			// shape"): a frame whose root reads as an EXECUTE_RESPONSE and fails the
+			// receive boundary is discarded and counted, and nothing is written back — a
+			// response is not a request, and a refusal of it answers nothing.
+			// BEFORE (2026-10-16): it was answered §4.11's 400 like a request.
+			if rootReadsAsResponse(payload) {
+				DiscardedResponses.Add(1)
+				continue
+			}
 			status, code := preAdmissionRefusal(err)
 			reqID, _ := salvageRequestID(payload)
 			io.refusePreAdmission(reqID, nil, status, code)
@@ -895,6 +926,12 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	}
 	env, err := EnvelopeOfFrame(payload)
 	if err != nil {
+		if rootReadsAsResponse(payload) {
+			// AL-3: a response failing the boundary is discarded and counted; before
+			// establishment it is "anything else" (§4.2), which ends the session, no frame.
+			DiscardedResponses.Add(1)
+			return false
+		}
 		status, code := preAdmissionRefusal(err)
 		reqID, _ := salvageRequestID(payload)
 		tio.refusePreAdmission(reqID, nil, status, code)
@@ -907,7 +944,12 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	if exec.Type != "system/protocol/execute" || !p.isConnectURI(uri) || op != "authenticate" {
 		return false // §4.2 / §6.5: anything else ends the session, no frame
 	}
-	oc := connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
+	var oc outcome
+	if onceWithoutAuthor(exec) { // AL-2: on every EXECUTE, authenticate included
+		oc = errOutcome(400, "invalid_request", "once with no author has no key")
+	} else {
+		oc = connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
+	}
 	requestID, _ := exec.Text("request_id")
 	if err := tio.writeResponse(NewEnvelope(MakeResponse(requestID, oc.status, oc.result), oc.included...), env.Name()); err != nil {
 		return false

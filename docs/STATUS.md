@@ -696,8 +696,8 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 862-check set `f216c639…` (2026-10-15, encrypted-session mode, the session in the core
-profile), **0F on all five** — `407P/339W/0F/116S` on four, `408P/338W/0F/116S` on `lean`; the other 41 at
+at the current 881-check set `d2237b05…` (2026-10-16, encrypted-session mode, the session in the core
+profile), **0F on all five** — `427P/338W/0F/116S` on four, `428P/337W/0F/116S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
@@ -713,6 +713,20 @@ why. Nothing is carried forward from an earlier pin.
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
 deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
+
+**Tier M1 went `862 · 0F` → `881 · 0F` on 2026-10-16, on a proposed revision it implements ahead of its fold.**
+Every response is now signed by its responder and names the request it answers, by a hash over the request's
+root and its `included` keys; a request carried on another party's session is verified on its own signature,
+runs under its own capability and carries its author's deadline; and a frame's wrapper is closed (an envelope
+holds only `root` and `included`, an entity directly in it only `type`, `data` and `content_hash`, and an empty
+`included` is written absent). Measured before the source change, `go` was `881 · 36F`, every one a new check or
+the closed wrapper refusing the `included: {}` it then wrote (as three of the other four did). M1 built it on all five and was
+re-measured: `881 · 0F`, `427P/338W/0F/116S` on four and `428P/337W/0F/116S` on `lean`, executed set
+`d2237b05…`, identical on all five. Against the 862 set: 20 checks added, all in `session_layer` and all PASS,
+and 1 removed (the session-authorship rule the revision deletes). Where the revision's text leaves a choice open,
+the five were aligned on one reading each, with a unit test per peer per reading, and the choices were reported
+upstream. A check enforced only on the receiving side waits behind one switch per peer until the revision
+folds, so a seat that has not built it yet is still heard on a secure channel.
 
 **Tier M1 went `856 · 0F` → `862 · 0F` on 2026-10-15, on two more rulings.** A capability field that records
 which grant a handler grant was minted under is renamed `minted_under`, and a capability carrying it is refused
@@ -853,7 +867,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Tier M1's five have a green report
-at the 862-check pin (2026-10-15), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+at the 881-check pin (2026-10-16), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes

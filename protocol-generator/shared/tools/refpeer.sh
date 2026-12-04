@@ -55,12 +55,20 @@ REFPEER_FLAG=""
 # plaintext. An oracle that knows -temporary-plaintext gets no flag for a session run and that
 # flag for a plaintext run; an older oracle keeps -session / nothing. A wrong spelling stops the
 # run with an unknown-flag error, which at least is loud.
+# Third generation (go 8dab8b9, 2026-10-16): -temporary-plaintext is gone too, so a binary that
+# declares neither flag (read from its own -h, never guessed) has the session as its only mode:
+# no flag for a session run, and a plaintext run is refused here rather than run as a session.
 _transport_flag() {  # $1 = binary
-  if grep -aq -- "temporary-plaintext" "$1" 2>/dev/null; then
+  _tf_help=$("$1" -h 2>&1 || true)
+  if printf '%s\n' "$_tf_help" | grep -q -- '^  -temporary-plaintext'; then
     [ "${SESSION:-0}" = 1 ] || printf '%s' "-temporary-plaintext"
-  else
+  elif printf '%s\n' "$_tf_help" | grep -q -- '^  -session$'; then
     [ "${SESSION:-0}" = 1 ] && printf '%s' "-session"
+  elif [ "${SESSION:-0}" != 1 ]; then
+    echo "refpeer: ERROR $1 has no plaintext mode (session only); run with SESSION=1" >&2
+    exit 3
   fi
+  return 0
 }
 REFPEER_LOG="${REFPEER_LOG:-/tmp/ref.err}"
 
@@ -80,7 +88,7 @@ refpeer_start() {
     exit 3
   fi
   echo "refpeer: starting $REFPEER" >&2
-  _REF_SESSION="$(_transport_flag "$REFPEER")"
+  _REF_SESSION="$(_transport_flag "$REFPEER")" || exit 3
   "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access $_REF_SESSION >/tmp/ref.out 2>"$REFPEER_LOG" &
   REF_PID=$!
 }
@@ -103,7 +111,7 @@ refpeer_wait() {
   while [ "$r" -lt 100 ]; do
     if grep -q "Ready to accept connections" "$REFPEER_LOG" 2>/dev/null; then
       REFPEER_FLAG="-reference-peer 127.0.0.1:$RPORT"
-      _VP_T="$(_transport_flag "${ORACLE:-$_ORACLE_DIR/validate-peer}")"
+      _VP_T="$(_transport_flag "${ORACLE:-$_ORACLE_DIR/validate-peer}")" || exit 3
       [ -n "$_VP_T" ] && REFPEER_FLAG="$REFPEER_FLAG $_VP_T"
       return 0
     fi

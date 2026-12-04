@@ -943,7 +943,7 @@ let answer (b : Session.t) rid =
 
 let pending_count (io : Transport.io) =
   Mutex.lock io.Transport.pending_mutex;
-  let n = Hashtbl.length io.Transport.pending in
+  let n = List.length io.Transport.pending in
   Mutex.unlock io.Transport.pending_mutex;
   n
 

@@ -27,7 +27,6 @@ type conn = {
      §6.11(c)): the timer belongs to the CALL, never to the session. *)
   mutable outbound_within :
     (Model.envelope -> float -> [ `Reply of Model.envelope | `Closed | `Timeout ]) option;
-  out_counter : int Atomic.t;               (* session-scoped outbound request_id counter *)
   (* Close-out B C-2: set once the session closed or failed and its system/connection
      entry was unbound, so a late `active` write cannot resurrect it. *)
   mutable ended : bool;
@@ -62,16 +61,16 @@ type t = {
    transport always constructs a session's conn with the real h. *)
 let new_conn ?(binding = String.make 32 '\000') () =
   { established = false; binding; remote_peer_id = None; remote_peer = None; remote_grant = None;
-    outbound = None; outbound_within = None; out_counter = Atomic.make 0; ended = false }
+    outbound = None; outbound_within = None; ended = false }
 
 let remote_hash (conn : conn) = Option.map (fun (e : Model.entity) -> e.Model.hash) conn.remote_peer
 
-(* A fresh outbound request_id for this connection, taken ATOMICALLY. It was an
-   increment and a separate read. Under OCaml 5.2 systhreads on one domain no poll
-   point sits between them, so it did not race here. go, haskell and lean had the same
-   shape, and there it DID race: two sub-dispatches sent one request_id, and one reply
-   reached the wrong caller (§6.11(b) cross-talk, 2026-10-01). Hardened, not fixed. *)
-let next_out_request_id conn = "out-" ^ string_of_int (Atomic.fetch_and_add conn.out_counter 1 + 1)
+(* A fresh outbound request_id: 16 random bytes, hex (carried-request DRAFT 3, F108: a
+   resend is a new request, so an id never repeats). It was "out-<n>" from a counter on
+   the CONNECTION, and a counter that restarts with each connection gives a resend after
+   a reconnect its first send's id -- and, with no expires_at, its first send's bytes, so
+   a kept answer to the first verifies on the second. [conn] is kept in the signature so
+   every caller names the session the id is for. Defined after [random_bytes] below. *)
 
 (* A handler outcome: status, result entity, and any protocol entities to bundle. *)
 type outcome = { status : int; result : Model.entity; included : (string * Model.entity) list }
@@ -84,6 +83,46 @@ let err ?message status code = { status; result = Wire.error_result ?message cod
 let random_bytes (n : int) : string =
   let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
   Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> Session.read_raw fd n)
+
+(* F108: the one request_id allocator every send path takes (outbound sub-dispatch, the
+   initiator's authenticate). *)
+let random_request_id () = Model.hex (random_bytes 16)
+let next_out_request_id (_ : conn) = random_request_id ()
+
+(* ── §3a: every response is signed and names its request (carried-request DRAFT 7) ──
+
+   [sign_response t ?request env] is the ONE place a response leaves this peer as a
+   responder: `request` (the envelope's NAME, [Model.envelope_name]) is set when the
+   envelope answered passed the whole receive boundary, and is ABSENT on every refusal
+   at or before it (such a refusal names nothing and ends nothing at the caller; it MAY
+   carry a salvaged request_id). Then a system/signature by our identity over the root's
+   content hash goes in `included`: target = the response root's content hash, signer =
+   our identity hash, algorithm = our key type. Every response: authenticate's, renew's,
+   every refusal, 503 session_closing, every handler result. The transport calls it on
+   every write of a response; [dispatch] itself stays a pure function of the request. *)
+let sign_response (t : t) ?(request : string option) (env : Model.envelope) : Model.envelope =
+  let root =
+    match request, env.Model.root.Model.data with
+    | Some name, Cbor.Map kvs ->
+        Model.make ~typ:env.Model.root.Model.typ
+          (Cbor.Map (List.filter (fun (k, _) -> k <> Cbor.Text "request") kvs @ [ (Cbor.Text "request", Cbor.Bytes name) ]))
+    | _ -> env.Model.root
+  in
+  let sgn = Identity.sign_entity t.identity root in
+  let inc = List.filter (fun (k, _) -> not (String.equal k sgn.Model.hash)) env.Model.included in
+  { Model.root; included = inc @ [ (sgn.Model.hash, sgn) ] }
+
+(* §3a, the caller's signature half: a system/signature in [env.included] over the
+   response root's content hash, by [responder] (its system/peer: signer = its content
+   hash), that verifies under its key. *)
+let response_signed_by ~(responder : Model.entity) (env : Model.envelope) : bool =
+  List.exists
+    (fun (_, (sg : Model.entity)) ->
+      String.equal sg.Model.typ "system/signature"
+      && Model.bytes_field sg "target" = Some env.Model.root.Model.hash
+      && Model.bytes_field sg "signer" = Some responder.Model.hash
+      && Identity.verify_signature sg responder)
+    env.Model.included
 
 (* ── grant construction (§4.4 / §5.4) ─────────────────────────────────────── *)
 
@@ -598,7 +637,8 @@ let verify_first_frame ~(expect : string) ~(binding : string) (env : Model.envel
 (* The initiator's `authenticate` EXECUTE (§4.6): no author, no capability; params the
    authenticate entity; `included` its system/peer, its session-proof (role
    "initiator", binding h) and the signature, plus [grant]'s carried entities. *)
-let authenticate_envelope ~(identity : Identity.t) ~(binding : string) ?(request_id = "authenticate")
+(* F108: [request_id] defaults to the one random allocator, never a constant. *)
+let authenticate_envelope ~(identity : Identity.t) ~(binding : string) ?(request_id = random_request_id ())
     ?(grant : (Model.entity * (string * Model.entity) list) option) () : Model.envelope =
   let auth =
     Model.make ~typ:"system/protocol/connect/authenticate"
@@ -2092,6 +2132,36 @@ let internal_error_response (env : Model.envelope) : Model.envelope option =
     { Model.root = Wire.make_response ~request_id ~status:500 ~result:(Wire.error_result "internal_error");
       included = [] }
 
+(* `once: true` asks for at-most-once (§4.2b). `once: false` asks for nothing. *)
+let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor.Bool true)
+
+(* Carried-request DRAFT 4+ §3 / §3a (F110, F114, F117): an EXECUTE whose fields do not
+   type as an EXECUTE -- a member the type declares, PRESENT with another type (an
+   integer `operation`, a text `expires_at`, a non-bool `once` ...). It decoded as an
+   entity and every hash bound, so it passed the receive boundary: it is refused at the
+   STRUCTURE step (400 invalid_request, before the signature's 401) and the refusal is
+   NAMED. An ABSENT member is not judged here; what its absence breaks is refused where
+   it breaks, as before. (Until K-29-1 an integer `operation` reached verify_request
+   and answered 401 -- go's oracle at 8dab8b9,
+   session_preadmission_refusal_names_only_an_established_envelope.) *)
+let execute_mistyped (exec : Model.entity) : bool =
+  let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
+  let is_text = function Cbor.Text _ -> true | _ -> false
+  and is_bytes = function Cbor.Bytes _ -> true | _ -> false
+  and is_uint = function Cbor.Uint _ -> true | _ -> false
+  and is_bool = function Cbor.Bool _ -> true | _ -> false in
+  List.exists (present_not is_text) [ "request_id"; "uri"; "operation"; "audience" ]
+  || List.exists (present_not is_bytes) [ "author"; "capability"; "deliver_token" ]
+  || present_not is_uint "expires_at"
+  || present_not is_bool "once"
+
+(* The request is the session peer's own (`author` = the identity the session
+   authenticated): protected by the channel on a secure binding (§4.2a replaced). *)
+let authored_by_session_peer (conn : conn) (exec : Model.entity) : bool =
+  match Model.field exec "author", remote_hash conn with
+  | Some (Cbor.Bytes a), Some r -> String.equal a r
+  | _ -> false
+
 (* [dispatch] runs the §6.5 dispatch chain. The [option] is kept for the caller's
    write decision and is now always [Some]: every inbound root reaching here is
    ANSWERED. *)
@@ -2131,8 +2201,26 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
     let uri = Option.value ~default:"" (Model.text_field exec "uri") in
     let outcome =
       try
-      if is_connect_uri t uri then
-        connect_handler t conn exec ~included:env.included
+      (* K-29-1 alignment AL-6: an EXECUTE whose members do not type is refused at the
+         STRUCTURE step, judged FIRST here -- after 503 session_closing (the transport's,
+         before dispatch) and BEFORE the address gate, so a mistyped `operation` whose
+         `uri` also fails the address gate answers 400 invalid_request, not the gate's
+         code. It reads no state, so the connect path is judged by it too. (Until the
+         alignment it sat after the address gate and the not-established 401.)
+         PLANT P-AL6: move it back below the address gate -> AL6b red. *)
+      if execute_mistyped exec then
+        err 400 "invalid_request" ~message:"a member the EXECUTE type declares, present with another type"
+      else if is_connect_uri t uri then begin
+        (* K-29-1 alignment AL-2: the structure step's "`once` with no `expires_at` or no
+           `author`" binds a system/protocol/connect operation too (renew, ping): 400
+           invalid_request, before the connect handler runs. (`once: false` is absent.)
+           PLANT P-AL2: drop this arm -> AL2a red (renew answers 200). *)
+        if once_set exec && Model.field exec "author" = None then
+          err 400 "invalid_request" ~message:"once on an EXECUTE with no author"
+        else if once_set exec && Model.field exec "expires_at" = None then
+          err 400 "invalid_request" ~message:"once with no expires_at"
+        else connect_handler t conn exec ~included:env.included
+      end
       else begin
         (* §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
            to sit inside the Req_allow arm, so a pre-establishment EXECUTE naming a FOREIGN
@@ -2197,27 +2285,54 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            reach [dispatch]. PLANT R8p (drop this arm) -> the R8 rows. *)
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
-        (* §4.2a 0.8.3.26 [MUST], as close-out B C-14 splits it: "An EXECUTE on a session
-           has no `author` and targets system/protocol/connect, or has `author` equal to
-           the session's peer." An `author` that is PRESENT and not the session's peer is
-           401 not_session_author, after the address gate and before the signature
-           check. A non-connect EXECUTE with NO `author` is 401 authentication_failed:
-           §5.2's signature step is what an absent author fails (until 2026-10-13 it was
-           not_session_author too). The connect path never reaches here. *)
+        (* Carried-request DRAFT 7 §3, §5.2's order: STRUCTURE, before the signature
+           (F110). It needs no signature to judge:
+             - a member present with another type: judged at the top of this function,
+               ahead of the address gate (AL-6);
+             - `once` with no `author` (it has no key, O-7) or no `expires_at` (§4.2b 1);
+             - an UNPROTECTED request with no `expires_at` (§4.2a replaced). On `ecs`,
+               the only binding this peer runs, unprotected = `author` is not the
+               session's peer: a CARRIED request.
+           This peer does not offer `once`, so it declares no `once_max_ms` and there is
+           no longest-lifetime arm. (Placed AFTER the not-established 401 above: before
+           the handshake there is no session peer to read `unprotected` against, and
+           §4.2's pre-authorization rule refuses every non-connect EXECUTE.) *)
+        else if once_set exec && Model.field exec "author" = None then
+          err 400 "invalid_request" ~message:"once on an EXECUTE with no author"
+        else if once_set exec && Model.field exec "expires_at" = None then
+          err 400 "invalid_request" ~message:"once with no expires_at"
+        else if Model.field exec "author" <> None && not (authored_by_session_peer conn exec)
+                && Model.field exec "expires_at" = None then
+          err 400 "invalid_request" ~message:"an unprotected (carried) request carries expires_at"
+        (* A non-connect EXECUTE with NO `author` is 401 authentication_failed: §5.2's
+           signature step is what an absent author fails (close-out B C-14). The
+           connect path never reaches here.
+
+           DELETED (carried-request DRAFT 7, §4.2a replaced): 0.8.3.26's 401
+           not_session_author. An authored EXECUTE on a session is verified on its own
+           author, capability, audience and signature, whoever sent it, and a CARRIED
+           one runs under its OWN `capability` and nothing else: the caller's capability
+           below is the request's `capability` resolved in its own `included`, and
+           verify_request's leaf grantee == author refuses a carrier's grant. Nothing on
+           this path reads the session's grant, the floor or the session peer's policy
+           entry. *)
         else if Model.field exec "author" = None then
           err 401 "authentication_failed" ~message:"no author on a non-connect EXECUTE"
-        else if (match Model.field exec "author" with
-                 | Some (Cbor.Bytes a) -> remote_hash conn <> Some a
-                 | Some _ | None -> true) then
-          err 401 "not_session_author" ~message:"author is not the session's peer"
         else
         (* S-5's pinned order: chain, scope and expiry (403) -> revocation of every link
            (403). verify_request decides the chain and reports the time; the
            expiry codes are answered AFTER check_permission, and revocation after them. *)
         let temporal_refusal = ref None in
-        match Capability.verify_request ~local_peer:t.local_peer ~store:t.store env with
+        let deadline_passed =
+          match Model.uint_field exec "expires_at" with
+          | Some e -> Capability.request_expired ~now:(now_ms ()) e
+          | None -> false
+        in
+        match Capability.verify_request ~deadline_passed ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
+        (* §5.2's order: the author's deadline, immediately after the signature. *)
+        | Capability.Req_request_expired -> err 403 "request_expired"
         | Capability.Req_authz_deny -> err 403 "capability_denied"
         | Capability.Req_chain_too_deep -> err 400 "chain_depth_exceeded"
         | (Capability.Req_allow | Capability.Req_expired | Capability.Req_not_yet_valid) as verdict -> (
@@ -2296,6 +2411,12 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                           in
                           match own_grant with
                           | Error refusal -> refusal
+                          (* §5.2's order, the `once` step LAST, after every refusal that
+                             could stop the handler (§4.2b item 2): this peer does not offer
+                             `once`, so it refuses it -- never runs it as if absent. After
+                             check_permission and the handler grant, so every 501 follows
+                             check_permission (0.8.3.26 §3.3). *)
+                          | Ok _ when once_set exec -> err 501 "once_unsupported" ~message:"this peer does not offer once"
                           | Ok own_grant ->
                           match strip_local t pattern with
                           (* §6.3 needs the caller's capability and the OWNING

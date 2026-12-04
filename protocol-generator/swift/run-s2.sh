@@ -28,6 +28,30 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 436 -> 443 (2026-10-16, K-29-1 alignment round — one cohort reading per split point):
+# +7 AlignK29Tests: testAL1DeadlineBeforeTheChainStep (403 request_expired before 401
+# unresolvable_grantee x2 and 400 chain_depth_exceeded; a bad signature still 401),
+# testAL2OnceWithNoAuthorOnRenew (renew + once:true -> 400, signed and named; once:false absent),
+# testAL3BoundaryFailingResponseIsDiscarded (7 boundary failures of a signed, named response:
+# no frame back, timeout, counted), testAL4RoutedByRequestIDAndName, testAL5OnlyARootSignatureCounts,
+# testAL6MistypedOnAClosingSession (503 first), testAL6MistypedBeforeTheAddressGate (400
+# invalid_request, not invalid_path). AL-1..AL-6 green from the start; plants Q1-Q6b (listed in
+# the file's header) each reddened its row. AL-7 changed in place: TypeRegistryTests pins
+# execute (+audience, system/peer-id?), hello and authenticate (+once_max_ms) at the candidate
+# oracle's render — red before the TypeRegistry.swift change.
+# RAISED 408 -> 436 (2026-10-16, K-29-1: the carried-request proposal at DRAFT 7, `ecs` only).
+# The suite was 413 before the carry. +20 CarriedRequestDraft7Tests (the name KAT and the
+# length-first order; F121's closed wrapper, the width rule, F119/F118 and the binding — each
+# refused with no `request`; every response signed and named past the boundary, 503
+# session_closing included; the broken copy; §5.2's new order and `once` last; the carried
+# request on its own capability; the caller and F113's fold trigger, OFF and ON; the F122
+# encoder; (a2)'s mid-frame end). +2 RequestIDTests (F108: a resend on a new connection, and
+# dispatch-outbound's id fresh rather than derived; the server-id row rewritten onto
+# Wire.freshRequestID). +1 TypeRegistryTests (execute / execute/response pinned, byte-identical
+# to the go and haskell spike renders). Changed in place: SessionConnectTests' two
+# not_session_author rows (now 400 invalid_request, a carried request with no expires_at),
+# DepthBoundTests' envelope-level positive control (moved into `included` — an unknown envelope
+# key is refused by F121), ScopeAlgebraTests' three truncation rows (`.endedMidFrame`).
 # RAISED 398 -> 408 (2026-10-13, M1 session alignment — three cohort readings of 0.8.3.26):
 # +10 SessionAlignTests. A1 exactly one session proof (§4.6 step 1, §4.7): two proofs, one valid
 # -> 401 authentication_failed; zero -> 401; one -> established; the initiator refuses a first
@@ -240,7 +264,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-408}"
+FLOOR="${SWIFT_TEST_FLOOR:-443}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -175,6 +175,10 @@ public enum TypeRegistry {
             ("hash_formats", opt(arrayOf(spString))),
             ("key_types", opt(arrayOf(spString))),
             ("grant", opt(ref("system/capability/grant"))),
+            // Carried-request §4.2b item 7 (DRAFT 2 F103; K-29-1 AL-7): the at-most-once window
+            // a seat offers. Declared in the type; this peer does not offer `once`, so it never
+            // sends a value.
+            ("once_max_ms", opt(ref("primitive/uint"))),
         ]),
         TypeDef(name: "system/protocol/connect/hello", fields: [
             ("peer_id", ref("system/peer-id")),
@@ -183,6 +187,8 @@ public enum TypeRegistry {
             ("hash_formats", opt(arrayOf(spString))),
             ("key_types", opt(arrayOf(spString))),
             ("skew_ms", opt(ref("primitive/uint"))),
+            // Carried-request §4.2b item 7 (K-29-1 AL-7), as on `authenticate`. Never sent.
+            ("once_max_ms", opt(ref("primitive/uint"))),
         ]),
         TypeDef(name: "system/protocol/connect/session-proof", fields: [
             ("role", ref("primitive/string")),
@@ -209,12 +215,24 @@ public enum TypeRegistry {
             ("deliver_token", opt(ref("system/hash"))),
             ("durability_request", opt(ref("system/durability-request"))),
             ("resource", opt(ref("system/protocol/resource-target"))),
+            // Carried-request §3, §6 (post-0.8.3.26 proposal A, DRAFT 7): the author's signed
+            // deadline (ms since the epoch) and its at-most-once request.
+            ("expires_at", opt(ref("primitive/uint"))),
+            ("once", opt(ref("primitive/bool"))),
+            // §3.2 (0.8.3.26): the peer the request is for — REQUIRED with `author`, judged at the
+            // address gate, and until K-29-1 AL-7 absent from the served declaration. The type is
+            // the candidate oracle's render (`system/peer-id`, optional), not the brief's
+            // `primitive/string`: those shapes are the spec's type definitions.
+            ("audience", opt(ref("system/peer-id"))),
         ]),
         TypeDef(name: "system/protocol/execute/response", fields: [
             ("request_id", ref("primitive/string")),
             ("result", ref("core/entity")),
             ("status", ref("primitive/uint")),
             ("durability", opt(ref("system/durability-result"))),
+            // Carried-request §3a (DRAFT 6/7): the NAME of the envelope answered. Optional in
+            // the type: a refusal at or before the receive boundary names nothing.
+            ("request", opt(ref("system/hash"))),
         ]),
         TypeDef(name: "system/protocol/resource-target", fields: [
             ("targets", arrayOf(spTreePath)),

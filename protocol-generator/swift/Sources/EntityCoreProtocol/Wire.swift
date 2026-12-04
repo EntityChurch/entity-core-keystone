@@ -12,6 +12,8 @@
 // map keyed by content-hash BYTE STRINGS (bstr keys), carrying capabilities,
 // identities, signatures, and any entity referenced by root data fields.
 
+import Crypto
+
 // MARK: - Envelope (§3.1)
 
 /// A decoded wire envelope. `root` is the primary entity (EXECUTE or
@@ -30,6 +32,13 @@ public struct Envelope: Sendable {
 
     /// Look up an included entity by content_hash bytes.
     public func included(_ hash: [UInt8]) -> Entity? { included[HashKey(hash)] }
+
+    /// The envelope's NAME (carried-request DRAFT 6/7 §3a, `Wire.requestName`). Meaningful
+    /// only for an envelope `Wire.decodeEnvelope` accepted, where every listed hash binds and
+    /// the wrapper carries nothing else — then one name is one envelope.
+    public var name: [UInt8] {
+        Wire.requestName(rootHash: root.contentHash ?? [], includedKeys: included.keys.map { $0.bytes })
+    }
 }
 
 public enum Wire {
@@ -105,67 +114,182 @@ public enum Wire {
         return rid
     }
 
+    /// The receive boundary's envelope parse (§3.1; carried-request DRAFT 7 §3.1, §3a, §6.3
+    /// `put` step 1). Every failure here is refused BEFORE admission, and its refusal names NO
+    /// `request` (§3a: each can be made from an honest request by anyone on the path). In order:
+    ///
+    /// 1. **Decode** (`CBOR.decode`): bytes that do not decode → 400 `invalid_request`; that do
+    ///    and are not canonical, any member at any depth → 400 `non_canonical_ecf`.
+    /// 2. **The wire wrapper is closed (F121).** The envelope map holds `root` and, when it has
+    ///    entries, `included`, and nothing else; every entity map DIRECTLY in it (the root, each
+    ///    `included` value) holds exactly `type`, `data`, `content_hash`. Keys are matched on
+    ///    their ENCODED form — a byte string or integer spelling `root` is not `root`. A key
+    ///    count on map heads, never applied below the wrapper: a value held in `data` is
+    ///    content, open as content. `included: {}` is refused (DRAFT 7: `included` is present
+    ///    only when it has entries). → 400 `invalid_request`.
+    /// 3. **Each is a `core/entity`** (put step 1): a NON-EMPTY text `type`, and a byte-string
+    ///    `content_hash` (F119: a root with no `content_hash` is not an entity, never run).
+    ///    → 400 `invalid_request`.
+    /// 4. **The hash's format — the DRAFT 7 width rule** (`hashForm`), for every
+    ///    `content_hash` and every `included` key.
+    /// 5. **Binding**: a `content_hash` that is not the hash recomputed over `{type, data}`, or
+    ///    an `included` key that is not its entity's hash → 400 `hash_mismatch`.
+    ///
+    /// Only an envelope that passes all five is NAMED (`Envelope.name`, `Wire.requestName`).
+    /// The root's `type` of a frame the strict decoder rejected, read liberally (as
+    /// `salvageRequestID` reads the id) — so a caller can DISCARD a response that fails the
+    /// receive boundary instead of answering it. Nothing else is read out of the frame.
+    public static func salvageRootType(_ bytes: [UInt8]) -> String? {
+        guard let v = try? CBOR.decodeAllowingTags(bytes) else { return nil }
+        return v.mapValue("root")?.mapValue("type")?.textValue
+    }
+
     public static func decodeEnvelope(_ bytes: [UInt8]) throws(CodecError) -> Envelope {
         let value = try CBOR.decode(bytes)
-        guard case .map = value, let rootVal = value.mapValue("root") else {
-            throw .malformed("envelope missing root")
-        }
-        // Decode envelope bytes into `Envelope`. The root entity and each included entity
-        // are decoded; every non-canonical member is refused by the codec (`CBOR.decode`).
-        let root = try entityFromValue(rootVal)
-        _ = try admitReceived(root)
-        var included: [HashKey: Entity] = [:]
-        if let inc = value.mapValue("included"), case let .map(pairs) = inc {
-            for pair in pairs {
-                guard case let .bytes(key) = pair.key else { throw .malformed("included key not bytes") }
-                let e = try entityFromValue(pair.value)
-                let computed = try admitReceived(e)
-                // §3.1 key != content_hash — §1.8's resolution-integrity obligation,
-                // mechanism (a) "bind the key": refuse the entry whose key is not
-                // content_hash({type, data}) of the entity under it, which fails the
-                // envelope closed at ONE site. §5.2a's code for this arm is
-                // `hash_mismatch`, not the structural `invalid_request` beside it.
-                //
-                // THE KEY IS BOUND TO THE RECOMPUTED HASH, NOT TO THE CARRIED ONE. Until
-                // 2026-10-01 this compared the key with the entity's CARRIED
-                // `content_hash` and never recomputed either, so an entry whose key and
-                // carried hash agreed with each other but not with its `{type, data}`
-                // was admitted — and the chain verifier finds a link's signature BY that
-                // carried hash, so a genuine signature over a real capability vouched
-                // for edited `grants`. `HashFormatTests` drives it.
-                if !computed.elementsEqual(key) {
-                    throw .hashMismatch("included map key != content_hash({type, data})")
-                }
-                included[HashKey(key)] = e
+        // 2. the closed wrapper (F121), checked whole before anything is read out of it.
+        guard case let .map(top) = value else { throw .malformed("envelope is not a map") }
+        var rootVal: CBORValue?
+        var incPairs: [(key: CBORValue, value: CBORValue)] = []
+        for pair in top {
+            switch pair.key {
+            case .text("root"): rootVal = pair.value
+            case .text("included"):
+                guard case let .map(ip) = pair.value else { throw .malformed("envelope: included is not a map") }
+                guard !ip.isEmpty else { throw .malformed("envelope: included present with no entries (DRAFT 7)") }
+                incPairs = ip
+            default: throw .malformed("envelope: a key the wire wrapper does not define (F121)")
             }
         }
+        guard let rootV = rootVal else { throw .malformed("envelope missing root") }
+        try closedEntityShape(rootV)
+        for pair in incPairs { try closedEntityShape(pair.value) }
+        // 3–5 for the root, then for each included entry.
+        let root = try wireEntity(rootV)
+        var included: [HashKey: Entity] = [:]
+        for pair in incPairs {
+            guard case let .bytes(key) = pair.key else { throw .malformed("included key not bytes") }
+            try hashForm(key)
+            let e = try wireEntity(pair.value)
+            // §3.1 key != content_hash — §1.8's resolution-integrity obligation, mechanism (a)
+            // "bind the key": the entry whose key is not content_hash({type, data}) of the entity
+            // under it fails the envelope closed at ONE site, `hash_mismatch` (§5.2a). The key is
+            // compared with the RECOMPUTED hash (`wireEntity` bound the carried one to it), so an
+            // entry whose key and carried hash agree with each other but not with its
+            // `{type, data}` is refused — `HashFormatTests` drives it.
+            guard let bound = e.contentHash, bound.elementsEqual(key) else {
+                throw .hashMismatch("included map key != content_hash({type, data})")
+            }
+            included[HashKey(key)] = e
+        }
         return Envelope(root: root, included: included)
+    }
+
+    /// F121's entity half: a map holding exactly the three text keys `type`, `data`,
+    /// `content_hash` — counted on the map head, never a pass over `data`. A missing
+    /// `content_hash` fails here too (F119), and so does any fourth key.
+    static func closedEntityShape(_ v: CBORValue) throws(CodecError) {
+        guard case let .map(pairs) = v else { throw .malformed("envelope: an entity is not a map") }
+        var seen = Set<String>()
+        for pair in pairs {
+            guard case let .text(k) = pair.key, k == "type" || k == "data" || k == "content_hash" else {
+                throw .malformed("envelope: an entity map holds a key beside type, data, content_hash (F121)")
+            }
+            seen.insert(k)
+        }
+        guard seen.count == 3 else {
+            throw .malformed("envelope: an entity map lacks type, data or content_hash (F119)")
+        }
+    }
+
+    /// One entity of the wire wrapper, after `closedEntityShape`: put step 1's `core/entity`
+    /// test (a non-empty text `type`; a byte-string `content_hash`), the width rule on that
+    /// hash, then the binding (`admitReceived`). The entity's `contentHash` is the carried
+    /// one, proven equal to the recomputed one.
+    static func wireEntity(_ v: CBORValue) throws(CodecError) -> Entity {
+        guard let t = v.mapValue("type")?.textValue, !t.isEmpty else {
+            throw .malformed("entity: type absent, not text, or empty")
+        }
+        guard let ch = v.mapValue("content_hash")?.bytesValue else {
+            throw .malformed("entity: content_hash absent or not a byte string (F119)")
+        }
+        try hashForm(ch)
+        let e = Entity(type: t, data: v.mapValue("data") ?? .null, contentHash: ch)
+        _ = try admitReceived(e)
+        return e
+    }
+
+    /// The DRAFT 7 width rule (§6.3 `put` step 1, §1.2) on one `system/hash`. A length is
+    /// checked only against a code this peer RUNS:
+    ///
+    /// * does not decode — empty, a truncated varint, a NON-MINIMAL varint (`0x80 0x00`), or
+    ///   a format code with an empty digest → `.malformed` → 400 `invalid_request`;
+    /// * a code this peer does not run (anything but `0x00`, reserved or unallocated),
+    ///   WHATEVER ITS LENGTH → 400 `unsupported_content_hash_format` (a reserved code's width
+    ///   in the §1.2 table is an earmark, not a fact about the code);
+    /// * `0x00` at a total length other than 33 → 400 `invalid_request`.
+    static func hashForm(_ h: [UInt8]) throws(CodecError) {
+        let decoded: (value: UInt64, next: Int)
+        do { decoded = try Varint.decode(h, at: 0) } catch {
+            throw .malformed("hash: does not decode (empty, truncated or non-minimal varint)")
+        }
+        guard decoded.next < h.count else { throw .malformed("hash: empty digest") }
+        guard decoded.value == 0x00 else { throw .unsupportedHashFormat(decoded.value) }
+        guard h.count == 33 else { throw .malformed("hash: wrong length for ecfv1-sha256") }
+    }
+
+    /// Carried-request DRAFT 6/7 §3a — a request's NAME, carried as `request` by every response
+    /// to it that passed the receive boundary, and matched by the caller:
+    ///
+    ///     0x00 ‖ SHA-256( ECF( [ root.content_hash, k_1, …, k_n ] ) )
+    ///
+    /// an ECF definite-length array of byte strings: the root's `content_hash` as carried
+    /// (which `decodeEnvelope` proved equal to the recomputed hash), then every `included` key
+    /// in ECF §1.3 order — by ENCODED length first, then bytewise on the encoded bytes. It
+    /// reuses the hashes the envelope carries: one SHA-256 over a few dozen bytes per entity,
+    /// never a second pass over content. ONE function, shared by the caller and the responder.
+    public static func requestName(rootHash: [UInt8], includedKeys: [[UInt8]]) -> [UInt8] {
+        [0x00] + Array(SHA256.hash(data: requestNamePreimage(rootHash: rootHash, includedKeys: includedKeys)))
+    }
+
+    /// The ECF array `requestName` hashes (exposed for the known-answer test).
+    static func requestNamePreimage(rootHash: [UInt8], includedKeys: [[UInt8]]) -> [UInt8] {
+        let keyed: [(enc: [UInt8], key: [UInt8])] = includedKeys.map { k in ((try? CBOR.encode(.bytes(k))) ?? k, k) }
+        let sorted = keyed.sorted { a, b in
+            if a.enc.count != b.enc.count { return a.enc.count < b.enc.count }
+            return a.enc.lexicographicallyPrecedes(b.enc)
+        }
+        let arr: CBORValue = .array([.bytes(rootHash)] + sorted.map { .bytes($0.key) })
+        return (try? CBOR.encode(arr)) ?? []
+    }
+
+    /// Carried-request §3 / §3a (F110, F114, F117): an EXECUTE root whose fields do not type
+    /// — a member this peer reads, present with another type. Structure is the order's first
+    /// step after the address gate; such an envelope has passed the receive boundary, so its
+    /// refusal (400 `invalid_request`) NAMES it. An ABSENT member is not judged here: dispatch
+    /// refuses what its absence breaks.
+    public static func executeMistyped(_ root: Entity) -> Bool {
+        guard root.type == executeType else { return false }
+        let d = root.data
+        guard case .map = d else { return true }
+        for k in ["request_id", "uri", "operation", "audience"] {
+            if let v = d.mapValue(k), v.textValue == nil { return true }
+        }
+        for k in ["author", "capability", "deliver_token"] {
+            if let v = d.mapValue(k), v.bytesValue == nil { return true }
+        }
+        if let v = d.mapValue("expires_at"), v.uintValue == nil { return true }
+        if let v = d.mapValue("once"), Capability.boolValue(v) == nil { return true }
+        return false
     }
 
     /// §1.8 item 1, "validate on receipt", for an entity received AS AN ENTITY (the
     /// root, every `included` entry). Answers the recomputed `content_hash({type, data})`.
     ///
-    /// Order, and why (§1.2, 0.8.3.8/.12 — R-e):
-    ///
-    /// 1. A carried `content_hash` whose FORMAT is a well-formed varint naming any code
-    ///    other than `0x00` is `.unsupportedHashFormat` → 400
-    ///    `unsupported_content_hash_format`. *"What is emitted and refused is a CODE in
-    ///    an address"*: nothing was mis-hashed — the address names an algorithm this
-    ///    peer does not recompute at ingest — so `hash_mismatch` would send the caller
-    ///    to the wrong remedy. `0x00` is the only code recomputed here; `0x01` is
-    ///    Validated ("MAY support") and is refused with the defined code rather than
-    ///    mis-reported. Decided BEFORE the recompute.
-    /// 2. The format is a VARINT (§1.2), decoded with the codec — never "the first
-    ///    byte". A malformed one (`0x80`, truncated) is not "a code we do not run"; it
-    ///    cannot bind, and falls through to the mismatch below.
-    /// 3. A supported format whose digest is wrong is `.hashMismatch` → 400
-    ///    `hash_mismatch` (§1.8's table: MUST, both surfaces).
-    ///
-    /// An entity carrying NO `content_hash` is not checked here: an `included` entry is
-    /// then bound by its KEY (the caller compares the key with the value answered), and
-    /// the root keeps `verify_request` step 1's handling. The precedence of these
-    /// refusals against OTHER failures is §4.7's refusal order, held with R-f; the
-    /// code for the single-failure input is not held.
+    /// Reached on the wire only after `hashForm` has admitted the carried hash's FORMAT (a
+    /// code this peer does not run is refused there, whatever its length — DRAFT 7), so what
+    /// remains is the binding: a supported format whose digest is wrong is `.hashMismatch`
+    /// → 400 `hash_mismatch` (§1.8's table: MUST, both surfaces). The code check below is a
+    /// backstop for a direct caller.
     static func admitReceived(_ e: Entity) throws(CodecError) -> [UInt8] {
         let computed = try ContentHash.contentHash(formatCode: 0x00, type: e.type, data: e.data)
         guard let carried = e.contentHash else { return computed }
@@ -176,6 +300,62 @@ public enum Wire {
             throw .hashMismatch("content_hash != content_hash({type, data})")
         }
         return computed
+    }
+
+    // MARK: §3a — every response signed and named (carried-request DRAFT 2–7)
+
+    /// Seal an EXECUTE_RESPONSE for the wire (§3a): `request` (the NAME of the envelope it
+    /// answers, `nil` for a refusal at or before the receive boundary, which names nothing) is
+    /// written into the root's data, and a `system/signature` by `signer` over the resulting
+    /// root's content hash is appended to `included`. Every response this peer sends goes
+    /// through here: handler results, `authenticate`'s and `renew`'s, every refusal,
+    /// `503 session_closing`.
+    public static func sealResponse(root: BuiltEntity, included: [BuiltEntity], request: [UInt8]?,
+                                    signer: Identity) throws(CodecError) -> [UInt8] {
+        var sealed = root
+        if let r = request, case let .map(pairs) = root.data {
+            var p = pairs.filter { if case .text("request") = $0.key { return false } else { return true } }
+            p.append((key: .text("request"), value: .bytes(r)))
+            sealed = try Model.make(type: root.type, data: .map(p))
+        }
+        let sig = try signer.signatureEntity(target: sealed.hash)
+        return try encodeEnvelope(root: sealed, included: included + [sig])
+    }
+
+    /// §3a, the caller's half — does `env` carry a signature over its root by the holder of
+    /// `publicKey` (whose identity hash is `signerHash`) that verifies? A `system/signature` in
+    /// `included` whose `target` is the root's content hash, whose `signer` is `signerHash`,
+    /// and whose bytes verify under the key.
+    public static func responseSigned(_ env: Envelope, signerHash: [UInt8], publicKey: [UInt8]) -> Bool {
+        guard let rh = env.root.contentHash else { return false }
+        return env.included.values.contains { s in
+            guard s.type == "system/signature",
+                  let t = s.data.bytesAt("target"), t.elementsEqual(rh),
+                  let signer = s.data.bytesAt("signer"), signer.elementsEqual(signerHash),
+                  let sb = s.data.bytesAt("signature") else { return false }
+            return Signing.verify(publicKey: publicKey, message: rh, signature: sb)
+        }
+    }
+
+    /// Does `env` carry ANY `system/signature` over its root (by anyone)? Emit-first's
+    /// discriminator (F113): a response carrying a root signature or `request` is held to §3a
+    /// in full; one carrying neither is a seat that has not built §3a. A signature in
+    /// `included` over something else (an `authenticate` grant's token) is not a signature
+    /// over the response.
+    public static func carriesRootSignature(_ env: Envelope) -> Bool {
+        guard let rh = env.root.contentHash else { return false }
+        return env.included.values.contains { s in
+            s.type == "system/signature" && (s.data.bytesAt("target")?.elementsEqual(rh) ?? false)
+        }
+    }
+
+    /// A fresh `request_id`: 16 random bytes, hex (F108, carried-request DRAFT 3 §4.2a — a
+    /// resend is a new request). Every allocator in this peer, client and outbound, calls
+    /// this; none keeps a per-connection counter, which restarts with each connection and so
+    /// repeats an id across a reconnect.
+    public static func freshRequestID() -> String {
+        var g = SystemRandomNumberGenerator()
+        return Hex.encode((0..<16).map { _ in UInt8.random(in: 0...255, using: &g) })
     }
 
     /// Map a pre-admission failure to the (status, code) §4.11 (0.8.2.25) assigns its
@@ -239,7 +419,8 @@ public enum Wire {
     public static func buildExecute(
         requestID: String, uri: String, operation: String,
         params: BuiltEntity, author: [UInt8]? = nil, capability: [UInt8]? = nil,
-        resourceTargets: [String]? = nil, audience: String? = nil
+        resourceTargets: [String]? = nil, audience: String? = nil,
+        expiresAt: UInt64? = nil, once: Bool? = nil
     ) throws(CodecError) -> BuiltEntity {
         var fields: [(String, CBORValue)] = [
             ("request_id", .text(requestID)),
@@ -253,6 +434,10 @@ public enum Wire {
         if let a = author { fields.append(("author", .bytes(a))) }
         if let c = capability { fields.append(("capability", .bytes(c))) }
         if let a = audience { fields.append(("audience", .text(a))) }
+        // Carried-request §3 / §6: the author's deadline, and at-most-once (never sent by this
+        // peer, which offers no `once`; tests drive the refusals with it).
+        if let e = expiresAt { fields.append(("expires_at", .uint(e))) }
+        if let o = once { fields.append(("once", .bool(o))) }
         return try Model.make(type: executeType, data: orderedExecuteData(fields))
     }
 

@@ -137,29 +137,152 @@ structure Envelope where
 def includedGet (env : Envelope) (h : ByteArray) : Option Entity :=
   (env.included.find? (fun ke => baEq ke.1 h)).map (·.2)
 
-/-- Serialize an envelope to its wire `Value` (§3.1: `included` keyed by hash). -/
-def envelopeToCbor (env : Envelope) : Value :=
-  .map [(.text "root", toCbor env.root),
-        (.text "included", .map (env.included.map (fun ke => (.bytes ke.1, toCbor ke.2))))]
+/-- Serialize an envelope to its wire `Value` (§3.1: `included` keyed by hash).
 
-/-- Parse an envelope; the `included` key MUST equal each entity's content_hash. -/
+Carried-request DRAFT 7 (F121, F122): `included` is written ONLY when it has entries.
+`{root}` and `{root, included: {}}` are two envelopes with one name, so a receiver refuses
+the second, and this encoder — the one every send path goes through (requests, responses,
+session operations, the responder's first frame, outbound dispatch) — never writes it.
+A key repeated in the list is written once (`included` is a map). -/
+def envelopeToCbor (env : Envelope) : Value :=
+  let inc := env.included.foldl (fun (acc : List (ByteArray × Entity)) ke =>
+    if acc.any (fun x => baEq x.1 ke.1) then acc else acc ++ [ke]) []
+  .map ((.text "root", toCbor env.root) ::
+        (if inc.isEmpty then []
+         else [(.text "included", .map (inc.map (fun ke => (.bytes ke.1, toCbor ke.2))))]))
+
+/-- The DRAFT 7 width rule (§6.3 `put` step 1, §1.2) on one `system/hash` at the wire
+wrapper: a length is checked only against a code this peer runs.
+- does not decode (empty, a truncated varint, a NON-MINIMAL varint such as `0x80 0x00`,
+  or a format code with an EMPTY digest) → `malformed` (`400 invalid_request`);
+- a code this peer does not run (anything but `0x00`, reserved or unallocated), whatever
+  its length → `unsupportedHashFormat` (`400 unsupported_content_hash_format`);
+- `0x00` with a digest that is not 32 bytes → `malformed` (`400 invalid_request`). -/
+def wireHashForm (h : ByteArray) : Except EnvelopeRefusal Unit :=
+  match EntityCore.Codec.Varint.varintDecode h with
+  | none => .error .malformed
+  | some (code, n) =>
+    if h.size ≤ n then .error .malformed
+    else if code != 0x00 then .error .unsupportedHashFormat
+    else if h.size != n + 32 then .error .malformed
+    else .ok ()
+
+/-- The text keys of a wire map, in order; `none` when any key is not a TEXT string
+(keys are matched on their encoded bytes: a byte string or an integer spelling `root`
+is not `root`). -/
+def wireTextKeys (kvs : List (Value × Value)) : Option (List String) :=
+  kvs.foldr (fun kv acc => match kv.1, acc with
+    | .text k, some r => some (k :: r)
+    | _, _ => none) (some [])
+
+/-- One entity map DIRECTLY in the wire wrapper (the root, or an `included` value) holds
+exactly `{type, data, content_hash}` (F121). A key count and name test on the map head,
+never applied to anything inside `data`. -/
+def wireEntityShape (v : Value) : Bool :=
+  match v with
+  | .map kvs =>
+    kvs.length == 3 && (match wireTextKeys kvs with
+      | some ks => ks.contains "type" && ks.contains "data" && ks.contains "content_hash"
+      | none => false)
+  | _ => false
+
+/-- One wire entity after its shape check: §6.3 `put` step 1's `core/entity` test (a
+NON-EMPTY text `type`, `data`, a byte-string `content_hash`; F119: no `content_hash` is
+`invalid_request`, never computed for the sender and never run), the width rule on its
+`content_hash`, then binding (`hash_mismatch` when the carried hash is not the one
+recomputed over `{type, data}`). -/
+def wireEntityE (v : Value) : Except EnvelopeRefusal Entity := do
+  let typ ← match mapGet v "type" with
+    | some (.text t) => if t.isEmpty then .error .malformed else .ok t
+    | _ => .error .malformed
+  let d ← match mapGet v "data" with
+    | some d => .ok d
+    | none => .error .malformed
+  let h ← match mapGet v "content_hash" with
+    | some (.bytes h) => .ok h
+    | _ => .error .malformed
+  wireHashForm h
+  let e := make typ d
+  if baEq h e.hash then .ok e else .error .hashMismatch
+
+/-- The receive boundary's envelope parse (§3.1; carried-request DRAFT 7 §3.1, §3a, §6.3
+`put` step 1). Every refusal here is made before admission, and its response names NO
+`request`: each is something anyone on the path can make from an honest request. In
+order (tools/spike/k29/DESIGN.md steps 2–5):
+
+1. **The wire wrapper is closed (F121).** The envelope map's keys are exactly `{root}` or
+   `{root, included}`; `included`, when present, is a map with at least one entry, every
+   key a byte string; every entity map directly in the envelope holds exactly
+   `{type, data, content_hash}`. → `malformed` (`400 invalid_request`).
+2. **The root is a `core/entity`** (F119) → `malformed`.
+3. **The width rule** on the root's `content_hash` and on each `included` key and value.
+4. **Binding**: the root's or an entry's `content_hash` is not its recomputed hash, or an
+   `included` key is not its entity's hash → `hashMismatch` (`400 hash_mismatch`).
+
+Only an envelope that passes all of it is named (`envelopeName`). -/
 def envelopeOfCborE (v : Value) : Except EnvelopeRefusal Envelope := do
+  let kvs ← match v with
+    | .map kvs => .ok kvs
+    | _ => .error .malformed
+  let keys ← match wireTextKeys kvs with
+    | some ks => .ok ks
+    | none => .error .malformed
+  if !(keys.all (fun k => k == "root" || k == "included")) || !(keys.contains "root") then
+    .error .malformed
   let rootV ← match mapGet v "root" with
     | some r => .ok r
     | none => .error .malformed
-  let root ← ofCborE rootV
-  let included ← match mapGet v "included" with
-    | some (.map kvs) =>
-        kvs.foldrM (fun kv acc =>
-          match kv.1 with
-          | .bytes h => do
-              let e ← ofCborE kv.2
-              -- §3.1: the included key MUST equal the entity's content_hash.
-              if baEq h e.hash then .ok ((h, e) :: acc) else .error .hashMismatch
-          | _ => .error .malformed) []
+  let incKvs ← match mapGet v "included" with
     | none => .ok []
+    | some (.map []) => .error .malformed          -- DRAFT 7: `included: {}` is refused
+    | some (.map ikvs) => .ok ikvs
     | some _ => .error .malformed
+  if !(wireEntityShape rootV) then .error .malformed
+  if !(incKvs.all (fun kv => (match kv.1 with | .bytes _ => true | _ => false) && wireEntityShape kv.2)) then
+    .error .malformed
+  let root ← wireEntityE rootV
+  let included ← incKvs.foldrM (fun kv acc =>
+    match kv.1 with
+    | .bytes h => do
+        wireHashForm h
+        let e ← wireEntityE kv.2
+        -- §3.1: the included key MUST equal the entity's content_hash.
+        if baEq h e.hash then .ok ((h, e) :: acc) else .error .hashMismatch
+    | _ => .error .malformed) []
   .ok { root, included }
+
+/-- ECF §1.3's order on byte-string map keys: by ENCODED key length first, then bytewise
+on the encoded bytes. -/
+def ecfKeyLt (a b : ByteArray) : Bool :=
+  let ea := EntityCore.Codec.encode (.bytes a)
+  let eb := EntityCore.Codec.encode (.bytes b)
+  if ea.size != eb.size then ea.size < eb.size
+  else Id.run do
+    for i in [0:ea.size] do
+      if ea[i]! != eb[i]! then return ea[i]! < eb[i]!
+    return false
+
+/-- Carried-request DRAFT 6/7 §3a: the envelope's NAME, carried as `request` by every
+response to it that has one, and matched by the caller.
+
+    name = 0x00 ‖ SHA-256( ECF( [ root.content_hash, k_1, …, k_n ] ) )
+
+an ECF definite-length array of byte strings: the root's `content_hash`, then every
+`included` key in ECF §1.3 order (encoded length first, then bytewise). It reuses the
+hashes the envelope carries — one SHA-256 over a few dozen bytes per entity, never a
+second pass over content. A responder computes it only over an envelope
+`envelopeOfCborE` accepted, where every listed hash binds and the wrapper carries nothing
+else: then one name is one envelope. ONE function, used by the caller (over the envelope
+it wrote) and the responder (over the envelope it judged). This is its preimage. -/
+def envelopeNamePreimage (env : Envelope) : ByteArray :=
+  let keys := env.included.foldl (fun (acc : List ByteArray) ke =>
+    if acc.any (fun x => baEq x ke.1) then acc else acc ++ [ke.1]) []
+  let sorted := (keys.toArray.qsort ecfKeyLt).toList
+  EntityCore.Codec.encode (.array ((env.root.hash :: sorted).map Value.bytes))
+
+/-- The name itself: `0x00 ‖ SHA-256(envelopeNamePreimage env)`. -/
+def envelopeName (env : Envelope) : ByteArray :=
+  (ByteArray.mk #[0x00]) ++ EntityCore.Crypto.sha256 (envelopeNamePreimage env)
 
 /-- The pre-0.8.2.24 shape, kept for callers with no error channel to consume a
 cause. Every REFUSING call site should take `envelopeOfCborE` instead — a caller

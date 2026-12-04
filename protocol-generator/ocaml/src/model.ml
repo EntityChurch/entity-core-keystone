@@ -125,24 +125,100 @@ type envelope = {
 let included_get (env : envelope) (h : string) : entity option =
   List.find_map (fun (k, e) -> if String.equal k h then Some e else None) env.included
 
+(* The wire map (§3.1). Carried-request DRAFT 7 (F121, F122): `included` is present
+   ONLY when it has entries. {root} and {root, included: {}} are two envelopes with one
+   name, so a receiver refuses the second, and this encoder -- the ONE envelope encoder
+   every send path goes through ([Wire.frame_of_envelope]) -- never writes it. A
+   session operation (renew, a refusal, a response with nothing to carry) is {root}. *)
 let envelope_to_cbor (env : envelope) : Cbor.t =
   let inc =
     List.map (fun (k, e) -> (Cbor.Bytes k, to_cbor e)) env.included in
   Cbor.Map
-    [ (Cbor.Text "root", to_cbor env.root);
-      (Cbor.Text "included", Cbor.Map inc) ]
+    ((Cbor.Text "root", to_cbor env.root)
+     :: (match inc with [] -> [] | _ -> [ (Cbor.Text "included", Cbor.Map inc) ]))
 
+(* The DRAFT 7 width rule (§6.3 `put` step 1, §1.2) on one carried system/hash -- a
+   root's or an included entity's content_hash, or an included KEY. A length is checked
+   only against a code this peer runs:
+     does not decode (empty, a truncated varint, a NON-MINIMAL varint such as 80 00,
+       or a format code with an EMPTY digest -- the format byte alone)  -> invalid_request
+     a code this peer does not run at the wire (anything but 0x00, reserved or
+       unallocated), WHATEVER ITS LENGTH                               -> unsupported_content_hash_format
+     0x00 at a total length other than 33                              -> invalid_request *)
+let hash_form (h : string) : unit =
+  match Varint.decode h 0 with
+  | exception _ -> raise (Bad_entity "hash: does not decode as a system/hash (empty, truncated or non-minimal varint)")
+  | _, n when String.length h - n = 0 -> raise (Bad_entity "hash: a format code with an empty digest")
+  | code, _ when code <> 0 -> raise (Unsupported_hash_format "hash: a format code this peer does not run")
+  | _, n when String.length h - n <> 32 -> raise (Bad_entity "hash: wrong length for ecfv1-sha256")
+  | _ -> ()
+
+(* One entity DIRECTLY in the wire wrapper, after the closed-wrapper shape check: the
+   core/entity test (§6.3 `put` step 1: a non-empty text `type`, `data` present, a
+   `content_hash` byte string -- F119: a root with no content_hash is NOT an entity and
+   is never run, which this peer did until DRAFT 7: [of_cbor] skips an absent hash),
+   the width rule on its content_hash, then [of_cbor], which recomputes and binds. *)
+let wire_entity (c : Cbor.t) : entity =
+  (match map_get c "type" with
+   | Some (Cbor.Text t) when String.length t > 0 -> ()
+   | _ -> raise (Bad_entity "entity: type absent, not text, or empty"));
+  (match map_get c "data" with Some _ -> () | None -> raise (Bad_entity "entity: missing data"));
+  (match map_get c "content_hash" with
+   | Some (Cbor.Bytes h) -> hash_form h
+   | _ -> raise (Bad_entity "entity: content_hash absent or not a byte string (F119)"));
+  of_cbor c
+
+(* §3.1 after DRAFT 7 (F121): THE WIRE WRAPPER IS CLOSED. The envelope map holds `root`
+   and, when it has entries, `included`, and NOTHING ELSE; every entity map DIRECTLY in
+   it (the root, each `included` value) holds exactly `type`, `data`, `content_hash`.
+   Keys are matched on their ENCODED form: [Cbor.Text "root"] is `root`; a byte string or
+   an integer spelling it is a key the wrapper does not define. A key count on map
+   heads, never a pass over content, and NEVER applied below the wrapper: an envelope
+   or entity held in `data` is content, open as content (§2.10). *)
+let wrapper_shape (c : Cbor.t) : Cbor.t * (Cbor.t * Cbor.t) list =
+  let fail why = raise (Bad_entity ("envelope: " ^ why)) in
+  let entity_shape = function
+    | Cbor.Map kvs ->
+        let ok k = List.mem k [ Cbor.Text "type"; Cbor.Text "data"; Cbor.Text "content_hash" ] in
+        if List.length kvs <> 3 || not (List.for_all (fun (k, _) -> ok k) kvs) then
+          fail "an entity map holds a key beside type, data and content_hash, or lacks one (F121)"
+    | _ -> fail "an entity is not a map"
+  in
+  match c with
+  | Cbor.Map kvs ->
+      if not (List.for_all (fun (k, _) -> k = Cbor.Text "root" || k = Cbor.Text "included") kvs) then
+        fail "a key the wire wrapper does not define (F121)";
+      let root = match List.assoc_opt (Cbor.Text "root") kvs with Some r -> r | None -> fail "missing root" in
+      let inc =
+        match List.assoc_opt (Cbor.Text "included") kvs with
+        | None -> []
+        | Some (Cbor.Map []) -> fail "included present with no entries (DRAFT 7)"
+        | Some (Cbor.Map ikvs) -> ikvs
+        | Some _ -> fail "included not a map"
+      in
+      if List.length kvs <> 1 + (if inc = [] then 0 else 1) then fail "a repeated wrapper key";
+      entity_shape root;
+      List.iter (fun (_, v) -> entity_shape v) inc;
+      (root, inc)
+  | _ -> fail "not a map"
+
+(* The receive boundary's envelope parse (§3.1; carried-request DRAFT 7 §3.1, §3a, §6.3
+   `put` step 1), in DESIGN order: the closed wrapper (400 invalid_request) -> the root a
+   core/entity (400 invalid_request) -> the width rule on every content_hash and every
+   included key (400 invalid_request / 400 unsupported_content_hash_format) -> binding
+   (400 hash_mismatch). Every failure here is refused before admission and the refusal
+   names NO `request`: each is something anyone on the path can make from an honest
+   request. Only an envelope that passes is named ([envelope_name]). *)
 let envelope_of_cbor (c : Cbor.t) : envelope =
-  let root = match map_get c "root" with
-    | Some r -> of_cbor r
-    | None -> raise (Bad_entity "envelope: missing root") in
-  let included = match map_get c "included" with
-    | Some (Cbor.Map kvs) ->
+  let root_c, inc_kvs = wrapper_shape c in
+  let root = wire_entity root_c in
+  let included =
         List.map
           (fun (k, v) ->
             match k with
             | Cbor.Bytes h ->
-                let e = of_cbor v in
+                hash_form h;
+                let e = wire_entity v in
                 (* §3.1: included content_hash MUST match the map key. *)
                 if not (String.equal h e.hash) then
                   (* §3.1 key != content_hash -- §1.8's resolution-integrity
@@ -154,7 +230,25 @@ let envelope_of_cbor (c : Cbor.t) : envelope =
                   raise (Hash_mismatch "envelope: included key != entity content_hash");
                 (h, e)
             | _ -> raise (Bad_entity "envelope: included key not a byte string"))
-          kvs
-    | None -> []
-    | Some _ -> raise (Bad_entity "envelope: included not a map") in
+          inc_kvs
+  in
   { root; included }
+
+(* Carried-request DRAFT 6/7 §3a: the envelope's NAME, carried as `request` by every
+   response to it and matched by the caller. ONE function, used by the caller (over the
+   envelope it wrote) and the responder (over an envelope [envelope_of_cbor] accepted):
+
+     0x00 || SHA-256( ECF( [ root.content_hash, k_1, ..., k_n ] ) )
+
+   an ECF definite-length array of byte strings: the root's content_hash, then every
+   `included` key in ECF §1.3 order -- ENCODED length first, then bytewise, which is
+   [Cbor.compare_canon] on the encoded keys (a 33-byte key sorts before a 49-byte one
+   whatever their bytes). With no included entries the array has one element. It reuses
+   the hashes the envelope carries: one SHA-256 over a few dozen bytes per entity, never
+   a second pass over content. *)
+let envelope_name_preimage (env : envelope) : string =
+  let enc k = Cbor.encode (Cbor.Bytes k) in
+  let keys = List.sort_uniq (fun a b -> Cbor.compare_canon (enc a) (enc b)) (List.map fst env.included) in
+  Cbor.encode (Cbor.Array (List.map (fun k -> Cbor.Bytes k) (env.root.hash :: keys)))
+
+let envelope_name (env : envelope) : string = "\x00" ^ Hash.sha256 (envelope_name_preimage env)

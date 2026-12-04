@@ -106,6 +106,13 @@ exception Abort of string
    "ended otherwise, it was truncated"). *)
 exception Ended
 
+(* (a2), 0.8.3.26 CORE-PREADMISSION-REFUSAL-1 as keystone reads it (sent to arch,
+   ruled at carried-request DRAFT 5 §12b): the underlying transport ended MID-FRAME --
+   EOF with part of a frame (its length prefix or body) read and no CLOSE. Distinct from
+   [Ended] (EOF at a frame boundary: truncated, nothing to refuse) and from a CLOSE off a
+   frame boundary ([Abort]: §4.0, the session ends with no byte). *)
+exception Truncated
+
 let no_sigpipe () =
   match Sys.signal Sys.sigpipe Sys.Signal_ignore with
   | Sys.Signal_default | Sys.Signal_ignore -> ()
@@ -241,6 +248,7 @@ let take t ~(at_boundary : bool) (n : int) : [ `Bytes of string | `Close ] =
       if Buffer.length b >= n then (t.pending <- Buffer.contents b; split ())
       else
         match recv_message t with
+        | exception Ended when (not at_boundary) || Buffer.length b > 0 -> raise Truncated
         | `Data body -> Buffer.add_string b body; fill ()
         | `Close ->
             if at_boundary && Buffer.length b = 0 then `Close

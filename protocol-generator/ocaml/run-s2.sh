@@ -217,7 +217,18 @@ kat() {
 #  1676 = 1659 + 17 (2026-10-15, M1 re-pin to go 03e8b27: C-10, K-1, K-2;
 #         test/m1_repin.ml). Red first: "selftest: 3 of 1676 FAILED" (forged grants still
 #         spelling S-15's link `parent`).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1676}"
+#  1798 = 1676 + 1 + 121 (2026-10-16, K-29-1, carried-request DRAFT 7 on ecs;
+#         test/m1_draft7.ml + the (a2) boundary-EOF row). Each new rule planted red in a
+#         scratch copy (the K-29-1 report).
+#  1837 = 1798 + 39 (2026-10-16, K-29-1 alignment, one reading per split; test/m1_align.ml):
+#         AL-1 5 (request_expired before unresolvable_grantee / chain_depth_exceeded),
+#         AL-2 7 (once with no author on the connect path), AL-3 8 (a response failing the
+#         boundary is discarded with no frame back), AL-4 2 (routed by request_id AND name),
+#         AL-5 3 (a signature counts only when it targets the root), AL-6 10 (a mistyped
+#         EXECUTE before the address gate, after 503), AL-7 4 (audience, once_max_ms).
+#         Red first on the DRAFT 7 source: 17 rows (AL-2, -3, -5, -6, -7); AL-1, AL-4 and
+#         AL-6a green from the start, each planted red (the K-29-1 alignment report).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1837}"
 
 core() {
   local out

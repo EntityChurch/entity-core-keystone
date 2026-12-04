@@ -777,6 +777,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   pin, never over it). **Benign noise to recognise, not chase:** a candidate build prints `go: … cannot find
   module … ext/httplive` from `go mod tidy` in the throwaway `/src/core` copy and then installs all three
   binaries — the tidy loop's status is not the build's.
+- **A FLAG DETECTOR KEYED TO ONE SPELLING BREAKS WHEN THE BINARY DROPS EVERY SPELLING (2026-10-16, third
+  generation).** `refpeer.sh` picks the reference peer's and validator's transport flag from the binary: first
+  `-session`, then (go `566da02`) `-temporary-plaintext`. go `8dab8b9` removed both — the session is its only
+  mode — and the detector grepped for `temporary-plaintext`, missed, fell back to `-session`, and the reference
+  exited `flag provided but not defined: -session`; the census wrote no report. It failed loud, which is the only
+  reason it cost one run. Fixed: `_transport_flag` reads the flag set from the binary's own `-h` (`^  -session$`,
+  `^  -temporary-plaintext`); a binary with neither gets no flag for a session run, and a plaintext run stops
+  with exit 3 rather than running silently as a session. **Enforcement point:** that exit 3, and the call sites
+  `|| exit 3`. **Do:** at every re-pin, `<binary> -h | grep -E '^  -(session|temporary|channel|plain)'` on BOTH
+  the validator and the reference peer before the first census.
 - **A worktree under `/tmp` crashed `make lint` (2026-10-16).** `doc-standard-gate`'s counterpart scan stats every
   sibling of the repo root, and `/tmp` holds `systemd-private-*` directories it may not read: `PermissionError`, lint
   red for a reason unrelated to the tree. Fixed on `spike/plain` (`10daf687`): an unreadable sibling is skipped, not

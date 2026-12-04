@@ -76,23 +76,29 @@ spec = describe "A-HS-009: §9.5 54-type registry render byte-diff" $ do
 -- @parent@ -> @minted_under@ on policy-entry and adds @minted_under@ to the token;
 -- channel proposal K-1/K-2 add optional @channel@ and @declarations@ to
 -- session-proof. All three digests below are THIS PEER'S RENDER of those shapes.
+--
+-- K-29-1 AL-7 (2026-10-16): authenticate and hello gain optional @once_max_ms@
+-- (primitive/uint), execute optional @audience@ (system/peer-id — the oracle's
+-- render; the brief had said primitive/string). The three digests below are the
+-- candidate oracle's own (go 8dab8b9, its type_system WARN's "local" hash), so this
+-- peer's render is byte-identical to the oracle's for all three.
 aheadOfCorpus :: [(Text, (Maybe Text, Text))]
 aheadOfCorpus =
   [ ( "system/capability/policy-entry"
     , (Just "35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c")
     )
   , ( "system/protocol/connect/authenticate"
-    , (Just "659b825342b5068724c02154fc8c1d3fac35bf2e54d9f9fe0061c057197746b8", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371")
+    , (Just "659b825342b5068724c02154fc8c1d3fac35bf2e54d9f9fe0061c057197746b8", "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398")
     )
   , ( "system/protocol/connect/hello"
-    , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3")
+    , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652")
     )
   , -- the carry: session-proof keeps dev's optional channel/declarations (A-79)
     ("system/protocol/connect/session-proof", (Nothing, "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335"))
   , ("system/capability/token", (Just "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326"))
   , -- spike/plain (carried-request DRAFT 2): + expires_at, + once
     ( "system/protocol/execute"
-    , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "19c7f122be129e60923149a94465ab4533e8be72d8cb66a38f175850af1a4ed3")
+    , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921")
     )
   , -- spike/plain §3a: + request (system/hash, optional)
     ( "system/protocol/execute/response"

@@ -1347,10 +1347,27 @@ let is_revoked ~local_peer ~store (capability : Model.entity)
        revocation) holds;
      - REVOCATION IS NOT DECIDED HERE (rev 5/6): the dispatcher asks it after scope and
        expiry, so an out-of-scope AND revoked capability answers capability_denied.
-   [Unresolvable_grantee] is raised through (-> 401 per §5.5 carve-out). *)
-type req_verdict = Req_allow | Req_authn_fail | Req_authz_deny | Req_chain_too_deep | Req_expired | Req_not_yet_valid
+   [Unresolvable_grantee] is raised through (-> 401 per §5.5 carve-out).
+     - [Req_request_expired] (carried-request DRAFT 3+, §3 / §5.2's order, F110): the
+       AUTHOR'S DEADLINE -- `expires_at` -- has passed. Judged HERE, immediately after
+       the signature verifies and before anything about the capability is read:
+       `expires_at` is the author's only once the signature says the author wrote it (a
+       forged-and-expired request is a forgery first, 401), and "the order is of checks,
+       not of functions" (DRAFT 5): judging it on this routine's RESULT would place it
+       after the chain, which is wrong. [request_expired] is the dispatcher's predicate. *)
+type req_verdict =
+  | Req_allow | Req_authn_fail | Req_authz_deny | Req_chain_too_deep | Req_expired | Req_not_yet_valid
+  | Req_request_expired
 
-let verify_request ~local_peer ~store (env : Model.envelope) : req_verdict =
+(* §5.5's one validity predicate on the author's deadline: expired at or past
+   `expires_at + S`. Unsigned arithmetic ([Cbor.Uint] carries the unsigned bits), and a
+   deadline within S of 2^64 saturates: it never expires. *)
+let request_expired ~(now : int64) (expires_at : int64) : bool =
+  let max_u = -1L in
+  if Int64.unsigned_compare expires_at (Int64.sub max_u skew_ms) > 0 then false
+  else Int64.unsigned_compare now (Int64.add expires_at skew_ms) >= 0
+
+let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.envelope) : req_verdict =
   let exec = env.root in
   let included = env.included in
   match find_signature ~target:exec.hash included with
@@ -1365,6 +1382,7 @@ let verify_request ~local_peer ~store (env : Model.envelope) : req_verdict =
         | None -> Req_authn_fail
         | Some author ->
             if not (Identity.verify_signature sgn author) then Req_authn_fail
+            else if deadline_passed then Req_request_expired
             else
               match Option.bind (Model.bytes_field exec "capability")
                       (fun c -> Model.included_get env c) with

@@ -7,6 +7,28 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed in ways that can break an existing caller
+
+- **Tier M1's five peers (`go`, `haskell`, `lean`, `ocaml`, `swift`) implement a proposed revision ahead of its
+  fold, and a counterpart that has not built it can be refused.** A frame's wrapper is now closed: an envelope
+  holds only `root` and `included`, an entity directly in it only `type`, `data` and `content_hash`, and an
+  `included` with no entries must be written absent. **A sender that writes `included: {}` — commonly on
+  requests with no author, such as a session renewal — is refused `400 invalid_request` and waits out its
+  deadline.** Fields inside `data` stay open exactly as before; only the framing around entities is closed.
+- **Every response these peers send is signed and names the request it answers**, by a hash over the request's
+  root and its `included` keys. A caller accepts a response only when both hold. On a secure channel a response
+  carrying neither is still accepted until the revision folds — one switch per peer turns that off at the fold
+  — so a counterpart that has not built this yet stays audible; a response carrying either is held to both.
+- **A request carried on another party's session is verified on its own signature and runs under its own
+  capability**, and must carry its author's deadline (`expires_at`); a request asking for at-most-once
+  execution (`once`) is refused, since these peers do not offer it. Request ids are random per request.
+- **`go` and `haskell` also serve two further channel bindings**, `tls13` and `plain`, beside the default.
+  ⚠ `haskell`'s `tls13` does not interoperate with a peer on another TLS stack yet: the TLS library it builds
+  against computes the RFC 9266 exporter incorrectly, so the session proof fails and no session forms (it fails
+  closed). Its `ecs` and `plain` interoperate.
+- Measured at the 881-check set `d2237b05…`: **0F on all five** (`427P/338W/0F/116S`, `lean`
+  `428P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
+
 ### Fixed
 
 - **Two container recipes no longer build, and both are fixed.** `datalog-toolchain` failed because an

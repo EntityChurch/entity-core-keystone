@@ -431,6 +431,21 @@ public actor Peer {
 
     func isEstablished(_ id: Int) -> Bool { sessions[id]?.established ?? false }
 
+    /// §3a: the session's peer as its responses are verified — its identity hash (a
+    /// response signature's `signer`) and its Ed25519 key. `nil` before establishment.
+    func sessionRemoteKey(_ id: Int) -> (identityHash: [UInt8], publicKey: [UInt8])? {
+        guard let s = sessions[id], s.established, let h = s.remoteIdentityHash, let p = s.remotePeerID,
+              let pk = Peer.ed25519Key(ofPeerID: p) else { return nil }
+        return (h, pk)
+    }
+
+    /// The Ed25519 public key a canonical Ed25519 peer-id carries (§1.5: identity multihash,
+    /// the digest IS the key). `nil` for any other key type or form.
+    static func ed25519Key(ofPeerID p: String) -> [UInt8]? {
+        guard let id = try? PeerID.parse(p), id.keyType == 0x01, id.hashType == 0x00, id.digest.count == 32 else { return nil }
+        return id.digest
+    }
+
     /// The INITIATOR's half of establishment: its `authenticate` answered 200, after it had
     /// authenticated the responder from the first frame (§4.7). From here an EXECUTE the
     /// responder sends on the session is served like any other (§4.1 symmetry).
@@ -463,6 +478,13 @@ public actor Peer {
     /// The (h) bound in force (tests lower it).
     var handshakeRateLimit = SessionBounds.maxHandshakesPerSecond
     func setHandshakeRateLimit(_ n: Int) { handshakeRateLimit = n }
+
+    /// §5.5's validity predicate on a request's `expires_at` (carried-request §3): expired at
+    /// or past `expires_at + S`, the sum saturating.
+    static func requestExpired(_ expiresAt: UInt64, now: UInt64) -> Bool {
+        let (end, overflow) = expiresAt.addingReportingOverflow(Capability.SKEW_S_MS)
+        return !overflow && now >= end
+    }
 
     /// The responder's skew `S` (§5.5), declared in its `hello` as `skew_ms`.
     nonisolated var skewMs: UInt64 { Capability.SKEW_S_MS }
@@ -585,6 +607,13 @@ public actor Peer {
         // and no capability. §4.7's refusal order runs in the connection handler — 501 for an
         // unimplemented operation (step 2) before the state refusals (step 3).
         if isConnectPath(uri) {
+            // §4.2b item 1 (carried-request DRAFT 2, keystone O-7): `once` on an EXECUTE with no
+            // `author` has no key — 400 invalid_request. The session's own operations carry no
+            // author, so `once` on one is that refusal (fail-closed reading; the text names no
+            // connect-path exception).
+            if root.data.mapValue("once").flatMap(Capability.boolValue) == true {
+                return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+            }
             return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess)
         }
 
@@ -614,21 +643,48 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
 
-        // §4.2a 0.8.3.26 [MUST]: an EXECUTE on a session has no `author` and targets
-        // system/protocol/connect, or has `author` equal to the session's peer; otherwise 401
-        // not_session_author — after the address gate, before the signature check (§4.7's
-        // address table).
-        // C-14 (PROPOSAL-POST-0.8.3.25-B, close-out B): a non-connect EXECUTE with NO `author`
-        // is 401 `authentication_failed`, not `not_session_author` — §5.2's signature step is
-        // what an absent author fails. BEFORE: §4.2a's no-author arm answered
-        // not_session_author. An author that is present and is not the session's peer stays
-        // not_session_author.
-        guard let author = root.data.mapValue("author") else {
-            return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
+        // STRUCTURE (carried-request §3, §5.2's new order, F110): after the address gate and
+        // before the signature — it needs no signature to judge. `400 invalid_request` for:
+        //   * `once` or `expires_at` present at another type (the transport refuses a mistyped
+        //     EXECUTE before dispatch; this is the backstop for a direct caller);
+        //   * `once` on an EXECUTE with no `author` (it has no key, §4.2b item 1, O-7);
+        //   * `once` with no `expires_at` (§4.2b item 1);
+        //   * an UNPROTECTED request with no `expires_at` (§4.2a replaced). On this peer's one
+        //     binding (`ecs`, secure) unprotected = authored by someone other than the
+        //     session's peer — a CARRIED request.
+        let onceV = root.data.mapValue("once")
+        let expiresV = root.data.mapValue("expires_at")
+        if let o = onceV, Capability.boolValue(o) == nil {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
-        guard let mine = sess.remoteIdentityHash,
-              case let .bytes(a) = author, a.elementsEqual(mine) else {
-            return (try? errorResponse(requestID: reqID, status: 401, code: "not_session_author")) ?? fallbackError()
+        if let e = expiresV, e.uintValue == nil {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
+        let once = onceV.flatMap(Capability.boolValue) == true
+        let authorV = root.data.mapValue("author")
+        if once && (authorV == nil || expiresV == nil) {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
+        if let a = authorV?.bytesValue, expiresV == nil,
+           !(sess.remoteIdentityHash.map { a.elementsEqual($0) } ?? false) {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
+
+        // C-14 (PROPOSAL-POST-0.8.3.25-B, close-out B): a non-connect EXECUTE with NO `author`
+        // is 401 `authentication_failed` — §5.2's signature step is what an absent author fails.
+        //
+        // §4.2a REPLACED (carried-request DRAFT 2–7): `401 not_session_author` is DELETED. An
+        // authored EXECUTE on a session is verified on its own author, capability, audience
+        // and signature (§5.2), whoever sent it. A CARRIED request (author ≠ the session's
+        // peer) runs under its OWN `capability` and nothing else: this peer resolves authority
+        // from the presented capability alone (`included`, §5.8), never from the session's
+        // grant, the floor or the policy entry for the session's peer, and the leaf grantee
+        // must be the author (B5) — so the carrier's authority is never lent. A request from
+        // the session's own peer runs under the capability it presents (the session's grant,
+        // minted at `authenticate`). BEFORE: an author that was present and not the session's
+        // peer was 401 not_session_author, after the address gate and before the signature.
+        guard authorV != nil else {
+            return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
         }
 
         // Any other path requires auth (§4.2): reject missing author/capability 403.
@@ -744,6 +800,15 @@ public actor Peer {
         // makes. The own-grant fallback is the grant just VALIDATED.
         let bound: [Capability.GrantEntry]? = grantless
             ? [] : await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
+
+        // THE `once` STEP, LAST (carried-request §3's order, §4.2b item 2): this peer does not
+        // offer `once` (it declares no `once_max_ms`), so it refuses it — `501 once_unsupported`
+        // — and MUST NOT run it as if the field were absent. After every refusal that could stop
+        // the handler, `check_permission` and the own-grant validation included (0.8.3.26 §3.3:
+        // every 501 only after check_permission).
+        if once {
+            return (try? errorResponse(requestID: reqID, status: 501, code: "once_unsupported")) ?? fallbackError()
+        }
 
         // Build context + dispatch to the resolved handler body.
         let ctx = HandlerContext(
@@ -899,6 +964,15 @@ public actor Peer {
         // from included → authentication-class failure (401), not a store fallback.
         guard let authorEntity = env.included(author) else { return .authDeny }
         guard Capability.verifySignature(sig, by: authorEntity) else { return .authDeny }
+
+        // THE AUTHOR'S DEADLINE (carried-request §3, §5.2's new order): `expires_at` is the
+        // author's only once the signature says the author wrote it, so it is judged HERE —
+        // immediately after the signature, before the chain/capability — by §5.5's one validity
+        // predicate: expired at or past `expires_at + S`. `403 request_expired`. No ceiling is
+        // set on an `expires_at` without `once` (DRAFT 5).
+        if let ea = execute.data.uintAt("expires_at"), Peer.requestExpired(ea, now: nowMillis()) {
+            return .authzDeny(code: "request_expired")
+        }
 
         // 3. capability (authorization-class). `revoke` takes this path like every other
         // operation (landed §6.2: no carve-out) — the case-(b) predicate is deleted (D2).

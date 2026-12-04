@@ -62,6 +62,9 @@ module EntityCore.Transport
   , closeSessionClean
   , sessionEnded
   , pendingCount
+  , discardCount
+  , Admission (..)
+  , admission
   , socketStream
   , legacyArm
   , bareResponse
@@ -121,7 +124,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageRequestId)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -158,10 +161,12 @@ data ConnIO = ConnIO
   , ioBye :: IO ()
     -- ^ the binding's own clean close, once both CLOSEs crossed (@tls13@: TLS
     -- close_notify; @ecs@: nothing)
-  , ioPending :: TVar (Map ByteString (TVar (Maybe Reply)))
+  , ioPending :: TVar (Map ByteString (Text, TVar (Maybe Reply)))
     -- ^ keyed by the outstanding request's NAME ('envelopeName', carried-request
     -- DRAFT 6/7 §3a: a response is accepted only by @request@, so two authors'
-    -- equal @request_id@s are told apart, and nothing matches by @request_id@)
+    -- equal @request_id@s are told apart, and nothing matches by @request_id@
+    -- alone), with its @request_id@: K-29-1 AL-4, §3a "a caller routes a response
+    -- by @request_id@ … and verifies @request@" — BOTH must equal
   , ioPendingIds :: TVar (Map Text ByteString)
     -- ^ request_id → name of each outstanding request: ONLY for the fold trigger's
     -- legacy arm (a bare response from a seat without §3a, heard on a secure binding
@@ -174,11 +179,14 @@ data ConnIO = ConnIO
     -- ^ this side stopped admitting (§4.0 Close step 1)
   , ioPeerClosed :: TVar Bool
     -- ^ the other end's CLOSE was received
+  , ioDiscards :: TVar Int
+    -- ^ received responses DISCARDED (§3a's caller test, AL-4's routing, AL-3's
+    -- receive boundary): each answered nothing and wrote nothing back
   }
 
 makeConnIO :: Peer -> Conn -> ChannelKind -> Channel -> Socket -> IO () -> IO ConnIO
 makeConnIO peer conn kind ch sock bye =
-  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
+  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False <*> newTVarIO 0
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
@@ -259,20 +267,32 @@ routeResponse cio env = do
     (Just h, _) -> pure (Right h)
     (Nothing, Nothing) -> pure (Left "no authenticated session peer")
     (Nothing, Just remote) -> responseAcceptable (remotePeerEntity remote) env
+  let rid = textField (envRoot env) "request_id"
   case verdict of
     -- §3a: only for an envelope this caller sent AND has not had answered — the
     -- first accepted answer fills the slot; a second naming it is discarded.
-    Right h -> atomically $ do
-      m <- readTVar (ioPending cio)
-      case Map.lookup h m of
-        Just slot -> readTVar slot >>= maybe (writeTVar slot (Just (RReply env))) (const (pure ()))
-        Nothing -> pure ()
+    -- K-29-1 AL-4: and only when the response's request_id is the outstanding
+    -- call's (§3a: "routes a response by request_id … and verifies request").
+    Right h -> do
+      filled <- atomically $ do
+        m <- readTVar (ioPending cio)
+        case Map.lookup h m of
+          Just (want, slot) | rid == Just want ->
+            readTVar slot >>= maybe (writeTVar slot (Just (RReply env)) >> pure True) (const (pure False))
+          _ -> pure False
+      unless filled (discardResponse cio "names no outstanding call with this request_id, or already answered")
     Left why ->
       -- Carried-request DRAFT 6 §3a: a response with no @request@ ends nothing,
       -- signed or not, refusal or not (the DRAFT 3/4 request_id-only match is
       -- withdrawn: a request_id is bound to nothing the responder judged). It is
       -- information only, and discarded.
-      dbg ("response discarded: " ++ why)
+      discardResponse cio why
+
+-- | Discard a received response and count it. Nothing is written back.
+discardResponse :: ConnIO -> String -> IO ()
+discardResponse cio why = do
+  atomically (modifyTVar' (ioDiscards cio) (+ 1))
+  dbg ("response discarded: " ++ why)
 
 -- | The fold trigger's legacy arm: a bare response, on a binding where absence is
 -- not enforced, is heard by its request_id (emit first, enforce second).
@@ -296,7 +316,7 @@ bareResponse env =
 resolveAll :: ConnIO -> Reply -> STM ()
 resolveAll cio r = do
   m <- readTVar (ioPending cio)
-  mapM_ (\slot -> readTVar slot >>= maybe (writeTVar slot (Just r)) (const (pure ()))) (Map.elems m)
+  mapM_ (\(_, slot) -> readTVar slot >>= maybe (writeTVar slot (Just r)) (const (pure ()))) (Map.elems m)
 
 -- | §6.13(b) outbound primitive: register a reply slot, send, then wait for the
 -- reader to fill it, the session to end, or THIS request's deadline (§6.11(c) —
@@ -311,7 +331,7 @@ outboundWithin cio mdeadline request = do
       slot <- newTVarIO Nothing
       let rid = fromMaybe "" (textField (envRoot request) "request_id")
       atomically $ do
-        modifyTVar' (ioPending cio) (Map.insert requestHash slot)
+        modifyTVar' (ioPending cio) (Map.insert requestHash (rid, slot))
         modifyTVar' (ioPendingIds cio) (Map.insert rid requestHash)
       sent <- writeEnvelope cio request
       result <-
@@ -427,33 +447,48 @@ readLoop cio onExecute = loop
           handleFrame payload
           loop
     handleFrame payload = case envelopeOfFrame payload of
-      Left e -> do
-        -- A complete frame the decoder refused: answered with the cause's code,
-        -- correlated where the id is recoverable (§4.11), and the session continues.
-        dbg ("envelopeOfFrame FAIL: " ++ show e)
-        let (status, code) = preAdmissionRefusal (Right e)
-        sent <- closeSent ch
-        unless sent $ refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
+      Left e
+        -- K-29-1 AL-3: a frame that reads liberally as a response and fails the
+        -- receive boundary is discarded and counted; NO frame goes back.
+        | salvageIsResponse payload -> discardResponse cio ("response failed the receive boundary: " ++ show e)
+        | otherwise -> do
+            -- A complete frame the decoder refused: answered with the cause's code,
+            -- correlated where the id is recoverable (§4.11), and the session continues.
+            dbg ("envelopeOfFrame FAIL: " ++ show e)
+            let (status, code) = preAdmissionRefusal (Right e)
+            sent <- closeSent ch
+            unless sent $ refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
       Right env
         | entType (envRoot env) == "system/protocol/execute/response" -> routeResponse cio env
         | otherwise -> do
             sent <- closeSent ch
             closing <- readTVarIO (ioClosing cio)
             let rid = fromMaybe "" (textField (envRoot env) "request_id")
-            if sent
-              then dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
-              else
-                if executeMistyped (envRoot env)
-                  -- Carried-request §3 / §3a (F110; DRAFT 6/7): structure before the
-                  -- signature; a root whose fields do not type as an EXECUTE is refused
-                  -- before admission. Its envelope passed the boundary, so the refusal
-                  -- names it.
-                  then refusePreAdmission cio (Just (envelopeName env)) rid 400 "invalid_request"
-                else if closing && entType (envRoot env) == "system/protocol/execute"
-                  then refusePreAdmission cio (Just (envelopeName env)) rid 503 "session_closing"
-                  else do
-                    atomically $ modifyTVar' (ioInflight cio) (+ 1)
-                    void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
+            case admission sent closing (envRoot env) of
+              AdmitDiscard -> dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
+              AdmitRefuse status code -> refusePreAdmission cio (Just (envelopeName env)) rid status code
+              Admit -> do
+                atomically $ modifyTVar' (ioInflight cio) (+ 1)
+                void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
+
+-- | What the read loop does with an envelope that passed the receive boundary and
+-- is not a response.
+data Admission = AdmitDiscard | AdmitRefuse Int Text | Admit
+  deriving (Eq, Show)
+
+-- | The admission decision, given this side's CLOSE sent and this side closing.
+-- After this side's CLOSE an EXECUTE is discarded; a closing side refuses it 503
+-- session_closing; then a root whose fields do not type as an EXECUTE is 400
+-- invalid_request (carried-request §3 / §3a, F110; DRAFT 6/7: structure before the
+-- signature, named by its envelope). K-29-1 AL-6: the mistyped refusal is judged
+-- AFTER session_closing (it had been ahead of it) and BEFORE the address gate,
+-- which runs in dispatch.
+admission :: Bool -> Bool -> Entity -> Admission
+admission sent closing root
+  | sent = AdmitDiscard
+  | closing && entType root == "system/protocol/execute" = AdmitRefuse 503 "session_closing"
+  | executeMistyped root = AdmitRefuse 400 "invalid_request"
+  | otherwise = Admit
 
 -- | Dispatch one admitted inbound frame and write its response.
 executeWith :: Peer -> Conn -> ConnIO -> Envelope -> IO ()
@@ -622,6 +657,13 @@ serveConnectionOn serve peer sock = do
             | otherwise -> do
                 dbg ("pre-establishment frame is not authenticate: " ++ show (envRoot env))
                 pure Nothing -- §4.2: anything else, no frame
+          Left e
+            | salvageIsResponse payload -> do
+                -- K-29-1 AL-3: a response in authenticate's place that fails the
+                -- boundary is discarded, counted, and answers nothing; like any
+                -- frame but authenticate here, the session ends with no frame.
+                discardResponse cio ("pre-establishment response failed the receive boundary: " ++ show e)
+                pure Nothing
           Left e -> do
             dbg ("pre-establishment frame refused: " ++ show e)
             -- In authenticate's place and refused before admission: the
@@ -810,3 +852,7 @@ sessionEnded (ConnIOHandle cio) = readTVarIO (ioEnded cio)
 -- | How many outbound requests await a reply on this session (test surface).
 pendingCount :: ConnIOHandle -> IO Int
 pendingCount (ConnIOHandle cio) = Map.size <$> readTVarIO (ioPending cio)
+
+-- | How many received responses this session discarded (test surface, AL-3/AL-4).
+discardCount :: ConnIOHandle -> IO Int
+discardCount (ConnIOHandle cio) = readTVarIO (ioDiscards cio)

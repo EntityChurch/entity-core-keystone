@@ -389,8 +389,10 @@ def scopeCases : List (String × Bool × Bool) := [
   -- "A peer that refuses at the decode boundary MUST answer 400 hash_mismatch
   -- [MUST] ... 400 non_canonical_ecf is NOT conformant here." The entry's encoding
   -- is CANONICAL; what is false is the claim the key makes.
+  -- (K-29-1, DRAFT 7 width rule: the key is a WELL-FORMED 0x00 hash of another entity. It
+  -- was arbitrary text bytes, which now read as an unsupported format code, 0x6e.)
   ("decode: a mis-keyed `included` entry answers 400 hash_mismatch",
-    decodeAnswer (envWithKey (.bytes "not-this-entitys-content-hash".toUTF8)) == (400, "hash_mismatch"), true),
+    decodeAnswer (envWithKey (.bytes (make "primitive/any" (.map [(.text "x", .uint 2)])).hash)) == (400, "hash_mismatch"), true),
   -- THE FIXTURE CONTROL: without it the row above would pass against an envelope
   -- builder producing garbage, which fails to decode for unrelated reasons.
   ("decode control: a correctly-keyed `included` entry still decodes",
@@ -7033,9 +7035,12 @@ def s4Cases : IO (List (String × Bool × Bool)) := do
     | _ => pure false
   pure [
     ("S4 antecedent: an EXECUTE authored by the session's peer -> 200", ok.1 == 200, true),
-    ("S4 author not the session's peer -> 401 not_session_author", other == (401, "not_session_author"), true),
-    ("S4 ... before the signature check: another author AND a bad signature -> 401 not_session_author",
-      otherBadSig == (401, "not_session_author"), true),
+    -- K-29-1 (carried-request DRAFT 2+, §4.2a REPLACED): not_session_author is DELETED. A
+    -- request another identity authored is UNPROTECTED on this session and must carry
+    -- `expires_at`; these carry none. (Were 401 not_session_author; re-pointed, not counted.)
+    ("S4 author not the session's peer, no expires_at -> 400 invalid_request (unprotected)", other == (400, "invalid_request"), true),
+    ("S4 ... structure before the signature: another author, no expires_at AND a bad signature -> 400 invalid_request",
+      otherBadSig == (400, "invalid_request"), true),
     ("S4 ... after the address gate: another author AND an invalid path -> 400 invalid_path",
       otherBadPath == (400, "invalid_path"), true),
     ("S4 ... another author AND a foreign namespace -> 400 invalid_request", otherForeign == (400, "invalid_request"), true),
@@ -7048,8 +7053,8 @@ def s4Cases : IO (List (String × Bool × Bool)) := do
       naForeign == (400, "invalid_request"), true),
     ("S4 §4.2a ... after the address gate: no author AND an invalid path -> 400 invalid_path",
       naBadPath == (400, "invalid_path"), true),
-    (s!"S4 wire: another identity's request on the session -> 401 not_session_author (got {frameAnswer (wOther.getD none)})",
-      frameAnswer (wOther.getD none) == (401, "not_session_author"), true),
+    (s!"S4 wire: another identity's request on the session, no expires_at -> 400 invalid_request (got {frameAnswer (wOther.getD none)})",
+      frameAnswer (wOther.getD none) == (400, "invalid_request"), true),
     (s!"S4 wire: a response answering nothing is discarded; the next request is answered (got {frameAnswer (wNext.getD none)})",
       (match wNext with | some (some e) => textField e.root "request_id" == some "s4" && (frameAnswer (some e)).1 == 200 | _ => false), true),
     ("S4 this peer dials a peer it names and the session establishes", dialOk, true),
@@ -7155,8 +7160,11 @@ def s5Cases : IO (List (String × Bool × Bool)) := do
       deny == (503, "session_closing"), true) ]
 
 /-- This peer's render of the three 4.7 connect types (pinned; see s6Cases). -/
-def HELLO_HASH : String := "0071cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3"
-def AUTH_HASH : String := "00c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371"
+-- K-29-1 AL-7: both gain `once_max_ms` (primitive/uint, optional); these are the candidate
+-- oracle's render at go 8dab8b9 (its type_system_protocol_connect_{hello,authenticate}_match
+-- reported them as its local hash while this peer served 71cc75da… / c3b51a03…).
+def HELLO_HASH : String := "0083872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652"
+def AUTH_HASH : String := "005fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398"
 -- K-1/K-2 (channel DRAFT 3): `channel` and `declarations`, both optional (absence accepted, A-79).
 def PROOF_HASH : String := "00251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335"
 
@@ -7215,10 +7223,10 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
   pure [
     ("S6 the §9.5 floor is 54 types, each published at bootstrap", names.length == 54 && published.length ≥ 54, true),
     ("S6 session-proof is served: role, peer_id, channel, declarations, binding (K-1, K-2)", fieldsOf "system/protocol/connect/session-proof" == ["role", "peer_id", "channel", "declarations", "binding"], true),
-    ("S6 hello per 4.7: peer_id, protocols, timestamp, hash_formats, key_types, skew_ms — no nonce",
-      fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"], true),
-    ("S6 authenticate per 4.7: no nonce; protocols, timestamp, grant declared",
-      fieldsOf "system/protocol/connect/authenticate" == ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"], true),
+    ("S6 hello per 4.7: peer_id, protocols, timestamp, hash_formats, key_types, skew_ms, once_max_ms (AL-7) — no nonce",
+      fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms", "once_max_ms"], true),
+    ("S6 authenticate per 4.7: no nonce; protocols, timestamp, grant, once_max_ms (AL-7) declared",
+      fieldsOf "system/protocol/connect/authenticate" == ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant", "once_max_ms"], true),
     (s!"S6 C-2 never persisted: a booted peer holds no system/connection entry (got {bootConn.length})",
       bootConn.isEmpty, true),
     ("S6 connection state is keyed by session: system/connection/{peer_id}/{session}, active while established",
@@ -7336,6 +7344,699 @@ def b2Cases : IO (List (String × Bool × Bool)) := do
     ("B-2 ... and its serve bound is a refusal (none), not an empty-or-unbounded stand-in", regBound.isNone, true),
     ("B-2 ... a covering caller directs it nowhere", viaReg, false) ]
 
+
+/-- This peer's render of the DRAFT 7 EXECUTE / EXECUTE_RESPONSE types (pinned drift
+targets; no shared corpus carries these yet). Both equal the candidate oracle's render at
+go 8dab8b9 (its type_system_protocol_execute{,_response}_match, K-29-1 census). -/
+def K29_EXEC_TYPE_HASH : String := "0043e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921"
+def K29_RESP_TYPE_HASH : String := "0010774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02"
+
+-- ── K-29-1: carried-request DRAFT 7 on `ecs` (post-0.8.3.26 proposal A, §3, §3a, §3.1,
+-- §6.3 put step 1, §4.2a replaced, §4.2b item 2; tools/spike/k29/DESIGN.md) ─────────────
+-- Every row names the rule it measures; the PLANT lines are the defects that were executed
+-- against these rows (K-29-1 carry report).
+
+/-- `e` with `extra` data members set (replacing a member of the same name). -/
+def k29With (e : Entity) (extra : List (String × Value)) : Entity :=
+  match e.data with
+  | .map kvs =>
+    let keep := kvs.filter (fun kv => match kv.1 with
+      | .text k => !(extra.any (·.1 == k)) | _ => true)
+    make e.typ (.map (keep ++ extra.map (fun kv => (.text kv.1, kv.2))))
+  | _ => e
+
+/-- A signed echo EXECUTE authored by `k` at `peer`, holding a token minted for `grantee`
+with `grants`, with `extra` EXECUTE members; signed by `signer` (default `k`). -/
+def k29Req (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (extra : List (String × Value) := [])
+    (grantee : EntityCore.Identity.Self := k) (grants : List Value := EntityCore.Peer.openGrantsScope)
+    (signer : EntityCore.Identity.Self := k) (rid : String := "k29") (rel : String := "system/validate/echo")
+    (op : String := "echo") : Envelope :=
+  let (cap, capSig) := EntityCore.Peer.mintTokenAt peer 1 grantee.identityHash none none grants
+  let exec := k29With (tExec rid (localAbs peer rel) op
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) k.identityHash (some cap.hash)) extra
+  let sg := EntityCore.Identity.signEntity signer exec
+  { root := exec, included := [ (k.identityHash, k.peerEntity), (sg.hash, sg), (cap.hash, cap),
+      (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }
+
+def k29Hex (b : ByteArray) : String := hex b
+
+/-- The (status, code) of a decode at the receive boundary, through the FRAME decoder. -/
+def k29Decode (v : Value) : Nat × String :=
+  match EntityCore.Wire.envelopeOfPayloadE (EntityCore.Codec.encode v) with
+  | .ok _ => (200, "decoded")
+  | .error c => EntityCore.Wire.preAdmissionRefusal c
+
+/-- A wire entity map with `ch` as its content_hash (`none` = omitted) and `extra` keys. -/
+def k29EntV (e : Entity) (ch : Option ByteArray := some e.hash) (extra : List (Value × Value) := []) : Value :=
+  .map ([(.text "type", .text e.typ), (.text "data", e.data)]
+        ++ (match ch with | some h => [(.text "content_hash", .bytes h)] | none => []) ++ extra)
+
+/-- An honest envelope's wire Value with `rootV` as its root map and `inc` as its
+included map entries (`none` = no `included` key) and `extra` envelope keys. -/
+def k29EnvV (rootV : Value) (inc : Option (List (Value × Value))) (extra : List (Value × Value) := []) : Value :=
+  .map ([(.text "root", rootV)] ++ (match inc with | some l => [(.text "included", .map l)] | none => []) ++ extra)
+
+def k29IncV (env : Envelope) : List (Value × Value) :=
+  env.included.map (fun ke => (.bytes ke.1, toCbor ke.2))
+
+def k29Codec : IO (List (String × Bool × Bool)) := do
+  -- (1) the name's known-answer vector (go -16-a §4; DESIGN.md), by THIS peer's codec.
+  -- PLANT N1: hash the root alone (no included keys) in envelopeNamePreimage.
+  let kRoot := make "test/request-name" (.map [(.text "n", .uint 1)])
+  let kA := make "test/a" (.map [(.text "n", .uint 2)])
+  let kB := make "test/b" (.map [(.text "n", .uint 3)])
+  let kEnv : Envelope := { root := kRoot, included := [(kB.hash, kB), (kA.hash, kA)] }
+  let pre := EntityCore.Model.envelopeNamePreimage kEnv
+  let preHex := "83582100b573043411fc6130c34e369cae222202acb705e55a6ece4dac5ede2befc6caf9"
+    ++ "582100223f069cbbea516891fe5e87bbf16e4d7a579dffbc02f3339cfda371e224972e"
+    ++ "58210084f9038104a97b80e10a600e6d4fb2c25182aa0f3f1800b5ae67a860f1345e38"
+  let nameHex := "0012fb05aeb4893c06681dea29017f57ee73399fea71c36342e419e1b20132fc2d"
+  -- (2) the key order at go's pair: a 33-byte 0x00 0xff… key and a 49-byte 0x00 0x00… key.
+  -- Length first puts the 33-byte key first; a content-bytewise sort would not.
+  -- PLANT N2: compare the raw keys bytewise in ecfKeyLt.
+  let k33 := ByteArray.mk (#[0x00] ++ Array.replicate 32 0xff)
+  let k49 := ByteArray.mk (#[0x00] ++ Array.replicate 48 0x00)
+  let oEnv : Envelope := { root := kRoot, included := [(k49, kA), (k33, kB)] }
+  let oPre := EntityCore.Model.envelopeNamePreimage oEnv
+  let oOrder := match EntityCore.Codec.decode oPre with
+    | .ok (.array [.bytes r, .bytes x, .bytes y]) => baEq r kRoot.hash && baEq x k33 && baEq y k49
+    | _ => false
+  -- (3) the encoder (F122): an envelope with no included entries is a ONE-entry map.
+  -- PLANT E1: write `included` unconditionally in envelopeToCbor.
+  let bare : Envelope := { root := kRoot, included := [] }
+  let bareV := EntityCore.Codec.decode (EntityCore.Wire.payloadOfEnvelope bare)
+  let bareOne := match bareV with | .ok (.map [(.text "root", _)]) => true | _ => false
+  let fullTwo := match EntityCore.Codec.decode (EntityCore.Wire.payloadOfEnvelope kEnv) with
+    | .ok (.map kvs) => kvs.length == 2 | _ => false
+  let dupEnv : Envelope := { root := kRoot, included := [(kA.hash, kA), (kA.hash, kA)] }
+  let dupOne := match EntityCore.Codec.decode (EntityCore.Wire.payloadOfEnvelope dupEnv) with
+    | .ok v => (match mapGet v "included" with | some (.map l) => l.length == 1 | _ => false)
+    | _ => false
+  -- (4) the closed wrapper (F121), at the receive boundary. R = an honest envelope.
+  -- PLANT W1: drop the envelope-key test; W2: drop wireEntityShape on the root;
+  -- W3: drop it on included values; W4: accept `included: {}`.
+  let rEnv : Envelope := { root := kRoot, included := [(kA.hash, kA)] }
+  let rootV := toCbor kRoot
+  let inc := k29IncV rEnv
+  let honest := k29Decode (k29EnvV rootV (some inc))
+  let ir : Nat × String := (400, "invalid_request")
+  let w1 := k29Decode (k29EnvV rootV (some inc) [(.text "extra", .uint 1)])
+  let w1i := k29Decode (k29EnvV rootV (some inc) [(.uint 7, .uint 1)])
+  let w1b := k29Decode (.map [(.bytes "root".toUTF8, rootV), (.text "included", .map inc)])
+  let w1r := k29Decode (.map [(.uint 0, rootV), (.text "included", .map inc)])
+  let w2 := k29Decode (k29EnvV (k29EntV kRoot (some kRoot.hash) [(.text "x", .uint 1)]) (some inc))
+  let w3 := k29Decode (k29EnvV rootV (some [(.bytes kA.hash, k29EntV kA (some kA.hash) [(.text "x", .uint 1)])]))
+  let w4 := k29Decode (k29EnvV rootV (some []))
+  let w5 := k29Decode (.map [(.text "root", rootV), (.text "included", .array [])])
+  let w6 := k29Decode (k29EnvV rootV (some [(.text "k", toCbor kA)]))
+  let w7 := k29Decode (.map [(.text "included", .map inc)])
+  -- the wrapper is closed only AT the frame: an envelope held in `data` stays open
+  let nested := make "primitive/any" (.map [(.text "env", .map [(.text "root", rootV), (.text "extra", .uint 1)])])
+  let wOpen := k29Decode (k29EnvV (toCbor nested) none)
+  -- (5) put step 1 (F119): the root is a core/entity.
+  -- PLANT F1: compute a missing content_hash in wireEntityE (the pre-F119 behaviour).
+  let f1 := k29Decode (k29EnvV (k29EntV kRoot none [(.text "pad", .uint 0)]) (some inc))
+  let f1b := k29Decode (k29EnvV (.map [(.text "type", .text kRoot.typ), (.text "data", kRoot.data)]) (some inc))
+  let eT := make "" (.map [])
+  let f2 := k29Decode (k29EnvV (k29EntV eT) (some inc))
+  let f3 := k29Decode (k29EnvV (.map [(.text "type", .uint 3), (.text "data", .map []), (.text "content_hash", .bytes kRoot.hash)]) (some inc))
+  let f4 := k29Decode (k29EnvV (.map [(.text "type", .text "x"), (.text "dat", .map []), (.text "content_hash", .bytes kRoot.hash)]) (some inc))
+  let f5 := k29Decode (k29EnvV (.map [(.text "type", .text kRoot.typ), (.text "data", kRoot.data), (.text "content_hash", .text "h")]) (some inc))
+  -- (6) the DRAFT 7 width rule on the root's content_hash and on an included key.
+  -- PLANT H1: check the length before the code (a 0x02 at 33 bytes then reads invalid_request);
+  -- H2: accept a non-minimal varint (decode it leniently).
+  let withHash (h : ByteArray) := k29Decode (k29EnvV (k29EntV kRoot (some h)) (some inc))
+  let digest32 := Array.replicate 32 (0x11 : UInt8)
+  let us : Nat × String := (400, "unsupported_content_hash_format")
+  let h02_33 := withHash (ByteArray.mk (#[0x02] ++ digest32))
+  let h02_65 := withHash (ByteArray.mk (#[0x02] ++ Array.replicate 64 0x11))
+  let h7f_33 := withHash (ByteArray.mk (#[0x7f] ++ digest32))
+  let hByte := withHash (ByteArray.mk #[0x00])
+  let h02Byte := withHash (ByteArray.mk #[0x02])
+  let h00_32 := withHash (ByteArray.mk (#[0x00] ++ Array.replicate 31 0x11))
+  let hNonMin := withHash (ByteArray.mk (#[0x80, 0x00] ++ digest32))
+  let hTrunc := withHash (ByteArray.mk #[0x80])
+  let hEmpty := withHash ByteArray.empty
+  let hLong := withHash (kRoot.hash.push 0x00)
+  let kUs := k29Decode (k29EnvV rootV (some [(.bytes (ByteArray.mk (#[0x02] ++ digest32)), toCbor kA)]))
+  let kNonMin := k29Decode (k29EnvV rootV (some [(.bytes (ByteArray.mk (#[0x80, 0x00] ++ digest32)), toCbor kA)]))
+  let kShort := k29Decode (k29EnvV rootV (some [(.bytes (ByteArray.mk #[0x00]), toCbor kA)]))
+  -- (7) binding: hash_mismatch
+  let wrong := ByteArray.mk (kRoot.hash.data.set! 32 (kRoot.hash.data[32]! ^^^ 0x01))
+  let bRoot := withHash wrong
+  let bKey := k29Decode (k29EnvV rootV (some [(.bytes kB.hash, toCbor kA)]))
+  -- (8) the served type definitions (§3.2, §3.3 as DRAFT 7 amends them).
+  let typeField (t f : String) : Option Value :=
+    match EntityCore.TypeDefs.coreTypes.lookup t with
+    | some d => (mapGet d "fields").bind (mapGet · f)
+    | none => none
+  let isRefOpt (v : Option Value) (r : String) : Bool := match v with
+    | some fv => (match mapGet fv "type_ref", mapGet fv "optional" with
+      | some (.text x), some (.bool true) => x == r | _, _ => false)
+    | none => false
+  pure [
+    (s!"K29 name KAT: the preimage is 106 B and byte-identical (got {pre.size} B)", pre.size == 106 && k29Hex pre == preHex, true),
+    (s!"K29 name KAT: name = 0012fb05…2fc2d (got {k29Hex (envelopeName kEnv)})", k29Hex (envelopeName kEnv) == nameHex, true),
+    ("K29 name KAT: the name does not depend on the order `included` is listed in",
+      baEq (envelopeName kEnv) (envelopeName { kEnv with included := kEnv.included.reverse }), true),
+    ("K29 key order: the 33-byte 0x00 0xff.. key sorts BEFORE the 49-byte 0x00 0x00.. key (length first)",
+      EntityCore.Model.ecfKeyLt k33 k49 && !EntityCore.Model.ecfKeyLt k49 k33, true),
+    ("K29 key order: the name's preimage lists [root, k33, k49]", oOrder, true),
+    ("K29 name: a different included set is a different name", baEq (envelopeName kEnv) (envelopeName rEnv), false),
+    ("K29 F122 encoder: an envelope with no included entries encodes as a ONE-entry map {root}", bareOne, true),
+    ("K29 F122 encoder control: with entries it is {root, included}", fullTwo, true),
+    ("K29 encoder: a key listed twice is written once (`included` is a map)", dupOne, true),
+    ("K29 F121 control: the honest envelope decodes", honest == (200, "decoded"), true),
+    (s!"K29 F121 (1) an extra TEXT key in the envelope map -> 400 invalid_request (got {w1})", w1 == ir, true),
+    (s!"K29 F121 (1) an extra INTEGER key in the envelope map -> 400 invalid_request (got {w1i})", w1i == ir, true),
+    (s!"K29 F121 a BYTE-STRING key spelling root is not root -> 400 invalid_request (got {w1b})", w1b == ir, true),
+    (s!"K29 F121 an INTEGER key in root's place -> 400 invalid_request (got {w1r})", w1r == ir, true),
+    (s!"K29 F121 (2) an extra key in the root entity map -> 400 invalid_request (got {w2})", w2 == ir, true),
+    (s!"K29 F121 (3) an extra key in one included entity map -> 400 invalid_request (got {w3})", w3 == ir, true),
+    (s!"K29 F121 (4) `included: {"{}"}` -> 400 invalid_request (got {w4})", w4 == ir, true),
+    (s!"K29 F121 `included` not a map -> 400 invalid_request (got {w5})", w5 == ir, true),
+    (s!"K29 F121 a non-bytes `included` key -> 400 invalid_request (got {w6})", w6 == ir, true),
+    (s!"K29 F121 no root -> 400 invalid_request (got {w7})", w7 == ir, true),
+    (s!"K29 F121 an envelope held inside `data` stays OPEN (content) -> decodes (got {wOpen})", wOpen == (200, "decoded"), true),
+    (s!"K29 F119 a root with no content_hash (padded to 3 keys) -> 400 invalid_request, never computed (got {f1})", f1 == ir, true),
+    (s!"K29 F119 a root of {"{type, data}"} only -> 400 invalid_request (got {f1b})", f1b == ir, true),
+    (s!"K29 put step 1: an EMPTY type -> 400 invalid_request (got {f2})", f2 == ir, true),
+    (s!"K29 put step 1: a type that is not text -> 400 invalid_request (got {f3})", f3 == ir, true),
+    (s!"K29 put step 1: no data -> 400 invalid_request (got {f4})", f4 == ir, true),
+    (s!"K29 put step 1: a content_hash that is not a byte string -> 400 invalid_request (got {f5})", f5 == ir, true),
+    (s!"K29 width: 0x02 at 33 bytes -> 400 unsupported_content_hash_format, NOT invalid_request (got {h02_33})", h02_33 == us, true),
+    (s!"K29 width: 0x02 at 65 bytes -> unsupported (got {h02_65})", h02_65 == us, true),
+    (s!"K29 width: an unallocated code 0x7f at 33 bytes -> unsupported (got {h7f_33})", h7f_33 == us, true),
+    (s!"K29 width: the format byte 0x00 alone -> 400 invalid_request (got {hByte})", hByte == ir, true),
+    (s!"K29 width: a code we do not run with an EMPTY digest (0x02 alone) -> 400 invalid_request (got {h02Byte})", h02Byte == ir, true),
+    (s!"K29 width: 0x00 at 32 bytes total -> 400 invalid_request (got {h00_32})", h00_32 == ir, true),
+    (s!"K29 width: 0x00 at 34 bytes total -> 400 invalid_request (got {hLong})", hLong == ir, true),
+    (s!"K29 width: a NON-MINIMAL varint 0x80 0x00 -> 400 invalid_request (got {hNonMin})", hNonMin == ir, true),
+    (s!"K29 width: a truncated varint 0x80 -> 400 invalid_request (got {hTrunc})", hTrunc == ir, true),
+    (s!"K29 width: an empty content_hash -> 400 invalid_request (got {hEmpty})", hEmpty == ir, true),
+    (s!"K29 width on an included KEY: 0x02 at 33 bytes -> unsupported (got {kUs})", kUs == us, true),
+    (s!"K29 width on an included KEY: non-minimal 0x80 0x00 -> 400 invalid_request (got {kNonMin})", kNonMin == ir, true),
+    (s!"K29 width on an included KEY: the format byte alone -> 400 invalid_request (got {kShort})", kShort == ir, true),
+    (s!"K29 binding: a root whose 0x00 content_hash does not bind -> 400 hash_mismatch (got {bRoot})", bRoot == (400, "hash_mismatch"), true),
+    (s!"K29 binding: a mis-keyed included entry -> 400 hash_mismatch (got {bKey})", bKey == (400, "hash_mismatch"), true),
+    ("K29 type: EXECUTE declares expires_at, primitive/uint, optional",
+      isRefOpt (typeField "system/protocol/execute" "expires_at") "primitive/uint", true),
+    ("K29 type: EXECUTE declares once, primitive/bool, optional",
+      isRefOpt (typeField "system/protocol/execute" "once") "primitive/bool", true),
+    ("K29 type: EXECUTE declares audience, system/peer-id, optional (0.8.3.26 §3.2; was missing)",
+      isRefOpt (typeField "system/protocol/execute" "audience") "system/peer-id", true),
+    ("K29 type: EXECUTE_RESPONSE declares request, system/hash, optional",
+      isRefOpt (typeField "system/protocol/execute/response" "request") "system/hash", true),
+    (s!"K29 type hash pin: system/protocol/execute ({typeHashOf "system/protocol/execute"})",
+      typeHashOf "system/protocol/execute" == K29_EXEC_TYPE_HASH, true),
+    (s!"K29 type hash pin: system/protocol/execute/response ({typeHashOf "system/protocol/execute/response"})",
+      typeHashOf "system/protocol/execute/response" == K29_RESP_TYPE_HASH, true) ]
+
+/-- The in-process dispatch rows: §5.2's new order, the carried request, `once`. -/
+def k29Dispatch : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let S := EntityCore.Capability.SKEW_S_MS
+  let fut : Value := .uint (UInt64.ofNat (now + 60000))
+  let past : Value := .uint (UInt64.ofNat (now - S - 5000))
+  let inSkew : Value := .uint (UInt64.ofNat (now - S + 20000))
+  let send (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn clientSelf) e
+  let treeOnly := [gV ["system/tree"] ["*"] ["get"]]
+  -- the carried request: authored by ySelf, carried on clientSelf's session
+  -- PLANT C1: restore 401 not_session_author for an author that is not the session's peer.
+  let cOk ← send (k29Req peer ySelf [("expires_at", fut)])
+  -- PLANT C2: drop the unprotected-needs-expires_at structure refusal.
+  let cNoExp ← send (k29Req peer ySelf)
+  -- PLANT C3: drop the deadline check.
+  let cExp ← send (k29Req peer ySelf [("expires_at", past)])
+  let cSkew ← send (k29Req peer ySelf [("expires_at", inSkew)])
+  -- PLANT C4: judge the deadline BEFORE the signature.
+  let cExpBadSig ← send (k29Req peer ySelf [("expires_at", past)] (signer := xSelf))
+  -- PLANT C5: judge the deadline AFTER the capability.
+  let cExpOut ← send (k29Req peer ySelf [("expires_at", past)] (grants := treeOnly))
+  -- M-2: the carrier's authority is never lent — ySelf presents the SESSION PEER's token
+  let cLent ← send (k29Req peer ySelf [("expires_at", fut)] (grantee := clientSelf))
+  -- structure before signature: unprotected, no expires_at, bad signature -> 400
+  let cNoExpBadSig ← send (k29Req peer ySelf (signer := xSelf))
+  -- the session's own peer
+  let oNoExp ← send (k29Req peer clientSelf)
+  let oFut ← send (k29Req peer clientSelf [("expires_at", fut)])
+  let oExp ← send (k29Req peer clientSelf [("expires_at", past)])
+  -- once (we do not offer it). PLANT O1: drop the once step (it then runs: 200).
+  -- PLANT O2: move the once step before check_permission (the out-of-scope row reads 501).
+  let onceIn ← send (k29Req peer clientSelf [("expires_at", fut), ("once", .bool true)])
+  let onceCarried ← send (k29Req peer ySelf [("expires_at", fut), ("once", .bool true)])
+  let onceOut ← send (k29Req peer clientSelf [("expires_at", fut), ("once", .bool true)] (grants := treeOnly))
+  let onceNoExp ← send (k29Req peer clientSelf [("once", .bool true)])
+  let onceExp ← send (k29Req peer clientSelf [("expires_at", past), ("once", .bool true)])
+  let onceFalse ← send (k29Req peer ySelf [("expires_at", fut), ("once", .bool false)])
+  let naOnce : Envelope :=
+    { root := make "system/protocol/execute" (.map [(.text "request_id", .text "k29n"), (.text "uri", .text (localAbs peer "system/validate/echo")),
+        (.text "operation", .text "echo"), (.text "once", .bool true), (.text "expires_at", fut),
+        (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  let onceNoAuthor ← send naOnce
+  let renewOnce ← send { root := make "system/protocol/execute" (.map [(.text "request_id", .text "k29r"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "renew"), (.text "once", .bool true),
+      (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  -- fields that do not type (structure): PLANT T1: drop executeFieldsTyped.
+  let tExp ← send (k29Req peer clientSelf [("expires_at", .text "soon")])
+  let tOnce ← send (k29Req peer clientSelf [("once", .uint 1)])
+  let tOp ← send (k29Req peer clientSelf [("operation", .uint 5)])
+  -- K-2 absence at the verifier: a proof with neither `channel` nor `declarations` holds
+  let bareProof := make "system/protocol/connect/session-proof"
+    (.map [(.text "role", .text "initiator"), (.text "peer_id", .text clientSelf.peerId), (.text "binding", .bytes testH)])
+  pure [
+    (s!"K29 carried: another author's request on the session, with expires_at, under ITS OWN capability -> 200 (got {cOk})", cOk.1 == 200, true),
+    (s!"K29 carried: no expires_at -> 400 invalid_request (unprotected) (got {cNoExp})", cNoExp == (400, "invalid_request"), true),
+    (s!"K29 carried: past expires_at + S -> 403 request_expired (got {cExp})", cExp == (403, "request_expired"), true),
+    (s!"K29 deadline: past expires_at but within S -> not yet expired, 200 (got {cSkew})", cSkew.1 == 200, true),
+    (s!"K29 order: expired AND a bad signature -> 401 authentication_failed (a forgery first) (got {cExpBadSig})",
+      cExpBadSig == (401, "authentication_failed"), true),
+    (s!"K29 order: expired, validly signed, outside its capability -> 403 request_expired (got {cExpOut})",
+      cExpOut == (403, "request_expired"), true),
+    (s!"K29 M-2: a carried request presenting the SESSION PEER's grant is refused 403 (got {cLent})",
+      cLent == (403, "capability_denied"), true),
+    (s!"K29 order: structure before signature — unprotected, no expires_at, bad signature -> 400 (got {cNoExpBadSig})",
+      cNoExpBadSig == (400, "invalid_request"), true),
+    (s!"K29 own session peer: no expires_at -> 200 (protected by the channel) (got {oNoExp})", oNoExp.1 == 200, true),
+    (s!"K29 own session peer: a future expires_at -> 200 (got {oFut})", oFut.1 == 200, true),
+    (s!"K29 own session peer: past expires_at + S -> 403 request_expired (judged by the same rule) (got {oExp})", oExp == (403, "request_expired"), true),
+    (s!"K29 once: in scope, with expires_at -> 501 once_unsupported (we do not offer it) (got {onceIn})", onceIn == (501, "once_unsupported"), true),
+    (s!"K29 once: a carried request with once -> 501 once_unsupported (got {onceCarried})", onceCarried == (501, "once_unsupported"), true),
+    (s!"K29 once: outside its capability -> 403, never 501 (got {onceOut})", onceOut == (403, "capability_denied"), true),
+    (s!"K29 once: no expires_at -> 400 invalid_request (got {onceNoExp})", onceNoExp == (400, "invalid_request"), true),
+    (s!"K29 once: past expires_at -> 403 request_expired before the once step (got {onceExp})", onceExp == (403, "request_expired"), true),
+    (s!"K29 once: false asks for nothing -> 200 (got {onceFalse})", onceFalse.1 == 200, true),
+    (s!"K29 once: on an EXECUTE with no author -> 400 invalid_request, not 401 (O-7) (got {onceNoAuthor})", onceNoAuthor == (400, "invalid_request"), true),
+    (s!"K29 once: on a session operation (renew, no author) -> 400 invalid_request (got {renewOnce})", renewOnce == (400, "invalid_request"), true),
+    (s!"K29 structure: expires_at not a uint -> 400 invalid_request (got {tExp})", tExp == (400, "invalid_request"), true),
+    (s!"K29 structure: once not a bool -> 400 invalid_request (got {tOnce})", tOnce == (400, "invalid_request"), true),
+    (s!"K29 structure: an integer operation -> 400 invalid_request (got {tOp})", tOp == (400, "invalid_request"), true),
+    ("K29 emit first: an ecs proof with neither channel nor declarations is still accepted (A-79)",
+      (EntityCore.Peer.proofChannelDeclarationsFault bareProof (make "x" (.map []))).isNone, true) ]
+
+/-- Read one frame and say (status, code, named-as, signed-by-peer). -/
+def k29Ans (peer : EntityCore.Peer.Peer) (e : Option Envelope) : Nat × String × Option ByteArray × Bool :=
+  match e with
+  | some env => let (st, code) := frameAnswer (some env)
+      (st, code, bytesField env.root "request", EntityCore.Transport.signedBy peer.identity.peerEntity env)
+  | none => (0, "NO FRAME", none, false)
+
+def k29WriteV (c : SessionIO) (v : Value) : IO Unit := do
+  let p := EntityCore.Codec.encode v
+  cRaw c (EntityCore.Net.be32 p.size ++ p)
+
+def k29NameIs (a : Option ByteArray) (b : ByteArray) : Bool := match a with | some x => baEq x b | none => false
+
+/-- The responder on the wire: every response signed, and named only past the boundary. -/
+def k29Wire : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  -- authenticate's own response: signed and named
+  let (c0, _) ← peerSession peer
+  let auth := authEnvFor clientSelf c0.binding
+  cWrite c0 auth
+  let aAns := k29Ans peer ((← within 3000 (cRead c0)).getD none)
+  -- renew: a session operation, no author — signed and named
+  let renew : Envelope := { root := make "system/protocol/execute" (.map [(.text "request_id", .text "k29-renew"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "renew"),
+      (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  cWrite c0 renew
+  let rAns := k29Ans peer ((← within 3000 (cRead c0)).getD none)
+  cClose c0
+  -- R and its copies on one established session
+  let c ← estSession peer
+  let R := k29Req peer clientSelf (rid := "k29-R")
+  let rootV := toCbor R.root
+  let inc := k29IncV R
+  let copy (v : Value) : IO (Nat × String × Option ByteArray × Bool) := do
+    k29WriteV c v
+    pure (k29Ans peer ((← within 3000 (cRead c)).getD none))
+  -- PLANT S1 (the §9 F121 plant): name every response to a frame that DECODES as CBOR
+  -- (decode that drops unknown keys) — (1)-(3) are then named as R.
+  let c1 ← copy (k29EnvV rootV (some inc) [(.text "extra", .uint 1)])
+  let c2 ← copy (k29EnvV (k29EntV R.root (some R.root.hash) [(.text "x", .uint 1)]) (some inc))
+  let c3 ← copy (k29EnvV rootV (some (match inc with
+      | (k, _) :: rest => (k, k29EntV R.included.head!.2 (some R.included.head!.2.hash) [(.text "x", .uint 1)]) :: rest
+      | [] => [])))
+  let c4 ← copy (k29EnvV rootV (some []))
+  let w02 ← copy (k29EnvV (k29EntV R.root (some (ByteArray.mk (#[0x02] ++ Array.replicate 32 0x11)))) (some inc))
+  let wByte ← copy (k29EnvV (k29EntV R.root (some (ByteArray.mk #[0x00]))) (some inc))
+  let noHash ← copy (k29EnvV (.map [(.text "type", .text R.root.typ), (.text "data", R.root.data)]) (some inc))
+  let badHash ← copy (k29EnvV (k29EntV R.root (some (ByteArray.mk (R.root.hash.data.set! 32 (R.root.hash.data[32]! ^^^ 1))))) (some inc))
+  let misKey ← copy (k29EnvV rootV (some (match inc with
+      | (_, v) :: rest => (.bytes (make "primitive/any" (.map [(.text "q", .uint 9)])).hash, v) :: rest
+      | [] => [])))
+  -- non-canonical: the whole frame under a tag
+  let pR := EntityCore.Wire.payloadOfEnvelope R
+  let tagged := ByteArray.mk #[0xc0] ++ pR
+  cRaw c (EntityCore.Net.be32 tagged.size ++ tagged)
+  let nonCanon := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  -- past the boundary: an integer operation, the broken copy, a third root type -> NAMED
+  -- PLANT S2: name a refusal by the ROOT's hash.
+  let intOp := k29Req peer clientSelf [("operation", .uint 5)] (rid := "k29-int")
+  cWrite c intOp
+  let intAns := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  -- F120 the broken copy: R with its author's signature altered (re-keyed, so it binds)
+  let sgR := (R.included.find? (fun kv => kv.2.typ == "system/signature"
+    && (match bytesField kv.2 "target" with | some t => baEq t R.root.hash | none => false))).map (·.2)
+  let broken : Envelope := match sgR with
+    | some sg =>
+      let bad := make "system/signature" (.map [(.text "target", .bytes R.root.hash),
+        (.text "signer", .bytes clientSelf.identityHash), (.text "algorithm", .text "ed25519"),
+        (.text "signature", .bytes (EntityCore.Crypto.ed25519Sign xSelf.priv R.root.hash))])
+      { R with included := (R.included.filter (fun kv => !baEq kv.1 sg.hash)) ++ [(bad.hash, bad)] }
+    | none => R
+  cWrite c broken
+  let brokenAns := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  let other : Envelope := { root := make "test/other" (.map [(.text "request_id", .text "k29-o")]), included := [] }
+  cWrite c other
+  let otherAns := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  -- and R itself: its answer is the one named R
+  cWrite c R
+  let rRAns := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  -- a handler refusal (403) past the boundary
+  let out := k29Req peer clientSelf (grants := [gV ["system/tree"] ["*"] ["get"]]) (rid := "k29-403")
+  cWrite c out
+  let outAns := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  cClose c
+  -- 503 session_closing, through the reader: signed and named
+  let (s5, c5) ← loopPair
+  let conn5 ← establishedConn
+  let cio5 ← EntityCore.Transport.ConnIO.new s5 (some peer.identity) (some conn5.remotePeer)
+  conn5.closing.set true
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio5 (EntityCore.Transport.answerExecute peer conn5 cio5)) .dedicated
+  let e5 := k29Req peer clientSelf (rid := "k29-503")
+  cWrite c5 e5
+  let a503 := k29Ans peer ((← within 3000 (cRead c5)).getD none)
+  cClose c5
+  -- (a2) the transport ends mid-frame with our write side open: the best-effort coded frame,
+  -- signed, naming nothing. PLANT A1: send it unsigned (writeFramed instead of writeResponse).
+  let (s6, c6) ← loopPair
+  let conn6 ← establishedConn
+  let cio6 ← EntityCore.Transport.ConnIO.new s6 (some peer.identity) (some conn6.remotePeer)
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio6 (EntityCore.Transport.answerExecute peer conn6 cio6)) .dedicated
+  cRaw c6 (EntityCore.Net.be32 100 ++ ByteArray.mk (Array.replicate 10 0x00))
+  EntityCore.Net.tcpShutdown c6.fd 1
+  let aTr := k29Ans peer ((← within 3000 (cRead c6)).getD none)
+  cClose c6
+  let ir := (400, "invalid_request")
+  let refusedUnnamed (a : Nat × String × Option ByteArray × Bool) (want : Nat × String) : Bool :=
+    (a.1, a.2.1) == want && a.2.2.1.isNone && a.2.2.2
+  let namedAs (a : Nat × String × Option ByteArray × Bool) (n : ByteArray) : Bool := k29NameIs a.2.2.1 n && a.2.2.2
+  pure [
+    (s!"K29 §3a authenticate's response is signed by the responder and names the authenticate envelope ({aAns.1})",
+      aAns.1 == 200 && namedAs aAns (envelopeName auth), true),
+    (s!"K29 §3a renew's response is signed and named ({rAns.1} {rAns.2.1})", rAns.1 == 200 && namedAs rAns (envelopeName renew), true),
+    (s!"K29 F121 wire (1) extra envelope key -> signed 400 invalid_request, NO request ({c1.1} {c1.2.1})", refusedUnnamed c1 ir, true),
+    (s!"K29 F121 wire (2) extra root-entity key -> signed 400 invalid_request, NO request ({c2.1} {c2.2.1})", refusedUnnamed c2 ir, true),
+    (s!"K29 F121 wire (3) extra included-entity key -> signed 400 invalid_request, NO request ({c3.1} {c3.2.1})", refusedUnnamed c3 ir, true),
+    (s!"K29 F121 wire (4) R's root alone with included: {"{}"} -> signed 400 invalid_request, NO request ({c4.1} {c4.2.1})", refusedUnnamed c4 ir, true),
+    (s!"K29 width wire: 0x02 at 33 bytes -> signed 400 unsupported_content_hash_format, NO request ({w02.2.1})",
+      refusedUnnamed w02 (400, "unsupported_content_hash_format"), true),
+    (s!"K29 width wire: the format byte alone -> signed 400 invalid_request, NO request ({wByte.2.1})", refusedUnnamed wByte ir, true),
+    (s!"K29 F119 wire: a root with no content_hash -> signed 400 invalid_request, NO request, never run ({noHash.1} {noHash.2.1})", refusedUnnamed noHash ir, true),
+    (s!"K29 wire: a root failing its hash -> signed 400 hash_mismatch, NO request ({badHash.2.1})", refusedUnnamed badHash (400, "hash_mismatch"), true),
+    (s!"K29 wire: a mis-keyed included entry -> signed 400 hash_mismatch, NO request ({misKey.2.1})", refusedUnnamed misKey (400, "hash_mismatch"), true),
+    (s!"K29 F118 wire: a non-canonical frame -> signed 400 non_canonical_ecf, NO request ({nonCanon.2.1})", refusedUnnamed nonCanon (400, "non_canonical_ecf"), true),
+    (s!"K29 F114 wire: an integer operation passes the boundary -> 400 invalid_request NAMED as its envelope ({intAns.1} {intAns.2.1})",
+      (intAns.1, intAns.2.1) == ir && namedAs intAns (envelopeName intOp), true),
+    (s!"K29 F120 the broken copy -> 401 named as the COPY's envelope ({brokenAns.1} {brokenAns.2.1})",
+      (brokenAns.1, brokenAns.2.1) == (401, "authentication_failed") && namedAs brokenAns (envelopeName broken), true),
+    ("K29 F120 ... and the copy's name is not R's", baEq (envelopeName broken) (envelopeName R), false),
+    (s!"K29 a third root type passes the boundary -> 400 invalid_request NAMED ({otherAns.1} {otherAns.2.1})",
+      (otherAns.1, otherAns.2.1) == ir && namedAs otherAns (envelopeName other), true),
+    (s!"K29 R's own answer is 200, signed, named R ({rRAns.1})", rRAns.1 == 200 && namedAs rRAns (envelopeName R), true),
+    (s!"K29 a handler-chain refusal (403) is signed and named ({outAns.1} {outAns.2.1})",
+      outAns.1 == 403 && namedAs outAns (envelopeName out), true),
+    (s!"K29 503 session_closing is signed and named ({a503.1} {a503.2.1})",
+      (a503.1, a503.2.1) == (503, "session_closing") && namedAs a503 (envelopeName e5), true),
+    (s!"K29 (a2) the transport ends mid-frame, our write side open -> signed 400 invalid_request, NO request ({aTr.1} {aTr.2.1})",
+      refusedUnnamed aTr ir, true) ]
+
+/-- A response to `req` from the test end, sealed by `signer` (`none` = unsigned) and
+naming `request` (`none` = no request). -/
+def k29Resp (req : Envelope) (signer : Option EntityCore.Identity.Self) (request : Option ByteArray)
+    (status : Nat := 200) : Envelope :=
+  EntityCore.Transport.sealResponse signer request
+    { root := EntityCore.Wire.makeResponse ((textField req.root "request_id").getD "") status
+                (make "primitive/any" (.map [])), included := [] }
+
+/-- One outbound call on `cio`, answered by the test end `c` with `craft req` (a list of
+frames); `true` when the call was answered (`reply`) within its deadline. -/
+def k29Call (cio : EntityCore.Transport.ConnIO) (c : SessionIO) (rid : String)
+    (craft : Envelope → List Envelope) (ms : Nat := 400) : IO Bool := do
+  let req := mkReq rid
+  let t ← IO.asTask (EntityCore.Transport.outboundWithin cio req (some ms)) .dedicated
+  match ← within 2000 (cRead c) with
+  | some (some r) => for f in craft r do cWrite c f
+  | _ => pure ()
+  match ← within (ms + 2000) (IO.wait t) with
+  | some (.ok (.reply _)) => pure true
+  | _ => pure false
+
+/-- The caller (§3a, F113's switch): what this peer HEARS. The test end plays the session's
+peer, `ySelf`. -/
+def k29Caller : IO (List (String × Bool × Bool)) := do
+  let (s, c) ← loopPair
+  let remote ← IO.mkRef (some ySelf.peerEntity)
+  let cio ← EntityCore.Transport.ConnIO.new s none (some remote) (enforce := false)
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio (fun _ => pure ())) .dedicated
+  let nm := envelopeName
+  -- PLANT P1 (the planted trigger test): make the §3a check unconditional — the spike's
+  -- behaviour — and this OFF-arm row goes red.
+  let offUnsigned ← k29Call cio c "k29-u" (fun r => [k29Resp r none none])
+  let offGood ← k29Call cio c "k29-g" (fun r => [k29Resp r (some ySelf) (some (nm r))])
+  -- PLANT P2: accept a signed response whatever it names (match by request_id only).
+  let offWrongReq ← k29Call cio c "k29-w" (fun r => [k29Resp r (some ySelf) (some (nm (mkReq "someone-else")))])
+  -- PLANT P3: match on the ROOT's hash (the §9 F120 plant).
+  let offRootName ← k29Call cio c "k29-rh" (fun r => [k29Resp r (some ySelf) (some r.root.hash)])
+  -- PLANT P4: skip the signature check when `request` is right.
+  let offBadKey ← k29Call cio c "k29-k" (fun r => [k29Resp r (some xSelf) (some (nm r))])
+  let offForged ← k29Call cio c "k29-f" (fun r =>
+    let base := k29Resp r none (some (nm r))
+    let bad := make "system/signature" (.map [(.text "target", .bytes base.root.hash),
+      (.text "signer", .bytes ySelf.identityHash), (.text "algorithm", .text "ed25519"),
+      (.text "signature", .bytes (EntityCore.Crypto.ed25519Sign xSelf.priv base.root.hash))])
+    [{ base with included := [(bad.hash, bad)] }])
+  let offNamedUnsigned ← k29Call cio c "k29-nu" (fun r => [k29Resp r none (some (nm r))])
+  let offSignedNoName ← k29Call cio c "k29-sn" (fun r => [k29Resp r (some ySelf) none 400])
+  let d0 ← cio.discarded.get
+  let offTwice ← k29Call cio c "k29-2" (fun r => [k29Resp r (some ySelf) (some (nm r)), k29Resp r (some ySelf) (some (nm r))])
+  IO.sleep 200
+  let d1 ← cio.discarded.get
+  cClose c
+  -- ON
+  let (s2, c2) ← loopPair
+  let cio2 ← EntityCore.Transport.ConnIO.new s2 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := true)
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio2 (fun _ => pure ())) .dedicated
+  let onUnsigned ← k29Call cio2 c2 "k29-on-u" (fun r => [k29Resp r none none])
+  let onGood ← k29Call cio2 c2 "k29-on-g" (fun r => [k29Resp r (some ySelf) (some (nm r))])
+  cClose c2
+  -- a response whose wrapper is open never reaches routing
+  let (s3, c3) ← loopPair
+  let cio3 ← EntityCore.Transport.ConnIO.new s3 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := false)
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio3 (fun _ => pure ())) .dedicated
+  let t3 ← IO.asTask (EntityCore.Transport.outboundWithin cio3 (mkReq "k29-open") (some 400)) .dedicated
+  let r3 ← within 2000 (cRead c3)
+  match r3 with
+  | some (some r) =>
+    let good := k29Resp r (some ySelf) (some (nm r))
+    k29WriteV c3 (k29EnvV (toCbor good.root) (some (k29IncV good)) [(.text "extra", .uint 1)])
+  | _ => pure ()
+  let openHeard := match ← within 2500 (IO.wait t3) with | some (.ok (.reply _)) => true | _ => false
+  cClose c3
+  -- F108: a resend on a new connection gets a new request_id.
+  -- PLANT R1: restore the per-connection counter (`out-N`).
+  let cA ← EntityCore.Peer.Conn.new
+  let cB ← EntityCore.Peer.Conn.new
+  let idA ← cA.nextOutRequestId
+  let idB ← cB.nextOutRequestId
+  let idA2 ← cA.nextOutRequestId
+  let isHex32 (x : String) : Bool := x.length == 32 && x.toList.all (fun ch => (ch ≥ '0' && ch ≤ '9') || (ch ≥ 'a' && ch ≤ 'f'))
+  let fA ← EntityCore.Peer.freshRequestId
+  let fB ← EntityCore.Peer.freshRequestId
+  pure [
+    ("K29 F113 OFF (dev): an unsigned, unnamed ecs response is still heard by request_id", offUnsigned, true),
+    ("K29 OFF: signed by the session's peer and naming the envelope written -> heard", offGood, true),
+    ("K29 OFF: a signed response whose request names another envelope -> discarded (the call times out)", offWrongReq, false),
+    ("K29 OFF: a signed response naming the ROOT's hash, not the envelope -> discarded", offRootName, false),
+    ("K29 OFF: a named response signed by ANOTHER key -> discarded", offBadKey, false),
+    ("K29 OFF: a named response whose signature claims the peer but does not verify -> discarded", offForged, false),
+    ("K29 OFF: named but unsigned -> held to both, discarded", offNamedUnsigned, false),
+    ("K29 OFF: a signed refusal with no request ends nothing -> discarded (no id-only match)", offSignedNoName, false),
+    ("K29 OFF: a valid answer is heard once ...", offTwice, true),
+    (s!"K29 ... and a second answer naming the answered call is discarded and every discard is counted ({d0} -> {d1})",
+      d0 ≥ 6 && d1 == d0 + 1, true),
+    ("K29 F113 ON: an unsigned, unnamed response -> discarded", onUnsigned, false),
+    ("K29 ON: signed and named -> heard", onGood, true),
+    ("K29 F121 caller: a response with an extra wrapper key never reaches routing (the call times out)", openHeard, false),
+    (s!"K29 F108: a resend on a NEW connection gets a new request_id ({idA} vs {idB})", idA != idB, true),
+    ("K29 F108: ... and on the same connection too", idA != idA2, true),
+    (s!"K29 F108: a request_id is 16 random bytes, hex ({idA})", isHex32 idA && isHex32 fA, true),
+    ("K29 F108: the authenticate allocator (freshRequestId) never repeats", fA != fB, true) ]
+
+-- ── K-29-1 alignment (AL-1 … AL-7): ONE reading per split, fixed for the cohort ───────────
+-- Each row names its reading. A row that was GREEN on the carry is evidence and carries the
+-- PLANT of the other reading that turned it red; a row that was RED names the fix.
+
+/-- `k29Req` with the capability minted to an arbitrary grantee HASH (AL-1's unresolvable
+grantee: a zero or malformed `grantee` never resolves). -/
+def alReqG (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (granteeH : ByteArray)
+    (extra : List (String × Value) := []) (signer : EntityCore.Identity.Self := k) (rid : String := "al") : Envelope :=
+  let (cap, capSig) := EntityCore.Peer.mintTokenAt peer 1 granteeH none none EntityCore.Peer.openGrantsScope
+  let exec := k29With (tExec rid (localAbs peer "system/validate/echo") "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) k.identityHash (some cap.hash)) extra
+  let sg := EntityCore.Identity.signEntity signer exec
+  { root := exec, included := [ (k.identityHash, k.peerEntity), (sg.hash, sg), (cap.hash, cap),
+      (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }
+
+/-- An echo EXECUTE by `xSelf` presenting a 67-link chain (§4.10(b): over-deep), rooted at
+`peer`, with `extra` EXECUTE members. -/
+def alDeep (peer : EntityCore.Peer.Peer) (extra : List (String × Value)) : Envelope := Id.run do
+  let sign := EntityCore.Identity.signEntity
+  let me := peer.identity
+  let root := s7Token peer.localPeer me.identityHash xSelf.identityHash none
+  let mut prev := root
+  let mut inc := r4Pairs [me.peerEntity, xSelf.peerEntity, root, sign me root]
+  for i in [0:66] do
+    let l := r4Link peer.localPeer xSelf.identityHash xSelf.identityHash prev.hash (100 + i)
+    inc := inc ++ r4Pairs [l, sign xSelf l]
+    prev := l
+  let exec := k29With (tExec "al-deep" (localAbs peer "system/validate/echo") "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) xSelf.identityHash (some prev.hash)) extra
+  let sg := sign xSelf exec
+  return { root := exec, included := inc ++ [(sg.hash, sg)] }
+
+def alCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let S := EntityCore.Capability.SKEW_S_MS
+  let fut : Value := .uint (UInt64.ofNat (now + 60000))
+  let past : Value := .uint (UInt64.ofNat (now - S - 5000))
+  let zeroG := ByteArray.mk (Array.replicate 33 (0 : UInt8))
+  let send (k : EntityCore.Identity.Self) (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn k) e
+  -- ── AL-1, the deadline's place: RED on the carry (unresolvable_grantee sat before the
+  -- deadline), FIXED by judging the deadline right after the signature check.
+  let a1Unres ← send clientSelf (alReqG peer clientSelf zeroG [("expires_at", fut)])
+  let a1ExpUnres ← send clientSelf (alReqG peer clientSelf zeroG [("expires_at", past)])
+  -- PLANT AL1-D: answer chain_depth_exceeded before the deadline.
+  let a1Deep ← send xSelf (alDeep peer [("expires_at", fut)])
+  let a1ExpDeep ← send xSelf (alDeep peer [("expires_at", past)])
+  let a1ExpBadSig ← send clientSelf (alReqG peer clientSelf zeroG [("expires_at", past)] (signer := xSelf))
+  -- ── AL-2, `once` with no author, a session operation included. GREEN on the carry.
+  -- PLANT AL2: drop the connect path's once refusal (renew then runs: 200).
+  let ping1 ← send clientSelf { root := make "system/protocol/execute" (.map [(.text "request_id", .text "al-ping"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "ping"), (.text "once", .bool true),
+      (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  let renewF ← send clientSelf { root := make "system/protocol/execute" (.map [(.text "request_id", .text "al-rf"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "renew"), (.text "once", .bool false),
+      (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  let c ← estSession peer
+  let renew : Envelope := { root := make "system/protocol/execute" (.map [(.text "request_id", .text "al-renew"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "renew"), (.text "once", .bool true),
+      (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  cWrite c renew
+  let a2 := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  cClose c
+  -- ── AL-3, a response that fails the receive boundary: RED on the carry (answered with a
+  -- coded 400), FIXED: discarded and counted, no frame written back.
+  let (s3, c3) ← loopPair
+  let cio3 ← EntityCore.Transport.ConnIO.new s3 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := false)
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio3 (fun _ => pure ())) .dedicated
+  let d3a ← cio3.discarded.get
+  let t3 ← IO.asTask (EntityCore.Transport.outboundWithin cio3 (mkReq "al3-open") (some 600)) .dedicated
+  match ← within 2000 (cRead c3) with
+  | some (some r) =>
+    let good := k29Resp r (some ySelf) (some (envelopeName r))
+    k29WriteV c3 (k29EnvV (toCbor good.root) (some (k29IncV good)) [(.text "extra", .uint 1)])
+  | _ => pure ()
+  -- a NON-CANONICAL response (the whole frame under a tag) and a response with `included: {}`:
+  -- also responses, also discarded. (No per-frame read for "nothing came back": an abandoned
+  -- bounded read would keep reading and steal the next frame. The stream is ordered, so the
+  -- FIRST frame back after the not-CBOR frame below must be that frame's 400.)
+  let tagged := ByteArray.mk #[0xc0] ++ EntityCore.Wire.payloadOfEnvelope (k29Resp (mkReq "al3-t") (some ySelf) none)
+  cRaw c3 (EntityCore.Net.be32 tagged.size ++ tagged)
+  let rE := k29Resp (mkReq "al3-e") none none
+  k29WriteV c3 (k29EnvV (toCbor rE.root) (some []))
+  let heard3 := match ← within 2500 (IO.wait t3) with | some (.ok (.reply _)) => true | _ => false
+  IO.sleep 100
+  let d3b ← cio3.discarded.get
+  -- unchanged: bytes that are not CBOR, and a root of another type failing the wrapper
+  cRaw c3 (EntityCore.Net.be32 3 ++ ByteArray.mk #[0xff, 0xff, 0xff])
+  let garbage ← readIdStatus c3 2000
+  let oth := make "test/other" (.map [(.text "request_id", .text "al3-o")])
+  k29WriteV c3 (k29EnvV (toCbor oth) none [(.text "extra", .uint 1)])
+  let otherOpen ← readIdStatus c3 2000
+  cClose c3
+  -- ── AL-4 / AL-5, caller routing and the legacy arm. GREEN on the carry.
+  let (s4, c4) ← loopPair
+  let cio4 ← EntityCore.Transport.ConnIO.new s4 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := false)
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio4 (fun _ => pure ())) .dedicated
+  -- PLANT AL4: route a named response by its name alone (request_id not compared).
+  let a4 ← k29Call cio4 c4 "al4" (fun r => [EntityCore.Transport.sealResponse (some ySelf) (some (envelopeName r))
+      { root := EntityCore.Wire.makeResponse "al4-some-other-id" 200 (make "primitive/any" (.map [])), included := [] }])
+  let a4ok ← k29Call cio4 c4 "al4-ok" (fun r => [k29Resp r (some ySelf) (some (envelopeName r))])
+  -- PLANT AL5: count ANY system/signature in `included` as "carries a signature".
+  let otherE := make "system/capability/grant" (.map [(.text "token", .bytes zeroG)])
+  let sgOther := EntityCore.Identity.signEntity ySelf otherE
+  let a5 ← k29Call cio4 c4 "al5" (fun r =>
+    let base := k29Resp r none none
+    [{ base with included := [(sgOther.hash, sgOther), (otherE.hash, otherE)] }])
+  -- the same response whose signature DOES target its root, unnamed: held to both, discarded
+  let a5root ← k29Call cio4 c4 "al5-root" (fun r => [k29Resp r (some ySelf) none])
+  cClose c4
+  -- ── AL-6, the mistyped EXECUTE. GREEN on the carry.
+  -- PLANT AL6-C: judge the field types BEFORE 503 session_closing.
+  let connC ← establishedConn clientSelf
+  connC.closing.set true
+  let a6Closing ← dAns peer connC (k29Req peer clientSelf [("operation", .uint 5)])
+  -- PLANT AL6-A: judge the field types AFTER the address gate.
+  let badUri : Value := .text "/notapeer/x"
+  let a6Addr ← send clientSelf (k29Req peer clientSelf [("uri", badUri)])
+  let a6Both ← send clientSelf (k29Req peer clientSelf [("uri", badUri), ("operation", .uint 5)])
+  let a6Aud ← send clientSelf (k29Req peer clientSelf [("audience", .uint 7)])
+  let ir := (400, "invalid_request")
+  pure [
+    (s!"AL-1 antecedent: an unexpired request whose grantee does not resolve -> 401 unresolvable_grantee (got {a1Unres})",
+      a1Unres == (401, "unresolvable_grantee"), true),
+    (s!"AL-1 an EXPIRED request whose capability's grantee does not resolve -> 403 request_expired (got {a1ExpUnres})",
+      a1ExpUnres == (403, "request_expired"), true),
+    (s!"AL-1 antecedent: an unexpired request with a 67-link chain -> 400 chain_depth_exceeded (got {a1Deep})",
+      a1Deep == (400, "chain_depth_exceeded"), true),
+    (s!"AL-1 an EXPIRED request whose chain is over-deep -> 403 request_expired (got {a1ExpDeep})",
+      a1ExpDeep == (403, "request_expired"), true),
+    (s!"AL-1 an EXPIRED request with a bad author signature -> 401 authentication_failed (unchanged) (got {a1ExpBadSig})",
+      a1ExpBadSig == (401, "authentication_failed"), true),
+    (s!"AL-2 an established session's renew with once: true -> 400 invalid_request, signed and named ({a2.1} {a2.2.1})",
+      (a2.1, a2.2.1) == ir && k29NameIs a2.2.2.1 (envelopeName renew) && a2.2.2.2, true),
+    (s!"AL-2 ... ping with once: true -> 400 invalid_request (got {ping1})", ping1 == ir, true),
+    (s!"AL-2 ... renew with once: false is read as absent -> 200 (got {renewF})", renewF.1 == 200, true),
+    (s!"AL-3 a signed, named response with an extra envelope key, a non-canonical response and one with included: {"{}"} -> NO frame written back: the next frame is the not-CBOR frame's 400 (got {garbage})",
+      garbage == some ("", 400), true),
+    ("AL-3 ... the outstanding request times out", heard3, false),
+    (s!"AL-3 ... and the discard counter rises by one per response ({d3a} -> {d3b})", d3b == d3a + 3, true),
+    (s!"AL-3 unchanged: a root of another type with an open wrapper -> its coded 400 (got {otherOpen})",
+      otherOpen == some ("al3-o", 400), true),
+    ("AL-4 a signed response naming the outstanding envelope with a DIFFERENT request_id -> discarded, the call times out", a4, false),
+    ("AL-4 antecedent: the same response with the call's request_id -> heard", a4ok, true),
+    ("AL-5 trigger OFF: no request, included holds a signature over ANOTHER entity -> heard by request_id", a5, true),
+    ("AL-5 antecedent: no request, a signature over the ROOT -> held to both, discarded", a5root, false),
+    (s!"AL-6 on a closing session a mistyped EXECUTE -> 503 session_closing (got {a6Closing})", a6Closing == (503, "session_closing"), true),
+    (s!"AL-6 antecedent: a well-typed EXECUTE whose uri fails the address gate -> the gate's code (got {a6Addr})",
+      a6Addr.1 == 400 && a6Addr != ir, true),
+    (s!"AL-6 a mistyped operation whose uri also fails the address gate -> 400 invalid_request, not the gate's code (got {a6Both})",
+      a6Both == ir, true),
+    (s!"AL-6 an integer audience -> 400 invalid_request (got {a6Aud})", a6Aud == ir, true),
+    ("AL-7 hello declares once_max_ms: primitive/uint, optional (the oracle's render)",
+      typeHashOf "system/protocol/connect/hello" == HELLO_HASH, true),
+    ("AL-7 authenticate declares once_max_ms: primitive/uint, optional (the oracle's render)",
+      typeHashOf "system/protocol/connect/authenticate" == AUTH_HASH, true),
+    ("AL-7 execute keeps audience as the oracle renders it (system/peer-id, optional) — hash pinned",
+      typeHashOf "system/protocol/execute" == K29_EXEC_TYPE_HASH, true) ]
+
+def k29Cases : IO (List (String × Bool × Bool)) := do
+  pure ((← k29Codec) ++ (← k29Dispatch) ++ (← k29Wire) ++ (← k29Caller) ++ (← alCases))
+
 def sessCases : IO (List (String × Bool × Bool)) := do
   pure ((← s0Cases) ++ (← kvCases) ++ (← s1Cases) ++ (← s1Transport) ++ (← s1Wire) ++ (← s2Cases) ++ (← s2Renew)
     ++ (← s4Cases) ++ (← s5Cases) ++ (← s6Cases) ++ (← boundsCases))
@@ -7360,7 +8061,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

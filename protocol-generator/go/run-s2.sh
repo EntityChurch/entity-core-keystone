@@ -182,7 +182,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  314 = K-29-1, the M1 carry: spike/plain (308 at 2ed27aec) merged onto dev (+ C-10 and the
 #        three TestK1K2*), + TestFoldTriggerResponse, TestFoldTriggerProof (FoldTrigger, F113:
 #        emit first, enforce second; plants FT1-FT3). Absence rows inverted in place on ecs/tls13.
-FLOOR="${GO_TEST_FLOOR:-314}"
+#  321 = K-29-1 alignment (align-brief AL-1…AL-7): + seven in peer/k291_align_test.go —
+#        AL-1 the deadline before unresolvable_grantee and chain_depth_exceeded, AL-2 `once`
+#        with no author is 400 on connect too, AL-3 a response failing the receive boundary
+#        is discarded with no frame back, AL-4 routing by request_id AND request, AL-5 the
+#        legacy arm's signature is over the root, AL-6 audience/deliver_token typed before
+#        the address gate, AL-7 audience and once_max_ms declared. Re-pinned in place, not
+#        added: three digests in type_registry_test.go (execute, hello, authenticate).
+FLOOR="${GO_TEST_FLOOR:-321}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

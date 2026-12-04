@@ -177,22 +177,27 @@ final class SessionConnectTests: XCTestCase {
     /// An authenticated request on the established session, as `author`, presenting the
     /// session's own grant (from `authenticateSession`), with `audience` as given.
     func treeGet(_ p: Peer, conn: Int, grant: Peer.DispatchResult, author: Identity, audience: String?,
-                 uri: String? = nil, badSignature: Bool = false) async throws -> (UInt64?, String?) {
-        let tok = try XCTUnwrap(grant.included.first { $0.entity.type == "system/capability/token" })
+                 uri: String? = nil, badSignature: Bool = false, expiresAt: UInt64? = nil,
+                 capability: BuiltEntity? = nil, extra: [BuiltEntity] = []) async throws -> (UInt64?, String?) {
+        let tok = try capability ?? XCTUnwrap(grant.included.first { $0.entity.type == "system/capability/token" })
         let exec = try Wire.buildExecute(requestID: "s4", uri: uri ?? ("/" + local.peerID + "/system/tree"), operation: "get",
                                          params: try Model.make(type: "system/tree/get-request", fields: []),
                                          author: author.identityHash, capability: tok.hash,
-                                         resourceTargets: ["system/type/system/peer"], audience: audience)
+                                         resourceTargets: ["system/type/system/peer"], audience: audience,
+                                         expiresAt: expiresAt)
         let sig = try author.signatureEntity(target: badSignature ? tok.hash : exec.hash)
         var seen = Set<HashKey>()
-        let inc = ([sig, author.peerEntity] + grant.included).filter { seen.insert(HashKey($0.hash)).inserted }
+        let inc = ([sig, author.peerEntity] + grant.included + extra).filter { seen.insert(HashKey($0.hash)).inserted }
         let r = await p.dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc)),
                                  connID: conn, outbound: nil).response.entity.data
         return (r.uintAt("status"), r.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
 
-    /// PLANTS C2, C3. `author` ≠ the session's peer is 401 not_session_author — after the
-    /// address gate (invalid_path, then foreign namespace / audience), before the signature.
+    /// PLANTS C2, C3 (rewritten K-29-1, carried-request DRAFT 7 §4.2a replaced:
+    /// `not_session_author` is DELETED). `author` ≠ the session's peer is a CARRIED request: with
+    /// no `expires_at` it is unprotected and refused 400 invalid_request at the STRUCTURE step —
+    /// after the address gate (invalid_path, then foreign namespace / audience), before the
+    /// signature (a bad signature changes nothing).
     func testNotSessionAuthorAndTheAddressTableOrder() async throws {
         let p = try await Peer(seed: localSeed)
         let g = try await p.authenticateSession(45, as: client)
@@ -200,15 +205,15 @@ final class SessionConnectTests: XCTestCase {
         var r = try await treeGet(p, conn: 45, grant: g, author: client, audience: lp)
         XCTAssertEqual(r.0, 200, "antecedent: the session's own author is served (\(r.1 ?? ""))")
         r = try await treeGet(p, conn: 45, grant: g, author: other, audience: lp)
-        XCTAssertEqual(r.0, 401); XCTAssertEqual(r.1, "not_session_author")
+        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_request", "a carried request with no expires_at")
         r = try await treeGet(p, conn: 45, grant: g, author: other, audience: lp, badSignature: true)
-        XCTAssertEqual(r.1, "not_session_author", "before the signature check")
+        XCTAssertEqual(r.1, "invalid_request", "structure before the signature check")
         r = try await treeGet(p, conn: 45, grant: g, author: other, audience: lp, uri: "/foo/system/tree")
-        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_path", "invalid_path precedes not_session_author")
+        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_path", "invalid_path precedes the structure step")
         r = try await treeGet(p, conn: 45, grant: g, author: other, audience: lp, uri: "/" + other.peerID + "/system/tree")
-        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_request", "a foreign namespace precedes not_session_author")
+        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_request", "a foreign namespace precedes the structure step")
         r = try await treeGet(p, conn: 45, grant: g, author: other, audience: other.peerID)
-        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_request", "audience ≠ local precedes not_session_author")
+        XCTAssertEqual(r.0, 400); XCTAssertEqual(r.1, "invalid_request", "audience ≠ local precedes the structure step")
         r = try await treeGet(p, conn: 45, grant: g, author: client, audience: lp, badSignature: true)
         XCTAssertEqual(r.0, 401); XCTAssertEqual(r.1, "authentication_failed", "the session's author, a bad signature: §5.2a")
     }
@@ -268,7 +273,8 @@ final class SessionConnectTests: XCTestCase {
             let rid = try Wire.decodeEnvelope(ab).root.data.textAt("request_id") ?? ""
             _ = ch.writeFrame(try responseBytes(rid, status: 200))
             // An EXECUTE with no author (§5.2a's 401), then one authored by another identity
-            // (§4.2a's 401 not_session_author).
+            // with no `expires_at` (carried, unprotected: 400 invalid_request — K-29-1; BEFORE:
+            // §4.2a's 401 not_session_author).
             _ = ch.writeFrame(try bareExecute("to-initiator-1"))
             let a = try await readRemote(ch, within: 10, "the initiator's answer")
             let stranger = try Identity(seed: Array(repeating: 0xEF, count: 32))
@@ -289,10 +295,11 @@ final class SessionConnectTests: XCTestCase {
         XCTAssertEqual(got.count, 2)
         XCTAssertEqual(got.first??.requestID, "to-initiator-1")
         XCTAssertEqual(got.first??.status, 401, "the initiator did not serve (or answered wrong)")
-        // Addressed to the initiator, authored by a stranger: refused for its author (§4.2a).
+        // Addressed to the initiator, authored by a stranger, no expires_at: a carried request
+        // that does not protect itself (carried-request §4.2a replaced).
         XCTAssertEqual(got.last??.requestID, "to-initiator-2")
-        XCTAssertEqual(got.last??.status, 401)
-        XCTAssertEqual(got.last??.code, "not_session_author")
+        XCTAssertEqual(got.last??.status, 400)
+        XCTAssertEqual(got.last??.code, "invalid_request")
     }
 
     // MARK: - S5
