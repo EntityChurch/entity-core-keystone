@@ -53,7 +53,23 @@
 #         Re-pinned, not counted: CA 4 mint rows (403 -> 400, P-2), RZ R1 3 unsigned
 #         pre-est rows (401 -> 400 invalid_path, P-5), the R-x invalid-UTF-8 wire + codec
 #         rows (invalid_request -> non_canonical_ecf, P-6).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-725}"
+#   840 = + 115, Q-R — the reconciliation after the first port (2026-10-03, same recipe;
+#         one reading for all five M1 peers): R1 21 (peers null / exclude null ABSENT: mint
+#         x3 ops, the three dispatch sites + PD-2 foreign, wire, chain) · R2 31 (a REQUIRED
+#         dimension missing or null is unreadable: 18 mint + 6 dispatch + 4 wire + 3 chain)
+#         · R3 20 (grants [7] / absent / not an array -> 400 invalid_request, x3 ops + 2
+#         dispatch) · R4 8 · R5 4 · R6 10 · R7 7 · R8 14 (signed pre-handshake EXECUTE ->
+#         401 over a socket, half-open, in-process, + the dispatch-outbound seam with a
+#         re-entrant EXECUTE). Re-pointed, not counted: P-1's peers-null row (deny -> allow,
+#         R1); `mkGrant` gains handlers/operations (R2); rows that asserted a pre-handshake
+#         signed EXECUTE served 200 (R8's defect) now run established: the in-process
+#         helpers rdSendParams / rzaSend / stubConn, and the R-u (7), RZ R1 x3 and P-3
+#         local socket antecedents (hello + authenticate first).
+#   844 = + 4, Q-R R7 PARENT side asserted (2026-10-03, the R7 row corrected to per grant
+#         pair): parent [good, operations-7] over child [operations echo] ALLOWS, parent
+#         [operations-7] alone DENIES — in-process at the attenuation check and over the
+#         wire (echo 200 / 403). Replaces the QR-INFO measurement line.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-844}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

@@ -60,7 +60,12 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        (wellformed_line_test.go), + one Q-8 policy peer_pattern test
 #        (policy_pattern_test.go), + one Q-4 initiator response-hello test
 #        (initiator_hello_test.go).
-FLOOR="${GO_TEST_FLOOR:-143}"
+#  151 = Q-R reconciliation after the first port (SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1,
+#        2026-10-03): + eight R1–R8 wire tests (qr_reconcile_test.go): null optional = absent,
+#        missing required dimension unreadable, grants shape, readability before the peers
+#        form, short Base58 peer_pattern, up-front grant readability, unreadable chain link,
+#        signed pre-handshake EXECUTE → 401.
+FLOOR="${GO_TEST_FLOOR:-151}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

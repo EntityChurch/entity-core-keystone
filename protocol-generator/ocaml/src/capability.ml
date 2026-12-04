@@ -66,7 +66,9 @@ let parse_grant (c : Cbor.t) : grant =
   { handlers = sc "handlers";
     resources = sc "resources";
     operations = sc "operations";
-    peers = (match Model.map_get c "peers" with Some s -> Some (parse_peers_scope s) | None -> None);
+    (* Q-R R1: `peers` is OPTIONAL (§3.6), so a present `null` is ABSENT (§1) and takes
+       the default {include:[local_peer]}. PLANT R1p (Some Null -> unreadable). *)
+    peers = (match Model.map_get c "peers" with Some Cbor.Null | None -> None | Some s -> Some (parse_peers_scope s));
     constraints = Model.map_get c "constraints";
     allowances = Model.map_get c "allowances" }
 
@@ -116,12 +118,27 @@ let scope_readable ?(peer_value_ok : (string -> bool) option) (sc : Cbor.t) : bo
           | Some _ -> false)
   | _ -> false
 
+(* Q-R (SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1, 2026-10-03) -- the .23 grant
+   type (§3.6) decides which dimension may be absent: `handlers`, `resources` and
+   `operations` are REQUIRED, `peers` is OPTIONAL. §1 makes a present `null` on an
+   OPTIONAL field absent, and on nothing required.
+     R1: `peers: null` is ABSENT -> the default. It was UNREADABLE here (the grant
+         satisfied nothing; mint answered 400).
+     R2: a REQUIRED dimension MISSING (or null) is UNREADABLE. A missing one was read
+         as an empty include -- which refused wherever the dimension was consulted,
+         but a missing `resources` on an EXECUTE carrying no `resource` was never
+         consulted, so the grant ADMITTED (driven: echo -> 200), and a missing
+         dimension passed the mint subset bound vacuously (200).
+   PLANT R2p (a missing required dimension -> true) -> the R2 "MISSING" rows. *)
+let required_dims = [ "handlers"; "operations"; "resources" ]
+
 let grant_well_formed (c : Cbor.t) : bool =
   match c with
   | Cbor.Map _ ->
       List.for_all
-        (fun dim -> match Model.map_get c dim with None -> true | Some sc -> scope_readable sc)
-        [ "handlers"; "operations"; "resources"; "peers" ]
+        (fun dim -> match Model.map_get c dim with None -> false | Some sc -> scope_readable sc)
+        required_dims
+      && (match Model.map_get c "peers" with None | Some Cbor.Null -> true | Some sc -> scope_readable sc)
   | _ -> false
 
 let grants_of_token (token : Model.entity) : grant list =
@@ -794,9 +811,31 @@ let grant_subset ~local_peer ~child_peer ~parent_peer (child : grant) (parent : 
       scope_subset ~child_peer:local_peer ~parent_peer:local_peer ~kind:Id_scope cp pp)
   && domain_attenuated child parent
 
+(* Q-R R7: "an unreadable scope on either side fails the subset test" (the proposal,
+   P-1). [grants_of_token] DROPS an unreadable grant, which is right at dispatch (a
+   dropped grant only narrows) and WRONG here: dropped from the CHILD it is a grant
+   the chain never tested, and the chain verified with the defect still signed into
+   it (driven: a leaf whose child link carried a readable echo grant plus
+   `operations: 7` -> echo 200). So a CHILD token carrying ANY unreadable grant is
+   not attenuated, whatever else it carries -- not dropped and continued.
+   PER GRANT PAIR, as §5.6's grant_subset is (corrected 2026-10-03; this site first
+   applied it to the WHOLE link, failing a parent that carried any unreadable grant):
+   an unreadable CHILD grant is covered by no parent grant, so the link fails; an
+   unreadable PARENT grant covers nothing -- [grants_of_token] drops it from [pg] --
+   but another, readable parent grant may still cover the child. A parent whose ONLY
+   grant is unreadable leaves [pg] empty and covers no child grant.
+   PLANTS R7p (child readability not checked: drop and continue) -> the R7 child rows;
+   R7w (whole link: also fail on any unreadable PARENT grant) -> the R7 per-grant
+   parent ALLOW rows. *)
+let all_grants_readable (token : Model.entity) : bool =
+  match Model.field token "grants" with
+  | Some (Cbor.Array l) -> List.for_all grant_well_formed l
+  | _ -> true
+
 let is_attenuated ~local_peer ~child_peer ~parent_peer (child : Model.entity) (parent : Model.entity) : bool =
   let cg = grants_of_token child and pg = grants_of_token parent in
-  List.for_all
+  all_grants_readable child
+  && List.for_all
     (fun c -> List.exists (fun p -> grant_subset ~local_peer ~child_peer ~parent_peer c p) pg)
     cg
   && (match Model.uint_field parent "expires_at", Model.uint_field child "expires_at" with

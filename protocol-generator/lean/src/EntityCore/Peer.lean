@@ -913,6 +913,16 @@ def isZeroHash (h : ByteArray) : Bool := h.data.all (· == 0)
 def reqGrantsOf (params : Option Entity) : List Value :=
   match params.bind (fun p => field p "grants") with | some (.array l) => l | _ => []
 
+/-- Q-R R3 (2026-10-03): `configure`, `request` and `delegate` carry a `grants` ARRAY.
+Absent, or present and not an array, is `400 invalid_request` — `reqGrantsOf` read
+either as `[]` and an EMPTY token was minted (or an empty policy stored) until today.
+`none` = the member is an array. -/
+def grantsArrayRefusal (params : Option Entity) : Option Outcome :=
+  match params.bind (fun p => field p "grants") with
+  | some (.array _) => none
+  | none => some (err 400 "invalid_request" (some "grants: absent"))
+  | some _ => some (err 400 "invalid_request" (some "grants: not an array"))
+
 /-- §5.6: `request.ttl_ms` is a DURATION term. Absent (or non-uint) => no term. -/
 def reqTtlOf (params : Option Entity) : Option UInt64 :=
   params.bind (fun p => uintField p "ttl_ms")
@@ -924,7 +934,8 @@ invalid_request` when it does not decode as a peer-id (or is not a text string a
 and minted capabilities therefore carry only peer-ids. `none` = nothing to refuse. -/
 def mintPeersRefusal (grants : List Value) : Option Outcome :=
   grants.findSome? (fun g =>
-    match mapGet g "peers" with
+    -- Q-R R1: a present null `peers` is ABSENT (§1, optional field) — nothing to refuse.
+    match EntityCore.Capability.optField (mapGet g "peers") with
     | none => none
     | some pv@(.map _) => ["include", "exclude"].findSome? (fun side =>
       match mapGet pv side with
@@ -953,16 +964,25 @@ null, not an array · a non-text element · a `peers` element neither `*` nor a 
 peer-id), or whose `constraints`/`allowances` is present, not null and not a map:
 `400 invalid_request`, BEFORE the subset bound, so `403 scope_exceeds_authority` is only
 real excess. A `peers` element that decodes but is not canonical is NOT this refusal; it
-is `mintPeersRefusal`'s `400 unsupported_key_type`, asked next. An ABSENT dimension takes
-its default and is readable. `none` = nothing to refuse. -/
+is `mintPeersRefusal`'s `400 unsupported_key_type`, asked next. An ABSENT (or null)
+`peers` takes its default and is readable; an absent or null REQUIRED dimension
+(`handlers`/`resources`/`operations`) is unreadable (Q-R R1/R2, 2026-10-03 — it was read
+as an empty scope and minted). `none` = nothing to refuse. -/
 def mintReadabilityRefusal (grants : List Value) : Option Outcome :=
   grants.findSome? (fun g =>
+    -- Q-R R3: a grant element that is not a map has no readable dimension.
+    if !(match g with | .map _ => true | _ => false) then
+      some (err 400 "invalid_request" (some "grant: not a map"))
+    else
+    -- Q-R R1/R2 (2026-10-03): `dimReadable` — a REQUIRED dimension missing or null is
+    -- unreadable (a missing one was read as an empty scope and MINTED until today); the
+    -- optional `peers` absent or null is absent and takes its default.
     let dimBad := ["handlers", "resources", "operations", "peers"].findSome? (fun d =>
-      match mapGet g d with
+      if !EntityCore.Capability.dimReadable g d then some d
+      else match EntityCore.Capability.optField (mapGet g d) with
       | none => none
       | some sv =>
-        if !EntityCore.Capability.scopeReadable sv then some d
-        else if d == "peers" then
+        if d == "peers" then
           let elems : List Value := (match mapGet sv "include" with | some (.array xs) => xs | _ => [])
             ++ (match mapGet sv "exclude" with | some (.array xs) => xs | _ => [])
           if elems.all (fun e => match e with
@@ -1041,7 +1061,9 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) 
   | "request" =>
     (match author with
      | none => pure (err 403 "capability_denied")
-     | some granteeHash => mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash none)
+     | some granteeHash =>
+       if let some refusal := grantsArrayRefusal params then pure refusal
+       else mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash none)
   | "delegate" =>
     (match params.bind (fun p => bytesField p "parent") with
      | none => pure (err 400 "unexpected_params" (some "delegate: parent required"))
@@ -1051,7 +1073,9 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) 
          pure (err 501 "unsupported_operation" (some "delegate: same-peer-only in v1"))
        else match author with
             | none => pure (err 403 "capability_denied")
-            | some granteeHash => mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash (some ph))
+            | some granteeHash =>
+              if let some refusal := grantsArrayRefusal params then pure refusal
+              else mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash (some ph))
   | "revoke" =>
     (match params.bind (fun p => bytesField p "token") with
      | none => pure (err 400 "unexpected_params" (some "revoke: missing token"))
@@ -1069,6 +1093,7 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) 
      | none => pure (err 400 "unexpected_params" (some "configure: missing peer_pattern"))
      | some pp =>
        if let some refusal := peerPatternRefusal pp then pure refusal
+       else if let some refusal := grantsArrayRefusal params then pure refusal
        -- §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
        -- policy carries only peer-ids — `*`, or the one form §1.5 admits.
        else if let some refusal := mintReadabilityRefusal (reqGrantsOf params) then pure refusal
@@ -1552,6 +1577,17 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
             | some a => EntityCore.Capability.extractPeer peer.localPeer a != peer.localPeer
             | none => false) then
           pure (err 400 "invalid_request" (some "not local peer"))
+        else
+        -- §4.2's third pre-authorization rule (and §4.7's 0.8.2.5 note, `.23` text): a
+        -- non-connect EXECUTE on a connection whose handshake has NOT COMPLETED carries no
+        -- verified signer — the connection authenticated no one — so it is auth-class,
+        -- `401 authentication_failed`, signed or not. The two address rows above still
+        -- answer first. Until 2026-10-03 (Q-R R8) a SIGNED, covered EXECUTE was served
+        -- 200 here before any hello: the per-frame signature was read as the session's
+        -- authentication. An established connection (the §6.11 reentry seam included —
+        -- dispatch-outbound runs only on an accepted, handshaken connection) is untouched.
+        if !(← conn.established.get) then
+          pure (err 401 "authentication_failed" (some "connection not established"))
         else
         match ← verifyRequest peer env with
         | .unresolvableGrantee => pure (err 401 "unresolvable_grantee")

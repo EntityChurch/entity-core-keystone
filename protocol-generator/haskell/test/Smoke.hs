@@ -37,7 +37,7 @@ import System.Timeout (timeout)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (createPeer)
+import EntityCore.Peer (Conn (..), createPeer)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Transport (ConnIOHandle, acceptLoop, listenOn, runWithConn, sendOver)
 import EntityCore.Wire (makeExecute)
@@ -219,7 +219,7 @@ main = withSocketsDo $ do
   addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just "127.0.0.1") (Just (show port))
   csock <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
   connect csock (addrAddress addr)
-  (_clientConn, handle) <- runWithConn clientPeer csock
+  (clientConn, handle) <- runWithConn clientPeer csock
 
   ctr <- newIORef 0
   capRef <- newIORef Nothing
@@ -231,7 +231,16 @@ main = withSocketsDo $ do
   let record b = modifyIORef' results (b :)
 
   -- 1. handshake
-  handshake cl >>= record
+  hsOk <- handshake cl
+  record hsOk
+  -- The client is the INITIATOR, and this library has no initiator (Q-4: it never
+  -- dials and never sends a hello), so this driver stands in for one: once ITS
+  -- authenticate is answered 200 the connection is established from its side too.
+  -- Since Q-R R8 (2026-10-03) the client peer's dispatcher refuses every non-connect
+  -- EXECUTE on a connection that is not established (401 authentication_failed,
+  -- §4.2 / §4.7 0.8.2.5), and step 7b's reentrant echo arrives on THIS connection,
+  -- so without this line the reentry leg would be refused — correctly.
+  if hsOk then writeIORef (connEstablished clientConn) True else pure ()
 
   -- 2. EXECUTE on an unregistered path → 404
   let bogusParams = makeEntity "primitive/any" (VMap [])

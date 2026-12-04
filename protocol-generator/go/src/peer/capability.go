@@ -122,13 +122,23 @@ func grantMapField(v cbor.Value, key string) cbor.Value {
 }
 
 func parseGrant(v cbor.Value) grantRec {
-	// A PRESENT dimension is read through scope_readable; an ABSENT one (handlers,
-	// resources, operations are required by the grant type and have no default) is
-	// the empty readable scope, which covers nothing — unchanged.
+	// A PRESENT dimension is read through scope_readable. An ABSENT one — handlers,
+	// resources and operations are REQUIRED by the `.23` grant type (§3.6) and have
+	// no default — is UNREADABLE (recipe Q-R R2, 2026-10-03): the grant satisfies
+	// nothing at dispatch, fails scope_subset on either side, and is refused 400 at
+	// mint. A present `null` on a required field is not absent (§1's null-as-absent
+	// covers OPTIONAL fields only), so it reaches parseScope and is unreadable too.
+	// A grant that is not a map has every dimension absent, so it is unreadable whole.
+	//
+	// BEFORE (2026-10-03, driven): an absent required dimension read as the EMPTY
+	// readable scope — it covered nothing at the matchers that consult it, but a
+	// missing `resources` ADMITTED a resource-less dispatch, a child grant missing a
+	// dimension passed scope_subset vacuously, and configure/request/delegate
+	// STORED/MINTED it 200.
 	sc := func(k string) scope {
 		f, ok := MapField(v, k)
 		if !ok {
-			return scope{}
+			return scope{illTyped: true}
 		}
 		return parseScope(f)
 	}
@@ -484,6 +494,19 @@ func resolveGranterPeerID(resolve resolveFn, cap Entity) string {
 	return pid
 }
 
+// grantReadable is §5.2 scope_readable over EVERY dimension of one grant, as the
+// post-0.8.3.23 proposal's widened §3.6 rule 2 reads (recipe Q-R R6): the three
+// required dimensions present and readable, and `peers`, where present, readable
+// with its element test (`*` or a canonical peer-id). An absent `peers` takes the
+// default, which is readable by construction. A grant failing it satisfies no
+// dispatch, whichever dimensions the dispatch would have consulted.
+func grantReadable(g grantRec) bool {
+	if g.handlers.illTyped || g.resources.illTyped || g.operations.illTyped {
+		return false
+	}
+	return g.peers == nil || peersScopeReadable(*g.peers)
+}
+
 // checkPermission gates the wire request at the dispatch authorization boundary
 // (§3.2.3). granterPeer is the §PR-8 canonicalization frame for the cap's grant
 // resource patterns; every other dimension stays on the local frame.
@@ -495,11 +518,12 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 
 	for _, g := range grantsOfToken(token) {
 		// §3.6 rule 2 as the post-0.8.3.23 proposal widens it (P-1): "a grant whose
-		// scope in ANY dimension is unreadable satisfies no dispatch" — including the
-		// `resources` dimension of a request that carries no `resource`, which the
-		// pseudocode's matches_scope placement would never read (finding, recipe Q-1;
-		// we take the rule-2 prose, the fail-closed side).
-		if g.resources.illTyped {
+		// scope in ANY dimension is unreadable satisfies no dispatch" — including a
+		// dimension this dispatch never consults (`resources` on a request with no
+		// `resource`), which the pseudocode's matches_scope placement would never
+		// read. Readability is checked per grant UP FRONT (recipe Q-R R6: the prose
+		// over the pseudocode, for all five peers).
+		if !grantReadable(g) {
 			continue
 		}
 		if !matchesScope(localPeer, operation, g.operations, kindID) {
@@ -1414,6 +1438,9 @@ func checkOutboundSubDispatch(
 	}
 
 	for _, g := range grantsOfToken(handlerGrant) {
+		if !grantReadable(g) { // §3.6 rule 2, up front (Q-R R6)
+			continue
+		}
 		if !matchesScope(localPeer, handlerPattern, g.handlers, kindPath) {
 			continue
 		}

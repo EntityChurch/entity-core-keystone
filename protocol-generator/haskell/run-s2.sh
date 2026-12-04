@@ -75,7 +75,19 @@ run() {
 #         WellFormedSpec 24 (Q-6), PolicyPatternSpec 2 (Q-8); amended in place:
 #         IllTypedScopeSpec R1 (P-5), AttenuationTypedSpec + ConstraintAttenuationSpec
 #         mint rows (P-2), NonCanonicalSpec invalid-UTF-8 rows (P-6).
-FLOOR="${HS_TEST_FLOOR:-462}"
+#   482 = 2026-10-03, Q-R (the post-first-port reconciliation of the same recipe,
+#         R1-R8), +20 ReconcileSpec examples, all over the wire (R1 4, R2 4, R3 3,
+#         R4 3, R5 1, R6 2, R7 1, R8 2); re-pointed, not inverted: LiveSpec's
+#         live rows now handshake first and carry a reentry credential (they had
+#         asserted serving a signed pre-handshake EXECUTE — R8's defect), PeerHarness
+#         gains an established hAuthConn, PD2Spec / IllTypedScopeSpec credential
+#         fixtures carry the three required dimensions (R2).
+#   488 = 2026-10-03, Q-R R7 CORRECTED to per grant pair (§5.6 grant_subset; the first
+#         build read it per LINK), +6: ReconcileSpec's one R7 row split into 4 wire rows
+#         (child DENY; parent [unreadable, good] -> 200, RE-POINTED from 403; the ALLOW
+#         row; the only-unreadable-parent DENY row) and AttenuationTypedSpec +3
+#         in-process rows (ALLOW, only-unreadable-parent DENY, child [7, good] DENY).
+FLOOR="${HS_TEST_FLOOR:-488}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

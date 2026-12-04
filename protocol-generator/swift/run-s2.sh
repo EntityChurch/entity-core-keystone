@@ -28,6 +28,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 243 -> 251 (2026-10-03): the post-0.8.3.23 proposal's Q-R reconciliation (R1-R8), +8:
+# QReconciliationTests 8 (R1 null peers absent, R2 missing/null required dimension, R3 grants
+# shape, R4 readability first, R5 short Base58 peer_pattern, R6 unreadable-never-consulted,
+# R7 chain unreadable grant, R8 signed pre-handshake EXECUTE 401). Plants R1p R2p R6p R7p R8p
+# in its header. Existing in-process/raw-socket rows now handshake first (R8).
 # RAISED 221 -> 243 (2026-10-03): the post-0.8.3.23 proposal (draft rev 1) sweep, Q-7 Q-3 Q-2
 # Q-5 Q-6 Q-8 Q-4 (+22): DepthBoundTests 5 (Q-7, P-7 received-depth bound), PathGuardTests 4
 # (Q-3, P-3 declared-form path guard), MintReadabilityTests 4 (Q-2 + Q-1 re-confirm),
@@ -74,7 +79,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-243}"
+FLOOR="${SWIFT_TEST_FLOOR:-251}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

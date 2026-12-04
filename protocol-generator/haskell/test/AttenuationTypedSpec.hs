@@ -97,6 +97,28 @@ chain parentG childG =
         ]
    in fst (verifyCapabilityChain (idPeerId local) 0 (`lookup` bundle) bundle child)
 
+-- | 'chain' with whole grant lists on each link.
+chainN :: [Value] -> [Value] -> Verdict
+chainN parentGs childGs =
+  let tok granter grantee parent gs =
+        makeEntity
+          "system/capability/token"
+          ( VMap
+              ( [ (VText "granter", VBytes granter)
+                , (VText "grantee", VBytes grantee)
+                , (VText "grants", VArray gs)
+                ]
+                  ++ maybe [] (\p -> [(VText "parent", VBytes p)]) parent
+              )
+          )
+      root = tok (idIdentityHash local) (idIdentityHash other) Nothing parentGs
+      child = tok (idIdentityHash other) (idIdentityHash local) (Just (entHash root)) childGs
+      bundle =
+        [ (entHash e, e)
+        | e <- [root, child, idPeerEntity local, idPeerEntity other, signEntity local root, signEntity other child]
+        ]
+   in fst (verifyCapabilityChain (idPeerId local) 0 (`lookup` bundle) bundle child)
+
 -- | request / delegate through the real dispatch, under a wide well-typed caller cap.
 mintRaw :: Text -> Value -> IO (Int, Maybe Text)
 mintRaw op g = do
@@ -114,7 +136,7 @@ mintRaw op g = do
         [ (idIdentityHash cl, idPeerEntity cl), (entHash execSig, execSig)
         , (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
-  menv <- dispatch (hPeer h) (hConn h) (Envelope exec inc)
+  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
   pure $ case menv of
     Nothing -> (-1, Nothing)
     Just env ->
@@ -149,6 +171,18 @@ spec = describe "0.8.3.23 cohort reconciliation — an ill-typed scope on either
       , chain (grantWith "operations" wideOps) (grantWith "operations" wideOps)
       )
         `shouldBe` (Deny, Allow, Allow)
+  describe "Q-R R7 per grant pair (corrected 2026-10-03): an unreadable PARENT grant covers nothing, a readable sibling still may" $ do
+    let g o = VMap [(VText "handlers", texts' ["*"]), (VText "operations", o), (VText "resources", texts' ["/*/*"])]
+        texts' xs = VMap [(VText "include", texts xs)]
+    it "R7 ALLOW parent [{h *, ops *, res /*/*}, {h *, ops: 7, res /*/*}], child [{h *, ops [echo], res /*/*}] -> Allow" $
+      chainN [g (texts' ["*"]), g (VUInt 7)] [g (texts' ["echo"])] `shouldBe` Allow
+    it "R7 DENY parent whose ONLY grant is unreadable ([{… ops: 7}] / [7]), child [{… ops [echo]}] -> Deny" $
+      (chainN [g (VUInt 7)] [g (texts' ["echo"])], chainN [VUInt 7] [g (texts' ["echo"])]) `shouldBe` (Deny, Deny)
+    it "R7 DENY child [7, good] / [{… ops: 7}, good] under parent [good-wide] -> Deny (no drop-and-continue)" $
+      ( chainN [g (texts' ["*"])] [VUInt 7, g (texts' ["echo"])]
+      , chainN [g (texts' ["*"])] [g (VUInt 7), g (texts' ["echo"])]
+      )
+        `shouldBe` (Deny, Deny)
   describe "AT mint: a requested grant with an ill-typed scope is not bounded" $ do
     it "AT request / delegate: operations / handlers / resources exclude:\"zz\" -> 400 invalid_request (P-2; was 403)" $ do
       let bad d = VMap [(VText "include", texts (baseOf d)), (VText "exclude", VText "zz")]

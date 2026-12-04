@@ -28,6 +28,7 @@ import qualified MintReadableSpec
 import qualified PreEstPathSpec
 import qualified WellFormedSpec
 import qualified PolicyPatternSpec
+import qualified ReconcileSpec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -73,3 +74,4 @@ main = hspec $ do
   PreEstPathSpec.spec
   WellFormedSpec.spec
   PolicyPatternSpec.spec
+  ReconcileSpec.spec

@@ -67,7 +67,7 @@ final class StoreHeldCapabilityTests: XCTestCase {
         // 403 and showed the out-of-scope verdict was meaningless.)
         included += includeCap ? [f.cap, f.capSig, f.localPeer] : [f.capSig, f.localPeer]
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))
-        let resp = await f.peer.dispatch(env, connID: 1, outbound: nil).response
+        let resp = try await f.peer.dispatchEstablished(env, as: client).response
         let status = resp.entity.data.uintAt("status")
         let code = resp.entity.data.mapValue("result")?.mapValue("data")?.textAt("code")
         return (status, code)

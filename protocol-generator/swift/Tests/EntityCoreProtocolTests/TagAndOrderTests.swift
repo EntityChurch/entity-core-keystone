@@ -94,7 +94,7 @@ final class TagAndOrderTests: XCTestCase {
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
             try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
             try local.signatureEntity(target: cap.hash), local.peerEntity]))
-        let resp = await p.dispatch(env, connID: 1, outbound: nil).response
+        let resp = try await p.dispatchEstablished(env, as: client).response
         return (resp.entity.data.uintAt("status"), resp.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
 

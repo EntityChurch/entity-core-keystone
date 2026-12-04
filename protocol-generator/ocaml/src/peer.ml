@@ -828,7 +828,8 @@ let mint_peers_refusal (grants : Cbor.t list) : outcome option =
   in
   let side scope key =
     match Model.map_get scope key with
-    | None -> None
+    (* Q-R R1: a present null `exclude` is absent (it is optional). *)
+    | None | Some Cbor.Null -> None
     | Some (Cbor.Array l) -> List.find_map value l
     | Some _ -> Some (err 400 "invalid_request" ~message:("peers." ^ key ^ ": not an array"))
   in
@@ -855,6 +856,10 @@ let mint_peers_refusal (grants : Cbor.t list) : outcome option =
    that was not a map MINTED 200 (it satisfied nothing afterwards).
    PLANTS: M1 run it after the subset bound; M2 skip one dimension; M3 read a null
    constraints as ill-typed. *)
+(* Q-R (2026-10-03): R1 -- `peers` is OPTIONAL, so a present `null` is absent (it
+   was 400 here); R2 -- `handlers`/`operations`/`resources` are REQUIRED, so a MISSING
+   one is unreadable (it was read as empty and MINTED 200). A null required dimension
+   was already 400 (null is not a map). *)
 let mint_readability_refusal (grants : Cbor.t list) : outcome option =
   let decodes v = match Peer_id.parse v with exception _ -> false | _ -> true in
   let dims = [ ("handlers", false); ("operations", false); ("resources", false); ("peers", true) ] in
@@ -866,7 +871,8 @@ let mint_readability_refusal (grants : Cbor.t list) : outcome option =
             List.find_opt
               (fun (d, is_peers) ->
                 match Model.map_get g d with
-                | None -> false
+                | None -> not is_peers
+                | Some Cbor.Null when is_peers -> false
                 | Some sc ->
                     not (if is_peers then Capability.scope_readable ~peer_value_ok:decodes sc else Capability.scope_readable sc))
               dims
@@ -887,8 +893,11 @@ let mint_readability_refusal (grants : Cbor.t list) : outcome option =
    authenticated cap (§6.2 subset-validation), returning the grant result. It is the
    one mint path of `request` and `delegate`, so §3.6 rule 1's `peers` refusal sits
    here, BEFORE the subset check: a minted capability carries only peer-ids. *)
-let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : Cbor.t list)
+let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : (Cbor.t list, outcome) result)
     ?(req_ttl_ms : int64 option) ~(grantee_hash : string) ?parent () : outcome =
+  match req_grants with
+  | Error refusal -> refusal
+  | Ok req_grants ->
   match mint_readability_refusal req_grants with
   | Some refusal -> refusal
   | None ->
@@ -937,8 +946,16 @@ let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : Cbor
       ~included:[ (token.hash, token); (t.identity.identity_hash, t.identity.peer_entity); (sgn.hash, sgn) ]
   end
 
-let req_grants_of params =
-  match Option.bind params (fun p -> Model.field p "grants") with Some (Cbor.Array l) -> l | _ -> []
+(* Q-R R3 (2026-10-03): `grants` is required and is an array. Absent, or present and
+   not an array, is 400 invalid_request at configure / request / delegate -- it was
+   read as [] and MINTED an empty token (request, delegate) or STORED an empty policy
+   entry (configure), 200. (A grant ELEMENT that is not a map is
+   [mint_readability_refusal]'s.) *)
+let req_grants_of params : (Cbor.t list, outcome) result =
+  match Option.bind params (fun p -> Model.field p "grants") with
+  | Some (Cbor.Array l) -> Ok l
+  | None -> Error (err 400 "invalid_request" ~message:"grants: absent")
+  | Some _ -> Error (err 400 "invalid_request" ~message:"grants: not an array")
 
 (* §5.6: request.ttl_ms is a DURATION term. Absent => no term. A present but
    non-uint value is likewise no term (and the frame carrying it is rejected at
@@ -990,13 +1007,19 @@ let capability_handler (t : t) (exec : Model.entity) ~(caller_cap : Model.entity
         match params with
         (* §3.6 rule 1 (0.8.3.21; P-2 of the post-0.8.3.23 proposal): the entry's grants
            are stored policy -- readable in every dimension, and carrying only peer-ids. *)
-        | Some p when mint_readability_refusal (req_grants_of (Some p)) <> None ->
-            Option.get (mint_readability_refusal (req_grants_of (Some p)))
-        | Some p when mint_peers_refusal (req_grants_of (Some p)) <> None ->
-            Option.get (mint_peers_refusal (req_grants_of (Some p)))
-        | Some p ->
-            Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp) p;
-            ok Wire.empty_params
+        (* Q-R R3: `grants` absent or not an array is refused first. *)
+        | Some p -> (
+            match req_grants_of (Some p) with
+            | Error refusal -> refusal
+            | Ok gs -> (
+                match mint_readability_refusal gs with
+                | Some refusal -> refusal
+                | None -> (
+                    match mint_peers_refusal gs with
+                    | Some refusal -> refusal
+                    | None ->
+                        Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp) p;
+                        ok Wire.empty_params)))
         | None -> err 400 "unexpected_params"
       in
       (* peer_pattern MUST be either a full hex hash (66 hex chars incl. format
@@ -1582,6 +1605,21 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
           err 400 "invalid_path" ~message:"dispatch path fails validate_absolute_path (pre-establishment)"
         else if path_valid && not (String.equal (Capability.extract_peer ~local_peer:t.local_peer addr_path) t.local_peer) then
           err 400 "invalid_request" ~message:"not local peer"
+        (* Q-R R8 (2026-10-03; §4.2's third pre-authorization rule, §4.7's 0.8.2.5 note --
+           `.23` text, not the proposal): a non-connect EXECUTE on a connection that has
+           not completed the handshake "carries no verified signer, so it is auth-class
+           and MUST be refused 401 authentication_failed" -- SIGNED OR NOT. A frame
+           signature is not the handshake. Until R8 this read [conn.established] only
+           for Q-5's path test, so a SIGNED request on a never-handshaken connection was
+           verified and SERVED (driven: echo 200; a capability `request` minted 200; a
+           local uri with no handler 404). Q-5's invalid-path row and the
+           foreign-namespace row above still answer first (address before
+           authentication). The reentry seam is untouched: an inbound EXECUTE on the
+           connection dispatch-outbound re-enters is on an ESTABLISHED connection, and
+           responses to our outbound requests are routed by the transport and never
+           reach [dispatch]. PLANT R8p (drop this arm) -> the R8 rows. *)
+        else if not conn.established then
+          err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
         else
         match Capability.verify_request ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"

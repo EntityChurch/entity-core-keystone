@@ -504,6 +504,23 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if validAbsolutePath(addrPath) && extractPeer(p.localPeer, addrPath) != p.localPeer {
 		return errOutcome(400, "invalid_request", "not local peer")
 	}
+	// §4.2's third pre-authorization rule, pointed at from §4.7's 0.8.2.5 note: a
+	// non-connect EXECUTE arriving before the handshake completes "carries no
+	// verified signer, so it is auth-class and MUST be refused 401
+	// authentication_failed" — WHATEVER it carries. A signature over the frame is
+	// not an authenticated connection: §4.6's authenticate is what binds this
+	// connection to an identity. This sits after the two address rows (Q-5's invalid
+	// path and the foreign namespace answer first, §4.7 0.8.2.6) and before
+	// verify_request, so it holds on a never-handshaken and a half-open connection
+	// alike (recipe Q-R R8).
+	//
+	// BEFORE (2026-10-03, driven): a SIGNED `get` on the own namespace carrying a
+	// valid capability was SERVED 200 on both — verify_request takes no connection
+	// state, and only the path test above read c.established. Only an UNSIGNED one
+	// was 401 (its verify failed).
+	if !c.established {
+		return errOutcome(401, "authentication_failed", "")
+	}
 
 	switch verifyRequest(p.localPeer, p.store, env) {
 	case VerdictAuthnFail:

@@ -235,6 +235,26 @@ public actor Peer {
     }
     func dropSession(_ id: Int) { sessions.removeValue(forKey: id) }
 
+    /// The INITIATOR's half of establishment (Q-R R8): `PeerClient.connect` completed §4.1
+    /// legs 1–2 on `id` as the dialer, so the connection carries both identities and an
+    /// EXECUTE the responder originates back on it (§6.11 reentry, the B-role) is not
+    /// pre-handshake. Never called by the responder path, which establishes in
+    /// `authenticate`.
+    func markInitiatorEstablished(_ id: Int, remotePeerID: String) {
+        let s = session(id)
+        s.established = true
+        s.remotePeerID = remotePeerID
+    }
+
+    /// A fresh connection id for an initiator connection. Negative, so it can never collide
+    /// with a `Server`'s accepted ids; one per dial, so two clients sharing a serve peer do
+    /// not share (or tear down) one session — they all used `-1` until 2026-10-03.
+    private var nextInitiatorConnID = -1
+    func allocateInitiatorConnID() -> Int {
+        defer { nextInitiatorConnID -= 1 }
+        return nextInitiatorConnID
+    }
+
     // MARK: - Dispatch chain (§6.5)
 
     /// The result of dispatching an inbound EXECUTE: the EXECUTE_RESPONSE entity
@@ -323,6 +343,19 @@ public actor Peer {
         }
         if pathValid && targetPeer != localPeerID {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
+
+        // §4.2's third pre-authorization rule; §4.7's 0.8.2.5 note (Q-R R8, 2026-10-03): a
+        // non-connect EXECUTE on a connection whose handshake never completed carries no
+        // VERIFIED signer — the connection has no authenticated identity to bind one to — so
+        // it is auth-class: 401 authentication_failed, whatever it carries. After the two
+        // address rows above (Q-5's invalid path and the foreign namespace answer first),
+        // before verify_request. BEFORE (driven 2026-10-03): a SIGNED request with a valid
+        // capability was verified and SERVED (200) on a raw connection that never sent hello.
+        // An initiator's own connection is established by `PeerClient.connect` (the B-role
+        // reentry seam answers on it), never by this arm.
+        if !sess.established {
+            return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
         }
 
         // Any other path requires auth (§4.2): reject missing author/capability 403.

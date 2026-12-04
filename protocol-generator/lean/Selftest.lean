@@ -14,8 +14,13 @@ open EntityCore (Value)
 open EntityCore.Capability
 open EntityCore.Model
 
+-- Carries `handlers`/`operations` `*` (Q-R R2, 2026-10-03): both are REQUIRED (§3.6), and
+-- a grant missing one is unreadable and attenuates nothing. These rows are about
+-- `resources`; with `resources` alone the attenuation row was a grant the text refuses.
 def mkGrant (resIncl : List String) (resExcl : List String) : Value :=
-  .map [(.text "resources",
+  .map [(.text "handlers", .map [(.text "include", .array [.text "*"])]),
+        (.text "operations", .map [(.text "include", .array [.text "*"])]),
+        (.text "resources",
          .map [(.text "include", .array (resIncl.map (.text ·))),
                (.text "exclude", .array (resExcl.map (.text ·)))])]
 
@@ -660,6 +665,17 @@ def raCases : IO (List (String × Bool × Bool)) := do
 def clientSelf : EntityCore.Identity.Self :=
   EntityCore.Identity.ofSeed (ByteArray.mk (List.replicate 32 (0x62 : UInt8)).toArray)
 
+/-- A connection whose handshake has COMPLETED (Q-R R8, 2026-10-03). Every in-process row
+that dispatches a signed non-connect EXECUTE models an authenticated session, so it
+runs on an ESTABLISHED connection. Until 2026-10-03 these rows used a fresh, never-
+handshaken `Conn` and were served 200 — they were asserting the R8 defect (§4.2's third
+pre-authorization rule: such an EXECUTE is `401 authentication_failed`). Re-pointed, not
+counted; R8's own rows drive the pre-handshake arm. -/
+def establishedConn : IO EntityCore.Peer.Conn := do
+  let c ← EntityCore.Peer.Conn.new
+  c.established.set true
+  pure c
+
 /-- Dispatch `op` at local `rel` as `clientSelf`, holding a capability the peer minted
 with `grants`. Answers (status, code). -/
 def rdSendParams (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : String) (params : Entity)
@@ -672,7 +688,7 @@ def rdSendParams (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : S
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (cap.hash, cap), (capSig.hash, capSig),
       (peer.identity.identityHash, peer.identity.peerEntity) ] }
-  let conn ← match conn? with | some c => pure c | none => EntityCore.Peer.Conn.new
+  let conn ← match conn? with | some c => pure c | none => establishedConn
   match ← EntityCore.Peer.dispatch peer conn env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
@@ -1551,7 +1567,9 @@ def rhTransport : IO (List (String × Bool × Bool)) := do
 
 /-- A stub seam recording the deadline it was handed and answering `res`. -/
 def stubConn (res : EntityCore.Peer.OutboundResult) : IO (EntityCore.Peer.Conn × IO.Ref (Option (Option Nat))) := do
-  let conn ← EntityCore.Peer.Conn.new
+  -- ESTABLISHED (Q-R R8, 2026-10-03): dispatch-outbound is only reachable on a handshaken
+  -- connection; this stub was a never-handshaken one served 200. Re-pointed, not counted.
+  let conn ← establishedConn
   let seen ← IO.mkRef none
   conn.outbound.set (some (fun _ d => do seen.set (some d); pure res))
   pure (conn, seen)
@@ -1895,6 +1913,28 @@ def rxWire : IO (List (String × Bool × Bool)) := do
 --   U5 skip the form test in validate_absolute_path     → "R-u (7)" (pathFlexOk + the wire row)
 --   U6 deny everything (peersMatch false)               → "R-u (5)" + the inbound/PD-2 positives
 
+/-- hello + signed authenticate as `clientSelf` over the socket `c`: (hello status,
+authenticate status). -/
+def q5Establish (c : UInt32) : IO (Nat × Nat) := do
+  let hello := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-h" "system/protocol/connect" "hello"
+                                       (rfHelloP) clientSelf.identityHash none, included := [] })
+  EntityCore.Net.tcpSendRaw c (EntityCore.Net.be32 hello.size ++ hello)
+  match ← within 3000 (EntityCore.Net.readFrame c) with
+  | some (some env) =>
+    let hs := ((uintField env.root "status").getD 0).toNat
+    let nonce := ((field env.root "result").bind ofCbor |>.bind (fun e => bytesField e "nonce")).getD ByteArray.empty
+    let auth := make "system/protocol/connect/authenticate" (.map
+      [ (.text "peer_id", .text clientSelf.peerId), (.text "public_key", .bytes clientSelf.publicKey),
+        (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
+    let sig := EntityCore.Identity.signEntity clientSelf auth
+    let frame := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-a" "system/protocol/connect" "authenticate"
+                                          auth clientSelf.identityHash none,
+                                        included := [(sig.hash, sig), (clientSelf.identityHash, clientSelf.peerEntity)] })
+    match ← rxSendRead c frame with
+    | some (st, _, _) => pure (hs, st)
+    | none => pure (hs, 0)
+  | _ => pure (0, 0)
+
 def ruMintGrants (incl excl : List String) : List Value :=
   [ .map [ (.text "handlers", scopeV ["system/tree"] []), (.text "operations", scopeV ["get"] []),
            (.text "resources", scopeV ["app/*"] []), (.text "peers", scopeV incl excl) ] ]
@@ -2016,6 +2056,9 @@ def ruCases : IO (List (String × Bool × Bool)) := do
   let shaW := EntityCore.PeerId.formatPeerId 1 1 (EntityCore.Crypto.sha256 pw.identity.publicKey)
   let (s, c) ← loopPair
   let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  -- Q-R R8 (2026-10-03): ESTABLISHED first. This socket used to carry signed EXECUTEs with
+  -- no handshake and its antecedent asserted 200 — the R8 defect. Re-pointed, not counted.
+  let _ ← q5Establish c
   let w7 ← rxSendRead c (← ruFrame pw ("/" ++ shaW ++ "/system/validate/echo"))
   let w7a ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/system/validate/echo"))
   EntityCore.Net.tcpClose c
@@ -2151,11 +2194,18 @@ def rzCases : IO (List (String × Bool × Bool)) := do
     let r ← rxSendRead c (← rzFrameUnsigned pw uri)
     rows := rows ++ [(s!"RZ R1 wire (P-5 re-pin): UNSIGNED pre-establishment EXECUTE at {w} -> 400 invalid_path",
       (match r with | some (400, "invalid_path", _) => true | _ => false), true)]
+  -- Q-R R8 (2026-10-03): the local-spelling antecedents run on an ESTABLISHED socket. They
+  -- ran on the pre-establishment one above and asserted 200 — the R8 defect (§4.2: 401).
+  -- Re-pointed, not counted.
+  let (sE, cE) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw sE) .dedicated
+  let _ ← q5Establish cE
   for (w, uri) in [("peer-relative", echo), ("absolute", "/" ++ pw.localPeer ++ "/" ++ echo),
                    ("entity://", "entity://" ++ pw.localPeer ++ "/" ++ echo)] do
-    let r ← rxSendRead c (← ruFrame pw uri)
+    let r ← rxSendRead cE (← ruFrame pw uri)
     rows := rows ++ [(s!"RZ R1 wire antecedent: signed, covered EXECUTE at the {w} local spelling -> 200",
       (match r with | some (200, _, _) => true | _ => false), true)]
+  EntityCore.Net.tcpClose cE
   let fs ← rxSendRead c (← ruFrame pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
   let fu ← rxSendRead c (← rzFrameUnsigned pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
   rows := rows ++ [
@@ -2253,7 +2303,7 @@ def rzaSend (peer : EntityCore.Peer.Peer) (parentG childG : Value) (rel op : Str
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (leaf.hash, leaf), (leafSig.hash, leafSig), (root.hash, root), (rootSig.hash, rootSig),
       (peer.identity.identityHash, peer.identity.peerEntity) ] }
-  match ← EntityCore.Peer.dispatch peer (← EntityCore.Peer.Conn.new) env with
+  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
                     ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
@@ -2753,6 +2803,9 @@ def q3Cases : IO (List (String × Bool × Bool)) := do
   let pw ← rdPeer
   let (s, c) ← loopPair
   let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  -- Q-R R8 (2026-10-03): ESTABLISHED first — the local antecedent asserted a pre-handshake
+  -- signed EXECUTE served 200 (the R8 defect). Re-pointed, not counted.
+  let _ ← q5Establish c
   for (w, seg, want) in q3Segs do
     let r ← rxSendRead c (← ruFrame pw ("/" ++ seg ++ "/system/validate/echo"))
     let ok := match r with
@@ -2836,7 +2889,10 @@ def q2Cases : IO (List (String × Bool × Bool)) := do
     ("P-1 re-confirm: operations without include is UNREADABLE -> deny at all three sites", noIncl == (false, false, false), true),
     ("P-1 re-confirm: peers ABSENT takes the default {include:[local]} -> allow (local target)", peersAbsent.1 && peersAbsent.2.1, true),
     ("P-1 re-confirm: peers PRESENT non-map (7) does NOT take the default -> deny", peersNonMap.1 || peersNonMap.2.1, false),
-    ("P-1 re-confirm: peers PRESENT null is a non-map dimension, not absent -> deny", peersNull.1 || peersNull.2.1, false) ]
+    -- RE-PINNED by Q-R R1 (2026-10-03): `peers` is OPTIONAL (§3.6), so a present null is
+    -- ABSENT (§1) and takes the default. This row asserted deny. Not counted.
+    ("P-1 re-confirm (Q-R R1 re-pin): peers PRESENT null is ABSENT -> the default allows (local target)",
+      peersNull.1 && peersNull.2.1, true) ]
   pure rows
 
 -- ── Q-5 (P-5): an invalid path before establishment is 400 invalid_path ──────────
@@ -2856,28 +2912,6 @@ def q5FrameBadSig (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray :=
   pure (encV (envelopeToCbor { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }))
-
-/-- hello + signed authenticate as `clientSelf` over the socket `c`: (hello status,
-authenticate status). -/
-def q5Establish (c : UInt32) : IO (Nat × Nat) := do
-  let hello := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-h" "system/protocol/connect" "hello"
-                                       (rfHelloP) clientSelf.identityHash none, included := [] })
-  EntityCore.Net.tcpSendRaw c (EntityCore.Net.be32 hello.size ++ hello)
-  match ← within 3000 (EntityCore.Net.readFrame c) with
-  | some (some env) =>
-    let hs := ((uintField env.root "status").getD 0).toNat
-    let nonce := ((field env.root "result").bind ofCbor |>.bind (fun e => bytesField e "nonce")).getD ByteArray.empty
-    let auth := make "system/protocol/connect/authenticate" (.map
-      [ (.text "peer_id", .text clientSelf.peerId), (.text "public_key", .bytes clientSelf.publicKey),
-        (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
-    let sig := EntityCore.Identity.signEntity clientSelf auth
-    let frame := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-a" "system/protocol/connect" "authenticate"
-                                          auth clientSelf.identityHash none,
-                                        included := [(sig.hash, sig), (clientSelf.identityHash, clientSelf.peerEntity)] })
-    match ← rxSendRead c frame with
-    | some (st, _, _) => pure (hs, st)
-    | none => pure (hs, 0)
-  | _ => pure (0, 0)
 
 def q5Cases : IO (List (String × Bool × Bool)) := do
   let pw ← rdPeer
@@ -3070,6 +3104,384 @@ def q8Cases : IO (List (String × Bool × Bool)) := do
     ("P-8: the refused SHA-256-form entry was NOT stored", stored.isSome, false) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Q-R — reconciliation after the first port (SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1,
+-- 2026-10-03). One reading for all five M1 peers. Basis: the .23 grant type (§3.6) —
+-- `handlers`/`resources`/`operations` REQUIRED, `peers`/`constraints`/`allowances`
+-- OPTIONAL; `include` required, `exclude` optional — and §1: a present null on an
+-- OPTIONAL field is absent (and on nothing required).
+-- PLANTS (each must turn its own rows red, run in scratch copies):
+--   R1p null `peers` (and null `exclude`) read as unreadable → the "Q-R R1" rows
+--   R2p a missing required dimension read as empty            → the "Q-R R2 … missing" rows
+--   R6p readability checked only inside matching              → the "Q-R R6" deny rows
+--   R7p drop-and-continue in the chain                        → the "Q-R R7" deny rows
+--   R7w whole-link: any unreadable parent grant fails the link → the "Q-R R7 parent" ALLOW rows
+--   R7u an unreadable parent grant read as covering            → the "Q-R R7 parent" DENY rows
+--   R8p serve a signed pre-handshake EXECUTE                  → the "Q-R R8" 401 rows
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- The open grant (`*` on the three required dimensions, `peers` absent) with the
+members in `drop` REMOVED and those in `set` added or overriding. -/
+def qrG (set : List (String × Value) := []) (drop : List String := []) (res : List String := ["*"]) : Value :=
+  let base : List (String × Value) :=
+    [("handlers", scopeV ["*"] []), ("resources", scopeV res []), ("operations", scopeV ["*"] [])]
+  let kept := base.filter (fun b => !(drop.contains b.1) && !(set.any (·.1 == b.1)))
+  .map ((kept ++ set).map (fun (k, v) => (.text k, v)))
+
+/-- `q2Grant` (handlers system/tree · operations get · resources app/*) with `drop` removed. -/
+def qrMintG (set : List (String × Value) := []) (drop : List String := []) : Value :=
+  match q2Grant set with
+  | .map kvs => .map (kvs.filter (fun kv => match kv.1 with | .text k => !(drop.contains k) | _ => true))
+  | v => v
+
+/-- `configure` / `request` / `delegate` through the real capability handler with the
+`grants` member exactly `grants?` (`none` = ABSENT), the caller holding `peersTok ["*"] []`. -/
+def qrMintRaw (peer : EntityCore.Peer.Peer) (op : String) (grants? : Option Value) : IO (Nat × String) := do
+  let gk : List (Value × Value) := match grants? with | some g => [(.text "grants", g)] | none => []
+  let params : Entity := match op with
+    | "configure" => make "system/capability/policy-entry" (.map ([(.text "peer_pattern", .text "default")] ++ gk))
+    | "delegate" => make "system/capability/delegate-request"
+        (.map ([(.text "parent", .bytes (peersTok ["*"] []).hash)] ++ gk))
+    | _ => make "system/capability/request" (.map gk)
+  let exec := EntityCore.Wire.makeExecute "qr" "system/capability" op params peer.identity.identityHash none
+  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some (peersTok ["*"] []))))
+
+/-- check_permission (§5.2) for `echo` at `/{L}/system/validate/echo` with NO `resource`
+— a dispatch that never consults the `resources` dimension. -/
+def qrPermNoRes (tk : Entity) : Bool :=
+  let L := xSelf.peerId
+  let exec := make "system/protocol/execute"
+    (.map [(.text "operation", .text "echo"), (.text "uri", .text ("/" ++ L ++ "/system/validate/echo"))])
+  checkPermission L L exec tk "system/validate/echo" == .allow
+
+/-- The §1.4 PD-2 gate toward a FOREIGN target (`zSelf`), ambient arm. -/
+def qrPd2Foreign (tk : Entity) : Bool :=
+  let res : Value := .map [(.text "targets", .array [.text "app/x"])]
+  checkOutboundSubDispatch xSelf.peerId zSelf.peerId "system/tree" "get" tk res none
+
+def qrTokN (gs : List Value) : Entity := make "system/capability/token" (.map [(.text "grants", .array gs)])
+
+/-- `rzaChain` with a LIST of grants on each link. -/
+def qrChain (childGs parentGs : List Value) : ChainVerdict :=
+  let L := xSelf.peerId
+  let g := ByteArray.mk #[1, 2, 3]
+  let leaf := make "system/capability/token" (.map
+    [ (.text "granter", .bytes g), (.text "grantee", .bytes (ByteArray.mk #[9])),
+      (.text "grants", .array childGs) ])
+  let root := make "system/capability/token" (.map
+    [ (.text "granter", .bytes (ByteArray.mk #[7])), (.text "grantee", .bytes g),
+      (.text "grants", .array parentGs) ])
+  let link (e : Entity) : ResolvedLink :=
+    { entity := e, granterPeer := some L, sigValid := true, granteeResolvable := true }
+  verifyChain { links := [link leaf, link root], rootAuthority := .single true } L 0
+
+/-- `rzaSend` with a LIST of grants on each link (the peer mints the root; `clientSelf`
+re-delegates the leaf to itself and presents it), on an ESTABLISHED connection. -/
+def qrChainSend (peer : EntityCore.Peer.Peer) (parentGs childGs : List Value) (rel op : String) :
+    IO (Nat × String) := do
+  let (root, rootSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none parentGs
+  let leaf := make "system/capability/token" (.map
+    [ (.text "granter", .bytes clientSelf.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+      (.text "grants", .array childGs), (.text "created_at", .uint 1),
+      (.text "parent", .bytes root.hash) ])
+  let leafSig := EntityCore.Identity.signEntity clientSelf leaf
+  let exec := EntityCore.Wire.makeExecute "qr-7" (localAbs peer rel) op
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some leaf.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (leaf.hash, leaf), (leafSig.hash, leafSig), (root.hash, root), (rootSig.hash, rootSig),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  | none => pure (0, "SILENTLY DROPPED")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+/-- A 66-char string that is BOTH a valid hex form (lowercase hex, 66 chars) AND Base58
+that decodes as a peer-id (key_type 0x00, hash_type 0x01 — not canonical): read as Base58
+it would be `400 unsupported_key_type`; the hex test runs first, so it is the hex form. -/
+def qrHexBase58 : String := "139111111111111111111111111111111111111111111111111111111111111111"
+
+def qrCases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let pL ← rdPeer
+  let echo := "system/validate/echo"
+  let ops := ["configure", "request", "delegate"]
+  let peersNullExcl : Value := .map [(.text "include", .array [.text "*"]), (.text "exclude", .null)]
+  -- ── R1: `peers: null` (and `exclude: null`) is ABSENT ──────────────────────────
+  for op in ops do
+    let a ← ruMint pm op [q2Grant []]
+    let n ← ruMint pm op [q2Grant [("peers", .null)]]
+    let x ← ruMint pm op [q2Grant [("peers", peersNullExcl)]]
+    rows := rows ++ [
+      (s!"Q-R R1 {op} antecedent: peers ABSENT -> admitted 200 (got {a.1} {a.2})", a.1 == 200, true),
+      (s!"Q-R R1 {op}: peers null is ABSENT -> admitted 200 (got {n.1} {n.2})", n.1 == 200, true),
+      (s!"Q-R R1 {op}: peers (include [*], exclude null) -> admitted 200 (got {x.1} {x.2})", x.1 == 200, true) ]
+  let tNull := rzTok (rzGrant "peers" .null)
+  let tAbs := rzTok (rzGrant "none" .null)
+  let tStar := rzTok (rzGrant "peers" (scopeV ["*"] []))
+  rows := rows ++ [
+    ("Q-R R1 dispatch antecedent: peers ABSENT -> allow (local target) at all three sites", rzSites tAbs == (true, true, true), true),
+    ("Q-R R1 dispatch: peers null reads the DEFAULT -> allow (local target) at all three sites", rzSites tNull == (true, true, true), true),
+    ("Q-R R1 dispatch: peers {include:[*], exclude: null} -> allow at all three sites",
+      rzSites (rzTok (rzGrant "peers" peersNullExcl)) == (true, true, true), true),
+    ("Q-R R1 PD-2 antecedent: peers [*] -> a FOREIGN target is allowed", qrPd2Foreign tStar, true),
+    ("Q-R R1 PD-2: peers null is the default {include:[local]} -> a FOREIGN target is denied", qrPd2Foreign tNull, false),
+    ("Q-R R1 PD-2: peers ABSENT -> a FOREIGN target is denied (the same default)", qrPd2Foreign tAbs, false) ]
+  let wA ← rdSend pL [rzGrant "none" .null ["*", "/*/*"]] echo "echo"
+  let wN ← rdSend pL [rzGrant "peers" .null ["*", "/*/*"]] echo "echo"
+  let w7 ← rdSend pL [rzGrant "peers" (.uint 7) ["*", "/*/*"]] echo "echo"
+  rows := rows ++ [
+    (s!"Q-R R1 wire antecedent: caller grant peers ABSENT -> 200 (got {wA.1} {wA.2})", wA.1 == 200, true),
+    (s!"Q-R R1 wire: caller grant peers null -> 200 (got {wN.1} {wN.2})", wN.1 == 200, true),
+    (s!"Q-R R1 wire control: caller grant peers 7 (present, not a map) -> 403 (got {w7.1} {w7.2})", w7 == (403, "capability_denied"), true) ]
+  let openG := rzGrant "none" .null
+  let nullP := rzGrant "peers" .null
+  let onlyZ := rzGrant "peers" (scopeV [zSelf.peerId] [])
+  rows := rows ++ [
+    ("Q-R R1 chain: child peers null, parent peers null -> allows", qrChain [nullP] [nullP] == .allow, true),
+    ("Q-R R1 chain: child peers null, parent peers ABSENT -> allows (both the default)", qrChain [nullP] [openG] == .allow, true),
+    ("Q-R R1 chain: child peers null (default {include:[local]}) under parent peers [z] only -> denies",
+      qrChain [nullP] [onlyZ] == .allow, false) ]
+  -- ── R2: a REQUIRED dimension null or MISSING is unreadable ─────────────────────
+  for op in ops do
+    for d in ["operations", "handlers", "resources"] do
+      let m ← ruMint pm op [qrMintG [] [d]]
+      let n ← ruMint pm op [q2Grant [(d, .null)]]
+      rows := rows ++ [
+        (s!"Q-R R2 {op}: {d} missing -> 400 invalid_request (got {m.1} {m.2})", m == (400, "invalid_request"), true),
+        (s!"Q-R R2 {op}: {d} null -> 400 invalid_request (got {n.1} {n.2})", n == (400, "invalid_request"), true) ]
+  for d in ["operations", "handlers", "resources"] do
+    rows := rows ++ [
+      (s!"Q-R R2 dispatch: {d} missing -> denies at all three sites", rzSites (rzTok (qrG [] [d])) == (false, false, false), true),
+      (s!"Q-R R2 dispatch: {d} null -> denies at all three sites", rzSites (rzTok (qrG [(d, .null)])) == (false, false, false), true) ]
+  let wMo ← rdSend pL [qrG [] ["operations"] ["*", "/*/*"]] echo "echo"
+  let wNh ← rdSend pL [qrG [("handlers", .null)] [] ["*", "/*/*"]] echo "echo"
+  let wOk ← rdSend pL [qrG [] [] ["*", "/*/*"]] echo "echo"
+  -- echo carries no resource, so `resources` is never consulted: only here does a
+  -- missing dimension read as an EMPTY scope fail OPEN (the rows above fail closed
+  -- either way, because the consulted empty include matches nothing).
+  let wMr ← rdSend pL [qrG [] ["resources"]] echo "echo"
+  rows := rows ++ [
+    (s!"Q-R R2 wire antecedent: the open caller grant -> 200 (got {wOk.1} {wOk.2})", wOk.1 == 200, true),
+    (s!"Q-R R2 wire: caller grant operations missing -> 403 (got {wMo.1} {wMo.2})", wMo == (403, "capability_denied"), true),
+    (s!"Q-R R2 wire: caller grant handlers null -> 403 (got {wNh.1} {wNh.2})", wNh == (403, "capability_denied"), true),
+    (s!"Q-R R2 wire: caller grant resources MISSING, echo (no resource) -> 403 (got {wMr.1} {wMr.2})", wMr == (403, "capability_denied"), true),
+    ("Q-R R2 chain: child operations MISSING, parent open -> denies", qrChain [qrG [] ["operations"]] [openG] == .allow, false),
+    ("Q-R R2 chain: child handlers null, parent open -> denies", qrChain [qrG [("handlers", .null)]] [openG] == .allow, false),
+    ("Q-R R2 chain: parent resources MISSING, child open -> denies", qrChain [openG] [qrG [] ["resources"]] == .allow, false) ]
+  -- ── R3: a grant element not a map; `grants` absent or not an array ─────────────
+  for op in ops do
+    let ok ← qrMintRaw pm op (some (.array [q2Grant []]))
+    rows := rows ++ [(s!"Q-R R3 {op} antecedent: grants [a well-typed grant] -> 200 (got {ok.1} {ok.2})", ok.1 == 200, true)]
+    for (w, g?) in [("grants [7]", some (.array [.uint 7])),
+                    ("grants [a well-typed grant, 7]", some (.array [q2Grant [], .uint 7])),
+                    ("grants ABSENT", none),
+                    ("grants \"x\" (not an array)", some (.text "x")),
+                    ("grants {} (a map, not an array)", some (.map []))] do
+      let r ← qrMintRaw pm op g?
+      rows := rows ++ [(s!"Q-R R3 {op}: {w} -> 400 invalid_request (got {r.1} {r.2})", r == (400, "invalid_request"), true)]
+  let callerG : List Value := [.map [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*"] []),
+                                      (.text "operations", scopeV ["*"] []) ]]
+  let d7 ← rdSendParams pL callerG "system/capability" "request"
+    (make "system/capability/request" (.map [(.text "grants", .array [.uint 7])]))
+  let dAbs ← rdSendParams pL callerG "system/capability" "request" (make "system/capability/request" (.map []))
+  rows := rows ++ [
+    (s!"Q-R R3 dispatch: request grants [7] -> 400 invalid_request (got {d7.1} {d7.2})", d7 == (400, "invalid_request"), true),
+    (s!"Q-R R3 dispatch: request grants ABSENT -> 400 invalid_request (got {dAbs.1} {dAbs.2})", dAbs == (400, "invalid_request"), true) ]
+  -- ── R4: readability first, then the `peers` form test, then the subset bound ──
+  for op in ops do
+    let both ← ruMint pm op [q2Grant [("operations", .uint 7), ("peers", scopeV [shaForm xSelf] [])]]
+    let form ← ruMint pm op [q2Grant [("peers", scopeV [shaForm xSelf] [])]]
+    rows := rows ++ [
+      (s!"Q-R R4 {op}: unreadable operations AND a SHA-256-form peers -> 400 invalid_request (got {both.1} {both.2})",
+        both == (400, "invalid_request"), true),
+      (s!"Q-R R4 {op} antecedent: SHA-256-form peers alone -> 400 unsupported_key_type (got {form.1} {form.2})",
+        form == (400, "unsupported_key_type"), true) ]
+    if op != "configure" then
+      let ex ← ruMint pm op [q2Grant [("resources", scopeV ["/*/*"] []), ("peers", scopeV [shaForm xSelf] [])]]
+      rows := rows ++ [(s!"Q-R R4 {op}: a SHA-256-form peers on a grant that ALSO exceeds the caller -> 400 unsupported_key_type, not 403 (got {ex.1} {ex.2})",
+        ex == (400, "unsupported_key_type"), true)]
+  -- ── R5: a short canonical Base58 peer_pattern is none of the three forms ──────
+  let shortPid := EntityCore.PeerId.formatPeerId 1 0 (ByteArray.mk (Array.replicate 16 0x22))
+  let rShort ← q8Configure pm shortPid
+  let rHex ← q8Configure pm qrHexBase58
+  let storedHex ← EntityCore.Store.getAt pm.store ("/" ++ pm.localPeer ++ "/system/capability/policy/" ++ qrHexBase58)
+  rows := rows ++ [
+    ("Q-R R5 antecedent: the short value decodes, is canonical by key/hash type, and is < 46 chars",
+      EntityCore.PeerId.isCanonicalPeerId shortPid && shortPid.length < 46, true),
+    (s!"Q-R R5: configure peer_pattern a short canonical Base58 -> 400 invalid_request (got {rShort.1} {rShort.2})",
+      rShort == (400, "invalid_request"), true),
+    ("Q-R R5 antecedent: the overlap string is 66-char lowercase hex AND decodes as a NON-canonical Base58 peer-id",
+      qrHexBase58.length == 66 && EntityCore.Capability.isPeerId qrHexBase58
+        && (EntityCore.PeerId.parsePeerId qrHexBase58).isSome && !EntityCore.PeerId.isCanonicalPeerId qrHexBase58, true),
+    (s!"Q-R R5: configure peer_pattern the hex/Base58 overlap -> the HEX form, admitted 200 and stored (got {rHex.1} {rHex.2})",
+      rHex.1 == 200 && storedHex.isSome, true) ]
+  -- ── R6: an unreadable dimension the dispatch never consults still satisfies nothing ──
+  let goInput := qrG [("resources", .uint 7)]
+  rows := rows ++ [
+    ("Q-R R6 antecedent: resources {include:[*]}, EXECUTE with no resource -> check_permission allows",
+      qrPermNoRes (rzTok (qrG [])), true),
+    ("Q-R R6 antecedent: resources {include:[]} (readable, empty), no resource -> allows (not consulted)",
+      qrPermNoRes (rzTok (qrG [("resources", scopeV [] [])])), true),
+    ("Q-R R6: go's input {handlers *, operations *, resources 7}, no resource -> denies", qrPermNoRes (rzTok goInput), false),
+    ("Q-R R6: resources MISSING, no resource -> denies", qrPermNoRes (rzTok (qrG [] ["resources"])), false),
+    ("Q-R R6: resources null, no resource -> denies", qrPermNoRes (rzTok (qrG [("resources", .null)])), false),
+    ("Q-R R6: resources {include:\"*\"} (not an array), no resource -> denies",
+      qrPermNoRes (rzTok (qrG [("resources", .map [(.text "include", .text "*")])])), false),
+    ("Q-R R6: resources {include:[*], exclude:[7]}, no resource -> denies",
+      qrPermNoRes (rzTok (qrG [("resources", .map [(.text "include", .array [.text "*"]), (.text "exclude", .array [.uint 7])])])), false),
+    ("Q-R R6 per grant: [go's input, a readable open grant] -> the readable grant allows",
+      qrPermNoRes (qrTokN [goInput, qrG []]), true) ]
+  let w6 ← rdSend pL [qrG [("resources", .uint 7)]] echo "echo"
+  let w6ok ← rdSend pL [qrG [] [] ["*", "/*/*"]] echo "echo"
+  rows := rows ++ [
+    (s!"Q-R R6 wire antecedent: the open caller grant, echo (no resource) -> 200 (got {w6ok.1} {w6ok.2})", w6ok.1 == 200, true),
+    (s!"Q-R R6 wire: go's input as the caller grant, echo (no resource) -> 403 (got {w6.1} {w6.2})", w6 == (403, "capability_denied"), true) ]
+  -- ── R7: an unreadable grant on a chain link fails scope_subset — never dropped ──
+  let narrow := qrG [("operations", scopeV ["get"] [])]
+  let narrow2 := qrG [("operations", scopeV ["put"] [])]
+  let unread := qrG [("resources", .uint 7)]
+  rows := rows ++ [
+    ("Q-R R7 antecedent: child [narrow, narrow2] under parent [open] -> allows", qrChain [narrow, narrow2] [openG] == .allow, true),
+    ("Q-R R7: child [narrow, UNREADABLE] under parent [open] -> denies (not: drop it and verify)",
+      qrChain [narrow, unread] [openG] == .allow, false),
+    ("Q-R R7: child [UNREADABLE] alone under parent [open] -> denies (not: drop it, verify vacuously)",
+      qrChain [unread] [openG] == .allow, false),
+    ("Q-R R7: child [operations MISSING] under parent [open] -> denies", qrChain [qrG [] ["operations"]] [openG] == .allow, false),
+    ("Q-R R7: parent [UNREADABLE] alone, child [narrow] -> denies", qrChain [narrow] [unread] == .allow, false) ]
+  let res := ["*", "/*/*"]
+  let narrowW := qrG [("operations", scopeV ["echo"] [])] [] res
+  let narrowW2 := qrG [("operations", scopeV ["get"] [])] [] res
+  let c7ok ← qrChainSend pL [qrG [] [] res] [narrowW, narrowW2] echo "echo"
+  let c7bad ← qrChainSend pL [qrG [] [] res] [narrowW, qrG [("resources", .uint 7)] [] res] echo "echo"
+  rows := rows ++ [
+    (s!"Q-R R7 wire antecedent: leaf [narrow-echo, narrow-get] under the open root -> 200 (got {c7ok.1} {c7ok.2})", c7ok.1 == 200, true),
+    (s!"Q-R R7 wire: leaf [narrow-echo, UNREADABLE] under the open root -> 403 (got {c7bad.1} {c7bad.2})",
+      c7bad == (403, "capability_denied"), true) ]
+  -- R7, PARENT side (the row corrected 2026-10-03): PER GRANT PAIR. An unreadable parent
+  -- grant covers nothing, but a readable sibling parent grant may still cover the child.
+  -- Plants: R7w (fail the link if ANY parent grant is unreadable) -> the ALLOW rows red;
+  -- R7u (an unreadable parent grant read as covering) -> the DENY rows red.
+  let pGood := qrG [] [] ["/*/*"]
+  let pUnread := qrG [("operations", .uint 7)] [] ["/*/*"]
+  let cEcho := qrG [("operations", scopeV ["echo"] [])] [] ["/*/*"]
+  rows := rows ++ [
+    ("Q-R R7 parent: [good, {operations: 7}], child [operations echo] -> ALLOWS (the readable sibling covers)",
+      qrChain [cEcho] [pGood, pUnread] == .allow, true),
+    ("Q-R R7 parent: [{operations: 7}] alone, child [operations echo] -> DENIES (an unreadable grant covers nothing)",
+      qrChain [cEcho] [pUnread] == .allow, false) ]
+  let p7ok ← qrChainSend pL [pGood, pUnread] [cEcho] echo "echo"
+  let p7bad ← qrChainSend pL [pUnread] [cEcho] echo "echo"
+  rows := rows ++ [
+    (s!"Q-R R7 parent wire: root [good, operations-7 grant], leaf [operations echo] -> echo 200 (got {p7ok.1} {p7ok.2})",
+      p7ok.1 == 200, true),
+    (s!"Q-R R7 parent wire: root [operations-7 grant] alone, leaf [operations echo] -> 403 (got {p7bad.1} {p7bad.2})",
+      p7bad == (403, "capability_denied"), true) ]
+  pure rows
+
+/-- R8 over a REAL socket served by `Transport.serveConnection`, plus the §6.11 seam: a
+signed non-connect EXECUTE before the handshake completes is `401 authentication_failed`
+(§4.2's third pre-authorization rule; §4.7's 0.8.2.5 note), after Q-5's invalid-path row
+and the foreign-namespace row; the same frame after the handshake is served. -/
+def qrWire : IO (List (String × Bool × Bool)) := do
+  let pw ← rdPeer
+  let echo := "system/validate/echo"
+  let mut rows : List (String × Bool × Bool) := []
+  let is (r : Option (Nat × String × String)) (st : Nat) (cd : String) : Bool :=
+    match r with | some (s, c, _) => s == st && (cd == "" || c == cd) | none => false
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  let own ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
+  let rel ← rxSendRead c (← ruFrame pw echo)
+  let fo ← rxSendRead c (← ruFrame pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
+  let bad ← rxSendRead c (← ruFrame pw ("/foo/" ++ echo))
+  rows := rows ++ [
+    (s!"Q-R R8 pre-est: SIGNED, covered EXECUTE at the own namespace -> 401 authentication_failed ({rxShow own})",
+      is own 401 "authentication_failed", true),
+    (s!"Q-R R8 pre-est: SIGNED, covered EXECUTE at the peer-relative spelling -> 401 authentication_failed ({rxShow rel})",
+      is rel 401 "authentication_failed", true),
+    (s!"Q-R R8 pre-est: SIGNED EXECUTE at a canonical FOREIGN namespace -> 400 invalid_request first ({rxShow fo})",
+      is fo 400 "invalid_request", true),
+    (s!"Q-R R8 pre-est: SIGNED EXECUTE at an invalid path -> 400 invalid_path first (Q-5) ({rxShow bad})",
+      is bad 400 "invalid_path", true) ]
+  -- half-open: hello answered, authenticate not yet — still not established.
+  let hello := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "qr-h" "system/protocol/connect" "hello"
+                                       (rfHelloP) clientSelf.identityHash none, included := [] })
+  let h ← rxSendRead c hello
+  let half ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
+  rows := rows ++ [
+    (s!"Q-R R8: connect hello is still served pre-establishment -> 200 ({rxShow h})", is h 200 "", true),
+    (s!"Q-R R8 half-open (hello done, no authenticate): SIGNED EXECUTE -> 401 authentication_failed ({rxShow half})",
+      is half 401 "authentication_failed", true) ]
+  EntityCore.Net.tcpClose c
+  -- antecedent: the SAME frame on a connection whose handshake completed.
+  let (s2, c2) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s2) .dedicated
+  let (hs, as) ← q5Establish c2
+  let est ← rxSendRead c2 (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
+  rows := rows ++ [
+    ("Q-R R8 antecedent: hello 200 then signed authenticate 200 on the socket", hs == 200 && as == 200, true),
+    (s!"Q-R R8 antecedent: the same SIGNED EXECUTE after the handshake -> 200 ({rxShow est})", is est 200 "", true) ]
+  EntityCore.Net.tcpClose c2
+  -- in-process: the same envelope on a fresh vs an established Conn.
+  let fresh ← rdSendParams pw EntityCore.Peer.openGrantsScope echo "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) (some (← EntityCore.Peer.Conn.new))
+  let estd ← rdSendParams pw EntityCore.Peer.openGrantsScope echo "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) (some (← establishedConn))
+  rows := rows ++ [
+    (s!"Q-R R8 in-process: signed EXECUTE on a never-handshaken Conn -> 401 authentication_failed (got {fresh.1} {fresh.2})",
+      fresh == (401, "authentication_failed"), true),
+    (s!"Q-R R8 in-process antecedent: the same on an established Conn -> 200 (got {estd.1} {estd.2})", estd.1 == 200, true) ]
+  -- THE SEAM (§6.11): on an established socket, dispatch-outbound sends its outbound
+  -- EXECUTE back over the SAME connection; the client RE-ENTERS with a signed EXECUTE of
+  -- its own before answering, then answers. R8 must refuse neither.
+  let ps ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let dout := "system/validate/dispatch-outbound"
+  let g := match EntityCore.Peer.ownGrantsFor dout with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV [clientSelf.peerId] [])])
+    | _ => .null
+  let (tk, sg) := EntityCore.Peer.mintTokenAt ps 1 ps.identity.identityHash none none [g]
+  EntityCore.Store.bind ps.store (grantPathFor ps.localPeer dout) tk
+  EntityCore.Store.bind ps.store (sigPathOf ps tk.hash) sg
+  let (s3, c3) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection ps s3) .dedicated
+  let (hs3, as3) ← q5Establish c3
+  let (cap, capSig) ← EntityCore.Peer.mintToken ps clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let params := make "primitive/any" (.map
+    [ (.text "target", .text ("/" ++ clientSelf.peerId ++ "/" ++ echo)),
+      (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ])
+  let exec := EntityCore.Wire.makeExecute "qr-seam" (localAbs ps dout) "dispatch" params clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let frame := encV (envelopeToCbor { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig), (ps.identity.identityHash, ps.identity.peerEntity) ] })
+  EntityCore.Net.tcpSendRaw c3 (EntityCore.Net.be32 frame.size ++ frame)
+  let outReq ← within 3000 (EntityCore.Net.readFrame c3)
+  let (outOk, reentry, final) ← match outReq with
+    | some (some oenv) =>
+      if oenv.root.typ != "system/protocol/execute" then pure (false, none, none)
+      else do
+        let orid := (textField oenv.root "request_id").getD ""
+        -- re-enter before answering: a signed echo of our own on the same connection.
+        let re ← rxSendRead c3 (← ruFrame ps ("/" ++ ps.localPeer ++ "/" ++ echo))
+        let resp := encV (envelopeToCbor (mkResp orid))
+        EntityCore.Net.tcpSendRaw c3 (EntityCore.Net.be32 resp.size ++ resp)
+        let fin ← match ← within 3000 (EntityCore.Net.readFrame c3) with
+          | some (some fenv) => pure (some (((uintField fenv.root "status").getD 0).toNat,
+                                            (textField fenv.root "request_id").getD ""))
+          | _ => pure none
+        pure (true, re, fin)
+    | _ => pure (false, none, none)
+  EntityCore.Net.tcpClose c3
+  rows := rows ++ [
+    ("Q-R R8 seam antecedent: the dispatch-outbound socket is established (hello 200, authenticate 200)", hs3 == 200 && as3 == 200, true),
+    ("Q-R R8 seam: dispatch-outbound's outbound EXECUTE reaches the client over the same connection", outOk, true),
+    (s!"Q-R R8 seam: the client's RE-ENTRANT signed EXECUTE during the outbound -> 200 ({rxShow reentry})", is reentry 200 "", true),
+    (s!"Q-R R8 seam: dispatch-outbound completes -> 200 correlated (got {final})", final == some (200, "qr-seam"), true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -3090,6 +3502,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
+    ++ (← qrCases) ++ (← qrWire)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

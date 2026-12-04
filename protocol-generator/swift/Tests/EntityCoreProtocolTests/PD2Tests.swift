@@ -48,7 +48,7 @@ final class PD2Tests: XCTestCase {
                 ("threshold", .uint(threshold)),
             ])),
             ("grantee", .bytes(grantee.identityHash)),
-            ("grants", .array([.map([])])),
+            ("grants", .array([readableAnyGrant])),
         ])
     }
 
@@ -113,7 +113,7 @@ final class PD2Tests: XCTestCase {
     func testSingleSigTargetMintedCredentialDoesRelax() throws {
         // CONTRAST: the granter FORM is the only variable against the test above, which
         // is what says the refusal is about the quorum and not about foreign rooting.
-        let cap = mkCap(granter: target, grantee: local, grants: [.map([])])
+        let cap = mkCap(granter: target, grantee: local, grants: [readableAnyGrant])
         let sig = try target.signatureEntity(target: cap.hash)
         let inc = included(peers: [local, target], sigs: [sig])
         let resolve: Capability.Resolver = { h in inc[HashKey(h)] }
@@ -126,7 +126,7 @@ final class PD2Tests: XCTestCase {
     // MARK: - one gate and one exemption (§6.8 confused-deputy)
 
     func gate(cred: Entity?, operation: String) throws -> Bool {
-        let cap = mkCap(granter: target, grantee: local, grants: [.map([])])
+        let cap = mkCap(granter: target, grantee: local, grants: [readableAnyGrant])
         let sig = try target.signatureEntity(target: cap.hash)
         let inc = included(peers: [local, target], sigs: [sig])
         let resolve: Capability.Resolver = { h in inc[HashKey(h)] }
@@ -139,14 +139,14 @@ final class PD2Tests: XCTestCase {
     }
 
     func testComposeAllowsWhenTheHandlerGrantCovers() throws {
-        let cap = mkCap(granter: target, grantee: local, grants: [.map([])])
+        let cap = mkCap(granter: target, grantee: local, grants: [readableAnyGrant])
         XCTAssertTrue(try gate(cred: cap.entity, operation: "echo"))
     }
 
     func testBypassRefusesAnOperationTheHandlerGrantDoesNotCover() throws {
         // The ONLY input that separates the two readings: both obvious vectors agree
         // under either one (sources agree -> allow, no source -> refuse).
-        let cap = mkCap(granter: target, grantee: local, grants: [.map([])])
+        let cap = mkCap(granter: target, grantee: local, grants: [readableAnyGrant])
         XCTAssertFalse(try gate(cred: cap.entity, operation: "put"),
                        "a credential is not a grant — it may not supply Dimensions 1-3")
     }

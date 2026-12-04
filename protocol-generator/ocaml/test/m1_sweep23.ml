@@ -164,7 +164,15 @@ let r_u ~check =
       (Cbor.Map
          [ (Cbor.Text "granter", Cbor.Bytes x.Identity.identity_hash);
            (Cbor.Text "grantee", Cbor.Bytes me.Identity.identity_hash);
-           (Cbor.Text "grants", Cbor.Array [ Cbor.Map peers_field ]) ])
+           (* Q-R R2 (2026-10-03): the grant carried ONLY `peers`; handlers / operations /
+              resources are REQUIRED (.23 §3.6), so it was unreadable and relaxed nothing
+              for that reason. Now well-typed; the rows still vary only `peers`. *)
+           (Cbor.Text "grants",
+            Cbor.Array
+              [ Cbor.Map
+                  ([ (Cbor.Text "handlers", scope [ "*" ]); (Cbor.Text "operations", scope [ "*" ]);
+                     (Cbor.Text "resources", scope [ "*" ]) ]
+                   @ peers_field) ]) ])
   in
   let carried c = inc [ me.Identity.peer_entity; x.Identity.peer_entity; Identity.sign_entity x c ] in
   let relax c =
@@ -281,6 +289,11 @@ let r_u_wire ~check =
 let r_recon ~check =
   (* ── R1 ── *)
   let p = rd_peer () in
+  (* RE-POINTED by Q-R R8 (2026-10-03): [drive] dispatched these on a FRESH, never-
+     handshaken connection, so the ANTECEDENT's 404 was a signed pre-handshake request
+     reaching handler resolution -- the defect R8 removes (it is now 401; m1_qr.ml's
+     "R8 in-process: FRESH connection ..." row). [drive] now establishes the connection
+     first, which is what "authenticated" always meant here; the answers are unchanged. *)
   let ask uri = drive p ~handlers:[ "*" ] ~ops:[ "get" ] uri "get" in
   check "R1 authenticated ANTECEDENT: canonical local uri, no handler -> 404 handler_not_found"
     (ask ("/" ^ p.Peer.local_peer ^ "/app/r1-none") = (404, "handler_not_found"));

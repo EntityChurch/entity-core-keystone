@@ -199,7 +199,9 @@ final class ReconciliationTests: XCTestCase {
             let c = try Model.make(type: "system/capability/token", fields: [
                 ("granter", .bytes(x.identityHash)), ("grantee", .bytes(local.identityHash)),
                 ("grants", .array([.textMap([
+                    ("handlers", .textMap([("include", .array([.text("*")]))])),
                     ("operations", ops),
+                    ("resources", .textMap([("include", .array([.text("/*/*")]))])),
                     ("peers", .textMap([("include", .array([.text("*")]))])),
                 ])])),
             ])
@@ -253,7 +255,7 @@ final class ReconciliationTests: XCTestCase {
             let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
                 try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
                 try local.signatureEntity(target: cap.hash), local.peerEntity]))
-            return await p.dispatch(env, connID: 1, outbound: nil).response.entity.data.uintAt("status")
+            return try await p.dispatchEstablished(env, as: client).response.entity.data.uintAt("status")
         }
         let ok = try await get(.textMap([("include", .array([.text("get")]))]), "good")
         XCTAssertEqual(ok, 200, "antecedent: a well-typed capability")

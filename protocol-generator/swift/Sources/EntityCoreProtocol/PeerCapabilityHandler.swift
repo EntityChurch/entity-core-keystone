@@ -151,8 +151,11 @@ extension Peer {
     /// §6.2 request: mint a token bounded by the caller's authenticated cap (and
     /// the matched policy entry, if any). Subset-validation, not intersection.
     func capabilityRequest(requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
+        // §6.2 `system/capability/request`: `grants` is a REQUIRED array of grant-entries.
+        // Absent or not an array is a malformed request — 400 invalid_request (Q-R R3,
+        // 2026-10-03). Until then this answered `bad_request`, a code in no spec's §3.3 list.
         guard let p = params(ctx.execute), let requested = p.arrayAt("grants") else {
-            return try errorResponse(requestID: requestID, status: 400, code: "bad_request")
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_request")
         }
         // §3.6 rule 1 (post-0.8.3.23 P-2): an unreadable requested grant is 400
         // invalid_request, BEFORE the subset bound — 403 is reserved for real excess.
@@ -260,13 +263,17 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: r.status, code: r.code)
             }
         }
+        // `system/capability/policy-entry.grants` is a REQUIRED array (it MAY be empty —
+        // the withdrawal form). Absent or not an array is 400 invalid_request (Q-R R3,
+        // 2026-10-03); until then it was STORED (200) as a policy entry with no grants.
+        guard let g = p.arrayAt("grants") else {
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_request")
+        }
         // §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored policy
-        // carries only peer-ids — `*`, or the one form §1.5 admits. (A `grants` that is
-        // present and not an array mints nothing to refuse here; it is not a peers value.)
+        // carries only peer-ids — `*`, or the one form §1.5 admits.
         // Readability first (post-0.8.3.23 P-2): configure runs no subset bound, so before
         // this an ill-typed grant was STORED as policy (200).
-        if let g = p.arrayAt("grants"),
-           let r = Capability.mintReadabilityRefusal(g) ?? Capability.mintPeersRefusal(g) {
+        if let r = Capability.mintReadabilityRefusal(g) ?? Capability.mintPeersRefusal(g) {
             return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         let entity = Entity(type: "system/capability/policy-entry", data: p,

@@ -106,6 +106,10 @@ final class ReentryFixture: @unchecked Sendable {
         conn = Connection(socket: a, peer: peer, connID: 900)
         remote = b
         await conn.start()
+        // Q-R R8 (2026-10-03): the client completes the handshake first, as a real caller
+        // does — a signed dispatch-outbound on a never-handshaken connection is now 401.
+        let st = try await rawHandshake(remote, as: client)
+        XCTAssertEqual(st, 200, "precondition: the fixture client's handshake")
     }
 
     func close() async { await conn.close(); remote.close() }
@@ -151,3 +155,82 @@ final class ReentryFixture: @unchecked Sendable {
         XCTAssertTrue(ok, "write failed: \(what)")
     }
 }
+
+/// §4.1 legs 1–2 written RAW on a dialed socket (or the remote end of a socketpair): hello,
+/// then authenticate signed by `id`. Returns the authenticate status (0: no answer). The
+/// Q-R R8 rule (a non-connect EXECUTE before the handshake is 401) makes this the
+/// precondition of every raw-socket test that sends a signed request and expects it served.
+func rawHandshake(_ s: Socket, as id: Identity) async throws -> UInt64 {
+    func roundTrip(_ bytes: [UInt8], _ what: String) async throws -> Envelope? {
+        _ = await onBlockingThread { s.writeFrame(bytes) }
+        return try await bounded(10, what) {
+            let r = await onBlockingThread { s.readFrame() }
+            guard case let .frame(b) = r else { return nil }
+            return try Wire.decodeEnvelope(b)
+        }
+    }
+    let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
+        ("peer_id", .text(id.peerID)),
+        ("nonce", .bytes([UInt8](repeating: 5, count: 32))),
+        ("protocols", .array([.text("entity-core/1.0")])),
+        ("timestamp", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
+        ("hash_formats", .array([.text("ecfv1-sha256")])),
+        ("key_types", .array([.text("ed25519")])),
+    ])
+    let hx = try Wire.buildExecute(requestID: "raw-hello", uri: "system/protocol/connect", operation: "hello", params: hello)
+    guard let hr = try await roundTrip(try Wire.encodeEnvelope(root: hx), "raw hello"),
+          let nonce = hr.root.data.mapValue("result")?.mapValue("data")?.bytesAt("nonce") else { return 0 }
+    let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: [
+        ("peer_id", .text(id.peerID)), ("public_key", .bytes(id.publicKey)),
+        ("key_type", .text("ed25519")), ("nonce", .bytes(nonce)),
+    ])
+    let ax = try Wire.buildExecute(requestID: "raw-auth", uri: "system/protocol/connect", operation: "authenticate", params: auth)
+    let ar = try await roundTrip(try Wire.encodeEnvelope(root: ax, included: [
+        try id.signatureEntity(target: auth.hash), id.peerEntity]), "raw authenticate")
+    return ar?.root.data.uintAt("status") ?? 0
+}
+
+extension Peer {
+    /// `dispatch` on a connection that has completed §4.1 legs 1–2 as `id` — the
+    /// handshake is run through `dispatch` itself, once per connection. Q-R R8
+    /// (2026-10-03) refuses a non-connect EXECUTE on a never-handshaken connection 401;
+    /// every in-process row below that dispatched a signed request on a bare `connID`
+    /// and expected it AUTHORIZED was asserting that defect as a precondition. They now
+    /// establish first, as a real caller does; what each one measures is unchanged.
+    func dispatchEstablished(_ env: Envelope, connID: Int = 1, as id: Identity) async throws -> DispatchResult {
+        if !session(connID).established {
+            let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
+                ("peer_id", .text(id.peerID)), ("nonce", .bytes([UInt8](repeating: 9, count: 32))),
+                ("protocols", .array([.text("entity-core/1.0")])),
+                ("timestamp", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
+                ("hash_formats", .array([.text("ecfv1-sha256")])), ("key_types", .array([.text("ed25519")])),
+            ])
+            let hx = try Wire.buildExecute(requestID: "est-hello", uri: "system/protocol/connect", operation: "hello", params: hello)
+            let hr = await dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: hx)), connID: connID, outbound: nil)
+            guard let nonce = hr.response.entity.data.mapValue("result")?.mapValue("data")?.bytesAt("nonce") else {
+                XCTFail("precondition: hello as \(id.peerID) was not answered with a nonce"); return hr
+            }
+            let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: [
+                ("peer_id", .text(id.peerID)), ("public_key", .bytes(id.publicKey)),
+                ("key_type", .text("ed25519")), ("nonce", .bytes(nonce)),
+            ])
+            let ax = try Wire.buildExecute(requestID: "est-auth", uri: "system/protocol/connect", operation: "authenticate", params: auth)
+            let ar = await dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: ax, included: [
+                try id.signatureEntity(target: auth.hash), id.peerEntity])), connID: connID, outbound: nil)
+            XCTAssertEqual(ar.response.entity.data.uintAt("status"), 200, "precondition: the handshake as \(id.peerID)")
+        }
+        return await dispatch(env, connID: connID, outbound: nil)
+    }
+}
+
+/// A READABLE grant-entry naming every handler, operation and local-store resource, with
+/// `peers` ABSENT (its default). The credential fixtures whose subject is something other
+/// than the grant (PD-2's relaxation, the §1.4 clauses) used `{}` — under Q-R R2
+/// (2026-10-03) a grant missing its REQUIRED dimensions is unreadable and satisfies (and
+/// relaxes) nothing, so `{}` would make every "relaxes nothing" row hold for that adjacent
+/// reason and every antecedent fail.
+let readableAnyGrant: CBORValue = .textMap([
+    ("handlers", .textMap([("include", .array([.text("*")]))])),
+    ("operations", .textMap([("include", .array([.text("*")]))])),
+    ("resources", .textMap([("include", .array([.text("/*/*")]))])),
+])

@@ -295,7 +295,16 @@ let () =
               [ (Cbor.Text "signers", Cbor.Array (List.map (fun s -> Cbor.Bytes s) signers));
                 (Cbor.Text "threshold", Cbor.Uint threshold) ]);
            (Cbor.Text "grantee", Cbor.Bytes id1.Identity.identity_hash);
-           (Cbor.Text "grants", Cbor.Array [ Cbor.Map [] ]) ])
+           (* Q-R R2 (2026-10-03): was [Cbor.Map []]. With the three required dimensions
+              absent the grant is UNREADABLE, so grants_of_token drops it and the
+              relaxation answers None BEFORE §1.4 -- the very "passes for a reason
+              unrelated to the rule" this fixture's comment below exists to prevent. *)
+           (Cbor.Text "grants",
+            Cbor.Array
+              [ Cbor.Map
+                  [ (Cbor.Text "handlers", Cbor.Map [ (Cbor.Text "include", Cbor.Array [ Cbor.Text "*" ]) ]);
+                    (Cbor.Text "operations", Cbor.Map [ (Cbor.Text "include", Cbor.Array [ Cbor.Text "*" ]) ]);
+                    (Cbor.Text "resources", Cbor.Map [ (Cbor.Text "include", Cbor.Array [ Cbor.Text "*" ]) ]) ] ]) ])
   in
   let peer_inc id = (id.Identity.identity_hash, id.Identity.peer_entity) in
   let sig_inc s = (s.Model.hash, s) in
@@ -375,7 +384,17 @@ let () =
       (Cbor.Map
          [ (Cbor.Text "granter", Cbor.Bytes id2.Identity.identity_hash);
            (Cbor.Text "grantee", Cbor.Bytes id1.Identity.identity_hash);
-           (Cbor.Text "grants", Cbor.Array [ Cbor.Map [] ]) ])
+           (* Q-R R2 (2026-10-03): was [Cbor.Map []] -- a grant with NO handlers /
+              operations / resources, which the .23 grant type makes UNREADABLE (they
+              are required), so it satisfies nothing and relaxes nothing. The fixture
+              now carries the three required dimensions; the row still asks only
+              whether Dimension 4 relaxes (peers absent -> the target). *)
+           (Cbor.Text "grants",
+            Cbor.Array
+              [ Cbor.Map
+                  [ (Cbor.Text "handlers", Cbor.Map [ (Cbor.Text "include", Cbor.Array [ Cbor.Text "*" ]) ]);
+                    (Cbor.Text "operations", Cbor.Map [ (Cbor.Text "include", Cbor.Array [ Cbor.Text "*" ]) ]);
+                    (Cbor.Text "resources", Cbor.Map [ (Cbor.Text "include", Cbor.Array [ Cbor.Text "*" ]) ]) ] ]) ])
   in
   let tsig = Identity.sign_entity id2 tcap in
   let tinc = [ peer_inc id1; peer_inc id2; sig_inc tsig ] in
@@ -665,6 +684,8 @@ let () =
   M1_post23.q5 ~check;
   M1_post23.q6 ~check;
   M1_post23.q8 ~check;
+  (* the same recipe's Q-R (2026-10-03): the reconciliation after the first port, R1-R8. *)
+  M1_qr.qr ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -699,8 +720,23 @@ let () =
      Q-4 adds none: this peer has no initiator. Amended in place, count unchanged:
      r_x_codec's and r_x_wire's invalid-UTF-8 rows (P-6), r_u_wire's three
      unauthenticated invalid-path rows (P-5), r_ca's mint refusal code (P-2).
+     772 = 677 + 95 (2026-10-03, the same recipe's Q-R, the reconciliation after the
+     first port, test/m1_qr.ml): R1 14 (a null `peers` / `exclude` is absent), R2 30 (a
+     required dimension null or missing is unreadable, at mint and dispatch), R3 15
+     (`grants` absent / not an array / a non-map element -> 400), R4 9 (readability
+     first, then the peers form test), R5 5 (peer_pattern: hex first, then a Base58
+     peer-id), R6 4 (an unreadable dimension the dispatch never consults still
+     satisfies nothing), R7 9 (an unreadable grant on either chain link fails the
+     subset test), R8 9 (a signed pre-handshake EXECUTE is 401); antecedents
+     counted in their items. Re-pointed, count unchanged: M1_rules.drive now dispatches
+     on an ESTABLISHED connection (it asserted serving a never-handshaken request);
+     three PD-2 / multisig fixtures carried grants with no required dimension.
+     776 = 772 + 4 (2026-10-03, Q-R R7 corrected to PER GRANT PAIR): an unreadable
+     PARENT grant covers nothing but a readable sibling still may -- the exact
+     [good, {..operations: 7..}] parent ALLOW and the only-unreadable-parent DENY, each
+     in-process and over the wire; two parent rows re-pointed DENY/403 -> ALLOW/200.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 677 in
+  let floor = 776 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

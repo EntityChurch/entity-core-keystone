@@ -107,7 +107,18 @@ spec = describe "§1.4 PD-2 outbound sub-dispatch gate" $ do
       handlerGrant = mkCap local local [narrowGrant]
       -- A credential MINTED BY THE TARGET naming the local peer as grantee: the
       -- ordinary reentry shape, "you may dispatch back to me".
-      cred = mkCap target local [VMap []]
+      --
+      -- Q-R R2 (2026-10-03): the credential's grant was `{}` — every REQUIRED
+      -- dimension (§3.6 grant-entry: handlers / resources / operations) missing,
+      -- which used to read as three empty scopes and now reads as UNREADABLE, so it
+      -- would relax nothing. The fixture carries the three (wide) and still omits
+      -- `peers`, which is what these rows are about: absent -> the granter (target).
+      cred = mkCap target local [credGrant]
+      credGrant =
+        VMap
+          [ (VText k, VMap [(VText "include", VArray [VText "*"])])
+          | k <- ["handlers", "operations", "resources"]
+          ]
       credSig = signEntity target cred
       credInc = [peerInc target, peerInc local, sigInc credSig]
       resolve inc h = lookup h inc

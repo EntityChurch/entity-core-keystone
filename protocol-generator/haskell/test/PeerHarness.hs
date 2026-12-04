@@ -26,13 +26,14 @@ module PeerHarness
   ) where
 
 import qualified Data.ByteString as BS
+import Data.IORef (writeIORef)
 import Data.Text (Text)
 import Data.Word (Word8)
 
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn, Peer (..), createPeer, dispatch, newConn)
+import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, newConn)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
@@ -42,6 +43,15 @@ data H = H
   , hConn :: Conn
   , hOwner :: Identity -- ^ the peer's own identity (same seed)
   , hClient :: Identity -- ^ the caller
+  , hAuthConn :: Conn
+    -- ^ an ESTABLISHED connection — what every authenticated EXECUTE presupposes.
+    -- 'hConn' starts un-established, for the handshake rows. Since Q-R R8
+    -- (2026-10-03) a non-connect EXECUTE on a never-handshaken connection is 401
+    -- authentication_failed (§4.2's third pre-authorization rule), so 'callAs' — and
+    -- every other in-process row about authorization rather than the handshake —
+    -- dispatches here. Marked established directly (no in-process handshake): a
+    -- handshake mints a seed-policy token into the store, which would perturb the
+    -- rows that count what the store holds.
   }
 
 seedOf :: Word8 -> BS.ByteString
@@ -55,7 +65,9 @@ newH :: Bool -> IO H
 newH conformance = do
   p <- createPeer (seedOf 0x61) SeedPolicyStandard conformance
   c <- newConn
-  pure (H p c (identOf 0x61) (identOf 0x62))
+  ca <- newConn
+  writeIORef (connEstablished ca) True
+  pure (H p c (identOf 0x61) (identOf 0x62) ca)
 
 -- | One grant: handlers / operations / resources includes, optional resource excludes.
 grantOf :: [Text] -> [Text] -> [Text] -> Value
@@ -108,7 +120,7 @@ callAs h (cap, capSig) extra rel op params resource = do
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
           ++ [(entHash e, e) | e <- extra]
-  menv <- dispatch (hPeer h) (hConn h) (Envelope exec included)
+  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
   pure $ case menv of
     Nothing -> Reply (-1) Nothing Nothing
     Just env ->

@@ -212,7 +212,43 @@ let caller = Identity.of_seed (String.make 32 '\x05')
    test-handlers, and a caller capability covering [handlers]/[ops]. *)
 let rd_peer () = Peer.create ~seed ~open_grants:false ~conformance:true ()
 
-let drive (p : Peer.t) ~(handlers : string list) ~(ops : string list) ?params uri op =
+(* A connection taken through a REAL hello + authenticate as [who], in-process (the
+   calls the transport makes). Q-R R8 (2026-10-03): a signed non-connect EXECUTE on a
+   connection that never completed the handshake is 401 authentication_failed (§4.2's
+   third pre-authorization rule; §4.7's 0.8.2.5 note). [drive] used to dispatch on a
+   FRESH [Peer.new_conn ()], so every row through it -- R-d, R-e, r_recon's R1
+   "authenticated" rows, Tranche A -- asserted serving a never-handshaken request,
+   which is the defect R8 removes. It now drives an ESTABLISHED connection unless the
+   row passes [~conn]. *)
+let establish (p : Peer.t) (who : Identity.t) : Peer.conn =
+  let conn = Peer.new_conn () in
+  let exec op params =
+    Model.make ~typ:"system/protocol/execute"
+      (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
+  in
+  let hello =
+    Model.make ~typ:"system/protocol/connect/hello"
+      (Cbor.Map
+         [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (Peer.random_bytes 32));
+           (Cbor.Text "timestamp", Cbor.Uint (Peer.now_ms ())); (Cbor.Text "peer_id", Cbor.Text who.Identity.peer_id) ])
+  in
+  ignore (Peer.connect_handler p conn (exec "hello" hello) ~included:[]);
+  let auth =
+    Model.make ~typ:"system/protocol/connect/authenticate"
+      (Cbor.Map
+         [ (Cbor.Text "peer_id", Cbor.Text who.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes who.Identity.public_key);
+           (Cbor.Text "key_type", Cbor.Text "ed25519");
+           (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
+  in
+  let sg = Identity.sign_entity who auth in
+  ignore
+    (Peer.connect_handler p conn (exec "authenticate" auth)
+       ~included:[ (sg.Model.hash, sg); (who.Identity.peer_entity.Model.hash, who.Identity.peer_entity) ]);
+  if not conn.Peer.established then failwith "M1_rules.establish: the handshake did not establish the connection";
+  conn
+
+let drive ?conn (p : Peer.t) ~(handlers : string list) ~(ops : string list) ?params uri op =
+  let conn = match conn with Some c -> c | None -> establish p caller in
   let cap, capsig =
     Peer.mint_token p ~grantee_hash:caller.Identity.identity_hash
       ~grants:[ grant ~handlers ~operations:ops ~resources:[ "*" ] ] ()
@@ -227,7 +263,7 @@ let drive (p : Peer.t) ~(handlers : string list) ~(ops : string list) ?params ur
     List.map (fun (e : Model.entity) -> (e.Model.hash, e))
       [ cap; capsig; p.Peer.identity.Identity.peer_entity; caller.Identity.peer_entity; esig ]
   in
-  match Peer.dispatch p (Peer.new_conn ()) { Model.root = exec; included = inc } with
+  match Peer.dispatch p conn { Model.root = exec; included = inc } with
   | Some env ->
       let status = match Model.uint_field env.Model.root "status" with Some s -> Int64.to_int s | None -> -1 in
       let code =

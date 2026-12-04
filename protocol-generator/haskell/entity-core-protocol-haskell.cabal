@@ -129,6 +129,7 @@ test-suite conformance
     PreEstPathSpec
     WellFormedSpec
     PolicyPatternSpec
+    ReconcileSpec
   default-language: Haskell2010
   build-depends:
       base

@@ -79,7 +79,13 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #   677 = 536 + 141 (2026-10-03, SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1, the
 #         post-0.8.3.23 proposal draft rev 1; test/m1_post23.ml): Q-7 22, Q-3 15, Q-1 12,
 #         Q-2 47, Q-5 8, Q-6 25, Q-8 12. Q-4 none (no initiator in this peer).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-677}"
+#   772 = 677 + 95 (2026-10-03, the same recipe's Q-R -- reconciliation after the first
+#         port; test/m1_qr.ml): R1-R8 rows + antecedents. M1_rules.drive re-pointed to an
+#         ESTABLISHED connection (R8); three PD-2 / multisig fixtures made well-typed (R2).
+#   776 = 772 + 4 (2026-10-03, Q-R R7 corrected to PER GRANT PAIR, test/m1_qr.ml): the
+#         [good, {..operations: 7..}] parent ALLOW + only-unreadable-parent DENY, in-process
+#         and wire; two whole-link parent rows re-pointed to ALLOW / 200.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-776}"
 
 core() {
   local out

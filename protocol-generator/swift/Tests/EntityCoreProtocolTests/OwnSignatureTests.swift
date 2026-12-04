@@ -36,7 +36,7 @@ final class OwnSignatureTests: XCTestCase {
         let capSig = try local.signatureEntity(target: cap.hash)
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(
             root: exec, included: [own, client.peerEntity, cap, capSig, local.peerEntity]))
-        let resp = await p.dispatch(env, connID: 1, outbound: nil).response
+        let resp = try await p.dispatchEstablished(env, as: client).response
         XCTAssertEqual(resp.entity.data.uintAt("status"), 200, "ANTECEDENT: the signed EXECUTE is served")
 
         let ownPath = "/" + client.peerID + "/system/signature/" + Hex.encode(exec.hash)

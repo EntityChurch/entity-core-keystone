@@ -911,6 +911,7 @@ mintPeersRefusal grants =
     [ o
     | g <- grants
     , Just pv <- [mapGet g "peers"]
+    , pv /= VNull -- Q-R R1: a null `peers` is absent (§1), nothing to refuse
     , Just o <- [shape pv]
     ]
   where
@@ -924,6 +925,7 @@ mintPeersRefusal grants =
           [ o
           | side <- ["include", "exclude"]
           , Just vs <- [mapGet pv side]
+          , not (side == "exclude" && vs == VNull) -- "scope.exclude or []" (P-1)
           , o <- case vs of
               VArray l -> [o' | Just o' <- map refusal l]
               _ -> [errMsg 400 "invalid_request" ("peers." <> side <> ": not an array")]
@@ -956,19 +958,29 @@ mintReadabilityRefusal grants =
     , Just why <- [grantUnreadable g]
     ]
   where
-    grantUnreadable g =
+    -- Q-R (2026-10-03), the .23 grant type: a grant that is not a map (R3), and a
+    -- REQUIRED dimension (handlers / resources / operations) missing or null (R2), is
+    -- unreadable; a null `peers` is absent (R1). Until then a missing required
+    -- dimension read as empty and MINTED, and a null `peers` was refused.
+    grantUnreadable g@(VMap _) =
       listToMaybe
-        ( [ d <> ": unreadable scope"
-          | d <- ["handlers", "resources", "operations", "peers"]
-          , Just v <- [mapGet g d]
-          , not (Cap.scopeWellTyped v && (d /= "peers" || peersDecode v))
+        ( [ d <> ": missing or null (a required dimension)"
+          | d <- ["handlers", "resources", "operations"]
+          , maybe True (== VNull) (mapGet g d)
           ]
+            ++ [ d <> ": unreadable scope"
+               | d <- ["handlers", "resources", "operations", "peers"]
+               , Just v <- [mapGet g d]
+               , v /= VNull
+               , not (Cap.scopeWellTyped v && (d /= "peers" || peersDecode v))
+               ]
             ++ [ k <> ": present, not null and not a map"
                | k <- ["constraints", "allowances"]
                , Just v <- [mapGet g k]
                , case v of VMap _ -> False; VNull -> False; _ -> True
                ]
         )
+    grantUnreadable _ = Just "grant entry: not a map"
     peersDecode v = all elemOk (texts "include" ++ texts "exclude")
       where
         texts k = case mapGet v k of Just (VArray l) -> [t | VText t <- l]; _ -> []
@@ -990,6 +1002,11 @@ policyPatternRefusal :: Text -> Maybe Outcome
 policyPatternRefusal pp
   | pp == "default" = Nothing
   | isHexForm = Nothing
+  -- Q-R R5 (2026-10-03): the Base58 form is a PEER-ID, so it must first pass §5.4's
+  -- is_peer_id (>= 46 Base58 characters). A value that decodes — even canonically,
+  -- e.g. key_type 0x01 / hash_type 0x00 over a 4-byte digest, 8 characters — but is
+  -- shorter is none of the three forms. Until then it was STORED at 200.
+  | not (Cap.isPeerId pp) = Just (errMsg 400 "invalid_request" ("peer_pattern is none of default / hex / a Base58 peer-id: " <> pp))
   | otherwise = case parsePeerId (TE.encodeUtf8 pp) of
       Right _
         | Cap.isCanonicalPeerIdT pp -> Nothing
@@ -1059,6 +1076,16 @@ mintBounded p callerCap reqGrants reqTtlMs granteeHash parent = do
 reqGrantsOf :: Maybe Entity -> [Value]
 reqGrantsOf params = case params >>= (`field` "grants") of Just (VArray l) -> l; _ -> []
 
+-- | Q-R R3 (2026-10-03): at @configure@ / @request@ / @delegate@ a @grants@ that is
+-- absent or not an array is @400 invalid_request@ (the field is required by every
+-- params type that carries it). Until then 'reqGrantsOf' read it as @[]@ and the
+-- peer minted an EMPTY token (or stored an empty policy entry) at 200.
+grantsFieldRefusal :: Maybe Entity -> Maybe Outcome
+grantsFieldRefusal params = case params >>= (`field` "grants") of
+  Just (VArray _) -> Nothing
+  Nothing -> Just (errMsg 400 "invalid_request" "grants: absent")
+  Just _ -> Just (errMsg 400 "invalid_request" "grants: not an array")
+
 -- | §5.6: @request.ttl_ms@ is a DURATION term. Absent => no term. A present but
 -- non-uint value is likewise no term (and the frame carrying it is rejected at
 -- decode by §6.3 long before here).
@@ -1073,6 +1100,7 @@ capabilityHandler p exec callerCap = do
   case op of
     "request" -> case author of
       Nothing -> pure (errOc 403 "capability_denied")
+      Just _ | Just o <- grantsFieldRefusal params -> pure o
       Just granteeHash -> mintBounded p callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash Nothing
     "delegate" -> case params >>= (`bytesField` "parent") of
       Nothing -> pure (errMsg 400 "unexpected_params" "delegate: parent required")
@@ -1082,6 +1110,7 @@ capabilityHandler p exec callerCap = do
           then pure (errMsg 501 "unsupported_operation" "delegate: same-peer-only in v1")
           else case author of
             Nothing -> pure (errOc 403 "capability_denied")
+            Just _ | Just o <- grantsFieldRefusal params -> pure o
             Just granteeHash -> mintBounded p callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash (Just ph)
     "revoke" -> case params >>= (`bytesField` "token") of
       Nothing -> pure (errMsg 400 "unexpected_params" "revoke: missing token")
@@ -1103,6 +1132,7 @@ capabilityHandler p exec callerCap = do
                 -- stored policy carries only peer-ids — `*`, or the one form §1.5
                 -- admits.
                 Just _
+                  | Just o <- grantsFieldRefusal params -> pure o
                   | Just o <- mintReadabilityRefusal (reqGrantsOf params) -> pure o
                   | Just o <- mintPeersRefusal (reqGrantsOf params) -> pure o
                 Just prm -> do
@@ -1621,6 +1651,16 @@ dispatch p conn env = do
               then pure (errMsg 400 "invalid_path" uri)
               else if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
               then pure (errMsg 400 "invalid_request" "not local peer")
+              -- Q-R R8 (2026-10-03): §4.2's third pre-authorization rule, restated by
+              -- §4.7's 0.8.2.5 note — a non-connect EXECUTE before the connection is
+              -- established "carries no verified signer, so it is auth-class and MUST
+              -- be refused 401 authentication_failed". A per-request signature is not
+              -- a verified signer: the connection has authenticated no one. The two
+              -- address rows above still answer first (§4.7 0.8.2.6, P-5). Until this
+              -- line a SIGNED pre-handshake request was authorized by its signature
+              -- alone and SERVED (200, or 404 on an unregistered path).
+              else if not established
+              then pure (errOc 401 "authentication_failed")
               else case verifyRequest (peerLocal p) t revoked resolve env of
               ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
               ReqAuthnFail -> pure (errOc 401 "authentication_failed")

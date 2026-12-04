@@ -32,10 +32,14 @@ public final class PeerClient: @unchecked Sendable {
         // never receives one (legs 1–2) simply never uses it.
         let backingPeer: Peer
         if let sp = servePeer { backingPeer = sp } else { backingPeer = try await Peer(seed: identity.seed) }
-        let conn = Connection(socket: socket, peer: backingPeer, connID: -1)
+        let connID = await backingPeer.allocateInitiatorConnID()
+        let conn = Connection(socket: socket, peer: backingPeer, connID: connID)
         let client = PeerClient(identity: identity, connection: conn, socket: socket)
         await conn.start()
         try await client.handshake()
+        // Q-R R8: the dialer's side of the connection is established now — the responder's
+        // reentrant EXECUTE on it must be served, not refused as pre-handshake.
+        await backingPeer.markInitiatorEstablished(connID, remotePeerID: client.remotePeerID)
         return client
     }
 

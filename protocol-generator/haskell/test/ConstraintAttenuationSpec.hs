@@ -105,7 +105,7 @@ mint op parentG childG = do
         [ (idIdentityHash cl, idPeerEntity cl), (entHash execSig, execSig)
         , (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
-  menv <- dispatch (hPeer h) (hConn h) (Envelope exec inc)
+  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
   pure $ case menv of
     Nothing -> (-1, Nothing)
     Just env ->

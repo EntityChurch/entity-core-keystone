@@ -263,6 +263,9 @@ final class OneFormTests: XCTestCase {
             let c = try Model.make(type: "system/capability/token", fields: [
                 ("granter", .bytes(x.identityHash)), ("grantee", .bytes(local.identityHash)),
                 ("grants", .array([.textMap([
+                    ("handlers", .textMap([("include", .array([.text("*")]))])),
+                    ("operations", .textMap([("include", .array([.text("*")]))])),
+                    ("resources", .textMap([("include", .array([.text("/*/*")]))])),
                     ("peers", .textMap([("include", .array([.text("*")])), ("exclude", .array([.text(exclude)]))])),
                 ])])),
             ])
@@ -314,7 +317,7 @@ final class OneFormTests: XCTestCase {
             let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
                 try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
                 try local.signatureEntity(target: cap.hash), local.peerEntity]))
-            return await p.dispatch(env, connID: 1, outbound: nil).response.entity.data.uintAt("status")
+            return try await p.dispatchEstablished(env, as: client).response.entity.data.uintAt("status")
         }
         let identityForm = try await get(local.peerID)
         XCTAssertEqual(identityForm, 200, "antecedent: identity-form peers include of the local peer")

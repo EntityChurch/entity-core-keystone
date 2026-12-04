@@ -679,11 +679,12 @@ func isZeroHash(h []byte) bool {
 	return true
 }
 
+// reqGrants is the request's `grants` field VERBATIM — the zero Value when absent —
+// so mintReadabilityRefusal sees an absent or non-array value and refuses it (Q-R
+// R3). It used to substitute [] for either, and an empty token was minted.
 func reqGrants(params Entity) cbor.Value {
-	if g, ok := params.Field("grants"); ok && g.Kind == cbor.KindArray {
-		return g
-	}
-	return cbor.Value{Kind: cbor.KindArray}
+	g, _ := params.Field("grants")
+	return g
 }
 
 // mintBounded mints a token bounded as a subset of callerCap (§6.2 subset). It is
@@ -816,6 +817,12 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	switch {
 	case pp == "default" || isHex:
 	case isBase58(pp):
+		// is_peer_id first (§5.4: ≥ 46 Base58 characters; Q-R R5): a shorter string
+		// is none of the three forms even when it decodes canonically. BEFORE
+		// (2026-10-03, driven): Base58(0x01 0x00 ‖ 1..31 bytes) was STORED 200.
+		if !isPeerID(pp) {
+			return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
+		}
 		if _, err := entitycore.ParsePeerID(pp); err != nil {
 			return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
 		}
@@ -827,13 +834,12 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	}
 	// §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
 	// policy carries only peer-ids — `*`, or the one form §1.5 admits.
-	if g, ok := params.Field("grants"); ok {
-		if refusal, refused := mintReadabilityRefusal(g); refused {
-			return refusal // P-2
-		}
-		if refusal, refused := mintPeersRefusal(g); refused {
-			return refusal
-		}
+	g := reqGrants(params) // required: absent or non-array is 400 (Q-R R3)
+	if refusal, refused := mintReadabilityRefusal(g); refused {
+		return refusal // P-2
+	}
+	if refusal, refused := mintPeersRefusal(g); refused {
+		return refusal
 	}
 	p.store.Bind("/"+p.localPeer+"/system/capability/policy/"+pp, params)
 	return okOutcome(EmptyParams())

@@ -215,8 +215,17 @@ public enum Capability {
         /// Until this sweep a present `exclude: null` read as unreadable and an absent
         /// `include` as an empty one (both measured 2026-10-03; neither fails open — an
         /// empty include grants nothing).
+        ///
+        /// `v == nil` IS UNREADABLE (Q-R R2, 2026-10-03). The only callers that pass an
+        /// absent value are the three REQUIRED grant-entry dimensions (`handlers`,
+        /// `resources`, `operations` — §3.6's `.23` type; `peers` is optional and is read
+        /// through `peersValue(of:)`, never through an absent here). A missing required
+        /// dimension used to read as an empty include, which is ⊆ every parent: driven
+        /// 2026-10-03, a requested grant missing `operations` MINTED (200) at `configure`
+        /// and `request`, a capability missing `resources` served an EXECUTE with no
+        /// resource target (200), and a chain child carrying one verified.
         public static func from(_ v: CBORValue?) -> Scope {
-            guard let v else { return Scope(include: []) }
+            guard let v else { return Scope(include: [], wellFormed: false) }
             guard case .map = v else { return Scope(include: [], wellFormed: false) }
             var ok = true
             func texts(_ key: String, required: Bool) -> [String] {
@@ -313,8 +322,18 @@ public enum Capability {
         /// sites). The text says it for `peers` only (§3.6 rule 2); the other three
         /// dimensions are a fail-closed extension the cohort reports as a spec gap. A
         /// signed capability is never repaired.
+        ///
+        /// READ PER GRANT, UP FRONT, AT EVERY SITE — including sites that never consult the
+        /// dimension (Q-R R6, 2026-10-03: the proposal's prose, *"a grant whose scope in any
+        /// dimension is unreadable satisfies no dispatch"*, over its pseudocode, which asks
+        /// only inside `matches_scope`). So `peers` is judged by the WHOLE §5.2
+        /// `peers_scope_readable` here (every value `*` or a peer-id), not only by shape:
+        /// BEFORE (driven 2026-10-03) a grant whose `peers` held `"notapeer"` or a SHA-256
+        /// form satisfied `check_path_permission`, which never asks `peers`, and passed
+        /// `scope_subset` as a chain child.
         public var wellFormed: Bool {
-            handlers.wellFormed && resources.wellFormed && operations.wellFormed && (peers?.wellFormed ?? true)
+            handlers.wellFormed && resources.wellFormed && operations.wellFormed
+                && (peers.map { Capability.peersScopeReadable($0) } ?? true)
         }
 
         public static func from(_ v: CBORValue) -> GrantEntry {
@@ -325,11 +344,24 @@ public enum Capability {
                 handlers: Scope.from(v.mapValue("handlers")),
                 resources: Scope.from(v.mapValue("resources")),
                 operations: Scope.from(v.mapValue("operations")),
-                peers: v.mapValue("peers").map { Scope.from($0) },
+                peers: Capability.peersValue(of: v).map { Scope.from($0) },
                 constraints: c?.mapPairs ?? [],
                 allowances: a?.mapPairs ?? [],
                 extrasWellTyped: (c == nil || c?.mapPairs != nil) && (a == nil || a?.mapPairs != nil))
         }
+    }
+
+    /// A grant-entry's `peers` value, or `nil` when it takes the default (Q-R R1,
+    /// 2026-10-03): `peers` is OPTIONAL on `system/capability/grant-entry` (§3.6, `.23`),
+    /// and §1 makes a present `null` on an optional field ABSENT — so `peers: null` reads
+    /// `{include: [local_peer_id]}`, at mint and at dispatch alike (both read through
+    /// here). A non-map grant has no `peers`. BEFORE (driven): `peers: null` was a present
+    /// non-map, unreadable — mint 400 invalid_request, dispatch 403. The REQUIRED
+    /// dimensions get no such reading: their `null` stays a present non-map (`Scope.from`).
+    static func peersValue(of grant: CBORValue) -> CBORValue? {
+        guard let v = grant.mapValue("peers") else { return nil }
+        if case .null = v { return nil }
+        return v
     }
 
     /// All grant-entries on a `system/capability/token` entity.
@@ -907,6 +939,11 @@ public enum Capability {
     /// unrelated-looking capability failures (CAP-5, CAP-6, and CAP-6a's control
     /// losing its teeth), none of which is where the defect was.
     static func grantSubset(_ child: GrantEntry, _ parent: GrantEntry, childFrame: String, parentFrame: String, localPeerID: String) -> Bool {
+        // Q-R R7 (2026-10-03): an unreadable scope on EITHER side fails the subset test, in
+        // every dimension, `peers` by the whole `peers_scope_readable` — asked of the pair
+        // before any dimension is compared. Never dropped and continued: an unreadable
+        // CHILD grant is covered by no parent, so the link fails.
+        guard child.wellFormed && parent.wellFormed else { return false }
         // `kind` follows §5.2's dimension table, not the frame: handlers/resources are
         // path-scope, operations/peers id-scope (F50, 0.8.2.16).
         if !scopeSubset(child.handlers, parent.handlers, childFrame: localPeerID, parentFrame: localPeerID, kind: .path) { return false }

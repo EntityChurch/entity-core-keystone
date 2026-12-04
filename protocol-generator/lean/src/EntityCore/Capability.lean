@@ -91,6 +91,17 @@ def parseScope (v : Value) : Scope :=
   { incl := match mapGet v "include" with | some a => textList a | none => []
     excl := match mapGet v "exclude" with | some a => textList a | none => [] }
 
+/-- §1 (`.23`): a PRESENT CBOR `null` on an OPTIONAL field is ABSENT (Q-R, 2026-10-03,
+one reading for all five M1 peers). Applied to exactly the optional members of §3.6's
+types — a grant's `peers` (and `constraints`/`allowances`, read by `parseAttenMap`) and a
+scope's `exclude` — and to NOTHING required: a null `handlers`/`resources`/`operations`
+or `include` stays unreadable. Until 2026-10-03 a null `peers` read as a present
+non-map dimension: unreadable, refused at mint and satisfying nothing at dispatch. -/
+def optField (v : Option Value) : Option Value :=
+  match v with
+  | some .null => none
+  | x => x
+
 /-- A `peers` scope as the verifier must read it (§5.2 `peers_scope_readable`,
 0.8.3.21): a non-text entry, or an `include`/`exclude` that is not an array, is KEPT as
 `""` — which is not `*` and not a peer-id — so the scope reads UNREADABLE. `parseScope`
@@ -98,11 +109,13 @@ drops such an entry, and a dropped EXCLUDE carves out nothing: a received
 `{include:["*"], exclude:[7]}` read as no exclude at all and admitted every target
 (fail-open; found by the swift porter, the same shape here). -/
 def parsePeersScope (v : Value) : Scope :=
-  let side (k : String) : List String := match mapGet v k with
+  let side (k : String) : List String :=
+    -- a PRESENT CBOR null exclude is absent (P-1, post-0.8.3.23: `scope.exclude or []`;
+    -- Q-R R1: §1's null-on-an-OPTIONAL-field rule, through `optField`)
+    let raw := mapGet v k
+    match (if k == "exclude" then optField raw else raw) with
     | none => []
     | some (.array xs) => xs.map (fun x => match x with | .text s => s | _ => "")
-    -- a PRESENT CBOR null exclude is absent (P-1, post-0.8.3.23: `scope.exclude or []`)
-    | some .null => if k == "exclude" then [] else [""]
     | some _ => [""]
   { incl := side "include", excl := side "exclude" }
 
@@ -124,8 +137,8 @@ def scopeWellTyped (v : Value) : Bool :=
     let inclOk := match mapGet v "include" with
       | some (.array xs) => texts xs
       | _ => false
-    let exclOk := match mapGet v "exclude" with
-      | none | some .null => true
+    let exclOk := match optField (mapGet v "exclude") with
+      | none => true
       | some (.array xs) => texts xs
       | some _ => false
     inclOk && exclOk
@@ -134,10 +147,29 @@ def scopeWellTyped (v : Value) : Bool :=
 /-- P-1's `scope_readable`, the name the proposal uses (`scopeWellTyped` is the same). -/
 def scopeReadable (v : Value) : Bool := scopeWellTyped v
 
-/-- Every scope a grant carries, in any of the four dimensions, is well-typed. -/
+/-- The three REQUIRED dimensions of `system/capability/grant-entry` (§3.6, `.23`). -/
+def requiredDims : List String := ["handlers", "resources", "operations"]
+
+/-- One dimension of a grant is READABLE (Q-R R1/R2, 2026-10-03). A REQUIRED dimension
+must be PRESENT and `scopeReadable` — missing or null is unreadable (it was read as an
+empty scope and minted, until 2026-10-03); the OPTIONAL `peers` is readable when ABSENT
+(a present null is absent, `optField`) and otherwise must be `scopeReadable`. -/
+def dimReadable (g : Value) (d : String) : Bool :=
+  if requiredDims.contains d then
+    match mapGet g d with
+    | none => false
+    | some s => scopeWellTyped s
+  else
+    match optField (mapGet g d) with
+    | none => true
+    | some s => scopeWellTyped s
+
+/-- Every dimension of a grant is readable: the grant is a map, its three required
+dimensions are present and readable, and `peers` is absent, null or readable. A grant
+that is not a map (`grants: [7]`) has no readable dimension. -/
 def grantWellTyped (v : Value) : Bool :=
-  ["handlers", "resources", "operations", "peers"].all (fun k =>
-    match mapGet v k with | none => true | some s => scopeWellTyped s)
+  (match v with | .map _ => true | _ => false)
+  && ["handlers", "resources", "operations", "peers"].all (dimReadable v)
 
 /-- A `constraints`/`allowances` field as `grant_subset` reads it: absent → `{}`
 (`some []`); a PRESENT CBOR `null` → `{}` too (the pseudocode's `x or {}`, and §1's
@@ -157,7 +189,7 @@ def parseGrant (v : Value) : Grant :=
   let sc (key : String) : Scope :=
     match mapGet v key with | some s => parseScope s | none => { incl := [], excl := [] }
   { handlers := sc "handlers", resources := sc "resources", operations := sc "operations",
-    peers := match mapGet v "peers" with | some s => some (parsePeersScope s) | none => none,
+    peers := match optField (mapGet v "peers") with | some s => some (parsePeersScope s) | none => none,
     wellTyped := grantWellTyped v,
     constraints := parseAttenMap (mapGet v "constraints"),
     allowances := parseAttenMap (mapGet v "allowances") }

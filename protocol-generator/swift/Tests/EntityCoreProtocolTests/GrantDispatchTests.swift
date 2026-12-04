@@ -53,7 +53,7 @@ final class GrantDispatchTests: XCTestCase {
         let included = [try client.signatureEntity(target: exec.hash), client.peerEntity, capability,
                         try local.signatureEntity(target: capability.hash), local.peerEntity]
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))
-        let resp = await p.dispatch(env, connID: 1, outbound: nil).response
+        let resp = try await p.dispatchEstablished(env, as: client).response
         return (resp.entity.data.uintAt("status"), resp.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
 

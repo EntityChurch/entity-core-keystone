@@ -41,6 +41,7 @@ module EntityCore.Capability
   , resolveGranterPeerId
   , grantsOfToken
   , parseGrant
+  , grantReadable
   , scopeWellTyped
   , grantSubset
   , Grant (..)
@@ -110,7 +111,7 @@ data Grant = Grant
   , grOperations :: Scope
   , grPeers :: Maybe Scope
   , grWellTyped :: Bool
-  -- ^ 'False' when ANY dimension's scope is ill-typed ('scopeWellTyped'). Such a
+  -- ^ 'False' when the grant is unreadable in ANY dimension ('grantReadable'). Such a
   -- grant satisfies no dispatch at any call site (cohort reconciliation of the
   -- 0.8.3.23 sweep, R2).
   , grConstraints :: Maybe Value
@@ -135,11 +136,40 @@ parseScope c =
 parseGrant :: Value -> Grant
 parseGrant c =
   let sc key = maybe (Scope [] []) parseScope (mapGet c key)
+      -- Q-R R1: §1 makes a present null on an OPTIONAL field absent, so a null
+      -- `peers` takes its default ({include:[local]}) at every call site.
+      peersV = case mapGet c "peers" of Just VNull -> Nothing; m -> m
    in Grant (sc "handlers") (sc "resources") (sc "operations")
-        (parsePeersScope <$> mapGet c "peers")
-        (all (maybe True scopeWellTyped . mapGet c) ["handlers", "resources", "operations", "peers"])
+        (parsePeersScope <$> peersV)
+        (grantReadable c)
         (mapGet c "constraints")
         (mapGet c "allowances")
+
+-- | Is a received grant-entry READABLE, every dimension, decided per grant UP FRONT
+-- (post-first-port reconciliation Q-R, 2026-10-03). The basis is the .23 grant type
+-- (§3.6): @handlers@, @resources@ and @operations@ are REQUIRED, @peers@ optional,
+-- and §1 makes a present @null@ on an optional field absent. So:
+--
+--   * a grant that is not a map is unreadable (R3 — @grants: [7]@ used to parse as
+--     three empty scopes, readable, and pass a chain link's subset test vacuously);
+--   * a required dimension MISSING or @null@ is unreadable (R2 — a missing one used
+--     to read as empty, and a missing @resources@ AUTHORIZED every resource-less
+--     dispatch, since check_permission does not consult resources without one);
+--   * @peers@ absent or @null@ is readable and takes its default (R1 — a null used to
+--     be unreadable); present, it must be 'scopeWellTyped' AND every value @*@ or
+--     @is_canonical_peer_id@ (§5.2 @scope_readable@'s peers clause).
+--
+-- R6: the peers clause sits HERE and not only inside 'peersMatch', because
+-- @check_path_permission@ (the listing filter, §6.3) never consults @peers@ — a
+-- grant with an unreadable @peers@ used to admit listing entries there.
+grantReadable :: Value -> Bool
+grantReadable c@(VMap _) =
+  all (maybe False scopeWellTyped . mapGet c) ["handlers", "resources", "operations"]
+    && case mapGet c "peers" of
+      Nothing -> True
+      Just VNull -> True
+      Just v -> scopeWellTyped v && peersScopeReadable (parsePeersScope v)
+grantReadable _ = False
 
 -- | A received scope is WELL-TYPED when it is a map whose @include@ and @exclude@,
 -- where present, are arrays of text strings. 'textList' DROPS a non-text member and
@@ -930,6 +960,14 @@ isAttenuated :: Text -> Text -> Text -> Entity -> Entity -> Bool
 isAttenuated localPeer childPeer parentPeer child parent =
   let cg = grantsOfToken child
       pg = grantsOfToken parent
+      -- Q-R R7 (corrected 2026-10-03): PER GRANT PAIR, as §5.6's grant_subset is.
+      -- Every CHILD grant must be readable and covered — an unreadable child grant
+      -- is covered by no parent grant, so the link fails (never drop it and
+      -- continue). An unreadable PARENT grant covers nothing, but another readable
+      -- parent grant may still cover the child: parent [good, unreadable] with
+      -- child [good-narrower] verifies. (The first port read this per LINK and
+      -- refused that parent outright.) Both readability tests are 'grantSubset''s
+      -- own guards — one layer, so a plant there is observable.
       scopeOk = all (\c -> any (\p -> grantSubset localPeer childPeer parentPeer c p) pg) cg
       ttlOk = case (uintField parent "expires_at", uintField child "expires_at") of
         (Just _, Nothing) -> False -- child infinite, parent finite

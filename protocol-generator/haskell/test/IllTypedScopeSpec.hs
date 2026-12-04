@@ -189,7 +189,8 @@ mintRaw op peersV = do
         _ ->
           makeEntity "system/capability/delegate-request"
             (VMap [(VText "parent", VBytes (entHash cap)), (VText "grants", mintGrant peersV)])
-  callRaw h True [wideStar] "system/capability" op params
+  -- An established connection (Q-R R8): this row is about mint, not the handshake.
+  callRaw h {hConn = hAuthConn h} True [wideStar] "system/capability" op params
 
 spec :: Spec
 spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
@@ -221,7 +222,10 @@ spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
       let credOf opsV =
             makeEntity "system/capability/token"
               (VMap [ (VText "granter", VBytes (idIdentityHash x)), (VText "grantee", VBytes (idIdentityHash local))
-                    , (VText "grants", VArray [VMap [(VText "operations", opsV)]]) ])
+                    -- Q-R R2: handlers / resources are REQUIRED; a grant missing them
+                    -- is unreadable and relaxes nothing, so the fixture carries them
+                    -- (wide) and only `operations` varies.
+                    , (VText "grants", VArray [VMap [(VText "handlers", VMap [(VText "include", texts ["*"])]), (VText "operations", opsV), (VText "resources", VMap [(VText "include", texts ["*"])])]]) ])
           inc c = [(idIdentityHash x, idPeerEntity x), (idIdentityHash local, idPeerEntity local), let sg = signEntity x c in (entHash sg, sg)]
           relax c = scIncl <$> targetMintedPeersRelaxation lp (idPeerId x) 0 (const False) (`lookup` inc c) (inc c) c
           ownNoPeers = tokenOf (VMap [(VText k, VMap [(VText "include", texts b)]) | (k, b) <- gateBase, k /= "peers"])

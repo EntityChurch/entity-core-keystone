@@ -37,11 +37,11 @@ final class PolicyPatternTests: XCTestCase {
             ("empty string", "", 400, "invalid_request"),
             ("Base58 that does not decode (truncated varint)", Base58.encode([0x80]), 400, "invalid_request"),
             ("Base58 that does not decode (empty digest)", Base58.encode([0x01, 0x00]), 400, "invalid_request"),
-            // READING (reported, not settled by the text): `is_canonical_peer_id` judges
-            // key_type/hash_type only, so a SHORT Base58 value decoding as 0x01/0x00 with a
-            // 2-byte digest passes it. This peer also requires `is_peer_id`'s ≥ 46 floor for
-            // the Base58 form and refuses the rest of a decoding value unsupported_key_type.
-            ("short Base58 decoding as 0x01/0x00 (2-byte digest)", Base58.encode([0x01, 0x00, 0xAA, 0xBB]), 400, "unsupported_key_type"),
+            // Q-R R5 (2026-10-03): a SHORT Base58 value decoding as 0x01/0x00 with a 2-byte
+            // digest passes `is_canonical_peer_id` but fails `is_peer_id` (≥ 46), so it is
+            // none of §6.2's three forms: 400 invalid_request. This row pinned
+            // `unsupported_key_type` until the reconciliation (the first port's reading).
+            ("short Base58 decoding as 0x01/0x00 (2-byte digest)", Base58.encode([0x01, 0x00, 0xAA, 0xBB]), 400, "invalid_request"),
             ("default", "default", 200, nil),
             ("66-hex identity-hash form", Hex.encode(other.identityHash), 200, nil),
             ("hex, uppercase (none of the forms)", Hex.encode(other.identityHash).uppercased(), 400, "invalid_request"),
@@ -62,7 +62,13 @@ final class PolicyPatternTests: XCTestCase {
         for (what, pattern, st, code) in rows {
             let params = try Model.make(type: "system/capability/policy-entry", fields: [
                 ("peer_pattern", .text(pattern)),
-                ("grants", .array([.textMap([("operations", .textMap([("include", .array([.text("get")]))]))])])),
+                // A READABLE grant-entry (Q-R R2: handlers/operations/resources are required;
+                // the `operations`-only grant this row carried is now itself 400).
+                ("grants", .array([.textMap([
+                    ("handlers", .textMap([("include", .array([.text("system/tree")]))])),
+                    ("operations", .textMap([("include", .array([.text("get")]))])),
+                    ("resources", .textMap([("include", .array([.text("public/*")]))])),
+                ])])),
             ])
             let r = try await bounded(10, what) {
                 try await client.execute(uri: "system/capability", operation: "configure", params: params)

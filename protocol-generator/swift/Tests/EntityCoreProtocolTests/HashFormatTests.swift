@@ -162,7 +162,7 @@ final class HashFormatTests: XCTestCase {
                 try client.signatureEntity(target: exec.hash), client.peerEntity, presented,
                 try local.signatureEntity(target: cap.hash), local.peerEntity])
             guard let env = try? Wire.decodeEnvelope(bytes) else { return nil }   // refused at ingest
-            return await peer.dispatch(env, connID: 1, outbound: nil).response.entity.data.uintAt("status")
+            return try await peer.dispatchEstablished(env, as: client).response.entity.data.uintAt("status")
         }
         let honest = try await get(cap)
         XCTAssertEqual(honest, 403, "ANTECEDENT: the honest public/* capability is refused private/secret")

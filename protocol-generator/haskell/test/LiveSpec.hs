@@ -41,6 +41,7 @@ import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Transport (acceptLoop, listenOn, pendingCount, runWithConn, sendOverWithin)
 import EntityCore.Wire (envelopeOfFrame, frameHeader, frameOfEnvelope, makeExecute, makeResponse, maxFrame, parseFrameLength)
 import PeerHarness (H (..), capFor, grantOf)
+import WireHarness (wireHandshakeAs)
 
 -- ── bounded socket helpers ────────────────────────────────────────────────────
 
@@ -109,14 +110,24 @@ dial port = do
 
 -- | A --validate peer listening on loopback, a raw client socket to it, and an
 -- 'H' (for minting caller capabilities the peer will honour).
+--
+-- The socket is ESTABLISHED first — a real hello + authenticate as the harness
+-- client. Until Q-R R8 (2026-10-03) these rows sent their signed EXECUTEs on a
+-- never-handshaken connection and asserted them SERVED, which is the defect R8
+-- fixes (§4.2's third pre-authorization rule: 401 authentication_failed); the rows
+-- are about §4.11 / §7a.1b, not about the handshake, so they are re-pointed at an
+-- established connection rather than inverted.
 withLive :: (H -> Socket -> IO a) -> IO a
 withLive act = do
   p <- createPeer (BS.replicate 32 0x61) SeedPolicyStandard True
   c <- newConn
-  let h = H p c (ident 0x61) (ident 0x62)
+  let h = H p c (ident 0x61) (ident 0x62) c
   bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) ->
     bracket (forkIO (acceptLoop p ls)) killThread $ \_ ->
-      bracket (dial port) close $ \sock -> act h sock
+      bracket (dial port) close $ \sock -> do
+        hs <- wireHandshakeAs (hClient h) sock
+        if hs then pure () else expectationFailure "precondition: the handshake was refused"
+        act h sock
 
 -- | A signed, capability-carrying EXECUTE from the harness client.
 execEnv :: H -> Text -> Text -> Text -> Entity -> Envelope
@@ -148,11 +159,38 @@ outboundParams extra =
         )
     )
 
+-- | The §7a.2a reentry credential, minted by the CLIENT — the connection's
+-- authenticated remote — to the peer: "you may dispatch back to me". Since Q-R R8
+-- (2026-10-03) these rows run on an ESTABLISHED connection, so the §6.11 seam's
+-- destination is the client's peer-id, a FOREIGN target, and Dimension 4 is decided
+-- by this credential's relaxation (§1.4 PD-2). Before, the connection had never
+-- authenticated anyone, the destination fell back to the LOCAL peer, and the
+-- handler grant's default @peers@ passed vacuously.
+reentryCred :: H -> [(Value, Value)]
+reentryCred h =
+  let cl = hClient h
+      sc xs = VMap [(VText "include", VArray (map VText xs))]
+      g = VMap [(VText "handlers", sc ["*"]), (VText "resources", sc ["*", "/*/*"]), (VText "operations", sc ["*"]), (VText "peers", sc ["*"])]
+      cap =
+        makeEntity
+          "system/capability/token"
+          ( VMap
+              [ (VText "granter", VBytes (idIdentityHash cl))
+              , (VText "grantee", VBytes (idIdentityHash (hOwner h)))
+              , (VText "grants", VArray [g])
+              , (VText "created_at", VUInt 1)
+              ]
+          )
+   in [ (VText "reentry_capability", entityToCbor cap)
+      , (VText "reentry_granter", entityToCbor (idPeerEntity cl))
+      , (VText "reentry_cap_signature", entityToCbor (signEntity cl cap))
+      ]
+
 -- | Admit a dispatch-outbound and read the reentry EXECUTE it originates back at
 -- us — the request is then held IN FLIGHT until we answer. Answers its request_id.
 admitHeld :: H -> Socket -> Text -> [(Value, Value)] -> IO Text
 admitHeld h sock rid extra = do
-  sendEnv sock (execEnv h rid "system/validate/dispatch-outbound" "dispatch" (outboundParams extra))
+  sendEnv sock (execEnv h rid "system/validate/dispatch-outbound" "dispatch" (outboundParams (reentryCred h ++ extra)))
   g <- readFrameT bound sock
   case g of
     GotEnv env | entType (envRoot env) == "system/protocol/execute" ->
@@ -294,7 +332,7 @@ spec = do
         (t1 - t0 >= 0.25 && t1 - t0 < 4) `shouldBe` True
 
     let refusedWith extra = withLive $ \h sock -> do
-          sendEnv sock (execEnv h "v" "system/validate/dispatch-outbound" "dispatch" (outboundParams extra))
+          sendEnv sock (execEnv h "v" "system/validate/dispatch-outbound" "dispatch" (outboundParams (reentryCred h ++ extra)))
           g <- readFrameT bound sock
           case g of
             GotEnv env | entType (envRoot env) == "system/protocol/execute/response" ->

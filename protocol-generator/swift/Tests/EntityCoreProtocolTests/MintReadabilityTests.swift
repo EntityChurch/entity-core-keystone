@@ -174,7 +174,10 @@ final class MintReadabilityTests: XCTestCase {
         XCTAssertEqual(nullExclude.exclude, [])
         let noInclude = Capability.Scope.from(.textMap([("exclude", .array([.text("delete")]))]))
         XCTAssertFalse(noInclude.wellFormed, "a scope with no include is unreadable")
-        XCTAssertTrue(Capability.Scope.from(nil).wellFormed, "an ABSENT dimension is readable (its default)")
+        // RE-POINTED by Q-R R2 (2026-10-03): `Scope.from(nil)` is the absent REQUIRED
+        // dimension, which is unreadable; this row used to assert it readable ("its
+        // default"), which is true of `peers` only — and `peers` never reaches it.
+        XCTAssertFalse(Capability.Scope.from(nil).wellFormed, "an ABSENT required dimension is unreadable")
         XCTAssertFalse(Capability.Scope.from(.null).wellFormed, "a PRESENT null dimension is not a map")
         func allow(_ ops: CBORValue) -> Bool {
             let g: CBORValue = .textMap([

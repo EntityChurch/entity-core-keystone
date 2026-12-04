@@ -71,18 +71,34 @@ func peersMatch(localPeer, targetPeer string, s scope) bool {
 // non-map `peers` minted 200 everywhere.
 func mintReadabilityRefusal(grants cbor.Value) (outcome, bool) {
 	bad := func(why string) (outcome, bool) { return errOutcome(400, "invalid_request", why), true }
-	for _, g := range asList(grants) {
+	// `grants` is REQUIRED on policy-entry, request and delegate-request and is an
+	// array (§3.6/§6.2; recipe Q-R R3). BEFORE (2026-10-03, driven): absent or not an
+	// array read as [] — request/delegate MINTED an empty token 200 and configure
+	// STORED the entry 200. Callers pass the zero Value when the field is absent.
+	if grants.Kind != cbor.KindArray {
+		return bad("grants: absent or not an array")
+	}
+	// The whole request is read before anything else is judged (Q-R R4: readability
+	// first, then the `peers` form test, then the subset bound) — so a non-canonical
+	// `peers` in one grant does not answer before an unreadable dimension in another.
+	for _, g := range grants.Array {
 		if g.Kind != cbor.KindMap {
 			return bad("grant is not a map")
 		}
-		for _, dim := range []string{"handlers", "resources", "operations", "peers"} {
-			f, ok := MapField(g, dim)
-			if !ok || (dim == "peers" && f.Kind == cbor.KindNull) {
-				continue // absent (an optional null is absent, §1)
-			}
-			if parseScope(f).illTyped {
-				return bad(dim + ": unreadable scope")
-			}
+		// parseGrant is the ONE reading of a grant: the same predicate dispatch and
+		// scope_subset use, so a missing required dimension (Q-R R2) is refused here
+		// for the same reason it satisfies nothing there. `peers` is structural here
+		// (its element form is mintPeersRefusal's, which answers after this).
+		r := parseGrant(g)
+		switch {
+		case r.handlers.illTyped:
+			return bad("handlers: unreadable scope")
+		case r.resources.illTyped:
+			return bad("resources: unreadable scope")
+		case r.operations.illTyped:
+			return bad("operations: unreadable scope")
+		case r.peers != nil && r.peers.illTyped:
+			return bad("peers: unreadable scope")
 		}
 		for _, k := range []string{"constraints", "allowances"} {
 			if f, ok := MapField(g, k); ok && f.Kind != cbor.KindNull && f.Kind != cbor.KindMap {
@@ -106,8 +122,8 @@ func mintPeersRefusal(grants cbor.Value) (outcome, bool) {
 		}
 		for _, side := range []string{"include", "exclude"} {
 			vs, ok := MapField(pv, side)
-			if !ok {
-				continue
+			if !ok || (side == "exclude" && vs.Kind == cbor.KindNull) {
+				continue // a null exclude is absent (§1; Q-R R1 — it answered 400 here)
 			}
 			// A side that is present and not an array is refused too (cohort
 			// reconciliation 2026-10-02): asList used to read it as empty and mint.

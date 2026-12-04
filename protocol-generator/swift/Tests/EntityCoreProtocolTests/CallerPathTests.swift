@@ -79,7 +79,7 @@ final class CallerPathTests: XCTestCase {
         let sig = try client.signatureEntity(target: exec.hash)
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(
             root: exec, included: [sig, client.peerEntity, f.cap, f.capSig, f.local.peerEntity]))
-        let resp = await f.peer.dispatch(env, connID: 1, outbound: nil).response
+        let resp = try await f.peer.dispatchEstablished(env, as: client).response
         return (resp.entity.data.uintAt("status"), resp.entity.data.mapValue("result")?.mapValue("data"))
     }
 

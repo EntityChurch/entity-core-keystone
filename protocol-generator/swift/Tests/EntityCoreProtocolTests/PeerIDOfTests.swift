@@ -106,7 +106,7 @@ final class PeerIDOfTests: XCTestCase {
             let fe = foreign.peerEntity
             let tok = try Model.make(type: "system/capability/token", fields: [
                 ("granter", .textMap([("signers", .array([.bytes(me.hash), .bytes(fe.hash)])), ("threshold", .uint(2))])),
-                ("grantee", .bytes(local.identityHash)), ("grants", .array([.map([])])),
+                ("grantee", .bytes(local.identityHash)), ("grants", .array([readableAnyGrant])),
             ])
             var inc: [HashKey: Entity] = [:]
             for e in [tok, me, fe, local.peerEntity, try sign(local, tok.hash, as: me), try sign(foreign, tok.hash, as: fe)] {
@@ -148,7 +148,7 @@ final class PeerIDOfTests: XCTestCase {
     func testUnsupportedKeyTypeGranteeRelaxesNothing() throws {
         func relax(_ grantee: BuiltEntity) throws -> Capability.Scope? {
             let cap = try Model.make(type: "system/capability/token", fields: [
-                ("granter", .bytes(foreign.identityHash)), ("grantee", .bytes(grantee.hash)), ("grants", .array([.map([])])),
+                ("granter", .bytes(foreign.identityHash)), ("grantee", .bytes(grantee.hash)), ("grants", .array([readableAnyGrant])),
             ])
             var inc: [HashKey: Entity] = [:]
             for e in [cap, grantee, foreign.peerEntity, local.peerEntity, try foreign.signatureEntity(target: cap.hash)] {
