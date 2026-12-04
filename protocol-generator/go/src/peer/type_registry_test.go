@@ -49,10 +49,7 @@ var floorTypeHashes = map[string]string{
 	"system/protocol/execute":               "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921",
 	"system/protocol/execute/response":      "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
 	"system/protocol/resource-target":       "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
-	// Core draft POST-0.8.3.33-A DRAFT 1 item 2: + optional `held` (array_of system/hash).
-	// THE ORACLE'S HASH (type_system_capability_grant_match); without `held` it was
-	// fbfe941a…a4f3, the landed corpus vector.
-	"system/capability/grant":               "83ebcd4122542ae9f17fe448b4c2f0134a958b5b05142cac1d3c0e2e077eae78",
+	"system/capability/grant":               "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
 	"system/capability/grant-entry":         "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",
 	"system/capability/id-scope":            "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
 	"system/capability/path-scope":          "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",

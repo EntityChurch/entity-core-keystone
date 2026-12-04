@@ -276,11 +276,8 @@ func coreTypeDefs() []typeDef {
 		),
 
 		// capability (12)
-		// Core draft POST-0.8.3.33-A DRAFT 1 item 2: + `held` (optional array of
-		// system/hash) — the third-party mints held for the authenticated identity.
 		def("system/capability/grant").withFields(
 			f("token", fref("system/hash")),
-			f("held", opt(farray(fref("system/hash")))),
 		),
 		def("system/capability/grant-entry").withFields(
 			f("handlers", fref("system/capability/path-scope")),
@@ -346,8 +343,8 @@ func coreTypeDefs() []typeDef {
 			f("not_before", opt(fref("primitive/uint"))),
 			f("parent", opt(fref("system/hash"))),
 			// B C-10 (ruled): on a grant minted at a caller's request, the caller's token
-			// that authorized it. Not a §5.5 chain link. A presented link carrying it is
-			// judged at §5.2 step 3 (core draft POST-0.8.3.33-A item 1).
+			// that authorized it. Not a §5.5 chain link; a presented capability carrying
+			// it is refused 403 capability_denied.
 			f("minted_under", opt(fref("system/hash"))),
 			f("resource_limits", opt(fref("system/resource-limits"))),
 		),

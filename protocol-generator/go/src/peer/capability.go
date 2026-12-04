@@ -1406,23 +1406,16 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 
 	now := nowMillis()
 	temporal := VerdictAllow
-	hasMintedUnder := false
 	n := len(chain)
 	for i := 0; i < n; i++ {
 		current := chain[i]
-		// §5.2 step 3 as core draft POST-0.8.3.33-A DRAFT 1 item 1 replaces it: a link
-		// carrying `minted_under` is judged, not refused outright. Stored authority
-		// (grantee = this peer), a third-party mint whose granter is not this peer, and
-		// one whose `minted_under` this peer does not hold are 403 capability_denied
-		// (mintedUnderLinkStep); otherwise what it was minted under is walked below.
-		// Every link: an ancestor is presented as much as the leaf.
-		// BEFORE (B C-10, until 2026-11-12): ANY link carrying `minted_under` was refused
-		// 403 capability_denied, so a third-party mint could never be presented at all.
+		// Core post-0.8.3.25 B C-10 (ruled): a presented capability that carries
+		// `minted_under` is refused 403 capability_denied (§5.2 step 3). It marks a grant
+		// minted at a caller's request — the handler's own dispatch authority, grantee
+		// this peer — which is never presented. Every link: a stored grant reached as an
+		// ancestor is presented as much as the leaf (go 03e8b27's reading).
 		if _, ok := current.Field("minted_under"); ok {
-			if !mintedUnderLinkStep(store, current) {
-				return VerdictAuthzDeny
-			}
-			hasMintedUnder = true
+			return VerdictAuthzDeny
 		}
 		// signature: signer == granter, verify against granter identity. A §3.6
 		// multi-sig root has no single granter — it is authorized by the quorum
@@ -1501,179 +1494,7 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			}
 		}
 	}
-	if hasMintedUnder {
-		// The walk (draft item 1, §5.2 steps 3–4): still the CHAIN step — over the
-		// §4.10(b) bound it is 400 chain_depth_exceeded here, before resource admission,
-		// handler resolution and scope. Every walked link then JOINS the validity pass,
-		// after the presented links: S-8's one predicate and G-2's future-dated arm, the
-		// same as above. Walked links' signatures are NOT re-verified (arch ruling P3:
-		// validity is §5.5's time predicate and §5.1's markers only); their revocation
-		// joins the revocation pass (chainRevoked), which runs after this verdict.
-		walked, _, v := mintedUnderWalk(store, chain)
-		if v != VerdictAllow {
-			return v
-		}
-		for _, w := range walked {
-			if !temporalFieldsRepresentable(w) {
-				return VerdictAuthzDeny
-			}
-			if temporal == VerdictAllow {
-				temporal = validityVerdict(w, now)
-			}
-			if temporal == VerdictAllow {
-				if cr, ok := w.Uint("created_at"); ok && cr > now+VALIDITY_SKEW_MS {
-					temporal = VerdictNotYetValid
-				}
-			}
-		}
-	}
 	return temporal
-}
-
-// ── §5.2 step 3: a third-party mint is judged at its granter ─────────────────
-//
-// Core draft PROPOSAL-POST-0.8.3.33-A DRAFT 1, item 1. Rule 3 of *Mints at a caller's
-// request* creates one of two things, by its grantee: STORED AUTHORITY (grantee = this
-// peer: a handler grant, a policy entry), never presented; or a THIRD-PARTY MINT
-// (another grantee), presented by that grantee and judged only at its granter, where its
-// `minted_under` is a link of its own. This peer makes no third-party mint itself (core
-// has none, and it hosts no extension), so on the wire the arm that accepts one is
-// reachable only by a token this peer signed — which is the draft's whole safety
-// argument: the item can only refuse more.
-
-// mintedUnderLinkStep is the three chain-step clauses for ONE presented link that
-// carries `minted_under`; false is 403 capability_denied. Each comparison with the local
-// identity is a plain hash comparison (arch ruling P4).
-//  1. its grantee is this peer: stored authority, never presented;
-//  2. its granter is not this peer (a multi-granter is not): judged only at its granter;
-//  3. its `minted_under` is not HELD in this peer's durable state (Store.Held — a binding,
-//     or a retention whose owner is bound). A capability carried only in the request's
-//     `included` does not count: it is never consulted here.
-//
-// A `minted_under` that is present and not a hash is unreadable, and refused.
-func mintedUnderLinkStep(store *Store, link Entity) bool {
-	mu, ok := link.Bytes("minted_under")
-	if !ok {
-		return false
-	}
-	local := store.LocalIdentityHash()
-	if len(local) == 0 {
-		return false // a store no peer owns judges no third-party mint
-	}
-	if ge, ok := link.Bytes("grantee"); ok && bytesEqual(ge, local) {
-		return false // (1) stored authority
-	}
-	if gr, ok := link.Bytes("granter"); !ok || !bytesEqual(gr, local) {
-		return false // (2) not this peer's mint
-	}
-	return store.Held(mu) // (3)
-}
-
-// mintedUnderWalk follows `minted_under` from the presented chain through DURABLE state
-// only (the request's `included` is never read): each named capability, then its §5.5
-// `parent` chain, then any `minted_under` on those links, recursively — each distinct
-// `minted_under` hash visited once. It returns every walked link (for the validity pass)
-// and each walked chain's head (for the revocation pass: isRevoked over a head walks its
-// whole chain).
-//
-// The whole walk counts against §4.10(b): presented links plus every walked chain's
-// links, against MaxChainDepth with chainExceedsDepth's comparison (hops, so at most
-// MaxChainDepth+1 links); past it, VerdictChainTooDeep (400 chain_depth_exceeded).
-//
-// A recursively reached `minted_under` that is not held is refused like a presented
-// one (VerdictAuthzDeny, 403 capability_denied): the retention rule says a grant whose
-// `minted_under` this peer no longer holds grants nothing. A walked `parent` that does
-// not resolve ends that chain's count; the revocation pass then answers it revoked
-// (isRevoked fails closed on an unresolvable parent).
-func mintedUnderWalk(store *Store, presented []Entity) (walked, heads []Entity, v Verdict) {
-	resolve := capResolve(nil, store)
-	total := len(presented)
-	visited := map[string]bool{}
-	// stepChecked: a presented link's minted_under, already held-checked by
-	// mintedUnderLinkStep (clause 3 has ONE home for a presented link); a recursively
-	// reached one is checked here.
-	type item struct {
-		h           []byte
-		stepChecked bool
-	}
-	var queue []item
-	enqueue := func(links []Entity, stepChecked bool) bool {
-		for _, l := range links {
-			if _, present := l.Field("minted_under"); !present {
-				continue
-			}
-			mu, ok := l.Bytes("minted_under")
-			if !ok {
-				return false
-			}
-			if k := hexOf(mu); !visited[k] {
-				visited[k] = true
-				queue = append(queue, item{mu, stepChecked})
-			}
-		}
-		return true
-	}
-	if !enqueue(presented, true) {
-		return nil, nil, VerdictAuthzDeny
-	}
-	for len(queue) > 0 {
-		it := queue[0]
-		queue = queue[1:]
-		mu := it.h
-		if !it.stepChecked && !store.Held(mu) {
-			return nil, nil, VerdictAuthzDeny
-		}
-		head, ok := resolve(mu)
-		if !ok {
-			return nil, nil, VerdictAuthzDeny
-		}
-		heads = append(heads, head)
-		var chain []Entity
-		for cur := head; ; {
-			chain = append(chain, cur)
-			total++
-			if total-1 > MaxChainDepth {
-				return nil, nil, VerdictChainTooDeep
-			}
-			ph, ok := cur.Bytes("parent")
-			if !ok {
-				break
-			}
-			if cur, ok = resolve(ph); !ok {
-				break
-			}
-		}
-		walked = append(walked, chain...)
-		if !enqueue(chain, false) {
-			return nil, nil, VerdictAuthzDeny
-		}
-	}
-	return walked, heads, VerdictAllow
-}
-
-// chainRevoked is the §5.1 revocation pass over EVERY link the chain step judged: the
-// presented chain (isRevoked), then every chain the minted_under walk reached, from
-// durable state. It is asked only after the chain verified and validity passed, so the
-// validity of every link — presented and walked — is answered before the revocation of
-// any (one joined pass each, never a nested per-chain verify).
-func chainRevoked(localPeer string, store *Store, capability Entity, included Included) bool {
-	if isRevoked(localPeer, store, capability, included) {
-		return true
-	}
-	chain, ok := collectChain(capability, capResolve(included, store))
-	if !ok {
-		return true
-	}
-	_, heads, v := mintedUnderWalk(store, chain)
-	if v != VerdictAllow {
-		return true // not reached: the chain step refused it first
-	}
-	for _, h := range heads {
-		if isRevoked(localPeer, store, h, nil) {
-			return true
-		}
-	}
-	return false
 }
 
 // isRevoked is §5.1 is_revoked as post-0.8.3.25 rev 3 S-7 restates it: a chain is
@@ -1776,13 +1597,11 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 		return VerdictAuthzDeny
 	case VerdictUnresolvableGrantee:
 		return VerdictUnresolvableGrantee
-	case VerdictChainTooDeep:
-		return VerdictChainTooDeep // the minted_under walk past §4.10(b)
 	case VerdictAllow, VerdictExpired, VerdictNotYetValid:
 		if v != VerdictAllow {
 			return v // capability_expired / capability_not_yet_valid
 		}
-		if chainRevoked(localPeer, store, cap, included) {
+		if isRevoked(localPeer, store, cap, included) {
 			return VerdictRevoked // L-18: capability_revoked (was capability_denied)
 		}
 		return VerdictAllow
@@ -2085,7 +1904,7 @@ func targetMintedPeersRelaxation(localPeer, targetPeer string, store *Store, cre
 	if verifyCapabilityChainRootedAt(localPeer, targetPeer, store, cred, included) != VerdictAllow {
 		return nil, false
 	}
-	if chainRevoked(localPeer, store, cred, included) {
+	if isRevoked(localPeer, store, cred, included) {
 		return nil, false
 	}
 	geh, ok := cred.Bytes("grantee")

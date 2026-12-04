@@ -324,15 +324,7 @@ kat() {
 #         asserted the withdrawn remote rule (any signer, no resource, held anywhere).
 #         Plants P-X12-LL, -CC, -DL, -FB, P-X2-GET, -SIGNER, -SIGPATH, -HELD each turned
 #         named rows red (test/m1_v32.ml's header).
-#  2618 = 2579 + 39 (2026-11-12, core draft PROPOSAL-POST-0.8.3.33-A DRAFT 1 items 1 and 2;
-#         test/m1_post33a.ml): a presented link carrying minted_under is judged at its granter
-#         (K-1..K-7, K-10: stored authority, granter, durably held, the walk and its depth),
-#         the walked links join the validity pass then the revocation pass (JOIN 4), the
-#         refusals sit at the chain step (ORDER 4), register's retention (3), and `held` on
-#         system/capability/grant (absent at authenticate and renew, bounded at 64, the
-#         oracle's type digest; type_registry.ml pins it). Nothing re-pointed. Plants
-#         P-33A-GRANTER, -HELD (two variants), -REV, -NEST each turned named rows red.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2618}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2579}"
 
 core() {
   local out

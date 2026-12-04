@@ -982,48 +982,4 @@ theorem checkResourceScope_no_targets_vacuous (lp gp : String) (resource : Entit
 #print axioms wildcardPattern_peer_agnostic
 #print axioms checkResourceScope_no_targets_vacuous
 
--- ── post-0.8.3.33-A DRAFT 1 item 1: the minted_under gate and the joined step 4 ──────────
--- New, not restated: no theorem in this module stated 0.8.3.27's "any minted_under link is
--- denied" (that rule lived only in `Peer.verifyRequest`, the IO shell).
-
-/-- Stored authority is never presented: a link whose grantee IS the verifying peer (a plain hash
-comparison, arch P4) is refused, whatever its granter and whatever is held. -/
-theorem mintedUnderGate_storedAuthority (l g : ByteArray) (gr : Option ByteArray) (h : Bool)
-    (hg : EntityCore.Model.baEq g l = true) : mintedUnderGate l (some g) gr h = .storedAuthority := by
-  simp [mintedUnderGate, hg]
-
-/-- A third-party mint is judged only at its granter: a link whose granter is not the verifying
-peer (absent, a multi-granter, or another hash) is never walked — it is refused. -/
-theorem mintedUnderGate_foreign_granter_never_walks (l : ByteArray) (ge gr : Option ByteArray) (h : Bool)
-    (hgr : (gr.map (EntityCore.Model.baEq · l)).getD false = false) : mintedUnderGate l ge gr h ≠ .walk := by
-  unfold mintedUnderGate
-  cases h1 : (ge.map (EntityCore.Model.baEq · l)).getD false <;> simp [hgr]
-
-/-- The walk runs exactly when the link is not stored authority, its granter is this peer, and
-what it names is held — so a `minted_under` this peer does not hold is never walked either. -/
-theorem mintedUnderGate_walk_iff (l : ByteArray) (ge gr : Option ByteArray) (h : Bool) :
-    mintedUnderGate l ge gr h = .walk ↔
-      ((ge.map (EntityCore.Model.baEq · l)).getD false = false
-        ∧ (gr.map (EntityCore.Model.baEq · l)).getD false = true ∧ h = true) := by
-  unfold mintedUnderGate
-  cases h1 : (ge.map (EntityCore.Model.baEq · l)).getD false <;>
-    cases h2 : (gr.map (EntityCore.Model.baEq · l)).getD false <;> cases h <;> simp
-
-/-- Joined, not nested: an EXPIRED walked link answers `expired` whatever the presented chain's
-own outcome — so a presented link that is revoked never pre-empts a walked link's validity. -/
-theorem joinValidity_walked_expired (o : ChainOutcome) (vs : List Validity) (h : Validity.expired ∈ vs) :
-    joinValidity o vs = .expired := by
-  unfold joinValidity
-  simp [h]
-
-/-- The whole walk counts against §4.10(b) by the same comparison a single chain does. -/
-theorem linksExceedDepth_iff (n : Nat) : linksExceedDepth n = true ↔ n > 65 := by
-  simp [linksExceedDepth, MAX_CHAIN_LINKS]
-
-#print axioms mintedUnderGate_storedAuthority
-#print axioms mintedUnderGate_foreign_granter_never_walks
-#print axioms mintedUnderGate_walk_iff
-#print axioms joinValidity_walked_expired
-#print axioms linksExceedDepth_iff
-
 end EntityCore.Capability.Proofs

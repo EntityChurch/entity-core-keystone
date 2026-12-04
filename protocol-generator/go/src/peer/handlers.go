@@ -7,7 +7,6 @@ package peer
 
 import (
 	"crypto/ed25519"
-	"sort"
 	"time"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
@@ -239,48 +238,12 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	c.remotePeer = remotePeer
 	c.receivedGrant = grant
 	c.established = true
-	return p.handshakeGrant(remotePeer.Hash, token, tsig)
-}
-
-// MaxHeldGrants is the declared §4.10 maximum of `held` on one grant (core draft
-// POST-0.8.3.33-A item 2, §4.4): past it, the most recently minted are listed.
-const MaxHeldGrants = 64
-
-// heldGrant is one third-party mint held for a grantee: the token and its granter's
-// signature over it (the granter is this peer, whose identity the grant carries anyway).
-type heldGrant struct {
-	token, sig Entity
-	createdAt  uint64
-}
-
-// heldGrantsFor enumerates the held grants for grantee (§4.4, core draft POST-0.8.3.33-A
-// item 2): every third-party mint this peer holds whose grantee it is, unexpired and
-// unrevoked. Always empty here: this peer hosts no extension and core makes no
-// third-party mint, so nothing is ever held for anyone.
-func (p *Peer) heldGrantsFor(grantee []byte) []heldGrant { return nil }
-
-// handshakeGrant is the system/capability/grant the authenticate exchange and
-// connect:renew deliver: `token` (the policy grant, never merged with a held one) and
-// `held` — WRITTEN ONLY WHEN NON-EMPTY (an empty `held` is written as absent), bounded by
-// MaxHeldGrants (most recently minted kept), each named token and its signature carried
-// in `included` beside the grant's own.
-func (p *Peer) handshakeGrant(grantee []byte, token, tsig Entity) outcome {
-	pairs := []cbor.Pair{cbor.Entry("token", cbor.Bytes(token.Hash))}
-	included := []Entity{token, p.identity.PeerEntity(), tsig}
-	held := p.heldGrantsFor(grantee)
-	if len(held) > MaxHeldGrants {
-		sort.SliceStable(held, func(i, j int) bool { return held[i].createdAt > held[j].createdAt })
-		held = held[:MaxHeldGrants]
-	}
-	if len(held) > 0 {
-		hashes := make([]cbor.Value, 0, len(held))
-		for _, h := range held {
-			hashes = append(hashes, cbor.Bytes(h.token.Hash))
-			included = append(included, h.token, h.sig)
-		}
-		pairs = append(pairs, cbor.Entry("held", cbor.Value{Kind: cbor.KindArray, Array: hashes}))
-	}
-	return okOutcome(mustEntity("system/capability/grant", cbor.NewMap(pairs...)), included...)
+	return okOutcome(
+		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
+		token,
+		p.identity.PeerEntity(),
+		tsig,
+	)
 }
 
 // initiatorProof finds §4.6 step 1's proof in `included`: "the included proof" (§4.6
@@ -337,7 +300,12 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 		return errOutcome(429, "rate_limited", "")
 	}
 	token, tsig := p.mintHandshakeToken(c.remotePeer, c.remotePeerID)
-	return p.handshakeGrant(c.remotePeer.Hash, token, tsig)
+	return okOutcome(
+		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
+		token,
+		p.identity.PeerEntity(),
+		tsig,
+	)
 }
 
 // mintHandshakeToken mints authenticate's capability (§4.4 / §6.9a): the floor UNION

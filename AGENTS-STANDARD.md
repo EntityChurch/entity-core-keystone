@@ -111,6 +111,10 @@ with an independent lifecycle. You are working inside one of them; see its `AGEN
 reads it.** There is no notification and no queue, so **a packet nobody enumerates is a
 packet nobody receives.**
 
+**Writing the packet is part of the work: never ask whether to.** When research or a review concludes,
+write up the results, write the packet for every seat they reach, commit both, and report them. *"Should I
+write a packet or handoff?"* is not a decision for the operator. It is the work, left undone.
+
 A routing packet lives in **`docs/outbox/`** — packets you have **sent**, and nothing else —
 named `ROUTING-<date>-<letter>-<recipient>-<slug>.md`. Once its recipients have acknowledged
 it, it moves to **`docs/archive/outbox/`**. **Never declare either in `CANONICAL-DOCS.toml`**:
@@ -194,8 +198,7 @@ I not seen?"*
 Two things keep it honest, and skipping either turns it into a control that lies:
 
 - **Fetch first, and go by the recorded tip — never a filename date or file mtime.** A packet
-  committed later the same day as your scan carries your watermark's date and is not "after"
-  it. A checkout you have
+  committed later the same day carries your watermark's date and is not "after" it. A checkout you have
   not pulled lists nothing new and looks exactly like a clean scan, and your watermark then
   advances **past** packets you never saw — a permanent miss, not a late one. The tip you
   record is what makes *"nothing new and I checked"* a different claim from *"nothing new."*

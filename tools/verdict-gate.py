@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""verdict-gate — a packet that says a design HOLDS has attacked the design's premise first.
+
+WHY THIS EXISTS. `ROUTING-2026-11-12-a` opened "the draft holds ... the right repair of rule 3"
+and then filed six findings (F218-F223) about the mechanism. Not one asked why the mechanism
+existed: it existed only because ROLE had a private mint beside system/capability, and our own
+§3 noticed that ("the draft's weight is in the extension half") and filed it under "What we did
+not find". Arch absorbed the six findings into a DRAFT 2 that grew a second chain walker, then
+withdrew both drafts the same day on the premise attack we never made. Six detail findings on a
+wrong design are evidence AGAINST it, and we reported them as "none reverses it".
+Second occurrence of the 2026-10-11 candidate (a review answering the threat as framed), so it
+is ratified; see docs/agents/memory/FINDINGS-AND-ESCALATION.md.
+
+WHAT IT CHECKS (GATING), over docs/outbox/ROUTING-*.md dated 2026-11-12 or later, except the
+packet that earned it:
+
+  A packet whose TITLE line or `## §0` section states a favourable design verdict ("holds",
+  "is right", "is sound", "survives", "the right repair", "no objection") MUST carry a section
+  whose heading contains "Premise attack", and that section MUST name
+    - the alternative design it weighed ("Alternative:"), and
+    - why the design under review should not exist, argued at its strongest ("Strongest case against:").
+
+  CHECK 2 (GATING): the live `spec_snapshot` line of tools/oracle-pin.env names what M1 is BUILT
+  to. If it names a DRAFT, some packet of ours (docs/outbox or docs/archive/outbox, any date) must
+  name that proposal AND carry a complete Premise attack. "Never build what you have not tried to
+  kill" — the half of the 2026-11-12 entry that was prose until this check. A DRAFT the gate cannot
+  identify fails closed.
+
+A phrase satisfies the letter of this gate and not its point: the section is read by the
+reviewer of the packet, and an empty or ritual one is a finding against the packet. The gate
+only makes "we never asked" impossible to ship silently.
+
+  python3 tools/verdict-gate.py            # gate the outbox
+  python3 tools/verdict-gate.py --self-test
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUTBOX = ROOT / "docs" / "outbox"
+ARCHIVE = ROOT / "docs" / "archive" / "outbox"
+PIN = ROOT / "tools" / "oracle-pin.env"
+DRAFT_ID = re.compile(r"post-(\d+(?:\.\d+)+)(?:[- ]([A-Z]))?\b[^;()]*?\bDRAFT\s+\d+", re.I)
+SINCE = "2026-11-12"
+HISTORY = {
+    # the occurrence that earned the gate; kept as it was sent
+    "ROUTING-2026-11-12-a-entity-system-architecture-entity-core-go-the-core-draft-holds-the-retained-record-decides-a-revoked-mint-s-code-and-k-5-k-6-do-not-discriminate.md",
+}
+
+VERDICT = re.compile(
+    r"\bholds\b|\bis right\b|\bis sound\b|\bsurvives\b|\bthe right repair\b|\bno objection\b", re.I
+)
+DATED = re.compile(r"ROUTING-(\d{4}-\d{2}-\d{2})-")
+
+
+def verdict_region(text):
+    lines = text.splitlines()
+    title = lines[0] if lines else ""
+    m = re.search(r"^## §0\b.*?(?=^## )", text, re.M | re.S)
+    return title + "\n" + (m.group(0) if m else "")
+
+
+def premise_section(text):
+    m = re.search(r"^##+ [^\n]*Premise attack[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S | re.I)
+    return m.group(1) if m else None
+
+
+def check_text(name, text):
+    if not VERDICT.search(verdict_region(text)):
+        return []
+    sec = premise_section(text)
+    if sec is None:
+        return [f"{name}: states a favourable verdict and has no 'Premise attack' section"]
+    errs = []
+    if not re.search(r"Alternative:", sec):
+        errs.append(f"{name}: Premise attack names no 'Alternative:'")
+    if not re.search(r"Strongest case against:", sec):
+        errs.append(f"{name}: Premise attack makes no 'Strongest case against:'")
+    return errs
+
+
+def live_snapshot(pin_text):
+    for line in pin_text.splitlines():
+        if re.match(r"spec_snapshot\s*=", line):
+            return line
+    return ""
+
+
+def premise_complete(text):
+    sec = premise_section(text)
+    return bool(sec and "Alternative:" in sec and "Strongest case against:" in sec)
+
+
+def check_built_drafts(snapshot, packets):
+    """packets: iterable of (name, text). Returns errors for drafts M1 is built to unattacked."""
+    if not re.search(r"\bDRAFT\b", snapshot):
+        return []
+    ids = DRAFT_ID.findall(snapshot)
+    if len(ids) != len(re.findall(r"\bDRAFT\s+\d+", snapshot)):
+        return ["spec_snapshot names a DRAFT the gate cannot identify (write it as post-<ver>[-<L>] DRAFT <n>)"]
+    errs = []
+    for ver, letter in ids:
+        pid = f"POST-{ver}" + (f"-{letter.upper()}" if letter else "")
+        pat = re.compile(re.escape(pid).replace(r"\-", r"[- ]") + (r"\b" if letter else r"(?![.\d]|-[A-Z]\b)"), re.I)
+        if not any(pat.search(t) and premise_complete(t) for _, t in packets):
+            errs.append(f"M1 is built to {pid} and no packet of ours names it with a complete Premise attack")
+    return errs
+
+
+def run():
+    errs = []
+    packets = [(p.name, p.read_text(encoding="utf-8"))
+               for d in (OUTBOX, ARCHIVE) if d.is_dir() for p in sorted(d.glob("ROUTING-*.md"))]
+    if PIN.exists():
+        errs += check_built_drafts(live_snapshot(PIN.read_text(encoding="utf-8")), packets)
+    for p in sorted(OUTBOX.glob("ROUTING-*.md")):
+        m = DATED.match(p.name)
+        if not m or m.group(1) < SINCE or p.name in HISTORY:
+            continue
+        errs += check_text(p.name, p.read_text(encoding="utf-8"))
+    return errs
+
+
+def self_test():
+    ok = "# ROUTING — x is fine\n\n## §0\nnothing\n\n## §1\n"
+    held = "# ROUTING — the draft holds\n\n## §0\n1. it holds\n\n## §1 F\n"
+    hollow = held + "## §2 Premise attack\nwe thought about it\n"
+    full = held + ("## §2 Premise attack\nAlternative: one mint.\n"
+                   "Strongest case against: the mechanism exists only for one extension.\n")
+    in_s0 = "# ROUTING — findings\n\n## §0\nThe design survives.\n\n## §1\n"
+    cases = [
+        (ok, 0, "no verdict, no obligation"),
+        (held, 1, "verdict with no premise section"),
+        (hollow, 2, "premise section naming neither"),
+        (full, 0, "premise section complete"),
+        (in_s0, 1, "verdict in §0 only"),
+    ]
+    snap = "spec_snapshot = v0.8.3.32  (M1 is built to it plus core post-0.8.3.33-A DRAFT 1 items 1-2)"
+    attacked = ("p", "Re: PROPOSAL-POST-0.8.3.33-A-X\n" + full)
+    other = ("q", "Re: PROPOSAL-POST-0.8.3.33-B-X\n" + full)
+    built = [
+        ("spec_snapshot = v0.8.3.33  (landed text)", [], 0, "no draft built"),
+        (snap, [], 1, "draft built, no packet"),
+        (snap, [("p", "Re: PROPOSAL-POST-0.8.3.33-A-X\n" + held)], 1, "packet without premise attack"),
+        (snap, [other], 1, "premise attack on a different letter"),
+        (snap, [attacked], 0, "draft built after its premise attack"),
+        ("spec_snapshot = v1 (plus companion DRAFT 7)", [attacked], 1, "unidentifiable draft fails closed"),
+    ]
+    bad = 0
+    for s_, pk, want, label in built:
+        got = len(check_built_drafts(s_, pk))
+        if got != want:
+            print(f"self-test FAIL: {label}: {got} errors, want {want}")
+            bad += 1
+    for text, want, label in cases:
+        got = len(check_text("t", text))
+        if got != want:
+            print(f"self-test FAIL: {label}: {got} errors, want {want}")
+            bad += 1
+    if HISTORY and not all((OUTBOX / h).exists() for h in HISTORY):
+        print("self-test FAIL: a HISTORY packet is absent; the exemption would cover nothing")
+        bad += 1
+    print("self-test:", "FAIL" if bad else f"ok ({len(cases) + len(built)} plants)")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        sys.exit(self_test())
+    errs = run()
+    for e in errs:
+        print("verdict-gate:", e, file=sys.stderr)
+    if errs:
+        sys.exit(1)
+    if "--quiet" not in sys.argv:
+        print("verdict-gate: ok")

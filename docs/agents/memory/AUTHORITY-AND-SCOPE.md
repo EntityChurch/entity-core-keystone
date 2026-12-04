@@ -537,3 +537,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   readability is tested once per grant at the top of the loop, and every relaxation, default or rescue
   reads only grants that passed it. **Enforcement:** plant `V4p` (relaxation before readability) in each
   M1 peer's unit gate turns `V4a` red; the check-set ask is in our `-10-05-a` §6.
+
+- **A BOUND THE BOUNDED PARTY CHOOSES IS NOT A BOUND — ask, for every ceiling in a design, who picks
+  its input.** 2026-11-12, reviewing core `-D` DRAFT 1 (F230, F231). `mint` was bounded by a `cause`
+  the calling extension named, and fell back to the extension's own grant when it named none. Each
+  clause was a correct subset check, and the whole was advisory: the extension could name any token
+  whose bytes it had seen (tokens are not secret, core §4.0), or leave the cause out to escape the
+  principal entirely. Same failure, third shape: B-1 (*"the peer's own acts"* as a bucket the mint site
+  picks), go's R1 on `-C` (11 of 14 sites self-filed as own acts), and this. **Rule:** a bound holds
+  only if its input is one the core verified (a leaf `grantee == author` check, `delegate`'s
+  `parent.grantee == caller`) or the operator wrote. A parameter, an optional field or a fallback row
+  the bounded code can select is its word. **Enforcement point:** none yet; this is a review question
+  (`METHODOLOGY.md` §6). Candidate check C-K1/C-K2 in our `-11-12-c` §5 once a peer implements `mint`.

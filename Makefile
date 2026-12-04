@@ -223,6 +223,9 @@ lint:
 	@echo "lint: gating that a fix we propose names the token that authorizes the write it bounds…"
 	@# Our 2026-10-08 review proposed two identity-keyed fixes (R-2 -> "chosen", R-3 -> the seam rule).
 	@python3 tools/review-authority-gate.py --quiet
+	@echo "lint: gating that a packet calling a design sound attacked its premise first…"
+	@# Our 2026-11-12-a review said "the draft holds" and never asked why the mechanism existed.
+	@python3 tools/verdict-gate.py --quiet
 	@echo "lint: gating the doc + memory + routing standard (read-only, offline)…"
 	@# The 2026-09 ecosystem doc standard, enforced HERE rather than only at a cut.
 	@# A cut is the wrong moment to learn that AGENTS.md went undeclared or that a memory
@@ -319,6 +322,7 @@ lint:
 	@python3 tools/zlabel-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: zlabel-gate — re-run: python3 tools/zlabel-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/coherence-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: coherence-gate — re-run: python3 tools/coherence-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/review-authority-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: review-authority-gate — re-run: python3 tools/review-authority-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/verdict-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: verdict-gate — re-run: python3 tools/verdict-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/kind-c-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kind-c-gate — re-run: python3 tools/kind-c-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/skip-provenance-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: skip-provenance-gate — re-run: python3 tools/skip-provenance-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/keystone-spec-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: keystone-spec-gate — re-run: python3 tools/keystone-spec-gate.py --self-test" >&2; exit 1; }

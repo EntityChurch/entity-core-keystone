@@ -176,7 +176,6 @@ test-suite conformance
     Post29Spec
     KC15Spec
     Core32Spec
-    Post33ASpec
     PTSpec
     ExporterVectorSpec
   -- TEST ONLY: the session with EC_TEST_SEEDS, every name renamed ec_* -> ects_*,

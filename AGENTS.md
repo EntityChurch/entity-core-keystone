@@ -231,10 +231,10 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3.32` is the newest vendored** (unreleased `dev`; carries `.30`–`.32`, none vendored alone). `v0.8.3.29` folds the amendment correcting `.28` (Parts B–D) plus F159. `v0.8.3.28` is the fold of carried-request DRAFT 8, channel DRAFT 7 and proposal B (`.27`, never vendored); the bindings are their own documents under its `channels/`. `v0.8.3.26` is the encrypted session. M1 is built AND pinned to `.32` plus core post-`.33` A DRAFT 1 (3 bindings, 75/75 interop pairs); the other 41 catch up. `v0.8.3` is the released `0.8.2.32` text
+spec snapshot — **`v0.8.3.33` is the newest vendored** (unreleased `dev`; hygiene over `v0.8.3.32`, which carries `.30`–`.32`). `v0.8.3.29` folds the amendment correcting `.28` (Parts B–D) plus F159. `v0.8.3.28` is the fold of carried-request DRAFT 8, channel DRAFT 7 and proposal B (`.27`, never vendored); the bindings are their own documents under its `channels/`. `v0.8.3.26` is the encrypted session. M1 is built AND pinned to `.33` (3 bindings, 75/75 interop pairs); the other 41 catch up. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
-**`0.8.3.32` on the 5 M1 rows and `0.8.2.31` on the 41 others** (`spec_pin` per peer, counts
+**`0.8.3.33` on the 5 M1 rows and `0.8.2.31` on the 41 others** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on the 41 non-M1 rows (M1 has all six) and NONE is gated by the retired 778-check set

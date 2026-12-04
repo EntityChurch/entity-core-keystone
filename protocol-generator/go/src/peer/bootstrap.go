@@ -196,7 +196,6 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	}
 	// local identity entity in the store (root-granter resolution).
 	p.store.PutEntity(identity.PeerEntity())
-	p.store.SetLocalIdentity(identity.IdentityHash())
 
 	// instantiate + register the MUST handlers + write their tree entities.
 	for _, spec := range coreBootstrapSpecs() {

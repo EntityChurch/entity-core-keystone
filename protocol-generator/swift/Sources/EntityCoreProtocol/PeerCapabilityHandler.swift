@@ -953,17 +953,6 @@ extension Peer {
         var credRevoked = false
         if let c = cred, let ch = c.contentHash {
             credRevoked = await isRevoked(cap: c, capHash: ch, snapshot: snapshot)
-            // Core post-0.8.3.33-A DRAFT 1 item 1 — the same chain step the wire entry runs
-            // (`mintedUnderChainStep`): a credential link carrying `minted_under` is judged only
-            // at its granter, ends with what it was minted under, and its walk joins validity and
-            // revocation. Here every such refusal RELAXES NOTHING (folded into the revoked fact
-            // the gate already reads), since this gate answers only whether Dimension 4 relaxes.
-            if !credRevoked {
-                let walk = await mintedUnderChainStep(Capability.collectChain(c, resolve: resolver) ?? [c])
-                let t = nowMillis()
-                if walk.refusal != nil || walk.validity(at: t) != .valid { credRevoked = true }
-                else { credRevoked = await walkRevoked(walk) }
-            }
         }
         return Capability.checkOutboundSubDispatch(
             localPeerID: localPeerID, targetPeerID: targetPeerID, handlerPattern: relTarget,

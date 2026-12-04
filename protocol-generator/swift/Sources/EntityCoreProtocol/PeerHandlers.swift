@@ -230,35 +230,14 @@ extension Peer {
     /// written by `configure` was never consulted at the handshake) and no token carried
     /// `expires_at`.
     func mintAuthenticateGrant(requestID: String, remoteIdentityHash: [UInt8], remotePeerID: String) async -> BuiltEntity {
-        // Core post-0.8.3.33-A DRAFT 1 item 2: `held` lists the identity's held grants, bounded by
-        // `maxHeldGrants`, and is written ABSENT when empty (an empty `held` is absent).
-        let held = Array(await heldGrants(for: remoteIdentityHash).prefix(Peer.maxHeldGrants))
-        var grantFields: [(String, CBORValue)] = []
-        guard let m = await mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID) else {
-            return fallbackError()
-        }
-        grantFields.append(("token", .bytes(m.token.hash)))
-        if !held.isEmpty { grantFields.append(("held", .array(held.map { .bytes($0.token.hash) }))) }
-        guard let grant = try? Model.make(type: "system/capability/grant", fields: grantFields),
+        guard let m = await mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID),
+              let grant = try? Model.make(type: "system/capability/grant", fields: [("token", .bytes(m.token.hash))]),
               let resp = try? Wire.buildResponse(requestID: requestID, status: 200, result: grant) else {
             return fallbackError()
         }
-        // The token, the granter's `system/peer` and the token's signature ride in `included` —
-        // and, for each held grant, its token, its granter's identity and its signature.
-        pendingIncluded = [m.token, m.granter, m.signature] + held.flatMap { [$0.token, $0.granter, $0.signature] }
+        // The token, the granter's `system/peer` and the token's signature ride in `included`.
+        pendingIncluded = [m.token, m.granter, m.signature]
         return resp
-    }
-
-    /// §4.4's declared maximum on `held` (§4.10; draft post-0.8.3.33-A item 2, its Q1: one bound).
-    static let maxHeldGrants = 64
-
-    /// The held grants for `grantee`: every third-party mint this peer holds whose grantee it is,
-    /// unexpired and unrevoked, most recently minted first (§4.4 lists the most recent past the
-    /// bound). ALWAYS EMPTY HERE: this peer hosts no extension, and core's only mints at a
-    /// caller's request (`register`'s grant, `configure`'s entry) are stored authority, never a
-    /// third-party mint.
-    func heldGrants(for grantee: [UInt8]) async -> [(token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)] {
-        []
     }
 
     /// The grant this peer delivers to `remoteIdentityHash` now (§4.4: both ends grant by one
@@ -351,9 +330,7 @@ extension Peer {
         guard let ph = e.data.bytesAt("minted_under") else { return true }  // B C-10
         guard let parent = await store.getByHash(ph) else { return false }
         if Capability.linkValidity(parent, now: now) != .valid { return false }
-        if await isRevoked(cap: parent, capHash: ph, snapshot: [:]) { return false }
-        // Draft post-0.8.3.33-A item 1: recursively through any `minted_under` on that chain.
-        return await mintedUnderBeyondIsLive(ph, now: now)
+        return !(await isRevoked(cap: parent, capHash: ph, snapshot: [:]))
     }
 
     // MARK: - Tree handler (§6.3)

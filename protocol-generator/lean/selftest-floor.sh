@@ -472,17 +472,7 @@
 #         granter frame) · PCk4 +2 (keep grant alone -> 403, nothing stored). The PCk1-3 and PCh
 #         identity/key/bytes/junk/held rows re-pointed at the peer's OWN keep (`c5KeepOwn`), not
 #         counted; PCk4's keep-alone -> 200 row rewritten to keep + get P -> 200.
-#   2289 = 2261 + 28 (2026-11-12, core draft post-0.8.3.33-A DRAFT 1 items 1-2): `p33aCases`
-#         item 1 19 (K-1 · K-2 · K-3 · K-4 with antecedents · K-5 and K-6 shapes with controls ·
-#         K-7 included-only / content-store-only / retention ended · K-10 65 vs 66 links · joined
-#         revoked+expired -> expired · walked not-yet-valid) · item 2 9 (the grant type hash
-#         83ebcd41… · heldGrantsFor empty · held absent on authenticate and renew · heldEmission's
-#         bound, order and filter). The C-10 rows stand, unchanged in outcome (both now refused
-#         by the new gate: foreign granter, and a minted_under not held). PLANTED red, one at a
-#         time, each building: no granter clause -> K-5 · no durable-held clause -> K-7 (content
-#         store, retention ended) · no walked revocation -> K-2, K-3, K-4 · nested per-chain
-#         step 4 -> joined.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2289}"
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2261}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

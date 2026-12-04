@@ -66,9 +66,6 @@ module EntityCore.Peer
     -- * B2: the handshake mint (exported for its unit rows)
   , handshakeMint
   , ownGrantVerdict
-  , heldGrantsFor
-  , maxHeld
-  , verdictCtx
   , builtinScope
   , grantScopeEmpty
   , admitsNothing
@@ -84,8 +81,6 @@ import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
-import Data.List (sortOn)
-import Data.Ord (Down (..))
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -503,18 +498,12 @@ entryLive p now e
       resolve <- Store.snapshotContentFn (peerStore p)
       tree <- Store.snapshotTreeMember (peerStore p)
       let revoked h = tree (Cap.revocationMarkerPath (peerLocal p) h)
-      ctx <- verdictCtx p now revoked
-      let selfOk = Cap.validityAt now e == Cap.Valid
-          -- core post-0.8.3.33-A DRAFT 1 item 1: an entry minted under a
-          -- third-party mint ends with what THAT was minted under ('Cap.walkedLive').
+          selfOk = Cap.validityAt now e == Cap.Valid
           underOk = case bytesField e "minted_under" of
             Nothing -> True
             Just ph -> case resolve ph of
               Nothing -> False
-              Just par ->
-                Cap.validityAt now par == Cap.Valid
-                  && not (Cap.isRevoked revoked resolve par)
-                  && Cap.walkedLive ctx resolve par
+              Just par -> Cap.validityAt now par == Cap.Valid && not (Cap.isRevoked revoked resolve par)
       pure (selfOk && underOk)
 
 -- | The matched entry's @expires_at@ (an absolute timestamp, B3).
@@ -731,30 +720,16 @@ connectHandler p conn exec included = do
     -- entry for that identity", the matched entry's ttl_ms as its lifetime, live or
     -- dead, and a live entry's expires_at as its ceiling. A dead matched entry
     -- grants nothing beyond the floor (§6.2).
-    --
-    -- Core post-0.8.3.33-A DRAFT 1 item 2 (§4.4): the response also lists the
-    -- identity's HELD grants in @held@ ('heldGrantsFor', at most 'maxHeld', the
-    -- most recently minted), each token and its signature in @included@ (its
-    -- granter is this peer, whose identity is already there). An empty @held@ is
-    -- written as absent, which here is always.
     deliverGrant remote = do
       (token, sgn) <- mintGrantFor p (remotePeerEntity remote) (remotePeerId remote)
-      heldNow <- heldGrantsFor p (remoteIdentity remote)
-      let heldList = take maxHeld (sortOn (Down . (`uintField` "created_at") . fst) heldNow)
-          grantResult =
-            makeEntity "system/capability/grant" $
-              VMap
-                ( (VText "token", VBytes (entHash token))
-                    : [(VText "held", VArray [VBytes (entHash t) | (t, _) <- heldList]) | not (null heldList)]
-                )
+      let grantResult =
+            makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
       pure $
         okI
-          ( [ (entHash token, token)
-            , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
-            , (entHash sgn, sgn)
-            ]
-              ++ concat [[(entHash t, t), (entHash s, s)] | (t, s) <- heldList]
-          )
+          [ (entHash token, token)
+          , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
+          , (entHash sgn, sgn)
+          ]
           grantResult
 
     -- §4.7 steps 4–7 (= §4.6 step 0), then §4.6 steps 1–3, the FIRST failure
@@ -876,19 +851,6 @@ connectStructureRefusal exec
   | field exec "once" == Just (VBool True) =
       Just (errMsg 400 "invalid_request" "connect: once on an EXECUTE with no author (section 4.2b item 1)")
   | otherwise = Nothing
-
--- | Core post-0.8.3.33-A DRAFT 1 item 2: the declared maximum of @held@ (§4.10).
-maxHeld :: Int
-maxHeld = 64
-
--- | The held grants for @granteeHash@ (core post-0.8.3.33-A DRAFT 1 item 2): every
--- third-party mint this peer holds whose grantee it is, unexpired and unrevoked,
--- with its signature.
---
--- Always empty: this peer hosts no extension, and core makes no third-party mint
--- (@register@'s and @configure@'s mints are stored authority, granted to this peer).
-heldGrantsFor :: Peer -> ByteString -> IO [(Entity, Entity)]
-heldGrantsFor _ _ = pure []
 
 -- | The grant this peer delivers to an identity (§4.4: floor ∪ its policy entry for
 -- that identity), minted now. Shared by @authenticate@, @renew@ and the
@@ -2849,7 +2811,6 @@ validateOwnGrant p now resolve revoked pattern = do
       | entType g == "system/capability/token"
       , bytesField g "granter" == Just local -> do
           msig <- Store.getAt (peerStore p) ("/" <> peerLocal p <> "/system/signature/" <> hexOf (entHash g))
-          ctx <- verdictCtx p now revoked
           -- §6.8 / §3.5's read recipe (post-0.8.3.30 C DRAFT 5 §2 items 2, 5a):
           -- the math only, checked HERE — the bytes at the pointer verify over the
           -- grant under the local key; no field is compared, and the store
@@ -2866,13 +2827,7 @@ validateOwnGrant p now resolve revoked pattern = do
                 Nothing -> True
                 Just ph -> case resolve ph of
                   Nothing -> False
-                  -- core post-0.8.3.33-A DRAFT 1 item 1: a grant minted under a
-                  -- third-party mint ends with what THAT was minted under.
-                  Just par ->
-                    valid par
-                      && not (Cap.isRevoked revoked resolve g)
-                      && not (Cap.isRevoked revoked resolve par)
-                      && Cap.walkedLive ctx resolve par
+                  Just par -> valid par && not (Cap.isRevoked revoked resolve g) && not (Cap.isRevoked revoked resolve par)
           pure $
             if sigOk && valid g && parentOk
               then Right g
@@ -2911,26 +2866,6 @@ buildResolver p env = do
       resolve h = case lookup h included of Just e -> Just e; Nothing -> contentSnapshot h
       revoked h = treeSnapshot (Cap.revocationMarkerPath (peerLocal p) h)
   pure (resolve, revoked)
-
--- | The verdict context at @t@ under the marker predicate @revoked@: this peer's
--- peer-id and identity HASH, and what DURABLE state holds (core post-0.8.3.33-A
--- DRAFT 1 item 1: a @minted_under@ capability is judged only if held, and its chain
--- is resolved from the content store, never from @included@). The ONE constructor
--- of a stateful 'Cap.VCtx': the wire entry ('dispatch') and the two stored-authority
--- readers ('validateOwnGrant', 'entryLive') all read it.
-verdictCtx :: Peer -> Word64 -> (ByteString -> Bool) -> IO Cap.VCtx
-verdictCtx p t revoked = do
-  durable <- Store.snapshotContentFn (peerStore p)
-  heldP <- Store.snapshotHeld (peerStore p)
-  pure
-    Cap.VCtx
-      { Cap.vcLocal = peerLocal p
-      , Cap.vcNow = t
-      , Cap.vcRev = Cap.Rev revoked
-      , Cap.vcLocalHash = idIdentityHash (peerIdentity p)
-      , Cap.vcHeld = heldP
-      , Cap.vcDurable = durable
-      }
 
 dispatch :: Peer -> Conn -> Envelope -> IO (Maybe Envelope)
 dispatch p conn env = do
@@ -3072,8 +3007,13 @@ dispatch p conn env = do
               -- and runs under its own capability only (verify_request's
               -- grantee == author already refuses a carrier's grant).
               else do
-                ctx <- verdictCtx p t revoked
-                let authorized pendingRevoked = do
+                let ctx =
+                      Cap.VCtx
+                        { Cap.vcLocal = peerLocal p
+                        , Cap.vcNow = t
+                        , Cap.vcRev = Cap.Rev revoked
+                        }
+                    authorized pendingRevoked = do
                       -- (The §1.4 address gate that used to sit here has moved ABOVE the
                       -- verdict — §4.7 0.8.2.6 orders it before authentication, and since
                       -- post-0.8.3.24 rev 1 X-2 invalid_path is there too, in every state.

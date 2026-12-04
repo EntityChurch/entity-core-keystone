@@ -11,9 +11,6 @@
 
    PLANTS (each must redden a named row):
      C10  drop the minted_under arm from Capability.chain_verdict -> "C-10 leaf", "C-10 ancestor"
-          (since PROPOSAL-POST-0.8.3.33-A DRAFT 1 the arm is Capability.walk_minted_under, and
-          these two rows hold by its clause 3: some_hash is not held. Measured 2026-11-12: a
-          plant that skips an unheld minted_under turns both red.)
      K1r  drop the channel test from proof_names_its_session      -> "K-1 responder refuses"
      K2r  drop the declarations test                              -> "K-2 responder refuses", "K-2 initiator ends" *)
 

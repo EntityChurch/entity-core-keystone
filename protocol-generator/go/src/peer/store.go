@@ -66,12 +66,6 @@ type Store struct {
 	// "A retention ends when the authority it serves is no longer bound", decided per
 	// target, so a target is retained while ANY of its owners is bound at some path.
 	retained map[string]map[string]bool
-	// localIdentity is the content hash of this peer's own system/peer entity, set once at
-	// bootstrap (SetLocalIdentity). It is what §5.2 step 3's third-party-mint clauses
-	// compare a link's grantee and granter with — a plain hash comparison (core draft
-	// POST-0.8.3.33-A, arch ruling P4). A store no peer owns has none, and every link
-	// carrying `minted_under` is then refused (fail closed).
-	localIdentity []byte
 
 	treeConsumers    []func(TreeEvent)
 	contentConsumers []func(ContentEvent)
@@ -110,20 +104,6 @@ func deriveEventType(prev, next string) string {
 	default:
 		return "modified"
 	}
-}
-
-// SetLocalIdentity records h as this store's owning peer's identity hash (bootstrap).
-func (s *Store) SetLocalIdentity(h []byte) {
-	s.mu.Lock()
-	s.localIdentity = append([]byte(nil), h...)
-	s.mu.Unlock()
-}
-
-// LocalIdentityHash is the owning peer's identity hash, or nil for a store no peer owns.
-func (s *Store) LocalIdentityHash() []byte {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.localIdentity
 }
 
 // PutEntity inserts an entity into the content store if new (a re-put of an

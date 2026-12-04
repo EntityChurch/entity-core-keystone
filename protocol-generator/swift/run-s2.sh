@@ -28,14 +28,6 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
-# RAISED 581 -> 594 (2026-11-12, core PROPOSAL-POST-0.8.3.33-A DRAFT 1 items 1 and 2):
-# ThirdPartyMintTests, 13 cases — a third-party mint is judged at its granter (K-1 accepted; K-2,
-# K-3, K-4 revoked through what it was minted under, recursively; K-5 granter not local, K-6 stored
-# authority, K-7 minted_under not durably held → 403 capability_denied, at the chain step's place;
-# K-10 the walk counts against §4.10(b)); the walked links join validity then revocation; the
-# stored readers (handler grant, policy entry) end with what they were minted under; `held` absent
-# on authenticate and renew, and system/capability/grant at the oracle's 83ebcd41… render.
-# Plants (a)-(d) in the test header.
 # RAISED 576 -> 581 (2026-11-09, core 0.8.3.32 X-12 + X-2): X12MintFrameTests, 3 cases — request,
 # configure and register read the mint in this peer's frame and the presented capability in its
 # granter's (§5.5a surface 4), delegate the parent link in its granter's; X2RemoteKeepTests, 2 cases
@@ -363,7 +355,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-594}"
+FLOOR="${SWIFT_TEST_FLOOR:-581}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

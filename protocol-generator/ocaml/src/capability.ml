@@ -1249,89 +1249,6 @@ let chain_exceeds_depth ~store (capability : Model.entity)
   in
   go capability 0
 
-(* ── PROPOSAL-POST-0.8.3.33-A DRAFT 1 item 1: a third-party mint is presented at its
-   granter, and ends with what it was minted under ─────────────────────────────────────
-
-   §6.2 rule 3 as the draft amends it, at §5.2 step 3. For EVERY link of a presented chain
-   that carries `minted_under` (the leaf or any ancestor), in this order:
-     1. its grantee IS the local identity hash -> stored authority, never presented:
-        403 capability_denied;
-     2. its granter is NOT the local identity hash (a multi-granter is not; arch ruling P4:
-        a plain hash comparison, nothing more) -> a third-party mint is judged only at its
-        granter: 403 capability_denied;
-     3. the capability `minted_under` names is not HELD here -- bound or declared-retained
-        in the durable store ([Store.held], core proposal C DRAFT 6's "held"); presence in
-        the request's `included`, or bare content-store presence, does not count ->
-        403 capability_denied;
-     4. otherwise that capability's chain is resolved from durable state (every parent held
-        too) and WALKED, recursively through any `minted_under` it carries (each distinct
-        hash once). Every walked link carrying `minted_under` is judged by 1-3 as well: the
-        draft calls it "a link of its own". The presented links plus every walked link are
-        one count against §4.10(b)'s bound -- the SAME bound and comparison [collect_chain]
-        and [chain_exceeds_depth] use (depth = links - 1, over 64 exceeds), so a combined
-        count over [max_chain_links] is 400 chain_depth_exceeded.
-   All four are CHAIN-STEP refusals. Walked links are NOT re-verified (arch ruling P3:
-   "validity" is §5.5's time predicate and §5.1's markers only); they JOIN the presented
-   chain's validity pass ([chain_verdict]) and revocation pass ([is_revoked]).
-   With no [local_identity] a caller cannot run 1-2, and every minted_under link is refused
-   as before the draft (fail closed); every peer seat passes it.
-   PLANTS (test/m1_post33a.ml): P-33A-GRANTER drop clause 2; P-33A-HELD read clause 3 off
-   the request's view; P-33A-REV drop the walked links from [is_revoked]; P-33A-NEST judge
-   the walked links nested. *)
-let max_chain_links = 65
-
-type minted_under_walk = Walk_ok of Model.entity list | Walk_denied | Walk_too_deep
-
-(* Durable state only: a hash resolves when this peer HOLDS it. *)
-let durable_resolve ~store h = if Store.held store h then Store.get_by_hash store h else None
-
-let carries_minted_under (l : Model.entity) = Model.field l "minted_under" <> None
-
-let walk_minted_under ?local_identity ~store (presented : Model.entity list) : minted_under_walk =
-  match local_identity with
-  | None -> if List.exists carries_minted_under presented then Walk_denied else Walk_ok []
-  | Some me -> (
-      let exception Denied in
-      let exception Too_deep in
-      let total = ref (List.length presented) in
-      let visited = ref [] in
-      let walked = ref [] in
-      let rec judge (link : Model.entity) =
-        match Model.field link "minted_under" with
-        | None -> ()
-        | Some mu -> (
-            (* 1. stored authority is never presented *)
-            (match Model.bytes_field link "grantee" with Some g when hash_equals g me -> raise Denied | _ -> ());
-            (* 2. judged only at its granter; a multi-granter (a map) is not the local hash *)
-            (match Model.field link "granter" with
-             | Some (Cbor.Bytes g) when hash_equals g me -> ()
-             | _ -> raise Denied);
-            match mu with
-            | Cbor.Bytes mh when List.mem mh !visited -> ()
-            | Cbor.Bytes mh -> (
-                visited := mh :: !visited;
-                (* 3. held in the durable store *)
-                match durable_resolve ~store mh with
-                | None -> raise Denied
-                | Some cap -> (
-                    (* 4. walk its chain from durable state *)
-                    match collect_chain cap ~resolve_fn:(durable_resolve ~store) with
-                    | Error "ChainTooDeep" -> raise Too_deep
-                    | Error _ -> raise Denied
-                    | Ok chain ->
-                        total := !total + List.length chain;
-                        if !total > max_chain_links then raise Too_deep;
-                        walked := !walked @ chain;
-                        List.iter judge chain))
-            | _ -> raise Denied)
-      in
-      try
-        List.iter judge presented;
-        Walk_ok !walked
-      with
-      | Denied -> Walk_denied
-      | Too_deep -> Walk_too_deep)
-
 (* ── §3.6 M3 multi-signature granter ───────────────────────────────────────
    The capability `granter` field is a union (§3.6): a single system/hash
    (single-sig) or a {signers: [system/hash], threshold: uint} descriptor (multi-sig,
@@ -1429,7 +1346,7 @@ let verify_multisig_root ~local_peer ~resolve_fn
    otherwise any link NOT YET VALID is [Chain_not_yet_valid]. The structural failure
    wins because no remedy of time cures it. [verify_capability_chain] is
    [chain_verdict = Chain_ok], kept for every caller that needs only allow/deny. *)
-type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid | Chain_too_deep
+type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid
 
 (* A WELL-FORMED system/hash (B5): a minimal varint format code this peer knows the
    digest length of (0x00 SHA-256, 0x01 SHA-384), exactly that many digest bytes, and
@@ -1457,23 +1374,21 @@ let well_formed_hash (h : string) : bool =
    A MULTI-SIGNATURE ROOT IS ONLY EVER VALID LOCALLY (§1.4, 0.8.2.19; landed M6: the
    local peer is a signer and has signed). When
    [root_peer <> local_peer] the quorum arm is REFUSED outright. *)
-let chain_verdict ?root_peer ?local_identity ~local_peer ~store (capability : Model.entity)
+let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : chain_verdict =
   let root_peer = Option.value ~default:local_peer root_peer in
   let resolve_fn = resolve included store in
   let f = now_ms () in
   match collect_chain capability ~resolve_fn with
   | Error _ -> Chain_denied
+  (* B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
+     `minted_under` is refused 403 capability_denied -- at ANY link of the presented
+     chain, not the leaf alone (a stored grant reached as an ancestor is presented too).
+     `minted_under` marks a grant minted at a caller's request, which is the handler's
+     dispatch authority and never a credential. Without this, the renamed grant would
+     verify as a root token: the rename alone fails open. *)
+  | Ok chain when List.exists (fun c -> Model.field c "minted_under" <> None) chain -> Chain_denied
   | Ok chain ->
-  (* §5.2 step 3 as PROPOSAL-POST-0.8.3.33-A DRAFT 1 item 1 amends it ([walk_minted_under]).
-     BEFORE (B C-10, 0.8.3.27): ANY presented link carrying `minted_under` was refused 403
-     capability_denied; that refusal now stands for stored authority, for a third-party
-     mint judged anywhere but at its granter, and for one whose `minted_under` this peer
-     does not hold. *)
-  match walk_minted_under ?local_identity ~store chain with
-  | Walk_denied -> Chain_denied
-  | Walk_too_deep -> Chain_too_deep
-  | Walk_ok walked ->
       let root = List.nth chain (List.length chain - 1) in
       let root_ok =
         match multi_granter_of_entity root with
@@ -1546,18 +1461,16 @@ let chain_verdict ?root_peer ?local_identity ~local_peer ~store (capability : Mo
           chain;
         if not !ok then Chain_denied
         else
-          (* S-8 on every link, the root included -- and on every link the
-             minted_under walk reached (DRAFT 1 item 1: one validity pass over presented
-             AND walked links, never a nested per-chain verdict). *)
-          let ts = List.map temporal_now (chain @ walked) in
+          (* S-8 on every link, the root included. *)
+          let ts = List.map temporal_now chain in
           if List.mem `Expired ts then Chain_expired
           else if !future || List.mem `Not_yet_valid ts then Chain_not_yet_valid
           else Chain_ok
       end
 
-let verify_capability_chain ?root_peer ?local_identity ~local_peer ~store (capability : Model.entity)
+let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : verdict =
-  if chain_verdict ?root_peer ?local_identity ~local_peer ~store capability included = Chain_ok then Allow else Deny
+  if chain_verdict ?root_peer ~local_peer ~store capability included = Chain_ok then Allow else Deny
 
 (* The revocation set (§5.1, post-0.8.3.25 rev 3 S-7): one marker per revoked
    capability, at [revocations/<hex hash>] under this peer. Markers are the SOLE
@@ -1580,13 +1493,7 @@ let revocation_marker_exists ~local_peer ~store (h : string) : bool =
    (fail closed), and so is a cycle. Markers are the only revocation authority: no key
    state is read (S-9 is withdrawn), and there is no ancestor short-circuit or cache --
    every link is checked on every call. *)
-(* [?local_identity] (PROPOSAL-POST-0.8.3.33-A DRAFT 1 item 1): every link the
-   minted_under walk reaches JOINS this pass -- a marker on a walked link revokes the
-   presented capability, and a walk that no longer completes is revoked (fail closed).
-   Without it no walk is run: [chain_verdict] without it has already refused every chain
-   carrying `minted_under`, so nothing reaches here unjudged. [minted_under_live]'s calls
-   over stored authority pass none. *)
-let is_revoked ?local_identity ~local_peer ~store (capability : Model.entity)
+let is_revoked ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : bool =
   let resolve_fn = resolve included store in
   let rec walk visited (current : Model.entity) =
@@ -1601,17 +1508,6 @@ let is_revoked ?local_identity ~local_peer ~store (capability : Model.entity)
           | Some parent -> walk (current.Model.hash :: visited) parent)
   in
   walk [] capability
-  ||
-  match local_identity with
-  | None -> false
-  | Some _ -> (
-      match collect_chain capability ~resolve_fn with
-      | Error _ -> true
-      | Ok chain -> (
-          match walk_minted_under ?local_identity ~store chain with
-          | Walk_ok walked ->
-              List.exists (fun (l : Model.entity) -> revocation_marker_exists ~local_peer ~store l.Model.hash) walked
-          | Walk_denied | Walk_too_deep -> true))
 
 (* verify_request (§5.2) returns the verdict the dispatcher maps:
      - authentication-class failures -> 401;
@@ -1642,7 +1538,7 @@ let request_expired ~(now : int64) (expires_at : int64) : bool =
   if Int64.unsigned_compare expires_at (Int64.sub max_u skew_ms) > 0 then false
   else Int64.unsigned_compare now (Int64.add expires_at skew_ms) >= 0
 
-let verify_request ?(deadline_passed = false) ?local_identity ~local_peer ~store (env : Model.envelope) : req_verdict =
+let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.envelope) : req_verdict =
   let exec = env.root in
   let included = env.included in
   let author_h = Model.bytes_field exec "author" in
@@ -1670,9 +1566,8 @@ let verify_request ?(deadline_passed = false) ?local_identity ~local_peer ~store
                     | None, _ -> raise Unresolvable_grantee
                     | Some g, Some a when not (hash_equals g a) -> Req_authz_deny
                     | _ -> (
-                        match chain_verdict ?local_identity ~local_peer ~store capability included with
+                        match chain_verdict ~local_peer ~store capability included with
                         | Chain_denied -> Req_authz_deny
-                        | Chain_too_deep -> Req_chain_too_deep
                         | Chain_expired -> Req_expired
                         | Chain_not_yet_valid -> Req_not_yet_valid
                         | Chain_ok -> Req_allow)
@@ -1729,7 +1624,7 @@ let grant_path_for ~(local_peer : string) (pattern : string) : string =
        where that rule lands);
      - the LEAF grantee is the local peer;
      - valid (per-link signatures, temporal, attenuation, caveats) and not revoked. *)
-let target_minted_peers_relaxation ?local_identity ~(local_peer : string) ~(target_peer : string) ~store
+let target_minted_peers_relaxation ~(local_peer : string) ~(target_peer : string) ~store
     (cred : Model.entity) (included : (string * Model.entity) list) : scope option =
   (* Nothing to relax -- the default already covers this peer. Treating a
      self-targeted credential as a relaxation would make the exemption reachable with
@@ -1740,11 +1635,11 @@ let target_minted_peers_relaxation ?local_identity ~(local_peer : string) ~(targ
       (* An unresolvable grantee inside the credential raises rather than denying; a
          credential we cannot fully verify relaxes NOTHING, and it must not turn the
          sub-dispatch into a 401 about someone else's chain. *)
-      try verify_capability_chain ~root_peer:target_peer ?local_identity ~local_peer ~store cred included
+      try verify_capability_chain ~root_peer:target_peer ~local_peer ~store cred included
       with _ -> Deny
     in
     if verdict <> Allow then None
-    else if is_revoked ?local_identity ~local_peer ~store cred included then None
+    else if is_revoked ~local_peer ~store cred included then None
     else
       let resolve_fn = resolve included store in
       let grantee_is_local =
@@ -1794,7 +1689,7 @@ let target_minted_peers_relaxation ?local_identity ~(local_peer : string) ~(targ
 
    [cred = None] is the ambient arm: Dimension 4 is decided by the handler's grant
    alone. *)
-let check_outbound_sub_dispatch ?local_identity ~(local_peer : string) ~(target_peer : string)
+let check_outbound_sub_dispatch ~(local_peer : string) ~(target_peer : string)
     ~(handler_pattern : string) ~(operation : string) ~store ~(handler_grant : Model.entity)
     ~(resource : Cbor.t) ~(cred : Model.entity option)
     (included : (string * Model.entity) list) : bool =
@@ -1802,7 +1697,7 @@ let check_outbound_sub_dispatch ?local_identity ~(local_peer : string) ~(target_
   let relax_to =
     match cred with
     | None -> None
-    | Some c -> target_minted_peers_relaxation ?local_identity ~local_peer ~target_peer ~store c included
+    | Some c -> target_minted_peers_relaxation ~local_peer ~target_peer ~store c included
   in
   (* V-4 (0.8.3.24): readability is a PRECONDITION, checked before any relaxation.
      [grants_of_token] runs [grant_readable] -- the peers-value test included -- over

@@ -599,39 +599,6 @@ let proof_signed ~(target : string) ~(signer : Model.entity) included : bool =
    policy entry for that identity", with the matched entry's lifetime. One mint for
    authenticate, renew and the initiator's `grant`. Returns the
    system/capability/grant result and what is carried beside it. *)
-(* ── PROPOSAL-POST-0.8.3.33-A DRAFT 1 item 2: the handshake and `renew` deliver the
-   grantee's held grants ──────────────────────────────────────────────────────────────
-
-   §4.4 as the draft amends it: a peer that holds third-party mints MUST be able to
-   enumerate them by grantee and list them in `held` on every `authenticate` response and
-   every `renew`, never a revoked or expired one, bounded by a declared maximum (§4.10),
-   the most recently minted first; an empty `held` is written as ABSENT.
-   [held_grants_for] is that enumeration: each held grant as (token, its signature),
-   newest first. *)
-let max_held = 64
-
-(* Always empty: core makes no third-party mint and this peer hosts no extension, so it
-   holds none (register and configure mint stored authority, whose grantee is the peer). *)
-let held_grants_for (_ : t) ~grantee_hash:(_ : string) : (Model.entity * Model.entity) list = []
-
-(* The grant result with `held` written only when non-empty, at most [max_held] of them,
-   each token, its granter's identity and its signature carried in `included`. *)
-let with_held (t : t) ~(held : (Model.entity * Model.entity) list)
-    ((grant, carried) : Model.entity * (string * Model.entity) list) : Model.entity * (string * Model.entity) list =
-  let rec take n = function x :: r when n > 0 -> x :: take (n - 1) r | _ -> [] in
-  match take max_held held with
-  | [] -> (grant, carried)
-  | held ->
-      let kvs = match grant.Model.data with Cbor.Map kvs -> kvs | _ -> [] in
-      let grant =
-        Model.make ~typ:"system/capability/grant"
-          (Cbor.Map (kvs @ [ (Cbor.Text "held", Cbor.Array (List.map (fun ((k : Model.entity), _) -> Cbor.Bytes k.Model.hash) held)) ]))
-      in
-      ( grant,
-        carried
-        @ List.concat_map (fun ((k : Model.entity), (sg : Model.entity)) -> [ (k.Model.hash, k); (sg.Model.hash, sg) ]) held
-        @ [ (t.identity.identity_hash, t.identity.peer_entity) ] )
-
 let mint_session_grant (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string)
     : Model.entity * (string * Model.entity) list =
   let grants, ttl, entry_exp = derive_seed_grants t ~remote_peer ~remote_peer_id in
@@ -830,10 +797,7 @@ let authenticate (t : t) (conn : conn) (exec : Model.entity) ~(included : (strin
             (* step 3: the peer_id names this key material. *)
             else if not (Identity.binds_peer_id claimed_peer public_key) then err 401 "identity_mismatch"
             else begin
-              let result, carried =
-                with_held t ~held:(held_grants_for t ~grantee_hash:remote_peer.Model.hash)
-                  (mint_session_grant t ~remote_peer ~remote_peer_id:claimed_peer)
-              in
+              let result, carried = mint_session_grant t ~remote_peer ~remote_peer_id:claimed_peer in
               conn.established <- true;
               conn.remote_peer_id <- Some claimed_peer;
               conn.remote_peer <- Some remote_peer;
@@ -896,9 +860,7 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
       | Some remote_peer, Some remote_peer_id when conn.established ->
           if not (admit t.handshakes) then err 429 "rate_limited"
           else
-            let result, carried =
-              with_held t ~held:(held_grants_for t ~grantee_hash:remote_peer.Model.hash) (mint_session_grant t ~remote_peer ~remote_peer_id)
-            in
+            let result, carried = mint_session_grant t ~remote_peer ~remote_peer_id in
             ok result ~included:carried
       | _ -> err 401 "authentication_failed" ~message:"renew: the session is not established")
   | Some other -> err 501 "unsupported_operation" ~message:("connect: " ^ other)
@@ -2531,8 +2493,7 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
              the dispatch layer -- and was deleted rather than left as dead code that
              re-reads the store. R13 stands: a VALID grant that does not cover the
              onward dispatch is capability_denied (§3.3, 0.8.3.13). *)
-              if not (Capability.check_outbound_sub_dispatch ~local_identity:t.identity.identity_hash
-                        ~local_peer:t.local_peer ~target_peer
+              if not (Capability.check_outbound_sub_dispatch ~local_peer:t.local_peer ~target_peer
                         ~handler_pattern:rel_target ~operation ~store:t.store ~handler_grant:own_grant
                         ~resource ~cred bundle)
               then
@@ -2916,10 +2877,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
           | Some e -> Capability.request_expired ~now:(now_ms ()) e
           | None -> false
         in
-        (* PROPOSAL-POST-0.8.3.33-A DRAFT 1 item 1: the local identity hash is what the
-           chain step compares a minted_under link's grantee and granter with. *)
-        match Capability.verify_request ~deadline_passed ~local_identity:t.identity.identity_hash
-                ~local_peer:t.local_peer ~store:t.store env with
+        match Capability.verify_request ~deadline_passed ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
         (* §5.2's order: the author's deadline, immediately after the signature. *)
@@ -2989,8 +2947,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                          any link, or a link that does not resolve, is 403
                          capability_revoked (L-18, S-7). *)
                       | true
-                        when Capability.is_revoked ~local_identity:t.identity.identity_hash
-                               ~local_peer:t.local_peer ~store:t.store cap
+                        when Capability.is_revoked ~local_peer:t.local_peer ~store:t.store cap
                                env.Model.included ->
                           err 403 "capability_revoked"
                       | true -> (

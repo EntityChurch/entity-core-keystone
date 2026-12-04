@@ -10,7 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
-- A REVIEW THAT ANSWERS THE THREAT AS FRAMED PROPOSES A RULE ABOUT WHO MAY ACT — ASK FIRST WHAT TOKEN AUTHORIZED THE WRITE, AND IF NONE DID, REMOVE THE TOKEN-LESS PATH
+- RATIFIED (SECOND OCCURRENCE, 2026-11-12) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL
 - A RAW CONTROL BYTE IN A SOURCE FILE MAKES IT INVISIBLE TO EVERY GREP-BASED AUDIT — and the audit reports "absent", not "could not look"
 - "THE SPEC DOES NOT SAY" IS A CLAIM ABOUT YOUR SEARCH, AND WE PUBLISHED ONE AS A CLAIM ABOUT THE SPEC — SEARCH THE SECTION THE BEHAVIOUR BELONGS TO, NOT THE WORDS THE QUESTION IS PHRASED IN
 - RATIFIED, FIFTH OCCURRENCE OF THE FALSE-NEGATIVE CLASS AND THE FIRST THAT UNDERSTATES A CAPABILITY: A SURVEY KEYED ON A LIST YOU AUTHORED CANNOT SEE WHAT YOU DID NOT THINK OF, AND IT REPORTS "ABSENT" RATHER THAN "COULD NOT LOOK."
@@ -38,7 +38,35 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A WHO-MOVES LIST BUILT FROM BUILDERS' AMBIGUITY LOGS IS A SOURCE READ — A LOG RECORDS WHAT ITS BUILDER NOTICED, NOT WHAT ITS PEER DOES
 ---
 
-- **A REVIEW THAT ANSWERS THE THREAT AS FRAMED PROPOSES A RULE ABOUT WHO MAY ACT — ASK FIRST WHAT TOKEN AUTHORIZED THE WRITE, AND IF NONE DID, REMOVE THE TOKEN-LESS PATH.** Candidate, 2026-10-11 (first occurrence; it is ours). Arch asked us to "find a
+- **RATIFIED (SECOND OCCURRENCE, 2026-11-12) — A REVIEW THAT ANSWERS THE DESIGN AS FRAMED IS A RUBBER STAMP: ATTACK WHY THE MECHANISM EXISTS BEFORE FILING ANYTHING ABOUT HOW IT WORKS, AND NEVER BUILD WHAT YOU HAVE NOT TRIED TO KILL.** *This entry used to be a candidate titled "a review that answers the threat as framed
+  proposes a rule about who may act"; the second occurrence, in a different shape, ratifies it.*
+  **Second occurrence (2026-11-12, ours):** `ROUTING-2026-11-12-a` opened *"the draft holds … the right
+  repair of rule 3"* on core post-0.8.3.33-A, then filed F218–F223 about retention, order, depth and
+  checks. None asked why a third-party-mint walk existed at all. Our own §3 had the answer (*"no core
+  mint is a third-party mint … the draft's weight is in the extension half"*: the mechanism existed only
+  because ROLE kept a private mint beside `system/capability`) and filed it under **"What we did not
+  find"**. Arch absorbed the six findings into a DRAFT 2 with a second chain walker and a retention store,
+  then withdrew both the same day on the premise attack we never made (arch review 11-12 §0 names our
+  packet). We had also built it on all five M1 peers before any ruling. **Mechanism, both occurrences:**
+  the review answers the questions it was asked (Q1–Q3, "find a durable write"), in the frame it was
+  handed, and reports its detail findings as *"none reverses it"*. **Six findings on one mechanism are
+  evidence the mechanism is wrong, not a list of patches.** Building it on M1 turns a review into sunk
+  cost and reads as endorsement. **The test, before any finding is written:** (1) why does this
+  mechanism exist, and what upstream decision forced it? (2) what is the strongest case that it should
+  not exist, and what replaces it? (3) only then, the details. "Holds" is earned by an attack on the
+  premise that failed, stated in the packet. **Enforcement:** `tools/verdict-gate.py` (in `make lint`,
+  5-plant self-test): a packet dated 2026-11-12 or later whose title or §0 states a favourable verdict
+  carries a `Premise attack` section naming an `Alternative:` and a `Strongest case against:`. It is a
+  text gate; a ritual section is a finding against the packet. And M1 builds a draft only after our
+  premise attack on it has been routed — **gated since 2026-11-12 (later)** by the same tool's check 2: if
+  `tools/oracle-pin.env`'s live `spec_snapshot` names a DRAFT, a packet of ours must name that proposal with a complete
+  Premise attack, and a DRAFT it cannot parse fails closed (6 more plants). *This sentence used to say that half had no
+  gate and was still prose.* It fired on the committed `-A` pin the moment it landed, which is the evidence it asks
+  something. **The unwind, for next time:** `git revert` the build commits as one change, prove each peer's source
+  byte-identical to its pre-draft tree (`git diff <first-build>^ -- protocol-generator/<p> ':!…/status'`), then S2 and
+  the census anyway — byte-identical source is not a measurement. A draft field the oracle still carries shows up as an
+  open-type WARN on the type floor (`held`, 2026-11-12), not a FAIL; name it, and it clears at the next oracle re-pin.
+  **First occurrence (2026-10-11, ours).** Arch asked us to "find a
   durable write a free identity can still make". `ROUTING-2026-10-08-a` found four, all real, and
   proposed fixes in the threat's own frame: R-2 *"binds only when the root grantee holds a policy
   entry"*, which became revision 7's "party the operator chose", and R-3 *"a capability on
