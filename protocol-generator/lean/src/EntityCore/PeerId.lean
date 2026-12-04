@@ -53,11 +53,19 @@ def canonicalFormTable : List (Nat × Nat × Nat) :=
     (0x0A, 0x00, 33),   -- P-256 (Reserved): identity, 33 B compressed
     (0xFE, 0x01, 32) ]  -- experimental-test: SHA-256-form
 
-/-- The ALLOCATED key types this peer recognizes as peer-ids: Production (Ed25519),
-Validated (Ed448) and Allocated (ML-DSA-65) in §1.5's Status column. Kept at `0x01`–`0x03`
-(recipe V-1): the folded pseudocode calls `0xFE` allocated too, and whether a peer that
-does not implement it still answers `false` here is routed to arch, not decided here. -/
-def allocatedKeyTypes : List Nat := [0x01, 0x02, 0x03]
+/-- §1.5's ALLOCATED key types — the seed table's codes whose Status is anything but
+Reserved: `0x01` (Production), `0x02` (Validated), `0x03` (Allocated), the experimental
+range `0xF0`–`0xFD` and `0xFE` (experimental-test). A function of the PROTOCOL'S TABLE,
+never of what this peer implements (post-0.8.3.24 proposal rev 1, X-5; the new §1.5 *Where
+this binds*): `0xFE` in its declared form is a peer-id in a `peers` value, a policy
+`peer_pattern` and a path segment on every peer, so two peers decide one grant's
+readability identically. This peer implements Ed25519 only; the `unsupported_key_type`
+refusal of an unimplemented key binds ONLY where the identity must be verified — a
+`peer_id` field at `hello`/`authenticate` (§4.7 step 7, §4.6 step 0), which ask the
+implemented set (`key_type == 0x01`), never this list. `0xF0`–`0xFD` have no declared form,
+so `inDeclaredForm` keeps them non-canonical. Until 2026-10-05 this was `[0x01, 0x02, 0x03]`
+and a declared-form `0xFE` id was not a peer-id here. -/
+def allocatedKeyTypes : List Nat := [0x01, 0x02, 0x03] ++ (List.range 14).map (· + 0xF0) ++ [0xFE]
 
 /-- The declared form of `kt`: `(canonical hash_type, digest length)`, `none` = no
 declared form (`0x00`, `0x0B`–`0xFD`, `0xFF`, …). -/
@@ -97,7 +105,8 @@ def nonDeclaredFormSegment (seg : String) : Bool :=
   | some (kt, ht, d) => hasDeclaredForm kt && !inDeclaredForm kt ht d
   | none => false
 
-/-- §5.2 `is_canonical_peer_id` (0.8.3.24): `p` decodes, its `key_type` is allocated, and
+/-- §5.2 `is_canonical_peer_id` (0.8.3.24; post-0.8.3.24 rev 1 X-5 — "allocated" is §1.5's
+table, so a declared-form `0xFE` id is canonical here): `p` decodes, its `key_type` is allocated, and
 it is `in_declared_form` — the canonical hash_type AND that form's digest length. ONE FORM
 PER `key_type` (§1.5): a value that decodes in any other form — the SHA-256 form of an
 Ed25519 key, or an Ed25519 identity digest of 31 or 33 bytes — is not a peer-id. Until

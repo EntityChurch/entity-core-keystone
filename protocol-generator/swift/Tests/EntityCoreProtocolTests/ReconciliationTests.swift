@@ -18,7 +18,8 @@
 //
 // PLANTS (each must redden a named test):
 //   P1 drop the dispatch-path validate (keep only the form arm)  -> testR1WireInvalidPathIsInvalidPathWhenAuthenticated
-//   P2 validate BEFORE verify_request                              -> testR1WireInvalidPathUnauthenticatedKeepsItsAuthRefusal
+//   P2 (inverted by post-0.8.3.24 rev 1 X-2: validate IS before verify_request now; the test
+//      below asserts 400 invalid_path, and AddressFloorTests' X2p is the plant)
 //   P3 skip GrantEntry.wellFormed at check_permission              -> testR2IllTypedScopeSatisfiesNoDispatch (check_permission rows)
 //   P4 skip it at the PD-2 gate                                    -> testR2IllTypedScopeSatisfiesNoDispatch (PD-2 rows)
 //   P5 skip it at check_path_permission                            -> testR2IllTypedScopeSatisfiesNoDispatch (check_path_permission rows)
@@ -87,8 +88,9 @@ final class ReconciliationTests: XCTestCase {
         }
     }
 
-    // PLANT P2: the same uris UNAUTHENTICATED keep their 401 — validate runs after
-    // verify_request, not before it.
+    // The same uris UNAUTHENTICATED: 400 invalid_path — the address gate runs before
+    // verify_request in every state (post-0.8.3.24 proposal rev 1, X-2). Until then this row
+    // asserted they "keep their 401"; the name is kept for history.
     func testR1WireInvalidPathUnauthenticatedKeepsItsAuthRefusal() async throws {
         try await withClient { client, _ in
             let params = try Model.make(type: "system/tree/get-request", fields: [])
@@ -96,7 +98,8 @@ final class ReconciliationTests: XCTestCase {
                 let r = try await bounded(10, "execute \(uri)") {
                     try await client.execute(uri: uri, operation: "get", params: params, includeAuthority: false)
                 }
-                XCTAssertEqual(r.root.data.uintAt("status"), 401, "unauthenticated \(uri): \(code(r) ?? "")")
+                XCTAssertEqual(r.root.data.uintAt("status"), 400, "unauthenticated \(uri): \(code(r) ?? "")")
+                XCTAssertEqual(code(r), "invalid_path", "unauthenticated \(uri)")
             }
         }
     }

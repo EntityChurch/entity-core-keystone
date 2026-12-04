@@ -520,8 +520,9 @@ peersMatch localPeer targetPeer s =
 -- §1.5's agility path requires it. A segment that does not decode at all is the
 -- other arms' business.
 --
--- DELIBERATELY NOT 'isCanonicalPeerIdT': that predicate's ALLOCATED cut (0x01–0x03)
--- answers whether a value IS a peer-id (a peer_id field, a @peers@ value, mint);
+-- DELIBERATELY NOT 'isCanonicalPeerIdT': that predicate's ALLOCATED cut (§1.5's
+-- non-Reserved codes: 0x01–0x03, 0xF0–0xFE since post-0.8.3.24 rev 1 X-5) answers
+-- whether a value IS a peer-id (a peer_id field, a @peers@ value, mint);
 -- this guard answers whether a path is ADDRESSABLE. Until P-3 this called it, so the
 -- check set's synthetic foreign id (key_type 0x00, hash_type 0x38) and every path
 -- rooted at an unlisted or experimental key_type answered 400 invalid_path.

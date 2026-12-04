@@ -445,8 +445,9 @@ def connectHello (peer : Peer) (conn : Conn) (exec : Entity) : IO Outcome := do
     return err 400 "invalid_request" (some "hello: nonce absent")
   if (uintField params "timestamp").isNone then
     return err 400 "invalid_request" (some "hello: timestamp absent or not an unsigned integer")
-  -- "Does not decode" includes a digest of the wrong length for its declared types
-  -- (0.8.3.16); an unallocated hash_type DECODES and is step 7.
+  -- "Does not decode" is §7.4 decode_peer_id only — not Base58, a malformed varint, an
+  -- empty digest. A wrong digest length DECODES and is step 7 (post-0.8.3.24 rev 1, X-6;
+  -- until 2026-10-05 it was refused here, invalid_request), as is an unallocated hash_type.
   let some (initiatorKeyType, _, _) := EntityCore.Identity.peerIdDecodes initiatorPeer
     | return err 400 "invalid_request" (some "hello: peer_id does not decode")
   -- (5) `protocols` — §8.4's identifiers; every other hello field is defined by the
@@ -460,7 +461,10 @@ def connectHello (peer : Peer) (conn : Conn) (exec : Entity) : IO Outcome := do
   -- accept-set, which must hold our own. A peer_id's code is its key_type AND its
   -- hash_type (0.8.3.16): an unallocated hash_type is refused here, not at step 4. And
   -- a peer_id in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key — is a
-  -- key-type fact refused here with the same code (§1.5 one form, 0.8.3.21).
+  -- key-type fact refused here with the same code (§1.5 one form, 0.8.3.21) — a wrong
+  -- digest length included (X-6). TWO tests, and the first is the IMPLEMENTED set, not
+  -- `is_canonical_peer_id`: a declared-form `0xFE` id IS canonical (X-5, §1.5 *Where this
+  -- binds*), and this peer, which implements Ed25519 only, must still refuse it here.
   if initiatorKeyType != 1 || !EntityCore.PeerId.isCanonicalPeerId initiatorPeer then
     return err 400 "unsupported_key_type"
   if keyPresent && !keyTypes.contains "ed25519" then return err 400 "unsupported_key_type"
@@ -521,7 +525,9 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
     | none => false
   if !sigOk then return err 401 "authentication_failed"
   -- §4.6 step 3's place: a peer_id whose hash_type is unallocated (0.8.3.16), or
-  -- allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21), is a
+  -- allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21), or of the
+  -- wrong digest length (it decodes since post-0.8.3.24 rev 1 X-6; until 2026-10-05 it was
+  -- step 4's invalid_request), is a
   -- key-type fact refused 400 unsupported_key_type AFTER the signature — so an unsigned
   -- authenticate carrying it is 401 authentication_failed above — never 401
   -- identity_mismatch, never 200.
@@ -1034,31 +1040,31 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     pure (ok (make "system/capability/grant" (.map [(.text "token", .bytes token.hash)]))
              [(token.hash, token), (peer.identity.identityHash, peer.identity.peerEntity), (sgn.hash, sgn)])
 
-/-- P-8 of the post-0.8.3.23 proposal (rev 1): `configure`'s `peer_pattern` is EXACTLY one
-of §6.2's three forms — `default`, the hex form (the lowercase hex of a `system/peer`
-content_hash; 66 chars, the one format this peer computes), or a Base58 peer-id. A Base58
-value that DECODES (§7.4) but is not `is_canonical_peer_id` is `400 unsupported_key_type`
-(§1.5's position list gains the policy `peer_pattern`); anything that is none of the
-three — a partial prefix (`00abc*`), a `/`, the empty string, Base58 that does not
-decode — is `400 invalid_request`. `invalid_peer_pattern` is defined in no spec and is
-never emitted (it was, and a decoding SHA-256-form pattern was STORED, until 2026-10-03:
-an entry lookup — keyed on the canonical remote id — could never match). `none` = ok. -/
+/-- `configure`'s `peer_pattern`, classified in §6.2's ONE ORDER (post-0.8.3.24 proposal
+rev 1, X-7 — the first that applies decides):
+  1. the literal `default` → the default entry;
+  2. `is_canonical_peer_id(p)` → the Base58 form (a declared-form `0xFE` id included, X-5);
+  3. non-empty and every character a lowercase hex digit → the hex form if it is `00`
+     followed by 64 hex digits (X-1: the identity hash is a FLOOR hash on every home,
+     §4.5a item 1a — 66 characters whatever the active format), else `400 invalid_request`;
+  4. `decode_peer_id(p)` (§7.4) decodes → `400 unsupported_key_type`;
+  5. anything else → `400 invalid_request`.
+`is_peer_id`'s 46-character path-segment floor is NOT asked (it was, ahead of step 4, until
+2026-10-05: a 44-character `Base58(01 00 ‖ 31 B)` answered `invalid_request` here and
+`unsupported_key_type` in `peers`). Until 2026-10-05 the hex test was "66 lowercase hex"
+with no `00`, and it came first, so a 98-char hex string with no `0` fell to the Base58 arm.
+`invalid_peer_pattern` is defined in no spec and is never emitted. `none` = ok. -/
+def isLowerHex (c : Char) : Bool := (c ≥ '0' && c ≤ '9') || (c ≥ 'a' && c ≤ 'f')
+
 def peerPatternRefusal (pp : String) : Option Outcome :=
-  let isHex := pp.length == 66 && pp.toList.all (fun c => (c ≥ '0' && c ≤ '9') || (c ≥ 'a' && c ≤ 'f'))
-  if pp == "default" || isHex then none
-  else if (EntityCore.PeerId.parsePeerId pp).isSome then
-    -- 0.8.3.24 (V-1, V1h): `is_peer_id`'s length floor FIRST. A decoding value under it
-    -- is none of the three forms → `invalid_request` (Q-R R5, unchanged). It used to be
-    -- asked only of a CANONICAL short value; with the digest length now part of the
-    -- form, a short Ed25519 value is no longer canonical, and asking the form first
-    -- would have moved R5's input to `unsupported_key_type`. The code for a short
-    -- wrong-length value therefore differs from `peers` at mint (`unsupported_key_type`,
-    -- no floor there) — routed to arch, not decided here.
-    if !EntityCore.Capability.isPeerId pp then
-      some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
-    else if EntityCore.PeerId.isCanonicalPeerId pp then none
-    else some (err 400 "unsupported_key_type" (some s!"peer_pattern: {pp}"))
-  else some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
+  let refuse := some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
+  if pp == "default" then none                                              -- (1)
+  else if EntityCore.PeerId.isCanonicalPeerId pp then none                  -- (2)
+  else if !pp.isEmpty && pp.toList.all isLowerHex then                      -- (3)
+    if pp.length == 66 && pp.startsWith "00" then none else refuse
+  else if (EntityCore.PeerId.parsePeerId pp).isSome then                    -- (4)
+    some (err 400 "unsupported_key_type" (some s!"peer_pattern: {pp}"))
+  else refuse                                                               -- (5)
 
 def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) : IO Outcome := do
   let op := (textField exec "operation").getD ""
@@ -1475,8 +1481,15 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
                      cred granters capSigs deadlineMs with
             -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
             -- `§6.11` this message used to carry is encoded and sent.
-            | none | some .closed =>
-                pure (err 503 "no_outbound_seam" (some "no live section 6.11 reentry connection"))
+            -- §3.3's 503 default (post-0.8.3.24 rev 1, X-10): no reentry seam is a GENERIC
+            -- unavailability, so `service_unavailable`; a seam whose transport closed before
+            -- the response is §6.12's more-specific `connection_broken`. Until 2026-10-05
+            -- both were `no_outbound_seam`, a code no spec defines (shared/findings/
+            -- unspecified-disposition-codes-cohort-vocabulary.md).
+            | none =>
+                pure (err 503 "service_unavailable" (some "no live section 6.11 reentry connection"))
+            | some .closed =>
+                pure (err 503 "connection_broken" (some "reentry transport closed before the response"))
             -- §7a.1b: expiry of THIS request's deadline surfaces as recv_timeout.
             | some .timedOut =>
                 pure (err 503 "recv_timeout" (some "dispatch-outbound deadline_ms expired"))
@@ -1567,18 +1580,23 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- a remedy that does not exist." §6.5 step 3 calls it "a gate, not an ordering
         -- preference" and §1.4 makes the downstream permission check unreachable here.
         -- §1.4 dispatch_path: canonicalize + the FULL validate_absolute_path. `none` is
-        -- a path that names no peer — not a foreign namespace — so it skips this gate
-        -- and is answered 400 invalid_path AFTER the verdict, below.
+        -- a path that names no peer — not a foreign namespace — answered 400 invalid_path
+        -- by the first row below, in every state (X-2).
         let addr := EntityCore.Capability.dispatchPath peer.localPeer uri
         -- P-5 of the post-0.8.3.23 proposal (rev 1; operator-accepted 2026-10-03): §4.7's
         -- address-before-authentication table gains a row — a PRE-ESTABLISHMENT EXECUTE
         -- whose canonicalized path fails `validate_absolute_path` is `400 invalid_path`,
         -- ordered before the foreign-namespace row. A 401 would name a remedy (authenticate
-        -- and retry) that cannot succeed at any authentication state. On an ESTABLISHED
-        -- connection nothing changes: verify_request first (a 401 there is about this
-        -- frame's signature, which a retry can fix), then invalid_path below. This answered
-        -- 401 (unsigned) / 400 invalid_path after the verdict (signed) until 2026-10-03.
-        if addr.isNone && !(← conn.established.get) then
+        -- and retry) that cannot succeed at any authentication state. (Until X-2 below, an
+        -- ESTABLISHED connection ran verify_request first; superseded 2026-10-05.) This
+        -- answered 401 (unsigned) / 400 invalid_path after the verdict (signed) until 2026-10-03.
+        --
+        -- post-0.8.3.24 proposal rev 1, X-2: the address is evaluated before
+        -- `verify_request` IN EVERY CONNECTION STATE — §6.5's chain moves canonicalize,
+        -- validate_absolute_path and the local-peer test above the state fork. Until
+        -- 2026-10-05 this row was pre-establishment only, so on an ESTABLISHED connection
+        -- an invalid path with a bad (or no) signature answered 401 from verify_request.
+        if addr.isNone then
           pure (err 400 "invalid_path" (some uri))
         else
         if (match addr with
@@ -1613,6 +1631,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
           -- reserved relative form (`./`, `../`, `*/` → NEVER_MATCH), or a peer-id in a
           -- form §1.5 does not admit → 400 invalid_path. This answered 404
           -- handler_not_found for all but the last until 2026-10-02.
+          -- `none` is unreachable since X-2 (answered above, in every state); kept total.
           match addr with
           | none => pure (err 400 "invalid_path" (some uri))
           | some path =>

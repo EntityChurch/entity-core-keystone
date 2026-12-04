@@ -30,6 +30,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A PATH SWEEP'S FALSE NEGATIVE IS THE DIRECTORY AS A SEPARATE STRING — VERIFY THAT PATHS RESOLVE, NEVER THAT THE OLD STRING IS GONE
 - A RULE WITH TWO INDEPENDENT VARIABLES NEEDS A VECTOR AT THE CORNER — TWO CHECKS THAT EACH COVER ONE AXIS READ AS COVERAGE OF THE SURFACE, AND NEITHER CAN SEE THE INTERSECTION
 - AN AUDIT'S SUMMARY CAN CONTRADICT ITS OWN TABLE, AND THE SUMMARY IS THE PART THAT GETS RELAYED
+- CANDIDATE (SECOND OCCURRENCE) — "WE ALREADY DO X" WAS MEASURED ON ONE ROW OF X AND CLAIMED FOR ALL OF IT, TWICE IN TWO DAYS, AND THE COUNTERPART RELAYED IT BOTH TIMES
 
 ---
 
@@ -640,3 +641,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   a routing packet before a re-read of the rows caught it. This is "a count inherits the shape of the
   search that produced it" with the search being a summarizer. **Enforcement: recount a delegated
   verdict from its rows before it leaves the session** — it is one pass over ten lines.
+
+- **CANDIDATE (SECOND OCCURRENCE) — "WE ALREADY DO X" WAS MEASURED ON ONE ROW OF X AND CLAIMED FOR
+  ALL OF IT, TWICE IN TWO DAYS, AND THE COUNTERPART RELAYED IT BOTH TIMES.** (1) 2026-10-03: our
+  `-10-03-a` said *"P-1 — built"*. It was read at the dispatch site, and go, lean and ocaml lacked it at
+  `grant_subset` and at listings (corrected in `-10-05-a` §4). (2) 2026-10-05: our `-10-05-a` reading 5
+  said all five run the address gate before `verify_request` on an established connection. That was
+  measured on the foreign-namespace row. The `invalid_path` row of the same gate ran AFTER verification
+  on all five, and arch's proposal relayed *"keystone's five already do this"*. Building X-2 with a verify
+  row and a plant (X2c) found it on all five (correction `C-15`, `-10-05-b` §2). **Mechanism:** a rule has
+  several sites or rows; we confirm the one the question is phrased about and name the rule. Arch then
+  builds a ruling on the claim, so an overclaim becomes their text. **Rule:** never assert that a peer
+  "already does" a rule from a source read or from one row. Name the rows (every site, every arm), and
+  each must be a unit row with a plant that turns it red. **Enforcement point:** every sweep recipe has a
+  **Verify** section (`SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1.md` is the template). An
+  "already built" claim in a packet cites those rows, or it is phrased as "by code read, not driven". A third
+  occurrence promotes this to a discipline with a lint: a packet's "already" sentence without a row id.

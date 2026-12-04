@@ -90,7 +90,11 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         (non-map constraints/allowances unreadable at every check), V-3 16 (one
 #         grant_readable with the peers-value test), V-4 7 (no relaxation rescue), V-5 5
 #         (row only). Re-pointed, count unchanged: m1_sweep23's 40-byte-key derive row.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-872}"
+#   989 = 872 + 117 (2026-10-05, SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1, the
+#         post-0.8.3.24 proposal rev 1; test/m1_post24.ml): X-1 8, X-5 30, X-6 12, X-7 28,
+#         X-2/X-3 13, X-9 21, X-10 5. X-4 none (no initiator). Re-pointed, count unchanged:
+#         R-m, R-u, Q-3, Q-5 (2), Q-8 (3), Q-R R5 (3), V1h -- each asserted superseded text.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-989}"
 
 core() {
   local out

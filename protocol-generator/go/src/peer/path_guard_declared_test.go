@@ -78,14 +78,16 @@ func TestQ3PathGuardReadsDeclaredForm(t *testing.T) {
 			t.Errorf("(%s) %s: resource target admitted = %v, want %v", r.id, r.what, got, r.valid)
 		}
 	}
-	// is_canonical_peer_id is a different question and does not move: only the
-	// allocated codes' canonical forms are peer-ids (0xFE is not).
+	// is_canonical_peer_id is a different question: only the allocated codes'
+	// canonical forms are peer-ids — and 0xFE IS allocated (Experimental), so its
+	// declared form is one on every peer (post-0.8.3.24 proposal rev 1, X-5; it was
+	// false here until 2026-10-05).
 	for seg, want := range map[string]bool{
 		me.PeerID(): true, sha256Form(me): false, uasFixture: false,
-		entitycore.PeerID{KeyType: 0xFE, HashType: 0x01, Digest: bytes.Repeat([]byte{1}, 32)}.Format(): false,
+		entitycore.PeerID{KeyType: 0xFE, HashType: 0x01, Digest: bytes.Repeat([]byte{1}, 32)}.Format(): true,
 	} {
 		if got := isCanonicalPeerID(seg); got != want {
-			t.Errorf("is_canonical_peer_id(%s) = %v, want %v (unchanged by P-3)", seg, got, want)
+			t.Errorf("is_canonical_peer_id(%s) = %v, want %v", seg, got, want)
 		}
 	}
 }

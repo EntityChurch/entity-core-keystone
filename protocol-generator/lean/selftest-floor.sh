@@ -78,7 +78,18 @@
 #         Re-pinned, not counted: R-u's derive_peer_id row (asserts the table's hash_type;
 #         a 40-byte key no longer derives a peer-id) and Q-R R5's antecedent (a 16-byte
 #         digest is no longer "canonical by key/hash type").
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-955}"
+#   1026 = + 71, the post-0.8.3.24 proposal rev 1 (2026-10-05,
+#         SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1, `xCases`): X-1 3 · X-5 26 (6 predicate
+#         + 9 mint + 6 dispatch incl. wire + 2 hello/authenticate + 1 configure + 2 path) ·
+#         X-6 8 · X-7 13 · X-2 7 (incl. 2 controls; built: invalid_path now precedes
+#         verify_request on an established connection) + X5g wire 1 · X-3 2 · X-9 10 · X-10 2
+#         (no seam -> service_unavailable; closed seam -> connection_broken).
+#         Re-pinned, not counted (18): R-m digest length (invalid_request -> unsupported_key_type,
+#         X-6); R-u 0xFE predicate, P-3 0xFE row, Q-8 0xFE configure (-> canonical/200, X-5);
+#         V1h x2, Q-R R5 x2 (X-7 / X-1); P-5 established unsigned + wrong-key x3 paths
+#         (401 -> 400 invalid_path, X-2); R-h, R-u PD-2, V2e controls (503 no_outbound_seam ->
+#         service_unavailable, X-10). PROOF_FLOOR 44 unchanged (no proof touched).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1026}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true
@@ -95,6 +106,10 @@ pass=$(printf '%s\n' "$marker" | sed -E 's/^verdict-core selftest: ([0-9]+) pass
 fail=$(printf '%s\n' "$marker" | sed -E 's/.* ([0-9]+) fail .*/\1/')
 total=$(printf '%s\n' "$marker" | sed -E 's/.*\(of ([0-9]+)\)$/\1/')
 if [ "$fail" -ne 0 ] || [ "$pass" -ne "$total" ]; then
+  # Unanchored on purpose (2026-10-05): stderr's FAIL lines interleave with stdout, and one
+  # that lands mid-line after a `P6 |` row is invisible to the `^FAIL` display above. The
+  # count fails the gate either way; this makes the failing row's NAME reach the reader.
+  printf '%s\n' "$st_out" | grep -E 'FAIL' | grep -vE '^FAIL' >&2 || true
   echo "selftest-floor: ERROR $pass of $total passed, $fail failed" >&2
   exit 1
 fi

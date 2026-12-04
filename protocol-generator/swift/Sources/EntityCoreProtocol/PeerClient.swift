@@ -144,8 +144,8 @@ public final class PeerClient: @unchecked Sendable {
     public func close() async { await connection.close() }
 
     /// §3.8's `system/protocol/connect/hello` declarations, asked of the RESPONSE leg (P-4):
-    /// the result is a `hello` entity whose data carries `peer_id` (text that decodes,
-    /// §7.4), `nonce` (bytes), `protocols` (a non-empty text array) and `timestamp`
+    /// the result is a `hello` entity whose data carries `peer_id` (text that is a canonical
+    /// peer-id, §5.2 / §1.5 — X-4), `nonce` (bytes), `protocols` (a non-empty text array) and `timestamp`
     /// (`primitive/uint` — REQUIRED, its value never judged), and whose optional lists
     /// (`hash_formats`, `key_types`, `compression`, `encryption`) are absent or text
     /// arrays. The same membership the responder's step 4 holds a request hello to.
@@ -153,7 +153,13 @@ public final class PeerClient: @unchecked Sendable {
     static func helloResponseDefect(_ result: CBORValue) -> String? {
         guard result.textAt("type") == "system/protocol/connect/hello" else { return "result is not a hello entity" }
         guard let d = result.mapValue("data"), case .map = d else { return "hello data is not a map" }
-        guard let pid = d.textAt("peer_id"), (try? PeerID.parse(pid)) != nil else { return "peer_id absent or does not decode" }
+        // `peer_id` is a `peer_id` field, so §1.5's form rule binds it too (post-0.8.3.24
+        // proposal rev 1, X-4): a value `is_canonical_peer_id` rejects — a wrong digest length,
+        // the SHA-256 spelling of an Ed25519 key — fails the handshake. Until this sweep any
+        // value that merely DECODED (§7.4) was accepted and recorded as the remote identity.
+        guard let pid = d.textAt("peer_id") else { return "peer_id absent" }
+        guard (try? PeerID.parse(pid)) != nil else { return "peer_id does not decode" }
+        guard PeerID.isCanonical(pid) else { return "peer_id is not a canonical peer-id" }
         guard d.bytesAt("nonce") != nil else { return "nonce absent or not bytes" }
         guard let protos = d.arrayAt("protocols"), !protos.isEmpty, protos.allSatisfy({ $0.textValue != nil }) else {
             return "protocols absent, empty or not a text array"

@@ -53,26 +53,30 @@ extension Peer {
         return (true, a.allSatisfy { $0.textValue != nil })
     }
 
-    /// §4.7 step 4's "a peer_id that does not decode" (0.8.3.16, R-m): not Base58, a
-    /// truncated varint, an empty digest (§7.4 `decode_peer_id`, 0.8.3.21), or a digest of
-    /// the wrong length for its DECLARED types. Only an allocated (key_type, hash_type)
-    /// pair declares a length (Ed25519: 32); an unallocated code, or a non-canonical form
-    /// (0.8.3.21), is not structure but a key-type fact (step 7 / §4.6 step 3).
-    /// 0.8.3.24: §1.5 now also says a wrong digest length "is not a peer-id" and lists a
-    /// `peer_id` field's refusal as `unsupported_key_type`, while §1.2 keeps "a digest of the
-    /// wrong length for its declared types" as `invalid_request` (does not decode). This
-    /// keeps §1.2's reading for Ed25519 (the one key type this peer speaks; every other
-    /// key_type is `unsupported_key_type` at step 7 regardless) — reported, not chosen.
+    /// §4.7 step 4's "a peer_id that does not decode": §7.4 `decode_peer_id` and nothing
+    /// more — not Base58, a malformed or truncated varint, an empty digest. It does NOT
+    /// check the form: a value that decodes in a form §1.5 does not admit, a wrong digest
+    /// length included, is step 7 (`400 unsupported_key_type`) at `hello` and §4.6 step 3's
+    /// place at `authenticate` (post-0.8.3.24 proposal rev 1, X-6: "a value that decodes in
+    /// a form §1.5 does not admit, including a wrong digest length, is step 7").
+    ///
+    /// ⚠ TEXT GAP, reported, not chosen: `0.8.3.24` §1.2's Status paragraph still says
+    /// "`400 invalid_request` is kept for a `peer_id` that does not decode — … a digest of
+    /// the wrong length for its declared types", and the proposal does not edit §1.2. This
+    /// builds the proposal's ruling. Until this sweep an Ed25519 id with a non-32-byte
+    /// digest failed HERE (400 invalid_request) — the §1.2 reading.
     static func peerIDDecodes(_ s: String) -> PeerID? {
-        guard let id = try? PeerID.parse(s) else { return nil }
-        if id.keyType == 0x01 && allocatedHashType(id.hashType) && id.digest.count != 32 { return nil }
-        return id
+        try? PeerID.parse(s)
     }
 
-    /// §1.5's hash_type registry allocates 0x00 and 0x01 and nothing else (0.8.3.16).
-    /// Used ONLY to decide whether a pair declares a digest length; which pair is a
-    /// peer-id is `isCanonicalPeerID`'s question (one form per key_type, 0.8.3.21).
-    static func allocatedHashType(_ h: UInt64) -> Bool { h == 0x00 || h == 0x01 }
+    /// The key types this peer can VERIFY an identity under — Ed25519 only. §1.5 "Where
+    /// this binds" (post-0.8.3.24 proposal rev 1, X-5): an unsupported `key_type` is
+    /// refused where the peer must verify the identity — a `peer_id` field at `hello`
+    /// (§4.7 step 7) or `authenticate` (§4.6 step 0) — and nowhere else. This is NOT
+    /// `isCanonicalPeerID`, which is a function of §1.5's tables and answers `true` for a
+    /// declared-form `0xFE` id; asking only that at step 7 would open `hello` to a `0xFE`
+    /// peer this peer cannot verify.
+    static func implementsKeyType(_ keyType: UInt64) -> Bool { keyType == 0x01 }
 
     private func connectHello(root: Entity, requestID: String, session: Session) -> BuiltEntity {
         // (3) STATE. Parameters are not evaluated: no value of them makes a second
@@ -132,7 +136,10 @@ extension Peer {
         // peer_id's code is its key_type AND its hash_type (0.8.3.16, R-m), and a
         // peer_id in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key —
         // is a key-type fact refused here with the same code (§1.5 one form, 0.8.3.21).
-        if parsed.keyType != 0x01 || !Capability.isCanonicalPeerID(claimed) {
+        // Both halves are needed (post-0.8.3.24 rev 1, X-5): `isCanonicalPeerID` is true for
+        // a declared-form `0xFE` id on every peer now, so the implemented set must refuse it.
+        // A decoding Ed25519 id with a wrong digest length reaches here too (X-6).
+        if !Self.implementsKeyType(parsed.keyType) || !Capability.isCanonicalPeerID(claimed) {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
         if let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }), !kts.contains("ed25519") {
@@ -188,7 +195,7 @@ extension Peer {
         // (the Hardening block's one rejection path for a malformed key), or the
         // claimed peer_id's leading key_type byte (the 0xfd case — the field still
         // reads "ed25519").
-        if keyType != "ed25519" || pubkey.count != 32 || parsed.keyType != 0x01 {
+        if keyType != "ed25519" || pubkey.count != 32 || !Self.implementsKeyType(parsed.keyType) {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
         // §4.6 step 1: nonce-echo (the mismatch arm; the no-live-nonce arm was state).

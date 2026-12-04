@@ -50,10 +50,10 @@ rows =
   , ("(6) the empty string", "", inv, "400 invalid_request")
   , ("(7) default", "default", ok, "200")
   , ("(8) hex form, ECFv1-SHA-256 (66 chars)", hexOf (idIdentityHash helloIdentity), ok, "200")
-  , ("(9) 98-char hex (ECFv1-SHA-384's length): not the ACTIVE format's -> 400 invalid_request (0.8.3.24 §6.2; RE-POINTED, was 200)", "01" <> T.replicate 96 "a", inv, "400 invalid_request")
+  , ("(9) 98-char hex: not 00 + 64 hex -> 400 invalid_request (0.8.3.24 §6.2; post-0.8.3.24 rev 1 X-1; RE-POINTED at .24, was 200)", "01" <> T.replicate 96 "a", inv, "400 invalid_request")
   , ("(10) Base58 that does not decode", "3", inv, "400 invalid_request")
   , ("(11) hex of the wrong length (64 chars, format byte 00)", "00" <> T.replicate 62 "a", inv, "400 invalid_request")
-  , ("(11′) 64 chars of 'a': not the hex form (wrong length), but it DECODES as Base58 (see the SITES finding)", T.replicate 64 "a", uk, "400 unsupported_key_type")
+  , ("(11′) 64 chars of 'a': it DECODES as Base58, but it is all lowercase hex, so X-7 step 3 decides it -> 400 invalid_request (post-0.8.3.24 rev 1 X-7; RE-POINTED, was unsupported_key_type)", T.replicate 64 "a", inv, "400 invalid_request")
   , ("(12) uppercase hex", T.toUpper (hexOf (idIdentityHash helloIdentity)), inv, "400 invalid_request")
   ]
 

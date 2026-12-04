@@ -4,14 +4,16 @@
 -- accepted 2026-10-03): a PRE-ESTABLISHMENT non-connect EXECUTE whose canonicalized
 -- path fails @validate_absolute_path@ is @400 invalid_path@, evaluated before
 -- authentication and before the foreign-namespace row. On an ESTABLISHED connection
--- nothing changes: @verify_request@ first (401 stays 401), then @invalid_path@.
+-- P-5 kept @verify_request@ first (401 stayed 401); the post-0.8.3.24 proposal rev 1
+-- X-2 moved the whole address gate above verification in EVERY state, so rows (5)
+-- and (5′) are now @400 invalid_path@ (RE-POINTED 2026-10-05, were 401).
 --
 -- Every row is driven over a socket: pre-establishment rows on a fresh connection,
 -- established rows after a real hello + authenticate on the same connection.
 --
 -- PLANTS: P5a the invalid-path test below the verdict pre-establishment (row 1 goes
--- 401); P5b the pre-establishment arm applied established too (the bad-signature row
--- goes 400).
+-- 401). (P5b — the pre-establishment arm applied established too — is X-2's ruling and
+-- is now the built behaviour; its inverse is Post24Spec's X2p.)
 module PreEstPathSpec (spec) where
 
 import qualified Data.ByteArray as BA
@@ -85,10 +87,10 @@ spec = describe "Q-5 / P-5: before establishment an invalid path is 400 invalid_
     pre Unsigned (own "system/tree") `shouldReturn` Answer 401 "authentication_failed" "q5"
   it "(4) pre-establishment canonical foreign namespace -> 400 invalid_request" $
     pre Unsigned ("/" <> foreignId <> "/system/tree") `shouldReturn` Answer 400 "invalid_request" "q5"
-  it "(5) established, NO signature, invalid path -> 401 authentication_failed" $
-    est Unsigned "/foo/system/tree" `shouldReturn` (True, Answer 401 "authentication_failed" "q5")
-  it "(5′) established, a signature by the WRONG key, invalid path -> 401 authentication_failed" $
-    est WrongSigner "/foo/system/tree" `shouldReturn` (True, Answer 401 "authentication_failed" "q5")
+  it "(5) established, NO signature, invalid path -> 400 invalid_path (X-2: the address precedes verify_request in every state)" $
+    est Unsigned "/foo/system/tree" `shouldReturn` (True, Answer 400 "invalid_path" "q5")
+  it "(5′) established, a signature by the WRONG key, invalid path -> 400 invalid_path (X2c)" $
+    est WrongSigner "/foo/system/tree" `shouldReturn` (True, Answer 400 "invalid_path" "q5")
   it "(6) established, valid signature, invalid path -> 400 invalid_path" $
     est Signed "/foo/system/tree" `shouldReturn` (True, Answer 400 "invalid_path" "q5")
   it "(6′) established, valid signature, SHA-256-form first segment -> 400 invalid_path" $

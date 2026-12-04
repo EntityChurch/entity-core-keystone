@@ -701,6 +701,18 @@ the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/3
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
 
+**Tier M1 also implements the draft that follows `0.8.3.24`** (the post-`0.8.3.24` proposal, revision 1, to be folded as
+`0.8.3.25`). That draft changes four refusal codes and one ordering:
+- a policy hex key is always a floor hash;
+- the experimental `0xFE` key type's peer-ids are readable on every peer;
+- a wrong-length `peer_id` at `hello` is `unsupported_key_type`;
+- `configure` checks a policy key's forms in one fixed order;
+- the address is checked before the signature in every connection state.
+
+The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
+verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
+deliberately planted bug turns each test red. The declared spec stays `0.8.3.24` until the fold.
+
 **The set moved on 2026-10-05 for tier M1: `797 → 798`.** The oracle now measures against spec snapshot
 `v0.8.3.23`, and M1's source is swept to `0.8.3.24`. Every moved check is attributed by category, both
 core: `peer_canonicalization` gained `peer_canon_2_sha256_form_is_not_a_peer_id` (all five M1 rows PASS)

@@ -120,7 +120,9 @@ let v1 ~check (p : Peer.t) port =
   rowv ~check "V1g ... and nothing is stored for it" (b (stored ed_long)) "false";
   row ~check "V1g configure ANTECEDENT: peer_pattern = X canonical" (conf xi) (200, "");
   rowv ~check "V1h the 31-byte Ed25519 value is < 46 chars (under is_peer_id's floor)" (b (String.length ed_short < 46)) "true";
-  row ~check "V1h configure: peer_pattern = Ed25519 identity, 31-byte digest (under the floor; R5)" (conf ed_short) (400, "invalid_request")
+  (* RE-POINTED 2026-10-05 (post-0.8.3.24 rev 1 X-7, = X7b): is_peer_id's floor is no
+     longer asked at configure; the value decodes, so step 4. Was invalid_request. *)
+  row ~check "V1h configure: peer_pattern = Ed25519 identity, 31-byte digest (decodes; X-7 step 4)" (conf ed_short) (400, "unsupported_key_type")
 
 (* ── V-2 / V-3 / V-4 -- the grant loops ──────────────────────────────────── *)
 let echo = "system/handler/system/validate/echo"

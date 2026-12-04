@@ -114,7 +114,8 @@ final class OneFormTests: XCTestCase {
             ("Ed448 SHA-256 form (its canonical)", ed448, true),
             ("Ed448 identity form", ed448id, false),
             ("reserved key_type 0x04", reserved, false),
-            ("experimental key_type 0xFE", experimental, false),
+            // post-0.8.3.24 rev 1 X-5: allocated is §1.5's table, 0xFE included (was false).
+            ("experimental key_type 0xFE, declared form", experimental, true),
             ("empty digest (does not decode, section 7.4)", empty, false),
             ("not Base58", "0OIl", false),
             ("*", "*", false),

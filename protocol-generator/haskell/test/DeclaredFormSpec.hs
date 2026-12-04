@@ -71,9 +71,11 @@ spec = describe "Q-3 / P-3: §5.4's guard reads the DECLARED form (§1.5's canon
   it "has_declared_form is exactly 0x01-0x0A and 0xFE" $
     [kt | kt <- [0 .. 300], hasDeclaredForm kt] `shouldBe` ([0x01 .. 0x0A] ++ [0xFE])
 
-  it "is_canonical_peer_id does NOT change (allocated = 0x01-0x03; 0xFE and 0x00 are not peer-ids)" $
+  -- RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-5): allocated is §1.5's
+  -- non-Reserved codes (0x01-0x03, 0xF0-0xFE), so a declared-form 0xFE id IS a peer-id.
+  it "is_canonical_peer_id: allocated = 0x01-0x03 and 0xF0-0xFE (X-5) — 0xFE in its declared form is a peer-id; 0x00, 0x0B and a wrong hash_type are not" $
     map isCanonicalPeerIdT [foreignEd25519, seg 0xFE 0x01, goFixture, seg 0x0B 0x01, seg 0x01 0x01]
-      `shouldBe` [True, False, False, False, False]
+      `shouldBe` [True, True, False, False, False]
 
   mapM_
     ( \(r, s, passes) ->

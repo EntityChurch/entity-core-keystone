@@ -57,7 +57,10 @@ func TestQ8PolicyPatternForms(t *testing.T) {
 		{"the empty string", "", 400, "invalid_request"},
 		{"Base58 that does not decode (one char)", "z", 400, "invalid_request"},
 		{"default", "default", 200, ""},
-		{"a valid hex form", strings.Repeat("ab", 33), 200, ""},
+		// RE-POINTED by post-0.8.3.24 rev 1 X-1 (2026-10-05): the hex form is `00` + 64
+		// lowercase hex; "ab"×33 was STORED here as "a valid hex form".
+		{"a valid hex form (00 + 64 hex)", "00" + strings.Repeat("ab", 32), 200, ""},
+		{"66 lowercase hex not 00-prefixed", strings.Repeat("ab", 33), 400, "invalid_request"},
 	} {
 		params := mustEntity("system/capability/policy-entry", cbor.NewMap(
 			cbor.Entry("peer_pattern", cbor.Text(r.pattern)), cbor.Entry("grants", valList())))

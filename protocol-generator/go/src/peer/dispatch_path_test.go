@@ -2,9 +2,9 @@ package peer
 
 // Cohort reconciliation (2026-10-02) of SWEEP-RECIPE-0.8.3.20-to-0.8.3.23, R1 —
 // §1.4 dispatch_path / §6.5: inbound wire dispatch runs the FULL
-// validate_absolute_path on the canonicalized uri path, AFTER verify_request (an
-// unauthenticated request keeps its 401) and BEFORE the peer_id check and handler
-// resolution; an error is 400 invalid_path.
+// validate_absolute_path on the canonicalized uri path, BEFORE the peer_id check and
+// handler resolution; an error is 400 invalid_path. (It ran AFTER verify_request until
+// post-0.8.3.24 rev 1 X-2, 2026-10-05: now before it, in every connection state.)
 //
 // BEFORE (driven): `/foo/system/tree` answered 404 handler_not_found — runChain
 // consumed only NEVER_MATCH and the 0.8.3.21 form arm, so a first segment that is
@@ -69,9 +69,12 @@ func TestReconWireDispatchPathIsValidated(t *testing.T) {
 	}
 }
 
-// An UNAUTHENTICATED request keeps its 401: validate_absolute_path runs after
-// verify_request, so it is not a pre-authentication oracle on the path.
-func TestReconWireUnauthenticatedInvalidPathKeeps401(t *testing.T) {
+// An UNAUTHENTICATED (unsigned) request on an established connection with an invalid
+// path: RE-POINTED by post-0.8.3.24 rev 1 X-2 (2026-10-05). The address is read before
+// verify_request in every state, so it is 400 invalid_path; it was 401 ("validate_
+// absolute_path runs after verify_request"). The path is a property of the frame —
+// no authentication state makes it valid.
+func TestReconWireUnauthenticatedInvalidPathIs400(t *testing.T) {
 	_, _, cc, done := reconWirePeer(t)
 	defer done()
 	for _, uri := range []string{"/foo/system/tree", "./system/tree"} {
@@ -80,8 +83,8 @@ func TestReconWireUnauthenticatedInvalidPathKeeps401(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: no response", uri)
 		}
-		if s := ResponseStatus(r); s != 401 {
-			t.Errorf("unauthenticated %s: %d %q, want 401", uri, s, responseCode(r))
+		if s, c := ResponseStatus(r), responseCode(r); s != 400 || c != "invalid_path" {
+			t.Errorf("unauthenticated %s: %d %q, want 400 invalid_path", uri, s, c)
 		}
 	}
 }

@@ -110,24 +110,39 @@ extension Capability {
         return nil
     }
 
-    /// §6.2 `configure`'s Base58 `peer_pattern` (post-0.8.3.23 proposal P-8): admitted only
-    /// when it is a peer-id — Base58, `is_peer_id`'s ≥ 46 floor, and
-    /// `is_canonical_peer_id`. A value that fails `is_peer_id` (not Base58, or SHORTER
-    /// than 46), or does not decode, is none of §6.2's three forms: 400 `invalid_request`.
-    /// One that IS a peer-id and decodes (§7.4) in a form §1.5 does not admit is 400
-    /// `unsupported_key_type`. `nil`: admitted. The caller has already admitted `default`
-    /// and the 66-hex form (the hex test runs first, so a 66-char string valid in both
-    /// alphabets is the hex form).
+    /// §6.2 `configure`'s `peer_pattern` classification, in the ONE stated order
+    /// (post-0.8.3.24 proposal rev 1, X-7 "Classification order [MUST]"); the first step
+    /// that applies decides. `nil`: admitted (stored).
     ///
-    /// Q-R R5 (2026-10-03): a short Base58 value that decodes canonically (input
-    /// `Base58([0x01,0x00,0xAA,0xBB])`) was 400 `unsupported_key_type` here — it is
-    /// `invalid_request`, because it fails `is_peer_id` and so is no form at all.
-    static func policyPeerPatternRefusal(_ pattern: String) -> (status: UInt64, code: String)? {
-        guard isPeerID(pattern), (try? PeerID.parse(pattern)) != nil else {
-            return (400, "invalid_request")
+    ///   1. the literal `default`                         → the default entry
+    ///   2. `is_canonical_peer_id(p)` (§5.2)              → the Base58 form
+    ///   3. non-empty, every char a lowercase hex digit   → the hex form iff `00` + 64 hex
+    ///      (X-1: the identity hash is a FLOOR hash on every home, §4.5a item 1a — 66 chars,
+    ///      never derived from the active `content_hash_format`), else 400 invalid_request
+    ///   4. `decode_peer_id(p)` (§7.4) decodes            → 400 unsupported_key_type
+    ///   5. anything else                                 → 400 invalid_request
+    ///
+    /// `is_peer_id`'s 46-character floor is a path-segment pre-filter (§5.4) and is NOT
+    /// asked here (X-7). BEFORE this sweep (the post-0.8.3.23 P-8 / Q-R R5 shape): hex was
+    /// tested first as "any 66 lowercase hex" (so `01`+64 hex was STORED), then `is_peer_id`
+    /// gated the Base58 arm — a 44-char `Base58(01 00 ‖ 31 B)` or `Base58([01,00,AA,BB])` was
+    /// `invalid_request` (now step 4, `unsupported_key_type`), and `"ab"×49` (98 hex chars,
+    /// valid Base58 too) decoded and was `unsupported_key_type` (now step 3, `invalid_request`).
+    static func policyPeerPatternRefusal(_ p: String) -> (status: UInt64, code: String)? {
+        if p == "default" { return nil }                                          // 1
+        if isCanonicalPeerID(p) { return nil }                                    // 2
+        if !p.isEmpty, p.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) {
+            return isFloorIdentityHex(p) ? nil : (400, "invalid_request")         // 3
         }
-        if isCanonicalPeerID(pattern) { return nil }
-        return (400, "unsupported_key_type")
+        if (try? PeerID.parse(p)) != nil { return (400, "unsupported_key_type") } // 4
+        return (400, "invalid_request")                                           // 5
+    }
+
+    /// §6.2's hex form as amended (post-0.8.3.24 proposal rev 1, X-1): `00` (ECFv1-SHA-256,
+    /// the floor) followed by 64 lowercase hex digits — 66 in all — on every home. The
+    /// caller has already established every character is lowercase hex.
+    static func isFloorIdentityHex(_ p: String) -> Bool {
+        p.utf8.count == 66 && p.hasPrefix("00")
     }
 
     /// §4.6 step 3, identity binding: `presented` is the peer-id derived from `publicKey`

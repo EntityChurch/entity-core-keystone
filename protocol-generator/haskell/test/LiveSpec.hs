@@ -240,9 +240,11 @@ reqTo :: Text -> Envelope
 reqTo rid =
   Envelope (makeExecute rid "system/validate/echo" "echo" (makeEntity "primitive/any" (VMap [])) Nothing (BS.replicate 33 0) Nothing) []
 
-isTimedOut, isReply :: OutboundResult -> Bool
+isTimedOut, isReply, isBroken :: OutboundResult -> Bool
 isTimedOut OutTimedOut = True
 isTimedOut _ = False
+isBroken OutBroken = True
+isBroken _ = False
 isReply (OutReply _) = True
 isReply _ = False
 
@@ -296,6 +298,16 @@ spec = do
         (t1 - t0 >= 0.25 && t1 - t0 < 3) `shouldBe` True
         pendingN `shouldReturn` 0
 
+    -- X-10 (post-0.8.3.24 rev 1): a reentry connection that closes before the reply is
+    -- OutBroken (dispatch-outbound answers 503 connection_broken, §6.12), not the
+    -- seam-absent OutUnavailable (503 service_unavailable). PLANT X10p: fold the two.
+    it "(X10) a call whose remote closes before answering -> OutBroken, and its pending entry is gone" $
+      withSeam $ \remote send pendingN -> do
+        _ <- forkIO (threadDelay 100000 >> close remote)
+        r <- timeout bound (send Nothing (reqTo "closed"))
+        fmap isBroken r `shouldBe` Just True
+        pendingN `shouldReturn` 0
+
     -- PLANT H3: one CONNECTION-WIDE timer (the first deadline registered governs
     -- every request on the connection).
     it "(T2) two staggered deadlines on ONE connection resolve independently: first expires, second answered" $
@@ -319,7 +331,7 @@ spec = do
         fmap isReply b `shouldBe` Just True
 
     -- PLANT H4: ignore deadline_ms in the handler. PLANT H5: report expiry as
-    -- no_outbound_seam.
+    -- the seam-unavailable code (service_unavailable since X-10; was no_outbound_seam).
     it "(H) dispatch-outbound with deadline_ms to a caller that never answers -> 503 recv_timeout near D" $
       withLive $ \h sock -> do
         t0 <- getMonotonicTime

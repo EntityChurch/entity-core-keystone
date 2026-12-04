@@ -1090,7 +1090,7 @@ let r_h ~check =
     (call (Some (Cbor.Uint 250L)) = (200, "") && !seen = Some 0.25 && not !plain_used);
   check "R-h ANTECEDENT: absent deadline_ms -> today's behaviour (the plain seam)"
     (call None = (200, "") && !plain_used && !seen = None);
-  (* PLANT H6: map expiry to 503 no_outbound_seam. *)
+  (* PLANT H6: map expiry to the no-seam code (503 service_unavailable since X-10). *)
   check "R-h expiry surfaces as 503 recv_timeout"
     (call ~expire:true (Some (Cbor.Uint 250L)) = (503, "recv_timeout"))
 
@@ -1308,10 +1308,13 @@ let r_f ~check =
      hello f
      && (let a, included = auth_with conn ~sign:false ~set:[ ("peer_id", Cbor.Text ht7f) ] () in
          run ~op:(op "authenticate") ~included f a = (401, "authentication_failed")));
-  check "R-m hello peer_id with a 31-byte identity digest -> 400 invalid_request (does not decode)"
+  (* RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-6): a wrong-length digest
+     DECODES (§7.4); at hello it is step 7. Was 400 invalid_request (step 4). PLANT M3's
+     successor is X6p (restore the length test in decode_peer_id). *)
+  check "R-m hello peer_id with a 31-byte identity digest -> 400 unsupported_key_type (decodes; step 7, X-6)"
     (let short = Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = String.make 31 '\x07' } in
      run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text short) ] ())
-     = (400, "invalid_request"))
+     = (400, "unsupported_key_type"))
 
 (* ── R-n, R-o, R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) ─────────────────────────
    R-n (0.8.3.17) is an AUDIT: §6.3 check_path_permission over a null or

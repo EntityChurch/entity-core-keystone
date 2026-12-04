@@ -12,9 +12,17 @@
 //
 // PLANTS (each must redden a named row):
 //   I1 no check → testQ4ResponseHelloWithoutTimestampFailsTheDial (the omit row succeeds)
+//   X4p accept any DECODING response peer_id (the pre-X-4 predicate)
+//       → testX4NonCanonicalResponsePeerIDFailsTheDial (X4a, X4b)
+//
+// X-4 of SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1.md (post-0.8.3.24 proposal rev 1): the
+// response hello's `peer_id` is a `peer_id` field, so §1.5's form rule binds it — a value
+// `is_canonical_peer_id` rejects fails the handshake (close, no frame). BEFORE: any value that
+// decoded was accepted and recorded as the remote identity (X4a/X4b dialled on).
 
 import XCTest
 import Foundation
+import Crypto
 @testable import EntityCoreProtocol
 
 final class InitiatorHelloTests: XCTestCase {
@@ -62,9 +70,9 @@ final class InitiatorHelloTests: XCTestCase {
         return (dial, after)
     }
 
-    func helloData(timestamp: CBORValue?) -> [(String, CBORValue)] {
+    func helloData(timestamp: CBORValue?, peerID: String? = nil) -> [(String, CBORValue)] {
         var f: [(String, CBORValue)] = [
-            ("peer_id", .text(responderID.peerID)),
+            ("peer_id", .text(peerID ?? responderID.peerID)),
             ("nonce", .bytes([UInt8](repeating: 0x11, count: 32))),
             ("protocols", .array([.text("entity-core/1.0")])),
             ("hash_formats", .array([.text("ecfv1-sha256")])),
@@ -123,5 +131,32 @@ final class InitiatorHelloTests: XCTestCase {
         XCTAssertNotNil(PeerClient.helloResponseDefect(try result(helloData(timestamp: .uint(1)).filter { $0.0 != "nonce" })))
         XCTAssertNotNil(PeerClient.helloResponseDefect(try result(helloData(timestamp: .uint(1)).filter { $0.0 != "protocols" })))
         XCTAssertNotNil(PeerClient.helloResponseDefect(try result(helloData(timestamp: .uint(1)) + [("compression", .text("x"))])))
+    }
+
+    // MARK: - X-4 — the initiator refuses a response hello whose peer_id is not canonical
+
+    // PLANT X4p (X4a, X4b).
+    func testX4NonCanonicalResponsePeerIDFailsTheDial() async throws {
+        let long = PeerID(keyType: 0x01, hashType: 0x00, digest: [UInt8](repeating: 0x5c, count: 33)).format()
+        let sha = PeerID(keyType: 0x01, hashType: 0x01, digest: Array(SHA256.hash(data: responderID.publicKey))).format()
+        var failures: [String] = []
+        for (id, what, p) in [("X4a", "Base58(01 00 ‖ 33 B)", long), ("X4b", "Ed25519 SHA-256-form", sha)] {
+            let (dial, after) = try await dialAgainst(helloData(timestamp: .uint(0), peerID: p))
+            var dialed = "failed"
+            if case .success = dial { dialed = "SUCCEEDED" }
+            if case let .failure(e) = dial, e as? HandshakeError != .helloResponseRejected("peer_id is not a canonical peer-id") {
+                dialed = "failed with \(e)"
+            }
+            print("X-ROW | \(id) | response hello peer_id \(what) | dial \(dialed), after \(after)")
+            if dialed != "failed" || after != .closed { failures.append("\(id) \(what): dial \(dialed), after \(after) — want failed, closed") }
+        }
+        XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
+    // X4c control: a canonical response peer_id → the initiator proceeds to authenticate.
+    func testX4cCanonicalResponsePeerIDProceeds() async throws {
+        let (_, after) = try await dialAgainst(helloData(timestamp: .uint(0), peerID: responderID.peerID))
+        print("X-ROW | X4c | response hello peer_id canonical | after \(after)")
+        XCTAssertEqual(after, .frame("authenticate"))
     }
 }

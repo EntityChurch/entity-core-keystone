@@ -22,6 +22,8 @@
 --   R4 unreadable AND a non-canonical @peers@ in one request: readability first.
 --   R5 a Base58 @peer_pattern@ that decodes canonically but is < 46 chars fails
 --      is_peer_id: none of the three forms, 400 invalid_request. (was: STORED, 200)
+--      AMENDED by post-0.8.3.24 rev 1 X-7: no is_peer_id floor at configure; the
+--      value decodes and is not canonical (V-1), so 400 unsupported_key_type.
 --   R6 an unreadable dimension the dispatch never consults still makes the grant
 --      satisfy nothing — readability per grant, up front. (was: a grant with an
 --      unreadable @peers@ admitted listing entries, where only check_path_permission
@@ -252,11 +254,14 @@ spec = describe "Q-R: the post-first-port reconciliation (R1-R8), over the wire"
       ]
 
   describe "R5 a Base58 peer_pattern that decodes canonically but is shorter than 46 chars" $
-    it "R5 configure: fails is_peer_id -> 400 invalid_request (control: the full canonical id -> 200)" $ do
+    -- RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-7): is_peer_id's floor is
+    -- not used at configure; the value decodes (§7.4) and is not canonical (a 4-byte
+    -- Ed25519 digest, V-1), so it is step 4's 400 unsupported_key_type (was invalid_request).
+    it "R5 configure: a short decoding non-canonical value -> 400 unsupported_key_type (X-7 step 4; control: the full canonical id -> 200)" $ do
       T.length shortCanonical < 46 `shouldBe` True
       a <- configurePattern shortCanonical
       b <- configurePattern (idPeerId helloIdentity)
-      (a, b) `shouldBe` (Answer 400 "invalid_request" "pp", Answer 200 "" "pp")
+      (a, b) `shouldBe` (Answer 400 "unsupported_key_type" "pp", Answer 200 "" "pp")
 
   describe "R6 an unreadable dimension the dispatch never consults: the grant satisfies nothing" $ do
     it "R6 go's input {handlers *, operations *, resources: 7}, resource-less -> 403 (control: resources readable -> 200)" $ do

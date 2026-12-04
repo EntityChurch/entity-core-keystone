@@ -4,8 +4,10 @@ package peer
 // establishment is 400 invalid_path (the post-0.8.3.23 proposal's P-5; operator
 // accepted 2026-10-03). A pre-establishment non-connect EXECUTE whose canonicalized
 // path fails validate_absolute_path → 400 invalid_path, evaluated before
-// authentication and before the foreign-namespace row. Established: verify_request
-// first (401 stays 401), then invalid_path. DRIVEN OVER A SOCKET.
+// authentication and before the foreign-namespace row. Established: SINCE
+// post-0.8.3.24 rev 1 X-2 (2026-10-05) the address is read before verify_request there
+// too, so an invalid path with a bad signature is 400 invalid_path (it was 401).
+// DRIVEN OVER A SOCKET.
 //
 // BEFORE (2026-10-03, HEAD in a scratch copy): pre-establishment `/foo/system/tree` and
 // the SHA-256-form first segment answered 401 authentication_failed — the keystone's
@@ -13,7 +15,7 @@ package peer
 //
 // PLANTS (each must redden TestQ5InvalidPathPreEstablishment):
 //   P5a the invalid-path test below the verdict on pre-est → row 1 goes 401
-//   P5b the pre-est arm also applied established           → the bad-signature row goes 400
+//   P5b (retired by X-2: the arm now applies in every state; X2p is its inverse)
 
 import (
 	"net"
@@ -72,7 +74,7 @@ func TestQ5InvalidPathPreEstablishment(t *testing.T) {
 	if err := cc.Handshake(me); err != nil {
 		t.Fatal(err)
 	}
-	// A BAD SIGNATURE on an invalid path: verify_request answers first — 401.
+	// A BAD SIGNATURE on an invalid path: the address answers first — 400 invalid_path (X-2).
 	badSig := func(uri string) Envelope {
 		exec := MakeExecute(cc.nextRequestID(), uri, "get", EmptyParams(),
 			withAuthor(me.IdentityHash()), withCapability(cc.capability.Hash))
@@ -93,8 +95,8 @@ func TestQ5InvalidPathPreEstablishment(t *testing.T) {
 		return r
 	}
 	for _, uri := range []string{"/foo/system/tree", "/" + sha256Form(responder.identity) + "/system/tree"} {
-		if r := badSig(uri); ResponseStatus(r) != 401 || responseCode(r) != "authentication_failed" {
-			t.Errorf("established, bad signature, invalid path %s: %d %q, want 401 authentication_failed", uri, ResponseStatus(r), responseCode(r))
+		if r := badSig(uri); ResponseStatus(r) != 400 || responseCode(r) != "invalid_path" {
+			t.Errorf("established, bad signature, invalid path %s: %d %q, want 400 invalid_path (X-2)", uri, ResponseStatus(r), responseCode(r))
 		}
 		// valid signature, same invalid path → 400 invalid_path
 		if r, ok := cc.Execute(me, uri, "get", EmptyParams()); !ok || ResponseStatus(r) != 400 || responseCode(r) != "invalid_path" {

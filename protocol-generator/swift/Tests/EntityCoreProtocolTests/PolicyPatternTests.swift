@@ -30,20 +30,22 @@ final class PolicyPatternTests: XCTestCase {
             ("canonical Ed25519", other.peerID, 200, nil),
             ("Ed25519 SHA-256 form", sha, 400, "unsupported_key_type"),
             ("go fixture 0x00/0x38 (decodes)", "1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z", 400, "unsupported_key_type"),
-            ("0xFE/0x01 (decodes, not allocated here)", PeerID(keyType: 0xFE, hashType: 0x01,
-                                                             digest: [UInt8](repeating: 7, count: 32)).format(), 400, "unsupported_key_type"),
+            // post-0.8.3.24 rev 1 X-5: a declared-form 0xFE id is a peer-id on every peer, so
+            // it is STORED (was 400 unsupported_key_type, "not allocated here").
+            ("0xFE/0x01 32 B (declared form — X-5)", PeerID(keyType: 0xFE, hashType: 0x01,
+                                                             digest: [UInt8](repeating: 7, count: 32)).format(), 200, nil),
             ("partial prefix 00abc*", "00abc*", 400, "invalid_request"),
             ("a/b", "a/b", 400, "invalid_request"),
             ("empty string", "", 400, "invalid_request"),
             ("Base58 that does not decode (truncated varint)", Base58.encode([0x80]), 400, "invalid_request"),
             ("Base58 that does not decode (empty digest)", Base58.encode([0x01, 0x00]), 400, "invalid_request"),
-            // Q-R R5 (2026-10-03): a SHORT Base58 value decoding as 0x01/0x00 with a 2-byte
-            // digest passes `is_canonical_peer_id` but fails `is_peer_id` (≥ 46), so it is
-            // none of §6.2's three forms: 400 invalid_request. This row pinned
-            // `unsupported_key_type` until the reconciliation (the first port's reading).
-            ("short Base58 decoding as 0x01/0x00 (2-byte digest)", Base58.encode([0x01, 0x00, 0xAA, 0xBB]), 400, "invalid_request"),
+            // A SHORT Base58 value decoding as 0x01/0x00 with a 2-byte digest: post-0.8.3.24
+            // rev 1 X-7 step 4 (decodes, not canonical) → 400 unsupported_key_type; is_peer_id's
+            // 46 floor is not asked at configure. Q-R R5 (2026-10-03) had pinned
+            // invalid_request here (the floor); the first port had unsupported_key_type.
+            ("short Base58 decoding as 0x01/0x00 (2-byte digest)", Base58.encode([0x01, 0x00, 0xAA, 0xBB]), 400, "unsupported_key_type"),
             ("default", "default", 200, nil),
-            ("66-hex identity-hash form", Hex.encode(other.identityHash), 200, nil),
+            ("66-hex identity-hash form (00 + 64 hex)", Hex.encode(other.identityHash), 200, nil),
             ("hex, uppercase (none of the forms)", Hex.encode(other.identityHash).uppercased(), 400, "invalid_request"),
         ]
     }

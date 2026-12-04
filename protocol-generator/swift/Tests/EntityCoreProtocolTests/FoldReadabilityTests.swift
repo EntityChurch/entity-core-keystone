@@ -234,9 +234,10 @@ final class FoldReadabilityTests: XCTestCase {
             }
             check(&f, "V1g", "peer_pattern Ed25519 33 B", try await mint(client, "configure", [mintGrant], pattern: ed25519Long), (400, "unsupported_key_type"))
             check(&f, "V1g", "peer_pattern canonical id (control)", try await mint(client, "configure", [mintGrant], pattern: other.peerID), (200, ""))
-            // V1h: the short value at peer_pattern fails is_peer_id → invalid_request (R5);
-            // the same value in `peers` (V1b above) is unsupported_key_type. Report §4.
-            check(&f, "V1h", "peer_pattern Ed25519 31 B (44 chars)", try await mint(client, "configure", [mintGrant], pattern: ed25519Short), (400, "invalid_request"))
+            // V1h: the short value at peer_pattern. Was invalid_request (is_peer_id's floor, R5);
+            // post-0.8.3.24 rev 1 X-7 step 4 makes it unsupported_key_type, the same code as in
+            // `peers` (V1b above) — the split this row reported is closed (= X7b).
+            check(&f, "V1h", "peer_pattern Ed25519 31 B (44 chars)", try await mint(client, "configure", [mintGrant], pattern: ed25519Short), (400, "unsupported_key_type"))
         }
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
@@ -344,6 +345,9 @@ final class FoldReadabilityTests: XCTestCase {
     }
 
     // MARK: - V-5 — a hex peer_pattern is the ACTIVE content_hash_format's length
+    // (SUPERSEDED by post-0.8.3.24 proposal rev 1 X-1: the hex form is `00` + 64 hex on every
+    // home, never sized by the active format. Both rows still hold on this SHA-256-only peer;
+    // AddressFloorTests X1a–X1c carry the rule now.)
 
     // PLANT V5p (V5a).
     func testV5HexPeerPatternIsTheActiveLength() async throws {

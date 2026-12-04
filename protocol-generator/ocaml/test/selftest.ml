@@ -687,6 +687,9 @@ let () =
   (* the same recipe's Q-R (2026-10-03): the reconciliation after the first port, R1-R8. *)
   M1_qr.qr ~check;
   M1_v24.v24 ~check;
+  (* SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1 (2026-10-05): X-1, X-5, X-6, X-7,
+     X-10 built; X-2, X-3, X-9 verified. *)
+  M1_post24.x25 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -744,8 +747,17 @@ let () =
      (no relaxation rescues an unreadable grant), V-5 5 (hex peer_pattern length; row
      only). Re-pointed, count unchanged: m1_sweep23's "derive_peer_id(Ed25519, a 40-byte
      key)" row (0.8.3.24: that digest names no key).
+     989 = 872 + 117 (2026-10-05, SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1, the
+     post-0.8.3.24 proposal draft rev 1, test/m1_post24.ml): X-1 8 (hex peer_pattern is
+     00 + 64 hex), X-5 30 (0xFE allocated by the table; refused only at hello /
+     authenticate), X-6 12 (a wrong-length peer_id decodes; step 7), X-7 28 (configure's
+     classification order), X-2/X-3 13 (address before verify_request in every state),
+     X-9 21 (codec + wire), X-10 5 (generic 503 service_unavailable, connection_broken).
+     X-4 none (no initiator). Re-pointed, count unchanged: R-m's 31-byte hello row, R-u's
+     0xFE row, Q-3's is_canonical row, Q-5's two established bad-signature rows, Q-8's
+     0xFE / "1"x46 / short rows, Q-R R5's three rows, V1h.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 872 in
+  let floor = 989 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

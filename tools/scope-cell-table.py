@@ -156,6 +156,7 @@ class Cell:
     dead_reason: str = ""
     ruled: str = "yes"
     note: str = ""
+    collapsed: str = ""  # non-empty: the cell selects no matcher arm; names the one outcome
     vectors: list[str] = field(default_factory=list)
 
     @property
@@ -254,6 +255,14 @@ def classify(c: Cell) -> None:
     # operand: a non-canonical first path segment fails `validate_absolute_path` (§5.4),
     # which is the NEVER_MATCH operand, and `operations` carries no peer-ids.
     if dim == "peers" and op in ("trailing/*", "path-form string"):
+        # 0.8.3.24: these values make the GRANT unreadable, and `grant_readable` runs before
+        # any dimension is matched -- at L1 (§5.2 check_permission / check_grant_covers) and,
+        # through `grant_subset` (§5.6, both operands), at L3 and L4. So the cell selects no
+        # matcher arm at all: every one answers "covers nothing, covered by nothing". It is a
+        # REDUCTION, not a dead cell (the input is reachable) and not a live one (it has one
+        # outcome, shared by all twelve). go's 2026-10-05 -c §3 named L1/L4; L3 is the same
+        # call. The notes below are kept for the history of each cell.
+        c.collapsed = "grant_readable = false (0.8.3.24): covers nothing, covered by nothing"
         if L == "L1":
             c.note = (c.note + " · " if c.note else "") + (
                 "0.8.3.21: unreadable (§5.2 peers_scope_readable) -- the grant satisfies NO "
@@ -347,6 +356,7 @@ def reduction() -> list[tuple[str, int, str]]:
     s2 = s1 - n_layers * len(id_dims) * max_pol * (max_op - len(OPERANDS["id"]))
     s3 = s2 - max_pol * len(OPERANDS["id"])  # L2 drops `peers`
     s4 = len(build())  # polarity is per-pair, not max
+    s5 = s4 - sum(1 for c in build() if c.collapsed)  # one readability outcome, not N arms
 
     rows = [
         ("naive product (scope type as a free axis)", s0, "—"),
@@ -354,16 +364,23 @@ def reduction() -> list[tuple[str, int, str]]:
         ("id-scope has no /*/ and no NEVER_MATCH (§5.2)", s2 - s1, "never canonicalizes"),
         ("L2 consults 3 dimensions, not 4", s3 - s2, "check_path_permission"),
         ("only (L1,resources) has 4 arms; the rest 2", s4 - s3, "set-shaped subject"),
+        (
+            "peers `trailing/*`/path-form select grant_readable=false (0.8.3.24)",
+            s5 - s4,
+            "one outcome, L1/L3/L4",
+        ),
     ]
     for label, n, _ in rows[1:]:
         assert n != 0, f"reduction {label!r} removes nothing -- stale rule"
     assert s4 == len(build()), "reduction does not close"
+    assert s5 == len([c for c in build() if not c.collapsed]), "readability reduction does not close"
     return rows
 
 
 def main() -> int:
     cells = build()
-    live = [c for c in cells if c.reachable]
+    collapsed = [c for c in cells if c.collapsed]
+    live = [c for c in cells if c.reachable and not c.collapsed]
     dead = [c for c in cells if not c.reachable]
     covered = [c for c in live if c.vectors]
     defects = [c for c in live if c.ruled == "DEFECT"]
@@ -375,6 +392,7 @@ def main() -> int:
         print()
         print(f"enumerated cells          {len(cells)}")
         print(f"  excluded by construction{'':2}{len(dead)}")
+        print(f"  collapsed (one outcome) {len(collapsed)}")
         print(f"  live                    {len(live)}")
         print(f"    with a named vector   {len(covered)}")
         print(f"    UNMEASURED            {len(live) - len(covered)}")
@@ -398,6 +416,12 @@ def main() -> int:
             f"| `{c.cid}` | {c.layer.key} | `{c.layer.fn.split(' ')[0]}` | {c.dim} | "
             f"{c.stype} | {c.polarity} | `{c.operand}` | {c.layer.frame} | {c.ruled} | {v} |"
         )
+    if collapsed and "--gaps" not in sys.argv:
+        print(
+            f"\n**Collapsed — {len(collapsed)} cells select no matcher arm "
+            f"({collapsed[0].collapsed}):**\n"
+        )
+        print(", ".join(f"`{c.cid}`" for c in collapsed))
     if dead:
         print("\n**Structurally dead — needs deleting, not a vector:**\n")
         for c in dead:

@@ -232,4 +232,4 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
     ok' <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/validate/echo" "echo") Nothing
     no <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/tree" "put") Nothing
     ((rStatus ok', rCode ok'), (rStatus no, rCode no))
-      `shouldBe` ((503, Just "no_outbound_seam"), (403, Just "capability_denied"))
+      `shouldBe` ((503, Just "service_unavailable"), (403, Just "capability_denied"))

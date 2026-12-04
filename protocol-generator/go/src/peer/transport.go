@@ -456,7 +456,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 
 // helloMeetsDeclarations is §3.8's hello declaration applied to a RECEIVED response
 // hello — the same membership the responder's step 4 enforces on a request hello: the
-// entity type; `peer_id` a text that decodes; `nonce` bytes; `protocols` a non-empty
+// entity type; `peer_id` a text that is a canonical peer-id (X-4); `nonce` bytes; `protocols` a non-empty
 // text array; `timestamp` a primitive/uint (required, value never refused); and each
 // optional list (`hash_formats`, `key_types`, `compression`, `encryption`) a text
 // array where present. It returns the first field that fails.
@@ -466,7 +466,12 @@ func helloMeetsDeclarations(h Entity) (string, bool) {
 	}
 	if pid, ok := h.Text("peer_id"); !ok {
 		return "peer_id", false
-	} else if _, ok := peerIDDecodes(pid); !ok {
+	} else if !isCanonicalPeerID(pid) {
+		// §4.7 + §1.5's form rule (post-0.8.3.24 proposal rev 1, X-4): the response's
+		// peer_id is a `peer_id` field, so one that is_canonical_peer_id rejects fails
+		// the handshake — a wrong digest length, the SHA-256 form of an Ed25519 key.
+		// BEFORE (2026-10-05): only "decodes" was asked, so Base58(01 00 ‖ 33 B) was
+		// recorded as the remote identity.
 		return "peer_id", false
 	}
 	if _, ok := h.Bytes("nonce"); !ok {

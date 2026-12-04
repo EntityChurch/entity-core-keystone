@@ -1067,7 +1067,8 @@ def ruBoth (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List Str
 
 /-- dispatch-outbound through the REAL dispatch, its own grant re-minted (signed, so R-d
 admits it) with `peers` = `incl`, ambient arm, target on `zSelf`. A gate that passes
-reaches the seam, which this unit has none of: 503 no_outbound_seam. -/
+reaches the seam, which this unit has none of: 503 service_unavailable (X-10; was
+no_outbound_seam until 2026-10-05). -/
 def ruOutbound (incl : List String) : IO (Nat × String) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
   let dout := "system/validate/dispatch-outbound"
@@ -1400,12 +1401,13 @@ def rlCases : IO (List (String × Bool × Bool)) := do
 -- ── R-m: a peer_id's code is its key_type AND its hash_type (0.8.3.16) ──────────
 -- §1.5 allocates hash_type 0x00 and 0x01 only; any other is 400 unsupported_key_type —
 -- at §4.7 step 7 for hello, at §4.6 step 3's place (AFTER the signature) for
--- authenticate. 400 invalid_request is kept for a peer_id that does not decode,
--- including a digest of the wrong length for its declared types. Mirrors go's
+-- authenticate. 400 invalid_request is kept for a peer_id that does not decode (§7.4);
+-- a digest of the wrong length DECODES and is step 7 since post-0.8.3.24 rev 1 X-6
+-- (it was invalid_request until 2026-10-05; the row is re-pinned). Mirrors go's
 -- hash_type_test.go. PLANTS:
 --   M1 accept any hash_type that parses            → "R-m hello", "R-m authenticate signed"
 --   M2 refuse the hash_type at authenticate step 0 → "R-m authenticate unsigned"
---   M3 drop the digest-length check                → "R-m digest length"
+--   M3 drop the digest-length check (now in is_canonical_peer_id) → "R-m digest length"
 def rmCases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let ht7f := EntityCore.PeerId.formatPeerId 1 0x7f clientSelf.publicKey
@@ -1423,8 +1425,9 @@ def rmCases : IO (List (String × Bool × Bool)) := do
       aS == (400, "unsupported_key_type"), true),
     ("R-m authenticate unsigned: peer_id hash_type 0x7f -> 401 authentication_failed (signature first)",
       aU == (401, "authentication_failed"), true),
-    ("R-m digest length: hello peer_id with a 31-byte identity digest -> 400 invalid_request (step 4)",
-      d == (400, "invalid_request"), true) ]
+    -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-6 = X6b), not counted: invalid_request -> step 7.
+    ("R-m digest length: hello peer_id with a 31-byte identity digest -> 400 unsupported_key_type (step 7, X-6)",
+      d == (400, "unsupported_key_type"), true) ]
 
 -- ── R-n: check_path_permission on a null/non-capability authority DENIES; the
 -- Level-2 property (§6.3, 0.8.3.17). AUDIT: no code change; these rows pin it.
@@ -1590,7 +1593,7 @@ def rhHandler : IO (List (String × Bool × Bool)) := do
   -- PLANT H5: clamp to the ceiling instead of refusing.
   let rBig ← send (some (.uint 600001))
   let rMax ← send (some (.uint 600000))
-  -- PLANT H6: map expiry to no_outbound_seam.
+  -- PLANT H6: map expiry to the generic 503 (service_unavailable; no_outbound_seam until X-10).
   let (cE, _) ← stubConn .timedOut
   let rE ← send (some (.uint 250)) (some cE)
   -- PLANT H7: do not hand deadline_ms to the seam.
@@ -1604,7 +1607,7 @@ def rhHandler : IO (List (String × Bool × Bool)) := do
     ("R-h (4): deadline_ms above the 600000 ms ceiling -> 400 invalid_params, never clamped",
       rBig == (400, "invalid_params"), true),
     ("R-h (4) antecedent: deadline_ms AT the ceiling is honoured (reaches the seam)",
-      rMax == (503, "no_outbound_seam"), true),
+      rMax == (503, "service_unavailable"), true),
     ("R-h: expiry of the request's deadline -> 503 recv_timeout", rE == (503, "recv_timeout"), true),
     ("R-h: deadline_ms is handed to the seam as the request's deadline",
       rP.1 == 200 && (← seenP.get) == some (some 250), true),
@@ -1972,7 +1975,8 @@ def ruCases : IO (List (String × Bool × Bool)) := do
       ("Ed448 SHA-256 form (its canonical)", isC (pid 2 1 32), true),
       ("Ed448 identity form", isC (pid 2 0 57), false),
       ("reserved key_type 0x04", isC (pid 4 0 32), false),
-      ("experimental key_type 0xFE", isC (pid 0xfe 1 32), false),
+      -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-5): allocated is §1.5's table.
+      ("experimental key_type 0xFE (declared form; X-5)", isC (pid 0xfe 1 32), true),
       ("empty digest (does not decode, §7.4)", isC (pid 1 0 0), false),
       ("not Base58", isC "0OIl", false),
       ("*", isC "*", false) ]
@@ -2110,8 +2114,8 @@ def ruCases : IO (List (String × Bool × Bool)) := do
       iSha == (403, "capability_denied"), true),
     ("R-u inbound dispatch control: caller grant peers [local] -> 200", iCan.1 == 200, true),
     ("R-u PD-2 dispatch: own grant peers [Z SHA-256] -> 403 capability_denied", oSha == (403, "capability_denied"), true),
-    ("R-u PD-2 dispatch control: own grant peers [Z] -> gate passes (503 no_outbound_seam)",
-      oCan == (503, "no_outbound_seam"), true),
+    ("R-u PD-2 dispatch control: own grant peers [Z] -> gate passes (503 service_unavailable)",
+      oCan == (503, "service_unavailable"), true),
     -- PLANT U5.
     ("R-u (7): a resource target under a SHA-256-form first segment fails validate_absolute_path", p7a, false),
     ("R-u (7) antecedent: a resource target under a canonical first segment passes", p7b, true),
@@ -2794,8 +2798,9 @@ def q3Cases : IO (List (String × Bool × Bool)) := do
       ("P-3 antecedent: every segment in the table passes is_peer_id (Base58, >= 46)", lenOk, true),
       ("P-3: has_declared_form is exactly 0x01-0x0A and 0xFE",
         ((List.range 256).filter EntityCore.PeerId.hasDeclaredForm) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFE], true),
-      ("P-3: is_canonical_peer_id is UNCHANGED — 0xFE/0x01 is still not a peer-id there",
-        EntityCore.PeerId.isCanonicalPeerId (q3Pid 0xFE 0x01), false),
+      -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-5): 0xFE/0x01 32 B IS a peer-id now.
+      ("P-3: is_canonical_peer_id — 0xFE/0x01 (its declared form) is a peer-id (X-5)",
+        EntityCore.PeerId.isCanonicalPeerId (q3Pid 0xFE 0x01), true),
       ("P-3: is_canonical_peer_id is UNCHANGED — go's fixture is not a peer-id there",
         EntityCore.PeerId.isCanonicalPeerId q3Fixture, false) ]
   for (w, seg, want) in q3Segs do
@@ -2907,7 +2912,8 @@ def q2Cases : IO (List (String × Bool × Bool)) := do
 -- fresh connection. Established: a hello + signed authenticate on the SAME socket first.
 -- PLANTS:
 --   P5a the invalid-path test below the verdict on pre-est → the unsigned pre-est rows go 401
---   P5b the pre-est arm also applied established           → the established bad-signature rows go 400
+--   P5b (RETIRED 2026-10-05: post-0.8.3.24 rev 1 X-2 makes the address gate every-state, so
+--       what this plant planted is now the rule; the established rows were re-pinned to 400)
 
 /-- `ruFrame` signed by the WRONG key (xSelf), author still clientSelf: verify_request
 refuses it 401. -/
@@ -2960,10 +2966,12 @@ def q5Cases : IO (List (String × Bool × Bool)) := do
     let b ← rxSendRead c2 (← q5FrameBadSig pw uri)
     let g ← rxSendRead c2 (← ruFrame pw uri)
     rows := rows ++ [
-      (s!"P-5 established: UNSIGNED EXECUTE at {w} -> 401 authentication_failed ({rxShow u})",
-        (match u with | some (401, "authentication_failed", _) => true | _ => false), true),
-      (s!"P-5 established: WRONG-KEY signature at {w} -> 401 ({rxShow b})",
-        (match b with | some (401, _, _) => true | _ => false), true),
+      -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-2 = X2c): the address precedes
+      -- verify_request in every state, so 401 -> 400 invalid_path.
+      (s!"P-5/X2c established: UNSIGNED EXECUTE at {w} -> 400 invalid_path ({rxShow u})",
+        (match u with | some (400, "invalid_path", _) => true | _ => false), true),
+      (s!"P-5/X2c established: WRONG-KEY signature at {w} -> 400 invalid_path ({rxShow b})",
+        (match b with | some (400, "invalid_path", _) => true | _ => false), true),
       (s!"P-5 established: valid signed EXECUTE at {w} -> 400 invalid_path ({rxShow g})",
         (match g with | some (400, "invalid_path", _) => true | _ => false), true) ]
   let ok ← rxSendRead c2 (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
@@ -3088,7 +3096,8 @@ def q8Cases : IO (List (String × Bool × Bool)) := do
     [ ("canonical Ed25519", xSelf.peerId, 200, ""),
       ("Ed25519 SHA-256 form", shaForm xSelf, 400, "unsupported_key_type"),
       ("go's 0x00/0x38 fixture (decodes, not a peer-id)", q3Fixture, 400, "unsupported_key_type"),
-      ("0xFE/0x01 (declared form, not allocated here)", q3Pid 0xFE 0x01, 400, "unsupported_key_type"),
+      -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-5 = X5f): 400 unsupported_key_type -> stored.
+      ("0xFE/0x01 (declared form; allocated in §1.5's table, X-5)", q3Pid 0xFE 0x01, 200, ""),
       ("00abc* (partial prefix)", "00abc*", 400, "invalid_request"),
       ("a/b (a slash)", "a/b", 400, "invalid_request"),
       ("\"\" (empty)", "", 400, "invalid_request"),
@@ -3322,13 +3331,16 @@ def qrCases : IO (List (String × Bool × Bool)) := do
     ("Q-R R5 antecedent: the short value decodes as Ed25519 identity-form, is < 46 chars (and, 0.8.3.24, is NOT canonical)",
       (match EntityCore.PeerId.parsePeerId shortPid with | some (1, 0, _) => true | _ => false)
         && shortPid.length < 46 && !EntityCore.PeerId.isCanonicalPeerId shortPid, true),
-    (s!"Q-R R5: configure peer_pattern a short canonical Base58 -> 400 invalid_request (got {rShort.1} {rShort.2})",
-      rShort == (400, "invalid_request"), true),
+    -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-7 step 4): it decodes -> unsupported_key_type.
+    (s!"Q-R R5: configure peer_pattern a short (16 B) Ed25519 Base58 -> 400 unsupported_key_type (got {rShort.1} {rShort.2})",
+      rShort == (400, "unsupported_key_type"), true),
     ("Q-R R5 antecedent: the overlap string is 66-char lowercase hex AND decodes as a NON-canonical Base58 peer-id",
       qrHexBase58.length == 66 && EntityCore.Capability.isPeerId qrHexBase58
         && (EntityCore.PeerId.parsePeerId qrHexBase58).isSome && !EntityCore.PeerId.isCanonicalPeerId qrHexBase58, true),
-    (s!"Q-R R5: configure peer_pattern the hex/Base58 overlap -> the HEX form, admitted 200 and stored (got {rHex.1} {rHex.2})",
-      rHex.1 == 200 && storedHex.isSome, true) ]
+    -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-1 / X-7 step 3): still the HEX arm (it
+    -- wins over the decode), but a hex form is `00` + 64, so "13…" is refused, not stored.
+    (s!"Q-R R5: configure peer_pattern the hex/Base58 overlap -> the HEX arm, not 00+64 -> 400 invalid_request, not stored (got {rHex.1} {rHex.2})",
+      rHex == (400, "invalid_request") && storedHex.isNone, true) ]
   -- ── R6: an unreadable dimension the dispatch never consults still satisfies nothing ──
   let goInput := qrG [("resources", .uint 7)]
   rows := rows ++ [
@@ -3500,7 +3512,8 @@ def qrWire : IO (List (String × Bool × Bool)) := do
 --   V-2 a non-map `constraints`/`allowances` makes the grant unreadable at EVERY site
 --   V-3 ONE `grant_readable` (with the `peers`-value test) at listing and `grant_subset`
 --   V-4 no rescue of an unreadable handler grant by the PD-2 credential relaxation
---   V-5 a hex `peer_pattern` is the ACTIVE format's length (row only)
+--   V-5 a hex `peer_pattern` is the ACTIVE format's length (row only) — superseded by
+--       post-0.8.3.24 rev 1 X-1: `00` + 64 on every home (the rows still hold)
 -- PLANTS (scratch copies, each must turn its rows red):
 --   V1p1 drop the length test from `inDeclaredForm`       → V1a, V1c, V1d, V1g (+ predicate rows)
 --   V1p2 the length test only for hash_type 0x00          → V1e (predicate + the 33-byte path)
@@ -3518,7 +3531,7 @@ def v1Kt (kt ht n : Nat) : String := EntityCore.PeerId.formatPeerId kt ht (ByteA
 
 /-- The dispatch-outbound handler's own grant with `extra` members, re-minted and bound
 (signed), then `dispatch-outbound` to `zSelf` through the real dispatch. A gate that passes
-reaches the seam this unit has none of: 503 no_outbound_seam. -/
+reaches the seam this unit has none of: 503 service_unavailable (X-10). -/
 def v24Outbound (extra : List (Value × Value)) : IO (Nat × String) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
   let dout := "system/validate/dispatch-outbound"
@@ -3650,10 +3663,11 @@ def v24Cases : IO (List (String × Bool × Bool)) := do
       g1 == (400, "unsupported_key_type"), true),
     (s!"V1g configure peer_pattern Ed448 SHA-256-form 33 B -> 400 unsupported_key_type (got {g2.1} {g2.2})",
       g2 == (400, "unsupported_key_type"), true),
-    (s!"V1h configure peer_pattern Ed25519 identity 31 B (< 46) -> 400 invalid_request (got {h1.1} {h1.2})",
-      h1 == (400, "invalid_request"), true),
-    (s!"V1h configure peer_pattern Ed448 SHA-256-form 31 B (< 46) -> 400 invalid_request (got {h2.1} {h2.2})",
-      h2 == (400, "invalid_request"), true) ]
+    -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-7 step 4 = X7b): no is_peer_id floor.
+    (s!"V1h configure peer_pattern Ed25519 identity 31 B (< 46) -> 400 unsupported_key_type (X-7) (got {h1.1} {h1.2})",
+      h1 == (400, "unsupported_key_type"), true),
+    (s!"V1h configure peer_pattern Ed448 SHA-256-form 31 B (< 46) -> 400 unsupported_key_type (X-7) (got {h2.1} {h2.2})",
+      h2 == (400, "unsupported_key_type"), true) ]
   -- V-2 constraints / allowances at every site
   let cases2 : List (String × List (String × Value) × Bool) :=
     [ ("V2a constraints: 7", [("constraints", .uint 7)], false),
@@ -3684,8 +3698,8 @@ def v24Cases : IO (List (String × Bool × Bool)) := do
     (s!"V2c wire: caller grant constraints null -> 200 (got {w2c.1} {w2c.2})", w2c.1 == 200, true),
     (s!"V2e wire PD-2: own grant constraints 7 -> 403 (got {o2a.1} {o2a.2})", o2a == (403, "capability_denied"), true),
     (s!"V2e wire PD-2: own grant allowances \"x\" -> 403 (got {o2b.1} {o2b.2})", o2b == (403, "capability_denied"), true),
-    (s!"V2e wire PD-2 control: own grant peers [*] -> gate passes, 503 no_outbound_seam (got {o2c.1} {o2c.2})",
-      o2c == (503, "no_outbound_seam"), true) ]
+    (s!"V2e wire PD-2 control: own grant peers [*] -> gate passes, 503 service_unavailable (got {o2c.1} {o2c.2})",
+      o2c == (503, "service_unavailable"), true) ]
   -- V-3 the listing site and grant_subset
   let lst (incl : List String) : Bool :=
     checkPathPermission xSelf.peerId "get" "app/x" (rzTok (qrG [("peers", scopeV incl [])])) "system/tree"
@@ -3732,7 +3746,236 @@ def v24Cases : IO (List (String × Bool × Bool)) := do
   rows := rows ++ [
     (s!"V5a configure peer_pattern 98-char lowercase hex (SHA-384 length) -> 400 invalid_request (got {v5a.1} {v5a.2})",
       v5a == (400, "invalid_request"), true),
-    (s!"V5b control: the active format's 66-char hex -> 200 (got {v5b.1} {v5b.2})", v5b.1 == 200, true) ]
+    (s!"V5b control: the floor hex (00+64, X-1) -> 200 (got {v5b.1} {v5b.2})", v5b.1 == 200, true) ]
+  pure rows
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- The post-0.8.3.24 proposal, revision 1 (2026-10-05,
+-- SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1). Normative text: the proposal, read at
+-- entity-core-protocol 49c9055, against spec-data/v0.8.3.24.
+--   X-1 a hex peer_pattern is `00` + 64 lowercase hex on every home
+--   X-5 is_canonical_peer_id reads §1.5's tables (0xFE allocated); unsupported_key_type
+--       binds only at a peer_id field (hello / authenticate)
+--   X-6 a wrong-length peer_id DECODES; at hello it is step 7 (unsupported_key_type)
+--   X-7 configure classifies a peer_pattern in one stated order (no is_peer_id floor)
+--   X-2 (fixed) the address precedes verify_request in EVERY state; X-3, X-9 rows only
+--   X-10 the generic 503 is service_unavailable, a closed seam connection_broken (re-pinned
+--        rows: R-h, R-u, V2e; + 2 X10 rows)
+--   X10p the closed seam back to the generic code            → "X10 ... connection_broken"
+-- PLANTS (scratch copies, each must turn its rows red):
+--   X1p  accept any 66-character lowercase hex             → X1b
+--   X5p1 drop 0xFE from allocatedKeyTypes                   → X5a, X5c, X5d, X5f
+--   X5p2 step 7 at hello asks is_canonical_peer_id only     → X5e
+--   X6p  restore the length test inside peerIdDecodes       → X6a (X6c stays green)
+--   X7p1 the decode test before the hex test                → X7a
+--   X7p2 reinstate the is_peer_id floor ahead of step 4     → X7b
+--   X2p  the address gate after verification (established) → X2a
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- `0xFE`/`0x01` with an `n`-byte digest: `Base58(fe 01 ‖ 01 ‖ n B)`. -/
+def xFE (n : Nat) : String := EntityCore.PeerId.formatPeerId 0xFE 0x01 (ByteArray.mk (Array.replicate n 0x5e))
+
+/-- A signed `echo` EXECUTE at `uri` from `clientSelf`, the capability minted with
+`grants` (minted directly, so an unreadable grant is carried as signed). -/
+def xFrameCap (peer : EntityCore.Peer.Peer) (uri : String) (grants : List Value) : IO ByteArray := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
+  let exec := EntityCore.Wire.makeExecute "x2-cap" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  pure (encV (envelopeToCbor { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }))
+
+def xCases : IO (List (String × Bool × Bool)) := do
+  let isC := EntityCore.PeerId.isCanonicalPeerId
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let ops := ["configure", "request", "delegate"]
+  let fe := xFE 32
+  let f0 := EntityCore.PeerId.formatPeerId 0xF0 0x01 (ByteArray.mk (Array.replicate 32 0x5f))
+  let h64 := String.mk (List.replicate 64 'c')
+  let mut rows : List (String × Bool × Bool) := []
+  -- ── X-1 ──
+  let x1a ← q8Configure pm ("00" ++ h64)
+  let x1aS ← EntityCore.Store.getAt pm.store ("/" ++ pm.localPeer ++ "/system/capability/policy/00" ++ h64)
+  let x1b ← q8Configure pm ("01" ++ h64)
+  let x1c ← q8Configure pm ("00" ++ String.mk (List.replicate 96 'c'))
+  rows := rows ++ [
+    (s!"X1a configure peer_pattern 00+64 hex -> 200, stored (got {x1a.1} {x1a.2})", x1a.1 == 200 && x1aS.isSome, true),
+    (s!"X1b configure peer_pattern 01+64 hex (66 chars, not 00) -> 400 invalid_request (got {x1b.1} {x1b.2})",
+      x1b == (400, "invalid_request"), true),
+    (s!"X1c configure peer_pattern 00+96 hex (98 chars) -> 400 invalid_request (got {x1c.1} {x1c.2})",
+      x1c == (400, "invalid_request"), true) ]
+  -- ── X-5 ──
+  let feBytes := (EntityCore.Base58.base58Decode fe).getD ByteArray.empty
+  rows := rows ++ [
+    ("X5 antecedent: FE = Base58(fe 01 ‖ 01 ‖ 32 B) — varint(0xFE) is two bytes",
+      feBytes.size == 35 && feBytes[0]! == 0xfe && feBytes[1]! == 0x01 && feBytes[2]! == 0x01, true),
+    ("X5a is_canonical_peer_id(FE) -> true", isC fe, true),
+    ("X5b is_canonical_peer_id(FE with a 31-byte digest) -> false", isC (xFE 31), false),
+    ("X5b is_canonical_peer_id(FE with a 33-byte digest) -> false", isC (xFE 33), false),
+    ("X5 is_canonical_peer_id(0xFE with hash_type 0x00) -> false",
+      isC (EntityCore.PeerId.formatPeerId 0xFE 0x00 (ByteArray.mk (Array.replicate 32 1))), false),
+    ("X5h antecedent: is_canonical_peer_id(Base58(f0 01 ‖ 01 ‖ 32 B)) -> false (no declared form)", isC f0, false) ]
+  for op in ops do
+    let c ← ruMint pm op (ruMintGrants [fe] [])
+    let cx ← ruMint pm op (ruMintGrants ["*"] [fe])
+    let h ← ruMint pm op (ruMintGrants [f0] [])
+    rows := rows ++ [
+      (s!"X5c {op}: peers include [FE] -> 200 (got {c.1} {c.2})", c.1 == 200, true),
+      (s!"X5c {op}: peers exclude [FE] -> 200 (got {cx.1} {cx.2})", cx.1 == 200, true),
+      (s!"X5h {op}: peers include [0xF0 id] -> 400 unsupported_key_type (got {h.1} {h.2})",
+        h == (400, "unsupported_key_type"), true) ]
+  let (dP, dD, dL) := rzSites (rzTok (qrG [("peers", scopeV ["*"] [fe])]))
+  let pw ← rdPeer
+  let echo := "system/validate/echo"
+  let wd ← rdSend pw [qrG [("peers", scopeV ["*"] [fe])]] echo "echo"
+  -- The recipe's control reads "exclude:[caller]"; `peers` scopes the TARGET peer (§1.4
+  -- "Where the peers dimension is evaluated": on inbound dispatch target == local), and
+  -- exclude:[caller] is 200 here. The control that refuses is exclude:[local] (SITES finding).
+  let wdc ← rdSend pw [qrG [("peers", scopeV ["*"] [pw.localPeer])]] echo "echo"
+  let wdcC ← rdSend pw [qrG [("peers", scopeV ["*"] [clientSelf.peerId])]] echo "echo"
+  rows := rows ++ [
+    ("X5d received grant peers {*, exclude [FE]}: check_permission -> allows", dP, true),
+    ("X5d the same grant: PD-2 gate -> allows", dD, true),
+    ("X5d the same grant: check_path_permission (listing) -> allows", dL, true),
+    (s!"X5d wire: caller grant peers \{*, exclude [FE]}, caller not FE -> 200 (got {wd.1} {wd.2})", wd.1 == 200, true),
+    (s!"X5d wire control: exclude [local = the target] -> refused 403 (got {wdc.1} {wdc.2})", wdc.1 == 403, true),
+    (s!"X5d wire: exclude [caller] -> 200 (peers scopes the target, not the caller) (got {wdcC.1} {wdcC.2})", wdcC.1 == 200, true) ]
+  let x5e ← rfFresh pm [("peer_id", .text fe)]
+  let (cA, _) ← rfHalfOpen pm
+  let x5eA ← rfAuth pm cA true [("peer_id", .text fe)]
+  let x5f ← q8Configure pm fe
+  let x5fS ← EntityCore.Store.getAt pm.store ("/" ++ pm.localPeer ++ "/system/capability/policy/" ++ fe)
+  rows := rows ++ [
+    (s!"X5e hello.peer_id = FE (0xFE not implemented here) -> 400 unsupported_key_type (got {x5e.1} {x5e.2})",
+      x5e == (400, "unsupported_key_type"), true),
+    (s!"X5e authenticate.peer_id = FE, signed -> 400 unsupported_key_type (got {x5eA.1} {x5eA.2})",
+      x5eA == (400, "unsupported_key_type"), true),
+    (s!"X5f configure peer_pattern FE -> 200, stored (got {x5f.1} {x5f.2})", x5f.1 == 200 && x5fS.isSome, true),
+    ("X5g first path segment FE: validate_absolute_path passes", validateAbsolutePath ("/" ++ fe ++ "/system/tree"), true),
+    ("X5g first path segment FE: resource target (pathFlexOk) passes", EntityCore.Peer.pathFlexOk ("/" ++ fe ++ "/app/x"), true) ]
+  -- ── X-6 ──
+  let ed33 := v1Ed 33
+  let ed31 := v1Ed 31
+  let truncVarint := EntityCore.Base58.base58Encode (ByteArray.mk #[0x01, 0x80])
+  let x6a ← rfFresh pm [("peer_id", .text ed33)]
+  let x6b ← rfFresh pm [("peer_id", .text ed31)]
+  let x6c ← rfFresh pm [("peer_id", .text "0OIl0OIl")]
+  let x6d ← rfFresh pm [("peer_id", .text truncVarint)]
+  let (cE, _) ← rfHalfOpen pm
+  let x6e ← rfAuth pm cE true [("peer_id", .text ed33)]
+  let (cU, _) ← rfHalfOpen pm
+  let x6eU ← rfAuth pm cU false [("peer_id", .text ed33)]
+  rows := rows ++ [
+    ("X6 antecedent: decode_peer_id(Base58(01 00 ‖ 33 B)) decodes (§7.4 checks no form)",
+      (EntityCore.Identity.peerIdDecodes ed33).isSome, true),
+    ("X6 antecedent: the truncated-varint value is Base58 and does not decode",
+      (EntityCore.Base58.base58Decode truncVarint).isSome && (EntityCore.PeerId.parsePeerId truncVarint).isNone, true),
+    (s!"X6a hello.peer_id = Base58(01 00 ‖ 33 B) -> 400 unsupported_key_type (got {x6a.1} {x6a.2})",
+      x6a == (400, "unsupported_key_type"), true),
+    (s!"X6b hello.peer_id = Base58(01 00 ‖ 31 B) -> 400 unsupported_key_type (got {x6b.1} {x6b.2})",
+      x6b == (400, "unsupported_key_type"), true),
+    (s!"X6c hello.peer_id not Base58 (contains 0) -> 400 invalid_request (got {x6c.1} {x6c.2})",
+      x6c == (400, "invalid_request"), true),
+    (s!"X6d hello.peer_id a truncated varint -> 400 invalid_request (got {x6d.1} {x6d.2})",
+      x6d == (400, "invalid_request"), true),
+    (s!"X6e authenticate.peer_id = Base58(01 00 ‖ 33 B), signed -> 400 unsupported_key_type (got {x6e.1} {x6e.2})",
+      x6e == (400, "unsupported_key_type"), true),
+    (s!"X6e authenticate the same, UNSIGNED -> 401 authentication_failed (signature first) (got {x6eU.1} {x6eU.2})",
+      x6eU == (401, "authentication_failed"), true) ]
+  -- ── X-7 ──
+  let ab49 := String.join (List.replicate 49 "ab")
+  let table : List (String × String × Nat × String) :=
+    [ ("X7a \"ab\"x49 (98 lowercase hex)", ab49, 400, "invalid_request"),
+      ("X7b Base58(01 00 ‖ 31 B) (44 chars)", ed31, 400, "unsupported_key_type"),
+      ("X7c Base58(01 00 ‖ 33 B)", ed33, 400, "unsupported_key_type"),
+      ("X7d own canonical id", pm.localPeer, 200, ""),
+      ("X7d 00+64 hex", "00" ++ String.mk (List.replicate 64 'd'), 200, ""),
+      ("X7d default", "default", 200, ""),
+      ("X7e a/b", "a/b", 400, "invalid_request"),
+      ("X7e \"\"", "", 400, "invalid_request"),
+      ("X7e 00abc*", "00abc*", 400, "invalid_request"),
+      ("X7e *", "*", 400, "invalid_request"),
+      ("X7f Base58(01 01 ‖ 32 B) (Ed25519 SHA-256-form)", v1Kt 1 1 32, 400, "unsupported_key_type") ]
+  rows := rows ++ [
+    ("X7a antecedent: \"ab\"x49 also DECODES as Base58 (so the order decides its code)",
+      (EntityCore.PeerId.parsePeerId ab49).isSome, true),
+    ("X7b antecedent: Base58(01 00 ‖ 31 B) is under is_peer_id's 46-char floor", !EntityCore.Capability.isPeerId ed31, true) ]
+  for (w, pp, st, cd) in table do
+    let r ← q8Configure pm pp
+    let ok := if st == 200 then r.1 == 200 else r == (st, cd)
+    rows := rows ++ [(s!"{w}: configure -> {st} {cd} (got {r.1} {r.2})", ok, true)]
+  -- ── X-2 / X-3 over a socket ──
+  let foreign := "/" ++ zSelf.peerId ++ "/" ++ echo
+  let own := "/" ++ pw.localPeer ++ "/" ++ echo
+  let unreadable := [qrG [("constraints", .uint 7)]]
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  let x3 ← rxSendRead c (← rzFrameUnsigned pw echo)
+  let x3s ← rxSendRead c (← ruFrame pw echo)
+  EntityCore.Net.tcpClose c
+  let (s2, c2) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s2) .dedicated
+  let (hs, as) ← q5Establish c2
+  let x2a ← rxSendRead c2 (← q5FrameBadSig pw foreign)
+  let x2b ← rxSendRead c2 (← xFrameCap pw foreign unreadable)
+  let x2c ← rxSendRead c2 (← q5FrameBadSig pw "/foo/system/tree")
+  let x2ctl ← rxSendRead c2 (← q5FrameBadSig pw own)
+  let x2bctl ← rxSendRead c2 (← xFrameCap pw own unreadable)
+  let x5gw ← rxSendRead c2 (← ruFrame pw ("/" ++ fe ++ "/" ++ echo))
+  EntityCore.Net.tcpClose c2
+  let is (r : Option (Nat × String × String)) (st : Nat) (cd : String) : Bool :=
+    match r with | some (st', cd', _) => st' == st && cd' == cd | none => false
+  rows := rows ++ [
+    (s!"X3a pre-est: UNSIGNED relative own-namespace EXECUTE -> 401 authentication_failed ({rxShow x3})",
+      is x3 401 "authentication_failed", true),
+    (s!"X3a pre-est: signed relative own-namespace EXECUTE -> 401 authentication_failed ({rxShow x3s})",
+      is x3s 401 "authentication_failed", true),
+    ("X-2 antecedent: hello 200 then signed authenticate 200 on the socket (established)", hs == 200 && as == 200, true),
+    (s!"X2a established: foreign-namespace EXECUTE, bad signature -> 400 invalid_request ({rxShow x2a})",
+      is x2a 400 "invalid_request", true),
+    (s!"X2b established: foreign namespace + a capability with an unreadable grant -> 400 invalid_request ({rxShow x2b})",
+      is x2b 400 "invalid_request", true),
+    (s!"X2c established: /foo/system/tree + bad signature -> 400 invalid_path ({rxShow x2c})",
+      is x2c 400 "invalid_path", true),
+    (s!"X2 control established: own namespace + bad signature -> 401 ({rxShow x2ctl})",
+      (match x2ctl with | some (401, _, _) => true | _ => false), true),
+    (s!"X2 control established: own namespace + the unreadable grant -> 403 ({rxShow x2bctl})",
+      (match x2bctl with | some (403, _, _) => true | _ => false), true),
+    (s!"X5g wire: signed EXECUTE rooted at FE -> 400 invalid_request (foreign, addressable; not invalid_path) ({rxShow x5gw})",
+      is x5gw 400 "invalid_request", true) ]
+  -- ── X-9 (ECF §9.2 well-formedness line): the codec, and over the wire ──
+  let cls (b : List UInt8) : String := match EntityCore.Codec.decode (bytesOf b) with
+    | .ok _ => "accepted"
+    | .error e => if e.isNonCanonical then "non-canonical" else "does-not-decode"
+  let dnd : List (String × List UInt8) :=
+    [ ("X9a a stray break ff", [0xff]), ("X9b AI 31 on major 0 (1f)", [0x1f]),
+      ("X9b AI 31 on major 1 (3f)", [0x3f]), ("X9b AI 31 on major 6 (df)", [0xdf]),
+      ("X9b AI 31 on major 6, then an item (df 00)", [0xdf, 0x00]), ("X9c f8 00", [0xf8, 0x00]) ]
+  rows := rows ++ dnd.map (fun (w, b) => (s!"{w}: codec -> does not decode (invalid_request class)", cls b == "does-not-decode", true))
+  rows := rows ++ [("X9d f8 20: codec -> non-canonical (non_canonical_ecf class)", cls [0xf8, 0x20] == "non-canonical", true)]
+  let xint := encV (.text "xint") ++ bytesOf [0x05]
+  let key := encV (.text "xint")
+  let wire : List (String × List UInt8) := [("X9b 1f", [0x1f]), ("X9b 3f", [0x3f]), ("X9b df", [0xdf])]
+  for (w, b) in wire do
+    let (s3, c3) ← loopPair
+    let _ ← IO.asTask (EntityCore.Transport.serveConnection pm s3) .dedicated
+    let ans ← match spliceReplace (rxHello s!"x9-{b}") xint (key ++ bytesOf b) with
+      | some f => rxSendRead c3 f
+      | none => pure none
+    EntityCore.Net.tcpClose c3
+    rows := rows ++ [(s!"{w} wire: data (xint -> {w}) -> 400 invalid_request ({rxShow ans})", is ans 400 "invalid_request", true)]
+  -- ── X-10: the 503 spellings this peer emits (dispatch-outbound's seam) ──
+  let pd ← rdPeer
+  let dout := "system/validate/dispatch-outbound"
+  let (cNo, _) ← stubConn .closed
+  let x10c ← rdSendParams pd EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams none) (some cNo)
+  let x10n ← rdSendParams pd EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams none)
+  rows := rows ++ [
+    (s!"X10 503 no reentry seam -> service_unavailable (the default; was no_outbound_seam) (got {x10n.1} {x10n.2})",
+      x10n == (503, "service_unavailable"), true),
+    (s!"X10 503 seam closed before the response -> connection_broken (§6.12) (got {x10c.1} {x10c.2})",
+      x10c == (503, "connection_broken"), true) ]
   pure rows
 
 def main : IO Unit := do
@@ -3755,7 +3998,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

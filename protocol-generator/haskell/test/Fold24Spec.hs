@@ -16,7 +16,8 @@
 --   V-4 no rescue of an unreadable grant through the PD-2 target-minted relaxation
 --       (rows only: readability is tested before the relaxation here).
 --   V-5 §6.2: a hex @peer_pattern@ is the ACTIVE content_hash_format's length (66,
---       ecfv1-sha256). (was: 98-char SHA-384 hex STORED)
+--       ecfv1-sha256). (was: 98-char SHA-384 hex STORED) SUPERSEDED by the
+--       post-0.8.3.24 proposal rev 1 X-1: always @00@ + 64 hex, on every home.
 --
 -- Every wire row is driven over a socket (a real hello + authenticate, then signed
 -- EXECUTEs under peer-granted capabilities) and carries its antecedent control.
@@ -26,7 +27,25 @@
 -- constraints/allowances clause (V2a, V2b, V2d, V2e red; V2c green); V3p skip the
 -- peers test at the listing site only (V3a red); V4p relax before the readability
 -- test (V4a red); V5p every verifiable format's hex length (V5a red).
-module Fold24Spec (spec) where
+module Fold24Spec
+  ( spec
+    -- reused by Post24Spec (the post-0.8.3.24 proposal rev 1)
+  , pidOf
+  , ed31
+  , ed33
+  , sc
+  , texts
+  , setF
+  , callerGrant
+  , uk
+  , admitted
+  , Row
+  , driveOp
+  , perOp
+  , dispatchUnder
+  , pathAnswer
+  , configurePattern
+  ) where
 
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
@@ -329,10 +348,12 @@ spec = describe "0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24): V-1 
       b <- configurePattern (idPeerId helloIdentity)
       (a, b) `shouldBe` (Answer 400 "unsupported_key_type" "pp", Answer 200 "" "pp")
 
-    it "V1h a 31 B value (< 46 chars): peer_pattern -> 400 invalid_request (is_peer_id floor); the same value in peers at request -> 400 unsupported_key_type (report §4)" $ do
+    -- RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-7 = X7b): no is_peer_id
+    -- floor at configure, so the value takes the code it takes in peers (was invalid_request).
+    it "V1h a 31 B value (< 46 chars): peer_pattern -> 400 unsupported_key_type (X-7 step 4); the same value in peers at request -> 400 unsupported_key_type" $ do
       a <- configurePattern ed31
       b <- driveOp "request" [("V1h peers 31 B", setF "peers" (sc [ed31]) callerGrant, uk, "400 unsupported_key_type")]
-      (a, b) `shouldBe` (Answer 400 "invalid_request" "pp", [])
+      (a, b) `shouldBe` (Answer 400 "unsupported_key_type" "pp", [])
 
   describe "V-2 a non-map constraints / allowances makes the grant unreadable at EVERY authority check" $ do
     it "V2a/V2b/V2c dispatch: constraints: 7 -> 403, allowances: \"x\" -> 403, constraints: null -> 200 (control: neither -> 200)" $ do
@@ -383,7 +404,7 @@ spec = describe "0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24): V-1 
       (map relaxes bads, map (pd2 echoGrant . Just) bads) `shouldBe` (map (const Nothing) bads, map (const False) bads)
       (relaxes good, pd2 echoGrant (Just good)) `shouldBe` (Just [idPeerId pdTarget], True)
 
-  describe "V-5 a hex peer_pattern is the ACTIVE content_hash_format's length (§6.2)" $
+  describe "V-5 a hex peer_pattern's width (§6.2) — as AMENDED by post-0.8.3.24 rev 1 X-1: always 00 + 64 hex (Post24Spec X1a-X1c); the inputs below answer the same under both" $
     it "V5a 98-char lowercase hex -> 400 invalid_request; a 66-char hex under format byte 01 -> 400 invalid_request; V5b the active 66-char hex -> 200" $ do
       a <- configurePattern ("01" <> T.replicate 96 "a")
       b <- configurePattern ("01" <> T.replicate 64 "a")

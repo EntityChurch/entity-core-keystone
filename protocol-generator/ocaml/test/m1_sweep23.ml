@@ -40,8 +40,10 @@ let r_u ~check =
       ("Ed448 identity form", Peer_id.format { Peer_id.key_type = 0x02; hash_type = 0x00; digest = String.make 57 '\x01' }, false);
       ("reserved key_type 0x04", Peer_id.format { Peer_id.key_type = 0x04; hash_type = 0x00; digest = String.make 32 '\x01' }, false);
       ("empty digest (does not decode, §7.4)", Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = "" }, false);
-      ("experimental 0xFE SHA-256 form (deployment-local, not allocated)",
-       Peer_id.format { Peer_id.key_type = 0xfe; hash_type = 0x01; digest = String.make 32 '\x01' }, false);
+      (* RE-POINTED 2026-10-05 (post-0.8.3.24 rev 1, X-5): 0xFE is allocated by §1.5's
+         table, whatever this peer implements; in its declared form it is a peer-id. *)
+      ("experimental 0xFE SHA-256 form (allocated by the table; X-5)",
+       Peer_id.format { Peer_id.key_type = 0xfe; hash_type = 0x01; digest = String.make 32 '\x01' }, true);
       ("not Base58", "0OIl", false);
       ("*", "*", false) ];
   (* RE-POINTED 2026-10-05 (spec 0.8.3.24, SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24

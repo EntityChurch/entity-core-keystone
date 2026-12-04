@@ -73,27 +73,20 @@ func isTextArray(params Entity, key string) (present, ok bool) {
 	return true, true
 }
 
-// peerIDDecodes is §4.7 step 4's "a peer_id that does not decode": not Base58, a
-// truncated varint, an empty digest (§7.4 decode_peer_id), or a digest of the wrong
-// length for its DECLARED types (§1.2). Only an allocated (key_type, hash_type) pair
-// declares a length; an unallocated code, or a non-canonical form (0.8.3.21), is not
-// structure but a key-type fact (step 7 / §4.6 step 3, 0.8.3.16).
+// peerIDDecodes is §4.7 step 4's "a peer_id that decode_peer_id (§7.4) cannot
+// decode": not Base58, a malformed varint, an empty digest — and nothing else. It
+// does NOT check the form. A value that decodes in a form §1.5 does not admit,
+// INCLUDING A WRONG DIGEST LENGTH, is step 7 (§4.6 step 3's place at authenticate),
+// 400 unsupported_key_type (post-0.8.3.24 proposal rev 1, X-6).
+//
+// BEFORE (2026-10-05): an Ed25519 id with an allocated hash_type and a digest other
+// than 32 bytes failed HERE, so hello.peer_id = Base58(01 00 ‖ 33 B) was 400
+// invalid_request — §1.2's Status paragraph ("a digest of the wrong length for its
+// declared types" does not decode) still says so, and the proposal does not edit
+// §1.2: a known text gap, built to the proposal's ruling.
 func peerIDDecodes(s string) (entitycore.PeerID, bool) {
 	id, err := entitycore.ParsePeerID(s)
-	if err != nil {
-		return id, false
-	}
-	if id.KeyType == entitycore.KeyTypeEd25519 && allocatedHashType(id.HashType) && len(id.Digest) != 32 {
-		return id, false
-	}
-	return id, true
-}
-
-// allocatedHashType: §1.5's hash_type registry allocates 0x00 and 0x01 and nothing
-// else (0.8.3.16). Used ONLY to decide whether a pair declares a digest length; which
-// pair is a peer-id is isCanonicalPeerID's question (one form per key_type, 0.8.3.21).
-func allocatedHashType(h uint64) bool {
-	return h == entitycore.HashTypeIdentity || h == entitycore.HashTypeSHA256
+	return id, err == nil
 }
 
 // hello runs §4.7's refusal order (0.8.3.5, total at 0.8.3.14): step 1 is the
@@ -116,8 +109,10 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	// membership, at every §2.11 level (0.8.3.22): `protocols` absent, empty or not
 	// a text array; `peer_id`, `nonce` or `timestamp` absent or not of its type
 	// (`timestamp` is a REQUIRED primitive/uint); an optional list present and not a
-	// text array; a `peer_id` that does not decode as a peer-id. A peer_id that
-	// decodes and names an unallocated key type is NOT structure: it is step 7.
+	// text array; a `peer_id` that decode_peer_id cannot decode. A peer_id that
+	// decodes in a form §1.5 does not admit — an unallocated or unimplemented key
+	// type, or a wrong digest length (post-0.8.3.24 rev 1, X-6) — is NOT structure:
+	// it is step 7.
 	// This peer authors and accepts only the floor format, so a supported
 	// non-floor hello cannot arise here (§4.5a).
 	//
@@ -163,8 +158,13 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	// (7) key types: the key type the hello's peer_id encodes, and the key_types
 	// accept-set (§4.5 mutual verifiability — our own key type must be in it).
 	// A peer_id's code is its key_type AND its hash_type (0.8.3.16), and a peer_id
-	// in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key — is a
-	// key-type fact refused here with the same code (§1.5 one form, 0.8.3.21).
+	// in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key, or (post-
+	// 0.8.3.24 rev 1, X-6) a digest of the wrong length — is a key-type fact refused
+	// here with the same code (§1.5 one form, 0.8.3.21).
+	// THIS is where the peer must VERIFY the identity, so it asks the IMPLEMENTED
+	// key_type set (Ed25519), never is_canonical_peer_id alone: a declared-form 0xFE
+	// id is a peer-id (X-5) and is still 400 unsupported_key_type here (§1.5 "Where
+	// this binds", post-0.8.3.24 rev 1).
 	if parsed.KeyType != entitycore.KeyTypeEd25519 || !isCanonicalPeerID(initiatorPeer) {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
@@ -804,32 +804,32 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(400, "unexpected_params", "configure: missing peer_pattern")
 	}
-	// §6.2's three forms, with the refusal codes the post-0.8.3.23 proposal's P-8
-	// names: `default`; the hex form; a Base58 peer-id — which §1.5's one-form rule
-	// reaches here too, so a Base58 value that DECODES and is not is_canonical_peer_id
-	// is 400 unsupported_key_type (it could never match: the seed lookup keys on the
-	// canonical remote id). Anything that is none of the three (a partial prefix, a
-	// `/`, the empty string, Base58 that does not decode) is 400 invalid_request.
-	// BEFORE (2026-10-03): the decoding non-canonical forms (Ed25519 SHA-256 form, go's
-	// 0x00-keyed fixture) were STORED 200, and the rest answered 400
-	// invalid_peer_pattern — a code no specification defines.
-	isHex := len(pp) == 66 && allHexLower(pp)
+	// §6.2's classification order (post-0.8.3.24 proposal rev 1, X-7), verbatim; the
+	// first step that applies decides:
+	//   1. `default` → the default entry;
+	//   2. is_canonical_peer_id(p) → the Base58 form;
+	//   3. non-empty, every character a lowercase hex digit → the hex form if it is
+	//      `00` + 64 hex digits (X-1: the identity hash is a FLOOR hash on every home,
+	//      §4.5a item 1a, so 66 characters whatever the active format), else 400
+	//      invalid_request;
+	//   4. decode_peer_id(p) decodes → 400 unsupported_key_type;
+	//   5. anything else → 400 invalid_request.
+	// is_peer_id's 46-character floor (a §5.4 path-segment pre-filter) is NOT asked.
+	// BEFORE (2026-10-05): the hex test was "66 lowercase hex" with no `00` prefix (so
+	// "01"+64 hex was STORED; V-5 had sized it by the active format), the Base58 arm
+	// asked is_peer_id first (Base58(01 00 ‖ 31 B), 44 chars, → invalid_request), and a
+	// 98-char lowercase hex with no `0` fell to the Base58 arm (→ unsupported_key_type).
 	switch {
-	case pp == "default" || isHex:
-	case isBase58(pp):
-		// is_peer_id first (§5.4: ≥ 46 Base58 characters; Q-R R5): a shorter string
-		// is none of the three forms even when it decodes canonically. BEFORE
-		// (2026-10-03, driven): Base58(0x01 0x00 ‖ 1..31 bytes) was STORED 200.
-		if !isPeerID(pp) {
-			return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
-		}
-		if _, err := entitycore.ParsePeerID(pp); err != nil {
-			return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
-		}
-		if !isCanonicalPeerID(pp) {
-			return errOutcome(400, "unsupported_key_type", "configure: peer_pattern")
+	case pp == "default":
+	case isCanonicalPeerID(pp):
+	case pp != "" && allHexLower(pp):
+		if !isPolicyHexForm(pp) {
+			return errOutcome(400, "invalid_request", "configure: a hex peer_pattern is 00 + 64 lowercase hex")
 		}
 	default:
+		if _, err := entitycore.ParsePeerID(pp); err == nil {
+			return errOutcome(400, "unsupported_key_type", "configure: peer_pattern")
+		}
 		return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
 	}
 	// §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
@@ -1161,7 +1161,15 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return errOutcome(503, "recv_timeout", "outbound reentry exceeded deadline_ms")
 	}
 	if !ok {
-		return errOutcome(503, "no_outbound_seam", "no live section 6.11 reentry connection")
+		// §3.3's 503 default (post-0.8.3.24 proposal rev 1, X-10): with no §6.11 seam on
+		// this connection the 503 is generic, `service_unavailable`; a seam whose transport
+		// closed before the response is §6.12's more-specific `connection_broken`.
+		// BEFORE (2026-10-05): both were `no_outbound_seam`, a code no specification
+		// defines.
+		if ctx.conn.outbound == nil || (deadline > 0 && ctx.conn.outboundWithin == nil) {
+			return errOutcome(503, "service_unavailable", "no live section 6.11 reentry connection")
+		}
+		return errOutcome(503, "connection_broken", "the section 6.11 reentry connection closed before the response")
 	}
 	status, _ := env.Root.Uint("status")
 	resultCbor, hasResult := env.Root.Field("result")
@@ -1185,17 +1193,11 @@ func contains(ss []string, want string) bool {
 	return false
 }
 
-// isBase58 reports a non-empty string drawn only from the Base58 alphabet.
-func isBase58(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !inBase58Alphabet(s[i]) {
-			return false
-		}
-	}
-	return true
+// isPolicyHexForm is §6.2's hex peer_pattern form (post-0.8.3.24 proposal rev 1,
+// X-1): `00` followed by 64 lowercase hex digits, 66 in all, on every home — never
+// sized by the active content_hash_format.
+func isPolicyHexForm(s string) bool {
+	return len(s) == 66 && s[0] == '0' && s[1] == '0' && allHexLower(s)
 }
 
 func allHexLower(s string) bool {

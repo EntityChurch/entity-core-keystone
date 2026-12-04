@@ -3,7 +3,8 @@
 -- | Q-6 of SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1 — proposal P-6: the
 -- @invalid_request@ / @non_canonical_ecf@ line is RFC 8949 §3 WELL-FORMEDNESS.
 -- Not well-formed → @400 invalid_request@: truncated (also right after a tag head),
--- additional-information 28–30, a two-byte simple value below 32, a stray break.
+-- additional-information 28–30, a two-byte simple value below 32, a stray break, and
+-- (post-0.8.3.24 rev 1 X-9) additional-information 31 on major types 0, 1 and 6.
 -- Well-formed, not ECF → @400 non_canonical_ecf@, CORRELATED by @request_id@ (the
 -- frame decoded): a tag, an indefinite length, a non-minimal head, a non-shortest
 -- float, a non-canonical NaN, keys out of order, duplicate keys, invalid UTF-8 in a
@@ -74,6 +75,11 @@ notWellFormed =
   , ("two-byte simple value 0 (f8 00)", "invalid_request", at "xint" (BS.pack [0xf8, 0x00]))
   , ("two-byte simple value 31 (f8 1f)", "invalid_request", at "xint" (BS.pack [0xf8, 0x1f]))
   , ("a stray break (0xff as a value)", "invalid_request", at "xint" (BS.pack [0xff]))
+    -- post-0.8.3.24 proposal rev 1 X-9 (ECF §9.2 as amended, X9b): additional-
+    -- information 31 on major types 0, 1 and 6 is not well-formed (RFC 8949 §3).
+  , ("additional-information 31 on major type 0 (1f)", "invalid_request", at "xint" (BS.pack [0x1f]))
+  , ("additional-information 31 on major type 1 (3f)", "invalid_request", at "xint" (BS.pack [0x3f]))
+  , ("additional-information 31 on major type 6 (df)", "invalid_request", at "xint" (BS.pack [0xdf, 0x05]))
   ]
 
 wellFormedNotEcf :: [Row]

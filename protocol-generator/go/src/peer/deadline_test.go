@@ -236,7 +236,7 @@ func TestRhDeadlineReachesTheSeam(t *testing.T) {
 	}
 }
 
-// Expiry surfaces as 503 recv_timeout. PLANT: map expiry to no_outbound_seam.
+// Expiry surfaces as 503 recv_timeout. PLANT: map expiry to the generic service_unavailable.
 func TestRhExpirySurfacesAsRecvTimeout(t *testing.T) {
 	seam := rhSeam{expire: true}
 	out := rhHandlerCall(t, cv(cbor.Uint(250)), &seam)

@@ -30,6 +30,7 @@ import qualified WellFormedSpec
 import qualified PolicyPatternSpec
 import qualified ReconcileSpec
 import qualified Fold24Spec
+import qualified Post24Spec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -77,3 +78,4 @@ main = hspec $ do
   PolicyPatternSpec.spec
   ReconcileSpec.spec
   Fold24Spec.spec
+  Post24Spec.spec

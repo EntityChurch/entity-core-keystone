@@ -93,7 +93,18 @@ run() {
 #         derive row (now not a peer-id), PolicyPatternSpec row (9) (98-char hex 200 ->
 #         400), ConstraintAttenuationSpec's caller-side non-map mint rows (403
 #         scope_exceeds_authority -> 403 capability_denied: the caller's cap is unreadable).
-FLOOR="${HS_TEST_FLOOR:-509}"
+#   535 = 2026-10-05, the post-0.8.3.24 proposal rev 1 (SWEEP-RECIPE-0.8.3.24-to-proposal-
+#         post-24-rev1), X-1 X-5 X-6 X-7 built, X-10 respelled (503 no_outbound_seam split
+#         into service_unavailable (no seam) and connection_broken (closed before the
+#         reply), +1 LiveSpec (X10) transport row), X-2 FIXED (established invalid_path ahead of verify_request),
+#         X-3 X-9 confirmed by rows, X-4 n.a. (no initiator), +26: Post24Spec 22 (X-1 1,
+#         X-5 7, X-6 3, X-7 5, X-2 3, X-3 1, fixtures 1) + WellFormedSpec 3 (X9b ai 31 on
+#         major types 0/1/6) + LiveSpec 1 (X10); re-pointed, not added: OneFormSpec + DeclaredFormSpec 0xFE
+#         (False -> True), HashTypeSpec (4) (invalid_request -> unsupported_key_type),
+#         IllTypedScopeSpec R1 + PreEstPathSpec (5)/(5′) (401 -> 400 invalid_path),
+#         PolicyPatternSpec (11′), ReconcileSpec R5, Fold24Spec V1h (X-7 order),
+#         GrantDispatchSpec R13 (X-10 spelling).
+FLOOR="${HS_TEST_FLOOR:-535}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

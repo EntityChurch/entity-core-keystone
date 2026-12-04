@@ -181,8 +181,9 @@ public enum Capability {
     /// LITERAL guard, `!is_canonical_peer_id`), so the check set's synthetic foreign id
     /// `1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z` (`0x00`/`0x38`) and any `0x0B`+ or
     /// `0xFE`/`0x01` first segment answered 400 invalid_path instead of the foreign
-    /// namespace's 400 invalid_request. `is_canonical_peer_id` is unchanged (allocated =
-    /// `0x01`/`0x02`/`0x03`); it answers a different, stricter question.
+    /// namespace's 400 invalid_request. `is_canonical_peer_id` answers a different,
+    /// stricter question (allocated AND in declared form; since post-0.8.3.24 rev 1 X-5,
+    /// allocated includes `0xF0`–`0xFE`, so a declared-form `0xFE` id passes both).
     static func nonCanonicalPeerSegment(_ path: String) -> Bool {
         guard path.hasPrefix("/") else { return false }
         let first = String(path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).first ?? "")

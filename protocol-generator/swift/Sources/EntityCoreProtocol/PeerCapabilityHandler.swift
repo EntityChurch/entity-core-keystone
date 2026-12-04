@@ -242,26 +242,14 @@ extension Peer {
         guard let p = params(ctx.execute), let peerPattern = p.textAt("peer_pattern") else {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        // v7.62 §4: the peer_pattern is exact — `default`, a full identity-hash hex
-        // (66 lowercase-hex chars: 1-byte format + 32-byte digest), or a full peer_id
-        // (Base58). A partial-prefix form (e.g. `00abc*`) is explicitly rejected.
-        let isFullHex = peerPattern.utf8.count == 66 && peerPattern.utf8.allSatisfy {
-            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66)
-        }
-        // §6.2's three forms, refused by name (post-0.8.3.23 proposal P-8, draft rev 1):
-        // the Base58 form IS a peer-id, so a value that DECODES (§7.4) and is not
-        // `is_canonical_peer_id` — the SHA-256 spelling of an Ed25519 key, go's `0x00`
-        // fixture — is 400 `unsupported_key_type` (§1.5's position list gains this one);
-        // anything that is none of the three forms — a partial prefix (`00abc*`), a `/`,
-        // the empty string, Base58 that does not decode — is 400 `invalid_request`.
-        // `invalid_peer_pattern` is defined in no spec and is never emitted. Until this
-        // sweep a decoding non-canonical value was STORED (200) — a policy that can never
-        // match, because lookup keys on the canonical remote id — and the rest answered
-        // `invalid_peer_pattern`.
-        if peerPattern != "default" && !isFullHex {
-            if let r = Capability.policyPeerPatternRefusal(peerPattern) {
-                return try errorResponse(requestID: requestID, status: r.status, code: r.code)
-            }
+        // §6.2's three forms — `default`, the floor identity-hash hex (`00` + 64 lowercase
+        // hex, X-1), a canonical peer-id — classified in the proposal's ONE order (post-0.8.3.24
+        // rev 1, X-7; `Capability.policyPeerPatternRefusal` carries the steps and the BEFORE).
+        // A partial prefix (`00abc*`), a `/`, the empty string, `*` → 400 invalid_request; a
+        // decoding non-canonical Base58 value → 400 unsupported_key_type. `invalid_peer_pattern`
+        // is defined in no spec and is never emitted.
+        if let r = Capability.policyPeerPatternRefusal(peerPattern) {
+            return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         // `system/capability/policy-entry.grants` is a REQUIRED array (it MAY be empty —
         // the withdrawal form). Absent or not an array is 400 invalid_request (Q-R R3,
@@ -438,6 +426,10 @@ extension Peer {
             // §6.11(c) expiry surfaces as `recv_timeout` (§7a.1b), 503 — the deadline
             // the caller set, not a fault of this peer's.
             return try errorResponse(requestID: requestID, status: 503, code: "recv_timeout")
+        } catch SocketError.cannotConnect {
+            // §6.12: the transport closed before the response — `503 connection_broken`,
+            // not the dispatcher's generic `500 internal_error` (2026-10-05, beside X-10).
+            return try errorResponse(requestID: requestID, status: 503, code: "connection_broken")
         }
         // Relay the downstream result entity VERBATIM under `result` (no unwrapping).
         let downStatus = respEnv.root.data.uintAt("status") ?? 0

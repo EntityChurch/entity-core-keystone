@@ -79,6 +79,11 @@ final class WellFormednessLineTests: XCTestCase {
         ir("two-byte simple f8 00", try atXint("wf-f800", [0xf8, 0x00]))
         ir("two-byte simple f8 1f", try atXint("wf-f81f", [0xf8, 0x1f]))
         ir("stray break 0xff", try atXint("wf-brk", [0xff]))
+        // post-0.8.3.24 proposal rev 1 X-9 (ECF §9.2 as amended): additional information 31 on
+        // major types 0, 1, 6 is not well-formed (RFC 8949 §3) — X9b, driven on the wire.
+        ir("X9b ai 31 on major 0 (1f)", try atXint("wf-1f", [0x1f]))
+        ir("X9b ai 31 on major 1 (3f)", try atXint("wf-3f", [0x3f]))
+        ir("X9b ai 31 on major 6 (df)", try atXint("wf-df", [0xdf, 0x05]))
 
         // Well-formed, not ECF → non_canonical_ecf, correlated.
         nc("tag", "wf-tag", try atXint("wf-tag", [0xc0, 0x05]))

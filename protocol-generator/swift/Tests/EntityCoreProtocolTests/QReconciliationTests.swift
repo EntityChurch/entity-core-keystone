@@ -246,18 +246,23 @@ final class QReconciliationTests: XCTestCase {
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
-    // MARK: - R5 — a short Base58 `peer_pattern` fails is_peer_id: none of the three forms
+    // MARK: - R5 — a short Base58 `peer_pattern`
+    // post-0.8.3.24 proposal rev 1 X-7 REVERSES R5: configure's classification order does not
+    // ask is_peer_id's 46 floor, so a short value that decodes in a non-admitted form is step
+    // 4, 400 unsupported_key_type (R5 had it invalid_request). X-1: a 66-char lowercase-hex
+    // value not starting `00` is step 3, 400 invalid_request (R5 had "a"×66 stored).
 
     func testR5ShortBase58PeerPatternIsInvalidRequest() async throws {
         var f: [String] = []
         try await withClient { _, client in
             let g: CBORValue = .array([mintGrant()])
             let rows: [(String, String, (UInt64, String))] = [
-                ("short Base58 decoding canonically (0x01/0x00, 2-byte digest)", Base58.encode([0x01, 0x00, 0xAA, 0xBB]), (400, "invalid_request")),
-                ("short Base58 decoding non-canonically (0x01/0x01, 2-byte digest)", Base58.encode([0x01, 0x01, 0xAA, 0xBB]), (400, "invalid_request")),
+                ("short Base58 decoding as 0x01/0x00, 2-byte digest (X-7 step 4)", Base58.encode([0x01, 0x00, 0xAA, 0xBB]), (400, "unsupported_key_type")),
+                ("short Base58 decoding as 0x01/0x01, 2-byte digest (X-7 step 4)", Base58.encode([0x01, 0x01, 0xAA, 0xBB]), (400, "unsupported_key_type")),
                 ("canonical Ed25519 peer-id (control)", other.peerID, (200, "")),
                 ("SHA-256 form, full length (control)", sha256FormPeer, (400, "unsupported_key_type")),
-                ("66 chars valid as hex AND Base58 → the hex form", String(repeating: "a", count: 66), (200, "")),
+                ("66 chars valid as hex AND Base58, not 00-prefixed (X-1, step 3)", String(repeating: "a", count: 66), (400, "invalid_request")),
+                ("00 + 64 hex (X-1, the floor identity hash)", "00" + String(repeating: "a", count: 64), (200, "")),
             ]
             for (what, pattern, want) in rows {
                 check(&f, "R5", what, try await mint(client, "configure", g, pattern: pattern), want)

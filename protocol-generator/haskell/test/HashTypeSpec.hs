@@ -50,8 +50,10 @@ spec = describe "R-m: a peer_id's hash_type is an address code (0.8.3.16)" $ do
     let (a, sig) = authWith h n False [("peer_id", VText (hashTypeForm h 0x7f))] []
     run h "authenticate" a sig `shouldReturn` (401, Just "authentication_failed")
 
-  it "(4) hello whose peer_id has a 31-byte identity digest -> 400 invalid_request (does not decode)" $ do
+  -- RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-6): a wrong digest length
+  -- DECODES (§7.4); it is §4.7 step 7, not step 4. Was 400 invalid_request.
+  it "(4) hello whose peer_id has a 31-byte identity digest -> 400 unsupported_key_type (decodes; step 7, X-6)" $ do
     h <- fresh
     let short = TE.decodeUtf8 (formatPeerId (PeerIdParts 0x01 0x00 (BS.replicate 31 7)))
     run h "hello" (helloWith h [("peer_id", VText short)] []) []
-      `shouldReturn` (400, Just "invalid_request")
+      `shouldReturn` (400, Just "unsupported_key_type")

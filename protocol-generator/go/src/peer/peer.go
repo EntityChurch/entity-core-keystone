@@ -494,14 +494,20 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// by the operator 2026-10-03): §4.7's address table gains the row "pre-establishment
 	// EXECUTE whose path fails validate_absolute_path → 400 invalid_path", ordered
 	// before the foreign-namespace row, for §4.7's own reason — no authentication state
-	// makes the retry a 401 names succeed. On an ESTABLISHED connection nothing moves:
-	// verify_request first (its 401 is about this frame's signature, which a retry can
-	// fix), then invalid_path below. BEFORE: pre-establishment `/foo/system/tree` → 401.
+	// makes the retry a 401 names succeed. BEFORE: pre-establishment `/foo/system/tree` → 401.
+	//
+	// THE ADDRESS IN EVERY CONNECTION STATE (post-0.8.3.24 proposal rev 1, X-2/X-3):
+	// §6.5's address block sits above the connection-state fork — canonicalize, then
+	// validate_absolute_path → 400 invalid_path, then the foreign namespace → 400
+	// invalid_request — and nothing in it reads the signature, the capability or the
+	// connection state. BEFORE (2026-10-05): on an ESTABLISHED connection the
+	// invalid-path arm ran AFTER verify_request (P-5's "established: nothing moves"),
+	// so an invalid path with a bad signature answered 401 authentication_failed.
 	addrPath, _ := canonicalize(p.localPeer, normalizeURI(uri))
-	if !c.established && !validAbsolutePath(addrPath) {
+	if !validAbsolutePath(addrPath) {
 		return errOutcome(400, "invalid_path", uri)
 	}
-	if validAbsolutePath(addrPath) && extractPeer(p.localPeer, addrPath) != p.localPeer {
+	if extractPeer(p.localPeer, addrPath) != p.localPeer {
 		return errOutcome(400, "invalid_request", "not local peer")
 	}
 	// §4.2's third pre-authorization rule, pointed at from §4.7's 0.8.2.5 note: a
@@ -534,18 +540,12 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	}
 	// VerdictAllow:
 	// §1.4 dispatch_path: the WHOLE validate_absolute_path runs on the canonicalized
-	// uri path, after verify_request (an unauthenticated request keeps its 401) and
-	// before handler resolution (cohort reconciliation, 2026-10-02). Until then only
-	// NEVER_MATCH and the 0.8.3.21 form arm were consumed here, so `/foo/system/tree`
-	// — a first segment that is not a peer_id — read as LOCAL and answered 404
-	// handler_not_found. A non-canonical first segment is invalid_path, not the
-	// foreign-namespace invalid_request above, which it skips.
-	// §6.5's chain gains the same arm (P-5): after "Canonicalize URI path", before the
-	// local-peer test (which is the foreign gate above, by §4.7's ordering).
+	// uri path (cohort reconciliation, 2026-10-02 — until then `/foo/system/tree` read
+	// as LOCAL and answered 404 handler_not_found). It used to run here, after
+	// verify_request, on an established connection.
+	// (X-2, post-0.8.3.24 rev 1: the invalid-path arm that sat here now runs above,
+	// in every connection state, before verify_request.)
 	path := addrPath
-	if !validAbsolutePath(path) {
-		return errOutcome(400, "invalid_path", uri)
-	}
 	// (The §1.4 / §6.5 step 3 address gate that used to sit here has moved ABOVE the
 	// verdict switch — §4.7 0.8.2.6 orders it before authentication, not merely before
 	// handler resolution and check_permission. Reaching it here at all now means the path

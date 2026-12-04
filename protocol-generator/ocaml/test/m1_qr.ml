@@ -285,12 +285,18 @@ let qr ~check =
   let stored pp = Store.get_at p.Peer.store ~path:("/" ^ p.Peer.local_peer ^ "/system/capability/policy/" ^ pp) <> None in
   let conf pp = mint_wire p port "configure" ~pp (Some (Cbor.Array [])) in
   let short = Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = "ab" } in
-  row ~check "R5 wire configure: a Base58 peer_pattern that decodes but is < 46 chars (not is_peer_id)" (conf short) (400, "invalid_request");
+  (* RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-7 / X-1; count unchanged):
+     configure classifies default -> canonical -> lowercase hex -> decodes -> else, and
+     is_peer_id's 46-char floor is not used; the hex form is `00` + 64 hex. So the short
+     decoding value is step 4 (was invalid_request), "1"x66 is hex but not `00`-led
+     (was stored), and "1"x46 is all hex digits, step 3 (was unsupported_key_type --
+     the row called it "Base58 only"; '1' is a hex digit). *)
+  row ~check "R5 wire configure: a Base58 peer_pattern that decodes but is < 46 chars (X-7 step 4)" (conf short) (400, "unsupported_key_type");
   check "R5 ... and nothing is stored for it" (not (stored short));
   let ones = String.make 66 '1' in
-  row ~check "R5 wire configure: \"1\"x66 -- valid hex AND a decoding Base58 (0x00/0x00): the hex test runs first" (conf ones) (200, "");
-  check "R5 ... and it is stored (as the hex form)" (stored ones);
-  row ~check "R5 wire configure control: \"1\"x46 (Base58 only, decodes, not canonical)" (conf (String.make 46 '1')) (400, "unsupported_key_type");
+  row ~check "R5 wire configure: \"1\"x66 -- lowercase hex AND a decoding Base58: the hex test runs first, and it is not 00-led (X-1)" (conf ones) (400, "invalid_request");
+  check "R5 ... and nothing is stored for it" (not (stored ones));
+  row ~check "R5 wire configure: \"1\"x46 (all hex digits, also decodes): step 3 before step 4" (conf (String.make 46 '1')) (400, "invalid_request");
   (* ── R6 -- a grant with ANY unreadable dimension satisfies nothing, even where the
         dispatch never consults that dimension (go's input) ── *)
   let go_r6 = gr ~set:[ ("resources", Cbor.Uint 7L) ] () in

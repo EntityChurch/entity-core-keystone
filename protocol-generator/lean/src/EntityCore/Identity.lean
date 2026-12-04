@@ -68,20 +68,17 @@ def peerIdKeyType (pid : String) : Option Nat := do
 def parsePeerId (pid : String) : Option (Nat × Nat × ByteArray) :=
   EntityCore.PeerId.parsePeerId pid
 
-/-- §1.5's `hash_type` registry allocates `0x00` and `0x01` and nothing else (0.8.3.16).
-Used ONLY to decide whether a pair DECLARES a digest length (§4.7 step 4); which pair is
-a peer-id is `PeerId.isCanonicalPeerId`'s question (one form per key_type, 0.8.3.21). -/
-def allocatedHashType (ht : Nat) : Bool := ht == 0 || ht == 1
-
-/-- §4.7 step 4's "a `peer_id` that does not decode" (0.8.3.16): not Base58, a truncated
-varint, or a digest of the wrong length for its DECLARED types. Only an allocated
-(`key_type`, `hash_type`) pair declares a length (Ed25519 → 32 under both); an
-unallocated code is not structure but a key-type fact (step 7 / §4.6 step 3's place),
-so it decodes here. -/
-def peerIdDecodes (pid : String) : Option (Nat × Nat × ByteArray) := do
-  let (kt, ht, d) ← parsePeerId pid
-  if kt == 1 && allocatedHashType ht && d.size != 32 then none
-  else pure (kt, ht, d)
+/-- §4.7 step 4's "a `peer_id` that does not decode" is §7.4 `decode_peer_id`, exactly:
+not Base58, a malformed varint, or an empty digest. It does NOT check the form — a value
+that decodes in a form §1.5 does not admit, a WRONG DIGEST LENGTH included, is a key-type
+fact: step 7 at `hello`, §4.6 step 3's place at `authenticate`, `400 unsupported_key_type`
+(post-0.8.3.24 proposal rev 1, X-6; its §4.7 step-4 edit). Until 2026-10-05 an Ed25519
+(`0x01`, allocated hash_type) id with a digest other than 32 bytes did not decode here and
+was answered `400 invalid_request`, on §1.2's Status paragraph (*"a digest of the wrong
+length for its declared types"*) — which the proposal does not edit; see the lean SITES
+note in SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1. -/
+def peerIdDecodes (pid : String) : Option (Nat × Nat × ByteArray) :=
+  parsePeerId pid
 
 /-- §4.6 step 3, identity binding: `pid` is the peer-id derived from `publicKey` in its
 key_type's canonical form (§1.5 / §7.4). A presented id in a form §1.5 does not admit

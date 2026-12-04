@@ -5,6 +5,14 @@
 **Measured against:** `entity-core-protocol` `80c4d06` (spec `0.8.2.21`) · `entity-system-architecture` `98f2946` · keystone cohort at executed check set `7aa6f3de…` (778 checks, oracle `78db4a9`)
 **Instrument:** `tools/scope-cell-table.py` (committed; `--summary`, `--gaps`)
 
+> **Later count (2026-10-05, spec `0.8.3.24`).** The numbers below are as measured at `0.8.2.21`. Since `0.8.3.24`, a
+> `peers` value that is neither `*` nor a canonical peer-id makes the whole **grant** unreadable, and `grant_readable`
+> runs before any dimension is matched. That covers dispatch, and both operands of `grant_subset` at delegation and at
+> mint. So the 12 `peers` cells on the `trailing/*` and path-form operands, at L1, L3 and L4, no longer select a matcher
+> arm. They share one outcome: *covers nothing, covered by nothing.* The instrument now reports them as a reduction
+> row, which leaves **134 live cells, 37 with a named vector**. The claim this document makes about the 2026-09
+> arc is unchanged.
+
 ---
 
 ## 0. What this is, and why it is not another finding

@@ -106,8 +106,11 @@ data Conn = Conn
 data OutboundResult
   = -- | The correlated EXECUTE_RESPONSE.
     OutReply Envelope
-  | -- | No reentrant connection, or it closed before a reply arrived.
+  | -- | No reentrant connection at all (the seam is absent).
     OutUnavailable
+  | -- | The reentrant connection closed before this request's reply arrived
+    -- (§6.12 @connection_broken@; split from 'OutUnavailable' by X-10).
+    OutBroken
   | -- | THIS request's own deadline expired first (§6.11(c), GUIDE-CONFORMANCE
     -- §7a.1b). The pending entry is gone, so a late reply is dropped.
     OutTimedOut
@@ -422,7 +425,12 @@ connectHandler p conn exec included = do
               -- peer_id's code is its key_type AND its hash_type (R-m, 0.8.3.16): an
               -- unallocated hash_type is a key-type fact, not structure — and so is a
               -- peer_id in a form §1.5 does not admit, the SHA-256 form of an Ed25519
-              -- key (§1.5 one form per key_type, R-u, 0.8.3.21).
+              -- key (§1.5 one form per key_type, R-u, 0.8.3.21), and — post-0.8.3.24
+              -- rev 1 X-6 — a wrong digest length, which DECODES (step 4 does not test
+              -- the form). The FIRST arm is the IMPLEMENTED key-type set and must stay
+              -- ahead of the form test: since X-5 'Cap.isCanonicalPeerIdT' answers
+              -- True for a declared-form 0xFE id (§1.5's tables, not local support),
+              -- so the form test alone would let a 0xFE peer through hello.
               errOc 400 "unsupported_key_type" <$ guard (fmap pidKeyType parsed /= Just 0x01)
             , errOc 400 "unsupported_key_type" <$ guard (maybe False (not . Cap.isCanonicalPeerIdT) pid)
             , errOc 400 "unsupported_key_type" <$ guard (lacks "ed25519" keyTypes)
@@ -514,27 +522,20 @@ connectHandler p conn exec included = do
                 ]
                 grantResult
 
--- | §1.5's @hash_type@ registry allocates @0x00@ and @0x01@ and nothing else
--- (0.8.3.16, R-m). Used ONLY to decide whether a pair declares a digest length;
--- which pair is a peer-id is 'Cap.isCanonicalPeerIdT''s question (one form per
--- key_type, 0.8.3.21).
-allocatedHashType :: Integer -> Bool
-allocatedHashType h = h == 0x00 || h == 0x01
-
--- | §4.7 step 4's "a @peer_id@ that does not decode" (0.8.3.16): not Base58, a
--- truncated varint, or a digest of the WRONG LENGTH FOR ITS DECLARED TYPES. An
--- allocated (key_type, hash_type) pair declares a length (Ed25519 under either
--- allocated hash_type: 32); an unallocated hash_type declares none, so it decodes
--- and is refused later as a key-type fact (step 7 / §4.6 step 3's place).
+-- | §4.7 step 4's "a @peer_id@ that does not decode": exactly §7.4's
+-- @decode_peer_id@ — not Base58, a malformed varint, or an empty digest. It does NOT
+-- check the form (post-0.8.3.24 proposal rev 1, X-6): a value that decodes in a form
+-- §1.5 does not admit, a wrong digest length included, is §4.7 step 7's key-type
+-- fact, @400 unsupported_key_type@ (at @hello@ via 'Cap.isCanonicalPeerIdT'; at
+-- @authenticate@ at §4.6 step 3's place). Until X-6 a key_type-0x01 id under an
+-- allocated hash_type with a digest other than 32 bytes failed HERE, so
+-- @Base58(01 00 ‖ 33 B)@ was @400 invalid_request@.
+--
+-- KNOWN TEXT GAP (reported, not a porter's choice): 0.8.3.24 §1.2's Status paragraph
+-- still keeps @400 invalid_request@ for "a digest of the wrong length for its declared
+-- types", and the proposal does not edit §1.2. This builds the proposal's ruling.
 peerIdDecodes :: Text -> Maybe PeerIdParts
-peerIdDecodes s = case parsePeerId (TE.encodeUtf8 s) of
-  Left _ -> Nothing
-  Right parts
-    | pidKeyType parts == 0x01
-    , allocatedHashType (pidHashType parts)
-    , BS.length (pidDigest parts) /= 32 ->
-        Nothing
-    | otherwise -> Just parts
+peerIdDecodes s = either (const Nothing) Just (parsePeerId (TE.encodeUtf8 s))
 
 -- | A negotiated hello list: absent, present and a text array, or present and
 -- not of its declared type (§4.7 step 4).
@@ -989,56 +990,40 @@ mintReadabilityRefusal grants =
         texts k = case mapGet v k of Just (VArray l) -> [t | VText t <- l]; _ -> []
         elemOk t = t == "*" || either (const False) (const True) (parsePeerId (TE.encodeUtf8 t))
 
--- | §6.2's @{peer_pattern}@ at @configure@, as the post-0.8.3.23 proposal's P-8
--- pins it: exactly one of the three forms — @default@; the hex form (the lowercase
--- hex of a content_hash under the ACTIVE format, ecfv1-sha256: a @00@ format byte and
--- a 32-byte digest, 66 chars — 0.8.3.24; any other length is @400 invalid_request@); or a
--- Base58 peer-id. A Base58 value that DECODES (§7.4) but is not
--- @is_canonical_peer_id@ — the SHA-256 form of an Ed25519 key, go's 0x00-keyed
--- fixture — is @400 unsupported_key_type@ (§1.5's one-form rule at this position);
--- anything that is none of the three — a partial prefix, a @/@, the empty string,
--- Base58 that does not decode — is @400 invalid_request@. @invalid_peer_pattern@ is
--- defined in no spec and is never emitted. Until this sweep a decoding non-canonical
--- Base58 value was STORED (a policy that can never match: lookup keys on the
--- canonical remote id) and the rest answered @invalid_peer_pattern@.
+-- | §6.2's @{peer_pattern}@ at @configure@, classified in the post-0.8.3.24 proposal
+-- rev 1's X-7 order — the first that applies decides:
+--
+--   1. the literal @default@ → the default entry;
+--   2. @is_canonical_peer_id(p)@ (§5.2) → the Base58 form (a declared-form @0xFE@ id
+--      included, X-5);
+--   3. non-empty and every character a lowercase hex digit → the hex form if it is
+--      @00@ followed by 64 hex digits (X-1), otherwise @400 invalid_request@;
+--   4. @decode_peer_id(p)@ (§7.4) decodes → @400 unsupported_key_type@;
+--   5. anything else (a partial prefix, a @/@, the empty string, Base58 that does
+--      not decode) → @400 invalid_request@.
+--
+-- X-1: the hex form is the hex of the caller's @system/peer@ identity hash, which
+-- §4.5a item 1a authors under ECFv1-SHA-256 on every home, so it is always @00@ + 64
+-- hex (66) WHATEVER the active format. 0.8.3.24 (V-5) sized it by the active
+-- format's code and digest length; on this SHA-256-only peer the width was the same,
+-- but the derivation was the wrong one. X-7: §5.4's @is_peer_id@ 46-character floor
+-- is NOT used here (Q-R R5 had put it ahead of the decode, so a 44-character
+-- @Base58(01 00 ‖ 31 B)@ was @invalid_request@; it is now step 4's
+-- @unsupported_key_type@, the same code it takes in @peers@), and a lowercase-hex
+-- value is decided by step 3 before any Base58 decode (a 98-character hex string
+-- with no @0@ decodes as Base58 and would otherwise be @unsupported_key_type@).
+-- @invalid_peer_pattern@ is defined in no spec and is never emitted.
 policyPatternRefusal :: Text -> Maybe Outcome
 policyPatternRefusal pp
   | pp == "default" = Nothing
-  | isHexForm = Nothing
-  -- Q-R R5 (2026-10-03): the Base58 form is a PEER-ID, so it must first pass §5.4's
-  -- is_peer_id (>= 46 Base58 characters). A value that decodes — even canonically,
-  -- e.g. key_type 0x01 / hash_type 0x00 over a 4-byte digest, 8 characters — but is
-  -- shorter is none of the three forms. Until then it was STORED at 200.
-  | not (Cap.isPeerId pp) = Just (errMsg 400 "invalid_request" ("peer_pattern is none of default / hex / a Base58 peer-id: " <> pp))
-  | otherwise = case parsePeerId (TE.encodeUtf8 pp) of
-      Right _
-        | Cap.isCanonicalPeerIdT pp -> Nothing
-        | otherwise -> Just (errMsg 400 "unsupported_key_type" ("peer_pattern: " <> pp))
-      Left _ -> Just (errMsg 400 "invalid_request" ("peer_pattern is none of default / hex / a Base58 peer-id: " <> pp))
+  | Cap.isCanonicalPeerIdT pp = Nothing
+  | not (T.null pp) && T.all isLowerHexDigit pp =
+      if isFloorHex then Nothing else Just (errMsg 400 "invalid_request" ("peer_pattern: hex form is 00 followed by 64 hex digits: " <> pp))
+  | Right _ <- parsePeerId (TE.encodeUtf8 pp) = Just (errMsg 400 "unsupported_key_type" ("peer_pattern: " <> pp))
+  | otherwise = Just (errMsg 400 "invalid_request" ("peer_pattern is none of default / hex / a Base58 peer-id: " <> pp))
   where
-    isHexDigit c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-    -- 0.8.3.24 (§6.2): the hex form is the ACTIVE content_hash_format's — §4.5a keeps
-    -- one per peer, and this peer's is ecfv1-sha256 — so its format byte and its
-    -- length (66 chars). An entry of another format's length could never match.
-    -- Until then any format 'hashDigestLen' verifies counted, so a 98-char SHA-384
-    -- hex was STORED.
-    isHexForm =
-      T.all isHexDigit pp
-        && T.length pp == 2 + 2 * activeDigestLen
-        && readHexByte (T.take 2 pp) == Just activeFormatCode
-    readHexByte t = case T.unpack t of
-      [a, b] -> Just (toInteger (16 * hexVal a + hexVal b))
-      _ -> Nothing
-    hexVal c = if c <= '9' then fromEnum c - fromEnum '0' else fromEnum c - fromEnum 'a' + 10
-
--- | This peer's ACTIVE @content_hash_format@ (§4.5a: one per peer): ecfv1-sha256,
--- format code @0x00@, a 32-byte digest. The hello advertises only it and every
--- entity this peer authors is hashed under it.
-activeFormatCode :: Integer
-activeFormatCode = 0x00
-
-activeDigestLen :: Int
-activeDigestLen = 32
+    isLowerHexDigit c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    isFloorHex = T.length pp == 66 && "00" `T.isPrefixOf` pp
 
 -- | The one mint path of @request@ and @delegate@. P-2's readability refusal, then
 -- §3.6 rule 1's @peers@ refusal, sit FIRST, before the subset check: a minted
@@ -1468,7 +1453,13 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                         case res of
                           -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
                           -- `§6.11` this message used to carry is encoded and sent.
-                          OutUnavailable -> pure (errMsg 503 "no_outbound_seam" "no live section 6.11 reentry connection")
+                          -- X-10 (post-0.8.3.24 proposal rev 1, §3.3's 503 row): a generic
+                          -- 503 carries the default `service_unavailable`. This was
+                          -- `no_outbound_seam`, a spelling no spec code set defines.
+                          OutUnavailable -> pure (errMsg 503 "service_unavailable" "no live section 6.11 reentry connection")
+                          -- §6.12's more-specific 503: the transport closed before the
+                          -- response (also `no_outbound_seam` until X-10).
+                          OutBroken -> pure (errMsg 503 "connection_broken" "reentry connection closed before the response")
                           -- §6.11(c) expiry surfaces as recv_timeout (§7a.1b).
                           OutTimedOut -> pure (errMsg 503 "recv_timeout" "outbound reentry exceeded deadline_ms")
                           OutReply env ->
@@ -1654,14 +1645,22 @@ dispatch p conn env = do
             -- ESTABLISHMENT the address table gains a row ahead of the foreign-namespace
             -- one — a path that fails validate_absolute_path is 400 invalid_path,
             -- evaluated before authentication, by §4.7's own argument (a 401 names a
-            -- retry that cannot succeed at any authentication state). On an
-            -- ESTABLISHED connection nothing moves: verify_request first (a 401 there
-            -- is about this frame's signature, which a retry can fix), then the
-            -- ReqAllow arm's invalid_path below. Until this sweep the pre-establishment
-            -- invalid path answered 401 like the established one.
+            -- retry that cannot succeed at any authentication state). Until that sweep
+            -- the pre-establishment invalid path answered 401 like the established one.
+            --
+            -- Post-0.8.3.24 proposal rev 1, X-2 (and X-3): the address — canonicalize,
+            -- then validate_absolute_path (400 invalid_path), then the foreign
+            -- namespace (400 invalid_request) — is ONE gate evaluated before
+            -- verify_request IN EVERY CONNECTION STATE. P-5 had kept the established
+            -- connection on verify-first for invalid_path ("a 401 there is about this
+            -- frame's signature, which a retry can fix"), so an established request
+            -- failing both was 401; X-2 rules it 400 invalid_path: nothing in the
+            -- address reads the signature, the capability or the connection state.
+            -- Canonicalization computes the DISPATCH PATH only; verify_request still
+            -- hashes execute.data.uri as sent.
             let addrPath = canonicalize (peerLocal p) (normalizeUri uri)
             established <- readIORef (connEstablished conn)
-            if not established && not (Cap.validateAbsolutePath addrPath)
+            if not (Cap.validateAbsolutePath addrPath)
               then pure (errMsg 400 "invalid_path" uri)
               else if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
               then pure (errMsg 400 "invalid_request" "not local peer")
@@ -1682,8 +1681,10 @@ dispatch p conn env = do
               ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
               ReqAllow -> do
                 -- (The §1.4 address gate that used to sit here has moved ABOVE the
-                -- verdict — §4.7 0.8.2.6 orders it before authentication. Reaching this
-                -- arm at all now means the path is local.)
+                -- verdict — §4.7 0.8.2.6 orders it before authentication, and since
+                -- post-0.8.3.24 rev 1 X-2 invalid_path is there too, in every state.
+                -- Reaching this arm at all means the path is local and valid; the
+                -- re-test below is the consume-the-error belt, unreachable.)
                 let path = addrPath
                 -- §1.4 dispatch_path: validate_absolute_path(canonical) MUST be
                 -- consumed — an error is 400 invalid_path (0.8.2.20). Every arm: no

@@ -46,16 +46,23 @@ public struct PeerID: Sendable, Equatable {
         return PeerID(keyType: keyType, hashType: hashType, digest: digest)
     }
 
-    /// §1.5's canonical-form table for the ALLOCATED key types — Production (Ed25519),
-    /// Validated (Ed448) and Allocated-validation-deferred (ML-DSA-65), §1.2's Status
-    /// column. Reserved codes have a canonical form fixed in advance but are not usable,
-    /// and the experimental range (0xF0–0xFE) is deployment-local; neither names a peer-id
-    /// this peer recognizes. `nil`: not allocated. (Same cut as the go vanguard.)
-    public static func canonicalHashType(_ keyType: UInt64) -> UInt64? {
+    /// ALLOCATED (§5.2 `is_canonical_peer_id`, 0.8.3.24; post-0.8.3.24 proposal rev 1, X-5):
+    /// listed in §1.5's `key_type` seed table with a status other than Reserved — `0x01`
+    /// Production, `0x02` Validated, `0x03` Allocated-validation-deferred, the Experimental
+    /// range `0xF0`–`0xFD` and `0xFE` experimental-test. A function of the PROTOCOL'S TABLE,
+    /// never of what this peer implements: it verifies Ed25519 only, and still answers
+    /// `true` for `0xFE` here. Where the peer must VERIFY an identity — a `peer_id` field at
+    /// `hello`/`authenticate` (§4.7 step 7) — it asks `PeerHandlers`' implemented set
+    /// (`keyType == 0x01`) as well, and refuses `400 unsupported_key_type` there and nowhere
+    /// else (proposal X-5, §1.5 "Where this binds"). Until this sweep the set was
+    /// `0x01`–`0x03` only ("the experimental range is deployment-local") and a declared-form
+    /// `0xFE` id was not a peer-id here: a received grant whose `peers.exclude` named one
+    /// was unreadable on this peer and honoured on a peer reading the table.
+    public static func isAllocatedKeyType(_ keyType: UInt64) -> Bool {
         switch keyType {
-        case 0x01: return 0x00          // Ed25519 → identity-multihash
-        case 0x02, 0x03: return 0x01    // Ed448, ML-DSA-65 → SHA-256 form
-        default: return nil
+        case 0x01, 0x02, 0x03: return true
+        case 0xF0...0xFE: return true
+        default: return false
         }
     }
 
@@ -94,14 +101,15 @@ public struct PeerID: Sendable, Equatable {
         return hashType == f.hashType && digest.count == f.digestLength
     }
 
-    /// §5.2 `is_canonical_peer_id` (0.8.3.24): `s` decodes, its key_type is ALLOCATED
-    /// (`canonicalHashType` non-nil: `0x01`–`0x03`; the `0xFE` question is with arch), and
+    /// §5.2 `is_canonical_peer_id` (0.8.3.24; post-0.8.3.24 proposal rev 1, X-5): `s`
+    /// decodes, its key_type is ALLOCATED (`isAllocatedKeyType` — §1.5's table, `0xFE`
+    /// included, `0xF0`–`0xFD` allocated but with no declared form so never canonical), and
     /// it is `in_declared_form` — canonical hash_type AND declared digest length. One form
     /// per key_type (§1.5): the SHA-256 form of an Ed25519 key, or an Ed25519 id with a
     /// 33-byte digest, is NOT a peer-id. (Until 0.8.3.24 this compared hash_type only, so
     /// `01 00 ‖ 33 B` was canonical at mint, in a received `peers` and at the path guard.)
     public static func isCanonical(_ s: String) -> Bool {
-        guard let id = try? parse(s), canonicalHashType(id.keyType) != nil else { return false }
+        guard let id = try? parse(s), isAllocatedKeyType(id.keyType) else { return false }
         return inDeclaredForm(keyType: id.keyType, hashType: id.hashType, digest: id.digest)
     }
 

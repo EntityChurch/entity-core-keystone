@@ -343,9 +343,9 @@ func TestQRR5ShortBase58PeerPattern(t *testing.T) {
 			d[i] = byte(0xA0 + i)
 		}
 		s := entitycore.PeerID{KeyType: entitycore.KeyTypeEd25519, HashType: entitycore.HashTypeIdentity, Digest: d}.Format()
-		// It decodes in Ed25519's canonical hash_type. Since 0.8.3.24 a digest of the
-		// wrong length is not in_declared_form either (V-1), but the is_peer_id floor
-		// answers first, so the code stays 400 invalid_request (V1h).
+		// It decodes in Ed25519's canonical hash_type, with a digest that is not
+		// in_declared_form (V-1). is_peer_id's floor is no longer asked at configure
+		// (post-0.8.3.24 rev 1, X-7), so it is step 4: 400 unsupported_key_type.
 		if _, err := entitycore.ParsePeerID(s); len(s) >= 46 || err != nil {
 			t.Fatalf("fixture: %q (len %d) is not a short decoding Base58 string", s, len(s))
 		}
@@ -355,20 +355,24 @@ func TestQRR5ShortBase58PeerPattern(t *testing.T) {
 	if s, c := configure(f.x.PeerID()); s != 200 {
 		t.Fatalf("antecedent: configure at a canonical Base58 peer-id: %d %q", s, c)
 	}
+	// RE-POINTED (post-0.8.3.24 rev 1, X-7, 2026-10-05): R5 answered 400
+	// invalid_request by the is_peer_id floor; X-7's order does not ask it, and a
+	// decoding value in a form §1.5 does not admit is 400 unsupported_key_type.
 	for _, n := range []int{1, 8, 31} {
 		pp := short(n)
-		if s, c := configure(pp); s != 400 || c != "invalid_request" {
-			t.Errorf("Base58 %q (len %d, decodes canonically, fails is_peer_id): %d %q, want 400 invalid_request", pp, len(pp), s, c)
+		if s, c := configure(pp); s != 400 || c != "unsupported_key_type" {
+			t.Errorf("Base58 %q (len %d, decodes, not in_declared_form): %d %q, want 400 unsupported_key_type", pp, len(pp), s, c)
 		}
 	}
-	// the hex test runs first: a 66-char lowercase-hex string is the hex form, even
-	// where every character is also Base58.
+	// the hex test runs before the decode test: a 66-char lowercase-hex string is
+	// classified as hex even where every character is also Base58 — and since X-1 the
+	// hex form is `00` + 64 hex, so 66 × 'a' is 400 invalid_request (it was STORED).
 	hexAlsoB58 := ""
 	for i := 0; i < 66; i++ {
 		hexAlsoB58 += "a"
 	}
-	if s, c := configure(hexAlsoB58); s != 200 {
-		t.Errorf("66 × 'a' (hex form, also Base58 alphabet): %d %q, want 200 (the hex form)", s, c)
+	if s, c := configure(hexAlsoB58); s != 400 || c != "invalid_request" {
+		t.Errorf("66 × 'a' (lowercase hex not 00-prefixed, also Base58 alphabet): %d %q, want 400 invalid_request", s, c)
 	}
 }
 

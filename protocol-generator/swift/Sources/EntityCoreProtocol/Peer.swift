@@ -322,26 +322,26 @@ public actor Peer {
         // A path that fails it names NO peer — not `foo` in `/foo/…`, not the `neverMatch`
         // a `./…`, `../…` or `*/…` uri canonicalizes to, not a first segment that decodes as
         // a peer-id in a form §1.5 does not admit (0.8.3.21) — so it is not a foreign
-        // namespace either: it skips this gate and is refused 400 invalid_path — before
-        // the verdict on a connection not yet established (P-5, just below), after it on an
-        // established one (an unauthenticated request there keeps its 401). Until the M1
+        // namespace either: it is refused 400 invalid_path just below, in every connection
+        // state (X-2). Until the M1
         // reconciliation (2026-10-02) only the form arm ran here, and `extract_peer`
         // reads a non-peer-id first segment as the LOCAL peer, so `/foo/system/tree` and
         // `./system/tree` walked on to resolution and answered 404 handler_not_found.
         let pathValid = Capability.validateAbsolutePath(canonURI)
-        // §4.7's address table, PRE-ESTABLISHMENT row (post-0.8.3.23 proposal P-5, draft
-        // rev 1; operator accepted 2026-10-03): a non-connect EXECUTE before the handshake
-        // completes whose canonicalized path fails validate_absolute_path is 400
-        // invalid_path, BEFORE authentication and before the foreign-namespace row —
-        // "a 401 directs the caller to authenticate and retry, and for [this] address that
-        // retry cannot succeed at any authentication state". Until this sweep it took the
-        // 401 (the M1 cohort reconciliation's chosen answer, now withdrawn by P-5). On an
-        // ESTABLISHED connection nothing changes: verify_request first (a 401 there is
-        // about this frame's signature, which a retry can fix), then invalid_path below.
-        if !sess.established && !pathValid {
+        // §6.5's address gate, IN EVERY CONNECTION STATE (post-0.8.3.24 proposal rev 1, X-2:
+        // "The address precedes verification in every connection state [MUST]"; X-3: the
+        // canonicalize step above sits ahead of both states, so a RELATIVE own-namespace
+        // request before the handshake is 401, never invalid_path). A path failing
+        // validate_absolute_path is 400 invalid_path, then a foreign namespace is 400
+        // invalid_request — before the established/not-established fork, before
+        // verify_request. Nothing here reads the signature, the capability or the state.
+        // BEFORE (P-5 / M1 reconciliation R1): on an ESTABLISHED connection verify_request ran
+        // first, so an invalid path with a bad signature, or with no authority, answered 401
+        // (X2c red on this peer); the foreign-namespace row was already ahead of verification.
+        if !pathValid {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
         }
-        if pathValid && targetPeer != localPeerID {
+        if targetPeer != localPeerID {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
 
@@ -372,14 +372,6 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "chain_depth_exceeded")) ?? fallbackError()
         case .allow:
             break
-        }
-
-        // §1.4 dispatch_path / §6.5: validate_absolute_path's verdict, CONSUMED — after
-        // verify_request, before handler resolution. An EXECUTE addressed under a path
-        // that is not `/{peer_id}/…` (or under a non-canonical spelling of a peer-id — the
-        // local peer's SHA-256 form, say) is 400 invalid_path, never a dispatch.
-        if !pathValid {
-            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
         }
 
         // Ingest signatures from envelope.included (§6.5 dispatcher-level).

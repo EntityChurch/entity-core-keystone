@@ -40,13 +40,25 @@ let canonical_form_table : (int * (int * int)) list =
     (0x0A, (0x00, 33));   (* P-256 (Reserved): identity, 33 B compressed *)
     (0xFE, (0x01, 32)) ]  (* experimental-test: SHA-256 form *)
 
-(* The key types this peer counts as ALLOCATED for [is_canonical] (§1.5 seed table:
-   Production 0x01, Validated 0x02, Allocated 0x03). Reserved codes have a form fixed
-   in advance but are not usable (§1.2's Status force), and 0xFE is deployment-local
-   and refused here. 0.8.3.24's pseudocode comment calls 0xFE allocated ("a peer that
-   does not implement one still refuses it"); the set is kept as it was, per the
-   recipe, and the question is routed to arch. *)
-let allocated_key_types = [ 0x01; 0x02; 0x03 ]
+(* ALLOCATED, for [is_canonical] and [canonical_hash_type]: listed in §1.5's `key_type`
+   seed table with a status other than Reserved -- 0x01 Production, 0x02 Validated,
+   0x03 Allocated, the experimental range 0xF0-0xFD, and 0xFE experimental-test. A
+   FACT ABOUT THE PROTOCOL'S TABLES, never about what this peer implements
+   (post-0.8.3.24 proposal rev 1, X-5; §5.2 is_canonical_peer_id's comment, 0.8.3.24:
+   "experimental codes, 0xFE included, are allocated"): two peers MUST decide one
+   grant's readability identically. 0xF0-0xFD have no declared form, so
+   [in_declared_form] is false for them and they stay non-canonical; a declared-form
+   0xFE id IS a peer-id in a `peers` value, a policy peer_pattern and a path segment.
+   Where this peer must VERIFY the identity -- a peer_id field at hello / authenticate
+   (§4.7 step 7, §4.6 step 0) -- it still refuses 0xFE 400 unsupported_key_type,
+   because it implements Ed25519 only; that test reads the IMPLEMENTED key type, never
+   this set (Peer.connect_handler).
+   UNTIL X-5 this was [0x01; 0x02; 0x03] ("0xFE is deployment-local and refused
+   here"), so a received grant whose `peers.exclude` named a declared-form 0xFE id was
+   void here and honoured at a peer reading the comment the other way.
+   PLANT X5p1: drop 0xFE from this set. *)
+let is_allocated (key_type : int) : bool =
+  key_type = 0x01 || key_type = 0x02 || key_type = 0x03 || (key_type >= 0xF0 && key_type <= 0xFE)
 
 (* §5.2 has_declared_form (0.8.3.24): [key_type] is listed in the table above. *)
 let has_declared_form (key_type : int) : bool = List.mem_assoc key_type canonical_form_table
@@ -58,7 +70,7 @@ let declared_hash_type (key_type : int) : int option =
 (* [canonical_hash_type key_type] -- the same, for ALLOCATED codes only; what
    [derive] and [is_canonical] read. [None]: not allocated. *)
 let canonical_hash_type (key_type : int) : int option =
-  if List.mem key_type allocated_key_types then declared_hash_type key_type else None
+  if is_allocated key_type then declared_hash_type key_type else None
 
 (* §5.2 in_declared_form (0.8.3.24): the table's hash_type AND the table's digest
    length. UNTIL 0.8.3.24 this peer compared the hash_type only, so an Ed25519 id with
@@ -69,8 +81,9 @@ let in_declared_form ~(key_type : int) ~(hash_type : int) (digest : string) : bo
   | Some (h, n) -> hash_type = h && String.length digest = n
   | None -> false
 
-(* [is_canonical p] is §5.2's is_canonical_peer_id (0.8.3.24): [p] decodes, its
-   key_type is allocated, and it is in its declared form -- canonical hash_type AND
+(* [is_canonical p] is §5.2's is_canonical_peer_id (0.8.3.24; post-0.8.3.24 rev 1
+   X-5: a function of §1.5's tables and the value only): [p] decodes, its
+   key_type is allocated ([is_allocated]), and it is in its declared form -- canonical hash_type AND
    declared digest length. One form per key_type (§1.5): a value that decodes in any
    other form -- the SHA-256 form of an Ed25519 key, or a digest of the wrong length --
    is NOT a peer-id, so equal identities are equal strings and no comparison needs a
@@ -79,7 +92,7 @@ let is_canonical (p : string) : bool =
   match parse p with
   | exception _ -> false
   | { key_type; hash_type; digest } ->
-      List.mem key_type allocated_key_types && in_declared_form ~key_type ~hash_type digest
+      is_allocated key_type && in_declared_form ~key_type ~hash_type digest
 
 (* [derive ~key_type public_key] is §7.4's derive_peer_id: the hash_type is
    canonical_hash_type(key_type) from the §1.5 TABLE, never chosen by key size, and

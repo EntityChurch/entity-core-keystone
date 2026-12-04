@@ -21,6 +21,7 @@
 //   M1 accept any hash_type that parses                 → testRmUnallocatedHashType{AtHello,AtAuthenticate}
 //   M2 refuse the hash_type at authenticate step 0      → testRmAuthenticateHashTypeAfterSignature
 //   M3 drop the digest-length check                     → testRmWrongDigestLengthIsStructure
+//      (now step 7 unsupported_key_type — post-0.8.3.24 rev 1 X-6; see AddressFloorTests X6p)
 
 import XCTest
 import Foundation
@@ -278,13 +279,14 @@ final class ConnectOrderTests: XCTestCase {
              401, "authentication_failed")
     }
 
-    // A digest of the wrong length for its DECLARED (allocated) types does not decode:
-    // step 4, 400 invalid_request. PLANT M3: drop the digest-length check (the hello is
-    // then accepted, 200).
+    // A digest of the wrong length DECODES (§7.4) and is a form §1.5 does not admit: step 7,
+    // 400 unsupported_key_type (post-0.8.3.24 proposal rev 1, X-6 — this row asserted step 4's
+    // invalid_request, §1.2's Status reading, until then; the name is kept for history).
+    // PLANT M3: drop the digest-length check from in_declared_form (the hello is then accepted, 200).
     func testRmWrongDigestLengthIsStructure() async throws {
         let f = try await fixture()
         let short = PeerID(keyType: 0x01, hashType: 0x00, digest: [UInt8](repeating: 0x11, count: 31)).format()
         want("hello peer_id with a 31-byte identity digest",
-             try await run(f, "hello", try helloWith(f, set: ["peer_id": .text(short)])), 400, "invalid_request")
+             try await run(f, "hello", try helloWith(f, set: ["peer_id": .text(short)])), 400, "unsupported_key_type")
     }
 }

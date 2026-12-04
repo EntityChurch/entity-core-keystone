@@ -71,7 +71,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        constraints/allowances unreadable (dispatch, listing, PD-2), V-3 grant_readable
 #        at check_path_permission and grant_subset, V-4 no relaxation from an unreadable
 #        credential grant, V-5 hex peer_pattern at the active length.
-FLOOR="${GO_TEST_FLOOR:-162}"
+#  174 = post-0.8.3.24 proposal rev 1 (SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1,
+#        2026-10-05): + twelve tests (fold_post24_test.go): X-1 hex peer_pattern is
+#        00 + 64 hex; X-5 0xFE allocated (unit, mint, received grant, hello/authenticate
+#        still 400, policy + path); X-6 wrong-length peer_id is step 7; X-7 configure's
+#        classification order; X-4 initiator form check; X-10 generic 503; verify rows
+#        X-2 (address before verify_request, established) and X-9. Re-pointed in place,
+#        not added: TestRmWrongDigestLengthIs{Structure→StepSeven},
+#        TestReconWireUnauthenticatedInvalidPath{Keeps401→Is400}, Q-5's established
+#        bad-signature rows, Q-8/R-5/V1h policy rows, Q-3's 0xFE row.
+FLOOR="${GO_TEST_FLOOR:-174}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

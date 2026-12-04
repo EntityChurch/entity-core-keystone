@@ -459,8 +459,9 @@ let peers_match ~local_peer (target_peer : string) (s : scope) : bool =
    UNTIL P-3 this was the LITERAL guard -- [not (is_canonical_peer_id seg)] -- which
    refused every path rooted at a key_type this peer does not allocate, go's fixture
    1HtVq...oooo2z (0x00/0x38) included. It deliberately does NOT call
-   [is_canonical_peer_id]: that predicate's "allocated" excludes Reserved codes and
-   0xFE and stays as it is (the refusal arm at a peer_id field, a `peers` value, mint).
+   [is_canonical_peer_id]: that predicate's "allocated" excludes Reserved codes (it
+   INCLUDES 0xF0-0xFE since post-0.8.3.24 rev 1 X-5, Peer_id.is_allocated), and a
+   Reserved code in its declared form must still pass here.
    PLANTS: Q3a the literal guard back; Q3b no guard; Q3c declared = allocated only. *)
 let non_canonical_peer_segment (path : string) : bool =
   starts_with ~prefix:"/" path

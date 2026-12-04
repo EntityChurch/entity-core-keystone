@@ -188,9 +188,11 @@ let q3 ~check =
     rows;
   check "Q-3 path_flex_ok (the tree target's guard) reads the same: (a) passes, (e) 0xFE/0x00 fails"
     (Peer.path_flex_ok (path go_fixture) && not (Peer.path_flex_ok (path (pid 0xFE 0x00))));
-  check "Q-3 is_canonical_peer_id does NOT change: the fixture, 0xFE/0x01 and 0x04/0x00 are still not peer-ids"
+  (* RE-POINTED 2026-10-05 (post-0.8.3.24 rev 1, X-5): 0xFE/0x01 IS a peer-id now
+     (allocated by the table); the fixture and Reserved 0x04 still are not. *)
+  check "Q-3 is_canonical_peer_id: the fixture and 0x04/0x00 are not peer-ids; 0xFE/0x01 is (X-5)"
     (not (Capability.is_canonical_peer_id go_fixture)
-     && not (Capability.is_canonical_peer_id (pid 0xFE 0x01))
+     && Capability.is_canonical_peer_id (pid 0xFE 0x01)
      && not (Capability.is_canonical_peer_id (pid 0x04 0x00)));
   (* over the wire, pre-establishment: the fixture is a foreign namespace, not an
      invalid path; a declared-form mismatch is an invalid path (Q-5's arm). *)
@@ -358,8 +360,9 @@ let q2 ~check =
    the two below; the ESTABLISHED rows drive Peer.dispatch on a connection that went
    through a real hello + authenticate.
    PLANTS: P5a the pre-establishment arm below the verdict (r_u_wire's three invalid-path
-   rows and "Q-5 pre-establishment, unsigned" go 401); P5b the arm applied established
-   too (the "established, bad signature" rows go 400). *)
+   rows and "Q-5 pre-establishment, unsigned" go 401). P5b (the arm applied
+   established too) IS the built behaviour since X-2 (post-0.8.3.24 rev 1, 2026-10-05);
+   its inverse is test/m1_post24.ml's X2p. *)
 let q5 ~check =
   let p = rd_peer () in
   let conn = Peer.new_conn () in
@@ -406,9 +409,12 @@ let q5 ~check =
     | None -> (-1, "")
   in
   let sha = "/" ^ sha256_form p.Peer.identity ^ "/app/x" in
-  check "Q-5 established, BAD signature, uri /foo/app/x -> 401 authentication_failed" (on ~conn ~good:false "/foo/app/x" = (401, "authentication_failed"));
-  check "Q-5 established, BAD signature, uri under the local SHA-256 form -> 401 authentication_failed"
-    (on ~conn ~good:false sha = (401, "authentication_failed"));
+  (* RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-2 = X2c): the address is
+     read before verify_request in EVERY state, so these are 400 invalid_path. They
+     asserted 401 (P5b's rows); X2p / P5b now redden them the other way. *)
+  check "Q-5 established, BAD signature, uri /foo/app/x -> 400 invalid_path (X-2)" (on ~conn ~good:false "/foo/app/x" = (400, "invalid_path"));
+  check "Q-5 established, BAD signature, uri under the local SHA-256 form -> 400 invalid_path (X-2)"
+    (on ~conn ~good:false sha = (400, "invalid_path"));
   check "Q-5 established, valid signature, uri /foo/app/x -> 400 invalid_path" (on ~conn ~good:true "/foo/app/x" = (400, "invalid_path"));
   check "Q-5 established, valid signature, uri under the local SHA-256 form -> 400 invalid_path" (on ~conn ~good:true sha = (400, "invalid_path"));
   check "Q-5 established ANTECEDENT: valid signature, canonical local uri, no handler -> 404"
@@ -532,16 +538,19 @@ let q8 ~check =
     [ ("canonical Ed25519 -> admitted and stored", x.Identity.peer_id, (200, ""), true);
       ("Ed25519 SHA-256 form -> 400 unsupported_key_type, nothing stored", sha256_form x, (400, "unsupported_key_type"), false);
       ("go's 0x00-keyed fixture (decodes) -> 400 unsupported_key_type", go_fixture, (400, "unsupported_key_type"), false);
-      ("0xFE SHA-256 form (decodes, not allocated) -> 400 unsupported_key_type",
-       Peer_id.format { Peer_id.key_type = 0xFE; hash_type = 0x01; digest = String.make 32 '\x42' }, (400, "unsupported_key_type"), false);
+      (* RE-POINTED 2026-10-05 (post-0.8.3.24 rev 1): X-5 -- a declared-form 0xFE id is
+         a peer-id; X-7 -- "1"x46 is all lowercase hex (step 3), the short value decodes
+         (step 4, no is_peer_id floor). Count unchanged. *)
+      ("0xFE SHA-256 form (allocated by the table; X-5) -> admitted and stored",
+       Peer_id.format { Peer_id.key_type = 0xFE; hash_type = 0x01; digest = String.make 32 '\x42' }, (200, ""), true);
       ("\"00abc*\" (a partial prefix) -> 400 invalid_request", "00abc*", (400, "invalid_request"), false);
       ("\"a/b\" -> 400 invalid_request", "a/b", (400, "invalid_request"), false);
       ("\"\" (empty) -> 400 invalid_request", "", (400, "invalid_request"), false);
       ("Base58, >= 46 chars, that does not decode (34 x 0xFF: an unterminated varint) -> 400 invalid_request",
        Base58.encode (String.make 34 '\xff'), (400, "invalid_request"), false);
-      ("\"1\" x 46 (decodes: 0x00/0x00 with a zero digest) -> 400 unsupported_key_type", String.make 46 '1',
-       (400, "unsupported_key_type"), false);
-      ("a short Base58 value that decodes (below the 46-char floor; reading, recipe SITES) -> 400 invalid_request",
-       Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = "ab" }, (400, "invalid_request"), false);
+      ("\"1\" x 46 (all lowercase hex digits; X-7 step 3) -> 400 invalid_request", String.make 46 '1',
+       (400, "invalid_request"), false);
+      ("a short Base58 value that decodes (X-7 step 4: no 46-char floor) -> 400 unsupported_key_type",
+       Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = "ab" }, (400, "unsupported_key_type"), false);
       ("\"default\" -> admitted", "default", (200, ""), true);
       ("a valid hex form -> admitted", hex, (200, ""), true) ]

@@ -71,10 +71,16 @@ func ParsePeerID(s string) (PeerID, error) {
 // declaredForm is one row of §1.5's canonical-form table (0.8.3.24): the canonical
 // hash_type for a key_type and the public-key size, from which the digest length
 // that form fixes follows — the key itself for identity-multihash (0x00), 32 bytes
-// for SHA-256-form (0x01). `allocated` is §1.5's seed-table status as THIS peer reads
-// it: Production / Validated / Allocated-validation-deferred (0x01–0x03). Reserved
-// codes carry a form fixed in advance but no peer supports them, and 0xFE stays
-// unallocated here (see the 0xFE note on IsCanonicalPeerID).
+// for SHA-256-form (0x01). `allocated` is §1.5's seed-table status: listed with a
+// status other than Reserved — Production / Validated / Allocated-validation-deferred
+// (0x01–0x03) and Experimental (0xFE). Reserved codes carry a form fixed in advance
+// and are not allocated. The experimental range 0xF0–0xFD is allocated too but has no
+// row here (no declared form): see Allocated.
+//
+// BEFORE (post-0.8.3.24 proposal rev 1, X-5; until 2026-10-05): 0xFE was marked
+// unallocated "because this peer does not implement it", so a declared-form 0xFE id
+// was not a peer-id HERE and a received grant excluding one was void on this peer
+// while honoured on a peer implementing 0xFE — an ALLOW split on the same bytes.
 type declaredForm struct {
 	hashType  uint64
 	pubkey    int
@@ -83,7 +89,9 @@ type declaredForm struct {
 
 // canonicalFormTable is §1.5's canonical-form table, declared ONCE, as data. Every
 // question about a peer-id's form — has_declared_form, canonical_hash_type,
-// declared_digest_length, in_declared_form, "allocated" — reads this map.
+// declared_digest_length, in_declared_form, "allocated" — reads this map. It is a
+// function of the protocol version, never of which algorithms this peer implements
+// (post-0.8.3.24 rev 1, X-5): that set is the handshake's (§4.7 step 7) alone.
 var canonicalFormTable = map[uint64]declaredForm{
 	0x01: {HashTypeIdentity, 32, true},  // Ed25519
 	0x02: {HashTypeSHA256, 57, true},    // Ed448
@@ -95,14 +103,24 @@ var canonicalFormTable = map[uint64]declaredForm{
 	0x08: {HashTypeSHA256, 48, false},   // SLH-DSA-SHA2-192s (Reserved)
 	0x09: {HashTypeIdentity, 33, false}, // secp256k1 (Reserved)
 	0x0A: {HashTypeIdentity, 33, false}, // P-256 (Reserved)
-	0xFE: {HashTypeSHA256, 64, false},   // experimental-test (refused here; §1.5)
+	0xFE: {HashTypeSHA256, 64, true},    // experimental-test (Experimental: allocated)
 }
 
-// CanonicalHashType is §1.5's canonical-form table for the ALLOCATED key types —
-// Production, Validated, and Allocated-validation-deferred (§1.2's Status column).
-// Reserved codes have a canonical form fixed in advance but are not usable, and the
-// experimental 0xFE / 0xF0–0xFD range is deployment-local and refused here; neither
-// is a peer-id this peer recognizes. ok == false: not allocated.
+// Allocated is §1.5's "allocated" as is_canonical_peer_id reads it (0.8.3.24; post-
+// 0.8.3.24 rev 1, X-5): listed in the key_type seed table with a status other than
+// Reserved — 0x01, 0x02, 0x03, the experimental range 0xF0–0xFD and 0xFE. Whether
+// THIS peer implements the algorithm is not asked here.
+func Allocated(keyType uint64) bool {
+	if f, ok := canonicalFormTable[keyType]; ok {
+		return f.allocated
+	}
+	return keyType >= 0xF0 && keyType <= 0xFD
+}
+
+// CanonicalHashType is canonical_hash_type for an ALLOCATED key_type that has a
+// declared form (§1.5): 0x01–0x03 and 0xFE. Reserved codes have a form fixed in
+// advance but are not usable, and 0xF0–0xFD have no declared form. ok == false:
+// not allocated, or no declared form.
 func CanonicalHashType(keyType uint64) (uint64, bool) {
 	f, ok := canonicalFormTable[keyType]
 	if !ok || !f.allocated {
@@ -117,8 +135,8 @@ func CanonicalHashType(keyType uint64) (uint64, bool) {
 // advance … so that allocation needs no second decision". ok == false: no declared
 // form.
 //
-// It is NOT CanonicalHashType. That one answers "is this a peer-id this peer
-// recognizes" (allocated = 0x01/0x02/0x03; is_canonical_peer_id). This one answers
+// It is NOT CanonicalHashType. That one answers "is this an allocated code's form"
+// (allocated = 0x01–0x03, 0xFE; is_canonical_peer_id). This one answers
 // "is this a second spelling of a key whose spelling is known" — the only question
 // §5.4's path guard may ask, since a path is an address, not an authentication, and
 // an older peer must still address a future algorithm's namespace (§1.4, §1.5).
@@ -163,15 +181,20 @@ func InDeclaredForm(id PeerID) bool {
 // Base58(01 00 ‖ 33 B) was a canonical peer-id — minted into `peers`, stored as a
 // policy peer_pattern, and readable in a received grant.
 //
-// 0xFE: 0.8.3.24's pseudocode calls experimental codes allocated; this peer does not
-// implement 0xFE and keeps answering false (§1.5 "refusal is conformant") — the
-// allocated set is unchanged (recipe V-1; the reading is routed to arch).
+// 0xFE (post-0.8.3.24 proposal rev 1, X-5, 2026-10-05): a function of §1.5's tables
+// and the value, never of the algorithms this peer implements — two peers MUST decide
+// one grant's readability identically. A declared-form 0xFE id (fe 01 ‖ 01 ‖ 32 B) is
+// a peer-id here although this peer does not implement 0xFE; "a peer that does not
+// implement one still refuses it" binds only where the peer must VERIFY the identity,
+// a `peer_id` field at hello/authenticate (§4.7 step 7, §1.5 "Where this binds"),
+// which asks the implemented set (connect handler), never this predicate. 0xF0–0xFD
+// are allocated with no declared form, so they stay false.
 func IsCanonicalPeerID(s string) bool {
 	id, err := ParsePeerID(s)
 	if err != nil {
 		return false
 	}
-	if _, ok := CanonicalHashType(id.KeyType); !ok {
+	if !Allocated(id.KeyType) {
 		return false
 	}
 	return InDeclaredForm(id)

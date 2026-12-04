@@ -28,6 +28,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 275 -> 276 (2026-10-05): testClosedSeamSurfacesAsConnectionBroken — §6.12 503
+# connection_broken for a reentry connection closed before the response (was 500 internal_error).
+# RAISED 261 -> 275 (2026-10-05): SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1 (post-0.8.3.24
+# proposal rev 1), X-1 X-5 X-6 X-7 X-4 X-10 built, X-2 X-3 X-9 verified (X-2's invalid_path arm
+# FIXED: it ran after verify_request on an established connection), +14: AddressFloorTests 12
+# (X1, X5a, X5c/f/h, X5d, X5e, X5g, X6a-d, X6e, X7a-f, X2a-c, X3a + X-10, X9a-d) and
+# InitiatorHelloTests +2 (X4a/X4b, X4c). Plants X1p X5p1 X5p2 X6p X7p1 X7p2 X2p X4p in their
+# headers. Rows inverted by the proposal (same counts): ConnectOrderTests M3 row, PathGuard Q3,
+# OneForm Ru 0xFE, PolicyPattern Q8, QReconciliation R5, FoldReadability V1h, Q5Established, R1 P2.
 # RAISED 251 -> 261 (2026-10-05): SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24 (the fold,
 # 0.8.3.24), V-1..V-5, +10: FoldReadabilityTests 10 (V-1 digest length in in_declared_form at mint,
 # peer_pattern, received peers, path guard + positive control + input check; V-2 non-map
@@ -85,7 +94,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-261}"
+FLOOR="${SWIFT_TEST_FLOOR:-276}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

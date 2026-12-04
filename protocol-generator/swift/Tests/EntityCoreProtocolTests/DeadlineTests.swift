@@ -172,6 +172,7 @@ final class DeadlineTests: XCTestCase {
     final class SeamRecorder: @unchecked Sendable {
         var calls: [UInt64?] = []
         var expire = false
+        var broken = false
     }
 
     /// Call dispatch-outbound's body directly with `deadline_ms = deadline` (absent on
@@ -190,6 +191,7 @@ final class DeadlineTests: XCTestCase {
         let outbound: OutboundDispatch = { _, d in
             seam.calls.append(d)
             if seam.expire { throw OutboundError.recvTimeout }
+            if seam.broken { throw SocketError.cannotConnect }
             return try Wire.decodeEnvelope(try responseBytes("rh-reentry"))
         }
         let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/validate/dispatch-outbound",
@@ -239,6 +241,15 @@ final class DeadlineTests: XCTestCase {
         let seam = SeamRecorder(); seam.expire = true
         let r = try await handlerCall(.uint(250), seam)
         XCTAssertEqual(r.0, 503); XCTAssertEqual(r.1, "recv_timeout")
+    }
+
+    // §6.12: the reentry connection closing before the response is 503
+    // connection_broken (2026-10-05). PLANT: drop the `cannotConnect` catch (the error
+    // then reaches `invokeHandler`'s generic 500 internal_error, as it did before).
+    func testClosedSeamSurfacesAsConnectionBroken() async throws {
+        let seam = SeamRecorder(); seam.broken = true
+        let r = try await handlerCall(.uint(250), seam)
+        XCTAssertEqual(r.0, 503); XCTAssertEqual(r.1, "connection_broken")
     }
 
     // MARK: - end to end

@@ -191,8 +191,8 @@ outboundWithin cio mdeadline request = do
         closed <- readTVar (ioClosed cio)
         case mres of
           Just (Just env) -> pure (OutReply env)
-          Just Nothing -> pure OutUnavailable
-          Nothing -> if closed then pure OutUnavailable else retry
+          Just Nothing -> pure OutBroken
+          Nothing -> if closed then pure OutBroken else retry
       awaitExpiry = case expired of
         Nothing -> retry
         Just t -> readTVar t >>= check >> pure OutTimedOut

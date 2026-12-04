@@ -111,12 +111,15 @@ final class PathGuardTests: XCTestCase {
         await server.stop()
     }
 
-    // `is_canonical_peer_id` does NOT change: allocated = 0x01/0x02/0x03.
+    // `is_canonical_peer_id` did not change at Q-3 (allocated = 0x01/0x02/0x03 then). The
+    // post-0.8.3.24 proposal rev 1 (X-5) widened ALLOCATED to §1.5's table — 0xF0–0xFE — so a
+    // declared-form 0xFE/0x01 32 B id IS canonical now (this row asserted false until then).
     func testQ3IsCanonicalPeerIDIsUnchanged() {
         XCTAssertTrue(Capability.isCanonicalPeerID(x.peerID))
         XCTAssertTrue(Capability.isCanonicalPeerID(id(0x02, 0x01)))
         XCTAssertTrue(Capability.isCanonicalPeerID(id(0x03, 0x01)))
-        for (what, s) in [("0xFE/0x01", id(0xFE, 0x01)), ("0x04/0x00", id(0x04, 0x00)),
+        XCTAssertTrue(Capability.isCanonicalPeerID(id(0xFE, 0x01)), "X-5: a declared-form 0xFE id is a peer-id")
+        for (what, s) in [("0x04/0x00", id(0x04, 0x00)),
                           ("go fixture", Self.goFixture), ("0x0B/0x00", id(0x0B, 0x00))] {
             XCTAssertFalse(Capability.isCanonicalPeerID(s), "\(what) became a peer-id")
         }

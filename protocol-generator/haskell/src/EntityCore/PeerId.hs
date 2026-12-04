@@ -66,16 +66,25 @@ parsePeerId b58 = do
     then Left (Truncated "peer_id: empty digest (§7.4)")
     else Right (PeerIdParts kt ht digest)
 
--- | §1.5's ALLOCATED key types — Production, Validated, and Allocated (validation
--- deferred): Ed25519 @0x01@, Ed448 @0x02@, ML-DSA-65 @0x03@. Reserved codes have
--- no usable form, and the experimental @0xFE@ / @0xF0–0xFD@ range is
--- deployment-local; neither names a peer-id this peer recognizes (the go
--- vanguard's call, kept for cohort uniformity).
+-- | §1.5's ALLOCATED key types: listed in the @key_type@ seed table with a status
+-- other than Reserved (0.8.3.24) — Ed25519 @0x01@, Ed448 @0x02@, ML-DSA-65 @0x03@,
+-- the experimental range @0xF0–0xFD@ and @0xFE@ experimental-test. A fact about §1.5's
+-- TABLES, never about which algorithms this peer implements (post-0.8.3.24 proposal
+-- rev 1, X-5: "two peers MUST decide one grant's readability identically"): a
+-- declared-form @0xFE@ id is a peer-id here although this peer verifies Ed25519
+-- only. The @unsupported_key_type@ refusal of a key this peer does not implement
+-- binds only where it must VERIFY the identity — a @peer_id@ field at @hello@ /
+-- @authenticate@ (§4.7 step 7) — and those sites test the implemented set
+-- (@0x01@) directly, never this predicate. Until X-5 this was @0x01–0x03@ only (the
+-- go vanguard's call), so a received grant whose @peers.exclude@ named a @0xFE@ id
+-- was void here and honoured on a peer that read §5.2's comment the other way.
 allocatedKeyType :: Integer -> Bool
-allocatedKeyType kt = kt == 0x01 || kt == 0x02 || kt == 0x03
+allocatedKeyType kt = kt == 0x01 || kt == 0x02 || kt == 0x03 || (kt >= 0xF0 && kt <= 0xFE)
 
--- | §5.2's @is_canonical_peer_id@ (0.8.3.21; digest length 0.8.3.24): @p@ decodes
--- (§7.4), its key_type is allocated (§1.5), and it is 'inDeclaredForm' — the
+-- | §5.2's @is_canonical_peer_id@ (0.8.3.21; digest length 0.8.3.24; allocated read
+-- from §1.5's tables, post-0.8.3.24 rev 1 X-5): @p@ decodes (§7.4), its key_type is
+-- allocated (§1.5 — @0xF0–0xFD@ are allocated but have no declared form, so they stay
+-- non-canonical), and it is 'inDeclaredForm' — the
 -- key_type's canonical hash_type AND the digest length that hash_type fixes. ONE
 -- FORM PER KEY_TYPE: a value that decodes in any other form — the SHA-256 form of an
 -- Ed25519 key, or an Ed25519 identity form over 33 bytes — is not a peer-id, so equal

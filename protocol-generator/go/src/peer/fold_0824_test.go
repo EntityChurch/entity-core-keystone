@@ -207,8 +207,10 @@ func TestV1WirePathGuardLength(t *testing.T) {
 	}
 }
 
-// TestV1PolicyPatternLength — V1g (400 unsupported_key_type) and V1h (under the
-// is_peer_id floor: 400 invalid_request, R5 unchanged). PLANT V1p1 (V1g).
+// TestV1PolicyPatternLength — V1g (400 unsupported_key_type) and V1h (44 chars, under
+// the is_peer_id floor). V1h RE-POINTED by post-0.8.3.24 rev 1 X-7 (2026-10-05): the
+// floor is not asked at configure, so it is step 4, 400 unsupported_key_type (it was
+// 400 invalid_request). PLANT V1p1 (V1g).
 func TestV1PolicyPatternLength(t *testing.T) {
 	f := newQR(t, 0xA7)
 	defer f.close()
@@ -231,8 +233,8 @@ func TestV1PolicyPatternLength(t *testing.T) {
 	if len(short) >= 46 {
 		t.Fatalf("V1h fixture %q is %d chars: not under the is_peer_id floor", short, len(short))
 	}
-	if s, c := configure(short); s != 400 || c != "invalid_request" {
-		t.Errorf("V1h peer_pattern Base58(01 00 ‖ 31 B) (%d chars): %d %q, want 400 invalid_request", len(short), s, c)
+	if s, c := configure(short); s != 400 || c != "unsupported_key_type" {
+		t.Errorf("V1h peer_pattern Base58(01 00 ‖ 31 B) (%d chars): %d %q, want 400 unsupported_key_type (X-7 step 4)", len(short), s, c)
 	}
 }
 
@@ -486,7 +488,9 @@ func TestV4RelaxationNeedsReadableGrant(t *testing.T) {
 // ── V-5 ─────────────────────────────────────────────────────────────────────
 
 // TestV5HexPeerPatternActiveLength — V5a: a hex peer_pattern of SHA-384's length (98)
-// is 400 invalid_request; V5b: the active format's (66) is stored. PLANT V5p.
+// is 400 invalid_request; V5b: 66 is stored. Since post-0.8.3.24 rev 1 X-1 the width
+// is the FLOOR's (`00` + 64 hex) on every home, never the active format's; on this
+// SHA-256-only peer the rows are unchanged. PLANT V5p.
 func TestV5HexPeerPatternActiveLength(t *testing.T) {
 	f := newQR(t, 0xAF)
 	defer f.close()
@@ -514,9 +518,7 @@ func TestV5HexPeerPatternActiveLength(t *testing.T) {
 			t.Errorf("V5a %d-char lowercase hex %q: %d %q, want 400 invalid_request", len(pp), pp[:8], s, c)
 		}
 	}
-	// Reported, not asserted (a reading the text does not settle): 98 lowercase-hex
-	// characters with no `0` are ALSO in the Base58 alphabet and ≥ 46 chars.
-	both := hexOfLen("ab", 98)
-	s, c := configure(both)
-	t.Logf("V5 finding probe: 98 × hex, no '0' (also Base58): %d %q", s, c)
+	// The 98-char lowercase hex with no `0` (also Base58) was reported here as a
+	// reading the text did not settle; X-7 settles it — asserted as X7a in
+	// TestX7ConfigureClassificationOrder.
 }
