@@ -231,19 +231,19 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3` is the newest vendored**, the first RELEASED text since `v0.8.2`:
-`0.8.2.32` was the last four-component mark and `0.8.3` IS its text (the component is stripped at a
-cut; development resumes at `0.8.3.N`), so a `0.8.2.NN` pin is NOT behind it by arithmetic and the
-`.31 → 0.8.3` delta is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
-**`0.8.2.31` on the 26 MAINTAINED-tier rows and `0.8.2.25` on the other 20** (`spec_pin` per peer,
-gated by `tools/spec-pin-gate.py`, which reports the 20 with a count rather than failing). ⚠ **A
+spec snapshot — **`v0.8.3.13` is the newest vendored**, unreleased `dev` text vendored ahead of the
+M1 catch-up and NOT accepted (we reported `.10` non-total). `v0.8.3` is the released `0.8.2.32` text
+(the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
+0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
+**`0.8.2.31` on 34 rows and `0.8.2.25` on 12** (`spec_pin` per peer, counts gated by
+`tools/spec-pin-gate.py`, which reports the 12 with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding cohort-wide and NONE is gated by the pinned 778-check set**, so a `0F` row is silent
 about all six; they are enumerated per item in `CONFORMANCE-MATRIX.md` footnote ¹⁴
 (`resolve_peer_scope`, §7a.1b's `deadline_ms` `[MUST]` at **0 of 46**, §4.6 step 3's
 binding-not-form test, §4.11's bounded close, tag depth, and `501`-only-after-`check_permission`).
 **`v0.8.2.28` stays vendored-and-never-implemented on purpose** — `.29` withdraws text `.28`
-carries, so a `.28` sweep implements a shape already retracted. `v0.8.2.31` (what the 26 rows
+carries, so a `.28` sweep implements a shape already retracted. `v0.8.2.31` (what the 34 rows
 implement), `v0.8.2.11`, `v0.8.2.3`, `v0.8.2` and `v0.8.0` are retained as point-in-time pins; `v7.*` retired at the V8 cutover. **The two are separate facts and
 the gap between them is deliberate**: a snapshot is what peers are *written against*, and vendoring
 runs AHEAD of implementation on purpose after `v0.8.2.25` was vendored *behind* it (its `MANIFEST.md`

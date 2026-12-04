@@ -97,6 +97,22 @@ here it DEFAULTED to the published path — same consequence, opposite mechanism
 WHAT IT CHECKS: no harness may name `status/CONFORMANCE-REPORT.json` anywhere in its
 CODE (comments are free, and several explain the rule). Writing the tracked report is
 deliberate: `tools/run-cohort-census.sh --to-status <peer>`, or an explicit `JSON_OUT=`.
+
+────────────────────────────────────────────────────────────────────────────────────
+D. AN ENV OVERRIDE THE INNER RUN CONSUMES MUST CROSS THE CONTAINER BOUNDARY
+
+Invariant B in its env shape. Eight harnesses relaunch themselves inside podman and
+forward their documented overrides as `${VAR:+-e VAR="$VAR"}`. They forwarded ORACLE,
+JSON_OUT, NOBUILD and VALIDATE — and NOT `REFPEER`/`RPORT`, which the inner run reads
+through `shared/tools/refpeer.sh`. Found 2026-10-01 running the M1 tier against a
+candidate oracle: `ORACLE=<candidate> REFPEER=<candidate> ./run-s4.sh` on `lean` paired
+the CANDIDATE validator with the PINNED reference peer and reported success. Nothing in
+the output says so; only the origination probes can see it, and they PASS either way
+when the two reference peers agree.
+
+WHAT IT CHECKS: a harness that forwards ORACLE as `${ORACLE:+-e ORACLE=…}` also forwards
+REFPEER the same way. Anchored on the ORACLE form so a harness that relaunches by some
+other mechanism is not judged by this rule.
 """
 import pathlib
 import re
@@ -117,6 +133,10 @@ ORACLE_CALL = re.compile(r'"\$ORACLE"\s+-addr\b')
 # one while forwarding argv. The interpreter word is argv[0] and may be sh or bash.
 REEXEC_OPEN = re.compile(r"(?:^|\s)(?:ba)?sh\s+-[a-z]*c\s+'\s*$")
 REEXEC_ARGV = re.compile(r"""^\s*'\s+\S+\s+"\$@"\s*$""")
+# D. env-override forwarding across a self-relaunch, spelled `${VAR:+-e VAR="$VAR"}`.
+ENV_FWD_ORACLE = '${ORACLE:+-e ORACLE='
+ENV_FWD_REFPEER = '${REFPEER:+-e REFPEER='
+
 
 
 def harnesses(pg):
@@ -190,6 +210,14 @@ def check(path, seen=None):
                 "would republish a signed-off number; default to scratch and let "
                 "`--to-status` or an explicit JSON_OUT= write it: " + tracked[0].strip()[:90]]
     seen["scratch_default"] = seen.get("scratch_default", 0) + 1
+
+    # D. an env override the inner run consumes must cross the container boundary.
+    if any(ENV_FWD_ORACLE in l for l in code):
+        seen["env_fwd"] = seen.get("env_fwd", 0) + 1
+        if not any(ENV_FWD_REFPEER in l for l in code):
+            return ["forwards ORACLE into its container but not REFPEER — a candidate-"
+                    "oracle run silently pairs with the PINNED reference peer"]
+        seen["env_fwd_refpeer"] = seen.get("env_fwd_refpeer", 0) + 1
     return []
 
 
@@ -229,6 +257,10 @@ def run(quiet=False, pg=PG):
               f"scratch_default={seen.get('scratch_default', 0)} of "
               f"{len(peers)}", file=sys.stderr)
         return 1
+    if not seen.get("env_fwd"):
+        print("harness-gate: ERROR detected no env-forwarding harnesses; 8 are known to "
+              "exist, so invariant D matched nothing", file=sys.stderr)
+        return 1
     if not seen.get("reexec"):
         print("harness-gate: ERROR detected no re-exec harnesses; 11 are known to "
               "exist, so the container-block check matched nothing", file=sys.stderr)
@@ -238,7 +270,8 @@ def run(quiet=False, pg=PG):
               f"{seen['forwards']} forward caller args to the oracle, "
               f"{seen['reexec_argv']} of those hand argv across a container boundary, "
               f"{seen['scratch_default']} default their report to scratch not to the "
-              f"tracked one")
+              f"tracked one, {seen['env_fwd_refpeer']} of {seen['env_fwd']} env-forwarding "
+              f"harnesses hand REFPEER across the boundary")
     return 0
 
 
@@ -296,6 +329,10 @@ def self_test():
     attempt("default -json-out back onto the TRACKED report (JSON_OUT= form)", "ada",
             lambda s: s.replace('JSON_OUT="${JSON_OUT:-/tmp/ec-s4-ada.json}"',
                                 'JSON_OUT="/work/protocol-generator/ada/status/CONFORMANCE-REPORT.json"'))
+
+    # D. env forwarding. `lean` is the harness the defect was found on.
+    attempt("self-relaunch stops forwarding REFPEER", "lean",
+            lambda s: s.replace(' ${REFPEER:+-e REFPEER="$REFPEER"}', ""))
 
     attempt("unmodified tree is accepted", "go", lambda s: s + "\n# touched\n",
             expect_fail=False)

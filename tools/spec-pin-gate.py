@@ -279,6 +279,38 @@ def check_vendored(agents_text=None, root=None):
     return errors, reports, len(snaps)
 
 
+# Check 4b. The SAME paragraph also states what the cohort IMPLEMENTS, as two counts, and
+# those rotted the way the snapshot name did: "26 rows at .31, 20 at .25" stood while the
+# roster moved to 34/12 (eight backlog peers pinned 2026-09-28) — found 2026-10-01 by a
+# recipe-drafting read, not by any gate. Every count the sentence names must equal the
+# roster's count for that pin.
+IMPLEMENTS_CLAIM = re.compile(
+    r"IMPLEMENTS is\s+\*\*`(\d+(?:\.\d+){1,3})` on (\d+) rows and `(\d+(?:\.\d+){1,3})` on (\d+)\*\*")
+
+
+def check_implemented(roster, agents_text=None):
+    """Check 4b. Returns a list of errors."""
+    from collections import Counter
+    text = agents_text if agents_text is not None else AGENTS.read_text(encoding="utf-8")
+    m = IMPLEMENTS_CLAIM.search(text)
+    if not m:
+        return ["AGENTS.md: the sentence stating what the cohort IMPLEMENTS (**`<pin>` on N rows "
+                "and `<pin>` on M**) is GONE or reworded past check 4b. Change the regex in "
+                "the same commit as the wording."]
+    have = Counter(v for _, _, v in roster)
+    errs = []
+    for pin, n in ((m.group(1), int(m.group(2))), (m.group(3), int(m.group(4)))):
+        if have.get(pin, 0) != n:
+            errs.append(f"AGENTS.md: claims `{pin}` on {n} rows; tools/peer-tiers.tsv has "
+                        f"{have.get(pin, 0)}. The prose has rotted while the column held.")
+    claimed = {m.group(1), m.group(3)}
+    other = {p: c for p, c in have.items() if p not in claimed}
+    if other:
+        errs.append(f"AGENTS.md: the IMPLEMENTS sentence names two pins but the roster also "
+                    f"carries {dict(other)} — the sentence no longer describes the cohort.")
+    return errs
+
+
 def check(roster, specs):
     """Checks 1-3. Returns (errors, reports, n_examined)."""
     errors, reports = [], []
@@ -407,7 +439,7 @@ def run(quiet=False):
     specs = matrix_specs()
     errors, reports, n = check(roster, specs)
     v_errors, _, n_snaps = check_vendored()
-    errors = errors + v_errors
+    errors = errors + v_errors + check_implemented(roster)
 
     if errors:
         print("spec-pin-gate: FAIL")
@@ -545,6 +577,19 @@ def self_test():
     with tempfile.TemporaryDirectory() as td:
         errs, _, _ = check_vendored(agents_src, Path(td))
         expect("plant: no snapshot directories found (examined-zero-things)", errs, True)
+
+    # --- check 4b: the IMPLEMENTS counts vs the roster ---------------------------------
+    expect("clean tree: AGENTS.md's IMPLEMENTS counts match the roster",
+           check_implemented(read_roster(), agents_src), False)
+    # Plant 9 — the historical rot, verbatim in shape: the counts from before eight peers moved.
+    stale_n = IMPLEMENTS_CLAIM.sub(lambda m: m.group(0).replace(f" on {m.group(2)} rows", " on 26 rows")
+                                   .replace(f" on {m.group(4)}**", " on 20**"), agents_src, count=1)
+    assert stale_n != agents_src, "plant 9 did not apply"
+    expect("plant: AGENTS.md IMPLEMENTS counts are stale (26/20)",
+           check_implemented(read_roster(), stale_n), True)
+    # Plant 10 — reworded past the regex.
+    expect("plant: the IMPLEMENTS sentence is reworded past the regex",
+           check_implemented(read_roster(), agents_src.replace("IMPLEMENTS is", "implements is", 1)), True)
 
     # --- the --since set difference, driven directly ------------------------------------
     # Three peers: `a` swept and recorded, `b` swept and NOT recorded, `c` recorded with no
