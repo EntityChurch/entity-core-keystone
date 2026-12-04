@@ -242,15 +242,31 @@ let envelope_of_cbor (c : Cbor.t) : envelope =
   entity_test root_c;
   List.iter (fun (_, v) -> entity_test v) inc_kvs;
   (* hash format over every hash: every content_hash, then every included key *)
+  (* Amendment DRAFT 3 D-12 (F154): inside this cause, MALFORMED WINS, order-independently.
+     Every hash is classified (undecodable or a supported format at the wrong width ->
+     malformed; a format this peer does not run -> unsupported, whatever its length), and
+     the cause answers 400 invalid_request if ANY is malformed, else
+     400 unsupported_content_hash_format. Until DRAFT 3 the first failing hash in walk
+     order decided, so an unsupported hash sorting first beat a malformed one.
+     PLANT P-D12: raise the first failure in walk order -> m1_amend3 "D12" rows red. *)
   let carried v = match map_get v "content_hash" with Some (Cbor.Bytes h) -> h | _ -> "" in
-  hash_form (carried root_c);
-  List.iter (fun (_, v) -> hash_form (carried v)) inc_kvs;
-  List.iter
-    (fun (k, _) ->
-      match k with
-      | Cbor.Bytes h -> hash_form h
-      | _ -> raise (Bad_entity "envelope: included key not a byte string"))
-    inc_kvs;
+  let verdict h = match hash_form h with () -> None | exception (Bad_entity _ as e) -> Some (true, e)
+                                         | exception (Unsupported_hash_format _ as e) -> Some (false, e) in
+  let verdicts =
+    List.filter_map Fun.id
+      (verdict (carried root_c)
+       :: List.map (fun (_, v) -> verdict (carried v)) inc_kvs
+       @ List.map
+           (fun (k, _) ->
+             match k with
+             | Cbor.Bytes h -> verdict h
+             | _ -> Some (true, Bad_entity "envelope: included key not a byte string"))
+           inc_kvs)
+  in
+  (match List.find_opt fst verdicts, verdicts with
+   | Some (_, e), _ -> raise e
+   | None, (_, e) :: _ -> raise e
+   | None, [] -> ());
   (* root binding, then the included key bindings *)
   let root = wire_entity root_c in
   let included =

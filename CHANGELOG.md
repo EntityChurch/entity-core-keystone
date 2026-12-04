@@ -50,8 +50,19 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
     `once: true` on one is `501`, `409` or `400`, by the same order every other refusal there follows.
   - A refusal that could not read a request id carries the empty string, and these peers never send an
     empty request id.
-- Measured at the 900-check set `eb9585af…`: **0F on all five** (`446P/338W/0F/116S`, `lean`
-  `447P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
+  - **A `get` with no `resource` is checked on the prefix it lists**, the root for the empty target, as if the
+    caller had named it: a capability that does not cover it is `403 capability_denied`, where it used to be a
+    `200` with an empty listing.
+  - **An empty `targets` list and an empty `request_id` are `400 invalid_request`**, before any authority is
+    judged. A target that a request also excludes is still `400 path_required`.
+  - **When an envelope carries both a malformed hash and one of a format the peer does not run, the answer is
+    `400 invalid_request` whatever their order**, and `400 unsupported_content_hash_format` only when no hash is
+    malformed.
+  - **A session's own operations are also refused if they carry `audience` or `expires_at`**, still after `501`
+    and `409`, and these peers never send one that way.
+  - **A resource `exclude` entry such as `../x` is `400 invalid_path`**, as a target already was.
+- Measured at the 905-check set `cfc73bc1…`: **0F on all five** (`451P/338W/0F/116S`, `lean`
+  `452P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
 
 ### Fixed
 

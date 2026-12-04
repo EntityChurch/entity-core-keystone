@@ -358,7 +358,15 @@
 #         handler_not_found (handler resolution before validity), and the same cap at the tree
 #         handler stays 403 capability_expired. Found by amend-probe f128_expired_cap_no_handler
 #         (A-LEAN-K31-2). Red first: 1841 · 1 fail of 1842. PROOF_FLOOR 51 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1842}"
+#   1895  2026-10-18, K-32-1: amendment DRAFT 3 Part D (`k32Cases`, +53) — D-10 4 (a get with no
+#         resource is checked on its prefix, the root; catch-all absent == targets [""]) · D-11 11
+#         (targets: [] and request_id "" are member types; the two empties and exclude [] untouched)
+#         · D-12 12 (malformed wins inside the hash-format cause, both orders; it already held) ·
+#         D-13 14 (audience/expires_at on a connect EXECUTE → 400 at step 4, after 501/409; the
+#         sender's half) · D-14 12 (every exclude entry admitted; 400 invalid_path before 404/403).
+#         Every group planted red (7 plants; D-12 by a planted positional order). PROOF_FLOOR 51
+#         unchanged (no proved property moved).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1895}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

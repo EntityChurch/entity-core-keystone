@@ -55,6 +55,7 @@ import qualified PlainSpec
 import qualified Draft7Spec
 import qualified Align291Spec
 import qualified Amend2Spec
+import qualified Amend3Spec
 import qualified ExporterVectorSpec
 import qualified TypeRegistrySpec
 
@@ -114,4 +115,5 @@ main = hspec $ do
   Draft7Spec.spec
   Align291Spec.spec
   Amend2Spec.spec
+  Amend3Spec.spec
   ExporterVectorSpec.spec

@@ -991,16 +991,26 @@ func joinSlash(segs []string) string {
 }
 
 // resourceTargetsAdmissible is §6.5's resource admission (F128): no entry of
-// execute.resource.targets canonicalizes to NEVER_MATCH (§5.4). No `resource` admits.
+// execute.resource.targets — and, DRAFT 3 D-14 (F155 b), no entry of
+// execute.resource.exclude — canonicalizes to NEVER_MATCH (§5.4). No `resource` admits.
+// An unmatchable exclude is a fault in the caller's own bytes exactly as a target is, so
+// it is 400 invalid_path here, before 404 and 403; the in-predicate rule (an unmatchable
+// exclude covers everything, §5.4) stays as the second layer for a path that reaches
+// check_resource_scope without admission.
+// BEFORE (2026-10-18, DRAFT 2): targets only — an exclude of `../system/tree` was
+// admitted, carved nothing out in effectiveTargets' caller-exclude arm, and the request
+// was served 200.
 func resourceTargetsAdmissible(localPeer string, exec Entity) bool {
 	r, ok := exec.Field("resource")
 	if !ok {
 		return true
 	}
-	tv, _ := MapField(r, "targets")
-	for _, t := range tv.Array {
-		if t.Kind == cbor.KindText && canon(localPeer, t.Text) == neverMatch {
-			return false
+	for _, key := range []string{"targets", "exclude"} {
+		lv, _ := MapField(r, key)
+		for _, t := range lv.Array {
+			if t.Kind == cbor.KindText && canon(localPeer, t.Text) == neverMatch {
+				return false
+			}
 		}
 	}
 	return true

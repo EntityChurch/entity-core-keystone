@@ -841,8 +841,12 @@ connectHandler p conn exec included = do
 --   @renew@ 400 (this step). (@once: 5@ is member types, step 1a.)
 connectStructureRefusal :: Entity -> Maybe Outcome
 connectStructureRefusal exec
-  | isJust (field exec "author") || isJust (field exec "capability") =
-      Just (errMsg 400 "invalid_request" "connect: a connect EXECUTE carries no author and no capability (section 4.2a)")
+  -- Amendment DRAFT 3, D-13 (F155 a), with D-6: each of the four binds a request
+  -- to an author, and a connect operation has no author and no signature, so on
+  -- one they are claims nobody signed. Until DRAFT 3 an unauthored audience or
+  -- expires_at on renew was ignored (200).
+  | any (\k -> isJust (field exec k)) ["author", "capability", "audience", "expires_at"] =
+      Just (errMsg 400 "invalid_request" "connect: a connect EXECUTE carries none of author, capability, audience and expires_at (section 4.2a)")
   | field exec "once" == Just (VBool True) =
       Just (errMsg 400 "invalid_request" "connect: once on an EXECUTE with no author (section 4.2b item 1)")
   | otherwise = Nothing
@@ -1100,12 +1104,15 @@ resourceTarget exec = case field exec "resource" of
     _ -> Nothing
   Nothing -> Nothing
 
--- | Every @resource.targets@ entry that is text (member types has already refused
--- a non-text one), for resource admission (F128).
-resourceTargets :: Entity -> [Text]
-resourceTargets exec = case field exec "resource" >>= (`mapGet` "targets") of
-  Just (VArray xs) -> [t | VText t <- xs]
-  _ -> []
+-- | Every path the caller writes in @resource@ — each @targets@ entry and, since
+-- amendment DRAFT 3's D-14, each @exclude@ entry — that is text (member types has
+-- already refused a non-text one), for resource admission (F128, D-14).
+resourcePaths :: Entity -> [Text]
+resourcePaths exec = concatMap member ["targets", "exclude"]
+  where
+    member k = case field exec "resource" >>= (`mapGet` k) of
+      Just (VArray xs) -> [t | VText t <- xs]
+      _ -> []
 
 -- | §1.4 / §5.4 path-flex validation before canonicalize.
 pathFlexOk :: Text -> Bool
@@ -1355,7 +1362,22 @@ treeGet p ctx = do
       -- resource-OPTIONAL and BROAD-RESULT, absent-case answer "the root listing",
       -- self-excluded case "400 path_required". Both arms are pinned by text and
       -- neither is this peer's choice.
-      | not hadResource -> buildListing p ctx ("/" <> peerLocal p <> "/")
+      --
+      -- Amendment DRAFT 3, D-10 (F151): with `resource` ABSENT this check is "the
+      -- sole enforcement" (§6.3 item 2), so the handler checks the subject the
+      -- request ranges over, as dispatch would have checked it had it been named:
+      -- the listing's PREFIX, which for the empty target is the root. A denial is
+      -- 403 capability_denied; the listing filter then judges each entry as
+      -- before. A grant covering the root as a named target covers it absent, so
+      -- under a catch-all grant this is the same 200 and the same listing as
+      -- `targets: [""]`. Until DRAFT 3 the absent case went straight to the
+      -- filter, and a child narrowed to one subtree got 200 with count 0 where
+      -- naming the root got 403. (Core `get` only.)
+      | not hadResource ->
+          let root = "/" <> peerLocal p <> "/"
+           in if not (pathPermitted p ctx "get" root)
+                then pure (errMsg 403 "capability_denied" root)
+                else buildListing p ctx root
       -- The self-excluded request: `resource` PRESENT, every target carved out by
       -- the caller's OWN exclude. Serving it the absent case "answers a request
       -- for one excluded path with a listing of the tree" (EXTENSION-TREE §2.2a) —
@@ -2635,7 +2657,13 @@ dispatch p conn env = do
                         -- and whether or not a handler exists: the fault is in the
                         -- caller's own bytes. Until DRAFT 2 it reached the matcher
                         -- (403 capability_denied) or handler resolution (404).
-                        else if any (\tg -> Cap.canonicalize (peerLocal p) tg == Cap.neverMatch) (resourceTargets exec)
+                        -- DRAFT 3, D-14 (F155 b): every path the caller writes in
+                        -- `resource` — each `targets` entry AND each `exclude`
+                        -- entry ('resourcePaths'). An unmatchable exclude used to
+                        -- reach the in-predicate rule (it covers everything) and
+                        -- answer 200 or path_required; that rule stays as the
+                        -- second layer for a path that reaches it otherwise.
+                        else if any (\tg -> Cap.canonicalize (peerLocal p) tg == Cap.neverMatch) (resourcePaths exec)
                         then pure (errMsg 400 "invalid_path" "resource target does not canonicalize (section 5.4)")
                         else do
                           mres <- resolveHandler p path

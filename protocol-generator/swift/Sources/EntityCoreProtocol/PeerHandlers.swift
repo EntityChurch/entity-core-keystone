@@ -53,9 +53,15 @@ extension Peer {
     /// BEFORE: `author`/`capability` were ignored on the connect path (`renew` + author → 200),
     /// and `once: true` was refused `400` ahead of the connection handler, so an unimplemented
     /// operation answered 400 instead of 501 and a second `authenticate` 400 instead of 409.
+    ///
+    /// * **D-13** (amendment DRAFT 3, F155 a) — the same for `audience` and `expires_at`: each of
+    ///   the four binds a request to an author, and a connect operation has no author and no
+    ///   signature, so on one they are claims nobody signed. Still step 4, so `501` and `409`
+    ///   come first whatever these members hold. BEFORE: an unauthored `audience` or
+    ///   `expires_at` on `renew` was served (200), or an elapsed one refused 403.
     private func connectStructureRefusal(_ root: Entity, _ requestID: String) -> BuiltEntity? {
         let d = root.data
-        if d.mapValue("author") != nil || d.mapValue("capability") != nil {
+        if ["author", "capability", "audience", "expires_at"].contains(where: { d.mapValue($0) != nil }) {
             return connectRefusal(requestID, 400, "invalid_request")
         }
         if d.mapValue("once").flatMap(Capability.boolValue) == true {
@@ -370,7 +376,19 @@ extension Peer {
                 // resource-OPTIONAL and BROAD-RESULT, absent-case answer "the root
                 // listing", self-excluded case "400 path_required". Both arms are pinned
                 // by text and neither is this peer's choice.
-                return try await buildListing(requestID: requestID, path: "/" + localPeerID + "/", ctx: ctx)
+                //
+                // D-10 (amendment DRAFT 3, F151): with `resource` ABSENT the handler's
+                // `check_path_permission` is the sole enforcement (§6.3 item 2), and it checks
+                // the subject the request ranges over AS DISPATCH WOULD HAVE HAD IT BEEN NAMED —
+                // for a listing its prefix, here the root. Denied → `403 capability_denied`; the
+                // listing filter then judges each entry as before. A grant covering the root as
+                // a named target (`targets: [""]`) covers it absent. BEFORE: no prefix check,
+                // so leaving out `resource` turned a dispatch `403` into `200` with `count: 0`.
+                let root = "/" + localPeerID + "/"
+                guard pathPermitted("get", root, ctx) else {
+                    return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+                }
+                return try await buildListing(requestID: requestID, path: root, ctx: ctx)
             }
             if eff.isEmpty {
                 // The self-excluded request: `resource` PRESENT, every target carved out

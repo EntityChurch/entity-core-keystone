@@ -273,6 +273,9 @@ signature; order-independent), 5 by D-6 (a connect EXECUTE carrying `author` or 
    (`resource: {exclude: [..]}`, `deliver_to: {operation: ..}`). The top-level absences (`uri`,
    `params`) are left where they were — the dispatch's — because D-2 speaks of members' types, not
    of the EXECUTE's own required set.
+   **RULED by DRAFT 3 D-11 (F152) and built (K-32-1):** *"a `resource` with no `targets` key is
+   `400 invalid_request` at member types, which D-2 already decides"* — the choice stands as the
+   text, and D-11 adds the cardinality half (`targets: []` → `400 invalid_request`; see A-GO-011).
 2. **`system/bounds` has two declarations.** Core §3.11 declares seven fields (`ttl`, `budget`,
    `chain_id`, `parent_chain_id`, `cascade_depth`, `chain_depth`, `visited`); ENTITY-NATIVE-TYPE-
    SYSTEM §10.6 declares four (`ttl`, `budget`, `chain_id`, `visited`). **Choice:** core §3.11's
@@ -292,3 +295,43 @@ signature; order-independent), 5 by D-6 (a connect EXECUTE carrying `author` or 
    test names no local peer); `BuildExecute` and `outboundDispatch` build a connect operation bare,
    `{root}`. D-8's sender half is enforced where every outbound EXECUTE is registered
    (`transportIO.outboundWithin`): a `request_id` that is absent, not text, or `""` is never sent.
+   **SUPERSEDED by DRAFT 3 D-13 (F155 a), built (K-32-1):** the sender rule is now *"none of
+   `author`, `capability`, `audience` and `expires_at`"*, and the receiver refuses all four at §4.7
+   step 4. `MakeExecute` now also drops `expires_at` on a connect path. This item used to say the
+   sender wrote no `author`/`capability`/`audience` and left `expires_at` unaddressed, and the
+   receiver served a `renew` carrying `audience` or `expires_at` alone (`200`).
+
+## A-GO-011: amendment DRAFT 3 (post-0.8.3.28) D-10–D-14 — built, and what the text still leaves
+
+**Date:** 2026-10-18 · **Spec:** `spec-data/v0.8.3.28` + `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF`
+DRAFT 3 (entity-core-protocol `dev` @ `31ee818`, sha256 `a2c03690…`) · **Status:** built (K-32-1),
+`peer/draft3_test.go`, each ruling planted red
+
+DRAFT 3 rules the four K-31-1 findings this peer was measured red on at the candidate (go `68cb9fa`):
+F151 by D-10, F152 by D-11, F154 by D-12, F155 (a) by D-13 and (b) by D-14. What was built:
+D-10 — `treeHandler.get`'s absent-`resource` arm checks the root (`/{peer}/`, what `targets: [""]`
+canonicalizes to) before listing, `403 capability_denied` on denial; D-11 — member types requires a
+non-empty `request_id` and a non-empty `resource.targets`; D-12 — `EnvelopeOfCbor` classifies every
+hash before answering, malformed over unsupported; D-13 — `connectStructure` refuses all four
+authoring members, `MakeExecute` writes none of them; D-14 — `resourceTargetsAdmissible` admits
+`exclude` entries too. Choices the text did not make:
+
+1. **D-10's check is `check_caller_path`, not bare `check_path_permission`.** The ruling names
+   §6.3 item 2's `check_path_permission`. This peer's handler-side path check has been
+   `check_caller_path` (the caller's capability AND the tree's serve bound) since 0.8.3.1's R-a, and
+   the named-target arm already uses it; the absent arm uses the same function so the two encodings
+   of one intent cannot diverge. Under a catch-all grant both answer `200` with the same count
+   (tested).
+2. **D-11's refusal of `request_id: ""` carries `request_id: ""`.** It is refused in the read loop
+   (member types) as every member-types refusal is, echoing what it read — which is `""`, the value
+   D-8 reserves for a refusal that read none. The two coincide byte-for-byte, so no peer can tell
+   which reading was taken; the text needs no change, recorded so the coincidence is not mistaken
+   for a D-8 refusal.
+3. **D-14's `NEVER_MATCH` set is §5.4's `canonicalize`, exactly.** `./`, `../` and `*/` leading
+   forms yield it. **`a//b` does not**: §5.4's `canonicalize` returns `"/" + local + "/a//b"` for
+   it, so it is admitted by D-14 and caught later (`validate_absolute_path` for a target the
+   handler reads, the in-predicate rule otherwise). A brief that listed `a//b` among the
+   `NEVER_MATCH` inputs read §1.4's empty-segment rule into `canonicalize`; this peer follows the
+   pseudocode.
+4. **D-12's root hash is in the set.** *"Across the hashes of one envelope"* is read as the root's
+   `content_hash`, every `included` key and every included entity's `content_hash`.

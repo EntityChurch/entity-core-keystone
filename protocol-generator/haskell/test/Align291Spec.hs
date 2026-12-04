@@ -273,7 +273,11 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
       withListener server $ \port -> do
         Right d <- dialSessionVia BindEcs client "127.0.0.1" port (DialPeer (peerLocal server))
         let renew rid extra = Envelope (withFields (makeConnectExecute rid "renew" (makeEntity "primitive/any" (VMap []))) extra) []
-            ping = Envelope (withFields (makeConnectExecute "a2-ping" "ping" (makeEntity "primitive/any" (VMap []))) [(VText "once", VBool True), (VText "expires_at", VUInt future)]) []
+            -- Amendment DRAFT 3 D-13: a connect EXECUTE is never SENT with
+            -- expires_at, so this client refuses the two expires_at arms unsent
+            -- (asserted below); the receiver's order for them (501 before step 4)
+            -- is Amend3Spec (D13b) (D13c).
+            ping = Envelope (withFields (makeConnectExecute "a2-ping" "ping" (makeEntity "primitive/any" (VMap []))) [(VText "once", VBool True)]) []
             ask env = do
               r <- sendOverWithin (dHandle d) (Just 3000) env
               case r of
@@ -284,7 +288,8 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
                 other -> expectationFailure ("want a reply, got " ++ label other) >> pure (-1, Nothing)
         fst <$> ask (renew "a2-false" [(VText "once", VBool False)]) `shouldReturn` 200
         ask (renew "a2-true" [(VText "once", VBool True)]) `shouldReturn` (400, Just "invalid_request")
-        ask (renew "a2-true-exp" [(VText "once", VBool True), (VText "expires_at", VUInt future)]) `shouldReturn` (400, Just "invalid_request")
+        refused <- sendOverWithin (dHandle d) (Just 3000) (renew "a2-true-exp" [(VText "once", VBool True), (VText "expires_at", VUInt future)])
+        (case refused of OutRefused _ -> True; _ -> False) `shouldBe` True
         ask ping `shouldReturn` (501, Just "unsupported_operation")
 
   describe "AL-3: a response that fails the receive boundary is discarded and counted, with no frame back" $ do

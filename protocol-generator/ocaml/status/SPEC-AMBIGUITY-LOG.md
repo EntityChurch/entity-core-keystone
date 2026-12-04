@@ -222,7 +222,29 @@ so the §5.2 pseudocode stops reading as "403 for everything".
 **V7 section:** §6.13(b), §4.8, §6.11, §9.1 floor (v7.74 A2 erratum).
 **Correction:** A-OC-003-revised (S3) and the prior `transport.ml` header read the validate-peer `origination`-category skip under `--profile core` as a *capability-scope ruling* — "no handler initiates outbound; origination is extension-only under §9.0," so one-thread-per-connection sufficed. **v7.74 A2 corrects this at the spec level**: §4.8 + §6.11 (the outbound-from-handlers seam) are part of the §9.1 floor under **both** profiles; the category-skip is a single-peer test-harness limit, NOT a capability-scope ruling. F2 builds the seam from zero (OCaml had no client transport / reentry at all): `transport.ml` now demuxes EXECUTE_RESPONSE → pending-correlation by `request_id`, dispatches inbound EXECUTE on its own thread (§4.8 so a handler awaiting outbound does not block the reader), serializes writes, and exposes the per-connection outbound primitive via `Peer.conn.outbound` + the `Peer.outbound_dispatch` handler-facing closure. Present even though no core handler originates (§6.13(b)). The stale §9.0 deferral header is swept. Verified by the socketpair reentry test in `test/selftest.ml`. (A-OC-002 Ed448 gap is unaffected — still informational.)
 
-## A-OC-011: amendment DRAFT 2 (K-31-1) — two inputs its rulings leave open · ESCALATE: arch
+## A-OC-011: amendment DRAFT 2 (K-31-1) — two inputs its rulings left open · RULED by DRAFT 3, BUILT (K-32-1)
+
+**Superseded in place (2026-10-18, K-32-1).** Both asks below, and the F128 note at the end,
+are now ruled by `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF`
+**DRAFT 3** (entity-core-protocol `dev` @ `31ee818`, sha256 `a2c03690…`), Part D, and built
+on this peer with one test group per ruling in `test/m1_amend3.ml`, each planted red:
+
+| was | DRAFT 3 | built as |
+|---|---|---|
+| item 1 (D-4: one cause, two codes) | **D-12 (F154)**: malformed wins across all hashes, else unsupported | `Model.envelope_of_cbor` classifies every hash, then answers |
+| item 2 (D-6: `audience` / `expires_at` alone) | **D-13 (F155 a)**: any of `author`, `capability`, `audience`, `expires_at` → 400 at §4.7 step 4; sender sends none | `Peer.connect_structure_refusal` (`authoring_members`); `Transport.check_outbound` |
+| the F128 note (`exclude` not admitted) | **D-14 (F155 b)**: `exclude` admitted too → 400 `invalid_path` | `Peer.resource_inadmissible` |
+| — (F151, measured by the oracle) | **D-10**: a core `get` with no `resource` is checked on its prefix → 403 | `Peer.tree_handler`'s absent arm |
+| — (F152, measured by the oracle) | **D-11**: `targets: []` and `request_id: ""` → 400 at member types | `Peer.execute_mistyped` |
+
+What this peer writes as `request_id` on the `request_id: ""` refusal: `""` (the value
+D-8 reserves; nothing else was read). `a//b` in `exclude` is NOT refused at admission:
+§5.4's `canonicalize` yields `NEVER_MATCH` only for `./`, `../` and `*/` leading paths, and
+D-14 refuses only what yields `NEVER_MATCH`; an interior empty segment in a `get` *target* is
+still the tree handler's `400 invalid_path` (`path_flex_ok`).
+
+What it used to say (DRAFT 2 era):
+
 
 **Text:** `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` DRAFT 2
 (entity-core-protocol `dev` @ `2afb584`, sha256 `3d213525…`), over vendored `v0.8.3.28`.

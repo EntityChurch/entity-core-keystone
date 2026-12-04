@@ -1,7 +1,7 @@
 # amend-probe — the amendment's inputs, driven against a peer over `plain`
 
 **What it is.** A one-sided probe for the amendment
-`PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` (DRAFT 1). It sends
+`PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` (DRAFT 1, extended through DRAFT 3). It sends
 each wire-observable input of Parts B, C and D to ONE responder and records what came back:
 status, code, whether the response named the envelope sent, whether it was signed, and whether
 the session ended. **It judges nothing.** The table below says what each possible answer means.
@@ -216,6 +216,29 @@ relative to the author's own.
 | `d7_once_renew` | `renew` with `once: true` | `400 invalid_request` | `400 invalid_request` |
 | `d7_once_preest_auth` | a pre-establishment `authenticate` with `once: true` | `400 invalid_request` | `400`, or `established` |
 | `d7_once_*_authored` | the three above with `author` and `expires_at` added | tells whether the peer's `once` refusal on a connect operation keys on the missing author or on `once` itself | — |
+
+### DRAFT 3 — D-10 … D-14
+
+Every row's answer is ruled, so the column is what DRAFT 3 requires; anything else is a defect at
+that seat (or at the probe — check the row's control first).
+
+| row | sends | DRAFT 3 answer |
+|---|---|---|
+| `d10_own_targets_root` | a *get* with `targets: [""]` under the session grant | `200`, a root listing (the `count=` in the detail line is the comparison) |
+| `d10_own_resource_absent` | the same with no `resource` | `200` with **the same `count`** as `d10_own_targets_root` (D-10's equivalence under a catch-all) |
+| `d10_narrow_targets_root` | `targets: [""]` under the narrowed child | `403 capability_denied`; with `s_narrow_resource_absent` (no `resource`, same child) it is D-10's equivalence under narrowing — both `403` |
+| `d11_own_targets_empty` | `resource: {targets: []}` | `400 invalid_request` (a stated minimum is member types) |
+| `d11_request_id_empty` | the *get* with `request_id: ""` | `400 invalid_request` |
+| `d11_two_empties_control` | `targets: [P], exclude: [P]` | `400 path_required` — the two empties are untouched |
+| `d14_own_exclude_control` | a good target with an admissible `exclude` | `200` |
+| `d14_own_exclude_{dotdot,dot,star_seg}` | `exclude` = `../system/tree`, `./x`, `*/x` | `400 invalid_path` (each canonicalizes to `NEVER_MATCH`, §5.4) |
+| `d14_own_exclude_double_slash` | `exclude: ["a//b"]` | **not ruled by D-14**: §5.4's `canonicalize` yields `NEVER_MATCH` only for a leading `./`, `../` or `*/`, so an empty interior segment is not one. Recorded, not judged — go's reference refuses it (go `-18-b` §2) |
+| `d14_narrow_exclude_dotdot` | `exclude: ["../system/tree"]` under the narrowed child | `400 invalid_path`, not `403` — admission precedes scope |
+| `d12_unsupported_only` | (repeated) an included key of format `0x7e`, 6 bytes | `400 unsupported_content_hash_format` |
+| `d12_both_unsupported_sorts_first` | (repeated) that key beside a SHA-256 key at 8 bytes | `400 invalid_request`, every run |
+| `d12_both_malformed_sorts_first` | (repeated) that key beside a SHA-256 key at 2 bytes | `400 invalid_request`, every run |
+| `d13_renew_with_audience` / `_expires_at` | `renew` carrying `audience` alone / `expires_at` alone | `400 invalid_request` |
+| `d13_unimpl_connect_with_audience` / `_expires_at` | `connect:frobnicate` carrying one of them | `501` — step 4 follows step 2 |
 
 ### go's extra
 

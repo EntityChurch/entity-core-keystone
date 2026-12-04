@@ -28,6 +28,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 484 -> 491 (2026-10-18, K-32-1: amendment DRAFT 3, Part D's D-10..D-14). +7
+# AmendDraft3Tests: D-10 (a `get` with no `resource` checked on its prefix, 403; absent ==
+# `targets: [""]` under a catch-all), D-11 x2 (`targets: []` and `request_id: ""` at member
+# types; the wire refusal's own `request_id`), D-12 (malformed before unsupported, both sort
+# orders x16), D-13 x2 (connect + audience/expires_at -> 400 at step 4 after 501/409; the
+# builder sends a bare connect EXECUTE), D-14 (every `exclude` entry admitted, 400 invalid_path).
+# Each row's plant (revert that fix) reddened it; the log is the K-32-1 report.
+#
 # RAISED 468 -> 484 (2026-10-18, K-31-1: amendment
 # PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF DRAFT 2). +16
 # AmendDraft2Tests, one per ruling: F128 (resource admission 400 invalid_path before handler
@@ -298,7 +306,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-484}"
+FLOOR="${SWIFT_TEST_FLOOR:-491}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

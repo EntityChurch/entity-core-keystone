@@ -34,6 +34,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - RATIFIED (THIRD OCCURRENCE, THE OLDEST AND THE COSTLIEST) — A VERDICT MEASURED ON ONE ARTIFACT OR ROW WAS CLAIMED FOR THE WHOLE CLASS, AND THE COUNTERPART FOLDED IT: "WE ALREADY DO X" TWICE, AND A RED-TEAM'S "REPLAY — REFUTED" THAT BECAME A FALSE SECURITY CLAIM IN THE CORE
 - A CLOCK RULE REVIEWED AGAINST "STEP" AND "RESTART" STILL MISSES THE CLOCKS THAT STOP, LOOP AND START WRONG — RUN THE WHOLE SCENARIO BATTERY
 
+- A WHO-MOVES LIST BUILT FROM BUILDERS' AMBIGUITY LOGS IS A SOURCE READ — A LOG RECORDS WHAT ITS BUILDER NOTICED, NOT WHAT ITS PEER DOES
 ---
 
 - **A REVIEW THAT ANSWERS THE THREAT AS FRAMED PROPOSES A RULE ABOUT WHO MAY ACT — ASK FIRST WHAT TOKEN AUTHORIZED THE WRITE, AND IF NONE DID, REMOVE THE TOKEN-LESS PATH.** Candidate, 2026-10-11 (first occurrence; it is ours). Arch asked us to "find a
@@ -748,3 +749,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   a record or a state, trace which property that state carried and where it lives afterwards, before reviewing the
   symptoms one by one. **Enforcement: none yet — candidate.** The review's §2 table (before | now, per row) is the
   shape to reuse.
+
+- **A WHO-MOVES LIST BUILT FROM BUILDERS' AMBIGUITY LOGS IS A SOURCE READ — A LOG RECORDS WHAT ITS BUILDER NOTICED, NOT WHAT ITS PEER DOES.** (2026-10-18, K-32-1.) Our `-18-a` §6 said F155 (a) — a connect EXECUTE carrying
+  `audience` or `expires_at` alone — was served by ocaml and swift, and that F154 was positional at haskell, ocaml and
+  swift. Both lists came from the builders who raised the item in their `SPEC-AMBIGUITY-LOG.md`. The candidate run
+  before the DRAFT 3 build showed four of five on each (go★ and haskell on F155 (a); go★ on F154). go's expected-red
+  list and arch's DRAFT 3 §6 counts both inherited the undercount. **Mechanism:** a builder that never hit the input
+  writes nothing, and silence in its log was read as "this peer does not do it": the negative-claim class, carried by
+  a table. **Enforcement point:** a who-moves claim in an outbound packet is either read off a measurement (the
+  candidate before-run's red rows, or a probe row) and cited as such, or labelled *source read, unmeasured*. The
+  before-run on a candidate is already the standard step at every re-pin, so the cost is that a packet routing a
+  finding states the cohort split only where a row has driven it.

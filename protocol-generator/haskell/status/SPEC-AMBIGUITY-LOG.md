@@ -374,24 +374,45 @@ here, filed later if we pursue it. Not an open question; do not re-raise it as o
 
 ---
 
-## A-HS-014: D-4's "hash format" cause carries two codes, so cause-major does not fully fix the order (amendment DRAFT 2, K-31-1)
+## A-HS-014: D-4's "hash format" cause carries two codes — RULED by DRAFT 3 D-12 (F154), BUILT (K-32-1)
 
-**Text:** amendment DRAFT 2 D-4 — *"size → framing → depth → non-canonical ECF → closed wrapper →
-entity test over every entity → hash format over every hash → root binding → `included` key
-bindings; the first failing cause's code is emitted."* The hash-format cause has TWO codes
-(`400 invalid_request` for a hash that does not decode or has the wrong length for a code the
-peer runs; `400 unsupported_content_hash_format` for a code it does not run, the carried-request
-DRAFT 7 width rule). An envelope with one hash of each kind fails ONE cause with two codes, and
-which is emitted still depends on the order the hashes are visited.
+**Was (DRAFT 2, K-31-1):** D-4's hash-format cause has two codes (`400 invalid_request` for a hash
+that does not decode or has the wrong width for a code the peer runs; `400
+unsupported_content_hash_format` for a code it does not run), so an envelope with one of each failed
+ONE cause with two codes and the answer depended on visiting order. This peer visited in a fixed
+order (every `content_hash`, root first, then every `included` key) and answered whichever failed
+first — a function of the bytes, but positional. Recorded as a candidate finding (F154).
 
-**What this peer does:** visits the hashes in a fixed order (every entity's `content_hash`, root
-first, then every `included` key, in the wire's canonical key order), so the answer is a function
-of the bytes, never of iteration state — but two conformant peers visiting in another order
-answer the same bytes differently. Not measured by the candidate check set
-(`session_amend_d4_cause_major` crosses the entity-test and key-binding causes only).
+**Ruled:** amendment DRAFT 3 D-12 — *"Across the hashes of one envelope, the cause answers `400
+invalid_request` if any hash is malformed, and `400 unsupported_content_hash_format` otherwise."*
 
-**Status:** recorded; candidate finding for the amendment's next text pass (either split the cause
-— width before code, or code before width — or name a visiting order).
+**Built:** `Model.envelopeOfCbor` classifies every hash (`hashForm`) and lets a malformed verdict win;
+`hashForm` keeps §6.3 `put` step 1's per-hash order (an empty digest — the format byte alone — is
+"does not decode", malformed whatever its code; an unsupported code at any non-empty length is
+unsupported; `0x00` at the wrong width is malformed). Tests: `Amend3Spec` (D12a–c), plant →
+red. Candidate oracle `session_amend_d12_malformed_hash_wins` PASS.
+
+## A-HS-015: amendment DRAFT 3 D-10, D-11, D-13, D-14 — ruled and built (K-32-1)
+
+The DRAFT 2-era inputs F151, F152 and F155 had no entry of their own here (they were found at the
+reference and routed as F151–F155); recorded now as ruled and built, one line each:
+
+- **D-10 (F151)** — `Peer.treeGet`: a core `get` with no `resource` checks the root with
+  `check_path_permission` (`pathPermitted`) before the listing; denied → `403 capability_denied`.
+  Three older rows (ReconcileSpec R6, Fold24Spec V2d/V3a — a root listing under no covering readable
+  grant) moved `200 count 0` → `403`, re-pointed with the ruling cited.
+- **D-11 (F152)** — `Wire.executeMistyped`: `resource.targets: []` and `request_id: ""` are member
+  types (`400 invalid_request`). The `request_id: ""` refusal carries `request_id: ""` (the value it
+  read, which is also D-8's value for a refusal that read none).
+- **D-13 (F155 a)** — `Peer.connectStructureRefusal` refuses `audience` / `expires_at` beside
+  `author` / `capability` at §4.7 step 4 (after `501`, `409`); `Wire.senderRefusal` refuses to send
+  any of the four on a connect EXECUTE; `Peer.outboundDispatch`'s connect branch already sent it bare.
+- **D-14 (F155 b)** — `Peer.dispatch` admission canonicalizes `exclude` entries too (`resourcePaths`).
+  **Open, small:** D-14 refuses an entry that *yields `NEVER_MATCH`*, and §5.4's `canonicalize`
+  yields it only for a `./`, `../` or `*/` lead. An empty interior segment (`a//b`) does not yield
+  it, so in `exclude` this peer admits `a//b` (in `targets` the handler's path-flex check still
+  answers `400 invalid_path`). Whether D-14 means "yields `NEVER_MATCH`" or "is not a valid path" is
+  not decided by the text; built as written.
 
 ## S5 finalization — every item tagged; nothing untagged
 

@@ -248,13 +248,19 @@ func withResource(r cbor.Value) execOpt {
 // caller asked — every authored send of this peer (BuildExecute, outboundDispatch) builds
 // its EXECUTE here, so no general execute path can author a connect operation. `extra`
 // is the one deliberate escape hatch (a check's way to send what this peer never writes).
+//
+// D-13 (DRAFT 3, F155 a) widens the sender rule: "a connect EXECUTE is SENT with none of
+// `author`, `capability`, `audience` and `expires_at`" — so `expires_at` is dropped here
+// too (BuildExecute stamps a default deadline on every authored send).
+// BEFORE (2026-10-18, DRAFT 2): author, capability and audience only — a connect
+// EXECUTE built with withExpiresAt carried it.
 func MakeExecute(requestID, uri, operation string, params Entity, opts ...execOpt) Entity {
 	var o execOpts
 	for _, fn := range opts {
 		fn(&o)
 	}
 	if isConnectPath(uri) {
-		o.author, o.capability, o.audience = nil, nil, ""
+		o.author, o.capability, o.audience, o.expiresAt = nil, nil, "", nil
 	}
 	pairs := []cbor.Pair{
 		cbor.Entry("request_id", cbor.Text(requestID)),

@@ -157,7 +157,15 @@ exposes which standard-library primitives the spec's path model rides on).
 
 ## K-31-1 — amendment DRAFT 2 (post-0.8.3.28), built 2026-10-18
 
-### A-LEAN-K31-1 — D-4's "hash format over every hash" names one cause and two codes → **OPEN**
+### A-LEAN-K31-1 — D-4's "hash format over every hash" names one cause and two codes → **RULED by DRAFT 3's D-12 (F154), BUILT — it already held (2026-10-18)**
+*Superseded in place.* This entry used to read **OPEN**, with the text below as its body. Amendment
+DRAFT 3 D-12 rules exactly the choice made here: *"Across the hashes of one envelope, the cause
+answers `400 invalid_request` if any hash is malformed, and `400 unsupported_content_hash_format`
+otherwise"*, per hash classified as `put` admission orders it. `Model.boundaryCause` already
+did this, so nothing moved; K-32-1 added `k32Cases`' D-12 rows (both sort orders, root and
+value hashes, the socket) and planted a POSITIONAL order inside the cause to show they bite.
+Remaining wrinkle, logged separately: A-LEAN-K32-2. The original body:
+
 D-4 rules *"size → framing → depth → non-canonical ECF → closed wrapper → entity test over
 every entity → hash format over every hash → root binding → `included` key bindings; the first
 failing cause's code is emitted."* The hash-format step has two codes of its own: a hash that does
@@ -186,3 +194,58 @@ arm answers `404 handler_not_found` unconditionally; the decided validity answer
 past resolution and scope (it was already deferred there on the handler arm). Selftest
 `k31F128Exp`: the no-handler row → `404`, and the control (same cap at the tree handler) stays
 `403 capability_expired`. Planted (the old `deferred.getD` arm) → red, 1841 · 1 fail of 1842.
+
+---
+
+## K-32-1 — amendment DRAFT 3 (post-0.8.3.28) Part D, D-10–D-14, built 2026-10-18
+
+Built from `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` DRAFT 3
+(protocol `origin/dev` @ `31ee818`, sha256 `a2c03690…`). Rows: Selftest `k32Cases`, one group per
+ruling, each planted red. What was built, so the next session does not re-derive it:
+
+- **D-10 (F151)** — `Peer.treeGet`'s absent-`resource` arm checks the root (`/{local}/`) with
+  `callerPathAllowed` (§6.8 row 1, `check_caller_path`) before `buildListing`; denied → `403
+  capability_denied`. Under a catch-all grant the absent and `targets: [""]` listings are equal.
+- **D-11 (F152)** — `Wire.executeFieldsTyped`: `resource.targets` must be a NON-EMPTY array and
+  `request_id` a NON-EMPTY string, at member types. The `request_id: ""` refusal carries
+  `request_id: ""` (read best-effort; it is also D-8's value, so the two readings agree).
+- **D-12 (F154)** — already held (A-LEAN-K31-1).
+- **D-13 (F155 a)** — `Wire.connectAuthoringMembers` = `author`, `capability`, `audience`,
+  `expires_at`; `Peer.connectStructureFault` (receiver, §4.7 step 4, after `501`/`409`) and
+  `Wire.sendable` (sender, every frame via `Transport.writeFramed`) both read it.
+  `outboundDispatch`'s connection branch already built the EXECUTE bare.
+- **D-14 (F155 b)** — `Peer.resourceAdmissible` = the F128 targets gate AND
+  `excludeEntryAdmissible` on every `exclude` entry, at the same dispatch step.
+
+### A-LEAN-K32-1 — D-14 says "yielding `NEVER_MATCH`", and an exclude is a PATTERN → **OPEN (chosen, logged)**
+D-14: *"each entry of `targets` **and of `exclude`** is canonicalized at admission, and one yielding
+`NEVER_MATCH` is **`400 invalid_path`**"*. By §5.4's `canonicalize` only `./`, `../` and `*/`
+leading yield `NEVER_MATCH`; `a//b` does not, yet the targets gate (F128, CORE-TREE-PATH-FLEX-1)
+already refuses an empty segment. And an exclude entry is a pattern: `/*/secret` is the control in
+CORE-EXCLUDE-UNMATCHABLE-1, so the targets gate's *"an absolute path's first segment is a peer-id"*
+test cannot be applied to it. **Chosen here:** an exclude entry is admitted by the path rule MINUS
+that peer-id test — no NUL, no empty / `.` / `..` segment, canonical form not `NEVER_MATCH` — so
+`a//b`, `./y`, `../x`, `*/x` are `400 invalid_path` and `/*/secret` is admitted. Wants one sentence
+saying which path rule admits an exclude entry beyond `NEVER_MATCH`.
+
+### A-LEAN-K32-2 — D-12 classifies "as `put` admission orders it", and this peer's two classifiers differ on a code with an empty digest → **OPEN (not changed)**
+D-12: *"Each hash is classified as §6.3's `put` admission already orders it: a hash that does not
+decode is `invalid_request`; one whose format the peer does not run is
+`unsupported_content_hash_format`, whatever its length"*. A hash that is a format code and nothing
+else (`0x01`, empty digest) is `malformed` at the receive boundary (`Model.wireHashForm`, the DRAFT
+7 width rule: *"a format code with an EMPTY digest"* does not decode) and
+`unsupported_content_hash_format` at `put` admission (`Peer.admitPut`, which reads the varint and
+then asks only whether it runs the code). Either reading of *"does not decode"* is defensible; D-12's
+cross-reference makes them one rule, and this peer has two. No measured row drives the empty-digest
+case at either site. Not changed in K-32-1 (the boundary reading is what DRAFT 7 states); wants the
+text to say whether an empty digest *decodes*.
+
+### A-LEAN-K32-3 — D-10 says `check_path_permission`; the handler's row-1 check is `check_caller_path` → **NOTE (no degree of freedom here)**
+D-10: *"the handler checks the subject the request ranges over … with `check_path_permission`"*,
+quoting §6.3 item 2. §6.8 makes every handler access serving a caller row 1, `check_caller_path`
+(principal, then the serve bound), and *"a single `check_path_permission` call on either set alone
+is not row 1"*. Built as row 1. The tree handler's serve bound (`/*/*`) covers the root
+(`["{local}", ""]`), so the result equals the principal's `check_path_permission`, and the
+catch-all equivalence row holds. Recorded so a reader of D-10's sentence does not "fix" it to a
+single call.
+

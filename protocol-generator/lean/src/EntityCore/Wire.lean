@@ -216,6 +216,15 @@ and `params = {}` reached the handler (`200`). Now:
 - `deliver_to` is a `system/delivery-spec`: a text `uri`, and an `operation` that is text
   where present.
 
+**Amendment DRAFT 3, D-11 (F152) — A STATED MINIMUM IS MEMBER TYPES.** §3.2 states two
+minimums on these members, and member types judges presence and cardinality as structure:
+`resource.targets` *"MUST contain at least one entry"* — `targets: []` is `400
+invalid_request` here (it used to reach `check_resource_scope`, whose loop over an empty list
+evaluates nothing: a caller-made vacuous authority check, answered `403`) — and `request_id`
+is *"any non-empty string"* — `request_id: ""` is `400 invalid_request` here, before the
+signature and authority. `exclude: []` states no minimum and is well-typed; the two empties
+(`targets: [P], exclude: [P]`) are well-typed and stay §3.3's `400 path_required`.
+
 **D-9 (F149) and F126: ONLY §3.2's members.** `deliver_token` is EXTENSION-SUBSCRIPTION's,
 and a member nothing in §3.2 declares is an open-type field this check does not judge
 (§2.10): a peer MUST NOT refuse an extension's member at core member types. -/
@@ -223,6 +232,7 @@ def executeFieldsTyped (exec : Entity) : Bool :=
   let is (k : String) (ok : Value → Bool) : Bool :=
     match field exec k with | none => true | some v => ok v
   let isText (v : Value) : Bool := match v with | .text _ => true | _ => false
+  let isNonEmptyText (v : Value) : Bool := match v with | .text t => !t.isEmpty | _ => false
   let isBytes (v : Value) : Bool := match v with | .bytes _ => true | _ => false
   let isUInt (v : Value) : Bool := match v with | .uint _ => true | _ => false
   let isBool (v : Value) : Bool := match v with | .bool _ => true | _ => false
@@ -235,7 +245,9 @@ def executeFieldsTyped (exec : Entity) : Bool :=
     | _ => false
   let isResourceTarget (v : Value) : Bool :=
     match v with
-    | .map _ => (match mapGet v "targets" with | some t => isTextArray t | none => false)
+    | .map _ => (match mapGet v "targets" with
+                 | some t@(.array (_ :: _)) => isTextArray t   -- D-11: at least one entry
+                 | _ => false)
                 && member v "exclude" isTextArray
     | _ => false
   let isBounds (v : Value) : Bool :=
@@ -250,6 +262,7 @@ def executeFieldsTyped (exec : Entity) : Bool :=
                 && member v "operation" isText
     | _ => false
   ["request_id", "uri", "operation", "audience"].all (is · isText)
+    && is "request_id" isNonEmptyText   -- D-11: "any non-empty string"
     && ["author", "capability"].all (is · isBytes)
     && is "expires_at" isUInt && is "once" isBool
     && is "params" isBoundEntity
@@ -267,12 +280,18 @@ def isConnectionUri (uri : String) : Bool :=
     | "" :: _peer :: rest => "/".intercalate rest == tail
     | _ => false)
 
+/-- The members that bind a request to an AUTHOR (amendment DRAFT 3, D-13 with D-6): a connect
+EXECUTE carries none of them — a connect operation has no author and no signature, so on one
+they are claims nobody signed. `once` is not here: it stays D-7's. -/
+def connectAuthoringMembers : List String := ["author", "capability", "audience", "expires_at"]
+
 /-- **The sender's halves of amendment DRAFT 2, as ONE test at the one send point.**
 - **D-8 (F150)**: *"a sender MUST NOT write the empty string as a `request_id`"* — an EXECUTE
   whose `request_id` is not a NON-EMPTY text string is never written. (A RESPONSE to a frame
   that read no `request_id` carries `""`: that is the refusal's half, and not judged here.)
-- **D-6 (F137)**: *"a connect EXECUTE is **sent** with no `author` and no `capability`"*
-  (§4.2a) — an EXECUTE on a connection path carrying either is never written.
+- **D-6 (F137), widened by DRAFT 3's D-13 (F155 a)**: *"a connect EXECUTE is **sent** with none
+  of `author`, `capability`, `audience` and `expires_at`"* (§4.2a) — an EXECUTE on a connection
+  path carrying any of them (`connectAuthoringMembers`) is never written.
 `Transport.writeFramed` asks it of every envelope, and every frame this peer writes goes
 through `writeFramed`. So neither can happen by a slip in a builder — the general execute
 path included: the builder that slips is refused at the wire. -/
@@ -284,7 +303,7 @@ def sendable (env : Envelope) : Bool :=
       | _ => false
     let connectBare := match field env.root "uri" with
       | some (.text u) => !isConnectionUri u
-          || ((field env.root "author").isNone && (field env.root "capability").isNone)
+          || connectAuthoringMembers.all (fun k => (field env.root k).isNone)
       | _ => true
     ridOk && connectBare
 

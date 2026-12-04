@@ -754,6 +754,50 @@ func main() {
 		return cc.AuthenticateEnvelope(p.me, nil, onceT)
 	})
 
+	// ── DRAFT 3 (K-32-1): D-10 … D-14 ──
+	// D-10: no `resource` answers what naming the root would — under the session grant
+	// (same 200, same count) and under the narrowed child (both 403).
+	rootT := setTarget("")
+	noRes := func(ps []cbor.Pair) []cbor.Pair { return peer.DelPair(ps, "resource") }
+	p.row("d10_own_targets_root", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", rootT), nil })
+	p.row("d10_own_resource_absent", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", noRes), nil })
+	narrowRow("d10_narrow_targets_root", rootT)
+	// (the narrowed child's absent case is s_narrow_resource_absent above)
+	// D-11: the two minimums §3.2 states, against the two empties (still path_required).
+	p.row("d11_own_targets_empty", func(cc *peer.ClientConnection) (peer.Envelope, error) {
+		return p.own(cc, p.tree(), "get", setRes(cbor.NewMap(cbor.Entry("targets", cbor.Value{Kind: cbor.KindArray})))), nil
+	})
+	p.row("d11_request_id_empty", func(cc *peer.ClientConnection) (peer.Envelope, error) {
+		return p.own(cc, p.tree(), "get", set("request_id", cbor.Text(""))), nil
+	})
+	p.row("d11_two_empties_control", func(cc *peer.ClientConnection) (peer.Envelope, error) {
+		return p.own(cc, p.tree(), "get", setRes(cbor.NewMap(cbor.Entry("targets", peer.StrList("system/type/system/peer")), cbor.Entry("exclude", peer.StrList("system/type/system/peer"))))), nil
+	})
+	// D-14: an exclude that canonicalizes to NEVER_MATCH is 400 invalid_path, before 403.
+	exclRes := func(x string) func([]cbor.Pair) []cbor.Pair {
+		return setRes(cbor.NewMap(cbor.Entry("targets", peer.StrList("system/type/system/peer")), cbor.Entry("exclude", peer.StrList(x))))
+	}
+	p.row("d14_own_exclude_control", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", exclRes("system/type/no-such")), nil })
+	for _, x := range []struct{ n, v string }{{"dotdot", "../system/tree"}, {"dot", "./x"}, {"star_seg", "*/x"}, {"double_slash", "a//b"}} {
+		x := x
+		p.row("d14_own_exclude_"+x.n, func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", exclRes(x.v)), nil })
+	}
+	narrowRow("d14_narrow_exclude_dotdot", exclRes("../system/tree"))
+	// D-12: inside the hash-format cause, malformed wins whatever the order. An included key
+	// of an unrun format (0x7e, 6 bytes) beside a SHA-256 key at 8 bytes (the unrun key sorts
+	// first) and at 2 bytes (the malformed key sorts first).
+	hk := func(f byte, n int) []byte { return append([]byte{f}, bytes.Repeat([]byte{0x5a}, n-1)...) }
+	p.distribution("d12_unsupported_only", *repeat, d4([]cbor.Pair{{Key: cbor.Bytes(hk(0x7e, 6)), Val: stray.ToCbor()}}))
+	p.distribution("d12_both_unsupported_sorts_first", *repeat, d4([]cbor.Pair{{Key: cbor.Bytes(hk(0x7e, 6)), Val: stray.ToCbor()}, {Key: cbor.Bytes(hk(0x00, 8)), Val: stray.ToCbor()}}))
+	p.distribution("d12_both_malformed_sorts_first", *repeat, d4([]cbor.Pair{{Key: cbor.Bytes(hk(0x7e, 6)), Val: stray.ToCbor()}, {Key: cbor.Bytes(hk(0x00, 2)), Val: stray.ToCbor()}}))
+	// D-13: audience / expires_at alone on a connect EXECUTE, after 501 and 409.
+	audT := set("audience", cbor.Text(p.responder))
+	expT := set("expires_at", cbor.Uint(p.exp()))
+	p.row("d13_renew_with_audience", func(cc *peer.ClientConnection) (peer.Envelope, error) { return connectEnv("renew", audT), nil })
+	p.row("d13_renew_with_expires_at", func(cc *peer.ClientConnection) (peer.Envelope, error) { return connectEnv("renew", expT), nil })
+	p.row("d13_unimpl_connect_with_audience", func(cc *peer.ClientConnection) (peer.Envelope, error) { return connectEnv("frobnicate", audT), nil })
+	p.row("d13_unimpl_connect_with_expires_at", func(cc *peer.ClientConnection) (peer.Envelope, error) { return connectEnv("frobnicate", expT), nil })
+
 	// ── go's extra: an extension-added EXECUTE member, mistyped ──
 	p.row("x_deliver_token_mistyped", func(cc *peer.ClientConnection) (peer.Envelope, error) {
 		return p.own(cc, p.tree(), "get", set("deliver_token", cbor.Uint(5))), nil

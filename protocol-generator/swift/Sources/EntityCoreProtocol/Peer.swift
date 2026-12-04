@@ -1235,12 +1235,17 @@ public actor Peer {
 
     /// F128's resource admission (§5.4, §6.5): every target, canonicalized against the local
     /// frame, is admissible — not `neverMatch`, and, when concrete, passing
-    /// `validate_absolute_path`. Patterns are permitted targets (§3.2). Excludes are not
-    /// admitted here: a caller exclude can only narrow, and an unmatchable one narrows nothing.
-    /// An unreadable target is not this step's (member types refused it; `checkResourceScope`
-    /// refuses it again).
+    /// `validate_absolute_path`. Patterns are permitted targets (§3.2). An unreadable target
+    /// is not this step's (member types refused it; `checkResourceScope` refuses it again).
+    ///
+    /// D-14 (amendment DRAFT 3, F155 b): admission admits EVERY path the caller writes in
+    /// `resource` — each entry of `targets` AND of `exclude`, by the same test. An `exclude`
+    /// yielding `NEVER_MATCH` is a fault in the caller's own bytes → `400 invalid_path`, never
+    /// the in-predicate "covers everything" → `400 path_required`. That in-predicate rule
+    /// (`checkResourceScope`, §5.4) stays as the second layer for a path reaching it without
+    /// admission. BEFORE: excludes were not admitted here.
     static func resourceAdmissible(_ rt: Capability.ResourceTarget, localPeerID: String) -> Bool {
-        rt.targets.allSatisfy { t in
+        (rt.targets + rt.exclude).allSatisfy { t in
             let ct = Capability.canonicalize(t, frame: localPeerID)
             if ct == Capability.neverMatch { return false }
             return Capability.isPattern(ct) || Capability.validateAbsolutePath(ct)

@@ -302,16 +302,32 @@ func EnvelopeOfCbor(m cbor.Value) (Envelope, error) {
 		}
 	}
 	// Every listed hash is well-formed and under a format we run, before any binds.
-	if err := hashForm(mustField(rootC, "content_hash")); err != nil {
-		return Envelope{}, err
-	}
+	// DRAFT 3 D-12 (F154): inside this cause MALFORMED WINS, order-independently — every
+	// hash of the envelope is classified, and the cause answers ErrBadEntity (400
+	// invalid_request) if ANY is malformed, ErrUnsupportedHashFormat otherwise. A hash
+	// that does not decode is malformed at every peer whatever formats it runs, so the
+	// same bytes get the same answer at peers with different §1.2 format sets.
+	// BEFORE (2026-10-18, DRAFT 2): the first failing hash in walk order answered, so an
+	// unsupported key sorting before a wrong-width SHA-256 key was
+	// unsupported_content_hash_format, and the other order invalid_request.
+	hashes := []cbor.Value{mustField(rootC, "content_hash")}
 	for _, pair := range incC.Map {
-		if err := hashForm(pair.Key); err != nil {
-			return Envelope{}, err
+		hashes = append(hashes, pair.Key, mustField(pair.Val, "content_hash"))
+	}
+	var hashErr error
+	for _, h := range hashes {
+		switch err := hashForm(h); err {
+		case nil:
+		case ErrUnsupportedHashFormat:
+			if hashErr == nil {
+				hashErr = err
+			}
+		default:
+			hashErr = err // malformed wins over unsupported
 		}
-		if err := hashForm(mustField(pair.Val, "content_hash")); err != nil {
-			return Envelope{}, err
-		}
+	}
+	if hashErr != nil {
+		return Envelope{}, hashErr
 	}
 	root, err := EntityOfCbor(rootC)
 	if err != nil {

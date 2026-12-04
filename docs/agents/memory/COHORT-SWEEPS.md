@@ -19,6 +19,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - RATIFIED, SECOND OCCURRENCE — PARALLEL BUILDERS SPLIT WHEREVER THE TEXT IS SILENT OR DISAGREES WITH ITSELF, AND ONLY A ROW PER PEER SHOWS WHO
 - A SPIKE BUILT TO A DRAFT'S END STATE ENFORCES WHAT THE DRAFT PHASES IN — CARRYING IT TO `dev` UNCHANGED CUTS OFF EVERY SEAT STILL MID-PHASE
 
+- A BUILDER BRIEF'S EXAMPLE IS A CLAIM ABOUT THE TEXT — AND WHEN IT IS WRONG, THE SPLIT IT CAUSES READS EXACTLY LIKE ONE THE TEXT CAUSED
 ---
 
 - **CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL.** Both anchors
@@ -273,3 +274,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   overseer reads every new `SPEC-AMBIGUITY-LOG.md` entry against the ruling text before merging, and when a pass
   condition names an instrument (here the probe), that instrument runs on the merged tree before the packet,
   whatever each builder's own measurement said.
+
+- **A BUILDER BRIEF'S EXAMPLE IS A CLAIM ABOUT THE TEXT — AND WHEN IT IS WRONG, THE SPLIT IT CAUSES READS EXACTLY LIKE ONE THE TEXT CAUSED.** (2026-10-18, K-32-1.) The DRAFT 3 brief listed `a//b` as an exclude that
+  canonicalizes to `NEVER_MATCH`. It does not: §5.4's `canonicalize` yields the sentinel only for a leading `./`, `../`
+  or `*/`. Four builders caught it from the text and built D-14 as written. One (lean) applied the path rules
+  generally and refused it. The probe then showed `a//b` splitting the cohort 4–2 with the reference on lean's side,
+  which is indistinguishable from a split the text caused. **Mechanism:** an example in a brief is a fact about the
+  text that nobody derived; five parallel readers each either trust it or override it, and the brief is the one input
+  they all share. **What saved it:** every builder reported the disagreement, and the probe row drove the input at all
+  six seats. **Enforcement point:** every example input in a builder brief cites the spec sentence that makes it the
+  example (or says "not ruled — record what you do"), and each such input gets a probe row, so a wrong example shows
+  up as a split rather than as a silent cohort choice. F157 is the routed half.

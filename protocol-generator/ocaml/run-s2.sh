@@ -249,7 +249,10 @@ kat() {
 #         F135 1, PB 5, ZT 1. AL2b and fold D1 re-pointed (D-7, D-6), count unchanged.
 #         Plants P-F128, P-D1, P-D2, P-D2S, P-D4, P-D5, P-D6, P-D6S, P-D7, P-D8S, P-D9,
 #         P-ZH, P-PB2 each turned named rows red (the K-31-1 report).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2062}"
+#  2117 = 2062 + 55 (2026-10-18, K-32-1, amendment DRAFT 3 of the same proposal, Part D;
+#         test/m1_amend3.ml): D10 8, D11 12, D12 8, D13 16, D14 11. Nothing re-pointed.
+#         Plants P-D10, P-D11, P-D12, P-D13, P-D13S, P-D14 each turned named rows red.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2117}"
 
 core() {
   local out

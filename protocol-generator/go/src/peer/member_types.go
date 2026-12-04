@@ -41,7 +41,7 @@ func executeFieldsTyped(exec Entity) bool {
 // member. Order-independent by construction: each predicate is total and the step's
 // answer is the conjunction.
 var executeMemberTypes = map[string]func(cbor.Value) bool{
-	"request_id": isText,              // primitive/string
+	"request_id": isNonEmptyText,      // primitive/string, "any non-empty string" (D-11)
 	"uri":        isText,              // system/tree/path
 	"operation":  isText,              // primitive/string
 	"resource":   resourceTargetTyped, // system/protocol/resource-target
@@ -59,6 +59,13 @@ func isText(v cbor.Value) bool  { return v.Kind == cbor.KindText }
 func isBytes(v cbor.Value) bool { return v.Kind == cbor.KindBytes }
 func isUint(v cbor.Value) bool  { return v.Kind == cbor.KindUint }
 func isBool(v cbor.Value) bool  { return v.Kind == cbor.KindBool }
+
+// isNonEmptyText is §3.2's `request_id`: "any non-empty string". DRAFT 3 D-11 (F152): a
+// stated minimum is member types — `request_id: ""` is 400 invalid_request here, before
+// signature and authority. The refusal carries the `""` it read, which is the value D-8
+// reserves for a refusal that read none: either way a refusal no request matches.
+// BEFORE (2026-10-18, DRAFT 2): isText — `request_id: ""` was admitted and served.
+func isNonEmptyText(v cbor.Value) bool { return v.Kind == cbor.KindText && v.Text != "" }
 
 // isTextList: an array_of a string-typed ref (system/tree/path, primitive/string).
 func isTextList(v cbor.Value) bool {
@@ -94,11 +101,23 @@ func recordTyped(v cbor.Value, fields map[string]func(cbor.Value) bool, required
 }
 
 // resourceTargetTyped is §3.2's system/protocol/resource-target: `targets` (required) and
-// `exclude`, each an array_of system/tree/path.
+// `exclude`, each an array_of system/tree/path; `targets` "MUST contain at least one
+// entry" (§3.2, NTS §9.4a). DRAFT 3 D-11 (F152): that minimum is member types, so
+// `resource: {targets: []}` is 400 invalid_request before authority — over an empty list
+// check_resource_scope evaluates nothing, and caller input making an authority check
+// vacuous is §6.3 item 2's F68 shape. `exclude` states no minimum, and `targets: [P],
+// exclude: [P]` is well-typed and stays the handler's 400 path_required (§3.3's two
+// empties).
+// BEFORE (2026-10-18, DRAFT 2): `targets: []` was typed and reached check_permission
+// (403 capability_denied on a narrowed grant).
 func resourceTargetTyped(v cbor.Value) bool {
-	return recordTyped(v, map[string]func(cbor.Value) bool{
+	if !recordTyped(v, map[string]func(cbor.Value) bool{
 		"targets": isTextList, "exclude": isTextList,
-	}, "targets")
+	}, "targets") {
+		return false
+	}
+	tv, _ := MapField(v, "targets")
+	return len(tv.Array) > 0
 }
 
 // boundsTyped is §3.11's system/bounds.

@@ -180,10 +180,8 @@ public enum Wire {
         let root = try entityShape(rootV)
         var entries: [Entity] = []
         for pair in incPairs { entries.append(try entityShape(pair.value)) }
-        // 4. the hash format, every hash: each `content_hash`, then each `included` key.
-        try hashForm(root.contentHash ?? [])
-        for e in entries { try hashForm(e.contentHash ?? []) }
-        for k in incKeys { try hashForm(k) }
+        // 4. the hash format, every hash: each `content_hash` and each `included` key.
+        try hashFormCause([root.contentHash ?? []] + entries.map { $0.contentHash ?? [] } + incKeys)
         // 5. the root's binding, then every `included` entry's (its carried hash, then its key).
         _ = try admitReceived(root)
         var included: [HashKey: Entity] = [:]
@@ -231,6 +229,27 @@ public enum Wire {
         guard seen.count == 3 else {
             throw .malformed("envelope: an entity map lacks type, data or content_hash (F119)")
         }
+    }
+
+    /// D-12 (amendment DRAFT 3, F154): D-4's hash-format cause over ALL the hashes of one
+    /// envelope, MALFORMED BEFORE UNSUPPORTED and order-independent — `400 invalid_request` if
+    /// ANY hash is malformed (does not decode, or a format this peer runs at the wrong width),
+    /// otherwise `400 unsupported_content_hash_format` if any names a format this peer does not
+    /// run. BEFORE: `hashForm` was thrown positionally, so an unsupported-format key sorting
+    /// ahead of a truncated one answered `unsupported_content_hash_format`, and the reverse
+    /// order `invalid_request` — one input, two codes, by `included`'s key order.
+    static func hashFormCause(_ hashes: [[UInt8]]) throws(CodecError) {
+        var unsupported: CodecError?
+        for h in hashes {
+            do { try hashForm(h) } catch {
+                if case .unsupportedHashFormat = error {
+                    if unsupported == nil { unsupported = error }
+                } else {
+                    throw error
+                }
+            }
+        }
+        if let u = unsupported { throw u }
     }
 
     /// The DRAFT 7 width rule (§6.3 `put` step 1, §1.2) on one `system/hash`. A length is
@@ -306,6 +325,10 @@ public enum Wire {
         for k in ["request_id", "uri", "operation", "audience"] {
             if let v = d.mapValue(k), v.textValue == nil { return true }
         }
+        // D-11 (amendment DRAFT 3, F152): a STATED MINIMUM is member types — `request_id` is
+        // "any non-empty string" (§3.2), so `""` is mistyped here, ahead of signature and
+        // authority. (`""` is the value D-8 reserves for a refusal that read none.)
+        if d.mapValue("request_id")?.textValue == "" { return true }
         // system/hash: a byte string.
         for k in ["author", "capability"] {
             if let v = d.mapValue(k), v.bytesValue == nil { return true }
@@ -339,8 +362,13 @@ public enum Wire {
     }
 
     /// `system/protocol/resource-target` (§3.2): `targets` required, `exclude` optional.
+    ///
+    /// D-11 (amendment DRAFT 3, F152): `targets` "MUST contain at least one entry" (§3.2, NTS
+    /// §9.4a) — cardinality is structure, so `targets: []` is mistyped here. BEFORE: it was
+    /// admitted and answered `400 path_required` by the handler's two-empties table, after
+    /// `check_resource_scope` had looped over nothing and answered `true`.
     static func isResourceTarget(_ v: CBORValue) -> Bool {
-        guard isMap(v), let t = v.mapValue("targets"), isTextList(t) else { return false }
+        guard isMap(v), let t = v.mapValue("targets"), isTextList(t), !(t.arrayValue ?? []).isEmpty else { return false }
         if let e = v.mapValue("exclude"), !isTextList(e) { return false }
         return true
     }
@@ -506,15 +534,21 @@ public enum Wire {
         // `execute`, the outbound sub-dispatch, the interop driver), not only the
         // `authenticate`/`renew` helpers. `audience` names the peer an AUTHORED request is for,
         // so it goes with them. BEFORE: a general-path caller naming the connect path authored it.
+        //
+        // D-13 (amendment DRAFT 3, F155 a): the sender rule is "a connect EXECUTE is sent with
+        // none of `author`, `capability`, `audience` and `expires_at`" — `expires_at` binds a
+        // request to an author's deadline, and a connect operation has no author, so it goes
+        // with the other three. BEFORE: `expires_at` was written on a connect EXECUTE too.
         let connect = Peer.isConnectURI(Capability.normalizeURI(uri))
         if !connect {
             if let a = author { fields.append(("author", .bytes(a))) }
             if let c = capability { fields.append(("capability", .bytes(c))) }
             if let a = audience { fields.append(("audience", .text(a))) }
+            // Carried-request §3 / §6: the author's deadline.
+            if let e = expiresAt { fields.append(("expires_at", .uint(e))) }
         }
-        // Carried-request §3 / §6: the author's deadline, and at-most-once (never sent by this
-        // peer, which offers no `once`; tests drive the refusals with it).
-        if let e = expiresAt { fields.append(("expires_at", .uint(e))) }
+        // At-most-once (never sent by this peer, which offers no `once`; tests drive the
+        // refusals with it). `once` on a connect operation is D-7's, judged at §4.7 step 4.
         if let o = once { fields.append(("once", .bool(o))) }
         return try Model.make(type: executeType, data: orderedExecuteData(fields))
     }

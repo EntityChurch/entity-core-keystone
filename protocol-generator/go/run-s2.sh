@@ -214,7 +214,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        F128's order puts handler resolution (404) before validity — an expired or
 #        not-yet-valid capability at a path with no handler is 404 handler_not_found;
 #        amend-probe row f128_expired_cap_no_handler), planted red.
-FLOOR="${GO_TEST_FLOOR:-344}"
+#  350 = amendment DRAFT 3 (K-32-1): + six in peer/draft3_test.go — D-10 (absent resource
+#        checked on its prefix), D-11 (stated minimums at member types), D-12 (malformed
+#        hash wins), D-13 receiver and sender (a connect EXECUTE carries no authoring
+#        member), D-14 (exclude admitted) — each planted red.
+FLOOR="${GO_TEST_FLOOR:-350}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

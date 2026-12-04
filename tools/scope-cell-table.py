@@ -308,6 +308,12 @@ VECTOR_MAP = {
         "authz_attenuation_foreign_granter_deep",
         "authz_attenuation_foreign_granter_wildcard_leaf",
     ],
+    # Amendment DRAFT 3's D-10 row (pinned 2026-10-18): a get with no `resource` under a child
+    # narrowed to `/<responder>/amend-probe/only/*` — the trailing-`*` operand, denied at the
+    # handler's row-1 check on the root. The CONCRETE operand (`L2-RES-IN-concrete`, the cell
+    # arch's disclosure names) has no oracle vector; `tools/amend-probe/`'s narrowed child is
+    # concrete and drives it (`s_narrow_resource_absent`, `d10_narrow_targets_root`).
+    "L2-RES-IN-trailingS": ["session_amend_d10_absent_resource_checked_on_its_prefix"],
     "L4-RES-INC": ["authz_scope_exceeds_1", "request_rejects_scope_widening"],
     "L4-ANY": ["request_token_attenuated", "authz_delegate_grant_1"],
 }

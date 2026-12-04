@@ -291,7 +291,11 @@ run() {
 #         CONTRADICTS-ITSELF), +34 Amend2Spec: F128 3, D-1 4, D-2 5, D-4 3, D-5 3, D-6 4,
 #         D-7 2, D-8 3, D-9 2, F135 1, Part B 3, the zero grant.token 1. Re-pointed, not
 #         added: Align291Spec (A2)'s ping row 400 -> 501 unsupported_operation (D-7).
-FLOOR="${HS_TEST_FLOOR:-948}"
+#   967 = K-32-1, amendment DRAFT 3, +19 Amend3Spec: D-10 3, D-11 4, D-12 3, D-13 6, D-14 3.
+#         Re-pointed, not added: ReconcileSpec R6 and Fold24Spec V2d/V3a (a root listing
+#         under no covering readable grant: 200 count 0 -> 403, D-10); Align291Spec (A2)'s
+#         expires_at arms (the client now refuses them unsent, D-13).
+FLOOR="${HS_TEST_FLOOR:-967}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

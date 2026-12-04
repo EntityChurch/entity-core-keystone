@@ -762,6 +762,10 @@ let () =
      ruling (F128, D-1..D-9 but D-3, F135, Part B, the zero grant token).
      test/m1_amend2.ml. *)
   M1_amend2.amend2 ~check;
+  (* K-32-1 (2026-10-18): amendment DRAFT 3, Part D's D-10..D-14 (the absent get on its
+     prefix, stated minimums, malformed-wins hash format, the four authoring members on a
+     connect EXECUTE, exclude admitted). test/m1_amend3.ml. *)
+  M1_amend3.amend3 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -943,8 +947,11 @@ let () =
        amendment DRAFT 2; test/m1_amend2.ml): F128 10, D1 7, D2 21, D4 5, D5 6, D6 13,
        D7 7, D8 6, D9 4, F135 1, PB 5, ZT 1. Re-pointed, count unchanged: m1_align AL2b
        (ping + once -> 501, D-7) and m1_fold D1 (an authored renew + once -> 400, D-6).
+     2117 = 2062 + 55 (2026-10-18, K-32-1, amendment DRAFT 3 Part D; test/m1_amend3.ml):
+       D10 8, D11 12, D12 8, D13 16, D14 11. Nothing re-pointed. Plants P-D10, P-D11, P-D12,
+       P-D13, P-D13S, P-D14 each turned named rows red.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2062 in
+  let floor = 2117 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

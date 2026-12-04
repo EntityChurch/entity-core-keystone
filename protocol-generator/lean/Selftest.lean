@@ -9058,6 +9058,229 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
       zAns == ir && !zEst, true) ]
 
 
+-- ── K-32-1: amendment DRAFT 3 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-
+-- ITSELF, DRAFT 3, sha256 a2c03690…), Part D's D-10…D-14. One group per ruling; every row names
+-- its ruling id, and each group's PLANT line is the defect executed against it (K-32-1 report).
+
+/-- (status, code, listing `count`, response `request_id`) of an in-process dispatch. -/
+def k32Res (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (env : Envelope) :
+    IO (Nat × String × Option Nat × Option String) := do
+  match ← EntityCore.Peer.dispatch peer conn env with
+  | none => pure (0, "NO FRAME", none, none)
+  | some r =>
+    let res := (field r.root "result").bind ofCbor
+    pure (((uintField r.root "status").getD 0).toNat,
+          (res.bind (fun e => textField e "code")).getD "",
+          res.bind (fun e => (uintField e "count").map (·.toNat)),
+          textField r.root "request_id")
+
+/-- A `system/hash` of format code `0x00` with an `n`-byte digest (32 is the right width). -/
+def k32H0 (n : Nat) (b : UInt8) : ByteArray := ByteArray.mk ((0x00 :: List.replicate n b).toArray)
+/-- A `system/hash` of format code `0x01` (a code this peer does not run) with an `n`-byte digest. -/
+def k32H1 (n : Nat) (b : UInt8) : ByteArray := ByteArray.mk ((0x01 :: List.replicate n b).toArray)
+
+set_option maxRecDepth 8000 in
+def k32Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let ir := (400, "invalid_request")
+  let ip := (400, "invalid_path")
+  let send (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn clientSelf) e
+  let res (e : Envelope) : IO (Nat × String × Option Nat × Option String) := do
+    k32Res peer (← establishedConn clientSelf) e
+  let narrowTree := [gV ["system/tree"] ["app/*"] ["get"]]
+  let treeGet (extra : List (String × Value)) (rid : String) (grants : List Value := EntityCore.Peer.openGrantsScope)
+      (rel : String := "system/tree") (signer : EntityCore.Identity.Self := clientSelf) : Envelope :=
+    k29Req peer clientSelf extra (grants := grants) (rel := rel) (op := "get") (rid := rid) (signer := signer)
+  -- ══ D-10 (F151): a core `get` with no `resource` is checked on its prefix, the root.
+  -- PLANT K32-D10: drop treeGet's absent-case `callerPathAllowed` on the root — the narrowed
+  -- child's absent row answers 200 with an empty listing.
+  let d10Absent ← res (treeGet [] "k32-d10a" (grants := narrowTree))
+  let d10Named ← res (treeGet [("resource", targetsV [""])] "k32-d10n" (grants := narrowTree))
+  let d10OpenAbsent ← res (treeGet [] "k32-d10oa")
+  let d10OpenNamed ← res (treeGet [("resource", targetsV [""])] "k32-d10on")
+  -- a narrowed child still reads what it holds when it NAMES it (the prefix check is the absent case only)
+  let d10ChildNamed ← res (treeGet [("resource", targetsV ["app/"])] "k32-d10cn" (grants := narrowTree))
+  -- ══ D-11 (F152): a stated minimum is member types.
+  -- PLANT K32-D11a: drop the `targets` non-empty arm of isResourceTarget — `targets: []`
+  -- answers 403. PLANT K32-D11b: drop the `request_id` non-empty arm — `request_id: ""`
+  -- answers 200.
+  let d11Narrow ← send (treeGet [("resource", targetsV [])] "k32-d11n" (grants := narrowTree))
+  let d11Open ← send (treeGet [("resource", targetsV [])] "k32-d11o")
+  let d11Echo ← send (k29Req peer clientSelf [("resource", targetsV [])] (rid := "k32-d11e"))
+  let d11Rid ← res (k29Req peer clientSelf (rid := ""))
+  let d11RidForged ← send (k29Req peer clientSelf (signer := xSelf) (rid := ""))
+  let d11RidOk ← send (k29Req peer clientSelf (rid := "k32-d11ok"))
+  let d11TwoEmpties ← send (treeGet [("resource", targetsExclV ["app/x"] ["app/x"])] "k32-d11te")
+  let d11ExclEmpty ← send (treeGet [("resource", targetsExclV ["app/x"] [])] "k32-d11xe")
+  let d11ExclOnly ← send (treeGet [("resource", .map [(.text "exclude", .array [])])] "k32-d11xo")
+  -- before establishment: request_id "" on authenticate is step 1a, the session ends
+  let (d11Pre, d11PreEst) ← k31Pre peer (k31Root · [("request_id", .text "")])
+  -- ══ D-12 (F154): inside the hash-format cause, MALFORMED wins, order-independently.
+  -- Already held (boundaryCause, D-4). PLANT K32-D12: a POSITIONAL order inside the cause —
+  -- the first failing hash in read order answers — the unsupported-first rows answer
+  -- unsupported_content_hash_format.
+  let R := k29Req peer clientSelf (rid := "k32-d12")
+  let stray := make "test/elsewhere" (.map [(.text "n", .uint 2)])
+  let unsup := k32H1 32 0x22            -- 33 bytes, a code this peer does not run
+  let malShort := k32H0 31 0x11         -- 32 bytes: supported code, wrong width (sorts BEFORE unsup)
+  let malLong := k32H0 33 0x11          -- 34 bytes: supported code, wrong width (sorts AFTER unsup)
+  let undec := ByteArray.mk #[0x80, 0x00]  -- a non-minimal varint: does not decode (sorts first)
+  let undecLong := ByteArray.mk ((0x80 :: 0x80 :: List.replicate 34 (0x00 : UInt8)).toArray)  -- 36 bytes, sorts last
+  let unsupShortLen := k32H1 3 0x22     -- unsupported code at a "wrong" length: still unsupported
+  let env (extra : List (Value × Value)) : Nat × String :=
+    k29Decode (k29EnvV (toCbor R.root) (some (k29IncV R ++ extra)))
+  let d12MalFirst := env [(.bytes malShort, toCbor stray), (.bytes unsup, toCbor stray)]
+  let d12MalLast := env [(.bytes unsup, toCbor stray), (.bytes malLong, toCbor stray)]
+  let d12MalLastRev := env [(.bytes malLong, toCbor stray), (.bytes unsup, toCbor stray)]
+  let d12UndecFirst := env [(.bytes undec, toCbor stray), (.bytes unsup, toCbor stray)]
+  let d12UndecLast := env [(.bytes unsup, toCbor stray), (.bytes undecLong, toCbor stray)]
+  -- the ROOT's content_hash unsupported (read first) + a malformed included key
+  let d12Root := k29Decode (k29EnvV (k29EntV R.root (some unsup)) (some (k29IncV R ++ [(.bytes malLong, toCbor stray)])))
+  -- an included VALUE's content_hash malformed + an unsupported key elsewhere
+  let d12Val := env [(.bytes unsup, toCbor stray), (.bytes (k31Key 0x44), k29EntV stray (some malLong))]
+  let d12UnsupAlone := env [(.bytes unsup, toCbor stray)]
+  let d12UnsupLen := env [(.bytes unsupShortLen, toCbor stray)]
+  let d12MalAlone := env [(.bytes malLong, toCbor stray)]
+  -- the pure verdict, both list orders, directly
+  let rv := toCbor R.root
+  let pair (a b : ByteArray) : List (Value × Value) := k29IncV R ++ [(.bytes a, toCbor stray), (.bytes b, toCbor stray)]
+  let bc1 := EntityCore.Model.boundaryCause rv (pair unsup malLong)
+  let bc2 := EntityCore.Model.boundaryCause rv (pair malLong unsup)
+  let isMal (o : Option EntityCore.Model.EnvelopeRefusal) : Bool := match o with | some .malformed => true | _ => false
+  -- over a socket: unsupported + malformed → a signed 400 invalid_request
+  let c12 ← estSession peer
+  k29WriteV c12 (k29EnvV (toCbor R.root) (some (k29IncV R ++ [(.bytes unsup, toCbor stray), (.bytes malLong, toCbor stray)])))
+  let d12w := k29Ans peer ((← within 3000 (cRead c12)).getD none)
+  cClose c12
+  -- ══ D-13 (F155 a): a connect EXECUTE carries none of author, capability, audience, expires_at.
+  -- PLANT K32-D13a: connectStructureFault back to author/capability only — renew + audience
+  -- (and + expires_at) answers 200. PLANT K32-D13b: `sendable` back to author/capability only.
+  let (c13, _) ← rfEstablished peer
+  let d13Aud ← dAns peer c13 (k31Connect "renew" [("audience", .text peer.localPeer)])
+  let d13Exp ← dAns peer c13 (k31Connect "renew" [("expires_at", .uint 99999999999999)])
+  let d13Plain ← dAns peer c13 (k31Connect "renew")
+  -- the order guards (G-K32-1/2): step 4 follows steps 2 and 3
+  let d13PingAud ← dAns peer c13 (k31Connect "ping" [("audience", .text peer.localPeer)])
+  let d13PingAll ← dAns peer c13 (k31Connect "ping" [("once", .bool true), ("author", .bytes clientSelf.identityHash),
+    ("expires_at", .uint 99999999999999)])
+  let d13SecondAud ← dAns peer c13 (k31Root (authEnvFor clientSelf testH "k32-13a") [("audience", .text peer.localPeer)])
+  let d13SecondExp ← dAns peer c13 (k31Root (authEnvFor clientSelf testH "k32-13e") [("expires_at", .uint 99999999999999)])
+  let d13SecondAll ← dAns peer c13 (k31Root (authEnvFor clientSelf testH "k32-13o") [("once", .bool true),
+    ("author", .bytes clientSelf.identityHash), ("expires_at", .uint 99999999999999)])
+  let (d13FirstExp, d13FirstExpEst) ← k31Pre peer (k31Root · [("expires_at", .uint 99999999999999)])
+  let (d13FirstAud, d13FirstAudEst) ← k31Pre peer (k31Root · [("audience", .text peer.localPeer)])
+  -- the SENDER's half
+  let sAud := EntityCore.Wire.sendable (k31Connect "renew" [("audience", .text peer.localPeer)])
+  let sExp := EntityCore.Wire.sendable (k31Connect "renew" [("expires_at", .uint 99999999999999)])
+  let sBare := EntityCore.Wire.sendable (k31Connect "renew")
+  let sOther := EntityCore.Wire.sendable (k29Req peer clientSelf (rid := "k32-so"))
+  let (oc, _) ← stubConn .closed
+  let sent ← IO.mkRef (none : Option Envelope)
+  oc.outbound.set (some (fun e _ => do sent.set (some e); pure .closed))
+  let _ ← EntityCore.Peer.outboundDispatch peer oc ("/" ++ peer.localPeer ++ "/system/protocol/connect") "renew" rfParams none none [] []
+  let outConnect ← sent.get
+  let bareOut := match outConnect with
+    | some e => EntityCore.Wire.connectAuthoringMembers.all (fun k => (field e.root k).isNone)
+    | none => false
+  let (ws, wc) ← loopPair
+  let wcio ← EntityCore.Transport.ConnIO.new ws none
+  let wAud ← EntityCore.Transport.writeFramed wcio (k31Connect "renew" [("audience", .text peer.localPeer)])
+  let wBare ← EntityCore.Transport.writeFramed wcio (k31Connect "renew")
+  let wFirst := match ← within 3000 (cRead wc) with
+    | some (some e) => (field e.root "audience").isNone && textField e.root "request_id" == some "k31-renew"
+    | _ => false
+  cClose wc; cClose ws
+  -- ══ D-14 (F155 b): resource admission admits every path in `targets` AND `exclude`.
+  -- PLANT K32-D14: dispatch back to resourceTargetsAdmissible (targets only) — the exclude rows
+  -- answer 200, 403, 404 or path_required.
+  let d14Root ← send (treeGet [("resource", targetsExclV [""] ["../system/tree"])] "k32-d14r")
+  let d14Dot ← send (treeGet [("resource", targetsExclV ["app/x"] ["./y"])] "k32-d14d")
+  let d14Star ← send (treeGet [("resource", targetsExclV ["app/x"] ["*/x"])] "k32-d14s")
+  let d14Dbl ← send (treeGet [("resource", targetsExclV ["app/x"] ["a//b"])] "k32-d14b")
+  let d14Narrow ← send (treeGet [("resource", targetsExclV ["other/x"] ["../x"])] "k32-d14n" (grants := narrowTree))
+  let d14NoH ← send (treeGet [("resource", targetsExclV ["app/x"] ["../x"])] "k32-d14h" (rel := "nohandler/here"))
+  let d14Self ← send (treeGet [("resource", targetsExclV ["app/x"] ["app/x", "../x"])] "k32-d14x")
+  let d14Second ← send (treeGet [("resource", targetsExclV ["app/x"] ["app/y", "../z"])] "k32-d14t")
+  let d14Unsigned ← send (treeGet [("resource", targetsExclV ["app/x"] ["../x"])] "k32-d14u" (signer := xSelf))
+  -- antecedents: an admissible exclude, a wildcard-first-segment pattern, an absolute one
+  let d14Pattern ← send (treeGet [("resource", targetsExclV [""] ["/*/secret"])] "k32-d14p")
+  let d14Abs ← send (treeGet [("resource", targetsExclV [""] ["/" ++ peer.localPeer ++ "/app/*"])] "k32-d14a")
+  let d14OkNoH ← send (treeGet [("resource", targetsExclV ["app/x"] ["app/y"])] "k32-d14o" (rel := "nohandler/here"))
+  pure [
+    (s!"K32 D-10 a get with NO resource under a narrowed child (app/*) -> 403 capability_denied, checked on its prefix the root (got {d10Absent.1} {d10Absent.2.1})",
+      (d10Absent.1, d10Absent.2.1) == (403, "capability_denied"), true),
+    (s!"K32 D-10 ... the same as naming the root, targets [\"\"] (got {d10Named.1} {d10Named.2.1})",
+      (d10Named.1, d10Named.2.1) == (403, "capability_denied"), true),
+    (s!"K32 D-10 catch-all grant: absent -> 200 with the SAME count as targets [\"\"] (CORE-RESOURCE-TWO-EMPTIES-1 arm (a)) (absent {d10OpenAbsent.1} count {d10OpenAbsent.2.2.1}, named {d10OpenNamed.1} count {d10OpenNamed.2.2.1})",
+      d10OpenAbsent.1 == 200 && d10OpenNamed.1 == 200 && d10OpenAbsent.2.2.1.isSome
+        && d10OpenAbsent.2.2.1 == d10OpenNamed.2.2.1 && d10OpenAbsent.2.2.1 != some 0, true),
+    (s!"K32 D-10 antecedent: the narrowed child NAMING app/ -> 200 (the prefix check is the absent case only) (got {d10ChildNamed.1} {d10ChildNamed.2.1})",
+      d10ChildNamed.1 == 200, true),
+    (s!"K32 D-11 resource targets [] under a narrowed child -> 400 invalid_request, not 403 (got {d11Narrow})", d11Narrow == ir, true),
+    (s!"K32 D-11 resource targets [] under a catch-all grant -> 400 invalid_request (got {d11Open})", d11Open == ir, true),
+    (s!"K32 D-11 resource targets [] at the echo handler -> 400 invalid_request (got {d11Echo})", d11Echo == ir, true),
+    (s!"K32 D-11 request_id \"\" -> 400 invalid_request (got {d11Rid.1} {d11Rid.2.1})", (d11Rid.1, d11Rid.2.1) == ir, true),
+    (s!"K32 D-11 ... the refusal carries request_id \"\" (D-8's value) (got {d11Rid.2.2.2})", d11Rid.2.2.2 == some "", true),
+    (s!"K32 D-11 request_id \"\" under a FORGED signature -> 400 invalid_request (member types precede the signature) (got {d11RidForged})",
+      d11RidForged == ir, true),
+    (s!"K32 D-11 antecedent: the same request with a non-empty request_id -> 200 (got {d11RidOk})", d11RidOk.1 == 200, true),
+    (s!"K32 D-11 the two empties untouched: targets [app/x], exclude [app/x] -> 400 path_required (got {d11TwoEmpties})",
+      d11TwoEmpties == (400, "path_required"), true),
+    (s!"K32 D-11 exclude [] states no minimum: targets [app/x], exclude [] is well-typed, not 400 invalid_request (got {d11ExclEmpty})",
+      d11ExclEmpty != ir && d11ExclEmpty.1 != 0, true),
+    (s!"K32 D-11 order guard: resource with exclude [] and no targets -> 400 invalid_request (got {d11ExclOnly})", d11ExclOnly == ir, true),
+    (s!"K32 D-11 a FIRST authenticate with request_id \"\" -> 400 invalid_request, NOT established (got {d11Pre} est={d11PreEst})",
+      d11Pre == ir && !d11PreEst, true),
+    (s!"K32 D-12 a wrong-width hash (sorts first) + an unsupported one -> 400 invalid_request (got {d12MalFirst})", d12MalFirst == ir, true),
+    (s!"K32 D-12 an unsupported hash (sorts first) + a wrong-width one -> 400 invalid_request (got {d12MalLast})", d12MalLast == ir, true),
+    (s!"K32 D-12 ... written in the other order -> 400 invalid_request (got {d12MalLastRev})", d12MalLastRev == ir, true),
+    (s!"K32 D-12 an undecodable hash (sorts first) + an unsupported one -> 400 invalid_request (got {d12UndecFirst})", d12UndecFirst == ir, true),
+    (s!"K32 D-12 an unsupported hash (sorts first) + an undecodable one -> 400 invalid_request (got {d12UndecLast})", d12UndecLast == ir, true),
+    (s!"K32 D-12 the ROOT's content_hash unsupported (read first) + a malformed included key -> 400 invalid_request (got {d12Root})", d12Root == ir, true),
+    (s!"K32 D-12 an unsupported key + a malformed included content_hash -> 400 invalid_request (got {d12Val})", d12Val == ir, true),
+    (s!"K32 D-12 boundaryCause, both list orders of (unsupported, malformed) -> malformed ({isMal bc1}, {isMal bc2})", isMal bc1 && isMal bc2, true),
+    (s!"K32 D-12 antecedent: an unsupported hash alone -> 400 unsupported_content_hash_format (got {d12UnsupAlone})",
+      d12UnsupAlone == (400, "unsupported_content_hash_format"), true),
+    (s!"K32 D-12 an unsupported format at a 'wrong' length is still unsupported, whatever its length (got {d12UnsupLen})",
+      d12UnsupLen == (400, "unsupported_content_hash_format"), true),
+    (s!"K32 D-12 antecedent: a wrong-width hash alone -> 400 invalid_request (got {d12MalAlone})", d12MalAlone == ir, true),
+    (s!"K32 D-12 over a socket: unsupported + wrong-width -> a signed 400 invalid_request (got {d12w.1} {d12w.2.1})",
+      (d12w.1, d12w.2.1) == ir && d12w.2.2.2, true),
+    (s!"K32 D-13 renew carrying audience alone -> 400 invalid_request (got {d13Aud})", d13Aud == ir, true),
+    (s!"K32 D-13 renew carrying expires_at alone -> 400 invalid_request (got {d13Exp})", d13Exp == ir, true),
+    (s!"K32 D-13 antecedent: a bare renew -> 200 (got {d13Plain})", d13Plain.1 == 200, true),
+    (s!"K32 D-13 order: an unimplemented connect op (ping) + audience -> 501 (step 2 before step 4) (got {d13PingAud})",
+      d13PingAud == (501, "unsupported_operation"), true),
+    (s!"K32 D-13 order guard G-K32-1: ping + once + author + expires_at -> 501 unsupported_operation (got {d13PingAll})",
+      d13PingAll == (501, "unsupported_operation"), true),
+    (s!"K32 D-13 order: a SECOND authenticate + audience -> 409 (got {d13SecondAud})", d13SecondAud == (409, "connection_already_established"), true),
+    (s!"K32 D-13 order: a SECOND authenticate + expires_at -> 409 (got {d13SecondExp})", d13SecondExp == (409, "connection_already_established"), true),
+    (s!"K32 D-13 order guard G-K32-2: a SECOND authenticate + once + author + expires_at -> 409 (got {d13SecondAll})",
+      d13SecondAll == (409, "connection_already_established"), true),
+    (s!"K32 D-13 a FIRST authenticate + expires_at -> 400 invalid_request, NOT established (got {d13FirstExp} est={d13FirstExpEst})",
+      d13FirstExp == ir && !d13FirstExpEst, true),
+    (s!"K32 D-13 a FIRST authenticate + audience -> 400 invalid_request, NOT established (got {d13FirstAud} est={d13FirstAudEst})",
+      d13FirstAud == ir && !d13FirstAudEst, true),
+    (s!"K32 D-13 sender: a connect EXECUTE with audience is not sendable ({sAud}); with expires_at ({sExp})", !sAud && !sExp, true),
+    (s!"K32 D-13 sender antecedents: a bare connect EXECUTE is sendable ({sBare}); an authored non-connect EXECUTE is ({sOther})", sBare && sOther, true),
+    (s!"K32 D-13 sender, the GENERAL execute path: outboundDispatch to the absolute connection path sends none of the four ({bareOut})", bareOut, true),
+    (s!"K32 D-13 sender at the wire: writeFramed refuses connect + audience ({wAud}), writes the bare one ({wBare}), the first frame read is the bare one ({wFirst})",
+      !wAud && wBare && wFirst, true),
+    (s!"K32 D-14 targets [\"\"], exclude [../system/tree] -> 400 invalid_path (got {d14Root})", d14Root == ip, true),
+    (s!"K32 D-14 exclude [./y] -> 400 invalid_path (got {d14Dot})", d14Dot == ip, true),
+    (s!"K32 D-14 exclude [*/x] -> 400 invalid_path (got {d14Star})", d14Star == ip, true),
+    (s!"K32 D-14 exclude [a//b] -> 400 invalid_path (got {d14Dbl})", d14Dbl == ip, true),
+    (s!"K32 D-14 an inadmissible exclude under a narrowed child, target outside it -> 400 invalid_path, not 403 (got {d14Narrow})", d14Narrow == ip, true),
+    (s!"K32 D-14 an inadmissible exclude at a path with NO handler -> 400 invalid_path, not 404 (got {d14NoH})", d14NoH == ip, true),
+    (s!"K32 D-14 targets [app/x], exclude [app/x, ../x] -> 400 invalid_path, not path_required (got {d14Self})", d14Self == ip, true),
+    (s!"K32 D-14 one admissible + one ../ exclude -> 400 invalid_path (every entry admitted) (got {d14Second})", d14Second == ip, true),
+    (s!"K32 D-14 order: an inadmissible exclude on a request whose signature fails -> 401 (got {d14Unsigned})", d14Unsigned.1 == 401, true),
+    (s!"K32 D-14 antecedent: exclude [/*/secret] (a pattern, wildcard first segment) is admitted -> 200 (got {d14Pattern})", d14Pattern.1 == 200, true),
+    (s!"K32 D-14 antecedent: an absolute exclude pattern is admitted -> 200 (got {d14Abs})", d14Abs.1 == 200, true),
+    (s!"K32 D-14 antecedent: admissible exclude at a no-handler path -> 404 handler_not_found (got {d14OkNoH})",
+      d14OkNoH == (404, "handler_not_found"), true) ]
+
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -9077,7 +9300,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -369,7 +369,9 @@ spec = describe "0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24): V-1 
       a <- listingCount [narrowListing, setF "constraints" (VUInt 7) wideListing]
       b <- listingCount [narrowListing, setF "allowances" (VText "x") wideListing]
       c <- listingCount [narrowListing, wideListing]
-      (a, b, fmap (> 0) c) `shouldBe` (Right 0, Right 0, Right True)
+      -- Re-pointed by amendment DRAFT 3 D-10 (F151): the absent resource is checked
+      -- on the root, which no readable grant here covers -> 403 (was 200, count 0).
+      (a, b, fmap (> 0) c) `shouldBe` (Left (Answer 403 "capability_denied" "l"), Left (Answer 403 "capability_denied" "l"), Right True)
 
     it "V2e PD-2: a handler grant with constraints: 7 does not authorize the outbound sub-dispatch (control: the same grant without it does)" $ do
       let cred = Just (setF "peers" (sc [idPeerId pdTarget]) credBase)
@@ -381,7 +383,9 @@ spec = describe "0.8.3.24 (SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24): V-1 
       a <- listingCount [narrowListing, setF "peers" (sc [ed33]) wideListing]
       b <- listingCount [narrowListing, setF "peers" (sc ["garbage"]) wideListing]
       c <- listingCount [narrowListing, wideListing]
-      (a, b, fmap (> 0) c) `shouldBe` (Right 0, Right 0, Right True)
+      -- Re-pointed by amendment DRAFT 3 D-10 (F151): the absent resource is checked
+      -- on the root, which no readable grant here covers -> 403 (was 200, count 0).
+      (a, b, fmap (> 0) c) `shouldBe` (Left (Answer 403 "capability_denied" "l"), Left (Answer 403 "capability_denied" "l"), Right True)
 
     it "V3b grant_subset: a child peers {include:[\"garbage\"]} / [33 B] under parent [*] is NOT covered (control: a canonical id is)" $ do
       let lp = idPeerId peerOwner

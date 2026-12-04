@@ -26,13 +26,18 @@ func op501(op string) outcome { return errOutcome(501, "unsupported_operation", 
 //	     §4.2b item 1 refuses every `once: true` on one, placed in §4.7's order — after
 //	     step 2 (501) and step 3 (409).
 //
+//	D-13 (DRAFT 3, F155 a) `audience` or `expires_at` likewise → 400 invalid_request:
+//	     each of the four binds a request to an author, and a connect operation has no
+//	     author and no signature, so on one they are claims nobody signed.
+//	     BEFORE (2026-10-18, DRAFT 2): author and capability only — `renew` carrying
+//	     `audience` alone or `expires_at` alone was served 200.
+//
 // It runs AFTER handleOp's 501 and authenticate's 409, never ahead of them.
 func connectStructure(exec Entity) (outcome, bool) {
-	if _, ok := exec.Field("author"); ok {
-		return errOutcome(400, "invalid_request", "a connect operation carries no author"), false
-	}
-	if _, ok := exec.Field("capability"); ok {
-		return errOutcome(400, "invalid_request", "a connect operation carries no capability"), false
+	for _, k := range []string{"author", "capability", "audience", "expires_at"} {
+		if _, ok := exec.Field(k); ok {
+			return errOutcome(400, "invalid_request", "a connect operation carries no "+k), false
+		}
 	}
 	if onceRequested(exec) {
 		return errOutcome(400, "invalid_request", "once on a connect operation (no author: no key)"), false
@@ -557,7 +562,24 @@ func (h treeHandler) get(ctx *dispatchCtx) outcome {
 		// previously carried an ambiguity note arguing the absent case might owe
 		// path_required too; it was routed as F86 and §2.2a answers it — the
 		// behaviour is unchanged and the justification is no longer ours.)
-		return h.buildListing(ctx, "/"+p.localPeer+"/")
+		//
+		// DRAFT 3 D-10 (F151): with `resource` absent the handler's
+		// check_path_permission is "the sole enforcement" (§6.3 item 2), and the path
+		// it checks is the subject the request ranges over, as dispatch would have
+		// checked it had it been named — for a listing its PREFIX, here the root
+		// (canon("") == "/{peer}/", what `targets: [""]` names). Denied → 403
+		// capability_denied; then the listing filter judges each entry as before. A
+		// grant covering the root as a named target covers it absent, so under a
+		// catch-all grant this is the same 200 listing `targets: [""]` gets
+		// (CORE-RESOURCE-TWO-EMPTIES-1 arm (a) unchanged). Core `get` only.
+		// BEFORE (2026-10-18, DRAFT 2): no prefix check — under a grant narrowed to
+		// one subtree, an absent resource was a 200 listing (filtered, often
+		// `count: 0`) where `targets: [""]` was 403 at dispatch.
+		root := "/" + p.localPeer + "/"
+		if !h.callerPathAllowed(ctx, "get", root) {
+			return errOutcome(403, "capability_denied", root)
+		}
+		return h.buildListing(ctx, root)
 	case len(eff) == 0:
 		// The self-excluded request: `resource` PRESENT, every target carved out
 		// by the caller's own exclude. Serving it the absent case "answers a

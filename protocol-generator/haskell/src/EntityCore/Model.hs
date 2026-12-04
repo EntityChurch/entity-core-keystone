@@ -231,8 +231,22 @@ envelopeOfCbor c = do
   -- the entity test, every entity
   mapM_ entityTest entities
   -- hash format, every hash: each content_hash, then each included key
-  mapM_ (\e -> case mapGet e "content_hash" of Just (VBytes h) -> hashForm h; _ -> Right ()) entities
-  mapM_ (\(k, _) -> case k of VBytes h -> hashForm h; _ -> invalid "envelope: included key not a byte string") incKvs
+  --
+  -- Amendment DRAFT 3, D-12 (F154): inside this cause MALFORMED WINS, whatever
+  -- the order. Every hash is classified first ('hashForm'), then the cause answers
+  -- invalid_request if ANY is malformed and unsupported_content_hash_format only
+  -- otherwise. Until DRAFT 3 the first failing hash in the walk decided, so an
+  -- unsupported key sorting ahead of a wrong-width SHA-256 key answered
+  -- unsupported_content_hash_format.
+  mapM_ (\(k, _) -> case k of VBytes _ -> Right (); _ -> invalid "envelope: included key not a byte string") incKvs
+  let verdicts =
+        [hashForm h | e <- entities, Just (VBytes h) <- [mapGet e "content_hash"]]
+          ++ [hashForm h | (VBytes h, _) <- incKvs]
+      isFormat e = case e of UnsupportedHashFormat _ -> True; _ -> False
+  case ([v | v@(Left e) <- verdicts, not (isFormat e)], [v | v@(Left e) <- verdicts, isFormat e]) of
+    (bad : _, _) -> bad
+    ([], fmt : _) -> fmt
+    ([], []) -> Right ()
   -- root binding
   root <- entityOfCbor rootC
   -- the included key bindings (an entry's own content_hash binding and its key)
@@ -286,10 +300,17 @@ entityTest c = do
 
 -- | The DRAFT 7 width rule (§6.3 @put@ step 1, §1.2) on one @system/hash@. A length
 -- is checked only against a code this peer runs.
+--
+-- Amendment DRAFT 3, D-12's per-hash classification (as §6.3 @put@ step 1 orders
+-- it): a hash that does not decode — a truncated varint, an EMPTY DIGEST (the
+-- format byte alone; §6.3 step 1 names it) — is malformed; one whose format this
+-- peer does not run is unsupported whatever its (non-empty) length; one whose
+-- format it runs, at the wrong width, is malformed. 'envelopeOfCbor' then lets a
+-- malformed verdict win over an unsupported one across the envelope.
 hashForm :: ByteString -> Either CodecError ()
 hashForm h = case varintDecode h of
   Left _ -> Left (Unsupported "hash: does not decode (empty or truncated varint)")
-  Right (_, digest) | BS.null digest -> Left (Unsupported "hash: empty digest")
+  Right (_, digest) | BS.null digest -> Left (Unsupported "hash: empty digest (does not decode)")
   Right (code, digest)
     | code /= 0x00 -> Left (UnsupportedHashFormat code)
     | BS.length digest /= 32 -> Left (Unsupported "hash: wrong length for ecfv1-sha256")

@@ -278,7 +278,12 @@ spec = describe "Q-R: the post-first-port reconciliation (R1-R8), over the wire"
       bad <- listingCount [narrow, wideP (sc ["not-a-peer-id"])]
       bad2 <- listingCount [narrow, wideP (sc [sha256FormOf helloIdentity])]
       good <- listingCount [narrow, wideP (sc ["*"])]
-      (bad, bad2, fmap (> 0) good) `shouldBe` (Right 0, Right 0, Right True)
+      -- Re-pointed by amendment DRAFT 3 D-10 (F151): a get with no resource is now
+      -- checked on its prefix, the root, as naming it is; neither grant covers the
+      -- root (the narrow one by scope, the wide one by being unreadable), so the
+      -- refusal is 403 where it was a 200 with count 0. The unreadable grant still
+      -- admits nothing; the control's readable wide grant still lists.
+      (bad, bad2, fmap (> 0) good) `shouldBe` (Left (Answer 403 "capability_denied" "l"), Left (Answer 403 "capability_denied" "l"), Right True)
 
   describe "R7 a chain link carrying an unreadable grant, read PER GRANT PAIR (§5.6 grant_subset)" $ do
     it "R7 child link [unreadable, good] / [7, good] -> 403 (no drop-and-continue; control: [good]/[good] -> 200)" $ do

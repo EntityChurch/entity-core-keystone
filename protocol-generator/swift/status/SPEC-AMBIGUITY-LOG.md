@@ -26,6 +26,8 @@ to architecture as a v7.75-candidate spec-refinement finding.
 | **A-SW-008** ⚑ §7.4 vs §1.5 peer-id derivation | **architecture** | escalated (high; 4th-peer corroboration of A-OC-007 / A-ZIG-001) |
 | **A-SW-009** §9.5 53-type registry render | operator — local | **RESOLVED** at S4 (53/53 byte-identical) |
 | **A-SW-010** ⚑ §4.2/§5.1 "403" vs §5.2a 401/403 | **architecture** | escalated (corroboration of F20 / A-OC-008) |
+| **A-SW-011** amendment DRAFT 2 residuals | **architecture** | items 1–2 ruled by DRAFT 3 (D-12, D-14) and built; item 3 open |
+| **A-SW-012** amendment DRAFT 3 build notes | **architecture** | open (item 1: the caller-exclude second layer) |
 | §7b bounded-pool / blocking-syscall finding | operator — local | resolved-in-peer (PHASE-S4.md §8; dedicated OS thread for blocking I/O; reusable generator guidance) |
 
 The §7b finding is recorded narratively in PHASE-S4.md §8 (not given its own A-SW number — it is
@@ -288,30 +290,71 @@ specifically.
 
 ---
 
-## A-SW-011: amendment DRAFT 2 (post-0.8.3.28) — three residual degrees of freedom met building it (K-31-1, 2026-10-18)
+## A-SW-011: amendment DRAFT 2 (post-0.8.3.28) — three residual degrees of freedom met building it (K-31-1, 2026-10-18) — items 1 and 2 RULED by DRAFT 3 and BUILT (K-32-1)
 
 **Text:** `PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-ITSELF` DRAFT 2
-(sha256 `3d213525…`), over the vendored `v0.8.3.28`. None blocks; each is built one way and
-measured green on the candidate oracle's eleven `session_amend_*` rows, none of which probes it.
+(sha256 `3d213525…`), over the vendored `v0.8.3.28`. None blocked; each was built one way and
+measured green on the candidate oracle's eleven `session_amend_*` rows, none of which probed it.
+*Superseded in place by DRAFT 3 (sha256 `a2c03690…`, Part D's D-10–D-14), built K-32-1.*
 
-1. **D-4, inside one cause.** *"hash format over every hash"* is one cause with two codes
-   (`400 invalid_request` for a hash that does not decode or has the wrong width;
-   `400 unsupported_content_hash_format` for a code this peer does not run). With one hash of
-   each kind in one envelope, the code depends on which hash is asked first. **Built:** root
-   `content_hash`, then each `included` entity's, then each `included` key, in wire (canonical)
-   order — deterministic, but a different fixed order at another peer answers the other code.
-   Recommend D-4 name the sub-order, or split the cause (malformed before unsupported).
-2. **F128, `exclude`.** *"admit the resource targets"* names `targets`. **Built:** `targets`
-   only; a `../` caller exclude canonicalizes to the unmatchable value and narrows nothing.
-   Whether an inadmissible `exclude` entry is also `400 invalid_path` is not stated.
-3. **F128 vs the chain.** *"A `../` target is `400 invalid_path` whatever the caller holds"*,
-   while the order puts resource admission AFTER the chain. **Built:** the order — a request
-   whose chain fails is refused at the chain (401/403/400) before its target is admitted. If
-   "whatever the caller holds" is meant to reach a failing chain, admission moves before the
-   signature and the order line must say so.
+1. **D-4, inside one cause — RULED: D-12 (F154), BUILT.** *Was:* one hash of each kind in one
+   envelope answered by whichever was asked first (root `content_hash`, then each `included`
+   entity's, then each key — a fixed positional order). *Now:* `Wire.hashFormCause` asks every
+   hash and answers `400 invalid_request` if ANY is malformed, else
+   `400 unsupported_content_hash_format` — order-independent
+   (`AmendDraft3Tests.testD12MalformedBeforeUnsupportedOrderIndependent`; candidate row
+   `session_amend_d12_malformed_hash_wins` PASS).
+2. **F128, `exclude` — RULED: D-14 (F155 b), BUILT.** *Was:* `targets` only; a `../` caller
+   exclude narrowed nothing and the request was served (`200`). *Now:* `Peer.resourceAdmissible`
+   admits every entry of `targets` AND `exclude` by the same test → `400 invalid_path`, before
+   `404`/`403` (`testD14ExcludeEntriesAreAdmitted`; `session_amend_d14_exclude_admitted` PASS).
+   See A-SW-012 item 1 for the second layer.
+3. **F128 vs the chain — OPEN, not ruled by DRAFT 3.** *"A `../` target is `400 invalid_path`
+   whatever the caller holds"*, while the order puts resource admission AFTER the chain.
+   **Built:** the order — a request whose chain fails is refused at the chain (401/403/400) before
+   its target is admitted. If "whatever the caller holds" is meant to reach a failing chain,
+   admission moves before the signature and the order line must say so.
 
-Also recorded (not ambiguous, a choice inside the MUST): D-6's sender half drops `author`,
-`capability` AND `audience` from a connect EXECUTE at the one builder (`Wire.buildExecute`);
-the receiver refuses only `author`/`capability`, as ruled, and does not refuse a bare
-`audience` on a connect operation.
-**Escalation:** arch, via the K-31 overseer's packet — items 1–3 are candidate Part C rows.
+Also recorded, *was:* the receiver refused only `author`/`capability` on a connect operation and
+served a bare `audience`. **RULED: D-13 (F155 a), BUILT** — `author`, `capability`, `audience` or
+`expires_at` on a connect EXECUTE is `400 invalid_request` at §4.7 step 4, after `501`/`409`
+(`connectStructureRefusal`); the sender (`Wire.buildExecute`) now drops `expires_at` from a connect
+EXECUTE too (`testD13ConnectExecuteCarriesNoAuthoringMember`, `testD13SenderSendsABareConnectExecute`).
+Also built from DRAFT 3, with no prior entry here: D-10 (F151, the absent-`resource` `get` checked
+on the root, `403`) and D-11 (F152, `targets: []` and `request_id: ""` at member types).
+**Escalation:** arch, via the K-31 overseer's packet; items 1–2 closed by DRAFT 3; item 3 open.
+
+## A-SW-012: amendment DRAFT 3 (post-0.8.3.28) — what building D-10–D-14 met (K-32-1, 2026-10-18)
+
+**Text:** the same proposal, DRAFT 3 (sha256 `a2c03690…`), over the vendored `v0.8.3.28`. None
+blocks; all five `session_amend_d1{0..4}` rows PASS on the candidate (go `68cb9fa`).
+
+1. **D-14's "second layer" is not what `0.8.3.28` says for a CALLER exclude.** D-14: *"The other
+   answer, an exclude that covers everything and empties the set, is fail-closed but tells the
+   caller supply a resource (`path_required`)"* and *"The in-predicate rule stays as the second
+   layer (\"`check_resource_scope` treat[s] an unmatchable `exclude` entry as covering
+   everything\", §5.4)"*. In the vendored text that sentence sits under the capability-validity
+   rule and the §5.4 consumer table rules only the GRANT exclude (*"An unmatchable grant exclude
+   MUST deny"*); `effective_targets` (§5.2) decides a caller exclude with
+   `is_covered_by(ct, caller_exclude, …)`, where `matches_pattern(_, NEVER_MATCH)` is false — the
+   target SURVIVES. This peer follows the pseudocode, so before D-14 a `../x` caller exclude was
+   served `200`, not `400 path_required` (measured: the pre-build candidate row reported
+   *"exclude ../system/tree: answered 200"*). After D-14 the inbound path never reaches it; an
+   in-process caller still gets the pseudocode's fail-open reading. **Built:** unchanged second
+   layer. Recommend the fold state which reading the caller-exclude arm takes.
+2. **D-14's test is NEVER_MATCH; this peer applies the target test to `exclude`.** The ruling
+   names *"one yielding `NEVER_MATCH`"*. `resourceAdmissible` runs the SAME admission over both
+   lists — `NEVER_MATCH`, or a concrete path failing `validate_absolute_path` — so a concrete
+   exclude whose first segment is not a peer_id is `400 invalid_path` too. Headline also says
+   *"admits every path the caller writes in `resource`"*, which reads as the one test. Note that
+   `a//b` is NOT `NEVER_MATCH` by §5.4's `canonicalize` (it is `/{peer}/a//b`), and an interior
+   empty segment in an exclude is not refused at admission here (`validate_absolute_path` checks
+   the first segment); as a TARGET it is refused by the tree handler's `pathFlexOK`.
+3. **D-11 / D-8: the refusal of `request_id: ""` carries `request_id: ""`.** The request's own
+   value is `""`, and `""` is also D-8's value for a refusal that read none, so the two readings
+   coincide. Measured at dispatch and on the wire (`testD11EmptyRequestIDOnTheWire`).
+4. **D-10's subject is checked with `check_caller_path`** (the caller's capability AND the serve
+   bound, `pathPermitted`), the same function the listing filter and every handler path check use;
+   the root is `/{local}/`. Under a catch-all grant the absent case and `targets: [""]` give the
+   same `200` and count (`testD10GetWithNoResourceIsCheckedOnItsPrefix`).
+**Escalation:** item 1 (and 2's `a//b` note) to arch via the K-32 overseer.

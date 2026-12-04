@@ -173,9 +173,11 @@ let check_outbound (req : Model.envelope) : unit =
    | Some rid -> Wire.require_request_id rid
    | None -> raise Wire.Empty_request_id);
   match Model.text_field root "uri" with
+  (* Amendment DRAFT 3 D-13, the sender's half: none of author, capability, audience and
+     expires_at. PLANT P-D13S: test author/capability only -> m1_amend3 "D13 sender" red. *)
   | Some u when Wire.names_connect_path u
-                && (Model.field root "author" <> None || Model.field root "capability" <> None) ->
-      invalid_arg "Transport.request: a connect EXECUTE is sent with no author and no capability"
+                && List.exists (fun k -> Model.field root k <> None) [ "author"; "capability"; "audience"; "expires_at" ] ->
+      invalid_arg "Transport.request: a connect EXECUTE is sent with none of author, capability, audience, expires_at"
   | _ -> ()
 
 let request ?deadline_s (io : io) (req : Model.envelope) : reply =

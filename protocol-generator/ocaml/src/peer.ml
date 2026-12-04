@@ -795,9 +795,16 @@ let is_connect_uri (t : t) (uri : string) : bool =
                       Then the operation's own params (authenticate's §4.7 step 4).
    PLANT P-D6: drop the author/capability arm -> m1_amend2 "D6 renew + author" red.
    PLANT P-D7: judge `once` ahead of the operation -> "D7 once on an unimplemented" red. *)
+(* Amendment DRAFT 3 D-13 (F155 a): D-6's two become four -- `author`, `capability`,
+   `audience` or `expires_at` on a connect EXECUTE is 400 invalid_request at step 4 (each
+   binds a request to an author; on a connect operation nobody signed it). Step 4 follows
+   steps 2 and 3, so 501 and 409 still answer first whatever these hold.
+   PLANT P-D13: judge author/capability only -> m1_amend3 "D13" receiver rows red. *)
+let authoring_members = [ "author"; "capability"; "audience"; "expires_at" ]
+
 let connect_structure_refusal (exec : Model.entity) : outcome option =
-  if Model.field exec "author" <> None || Model.field exec "capability" <> None then
-    Some (err 400 "invalid_request" ~message:"connect: a connect EXECUTE carries no author and no capability")
+  if List.exists (fun k -> Model.field exec k <> None) authoring_members then
+    Some (err 400 "invalid_request" ~message:"connect: a connect EXECUTE carries none of author, capability, audience, expires_at")
   else if Model.field exec "once" = Some (Cbor.Bool true) then
     Some (err 400 "invalid_request" ~message:"connect: once on an EXECUTE with no author")
   else None
@@ -1163,7 +1170,18 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
            resource-OPTIONAL and BROAD-RESULT, absent-case answer "the root
            listing", self-excluded case "400 path_required". Both arms are pinned
            by text and neither is this peer's choice. *)
-        build_listing t ~included ~caller_cap ~pattern ~exclude ~path:("/" ^ t.local_peer ^ "/") ()
+        (* Amendment DRAFT 3 D-10 (F151): with `resource` absent this check is "the sole
+           enforcement" (§6.3 item 2), and it is made on the subject the request ranges
+           over, as dispatch would have checked it had it been named -- for a listing its
+           PREFIX, here the root. Denied -> 403 capability_denied; then the listing filter
+           judges each entry as before. A grant covering the root named covers it absent,
+           so under a catch-all grant the absent case still equals `targets: [""]`.
+           Until DRAFT 3 the absent case skipped the prefix and answered a narrowed
+           caller 200 with count 0 where naming the root is refused at dispatch.
+           PLANT P-D10: drop the prefix check -> m1_amend3 "D10" rows red. *)
+        let root = "/" ^ t.local_peer ^ "/" in
+        if not (path_permitted "get" root) then err 403 "capability_denied" ~message:root
+        else build_listing t ~included ~caller_cap ~pattern ~exclude ~path:root ()
       else if eff = [] then
         (* The self-excluded request: [resource] PRESENT, every target carved out by
            the caller's own exclude. Serving it the absent case "answers a request
@@ -2209,15 +2227,26 @@ let internal_error_response (env : Model.envelope) : Model.envelope option =
 (* Amendment DRAFT 2 F128: §6.5's "Admit resource targets (§5.4): canonicalize each entry
    of execute.resource.targets; any yielding NEVER_MATCH -> 400 invalid_path". Member types
    has already typed `targets` as an array of strings. *)
+(* Amendment DRAFT 3 D-14 (F155 b): admission admits EVERY path the caller writes in
+   `resource` -- each entry of `targets` AND of `exclude`. An exclude entry yielding
+   NEVER_MATCH is a fault in the caller's own bytes too, so 400 invalid_path here, before
+   404 and 403. The in-predicate rule (an unmatchable exclude covers everything, §5.4)
+   stays as the second layer for a path that reaches a predicate without admission.
+   Until DRAFT 3 only `targets` was admitted, and an unmatchable exclude emptied the
+   effective set (get: 400 path_required) or was ignored (200).
+   PLANT P-D14: admit `targets` only -> m1_amend3 "D14" rows red. *)
 let resource_inadmissible (t : t) (exec : Model.entity) : bool =
-  match Option.bind (Model.field exec "resource") (fun r -> Model.map_get r "targets") with
-  | Some (Cbor.Array l) ->
-      List.exists
-        (function
-          | Cbor.Text p -> String.equal (Capability.canonicalize ~local_peer:t.local_peer p) Capability.never_match
-          | _ -> true)
-        l
-  | _ -> false
+  let unmatchable key =
+    match Option.bind (Model.field exec "resource") (fun r -> Model.map_get r key) with
+    | Some (Cbor.Array l) ->
+        List.exists
+          (function
+            | Cbor.Text p -> String.equal (Capability.canonicalize ~local_peer:t.local_peer p) Capability.never_match
+            | _ -> true)
+          l
+    | _ -> false
+  in
+  unmatchable "targets" || unmatchable "exclude"
 
 (* `once: true` asks for at-most-once (§4.2b). `once: false` asks for nothing. *)
 let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor.Bool true)
@@ -2269,7 +2298,17 @@ let execute_mistyped (exec : Model.entity) : bool =
           spec
     | _ -> false
   in
-  let resource_target = record [ ("targets", true, texts); ("exclude", false, texts) ] in
+  (* Amendment DRAFT 3 D-11 (F152): a stated minimum is member types -- presence and
+     cardinality are structure. §3.2's two: `resource.targets` "MUST contain at least one
+     entry" and `request_id` is "any non-empty string". `targets: []` would make
+     check_resource_scope vacuous (it loops over nothing); `request_id: ""` is the value
+     D-8 reserves for a refusal that read none. Both 400 invalid_request here, before the
+     signature. `targets: [P], exclude: [P]` is well typed and stays 400 path_required.
+     PLANT P-D11: accept an empty targets list and an empty request_id -> m1_amend3 "D11"
+     rows red. *)
+  let nonempty_texts = function Cbor.Array (_ :: _) as a -> texts a | _ -> false in
+  let nonempty_text = function Cbor.Text s -> s <> "" | _ -> false in
+  let resource_target = record [ ("targets", true, nonempty_texts); ("exclude", false, texts) ] in
   let bounds =
     record
       [ ("ttl", false, is_uint); ("budget", false, is_uint); ("chain_id", false, is_text);
@@ -2278,7 +2317,8 @@ let execute_mistyped (exec : Model.entity) : bool =
   in
   let delivery_spec = record [ ("uri", true, is_text); ("operation", false, is_text) ] in
   let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
-  List.exists (present_not is_text) [ "request_id"; "uri"; "operation"; "audience" ]
+  present_not nonempty_text "request_id"
+  || List.exists (present_not is_text) [ "uri"; "operation"; "audience" ]
   || List.exists (present_not is_bytes) [ "author"; "capability" ]
   || present_not resource_target "resource"
   || present_not Model.binds_as_entity "params"

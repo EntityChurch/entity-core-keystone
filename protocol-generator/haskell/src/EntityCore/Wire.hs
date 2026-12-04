@@ -69,7 +69,12 @@ import EntityCore.Model
 executeMistyped :: Entity -> Bool
 executeMistyped e =
   entType e == "system/protocol/execute"
-    && ( any (not . present isText) ["request_id", "uri", "operation", "audience"]
+    && ( any (not . present isText) ["uri", "operation", "audience"]
+           -- Amendment DRAFT 3, D-11 (F152): a minimum §3.2 states is member types.
+           -- request_id is "any non-empty string"; "" is 400 invalid_request here,
+           -- before signature and authority (and "" is D-8's value for a refusal
+           -- that read none, so it keeps its single meaning).
+           || not (present isNonEmptyText "request_id")
            || any (not . present isBytes) ["author", "capability"]
            || not (present isBindingEntity "params")
            || not (present isResourceTarget "resource")
@@ -102,7 +107,18 @@ isMapV v = case v of VMap _ -> True; _ -> False
 
 -- | §3.2 @resource@: @system/protocol/resource-target@.
 isResourceTarget :: Value -> Bool
-isResourceTarget m = isMapV m && req "targets" isPathList m && opt "exclude" isPathList m
+isResourceTarget m = isMapV m && req "targets" isTargetList m && opt "exclude" isPathList m
+  where
+    -- Amendment DRAFT 3, D-11 (F152): @targets@ "MUST contain at least one entry"
+    -- (§3.2, NTS §9.4a) — cardinality is structure, so @targets: []@ is @400
+    -- invalid_request@ at member types. Over an empty list check_resource_scope
+    -- evaluates nothing, so the dispatch check would be vacuous (F68's shape).
+    -- @exclude@ states no minimum.
+    isTargetList v = isPathList v && case v of VArray (_ : _) -> True; _ -> False
+
+-- | A text string that is not empty (§3.2 @request_id@: "any non-empty string").
+isNonEmptyText :: Value -> Bool
+isNonEmptyText v = case v of VText t -> not (T.null t); _ -> False
 
 -- | §3.2 @bounds@: @system/bounds@ (§5.9).
 isBounds :: Value -> Bool
@@ -335,9 +351,11 @@ senderRefusal :: Entity -> Maybe String
 senderRefusal e
   | entType e /= "system/protocol/execute" = Nothing
   | maybe True T.null (textField e "request_id") = Just "an EXECUTE's request_id is never empty or absent (D-8)"
+  -- D-6, widened by DRAFT 3's D-13 (F155 a): a connect EXECUTE is sent with none
+  -- of author, capability, audience and expires_at.
   | maybe False isConnectPath (textField e "uri")
-  , maybe False (const True) (field e "author") || maybe False (const True) (field e "capability") =
-      Just "a connect EXECUTE is sent with no author and no capability (D-6)"
+  , any (\k -> maybe False (const True) (field e k)) ["author", "capability", "audience", "expires_at"] =
+      Just "a connect EXECUTE is sent with none of author, capability, audience and expires_at (D-6, D-13)"
   | otherwise = Nothing
 
 -- | Does @uri@ address @system/protocol/connect@ — peer-relative, @/{peer}/…@ or

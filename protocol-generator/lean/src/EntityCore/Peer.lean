@@ -1106,10 +1106,17 @@ def connectRenew (peer : Peer) (conn : Conn) : IO Outcome := do
   session operation — the seam collapse §4.2a's partition exists to prevent.
 - **D-7 (F129)**: `once: true` → `400 invalid_request` — a connect operation has no `author`,
   so §4.2b item 1 already refuses it; this places that refusal in §4.7's order.
-(`once: 5` is a member-types `400` at step 1a, not here.) -/
+- **D-13 (F155 a, DRAFT 3)**: and `audience` or `expires_at` the same — each of the four
+  (`Wire.connectAuthoringMembers`) binds a request to an author, and a connect operation has
+  none, so on one they are claims nobody signed. Until DRAFT 3 a `renew` carrying `audience`
+  alone was served `200`.
+(`once: 5` is a member-types `400` at step 1a, not here.) Step 4 follows steps 2 and 3, so an
+unimplemented operation is still `501` and a second `authenticate` still `409` whatever these
+members hold. -/
 def connectStructureFault (exec : Entity) : Option Outcome :=
-  if (field exec "author").isSome || (field exec "capability").isSome then
-    some (err 400 "invalid_request" (some "connect: a connect EXECUTE carries no author and no capability"))
+  if EntityCore.Wire.connectAuthoringMembers.any (fun k => (field exec k).isSome) then
+    some (err 400 "invalid_request"
+      (some "connect: a connect EXECUTE carries none of author, capability, audience, expires_at"))
   else if field exec "once" matches some (.bool true) then
     some (err 400 "invalid_request" (some "connect: once on a connect operation (no author, no key)"))
   else none
@@ -1178,6 +1185,32 @@ def resourceTargetsAdmissible (localPeer : String) (exec : Entity) : Bool :=
       | .text p => pathFlexOk p && EntityCore.Capability.canonSegs localPeer p != EntityCore.Capability.neverMatch
       | _ => false)
   | _ => true
+
+/-- One `resource.exclude` entry, admitted (amendment DRAFT 3, D-14). An exclude entry is a
+PATTERN (`/*/secret` is one), so `pathFlexOk`'s peer-id test on an absolute first segment does
+not apply; the rest of the path rule does — no NUL, no empty, `.` or `..` segment — and its
+canonical form is not `NEVER_MATCH` (`./`, `../`, `*/` leading). -/
+def excludeEntryAdmissible (localPeer p : String) : Bool :=
+  !p.toList.contains (Char.ofNat 0)
+    && EntityCore.Capability.canonSegs localPeer p != EntityCore.Capability.neverMatch
+    && (let segs := (if p.startsWith "/" then (p.drop 1).toString else p).splitOn "/"
+        let body := match segs.reverse with | "" :: rest => rest.reverse | _ => segs
+        body.all (fun s => s != "" && s != "." && s != ".."))
+
+/-- §6.5 resource admission over EVERY path the caller writes in `resource` (amendment
+DRAFT 3, D-14, F155 b): each entry of `targets` (`resourceTargetsAdmissible`, F128) AND each
+entry of `exclude` (`excludeEntryAdmissible`) — one that yields `NEVER_MATCH` is `400
+invalid_path`, at the same step, before `404` and `403`. Until DRAFT 3 an exclude of
+`../system/tree` was admitted and then covered nothing (the caller arm is fail-open), so a
+listing it was meant to narrow answered `200`. The in-predicate rule stays as the second layer
+for a path that reaches a matcher without admission. -/
+def resourceAdmissible (localPeer : String) (exec : Entity) : Bool :=
+  resourceTargetsAdmissible localPeer exec
+    && (match (field exec "resource").bind (fun r => mapGet r "exclude") with
+        | some (.array xs) => xs.all (fun x => match x with
+            | .text p => excludeEntryAdmissible localPeer p
+            | _ => false)
+        | _ => true)
 
 def isDeletionMarker (peer : Peer) (h : ByteArray) : IO Bool := do
   match ← EntityCore.Store.getByHash peer.store h with
@@ -1424,7 +1457,22 @@ def treeGet (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       -- declaration: `get` is resource-OPTIONAL and BROAD-RESULT, absent-case answer
       -- "the root listing", self-excluded case "400 path_required". Both arms are
       -- pinned by text and neither is this peer's choice.
-      buildListing peer ctx ("/" ++ peer.localPeer ++ "/")
+      --
+      -- Amendment DRAFT 3, D-10 (F151): the ABSENT case is checked ON ITS PREFIX. With no
+      -- `resource` dispatch checked no path, so this handler's check is "the sole enforcement"
+      -- (§6.3 item 2), and the path it checks is the subject the request ranges over, as
+      -- dispatch would have checked it had it been named — for a listing, its prefix; for the
+      -- empty target, the root. A denial is `403 capability_denied`; the listing filter then
+      -- judges each entry as before. Until DRAFT 3 a narrowed child answered `200` with an
+      -- empty listing here while `targets: [""]` was `403` at dispatch: one intent, two
+      -- answers. A grant that covers the root as a named target covers it absent (row 1,
+      -- `check_caller_path`, the same canonical root `["{local}", ""]` dispatch matches), so
+      -- under a catch-all grant `CORE-RESOURCE-TWO-EMPTIES-1` arm (a) is unchanged.
+      let root := "/" ++ peer.localPeer ++ "/"
+      if !(← callerPathAllowed peer ctx "get" root) then
+        pure (err 403 "capability_denied" (some root))
+      else
+      buildListing peer ctx root
     else
       -- The self-excluded request: `resource` PRESENT, every target carved out by
       -- the caller's OWN exclude. Serving it the absent case "answers a request for
@@ -2571,8 +2619,8 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
           -- nothing the caller is or holds". A `../` target was `403 capability_denied` here
           -- (check_permission's NEVER_MATCH) and `404` where no handler is bound; it is `400
           -- invalid_path` whatever the caller holds and whether or not a handler exists.
-          if !(resourceTargetsAdmissible peer.localPeer exec) then
-            pure (err 400 "invalid_path" (some "a resource target is not an admissible path"))
+          if !(resourceAdmissible peer.localPeer exec) then
+            pure (err 400 "invalid_path" (some "a resource path (target or exclude) is not an admissible path"))
           else
           match ← resolveHandler peer path with
           -- No handler → `404 handler_not_found`, WHATEVER the capability's validity.

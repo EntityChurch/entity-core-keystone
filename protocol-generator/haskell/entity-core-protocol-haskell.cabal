@@ -171,6 +171,7 @@ test-suite conformance
     Draft7Spec
     Align291Spec
     Amend2Spec
+    Amend3Spec
     ExporterVectorSpec
   -- TEST ONLY: the session with EC_TEST_SEEDS, every name renamed ec_* -> ects_*,
   -- for the known-answer replay. Never linked into the library or the host.

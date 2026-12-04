@@ -696,8 +696,8 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 900-check set `eb9585af…` (2026-10-18, encrypted-session mode, the session in the core
-profile), **0F on all five** — `446P/338W/0F/116S` on four, `447P/337W/0F/116S` on `lean`; the other 41 at
+at the current 905-check set `cfc73bc1…` (2026-10-18, encrypted-session mode, the session in the core
+profile), **0F on all five** — `451P/338W/0F/116S` on four, `452P/337W/0F/116S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
@@ -713,6 +713,21 @@ why. Nothing is carried forward from an earlier pin.
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
 deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
+
+**Tier M1 went `900 · 0F` → `905 · 0F` later on 2026-10-18, on the amendment's next draft.** It rules five more
+choices the text had left open, and it is still not folded, so M1's declared spec stays `0.8.3.28`. Against the 900
+set: 5 checks added, all in `session_layer` and all PASS, one per ruling; none removed, and no verdict of a check in
+both sets moved. Measured before the source change, every row failed 4 or 5 of the 5 and nothing else. What changed
+on the wire: a `get` with no `resource` is checked on the prefix it lists, as if the caller had named it, so a
+capability that does not cover the root is `403` instead of an empty listing; an empty `targets` list and an empty
+`request_id` are malformed; one malformed hash decides an envelope's code whatever the order of its other hashes; a
+session's own operations carry no `audience` or `expires_at`; and an `exclude` entry that can never match is refused
+as an unmatchable target is. `451P/338W/0F/116S` on four and `452P/337W/0F/116S` on `lean`, executed set
+`cfc73bc1…`, identical on all five; 75 of 75 pair-bindings still interoperate. Against the reference implementation
+on the amendment's own inputs, every ruled row agrees at all six seats. **One unruled input still splits** (an
+`exclude` entry with an empty path segment: two seats refuse it, four admit it), and two wording points were found in
+the draft; all three are reported upstream. Every new behaviour has a unit test per peer that was shown to fail with
+its fix reverted.
 
 **Tier M1 went `889 · 0F` → `900 · 0F` on 2026-10-18, on a proposed amendment to the folded text.** The
 amendment corrects places where `0.8.3.28` contradicts itself and rules nine choices two careful
@@ -902,7 +917,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Tier M1's five have a green report
-at the 900-check pin (2026-10-18), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+at the 905-check pin (2026-10-18), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes
