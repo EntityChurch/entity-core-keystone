@@ -132,7 +132,7 @@ run_direct_envjson() {
 # Mode B: no self-relaunch — construct the documented podman invocation.
 run_podman() {
   local peer="$1"; local image="$2"; shift 2
-  podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} \
+  podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
     -v "$REPO_ROOT":/work:Z "$image" \
     sh /work/protocol-generator/"$peer"/run-s4.sh -profile core \
     -json-out "$(jout_for "$peer")"
@@ -141,7 +141,7 @@ run_podman() {
 # Same peer, with an explicit -timeout (see the run_direct case-statement note above).
 run_podman_timeout() {
   local peer="$1"; local image="$2"; local budget="$3"; shift 3
-  podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} \
+  podman run $PODMAN_RUN_CAPS --rm "$@" ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
     -v "$REPO_ROOT":/work:Z "$image" \
     sh /work/protocol-generator/"$peer"/run-s4.sh -profile core -timeout "$budget" \
     -json-out "$(jout_for "$peer")"
@@ -261,19 +261,19 @@ census_one() {
       run_podman "$peer" entity-core-keystone/php-toolchain:latest --network=none >>"$log" 2>&1; rc=$? ;;
     prolog)
       podman run $PODMAN_RUN_CAPS --rm --network=none -v "$REPO_ROOT":/work:Z -w /work \
-        ${ORACLE:+-e ORACLE="$ORACLE"} \
+        ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
         -e JSON_OUT="$jout" entity-core-keystone/prolog-toolchain:latest \
         protocol-generator/prolog/run-s4.sh >>"$log" 2>&1; rc=$? ;;
     rust)
       run_podman "$peer" entity-core-keystone/rust-toolchain:latest --network=none --security-opt label=disable >>"$log" 2>&1; rc=$? ;;
     rust-wasm)
       podman run $PODMAN_RUN_CAPS --rm --network=none \
-        ${ORACLE:+-e ORACLE="$ORACLE"} \
+        ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
         -v "$REPO_ROOT":/work:Z -v kc-rw-cargo:/cargo:Z localhost/entity-core-keystone/rust-wasm-toolchain:latest \
         sh -c "NOBUILD=1 sh /work/protocol-generator/$peer/run-s4.sh -profile core -json-out $jout" >>"$log" 2>&1; rc=$? ;;
     rust-wasm-wasmtime)
       podman run $PODMAN_RUN_CAPS --rm --network=none \
-        ${ORACLE:+-e ORACLE="$ORACLE"} \
+        ${ORACLE:+-e ORACLE="$ORACLE"} ${REFPEER:+-e REFPEER="$REFPEER"} \
         -v "$REPO_ROOT":/work:Z -v kc-rw-cargo:/cargo:Z localhost/entity-core-keystone/rust-wasm-wasmtime-toolchain:latest \
         sh -c "NOBUILD=1 sh /work/protocol-generator/$peer/run-s4.sh -profile core -json-out $jout" >>"$log" 2>&1; rc=$? ;;
     swift)
@@ -330,7 +330,7 @@ census_one() {
 }
 export -f oracle_for census_one run_direct run_direct_envjson run_podman run_podman_timeout jout_for hostout_for
 export REPO_ROOT OUT LOGS PODMAN_RUN_CAPS DEST PROBE
-export ORACLE 2>/dev/null || true
+export ORACLE REFPEER 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Peer selection. The maintenance-tier policy (CONFORMANCE-MATRIX.md §4) exists so
@@ -488,7 +488,7 @@ if [ "${#PEERS[@]}" -eq 0 ]; then
   echo "census: nothing to run${TIER_SEL:+ for tier(s) $TIER_SEL} — every selected peer is already at $CUR_REF"
   exit 0
 fi
-echo "census: ${#PEERS[@]} peer(s)${TIER_SEL:+, tier(s) $TIER_SEL} @ oracle $CUR_REF"
+echo "census: ${#PEERS[@]} peer(s)${TIER_SEL:+, tier(s) $TIER_SEL} @ oracle $CUR_REF${ORACLE:+ -- OVERRIDDEN: ORACLE=$ORACLE (the pin above is NOT what ran)}${REFPEER:+ REFPEER=$REFPEER}"
 
 printf '%s\n' "${PEERS[@]}" | xargs -P "$CONCURRENCY" -I{} bash -c 'census_one "$@"' _ {}
 

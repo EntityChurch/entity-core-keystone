@@ -24,7 +24,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="entity-core-keystone/ocaml-toolchain:latest"
 
 run() {
-  podman run $PODMAN_RUN_CAPS --rm --network=none \
+  podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
     -v "$REPO_ROOT":/work:Z "$IMAGE" sh -c "$1"
 }
 

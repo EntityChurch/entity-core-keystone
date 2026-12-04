@@ -26,12 +26,15 @@
 #   ORACLE_REF=v7.77 tools/oracle-bootstrap.sh   # build a specific tag/commit
 #   GO_REPO=/path/to/entity-core-go tools/oracle-bootstrap.sh
 #   FORCE=1 tools/oracle-bootstrap.sh         # rebuild even if binaries already match
+#   ORACLE_OUT=$PWD/output/s4-oracles-cand REPIN=1 ORACLE_REF=<sha> tools/oracle-bootstrap.sh
+#                                             # build a CANDIDATE beside the pin; the pinned
+#                                             # output/s4-oracles/ and oracle-pin.env are untouched
 set -eu
 
 KEYSTONE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$KEYSTONE_ROOT/tools/podman-caps.sh"
 GO_REPO="${GO_REPO:-$KEYSTONE_ROOT/../entity-core-go}"
-OUT="$KEYSTONE_ROOT/output/s4-oracles"
+OUT="${ORACLE_OUT:-$KEYSTONE_ROOT/output/s4-oracles}"   # override builds a candidate, never the pin
 PIN_FILE="$KEYSTONE_ROOT/tools/oracle-pin.env"   # COMMITTED anchor (output/ is gitignored)
 PROV_FILE="$OUT/PROVENANCE.txt"                  # local runtime provenance (alongside binaries)
 GO_IMAGE="${GO_IMAGE:-entity-core-keystone/go:latest}"

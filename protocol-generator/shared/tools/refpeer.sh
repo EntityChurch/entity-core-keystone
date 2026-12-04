@@ -54,6 +54,7 @@ refpeer_start() {
     echo "  run tools/oracle-bootstrap.sh." >&2
     exit 3
   fi
+  echo "refpeer: starting $REFPEER" >&2
   "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access >/tmp/ref.out 2>"$REFPEER_LOG" &
   REF_PID=$!
 }

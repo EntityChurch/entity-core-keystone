@@ -27,6 +27,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - EVERY VERIFICATION AXIS MUST NAME ITS AUTHORITY, AND THE ONE THAT CANNOT IS THE ONE THAT GOES STALE
 - A PER-PEER ENTRY POINT ONLY WORKS THE WAY ITS AUTHOR HAPPENED TO INVOKE IT, AND NOTHING FINDS THAT UNTIL SOMETHING INVOKES IT DIFFERENTLY — this one class was 15 of the 21 failures across two axes
 - A UNIT THAT NOBODY RUNS GOES STALE UNDER A PEER THAT KEEPS GETTING FIXED, AND IT FAILS IN THE DIRECTION THAT LOOKS LIKE A PEER BUG
+- AN OVERRIDE THAT DOES NOT CROSS THE CONTAINER BOUNDARY MEASURES THE DEFAULT, AND THE REPORT'S FIRST LINE NAMES THE PIN EITHER WAY
 
 ---
 
@@ -759,3 +760,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `sql`, **printing the disposition CODE next to the status**: `401` is nine different sites in that
   file and `401 authentication_failed` is one. **A gate line that prints only a status is a gate line
   that will be misread** — the code costs one field and names the branch.
+
+- **AN OVERRIDE THAT DOES NOT CROSS THE CONTAINER BOUNDARY MEASURES THE DEFAULT, AND THE REPORT'S FIRST LINE NAMES THE PIN EITHER WAY** Found 2026-10-01 building the M1 candidate. `run-cohort-census.sh` forwarded
+  `ORACLE` into the container (`${ORACLE:+-e ORACLE=…}`, the 2026-09-06 fix) but **not `REFPEER`**, so every
+  "candidate" census until then paired the candidate validator with the **pinned** reference peer — a mixed
+  oracle that succeeded and printed nothing. The header meanwhile printed `@ oracle 78db4a9` regardless of
+  `ORACLE`; only the check-set gate further down said otherwise. Fixed: `REFPEER` forwarded at all five
+  `podman run` sites and exported; the header says `OVERRIDDEN: ORACLE=…` and names `REFPEER`; `refpeer.sh`
+  echoes the binary it starts, so `grep 'refpeer: starting' output/scratch/census-logs/<peer>.log` is the
+  evidence. **The class is the 2026-09-06 one recurring on the next variable:** every env override is a
+  boundary crossing, and the discriminator is OUTPUT that names what actually ran — not the command line that
+  asked for it. `oracle-bootstrap.sh` gained `ORACLE_OUT` for the same reason (a candidate built beside the
+  pin, never over it). **Benign noise to recognise, not chase:** a candidate build prints `go: … cannot find
+  module … ext/httplive` from `go mod tidy` in the throwaway `/src/core` copy and then installs all three
+  binaries — the tidy loop's status is not the build's.
