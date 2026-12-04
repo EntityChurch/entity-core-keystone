@@ -99,7 +99,7 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 | 11 | `carried_carrier_grant` | as 9, under the **client's** grant | `403 capability_denied` | | | §4.2a (a carried request runs under its own capability only); §5.2 (the leaf grantee is not the author) |
 | 12 | `two_authors_one_request_id` | the client's *get* and *B*'s carried *get*, concurrently, one `request_id` | both `200`, each named for its own envelope | | | §3.3 (*Correlation*); §6.11 (b) |
 | 13 | `expired_before_chain` | as 11, `expires_at` = past | `403 request_expired` | | | §5.2's order: the deadline before every chain refusal (row 11 is its control) |
-| 14 | `once_unimplemented_operation` | `system/tree:frobnicate`, `once: true`, `expires_at` = later, `request_id` = R | `501 unsupported_operation` | | | §5.2's order (operation-existence, then the `once` step); §4.2b item 3; §6.5 |
+| 14 | `once_unimplemented_operation` | `system/tree:frobnicate`, `once: true`, `expires_at` = later, `request_id` = R | `501 unsupported_operation`; **at a peer that offers `once` with `once_max_ms` < 60 000, `400 invalid_request`** (§5.2's structure step comes first) | | | §5.2's order (structure; operation-existence, then the `once` step); §4.2b items 3–4; §6.5 |
 | 15 | `once_unimplemented_no_record` | *get*, `once: true`, `expires_at` = later, the same author and `request_id` R as 14 | once arm, and never `409 duplicate_request_id` | | | §5.2 (*"… is `501 unsupported_operation` and is not recorded"*); §4.2b item 3 |
 | 16 | `once_false_is_absent` | *get*, `expires_at` = later, `once: false` | `200` | | | §3.2; §5.2 (*`once: false` is the same request as no `once`*) |
 | 17 | `renew_once_no_author` | `connect:renew` with `once: true` (no author) | `400 invalid_request` | | | §5.2 (the structure step covers every EXECUTE, `connect` included); §4.2b item 1; §6.5 |
@@ -129,7 +129,9 @@ equivalent. It is matched by `request_id` where the responder put one in (it MAY
 the next uncorrelated response. Each of 22–24 runs **on a session of its own**: with nothing admitted
 in flight the responder MAY close after such a refusal (§4.11), and no later row may depend on the
 session surviving it. Rows 20–21 count every response that arrives in the window, whatever its
-`request_id`: nothing else is in flight on the session while they run.
+`request_id`: nothing else is in flight on the session while they run. **A tap that records nothing passes
+"nothing came back"**, so rows 20–21 also require the follow-up `renew`'s own answer to appear in the tap (*tap live*);
+without that control the row asks nothing (found by the haskell port, 2026-10-16).
 
 ---
 

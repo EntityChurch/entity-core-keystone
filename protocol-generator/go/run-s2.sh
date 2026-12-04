@@ -203,7 +203,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  329 = the fold's post-merge review (arch -16-d §2.3): + TestFoldSecondAnswerIsDiscarded
 #        (fold_0827_test.go: §3.3 "has not had answered") and
 #        + TestFoldAcceptedMalformedResponseIsProtocolError (deadline_test.go: §6.12).
-FLOOR="${GO_TEST_FLOOR:-329}"
+#  330 = the M1 reconciliation round: + TestTLS13HandshakeCountsAgainstBudget (tls13_test.go:
+#        §4.10 (g) on tls13; the peer already counted, and nothing asked — plant T5).
+FLOOR="${GO_TEST_FLOOR:-330}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

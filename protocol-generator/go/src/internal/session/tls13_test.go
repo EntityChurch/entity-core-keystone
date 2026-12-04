@@ -11,6 +11,10 @@ package session
 //   T2 accept a missing ALPN                            → TestTLS13ALPNRequired
 //   T3 read close_notify (io.EOF) as a clean end        → TestTLS13CloseNotifyWithoutCLOSEIsTruncated
 //   T4 send close_notify before CLOSE was received      → TestTLS13CloseOrder
+//   T5 hand tls.Server the raw conn, not the counting one (the handshake's bytes go
+//      uncounted)                                       → TestTLS13HandshakeCountsAgainstBudget
+//      (executed 2026-10-16 in a scratch copy: T5 left every other test in the module
+//      green — this row is the only thing that pins §4.10 (g) on tls13)
 
 import (
 	"bytes"
@@ -56,6 +60,44 @@ func tlsPair(t *testing.T, client, server *tls.Config) (*TLSConn, error, *TLSCon
 	r := <-ch
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	return ini, ierr, r.c, r.err
+}
+
+// §4.10 (g) (core 0.8.3.27): bytes received before establishment are counted "from its
+// first, the channel binding's own exchange included" — on tls13 the TLS handshake
+// records. AcceptTLS13 is the listener's call (peer/transport.go, PreEstablishmentBytes):
+// a budget below the ClientHello fails the handshake; the 64 KiB default completes it,
+// and the bytes it read were counted.
+func TestTLS13HandshakeCountsAgainstBudget(t *testing.T) {
+	run := func(budget int64) (bool, int64) {
+		a, b := pair(t)
+		_ = a.SetDeadline(time.Now().Add(10 * time.Second))
+		_ = b.SetDeadline(time.Now().Add(10 * time.Second))
+		type res struct {
+			c   *TLSConn
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			c, err := AcceptTLS13(b, tlsCert(t), budget)
+			if err != nil {
+				_ = b.Close()
+			}
+			ch <- res{c, err}
+		}()
+		_, _ = InitiateTLS13(a, -1)
+		r := <-ch
+		_ = a.Close()
+		_ = b.Close()
+		if r.err != nil {
+			return false, -1
+		}
+		return true, r.c.lc.n
+	}
+	okSmall, _ := run(512)
+	okFull, n := run(64 * 1024)
+	if okSmall || !okFull || n <= 512 {
+		t.Fatalf("budget 512 completed=%v, budget 64 KiB completed=%v with %d bytes counted; want false, true, > 512", okSmall, okFull, n)
+	}
 }
 
 func TestTLS13LoopbackBindingAndMessages(t *testing.T) {

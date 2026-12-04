@@ -58,6 +58,9 @@ final class ByteBudget: @unchecked Sendable {
     }
 
     func disarm() { lock.withLock { armed = false } }
+
+    /// Bytes charged while armed (read by tests).
+    var usedBytes: Int { lock.withLock { used } }
 }
 
 /// What one frame read observed (the session's analogue of a socket read, §1.6 inside §4.0).
@@ -97,7 +100,16 @@ public final class SessionChannel: @unchecked Sendable {
     /// `system/connection.parameters.suite` (§3.13): the binding's own suite or cipher suite.
     /// `nil` for `plain`, which has none.
     public let suite: String?
+    /// §4.10 (g)'s pre-establishment budget, disarmed at establishment.
     let budget: ByteBudget
+    /// What `readMessage` charges. §4.10 (g) counts "every byte of the session's input from its
+    /// first": for `ecs` and `plain` the transport messages ARE the input, so they are charged
+    /// here; for `tls13` the input is TLS records, which `TLSStream` charges as it reads them off
+    /// the socket — so the plaintext is NOT charged a second time. BEFORE (K-30 reconciliation):
+    /// `tls13` charged its handshake from the first byte but, after it, only the plaintext,
+    /// so every record's header and tag (and any record carrying no application data) went
+    /// uncounted until establishment.
+    private let readBudget: ByteBudget
 
     // Write side: one lock, under which each transport message is protected and written.
     private let writeLock = NSLockBox()
@@ -121,7 +133,11 @@ public final class SessionChannel: @unchecked Sendable {
         self.binding = binding
         self.suite = suite
         self.budget = budget
+        self.readBudget = stream is TLSStream ? ByteBudget(armed: false) : budget
     }
+
+    /// The `tls13` stream ended because its socket input passed §4.10 (g)'s budget.
+    private var streamOverBudget: Bool { (stream as? TLSStream)?.overBudget ?? false }
 
     // MARK: - raw reads, charged against the pre-establishment budget
 
@@ -366,8 +382,10 @@ public final class SessionChannel: @unchecked Sendable {
     private func readMessage() -> Message {
         if closeSeen { return .failed(.malformedMessage("data after CLOSE")) }
         let lp: [UInt8]
-        switch SessionChannel.readRaw(stream, 2, budget) {
+        switch SessionChannel.readRaw(stream, 2, readBudget) {
         case .bytes(let b): lp = b
+        case .ended where streamOverBudget, .truncated where streamOverBudget:
+            return .failed(.boundExceeded("pre-establishment bytes"))
         case .ended: return .ended
         case .truncated: return .failed(.malformedMessage("truncated length"))
         case .overBudget: return .failed(.boundExceeded("pre-establishment bytes"))
@@ -375,8 +393,10 @@ public final class SessionChannel: @unchecked Sendable {
         let len = (Int(lp[0]) << 8) | Int(lp[1])
         guard len >= channel.minMessage else { return .failed(.malformedMessage("transport message too short")) }
         let ct: [UInt8]
-        switch SessionChannel.readRaw(stream, len, budget) {
+        switch SessionChannel.readRaw(stream, len, readBudget) {
         case .bytes(let b): ct = b
+        case .ended where streamOverBudget, .truncated where streamOverBudget:
+            return .failed(.boundExceeded("pre-establishment bytes"))
         case .ended, .truncated: return .failed(.malformedMessage("truncated message"))
         case .overBudget: return .failed(.boundExceeded("pre-establishment bytes"))
         }

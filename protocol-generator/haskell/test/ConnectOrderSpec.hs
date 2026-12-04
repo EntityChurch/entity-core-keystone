@@ -57,6 +57,11 @@ shape base set dropped =
 strList :: [Text] -> Value
 strList = VArray . map VText
 
+-- | A `system/capability/grant` value as §3.8's `grant` member carries it: the bare
+-- record (NTS §2.8), its `token` a well-formed ECFv1-SHA-256 `system/hash`.
+grantRecord :: Value
+grantRecord = VMap [(VText "token", VBytes (BS.cons 0x00 (BS.replicate 32 0x11)))]
+
 -- | The client's session proof (role "initiator", its peer_id, this session's h),
 -- with fields overridden, and — when @sign@ — its signature by the client.
 proofFor :: H -> Fields -> Bool -> [Entity]
@@ -167,9 +172,18 @@ spec = describe "S2: authenticate on the session — §4.7's refusal order, §4.
           , ("hash_formats not array", [("hash_formats", VText "x")], [])
           , ("key_types not array", [("key_types", VText "x")], [])
           , ("grant not a grant", [("grant", VText "x")], [])
+          , ("grant with no token", [("grant", VMap [])], [])
+          , ("grant token not a hash", [("grant", VMap [(VText "token", VBytes (BS.pack [0, 1]))])], [])
+          , ("grant as an entity envelope", [("grant", entityToCbor (makeEntity "system/capability/grant" grantRecord))], [])
           ]
     got <- mapM (\(name, set, dropped) -> fresh >>= \h -> (,) name <$> runAuth h (authWith h True set dropped)) cases
     got `shouldBe` [(name, (400, Just "invalid_request")) | (name, _, _) <- cases]
+
+  it "(4g) grant is a bare record {token} (NTS §2.8: a named type_ref, not core/entity) -> 200, held" $ do
+    h <- fresh
+    runAuth h (authWith h True [("grant", grantRecord)] []) `shouldReturn` (200, Nothing)
+    g <- readIORef (connPeerGrant (hConn h))
+    fmap entData g `shouldBe` Just grantRecord
 
   it "(5) a peer_id with an unallocated key type -> 400 unsupported_key_type (step 7, not structure)" $ do
     h <- fresh

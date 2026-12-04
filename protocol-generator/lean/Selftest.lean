@@ -1308,7 +1308,13 @@ def rfCases : IO (List (String × Bool × Bool)) := do
       ("public_key not bytes", [("public_key", .text "k")], []),
       ("key_type absent", [], ["key_type"]),
       ("timestamp absent", [], ["timestamp"]),
-      ("grant not a grant entity", [("grant", .uint 1)], []) ]
+      ("grant not a grant entity", [("grant", .uint 1)], []),
+      -- NTS §2.8: `grant` names a type, not core/entity — a bare record `{token}`. An entity
+      -- envelope wrapping one has no `token` and is not of the declared type.
+      ("grant as an entity envelope", [("grant", toCbor (make "system/capability/grant"
+        (.map [(.text "token", .bytes (ByteArray.mk (#[0] ++ Array.replicate 32 1)))])))], []),
+      ("grant with no token", [("grant", .map [])], []),
+      ("grant.token not a system/hash", [("grant", .map [(.text "token", .bytes (ByteArray.mk #[0, 1]))])], []) ]
   let mut structRows : List (String × Bool × Bool) := []
   for (name, set, drop) in structIn do
     let r ← rfFresh peer set drop
@@ -6897,8 +6903,8 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
   cClose c2
   -- (6) the initiator's grant (§4.4) is recorded by the responder (in-process)
   let gconn ← sessConn
-  let gToken := make "system/capability/grant" (.map [(.text "token", .bytes (ByteArray.mk (Array.replicate 33 1)))])
-  let _ ← rfAuth peer gconn true [("grant", toCbor gToken)]
+  let gToken := make "system/capability/grant" (.map [(.text "token", .bytes (ByteArray.mk (#[0] ++ Array.replicate 32 1)))])
+  let gAns ← rfAuth peer gconn true [("grant", gToken.data)]  -- the bare record (NTS §2.8)
   let rg ← gconn.remoteGrant.get
   pure (firstRows ++ [
     (s!"S2 authenticate -> 200 grant (got {ans a1})", ans a1 == (200, "") && rid a1 == "auth-1", true),
@@ -6915,7 +6921,9 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
     (s!"S2 ... what was pipelined behind it is discarded: the session closes with no other frame ({rEnd})",
       rEnd == "closed" || rEnd == "eof", true),
     ("S2 the initiator's grant (§4.4) is accepted with authenticate and recorded",
-      (rg.map (·.typ)) == some "system/capability/grant", true) ])
+      (rg.map (·.typ)) == some "system/capability/grant", true),
+    (s!"S2 authenticate.grant as the bare record [token] (NTS §2.8) -> 200, held as sent (got {gAns})",
+      gAns == (200, "") && (rg.map (·.hash)).any (baEq · gToken.hash), true) ])
 
 /-- `connect:renew` mints exactly as the handshake does — including a DEAD matched entry:
 no grants from it, its `ttl_ms` kept, its `expires_at` not applied (§4.4, §6.2). And it
@@ -7198,8 +7206,10 @@ def s5Cases : IO (List (String × Bool × Bool)) := do
 -- reported them as its local hash while this peer served 71cc75da… / c3b51a03…).
 def HELLO_HASH : String := "0083872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652"
 def AUTH_HASH : String := "005fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398"
--- K-1/K-2 (channel DRAFT 3): `channel` and `declarations`, both optional (absence accepted, A-79).
-def PROOF_HASH : String := "00251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335"
+-- `channel` and `declarations` REQUIRED, as ENTITY-NATIVE-TYPE-SYSTEM §3.8 declares them
+-- (0.8.3.28). Was `00251c1e50…` while both were optional (channel DRAFT 3, A-79). The go
+-- and ocaml peers pin the same digest (their type_registry tests).
+def PROOF_HASH : String := "002a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd"
 
 -- ── S6: connection state and types (§3.13, ENTITY-NATIVE-TYPE-SYSTEM 4.7) ────────
 
@@ -8587,6 +8597,99 @@ def chCases : IO (List (String × Bool × Bool)) := do
     (s!"CH tls13 §3: CLOSE both ways ends the session ({tEnd})", tEnd == "closed", true) ]
   pure (plainRows ++ verdictRows ++ liveRows ++ liveRows2)
 
+-- ── §6.12 protocol_error: a response §3.3 ACCEPTED that is malformed ────────────────
+-- Over a live loopback session with the real read loop and the real `outboundWithin`: the
+-- test end plays the session's peer `ySelf` and answers each call. A response signed by the
+-- session's peer over its root and naming the envelope sent, but malformed — an error
+-- status with no `code`, or no `result` — ends the call as `protocolError` (§6.12, 502);
+-- the same malformed response UNSIGNED fails §3.3 first and is discarded (the call times
+-- out, recv_timeout, never protocol_error); a well-formed error and a 200 stay replies. At
+-- the handler, a seam that ends as protocolError surfaces as 502 protocol_error.
+-- PLANT P1: skip the malformed test in `outboundWithin` (rows 1 and 3 go red).
+-- PLANT P2: map protocolError to 503 connection_broken at dispatch-outbound (row 6 goes red).
+
+def isProtocolError : Option EntityCore.Peer.OutboundResult → Bool
+  | some (.protocolError _) => true | _ => false
+
+def pe612Cases : IO (List (String × Bool × Bool)) := do
+  let (s, c) ← loopPair
+  let cio ← EntityCore.Transport.ConnIO.new s none (some (← IO.mkRef (some ySelf.peerEntity)))
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio (fun _ => pure ())) .dedicated
+  let call (rid : String) (answer : String → Envelope) (signIt : Bool) :
+      IO (Option EntityCore.Peer.OutboundResult) := do
+    let t ← IO.asTask (within 4000 (EntityCore.Transport.outboundWithin cio (mkReq rid) (some 1500))) .dedicated
+    match ← within 2000 (cRead c) with
+    | some (some rq) =>
+      let a := answer rid
+      cWrite c (if signIt then EntityCore.Transport.sealResponse (some ySelf) (some (envelopeName rq)) a else a)
+    | _ => pure ()
+    match ← IO.wait t with | .ok r => pure r | .error _ => pure none
+  let errNoCode (rid : String) : Envelope :=
+    { root := EntityCore.Wire.makeResponse rid 403
+        (make "system/protocol/error" (.map [(.text "message", .text "no code")])), included := [] }
+  let errCode (rid : String) : Envelope :=
+    { root := EntityCore.Wire.makeResponse rid 403 (EntityCore.Wire.errorResult "capability_denied" none),
+      included := [] }
+  let noResult (rid : String) : Envelope :=
+    { root := make "system/protocol/execute/response"
+        (.map [(.text "request_id", .text rid), (.text "status", .uint 200)]), included := [] }
+  let r1 ← call "pe-1" errNoCode true
+  let r2 ← call "pe-2" errCode true
+  let r3 ← call "pe-3" noResult true
+  let r4 ← call "pe-4" errNoCode false
+  let r5 ← call "pe-5" mkResp true
+  cClose c
+  -- the handler's surface: dispatch-outbound over a seam that ended as protocolError
+  let peer ← rdPeer
+  let (cP, _) ← stubConn (.protocolError "status 403 with no code")
+  let rP ← rdSendParams peer EntityCore.Peer.openGrantsScope "system/validate/dispatch-outbound" "dispatch"
+             (rhParams none) (some cP)
+  pure [
+    ("§6.12: an accepted (signed, named) error response with no code -> protocol_error", isProtocolError r1, true),
+    ("§6.12 control: the same error WITH its code -> a reply, not protocol_error", isReply r2, true),
+    ("§6.12: an accepted response with no result entity -> protocol_error", isProtocolError r3, true),
+    ("§6.12 / §3.3: the malformed response UNSIGNED fails §3.3 first -> discarded, the call times out",
+      isTimedOut r4, true),
+    ("§6.12 control: a well-formed 200 -> a reply", isReply r5, true),
+    (s!"§6.12: dispatch-outbound over a seam ending protocolError -> 502 protocol_error (got {rP})",
+      rP == (502, "protocol_error"), true) ]
+
+-- ── §4.10(g) on tls13: the handshake's bytes count, from the first byte ─────────────
+-- ENTITY-CHANNEL-TLS13 §1 ("one full TLS 1.3 handshake, counted from its first byte against
+-- §4.10 (g)") and core §4.10(g) ("counting every byte of the session's input from its first,
+-- the channel binding's own exchange included"). Against the REAL serveConnection over
+-- tls13: an `authenticate` whose own raw bytes are UNDER 64 KiB but which, added to the
+-- handshake the responder received, carries the session PAST it, ends the session with no
+-- frame; the control, 2,000 bytes smaller, still fits beside the handshake and is answered.
+-- PLANT T1: reset the shim's raw count at the end of the handshake (row 1 goes red).
+
+/-- An authenticate on `c` padded so its §1.6 frame is `target` bytes. -/
+def paddedAuthOn (c : SessionIO) (target : Nat) : Envelope :=
+  let padOf (n : Nat) := make "primitive/any" (.map [(.text "pad", .bytes (ByteArray.mk (Array.replicate n 1)))])
+  let mk (n : Nat) := authEnvFor clientSelf c.binding (channel := "tls13") (extra := [padOf n])
+  let size0 := 4 + (EntityCore.Wire.payloadOfEnvelope (mk 60000)).size
+  mk (60000 + target - size0)
+
+def tlsBudgetCases : IO (List (String × Bool × Bool)) := do
+  let probe (target : Nat) : IO (String × Nat) := do
+    let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+    let (c, _) ← peerSessionOn p .tls13
+    let env := paddedAuthOn c target
+    let frame := 4 + (EntityCore.Wire.payloadOfEnvelope env).size
+    cWrite c env
+    let r ← endWithin c 4000
+    cClose c
+    pure (r, frame)
+  -- 65,536 − 700: under the bound alone by ~600 bytes after TLS record and DATA overhead,
+  -- over it with the ClientHello (an X25519MLKEM768 key share alone is 1,216 bytes).
+  let (rOver, fOver) ← probe (65536 - 700)
+  let (rFit, fFit) ← probe (65536 - 2700)
+  pure [
+    (s!"§4.10(g) tls13: a {fOver}-byte authenticate (< 64 KiB alone) past the bound with the handshake counted -> no frame ({rOver})",
+      rOver == "eof" || rOver == "failed" || rOver == "closed", true),
+    (s!"§4.10(g) tls13 control: a {fFit}-byte authenticate that fits beside the handshake -> answered ({rFit})",
+      rFit == "frame", true) ]
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -8606,7 +8709,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

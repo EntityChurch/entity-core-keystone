@@ -601,3 +601,29 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   and the knob that looks like the refusal may be the abort path.** Enforcement point: `Selftest.lean`
   `chCases` — "a PSK offered at our responder -> a full handshake" and "early data offered at our responder
   -> refused" (both red under the abort configuration, measured).
+- **CLOSING A DESCRIPTOR ANOTHER THREAD IS READING HANDS ITS NUMBER TO THE NEXT SOCKET — and a TLS reader
+  retrying `SSL_read` will then read THAT socket.** Found 2026-10-16 porting the channel-interop rows 22-24
+  (a session of their own each) to the ocaml host. `Session.close_transport` shuts down and closes the fd from
+  the main thread while the session's reader is still inside `ocec_tls_read` (an `SSL_read` / `poll` loop on
+  `c->fd`); the next `Transport.dial` got the same number, the old reader took the bytes of its ServerHello,
+  and that handshake failed `wrong version number` — 1 row in 24, `tls13` only, reads as a peer interop
+  defect. Shutdown wakes the reader but does not stop it before the close. Fix: `ocec_tls_detach` sets a flag
+  under the conn's mutex BEFORE the close, and no `SSL_*` call touches the fd after it (the fd stream checks
+  `fd_closed` per read too). **Rule: a close from a thread that is not the reader first detaches the stream
+  under the lock the reader takes; never close a number another thread may still read.** Enforcement point:
+  `test/m1_recon.ml` D1 (the old number `dup2`'d onto a new socket; the bytes must still be there), plant
+  P-DT red. **The other bindings' readers (plain `read(2)` loops) keep a narrow window; not probed elsewhere.**
+- **A BYTE BUDGET CHARGED ON PLAINTEXT IS NOT A BUDGET ON THE INPUT — under `tls13` charge the SOCKET, not
+  the stream.** Found 2026-10-16 in the K-30 reconciliation round on the swift peer. §4.10 (g) counts *"every
+  byte of the session's input from its first, the channel binding's own exchange included"*. Swift's `tls13`
+  responder charged the handshake correctly (the listener's binding-choosing first byte, then every socket
+  read), but after the handshake its frame reader charged only the decrypted transport messages — the same
+  `readRaw(stream, n, budget)` that is exact for `ecs` and `plain`, where the transport messages ARE the
+  socket bytes. Every TLS record's header and tag (22 bytes on a one-frame record, measured), and any record
+  carrying no application data, went uncounted until establishment. Nothing failed: the handshake alone sits
+  far under 64 KiB. **Rule: a bound defined on the input is charged where the input is read — for a binding
+  whose stream is a decryption of the socket, that is the socket read, and the decrypted reader charges
+  nothing.** Enforcement point: `ChannelBindingTests.testT8TheTLSResponderChargesEveryInputByteFromTheFirst`
+  (a relay counts what the responder was sent; the budget must equal it after the handshake and after a
+  frame — red by 1 byte with the first byte uncharged, by 22 with the pre-fix plaintext charging). **The
+  other M1 peers' `tls13` responders were not measured this way** — unknown, not clean.

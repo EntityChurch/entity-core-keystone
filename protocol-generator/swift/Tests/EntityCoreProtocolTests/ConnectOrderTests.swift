@@ -132,6 +132,14 @@ final class ConnectOrderTests: XCTestCase {
             ("hash_formats not a text array", [("hash_formats", .text("ecfv1-sha256"))], []),
             ("key_types not a text array", [("key_types", .array([.uint(1)]))], []),
             ("grant not a system/capability/grant", [("grant", .text("x"))], []),
+            // NTS §2.8: `grant` names a type, not core/entity — a bare record `{token}`. An
+            // entity envelope wrapping one has no `token` and is not of the declared type.
+            ("grant as an entity envelope", [("grant", .textMap([
+                ("type", .text("system/capability/grant")),
+                ("data", .textMap([("token", .bytes([0x00] + [UInt8](repeating: 0x11, count: 32)))])),
+                ("content_hash", .bytes([0x00] + [UInt8](repeating: 0x22, count: 32))),
+            ]))], []),
+            ("grant.token not a system/hash", [("grant", .textMap([("token", .bytes([0x00, 0x01]))]))], []),
         ]
         for (name, set, drop) in cases {
             let f = try await fixture()

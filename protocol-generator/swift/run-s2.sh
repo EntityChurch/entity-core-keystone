@@ -28,6 +28,16 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 466 -> 468 (2026-10-16, K-30 reconciliation round: the five M1 peers made uniform).
+# +1 CarriedRequestDraft7Tests.testK4AcceptedButMalformedIsProtocolError (§6.12: a response the
+# caller ACCEPTS but that is malformed — an error with no `code`, no `status`, no `result`, a
+# status that is not a uint — ends as 502 protocol_error, not relayed; a well-formed error is
+# relayed). +1 ChannelBindingTests.testT8TheTLSResponderChargesEveryInputByteFromTheFirst
+# (§4.10 (g), TLS13 §1: the tls13 responder's budget equals a relay's count of what it was sent,
+# after the handshake and after a pre-establishment frame; a budget under one handshake ends it —
+# red before the fix by 22 bytes, one record's header and tag). Changed in place: B1 runs the 24
+# CHECKS.md rows and asserts 24 PASS per binding (was: exit status only, 12 rows);
+# TypeRegistryTests pins session-proof at 2a6b5a26… (`channel`/`declarations` required, R-1).
 # RAISED 443 -> 466 (2026-10-16, K-30-1: the fold, core 0.8.3.27 built to 0.8.3.28, and the
 # `tls13` and `plain` bindings). +9 AlignK30Tests (F1 the `once` step after operation-existence:
 # `frob`+once -> 501 unsupported_operation, never once_unsupported, permission still first; F2
@@ -278,7 +288,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-466}"
+FLOOR="${SWIFT_TEST_FLOOR:-468}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

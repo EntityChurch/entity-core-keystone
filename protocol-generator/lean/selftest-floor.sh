@@ -331,7 +331,18 @@
 #         8446 §7.5 from scratch and against the K-27-3 vector, the vector's first frame
 #         byte-exact, a served tls13 session). Re-pointed, not counted: authEnvFor's proof
 #         is covered by default; R-h's and Q-R R8's test ends sign and name their answers.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1755}"
+#   1763  2026-10-16 (the reconciliation round): `pe612Cases` 6 (§6.12 protocol_error — an
+#         accepted error with no code, an accepted response with no result, each with its
+#         control; the same malformed response unsigned is discarded first; dispatch-outbound
+#         surfaces 502 protocol_error) and `tlsBudgetCases` 2 (§4.10(g) on tls13: the
+#         handshake's bytes count from the first byte — a sub-64-KiB authenticate past the
+#         bound with them, and its control). Re-pointed, not counted: S6's session-proof type
+#         hash is 2a6b5a26… (channel and declarations required, §3.8).
+#   1767  2026-10-16: `authenticate.grant` is the bare record {token} (NTS §2.8 — a named
+#         type_ref, not core/entity), +4: R-f′ (4) rows for an entity envelope, no token, a
+#         token that is not a system/hash; S2 the bare record admitted and held as sent. (The
+#         channel-interop run: a swift server refused every lean client's envelope.)
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1767}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

@@ -235,7 +235,15 @@ kat() {
 #  1958 = 1944 + 14 (2026-10-16, the fold's post-merge review: member types over every
 #         declared member, §6.12 protocol_error, PLAIN §7's replayed proof, TLS13 §3's
 #         close_notify; B-2's tree holds no grant). Plants P-MT, P-PE, P-CN, P-B2.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1958}"
+#  1972 = 1958 + 14 (2026-10-16, the K-30 reconciliation round; test/m1_recon.ml): G 13
+#         (§4.10(g) counted from the first byte on every binding -- tls13 at the socket,
+#         ecs and plain on their exchange's reads), D 1 (a closed tls13 session never
+#         reads its descriptor's next owner). Plants P-G13, P-GX, P-DT.
+#  1976 = 1972 + 4 (2026-10-16; test/m1_rules.ml): authenticate.grant is the bare record
+#         {token} (NTS §2.8 -- a named type_ref, not core/entity): an entity envelope, no
+#         token, a token not a system/hash -> 400 invalid_request; the bare record -> 200.
+#         (The channel-interop run: a swift server refused every ocaml client's envelope.)
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1976}"
 
 core() {
   local out

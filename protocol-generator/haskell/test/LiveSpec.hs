@@ -35,7 +35,7 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame, signResponseEnv, withFields)
+import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame, responseMalformed, signResponseEnv, withFields)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (newChannel, releaseOps, responderHandshake)
 import EntityCore.Transport (Dialed (..), acceptLoop, dialSession, listenOn, pendingCount, sendOverWithin, socketStream)
@@ -377,3 +377,53 @@ spec = do
         case g of
           GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("at", 200)
           other -> expectationFailure ("expected the relayed 200, got " ++ show other)
+
+  -- §6.12 protocol_error (0.8.3.27): a response the caller ACCEPTED (§3.3's tests
+  -- passed: signed over its root by the peer asked, naming the request) that is
+  -- malformed — a required §3.3 member missing, or an error status with no `code` —
+  -- ends as 502 protocol_error, not as a relayed answer.
+  -- PLANT PE: drop the 'responseMalformed' arm in dispatch-outbound (it relayed a
+  -- missing status as 0 and a missing result as {}) → (PE1) (PE2) (PE3).
+  describe "§6.12: an accepted, malformed response is 502 protocol_error" $ do
+    let answerRoot who sock mreq members = case mreq of
+          Nothing -> pure ()
+          Just req ->
+            let rid = fromMaybe "" (textField (envRoot req) "request_id")
+                root = makeEntity "system/protocol/execute/response" (VMap (members rid ++ [(VText "request", VBytes (envelopeName req))]))
+                sgn = signEntity who root
+             in sendEnv sock (Envelope root [(entHash sgn, sgn)])
+        relayed members = withLive $ \h sock -> do
+          out <- admitHeld h sock "pe" []
+          answerRoot (hClient h) sock out members
+          g <- readFrameT bound sock
+          case g of
+            GotEnv env -> pure (statusCode env)
+            other -> expectationFailure ("expected the dispatch-outbound answer, got " ++ show other) >> pure ("", -1, Nothing)
+        ridM :: Text -> [(Value, Value)]
+        ridM r = [(VText "request_id", VText r)]
+        stM :: Word64 -> [(Value, Value)]
+        stM n = [(VText "status", VUInt n)]
+        resM e = [(VText "result", entityToCbor e)]
+        codeless = makeEntity "system/protocol/error" (VMap [(VText "message", VText "no code")])
+        coded = makeEntity "system/protocol/error" (VMap [(VText "code", VText "capability_denied")])
+        anyR = makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)])
+        resp = makeEntity "system/protocol/execute/response" . VMap
+    it "(PE1) an error status whose result carries no code -> 502 protocol_error" $
+      relayed (\r -> ridM r ++ stM 403 ++ resM codeless) `shouldReturn` ("pe", 502, Just "protocol_error")
+    it "(PE2) no status -> 502 protocol_error" $
+      relayed (\r -> ridM r ++ resM anyR) `shouldReturn` ("pe", 502, Just "protocol_error")
+    it "(PE3) no result -> 502 protocol_error" $
+      relayed (\r -> ridM r ++ stM 200) `shouldReturn` ("pe", 502, Just "protocol_error")
+    it "(PE4) antecedent: a well-formed coded error is relayed (dispatch-outbound 200)" $
+      relayed (\r -> ridM r ++ stM 403 ++ resM coded) `shouldReturn` ("pe", 200, Nothing)
+    it "(PE5) responseMalformed: False on a well-formed 200 and a coded error; True on a codeless error, no request_id, a text status, a non-entity result" $
+      map
+        (responseMalformed . resp)
+        [ ridM "x" ++ stM 200 ++ resM anyR
+        , ridM "x" ++ stM 403 ++ resM coded
+        , ridM "x" ++ stM 403 ++ resM codeless
+        , stM 200 ++ resM anyR
+        , ridM "x" ++ [(VText "status", VText "200")] ++ resM anyR
+        , ridM "x" ++ stM 200 ++ [(VText "result", VUInt 1)]
+        ]
+        `shouldBe` [False, False, True, True, True, True]

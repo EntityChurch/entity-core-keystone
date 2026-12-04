@@ -151,6 +151,11 @@ final class TLSStream: ByteStream, @unchecked Sendable {
     private var plain: [UInt8] = []
     private var plainStart = 0
     private var ended = false
+    /// §4.10 (g)'s budget, charged with every TLS byte read off the socket — the handshake's and,
+    /// after it, every record's until establishment disarms it (TLS13 §1: counted from the
+    /// first byte). `overBudget` is set when a charge failed, and the stream then ends.
+    private var budget: ByteBudget?
+    private(set) var overBudget = false
 
     /// The binding value and what was negotiated, read once after the checks pass.
     private(set) var exporter: [UInt8] = []
@@ -196,6 +201,7 @@ final class TLSStream: ByteStream, @unchecked Sendable {
                           budget: ByteBudget, prepare: ((OpaquePointer) -> Void)? = nil) throws -> TLSStream {
         guard let t = ec_tls_new(context.raw) else { throw TLSChannelError.setup }
         let s = TLSStream(socket: socket, tls: t)
+        s.budget = budget
         prepare?(t)
         if !prefix.isEmpty {
             _ = prefix.withUnsafeBufferPointer { ec_tls_feed(t, $0.baseAddress, $0.count) }
@@ -255,6 +261,7 @@ final class TLSStream: ByteStream, @unchecked Sendable {
                 continue
             }
             guard let got = socket.readSome(16 * 1024) else { ended = true; continue }
+            if let b = budget, !b.charge(got.count) { overBudget = true; ended = true; continue }
             let ok: Int32 = engineLock.withLock { got.withUnsafeBufferPointer { ec_tls_feed(tls, $0.baseAddress, $0.count) } }
             if ok != 1 { ended = true }
         }

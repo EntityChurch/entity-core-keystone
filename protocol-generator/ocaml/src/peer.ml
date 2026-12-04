@@ -668,7 +668,8 @@ let authenticate_envelope ?(channel = "ecs") ~(identity : Identity.t) ~(binding 
             (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
             (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text floor_format ]);
             (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]) ]
-         @ match grant with Some (g, _) -> [ (Cbor.Text "grant", Model.to_cbor g) ] | None -> []))
+         (* a bare record, never an envelope (NTS §2.8) *)
+         @ match grant with Some (g, _) -> [ (Cbor.Text "grant", g.Model.data) ] | None -> []))
   in
   let exec =
     Model.make ~typ:"system/protocol/execute"
@@ -689,13 +690,18 @@ let authenticate_envelope ?(channel = "ecs") ~(identity : Identity.t) ~(binding 
 (* §4.7 step 4 for `authenticate`: every member §3.8 declares without optional present
    and of its type; an optional member present and of its type. *)
 let authenticate_structure (auth : Model.entity) =
+  (* `grant: {type_ref: "system/capability/grant"}` names a type, not `core/entity`: on the
+     wire it is a BARE VALUE RECORD `{token}` (NTS §2.8 -- implementations MUST NOT wrap a
+     named-type value as an entity envelope). An envelope has no `token` member, so it is
+     not of its declared type. *)
   let grant_ok =
     match Model.field auth "grant" with
     | None -> true
-    | Some g -> (
-        match Model.of_cbor g with
-        | e -> String.equal e.Model.typ "system/capability/grant" && Model.bytes_field e "token" <> None
-        | exception _ -> false)
+    | Some (Cbor.Map _ as g) -> (
+        match Model.bytes_field (Model.make ~typ:"system/capability/grant" g) "token" with
+        | Some t -> Capability.well_formed_hash t
+        | None -> false)
+    | Some _ -> false
   in
   if not (String.equal auth.Model.typ "system/protocol/connect/authenticate") then Error "params are not an authenticate"
   else
@@ -752,7 +758,7 @@ let authenticate (t : t) (conn : conn) (exec : Model.entity) ~(included : (strin
               conn.remote_peer_id <- Some claimed_peer;
               conn.remote_peer <- Some remote_peer;
               (match Model.field auth "grant" with
-               | Some g -> conn.remote_grant <- Some (Model.of_cbor g, included)
+               | Some g -> conn.remote_grant <- Some (Model.make ~typ:"system/capability/grant" g, included)
                | None -> ());
               ok result ~included:carried
             end

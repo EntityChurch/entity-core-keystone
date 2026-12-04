@@ -25,7 +25,8 @@
                             never a default or a fallback.
      -check ADDR            one-shot CLIENT (the interop harness's contract, shared with the
                             go host's -check): dial ADDR -- tls13://h:p, plain://h:p,
-                            ecs://h:p or bare h:p (ecs) -- and run the twelve check rows,
+                            ecs://h:p or bare h:p (ecs) -- and run the 24 check rows of
+                            protocol-generator/shared/channel-interop/CHECKS.md,
                             one line each, `check: PASS|FAIL <row> <detail>`, then
                             `check: done N pass, M fail`; exit 0 only if every row passed.
                             The tls13:// and plain:// spellings are this tool's convention,
@@ -93,14 +94,52 @@ let load_seed_from_name (name : string) : string =
 
 (* ── -check: the interop harness's client ────────────────────────────────────
 
-   The twelve rows of the shared check list (row names as in the go host's -check), each
-   expectation RE-DERIVED from 0.8.3.28 (the fold) and its binding documents. Every row
-   that sends a request also requires that the answer VERIFIES: signed by the responder
-   over the response root and naming the envelope sent (§3.3) -- this caller accepts
-   nothing else, so an unverified answer shows as "no verified response". *)
+   The 24 rows of protocol-generator/shared/channel-interop/CHECKS.md (the harness
+   matches them BY NAME), in its order, each expectation RE-DERIVED from 0.8.3.28 (the
+   fold) and its binding documents. Every row that sends a request also requires that the
+   answer VERIFIES: signed by the responder over the response root and naming the
+   envelope sent (§3.3) -- this caller accepts nothing else, so an unverified answer shows
+   as "no verified response". Rows 22-24 are refused at the receive boundary with no
+   `request`, so they are read off [Transport.response_tap] (CHECKS.md §2.2), each on a
+   session of its own. *)
 module Check = struct
   let pass = ref 0
   let fail = ref 0
+
+  (* Every response any read loop of this process decodes, in arrival order. *)
+  let tapped : Model.envelope list ref = ref []   (* newest first *)
+  let tap_n = ref 0
+  let tap_mu = Mutex.create ()
+
+  let install_tap () =
+    Transport.response_tap :=
+      Some (fun e -> Mutex.lock tap_mu; tapped := e :: !tapped; incr tap_n; Mutex.unlock tap_mu)
+
+  let tap_mark () = Mutex.lock tap_mu; let n = !tap_n in Mutex.unlock tap_mu; n
+
+  (* The responses tapped after [mark], oldest first. *)
+  let tap_since mark =
+    Mutex.lock tap_mu;
+    let l = List.filteri (fun i _ -> i < !tap_n - mark) !tapped in
+    Mutex.unlock tap_mu;
+    List.rev l
+
+  (* Wait up to [d] s for a tapped response with request_id [rid] -- or none: the
+     uncorrelated refusal §4.11 permits ("a request_id the peer read MAY ride in it"). *)
+  let tap_await mark rid d =
+    let until = Unix.gettimeofday () +. d in
+    let rec go () =
+      let hit =
+        List.find_opt
+          (fun (e : Model.envelope) ->
+            match Model.text_field e.Model.root "request_id" with Some id -> id = rid || id = "" | None -> true)
+          (tap_since mark)
+      in
+      match hit with
+      | Some e -> Some e
+      | None -> if Unix.gettimeofday () >= until then None else (Thread.delay 0.01; go ())
+    in
+    go ()
 
   let row name ok detail =
     if ok then incr pass else incr fail;
@@ -168,22 +207,38 @@ module Check = struct
   (* An EXECUTE authored by [by] under the token [cap] (its chain carried), for the tree
      read every row uses: system/tree:get of system/type/system/peer. *)
   let tree_get ~(responder_id : string) ~(by : Identity.t) ~(cap : string * (string * Model.entity) list)
-      ?(request_id = Peer.random_request_id ()) ?expires_at ?(once = false) () : Model.envelope =
+      ?(request_id = Peer.random_request_id ()) ?(operation = "get") ?(extra = []) ?expires_at ?(once = false) () :
+      Model.envelope =
     let tok, chain = cap in
     let exec =
-      Wire.make_execute ~request_id ~uri:("/" ^ responder_id ^ "/system/tree") ~operation:"get" ~params:Wire.empty_params
+      Wire.make_execute ~request_id ~uri:("/" ^ responder_id ^ "/system/tree") ~operation ~params:Wire.empty_params
         ~resource:(Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text "system/type/system/peer" ]) ])
         ~author:by.Identity.identity_hash ~audience:responder_id ~capability:tok ()
     in
     let exec =
       with_fields exec
         ((match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> [])
-        @ if once then [ (Cbor.Text "once", Cbor.Bool true) ] else [])
+        @ (if once then [ (Cbor.Text "once", Cbor.Bool true) ] else [])
+        @ extra)
     in
     let sg = Identity.sign_entity by exec in
     let entries = chain @ [ (by.Identity.identity_hash, by.Identity.peer_entity); (sg.Model.hash, sg) ] in
     let included = List.fold_left (fun acc (k, e) -> if List.mem_assoc k acc then acc else acc @ [ (k, e) ]) [] entries in
     { Model.root = exec; included }
+
+  (* An unsigned EXECUTE with no author: {root} (§3.1). *)
+  let unsigned_exec fields =
+    { Model.root =
+        Model.make ~typ:"system/protocol/execute"
+          (Cbor.Map ((Cbor.Text "request_id", Cbor.Text (Peer.random_request_id ())) :: fields));
+      included = [] }
+
+  (* [env]'s wire map with its `included` entries edited by [edit] (the encoder re-sorts;
+     an edit to no entries writes `included: {}`, which [Wire.frame_of_envelope] never
+     does). *)
+  let encode_with (env : Model.envelope) (edit : (Cbor.t * Cbor.t) list -> (Cbor.t * Cbor.t) list) : string =
+    let inc = List.map (fun (k, e) -> (Cbor.Bytes k, Model.to_cbor e)) env.Model.included in
+    Cbor.encode (Cbor.Map [ (Cbor.Text "root", Model.to_cbor env.Model.root); (Cbor.Text "included", Cbor.Map (edit inc)) ])
 
   let close_and_wait (link : Transport.link) =
     Transport.begin_close ~deadline:10. link.Transport.io;
@@ -199,6 +254,7 @@ module Check = struct
     match parse_address address with
     | Error e -> fatal ("address: " ^ e)
     | Ok (binding, host, port) -> (
+        install_tap ();
         let me_peer = Peer.create ~seed:(Session.urandom 32) ~open_grants:false () in
         let me = me_peer.Peer.identity in
         match Transport.dial ~binding me_peer ~port ~host () with
@@ -225,15 +281,12 @@ module Check = struct
             row "authenticate_response_signed"
               (verifies ~responder link.Transport.auth_request link.Transport.auth_response) "";
             (* renew_response_signed: renew is {root} (§3.1), answered 200 and verifying *)
-            let renew =
-              { Model.root =
-                  Model.make ~typ:"system/protocol/execute"
-                    (Cbor.Map
-                       [ (Cbor.Text "request_id", Cbor.Text (Peer.random_request_id ()));
-                         (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");
-                         (Cbor.Text "params", Model.to_cbor Wire.empty_params) ]);
-                included = [] }
+            let renew_env () =
+              unsigned_exec
+                [ (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");
+                  (Cbor.Text "params", Model.to_cbor Wire.empty_params) ]
             in
+            let renew = renew_env () in
             (match send renew with
              | Some r ->
                  let s, _ = status_code r in
@@ -242,8 +295,8 @@ module Check = struct
             match grant_of link with
             | None -> ignore (fatal "the authenticate response carried no grant token"); done_ ()
             | Some my_cap ->
-                let ask ?(cap = my_cap) ~by ?request_id ?expires_at ?once () =
-                  let env = tree_get ~responder_id ~by ~cap ?request_id ?expires_at ?once () in
+                let ask ?(cap = my_cap) ~by ?request_id ?operation ?extra ?expires_at ?once () =
+                  let env = tree_get ~responder_id ~by ~cap ?request_id ?operation ?extra ?expires_at ?once () in
                   match send env with
                   | Some r -> let s, c = status_code r in (s, c, verifies ~responder env r)
                   | None -> (0, "no verified response", false)
@@ -266,31 +319,35 @@ module Check = struct
                 (* once_no_expiry: §4.2b item 1, the structure step *)
                 let s, c, v = ask ~by:me ~once:true () in
                 row "once_no_expiry" (s = 400 && c = "invalid_request" && v) (Printf.sprintf "%d %s" s c);
-                (* once_unsupported: the row's arm is the hello's once_max_ms (§4.2b item 7) *)
+                (* The once arm (CHECKS.md §2.1): the responder's hello decides it (§4.2b
+                   item 7: once_max_ms present means `once` is offered). *)
+                let once_arm (s, c, v) =
+                  match Model.uint_field hello "once_max_ms" with
+                  | Some max when max < 60_000L ->
+                      (s = 400 && c = "invalid_request" && v, Printf.sprintf "once_max_ms %Ld < 60000: want 400 invalid_request" max)
+                  | Some max -> (s = 200 && v, Printf.sprintf "once_max_ms %Ld: want 200, executed once" max)
+                  | None -> (s = 501 && c = "once_unsupported" && v, "no once_max_ms: want 501 once_unsupported")
+                in
+                (* once_unsupported: §4.2b items 2, 4, 7; §5.2's `once` step *)
                 let s, c, v = ask ~by:me ~expires_at:later ~once:true () in
-                (match Model.uint_field hello "once_max_ms" with
-                 | Some max when max < 60_000L ->
-                     row "once_unsupported" (s = 400 && c = "invalid_request" && v)
-                       (Printf.sprintf "%d %s (once_max_ms %Ld < 60000: want 400 invalid_request)" s c max)
-                 | Some max ->
-                     row "once_unsupported" (s = 200 && v) (Printf.sprintf "%d %s (once_max_ms %Ld: want 200, executed once)" s c max)
-                 | None ->
-                     row "once_unsupported" (s = 501 && c = "once_unsupported" && v)
-                       (Printf.sprintf "%d %s (no once_max_ms: want 501 once_unsupported)" s c));
+                let ok, want = once_arm (s, c, v) in
+                row "once_unsupported" ok (Printf.sprintf "%d %s (%s)" s c want);
                 (* B: a second identity takes its own grant on its own session, and closes *)
                 let b_peer = Peer.create ~seed:(Session.urandom 32) ~open_grants:false () in
                 let b = b_peer.Peer.identity in
                 (match Transport.dial ~binding b_peer ~port ~host ~expect:responder_id () with
                  | Error e ->
                      List.iter (fun n -> row n false ("B's own session: " ^ e))
-                       [ "carried_runs"; "carried_no_expiry"; "carried_carrier_grant"; "two_authors_one_request_id" ]
+                       [ "carried_runs"; "carried_no_expiry"; "carried_carrier_grant"; "two_authors_one_request_id";
+                         "expired_before_chain" ]
                  | Ok blink -> (
                      let b_cap = grant_of blink in
                      close_and_wait blink;
                      match b_cap with
                      | None ->
                          List.iter (fun n -> row n false "B's session carried no grant")
-                           [ "carried_runs"; "carried_no_expiry"; "carried_carrier_grant"; "two_authors_one_request_id" ]
+                           [ "carried_runs"; "carried_no_expiry"; "carried_carrier_grant"; "two_authors_one_request_id";
+                             "expired_before_chain" ]
                      | Some b_cap ->
                          (* carried (§4.2a): runs under its OWN capability, with expires_at *)
                          let s, c, v = ask ~cap:b_cap ~by:b ~expires_at:later () in
@@ -314,8 +371,128 @@ module Check = struct
                          Thread.join t0;
                          Thread.join t1;
                          row "two_authors_one_request_id" (got.(0) = "200/own=true" && got.(1) = "200/own=true")
-                           (Printf.sprintf "A=%s B=%s" got.(0) got.(1))));
+                           (Printf.sprintf "A=%s B=%s" got.(0) got.(1));
+                         (* expired_before_chain (§5.2's order): the author's deadline is
+                            judged right after the request's own signature and before
+                            every chain refusal; carried_carrier_grant is its control. *)
+                         let s, c, v = ask ~cap:my_cap ~by:b ~expires_at:past () in
+                         row "expired_before_chain" (s = 403 && c = "request_expired" && v)
+                           (Printf.sprintf "%d %s (want 403 request_expired)" s c)));
+                (* once_unimplemented_operation (§5.2's order: operation-existence, then
+                   the `once` step; §4.2b item 3; §6.5): 501 unsupported_operation, and
+                   (§5.2) "is not recorded". *)
+                let once_rid = Peer.random_request_id () in
+                let s, c, v = ask ~by:me ~operation:"frobnicate" ~request_id:once_rid ~expires_at:later ~once:true () in
+                row "once_unimplemented_operation" (s = 501 && c = "unsupported_operation" && v)
+                  (Printf.sprintf "%d %s (want 501 unsupported_operation)" s c);
+                (* once_unimplemented_no_record: the same author and request_id, an
+                   implemented operation -> the once arm, never 409 duplicate_request_id *)
+                let s, c, v = ask ~by:me ~request_id:once_rid ~expires_at:later ~once:true () in
+                let ok, want = once_arm (s, c, v) in
+                row "once_unimplemented_no_record" (ok && s <> 409) (Printf.sprintf "%d %s (%s; never 409)" s c want);
+                (* once_false_is_absent (§3.2; §5.2: `once: false` is the same request as
+                   no `once`, never refused for it) *)
+                let s, c, v = ask ~by:me ~expires_at:later ~extra:[ (Cbor.Text "once", Cbor.Bool false) ] () in
+                row "once_false_is_absent" (s = 200 && v) (Printf.sprintf "%d %s (want 200)" s c);
+                (* renew_once_no_author (§5.2: the structure step covers every EXECUTE,
+                   connect included; `once: true` with no author -> 400 invalid_request) *)
+                let env =
+                  unsigned_exec
+                    [ (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");
+                      (Cbor.Text "params", Model.to_cbor Wire.empty_params); (Cbor.Text "once", Cbor.Bool true) ]
+                in
+                (match send env with
+                 | Some r ->
+                     let s, c = status_code r in
+                     row "renew_once_no_author" (s = 400 && c = "invalid_request" && verifies ~responder env r)
+                       (Printf.sprintf "%d %s (want 400 invalid_request)" s c)
+                 | None -> row "renew_once_no_author" false "no verified response");
+                (* member_types_before_address / address_gate_invalid_path (§5.2's order:
+                   member types, then the address gate; §4.7's address table; §6.5):
+                   /foo/system/tree fails validate_absolute_path; with a mistyped
+                   `audience` member types answer first. *)
+                List.iter
+                  (fun (name, want, audience) ->
+                    let env =
+                      unsigned_exec
+                        [ (Cbor.Text "uri", Cbor.Text "/foo/system/tree"); (Cbor.Text "operation", Cbor.Text "get");
+                          (Cbor.Text "params", Model.to_cbor Wire.empty_params); (Cbor.Text "audience", audience) ]
+                    in
+                    match send env with
+                    | Some r ->
+                        let s, c = status_code r in
+                        row name (s = 400 && c = want && verifies ~responder env r) (Printf.sprintf "%d %s (want 400 %s)" s c want)
+                    | None -> row name false "no verified response")
+                  [ ("member_types_before_address", "invalid_request", Cbor.Uint 1L);
+                    ("address_gate_invalid_path", "invalid_path", Cbor.Text responder_id) ];
+                (* response_not_answered / bad_response_not_answered (§3.3 "A response is
+                   never answered"; §3.1; §4.11; §6.5): nothing comes back in 1.5 s, and
+                   the session still serves (renew 200). Nothing else is in flight. *)
+                let not_answered name payload =
+                  let m = tap_mark () in
+                  match Session.write_frame link.Transport.io.Transport.session payload with
+                  | exception e -> row name false ("write: " ^ Printexc.to_string e)
+                  | () ->
+                      Thread.delay 1.5;
+                      let back = List.length (tap_since m) in
+                      let renew = renew_env () in
+                      let alive = match send renew with Some r -> verifies ~responder renew r | None -> false in
+                      row name (back = 0 && alive) (Printf.sprintf "frames back=%d, session serves=%b (want 0, true)" back alive)
+                in
+                let resp = Wire.make_response ~request_id:(Peer.random_request_id ()) ~status:200 ~result:Wire.empty_params in
+                let sg = Identity.sign_entity me resp in
+                let resp_env = { Model.root = resp; included = [ (sg.Model.hash, sg) ] } in
+                not_answered "response_not_answered" (Wire.frame_of_envelope resp_env);
+                let bad =
+                  match Model.envelope_to_cbor resp_env with
+                  | Cbor.Map kvs -> Cbor.Map (kvs @ [ (Cbor.Text "extra", Cbor.Uint 1L) ])
+                  | c -> c
+                in
+                not_answered "bad_response_not_answered" (Cbor.encode bad);
                 close_and_wait link;
+                (* The receive boundary (§3.1, §1.8 item 1, §4.11): a signed 400 with NO
+                   `request`, read off the tap. Each on a session of its own: with
+                   nothing admitted in flight the responder MAY close after it. *)
+                let boundary name edit want =
+                  match Transport.dial ~binding me_peer ~port ~host ~expect:responder_id () with
+                  | Error e -> row name false ("own session: " ^ e)
+                  | Ok l -> (
+                      Fun.protect ~finally:(fun () -> Session.close_transport l.Transport.io.Transport.session) @@ fun () ->
+                      match grant_of l with
+                      | None -> row name false "own session carried no grant"
+                      | Some cap -> (
+                          let rid = Peer.random_request_id () in
+                          let env = tree_get ~responder_id ~by:me ~cap ~request_id:rid ~expires_at:later () in
+                          let m = tap_mark () in
+                          match Session.write_frame l.Transport.io.Transport.session (encode_with env edit) with
+                          | exception e -> row name false ("write: " ^ Printexc.to_string e)
+                          | () -> (
+                              match tap_await m rid 10. with
+                              | None -> row name false ("no response (want a signed 400 " ^ want ^ ")")
+                              | Some e ->
+                                  let s, c = status_code e in
+                                  let named = Model.field e.Model.root "request" <> None in
+                                  let signed = Peer.response_signed_by ~responder e in
+                                  row name (s = 400 && c = want && (not named) && signed)
+                                    (Printf.sprintf "%d %s request=%b signed=%b (want 400 %s, no request, signed)" s c named
+                                       signed want))))
+                in
+                let stray = Model.make ~typ:"test/stray" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
+                (* unreferenced_miskeyed_entry (§1.8 item 1; §5.2a; §4.11's table): an
+                   entry nothing references under a key that is not its content hash *)
+                let miskey =
+                  String.mapi (fun i ch -> if i = String.length stray.Model.hash - 1 then Char.chr (Char.code ch lxor 0xff) else ch)
+                    stray.Model.hash
+                in
+                boundary "unreferenced_miskeyed_entry" (fun inc -> inc @ [ (Cbor.Bytes miskey, Model.to_cbor stray) ]) "hash_mismatch";
+                (* included_unsupported_format (§4.11's table; §1.2): the key under format
+                   code 0x7f, which no peer runs *)
+                boundary "included_unsupported_format"
+                  (fun inc -> inc @ [ (Cbor.Bytes ("\x7f" ^ String.make 32 '\x00'), Model.to_cbor stray) ])
+                  "unsupported_content_hash_format";
+                (* included_empty (§3.1: an `included` with no entries is a wrapper that is
+                   not closed; §4.11): 400 invalid_request, no request *)
+                boundary "included_empty" (fun _ -> []) "invalid_request";
                 done_ ()))
 end
 
@@ -351,7 +528,8 @@ let () =
   | None ->
       let peer = Peer.create ~seed:!seed ~open_grants:!open_grants ~conformance:!validate () in
       let sock, bound = Transport.listen ~port:!port in
-      Printf.printf "LISTENING %d\n" bound;
-      Printf.printf "host: 127.0.0.1:%d peer_id=%s channel=%s open_grants=%b validate=%b\n%!" bound peer.Peer.local_peer
+      Printf.printf "LISTENING %d\n%!" bound;
+      (* CHECKS.md §1.1: LISTENING is the one stdout line; the rest goes to stderr. *)
+      Printf.eprintf "host: 127.0.0.1:%d peer_id=%s channel=%s open_grants=%b validate=%b\n%!" bound peer.Peer.local_peer
         (Session.binding_name !binding) !open_grants !validate;
       Transport.accept_loop ~binding:!binding peer sock

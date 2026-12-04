@@ -689,3 +689,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   re-derive every row that alters the covered object so that it re-signs the cover over the altered bytes**, then
   plant the narrower check. **Enforcement point:** (V8′)/(V9), and plant FD-8 (drop `once_max_ms` from (8)'s
   optional members → (V9) red) in the post-fold plant set.
+- **"Nothing came back" read off a tap is green when the tap is dead (2026-10-16, channel-interop rows 20-21).**
+  `response_not_answered` passes on *zero frames tapped in 1.5 s*; a tap that records nothing produces exactly that,
+  so the row passes against a peer that answers every response. Planted on haskell's client (`tapSince` returns
+  `[]`): rows 22-24 went red ("no response"), rows 20-21 would have stayed green without a control. **A negative
+  read off an instrument needs a positive read off the same instrument in the same window**: the row now also
+  requires the follow-up `renew`'s response to appear in the tap (`tap live=`). go's `check.go` has the same shape
+  and no such control (not changed this round). **Enforcement point:** haskell `app/Host.hs` `notAnswered`, plant C1.
+- **A property the code honours and no test asks is one refactor from gone (2026-10-16, go §4.10 (g) on tls13).**
+  go wraps the raw conn in its counting reader before `tls.Server`, so the TLS handshake is counted; planting
+  `tls.Server(raw, …)` left all 329 go tests green. Reading the code said "counts"; only the plant said "unpinned".
+  **When verifying a peer honours a rule, plant its removal before calling it covered.** **Enforcement point:**
+  `TestTLS13HandshakeCountsAgainstBudget` (go `internal/session/tls13_test.go`, plant T5).

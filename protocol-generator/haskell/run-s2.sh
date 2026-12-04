@@ -281,7 +281,13 @@ run() {
 #         bytes count against §4.10 (g).
 #   908 = + SessionPeerSpec (V8′) and (V9): the hello's member checks with the proof RE-SIGNED over
 #         the altered hello (since K-2 the unchanged proof masked them), and once_max_ms typed.
-FLOOR="${HS_TEST_FLOOR:-908}"
+#   913 = the M1 reconciliation round, +5 LiveSpec §6.12 rows: (PE1)-(PE3) an accepted
+#         response with a codeless error, no status, no result -> dispatch-outbound 502
+#         protocol_error (they were relayed); (PE4) a coded error is relayed; (PE5) the predicate.
+#   914 = + ConnectOrderSpec (4g): authenticate.grant is the bare record {token} (NTS §2.8),
+#         admitted and held; (4)'s table gains the envelope / no-token / not-a-hash rows.
+#         (The channel-interop run: a swift server refused every haskell client's envelope.)
+FLOOR="${HS_TEST_FLOOR:-914}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

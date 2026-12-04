@@ -59,6 +59,7 @@ module EntityCore.Peer
   , internalErrorResponse
   , outboundDispatch
   , OutboundResult (..)
+  , responseMalformed
   , maxDeadlineMs
     -- * §6.3 serve bound (0.8.3.2) — exported for the R-c/R-a gate tests
   , serveBound
@@ -308,6 +309,23 @@ data Remote = Remote
   , remoteIdentity :: ByteString
   , remotePeerEntity :: Entity
   }
+
+-- | §6.12 @protocol_error@ (0.8.3.27): an EXECUTE_RESPONSE root the caller ACCEPTED
+-- (§3.3's tests passed) that is malformed — a required §3.3 member absent or not of
+-- its type (@request_id@ text, @status@ uint, @result@ an entity), or an error
+-- (@status >= 400@) whose @result@ carries no text @code@ (§3.3's error shape).
+responseMalformed :: Entity -> Bool
+responseMalformed root =
+  case (textField root "request_id", uintField root "status", field root "result") of
+    (Just _, Just st, Just res)
+      | either (const True) (const False) (entityOfCbor res) -> True
+      | st >= 400 -> not (hasCode res)
+      | otherwise -> False
+    _ -> True
+  where
+    hasCode res = case mapGet res "data" >>= (`mapGet` "code") of
+      Just (VText c) -> not (T.null c)
+      _ -> False
 
 -- | What one outbound EXECUTE through the §6.11 reentry seam came to.
 data OutboundResult
@@ -709,7 +727,14 @@ connectHandler p conn exec included = do
           hashFormats = arr "hash_formats"
           keyTypes = arr "key_types"
           lacks v = \case ArrOk l -> v `notElem` l; _ -> False
-          mgrant = entityField auth "grant"
+          -- `grant: {type_ref: "system/capability/grant"}` names a type, not
+          -- `core/entity`: on the wire it is a BARE VALUE RECORD `{token}` (NTS §2.8 —
+          -- implementations MUST NOT wrap a named-type value as an entity envelope). An
+          -- envelope has no `token` member, so it is not of its declared type (§4.7 step 4).
+          mgrant = case field auth "grant" of
+            Just v@(VMap _) | Just t <- bytesField (makeEntity "system/capability/grant" v) "token"
+                            , Cap.wellFormedHash t -> Just (makeEntity "system/capability/grant" v)
+            _ -> Nothing
       -- (4) STRUCTURE — §3.8's declaration is the membership: every member not
       -- declared optional present and of its type, every optional one of its type
       -- when present, a peer_id that decodes, and the floor format (§4.5a item 1b:
@@ -726,8 +751,8 @@ connectHandler p conn exec included = do
       case field auth "grant" of
         Nothing -> Right ()
         Just _ -> case mgrant of
-          Just g | entType g == "system/capability/grant", Just _ <- bytesField g "token" -> Right ()
-          _ -> invalid "grant not a system/capability/grant"
+          Just _ -> Right ()
+          _ -> invalid "grant not a system/capability/grant record {token}"
       parts <- maybe (invalid "peer_id does not decode") Right (peerIdDecodes claimed)
       if BS.take 1 (entHash auth) /= BS.singleton 0x00 || BS.take 1 (entHash exec) /= BS.singleton 0x00
         then invalid "not authored under the floor format (ECFv1-SHA-256)"
@@ -943,7 +968,7 @@ initiatorAuthenticate p chan binding remote requestId = do
               , (VText "timestamp", VUInt t)
               , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
               , (VText "key_types", VArray [VText "ed25519"])
-              , (VText "grant", entityToCbor grant)
+              , (VText "grant", entData grant) -- a bare record, never an envelope (NTS §2.8)
               ]
           )
       (proof, sgn) = sessionProof p "initiator" chan (entHash auth) binding
@@ -2236,6 +2261,16 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                           -- §4.0 Close: refused session_closing, or outstanding at the
                           -- other end's CLOSE — not admitted; the caller MAY resend.
                           OutNotAdmitted -> pure (errMsg 503 "session_closing" "the session is closing; the request was not admitted")
+                          -- §6.12 (0.8.3.27): a response "received, accepted by §3.3's
+                          -- tests, and malformed" — a required §3.3 field missing, or an
+                          -- error status with no `code` — is 502 protocol_error. One that
+                          -- FAILS §3.3's tests never gets here: the transport discarded
+                          -- it and the deadline runs on. BEFORE (2026-10-16): a missing
+                          -- status read as 0 and a missing result as {}, so a codeless
+                          -- 403 was relayed as a well-formed answer.
+                          OutReply env
+                            | responseMalformed (envRoot env) ->
+                                pure (errMsg 502 "protocol_error" "the reentry response is malformed")
                           OutReply env ->
                             let status = fromMaybe 0 (uintField (envRoot env) "status")
                                 resultCbor = fromMaybe (VMap []) (field (envRoot env) "result")

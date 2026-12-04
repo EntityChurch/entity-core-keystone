@@ -1257,8 +1257,9 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	var included []Entity
 	if cc.serve != nil {
 		token, sig := cc.serve.mintHandshakeToken(responder, cc.expectPeer)
-		grant := mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash))))
-		params = append(params, cbor.Entry("grant", grant.ToCbor()))
+		// A bare value record, never an entity envelope (NTS §2.8): the member's type_ref
+		// names `system/capability/grant`, not `core/entity`.
+		params = append(params, cbor.Entry("grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))))
 		included = append(included, token, sig)
 	}
 	auth := mustEntity("system/protocol/connect/authenticate", cbor.NewMap(params...))

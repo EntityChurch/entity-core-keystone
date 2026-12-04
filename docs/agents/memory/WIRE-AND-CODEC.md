@@ -30,6 +30,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - THE §2.4a NEGATIVE HALF NEEDS A CONSTRUCTOR, NOT AN ASSERTION — a refusal observed through the raw primitive is the bypass the rule exists to forbid
 - TWO SITES FOR ONE REFUSAL, AND ONLY THE ONE THAT RUNS FIRST IS OBSERVABLE — so correcting the other is a measurable NO-OP that reads as "the fix did not work."
 - THE TWO ML-KEM PROVIDERS UNDER THE C-ABI, AS MEASURED — seed formats, the ek check, and where an NNhfs implementation diverges
+- A MEMBER TYPED BY A NAMED `type_ref` IS A BARE RECORD, NEVER AN ENTITY ENVELOPE — and a peer whose client and server share the mistake passes every test it runs against itself
 
 ---
 
@@ -672,3 +673,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement point:** `TestAnEnvelopeWithNoEntriesHasNoIncluded` (Go spike) with plant P9 in
   `tools/spike/k29/go-plants.py`; owed on M1 with the carry. To read another seat's bytes, a transparent `plain`
   relay logs its frames (`tools/spike/k29/relay.py`): a pass on a row that sends the form is not evidence of them.
+
+- **A MEMBER TYPED BY A NAMED `type_ref` IS A BARE RECORD, NEVER AN ENTITY ENVELOPE — and a peer whose
+  client and server share the mistake passes every test it runs against itself** (2026-10-16). §3.8 types
+  `authenticate.grant` as `{type_ref: "system/capability/grant"}`. NTS §2.8 is explicit: a named `type_ref`
+  is a flat record `{token}`; only `type_ref: "core/entity"` is an envelope `{type, data, content_hash}`,
+  and implementations MUST NOT wrap the first as the second. Four of the five M1 peers (go, haskell, lean,
+  ocaml) sent `grant` as an envelope and their servers accepted only that; swift alone had it right. Each
+  peer's own suite was green because its test fixtures were built with its own encoder, and go's `-check`
+  client sends no `grant`, so the interop matrix showed it only as *swift server × {haskell, lean, ocaml}
+  client = SETUP 400* — 9 of 75 pairs, which read as a swift defect. Traced by printing the refusing
+  member from a scratch swift server: step 4's `grant` check, with the envelope in hand. **The same
+  question applies to every named-type member a peer encodes with its entity serializer** (`to_cbor`,
+  `entityToCbor`, `ToCbor`): grep for an entity serializer applied to a value placed INSIDE another
+  entity's `data`, and check the field-spec says `core/entity`. **Enforcement point:** the per-peer
+  `authenticate` structure tables now carry an envelope row (go `TestRfAuthenticateStructure`, haskell
+  `ConnectOrderSpec (4)`/`(4g)`, lean `R-f′ (4)`, ocaml `m1_rules.ml`, swift `testAuthenticateStructure`),
+  and `tools/channel-interop/run.sh` is what catches a shared-lineage mistake that no single suite can.

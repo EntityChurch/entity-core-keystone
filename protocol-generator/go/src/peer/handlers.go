@@ -136,13 +136,21 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 			return errOutcome(400, "invalid_request", k)
 		}
 	}
+	// `grant: {type_ref: "system/capability/grant"}` names a type, not `core/entity`, so on
+	// the wire it is a BARE VALUE RECORD `{token}` (NTS §2.8: implementations MUST NOT wrap a
+	// named-type value as an entity envelope). An envelope `{type, data, content_hash}` has
+	// no `token` member, so it is not of its declared type: §4.7 step 4.
 	var grant Entity
-	if _, present := auth.Field("grant"); present {
-		g, ok := auth.SubEntity("grant")
-		if !ok || g.Type != "system/capability/grant" {
+	if gv, present := auth.Field("grant"); present {
+		if gv.Kind != cbor.KindMap {
 			return errOutcome(400, "invalid_request", "grant")
 		}
-		if _, ok := g.Bytes("token"); !ok {
+		tok, ok := MapField(gv, "token")
+		if !ok || tok.Kind != cbor.KindBytes || !wellFormedHash(tok.Bytes) {
+			return errOutcome(400, "invalid_request", "grant")
+		}
+		g, err := MakeEntity("system/capability/grant", gv)
+		if err != nil {
 			return errOutcome(400, "invalid_request", "grant")
 		}
 		grant = g

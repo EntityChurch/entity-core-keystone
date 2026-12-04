@@ -272,7 +272,13 @@ func runCheck(address string) int {
 	// 501 unsupported_operation, and it is not recorded.
 	onceRID := randomID("once")
 	s, c, v = sendOp(me, "frobnicate", peer.ExecOptions{ExpiresAt: later, Once: true, RequestID: onceRID})
-	r.row("once_unimplemented_operation", s == 501 && c == "unsupported_operation" && v, fmt.Sprintf("%d %s (want 501 unsupported_operation)", s, c))
+	// At a peer that offers `once` with a lifetime under 60 s, §5.2's structure step
+	// (before operation-existence) refuses the expires_at first: 400 invalid_request.
+	if offers && onceMax < 60000 {
+		r.row("once_unimplemented_operation", s == 400 && c == "invalid_request" && v, fmt.Sprintf("%d %s (once_max_ms %d < 60000: want 400 invalid_request)", s, c, onceMax))
+	} else {
+		r.row("once_unimplemented_operation", s == 501 && c == "unsupported_operation" && v, fmt.Sprintf("%d %s (want 501 unsupported_operation)", s, c))
+	}
 	// once_unimplemented_no_record: the same (author, request_id) with an implemented
 	// operation gets once_unsupported's answer — never 409 duplicate_request_id.
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: later, Once: true, RequestID: onceRID})
@@ -346,7 +352,10 @@ func runCheck(address string) int {
 		renew := cc.ConnectEnvelope("renew")
 		resp, ok, _ := cc.SendWithin(renew, 10*time.Second)
 		alive := ok && cc.ResponseVerifies(resp, renew.Name())
-		r.row(name, back == 0 && alive, fmt.Sprintf("frames back=%d, session serves=%v (want 0, true)", back, alive))
+		// The control: the renew's own answer must reach the tap, or a tap that records
+		// nothing would make "nothing came back" pass.
+		live := len(tp.since(m)) > back
+		r.row(name, back == 0 && alive && live, fmt.Sprintf("frames back=%d, session serves=%v, tap live=%v (want 0, true, true)", back, alive, live))
 	}
 	// Signed by this end over its root, answering a request_id the responder never sent.
 	resp := peer.MakeResponse(randomID("unsolicited"), 200, peer.EmptyParams())

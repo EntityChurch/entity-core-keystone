@@ -194,12 +194,12 @@ public enum TypeRegistry {
             ("role", ref("primitive/string")),
             ("peer_id", ref("system/peer-id")),
             // §3.8 (0.8.3.27) declares `channel` and `declarations` WITHOUT `optional: true`, and
-            // every verifier here refuses a proof lacking either (§4.6 step 1, §4.7). The SERVED
-            // render stays the pinned oracle render (optional) until go's G-H cut renders the
-            // folded §3.8 — a served type is the oracle's shape (AGENTS.md), and re-pinning it
-            // ahead of that render would only move a census WARN. K-30 review item R-3.
-            ("channel", opt(ref("primitive/string"))),
-            ("declarations", opt(ref("system/hash"))),
+            // every verifier here refuses a proof lacking either (§4.6 step 1, §4.7). Served
+            // REQUIRED, as §3.8 declares and as go, haskell and ocaml serve it (K-30 reconciliation,
+            // review item R-1): 251c1e50… → 2a6b5a26…. BEFORE: both `opt(...)`, held at the
+            // pinned oracle render until go rendered the folded §3.8 (R-3).
+            ("channel", ref("primitive/string")),
+            ("declarations", ref("system/hash")),
             ("binding", ref("primitive/bytes")),
         ]),
         TypeDef(name: "system/protocol/error", fields: [

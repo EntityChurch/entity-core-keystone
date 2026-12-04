@@ -47,13 +47,17 @@ structure ConnIO where
   signer : Option EntityCore.Identity.Self
   remote : IO.Ref (Option Entity)
   discarded : IO.Ref Nat
+  /-- A tool's tap (the host's `-check`): sees every EXECUTE_RESPONSE the read loop
+  decodes, BEFORE §3.3 routes or discards it — the only way to read a receive-boundary
+  refusal, which names nothing and so ends nothing. `none` in the peer. -/
+  tap : IO.Ref (Option (Envelope → IO Unit))
 
 def ConnIO.new (sio : SessionIO) (signer : Option EntityCore.Identity.Self := none)
     (remote : Option (IO.Ref (Option Entity)) := none) : IO ConnIO := do
   let r ← match remote with | some r => pure r | none => IO.mkRef none
   pure { sio, pending := ← Std.Mutex.new [], inflight := ← Std.Mutex.new 0,
          closeSent := ← IO.mkRef false, signer, remote := r,
-         discarded := ← IO.mkRef 0 }
+         discarded := ← IO.mkRef 0, tap := ← IO.mkRef none }
 
 /-- One frame, sealed and written as one step (§6.11 (a′)). `false` when the session
 can carry nothing more from us. -/
@@ -157,7 +161,13 @@ def outboundWithin (cio : ConnIO) (request : Envelope) (deadlineMs : Option Nat)
   if !(← writeFramed cio request) then p.resolve .closed
   let res ← IO.wait p.result?
   cio.pending.atomically (modify (fun l => l.filter (fun pc => !(pc.1 == requestId && baEq pc.2.1 name))))
-  pure (res.getD .closed)
+  -- §6.12 `protocol_error`: a response §3.3 ACCEPTED (it resolved this call) that is
+  -- malformed ends the call as 502, never as a reply the caller reads a status out of.
+  match res.getD .closed with
+  | .reply env => match EntityCore.Peer.responseMalformed env with
+    | some why => pure (.protocolError why)
+    | none => pure (.reply env)
+  | r => pure r
 
 /-- The unbounded form (no per-request deadline): `none` when no reply came. -/
 def outbound (cio : ConnIO) (request : Envelope) : IO (Option Envelope) := do
@@ -259,6 +269,7 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Loop
     readLoop cio onExecute
   | .ok env =>
     if env.root.typ == "system/protocol/execute/response" then
+      if let some f ← cio.tap.get then f env
       routeResponse cio env
     else
       -- ADMITTED: counted on the reader, before the task starts, under the same lock
@@ -620,6 +631,18 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
 def Dialed.request (d : Dialed) (env : Envelope) (deadlineMs : Option Nat := none) :
     IO OutboundResult :=
   outboundWithin d.cio env deadlineMs
+
+/-- Write raw frame-stream bytes as one §1.6 frame (`4-byte length ‖ payload`) on a dialed
+session — a tool's path (the host's `-check`) for a payload the envelope encoder would
+never write (an extra wrapper key, an empty `included`, a mis-keyed entry). -/
+def Dialed.writeRaw (d : Dialed) (payload : ByteArray) : IO Bool :=
+  EntityCore.Session.sendStream d.cio.sio (EntityCore.Net.be32 payload.size ++ payload)
+
+/-- Abandon a dialed session at once: no `CLOSE`, no drain (a tool's path, after a
+receive-boundary refusal whose close is the responder's choice, §4.11). -/
+def Dialed.abort (d : Dialed) : IO Unit := do
+  try EntityCore.Net.tcpShutdown d.cio.sio.fd 2 catch _ => pure ()
+  let _ ← IO.wait d.reader
 
 /-- Close a dialed session (§4.0 Close) and wait for its transport to end. -/
 def Dialed.close (d : Dialed) : IO Unit := do

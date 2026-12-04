@@ -747,14 +747,38 @@ extension Peer {
             // not the dispatcher's generic `500 internal_error` (2026-10-05, beside X-10).
             return try errorResponse(requestID: requestID, status: 503, code: "connection_broken")
         }
+        // §6.12 `protocol_error` (502, core 0.8.3.27): a response "received, accepted by §3.3's
+        // tests, and malformed" — a member §3.3 requires (`request_id`, `status`, `result`)
+        // absent or mistyped, or an error status (>= 400) whose `result` carries no text
+        // `code`. One that FAILS §3.3's tests never reaches here: the transport discarded it and
+        // the deadline ran on (recv_timeout, above). BEFORE (K-30 reconciliation): a missing
+        // status read as 0, a missing result as null, and an error with no `code` was relayed
+        // as a 200 carrying it.
+        guard Self.responseWellFormed(respEnv.root),
+              let downStatus = respEnv.root.data.uintAt("status"),
+              let downResult = respEnv.root.data.mapValue("result") else {
+            return try errorResponse(requestID: requestID, status: 502, code: "protocol_error")
+        }
         // Relay the downstream result entity VERBATIM under `result` (no unwrapping).
-        let downStatus = respEnv.root.data.uintAt("status") ?? 0
-        let downResult = respEnv.root.data.mapValue("result") ?? .null
         let relay = try Model.make(type: "primitive/any", data: .textMap([
             ("status", .uint(downStatus)),
             ("result", downResult),
         ]))
         return try okResponse(requestID: requestID, result: relay)
+    }
+
+    /// §6.12's `protocol_error` test on a response the caller ACCEPTED (§3.3's tests already
+    /// passed): §3.3's required members present and of their type — `request_id` text,
+    /// `status` uint, `result` an entity map — and, for an error status (>= 400), a `result`
+    /// whose `data` carries a non-empty text `code` (§3.3's error shape).
+    static func responseWellFormed(_ root: Entity) -> Bool {
+        let d = root.data
+        guard d.textAt("request_id") != nil, let status = d.uintAt("status"),
+              let result = d.mapValue("result"), case .map = result else { return false }
+        if status >= 400 {
+            guard let code = result.mapValue("data")?.textAt("code"), !code.isEmpty else { return false }
+        }
+        return true
     }
 
     /// §1.4's PD-2 gate, wired to this peer's store: resolve the executing handler's

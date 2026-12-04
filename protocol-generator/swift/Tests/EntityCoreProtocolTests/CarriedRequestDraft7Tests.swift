@@ -616,6 +616,37 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         XCTAssertEqual(ok.0, 200, "the right answer is accepted"); XCTAssertEqual(ok.2, 0)
     }
 
+    /// §6.12 `protocol_error` (core 0.8.3.27): a response the caller ACCEPTS — signed by the
+    /// session's peer over its root, naming the envelope it answers — but that is malformed ends
+    /// as `502 protocol_error`: an error status with no `code`, no `status`, no `result`. It is
+    /// accepted (nothing discarded), so it is not `recv_timeout`. The control: a well-formed error
+    /// is relayed (dispatch-outbound answers 200, carrying it). K-30 reconciliation; red before
+    /// PeerCapabilityHandler's `responseWellFormed` (each malformed row relayed as 200).
+    func testK4AcceptedButMalformedIsProtocolError() async throws {
+        func reply(_ data: [(String, CBORValue)]) -> (ReentryFixture, Envelope) throws -> [UInt8] {
+            { f, re in
+                let root = try Model.make(type: Wire.responseType,
+                                          fields: [("request_id", .text(re.root.data.textAt("request_id") ?? ""))] + data)
+                return try Wire.sealResponse(root: root, included: [], request: re.name, signer: f.client)
+            }
+        }
+        let noCode = try ev(try Model.make(type: "system/protocol/error", fields: [("message", .text("no code"))]))
+        let withCode = try ev(try Wire.errorEntity(code: "not_found"))
+        let rows: [(String, [(String, CBORValue)])] = [
+            ("an error status with no code", [("status", .uint(404)), ("result", noCode)]),
+            ("no status", [("result", try ev(try Model.emptyParams()))]),
+            ("no result", [("status", .uint(200))]),
+            ("a status that is not a uint", [("status", .text("200")), ("result", try ev(try Model.emptyParams()))]),
+        ]
+        for (what, data) in rows {
+            let r = try await callerRow(reply(data))
+            XCTAssertEqual(r.0, 502, "\(what): 502"); XCTAssertEqual(r.1, "protocol_error", what)
+            XCTAssertEqual(r.2, 0, "\(what): accepted by §3.3's tests, not discarded")
+        }
+        let ok = try await callerRow(reply([("status", .uint(404)), ("result", withCode)]))
+        XCTAssertEqual(ok.0, 200, "a well-formed error is relayed"); XCTAssertEqual(ok.2, 0)
+    }
+
     // MARK: - E, the encoder (F122)
 
     /// An envelope with no included entries encodes as a ONE-entry map `{root}`, and a sealed

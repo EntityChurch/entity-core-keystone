@@ -44,6 +44,12 @@ let drain_seconds = 30.0
 (* §3.3: "A caller SHOULD count the responses it discards." *)
 let discarded_responses = Atomic.make 0
 
+(* A tap on every EXECUTE_RESPONSE a read loop decodes, before it is routed or
+   discarded: the only way to read a refusal that carries no `request` (§3.3: it ends
+   nothing, so the caller discards it). Set only by the host's -check client and tests
+   (CHECKS.md §2.2); the peer never sets it. *)
+let response_tap : (Model.envelope -> unit) option ref = ref None
+
 type pending_call = {
   rid : string;                        (* the request_id it was sent under (§6.11 (b) routing) *)
   name : string;                       (* the NAME of the envelope it wrote ([Model.envelope_name]) *)
@@ -296,7 +302,10 @@ let read_loop ?(on_other : Model.envelope -> unit = fun _ -> ()) ?(on_response :
             loop ()
         | env ->
             let typ = env.Model.root.Model.typ in
-            if String.equal typ "system/protocol/execute/response" then (if route_response io env then on_response env)
+            if String.equal typ "system/protocol/execute/response" then begin
+              (match !response_tap with Some f -> (try f env with _ -> ()) | None -> ());
+              if route_response io env then on_response env
+            end
             else if String.equal typ "system/protocol/execute" then begin
               if s.Session.sent_close then ()   (* §4.0 Close (2): read and discarded, not admitted *)
               else if io.closing then begin

@@ -754,6 +754,10 @@ let () =
      every binding, plain and tls13 built and refused where their documents refuse.
      test/m1_fold.ml. *)
   M1_fold.fold ~check;
+  (* K-30 reconciliation (2026-10-16): §4.10(g) counted from the first byte on every
+     binding (tls13 at the socket), and a closed tls13 session never reads its
+     descriptor's next owner. test/m1_recon.ml. *)
+  M1_recon.recon ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks

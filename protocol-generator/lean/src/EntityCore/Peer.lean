@@ -89,8 +89,27 @@ inductive OutboundResult where
   | timedOut
   /-- Outstanding at the other end's `CLOSE`: it was not admitted (§4.0 (3)). -/
   | notAdmitted
+  /-- §6.12 `protocol_error` (502): a response that passed §3.3's caller tests (closed
+  wrapper, signed over its root by the peer asked, naming the envelope sent) and is
+  malformed — a required field missing, or an error status with no `code` (the reason). -/
+  | protocolError (why : String)
 
 instance : Nonempty OutboundResult := ⟨.closed⟩
+
+/-- §6.12's `protocol_error` test, asked of a response ONLY after §3.3 accepted it (a
+response that fails §3.3 is discarded and never reaches this). `some why` when it is
+malformed: a field §3.3 requires is missing or mistyped (`request_id` text, `status` uint,
+`result` an entity), or the status is an error (≥ 400) and its result carries no text
+`code` — "a protocol violation by the responding handler [that] surfaces here at the
+transport layer because the consumer has no other code to record". -/
+def responseMalformed (env : Envelope) : Option String :=
+  match field env.root "request_id", uintField env.root "status", (field env.root "result").bind ofCbor with
+  | some (.text _), some st, some r =>
+    if st.toNat ≥ 400 && (textField r "code").isNone then some s!"status {st} with no code"
+    else none
+  | some (.text _), some _, none => some "no result entity"
+  | some (.text _), none, _ => some "no status"
+  | _, _, _ => some "no request_id"
 
 /-- Per-session state (§4.2: session state is per-session). -/
 structure Conn where
@@ -903,7 +922,7 @@ def authenticateEnvelope (peer : Peer) (requestId : String) (h : ByteArray)
             (.text "timestamp", .uint now),
             (.text "hash_formats", .array [.text "ecfv1-sha256"]),
             (.text "key_types", .array [.text "ed25519"])]
-           ++ (match grant with | some (g, _) => [(.text "grant", toCbor g)] | none => [])))
+           ++ (match grant with | some (g, _) => [(.text "grant", g.data)] | none => [])))  -- a bare record (NTS §2.8)
   let exec := make "system/protocol/execute"
     (.map [(.text "request_id", .text requestId), (.text "uri", .text "system/protocol/connect"),
            (.text "operation", .text "authenticate"), (.text "params", toCbor params)])
@@ -978,13 +997,19 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
   let some keyTypes := (textArrayField auth "key_types").getD (some [])
     | return err 400 "invalid_request" (some "authenticate: key_types not a text array")
   let keyPresent := (field auth "key_types").isSome
+  -- `grant: {type_ref: "system/capability/grant"}` names a type, not `core/entity`: on the
+  -- wire it is a BARE VALUE RECORD `{token}` (NTS §2.8 — implementations MUST NOT wrap a
+  -- named-type value as an entity envelope). An envelope has no `token` member, so it is
+  -- not of its declared type (§4.7 step 4).
   let grantE ← match field auth "grant" with
     | none => pure none
-    | some v => match ofCbor v with
-      | some g => if g.typ == "system/capability/grant" && (bytesField g "token").isSome
-                  then pure (some g)
-                  else return err 400 "invalid_request" (some "authenticate: grant is not a system/capability/grant")
-      | none => return err 400 "invalid_request" (some "authenticate: grant is not an entity")
+    | some v@(.map _) =>
+      let g := make "system/capability/grant" v
+      match bytesField g "token" with
+      | some t => if wellFormedHash t then pure (some g)
+                  else return err 400 "invalid_request" (some "authenticate: grant.token is not a system/hash")
+      | none => return err 400 "invalid_request" (some "authenticate: grant is not a system/capability/grant record {token}")
+    | some _ => return err 400 "invalid_request" (some "authenticate: grant is not a map")
   -- "Does not decode" is §7.4 decode_peer_id only; a wrong digest length or an
   -- unallocated hash_type DECODES and is step 7.
   let some (pidKeyType, _, _) := EntityCore.Identity.peerIdDecodes claimedPeer
@@ -2186,6 +2211,10 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
             -- §4.0 (3): outstanding at the other end's CLOSE, so it was not admitted.
             | some .notAdmitted =>
                 pure (err 503 "session_closing" (some "the other end closed the session before admitting the request"))
+            -- §6.12: accepted by §3.3's tests and malformed (an error with no code, a
+            -- required field missing) -> 502 protocol_error, the transport's own code.
+            | some (.protocolError _) =>
+                pure (err 502 "protocol_error" (some "the response was accepted and is malformed"))
             | some (.reply renv) =>
                 let status := (uintField renv.root "status").getD 0
                 let resultCbor := (field renv.root "result").getD (.map [])

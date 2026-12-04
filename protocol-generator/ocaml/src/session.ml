@@ -144,6 +144,25 @@ let read_raw fd n =
   read_into fd b 0 n;
   Bytes.unsafe_to_string b
 
+(* §4.10(g) RECOMMENDED 64 KiB received before establishment, "counting every byte of
+   the session's input from its first, the channel binding's own exchange included"
+   (0.8.3.27). A ref so a test can lower it; the peer never moves it. *)
+let pre_auth_bytes = ref (64 * 1024)
+
+(* The (g) count over a binding's own exchange (ecs, plain), taken on the socket reads
+   that exchange makes: a read the budget cannot cover is refused before it is made, and
+   the session closes with no byte. What is left is the session's [pre_auth_left]. (tls13
+   counts at its socket BIO instead: tls_stubs.c.)
+   PLANT P-GX: [counted] skips the subtraction -> "G4 an ecs exchange counts" red. *)
+type budget = { mutable left : int }
+
+let new_budget () = { left = !pre_auth_bytes }
+
+let counted (b : budget) fd n =
+  if n > b.left then raise (Abort "pre-establishment byte bound (4.10(g)) in the binding's exchange");
+  b.left <- b.left - n;
+  read_raw fd n
+
 let write_raw fd (s : string) =
   no_sigpipe ();
   let rec go off =
@@ -155,7 +174,7 @@ let write_raw fd (s : string) =
   go 0
 
 let len16 n = String.init 2 (fun i -> Char.chr ((n lsr (8 * (1 - i))) land 0xff))
-let read_len16 fd = let s = read_raw fd 2 in (Char.code s.[0] lsl 8) lor Char.code s.[1]
+let read_len16 ?(bud = { left = max_int }) fd = let s = counted bud fd 2 in (Char.code s.[0] lsl 8) lor Char.code s.[1]
 
 (* ── a live session ────────────────────────────────────────────────────── *)
 
@@ -166,12 +185,18 @@ type stream = {
   read : Bytes.t -> int -> int -> int;
   write : string -> int -> int -> int;
   close_notify : unit -> unit;
+  lift : unit -> unit;              (* §4.6 established: a socket-level (g) count is lifted *)
+  detach : unit -> unit;            (* the descriptor is about to close: never touch it again *)
+  remaining : unit -> int option;   (* a socket-level (g) count: bytes left, None when lifted *)
 }
 
 let fd_stream (fd : Unix.file_descr) : stream =
   { read = (fun b o n -> Unix.read fd b o n);
     write = (fun s o n -> Unix.write_substring fd s o n);
-    close_notify = (fun () -> ()) }
+    close_notify = (fun () -> ());
+    lift = (fun () -> ());
+    detach = (fun () -> ());
+    remaining = (fun () -> None) }
 
 type t = {
   fd : Unix.file_descr;
@@ -197,24 +222,25 @@ let binding t = t.binding
 let channel t = t.channel
 let secure t = t.secure
 
-(* §4.10(g) RECOMMENDED 64 KiB received before establishment. *)
-let pre_auth_bytes = 64 * 1024
-
+(* [pre_auth_left]: what the binding's exchange left of the (g) budget ([Some n]), or
+   [None] where the count is taken below the session (tls13, at its socket). *)
 let make ?(channel = "ecs") ?(secure = true) ?(min_msg = min_ct) ?(max_body = max_body)
-    ?(suite = Some suite) ?stream ~fd ~noise ~role () =
+    ?(suite = Some suite) ?stream ?(pre_auth_left = Some !pre_auth_bytes) ~fd ~noise ~role () =
   match noise.handshake_hash () with
   | None -> raise (Abort "no handshake hash")
   | Some binding ->
       let stream = match stream with Some s -> s | None -> fd_stream fd in
       { fd; noise; role; binding; channel; secure; min_msg; max_body; suite; stream; write_lock = Mutex.create ();
-        sent_close = false; recv_close = false; dead = false; pending = ""; pre_auth_left = Some pre_auth_bytes;
+        sent_close = false; recv_close = false; dead = false; pending = ""; pre_auth_left;
         fd_closed = Atomic.make false }
 
 (* An established session reads and writes through its [stream]. *)
 let rec stream_read_into t buf off n =
   if n > 0 then
+    if Atomic.get t.fd_closed then raise Ended else
     match t.stream.read buf off n with
     | 0 -> raise Ended
+    | r when r < 0 -> t.dead <- true; raise (Abort "pre-establishment byte bound (4.10(g)) at the socket")
     | r -> stream_read_into t buf (off + r) (n - r)
     | exception Unix.Unix_error (Unix.EINTR, _, _) -> stream_read_into t buf off n
     | exception Unix.Unix_error _ -> raise Ended
@@ -237,8 +263,13 @@ let stream_write t (s : string) =
 
 let stream_len16 t = let s = stream_read t 2 in (Char.code s.[0] lsl 8) lor Char.code s.[1]
 
+(* §4.10(g): the bytes this session still accepts before establishment, wherever the
+   count is taken (the session's own count for ecs and plain, the socket for tls13);
+   [None] once established. *)
+let pre_auth_remaining t = match t.pre_auth_left with Some n -> Some n | None -> t.stream.remaining ()
+
 (* The session is established (§4.6): the pre-establishment byte bound is lifted. *)
-let established t = t.pre_auth_left <- None
+let established t = t.pre_auth_left <- None; t.stream.lift ()
 
 let kill t = t.dead <- true
 
@@ -369,6 +400,9 @@ let close_transport t =
        then: a session that ended any other way (an abort, a truncation) ends with no
        byte sent (core §4.0). Post-merge review: it was sent on every end. *)
     if t.sent_close && t.recv_close then (try t.stream.close_notify () with _ -> ());
+    (* before the descriptor number can be reused: a reader thread still in this
+       session's stream must not reach the next socket that gets the number *)
+    (try t.stream.detach () with _ -> ());
     (try Unix.shutdown t.fd Unix.SHUTDOWN_ALL with _ -> ());
     (try Unix.close t.fd with _ -> ())
   end
@@ -381,7 +415,8 @@ let close_transport t =
    byte or 0xFF the flights prescribe. *)
 let supported (name : string) = String.equal name suite
 
-let read_offer fd : string * string list =
+let read_offer ?(bud = { left = max_int }) fd : string * string list =
+  let read_raw = counted bud in
   let magic = Buffer.create 4 in
   (* "a stream that is not this protocol is refused at its first byte" *)
   String.iter
@@ -414,7 +449,9 @@ let read_offer fd : string * string list =
   (Buffer.contents raw, names)
 
 let respond ?(factory = release) (fd : Unix.file_descr) : t =
-  let offer, names = read_offer fd in
+  let bud = new_budget () in
+  let read_raw = counted bud and read_len16 = read_len16 ~bud in
+  let offer, names = read_offer ~bud fd in
   let m1_under suite_ok =
     let l = read_len16 fd in
     if suite_ok then (if l <> m1_len then raise (Abort "M1 of the wrong length"); read_raw fd l)
@@ -426,7 +463,7 @@ let respond ?(factory = release) (fd : Unix.file_descr) : t =
     match noise.write_handshake () with
     | None -> noise.free (); raise (Abort "M2 not produced")
     | Some m2 ->
-        let s = make ~fd ~noise ~role:Responder () in
+        let s = make ~pre_auth_left:(Some bud.left) ~fd ~noise ~role:Responder () in
         (try write_raw fd ("\x00" ^ len16 (String.length m2) ^ m2) with _ -> raise Ended);
         s
   in
@@ -458,6 +495,8 @@ let respond ?(factory = release) (fd : Unix.file_descr) : t =
    registered suite, so every retry names a [k] it did not offer. *)
 let initiate ?(factory = release) ?(names = [ suite ]) (fd : Unix.file_descr) : t =
   let offer = encode_offer names in
+  let bud = new_budget () in
+  let read_raw = counted bud and read_len16 = read_len16 ~bud in
   let start ~prologue =
     let noise = factory Initiator prologue in
     match noise.write_handshake () with
@@ -469,7 +508,7 @@ let initiate ?(factory = release) ?(names = [ suite ]) (fd : Unix.file_descr) : 
     if l <> m2_len then (noise.free (); raise (Abort "M2 of the wrong length"));
     let m2 = read_raw fd l in
     if not (noise.read_handshake m2) then (noise.free (); raise (Abort "M2 refused"));
-    make ~fd ~noise ~role:Initiator ()
+    make ~pre_auth_left:(Some bud.left) ~fd ~noise ~role:Initiator ()
   in
   let noise, m1 = start ~prologue:(prologue offer) in
   (try write_raw fd (offer ^ len16 (String.length m1) ^ m1) with _ -> noise.free (); raise Ended);
@@ -522,26 +561,30 @@ let plain_label = "entity-core-plain/1"
 
 let plain_binding ~(r_i : string) ~(r_r : string) = Hash.sha256 (plain_label ^ r_i ^ r_r)
 
-let plain_session ~fd ~role ~binding =
-  make ~channel:"plain" ~secure:false ~min_msg:1 ~max_body:framed_max_body ~suite:None ~fd
+let plain_session ~fd ~role ~binding ~(bud : budget) =
+  make ~channel:"plain" ~secure:false ~min_msg:1 ~max_body:framed_max_body ~suite:None ~pre_auth_left:(Some bud.left) ~fd
     ~noise:(framed_messages ~binding) ~role ()
 
 (* The responder checks each byte of the opening as it arrives and closes at the first
    that fits no binding it serves (§2, core §4.0a), with no byte sent. *)
 let respond_plain (fd : Unix.file_descr) : t =
+  let bud = new_budget () in
+  let read_raw = counted bud in
   String.iter (fun c -> if (read_raw fd 1).[0] <> c then raise (Abort "not a plain opening")) plain_magic;
   let r_i = read_raw fd 32 in
   let r_r = urandom 32 in
   (try write_raw fd ("\x00" ^ r_r) with _ -> raise Ended);
-  plain_session ~fd ~role:Responder ~binding:(plain_binding ~r_i ~r_r)
+  plain_session ~fd ~role:Responder ~binding:(plain_binding ~r_i ~r_r) ~bud
 
 (* A responder that does not accept plain closes with no byte: [Ended] here. *)
 let initiate_plain (fd : Unix.file_descr) : t =
+  let bud = new_budget () in
+  let read_raw = counted bud in
   let r_i = urandom 32 in
   (try write_raw fd (plain_magic ^ r_i) with _ -> raise Ended);
   if (read_raw fd 1).[0] <> '\x00' then raise (Abort "the responder's plain opening is not 0x00");
   let r_r = read_raw fd 32 in
-  plain_session ~fd ~role:Initiator ~binding:(plain_binding ~r_i ~r_r)
+  plain_session ~fd ~role:Initiator ~binding:(plain_binding ~r_i ~r_r) ~bud
 
 (* ── tls13 (ENTITY-CHANNEL-TLS13.md) ───────────────────────────────────────
 
@@ -551,7 +594,10 @@ let initiate_plain (fd : Unix.file_descr) : t =
    transport message rides the TLS application data stream as len16 ‖ message (§3). *)
 module Tls = struct
   type conn
-  external open_ : bool -> Unix.file_descr -> string -> conn = "ocec_tls_open"
+  external open_ : bool -> Unix.file_descr -> string -> int -> conn = "ocec_tls_open"
+  external established : conn -> unit = "ocec_tls_established"
+  external detach : conn -> unit = "ocec_tls_detach"
+  external budget_left : conn -> int = "ocec_tls_budget_left"
   external read : conn -> Bytes.t -> int -> int -> int = "ocec_tls_read"
   external write : conn -> string -> int -> int -> int = "ocec_tls_write"
   external close_notify : conn -> unit = "ocec_tls_close_notify"
@@ -573,7 +619,10 @@ end
 let tls_stream (c : Tls.conn) : stream =
   { read = (fun b o n -> Tls.read c b o n);
     write = (fun s o n -> Tls.write c s o n);
-    close_notify = (fun () -> Tls.close_notify c) }
+    close_notify = (fun () -> Tls.close_notify c);
+    lift = (fun () -> Tls.established c);
+    detach = (fun () -> Tls.detach c);
+    remaining = (fun () -> match Tls.budget_left c with n when n < 0 -> None | n -> Some n) }
 
 (* The conn of the most recent tls13 session this process opened: a test's evidence. *)
 let tls_last : Tls.conn option ref = ref None
@@ -581,11 +630,13 @@ let tls_last : Tls.conn option ref = ref None
 let tls_session ~fd ~role (c : Tls.conn) : t =
   tls_last := Some c;
   let _, cipher, _, _, _ = Tls.info c in
-  make ~channel:"tls13" ~secure:true ~min_msg:1 ~max_body:framed_max_body ~suite:(Some cipher) ~fd
+  (* §4.10(g) is counted at the socket, under TLS, from the ClientHello's first byte
+     (tls_stubs.c [count_cb]); the messages inside TLS are not counted a second time. *)
+  make ~channel:"tls13" ~secure:true ~min_msg:1 ~max_body:framed_max_body ~suite:(Some cipher) ~pre_auth_left:None ~fd
     ~stream:(tls_stream c) ~noise:(framed_messages ~binding:(Tls.exporter c)) ~role ()
 
 let tls_open ~server ?(groups = Tls.hybrid) fd =
-  match Tls.open_ server fd groups with
+  match Tls.open_ server fd groups !pre_auth_bytes with
   | c -> c
   | exception Failure why -> raise (Abort ("tls13: " ^ why))
 

@@ -23,7 +23,7 @@
 //   -check ADDR / --check ADDR
 //                          one-shot CLIENT (the interop harness's contract): dial ADDR under
 //                          the binding it names (tls13://h:p, plain://h:p, ecs://h:p or a bare
-//                          h:p), run the twelve check rows (InteropCheck.swift), print
+//                          h:p), run the 24 check rows (InteropCheck.swift), print
 //                          `check: PASS|FAIL <row> …` per row and `check: done N pass, M fail`;
 //                          exit 0 only if every row passed.
 //

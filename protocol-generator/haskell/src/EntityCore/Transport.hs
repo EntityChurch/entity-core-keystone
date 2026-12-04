@@ -64,6 +64,11 @@ module EntityCore.Transport
   , sessionEnded
   , pendingCount
   , discardCount
+    -- * the client's response tap (channel-interop CHECKS.md §2.2)
+  , tapEnable
+  , tapMark
+  , tapSince
+  , sendRawPayload
   , Admission (..)
   , admission
   , socketStream
@@ -120,7 +125,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -174,11 +179,17 @@ data ConnIO = ConnIO
   , ioDiscards :: TVar Int
     -- ^ received responses DISCARDED (§3.3's caller test, AL-4's routing, AL-3's
     -- receive boundary): each answered nothing and wrote nothing back
+  , ioTap :: TVar (Maybe (Int, [Maybe Envelope]))
+    -- ^ OFF ('Nothing') unless a client asks ('tapEnable'): every frame the read loop
+    -- reads once established, newest first, with its count — the decoded envelope,
+    -- or 'Nothing' for one that does not decode. The only way a client reads a
+    -- refusal that carries no @request@, which §3.3 has it discard. Never on in a
+    -- serving peer (it grows with the session).
   }
 
 makeConnIO :: Peer -> Conn -> ChannelKind -> Channel -> Socket -> IO () -> IO ConnIO
 makeConnIO peer conn kind ch sock bye =
-  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False <*> newTVarIO 0
+  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO Nothing
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
@@ -410,6 +421,7 @@ readLoop cio onExecute = loop
               -- the stream is not resynchronized, so the transport ends with it
               sendCloseMsg ch
         FrOk payload -> do
+          atomically $ modifyTVar' (ioTap cio) (fmap (\(n, l) -> (n + 1, either (const Nothing) Just (envelopeOfFrame payload) : l)))
           handleFrame payload
           loop
     handleFrame payload = case envelopeOfFrame payload of
@@ -829,3 +841,25 @@ pendingCount (ConnIOHandle cio) = Map.size <$> readTVarIO (ioPending cio)
 -- | How many received responses this session discarded (test surface, AL-3/AL-4).
 discardCount :: ConnIOHandle -> IO Int
 discardCount (ConnIOHandle cio) = readTVarIO (ioDiscards cio)
+
+-- | Turn on this session's response tap ('ioTap'); a no-op when it is on.
+tapEnable :: ConnIOHandle -> IO ()
+tapEnable (ConnIOHandle cio) = atomically $ modifyTVar' (ioTap cio) (maybe (Just (0, [])) Just)
+
+-- | How many frames the tap has seen (0 while it is off).
+tapMark :: ConnIOHandle -> IO Int
+tapMark (ConnIOHandle cio) = maybe 0 fst <$> readTVarIO (ioTap cio)
+
+-- | The frames the tap saw after @mark@, oldest first.
+tapSince :: ConnIOHandle -> Int -> IO [Maybe Envelope]
+tapSince (ConnIOHandle cio) mark = do
+  t <- readTVarIO (ioTap cio)
+  pure $ case t of
+    Nothing -> []
+    Just (n, l) -> reverse (take (n - mark) l)
+
+-- | Write one frame whose payload is the given bytes, as given (a client writing
+-- what no conformant encoder would: an envelope with an extra key, an @included@
+-- with no entries, a key that does not bind). 'False' after this side's CLOSE.
+sendRawPayload :: ConnIOHandle -> ByteString -> IO Bool
+sendRawPayload (ConnIOHandle cio) payload = sendFrameBytes (ioChan cio) (frameHeader (BS.length payload) <> payload)

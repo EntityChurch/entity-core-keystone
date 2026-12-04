@@ -144,8 +144,13 @@ func TestRfAuthenticateStructure(t *testing.T) {
 		"peer_id undecodable":    {map[string]cbor.Value{"peer_id": cbor.Text("0OIl")}, nil},
 		"hash_formats not array": {map[string]cbor.Value{"hash_formats": cbor.Text("ecfv1-sha256")}, nil},
 		"key_types not array":    {map[string]cbor.Value{"key_types": cbor.Uint(1)}, nil},
-		"grant not an entity":    {map[string]cbor.Value{"grant": cbor.Bytes([]byte{1})}, nil},
-		"grant of another type":  {map[string]cbor.Value{"grant": EmptyParams().ToCbor()}, nil},
+		"grant not a map":        {map[string]cbor.Value{"grant": cbor.Bytes([]byte{1})}, nil},
+		"grant with no token":    {map[string]cbor.Value{"grant": cbor.NewMap()}, nil},
+		"grant token not a hash": {map[string]cbor.Value{"grant": cbor.NewMap(cbor.Entry("token", cbor.Bytes([]byte{0, 1})))}, nil},
+		// NTS §2.8: a named-type member is a bare record; an entity envelope wrapping one
+		// has no `token` and is not of the declared type.
+		"grant as an entity envelope": {map[string]cbor.Value{"grant": mustEntity("system/capability/grant",
+			cbor.NewMap(cbor.Entry("token", cbor.Bytes(make([]byte, 33))))).ToCbor()}, nil},
 	} {
 		f := newRF(t)
 		s, c := f.auth(tc.set, tc.drop...)
@@ -350,7 +355,7 @@ func TestRfIdentityBinding(t *testing.T) {
 func TestRfAuthenticateEstablishes(t *testing.T) {
 	f := newRF(t)
 	grant := mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(make([]byte, 33)))))
-	a, inc := f.authWith(true, map[string]cbor.Value{"grant": grant.ToCbor()})
+	a, inc := f.authWith(true, map[string]cbor.Value{"grant": grant.Data})
 	out := connectHandler{f.p}.handleOp("authenticate", &dispatchCtx{exec: MakeExecute("rf", "system/protocol/connect", "authenticate", a), conn: f.c, included: inc})
 	if out.status != 200 || out.result.Type != "system/capability/grant" || len(out.included) != 3 {
 		t.Fatalf("authenticate: %d %s (%d included)", out.status, out.result.Type, len(out.included))

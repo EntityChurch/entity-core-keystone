@@ -49,6 +49,10 @@ typedef struct {
   int fd;
   pthread_mutex_t mu;
   int shut;                 /* close_notify sent */
+  long budget;              /* core §4.10(g): socket bytes still accepted before establishment */
+  int counting;             /* the budget is live (lifted at establishment; never set by the test kit) */
+  int over;                 /* the budget ran out: the transport is over */
+  int detached;             /* the descriptor is being closed: no SSL_* call touches it again */
   char exporter_secret[256];/* the key log's EXPORTER_SECRET (hex), for the from-scratch test */
 } tconn;
 
@@ -147,6 +151,34 @@ static tconn *conn_of(value v) { return *((tconn **)Data_custom_val(v)); }
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void init_once(void) { ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL); }
 
+/* core §4.10(g) (0.8.3.27): "bytes received before establishment, counting every byte
+ * of the session's input from its first, the channel binding's own exchange included";
+ * ENTITY-CHANNEL-TLS13.md §1: "one full TLS 1.3 handshake, counted from its first byte".
+ * So the count is taken HERE, at the socket BIO, on every byte OpenSSL reads -- the
+ * handshake's records and then the records carrying the first frames, as ciphertext --
+ * and the stream inside TLS is not counted again (Session.tls_session). A read the
+ * budget cannot cover is refused before it is made, and a read that overshoots it fails
+ * after: either way the handshake (or SSL_read) fails and the transport ends with no
+ * byte, as every (g) refusal does. Until the reconciliation round the handshake was
+ * bounded only by (f)'s deadline and (g) counted the transport messages inside TLS.
+ * PLANT P-G13: return [ret] unconditionally here -> "G1 ... a 512-byte budget ends the
+ * tls13 handshake" red. */
+static long count_cb(BIO *b, int oper, const char *argp, size_t len, int argi, long argl, int ret,
+                     size_t *processed) {
+  (void)argp; (void)len; (void)argi; (void)argl;
+  tconn *c = (tconn *)BIO_get_callback_arg(b);
+  if (!c || !c->counting) return ret;
+  if (oper == BIO_CB_READ) {
+    if (c->budget <= 0) { c->over = 1; BIO_clear_retry_flags(b); return -1; }
+    return ret;
+  }
+  if (oper == (BIO_CB_READ | BIO_CB_RETURN) && ret > 0 && processed) {
+    c->budget -= (long)*processed;
+    if (c->budget < 0) { c->over = 1; BIO_clear_retry_flags(b); return -1; }
+  }
+  return ret;
+}
+
 /* "handshake failed: <OpenSSL's reason>", per thread (the caller copies it at once). */
 static __thread char hs_err[200];
 static const char *handshake_error(void) {
@@ -160,7 +192,8 @@ static const char *handshake_error(void) {
  * NULL with [why] set. [verify] enforces §2's post-handshake checks; the peer always
  * passes 1. [alpn] NULL offers none (test kit only). */
 static tconn *handshake(SSL_CTX *ctx, int server, int fd, const unsigned char *alpn, unsigned alpn_len,
-                        int verify, SSL_SESSION *resume, const char *early, size_t early_len, const char **why) {
+                        int verify, SSL_SESSION *resume, const char *early, size_t early_len, long budget,
+                        const char **why) {
   tconn *c = calloc(1, sizeof *c);
   if (!c) { *why = "out of memory"; return NULL; }
   pthread_mutex_init(&c->mu, NULL);
@@ -169,6 +202,15 @@ static tconn *handshake(SSL_CTX *ctx, int server, int fd, const unsigned char *a
   if (!c->ssl) { *why = "SSL_new"; goto fail; }
   SSL_set_ex_data(c->ssl, ex_idx, c);
   SSL_set_fd(c->ssl, fd);
+  if (budget >= 0) {
+    /* the socket BIO SSL_set_fd made: every byte read from the peer passes it */
+    BIO *rb = SSL_get_rbio(c->ssl);
+    if (!rb) { *why = "no read BIO"; goto fail; }
+    c->budget = budget;
+    c->counting = 1;
+    BIO_set_callback_arg(rb, (char *)c);
+    BIO_set_callback_ex(rb, count_cb);
+  }
   if (!server) {
     if (alpn && SSL_set_alpn_protos(c->ssl, alpn, alpn_len) != 0) { *why = "alpn"; goto fail; }
     if (resume) SSL_set_session(c->ssl, resume);
@@ -177,9 +219,9 @@ static tconn *handshake(SSL_CTX *ctx, int server, int fd, const unsigned char *a
       size_t w = 0;
       if (SSL_write_early_data(c->ssl, early, early_len, &w) != 1) { *why = handshake_error(); goto fail; }
     }
-    if (SSL_connect(c->ssl) != 1) { *why = handshake_error(); goto fail; }
+    if (SSL_connect(c->ssl) != 1) { *why = c->over ? "handshake ended: the pre-establishment byte bound (4.10(g))" : handshake_error(); goto fail; }
   } else {
-    if (SSL_accept(c->ssl) != 1) { *why = handshake_error(); goto fail; }
+    if (SSL_accept(c->ssl) != 1) { *why = c->over ? "handshake ended: the pre-establishment byte bound (4.10(g))" : handshake_error(); goto fail; }
   }
   if (verify) {
     const char *g = SSL_get0_group_name(c->ssl);
@@ -207,13 +249,16 @@ static void set_nonblocking(int fd) {
 static SSL_CTX *peer_server_ctx, *peer_client_ctx;
 static pthread_mutex_t ctx_mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* ocec_tls_open(server, fd, groups): the PEER's end. [groups] is the offer; the peer
- * passes "X25519MLKEM768" (a test passes a looser list to show the post-handshake check
- * ends a classical outcome). Raises Failure(reason) on any §2 refusal. */
-value ocec_tls_open(value vserver, value vfd, value vgroups) {
-  CAMLparam3(vserver, vfd, vgroups);
+/* ocec_tls_open(server, fd, groups, budget): the PEER's end. [groups] is the offer; the
+ * peer passes "X25519MLKEM768" (a test passes a looser list to show the post-handshake
+ * check ends a classical outcome). [budget] is §4.10(g)'s byte bound, counted at the
+ * socket from the first byte (negative: none). Raises Failure(reason) on any §2
+ * refusal, and when the budget ends the handshake. */
+value ocec_tls_open(value vserver, value vfd, value vgroups, value vbudget) {
+  CAMLparam4(vserver, vfd, vgroups, vbudget);
   pthread_once(&once, init_once);
   int server = Bool_val(vserver), fd = Int_val(vfd);
+  long budget = Long_val(vbudget);
   int hybrid_only = strcmp(String_val(vgroups), HYBRID) == 0;
   char *groups = strdup(String_val(vgroups));
   const char *why = "context";
@@ -231,7 +276,7 @@ value ocec_tls_open(value vserver, value vfd, value vgroups) {
     ctx = make_ctx(server, groups, 0, 0);
   }
   if (ctx) {
-    c = handshake(ctx, server, fd, ALPN_WIRE, ALPN_LEN, 1, NULL, NULL, 0, &why);
+    c = handshake(ctx, server, fd, ALPN_WIRE, ALPN_LEN, 1, NULL, NULL, 0, budget, &why);
     SSL_CTX_free(ctx);
   } else {
     why = "context: X25519MLKEM768 unavailable in this OpenSSL";
@@ -244,7 +289,8 @@ value ocec_tls_open(value vserver, value vfd, value vgroups) {
 }
 
 /* Read up to [len] bytes into [buf] at [off]. 0 = the stream ended (EOF, close_notify,
- * or any TLS failure: the session reads it as truncation or a malformed message). */
+ * or any TLS failure: the session reads it as truncation or a malformed message); -1 =
+ * §4.10(g)'s budget ran out at the socket (the session ends with no byte). */
 value ocec_tls_read(value vc, value buf, value voff, value vlen) {
   CAMLparam4(vc, buf, voff, vlen);
   tconn *c = conn_of(vc);
@@ -256,11 +302,13 @@ value ocec_tls_read(value vc, value buf, value voff, value vlen) {
   caml_release_runtime_system();
   for (;;) {
     pthread_mutex_lock(&c->mu);
+    if (c->detached) { pthread_mutex_unlock(&c->mu); n = 0; break; }
     ERR_clear_error();
     n = SSL_read(c->ssl, tmp, len);
     int e = n > 0 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, n);
     pthread_mutex_unlock(&c->mu);
     if (n > 0) break;
+    if (c->over) { n = -1; break; }   /* (g): -1, so the session ends with no byte (not EOF) */
     struct pollfd p = { c->fd, 0, 0 };
     if (e == SSL_ERROR_WANT_READ) p.events = POLLIN;
     else if (e == SSL_ERROR_WANT_WRITE) p.events = POLLOUT;
@@ -285,8 +333,9 @@ value ocec_tls_write(value vc, value s, value voff, value vlen) {
   while (done < len) {
     pthread_mutex_lock(&c->mu);
     ERR_clear_error();
-    int n = c->shut ? -1 : SSL_write(c->ssl, tmp + done, len - done);
-    int e = n > 0 ? SSL_ERROR_NONE : (c->shut ? SSL_ERROR_SSL : SSL_get_error(c->ssl, n));
+    int gone = c->shut || c->detached;
+    int n = gone ? -1 : SSL_write(c->ssl, tmp + done, len - done);
+    int e = n > 0 ? SSL_ERROR_NONE : (gone ? SSL_ERROR_SSL : SSL_get_error(c->ssl, n));
     pthread_mutex_unlock(&c->mu);
     if (n > 0) { done += n; continue; }
     struct pollfd p = { c->fd, 0, 0 };
@@ -300,12 +349,49 @@ value ocec_tls_write(value vc, value s, value voff, value vlen) {
   CAMLreturn(Val_int(done));
 }
 
+/* The session is closing its descriptor. Set under the conn's mutex BEFORE the close,
+ * so no SSL_* call reaches the descriptor number afterwards: a reader thread woken by the
+ * shutdown (or still between poll and SSL_read) would otherwise read from whatever socket
+ * reuses that number next. Found by the channel-interop rows 22-24 (a session of their
+ * own each): the old session's reader took the bytes of the next dial's ServerHello, and
+ * that handshake failed "wrong version number".
+ * PLANT P-DT: make this a no-op -> the "D1 ... a closed tls13 session's reader never reads
+ * the descriptor's next owner" row red. */
+value ocec_tls_detach(value vc) {
+  CAMLparam1(vc);
+  tconn *c = conn_of(vc);
+  pthread_mutex_lock(&c->mu);
+  c->detached = 1;
+  pthread_mutex_unlock(&c->mu);
+  CAMLreturn(Val_unit);
+}
+
+/* §4.6: the session is established -- the (g) bound is lifted at the socket. */
+value ocec_tls_established(value vc) {
+  CAMLparam1(vc);
+  tconn *c = conn_of(vc);
+  pthread_mutex_lock(&c->mu);
+  c->counting = 0;
+  pthread_mutex_unlock(&c->mu);
+  CAMLreturn(Val_unit);
+}
+
+/* The (g) budget left (bytes), or -1 when it is not counting: a test's evidence. */
+value ocec_tls_budget_left(value vc) {
+  CAMLparam1(vc);
+  tconn *c = conn_of(vc);
+  pthread_mutex_lock(&c->mu);
+  long r = c->counting ? c->budget : -1;
+  pthread_mutex_unlock(&c->mu);
+  CAMLreturn(Val_long(r));
+}
+
 /* close_notify, once, best-effort (§3: TLS's housekeeping; nothing reads it). */
 value ocec_tls_close_notify(value vc) {
   CAMLparam1(vc);
   tconn *c = conn_of(vc);
   pthread_mutex_lock(&c->mu);
-  if (!c->shut) { SSL_shutdown(c->ssl); c->shut = 1; }
+  if (!c->shut && !c->detached) { SSL_shutdown(c->ssl); c->shut = 1; }
   pthread_mutex_unlock(&c->mu);
   CAMLreturn(Val_unit);
 }
@@ -393,7 +479,7 @@ value ocec_tls_adv(value vserver, value vfd, value vgroups, value valpn, value v
   }
   if (ctx && server && alen == 0) SSL_CTX_set_alpn_select_cb(ctx, NULL, NULL);
   if (ctx) {
-    c = handshake(ctx, server, fd, alen ? alpn : NULL, alen ? (unsigned)alen + 1 : 0, 0, resume, early, elen, &why);
+    c = handshake(ctx, server, fd, alen ? alpn : NULL, alen ? (unsigned)alen + 1 : 0, 0, resume, early, elen, -1, &why);
     SSL_CTX_free(ctx);
   }
   caml_acquire_runtime_system();

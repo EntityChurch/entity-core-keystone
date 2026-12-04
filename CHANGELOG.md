@@ -9,25 +9,32 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed in ways that can break an existing caller
 
-- **Tier M1's five peers (`go`, `haskell`, `lean`, `ocaml`, `swift`) implement a proposed revision ahead of its
-  fold, and a counterpart that has not built it can be refused.** A frame's wrapper is now closed: an envelope
-  holds only `root` and `included`, an entity directly in it only `type`, `data` and `content_hash`, and an
-  `included` with no entries must be written absent. **A sender that writes `included: {}` — commonly on
+- **Tier M1's five peers (`go`, `haskell`, `lean`, `ocaml`, `swift`) are built to spec `0.8.3.28`** (unreleased
+  text; `0.8.3.27` folded the revision these peers had implemented ahead of it, and `0.8.3.28` restates it without
+  changing a rule), **and a counterpart that has not built it is refused.** A frame's wrapper is closed: an
+  envelope holds only `root` and `included`, an entity directly in it only `type`, `data` and `content_hash`, and
+  an `included` with no entries must be written absent. **A sender that writes `included: {}` — commonly on
   requests with no author, such as a session renewal — is refused `400 invalid_request` and waits out its
   deadline.** Fields inside `data` stay open exactly as before; only the framing around entities is closed.
 - **Every response these peers send is signed and names the request it answers**, by a hash over the request's
-  root and its `included` keys. A caller accepts a response only when both hold. On a secure channel a response
-  carrying neither is still accepted until the revision folds — one switch per peer turns that off at the fold
-  — so a counterpart that has not built this yet stays audible; a response carrying either is held to both.
+  root and its `included` keys, and a caller accepts a response only when both hold. **The opt-in that still
+  accepted an unsigned, unnamed response on a secure channel is removed**, so that holds on every binding. A
+  session proof must name the channel binding it was made on and the declarations it was sent with.
 - **A request carried on another party's session is verified on its own signature and runs under its own
-  capability**, and must carry its author's deadline (`expires_at`); a request asking for at-most-once
-  execution (`once`) is refused, since these peers do not offer it. Request ids are random per request.
-- **`go` and `haskell` also serve two further channel bindings**, `tls13` and `plain`, beside the default.
-  ⚠ `haskell`'s `tls13` does not interoperate with a peer on another TLS stack yet: the TLS library it builds
-  against computes the RFC 9266 exporter incorrectly, so the session proof fails and no session forms (it fails
-  closed). Its `ecs` and `plain` interoperate.
-- Measured at the 881-check set `d2237b05…`: **0F on all five** (`427P/338W/0F/116S`, `lean`
-  `428P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
+  capability**, and must carry its author's deadline (`expires_at`). Request ids are random per request.
+- **These peers do not offer at-most-once execution.** A request carrying `once: true` is refused
+  `501 once_unsupported`, after every other refusal that could stop it; `once: true` with no `author` or no
+  `expires_at` is `400 invalid_request`, and `once: false` is the same request as no `once`.
+- **The `authenticate` grant is a bare record `{token}`, never an entity envelope.** Four of the five used to
+  write it as an envelope and accepted only that form, so a counterpart sending the correct record could not
+  present a grant to them. Both ends are fixed; the envelope form is now refused `400 invalid_request`.
+- **All five serve all three channel bindings the spec defines — `ecs` (the default), `tls13` and `plain`** — and
+  every ordered pair of them completes a session on each binding (75 of 75 pair-bindings, 24 checks each).
+  `lean`, `ocaml` and `swift` gained `tls13` and `plain` on OpenSSL. `haskell`'s `tls13` now interoperates
+  across TLS stacks: its build image patches the TLS library it uses, whose stock release computes the
+  RFC 9266 channel-binding exporter incorrectly.
+- Measured at the 889-check set `c8214dbe…`: **0F on all five** (`435P/338W/0F/116S`, `lean`
+  `436P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
 
 ### Fixed
 

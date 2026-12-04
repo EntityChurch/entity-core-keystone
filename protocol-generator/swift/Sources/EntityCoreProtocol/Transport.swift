@@ -70,6 +70,13 @@ public actor Connection {
     /// the one event for §3a, K-1 and K-2.)
     private(set) var discardedResponses = 0
 
+    /// A RESPONSE TAP (the interop host's `-check`, CHECKS.md §2.2): sees every EXECUTE_RESPONSE
+    /// this end's read loop decodes, before it is routed or discarded — the only way to read a
+    /// refusal that carries no `request` (§3.3: it ends nothing, so the caller discards it).
+    /// Observes only; routing is unchanged. `nil` (the default) taps nothing.
+    private var responseTap: (@Sendable (Envelope) -> Void)?
+    public func setResponseTap(_ tap: (@Sendable (Envelope) -> Void)?) { responseTap = tap }
+
     // §4.0 *Close — both directions*.
     /// (1) Stopped admitting: a later EXECUTE is `503 session_closing`.
     private var closing = false
@@ -225,6 +232,7 @@ public actor Connection {
             await finish()
             return
         }
+        if env.root.type == Wire.responseType { responseTap?(env) }
         if !established && closing {
             // A refused `authenticate`'s pipeline: discarded, never admitted (§4.2).
             if env.root.type == Wire.responseType { await routeResponse(env) }

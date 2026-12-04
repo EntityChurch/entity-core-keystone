@@ -1149,7 +1149,20 @@ let r_f ~check =
       ("timestamp not an unsigned integer", [ ("timestamp", Cbor.Text "now") ], []);
       ("peer_id undecodable", [ ("peer_id", Cbor.Text "0OIl") ], []);
       ("hash_formats not a text array", [ ("hash_formats", Cbor.Text "ecfv1-sha256") ], []);
-      ("grant not a system/capability/grant", [ ("grant", Cbor.Text "x") ], []) ];
+      ("grant not a system/capability/grant", [ ("grant", Cbor.Text "x") ], []);
+      (* NTS §2.8: `grant` names a type, not core/entity -- a bare record {token}. An entity
+         envelope wrapping one has no `token` and is not of the declared type. *)
+      ( "grant as an entity envelope",
+        [ ( "grant",
+            Model.to_cbor
+              (Model.make ~typ:"system/capability/grant"
+                 (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes ("\x00" ^ String.make 32 '\x11')) ])) ) ],
+        [] );
+      ("grant with no token", [ ("grant", Cbor.Map []) ], []);
+      ("grant.token not a system/hash", [ ("grant", Cbor.Map [ (Cbor.Text "token", Cbor.Bytes "\x00\x01") ]) ], []) ];
+  check "R-f′ authenticate.grant as the bare record {token} (NTS §2.8) -> 200"
+    (fst (auth ~set:[ ("grant", Cbor.Map [ (Cbor.Text "token", Cbor.Bytes ("\x00" ^ String.make 32 '\x11')) ]) ] ())
+     = 200);
   (* A peer_id that DECODES and names an unallocated key type is step 7, not 4. *)
   check "R-f′ peer_id naming an unallocated key type -> 400 unsupported_key_type (step 7, not structure)"
     (auth ~set:[ ("peer_id", Cbor.Text rf_unallocated_pid) ] () = (400, "unsupported_key_type"));

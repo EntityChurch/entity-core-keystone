@@ -94,7 +94,7 @@ aheadOfCorpus =
     , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652")
     )
   , -- the carry: session-proof keeps dev's optional channel/declarations (A-79)
-    ("system/protocol/connect/session-proof", (Nothing, "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335"))
+    ("system/protocol/connect/session-proof", (Nothing, "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd"))
   , ("system/capability/token", (Just "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326"))
   , -- spike/plain (carried-request DRAFT 2): + expires_at, + once
     ( "system/protocol/execute"

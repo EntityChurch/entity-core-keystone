@@ -16,7 +16,10 @@
 //          exporter is RFC 8446 §7.5's WITH Hash("") (F104), recomputed independently from the
 //          stack's own key log · T7 the shared vector's exporter (two independent stacks, F104)
 //          reproduced with this stack's KDF and independently
-//   both   B1 the interop check's twelve rows against this peer's own host, per binding
+//   both   B1 the interop check's 24 rows (CHECKS.md) against this peer's own host, per binding,
+//          every row PASS (not only the exit status)
+//   TLS13  T8 §4.10 (g) / TLS13 §1: every byte the responder reads before establishment is
+//          charged, from the handshake's FIRST byte — the budget equals a relay's count
 
 import XCTest
 import Foundation
@@ -336,17 +339,69 @@ final class ChannelBindingTests: XCTestCase {
         XCTAssertEqual(hex(viaStack), want, "OpenSSL's TLS 1.3 KDF reproduces the vector two independent stacks agree on")
     }
 
+    // MARK: - T8, §4.10 (g) on the tls13 responder
+
+    /// Bytes the relay carried from the initiator to the responder.
+    final class ByteCount: @unchecked Sendable {
+        private let lock = NSLock(); private var n = 0
+        func add(_ k: Int) { lock.lock(); n += k; lock.unlock() }
+        var value: Int { lock.lock(); defer { lock.unlock() }; return n }
+    }
+
+    /// §4.10 (g) counts "every byte of the session's input from its first, the channel binding's
+    /// own exchange included", and TLS13 §1 says the handshake is counted from its first byte.
+    /// A relay between the initiator and the responder counts what the responder was sent; the
+    /// responder's budget must equal it after the handshake (so the first byte, which chose the
+    /// binding, is in it) AND after a pre-establishment frame (so each record's header and tag
+    /// are in it, not only its plaintext). A budget below one handshake ends it with no channel.
+    func testT8TheTLSResponderChargesEveryInputByteFromTheFirst() async throws {
+        let server = try TLSContext.make(server: true)
+        let (a, b) = socketPair()   // responder a  <->  relay b
+        let (c, d) = socketPair()   // relay c      <->  initiator d
+        let count = ByteCount()
+        Thread { while let x = c.readSome(16 * 1024) { count.add(x.count); if !b.writeAll(x) { break } } }.start()
+        Thread { while let x = b.readSome(16 * 1024) { if !c.writeAll(x) { break } } }.start()
+        defer { for s in [a, b, c, d] { shutdown(s.fd, Int32(SHUT_RDWR)); s.close() } }
+        let budget = ByteBudget()
+        async let r: SessionChannel? = onBlockingThread { SessionChannel.respond(a, budget: budget, serving: [.tls13], tls: server) }
+        async let i: Result<SessionChannel, Error> = onBlockingThread { Result { try SessionChannel.initiateTLS(d) } }
+        let (resp, ini) = await (r, i)
+        let rs = try XCTUnwrap(resp, "the handshake completed"), cs = try ini.get()
+        XCTAssertGreaterThan(budget.usedBytes, 1184, "a hybrid ClientHello alone carries the 1,184-byte ML-KEM share")
+        XCTAssertEqual(budget.usedBytes, count.value, "the handshake is charged from its FIRST byte")
+        let body = try Wire.encodeEnvelope(root: try Model.make(type: "primitive/any", fields: [("p", .uint(1))]))
+        XCTAssertTrue(cs.writeFrame(body))
+        guard case .frame = try await readFrameBounded(rs, "a pre-establishment frame") else { return XCTFail("no frame") }
+        XCTAssertEqual(budget.usedBytes, count.value, "and every TLS byte after it, record headers and tags included")
+
+        // The bound: a budget smaller than one handshake ends it, with no channel.
+        let (e, f) = socketPair()
+        defer { e.close(); f.close() }
+        async let small: SessionChannel? = onBlockingThread {
+            let ch = SessionChannel.respond(e, budget: ByteBudget(limit: 1000), serving: [.tls13], tls: server)
+            if ch == nil { shutdown(e.fd, Int32(SHUT_RDWR)) }
+            return ch
+        }
+        async let dial: Result<SessionChannel, Error> = onBlockingThread { Result { try SessionChannel.initiateTLS(f) } }
+        let (sr, dr) = await (small, dial)
+        XCTAssertNil(sr, "past §4.10 (g)'s bound the handshake ends")
+        if case .success = dr { XCTFail("the initiator got a channel from a responder over its budget") }
+    }
+
     // MARK: - B1, the interop check against this peer's own host
 
     func testB1TheInteropCheckPassesAgainstThisHostOnEveryBinding() async throws {
+        let rows = 24   // CHECKS.md §2
         for b in ChannelBinding.allCases {
             let peer = try await Peer(seed: Array(repeating: 0x11, count: 32), seedPolicy: .debugOpen())
             let server = try Server(peer: peer, port: 0, bindings: [b])
             await server.start()
             let port = await server.port
             let addr = b == .ecs ? "127.0.0.1:\(port)" : "\(b.rawValue)://127.0.0.1:\(port)"
-            let rc = try await bounded(60, "-check \(addr)") { await InteropCheck.run(address: addr) }
-            XCTAssertEqual(rc, 0, "\(b): every check row passes against this host")
+            let r = try await bounded(90, "-check \(addr)") { await InteropCheck.runCounted(address: addr) }
+            XCTAssertEqual(r.status, 0, "\(b): every check row passes against this host")
+            XCTAssertEqual(r.pass, rows, "\(b): all \(rows) rows ran and passed")
+            XCTAssertEqual(r.fail, 0, "\(b)")
             await server.stop()
         }
     }

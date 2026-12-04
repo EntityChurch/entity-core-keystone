@@ -95,11 +95,13 @@ final class TypeRegistryTests: XCTestCase {
     /// This peer's render of the three 0.8.3.26 connect types (NOT corpus vectors). K-29-1
     /// AL-7: `hello` and `authenticate` declare `once_max_ms` (primitive/uint, optional;
     /// carried-request §4.2b item 7), and both digests are the candidate oracle's render
-    /// (go 8dab8b9). BEFORE: c3b51a03… / 71cc75da…, each a census WARN.
+    /// (go 8dab8b9). BEFORE: c3b51a03… / 71cc75da…, each a census WARN. K-30 reconciliation
+    /// (R-1): session-proof's `channel` and `declarations` REQUIRED, as §3.8 declares and go's
+    /// type_registry_test.go pins (was 251c1e50…4335, both optional).
     static let connectRenders: [String: String] = [
         "system/protocol/connect/authenticate": "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
         "system/protocol/connect/hello": "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
-        "system/protocol/connect/session-proof": "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335",
+        "system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
     ]
 
     func testCoreTypeFloorRendersByteIdentical() throws {

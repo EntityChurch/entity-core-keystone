@@ -247,6 +247,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `channel`/`declarations` are accepted with it OFF and refused with it ON, and that `plain` refuses both —
   go `TestFoldTriggerResponse`/`TestFoldTriggerProof`, haskell `PlainSpec` T1–T5, and lean/ocaml/swift's own
   trigger rows. Plants on go and haskell: FT1 (enforce unconditionally, the spike's behaviour) reddens the OFF
-  arm, FT2 (ignore the trigger) the ON arm, FT3 (treat `plain` as secure) the `plain` arm. The fold flips one
-  switch per peer; nothing else changes.
+  arm, FT2 (ignore the trigger) the ON arm, FT3 (treat `plain` as secure) the `plain` arm. **At the fold (2026-10-16,
+  `0.8.3.27`) the switch and those rows were DELETED on all five, with FT1–FT3**: the rule is unconditional now and
+  its rows assert it on every binding (go's fold tests, haskell T1/T3/T5, lean FOLD-1/2, ocaml P-SW, swift S1/S2). The
+  pattern stands for the next phased rule; the enforcement above is history.
 
+- **A SPAWNED BUILDER'S WORKTREE CAN START FROM A STALE BASE — check that it holds the tip before it builds
+  (2026-10-16).** Eleven builder worktrees were spawned for the fold and its reconciliation; **every one started
+  behind `dev`** — at `master`, or at a commit 272 behind — and so without the `v0.8.3.28` snapshot vendored minutes
+  earlier. Each was caught only because its brief said *"first check your HEAD contains `<sha>`; if not,
+  `git merge --ff-only dev`"*. A builder that skipped it would have implemented the fold against `.26`'s text and
+  reported green. **Rule: every builder brief names the commit its base must contain, and the builder proves it before
+  its first edit.** Enforcement point: the brief (prose, not yet a check); a candidate check is a pre-merge
+  `git merge-base --is-ancestor <brief-sha> <branch>` in whatever merges builder branches.

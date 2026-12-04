@@ -376,7 +376,7 @@ let s2 ~check =
   (* The initiator's `grant` is recorded (§4.4: both ends grant by one rule). *)
   let conn = Peer.new_conn () in
   let g, carried = Peer.mint_session_grant p ~remote_peer:who.Identity.peer_entity ~remote_peer_id:who.Identity.peer_id in
-  let gparams = Sess.auth_params ~set:[ ("grant", Model.to_cbor g) ] who in
+  let gparams = Sess.auth_params ~set:[ ("grant", g.Model.data) ] who in  (* the bare record, NTS §2.8 *)
   let o =
     Peer.connect_handler p conn (Sess.connect_exec "authenticate" gparams)
       ~included:(Sess.proof_inc who ~declared:gparams ~binding:conn.Peer.binding @ carried)
