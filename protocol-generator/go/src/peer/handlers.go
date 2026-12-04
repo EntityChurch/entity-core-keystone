@@ -73,6 +73,27 @@ func isTextArray(params Entity, key string) (present, ok bool) {
 	return true, true
 }
 
+// peerIDDecodes is §4.7 step 4's "a peer_id that does not decode": not Base58, a
+// truncated varint, or a digest of the wrong length for its DECLARED types. Only an
+// allocated (key_type, hash_type) pair declares a length; an unallocated code is not
+// structure but a key-type fact (step 7 / §4.6 step 3, 0.8.3.16).
+func peerIDDecodes(s string) (entitycore.PeerID, bool) {
+	id, err := entitycore.ParsePeerID(s)
+	if err != nil {
+		return id, false
+	}
+	if id.KeyType == entitycore.KeyTypeEd25519 && allocatedHashType(id.HashType) && len(id.Digest) != 32 {
+		return id, false
+	}
+	return id, true
+}
+
+// allocatedHashType: §1.5's hash_type registry allocates 0x00 and 0x01 and nothing
+// else (0.8.3.16). This peer implements both for Ed25519 (0x01 by the R-i carve-out).
+func allocatedHashType(h uint64) bool {
+	return h == entitycore.HashTypeIdentity || h == entitycore.HashTypeSHA256
+}
+
 // hello runs §4.7's refusal order (0.8.3.5, total at 0.8.3.14): step 1 is the
 // pre-admission layer's and step 2 is handleOp's; here, 3 state → 4 structure →
 // 5 protocols → 6 hash_formats → 7 key types. An input failing several rows is
@@ -115,8 +136,8 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	if _, ok := params.Bytes("nonce"); !ok {
 		return errOutcome(400, "invalid_request", "nonce")
 	}
-	parsed, err := entitycore.ParsePeerID(initiatorPeer)
-	if err != nil {
+	parsed, decodes := peerIDDecodes(initiatorPeer)
+	if !decodes {
 		return errOutcome(400, "invalid_request", "peer_id")
 	}
 	// (5) `protocols` — §8.4's identifiers; every other hello field is defined by
@@ -130,7 +151,8 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	}
 	// (7) key types: the key type the hello's peer_id encodes, and the key_types
 	// accept-set (§4.5 mutual verifiability — our own key type must be in it).
-	if parsed.KeyType != entitycore.KeyTypeEd25519 {
+	// A peer_id's code is its key_type AND its hash_type (0.8.3.16).
+	if parsed.KeyType != entitycore.KeyTypeEd25519 || !allocatedHashType(parsed.HashType) {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
 	if k, ok := strArray(exec, "key_types"); ok && !contains(k, "ed25519") {
@@ -188,8 +210,8 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(400, "invalid_request", "key_type")
 	}
-	parsed, err := entitycore.ParsePeerID(claimed)
-	if err != nil {
+	parsed, decodes := peerIDDecodes(claimed)
+	if !decodes {
 		return errOutcome(400, "invalid_request", "peer_id")
 	}
 	// §4.6 step 0: key-type support, before identity binding. A non-32-byte key
@@ -211,6 +233,11 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	}
 	if !sigOK {
 		return errOutcome(401, "authentication_failed", "")
+	}
+	// §4.6 step 3's place: a peer_id whose hash_type is unallocated is a key-type
+	// fact, refused 400 unsupported_key_type, AFTER the signature (0.8.3.16).
+	if !allocatedHashType(parsed.HashType) {
+		return errOutcome(400, "unsupported_key_type", "")
 	}
 	// §4.6 step 3: identity binding — the BINDING, not the FORM (R-i, 0.8.2.29). The
 	// canonical form is what every later comparison and lookup uses.

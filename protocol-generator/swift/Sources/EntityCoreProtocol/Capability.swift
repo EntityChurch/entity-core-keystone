@@ -459,6 +459,31 @@ public enum Capability {
         return false
     }
 
+    /// §6.3 `check_path_permission`'s AUTHORITY arm (0.8.3.17, R-n): *"if authority is
+    /// null or not decodable as a capability: return DENY"* — an absent authority has no
+    /// grants. `nil`, an entity that is not a `system/capability/token`, or one whose
+    /// `grants` is not an array all yield NO grants, so every path check over them
+    /// DENIES. Never the peer-root reading: that row is §6.8's "no check", decided by the
+    /// caller of this function (`pathPermitted`), not by an absent authority here.
+    /// (`grants(of:)` reads any entity's `grants` field; until 2026-10-01 the path check
+    /// used it, so a non-capability carrying a `grants` array would have authorized —
+    /// unreachable from the wire, since the caller capability is a verified token.)
+    public static func authorityGrants(_ authority: Entity?) -> [GrantEntry] {
+        guard let a = authority, a.type == "system/capability/token",
+              let gs = a.data.arrayAt("grants") else { return [] }
+        return gs.map { GrantEntry.from($0) }
+    }
+
+    /// §6.3 `check_path_permission(operation, path, authority, handler_pattern)` in the
+    /// spec's own signature: one AUTHORITY, null or undecodable → DENY.
+    public static func checkPathPermission(
+        operation: String, path: String, handlerPattern: String,
+        authority: Entity?, localPeerID: String
+    ) -> Bool {
+        checkPathPermission(operation: operation, path: path, handlerPattern: handlerPattern,
+                            grants: authorityGrants(authority), localPeerID: localPeerID)
+    }
+
     // MARK: §6.3 serve_bound and check_caller_path (0.8.3.1 / 0.8.3.2)
 
     /// §6.8's pinned DEFAULT SELF-GRANT (normative since 0.8.2.3) for a handler that

@@ -1141,6 +1141,12 @@ func effectiveTargets(localPeer string, exec Entity) ([]string, bool) {
 // no tree paths) and DENIES every path here, which is what that note says it
 // should — `covered` over an empty include list is false.
 func checkPathPermission(localPeer, operation, path string, token Entity, handlerPattern string) bool {
+	// §6.3 (0.8.3.17): an authority that is null or not decodable as a capability
+	// DENIES. A non-capability entity that happens to carry a covering `grants` array
+	// is not authority. The type is the test; the field alone is not.
+	if token.Type != "system/capability/token" {
+		return false
+	}
 	// canonicalize is total and may answer NEVER_MATCH, which matches no grant
 	// (§5.4) — so a malformed path falls through to DENY rather than being
 	// matched against anything.

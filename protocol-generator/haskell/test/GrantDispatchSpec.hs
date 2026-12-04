@@ -116,6 +116,17 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
     registerApp h "rd-nobody" [] `shouldReturn` 200
     hit h openGrants "app/rd-nobody" "run" `shouldReturn` (501, Just "unsupported_operation")
 
+  -- R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): a caller check_permission REFUSES,
+  -- at a registered handler with a VALID own grant and NO body -> 403
+  -- capability_denied, never 501. (4)/(4') drive only covered callers, so an
+  -- early-501 plant was caught by one row only. PLANT L1: answer 501 for a
+  -- bodiless handler with a valid grant before check_permission.
+  it "R-l′ caller NOT covered, valid grant, no body -> 403 capability_denied, never 501" $ do
+    h <- newH True
+    registerApp h "rd-nobody" [] `shouldReturn` 200
+    hit h [grantOf ["system/tree"] ["get"] ["*"]] "app/rd-nobody" "run"
+      `shouldReturn` (403, Just "capability_denied")
+
   -- (6a) grant present, its signature is not: invalid is missing.
   -- PLANT D6a: drop the signature lookup (treat a missing signature as valid).
   it "(6a) grant present, signature ABSENT -> 403 permission_denied" $ do

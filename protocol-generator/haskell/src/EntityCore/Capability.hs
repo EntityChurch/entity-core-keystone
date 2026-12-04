@@ -568,7 +568,11 @@ checkPathPermission localPeer operation path token handlerPattern =
         matchesScope localPeer handlerPattern (grHandlers g) PathScope
           && matchesScope localPeer operation (grOperations g) IdScope
           && matchesScope localPeer cp (grResources g) PathScope
-   in any grantOk (grantsOfToken token)
+   in -- R-n (0.8.3.17): "if authority is null or not decodable as a capability:
+      -- return DENY". A null authority carries no grants; an entity that is not a
+      -- capability token DENIES even if it carries a `grants` array (until
+      -- 2026-10-01 'grantsOfToken' read any entity's `grants`, type unchecked).
+      entType token == "system/capability/token" && any grantOk (grantsOfToken token)
 
 -- ── §6.8 default self-grant + §6.3 serve bound ────────────────────────────────
 

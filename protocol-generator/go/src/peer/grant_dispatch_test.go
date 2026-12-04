@@ -225,3 +225,15 @@ func TestRdForgedSignatureBytesArePermissionDenied(t *testing.T) {
 	f.p.store.Bind("/"+f.p.localPeer+"/system/signature/"+hexOf(g.Hash), forged)
 	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (bad signature bytes)")
 }
+
+// R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): a caller check_permission REFUSES, at a
+// registered handler with a VALID own grant and NO body → 403 capability_denied,
+// never 501. The pair (4′) uses a covered caller, so an early "no body → 501" before
+// check_permission survived every other row on two peers: this row is how it is seen.
+// PLANT: return 501 for a bodiless entity-native handler before checkPermission.
+func TestRlPrimeUncoveredCallerAtBodilessHandlerIsCapabilityDenied(t *testing.T) {
+	f := newRD(t) // default seed policy: the caller is not covered for app/rd-nobody
+	defer f.done()
+	f.entityNative("rd-nobody", "")
+	f.want("app/rd-nobody", "run", 403, "capability_denied", "row R-l′")
+}

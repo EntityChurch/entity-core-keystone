@@ -218,6 +218,12 @@ func TestRfHashFormatsBeforeKeyTypes(t *testing.T) {
 	s, c := f.run("hello", f.helloWith(map[string]cbor.Value{
 		"hash_formats": strList("x"), "key_types": strList("x")}), nil)
 	f.want("hash_formats disjoint AND key_types excludes ours", s, c, 400, "incompatible_hash_format")
+	// Step 7 has TWO arms; the peer_id key type is the other one. Added after a plant
+	// moving only that arm ahead of hash_formats survived on haskell (and would on go).
+	g := newRF(t)
+	s, c = g.run("hello", g.helloWith(map[string]cbor.Value{
+		"hash_formats": strList("x"), "peer_id": cbor.Text(unallocatedKeyPeer)}), nil)
+	g.want("hash_formats disjoint AND peer_id key type unallocated", s, c, 400, "incompatible_hash_format")
 }
 
 // authenticate: state precedes step 4 and §4.6 step 0.

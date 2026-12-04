@@ -93,7 +93,10 @@ func rbIngest(t *testing.T, keyType string) bool {
 	inc := make(Included)
 	inc.Add(signer)
 	inc.Add(sig)
-	p.ingestSignatures(Envelope{Root: target, Included: inc})
+	// The root is a DIFFERENT entity: a signature over the root is the envelope's
+	// own and is not ingested (R-o, 0.8.3.18), which is not what this row asks.
+	root := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("rb-root", cbor.Text(keyType))))
+	p.ingestSignatures(Envelope{Root: root, Included: inc})
 	_, bound := p.store.GetAt("/" + p.localPeer + "/system/signature/" + hexOf(target.Hash))
 	return bound
 }

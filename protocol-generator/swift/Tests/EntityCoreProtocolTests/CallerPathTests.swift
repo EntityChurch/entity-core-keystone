@@ -188,4 +188,52 @@ final class CallerPathTests: XCTestCase {
         let after = listed(try await send(f, op: "get", target: "app/c/", exclude: ["app/c/x"]))
         XCTAssertEqual(after, ["y"], "the request's own resource.exclude did not bind the listing")
     }
+
+    // MARK: - R-n of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 (0.8.3.17) — an AUDIT pin
+
+    // (a) check_path_permission over a NULL authority, and over one that is not a
+    // capability (a `grants` array on another type), DENIES; the same grants in a real
+    // token ALLOW, so the denial is the authority's and not the path's.
+    // PLANT N1: treat a null authority as covering everything (peer-root grants).
+    func testRnNullAuthorityDenies() async throws {
+        let f = try await fixture(["app/a/*"])
+        let p = f.local.peerID, pat = "system/tree", path = "/" + p + "/app/a/x"
+        XCTAssertFalse(Capability.checkPathPermission(operation: "get", path: path, handlerPattern: pat,
+                                                      authority: nil, localPeerID: p), "a null authority was ALLOWED")
+        let notCap = try Model.make(type: "primitive/any", data: .textMap([("grants", .array([treeGrant(["get"], ["app/a/*"])]))]))
+        XCTAssertFalse(Capability.checkPathPermission(operation: "get", path: path, handlerPattern: pat,
+                                                      authority: notCap.entity, localPeerID: p),
+                       "an authority that is not a capability was ALLOWED")
+        XCTAssertTrue(Capability.checkPathPermission(operation: "get", path: path, handlerPattern: pat,
+                                                     authority: f.cap.entity, localPeerID: p),
+                      "ANTECEDENT: a grant over app/a/* refused app/a/x")
+    }
+
+    // (b) the Level-2 property: same caller, no authority over app/a/ — an EXISTING path
+    // and an ABSENT one get byte-identical (status, code). Called on the handler
+    // directly (dispatch's check_permission would refuse first, for an adjacent reason).
+    // PLANT N2: resolve the path's existence before `pathPermitted` (404 for the absent one).
+    func testRnNoExistenceOracle() async throws {
+        let f = try await fixture(["app/c/*"])
+        let p = f.local.peerID
+        let grant = await f.peer.store.getAt(path: Capability.grantPath(localPeerID: p, pattern: "system/tree"))
+        let bound = await f.peer.serveBound(pattern: "/" + p + "/system/tree", handlerGrant: grant)
+        func get(_ target: String) async throws -> (UInt64?, String?) {
+            let exec = try Wire.buildExecute(requestID: "rn", uri: "/" + p + "/system/tree", operation: "get",
+                                             params: try Model.make(type: "system/tree/get-request", fields: []),
+                                             author: client.identityHash, capability: f.cap.hash,
+                                             resourceTargets: [target])
+            let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/tree", suffix: "",
+                                     resourceTarget: Capability.ResourceTarget(targets: [target], exclude: []),
+                                     callerIdentityHash: client.identityHash, callerCapability: f.cap.entity,
+                                     serveBound: bound, outbound: nil)
+            let r = try await f.peer.treeHandler(operation: "get", requestID: "rn", ctx: ctx).entity.data
+            return (r.uintAt("status"), r.mapValue("result")?.mapValue("data")?.textAt("code"))
+        }
+        let present = try await get("app/a/x"), absent = try await get("app/a/never-bound")
+        XCTAssertEqual(present.0, absent.0, "existing \(present), absent \(absent) — the answer depends on existence")
+        XCTAssertEqual(present.1, absent.1, "existing \(present), absent \(absent) — the answer depends on existence")
+        XCTAssertEqual(present.0, 403, "an uncovered path answered \(present)")
+        XCTAssertEqual(present.1, "capability_denied")
+    }
 }

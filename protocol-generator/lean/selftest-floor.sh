@@ -17,9 +17,11 @@
 #   184 = + R-T 14 (0.8.3.20, F91: 6 cases + 1 antecedent, each at check_permission and PD-2).
 #   214 = + R-f′ 30 (§4.7 total refusal order, 0.8.3.14: 1 antecedent + 29; R-i's
 #         unparseable-peer_id row re-pinned 401 → 400, not counted).
+#   223 = + 9 of the 0.8.3.19 sweep: R-m 4 (0.8.3.16 hash_type), R-n 2 (0.8.3.17,
+#         audit), R-o 1 (0.8.3.18), R-l′ 1, R-f′ 1 (the 6+7 double's peer_id arm).
 #
 #   usage: sh selftest-floor.sh <selftest command...>
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-214}"
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-223}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

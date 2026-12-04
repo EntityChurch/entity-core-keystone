@@ -266,10 +266,21 @@ public actor Connection {
         let token = nextToken
         var timer: Task<Void, Never>?
         if let ms = deadlineMs {
-            timer = Task { [weak self] in
-                // `try?`: a cancelled sleep (the reply won) must not expire anything.
-                guard (try? await Task.sleep(nanoseconds: ms &* 1_000_000)) != nil else { return }
-                await self?.expire(requestID, token: token)
+            // The timer is ISOLATED TO THIS ACTOR (it captures `self` strongly, so the
+            // task inherits the actor context; `expire` is called synchronously, which
+            // only compiles because it is). Its first job is therefore enqueued HERE,
+            // before the call suspends, and runs on the actor right after it (R-h′). It
+            // holds the connection only until its sleep ends or is cancelled on return.
+            timer = Task {
+                // `try?`: a cancelled sleep (the reply won) must not expire anything. A 0 ms
+                // deadline (in-process only — the wire's parse refuses 0) does not sleep at
+                // all: the expiry is then the first job on this actor after the call
+                // suspends, which is what lets a test discriminate the registration order
+                // (R-h′ — any registration that is not synchronous loses to it).
+                if ms > 0 {
+                    guard (try? await Task.sleep(nanoseconds: Connection.deadlineNanoseconds(ms))) != nil else { return }
+                }
+                self.expire(requestID, token: token)
             }
         }
         defer { timer?.cancel() }
@@ -281,6 +292,16 @@ public actor Connection {
                 cont.resume(throwing: SocketError.cannotConnect)
             }
         }
+    }
+
+    /// A deadline in milliseconds as the timer's nanoseconds, SATURATING: a value whose
+    /// product overflows UInt64 (above ~1.8e13 ms, ~584 years) sleeps the longest
+    /// representable interval rather than wrapping to a short one (R-h′). `&*` wrapped
+    /// silently until 2026-10-01 — unreachable from the wire (the 600 000 ms ceiling at
+    /// the parse), latent for any in-process caller of `originate`.
+    static func deadlineNanoseconds(_ ms: UInt64) -> UInt64 {
+        let (ns, overflow) = ms.multipliedReportingOverflow(by: 1_000_000)
+        return overflow ? UInt64.max : ns
     }
 
     /// A call's deadline passed: remove ITS entry (only if it is still this call's) and

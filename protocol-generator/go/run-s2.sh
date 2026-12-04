@@ -30,7 +30,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #   83 = + six R-h deadline_ms tests (deadline_test.go).
 #   90 = + seven R-T target-canonicalization tests (target_canonical_test.go, 0.8.3.20).
 #  102 = + twelve R-f′ refusal-order tests (connect_order_test.go, §4.7 at 0.8.3.14).
-FLOOR="${GO_TEST_FLOOR:-102}"
+#  103 = + one R-l′ row (grant_dispatch_test.go): uncovered caller at a bodiless handler is 403.
+#  105 = + two R-n Level-2 pins (level2_test.go, 0.8.3.17).
+#  106 = + one R-o own-signature test (own_signature_test.go, 0.8.3.18).
+#  110 = + four R-m hash_type tests (hash_type_test.go, 0.8.3.16).
+FLOOR="${GO_TEST_FLOOR:-110}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

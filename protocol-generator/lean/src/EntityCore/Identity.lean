@@ -68,6 +68,20 @@ def parsePeerId (pid : String) : Option (Nat × Nat × ByteArray) := do
   let (ht, n2) ← EntityCore.Codec.Varint.varintDecode rest
   pure (kt, ht, rest.extract n2 rest.size)
 
+/-- §1.5's `hash_type` registry allocates `0x00` and `0x01` and nothing else (0.8.3.16).
+This peer implements both for Ed25519 (`0x01` by the R-i carve-out). -/
+def allocatedHashType (ht : Nat) : Bool := ht == 0 || ht == 1
+
+/-- §4.7 step 4's "a `peer_id` that does not decode" (0.8.3.16): not Base58, a truncated
+varint, or a digest of the wrong length for its DECLARED types. Only an allocated
+(`key_type`, `hash_type`) pair declares a length (Ed25519 → 32 under both); an
+unallocated code is not structure but a key-type fact (step 7 / §4.6 step 3's place),
+so it decodes here. -/
+def peerIdDecodes (pid : String) : Option (Nat × Nat × ByteArray) := do
+  let (kt, ht, d) ← parsePeerId pid
+  if kt == 1 && allocatedHashType ht && d.size != 32 then none
+  else pure (kt, ht, d)
+
 /-- The digest of an Ed25519 key under a `hash_type`: identity (`0x00`) is the raw key,
 SHA-256-form (`0x01`) its SHA-256 (§1.5's table). Any other hash_type has none. -/
 def ed25519Digest (hashType : Nat) (publicKey : ByteArray) : Option ByteArray :=

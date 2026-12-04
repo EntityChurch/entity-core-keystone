@@ -59,7 +59,11 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         AND the PD-2 gate. Raise it in the commit that adds checks.
 #   218 = + R-f′ 28 (2026-10-01, spec 0.8.3.14+): §4.7's total connect refusal order and
 #         §4.6 Hardening's nonce consumption (go's connect_order_test.go, 12 scenarios).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-218}"
+#   227 = + 9 (2026-10-01, SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): R-m 4 (hash_type is an
+#         address code, 0.8.3.16), R-n 2 (null authority DENIES; no existence oracle,
+#         0.8.3.17), R-o 1 (the envelope's own signature is not ingested, 0.8.3.18),
+#         R-l′ 1, and R-f′'s second 6+7 double (the peer_id arm of step 7).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-227}"
 
 core() {
   local out

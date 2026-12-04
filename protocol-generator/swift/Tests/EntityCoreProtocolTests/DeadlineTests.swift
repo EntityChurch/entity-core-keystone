@@ -80,6 +80,44 @@ final class DeadlineTests: XCTestCase {
         XCTAssertEqual(left, 0, "an expired call left its pending entry — a late reply would be mis-routed")
     }
 
+    // R-h′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): THE REGISTRATION RACE. The pending entry
+    // is registered on the actor, inside the continuation body, before the call can
+    // suspend — so a deadline that fires at once still finds it. Every other row here
+    // uses ≥ 50 ms, which an async registration hop always beats, so a plant moving the
+    // registration into one SURVIVED them all. A 0 ms timer (reachable in-process; the
+    // wire's parse refuses 0) and a 1 ms timer, many times each, against a remote that
+    // never answers: each must expire, and leave no pending entry.
+    // PLANT H1′ (R-h′; not the H1 above): register via `Task { await self.register(...) }`
+    // from the continuation body — the 0 ms timer then expires an absent entry and the
+    // call hangs; the per-call bound fails it by name (caught at call 0, 3 runs of 3).
+    // The 0 ms arm is what discriminates, and only because the timer is actor-isolated
+    // and skips its sleep at 0: with the earlier `[weak self]` (non-isolated) timer this
+    // row SURVIVED the plant — the hop's job reached the actor before the expiry's.
+    func testImmediateDeadlineStillFindsItsEntry() async throws {
+        let rm = try await Remote(delay: { _, _ in nil })
+        defer { Task { await rm.close() } }
+        for i in 0..<40 {
+            let ms: UInt64 = i % 2 == 0 ? 0 : 1
+            let (r, _) = try await rm.call("rh-imm-\(i)", deadlineMs: ms, within: 2)
+            XCTAssertTrue(isTimeout(r), "call \(i), deadline \(ms) ms: want recvTimeout, got \(r)")
+            let left = await rm.conn.pendingCount
+            XCTAssertEqual(left, 0, "call \(i), deadline \(ms) ms left a pending entry")
+            if !isTimeout(r) || left != 0 { break }
+        }
+    }
+
+    // The ms → ns conversion SATURATES: above ~1.8e13 ms the product overflows UInt64,
+    // and `&*` wrapped it to a SHORT sleep. Unreachable from the wire (600 000 ms ceiling
+    // at the parse); `originate` takes any UInt64 in-process.
+    // PLANT HS (R-h′): restore `ms &* 1_000_000` in `deadlineNanoseconds`.
+    func testDeadlineConversionSaturates() {
+        XCTAssertEqual(Connection.deadlineNanoseconds(250), 250_000_000)
+        XCTAssertEqual(Connection.deadlineNanoseconds(Peer.maxDeadlineMs), Peer.maxDeadlineMs * 1_000_000)
+        let firstOverflow = UInt64.max / 1_000_000 + 1
+        XCTAssertEqual(Connection.deadlineNanoseconds(firstOverflow), UInt64.max, "an overflowing deadline wrapped")
+        XCTAssertEqual(Connection.deadlineNanoseconds(UInt64.max), UInt64.max, "an overflowing deadline wrapped")
+    }
+
     // (2) THE DISCRIMINATOR: two staggered deadlines on ONE connection, the second
     // answered BETWEEN them — the first expires near its own deadline, the second
     // succeeds. PLANT H3: one connection-wide deadline (a single timer, re-armed by each

@@ -435,7 +435,9 @@ def connectHello (peer : Peer) (conn : Conn) (exec : Entity) : IO Outcome := do
     | return err 400 "invalid_request" (some "hello: peer_id absent")
   if (bytesField params "nonce").isNone then
     return err 400 "invalid_request" (some "hello: nonce absent")
-  let some (initiatorKeyType, _, _) := EntityCore.Identity.parsePeerId initiatorPeer
+  -- "Does not decode" includes a digest of the wrong length for its declared types
+  -- (0.8.3.16); an unallocated hash_type DECODES and is step 7.
+  let some (initiatorKeyType, initiatorHashType, _) := EntityCore.Identity.peerIdDecodes initiatorPeer
     | return err 400 "invalid_request" (some "hello: peer_id does not decode")
   -- (5) `protocols` — §8.4's identifiers; every other hello field is defined by the
   -- protocol version, so it is evaluated only once a version is shared.
@@ -445,8 +447,10 @@ def connectHello (peer : Peer) (conn : Conn) (exec : Entity) : IO Outcome := do
   if hashPresent && !hashFormats.contains "ecfv1-sha256" then return err 400 "incompatible_hash_format"
   -- (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
   -- verifiability, the direction that is NOT the array), and the `key_types`
-  -- accept-set, which must hold our own.
-  if initiatorKeyType != 1 then return err 400 "unsupported_key_type"
+  -- accept-set, which must hold our own. A peer_id's code is its key_type AND its
+  -- hash_type (0.8.3.16): an unallocated hash_type is refused here, not at step 4.
+  if initiatorKeyType != 1 || !EntityCore.Identity.allocatedHashType initiatorHashType then
+    return err 400 "unsupported_key_type"
   if keyPresent && !keyTypes.contains "ed25519" then return err 400 "unsupported_key_type"
   conn.helloPeerId.set (some initiatorPeer)
   let nonce ← EntityCore.Net.randomBytes 32
@@ -488,7 +492,7 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
     | return err 400 "invalid_request" (some "authenticate: public_key absent")
   let some keyType := textField auth "key_type"
     | return err 400 "invalid_request" (some "authenticate: key_type absent")
-  let some (pidKeyType, _, _) := EntityCore.Identity.parsePeerId claimedPeer
+  let some (pidKeyType, pidHashType, _) := EntityCore.Identity.peerIdDecodes claimedPeer
     | return err 400 "invalid_request" (some "authenticate: peer_id does not decode")
   -- §4.6 step 0: key-type support, before identity binding — the field, a non-32-byte
   -- key (the Hardening block's one rejection path for a malformed key), and the
@@ -504,6 +508,10 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
                   | none => false
     | none => false
   if !sigOk then return err 401 "authentication_failed"
+  -- §4.6 step 3's place (0.8.3.16): a peer_id whose hash_type is unallocated is a
+  -- key-type fact, refused 400 unsupported_key_type AFTER the signature — so an
+  -- unsigned authenticate carrying it is 401 authentication_failed above.
+  if !EntityCore.Identity.allocatedHashType pidHashType then return err 400 "unsupported_key_type"
   -- §4.6 step 3: identity binding. §4.6 (0.8.2.29): it tests the BINDING, not the
   -- FORM — derived in the hash_type the presented peer_id DECLARES, so a SHA-256-form
   -- peer_id for this very key binds, and identity_mismatch is kept for different key
@@ -1111,11 +1119,14 @@ def typesHandler (_peer : Peer) (exec : Entity) : IO Outcome := do
 def ingestSignatures (peer : Peer) (env : Envelope) : IO Unit := do
   for ke in env.included do
     let e := ke.2
-    -- Skip the EPHEMERAL request signature (the one over this exec): it is unique
-    -- per request and never re-read (chain verification reads sigs from the
-    -- envelope `included`, not the store), so persisting it is an unbounded
-    -- per-request store leak → the §6.11 sustained-load latency runaway. Durable
-    -- chain/cap signatures (which DO persist across requests) still ingest.
+    -- §6.5 (0.8.3.18): a signature whose `target` is the envelope's ROOT is the
+    -- envelope's own signature, and it is neither stored nor bound — in the content
+    -- store and the tree alike. (It was skipped here before the rule as a leak fix:
+    -- unique per request, never re-read, so persisting it grew the store without
+    -- bound — the §6.11 sustained-load runaway.) Every other signature — a chain or
+    -- capability signature in the same envelope — still ingests. This is the ONE
+    -- ingestion path: `dispatch` calls it for a non-connect inbound EXECUTE; nothing
+    -- is ingested from a response.
     let isEphemeral := match bytesField e "target" with | some t => baEq t env.root.hash | none => false
     if e.typ == "system/signature" && !isEphemeral then do
       EntityCore.Store.putEntity peer.store e

@@ -20,8 +20,10 @@ def mkGrant (resIncl : List String) (resExcl : List String) : Value :=
                (.text "exclude", .array (resExcl.map (.text ·)))])]
 
 /-- A token entity carrying one grant. -/
+-- A real `system/capability/token` (it read `system/capability`, a type nothing mints;
+-- it passed only while check_path_permission ignored the authority's type — R-n).
 def tokenWith (grantVals : List Value) : Entity :=
-  make "system/capability" (.map [(.text "grants", .array grantVals)])
+  make "system/capability/token" (.map [(.text "grants", .array grantVals)])
 
 def cases : List (String × Bool × Bool) := [
   -- (name, got, expect)
@@ -1249,6 +1251,8 @@ def riCases : IO (List (String × Bool × Bool)) := do
 --   F2 hello: structure before state                    → "R-f′ (3+4)"
 --   F3 hello: hash_formats before protocols (swap 5/6)  → "R-f′ (5+6)"
 --   F4 hello: key types before hash_formats (swap 6/7)  → "R-f′ (6+7)"
+--   F4b hello: ONLY the peer_id key-type arm of step 7 ahead of hash_formats
+--                                                       → "R-f′ (6+7′)"
 --   F5 hello: protocols before structure (swap 4/5)     → "R-f′ (4+5)"
 --   F6 a refused authenticate leaves the nonce live     → "R-f′ consumed"
 --   F7 authenticate: structure before state             → "R-f′ authenticate (3)"
@@ -1342,6 +1346,9 @@ def rfCases : IO (List (String × Bool × Bool)) := do
   let d45 ← rfFresh peer [("protocols", strs ["entity-core/9"])] ["peer_id"]
   let d56 ← rfFresh peer [("protocols", strs ["entity-core/9"]), ("hash_formats", strs ["x"])]
   let d67 ← rfFresh peer [("hash_formats", strs ["x"]), ("key_types", strs ["x"])]
+  -- Step 7 has TWO arms; d67 fails only the accept-set. This one fails the OTHER arm,
+  -- the peer_id's key type (a plant moving only that arm survived haskell's d67).
+  let d67b ← rfFresh peer [("hash_formats", strs ["x"]), ("peer_id", .text unalloc)]
   -- authenticate: state precedes structure and §4.6 step 0.
   let a3 ← rfAuth peer (← EntityCore.Peer.Conn.new) true [("key_type", .text "x")] ["public_key"]
   -- authenticate structure, unsigned (an absent field AND a bad signature → 400).
@@ -1380,6 +1387,8 @@ def rfCases : IO (List (String × Bool × Bool)) := do
       d56 == (400, "incompatible_protocol"), true),
     ("R-f′ (6+7) hash_formats disjoint AND key_types excludes ours -> 400 incompatible_hash_format",
       d67 == (400, "incompatible_hash_format"), true),
+    ("R-f′ (6+7′) hash_formats disjoint AND peer_id key type 0x7f -> 400 incompatible_hash_format",
+      d67b == (400, "incompatible_hash_format"), true),
     ("R-f′ authenticate (3) pre-hello, bad key_type AND public_key absent -> 401 invalid_nonce",
       a3 == (401, "invalid_nonce"), true) ] ++ authRows ++ [
     ("R-f′ consumed: unsigned authenticate -> 401 authentication_failed",
@@ -1440,12 +1449,94 @@ def rlCases : IO (List (String × Bool × Bool)) := do
   -- PLANT L1: test the operation's existence before check_permission.
   let outside ← rdSend p [gV ["system/tree"] ["*", "/*/*"] ["get"]] "system/tree" "frobnicate"
   let inside ← rdSend p [gV ["system/tree"] ["*", "/*/*"] ["frobnicate"]] "system/tree" "frobnicate"
+  -- R-l′ (stress test, 2026-10-01): R-l drives only system/tree, and R-d (4′) uses a
+  -- COVERED caller. A caller check_permission refuses, at a registered handler with a
+  -- VALID own grant and NO body. PLANT L1′: answer 501 for a bodiless handler before
+  -- check_permission.
+  let pl ← rdPeer
+  let _ ← registerDemo pl "app/rl-nobody"
+  let nobody ← rdSend pl EntityCore.Peer.discoveryFloor "app/rl-nobody" "run"
   pure [
+    ("R-l′: uncovered caller at a bodiless handler WITH a valid own grant -> 403 capability_denied, never 501",
+      nobody == (403, "capability_denied"), true),
     ("R-l: an unimplemented op OUTSIDE the caller's grant -> 403 capability_denied, never 501",
       outside == (403, "capability_denied"), true),
     ("R-l antecedent: the same op INSIDE the grant -> 501 unsupported_operation",
       inside == (501, "unsupported_operation"), true)
   ]
+
+-- ── R-m: a peer_id's code is its key_type AND its hash_type (0.8.3.16) ──────────
+-- §1.5 allocates hash_type 0x00 and 0x01 only; any other is 400 unsupported_key_type —
+-- at §4.7 step 7 for hello, at §4.6 step 3's place (AFTER the signature) for
+-- authenticate. 400 invalid_request is kept for a peer_id that does not decode,
+-- including a digest of the wrong length for its declared types. Mirrors go's
+-- hash_type_test.go. PLANTS:
+--   M1 accept any hash_type that parses            → "R-m hello", "R-m authenticate signed"
+--   M2 refuse the hash_type at authenticate step 0 → "R-m authenticate unsigned"
+--   M3 drop the digest-length check                → "R-m digest length"
+def rmCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let ht7f := EntityCore.PeerId.formatPeerId 1 0x7f clientSelf.publicKey
+  let h ← rfFresh peer [("peer_id", .text ht7f)]
+  let (cS, _) ← rfHalfOpen peer
+  let aS ← rfAuth peer cS true [("peer_id", .text ht7f)]
+  let (cU, _) ← rfHalfOpen peer
+  let aU ← rfAuth peer cU false [("peer_id", .text ht7f)]
+  let short := EntityCore.PeerId.formatPeerId 1 0 (ByteArray.mk (Array.replicate 31 0))
+  let d ← rfFresh peer [("peer_id", .text short)]
+  pure [
+    ("R-m hello: peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7)",
+      h == (400, "unsupported_key_type"), true),
+    ("R-m authenticate signed: peer_id hash_type 0x7f -> 400 unsupported_key_type (§4.6 step 3's place)",
+      aS == (400, "unsupported_key_type"), true),
+    ("R-m authenticate unsigned: peer_id hash_type 0x7f -> 401 authentication_failed (signature first)",
+      aU == (401, "authentication_failed"), true),
+    ("R-m digest length: hello peer_id with a 31-byte identity digest -> 400 invalid_request (step 4)",
+      d == (400, "invalid_request"), true) ]
+
+-- ── R-n: check_path_permission on a null/non-capability authority DENIES; the
+-- Level-2 property (§6.3, 0.8.3.17). AUDIT: no code change; these rows pin it.
+-- PLANTS:
+--   N1 a null/undecodable authority covers everything (peer-root) → "R-n (a)"
+--   N1b drop the capability-type check in checkPathPermission       → "R-n (a)" (its non-capability
+--       authority carries a COVERING grants array, so only the type can refuse it)
+--   N2 resolve the path's existence before check_caller_path       → "R-n (b)"
+def rnCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let pat := "system/tree"
+  let path := localAbs peer "app/a/x"
+  let nullA := checkPathPermission peer.localPeer "get" path default pat
+  let notCap := checkPathPermission peer.localPeer "get" path
+    (make "primitive/any" (.map [(.text "grants", .array [gV ["system/tree"] ["app/a/*"] ["get"]])])) pat
+  let realCap := checkPathPermission peer.localPeer "get" path (tokenWith [gV ["system/tree"] ["app/a/*"] ["get"]]) pat
+  -- (b) same caller, no authority over app/a/: an EXISTING path and an ABSENT one.
+  let f ← newRA ["get"] ["app/c/*"]
+  let present := outcomeAnswer (← f.get "app/a/x")
+  let absent := outcomeAnswer (← f.get "app/a/never-bound")
+  pure [
+    ("R-n (a): a null and a non-capability authority DENY (a real grant over the path ALLOWS)",
+      !nullA && !notCap && realCap, true),
+    ("R-n (b): uncovered EXISTING and ABSENT paths answer byte-identical 403 capability_denied",
+      present == absent && present == (403, "capability_denied"), true) ]
+
+-- ── R-o: the envelope's own signature is not ingested (§6.5, 0.8.3.18) ─────────
+-- One ingestion path exists (`ingestSignatures`, inbound non-connect EXECUTE); nothing
+-- is ingested from a response. PLANT O1: ingest every signature → "R-o".
+def roCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let signer := peerEntityAs peer.identity.publicKey "ed25519"
+  let root := make "primitive/any" (.map [(.text "ro", .text "root")])
+  let capTok := make "system/capability/token" (.map [(.text "grants", .array [])])
+  let own := signAs peer root signer
+  let capSig := signAs peer capTok signer
+  EntityCore.Peer.ingestSignatures peer
+    { root, included := [(signer.hash, signer), (own.hash, own), (capSig.hash, capSig)] }
+  let ownBound := (← EntityCore.Store.getAt peer.store (localAbs peer ("system/signature/" ++ hex root.hash))).isSome
+  let ownStored := (← EntityCore.Store.getByHash peer.store own.hash).isSome
+  let capBound := (← EntityCore.Store.getAt peer.store (localAbs peer ("system/signature/" ++ hex capTok.hash))).isSome
+  pure [
+    ("R-o: the envelope's own signature is neither bound nor stored; a capability signature in it IS bound",
+      !ownBound && !ownStored && capBound, true) ]
 
 -- ── live-loopback helpers (R-h, R-j) ─────────────────────────────────────────
 -- EVERY CALL BELOW THAT COULD HANG IS BOUNDED (the go vanguard's lesson: an unbounded
@@ -1660,7 +1751,11 @@ def main : IO Unit := do
   let rhh ← rhHandler
   let rj ← rjCases
   let rf ← rfCases
+  let rm ← rmCases
+  let rn ← rnCases
+  let ro ← roCases
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ rt ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
+    ++ rm ++ rn ++ ro
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

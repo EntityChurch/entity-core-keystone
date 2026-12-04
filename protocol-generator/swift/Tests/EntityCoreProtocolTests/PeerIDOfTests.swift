@@ -125,7 +125,10 @@ final class PeerIDOfTests: XCTestCase {
         let signer = peerEntity(key.publicKey, keyType)
         let target = try Model.make(type: "primitive/any", fields: [("rb", .text(keyType))])
         let sig = try sign(key, target.hash, as: signer)
-        await peer.ingestSignatures(Envelope(root: target.entity,
+        // The root is a SEPARATE entity: a signature over the envelope's own root is not
+        // ingested at all (R-o, §6.5 0.8.3.18), so it cannot carry this row.
+        let root = try Model.make(type: "primitive/any", fields: [("rb-root", .text(keyType))])
+        await peer.ingestSignatures(Envelope(root: root.entity,
                                              included: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity]))
         return await peer.store.isBound(path: "/" + key.peerID + "/system/signature/" + Hex.encode(target.hash))
     }

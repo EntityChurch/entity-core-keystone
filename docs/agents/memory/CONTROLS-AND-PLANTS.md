@@ -635,3 +635,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   failure in `sevdiff.py` and asserts a non-zero denominator for that reason. **The tool existed and the habit
   routed around it.** Enforcement point: certify a sweep's "moved N" only with `tools/sweep-verify.py`
   (`--pinned <peer>`, `--candidate <json>`), never with an inline diff.
+- **A REFUSAL ROW THAT REFUSES FOR A DIFFERENT REASON THAN THE ARM UNDER TEST CERTIFIES NOTHING ABOUT THAT ARM — three shapes in one day, so a DISCIPLINE CANDIDATE** 2026-10-01, the 0.8.3.19 sweep on M1:
+  (1) R-T: deny-only cases could not see the scope-embedded arm, because the fail-closed arm denied anyway (entry above).
+  (2) R-f′: the 6+7 double failed only step 7's `key_types` arm, so a plant moving the OTHER arm (the `peer_id`'s key
+  type) survived on haskell, and would have on go. (3) R-n: the "non-capability authority" fixture carried `grants`
+  as TEXT, so it was refused by parsing. A non-capability entity with a covering grants ARRAY was ALLOWED by
+  `check_path_permission` on go, lean and ocaml, and by an unchecked helper on swift. haskell's porter found it by
+  building the fixture properly; lean's test helper `tokenWith` had even minted a `system/capability` (a type nothing
+  mints) and passed. **Rule: for every refusal row, name the ONE arm it reaches and make the input pass every other
+  arm.** For a multi-arm step, that means one row per arm. For a type check, the fixture is otherwise valid. **Enforcement
+  point (candidate):** each recipe rule lists one plant PER ARM, and a plant that survives adds the row that isolates
+  its arm (R-T case 6, the R-f′ F4b row, the R-n N1b fixture). Not yet a gate; ratify it with a checker over the
+  recipes' plant lists, or remove it within a release cycle.

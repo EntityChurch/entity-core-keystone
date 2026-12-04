@@ -372,7 +372,7 @@ connectHandler p conn exec included = do
           hashFormats = arr "hash_formats"
           keyTypes = arr "key_types"
           pid = textField params "peer_id"
-          parsed = pid >>= either (const Nothing) Just . parsePeerId . TE.encodeUtf8
+          parsed = pid >>= peerIdDecodes
           lacks v = \case ArrOk l -> v `notElem` l; _ -> False
           invalid what = errMsg 400 "invalid_request" ("hello: " <> what)
        in listToMaybe . catMaybes $
@@ -397,8 +397,11 @@ connectHandler p conn exec included = do
               errOc 400 "incompatible_hash_format" <$ guard (lacks "ecfv1-sha256" hashFormats)
             , -- (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
               -- verifiability — the initiator's own key type rides in its peer_id,
-              -- not in the accept-set), and the key_types accept-set itself.
+              -- not in the accept-set), and the key_types accept-set itself. A
+              -- peer_id's code is its key_type AND its hash_type (R-m, 0.8.3.16): an
+              -- unallocated hash_type is a key-type fact, not structure.
               errOc 400 "unsupported_key_type" <$ guard (fmap pidKeyType parsed /= Just 0x01)
+            , errOc 400 "unsupported_key_type" <$ guard (maybe False (not . allocatedHashType . pidHashType) parsed)
             , errOc 400 "unsupported_key_type" <$ guard (lacks "ed25519" keyTypes)
             ]
 
@@ -430,6 +433,10 @@ connectHandler p conn exec included = do
               | echoed /= issued -> pure (errOc 401 "invalid_nonce")
               -- §4.6 step 2: proof of possession.
               | not (sigOk publicKey) -> pure (errOc 401 "authentication_failed")
+              -- §4.6 step 3's place (R-m, 0.8.3.16): a peer_id whose hash_type is
+              -- unallocated is a key-type fact, refused AFTER the signature — an
+              -- unsigned authenticate carrying one is 401 at step 2 above.
+              | not (allocatedHashType (pidHashType parts)) -> pure (errOc 400 "unsupported_key_type")
               | otherwise -> bindAndAccept claimed publicKey
 
     -- (4) STRUCTURE — every declared field of the authenticate entity present and
@@ -442,7 +449,7 @@ connectHandler p conn exec included = do
       echoed <- need "nonce" (bytesField auth "nonce")
       publicKey <- need "public_key" (bytesField auth "public_key")
       kt <- need "key_type" (textField auth "key_type")
-      parts <- either (const (Left (invalid "peer_id does not decode"))) Right (parsePeerId (TE.encodeUtf8 claimed))
+      parts <- maybe (Left (invalid "peer_id does not decode")) Right (peerIdDecodes claimed)
       Right (claimed, echoed, publicKey, kt, parts)
 
     sigOk publicKey = case entityField exec "params" of
@@ -485,6 +492,27 @@ connectHandler p conn exec included = do
                 , (entHash sgn, sgn)
                 ]
                 grantResult
+
+-- | §1.5's @hash_type@ registry allocates @0x00@ and @0x01@ and nothing else
+-- (0.8.3.16, R-m). This peer implements both for Ed25519 (0x01 by the R-i
+-- binding-not-form carve-out).
+allocatedHashType :: Integer -> Bool
+allocatedHashType h = h == 0x00 || h == 0x01
+
+-- | §4.7 step 4's "a @peer_id@ that does not decode" (0.8.3.16): not Base58, a
+-- truncated varint, or a digest of the WRONG LENGTH FOR ITS DECLARED TYPES. An
+-- allocated (key_type, hash_type) pair declares a length (Ed25519 under either
+-- allocated hash_type: 32); an unallocated hash_type declares none, so it decodes
+-- and is refused later as a key-type fact (step 7 / §4.6 step 3's place).
+peerIdDecodes :: Text -> Maybe PeerIdParts
+peerIdDecodes s = case parsePeerId (TE.encodeUtf8 s) of
+  Left _ -> Nothing
+  Right parts
+    | pidKeyType parts == 0x01
+    , allocatedHashType (pidHashType parts)
+    , BS.length (pidDigest parts) /= 32 ->
+        Nothing
+    | otherwise -> Just parts
 
 -- | A negotiated hello list: absent, present and a text array, or present and
 -- not of its declared type (§4.7 step 4).
@@ -1269,7 +1297,10 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded know
 ingestSignatures :: Peer -> Envelope -> IO ()
 ingestSignatures p env =
   forM_ (envIncluded env) $ \(_, e) ->
-    when (entType e == "system/signature") $ do
+    -- R-o (0.8.3.18): the envelope's OWN signature — one whose target is the
+    -- root's content_hash — is skipped: not stored, not bound. Every other
+    -- signature (a capability's, carried in the same envelope) is ingested.
+    when (entType e == "system/signature" && bytesField e "target" /= Just (entHash (envRoot env))) $ do
       Store.putEntity (peerStore p) e
       case bytesField e "signer" of
         Just signerH -> case includedGet env signerH of

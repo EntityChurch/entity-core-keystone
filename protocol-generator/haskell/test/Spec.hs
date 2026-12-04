@@ -8,6 +8,9 @@ import qualified ConformanceSpec
 import qualified ConnectOrderSpec
 import qualified GrantDispatchSpec
 import qualified HashFormatSpec
+import qualified HashTypeSpec
+import qualified Level2Spec
+import qualified OwnSignatureSpec
 import qualified MultiSigSpec
 import qualified PD2Spec
 import qualified PeerIdOfSpec
@@ -41,3 +44,6 @@ main = hspec $ do
   TagAndOrderSpec.spec
   LiveSpec.spec
   ConnectOrderSpec.spec
+  HashTypeSpec.spec
+  Level2Spec.spec
+  OwnSignatureSpec.spec

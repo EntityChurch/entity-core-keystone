@@ -143,6 +143,18 @@ final class GrantDispatchTests: XCTestCase {
                      403, "permission_denied", "row 4")
     }
 
+    // R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): a caller check_permission REFUSES, at a
+    // registered handler with a VALID own grant and NO body → 403 capability_denied,
+    // never 501. Row (4) uses a covered caller, so it cannot see an early-501 that still
+    // runs after the grant check. PLANT L1: answer 501 for a bodiless handler before
+    // check_permission.
+    func testRlPrimeUncoveredCallerAtBodilessHandlerIsCapabilityDenied() async throws {
+        let p = try await peer()
+        try await registerNoBody(p, "app/rd-nobody")
+        assertAnswer(try await send(p, "app/rd-nobody", "run", try cap(["system/tree"], ["get"])),
+                     403, "capability_denied", "row R-l′")
+    }
+
     // (4′) antecedent of (4): grant present, no body → 501 unsupported_operation.
     // PLANT: answer the no-body arm with 404 handler_not_found.
     func testNoBodyIsUnsupportedOperation() async throws {

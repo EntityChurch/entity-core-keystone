@@ -244,11 +244,25 @@ let text_array (params : Model.entity) (key : string) =
       `List (List.filter_map (function Cbor.Text s -> Some s | _ -> None) l)
   | Some _ -> `Mistyped
 
-(* A peer_id DECODES when its Base58 body and both varints parse (§1.5). A decoded id
-   naming an unallocated key type is NOT a decode failure — that is step 7 / §4.6
-   step 0, a different row with a different code. *)
+(* [allocated_hash_type] — §1.5's hash_type registry allocates 0x00 and 0x01 and
+   nothing else (0.8.3.16, R-m of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19). This peer
+   implements both for Ed25519 (0x01 by the R-i carve-out). A peer_id's code is its
+   key_type AND its hash_type: any other hash_type is 400 unsupported_key_type. *)
+let allocated_hash_type (h : int) : bool = h = 0x00 || h = 0x01
+
+(* A peer_id DECODES when its Base58 body and both varints parse (§1.5), AND its
+   digest has the length its declared types fix: an allocated (Ed25519, allocated
+   hash_type) pair declares 32 bytes, so "a digest of the wrong length for its declared
+   types" is §4.7 step 4's "does not decode" (0.8.3.16). An unallocated pair declares
+   no length. A decoded id naming an unallocated key type or hash_type is NOT a decode
+   failure — that is step 7 / §4.6 step 0 / step 3's place, a different row with a
+   different code. *)
 let decode_peer_id (s : string) : Peer_id.components option =
-  try Some (Peer_id.parse s) with _ -> None
+  match Peer_id.parse s with
+  | exception _ -> None
+  | { Peer_id.key_type = 0x01; hash_type; digest }
+    when allocated_hash_type hash_type && String.length digest <> 32 -> None
+  | c -> Some c
 
 let params_of (exec : Model.entity) : Model.entity option =
   try entity_field exec "params" with _ -> None
@@ -307,8 +321,10 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                   err 400 "incompatible_hash_format"
                 (* (7) key types: the key type the peer_id encodes (§4.5 mutual
                    verifiability, the direction that is NOT the array), then the
-                   key_types accept-set (our own key type must be in it). *)
-                else if parsed.Peer_id.key_type <> 0x01 then err 400 "unsupported_key_type"
+                   key_types accept-set (our own key type must be in it).
+                   A peer_id's code is its key_type AND its hash_type (0.8.3.16). *)
+                else if parsed.Peer_id.key_type <> 0x01 || not (allocated_hash_type parsed.Peer_id.hash_type) then
+                  err 400 "unsupported_key_type"
                 else if (match kts with `List l -> not (List.mem "ed25519" l) | _ -> false) then
                   err 400 "unsupported_key_type"
                 else begin
@@ -384,6 +400,10 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                    lookup uses. *)
                 let canonical = Identity.binds_peer_id claimed_peer public_key in
                 if not sig_ok then err 401 "authentication_failed"
+                (* §4.6 step 3's place: a peer_id whose hash_type is unallocated is a
+                   key-type fact, 400 unsupported_key_type, AFTER the signature -- an
+                   unsigned authenticate carrying it is 401 above (0.8.3.16). *)
+                else if not (allocated_hash_type parsed.Peer_id.hash_type) then err 400 "unsupported_key_type"
                 else if canonical = None then err 401 "identity_mismatch"
                 (* hello vs authenticate, compared CANONICALLY: a hello in one
                    well-formed spelling and an authenticate in another, for the same

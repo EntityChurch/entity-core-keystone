@@ -11,9 +11,16 @@
 //   F2 hello: structure before state                    → testStateBeforeStructure
 //   F3 hello: hash_formats before protocols (swap 5/6)  → testProtocolsBeforeHashFormats
 //   F4 hello: key types before hash_formats (swap 6/7)  → testHashFormatsBeforeKeyTypes
+//   F4b hello: ONLY the peer_id key-type arm of step 7 ahead of hash_formats
+//                                                       → testHashFormatsBeforeKeyTypes (2nd input)
 //   F5 hello: protocols before structure (swap 4/5)     → testStructureBeforeProtocols
 //   F6 a refused authenticate leaves the nonce live     → testRefusedAuthenticateConsumesTheNonce
 //   F7 authenticate: structure before state             → testAuthenticateStateBeforeEverything
+//
+// R-m (0.8.3.16) rows are at the end — a peer_id's code is its key_type AND its hash_type:
+//   M1 accept any hash_type that parses                 → testRmUnallocatedHashType{AtHello,AtAuthenticate}
+//   M2 refuse the hash_type at authenticate step 0      → testRmAuthenticateHashTypeAfterSignature
+//   M3 drop the digest-length check                     → testRmWrongDigestLengthIsStructure
 
 import XCTest
 import Foundation
@@ -189,12 +196,19 @@ final class ConnectOrderTests: XCTestCase {
              400, "incompatible_protocol")
     }
 
-    // 6+7.
+    // 6+7. Step 7 has TWO arms — the key_types accept-set AND the key type the hello's
+    // peer_id encodes — and the double drives BOTH: a plant moving only the peer_id arm
+    // ahead of hash_formats (F4b) survives an input that fails only the accept-set.
     func testHashFormatsBeforeKeyTypes() async throws {
         let f = try await fixture()
         want("hash_formats disjoint AND key_types excludes ours",
              try await run(f, "hello", try helloWith(f, set: [
                 "hash_formats": .array([.text("x")]), "key_types": .array([.text("x")])])),
+             400, "incompatible_hash_format")
+        let g = try await fixture()
+        want("hash_formats disjoint AND peer_id names an unallocated key type",
+             try await run(g, "hello", try helloWith(g, set: [
+                "hash_formats": .array([.text("x")]), "peer_id": .text(Self.unallocatedKeyPeer)])),
              400, "incompatible_hash_format")
     }
 
@@ -226,5 +240,51 @@ final class ConnectOrderTests: XCTestCase {
         let (a2, inc2) = try authWith(f, sign: true)   // f.issued is unchanged: the same nonce
         want("second authenticate, correct nonce", try await run(f, "authenticate", a2, included: inc2), 401, "invalid_nonce")
         want("hello after the nonce was consumed", try await run(f, "hello", try helloWith(f)), 409, "connection_sequence_error")
+    }
+
+    // MARK: - R-m (0.8.3.16): a peer_id's hash_type is an address code
+
+    /// This fixture's own key, spelled with hash_type `h` and the raw key as digest.
+    func hashTypeForm(_ f: Fixture, _ h: UInt64) -> String {
+        PeerID(keyType: 0x01, hashType: h, digest: f.me.publicKey).format()
+    }
+
+    // hello: an unallocated hash_type decodes (32 bytes is not a length it declares) and
+    // is refused at step 7. PLANT M1: accept any hash_type that parses.
+    func testRmUnallocatedHashTypeAtHello() async throws {
+        let f = try await fixture()
+        want("hello peer_id hash_type 0x7f",
+             try await run(f, "hello", try helloWith(f, set: ["peer_id": .text(hashTypeForm(f, 0x7F))])),
+             400, "unsupported_key_type")
+    }
+
+    // authenticate, SIGNED: refused at §4.6 step 3's place. PLANT M1 (it then reaches
+    // the binding and answers 401 identity_mismatch).
+    func testRmUnallocatedHashTypeAtAuthenticate() async throws {
+        let f = try await fixture()
+        try await hello(f)
+        let (a, inc) = try authWith(f, sign: true, set: ["peer_id": .text(hashTypeForm(f, 0x7F))])
+        want("signed authenticate, peer_id hash_type 0x7f", try await run(f, "authenticate", a, included: inc),
+             400, "unsupported_key_type")
+    }
+
+    // The hash_type fact sits AFTER the signature: an UNSIGNED authenticate carrying it
+    // is refused at step 2. PLANT M2: refuse the hash_type at §4.6 step 0.
+    func testRmAuthenticateHashTypeAfterSignature() async throws {
+        let f = try await fixture()
+        try await hello(f)
+        let (a, inc) = try authWith(f, sign: false, set: ["peer_id": .text(hashTypeForm(f, 0x7F))])
+        want("unsigned authenticate, peer_id hash_type 0x7f", try await run(f, "authenticate", a, included: inc),
+             401, "authentication_failed")
+    }
+
+    // A digest of the wrong length for its DECLARED (allocated) types does not decode:
+    // step 4, 400 invalid_request. PLANT M3: drop the digest-length check (the hello is
+    // then accepted, 200).
+    func testRmWrongDigestLengthIsStructure() async throws {
+        let f = try await fixture()
+        let short = PeerID(keyType: 0x01, hashType: 0x00, digest: [UInt8](repeating: 0x11, count: 31)).format()
+        want("hello peer_id with a 31-byte identity digest",
+             try await run(f, "hello", try helloWith(f, set: ["peer_id": .text(short)])), 400, "invalid_request")
     }
 }

@@ -686,8 +686,12 @@ tree paths) and DENIES every path, which is what that note says it should: `any`
 over an empty include list is false. A malformed path canonicalizes to the sentinel,
 which matches no grant (§5.4), so it falls through to DENY rather than being matched
 against anything. -/
+/- §6.3 (0.8.3.17): an authority that is null or not decodable as a capability DENIES.
+A non-capability entity carrying a covering `grants` array is not authority — the type is
+the test, the field alone is not (found on haskell; go and lean had the same gap). -/
 def checkPathPermission (localPeer operation path : String) (token : Entity)
     (handlerPattern : String) : Bool :=
+  token.typ == "system/capability/token" &&
   (grantsOfToken token).any (fun g =>
     matchesScope localPeer handlerPattern g.handlers .path
     && matchesScope localPeer operation g.operations .id

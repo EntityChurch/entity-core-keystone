@@ -63,6 +63,22 @@ the nonce is consumed). **Step 4 reads the TYPE DEFINITION's required fields**, 
 `authenticate` with `public_key` or `key_type` absent is now `400 invalid_request` (was 401 / ignored). Tests:
 `src/peer/connect_order_test.go` (12); plants F1–F7 named in its header, all caught.
 
+**SITES — the other four (ported 2026-10-01, plants F1–F7 by each porter, suites re-run by the coordinator):**
+haskell `connectHandler`/`helloOp`/`helloRefusal`/`authenticateOp` + `Conn.connHelloDone` in `src/EntityCore/Peer.hs`
+(`test/ConnectOrderSpec.hs`); lean `connectHandler`/`connectHello`/`connectAuthenticate` + `Conn.helloDone` in
+`Peer.lean`; ocaml `connect_handler` + `conn.hello_done` in `src/peer.ml` (`m1_rules.ml` `r_f`); swift
+`handleConnect`/`connectHello`/`connectAuthenticate` in `PeerHandlers.swift`, and `Peer.dispatchInner` no longer
+pre-empts an established connection's connect EXECUTE (it hid step 2 behind state). **swift's outbound client hello
+sent only `peer_id` and `protocols`** — it now sends all six fields, or every swift dial would be refused at step 4.
+Four older rows flipped with the rule, each by text: an undecodable `authenticate` `peer_id` is `400
+invalid_request` at step 4, no longer `401 identity_mismatch`.
+⚠ **Step 7 has TWO arms (the `peer_id`'s key type and the `key_types` accept-set), and the 6+7 double must drive
+BOTH.** haskell's plant moving only the `peer_id` arm ahead of `hash_formats` SURVIVED a double that failed only
+the accept-set; go had the same gap and now carries the second input (plant F4b, caught). lean, ocaml and swift
+owe the same row.
+**Open, not ours to decide:** the `hello` type declares `timestamp` required and §4.7 step 4 says *"a required field
+absent"*; no peer refuses a hello without one, and §4.6 calls it informational. Routed as a question.
+
 **CANDIDATE MOVERS:** `connect_unknown_operation`, `connect_unknown_operation_established` go FAIL → PASS. Those
 are the only two FAILs every M1 peer shows at cand2 (`344P/336W/2F/114S`, measured 2026-10-01).
 
@@ -78,6 +94,15 @@ only where something resolves it.
 same code in a grant's `grantee` → refused where verification resolves it. An opaque hash in `data` → **not**
 refused. PLANT: accept any `hash_type` that parses.
 
+**`.16`'s text is sharper than the RULE above, and governs:** `hash_type` allocates `0x00` and `0x01` only. The refusal
+sits at step 7 for `hello` and at **§4.6 step 3's place** for `authenticate` — AFTER the signature, not at step 0 (an
+unsigned authenticate carrying it is `401 authentication_failed`). And `400 invalid_request` keeps *"a digest of the
+wrong length for its declared types"*: an allocated pair declares a length (Ed25519: 32), an unallocated one does
+not. **SITES — go (2026-10-01):** `peerIDDecodes` + `allocatedHashType` in `src/peer/handlers.go`, used at hello step
+4/7 and authenticate step 4/step-3's-place; `canonicalPeerID` already refuses any other hash_type. Tests
+`hash_type_test.go` (4), plants M1 (accept any) · M2 (refuse at step 0) · M3 (drop the length check) all caught.
+**Not driven:** the grant `grantee`/`granter` and opaque-`data` rows (those are content-hash format codes, §1.2).
+
 ### R-n — `check_path_permission` on a null or undecodable authority DENIES; the Level-2 property (`.17`)
 
 **RULE.** (a) `if authority is null or not decodable as a capability: return DENY`. (b) **For a path the caller
@@ -91,6 +116,17 @@ Plant: check existence first. A null authority → DENY. Plant: treat null as pe
 **AUDIT, not a rewrite:** R-a already moved row 1 to `check_caller_path`. This is a test pin on the null arm and
 an existence-oracle row.
 
+**SITES — go (2026-10-01): audit, no code change.** `checkPathPermission` over a null or non-capability token
+iterates no grants and DENIES; tree `get` runs `callerPathAllowed` before `GetAt`. Tests `level2_test.go` (2):
+plants N1 (null authority covers all) and N2 (resolve existence first) caught.
+⚠ **CORRECTED the same day — it was NOT "audit, no code change" on four of five.** The non-capability row's fixture
+carried `grants` as TEXT, so parsing refused it. With a covering grants ARRAY, a `primitive/any` was ALLOWED by
+`check_path_permission` on go, lean and ocaml, and by swift's `grants(of:)`. haskell's porter found it. All five now
+require `system/capability/token`, each row uses a covering-array fixture, and plant **N1b** (drop the type check) is
+caught on every peer. lean's test helper `tokenWith` minted `system/capability`, a type nothing mints, and is fixed.
+Not wire-reachable on any of them (a caller capability is a verified token before it gets here). It is still the text's
+DENY, and it is now pinned.
+
 ### R-o — the envelope's own signature is not ingested (`.18`)
 
 **RULE.** In §6.5 ingestion, skip a signature in `included` whose `target` is the envelope's **root**
@@ -101,12 +137,23 @@ ingested as before.
 capability signature carried in the same envelope IS bound. PLANT: ingest everything. Check the
 response-ingestion path too: the outbound reentry leg receives an EXECUTE_RESPONSE.
 
+**SITES — go (2026-10-01):** the skip in `ingestSignatures` (`src/peer/peer.go`). go ingests from ONE path, the inbound
+request; it ingests nothing from a response, so the response arm has no site. ⚠ **That is a separate, older gap:**
+§6.5 (0.8.2.19) binds signatures from EVERY received envelope, `EXECUTE_RESPONSE` and connect responses included.
+Not R-o's, not fixed here, cohort status unknown — an item for the next recipe. `peer_id_of_test.go`'s `rbIngest`
+now uses a different root (its signature had been the envelope's own). Test `own_signature_test.go`, plant O1
+caught.
+
 ### R-l′ — the discriminating row R-l never listed (stress test, 2026-10-01)
 
 An independent plant survived on **ocaml and lean** (and on haskell and swift the early-501 plant was caught by
 ONE R-d row only): return `501` for a bodiless dynamic handler with a **valid own grant** *before* `check_permission`. R-l's rows drive only `system/tree`, and R-d's no-body row uses a covered caller.
 **Row:** a caller that `check_permission` refuses → a registered handler with a valid grant and no body →
 **`403 capability_denied`**, never `501`. Add this row on every peer. Its absence is how the plant survived.
+
+**SITES — go (2026-10-01): no code change** (`runChain` already checks the body after `checkPermission` and the
+grant). Row `TestRlPrimeUncoveredCallerAtBodilessHandlerIsCapabilityDenied`; the early-501 plant is caught by it AND
+by R-d's `TestRdNoGrantAndNoBodyIsPermissionDenied` on go.
 
 ### R-T — the target peer is form-canonicalized before the `peers` match (`.20`; register `F91`)
 
@@ -197,6 +244,17 @@ the suite is 50 ms. Add a row with a deadline of ~1 ms (and 0-delay timer) that 
 entry left. Same row on every peer whose registration is not obviously synchronous. Also swift's
 `ms &* 1_000_000` wraps silently above ~1.8e13 ms — unreachable from the wire (600 000 ms ceiling at the parse),
 latent for any in-process caller: use a trapping multiply or a guard.
+
+**go: not owed** — `outboundWithin` registers the pending entry under the lock before the write, so no
+async hop exists to race.
+**swift (2026-10-01):** `testImmediateDeadlineStillFindsItsEntry` (0 ms / 1 ms ×40, no pending entry left) catches plant
+H1′ (registration through an async hop) **only after the timer became actor-isolated** (strong `self`, a synchronous
+`expire`, no sleep at 0 ms). With the old `[weak self]` timer the async hop still won the race and the plant survived.
+`Connection.deadlineNanoseconds` saturates instead of wrapping (`testDeadlineConversionSaturates`, plant HS).
+**haskell, lean, ocaml: not owed, by SOURCE READ (not driven, no plant run), 2026-10-01.** Each registers the pending
+entry synchronously before the timer or the write can run: haskell `Transport.outboundWithin` (an STM `Map.insert`,
+then `writeFramed`), lean `Transport.outboundWithin` (`pending.atomically modify`, then the timer task, then
+`writeFramed`), ocaml `Transport.outbound_within` (`Hashtbl.replace` under `pending_mutex`, then the timer thread).
 
 ## Apply order
 

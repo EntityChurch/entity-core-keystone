@@ -616,8 +616,19 @@ public actor Peer {
 
     // MARK: - Signature ingestion (§6.5 dispatcher-level)
 
+    ///
+    /// The envelope's OWN signature is not ingested (§6.5, 0.8.3.18 — R-o): one whose
+    /// `target` is the root's content_hash is consumed by verify_request and
+    /// dereferenced by nothing after it, and binding it would persist one entry per
+    /// request, which §4.10(b) forbids. Skipped in the content store and the tree
+    /// alike; every other signature (a capability's, carried in the same envelope) is
+    /// ingested as before. This is the peer's ONE ingestion path: the inbound request.
+    /// Nothing is ingested from a response (the outbound client and the §7a
+    /// dispatch-outbound leg read the response and store none of it).
     func ingestSignatures(_ env: Envelope) async {
+        let rootHash = env.root.contentHash ?? (try? env.root.computeContentHash()) ?? []
         for (_, e) in env.included where e.type == "system/signature" {
+            if let t = e.data.bytesAt("target"), !rootHash.isEmpty, t.elementsEqual(rootHash) { continue }
             await store.putEntity(e)
             guard let signerHash = e.data.bytesAt("signer"), let target = e.data.bytesAt("target") else { continue }
             // recover signer peer_id; ingest its peer entity if present.

@@ -513,6 +513,11 @@ let effective_targets ~local_peer (exec : Model.entity) : string list * bool =
    through to DENY rather than being matched against anything. *)
 let check_path_permission ~local_peer ~(operation : string) ~(path : string)
     ~(token : Model.entity) ~(handler_pattern : string) : bool =
+  (* §6.3 (0.8.3.17): an authority that is null or not decodable as a capability
+     DENIES. A non-capability entity carrying a covering [grants] array is not
+     authority -- the type is the test, the field alone is not. *)
+  token.Model.typ = "system/capability/token"
+  &&
   let cp = canonicalize ~local_peer path in
   List.exists
     (fun g ->

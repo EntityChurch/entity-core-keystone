@@ -18,7 +18,16 @@
 --   F5 hello: protocols before structure (swap 4/5)     → "(7) 4+5"
 --   F6 a refused authenticate leaves the nonce live     → "(12) a refused authenticate consumes the nonce"
 --   F7 authenticate: structure before state             → "(10) authenticate: state before everything"
-module ConnectOrderSpec (spec) where
+module ConnectOrderSpec
+  ( spec
+    -- reused by HashTypeSpec (R-m)
+  , helloWith
+  , authWith
+  , run
+  , fresh
+  , halfOpen
+  , liveNonce
+  ) where
 
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)

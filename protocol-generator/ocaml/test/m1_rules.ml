@@ -1226,7 +1226,9 @@ let r_t ~check =
      F1 unknown connect op back to 400 invalid_request   -> "unknown op ... 501" (3)
      F2 hello: structure before state                    -> "state before structure" (2)
      F3 hello: hash_formats before protocols (swap 5/6)  -> "5+6"
-     F4 hello: key types before hash_formats (swap 6/7)  -> "6+7"
+     F4 hello: key types before hash_formats (swap 6/7)  -> "6+7" (both rows)
+     F4b hello: ONLY the peer_id key-type arm of step 7
+         ahead of hash_formats                           -> "6+7 ... peer_id key type"
      F5 hello: protocols before structure (swap 4/5)     -> "4+5"
      F6 a refused authenticate leaves the nonce live     -> "consumed nonce" rows
      F7 authenticate: structure before state             -> "authenticate pre-hello" *)
@@ -1342,6 +1344,13 @@ let r_f ~check =
     (run ~op:(op "hello") (fresh ())
        (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]); ("key_types", text_arr [ "x" ]) ] ())
      = (400, "incompatible_hash_format"));
+  (* Step 7 has TWO arms -- the peer_id's key type and the key_types accept-set -- and the
+     6+7 double must drive BOTH. A plant moving ONLY the peer_id arm ahead of
+     hash_formats survived the row above on haskell (and would here). PLANT F4b. *)
+  check "R-f′ 6+7: hash_formats disjoint AND peer_id key type unallocated -> 400 incompatible_hash_format"
+    (run ~op:(op "hello") (fresh ())
+       (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]); ("peer_id", Cbor.Text rf_unallocated_pid) ] ())
+     = (400, "incompatible_hash_format"));
   (* authenticate: state precedes step 4 and §4.6 step 0. PLANT F7. *)
   check "R-f′ authenticate pre-hello, public_key absent AND key_type unsupported -> 401 invalid_nonce"
     (let ((_, conn) as f) = fresh () in
@@ -1370,4 +1379,81 @@ let r_f ~check =
      in
      issued <> None && run ~op:(op "authenticate") ~included f a2 = (401, "invalid_nonce"));
   check "R-f′ consumed nonce: a hello afterwards -> 409 connection_sequence_error"
-    (run ~op:(op "hello") f (hello_with ()) = (409, "connection_sequence_error"))
+    (run ~op:(op "hello") f (hello_with ()) = (409, "connection_sequence_error"));
+  (* ── R-m (0.8.3.16): a peer_id's code is its key_type AND its hash_type; §1.5
+     allocates hash_type 0x00 and 0x01 only. Same fixtures as R-f′ (go's
+     hash_type_test.go). The R-f′ antecedents above (a valid hello -> 200, a signed
+     authenticate -> 200) are what make a refusal here the hash_type's.
+     PLANTS: M1 accept any hash_type that parses -> the two unsupported_key_type rows;
+             M2 refuse the hash_type at authenticate step 0 -> the UNSIGNED row;
+             M3 drop the digest-length check -> the 31-byte row. *)
+  let ht7f = Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x7f; digest = me.Identity.public_key } in
+  check "R-m hello peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7)"
+    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text ht7f) ] ())
+     = (400, "unsupported_key_type"));
+  check "R-m signed authenticate, peer_id hash_type 0x7f -> 400 unsupported_key_type (step 3's place)"
+    (let ((_, conn) as f) = fresh () in
+     hello f
+     && (let a, included = auth_with conn ~sign:true ~set:[ ("peer_id", Cbor.Text ht7f) ] () in
+         run ~op:(op "authenticate") ~included f a = (400, "unsupported_key_type")));
+  check "R-m UNSIGNED authenticate, peer_id hash_type 0x7f -> 401 authentication_failed (after the signature)"
+    (let ((_, conn) as f) = fresh () in
+     hello f
+     && (let a, included = auth_with conn ~sign:false ~set:[ ("peer_id", Cbor.Text ht7f) ] () in
+         run ~op:(op "authenticate") ~included f a = (401, "authentication_failed")));
+  check "R-m hello peer_id with a 31-byte identity digest -> 400 invalid_request (does not decode)"
+    (let short = Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = String.make 31 '\x07' } in
+     run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text short) ] ())
+     = (400, "invalid_request"))
+
+(* ── R-n, R-o, R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) ─────────────────────────
+   R-n (0.8.3.17) is an AUDIT: §6.3 check_path_permission over a null or
+   non-capability authority iterates no grants and DENIES, and tree get runs
+   check_caller_path before it resolves the path. No code changed; these pin it.
+     PLANT N1 a null authority covers everything      -> "R-n null authority"
+     PLANT N2 resolve existence before the caller check -> "R-n no existence oracle"
+   R-o (0.8.3.18): §6.5 ingestion skips the envelope's OWN signature (target = the
+   root's content_hash); every other signature is still bound. This peer has ONE
+   ingestion path, the inbound non-connect EXECUTE (Peer.dispatch -> ingest_signatures);
+   it ingests nothing from a response. PLANT O1 ingest every signature -> "R-o".
+   R-l′: the row R-l never listed -- an uncovered caller at a bodiless handler with a
+   VALID own grant is 403 capability_denied, never 501. An independent early-501 plant
+   SURVIVED here without it. PLANT L1 501 for a bodiless handler before
+   check_permission -> "R-l′". *)
+
+let r_nol ~check =
+  (* R-n (a): a null authority, and one that is not a capability, DENY -- and a real
+     grant over the same path ALLOWS, so the denial is the authority's. *)
+  let lp = (Peer.create ~seed ~open_grants:false ()).Peer.local_peer in
+  let pat = "/" ^ lp ^ "/system/tree" and path = "/" ^ lp ^ "/app/a/x" in
+  let cpp token = Capability.check_path_permission ~local_peer:lp ~operation:"get" ~path ~token ~handler_pattern:pat in
+  check "R-n null authority and a non-capability authority DENY; a covering grant ALLOWS (antecedent)"
+    (not (cpp (Model.make ~typ:"primitive/any" Cbor.Null))
+     (* a COVERING grants array, so only the type can refuse it (PLANT N1b) *)
+     && not (cpp (Model.make ~typ:"primitive/any"
+                    (Cbor.Map [ (Cbor.Text "grants",
+                                 Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/a/*" ] ]) ])))
+     && cpp (token_of [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/a/*" ] ]));
+  (* R-n (b): same caller, no authority over app/a/: an EXISTING path and an ABSENT
+     one answer byte-identical (status, code), and that answer is the 403. *)
+  let f = new_ra [ "app/c/*" ] in
+  let sc (o : Peer.outcome) = (o.Peer.status, Model.text_field o.Peer.result "code") in
+  check "R-n no existence oracle: uncovered existing and absent paths -> identical 403 capability_denied"
+    (let present = sc (tree f "get" "app/a/x") and absent = sc (tree f "get" "app/a/never-bound") in
+     present = absent && present = (403, Some "capability_denied"));
+  (* R-o: one envelope carrying its own signature AND a capability's signature. *)
+  let p = Peer.create ~seed ~open_grants:false () in
+  let me = p.Peer.identity in
+  let root = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "ro", Cbor.Text "root") ]) in
+  let cap_tok = token_of [] in
+  let own = Identity.sign_entity me root and cap_sig = Identity.sign_entity me cap_tok in
+  Peer.ingest_signatures p { Model.root; included = inc [ me.Identity.peer_entity; own; cap_sig ] };
+  check "R-o the envelope's own signature is neither stored nor bound; a capability signature in it IS bound"
+    (Store.get_at p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex root.Model.hash)) = None
+     && Store.get_by_hash p.Peer.store own.Model.hash = None
+     && Store.get_at p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex cap_tok.Model.hash)) <> None);
+  (* R-l′: R-d row 7a is the covered antecedent (same handler shape -> 501). *)
+  let p = rd_peer () in
+  register_body p "app/rd/nobody" ();
+  check "R-l′ uncovered caller at a bodiless handler with a valid own grant -> 403 capability_denied, never 501"
+    (drive p ~handlers:[ "app/rd/*" ] ~ops:[ "other" ] "app/rd/nobody" "compute" = (403, "capability_denied"))

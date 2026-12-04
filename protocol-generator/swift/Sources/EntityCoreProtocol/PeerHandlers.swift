@@ -53,6 +53,20 @@ extension Peer {
         return (true, a.allSatisfy { $0.textValue != nil })
     }
 
+    /// §4.7 step 4's "a peer_id that does not decode" (0.8.3.16, R-m): not Base58, a
+    /// truncated varint, or a digest of the wrong length for its DECLARED types. Only an
+    /// allocated (key_type, hash_type) pair declares a length (Ed25519: 32); an
+    /// unallocated code is not structure but a key-type fact (step 7 / §4.6 step 3).
+    static func peerIDDecodes(_ s: String) -> PeerID? {
+        guard let id = try? PeerID.parse(s) else { return nil }
+        if id.keyType == 0x01 && allocatedHashType(id.hashType) && id.digest.count != 32 { return nil }
+        return id
+    }
+
+    /// §1.5's hash_type registry allocates 0x00 and 0x01 and nothing else (0.8.3.16).
+    /// This peer implements both for Ed25519 (0x01 by the R-i carve-out).
+    static func allocatedHashType(_ h: UInt64) -> Bool { h == 0x00 || h == 0x01 }
+
     private func connectHello(root: Entity, requestID: String, session: Session) -> BuiltEntity {
         // (3) STATE. Parameters are not evaluated: no value of them makes a second
         // hello runnable. Established → already_established; not established but a
@@ -81,7 +95,7 @@ extension Peer {
             return connectRefusal(requestID, 400, "invalid_request")
         }
         guard let claimed = p.textAt("peer_id"), p.bytesAt("nonce") != nil,
-              let parsed = try? PeerID.parse(claimed) else {
+              let parsed = Self.peerIDDecodes(claimed) else {
             return connectRefusal(requestID, 400, "invalid_request")
         }
         // (5) `protocols` — §8.4's identifiers (today the single entity-core/1.0, NOT
@@ -99,8 +113,9 @@ extension Peer {
         }
         // (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
         // verifiability — the initiator's own key type rides in its peer_id, not in
-        // the accept-set), and the key_types accept-set (ours must be in it).
-        if parsed.keyType != 0x01 {
+        // the accept-set), and the key_types accept-set (ours must be in it). A
+        // peer_id's code is its key_type AND its hash_type (0.8.3.16, R-m).
+        if parsed.keyType != 0x01 || !Self.allocatedHashType(parsed.hashType) {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
         if let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }), !kts.contains("ed25519") {
@@ -148,7 +163,7 @@ extension Peer {
         guard let p = params(root),
               let peerIDClaim = p.textAt("peer_id"), let nonce = p.bytesAt("nonce"),
               let pubkey = p.bytesAt("public_key"), let keyType = p.textAt("key_type"),
-              let parsed = try? PeerID.parse(peerIDClaim) else {
+              let parsed = Self.peerIDDecodes(peerIDClaim) else {
             return connectRefusal(requestID, 400, "invalid_request")
         }
         // §4.6 step 0: key-type support, before identity binding. The unsupported
@@ -173,6 +188,12 @@ extension Peer {
               let sigBytes = sig.data.bytesAt("signature"),
               Signing.verify(publicKey: pubkey, message: authEntity.hash, signature: sigBytes) else {
             return connectRefusal(requestID, 401, "authentication_failed")
+        }
+        // §4.6 step 3's place (0.8.3.16, R-m): a peer_id whose hash_type is unallocated
+        // is a key-type fact, refused 400 unsupported_key_type AFTER the signature — an
+        // unsigned authenticate carrying it is 401 authentication_failed (step 2).
+        if !Self.allocatedHashType(parsed.hashType) {
+            return connectRefusal(requestID, 400, "unsupported_key_type")
         }
         // §4.6 step 3: identity binding — the BINDING, not the FORM (0.8.2.29 — R-i).
         // The derivation runs in the hash_type the presented peer_id DECLARES, so a
@@ -271,7 +292,7 @@ extension Peer {
         guard let cap = ctx.callerCapability else { return true }
         guard let bound = ctx.serveBound else { return false }
         return Capability.checkCallerPath(
-            operation: operation, path: path, principal: Capability.grants(of: cap),
+            operation: operation, path: path, principal: Capability.authorityGrants(cap),
             ceiling: bound, handlerPattern: ctx.pattern, localPeerID: localPeerID)
     }
 

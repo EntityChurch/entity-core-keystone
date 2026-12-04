@@ -328,9 +328,17 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 
 // ── dispatcher-level signature ingestion (§6.5) ─────────────────────────────
 
+// The envelope's OWN signature is not ingested (§6.5, 0.8.3.18): one whose
+// target is the root entity is consumed by verify_request and dereferenced by
+// nothing after it, and binding it would persist one entry per request, which
+// §4.10(b) forbids. Skipped in the content store and the tree alike; every other
+// signature (a capability's, carried in the same envelope) is ingested as before.
 func (p *Peer) ingestSignatures(env Envelope) {
 	for _, e := range env.Included {
 		if e.Type != "system/signature" {
+			continue
+		}
+		if t, ok := e.Bytes("target"); ok && bytesEqual(t, env.Root.Hash) {
 			continue
 		}
 		p.store.PutEntity(e)

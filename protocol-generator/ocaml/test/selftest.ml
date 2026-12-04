@@ -645,6 +645,7 @@ let () =
   M1_rules.r_s1 ~check;
   M1_rules.r_t ~check;
   M1_rules.r_f ~check;
+  M1_rules.r_nol ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -655,9 +656,10 @@ let () =
      checks (test/m1_rules.ml: 57 for R-a..R-e, 38 for R-g/R-i/R-k/R-l/R-j/R-h).
      176 = + R-S1; 190 = + 14 R-T (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19: 7 cases, each at
      check_permission AND the PD-2 gate); 218 = + 28 R-f′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19:
-     §4.7's total connect refusal order + §4.6 Hardening's nonce consumption).
+     §4.7's total connect refusal order + §4.6 Hardening's nonce consumption);
+     227 = + 9 (same recipe): R-m 4, R-n 2, R-o 1, R-l′ 1, and R-f′'s second 6+7 double.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 218 in
+  let floor = 227 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1
