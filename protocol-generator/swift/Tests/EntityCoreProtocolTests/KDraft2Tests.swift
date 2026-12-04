@@ -305,11 +305,14 @@ final class KDraft2Tests: XCTestCase {
 
     func testK5RestartRefusesEverythingIssuedBefore() async throws {
         let before = try await peer()
-        let (a, t) = try await authenticate(before, conn: 1)
-        let live = try XCTUnwrap(t)
+        // The revoked token is minted FIRST: §4.2 (0.8.3.38, -P) revokes the handshake token a
+        // fresh mint replaces, so the later `live` mint must replace an already-revoked one.
+        // BEFORE (until 2026-11-27): `live` first, which the second handshake now revokes.
         let (b, t2) = try await authenticate(before, conn: 2)
         let revoked = try XCTUnwrap(t2)
         expect(try await revoke(before, conn: 2, revoked, presenting: revoked, chain: b.included, rid: "k5-rev"), 200, nil, "revoke")
+        let (a, t) = try await authenticate(before, conn: 1)
+        let live = try XCTUnwrap(t)
         expect(try await present(before, conn: 1, live, chain: a.included, rid: "k5-a"), 200, nil, "before the restart: honoured")
         expect(try await present(before, conn: 2, revoked, chain: b.included, rid: "k5-b"), 403, "capability_revoked",
                "before the restart: revoked")

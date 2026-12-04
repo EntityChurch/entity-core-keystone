@@ -382,8 +382,27 @@ checkMode addr = do
           av <- verified (dAuthResponse d)
           report (av == Right (dAuthRequest d)) "authenticate_response_signed" (either id (const "request = the authenticate envelope's name, responder signature valid") av)
           -- 3 renew_response_signed (§3.3, §4.4)
-          rr <- freshRid "chk-renew" >>= \rid -> exchange (renewEnv rid [])
-          expect "renew_response_signed" ((== 200) . fst) rr
+          renewE <- renewEnv <$> freshRid "chk-renew" <*> pure []
+          ro <- sendOverWithin h (Just 10000) renewE
+          rr <- case ro of
+            OutReply e -> do
+              v <- verified e
+              pure $ case v of
+                Right rq | rq == envelopeName renewE -> Right (statusCode e, e)
+                Right _ -> Left "the response names another request"
+                Left why -> Left why
+            _ -> pure (Left "no verified response")
+          expect "renew_response_signed" ((== 200) . fst) (fst <$> rr)
+          -- 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it
+          -- replaces, so every later row presents the token renew delivered (CHECKS.md
+          -- row 3), taken as the dial takes authenticate's. BEFORE (until 2026-11-27):
+          -- every row kept the authenticate token, and a -P peer answered 403
+          -- capability_revoked.
+          let dR = case rr of
+                Right ((200, _), e)
+                  | Just g <- field (envRoot e) "result" >>= either (const Nothing) Just . entityOfCbor ->
+                      d {dGrant = Just (g, envIncluded e)}
+                _ -> d
           t <- nowMsH
           let future = [(VText "expires_at", VUInt (t + 60000))]
               -- CHECKS.md §1.3: past = now - 360 s, beyond any skew a responder declares
@@ -395,7 +414,7 @@ checkMode addr = do
                 Just m | m < 60000 -> (== (400, Just "invalid_request"))
                 Just _ -> ((== 200) . fst)
                 Nothing -> (== (501, Just "once_unsupported"))
-          case credOf identA d of
+          case credOf identA dR of
             Nothing -> forM_ (credRows) (\n -> report False n "authenticate delivered no usable grant")
             Just credA -> do
               let rid' = freshRid

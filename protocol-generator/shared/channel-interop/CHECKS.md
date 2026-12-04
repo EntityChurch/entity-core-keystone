@@ -7,7 +7,7 @@ every binding is measured with one list. The driver is `tools/channel-interop/`;
 port of this list; **this document is the list**, and a host whose rows disagree with it is the
 thing to fix.
 
-**What it is derived from.** `ENTITY-CORE-PROTOCOL` `0.8.3.28` as vendored in
+**What it is derived from.** Row 3's adoption rule is `0.8.3.38` §4.2 (`v0.8.3.39/`); the rest is `ENTITY-CORE-PROTOCOL` `0.8.3.28` as vendored in
 `protocol-generator/shared/spec-data/v0.8.3.28/` (the `0.8.3.27` fold plus a restatement fix that
 changes no rule) and the three binding documents beside it, `channels/ENTITY-CHANNEL-{ECS,TLS13,PLAIN}.md`.
 Every expectation below cites the section it is read from. Nothing here is read from any
@@ -88,7 +88,7 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 |---|---|---|---|---|---|---|
 | 1 | `k1k2_responder_proof` | the responder's first frame: its session proof | `channel` = the dialed binding's name, `declarations` = the content hash of the `hello` it arrived with | | | §4.7; §4.6; §3.8 |
 | 2 | `authenticate_response_signed` | the `authenticate` exchange | the response is signed over its root and names the `authenticate` envelope | | | §3.3; §4.6 |
-| 3 | `renew_response_signed` | `connect:renew` (no author) | `200`, signed and named | | | §3.3; §4.4 |
+| 3 | `renew_response_signed` | `connect:renew` (no author) | `200`, signed and named; **the client then presents the token renew delivered, in every later row** | | | §3.3; §4.4; §4.2 (`0.8.3.38`: a fresh mint revokes the token it replaces) |
 | 4 | `own_no_expiry` | *get*, no `expires_at` | `200` | `200` | `400 invalid_request` | §4.2a (an own request on a secure binding needs none; every authored request on `plain` is unprotected) |
 | 5 | `own_with_expiry` | *get*, `expires_at` = later | `200` | | | §4.2a; §3.2 |
 | 6 | `expired` | *get*, `expires_at` = past | `403 request_expired` | | | §3.2; §5.2 (the author's deadline) |
@@ -105,7 +105,7 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 | 17 | `renew_once_no_author` | `connect:renew` with `once: true` (no author) | `400 invalid_request` | | | §5.2 (the structure step covers every EXECUTE, `connect` included); §4.2b item 1; §6.5 |
 | 18 | `member_types_before_address` | unsigned EXECUTE, `uri` = `/foo/system/tree` (fails `validate_absolute_path`), `operation` `get`, `audience` = the integer `1` | `400 invalid_request` | | | §5.2's order (member types before the address); §4.7's address table |
 | 19 | `address_gate_invalid_path` | as 18 with `audience` = the responder's peer id (well-typed) | `400 invalid_path` | | | §4.7's address table; §6.5 (row 18's control) |
-| 20 | `response_not_answered` | an `EXECUTE_RESPONSE`, signed by the client over its root, answering a `request_id` the responder never sent; then `renew` | no frame back within 1.5 s; `renew` `200` | | | §3.3 (*A response is never answered*); §4.11; §6.5 |
+| 20 | `response_not_answered` | an `EXECUTE_RESPONSE`, signed by the client over its root, answering a `request_id` the responder never sent; then `renew`, whose token the client then presents (row 3) | no frame back within 1.5 s; `renew` `200` | | | §3.3 (*A response is never answered*); §4.11; §6.5 |
 | 21 | `bad_response_not_answered` | as 20, its envelope map carrying an extra key (the wrapper not closed); then `renew` | no frame back within 1.5 s; `renew` `200` | | | §3.3; §3.1; §4.11 |
 | 22 | `unreferenced_miskeyed_entry` | *get*, `expires_at` = later, plus one `included` entry nothing references, under a key that is not its content hash | `400 hash_mismatch`, signed, **no `request`** | | | §1.8 item 1; §5.2a (the receive-boundary row); §4.11 |
 | 23 | `included_unsupported_format` | as 22, the extra entry keyed under format code `0x7f` (32 zero bytes after it) | `400 unsupported_content_hash_format`, signed, no `request` | | | §4.11's table; §1.2 |

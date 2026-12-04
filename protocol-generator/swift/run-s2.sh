@@ -28,6 +28,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 598 -> 611 (2026-11-27, core 0.8.3.34–.39 + arch -27-a's four type rows): Fold0838Tests, 8
+# cases — the record is §5.2 step 4b after scope/validity/revocation, `nonce` on every runtime mint, a
+# failed marker is 500, -M's patterns_overlap, -P's revoke-on-replace and its failed marker; Fold0839Tests,
+# 4 cases — -37-A's sender bound (A-a…A-d), the target still reading its clock, and §7a.1's
+# reentry_ancestors (presented arm only; in the bundle; in the outbound included);
+# TypeRegistryTests.testCoreBlocksAreTheSpecBlocks, 1. Changed in place: KDraft2Tests.testK5…,
+# Rev14Tests.testB4…, CarriedRequestDraft7Tests.testS1… (-P revokes a replaced handshake token),
+# AmendDraft2Tests.testD2… (delivery-spec.operation optional). Plants in each new file's header.
 # RAISED 581 -> 598 (2026-11-19, post-0.8.3.33 -I DRAFT 1 + -K DRAFT 2 §11.1): KDraft2Tests, 13
 # cases — the -K §8 rows against injected store faults and an injected restart (dropped record →
 # capability_denied; marked root, record re-bound or dropped → capability_revoked; off-protocol root
@@ -362,7 +370,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-598}"
+FLOOR="${SWIFT_TEST_FLOOR:-611}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

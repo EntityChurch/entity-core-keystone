@@ -163,6 +163,9 @@ class Cell:
     note: str = ""
     collapsed: str = ""  # non-empty: the cell selects no matcher arm; names the one outcome
     vectors: list[str] = field(default_factory=list)
+    # Checks that drive the cell only OUTSIDE `--profile core` (GUIDE-CONFORMANCE §3.6a item 2a):
+    # shown, never counted as coverage, because a core figure does not contain them.
+    oop_vectors: list[str] = field(default_factory=list)
 
     @property
     def stype(self) -> str:
@@ -217,12 +220,11 @@ def classify(c: Cell) -> None:
     # ---- resources-at-dispatch: the set-shaped dimension -------------------------
     if L == "L1" and dim == "resources":
         if pol == "grant-exclude/pattern" and op == "NEVER_MATCH":
-            c.ruled = "DEFECT"
             c.note = (
-                "FAIL-OPEN. patterns_overlap(ct, NEVER_MATCH) is false for every real "
-                "target, so the `continue` skips the exclude entirely and the pattern "
-                "arm never reaches the caller-exclude test. Found by arch at 0.8.2.21 "
-                "§1.1 after scoring it 'fail-closed by accident'"
+                "CLOSED at 0.8.2.22: check_resource_scope's pattern arm tests "
+                "`cge == NEVER_MATCH` first, before the patterns_overlap `continue` "
+                "(§5.2). BEFORE (until 2026-11-27, arch C-26a (b)): marked DEFECT, citing "
+                "the 0.8.2.21 fail-open the next revision closed"
             )
         if pol == "caller-exclude":
             c.note = (
@@ -323,6 +325,21 @@ VECTOR_MAP = {
     "L4-ANY": ["request_token_attenuated", "authz_delegate_grant_1"],
 }
 
+# Driven, but only by a check outside `--profile core` (A-19e-10(1)). Arch C-26a (a), 2026-11-26.
+OOP_VECTOR_MAP = {
+    # subscriptions (EXTENSION-SUBSCRIPTION's category): a `/*/` exclude against a concrete target.
+    "L2-RES-GX-Sinterior": ["subscriptions.peer_wildcard_exclude_subscribe"],
+    # exclude_matrix: CORE-EXCLUDE-UNMATCHABLE-1 (§5.4), a core rule in a non-core category. A
+    # tree:get with a CONCRETE resource target under a grant exclude `*/secret`: dispatch's concrete
+    # arm refuses first (read in the check's setup at go 14ac2151), so it is GXC, not L2 or GXP.
+    "L1-RES-GXC-NEVER_MATCH": ["exclude_matrix.unmatchable_exclude_deny_all"],
+}
+
+# The 0.8.3.36 (-M) defect is in the PAIR -- a `/*/` operand on BOTH sides of patterns_overlap --
+# and this table has one operand axis, the grant pattern's. A cell cannot name the target's form,
+# so these eight cells can read `yes` and still hide -M. A target-form axis is owed, not built.
+M_PAIR_CELLS = ("L1-RES-GXP-", "L2-RES-GX-")
+
 
 def attach_vectors(cells: list[Cell]) -> None:
     for c in cells:
@@ -332,6 +349,12 @@ def attach_vectors(cells: list[Cell]) -> None:
             if key in VECTOR_MAP:
                 c.vectors = VECTOR_MAP[key]
                 break
+        c.oop_vectors = OOP_VECTOR_MAP.get(opkey, [])
+        if c.cid.startswith(M_PAIR_CELLS) and c.operand in ("concrete", "trailing/*", "/*/interior", "bare *"):
+            c.note = (c.note + " · " if c.note else "") + (
+                "0.8.3.36 (-M): the defect is in the target x exclude PAIR; this table has no "
+                "target-form axis, so this cell cannot show it (arch C-26a (a))"
+            )
 
 
 def build() -> list[Cell]:
@@ -423,6 +446,8 @@ def main() -> int:
     print("|---|---|---|---|---|---|---|---|---|---|")
     for c in rows:
         v = ", ".join(f"`{x}`" for x in c.vectors) if c.vectors else "**—**"
+        if c.oop_vectors:
+            v += " (out of profile: " + ", ".join(f"`{x}`" for x in c.oop_vectors) + ")"
         print(
             f"| `{c.cid}` | {c.layer.key} | `{c.layer.fn.split(' ')[0]}` | {c.dim} | "
             f"{c.stype} | {c.polarity} | `{c.operand}` | {c.layer.res_frame if c.dim == 'resources' else c.layer.frame} | {c.ruled} | {v} |"

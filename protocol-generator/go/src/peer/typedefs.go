@@ -185,9 +185,11 @@ func coreTypeDefs() []typeDef {
 			f("format_code", sized(1, fref("primitive/uint"))),
 			f("digest", fref("primitive/bytes")),
 		).withLayout("format_code", "digest"),
+		// NATIVE §10.1: "`peer_id` is NOT a field on this type [MUST]" (core §3.5); ruled
+		// cohort-wrong in arch -27-a §3.2. BEFORE (until 2026-11-27): the descriptor published
+		// `peer_id: system/peer-id`, which no identity entity of ours ever carried.
 		def("system/peer").withFields(
 			f("key_type", fref("primitive/string")),
-			f("peer_id", fref("system/peer-id")),
 			f("public_key", fref("primitive/bytes")),
 		),
 		def("system/peer-id").withExtends("primitive/string"),
@@ -237,10 +239,13 @@ func coreTypeDefs() []typeDef {
 			f("channel", fref("primitive/string")),
 			f("declarations", fref("system/hash")),
 		),
+		// Core §3.3's block is `{code, message?}` (arch -26-i R2: an extension's additive
+		// fields belong in an instance, not in the core definition). BEFORE (initial release
+		// until 2026-11-27): + `rejected_marker` (system/hash, optional), an
+		// EXTENSION-CONTINUATION §3.10 instance field this peer never emitted.
 		def("system/protocol/error").withFields(
 			f("code", fref("primitive/string")),
 			f("message", opt(fref("primitive/string"))),
-			f("rejected_marker", opt(fref("system/hash"))),
 		),
 		def("system/protocol/execute").withFields(
 			f("operation", fref("primitive/string")),
@@ -272,6 +277,10 @@ func coreTypeDefs() []typeDef {
 			// SPIKE plain (carried-request DRAFT 2 §3a): the content hash of the EXECUTE
 			// answered. Optional in the type: §4.11's uncorrelated refusal has none.
 			f("request", opt(fref("system/hash"))),
+			// Core §3.3: the type carries the optional field and a peer MAY emit it. This
+			// peer emits none, and still publishes the field (arch -27-a §3.2: a published
+			// type without it is a different type). BEFORE (until 2026-11-27): absent.
+			f("budget_consumed", opt(fref("primitive/uint"))),
 		),
 		def("system/protocol/resource-target").withFields(
 			f("targets", farray(spTreePath)),
@@ -457,8 +466,11 @@ func coreTypeDefs() []typeDef {
 			f("max_ttl", opt(fref("primitive/uint"))),
 			f("max_visited_length", opt(fref("primitive/uint"))),
 		),
+		// Core §3.11 / NATIVE §10.7: `operation` is optional and defaults to `receive`
+		// (arch -27-a §3.2). BEFORE (until 2026-11-27): required in the descriptor;
+		// deliverySpecTyped already admitted its absence.
 		def("system/delivery-spec").withFields(
-			f("operation", fref("primitive/string")),
+			f("operation", opt(fref("primitive/string"))),
 			f("uri", fref("system/tree/path")),
 		),
 		def("system/deletion-marker"),

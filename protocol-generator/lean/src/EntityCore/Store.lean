@@ -275,6 +275,23 @@ def tryBindReport (s : Store) (path : String) (e : Entity) : IO (Except String (
 def tryBind (s : Store) (path : String) (e : Entity) : IO (Except String Unit) := do
   pure ((← tryBindReport s path e).map (fun _ => ()))
 
+/-- `bindIfAbsent` that can fail (0.8.3.34 §5.1: a revocation marker that did not land is `500
+storage_error`, `507` when full): `.ok false` when something is already bound at `path` (never
+overwritten, and no write is attempted, so no failure either), `.ok true` when it bound, `.error
+code` when the seam fails the write (nothing is bound). -/
+def tryBindIfAbsent (s : Store) (path : String) (e : Entity) : IO (Except String Bool) := do
+  let f ← s.faults.get
+  let failing :=
+    if f.fullFail.any (fun pfx => path.startsWith pfx) then some "storage_full"
+    else if f.bindFail.any (fun pfx => path.startsWith pfx) then some "storage_error"
+    else none
+  match failing with
+  | some code =>
+    -- As `bindCore`: a path bound to a deletion marker is absent.
+    let live := match ← getAt s path with | some c => c.typ != "system/deletion-marker" | none => false
+    if live then pure (.ok false) else pure (.error code)
+  | none => pure (.ok (← bindCore s path e true))
+
 /-- Unbind with a report: `.error "storage_error"` when the seam fails it (the binding stays). -/
 def tryUnbindReport (s : Store) (path : String) : IO (Except String (List String)) := do
   if (← s.faults.get).unbindFail.any (fun pfx => path.startsWith pfx) then return .error "storage_error"

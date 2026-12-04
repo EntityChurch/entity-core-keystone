@@ -382,9 +382,13 @@ public enum Wire {
         return true
     }
 
-    /// `system/delivery-spec`: `uri` (a path) and `operation`, both required, both text.
+    /// `system/delivery-spec`: `uri` (a path, required) and `operation` (text, OPTIONAL — core
+    /// §3.11 / NATIVE §10.7, defaults to `receive`; the descriptor follows it since 2026-11-27).
+    /// BEFORE (until 2026-11-27): `operation` required here, so a `deliver_to` without it was
+    /// refused at member types although the type declares it optional.
     static func isDeliverySpec(_ v: CBORValue) -> Bool {
-        guard isMap(v), v.mapValue("uri")?.textValue != nil, v.mapValue("operation")?.textValue != nil else { return false }
+        guard isMap(v), v.mapValue("uri")?.textValue != nil else { return false }
+        if let op = v.mapValue("operation"), op.textValue == nil { return false }
         return true
     }
 

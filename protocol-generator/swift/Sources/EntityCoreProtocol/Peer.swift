@@ -311,6 +311,20 @@ public actor Peer {
         ])]
     }
 
+    /// §3.6's `nonce` (0.8.3.34, §5.1 *Across a restart*): 16 bytes from a cryptographically
+    /// secure source (`SystemRandomNumberGenerator` — the OS CSPRNG), on EVERY token this peer
+    /// mints at runtime, root or self-attenuated child, chosen here and never taken from a
+    /// request `[MUST]`. This peer is memory-only, so it takes §5.1's second branch: every root
+    /// it mints after a start must differ from every root it minted before, and the nonce is
+    /// what makes it so. Configured authority (the seed entries) MAY omit it; this peer carries
+    /// it there too. BEFORE (until 2026-11-27): no `nonce`; two mints of one grant in one
+    /// millisecond were one token (the `created_at` step-back in `mintDistinctSelfGrant` and
+    /// `registerHandler`, kept as a no-op guard).
+    nonisolated static func mintNonce() -> CBORValue {
+        var g = SystemRandomNumberGenerator()
+        return .bytes((0..<16).map { _ in UInt8.random(in: 0...255, using: &g) })
+    }
+
     /// A self-issued cap token (granter = grantee = local identity). §6.8 grant
     /// issuance contract: granter is local, signed by local key.
     private func selfGrant(grants: [CBORValue], ttlMs: UInt64? = nil, createdAt: UInt64? = nil) throws(CodecError) -> BuiltEntity {
@@ -319,6 +333,7 @@ public actor Peer {
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(identity.identityHash)),
             ("created_at", .uint(createdAt ?? nowMillis())),
+            ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6
         ]
         if let t = ttlMs { fields.append(("ttl_ms", .uint(t))) }
         return try Model.make(type: "system/capability/token", data: .textMap(fields))
@@ -327,7 +342,14 @@ public actor Peer {
     // MARK: - Issuance records (post-0.8.3.33 -K DRAFT 2, K2–K5)
 
     /// A record write failed: the mint fails and delivers nothing (K3: `500 storage_error`).
-    enum IssuanceError: Error { case recordWriteFailed }
+    /// `markerWriteFailed` (0.8.3.38, -P): the marker revoking the handshake token a fresh mint
+    /// replaces did not land, and the mint fails the same way (§5.1).
+    enum IssuanceError: Error { case recordWriteFailed, markerWriteFailed }
+
+    /// §4.2's "at most one live handshake token per remote identity" (0.8.3.38, -P): the last
+    /// token a handshake mint (`mintGrant`: `authenticate`, `renew`, and the dialer's
+    /// `authenticate.grant`) delivered to each remote, keyed by its identity hash.
+    var handshakeLive: [HashKey: BuiltEntity] = [:]
 
     /// K3's record path: `system/capability/issued/{hex(h)}`, `h` the root's content hash.
     nonisolated func issuanceRecordPath(_ h: [UInt8]) -> String {
@@ -896,7 +918,8 @@ public actor Peer {
         }
         // S-5's pinned order, rest of it: chain (above), scope (just above), validity (S-6 /
         // S-8, 403 capability_expired / capability_not_yet_valid), then revocation of every
-        // link (403 capability_revoked).
+        // link (403 capability_revoked), then the issuance record (§5.2 step 4b, 0.8.3.34:
+        // 403 capability_denied).
         if let r = routed.deferred.refusal {
             return (try? errorResponse(requestID: reqID, status: r.status, code: r.code)) ?? fallbackError()
         }
@@ -1053,11 +1076,16 @@ public actor Peer {
         var validity: Capability.Validity = .valid
         /// S-7: a marker on any link of the chain (or a link that does not resolve).
         var revoked = false
+        /// §5.2 step 4b (0.8.3.34): the chain's root is this peer's and it holds no issuance
+        /// record of it (§5.1) → `403 capability_denied`, emitted after the three above.
+        /// BEFORE (2026-11-19 → 11-26, -K DRAFT 2): read at root trust, answered at once.
+        var noRecord = false
 
-        /// The refusal, in S-5's order (validity, then revocation).
+        /// The refusal, in S-5's order (validity, then revocation), then §5.2 step 4b.
         var refusal: (status: UInt64, code: String)? {
             if let c = validity.code { return (403, c) }
             if revoked { return (403, "capability_revoked") }
+            if noRecord { return (403, "capability_denied") }
             return nil
         }
     }
@@ -1157,31 +1185,26 @@ public actor Peer {
         if Capability.chainExceedsDepth(cap, resolve: resolver) { return .chainTooDeep }
         // A K-of-N root counts the constituent signatures that verify (landed §5.5 M4);
         // the rev-11 "belongs to an unrevoked key" term is deleted with S-9.
-        // -K DRAFT 2 K2 — THE ROOT-TRUST SITE. The chain step reads the issuer's record of the
-        // root (`holdsIssuanceRecord`) and, for the record-less arm, whether any link carries a
-        // held marker (K4's pin). Both are store reads made here because the walk is
-        // synchronous; `verifyChainDetailed` consults them only where the root's granter is this
-        // peer. (The store's reads cannot fail — in-memory dictionary lookups — so neither read
-        // has a `500 storage_error` arm to take.)
-        let walked = Capability.collectChain(cap, resolve: resolver) ?? [cap]
-        var recordHeld = false
-        if let rootHash = walked.last?.contentHash { recordHeld = await holdsIssuanceRecord(rootHash) }
-        var chainMarked = false
-        if !recordHeld {
-            for link in walked {
-                if let h = link.contentHash, await revocationMarkerExists(h) { chainMarked = true; break }
-            }
-        }
+        // 0.8.3.34: the issuance record is NOT read at root trust — it is §5.2 step 4b, below.
+        // BEFORE (2026-11-19 → 11-26, -K DRAFT 2 K2): this site read the record and, for a
+        // record-less root, whether any link carried a held marker, and the chain walk answered
+        // `capability_revoked` / `capability_denied` at once, ahead of scope and validity.
         let outcome = Capability.verifyChainDetailed(
             cap, included: env.included, localPeerID: localPeerID, now: nowMillis(),
-            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
-            issuanceRecordHeld: recordHeld, chainMarked: chainMarked)
+            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) })
         // The chain's per-link unresolvable-grantee (§5.5, 401) — the leaf's is the
         // author's own, which did not resolve.
         guard outcome.verdict == .allow else { return outcome.verdict }
         deferred.validity = outcome.validity
         // §5.1 is_revoked (S-7): a marker on ANY link, or a link that does not resolve.
         deferred.revoked = await isRevoked(cap: cap, capHash: capHash, snapshot: snapshot)
+        // §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation. Root
+        // trust made the root this peer's (a single-sig root it signed, or a K-of-N root it is a
+        // signer of), so every root reaching here is one it must hold a record of. (The store's
+        // reads cannot fail — in-memory lookups — so this read has no `500` arm.)
+        if let rootHash = (Capability.collectChain(cap, resolve: resolver) ?? [cap]).last?.contentHash {
+            deferred.noRecord = !(await holdsIssuanceRecord(rootHash))
+        }
         return .allow
     }
 

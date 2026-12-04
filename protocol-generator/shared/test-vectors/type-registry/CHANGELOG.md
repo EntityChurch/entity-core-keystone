@@ -35,6 +35,27 @@ never a drop-list.
 
 ---
 
+## 2026-11-27 — four more core types moved, and the corpus's source is no longer the reference; not regenerated
+
+**No artifact changed.** Since `0.8.3.39` the conformance measurement of a type is against the **specification's own
+type block**, not against the reference implementation's registry. This corpus is a harvest of that registry, so it is
+now a record of what one implementation published, and no longer the thing a peer's render is measured against.
+
+Four core types move away from it, each to the specification's block, at all five tier-M1 peers:
+
+| type | change | corpus | the spec's block |
+|---|---|---|---|
+| `system/peer` | no `peer_id` field | `47772b56…f322` | `fea300f9…c553` |
+| `system/delivery-spec` | `operation` optional | `dd3caa62…a70c` | `dd6866ff…4e1e` |
+| `system/protocol/execute/response` | an optional `budget_consumed` | `5dc73695…15c2` | `defe1d0d…7a3c` |
+| `system/protocol/error` | `{code, message?}`, without an extension's instance field | `5b20c13a…9e5e` | `9d4fd215…d5a7` |
+
+Each value in the last column is equal to the conformance oracle's own render of the specification's block. They are
+pinned in each peer's type-registry test, not here.
+
+**Why it was not regenerated here.** A regeneration from the same source would restate the registry the measurement
+has stopped using. The replacement is a corpus derived from the specification's type blocks, which is open work.
+
 ## 2026-10-16 — still stale, four more types ahead of it; not regenerated
 
 **No artifact changed.** At the next oracle pin (`check_set_digest` `28a375c8…`) four more core types moved,

@@ -166,10 +166,19 @@ def runCheck (addr : String) : IO UInt32 := do
   t.row "authenticate_response_signed" (verifies d.responder d.grantResponse d.authEnvelope) ""
   -- renew_response_signed (§4.4, §3.3)
   let renew := connectEnvelope "renew" (← EntityCore.Peer.freshRequestId)
-  let (rs, _, rv) ← sendOn d renew
+  let renewReply ← d.request renew (some 10000)
+  let (rs, rv, renewed) := match renewReply with
+    | .reply r => ((statusCode r).1, verifies d.responder r renew, some r)
+    | _ => (0, false, none)
   t.row "renew_response_signed" (rs == 200 && rv) s!"status={rs}"
   let target := "system/type/system/peer"
-  let myGrant := grantOf d.grantResponse
+  -- 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it replaces, so
+  -- every later row presents the token renew delivered (CHECKS.md row 3), taken as the dial
+  -- takes authenticate's. BEFORE (until 2026-11-27): every row kept the authenticate token,
+  -- and a -P peer answered 403 capability_revoked.
+  let myGrant := match renewed with
+    | some r => if rs == 200 && rv then (grantOf r).orElse (fun _ => grantOf d.grantResponse) else grantOf d.grantResponse
+    | none => grantOf d.grantResponse
   let now := (← EntityCore.Net.nowMs ()).toNat
   let later := now + 60000
   let past := now - 10 * 30000 - 60000

@@ -613,3 +613,26 @@ initiator's side, where `grant` is optional in authenticate, the grant is omitte
 one millisecond (its revocation step-back is unchanged); a record dropped for such a token is re-written by the
 next identical mint. -K §3.2 accepts this (*"a peer that means two grants to end separately mints them
 distinct"*); this peer has no road that needs two to end separately.
+
+## 2026-11-27 — core `.34`–`.39` (spec-data `v0.8.3.38` and `v0.8.3.39`), ported from the go peer's build
+
+Built from the spec text, with go's two commits as the reference for what changed. Unit gate only
+(`run-s2.sh`, 1140 examples); not measured against any oracle here.
+
+- **A-HS-K-2 — RESOLVED by `.34`.** The record is §5.2 step 4b, after validity and revocation, so a swept record
+  no longer moves an expired root's answer. The sweep keeps its `+ S_MAX` threshold (still "after").
+- **A-HS-K-5 — RESOLVED by `.34`.** The pin is gone: revocation answers first, so an out-of-scope revoked root is
+  `capability_denied` with or without its record (Fold0838Spec RS2).
+- **The handshake step-back is now unreachable.** Every mint carries a 16-byte `nonce`, so the same-millisecond
+  byte-identical mint the note above describes cannot happen; `handshakeMintCapped` keeps the step-back as a guard.
+- **`.37` §1.4 read as `-37-A`, which `.39` folds.** At the sender `max_delegation_ttl` is the link's own
+  `expires_at − created_at`; expiry, `not_before` and a forward-dated `created_at` were already accepted there
+  (`presentedProvenance` admits `ChainExpired` and `ChainNotYetValid`), so the caveat was the one clock read left.
+- **`reentry_ancestors` is checked as an array of entities, not of `system/capability/token`s.** GUIDE §7a.1 says
+  "capability entities"; go accepts any entity, and so does this peer. A non-token ancestor fails the chain walk.
+- **-P's dialing end is a source read, not a measurement.** `mintGrantFor` serves authenticate, renew and the
+  dialer's grant, so all three revoke by the one rule. When the replaced token's marker fails at the DIALER, the
+  authenticate goes out without `grant` (as for a failed record, A-HS-K-6), rather than failing the dial.
+- **-L (`.35`) changed no code here — a source read, not a census.** `tree:put` binds only the entity its params
+  carry, and a remote `keep` already answers only for the entity bound at a path the caller may `get` (X-2,
+  `remoteKeep`). No other road found that follows a request-named hash.

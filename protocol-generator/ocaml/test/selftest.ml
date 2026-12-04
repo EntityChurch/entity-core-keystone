@@ -807,6 +807,9 @@ let () =
      sweep, K7/K8/§11.1 under an injected store failure, and -I's sender rows.
      test/m1_k2.ml (real Peer.dispatch, no key-holder shadow). *)
   M1_k2.k2 ~check;
+  (* core 0.8.3.34-.39 (2026-11-27): -K step 4b, nonce, a failed marker, -M, -P, -37-A at
+     the sender and reentry_ancestors (test/m1_fold39.ml). *)
+  M1_fold39.fold39 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1033,8 +1036,13 @@ let () =
        with the peer's own key record them through test/keyholder.ml; KC15's held rows
        read the root as held by its record; the -I rows in m1_v24 V4a (3), m1_sweep23 R-u
        (1) and selftest PD-2 (2) to "sent". See run-s2.sh.
+     2728 = 2662 + 66 (2026-11-27, core 0.8.3.34-.39; test/m1_fold39.ml 66): K4b 8, NONCE
+       4, MARK 5, M 13, P 16, 37A 9, RA 11 (plants beside the rows they turned red
+       in that file). Re-pointed, count unchanged: m1_k2 CHAIN's two record rows (step 4b is not
+       a chain step), m1_session S3's bare "nonce" residue needle (the token carries one).
+       See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2662 in
+  let floor = 2728 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

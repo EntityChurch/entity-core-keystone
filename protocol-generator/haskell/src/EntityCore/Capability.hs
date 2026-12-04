@@ -36,6 +36,8 @@ module EntityCore.Capability
     -- * §5.2 effective targets + §6.3 handler-level path check
   , effectiveTargets
   , checkResourceScope
+  , patternsOverlap
+  , afterPeer
   , checkPathPermission
   , checkPathPermissionIn
     -- * §6.3 serve bound (0.8.3.2); there is no default self-grant (S-15, rev 14)
@@ -104,6 +106,7 @@ module EntityCore.Capability
   , temporalFieldsRepresentable
     -- * post-0.8.3.25 rev 3 S-13: delegation_caveats fail closed
   , delegationCaveatsReadable
+  , checkDelegationCaveats
     -- * post-0.8.3.25 S-8: one validity predicate, with skew
   , Validity (..)
   , validityAt
@@ -139,6 +142,8 @@ data Verdict = Allow | Deny
 -- (@capability_expired@ / @capability_not_yet_valid@, else @capability_revoked@)
 -- only AFTER @check_permission@, because S-5's one order is chain,
 -- scope, validity, revocation: out of scope AND expired is @capability_denied@.
+-- Since 0.8.3.34 it also carries §5.2 step 4b's @capability_denied@ (a valid,
+-- unrevoked root this peer signed whose issuance record it does not hold).
 --
 -- (Revision 11 analysis, M1 round: 'ReqAllowCaseB' and 'ReqDenyCode' are gone with
 -- S-7 case (b). @revoke@ is authorized by the ordinary capability check alone —
@@ -150,10 +155,6 @@ data ReqVerdict
   | ReqAuthzDeny
   | ReqUnresolvable
   | ReqChainTooDeep
-  | ReqChainRefused Text
-    -- ^ -K K2: refused AT THE CHAIN STEP with this 403 code (@capability_denied@ for
-    -- a root with no issuance record; @capability_revoked@ when a link of it also
-    -- carries a held marker — the DRAFT 2 marker pin)
   | ReqStorageError
     -- ^ a record or marker read failed: @500 storage_error@
   deriving (Eq, Show)
@@ -563,13 +564,43 @@ effectiveSurvivors localPeer targets callerExcl
       let ct = canonicalize localPeer t
        in any (\x -> matchesPattern ct (canonicalize localPeer x)) callerExcl
 
--- | §5.2 @patterns_overlap@: one pattern's fixed prefix is a prefix of the other's.
+-- | §5.2 @patterns_overlap@ (0.8.3.36, -M): True if some concrete path could match
+-- both. THE ERROR DIRECTION IS THE CONTRACT — a wrong True over-refuses, a wrong False
+-- skips a grant exclude — so this MAY answer True more often than §5.2's function and
+-- MUST NOT answer False more often.
+--
+--   1. A concrete operand: it overlaps a pattern exactly when the pattern matches it.
+--   2. A @/*/@ operand on either side: compare what follows each operand's first
+--      segment ('afterPeer'), the step 'matchesPattern' takes, so the two cannot
+--      disagree on @/*/@.
+--   3. Otherwise: one fixed prefix contains the other.
+--
+-- BEFORE (until 2026-11-27): step 3 only. @/*/secret@ against @/{P}/secret@ share no
+-- character prefix, so the grant exclude was skipped (the -M hole); and @/{P}/a@
+-- against @/{P}/a/*@ overlapped although @/*@ gives a subtree no bare-prefix
+-- self-match.
 patternsOverlap :: Text -> Text -> Bool
-patternsOverlap a b =
-  let strip p = if p == "*" then "" else maybe p id (T.stripSuffix "/*" p)
-      pa = strip a
-      pb = strip b
-   in pb `T.isPrefixOf` pa || pa `T.isPrefixOf` pb
+patternsOverlap a b
+  | not (isPat a) = matchesPattern a b
+  | not (isPat b) = matchesPattern b a
+  | "/*/" `T.isPrefixOf` a || "/*/" `T.isPrefixOf` b = patternsOverlap (afterPeer a) (afterPeer b)
+  | otherwise =
+      let strip p = if p == "*" then "" else maybe p id (T.stripSuffix "/*" p)
+          pa = strip a
+          pb = strip b
+       in pb `T.isPrefixOf` pa || pa `T.isPrefixOf` pb
+  where
+    isPat = T.any (== '*')
+
+-- | §5.2's @after_peer@ (0.8.3.36): @p@ without its first segment (@/{seg}/rest@ →
+-- @rest@). @*@ and @/*@ (every path of every peer) give @*@; any other one-segment
+-- path, the empty string.
+afterPeer :: Text -> Text
+afterPeer p
+  | p == "*" || p == "/*" = "*"
+  | otherwise = case T.findIndex (== '/') (T.drop 1 p) of
+      Nothing -> ""
+      Just i -> T.drop (i + 2) p
 
 checkResourceScope :: Text -> Text -> Value -> Scope -> Bool
 checkResourceScope localPeer granterPeer resource s =
@@ -1277,8 +1308,15 @@ notFutureDated f link = case uintField link "created_at" of
 -- the validity clock: under @max_delegation_ttl@, S-8 measures @child_ttl@ from
 -- @min(created_at, F + S)@, so an absent @created_at@ is measured from @F + S@ (it
 -- used to be accepted unbounded), and a link with no @expires_at@ is refused.
-checkDelegationCaveats :: Word64 -> Entity -> Entity -> Int -> Bool
-checkDelegationCaveats f parent child depth =
+--
+-- @asSender@ (0.8.3.39, -37-A; §1.4 and §5.7): at a SENDER presenting a credential the
+-- target minted, the @now + S@ bound reads the sender's clock and is the TARGET's, so
+-- @child_ttl@ is the link's own @expires_at − created_at@, which its bytes fix. A link
+-- with no @created_at@ (required by the token type) fixes nothing and is refused there.
+-- BEFORE (until 2026-11-27): one measure everywhere, from @min(created_at, F + S)@, so
+-- the sender refused a forward-dated link the target would accept.
+checkDelegationCaveats :: Bool -> Word64 -> Entity -> Entity -> Int -> Bool
+checkDelegationCaveats asSender f parent child depth =
   case field parent "delegation_caveats" of
     Nothing -> True
     Just caveats ->
@@ -1291,9 +1329,13 @@ checkDelegationCaveats f parent child depth =
                     _ -> True
                   ttlOk = case mapGet caveats "max_delegation_ttl" of
                     Just (VUInt maxttl) -> case uintField child "expires_at" of
-                      Just ex ->
-                        let start = maybe (f + skewS) (min (f + skewS)) (uintField child "created_at")
-                         in ex <= start || ex - start <= maxttl
+                      Just ex
+                        | asSender -> case uintField child "created_at" of
+                            Just cr -> ex <= cr || ex - cr <= maxttl
+                            Nothing -> False
+                        | otherwise ->
+                            let start = maybe (f + skewS) (min (f + skewS)) (uintField child "created_at")
+                             in ex <= start || ex - start <= maxttl
                       Nothing -> False
                     _ -> True
                in depthOk && ttlOk
@@ -1373,11 +1415,12 @@ data ChainVerdict
   | ChainNotYetValid
   | ChainRevoked
   | ChainNoRecord
-    -- ^ -K K2: a locally-rooted chain whose root has no issuance record here, and no
-    -- link carrying a held marker — @403 capability_denied@, AT THE CHAIN STEP
-  | ChainNoRecordRevoked
-    -- ^ -K DRAFT 2's marker pin: no record, AND a link carries a held marker — @403
-    -- capability_revoked@ at the chain step ("a peer that holds the marker knows")
+    -- ^ §5.2 step 4b (0.8.3.34): a locally-rooted chain, valid and unrevoked, whose
+    -- root has no issuance record here — @403 capability_denied@, DEFERRED past scope
+    -- like the three above. BEFORE (2026-11-19 → 11-27, -K DRAFT 2) it was answered
+    -- at the chain step, beside @ChainNoRecordRevoked@ (no record and a held marker →
+    -- capability_revoked, the "marker pin"), which is deleted: revocation now runs
+    -- first and answers that case itself.
   | ChainStorageError
     -- ^ a record or marker read failed: @500 storage_error@, never an absence
   deriving (Eq, Show)
@@ -1389,6 +1432,12 @@ verifyChain ctx rootPeer resolve included capability =
     Right chain ->
       let localPeer = vcLocal ctx
           root = last chain
+          -- A foreign root is reached only from §1.4's sender ('presentedProvenance'):
+          -- there every check that reads this peer's clock is the target's (0.8.3.39,
+          -- -37-A). The validity verdicts below are already accepted by that caller;
+          -- the one clock read that returned a structural Deny was §5.7's @now + S@
+          -- bound on @child_ttl@.
+          asSender = rootPeer /= localPeer
           rootEval = case multiGranterOfEntity root of
             Just mg | rootPeer == localPeer -> Just (evalMultiRoot ctx resolve included root mg)
             _ -> Nothing
@@ -1439,7 +1488,7 @@ verifyChain ctx rootPeer resolve included capability =
                                       _ -> False
                                   )
                                     && isAttenuated localPeer childPeer parentPeer current parent
-                                    && checkDelegationCaveats (vcNow ctx) parent current i
+                                    && checkDelegationCaveats asSender (vcNow ctx) parent current i
                                 _ -> False
                       | otherwise = True
                     -- S-13 (rev 3): a restriction this peer cannot read denies — on
@@ -1475,34 +1524,32 @@ verifyChain ctx rootPeer resolve included capability =
           revoked = isRevoked (rvMarked (vcRev ctx)) resolve capability
           -- A marker read that FAILED, on any link: never read as unmarked.
           markFault = any (rvFault (vcRev ctx) . entHash) chain
-          -- -K K2 (post-0.8.3.33 DRAFT 2, §5.5 Root trust): where the root's granter
-          -- is the LOCAL peer — never on §1.4's presented-authority arm, where the
-          -- root is the target's (rootPeer /= localPeer, and vcRecord is Nothing
-          -- there) — root trust also requires the local peer's issuance record of
-          -- the root, bound and binding exactly its content hash. A multi-sig root
-          -- is read the same way: "the local peer holds its record of having signed
-          -- it".
+          -- §5.2 step 4b (0.8.3.34; §5.1, §5.5 Root trust): where the root is the
+          -- LOCAL peer's — never on §1.4's presented-authority arm, where the root is
+          -- the target's (rootPeer /= localPeer, and vcRecord is Nothing there) — the
+          -- local peer must hold its issuance record of the root, bound and binding
+          -- exactly its content hash. A multi-sig root is read the same way: "the
+          -- local peer holds its record of having signed it". The record is ITS OWN
+          -- STEP, after validity and revocation of every link, "so no earlier step's
+          -- code depends on whether a record is held"; with no record the answer is
+          -- 403 capability_denied, emitted after scope as step 4's codes are
+          -- ('ReqAllowRevoked').
           --
-          -- THE MARKER PIN (DRAFT 2's delta, §3.3 / §6.5): with no record, a chain
-          -- any link of which carries a held marker answers capability_revoked, not
-          -- capability_denied — "a peer that holds the marker knows". Without the
-          -- pin a revoked root whose record was dropped (by revoke, by eviction, by
-          -- a tree:put) answered capability_denied, because the chain step runs
-          -- before revocation.
+          -- BEFORE (2026-11-19 → 11-27, -K DRAFT 2): the record was read INSIDE root
+          -- trust (the chain step), ahead of the 401 carve-out, the per-link walk,
+          -- validity and revocation, and answered at once — capability_denied, or
+          -- capability_revoked when a link carried a held marker (DRAFT 2's "marker
+          -- pin", @ChainNoRecordRevoked@, deleted). An unrecorded root that was also
+          -- out of scope, expired or revoked therefore answered by its record.
           recordVerdict = case vcRecord ctx of
             Just rd | rootPeer == localPeer -> case holdsIssuanceRecord rd (entHash root) of
-              Left () -> Just ChainStorageError
-              Right True -> Nothing
-              Right False
-                | markFault -> Just ChainStorageError
-                | revoked -> Just ChainNoRecordRevoked
-                | otherwise -> Just ChainNoRecord
-            _ -> Nothing
+              Left () -> ChainStorageError
+              Right True -> ChainOk
+              Right False -> ChainNoRecord
+            _ -> ChainOk
        in if not rootOk
             then ChainDenied
-            else case recordVerdict of
-             Just v -> v
-             Nothing ->
+            else
               if any fst results
                 then ChainUnresolvable -- §5.5: the 401 carve-out takes precedence
                 else
@@ -1515,7 +1562,7 @@ verifyChain ctx rootPeer resolve included capability =
                       _
                         | markFault -> ChainStorageError
                         | revoked -> ChainRevoked
-                        | otherwise -> ChainOk
+                        | otherwise -> recordVerdict -- §5.2 step 4b, last
 
 -- | §5.1 @is_revoked@ as post-0.8.3.25 rev 3 S-7 restates it (caller supplies the
 -- membership predicate over @system/capability/revocations/{hash_hex}@): a chain is
@@ -1607,9 +1654,11 @@ verifyRequest ctx resolve env =
                                     ChainNotYetValid -> ReqAllowRevoked "capability_not_yet_valid"
                                     ChainRevoked -> ReqAllowRevoked "capability_revoked"
                                     ChainOk -> ReqAllow
-                                    -- -K K2, §6.5's chain step as DRAFT 2 amends it.
-                                    ChainNoRecord -> ReqChainRefused "capability_denied"
-                                    ChainNoRecordRevoked -> ReqChainRefused "capability_revoked"
+                                    -- §5.2 step 4b (0.8.3.34): the record, after
+                                    -- revocation, emitted after scope. BEFORE (-K DRAFT 2,
+                                    -- 2026-11-19 → 11-27): ReqChainRefused, answered at
+                                    -- the chain step.
+                                    ChainNoRecord -> ReqAllowRevoked "capability_denied"
                                     ChainStorageError -> ReqStorageError
 
 -- ── §1.4 PD-2: outbound sub-dispatch authorization ────────────────────────────

@@ -10,6 +10,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- **A MATCHER RE-EXPRESSED OVER A DIFFERENT REPRESENTATION CAN GROW AN ARM THE TEXT DOES NOT HAVE — and 967
+  oracle checks moved 0 severities when it was removed.** 2026-11-27, K2 (formalization's K-4a). The Lean peer models
+  §5.4 `matches_pattern` over segment lists for provability; its `"*" :: pt` arm fired at EVERY position, so
+  `/P/*/x` matched `/P/q/x`. The text's `/*/` arm tests `pattern starts with "/*/"`, which only the whole absolute
+  pattern can pass — the recursion hands back a remainder with no leading `/`. Fixed as a top-level `/*/` step over
+  a non-wildcarding `matchesLit`; the same audit found `afterPeerSegs` spelling `""` as `[]` (false more often in
+  `patterns_overlap`, the forbidden direction). The census was `504P/335W/0F/128S` before AND after, row for row.
+  **Mechanism:** a transcription into a new representation is checked against intuitions about the grammar ("leading
+  `*` = one segment") rather than against the function's control flow, and the oracle has no interior-wildcard or
+  empty-`after_peer` vector, so `0F` is silent. The four string transcriptions (go executed, haskell/ocaml/swift read)
+  carry no such arm. **Enforcement:** `Selftest.lean` K2-1..24 (planted red: the every-position arm → 3 rows; `[]` →
+  K2-23; the tail on `matchesSeg` → K2-24). **When a peer re-models a pseudocode function, derive each arm from a
+  line of the text and give the text's own edge cases (empty remainder, a second `*`) a row.** Residual: a pattern
+  with `//` re-enters the text's `/*/` arm by character indexing; logged `A-LEAN-K2-1`, not modelled.
+
 - **A RESERVATION ENFORCED AT ONE HANDLER IS A RESERVATION OF THAT HANDLER — enumerate every writer of the path,
   and every conjunct of the rule.** 2026-10-07, building rev 4 on M1. The revocation set was "grow-only" on all five
   because `tree:put` refused writes under it; `system/handler` `unregister` unbinds paths derived from the caller's

@@ -74,6 +74,7 @@ module EntityCore.Peer
   , ownKeep
   ) where
 
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Concurrent.STM
 import Control.Monad (forM_, when)
 import qualified Data.Map.Strict as Map
@@ -131,6 +132,12 @@ data Peer = Peer
   , peerSeedPolicy :: SeedPolicy
   , peerConformance :: Bool -- ^ --validate: register the system/validate/* §7a handlers
   , peerAdmission :: Admission
+  , peerHandshakeLive :: MVar (Map.Map ByteString Entity)
+    -- ^ §4.2's "at most one live handshake token per remote identity" (0.8.3.38,
+    -- -P): the last token a handshake mint delivered to each remote, keyed by its
+    -- identity hash. 'mintGrantFor' revokes the entry a fresh mint replaces, and
+    -- holding this 'MVar' serializes the mint, its record and that revocation, so
+    -- two handshakes from one remote cannot each keep a live token.
   }
 
 -- | §4.10 (e)–(h) (0.8.3.26): the pre-authentication bounds, each finite and
@@ -579,6 +586,10 @@ recordIssued p token = do
 -- (at the chain step), and @expires_at + S@ is exactly the instant the root first
 -- reads as expired. "After" admits any later instant, so the sweep waits @S_MAX@
 -- (300 s) and the expired answer stays observable for that long.
+-- Since 0.8.3.34 the record is §5.2 step 4b, after validity, so a dropped record no
+-- longer moves an expired root's answer (it stays @capability_expired@) and A-HS-K-2's
+-- premise is gone. The S_MAX threshold is kept: dropping later than @+ S@ is still
+-- the SHOULD, and nothing now observes the difference.
 sweepIssuedRecords :: Peer -> Word64 -> IO ()
 sweepIssuedRecords p t = do
   r <- Store.tryBindingsUnder (peerStore p) (Cap.issuedBase (peerLocal p) <> "/")
@@ -598,7 +609,7 @@ sweepIssuedRecords p t = do
 mintToken :: Peer -> ByteString -> Maybe ByteString -> [Value] -> IO (Entity, Entity)
 mintToken p granteeHash parent grants = do
   t <- nowMs
-  pure (mintTokenAt p t granteeHash parent Nothing grants)
+  mintTokenAt p t granteeHash parent Nothing grants
 
 -- | 'mintToken' with @created_at@ supplied by the caller and §5.6's MIN_DEFINED
 -- ceiling attached, so a computed @expires_at@ is guaranteed relative to the SAME
@@ -609,27 +620,37 @@ mintToken p granteeHash parent grants = do
 -- no expiry -- the ONLY "no bound" spelling. @Just v@ is emitted verbatim,
 -- including @v == created_at@, which §5.6 rule 2 requires for @ttl_ms == 0@ and
 -- which means "already expired at every observable instant", not "unbounded".
-mintTokenAt :: Peer -> Word64 -> ByteString -> Maybe ByteString -> Maybe Word64 -> [Value] -> (Entity, Entity)
+mintTokenAt :: Peer -> Word64 -> ByteString -> Maybe ByteString -> Maybe Word64 -> [Value] -> IO (Entity, Entity)
 mintTokenAt = mintTokenLinked "parent"
 
 -- | 'mintTokenAt' naming its link field: @"parent"@ for a §5.5 chain link, or
 -- @"minted_under"@ for S-15 rule 3's link from a grant minted at a caller's request
 -- to the caller's token (core post-0.8.3.25 B C-10: never a chain link).
-mintTokenLinked :: Text -> Peer -> Word64 -> ByteString -> Maybe ByteString -> Maybe Word64 -> [Value] -> (Entity, Entity)
-mintTokenLinked linkField p createdAt granteeHash parent expiresAt grants =
+--
+-- 0.8.3.34 §5.1 *Across a restart* and §3.6: this peer is memory-only, so it takes
+-- the second branch, and every root it mints after a start must differ from every
+-- root it minted before. Every runtime mint — root, self-delegated child, handler
+-- grant — carries a @nonce@ of 16 CSPRNG bytes, chosen here and never taken from a
+-- request [MUST]. Configured authority MAY omit it; this peer carries it there too.
+-- (In IO for that draw.) BEFORE (until 2026-11-27): no nonce, and the mint was a pure
+-- function of its inputs, so two mints of one grant in one millisecond were one root.
+mintTokenLinked :: Text -> Peer -> Word64 -> ByteString -> Maybe ByteString -> Maybe Word64 -> [Value] -> IO (Entity, Entity)
+mintTokenLinked linkField p createdAt granteeHash parent expiresAt grants = do
+  nonce <- getRandomBytes 16 :: IO ByteString
   let dat =
         VMap
           ( [ (VText "granter", VBytes (idIdentityHash (peerIdentity p)))
             , (VText "grantee", VBytes granteeHash)
             , (VText "grants", VArray grants)
             , (VText "created_at", VUInt createdAt)
+            , (VText "nonce", VBytes nonce)
             ]
               ++ maybe [] (\e -> [(VText "expires_at", VUInt e)]) expiresAt
               ++ maybe [] (\ph -> [(VText linkField, VBytes ph)]) parent
           )
       token = makeEntity "system/capability/token" dat
       sgn = signEntity (peerIdentity p) token
-   in (token, sgn)
+  pure (token, sgn)
 
 -- | The handshake mint (B2 of the M1 round; post-0.8.3.25 S-7 rev 11 as the analysis
 -- keeps it). @expires_at = created_at + ttl_ms@ of the MATCHED policy entry when it
@@ -642,6 +663,9 @@ mintTokenLinked linkField p createdAt granteeHash parent expiresAt grants =
 -- so if that earlier token was revoked the new one is too. A collision with a marker
 -- steps @created_at@ BACK one millisecond and mints again (the means the text's note
 -- names), never forward past the clock.
+-- Since 0.8.3.34 every mint carries a fresh @nonce@ ('mintTokenLinked'), so no mint is
+-- byte-identical to an earlier one and the step-back is unreachable; it is kept as a
+-- no-op guard. BEFORE (until 2026-11-27): the step-back was the live defence.
 handshakeMint :: Peer -> Word64 -> ByteString -> [Value] -> Maybe Word64 -> IO (Entity, Entity)
 handshakeMint p t0 kh grants ttl = handshakeMintCapped p t0 kh grants ttl Nothing
 
@@ -651,7 +675,7 @@ handshakeMintCapped :: Peer -> Word64 -> ByteString -> [Value] -> Maybe Word64 -
 handshakeMintCapped p t0 kh grants ttl entryExp = go (0 :: Int) t0
   where
     go n t = do
-      let minted@(token, _) = mintTokenAt p t kh Nothing (Cap.minDefined [ttl >>= Cap.addTtl t, entryExp]) grants
+      minted@(token, _) <- mintTokenAt p t kh Nothing (Cap.minDefined [ttl >>= Cap.addTtl t, entryExp]) grants
       marked <- isJust <$> Store.hashAt (peerStore p) (Cap.revocationMarkerPath (peerLocal p) (entHash token))
       if marked && t > 0 && n < 4096 then go (n + 1) (t - 1) else pure minted
 
@@ -937,12 +961,42 @@ connectStructureRefusal exec
 -- -K K3 / its §4.2 text: "The token it mints, at authenticate or renew, is recorded
 -- before the response is sent" — 'Left' is the failed record write, and then no token
 -- is delivered.
+--
+-- -P (0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. Once this
+-- mint is recorded, the token the last handshake delivered to the same remote identity
+-- — if it is not expired and not already marked — gets a marker (§5.1), so the granter
+-- holds at most one live handshake token per remote. This one function serves
+-- authenticate, renew and the dialer's reciprocal grant, so both ends revoke by the one
+-- rule. A marker that does not land fails the mint (§5.1: 500 storage_error, 507
+-- storage_full), and the new token is not delivered.
+-- BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
 mintGrantFor :: Peer -> Entity -> Text -> IO (Either Outcome (Entity, Entity))
-mintGrantFor p remotePeer remotePid = do
+mintGrantFor p remotePeer remotePid = modifyMVar (peerHandshakeLive p) $ \live -> do
   t <- nowMs
   (grants, ttl, entryExp) <- deriveSeedGrants p t remotePeer remotePid
   minted@(token, _) <- handshakeMintCapped p t (entHash remotePeer) grants ttl entryExp
-  fmap (const minted) <$> recordIssued p token
+  recorded <- recordIssued p token
+  let key = entHash remotePeer
+  replaced <- case (recorded, Map.lookup key live) of
+    (Left o, _) -> pure (Left o)
+    (Right (), Just prev) | entHash prev /= entHash token -> revokeReplaced t prev
+    (Right (), _) -> pure (Right ())
+  pure $ case replaced of
+    Left o -> (live, Left o)
+    Right () -> (Map.insert key token live, Right minted)
+  where
+    revokeReplaced t prev
+      | Cap.validityAt t prev == Cap.Expired = pure (Right ()) -- expired on S-8's predicate: not live
+      | otherwise = do
+          let marker =
+                makeEntity
+                  "system/capability/revocation"
+                  (VMap [(VText "token", VBytes (entHash prev)), (VText "revoked_at", VUInt t)])
+          r <- Store.tryBindIfAbsent (peerStore p) (Cap.revocationMarkerPath (peerLocal p) (entHash prev)) marker
+          pure $ case r of
+            Left Store.FaultFull -> Left (errMsg 507 "storage_full" "the replaced handshake token's marker could not be written")
+            Left Store.FaultError -> Left (errMsg 500 "storage_error" "the replaced handshake token's marker could not be written")
+            Right _ -> Right ()
 
 -- ── the session's frames (§4.1, §4.4, §4.6, §4.7) ─────────────────────────────
 
@@ -1844,7 +1898,7 @@ mintBounded p bound boundFrame policy reqGrants reqTtlMs granteeHash parent = do
           entryTtlExpiry = policy >>= (\(_, ttl, _) -> ttl) >>= Cap.addTtl createdAt
           entryExpiry = policy >>= \(_, _, ex) -> ex
           expiresAt = Cap.minDefined [boundExpiry, entryTtlExpiry, entryExpiry, reqExpiry]
-          (token, sgn) = mintTokenAt p createdAt granteeHash parent expiresAt reqGrants
+      (token, sgn) <- mintTokenAt p createdAt granteeHash parent expiresAt reqGrants
       let grantResult = makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
           delivered =
             okI
@@ -2024,8 +2078,15 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                 -- whatever is bound (§5.1), and a root's issuance record stays until
                 -- the peer drops it." The marker is the ONLY write; the record of the
                 -- revoked root is not touched (DRAFT 1's optional unbind is deleted).
-                _ <- Store.bindIfAbsent (peerStore p) markerPath marker
-                pure (ok emptyParams)
+                --
+                -- 0.8.3.34 §5.1: a marker that did not land is 500 storage_error (507
+                -- when full), and the token is then not revoked. BEFORE (until
+                -- 2026-11-27): 'Store.bindIfAbsent', whose write could not report a
+                -- failure, so a failed marker answered 200.
+                Store.tryBindIfAbsent (peerStore p) markerPath marker >>= \case
+                  Left Store.FaultFull -> pure (errMsg 507 "storage_full" "revoke: the marker could not be written")
+                  Left Store.FaultError -> pure (errMsg 500 "storage_error" "revoke: the marker could not be written")
+                  Right _ -> pure (ok emptyParams)
     "configure" -> case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
       Just pp -> case policyPatternRefusal pp of
@@ -2500,10 +2561,10 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
             else do
             -- rules 2-3: expires_at and minted_under (B C-10) from the presented
             -- capability.
-            let (token, sgn) =
+            (token, sgn) <-
                   mintTokenLinked "minted_under" p t (idIdentityHash (peerIdentity p)) (entHash <$> callerCap)
                     (callerCap >>= (`uintField` "expires_at")) grantScope
-                -- The grant's signature is NOT in this write set: it is kept through
+            let -- The grant's signature is NOT in this write set: it is kept through
                 -- 'keepEntity' once the grant is bound (C DRAFT 7 item 3c — the peer's
                 -- own handlers keep through keep), and so are the chain's (B5).
                 writes =
@@ -2750,6 +2811,17 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
         nonEmpty :: Maybe [a] -> Bool
         nonEmpty = maybe False (not . null)
         nPresent = length (filter id [maybe False (const True) mcapability, nonEmpty mgranters, nonEmpty mcapSigs])
+        -- GUIDE-CONFORMANCE §7a.1 @reentry_ancestors@ (built with core 0.8.3.39's -37-A
+        -- wire rows): the credential's parent links, the leaf's parent first, up to
+        -- and including the root. Absent, the leaf is a root. It belongs to the
+        -- PRESENTED arm, so without the triple it is 400 invalid_params, and so is a
+        -- value that is not an array of entities. The links ride in params like the
+        -- rest of the credential (§7a.2a), join the verification bundle below, and
+        -- are forwarded in the outbound envelope's @included@ so the target can walk
+        -- the chain whose root it minted. BEFORE (until 2026-11-27): not read; a
+        -- delegated credential's parent resolved nowhere and the chain failed closed.
+        ancestorsPresent = isJust (field prm "reentry_ancestors")
+        mancestors = entityListField prm "reentry_ancestors"
      in case mvalue of
           Nothing -> pure (errMsg 400 "invalid_params" "dispatch-outbound requires value")
           Just value
@@ -2758,6 +2830,10 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
             | Left why <- parseDeadlineMs prm -> pure (errMsg 400 "invalid_params" why)
             | nPresent /= 0 && nPresent /= 3 ->
                 pure (errMsg 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none")
+            | ancestorsPresent && isNothing mancestors ->
+                pure (errMsg 400 "invalid_params" "reentry_ancestors must be an array of capability entities")
+            | ancestorsPresent && nPresent /= 3 ->
+                pure (errMsg 400 "invalid_params" "reentry_ancestors belongs to the presented arm")
             -- Post-0.8.3.30 D DRAFT 2 item 1: a `target` §1.4's dispatch_path refuses
             -- (`entity://X/...`, X not a peer_id) targets NO peer — 400 invalid_path,
             -- and nothing is dispatched. It is never read as local and so never
@@ -2770,6 +2846,7 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                 let hasCred = nPresent == 3
                     granterPeers = if hasCred then fromMaybe [] mgranters else []
                     capSignatures = if hasCred then fromMaybe [] mcapSigs else []
+                    ancestors = if hasCred then fromMaybe [] mancestors else []
                     mcred = if hasCred then mcapability else Nothing
                     -- §7a.1: [value] IS the outbound params data — pass through, do NOT re-wrap.
                     inner = makeEntity "primitive/any" value
@@ -2793,7 +2870,7 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                     -- fails closed and reads at the wire as an authority refusal.
                     credEntities =
                       if hasCred
-                        then maybe [] (: []) mcapability ++ granterPeers ++ capSignatures
+                        then maybe [] (: []) mcapability ++ ancestors ++ granterPeers ++ capSignatures
                         else []
                     bundle = [(entHash e, e) | e <- credEntities] ++ baseIncluded
                     resolve' h = case lookup h bundle of Just e -> Just e; Nothing -> resolve h
@@ -2835,7 +2912,9 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                         -- EXECUTE at the request layer (§6.11(c)) — a timer owned by the
                         -- call, never a connection-wide one.
                         let mdeadline = either (const Nothing) id (parseDeadlineMs prm)
-                        res <- outboundDispatch p conn target operation inner (Just resource) mcred granterPeers capSignatures mdeadline
+                        -- The ancestors travel with the granters: outboundDispatch puts both
+                        -- in the outbound @included@ (§7a.1, 0.8.3.39).
+                        res <- outboundDispatch p conn target operation inner (Just resource) mcred (ancestors ++ granterPeers) capSignatures mdeadline
                         case res of
                           -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
                           -- `§6.11` this message used to carry is encoded and sent.
@@ -3315,9 +3394,9 @@ dispatch p conn env = do
                   ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
                   ReqAuthzDeny -> pure (errOc 403 "capability_denied")
-                  -- -K K2 at the chain step: no issuance record (capability_denied),
-                  -- or no record and a held marker (capability_revoked, the pin).
-                  ReqChainRefused code -> pure (errOc 403 code)
+                  -- (-K K2's chain-step refusal, ReqChainRefused, is gone: since
+                  -- 0.8.3.34 the record is §5.2 step 4b and arrives as ReqAllowRevoked
+                  -- "capability_denied", after scope. BEFORE: 2026-11-19 → 11-27.)
                   ReqStorageError -> pure (errMsg 500 "storage_error" "a record or marker read failed")
                   ReqAllow -> authorized Nothing
                   ReqAllowRevoked code -> authorized (Just code)
@@ -3541,8 +3620,9 @@ createPeer seed seedPolicy conformance = do
   identity <- either error pure (identityOfSeed seed)
   store <- Store.newStore
   admission <- newAdmission
+  handshakeLive <- newMVar Map.empty
   let localPeer = idPeerId identity
-      p = Peer identity store localPeer seedPolicy conformance admission
+      p = Peer identity store localPeer seedPolicy conformance admission handshakeLive
   -- local identity entity in the store (root-granter resolution)
   Store.putEntity store (idPeerEntity identity)
   -- §9.5 type floor (render-from-model seam; minimal seed at S3, A-HS-009)

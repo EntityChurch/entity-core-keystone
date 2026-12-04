@@ -351,7 +351,16 @@ run() {
 #         sweep) and +12 IDraft1Spec (the -I section-6 rows through the PD-2 gate).
 #         Re-pointed to -I: IllTypedScopeSpec R2-relaxation, Fold24Spec V4a. Plant: the
 #         marker pin removed -> K2c and K2e red.
-FLOOR="${HS_TEST_FLOOR:-1117}"
+#   1140 = 2026-11-27, core 0.8.3.34-.39 (spec-data v0.8.3.38 and v0.8.3.39), +13 Fold0838Spec
+#         (RS1-RS3 the record is section 5.2 step 4b, after scope, validity and revocation;
+#         NC1-NC2 the token nonce; MK1-MK2 a marker that does not land is 500/507; P1-P4 -P's
+#         revoke-on-replace at authenticate and renew; M1-M2 -M's patterns_overlap) and +10
+#         Fold0839Spec (A0, A-b, A-c, A-d -37-A at the sender; T1-T2 the target keeps its
+#         clock; R1-R4 reentry_ancestors). Re-pointed: M1Rev11Spec's step-back row (the
+#         nonce makes a same-millisecond mint a different root); TypeRegistrySpec pins
+#         system/peer, protocol/error and delivery-spec AHEAD of the corpus and moves
+#         token and execute/response. Ten plants, each red on its named rows.
+FLOOR="${HS_TEST_FLOOR:-1140}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

@@ -77,6 +77,11 @@ structure Peer where
   openGrants : Bool
   conformance : Bool
   limits : Limits
+  /-- §4.2's "at most one live handshake token per remote identity" (0.8.3.38, -P): the last
+  token a handshake mint delivered to each remote, keyed by the hex of its identity hash.
+  `currentGrant` revokes the entry a fresh mint replaces; the mutex serializes the mint, its
+  record and that revocation, so two handshakes from one remote cannot each keep a live token. -/
+  handshakeLive : Std.Mutex (Std.HashMap String Entity)
 
 /-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
 per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
@@ -320,10 +325,13 @@ def ownDeclaresNoScope (pattern : String) : Bool :=
 
 -- ── token minting (§6.9 / §6.2) ───────────────────────────────────────────────
 
-/-- Mint a root capability token granted by us to `granteeHash`; sign it. -/
+/-- Mint a capability token granted by us to `granteeHash`; sign it. PURE: `nonce` is the
+caller's (`mintNonce`); every RUNTIME mint passes one, and an off-protocol test fixture that
+signs with a peer's key may pass none. -/
 def mintTokenAt (peer : Peer) (createdAt : UInt64) (granteeHash : ByteArray)
     (parent : Option ByteArray) (expiresAt : Option UInt64)
-    (grants : List Value) (mintedUnder : Option ByteArray := none) : Entity × Entity :=
+    (grants : List Value) (mintedUnder : Option ByteArray := none)
+    (nonce : Option ByteArray := none) : Entity × Entity :=
   let data := [(.text "granter", .bytes peer.identity.identityHash),
                (.text "grantee", .bytes granteeHash),
                (.text "grants", .array grants),
@@ -331,13 +339,23 @@ def mintTokenAt (peer : Peer) (createdAt : UInt64) (granteeHash : ByteArray)
               ++ (match expiresAt with | some e => [(.text "expires_at", .uint e)] | none => [])
               ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])
               ++ (match mintedUnder with | some m => [(.text "minted_under", .bytes m)] | none => [])
+              ++ (match nonce with | some n => [(.text "nonce", .bytes n)] | none => [])
   let token := make "system/capability/token" (.map data)
   (token, EntityCore.Identity.signEntity peer.identity token)
+
+/-- 0.8.3.34 §3.6 / §5.1 *Across a restart*: `nonce`, 16 bytes from a cryptographically secure
+source (`IO.getRandomBytes`), on EVERY token this peer mints at runtime — root or self-delegated
+child — chosen here and never taken from a request [MUST]. This peer is memory-only, so it takes
+§5.1's second branch: every root it mints after a start must differ from every root it minted
+before. Configured authority MAY omit it; this peer carries it there too.
+BEFORE (until 2026-11-27): no `nonce`; two mints of the same grant at the same millisecond were
+one root. -/
+def mintNonce : IO ByteArray := IO.getRandomBytes 16
 
 def mintToken (peer : Peer) (granteeHash : ByteArray) (parent : Option ByteArray)
     (grants : List Value) : IO (Entity × Entity) := do
   let now ← EntityCore.Net.nowMs ()
-  pure (mintTokenAt peer now granteeHash parent none grants)
+  pure (mintTokenAt peer now granteeHash parent none grants (nonce := some (← mintNonce)))
 
 /-- A ROOT minted DISTINCT from every root this peer already holds a record of (-K §3.2: equal
 fields are one token with one record, so *"a peer that means two grants to end separately mints
@@ -346,13 +364,16 @@ where two grants of equal scope are distinct authorities (handler grants: one pe
 def mintDistinctRootAt (peer : Peer) (now : UInt64) (granteeHash : ByteArray)
     (expiresAt : Option UInt64) (grants : List Value) (mintedUnder : Option ByteArray := none) :
     IO (Entity × Entity) := do
+  -- Since 0.8.3.34 every runtime mint carries a fresh `nonce` (`mintNonce`), so the step below
+  -- can no longer find a recorded byte-identical root; it is kept as a no-op guard.
+  let nonce ← mintNonce
   let mut createdAt := now
   for _ in [0:64] do
-    let (token, sgn) := mintTokenAt peer createdAt granteeHash none expiresAt grants mintedUnder
+    let (token, sgn) := mintTokenAt peer createdAt granteeHash none expiresAt grants mintedUnder (some nonce)
     let path := "/" ++ peer.localPeer ++ "/system/capability/issued/" ++ hex token.hash
     if (← EntityCore.Store.hashAt peer.store path).isNone then return (token, sgn)
     createdAt := createdAt + 1
-  pure (mintTokenAt peer createdAt granteeHash none expiresAt grants mintedUnder)
+  pure (mintTokenAt peer createdAt granteeHash none expiresAt grants mintedUnder (some nonce))
 
 -- ── §6.9a seed policy ─────────────────────────────────────────────────────────
 
@@ -909,12 +930,16 @@ pinned order holds: chain, scope and expiry (403), then revocation of every link
 (403) — an out-of-scope capability answers `capability_denied` whatever else is wrong. -/
 inductive ReqVerdict | allow | authnFail | authzDeny | chainTooDeep | unresolvableGrantee
   | expired | notYetValid | revoked
-  /-- -K DRAFT 2: a record or marker read failed at root trust — `500 storage_error`. -/
+  /-- A record or marker read failed — `500 storage_error`, never an absence. -/
   | storageError
-  /-- -K DRAFT 2 K2/K4: the root has NO issuance record and a link carries a held marker —
-  `403 capability_revoked`, answered AT the chain step (§6.5's list, where the record check
-  sits), not deferred past scope as an ordinary revocation is. -/
-  | revokedUnrecorded
+  /-- §5.2 step 4b (0.8.3.34): a root this peer signed whose issuance record it does not hold
+  — `403 capability_denied`, DEFERRED like `expired`/`notYetValid`/`revoked` and decided after
+  them: its own step after revocation, so no earlier step's code depends on whether a record is
+  held.
+  BEFORE (2026-11-19 → 11-27, -K DRAFT 2): `revokedUnrecorded` — the record was read at root
+  trust (the chain step, `rootTrustRecord`) and answered at once, `capability_revoked` when a
+  link carried a marker, else `capability_denied`, ahead of scope and validity. -/
+  | noRecord
   deriving BEq
 
 /-- §5.2 step 2, author authentication (signature over the exec) — the 401 class.
@@ -955,40 +980,31 @@ def wellFormedHash (h : ByteArray) : Bool :=
   | some (0, n) => h.size == n + 32 && !h.data.all (· == 0)
   | _ => false
 
-/-- -K DRAFT 2 K2, §5.5 *Root trust* (post-0.8.3.33), for a chain checked against THIS peer —
-`verify_capability_chain`'s root-check branch, after the granter test:
-
-```
-    if not holds_issuance_record(root.content_hash, ctx):
-        if is_revoked(capability, ctx): return AUTHZ_DENY(capability_revoked)
-        return DENY
-```
-
-`none` = root trust does not refuse here (the granter test failed — the walk denies that, as
-before — or the record is held). With the granter test passed and NO record: `revoked` when ANY
-link of the chain carries a held marker (THE MARKER PIN, DRAFT 2's delta: *"A root with a marker
-answers `capability_revoked` whether or not its record is held"*), else `authzDeny`
-(`403 capability_denied`). A failed read of the record or of a marker is `storageError`
-(`500 storage_error`), never an absence. A multi-signature root's record is the local peer's
-record of having signed it (the same path, keyed by the root's hash).
+/-- §5.2 step 4b (0.8.3.34), `holds_issuance_record` of the chain's ROOT, for a chain checked
+against THIS peer — its own step, AFTER scope, validity and revocation (`verifyRequest` reaches
+it only on a chain that verified and is unrevoked, so root trust has already made the root this
+peer's: a single-signature root it signed, or a quorum root it co-signed). `none` = the record is
+held; `noRecord` = it is not (`403 capability_denied`, deferred past scope); `storageError` = the
+read failed (`500 storage_error`, never an absence). A multi-signature root's record is the local
+peer's record of having signed it (the same path, keyed by the root's hash).
 
 Only THIS site reads a record. The §1.4 PD-2 presented-authority arm
 (`targetMintedPeersRelaxation`) verifies a root the TARGET signed and cannot hold its record; a
 stored entry carrying `minted_under` (`parentValid`) reads its link, not the root's record
-(§3.2); a handler's own grant is §6.8's validation, not this walk. -/
-def rootTrustRecord (peer : Peer) (env : Envelope) (cap : Entity) (chain : List Entity) :
-    IO (Option ReqVerdict) := do
-  let some root := chain.getLast? | return none
-  let auth ← rootAuthorityOf peer env root
-  if !EntityCore.Capability.rootAuthorityOk auth then return none
+(§3.2); a handler's own grant is §6.8's validation, not this walk.
+
+BEFORE (2026-11-19 → 11-27, -K DRAFT 2 K2): `rootTrustRecord`, read in root trust's branch
+after the granter test and AHEAD of scope, validity and revocation; with no record it answered
+`capability_revoked` when a link carried a held marker (the marker pin), else
+`capability_denied`, at once. Since 0.8.3.34 a revoked root answers `capability_revoked` at the
+revocation step whether or not its record is held, and an unrecorded root that is also out of
+scope or expired answers scope's or validity's code first. -/
+def issuanceRecordStep (peer : Peer) (chain : List Entity) : IO (Option ReqVerdict) := do
+  let some root := chain.getLast? | return some .authzDeny
   match ← holdsIssuanceRecord peer root.hash with
   | .error _ => pure (some .storageError)
   | .ok true => pure none
-  | .ok false =>
-    match ← isRevokedE peer env cap with
-    | .error _ => pure (some .storageError)
-    | .ok true => pure (some .revokedUnrecorded)   -- THE MARKER PIN
-    | .ok false => pure (some .authzDeny)
+  | .ok false => pure (some .noRecord)
 
 /-- The resolve layer: envelope → ResolvedChain → pure `Capability.classifyChain`,
 plus §5.2 author authn (crypto, shell) + revocation (store, shell).
@@ -1025,9 +1041,9 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
             -- `minted_under` marks a grant minted at a caller's request (the handler's own
             -- dispatch authority, grantee = this peer); it is never a bearer credential.
             if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
-            -- -K K2 (root trust, §5.5): the issuance record, in the root-check branch AFTER the
-            -- granter test (`rootTrustRecord`).
-            if let some v ← rootTrustRecord peer env cap chain then return v
+            -- The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is its own step
+            -- after revocation, below. BEFORE (-K DRAFT 2, 2026-11-19 → 11-27) root trust read it
+            -- here, ahead of the chain walk, scope and validity (`rootTrustRecord`).
             match ← chainOutcomeOf peer env chain with
             | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
             | .deny => pure .authzDeny
@@ -1041,7 +1057,11 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
               else match ← isRevokedE peer env cap with
                 | .error _ => pure .storageError
                 | .ok true => pure .revoked
-                | .ok false => pure .allow
+                | .ok false =>
+                  -- §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation.
+                  match ← issuanceRecordStep peer chain with
+                  | some v => pure v
+                  | none => pure .allow
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -1298,21 +1318,53 @@ def handshakeMintAt (peer : Peer) (now : UInt64) (granteeHash : ByteArray) (gran
   -- rev 14 S-15: `expires_at` = MIN_DEFINED(created_at + ttl_ms, the entry's expires_at).
   let expOf (c : UInt64) : Option UInt64 :=
     EntityCore.Capability.minDefined [ttl.bind (fun t => EntityCore.Capability.addTtl c t), entryExpiry]
+  -- Since 0.8.3.34 every runtime mint carries a fresh `nonce` (`mintNonce`), so the step-back
+  -- below can no longer find a byte-identical revoked mint; it is kept as a no-op guard.
+  let nonce ← mintNonce
   let mut createdAt := now
   for _ in [0:64] do
-    let (token, sgn) := mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants
+    let (token, sgn) := mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants (nonce := some nonce)
     if !(← revocationMarkerExists peer token.hash) then return (token, sgn)
     createdAt := createdAt - 1
-  pure (mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants)
+  pure (mintTokenAt peer createdAt granteeHash none (expOf createdAt) grants (nonce := some nonce))
 
 def handshakeMint (peer : Peer) (granteeHash : ByteArray) (grants : List Value)
     (ttl : Option UInt64) (entryExpiry : Option UInt64 := none) : IO (Entity × Entity) := do
   handshakeMintAt peer (← EntityCore.Net.nowMs ()) granteeHash grants ttl entryExpiry
 
+/-- -P (0.8.3.38 §4.2, [MUST]): revoke, by marker (§5.1), the handshake token `prev` that a
+fresh mint replaces — if it is still live (unexpired at `expires_at + S` and unmarked). `none`
+= done (or nothing to do); `some refusal` = the marker did not land (`500 storage_error`, `507
+storage_full`), and the mint fails. A marker already bound is never overwritten. -/
+def revokeReplacedHandshake (peer : Peer) (prev : Entity) : IO (Option Outcome) := do
+  let now ← EntityCore.Net.nowMs ()
+  let expired := match uintField prev "expires_at" with
+    | some x => decide (x.toNat + EntityCore.Capability.SKEW_S_MS ≤ now.toNat)
+    | none => false
+  if expired then return none
+  if ← revocationMarkerExists peer prev.hash then return none
+  let marker := make "system/capability/revocation"
+    (.map [(.text "token", .bytes prev.hash), (.text "revoked_at", .uint now)])
+  match ← EntityCore.Store.tryBindIfAbsent peer.store (revocationMarkerPath peer.localPeer prev.hash) marker with
+  | .error "storage_full" =>
+    pure (some (err 507 "storage_full" (some "the replaced handshake token's marker could not be written: nothing was minted")))
+  | .error _ =>
+    pure (some (err 500 "storage_error" (some "the replaced handshake token's marker could not be written: nothing was minted")))
+  | .ok _ => pure none
+
 /-- The grant the granter delivers to `remotePeer` now (§4.2, §4.4): floor ∪ the matched
-policy entry, minted with that entry's lifetime — one function for `authenticate` and
-`renew`, so the two cannot drift. -/
-def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome := do
+policy entry, minted with that entry's lifetime — one function for `authenticate`, `renew`
+and the dialer's reciprocal grant (`Transport`), so the three cannot drift.
+
+-P (0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. When this mint is
+recorded, the token the last handshake delivered to the same remote identity
+(`Peer.handshakeLive`) — if it is unexpired and unrevoked — gets a marker, so the granter holds
+at most one live handshake token per remote. Because this one function serves every handshake
+mint, both ends revoke by the one rule. A marker that does not land fails the mint, and the new
+token is not delivered. The whole step runs under `handshakeLive`'s mutex.
+BEFORE (until 2026-11-27): the replaced token stayed live until it expired. -/
+def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome :=
+  peer.handshakeLive.atomically do
   let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer remotePeerId
   -- §5.1's record sweep (SHOULD) rides the handshake: each authenticate/renew may add a record,
   -- so this is where expired ones are dropped.
@@ -1323,6 +1375,11 @@ def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : I
   -- token delivered. This peer reuses no token (`handshakeMintAt` mints fresh every time), so
   -- §4.2's reuse clause — *"its issuance record is held"* — has no road here.
   if let .error refusal ← recordIssuance peer token then return refusal
+  let key := hex remotePeer.hash
+  if let some prev := (← get).get? key then
+    if !baEq prev.hash token.hash then
+      if let some refusal ← revokeReplacedHandshake peer prev then return refusal
+  modify (·.insert key token)
   let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
   pure (ok grantResult [ (token.hash, token),
                          (peer.identity.identityHash, peer.identity.peerEntity),
@@ -2147,6 +2204,7 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     let entryEnd := policy.bind (fun e => uintField e "expires_at")
     let expiresAt := EntityCore.Capability.minDefined [parentExpiry, callerExpiry, reqExpiry, entryExpiry, entryEnd]
     let (token, sgn) := mintTokenAt peer createdAt granteeHash parent expiresAt reqGrants
+                          (nonce := some (← mintNonce))
     -- -K K3 (§6.2 `request` step 4): a ROOT (`parent` none — `request`) is recorded before it
     -- is returned; a failed write is `500`/`507` and no token. A CHILD (`delegate`, `parent`
     -- set) is not recorded: its chain's root carries the record.
@@ -2274,8 +2332,14 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
          let now ← EntityCore.Net.nowMs ()
          let record := make "system/capability/revocation"
            (Value.map [(.text "token", .bytes tokenH), (.text "revoked_at", .uint now)])
-         let _ ← EntityCore.Store.bindIfAbsent peer.store markerPath record
-         pure (ok EntityCore.Wire.emptyParams))
+         -- 0.8.3.34 §5.1: a marker that did not land is `500 storage_error` (`507
+         -- storage_full`), and the token is then not counted as revoked. A bound marker is
+         -- never overwritten (no write is attempted, so none can fail).
+         -- BEFORE (until 2026-11-27): `bindIfAbsent`, whose write could not report a failure.
+         match ← EntityCore.Store.tryBindIfAbsent peer.store markerPath record with
+         | .error "storage_full" => pure (err 507 "storage_full" (some "revoke: the marker could not be written"))
+         | .error _ => pure (err 500 "storage_error" (some "revoke: the marker could not be written"))
+         | .ok _ => pure (ok EntityCore.Wire.emptyParams))
   | "configure" =>
     (match params.bind (fun p => textField p "peer_pattern") with
      | none => pure (err 400 "unexpected_params" (some "configure: missing peer_pattern"))
@@ -2809,10 +2873,25 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
     match field p "value" with
     | none => pure (err 400 "invalid_params" (some "dispatch-outbound requires value"))
     | some value =>
+      -- GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` (built with -37-A's wire rows, 0.8.3.39):
+      -- the credential's parent links, the leaf's parent first, up to and including the root.
+      -- Absent, the leaf is a root. Present, it is an array of entities (a member that does not
+      -- decode makes it malformed, never a shorter list) and belongs to the presented arm, so
+      -- without the triple it is 400 invalid_params and nothing is sent. The links ride in
+      -- params like the rest of the credential (§7a.2a), join the verification bundle, and are
+      -- forwarded in the outbound envelope's `included` so the target can walk the chain it
+      -- minted the root of. BEFORE (until 2026-11-27): no such carrier.
+      let ancestorsPresent := (field p "reentry_ancestors").isSome
+      let ancestorsE := entityList "reentry_ancestors"
       if nPresent != 0 && nPresent != 3 then
         pure (err 400 "invalid_params" (some "dispatch-outbound reentry authority is all-or-none"))
+      else if ancestorsPresent && ancestorsE.isNone then
+        pure (err 400 "invalid_params" (some "reentry_ancestors must be an array of capability entities"))
+      else if ancestorsPresent && nPresent != 3 then
+        pure (err 400 "invalid_params" (some "reentry_ancestors belongs to the presented arm"))
       else do
         let hasCred := nPresent == 3
+        let ancestors := if hasCred then ancestorsE.getD [] else []
         let cred := if hasCred then capability else none
         let granters := if hasCred then granterPeers.getD [] else []
         let capSigs := if hasCred then capSignatures.getD [] else []
@@ -2827,7 +2906,7 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
         -- PARAMS (ratified shape (a), in-band), so they are not in the parent
         -- envelope's `included` and a verifier handed that alone cannot resolve a
         -- single link. The bundle merges them in.
-        let credEntities := (match cred with | some c => [c] | none => []) ++ granters ++ capSigs
+        let credEntities := (match cred with | some c => [c] | none => []) ++ granters ++ capSigs ++ ancestors
         let bundle : Envelope :=
           { root := env.root, included := credEntities.map (fun e => (e.hash, e)) ++ env.included }
         -- §1.4: target_peer = extract_peer(uri, local_peer_id). The validator sends the
@@ -2868,8 +2947,9 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
             pure (err 403 "capability_denied"
                    (some "outbound sub-dispatch not authorized by the handler grant"))
           else
+            -- The ancestors travel with the granters: `outboundDispatch` puts both in `included`.
             match ← outboundDispatch peer conn target operation inner (some resource)
-                     cred granters capSigs deadlineMs with
+                     cred (ancestors ++ granters) capSigs deadlineMs with
             -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
             -- `§6.11` this message used to carry is encoded and sent.
             -- §3.3's 503 default (post-0.8.3.24 rev 1, X-10): no reentry seam is a GENERIC
@@ -3152,15 +3232,16 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
           | .expired => some (err 403 "capability_expired")
           | .notYetValid => some (err 403 "capability_not_yet_valid")
           | .revoked => some (err 403 "capability_revoked")
+          -- §5.2 step 4b (0.8.3.34): emitted after scope, as step 4's codes are.
+          | .noRecord => some (err 403 "capability_denied")
           | _ => none
         match verdict with
         | .unresolvableGrantee => pure (err 401 "unresolvable_grantee")
         | .authnFail => pure (err 401 "authentication_failed")
         | .authzDeny => pure (err 403 "capability_denied")
-        | .revokedUnrecorded => pure (err 403 "capability_revoked")
         | .storageError => pure (err 500 "storage_error")
         | .chainTooDeep => pure (err 400 "chain_depth_exceeded")
-        | .allow | .expired | .notYetValid | .revoked => do
+        | .allow | .expired | .notYetValid | .revoked | .noRecord => do
           -- (The §1.4 address gate that used to sit here has moved ABOVE the verdict —
           -- §4.7 0.8.2.6 orders it before authentication. Reaching this arm at all now
           -- means the path is local, or names no peer.)
@@ -3296,7 +3377,7 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
     | none => EntityCore.Identity.generate
   let store ← EntityCore.Store.create
   let peer : Peer := { identity, store, localPeer := identity.peerId, openGrants, conformance,
-                       limits := ← Limits.new }
+                       limits := ← Limits.new, handshakeLive := ← Std.Mutex.new ∅ }
   -- local identity entity in the store (root-granter resolution)
   EntityCore.Store.putEntity store identity.peerEntity
   -- publish the 54 core types (§9.5), and beside them the Signature Handler's two op types

@@ -220,7 +220,10 @@ final class AmendDraft2Tests: XCTestCase {
             ("d2-b0", [("bounds", .textMap([("ttl", .text("x"))]))], "bounds.ttl not a uint"),
             ("d2-b1", [("bounds", .textMap([("visited", .array([.uint(1)]))]))], "bounds.visited not a path list"),
             ("d2-t0", [("deliver_to", .textMap([("uri", .uint(5)), ("operation", .text("x"))]))], "deliver_to.uri not a path"),
-            ("d2-t1", [("deliver_to", .textMap([("uri", .text("x"))]))], "deliver_to.operation absent"),
+            // core §3.11 / NATIVE §10.7: `operation` is OPTIONAL (arch -27-a §3.2), so a mistyped
+            // one is the refusal; its absence is well-typed (the row below). BEFORE (until
+            // 2026-11-27): `deliver_to.operation absent` → 400, as the old descriptor required it.
+            ("d2-t1", [("deliver_to", .textMap([("uri", .text("x")), ("operation", .uint(5))]))], "deliver_to.operation not text"),
         ]
         for (rid, extra, why) in rows {
             assertAnswer(try await ask(rid, extra), 400, "invalid_request", "D-2: \(why)")
@@ -229,6 +232,8 @@ final class AmendDraft2Tests: XCTestCase {
         assertAnswer(try await ask("d2-path", [], targets: ["../system/tree"]), 400, "invalid_path", "the invalid_path arm stays reachable")
         // Well-typed optional structs pass member types.
         assertAnswer(try await ask("d2-b-ok", [("bounds", .textMap([("ttl", .uint(5)), ("chain_id", .text("c"))]))]), 200, nil, "bounds typed")
+        assertAnswer(try await ask("d2-t-ok", [("deliver_to", .textMap([("uri", .text("x"))]))]), 200, nil,
+                     "deliver_to without operation (optional, defaults to receive)")
         // The same at the function the transport runs first.
         let mistyped = try raw(try authoredFields("d2-w", cap: cap, author: client, extra: [("resource", .textMap([("targets", .uint(5))]))]))
         XCTAssertTrue(Wire.executeMistyped(mistyped.root))

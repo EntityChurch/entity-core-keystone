@@ -1271,6 +1271,24 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	return nil
 }
 
+// AdoptDeliveredGrant takes the grant a `connect:renew` response delivers as this client's
+// credential (§4.4: renew delivers what the authenticate exchange would deliver now). It
+// answers false, adopting nothing, when the response delivers no acceptable grant.
+//
+// 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it replaces, so a
+// client that renews and goes on presenting its authenticate token is refused
+// `403 capability_revoked` (a granter MAY instead return the live token, which is why this
+// was never observed against a peer that reuses). BEFORE (until 2026-11-27): no such path;
+// every caller kept the authenticate token across a renew.
+func (cc *ClientConnection) AdoptDeliveredGrant(r Envelope) bool {
+	token, granterPeer, capSig, code := acceptDeliveredGrant(r)
+	if code != "" {
+		return false
+	}
+	cc.capability, cc.granterPeer, cc.capSignature = token, granterPeer, capSig
+	return true
+}
+
 // acceptDeliveredGrant is the initiator's acceptance of the grant an `authenticate`
 // response delivers (§6.9a.2): the token its result names, carried in `included`, its
 // granter's system/peer, and a signature by that granter over the token.

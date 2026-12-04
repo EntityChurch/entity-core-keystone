@@ -617,9 +617,34 @@ public enum Capability {
         return pattern
     }
 
+    /// §5.2 `patterns_overlap` (0.8.3.36, -M): true if some concrete path could match both.
+    /// The error direction is the contract — a wrong `true` over-refuses, a wrong `false` skips
+    /// a grant exclude — so this MAY answer `true` more often than §5.2's function and MUST NOT
+    /// answer `false` more often.
+    ///
+    ///  1. A concrete operand: it overlaps a pattern exactly when the pattern matches it (§5.4).
+    ///  2. A `/*/` operand on either side: compare what follows each operand's first segment
+    ///     (`afterPeer`), the step `matchesPattern` takes, so the two cannot disagree on `/*/`.
+    ///  3. Otherwise: one fixed prefix contains the other.
+    ///
+    /// BEFORE (until 2026-11-27): step 3 only. `/*/secret` against `/{P}/secret` share no
+    /// character prefix, so the exclude was skipped (the -M hole); and `/{P}/a` against
+    /// `/{P}/a/*` overlapped although `/*` gives a subtree no bare-prefix self-match.
     static func patternsOverlap(_ a: String, _ b: String) -> Bool {
+        if !isPattern(a) { return matchesPattern(a, b) }
+        if !isPattern(b) { return matchesPattern(b, a) }
+        if a.hasPrefix("/*/") || b.hasPrefix("/*/") { return patternsOverlap(afterPeer(a), afterPeer(b)) }
         let pa = stripWildcard(a), pb = stripWildcard(b)
         return pa.hasPrefix(pb) || pb.hasPrefix(pa)
+    }
+
+    /// §5.2 `after_peer`: `p` without its first segment (`/{seg}/rest` → `rest`). `*` and `/*`
+    /// (every path of every peer) give `*`; any other one-segment path, `""`.
+    static func afterPeer(_ p: String) -> String {
+        if p == "*" || p == "/*" { return "*" }
+        let tail = p.dropFirst()
+        guard let slash = tail.firstIndex(of: "/") else { return "" }
+        return String(tail[tail.index(after: slash)...])
     }
 
     // MARK: §5.2 effective targets and §6.3 check_path_permission
@@ -1056,20 +1081,22 @@ public enum Capability {
     /// also requires the LOCAL peer to be a signer that has signed, so the quorum arm
     /// has no meaning in a foreign frame even on its own terms.
     ///
-    /// ROOT TRUST ALSO REQUIRES THE ISSUER'S RECORD (post-0.8.3.33 -K DRAFT 2 K2, §5.5 *Root
-    /// trust*): where the root's granter is the LOCAL peer, `issuanceRecordHeld` is whether this
-    /// peer holds `system/capability/issued/{hex(root)}` bound to the root's hash (the caller
-    /// reads it; the walk is synchronous). With no record the chain is refused `403
-    /// capability_denied` — UNLESS a link of the chain carries a held revocation marker
-    /// (`chainMarked`), and then `403 capability_revoked` (K4, DRAFT 2's marker pin: "A root
-    /// with a marker answers `capability_revoked` whether or not its record is held").
-    /// `nil` asks nothing — the presented-authority arm (§1.4 PD-2, `rootPeerID` = the target),
-    /// where root trust is relaxed and the record is the target's to check on arrival.
+    /// THE ISSUER'S RECORD IS NOT READ HERE (0.8.3.34, §5.2 step 4b): it is `verify_request`'s
+    /// own step, after scope, validity and revocation (`Peer.Deferred.noRecord`), so no earlier
+    /// step's code depends on whether a record is held.
+    /// BEFORE (2026-11-19 → 11-26, -K DRAFT 2 K2): root trust read it here, through
+    /// `issuanceRecordHeld` / `chainMarked`, and answered at once — `capability_revoked` when a
+    /// link carried a held marker, else `capability_denied` — ahead of scope and validity.
+    ///
+    /// AT A SENDER (`rootPeerID != localPeerID`, §1.4 PD-2 — reached only from
+    /// `targetMintedPeersRelaxation`), every check that reads this peer's clock is the TARGET's
+    /// (0.8.3.39, -37-A). The temporal verdicts are already reported, not applied, and that caller
+    /// reads `verdict` alone; the one clock read that returned a structural deny was §5.7's
+    /// `now + S` bound on `child_ttl`, which `checkDelegationCaveats(asSender:)` drops there.
     public static func verifyChainDetailed(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
         resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
-        discardRecord: UInt64 = R_DISCARD_RECORD_MS,
-        issuanceRecordHeld: Bool? = nil, chainMarked: Bool = false
+        discardRecord: UInt64 = R_DISCARD_RECORD_MS
     ) -> ChainOutcome {
         let deny = ChainOutcome(verdict: .authzDeny(code: "capability_denied"), validity: .valid)
         let rootPeer = rootPeerID ?? localPeerID
@@ -1095,14 +1122,11 @@ public enum Capability {
             guard let rootGranter = root.data.bytesAt("granter"), resolve(rootGranter) != nil,
                   granterPeerID(root) == rootPeer else { return deny }
         }
-        // -K K2 (`verify_capability_chain`, "in each root-check branch, after the granter
-        // test"): the issuer's record of the root, asked only where the root is this peer's.
-        if rootPeer == localPeerID, let held = issuanceRecordHeld, !held {
-            if chainMarked {
-                return ChainOutcome(verdict: .authzDeny(code: "capability_revoked"), validity: .valid)
-            }
-            return deny
-        }
+        // The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): `verifyRequestBody` reads
+        // it after revocation. BEFORE (-K DRAFT 2, 2026-11-19 → 11-26) root trust read it, here.
+
+        // 0.8.3.39 (-37-A): a foreign root is reached only from §1.4's sender.
+        let asSender = rootPeer != localPeerID
 
         for i in 0..<chain.count {
             let current = chain[i]
@@ -1167,7 +1191,7 @@ public enum Capability {
                 // `capability_not_yet_valid`, answered at the validity step (after scope),
                 // never a structural `capability_denied`. BEFORE (2026-10-11): `return deny`.
                 if futureDated(current, now: now), validity == .valid { validity = .notYetValid }
-                if !checkDelegationCaveats(parent: parent, child: current, depth: i, now: now) { return deny }
+                if !checkDelegationCaveats(parent: parent, child: current, depth: i, now: now, asSender: asSender) { return deny }
             }
         }
         return ChainOutcome(verdict: .allow, validity: validity)
@@ -1316,15 +1340,22 @@ public enum Capability {
     /// S-8 (rev 5): under `max_delegation_ttl` a link with no `expires_at` is refused, and
     /// `child_ttl` is measured from `min(created_at, F + S)` — the delegator cannot buy
     /// lifetime by future-dating `created_at`.
+    ///
+    /// `asSender` (0.8.3.39, -37-A, §1.4 + §5.7): at a sender presenting a target-minted
+    /// credential the `now + S` bound reads the sender's clock and is the TARGET's, so
+    /// `child_ttl` is the link's own `expires_at − created_at`, which its bytes fix. A link with
+    /// no `created_at` (required by the token type) fixes nothing and is refused, as before.
+    /// BEFORE (until 2026-11-27): `min(created_at, F + S)` at the sender too, so a forward-dated
+    /// link whose own lifetime is under the cap was refused there although the target admits it.
     static func checkDelegationCaveats(parent: Entity, child: Entity, depth: Int,
-                                       now f: UInt64, s: UInt64 = SKEW_S_MS) -> Bool {
+                                       now f: UInt64, s: UInt64 = SKEW_S_MS, asSender: Bool = false) -> Bool {
         guard let caveats = parent.data.mapValue("delegation_caveats") else { return true }
         if case .some(true) = caveats.mapValue("no_delegation").flatMap(boolValue) { return false }
         if let maxDepth = caveats.uintAt("max_delegation_depth"), UInt64(depth) >= maxDepth { return false }
         if let maxTTL = caveats.uintAt("max_delegation_ttl") {
             guard let ea = child.data.uintAt("expires_at"), let ca = child.data.uintAt("created_at") else { return false }
             let (fs, of) = f.addingReportingOverflow(s)
-            let from = of ? ca : min(ca, fs)
+            let from = (asSender || of) ? ca : min(ca, fs)
             if ea > from && ea - from > maxTTL { return false }
         }
         return true
@@ -1534,8 +1565,10 @@ public enum Capability {
         // self-targeted credential as a relaxation would make the exemption reachable
         // with no foreign mint at all.
         guard targetPeerID != localPeerID else { return nil }
-        // -I §6: "the root-trust rule, in the target's frame" — the issuance record (-K K2) is
-        // the target's to check on arrival, so none is asked here (`issuanceRecordHeld: nil`).
+        // -I §6: "the root-trust rule, in the target's frame" — the issuance record (§5.2 step
+        // 4b) is the target's to check on arrival; `verifyChainDetailed` never reads it. The
+        // walk runs its byte-fixed half only here (0.8.3.39, -37-A): `rootPeerID` = the target
+        // makes it the sender's, and only `verdict` is read, never `validity`.
         guard verifyChainDetailed(cred, included: included, localPeerID: localPeerID, now: now,
                                   resolve: resolve, granterPeerID: granterPeerID,
                                   rootPeerID: targetPeerID).verdict == .allow else { return nil }

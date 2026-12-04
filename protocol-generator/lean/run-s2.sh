@@ -102,7 +102,15 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # (D-4: the receive boundary's verdict is invariant under every permutation of `included`),
 # `authorSigned_perm` (D-5: so is the author-signature test) and `authorSigned_extra` (D-5's
 # security half: adding any entry never turns a verifying author signature into none).
-PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=51
+# 51 → 66 on 2026-11-27 (K2, formalization's K-4a): `matchesSeg` lost its every-position
+# interior-wildcard arm and became a top-level `/*/` step over `matchesLit` (§5.4 has no
+# interior wildcard). Every matcher lemma is now gated: + `ml_trail`, `ml_nil_cons`,
+# `ml_nil_left`, `ml_cons`, `ml_lit`, `matchesLit_trans`, `matchesLit_refl`, `ms_lead`,
+# `ms_trail`, `ms_not_lead`, `ms_nil`, `ms_lit`, `matchesSeg_nil_cons`, `matchesSeg_nil_left`,
+# `matchesLit_imp_matchesSeg` (15 graded) and `lead_cases` (gated, but it depends on NO axiom,
+# so Lean prints "does not depend on any axioms" and it is not counted here: 67 gated, 66 graded).
+# `ms_lead` and `ms_lit` are RESTATED (right-hand side `matchesLit`, was `matchesSeg`).
+PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=66
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {
   echo "run-s2: ERROR EntityCoreProofs failed to build" >&2; cat "$proof_log" >&2; rm -f "$proof_log"; exit 1; }

@@ -1615,6 +1615,19 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return errOutcome(400, "invalid_params", "dispatch-outbound reentry authority is all-or-none")
 	}
 	hasCred := nPresent == 3
+	// GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` (built with -37-A's wire rows, 0.8.3.39):
+	// the credential's parent links, leaf's parent first up to and including the root.
+	// Absent, the leaf is a root. It belongs to the presented arm, so without the triple it
+	// is 400 invalid_params. The links ride in params, like the rest of the credential
+	// (§7a.2a), and are forwarded in the outbound envelope's `included` so the target can
+	// walk the chain it minted the root of.
+	ancestors, hasAncestors := params.SubEntities("reentry_ancestors")
+	if _, present := params.Field("reentry_ancestors"); present && !hasAncestors {
+		return errOutcome(400, "invalid_params", "reentry_ancestors must be an array of capability entities")
+	}
+	if hasAncestors && !hasCred {
+		return errOutcome(400, "invalid_params", "reentry_ancestors belongs to the presented arm")
+	}
 	inner := mustEntity("primitive/any", value)
 	// `target` arrives as any of §1.4's three spellings and the validator sends the
 	// SCHEMED ABSOLUTE form (`entity://{peer}/system/validate/echo`). Both the
@@ -1665,6 +1678,9 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		for _, e := range capSigs {
 			bundle.Add(e)
 		}
+		for _, e := range ancestors {
+			bundle.Add(e)
+		}
 	}
 	// §1.4: `target_peer = extract_peer(uri, local_peer_id)`. The validator sends
 	// the absolute form, so the URI names the target and this is literal. Where the
@@ -1693,7 +1709,8 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return errOutcome(403, "capability_denied", "outbound sub-dispatch not authorized by the handler grant")
 	}
 
-	env, ok, timedOut := p.outboundDispatch(ctx.conn, target, operation, inner, capability, granterPeers, capSigs, resource, deadline)
+	// The ancestors travel with the granters: outboundDispatch puts both in `included`.
+	env, ok, timedOut := p.outboundDispatch(ctx.conn, target, operation, inner, capability, append(ancestors, granterPeers...), capSigs, resource, deadline)
 	if timedOut {
 		// §6.11(c) expiry surfaces as recv_timeout (§7a.1b).
 		return errOutcome(503, "recv_timeout", "outbound reentry exceeded deadline_ms")

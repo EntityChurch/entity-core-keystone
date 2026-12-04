@@ -329,7 +329,16 @@ kat() {
 #         (K2), revoke unbinds nothing (K4), the off-protocol road, the restart (K5), the
 #         sweep, K7 / K8 / §11.1 under an injected store failure, -I's sender rows.
 #         Plant P-K2PIN (no marker pin) turned the 5 K-REV-DROP / K-READ-marker rows red.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2662}"
+#  2728 = 2662 + 66 (2026-11-27, core 0.8.3.34-.39; test/m1_fold39.ml 66): -K step 4b
+#         after revocation (K4b 8), the token nonce (NONCE 4), a marker that does not land
+#         (MARK 5), -M patterns_overlap (M 13), -P revoke-on-replace (P 16), -37-A at the
+#         sender (37A 9), reentry_ancestors (RA 11). Re-pointed, count unchanged: m1_k2
+#         CHAIN's record rows, m1_session S3's "nonce" needle. Plants: the -37-A bound,
+#         ancestors out of the bundle, ancestors not forwarded, the record step ahead of
+#         validity/revocation, revoke-on-replace skipped, its failure swallowed, the nonce
+#         dropped, -M step 2 dropped, parent expiry skipped, ttl skipped at the sender --
+#         each turned named rows red (test/m1_fold39.ml).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2728}"
 
 core() {
   local out

@@ -64,6 +64,8 @@ import qualified PTSpec
 import qualified ExporterVectorSpec
 import qualified KDraft2Spec
 import qualified IDraft1Spec
+import qualified Fold0838Spec
+import qualified Fold0839Spec
 import qualified TypeRegistrySpec
 
 main :: IO ()
@@ -131,3 +133,5 @@ main = hspec $ do
   ExporterVectorSpec.spec
   KDraft2Spec.spec
   IDraft1Spec.spec
+  Fold0838Spec.spec
+  Fold0839Spec.spec

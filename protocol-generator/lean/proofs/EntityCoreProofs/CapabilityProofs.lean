@@ -24,98 +24,255 @@ namespace EntityCore.Capability.Proofs
 
 open EntityCore.Capability
 
--- ── matchesSeg reduction lemmas (the arm characterizations) ───────────────────
+-- ── matcher reduction lemmas (the arm characterizations) ─────────────────────
+--
+-- K2 (formalization's K-4a, 2026-11-27): `matchesSeg` is now a top-level `/*/` step over
+-- `matchesLit`, a matcher with NO wildcard arm (§5.4's subtree + exact). Until then one
+-- function carried an interior-wildcard arm at every position. What changed here:
+--   `ms_lead`  RESTATED: its right-hand side is `matchesLit as (h :: cs)` (was
+--              `matchesSeg as (h :: cs)`, now false: `["q","x"]` vs `["*","x"]`).
+--   `ms_lit`   RESTATED: right-hand side `a == b && matchesLit as bs` (was `matchesSeg`).
+--   `ms_trail`, `matchesSeg_nil_cons`, `matchesSeg_nil_left`, `matchesSeg_trans`,
+--   `matchesSeg_refl`, `matchesSeg_head_lit`, `matchesSegNM_trans`,
+--   `wildcardPattern_peer_agnostic` — statements UNCHANGED, re-proved.
+--   NEW: `ml_trail`, `ml_nil_cons`, `ml_nil_left`, `ml_cons`, `ml_lit`, `matchesLit_trans`,
+--   `matchesLit_refl`, `ms_nil`, `ms_not_lead`, `lead_cases`, `matchesLit_imp_matchesSeg`.
 
-/-- Leading `*` with a NON-empty tail consumes exactly one segment (arm 5; arm 1
-`["*"]` does not fire because the tail is non-empty). Definitional. -/
-theorem ms_lead (a : String) (as : List String) (h : String) (cs : List String) :
-    matchesSeg (a :: as) ("*" :: h :: cs) = matchesSeg as (h :: cs) := rfl
+/-- `matchesLit`: `["*"]` matches any non-empty path (arm 1). Definitional. -/
+theorem ml_trail (a : String) (as : List String) : matchesLit (a :: as) ["*"] = true := rfl
 
-/-- Trailing `*` (`["*"]`) matches any non-empty path (arm 1). Definitional. -/
-theorem ms_trail (a : String) (as : List String) :
-    matchesSeg (a :: as) ["*"] = true := rfl
+/-- `matchesLit`: the empty path matches no non-empty pattern. -/
+theorem ml_nil_cons (b : String) (bs : List String) : matchesLit [] (b :: bs) = false := by
+  unfold matchesLit; split <;> simp_all
 
-/-- A non-`*` pattern head matches literally (arm 6): neither the trailing-`*`
-arm 1 nor the leading-`*` arm 5 can fire. -/
-theorem ms_lit {a b : String} {as bs : List String} (hb : b ≠ "*") :
-    matchesSeg (a :: as) (b :: bs) = (a == b && matchesSeg as bs) := by
-  simp [matchesSeg, hb]
-
-/-- The empty path never matches a non-empty pattern (arm 1 gives
-`![].isEmpty = false` on `["*"]`; arm 4 gives `false` on any other). Proved in
-isolation so its `simp_all` runs in a clean context (no `Classical`). -/
-theorem matchesSeg_nil_cons (b : String) (bs : List String) :
-    matchesSeg [] (b :: bs) = false := by unfold matchesSeg; split <;> simp_all
-
-/-- The empty path matches only the empty pattern: `matchesSeg [] y = true → y = []`. -/
-theorem matchesSeg_nil_left : ∀ y, matchesSeg [] y = true → y = [] := by
+/-- `matchesLit`: the empty path matches only the empty pattern. -/
+theorem ml_nil_left : ∀ y, matchesLit [] y = true → y = [] := by
   intro y h
   cases y with
   | nil => rfl
-  | cons b bs => rw [matchesSeg_nil_cons] at h; exact absurd h Bool.false_ne_true
+  | cons b bs => rw [ml_nil_cons] at h; exact absurd h Bool.false_ne_true
 
--- ── T5a crux: matchesSeg is transitive ───────────────────────────────────────
+/-- `matchesLit`: any pattern other than `["*"]` compares its head LITERALLY — a `*` head
+with more after it included, which is the K2 fix stated as an equation. -/
+theorem ml_cons {a b : String} {as bs : List String} (hb : b ≠ "*" ∨ bs ≠ []) :
+    matchesLit (a :: as) (b :: bs) = (a == b && matchesLit as bs) := by
+  cases bs with
+  | nil =>
+    have hb' : b ≠ "*" := by simpa using hb
+    simp [matchesLit, hb']
+  | cons c cs => simp [matchesLit]
 
-/-- **The headline.** `matchesSeg` is a transitive relation on segment lists:
-if path `x` matches pattern `y`, and `y` (read as a path) matches pattern `z`,
-then `x` matches `z`. Proof by induction on `x`; in the recursive arms all three
-lists shrink together. The trailing-`*` vs leading-`*` asymmetry never desyncs the
-lengths because a `"*"` segment is ALWAYS a wildcard, never a literal — so the
-branches where it could break carry a false hypothesis and close. -/
-theorem matchesSeg_trans : ∀ (x y z : List String),
-    matchesSeg x y = true → matchesSeg y z = true → matchesSeg x z = true := by
+/-- `matchesLit`: a non-`*` head compares literally. -/
+theorem ml_lit {a b : String} {as bs : List String} (hb : b ≠ "*") :
+    matchesLit (a :: as) (b :: bs) = (a == b && matchesLit as bs) := ml_cons (Or.inl hb)
+
+/-- `matchesLit` is transitive. Induction on `x`; the only non-literal arm is the final
+`["*"]`, which needs nothing of `x` but non-emptiness, and `y` cannot BE `["*"]` unless `z`
+is (a one-segment path matches a non-`["*"]` pattern only when that pattern is one literal
+segment). -/
+theorem matchesLit_trans : ∀ (x y z : List String),
+    matchesLit x y = true → matchesLit y z = true → matchesLit x z = true := by
   intro x
   induction x with
   | nil =>
     intro y z hxy hyz
-    have hy := matchesSeg_nil_left y hxy; subst hy
-    have hz := matchesSeg_nil_left z hyz; subst hz
+    have hy := ml_nil_left y hxy; subst hy
+    have hz := ml_nil_left z hyz; subst hz
     rfl
   | cons xh xt ih =>
     intro y z hxy hyz
     cases y with
     | nil =>
-      rw [show matchesSeg (xh :: xt) ([] : List String) = false from rfl] at hxy
+      rw [show matchesLit (xh :: xt) ([] : List String) = false from rfl] at hxy
       exact absurd hxy Bool.false_ne_true
     | cons yh yt =>
       cases z with
       | nil =>
-        rw [show matchesSeg (yh :: yt) ([] : List String) = false from rfl] at hyz
+        rw [show matchesLit (yh :: yt) ([] : List String) = false from rfl] at hyz
         exact absurd hyz Bool.false_ne_true
       | cons zh zt =>
-        by_cases hzstar : zh = "*"
-        · subst hzstar
-          cases zt with
-          | nil =>
-            -- z = ["*"] : the trailing-star arm. x is non-empty, so it matches.
-            exact ms_trail xh xt
-          | cons zt0 ztr =>
-            -- z = "*" :: (zt0 :: ztr) : leading star, consumes one segment a side.
-            rw [ms_lead] at hyz
-            rw [ms_lead]
-            -- reduce hxy to `matchesSeg xt yt` (the y-head splits literal/wildcard)
-            by_cases hystar : yh = "*"
-            · subst hystar
-              cases yt with
-              | nil =>
-                -- y = ["*"] : then hyz = matchesSeg [] (zt0::ztr) is false.
-                rw [matchesSeg_nil_cons] at hyz
-                exact absurd hyz Bool.false_ne_true
-              | cons yt0 ytr =>
-                rw [ms_lead] at hxy
-                exact ih (yt0 :: ytr) (zt0 :: ztr) hxy hyz
-            · rw [ms_lit hystar, Bool.and_eq_true] at hxy
-              exact ih yt (zt0 :: ztr) hxy.2 hyz
-        · -- zh ≠ "*" : literal head.
-          rw [ms_lit hzstar, Bool.and_eq_true] at hyz
+        by_cases hzt : zh = "*" ∧ zt = []
+        · obtain ⟨h1, h2⟩ := hzt; subst h1; subst h2; exact ml_trail xh xt
+        · have hz : zh ≠ "*" ∨ zt ≠ [] := by
+            by_cases h : zh = "*"
+            · exact Or.inr (fun h' => hzt ⟨h, h'⟩)
+            · exact Or.inl h
+          rw [ml_cons hz, Bool.and_eq_true] at hyz
           obtain ⟨hyzh, hytzt⟩ := hyz
           have hyhzh : yh = zh := eq_of_beq hyzh
-          have hyhstar : yh ≠ "*" := by rw [hyhzh]; exact hzstar
-          rw [ms_lit hyhstar, Bool.and_eq_true] at hxy
+          -- y is not ["*"]: else yt = [] forces zt = [] and zh = "*"
+          have hy : yh ≠ "*" ∨ yt ≠ [] := by
+            by_cases h : yh = "*"
+            · refine Or.inr ?_
+              intro hyt; subst hyt
+              have := ml_nil_left zt hytzt
+              exact hzt ⟨hyhzh ▸ h, this⟩
+            · exact Or.inl h
+          rw [ml_cons hy, Bool.and_eq_true] at hxy
           obtain ⟨hxhyh, hxtyt⟩ := hxy
-          rw [ms_lit hzstar, Bool.and_eq_true]
+          rw [ml_cons hz, Bool.and_eq_true]
           exact ⟨beq_iff_eq.mpr ((eq_of_beq hxhyh).trans hyhzh), ih yt zt hxtyt hytzt⟩
 
+/-- `matchesLit` is reflexive. -/
+theorem matchesLit_refl : ∀ x, matchesLit x x = true := by
+  intro x
+  induction x with
+  | nil => rfl
+  | cons xh xt ih =>
+    by_cases h : xh = "*" ∧ xt = []
+    · obtain ⟨h1, h2⟩ := h; subst h1; subst h2; rfl
+    · have hb : xh ≠ "*" ∨ xt ≠ [] := by
+        by_cases h' : xh = "*"
+        · exact Or.inr (fun h'' => h ⟨h', h''⟩)
+        · exact Or.inl h'
+      rw [ml_cons hb, Bool.and_eq_true]; exact ⟨beq_iff_eq.mpr rfl, ih⟩
+
+/-- `/*/rest` (a `*` first segment with a NON-empty tail) consumes exactly one path segment,
+then matches the remainders with `matchesLit` — no second peer wildcard. Definitional.
+RESTATED 2026-11-27 (K2): the right-hand side was `matchesSeg as (h :: cs)`. -/
+theorem ms_lead (a : String) (as : List String) (h : String) (cs : List String) :
+    matchesSeg (a :: as) ("*" :: h :: cs) = matchesLit as (h :: cs) := rfl
+
+/-- Trailing `*` (`["*"]`, the pattern `/*`) matches any non-empty path. Definitional. -/
+theorem ms_trail (a : String) (as : List String) :
+    matchesSeg (a :: as) ["*"] = true := rfl
+
+/-- Any pattern that is not `/*/…` is matched by `matchesLit` alone. -/
+theorem ms_not_lead (x y : List String) (hy : ∀ h t, y ≠ "*" :: h :: t) :
+    matchesSeg x y = matchesLit x y := by
+  unfold matchesSeg
+  split
+  · exact absurd rfl (hy _ _)
+  · rfl
+
+/-- The empty path never reaches the `/*/` step. -/
+theorem ms_nil (y : List String) : matchesSeg [] y = matchesLit [] y := by
+  unfold matchesSeg
+  split
+  · contradiction
+  · rfl
+
+/-- A non-`*` pattern head matches literally.
+RESTATED 2026-11-27 (K2): the right-hand side was `a == b && matchesSeg as bs`. -/
+theorem ms_lit {a b : String} {as bs : List String} (hb : b ≠ "*") :
+    matchesSeg (a :: as) (b :: bs) = (a == b && matchesLit as bs) := by
+  rw [ms_not_lead _ _ (by intro h t he; injection he with h1; exact hb h1)]
+  exact ml_lit hb
+
+/-- The empty path never matches a non-empty pattern. -/
+theorem matchesSeg_nil_cons (b : String) (bs : List String) :
+    matchesSeg [] (b :: bs) = false := by
+  rw [ms_nil]; exact ml_nil_cons b bs
+
+/-- The empty path matches only the empty pattern: `matchesSeg [] y = true → y = []`. -/
+theorem matchesSeg_nil_left : ∀ y, matchesSeg [] y = true → y = [] := by
+  intro y h; rw [ms_nil] at h; exact ml_nil_left y h
+
+/-- A pattern either is `/*/…` or is not. -/
+theorem lead_cases (y : List String) :
+    (∃ h t, y = "*" :: h :: t) ∨ (∀ h t, y ≠ "*" :: h :: t) := by
+  match y with
+  | "*" :: h :: t => exact Or.inl ⟨h, t, rfl⟩
+  | [] => exact Or.inr (by intro h t he; cases he)
+  | [a] => exact Or.inr (by intro h t he; cases he)
+  | a :: b :: t =>
+    by_cases ha : a = "*"
+    · subst ha; exact Or.inl ⟨b, t, rfl⟩
+    · exact Or.inr (by intro h t' he; injection he with h1; exact ha h1)
+
+/-- The `/*/` step only ever answers MORE than `matchesLit`: it is a widening of the literal
+matcher at the first segment and nowhere else. -/
+theorem matchesLit_imp_matchesSeg (x y : List String) (h : matchesLit x y = true) :
+    matchesSeg x y = true := by
+  match x, y with
+  | a :: as, "*" :: b :: bs =>
+    rw [ms_lead]
+    rw [ml_cons (Or.inr (by simp)), Bool.and_eq_true] at h
+    exact h.2
+  | [], y => rw [ms_nil]; exact h
+  | a :: as, [] => exact absurd h (by simp [matchesLit])
+  | a :: as, [b] =>
+    by_cases hb : b = "*"
+    · subst hb; rfl
+    · rw [ms_lit hb]; rw [ml_lit hb] at h; exact h
+  | a :: as, b :: c :: cs =>
+    by_cases hb : b = "*"
+    · subst hb; rw [ms_lead]
+      rw [ml_cons (Or.inr (by simp)), Bool.and_eq_true] at h; exact h.2
+    · rw [ms_lit hb]; rw [ml_lit hb] at h; exact h
+
+-- ── T5a crux: matchesSeg is transitive ───────────────────────────────────────
+
+/-- **The headline.** `matchesSeg` is a transitive relation on segment lists:
+if path `x` matches pattern `y`, and `y` (read as a path) matches pattern `z`,
+then `x` matches `z`. Statement unchanged by K2 (2026-11-27); re-proved over the
+two-level matcher. Case on whether `z` is `/*/…`:
+  • it is: both hypotheses reduce to the tails after the first segment, and
+    `matchesLit_trans` closes (if `y` is also `/*/…`, its first step is the same one;
+    if not, `matchesLit` on `y` compares its head literally and drops it);
+  • it is not: `matchesSeg y z` is `matchesLit y z`. If `y` is `/*/…`, its `*` read
+    as a PATH segment is literal, so `z`'s head must be `*` — i.e. `z` is `["*"]`,
+    which every non-empty `x` matches; otherwise `matchesLit_trans` closes. -/
+theorem matchesSeg_trans : ∀ (x y z : List String),
+    matchesSeg x y = true → matchesSeg y z = true → matchesSeg x z = true := by
+  intro x y z hxy hyz
+  cases x with
+  | nil =>
+    have hy := matchesSeg_nil_left y hxy; subst hy
+    have hz := matchesSeg_nil_left z hyz; subst hz
+    rfl
+  | cons xh xt =>
+    cases y with
+    | nil =>
+      rw [ms_not_lead _ _ (by intro h t he; cases he)] at hxy
+      exact absurd hxy (by simp [matchesLit])
+    | cons yh yt =>
+      rcases lead_cases z with ⟨zt0, ztr, rfl⟩ | hz
+      · rw [ms_lead] at hyz; rw [ms_lead]
+        rcases lead_cases (yh :: yt) with ⟨yt0, ytr, hy⟩ | hy
+        · injection hy with h1 h2; subst h1; subst h2
+          rw [ms_lead] at hxy; exact matchesLit_trans _ _ _ hxy hyz
+        · rw [ms_not_lead _ _ hy] at hxy
+          have hyt : yh ≠ "*" ∨ yt ≠ [] := by
+            by_cases h : yh = "*"
+            · subst h; refine Or.inr ?_; intro he; subst he
+              rw [ml_nil_cons] at hyz; exact absurd hyz Bool.false_ne_true
+            · exact Or.inl h
+          rw [ml_cons hyt, Bool.and_eq_true] at hxy
+          exact matchesLit_trans _ _ _ hxy.2 hyz
+      · rw [ms_not_lead _ _ hz] at hyz ⊢
+        rcases lead_cases (yh :: yt) with ⟨yt0, ytr, hy⟩ | hy
+        · injection hy with h1 h2; subst h1; subst h2
+          match z, hz, hyz with
+          | [], _, hyz => exact absurd hyz (by simp [matchesLit])
+          | ["*"], _, _ => exact ml_trail xh xt
+          | zh :: zt, hz, hyz =>
+            by_cases hzh : zh = "*"
+            · subst hzh
+              cases zt with
+              | nil => exact ml_trail xh xt
+              | cons c cs => exact absurd rfl (hz c cs)
+            · rw [ml_lit hzh, Bool.and_eq_true] at hyz
+              exact absurd (eq_of_beq hyz.1).symm hzh
+        · rw [ms_not_lead _ _ hy] at hxy
+          exact matchesLit_trans _ _ _ hxy hyz
+
+#print axioms ml_trail
+#print axioms ml_nil_cons
+#print axioms ml_nil_left
+#print axioms ml_cons
+#print axioms ml_lit
+#print axioms matchesLit_trans
+#print axioms matchesLit_refl
+#print axioms ms_lead
+#print axioms ms_trail
+#print axioms ms_not_lead
+#print axioms ms_nil
+#print axioms ms_lit
+#print axioms matchesSeg_nil_cons
+#print axioms matchesSeg_nil_left
+#print axioms lead_cases
+#print axioms matchesLit_imp_matchesSeg
 #print axioms matchesSeg_trans
 
 /-- `matchesSegNM` — the §5.4-guarded wrapper — inherits transitivity.
@@ -130,8 +287,8 @@ protects").
 
 The proof is the whole argument for the wrapper existing: the sentinel cases are
 discharged from the HYPOTHESES (a sentinel operand makes some antecedent false), and
-the real case delegates to `matchesSeg_trans` untouched. `matchesSeg` keeps its exact
-clause order, so its five `rfl`-level arm-characterization lemmas are undisturbed. -/
+the real case delegates to `matchesSeg_trans` untouched. The wrapper is why K2
+(2026-11-27) could restructure `matchesSeg` without touching this proof. -/
 theorem matchesSegNM_trans : ∀ (x y z : List String),
     matchesSegNM x y = true → matchesSegNM y z = true → matchesSegNM x z = true := by
   intro x y z hxy hyz
@@ -528,18 +685,10 @@ theorem walk_allow_leaf_attenuated (lp : String) (now : UInt64) (d : Nat)
 
 -- ── §5.4 reflexivity (the fold base case: a 1-link chain is trivially leaf ⊆ root) ─
 
-/-- The segment matcher is reflexive: any path matches itself as a pattern. -/
-theorem matchesSeg_refl : ∀ x, matchesSeg x x = true := by
-  intro x
-  induction x with
-  | nil => rfl
-  | cons xh xt ih =>
-    by_cases h : xh = "*"
-    · subst h
-      cases xt with
-      | nil => rfl
-      | cons _ _ => rw [ms_lead]; exact ih
-    · rw [ms_lit h, Bool.and_eq_true]; exact ⟨beq_iff_eq.mpr rfl, ih⟩
+/-- The segment matcher is reflexive: any path matches itself as a pattern. Statement
+unchanged by K2 (2026-11-27): `matchesLit` is reflexive and the `/*/` step only widens it. -/
+theorem matchesSeg_refl : ∀ x, matchesSeg x x = true := fun x =>
+  matchesLit_imp_matchesSeg x x (matchesLit_refl x)
 
 -- ── §5.2 dispatch-gate soundness (the OTHER half of authority) ─────────────────
 -- verifyChain proves the cap CHAIN is valid; checkPermission proves the REQUEST is
@@ -960,7 +1109,7 @@ named (`absolutePattern_names_one_peer`), absolute wildcard (here). -/
 theorem wildcardPattern_peer_agnostic (pt rest : List String) (c1 c2 : String) :
     matchesSeg (c1 :: rest) ("*" :: pt) = matchesSeg (c2 :: rest) ("*" :: pt) := by
   cases pt with
-  | nil => simp [matchesSeg]
+  | nil => simp [matchesSeg, matchesLit]
   | cons a t => simp [matchesSeg]
 
 /-- With no request targets the resource gate has nothing to check and answers `true`

@@ -100,7 +100,9 @@ aheadOfCorpus =
     )
   , -- the carry: session-proof keeps dev's optional channel/declarations (A-79)
     ("system/protocol/connect/session-proof", (Nothing, "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd"))
-  , ("system/capability/token", (Just "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326"))
+    -- 0.8.3.34 (§3.6, §5.1): + `nonce` (primitive/bytes, optional); go's render, which
+    -- this peer equals. Without it (until 2026-11-27) ours was f0f4b7e7…5326.
+  , ("system/capability/token", (Just "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b", "a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960"))
   , -- spike/plain (carried-request DRAFT 2): + expires_at, + once
     ( "system/protocol/execute"
     , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38")
@@ -110,8 +112,26 @@ aheadOfCorpus =
     , (Just "a15f82c83279a6a982d236b4c848f62ba5af6e25f2379fa9b769eafd18047024", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c")
     )
   , -- spike/plain §3a: + request (system/hash, optional)
+    -- + `budget_consumed` (primitive/uint, optional, core §3.3), 2026-11-27: the oracle's
+    -- render of the spec's block (go 14ac2151's type_system_*_match "local" hash).
+    -- Without it, 5dc73695…15c2.
     ( "system/protocol/execute/response"
-    , (Just "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5", "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2")
+    , (Just "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5", "defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c")
+    )
+  , -- 2026-11-27, each the oracle's render of the spec's block (go 14ac2151); the corpus
+    -- still carries the old shape, which was this peer's render until then:
+    -- no `peer_id` (NATIVE §10.1 [MUST]); with it, 47772b56…f322 (corpus).
+    ( "system/peer"
+    , (Just "47772b56d50baa96b99e42cec8dc7d63a699f874ff1e710622c948e9ed2ff322", "fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553")
+    )
+  , -- core §3.3's `{code, message?}`; with EXTENSION-CONTINUATION's `rejected_marker`,
+    -- 5b20c13a…9e5e (corpus).
+    ( "system/protocol/error"
+    , (Just "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e", "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7")
+    )
+  , -- `operation` optional (core §3.11, NATIVE §10.7); required, dd3caa62…a70c (corpus).
+    ( "system/delivery-spec"
+    , (Just "dd3caa625ef40c3527f8d8f528e4dcfe202a3c9833fac4408166785ac656a70c", "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e")
     )
   ]
 

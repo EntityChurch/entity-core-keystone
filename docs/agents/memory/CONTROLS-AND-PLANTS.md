@@ -775,3 +775,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   category as evidence of a peer behaviour, read whether its rows dial the peer.** A census `P` says only that the
   check ran clean. **Enforcement point:** none yet. Routed to go as K-O-5 (ours `-23-a`). The gate to build is a
   census reader that counts rows with no target traffic as `S`, not `P`.
+
+- **A REFUSING FIXTURE THAT BREAKS TWO CHECKS HIDES EACH BEHIND THE OTHER (2026-11-27, -37-A A-c).**
+  go's A-c row (a delegated link outliving its parent) dated the link `rootExp + 1 h`, which also put `E − C` far over
+  the parent's `max_delegation_ttl`. With the parent-expiry comparison planted out, the TTL caveat still refused it
+  and A-c stayed green: the row asserted *a* refusal, never *its* refusal. Caught by the ocaml port, whose own first
+  fixture had the same flaw. **Every refusing row in a table breaks exactly one rule and sits beside a control that
+  breaks none; then plant each rule separately and name the row that goes red.** **Enforcement point:** per peer —
+  go `fold_0839_test.go` A-c now has its own 5-minute root and a control (parent-expiry plant red); no cross-peer gate.

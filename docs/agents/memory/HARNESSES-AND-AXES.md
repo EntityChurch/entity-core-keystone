@@ -822,3 +822,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   reference peer is driven the same way, one `--rm` container per phase. **Enforcement point:** `tools/kprobe-gate.py`
   in `make lint` — every M1 peer carries `status/K-PROBE-REPORT.json` at the pinned oracle commit, HOLDS both phases.
 
+
+- **A FRESH-MINT-REVOKES RULE KILLS THE CREDENTIAL EVERY CLIENT IS STILL HOLDING (2026-11-27, core `.38` -P).**
+  `.38` §4.2: a handshake mint that replaces a live token revokes it. A granter MAY reuse the live token instead (go's own
+  full gate is 0 F, so the reference evidently does; inferred, not measured); every M1 peer mints fresh. So every
+  client that renews, or redials under the same identity, and keeps presenting the old token is refused
+  `403 capability_revoked` at our peers. Found three
+  times in one day: all five M1 `-check` interop clients (CHECKS.md row 3 renews, rows 4–16 presented authenticate's
+  token; swift's port caught it), CHECKS.md itself, and the validator's own same-identity redials (`session`,
+  `transport_family`), which revoke the shared client's token for every later category — `policy_dual_form` is
+  12/12 PASS alone and 0/12 after a full run at go M1. **When a rule makes a credential single-use or replaceable,
+  sweep every client that holds one across the operation that replaces it, including the harnesses.**
+  **Enforcement point:** the channel-interop matrix (`tools/channel-interop/run.sh`) at every re-pin; the census cannot
+  see it (core categories present a token the redials do not replace). `tools/amend-probe` renews and was not swept.

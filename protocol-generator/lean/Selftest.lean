@@ -103,6 +103,63 @@ def cases : List (String × Bool × Bool) := [
     matchesSeg (canonSegs "alice" "/alice/anything/deep") (canonSegs "alice" "*"), true),
   ("bare * under frame does NOT cover a foreign peer",
     matchesSeg (canonSegs "alice" "/bob/x") (canonSegs "alice" "*"), false),
+  -- ── K2 (formalization K-4a, 2026-11-27): §5.4 has NO interior wildcard ──
+  -- `/*/` is a peer wildcard only as the canonical pattern's FIRST segment; the recursion's
+  -- remainder has no leading `/`, so any other `*` segment is literal unless it is the whole
+  -- final segment (subtree). PLANTED (2026-11-27, one at a time, then restored):
+  --   the every-position `*` arm restored in `matchesLit` -> K2-1, K2-3, K2-16 (3 fail);
+  --   `afterPeerSegs [_] => []` (the old empty LIST) -> K2-23 (1 fail);
+  --   `patternsOverlapTail` back on `matchesSeg` -> K2-24 (1 fail).
+  -- K2-20/21/22 do not discriminate the matcher (both operands are patterns, so they reach
+  -- the prefix comparison); they pin the overlap answers the corrected matcher implies.
+  ("K2-1 interior * is literal: /P/*/x does NOT match /P/q/x",
+    matchesSeg (canonSegs "alice" "/P/q/x") (canonSegs "alice" "/P/*/x"), false),
+  ("K2-2 interior * is literal: /P/*/x DOES match the literal path /P/*/x",
+    matchesSeg (canonSegs "alice" "/P/*/x") (canonSegs "alice" "/P/*/x"), true),
+  ("K2-3 /*/*/x vs /Q/q/x: the second * is literal -> false",
+    matchesSeg (canonSegs "alice" "/Q/q/x") (canonSegs "alice" "/*/*/x"), false),
+  ("K2-4 /*/*/x vs /Q/*/x: the literal * matches itself -> true",
+    matchesSeg (canonSegs "alice" "/Q/*/x") (canonSegs "alice" "/*/*/x"), true),
+  ("K2-5 /*/* vs /Q/anything: remainder * is match-all -> true",
+    matchesSeg (canonSegs "alice" "/Q/anything") (canonSegs "alice" "/*/*"), true),
+  ("K2-6 /*/* vs /Q/a/b/c (deep) -> true",
+    matchesSeg (canonSegs "alice" "/Q/a/b/c") (canonSegs "alice" "/*/*"), true),
+  ("K2-7 /*/* vs /Q (no segment after the peer) -> false",
+    matchesSeg (canonSegs "alice" "/Q") (canonSegs "alice" "/*/*"), false),
+  ("K2-8 /*/a/* subtree: /Q/a/b -> true",
+    matchesSeg (canonSegs "alice" "/Q/a/b") (canonSegs "alice" "/*/a/*"), true),
+  ("K2-9 /*/a/* subtree: /Q/b/c -> false",
+    matchesSeg (canonSegs "alice" "/Q/b/c") (canonSegs "alice" "/*/a/*"), false),
+  ("K2-10 /*/a/* subtree: /Q/a (prefix a/ not a prefix of a) -> false",
+    matchesSeg (canonSegs "alice" "/Q/a") (canonSegs "alice" "/*/a/*"), false),
+  ("K2-11 /P/a/* vs /P/a/ (listing marker: prefix /P/a/ holds) -> true",
+    matchesSeg (canonSegs "alice" "/P/a/") (canonSegs "alice" "/P/a/*"), true),
+  ("K2-12 /P/a/* vs /P/a -> false",
+    matchesSeg (canonSegs "alice" "/P/a") (canonSegs "alice" "/P/a/*"), false),
+  ("K2-13 /* matches a one-segment path (prefix /) -> true",
+    matchesSeg (canonSegs "alice" "/Q") (canonSegs "alice" "/*"), true),
+  ("K2-14 exact /P/x/y vs /P/x/y -> true",
+    matchesSeg (canonSegs "alice" "/P/x/y") (canonSegs "alice" "/P/x/y"), true),
+  ("K2-15 exact /P/x vs /P/x/y -> false",
+    matchesSeg (canonSegs "alice" "/P/x") (canonSegs "alice" "/P/x/y"), false),
+  ("K2-16 /P/*/* is the subtree of the literal /P/*/: /P/q/y -> false",
+    matchesSeg (canonSegs "alice" "/P/q/y") (canonSegs "alice" "/P/*/*"), false),
+  ("K2-17 /P/*/* is the subtree of the literal /P/*/: /P/*/y -> true",
+    matchesSeg (canonSegs "alice" "/P/*/y") (canonSegs "alice" "/P/*/*"), true),
+  ("K2-18 never-match path vs /*/* -> false",
+    matchesSegNM (canonSegs "alice" "*/x") (canonSegs "alice" "/*/*"), false),
+  ("K2-19 a path vs a never-match pattern -> false",
+    matchesSegNM (canonSegs "alice" "/P/x") (canonSegs "alice" "../x"), false),
+  ("K2-20 overlap /P/*/x vs /P/q/* -> disjoint (interior * literal)",
+    patternsOverlapSegs (canonSegs "alice" "/P/*/x") (canonSegs "alice" "/P/q/*"), false),
+  ("K2-21 overlap /*/*/x vs /Q/q/* -> disjoint (after the peer, * is literal)",
+    patternsOverlapSegs (canonSegs "alice" "/*/*/x") (canonSegs "alice" "/Q/q/*"), false),
+  ("K2-22 overlap /*/*/x vs /Q/*/* -> overlap (the literal path /Q/*/x)",
+    patternsOverlapSegs (canonSegs "alice" "/*/*/x") (canonSegs "alice" "/Q/*/*"), true),
+  ("K2-23 overlap /ab* vs /*/* -> true (after_peer gives \"\", and matches_pattern(\"\", \"*\"))",
+    patternsOverlapSegs (canonSegs "alice" "/ab*") (canonSegs "alice" "/*/*"), true),
+  ("K2-24 overlap /*/q/x vs /Q/*/x -> disjoint (after the peer, q/x vs the literal */x)",
+    patternsOverlapSegs (canonSegs "alice" "/*/q/x") (canonSegs "alice" "/Q/*/x"), false),
   -- ── §5.6 scopeSubset same-frame ──
   ("subset: child ⊆ parent (same frame)",
     scopeSubset .path "alice" "alice" ⟨["/alice/a/b"], []⟩ ⟨["/alice/a/*"], []⟩, true),
@@ -5986,9 +6043,12 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
     | none => pure (0, "no token")
   let qA1 ← reqA tA
   r14Revoke pc tCfg.1
+  -- `tA` is presented BEFORE the second handshake: since 0.8.3.38 (-P, §4.2) that handshake
+  -- revokes the token it replaces, and this row asks about the dead entry, not about `tA`.
+  -- BEFORE (until 2026-11-27): asked after the second handshake, while `tA` stayed live.
+  let qA2 ← reqA tA
   let (_, _, tA2) ← m11Hs pc kA
   let eA2 ← useA tA2
-  let qA2 ← reqA tA
   rows := rows ++ [
     (s!"K-38 admit twin: the handshake under the entry grants echo -> 200 (got {hA} / {eA1})", hA == 200 && eA1.1 == 200, true),
     (s!"K-38 admit twin: request for the entry's grant -> 200 (got {qA1})", qA1.1 == 200, true),
@@ -7348,9 +7408,13 @@ go 8dab8b9 (its type_system_protocol_execute{,_response}_match, K-29-1 census).
 RE-PINNED 2026-11-19 (EXTENSION-DURABILITY retired): `durability_request` / `durability` removed
 from the renders; the new values are the candidate oracle's spec-side render as its
 `type_system_protocol_execute{,_response}_match` WARNs printed them ("local:"). BEFORE:
-`0043e084…` / `0010774a…`. -/
+`0043e084…` / `0010774a…`.
+RE-PINNED 2026-11-27 (arch -27-a §3.2, core §3.3): EXECUTE_RESPONSE publishes the optional
+`budget_consumed: primitive/uint`; the new value equals go's render and the candidate oracle's
+render of the spec's block (go 14ac2151). BEFORE (without it):
+`005dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2`. -/
 def K29_EXEC_TYPE_HASH : String := "000168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38"
-def K29_RESP_TYPE_HASH : String := "005dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2"
+def K29_RESP_TYPE_HASH : String := "00defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c"
 
 -- ── K-29-1: carried-request DRAFT 7 on `ecs` (post-0.8.3.26 proposal A, §3, §3a, §3.1,
 -- §6.3 put step 1, §4.2a replaced, §4.2b item 2; tools/spike/k29/DESIGN.md) ─────────────
@@ -11247,6 +11311,9 @@ def x12Cases : IO (List (String × Bool × Bool)) := do
 -- PLANT (scratch, then restored; 2026-11-19): `Peer.rootTrustRecord`'s marker pin replaced
 -- by a bare `authzDeny` → the two-condition row ("KD-K3 marked root, record dropped ->
 -- capability_revoked") goes RED; see SPEC-AMBIGUITY-LOG / the commit report for the A/B.
+-- Since 0.8.3.34 (2026-11-27) `rootTrustRecord` is gone: the record is §5.2 step 4b, after
+-- revocation (`Peer.issuanceRecordStep`), and every KD-K row keeps its expected answer. The
+-- two-condition row now holds because revocation is answered before the record is read.
 -- ════════════════════════════════════════════════════════════════════════════════
 
 /-- (status, code) of a raw dispatch answer. -/
@@ -11399,7 +11466,7 @@ def kdKCases : IO (List (String × Bool × Bool)) := do
   let eMf ← kdEcho p r1 i1   -- R1: no record, so the marker is read
   EntityCore.Store.injectFaults p.store {}
   rows := rows ++ [
-    (s!"KD-K5 a failed RECORD read at root trust -> 500 storage_error, never capability_denied (got {eRf})",
+    (s!"KD-K5 a failed RECORD read at the record step (§5.2 step 4b) -> 500 storage_error, never capability_denied (got {eRf})",
       kdIs eRf 500 "storage_error", true),
     (s!"KD-K5 no record and a failed MARKER read -> 500 storage_error, never capability_denied (got {eMf})",
       kdIs eMf 500 "storage_error", true) ]
@@ -11635,6 +11702,340 @@ def kdICases : IO (List (String × Bool × Bool)) := do
 def kdCases : IO (List (String × Bool × Bool)) := do
   pure ((← kdKCases) ++ (← kdStoreCases) ++ (← kdICases))
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- F38 — core 0.8.3.34–.38 (spec-data v0.8.3.38), where this build changed what the peer does
+-- (2026-11-27, ported from the go peer's fold_0838_test.go): -K's record step moved after
+-- revocation (.34, §5.2 step 4b), the token `nonce` (.34, §3.6 / §5.1), a failed marker is 500
+-- (.34, §5.1), -M's patterns_overlap (.36, §5.2) and -P's revoke-on-replace (.38, §4.2). -L
+-- (.35) and -I (.37) changed no code here: `tree:put` binds only the entity its params carry,
+-- and the PD-2 sender rows were built at -I DRAFT 1 (`kdICases`). Raw `EntityCore.Peer.create`
+-- and raw dispatch (`kdSend`), so the off-protocol record fixture never touches these rows.
+--
+-- PLANTS (scratch, then restored; 2026-11-27), one at a time, each red on its named rows:
+--   the record step read ahead of the chain walk, answering `capability_denied` at once ->
+--     F38-K1, KD-K3's two-condition row, KD-K5 x2 (4 fail);
+--   `currentGrant`'s revoke-on-replace dropped -> F38-P1 x3, F38-P2 x2 (5 fail).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- `nonce` is present and 16 bytes. -/
+def f38Nonce16 (t : Entity) : Bool := (bytesField t "nonce").any (·.size == 16)
+
+def f38Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let echoG := gV ["system/validate/echo"] [] ["echo"]
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let pInc (sg : Entity) : List (ByteArray × Entity) := [(sg.hash, sg), (p.identity.identityHash, p.identity.peerEntity)]
+  let now ← EntityCore.Net.nowMs ()
+  let S : UInt64 := UInt64.ofNat EntityCore.Capability.SKEW_S_MS
+  -- ── .34 §5.2 step 4b: the record is its own step, after scope, validity and revocation ──
+  -- authz_expired_chain_root_record_dropped: an expired root, unrecorded -> validity first.
+  let past := now - 10 * S
+  let (xr, xs) := EntityCore.Peer.mintTokenAt p (past - 1000) clientSelf.identityHash none (some past) [echoG]
+  let eX ← kdEcho p xr (pInc xs)
+  -- authz_out_of_scope_revoked_root_record_held_and_dropped: out of scope + revoked + unrecorded
+  -- -> scope first; then recorded -> still scope first.
+  let (sr, ss) := EntityCore.Peer.mintTokenAt p now clientSelf.identityHash none none [gV ["system/tree"] [] ["get"]]
+  EntityCore.Store.bind p.store (EntityCore.Peer.revocationMarkerPath p.localPeer sr.hash)
+    (make "system/capability/revocation" (.map [(.text "token", .bytes sr.hash), (.text "revoked_at", .uint now)]))
+  let eS0 ← kdEcho p sr (pInc ss)
+  EntityCore.Store.bind p.store (kdIssued p sr.hash) sr
+  let eS1 ← kdEcho p sr (pInc ss)
+  -- in scope, valid, unrevoked, unrecorded -> capability_denied, last; recorded -> 200.
+  let (ur, us) := EntityCore.Peer.mintTokenAt p now clientSelf.identityHash none none [echoG, gV ["f38"] [] ["u"]]
+  let eU0 ← kdEcho p ur (pInc us)
+  EntityCore.Store.bind p.store (kdIssued p ur.hash) ur
+  let eU1 ← kdEcho p ur (pInc us)
+  rows := rows ++ [
+    (s!"F38-K1 an EXPIRED root, unrecorded -> 403 capability_expired: validity before the record (authz_expired_chain_root_record_dropped; got {eX})",
+      kdIs eX 403 "capability_expired", true),
+    (s!"F38-K2 out of scope, REVOKED, unrecorded -> 403 capability_denied: scope first, never capability_revoked (got {eS0})",
+      kdIs eS0 403 "capability_denied", true),
+    (s!"F38-K2 ... the same root, its record held -> 403 capability_denied (authz_out_of_scope_revoked_root_record_held_and_dropped; got {eS1})",
+      kdIs eS1 403 "capability_denied", true),
+    (s!"F38-K3 in scope, valid, unrevoked, unrecorded -> 403 capability_denied at the record step (got {eU0})",
+      kdIs eU0 403 "capability_denied", true),
+    (s!"F38-K3 control: the same root recorded -> 200 (got {eU1})", eU1.1 == 200, true) ]
+  -- ── .34 §3.6 / §5.1: every runtime mint carries a fresh 16-byte nonce ──
+  let (oT, tT, cT) ← kdAuth p
+  let some t := tT | return rows ++ [(s!"F38-N antecedent: authenticate delivers a token (got {oT.status})", false, true)]
+  let tinc := oT.included
+  let (aR, rT?, iR) ← kdRequest p t tinc ["echo", "f38-n"]
+  let (h1, _) ← EntityCore.Peer.handshakeMintAt p 1000 clientSelf.identityHash [echoG] none
+  let (h2, _) ← EntityCore.Peer.handshakeMintAt p 1000 clientSelf.identityHash [echoG] none
+  let grantTok ← EntityCore.Store.getAt p.store (grantPathFor p.localPeer "system/capability")
+  let seedTok ← EntityCore.Store.getAt p.store
+    ("/" ++ p.localPeer ++ "/system/capability/policy/" ++ hex p.identity.identityHash)
+  let me := p.identity
+  let (pr, _) := EntityCore.Peer.mintTokenAt p now me.identityHash none none [echoG]
+  let dex := tExec "f38-dlg" "system/capability" "delegate"
+    (make "system/capability/delegate-request" (.map [(.text "parent", .bytes pr.hash),
+      (.text "grants", .array [echoG])])) me.identityHash none
+  let dOut ← EntityCore.Peer.capabilityHandler p dex (some pr) (r4Pairs [pr])
+  let child := (bytesField dOut.result "token").bind (fun h => (dOut.included.find? (fun kv => baEq kv.1 h)).map (·.2))
+  rows := rows ++ [
+    ("F38-N authenticate's token carries a 16-byte nonce", f38Nonce16 t, true),
+    (s!"F38-N request's token carries a 16-byte nonce (got {aR})", rT?.any f38Nonce16, true),
+    ("F38-N delegate's child carries a 16-byte nonce", child.any f38Nonce16, true),
+    ("F38-N the handler grant minted at boot carries a 16-byte nonce", grantTok.any f38Nonce16, true),
+    ("F38-N the L0 seed capability carries a 16-byte nonce", seedTok.any f38Nonce16, true),
+    ("F38-N two handshake mints of the same grant at the same millisecond are two roots",
+      !baEq h1.hash h2.hash && f38Nonce16 h1 && f38Nonce16 h2
+        && !(match bytesField h1 "nonce", bytesField h2 "nonce" with
+             | some a, some b => baEq a b | _, _ => true), true) ]
+  -- ── .34 §5.1: a marker that did not land is 500 / 507, and the token is not revoked ──
+  let some rT := rT? | return rows ++ [("F38-R antecedent: request mints", false, true)]
+  let revPfx := "/" ++ p.localPeer ++ "/system/capability/revocations/"
+  EntityCore.Store.injectFaults p.store { bindFail := [revPfx] }
+  let rvF ← kdRevoke p t tinc rT.hash
+  EntityCore.Store.injectFaults p.store { fullFail := [revPfx] }
+  let rvFull ← kdRevoke p t tinc rT.hash
+  EntityCore.Store.injectFaults p.store {}
+  let eR ← kdEcho p rT iR
+  let rvOk ← kdRevoke p t tinc rT.hash
+  let eR2 ← kdEcho p rT iR
+  rows := rows ++ [
+    (s!"F38-R revoke whose marker write fails -> 500 storage_error (got {rvF})", kdIs rvF 500 "storage_error", true),
+    (s!"F38-R revoke whose marker write is full -> 507 storage_full (got {rvFull})", kdIs rvFull 507 "storage_full", true),
+    (s!"F38-R ... the token a failed revoke named is not revoked -> 200 (got {eR})", eR.1 == 200, true),
+    (s!"F38-R control: the revoke retried -> 200, then the token -> 403 capability_revoked (got {rvOk} / {eR2})",
+      rvOk.1 == 200 && kdIs eR2 403 "capability_revoked", true) ]
+  -- ── .38 §4.2 (-P): a fresh handshake mint revokes the token it replaces ──
+  let (oT2, tT2, cT2) ← kdAuth p
+  let some t2 := tT2 | return rows ++ [(s!"F38-P antecedent: a second authenticate delivers a token (got {oT2.status})", false, true)]
+  let tMarked ← EntityCore.Peer.revocationMarkerExists p t.hash
+  let eOld ← kdEcho p t tinc
+  let eNew ← kdEcho p t2 oT2.included
+  -- Another remote's handshake is not this remote's to replace.
+  let yConn ← sessConn
+  let yEnv := authEnvFor ySelf testH "f38-y"
+  let oY ← EntityCore.Peer.connectHandler p yConn yEnv.root yEnv.included
+  let t2Kept := !(← EntityCore.Peer.revocationMarkerExists p t2.hash)
+  -- renew replaces too.
+  let oRn ← EntityCore.Peer.connectRenew p cT2
+  let t3 := (bytesField oRn.result "token").bind (fun h => (oRn.included.find? (fun kv => baEq kv.1 h)).map (·.2))
+  let t2Marked ← EntityCore.Peer.revocationMarkerExists p t2.hash
+  let e3 ← match t3 with | some x => kdEcho p x oRn.included | none => pure (0, "no token")
+  rows := rows ++ [
+    (s!"F38-P1 a second authenticate by the same remote -> 200 with a different token (got {oT2.status})",
+      oT2.status == 200 && !baEq t2.hash t.hash, true),
+    ("F38-P1 ... the token it replaces carries a revocation marker", tMarked, true),
+    (s!"F38-P1 ... presenting the replaced token -> 403 capability_revoked (got {eOld})", kdIs eOld 403 "capability_revoked", true),
+    (s!"F38-P1 ... the fresh token -> 200 (got {eNew})", eNew.1 == 200, true),
+    (s!"F38-P1 a handshake by a DIFFERENT remote -> 200, and the first remote's live token is not revoked (got {oY.status})",
+      oY.status == 200 && t2Kept, true),
+    (s!"F38-P1 renew -> 200, and the token it replaces is revoked; the renewed token -> 200 (got {oRn.status} / {e3})",
+      oRn.status == 200 && t2Marked && e3.1 == 200, true) ]
+  -- A replacement whose marker cannot be written fails the mint: no token, no session.
+  let live := match t3 with | some x => x | none => t2
+  EntityCore.Store.injectFaults p.store { bindFail := [revPfx] }
+  let (oF, tF, cF) ← kdAuth p
+  EntityCore.Store.injectFaults p.store {}
+  let eLive ← kdEcho p live oRn.included
+  rows := rows ++ [
+    (s!"F38-P2 authenticate whose replacement marker fails -> 500 storage_error (got {oF.status} {(textField oF.result "code").getD ""})",
+      oF.status == 500 && textField oF.result "code" == some "storage_error", true),
+    ("F38-P2 ... delivers no token, and the session is NOT established", tF.isNone && !(← cF.established.get), true),
+    (s!"F38-P2 ... the token it would have replaced is still live -> 200 (got {eLive})", eLive.1 == 200, true) ]
+  let _ := cT
+  -- ── .36 §5.2 (-M): patterns_overlap ──
+  let P := "/" ++ clientSelf.peerId
+  let Q := "/" ++ ySelf.peerId
+  let lp := clientSelf.peerId
+  let ov (a b : String) : Bool := EntityCore.Capability.patternsOverlapSegs (canonSegs lp a) (canonSegs lp b)
+  rows := rows ++ [
+    ("F38-M overlap /*/secret vs /{P}/secret (the -M hole)", ov "/*/secret" (P ++ "/secret"), true),
+    ("F38-M overlap /*/secret/* vs /{P}/secret/*", ov "/*/secret/*" (P ++ "/secret/*"), true),
+    ("F38-M overlap /{P}/secret vs /*/secret (either side)", ov (P ++ "/secret") "/*/secret", true),
+    ("F38-M disjoint /{P}/secret/* vs /*/secret (no path is the leaf and under it)", ov (P ++ "/secret/*") "/*/secret", false),
+    ("F38-M disjoint /*/a/* vs /{P}/b/* (after the peer, disjoint)", ov "/*/a/*" (P ++ "/b/*"), false),
+    ("F38-M disjoint /{P}/a vs /{P}/a/* (concrete: `/*` gives no bare-prefix self-match)", ov (P ++ "/a") (P ++ "/a/*"), false),
+    ("F38-M overlap /{P}/a/x vs /{P}/a/* (concrete, matched)", ov (P ++ "/a/x") (P ++ "/a/*"), true),
+    ("F38-M overlap /* vs /{P}/x (every path of every peer)", ov "/*" (P ++ "/x"), true),
+    ("F38-M overlap /* vs /*/x/* (after_peer(/*) is *)", ov "/*" "/*/x/*", true),
+    ("F38-M overlap /{P}/sec/* vs /{P}/secret/* (character-prefix siblings: the permitted direction)",
+      ov (P ++ "/sec/*") (P ++ "/secret/*"), true),
+    ("F38-M overlap bare * vs /{P}/anything/*", ov "*" (P ++ "/anything/*"), true) ]
+  -- The check set §9.1 names, under a grant including /*/*, at check_resource_scope.
+  let crs (ts xs : List String) (ge : String) : Bool :=
+    EntityCore.Capability.checkResourceScope lp lp (targetsExclV ts xs) { incl := ["/*/*"], excl := [ge] }
+  rows := rows ++ [
+    ("F38-M scope: exclude /*/secret/*, target /{P}/secret/* -> refused", crs [P ++ "/secret/*"] [] "/*/secret/*", false),
+    ("F38-M scope: exclude /*/secret/*, target secret/* (peer-relative) -> refused", crs ["secret/*"] [] "/*/secret/*", false),
+    ("F38-M scope: exclude /*/secret/*, target /{P}/* -> refused", crs [P ++ "/*"] [] "/*/secret/*", false),
+    ("F38-M scope: exclude /*/secret/*, target /{P}/public/* -> admitted", crs [P ++ "/public/*"] [] "/*/secret/*", true),
+    ("F38-M scope: exclude /*/secret/*, target /*/public/* -> admitted", crs ["/*/public/*"] [] "/*/secret/*", true),
+    ("F38-M scope: exclude /{P}/secret/*, target /*/secret/* -> refused", crs ["/*/secret/*"] [] (P ++ "/secret/*"), false),
+    ("F38-M scope: exclude /{P}/secret/*, target /*/* -> refused", crs ["/*/*"] [] (P ++ "/secret/*"), false),
+    ("F38-M scope: exclude /{P}/secret/*, target /*/secret/* carrying that caller exclude -> admitted",
+      crs ["/*/secret/*"] [P ++ "/secret/*"] (P ++ "/secret/*"), true),
+    ("F38-M scope: exclude /{Q}/secret/*, target /{P}/secret/* -> admitted", crs [P ++ "/secret/*"] [] (Q ++ "/secret/*"), true) ]
+  pure rows
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- F39 — core 0.8.3.39 (-37-A, spec-data v0.8.3.39, ported from the go peer's
+-- fold_0839_test.go): at a sender presenting a target-minted credential the chain checks the
+-- credential's bytes fix are kept, and every check that reads the sender's clock is the
+-- target's (§1.4, §5.7). Plus GUIDE-CONFORMANCE §7a.1's `reentry_ancestors`, the carrier that
+-- puts a two-link chain on the wire, and the four type rows of core's blocks (arch -27-a §3.2).
+--
+-- The dating is derived from the .39 text: a delegated link whose created_at C is later than
+-- now + S, with E − C under the parent's max_delegation_ttl and E − (now + S) over it.
+-- THIS PEER'S CAVEAT (`Capability.checkDelegationCaveats`) already measured `E − C` at every
+-- site, and the sender's walk (`Capability.provenanceVerdict`, -I DRAFT 1) was already
+-- untimed, so -37-A changed no code here: these rows pin what was already built. At the target
+-- the forward-dated link is refused by the walk's clock (`linkValidity`, 403
+-- capability_not_yet_valid), so `min(C, now + S)` is `C` wherever a link can pass.
+--
+-- An ABSOLUTE resource pattern: §5.5a canonicalizes each link in its granter's frame, so a bare
+-- `*` at the delegate is not within the target's `*` and the control would fail closed.
+--
+-- PLANTS (scratch, then restored; 2026-11-27), one at a time, each red on its named rows:
+--   the sender's walk timed (`verifyChainRootedAt` with `now`, the clock read at the sender)
+--     -> F39-A A-b, F39-A A-a, F39-C1, F39-C2, KD-I1 (5 fail);
+--   the ancestors left out of the verification bundle -> F39-C1, F39-C2 (2 fail);
+--   the ancestors left out of the outbound `included` -> F39-C2 alone (1 fail).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def f39Cap : UInt64 := 10 * 60 * 1000   -- the root's max_delegation_ttl, 10 min
+def f39D : EntityCore.Identity.Self := selfOfByte 0x39   -- the delegate between root and leaf
+
+/-- A chain the TARGET `tgt` minted: root `tgt -> f39D` with `max_delegation_ttl = f39Cap`,
+expiring at `rootExp`; leaf `f39D -> grantee` dated (c, e). Answers (root, leaf, root sig,
+leaf sig). -/
+def f39Chain (tgt : EntityCore.Identity.Self) (grantee : ByteArray) (now rootExp c e : UInt64) :
+    Entity × Entity × Entity × Entity :=
+  let grants := [gV ["system/validate/echo"] ["/" ++ tgt.peerId ++ "/*"] ["echo"]]
+  let root := make "system/capability/token" (.map
+    [ (.text "granter", .bytes tgt.identityHash), (.text "grantee", .bytes f39D.identityHash),
+      (.text "grants", .array grants), (.text "created_at", .uint now), (.text "expires_at", .uint rootExp),
+      (.text "delegation_caveats", .map [(.text "max_delegation_ttl", .uint f39Cap)]),
+      (.text "nonce", .bytes (ByteArray.mk (List.replicate 16 (0x39 : UInt8)).toArray)) ])
+  let leaf := make "system/capability/token" (.map
+    [ (.text "granter", .bytes f39D.identityHash), (.text "grantee", .bytes grantee),
+      (.text "grants", .array grants), (.text "created_at", .uint c), (.text "expires_at", .uint e),
+      (.text "parent", .bytes root.hash),
+      (.text "nonce", .bytes (ByteArray.mk (List.replicate 16 (0x3a : UInt8)).toArray)) ])
+  (root, leaf, EntityCore.Identity.signEntity tgt root, EntityCore.Identity.signEntity f39D leaf)
+
+/-- dispatch-outbound as `clientSelf` with `extra` params, on a stub seam that records the
+envelope sent. (answer, the envelope that left, if any). -/
+def f39Call (p : EntityCore.Peer.Peer) (extra : List (Value × Value)) :
+    IO ((Nat × String) × Option Envelope) := do
+  let conn ← establishedConn
+  conn.remotePeerId.set none
+  let sent ← IO.mkRef (none : Option Envelope)
+  conn.outbound.set (some (fun env _ => do sent.set (some env); pure (.reply (mkResp "f39"))))
+  let params := make "primitive/any" (.map
+    ([ (.text "target", .text ("/" ++ xSelf.peerId ++ "/system/validate/echo")),
+       (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ] ++ extra))
+  let a ← rdSendParams p EntityCore.Peer.openGrantsScope "system/validate/dispatch-outbound" "dispatch" params (some conn)
+  pure (a, ← sent.get)
+
+def f39Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let p ← tCreate (openGrants := true) (conformance := true)
+  let me := p.identity.identityHash
+  let now ← EntityCore.Net.nowMs ()
+  let mn : UInt64 := 60 * 1000
+  let hr : UInt64 := 60 * mn
+  let rootExp := now + 3 * hr
+  -- ── -37-A §4's rows at the sender, each beside the control it differs from only in the
+  -- delegated link's dates (in-process: `targetMintedPeersRelaxation`, §1.4 PD-2). ──
+  let relaxes (c e : UInt64) : IO Bool := do
+    let (root, leaf, rs, ls) := f39Chain xSelf me now rootExp c e
+    let inc := r4Pairs [leaf, root, rs, ls, xSelf.peerEntity, f39D.peerEntity]
+    let env : Envelope := { root := make "primitive/any" (.map []), included := inc }
+    pure (← EntityCore.Peer.targetMintedPeersRelaxation p env xSelf.peerId leaf).isSome
+  let a0 ← relaxes now (now + 5 * mn)
+  let ab ← relaxes (now + hr) (now + hr + 5 * mn)
+  let ac ← relaxes now (rootExp + hr)
+  let ad ← relaxes now (now + 70 * mn)
+  rows := rows ++ [
+    ("F39-A control: an ordinary delegated link the target minted the root of -> relaxed (presented authority)", a0, true),
+    ("F39-A A-b: forward-dated an hour, E − C 5 min under a 10 min cap -> relaxed (the clock halves are the target's)", ab, true),
+    ("F39-A A-c: the link expires an hour after its parent -> refused at the sender (bytes fix it)", ac, false),
+    ("F39-A A-d: E − C is 60 min over a 10 min cap -> refused at the sender (bytes fix it)", ad, false) ]
+  -- The caveat itself measures E − C (the bytes): A-b passes, A-d does not.
+  let (rB, lB, _, _) := f39Chain xSelf me now rootExp (now + hr) (now + hr + 5 * mn)
+  let (rD, lD, _, _) := f39Chain xSelf me now rootExp now (now + 70 * mn)
+  rows := rows ++ [
+    ("F39-A max_delegation_ttl is E − C: A-b's link passes the caveat",
+      EntityCore.Capability.checkDelegationCaveats rB lB 0, true),
+    ("F39-A max_delegation_ttl is E − C: A-d's link fails the caveat",
+      EntityCore.Capability.checkDelegationCaveats rD lD 0, false) ]
+  -- A-a: a single target-minted root whose not_before is in the future -> SENT.
+  let (nb, nbS) := kdCred xSelf me [gV ["system/validate/echo"] [] ["echo"]] [(.text "not_before", .uint (now + hr))]
+  let aa ← kdOut p nb [xSelf.peerEntity] [nbS]
+  rows := rows ++ [
+    (s!"F39-A A-a: the target minted it, its not_before an hour ahead -> SENT (got {aa})", aa.1.1 == 200 && aa.2, true) ]
+  -- The TARGET keeps every clock check: A-b's link, verified where its root was minted.
+  let q ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let qSelf := q.identity
+  let (qr, ql, qrs, qls) := f39Chain qSelf clientSelf.identityHash now rootExp (now + hr) (now + hr + 5 * mn)
+  EntityCore.Store.bind q.store (kdIssued q qr.hash) qr
+  let qInc := r4Pairs [qr, qrs, qls, qSelf.peerEntity, f39D.peerEntity]
+  let eQ ← kdEcho q ql qInc
+  let (qr0, ql0, qrs0, qls0) := f39Chain qSelf clientSelf.identityHash now rootExp now (now + 5 * mn)
+  EntityCore.Store.bind q.store (kdIssued q qr0.hash) qr0
+  let eQ0 ← kdEcho q ql0 (r4Pairs [qr0, qrs0, qls0, qSelf.peerEntity, f39D.peerEntity])
+  rows := rows ++ [
+    (s!"F39-T at the TARGET, A-b's forward-dated link -> 403 capability_not_yet_valid (its clock counts; got {eQ})",
+      kdIs eQ 403 "capability_not_yet_valid", true),
+    (s!"F39-T control: at the target, the ordinary delegated link -> 200 (got {eQ0})", eQ0.1 == 200, true) ]
+  -- ── GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` ──
+  let (root, leaf, rs, ls) := f39Chain xSelf me now rootExp (now + hr) (now + hr + 5 * mn)
+  let triple : List (Value × Value) :=
+    [ (.text "reentry_capability", toCbor leaf),
+      (.text "reentry_granters", .array [toCbor xSelf.peerEntity, toCbor f39D.peerEntity]),
+      (.text "reentry_cap_signatures", .array [toCbor rs, toCbor ls]) ]
+  let (n1, s1) ← f39Call p [(.text "reentry_ancestors", .array [toCbor root])]
+  let (n2, s2) ← f39Call p (triple ++ [(.text "reentry_ancestors", toCbor root)])
+  let (n3, s3) ← f39Call p (triple ++ [(.text "reentry_ancestors", .array [toCbor root, .uint 7])])
+  rows := rows ++ [
+    (s!"F39-B reentry_ancestors without the triple -> 400 invalid_params (got {n1})", kdIs n1 400 "invalid_params", true),
+    ("F39-B ... and nothing is sent", s1.isNone, true),
+    (s!"F39-B reentry_ancestors not an array -> 400 invalid_params (got {n2})", kdIs n2 400 "invalid_params", true),
+    ("F39-B ... and nothing is sent", s2.isNone, true),
+    (s!"F39-B reentry_ancestors with a member that is not an entity -> 400 invalid_params (got {n3})", kdIs n3 400 "invalid_params", true),
+    ("F39-B ... and nothing is sent", s3.isNone, true) ]
+  -- With the triple, the ancestors complete the chain at the sender (A-b's link is SENT) and
+  -- ride to the target in `included`, which is the only way it can walk the chain.
+  let (c1, cs1) ← f39Call p (triple ++ [(.text "reentry_ancestors", .array [toCbor root])])
+  let carried := match cs1 with
+    | some env => env.included.any (fun kv => baEq kv.1 root.hash) | none => false
+  let (c0, cs0) ← f39Call p triple
+  rows := rows ++ [
+    (s!"F39-C1 A-b over dispatch-outbound, its parent in reentry_ancestors -> 200 and SENT (got {c1})",
+      c1.1 == 200 && cs1.isSome, true),
+    ("F39-C2 ... the parent link travels in the outbound envelope's included", carried, true),
+    (s!"F39-C3 control: the same call without reentry_ancestors, the parent resolves nowhere -> 403 capability_denied, not sent (got {c0})",
+      kdIs c0 403 "capability_denied" && cs0.isNone, true) ]
+  -- ── The four type rows (core 0.8.3.39 / arch -27-a §3.2) and the token's nonce (.34) ──
+  -- Each hash equals go's render and the candidate oracle's render of the spec's block
+  -- (go 14ac2151's type_system_*_match "local" hash); `00` is the format code.
+  let hasField (t k : String) : Bool := match EntityCore.TypeDefs.coreTypes.find? (·.1 == t) with
+    | some (_, d) => ((mapGet d "fields").bind (mapGet · k)).isSome
+    | none => false
+  rows := rows ++ [
+    -- 0.8.3.34: + `nonce`; without it, 00f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326.
+    (s!"F39-Y type hash pin: system/capability/token, + nonce ({typeHashOf "system/capability/token"})",
+      typeHashOf "system/capability/token" == "00a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960", true),
+    -- no `peer_id` (NATIVE §10.1); with it, 0047772b56d50baa96b99e42cec8dc7d63a699f874ff1e710622c948e9ed2ff322.
+    (s!"F39-Y type hash pin: system/peer, no peer_id ({typeHashOf "system/peer"})",
+      typeHashOf "system/peer" == "00fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553", true),
+    -- `operation` optional; required, 00dd3caa625ef40c3527f8d8f528e4dcfe202a3c9833fac4408166785ac656a70c.
+    (s!"F39-Y type hash pin: system/delivery-spec, operation optional ({typeHashOf "system/delivery-spec"})",
+      typeHashOf "system/delivery-spec" == "00dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e", true),
+    -- + `budget_consumed`; without it, 005dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2.
+    (s!"F39-Y type hash pin: system/protocol/execute/response, + budget_consumed ({typeHashOf "system/protocol/execute/response"})",
+      typeHashOf "system/protocol/execute/response" == "00defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c", true),
+    -- core §3.3's {code, message?}; with `rejected_marker`, 005b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e.
+    (s!"F39-Y type hash pin: system/protocol/error, code + message? only ({typeHashOf "system/protocol/error"})",
+      typeHashOf "system/protocol/error" == "009d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7", true),
+    ("F39-Y system/peer declares no peer_id", hasField "system/peer" "peer_id", false),
+    ("F39-Y system/protocol/error declares no rejected_marker", hasField "system/protocol/error" "rejected_marker", false) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -11655,6 +12056,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
+    ++ (← f38Cases) ++ (← f39Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -489,7 +489,23 @@
 #         The 2261 rows before it pass behind the -K OFF-PROTOCOL FIXTURE (`tRecord`, Selftest
 #         header): the test records the roots it signs with a peer's key; K29's two type hashes
 #         re-pinned (EXTENSION-DURABILITY retired), not counted.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2322}"
+#   2391 = 2322 + 69 (2026-11-27, core 0.8.3.34–.39, ported from the go peer): `f38Cases` 44
+#         (.34: the record step after scope/validity/revocation 5, the runtime `nonce` 6, a failed
+#         marker 500/507 4; .38 -P revoke-on-replace 9; .36 -M patterns_overlap 11 + the §9.1
+#         check-set scope rows 9) · `f39Cases` 25 (-37-A at the sender 4 + its caveat 2 + A-a 1 +
+#         the target's clock 2; §7a.1 reentry_ancestors 9; five type-hash pins + 2 field rows).
+#         Re-pointed, not counted: the K-38 configure row now presents its token before the
+#         second handshake (-P revokes it after), and K29's EXECUTE_RESPONSE type hash (+
+#         budget_consumed). PLANTED red, one at a time: the record step ahead of the walk -> 4;
+#         revoke-on-replace dropped -> 5; the sender's walk timed -> 5; ancestors out of the
+#         bundle -> 2; out of the outbound included -> 1. PROOF_FLOOR 51 unchanged.
+#   2415 = 2391 + 24 (2026-11-27, K2 / formalization's K-4a): §5.4 `matches_pattern` has NO
+#         interior wildcard — `matchesSeg` is a top-level `/*/` step over `matchesLit`. Rows
+#         K2-1..24 in `cases`: interior `*` literal 2, `/*/*/x` 2, `/*/*` 3, `/*/a/*` 3, trailing
+#         `/*` 3, exact 2, `/P/*/*` 2, never-match 2, patterns_overlap 5. PLANTED red, one at a
+#         time: the every-position arm restored -> 3 (K2-1, K2-3, K2-16); `afterPeerSegs [_] => []`
+#         -> 1 (K2-23); `patternsOverlapTail` on `matchesSeg` -> 1 (K2-24). PROOF_FLOOR 51 -> 66.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2415}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

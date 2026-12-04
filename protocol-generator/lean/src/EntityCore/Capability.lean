@@ -33,8 +33,9 @@
   strings: the shell splits on '/', and `matchesSeg` is structurally recursive on
   the two lists → total (no string-length termination dance) and tractable for the
   T5a subset-transitivity proof, while staying faithful to the §5.4 grammar
-  (bare `*`, leading `/*/` peer-wildcard = one segment, trailing `/*` = ≥1
-  segment, else exact). This is the running matcher too (no prove-vs-run gap).
+  (a leading `/*/` peer-wildcard = one segment, AT THE PATTERN'S FIRST SEGMENT ONLY;
+  trailing `/*` = ≥1 segment; else exact — an interior `*` is LITERAL). This is the
+  running matcher too (no prove-vs-run gap).
 -/
 import EntityCore.Model
 import EntityCore.Base58
@@ -305,31 +306,62 @@ def canonSegs (frame : String) (path : String) : List String :=
   else if path.startsWith "*/" then neverMatch
   else splitSegs ("/" ++ frame ++ "/" ++ path)
 
-/-- Pattern match over canonical segments (§5.4). Total, structurally recursive on
-both lists — the running matcher AND the T5a proof surface.
-  • trailing `*`  (pattern `["*"]`)   matches ≥1 remaining segment (the `/{p}/*` form)
-  • leading `*`   (`"*" :: pt`, pt≠[]) matches exactly one segment (the `/*/…` form)
-  • literal       matches by equality. -/
-def matchesSeg : List String → List String → Bool
+/-- §5.4 `matches_pattern` AFTER the peer-wildcard step: subtree and exact, nothing else.
+Total, structurally recursive on both lists.
+  • trailing `*` (pattern `["*"]`) matches ≥1 remaining segment — §5.4's "pattern ends with
+    `/*`: `path starts with` the pattern without its `*`", which over segments is "the
+    literal prefix, then at least one more segment" (`/{P}/a/*` does NOT match `/{P}/a`: the
+    prefix `/{P}/a/` is not a prefix of it; it DOES match `/{P}/a/`, `[P, a, ""]`). Read as
+    a recursive remainder, the same arm is §5.4's `pattern == "*"`: the remainder of a
+    `/*/` step is never empty, so `!path.isEmpty` is `true` there exactly as the text says.
+  • every other segment, `*` included, compares LITERALLY.
+There is NO wildcard arm here, and that is the point (K2 / formalization's K-4a,
+2026-11-27): §5.4's `/*/` arm tests `pattern starts with "/*/"`, which only the WHOLE
+canonical (absolute) pattern can do — its recursion hands the remainder back WITHOUT a
+leading `/`, so a second `*` segment is never a peer wildcard again. -/
+def matchesLit : List String → List String → Bool
   | path,    ["*"]      => !path.isEmpty
   | [],      []         => true
   | _ :: _,  []         => false
   | [],      _ :: _     => false
-  | _ :: ps, "*" :: pt  => matchesSeg ps pt
-  | s :: ps, p :: pt    => s == p && matchesSeg ps pt
+  | s :: ps, p :: pt    => s == p && matchesLit ps pt
+
+/-- §5.4 `matches_pattern` over canonical segments — the running matcher AND the T5a proof
+surface. Both operands are canonical (absolute) segment lists, the leading `/` dropped.
+  • `/*/rest` (pattern `"*" :: rest`, rest ≠ []): strip the path's first segment and match
+    the remainders with `matchesLit` (a path of one segment has no `/` after its peer:
+    false, as `second_slash < 0` is in the text);
+  • otherwise `matchesLit` — `/*` (`["*"]`) is §5.4's subtree arm with prefix `/`, true of
+    every non-empty path.
+
+BEFORE (until 2026-11-27): one function whose arm `_ :: ps, "*" :: pt => matchesSeg ps pt`
+fired at EVERY segment position, so `matchesSeg ["P","q","x"] ["P","*","x"] = true` — an
+interior wildcard §5.4 does not define, true in an include (over-grant) and in an exclude
+(over-refusal). §5.4 has exactly: NEVER_MATCH (`matchesSegNM`), bare `*`, `/*/` at the
+front, trailing `/*`, exact. Found by `entity-core-formalization` (their K-4a; our K2).
+
+KNOWN RESIDUAL DIVERGENCE, documented rather than modelled (a pattern with an EMPTY
+segment, `//`, which no path can have — `pathRulesHold` — but a grant pattern is not
+admitted through it): §5.4's recursion re-tests `starts with "/*/"` on the remainder, so a
+pattern `/*//*/x` (remainder `/*/x`) takes the peer-wildcard arm TWICE, and the text's
+`index_of(path[1:], "/")` on the relative `path_rest` then strips one more segment. Here
+the remainder `["", "*", "x"]` is compared literally and matches nothing. Logged in
+`status/SPEC-AMBIGUITY-LOG.md` (A-LEAN-K2-1). -/
+def matchesSeg : List String → List String → Bool
+  | _ :: ps, "*" :: p :: pt => matchesLit ps (p :: pt)
+  | path,    pat            => matchesLit path pat
 
 /-- `matchesSeg` with the §5.4 sentinel rule in front: `neverMatch` never matches, in
 EITHER operand (0.8.2.20).
 
 This is a WRAPPER rather than a new first arm of `matchesSeg`, deliberately.
 `matchesSeg` is not only the running matcher, it is the T5a PROOF SURFACE — the
-transitivity theorem and its five arm-characterization lemmas in
-`EntityCoreProofs.CapabilityProofs` are `rfl`-level facts about its exact clause
-order. Adding a clause would re-derive every one of them to prove a property that is
-not about pattern matching at all. The rule is a MATCHER rule and not a property of
-the value, which is why it cannot simply be left to the construction: the first arm
-of `matchesSeg` answers `true` for ANY non-empty path against the bare `["*"]`
-pattern, sentinel included. -/
+transitivity theorem and its arm-characterization lemmas in
+`EntityCoreProofs.CapabilityProofs` are facts about its exact clause order. Adding a
+clause would re-derive every one of them to prove a property that is not about pattern
+matching at all. The rule is a MATCHER rule and not a property of the value, which is
+why it cannot simply be left to the construction: `matchesLit`'s first arm answers
+`true` for ANY non-empty path against the `["*"]` pattern, sentinel included. -/
 def matchesSegNM (path pat : List String) : Bool :=
   if path == neverMatch || pat == neverMatch then false else matchesSeg path pat
 
@@ -994,12 +1026,67 @@ def effectiveSurvivors (localPeer : String) (targets callerExcl : List String) :
 def isPatternSegs (ct : List String) : Bool :=
   (ct.getLast?.map (fun s => s.endsWith "*")).getD false
 
-/-- §5.2 `patterns_overlap`: one pattern's fixed prefix is a prefix of the other's. -/
-def patternsOverlapSegs (a b : List String) : Bool :=
+/-- §5.2 `is_pattern` over segments: the path contains `*`. -/
+def segsArePattern (p : List String) : Bool := p.any (fun s => s.contains '*')
+
+/-- §5.2 `after_peer` over canonical segments: `p` without its first segment. `/*` (one
+segment, a pattern for every path of every peer) gives `*`, every path; any other one-segment
+path gives the EMPTY STRING `""`, which is the one-segment list `[""]` (`"".splitOn "/"`), the
+spelling a relative `""` has everywhere else in this model. (Bare `*` never reaches here:
+`canonSegs` roots it in its frame.)
+
+BEFORE (until 2026-11-27): `[_] => []`, the empty LIST. `matchesLit [] ["*"]` is `false` where
+§5.4's `matches_pattern("", "*")` is `true`, so `/ab*` against `/*/*` answered DISJOINT where the
+text answers overlap — false more often than the spec, the direction `patternsOverlapSegs`
+MUST NOT err in (no concrete path matches both, so nothing was over-granted; the contract was
+still broken). -/
+def afterPeerSegs : List String → List String
+  | ["*"] => ["*"]
+  | [_] => [""]
+  | _ :: rest => rest
+  | [] => []
+
+/-- §5.2 `strip_wildcard` then `starts_with`, over the STRING each segment list spells (the
+segments joined by `/`), as the pseudocode compares them: a character-prefix sibling
+(`/{P}/sec/*` against `/{P}/secret/*`) answers true — the permitted direction. -/
+def prefixesOverlap (a b : List String) : Bool :=
   let strip (p : List String) : List String := if p.getLast? == some "*" then p.dropLast else p
-  let pa := strip a
-  let pb := strip b
-  pb.isPrefixOf pa || pa.isPrefixOf pb
+  let pa := "/".intercalate (strip a)
+  let pb := "/".intercalate (strip b)
+  pa.startsWith pb || pb.startsWith pa
+
+/-- `patterns_overlap` after the peer step: both operands relative to the first segment. A
+concrete operand is matched exactly — by `matchesLit`, the matcher §5.4 applies to a relative
+remainder (no `/*/` arm: a remainder does not begin with `/`); otherwise one prefix contains
+the other. Not recursive: what follows `after_peer` no longer begins `/*/`.
+BEFORE (until 2026-11-27, K2): `matchesSeg`, whose (then every-position) wildcard read a
+remainder's leading `*` as a peer wildcard — answering true more often, the permitted
+direction, but not the text's function. -/
+def patternsOverlapTail (a b : List String) : Bool :=
+  if !segsArePattern a then matchesLit a b
+  else if !segsArePattern b then matchesLit b a
+  else prefixesOverlap a b
+
+/-- §5.2 `patterns_overlap` (0.8.3.36, -M): true if some concrete path could match both. THE
+ERROR DIRECTION IS THE CONTRACT — a wrong true over-refuses, a wrong false skips a grant exclude
+in `checkResourceScope`'s pattern arm — so this MAY answer true more often than the spec's
+function and MUST NOT answer false more often.
+  1. A concrete operand: it overlaps a pattern exactly when the pattern matches it (§5.4).
+  2. A `/*/` operand on either side (first segment `*` with more after it): compare what
+     follows each operand's first segment (`afterPeerSegs`), the step `matchesSeg` takes, so
+     the two cannot disagree on `/*/` — and, as there, the remainders compare with
+     `matchesLit`: an interior `*` is literal (`/{P}/*/x` against `/{P}/q/*` is DISJOINT).
+  3. Otherwise: one fixed prefix contains the other, compared as strings.
+BEFORE (until 2026-11-27): step 3 alone, and over SEGMENT prefixes. `/*/secret` against
+`/{P}/secret` share no prefix, so the exclude was skipped (the -M hole); `/{P}/a` against
+`/{P}/a/*` overlapped although `/*` gives a subtree no bare-prefix self-match; and
+`/{P}/sec/*` against `/{P}/secret/*` answered false where the text answers true. -/
+def patternsOverlapSegs (a b : List String) : Bool :=
+  let peerWild (p : List String) : Bool := match p with | "*" :: _ :: _ => true | _ => false
+  if !segsArePattern a then matchesSeg a b
+  else if !segsArePattern b then matchesSeg b a
+  else if peerWild a || peerWild b then patternsOverlapTail (afterPeerSegs a) (afterPeerSegs b)
+  else prefixesOverlap a b
 
 /-- §5.2 `check_resource_scope`, the pseudocode whole (K-33 follow-up, 2026-10-20), under the
 §PR-8 frame split: the request TARGET + caller EXCLUDE stay on the local frame; the GRANT's

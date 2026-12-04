@@ -242,11 +242,29 @@ public enum InteropCheck {
                 params: try Model.emptyParams(), once: once)) else { return nil }
             return await ctx.exchange(bytes, requestID: rid)
         }
-        var a = await renew()
+        // The token this renew delivers is the one the client wields from here: §4.2 (0.8.3.38,
+        // -P) — a fresh handshake mint revokes the token it replaces, so the authenticate token
+        // is revoked once renew answers 200. BEFORE (until 2026-11-27): the rows below presented
+        // the authenticate token, which a -P responder answers 403 capability_revoked.
+        var wielded: Cap = (hash: client.capabilityHash, included: client.capabilityIncluded)
+        var a: Answer?
+        do {
+            let rid = Wire.freshRequestID()
+            if let bytes = try? Wire.encodeEnvelope(root: try Wire.buildExecute(
+                   requestID: rid, uri: "system/protocol/connect", operation: "renew", params: try Model.emptyParams())),
+               let env = try? Wire.decodeEnvelope(bytes),
+               let resp = try? await client.send(bytes, requestID: rid, deadlineMs: 10_000) {
+                a = ctx.answer(resp, name: env.name)
+                if resp.root.data.uintAt("status") == 200,
+                   let tok = resp.root.data.mapValue("result")?.mapValue("data")?.bytesAt("token") {
+                    wielded = (hash: tok, included: resp.included)
+                }
+            }
+        }
         t.row("renew_response_signed", a.map { $0.status == 200 && $0.verified } ?? false,
               a.map { "status=\($0.status)" } ?? "no verified response")
 
-        let mine: Cap = (hash: client.capabilityHash, included: client.capabilityIncluded)
+        let mine: Cap = wielded
         let now = nowMs()
         let later = now + 60_000
         let past = now - 10 * 30_000 - 60_000

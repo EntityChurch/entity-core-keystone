@@ -626,3 +626,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   used to cost:** on 11-26 we read go's pass 1b "125/126 S (profile-keyed)" as 125 possible failures, and a packet
   (`-26-a` §2) went out on that before it was withdrawn. **Enforcement point:** none yet. Candidate: census reports
   print out-of-profile rows under a separate `not_in_profile` key, never under `skipped`.
+
+- **OUT-OF-PROFILE CATEGORIES ARE WHERE STALE ROWS AND UNCOVERED CORE RULES HIDE (2026-11-27, A-19e-10(1)).**
+  The core profile's category list is the core text's own §9 enumeration, written before several core rules had
+  checks, so whole categories of core rules (`preadmission_refusal`, `resolution_integrity`, `exclude_matrix`,
+  `resource_effective`, `policy_dual_form`, `peer_id_form`) never run under `--profile core`. Measured at go M1
+  (`-profile full -only` the six, go `14ac2151`): 41 rows, 19 P, 22 F, and **not one F a peer defect** — 12
+  order-dependent (a redial revoked the shared token), 2 asserting a MUST `0.8.3.27` withdrew (`request_id` on a
+  pre-admission refusal), 8 driven through an extension handler a core peer does not serve; the same at all five, plus
+  one at swift from a row that hard-codes go's 16 MiB frame maximum (swift's is 64 MiB). Nothing reads those rows,
+  so they rot unseen in both directions. **Before routing an out-of-profile row as a peer defect, run its category
+  alone, and read the rule it cites in the current text.** **Enforcement point:** none yet — candidate: the same
+  `-only` pass at every re-pin, reported beside the core figure and never inside it (GUIDE-CONFORMANCE §3.6a item 2a).

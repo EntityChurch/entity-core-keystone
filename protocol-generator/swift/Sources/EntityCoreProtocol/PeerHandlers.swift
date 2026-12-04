@@ -258,7 +258,47 @@ extension Peer {
     /// `IssuanceError.recordWriteFailed` and the token is returned to no one. This peer never
     /// hands back a previously minted token (every handshake mints fresh), so there is no reuse
     /// path to gate on a held record.
+    ///
+    /// -P (0.8.3.38 §4.2, `[MUST]`): "A token a fresh mint replaces is revoked." When this mint
+    /// is recorded, the token the last handshake delivered to the same remote identity — if it is
+    /// unexpired and unrevoked — gets a marker (§5.1), so this granter holds at most one live
+    /// handshake token per remote. One function serves both ends (authenticate and renew here,
+    /// the dialer's `authenticate.grant` in `PeerClient`), so both revoke by the one rule. A
+    /// marker that does not land fails the mint (`IssuanceError.markerWriteFailed` → `500
+    /// storage_error`), and the new token is not delivered. The swap of `handshakeLive` happens
+    /// with no suspension point between its read and its write (actor reentrancy), so two
+    /// handshakes from one remote cannot each keep a live token.
+    /// BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
     func mintGrant(remoteIdentityHash: [UInt8], remotePeerID: String) async throws(IssuanceError)
+        -> (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)? {
+        guard let m = try await mintGrantUnreplaced(remoteIdentityHash: remoteIdentityHash,
+                                                    remotePeerID: remotePeerID) else { return nil }
+        let key = HashKey(remoteIdentityHash)
+        let prev = handshakeLive[key]
+        handshakeLive[key] = m.token
+        if let prev, !prev.hash.elementsEqual(m.token.hash) {
+            var live = !(await revocationMarkerExists(prev.hash))
+            if let ex = prev.entity.data.uintAt("expires_at"),
+               Capability.validity(start: nil, end: ex, f: nowMillis()) == .expired { live = false }
+            if live {
+                let marker = try? Model.make(type: "system/capability/revocation", data: .textMap([
+                    ("token", .bytes(prev.hash)), ("revoked_at", .uint(nowMillis())),
+                ]))
+                let landed: Bool
+                if let marker, case .committed = await store.bindIfAbsentReporting(
+                    path: revocationMarkerPath(prev.hash), marker.entity) { landed = true } else { landed = false }
+                if !landed {
+                    // The previous token is still live and still this remote's; the new one is
+                    // delivered to no one.
+                    if let cur = handshakeLive[key], cur.hash.elementsEqual(m.token.hash) { handshakeLive[key] = prev }
+                    throw .markerWriteFailed
+                }
+            }
+        }
+        return m
+    }
+
+    private func mintGrantUnreplaced(remoteIdentityHash: [UInt8], remotePeerID: String) async throws(IssuanceError)
         -> (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)? {
         let matched = await matchedPolicyEntry(identityHashHex: Hex.encode(remoteIdentityHash), peerID: remotePeerID)
         var grantValues = SeedPolicy.discoveryFloor.map { $0.toValue() }
@@ -269,6 +309,7 @@ extension Peer {
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(remoteIdentityHash)),
             ("created_at", .uint(createdAt)),
+            ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6
         ]
         // The entry's `ttl_ms` and, for a live entry `configure` wrote at a caller's request,
         // the entry's own `expires_at` (§4.4 0.8.3.26) — the earlier of the two.

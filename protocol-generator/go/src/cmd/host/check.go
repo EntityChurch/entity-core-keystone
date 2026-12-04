@@ -158,6 +158,11 @@ func runCheck(address string) int {
 	if resp, ok, _ := cc.SendWithin(renew, 10*time.Second); ok {
 		s, _ := statusCode(resp)
 		r.row("renew_response_signed", s == 200 && cc.ResponseVerifies(resp, renew.Name()), fmt.Sprintf("status=%d", s))
+		// 0.8.3.38 §4.2: a granter that mints fresh revokes the authenticate token, so every
+		// later row presents the token renew delivered (CHECKS.md row 3).
+		if s == 200 && cc.ResponseVerifies(resp, renew.Name()) {
+			cc.AdoptDeliveredGrant(resp)
+		}
 	} else {
 		r.row("renew_response_signed", false, "no verified response")
 	}
@@ -352,6 +357,9 @@ func runCheck(address string) int {
 		renew := cc.ConnectEnvelope("renew")
 		resp, ok, _ := cc.SendWithin(renew, 10*time.Second)
 		alive := ok && cc.ResponseVerifies(resp, renew.Name())
+		if alive {
+			cc.AdoptDeliveredGrant(resp) // as row 3: rows 22–24 present the live token
+		}
 		// The control: the renew's own answer must reach the tap, or a tap that records
 		// nothing would make "nothing came back" pass.
 		live := len(tp.since(m)) > back

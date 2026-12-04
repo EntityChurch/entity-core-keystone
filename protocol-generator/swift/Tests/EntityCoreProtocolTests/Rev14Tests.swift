@@ -396,7 +396,10 @@ final class Rev14Tests: XCTestCase {
         var r = try await configure(peer, by: y, cap: t.hash, included: tinc, pattern: w.peerID, grants: [tget], rid: "r14-b4g")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         // The handshake: the entry is a union term, and the token lives no longer than it.
-        let tok1 = try await authenticate(peer, as: w, conn: 901)
+        // On `send`'s own session (`connID(w)`), so `send` runs no second handshake as w: §4.2
+        // (0.8.3.38, -P) would revoke tok1 when a fresh mint replaced it. BEFORE (until
+        // 2026-11-27): conn 901, and `send` authenticated w again on connID(w).
+        let tok1 = try await authenticate(peer, as: w, conn: connID(w))
         let g1 = try (tok1?.data.arrayAt("grants") ?? []).map { try enc($0) }
         XCTAssertTrue(g1.contains(try enc(tget)), "antecedent: the live entry's grant is in the handshake token")
         XCTAssertEqual(tok1?.data.uintAt("expires_at"), exp, "the token's expires_at is capped at the entry's")

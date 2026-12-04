@@ -64,6 +64,13 @@ type t = {
   handshakes : limiter;    (* §4.10(h) *)
   conn_lock : Mutex.t;     (* §3.13 / C-2: serializes a session's connection-entry write and unbind *)
   mutable last_sweep : float;  (* core -K DRAFT 2: when [sweep_issued] last ran (Unix time, s) *)
+  (* §4.2's "at most one live handshake token per remote identity" (core 0.8.3.38, -P): the
+     last token a handshake mint delivered to each remote, keyed by the hex of its identity
+     hash. [mint_session_grant] revokes the entry a fresh mint replaces; [hs_lock]
+     serializes the mint, its record and that revocation, so two handshakes from one remote
+     cannot each keep a live token. *)
+  hs_lock : Mutex.t;
+  hs_live : (string, Model.entity) Hashtbl.t;
 }
 
 (* An in-process session has no key exchange; its binding is a fixed test value. The
@@ -464,6 +471,15 @@ let mint_token (t : t) ~grantee_hash ?parent ?minted_under ?created_at ?expires_
     :: (Cbor.Text "grantee", Cbor.Bytes grantee_hash)
     :: (Cbor.Text "grants", Cbor.Array grants)
     :: (Cbor.Text "created_at", Cbor.Uint created)
+    (* core 0.8.3.34 §5.1 *Across a restart* / §3.6: this peer is memory-only, so it takes
+       the second branch, and every root it mints after a start must differ from every root
+       it minted before. A `nonce` of 16 CSPRNG bytes ([random_bytes], /dev/urandom) on
+       EVERY runtime mint -- root or self-delegated child -- chosen here and never taken
+       from a request [MUST]. Configured authority MAY omit it; this peer carries it there
+       too (the bootstrap grants and the L0 self-owner capability mint through here).
+       BEFORE (until 2026-11-27): no nonce; two mints of equal fields in one millisecond
+       were ONE token with one record (§3.2), which the K5 restart row had to step around. *)
+    :: (Cbor.Text "nonce", Cbor.Bytes (random_bytes 16))
     :: (match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> [])
     @ (match parent with Some p -> [ (Cbor.Text "parent", Cbor.Bytes p) ] | None -> [])
     @ (match minted_under with Some m -> [ (Cbor.Text "minted_under", Cbor.Bytes m) ] | None -> [])
@@ -488,9 +504,10 @@ let mint_token (t : t) ~grantee_hash ?parent ?minted_under ?created_at ?expires_
      A failed bind raises [Store.Storage_error] / [Store.Storage_full] out of here, so
      the mint fails (500 storage_error / 507 storage_full at dispatch) and NOTHING is
      delivered: every caller hands the token out only after this returns.
-     Two grants meant to end separately are minted DISTINCT by [created_at]: this peer
-     mints none that must (no ROLE / IDENTITY extension here), and equal fields are one
-     token with one record (§3.2), as they always were one marker.
+     Two mints are DISTINCT by their `nonce` (core 0.8.3.34, below); equal fields would be
+     one token with one record (§3.2), as they always were one marker.
+     BEFORE (until 2026-11-27): distinct only by [created_at], so two mints of equal grants
+     in one millisecond were one token.
      PLANT P-K3 (measured 2026-11-19): drop this bind -> 38 m1_k2 rows red and the run
      short of its floor (every K3 row, and every row whose antecedent is a minted token). *)
   if parent = None && minted_under = None then begin
@@ -669,12 +686,49 @@ let proof_signed ~(target : string) ~(signer : Model.entity) included : bool =
    policy entry for that identity", with the matched entry's lifetime. One mint for
    authenticate, renew and the initiator's `grant`. Returns the
    system/capability/grant result and what is carried beside it. *)
+(* -P (core 0.8.3.38 §4.2, [MUST]): a token a fresh mint replaces is revoked. When this
+   mint is recorded, the token the last handshake delivered to the same remote identity --
+   if it is unexpired and unrevoked -- gets a marker (§5.1), so the granter holds at most
+   one live handshake token per remote. This one function serves authenticate, renew and
+   the dialer's reciprocal `grant` (transport.ml [dial]), so both ends revoke by the one
+   rule. A marker that does not land fails the mint ([Store.Storage_error] /
+   [Store.Storage_full] raised through: 500 storage_error / 507 storage_full at dispatch),
+   and the new token is not delivered.
+   BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
+   PLANTS (measured 2026-11-27): skip the marker -> 8 m1_fold39 "P" rows red; swallow its
+   failure -> the 4 "P failed marker" rows red. *)
 let mint_session_grant (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string)
     : Model.entity * (string * Model.entity) list =
+  Mutex.lock t.hs_lock;
+  Fun.protect ~finally:(fun () -> Mutex.unlock t.hs_lock) @@ fun () ->
   let grants, ttl, entry_exp = derive_seed_grants t ~remote_peer ~remote_peer_id in
   let created = now_ms () in
   let expires_at = Capability.min_defined [ Option.bind ttl (Capability.add_ttl created); entry_exp ] in
   let token, sgn = mint_token t ~grantee_hash:remote_peer.Model.hash ~created_at:created ?expires_at ~grants () in
+  let key = Model.hex remote_peer.Model.hash in
+  (match Hashtbl.find_opt t.hs_live key with
+   | Some (prev : Model.entity) when not (String.equal prev.Model.hash token.Model.hash) ->
+       let expired =
+         match Model.uint_field prev "expires_at" with
+         | Some ex -> Capability.request_expired ~now:(now_ms ()) ex
+         | None -> false
+       in
+       if (not expired)
+          && not (Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store prev.Model.hash)
+       then begin
+         let marker =
+           Model.make ~typ:"system/capability/revocation"
+             (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes prev.Model.hash); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ])
+         in
+         let is_marker (e : Model.entity) =
+           String.equal e.Model.typ "system/capability/revocation" && Model.bytes_field e "token" = Some prev.Model.hash
+         in
+         ignore
+           (Store.bind_unless t.store ~keep:is_marker
+              ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer prev.Model.hash) marker)
+       end
+   | _ -> ());
+  Hashtbl.replace t.hs_live key token;
   ( Model.make ~typ:"system/capability/grant" (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.Model.hash) ]),
     [ (token.Model.hash, token); (t.identity.identity_hash, t.identity.peer_entity); (sgn.Model.hash, sgn) ] )
 
@@ -2493,13 +2547,36 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
         | Some (Cbor.Uint ms) -> Ok (Some ms)
         | Some _ -> Error "deadline_ms must be a positive integer"
       in
+      (* GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` (built with -37-A's wire rows, core
+         0.8.3.39, 2026-11-27): the credential's parent links, the leaf's parent first, up to
+         and including the root. Absent, the leaf is a root. It belongs to the PRESENTED arm,
+         so without the triple it is 400 invalid_params, and so is a value that is not an
+         array of entities. The links ride in params like the rest of the credential
+         (§7a.2a), join the verification bundle, and are forwarded in the outbound
+         envelope's `included`, so the target can walk the chain it minted the root of.
+         BEFORE (until 2026-11-27): not read; a two-link credential could not be carried and
+         its leaf's parent resolved nowhere (403 at the gate).
+         PLANTS (measured 2026-11-27): ignore it without the triple -> m1_fold39 "RA no
+         triple" red; keep it out of the bundle -> the 3 "RA A-b" rows red; keep it out of
+         the outbound [included] -> "RA ... the parent link travels" red. *)
+      let ancestors =
+        match Model.field p "reentry_ancestors" with
+        | None -> `Absent
+        | Some (Cbor.Array l) -> (try `List (List.map Model.of_cbor l) with _ -> `Bad)
+        | Some _ -> `Bad
+      in
       match Model.field p "value", deadline with
       | None, _ -> err 400 "invalid_params" ~message:"dispatch-outbound requires value"
       | Some _, Error m -> err 400 "invalid_params" ~message:m
       | Some value, Ok _ when n_present <> 0 && n_present <> 3 ->
           ignore value;
           err 400 "invalid_params" ~message:"dispatch-outbound reentry authority is all-or-none"
+      | Some _, Ok _ when (match ancestors with `Bad -> true | _ -> false) ->
+          err 400 "invalid_params" ~message:"reentry_ancestors must be an array of capability entities"
+      | Some _, Ok _ when (match ancestors with `Absent -> false | _ -> true) && n_present <> 3 ->
+          err 400 "invalid_params" ~message:"reentry_ancestors belongs to the presented arm"
       | Some value, Ok deadline_ms -> (
+          let ancestors = match ancestors with `List l -> l | `Absent | `Bad -> [] in
           let has_cred = n_present = 3 in
           let granter_peers = if has_cred then Option.value ~default:[] granter_peers else [] in
           let cap_signatures = if has_cred then Option.value ~default:[] cap_signatures else [] in
@@ -2526,7 +2603,7 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
           let bundle =
             (if has_cred then
                List.map (fun (e : Model.entity) -> (e.Model.hash, e))
-                 (Option.to_list capability @ granter_peers @ cap_signatures)
+                 (Option.to_list capability @ granter_peers @ cap_signatures @ ancestors)
              else [])
             @ included
           in
@@ -2577,7 +2654,10 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
               else
                 match
                   outbound_dispatch t conn ~uri:target ~operation ~params:inner ~resource
-                    ?deadline_ms ~capability:cred ~granter_peers ~capability_signatures:cap_signatures ()
+                    ?deadline_ms ~capability:cred
+                    (* The ancestors travel with the granters: [outbound_dispatch] puts both
+                       in the envelope's [included]. *)
+                    ~granter_peers:(ancestors @ granter_peers) ~capability_signatures:cap_signatures ()
                 with
                 (* ASCII-only wire message (AGENTS.md) — see the forbidden_pattern arm. *)
                 (* X-10 (post-0.8.3.24 rev 1, §3.3): 503's default code is
@@ -2954,9 +3034,9 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         (* §5.2's order: the author's deadline, immediately after the signature. *)
         | Capability.Req_request_expired -> err 403 "request_expired"
         | Capability.Req_authz_deny -> err 403 "capability_denied"
-        (* core -K DRAFT 2 (§5.5 / §6.5's chain step): no issuance record AND a held
-           marker on a link -- the chain step answers capability_revoked. *)
-        | Capability.Req_revoked -> err 403 "capability_revoked"
+        (* BEFORE (2026-11-19 -> 11-27, -K DRAFT 2): Req_revoked -- no issuance record AND
+           a held marker on a link -- answered capability_revoked here, in the chain step.
+           0.8.3.34 moves the record to §5.2 step 4b, below revocation. *)
         | Capability.Req_chain_too_deep -> err 400 "chain_depth_exceeded"
         | (Capability.Req_allow | Capability.Req_expired | Capability.Req_not_yet_valid) as verdict -> (
             (* S-6: an expired link is 403 capability_expired, a not-yet-valid one 403
@@ -3024,6 +3104,13 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                         when Capability.is_revoked ~local_peer:t.local_peer ~store:t.store cap
                                env.Model.included ->
                           err 403 "capability_revoked"
+                      (* §5.2 step 4b (core 0.8.3.34): the issuance record of the root, its
+                         own step after revocation -- a root this peer signed whose record it
+                         does not hold is 403 capability_denied. A failed read raises (500). *)
+                      | true
+                        when not (Capability.holds_root_record ~local_peer:t.local_peer ~store:t.store cap
+                                    env.Model.included) ->
+                          err 403 "capability_denied" ~message:"no issuance record of the root (section 5.2 step 4b)"
                       | true -> (
                           (* §6.5 (0.8.3.13): "The handler grant is validated AFTER
                              check_permission, and before the handler step [MUST]."
@@ -3149,7 +3236,8 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
   let t =
     { identity; store; local_peer; open_grants; conformance;
       handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second };
-      conn_lock = Mutex.create (); last_sweep = Unix.gettimeofday () }
+      conn_lock = Mutex.create (); last_sweep = Unix.gettimeofday ();
+      hs_lock = Mutex.create (); hs_live = Hashtbl.create 16 }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;

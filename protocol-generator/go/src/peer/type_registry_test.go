@@ -24,8 +24,11 @@ var floorTypeHashes = map[string]string{
 	"system/envelope":          "90525ea5c11bfbb7b7c7238593ac9b7c564600e17463a5e36c46294c7dee65a5",
 	"system/protocol/envelope": "8112fdcbdeb0d7c79dd2972ddb688910830e8eba89d9a4de78fe66351a7e84b8",
 	"system/hash":              "cf4d3c3a47506f1229b640841e259862150eacefd432e6030bf77a4be2e6671f",
-	"system/peer":              "47772b56d50baa96b99e42cec8dc7d63a699f874ff1e710622c948e9ed2ff322",
-	"system/peer-id":           "1f12324501d421abaa53c39786526560b94ecded1c532bdbf42c322a1cc203e0",
+	// arch -27-a §3.2's three ruled core rows (2026-11-27), each equal to the oracle's render of
+	// the spec's block (go 14ac2151's type_system_*_match "local" hash):
+	// no `peer_id` (NATIVE §10.1 [MUST]); with it, 47772b56…f322.
+	"system/peer":    "fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553",
+	"system/peer-id": "1f12324501d421abaa53c39786526560b94ecded1c532bdbf42c322a1cc203e0",
 	// Proposal C DRAFT 5 item 7a: `algorithm` removed. THIS PEER'S RENDER, not a shared
 	// corpus vector (none carries it yet); with `algorithm` it was a15f82c8…7024 (corpus).
 	"system/signature": "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c",
@@ -45,13 +48,18 @@ var floorTypeHashes = map[string]string{
 	"system/protocol/connect/authenticate":  "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
 	"system/protocol/connect/hello":         "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
 	"system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
-	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
+	// Core §3.3's `{code, message?}`, equal to the oracle's render of the spec's block (go
+	// 14ac2151); with EXTENSION-CONTINUATION's `rejected_marker` it was 5b20c13a…9e5e (corpus).
+	"system/protocol/error":                 "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7",
 	// EXTENSION-DURABILITY retired (architecture, 2026-11-17): `durability_request` and
 	// `durability` removed from execute and its response. THIS PEER'S RENDER, confirmed by the
 	// oracle's type_system_protocol_execute{,_response}_match; with the fields they were
 	// 43e08459…3921 and 10774ace…3d02.
-	"system/protocol/execute":          "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
-	"system/protocol/execute/response": "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2",
+	"system/protocol/execute": "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
+	// arch -27-a §3.2's three ruled core rows (2026-11-27), each equal to the oracle's render of
+	// the spec's block (go 14ac2151's type_system_*_match "local" hash):
+	// + `budget_consumed` (primitive/uint, optional, core §3.3); without it, 5dc73695…15c2.
+	"system/protocol/execute/response": "defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c",
 	"system/protocol/resource-target":  "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
 	"system/capability/grant":          "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
 	"system/capability/grant-entry":    "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",
@@ -90,8 +98,11 @@ var floorTypeHashes = map[string]string{
 	"system/type/name":                "4b09ba68d27307dbc28bdbf832d7b4a1320fc5f7eabd607b515f72a72e7a0862",
 	"system/bounds":                   "cd0b0a87f5ce9ad61852eec0c842de30e55ffdf4fd472936827a4f3bb90e422d",
 	"system/resource-limits":          "a506c55bda1df601290c11700a2b6321f3032ec6f0dcbded64b82cfeda608bd1",
-	"system/delivery-spec":            "dd3caa625ef40c3527f8d8f528e4dcfe202a3c9833fac4408166785ac656a70c",
-	"system/deletion-marker":          "2a887a7ed8cf9c479c1f5038e4ea8aa39108e1b5cf5c7850dff857968c068dc0",
+	// arch -27-a §3.2's three ruled core rows (2026-11-27), each equal to the oracle's render of
+	// the spec's block (go 14ac2151's type_system_*_match "local" hash):
+	// `operation` optional (core §3.11, NATIVE §10.7); required, dd3caa62…a70c.
+	"system/delivery-spec":   "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e",
+	"system/deletion-marker": "2a887a7ed8cf9c479c1f5038e4ea8aa39108e1b5cf5c7850dff857968c068dc0",
 }
 
 // TestCoreTypeRegistryByteIdentical renders every §9.5 floor type from the

@@ -1133,7 +1133,12 @@ func delegationCaveatsReadable(link Entity) bool {
 // delegator cannot buy lifetime by writing a later created_at. BEFORE (until the rev-5
 // fix-up): child_ttl = expires_at − created_at, and an absent created_at was admitted
 // ("cannot bound").
-func checkDelegationCaveats(parent, child Entity, depth, F uint64) bool {
+//
+// asSender (0.8.3.39, -37-A, §1.4 + §5.7): at a sender presenting a target-minted
+// credential, the `now + S` bound reads the sender's clock and is the target's, so
+// child_ttl is the link's own `expires_at − created_at`, which its bytes fix. A link with
+// no created_at (required by the token type) fixes nothing and is refused.
+func checkDelegationCaveats(parent, child Entity, depth, F uint64, asSender bool) bool {
 	caveats, ok := parent.Field("delegation_caveats")
 	if !ok || caveats.Kind != cbor.KindMap {
 		return true
@@ -1152,7 +1157,13 @@ func checkDelegationCaveats(parent, child Entity, depth, F uint64) bool {
 			return false // infinite child lifetime exceeds any limit
 		}
 		from := F + VALIDITY_SKEW_MS
-		if cr, ok := child.Uint("created_at"); ok && cr < from {
+		cr, crok := child.Uint("created_at")
+		if asSender {
+			if !crok {
+				return false
+			}
+			from = cr
+		} else if crok && cr < from {
 			from = cr
 		}
 		if ex > from && ex-from > mt.Uint {
@@ -1450,6 +1461,11 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 	// The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is verifyRequest's
 	// own step after revocation. BEFORE (-K DRAFT 2, 2026-11-19 → 11-26) root trust read it.
 
+	// A foreign root is reached only from §1.4's sender (targetMintedPeersRelaxation):
+	// there every check that reads this peer's clock is the target's (0.8.3.39). The
+	// temporal verdicts below are already deferred and relaxed by that caller; the one
+	// clock read that returned a structural deny was §5.7's `now + S` bound.
+	asSender := rootPeer != localPeer
 	now := nowMillis()
 	temporal := VerdictAllow
 	n := len(chain)
@@ -1535,7 +1551,7 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			cg, cgok := current.Bytes("granter")
 			if !pgok || !cgok || !bytesEqual(pg, cg) ||
 				!isAttenuated(localPeer, childPeer, parentPeer, current, parent) ||
-				!checkDelegationCaveats(parent, current, uint64(i), now) {
+				!checkDelegationCaveats(parent, current, uint64(i), now, asSender) {
 				return VerdictAuthzDeny
 			}
 		}

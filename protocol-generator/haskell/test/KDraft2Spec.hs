@@ -210,6 +210,10 @@ spec = describe "core post-0.8.3.33 -K DRAFT 2 (+ §11.1): issuance records, the
       bindAt h (issuedRel (fst t)) (fst t)
       a <- readX h t
       (r, a) `shouldBe` ((200, Nothing), (403, Just "capability_revoked"))
+    -- Since 0.8.3.34 (section 5.2 step 4b) K2c and K2e hold by ORDER, not by DRAFT 2's
+    -- marker pin: revocation is read before the record, so a marked root answers
+    -- capability_revoked whatever its record. The pin ('ChainNoRecordRevoked') is deleted;
+    -- the rows are unchanged (Fold0838Spec RS1-RS3 pin the new order).
     it "(K2c) THE TWO-CONDITION ROW: drop the record of a root with a marker, then present it -> 403 capability_revoked, never capability_denied" $ do
       h <- fresh
       t <- mintRead h

@@ -263,7 +263,11 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        TestKC13OutboundRefusedTargetIsInvalidPath (item 1, §5.2 extract_peer through
 #        dispatch_path, NO_PEER), TestKC13RemovalRows, TestKC13PutPathBeforeCASAtTheHandler,
 #        TestKC13PutPreconditionBeforeBindingTest (item 2, §6.3 put order). Five plants, each red.
-FLOOR="${GO_TEST_FLOOR:-380}"
+#  415 = core 0.8.3.39 (2026-11-27): + four in peer/fold_0839_test.go (-37-A at the sender,
+#        and reentry_ancestors). Three plants, each red. The floor had stood at 380 since
+#        2026-11-01 while the suite grew to 411, because nothing raised it: 380 -> 415 in
+#        one step, measured, not reconstructed.
+FLOOR="${GO_TEST_FLOOR:-415}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

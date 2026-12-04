@@ -828,3 +828,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   as a gate** — the stewardship analysis's §2 table and §3 consumer inventory are the shape; the gate would be a
   review question at every fold that touches §6.5 or §3.5.
 
+
+- **WE TOLD ARCH OUR PEERS FOLLOW THE SPEC'S BLOCK, AND NOTHING HAD MEASURED IT (2026-11-27, `system/protocol/error`).**
+  On 11-26 we wrote that the type row WARNed because go's descriptor carried extension fields and "our peers follow
+  core §3.3". Arch ruled on that sentence and go repeated it. All five M1 descriptors had carried EXTENSION-CONTINUATION's
+  `rejected_marker` since the initial release; the row had WARNed for a reason on both sides, and we read only the side
+  we expected. The oracle measuring against the spec's block FAILed it the same day. **A claim about our own render is
+  a measurement or it is not made: diff the render's hash against the spec block's, not the field list against
+  memory.** **Enforcement point:** each M1 peer's type-registry test now pins the spec-block render of the four ruled
+  types; the oracle's `type_system_*_match` against the spec's blocks.

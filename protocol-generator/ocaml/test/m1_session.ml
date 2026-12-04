@@ -471,10 +471,21 @@ let s2 ~check =
 
 (* ── S3: residue ─────────────────────────────────────────────────────────── *)
 
+(* Re-pointed 2026-11-27 (count unchanged): core 0.8.3.34 puts a `nonce` back in src/, on
+   system/capability/token (§3.6 / §5.1), which is not the session's. BEFORE: the first
+   needle was the bare "nonce" over all of src/; it now asks that neither connect frame's
+   type carries one, which is what the residue row was for. *)
 let s3 ~check =
+  let fields name =
+    match List.assoc_opt name Type_defs_data.core_types with
+    | Some d -> (match Model.map_get d "fields" with Some (Cbor.Map kvs) -> List.map fst kvs | _ -> [])
+    | None -> []
+  in
+  check "S3 neither connect frame's type carries a session nonce"
+    (not (List.mem (Cbor.Text "nonce") (fields "system/protocol/connect/hello" @ fields "system/protocol/connect/authenticate")));
   List.iter
     (fun needle -> check (Printf.sprintf "S3 no src/ file mentions %S" needle) (M1_rev11.src_mentions needle = []))
-    [ "nonce"; "invalid_nonce"; "connection_sequence_error"; "compression"; "encryption"; "issued_nonce" ]
+    [ "invalid_nonce"; "connection_sequence_error"; "compression"; "encryption"; "issued_nonce" ]
 
 (* ── S4 symmetry, S5 close, S6 state: two peers in one process ──────────── *)
 

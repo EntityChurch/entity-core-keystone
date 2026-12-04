@@ -446,3 +446,34 @@ storage_error` / `507 storage_full`. K7's seam is `Store.register_{tree,content}
    `is_revoked` nor the credential's grants, readability included (-I §6). Per -K §3.2 it
    reads no issuance record (`chain_verdict` skips the record when `root_peer` is not the
    local peer). **Ask:** confirm `not_before` is in "its expiry".
+
+## 2026-11-27 — core 0.8.3.34–.39, ported from the go peer's two commits
+
+Built against `spec-data/v0.8.3.38` and `v0.8.3.39`; measured by the unit suite only
+(`run-s2.sh`, selftest 2728), not yet by a census. `spec_pin` is not moved here.
+
+- **Item 3 above (K5 and equal bytes) — CLOSED by `.34`.** Every runtime mint now carries a
+  16-byte `nonce` (§3.6, §5.1 *Across a restart*), so a re-mint in the same millisecond is a
+  different root. Measured: with the nonce planted out, three -P rows go red because renew
+  and the dialer's second mint re-mint the same bytes and there is no other token to revoke.
+- **Item 4 above (-I: what "the chain verifies" keeps) — settled by `.39` (-37-A).** The sender
+  keeps the byte-fixed checks and drops the clock's. Built: `check_delegation_caveats
+  ~as_sender` measures `max_delegation_ttl` as the link's own `expires_at − created_at` when
+  the root is foreign; expiry, `not_before` and a forward-dated `created_at` were already
+  relaxed (`target_minted_presented` admits `Chain_expired` / `Chain_not_yet_valid`).
+- **The record step (`.34` §5.2 step 4b)** moved out of `chain_verdict` (where -K DRAFT 2 put it,
+  with a `Chain_revoked` arm) to `Capability.holds_root_record`, asked by the dispatcher after
+  revocation. Built to §5.2's pseudocode.
+- **§9.1's issuance-record row reads against §5.2.** The row says *"a root with a marker is
+  refused `403 capability_revoked` … including when the request is also out of the root's
+  scope (the two-condition row)"*; §5.2 step 4 says *"a request failing scope as well is 403
+  capability_denied"*, and the same §9.1 row says *"a root out of scope is refused with scope's
+  code, with its record held and with it dropped"*. **Built: §5.2** (the normative home; the row
+  calls itself a restatement): out of scope and revoked is `capability_denied`.
+- **-P's dialing end is unmeasured on the wire** (as on go). `mint_session_grant` is the one mint
+  for authenticate, renew and the dialer's reciprocal grant; the dialer's call is driven
+  in-process (`m1_fold39` "P replaced: the dialer's mint"), not over a dial.
+- **-L (`.35`) changed no code here** — a source read, not a measurement. Note for review:
+  `Capability.resolve` falls back to `Store.get_by_hash` (the content store) for chain links,
+  granters and signatures, which §6.8's *"that the content store holds it admits it for no
+  one"* may reach; not analysed in this port.

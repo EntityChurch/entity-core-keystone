@@ -286,16 +286,28 @@ module Check = struct
                 [ (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");
                   (Cbor.Text "params", Model.to_cbor Wire.empty_params) ]
             in
+            (* 0.8.3.38 §4.2: a granter that mints fresh at renew revokes the token it replaces,
+               so every later row presents the token renew delivered (CHECKS.md row 3), as the
+               dialer takes authenticate's (Transport.dial). BEFORE (until 2026-11-27): every row
+               kept the authenticate token, and a -P peer answered them 403 capability_revoked. *)
+            let adopt renew r =
+              if fst (status_code r) = 200 && verifies ~responder renew r then
+                match Model.field r.Model.root "result" with
+                | Some g -> link.Transport.conn.Peer.remote_grant <- Some (Model.of_cbor g, r.Model.included)
+                | None -> ()
+            in
             let renew = renew_env () in
             (match send renew with
              | Some r ->
                  let s, _ = status_code r in
-                 row "renew_response_signed" (s = 200 && verifies ~responder renew r) (Printf.sprintf "status=%d" s)
+                 row "renew_response_signed" (s = 200 && verifies ~responder renew r) (Printf.sprintf "status=%d" s);
+                 adopt renew r
              | None -> row "renew_response_signed" false "no verified response");
             match grant_of link with
             | None -> ignore (fatal "the authenticate response carried no grant token"); done_ ()
-            | Some my_cap ->
-                let ask ?(cap = my_cap) ~by ?request_id ?operation ?extra ?expires_at ?once () =
+            | Some my_cap0 ->
+                let my_cap_ref = ref my_cap0 in
+                let ask ?(cap = !my_cap_ref) ~by ?request_id ?operation ?extra ?expires_at ?once () =
                   let env = tree_get ~responder_id ~by ~cap ?request_id ?operation ?extra ?expires_at ?once () in
                   match send env with
                   | Some r -> let s, c = status_code r in (s, c, verifies ~responder env r)
@@ -356,7 +368,7 @@ module Check = struct
                          row "carried_no_expiry" (s = 400 && c = "invalid_request" && v) (Printf.sprintf "%d %s" s c);
                          (* the carrier's grant is never lent: §5.2's chain step, a leaf
                             grantee that is not the author -> 403 capability_denied *)
-                         let s, c, v = ask ~cap:my_cap ~by:b ~expires_at:later () in
+                         let s, c, v = ask ~cap:!my_cap_ref ~by:b ~expires_at:later () in
                          row "carried_carrier_grant" (s = 403 && c = "capability_denied" && v) (Printf.sprintf "%d %s" s c);
                          (* two authors, one request_id, one session: told apart by `request` *)
                          let got = Array.make 2 "none" in
@@ -367,7 +379,7 @@ module Check = struct
                                got.(i) <- (if s = 0 then "none" else Printf.sprintf "%d/own=%b" s v))
                              ()
                          in
-                         let t0 = one 0 (my_cap, me) and t1 = one 1 (b_cap, b) in
+                         let t0 = one 0 (!my_cap_ref, me) and t1 = one 1 (b_cap, b) in
                          Thread.join t0;
                          Thread.join t1;
                          row "two_authors_one_request_id" (got.(0) = "200/own=true" && got.(1) = "200/own=true")
@@ -375,7 +387,7 @@ module Check = struct
                          (* expired_before_chain (§5.2's order): the author's deadline is
                             judged right after the request's own signature and before
                             every chain refusal; carried_carrier_grant is its control. *)
-                         let s, c, v = ask ~cap:my_cap ~by:b ~expires_at:past () in
+                         let s, c, v = ask ~cap:!my_cap_ref ~by:b ~expires_at:past () in
                          row "expired_before_chain" (s = 403 && c = "request_expired" && v)
                            (Printf.sprintf "%d %s (want 403 request_expired)" s c)));
                 (* once_unimplemented_operation (§5.2's order: operation-existence, then
@@ -436,7 +448,14 @@ module Check = struct
                       Thread.delay 1.5;
                       let back = List.length (tap_since m) in
                       let renew = renew_env () in
-                      let alive = match send renew with Some r -> verifies ~responder renew r | None -> false in
+                      let alive =
+                        match send renew with
+                        | Some r ->
+                            adopt renew r;
+                            (match grant_of link with Some c -> my_cap_ref := c | None -> ());
+                            verifies ~responder renew r
+                        | None -> false
+                      in
                       row name (back = 0 && alive) (Printf.sprintf "frames back=%d, session serves=%b (want 0, true)" back alive)
                 in
                 let resp = Wire.make_response ~request_id:(Peer.random_request_id ()) ~status:200 ~result:Wire.empty_params in

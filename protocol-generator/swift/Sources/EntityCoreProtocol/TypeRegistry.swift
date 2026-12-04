@@ -150,9 +150,11 @@ public enum TypeRegistry {
             ("format_code", sized(ref("primitive/uint"), 1)),
             ("digest", ref("primitive/bytes")),
         ], layout: ["format_code", "digest"]),
+        // NATIVE §10.1: "`peer_id` is NOT a field on this type [MUST]" (core §3.5); ruled
+        // cohort-wrong in arch -27-a §3.2. BEFORE (until 2026-11-27): the descriptor published
+        // `peer_id: system/peer-id`, which no identity entity of ours ever carried.
         TypeDef(name: "system/peer", fields: [
             ("key_type", ref("primitive/string")),
-            ("peer_id", ref("system/peer-id")),
             ("public_key", ref("primitive/bytes")),
         ]),
         TypeDef(name: "system/peer-id", ext: "primitive/string"),
@@ -204,10 +206,13 @@ public enum TypeRegistry {
             ("declarations", ref("system/hash")),
             ("binding", ref("primitive/bytes")),
         ]),
+        // Core §3.3's block is `{code, message?}` (arch -26-i R2: an extension's additive fields
+        // belong in an instance, not in the core definition). BEFORE (initial release until
+        // 2026-11-27): + `rejected_marker` (system/hash, optional), an EXTENSION-CONTINUATION
+        // §3.10 instance field this peer never emitted.
         TypeDef(name: "system/protocol/error", fields: [
             ("code", ref("primitive/string")),
             ("message", opt(ref("primitive/string"))),
-            ("rejected_marker", opt(ref("system/hash"))),
         ]),
         TypeDef(name: "system/protocol/execute", fields: [
             ("operation", ref("primitive/string")),
@@ -237,6 +242,10 @@ public enum TypeRegistry {
             // Carried-request §3a (DRAFT 6/7): the NAME of the envelope answered. Optional in
             // the type: a refusal at or before the receive boundary names nothing.
             ("request", opt(ref("system/hash"))),
+            // Core §3.3: the type carries the optional field and a peer MAY emit it. This peer
+            // emits none, and still publishes the field (arch -27-a §3.2: a published type
+            // without it is a different type). BEFORE (until 2026-11-27): absent.
+            ("budget_consumed", opt(ref("primitive/uint"))),
         ]),
         TypeDef(name: "system/protocol/resource-target", fields: [
             ("targets", arrayOf(spTreePath)),
@@ -310,6 +319,8 @@ public enum TypeRegistry {
             ("not_before", opt(ref("primitive/uint"))),
             ("parent", opt(ref("system/hash"))),
             ("minted_under", opt(ref("system/hash"))),  // B C-10: S-15 rule 3's link
+            // 0.8.3.34 (§3.6, §5.1): 16 random bytes on every token minted at runtime.
+            ("nonce", opt(ref("primitive/bytes"))),
             ("resource_limits", opt(ref("system/resource-limits"))),
         ]),
         // The landed 0.8.3.25 shape (rev-12 M1 round: rev 6's `audience` is withdrawn).
@@ -415,8 +426,10 @@ public enum TypeRegistry {
             ("max_ttl", opt(ref("primitive/uint"))),
             ("max_visited_length", opt(ref("primitive/uint"))),
         ]),
+        // Core §3.11 / NATIVE §10.7: `operation` is optional and defaults to `receive` (arch
+        // -27-a §3.2). BEFORE (until 2026-11-27): required in the descriptor.
         TypeDef(name: "system/delivery-spec", fields: [
-            ("operation", ref("primitive/string")),
+            ("operation", opt(ref("primitive/string"))),
             ("uri", ref("system/tree/path")),
         ]),
         TypeDef(name: "system/deletion-marker"),

@@ -255,7 +255,11 @@ spec = describe "M1 round (revision-11 analysis): S-15 mints, handshake lifetime
       uintField t "expires_at" `shouldBe` Nothing
       field t "grants" `shouldSatisfy` isJust
 
-    it "a same-millisecond mint that a marker already revokes is never returned: created_at steps back" $ do
+    -- 0.8.3.34: every mint carries a fresh 16-byte nonce, so a same-millisecond mint is
+    -- never the revoked one and the created_at step-back is unreachable (a no-op
+    -- guard). BEFORE (until 2026-11-27): t2 equalled t1 byte for byte, and this row
+    -- pinned the step-back: created_at 4999999, expires_at 5000999.
+    it "a same-millisecond mint that a marker already revokes is never returned: the nonce makes it a different root" $ do
       h <- newH False
       let p = hPeer h
           kh = idIdentityHash y
@@ -264,8 +268,8 @@ spec = describe "M1 round (revision-11 analysis): S-15 mints, handshake lifetime
         (makeEntity "system/capability/revocation" (VMap [(VText "token", VBytes (entHash t1)), (VText "revoked_at", VUInt 1)]))
       (t2, _) <- handshakeMint p 5000000 kh [echoGrant] (Just 1000)
       entHash t2 `shouldNotBe` entHash t1
-      uintField t2 "created_at" `shouldBe` Just 4999999
-      uintField t2 "expires_at" `shouldBe` Just 5000999
+      uintField t2 "created_at" `shouldBe` Just 5000000
+      uintField t2 "expires_at" `shouldBe` Just 5001000
 
   -- ── B5 ────────────────────────────────────────────────────────────────────
   describe "B5 the leaf grantee is matched with the author by hash, before any resolution" $ do

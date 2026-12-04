@@ -37,6 +37,7 @@ module EntityCore.Store
   , noFaults
   , setFaults
   , tryBind
+  , tryBindIfAbsent
   , tryUnbindIfBound
   , tryListing
   , tryBindingsUnder
@@ -261,6 +262,19 @@ tryBind st path e = do
   case fWrite f path of
     Just fault -> pure (Left fault)
     Nothing -> Right . fromMaybe [] <$> bindWhenH (const True) st path e
+
+-- | 'bindIfAbsent' that can fail (0.8.3.34 §5.1: "a marker that does not land is
+-- @500 storage_error@"). @Right False@: something was already bound, nothing written
+-- and nothing to fail — a repeat revoke is idempotent even with a write fault
+-- installed. @Right True@: bound. 'Left': the write failed and nothing is bound.
+tryBindIfAbsent :: Store -> Text -> Entity -> IO (Either StoreFault Bool)
+tryBindIfAbsent st path e = do
+  present <- isJust <$> hashAt st path
+  f <- readTVarIO (stFaults st)
+  case fWrite f path of
+    _ | present -> pure (Right False)
+    Just fault -> pure (Left fault)
+    Nothing -> Right <$> bindIfAbsent st path e
 
 unbind :: Store -> Text -> IO ()
 unbind st path = do

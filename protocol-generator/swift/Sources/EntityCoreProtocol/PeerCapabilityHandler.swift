@@ -149,6 +149,7 @@ extension Peer {
                 ("granter", .bytes(identity.identityHash)),
                 ("grantee", .bytes(identity.identityHash)),
                 ("created_at", .uint(at)),
+                ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6
             ]
             if let cap = presented {
                 if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
@@ -465,6 +466,7 @@ extension Peer {
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(grantee)),
             ("created_at", .uint(createdAt)),
+            ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6
         ]
         if let e = expiresAt { tokenFields.append(("expires_at", .uint(e))) }
         let token = try Model.make(type: "system/capability/token", data: .textMap(tokenFields))
@@ -606,6 +608,7 @@ extension Peer {
             ("grantee", .bytes(caller)),
             ("parent", .bytes(parentHash)),
             ("created_at", .uint(createdAt)),
+            ("nonce", Peer.mintNonce()),  // 0.8.3.34 §3.6: a self-attenuated child is a runtime mint too
         ]
         if let e = Capability.minDefined([parent.data.uintAt("expires_at"), Capability.addTTL(createdAt, p.uintAt("ttl_ms"))]) {
             fields.append(("expires_at", .uint(e)))
@@ -791,6 +794,24 @@ extension Peer {
             return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
         }
         let hasCred = nPresent == 3
+        // GUIDE-CONFORMANCE §7a.1 `reentry_ancestors` (built with -37-A's wire rows, 0.8.3.39):
+        // the credential's parent links, the leaf's parent first, up to and including the root.
+        // Absent, the leaf is a root. Present and not an array of entities is `400
+        // invalid_params`, and so is supplying it without the triple (it belongs to the presented
+        // arm) — both before anything is sent. The links ride in params like the rest of the
+        // credential (§7a.2a), join the verification bundle, and are forwarded in the outbound
+        // envelope's `included` so the target can walk the chain whose root it minted.
+        // BEFORE (until 2026-11-27): not read; a delegated credential's parent resolved nowhere.
+        var ancestors: [Entity] = []
+        if p.mapValue("reentry_ancestors") != nil {
+            guard let a = entityList("reentry_ancestors") else {
+                return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+            }
+            guard hasCred else {
+                return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+            }
+            ancestors = a
+        }
         let cred = hasCred ? capEnt : nil
         let granters = hasCred ? (granterEnts ?? []) : []
         let capSigs = hasCred ? (capSigEnts ?? []) : []
@@ -811,7 +832,7 @@ extension Peer {
         // presented credential here is the §6.8 confused-deputy bypass.
         guard try await authorizeOutboundSubDispatch(target: target, operation: op,
                                                      cred: cred, granters: granters,
-                                                     capSigs: capSigs, ctx: ctx) else {
+                                                     capSigs: capSigs, ancestors: ancestors, ctx: ctx) else {
             // §7a.1a: the surfaced code is the AUTHORIZATION domain's code. A generic
             // transport- or gateway-class code would launder an authorization verdict
             // into a route fault, and the ambient and presented branches would then
@@ -843,6 +864,8 @@ extension Peer {
             // a link the verifier cannot reach, which fails closed and reads as the
             // peer refusing the credential form rather than as a carrier we truncated.
             execIncluded.append(rebuild(c))
+            // §7a.1 `reentry_ancestors` (0.8.3.39): the chain's parent links travel too.
+            execIncluded.append(contentsOf: ancestors.map { rebuild($0) })
             execIncluded.append(contentsOf: granters.map { rebuild($0) })
             execIncluded.append(contentsOf: capSigs.map { rebuild($0) })
         }
@@ -913,7 +936,7 @@ extension Peer {
     /// whatever the store already holds for the chain.
     func authorizeOutboundSubDispatch(
         target: String, operation: String, cred: Entity?, granters: [Entity],
-        capSigs: [Entity], ctx: HandlerContext
+        capSigs: [Entity], ancestors: [Entity] = [], ctx: HandlerContext
     ) async throws -> Bool {
         let localPeerID = identity.peerID
         // R-d (0.8.3.13) SUPERSEDES the in-body absent-grant arm that stood here (it
@@ -949,7 +972,8 @@ extension Peer {
         }
 
         var bundle = ctx.included
-        for e in ([cred].compactMap { $0 } + granters + capSigs) {
+        // `ancestors` (§7a.1 `reentry_ancestors`, 0.8.3.39): the credential's parent links.
+        for e in ([cred].compactMap { $0 } + ancestors + granters + capSigs) {
             if let h = e.contentHash { bundle[HashKey(h)] = e }
         }
         // Pull the chain's parents/granters/grantees out of the store too — the

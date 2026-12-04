@@ -62,13 +62,47 @@ final class TypeRegistryTests: XCTestCase {
     /// `system/protocol/execute` and `system/protocol/execute/response` carry the carried-request
     /// proposal's fields (post-0.8.3.26 proposal A, DRAFT 7 — K-29-1): EXECUTE's optional
     /// `expires_at` and `once`, EXECUTE_RESPONSE's optional `request`. Pinned in `carriedRenders`.
+    ///
+    /// arch -27-a §3.2's ruled core rows (2026-11-27), each pinned in `coreBlockRenders` at the
+    /// oracle's render of the spec's block: `system/peer` without `peer_id` (NATIVE §10.1),
+    /// `system/delivery-spec` with `operation` optional (core §3.11, NATIVE §10.7), and
+    /// `system/protocol/error` as core §3.3's `{code, message?}`. The corpus carries the old shapes.
     static let aheadOfCorpus: Set<String> = [
         "system/capability/policy-entry", "system/capability/token",
         "system/protocol/connect/hello", "system/protocol/connect/authenticate",
         "system/protocol/connect/session-proof",
         "system/protocol/execute", "system/protocol/execute/response",
         "system/signature",
+        "system/peer", "system/delivery-spec", "system/protocol/error",
     ]
+
+    /// arch -27-a §3.2 (2026-11-27): the three core blocks this peer used to publish wrong, each
+    /// equal to the oracle's render of the spec's block (go 14ac2151's type_system_*_match
+    /// "local" hash, and go's own type_registry_test.go).
+    static let coreBlockRenders: [String: String] = [
+        // no `peer_id` (NATIVE §10.1 [MUST]); with it, 47772b56…f322 (the corpus vector).
+        "system/peer": "fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553",
+        // `operation` optional (core §3.11, NATIVE §10.7); required, dd3caa62…a70c (corpus).
+        "system/delivery-spec": "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e",
+        // core §3.3's `{code, message?}`; with EXTENSION-CONTINUATION's `rejected_marker` it was
+        // 5b20c13a…9e5e (corpus).
+        "system/protocol/error": "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7",
+    ]
+
+    func testCoreBlocksAreTheSpecBlocks() throws {
+        func fields(_ n: String) -> [String: Bool]? {
+            TypeRegistry.allTypes.first(where: { $0.name == n }).map {
+                Dictionary(uniqueKeysWithValues: $0.fields.map { ($0.0, $0.1.optional) }) }
+        }
+        XCTAssertNil(try XCTUnwrap(fields("system/peer"))["peer_id"], "NATIVE §10.1: peer_id is NOT a field")
+        XCTAssertEqual(try XCTUnwrap(fields("system/delivery-spec"))["operation"], true)
+        XCTAssertEqual(Set(try XCTUnwrap(fields("system/protocol/error")).keys), ["code", "message"])
+        XCTAssertEqual(try XCTUnwrap(fields("system/protocol/execute/response"))["budget_consumed"], true)
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        for (n, d) in Self.coreBlockRenders {
+            XCTAssertEqual(digests[n], d, "\(n): not the oracle's render of the spec's block")
+        }
+    }
 
     /// This peer's render of the two carried-request types (NOT corpus vectors). K-29-1 AL-7:
     /// EXECUTE's digest is the CANDIDATE ORACLE'S render (go 8dab8b9, the census's
@@ -84,7 +118,9 @@ final class TypeRegistryTests: XCTestCase {
     /// field). BEFORE: 43e08459… and 10774ace….
     static let carriedRenders: [String: String] = [
         "system/protocol/execute": "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
-        "system/protocol/execute/response": "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2",
+        // arch -27-a §3.2 (2026-11-27): + `budget_consumed` (primitive/uint, optional, core §3.3),
+        // the oracle's render of the spec's block; without it, 5dc73695…15c2.
+        "system/protocol/execute/response": "defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c",
     ]
 
     /// K-29-1: the EXECUTE and EXECUTE_RESPONSE field sets DRAFT 7 declares, and the render pinned.
@@ -209,5 +245,7 @@ final class TypeRegistryTests: XCTestCase {
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
         XCTAssertEqual(digests["system/capability/token"], Self.tokenC10Render)
     }
-    static let tokenC10Render = "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326"
+    /// 0.8.3.34 (§3.6, §5.1): + `nonce` (primitive/bytes, optional) — go's render. Without it
+    /// (B C-10 shape), f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326.
+    static let tokenC10Render = "a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960"
 }

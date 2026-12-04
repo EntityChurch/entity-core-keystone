@@ -71,9 +71,23 @@ let overrides =
      oracle (go 77673ac) printed in its type_system_protocol_execute{,_response}_match WARN
      against the previous render. *)
   [ ("system/protocol/execute", "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38");
-    ("system/protocol/execute/response", "5dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2");
+    (* arch -27-a §3.2 (2026-11-27, core §3.3): + `budget_consumed` (primitive/uint,
+       optional). Equal to go's render, which is the oracle's render of the spec's block
+       (go 14ac2151's type_system_*_match "local" hash); without it, 5dc73695...15c2. *)
+    ("system/protocol/execute/response", "defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c");
     ("system/capability/policy-entry", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c");
-    ("system/capability/token", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326");
+    (* core 0.8.3.34 (§3.6, §5.1, 2026-11-27): + `nonce` (primitive/bytes, optional). Equal
+       to go's render; without it, f0f4b7e7...5326. *)
+    ("system/capability/token", "a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960");
+    (* arch -27-a §3.2's ruled core rows (2026-11-27), each equal to go's render, which is
+       the oracle's render of the spec's block (go 14ac2151): system/peer has no `peer_id`
+       (NATIVE §10.1 [MUST]; with it, the corpus 47772b56...f322); delivery-spec's
+       `operation` is optional (core §3.11, NATIVE §10.7; required, the corpus
+       dd3caa62...a70c); system/protocol/error is core §3.3's {code, message?} (with
+       EXTENSION-CONTINUATION's `rejected_marker`, the corpus 5b20c13a...9e5e). *)
+    ("system/peer", "fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553");
+    ("system/delivery-spec", "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e");
+    ("system/protocol/error", "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7");
     ("system/protocol/connect/hello", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652");
     ("system/protocol/connect/authenticate", "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398");
     (* The fold (0.8.3.28 §3.8) declares `channel` and `declarations` WITHOUT optional:

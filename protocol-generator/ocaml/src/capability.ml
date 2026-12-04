@@ -478,9 +478,41 @@ let strip_wildcard (p : string) : string =
   else if String.length p >= 2 && String.sub p (String.length p - 2) 2 = "/*" then String.sub p 0 (String.length p - 2)
   else p
 
-let patterns_overlap (a : string) (b : string) : bool =
-  let pa = strip_wildcard a and pb = strip_wildcard b in
-  starts_with ~prefix:pb pa || starts_with ~prefix:pa pb
+(* §5.2's after_peer (0.8.3.36, -M): [p] without its first segment ("/{seg}/rest" ->
+   "rest"). "*" and "/*" (every path of every peer) give "*"; any other one-segment path,
+   "". *)
+let after_peer (p : string) : string =
+  if String.equal p "*" || String.equal p "/*" then "*"
+  else if String.length p < 1 then ""
+  else
+    match String.index_from_opt p 1 '/' with
+    | None -> ""
+    | Some i -> String.sub p (i + 1) (String.length p - i - 1)
+
+(* §5.2's is_pattern: the path contains "*". *)
+let is_pattern_path (p : string) : bool = String.contains p '*'
+
+(* §5.2 patterns_overlap (0.8.3.36, -M): true if some concrete path could match both. The
+   error direction is the contract -- a wrong true over-refuses, a wrong false skips a
+   grant exclude -- so this MAY answer true more often than the spec's function and MUST
+   NOT answer false more often.
+     1. A concrete operand: it overlaps a pattern exactly when the pattern matches it.
+     2. A `/*/` operand on either side: compare what follows each operand's first segment
+        ([after_peer]), the step [matches_pattern] takes, so the two cannot disagree.
+     3. Otherwise: one fixed prefix contains the other.
+   BEFORE (until 2026-11-27): step 3 only. `/*/secret` against `/{P}/secret` share no
+   character prefix, so the grant exclude was skipped (the -M hole); and `/{P}/a` against
+   `/{P}/a/*` overlapped although `/*` gives a subtree no bare-prefix self-match.
+   PLANT (measured 2026-11-27): drop step 2 -> 2 red (m1_fold39 "M overlap /*/secret/*
+   /{P}/secret/*" and its check_resource_scope row). *)
+let rec patterns_overlap (a : string) (b : string) : bool =
+  if not (is_pattern_path a) then matches_pattern a b
+  else if not (is_pattern_path b) then matches_pattern b a
+  else if starts_with ~prefix:"/*/" a || starts_with ~prefix:"/*/" b then
+    patterns_overlap (after_peer a) (after_peer b)
+  else
+    let pa = strip_wildcard a and pb = strip_wildcard b in
+    starts_with ~prefix:pb pa || starts_with ~prefix:pa pb
 
 (* check_resource_scope -- §5.2's pseudocode, whole (K-33 follow-up, 2026-10-20). Until
    then this was "concrete-target subset only": it skipped caller-excluded targets inline
@@ -1177,8 +1209,16 @@ let delegation_caveats_readable (link : Model.entity) : bool =
         kvs
   | Some _ -> false
 
-(* check_delegation_caveats (§5.7) — parent's caveats constrain its direct child. *)
-let check_delegation_caveats ~(f : int64) ~(parent : Model.entity) ~(child : Model.entity) ~(depth : int) : bool =
+(* check_delegation_caveats (§5.7) — parent's caveats constrain its direct child.
+   [?as_sender] (core 0.8.3.39, -37-A, §1.4 + §5.7): at a SENDER presenting a target-minted
+   credential, the `now + S` bound reads the sender's clock and is the target's, so
+   child_ttl is the link's own `expires_at - created_at`, which its bytes fix. A link with
+   no created_at (required by the token type) fixes nothing and is refused.
+   BEFORE (until 2026-11-27): the sender measured from min(created_at, F + S) like the
+   target, so a forward-dated link within its cap was refused at the sender.
+   PLANT (measured 2026-11-27): ignore [as_sender] -> 4 red (m1_fold39 "37A A-b" and the
+   three "RA A-b" rows). *)
+let check_delegation_caveats ?(as_sender = false) ~(f : int64) ~(parent : Model.entity) ~(child : Model.entity) ~(depth : int) () : bool =
   match Model.field parent "delegation_caveats" with
   | None -> true
   | Some caveats ->
@@ -1202,11 +1242,16 @@ let check_delegation_caveats ~(f : int64) ~(parent : Model.entity) ~(child : Mod
               | Some ex ->
                   let start =
                     match Model.uint_field child "created_at" with
-                    | Some cr when Int64.unsigned_compare cr fs < 0 -> cr
-                    | _ -> fs
+                    | Some cr when as_sender -> Some cr
+                    | None when as_sender -> None
+                    | Some cr when Int64.unsigned_compare cr fs < 0 -> Some cr
+                    | _ -> Some fs
                   in
-                  Int64.unsigned_compare ex start <= 0
-                  || Int64.unsigned_compare (Int64.sub ex start) maxttl <= 0)
+                  (match start with
+                   | None -> false
+                   | Some start ->
+                       Int64.unsigned_compare ex start <= 0
+                       || Int64.unsigned_compare (Int64.sub ex start) maxttl <= 0))
           | _ -> true
         in
         depth_ok && ttl_ok
@@ -1384,10 +1429,12 @@ let holds_issuance_record ~local_peer ~store (h : string) : bool =
    otherwise any link NOT YET VALID is [Chain_not_yet_valid]. The structural failure
    wins because no remedy of time cures it. [verify_capability_chain] is
    [chain_verdict = Chain_ok], kept for every caller that needs only allow/deny. *)
-(* [Chain_revoked] (core -K DRAFT 2, §3.3's pin): the root has NO issuance record and a
-   link of the chain carries a held revocation marker -- 403 capability_revoked, decided
-   in the chain step. With no record and no marker the chain is [Chain_denied]. *)
-type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid | Chain_revoked
+(* The issuance record is NOT a chain step (core 0.8.3.34 §5.2 step 4b): it is
+   [holds_root_record], read by the dispatcher after scope, validity and revocation.
+   BEFORE (2026-11-19 -> 11-27, -K DRAFT 2): a [Chain_revoked] verdict -- no record and a
+   held marker on a link -- answered 403 capability_revoked in the chain step, and no
+   record without a marker [Chain_denied], both ahead of scope and validity. *)
+type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid
 
 (* A WELL-FORMED system/hash (B5): a minimal varint format code this peer knows the
    digest length of (0x00 SHA-256, 0x01 SHA-384), exactly that many digest bytes, and
@@ -1418,6 +1465,13 @@ let well_formed_hash (h : string) : bool =
 let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : chain_verdict =
   let root_peer = Option.value ~default:local_peer root_peer in
+  (* A foreign root is reached only from §1.4's sender ([target_minted_presented]): there
+     every check that reads this peer's clock is the target's (0.8.3.39, -37-A). The
+     temporal verdicts below -- expiry, not_before, a created_at later than F + S (B6) --
+     are already relaxed by that caller (Chain_expired / Chain_not_yet_valid are presented
+     authority); the one clock read that returned a structural deny was §5.7's `now + S`
+     bound on child_ttl. *)
+  let as_sender = not (String.equal root_peer local_peer) in
   let resolve_fn = resolve included store in
   let f = now_ms () in
   match collect_chain capability ~resolve_fn with
@@ -1447,22 +1501,13 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
              | None -> false)
       in
       if not root_ok then Chain_denied
-      (* core -K DRAFT 2 K2 (§5.5 Root trust, after the granter test): where the root
-         roots at the LOCAL peer, the local peer must hold its issuance record of it. With
-         none the chain is refused -- 403 capability_revoked when ANY link carries a held
-         marker (DRAFT 2's pin: a revoked root whose record was dropped stays revoked),
-         else 403 capability_denied. NOT on the presented-authority arm (§1.4 PD-2,
-         [root_peer] = the target): that root is the target's, and the target checks its
-         own record on arrival. A multi-sig root is read at the same path (the record of
-         having signed it). A store read failure raises (500), never reads as absent.
-         PLANTS (2026-11-19, measured): P-K2PIN, answer Chain_denied whatever the markers
-         -> 5 m1_k2 rows red (the three K-REV-DROP rows, both K-READ marker rows); P-K2,
-         drop this arm -> 9 red (K-DROP x2, K-OFF x2, K5 x2, K-READ record, both CHAIN). *)
-      else if String.equal root_peer local_peer
-              && not (holds_issuance_record ~local_peer ~store root.Model.hash) then
-        (if List.exists (fun (c : Model.entity) -> revocation_marker_exists ~local_peer ~store c.Model.hash) chain
-         then Chain_revoked
-         else Chain_denied)
+      (* The issuance record is NOT read here (core 0.8.3.34 §5.2 step 4b): it is its own
+         step after revocation ([holds_root_record], at the dispatcher).
+         BEFORE (2026-11-19 -> 11-27, -K DRAFT 2 K2): root trust read it, after the granter
+         test -- no record and a held marker on any link was [Chain_revoked] (403
+         capability_revoked), no record and no marker [Chain_denied] -- so an unrecorded root
+         that was also out of scope or expired answered by its record, not by its scope or
+         validity. *)
       else begin
         let n = List.length chain in
         let ok = ref true in
@@ -1506,7 +1551,7 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
                       (match Model.bytes_field parent "grantee", Model.bytes_field current "granter" with
                        | Some pg, Some cg -> hash_equals pg cg | _ -> false)
                       && is_attenuated ~local_peer ~child_peer ~parent_peer current parent
-                      && check_delegation_caveats ~f ~parent ~child:current ~depth:i in
+                      && check_delegation_caveats ~as_sender ~f ~parent ~child:current ~depth:i () in
                     if not link_ok then ok := false;
                     (* B6 (rev 7 G-2): a FUTURE-DATED link is the predicate's not-yet-valid
                        arm, answered at the validity step -- not a chain failure. *)
@@ -1524,6 +1569,22 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
           else if !future || List.mem `Not_yet_valid ts then Chain_not_yet_valid
           else Chain_ok
       end
+
+(* §5.2 step 4b (core 0.8.3.34): the issuance record of the root, its own step AFTER
+   scope, validity and revocation, so no earlier step's code depends on whether a record
+   is held. Asked only once [chain_verdict] in the LOCAL frame has made the root this
+   peer's (a single-signature root it signed, or a quorum root it co-signed), so every root
+   reaching it is one this peer must hold the record of; false -> 403 capability_denied. A
+   store read failure raises (500 storage_error), never reads as absent. Not read on the
+   §1.4 PD-2 presented arm ([target_minted_presented]): that record is the target's.
+   PLANT (measured 2026-11-27): ask it ahead of the validity and revocation arms at the
+   dispatcher -> 7 red (m1_fold39 K4b "EXPIRED root, unrecorded" and "revoked, in scope,
+   unrecorded"; m1_k2's K-REV-DROP x3 and K-READ marker x2). *)
+let holds_root_record ~local_peer ~store (capability : Model.entity)
+    (included : (string * Model.entity) list) : bool =
+  match collect_chain capability ~resolve_fn:(resolve included store) with
+  | Ok chain -> holds_issuance_record ~local_peer ~store (List.nth chain (List.length chain - 1)).Model.hash
+  | Error _ -> false
 
 let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : verdict =
@@ -1570,7 +1631,8 @@ let is_revoked ~local_peer ~store (capability : Model.entity)
 type req_verdict =
   | Req_allow | Req_authn_fail | Req_authz_deny | Req_chain_too_deep | Req_expired | Req_not_yet_valid
   | Req_request_expired
-  | Req_revoked  (* core -K DRAFT 2: no issuance record, a held marker on a link *)
+  (* BEFORE (2026-11-19 -> 11-27): [Req_revoked], -K DRAFT 2's chain-step
+     capability_revoked. Gone with [Chain_revoked] (0.8.3.34 §5.2 step 4b). *)
 
 (* §5.5's one validity predicate on the author's deadline: expired at or past
    `expires_at + S`. Unsigned arithmetic ([Cbor.Uint] carries the unsigned bits), and a
@@ -1610,7 +1672,6 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
                     | _ -> (
                         match chain_verdict ~local_peer ~store capability included with
                         | Chain_denied -> Req_authz_deny
-                        | Chain_revoked -> Req_revoked
                         | Chain_expired -> Req_expired
                         | Chain_not_yet_valid -> Req_not_yet_valid
                         | Chain_ok -> Req_allow)
@@ -1697,7 +1758,7 @@ let target_minted_presented ~(local_peer : string) ~(target_peer : string) ~stor
       try
         match chain_verdict ~root_peer:target_peer ~local_peer ~store cred included with
         | Chain_ok | Chain_expired | Chain_not_yet_valid -> true
-        | Chain_denied | Chain_revoked -> false
+        | Chain_denied -> false
       with
       | (Store.Storage_error _ | Store.Storage_full _) as e -> raise e
       | _ -> false

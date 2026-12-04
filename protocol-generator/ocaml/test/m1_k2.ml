@@ -41,6 +41,11 @@
               CHAIN x2).
      P-K3     drop mint_token's record bind -> 38 red, and the run short of its floor.
      P-I1     the sender refuses Chain_expired -> 1 red ("I ... EXPIRED -> sent").
+   SINCE 2026-11-27 (core 0.8.3.34 §5.2 step 4b): the record is NOT read in chain_verdict
+   any more, so P-K2PIN and P-K2 above name an arm that no longer exists; the record is
+   Capability.holds_root_record, asked by the dispatcher after revocation, and its plant
+   is in test/m1_fold39.ml. The K-REV-DROP rows keep their answers (revocation now runs
+   first); CHAIN's two verdict rows are re-pointed (see k_chain).
    NOTE: the pre-K fixtures (test/keyholder.ml) record what they present, so they are
    blind to K3 by construction; this file is K's gate. *)
 
@@ -346,15 +351,21 @@ let k_chain ~check =
   let i = inc [ root; child; local.Identity.peer_entity; c1.Identity.peer_entity; c.Identity.peer_entity;
                 Identity.sign_entity local root; Identity.sign_entity c1 child ] in
   let v () = Capability.chain_verdict ~local_peer:p.Peer.local_peer ~store:p.Peer.store child i in
-  rowb ~check "CHAIN unrecorded root, no marker -> Chain_denied" (v () = Capability.Chain_denied);
+  (* core 0.8.3.34 §5.2 step 4b: the record is not a chain step, so the chain verdict no
+     longer reads it; the dispatcher asks it after revocation.
+     BEFORE (2026-11-19 -> 11-27, -K DRAFT 2): "CHAIN unrecorded root, no marker ->
+     Chain_denied" and "K-REV-DROP CHAIN ... -> Chain_revoked", both in the chain step. *)
+  rowb ~check "CHAIN unrecorded root, no marker -> Chain_ok (0.8.3.34: the record is step 4b, not the chain)"
+    (v () = Capability.Chain_ok);
   rebind_record p root;
   rowb ~check "CHAIN ANTECEDENT: recorded root -> Chain_ok" (v () = Capability.Chain_ok);
   let marker = Model.make ~typ:"system/capability/revocation"
       (m [ ("token", Cbor.Bytes child.Model.hash); ("revoked_at", Cbor.Uint (Peer.now_ms ())) ]) in
   Store.bind p.Peer.store ~path:(Capability.revocation_marker_path ~local_peer:p.Peer.local_peer child.Model.hash) marker;
   drop_record p root;
-  rowb ~check "K-REV-DROP CHAIN the CHILD carries a marker and the root's record is dropped -> Chain_revoked"
-    (v () = Capability.Chain_revoked)
+  let conn, _ = handshake p c in
+  row ~check "K-REV-DROP CHAIN the CHILD carries a marker and the root's record is dropped (revocation before step 4b)"
+    (echo p conn ~by:c (child, List.map snd i)) revoked
 
 (* ── K7, K8, §11.1 ──────────────────────────────────────────────────────────── *)
 let k_store ~check =

@@ -197,9 +197,11 @@ allTypes =
       [ ("format_code", sized 1 (fref "primitive/uint"))
       , ("digest", fref "primitive/bytes")
       ] `withLayout` ["format_code", "digest"]
+    -- NATIVE §10.1: "`peer_id` is NOT a field on this type [MUST]" (core §3.5). BEFORE
+    -- (until 2026-11-27): the descriptor published `peer_id: system/peer-id`, which no
+    -- identity entity of this peer ever carried ('peerEntityOfPubkey').
   , def "system/peer" `withFields`
       [ ("key_type", fref "primitive/string")
-      , ("peer_id", fref "system/peer-id")
       , ("public_key", fref "primitive/bytes")
       ]
   , def "system/peer-id" `withExtends` "primitive/string"
@@ -251,10 +253,13 @@ allTypes =
       , ("channel", fref "primitive/string")
       , ("declarations", fref "system/hash")
       ]
+    -- Core §3.3's block is `{code, message?}`: an extension's additive fields belong
+    -- in an instance, not in the core definition. BEFORE (initial release until
+    -- 2026-11-27): + `rejected_marker` (system/hash, optional), an
+    -- EXTENSION-CONTINUATION instance field this peer never emitted.
   , def "system/protocol/error" `withFields`
       [ ("code", fref "primitive/string")
       , ("message", opt (fref "primitive/string"))
-      , ("rejected_marker", opt (fref "system/hash"))
       ]
   , def "system/protocol/execute" `withFields`
       [ ("operation", fref "primitive/string")
@@ -289,6 +294,10 @@ allTypes =
         -- answered. Optional in the TYPE because §4.11's uncorrelated refusal has
         -- none; the rule requires it on every other response.
       , ("request", opt (fref "system/hash"))
+        -- Core §3.3: the type carries the optional field and a peer MAY emit it. This
+        -- peer emits none, and still publishes the field (a published type without it
+        -- is a different type). BEFORE (until 2026-11-27): absent.
+      , ("budget_consumed", opt (fref "primitive/uint"))
       ]
   , def "system/protocol/resource-target" `withFields`
       [ ("targets", farray spTreePath)
@@ -362,6 +371,9 @@ allTypes =
         -- core post-0.8.3.25 B C-10: S-15 rule 3's link on a grant minted at a
         -- caller's request; never a §5.5 chain link (that is `parent`).
       , ("minted_under", opt (fref "system/hash"))
+        -- 0.8.3.34 (§3.6, §5.1): 16 random bytes on every token minted at runtime.
+        -- BEFORE (until 2026-11-27): absent.
+      , ("nonce", opt (fref "primitive/bytes"))
       , ("not_before", opt (fref "primitive/uint"))
       , ("parent", opt (fref "system/hash"))
       , ("resource_limits", opt (fref "system/resource-limits"))
@@ -469,8 +481,10 @@ allTypes =
       , ("max_ttl", opt (fref "primitive/uint"))
       , ("max_visited_length", opt (fref "primitive/uint"))
       ]
+    -- Core §3.11 / NATIVE §10.7: `operation` is optional and defaults to `receive`.
+    -- BEFORE (until 2026-11-27): required in the descriptor.
   , def "system/delivery-spec" `withFields`
-      [ ("operation", fref "primitive/string")
+      [ ("operation", opt (fref "primitive/string"))
       , ("uri", fref "system/tree/path")
       ]
   , def "system/deletion-marker"

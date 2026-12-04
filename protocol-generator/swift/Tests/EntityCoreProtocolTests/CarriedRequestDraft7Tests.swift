@@ -327,14 +327,17 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         let rn = try await ask(s, renew, "renew")
         XCTAssertEqual(status(rn), 200)
         XCTAssertTrue(signed(rn, by: local)); XCTAssertEqual(named(rn), try Wire.decodeEnvelope(renew).name)
-        // a handler result (tree:get under the session's grant)
-        let tok = try XCTUnwrap(auth.included.values.first { $0.type == "system/capability/token" })
+        // a handler result (tree:get under the session's grant). The grant is the one `renew`
+        // delivered: §4.2 (0.8.3.38, -P) revokes the authenticate token the renew replaced.
+        // BEFORE (until 2026-11-27): the authenticate token, which is now 403 capability_revoked.
+        let renewed = try XCTUnwrap(rn)
+        let tok = try XCTUnwrap(renewed.included.values.first { $0.type == "system/capability/token" })
         let exec = try Wire.buildExecute(requestID: "s1-get", uri: "/" + local.peerID + "/system/tree", operation: "get",
                                          params: try Model.make(type: "system/tree/get-request", fields: []),
                                          author: client.identityHash, capability: tok.contentHash,
                                          resourceTargets: ["system/type/system/peer"], audience: local.peerID)
         var inc: [BuiltEntity] = [try client.signatureEntity(target: exec.hash), client.peerEntity]
-        for e in auth.included.values where e.type != "system/signature" || !(e.data.bytesAt("target")?.elementsEqual(auth.root.contentHash ?? []) ?? false) {
+        for e in renewed.included.values where e.type != "system/signature" || !(e.data.bytesAt("target")?.elementsEqual(renewed.root.contentHash ?? []) ?? false) {
             inc.append(try Model.make(type: e.type, data: e.data))
         }
         var seen = Set<HashKey>()
