@@ -1,5 +1,13 @@
 # entity-core-keystone — Red-Team / Critical Review (adversarial companion to the Project Retrospective)
 
+> ⚠ **Correction, 2026-10-06.** This review's net verdict — *"zero novel in-core defects"* — does not
+> hold. Its *"replay across connections — refuted"* (§ refuted attacks, below) tested only the
+> `authenticate` message, and the class it named was live: the responder was never authenticated in the
+> mandatory handshake, connections were not encrypted, and a captured signed request could be re-executed
+> on another connection. Revoking an intermediate link of a delegation chain was also a no-op. All of it is
+> addressed by the core's session proposal. Every other verdict below stands as written, and was reached
+> the same way, so read each one for the artifact it actually exercised.
+
 **Date:** 2026-07-18 · **Status:** FIVE-dimension review complete (spec-minimality + security/design + the
 extension boundary + a full implementation-history mine of all 427 A-* entries + the compute central-paradigm
 angle + a blind-spots coverage sweep). Net: **zero novel in-core *defects*** (the one in-core bug is the
@@ -757,9 +765,19 @@ Honesty requires listing the swings that missed. Each of these was in my opening
   namespace" (no cross-peer injection). §6.6 longest-prefix resolution is deterministic and can only capture
   a *subtree* (a longer prefix), never hijack a parent handler; taking over an existing handler path
   requires an authz'd tree write to that path. The dispatch model is more robust than the attack assumed.
-- **"Replay across connections."** ❌ Refuted by the nonce-echo MUST (§4.6, line 1803) — a captured
-  `authenticate` is bound to a per-connection nonce and rejected on another connection. *(The residual is
-  RT-6: the nonce **quality** that makes this hold is only SHOULD.)*
+- **"Replay across connections."** ⚠ **CONFIRMED — this bullet was wrong, corrected 2026-10-06.** It read
+  *"❌ Refuted by the nonce-echo MUST (§4.6) — a captured `authenticate` is bound to a per-connection nonce
+  and rejected on another connection."* That is true of **one artifact**, the `authenticate` message, and the
+  bullet worded it as a verdict on the **class**. The nonce binds `authenticate` and nothing after it: a
+  signed EXECUTE carried no audience, no issue time and no once-only rule, so a party that had **seen** one
+  could re-send it on its own connection and it executed. An independent implementation measured exactly
+  that on 2026-10-06, and the specification's freshness claim built on this bullet was false when it was
+  written. The attack also never needed the nonce: the responder was not authenticated at all in the
+  mandatory handshake, and nothing after the handshake was encrypted. The fix is the core proposal that
+  makes every connection one mutually authenticated, encrypted session and gives a signed request an
+  audience, a lifetime and a replay record. *(The lesson, recorded beside our other findings: a refutation
+  holds only for the artifact it exercised. This review tested a captured `authenticate` and concluded about
+  every message.)*
 - **"Multisig root-only forces bad design / blocks threshold authority."** ❌ Refuted — and it *vindicates*
   core by the governing test. The block is real (§3.6: `grantee` is a single hash, `granter` is polymorphic,
   so §5.5's `hash_equals(parent.grantee, child.granter)` can never link a mid-chain multi-granter). But

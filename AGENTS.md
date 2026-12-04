@@ -2,6 +2,11 @@
 
 Read **AGENTS-STANDARD.md** first. This file adds entity-core-keystone specifics.
 
+**Commit and push without asking — this is a standing authorization, not a per-session one.**
+When a unit of work is done and `make lint` passes, commit it (`-s`) and push `dev`. Do not ask
+first and do not end a session with "want me to push?". The one limit is the golden rule: never
+rewrite or delete history on the remote (no force-push, no history-destroying rebase/reset).
+
 ## Overview
 
 The **canonical conformance anchor** for the ecosystem (provided, not mandatory — anyone
@@ -213,13 +218,8 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   §6.11 reentry checks were only ever asked of the peers that happened to have a harness;
   they are now part of the ordinary census for all 46. Without the reference peer up, a
   single-peer `run-s4` honest-SKIPs them — and a skip counts as a failure.
-  ✅ **The corrective pass is DONE (2026-09-27): 23 `README.md`, 3 `LOAD.md`, 3 `run-s4.sh` comments,
-  5 `Makefile` dist lists, 3 `profile.toml` fields, `rust/Cargo.toml`'s include list and
-  `cpp/CMakeLists.txt`** — 36 mentions. ⚠ **The first sweep claimed DONE at 26 and had grepped
-  `.md`/`.sh`/`.yml` only**, so it missed every BUILD file — including five `make dist` targets that
-  `cp` a deleted file (three hid it behind `|| true`). **A corrective pass is scoped by file type and
-  the type list is the thing that goes stale**; grep the tree, then subtract what is deliberate. The
-  per-peer `status/` reports and the matrix's dated rows still name it and are **correct as written**.
+  ✅ The corrective pass is DONE (2026-09-27); its lesson — a pass scoped by file type misses
+  BUILD files — is in [`memory/COHORT-SWEEPS.md`](docs/agents/memory/COHORT-SWEEPS.md).
 
 **No green report → no publish** (the shared standard's conformance gate).
 

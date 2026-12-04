@@ -15,6 +15,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - RATIFIED, SECOND OCCURRENCE AND FIRST IN A GATE — A SELECTOR KEYED ON ONE SPELLING OF A CONVENTION ACCUSES THE COMMITS THAT DEVIATE FROM IT, AND THE DEVIANTS ARE THE ONES THAT HAD A REASON TO
 - THIRD OCCURRENCE, AND IT IS A MEASUREMENT RATHER THAN A SELECTOR — A COHORT GREP KEYED ON `<peer>/src/` EXAMINES 41 OF 46, AND THE FIVE IT CANNOT SEE ARE THE FIVE WITH AN IDIOMATIC SOURCE ROOT
 - A READ-LOOP FIX IS NOT INHERITED BY A PEER THAT REIMPLEMENTS THE READ LOOP — and depending on the crate that holds the fix looks exactly like inheriting it
+- A CORRECTIVE PASS SCOPED BY FILE TYPE MISSES WHATEVER TYPE IS NOT ON THE LIST — the `run-origination-core.sh` retirement sweep
 
 ---
 
@@ -181,3 +182,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   so. **Enforcement: when a fix lands in a parent, classify it by MODULE — a change below the seam
   propagates by rebuild, a change AT the seam must be made in each seam — and the cheap tell is that
   the inheriting peer's own source contains a function with the same job as the one you just fixed.**
+
+- **A CORRECTIVE PASS SCOPED BY FILE TYPE MISSES WHATEVER TYPE IS NOT ON THE LIST — the
+  `run-origination-core.sh` retirement sweep.** (Moved out of `AGENTS.md` 2026-10-06 for the 30 KiB
+  budget; text as it stood.) The corrective pass is DONE (2026-09-27): 23 `README.md`, 3 `LOAD.md`,
+  3 `run-s4.sh` comments, 5 `Makefile` dist lists, 3 `profile.toml` fields, `rust/Cargo.toml`'s
+  include list and `cpp/CMakeLists.txt` — 36 mentions. **The first sweep claimed DONE at 26 and had
+  grepped `.md`/`.sh`/`.yml` only**, so it missed every BUILD file — including five `make dist`
+  targets that `cp` a deleted file (three hid it behind `|| true`). **A corrective pass is scoped by
+  file type and the type list is the thing that goes stale**; grep the tree with no type filter, then
+  subtract what is deliberate. The per-peer `status/` reports and the matrix's dated rows still name
+  the script and are correct as written.

@@ -30,7 +30,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A PATH SWEEP'S FALSE NEGATIVE IS THE DIRECTORY AS A SEPARATE STRING — VERIFY THAT PATHS RESOLVE, NEVER THAT THE OLD STRING IS GONE
 - A RULE WITH TWO INDEPENDENT VARIABLES NEEDS A VECTOR AT THE CORNER — TWO CHECKS THAT EACH COVER ONE AXIS READ AS COVERAGE OF THE SURFACE, AND NEITHER CAN SEE THE INTERSECTION
 - AN AUDIT'S SUMMARY CAN CONTRADICT ITS OWN TABLE, AND THE SUMMARY IS THE PART THAT GETS RELAYED
-- CANDIDATE (SECOND OCCURRENCE) — "WE ALREADY DO X" WAS MEASURED ON ONE ROW OF X AND CLAIMED FOR ALL OF IT, TWICE IN TWO DAYS, AND THE COUNTERPART RELAYED IT BOTH TIMES
+- RATIFIED (THIRD OCCURRENCE, THE OLDEST AND THE COSTLIEST) — A VERDICT MEASURED ON ONE ARTIFACT OR ROW WAS CLAIMED FOR THE WHOLE CLASS, AND THE COUNTERPART FOLDED IT: "WE ALREADY DO X" TWICE, AND A RED-TEAM'S "REPLAY — REFUTED" THAT BECAME A FALSE SECURITY CLAIM IN THE CORE
 
 ---
 
@@ -642,18 +642,29 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   search that produced it" with the search being a summarizer. **Enforcement: recount a delegated
   verdict from its rows before it leaves the session** — it is one pass over ten lines.
 
-- **CANDIDATE (SECOND OCCURRENCE) — "WE ALREADY DO X" WAS MEASURED ON ONE ROW OF X AND CLAIMED FOR
-  ALL OF IT, TWICE IN TWO DAYS, AND THE COUNTERPART RELAYED IT BOTH TIMES.** (1) 2026-10-03: our
-  `-10-03-a` said *"P-1 — built"*. It was read at the dispatch site, and go, lean and ocaml lacked it at
-  `grant_subset` and at listings (corrected in `-10-05-a` §4). (2) 2026-10-05: our `-10-05-a` reading 5
-  said all five run the address gate before `verify_request` on an established connection. That was
-  measured on the foreign-namespace row. The `invalid_path` row of the same gate ran AFTER verification
-  on all five, and arch's proposal relayed *"keystone's five already do this"*. Building X-2 with a verify
-  row and a plant (X2c) found it on all five (correction `C-15`, `-10-05-b` §2). **Mechanism:** a rule has
-  several sites or rows; we confirm the one the question is phrased about and name the rule. Arch then
-  builds a ruling on the claim, so an overclaim becomes their text. **Rule:** never assert that a peer
-  "already does" a rule from a source read or from one row. Name the rows (every site, every arm), and
-  each must be a unit row with a plant that turns it red. **Enforcement point:** every sweep recipe has a
-  **Verify** section (`SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1.md` is the template). An
-  "already built" claim in a packet cites those rows, or it is phrased as "by code read, not driven". A third
-  occurrence promotes this to a discipline with a lint: a packet's "already" sentence without a row id.
+- **RATIFIED (THIRD OCCURRENCE, THE OLDEST AND THE COSTLIEST) — A VERDICT MEASURED ON ONE ARTIFACT OR ROW
+  WAS CLAIMED FOR THE WHOLE CLASS, AND THE COUNTERPART FOLDED IT.** Superseded in place: this was a
+  candidate titled *"'we already do X' was measured on one row of X and claimed for all of it"*, with two
+  occurrences. The third was found on 2026-10-06 and predates both. (1) 2026-10-03: our `-10-03-a` said
+  *"P-1 — built"*. It was read at the dispatch site, and go, lean and ocaml lacked it at `grant_subset` and
+  at listings (corrected in `-10-05-a` §4). (2) 2026-10-05: our `-10-05-a` reading 5 said all five run the
+  address gate before `verify_request` on an established connection. That was measured on the
+  foreign-namespace row; the `invalid_path` row of the same gate ran AFTER verification on all five, and
+  arch's proposal relayed *"keystone's five already do this"* (correction `C-15`, `-10-05-b` §2).
+  **(3) 2026-07-18:** `protocol-generator/shared/syntheses/red-team-critical-review.md` marked *"Replay
+  across connections. ❌ Refuted by the nonce-echo MUST"*. It had exercised one artifact, a captured
+  `authenticate`. Arch adopted it as *"do NOT re-open"*, and core 0.8.1 §1.4 folded *"the handshake nonce
+  gives interactive freshness"*. That was false when folded: go replayed a captured signed EXECUTE on its
+  own connection on 2026-10-06 and it ran. Arch's 2026-10-06 security audit names this as root cause R-3
+  of the plaintext channel. The file is outside every doc-root prefix, so it PUBLISHES; it was corrected in
+  place on 2026-10-06. **Mechanism:** a rule or attack class has several sites, rows or artifacts; we
+  exercise the one the question is phrased about and state the verdict for the class. The counterpart
+  builds on the verdict, so our overclaim becomes their normative text, and a security overclaim removes
+  the reason anyone looks again. **Rule:** a verdict (built, refuted, safe, already-done) names the
+  artifacts or rows it exercised, and says "for these" rather than "for X". A refutation of an attack
+  class lists the messages it replayed. **Enforcement point:** every sweep recipe's **Verify** section
+  (`SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1.md` is the template): an "already built" claim in a
+  packet cites those rows, or is phrased "by code read, not driven". ⬜ **Owed:** the lint this entry
+  promised at the third occurrence — a packet sentence saying *already*, *refuted* or *built* with no row
+  id or artifact named. It is NOT built yet; until it is, this rule is enforced only by the recipe
+  template, and that is the honest state.
