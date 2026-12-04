@@ -262,7 +262,9 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves i
     -- system/capability/revocations/ — so the unbind is refused 403
     -- capability_denied and the marker survives. The caller's own capability is not
     -- what refuses it (it covers the unbind); the handler's grant is.
-    it "unregister naming a revocation marker, covered by the caller: 403 capability_denied (the handler's own grant), the marker kept" $ do
+    -- Re-pointed 2026-10-13 (landed 0.8.3.26 §6.2 unregister): "A path that holds
+    -- no system/handler entity answers 404 not_registered and nothing is unbound".
+    it "unregister naming a revocation marker, covered by the caller: 404 not_registered, the marker kept" $ do
       h <- newH True
       let c = chainFor h []
           bundle = cBundle c ++ peers [hClient h]
@@ -276,6 +278,6 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves i
       sc <$> call h [unregCap] "system/handler" "unregister"
         (makeEntity "system/handler/unregister-request" (VMap []))
         (Just (treeGetResource ["system/handler/" <> rel] []))
-        `shouldReturn` (403, Just "capability_denied")
+        `shouldReturn` (404, Just "not_registered")
       getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isJust)
       echoBy w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")

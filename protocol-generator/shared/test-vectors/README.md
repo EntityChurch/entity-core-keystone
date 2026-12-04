@@ -1,6 +1,6 @@
 # Conformance vector corpora
 
-Three corpora live here, one directory each. **A corpus is identified by its NAME, never by a
+Four corpora live here, one directory each. **A corpus is identified by its NAME, never by a
 version stamp** — `GUIDE-CONFORMANCE.md` §5.1 (MUST, revised 2026-08-22): the directory is named
 for what the corpus tests, artifacts are `<subject>-vectors.{diag,cbor}` with no `-v1`, and each
 corpus's `CHANGELOG.md` stands in for a version integer. A conformance citation names
@@ -11,12 +11,15 @@ corpus's `CHANGELOG.md` stands in for a version integer. A conformance citation 
 | `ecf-conformance/` | canonical, normative | architecture — vendored byte-identical |
 | `crypto-agility/` | canonical, normative | architecture — vendored byte-identical |
 | `type-registry/` | **derived** drift target | keystone, harvested from the reference peer |
+| `session/` | **agreed** known-answer values | keystone, agreed by three independent implementations |
 
-**The third is a different kind of thing.** Keystone does not author canonical bytes (S5). The first
+**The last two are a different kind of thing.** Keystone does not author canonical bytes (S5). The first
 two are byte-for-byte copies of `entity-core-protocol` `specs/test-vectors/`, changelogs included —
 **do not edit anything under them**, including the `CHANGELOG.md`, or the copy stops being a copy.
 `type-registry/` is ours: harvested from `entity-core-go`'s registry as a render/diff target, not a
-normative pin, and it carries its own changelog explaining the difference.
+normative pin, and it carries its own changelog explaining the difference. `session/` is ours too: architecture
+publishes no session vectors, so the values three independent implementations agree on are pinned here, with the
+provenance in its changelog.
 
 This file is keystone's own note *about* the vendors — the place for provenance that is true of our
 copies rather than of the upstream corpora.
@@ -35,6 +38,7 @@ copies rather than of the upstream corpora.
 | `type-registry/type-registry-vectors.cbor` | `7ae1021d0e58b704a2528ff346f09c6fd037f01766b73286b99f1ca56d9c6d48` |
 | `type-registry/type-registry-vectors.diag` | `1b0ddf3a91cdeec3e085da195497904c32d775d49201940dbaf13ff09883a880` |
 | `type-registry/type-registry-shapes.json` | `15cc691705373e63198b4f6fd6a72d27ae46339f21ea67e35987c483ca481b29` |
+| `session/session-vectors.json` | `623f62a8de3bc60fed92a9a0f44c457b15cc18d54efc15eb6cbed9e0b8345127` |
 
 ## Retired pins — recorded on purpose
 

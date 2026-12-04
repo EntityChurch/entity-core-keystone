@@ -722,6 +722,11 @@ let () =
      declared scope, revoke's marker-path resource, the granter frame at section 6.3, and
      landed delegate. *)
   M1_rev14.rev14 ~check;
+  (* M1 to landed 0.8.3.26 (2026-10-13): a dead policy entry still matches and grants
+     nothing; a failing handler grant is 403 permission_denied; unregister answers 404
+     not_registered off a system/handler; no mint at a caller's request stores an empty
+     grant; delegate's subset is not proper; a persisted token is never presented. *)
+  M1_rev15.rev15 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -859,8 +864,18 @@ let () =
      Red first: "selftest: 61 of 1429 FAILED".
      1423 = 1417 + 6 (2026-10-12, revision 14 B1: system/tree's own grant is [], its /*/*
      get+put is its max_scope = serve bound). Red first: "selftest: 5 of 1423 FAILED".
+     1493 = 1423 + 70 (2026-10-13, M1 to landed 0.8.3.26; test/m1_rev15.ml): R1 15 (a
+     dead policy entry still matches and grants nothing), R2 13 (a failing handler grant
+     is 403 permission_denied), R3 14 (unregister off a system/handler is 404
+     not_registered), R4 8 (no empty grant is stored), R5 4, R6 5, R7 5, R9 6.
+     Re-pointed, count unchanged: R-d 6e and m1_rev14 B4 x3 / B5 to permission_denied;
+     m1_rev14 B4's two in-skew mints to 403 capability_expired; m1_rev11 D6 to 404.
+     Red first: "selftest: 28 of 1493 FAILED".
+     1499 = 1493 + 6 (2026-10-13, section 4.4 0.8.3.26; test/m1_rev15.ml R1L): a dead
+     matched entry's handshake token takes its ttl_ms, never its expires_at.
+     Red first: "selftest: 1 of 1499 FAILED".
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1423 in
+  let floor = 1499 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

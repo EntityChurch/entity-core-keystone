@@ -38,6 +38,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
+- **`protocol-generator/shared/spec-data/v0.8.3.26/`** — the specification text with the encrypted session folded
+  in (`ENTITY-CORE-PROTOCOL` 0.8.3.26, `ENTITY-CBOR-ENCODING` 1.13, `ENTITY-NATIVE-TYPE-SYSTEM` 4.7), vendored
+  byte-for-byte and digest-verified. Every connection now begins with a key exchange and there is no plaintext
+  mode, so a peer built to this text implements the session layer.
+- **`protocol-generator/shared/test-vectors/session/`** — a new corpus of seeded known-answer values for that
+  session layer: the hybrid X25519 + ML-KEM-768 handshake, its retry prologue, and the transport messages. The
+  values are the ones three independently written implementations (C, Rust and Go) agree on, field for field;
+  provenance is in the corpus's own changelog.
 - **`protocol-generator/shared/spec-data/v0.8.3/`** — the released specification text, vendored
   byte-for-byte and digest-verified. It is the first snapshot taken from a *published* artifact since
   `0.8.2`, and the `0.8.2` development series is closed: the fourth component is stripped at a release

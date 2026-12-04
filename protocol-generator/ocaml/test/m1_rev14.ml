@@ -344,11 +344,15 @@ let b4a ~check =
   row ~check "B4 ANTECEDENT: register under T -> 200" s ok200;
   row ~check "B4 ANTECEDENT: the handler runs while T stands -> 200" (call p cc ~by:c "app/b4/h") ok200;
   row ~check "B4 revoke T -> 200" (revoke p tk.Model.hash) ok200;
-  row ~check "B4 (K-38) the handler's next run after T is revoked -> 403 capability_revoked" (call p cc ~by:c "app/b4/h") revoked;
+  (* Landed section 6.8 (0.8.3.26): a handler grant failing any check -- its parent's
+     revocation or validity included -- is a missing grant, 403 permission_denied. *)
+  row ~check "B4 (K-38) the handler's next run after T is revoked -> 403 permission_denied" (call p cc ~by:c "app/b4/h") M1_rev11.pd;
   let n = now () in
   let s, _ = reg ~created_at:(Int64.sub n 60_000L) ~expires_at:(Int64.sub n (Int64.sub Capability.skew_ms 2_000L)) "app/b4/e" in
-  row ~check "B4 ANTECEDENT: register under a token in its last two seconds -> 200" s ok200;
-  row ~check "B4 (K-38) the handler under a token that has expired -> 403 capability_expired" (call p cc ~by:c "app/b4/e") expired;
+  (* Landed section 6.2 rule 2 (0.8.3.26): an expires_at not later than the mint time is
+     an empty grant, refused and never stored. *)
+  row ~check "B4 register under a token inside its skew window (expires_at <= now) -> 403 capability_expired" s expired;
+  check "B4 ... no grant is stored at app/b4/e" (grant_entity p "app/b4/e" = None);
   let s, _ = reg ~expires_at:(Int64.add n 3_600_000L) "app/b4/long" in
   row ~check "B4 ANTECEDENT: register under a token valid for an hour -> 200" s ok200;
   row ~check "B4 ANTECEDENT: ... its handler runs -> 200" (call p cc ~by:c "app/b4/long") ok200;
@@ -360,7 +364,7 @@ let b4a ~check =
     Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~parent:(String.make 1 '\x00' ^ String.make 32 '\x5a') ~grants:[] ()
   in
   rebind_grant p "app/b4/self" orphan;
-  row ~check "B4 a handler grant whose parent does not resolve -> 403 capability_revoked" (call p cc ~by:c "app/b4/self") revoked
+  row ~check "B4 a handler grant whose parent does not resolve -> 403 permission_denied" (call p cc ~by:c "app/b4/self") M1_rev11.pd
 
 let token_grants (t : Model.entity option) =
   match Option.bind t (fun t -> Model.field t "grants") with Some (Cbor.Array l) -> l | _ -> []
@@ -419,9 +423,10 @@ let b4b ~check =
       ~expires_at:(Int64.sub n (Int64.sub Capability.skew_ms 1_000L)) ~grants:cfg_grants ()
   in
   let z = Identity.of_seed (String.make 32 '\xc6') in
-  row ~check "B4 ANTECEDENT: configure Z's entry under a token in its last second -> 200" (configure p cc ~by:c ~cap:(ts, tss) (Model.hex (h z)) [ gx ]) ok200;
-  Unix.sleepf 1.5;
-  check "B4 an EXPIRED entry is no entry: Z's handshake token lacks its grant" (not (has_grant (snd (M1_rev11.auth p z)) gx))
+  (* Landed section 6.2 rule 2 (0.8.3.26): no entry already empty is written; an expired
+     entry that IS bound is test/m1_rev15.ml R1's. *)
+  row ~check "B4 configure Z's entry under a token inside its skew window -> 403 capability_expired" (configure p cc ~by:c ~cap:(ts, tss) (Model.hex (h z)) [ gx ]) expired;
+  check "B4 ... nothing written: Z's handshake token lacks the grant" (not (has_grant (snd (M1_rev11.auth p z)) gx))
 
 (* ── B5 -- register and configure persist what verifying parent needs ─────────── *)
 let b5 ~check =
@@ -455,7 +460,7 @@ let b5 ~check =
      | None -> false);
   row ~check "B5 ANTECEDENT: the handler runs -> 200" (call p cc ~by:c "app/b5/h") ok200;
   row ~check "B5 revoke the ROOT (two links above the grant) -> 200" (revoke p root.Model.hash) ok200;
-  row ~check "B5 the handler's next run -> 403 capability_revoked (the walk crosses the persisted chain)" (call p cc ~by:c "app/b5/h") revoked;
+  row ~check "B5 the handler's next run -> 403 permission_denied (the walk crosses the persisted chain)" (call p cc ~by:c "app/b5/h") M1_rev11.pd;
   (* configure persists the same. *)
   let q = fresh '\xca' in
   let lq = q.Peer.identity in

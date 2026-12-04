@@ -201,7 +201,17 @@ run() {
 #         capability_denied (B1: the handlers handler's own grant); ServeBoundSpec's
 #         no-grant row onto a registered handler; TypeRegistrySpec's ahead-of-corpus
 #         entry revocation -> policy-entry.
-FLOOR="${HS_TEST_FLOOR:-672}"
+#   692 = 2026-10-13, landed 0.8.3.26 (§6.2 Mints at a caller's request, §6.8, §6.2
+#         unregister), net +20: ADDED Rev15Spec 22 (R1 dead entry still matches 6,
+#         R2 handler grant failures are permission_denied 4, R3 unregister 404
+#         not_registered 4, R4 no empty grant 3, R5 delegate subset 2, R6 a persisted
+#         token is not a presented capability 1, R7 parent is not a chain link 2);
+#         Rev14Spec B4's two handler-grant code rows DELETED (moved to R2 with the
+#         0.8.3.26 code). Re-pointed, not added: RevocationRev4Spec (8) unregister of
+#         a marker 403 capability_denied -> 404 not_registered.
+#   693 = 2026-10-13, §4.4 (0.8.3.26) a dead entry's ttl_ms still sets the floor
+#         token's lifetime (its expires_at does not), +1 Rev15Spec R1 row.
+FLOOR="${HS_TEST_FLOOR:-693}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

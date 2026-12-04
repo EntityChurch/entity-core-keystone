@@ -183,10 +183,10 @@ func TestRdForeignGranterIsPermissionDenied(t *testing.T) {
 }
 
 // (6c) an expired grant, correctly signed. PLANT: drop the expires_at check.
-// Inverted in place 2026-10-12 (was TestRdExpiredGrantIsPermissionDenied): revision 14
-// K-38 — a handler grant out of its validity interval is 403 capability_expired (S-8's
-// code), since a grant minted at a caller's request now carries that caller's expiry.
-func TestRdExpiredGrantIsCapabilityExpired(t *testing.T) {
+// §6.8 (0.8.3.26): a grant that fails any check — temporal validity included — is
+// treated as a missing grant, 403 permission_denied. (Inverted twice: 2026-10-12 it
+// became TestRdExpiredGrantIsCapabilityExpired; 2026-10-13 it is restored.)
+func TestRdExpiredGrantIsPermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
 	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, "system/validate/echo"))
@@ -195,7 +195,7 @@ func TestRdExpiredGrantIsCapabilityExpired(t *testing.T) {
 	tok, sig := f.p.mintToken(f.p.identity.IdentityHash(), grants, nil, &past)
 	f.p.store.Bind(grantPathFor(f.p.localPeer, "system/validate/echo"), tok)
 	f.p.store.Bind("/"+f.p.localPeer+"/system/signature/"+hexOf(tok.Hash), sig)
-	f.want("system/validate/echo", "echo", 403, "capability_expired", "row 6 (expired)")
+	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (expired)")
 }
 
 // (7) a valid grant whose expression_path names nothing → 501, never 404.

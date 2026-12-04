@@ -222,7 +222,22 @@
 #         get 200. r14's B1 tree row re-pointed (expects []), R-c's Rc7 row re-pointed to
 #         system/capability (the tree's bound no longer falls to its own grant); not counted.
 #         RED first: 1305 pass · 3 fail of 1308. PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1308}"
+#   1349 = + 41, landed 0.8.3.26 §6.2 / §4.4 / §6.8 (2026-10-13, output/scratch/rev15-m1-brief.md,
+#         `r15Cases` 39 + `r14ExpiryCases` +2): R1 13 (a dead policy entry -- expired, parent
+#         revoked, parent expired -- still matches and grants nothing; `default` is not reached,
+#         at request and at the handshake) · R2 4 (a handler grant whose parent is revoked or
+#         unresolvable -> 403 permission_denied) · R7 2 (no linkage across parent) · R3 8
+#         (unregister at a path holding no system/handler -> 404 not_registered: a marker, a
+#         policy entry, an empty path; the marker still revokes) · R4 7 (register / configure
+#         under a token with expires_at <= now -> 403 capability_expired, nothing written) · R5 2
+#         (delegate: equal to the parent link admitted) · R6 3 (a persisted token presented by
+#         hash and not carried -> 403 capability_denied). Re-pointed, not counted: r14's K-38
+#         rows (capability_revoked / capability_expired -> permission_denied), m11 D6's unregister
+#         rows (200 + unbound -> 404 + still bound). The r14 K-38/B4 expiry fixture moved to
+#         `r14ExpiryCases` (its token expired inside the skew window, which rule 2 now refuses;
+#         expiry is read at an advanced clock, 3 rows -> 5). RED first: 1324 pass · 25 fail of
+#         1349 against the revision-14 tree. PROOF_FLOOR 48 unchanged (no proof touched).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1349}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

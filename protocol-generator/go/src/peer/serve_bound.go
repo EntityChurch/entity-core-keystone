@@ -92,16 +92,14 @@ func (p *Peer) validateOwnGrant(pattern string) (Entity, bool) {
 	return g, code == ""
 }
 
-// validateOwnGrantCode answers the refusal code ("" = valid). A grant that is absent,
-// not the local peer's, or not signed by it is a missing grant — 403 permission_denied,
-// never a fallback to the caller's capability. A grant that is well-formed but out of
-// its validity interval, or whose parent walk is out of its interval, answers S-8's
-// code; one whose parent walk meets a marker or an unresolvable link answers S-7's
-// capability_revoked (K-38). The parent walk is is_revoked's and S-8's ONLY: §5.5
-// chain linkage is NOT run across `parent` — the grant's granter is the local peer
-// and its parent's grantee is the registrant, so linkage would always fail.
-// BEFORE (until 2026-10-12): every failure was permission_denied, and `parent` was
-// never read (no handler grant carried one).
+// validateOwnGrantCode answers the refusal code ("" = valid). §6.8 (0.8.3.26): "a grant
+// that fails any check is treated identically to a missing grant" — absent, not the
+// local peer's, not signed by it, out of its own validity interval, or (§6.2 *Mints at
+// a caller's request* rule 3) whose `parent` walk is expired, revoked or unresolvable:
+// every one is 403 permission_denied, never a fallback to the caller's capability. The
+// parent walk is validity and is_revoked ONLY: §5.5 chain linkage is NOT run across
+// `parent` ("not a §5.5 chain link") — the grant's granter is the local peer and its
+// parent's grantee is the registrant.
 func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	g, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern))
 	if !ok || g.Type != "system/capability/token" {
@@ -124,18 +122,10 @@ func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	if !VerifySignature(sig, p.identity.PeerEntity()) {
 		return Entity{}, "permission_denied"
 	}
-	switch p.storedAuthorityVerdict(g) {
-	case VerdictAllow:
-		return g, ""
-	case VerdictExpired:
-		return Entity{}, "capability_expired"
-	case VerdictNotYetValid:
-		return Entity{}, "capability_not_yet_valid"
-	case VerdictRevoked:
-		return Entity{}, "capability_revoked"
-	default:
+	if p.storedAuthorityVerdict(g) != VerdictAllow {
 		return Entity{}, "permission_denied"
 	}
+	return g, ""
 }
 
 // storedAuthorityVerdict is S-15 rule 3's reader check over a piece of stored authority

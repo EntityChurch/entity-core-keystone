@@ -27,7 +27,13 @@
 -- Every wire row goes through the peer's REAL 'dispatch' (PeerHarness). Rows marked
 -- [RED] failed against the revision-12 build (dev @ 9a04c6a6) before this round's
 -- source change; the others are admit twins, guards and positive controls.
-module Rev14Spec (spec) where
+module Rev14Spec
+  ( spec
+    -- helpers shared with Rev15Spec
+  , x, nowMsIO, hour, ping, sc, getAt, echoGrant, registerGrant, configureGrant, requestGrant
+  , revokeGrant, treeGetGrant, delegateGrant, tok, clientTok, callBy, registerReq, registerUnder
+  , grantAt, runApp, revokeTok, policyEntry, clientHex, requestMint, stc, handshakeTok, hasGrant
+  ) where
 
 import qualified Data.ByteString as BS
 import Data.IORef (readIORef)
@@ -41,7 +47,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), dispatch, newConn, ownGrantVerdict)
+import EntityCore.Peer (Conn (..), Peer (..), dispatch, newConn)
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
 import PeerHarness
@@ -344,25 +350,9 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
 
   -- ── B4 ────────────────────────────────────────────────────────────────────
   describe "B4 the readers check parent (S-7 is_revoked, S-8 validity)" $ do
-    it "[RED] register under a token, revoke the token: the handler's next dispatch is 403 capability_revoked (501 before)" $ do
-      h <- newH False
-      let pair@(t, _) = clientTok h [registerGrant] []
-      registerUnder h pair [] "b4r" Nothing `shouldReturn` (200, Nothing)
-      -- Positive control, the token NOT carried: the parent resolves from what
-      -- register persisted (B5); the handler has no body, so 501.
-      runApp h "b4r" `shouldReturn` (501, Just "unsupported_operation")
-      revokeTok h t `shouldReturn` (200, Nothing)
-      runApp h "b4r" `shouldReturn` (403, Just "capability_revoked")
-
-    it "[RED] register under a token that expires: past expires_at + S, the handler grant reads capability_expired; before it, valid" $ do
-      h <- newH False
-      now <- nowMsIO
-      let e = now + hour
-      registerUnder h (clientTok h [registerGrant] [(VText "expires_at", VUInt e)]) [] "b4e" Nothing `shouldReturn` (200, Nothing)
-      let code v = either Just (const Nothing) v
-      (code <$> ownGrantVerdict (hPeer h) now "app/b4e") `shouldReturn` Nothing
-      (code <$> ownGrantVerdict (hPeer h) (e + Cap.skewS) "app/b4e") `shouldReturn` Just "capability_expired"
-
+    -- The two handler-grant rows that stood here (revoked parent -> capability_revoked,
+    -- expired -> capability_expired) are superseded by landed 0.8.3.26 §6.8 (every
+    -- failing check is 403 permission_denied) and moved to Rev15Spec R2.
     it "a peer-registered grant failing presence / signature stays permission_denied (landed section 6.8)" $ do
       h <- newH True
       unbindAt h "system/capability/grants/system/validate/echo"
@@ -374,7 +364,7 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       sc <$> callAs h pair [] "system/capability" "configure" (policyEntry (clientHex h) [echoGrant] []) Nothing `shouldReturn` (200, Nothing)
       stc <$> requestMint h [echoGrant] `shouldReturn` (200, Nothing)
       revokeTok h t `shouldReturn` (200, Nothing)
-      -- the exact entry is no entry: default (the discovery floor) is the ceiling
+      -- the exact entry still matches and grants nothing (0.8.3.26 §6.2)
       stc <$> requestMint h [echoGrant] `shouldReturn` (403, Just "scope_exceeds_authority")
 
     it "[RED] the handshake: an entry whose parent is revoked contributes nothing to the minted token" $ do
@@ -385,7 +375,7 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       revokeTok h t `shouldReturn` (200, Nothing)
       handshakeTok h (hClient h) >>= (`shouldSatisfy` not . hasGrant echoGrant)
 
-    it "[RED] an expired entry, or one whose parent does not resolve, is no entry" $ do
+    it "[RED] an expired entry, or one whose parent does not resolve, grants nothing" $ do
       h <- newH False
       bindAt h ("system/capability/policy/" <> clientHex h) (policyEntry (clientHex h) [echoGrant] [(VText "expires_at", VUInt 2)])
       stc <$> requestMint h [echoGrant] `shouldReturn` (403, Just "scope_exceeds_authority")

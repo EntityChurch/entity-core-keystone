@@ -231,9 +231,7 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3.24` is the newest vendored**, unreleased `dev` text: the fold of the post-`.23`
-proposal at rev 2, which arch HOLDS core at. M1 was built to `.23` plus rev 1 and is swept to `.24` by
-`SWEEP-RECIPE-proposal-post-23-rev1-to-0.8.3.24.md` (rev 2 was NOT a no-op for M1, whatever the fold packet said); the other 41 catch up to `.24`, not to `.23`. `v0.8.3` is the released `0.8.2.32` text
+spec snapshot — **`v0.8.3.26` is the newest vendored**, unreleased `dev` text: `.25` (never vendored) plus the fold of the post-`.25` proposal A at revision 15 — the encrypted session. M1 is built to revision 14 of that proposal on top of `.24` and owes revision 15's rulings and the session; the other 41 catch up to `.26`, not to `.24`. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
 **`0.8.3.24` on the 5 M1 rows, `0.8.2.31` on 29 and `0.8.2.25` on 12** (`spec_pin` per peer, counts

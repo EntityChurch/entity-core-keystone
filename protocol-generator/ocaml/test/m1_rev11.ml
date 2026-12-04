@@ -174,11 +174,13 @@ let d ~check =
   check "D6 ... and that marker revokes l2" (Capability.is_revoked ~local_peer:lp ~store:p.Peer.store l2 (inc base));
   row ~check "D6 tree:put under system/capability/withdrawals/ by a covering token -> 200"
     (put "system/capability/withdrawals/x" (token_of all_grants)) ok200;
-  row ~check "D6 unregister at a pattern under revocations/ by a covering token -> 200 (the guard is gone)"
+  (* Landed section 6.2 (0.8.3.26): a path holding no system/handler answers 404
+     not_registered and nothing is unbound -- unregister never removes a marker. *)
+  row ~check "D6 unregister at a pattern under revocations/ by a covering token -> 404 not_registered"
     (wire p oc ~by:o ~uri:"system/handler" ~op:"unregister" ~params:Wire.empty_params
        ~target:("system/handler/system/capability/revocations/" ^ Model.hex l2.Model.hash) ~cap_h:ocap.Model.hash
-       [ ocap; ocaps; l.Identity.peer_entity ]) ok200;
-  check "D6 ... the marker was unbound" (at p (marker_path p l2.Model.hash) = None);
+       [ ocap; ocaps; l.Identity.peer_entity ]) (404, "not_registered");
+  check "D6 ... the marker is still bound" (at p (marker_path p l2.Model.hash) <> None);
   row ~check "D6 unregister by a token that does not cover that pattern -> 403 capability_denied"
     (wire p oc ~by:o ~uri:"system/handler" ~op:"unregister" ~params:Wire.empty_params
        ~target:("system/handler/system/capability/revocations/" ^ Model.hex l1.Model.hash) ~cap_h:narrow.Model.hash

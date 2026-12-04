@@ -160,7 +160,16 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #  1423 = 1417 + 6 (2026-10-12, revision 14 B1: system/tree's own grant is [] and its /*/*
 #         get+put is its max_scope = serve bound; test/m1_rev14.ml B1). Red first:
 #         "selftest: 5 of 1423 FAILED" (the tree declaring /*/* as its own grant).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1423}"
+#  1493 = 1423 + 70 (2026-10-13, M1 to landed 0.8.3.26; test/m1_rev15.ml): R1 15 (a dead
+#         policy entry still matches and grants nothing), R2 13 (a failing handler grant is
+#         403 permission_denied), R3 14 (unregister off a system/handler: 404
+#         not_registered), R4 8 (no empty grant stored), R5 4, R6 5, R7 5, R9 6. Re-pointed,
+#         count unchanged: R-d 6e, m1_rev14 B4/B5, m1_rev11 D6.
+#         Red first: "selftest: 28 of 1493 FAILED".
+#  1499 = 1493 + 6 (2026-10-13, section 4.4 0.8.3.26; test/m1_rev15.ml R1L): a dead matched
+#         entry's handshake token takes its ttl_ms, never its expires_at.
+#         Red first: "selftest: 1 of 1499 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1499}"
 
 core() {
   local out

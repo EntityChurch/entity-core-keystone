@@ -525,16 +525,11 @@ public actor Peer {
         // `permission_denied`, never 501. This peer did no validation at all until
         // 2026-10-01; the grant's signature was already bound by `installHandler` and
         // `registerHandler`, so landing it refused nothing that was valid.
-        let ownGrant: Entity
-        switch await checkOwnGrant(pattern: handlerPatternRel) {
-        case .valid(let g): ownGrant = g
-        case .invalid:
+        // A grant minted at a caller's request is read with its `parent` link's validity and
+        // revocation (§6.2 0.8.3.26, *Mints at a caller's request* rule 3); that link failing
+        // is a check the grant fails, so it too is `permission_denied` (§6.8 0.8.3.26).
+        guard let ownGrant = await validateOwnGrant(pattern: handlerPatternRel) else {
             return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
-        case .refused(let code):
-            // S-15 rule 3: a grant minted at a caller's request is read with its `parent`
-            // link's validity and revocation (S-8 / S-7) — 403 capability_expired /
-            // capability_not_yet_valid / capability_revoked (K-38).
-            return (try? errorResponse(requestID: reqID, status: 403, code: code)) ?? fallbackError()
         }
 
         // §6.3 serve_bound (0.8.3.2), carried in the context beside the caller's
@@ -557,63 +552,47 @@ public actor Peer {
     /// hash) · SIGNATURE (the `system/signature/{hex(grant hash)}` binding names the grant
     /// and the local signer, and its bytes verify against the local key) · TEMPORAL
     /// validity (CAP-6a representability first, then `not_before` / `expires_at`).
-    /// "A grant that fails any check is treated identically to a missing grant" — `nil`.
+    ///
+    /// For a grant minted at a CALLER's request — the one that carries `parent` (§6.2
+    /// 0.8.3.26, *Mints at a caller's request* rule 3) — "checks that link's validity and
+    /// revocation (§5.1, §5.5)": §5.5's validity predicate over the grant and its parent
+    /// link, then `is_revoked` over the grant, which walks `parent` through durable state
+    /// (`register` persisted it) and reads an unresolvable link as revoked. NO §5.5 chain
+    /// linkage is run across `parent` ("`parent` here is not a §5.5 chain link"): the
+    /// grant's granter is this peer and the parent's grantee is the registrant.
+    ///
+    /// "A grant that fails any check is treated identically to a missing grant" (§6.8
+    /// 0.8.3.26) — `nil`, which dispatch answers 403 `permission_denied`, the parent link's
+    /// failure included.
     func validateOwnGrant(pattern: String) async -> Entity? {
-        if case .valid(let g) = await checkOwnGrant(pattern: pattern) { return g }
-        return nil
-    }
-
-    /// The outcome of reading a handler's own grant at dispatch.
-    enum OwnGrantCheck {
-        case valid(Entity)
-        /// §6.8's "treated identically to a missing grant" — 403 permission_denied.
-        case invalid
-        /// S-15 rule 3 on a grant that carries `parent` — the S-8 / S-7 code.
-        case refused(String)
-    }
-
-    /// §6.8's checks (above), then — for a grant minted at a CALLER's request, the one that
-    /// carries `parent` (revision 14 S-15 rule 3) — "checks that link's validity and
-    /// revocation (S-7, S-8)": S-8's predicate over the grant and its parent link (403
-    /// `capability_expired` / `capability_not_yet_valid`), then S-7's `is_revoked` over the
-    /// grant, which walks `parent` through DURABLE state (B5 persisted it) and reads an
-    /// unresolvable link as revoked (403 `capability_revoked`). NO §5.5 chain linkage is run
-    /// across `parent`: the grant's granter is this peer and the parent's grantee is the
-    /// registrant, so linkage would always fail (rule 3 names validity and revocation only).
-    /// A grant with no `parent` — the peer's own — is judged by §6.8 alone, as landed:
-    /// its own time fields failing is `permission_denied`.
-    func checkOwnGrant(pattern: String) async -> OwnGrantCheck {
         let local = identity.identityHash
         guard let g = await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)),
-              g.type == "system/capability/token", let gh = g.contentHash else { return .invalid }
-        guard let granter = g.data.bytesAt("granter"), granter.elementsEqual(local) else { return .invalid }
+              g.type == "system/capability/token", let gh = g.contentHash else { return nil }
+        guard let granter = g.data.bytesAt("granter"), granter.elementsEqual(local) else { return nil }
         guard let sig = await store.getAt(path: "/" + localPeerID + "/system/signature/" + Hex.encode(gh)),
-              sig.type == "system/signature" else { return .invalid }
+              sig.type == "system/signature" else { return nil }
         // The binding must NAME this grant: a genuine local signature over some OTHER
         // entity, bound at this grant's path, verifies cryptographically and proves
         // nothing about the grant.
-        guard let target = sig.data.bytesAt("target"), target.elementsEqual(gh) else { return .invalid }
-        guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(local) else { return .invalid }
-        guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return .invalid }
-        guard Capability.temporalFieldsRepresentable(g) else { return .invalid }
+        guard let target = sig.data.bytesAt("target"), target.elementsEqual(gh) else { return nil }
+        guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(local) else { return nil }
+        guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return nil }
+        guard Capability.temporalFieldsRepresentable(g) else { return nil }
         let now = nowMillis()
         if let parentHash = g.data.bytesAt("parent") {
-            // The grant's END is its own `expires_at` (= the parent's); its START is not its
-            // `created_at`, which is the registration instant and may lie after an `expires_at`
-            // a caller's token reached only within the skew S. The parent link carries the
-            // interval (S-8 over the parent, below). ⚠ The text does not say which start a
-            // minted grant's interval takes; reading `created_at` made such a grant an empty
-            // interval — expired at birth — which no sentence asks for.
-            if let code = Capability.validity(start: g.data.uintAt("not_before"), end: g.data.uintAt("expires_at"),
-                                              f: now).code { return .refused(code) }
-            guard let parent = await store.getByHash(parentHash) else { return .refused("capability_revoked") }
-            if let code = Capability.linkValidity(parent, now: now).code { return .refused(code) }
-            if await isRevoked(cap: g, capHash: gh, snapshot: [:]) { return .refused("capability_revoked") }
-            return .valid(g)
+            // The grant's END is its own `expires_at` (= the parent's); its START is carried
+            // by the parent link (§5.5's predicate over the parent, below), not by the
+            // grant's `created_at`, the registration instant.
+            guard Capability.validity(start: g.data.uintAt("not_before"), end: g.data.uintAt("expires_at"),
+                                      f: now) == .valid else { return nil }
+            guard let parent = await store.getByHash(parentHash) else { return nil }
+            guard Capability.linkValidity(parent, now: now) == .valid else { return nil }
+            if await isRevoked(cap: g, capHash: gh, snapshot: [:]) { return nil }
+            return g
         }
-        if let nb = g.data.uintAt("not_before"), now < nb { return .invalid }
-        if let ea = g.data.uintAt("expires_at"), ea < now { return .invalid }
-        return .valid(g)
+        if let nb = g.data.uintAt("not_before"), now < nb { return nil }
+        if let ea = g.data.uintAt("expires_at"), ea < now { return nil }
+        return g
     }
 
     /// Row 2 (§6.8) for a built-in's OWN write: `system/tree:put` on `path` (canonical) under
@@ -720,7 +699,7 @@ public actor Peer {
         // presented token; rev 14's B5 `persistAuthority` (register/configure) stores it,
         // and the census's security.capability_not_in_included then answered 200.
         // Durable-state resolution stays only where B4 reads it: a handler grant's or a
-        // policy entry's `parent` (`checkOwnGrant`). StoreHeldCapabilityTests gates this.
+        // policy entry's `parent` (`validateOwnGrant`). StoreHeldCapabilityTests gates this.
         guard let cap = env.included(capHash) else { return .authzDeny(code: "capability_denied") }
         // B5 (post-0.8.3.25 rev 8, kept by revision 11): the LEAF link's `grantee` is
         // compared with the request's `author` BY HASH, BEFORE ANY RESOLUTION. A

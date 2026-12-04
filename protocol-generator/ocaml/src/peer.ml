@@ -167,12 +167,11 @@ let seed_entry_grants (t : t) (e : Model.entity) : Cbor.t list =
   else if String.equal e.typ "system/capability/policy-entry" then grants_of ()
   else []
 
-(* S-15 rule 3 at the reader (revision 14, B4): "a mint under an entry (`request`, the
-   handshake) refuses an expired or revoked entry as no entry". An entry is USABLE when it
-   is valid now by S-8's predicate (its interval has no start; its end is the expires_at
-   configure set) and, when it carries a `parent`, that link resolves from DURABLE state
-   (configure persisted it, S-10), is itself valid now (S-8), and S-7's is_revoked over
-   the entry walks clean. An unresolvable parent is revoked (S-7). *)
+(* §6.2 "Mints at a caller's request" rule 3 at the reader (0.8.3.26): an entry is LIVE
+   when it is valid now by §5.6's predicate (its interval has no start; its end is the
+   expires_at configure set) and, when it carries a `parent`, that link resolves from
+   DURABLE state (configure persisted it), is itself valid now, and §5.1's is_revoked over
+   the entry walks clean. An unresolvable parent is revoked. *)
 let entry_usable (t : t) (e : Model.entity) : bool =
   Capability.temporal_now e = `Valid
   &&
@@ -186,29 +185,47 @@ let entry_usable (t : t) (e : Model.entity) : bool =
           && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e []))
 
 (* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. The ONE
-   matcher: the handshake (§6.9a) and `capability:request` (§6.2 steps 2-4, F1 of the
-   revision-11 fix-up) both call it. An entry that is not [entry_usable] is NO ENTRY
-   (revision 14 S-15), so resolution continues to the next form, as it would had the entry
-   never been written -- the text says "as no entry" and does not say "and suppress the
-   fallback", which an empty entry does by existing. *)
+   matcher: the handshake (§6.9a) and `capability:request` (§6.2 steps 2-4) both call it.
+   An entry MATCHES by being bound, live or not: §6.2 configure (0.8.3.26) "An entry that
+   is expired, or whose parent is expired or revoked, still matches and grants nothing:
+   it suppresses the fallback ... exactly as an entry with empty grants does".
+   [policy_entry_bound] is where a dead entry grants nothing. *)
 let matched_policy_entry (t : t) ~(remote_hash : string) ~(remote_peer_id : string option) : Model.entity option =
   let base = "/" ^ t.local_peer ^ "/system/capability/policy/" in
-  let usable path = match Store.get_at t.store ~path with Some e when entry_usable t e -> Some e | _ -> None in
-  match usable (base ^ Model.hex remote_hash) with
+  let bound path = Store.get_at t.store ~path in
+  match bound (base ^ Model.hex remote_hash) with
   | Some e -> Some e
   | None -> (
-      match Option.bind remote_peer_id (fun pid -> usable (base ^ pid)) with
+      match Option.bind remote_peer_id (fun pid -> bound (base ^ pid)) with
       | Some e -> Some e
-      | None -> usable (base ^ "default"))
+      | None -> bound (base ^ "default"))
 
 (* The matched entry's (grants, ttl_ms, expires_at): a policy-entry's scope template, its
-   duration and -- revision 14 S-15 -- the absolute bound configure set from its caller's
-   token; or a (signature-verified) seed token's grants with no duration and no bound. *)
+   duration and the absolute bound configure set from its caller's token (§6.2 "Mints at a
+   caller's request" rule 2); or a (signature-verified) seed token's grants with no
+   duration and no bound. A matched entry that is not [entry_usable] grants nothing:
+   ([], None, None) -- §6.2 configure (0.8.3.26), "still matches and grants nothing". This
+   is [capability:request]'s ceiling; the handshake's lifetime is [handshake_entry_bound]. *)
 let policy_entry_bound (t : t) (e : Model.entity) : Cbor.t list * int64 option * int64 option =
   let is_entry = String.equal e.Model.typ "system/capability/policy-entry" in
-  ( seed_entry_grants t e,
-    (if is_entry then Model.uint_field e "ttl_ms" else None),
-    if is_entry then Model.uint_field e "expires_at" else None )
+  if not (entry_usable t e) then ([], None, None)
+  else
+    ( seed_entry_grants t e,
+      (if is_entry then Model.uint_field e "ttl_ms" else None),
+      if is_entry then Model.uint_field e "expires_at" else None )
+
+(* The handshake mint's (grants, ttl_ms, expires_at) under a matched entry -- §4.4
+   (0.8.3.26): "A handshake mint's lifetime is its policy entry's": the token carries the
+   entry's `ttl_ms` whenever an entry matched, live or dead ("What the floor alone grants
+   is minted as above"); the entry's `expires_at` caps it only under a LIVE entry (§6.2
+   configure, "A mint under a LIVE entry ... no later than the entry's"). A dead entry
+   grants nothing. *)
+let handshake_entry_bound (t : t) (e : Model.entity) : Cbor.t list * int64 option * int64 option =
+  if entry_usable t e then policy_entry_bound t e
+  else
+    ( [],
+      (if String.equal e.Model.typ "system/capability/policy-entry" then Model.uint_field e "ttl_ms" else None),
+      None )
 
 (* §6.9a authenticate-time derivation: the matched entry's scope UNIONed with the §4.4
    discovery floor (v7.62 §8), and -- B2 (S-7, restated by revision 11) -- the LIFETIME
@@ -216,12 +233,13 @@ let policy_entry_bound (t : t) (e : Model.entity) : Cbor.t list * int64 option *
    tokens minted under the entry, now reaching the handshake too), converted against the
    token's own created_at (§5.6 rule 1; rule 2: 0 is expire-immediately; rule 3: an
    unrepresentable sum contributes no bound). No `ttl_ms`, or no entry matched (the floor
-   alone) -> no expires_at: the floor's forced expiry is NOT built. *)
+   alone) -> no expires_at: the floor's forced expiry is NOT built. A dead matched entry
+   still gives its `ttl_ms`, never its `expires_at` ([handshake_entry_bound], §4.4 0.8.3.26). *)
 let derive_seed_grants (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string)
     : Cbor.t list * int64 option * int64 option =
   let entry = matched_policy_entry t ~remote_hash:remote_peer.Model.hash ~remote_peer_id:(Some remote_peer_id) in
   let floor = discovery_floor () in
-  let policy_grants, ttl, entry_exp = match entry with None -> ([], None, None) | Some e -> policy_entry_bound t e in
+  let policy_grants, ttl, entry_exp = match entry with None -> ([], None, None) | Some e -> handshake_entry_bound t e in
   ((if policy_grants = [] then floor else floor @ policy_grants), ttl, entry_exp)
 
 let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
@@ -958,36 +976,25 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
      3. Signature. The signature at the §3.5 pointer system/signature/{hex(hash)} names
                    this grant and the local signer, and verifies.
         (CAP-6a: a present but unrepresentable temporal field is malformed.)
-        Any of these -> 403 permission_denied: no credential, so no check can run.
-     4. Validity -- S-8's ONE predicate (revision 14: "A capability or link: start =
-        not_before if present else created_at; end = expires_at"), with its codes: 403
-        capability_expired / capability_not_yet_valid. UNTIL 2026-10-12 this was an exact
-        `now <= expires_at` test answering permission_denied, landed §6.8's "a grant that
-        fails any check is treated identically to a missing grant"; revision 14's K-38
-        ("register under a token that expires -> after it, 403 capability_expired") and
-        S-8's single predicate decide the temporal arm instead. Recorded in the report.
-     5. S-15 rule 3: a grant minted at a caller's request carries `parent` (the caller's
-        presented capability), and "whatever reads it -- dispatch reading a handler's
-        grant -- checks that link's validity and revocation (S-7, S-8)": the parent
-        resolves from DURABLE state (register persisted it, S-10) or the grant is revoked
-        (S-7: an unresolvable link is revoked); the parent is valid now (S-8 codes); and
-        S-7's is_revoked over the grant walks every link above it -> 403
-        capability_revoked. NO §5.5 chain linkage is run across `parent`: the grant's
-        granter is the local peer and its parent's grantee is the caller, so linkage would
-        always fail (revision 14 rule 3 asks validity and revocation only).
-   There is NO fallback to the caller's capability -- the substitution §6.8 forbids. *)
+     4. Validity. §5.6's predicate over the grant (start = not_before if present else
+        created_at; end = expires_at): "not_before and expires_at (if present) are within
+        range".
+     5. Its parent. §6.2 "Mints at a caller's request" rule 3 (0.8.3.26): a grant minted
+        at a caller's request carries `parent` (the caller's presented capability), and
+        "whatever reads it -- dispatch reading a handler's grant -- checks that link's
+        validity and revocation (§5.1, §5.5)": the parent resolves from DURABLE state
+        (register persisted it; an unresolvable link is revoked), the parent is valid now,
+        and §5.1's is_revoked over the grant walks every link above it clean. "parent here
+        is not a §5.5 chain link: no linkage is checked across it."
+   §6.8: "A grant that fails any check is treated identically to a missing grant:
+   dispatch MUST return 403 permission_denied" -- every arm above, 1 to 5, answers that one
+   code. There is NO fallback to the caller's capability -- the substitution §6.8 forbids. *)
 let own_grant_verdict (t : t) (pattern : string) : (Model.entity, outcome) result =
   let pd () = Error (err 403 "permission_denied" ~message:("handler grant missing or invalid: " ^ pattern)) in
-  let temporal (e : Model.entity) =
-    match Capability.temporal_now e with
-    | `Expired -> Some (err 403 "capability_expired")
-    | `Not_yet_valid -> Some (err 403 "capability_not_yet_valid")
-    | `Valid -> None
-  in
   match Store.get_at t.store ~path:(Capability.grant_path_for ~local_peer:t.local_peer pattern) with
   | None -> pd ()
   | Some g when not (String.equal g.Model.typ "system/capability/token") -> pd ()
-  | Some g -> (
+  | Some g ->
       let authority = Model.bytes_field g "granter" = Some t.identity.identity_hash in
       let signature =
         match Store.get_at t.store ~path:("/" ^ t.local_peer ^ "/system/signature/" ^ Model.hex g.Model.hash) with
@@ -998,23 +1005,20 @@ let own_grant_verdict (t : t) (pattern : string) : (Model.entity, outcome) resul
             && Identity.verify_signature sgn t.identity.peer_entity
         | None -> false
       in
-      if not (authority && signature && Capability.temporal_fields_representable g) then pd ()
-      else
-        match temporal g with
-        | Some o -> Error o
-        | None -> (
-            match Model.bytes_field g "parent" with
-            | None -> Ok g
-            | Some ph -> (
-                match Store.get_by_hash t.store ph with
-                | None -> Error (err 403 "capability_revoked" ~message:"handler grant: its parent does not resolve")
-                | Some parent -> (
-                    match temporal parent with
-                    | Some o -> Error o
-                    | None ->
-                        if Capability.is_revoked ~local_peer:t.local_peer ~store:t.store g [] then
-                          Error (err 403 "capability_revoked")
-                        else Ok g))))
+      let parent_ok () =
+        match Model.bytes_field g "parent" with
+        | None -> true
+        | Some ph -> (
+            match Store.get_by_hash t.store ph with
+            | None -> false
+            | Some parent ->
+                Capability.temporal_now parent = `Valid
+                && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store g []))
+      in
+      if authority && signature && Capability.temporal_fields_representable g
+         && Capability.temporal_now g = `Valid && parent_ok ()
+      then Ok g
+      else pd ()
 
 (* The validated grant, or none -- the shape the conformance handlers' tests read. *)
 let validate_own_grant (t : t) (pattern : string) : Model.entity option =
@@ -1212,7 +1216,7 @@ let within_caller (t : t) (cap : Model.entity) (grants : Cbor.t list) : bool =
    non-empty request (CAP-2's ceiling reading). `delegate` passes none. *)
 (* [?holder] is `delegate` (landed section 6.2): the handler "validates ... that the caller
    holds the parent directly (`parent.grantee == caller's authenticated identity`), and
-   that grants are a proper subset of parent's". With [~holder:caller] the [?parent] link
+   that grants are a subset of parent's" (non-strict: equal is admitted). With [~holder:caller] the [?parent] link
    is resolved through the request's view and must name the caller as grantee -- else 403
    capability_denied (the default authorization code; landed text names none) -- and the
    PARENT LINK, not the caller's presented capability, is the bound the child's grants and
@@ -1407,6 +1411,14 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                        there can grant (the analysis, section 3). *)
                     | None when (match caller_cap with Some cap -> not (within_caller t cap gs) | None -> false) ->
                         err 403 "scope_exceeds_authority"
+                    (* §6.2 "Mints at a caller's request" rule 2 (0.8.3.26): the entry
+                       carries the caller's expires_at; one not later than the mint time is
+                       an entry already empty -- refused 403 capability_expired, nothing
+                       written. *)
+                    | None when (match Option.bind caller_cap (fun cap -> Model.uint_field cap "expires_at") with
+                                 | Some e -> Int64.unsigned_compare e (now_ms ()) <= 0
+                                 | None -> false) ->
+                        err 403 "capability_expired" ~message:"configure: the entry would be empty (expires_at not after the mint time)"
                     | None -> (
                         (* Revision 14 S-15 rules 2 and 3: the entry carries the caller's
                            token's expires_at (none if it has none) and the token's content
@@ -1531,9 +1543,16 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
             | _, Some (Cbor.Array l) -> l
             | _ -> []
           in
+          (* §6.2 "Mints at a caller's request" rule 2 (0.8.3.26): the grant's expires_at
+             is the presented capability's; a mint whose expires_at would not be later
+             than its created_at (the mint time, sampled once here) is refused 403
+             capability_expired -- "a peer never stores a grant that is already empty". *)
+          let created = now_ms () in
           match caller_cap with
           | Some cap when not (within_caller t cap grant_scope) ->
               err 403 "scope_exceeds_authority" ~message:("register: the handler's grant exceeds the caller's capability: " ^ pattern)
+          | Some cap when (match Model.uint_field cap "expires_at" with Some e -> Int64.unsigned_compare e created <= 0 | None -> false) ->
+              err 403 "capability_expired" ~message:("register: the grant would be empty (expires_at not after created_at): " ^ pattern)
           | _ ->
           let interface_rel = "system/handler/" ^ pattern in
           let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
@@ -1562,7 +1581,7 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
              the peer; the peer's own registrations carry neither. *)
           let expires_at = Option.bind caller_cap (fun c -> Model.uint_field c "expires_at") in
           let parent = Option.map (fun (c : Model.entity) -> c.Model.hash) caller_cap in
-          let token, sgn = mint_token t ~grantee_hash:t.identity.identity_hash ?parent ?expires_at ~grants:grant_scope () in
+          let token, sgn = mint_token t ~grantee_hash:t.identity.identity_hash ?parent ~created_at:created ?expires_at ~grants:grant_scope () in
           let types =
             match Model.field req "types" with
             | Some (Cbor.Map kvs) -> List.filter_map (fun (k, v) -> match k with Cbor.Text tn -> Some (tn, v) | _ -> None) kvs
@@ -1603,20 +1622,24 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
    interface and the grant at system/capability/grants/{pattern}. IT REMOVES NO
    SIGNATURE: a signature is not authority (markers are, S-7), and a verified signature
    binding is never displaced (S-10). Installed types are left in place (A-OC-009).
-   D6 (2026-10-11): the guard that refused a pattern under revocations/ or withdrawals/
-   is DELETED -- what unregister may unbind is decided by the
-   caller's capability, like every write. *)
+   §6.2 (0.8.3.26): "A path that holds no system/handler entity answers 404
+   not_registered and nothing is unbound: unregister never removes a revocation marker
+   or a policy entry." The pattern path is read first; anything but a system/handler
+   there -- nothing, a marker, a policy entry -- is 404 and no path is touched. *)
 let unregister (t : t) (exec : Model.entity) : outcome =
   match register_pattern exec with
   | Error e -> e
   | Ok pattern ->
       let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
+      match Store.get_at t.store ~path:(abs pattern) with
+      | Some e when String.equal e.Model.typ "system/handler" -> (
       let paths = [ abs ("system/capability/grants/" ^ pattern); abs pattern; abs ("system/handler/" ^ pattern) ] in
       match own_writes t ~pattern:"system/handler" paths with
       | Some refusal -> refusal
       | None ->
           List.iter (fun path -> Store.unbind t.store ~path) paths;
-          ok Wire.empty_params
+          ok Wire.empty_params)
+      | _ -> err 404 "not_registered" ~message:("unregister: no system/handler at " ^ pattern)
 
 let handlers_handler (t : t) ?caller_cap ?included (exec : Model.entity) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in

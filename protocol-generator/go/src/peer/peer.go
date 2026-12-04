@@ -238,6 +238,9 @@ func (p *Peer) mintTokenAt(createdAt uint64, granteeHash []byte, grants cbor.Val
 // both §6.9a.0 shapes: a cap token (detached-signature — verify the sig at the
 // §3.5 pointer) or a policy-entry.
 func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
+	if !p.policyEntryLive(e) {
+		return valList(), true // §6.2 0.8.3.26: a dead entry matches and grants nothing
+	}
 	switch e.Type {
 	case "system/capability/token":
 		sigPath := "/" + p.localPeer + "/system/signature/" + hexOf(e.Hash)
@@ -255,6 +258,16 @@ func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
 	return cbor.Value{}, false
 }
 
+// policyEntryLive is §6.2 *Mints at a caller's request* rule 3 at the reader (0.8.3.26):
+// a policy entry is live unless it is expired or its `parent` walk is expired, revoked
+// or unresolvable (storedAuthorityVerdict — validity and is_revoked, never §5.5
+// linkage). A dead entry still matches; it grants nothing and contributes no lifetime
+// term. Only a policy-entry carries `expires_at`/`parent`; a token-shaped seed entry is
+// read by seedEntryGrants' own signature check.
+func (p *Peer) policyEntryLive(e Entity) bool {
+	return e.Type != "system/capability/policy-entry" || p.storedAuthorityVerdict(e) == VerdictAllow
+}
+
 // matchedPolicyEntry is §6.2's resolution for a remote identity: exact match on its
 // hex system/peer hash, then its Base58 peer-id (the pre-contact form), then `default`.
 // An entry that matches suppresses the fallback even when its grants are empty.
@@ -265,14 +278,10 @@ func (p *Peer) matchedPolicyEntry(remotePeer Entity, remotePeerID string) (Entit
 			continue // an unresolved peer-id form: that key does not exist
 		}
 		if e, ok := p.store.GetAt(base + key); ok {
-			// Revision 14 S-15 (B4): "a mint under an entry refuses an expired or
-			// revoked entry as no entry" — read as removal (CAP-3): resolution falls
-			// through to the next form, then `default`, then none. The entry's own
-			// interval and its `parent` walk (validity, is_revoked) decide it. Only a
-			// policy-entry carries either; a token-shaped seed entry is unaffected.
-			if e.Type == "system/capability/policy-entry" && p.storedAuthorityVerdict(e) != VerdictAllow {
-				continue
-			}
+			// §6.2 `configure` (0.8.3.26): an entry that is expired, or whose `parent`
+			// is expired or revoked, STILL MATCHES and grants nothing — it suppresses
+			// the fallback exactly as an empty entry does. Whether it is live is the
+			// reader's question (policyEntryLive), never resolution's.
 			return e, true
 		}
 	}
@@ -765,8 +774,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// and BEFORE the handler step, for every handler: "a missing grant is never
 	// passed over" (§9.1). A request failing both the grant and the body is
 	// permission_denied, never 501.
-	// Revision 14 S-15 rule 3 (K-38): a grant minted at a caller's request is read with
-	// its `parent` — expired → capability_expired, revoked → capability_revoked.
+	// §6.2 rule 3 / §6.8 (0.8.3.26): a grant minted at a caller's request is read with
+	// its `parent`; any failure, the parent's included, is 403 permission_denied.
 	ownGrant, code := p.validateOwnGrantCode(pattern)
 	if code != "" {
 		return errOutcome(403, code, "")

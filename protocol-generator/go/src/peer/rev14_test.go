@@ -324,7 +324,7 @@ func TestRev14ConfigureIsAttenuatedFromTheToken(t *testing.T) {
 
 // ── B4 / B6 / K-38 · the readers check `parent` ────────────────────────────
 
-func TestRev14RevokingTheRegistrantTokenRevokesTheHandler(t *testing.T) {
+func TestRev14RevokingTheRegistrantTokenDeniesTheHandler(t *testing.T) {
 	f := newRG(t)
 	p := f.p
 	inc := make(Included)
@@ -334,10 +334,10 @@ func TestRev14RevokingTheRegistrantTokenRevokesTheHandler(t *testing.T) {
 	r4Expect(t, r14Register(p, f.y, reg.Hash, "h", &in, inc), 200, "", "register under reg")
 	r4Expect(t, r14Call(p, f.x, other.Hash, "h", inc), 501, "unsupported_operation", "antecedent: the grant validates (no body)")
 	r4Expect(t, r4Dispatch(p, f.y, reg.Hash, reg.Hash, inc), 200, "", "Y revokes reg")
-	r4Expect(t, r14Call(p, f.x, other.Hash, "h", inc), 403, "capability_revoked", "K-38: the handler's grant, its parent revoked")
+	r4Expect(t, r14Call(p, f.x, other.Hash, "h", inc), 403, "permission_denied", "§6.8: the handler's grant, its parent revoked, is a missing grant")
 }
 
-func TestRev14AnExpiredRegistrantTokenExpiresTheHandler(t *testing.T) {
+func TestRev14AnExpiredRegistrantTokenDeniesTheHandler(t *testing.T) {
 	f := newRG(t)
 	p := f.p
 	inc := make(Included)
@@ -346,7 +346,7 @@ func TestRev14AnExpiredRegistrantTokenExpiresTheHandler(t *testing.T) {
 	r4Expect(t, r14Register(p, f.y, reg.Hash, "h", nil, inc), 200, "", "register under an expiring token")
 	r4Expect(t, r14Call(p, f.x, other.Hash, "h", inc), 501, "unsupported_operation", "antecedent: before expiry")
 	r14Clock(t, 7_200_000)
-	r4Expect(t, r14Call(p, f.x, other.Hash, "h", inc), 403, "capability_expired", "K-38: after the registrant's token expired")
+	r4Expect(t, r14Call(p, f.x, other.Hash, "h", inc), 403, "permission_denied", "§6.8: after the registrant's token expired, a missing grant")
 }
 
 // The parent walk is is_revoked's and S-8's — never §5.5 linkage: the handler grant's
@@ -364,7 +364,7 @@ func TestRev14HandlerGrantParentWalkIsNotLinkage(t *testing.T) {
 	}
 	r4Expect(t, r14Call(p, c.f.x, other.Hash, "h", call), 501, "unsupported_operation", "a grant whose parent's grantee is Z, not the local peer, is valid")
 	c.revoke(p.identity, c.l1) // the peer's own revoke of an intermediate link
-	r4Expect(t, r14Call(p, c.f.x, other.Hash, "h", call), 403, "capability_revoked", "an intermediate link of the parent revoked")
+	r4Expect(t, r14Call(p, c.f.x, other.Hash, "h", call), 403, "permission_denied", "an intermediate link of the parent revoked (§6.8: a missing grant)")
 }
 
 func TestRev14RevokingTheConfigurerTokenVoidsTheEntry(t *testing.T) {
@@ -421,7 +421,7 @@ func TestRev14EntryExpiryCapsAndEndsTheMint(t *testing.T) {
 		t.Error("the handshake token outlives the entry")
 	}
 	r14Clock(t, 7_200_000)
-	r4Expect(t, r14Request(p, k, kCap.Hash, kInc, appGet), 403, "scope_exceeds_authority", "an expired entry is no entry")
+	r4Expect(t, r14Request(p, k, kCap.Hash, kInc, appGet), 403, "scope_exceeds_authority", "an expired entry still matches and grants nothing")
 }
 
 // ── B5 · persist what verifying it later needs ─────────────────────────────
@@ -582,7 +582,9 @@ func TestRev14DelegateHoldsTheParentAndIsBoundedByIt(t *testing.T) {
 // Rev 14 S-15 *Raw writes*: no content check on a raw tree:put to policy/, grants/ or
 // revocations/ under an ordinary covering grant; unbinding a marker restores what it
 // revoked ("write authority over revocations/ is authority to restore anything
-// revoked"). (unregister removes no signature: TestS10RegisterBindsVerifiedGrantSignature-
+// revoked"). §6.2 `unregister` (0.8.3.26) is not that route — it answers 404
+// not_registered at a marker's path — so the unbind here is a peer-level write; the
+// wire has no delete. (unregister removes no signature: TestS10RegisterBindsVerifiedGrantSignature-
 // AndUnregisterKeepsIt. Revocation at every link, no supports_revocation opt-out:
 // TestS7IntermediateLink — the opt-out has no spelling in this peer.)
 func TestRev14RawWritesAndMarkerUnbindRestores(t *testing.T) {
@@ -598,6 +600,8 @@ func TestRev14RawWritesAndMarkerUnbindRestores(t *testing.T) {
 	rel := "system/capability/revocations/" + hexOf(c.l2.Hash)
 	exec := MakeExecute("r14", "/"+p.localPeer+"/system/handler", "unregister", EmptyParams(),
 		withAuthor(c.f.y.IdentityHash()), withCapability(wide.Hash), withResource(ResourceTarget("system/handler/"+rel)))
-	r4Expect(t, r4Run(p, exec, c.inc, c.f.y), 200, "", "unbind the marker")
+	r4Expect(t, r4Run(p, exec, c.inc, c.f.y), 404, "not_registered", "unregister is not a route to the marker")
+	r4Expect(t, r56Get(p, c.z, c.l2.Hash, c.inc), 403, "capability_revoked", "l2 still revoked")
+	p.store.Unbind("/" + p.localPeer + "/" + rel)
 	r56Served(t, r56Get(p, c.z, c.l2.Hash, c.inc), "unbinding the marker restores l2")
 }

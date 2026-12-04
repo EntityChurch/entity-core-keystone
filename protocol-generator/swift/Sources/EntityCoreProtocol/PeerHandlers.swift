@@ -278,11 +278,9 @@ extension Peer {
     /// written by `configure` was never consulted at the handshake) and no token carried
     /// `expires_at`.
     func mintAuthenticateGrant(requestID: String, remoteIdentityHash: [UInt8], remotePeerID: String) async -> BuiltEntity {
-        let entry = await matchedPolicyEntry(identityHashHex: Hex.encode(remoteIdentityHash), peerID: remotePeerID)
+        let matched = await matchedPolicyEntry(identityHashHex: Hex.encode(remoteIdentityHash), peerID: remotePeerID)
         var grantValues = SeedPolicy.discoveryFloor.map { $0.toValue() }
-        if let entry, let g = entry.data.arrayAt("grants"), Capability.mintReadabilityRefusal(g) == nil {
-            grantValues += g
-        }
+        grantValues += policyGrants(matched) ?? []
         let createdAt = nowMillis()
         var fields: [(String, CBORValue)] = [
             ("grants", .array(grantValues)),
@@ -290,11 +288,9 @@ extension Peer {
             ("grantee", .bytes(remoteIdentityHash)),
             ("created_at", .uint(createdAt)),
         ]
-        // The entry's `ttl_ms` (B2, rev 11) and, for an entry `configure` wrote at a caller's
-        // request, the entry's own `expires_at` (revision 14 S-15: "its token's `expires_at`
-        // is no later than the entry's") — the earlier of the two.
-        if let exp = Capability.minDefined([Capability.addTTL(createdAt, entry?.data.uintAt("ttl_ms")),
-                                            entry?.data.uintAt("expires_at")]) {
+        // The entry's `ttl_ms` and, for a live entry `configure` wrote at a caller's request,
+        // the entry's own `expires_at` (§4.4 0.8.3.26) — the earlier of the two.
+        if let exp = Capability.minDefined(policyLifetimeTerms(matched, createdAt: createdAt)) {
             fields.append(("expires_at", .uint(exp)))
         }
         // Mint a token granted TO the remote identity, rooted at our authority.
@@ -313,22 +309,43 @@ extension Peer {
         return resp
     }
 
-    /// The policy entry the handshake consults (landed §4.4 / §6.2 baseline surface, the
-    /// v7.64 dual-form lookup): exact by identity-hash hex, then by Base58 peer-id, then
-    /// `default`. `nil` = none (the floor only). Also `request`'s step 2 (F1); there a
-    /// caller whose peer-id is not derivable here (`nil`) matches by hex, then `default`.
+    /// The policy entry a mint consults (§4.4 / §6.2 *Resolution*, the dual-form lookup):
+    /// exact by identity-hash hex, then by Base58 peer-id, then `default`. `nil` = none (the
+    /// floor only). Also `request`'s step 2; there a caller whose peer-id is not derivable
+    /// here (`nil`) matches by hex, then `default`.
     ///
-    /// Revision 14 S-15 (rev-14 M1 round, B4b): "a mint under an entry (`request`, the
-    /// handshake, `renew`) refuses an expired or revoked entry as no entry". An entry that is
-    /// not LIVE (`entryIsLive`) is read as if it were not written — the lookup goes on to the
-    /// next key, as for any absent entry. ⚠ The text does not say whether a dead exact entry
-    /// still suppresses the `default` fallback; "as no entry" is read literally (it does not).
-    func matchedPolicyEntry(identityHashHex: String, peerID: String?) async -> Entity? {
+    /// `live` is `entryIsLive`. An entry MATCHES by existing, live or not: "An entry that is
+    /// expired, or whose `parent` is expired or revoked, still matches and grants nothing: it
+    /// suppresses the fallback … exactly as an entry with empty `grants` does" (§6.2
+    /// `configure`, 0.8.3.26). The lookup never skips a bound entry to reach `default`.
+    func matchedPolicyEntry(identityHashHex: String, peerID: String?) async -> (entry: Entity, live: Bool)? {
         let prefix = "/" + localPeerID + "/system/capability/policy/"
         for key in [identityHashHex, peerID, "default"].compactMap({ $0 }) {
-            if let e = await store.getAt(path: prefix + key), await entryIsLive(e) { return e }
+            if let e = await store.getAt(path: prefix + key) { return (e, await entryIsLive(e)) }
         }
         return nil
+    }
+
+    /// The grants a matched entry contributes to a mint (§6.2 0.8.3.26): its `grants` when
+    /// live and readable; NONE when dead ("still matches and grants nothing") or unreadable
+    /// (fail closed).
+    func policyGrants(_ m: (entry: Entity, live: Bool)?) -> [CBORValue]? {
+        guard let m else { return nil }
+        guard m.live, let g = m.entry.data.arrayAt("grants"), Capability.mintReadabilityRefusal(g) == nil else { return [] }
+        return g
+    }
+
+    /// The lifetime terms a matched entry puts on a mint (§4.4 *A handshake mint's lifetime
+    /// is its policy entry's*, §6.2 `configure`, 0.8.3.26): `created_at + ttl_ms`, and the
+    /// entry's own `expires_at`. A DEAD entry grants nothing, and its `expires_at` is not
+    /// applied: it lies in the past (or bounds a parent that no longer holds), and applying
+    /// it would mint the floor already expired — CAP-2: an entry "does not revoke the SHOULD
+    /// floor". Its `ttl_ms` still applies (the text is silent; see the report).
+    func policyLifetimeTerms(_ m: (entry: Entity, live: Bool)?, createdAt: UInt64) -> [UInt64?] {
+        guard let m else { return [] }
+        var t: [UInt64?] = [Capability.addTTL(createdAt, m.entry.data.uintAt("ttl_ms"))]
+        if m.live { t.append(m.entry.data.uintAt("expires_at")) }
+        return t
     }
 
     /// An entry is live unless its own `expires_at` has passed (S-8's predicate, no start),

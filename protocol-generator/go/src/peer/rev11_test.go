@@ -194,14 +194,17 @@ func TestRev11FormerlyReservedPathsAreOrdinary(t *testing.T) {
 		r4Expect(t, r11Put(p, c.f.y, wide.Hash, rel, junk, c.inc), 200, "", "a covering token writes "+rel)
 		r4Expect(t, r11Put(p, c.f.y, narrow.Hash, rel, junk, c.inc), 403, "capability_denied", "a token not covering "+rel)
 	}
-	// A marker is unbound by unregister for a caller whose token covers it.
+	// §6.2 `unregister` (0.8.3.26): a path holding no system/handler answers 404
+	// not_registered and nothing is unbound — unregister never removes a marker, even
+	// for a caller whose token covers the path. (Inverted in place 2026-10-13: it was
+	// 200, the marker unbound.)
 	r4Expect(t, r4Dispatch(p, c.z, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "antecedent: Z revokes l2")
 	rel := "system/capability/revocations/" + hexOf(c.l2.Hash)
 	exec := MakeExecute("r11", "/"+p.localPeer+"/system/handler", "unregister", EmptyParams(),
 		withAuthor(c.f.y.IdentityHash()), withCapability(wide.Hash), withResource(ResourceTarget("system/handler/"+rel)))
-	r4Expect(t, r4Run(p, exec, c.inc, c.f.y), 200, "", "unregister at a marker path, by a covering token")
-	if _, ok := p.store.GetAt("/" + p.localPeer + "/" + rel); ok {
-		t.Error("the token covered the path; the write it grants was not made")
+	r4Expect(t, r4Run(p, exec, c.inc, c.f.y), 404, "not_registered", "unregister at a marker path, by a covering token")
+	if _, ok := p.store.GetAt("/" + p.localPeer + "/" + rel); !ok {
+		t.Error("unregister unbound a revocation marker")
 	}
 	// (system/peer/revocations/ — revision 12, S-9 withdrawn — is an ordinary write with
 	// no verify-before-bind: TestRev12PeerSubtreeIsAnOrdinaryWrite.)

@@ -212,16 +212,21 @@ seedEntryGrants p e
 -- floor alone: no forced expiry is built), when the entry carries none, or when the
 -- entry is the token-shaped seed (it has no @ttl_ms@ field).
 --
--- B4 (revision 14 S-15): also the matched entry's @expires_at@, a ceiling on the
--- minted token; an expired or revoked entry is no entry ('matchPolicyEntry').
+-- §4.4 (0.8.3.26): "A handshake mint's lifetime is its policy entry's." An entry
+-- that is expired, or whose @parent@ is expired or revoked, "still matches and
+-- grants nothing" ('matchPolicyEntry'): it suppresses @default@, and "what the
+-- floor alone grants is minted as above" — so the matched entry's @ttl_ms@ applies
+-- whether the entry is live or dead. Its @expires_at@ is a ceiling only for "a mint
+-- under a LIVE entry" (§6.2 configure), so a dead entry's is not applied.
 deriveSeedGrants :: Peer -> Word64 -> Entity -> Text -> IO ([Value], Maybe Word64, Maybe Word64)
 deriveSeedGrants p now remotePeer remotePeerId = do
-  mEntry <- matchPolicyEntry p now (entHash remotePeer) (Just remotePeerId)
-  policyGrants <- maybe (pure []) (seedEntryGrants p) mEntry
+  matched <- matchPolicyEntry p now (entHash remotePeer) (Just remotePeerId)
+  let mLive = case matched of Just (e, True) -> Just e; _ -> Nothing
+  policyGrants <- maybe (pure []) (seedEntryGrants p) mLive
   pure
     ( if null policyGrants then discoveryFloor else discoveryFloor ++ policyGrants
-    , mEntry >>= policyEntryTtl
-    , mEntry >>= policyEntryExpiry
+    , fst <$> matched >>= policyEntryTtl
+    , mLive >>= policyEntryExpiry
     )
 
 -- | §6.2 "Resolution: exact-match-or-default-fallback" — the ONE entry-matching
@@ -231,29 +236,29 @@ deriveSeedGrants p now remotePeer remotePeerId = do
 -- caller has no policy entry). A matching entry suppresses the fallback even when
 -- its grants are empty.
 --
--- B4 (revision 14 S-15 rule 3): "A mint under an entry (request, the handshake,
--- renew) refuses an expired or revoked entry as no entry". An entry that is not
--- live ('entryLive') is skipped as if unbound, and resolution goes on to the next
--- form. NOTE (reported, not decided here): for @request@ the entry is a CEILING, so
--- skipping a dead exact entry when no @default@ is bound leaves the mint bounded by
--- the caller's token alone — "no entry" read literally.
-matchPolicyEntry :: Peer -> Word64 -> ByteString -> Maybe Text -> IO (Maybe Entity)
+-- §6.2 (0.8.3.26): "An entry that is expired, or whose @parent@ is expired or
+-- revoked, still matches and grants nothing: it suppresses the fallback exactly as
+-- an entry with empty @grants@ does, so a restriction never lapses into
+-- @default@." Resolution therefore stops at the first BOUND entry; the 'Bool' is
+-- whether it is live ('entryLive'). A reader treats a dead entry as granting
+-- nothing — never as unbound.
+matchPolicyEntry :: Peer -> Word64 -> ByteString -> Maybe Text -> IO (Maybe (Entity, Bool))
 matchPolicyEntry p now identityHash mPeerId = do
   let base = "/" <> peerLocal p <> "/system/capability/policy/"
-      live path = do
+      at path = do
         me <- Store.getAt (peerStore p) path
         case me of
           Just e -> do
             ok' <- entryLive p now e
-            pure (if ok' then Just e else Nothing)
+            pure (Just (e, ok'))
           Nothing -> pure Nothing
   firstJustM
-    ( [live (base <> hexOf identityHash)]
-        ++ [live (base <> pid) | Just pid <- [mPeerId]]
-        ++ [live (base <> "default")]
+    ( [at (base <> hexOf identityHash)]
+        ++ [at (base <> pid) | Just pid <- [mPeerId]]
+        ++ [at (base <> "default")]
     )
 
--- | Is a policy entry live at @now@ (revision 14 S-15 rule 3)? Its own
+-- | Is a policy entry live at @now@ (§6.2 Mints at a caller's request, rule 3)? Its own
 -- @expires_at@ by S-8's predicate (@now < expires_at + S@), and — when it carries a
 -- @parent@ — that link's validity and S-7's @is_revoked@ over it, against DURABLE
 -- state (the store and the marker set; @configure@ persisted the chain, B5). A
@@ -605,8 +610,8 @@ connectHandler p conn exec included = do
                 kh = entHash remotePeer
             -- success: mint the §4.4 / §6.9a initial cap from the declared seed
             -- policy (UNION discovery floor), looked up by the (canonical) id,
-            -- with the matched entry's ttl_ms as its lifetime (B2). (Revision 12
-            -- withdrew S-9: nothing here asks whether the key is "revoked".)
+            -- with the matched entry's ttl_ms as its lifetime, live or dead, and a
+            -- live entry's expires_at as its ceiling (§4.4, 0.8.3.26).
             t <- nowMs
             (grants, ttl, entryExp) <- deriveSeedGrants p t remotePeer claimed
             (token, sgn) <- handshakeMintCapped p t kh grants ttl entryExp
@@ -1172,9 +1177,9 @@ policyPatternRefusal pp
 -- always for @delegate@.
 --
 -- @bound@ is the authority the mint is attenuated from: the caller's PRESENTED
--- capability for @request@, the PARENT LINK for @delegate@ (B9, landed §6.2: "grants
--- are a proper subset of parent's"). Its @expires_at@ is a MIN_DEFINED term either
--- way.
+-- capability for @request@, the PARENT LINK for @delegate@ (§6.2 / §3.6 delegate:
+-- "grants are a subset of parent's" — ⊆, so a child equal to its parent is
+-- admitted). Its @expires_at@ is a MIN_DEFINED term either way.
 mintBounded :: Peer -> Maybe Entity -> Maybe ([Value], Maybe Word64, Maybe Word64) -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
 mintBounded _ _ _ reqGrants _ _ _
   | Just o <- mintReadabilityRefusal reqGrants = pure o
@@ -1217,6 +1222,12 @@ coveredByCaller :: Peer -> Maybe Entity -> [Value] -> Bool
 coveredByCaller p callerCap reqGrants = case callerCap of
   Nothing -> False
   Just cap -> coveredBy p (grantsOfToken cap) reqGrants
+
+-- | §6.2 Mints at a caller's request, rule 2 (0.8.3.26): the mint's @expires_at@
+-- is the presented capability's, and it must be later than the mint time @t@
+-- (its @created_at@). A presented capability with no @expires_at@ imposes none.
+mintOutlivesNow :: Word64 -> Maybe Entity -> Bool
+mintOutlivesNow t callerCap = maybe True (> t) (callerCap >>= (`uintField` "expires_at"))
 
 -- | Every requested grant is covered by some grant of @parentGrants@ (§5.2
 -- @matches_scope@ per grant pair). An empty request is covered by anything; a
@@ -1261,21 +1272,24 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
       Nothing -> pure (errOc 403 "capability_denied")
       Just _ | Just o <- grantsFieldRefusal params -> pure o
       Just granteeHash -> do
-        -- F1: the matched policy entry for the caller's identity (exact hex, its
-        -- Base58 peer-id resolved through the request's view, else default). B4:
-        -- an expired or revoked entry is no entry, and the entry's expires_at caps
-        -- the token.
+        -- §6.2 request step 2: the matched policy entry for the caller's identity
+        -- (exact hex, its Base58 peer-id resolved through the request's view, else
+        -- default). §6.2 (0.8.3.26): a live entry's expires_at caps the token; an
+        -- entry that is expired, or whose parent is expired or revoked, still
+        -- matches and grants nothing — its ceiling is EMPTY, so default is not
+        -- consulted and every non-empty request is 403 scope_exceeds_authority.
         t <- nowMs
-        mEntry <- matchPolicyEntry p t granteeHash (resolve granteeHash >>= peerIdOf)
-        policy <- case mEntry of
+        matched <- matchPolicyEntry p t granteeHash (resolve granteeHash >>= peerIdOf)
+        policy <- case matched of
           Nothing -> pure Nothing
-          Just e -> do
+          Just (_, False) -> pure (Just ([], Nothing, Nothing))
+          Just (e, True) -> do
             eg <- seedEntryGrants p e
             pure (Just (eg, policyEntryTtl e, policyEntryExpiry e))
         mintBounded p callerCap policy (reqGrantsOf params) (reqTtlOf params) granteeHash Nothing
     -- B9, landed §6.2 / §3.6 delegate-request: same-peer-only (501 otherwise); "the
     -- caller holds the parent directly (parent.grantee == caller's authenticated
-    -- identity)"; "grants are a proper subset of parent's". The parent resolves
+    -- identity)"; "grants are a subset of parent's" (⊆). The parent resolves
     -- through the request's view; one that does not, or is not a token, or whose
     -- grantee is not the author, is 403 capability_denied (the caller does not hold
     -- it — the text names no code). The child is bounded by the PARENT LINK, not by
@@ -1346,6 +1360,13 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                   -- covered by anything (landed CAP-2: the withdrawal form).
                   | not (coveredByCaller p callerCap (reqGrantsOf params)) -> pure (errOc 403 "scope_exceeds_authority")
                 Just prm -> do
+                 t <- nowMs
+                 -- §6.2 Mints at a caller's request, rule 2 (0.8.3.26): an entry whose
+                 -- expires_at would not be later than the mint time is refused 403
+                 -- capability_expired, and nothing is written.
+                 if not (mintOutlivesNow t callerCap)
+                 then pure (errOc 403 "capability_expired")
+                 else do
                   let path = "/" <> peerLocal p <> "/system/capability/policy/" <> pp
                       -- B3 (S-15 rules 2-3): the PEER sets expires_at (the presented
                       -- capability's; none if it has none) and parent (its content
@@ -1501,11 +1522,17 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
                 _ -> []
           -- S-15 rule 1: the handler's grant ⊆ the registrant's presented
           -- capability, by request's subset test — before anything is written.
+          t <- nowMs
           if not (coveredByCaller p callerCap grantScope)
             then pure (errOc 403 "scope_exceeds_authority")
+            -- §6.2 Mints at a caller's request, rule 2 (0.8.3.26): "A mint whose
+            -- expires_at would not be later than its created_at (the mint time) is
+            -- refused, 403 capability_expired; a peer never stores a grant that is
+            -- already empty." Nothing is written.
+            else if not (mintOutlivesNow t callerCap)
+            then pure (errOc 403 "capability_expired")
             else do
-            -- S-15 rules 2-3: expires_at and parent from the presented capability.
-            t <- nowMs
+            -- rules 2-3: expires_at and parent from the presented capability.
             let (token, sgn) =
                   mintTokenAt p t (idIdentityHash (peerIdentity p)) (entHash <$> callerCap)
                     (callerCap >>= (`uintField` "expires_at")) grantScope
@@ -1562,7 +1589,13 @@ unregisterHandler p ownGrant exec = case registerPattern exec of
   Right pattern -> do
     let absPath = absPathOf p
         paths = [absPath ("system/capability/grants/" <> pattern), absPath pattern, absPath ("system/handler/" <> pattern)]
-    if not (all (ownCovers p ownGrant) paths)
+    registered <- maybe False ((== "system/handler") . entType) <$> Store.getAt (peerStore p) (absPath pattern)
+    -- §6.2 unregister (0.8.3.26): "A path that holds no system/handler entity
+    -- answers 404 not_registered and nothing is unbound: unregister never removes a
+    -- revocation marker or a policy entry." Decided before anything else is read.
+    if not registered
+      then pure (errOc 404 "not_registered")
+      else if not (all (ownCovers p ownGrant) paths)
       then pure (errMsg 403 "capability_denied" "handlers handler: own grant does not cover the write")
       else do
         mapM_ (Store.unbind (peerStore p)) paths
@@ -1862,18 +1895,16 @@ serveBound p pattern = do
 -- dispatch MUST return 403 @permission_denied@ (§3.3)" — the 'Left' code, never a
 -- fallback to the caller's capability.
 --
--- B4 (revision 14 S-15 rule 3): a grant carrying @parent@ was minted at a caller's
--- request, and "whatever reads it — dispatch reading a handler's grant — checks
--- that link's validity and revocation (S-7, S-8). Revoking the caller's token
--- revokes what it minted." For such a grant the temporal check and the new ones
--- answer with S-7 / S-8's codes, as K-38 drives them: the grant or its parent
--- expired → @capability_expired@, not yet valid → @capability_not_yet_valid@, a
--- parent that does not resolve or S-7's @is_revoked@ over the grant (which walks
--- @parent@) → @capability_revoked@. (Landed §6.8 assigns permission_denied to
--- every failure; the text does not say which code a failing S-15 bound takes —
--- reported.) A grant with no parent — the peer's own — keeps landed §6.8 whole.
--- §5.5 chain LINKAGE is not run across @parent@: the grant's granter is the local
--- peer and its parent's grantee is the caller.
+-- §6.2 Mints at a caller's request, rule 3 (0.8.3.26): a grant carrying @parent@
+-- was minted at a caller's request, and "dispatch reading a handler's grant —
+-- checks that link's validity and revocation (§5.1, §5.5). Revoking the caller's
+-- token revokes what it minted." So beyond §6.8's four checks such a grant fails
+-- when its @parent@ does not resolve, is not valid now, or when @is_revoked@ over
+-- the grant (which walks @parent@) holds. Every failure is §6.8's: "A grant that
+-- fails any check is treated identically to a missing grant" — 403
+-- @permission_denied@. "@parent@ here is not a §5.5 chain link: no linkage is
+-- checked across it" — the grant's granter is the local peer and its parent's
+-- grantee is the caller.
 validateOwnGrant :: Peer -> Word64 -> Resolver -> (ByteString -> Bool) -> Text -> IO (Either Text Entity)
 validateOwnGrant p now resolve revoked pattern = do
   let local = idIdentityHash (peerIdentity p)
@@ -1889,26 +1920,18 @@ validateOwnGrant p now resolve revoked pattern = do
                     && bytesField sgn "signer" == Just local
                     && verifySignature sgn (idPeerEntity (peerIdentity p))
                 Nothing -> False
-              validityCode v = case v of
-                Cap.Valid -> Nothing
-                Cap.Expired -> Just "capability_expired"
-                Cap.NotYetValid -> Just "capability_not_yet_valid"
-                Cap.Unrepresentable -> Just "permission_denied"
+              valid e = Cap.validityAt now e == Cap.Valid
+              -- rule 3: the parent resolves, is valid now, and is_revoked over the
+              -- grant (walking parent) does not hold. An unresolvable parent fails.
+              parentOk = case bytesField g "parent" of
+                Nothing -> True
+                Just ph -> case resolve ph of
+                  Nothing -> False
+                  Just par -> valid par && not (Cap.isRevoked revoked resolve g)
           pure $
-            if not sigOk
-              then Left "permission_denied"
-              else case bytesField g "parent" of
-                -- S-8: the one validity predicate (CAP-6a first, inside it).
-                Nothing -> if Cap.validityAt now g == Cap.Valid then Right g else Left "permission_denied"
-                Just ph -> case validityCode (Cap.validityAt now g) of
-                  Just code -> Left code
-                  Nothing -> case resolve ph of
-                    Nothing -> Left "capability_revoked" -- S-7: an unresolvable link is revoked
-                    Just par -> case validityCode (Cap.validityAt now par) of
-                      Just code -> Left code
-                      Nothing
-                        | Cap.isRevoked revoked resolve g -> Left "capability_revoked"
-                        | otherwise -> Right g
+            if sigOk && valid g && parentOk
+              then Right g
+              else Left "permission_denied"
     _ -> pure (Left "permission_denied")
 
 -- | 'validateOwnGrant' against durable state (the store and the marker set), at

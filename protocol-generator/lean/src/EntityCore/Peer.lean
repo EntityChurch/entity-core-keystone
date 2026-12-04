@@ -348,22 +348,21 @@ def ownWriteOk (peer : Peer) (pattern path : String) : IO Bool := do
 def ownWriteRefusal (path : String) : Outcome :=
   err 403 "capability_denied" (some s!"the handler's own grant does not cover {path}")
 
-/-- S-15 rule 3 at a READER: `parent` (a presented capability's content hash, recorded by
-`register` or `configure`) is resolved through DURABLE state and checked for S-8 validity and
-S-7 revocation (`isRevoked` walks every link above it; an unresolvable link is revoked). NOT
-§5.5 chain linkage: the reader's subject (a handler grant, granted by the local peer, or a
-policy entry) is not a delegation link of `parent`, so linkage would always fail.
-`none` = valid; otherwise the refusal code. -/
-def parentRefusal (peer : Peer) (ph : ByteArray) (now : UInt64) : IO (Option String) := do
+/-- §6.2 0.8.3.26 *Mints at a caller's request* rule 3 at a READER: `parent` (a presented
+capability's content hash, recorded by `register` or `configure`) is resolved through DURABLE
+state and checked for validity (§5.1) and revocation (§5.5: `isRevoked` walks every link above
+it; an unresolvable link is revoked). "`parent` here is not a §5.5 chain link: no linkage is
+checked across it." `true` = the link is valid and unrevoked. The reader decides what a failure
+means: dispatch treats the grant as missing (§6.8, 403 `permission_denied`); a mint treats the
+entry as matching and granting nothing (§6.2 `configure`). -/
+def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
   match ← EntityCore.Store.getByHash peer.store ph with
-  | none => pure (some "capability_revoked")
+  | none => pure false
   | some p =>
-    if !EntityCore.Capability.temporalFieldsRepresentable p then pure (some "capability_expired")
+    if !EntityCore.Capability.temporalFieldsRepresentable p then pure false
     else match EntityCore.Capability.linkValidity p now with
-    | .expired => pure (some "capability_expired")
-    | .notYetValid => pure (some "capability_not_yet_valid")
-    | .valid =>
-      if ← isRevoked peer durableEnv p then pure (some "capability_revoked") else pure none
+    | .valid => pure !(← isRevoked peer durableEnv p)
+    | _ => pure false
 
 /-- B5 (rev 14 S-15 + S-10): "a handler that stores authority for later persists exactly what
 verifying it later needs — each link, each link's verified signature, and the `system/peer`
@@ -401,12 +400,11 @@ def persistAuthority (peer : Peer) (writer : String) (env : Envelope) (cap : Ent
               if ← ownWriteOk peer writer slot then
                 let _ ← EntityCore.Store.bindChecked peer.store slot sg [sp]
 
-/-- S-15 (post-0.8.3.25 rev 14), `configure`'s half of rule 2 and 3 at the READER: "a mint
-under an entry (`request`, the handshake, `renew`) refuses an expired or revoked entry as no
-entry". An entry is live iff its `expires_at` (set by `configure` from the caller's token) is
-not passed — S-8's predicate with no start, at this peer's `now` and skew — and its `parent`
-(the caller's token) passes `parentRefusal`: S-8 validity and S-7 revocation of every link,
-through durable state. An entry the peer wrote itself carries neither and is live. -/
+/-- §6.2 0.8.3.26 `configure`: an entry is live iff its `expires_at` (set by `configure` from
+the caller's token) is not passed — §5.5's predicate with no start, at this peer's `now` and
+skew — and its `parent` (the caller's token) passes `parentValid`, through durable state. An
+entry the peer wrote itself carries neither and is live. A dead entry still MATCHES
+(`matchedPolicyEntryOf`); liveness decides only what it grants. -/
 def policyEntryLive (peer : Peer) (e : Entity) (now : UInt64) : IO Bool := do
   let expOk := match uintField e "expires_at" with
     | some x => EntityCore.Capability.intervalValidity none (some x.toNat) now.toNat
@@ -415,20 +413,32 @@ def policyEntryLive (peer : Peer) (e : Entity) (now : UInt64) : IO Bool := do
   if !expOk then return false
   match bytesField e "parent" with
   | none => pure true
-  | some ph => pure (← parentRefusal peer ph now).isNone
+  | some ph => parentValid peer ph now
+
+/-- §6.2 0.8.3.26 `configure`: "An entry that is expired, or whose `parent` is expired or
+revoked, still matches and grants nothing: it suppresses the fallback exactly as an entry with
+empty `grants` does." This is that entry as a mint reads it: `grants` empty, and no
+`expires_at` bound ("A mint under a LIVE entry ... gives its token an `expires_at` no later than
+the entry's"). Its `ttl_ms` is kept, as an empty entry's is (§4.4 *A handshake mint's lifetime
+is its policy entry's*). -/
+def deadEntryView (e : Entity) : Entity :=
+  make "system/capability/policy-entry" (.map
+    ([(.text "grants", .array [])]
+     ++ (match uintField e "ttl_ms" with | some t => [(.text "ttl_ms", .uint t)] | none => [])))
 
 /-- §6.2's resolution, exact-match-or-`default`-fallback: hex, then Base58, then
 `default`. `none` = no entry matches (the §4.4 floor alone). A bound deletion marker is no
-entry, and so (post-0.8.3.25 rev 14 S-15) is an entry that is expired or whose `parent` is
-revoked or expired (`policyEntryLive`): the lookup falls through to the next form exactly as
-it does past a deletion marker. -/
+entry (removal restores fallback, CAP-3). An entry that is expired, or whose `parent` is
+expired or revoked (`policyEntryLive`), still MATCHES and grants nothing (§6.2 0.8.3.26
+`configure`): it is answered as `deadEntryView`, and the lookup does NOT fall through to
+`default` — a restriction never lapses into `default`. -/
 def matchedPolicyEntryOf (peer : Peer) (keyHash : ByteArray) (peerId : Option String) : IO (Option Entity) := do
   let base := "/" ++ peer.localPeer ++ "/system/capability/policy/"
   let now ← EntityCore.Net.nowMs ()
   let live (o : Option Entity) : IO (Option Entity) := do
     match o.filter (·.typ != "system/deletion-marker") with
     | none => pure none
-    | some e => if ← policyEntryLive peer e now then pure (some e) else pure none
+    | some e => if ← policyEntryLive peer e now then pure (some e) else pure (some (deadEntryView e))
   match ← live (← EntityCore.Store.getAt peer.store (base ++ hex keyHash)) with
   | some e => pure (some e)
   | none =>
@@ -1468,6 +1478,11 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
          pure (err 403 "scope_exceeds_authority" (some "configure: grants exceed the caller's capability"))
        else match params with
             | some p => do
+                -- §6.2 0.8.3.26 rule 2: the entry's `expires_at` (the presented capability's)
+                -- must be later than the mint time; else 403 capability_expired, nothing written.
+                if let some x := callerCap.bind (fun c => uintField c "expires_at") then
+                  if x ≤ (← EntityCore.Net.nowMs ()) then
+                    return err 403 "capability_expired" (some "configure: the presented capability's expires_at is not later than now")
                 let path := "/" ++ peer.localPeer ++ "/system/capability/policy/" ++ pp
                 if !(← ownWriteOk peer "system/capability" path) then return ownWriteRefusal path
                 -- B3 (rev 14 S-15 rules 2-3): the PEER sets `expires_at` (the caller's
@@ -1559,6 +1574,13 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
           | _, _ => []
         if callerCap.isSome && !withinCaller peer callerCap grantScope then
           return err 403 "scope_exceeds_authority" (some "register: the handler's grant exceeds the caller's capability")
+        let now ← EntityCore.Net.nowMs ()
+        -- §6.2 0.8.3.26 rule 2: the grant's `expires_at` (the presented capability's) must be
+        -- later than its `created_at` (now); else 403 capability_expired and nothing is
+        -- written — a peer never stores a grant that is already empty.
+        if let some x := callerCap.bind (fun c => uintField c "expires_at") then
+          if x ≤ now then
+            return err 403 "capability_expired" (some "register: the presented capability's expires_at is not later than now")
         let interfaceRel := "system/handler/" ++ pattern
         let abs (rel : String) : String := "/" ++ peer.localPeer ++ "/" ++ rel
         -- (1) handler manifest at the pattern path
@@ -1572,7 +1594,6 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
         -- signed grant. Rules 2-3 (rev 14 S-15): its `expires_at` is the presented
         -- capability's (none if that has none) and its `parent` the capability's content
         -- hash, both set by the peer; the peer's own registration carries neither.
-        let now ← EntityCore.Net.nowMs ()
         let (token, sgn) := mintTokenAt peer now peer.identity.identityHash
           (callerCap.map (·.hash)) (callerCap.bind (fun c => uintField c "expires_at")) grantScope
         let typeRels : List String := match field req "types" with
@@ -1613,6 +1634,13 @@ def unregister (peer : Peer) (exec : Entity) : IO Outcome := do
     -- displaced (S-10). The landed removal deleted the signature over WHATEVER token
     -- `grants/{pattern}` named, a path anyone holding a capability on it can rebind, so a
     -- rebind then an unregister deleted any token's verified signature.
+    -- §6.2 0.8.3.26: "A path that holds no `system/handler` entity answers `404
+    -- not_registered` and nothing is unbound" — never a revocation marker or a policy entry.
+    let holdsHandler := match ← EntityCore.Store.getAt peer.store (abs pattern) with
+      | some e => e.typ == "system/handler"
+      | none => false
+    if !holdsHandler then
+      return err 404 "not_registered" (some s!"unregister: no system/handler at {pattern}")
     -- B1: an unbind is a write; the handlers handler's own grant must cover each.
     for rel in ["system/capability/grants/" ++ pattern, pattern, "system/handler/" ++ pattern] do
       if !(← ownWriteOk peer "system/handler" (abs rel)) then return ownWriteRefusal (abs rel)
@@ -1910,10 +1938,11 @@ or entity-native (§6.5, 0.8.3.13; §9.1 "a missing grant is never passed over")
 4. temporal validity — CAP-6a representability first, then `not_before`/`expires_at`.
 
 Any failure of 1-4 is treated as a missing grant: dispatch answers 403 `permission_denied`
-(landed §6.8) — never a fallback to the caller's capability. Post-0.8.3.25 rev 14 S-15 adds a
-fifth check, BEFORE 4, for a grant minted at a caller's request: its `parent`'s S-8 validity
-and S-7 revocation, answered with THAT token's code (`capability_expired`,
-`capability_not_yet_valid`, `capability_revoked` — K-38). The `Except` carries the code. -/
+(§6.8) — never a fallback to the caller's capability. A grant minted at a caller's request
+carries `parent`, and dispatch reading the grant checks that link's validity and revocation
+(§6.2 0.8.3.26 *Mints at a caller's request* rule 3, `parentValid`); a grant whose `parent`
+fails is a grant that fails a check, so it too answers 403 `permission_denied` (§6.8). The
+`Except` carries the code. -/
 def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Except String Entity) := do
   match ← EntityCore.Store.getAt peer.store (EntityCore.Capability.grantPathFor peer.localPeer pattern) with
   | none => pure (.error "permission_denied")
@@ -1930,19 +1959,16 @@ def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Exc
       if !named then pure (.error "permission_denied")
       else if !EntityCore.Identity.verifySignature sgn peer.identity.peerEntity then pure (.error "permission_denied")
       else
-        -- S-15 rule 3 (post-0.8.3.25 rev 14): a grant `register` minted at a caller's
-        -- request records the caller's capability as `parent`; dispatch reading the grant
-        -- checks that link's S-8 validity and S-7 revocation (every link above it), through
-        -- DURABLE state, BEFORE the grant's own interval — so a grant whose registrant's token
-        -- has expired or been revoked answers that token's code (K-38). Not chain linkage
-        -- (`parentRefusal`). A grant the peer made itself carries no `parent`.
-        let pr ← match bytesField g "parent" with
-          | some ph => parentRefusal peer ph now
-          | none => pure none
-        match pr with
-        | some code => pure (.error code)
-        | none =>
-          if EntityCore.Capability.temporalOk g now then pure (.ok g) else pure (.error "permission_denied")
+        -- §6.2 0.8.3.26 rule 3: a grant `register` minted at a caller's request records the
+        -- caller's capability as `parent`; dispatch reading the grant checks that link's
+        -- validity and revocation through DURABLE state (`parentValid`, no linkage). A failure
+        -- is a missing grant (§6.8): 403 permission_denied. A grant the peer made itself
+        -- carries no `parent`.
+        let pOk ← match bytesField g "parent" with
+          | some ph => parentValid peer ph now
+          | none => pure true
+        if !pOk then pure (.error "permission_denied")
+        else if EntityCore.Capability.temporalOk g now then pure (.ok g) else pure (.error "permission_denied")
 
 /-- `validateOwnGrantAt` at this peer's clock. -/
 def validateOwnGrant (peer : Peer) (pattern : String) : IO (Except String Entity) := do

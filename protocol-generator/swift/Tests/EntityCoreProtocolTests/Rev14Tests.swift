@@ -387,29 +387,12 @@ final class Rev14Tests: XCTestCase {
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         r = try await run(peer, "app/k38a", rid: "r14-b4c")
         XCTAssertEqual(r.status, 403, "K-38: revoking the token revokes what it minted")
-        XCTAssertEqual(r.code, "capability_revoked")
-    }
-
-    /// BEFORE: the grant carried no expiry, so the handler outlived its registrant's token.
-    func testB4AnExpiringTokenExpiresTheHandler() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let reg = grant("system/handler", "register"), tget = grant("system/tree", "get")
-        // Valid now only by the skew S (30 s): expires_at + S is ~3 s ahead.
-        let exp = now - Capability.SKEW_S_MS + 3_000
-        let (t, tinc) = try rootCap(y, grants: [reg, tget], createdAt: now - 120_000, expiresAt: exp)
-        var r = try await register(peer, by: y, cap: t.hash, included: tinc, pattern: "app/k38b", scope: [tget], rid: "r14-b4d")
-        XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
-        r = try await run(peer, "app/k38b", rid: "r14-b4e")
-        XCTAssertEqual(r.status, 501, "antecedent: still valid (got \(r.code ?? ""))")
-        try await Task.sleep(nanoseconds: 3_500_000_000)
-        r = try await run(peer, "app/k38b", rid: "r14-b4f")
-        XCTAssertEqual(r.status, 403, "K-38: after the token's expiry")
-        XCTAssertEqual(r.code, "capability_expired")
+        XCTAssertEqual(r.code, "permission_denied", "6.8 0.8.3.26: the grant fails a check")
     }
 
     /// BEFORE: an entry was read whatever became of the token that configured it, and the
     /// handshake / request tokens minted under it were not capped by its lifetime.
-    func testB4AnEntryWhoseParentIsRevokedIsNoEntry() async throws {
+    func testB4AnEntryWhoseParentIsRevokedGrantsNothing() async throws {
         let peer = try await Peer(seed: localSeed)
         let cfg = grant("system/capability", "configure"), tget = grant("system/tree", "get")
         let exp = now + 3_600_000
@@ -481,7 +464,7 @@ final class Rev14Tests: XCTestCase {
         XCTAssertEqual(r.status, 200)
         r = try await run(peer, "app/b5", rid: "r14-b5c")
         XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "capability_revoked")
+        XCTAssertEqual(r.code, "permission_denied", "6.8 0.8.3.26: the grant fails a check")
     }
 
     // MARK: - B6 / K-37: a handler that declares no scope reaches nothing

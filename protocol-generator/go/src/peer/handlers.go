@@ -287,6 +287,8 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 // `default`) has `ttl_ms`; `ttl_ms: 0` → `expires_at = created_at` (landed §5.6 rule 2);
 // absent → no `expires_at`; an unrepresentable sum is dropped, never saturated (rule 3).
 // No entry matched (the floor only) → no `expires_at`: there is no forced floor expiry.
+// A matched entry that is dead (§6.2) grants nothing, yet the floor token still takes its
+// `ttl_ms` term; only the entry's own `expires_at` is dropped (§4.4, 0.8.3.26).
 //
 // A handshake never returns a token that is revoked (rev 10): a mint byte-identical to
 // a revoked token (same grantee, grants and millisecond) steps created_at BACK until it
@@ -302,9 +304,17 @@ func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entit
 	for i := 0; ; i++ {
 		var expiresAt *uint64
 		if matched && entry.Type == "system/capability/policy-entry" {
-			// MIN_DEFINED(created_at + ttl_ms, the entry's own expires_at) — revision 14
-			// S-15: a token minted under an entry is no later than the entry.
-			if ex, ok := minDefinedExpiry(term(durationTerm(createdAt, entry, "ttl_ms")), term(entry.Uint("expires_at"))); ok {
+			// §4.4 (0.8.3.26): a handshake mint carries its matched entry's ttl_ms, and
+			// one under an entry carrying expires_at expires no later than the entry.
+			// A dead entry still matches and grants nothing; what the floor alone
+			// grants is "minted as above" — the entry's ttl_ms applies — but the
+			// entry's own expires_at caps a mint only under a LIVE entry (§6.2).
+			// MIN_DEFINED(created_at + ttl_ms, live entry's expires_at).
+			entryExp := term(0, false)
+			if p.policyEntryLive(entry) {
+				entryExp = term(entry.Uint("expires_at"))
+			}
+			if ex, ok := minDefinedExpiry(term(durationTerm(createdAt, entry, "ttl_ms")), entryExp); ok {
 				expiresAt = &ex
 			}
 		}
@@ -799,8 +809,9 @@ type policyCeiling struct {
 }
 
 // mintBound is what a mint's grants must be a subset of: for `request`, the caller's
-// presented capability (§6.2 step 3); for `delegate`, the PARENT LINK (landed §6.2:
-// "grants are a proper subset of parent's"), whose own expiry is a term too.
+// presented capability (§6.2 step 3); for `delegate`, the PARENT LINK (§3.6/§6.2
+// 0.8.3.26: "grants are a subset of parent's" — ⊆, equal admitted), whose own expiry
+// is a term too.
 type mintBound struct {
 	within     func(cbor.Value) bool
 	parentTerm struct {
@@ -836,14 +847,12 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	// escape, and policy withdrawal would have no bounded latency.
 	createdAt := nowMillis()
 	params, _ := paramsEntity(ctx.exec)
-	policyTTL := term(0, false)
-	if ceiling != nil && ceiling.entry.Type == "system/capability/policy-entry" {
+	// §6.2 `configure` (0.8.3.26): a mint under a LIVE entry is no later than the
+	// entry's own expires_at (set by `configure` from its caller's token). A dead entry
+	// grants nothing (its ceiling is empty, requestCeiling) and contributes no term.
+	policyTTL, entryExpiry := term(0, false), term(0, false)
+	if ceiling != nil && ceiling.entry.Type == "system/capability/policy-entry" && p.policyEntryLive(ceiling.entry) {
 		policyTTL = term(durationTerm(createdAt, ceiling.entry, "ttl_ms")) // duration -> absolute
-	}
-	// Revision 14 S-15 (B4): a token minted under a policy entry is no later than the
-	// entry's own expires_at (set by `configure` from its caller's token).
-	entryExpiry := term(0, false)
-	if ceiling != nil && ceiling.entry.Type == "system/capability/policy-entry" {
 		entryExpiry = term(ceiling.entry.Uint("expires_at"))
 	}
 	expiresAt, hasExpiry := minDefinedExpiry(
@@ -919,7 +928,8 @@ func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
 		return errOutcome(501, "unsupported_operation", "delegate: same-peer-only in v1")
 	}
 	// Landed §6.2 `delegate`: "the caller holds the parent directly (`parent.grantee ==
-	// caller's authenticated identity`), and ... grants are a proper subset of parent's".
+	// caller's authenticated identity`), and ... grants are a subset of parent's" (⊆:
+	// grantSubset is non-strict, so a child equal to its parent link is admitted).
 	// The parent resolves through the request's view (S-10); one that does not resolve,
 	// or is not a token, or whose granter frame does not resolve, cannot be held — 403
 	// capability_denied, as is a parent whose grantee is not the caller (by hash). The
@@ -1076,6 +1086,11 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	}
 	if ctx.hasCap {
 		if ex, ok := ctx.callerCap.Uint("expires_at"); ok {
+			// §6.2 rule 2 (0.8.3.26): an entry whose expires_at is not later than the
+			// mint time is refused and not written.
+			if ex <= nowMillis() {
+				return errOutcome(403, "capability_expired", "configure: the presented capability's expires_at is not later than the mint")
+			}
 			pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(ex)))
 		}
 		pairs = append(pairs, cbor.Entry("parent", cbor.Bytes(ctx.callerCap.Hash)))
@@ -1182,13 +1197,19 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	// by the peer. The peer's own registration carries neither.
 	var parentH []byte
 	var expiry *uint64
+	createdAt := nowMillis()
 	if ctx.hasCap {
 		parentH = ctx.callerCap.Hash
 		if ex, ok := ctx.callerCap.Uint("expires_at"); ok {
+			// §6.2 rule 2 (0.8.3.26): a mint whose expires_at is not later than its
+			// created_at is refused — a peer never stores a grant that is already empty.
+			if ex <= createdAt {
+				return errOutcome(403, "capability_expired", "register: the presented capability's expires_at is not later than the mint")
+			}
 			expiry = &ex
 		}
 	}
-	token, sig := p.mintToken(p.identity.IdentityHash(), grantScope, parentH, expiry)
+	token, sig := p.mintTokenAt(createdAt, p.identity.IdentityHash(), grantScope, parentH, expiry)
 
 	// Every path register binds is checked against the handlers handler's own grant
 	// FIRST, so a refusal writes nothing (B1). The presented chain is persisted with it
@@ -1271,6 +1292,12 @@ func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {
 		return bad
 	}
 	abs := func(rel string) string { return "/" + p.localPeer + "/" + rel }
+	// §6.2 `unregister` (0.8.3.26): "a path that holds no `system/handler` entity
+	// answers 404 not_registered and nothing is unbound" — so unregister never removes a
+	// revocation marker or a policy entry.
+	if h, ok := p.store.GetAt(abs(pattern)); !ok || h.Type != "system/handler" {
+		return errOutcome(404, "not_registered", "unregister: no system/handler at "+pattern)
+	}
 	if !p.ownPutAll(ctx, []string{abs("system/capability/grants/" + pattern), abs(pattern), abs("system/handler/" + pattern)}) {
 		return errOutcome(403, "permission_denied", "unregister: outside the handlers handler's own grant")
 	}

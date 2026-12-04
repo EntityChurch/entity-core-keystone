@@ -28,6 +28,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 347 -> 355 (2026-10-13, landed 0.8.3.26's §6.2/§6.8 rulings): +9 Rev15Tests (R1 x2 a dead
+# policy entry still matches and grants nothing; R2 x2 a handler grant whose parent fails is
+# 403 permission_denied; R3 unregister at a non-handler path is 404 not_registered; R4 a mint
+# whose expires_at is not later than created_at is 403 capability_expired; R5 delegate's
+# subset is <=; R6 a persisted token is not a presented capability; R7 parent is not a chain
+# link). -1 DELETED: Rev14Tests.testB4AnExpiringTokenExpiresTheHandler (its fixture, a token
+# valid only by the skew, is now R4's refusal; R2's expiry row replaces it). Changed in place:
+# Rev14 B4/B5 (permission_denied), Rev11 D6's unregister row (404 not_registered). Red first:
+# R1-R4 (6 tests, 27 failures) against the rev-14 tree; R5-R7 green from the start (confirms).
 # RAISED 346 -> 347 (2026-10-12, capability_not_in_included regression): the presented
 # capability is read from `included` only (landed 5.8, rev 14 S-10). StoreHeldCapabilityTests:
 # testStoreHeldNarrowCapReadsInScope (asserted the store route ACCEPTED) is flipped in place to
@@ -204,7 +213,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-347}"
+FLOOR="${SWIFT_TEST_FLOOR:-355}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

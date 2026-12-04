@@ -39,6 +39,7 @@ import qualified Rev56Spec
 import qualified M1Rev11Spec
 import qualified Rev12Spec
 import qualified Rev14Spec
+import qualified Rev15Spec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -95,3 +96,4 @@ main = hspec $ do
   M1Rev11Spec.spec
   Rev12Spec.spec
   Rev14Spec.spec
+  Rev15Spec.spec

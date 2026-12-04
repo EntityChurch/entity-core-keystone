@@ -441,13 +441,13 @@ let r_d ~check =
   rebind_grant p "app/rd/ok" foreign;   (* signed by the LOCAL key: only authority fails *)
   check "R-d row 6d: granter is not the local peer -> 403 permission_denied"
     (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "permission_denied"));
-  (* 6e: expired. PLANT DX: drop the temporal check. RE-POINTED 2026-10-12: the handler
-     grant's validity is S-8's one predicate with S-8's code (proposal revision 14, K-38),
-     no longer landed section 6.8's permission_denied -- see Peer.own_grant_verdict. *)
+  (* 6e: expired. PLANT DX: drop the temporal check. Landed section 6.8 (0.8.3.26): a
+     handler grant that fails any check, its temporal validity included, is a missing
+     grant -- 403 permission_denied (see Peer.own_grant_verdict). *)
   let p = fresh () in
   rebind_grant p "app/rd/ok" (local_grant p ~created_at:1L ~expires_at:2L ());
-  check "R-d row 6e: grant expired -> 403 capability_expired"
-    (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "capability_expired"))
+  check "R-d row 6e: grant expired -> 403 permission_denied"
+    (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "permission_denied"))
 
 (* ── R-e — a Reserved / unsupported code IN AN ADDRESS is refused as a code (§1.2,
       0.8.3.8/.12); an offer list just does not intersect ─────────────────────── *)

@@ -129,7 +129,20 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        ParentIsNoFailOpen); + nineteen in rev14_test.go (X1–X3, B1–B9, K-37/K-38 with
 #        admit twins, the raw-write confirm). Inverted in place, not added:
 #        TestRdExpiredGrantIs{PermissionDenied → CapabilityExpired}.
-FLOOR="${GO_TEST_FLOOR:-231}"
+#  240 = landed 0.8.3.26 (2026-10-13): + nine in rev15_test.go — a dead policy entry
+#        (revoked parent, expired) still matches and grants nothing, default suppressed
+#        at request and handshake; a handler grant with an unresolvable parent is
+#        permission_denied; unregister at a non-handler path is 404 not_registered;
+#        register/configure under an in-skew token is capability_expired; delegate's ⊆
+#        admits equal; a persisted token is no presented capability; a policy entry's
+#        parent is not linkage. Inverted in place, not added: TestRdExpiredGrantIs-
+#        {CapabilityExpired → PermissionDenied}, TestRev14{RevokingTheRegistrantToken-
+#        RevokesTheHandler, AnExpiredRegistrantTokenExpiresTheHandler} → …DeniesTheHandler,
+#        and the unregister arms of TestRev11FormerlyReservedPathsAreOrdinary and
+#        TestRev14RawWritesAndMarkerUnbindRestores (200 → 404 not_registered).
+#  242 = + two §4.4 (0.8.3.26) rows in rev15_test.go: a dead matched entry's ttl_ms still
+#        bounds the handshake floor token; its expires_at does not.
+FLOOR="${GO_TEST_FLOOR:-242}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

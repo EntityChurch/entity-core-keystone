@@ -234,18 +234,17 @@ final class Rev11Tests: XCTestCase {
                           entity: v, rid: "r11-put3")
         XCTAssertEqual(r.status, 403, "a token NOT covering the path is refused by the ordinary check")
         XCTAssertEqual(r.code, "capability_denied")
-        // Rev-14 M1 round (B1): `unregister` naming a marker path is no longer a way to unbind
-        // it. The caller's token covers the call, but the unbinds are the handlers handler's
-        // OWN writes and its declared scope does not reach `system/…` outside its own
-        // subtrees — 403 capability_denied, the marker kept. BEFORE (rev-12 tree): 200 and the
-        // marker unbound, under the default self-grant `{*, *, /*/*}`.
+        // `unregister` naming a marker path is not a way to unbind it: the path holds no
+        // `system/handler` entity, so it answers 404 not_registered and nothing is unbound
+        // (§6.2 0.8.3.26). BEFORE: 403 capability_denied (the handlers handler's own grant);
+        // before that, 200 and the marker unbound.
         let c = try chain()
         r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: c.all)
         XCTAssertEqual(r.status, 200)
         let rel = String(markerPath(c.l2.hash).dropFirst(local.peerID.count + 2))
         r = try await unregister(peer, by: y, cap: wide.hash, included: winc, pattern: rel)
-        XCTAssertEqual(r.status, 403, "the handlers handler's own grant does not reach a marker")
-        XCTAssertEqual(r.code, "capability_denied")
+        XCTAssertEqual(r.status, 404, "a marker's path holds no system/handler")
+        XCTAssertEqual(r.code, "not_registered")
         let still = await peer.store.isBound(path: markerPath(c.l2.hash))
         XCTAssertTrue(still, "the marker is kept")
     }

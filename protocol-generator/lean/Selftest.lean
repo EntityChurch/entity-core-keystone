@@ -5125,8 +5125,10 @@ def m11D6 : IO (List (String × Bool × Bool)) := do
     ("D6 ... and a later revoke binds a marker there again (repeat-revoke never overwrites a LIVE one)", d6rr, true),
     (s!"D6 tree:put under system/capability/withdrawals/ -> 200 (got {d6w})", d6w.1 == 200, true),
     (s!"D6 tree:put under system/peer/successions/ -> 200 (got {d6s})", d6s.1 == 200, true),
-    (s!"D6 unregister at a revocations/ path with a covering token -> 200 (got {d6u})", r4Is d6u 200 "", true),
-    ("D6 ... and it is unbound", !(← m11Bound c.peer markerRel), true) ]
+    -- landed 0.8.3.26 §6.2: a path holding no `system/handler` answers 404 not_registered.
+    (s!"D6 unregister at a revocations/ path with a covering token -> 404 not_registered (got {d6u})",
+      r4Is d6u 404 "not_registered", true),
+    ("D6 ... and nothing is unbound", (← m11Bound c.peer markerRel), true) ]
   pure rows
 
 def m11D8 : IO (List (String × Bool × Bool)) := do
@@ -5666,6 +5668,45 @@ def r14TreeCases : IO (List (String × Bool × Bool)) := do
     (s!"B1 tree: a caller-directed put under the serve bound -> 200 (got {trPut.status})", trPut.status == 200, true),
     (s!"B1 tree: a caller-directed get under the serve bound -> 200 (got {trGet.status})", trGet.status == 200, true) ]
 
+/-- K-38 / B4 expiry — split out of `r14Cases`, whose do-block is at Lean's recursion limit. -/
+def r14ExpiryCases : IO (List (String × Bool × Bool)) := do
+  let S := EntityCore.Capability.SKEW_S_MS
+  let regG := [gV ["system/handler"] ["*"] ["register"], gV ["system/tree"] ["app/*"] ["get"]]
+  let cfgG := [gV ["system/capability"] ["*"] ["configure"], r56EchoG]
+  -- ── K-38 / B4 expiry: a registrant's / configurer's token that EXPIRES ────────────
+  -- The token expires 1.5 s after the mint (§6.2 0.8.3.26 rule 2 refuses a mint whose
+  -- `expires_at` is not later than now, so the fixture can no longer start inside the skew
+  -- window). Expiry is read at a clock past end + S, in-process, rather than by a 32 s sleep;
+  -- R1 in `r15Cases` measures an expired entry and an expired parent over dispatch.
+  let pe ← rdPeer
+  let nowE := (← EntityCore.Net.nowMs ()).toNat
+  let shortEnd := nowE + 1500
+  let later := UInt64.ofNat (shortEnd + S + 1000)
+  let kC := r56Key 142
+  let tShortR ← r14Tok pe clientSelf regG (some shortEnd)
+  let tShortC ← r14Tok pe clientSelf cfgG (some shortEnd)
+  let k38c ← r14Register pe tShortR "app/k38e" (some [gV ["system/tree"] ["app/k38e/*"] ["get"]])
+  let k38d ← r14Configure pe tShortC (hex kC.identityHash) [r56EchoG]
+  let k38now ← EntityCore.Peer.validateOwnGrant pe "app/k38e"
+  let k38e ← EntityCore.Peer.validateOwnGrantAt pe "app/k38e" later
+  let eC ← r14Entry pe (hex kC.identityHash)
+  let liveNow ← match eC with
+    | some e => EntityCore.Peer.policyEntryLive pe e (← EntityCore.Net.nowMs ())
+    | none => pure false
+  let liveLater ← match eC with
+    | some e => EntityCore.Peer.policyEntryLive pe e later
+    | none => pure true
+  let isPD (r : Except String Entity) : Bool := match r with | .error c => c == "permission_denied" | .ok _ => false
+  pure [
+    (s!"K-38 antecedent: register and configure under a token about to expire -> 200 (got {k38c} / {k38d})",
+      r4Is k38c 200 "" && r4Is k38d 200 "", true),
+    ("K-38 admit twin: before the registrant's token expires the handler's grant validates",
+      (match k38now with | .ok _ => true | .error _ => false), true),
+    ("K-38 after the registrant's token expires (past end + S) -> the handler's grant reads 403 permission_denied",
+      isPD k38e, true),
+    ("B4 admit twin: before the configurer's token expires the entry is live", liveNow, true),
+    ("B4 after the configurer's token expires the entry is dead: it matches and grants nothing", liveLater, false) ]
+
 def r14Cases : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
   let sign := EntityCore.Identity.signEntity
@@ -5798,8 +5839,9 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   rows := rows ++ [
     (s!"K-38 admit twin: before the revoke the handler's grant is valid (no body -> 501) (got {k38a})",
       r4Is k38a 501 "unsupported_operation", true),
-    (s!"K-38 revoke the registrant's token -> the handler's next dispatch 403 capability_revoked (got {k38b})",
-      r4Is k38b 403 "capability_revoked", true) ]
+    -- landed 0.8.3.26 §6.8: a handler grant that fails any check is a missing grant.
+    (s!"K-38 revoke the registrant's token -> the handler's next dispatch 403 permission_denied (got {k38b})",
+      r4Is k38b 403 "permission_denied", true) ]
   -- ── B3 / B4 / B5 / K-37 / K-38: configure ─────────────────────────────────────────
   let pc ← rdPeer
   let cfgG := [gV ["system/capability"] ["*"] ["configure"], r56EchoG]
@@ -5866,29 +5908,7 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
     ("B3 the entry's expires_at is the token's", r14ExpIs eB (some (now + hr)), true),
     ("B4 the handshake token under it expires no later than the entry: = the entry's", r14ExpIs tB (some (now + hr)), true),
     (s!"B4 request under it -> 200 (got {m11Ans qB}) with a minted token", qB.1 == 200 && qBtok.isSome, true) ]
-  -- ── K-38 / B4 expiry: a registrant's / configurer's token that EXPIRES ────────────
-  -- The token is valid now (now < end + S) and expired after a 2 s wait (end + S = now + 1.5 s).
-  let pe ← rdPeer
-  let nowE := (← EntityCore.Net.nowMs ()).toNat
-  let shortEnd := nowE - S + 1500
-  let kC := r56Key 142
-  let tShortR ← r14Tok pe clientSelf regG (some shortEnd) (some (nowE - 60000))
-  let tShortC ← r14Tok pe clientSelf cfgG (some shortEnd) (some (nowE - 60000))
-  let k38c ← r14Register pe tShortR "app/k38e" (some [gV ["system/tree"] ["app/k38e/*"] ["get"]])
-  let k38d ← r14Configure pe tShortC (hex kC.identityHash) [r56EchoG]
-  IO.sleep 2000
-  let k38e ← r14Call pe "app/k38e"
-  let (hC, _, tC) ← m11Hs pe kC
-  let eC ← match tC with
-    | some tok => r56Use pe kC tok [sign pe.identity tok, pe.identity.peerEntity] "system/validate/echo" "echo"
-    | none => pure (0, "no token")
-  rows := rows ++ [
-    (s!"K-38 antecedent: register and configure under a token about to expire -> 200 (got {k38c} / {k38d})",
-      r4Is k38c 200 "" && r4Is k38d 200 "", true),
-    (s!"K-38 after the registrant's token expires -> the handler's dispatch 403 capability_expired (got {k38e})",
-      r4Is k38e 403 "capability_expired", true),
-    (s!"B4 after the configurer's token expires the entry is no entry: the handshake grants no echo (got {hC} / {eC})",
-      hC == 200 && r4Is eC 403 "capability_denied", true) ]
+  -- (K-38 / B4 expiry: split out to `r14ExpiryCases`, this do-block is at Lean's recursion limit.)
   -- ── B7: revoke's resource is the marker path ──────────────────────────────────────
   let pv ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let target := make "test/r14-target" (.map [(.text "t", .uint 7)])
@@ -5978,6 +5998,223 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
     (s!"C raw tree:put under system/capability/revocations/ -> 200 (got {cp3})", cp3.1 == 200, true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Landed 0.8.3.26 §6.2 / §4.4 / §6.8 (`r15Cases`, 2026-10-13; output/scratch/rev15-m1-brief.md).
+--   R1  a policy entry that is expired, or whose `parent` is expired or revoked, still
+--       matches and grants nothing; it suppresses `default` (§6.2 `configure (0.8.3.26)`).
+--   R2  a handler grant whose `parent` fails is a missing grant: 403 permission_denied (§6.8).
+--   R3  `unregister` at a path holding no `system/handler` -> 404 not_registered (§6.2).
+--   R4  a mint at a caller's request whose `expires_at` would not be later than its
+--       `created_at` -> 403 capability_expired, nothing written (§6.2 rule 2).
+--   R5  `delegate`: grants a subset (⊆) of the parent's — equal is admitted (§6.2).
+--   R6  a token the peer persisted is never a source of a caller's presented capability.
+--   R7  `parent` is not a §5.5 chain link: no linkage is checked across it (§6.2 rule 3).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- A grant on `system/tree` get under `app/*` — what R1's wide `default` adds beyond echo. -/
+def r15X : Value := gV ["system/tree"] ["app/*"] ["get"]
+
+/-- `k` asks `system/capability:request` for `gs`, presenting a wide token the peer granted it. -/
+def r15Req (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (gs : List Value) : IO (Nat × String) := do
+  let (tok, sgn) ← EntityCore.Peer.mintToken peer k.identityHash none [r56WideG]
+  let exec := EntityCore.Wire.makeExecute "r15q" (localAbs peer "system/capability") "request"
+    (make "system/capability/request" (.map [(.text "grants", .array gs)])) k.identityHash (some tok.hash)
+  pure (m11Ans (← r56Run peer k exec (r4Pairs [tok, sgn, peer.identity.peerEntity])))
+
+/-- hello + authenticate as `k`, then echo under the handshake token: (authenticate status, echo answer). -/
+def r15HsEcho (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) : IO (Nat × (Nat × String)) := do
+  let (h, _, t) ← m11Hs peer k
+  match t with
+  | some tok => pure (h, ← r56Use peer k tok [EntityCore.Identity.signEntity peer.identity tok, peer.identity.peerEntity]
+                              "system/validate/echo" "echo")
+  | none => pure (h, (0, "no token"))
+
+def r15R1 : IO (List (String × Bool × Bool)) := do
+  let pc ← rdPeer
+  -- A `default` wider than the per-peer entries: echo AND tree:get app/*.
+  EntityCore.Store.bind pc.store (localAbs pc "system/capability/policy/default") (m11Entry "default" [r56EchoG, r15X])
+  let cfgG := [gV ["system/capability"] ["*"] ["configure"], r56EchoG]
+  let kN := r56Key 150   -- no entry: `default` applies
+  let kL := r56Key 151   -- a live entry [echo]
+  let kR := r56Key 152   -- an entry whose parent (the configuring token) is revoked
+  let kE := r56Key 153   -- an entry whose own expires_at has passed
+  let kP := r56Key 154   -- an entry whose parent has expired
+  -- distinct created_at: two tokens minted in the same millisecond would be one content hash
+  let nowR := (← EntityCore.Net.nowMs ()).toNat
+  let tL ← r14Tok pc clientSelf cfgG none (some nowR)
+  let tR ← r14Tok pc clientSelf cfgG none (some (nowR - 7))
+  let cL ← r14Configure pc tL (hex kL.identityHash) [r56EchoG]
+  let cR ← r14Configure pc tR (hex kR.identityHash) [r56EchoG]
+  r14Revoke pc tR.1
+  EntityCore.Store.bind pc.store (localAbs pc ("system/capability/policy/" ++ hex kE.identityHash))
+    (make "system/capability/policy-entry" (.map
+      [(.text "peer_pattern", .text (hex kE.identityHash)), (.text "grants", .array [r56EchoG]), (.text "expires_at", u 1000)]))
+  let deadParent := r56Tok pc.identity.identityHash clientSelf.identityHash cfgG [("created_at", u 1), ("expires_at", u 1000)]
+  EntityCore.Store.putEntity pc.store deadParent
+  EntityCore.Store.bind pc.store (localAbs pc ("system/capability/policy/" ++ hex kP.identityHash))
+    (make "system/capability/policy-entry" (.map
+      [(.text "peer_pattern", .text (hex kP.identityHash)), (.text "grants", .array [r56EchoG]),
+       (.text "parent", .bytes deadParent.hash)]))
+  let nX ← r15Req pc kN [r15X]
+  let lE ← r15Req pc kL [r56EchoG]
+  let lX ← r15Req pc kL [r15X]
+  let rE ← r15Req pc kR [r56EchoG]
+  let rX ← r15Req pc kR [r15X]
+  let eX ← r15Req pc kE [r15X]
+  let eE ← r15Req pc kE [r56EchoG]
+  let pX ← r15Req pc kP [r15X]
+  let (hL, hLe) ← r15HsEcho pc kL
+  let (hR, hRe) ← r15HsEcho pc kR
+  let (hE, hEe) ← r15HsEcho pc kE
+  let (hP, hPe) ← r15HsEcho pc kP
+  pure [
+    (s!"R1 antecedent: configure the restricting entries under live tokens -> 200 (got {cL} / {cR})",
+      r4Is cL 200 "" && r4Is cR 200 "", true),
+    (s!"R1 control: a peer with no entry gets the wide default: request tree:get app/* -> 200 (got {nX})", nX.1 == 200, true),
+    (s!"R1 admit twin: a LIVE entry mints within it: request echo -> 200 (got {lE})", lE.1 == 200, true),
+    (s!"R1 ... and suppresses default: request tree:get app/* -> 403 scope_exceeds_authority (got {lX})",
+      r4Is lX 403 "scope_exceeds_authority", true),
+    (s!"R1 admit twin: the handshake under the live entry grants echo -> 200 (got {hL} / {hLe})", hL == 200 && hLe.1 == 200, true),
+    (s!"R1 parent REVOKED: request echo mints nothing from the entry -> 403 scope_exceeds_authority (got {rE})",
+      r4Is rE 403 "scope_exceeds_authority", true),
+    (s!"R1 parent REVOKED: ... and nothing from default: request tree:get app/* -> 403 scope_exceeds_authority (got {rX})",
+      r4Is rX 403 "scope_exceeds_authority", true),
+    (s!"R1 parent REVOKED: the handshake grants nothing from default: echo 403 capability_denied (got {hR} / {hRe})",
+      hR == 200 && r4Is hRe 403 "capability_denied", true),
+    (s!"R1 entry EXPIRED: request echo -> 403 scope_exceeds_authority (got {eE})", r4Is eE 403 "scope_exceeds_authority", true),
+    (s!"R1 entry EXPIRED: request tree:get app/* (default's) -> 403 scope_exceeds_authority (got {eX})",
+      r4Is eX 403 "scope_exceeds_authority", true),
+    (s!"R1 entry EXPIRED: the handshake grants nothing from default: echo 403 capability_denied (got {hE} / {hEe})",
+      hE == 200 && r4Is hEe 403 "capability_denied", true),
+    (s!"R1 parent EXPIRED: request tree:get app/* (default's) -> 403 scope_exceeds_authority (got {pX})",
+      r4Is pX 403 "scope_exceeds_authority", true),
+    (s!"R1 parent EXPIRED: the handshake grants nothing from default: echo 403 capability_denied (got {hP} / {hPe})",
+      hP == 200 && r4Is hPe 403 "capability_denied", true) ]
+
+def r15R2 : IO (List (String × Bool × Bool)) := do
+  let pr ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let regG := [gV ["system/handler"] ["*"] ["register"], r15X]
+  let tReg ← r14Tok pr clientSelf regG
+  let a ← r14Register pr tReg "app/r15a" (some [r15X])
+  let gA ← r14Grant pr "app/r15a"
+  let a1 ← r14Call pr "app/r15a"
+  r14Revoke pr tReg.1
+  let a2 ← r14Call pr "app/r15a"
+  -- an unresolvable parent: the peer's own grant re-minted naming a parent nothing holds
+  let d ← registerDemo pr "app/r15u"
+  let nowhere := (make "test/r15-nowhere" (.map [(.text "n", .uint 1)])).hash
+  let (g, s) := EntityCore.Peer.mintTokenAt pr (← EntityCore.Net.nowMs ()) pr.identity.identityHash (some nowhere) none []
+  EntityCore.Store.bind pr.store (grantPathFor pr.localPeer "app/r15u") g
+  EntityCore.Store.bind pr.store (localAbs pr ("system/signature/" ++ hex g.hash)) s
+  let u1 ← r14Call pr "app/r15u"
+  -- R7: the grant's granter is the local peer, the parent's grantee is the caller — a §5.5
+  -- linkage check across `parent` would refuse; dispatch admits (a1 above, 501: no body).
+  let linkageWouldFail := match gA with
+    | some g => !((bytesField g "granter").any (fun x => (bytesField tReg.1 "grantee").any (baEq x ·)))
+    | none => false
+  pure [
+    (s!"R2 antecedent: register under a token -> 200 (got {a})", r4Is a 200 "", true),
+    (s!"R2 admit twin: before the revoke the grant is valid (no body -> 501) (got {a1})", r4Is a1 501 "unsupported_operation", true),
+    (s!"R2 revoke the registrant's token -> the handler's next dispatch 403 permission_denied (got {a2})",
+      r4Is a2 403 "permission_denied", true),
+    (s!"R2 a grant whose parent does not resolve -> 403 permission_denied (got {d} / {u1})", d == 200 && r4Is u1 403 "permission_denied", true),
+    ("R7 the handler grant's granter is not its parent's grantee (a §5.5 link check would refuse it)", linkageWouldFail, true),
+    (s!"R7 ... and dispatch admits it: no linkage is checked across parent (got {a1})", a1.1 == 501, true) ]
+
+def r15R3 : IO (List (String × Bool × Bool)) := do
+  let c ← newS7
+  c.revoke c.peer.identity c.l1
+  let markerRel := "system/capability/revocations/" ++ hex c.l1.hash
+  EntityCore.Store.bind c.peer.store (localAbs c.peer "system/capability/policy/default") (m11Entry "default" [r56EchoG])
+  let unreg (pattern : String) : IO (Nat × String) := do
+    let (uc, ucs) ← EntityCore.Peer.mintToken c.peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+    let ex := EntityCore.Wire.makeExecute "r15u" (localAbs c.peer "system/handler") "unregister"
+      EntityCore.Wire.emptyParams clientSelf.identityHash (some uc.hash) (some (targetsV ["system/handler/" ++ pattern]))
+    pure (m11Ans (← r56Run c.peer clientSelf ex (r4Pairs [uc, ucs, c.peer.identity.peerEntity])))
+  let m1 ← unreg markerRel
+  let stillRevoked ← EntityCore.Peer.isRevoked c.peer (c.env c.l2) c.l2
+  let p1 ← unreg "system/capability/policy/default"
+  let nx ← unreg "app/r15-never"
+  let rg ← registerDemo c.peer "app/r15-reg"
+  let ok ← unreg "app/r15-reg"
+  pure [
+    (s!"R3 unregister at a revocation marker's path -> 404 not_registered (got {m1})", r4Is m1 404 "not_registered", true),
+    ("R3 ... the marker is still bound", (← m11Bound c.peer markerRel), true),
+    ("R3 ... and still revokes the chain below it", stillRevoked, true),
+    (s!"R3 unregister at a policy entry's path -> 404 not_registered (got {p1})", r4Is p1 404 "not_registered", true),
+    ("R3 ... the entry is still bound", (← m11Bound c.peer "system/capability/policy/default"), true),
+    (s!"R3 unregister at an empty path -> 404 not_registered (got {nx})", r4Is nx 404 "not_registered", true),
+    (s!"R3 admit twin: unregister of a registered handler -> 200 (got {rg} / {ok})", rg == 200 && r4Is ok 200 "", true),
+    ("R3 ... and it is unbound", !(← m11Bound c.peer "app/r15-reg"), true) ]
+
+def r15R4 : IO (List (String × Bool × Bool)) := do
+  let pe ← rdPeer
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let regG := [gV ["system/handler"] ["*"] ["register"], r15X]
+  let cfgG := [gV ["system/capability"] ["*"] ["configure"], r56EchoG]
+  let kQ := r56Key 160
+  let kF := r56Key 161
+  -- inside the skew window: still valid by §5.5 (end + S > now), but expires_at <= now
+  let tR ← r14Tok pe clientSelf regG (some (now - 1000)) (some (now - 60000))
+  let tC ← r14Tok pe clientSelf cfgG (some (now - 1000)) (some (now - 60000))
+  let r1 ← r14Register pe tR "app/r15-skew" (some [r15X])
+  let g1 ← r14Grant pe "app/r15-skew"
+  let c1 ← r14Configure pe tC (hex kQ.identityHash) [r56EchoG]
+  let e1 ← r14Entry pe (hex kQ.identityHash)
+  let tRf ← r14Tok pe clientSelf regG (some (now + 3600000))
+  let tCf ← r14Tok pe clientSelf cfgG (some (now + 3600000))
+  let r2 ← r14Register pe tRf "app/r15-fut" (some [r15X])
+  let c2 ← r14Configure pe tCf (hex kF.identityHash) [r56EchoG]
+  pure [
+    (s!"R4 register under a token whose expires_at <= now (inside the skew window) -> 403 capability_expired (got {r1})",
+      r4Is r1 403 "capability_expired", true),
+    ("R4 ... and no grant is written at the path", g1.isNone, true),
+    ("R4 ... nor a handler", !(← m11Bound pe "app/r15-skew"), true),
+    (s!"R4 configure under the same kind of token -> 403 capability_expired (got {c1})", r4Is c1 403 "capability_expired", true),
+    ("R4 ... and no entry is written", e1.isNone, true),
+    (s!"R4 admit twin: register under a token expiring in the future -> 200 (got {r2})", r4Is r2 200 "", true),
+    (s!"R4 admit twin: configure under a token expiring in the future -> 200 (got {c2})", r4Is c2 200 "", true) ]
+
+def r15R5R6 : IO (List (String × Bool × Bool)) := do
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  -- R5: delegate's subset is ⊆
+  let pd ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let md := pd.identity
+  let wideP := r56Tok md.identityHash md.identityHash [gV ["*"] ["*"] ["*"]] [("created_at", u now)]
+  let pg := [gV ["system/tree"] ["app/*"] ["get"]]
+  let parentP := r56Tok md.identityHash md.identityHash pg [("created_at", u now)]
+  let dlg (child : List Value) : IO (Nat × String) := do
+    let exec := EntityCore.Wire.makeExecute "r15d" "system/capability" "delegate"
+      (make "system/capability/delegate-request" (.map [(.text "parent", .bytes parentP.hash), (.text "grants", .array child)]))
+      md.identityHash none
+    pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler pd exec (some wideP) (r4Pairs [parentP])))
+  let dEq ← dlg pg
+  let dW ← dlg [gV ["system/tree"] ["*"] ["get"]]
+  -- R6: a token register persisted is never a source of a caller's presented capability
+  let pr ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let regG := [gV ["system/handler"] ["*"] ["register"], r15X]
+  let tT ← r14Tok pr clientSelf regG
+  let a ← r14Register pr tT "app/r15-p1" (some [r15X])
+  let persisted := (← EntityCore.Store.getByHash pr.store tT.1.hash).isSome
+  let byHash (carry : Bool) (pattern : String) : IO (Nat × String) := do
+    let exec := EntityCore.Wire.makeExecute "r15p" (localAbs pr "system/handler") "register" (m11RegReq pattern (some [r15X]))
+      clientSelf.identityHash (some tT.1.hash) (some (targetsV ["system/handler/" ++ pattern]))
+    let inc := (if carry then [tT.1] else []) ++ [tT.2, pr.identity.peerEntity]
+    pure (m11Ans (← r56Run pr clientSelf exec (r4Pairs inc)))
+  let b1 ← byHash false "app/r15-p2"
+  let b2 ← byHash true "app/r15-p3"
+  pure [
+    (s!"R5 delegate a child EQUAL to its parent link -> 200 (got {dEq})", dEq.1 == 200, true),
+    (s!"R5 delegate a child WIDER than its parent link -> 403 scope_exceeds_authority (got {dW})",
+      r4Is dW 403 "scope_exceeds_authority", true),
+    (s!"R6 antecedent: register under T -> 200 and T is persisted (got {a})", r4Is a 200 "" && persisted, true),
+    (s!"R6 a request presenting T by hash WITHOUT carrying it -> 403 capability_denied (got {b1})",
+      r4Is b1 403 "capability_denied", true),
+    (s!"R6 admit twin: the same request carrying T -> 200 (got {b2})", r4Is b2 200 "", true) ]
+
+def r15Cases : IO (List (String × Bool × Bool)) := do
+  pure ((← r15R1) ++ (← r15R2) ++ (← r15R3) ++ (← r15R4) ++ (← r15R5R6))
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -5997,7 +6234,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

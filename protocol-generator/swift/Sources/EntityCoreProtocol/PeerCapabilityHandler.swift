@@ -38,6 +38,14 @@ extension Peer {
             if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), callerGrants) {
                 return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
             }
+            // §6.2 *Mints at a caller's request* rule 2 (0.8.3.26): the grant's `expires_at`
+            // is the presented capability's and its `created_at` is the mint time; one that
+            // would not be later is refused, 403 capability_expired — a peer never stores a
+            // grant that is already empty. Nothing is written.
+            let mintAt = nowMillis()
+            if mintWouldBeEmpty(presented: ctx.callerCapability, createdAt: mintAt) {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
+            }
             // B1 (rev-14 M1 round): every write register makes is a `system/tree:put` under
             // the handlers handler's OWN grant — checked before any of them. A valid grant
             // that does not cover one is 403 capability_denied, and nothing is written.
@@ -48,7 +56,8 @@ extension Peer {
             // attenuated from the caller's presented capability (S-15 rules 2–3), and what
             // verifying that capability later needs persisted (S-10, B5).
             let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute),
-                                                  presented: ctx.callerCapability, view: ctx.included)
+                                                  presented: ctx.callerCapability, view: ctx.included,
+                                                  createdAt: mintAt)
             // register-result (§3.12): `{pattern, grant}`, the grant the handler now holds,
             // inline. BEFORE (2026-10-11): `{pattern, registered: true}` — `grant` is
             // required and `registered` is no field of the type; go's K-37 row
@@ -63,6 +72,12 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 400, code: "ambiguous_resource")
             }
             let pattern = patternFromHandlerResource(first)
+            // §6.2 `unregister` (0.8.3.26): "A path that holds no `system/handler` entity
+            // answers `404 not_registered` and nothing is unbound" — so a revocation marker or
+            // a policy entry is never removed through it. Checked first: nothing is written.
+            guard let h = await store.getAt(path: "/" + localPeerID + "/" + pattern), h.type == "system/handler" else {
+                return try errorResponse(requestID: requestID, status: 404, code: "not_registered")
+            }
             // D6 (rev-11 M1 round): the grow-only guard that stood here is deleted with the
             // reservation — unregister is authorized by the ordinary capability check. B1
             // (rev-14 M1 round): its unbinds are the handlers handler's own writes, checked
@@ -106,7 +121,7 @@ extension Peer {
     /// `nil` is the peer's own act: no `parent`, no caller bound.
     @discardableResult
     func registerHandler(pattern: String, request: CBORValue? = nil, presented: Entity? = nil,
-                         view: [HashKey: Entity] = [:]) async throws -> BuiltEntity {
+                         view: [HashKey: Entity] = [:], createdAt: UInt64? = nil) async throws -> BuiltEntity {
         let p = identity.peerID
         // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
         // a materialized `{type, data}` wrapper is tolerated and unwrapped.
@@ -133,7 +148,7 @@ extension Peer {
             ("grants", .array(grantScope)),
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(identity.identityHash)),
-            ("created_at", .uint(nowMillis())),
+            ("created_at", .uint(createdAt ?? nowMillis())),
         ]
         if let cap = presented {
             if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
@@ -209,6 +224,15 @@ extension Peer {
         await store.unbind(path: "/" + p + "/" + pattern)
         await store.unbind(path: "/" + p + "/system/capability/grants/" + pattern)
         await store.unbind(path: "/" + p + "/system/handler/" + pattern)
+    }
+
+    /// §6.2 *Mints at a caller's request* rule 2 (0.8.3.26): a mint carries the presented
+    /// capability's `expires_at`; "A mint whose `expires_at` would not be later than its
+    /// `created_at` (the mint time) is refused". A presented capability with no `expires_at`
+    /// imposes none; the peer's own act (`nil`) imposes none.
+    func mintWouldBeEmpty(presented: Entity?, createdAt: UInt64) -> Bool {
+        guard let e = presented?.data.uintAt("expires_at") else { return false }
+        return e <= createdAt
     }
 
     /// The grant scope a register request DECLARES: `requested_scope` (on the request or
@@ -318,12 +342,11 @@ extension Peer {
         // BEFORE (2026-10-11, fix-up F1): only the caller's presented capability bounded
         // the mint, and the entry's `ttl_ms` never reached `expires_at`.
         let callerPeerID = ctx.included[HashKey(grantee)].flatMap { Capability.peerIDOf($0) }
-        let entry = await matchedPolicyEntry(identityHashHex: Hex.encode(grantee), peerID: callerPeerID)
-        if let entry {
-            var entryGrants: [Capability.GrantEntry] = []
-            if let g = entry.data.arrayAt("grants"), Capability.mintReadabilityRefusal(g) == nil {
-                entryGrants = g.map { Capability.GrantEntry.from($0) }
-            }
+        // A matched entry that is dead (expired, or its `parent` expired or revoked) still
+        // matches and is the ceiling of nothing (§6.2 `configure`, 0.8.3.26).
+        let matched = await matchedPolicyEntry(identityHashHex: Hex.encode(grantee), peerID: callerPeerID)
+        if let entryValues = policyGrants(matched) {
+            let entryGrants = entryValues.map { Capability.GrantEntry.from($0) }
             for rg in requestedGrants {
                 if !Capability.grantCoveredBy(rg, entryGrants, childFrame: localPeerID, parentFrame: localPeerID, localPeerID: localPeerID) {
                     return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
@@ -342,10 +365,8 @@ extension Peer {
         let createdAt = nowMillis()
         let expiresAt = Capability.minDefined([
             callerCap.data.uintAt("expires_at"),               // absolute
-            Capability.addTTL(createdAt, entry?.data.uintAt("ttl_ms")),  // the entry's (F1)
-            entry?.data.uintAt("expires_at"),                  // the entry's own (S-15, B4b)
             Capability.addTTL(createdAt, p.uintAt("ttl_ms")),  // duration -> absolute
-        ])
+        ] + policyLifetimeTerms(matched, createdAt: createdAt))  // the entry's ttl_ms and own expires_at
         var tokenFields: [(String, CBORValue)] = [
             ("grants", .array(requested)),
             ("granter", .bytes(identity.identityHash)),
@@ -411,8 +432,8 @@ extension Peer {
     /// §6.2 `delegate` (landed 0.8.3.25; rev-14 M1 round, B9). Delegate v1 is same-peer
     /// self-attenuation: "the handler validates that the caller is the local peer (else
     /// returns `501 unsupported_operation`), that the caller holds the parent directly
-    /// (`parent.grantee == caller's authenticated identity`), and that grants are a proper
-    /// subset of parent's; mints a self-attenuated child token signed with the local peer's
+    /// (`parent.grantee == caller's authenticated identity`), and that grants are a subset
+    /// of parent's; mints a self-attenuated child token signed with the local peer's
     /// keypair … and returns it" — inline, like `request`, writing nothing (§6.2
     /// *Self-namespace authorization*).
     ///
@@ -428,9 +449,9 @@ extension Peer {
     ///   authorization code, the one for "grantee ≠ EXECUTE author");
     /// * a child grant the parent's do not cover → 403 `scope_exceeds_authority` (§3.3: "the
     ///   capability handler['s] … subset-validation", the code for a mint exceeding its bound).
-    /// "Proper subset" is read as §5.6's subset (`is_attenuated`'s `grant_subset`), the
-    /// relation the delegate-request type names ("MUST be subset of parent's via
-    /// matches_scope"); a child equal to its parent is accepted. ⚠ Reported, not decided.
+    /// The subset is ⊆ (§5.6's `grant_subset`, the relation the delegate-request type names,
+    /// "MUST be subset of parent's via matches_scope"): a child equal to its parent is
+    /// admitted (§6.2 0.8.3.26).
     /// The child's resources are compared in the frames §5.5a gives each link: the child's
     /// granter is this peer, the parent's its own granter.
     ///
@@ -523,6 +544,11 @@ extension Peer {
         let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
         if !scopeWithinCaller(g, callerGrants) {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
+        }
+        // §6.2 rule 2 (0.8.3.26): an entry whose `expires_at` would not be later than the
+        // mint time is refused, 403 capability_expired, and nothing is written.
+        if mintWouldBeEmpty(presented: ctx.callerCapability, createdAt: nowMillis()) {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
         }
         // S-15 rules 2–3 (rev-14 M1 round, B3): the entry carries the presented capability's
         // `expires_at` (none if it has none) and its content hash as `parent`, both set HERE —
