@@ -93,20 +93,29 @@ public actor Store {
     /// the binding at the path changes; no event on a re-bind to the current hash.
     ///
     /// THE ONE CHOKE POINT for S-10 (post-0.8.3.25 rev 4): every tree write in this
-    /// peer — envelope ingest, tree:put, register, bootstrap, revoke — reaches the tree
-    /// through here, so verify-before-bind at a §3.5 invariant-pointer signature slot
-    /// is enforced once, in the same actor step as the write. Answers `false` (nothing
-    /// bound, nothing stored) when `slotRefusal` refuses; tree:put maps that to 403
-    /// `permission_denied`.
+    /// peer — tree:put (and the signatures it carries over the entity it binds),
+    /// register, bootstrap, revoke — reaches the tree through here, so verify-before-bind
+    /// at a §3.5 invariant-pointer signature slot is enforced once, in the same actor
+    /// step as the write. Answers `false` (nothing bound, nothing stored) when
+    /// `slotRefusal` refuses; tree:put maps that to 403 `permission_denied`.
+    ///
+    /// `view` is the request's view (its `included`), consulted to resolve a slot
+    /// signature's SIGNER when the content store does not hold it. When a signature binds
+    /// on a signer resolved there, that `system/peer` is stored with it — exactly what
+    /// verifying the binding needs (S-10), so the slot's "never displaced" test can run
+    /// on it later. Nothing else from the view is written.
+    ///
+    /// No path is reserved here any more (rev-11 M1 round, D6): the grow-only reservation
+    /// over revocations/, withdrawals/, peer/revocations/ and peer/successions/ is deleted
+    /// — those writes are governed by the ordinary capability check, like every path.
     @discardableResult
-    public func bind(path: String, _ e: Entity) -> Bool {
-        if slotRefusal(path: path, e) { return false }
+    public func bind(path: String, _ e: Entity, view: [HashKey: Entity] = [:]) -> Bool {
+        if slotRefusal(path: path, e, view: view) { return false }
         guard let h = e.contentHash else { return false }
-        // S-7 (rev 4/6): "The reservation binds every write path, not one handler" — an
-        // entry of a grow-only subtree is never overwritten, by any writer. (A re-bind of
-        // the same hash is a no-op.) Creation is the writer's own question: `revoke` is
-        // the only writer of markers and withdrawals; a peer revocation is verified first.
-        if Store.isGrowOnlyPath(path), let cur = tree[path], !cur.elementsEqual(h) { return false }
+        if let (_, _) = Store.signatureSlot(path), let signer = e.data.bytesAt("signer"),
+           content[HashKey(signer)] == nil, let sp = view[HashKey(signer)], sp.type == "system/peer" {
+            putEntity(sp)
+        }
         putEntity(e)
         let previous = tree[path]
         let changed = previous.map { !$0.elementsEqual(h) } ?? true
@@ -153,11 +162,14 @@ public actor Store {
     /// key_type this peer does not verify has none), whose `algorithm` — when present —
     /// is that peer's key_type (never an entity type name), and whose signature
     /// verifies over `target` under that key.
-    func signatureVerifiesAtSlot(_ sig: Entity, signer signerPeerID: String, target: [UInt8]) -> Bool {
+    func signatureVerifiesAtSlot(_ sig: Entity, signer signerPeerID: String, target: [UInt8],
+                                 view: [HashKey: Entity] = [:]) -> Bool {
         guard sig.type == "system/signature",
               let t = sig.data.bytesAt("target"), t.elementsEqual(target),
               let signerHash = sig.data.bytesAt("signer"),
-              let peer = content[HashKey(signerHash)], peer.type == "system/peer",
+              let peer = content[HashKey(signerHash)] ?? view[HashKey(signerHash)], peer.type == "system/peer",
+              let rehash = try? Entity(type: peer.type, data: peer.data).computeContentHash(),
+              rehash.elementsEqual(signerHash),
               let pid = Capability.peerIDOf(peer), pid == signerPeerID else { return false }
         if let alg = sig.data.textAt("algorithm"), alg != peer.data.textAt("key_type") { return false }
         return Capability.verifySignature(sig, by: peer)
@@ -167,11 +179,11 @@ public actor Store {
     /// only after it verifies. A slot holding a signature that does not verify is
     /// reclaimed by one that does; a verified binding is never displaced." `true` =
     /// refuse. A re-bind of the hash already bound is never refused (a no-op).
-    func slotRefusal(path: String, _ e: Entity) -> Bool {
+    func slotRefusal(path: String, _ e: Entity, view: [HashKey: Entity] = [:]) -> Bool {
         guard let (signer, target) = Store.signatureSlot(path) else { return false }
         let current = tree[path]
         if let c = current, let h = e.contentHash, c.elementsEqual(h) { return false }
-        guard signatureVerifiesAtSlot(e, signer: signer, target: target) else { return true }
+        guard signatureVerifiesAtSlot(e, signer: signer, target: target, view: view) else { return true }
         if let c = current, let held = content[HashKey(c)],
            signatureVerifiesAtSlot(held, signer: signer, target: target) { return true }
         return false
@@ -191,73 +203,13 @@ public actor Store {
 
     /// Bind `path → entity` only if nothing is bound at `path`, and report whether it
     /// bound. One actor-isolated step with no suspension point between the check and
-    /// the write, so two concurrent callers cannot both pass the check — the grow-only
-    /// revocation set (S-7) needs exactly that. When it binds, it is `bind` (same
-    /// Store step, same tree-change event).
+    /// the write, so two concurrent callers cannot both pass the check — `revoke` never
+    /// overwrites an existing marker (a repeat revoke is idempotent), which needs exactly
+    /// that. When it binds, it is `bind` (same Store step, same tree-change event).
     @discardableResult
     public func bindIfAbsent(path: String, _ e: Entity) -> Bool {
         if tree[path] != nil { return false }
         return bind(path: path, e)
-    }
-
-    /// The outcome of `bindIfAbsentCounted`.
-    public enum CountedBind: Sendable, Equatable { case bound, alreadyBound, overQuota }
-
-    /// `bindIfAbsent` charged against a per-`revoker` quota of `limit` writes: a bound
-    /// path is `.alreadyBound` (nothing written, nothing charged); a revoker that has
-    /// already written `limit` entries is `.overQuota` (nothing written); otherwise the
-    /// entry binds and the revoker is charged one. The bound-check, the quota check, the
-    /// bind and the charge are ONE actor step with no suspension point, so concurrent
-    /// revokes can neither overwrite each other nor exceed the quota by any race width.
-    public func bindIfAbsentCounted(path: String, _ e: Entity, revoker: [UInt8], limit: Int) -> CountedBind {
-        bindIfAbsentCharged(path: path, e, charges: [(Store.revokerAccount(revoker), limit)])
-    }
-
-    /// Post-0.8.3.25 rev 5/6 S-7 quota counts — PRIVATE STATE (S-5 rev 6): never bound
-    /// in the tree, never served. Keyed `charged:{hex}` (the declared quota of the party
-    /// a write is charged to: a chain's root grantee, or a pre-threshold withdrawal's
-    /// constituent) and `revoker:{hex}` (the per-revoker sub-limit).
-    private var quotaCounts: [String: Int] = [:]
-
-    static func chargedAccount(_ party: [UInt8]) -> String { "charged:" + Hex.encode(party) }
-    static func revokerAccount(_ revoker: [UInt8]) -> String { "revoker:" + Hex.encode(revoker) }
-
-    public func chargedCount(_ party: [UInt8]) -> Int { quotaCounts[Store.chargedAccount(party)] ?? 0 }
-
-    /// `bindIfAbsent` charged against every `(account, limit)` in `charges`: a bound path
-    /// is `.alreadyBound` (nothing written or charged); any account already at its limit
-    /// is `.overQuota` (nothing written); otherwise the entry binds and every account is
-    /// charged one. ONE actor step, so concurrent writers cannot exceed a quota.
-    public func bindIfAbsentCharged(path: String, _ e: Entity, charges: [(account: String, limit: Int)]) -> CountedBind {
-        if tree[path] != nil { return .alreadyBound }
-        for c in charges where (quotaCounts[c.account] ?? 0) >= c.limit { return .overQuota }
-        guard bind(path: path, e) else { return .alreadyBound }
-        for c in charges { quotaCounts[c.account, default: 0] += 1 }
-        return .bound
-    }
-
-    /// Charge without binding (a chain-named peer revocation's charge is private state
-    /// only: the revoked key's own statement carries no `charged_to`). False = over quota.
-    func charge(_ account: String, limit: Int) -> Bool {
-        let used = quotaCounts[account] ?? 0
-        if used >= limit { return false }
-        quotaCounts[account] = used + 1
-        return true
-    }
-
-    /// Rev 6: "The count survives a restart" — rebuilt from `charged_to` on every marker
-    /// and withdrawal in the grow-only subtrees (and the revoker sub-limit from the same
-    /// entries' `revoked_by` / `signer`). Run at peer start over the tree it was given.
-    func rebuildQuotaCounts() {
-        quotaCounts = [:]
-        for (path, h) in tree {
-            guard path.contains("/system/capability/revocations/") || path.contains("/system/capability/withdrawals/"),
-                  let e = content[HashKey(h)], let charged = e.data.bytesAt("charged_to") else { continue }
-            quotaCounts[Store.chargedAccount(charged), default: 0] += 1
-            if let r = e.data.bytesAt("revoked_by") ?? e.data.bytesAt("signer") {
-                quotaCounts[Store.revokerAccount(r), default: 0] += 1
-            }
-        }
     }
 
     /// Every binding, as (path, entity) — what a persisted tree would hand back at a
@@ -266,36 +218,14 @@ public actor Store {
         tree.compactMap { (p, h) in content[HashKey(h)].map { (path: p, entity: $0) } }
     }
 
-    /// Operational unbind (§6.10 deleted). Fires a "deleted" tree-change event. An entry
-    /// of a grow-only subtree is never unbound (S-7's reservation, enforced HERE, where
-    /// every unbind passes — `unregister` included); answers whether it unbound.
-    @discardableResult
-    public func unbind(path: String) -> Bool {
-        if Store.isGrowOnlyPath(path) && tree[path] != nil { return false }
+    /// Operational unbind (§6.10 deleted). Fires a "deleted" tree-change event.
+    public func unbind(path: String) {
         let previous = tree[path]
         tree.removeValue(forKey: path)
         if previous != nil {
             let ev = TreeChangeEvent(eventType: "deleted", path: path, newHash: nil, previousHash: previous)
             for f in treeConsumers { f(ev) }
         }
-        return true
-    }
-
-    /// S-7's reserved subtrees (rev 4 + rev 6), under any peer's namespace:
-    /// `system/capability/revocations/`, `system/capability/withdrawals/`,
-    /// `system/peer/revocations/`, `system/peer/successions/`. The subtree's own node or
-    /// anything below it — never a sibling that merely shares the prefix (`revocationsX`).
-    /// (The signature slots are the fourth reservation; `slotRefusal` governs them.)
-    nonisolated static func isGrowOnlyPath(_ path: String) -> Bool {
-        guard path.hasPrefix("/") else { return false }
-        let rest = path.dropFirst()
-        guard let slash = rest.firstIndex(of: "/") else { return false }
-        let rel = rest[rest.index(after: slash)...]
-        for root in ["system/capability/revocations", "system/capability/withdrawals",
-                     "system/peer/revocations", "system/peer/successions"] {
-            if rel == root[...] || rel.hasPrefix(root + "/") { return true }
-        }
-        return false
     }
 
     public func hashAt(path: String) -> [UInt8]? { tree[path] }

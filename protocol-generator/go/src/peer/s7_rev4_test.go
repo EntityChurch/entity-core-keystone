@@ -1,31 +1,19 @@
 package peer
 
-// Post-0.8.3.25 proposal REVISION 4 — the S-7 and S-13 moves under work already built
-// (rev 3: every-link is_revoked, grow-only markers, delegation_caveats fail-closed).
+// Post-0.8.3.25 proposal REVISION 4 — the S-7 and S-13 moves, as revision 11's analysis
+// leaves them (2026-10-11).
 //
-//   item 1  case (b) is CARRIED AS THE TARGET: a revoke whose `capability` equals
-//           params.token is decided by the case-(b) predicate — the target's chain
-//           verifies by signature and root only (no expiry, no revocation) and the
-//           author granted a single-granter link at or above it — INSTEAD of normal
-//           chain verification. A revoke carrying any other capability is case (a);
-//           the rev-3 "fall back to case (b) after a Deny" path is gone.
-//   item 2  a constituent of a multi-granter root withdraws its own signature:
-//           system/capability/withdrawals/{hex(root)}/{hex(signer)}, no marker. A
-//           constituent is NOT a granter of any link below the group root.
-//   item 3  a multi-granter root counts only unwithdrawn verifying signatures; and
-//           landed M6 (local peer in signers AND signed) — the local-signed half was
-//           never checked here.
-//   item 5  case-(b) markers and withdrawals count against a per-revoker quota → 429.
-//   item 6  the withdrawals subtree is grow-only, through tree put AND through
-//           handlers/unregister (which deleted a revocation marker — the F-1 class).
+//   item 3  a multi-granter root counts only signatures by unrevoked keys; and landed M6
+//           (local peer in signers AND signed).
 //   item 7  S-13 constraints: an undeclared constraint key makes THAT ENTRY unreadable
 //           (skip, not deny); constraint_keys is carried from the manifest.
 //
-// BEFORE (this file against the rev-3 tree, 2026-10-07): see the report; every
-// non-antecedent row below was measured red there.
+// DELETED with the code (revision 11): item 1 (case (b) carried as the target — revoke is
+// the ordinary capability check, rev11_test.go's TestRev11RevokeIsTheOrdinaryCapability-
+// Check), item 2 (withdrawals), item 5 (the per-revoker quota) and item 6 (the grow-only
+// withdrawals subtree and the unregister guard — TestRev11FormerlyReservedPathsAreOrdinary).
 
 import (
-	"sync"
 	"testing"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -71,10 +59,6 @@ func r4Run(p *Peer, exec Entity, inc Included, by Identity) outcome {
 
 func ocCode(o outcome) string { c, _ := o.result.Text("code"); return c }
 
-func r4WithdrawalPath(p *Peer, root []byte, signer Identity) string {
-	return "/" + p.localPeer + "/system/capability/withdrawals/" + hexOf(root) + "/" + hexOf(signer.IdentityHash())
-}
-
 func r4Expect(t *testing.T, o outcome, status uint64, code, why string) {
 	t.Helper()
 	if o.status != status || (code != "" && ocCode(o) != code) {
@@ -83,128 +67,6 @@ func r4Expect(t *testing.T, o outcome, status uint64, code, why string) {
 }
 
 // ── item 1 ──────────────────────────────────────────────────────────────────
-
-func TestS7r4CaseBCarriedAsTarget(t *testing.T) {
-	// Y granted l2 and revokes it presenting l2 itself: accepted, marker by Y.
-	c := newS7(t)
-	p := c.f.p
-	r4Expect(t, r4Dispatch(p, c.f.y, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "Y revokes the link it granted, carried as the target")
-	if m, ok := p.store.GetAt(revocationMarkerPath(p.localPeer, c.l2.Hash)); !ok {
-		t.Error("case (b) must bind a marker")
-	} else if by, _ := m.Bytes("revoked_by"); !bytesEqual(by, c.f.y.IdentityHash()) {
-		t.Error("the marker must record revoked_by = the author")
-	}
-
-	// An upstream granter (X granted l1, above l2).
-	c = newS7(t)
-	r4Expect(t, r4Dispatch(c.f.p, c.f.x, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "X granted a link above l2")
-
-	// A HOLDER revoking its own token while presenting it (Q-31; go-the-reference
-	// decides it the same way): the grantee is not a granter, so the case-(b)
-	// predicate fails and the request is CASE (A) — ordinary verification plus
-	// check_permission on that same token. l2 is wildcard, so it covers revoke on
-	// itself: 200, a marker by Z, and no case-(b) quota charge.
-	//
-	// BEFORE (2026-10-07, M1 rev 4): every revoke carrying its target was decided by
-	// the case-(b) predicate alone, so this row answered 403 capability_denied.
-	c = newS7(t)
-	r4Expect(t, r4Dispatch(c.f.p, c.z, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "Z presents l2 (covers revoke) to revoke l2")
-	if m, ok := c.f.p.store.GetAt(revocationMarkerPath(c.f.p.localPeer, c.l2.Hash)); !ok {
-		t.Error("a case-(a) self-held revoke must bind a marker")
-	} else if by, _ := m.Bytes("revoked_by"); !bytesEqual(by, c.z.IdentityHash()) {
-		t.Error("the self-held marker must record revoked_by = Z")
-	}
-	if n := c.f.p.caseBCount[hexOf(c.z.IdentityHash())]; n != 0 || len(c.f.p.caseBCount) != 0 {
-		t.Errorf("a case-(a) revoke must not be charged to the case-(b) quota (count %v)", c.f.p.caseBCount)
-	}
-	// Y holds l1 (wildcard) and is not a granter at or above it: case (a), 200.
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, c.l1.Hash, c.l1.Hash, c.inc), 200, "", "Y presents l1 (covers revoke) to revoke l1")
-
-	// A self-held token WITHOUT revoke scope: case (b) fails (not a granter), case (a)
-	// fails (check_permission: system/tree only) — 403, nothing written.
-	c = newS7(t)
-	narrow, _ := MakeEntity("system/capability/token", cbor.NewMap(
-		cbor.Entry("granter", cbor.Bytes(c.f.y.IdentityHash())),
-		cbor.Entry("grantee", cbor.Bytes(c.z.IdentityHash())),
-		cbor.Entry("parent", cbor.Bytes(c.l1.Hash)),
-		cbor.Entry("grants", valList(cbor.NewMap(
-			cbor.Entry("handlers", scopeCbor([]string{"system/tree"}, nil)),
-			cbor.Entry("operations", scopeCbor([]string{"*"}, nil)),
-			cbor.Entry("resources", scopeCbor([]string{"/" + c.f.p.localPeer + "/*"}, nil)),
-			cbor.Entry("peers", scopeCbor([]string{"*"}, nil)),
-		))),
-	))
-	c.inc.Add(narrow)
-	c.inc.Add(c.f.y.SignEntity(narrow))
-	r4Expect(t, r4Dispatch(c.f.p, c.z, narrow.Hash, narrow.Hash, c.inc), 403, "capability_denied",
-		"Z presents its own tree-only token to revoke it")
-	if _, ok := c.f.p.store.GetAt(revocationMarkerPath(c.f.p.localPeer, narrow.Hash)); ok {
-		t.Error("a refused self-held revoke must write nothing")
-	}
-
-	// Expiry is not checked: an expired target is still revocable, expires_at copied.
-	c = newS7(t)
-	L := c.f.p.identity
-	dead := r4Link(t, L.PeerID(), c.f.y, c.z, c.l1.Hash, cbor.Entry("expires_at", cbor.Uint(1000)))
-	c.inc.Add(dead)
-	c.inc.Add(c.f.y.SignEntity(dead))
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, dead.Hash, dead.Hash, c.inc), 200, "", "an expired target")
-	if m, ok := c.f.p.store.GetAt(revocationMarkerPath(c.f.p.localPeer, dead.Hash)); !ok {
-		t.Error("expired target: no marker")
-	} else if ex, _ := m.Uint("expires_at"); ex != 1000 {
-		t.Errorf("expired target: marker expires_at = %d, want 1000 (copied from the target)", ex)
-	}
-
-	// Revocation is not checked: l1 already revoked, Y still revokes l2.
-	c = newS7(t)
-	r4Expect(t, r4Dispatch(c.f.p, c.f.x, c.l1.Hash, c.l1.Hash, c.inc), 200, "", "antecedent: X revokes l1")
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "a target whose chain is already revoked")
-
-	// The target's chain must verify by signature: drop l2's signature.
-	c = newS7(t)
-	thin := make(Included)
-	for k, e := range c.inc {
-		if e.Type == "system/signature" {
-			if tg, _ := e.Bytes("target"); bytesEqual(tg, c.l2.Hash) {
-				continue
-			}
-		}
-		thin[k] = e
-	}
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, c.l2.Hash, c.l2.Hash, thin), 403, "capability_denied", "l2 unsigned")
-
-	// ... and by root: a chain rooted at a foreign granter (X self-issued).
-	c = newS7(t)
-	fr := r4Link(t, c.f.p.localPeer, c.f.x, c.f.y, nil)
-	c.inc.Add(fr)
-	c.inc.Add(c.f.x.SignEntity(fr))
-	r4Expect(t, r4Dispatch(c.f.p, c.f.x, fr.Hash, fr.Hash, c.inc), 403, "capability_denied", "a chain not rooted here")
-
-	// The rev-3 fallback is gone: Y presents its OWN capability (not the target),
-	// which does not cover revoke. That is case (a), and it is refused.
-	c = newS7(t)
-	treeOnly, _ := MakeEntity("system/capability/token", cbor.NewMap(
-		cbor.Entry("granter", cbor.Bytes(L.IdentityHash())),
-		cbor.Entry("grantee", cbor.Bytes(c.f.y.IdentityHash())),
-		cbor.Entry("grants", valList(cbor.NewMap(
-			cbor.Entry("handlers", scopeCbor([]string{"system/tree"}, nil)),
-			cbor.Entry("operations", scopeCbor([]string{"*"}, nil)),
-			cbor.Entry("resources", scopeCbor([]string{"/" + L.PeerID() + "/*"}, nil)),
-		))),
-	))
-	c.inc.Add(treeOnly)
-	c.inc.Add(L.SignEntity(treeOnly))
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, treeOnly.Hash, c.l2.Hash, c.inc), 403, "capability_denied",
-		"Y presenting a non-target capability that does not cover revoke (no case-(b) fallback)")
-
-	// Case (a) is unchanged: Y holds a capability covering revoke and revokes l1,
-	// which it did not grant.
-	c = newS7(t)
-	wide := r4Link(t, L.PeerID(), L, c.f.y, nil)
-	c.inc.Add(wide)
-	c.inc.Add(L.SignEntity(wide))
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, wide.Hash, c.l1.Hash, c.inc), 200, "", "case (a): a capability covering revoke")
-}
 
 // ── items 2 and 3 ───────────────────────────────────────────────────────────
 
@@ -226,54 +88,15 @@ func (gr r4Group) root(t *testing.T, thr uint64, signBy ...Identity) (Entity, In
 	return root, inc
 }
 
-func TestS7r4MultiGranterWithdrawal(t *testing.T) {
-	gr := newR4Group(t)
-	L := gr.p.identity
-	root, inc := gr.root(t, 2, L, gr.b, gr.c)
-
-	r4Expect(t, r4Dispatch(gr.p, gr.b, root.Hash, root.Hash, inc), 200, "", "constituent b withdraws from the root")
-	w, ok := gr.p.store.GetAt(r4WithdrawalPath(gr.p, root.Hash, gr.b))
-	if !ok {
-		t.Fatal("a constituent's case-(b) revoke of the root must bind a withdrawal")
-	}
-	if s, _ := w.Bytes("signer"); !bytesEqual(s, gr.b.IdentityHash()) {
-		t.Error("the withdrawal must record its signer")
-	}
-	if tk, _ := w.Bytes("token"); !bytesEqual(tk, root.Hash) {
-		t.Error("the withdrawal must record its token")
-	}
-	if _, ok := gr.p.store.GetAt(revocationMarkerPath(gr.p.localPeer, root.Hash)); ok {
-		t.Error("a withdrawal must not write a revocation marker")
-	}
-	// Not in signers.
-	r4Expect(t, r4Dispatch(gr.p, gr.d, root.Hash, root.Hash, inc), 403, "capability_denied", "d is not a constituent")
-	// The grantee is not a constituent.
-	r4Expect(t, r4Dispatch(gr.p, gr.g, root.Hash, root.Hash, inc), 403, "capability_denied", "g is the root's grantee")
-
-	// In signers but did not sign.
-	root2, inc2 := gr.root(t, 2, L, gr.b)
-	r4Expect(t, r4Dispatch(gr.p, gr.c, root2.Hash, root2.Hash, inc2), 403, "capability_denied", "c is a constituent with no signature")
-
-	// A constituent is not a granter of a link below the group root.
-	root3, inc3 := gr.root(t, 2, L, gr.b, gr.c)
-	below := r4Link(t, L.PeerID(), gr.g, gr.h, root3.Hash)
-	inc3.Add(below)
-	inc3.Add(gr.g.SignEntity(below))
-	inc3.Add(gr.h.PeerEntity())
-	r4Expect(t, r4Dispatch(gr.p, gr.b, below.Hash, below.Hash, inc3), 403, "capability_denied", "constituent b revoking a link below the group root")
-	r4Expect(t, r4Dispatch(gr.p, gr.g, below.Hash, below.Hash, inc3), 200, "", "antecedent: g granted the link below the root")
-}
-
 func TestS7r4MultiGranterCount(t *testing.T) {
 	gr := newR4Group(t)
 	L := gr.p.identity
-	withdraw := func(root Entity, s Identity) {
-		gr.p.store.BindIfAbsent(r4WithdrawalPath(gr.p, root.Hash, s), mustEntity("primitive/any", emptyMap()))
+	// Revision 11: the count is of signatures by keys not revoked here (S-9). A deny
+	// entry without `before` revokes a constituent's key at this peer.
+	deny := func(s Identity) {
+		gr.p.store.Bind("/"+gr.p.localPeer+"/system/peer/deny/"+hexOf(s.IdentityHash()), mustEntity("system/peer/deny",
+			cbor.NewMap(cbor.Entry("peer", cbor.Bytes(s.IdentityHash())))))
 	}
-	// Rev 5/6: the chain step counts every verifying signature; withdrawals are the
-	// revocation step's (one live count), so a withdrawal-killed root is REVOKED
-	// (capability_revoked), not a chain failure. BEFORE (rev 4): the chain step skipped
-	// withdrawn signatures and the root answered capability_denied.
 	verdict := func(root Entity, inc Included) Verdict {
 		v := verifyCapabilityChain(gr.p.localPeer, gr.p.store, root, inc)
 		if v == VerdictAllow && isRevoked(gr.p.localPeer, gr.p.store, root, inc) {
@@ -282,32 +105,22 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 		return v
 	}
 
-	// Signed by 3 of threshold 2: survives one withdrawal, dies at the second.
+	// Signed by 3 of threshold 2: survives one revoked key, dies at the second.
 	root, inc := gr.root(t, 2, L, gr.b, gr.c)
 	if verdict(root, inc) != VerdictAllow {
 		t.Fatal("antecedent: a 2-of-3 root signed by all three verifies")
 	}
-	withdraw(root, gr.b)
+	deny(gr.b)
 	if verdict(root, inc) != VerdictAllow {
-		t.Error("one withdrawal from a root with slack must not kill it")
+		t.Error("one revoked constituent key must not kill a root with slack")
 	}
-	withdraw(root, gr.c)
+	deny(gr.c)
 	if verdict(root, inc) != VerdictRevoked {
-		t.Error("a root with fewer than threshold unwithdrawn signatures must not verify")
-	}
-
-	// Signed by exactly threshold: one withdrawal kills it. (3-of-3: a 2-of-3 with the
-	// same signers and grantee would be the SAME entity as `root` above.)
-	exact, incE := gr.root(t, 3, L, gr.b, gr.c)
-	if verdict(exact, incE) != VerdictAllow {
-		t.Fatal("antecedent: a 3-of-3 root signed by all three verifies")
-	}
-	withdraw(exact, gr.b)
-	if verdict(exact, incE) != VerdictRevoked {
-		t.Error("a root signed by exactly threshold dies when one constituent withdraws")
+		t.Error("a root with fewer than threshold signatures by unrevoked keys is revoked")
 	}
 
 	// Landed M6: the local peer is in signers AND HAS SIGNED.
+	gr = newR4Group(t)
 	unsignedLocal, incU := gr.root(t, 2, gr.b, gr.c)
 	if verdict(unsignedLocal, incU) != VerdictAuthzDeny {
 		t.Error("M6: a root the local peer is in but did not sign must not verify")
@@ -316,139 +129,7 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 
 // ── item 5 ──────────────────────────────────────────────────────────────────
 
-// r4Fan: CASE_B_QUOTA_PER_REVOKER+extra links granted by Y under l1, each signed.
-func r4Fan(t *testing.T, c s7Chain, n int) []Entity {
-	t.Helper()
-	L := c.f.p.identity
-	out := make([]Entity, n)
-	for i := 0; i < n; i++ {
-		l := r4Link(t, L.PeerID(), c.f.y, c.z, c.l1.Hash, cbor.Entry("created_at", cbor.Uint(uint64(i+1))))
-		c.inc.Add(l)
-		c.inc.Add(c.f.y.SignEntity(l))
-		out[i] = l
-	}
-	return out
-}
-
-func TestS7r4CaseBQuota(t *testing.T) {
-	const quota = 1024 // CASE_B_QUOTA_PER_REVOKER; literal so this file compiles against the rev-3 tree
-	c := newS7(t)
-	p := c.f.p
-	links := r4Fan(t, c, quota+1)
-	// A multi-granter root Y is a constituent of, for the withdrawal arm.
-	gRoot, gInc := msBuild(t, []Identity{p.identity, c.f.y, c.f.x}, 2, c.z, []Identity{p.identity, c.f.y, c.f.x})
-	gInc.Add(gRoot)
-	for k, e := range gInc {
-		c.inc[k] = e
-	}
-	for i := 0; i < quota; i++ {
-		if o := r4Dispatch(p, c.f.y, links[i].Hash, links[i].Hash, c.inc); o.status != 200 {
-			t.Fatalf("revoke %d under the quota: %d %q", i, o.status, ocCode(o))
-		}
-	}
-	r4Expect(t, r4Dispatch(p, c.f.y, links[quota].Hash, links[quota].Hash, c.inc), 429, "rate_limited", "past the quota")
-	if _, ok := p.store.GetAt(revocationMarkerPath(p.localPeer, links[quota].Hash)); ok {
-		t.Error("a revoke past the quota must write nothing")
-	}
-	r4Expect(t, r4Dispatch(p, c.f.y, gRoot.Hash, gRoot.Hash, c.inc), 429, "rate_limited", "a withdrawal counts against the same quota")
-	if _, ok := p.store.GetAt(r4WithdrawalPath(p, gRoot.Hash, c.f.y)); ok {
-		t.Error("a withdrawal past the quota must write nothing")
-	}
-	// The quota is per revoker: X (upstream granter) is unaffected.
-	r4Expect(t, r4Dispatch(p, c.f.x, links[quota].Hash, links[quota].Hash, c.inc), 200, "", "another revoker")
-	r4Expect(t, r4Dispatch(p, c.f.x, gRoot.Hash, gRoot.Hash, c.inc), 200, "", "another revoker's withdrawal")
-}
-
-func TestS7r4CaseBQuotaConcurrent(t *testing.T) {
-	const quota, extra = 1024, 76
-	c := newS7(t)
-	p := c.f.p
-	links := r4Fan(t, c, quota+extra)
-	var mu sync.Mutex
-	counts := map[uint64]int{}
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 32)
-	for _, l := range links {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(l Entity) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			o := r4Dispatch(p, c.f.y, l.Hash, l.Hash, c.inc)
-			mu.Lock()
-			counts[o.status]++
-			mu.Unlock()
-		}(l)
-	}
-	wg.Wait()
-	if counts[200] != quota || counts[429] != extra {
-		t.Errorf("concurrent revokes: %v, want %d×200 and %d×429", counts, quota, extra)
-	}
-	bound := 0
-	for _, l := range links {
-		if _, ok := p.store.GetAt(revocationMarkerPath(p.localPeer, l.Hash)); ok {
-			bound++
-		}
-	}
-	if bound != quota {
-		t.Errorf("markers bound = %d, want exactly %d", bound, quota)
-	}
-}
-
 // ── item 6 ──────────────────────────────────────────────────────────────────
-
-func r4Put(c s7Chain, wide Entity, rel string) outcome {
-	p := c.f.p
-	params := mustEntity("system/tree/put-request", cbor.NewMap(cbor.Entry("entity", EmptyParams().ToCbor())))
-	exec := MakeExecute("r4", "/"+p.localPeer+"/system/tree", "put", params,
-		withAuthor(c.f.y.IdentityHash()), withCapability(wide.Hash), withResource(ResourceTarget(rel)))
-	return r4Run(p, exec, c.inc, c.f.y)
-}
-
-func TestS7r4WithdrawalsGrowOnly(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	L := p.identity
-	wide := r4Link(t, L.PeerID(), L, c.f.y, nil)
-	c.inc.Add(wide)
-	c.inc.Add(L.SignEntity(wide))
-	r4Expect(t, r4Put(c, wide, "app/ok"), 200, "", "antecedent: Y may put")
-	r4Expect(t, r4Put(c, wide, "system/capability/withdrawals/aa/bb"), 403, "permission_denied", "tree put under withdrawals/")
-	r4Expect(t, r4Put(c, wide, "system/capability/withdrawals"), 403, "permission_denied", "tree put AT withdrawals")
-	r4Expect(t, r4Put(c, wide, "system/capability/revocations/aa"), 403, "permission_denied", "tree put under revocations/ (rev 3)")
-	r4Expect(t, r4Put(c, wide, "system/capability/withdrawalsX/a"), 200, "", "a sibling sharing the prefix is not grow-only")
-}
-
-// handlers/unregister unbinds abs(pattern) with no reserved-path test: it deleted a
-// revocation marker (and would a withdrawal). The reservation binds every write path.
-func TestS7r4UnregisterCannotUnbindGrowOnly(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	L := p.identity
-	wide := r4Link(t, L.PeerID(), L, c.f.y, nil)
-	c.inc.Add(wide)
-	c.inc.Add(L.SignEntity(wide))
-	r4Expect(t, r4Dispatch(p, c.f.x, c.l1.Hash, c.l1.Hash, c.inc), 200, "", "antecedent: X revokes l1")
-	markerRel := "system/capability/revocations/" + hexOf(c.l1.Hash)
-	gRoot, gInc := msBuild(t, []Identity{L, c.f.y, c.f.x}, 2, c.z, []Identity{L, c.f.y, c.f.x})
-	gInc.Add(gRoot)
-	for k, e := range gInc {
-		c.inc[k] = e
-	}
-	r4Expect(t, r4Dispatch(p, c.f.x, gRoot.Hash, gRoot.Hash, c.inc), 200, "", "antecedent: X withdraws")
-	wRel := "system/capability/withdrawals/" + hexOf(gRoot.Hash) + "/" + hexOf(c.f.x.IdentityHash())
-	for _, rel := range []string{markerRel, wRel} {
-		exec := MakeExecute("r4", "/"+p.localPeer+"/system/handler", "unregister", EmptyParams(),
-			withAuthor(c.f.y.IdentityHash()), withCapability(wide.Hash), withResource(ResourceTarget("system/handler/"+rel)))
-		r4Expect(t, r4Run(p, exec, c.inc, c.f.y), 403, "permission_denied", "unregister at "+rel)
-		if _, ok := p.store.GetAt("/" + p.localPeer + "/" + rel); !ok {
-			t.Errorf("unregister unbound the grow-only entry at %s", rel)
-		}
-	}
-	if !isRevoked(p.localPeer, p.store, c.l2, c.inc) {
-		t.Error("l2 must stay revoked")
-	}
-}
 
 // ── item 7 ──────────────────────────────────────────────────────────────────
 

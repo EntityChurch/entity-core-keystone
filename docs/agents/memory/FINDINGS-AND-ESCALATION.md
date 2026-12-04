@@ -10,6 +10,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- A REVIEW THAT ANSWERS THE THREAT AS FRAMED PROPOSES A RULE ABOUT WHO MAY ACT — ASK FIRST WHAT TOKEN AUTHORIZED THE WRITE, AND IF NONE DID, REMOVE THE TOKEN-LESS PATH
 - A RAW CONTROL BYTE IN A SOURCE FILE MAKES IT INVISIBLE TO EVERY GREP-BASED AUDIT — and the audit reports "absent", not "could not look"
 - "THE SPEC DOES NOT SAY" IS A CLAIM ABOUT YOUR SEARCH, AND WE PUBLISHED ONE AS A CLAIM ABOUT THE SPEC — SEARCH THE SECTION THE BEHAVIOUR BELONGS TO, NOT THE WORDS THE QUESTION IS PHRASED IN
 - RATIFIED, FIFTH OCCURRENCE OF THE FALSE-NEGATIVE CLASS AND THE FIRST THAT UNDERSTATES A CAPABILITY: A SURVEY KEYED ON A LIST YOU AUTHORED CANNOT SEE WHAT YOU DID NOT THINK OF, AND IT REPORTS "ABSENT" RATHER THAN "COULD NOT LOOK."
@@ -34,6 +35,27 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A CLOCK RULE REVIEWED AGAINST "STEP" AND "RESTART" STILL MISSES THE CLOCKS THAT STOP, LOOP AND START WRONG — RUN THE WHOLE SCENARIO BATTERY
 
 ---
+
+- **A REVIEW THAT ANSWERS THE THREAT AS FRAMED PROPOSES A RULE ABOUT WHO MAY ACT — ASK FIRST WHAT TOKEN AUTHORIZED THE WRITE, AND IF NONE DID, REMOVE THE TOKEN-LESS PATH.** Candidate, 2026-10-11 (first occurrence; it is ours). Arch asked us to "find a
+  durable write a free identity can still make". `ROUTING-2026-10-08-a` found four, all real, and
+  proposed fixes in the threat's own frame: R-2 *"binds only when the root grantee holds a policy
+  entry"*, which became revision 7's "party the operator chose", and R-3 *"a capability on
+  `system/validate/*` that the floor never covers"*, which became the seam rule. The operator had
+  revision 11 withdraw both: **a token grants what it grants, and nothing is decided by who a party
+  is or by what a token may contain.** Landed §6.2 already said it (*"no carve-out, no
+  granter-identity check"*; *"there is no mechanism to forbid raw `tree:put`, and there should not
+  be"*). **Mechanism:** every write in revisions 4–10's "free identity" family was one the proposal
+  let a caller cause **with no token**: case-(b) revoke, withdrawals, self-revocations kept from any
+  `included`, and landed signature ingestion. Each revision bounded one of those writes by identity
+  (quota → payer → chosen → cache → tiers → held group) instead of asking why it needed no token. We
+  built every step on M1 and reported "built", which reads as endorsement. **The test, three
+  questions:** *authorization* comes from the token presented and nothing else; *retention* is a
+  lifetime (a record lives as long as what it cancels); and if a rule needs to know who a party is,
+  the rule is wrong. **Enforcement:** `tools/review-authority-gate.py` (in `make lint`, with a
+  self-test that refuses R-2 and R-3 as written): every proposed-fix paragraph in an outbox packet
+  dated 2026-10-11 or later names its authorizing token or says it persists nothing, and none is
+  keyed on identity vocabulary. It is a text gate and catches the shape, not the reasoning. The
+  reasoning is the three questions, asked before the fix is written.
 
 - **A RAW CONTROL BYTE IN A SOURCE FILE MAKES IT INVISIBLE TO EVERY GREP-BASED AUDIT — and the
   audit reports "absent", not "could not look".** RATIFIED 2026-09-01, two peers, same session.

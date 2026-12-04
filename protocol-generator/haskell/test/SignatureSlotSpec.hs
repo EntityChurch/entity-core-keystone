@@ -6,11 +6,12 @@
 -- verified binding is never displaced."/ The invariant pointer is §3.5's
 -- @/{signer}/system/signature/{hex(target)}@, keyed by SIGNER.
 --
--- The choke point is 'Store.bindWhenQuota' — every bind in this peer (envelope
--- ingest, tree put, register, bootstrap, the owner cap, revoke) goes through it — so
--- the rows below drive it from each entry: tree put through the real 'dispatch',
--- envelope ingest through the real 'dispatch', and 'Store.bind' directly (what every
--- handler calls). A refused tree put answers 403 @permission_denied@.
+-- The choke point is 'Store.bindCore' — every bind in this peer (tree put and the
+-- signatures it carries, register, bootstrap, the owner cap, revoke) goes through it
+-- — so the rows below drive it from each entry: tree put through the real
+-- 'dispatch', and 'Store.bind' directly (what every handler calls). A refused tree
+-- put answers 403 @permission_denied@. (Envelope ingestion is gone: D8 of the M1
+-- round, 2026-10-11 — row (3) now asserts it binds nothing.)
 --
 -- RED (2026-10-07, before any source change): rows (1)-(7) and (9) failed — every
 -- junk/mis-slotted/mis-targeted/non-signature put answered 200 and bound, and the
@@ -114,10 +115,13 @@ spec = describe "S-10 (post-0.8.3.25 rev 4): a signature is bound at its slot on
     bound <- boundAt h slot
     (a, fst b, c, bound) `shouldBe` (pd, 200, pd, Just (entHash genuine))
 
-  -- (3) Envelope ingest (§6.5): a junk signature carried in `included` is not bound;
-  -- the genuine one is; junk carried again does not displace it.
-  -- PLANT S2: bind in ingestSignatures with an unchecked write.
-  it "(3) envelope ingest: junk not bound, genuine bound, junk again does not displace [RED]" $ do
+  -- (3) D8 (M1 round; post-0.8.3.25 S-10 rev 9, "carrying a thing persists
+  -- nothing"): a signature carried on an ordinary request is bound NOWHERE, junk or
+  -- genuine. The one route by which a carried signature persists is an operation
+  -- that binds the entity it signs: a tree:put of the target binds the genuine
+  -- signature it carries (verify-before-bind still refuses junk carried that way).
+  -- RED against the rev-6 build: the carried genuine signature was bound by ingest.
+  it "(3) D8: carriage binds no signature; a tree:put of the target binds the genuine one it carries, never junk [RED M1]" $ do
     h <- newH False
     let ow = hOwner h
         t = targetE "three"
@@ -125,13 +129,18 @@ spec = describe "S-10 (post-0.8.3.25 rev 4): a signature is bound at its slot on
         genuine = signEntity ow t
         ping = makeEntity "primitive/any" (VMap [])
         carry s = callAs h (capFor h putGrant) [s] "system/tree" "get" ping (Just (treeGetResource ["app/x"] []))
-    _ <- carry (junkBy ow t)
-    afterJunk <- boundAt h slot
+        putTarget extra =
+          callAs h (capFor h putGrant) extra "system/tree" "put"
+            (makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor t)]))
+            (Just (treeGetResource ["app/three"] []))
     _ <- carry genuine
-    afterGenuine <- boundAt h slot
-    _ <- carry (junkBy ow t)
-    afterJunk2 <- boundAt h slot
-    (afterJunk, afterGenuine, afterJunk2) `shouldBe` (Nothing, Just (entHash genuine), Just (entHash genuine))
+    afterCarry <- boundAt h slot
+    r1 <- putTarget [junkBy ow t]
+    afterJunkPut <- boundAt h slot
+    r2 <- putTarget [genuine]
+    afterGenuinePut <- boundAt h slot
+    (afterCarry, rStatus r1, afterJunkPut, rStatus r2, afterGenuinePut)
+      `shouldBe` (Nothing, 200, Nothing, 200, Just (entHash genuine))
 
   -- (4) F-1's shape: a party's genuine signature put at ANOTHER peer's slot. The
   -- slot's {signer} is not the signature's signer — refused, nothing bound.

@@ -1,23 +1,20 @@
 package peer
 
-// Post-0.8.3.25 rev 3 S-7 — revocation at every link, markers grow-only, and a granter
-// may revoke what it granted (K-23). The wire arms (intermediate, leaf, marker delete)
-// are driven by the oracle's K-23 checks; this file holds the arm the oracle does not
-// drive — (b), a granter revoking its own link with no revoke capability — plus the
-// in-process statement of the other three.
+// Post-0.8.3.25 rev 3 S-7 — revocation at every link, and a repeat revoke never
+// overwrites its marker (K-23). The wire arms (intermediate, leaf) are driven by the
+// oracle's K-23 checks; this file holds the in-process statement of them.
+//
+// Revision 11 (2026-10-11) DELETED the other two arms with the code: a granter revoking
+// its own link with no revoke capability (case (b) — refused now, see rev11_test.go's
+// TestRev11RevokeIsTheOrdinaryCapabilityCheck), and the grow-only marker subtree (a
+// covering token may write or delete there, TestRev11FormerlyReservedPathsAreOrdinary).
 //
 // BEFORE (measured 2026-10-06, oracle go@20c1751 -category security, all five M1
-// peers): revocation_intermediate_link_denied FAIL, revocation_leaf_link_denied PASS,
-// revocation_marker_delete_refused FAIL. isRevoked read only the presented token and
-// the root; tree put bound anything under revocations/.
+// peers): revocation_intermediate_link_denied FAIL, revocation_leaf_link_denied PASS.
+// isRevoked read only the presented token and the root.
 //
-// PLANTS (run 2026-10-06 in output/scratch/plant-s7; R1, R3, R4 redden this file):
-//   R1 isRevoked checks only the presented token and the root → TestS7IntermediateLink
-//   R2 drop the inRevocationSubtree guard in tree put           → NOT caught here (verified
-//      2026-10-06): this file never drives tree put; the oracle's wire check
-//      revocation_marker_delete_refused is that guard's only test
-//   R3 granterMayRevoke returns false                           → TestS7GranterRevokesOwnLink
-//   R4 granterMayRevoke matches the grantee as well             → TestS7GranterRevokesOwnLink (grantee row)
+// PLANT (run 2026-10-06 in output/scratch/plant-s7): R1 isRevoked checks only the
+// presented token and the root → TestS7IntermediateLink.
 
 import (
 	"testing"
@@ -111,7 +108,9 @@ func TestS7UnresolvableLinkIsRevoked(t *testing.T) {
 	}
 }
 
-func TestS7MarkerSubtreeGrowOnly(t *testing.T) {
+// `revoke` never overwrites an existing marker: a repeat revoke is idempotent. (This is
+// the handler's own rule — kept by revision 11 — not a reservation on the path.)
+func TestS7RepeatRevokeKeepsTheMarker(t *testing.T) {
 	c := newS7(t)
 	p := c.f.p
 	c.revoke(p.identity, c.l1)
@@ -120,39 +119,8 @@ func TestS7MarkerSubtreeGrowOnly(t *testing.T) {
 	if before == "" {
 		t.Fatal("antecedent: revoke must bind a marker")
 	}
-	// A second revoke never overwrites the marker.
 	c.revoke(c.f.x, c.l1)
 	if p.store.HashAt(path) != before {
 		t.Error("a second revoke must not overwrite the marker")
-	}
-	if !inRevocationSubtree(p.localPeer, path) {
-		t.Error("the marker path must be inside the grow-only subtree")
-	}
-	if inRevocationSubtree(p.localPeer, "/"+p.localPeer+"/system/capability/revocationsX") {
-		t.Error("a sibling path that merely shares the prefix is not in the subtree")
-	}
-}
-
-func TestS7GranterRevokesOwnLink(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	rows := []struct {
-		by    Identity
-		token Entity
-		want  bool
-		why   string
-	}{
-		{c.f.x, c.l1, true, "X granted l1"},
-		{c.f.x, c.l2, true, "X granted a link above l2"},
-		{c.f.y, c.l2, true, "Y granted l2"},
-		{c.f.y, c.l1, false, "Y is l1's grantee, not a granter at or above it"},
-		{c.z, c.l2, false, "Z is l2's grantee and granted nothing"},
-		{c.z, c.root, false, "Z granted nothing on root's chain"},
-	}
-	for _, r := range rows {
-		got := granterMayRevoke(p.localPeer, p.store, c.revokeExec(r.by, r.token), c.inc)
-		if got != r.want {
-			t.Errorf("granterMayRevoke = %v, want %v: %s", got, r.want, r.why)
-		}
 	}
 }

@@ -304,7 +304,10 @@ func coreTypeDefs() []typeDef {
 			f("parent", opt(fref("system/hash"))),
 			f("resource_limits", opt(fref("system/resource-limits"))),
 		),
+		// `audience` (post-0.8.3.25 S-7, kept by revision 11): required, the system/peer
+		// hash of the one peer at which the root is valid; a member of `signers`.
 		def("system/capability/multi-granter").withFields(
+			f("audience", fref("system/hash")),
 			f("signers", farray(spHash)),
 			f("threshold", fref("primitive/uint")),
 		),

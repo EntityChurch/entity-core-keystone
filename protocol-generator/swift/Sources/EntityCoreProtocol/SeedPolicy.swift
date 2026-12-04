@@ -53,8 +53,13 @@ public struct SeedEntry: Sendable {
     /// "self" | "default" | <identity_hash_hex> | <base58_peer_id>.
     public let grantee: String
     public let grants: [SeedGrant]
-    public init(grantee: String, grants: [SeedGrant]) {
-        self.grantee = grantee; self.grants = grants
+    /// The entry's optional `ttl_ms` (`seed-policy.schema.json`, A-49): landed §3.6's
+    /// ceiling on tokens minted under the entry — `0` expires immediately, `nil` (absent)
+    /// is no bound — and, under the rev-11 M1 round (B2), the handshake mint's lifetime.
+    /// Written into the materialized policy entry.
+    public let ttlMs: UInt64?
+    public init(grantee: String, grants: [SeedGrant], ttlMs: UInt64? = nil) {
+        self.grantee = grantee; self.grants = grants; self.ttlMs = ttlMs
     }
 }
 

@@ -39,20 +39,12 @@ module EntityCore.Store
   , signatureSlot
   , signatureSlotVerdict
   , bindIfAbsent
-  , QuotaBind (..)
-  , bindIfAbsentQuota
   , unbind
   , hashAt
   , getAt
   , listing
   , snapshotContentFn
   , snapshotTreeMember
-    -- * private state (S-5 rev 6): quota counts, never bound in the tree
-  , granteeQuotaKey
-  , revokerQuotaKey
-  , quotaCount
-  , dropPrivateQuota
-  , setPrivateQuota
   , bindingsUnder
   , snapshotGetFn
   ) where
@@ -94,16 +86,11 @@ data Store = Store
   , stTree :: TVar (Map Text ByteString) -- ^ path → content_hash
   , stContentConsumers :: TVar [ContentStoreEvent -> IO ()]
   , stTreeConsumers :: TVar [TreeChangeEvent -> IO ()]
-  , stQuota :: TVar (Map ByteString Int)
-    -- ^ per-key write counts for 'bindIfAbsentQuota': post-0.8.3.25 S-7's root-grantee
-    -- quota and per-revoker sub-limit ('granteeQuotaKey' / 'revokerQuotaKey'). PRIVATE
-    -- state (S-5 rev 6): never bound in the tree, rebuilt at start from @charged_to@.
-    -- In memory, as the store itself is.
   }
 
 newStore :: IO Store
 newStore =
-  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO [] <*> newTVarIO Map.empty
+  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO []
 
 -- | Register an emit consumer (§6.10 consumer-registration primitive). Reachable
 -- any time, incl. post-bootstrap. Delivery is sync-inline (impl-defined §9.4).
@@ -157,8 +144,8 @@ bind st path e = () <$ bindWhen (const True) st path e
 -- transaction, so the binding stays verifiable.
 bindChecked :: Store -> (ByteString -> Maybe Entity) -> Text -> Entity -> IO (Either SlotVerdict ())
 bindChecked st extra path e =
-  bindWhenQuota (const True) [] extra st path e >>= \case
-    QSignatureRefused v -> pure (Left v)
+  bindCore (const True) extra st path e >>= \case
+    BSignatureRefused v -> pure (Left v)
     _ -> pure (Right ())
 
 -- ── S-10: verify before bind, at the ONE choke point ─────────────────────────
@@ -167,8 +154,8 @@ bindChecked st extra path e =
 -- invariant pointer only after it verifies. A slot holding a signature that does
 -- not verify is reclaimed by one that does; a verified binding is never
 -- displaced." The pointer is @/{signer}/system/signature/{hex(target)}@, keyed by
--- SIGNER. The check lives in 'bindWhenQuota', which every bind in this peer goes
--- through — envelope ingest, tree put, register, the bootstrap grants, the owner
+-- SIGNER. The check lives in 'bindCore', which every bind in this peer goes
+-- through — tree put, register, the bootstrap grants, the owner
 -- cap — and it runs inside the bind's own transaction, so two concurrent writers
 -- cannot both see an unverified slot.
 
@@ -225,60 +212,41 @@ signatureSlotVerdict resolve path current new = case signatureSlot path of
     | otherwise -> SlotAdmit
 
 -- | 'bind' only when nothing is bound at @path@, decided in the same transaction
--- as the write; True iff it bound. The grow-only revocation set (post-0.8.3.25
--- rev 3 S-7) rests on this: a check-then-'bind' in IO would let two concurrent
--- revokes both see an empty path and the second overwrite the first.
+-- as the write; True iff it bound. @revoke@ rests on this (a marker is never
+-- overwritten, so a repeat revoke is idempotent): a check-then-'bind' in IO would
+-- let two concurrent revokes both see an empty path and the second overwrite the
+-- first.
 bindIfAbsent :: Store -> Text -> Entity -> IO Bool
 bindIfAbsent = bindWhen (== Nothing)
 
 bindWhen :: (Maybe ByteString -> Bool) -> Store -> Text -> Entity -> IO Bool
-bindWhen admit st path e = (== QBound) <$> bindWhenQuota admit [] (const Nothing) st path e
+bindWhen admit st path e = (== BBound) <$> bindCore admit (const Nothing) st path e
 
--- | What 'bindIfAbsentQuota' did. 'QSignatureRefused' is S-10's refusal, which
--- any bind can meet.
-data QuotaBind = QBound | QAlreadyBound | QOverQuota | QSignatureRefused SlotVerdict
+-- | What 'bindCore' did. 'BSignatureRefused' is S-10's refusal, which any bind can
+-- meet. (The M1 round deleted the per-key quota this used to count: D1.)
+data BindResult = BBound | BAlreadyBound | BSignatureRefused SlotVerdict
   deriving (Eq, Show)
 
--- | 'bindIfAbsent' that also counts against EVERY @(key, limit)@ quota given, in ONE
--- transaction: a bound path is 'QAlreadyBound' (nothing written, nothing counted);
--- otherwise any key already at its @limit@ is 'QOverQuota' (nothing written, nothing
--- counted); otherwise the bind happens and every count goes up. No check-then-act
--- window, so concurrent writers cannot overshoot a limit at all (post-0.8.3.25 S-7:
--- the root grantee's quota and the per-revoker sub-limit rest on this).
-bindIfAbsentQuota :: Store -> [(ByteString, Int)] -> Text -> Entity -> IO QuotaBind
-bindIfAbsentQuota st quotas = bindWhenQuota (== Nothing) quotas (const Nothing) st
-
 -- | THE bind. Every exported bind reaches the tree through here, and only here.
-bindWhenQuota ::
+bindCore ::
   (Maybe ByteString -> Bool) ->
-  [(ByteString, Int)] ->
   (ByteString -> Maybe Entity) ->
   Store ->
   Text ->
   Entity ->
-  IO QuotaBind
-bindWhenQuota admit quota extra st path e = do
+  IO BindResult
+bindCore admit extra st path e = do
   r <- atomically $ do
     tm <- readTVar (stTree st)
     cm0 <- readTVar (stContent st)
     let !prev = Map.lookup path tm
         resolve h = case Map.lookup h cm0 of Just x -> Just x; Nothing -> extra h
         verdict = signatureSlotVerdict resolve path (prev >>= (`Map.lookup` cm0)) e
-    -- The quota map is read only by a quota'd bind, so ordinary binds never
-    -- conflict with it.
-    overQuota <- case quota of
-      [] -> pure False
-      qs -> do
-        qm <- readTVar (stQuota st)
-        pure (any (\(k, limit) -> Map.findWithDefault 0 k qm >= limit) qs)
     if not (admit prev)
-      then pure (Left QAlreadyBound)
+      then pure (Left BAlreadyBound)
       else if verdict == SlotUnverified || verdict == SlotTaken
-      then pure (Left (QSignatureRefused verdict))
-      else if overQuota
-      then pure (Left QOverQuota)
+      then pure (Left (BSignatureRefused verdict))
       else do
-        forM_ quota $ \(k, _) -> modifyTVar' (stQuota st) (Map.insertWith (+) k 1)
         -- A verified signature's signer is kept beside it, so a later verdict at
         -- this slot can resolve it without the envelope that carried it.
         let signerNew = case (verdict, bytesField e "signer") of
@@ -299,7 +267,7 @@ bindWhenQuota admit quota extra st path e = do
         ts <- readTVarIO (stTreeConsumers st)
         forM_ ts $ \f ->
           f (TreeChangeEvent (deriveEventType previous (Just (entHash e))) path (Just (entHash e)) previous)
-      pure QBound
+      pure BBound
 
 unbind :: Store -> Text -> IO ()
 unbind st path = do
@@ -361,30 +329,6 @@ listing st prefix0 = do
         (maybe hOld Just hNew, dOld || dNew)
       acc = Map.foldlWithKey' step Map.empty tm
   pure $ sortOn (\(s, _, _) -> s) [(seg, h, d) | (seg, (h, d)) <- Map.toList acc]
-
--- ── private state: the quota counts (post-0.8.3.25 S-5 rev 6, S-7) ────────────
-
--- | The quota key of a chain ROOT GRANTEE (rev 5: case-(b) growth is charged there),
--- or of a pre-threshold withdrawal's constituent (rev 6).
-granteeQuotaKey :: ByteString -> ByteString
-granteeQuotaKey h = BS.cons 0x47 h -- 'G'
-
--- | The quota key of a per-revoker sub-limit (rev 5 permits one; this peer keeps the
--- rev 4 limit as it).
-revokerQuotaKey :: ByteString -> ByteString
-revokerQuotaKey h = BS.cons 0x52 h -- 'R'
-
-quotaCount :: Store -> ByteString -> IO Int
-quotaCount st key = Map.findWithDefault 0 key <$> readTVarIO (stQuota st)
-
--- | Drop every count, as a restart drops in-memory state (the test seam for
--- "the count survives a restart").
-dropPrivateQuota :: Store -> IO ()
-dropPrivateQuota st = atomically (writeTVar (stQuota st) Map.empty)
-
--- | Replace every count (the rebuild at start, from the subtrees' @charged_to@).
-setPrivateQuota :: Store -> Map ByteString Int -> IO ()
-setPrivateQuota st m = atomically (writeTVar (stQuota st) m)
 
 -- | Every binding at or under @prefix@, with its entity (a path whose content is
 -- missing is skipped).

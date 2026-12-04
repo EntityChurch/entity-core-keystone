@@ -147,7 +147,8 @@ def admitAtPath (d : Data) (extra : List Entity) (path : String) (e : Entity) : 
 that verifies for that slot's signer and target, reclaims a slot whose bound signature
 does not verify, and never displaces one that does (post-0.8.3.25 rev 4, S-10). `extra`
 is where a signer's `system/peer` may be found besides the content store (the request's
-`included`). `onlyIfAbsent` refuses any bound path (S-7's grow-only marker write).
+`included`). `onlyIfAbsent` refuses any LIVE bound path (S-7: `revoke` never overwrites an
+existing marker).
 The admission check, the Store step and the Bind step are ONE `modifyGet` under the
 mutex, so two racing writers cannot both pass the check. Reports whether it bound.
 Events: a content event per new entity (the bound one, then the signer), then a tree
@@ -155,7 +156,14 @@ event when the binding changed. -/
 def bindCore (s : Store) (path : String) (e : Entity) (extra : List Entity)
     (onlyIfAbsent : Bool) : IO Bool := do
   let r : Option (List (IO Unit)) ← s.mutex.atomically (modifyGet fun d =>
-    let admitted := if onlyIfAbsent && d.tree.contains path then none
+    -- `onlyIfAbsent`: a path bound to a DELETION MARKER is absent (a delete is how a
+    -- holder whose token covers the path unbinds it; revision 11 round, D6).
+    let boundLive := match d.tree.get? path with
+      | none => false
+      | some h => match d.content.get? (hex h) with
+        | some c => c.typ != "system/deletion-marker"
+        | none => true
+    let admitted := if onlyIfAbsent && boundLive then none
                     else admitAtPath d extra path e
     match admitted with
     | none => (none, d)
@@ -192,14 +200,15 @@ def bindChecked (s : Store) (path : String) (e : Entity) (extra : List Entity :=
 
 /-- §6.10 Bind step: Store then Bind; fires a tree event when the binding changes. An
 internal bind whose S-10 check refuses is a no-op — every internal caller binds a
-signature the local key made at the local slot, and ingest skips a junk one silently. -/
+signature the local key made at the local slot, and tree:put's carried-signature bind
+skips a junk one silently. -/
 def bind (s : Store) (path : String) (e : Entity) : IO Unit := do
   let _ ← bindCore s path e [] false
 
 /-- Bind `path → e` only if nothing is bound at `path`, and report whether it bound.
 The absence check, the Store step and the Bind step are ONE `modifyGet` under the store
-mutex, so two concurrent callers cannot both pass the check — the grow-only revocation
-set (S-7) needs exactly that (a separate check-then-`bind` lets two racing revokes each
+mutex, so two concurrent callers cannot both pass the check — `revoke`'s never-overwrite
+rule (S-7) needs exactly that (a separate check-then-`bind` lets two racing revokes each
 overwrite the other's marker). A signature slot asks S-10's question too. -/
 def bindIfAbsent (s : Store) (path : String) (e : Entity) : IO Bool :=
   bindCore s path e [] true

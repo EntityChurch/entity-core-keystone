@@ -31,8 +31,15 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 403, code: "forbidden_pattern",
                     message: "section 6.2: user-installed handlers MUST NOT register at system/* paths: " + pattern)
             }
+            // S-15 (B1): a handler a CALLER registers gets a grant ⊆ the caller's presented
+            // capability, by `request`'s subset test — beyond it, 403
+            // scope_exceeds_authority, before anything is written.
+            let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
+            if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), callerGrants) {
+                return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
+            }
             // The five §6.13a writes (manifest, types, grant, grant-sig, interface).
-            try await registerHandler(pattern: pattern, request: params(ctx.execute))
+            try await registerHandler(pattern: pattern, request: params(ctx.execute), byCaller: true)
             // register-result.
             let result = try Model.make(type: "system/handler/register-result", fields: [
                 ("pattern", .text(pattern)), ("registered", .bool(true)),
@@ -44,18 +51,8 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 400, code: "ambiguous_resource")
             }
             let pattern = patternFromHandlerResource(first)
-            // S-7 rev 4: "the reservation binds every write path", not one handler.
-            // unregister unbinds paths derived from the pattern, so a pattern naming a
-            // revocation marker or a withdrawal DELETED it and revived a revoked chain
-            // (found 2026-10-07; same shape as go). Same predicate as the tree put guard.
-            let p = identity.peerID
-            let unbound = ["/" + p + "/" + pattern,
-                           "/" + p + "/system/capability/grants/" + pattern,
-                           "/" + p + "/system/handler/" + pattern]
-            if unbound.contains(where: inGrowOnlySubtree) {
-                return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
-                    message: "unregister: the reserved grow-only subtrees are never unbound")
-            }
+            // D6 (rev-11 M1 round): the grow-only guard that stood here is deleted with the
+            // reservation — unregister is authorized by the ordinary capability check.
             try await unregisterHandler(pattern: pattern)
             let ok = try Model.emptyParams()
             return try okResponse(requestID: requestID, result: ok)
@@ -68,7 +65,10 @@ extension Peer {
     /// The five §6.13a/§6.2 normative writes for `register`. `request` is the
     /// `system/handler/register-request` data (`manifest`, `requested_scope`, ...);
     /// `nil` is a register with no request body, which declares nothing.
-    func registerHandler(pattern: String, request: CBORValue? = nil) async throws {
+    /// `byCaller`: the registration is at a CALLER's request (S-15) — a handler that
+    /// declares no scope then gets an EMPTY grant; the §6.8 default self-grant is only for
+    /// handlers the peer registers itself (`byCaller: false`).
+    func registerHandler(pattern: String, request: CBORValue? = nil, byCaller: Bool = false) async throws {
         let p = identity.peerID
         // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
         // a materialized `{type, data}` wrapper is tolerated and unwrapped.
@@ -93,14 +93,7 @@ extension Peer {
         // §6.8's pinned default (0.8.2.3), not `[]` — this bound `[]` unconditionally
         // until 2026-10-01. `requested_scope` is read off the request (§3.12's type) or
         // the manifest (§6.13's pseudocode spells it there).
-        let grantScope: [CBORValue]
-        if let rs = request?.mapValue("requested_scope")?.arrayValue ?? manifest?.mapValue("requested_scope")?.arrayValue {
-            grantScope = rs
-        } else if let ins = manifest?.mapValue("internal_scope")?.arrayValue {
-            grantScope = ins
-        } else {
-            grantScope = Capability.defaultSelfGrant
-        }
+        let grantScope = declaredGrantScope(request) ?? (byCaller ? [] : Capability.defaultSelfGrant)
         let grant = try Model.make(type: "system/capability/token", data: .textMap([
             ("grants", .array(grantScope)),
             ("granter", .bytes(identity.identityHash)),
@@ -130,6 +123,32 @@ extension Peer {
         await store.unbind(path: "/" + p + "/" + pattern)
         await store.unbind(path: "/" + p + "/system/capability/grants/" + pattern)
         await store.unbind(path: "/" + p + "/system/handler/" + pattern)
+    }
+
+    /// The grant scope a register request DECLARES: `requested_scope` (on the request or
+    /// its manifest), else the manifest's `internal_scope`; `nil` = declares none.
+    func declaredGrantScope(_ request: CBORValue?) -> [CBORValue]? {
+        var manifest = request?.mapValue("manifest")
+        if let m = manifest, m.mapValue("type")?.textValue != nil, let d = m.mapValue("data") { manifest = d }
+        if let rs = request?.mapValue("requested_scope")?.arrayValue ?? manifest?.mapValue("requested_scope")?.arrayValue {
+            return rs
+        }
+        return manifest?.mapValue("internal_scope")?.arrayValue
+    }
+
+    /// The grant a CALLER's register mints (S-15): what it declares, else empty.
+    func callerRegisteredGrantScope(_ request: CBORValue?) -> [CBORValue] {
+        declaredGrantScope(request) ?? []
+    }
+
+    /// S-15: every grant in `scope` ⊆ the caller's presented capability, by the subset
+    /// test `capability:request` applies (§6.2; both sides in the LOCAL frame). An empty
+    /// scope is within anything.
+    func scopeWithinCaller(_ scope: [CBORValue], _ callerGrants: [Capability.GrantEntry]) -> Bool {
+        scope.allSatisfy { g in
+            Capability.grantCoveredBy(Capability.GrantEntry.from(g), callerGrants,
+                                      childFrame: localPeerID, parentFrame: localPeerID, localPeerID: localPeerID)
+        }
     }
 
     func patternFromHandlerResource(_ resource: String) -> String {
@@ -232,17 +251,22 @@ extension Peer {
         return try okResponse(requestID: requestID, result: grant)
     }
 
-    /// §6.2 revoke: write a revocation marker — the sole revocation authority (S-7) — or,
-    /// for a constituent's case-(b) revoke of a K-of-N root, a withdrawal; a capability's
-    /// storage path is never touched.
+    /// §6.2 revoke: write a revocation marker — the sole revocation authority (S-7); a
+    /// capability's storage path is never touched.
     ///
-    /// THE RESPONSE IS THE EMPTY PARAMS ENTITY (`primitive/any`), not the record. Landed
-    /// §3.6/§6.2 declares no output type for `revoke` and the proposal adds none; the
-    /// record is read where it is bound (`tree:get` of the marker / withdrawal path). An
-    /// oracle row that reads the record from the revoke RESPONSE assumes an output the
-    /// text does not declare — that is reported upstream, not matched here (2026-10-08:
-    /// answering the bound record was built and reverted, so the five M1 peers answer
-    /// alike).
+    /// AUTHORIZATION is dispatch's ordinary check and nothing else (landed §6.2: a
+    /// capability covering `system/capability:revoke` on the target, "no carve-out, no
+    /// granter-identity check"). DELETED (rev-11 M1 round, D1/D2/D3): case (b), the
+    /// withdrawal record, `charged_to` and the 429 quota arm.
+    ///
+    /// THE MARKER (B4): `token`, `revoked_at`, `revoked_by` — the revoking caller's
+    /// `system/peer` hash (this peer's own for a revocation it makes on its own decision,
+    /// i.e. a call with no author) — and `expires_at`, the EARLIEST on the target's chain
+    /// when that chain resolves here (through the request's view), else absent: permanent.
+    /// A marker already bound is never overwritten (a repeat revoke is idempotent).
+    ///
+    /// THE RESPONSE IS THE EMPTY PARAMS ENTITY (`primitive/any`), as before: no
+    /// `revoke-result`, no `404`.
     func capabilityRevoke(requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
         guard let p = params(ctx.execute), let token = p.bytesAt("token") else {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
@@ -252,75 +276,35 @@ extension Peer {
         if token.allSatisfy({ $0 == 0 }) {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        let author = ctx.execute.data.bytesAt("author")
+        let revokedBy = ctx.execute.data.bytesAt("author") ?? identity.identityHash
         var revokedToken = ctx.included[HashKey(token)]
         if revokedToken == nil { revokedToken = await store.getByHash(token) }
-        let now = nowMillis()
-
-        // Case (b) was decided ONCE, by `verifyRequest`'s predicate (no check_permission
-        // ran for it), and is carried here with its charged party. A target-carried revoke
-        // the predicate refused and check_permission authorized is case (a): a plain
-        // marker, never a withdrawal, never charged.
-        let plan = ctx.caseB
-        let quota: (Store.CountedBind?) throws -> BuiltEntity? = { [self] outcome in
-            outcome == .overQuota ? try errorResponse(requestID: requestID, status: 429, code: "rate_limited") : nil
-        }
-        if let plan, plan.withdrawal, let author, let target = revokedToken {
-            // A constituent's case-(b) revoke of a K-of-N root WITHDRAWS its own signature
-            // — `system/capability/withdrawal` (rev 5), never a revocation marker.
-            var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("signer", .bytes(author)),
-                                                 ("revoked_at", .uint(now))]
-            if let exp = target.data.uintAt("expires_at") { fields.append(("expires_at", .uint(exp))) }
-            fields.append(("charged_to", .bytes(plan.chargedTo)))
-            let record = try Model.make(type: "system/capability/withdrawal", data: .textMap(fields))
-            let path = withdrawalPath(token, signer: author)
-            let outcome = await store.bindIfAbsentCharged(path: path, record.entity, charges: charges(plan, author))
-            if let refusal = try quota(outcome) { return refusal }
-            return try okResponse(requestID: requestID, result: try Model.emptyParams())
-        }
-        let markerPath = revocationMarkerPath(token)
-        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(now))]
-        if let author { fields.append(("revoked_by", .bytes(author))) }
-        // S-7 rev 5: the EARLIEST `expires_at` on the target's chain (absent only if no
-        // link has one) — the chain dies when its first link does.
+        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis())),
+                                             ("revoked_by", .bytes(revokedBy))]
         if let target = revokedToken, let exp = await earliestExpiry(onChainOf: target, included: ctx.included) {
             fields.append(("expires_at", .uint(exp)))
         }
-        if let plan { fields.append(("charged_to", .bytes(plan.chargedTo))) }   // rev 6, case (b) only
         let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
-        if let plan, let author {
-            let outcome = await store.bindIfAbsentCharged(path: markerPath, marker.entity, charges: charges(plan, author))
-            if let refusal = try quota(outcome) { return refusal }
-        } else {
-            // S-7: grow-only — a marker already bound is never overwritten (a second revoke
-            // is a no-op success and keeps the first record). One actor step.
-            _ = await store.bindIfAbsent(path: markerPath, marker.entity)
-        }
+        // Never overwrites: one actor step (`bindIfAbsent`).
+        _ = await store.bindIfAbsent(path: revocationMarkerPath(token), marker.entity)
         return try okResponse(requestID: requestID, result: try Model.emptyParams())
     }
 
-    /// Rev 5/6 quota: the declared quota of the CHARGED party (the chain's root grantee,
-    /// or a pre-threshold withdrawal's constituent), and this peer's per-revoker
-    /// sub-limit (kept from rev 4: one revoker can then spend at most that much of a
-    /// sibling's share).
-    func charges(_ plan: CaseBPlan, _ revoker: [UInt8]) -> [(account: String, limit: Int)] {
-        [(Store.chargedAccount(plan.chargedTo), chainQuotaPerRootGrantee),
-         (Store.revokerAccount(revoker), caseBQuotaPerRevoker)]
-    }
-
-    /// The earliest `expires_at` over `target` and its ancestors (resolved from
-    /// `included`, then the store); nil when no resolvable link has one.
+    /// The earliest `expires_at` over `target` and its ancestors, resolved through the
+    /// request's view (`included`, then the store) — `nil` when no link has one OR when
+    /// the chain does not resolve to its root here (B4: then the marker is permanent).
     func earliestExpiry(onChainOf target: Entity, included: [HashKey: Entity]) async -> UInt64? {
-        var current: Entity? = target
+        var current = target
         var out: UInt64?
         for _ in 0..<256 {
-            guard let c = current else { break }
-            if let e = c.data.uintAt("expires_at") { out = min(out ?? e, e) }
-            guard let parent = c.data.bytesAt("parent") else { break }
-            current = included[HashKey(parent)]
-            if current == nil { current = await store.getByHash(parent) }
+            if let e = current.data.uintAt("expires_at") { out = min(out ?? e, e) }
+            guard let parent = current.data.bytesAt("parent") else { return out }   // root reached
+            var next = included[HashKey(parent)]
+            if next == nil { next = await store.getByHash(parent) }
+            guard let n = next else { return nil }                                  // does not resolve here
+            current = n
         }
-        return out
+        return nil
     }
 
     /// §6.2 configure: write a policy entry at system/capability/policy/{peer_pattern}.
@@ -350,12 +334,16 @@ extension Peer {
         if let r = Capability.mintReadabilityRefusal(g) ?? Capability.mintPeersRefusal(g) {
             return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
+        // S-15 (B1): the entry's `grants` ⊆ the caller's presented capability, by
+        // `request`'s subset test — else 403 scope_exceeds_authority. An empty `grants`
+        // is within anything and stays valid (landed CAP-2, the withdrawal form).
+        let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
+        if !scopeWithinCaller(g, callerGrants) {
+            return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
+        }
         let entity = Entity(type: "system/capability/policy-entry", data: p,
                             contentHash: try? ContentHash.contentHash(type: "system/capability/policy-entry", data: p))
         await store.bind(path: "/" + localPeerID + "/system/capability/policy/" + peerPattern, entity)
-        // S-9: a key named in a policy entry holds durable authority — a cached revocation
-        // of it is bound now.
-        await promoteCachedRevocations()
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)
     }
@@ -562,11 +550,14 @@ extension Peer {
         // the exemption is never exercised.
         var targetPeerID = Capability.extractPeer(target, localPeerID: localPeerID)
         if targetPeerID == localPeerID, let callerHash = ctx.callerIdentityHash {
-            // `??` is an autoclosure, which cannot carry an `await` — resolve the two
-            // sources in sequence instead.
+            // The caller's `system/peer` resolves through the REQUEST'S VIEW (D8). One that
+            // does not resolve is a REFUSAL — never the local peer as the destination
+            // (BEFORE, 2026-10-11: it stayed `localPeerID`, and Dimension 4 then passed
+            // vacuously on the default `{include: [local]}`).
             var callerPeer = ctx.included[HashKey(callerHash)]
             if callerPeer == nil { callerPeer = await store.getByHash(callerHash) }
-            if let cp = callerPeer, let pid = Capability.peerIDOf(cp) { targetPeerID = pid }
+            guard let cp = callerPeer, let pid = Capability.peerIDOf(cp) else { return false }
+            targetPeerID = pid
         }
 
         var bundle = ctx.included

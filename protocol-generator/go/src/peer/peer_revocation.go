@@ -1,55 +1,37 @@
 package peer
 
-// peer_revocation.go — post-0.8.3.25 proposal S-9 (revisions 4–6): a peer key can be
-// revoked, by a `system/peer/revocation` the key itself signed, or refused locally by a
-// `system/peer/deny` entry. Plus the private-state quota counts of S-7 (rev 5/6).
+// peer_revocation.go — post-0.8.3.25 proposal S-9: a peer key can be revoked, by a
+// `system/peer/revocation` the key itself signed, or refused locally by a
+// `system/peer/deny` entry.
 //
 //   system/peer/revocation := {peer: system/hash, revoked_at: uint, reason?: string}
 //     signed by the revoked key itself; stored at system/peer/revocations/{hex(peer)}
 //   system/peer/deny := {peer: system/hash, before?: uint}
-//     the operator's; stored at system/peer/deny/{hex(peer)}
+//     stored at system/peer/deny/{hex(peer)}, by a caller whose token covers the path
 //
-// ACCEPTED FROM ANYWHERE: every envelope's `included` is scanned before the request is
-// decided (runChain), so a revocation carried beside a request that is then refused
-// still lands. RETAINED BY AUTHORITY (rev 5/6), because a revocation exists to cancel
-// authority:
-//   durable  — the key is named in a policy or deny entry, or holds/granted a STORED
-//              capability link (bound in this peer's own tree — never mere content-store
-//              presence, rev 6) with no expires_at → bound, permanent;
-//   expiring — it holds/granted a stored link with expires_at, or the revocation arrives
-//              beside a chain rooted here that verifies and names the key → bound. It MAY
-//              be removed once D ≥ that authority's end + S_MAX; M1 discards nothing, so
-//              it is permanent in practice. One bound because a presented chain names the
-//              key is charged to that chain's ROOT GRANTEE's quota (private state only:
-//              the revocation is the key's own signed statement and carries no
-//              charged_to);
-//   floor    — anything any fresh identity gets (a floor-minted capability, a session, a
-//              record) → a BOUNDED CACHE (PEER_REVOCATION_CACHE_SIZE), consulted wherever
-//              the subtree is, and bound if the key gains authority while cached.
-// ENFORCED: authenticate → 401 peer_revoked; a request it authors → 403 peer_revoked; a
-// chain with a link it granted or holds → capability_revoked (isRevoked), except a
-// multi-granter root, where its signature stops counting toward threshold; and accepting
-// a revocation (bound or cached), or a deny entry without `before`, ENDS EVERY LIVE
-// SESSION authenticated as that key.
+// AUTHORIZATION AND RETENTION ARE DIFFERENT QUESTIONS (keystone's revision-11 analysis
+// §2, S-9 restated as one sentence):
+//   enforcement — a verified self-revocation carried in a request's `included` DENIES
+//     the key FOR THAT REQUEST: authenticate → 401 peer_revoked; a request it authors →
+//     403 peer_revoked; a chain link it granted or holds → capability_revoked (a
+//     multi-granter constituent's signature stops counting). Carrying persists nothing.
+//   retention — the revocation is PERSISTED only while something here depends on the
+//     key: a policy or deny entry naming it, a bound statement it signed (a signature
+//     slot under its peer_id), or a STORED capability link naming it. Otherwise it is
+//     not kept; whoever needs it delivers it again (it is self-certifying).
+//   a `tree:put` at system/peer/revocations/ is an ordinary authorized write, with
+//     verify-before-bind (S-10: the signer is the revoked key).
+//   binding a revocation, or a deny entry without `before`, ENDS EVERY LIVE SESSION
+//     authenticated as that key (a tree consumer, so every write path is covered).
+//
+// DELETED 2026-10-11 (rev 5/6 machinery, every piece a bound on a token-less write):
+// the three retention tiers, the bounded floor-only cache and its promotion consumers,
+// the chain-beside tier with its root-grantee quota charge, isFloorMinted /
+// freshIdentityGrants, and the quota counts with their startup rebuild.
 
 import (
-	"sync"
-
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
-
-// PEER_REVOCATION_CACHE_SIZE is the declared size of the floor-only revocation cache
-// (S-9). Oldest-first eviction: dropping one loses nothing a fresh identity could not
-// already have here.
-const PEER_REVOCATION_CACHE_SIZE = 1024
-
-// CHAIN_QUOTA_PER_ROOT_GRANTEE is S-7 rev 5's declared quota: every durable write a
-// chain makes possible — a case-(b) marker, a post-validity withdrawal, a peer
-// revocation bound because a presented chain names its key — counts against the chain's
-// ROOT LINK'S GRANTEE (a pre-threshold withdrawal against its constituent, rev 6). Past
-// it: 429 rate_limited, nothing written. CASE_B_QUOTA_PER_REVOKER is kept as the
-// per-revoker sub-limit the text permits.
-const CHAIN_QUOTA_PER_ROOT_GRANTEE = 2048
 
 const (
 	peerRevocationsDir = "system/peer/revocations/"
@@ -70,59 +52,40 @@ func inPeerRevocationSubtree(localPeer, path string) bool {
 	return path == prefix[:len(prefix)-1] || startsWith(prefix, path)
 }
 
-// ── the bounded cache (kept beside the subtree, so every reader of one reads both) ──
-
-type revCache struct {
-	mu    sync.Mutex
-	byKey map[string]Entity
-	order []string
-}
-
-func (c *revCache) has(k string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, ok := c.byKey[k]
-	return ok
-}
-
-func (c *revCache) get(k string) (Entity, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.byKey[k]
-	return e, ok
-}
-
-func (c *revCache) add(k string, e Entity) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.byKey == nil {
-		c.byKey = map[string]Entity{}
-	}
-	if _, ok := c.byKey[k]; ok {
-		return
-	}
-	for len(c.order) >= PEER_REVOCATION_CACHE_SIZE {
-		delete(c.byKey, c.order[0])
-		c.order = c.order[1:]
-	}
-	c.byKey[k] = e
-	c.order = append(c.order, k)
+func inPeerDenySubtree(localPeer, path string) bool {
+	prefix := "/" + localPeer + "/" + peerDenyDir
+	return startsWith(prefix, path)
 }
 
 // ── the predicates ─────────────────────────────────────────────────────────────
 
-// peerRevocationHeld: the key's revocation is bound in the subtree or held in the cache.
-func peerRevocationHeld(localPeer string, store *Store, h []byte) bool {
+// carriedRevocation: this request's `included` carries a self-revocation of key h that
+// verifies (S-10). Request-scoped: it denies h for this request only.
+func carriedRevocation(included Included, store *Store, h []byte) bool {
+	for _, e := range included {
+		if e.Type != "system/peer/revocation" {
+			continue
+		}
+		if k, ok := peerRevocationVerifies(e, included, store); ok && bytesEqual(k, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// peerRevocationHeld: the key's revocation is bound here, or carried (verified) in
+// this request's `included` (nil: none).
+func peerRevocationHeld(localPeer string, store *Store, h []byte, included Included) bool {
 	if _, ok := store.GetAt(peerRevocationPath(localPeer, h)); ok {
 		return true
 	}
-	return store.peerRevCache.has(hexOf(h))
+	return carriedRevocation(included, store, h)
 }
 
 // keyFullyRevoked: revoked, or denied without `before` — the authenticate test and the
 // session-ending test.
-func keyFullyRevoked(localPeer string, store *Store, h []byte) bool {
-	if peerRevocationHeld(localPeer, store, h) {
+func keyFullyRevoked(localPeer string, store *Store, h []byte, included Included) bool {
+	if peerRevocationHeld(localPeer, store, h, included) {
 		return true
 	}
 	d, ok := store.GetAt(peerDenyPath(localPeer, h))
@@ -138,8 +101,8 @@ func keyFullyRevoked(localPeer string, store *Store, h []byte) bool {
 // A deny entry with `before` covers statements whose created_at (or issued_at) is at or
 // before it; one that carries neither is covered (fail closed — a stamp it does not
 // carry cannot place it after the line).
-func keyRevokedFor(localPeer string, store *Store, h []byte, stmt Entity) bool {
-	if peerRevocationHeld(localPeer, store, h) {
+func keyRevokedFor(localPeer string, store *Store, h []byte, stmt Entity, included Included) bool {
+	if peerRevocationHeld(localPeer, store, h, included) {
 		return true
 	}
 	d, ok := store.GetAt(peerDenyPath(localPeer, h))
@@ -158,9 +121,9 @@ func keyRevokedFor(localPeer string, store *Store, h []byte, stmt Entity) bool {
 }
 
 // authorRevoked: the request's author key is revoked for it (S-9: 403 peer_revoked).
-func authorRevoked(localPeer string, store *Store, exec Entity) bool {
+func authorRevoked(localPeer string, store *Store, exec Entity, included Included) bool {
 	a, ok := exec.Bytes("author")
-	return ok && keyRevokedFor(localPeer, store, a, exec)
+	return ok && keyRevokedFor(localPeer, store, a, exec, included)
 }
 
 // peerRevocationVerifies is S-10 for a peer revocation: a `system/signature` over it
@@ -212,11 +175,13 @@ func linkNames(link Entity, h []byte) bool {
 	return false
 }
 
-// keyHasStoredAuthority: the durable / expiring tiers decided from this peer's own tree —
-// a policy entry naming the key (by its hex system/peer hash or its peer_id), a deny
-// entry, or a capability link BOUND in the tree that the key granted or holds (rev 6: a
-// binding, wherever it is; the content store is not storage).
-func (p *Peer) keyHasStoredAuthority(h []byte, pid string) bool {
+// keyDependedOn is S-9's retention test (revision 11, one sentence): something HERE
+// depends on key h — a policy entry naming it (by its hex system/peer hash or its
+// peer_id), a deny entry, a bound statement it signed (a signature slot under its
+// peer_id), or a STORED capability link (bound in this peer's tree; the content store is
+// not storage) that it granted, holds, or co-signs. A lookup by key, read from durable
+// state only — never the request's view.
+func (p *Peer) keyDependedOn(h []byte, pid string) bool {
 	base := "/" + p.localPeer + "/system/capability/policy/"
 	for _, k := range []string{hexOf(h), pid} {
 		if k == "" {
@@ -229,6 +194,9 @@ func (p *Peer) keyHasStoredAuthority(h []byte, pid string) bool {
 	if _, ok := p.store.GetAt(peerDenyPath(p.localPeer, h)); ok {
 		return true
 	}
+	if pid != "" && len(p.store.BoundEntities("/"+pid+"/system/signature/")) > 0 {
+		return true
+	}
 	for _, e := range p.store.BoundEntities("/" + p.localPeer + "/") {
 		if e.Type == "system/capability/token" && linkNames(e, h) {
 			return true
@@ -237,83 +205,16 @@ func (p *Peer) keyHasStoredAuthority(h []byte, pid string) bool {
 	return false
 }
 
-// chainBesideNames: the request's presented capability verifies here as a chain rooted
-// at this peer (signatures, root, attenuation, validity — not revocation) and one of its
-// links names h. Returns the chain's root grantee, whose quota the binding is charged to.
-func (p *Peer) chainBesideNames(env Envelope, h []byte) ([]byte, bool) {
-	capH, ok := env.Root.Bytes("capability")
-	if !ok {
-		return nil, false
-	}
-	cap, ok := env.Included.Get(capH)
-	if !ok {
-		return nil, false
-	}
-	if verifyCapabilityChain(p.localPeer, p.store, cap, env.Included) != VerdictAllow {
-		return nil, false
-	}
-	chain, ok := collectChain(cap, capResolve(env.Included, p.store))
-	if !ok {
-		return nil, false
-	}
-	named := false
-	for _, l := range chain {
-		if linkNames(l, h) {
-			named = true
-			break
-		}
-	}
-	if !named {
-		return nil, false
-	}
-	root := chain[len(chain)-1]
-	if p.isFloorMinted(root) {
-		// "Only the floor … including a floor-minted capability, however it is stored":
-		// a chain whose root is what any fresh identity is handed at authenticate
-		// confers nothing a fresh identity lacks, so it does not make the key's
-		// revocation durable (else: open a session, revoke yourself, repeat).
-		return nil, false
-	}
-	rg, ok := root.Bytes("grantee")
-	return rg, ok
-}
-
-// isFloorMinted: a root this peer granted whose grants are exactly what authenticate
-// hands an identity no policy entry names (the floor ∪ the `default` entry).
-func (p *Peer) isFloorMinted(root Entity) bool {
-	gh, ok := root.Bytes("granter")
-	if !ok || !bytesEqual(gh, p.identity.IdentityHash()) {
-		return false
-	}
-	gv, ok := root.Field("grants")
-	if !ok {
-		return false
-	}
-	have, err1 := cbor.Encode(gv)
-	want, err2 := cbor.Encode(p.freshIdentityGrants())
-	return err1 == nil && err2 == nil && string(have) == string(want)
-}
-
-// freshIdentityGrants is deriveSeedGrants for an identity no policy entry names.
-func (p *Peer) freshIdentityGrants() cbor.Value {
-	floor := grantsCbor(discoveryFloor()...)
-	e, ok := p.store.GetAt("/" + p.localPeer + "/system/capability/policy/default")
-	if !ok {
-		return floor
-	}
-	pg, ok := p.seedEntryGrants(e)
-	if !ok {
-		return floor
-	}
-	merged := append([]cbor.Value(nil), floor.Array...)
-	merged = append(merged, pg.Array...)
-	return cbor.Value{Kind: cbor.KindArray, Array: merged}
-}
-
-// ingestPeerRevocations accepts every verifying `system/peer/revocation` in the
-// envelope's `included`, BEFORE the request is decided (and whether or not it is then
-// refused), and retains it by the authority its key holds here.
-func (p *Peer) ingestPeerRevocations(env Envelope) {
+// retainPeerRevocations persists every verified self-revocation an envelope carries
+// whose key something here depends on (keyDependedOn), and nothing else. Run before the
+// request is decided, and whether or not it is then refused: the revocation is the
+// key's own statement and the dependency is this peer's own state, so no caller's token
+// is what authorizes the write — it is a record whose lifetime is the dependency's.
+// Enforcement for the carrying request does not depend on it (carriedRevocation).
+// BEFORE (until 2026-10-11): ingestPeerRevocations, with three tiers — durable, a
+// chain-beside tier charged to the chain's root grantee, and a bounded cache for the
+// rest — and every verified revocation ended the key's sessions, cached or not.
+func (p *Peer) retainPeerRevocations(env Envelope) {
 	for _, e := range env.Included {
 		if e.Type != "system/peer/revocation" {
 			continue
@@ -329,29 +230,22 @@ func (p *Peer) ingestPeerRevocations(env Envelope) {
 		if sp, ok := capResolve(env.Included, p.store)(h); ok {
 			pid, _ = peerIDOf(sp)
 		}
-		switch {
-		case p.keyHasStoredAuthority(h, pid):
+		if p.keyDependedOn(h, pid) {
+			// Ends the key's sessions through onRevocationOrDenyBound.
 			p.store.BindIfAbsent(peerRevocationPath(p.localPeer, h), e)
-		default:
-			if rg, ok := p.chainBesideNames(env, h); ok && p.chargeChain(rg) {
-				if !p.store.BindIfAbsent(peerRevocationPath(p.localPeer, h), e) {
-					p.unchargeChain(rg)
-				}
-			} else {
-				// Floor only — or the root grantee's quota is spent, where the bounded
-				// cache is the only non-durable place left: it is never refused outright.
-				p.store.peerRevCache.add(hexOf(h), e)
-			}
 		}
-		p.endSessionsOf(h)
 	}
 }
 
-// promoteCachedRevocation binds a cached revocation when its key gains authority here
-// (S-9: "bound if the key gains authority while cached"). Driven by a tree consumer on
-// every binding of a capability token, a policy entry or a deny entry.
-func (p *Peer) promoteCachedRevocation(ev TreeEvent) {
+// onRevocationOrDenyBound is a tree consumer: a binding under system/peer/revocations/
+// or system/peer/deny/ that leaves its key fully revoked ends every live session
+// authenticated as that key — whichever write path bound it (tree:put, retention, a
+// host writing the store).
+func (p *Peer) onRevocationOrDenyBound(ev TreeEvent) {
 	if ev.NewHash == "" {
+		return
+	}
+	if !inPeerRevocationSubtree(p.localPeer, ev.Path) && !inPeerDenySubtree(p.localPeer, ev.Path) {
 		return
 	}
 	raw, err := decodeHex(ev.NewHash)
@@ -362,63 +256,13 @@ func (p *Peer) promoteCachedRevocation(ev TreeEvent) {
 	if !ok {
 		return
 	}
-	var keys [][]byte
-	switch e.Type {
-	case "system/capability/token":
-		if g, ok := e.Bytes("granter"); ok {
-			keys = append(keys, g)
-		}
-		if g, ok := e.Bytes("grantee"); ok {
-			keys = append(keys, g)
-		}
-	case "system/peer/deny":
-		if h, ok := e.Bytes("peer"); ok {
-			keys = append(keys, h)
-		}
-		if h, ok := e.Bytes("peer"); ok && keyFullyRevoked(p.localPeer, p.store, h) {
-			p.endSessionsOf(h)
-		}
-	case "system/capability/policy-entry":
-		// A policy entry names a key by its path segment; the cache is keyed by hash,
-		// so test each cached key against the segment.
-		seg := ev.Path[lastSlash(ev.Path)+1:]
-		p.store.peerRevCache.mu.Lock()
-		for k, rev := range p.store.peerRevCache.byKey {
-			if seg == k {
-				keys = append(keys, mustDecodeHex(k))
-				continue
-			}
-			if h, ok := rev.Bytes("peer"); ok {
-				if sp, ok := p.store.GetByHash(h); ok {
-					if pid, ok := peerIDOf(sp); ok && pid == seg {
-						keys = append(keys, h)
-					}
-				}
-			}
-		}
-		p.store.peerRevCache.mu.Unlock()
-	default:
+	h, ok := e.Bytes("peer")
+	if !ok {
 		return
 	}
-	for _, h := range keys {
-		if rev, ok := p.store.peerRevCache.get(hexOf(h)); ok {
-			p.store.BindIfAbsent(peerRevocationPath(p.localPeer, h), rev)
-		}
+	if keyFullyRevoked(p.localPeer, p.store, h, nil) {
+		p.endSessionsOf(h)
 	}
-}
-
-func lastSlash(s string) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == '/' {
-			return i
-		}
-	}
-	return -1
-}
-
-func mustDecodeHex(s string) []byte {
-	b, _ := decodeHex(s)
-	return b
 }
 
 // ── live sessions ──────────────────────────────────────────────────────────────
@@ -456,57 +300,3 @@ func (p *Peer) endSessionsOf(h []byte) {
 		}
 	}
 }
-
-// ── the S-7 quota counts (private state, never in the tree) ────────────────────
-
-// chargeChain takes one unit of party's chain quota, or reports it spent.
-func (p *Peer) chargeChain(party []byte) bool {
-	p.caseBMu.Lock()
-	defer p.caseBMu.Unlock()
-	k := hexOf(party)
-	if p.chargeCount[k] >= CHAIN_QUOTA_PER_ROOT_GRANTEE {
-		return false
-	}
-	if p.chargeCount == nil {
-		p.chargeCount = map[string]int{}
-	}
-	p.chargeCount[k]++
-	return true
-}
-
-func (p *Peer) unchargeChain(party []byte) {
-	p.caseBMu.Lock()
-	p.chargeCount[hexOf(party)]--
-	p.caseBMu.Unlock()
-}
-
-// rebuildQuotaCounts is the restart half of rev 6's "the count survives a restart": the
-// counts are private state, so they are REBUILT from `charged_to` on the markers and
-// withdrawals the quota charged (the per-revoker sub-limit from `revoked_by` / `signer`
-// on the same entries). A peer revocation's charge is not in the tree — it is the key's
-// own statement — so it is not rebuilt here.
-func (p *Peer) rebuildQuotaCounts() {
-	p.caseBMu.Lock()
-	defer p.caseBMu.Unlock()
-	p.chargeCount = map[string]int{}
-	p.caseBCount = map[string]int{}
-	for _, sub := range []struct{ dir, by string }{
-		{"system/capability/revocations/", "revoked_by"},
-		{"system/capability/withdrawals/", "signer"},
-	} {
-		for _, e := range p.store.BoundEntities("/" + p.localPeer + "/" + sub.dir) {
-			ct, ok := e.Bytes("charged_to")
-			if !ok {
-				continue // case (a): no quota charged it
-			}
-			p.chargeCount[hexOf(ct)]++
-			if by, ok := e.Bytes(sub.by); ok {
-				p.caseBCount[hexOf(by)]++
-			}
-		}
-	}
-}
-
-// WithStore constructs the peer over an existing store — a restart, for a peer whose
-// tree outlives its process. The quota counts are then rebuilt from the tree.
-func WithStore(s *Store) Option { return func(p *Peer) { p.store = s } }

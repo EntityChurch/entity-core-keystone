@@ -33,10 +33,9 @@ import EntityCore.Capability
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), dispatch)
+import EntityCore.Peer (Peer (..))
 import qualified EntityCore.Signature as Sig
 import qualified EntityCore.Store as Store
-import EntityCore.Wire (makeExecute)
 import PeerHarness
 
 identOf :: Word8 -> Identity
@@ -137,17 +136,20 @@ relaxation kt =
       bundle = inc [cred, grantee, idPeerEntity other, signAs other cred (idPeerEntity other)]
    in scIncl <$> targetMintedPeersRelaxation (idPeerId local) (idPeerId other) 0 (const False) (`lookup` bundle) bundle cred
 
--- | (b) ingestion: an EXECUTE through the real dispatch whose `included` carries a
--- signature by the peer's own KEY, attributed to a system/peer under @kt@. Is it
--- bound under /{local}/system/signature/{hex target}?
+-- | (b) the bind route (D8 of the M1 round: dispatcher ingestion is gone; a carried
+-- signature is bound only by a tree:put of the entity it signs). A tree:put of the
+-- target carrying a signature by the peer's own KEY, attributed to a system/peer
+-- under @kt@: is it bound under /{local}/system/signature/{hex target}?
 ingested :: Text -> IO Bool
 ingested kt = do
   h <- newH False
   let signer = peerAs (hOwner h) kt
       target = makeEntity "primitive/any" (VMap [(VText "rb", VText kt)])
       sgn = signAs (hOwner h) target signer
-      exec = makeExecute "rb" "system/tree" "get" target Nothing (idIdentityHash (hClient h)) Nothing
-  _ <- dispatch (hPeer h) (hConn h) (Envelope exec (inc [signer, sgn]))
+  _ <-
+    callAs h (capFor h [grantOf ["system/tree"] ["put"] ["*", "/*/*"]]) [signer, sgn] "system/tree" "put"
+      (makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor target)]))
+      (Just (treeGetResource ["app/rb-" <> kt] []))
   isJust <$> Store.getAt (peerStore (hPeer h)) (relPath h ("system/signature/" <> hexOf (entHash target)))
 
 spec :: Spec
@@ -161,8 +163,8 @@ spec = describe "R-b: peer_id_of derives through key_type (§7.4, 0.8.3.1)" $ do
     (rootChain "ed25519", rootChain "ed448", rootChain "")
       `shouldBe` (Allow, Deny, Deny)
 
-  -- (b) ingestion. PLANT B2: ingestSignatures derives from public_key directly.
-  it "(b) ingestion binds an ed25519 signer's signature, and does NOT bind an ed448 one" $ do
+  -- (b) the bind route. PLANT B2: bindCarriedSignatures derives from public_key directly.
+  it "(b) the tree:put bind route binds an ed25519 signer's signature, and does NOT bind an ed448 one" $ do
     ok25519 <- ingested "ed25519"
     ok448 <- ingested "ed448"
     (ok25519, ok448) `shouldBe` (True, False)

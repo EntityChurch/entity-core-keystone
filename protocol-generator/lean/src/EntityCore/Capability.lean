@@ -570,11 +570,10 @@ structure ResolvedLink where
 
 /-- A shell-resolved multi-sig signer (§3.6). `key` = hex of the signer identity
 hash (M3 distinctness); `isLocal` = peerId == localPeer (M6); `signed` = a valid
-signature from this signer over the cap content hash exists and is not withdrawn
-(M4's count, S-7 rev 4). `verified` = that signature verifies, withdrawn or not —
-§5.5 M6's "MUST have signed" (a withdrawal only takes a signature out of the count;
-go and haskell read it the same way). Defaults to `signed` for a fixture that models
-no withdrawal; the shell sets both. -/
+signature from this signer over the cap content hash exists (M4's count). `verified` =
+that signature verifies — §5.5 M6's "MUST have signed". (Withdrawals, which once split the
+two, are deleted with case (b), revision 11 round 2026-10-11.) `verified` defaults to
+`signed`; the shell sets both. -/
 structure ResolvedSigner where
   key : String
   isLocal : Bool
@@ -697,8 +696,8 @@ theorem skew_within_max : SKEW_S_MS ≤ SKEW_S_MAX_MS := by decide
 
 /-- `R`, the discard record (S-5 rev 5): durable, never decreasing, the highest `end +
 S_MAX` of every record the peer has discarded. **R rises only when state is discarded;
-this peer discards nothing** (no marker, withdrawal, peer revocation or request record is
-ever removed), so `R` never rises, and its constant initial value is a build-time
+this peer discards nothing** (it removes no marker, peer revocation or request record on
+its own decision; a holder whose token covers the path may, and that is not a discard), so `R` never rises, and its constant initial value is a build-time
 timestamp (2026-10-08T00:00:00Z). `D`, the discard guard, is not built: nothing reads it. -/
 def DISCARD_RECORD_R_MS : Nat := 1791417600000
 
@@ -834,37 +833,6 @@ def classifyChain (rc : ResolvedChain) (localPeer : String) (now : UInt64) : Cha
       else if vs.contains .notYetValid then .notYetValid
       else .deny
     else .deny
-
-/-- Post-0.8.3.25 rev 4 S-7, §6.2 case (b): the TARGET of a granter's revoke is checked
-"by signature and root" — and by nothing else. Per link: its signature verifies, and its
-`granter` is its parent's `grantee` (the linkage that makes it one chain). NOT read:
-expiry / `not_before` (revoking a dead link is harmless; the marker is never
-overwritten), revocation, attenuation, §5.7 delegation caveats, S-13 caveat readability
-and CAP-6a representability — all of those decide whether a chain may be USED, and a
-granter withdrawing what it granted is not a use. Aligned 2026-10-07 with the other four
-M1 peers (go, haskell, ocaml, swift), which check exactly signature, linkage and root;
-this walk had kept attenuation, caveats and representability, so a granter could not
-revoke a link that widened its parent. Grantee resolvability is NOT required: the
-grantee is not a party to its granter's revoke. A separate function rather than a flag
-on `walk`, which is a T5a proof surface. -/
-def linkedToParent (child parent : ResolvedLink) : Bool :=
-  match bytesField parent.entity "grantee", bytesField child.entity "granter" with
-  | some pg, some cg => baEq pg cg
-  | _, _ => false
-
-def walkForRevoke : List ResolvedLink → Bool
-  | []            => true
-  | link :: rest =>
-      (match rest with
-       | []          => link.isMultiSig || link.sigValid
-       | parent :: _ => !link.isMultiSig && link.sigValid && linkedToParent link parent)
-      && walkForRevoke rest
-
-/-- Case (b)'s chain predicate: the root authority holds (single: the root granter is
-this peer; multi: M3 + M6 + the M4 count — the shell resolves that count WITHOUT
-withdrawals for this call) and `walkForRevoke` passes. -/
-def verifyChainForRevoke (rc : ResolvedChain) (_localPeer : String) : Bool :=
-  rootAuthorityOk rc.rootAuthority && walkForRevoke rc.links
 
 /-- Is the resolved root a §3.6 multi-signature quorum? -/
 def rootIsMultiSig : RootAuthority → Bool

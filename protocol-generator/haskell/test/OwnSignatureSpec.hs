@@ -2,13 +2,13 @@
 
 -- | R-o of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 — §6.5 ingestion skips the
 -- envelope's OWN signature (0.8.3.18): one whose target is the root entity is
--- neither stored nor bound, and a capability's signature carried in the same
--- envelope IS bound. Mirrors go's @own_signature_test.go@, driven through the
--- real 'dispatch'. This peer ingests on ONE path, the inbound request
--- ('ingestSignatures' from 'dispatch'); it ingests nothing from a response (the
--- outbound reentry leg reads only status/result), so the response arm has no site.
+-- neither stored nor bound. Mirrors go's @own_signature_test.go@, driven through the
+-- real 'dispatch'.
 --
--- PLANT O1: ingest every signature (drop the root-target skip) → this test.
+-- M1 ROUND (2026-10-11, D8; post-0.8.3.25 S-10 rev 9): ingestion is gone, so the
+-- capability signature carried in the same envelope is NOT bound either — this row
+-- asserted it was (RED against the rev-6 build on that member). The own-signature
+-- half is unchanged.
 module OwnSignatureSpec (spec) where
 
 import Data.Maybe (isJust)
@@ -23,8 +23,8 @@ import EntityCore.Wire (makeExecute)
 import PeerHarness
 
 spec :: Spec
-spec = describe "R-o: the envelope's own signature is not ingested (0.8.3.18)" $
-  it "a signature targeting the root is neither stored nor bound; a capability signature in the same envelope IS bound" $ do
+spec = describe "R-o: the envelope's own signature is not ingested (0.8.3.18); D8: nothing carried is" $
+  it "a signature targeting the root is neither stored nor bound; a capability signature in the same envelope is not bound either (D8)" $ do
     h <- newH False
     let owner = hOwner h
         capTok = makeEntity "system/capability/token" (VMap [(VText "grants", VArray [])])
@@ -37,4 +37,4 @@ spec = describe "R-o: the envelope's own signature is not ingested (0.8.3.18)" $
     ownBound <- isJust <$> Store.getAt store (relPath h ("system/signature/" <> hexOf (entHash exec)))
     ownStored <- isJust <$> Store.getByHash store (entHash own)
     capBound <- isJust <$> Store.getAt store (relPath h ("system/signature/" <> hexOf (entHash capTok)))
-    (ownBound, ownStored, capBound) `shouldBe` (False, False, True)
+    (ownBound, ownStored, capBound) `shouldBe` (False, False, False)

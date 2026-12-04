@@ -53,11 +53,15 @@ spec = describe "R-c: serve_bound (§6.3, 0.8.3.2) and the default self-grant (�
                      ]
                  ]
 
-  -- PLANT: make register's final grantScope arm `[]` again.
-  it "register with neither requested_scope nor internal_scope takes the default" $ do
+  -- B1 of the M1 round (post-0.8.3.25 S-15, rev 11): a handler a CALLER registers
+  -- with no scope gets an EMPTY grant; §6.8's default self-grant is for the
+  -- handlers the peer registers itself (the bootstrap rows above). This row asserted
+  -- the default until 2026-10-11 (RED against the rev-6 build once re-pointed).
+  -- PLANT: make register's final grantScope arm `defaultSelfGrant` again.
+  it "a caller's register with neither requested_scope nor internal_scope takes an EMPTY grant, not the default [RED M1]" $ do
     h <- newH False
     registerApp h "rc-default" [] `shouldReturn` 200
-    ownGrants h "app/rc-default" `shouldReturn` Just (VArray defaultSelfGrant)
+    ownGrants h "app/rc-default" `shouldReturn` Just (VArray [])
 
   -- Antecedent of the row above: an EXPLICIT empty scope is kept ("MAY be empty").
   -- PLANT: treat an empty internal_scope as absent (fall through to the default).

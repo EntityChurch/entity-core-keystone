@@ -30,16 +30,6 @@ type Peer struct {
 
 	handlers map[string]handler // pattern -> handler instance
 
-	// S-7 rev 4 per-revoker quota: case-(b) markers + withdrawals written, by author
-	// hex. caseBMu also makes check-quota-then-bind one step (see capability revoke).
-	caseBMu    sync.Mutex
-	caseBCount map[string]int
-	// S-7 rev 5/6 chain quota: durable writes a chain makes possible, by the charged
-	// party's hex — the chain's ROOT GRANTEE, or a pre-threshold withdrawal's
-	// constituent. Private state (S-5): never bound in the tree; rebuilt at start from
-	// `charged_to` (rebuildQuotaCounts). Guarded by caseBMu.
-	chargeCount map[string]int
-
 	// S-9: live sessions, so binding a revocation can end every one authenticated as
 	// the revoked key.
 	connsMu sync.Mutex
@@ -112,9 +102,6 @@ type dispatchCtx struct {
 	included  Included
 	callerCap Entity
 	hasCap    bool
-	// caseB: verify_request decided this revoke by S-7 rev 4's case-(b) predicate
-	// (its capability IS its target); no caller capability was checked.
-	caseB bool
 
 	// ownGrant is the handler's OWN grant as dispatch VALIDATED it (§6.8, R-d). A
 	// handler reads it from here rather than re-resolving the store, so the grant it
@@ -280,19 +267,24 @@ func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
 	return cbor.Value{}, false
 }
 
+// matchedPolicyEntry is §6.2's resolution for a remote identity: exact match on its
+// hex system/peer hash, then its Base58 peer-id (the pre-contact form), then `default`.
+// An entry that matches suppresses the fallback even when its grants are empty.
+func (p *Peer) matchedPolicyEntry(remotePeer Entity, remotePeerID string) (Entity, bool) {
+	base := "/" + p.localPeer + "/system/capability/policy/"
+	for _, key := range []string{hexOf(remotePeer.Hash), remotePeerID, "default"} {
+		if e, ok := p.store.GetAt(base + key); ok {
+			return e, true
+		}
+	}
+	return Entity{}, false
+}
+
 // deriveSeedGrants is the §6.9a authenticate-time derivation: dual-form lookup
 // (hex -> Base58 -> default), then UNION the matched scope with the §4.4
 // discovery floor.
 func (p *Peer) deriveSeedGrants(remotePeer Entity, remotePeerID string) cbor.Value {
-	base := "/" + p.localPeer + "/system/capability/policy/"
-	var entry Entity
-	var found bool
-	for _, key := range []string{hexOf(remotePeer.Hash), remotePeerID, "default"} {
-		if e, ok := p.store.GetAt(base + key); ok {
-			entry, found = e, true
-			break
-		}
-	}
+	entry, found := p.matchedPolicyEntry(remotePeer, remotePeerID)
 	floor := grantsCbor(discoveryFloor()...)
 	if !found {
 		return floor
@@ -360,38 +352,46 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 	return env, ok, false
 }
 
-// ── dispatcher-level signature ingestion (§6.5) ─────────────────────────────
+// ── carried signatures (S-10 rev 9: carrying a thing persists nothing) ─────────
 
-// The envelope's OWN signature is not ingested (§6.5, 0.8.3.18): one whose
-// target is the root entity is consumed by verify_request and dereferenced by
-// nothing after it, and binding it would persist one entry per request, which
-// §4.10(b) forbids. Skipped in the content store and the tree alike; every other
-// signature (a capability's, carried in the same envelope) is ingested as before.
-func (p *Peer) ingestSignatures(env Envelope) {
-	for _, e := range env.Included {
+// bindCarriedSignatures is the ONE way a carried signature is persisted: an operation
+// that binds `entity` also binds the verified signatures its request's `included`
+// carries OVER THAT ENTITY, at each signer's §3.5 invariant pointer. The caller's
+// capability for the bind authorizes both. The signer's system/peer (from the request's
+// view) is put in the content store, because Store.bindWhen re-verifies the signature at
+// the slot against it (verify-before-bind, S-10) and a later reader verifies it there.
+// A signer with no peer_id (§7.4), or a signature that does not verify at its slot, is
+// not bound; that is silent — the bind of `entity` stands on its own authority.
+//
+// BEFORE (until 2026-10-11): ingestSignatures bound EVERY signature in every inbound
+// envelope's `included` (other than the envelope's own) at its slot, and put its
+// signer's system/peer in the content store, before any handler was selected — a
+// durable write per signature for any authenticated caller, with no token behind it.
+// What `included` carries is now visible through the request's view for that dispatch
+// only (capResolve / findSignature / findSignatureBy read `included` first).
+func (p *Peer) bindCarriedSignatures(entity Entity, included Included) {
+	for _, e := range included {
 		if e.Type != "system/signature" {
 			continue
 		}
-		if t, ok := e.Bytes("target"); ok && bytesEqual(t, env.Root.Hash) {
+		target, ok := e.Bytes("target")
+		if !ok || !bytesEqual(target, entity.Hash) {
 			continue
 		}
-		p.store.PutEntity(e)
 		signerH, ok := e.Bytes("signer")
 		if !ok {
 			continue
 		}
-		signerPeer, ok := env.Included.Get(signerH)
+		signerPeer, ok := capResolve(included, p.store)(signerH)
+		if !ok || signerPeer.Type != "system/peer" || !VerifySignature(e, signerPeer) {
+			continue
+		}
+		pid, ok := peerIDOf(signerPeer)
 		if !ok {
 			continue
 		}
 		p.store.PutEntity(signerPeer)
-		target, tok := e.Bytes("target")
-		// peer_id_of (§7.4): a signer whose key_type has no peer_id is not bound.
-		// S-10: Bind verifies at the slot first and refuses junk, and never displaces
-		// a verified binding — a refused ingest is silent (the request goes on).
-		if pid, pok := peerIDOf(signerPeer); tok && pok {
-			p.store.Bind("/"+pid+"/system/signature/"+hexOf(target), e)
-		}
+		p.store.Bind("/"+pid+"/system/signature/"+hexOf(target), e)
 	}
 }
 
@@ -521,10 +521,11 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	operation, _ := exec.Text("operation")
 
 	// The connect handler is reached pre-authentication (the handshake itself).
-	// S-9: a peer revocation is accepted from the `included` of ANY envelope — the
-	// handshake's too — before the request is decided, and whether or not it is then
-	// refused.
-	p.ingestPeerRevocations(env)
+	// S-9 (revision 11): a verified self-revocation in the `included` of ANY envelope —
+	// the handshake's too — is PERSISTED here only when something here depends on its key
+	// (retainPeerRevocations); it denies the key for this request whether or not it is
+	// kept (the readers take `included`).
+	p.retainPeerRevocations(env)
 	if c != nil && c.ended.Load() {
 		// The session's key was revoked: it authenticates nothing more here.
 		return errOutcome(401, "peer_revoked", "")
@@ -535,7 +536,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return h.handleOp(operation, &dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
 
-	p.ingestSignatures(env)
+	// (S-10 rev 9: no envelope ingestion. What `included` carries is the request's
+	// view for this dispatch; nothing is written for being carried.)
 
 	// §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION, and this gate used
 	// to sit below the verdict switch. A pre-establishment EXECUTE naming a FOREIGN
@@ -589,28 +591,12 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(401, "authentication_failed", "")
 	}
 
-	// S-7 rev 4: a revoke carrying its own target as `capability` is case (b) WHEN the
-	// case-(b) predicate holds — the chain step asks granterMayRevoke instead of the
-	// ordinary verification, and no check_permission follows (case (b) needs no
-	// capability). OTHERWISE it is case (a): a holder presenting its own token to
-	// revoke that token is verified and check_permission'd like any other revoke
-	// (Q-31's recommended reading; go-the-reference decides it the same way).
-	// The predicate is only a ROUTING test here: verifyRequest still authenticates
-	// first and re-asks it. The handler is resolved here only to recognise the
-	// shape; its 404 still answers below, after the verdict, as before.
-	//
-	// BEFORE (2026-10-07, M1 rev 4): the shape alone selected case (b), so a grantee
-	// presenting its own revoke-capable token to revoke it was refused 403.
-	caseB := false
-	if pat, ok := p.resolveHandler(addrPath); ok && isCaseBRevoke(exec, p.stripLocal(pat)) {
-		caseB = granterMayRevoke(p.localPeer, p.store, exec, env.Included)
-	}
 	// S-5's pinned order: … → chain, scope and expiry (403) → revocation of every link
 	// and key (403). The four deferred verdicts are answered only after the scope step
 	// (check_permission, below) passes; a scope failure is capability_denied first.
 	var deferred outcome
 	hasDeferred := false
-	switch verifyRequest(p.localPeer, p.store, env, caseB) {
+	switch verifyRequest(p.localPeer, p.store, env) {
 	case VerdictAuthnFail:
 		return errOutcome(401, "authentication_failed", "")
 	case VerdictAuthzDeny:
@@ -648,24 +634,22 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(404, "handler_not_found", path)
 	}
 	capH, _ := exec.Bytes("capability")
-	var callerCap Entity
-	if !caseB {
-		var capOK bool
-		callerCap, capOK = env.Included.Get(capH)
-		if !capOK {
-			return errOutcome(403, "capability_denied", "")
-		}
-		resolve := capResolve(env.Included, p.store)
-		granterPeer := resolveGranterPeerID(resolve, callerCap)
-		if granterPeer == "" {
-			granterPeer = p.localPeer
-		}
-		// S-7 rev 4: the rev-3 fallback ("check_permission denied → try case (b)") is
-		// gone; a revoke carrying a capability that is not its target — or carrying its
-		// target when the case-(b) predicate fails — is case (a) only.
-		if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern)) {
-			return errOutcome(403, "capability_denied", "")
-		}
+	callerCap, capOK := env.Included.Get(capH)
+	if !capOK {
+		return errOutcome(403, "capability_denied", "")
+	}
+	// The frame the presented capability is evaluated in is its granter's (§5.2/§5.5a),
+	// resolved through the request's view. A granter that does not resolve, or does not
+	// derive a peer_id, REFUSES the request — never a fallback to the local peer (S-10
+	// rev 10: every entity means every one). A multi-granter root's frame is the local
+	// peer, which its audience was verified to be.
+	// BEFORE (until 2026-10-11): `granterPeer == "" → p.localPeer`, a fail-open frame.
+	granterPeer, frameOK := linkGranterPeer(capResolve(env.Included, p.store), p.localPeer, callerCap)
+	if !frameOK || granterPeer == "" {
+		return errOutcome(403, "capability_denied", "")
+	}
+	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern)) {
+		return errOutcome(403, "capability_denied", "")
 	}
 	if hasDeferred {
 		return deferred
@@ -683,7 +667,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if inst, ok := p.handlers[stripped]; ok {
 		return inst.handleOp(operation, &dispatchCtx{
 			exec: exec, conn: c, included: env.Included,
-			callerCap: callerCap, hasCap: !caseB, caseB: caseB,
+			callerCap: callerCap, hasCap: true,
 			pattern: pattern, ownGrant: ownGrant,
 		})
 	}

@@ -172,10 +172,10 @@ func TestQ2MintRefusesUnreadableGrant(t *testing.T) {
 	}
 	for _, op := range []string{"configure", "request", "delegate"} {
 		for _, r := range q2Rows(peerFor[op][1]) {
+			// configure is bounded like request since S-15 (revision 11, 2026-10-11): an
+			// entry beyond the caller's capability is 403 scope_exceeds_authority. BEFORE:
+			// configure had no subset bound, and this row expected 200.
 			wantS, wantC := r.status, r.code
-			if op == "configure" && wantS == 403 {
-				wantS, wantC = 200, "" // configure has no subset bound (§6.2)
-			}
 			s, c := send(op, r.grant(peerFor[op][0]))
 			if s != wantS || c != wantC {
 				t.Errorf("%s / %s: %d %q, want %d %q", op, r.what, s, c, wantS, wantC)

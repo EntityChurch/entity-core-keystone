@@ -59,19 +59,11 @@ type t = {
   tree : (string, string) Hashtbl.t;           (* path → content_hash bytes *)
   mutable content_consumers : (content_store_event -> unit) list;
   mutable tree_consumers : (tree_change_event -> unit) list;
-  counters : (string, int) Hashtbl.t;          (* [bind_if_absent_counted]'s quotas; guarded by `mu` *)
-  (* PRIVATE STATE (S-5 rev 6): quota counts are never bound in the entity tree and no
-     operation serves them. [counters] is rebuilt at start (Peer.rebuild_quota_counts)
-     from `charged_to` in the revocations/ and withdrawals/ subtrees; [private_log] is
-     the share of a count the tree cannot rebuild -- a peer revocation bound because a
-     chain names its key carries no charged_to (it is the key's own signed statement) --
-     and is the durable private record [reload] carries across a restart. *)
-  private_log : (string, int) Hashtbl.t;
 }
 
 let create () : t =
   { mu = Mutex.create (); content = Hashtbl.create 512; tree = Hashtbl.create 512;
-    content_consumers = []; tree_consumers = []; counters = Hashtbl.create 16; private_log = Hashtbl.create 16 }
+    content_consumers = []; tree_consumers = []; }
 
 (* Run [f] under the store lock, releasing it on the exception path too. *)
 let with_lock (t : t) (f : unit -> 'a) : 'a =
@@ -144,8 +136,8 @@ let fire_bound (t : t) (cevs, tevs) =
    holding a signature that does not verify is reclaimed by one that does; a verified
    binding is never displaced." The invariant pointer is §3.5's
    /{signer}/system/signature/{hex(target)}, keyed by SIGNER. Every bind in src/ --
-   envelope ingest of `included` signatures, tree put, register's grant signature, the
-   bootstrap -- goes through [bind_core] below, so the rule holds at every write path
+   tree put (the entity's own signatures carried in its `included`, and a signature put
+   directly), register's grant signature, the bootstrap -- goes through [bind_core] below, so the rule holds at every write path
    and not only where a handler remembers it (go put it at HandlerContext.TreeSet).
 
    Before 2026-10-07 this store bound whatever it was handed: a junk signature put first
@@ -215,16 +207,17 @@ let verifies_at_slot ~(lookup : string -> Model.entity option) (e : Model.entity
         | _ -> None)
     | _ -> None
 
-(* [bind_core] is the one body of every bind. [?quotas] are charged all-or-none
-   ([bind_if_absent_counted] / [bind_if_absent_charged]); [?resolve] lets a caller offer entities the content store does not hold (the
-   envelope's `included`) for signer resolution. The new signature is verified OUTSIDE
+(* [bind_core] is the one body of every bind. [?keep] names a current binding that must
+   NOT be replaced (the bind then answers [`Present]): `revoke` keeps an existing
+   marker, a peer revocation an existing revocation. [?resolve] lets a caller offer entities the
+   content store does not hold (the envelope's `included`) for signer resolution. The new signature is verified OUTSIDE
    the lock (it does not depend on what the slot holds); the slot's current binding is
    read and, when it must be, re-verified INSIDE it, so a racing junk / genuine pair
    cannot interleave between the check and the write. A verified binding stores its
    signer's system/peer in the same critical section, so it stays verifiable from the
    content store alone. *)
-let bind_core (t : t) ~(only_if_absent : bool) ?(quotas = []) ?resolve ~(path : string) (e : Model.entity)
-    : [ `Bound | `Present | `Over_limit | `Refused of refusal ] =
+let bind_core (t : t) ?keep ?resolve ~(path : string) (e : Model.entity)
+    : [ `Bound | `Present | `Refused of refusal ] =
   let verdict =
     match signature_slot path with
     | None -> None
@@ -239,19 +232,16 @@ let bind_core (t : t) ~(only_if_absent : bool) ?(quotas = []) ?resolve ~(path : 
   let r =
     with_lock t (fun () ->
       let previous = Hashtbl.find_opt t.tree path in
-      (* Every quota must have room; then every one is charged -- all or none. *)
-      let charge () =
-        let cur (counter, _) = Option.value ~default:0 (Hashtbl.find_opt t.counters counter) in
-        if List.exists (fun ((_, limit) as q) -> cur q >= limit) quotas then false
-        else (List.iter (fun ((counter, _) as q) -> Hashtbl.replace t.counters counter (cur q + 1)) quotas; true)
-      in
       let write extra =
-        if not (charge ()) then `Over_limit
-        else
-          let cevs, tevs = bind_locked t ~path ~previous e in
-          `Bound (extra @ cevs, tevs)
+        let cevs, tevs = bind_locked t ~path ~previous e in
+        `Bound (extra @ cevs, tevs)
       in
-      if only_if_absent && previous <> None then `Present
+      let kept =
+        match keep, previous with
+        | Some k, Some h -> ( match Hashtbl.find_opt t.content h with Some cur -> k cur | None -> true)
+        | _ -> false
+      in
+      if kept then `Present
       else
         match verdict with
         | None -> write []
@@ -267,43 +257,27 @@ let bind_core (t : t) ~(only_if_absent : bool) ?(quotas = []) ?resolve ~(path : 
   in
   match r with
   | `Present -> `Present
-  | `Over_limit -> `Over_limit
   | `Refused why -> `Refused why
   | `Bound evs -> fire_bound t evs; `Bound
-
-(* [bind_if_absent_counted] is [bind_if_absent] charged to a named counter with a
-   ceiling -- the absence check, the quota check, the bind and the increment are ONE
-   critical section, so N racing writers cannot together exceed [limit] (post-0.8.3.25
-   rev 4 S-7: the per-revoker quota on case-(b) markers and withdrawals). A path already
-   bound answers [`Present] and charges nothing. The counter lives with the tree it
-   guards; this store is in-memory, so both start empty together. *)
-let bind_if_absent_counted (t : t) ~(counter : string) ~(limit : int) ~(path : string) (e : Model.entity)
-    : [ `Bound | `Present | `Over_limit | `Refused of refusal ] =
-  bind_core t ~only_if_absent:true ~quotas:[ (counter, limit) ] ~path e
-
-(* [bind_if_absent_charged] charges SEVERAL counters in the same critical section (rev 5:
-   the chain's root grantee AND the per-revoker sub-limit). *)
-let bind_if_absent_charged (t : t) ~(quotas : (string * int) list) ~(path : string) (e : Model.entity)
-    : [ `Bound | `Present | `Over_limit | `Refused of refusal ] =
-  bind_core t ~only_if_absent:true ~quotas ~path e
 
 (* [bind_checked] answers why a bind was refused (S-10), for a handler that must answer
    the caller: tree put maps a refusal to 403 permission_denied. *)
 let bind_checked (t : t) ?resolve ~(path : string) (e : Model.entity) : (unit, refusal) result =
-  match bind_core t ~only_if_absent:false ?resolve ~path e with
+  match bind_core t ?resolve ~path e with
   | `Refused why -> Error why
   | _ -> Ok ()
 
-(* [bind] is [bind_checked] with the refusal dropped -- right for ingestion ("does not
-   bind" is the whole answer) and for writes whose signature is the local peer's own. *)
+(* [bind] is [bind_checked] with the refusal dropped -- right for writes whose signature
+   is the local peer's own. *)
 let bind (t : t) ~(path : string) (e : Model.entity) : unit = ignore (bind_checked t ~path e)
 
-(* [bind_if_absent] binds [path] only when nothing is bound there, and reports whether
-   it bound -- check and write under ONE lock acquisition. The grow-only revocation set
-   (S-7) needs this: two revokes racing through a separate check-then-[bind] could each
-   pass the check and the second overwrite the first marker. *)
-let bind_if_absent (t : t) ~(path : string) (e : Model.entity) : bool =
-  bind_core t ~only_if_absent:true ~path e = `Bound
+(* [bind_unless ~keep] binds [path] unless its current entity satisfies [keep] -- one
+   critical section. `revoke` writes its marker through it: a repeat revoke never
+   overwrites an existing marker (two racing revokes cannot both pass a separate
+   exists-check), while a path a covering token unbound, or bound to a deletion
+   marker, takes a new one. *)
+let bind_unless (t : t) ~(keep : Model.entity -> bool) ?resolve ~(path : string) (e : Model.entity) : bool =
+  bind_core t ~keep ?resolve ~path e = `Bound
 
 (* [bind_raw] BYPASSES S-10. It exists for one reason: a test staging a slot that holds
    an unverifiable signature -- a state no checked bind can produce -- to show it is
@@ -367,55 +341,9 @@ let listing (t : t) ~(prefix : string) : (string * string option * bool) list =
   Hashtbl.fold (fun seg (h, c) acc -> (seg, !h, !c) :: acc) acc []
   |> List.sort (fun (a, _, _) (b, _, _) -> String.compare a b)
 
-
-(* ── private quota state (S-5 / S-7 rev 6) ──────────────────────────────────────── *)
-
-let counter (t : t) (name : string) : int =
-  with_lock t (fun () -> Option.value ~default:0 (Hashtbl.find_opt t.counters name))
-
-(* [charge_private] charges [counter] (under [limit]) for a write the tree cannot
-   re-derive, and records it in [private_log] so a restart rebuilds it. *)
-let charge_private (t : t) ~(counter : string) ~(limit : int) : bool =
-  with_lock t (fun () ->
-    let n = Option.value ~default:0 (Hashtbl.find_opt t.counters counter) in
-    if n >= limit then false
-    else begin
-      Hashtbl.replace t.counters counter (n + 1);
-      Hashtbl.replace t.private_log counter (Option.value ~default:0 (Hashtbl.find_opt t.private_log counter) + 1);
-      true
-    end)
-
-(* [set_counters] replaces every count (the rebuild at start). *)
-let set_counters (t : t) (counts : (string * int) list) : unit =
-  with_lock t (fun () ->
-    Hashtbl.reset t.counters;
-    List.iter (fun (k, n) -> Hashtbl.replace t.counters k n) counts)
-
-let private_log_counts (t : t) : (string * int) list =
-  with_lock t (fun () -> Hashtbl.fold (fun k n acc -> (k, n) :: acc) t.private_log [])
-
-(* [bindings_under] -- every (path, entity) bound at or below [prefix] (a directory). *)
-let bindings_under (t : t) ~(prefix : string) : (string * Model.entity) list =
-  let dir = if String.length prefix > 0 && prefix.[String.length prefix - 1] = '/' then prefix else prefix ^ "/" in
-  let n = String.length dir in
-  with_lock t (fun () ->
-    Hashtbl.fold
-      (fun path h acc ->
-        if String.length path > n && String.sub path 0 n = dir then
-          match Hashtbl.find_opt t.content h with Some e -> (path, e) :: acc | None -> acc
-        else acc)
-      t.tree [])
-
-(* [all_bindings] -- every bound (path, entity): the S-9 "stored capability link" test
-   reads the peer's own tree (bindings), never the content store. *)
+(* [all_bindings] -- every bound (path, entity): S-9's retention test ("a stored chain
+   naming it", "a bound statement it signed") reads the peer's own tree (bindings),
+   never the content store. *)
 let all_bindings (t : t) : (string * Model.entity) list =
   with_lock t (fun () ->
     Hashtbl.fold (fun path h acc -> match Hashtbl.find_opt t.content h with Some e -> (path, e) :: acc | None -> acc) t.tree [])
-
-(* [reload] -- what a restart keeps: the content store, the entity tree and the durable
-   private log. The counters (process memory) start EMPTY and are rebuilt by the peer. *)
-let reload (t : t) : t =
-  with_lock t (fun () ->
-    { mu = Mutex.create (); content = Hashtbl.copy t.content; tree = Hashtbl.copy t.tree;
-      content_consumers = []; tree_consumers = []; counters = Hashtbl.create 16;
-      private_log = Hashtbl.copy t.private_log })

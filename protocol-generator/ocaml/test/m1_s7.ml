@@ -1,28 +1,17 @@
-(* Post-0.8.3.25 rev 3 S-7 -- revocation at every link, markers grow-only, and a granter
-   may revoke what it granted (K-23). The wire arms (intermediate, leaf, marker delete)
-   are driven by the oracle's K-23 checks; this file holds the arm the oracle does not
-   drive -- (b), a granter revoking its own link with no revoke capability -- plus the
-   in-process statement of the other three. Mirrors go's revocation_every_link_test.go
-   (keystone 31484352); two additions over it are named below (S7a's marker fields, S7c's
-   tree put rows).
+(* Post-0.8.3.25 rev 3 S-7 -- revocation at every link (K-23), and what revision 11's
+   analysis keeps of it. The wire arms (intermediate, leaf) are driven by the oracle's
+   K-23 checks; this file holds the in-process statement. Mirrors go's
+   revocation_every_link_test.go (keystone 31484352) plus S7a's marker fields.
 
-   BEFORE (measured 2026-10-06 on all five M1 peers, this one included, as recorded in
-   go's commit; oracle go@20c1751 -category security; NOT re-measured by this port): revocation_intermediate_link_denied FAIL, revocation_leaf_link_denied PASS,
-   revocation_marker_delete_refused FAIL. is_revoked read only the presented token and
-   the root; tree put bound anything under revocations/.
+   REVISED 2026-10-11 (M1 to revision 11): the grow-only reservation is DELETED (D6) --
+   a tree put under system/capability/revocations/ is governed by the ordinary
+   capability check, so S7c's subtree-predicate rows and its two 403 put rows are gone
+   (the puts now answer 200, and a non-marker bound at a marker path is not a marker);
+   case (b) is DELETED (D2), so S7d's six [case_b_decide] rows are gone. KEPT: a repeat
+   revoke never overwrites an existing marker (S7c, S7e).
 
-   PLANTS (run 2026-10-06, each in its own scratch copy under output/scratch/plant-s7-ocaml/,
-   after an unplanted copy ran 1013 PASS). All four redden this file:
-     R1 is_revoked checks only the presented token and the root -> 2 FAIL: S7a "a marker on
-        the intermediate link l1 revokes the chain presented at l2", S7b
-     R2 drop the in_revocation_subtree guard in tree put         -> 3 FAIL: S7c's two tree
-        put 403 rows and "the marker is unchanged after the refused put". An addition over
-        go, whose test never drives tree put (there the oracle's
-        revocation_marker_delete_refused is the guard's only test)
-     R3 granter_may_revoke returns false                         -> 3 FAIL: S7d's X/l1, X/l2,
-        Y/l2 rows
-     R4 granter_may_revoke matches the grantee as well           -> 2 FAIL: S7d's Y/l1, Z/l2
-        rows *)
+   PLANTS (2026-10-06): R1 is_revoked checks only the presented token and the root ->
+   S7a "a marker on the intermediate link l1 revokes the chain presented at l2", S7b. *)
 
 open Entitycore_codec
 open M1_rules
@@ -117,13 +106,8 @@ let s7c ~check =
   check "S7c ANTECEDENT: revoke binds a marker" (before <> None);
   check "S7c a second revoke (by X) answers 200" (revoke c c.x c.l1.Model.hash = 200);
   check "S7c a second revoke never overwrites the marker" (Store.hash_at c.p.Peer.store ~path = before);
-  rowb ~check "S7c the marker path is inside the grow-only subtree" (Capability.in_revocation_subtree ~local_peer:lp path) true;
-  rowb ~check "S7c the subtree itself is inside it"
-    (Capability.in_revocation_subtree ~local_peer:lp ("/" ^ lp ^ "/system/capability/revocations")) true;
-  rowb ~check "S7c a sibling that merely shares the prefix (revocationsX) is not"
-    (Capability.in_revocation_subtree ~local_peer:lp ("/" ^ lp ^ "/system/capability/revocationsX")) false;
-  (* Addition over go's test: the tree put guard, driven in-process at the peer-root row
-     (caller_cap None), so a caller-path refusal cannot be what answers. *)
+  (* D6 (2026-10-11): no guard -- a tree put at the peer-root row (caller_cap None, the
+     peer's own act) under revocations/ is an ordinary write. *)
   let put target =
     let params =
       Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "entity", Model.to_cbor (token_of all_grants)) ])
@@ -140,50 +124,34 @@ let s7c ~check =
   in
   check "S7c ANTECEDENT: tree put at the sibling revocationsX -> 200"
     (put ("/" ^ lp ^ "/system/capability/revocationsX") = (200, ""));
-  check "S7c tree put over an existing marker -> 403 permission_denied" (put path = (403, "permission_denied"));
-  check "S7c tree put of a NEW entry under revocations/ -> 403 permission_denied"
-    (put (Capability.revocation_marker_path ~local_peer:lp c.l2.Model.hash) = (403, "permission_denied"));
-  check "S7c the marker is unchanged after the refused put" (Store.hash_at c.p.Peer.store ~path = before)
+  check "S7c tree put over an existing marker -> 200 (ordinary write, D6)" (put path = (200, ""));
+  check "S7c a non-marker bound at l1's marker path is not a marker: l2's chain is no longer revoked"
+    (not (revoked c c.l2));
+  check "S7c tree put of a NEW entry under revocations/ -> 200 (ordinary write, D6)"
+    (put (Capability.revocation_marker_path ~local_peer:lp c.l2.Model.hash) = (200, ""))
 
-(* ── S7d -- S-7 (b): a granter at or above the target may revoke it ───────────
-   Re-pointed 2026-10-07 (rev 4, count unchanged): rev 3's [granter_may_revoke] is
-   replaced by [case_b_decide], the predicate verify_request runs when the revoke's
-   `capability` IS the target; the six rows keep their verdicts (marker or deny). *)
-let s7d ~check =
-  let c = new_chain () in
-  let lp = c.p.Peer.local_peer in
-  List.iter
-    (fun (by, by_n, (token : Model.entity), tok_n, want, why) ->
-      rowb ~check
-        (Printf.sprintf "S7d case_b_decide(%s, %s): %s" by_n tok_n why)
-        (Capability.case_b_decide ~local_peer:lp ~store:c.p.Peer.store (revoke_exec by token.Model.hash) c.inc
-         = Capability.Case_b_marker)
-        want)
-    [ (c.x, "X", c.l1, "l1", true, "X granted l1");
-      (c.x, "X", c.l2, "l2", true, "X granted a link above l2");
-      (c.y, "Y", c.l2, "l2", true, "Y granted l2");
-      (c.y, "Y", c.l1, "l1", false, "Y is l1's grantee, not a granter at or above it");
-      (c.z, "Z", c.l2, "l2", false, "Z is l2's grantee and granted nothing");
-      (c.z, "Z", c.root, "root", false, "Z granted nothing on root's chain") ]
-
-(* ── S7e -- Store.bind_if_absent: check and write in one critical section ───────
-   (2026-10-06, ported from go b0554cae). revoke writes its marker through it, so two
-   racing revokes cannot both pass an exists-check and overwrite each other. PLANT (run
-   2026-10-06): bind_if_absent as [bind] + [true] -> 4 of 1026 FAILED (S7e's second and
-   third rows, plus S7c's two no-overwrite rows). *)
+(* ── S7e -- Store.bind_unless: check and write in one critical section ───────────
+   (2026-10-06, ported from go b0554cae, as Store.bind_if_absent; re-pointed 2026-10-11
+   to [bind_unless ~keep], which `revoke` now writes through: an existing MARKER is kept,
+   anything else at the path -- a deletion marker a covering token wrote -- takes a new
+   one). Two racing revokes cannot both pass an exists-check and overwrite each other.
+   PLANT (2026-10-06): the bind as [bind] + [true] -> S7e's second and third rows, plus
+   S7c's no-overwrite row. *)
 let s7e ~check =
   let st = Store.create () in
   let path = "/p/system/capability/revocations/aa" in
   let mk n = Model.make ~typ:"system/capability/revocation"
       (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes "\x01"); (Cbor.Text "revoked_at", Cbor.Uint n) ]) in
+  let is_marker (e : Model.entity) = String.equal e.Model.typ "system/capability/revocation" in
   let first = mk 1L and second = mk 2L in
-  rowb ~check "S7e bind_if_absent on an empty path binds" (Store.bind_if_absent st ~path first) true;
-  rowb ~check "S7e bind_if_absent on a bound path reports false" (Store.bind_if_absent st ~path second) false;
-  check "S7e the first binding survives the second call" (Store.hash_at st ~path = Some first.Model.hash)
+  rowb ~check "S7e bind_unless on an empty path binds" (Store.bind_unless st ~keep:is_marker ~path first) true;
+  rowb ~check "S7e bind_unless on a path holding a marker reports false" (Store.bind_unless st ~keep:is_marker ~path second) false;
+  check "S7e the first marker survives the second call" (Store.hash_at st ~path = Some first.Model.hash);
+  Store.bind st ~path (Model.make ~typ:"system/deletion-marker" (Cbor.Map []));
+  rowb ~check "S7e a path holding a deletion marker (not a marker) takes a new one" (Store.bind_unless st ~keep:is_marker ~path second) true
 
 let s7 ~check =
   s7a ~check;
   s7b ~check;
   s7c ~check;
-  s7d ~check;
   s7e ~check

@@ -694,23 +694,25 @@ let () =
   (* SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1 (2026-10-05): X-1, X-5, X-6, X-7,
      X-10 built; X-2, X-3, X-9 verified. *)
   M1_post24.x25 ~check;
-  (* post-0.8.3.25 rev 3 S-7 (2026-10-06): revocation at every link, grow-only markers,
-     a granter revokes what it granted. *)
+  (* post-0.8.3.25 rev 3 S-7 (2026-10-06): revocation at every link; a repeat revoke never
+     overwrites a marker. (Grow-only and case (b) deleted 2026-10-11.) *)
   M1_s7.s7 ~check;
   (* post-0.8.3.25 rev 3 S-13 (2026-10-06): delegation_caveats fail closed, on every link. *)
   M1_s13.s13 ~check;
-  (* post-0.8.3.25 rev 4 (2026-10-07): case (b) carried as the target, multi-granter
-     withdrawal and count, the per-revoker quota, grow-only withdrawals, S-13's
-     undeclared constraint key skips the entry. *)
+  (* post-0.8.3.25 rev 4 (2026-10-07), what survives revision 11: revoke by the ordinary
+     check, S-13's undeclared constraint key skips the entry, M6 on the normal path. *)
   M1_rev4.rev4 ~check;
   (* post-0.8.3.25 rev 4 S-10 (2026-10-07): verify-before-bind at every signature slot,
      the F-1 wrong-slot shape; core proposal Y-2: one encoding per varint. *)
   M1_s10.s10 ~check;
-  (* post-0.8.3.25 core proposal revisions 5 + 6 (2026-10-08): validity codes and S-8's
-     skewed predicate, unregister keeps signatures, the withdrawal record, marker
-     expiry/charged_to, S-9 peer key revocation, the multi-granter audience, the
-     root-grantee quota and the held group, the K-of-N count over included. *)
+  (* post-0.8.3.25 core proposal revisions 5 + 6 (2026-10-08), what survives revision 11:
+     validity codes and S-8's skewed predicate, unregister keeps signatures, marker
+     expiry, S-9 peer key revocation, the multi-granter audience, the K-of-N count over
+     included, S-8's delegation edits. *)
   M1_rev56.rev56 ~check;
+  (* M1 back to landed text plus what keystone's revision-11 analysis keeps (2026-10-11):
+     D1-D8 deleted and asserted gone, B1-B6 built. *)
+  M1_rev11.rev11 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -812,8 +814,19 @@ let () =
      and m1_rev4's N rows read full verification (chain AND not is_revoked).
      Red first: "selftest: 58 of 1277 FAILED" (K20's 2 rows were added after, and
      planted red).
+     1299 (run-s2.sh's floor; this one was left at 1279): + 20 for the rev 5/6 fix-up.
+     1306 = 1299 - 106 + 113 (2026-10-11, M1 to revision 11's analysis). DELETED with the
+     mechanisms they asserted: m1_s7 8 (S7c's subtree predicate and two 403 put rows, S7d's
+     six case-(b) rows; S7c +2 re-pointed rows, S7e +1), m1_rev4 51 (case (b) B1/B4-B7,
+     withdrawals W/N, grow-only withdrawals G, the quota Q1-Q8, unregister's guard X0-X3),
+     m1_rev56 47 (the withdrawal record W, the quota / held group / restart Q, V13, M3,
+     K11/K15/K19/K20, G7-G9). ADDED: test/m1_rev11.ml 113 (D 40, D5 4, D8 16, B1 15, B2 6,
+     B3 14, B4 9, B5 5, B6 4). Re-pointed, count unchanged: R-b's frame and carried-signature
+     rows, R-o, S10y, L6, K4/K5/K9/K10/K12/K13/K18, M1/M2.
+     Red first: "selftest: 50 of 1398 FAILED" (m1_rev11 against the revision-6 tree; its two
+     granter_frame rows were added after, as the function did not exist).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1279 in
+  let floor = 1306 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

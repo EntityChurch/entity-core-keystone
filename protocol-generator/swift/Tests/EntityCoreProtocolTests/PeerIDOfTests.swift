@@ -83,18 +83,19 @@ final class PeerIDOfTests: XCTestCase {
         XCTAssertNotEqual(verify(peer, cap, inc, root: foreign.peerID), .allow)
     }
 
-    // The store-resolved granter frame (`granterPeerID(of:)`, read by dispatch).
-    // PLANT: revert `granterPeerID(of:)` to deriving from public_key alone.
+    // The granter frame dispatch reads (`granterFrame(of:view:)`, rev-11 M1 round D8: resolved
+    // through the REQUEST'S VIEW, not the content store; `nil` is a refusal at dispatch).
+    // PLANT: revert `granterPeerIDFrom` to deriving from public_key alone.
     func testStoreGranterPeerIDUsesKeyType() async throws {
         let peer = try await Peer(seed: seed)
         func capFrom(_ g: BuiltEntity) throws -> Entity {
             try Model.make(type: "system/capability/token", fields: [("granter", .bytes(g.hash))]).entity
         }
         let ed25519 = peerEntity(foreign.publicKey, "ed25519"), ed448 = peerEntity(foreign.publicKey, "ed448")
-        await peer.store.putEntity(ed25519.entity); await peer.store.putEntity(ed448.entity)
-        let a = await peer.granterPeerID(of: try capFrom(ed25519))
+        let view = [HashKey(ed25519.hash): ed25519.entity, HashKey(ed448.hash): ed448.entity]
+        let a = await peer.granterFrame(of: try capFrom(ed25519), view: view)
         XCTAssertEqual(a, foreign.peerID, "ANTECEDENT")
-        let b = await peer.granterPeerID(of: try capFrom(ed448))
+        let b = await peer.granterFrame(of: try capFrom(ed448), view: view)
         XCTAssertNil(b, "an ed448 granter resolved to a peer_id")
     }
 
@@ -120,21 +121,20 @@ final class PeerIDOfTests: XCTestCase {
         XCTAssertNotEqual(try quorum(peerEntity(local.publicKey, "ed448")), .allow)
     }
 
-    // (b) ingestion binds a signer's signature under its peer_id; antecedent first.
+    // (b) a carried signature binds under its signer's peer_id; antecedent first.
     func ingest(_ keyType: String, key: Identity) async throws -> Bool {
         let peer = try await Peer(seed: seed)
         let signer = peerEntity(key.publicKey, keyType)
         let target = try Model.make(type: "primitive/any", fields: [("rb", .text(keyType))])
         let sig = try sign(key, target.hash, as: signer)
-        // The root is a SEPARATE entity: a signature over the envelope's own root is not
-        // ingested at all (R-o, §6.5 0.8.3.18), so it cannot carry this row.
-        let root = try Model.make(type: "primitive/any", fields: [("rb-root", .text(keyType))])
-        await peer.ingestSignatures(Envelope(root: root.entity,
-                                             included: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity]))
+        // D8 (rev-11 M1 round): the one binding path for a carried signature is a tree:put
+        // binding the entity the signature is over (envelope ingestion is deleted).
+        await peer.bindCarriedSignatures(over: target.hash,
+                                         included: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity])
         return await peer.store.isBound(path: "/" + key.peerID + "/system/signature/" + Hex.encode(target.hash))
     }
 
-    // PLANT: revert `ingestSignatures` to deriving from public_key alone.
+    // PLANT: `bindCarriedSignatures` derives the slot's peer_id from public_key alone.
     func testUnsupportedKeyTypeSignerIsNotBound() async throws {
         let bound25519 = try await ingest("ed25519", key: foreign)
         XCTAssertTrue(bound25519, "ANTECEDENT: an ed25519 signer's signature is bound under its peer_id")

@@ -40,12 +40,6 @@ type t = {
      a deny entry without `before`) can end every session with that key. *)
   sessions : (string, conn list) Hashtbl.t;
   sess_mu : Mutex.t;
-  (* S-9: the BOUNDED CACHE of floor-only peer revocations (private state, FIFO,
-     [peer_revocation_cache_size]): key hash -> [revocation; its signature; the key's
-     system/peer], kept whole so the entry can be bound if the key gains authority. *)
-  rev_cache : (string, Model.entity list) Hashtbl.t;
-  rev_order : string Queue.t;
-  rev_mu : Mutex.t;
 }
 
 let new_conn () =
@@ -143,21 +137,33 @@ let seed_entry_grants (t : t) (e : Model.entity) : Cbor.t list =
   else if String.equal e.typ "system/capability/policy-entry" then grants_of ()
   else []
 
-(* §6.9a authenticate-time derivation: dual-form lookup (hex → Base58 → default),
-   then UNION the matched scope with the §4.4 discovery floor (v7.62 §8). *)
-let derive_seed_grants (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string) : Cbor.t list =
+(* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. *)
+let matched_policy_entry (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string) : Model.entity option =
   let base = "/" ^ t.local_peer ^ "/system/capability/policy/" in
-  let entry =
-    match Store.get_at t.store ~path:(base ^ Model.hex remote_peer.hash) with
-    | Some e -> Some e
-    | None -> (
-        match Store.get_at t.store ~path:(base ^ remote_peer_id) with
-        | Some e -> Some e
-        | None -> Store.get_at t.store ~path:(base ^ "default"))
-  in
+  match Store.get_at t.store ~path:(base ^ Model.hex remote_peer.hash) with
+  | Some e -> Some e
+  | None -> (
+      match Store.get_at t.store ~path:(base ^ remote_peer_id) with
+      | Some e -> Some e
+      | None -> Store.get_at t.store ~path:(base ^ "default"))
+
+(* §6.9a authenticate-time derivation: the matched entry's scope UNIONed with the §4.4
+   discovery floor (v7.62 §8), and -- B2 (S-7, restated by revision 11) -- the LIFETIME
+   of what the handshake mints: the matched entry's `ttl_ms` (landed §3.6's ceiling on
+   tokens minted under the entry, now reaching the handshake too), converted against the
+   token's own created_at (§5.6 rule 1; rule 2: 0 is expire-immediately; rule 3: an
+   unrepresentable sum contributes no bound). No `ttl_ms`, or no entry matched (the floor
+   alone) -> no expires_at: the floor's forced expiry is NOT built. *)
+let derive_seed_grants (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string) : Cbor.t list * int64 option =
+  let entry = matched_policy_entry t ~remote_peer ~remote_peer_id in
   let floor = discovery_floor () in
   let policy_grants = match entry with None -> [] | Some e -> seed_entry_grants t e in
-  if policy_grants = [] then floor else floor @ policy_grants
+  let ttl =
+    match entry with
+    | Some e when String.equal e.Model.typ "system/capability/policy-entry" -> Model.uint_field e "ttl_ms"
+    | _ -> None
+  in
+  ((if policy_grants = [] then floor else floor @ policy_grants), ttl)
 
 let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
 
@@ -252,62 +258,37 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
       in
       send { Model.root = exec; included }
 
-(* ── S-9: peer key revocation (post-0.8.3.25 rev 4-6) ────────────────────────────
+(* ── S-9: peer key revocation, as keystone's revision-11 analysis restates it ─────────
 
-   A `system/peer/revocation {peer, revoked_at, reason?}` signed by the revoked key itself
-   is accepted from the `included` of ANY envelope -- including one whose request is
-   then refused -- when its signature's signer is `peer` and verifies against that key.
-   What is kept is decided by the authority the key holds HERE:
-     - DURABLE / EXPIRING -- the key is named in a policy or deny entry, holds or granted
-       a STORED capability link (bound in this peer's own tree; content-store presence is
-       not storage, rev 6), or the revocation arrives beside a chain rooted here that
-       verifies here and names the key: BOUND at system/peer/revocations/{hex(peer)}
-       (grow-only; this peer never discards, so "MAY be removed once D >= ..." never
-       happens and the expiring tier is permanent in practice). The chain case is
-       charged to that chain's root grantee, in private state only.
-     - FLOOR ONLY: held in a BOUNDED CACHE of [peer_revocation_cache_size] entries
-       (FIFO), consulted wherever the subtree is, and bound if the key gains authority
-       while cached.
-   Enforcement: a revoked key (or one denied without `before`) -- authenticate 401
-   peer_revoked; a request it authors 403 peer_revoked; a chain with a link it granted or
-   holds capability_revoked, except a multi-granter root, where its signature stops
-   counting toward `threshold` (Capability.is_revoked); and binding it (or caching it, or
-   a deny entry without `before`) ends every live session authenticated as that key. *)
-let peer_revocation_cache_size = 1024
+   A `system/peer/revocation {peer, revoked_at, reason?}` signed by the revoked key itself.
 
-(* S-7 rev 5: every durable write a chain makes possible counts against a declared quota
-   of the chain's ROOT GRANTEE. Counter names are private-state keys, never paths. *)
-let case_b_quota_per_root_grantee = 1024
-let quota_counter_grantee (h : string) = "quota-grantee:" ^ Model.hex h
-let quota_counter_revoker (h : string) = "quota-revoker:" ^ Model.hex h
+   ENFORCEMENT. A verified self-revocation CARRIED in a request's `included` denies that
+   key for THE REQUEST THAT CARRIED IT: an authenticate by it is 401 peer_revoked, a
+   request it authors 403 peer_revoked, a chain with a link it granted or holds 403
+   capability_revoked (a multi-granter root: its signature is one count against
+   `threshold`). A BOUND revocation, or a deny entry without `before`, does the same for
+   every request, and binding either ends every live session with that key.
 
-let cache_mem (t : t) (h : string) : bool = Mutex.protect t.rev_mu (fun () -> Hashtbl.mem t.rev_cache h)
+   RETENTION, one sentence: a carried revocation is PERSISTED only while something here
+   depends on the key -- a policy or deny entry naming it, a bound statement it signed,
+   or a STORED chain naming it ([depends_on_key]). Otherwise it is not kept: carrying
+   persists nothing. A `tree:put` at system/peer/revocations/ is an ordinary authorized
+   write, with verify-before-bind (the tree handler).
 
-let cache_find (t : t) (h : string) : Model.entity list option =
-  Mutex.protect t.rev_mu (fun () -> Hashtbl.find_opt t.rev_cache h)
+   DELETED 2026-10-11: the bounded cache of floor-only revocations and its promotion on
+   configure / tree put, the root-grantee charge, and the three tiers. *)
 
-let cache_add (t : t) (h : string) (stmt : Model.entity list) : unit =
-  Mutex.protect t.rev_mu (fun () ->
-    if not (Hashtbl.mem t.rev_cache h) then begin
-      Hashtbl.replace t.rev_cache h stmt;
-      Queue.push h t.rev_order;
-      while Queue.length t.rev_order > peer_revocation_cache_size do
-        Hashtbl.remove t.rev_cache (Queue.pop t.rev_order)
-      done
-    end)
-
-(* A key's state: the tree (bound revocation, deny entry) and then the cache. *)
 let key_status (t : t) (h : string) : [ `Revoked | `Denied_before of int64 | `Clear ] =
-  match Capability.key_status_in_store ~local_peer:t.local_peer ~store:t.store h with
-  | `Clear when cache_mem t h -> `Revoked
-  | st -> st
+  Capability.key_status_in_store ~local_peer:t.local_peer ~store:t.store h
 
-(* "A key that is revoked, or denied without `before`" -- the authenticate and author test. *)
+(* "A key that is revoked, or denied without `before`" -- from durable state. *)
 let key_totally_revoked (t : t) (h : string) : bool = key_status t h = `Revoked
 
-(* The [key_revoked] the chain checks take: does the key's state revoke a link stamped
-   [stamp] (its created_at)? *)
-let key_revoked_for (t : t) (h : string) ~(stamp : int64 option) : bool = Capability.revokes_stamp (key_status t h) ~stamp
+(* The [key_revoked] the chain checks take for ONE request: the keys whose verified
+   revocations that request carries ([carried]), then durable state for a link stamped
+   [stamp] (its created_at). *)
+let key_revoked_for (t : t) ~(carried : string list) (h : string) ~(stamp : int64 option) : bool =
+  List.mem h carried || Capability.revokes_stamp (key_status t h) ~stamp
 
 let register_session (t : t) (h : string) (conn : conn) : unit =
   conn.remote_identity <- Some h;
@@ -358,6 +339,20 @@ let verified_peer_revocation ~(lookup : string -> Model.entity option) ~(sigs : 
                  sigs)
         | _ -> None)
 
+(* Every verified self-revocation a request carries, resolved through the request's view
+   (`included`, then durable state): (key, its system/peer, the signature, the revocation). *)
+let carried_revocations (t : t) (included : (string * Model.entity) list)
+    : (string * Model.entity * Model.entity * Model.entity) list =
+  let lookup = Capability.resolve included t.store in
+  let sigs = List.filter_map (fun (_, (e : Model.entity)) -> if String.equal e.Model.typ "system/signature" then Some e else None) included in
+  List.filter_map
+    (fun (_, (e : Model.entity)) ->
+      Option.map (fun (ph, pe, s) -> (ph, pe, s, e)) (verified_peer_revocation ~lookup ~sigs e))
+    included
+
+let carried_keys (t : t) (included : (string * Model.entity) list) : string list =
+  List.map (fun (ph, _, _, _) -> ph) (carried_revocations t included)
+
 (* Does a capability link NAME the key -- as granter, grantee, or a multi-granter root's
    signer? *)
 let link_names_key (link : Model.entity) (ph : string) : bool =
@@ -365,39 +360,40 @@ let link_names_key (link : Model.entity) (ph : string) : bool =
   || Model.bytes_field link "grantee" = Some ph
   || (match Capability.multi_granter_of_entity link with Some mg -> List.mem ph mg.Capability.signers | None -> false)
 
-(* DURABLE authority here: named in a policy entry (either key form) or a deny entry,
-   or holds / granted a STORED capability link -- one bound in this peer's own tree. *)
-let holds_durable_authority (t : t) (ph : string) (pe : Model.entity) : bool =
+(* "Something here depends on the key": a policy entry naming it (either key form), a
+   deny entry naming it, a bound statement it signed (a signature of its, bound -- and so
+   verified, S-10 -- at its slot), or a STORED chain naming it (a capability link bound
+   in this peer's tree; content-store presence is not storage). Every test reads
+   durable state, never the request's view. *)
+let depends_on_key (t : t) (ph : string) (pe : Model.entity) : bool =
   let base = "/" ^ t.local_peer ^ "/system/capability/policy/" in
   Store.get_at t.store ~path:(base ^ Model.hex ph) <> None
   || (match Identity.peer_id_of pe with Some pid -> Store.get_at t.store ~path:(base ^ pid) <> None | None -> false)
-  || Store.get_at t.store ~path:(Capability.peer_deny_path ~local_peer:t.local_peer ph) <> None
+  || (match Store.get_at t.store ~path:(Capability.peer_deny_path ~local_peer:t.local_peer ph) with
+      | Some d -> String.equal d.Model.typ "system/peer/deny" && Model.bytes_field d "peer" = Some ph
+      | None -> false)
   || List.exists
-       (fun (_, (e : Model.entity)) -> String.equal e.Model.typ "system/capability/token" && link_names_key e ph)
+       (fun (_, (e : Model.entity)) ->
+         (String.equal e.Model.typ "system/capability/token" && link_names_key e ph)
+         || (String.equal e.Model.typ "system/signature" && Model.bytes_field e "signer" = Some ph))
        (Store.all_bindings t.store)
 
-let cached_keys_with_peer_id (t : t) (pid : string) : string list =
-  Mutex.protect t.rev_mu (fun () ->
-    Hashtbl.fold
-      (fun h stmt acc -> match stmt with [ _; _; pe ] when Identity.peer_id_of pe = Some pid -> h :: acc | _ -> acc)
-      t.rev_cache [])
+let is_peer_revocation (e : Model.entity) = String.equal e.Model.typ "system/peer/revocation"
 
+(* Bind a verified revocation at system/peer/revocations/{hex(peer)} with what verifying
+   it later needs (the key's system/peer and the signature), unless a revocation is
+   already bound there; the key's live sessions end when it binds. *)
 let bind_peer_revocation (t : t) ((ph, pe, s) : string * Model.entity * Model.entity) (e : Model.entity) : unit =
-  (* The key's system/peer and the signature go into the content store with it, so the
-     bound statement stays verifiable from this peer's own state. *)
   Store.put_entity t.store pe;
   Store.put_entity t.store s;
-  ignore (Store.bind_if_absent t.store ~path:(Capability.peer_revocation_path ~local_peer:t.local_peer ph) e)
+  if Store.bind_unless t.store ~keep:is_peer_revocation ~path:(Capability.peer_revocation_path ~local_peer:t.local_peer ph) e
+  then end_sessions t ph
 
-(* A cached revocation whose key has GAINED durable authority is bound. Called with the
-   keys a write may have given authority to. *)
-let promote_cached (t : t) (keys : string list) : unit =
+(* S-9 retention for a request's carried revocations. *)
+let retain_peer_revocations (t : t) (included : (string * Model.entity) list) : unit =
   List.iter
-    (fun ph ->
-      match cache_find t ph with
-      | Some [ e; s; pe ] when holds_durable_authority t ph pe -> bind_peer_revocation t (ph, pe, s) e
-      | _ -> ())
-    keys
+    (fun (ph, pe, s, e) -> if (not (key_totally_revoked t ph)) && depends_on_key t ph pe then bind_peer_revocation t (ph, pe, s) e)
+    (carried_revocations t included)
 
 (* ── connect handler (§4.1, §4.6) ─────────────────────────────────────────── *)
 
@@ -597,9 +593,11 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                          | Some h -> not (String.equal h claimed_peer)
                          | None -> false) then
                   err 401 "identity_mismatch"
-                (* S-9: a key that is revoked, or denied without `before`, does not
-                   authenticate -- 401 peer_revoked, once the proof says WHICH key this is. *)
-                else if key_totally_revoked t (Identity.peer_entity_of_pubkey public_key).Model.hash then
+                (* S-9: a key that is revoked, or denied without `before` -- or whose own
+                   verified revocation this authenticate carries -- does not authenticate:
+                   401 peer_revoked, once the proof says WHICH key this is. *)
+                else if (let kh = (Identity.peer_entity_of_pubkey public_key).Model.hash in
+                         key_totally_revoked t kh || List.mem kh (carried_keys t included)) then
                   err 401 "peer_revoked" ~message:"authenticate: this key is revoked here"
                 else begin
                   (* success: mint the initial capability for the remote (§4.4 /
@@ -608,10 +606,14 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                      declares that non-conformant) — UNION'd with the §4.4 discovery
                      floor (v7.62 §8). *)
                   let remote_peer = Identity.peer_entity_of_pubkey public_key in
-                  let grants =
+                  let grants, ttl =
                     derive_seed_grants t ~remote_peer ~remote_peer_id:claimed_peer
                   in
-                  let token, sgn = mint_token t ~grantee_hash:remote_peer.hash ~grants () in
+                  (* B2: the matched entry's ttl_ms is the minted token's lifetime. A fresh
+                     mint every time, so it is never one already revoked or not valid now. *)
+                  let created = now_ms () in
+                  let expires_at = Option.bind ttl (Capability.add_ttl created) in
+                  let token, sgn = mint_token t ~grantee_hash:remote_peer.hash ~created_at:created ?expires_at ~grants () in
                   conn.established <- true;
                   register_session t remote_peer.hash conn;
                   let grant_result =
@@ -664,11 +666,6 @@ let path_flex_ok (target : string) : bool =
     else
       let body = match List.rev body with "" :: rest -> List.rev rest | _ -> body in
       List.for_all (fun s -> not (String.equal s "") && not (String.equal s ".") && not (String.equal s "..")) body
-
-(* [resolve_token t h] finds a token entity by content hash in the local store.
-   Used for the §5.6 parent.expires_at term on the delegate path; an unresolvable
-   parent simply contributes no term (MIN_DEFINED is over DEFINED terms only). *)
-let resolve_token (t : t) (h : string) : Model.entity option = Store.get_by_hash t.store h
 
 let is_deletion_marker (t : t) (h : string) : bool =
   match Store.get_by_hash t.store h with
@@ -868,6 +865,28 @@ let is_pattern_path (target : string) : bool = String.contains target '*'
    request" is useless advice about an operation this handler does not implement.
    [entity-system-conformance] measured the same defect independently (X9/F52) and
    names [elixir] and [haskell] as carrying the same shape. *)
+(* D8 (2026-10-11; S-10 "carrying persists nothing", kept by revision 11). What an
+   envelope's `included` carries -- signatures, system/peer entities, capability links --
+   is visible through the request's view for that request's dispatch only. The one
+   exception: an operation that BINDS an entity binds the verified signatures its
+   `included` carries over THAT entity, each at its signer's slot
+   /{peer_id_of signer}/system/signature/{hex(target)}. The store's choke point
+   verifies (S-10) and keeps the signer's system/peer beside it; a signer whose
+   key_type yields no peer_id (§7.4) binds nothing. *)
+let bind_carried_signatures (t : t) ~(included : (string * Model.entity) list) (bound : Model.entity) : unit =
+  let resolve h = List.assoc_opt h included in
+  List.iter
+    (fun (_, (sg : Model.entity)) ->
+      if String.equal sg.Model.typ "system/signature" && Model.bytes_field sg "target" = Some bound.Model.hash then
+        match Option.bind (Model.bytes_field sg "signer") (Capability.resolve included t.store) with
+        | Some signer_peer -> (
+            match Identity.peer_id_of signer_peer with
+            | Some pid ->
+                ignore (Store.bind_checked t.store ~resolve ~path:("/" ^ pid ^ "/system/signature/" ^ Model.hex bound.Model.hash) sg)
+            | None -> ())
+        | None -> ())
+    included
+
 let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(pattern : string)
     (exec : Model.entity) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
@@ -951,35 +970,11 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
         else
           let path = Capability.canonicalize ~local_peer:t.local_peer target in
           if not (path_permitted "put" path) then err 403 "capability_denied" ~message:path
-          (* S-7 (post-0.8.3.25 rev 3): the revocation set is grow-only and written only
-             by [revoke], so a tree put there -- bind, overwrite or delete -- is refused
-             for EVERY caller, after the caller-path check. *)
-          (* S-9: system/peer/revocations/ is grow-only too, but "a tree:put at
-             system/peer/revocations/ is authorized like any other tree:put" -- so the
-             one bind admitted under it is a NEW entry: the key's own verified
-             revocation at revocations/{hex(peer)}. Overwrite, an unverified entity or
-             a wrong path -> 403 permission_denied. *)
-          else if Capability.in_peer_revocation_subtree ~local_peer:t.local_peer path then begin
-            let entity = Option.bind (entity_field exec "params") (fun p -> Model.field p "entity") in
-            let lookup h = match List.assoc_opt h included with Some e -> Some e | None -> Store.get_by_hash t.store h in
-            let sigs = List.filter_map (fun (_, (e : Model.entity)) -> if String.equal e.Model.typ "system/signature" then Some e else None) included in
-            let refuse why = err 403 "permission_denied" ~message:("tree: system/peer/revocations is grow-only: " ^ why) in
-            match Option.map admit_put entity with
-            | None -> err 400 "unexpected_params" ~message:"put: missing entity"
-            | Some (Error refusal) -> refusal
-            | Some (Ok e) -> (
-                if Store.hash_at t.store ~path <> None then refuse "an entry is never overwritten"
-                else
-                  match verified_peer_revocation ~lookup ~sigs e with
-                  | Some ((ph, _, _) as v)
-                    when String.equal path (Capability.peer_revocation_path ~local_peer:t.local_peer ph) ->
-                      bind_peer_revocation t v e;
-                      end_sessions t ph;
-                      ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))
-                  | _ -> refuse "only the key's own verified revocation binds, at revocations/{hex(peer)}")
-          end
-          else if Capability.in_revocation_subtree ~local_peer:t.local_peer path then
-            err 403 "permission_denied" ~message:"tree: the revocation set is written only by revoke"
+          (* D6 (2026-10-11): system/capability/revocations/, withdrawals/,
+             system/peer/revocations/ and successions/ are no longer reserved -- writes and
+             deletes there are governed by the caller-path check above, like every path
+             ("capabilities govern all writes; there is no mechanism to forbid raw
+             tree:put, and there should not be", landed section 6.2). *)
           else
             let params = entity_field exec "params" in
             let entity = Option.bind params (fun p -> Model.field p "entity") in
@@ -1000,6 +995,26 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
                   match admit_put raw with
                   | Error refusal -> refusal
                   | Ok e -> (
+                      (* S-9 / S-10 verify-before-bind at system/peer/revocations/{hex}: a
+                         system/peer/revocation binds there only when it is the key's OWN
+                         verified revocation (signer == the revoked key) at that key's path;
+                         a deletion marker is an ordinary delete; anything else is refused
+                         403 permission_denied, as a signature slot refuses a non-signature. *)
+                      let rev_dir = "/" ^ t.local_peer ^ "/system/peer/revocations/" in
+                      let rev_slot = Capability.starts_with ~prefix:rev_dir path in
+                      let peer_rev =
+                        if rev_slot && is_peer_revocation e then
+                          let lookup = Capability.resolve included t.store in
+                          let sigs = List.filter_map (fun (_, (x : Model.entity)) -> if String.equal x.Model.typ "system/signature" then Some x else None) included in
+                          match verified_peer_revocation ~lookup ~sigs e with
+                          | Some ((ph, _, _) as v) when String.equal path (Capability.peer_revocation_path ~local_peer:t.local_peer ph) -> Some v
+                          | _ -> None
+                        else None
+                      in
+                      if rev_slot && peer_rev = None && not (String.equal e.Model.typ "system/deletion-marker") then
+                        err 403 "permission_denied"
+                          ~message:"tree: system/peer/revocations/{hex(peer)} binds only that key's own verified revocation"
+                      else
                       (* S-10 (post-0.8.3.25 rev 4): a signature slot binds only a
                          signature that verifies for the slot's signer and target, and a
                          verified binding is never displaced -- decided at the store's one
@@ -1008,21 +1023,23 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
                       let resolve h = List.assoc_opt h included in
                       match Store.bind_checked t.store ~resolve ~path e with
                       | Ok () ->
+                          (* D8 / S-10: an operation that binds an entity also binds the
+                             verified signatures its `included` carries over THAT entity,
+                             at each signer's slot (the store's choke point verifies). *)
+                          bind_carried_signatures t ~included e;
+                          (match peer_rev with
+                           | Some (ph, pe, s) ->
+                               (* what verifying the bound revocation later needs *)
+                               Store.put_entity t.store pe;
+                               Store.put_entity t.store s;
+                               end_sessions t ph
+                           | None -> ());
                           (* S-9 after a bind: a deny entry without `before` ends the key's
-                             sessions; a deny entry or a stored capability link gives a
-                             cached revocation's key authority here, so it is bound. *)
+                             sessions. *)
                           (if String.equal e.Model.typ "system/peer/deny"
                               && Capability.starts_with ~prefix:("/" ^ t.local_peer ^ "/system/peer/deny/") path
-                           then
-                             match Model.bytes_field e "peer" with
-                             | Some ph ->
-                                 if Model.field e "before" = None then end_sessions t ph;
-                                 promote_cached t [ ph ]
-                             | None -> ()
-                           else if String.equal e.Model.typ "system/capability/token" then
-                             promote_cached t
-                               (List.filter_map (fun k -> Model.bytes_field e k) [ "granter"; "grantee" ]
-                                @ match Capability.multi_granter_of_entity e with Some mg -> mg.Capability.signers | None -> []));
+                              && Model.field e "before" = None
+                           then Option.iter (end_sessions t) (Model.bytes_field e "peer"));
                           ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))
                       | Error `Unverified ->
                           err 403 "permission_denied"
@@ -1116,11 +1133,26 @@ let mint_readability_refusal (grants : Cbor.t list) : outcome option =
       | _ -> Some (err 400 "invalid_request" ~message:"grant: not a map"))
     grants
 
+(* [within_caller t cap grants] -- every grant in [grants] is a subset of some grant
+   [cap] (the caller's PRESENTED capability) carries: §6.2's subset-validation, the one
+   test `request`, `delegate` and -- S-15 (revision 11) -- `register` and `configure`
+   apply. The capability-handler surface, not the dispatch chain walk: kept on the
+   local frame (child = parent = local). An empty [grants] is trivially within. *)
+let within_caller (t : t) (cap : Model.entity) (grants : Cbor.t list) : bool =
+  let parent_grants = Capability.grants_of_token cap in
+  List.for_all
+    (fun cg ->
+      let c = Capability.parse_grant cg in
+      List.exists
+        (fun pg -> Capability.grant_subset ~local_peer:t.local_peer ~child_peer:t.local_peer ~parent_peer:t.local_peer c pg)
+        parent_grants)
+    grants
+
 (* mint a token for [grantee_hash], bounded as a subset of the caller's
    authenticated cap (§6.2 subset-validation), returning the grant result. It is the
    one mint path of `request` and `delegate`, so §3.6 rule 1's `peers` refusal sits
    here, BEFORE the subset check: a minted capability carries only peer-ids. *)
-let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : (Cbor.t list, outcome) result)
+let mint_bounded (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(req_grants : (Cbor.t list, outcome) result)
     ?(req_ttl_ms : int64 option) ~(grantee_hash : string) ?parent () : outcome =
   match req_grants with
   | Error refusal -> refusal
@@ -1131,20 +1163,7 @@ let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : (Cbo
   match mint_peers_refusal req_grants with
   | Some refusal -> refusal
   | None ->
-  let bounded =
-    match caller_cap with
-    | None -> false
-    | Some cap ->
-        let parent_grants = Capability.grants_of_token cap in
-        List.for_all
-          (fun cg ->
-            let c = Capability.parse_grant cg in
-            (* §6.2 mint-time subset check — the capability-handler surface, not the
-               dispatch chain walk. No V1'-family vector gates it; kept on the local
-               frame (child=parent=local) to preserve current behavior. *)
-            List.exists (fun pg -> Capability.grant_subset ~local_peer:t.local_peer ~child_peer:t.local_peer ~parent_peer:t.local_peer c pg) parent_grants)
-          req_grants
-  in
+  let bounded = match caller_cap with None -> false | Some cap -> within_caller t cap req_grants in
   if not bounded then err 403 "scope_exceeds_authority"
   else begin
     (* §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
@@ -1160,7 +1179,9 @@ let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : (Cbo
     let parent_expiry =
       match parent with
       | None -> None
-      | Some ph -> Option.bind (resolve_token t ph) (fun pe -> Model.uint_field pe "expires_at")
+      (* D8: the parent resolves through the REQUEST'S VIEW (`included`, then durable
+         state) -- carriage persists nothing, so the store alone no longer holds it. *)
+      | Some ph -> Option.bind (Capability.resolve included t.store ph) (fun pe -> Model.uint_field pe "expires_at")
     in
     let caller_expiry = Option.bind caller_cap (fun c -> Model.uint_field c "expires_at") in
     let req_expiry = Option.bind req_ttl_ms (fun ttl -> Capability.add_ttl created ttl) in
@@ -1190,15 +1211,7 @@ let req_grants_of params : (Cbor.t list, outcome) result =
 let req_ttl_of (params : Model.entity option) : int64 option =
   Option.bind params (fun p -> Model.uint_field p "ttl_ms")
 
-(* CASE_B_QUOTA_PER_REVOKER (post-0.8.3.25 rev 4, S-7): a per-revoker quota on case-(b)
-   markers and withdrawals. Rev 5 moves the BOUND to the chain's root grantee
-   ([case_b_quota_per_root_grantee]) -- one holder of a delegable capability mints links
-   to fresh keys offline without limit, so a per-revoker quota bounds nothing -- and
-   allows "a per-revoker sub-limit". This is that sub-limit, kept: every case-(b) write
-   is charged to BOTH counters, in one store critical section. *)
-let case_b_quota_per_revoker = 1024
-
-let capability_handler (t : t) ?(included = []) ?(case_b = false) ?(charge : string option) (exec : Model.entity)
+let capability_handler (t : t) ?(included = []) (exec : Model.entity)
     ~(caller_cap : Model.entity option) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   let params = entity_field exec "params" in
@@ -1225,69 +1238,41 @@ let capability_handler (t : t) ?(included = []) ?(case_b = false) ?(charge : str
             match author with
             | None -> err 403 "capability_denied"
             | Some grantee_hash ->
-                mint_bounded t ~caller_cap ~req_grants:(req_grants_of params)
+                mint_bounded t ~included ~caller_cap ~req_grants:(req_grants_of params)
                   ?req_ttl_ms:(req_ttl_of params) ~grantee_hash ~parent:ph ()))
   | "revoke" -> (
       match Option.bind params (fun p -> Model.bytes_field p "token") with
       | None -> err 400 "unexpected_params" ~message:"revoke: missing token"
       | Some token_h when is_zero_hash token_h -> err 400 "unexpected_params" ~message:"revoke: zero token"
-      (* S-7 (post-0.8.3.25 rev 3): grow-only -- a marker already bound is never
-         overwritten (a second revoke answers 200 and changes nothing). The check and
-         the write are ONE store step ([Store.bind_if_absent]): a separate
-         exists-then-bind lets two racing revokes both pass the check. *)
-      | Some token_h -> (
+      (* Authorization is the ordinary check, already run by the dispatcher: the
+         caller's presented capability covers system/capability:revoke on the target
+         (landed section 6.2: "no carve-out, no granter-identity check"). D2 deletes case
+         (b) -- a granter on the chain revoking with no such capability.
+         KEPT: a marker already bound is never overwritten (a repeat revoke answers 200
+         and changes nothing); the check and the write are ONE store step
+         ([Store.bind_unless]), so two racing revokes cannot both pass an exists-check. *)
+      | Some token_h ->
           let resolve_fn = Capability.resolve included t.store in
           let target = resolve_fn token_h in
-          (* S-7 rev 4: a case-(b) revoke of a multi-granter root (the dispatcher has
-             already decided the author is a signer that signed it) is a WITHDRAWAL of
-             the author's own signature, never a marker on the root. *)
-          let withdraw = case_b && (match target with Some tok -> Capability.is_multisig tok | None -> false) in
-          let charged_to = if case_b then charge else None in
+          (* B4: the marker records who revoked ([revoked_by], the caller's system/peer;
+             a revocation this peer made on its own decision would carry its own hash),
+             and its [expires_at] is the earliest on the target's chain when that chain
+             resolves here, else absent -- permanent. *)
+          let expires_at = Option.bind target (Capability.chain_earliest_expiry ~resolve_fn) in
+          let revoked_by = match author with Some a -> a | None -> t.identity.identity_hash in
           let opt k v = match v with Some x -> [ (Cbor.Text k, x) ] | None -> [] in
-          let path, entity =
-            if withdraw then
-              let signer = Option.value ~default:"" author in
-              (* rev 5/6 §3.6: system/capability/withdrawal {token, signer, revoked_at,
-                 expires_at? (the root's, copied by the handler), charged_to?}. *)
-              ( Capability.withdrawal_path ~local_peer:t.local_peer ~root:token_h ~signer,
-                Model.make ~typ:"system/capability/withdrawal"
-                  (Cbor.Map
-                     ([ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "signer", Cbor.Bytes signer);
-                        (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ]
-                      @ opt "expires_at" (Option.map (fun e -> Cbor.Uint e) (Option.bind target (fun tok -> Model.uint_field tok "expires_at")))
-                      @ opt "charged_to" (Option.map (fun c -> Cbor.Bytes c) charged_to))) )
-            else
-              (* The marker records who revoked ([revoked_by]); its [expires_at] is the
-                 EARLIEST expires_at on the target's chain (rev 5: the chain dies when
-                 its first link does), absent only if no link has one; a case-(b)
-                 marker records [charged_to], the chain's root grantee (rev 6). *)
-              let expires_at = Option.bind target (Capability.chain_earliest_expiry ~resolve_fn) in
-              ( Capability.revocation_marker_path ~local_peer:t.local_peer token_h,
-                Model.make ~typ:"system/capability/revocation"
-                  (Cbor.Map
-                     ([ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ]
-                      @ opt "revoked_by" (Option.map (fun a -> Cbor.Bytes a) author)
-                      @ opt "expires_at" (Option.map (fun e -> Cbor.Uint e) expires_at)
-                      @ opt "charged_to" (Option.map (fun c -> Cbor.Bytes c) charged_to))) )
+          let marker =
+            Model.make ~typ:"system/capability/revocation"
+              (Cbor.Map
+                 ([ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ()));
+                    (Cbor.Text "revoked_by", Cbor.Bytes revoked_by) ]
+                  @ opt "expires_at" (Option.map (fun e -> Cbor.Uint e) expires_at)))
           in
-          if not case_b then begin
-            ignore (Store.bind_if_absent t.store ~path entity);
-            ok Wire.empty_params
-          end
-          else
-            (* S-7 rev 5/6: a case-(b) marker or withdrawal is charged to the CHARGED
-               PARTY (the chain's root grantee; a pre-threshold withdrawal's
-               constituent) AND to the revoker's sub-limit; presence, both quota checks,
-               the bind and both increments are one store critical section. A target
-               already marked / withdrawn answers 200 and charges nothing. *)
-            let quotas =
-              (match charged_to with Some c -> [ (quota_counter_grantee c, case_b_quota_per_root_grantee) ] | None -> [])
-              @ [ (quota_counter_revoker (Option.value ~default:"" author), case_b_quota_per_revoker) ]
-            in
-            match Store.bind_if_absent_charged t.store ~quotas ~path entity with
-            | `Bound | `Present -> ok Wire.empty_params
-            | `Over_limit -> err 429 "rate_limited" ~message:"revoke: the case-(b) quota is exhausted"
-            | `Refused _ -> err 403 "permission_denied" ~message:"revoke: refused at the store"))
+          let is_marker (e : Model.entity) =
+            String.equal e.Model.typ "system/capability/revocation" && Model.bytes_field e "token" = Some token_h
+          in
+          ignore (Store.bind_unless t.store ~keep:is_marker ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer token_h) marker);
+          ok Wire.empty_params)
   | "configure" -> (
       let configure_entry pp =
         match params with
@@ -1303,13 +1288,17 @@ let capability_handler (t : t) ?(included = []) ?(case_b = false) ?(charge : str
                 | None -> (
                     match mint_peers_refusal gs with
                     | Some refusal -> refusal
+                    (* S-15 (revision 11): the entry's grants are a subset of the caller's
+                       PRESENTED capability, by request's subset test -- else 403
+                       scope_exceeds_authority. Empty grants stay valid (CAP-2). No caller
+                       (the peer's own act -- bootstrap, local configuration) is not
+                       bounded. Raw tree:put on policy/ is NOT bounded this way: write
+                       authority over that subtree is authority over everything an entry
+                       there can grant (the analysis, section 3). *)
+                    | None when (match caller_cap with Some cap -> not (within_caller t cap gs) | None -> false) ->
+                        err 403 "scope_exceeds_authority"
                     | None ->
                         Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp) p;
-                        (* S-9: a key named in a policy entry holds durable authority, so a
-                           cached revocation of it is bound now. *)
-                        promote_cached t
-                          ((match Store.unhex pp with Some hb when String.length pp = 66 -> [ hb ] | _ -> [])
-                           @ cached_keys_with_peer_id t pp);
                         ok Wire.empty_params)))
         | None -> err 400 "unexpected_params"
       in
@@ -1366,8 +1355,10 @@ let register_pattern (exec : Model.entity) : (string, outcome) result =
 let is_reserved_system_pattern (pattern : string) : bool =
   String.equal pattern "system" || Capability.starts_with ~prefix:"system/" pattern
 
-(* register (§6.2 / §6.13(a)): the five normative writes. A 501 stub is non-conformant. *)
-let register (t : t) (exec : Model.entity) : outcome =
+(* register (§6.2 / §6.13(a)): the five normative writes. A 501 stub is non-conformant.
+   [?caller_cap] is the caller's PRESENTED capability on a wire request; [None] is the
+   peer registering a handler itself (bootstrap, local configuration). *)
+let register (t : t) ?caller_cap (exec : Model.entity) : outcome =
   match register_pattern exec with
   | Error e -> e
   | Ok pattern when is_reserved_system_pattern pattern ->
@@ -1393,15 +1384,24 @@ let register (t : t) (exec : Model.entity) : outcome =
           let max_scope =
             match Model.map_get manifest "max_scope" with Some (Cbor.Array _ as m) -> Some m | _ -> None
           in
-          (* Grant scope = requested_scope ?? internal_scope ?? §6.8's DEFAULT SELF-GRANT
-             (0.8.2.3), never []. ABSENT falls through; an explicit [] is KEPT ("MAY be
-             empty -- a valid scoping"). This defaulted to [] until 2026-10-01. *)
+          (* Grant scope = requested_scope ?? internal_scope ?? the fallback. ABSENT falls
+             through; an explicit [] is KEPT ("MAY be empty -- a valid scoping").
+             S-15 (revision 11): a handler a CALLER registers that declares no scope gets
+             an EMPTY grant (landed section 6.2's pure-functional handler); §6.8's
+             DEFAULT SELF-GRANT is for the handlers the peer registers itself. And the
+             grant a caller's registration mints is a subset of the caller's presented
+             capability, by request's subset test -- else 403 scope_exceeds_authority,
+             with nothing written. *)
           let grant_scope =
             match Model.field req "requested_scope", internal_scope with
             | Some (Cbor.Array l), _ -> l
             | _, Some (Cbor.Array l) -> l
-            | _ -> default_self_grant ()
+            | _ -> if caller_cap = None then default_self_grant () else []
           in
+          match caller_cap with
+          | Some cap when not (within_caller t cap grant_scope) ->
+              err 403 "scope_exceeds_authority" ~message:("register: the handler's grant exceeds the caller's capability: " ^ pattern)
+          | _ ->
           let interface_rel = "system/handler/" ^ pattern in
           let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
           (* (1) handler manifest (dispatch target) at the pattern path. *)
@@ -1452,24 +1452,13 @@ let register (t : t) (exec : Model.entity) : outcome =
 (* unregister (§6.2 / §6.13(a) as rev 5 amends them): unbinds the manifest, the
    interface and the grant at system/capability/grants/{pattern}. IT REMOVES NO
    SIGNATURE: a signature is not authority (markers are, S-7), and a verified signature
-   binding is never displaced (S-10). The landed form removed the signature over
-   whatever token grants/{pattern} named at the time -- a path anyone holding a
-   capability on it can rebind -- so rebinding it to another token the peer signed, then
-   unregistering, deleted that token's verified signature (keystone Q-33). Until
-   2026-10-08 this unbound system/signature/{hex(grant)} here. Installed types are left
-   in place (A-OC-009). *)
+   binding is never displaced (S-10). Installed types are left in place (A-OC-009).
+   D6 (2026-10-11): the guard that refused a pattern under revocations/, withdrawals/ or
+   system/peer/revocations/ is DELETED -- what unregister may unbind is decided by the
+   caller's capability, like every write. *)
 let unregister (t : t) (exec : Model.entity) : outcome =
   match register_pattern exec with
   | Error e -> e
-  | Ok pattern when
-      (let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
-       List.exists (Capability.in_revocation_subtree ~local_peer:t.local_peer)
-         [ abs pattern; abs ("system/capability/grants/" ^ pattern); abs ("system/handler/" ^ pattern) ]) ->
-      (* S-7 rev 4: "the reservation binds every write path", not one handler. unregister
-         unbinds paths derived from the pattern, so before 2026-10-07 a pattern naming a
-         revocation marker or a withdrawal DELETED it and revived a revoked chain (same
-         shape as go). Same predicate as the tree put guard (revocations/ + withdrawals/). *)
-      err 403 "permission_denied" ~message:"unregister: a grow-only set (revocations, withdrawals, peer revocations) is never unbound"
   | Ok pattern ->
       let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
       Store.unbind t.store ~path:(abs ("system/capability/grants/" ^ pattern));
@@ -1477,10 +1466,10 @@ let unregister (t : t) (exec : Model.entity) : outcome =
       Store.unbind t.store ~path:(abs ("system/handler/" ^ pattern));
       ok Wire.empty_params
 
-let handlers_handler (t : t) (exec : Model.entity) : outcome =
+let handlers_handler (t : t) ?caller_cap (exec : Model.entity) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   match op with
-  | "register" -> register t exec
+  | "register" -> register t ?caller_cap exec
   | "unregister" -> unregister t exec
   | other -> err 501 "unsupported_operation" ~message:("handler: " ^ other)
 
@@ -1519,61 +1508,6 @@ let entity_native_dispatch (t : t) (handler_path : string) : outcome =
 let types_handler (_t : t) (exec : Model.entity) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   err 501 "unsupported_operation" ~message:("type: " ^ op)
-
-(* ── dispatcher-level signature ingestion (§6.5) ──────────────────────────── *)
-
-(* Scoped to HANDLER-DISCOVERABLE signatures. The EXECUTE's own request signature — the one
-   whose `target` is the root EXECUTE's content hash — is consumed inline by verify_request and
-   is never looked up after dispatch, so binding one per request grows this peer's in-memory
-   store by a unique entity PER REQUEST. Third occurrence of the class in this cohort (Io
-   A-IO-022, Rexx A-RX-014; the rule is in AGENTS.md).
-
-   HERE IT IS A CORRECTNESS DEFECT AND NOT ONLY GROWTH, which is why the scoping is load-bearing
-   rather than tidiness. `Store` is a plain `Hashtbl` with no mutex and `transport.ml` spawns a
-   thread per inbound EXECUTE. OCaml 5.2.1's `Hashtbl.resize` assigns the new, EMPTY bucket array
-   into `h.data` BEFORE repopulating it (verified in the pinned toolchain, not inferred from
-   another version), and `insert_all_buckets`' first act is another large allocation — a poll
-   point, i.e. a preemption opportunity at the instant the table reads as empty. A concurrent
-   `find_opt` in that window misses a key that is present, and a `tree get` answers 404. Unscoped
-   ingestion is what drove the table across those thresholds: t2_1 alone inserts 10 000 unique
-   keys. Measured: 2 of 40 `--profile core` runs failed concurrency/t2_1_sustained_load before
-   this change.
-
-   Cap / identity / handshake signatures are still ingested — they are reused, so their insertion
-   is idempotent and does not track request volume. Signatures that are legitimately PUBLISHED
-   still arrive via tree.put. *)
-let ingest_signatures (t : t) (env : Model.envelope) : unit =
-  let exec_hash = env.Model.root.Model.hash in
-  List.iter
-    (fun (_, e) ->
-      (* target == the root EXECUTE hash ⇒ the transient per-request signature *)
-      let transient_request_sig =
-        match Model.bytes_field e "target" with
-        | Some target -> String.equal target exec_hash
-        | None -> false
-      in
-      if String.equal e.Model.typ "system/signature" && not transient_request_sig then begin
-        Store.put_entity t.store e;
-        match Model.bytes_field e "signer" with
-        | Some signer_h ->
-            (match Model.included_get env signer_h with
-             | Some signer_peer ->
-                 Store.put_entity t.store signer_peer;
-                 (* The signer's peer_id is DERIVED (§7.4 peer_id_of, 0.8.3.1) through
-                    its key_type -- "a system/peer's peer_id is derived, never read" --
-                    and a key_type outside the table this peer verifies with yields
-                    none, so ingestion does NOT bind. This read a [peer_id] text field
-                    here and discarded it (v7.65's system/peer has no such field), and
-                    derived Ed25519 whatever the key_type said. *)
-                 (match Identity.peer_id_of signer_peer, Model.bytes_field e "target" with
-                  | Some pid, Some target ->
-                      Store.bind t.store
-                        ~path:("/" ^ pid ^ "/system/signature/" ^ Model.hex target) e
-                  | _ -> ())
-             | None -> ())
-        | None -> ()
-      end)
-    env.included
 
 (* ── handler resolution (§6.6) — backward tree-walk ───────────────────────── *)
 
@@ -1850,76 +1784,6 @@ let validate_own_grant (t : t) (pattern : string) : Model.entity option =
       in
       if authority && signature && temporal then Some g else None
 
-(* S-9: accept every `system/peer/revocation` in an envelope's `included`, before the
-   request is decided -- "including one whose request is then refused". Retention is by
-   the authority the key holds here (see the S-9 block above). A revocation arriving
-   beside a chain rooted here that verifies here and NAMES the key is bound and charged
-   to that chain's ROOT GRANTEE, in private state (it carries no charged_to: it is the
-   key's own signed statement). READING: past that quota the revocation is held in the
-   bounded cache instead -- still enforced -- rather than refusing the carrying request. *)
-let chain_naming_key_root_grantee (t : t) (env : Model.envelope) (ph : string) : string option =
-  match Option.bind (Model.bytes_field env.Model.root "capability") (fun c -> Model.included_get env c) with
-  | None -> None
-  | Some cap -> (
-      let resolve_fn = Capability.resolve env.Model.included t.store in
-      match Capability.collect_chain cap ~resolve_fn with
-      | Error _ -> None
-      | Ok chain ->
-          if List.exists (fun l -> link_names_key l ph) chain
-             && (try
-                   Capability.chain_verdict ~local_hash:t.identity.identity_hash ~local_peer:t.local_peer ~store:t.store cap
-                     env.Model.included
-                   = Capability.Chain_ok
-                 with _ -> false)
-          then Model.bytes_field (List.nth chain (List.length chain - 1)) "grantee"
-          else None)
-
-let accept_peer_revocations (t : t) (env : Model.envelope) : unit =
-  let lookup h = match Model.included_get env h with Some e -> Some e | None -> Store.get_by_hash t.store h in
-  let sigs =
-    List.filter_map (fun (_, (e : Model.entity)) -> if String.equal e.Model.typ "system/signature" then Some e else None) env.Model.included
-  in
-  List.iter
-    (fun (_, (e : Model.entity)) ->
-      if String.equal e.Model.typ "system/peer/revocation" then
-        match verified_peer_revocation ~lookup ~sigs e with
-        | None -> ()   (* not the key's own statement: ignored *)
-        | Some ((ph, pe, s) as v) ->
-            if Store.get_at t.store ~path:(Capability.peer_revocation_path ~local_peer:t.local_peer ph) = None then begin
-              (if holds_durable_authority t ph pe then bind_peer_revocation t v e
-               else
-                 match chain_naming_key_root_grantee t env ph with
-                 | Some g when Store.charge_private t.store ~counter:(quota_counter_grantee g) ~limit:case_b_quota_per_root_grantee ->
-                     bind_peer_revocation t v e
-                 | _ -> cache_add t ph [ e; s; pe ]);
-              end_sessions t ph
-            end)
-    env.Model.included
-
-(* S-7 rev 6: the quota counts are private state, rebuilt at start from `charged_to` in
-   the revocations/ and withdrawals/ subtrees (and the per-revoker sub-limit from the
-   same charged entries' revoked_by / signer), plus the durable private log of charges
-   the tree cannot re-derive (peer revocations bound because a chain named the key). *)
-let rebuild_quota_counts (t : t) : unit =
-  let counts = Hashtbl.create 64 in
-  let bump k = Hashtbl.replace counts k (1 + Option.value ~default:0 (Hashtbl.find_opt counts k)) in
-  let scan dir revoker_field =
-    List.iter
-      (fun (_, (e : Model.entity)) ->
-        match Model.bytes_field e "charged_to" with
-        | Some c ->
-            bump (quota_counter_grantee c);
-            Option.iter (fun r -> bump (quota_counter_revoker r)) (Model.bytes_field e revoker_field)
-        | None -> ())
-      (Store.bindings_under t.store ~prefix:("/" ^ t.local_peer ^ "/system/capability/" ^ dir))
-  in
-  scan "revocations" "revoked_by";
-  scan "withdrawals" "signer";
-  List.iter
-    (fun (k, n) -> Hashtbl.replace counts k (n + Option.value ~default:0 (Hashtbl.find_opt counts k)))
-    (Store.private_log_counts t.store);
-  Store.set_counters t.store (Hashtbl.fold (fun k n acc -> (k, n) :: acc) counts [])
-
 let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope option =
   let exec = env.root in
   if not (String.equal exec.typ "system/protocol/execute") then begin
@@ -1956,13 +1820,14 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
     let uri = Option.value ~default:"" (Model.text_field exec "uri") in
     let outcome =
       try
-      (* S-9: a peer revocation is accepted from ANY envelope, before its request is
-         decided -- the connect exchange included. *)
-      (try accept_peer_revocations t env with _ -> ());
+      (* S-9 retention: a verified self-revocation this envelope carries is PERSISTED
+         only while something here depends on the key (policy or deny entry, a bound
+         statement it signed, a stored chain naming it). Enforcement for THIS request
+         reads the carried set directly, below and in the connect handler. *)
+      (try retain_peer_revocations t env.Model.included with _ -> ());
       if String.equal uri "system/protocol/connect" then
         connect_handler t conn exec ~included:env.included
       else begin
-        ingest_signatures t env;
         (* §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
            to sit inside the Req_allow arm, so a pre-establishment EXECUTE naming a FOREIGN
            namespace took the 401 an unauthenticated request takes. §4.7's own reason: "a
@@ -2018,33 +1883,15 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
         else
-        (* S-7 case (b), carried as the target (post-0.8.3.25 rev 4): a revoke at
-           system/capability whose `capability` IS [params.token] is decided by the
-           case-(b) predicate inside verify_request's chain step, and check_permission
-           is not asked -- there is no covering capability in that request to ask about.
-           ROUTING (go-the-reference alignment, Q-31, 2026-10-07): the SHAPE alone no
-           longer decides (b). Only when the case-(b) predicate HOLDS (target chain
-           verifies by signature + linkage + root, author a granter at or above it) is
-           the request case (b). Otherwise -- e.g. a grantee presenting its own token as
-           the target -- it is case (a): ordinary verify_request + check_permission on
-           that same capability, a marker if it covers revoke, 403 if not, no quota. *)
         let local_hash = t.identity.identity_hash in
-        let key_revoked = key_revoked_for t in
-        let case_b_class =
-          if Model.text_field exec "operation" = Some "revoke"
-             && Capability.revoke_target_is_capability exec
-             && (match resolve_handler t addr_path with
-                 | Some (pat, _) -> String.equal (strip_local t pat) "system/capability"
-                 | None -> false)
-          then Capability.case_b_classify ~local_hash ~key_revoked ~local_peer:t.local_peer ~store:t.store exec env.Model.included
-          else (Capability.Case_b_deny, None)
-        in
-        let case_b = fst case_b_class <> Capability.Case_b_deny in
+        (* The revocations THIS request carries deny their keys for this request only. *)
+        let carried = carried_keys t env.Model.included in
+        let key_revoked = key_revoked_for t ~carried in
         (* S-5's pinned order: chain, scope and expiry (403) -> revocation of every link
            and key (403). verify_request decides the chain and reports the time; the
            expiry codes are answered AFTER check_permission, and revocation after them. *)
         let temporal_refusal = ref None in
-        match Capability.verify_request ~case_b ~local_hash ~key_revoked ~local_peer:t.local_peer ~store:t.store env with
+        match Capability.verify_request ~local_hash ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
         | Capability.Req_authz_deny -> err 403 "capability_denied"
@@ -2070,13 +1917,14 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                   | None -> err 403 "capability_denied"
                   | Some cap -> (
                       (* §PR-8: resolve the cap's granter once at the dispatch
-                         site; the grant resource patterns canonicalize against
-                         it. Unresolvable / multisig granter → local frame. *)
+                         site, THROUGH THE REQUEST'S VIEW; the grant resource patterns
+                         canonicalize against it. A multi-signature root frames at the
+                         local peer (its audience); a single-signature granter that does
+                         not resolve has NO frame and the request is refused below --
+                         never framed at the local peer (D8: until 2026-10-11 it was). *)
                       let granter_peer =
-                        let resolve_fn = Capability.resolve env.included t.store in
-                        match Capability.resolve_granter_peer_id ~resolve_fn cap with
-                        | Some p -> p
-                        | None -> t.local_peer
+                        Capability.granter_frame ~local_peer:t.local_peer
+                          ~resolve_fn:(Capability.resolve env.included t.store) cap
                       in
                       (* S-13 rev 4: the target handler's declared constraint keys, read
                          from its stored system/handler; absent = none (every built-in). *)
@@ -2086,26 +1934,26 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                         | _ -> []
                       in
                       let permitted =
-                        case_b
-                        || Capability.check_permission ~constraint_keys ~local_peer:t.local_peer ~granter_peer exec cap
-                             ~handler_pattern:pattern
-                           = Capability.Allow
+                        match granter_peer with
+                        | None -> false
+                        | Some granter_peer ->
+                            Capability.check_permission ~constraint_keys ~local_peer:t.local_peer ~granter_peer exec cap
+                              ~handler_pattern:pattern
+                            = Capability.Allow
                       in
                       let author_h = Option.value ~default:"" (Model.bytes_field exec "author") in
                       match permitted with
                       | false -> err 403 "capability_denied"
                       | true when !temporal_refusal <> None -> err 403 (Option.get !temporal_refusal)
                       (* Revocation, after chain, scope and expiry. A request the revoked
-                         key AUTHORS is 403 peer_revoked (S-9); otherwise a chain with a
-                         marker on any link, a revoked key on any link, or a multi-granter
-                         root below threshold is 403 capability_revoked (L-18, S-7). A
-                         case-(b) revoke reads no revocation of its target (revoking a dead
-                         link is harmless) -- its author is still asked. *)
-                      | true when key_totally_revoked t author_h -> err 403 "peer_revoked"
+                         key AUTHORS is 403 peer_revoked (S-9) -- revoked here, or by a
+                         revocation this request carries; otherwise a chain with a marker on
+                         any link, a revoked key on any link, or a multi-granter root below
+                         threshold is 403 capability_revoked (L-18, S-7). *)
+                      | true when key_totally_revoked t author_h || List.mem author_h carried -> err 403 "peer_revoked"
                       | true
-                        when (not case_b)
-                             && Capability.is_revoked ~key_revoked ~local_peer:t.local_peer ~store:t.store cap
-                                  env.Model.included ->
+                        when Capability.is_revoked ~key_revoked ~local_peer:t.local_peer ~store:t.store cap
+                               env.Model.included ->
                           err 403 "capability_revoked"
                       | true -> (
                           (* §6.5 (0.8.3.13): "The handler grant is validated AFTER
@@ -2136,8 +1984,8 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              parameter means. *)
                           | "system/tree" -> tree_handler t ~included:env.Model.included ~caller_cap ~pattern exec
                           | "system/capability" ->
-                              capability_handler t ~included:env.Model.included ~case_b ?charge:(snd case_b_class) exec ~caller_cap
-                          | "system/handler" -> handlers_handler t exec
+                              capability_handler t ~included:env.Model.included exec ~caller_cap
+                          | "system/handler" -> handlers_handler t ~caller_cap:cap exec
                           | "system/type" -> types_handler t exec
                           (* §7a conformance handlers — only resolvable when bootstrapped
                              under --validate (off by default → resolve_handler 404s). *)
@@ -2187,8 +2035,7 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
   let store = Store.create () in
   let local_peer = identity.peer_id in
   let t =
-    { identity; store; local_peer; open_grants; conformance; sessions = Hashtbl.create 16; sess_mu = Mutex.create ();
-      rev_cache = Hashtbl.create 64; rev_order = Queue.create (); rev_mu = Mutex.create () }
+    { identity; store; local_peer; open_grants; conformance; sessions = Hashtbl.create 16; sess_mu = Mutex.create () }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;
@@ -2279,16 +2126,4 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
       [ ("system/validate/echo", "validate-echo", [ ("echo", (None, None)) ]);
         ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [ ("dispatch", (None, None)) ]) ];
 
-  rebuild_quota_counts t;
   t
-
-(* [restart] -- what a process restart keeps: the content store, the entity tree and the
-   durable private log ([Store.reload]); process memory (sessions, the bounded cache,
-   the quota counters) starts empty, and the counts are REBUILT (S-7 rev 6). *)
-let restart (t : t) : t =
-  let t' =
-    { t with store = Store.reload t.store; sessions = Hashtbl.create 16; sess_mu = Mutex.create ();
-             rev_cache = Hashtbl.create 64; rev_order = Queue.create (); rev_mu = Mutex.create () }
-  in
-  rebuild_quota_counts t';
-  t'

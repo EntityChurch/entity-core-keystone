@@ -41,6 +41,7 @@ module EntityCore.Capability
   , checkCallerPath
   , coveredByCallerExclude
   , resolveGranterPeerId
+  , linkGranterPeer
   , grantsOfToken
   , parseGrant
   , grantReadable
@@ -52,41 +53,27 @@ module EntityCore.Capability
   , MultiGranter (..)
   , multiGranterOfEntity
   , isMultiSig
-  , heldGroupEntity
-  , heldGroupPath
   , verifyCapabilityChain
   , verifyCapabilityChainRootedAt
   , ChainVerdict (..)
   , verifyChain
-    -- * the verdict context (post-0.8.3.25 S-7 / S-9 / rev 6)
+    -- * the verdict context (post-0.8.3.25 S-7 markers / S-9 keys)
   , VCtx (..)
   , Rev (..)
   , noRev
   , KeyRevoked
   , noKeyRevoked
   , pureCtx
-  , multiGranterAudienceRev6
-    -- * §5.1 / §6.2 revocation (post-0.8.3.25 rev 3 S-7; rev 4 case (b), withdrawals)
+    -- * §5.1 / §6.2 revocation (post-0.8.3.25 S-7: every link)
   , isRevoked
   , isRevokedK
-  , Withdrawn
-  , noWithdrawals
-  , CaseB (..)
-  , CaseBPlan (..)
-  , caseBRevoke
-  , caseBDecide
-  , isCaseBShaped
   , chainExpiryOf
-  , chainNamingKey
   , revocationMarkerPath
-  , withdrawalPath
   , peerRevocationPath
   , peerDenyPath
-  , inRevocationSubtree
-  , inWithdrawalSubtree
   , inPeerRevocationSubtree
-  , inGrowOnlySubtree
-  , inReservedSubtree
+    -- * §5.5 PR-3 as revision 11 keeps it: the leaf grantee matched first
+  , wellFormedHash
     -- * §1.4 PD-2 outbound sub-dispatch gate
   , peerRelativeOf
   , grantPathFor
@@ -116,20 +103,11 @@ module EntityCore.Capability
   , skewS
   , skewSMax
   , discardRecordR
-    -- * S-9: the bounded peer-revocation cache
-  , RevCache
-  , peerRevocationCacheSize
-  , emptyRevCache
-  , revCacheInsert
-  , revCacheMember
   ) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.List (sort)
-import Data.Maybe (fromMaybe, mapMaybe)
-import qualified Data.Sequence as Seq
-import qualified Data.Set as Set
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -149,24 +127,20 @@ data Verdict = Allow | Deny
 -- authentication-vs-authorization status boundary (authn → 401, authz → 403,
 -- plus the §5.5 unresolvable-grantee 401 carve-out).
 --
--- 'ReqAllowCaseB' is post-0.8.3.25 rev 4 S-7's case (b): a @revoke@ whose
--- @capability@ IS its target, authorized by the case-(b) predicate ('caseBRevoke')
--- rather than by a capability — the dispatcher skips @check_permission@ for it.
---
--- Post-0.8.3.25 (S-6 / S-8 / L-18 / S-9): 'ReqDenyCode' is a 403 with its own code
--- (@peer_revoked@ on a case-(b)
--- revoke); 'ReqAllowRevoked' is a capability whose chain holds but which is invalid
--- in time or revoked — the dispatcher answers it 403 with the carried code
+-- 'ReqAllowRevoked' is a capability whose chain holds but which is invalid in time
+-- or revoked — the dispatcher answers it 403 with the carried code
 -- (@capability_expired@ / @capability_not_yet_valid@, else @capability_revoked@ /
 -- @peer_revoked@) only AFTER @check_permission@, because S-5's one order is chain,
--- scope, expiry, revocation: out of scope AND expired is @capability_denied@.
+-- scope, validity, revocation: out of scope AND expired is @capability_denied@.
+--
+-- (Revision 11 analysis, M1 round: 'ReqAllowCaseB' and 'ReqDenyCode' are gone with
+-- S-7 case (b). @revoke@ is authorized by the ordinary capability check alone —
+-- landed §6.2, "no carve-out, no granter-identity check".)
 data ReqVerdict
   = ReqAllow
   | ReqAllowRevoked Text
-  | ReqAllowCaseB CaseBPlan
   | ReqAuthnFail
   | ReqAuthzDeny
-  | ReqDenyCode Text
   | ReqUnresolvable
   | ReqChainTooDeep
   deriving (Eq, Show)
@@ -544,7 +518,11 @@ checkResourceScope localPeer granterPeer resource s =
 
 -- | §PR-8: the frame for canonicalizing a cap's grant resource patterns is the
 -- GRANTER's peer_id. Single-sig granter → derive peer_id from public_key;
--- multi-sig / unresolvable granter → 'Nothing' (caller falls back to local).
+-- multi-sig / unresolvable granter → 'Nothing'. NOT the dispatch frame: a 'Nothing'
+-- here conflates a multi-sig root (local frame) with an unresolvable granter (a
+-- refusal), so dispatch uses 'linkGranterPeer', which keeps them apart (post-0.8.3.25
+-- S-10 rev 8: "a resolution that fails there is a refusal, never a fallback to the
+-- local peer").
 resolveGranterPeerId :: Resolver -> Entity -> Maybe Text
 resolveGranterPeerId resolve cap =
   case bytesField cap "granter" of
@@ -912,19 +890,10 @@ signaturesTargeting target included =
   , case bytesField e "target" of Just t -> t == target; Nothing -> False
   ]
 
--- | Withdrawal membership (post-0.8.3.25 rev 4 S-7): @withdrawn root signer@ is
--- True when @system/capability/withdrawals/{hex(root)}/{hex(signer)}@ is bound —
--- the constituent @signer@ has withdrawn its signature from the K-of-N @root@.
-type Withdrawn = ByteString -> ByteString -> Bool
-
--- | No withdrawals. Correct only where no multi-signature root can verify (a
--- foreign frame refuses the quorum arm outright) or in a test that says so.
-noWithdrawals :: Withdrawn
-noWithdrawals _ _ = False
-
 -- | Post-0.8.3.25 S-9: is the key whose @system/peer@ content hash this is revoked
--- HERE — by its own signed revocation (bound in @system/peer/revocations/@ or held in
--- the bounded cache) or by a deny entry? The date is the @created_at@ of the link or
+-- HERE — by its own signed revocation (bound in @system/peer/revocations/@, or
+-- carried in THIS request's @included@ — request-scoped, rev 11 analysis) or by a
+-- deny entry? The date is the @created_at@ of the link or
 -- statement being judged, against a deny entry's @before@; 'Nothing' (an undated
 -- request) is caught only by a revocation or a deny entry WITHOUT @before@.
 type KeyRevoked = ByteString -> Maybe Word64 -> Bool
@@ -932,51 +901,34 @@ type KeyRevoked = ByteString -> Maybe Word64 -> Bool
 noKeyRevoked :: KeyRevoked
 noKeyRevoked _ _ = False
 
--- | The revocation state a verdict reads (S-7 markers, withdrawals, S-9 keys).
+-- | The revocation state a verdict reads (S-7 markers on every link, S-9 keys).
 data Rev = Rev
   { rvMarked :: ByteString -> Bool
-  , rvWithdrawn :: Withdrawn
   , rvKey :: KeyRevoked
   }
 
 noRev :: Rev
-noRev = Rev (const False) noWithdrawals noKeyRevoked
+noRev = Rev (const False) noKeyRevoked
 
 -- | What a chain verdict is judged against: the local peer (its peer-id and the
 -- content hash of its own @system/peer@ — rev 6 M6 compares a multi-granter root's
--- @audience@ with that hash), the validity clock @F@, the revocation state, and
--- whether the local peer holds a multi-granter group (rev 6).
+-- @audience@ with that hash), the validity clock @F@, and the revocation state.
+--
+-- (M1 round, revision 11 analysis: the held-group predicate and the rev-6 audience
+-- SWITCH are gone. Revision 6's audience is the only behaviour.)
 data VCtx = VCtx
   { vcLocal :: Text
   , vcLocalHash :: ByteString
   , vcNow :: Word64
   , vcRev :: Rev
-  , vcGroupHeld :: MultiGranter -> Bool
-  , vcAudienceRev6 :: Bool
-    -- ^ 'multiGranterAudienceRev6' as this peer is configured: read rev 6's
-    -- multi-granter @audience@ at all
   }
 
--- | Held until the oracle sends rev 6's @system/hash@ audience (go's revision-6
--- validator); flip it at that re-pin. Off = the pre-rev-4 shape: @audience@ is not
--- read at all — not required, not compared, not a condition of the pre-threshold
--- withdrawal (never "check it if present"). M6's "local listed AND signed" stays in
--- force either way. On = revision 6 as built: required, a @system/hash@, a member of
--- @signers@, and equal to the local peer's @system/peer@ hash.
---
--- Why held: go 7f10079's multisig rows send revision 5's @system/peer-id@ audience,
--- so building rev 6 refused every multi-granter root it sends and all eight
--- @multisig.*@ positive controls went red. A proposal rule that contradicts a pinned
--- check is held, not built red.
-multiGranterAudienceRev6 :: Bool
-multiGranterAudienceRev6 = False
-
 -- | A context for callers that hold no tree state (unit tests, the old pure API):
--- no revocations, no held groups, and the local hash found among the resolvable
--- @system/peer@ entities of the bundle.
+-- no revocations, and the local hash found among the resolvable @system/peer@
+-- entities of the bundle.
 pureCtx :: Text -> Word64 -> [(ByteString, Entity)] -> VCtx
 pureCtx localPeer nowMs included =
-  VCtx localPeer localH nowMs noRev (const False) multiGranterAudienceRev6
+  VCtx localPeer localH nowMs noRev
   where
     localH = case [h | (h, e) <- included, entType e == "system/peer", peerIdOf e == Just localPeer] of
       (h : _) -> h
@@ -984,12 +936,11 @@ pureCtx localPeer nowMs included =
 
 -- | §3.6 M3 structure of a multi-signature root — root-only; a real quorum
 -- (n ≥ 2); a usable threshold (2 ≤ threshold ≤ n); distinct signers; and (rev 6)
--- an @audience@ that is a @system/hash@ and a member of @signers@. Revision 5 typed
--- it @system/peer-id@: a text audience is not this type and is refused, not read.
--- The audience clause is read only when the first argument
--- ('multiGranterAudienceRev6') is on.
-multiSigStructureOk :: Bool -> Entity -> MultiGranter -> Bool
-multiSigStructureOk audienceOn cap mg =
+-- an @audience@ that is a @system/hash@ and a member of @signers@ — REQUIRED.
+-- Revision 5 typed it @system/peer-id@: a text audience is not this type and is
+-- refused, not read.
+multiSigStructureOk :: Entity -> MultiGranter -> Bool
+multiSigStructureOk cap mg =
   let signers = mgSigners mg
       n = length signers
       threshold = mgThreshold mg
@@ -998,7 +949,7 @@ multiSigStructureOk audienceOn cap mg =
         && threshold >= 2
         && threshold <= fromIntegral n
         && not (hasDuplicateSigners signers)
-        && (not audienceOn || maybe False (`elem` signers) (audienceOf mg))
+        && maybe False (`elem` signers) (audienceOf mg)
 
 -- | A multi-granter's @audience@ when it is a @system/hash@ (bytes).
 audienceOf :: MultiGranter -> Maybe ByteString
@@ -1033,29 +984,25 @@ verifiedSigners resolve included cap mg =
         []
         (mgSigners mg)
 
--- | One reading of a multi-granter root at the local peer (rev 4–6).
+-- | One reading of a multi-granter root at the local peer (rev 6, as the revision-11
+-- analysis keeps it: the audience and S-9's count, no withdrawals).
 data RootEval = RootEval
   { reStruct :: Bool -- ^ M3 + a well-formed audience in signers
   , reLocal :: Bool -- ^ rev 6 M6: audience IS the local peer's system/peer hash
   , reLocalSigned :: Bool -- ^ landed M6: the local peer signed
   , reVerified :: [ByteString] -- ^ M4: verified signers, from included
-  , reLive :: [ByteString] -- ^ verified, unwithdrawn, keys not revoked (S-7 / S-9)
+  , reLive :: [ByteString] -- ^ verified, and their keys not revoked (S-9)
   , reThreshold :: Word64
   }
 
 evalMultiRoot :: VCtx -> Resolver -> [(ByteString, Entity)] -> Entity -> MultiGranter -> RootEval
 evalMultiRoot ctx resolve included cap mg =
   let verified = verifiedSigners resolve included cap mg
-      rev = vcRev ctx
       created = Just (fromMaybe 0 (uintField cap "created_at"))
-      live = [s | s <- verified, not (rvWithdrawn rev (entHash cap) s), not (rvKey rev s created)]
+      live = [s | s <- verified, not (rvKey (vcRev ctx) s created)]
    in RootEval
-        { reStruct = multiSigStructureOk (vcAudienceRev6 ctx) cap mg
-        , -- switch off: audience is not read, so it is no condition (M6's "local
-          -- signed" is 'reLocalSigned', in force either way)
-          reLocal =
-            not (vcAudienceRev6 ctx)
-              || (audienceOf mg == Just (vcLocalHash ctx) && not (BS.null (vcLocalHash ctx)))
+        { reStruct = multiSigStructureOk cap mg
+        , reLocal = audienceOf mg == Just (vcLocalHash ctx) && not (BS.null (vcLocalHash ctx))
         , reLocalSigned = vcLocalHash ctx `elem` verified
         , reVerified = verified
         , reLive = live
@@ -1063,29 +1010,17 @@ evalMultiRoot ctx resolve included cap mg =
         }
 
 -- | The root is THIS peer's and was issued: structure, audience local, the local
--- peer signed, and @threshold@ verified signatures (whatever has since been
--- withdrawn or revoked). Case (b)'s "by signature and root" for a group root.
+-- peer signed, and @threshold@ verified signatures (M3, M4, M6).
 reIssuedHere :: RootEval -> Bool
 reIssuedHere re =
   reStruct re && reLocal re && reLocalSigned re && fromIntegral (length (reVerified re)) >= reThreshold re
 
--- | M6 + the S-7 count: issued here AND still @threshold@ live signatures.
+-- | M6 + S-9's count: issued here AND still @threshold@ signatures whose keys are
+-- not revoked. A root whose verified count is met but whose LIVE count is not is
+-- revoked (@capability_revoked@), not denied.
 reValidHere :: RootEval -> Bool
 reValidHere re = reIssuedHere re && fromIntegral (length (reLive re)) >= reThreshold re
 
--- | The held-group entity of a root's signer set (rev 6): the §3.6
--- @system/capability/multi-granter@ type, @{signers, threshold}@, signers sorted
--- bytewise ascending — found from a root by one hash, at
--- @system/capability/multi-granters/{hex(content_hash)}@.
-heldGroupEntity :: MultiGranter -> Entity
-heldGroupEntity mg =
-  makeEntity
-    "system/capability/multi-granter"
-    (VMap [(VText "signers", VArray (map VBytes (sort (mgSigners mg)))), (VText "threshold", VUInt (mgThreshold mg))])
-
--- | Where the local peer holds the group of @mg@.
-heldGroupPath :: Text -> MultiGranter -> Text
-heldGroupPath localPeer mg = "/" <> localPeer <> "/system/capability/multi-granters/" <> hexOf (entHash (heldGroupEntity mg))
 -- ── §5.5 / §5.6 chain verification + attenuation ───────────────────────────────
 
 findSignature :: ByteString -> [(ByteString, Entity)] -> Maybe Entity
@@ -1250,6 +1185,8 @@ delegationCaveatsReadable link = case field link "delegation_caveats" of
 -- parent); a root's start is S-8's validity predicate's business. A @created_at@
 -- that is absent is not a later value. "The comparison with the parent's
 -- @created_at@ is not made" — nothing here or in 'isAttenuated' reads the parent's.
+-- Since the M1 round (G-2, B6) a failure is the VALIDITY step's not-yet-valid, 403
+-- capability_not_yet_valid (read in 'verifyChain'), not a chain-step Deny.
 notFutureDated :: Word64 -> Entity -> Bool
 notFutureDated f link = case uintField link "created_at" of
   Just cr -> cr <= f + skewS
@@ -1314,7 +1251,7 @@ chainExceedsDepth resolve = go (0 :: Int)
 
 -- | §5.5 chain verification, the old pure shape: Allow/Deny, with the §5.5
 -- unresolvable-grantee carve-out signalled by the 'Bool' (True = 401 carve-out).
--- No revocation state, no held groups ('pureCtx'); every refusal reads Deny.
+-- No revocation state ('pureCtx'); every refusal reads Deny.
 --
 -- The root must be LOCALLY rooted: a single-signature root whose @granter@
 -- resolves to this peer, or a §3.6 quorum root whose @audience@ is this peer and
@@ -1392,9 +1329,15 @@ verifyChain ctx rootPeer resolve included capability =
                            in signerOk && verifySignature sgn granter
                         _ -> False
                       Nothing -> False
-                    granteeUnres = case bytesField current "grantee" of
-                      Just gh -> resolve gh == Nothing
-                      Nothing -> True
+                    -- §5.5 PR-3's 401 carve-out is the LEAF's (B5 of the M1 round:
+                    -- "only for an absent, zero or malformed grantee, or the
+                    -- author's own that does not resolve"). An intermediate link's
+                    -- grantee is its child's granter: one that does not resolve fails
+                    -- the child's signature below, a 403 like any broken link.
+                    granteeUnres =
+                      i == (0 :: Int) && case bytesField current "grantee" of
+                        Just gh -> resolve gh == Nothing
+                        Nothing -> True
                     linkOk
                       | i < n - 1 =
                           let parent = chain !! (i + 1)
@@ -1405,7 +1348,6 @@ verifyChain ctx rootPeer resolve included capability =
                                       _ -> False
                                   )
                                     && isAttenuated localPeer childPeer parentPeer current parent
-                                    && notFutureDated (vcNow ctx) current
                                     && checkDelegationCaveats (vcNow ctx) parent current i
                                 _ -> False
                       | otherwise = True
@@ -1416,7 +1358,19 @@ verifyChain ctx rootPeer resolve included capability =
           results = zipWith step [0 ..] chain
           -- S-8: the one validity predicate on every link, leaf first. CAP-6a: a
           -- present but unrepresentable temporal field is malformed — a Deny.
-          validity = [validityAt (vcNow ctx) l | l <- chain]
+          -- G-2 (rev 7, built in the M1 round): a DELEGATED link future-dated past
+          -- F + S is the predicate's not-yet-valid arm applied to @created_at@ —
+          -- 403 capability_not_yet_valid at the validity step, after scope. It was
+          -- a chain-step Deny (capability_denied) here until this round.
+          validity =
+            [ case validityAt (vcNow ctx) l of
+                Valid
+                  | isJust (bytesField l "parent")
+                  , not (notFutureDated (vcNow ctx) l) ->
+                      NotYetValid
+                v -> v
+            | l <- chain
+            ]
           firstInvalid = case filter (/= Valid) validity of
             (x : _) -> Just x
             [] -> Nothing
@@ -1468,109 +1422,9 @@ isRevokedK revoked keyRevoked resolve = go []
           keys = [g | not (isMultiSig l), Just g <- [bytesField l "granter"]] ++ [g | Just g <- [bytesField l "grantee"]]
        in any (`keyRevoked` at) keys
 
--- | What a case-(b) @revoke@ writes (post-0.8.3.25 rev 4 S-7).
-data CaseB
-  = -- | the author is the @granter@ of a single-signature link at or above the
-    -- target: a revocation marker
-    CaseBMarker
-  | -- | the target is a multi-granter root and the author a constituent that signed
-    -- it: a withdrawal of the author's own signature
-    CaseBWithdrawal
-  deriving (Eq, Show)
-
--- | A decided case-(b) revoke: what it writes, whose quota it is charged to (rev 5:
--- the chain's ROOT GRANTEE; rev 6: a pre-threshold withdrawal's own constituent),
--- and the @expires_at@ the record carries (a marker: the earliest on the chain; a
--- withdrawal: the root's).
-data CaseBPlan = CaseBPlan
-  { cbKind :: CaseB
-  , cbChargedTo :: ByteString
-  , cbExpiresAt :: Maybe Word64
-  }
-  deriving (Eq, Show)
-
--- | Is this EXECUTE shaped as a case-(b) revoke? Rev 4: "In a case-(b) revoke
--- [@capability@] is the target — the link being revoked." So: operation @revoke@ at
--- the capability handler (the caller passes whether the canonical address is
--- @system/capability@), and @capability@ byte-equal to @params.token@. Anything
--- else — including a revoke presenting the caller's own capability — is case (a).
-isCaseBShaped :: Bool -> Entity -> Bool
-isCaseBShaped atCapabilityHandler exec =
-  atCapabilityHandler
-    && textField exec "operation" == Just "revoke"
-    && case (bytesField exec "capability", entityField exec "params" >>= (`bytesField` "token")) of
-      (Just c, Just t) -> c == t
-      _ -> False
-
--- | The case-(b) predicate, the old pure shape (no revocation state, no held
--- groups): what 'caseBDecide' would write.
-caseBRevoke :: Text -> Resolver -> [(ByteString, Entity)] -> ByteString -> Entity -> Maybe CaseB
-caseBRevoke localPeer resolve included author target =
-  cbKind <$> caseBDecide (pureCtx localPeer 0 included) resolve included author target
-
--- | The case-(b) predicate (post-0.8.3.25 S-7, "How case (b) is carried"),
--- checked INSTEAD of capability verification for a case-(b)-shaped revoke. Not
--- expiry (revoking a dead link is harmless), not revocation (a marker is never
--- overwritten). 'Nothing' routes the request to case (a).
---
---   * A single-signature chain: it verifies to this peer BY SIGNATURE AND ROOT
---     ('chainBySignatureAndRoot', rev 5's three checks) and the author is the
---     @granter@ of a link at or above the target: a MARKER, charged to the chain's
---     root grantee.
---   * The target is a multi-granter ROOT: a constituent withdraws its own
---     signature (never a marker) when @audience@ is the local peer, the author is in
---     @signers@ (and is not the audience — the audience's own revoke is case (a)),
---     and the author's signature on the root verifies. If the root is VALID HERE
---     (M6: issued here and @threshold@ live signatures) it is charged to the root
---     grantee; otherwise it is PRE-THRESHOLD and is accepted only when the local
---     peer HOLDS the root's group (rev 6), charged to the constituent.
---
--- OUR READING (reported upstream): "pre-threshold" is decided by whether the root
--- is valid HERE, not by a bare signature count — a root that @threshold@ OTHER
--- constituents signed and the local peer did not confers nothing here, so its
--- grantee is no one this peer chose, and it is charged to the constituent.
---
--- And (rev 5): a constituent is a granter only of its own signature on the root,
--- never of a link below it — its case-(b) revoke there falls to case (a).
-caseBDecide :: VCtx -> Resolver -> [(ByteString, Entity)] -> ByteString -> Entity -> Maybe CaseBPlan
-caseBDecide ctx resolve included author target =
-  case collectChain resolve target of
-    Left _ -> Nothing
-    Right chain -> case multiGranterOfEntity target of
-      Just mg | bytesField target "parent" == Nothing -> withdrawal mg
-      _
-        | not (chainBySignatureAndRoot ctx resolve included chain) -> Nothing
-        | any (\l -> not (isMultiSig l) && bytesField l "granter" == Just author) chain ->
-            (\g -> CaseBPlan CaseBMarker g (earliestExpiry chain)) <$> bytesField (last chain) "grantee"
-        | otherwise -> Nothing
-  where
-    withdrawal mg =
-      let re = evalMultiRoot ctx resolve included target mg
-          eligible =
-            reStruct re
-              && reLocal re
-              && author `elem` mgSigners mg
-              && author `elem` reVerified re
-              && author /= vcLocalHash ctx
-          plan to = CaseBPlan CaseBWithdrawal to (uintField target "expires_at")
-          grantee = bytesField target "grantee"
-       in if not eligible
-            then Nothing
-            else
-              if rvWithdrawn (vcRev ctx) (entHash target) author
-                then plan <$> grantee -- already withdrawn: idempotent, nothing written
-                else
-                  if reValidHere re
-                    then plan <$> grantee
-                    else if vcGroupHeld ctx mg then Just (plan author) else Nothing
-
--- | The earliest @expires_at@ on a chain (absent only if no link has one): the chain
--- dies when its first link does (rev 5, the marker's @expires_at@).
-earliestExpiry :: [Entity] -> Maybe Word64
-earliestExpiry chain = minDefined [uintField l "expires_at" | l <- chain]
-
--- | 'earliestExpiry' of whatever of a token's chain resolves (case (a), where the
--- chain was not walked by the case-(b) predicate).
+-- | The earliest @expires_at@ on whatever of a token's chain resolves here — a
+-- marker's @expires_at@ (S-7 rev 5, B4 of the M1 round): absent when nothing on the
+-- resolved chain has one, or when the target does not resolve at all (permanent).
 chainExpiryOf :: Resolver -> Entity -> Maybe Word64
 chainExpiryOf resolve = go (0 :: Int) []
   where
@@ -1582,65 +1436,9 @@ chainExpiryOf resolve = go (0 :: Int) []
                 Just p -> go (d + 1) acc' p
                 Nothing -> minDefined acc'
 
--- | A collected chain verifies to this peer "by signature and root" — rev 5's three
--- checks: every link's signature verifies against its @granter@; each link's
--- @granter@ is its parent's @grantee@; and the root is rooted at this peer (a
--- single-signature root whose granter's peer_id is local, or a multi-granter root
--- issued here, 'reIssuedHere'). Nothing temporal, no grantee resolution, no
--- attenuation, no caveats, no revocation, no withdrawals.
-chainBySignatureAndRoot :: VCtx -> Resolver -> [(ByteString, Entity)] -> [Entity] -> Bool
-chainBySignatureAndRoot _ _ _ [] = False
-chainBySignatureAndRoot ctx resolve included chain =
-  let localPeer = vcLocal ctx
-      root = last chain
-      n = length chain
-      rootOk = case multiGranterOfEntity root of
-        Just mg -> reIssuedHere (evalMultiRoot ctx resolve included root mg)
-        Nothing -> case bytesField root "granter" of
-          Just gh -> (resolve gh >>= peerIdOf) == Just localPeer
-          Nothing -> False
-      linkOk i current
-        | isMultiSig current = i == n - 1 -- M3: root-only, verified in rootOk
-        | otherwise =
-            let sigOk = case bytesField current "granter" of
-                  Just gh -> case (findSignature (entHash current) included, resolve gh) of
-                    (Just sgn, Just granter) ->
-                      bytesField sgn "signer" == Just gh && verifySignature sgn granter
-                    _ -> False
-                  Nothing -> False
-                continuity
-                  | i < n - 1 = case (bytesField (chain !! (i + 1)) "grantee", bytesField current "granter") of
-                      (Just pg, Just cg) -> pg == cg
-                      _ -> False
-                  | otherwise = True
-             in sigOk && continuity
-   in rootOk && and (zipWith linkOk [0 ..] chain)
-
--- | S-9's second retention tier: does a chain presented beside a revocation verify
--- here (by signature and root) and NAME the key — as a single-signature link's
--- granter or grantee, or a group root's signer or grantee? Answers the chain's root
--- grantee, whose quota the bound revocation is charged to.
-chainNamingKey :: VCtx -> Resolver -> [(ByteString, Entity)] -> ByteString -> Entity -> Maybe ByteString
-chainNamingKey ctx resolve included key cap = case collectChain resolve cap of
-  Right chain
-    | chainBySignatureAndRoot ctx resolve included chain
-    , any names chain ->
-        bytesField (last chain) "grantee"
-  _ -> Nothing
-  where
-    names l =
-      bytesField l "grantee" == Just key
-        || bytesField l "granter" == Just key
-        || maybe False ((key `elem`) . mgSigners) (multiGranterOfEntity l)
-
 -- | The marker path of a revoked capability hash (§6.2).
 revocationMarkerPath :: Text -> ByteString -> Text
 revocationMarkerPath localPeer h = revocationsBase localPeer <> "/" <> hexOf h
-
--- | Where constituent @signer@'s withdrawal from multi-granter @root@ lives (rev 4
--- S-7): @system/capability/withdrawals/{hex(root)}/{hex(signer's system/peer)}@.
-withdrawalPath :: Text -> ByteString -> ByteString -> Text
-withdrawalPath localPeer root signer = withdrawalsBase localPeer <> "/" <> hexOf root <> "/" <> hexOf signer
 
 -- | Where a key's own signed revocation is bound (S-9):
 -- @system/peer/revocations/{hex(peer)}@.
@@ -1651,31 +1449,14 @@ peerRevocationPath localPeer h = peerRevocationsBase localPeer <> "/" <> hexOf h
 peerDenyPath :: Text -> ByteString -> Text
 peerDenyPath localPeer h = "/" <> localPeer <> "/system/peer/deny/" <> hexOf h
 
--- | Whether a canonical path lies in this peer's grow-only revocation set (S-7):
--- the subtree itself or anything below it, and NOT a sibling that merely shares
--- the prefix (@…/revocationsX@). Only @revoke@ writes there.
-inRevocationSubtree :: Text -> Text -> Bool
-inRevocationSubtree localPeer = inSubtree (revocationsBase localPeer)
-
--- | The same for the withdrawal set (rev 4: "it covers
--- @system/capability/withdrawals/@").
-inWithdrawalSubtree :: Text -> Text -> Bool
-inWithdrawalSubtree localPeer = inSubtree (withdrawalsBase localPeer)
-
--- | The same for S-9's @system/peer/revocations/@ (grow-only, rev 4). Unlike the two
--- above it may be WRITTEN by an authorized @tree:put@ of a new, self-signed
--- revocation; it is never overwritten or unbound.
+-- | Whether a canonical path lies in S-9's @system/peer/revocations/@ — the subtree
+-- itself or anything below it, NOT a sibling that merely shares the prefix
+-- (@…/revocationsX@). A @tree:put@ there is an ordinary authorized write, with
+-- verify-before-bind (B3 of the M1 round): the entity is a revocation signed by the
+-- key it names, at that key's path. Nothing about the subtree is grow-only any more
+-- (D6: the reservation is withdrawn).
 inPeerRevocationSubtree :: Text -> Text -> Bool
 inPeerRevocationSubtree localPeer = inSubtree (peerRevocationsBase localPeer)
-
--- | Either set only @revoke@ writes — what every other write path refuses.
-inGrowOnlySubtree :: Text -> Text -> Bool
-inGrowOnlySubtree localPeer path = inRevocationSubtree localPeer path || inWithdrawalSubtree localPeer path
-
--- | Every grow-only reservation this peer keeps (markers, withdrawals, peer
--- revocations): a path no unbind may touch.
-inReservedSubtree :: Text -> Text -> Bool
-inReservedSubtree localPeer path = inGrowOnlySubtree localPeer path || inPeerRevocationSubtree localPeer path
 
 inSubtree :: Text -> Text -> Bool
 inSubtree base path = path == base || (base <> "/") `T.isPrefixOf` path
@@ -1683,26 +1464,35 @@ inSubtree base path = path == base || (base <> "/") `T.isPrefixOf` path
 revocationsBase :: Text -> Text
 revocationsBase localPeer = "/" <> localPeer <> "/system/capability/revocations"
 
-withdrawalsBase :: Text -> Text
-withdrawalsBase localPeer = "/" <> localPeer <> "/system/capability/withdrawals"
-
 peerRevocationsBase :: Text -> Text
 peerRevocationsBase localPeer = "/" <> localPeer <> "/system/peer/revocations"
 
+-- | A well-formed @system/hash@ (§1.2): a format code this peer knows and a digest of
+-- exactly that format's length, not all zero. (B5: "401 unresolvable_grantee remains
+-- for a grantee that is absent, zero or not a well-formed hash".)
+wellFormedHash :: ByteString -> Bool
+wellFormedHash h = case BS.uncons h of
+  Just (0x00, d) -> BS.length d == 32 && not (BS.all (== 0) h)
+  Just (0x01, d) -> BS.length d == 48 && not (BS.all (== 0) h)
+  _ -> False
+
 -- | §5.2 request verification → the verdict, in post-0.8.3.25 S-5's pinned order:
--- signature (401) → chain, scope and expiry (403) → revocation of every link and
--- key (403). Scope is @check_permission@, run by the dispatcher; so an EXPIRED,
+-- signature (401) → chain (403) → scope (@check_permission@, run by the dispatcher)
+-- → validity (403) → revocation of every link and key (403). An EXPIRED,
 -- NOT-YET-VALID or REVOKED capability whose chain holds is 'ReqAllowRevoked'
--- carrying its code (expiry first), which the dispatcher answers only after scope —
+-- carrying its code (validity first), which the dispatcher answers only after scope —
 -- an out-of-scope AND expired (or revoked) capability is @capability_denied@.
 --
--- @atCapabilityHandler@ says the canonical address is this peer's
--- @system/capability@; with it, a revoke whose @capability@ is its own target is
--- decided by the case-(b) predicate ('caseBDecide') in the chain step — after the
--- same authentication and the same depth bound — and, when that predicate fails,
--- by the ordinary case-(a) path like any other request.
-verifyRequest :: VCtx -> Bool -> Resolver -> Envelope -> ReqVerdict
-verifyRequest ctx atCapabilityHandler resolve env =
+-- B5 (S-5 rev 8, kept by the revision-11 analysis): at the chain step the LEAF's
+-- @grantee@ is matched with the request's @author@ BY HASH before anything is
+-- resolved — a well-formed grantee that is not the author is 403
+-- @capability_denied@; 401 @unresolvable_grantee@ only for an absent, zero or
+-- malformed grantee (or the author's own that does not resolve, which the
+-- authentication step above has already refused).
+--
+-- D2: there is no case (b). A @revoke@ is a request like any other.
+verifyRequest :: VCtx -> Resolver -> Envelope -> ReqVerdict
+verifyRequest ctx resolve env =
   let exec = envRoot env
       included = envIncluded env
    in -- 2. signature / author — authentication class (→ 401).
@@ -1728,35 +1518,24 @@ verifyRequest ctx atCapabilityHandler resolve env =
                             -- §4.10(b): an over-deep chain is 400 chain_depth_exceeded,
                             -- before the per-link authz walk.
                             | chainExceedsDepth resolve capability -> ReqChainTooDeep
-                            -- S-7 case (b): the capability IS the target and the
-                            -- case-(b) predicate holds.
-                            | isCaseBShaped atCapabilityHandler exec
-                            , Just plan <- authorH >>= \a -> caseBDecide ctx resolve included a capability ->
-                                if authorRevoked then ReqDenyCode "peer_revoked" else ReqAllowCaseB plan
-                            -- Otherwise — INCLUDING a case-(b)-shaped revoke whose
-                            -- predicate fails — it is case (a): ordinary verification,
-                            -- then check_permission on that same capability.
-                            | otherwise ->
-                                case verifyChain ctx (vcLocal ctx) resolve included capability of
-                                  ChainUnresolvable -> ReqUnresolvable
-                                  ChainDenied -> ReqAuthzDeny
-                                  cv ->
-                                    let granteeOk = case (bytesField capability "grantee", authorH) of
-                                          (Just g, Just a) -> g == a
-                                          _ -> False
-                                     in if not granteeOk
-                                          then ReqAuthzDeny
-                                          else
-                                            -- S-5's one order: chain, scope, expiry, revocation.
-                                            -- Expiry / not-yet-valid are DEFERRED past
-                                            -- check_permission like revocation, and win over it.
-                                            case cv of
-                                              ChainExpired -> ReqAllowRevoked "capability_expired"
-                                              ChainNotYetValid -> ReqAllowRevoked "capability_not_yet_valid"
-                                              _
-                                                | authorRevoked -> ReqAllowRevoked "peer_revoked"
-                                                | cv == ChainRevoked -> ReqAllowRevoked "capability_revoked"
-                                                | otherwise -> ReqAllow
+                            -- B5: the leaf grantee, matched by hash BEFORE resolution.
+                            | otherwise -> case bytesField capability "grantee" of
+                                Just g | not (wellFormedHash g) -> ReqUnresolvable
+                                Nothing -> ReqUnresolvable
+                                Just g | Just g /= authorH -> ReqAuthzDeny
+                                Just _ ->
+                                  case verifyChain ctx (vcLocal ctx) resolve included capability of
+                                    ChainUnresolvable -> ReqUnresolvable
+                                    ChainDenied -> ReqAuthzDeny
+                                    -- S-5's one order: chain, scope, validity, revocation.
+                                    -- Validity / revocation are DEFERRED past
+                                    -- check_permission, validity first.
+                                    ChainExpired -> ReqAllowRevoked "capability_expired"
+                                    ChainNotYetValid -> ReqAllowRevoked "capability_not_yet_valid"
+                                    cv
+                                      | authorRevoked -> ReqAllowRevoked "peer_revoked"
+                                      | cv == ChainRevoked -> ReqAllowRevoked "capability_revoked"
+                                      | otherwise -> ReqAllow
 
 -- ── §1.4 PD-2: outbound sub-dispatch authorization ────────────────────────────
 
@@ -1922,7 +1701,7 @@ skewSMax = 300000
 -- | @R@, the discard record (S-5, rev 5): the highest @end + S_MAX@ of anything the
 -- peer has actually discarded, durable and never decreasing, its first value the
 -- implementation's build time. R rises only when state is discarded; M1 discards
--- nothing (no marker, withdrawal, record or floor is ever removed), so R stays at its
+-- nothing (no marker, peer revocation, record or floor is ever removed), so R stays at its
 -- initial value for the life of the peer: this constant, 2026-10-08T00:00:00Z.
 discardRecordR :: Word64
 discardRecordR = 1791417600000
@@ -1958,33 +1737,3 @@ validityAt f e
     expired = case end of
       Just en -> let m = max f discardRecordR in m >= en && m - en >= skewS
       Nothing -> False
-
--- ── S-9: the bounded peer-revocation cache ───────────────────────────────────
-
--- | The declared size of the cache that holds a revocation of a key with only the
--- floor, a session or a record here (S-9's third tier). Binding those would let any
--- identity grow the store; dropping one loses nothing a fresh identity lacks.
-peerRevocationCacheSize :: Int
-peerRevocationCacheSize = 4096
-
--- | A bounded FIFO set of revoked key hashes (their @system/peer@ content hashes).
-data RevCache = RevCache {rcLimit :: Int, rcOrder :: Seq.Seq ByteString, rcSet :: Set.Set ByteString}
-
-emptyRevCache :: Int -> RevCache
-emptyRevCache n = RevCache (max 1 n) Seq.empty Set.empty
-
--- | Insert; past the declared size the OLDEST entry is evicted.
-revCacheInsert :: ByteString -> RevCache -> RevCache
-revCacheInsert h c
-  | Set.member h (rcSet c) = c
-  | otherwise =
-      let order = rcOrder c Seq.|> h
-          set = Set.insert h (rcSet c)
-       in if Seq.length order > rcLimit c
-            then case Seq.viewl order of
-              old Seq.:< rest -> RevCache (rcLimit c) rest (Set.delete old set)
-              Seq.EmptyL -> RevCache (rcLimit c) order set
-            else RevCache (rcLimit c) order set
-
-revCacheMember :: ByteString -> RevCache -> Bool
-revCacheMember h c = Set.member h (rcSet c)

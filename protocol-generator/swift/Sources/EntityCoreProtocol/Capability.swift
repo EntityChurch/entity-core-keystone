@@ -62,15 +62,6 @@ public enum Capability {
     /// (never 0). `D`, the discard guard, gates discards only and is not built.
     public static let R_DISCARD_RECORD_MS: UInt64 = 1_791_417_600_000
 
-    /// Post-0.8.3.25 rev 6's multi-granter `audience` rule (a `system/hash`, required, a
-    /// member of `signers`, the local peer's `system/peer`). Held until the oracle sends
-    /// rev 6's `system/hash` audience (go's revision-6 validator); flip it at that re-pin.
-    /// Off = the pre-rev-4 shape: `audience` is not read at all. M6's "the local peer is
-    /// listed in `signers` AND has signed" binds either way. A peer instance can override
-    /// it (`Peer(…, multiGranterAudienceRev6:)`); the static entry points take it as
-    /// `audienceRule`.
-    public static let MULTI_GRANTER_AUDIENCE_REV6 = false
-
     /// The verdict of §5.5's validity predicate (S-8). `notYetValid` → 403
     /// `capability_not_yet_valid`; `expired` → 403 `capability_expired` (S-6).
     public enum Validity: Sendable, Equatable {
@@ -799,10 +790,10 @@ public enum Capability {
     /// single-sig path, or this `{signers: [system/hash], threshold: uint, audience}` map
     /// for a K-of-N quorum root. Multi-sig is ROOT-ONLY (M3).
     ///
-    /// `audience` (post-0.8.3.25 rev 4, typed `system/hash` by rev 6): the `system/peer`
-    /// entity of the ONE peer at which the root is valid. Required; a member of
-    /// `signers`. `nil` when absent or not bytes — which M6 refuses. All of that only
-    /// while `MULTI_GRANTER_AUDIENCE_REV6` is on (HELD, default off: not read at all).
+    /// `audience` (post-0.8.3.25 rev 6, the ONLY behaviour since the rev-11 M1 round): the
+    /// content hash of the `system/peer` of the ONE peer at which the root is valid.
+    /// Required; a member of `signers`. `nil` when absent or not bytes — which M6 refuses.
+    /// (The `MULTI_GRANTER_AUDIENCE_REV6` switch that held this rule off is removed.)
     public struct MultiSigGranter: Sendable {
         public let signers: [[UInt8]]
         public let threshold: UInt64
@@ -837,36 +828,18 @@ public enum Capability {
         }
     }
 
-    /// Post-0.8.3.25 rev 6, "A group the local peer holds": the held-group entity for a
-    /// root's signer set — the existing §3.6 `system/capability/multi-granter` type,
-    /// `{signers, threshold}`, `signers` sorted bytewise ascending. Its content hash names
-    /// the binding `system/capability/multi-granters/{hex}`: one lookup, no scan.
-    public static func heldGroupEntity(_ mg: MultiSigGranter) -> BuiltEntity? {
-        let sorted = mg.signers.sorted { $0.lexicographicallyPrecedes($1) }
-        return try? Model.make(type: "system/capability/multi-granter", fields: [
-            ("signers", .array(sorted.map { .bytes($0) })), ("threshold", .uint(mg.threshold))])
-    }
-
     /// §3.6 M3 structure plus rev 6's M6 audience half: not off-root; a real quorum
     /// (n ≥ 2); 2 ≤ threshold ≤ n; distinct signers; and `audience` present, a member of
     /// `signers`, and the content hash of the LOCAL peer's `system/peer` (resolved, its
-    /// hash recomputed, its peer_id local). Rev 6: no signer is resolved for this — the
-    /// test is on hashes, which is why `audience` became a `system/hash`.
-    ///
-    /// `audienceRule` is `Peer.MULTI_GRANTER_AUDIENCE_REV6` (default OFF). Off, `audience`
-    /// is not read at all — the pre-rev-4 shape — and this checks M3 plus M6's "the local
-    /// peer is LISTED in `signers`" (a signer resolving to the local peer_id).
+    /// hash recomputed, its peer_id local). The test is on hashes, which is why
+    /// `audience` is a `system/hash`.
     public static func multiSigStructureAndAudience(_ cap: Entity, granter mg: MultiSigGranter,
-                                                    localPeerID: String, resolve: Resolver,
-                                                    audienceRule: Bool = MULTI_GRANTER_AUDIENCE_REV6) -> Bool {
+                                                    localPeerID: String, resolve: Resolver) -> Bool {
         if cap.data.bytesAt("parent") != nil { return false }
         let n = mg.signers.count
         if n < 2 { return false }
         if mg.threshold < 2 || mg.threshold > UInt64(n) { return false }
         if hasDuplicateSigners(mg.signers) { return false }
-        guard audienceRule else {
-            return localSigner(mg, localPeerID: localPeerID, resolve: resolve) != nil
-        }
         guard let audience = mg.audience, mg.signers.contains(where: { $0.elementsEqual(audience) }),
               let peer = resolve(audience), peer.type == "system/peer",
               let rehash = try? Entity(type: peer.type, data: peer.data).computeContentHash(),
@@ -874,18 +847,12 @@ public enum Capability {
         return true
     }
 
-    /// The member of `signers` that is the local peer (resolves to a `system/peer` whose
-    /// peer_id is local) — M6's "local listed", read without `audience`.
-    static func localSigner(_ mg: MultiSigGranter, localPeerID: String, resolve: Resolver) -> [UInt8]? {
-        mg.signers.first { s in resolve(s).map { peerIDOf($0) == localPeerID } ?? false }
-    }
-
     /// The outcome of a K-of-N root at this peer.
     public enum RootOutcome: Sendable, Equatable {
         /// Fails M3 / M6 / M4 on its own signatures — 403 `capability_denied`.
         case invalid
-        /// Valid on its verified signatures, but fewer than `threshold` of them are live
-        /// (unwithdrawn, of unrevoked keys) — the root is REVOKED (`capability_revoked`).
+        /// Valid on its verified signatures, but fewer than `threshold` of them belong to
+        /// unrevoked keys (S-9's count) — the root is REVOKED (`capability_revoked`).
         case killed
         case valid
     }
@@ -893,33 +860,23 @@ public enum Capability {
     /// §3.6 M3 / §5.5 M4·M6 — evaluate a multi-signature ROOT capability. Structural
     /// validation (M3, then rev 6's `audience`) precedes signature counting (§3.6
     /// precedence 25). M4 counts DISTINCT signers with a verifying signature over the
-    /// root's hash, FOUND IN `included` (rev 6: "the signatures counted are the ones M4
-    /// verified for this request"; a count of bound signatures would refuse a valid root
-    /// on first use). M6: the local peer has signed. Temporal validity is NOT judged here
-    /// — the chain walk applies S-8's predicate to every link, this one included, so an
-    /// expired root answers `capability_expired`.
+    /// root's hash, FOUND IN `included` — the request's view (a count of bound signatures
+    /// would refuse a valid root on first use). M6: the local peer (`audience`) has
+    /// signed. Temporal validity is NOT judged here — the chain walk applies S-8's
+    /// predicate to every link, this one included.
     ///
-    /// S-7 rev 4 "one count": a signature counts toward `threshold` only while it is not
-    /// `withdrawn` and its key is not `keyDead` (S-9: a revoked constituent is one count,
-    /// never a veto). Below threshold ONLY for those reasons is `.killed`.
-    ///
-    /// `signatureAndRootOnly` is S-7 case (b)'s predicate on a group root: structure,
-    /// audience, local signed, threshold met by verifying signatures — no grantee
-    /// resolution, no withdrawals, no key revocation.
+    /// S-9's count (kept by revision 11): a signature counts toward `threshold` only while
+    /// its key is not `keyDead` — a revoked constituent is one count, never a veto. Below
+    /// threshold ONLY for that reason is `.killed`. (Withdrawals are deleted.)
     public static func evaluateMultiSigRoot(
         _ cap: Entity, granter mg: MultiSigGranter, included: [HashKey: Entity],
-        localPeerID: String, resolve: Resolver,
-        withdrawn: ([UInt8]) -> Bool = { _ in false }, keyDead: ([UInt8]) -> Bool = { _ in false },
-        signatureAndRootOnly: Bool = false, audienceRule: Bool = MULTI_GRANTER_AUDIENCE_REV6
+        localPeerID: String, resolve: Resolver, keyDead: ([UInt8]) -> Bool = { _ in false }
     ) -> RootOutcome {
-        guard multiSigStructureAndAudience(cap, granter: mg, localPeerID: localPeerID, resolve: resolve,
-                                           audienceRule: audienceRule) else {
+        guard multiSigStructureAndAudience(cap, granter: mg, localPeerID: localPeerID, resolve: resolve) else {
             return .invalid
         }
-        if !signatureAndRootOnly {
-            if !temporalFieldsRepresentable(cap) { return .invalid }   // CAP-6a
-            guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return .invalid }
-        }
+        if !temporalFieldsRepresentable(cap) { return .invalid }   // CAP-6a
+        guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return .invalid }
         guard let target = cap.contentHash else { return .invalid }
         let sigs = signaturesTargeting(target, in: included)
         var verified: [[UInt8]] = []
@@ -931,59 +888,14 @@ public enum Capability {
             }
             if signed { verified.append(signerHash) }
         }
-        // §5.5 M6 (landed): the local peer HAS SIGNED. Rule on: `audience` is the local peer
-        // and a member of `signers`, so this is "audience among the verified". Rule off:
-        // the signer that resolves to the local peer is among the verified.
-        let localHash = audienceRule ? mg.audience : localSigner(mg, localPeerID: localPeerID, resolve: resolve)
-        guard let localHash, verified.contains(where: { $0.elementsEqual(localHash) }) else {
+        // §5.5 M6 (landed): the local peer HAS SIGNED — `audience` is the local peer and a
+        // member of `signers`, so this is "audience among the verified".
+        guard let localHash = mg.audience, verified.contains(where: { $0.elementsEqual(localHash) }) else {
             return .invalid
         }
         if UInt64(verified.count) < mg.threshold { return .invalid }
-        if signatureAndRootOnly { return .valid }
-        let live = verified.filter { !withdrawn($0) && !keyDead($0) }
+        let live = verified.filter { !keyDead($0) }
         return UInt64(live.count) >= mg.threshold ? .valid : .killed
-    }
-
-    /// Post-0.8.3.25 rev 4 S-7 case (b): the target's chain verifies to this peer **by
-    /// signature and root only** — rev 5's exactly three checks: every link's signature
-    /// verifies against its `granter`; each link's `granter` is its parent's `grantee`;
-    /// the root is rooted at this peer (a single granter whose peer_id is local, or a
-    /// K-of-N root passing `evaluateMultiSigRoot` in its `signatureAndRootOnly` mode).
-    /// NOT checked, deliberately: expiry / not_before (revoking a dead link is harmless),
-    /// revocation and withdrawals (a marker is never overwritten), grantee resolution,
-    /// attenuation, delegation caveats.
-    public static func verifyChainSignatureAndRoot(
-        _ cap: Entity, included: [HashKey: Entity], localPeerID: String,
-        resolve: Resolver, granterPeerID: (Entity) -> String?,
-        audienceRule: Bool = MULTI_GRANTER_AUDIENCE_REV6
-    ) -> Bool {
-        guard let chain = collectChain(cap, resolve: resolve), let root = chain.last else { return false }
-        if let mg = multiGranter(of: root) {
-            guard evaluateMultiSigRoot(root, granter: mg, included: included, localPeerID: localPeerID,
-                                       resolve: resolve, signatureAndRootOnly: true,
-                                       audienceRule: audienceRule) == .valid
-            else { return false }
-        } else {
-            guard let rootGranter = root.data.bytesAt("granter"), resolve(rootGranter) != nil,
-                  granterPeerID(root) == localPeerID else { return false }
-        }
-        for i in 0..<chain.count {
-            let current = chain[i]
-            if isMultiSig(current) {
-                if i == chain.count - 1 { continue }    // verified above
-                return false                            // multi-sig is root-only (M3)
-            }
-            guard let granterHash = current.data.bytesAt("granter"),
-                  let sig = Wire.findSignature(target: current.contentHash ?? [], in: included),
-                  let granter = resolve(granterHash),
-                  let sigSigner = sig.data.bytesAt("signer"), sigSigner.elementsEqual(granterHash),
-                  verifySignature(sig, by: granter) else { return false }
-            if i < chain.count - 1 {
-                guard let parentGrantee = chain[i + 1].data.bytesAt("grantee"),
-                      parentGrantee.elementsEqual(granterHash) else { return false }
-            }
-        }
-        return true
     }
 
     // MARK: §5.5 chain walk
@@ -1065,8 +977,8 @@ public enum Capability {
     public static func verifyChainDetailed(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
         resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
-        withdrawn: ([UInt8]) -> Bool = { _ in false }, keyDead: ([UInt8]) -> Bool = { _ in false },
-        discardRecord: UInt64 = R_DISCARD_RECORD_MS, audienceRule: Bool = MULTI_GRANTER_AUDIENCE_REV6
+        keyDead: ([UInt8]) -> Bool = { _ in false },
+        discardRecord: UInt64 = R_DISCARD_RECORD_MS
     ) -> ChainOutcome {
         let deny = ChainOutcome(verdict: .authzDeny(code: "capability_denied"), validity: .valid, rootKilled: false)
         let rootPeer = rootPeerID ?? localPeerID
@@ -1086,8 +998,7 @@ public enum Capability {
         if let mg = multiGranter(of: root) {
             guard rootPeer == localPeerID else { return deny }
             switch evaluateMultiSigRoot(root, granter: mg, included: included, localPeerID: localPeerID,
-                                        resolve: resolve, withdrawn: withdrawn, keyDead: keyDead,
-                                        audienceRule: audienceRule) {
+                                        resolve: resolve, keyDead: keyDead) {
             case .invalid: return deny
             case .killed: rootKilled = true
             case .valid: break
@@ -1136,13 +1047,25 @@ public enum Capability {
                 let parent = chain[i + 1]
                 guard let parentGrantee = parent.data.bytesAt("grantee"),
                       parentGrantee.elementsEqual(granterHash) else { return deny }
-                if !isAttenuated(child: current, parent: parent,
-                                 childFrame: granterPeerID(current) ?? localPeerID,
-                                 parentFrame: granterPeerID(parent) ?? localPeerID,
-                                 localPeerID: localPeerID) {
+                // §5.5a per-link frames. A single-granter link whose granter does not yield
+                // a peer_id (§7.4: a key_type this peer does not verify) has NO frame, and
+                // that is a refusal — never the local frame by default (D8 trace,
+                // 2026-10-11: `?? localPeerID` here read an unresolvable granter's bare `*`
+                // as THIS peer's namespace). A K-of-N root's frame is the local peer: M6
+                // makes it valid only here (`audience`).
+                func frame(_ link: Entity) -> String? {
+                    isMultiSig(link) ? localPeerID : granterPeerID(link)
+                }
+                guard let childFrame = frame(current), let parentFrame = frame(parent) else { return deny }
+                if !isAttenuated(child: current, parent: parent, childFrame: childFrame,
+                                 parentFrame: parentFrame, localPeerID: localPeerID) {
                     return deny
                 }
-                if futureDated(current, now: now) { return deny }
+                // S-8 rev 7 (G-2): a FUTURE-DATED link — `created_at` later than `F + S` — is
+                // the predicate's not-yet-valid arm applied to `created_at`: 403
+                // `capability_not_yet_valid`, answered at the validity step (after scope),
+                // never a structural `capability_denied`. BEFORE (2026-10-11): `return deny`.
+                if futureDated(current, now: now), validity == .valid { validity = .notYetValid }
                 if !checkDelegationCaveats(parent: parent, child: current, depth: i, now: now) { return deny }
             }
         }
@@ -1155,12 +1078,12 @@ public enum Capability {
     public static func verifyChain(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
         resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
-        withdrawn: ([UInt8]) -> Bool = { _ in false }, keyDead: ([UInt8]) -> Bool = { _ in false },
-        discardRecord: UInt64 = R_DISCARD_RECORD_MS, audienceRule: Bool = MULTI_GRANTER_AUDIENCE_REV6
+        keyDead: ([UInt8]) -> Bool = { _ in false },
+        discardRecord: UInt64 = R_DISCARD_RECORD_MS
     ) -> Verdict {
         let o = verifyChainDetailed(cap, included: included, localPeerID: localPeerID, now: now, resolve: resolve,
-                                    granterPeerID: granterPeerID, rootPeerID: rootPeerID, withdrawn: withdrawn,
-                                    keyDead: keyDead, discardRecord: discardRecord, audienceRule: audienceRule)
+                                    granterPeerID: granterPeerID, rootPeerID: rootPeerID,
+                                    keyDead: keyDead, discardRecord: discardRecord)
         guard o.verdict == .allow else { return o.verdict }
         if let code = o.validity.code { return .authzDeny(code: code) }
         if o.rootKilled { return .authzDeny(code: "capability_revoked") }
@@ -1314,6 +1237,23 @@ public enum Capability {
         guard let ca = link.data.uintAt("created_at") else { return false }
         let (fs, of) = f.addingReportingOverflow(s)
         return !of && ca > fs
+    }
+
+    /// A grantee/author field that is a WELL-FORMED, non-zero `system/hash`: a varint
+    /// format code this peer verifies (§1.2: `0x00` → 32-byte digest, `0x01` → 48), the
+    /// total length matching it, and not all zero. Used by B5 (post-0.8.3.25 rev 8, the
+    /// leaf grantee matched before it is resolved): anything else is "absent, zero or not
+    /// a well-formed hash" and answers 401 `unresolvable_grantee`.
+    static func isWellFormedHash(_ h: [UInt8]) -> Bool {
+        guard !h.isEmpty, !h.allSatisfy({ $0 == 0 }),
+              let (code, next) = try? Varint.decode(h, at: 0) else { return false }
+        let digest: Int
+        switch code {
+        case 0x00: digest = 32
+        case 0x01: digest = 48
+        default: return false
+        }
+        return h.count == next + digest
     }
 
     // MARK: signature verification

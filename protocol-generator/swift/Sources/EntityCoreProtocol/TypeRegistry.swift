@@ -268,7 +268,10 @@ public enum TypeRegistry {
             ("parent", opt(ref("system/hash"))),
             ("resource_limits", opt(ref("system/resource-limits"))),
         ]),
+        // Post-0.8.3.25 rev 6 (the only behaviour since the rev-11 M1 round): `audience`,
+        // a REQUIRED `system/hash` — the local peer's `system/peer` content hash.
         TypeDef(name: "system/capability/multi-granter", fields: [
+            ("audience", ref("system/hash")),
             ("signers", arrayOf(spHash)),
             ("threshold", ref("primitive/uint")),
         ]),

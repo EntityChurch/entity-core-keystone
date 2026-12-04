@@ -264,16 +264,16 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if c.helloPeerID != "" && c.helloPeerID != claimed {
 		return errOutcome(401, "identity_mismatch", "")
 	}
-	// S-9: a key that is revoked (its own signed revocation, bound or cached), or denied
-	// without `before`, authenticates nothing: 401 peer_revoked, after the identity
-	// binding (the key is the one proven) and before any capability is minted.
+	// S-9: a key that is revoked (its own signed revocation, bound here or carried in
+	// this request's `included`), or denied without `before`, authenticates nothing: 401
+	// peer_revoked, after the identity binding (the key is the one proven) and before any
+	// capability is minted.
 	remotePeer := PeerEntityOfPublicKey(pub)
-	if keyFullyRevoked(p.localPeer, p.store, remotePeer.Hash) {
+	if keyFullyRevoked(p.localPeer, p.store, remotePeer.Hash, ctx.included) {
 		return errOutcome(401, "peer_revoked", "")
 	}
 	// success: mint the §4.4 / §6.9a initial capability for the remote.
-	grants := p.deriveSeedGrants(remotePeer, claimed)
-	token, sig := p.mintToken(remotePeer.Hash, grants, nil, nil)
+	token, sig := p.mintHandshakeToken(remotePeer, claimed)
 	c.established = true
 	c.remoteHash = remotePeer.Hash
 	p.trackConn(c)
@@ -285,6 +285,39 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 		p.identity.PeerEntity(),
 		sig,
 	)
+}
+
+// mintHandshakeToken mints authenticate's capability (§4.4 / §6.9a): the floor UNION
+// the matched policy entry's grants, carrying — B2, revision 11 — the MATCHED entry's
+// lifetime: `expires_at = created_at + ttl_ms` when that entry (exact match, else
+// `default`) has `ttl_ms`; `ttl_ms: 0` → `expires_at = created_at` (landed §5.6 rule 2);
+// absent → no `expires_at`; an unrepresentable sum is dropped, never saturated (rule 3).
+// No entry matched (the floor only) → no `expires_at`: there is no forced floor expiry.
+//
+// A handshake never returns a token that is revoked (rev 10): a mint byte-identical to
+// a revoked token (same grantee, grants and millisecond) steps created_at BACK until it
+// is not. Note: a `ttl_ms: 0` entry yields a token valid at no instant — the entry's own
+// declared lifetime, which landed §5.6 rule 2 fixes; it is minted as the entry says.
+//
+// BEFORE (until 2026-10-11): every handshake token carried no expires_at, whatever the
+// entry said (landed §3.6 typed ttl_ms as a ceiling on the `request` path only).
+func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entity, Entity) {
+	entry, matched := p.matchedPolicyEntry(remotePeer, remotePeerID)
+	grants := p.deriveSeedGrants(remotePeer, remotePeerID)
+	createdAt := nowMillis()
+	for i := 0; ; i++ {
+		var expiresAt *uint64
+		if matched && entry.Type == "system/capability/policy-entry" {
+			if ex, ok := durationTerm(createdAt, entry, "ttl_ms"); ok {
+				expiresAt = &ex
+			}
+		}
+		token, sig := p.mintTokenAt(createdAt, remotePeer.Hash, grants, nil, expiresAt)
+		if !revocationMarkerExists(p.localPeer, p.store, token.Hash) || i >= 1_000_000 || createdAt == 0 {
+			return token, sig
+		}
+		createdAt--
+	}
 }
 
 // ── tree handler (§6.3) ─────────────────────────────────────────────────────
@@ -631,19 +664,12 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !h.callerPathAllowed(ctx, "put", path) {
 		return errOutcome(403, "capability_denied", path)
 	}
-	// S-9: system/peer/revocations/ — a NEW revocation is bound by a tree:put authorized
-	// like any other (a caller without one delivers it in `included`); a bound one is
-	// never overwritten. Routed before the grow-only refusal below, which also covers
-	// this subtree for every other write path.
-	if inPeerRevocationSubtree(p.localPeer, path) {
-		return h.putPeerRevocation(ctx, path)
-	}
-	// S-7: the revocation set (rev 3) and the withdrawal set (rev 4) are grow-only and
-	// written only by `revoke`, so a tree put there — bind, overwrite or delete — is
-	// refused for every caller.
-	if inGrowOnlySubtree(p.localPeer, path) {
-		return errOutcome(403, "permission_denied", "tree: the revocation and withdrawal sets are written only by revoke")
-	}
+	// D6 (2026-10-11): writes and deletes under system/capability/revocations/,
+	// system/peer/revocations/ (and the deleted withdrawals/ and successions/) are
+	// governed by the ordinary capability check above, like every path — "capabilities
+	// govern all writes; there is no mechanism to forbid raw tree:put, and there should
+	// not be" (landed §6.2). BEFORE: a grow-only reservation refused every caller there,
+	// a restriction no token could lift.
 	params, _ := paramsEntity(exec)
 	rawEntity, hasEntity := params.Field("entity")
 	expected, hasExpected := params.Bytes("expected_hash")
@@ -668,13 +694,23 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !admitted {
 		return refusal
 	}
+	// S-9 verify-before-bind: a system/peer/revocation binds at system/peer/revocations/
+	// only as that key's own verified statement, at exactly {hex(peer)} (S-10: a
+	// statement counts only when its signature does). A deletion marker there is an
+	// ordinary authorized delete.
+	if inPeerRevocationSubtree(p.localPeer, path) && entity.Type != "system/deletion-marker" {
+		key, ok := peerRevocationVerifies(entity, ctx.included, p.store)
+		if !ok || path != peerRevocationPath(p.localPeer, key) {
+			return errOutcome(403, "permission_denied", "tree: system/peer/revocations/{hex(peer)} binds only that key's own signed revocation")
+		}
+	}
 	// S-10: a signature slot binds only a signature that verifies there (the check is
 	// Store.bindWhen's). The signer it names is resolved from the content store, so the
-	// signer's system/peer carried in this request's `included` is stored first —
-	// exactly the one entity the statement names, as envelope ingest does.
+	// signer's system/peer, from the request's view, is stored first — exactly the one
+	// entity the statement names; it is what re-verifying the binding needs.
 	if entity.Type == "system/signature" {
 		if sh, ok := entity.Bytes("signer"); ok {
-			if sp, ok := ctx.included.Get(sh); ok && sp.Type == "system/peer" {
+			if sp, ok := capResolve(ctx.included, p.store)(sh); ok && sp.Type == "system/peer" {
 				p.store.PutEntity(sp)
 			}
 		}
@@ -682,61 +718,28 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !p.store.Bind(path, entity) {
 		return errOutcome(403, "permission_denied", "tree: a signature slot binds only a signature that verifies there, and never displaces a verified one (S-10)")
 	}
+	// S-10 rev 9: an operation that binds an entity also binds the verified signatures
+	// its `included` carries OVER THAT ENTITY. The only carried material put persists.
+	p.bindCarriedSignatures(entity, ctx.included)
 	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
 }
 
-// putPeerRevocation is tree:put inside system/peer/revocations/ (S-9). Accepted only as
-// a fresh bind, at exactly {hex(peer)}, of a `system/peer/revocation` the key it names
-// signed (S-10: a statement counts only when its signature does). Anything bound is
-// never overwritten; anything else is 403 permission_denied, nothing written.
-func (h treeHandler) putPeerRevocation(ctx *dispatchCtx, path string) outcome {
-	p := h.p
-	refuse := func(why string) outcome { return errOutcome(403, "permission_denied", "tree: "+why) }
-	if p.store.HashAt(path) != "" {
-		return refuse("a bound peer revocation is never overwritten (S-7/S-9 grow-only)")
-	}
-	params, _ := paramsEntity(ctx.exec)
-	raw, ok := params.Field("entity")
-	if !ok {
-		return errOutcome(400, "unexpected_params", "put: missing entity")
-	}
-	entity, refusal, admitted := admitPut(raw)
-	if !admitted {
-		return refusal
-	}
-	key, ok := peerRevocationVerifies(entity, ctx.included, p.store)
-	if !ok || path != peerRevocationPath(p.localPeer, key) {
-		return refuse("system/peer/revocations/{hex(peer)} binds only that key's own signed revocation")
-	}
-	if !p.store.BindIfAbsent(path, entity) {
-		return refuse("a bound peer revocation is never overwritten (S-7/S-9 grow-only)")
-	}
-	p.endSessionsOf(key)
-	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
-}
-
-// chainEarliestExpiry is S-7 rev 5's marker `expires_at`: the EARLIEST expires_at on the
-// target's chain (the chain dies when its first link does), over the links that resolve.
+// chainEarliestExpiry is the marker's `expires_at` (S-7, kept by revision 11): the
+// EARLIEST expires_at on the target's chain — the chain dies when its first link does —
+// WHEN THE WHOLE CHAIN RESOLVES HERE (the request's view: `included`, then the store).
+// A chain that does not resolve to its root gives no term: the marker is then permanent.
+// BEFORE (until 2026-10-11): the minimum over whichever links happened to resolve, so a
+// chain missing an ancestor yielded a bound from a partial chain.
 func chainEarliestExpiry(resolve resolveFn, target Entity) (uint64, bool) {
+	chain, ok := collectChain(target, resolve)
+	if !ok {
+		return 0, false
+	}
 	var min uint64
 	found := false
-	visited := map[string]bool{}
-	cur := target
-	for i := 0; i <= MaxChainDepth; i++ {
-		k := hexOf(cur.Hash)
-		if visited[k] {
-			break
-		}
-		visited[k] = true
-		if ex, ok := cur.Uint("expires_at"); ok && (!found || ex < min) {
+	for _, l := range chain {
+		if ex, ok := l.Uint("expires_at"); ok && (!found || ex < min) {
 			min, found = ex, true
-		}
-		ph, ok := cur.Bytes("parent")
-		if !ok {
-			break
-		}
-		if cur, ok = resolve(ph); !ok {
-			break
 		}
 	}
 	return min, found
@@ -782,6 +785,30 @@ func reqGrants(params Entity) cbor.Value {
 // the one mint path of `request` and `delegate`, so §3.6 rule 1's refusal of a
 // `peers` value that is not `*` or a peer-id sits here, before the subset check: a
 // minted capability carries only peer-ids (0.8.3.21).
+// grantsWithinCapability is §6.2's `request` subset test — every requested grant is a
+// subset (grantSubset, §5.6) of some grant of the caller's presented capability — and
+// S-15 (revision 11) applies the SAME test to every mint at a caller's request:
+// `request`/`delegate`, a handler's grant at `register`, and a policy entry's grants at
+// `configure`. An empty list is trivially within. Self-issued mint: granter = local
+// peer, so both frames are local.
+func grantsWithinCapability(localPeer string, grantsV cbor.Value, callerCap Entity) bool {
+	parentGrants := grantsOfToken(callerCap)
+	for _, cg := range asList(grantsV) {
+		c := parseGrant(cg)
+		hit := false
+		for _, pg := range parentGrants {
+			if grantSubset(localPeer, localPeer, localPeer, c, pg) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return false
+		}
+	}
+	return true
+}
+
 func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte) outcome {
 	p := h.p
 	if refusal, refused := mintReadabilityRefusal(reqGrantsV); refused {
@@ -790,27 +817,7 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	if refusal, refused := mintPeersRefusal(reqGrantsV); refused {
 		return refusal
 	}
-	bounded := false
-	if ctx.hasCap {
-		parentGrants := grantsOfToken(ctx.callerCap)
-		bounded = true
-		for _, cg := range asList(reqGrantsV) {
-			c := parseGrant(cg)
-			hit := false
-			for _, pg := range parentGrants {
-				// self-issued mint: granter = local peer -> both frames local.
-				if grantSubset(p.localPeer, p.localPeer, p.localPeer, c, pg) {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				bounded = false
-				break
-			}
-		}
-	}
-	if !bounded {
+	if !ctx.hasCap || !grantsWithinCapability(p.localPeer, reqGrantsV, ctx.callerCap) {
 		return errOutcome(403, "scope_exceeds_authority", "")
 	}
 	// §5.6 MIN_DEFINED temporal ceiling (CAP-5/CAP-6). Sample created_at ONCE and
@@ -869,6 +876,21 @@ func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
 	}
 }
 
+// revoke is landed §6.2 *Authorization on `revoke`*: the caller's presented capability
+// covers `system/capability:revoke` (the ordinary check, run by dispatch before this) —
+// "no carve-out, no granter-identity check". It writes one marker at
+// system/capability/revocations/{hex(target)} and answers 200 as it always has; a marker
+// already bound is never overwritten (a repeat revoke is idempotent).
+//
+// The marker carries (B4, revision 11): `token`; `revoked_at`, handler-set; `revoked_by`,
+// the revoking caller's system/peer hash — this peer's own for a revocation it makes on
+// its own decision (no author); and `expires_at`, the earliest on the target's chain
+// when that chain resolves here, else absent (permanent).
+//
+// BEFORE (until 2026-10-11): a revoke whose `capability` was its own target and whose
+// author was a granter at or above it was S-7 case (b) — authorized by NO capability —
+// and wrote a marker charged to a quota, or, for a multi-granter root, a withdrawal.
+// revokeCaseB, the quota and the withdrawal are deleted.
 func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	p, exec := h.p, ctx.exec
 	params, _ := paramsEntity(exec)
@@ -878,129 +900,24 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "unexpected_params", "revoke: missing token")
 	case isZeroHash(tokenH):
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
-	case ctx.caseB:
-		return h.revokeCaseB(ctx, tokenH)
-	default:
-		entries := []cbor.Pair{
-			cbor.Entry("token", cbor.Bytes(tokenH)),
-			cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
-		}
-		if author, ok := exec.Bytes("author"); ok {
-			entries = append(entries, cbor.Entry("revoked_by", cbor.Bytes(author)))
-		}
-		// expires_at: the earliest on the target's chain (rev 5). No charged_to — case
-		// (a) is authorized by a capability, and no quota charges it.
-		resolve := capResolve(ctx.included, p.store)
-		if tok, ok := resolve(tokenH); ok {
-			if exp, ok := chainEarliestExpiry(resolve, tok); ok {
-				entries = append(entries, cbor.Entry("expires_at", cbor.Uint(exp)))
-			}
-		}
-		marker := mustEntity("system/capability/revocation", cbor.NewMap(entries...))
-		// S-7: grow-only — a marker already bound is never overwritten, and the check
-		// and the write are one step (BindIfAbsent), so racing revokes cannot clobber.
-		p.store.BindIfAbsent(revocationMarkerPath(p.localPeer, tokenH), marker)
-		return okOutcome(EmptyParams())
 	}
-}
-
-// revokeCaseB writes what an S-7 case-(b) revoke writes, verify_request having decided
-// it by granterMayRevoke:
-//   - a multi-granter root target → a WITHDRAWAL, system/capability/withdrawal {token,
-//     signer, revoked_at, expires_at? (the root's), charged_to} — charged to the root
-//     grantee when the root is valid here, else (pre-threshold, rev 6) to the
-//     withdrawing constituent;
-//   - otherwise a MARKER {token, revoked_at, revoked_by, expires_at? (the earliest on
-//     the target's chain, rev 5), charged_to (the chain's root grantee, rev 6)}.
-//
-// Quota (rev 5): the charged party's CHAIN_QUOTA_PER_ROOT_GRANTEE, plus the per-revoker
-// sub-limit CASE_B_QUOTA_PER_REVOKER (kept from rev 4). The existence test, both quota
-// tests, the bind and both counts are one step under caseBMu; an entry already bound is
-// a 200 no-op that writes and counts nothing (grow-only: never overwritten).
-//
-// BEFORE (rev 4, until 2026-10-08): one per-revoker count only — a holder minting links
-// to fresh keys offline made every fresh key a revoker with its own quota, so it bounded
-// nothing; the withdrawal carried no expires_at and neither entry a charged_to.
-func (h capabilityHandler) revokeCaseB(ctx *dispatchCtx, tokenH []byte) outcome {
-	p, exec := h.p, ctx.exec
-	author, ok := exec.Bytes("author")
+	revokedBy, ok := exec.Bytes("author")
 	if !ok {
-		return errOutcome(403, "capability_denied", "")
+		revokedBy = p.identity.IdentityHash()
 	}
-	now := nowMillis()
+	entries := []cbor.Pair{
+		cbor.Entry("token", cbor.Bytes(tokenH)),
+		cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
+		cbor.Entry("revoked_by", cbor.Bytes(revokedBy)),
+	}
 	resolve := capResolve(ctx.included, p.store)
-	target, resolved := resolve(tokenH)
-	if !resolved {
-		return errOutcome(403, "capability_denied", "")
-	}
-	var path string
-	var record Entity
-	var charged []byte
-	if isMultisig(target) {
-		ok, pre := withdrawalDecision(p.localPeer, p.store, target, author, ctx.included)
-		if !ok {
-			return errOutcome(403, "capability_denied", "")
-		}
-		if pre {
-			charged = author
-		} else {
-			charged, _ = target.Bytes("grantee")
-		}
-		entries := []cbor.Pair{
-			cbor.Entry("token", cbor.Bytes(tokenH)),
-			cbor.Entry("signer", cbor.Bytes(author)),
-			cbor.Entry("revoked_at", cbor.Uint(now)),
-		}
-		if exp, ok := target.Uint("expires_at"); ok {
+	if tok, ok := resolve(tokenH); ok {
+		if exp, ok := chainEarliestExpiry(resolve, tok); ok {
 			entries = append(entries, cbor.Entry("expires_at", cbor.Uint(exp)))
 		}
-		if charged != nil {
-			entries = append(entries, cbor.Entry("charged_to", cbor.Bytes(charged)))
-		}
-		path = withdrawalPath(p.localPeer, tokenH, author)
-		record = mustEntity("system/capability/withdrawal", cbor.NewMap(entries...))
-	} else {
-		chain, ok := collectChain(target, resolve)
-		if !ok {
-			return errOutcome(403, "capability_denied", "")
-		}
-		charged, _ = chain[len(chain)-1].Bytes("grantee")
-		entries := []cbor.Pair{
-			cbor.Entry("token", cbor.Bytes(tokenH)),
-			cbor.Entry("revoked_at", cbor.Uint(now)),
-			cbor.Entry("revoked_by", cbor.Bytes(author)),
-		}
-		if exp, ok := chainEarliestExpiry(resolve, target); ok {
-			entries = append(entries, cbor.Entry("expires_at", cbor.Uint(exp)))
-		}
-		if charged != nil {
-			entries = append(entries, cbor.Entry("charged_to", cbor.Bytes(charged)))
-		}
-		path = revocationMarkerPath(p.localPeer, tokenH)
-		record = mustEntity("system/capability/revocation", cbor.NewMap(entries...))
 	}
-	key, ckey := hexOf(author), hexOf(charged)
-	p.caseBMu.Lock()
-	defer p.caseBMu.Unlock()
-	if p.store.HashAt(path) != "" {
-		return okOutcome(EmptyParams())
-	}
-	if p.caseBCount[key] >= CASE_B_QUOTA_PER_REVOKER {
-		return errOutcome(429, "rate_limited", "revoke: the per-revoker sub-limit is exhausted")
-	}
-	if p.chargeCount[ckey] >= CHAIN_QUOTA_PER_ROOT_GRANTEE {
-		return errOutcome(429, "rate_limited", "revoke: the chain's root-grantee quota is exhausted")
-	}
-	if p.store.BindIfAbsent(path, record) {
-		if p.caseBCount == nil {
-			p.caseBCount = map[string]int{}
-		}
-		if p.chargeCount == nil {
-			p.chargeCount = map[string]int{}
-		}
-		p.caseBCount[key]++
-		p.chargeCount[ckey]++
-	}
+	marker := mustEntity("system/capability/revocation", cbor.NewMap(entries...))
+	p.store.BindIfAbsent(revocationMarkerPath(p.localPeer, tokenH), marker)
 	return okOutcome(EmptyParams())
 }
 
@@ -1047,6 +964,14 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	}
 	if refusal, refused := mintPeersRefusal(g); refused {
 		return refusal
+	}
+	// S-15 (revision 11): the entry's grants ⊆ the caller's PRESENTED capability, by the
+	// `request` subset test, else 403 scope_exceeds_authority. An empty `grants` stays
+	// valid (landed CAP-2 — the withdrawal form). A configure the peer makes itself (no
+	// caller capability) is its own act and is not bounded. BEFORE (until 2026-10-11):
+	// no bound against the caller — a configure-only token minted any policy.
+	if ctx.hasCap && !grantsWithinCapability(p.localPeer, g, ctx.callerCap) {
+		return errOutcome(403, "scope_exceeds_authority", "configure: the entry grants more than the caller's capability covers")
 	}
 	p.store.Bind("/"+p.localPeer+"/system/capability/policy/"+pp, params)
 	return okOutcome(EmptyParams())
@@ -1121,12 +1046,25 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 
 	// §6.13 `grant_scope = requested_scope or internal_scope or <default>`: absent
 	// falls through, an explicit `[]` is kept ("MAY be empty — a valid scoping").
-	// The final arm is §6.8's pinned default self-grant (0.8.2.3), not `[]`.
+	// The final arm is §6.8's pinned default self-grant (0.8.2.3) ONLY for a handler the
+	// peer registers itself (no caller capability). S-15 (revision 11): a handler a
+	// CALLER registers with no scope gets an EMPTY grant, and whatever it does get is
+	// ⊆ the caller's presented capability (the `request` subset test), else 403
+	// scope_exceeds_authority, before anything is written.
+	// BEFORE (until 2026-10-11): any registrant's scope-less handler received the
+	// default self-grant (the whole local store), and a requested_scope was bounded
+	// only by the peer root, which covers everything.
 	grantScope := defaultSelfGrant()
+	if ctx.hasCap {
+		grantScope = valList()
+	}
 	if rs, ok := req.Field("requested_scope"); ok && rs.Kind == cbor.KindArray {
 		grantScope = rs
 	} else if hasInternal && internalScope.Kind == cbor.KindArray {
 		grantScope = internalScope
+	}
+	if ctx.hasCap && !grantsWithinCapability(p.localPeer, grantScope, ctx.callerCap) {
+		return errOutcome(403, "scope_exceeds_authority", "register: the handler's grant exceeds the caller's capability")
 	}
 
 	// (1) handler manifest at the pattern path.
@@ -1192,13 +1130,8 @@ func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {
 		return bad
 	}
 	abs := func(rel string) string { return "/" + p.localPeer + "/" + rel }
-	// S-7 rev 4: the grow-only reservation binds every write path, not one handler.
-	// unregister unbinds abs(pattern) and abs("system/handler/"+pattern) with no
-	// reserved-path test, so before 2026-10-07 unregistering
-	// `system/capability/revocations/<hex>` DELETED a revocation marker (F-1 class).
-	if inGrowOnlySubtree(p.localPeer, abs(pattern)) || inGrowOnlySubtree(p.localPeer, abs("system/handler/"+pattern)) {
-		return errOutcome(403, "permission_denied", "unregister: the revocation, withdrawal and peer-revocation sets are grow-only")
-	}
+	// D6 (2026-10-11): the unregister guard on the grow-only subtrees is removed with the
+	// reservation; unregister is authorized by the capability check alone, like register.
 	// Rev 5 (§6.2/§6.13(a)): unregister unbinds the manifest, the interface and the
 	// grant at system/capability/grants/{pattern}, and REMOVES NO SIGNATURE — a
 	// signature is not authority (markers are, S-7) and a verified binding is never

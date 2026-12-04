@@ -634,33 +634,35 @@ let r_b ~check =
     (Capability.target_minted_peers_relaxation ~local_peer:lp ~target_peer:other.Identity.peer_id ~store tcap
        (inc [ l448; other.Identity.peer_entity; Identity.sign_entity other tcap ])
      = None);
-  (* (a4) §PR-8's dispatch frame (resolve_granter_peer_id). Unobservable on the wire
-     -- a granter with no peer_id fails the root check before check_permission reads
-     the frame -- so it is asserted at the function, with its antecedent. Plant B7
-     (derive Ed25519 here) SURVIVED every row above; this pair was added for it. *)
+  (* (a4) §PR-8's dispatch frame (granter_frame; resolve_granter_peer_id until
+     2026-10-11). Unobservable on the wire -- a granter with no peer_id fails the root
+     check before check_permission reads the frame -- so it is asserted at the function,
+     with its antecedent. Plant B7 (derive Ed25519 here) SURVIVED every row above; this
+     pair was added for it. *)
   let frame granter_e =
-    Capability.resolve_granter_peer_id
+    Capability.granter_frame ~local_peer:lp
       ~resolve_fn:(fun h -> if String.equal h granter_e.Model.hash then Some granter_e else None)
       (cap_token ~granter:granter_e.Model.hash ~grantee:local.Identity.identity_hash ())
   in
   check "R-b ANTECEDENT: an ed25519 granter's dispatch frame is its derived peer_id"
     (frame (peer_entity_as ~key_type:"ed25519" other) = Some other.Identity.peer_id);
-  check "R-b an ed448 granter has no dispatch frame (None -> the local frame)"
+  check "R-b an ed448 granter has no dispatch frame (None -> the request is refused, never the local frame)"
     (frame (peer_entity_as ~key_type:"ed448" other) = None);
-  (* (b) INGESTION does not bind. PLANT B6: derive Ed25519 in ingest_signatures. *)
+  (* (b) a carried signature under ed448 does not bind. Re-pointed 2026-10-11 (D8:
+     envelope ingestion is deleted; the one remaining bind of a carried signature is a
+     put's own entity's, [Peer.bind_carried_signatures]). PLANT B6: derive Ed25519 there. *)
   let ingest signer_e =
     let p = Peer.create ~seed ~open_grants:false () in
     let target = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "v", Cbor.Text "rb") ]) in
     let s = sign_as other signer_e target in
-    let root = Model.make ~typ:"system/protocol/execute" (Cbor.Map []) in
-    Peer.ingest_signatures p { Model.root; included = inc [ s; signer_e ] };
+    Peer.bind_carried_signatures p ~included:(inc [ s; signer_e ]) target;
     Store.get_at p.Peer.store
       ~path:("/" ^ other.Identity.peer_id ^ "/system/signature/" ^ Model.hex target.Model.hash)
     <> None
   in
   check "R-b ANTECEDENT: an ed25519 signer's signature is bound under its derived peer_id"
     (ingest (peer_entity_as ~key_type:"ed25519" other));
-  check "R-b a signer under key_type ed448 is NOT bound (ingestion does not bind)"
+  check "R-b a signer under key_type ed448 is NOT bound (a put's carried signature does not bind)"
     (not (ingest (peer_entity_as ~key_type:"ed448" other)))
 
 (* ══ Second tranche: R-g, R-i, R-k, R-l, R-j, R-h ══════════════════════════════
@@ -1334,9 +1336,11 @@ let r_f ~check =
      PLANT N1 a null authority covers everything      -> "R-n null authority"
      PLANT N2 resolve existence before the caller check -> "R-n no existence oracle"
    R-o (0.8.3.18): §6.5 ingestion skips the envelope's OWN signature (target = the
-   root's content_hash); every other signature is still bound. This peer has ONE
-   ingestion path, the inbound non-connect EXECUTE (Peer.dispatch -> ingest_signatures);
-   it ingests nothing from a response. PLANT O1 ingest every signature -> "R-o".
+   root's content_hash). SUPERSEDED 2026-10-11 (D8, post-0.8.3.25 S-10 "carrying
+   persists nothing", kept by revision 11): envelope ingestion is deleted, so NO carried
+   signature is stored or bound -- the row now asserts that, on a served request. The
+   one remaining bind of a carried signature is a put's own entity's (test/m1_rev11.ml
+   D8). PLANT O1 bind every carried signature -> "R-o".
    R-l′: the row R-l never listed -- an uncovered caller at a bodiless handler with a
    VALID own grant is 403 capability_denied, never 501. An independent early-501 plant
    SURVIVED here without it. PLANT L1 501 for a bodiless handler before
@@ -1362,17 +1366,33 @@ let r_nol ~check =
   check "R-n no existence oracle: uncovered existing and absent paths -> identical 403 capability_denied"
     (let present = sc (tree f "get" "app/a/x") and absent = sc (tree f "get" "app/a/never-bound") in
      present = absent && present = (403, Some "capability_denied"));
-  (* R-o: one envelope carrying its own signature AND a capability's signature. *)
-  let p = Peer.create ~seed ~open_grants:false () in
-  let me = p.Peer.identity in
-  let root = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "ro", Cbor.Text "root") ]) in
+  (* R-o, re-pointed 2026-10-11 (D8, "carrying persists nothing"): one real request
+     carrying its own signature AND a capability's signature -- NEITHER is stored or
+     bound. (Until D8 the capability signature was bound by envelope ingestion.) *)
+  let p = Peer.create ~seed ~open_grants:false ~conformance:true () in
+  let me = caller in
+  let conn = establish p me in
+  let cap, capsig =
+    Peer.mint_token p ~grantee_hash:me.Identity.identity_hash
+      ~grants:[ grant ~handlers:[ "system/validate/echo" ] ~operations:[ "echo" ] ~resources:[ "*" ] ] ()
+  in
+  let exec =
+    Wire.make_execute ~request_id:"ro" ~uri:"system/validate/echo" ~operation:"echo" ~params:Wire.empty_params
+      ~author:me.Identity.identity_hash ~capability:cap.Model.hash ()
+  in
   let cap_tok = token_of [] in
-  let own = Identity.sign_entity me root and cap_sig = Identity.sign_entity me cap_tok in
-  Peer.ingest_signatures p { Model.root; included = inc [ me.Identity.peer_entity; own; cap_sig ] };
-  check "R-o the envelope's own signature is neither stored nor bound; a capability signature in it IS bound"
-    (Store.get_at p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex root.Model.hash)) = None
-     && Store.get_by_hash p.Peer.store own.Model.hash = None
-     && Store.get_at p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex cap_tok.Model.hash)) <> None);
+  let own = Identity.sign_entity me exec and cap_sig = Identity.sign_entity me cap_tok in
+  let served =
+    match Peer.dispatch p conn
+            { Model.root = exec; included = inc [ cap; capsig; p.Peer.identity.Identity.peer_entity; me.Identity.peer_entity; own; cap_sig ] } with
+    | Some env -> Model.uint_field env.Model.root "status" = Some 200L
+    | None -> false
+  in
+  let slot (target : Model.entity) = "/" ^ me.Identity.peer_id ^ "/system/signature/" ^ Model.hex target.Model.hash in
+  check "R-o (D8) a served request: neither its own signature nor a carried capability signature is stored or bound"
+    (served
+     && Store.get_at p.Peer.store ~path:(slot exec) = None && Store.get_by_hash p.Peer.store own.Model.hash = None
+     && Store.get_at p.Peer.store ~path:(slot cap_tok) = None && Store.get_by_hash p.Peer.store cap_sig.Model.hash = None);
   (* R-l′: R-d row 7a is the covered antecedent (same handler shape -> 501). *)
   let p = rd_peer () in
   register_body p "app/rd/nobody" ();

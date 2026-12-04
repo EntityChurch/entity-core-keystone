@@ -129,7 +129,14 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         not read; G1-G6 and Q8's audience row run with it ON), L 12 (S-8's section 5.7
 #         delegation edits), E 5 (go's authz_expired_1 reproduced; the A1 trace).
 #         Red first: "selftest: 7 of 1297 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1299}"
+#  1306 = 1299 - 106 + 113 (2026-10-11, M1 to keystone's revision-11 analysis: landed
+#         0.8.3.25 plus what the analysis keeps; test/m1_rev11.ml). The floor would have
+#         DROPPED by 106 rows that asserted DELETED mechanisms -- case (b), withdrawals, the
+#         quota/charged_to, the held group, the audience switch, the grow-only reservation,
+#         the key-revocation cache, envelope ingestion: m1_s7 27->19, m1_rev4 75->24,
+#         m1_rev56 142->95. + 113 new rows (D1-D8 asserted gone, B1-B6 built).
+#         Red first: "selftest: 50 of 1398 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1306}"
 
 core() {
   local out

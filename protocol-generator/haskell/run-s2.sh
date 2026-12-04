@@ -152,7 +152,22 @@ run() {
 #         out-of-scope -> capability_denied, not-yet-valid AND out-of-scope -> capability_denied,
 #         (D)'s `/*/*` in-scope variant -> capability_expired; re-pointed, not added: (D)'s
 #         bare-`*` child (out of scope by §5.5a) capability_expired -> capability_denied.
-FLOOR="${HS_TEST_FLOOR:-645}"
+#   638 = 2026-10-11, the M1 round (keystone's revision-11 analysis: landed
+#         0.8.3.24/.25 plus what it keeps of post-0.8.3.25 S-7/S-9/S-10/S-15), net −7.
+#         A removal deletes its tests: RevocationEveryLinkSpec 12 -> 5 (the 6-row
+#         caseBRevoke table and the subtree-predicate row deleted — case (b), the
+#         reservation), RevocationRev4Spec 25 -> 13 (case (b)'s upstream / expired /
+#         re-revoke rows, the withdrawal rows of (2) (3) (6) (8), the quota (5)),
+#         Rev56Spec 50 -> 44 (−10: the withdrawal record, the bounded cache, the
+#         audience switch, all six of (7) quota + held group; +4: an unresolved-target
+#         marker, a revocation carried in its own authenticate, a bound-statement
+#         retention row, scope-before-validity for a future-dated link); ADDED
+#         M1Rev11Spec 18 (B1 register 4 + configure 4, B2 5, B5 3, D8 2). Re-pointed,
+#         not added: the S-9 rows to B3's one-sentence retention, every Rev56Spec
+#         revoke to an authorized one, ServeBoundSpec's register-default row (EMPTY),
+#         SignatureSlotSpec (3) / OwnSignatureSpec / PeerIdOfSpec (b) to D8's bind
+#         route, TypeRegistrySpec's multi-granter row (ahead of the corpus, pinned).
+FLOOR="${HS_TEST_FLOOR:-638}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

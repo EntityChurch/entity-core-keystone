@@ -63,11 +63,6 @@ type Store struct {
 
 	treeConsumers    []func(TreeEvent)
 	contentConsumers []func(ContentEvent)
-
-	// peerRevCache is S-9's bounded cache of floor-only peer revocations. It lives
-	// beside the tree because it is "consulted wherever the subtree is": every reader
-	// of system/peer/revocations/ reads it through peerRevocationHeld.
-	peerRevCache revCache
 }
 
 // NewStore constructs an empty store.
@@ -134,7 +129,7 @@ func (s *Store) GetByHash(h []byte) (Entity, bool) {
 // whether it bound. Fires tree consumers outside the lock when the binding changes.
 //
 // S-10 (post-0.8.3.25 rev 4, §3.5 *Signature storage*) IS ENFORCED HERE, because this
-// is the one choke point every bind passes through — envelope ingest, tree:put,
+// is the one choke point every bind passes through — tree:put and the signatures it carries,
 // register, bootstrap, and anything a host does through Peer.Store(). A path of the
 // invariant-pointer form /{signer}/system/signature/{hex(target)} binds only an entity
 // that verifies AT THAT SLOT (signatureVerifiesAtSlot); a slot holding one that does
@@ -145,9 +140,11 @@ func (s *Store) Bind(path string, e Entity) bool {
 }
 
 // BindIfAbsent binds path to e only if nothing is bound there, as one step under
-// the store lock, and reports whether it bound. The grow-only revocation set (S-7)
-// needs the check and the write together: two revokes racing through a separate
-// check-then-Bind could each overwrite the other's marker.
+// the store lock, and reports whether it bound. `revoke` never overwrites an existing
+// marker (a repeat revoke is idempotent), and needs the check and the write together:
+// two revokes racing through a separate check-then-Bind could each overwrite the
+// other's marker. (This is the handler's own rule, not a reservation: a caller whose
+// token covers the path may still write or delete there through tree:put.)
 func (s *Store) BindIfAbsent(path string, e Entity) bool {
 	return s.bindWhen(path, e, true)
 }

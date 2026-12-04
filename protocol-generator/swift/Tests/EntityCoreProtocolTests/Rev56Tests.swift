@@ -19,9 +19,17 @@
 //
 // BEFORE (red against the rev-4 code, 2026-10-08): recorded in the run log of the report.
 //
-// FIX-UP (2026-10-08, after the go 7f10079 census): A. item 6 is HELD behind
-// `Capability.MULTI_GRANTER_AUDIENCE_REV6` (off: `audience` is not read); B. S-8's §5.7
-// delegation edits; C. revoke answers the empty params again; D. go's authz_expired_1.
+// FIX-UP (2026-10-08, after the go 7f10079 census): B. S-8's §5.7 delegation edits;
+// C. revoke answers the empty params again; D. go's authz_expired_1.
+//
+// REV-11 M1 ROUND (2026-10-11): back to landed text plus what keystone's revision-11
+// analysis keeps. DELETED here with the code they tested: the withdrawal-killed root and
+// the withdrawal record (D3), the case-(b) charge / quota / held group / restart rebuild
+// (D1, D2, D4), the bounded revocation cache and the chain-named charge (D7, D1), and the
+// audience switch's off-row (D5). CHANGED: every revoke here is the ordinary check (a
+// holder of a revoke-covering token); S-9 retention is the one sentence (B3); a
+// future-dated link is 403 capability_not_yet_valid (B6); the audience rule always binds
+// (D5). New rows for the round are in Rev11Tests.
 
 import XCTest
 import Foundation
@@ -175,9 +183,6 @@ final class Rev56Tests: XCTestCase {
     }
 
     func markerPath(_ h: [UInt8]) -> String { "/" + local.peerID + "/system/capability/revocations/" + Hex.encode(h) }
-    func withdrawalPath(_ root: [UInt8], _ s: Identity) -> String {
-        "/" + local.peerID + "/system/capability/withdrawals/" + Hex.encode(root) + "/" + Hex.encode(s.identityHash)
-    }
     func peerRevocationPath(_ who: Identity) -> String {
         "/" + local.peerID + "/system/peer/revocations/" + Hex.encode(who.identityHash)
     }
@@ -250,8 +255,8 @@ final class Rev56Tests: XCTestCase {
         let c = try chain()
         var r = try await get(peer, by: z, cap: c.l2.hash, included: c.all)
         XCTAssertNotEqual(r.status, 403, "positive control: the chain is honoured before the revoke")
-        r = try await revoke(peer, by: x, target: c.l1.hash, presenting: c.l1.hash, included: c.all)
-        XCTAssertEqual(r.status, 200, "X revokes l1 by case (b) (got \(r.code ?? ""))")
+        r = try await revoke(peer, by: x, target: c.l1.hash, presenting: c.root.hash, included: c.all)
+        XCTAssertEqual(r.status, 200, "X revokes l1 with its root, which covers revoke (got \(r.code ?? ""))")
         r = try await get(peer, by: z, cap: c.l2.hash, included: c.all, rid: "r56-get2")
         XCTAssertEqual(r.status, 403)
         XCTAssertEqual(r.code, "capability_revoked", "L-18: revocation is 403 capability_revoked")
@@ -266,10 +271,10 @@ final class Rev56Tests: XCTestCase {
         let inc = [local.peerEntity, x.peerEntity, y.peerEntity, root, narrow, dead,
                    try local.signatureEntity(target: root.hash), try x.signatureEntity(target: narrow.hash),
                    try x.signatureEntity(target: dead.hash)]
-        var r = try await revoke(peer, by: x, target: narrow.hash, presenting: narrow.hash, included: inc)
+        var r = try await revoke(peer, by: x, target: narrow.hash, presenting: root.hash, included: inc)
         XCTAssertEqual(r.status, 200)
-        r = try await revoke(peer, by: x, target: dead.hash, presenting: dead.hash, included: inc, rid: "r56-rv2")
-        XCTAssertEqual(r.status, 200, "case (b) does not check expiry")
+        r = try await revoke(peer, by: x, target: dead.hash, presenting: root.hash, included: inc, rid: "r56-rv2")
+        XCTAssertEqual(r.status, 200, "revoking an expired link is authorized by X's root")
         r = try await put(peer, by: y, cap: narrow.hash, included: inc, path: "public/x",
                           entity: try Model.make(type: "primitive/string", data: .text("v")))
         XCTAssertEqual(r.status, 403)
@@ -278,18 +283,6 @@ final class Rev56Tests: XCTestCase {
         XCTAssertEqual(r.code, "capability_revoked", "in scope and revoked")
         r = try await get(peer, by: y, cap: dead.hash, included: inc, rid: "r56-get3")
         XCTAssertEqual(r.code, "capability_expired", "expired AND revoked: expiry answers first")
-    }
-
-    func testS6WithdrawalKilledRootIsCapabilityRevoked() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let g = try group(signedBy: [local, a])
-        var r = try await readAsZ(peer, g)
-        XCTAssertNotEqual(r.status, 403, "positive control (got \(r.code ?? ""))")
-        r = try await revoke(peer, by: a, target: g.root.hash, presenting: g.root.hash, included: g.all)
-        XCTAssertEqual(r.status, 200, "A withdraws (got \(r.code ?? ""))")
-        r = try await readAsZ(peer, g, rid: "r56-z2")
-        XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "capability_revoked", "a root killed by a withdrawal is revoked")
     }
 
     // MARK: - 2. unregister removes no signature (rev 5)
@@ -310,73 +303,39 @@ final class Rev56Tests: XCTestCase {
         }
     }
 
-    // MARK: - 3. the withdrawal record and what revoke answers
+    // MARK: - 3/4. what revoke answers, and the marker
 
-    /// Fix-up C (2026-10-08): `revoke` answers the empty params entity, as before — the
-    /// text declares no output type for it. The record is read where it is bound, by a
-    /// wire `tree:get` of the withdrawal / marker path.
+    /// Fix-up C (2026-10-08): `revoke` answers the empty params entity — the text
+    /// declares no output type for it. The marker is read where it is bound, by a wire
+    /// `tree:get` of the marker path. (The withdrawal half is deleted with withdrawals, D3.)
     func testRevokeAnswersEmptyAndTreeGetReadsTheBoundRecord() async throws {
         let peer = try await Peer(seed: localSeed)
-        let exp = now + 3_600_000
-        let g = try group(signedBy: [local, a, b], expiresAt: exp)
-        var r = try await revoke(peer, by: a, target: g.root.hash, presenting: g.root.hash, included: g.all)
+        let (reader, rinc) = try rootCap(y)
+        let c = try chain()
+        var r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: c.all, rid: "r56-rv2")
         XCTAssertEqual(r.status, 200)
         XCTAssertEqual(r.result?.textAt("type"), "primitive/any", "revoke declares no output: the empty params entity")
-        let (reader, rinc) = try rootCap(y)
-        let wpath = String(withdrawalPath(g.root.hash, a).dropFirst(local.peerID.count + 2))
-        r = try await get(peer, by: y, cap: reader.hash, included: rinc, path: wpath, rid: "r56-tg1")
-        XCTAssertEqual(r.status, 200, "tree:get of the withdrawal path (got \(r.code ?? ""))")
-        XCTAssertEqual(r.result?.textAt("type"), "system/capability/withdrawal", "tree:get answers the bound record")
-        let wd = r.result?.mapValue("data")
-        XCTAssertEqual(wd?.bytesAt("token"), g.root.hash)
-        XCTAssertEqual(wd?.bytesAt("signer"), a.identityHash)
-        XCTAssertEqual(wd?.uintAt("expires_at"), exp, "the root's expires_at, copied")
-        XCTAssertEqual(wd?.bytesAt("charged_to"), z.identityHash, "post-validity: charged to the root grantee")
-        let c = try chain()
-        r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.l2.hash, included: c.all, rid: "r56-rv2")
-        XCTAssertEqual(r.status, 200)
-        XCTAssertEqual(r.result?.textAt("type"), "primitive/any")
         let mpath = String(markerPath(c.l2.hash).dropFirst(local.peerID.count + 2))
         r = try await get(peer, by: y, cap: reader.hash, included: rinc, path: mpath, rid: "r56-tg2")
         XCTAssertEqual(r.result?.textAt("type"), "system/capability/revocation")
         XCTAssertEqual(r.result?.mapValue("data")?.bytesAt("token"), c.l2.hash)
     }
 
-    // MARK: - 4. the marker
-
+    /// The marker's `expires_at` is the EARLIEST on the target's chain when that chain
+    /// resolves here; `revoked_by` is the revoking caller; no `charged_to` (D1).
     func testMarkerExpiresAtIsEarliestOnTheChain() async throws {
         let peer = try await Peer(seed: localSeed)
         let e2 = now + 3_600_000, e1 = now + 1_800_000
         let c = try chain(rootExp: e2, l1Exp: e1)
-        var r = try await revoke(peer, by: y, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
+        let r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: c.all)
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let m = await peer.store.getAt(path: markerPath(c.l2.hash))
         XCTAssertEqual(m?.data.uintAt("expires_at"), e1, "the earliest expires_at on the chain (l2 has none)")
-        XCTAssertEqual(m?.data.bytesAt("charged_to"), x.identityHash, "case (b): charged to the root grantee")
-        XCTAssertEqual(m?.data.bytesAt("revoked_by"), y.identityHash)
-        let c2 = try chain(rootExp: e2, l1Exp: e1, l2Nonce: 3)
-        r = try await revoke(peer, by: x, target: c2.l2.hash, presenting: c2.root.hash, included: c2.all, rid: "r56-rv2")
-        XCTAssertEqual(r.status, 200, "case (a) (got \(r.code ?? ""))")
-        let m2 = await peer.store.getAt(path: markerPath(c2.l2.hash))
-        XCTAssertEqual(m2?.data.uintAt("expires_at"), e1)
-        XCTAssertNil(m2?.data.mapValue("charged_to"), "case (a): no quota charged, no charged_to")
+        XCTAssertEqual(m?.data.bytesAt("revoked_by"), x.identityHash)
+        XCTAssertNil(m?.data.mapValue("charged_to"), "D1: no marker carries charged_to")
     }
 
     // MARK: - 5. S-9
-
-    func testS9CarriedRevocationRefusesAuthenticate() async throws {
-        let peer = try await Peer(seed: localSeed)
-        // Y carries W's revocation in the included of a request that is then refused.
-        let r = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32), included: try selfRevocation(w))
-        XCTAssertEqual(r.status, 403, "precondition: the carrying request is itself refused")
-        var (s, code) = try await authenticate(peer, as: w, conn: 200)
-        XCTAssertEqual(s, 401)
-        XCTAssertEqual(code, "peer_revoked", "S-9: a revoked key's authenticate is 401 peer_revoked")
-        let bound = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertFalse(bound, "W holds only the floor here: the revocation is cached, never bound")
-        (s, code) = try await authenticate(peer, as: x, conn: 201)
-        XCTAssertEqual(s, 200, "control: an unrevoked key authenticates")
-    }
 
     func testS9RevocationNotSignedByTheKeyIsIgnored() async throws {
         let peer = try await Peer(seed: localSeed)
@@ -401,6 +360,9 @@ final class Rev56Tests: XCTestCase {
         let (cap, inc) = try rootCap(w)
         var r = try await get(peer, by: w, cap: cap.hash, included: inc)
         XCTAssertNotEqual(r.status, 403, "precondition: W is served")
+        // B3: kept only while something here depends on W — a policy entry naming it.
+        let entry = try Model.make(type: "system/capability/policy-entry", fields: [("grants", .array([]))])
+        await peer.store.bind(path: "/" + local.peerID + "/system/capability/policy/" + w.peerID, entry.entity)
         _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32), included: try selfRevocation(w))
         // W's own session has ended; its request carried on Y's live connection is refused
         // at verify_request's revocation step.
@@ -418,10 +380,12 @@ final class Rev56Tests: XCTestCase {
         r = try await get(peer, by: z, cap: c.l2.hash, included: c.all + (try selfRevocation(x)), rid: "r56-get2")
         XCTAssertEqual(r.status, 403)
         XCTAssertEqual(r.code, "capability_revoked", "a chain with a link X granted or holds is revoked")
+        // B3: a CARRIED chain is not a stored one — nothing here depends on X, so the
+        // revocation is not kept (the rev-5 chain-named tier is deleted).
         let bound = await peer.store.isBound(path: peerRevocationPath(x))
-        XCTAssertTrue(bound, "beside a chain that names the key: bound")
+        XCTAssertFalse(bound, "B3: nothing here depends on X: the revocation is not kept")
         r = try await get(peer, by: z, cap: c.l2.hash, included: c.all, rid: "r56-get3")
-        XCTAssertEqual(r.code, "capability_revoked", "and it stays revoked without being carried again")
+        XCTAssertNotEqual(r.status, 403, "not carried again, not kept: the chain is honoured (got \(r.code ?? ""))")
     }
 
     func testS9RevokedConstituentStopsCounting() async throws {
@@ -434,36 +398,6 @@ final class Rev56Tests: XCTestCase {
         let p2 = try await Peer(seed: localSeed)
         r = try await readAsZ(p2, slack, extra: try selfRevocation(a))
         XCTAssertNotEqual(r.status, 403, "with slack, a revoked constituent is one count, not a veto (got \(r.code ?? ""))")
-    }
-
-    func testS9PeerRevocationsAreGrowOnly() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let (cap, inc) = try rootCap(y)
-        let rev = try selfRevocation(w)
-        // A tree:put of W's genuine revocation at its path is authorized like any put.
-        var r = try await put(peer, by: y, cap: cap.hash, included: inc + rev, path: "system/peer/revocations/" + Hex.encode(w.identityHash),
-                              entity: rev[0])
-        XCTAssertEqual(r.status, 200, "a verified revocation put at its own path binds (got \(r.code ?? ""))")
-        r = try await put(peer, by: y, cap: cap.hash, included: inc, path: "system/peer/revocations/" + Hex.encode(w.identityHash),
-                          entity: try Model.make(type: "primitive/string", data: .text("over")), rid: "r56-put2")
-        XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "permission_denied", "an overwrite under system/peer/revocations/ is refused")
-        r = try await put(peer, by: y, cap: cap.hash, included: inc, path: "system/peer/revocations/" + Hex.encode(x.identityHash),
-                          entity: try Model.make(type: "primitive/string", data: .text("junk")), rid: "r56-put3")
-        XCTAssertEqual(r.status, 403, "a put that is not the key's own verified revocation is refused")
-        r = try await put(peer, by: y, cap: cap.hash, included: inc, path: "system/peer/revocationsX/aa",
-                          entity: try Model.make(type: "primitive/string", data: .text("ok")), rid: "r56-put4")
-        XCTAssertEqual(r.status, 200, "a prefix-sharing sibling is not in the subtree (got \(r.code ?? ""))")
-        r = try await send(peer, by: y, uri: "/" + local.peerID + "/system/handler", op: "unregister",
-                           params: try Model.emptyParams(), capability: cap.hash, included: inc,
-                           targets: ["system/handler/system/peer/revocations/" + Hex.encode(w.identityHash)], rid: "r56-unreg")
-        XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "permission_denied")
-        let still = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertTrue(still)
-        let (s, code) = try await authenticate(peer, as: w, conn: 203)
-        XCTAssertEqual(s, 401, "the bound revocation is enforced")
-        XCTAssertEqual(code, "peer_revoked")
     }
 
     func testS9DenyEntry() async throws {
@@ -490,46 +424,20 @@ final class Rev56Tests: XCTestCase {
         await conn.start()
         let st = try await rawHandshake(sb, as: w)
         XCTAssertEqual(st, 200, "precondition: W's live session")
+        // B3: kept (and so bound) because a policy entry names W.
+        let entry = try Model.make(type: "system/capability/policy-entry", fields: [("grants", .array([]))])
+        await peer.store.bind(path: "/" + local.peerID + "/system/capability/policy/" + w.peerID, entry.entity)
         _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32), included: try selfRevocation(w))
         let frame = try await readRemote(sb, within: 3, "W's session after its revocation")
         XCTAssertNil(frame, "binding a revocation ends every session with that key")
         await conn.close(); sb.close()
     }
 
-    func testS9CacheIsBounded() async throws {
-        XCTAssertEqual(Peer.PEER_REVOCATION_CACHE_SIZE, 4096)
-        let peer = try await Peer(seed: localSeed)
-        await peer.setLimitsForTesting(revocationCache: 2)
-        for (i, who) in [w, a, b].enumerated() {
-            _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32),
-                              included: try selfRevocation(who), rid: "r56-c\(i)")
-        }
-        var (s, _) = try await authenticate(peer, as: w, conn: 206)
-        XCTAssertEqual(s, 200, "the oldest floor-only revocation was evicted from a cache of 2")
-        (s, _) = try await authenticate(peer, as: b, conn: 207)
-        XCTAssertEqual(s, 401, "the newest is held")
-    }
-
-    func testS9ChainNamedRevocationIsChargedToTheRootGrantee() async throws {
-        let peer = try await Peer(seed: localSeed)
-        await peer.setLimitsForTesting(chainQuota: 1)
-        let c = try chain()
-        _ = try await get(peer, by: z, cap: c.l2.hash, included: c.all + (try selfRevocation(y)))
-        var bound = await peer.store.isBound(path: peerRevocationPath(y))
-        XCTAssertTrue(bound, "within the root grantee's quota: bound")
-        _ = try await get(peer, by: z, cap: c.l2.hash, included: c.all + (try selfRevocation(z)), rid: "r56-get2")
-        bound = await peer.store.isBound(path: peerRevocationPath(z))
-        XCTAssertFalse(bound, "past X's quota nothing more is bound for this chain")
-        let (s, code) = try await authenticate(peer, as: z, conn: 208)
-        XCTAssertEqual(s, 401, "but the revocation is still enforced (held in the cache)")
-        XCTAssertEqual(code, "peer_revoked")
-    }
-
     // MARK: - 6. multi-granter audience (rev 6)
 
-    /// Runs with the held rule ON (`multiGranterAudienceRev6: true`).
+    /// D5: rev 6's rule is the only behaviour — no switch.
     func testRev6AudienceRequiredInSignersAndLocal() async throws {
-        let peer = try await Peer(seed: localSeed, multiGranterAudienceRev6: true)
+        let peer = try await Peer(seed: localSeed)
         var r = try await readAsZ(peer, try group(signedBy: [local, a]))
         XCTAssertNotEqual(r.status, 403, "audience = the local peer's system/peer hash (got \(r.code ?? ""))")
         for (label, aud) in [("absent", Identity??.some(nil)), ("another constituent", .some(a)), ("not in signers", .some(w))] {
@@ -537,31 +445,6 @@ final class Rev56Tests: XCTestCase {
             XCTAssertEqual(r.status, 403, "audience \(label)")
             XCTAssertEqual(r.code, "capability_denied", "audience \(label)")
         }
-    }
-
-    /// Fix-up A: with `MULTI_GRANTER_AUDIENCE_REV6` OFF (the default) `audience` is not
-    /// read at all — absent, another constituent, or revision 5's `system/peer-id` form,
-    /// the root is admitted. M6's "local listed AND signed" still binds.
-    func testAudienceRuleOffDoesNotReadAudience() async throws {
-        XCTAssertFalse(Capability.MULTI_GRANTER_AUDIENCE_REV6, "held: off until the oracle sends rev 6's form")
-        let peer = try await Peer(seed: localSeed)
-        var r = try await readAsZ(peer, try group(signedBy: [local, a], audience: .some(nil)), rid: "r56-off-1")
-        XCTAssertNotEqual(r.status, 403, "off: a root with no audience is admitted (got \(r.code ?? ""))")
-        r = try await readAsZ(peer, try group(signedBy: [local, a], audience: .some(a)), rid: "r56-off-2")
-        XCTAssertNotEqual(r.status, 403, "off: audience is not compared (got \(r.code ?? ""))")
-        // Revision 5's shape, as go 7f10079 sends it: audience a system/peer-id (text).
-        let m = try Model.make(type: "system/capability/token", fields: [
-            ("granter", .textMap([("signers", .array([local, a, b].map { .bytes($0.identityHash) })),
-                                  ("threshold", .uint(2)), ("audience", .text(local.peerID))])),
-            ("grantee", .bytes(z.identityHash)), ("grants", .array([wideGrant()])),
-            ("created_at", .uint(now - 10_000))])
-        let inc = [local.peerEntity, a.peerEntity, b.peerEntity, z.peerEntity, m,
-                   try local.signatureEntity(target: m.hash), try a.signatureEntity(target: m.hash)]
-        r = try await get(peer, by: z, cap: m.hash, included: inc, rid: "r56-off-3")
-        XCTAssertNotEqual(r.status, 403, "off: rev 5's peer-id audience is admitted (got \(r.code ?? ""))")
-        r = try await readAsZ(peer, try group(signedBy: [a, b], audience: .some(nil)), rid: "r56-off-4")
-        XCTAssertEqual(r.status, 403, "M6 binds either way: the local peer has not signed")
-        XCTAssertEqual(r.code, "capability_denied")
     }
 
     // MARK: - B. S-8's delegation edits (revision 5, §5.7)
@@ -574,14 +457,16 @@ final class Rev56Tests: XCTestCase {
     }
 
     /// "a link is refused when its `created_at` is later than `F + S`" — even when its
-    /// `not_before` (S-8's start) is in the past.
+    /// `not_before` (S-8's start) is in the past. B6 (G-2, rev 7): the code is 403
+    /// `capability_not_yet_valid`, answered at the validity step. BEFORE (2026-10-11):
+    /// 403 capability_denied.
     func testS8FutureDatedLinkIsRefused() async throws {
         let peer = try await Peer(seed: localSeed)
         let parent = try token(local, y, parent: nil)
         let child = try token(y, z, parent: parent.hash, createdAt: now + 120_000, notBefore: now - 60_000)
         var r = try await get2(peer, parent, child, rid: "r56-fd1")
         XCTAssertEqual(r.status, 403, "a link created_at beyond F + S is refused")
-        XCTAssertEqual(r.code, "capability_denied")
+        XCTAssertEqual(r.code, "capability_not_yet_valid", "G-2: the predicate's not-yet-valid arm")
         let ok = try token(y, z, parent: parent.hash, createdAt: now + 5_000, notBefore: now - 60_000)
         r = try await get2(peer, parent, ok, rid: "r56-fd2")
         XCTAssertNotEqual(r.status, 403, "within S it is accepted (got \(r.code ?? ""))")
@@ -668,76 +553,6 @@ final class Rev56Tests: XCTestCase {
             XCTAssertEqual(r.status, 403, "resources \(res)")
             XCTAssertEqual(r.code, want, "resources \(res): \(want)")
         }
-    }
-
-    // MARK: - 7. quota, held group, restart
-
-    func testRev5CaseBChargedToTheRootGrantee() async throws {
-        let peer = try await Peer(seed: localSeed)
-        await peer.setLimitsForTesting(chainQuota: 2)
-        let c = try chain()
-        var r = try await revoke(peer, by: y, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
-        XCTAssertEqual(r.status, 200)
-        r = try await revoke(peer, by: x, target: c.l1.hash, presenting: c.l1.hash, included: c.all, rid: "r56-rv2")
-        XCTAssertEqual(r.status, 200)
-        let n = await peer.store.chargedCount(x.identityHash)
-        XCTAssertEqual(n, 2, "both case-(b) markers are charged to X, the root grantee — not to Y and X")
-        let c2 = try chain(l2Nonce: 9)
-        r = try await revoke(peer, by: y, target: c2.l2.hash, presenting: c2.l2.hash, included: c2.all, rid: "r56-rv3")
-        XCTAssertEqual(r.status, 429, "X's share is spent, whoever revokes")
-        XCTAssertEqual(r.code, "rate_limited")
-        let bound = await peer.store.isBound(path: markerPath(c2.l2.hash))
-        XCTAssertFalse(bound, "past the quota nothing is written")
-        r = try await revoke(peer, by: x, target: c2.l2.hash, presenting: c2.root.hash, included: c2.all, rid: "r56-rv4")
-        XCTAssertEqual(r.status, 200, "case (a) is not quota-limited (got \(r.code ?? ""))")
-    }
-
-    func multiGranterEntity(_ signers: [Identity], threshold: UInt64) throws -> BuiltEntity {
-        let sorted = signers.map { $0.identityHash }.sorted { $0.lexicographicallyPrecedes($1) }
-        return try Model.make(type: "system/capability/multi-granter", fields: [
-            ("signers", .array(sorted.map { .bytes($0) })), ("threshold", .uint(threshold))])
-    }
-
-    /// The pre-threshold reading we report upstream: "pre-threshold" is "not valid HERE
-    /// under M6", not a bare signature count. A root that threshold OTHER constituents
-    /// signed but the local peer did not is pre-threshold, so it needs the held group and
-    /// is charged to the withdrawing constituent.
-    func testRev6PreThresholdWithdrawalNeedsTheHeldGroup() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let g = try group(signedBy: [a, b])     // threshold met by others; local has not signed
-        var r = try await revoke(peer, by: a, target: g.root.hash, presenting: g.root.hash, included: g.all)
-        XCTAssertEqual(r.status, 403, "no held group: refused")
-        XCTAssertEqual(r.code, "capability_denied")
-        let mg = try multiGranterEntity([local, a, b], threshold: 2)
-        let path = "/" + local.peerID + "/system/capability/multi-granters/" + Hex.encode(mg.hash)
-        let wrong = try Model.make(type: "system/capability/multi-granter", fields: [
-            ("signers", .array([local, a, b].map { .bytes($0.identityHash) })), ("threshold", .uint(3))])
-        await peer.store.bind(path: path, wrong.entity)
-        r = try await revoke(peer, by: a, target: g.root.hash, presenting: g.root.hash, included: g.all, rid: "r56-rv2")
-        XCTAssertEqual(r.status, 403, "a binding under the right key with other content is not the group")
-        await peer.store.bind(path: path, mg.entity)
-        r = try await revoke(peer, by: a, target: g.root.hash, presenting: g.root.hash, included: g.all, rid: "r56-rv3")
-        XCTAssertEqual(r.status, 200, "the group is held: the pre-threshold withdrawal is accepted (got \(r.code ?? ""))")
-        let wd = await peer.store.getAt(path: withdrawalPath(g.root.hash, a))
-        XCTAssertEqual(wd?.data.bytesAt("charged_to"), a.identityHash, "pre-threshold: charged to the constituent")
-        let n = await peer.store.chargedCount(a.identityHash)
-        XCTAssertEqual(n, 1)
-    }
-
-    func testRev6QuotaCountSurvivesRestart() async throws {
-        let p1 = try await Peer(seed: localSeed)
-        let c = try chain()
-        let r = try await revoke(p1, by: y, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
-        XCTAssertEqual(r.status, 200)
-        let g = try group(signedBy: [local, a, b])
-        _ = try await revoke(p1, by: a, target: g.root.hash, presenting: g.root.hash, included: g.all, rid: "r56-rv2")
-        // Restart over the same tree: the private counts are rebuilt from charged_to.
-        let fresh = Store()
-        for e in await p1.store.allBindings() { await fresh.bindBypassingSlotRuleForTesting(path: e.path, e.entity) }
-        let p2 = try await Peer(seed: localSeed, restoring: fresh)
-        let nx = await p2.store.chargedCount(x.identityHash), nz = await p2.store.chargedCount(z.identityHash)
-        XCTAssertEqual(nx, 1, "the marker's charge to X survives the restart")
-        XCTAssertEqual(nz, 1, "the withdrawal's charge to Z survives the restart")
     }
 
     // MARK: - 8. the K-of-N count over `included`

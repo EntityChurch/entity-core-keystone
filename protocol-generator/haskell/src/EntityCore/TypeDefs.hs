@@ -314,8 +314,14 @@ allTypes =
       , ("parent", opt (fref "system/hash"))
       , ("resource_limits", opt (fref "system/resource-limits"))
       ]
+    -- D5 of the M1 round (post-0.8.3.25 S-7 rev 6, kept by the revision-11
+    -- analysis): `audience`, REQUIRED — the system/peer hash of the one peer at which
+    -- the root is valid, a member of `signers`. AHEAD of the shared go-rendered
+    -- registry corpus, which does not carry it yet (TypeRegistrySpec pins the
+    -- divergence by hash).
   , def "system/capability/multi-granter" `withFields`
-      [ ("signers", farray spHash)
+      [ ("audience", fref "system/hash")
+      , ("signers", farray spHash)
       , ("threshold", fref "primitive/uint")
       ]
 

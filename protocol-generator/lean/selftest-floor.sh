@@ -164,7 +164,20 @@
 #         parent's refused, equal accepted; child_ttl from created_at) · D 6 (authz_expired_1
 #         reproduced + its A1 trace). RED: 1283 pass · 9 fail of 1292 (A 4, B 3, D 2; D's
 #         rows were then re-pinned to the trace, +3). PROOF_FLOOR 44 -> 48.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1295}"
+#   1246 = 1295 - 119 + 70, M1 back to landed text plus what keystone's revision-11 analysis
+#         keeps (2026-10-11, output/scratch/rev11-audited-m1-brief.md). DELETED with the
+#         mechanisms they tested (a removal deletes its tests): case (b) (S7d 6, R4b 7, R4a 8,
+#         M 3), withdrawals (R4w 10, R4n 3 of 4, R4m 3, W 8), the quota (R4q 7, Q 20, P's
+#         charged rows), the held group (Q), the audience switch's OFF arm (A 6), the
+#         grow-only reservation (S7c 3, R4g 4, R4u 6, P's 8 tree:put rows), the key-revocation
+#         cache (P 2 + the chain-named tier's 5), dispatcher ingestion (R-o 1). Converted, not
+#         counted: R-b (b) and S10i now drive tree:put's carried-signature bind; P's K1 / K7 /
+#         multi-granter rows re-pointed to revision 11's retention; S9 wire's key gains a
+#         policy entry. ADDED `m11Cases` 70: D2 3 · D3 5 · D6 7 · D8 12 (incl. the store-
+#         fallback test) · B1 12 · B2 7 · B3 16 · B4 3 · B5 5. RED first: 1327 pass · 41 fail
+#         of 1368 against the rev 5/6 tree (D5's 3 RED rows then dropped as duplicates of
+#         r56A, which now runs on a peer as created). PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1246}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

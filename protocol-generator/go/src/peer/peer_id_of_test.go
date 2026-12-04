@@ -3,7 +3,7 @@ package peer
 // R-b of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — peer_id_of (§7.4, 0.8.3.1): a
 // system/peer's peer_id is DERIVED from (public_key, key_type) through the table
 // this peer verifies with, and an unsupported key_type has none — a root check
-// denies, ingestion does not bind.
+// denies, a carried signature is not bound.
 //
 // The discriminating fixture carries the LOCAL public key under key_type "ed448":
 // every signature over it still verifies (the key IS the local Ed25519 key), so the
@@ -83,7 +83,8 @@ func TestRbUnsupportedKeyTypeRootDenies(t *testing.T) {
 	}
 }
 
-// (b) ingestion binds a signer's signature under its peer_id; antecedent first.
+// (b) a bind's carried signature is bound under its signer's peer_id; antecedent first.
+// (Was envelope ingestion, deleted 2026-10-11; bindCarriedSignatures is the one path left.)
 func rbIngest(t *testing.T, keyType string) bool {
 	t.Helper()
 	p, seed := rbPeer(t)
@@ -93,10 +94,7 @@ func rbIngest(t *testing.T, keyType string) bool {
 	inc := make(Included)
 	inc.Add(signer)
 	inc.Add(sig)
-	// The root is a DIFFERENT entity: a signature over the root is the envelope's
-	// own and is not ingested (R-o, 0.8.3.18), which is not what this row asks.
-	root := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("rb-root", cbor.Text(keyType))))
-	p.ingestSignatures(Envelope{Root: root, Included: inc})
+	p.bindCarriedSignatures(target, inc)
 	_, bound := p.store.GetAt("/" + p.localPeer + "/system/signature/" + hexOf(target.Hash))
 	return bound
 }
@@ -110,6 +108,6 @@ func TestRbEd25519SignerIsBound(t *testing.T) {
 // PLANT: same as (a) — derive from public_key alone.
 func TestRbUnsupportedKeyTypeSignerIsNotBound(t *testing.T) {
 	if rbIngest(t, "ed448") {
-		t.Fatal("an ed448 signer's signature was bound — ingestion must not bind a signer with no peer_id")
+		t.Fatal("an ed448 signer's signature was bound — a signer with no peer_id must not be bound")
 	}
 }

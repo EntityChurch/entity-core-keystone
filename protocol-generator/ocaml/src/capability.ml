@@ -397,22 +397,22 @@ let check_resource_scope ~local_peer ~granter_peer (resource : Cbor.t) (s : scop
       else not (covered_grant s.excl ct))                (* in grant exclude → deny (granter frame) *)
     targets
 
-(* resolve_granter_peer_id (§PR-8) — the frame for canonicalizing a cap's grant
-   resource patterns is the GRANTER's peer_id. Resolve it from the leaf cap's
-   granter identity: single-sig granter → derive peer_id from its public_key;
-   multi-sig granter (a {signers, threshold} descriptor with no single public_key,
-   or an unresolvable granter) → None, and the caller falls back to the local peer
-   (M3 root-only — the local peer is the canonicalization frame for a root multisig
-   granter). [resolve_fn] is the same included-then-store lookup the chain walk uses. *)
-let resolve_granter_peer_id ~resolve_fn (cap : Model.entity) : string option =
-  match Model.bytes_field cap "granter" with
-  | None -> None
-  | Some gh ->
-      (match resolve_fn gh with
-       (* §7.4 peer_id_of (0.8.3.1): derived through key_type; an unsupported or
-          absent key_type is unresolvable, which here is the local frame. *)
-       | Some g -> Identity.peer_id_of g                   (* multisig / no single key → local *)
-       | None -> None)                                     (* unresolvable granter → local *)
+(* granter_frame (§PR-8 / §5.5a) — the frame a presented capability's resource patterns
+   are evaluated in: its GRANTER's peer_id. A multi-signature root (M3: root-only; its
+   `granter` is a {signers, threshold, audience} map) is valid only at its audience, the
+   local peer, so its frame is the local peer. A single-signature granter is resolved
+   through the REQUEST'S VIEW ([resolve_fn]: `included`, then durable state) and its
+   peer_id derived (§7.4 peer_id_of). [None] -- an unresolvable granter, one with no
+   peer_id, or no granter at all -- is a REFUSAL at the call site, NEVER the local frame
+   (post-0.8.3.25 rev 10, kept by revision 11: "a resolution that fails is a refusal,
+   never a fallback"). Until 2026-10-11 this answered None for an unresolvable granter
+   and the dispatcher framed the capability at the local peer -- fail-open the day the
+   store stopped holding every identity a caller ever carried. *)
+let granter_frame ~local_peer ~resolve_fn (cap : Model.entity) : string option =
+  match Model.field cap "granter" with
+  | Some (Cbor.Map _) -> Some local_peer
+  | Some (Cbor.Bytes gh) -> Option.bind (resolve_fn gh) Identity.peer_id_of
+  | _ -> None
 
 (* ── §5.2 `peers`: one form per key_type (0.8.3.21) ────────────────────────── *)
 
@@ -481,7 +481,7 @@ let validate_absolute_path (path : string) : bool =
 
 (* check_permission gates the wire request at the dispatch authorization boundary.
    [~granter_peer] is the §PR-8 canonicalization frame for the cap's grant resource
-   patterns (resolved at the dispatch site via [resolve_granter_peer_id]); every
+   patterns (resolved at the dispatch site via [granter_frame]); every
    other dimension — operation, handler, target peer scope — stays on the local
    frame. Per §3.2.3 the v7.73 gate is this dispatch boundary only.
 
@@ -750,7 +750,7 @@ let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
 
    [skew_ms] is S, declared here and bounded by the protocol constant [s_max_ms]
    (S <= S_MAX = 300 s). [r_initial_ms] is R. R rises only when state is discarded
-   (S-5: "the highest end + S_MAX of every record, marker, withdrawal and floor the peer
+   (S-5: "the highest end + S_MAX of every record, marker and floor the peer
    has actually discarded"); M1 discards nothing, so R is a constant -- its initial
    value, which the text requires to be the build time or later, never 0: 2026-10-08
    00:00 UTC, the day this was built. D (the discard guard) is not built: it gates
@@ -1101,8 +1101,10 @@ let find_signatures_targeting ~(target : string) (included : (string * Model.ent
    THE COUNT IS OVER `included` (rev 6, S-7: "the signatures counted are the ones §5.5
    M4 verified for this request, located as landed find_signature_by_signer locates
    them, in included"). It never reads a signature bound in the store, so a valid root
-   on its FIRST use -- its signatures only in the envelope, bound after verify_request --
-   is admitted (test/m1_rev56.ml N1). *)
+   whose signatures are only in the envelope -- carriage persists nothing (D8), so that
+   is every use -- is admitted (test/m1_rev56.ml N1). Each signer's system/peer is
+   resolved through the request's view ([resolve_fn]); one that resolves nowhere does
+   not count (test/m1_rev11.ml D8). *)
 let verifying_signers ~resolve_fn (cap : Model.entity) (mg : multi_granter)
     (included : (string * Model.entity) list) : string list =
   let sigs = find_signatures_targeting ~target:cap.Model.hash included in
@@ -1126,19 +1128,6 @@ let verifying_signers ~resolve_fn (cap : Model.entity) (mg : multi_granter)
                if signed then s :: acc else acc)
        [] mg.signers)
 
-(* MULTI_GRANTER_AUDIENCE_REV6 -- held until the oracle sends rev 6's `system/hash`
-   audience (go's revision-6 validator); flip it at that re-pin. Off = the pre-rev-4
-   shape: `audience` is not read at all -- not required, not compared, not a condition
-   of the pre-threshold withdrawal (never "checked if present"). Landed M6's "the local
-   peer is listed in `signers` AND has signed" binds either way. A ref, not a let, so
-   the unit tests of the rev-6 rule can run with it on ([with_audience_rev6]). *)
-let multi_granter_audience_rev6 : bool ref = ref false
-
-let with_audience_rev6 (f : unit -> 'a) : 'a =
-  let saved = !multi_granter_audience_rev6 in
-  multi_granter_audience_rev6 := true;
-  Fun.protect ~finally:(fun () -> multi_granter_audience_rev6 := saved) f
-
 (* §5.5 M6 as revision 6 rewrites it: "the root is valid only where `audience` is the
    content hash of the local peer's system/peer, and the local peer has signed". The
    audience MUST be a member of `signers`. [?local_hash] is the local system/peer's
@@ -1155,16 +1144,12 @@ let audience_is_local ?local_hash ~local_peer ~resolve_fn (mg : multi_granter) :
           | Some e -> String.equal e.Model.typ "system/peer" && Identity.peer_id_of e = Some local_peer
           | None -> false)
 
-(* [local_member] -- the member of [mg.signers] that IS the local peer, or None (M6
-   fails). Switch on: the `audience`, when [audience_is_local]. Switch off: the signer
-   whose system/peer derives (§7.4) to [local_peer]; `audience` is never read. *)
+(* [local_member] -- the member of [mg.signers] that IS the local peer: the `audience`,
+   when [audience_is_local]; otherwise None and M6 fails. Revision 6's rule is the only
+   behaviour (2026-10-11: the MULTI_GRANTER_AUDIENCE_REV6 switch, which held it off and
+   found the local member by deriving each signer's peer_id instead, is deleted). *)
 let local_member ?local_hash ~local_peer ~resolve_fn (mg : multi_granter) : string option =
-  if !multi_granter_audience_rev6 then
-    if audience_is_local ?local_hash ~local_peer ~resolve_fn mg then mg.audience else None
-  else
-    List.find_opt
-      (fun s -> Option.bind (resolve_fn s) Identity.peer_id_of = Some local_peer)
-      mg.signers
+  if audience_is_local ?local_hash ~local_peer ~resolve_fn mg then mg.audience else None
 
 (* The M3 structure: root-only; a real quorum (n >= 2); a usable threshold
    (2 <= threshold <= n); distinct signers. *)
@@ -1183,39 +1168,27 @@ let multisig_structure_ok (cap : Model.entity) (mg : multi_granter) : bool =
 
    WHAT IS NOT HERE (rev 5/6): temporal validity (the chain walk asks S-8's predicate
    of every link, the root included, so expiry answers its own code) and the
-   withdrawn / revoked-key count (S-7: "revocation and key revocation are one count";
-   [is_revoked] asks it, so a withdrawal-killed root answers capability_revoked).
-
-   [~case_b:true] is the case-(b) revoke's reading of "verifies to this peer by
-   signature and root" (S-7): NOT grantee resolution either. *)
-let verify_multisig_root ?(case_b = false) ?local_hash ~local_peer ~resolve_fn
+   revoked-key count (S-9: "the key's signature is one count against threshold";
+   [is_revoked] asks it, so a root a revoked key leaves below threshold answers
+   capability_revoked). *)
+let verify_multisig_root ?local_hash ~local_peer ~resolve_fn
     (cap : Model.entity) (mg : multi_granter) (included : (string * Model.entity) list) : bool =
   multisig_structure_ok cap mg
   && (match local_member ?local_hash ~local_peer ~resolve_fn mg with
       | None -> false
       | Some lm ->
-  (case_b
-      || (match Model.bytes_field cap "grantee" with Some gh -> resolve_fn gh <> None | None -> false))
+  (match Model.bytes_field cap "grantee" with Some gh -> resolve_fn gh <> None | None -> false)
   && (let valid = verifying_signers ~resolve_fn cap mg included in
-      (* "and the local peer has signed" ([lm] is the audience when the switch is on). *)
+      (* "and the local peer has signed" ([lm] is the audience). *)
       List.exists (hash_equals lm) valid
       && Int64.compare (Int64.of_int (List.length valid)) mg.threshold >= 0))
 
-(* Withdrawals (post-0.8.3.25 rev 4, S-7 "A multi-granter root"): a constituent of a
-   multi-granter root withdraws its OWN signature at
-   withdrawals/{hex root}/{hex signer's system/peer}, under this peer -- the same hex
-   convention as the revocation markers. Grow-only, written only by [revoke]. *)
-let withdrawal_path ~local_peer ~(root : string) ~(signer : string) : string =
-  "/" ^ local_peer ^ "/system/capability/withdrawals/" ^ Model.hex root ^ "/" ^ Model.hex signer
-
-let withdrawal_exists ~local_peer ~store ~root ~signer : bool =
-  Store.get_at store ~path:(withdrawal_path ~local_peer ~root ~signer) <> None
-
 (* ── S-9: the key-revocation state the chain checks read ────────────────────────
-   system/peer/revocations/{hex(peer)} (a bound revocation; grow-only) and
-   system/peer/deny/{hex(peer)} (the operator's deny entry). The peer's bounded cache of
-   floor-only revocations is NOT here -- it is the peer's private state, and the peer
-   passes a [key_revoked] that consults it too (Peer.key_revoked_for). *)
+   system/peer/revocations/{hex(peer)} (a bound revocation) and
+   system/peer/deny/{hex(peer)} (a deny entry, written by a caller whose token covers
+   system/peer/deny/). A revocation CARRIED in a request's `included` is not here: it
+   denies the key for that request only, and the peer passes a [key_revoked] that
+   consults it (Peer.key_revoked_for). *)
 let peer_revocation_path ~local_peer (peer_h : string) : string =
   "/" ^ local_peer ^ "/system/peer/revocations/" ^ Model.hex peer_h
 
@@ -1223,11 +1196,13 @@ let peer_deny_path ~local_peer (peer_h : string) : string =
   "/" ^ local_peer ^ "/system/peer/deny/" ^ Model.hex peer_h
 
 (* [`Revoked]: a revocation bound, or a deny entry without `before`. [`Denied_before b]:
-   a deny entry with `before`. A binding at the deny path that is not a system/peer/deny
-   naming that key is not a deny entry. *)
+   a deny entry with `before`. A binding at either path that is not that kind of entity
+   naming that key is not one -- a deletion marker a covering token wrote there
+   un-revokes, which is what that token grants (revision 11 deletes the reservation). *)
 let key_status_in_store ~local_peer ~store (peer_h : string) : [ `Revoked | `Denied_before of int64 | `Clear ] =
-  if Store.get_at store ~path:(peer_revocation_path ~local_peer peer_h) <> None then `Revoked
-  else
+  match Store.get_at store ~path:(peer_revocation_path ~local_peer peer_h) with
+  | Some r when String.equal r.Model.typ "system/peer/revocation" && Model.bytes_field r "peer" = Some peer_h -> `Revoked
+  | _ ->
     match Store.get_at store ~path:(peer_deny_path ~local_peer peer_h) with
     | Some d when String.equal d.Model.typ "system/peer/deny" && Model.bytes_field d "peer" = Some peer_h -> (
         match Model.uint_field d "before" with None -> `Revoked | Some b -> `Denied_before b)
@@ -1247,15 +1222,11 @@ let default_key_revoked ~local_peer ~store (peer_h : string) ~(stamp : int64 opt
   revokes_stamp (key_status_in_store ~local_peer ~store peer_h) ~stamp
 
 (* [live_signers]: the verifying signers of a multi-granter root whose signature still
-   COUNTS -- not withdrawn (S-7) and not by a revoked key (S-9: "the key's signature is
-   one count against threshold"). *)
-let live_signers ~key_revoked ~local_peer ~store ~resolve_fn (cap : Model.entity) (mg : multi_granter) included =
+   COUNTS -- not by a revoked key (S-9: "the key's signature is one count against
+   threshold"). A root stays valid while at least `threshold` of these remain. *)
+let live_signers ~key_revoked ~resolve_fn (cap : Model.entity) (mg : multi_granter) included =
   let stamp = Model.uint_field cap "created_at" in
-  List.filter
-    (fun s ->
-      (not (withdrawal_exists ~local_peer ~store ~root:cap.Model.hash ~signer:s))
-      && not (key_revoked s ~stamp))
-    (verifying_signers ~resolve_fn cap mg included)
+  List.filter (fun s -> not (key_revoked s ~stamp)) (verifying_signers ~resolve_fn cap mg included)
 
 (* ── §5.5 verify_capability_chain, with S-8's codes ─────────────────────────────
    [chain_verdict] is the chain walk WITHOUT revocation, answering which 403 a failure
@@ -1265,6 +1236,19 @@ let live_signers ~key_revoked ~local_peer ~store ~resolve_fn (cap : Model.entity
    wins because no remedy of time cures it. [verify_capability_chain] is
    [chain_verdict = Chain_ok], kept for every caller that needs only allow/deny. *)
 type chain_verdict = Chain_ok | Chain_denied | Chain_expired | Chain_not_yet_valid
+
+(* A WELL-FORMED system/hash (B5): a minimal varint format code this peer knows the
+   digest length of (0x00 SHA-256, 0x01 SHA-384), exactly that many digest bytes, and
+   not all zero. Anything else is "absent, zero or not a well-formed hash" -- the 401
+   unresolvable_grantee arm. *)
+let well_formed_hash (h : string) : bool =
+  match Varint.decode h 0 with
+  | exception _ -> false
+  | code, n -> (
+      let digest = match code with 0x00 -> Some 32 | 0x01 -> Some 48 | _ -> None in
+      match digest with
+      | Some d -> String.length h = n + d && not (String.for_all (fun c -> c = '\000') h)
+      | None -> false)
 
 (* verify_capability_chain (§5.5). Single-sig root roots at the local peer; a
    §3.6 M3 multi-sig root (root-only) passes k-of-n quorum via
@@ -1307,6 +1291,7 @@ let chain_verdict ?root_peer ?local_hash ~local_peer ~store (capability : Model.
       else begin
         let n = List.length chain in
         let ok = ref true in
+        let future = ref false in
         List.iteri
           (fun i current ->
             if !ok then begin
@@ -1325,9 +1310,14 @@ let chain_verdict ?root_peer ?local_hash ~local_peer ~store (capability : Model.
                         if not (signer_ok && Identity.verify_signature sgn granter) then ok := false
                     | _ -> ok := false)
                | None -> ok := false);
+              (* B5 (rev 8, kept): an absent, zero or malformed grantee is 401
+                 unresolvable_grantee; a WELL-FORMED one that does not resolve through the
+                 request's view denies the link (the leaf's was already matched with the
+                 author, by hash, in [verify_request]; a non-leaf grantee is its child's
+                 granter, which the child's signature needs anyway). *)
               (match Model.bytes_field current "grantee" with
-               | Some gh -> if resolve_fn gh = None then raise Unresolvable_grantee
-               | None -> raise Unresolvable_grantee);
+               | Some gh when well_formed_hash gh -> if resolve_fn gh = None then ok := false
+               | _ -> raise Unresolvable_grantee);
               (* CAP-6a FIRST (§6.2, 0.8.1): a PRESENT but unrepresentable temporal
                  field is malformed -- [Model.uint_field] would read it as absent. *)
               if not (temporal_fields_representable current) then ok := false;
@@ -1342,9 +1332,11 @@ let chain_verdict ?root_peer ?local_hash ~local_peer ~store (capability : Model.
                       (match Model.bytes_field parent "grantee", Model.bytes_field current "granter" with
                        | Some pg, Some cg -> hash_equals pg cg | _ -> false)
                       && is_attenuated ~local_peer ~child_peer ~parent_peer current parent
-                      && created_at_not_future ~f current
                       && check_delegation_caveats ~f ~parent ~child:current ~depth:i in
-                    if not link_ok then ok := false
+                    if not link_ok then ok := false;
+                    (* B6 (rev 7 G-2): a FUTURE-DATED link is the predicate's not-yet-valid
+                       arm, answered at the validity step -- not a chain failure. *)
+                    if not (created_at_not_future ~f current) then future := true
                 | _ -> ok := false
               end
              end
@@ -1355,7 +1347,7 @@ let chain_verdict ?root_peer ?local_hash ~local_peer ~store (capability : Model.
           (* S-8 on every link, the root included. *)
           let ts = List.map temporal_now chain in
           if List.mem `Expired ts then Chain_expired
-          else if List.mem `Not_yet_valid ts then Chain_not_yet_valid
+          else if !future || List.mem `Not_yet_valid ts then Chain_not_yet_valid
           else Chain_ok
       end
 
@@ -1370,34 +1362,21 @@ let verify_capability_chain ?root_peer ?local_hash ~local_peer ~store (capabilit
 let revocation_marker_path ~local_peer (h : string) : string =
   "/" ^ local_peer ^ "/system/capability/revocations/" ^ Model.hex h
 
+(* A MARKER is a system/capability/revocation naming that token. Anything else bound at
+   the path -- a deletion marker a covering token wrote, say -- is not one: revision 11
+   deletes the reservation, so writes there are governed by the ordinary capability
+   check, and un-revoking is what a token covering that path grants. *)
 let revocation_marker_exists ~local_peer ~store (h : string) : bool =
-  Store.get_at store ~path:(revocation_marker_path ~local_peer h) <> None
+  match Store.get_at store ~path:(revocation_marker_path ~local_peer h) with
+  | Some m -> String.equal m.Model.typ "system/capability/revocation" && Model.bytes_field m "token" = Some h
+  | None -> false
 
-(* [in_revocation_subtree] -- does a canonical path lie in a GROW-ONLY set? The subtree
-   itself or anything below it; a sibling that merely shares the prefix
-   ([.../revocationsX]) is NOT inside. Rev 4/5/6 reserve, through this ONE predicate:
-   system/capability/revocations/ and withdrawals/ (written only by revoke) and
-   system/peer/revocations/ and successions/ (S-9 / S-14). The tree handler's guard and
-   unregister's both ask it. A NEW verified peer revocation is the one bind the tree
-   handler admits under it ([in_peer_revocation_subtree], peer.ml). *)
-let under_dir ~(dir : string) (path : string) = String.equal path dir || starts_with ~prefix:(dir ^ "/") path
-
-let in_peer_revocation_subtree ~local_peer (path : string) : bool =
-  under_dir ~dir:("/" ^ local_peer ^ "/system/peer/revocations") path
-
-let in_revocation_subtree ~local_peer (path : string) : bool =
-  under_dir ~dir:("/" ^ local_peer ^ "/system/capability/revocations") path
-  || under_dir ~dir:("/" ^ local_peer ^ "/system/capability/withdrawals") path
-  || in_peer_revocation_subtree ~local_peer path
-  || under_dir ~dir:("/" ^ local_peer ^ "/system/peer/successions") path
-
-(* is_revoked (§5.1) as post-0.8.3.25 rev 3-6 S-7 / S-9 restate it: a chain is revoked
-   if ANY link carries a marker, or any_key_revoked(link): every granter and the grantee
-   (S-9), and for a multi-granter root fewer than `threshold` live, unwithdrawn
-   signatures by unrevoked keys (rev 4). A link that does not resolve is revoked (fail
-   closed), and so is a cycle. [key_revoked] answers whether a key's state revokes a
-   link stamped with its created_at; the default reads the tree only, the peer adds its
-   bounded cache. *)
+(* is_revoked (§5.1) as S-7 / S-9 restate it: a chain is revoked if ANY link carries a
+   marker, or any_key_revoked(link): every granter and the grantee (S-9), and for a
+   multi-granter root fewer than `threshold` verifying signatures by unrevoked keys. A
+   link that does not resolve is revoked (fail closed), and so is a cycle. [key_revoked]
+   answers whether a key's state revokes a link stamped with its created_at; the
+   default reads the tree only, the peer adds the revocations the request carries. *)
 let is_revoked ?key_revoked ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : bool =
   let key_revoked = match key_revoked with Some f -> f | None -> default_key_revoked ~local_peer ~store in
@@ -1410,7 +1389,7 @@ let is_revoked ?key_revoked ~local_peer ~store (capability : Model.entity)
     match multi_granter_of_entity link with
     | Some mg ->
         Int64.compare
-          (Int64.of_int (List.length (live_signers ~key_revoked ~local_peer ~store ~resolve_fn link mg included)))
+          (Int64.of_int (List.length (live_signers ~key_revoked ~resolve_fn link mg included)))
           mg.threshold
         < 0
     | None -> ( match Model.bytes_field link "granter" with Some g -> kr g | None -> false)
@@ -1429,174 +1408,16 @@ let is_revoked ?key_revoked ~local_peer ~store (capability : Model.entity)
   in
   walk [] capability
 
-(* ── S-7 rev 6: a group the local peer holds ─────────────────────────────────────
-   A `system/capability/multi-granter` entity {signers sorted bytewise ascending,
-   threshold}, bound at system/capability/multi-granters/{hex(content_hash)}. A root's
-   group is found by sorting its signers, hashing {signers, threshold} as that entity,
-   and one lookup -- and the hash BOUND there must equal the computed one (a binding
-   under the right key with different content is not the group). *)
-let group_entity_of (mg : multi_granter) : Model.entity =
-  Model.make ~typ:"system/capability/multi-granter"
-    (Cbor.Map
-       [ (Cbor.Text "signers", Cbor.Array (List.map (fun s -> Cbor.Bytes s) (List.sort String.compare mg.signers)));
-         (Cbor.Text "threshold", Cbor.Uint mg.threshold) ])
-
-let group_path ~local_peer (group_hash : string) : string =
-  "/" ^ local_peer ^ "/system/capability/multi-granters/" ^ Model.hex group_hash
-
-let group_held ~local_peer ~store (mg : multi_granter) : bool =
-  let e = group_entity_of mg in
-  match Store.hash_at store ~path:(group_path ~local_peer e.Model.hash) with
-  | Some bound -> hash_equals bound e.Model.hash
-  | None -> false
-
-(* ── S-7 case (b), carried as the target (post-0.8.3.25 rev 4-6) ──────────────────
-
-   §3.2 requires `capability` on every non-connect EXECUTE. In a case-(b) revoke it IS
-   the target ([params.token]), and the chain step checks a different predicate for it:
-
-     (i)  the target's chain verifies to this peer BY SIGNATURE AND ROOT
-          ([case_b_chain_verifies]) -- every link signed by its granter, each link's
-          granter its parent's grantee, the root rooted here. NOT expiry and NOT
-          revocation; attenuation and caveats are not read either.
-     (ii) the author is the granter of a link at or above the target, giving
-          [Case_b_marker] (charged to the chain's ROOT GRANTEE, rev 5); or the target IS
-          a multi-granter root and the author is one of its signers with a verifying
-          signature on it, giving [Case_b_withdraw].
-
-   A WITHDRAWAL (rev 5/6) is accepted when the root's `audience` is the local peer, the
-   author is in `signers`, and the author's own signature on the root verifies; then
-     - the root VALID HERE (M6: the local peer signed, and `threshold` live --
-       unwithdrawn, unrevoked-key -- signatures verify): charged to the root grantee;
-     - otherwise PRE-THRESHOLD: accepted only when the local peer HOLDS the root's group,
-       and charged to the withdrawing constituent.
-   READING (reported upstream): "pre-threshold" is decided by whether the root is valid
-   HERE, never by a bare signature count -- a root `threshold` OTHER constituents signed
-   and the local peer did not is not valid here, so its withdrawal needs the held group
-   and is charged to the constituent.
-   A revoke authored by the root's `audience` (the local peer's own key) with
-   `capability` = the root is case (a) (rev 5). A constituent's revoke of a link BELOW
-   the root is [Case_b_deny] (rev 5: a constituent is a granter only to withdraw).
-
-   A request for which this answers [Case_b_deny] is case (a) on that same capability
-   (Q-31, rev 5). *)
-type case_b = Case_b_marker | Case_b_withdraw | Case_b_deny
-
-let revoke_target_is_capability (exec : Model.entity) : bool =
-  let params = try Option.map Model.of_cbor (Model.field exec "params") with _ -> None in
-  match Model.bytes_field exec "capability", Option.bind params (fun p -> Model.bytes_field p "token") with
-  | Some c, Some t -> hash_equals c t
-  | _ -> false
-
-let case_b_chain_verifies ?local_hash ~local_peer ~resolve_fn (target : Model.entity)
-    (included : (string * Model.entity) list) : Model.entity list option =
+(* [chain_earliest_expiry] -- B4 (S-7, restated by revision 11): a marker's
+   expires_at is the earliest expires_at on the target's chain WHEN THAT CHAIN RESOLVES
+   HERE (through the request's view, to its root); otherwise it is absent and the marker
+   is permanent. Until 2026-10-11 a chain that stopped resolving part-way answered the
+   minimum over the links it had walked -- a lifetime for a record whose chain was never
+   seen whole. *)
+let chain_earliest_expiry ~resolve_fn (target : Model.entity) : int64 option =
   match collect_chain target ~resolve_fn with
   | Error _ -> None
-  | Ok chain ->
-      let n = List.length chain in
-      let root = List.nth chain (n - 1) in
-      let root_ok =
-        match multi_granter_of_entity root with
-        | Some mg -> verify_multisig_root ~case_b:true ?local_hash ~local_peer ~resolve_fn root mg included
-        | None -> (
-            match Model.bytes_field root "granter" with
-            | Some gh -> (match resolve_fn gh with Some g -> Identity.peer_id_of g = Some local_peer | None -> false)
-            | None -> false)
-      in
-      let link_ok i (current : Model.entity) =
-        if is_multisig current then i = n - 1
-        else
-          (match Model.bytes_field current "granter" with
-           | Some gh -> (
-               match find_signature ~target:current.Model.hash included, resolve_fn gh with
-               | Some sgn, Some granter ->
-                   (match Model.bytes_field sgn "signer" with Some s -> hash_equals s gh | None -> false)
-                   && Identity.verify_signature sgn granter
-               | _ -> false)
-           | None -> false)
-          && (i = n - 1
-              ||
-              let parent = List.nth chain (i + 1) in
-              match Model.bytes_field parent "grantee", Model.bytes_field current "granter" with
-              | Some pg, Some cg -> hash_equals pg cg
-              | _ -> false)
-      in
-      if root_ok && List.for_all Fun.id (List.mapi link_ok chain) then Some chain else None
-
-(* [case_b_classify] answers the case and the CHARGED PARTY (rev 5/6 quota): the chain's
-   root grantee for a marker and for a withdrawal from a root valid here; the
-   withdrawing constituent for a pre-threshold withdrawal. *)
-let case_b_classify ?local_hash ?key_revoked ~local_peer ~store (exec : Model.entity)
-    (included : (string * Model.entity) list) : case_b * string option =
-  let key_revoked = match key_revoked with Some f -> f | None -> default_key_revoked ~local_peer ~store in
-  let params = try Option.map Model.of_cbor (Model.field exec "params") with _ -> None in
-  match Model.bytes_field exec "author", Option.bind params (fun p -> Model.bytes_field p "token") with
-  | Some author, Some token_h -> (
-      let resolve_fn = resolve included store in
-      match resolve_fn token_h with
-      | None -> (Case_b_deny, None)
-      | Some target -> (
-          match multi_granter_of_entity target with
-          | Some mg ->
-              (* The target is a multi-granter root: a constituent's withdrawal. *)
-              let lm = local_member ?local_hash ~local_peer ~resolve_fn mg in
-              let structural =
-                multisig_structure_ok target mg
-                && (match lm with Some m -> not (hash_equals m author) | None -> false)
-                && List.exists (hash_equals author) mg.signers
-                && List.exists (hash_equals author) (verifying_signers ~resolve_fn target mg included)
-              in
-              if not structural then (Case_b_deny, None)
-              else
-                let valid_here =
-                  (match lm with
-                   | Some m -> List.exists (hash_equals m) (verifying_signers ~resolve_fn target mg included)
-                   | None -> false)
-                  && Int64.compare
-                       (Int64.of_int (List.length (live_signers ~key_revoked ~local_peer ~store ~resolve_fn target mg included)))
-                       mg.threshold
-                     >= 0
-                in
-                (* A withdrawal the author already made changes nothing (grow-only, 200,
-                   no charge): it is answered as one, whatever the count now says --
-                   otherwise the author's own withdrawal would turn its repeat into a
-                   pre-threshold request. *)
-                if withdrawal_exists ~local_peer ~store ~root:target.Model.hash ~signer:author then
-                  (Case_b_withdraw, None)
-                else if valid_here then (Case_b_withdraw, Model.bytes_field target "grantee")
-                else if group_held ~local_peer ~store mg then (Case_b_withdraw, Some author)
-                else (Case_b_deny, None)
-          | None -> (
-              match case_b_chain_verifies ?local_hash ~local_peer ~resolve_fn target included with
-              | None -> (Case_b_deny, None)
-              | Some chain ->
-                  if List.exists
-                       (fun link ->
-                         match Model.bytes_field link "granter" with
-                         | Some g -> hash_equals g author
-                         | None -> false)       (* a multi-granter root's signers are not granters of links below it *)
-                       chain
-                  then (Case_b_marker, Model.bytes_field (List.nth chain (List.length chain - 1)) "grantee")
-                  else (Case_b_deny, None))))
-  | _ -> (Case_b_deny, None)
-
-let case_b_decide ?local_hash ?key_revoked ~local_peer ~store (exec : Model.entity)
-    (included : (string * Model.entity) list) : case_b =
-  fst (case_b_classify ?local_hash ?key_revoked ~local_peer ~store exec included)
-
-(* [chain_earliest_expiry] -- S-7 rev 5: "a marker's expires_at is the earliest
-   expires_at on the target's chain (absent only if no link has one)". Walks what
-   resolves, from the target to the root. *)
-let chain_earliest_expiry ~resolve_fn (target : Model.entity) : int64 option =
-  let rec go acc depth (cur : Model.entity) =
-    let acc = min_defined [ acc; Model.uint_field cur "expires_at" ] in
-    if depth > 64 then acc
-    else
-      match Model.bytes_field cur "parent" with
-      | None -> acc
-      | Some ph -> ( match resolve_fn ph with Some p -> go acc (depth + 1) p | None -> acc)
-  in
-  go None 0 target
+  | Ok chain -> min_defined (List.map (fun l -> Model.uint_field l "expires_at") chain)
 
 (* verify_request (§5.2) returns the verdict the dispatcher maps:
      - authentication-class failures -> 401;
@@ -1610,7 +1431,7 @@ let chain_earliest_expiry ~resolve_fn (target : Model.entity) : int64 option =
    [Unresolvable_grantee] is raised through (-> 401 per §5.5 carve-out). *)
 type req_verdict = Req_allow | Req_authn_fail | Req_authz_deny | Req_chain_too_deep | Req_expired | Req_not_yet_valid
 
-let verify_request ?(case_b = false) ?local_hash ?key_revoked ~local_peer ~store (env : Model.envelope) : req_verdict =
+let verify_request ?local_hash ~local_peer ~store (env : Model.envelope) : req_verdict =
   let exec = env.root in
   let included = env.included in
   match find_signature ~target:exec.hash included with
@@ -1631,20 +1452,24 @@ let verify_request ?(case_b = false) ?local_hash ?key_revoked ~local_peer ~store
               | None -> Req_authz_deny
               | Some capability ->
                   if chain_exceeds_depth ~store capability included then Req_chain_too_deep
-                  else if case_b then
-                    (if case_b_decide ?local_hash ?key_revoked ~local_peer ~store exec included = Case_b_deny then Req_authz_deny
-                     else Req_allow)
                   else
-                  (match chain_verdict ?local_hash ~local_peer ~store capability included with
-                   | Chain_denied -> Req_authz_deny
-                   | v ->
-                       let grantee_ok = match Model.bytes_field capability "grantee", author_h with
-                         | Some g, Some a -> hash_equals g a | _ -> false in
-                       if not grantee_ok then Req_authz_deny
-                       else match v with
-                         | Chain_expired -> Req_expired
-                         | Chain_not_yet_valid -> Req_not_yet_valid
-                         | _ -> Req_allow)
+                    (* B5 (rev 8, kept by revision 11): the LEAF's grantee is compared with
+                       the author BY HASH before anything is resolved. A well-formed grantee
+                       that is not the author is 403 capability_denied, with no resolution
+                       attempted; an absent, zero or malformed one is 401
+                       unresolvable_grantee. (A multi-granter root's grantee is a plain hash
+                       too.) Resolution-first made the code depend on whether some other
+                       party's identity happened to be carried. *)
+                    match Model.bytes_field capability "grantee", author_h with
+                    | Some g, _ when not (well_formed_hash g) -> raise Unresolvable_grantee
+                    | None, _ -> raise Unresolvable_grantee
+                    | Some g, Some a when not (hash_equals g a) -> Req_authz_deny
+                    | _ -> (
+                        match chain_verdict ?local_hash ~local_peer ~store capability included with
+                        | Chain_denied -> Req_authz_deny
+                        | Chain_expired -> Req_expired
+                        | Chain_not_yet_valid -> Req_not_yet_valid
+                        | Chain_ok -> Req_allow)
 
 (* ── §1.4 PD-2: outbound sub-dispatch authorization ───────────────────────── *)
 

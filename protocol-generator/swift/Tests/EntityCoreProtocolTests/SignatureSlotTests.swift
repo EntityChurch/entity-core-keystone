@@ -4,9 +4,10 @@
 // invariant pointer is landed §3.5's `/{signer}/system/signature/{hex(target)}`, keyed
 // by SIGNER. A refused bind through `tree:put` answers 403 `permission_denied`.
 //
-// The choke point is `Store.bind` — every tree write in this peer (envelope ingest,
-// tree:put, register, bootstrap, revoke's bindIfAbsent*) passes through it, so the rule
-// is enforced once, inside the actor step that writes.
+// The choke point is `Store.bind` — every tree write in this peer (tree:put and the
+// signatures it carries over the entity it binds, register, bootstrap, revoke's
+// bindIfAbsent) passes through it, so the rule is enforced once, inside the actor step
+// that writes.
 //
 // Every wire row is driven through `dispatch` on an established connection (the
 // handshake binds the caller's system/peer, which is how the signer resolves).
@@ -120,20 +121,21 @@ final class SignatureSlotTests: XCTestCase {
         do { let v = await peer.store.hashAt(path: s); XCTAssertEqual(v, genuine.hash) }
     }
 
-    // The same sequence through §6.5 envelope ingest of `included` signatures.
-    // BEFORE: the junk bound first and the genuine one was SUPPRESSED (first-come guard).
-    func testJunkGenuineJunkThroughIngest() async throws {
+    // The same sequence through D8's one exception (rev-11 M1 round): a tree:put binds the
+    // verified signatures its `included` carries over THE ENTITY IT BINDS. (The §6.5
+    // envelope-ingest path this row drove until 2026-10-11 is deleted — carriage is the
+    // request's view only.)
+    func testJunkGenuineJunkThroughPutCarriage() async throws {
         let peer = try await Peer(seed: localSeed)
-        let t = try target("ingest")
+        let t = try target("carried")
         let s = slot(x, t.hash)
         let genuine = try sig(t.hash, signer: x), bad = try junk(t.hash, signer: x)
         func carry(_ e: BuiltEntity, _ tag: String) async throws {
-            let root = try Model.make(type: "primitive/any", fields: [("carrier", .text(tag))])
-            await peer.ingestSignatures(Envelope(root: root.entity, included: [
-                HashKey(x.peerEntity.hash): x.peerEntity.entity, HashKey(e.hash): e.entity]))
+            await peer.bindCarriedSignatures(over: t.hash, included: [
+                HashKey(x.peerEntity.hash): x.peerEntity.entity, HashKey(e.hash): e.entity])
         }
         try await carry(bad, "1")
-        do { let v = await peer.store.isBound(path: s); XCTAssertFalse(v, "ingest does not bind a signature that does not verify") }
+        do { let v = await peer.store.isBound(path: s); XCTAssertFalse(v, "a carried signature that does not verify is not bound") }
         try await carry(genuine, "2")
         do { let v = await peer.store.hashAt(path: s); XCTAssertEqual(v, genuine.hash, "the genuine signature is bound after the junk") }
         try await carry(bad, "3")

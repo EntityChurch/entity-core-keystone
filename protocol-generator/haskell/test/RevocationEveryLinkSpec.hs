@@ -14,33 +14,26 @@
 -- PASS, revocation_marker_delete_refused FAIL. 'isRevoked' read only the presented
 -- token and the root; tree put bound anything under revocations/.
 --
--- PLANTS (run 2026-10-06, each in its own scratch copy under
--- output/scratch/plant-s7-haskell/<R>/, never the real tree; all four redden this
--- file, 547 examples each):
+-- PLANTS (run 2026-10-06; R2-R4 retired with what they planted in, M1 round
+-- 2026-10-11):
 --   R1 'isRevoked' checks only the presented token and the root (the pre-S-7 body)
 --      → 2 failures: "a marker on the intermediate link l1 …" and "a link that does
 --      not resolve reads as revoked …"
---   R2 drop the 'inRevocationSubtree' guard in tree put → 1 failure: "tree put into
---      the revocation set is 403 permission_denied …". Go's file cannot catch R2
---      (it never drives tree put); this one drives it through 'dispatch', so here
---      it is caught in-process as well as by the oracle's
---      revocation_marker_delete_refused
---   (R3/R4 named 'granterMayRevoke', replaced at rev 4 by 'caseBRevoke'; same table)
---   R3 'granterMayRevoke' returns False → 4 failures: the table's three True rows
---      and "a granter revokes its own link through dispatch …"
---   R4 'granterMayRevoke' matches the grantee as well → 2 failures: the table's
---      "Y is l1's grantee …" and "Z is l2's grantee …" rows
+--
+-- M1 ROUND (2026-10-11, keystone's revision-11 analysis): the grow-only
+-- reservation (D6) and case (b) (D2) are deleted. A tree put under revocations/ is
+-- an ordinary authorized write; a granter with no revoke capability cannot revoke
+-- the link it gave (landed §6.2: "no carve-out, no granter-identity check"). The
+-- subtree-predicate row and the six-row caseBRevoke table are deleted with what
+-- they tested; the two dispatch rows are inverted, each RED against the rev-6 build.
 module RevocationEveryLinkSpec (spec) where
 
 import qualified Data.ByteString as BS
-import Data.Maybe (isJust)
 import Data.Word (Word8)
 import Test.Hspec
 
 import EntityCore.Capability
   ( Verdict (..)
-  , caseBRevoke
-  , inRevocationSubtree
   , isRevoked
   , revocationMarkerPath
   , verifyCapabilityChain
@@ -121,12 +114,6 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
     -- A resolver that answers every parent with l1 itself: l1 → l1 is a cycle.
     isRevoked (markedAt []) (const (Just l1)) l1 `shouldBe` True
 
-  it "the subtree predicate covers the subtree and below, not a sibling sharing the prefix" $ do
-    let lp = idPeerId local
-    inRevocationSubtree lp (revocationMarkerPath lp (entHash l1)) `shouldBe` True
-    inRevocationSubtree lp ("/" <> lp <> "/system/capability/revocations") `shouldBe` True
-    inRevocationSubtree lp ("/" <> lp <> "/system/capability/revocationsX") `shouldBe` False
-
   it "revoke binds a marker carrying revoked_by and expires_at, and never overwrites one" $ do
     h <- newH False
     let store = peerStore (hPeer h)
@@ -139,6 +126,8 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
     Just marker <- Store.getAt store path
     bytesField marker "revoked_by" `shouldBe` Just (idIdentityHash (hClient h))
     uintField marker "expires_at" `shouldBe` Just 4242
+    -- D1: no charged_to on any marker.
+    field marker "charged_to" `shouldBe` Nothing
     -- A second revoke of an already-marked token: 200, the marker unchanged.
     let other = makeEntity "system/capability/token" (VMap [(VText "grants", VArray [])])
         otherPath = revocationMarkerPath (peerLocal (hPeer h)) (entHash other)
@@ -148,38 +137,26 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
     rStatus r2 `shouldBe` 200
     Store.hashAt store otherPath `shouldReturn` Just (entHash preBound)
 
-  it "tree put into the revocation set is 403 permission_denied; a prefix-sharing sibling is not refused" $ do
+  -- D6 (M1 round): RED against the rev-6 build, which answered the covered put 403
+  -- permission_denied for every caller.
+  it "tree put into the revocation set is an ordinary authorized write: covered -> 200, not covered -> 403 capability_denied" $ do
     h <- newH False
-    let putCap = grantOf ["system/tree"] ["put"] ["*", "/*/*"]
-        e = makeEntity "primitive/any" (VMap [(VText "v", VUInt 1)])
+    let e = makeEntity "primitive/any" (VMap [(VText "v", VUInt 1)])
         params = makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor e)])
-        putAt rel = call h [putCap] "system/tree" "put" params (Just (treeGetResource [rel] []))
-    r <- putAt ("system/capability/revocations/" <> hexOf (entHash e))
-    (rStatus r, rCode r) `shouldBe` (403, Just "permission_denied")
-    r' <- putAt "system/capability/revocationsX"
-    rStatus r' `shouldBe` 200
+        rel = "system/capability/revocations/" <> hexOf (entHash e)
+        putAt cap = call h [cap] "system/tree" "put" params (Just (treeGetResource [rel] []))
+    r <- putAt (grantOf ["system/tree"] ["put"] ["*", "/*/*"])
+    (rStatus r, rCode r) `shouldBe` (200, Nothing)
+    Store.hashAt (peerStore (hPeer h)) (relPath h rel) `shouldReturn` Just (entHash e)
+    h2 <- newH False
+    r' <- call h2 [grantOf ["system/tree"] ["put"] ["system/other/*"]] "system/tree" "put" params (Just (treeGetResource [rel] []))
+    (rStatus r', rCode r') `shouldBe` (403, Just "capability_denied")
+    Store.hashAt (peerStore (hPeer h2)) (relPath h2 rel) `shouldReturn` Nothing
 
-  -- Re-pointed at rev 4 (2026-10-07): 'granterMayRevoke' (which read the target from
-  -- an EXECUTE carrying its own capability) is replaced by 'caseBRevoke', the
-  -- predicate verify_request applies when the capability IS the target. Same table.
-  describe "caseBRevoke (S-7 (b), rev 4: the author is a granter at or above the target)" $
-    mapM_
-      ( \(by, tok, want, why) ->
-          it why $
-            isJust (caseBRevoke (idPeerId local) (resolveIn bundle) bundle (idIdentityHash by) tok) `shouldBe` want
-      )
-      [ (x, l1, True, "X granted l1")
-      , (x, l2, True, "X granted a link above l2")
-      , (y, l2, True, "Y granted l2")
-      , (y, l1, False, "Y is l1's grantee, not a granter at or above it")
-      , (z, l2, False, "Z is l2's grantee and granted nothing")
-      , (z, root, False, "Z granted nothing on root's chain")
-      ]
-
-  -- Re-pointed at rev 4: the granter now presents the TARGET as the capability (case
-  -- (b) is carried as the target). Presenting its own root capability instead is
-  -- case (a) and 403 — RevocationRev4Spec holds that row.
-  it "a granter revokes its own link through dispatch with no revoke capability; a non-granter is 403" $ do
+  -- D2 (M1 round): RED against the rev-6 build, which answered the first call 200
+  -- and bound a marker (case (b)). The granter holds no revoke capability, so
+  -- neither the target nor its own token authorizes it.
+  it "a granter with no revoke capability cannot revoke its own link: presenting the target or its own token -> 403, nothing written" $ do
     h <- newH False
     let cl = hClient h
         w = identOf 0xB4
@@ -193,18 +170,12 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
               , (VText "parent", VBytes (entHash rootTok))
               ]
           )
-        -- A token the client granted nothing on: owner → w directly.
-        unrelated = makeEntity "system/capability/token"
-          ( VMap
-              [ (VText "granter", VBytes (idIdentityHash (hOwner h)))
-              , (VText "grantee", VBytes (idIdentityHash w))
-              , (VText "grants", VArray [grantOf ["system/tree"] ["get"] ["*", "/*/*"]])
-              ]
-          )
-        extra = [link, signEntity cl link, unrelated, signEntity (hOwner h) unrelated, idPeerEntity w]
-    r <- callAs h (link, signEntity cl link) (extra ++ [rootTok, snd rootCap]) "system/capability" "revoke" (revokeParams link) Nothing
-    rStatus r `shouldBe` 200
-    Store.getAt (peerStore (hPeer h)) (revocationMarkerPath (peerLocal (hPeer h)) (entHash link))
-      >>= (`shouldSatisfy` maybe False (const True))
-    r' <- callAs h (unrelated, signEntity (hOwner h) unrelated) extra "system/capability" "revoke" (revokeParams unrelated) Nothing
+        extra = [link, signEntity cl link, idPeerEntity w, rootTok, snd rootCap]
+        markerPath = revocationMarkerPath (peerLocal (hPeer h)) (entHash link)
+    -- The target as the capability: its grantee is w, not the author (B5).
+    r <- callAs h (link, signEntity cl link) extra "system/capability" "revoke" (revokeParams link) Nothing
+    (rStatus r, rCode r) `shouldBe` (403, Just "capability_denied")
+    -- Its own token, which does not cover system/capability:revoke.
+    r' <- callAs h rootCap extra "system/capability" "revoke" (revokeParams link) Nothing
     (rStatus r', rCode r') `shouldBe` (403, Just "capability_denied")
+    Store.hashAt (peerStore (hPeer h)) markerPath `shouldReturn` Nothing

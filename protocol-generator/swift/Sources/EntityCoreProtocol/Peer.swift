@@ -62,25 +62,15 @@ public final class HandlerContext: @unchecked Sendable {
     public let serveBound: [Capability.GrantEntry]?
     /// §6.13b: originate an outbound EXECUTE back over the inbound connection.
     public let outbound: OutboundDispatch?
-    /// S-7: dispatch admitted this `revoke` as CASE (B) (`verifyRequest`'s case-(b)
-    /// predicate held) — its write is a marker or a withdrawal charged to the
-    /// per-revoker quota. `false` for case (a), including a target-carried revoke the
-    /// predicate refused and ordinary verification then authorized (a holder revoking
-    /// its own revoke-capable token).
-    public var revokeCaseB: Bool { caseB != nil }
-    /// The case-(b) decision itself: withdrawal or marker, and the party its write is
-    /// charged to (S-7 rev 5/6). `nil` = case (a).
-    let caseB: Peer.CaseBPlan?
-
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
-         serveBound: [Capability.GrantEntry]?, outbound: OutboundDispatch?, caseB: Peer.CaseBPlan? = nil) {
+         serveBound: [Capability.GrantEntry]?, outbound: OutboundDispatch?) {
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
         self.handlerGrant = handlerGrant; self.serveBound = serveBound
-        self.outbound = outbound; self.caseB = caseB
+        self.outbound = outbound
     }
 }
 
@@ -99,36 +89,14 @@ public actor Peer {
     /// included preservation). Actor-isolated, so no race.
     var pendingIncluded: [BuiltEntity] = []
 
-    /// Post-0.8.3.25 rev 4 S-7, "How case (b) is carried": case-(b) markers and
-    /// withdrawals count against a declared per-revoker quota, past which `revoke` is
-    /// 429 `rate_limited` — one holder of a delegable capability can mint links offline
-    /// without limit, and every marker it then wrote would otherwise be permanent.
-    public static let CASE_B_QUOTA_PER_REVOKER = 1024
-    var caseBQuotaPerRevoker = Peer.CASE_B_QUOTA_PER_REVOKER
-    public static let CHAIN_QUOTA_PER_ROOT_GRANTEE = 4096
-    var chainQuotaPerRootGrantee = Peer.CHAIN_QUOTA_PER_ROOT_GRANTEE
-    /// Rev 6's multi-granter `audience` rule for THIS peer — see
-    /// `Capability.MULTI_GRANTER_AUDIENCE_REV6` (default OFF, held until the oracle sends
-    /// rev 6's `system/hash` audience; flip it at that re-pin). Off: `audience` is not read.
-    let multiGranterAudienceRev6: Bool
-    public static let PEER_REVOCATION_CACHE_SIZE = 4096
-    var peerRevocationCacheSize = Peer.PEER_REVOCATION_CACHE_SIZE
-    /// S-9's bounded cache of floor-only peer revocations (FIFO), consulted wherever
-    /// `system/peer/revocations/` is. Keys are `system/peer` hashes.
-    var revocationCache = Set<HashKey>()
-    var revocationCacheOrder: [HashKey] = []
-    /// The cached revocation entities (with their signatures), kept so one can be BOUND
-    /// if its key gains authority while cached (S-9).
-    var revocationCacheEntries: [HashKey: (revocation: Entity, signature: Entity, peer: Entity)] = [:]
+    // (Rev-11 M1 round, 2026-10-11: the case-(b) per-revoker quota, the root-grantee
+    // quota, the multi-granter audience switch and the key-revocation cache are DELETED,
+    // with their tests. Each bounded a write a caller could cause without a token; the
+    // token-less writes are gone, so nothing is left to bound.)
+
     /// Live sessions' closers, by connection id (S-9: binding a revocation ends every
     /// session with that key). Registered by the transport.
     var connectionClosers: [Int: @Sendable () async -> Void] = [:]
-
-    /// TEST SEAM: shrink the declared bounds so a test can reach them.
-    func setLimitsForTesting(chainQuota: Int? = nil, revocationCache: Int? = nil) {
-        if let q = chainQuota { chainQuotaPerRootGrantee = q }
-        if let c = revocationCache { peerRevocationCacheSize = c }
-    }
 
     public var localPeerID: String { identity.peerID }
 
@@ -136,23 +104,16 @@ public actor Peer {
     /// the conformant `standard()` policy). `conformanceHandlers` opt-in installs
     /// the §7a `system/validate/*` handlers (OFF by default — `dispatch-outbound`
     /// is a standing dialer never live in production).
-    public init(seed: [UInt8], seedPolicy: SeedPolicy = .standard(), conformanceHandlers: Bool = false,
-                multiGranterAudienceRev6: Bool = Capability.MULTI_GRANTER_AUDIENCE_REV6) async throws {
-        try await self.init(seed: seed, seedPolicy: seedPolicy, conformanceHandlers: conformanceHandlers, restoring: nil,
-                            multiGranterAudienceRev6: multiGranterAudienceRev6)
+    public init(seed: [UInt8], seedPolicy: SeedPolicy = .standard(), conformanceHandlers: Bool = false) async throws {
+        try await self.init(seed: seed, seedPolicy: seedPolicy, conformanceHandlers: conformanceHandlers, restoring: nil)
     }
 
-    init(seed: [UInt8], seedPolicy: SeedPolicy = .standard(), conformanceHandlers: Bool = false, restoring: Store?,
-         multiGranterAudienceRev6: Bool = Capability.MULTI_GRANTER_AUDIENCE_REV6) async throws {
-        self.multiGranterAudienceRev6 = multiGranterAudienceRev6
+    init(seed: [UInt8], seedPolicy: SeedPolicy = .standard(), conformanceHandlers: Bool = false, restoring: Store?) async throws {
         self.identity = try Identity(seed: seed)
         self.store = restoring ?? Store()
         self.seedPolicy = seedPolicy
         self.conformanceHandlers = conformanceHandlers
         try await bootstrap()
-        // S-7 rev 6: the quota counts are private state, rebuilt from `charged_to` in the
-        // grow-only subtrees of the tree this peer starts over.
-        await store.rebuildQuotaCounts()
     }
 
     // MARK: - Bootstrap (§6.9 + §6.9a)
@@ -245,13 +206,15 @@ public actor Peer {
 
     /// A self-issued cap token (granter = grantee = local identity). §6.8 grant
     /// issuance contract: granter is local, signed by local key.
-    private func selfGrant(grants: [CBORValue]) throws(CodecError) -> BuiltEntity {
-        try Model.make(type: "system/capability/token", data: .textMap([
+    private func selfGrant(grants: [CBORValue], ttlMs: UInt64? = nil) throws(CodecError) -> BuiltEntity {
+        var fields: [(String, CBORValue)] = [
             ("grants", .array(grants)),
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(identity.identityHash)),
             ("created_at", .uint(nowMillis())),
-        ]))
+        ]
+        if let t = ttlMs { fields.append(("ttl_ms", .uint(t))) }
+        return try Model.make(type: "system/capability/token", data: .textMap(fields))
     }
 
     /// §6.9a: write the self-owner cap (full scope over /{peer}/*) + the default
@@ -271,7 +234,10 @@ public actor Peer {
             let key = entry.grantee  // "default" | hex | base58; "self" handled above.
             if key == "self" { continue }
             let grantValues = entry.grants.map { $0.toValue() }
-            let cap = try selfGrant(grants: grantValues)
+            // A-49 (rev-11 M1 round, B2): the seed entry's optional `ttl_ms` is written
+            // into the policy entry — landed §3.6's ceiling on what is minted under it, and
+            // the handshake mint's lifetime.
+            let cap = try selfGrant(grants: grantValues, ttlMs: entry.ttlMs)
             await store.bind(path: "/" + p + "/system/capability/policy/" + key, cap.entity)
             let sig = try identity.signatureEntity(target: cap.hash)
             await store.bind(path: "/" + p + "/system/signature/" + Hex.encode(cap.hash), sig.entity)
@@ -363,10 +329,11 @@ public actor Peer {
         let reqID = root.data.textAt("request_id") ?? ""
         let uri = root.data.textAt("uri") ?? ""
         let operation = root.data.textAt("operation") ?? ""
-        // S-9 (rev 5): a `system/peer/revocation` is accepted "in the `included` of any
-        // envelope, including one whose request is then refused" — so FIRST, before any
-        // gate can refuse the request that carries it, connect included.
-        await ingestPeerRevocations(env)
+        // S-9 (rev-11 M1 round, B3): a verified self-revocation carried in `included`
+        // denies that key FOR THIS REQUEST (authenticate 401, an authored request 403, a
+        // chain link it granted or holds revoked) — and is PERSISTED only while something
+        // here depends on the key. Read FIRST, before any gate, connect included.
+        let carried = await takeCarriedRevocations(env)
         let sess = session(connID)
 
         // Connection pre-authorization (§4.2): system/protocol/connect is the sole
@@ -377,7 +344,8 @@ public actor Peer {
         // second hello, 401 invalid_nonce for a replayed authenticate (RT-6) — are
         // the handler's step 3, not a dispatcher pre-emption that would shadow step 2.
         if isConnectPath(uri) {
-            return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess)
+            return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess,
+                                       carriedRevokedKeys: carried)
         }
 
         // §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
@@ -431,8 +399,7 @@ public actor Peer {
 
         // Any other path requires auth (§4.2): reject missing author/capability 403.
         // §5.2 verify_request.
-        let routed = await verifyRequestRouted(env)
-        let revokeCaseB = routed.caseB != nil
+        let routed = await verifyRequestRouted(env, carried: carried)
         switch routed.verdict {
         case .authDeny:
             return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
@@ -446,8 +413,11 @@ public actor Peer {
             break
         }
 
-        // Ingest signatures from envelope.included (§6.5 dispatcher-level).
-        await ingestSignatures(env)
+        // D8 (rev-11 M1 round): NOTHING carried in `included` is written here. It is the
+        // request's view, for this dispatch only. (BEFORE: `ingestSignatures` stored every
+        // carried signature and its signer's `system/peer`, and bound the signature at its
+        // slot — a durable write no token authorized.) The one exception, tree:put binding
+        // the verified signatures carried over the entity it binds, is in the tree handler.
 
         // (The §1.4 address gate that used to sit here has moved ABOVE the verdict —
         // §4.7 0.8.2.6 orders it before authentication. Reaching this line at all means
@@ -484,34 +454,36 @@ public actor Peer {
         let caller: Entity? = cap
         let resourceTarget = Capability.ResourceTarget.from(root.data.mapValue("resource"))
         let handlerPatternRel = patternRelative(resolved.pattern)
-        // Post-0.8.3.25 rev 4 S-7: a case-(b) revoke (its `capability` IS the target AND the
-        // case-(b) predicate held) was decided by that predicate INSTEAD of capability
-        // verification; the target is the link being revoked, not an authority, so no
-        // check_permission runs on it. A target-carried revoke the predicate REFUSED is case
-        // (a) (go 9695805, our Q-31 reading): it was verified as an ordinary chain and gets
-        // check_permission here like any other request. Every other request — a revoke carrying any other
-        // capability included — is check_permission's alone: the rev-3 "fall back to case
-        // (b) after a deny" arm is gone (BEFORE: a narrow non-target capability refused here
-        // was then accepted because its author granted the target).
-        if !revokeCaseB {
-            let granterFrame = (await granterPeerID(of: cap)) ?? localPeerID
-            // S-13 (rev 4): the target handler's declared constraint keys, read from its
-            // stored `system/handler` entity (`constraint_keys`, absent = none). Built-in
-            // handlers are installed without the field, so they declare none.
-            let declared = Set((await store.getAt(path: resolved.pattern))?.data
-                .arrayAt("constraint_keys")?.compactMap { $0.textValue } ?? [])
-            let permitted = Capability.checkPermission(
-                operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
-                resourceTarget: resourceTarget, grants: Capability.grants(of: cap),
-                localPeerID: localPeerID, granterFrame: granterFrame, declaredConstraintKeys: declared)
-            if !permitted {
-                return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
-            }
+        // Every request — `revoke` included — is check_permission's (landed §6.2
+        // *Authorization on `revoke`*: "no carve-out, no granter-identity check"). The
+        // case-(b) route that skipped this for a target-carried revoke is DELETED (rev-11
+        // M1 round, D2). A holder revoking its own token with that token is authorized iff
+        // the token covers `system/capability:revoke` on it — the ordinary check, here.
+        //
+        // The granter frame (§5.5a) is resolved through the REQUEST'S VIEW (D8), and a
+        // granter that does not resolve is a REFUSAL — never the local frame by default.
+        // BEFORE (2026-10-11): `granterPeerID(of:)` read the CONTENT STORE only and fell
+        // back to `?? localPeerID`; with carriage no longer persisted, a delegated
+        // capability's bare `*` would have read as THIS peer's namespace (fail open).
+        guard let granterFrame = granterFrame(of: cap, view: routed.view) else {
+            return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
         }
-        // S-5's pinned order, rest of it: chain (above), scope (just above), expiry (S-6 /
+        // S-13 (rev 4): the target handler's declared constraint keys, read from its
+        // stored `system/handler` entity (`constraint_keys`, absent = none). Built-in
+        // handlers are installed without the field, so they declare none.
+        let declared = Set((await store.getAt(path: resolved.pattern))?.data
+            .arrayAt("constraint_keys")?.compactMap { $0.textValue } ?? [])
+        let permitted = Capability.checkPermission(
+            operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
+            resourceTarget: resourceTarget, grants: Capability.grants(of: cap),
+            localPeerID: localPeerID, granterFrame: granterFrame, declaredConstraintKeys: declared)
+        if !permitted {
+            return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
+        }
+        // S-5's pinned order, rest of it: chain (above), scope (just above), validity (S-6 /
         // S-8, 403 capability_expired / capability_not_yet_valid), then revocation of every
         // link and key (403 peer_revoked for the author's key, capability_revoked for the
-        // chain). A case-(b) revoke reads only its author's key here (S-9).
+        // chain).
         if let r = routed.deferred.refusal {
             return (try? errorResponse(requestID: reqID, status: r.status, code: r.code)) ?? fallbackError()
         }
@@ -539,8 +511,7 @@ public actor Peer {
         let ctx = HandlerContext(
             execute: root, included: env.included, pattern: handlerPatternRel, suffix: resolved.suffix,
             resourceTarget: resourceTarget, callerIdentityHash: root.data.bytesAt("author"),
-            callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, outbound: outbound,
-            caseB: routed.caseB)
+            callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, outbound: outbound)
         return await invokeHandler(pattern: handlerPatternRel, operation: operation, requestID: reqID, ctx: ctx)
     }
 
@@ -588,20 +559,21 @@ public actor Peer {
 
     // MARK: - verify_request (§5.2)
 
-    /// What `verify_request` decided but S-5's pinned order applies LATER: "chain, scope
-    /// and expiry (403) → revocation of every link and key (403)". The chain step's
-    /// structural refusals are final in `verifyRequestRouted`; these wait for dispatch's
-    /// scope check (`check_permission`), so an out-of-scope AND revoked capability answers
+    /// What `verify_request` decided but S-5's pinned order applies LATER: "chain → scope
+    /// → validity → revocation of every link and key". The chain step's structural
+    /// refusals are final in `verifyRequestRouted`; these wait for dispatch's scope check
+    /// (`check_permission`), so an out-of-scope AND revoked capability answers
     /// `capability_denied`, and an expired AND revoked one `capability_expired`.
     struct Deferred: Sendable, Equatable {
-        /// S-8 on the chain's links (S-6's two codes).
+        /// S-8 on the chain's links (S-6's two codes; G-2's future-dated link included).
         var validity: Capability.Validity = .valid
         /// S-9: the request's author key is revoked, or denied without `before`.
         var authorRevoked = false
-        /// S-7: a marker on any link, a withdrawal-killed root, a revoked key on a link.
+        /// S-7: a marker on any link, a revoked key on a link, a K-of-N root whose live
+        /// count fell below threshold.
         var revoked = false
 
-        /// The refusal, in S-5's order (expiry, then the author's key, then the chain).
+        /// The refusal, in S-5's order (validity, then the author's key, then the chain).
         var refusal: (status: UInt64, code: String)? {
             if let c = validity.code { return (403, c) }
             if authorRevoked { return (403, "peer_revoked") }
@@ -610,36 +582,32 @@ public actor Peer {
         }
     }
 
-    /// An S-7 case-(b) revoke, as decided by its predicate: what it writes, and the party
-    /// its write is charged to (rev 5: the chain's root grantee; rev 6: a pre-threshold
-    /// withdrawal's own constituent).
-    struct CaseBPlan: Sendable, Equatable {
-        let withdrawal: Bool
-        let chargedTo: [UInt8]
-    }
-
     struct Routed {
         let verdict: Verdict
-        let caseB: CaseBPlan?
         let deferred: Deferred
+        /// The request's VIEW (D8): `included` plus what this peer already holds for the
+        /// chain it walked. Every later reader of a carried entity resolves through this.
+        let view: [HashKey: Entity]
     }
 
     /// `verifyRequestRouted` folded to one verdict (no scope step in between).
     func verifyRequest(_ env: Envelope) async -> Verdict {
-        let r = await verifyRequestRouted(env)
+        let carried = await carriedRevokedKeys(env)
+        let r = await verifyRequestRouted(env, carried: carried)
         guard r.verdict == .allow else { return r.verdict }
         if let (_, code) = r.deferred.refusal { return .authzDeny(code: code) }
         return .allow
     }
 
-    func verifyRequestRouted(_ env: Envelope) async -> Routed {
-        var caseB: CaseBPlan?
+    func verifyRequestRouted(_ env: Envelope, carried: Set<HashKey> = []) async -> Routed {
         var deferred = Deferred()
-        let v = await verifyRequestBody(env, caseB: &caseB, deferred: &deferred)
-        return Routed(verdict: v, caseB: v == .allow ? caseB : nil, deferred: deferred)
+        var view = env.included
+        let v = await verifyRequestBody(env, carried: carried, deferred: &deferred, view: &view)
+        return Routed(verdict: v, deferred: deferred, view: view)
     }
 
-    private func verifyRequestBody(_ env: Envelope, caseB: inout CaseBPlan?, deferred: inout Deferred) async -> Verdict {
+    private func verifyRequestBody(_ env: Envelope, carried: Set<HashKey>, deferred: inout Deferred,
+                                   view: inout [HashKey: Entity]) async -> Verdict {
         let execute = env.root
         // 1. content hash check.
         guard let claimedHash = execute.contentHash,
@@ -657,55 +625,44 @@ public actor Peer {
         guard let authorEntity = env.included(author) else { return .authDeny }
         guard Capability.verifySignature(sig, by: authorEntity) else { return .authDeny }
         // S-9: "a request it authors is 403 peer_revoked" — at the revocation step.
-        deferred.authorRevoked = await isKeyRevoked(author)
+        deferred.authorRevoked = await isKeyRevoked(author, carried: carried)
 
-        // 3. capability (authorization-class).
+        // 3. capability (authorization-class). `revoke` takes this path like every other
+        // operation (landed §6.2: no carve-out) — the case-(b) predicate is deleted (D2).
         guard let capHash = execute.data.bytesAt("capability") else { return .authzDeny(code: "capability_denied") }
-        // Post-0.8.3.25 rev 4 S-7, "How case (b) is carried": a `revoke` whose
-        // `capability` is the target (`params.token`) is checked by the case-(b) predicate
-        // in place of the chain step — signature and root, author a granter at or above
-        // the target; no expiry, no revocation of the target's chain.
-        //
-        // When the predicate does NOT hold the request is CASE (A), not a refusal: ordinary
-        // chain verification below, then check_permission in dispatch, on that same
-        // capability (go-the-reference 9695805; our Q-31 recommendation). That is how a
-        // holder revokes its own token while presenting it: authorized iff the token's own
-        // scope covers `system/capability:revoke`.
-        // A constituent below a group root still gets 403: it is not the grantee of the
-        // descendant it names, so the §5.2 grantee == author check refuses it here.
-        if isCaseBRevoke(execute), let plan = await granterMayRevoke(execute: execute, included: env.included) {
-            caseB = plan
-            return .allow
-        }
         let capOpt: Entity?
         if let inc = env.included(capHash) { capOpt = inc } else { capOpt = await store.getByHash(capHash) }
         guard let cap = capOpt else { return .authzDeny(code: "capability_denied") }
+        // B5 (post-0.8.3.25 rev 8, kept by revision 11): the LEAF link's `grantee` is
+        // compared with the request's `author` BY HASH, BEFORE ANY RESOLUTION. A
+        // well-formed grantee that is not the author is 403 capability_denied and nothing
+        // is resolved; 401 unresolvable_grantee is for a grantee that is absent, zero or
+        // not a well-formed hash — and for the author's own, if it does not resolve (the
+        // chain walk below, which resolves it from the view). BEFORE (2026-10-11): the
+        // chain walk resolved every grantee first, so a mismatched grantee that happened
+        // not to be carried answered 401 instead of 403.
+        guard let leafGrantee = cap.data.bytesAt("grantee"), Capability.isWellFormedHash(leafGrantee) else {
+            return .unresolvableGrantee
+        }
+        guard leafGrantee.elementsEqual(author) else { return .authzDeny(code: "capability_denied") }
         let snapshot = await chainSnapshot(of: cap, included: env.included)
+        view = snapshot
         let resolver: Capability.Resolver = { h in snapshot[HashKey(h)] }
         // §4.10(b) resource bound: a chain exceeding max depth is rejected as 400
         // chain_depth_exceeded (structural excess) BEFORE the per-link authz walk —
         // distinct from 403 capability_denied. Arch v7.75 ruling: 400 lets the caller
         // distinguish "shorten your chain" from "you lack the capability".
         if Capability.chainExceedsDepth(cap, resolve: resolver) { return .chainTooDeep }
-        // S-7 rev 4: a K-of-N root counts only UNWITHDRAWN verifying signatures of
-        // UNREVOKED keys (S-9). Both are read from the store here, so the §5.5 walk stays
-        // synchronous.
-        let withdrawnSigners = await withdrawnSigners(ofChainRootOf: cap, resolve: resolver)
-        let keys = await keyView(snapshot)
+        // S-9's count: a K-of-N root counts only verifying signatures of UNREVOKED keys.
+        let keys = await keyView(snapshot, carried: carried)
         let rootCreated = Capability.collectChain(cap, resolve: resolver)?.last?.data.uintAt("created_at")
         let outcome = Capability.verifyChainDetailed(
             cap, included: env.included, localPeerID: localPeerID, now: nowMillis(),
             resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
-            withdrawn: { withdrawnSigners.contains(HashKey($0)) },
-            keyDead: { keys.isDead($0, createdAt: rootCreated) }, audienceRule: multiGranterAudienceRev6)
-        // The chain's per-link unresolvable-grantee (§5.5, 401) MUST take precedence
-        // over the §5.2 grantee==author mismatch (403, AUTHZ-GRANTEE-1) — so the chain
-        // verdict is consumed BEFORE the request-level grantee==author check.
+            keyDead: { keys.isDead($0, createdAt: rootCreated) })
+        // The chain's per-link unresolvable-grantee (§5.5, 401) — the leaf's is the
+        // author's own, which did not resolve.
         guard outcome.verdict == .allow else { return outcome.verdict }
-        // §5.2: the presented (leaf) cap's grantee MUST be the request author.
-        guard let grantee = cap.data.bytesAt("grantee"), grantee.elementsEqual(author) else {
-            return .authzDeny(code: "capability_denied")
-        }
         deferred.validity = outcome.validity
         // §5.1 is_revoked (S-7 / S-9): a marker on ANY link, a link a revoked key granted
         // or holds, or a K-of-N root whose live count fell below threshold.
@@ -714,9 +671,10 @@ public actor Peer {
         return .allow
     }
 
-    /// The presented capability's chain, pre-resolved into a sync snapshot: envelope
-    /// `included` (carries the full chain per §5.8) plus whatever the store holds for
-    /// every parent / granter / grantee / constituent hash the walk reaches.
+    /// The presented capability's chain, pre-resolved into a sync snapshot — the
+    /// REQUEST'S VIEW: envelope `included` (carries the full chain per §5.8) plus whatever
+    /// the store holds for every parent / granter / grantee / constituent hash the walk
+    /// reaches. Read-only: nothing here is written back (D8).
     func chainSnapshot(of cap: Entity, included: [HashKey: Entity]) async -> [HashKey: Entity] {
         var snapshot = included
         if let h = cap.contentHash, snapshot[HashKey(h)] == nil { snapshot[HashKey(h)] = cap }
@@ -725,7 +683,7 @@ public actor Peer {
             for k in ["parent", "granter", "grantee"] { if let h = e.data.bytesAt(k) { frontier.append(h) } }
             if let mg = Capability.multiGranter(of: e) {
                 frontier.append(contentsOf: mg.signers)
-                if multiGranterAudienceRev6, let a = mg.audience { frontier.append(a) }
+                if let a = mg.audience { frontier.append(a) }
             }
         }
         enqueue(cap)
@@ -746,7 +704,7 @@ public actor Peer {
     /// any single-granter link was granted or is held by a revoked key (S-9's
     /// `any_key_revoked`; a deny entry with `before` covers links created at or before
     /// it), or a K-of-N root's grantee key is revoked. A K-of-N root's CONSTITUENTS are
-    /// not read here: a revoked constituent is one count against threshold (S-7), which
+    /// not read here: a revoked constituent is one count against threshold (S-9), which
     /// the chain walk applies. A link that does not resolve is revoked — fail closed — and
     /// so is a cycle, and so is a walk that exhausts the depth guard. Markers are the sole
     /// authority: a capability's own storage path is never read.
@@ -772,152 +730,13 @@ public actor Peer {
         return true  // depth guard exhausted: fail closed
     }
 
-    /// The S-7 marker path for a token hash under this peer's grow-only revocation set.
+    /// The S-7 marker path for a token hash under this peer's revocation set.
     nonisolated func revocationMarkerPath(_ h: [UInt8]) -> String {
         "/" + identity.peerID + "/system/capability/revocations/" + Hex.encode(h)
     }
 
     func revocationMarkerExists(_ h: [UInt8]) async -> Bool {
         await store.isBound(path: revocationMarkerPath(h))
-    }
-
-    /// S-7: a canonical path lies in this peer's grow-only revocation set — the subtree
-    /// itself or anything below it, never a sibling that merely shares the prefix
-    /// (`revocationsX`). Only `revoke` writes there.
-    nonisolated func inRevocationSubtree(_ path: String) -> Bool {
-        let root = "/" + identity.peerID + "/system/capability/revocations"
-        return path == root || path.hasPrefix(root + "/")
-    }
-
-    /// S-7 rev 4: the withdrawal of `signer`'s signature from the K-of-N root `root`,
-    /// `system/capability/withdrawals/{hex(root)}/{hex(signer's system/peer hash)}` — the
-    /// same hex convention as a marker.
-    nonisolated func withdrawalPath(_ root: [UInt8], signer: [UInt8]) -> String {
-        "/" + identity.peerID + "/system/capability/withdrawals/" + Hex.encode(root) + "/" + Hex.encode(signer)
-    }
-
-    /// S-7 rev 4: the withdrawal set, grow-only like the revocation set — the subtree
-    /// or anything below it, never a prefix-sharing sibling (`withdrawalsX`).
-    nonisolated func inWithdrawalSubtree(_ path: String) -> Bool {
-        let root = "/" + identity.peerID + "/system/capability/withdrawals"
-        return path == root || path.hasPrefix(root + "/")
-    }
-
-    /// "The reservation binds every write path" (S-7 rev 4, widened by rev 6): the
-    /// marker and withdrawal sets, `system/peer/revocations/` and
-    /// `system/peer/successions/`, in this peer's namespace. (`Store.bind`/`unbind`
-    /// enforce the same set for every writer.)
-    nonisolated func inGrowOnlySubtree(_ path: String) -> Bool {
-        let p = "/" + identity.peerID + "/"
-        return path.hasPrefix(p) && Store.isGrowOnlyPath(path)
-    }
-
-    /// The signers whose signature on `cap`'s chain root is withdrawn (empty unless that
-    /// root is K-of-N). Unresolvable chains read empty; `verifyChain` denies them anyway.
-    func withdrawnSigners(ofChainRootOf cap: Entity, resolve: Capability.Resolver) async -> Set<HashKey> {
-        guard let root = Capability.collectChain(cap, resolve: resolve)?.last,
-              let mg = Capability.multiGranter(of: root), let rootHash = root.contentHash else { return [] }
-        var out = Set<HashKey>()
-        for signer in mg.signers where await store.isBound(path: withdrawalPath(rootHash, signer: signer)) {
-            out.insert(HashKey(signer))
-        }
-        return out
-    }
-
-    /// Post-0.8.3.25 rev 4 S-7: a request is a case-(b) revoke when it is `revoke` on
-    /// this peer's `system/capability` and its `capability` equals `params.token`.
-    nonisolated func isCaseBRevoke(_ execute: Entity) -> Bool {
-        guard execute.data.textAt("operation") == "revoke",
-              let uri = execute.data.textAt("uri"),
-              Capability.canonicalize(uri, frame: identity.peerID) == "/" + identity.peerID + "/system/capability",
-              let cap = execute.data.bytesAt("capability"),
-              let token = execute.data.mapValue("params")?.mapValue("data")?.bytesAt("token") else { return false }
-        return cap.elementsEqual(token)
-    }
-
-    /// The held group for `mg` (rev 6): bound at `system/capability/multi-granters/{hex}`,
-    /// AND the bound hash IS the computed one — a binding under the right key with other
-    /// content is not the group.
-    func holdsGroup(_ mg: Capability.MultiSigGranter) async -> Bool {
-        guard let g = Capability.heldGroupEntity(mg) else { return false }
-        let path = "/" + localPeerID + "/system/capability/multi-granters/" + Hex.encode(g.hash)
-        guard let bound = await store.hashAt(path: path) else { return false }
-        return bound.elementsEqual(g.hash)
-    }
-
-    /// §6.2's second authorization on `revoke` — S-7 case (b) as revisions 4–6 carry it:
-    /// the predicate `verifyRequest` runs, in place of capability verification, on a
-    /// revoke whose `capability` is the target (`params.token`, from `included` or the
-    /// store). `nil` = the predicate does not hold (the request is then case (a)).
-    ///
-    /// A single-granter target (a MARKER): the target's chain verifies to THIS peer by
-    /// signature and root (rev 5's three checks), and the author is the `granter` of a
-    /// link at or above the target. Charged to the chain's ROOT GRANTEE (rev 5).
-    ///
-    /// A K-of-N root target (a WITHDRAWAL of the author's own signature): M3 structure,
-    /// `audience` the local peer (rev 6), the author in `signers` with its own signature
-    /// on the root verifying. Then:
-    ///   - the root is VALID HERE (M6: the local peer signed, `threshold` live
-    ///     signatures — unwithdrawn, of unrevoked keys) → post-validity, charged to the
-    ///     root's grantee;
-    ///   - otherwise it is PRE-THRESHOLD and is accepted only when this peer HOLDS the
-    ///     root's group (rev 6), charged to the withdrawing constituent.
-    ///   OUR READING (reported upstream): "pre-threshold" is decided by "valid here under
-    ///   M6", not by a bare signature count — a root `threshold` OTHER constituents signed
-    ///   but the local peer did not confers nothing here, so its grantee is no one this
-    ///   peer chose, and the withdrawal is the constituent's charge.
-    ///   The signatures counted for "valid here" are the envelope's plus any this peer
-    ///   already holds at the constituents' §3.5 slots (verified at bind, S-10).
-    /// A constituent is a granter ONLY of its own signature (rev 5): never of a link
-    /// below the root.
-    func granterMayRevoke(execute: Entity, included: [HashKey: Entity]) async -> CaseBPlan? {
-        guard let author = execute.data.bytesAt("author"),
-              let token = params(execute)?.bytesAt("token") else { return nil }
-        var targetOpt = included[HashKey(token)]
-        if targetOpt == nil { targetOpt = await store.getByHash(token) }
-        guard let target = targetOpt else { return nil }
-        let snapshot = await chainSnapshot(of: target, included: included)
-        let resolver: Capability.Resolver = { h in snapshot[HashKey(h)] }
-        if let mg = Capability.multiGranter(of: target) {
-            guard Capability.multiSigStructureAndAudience(target, granter: mg, localPeerID: localPeerID, resolve: resolver,
-                                                          audienceRule: multiGranterAudienceRev6),
-                  mg.signers.contains(where: { $0.elementsEqual(author) }),
-                  let authorPeer = resolver(author), let th = target.contentHash else { return nil }
-            var pool = included
-            for s in mg.signers {
-                guard let sp = resolver(s), let pid = Capability.peerIDOf(sp),
-                      let held = await store.getAt(path: "/" + pid + "/system/signature/" + Hex.encode(th)),
-                      let hh = held.contentHash else { continue }
-                pool[HashKey(hh)] = held
-            }
-            let authorSigned = Capability.signaturesTargeting(th, in: pool).contains { sig in
-                (sig.data.bytesAt("signer")?.elementsEqual(author) ?? false) && Capability.verifySignature(sig, by: authorPeer)
-            }
-            guard authorSigned else { return nil }
-            let withdrawn = await withdrawnSigners(ofChainRootOf: target, resolve: resolver)
-            let keys = await keyView(snapshot)
-            let created = target.data.uintAt("created_at")
-            let here = Capability.evaluateMultiSigRoot(
-                target, granter: mg, included: pool, localPeerID: localPeerID, resolve: resolver,
-                withdrawn: { withdrawn.contains(HashKey($0)) }, keyDead: { keys.isDead($0, createdAt: created) },
-                audienceRule: multiGranterAudienceRev6)
-            if here == .valid, let grantee = target.data.bytesAt("grantee") {
-                return CaseBPlan(withdrawal: true, chargedTo: grantee)
-            }
-            guard await holdsGroup(mg) else { return nil }
-            return CaseBPlan(withdrawal: true, chargedTo: author)
-        }
-        guard Capability.verifyChainSignatureAndRoot(
-            target, included: included, localPeerID: localPeerID, resolve: resolver,
-            granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
-            audienceRule: multiGranterAudienceRev6),
-              let chain = Capability.collectChain(target, resolve: resolver),
-              let rootGrantee = chain.last?.data.bytesAt("grantee") else { return nil }
-        // Single-granter links only: a K-of-N root's `granter` is a map, so
-        // `bytesAt("granter")` is nil and its constituents never match here.
-        guard chain.contains(where: { link in link.data.bytesAt("granter").map { $0.elementsEqual(author) } ?? false })
-        else { return nil }
-        return CaseBPlan(withdrawal: false, chargedTo: rootGrantee)
     }
 
     /// granter peer_id from a snapshot dict (sync; for the §5.5 closures).
@@ -1006,51 +825,35 @@ public actor Peer {
         return trimmed
     }
 
-    // MARK: - Signature ingestion (§6.5 dispatcher-level)
+    // MARK: - Carried signatures (D8)
 
-    ///
-    /// The envelope's OWN signature is not ingested (§6.5, 0.8.3.18 — R-o): one whose
-    /// `target` is the root's content_hash is consumed by verify_request and
-    /// dereferenced by nothing after it, and binding it would persist one entry per
-    /// request, which §4.10(b) forbids. Skipped in the content store and the tree
-    /// alike; every other signature (a capability's, carried in the same envelope) is
-    /// ingested as before. This is the peer's ONE ingestion path: the inbound request.
-    /// Nothing is ingested from a response (the outbound client and the §7a
-    /// dispatch-outbound leg read the response and store none of it).
-    func ingestSignatures(_ env: Envelope) async {
-        let rootHash = env.root.contentHash ?? (try? env.root.computeContentHash()) ?? []
-        for (_, e) in env.included where e.type == "system/signature" {
-            if let t = e.data.bytesAt("target"), !rootHash.isEmpty, t.elementsEqual(rootHash) { continue }
-            await store.putEntity(e)
-            guard let signerHash = e.data.bytesAt("signer"), let target = e.data.bytesAt("target") else { continue }
-            // recover signer peer_id; ingest its peer entity if present.
-            let signerPeer = (await store.getByHash(signerHash)) ?? env.included(signerHash)
-            guard let sp = signerPeer, sp.data.bytesAt("public_key") != nil else { continue }
-            await store.putEntity(sp)
-            // §7.4 peer_id_of: a signer whose key_type has no peer_id is NOT bound.
-            guard let peerID = Capability.peerIDOf(sp) else { continue }
-            // S-10 (post-0.8.3.25 rev 4): no first-come guard here. `Store.bind` binds
-            // only a signature that verifies at its slot, reclaims a slot holding one
-            // that does not, and never displaces a verified one — a first-come check
-            // let a junk signature carried first suppress the genuine one for good.
-            let path = "/" + peerID + "/system/signature/" + Hex.encode(target)
-            await store.bind(path: path, e)
+    /// D8's one exception (rev-11 M1 round): an operation that BINDS an entity — tree:put
+    /// — also binds the verified signatures its envelope's `included` carries over THAT
+    /// entity, each at its §3.5 slot `/{signer peer_id}/system/signature/{hex(target)}`.
+    /// Every other carried signature is the request's view only, and is written nowhere.
+    /// Each bind goes through `Store.bind`'s S-10 slot rule (verify before bind, never
+    /// displace a verified one), resolving the signer through the request's view; the
+    /// envelope's OWN signature never targets the bound entity, so it never qualifies.
+    /// A signer whose key_type has no peer_id here (§7.4) is not bound.
+    func bindCarriedSignatures(over target: [UInt8], included: [HashKey: Entity]) async {
+        for sig in Capability.signaturesTargeting(target, in: included) {
+            guard let signerHash = sig.data.bytesAt("signer"), let sp = included[HashKey(signerHash)],
+                  sp.type == "system/peer", let pid = Capability.peerIDOf(sp) else { continue }
+            await store.bind(path: "/" + pid + "/system/signature/" + Hex.encode(target), sig, view: included)
         }
     }
 
     // MARK: - granter-frame resolution (§5.5a)
 
-    /// The granter peer_id of a cap, by resolving granter → system/peer → peer_id.
-    /// Async path (uses the store).
-    func granterPeerID(of cap: Entity) async -> String? {
-        guard let granterHash = cap.data.bytesAt("granter") else { return nil }
-        let peer = await store.getByHash(granterHash)
-        guard let peer, peer.data.bytesAt("public_key") != nil else {
-            // self-cap: granter is our own identity.
-            if granterHash.elementsEqual(identity.identityHash) { return localPeerID }
-            return nil
-        }
-        return Capability.peerIDOf(peer)   // §7.4: nil for a key_type we do not verify
+    /// The §5.5a granter frame of the presented capability, resolved through the
+    /// REQUEST'S VIEW (`view` = included + what the chain walk found here). A K-of-N root
+    /// is valid only at this peer (M6 `audience`), so its frame is local. A single granter
+    /// that does not resolve to a `system/peer` with a peer_id answers `nil`, and the
+    /// caller REFUSES — there is no default frame (D8: a failed resolution is a refusal,
+    /// never a fallback to the local peer).
+    func granterFrame(of cap: Entity, view: [HashKey: Entity]) -> String? {
+        if Capability.isMultiSig(cap) { return localPeerID }
+        return granterPeerIDFrom(cap, snapshot: view)
     }
 
 }

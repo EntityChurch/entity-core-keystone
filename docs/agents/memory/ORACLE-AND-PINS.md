@@ -27,7 +27,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   work the unit added went unmeasured. **The hold therefore takes the form of a named switch, OFF = the rule is not
   read at all** (never "check it when present"), with the unit tests run with it ON, and the switch flipped at the
   re-pin. Before enforcing anything the pin contradicts, grep the pinned validator for how many rows *construct* the
-  shape, not only how many *assert* it.
+  shape, not only how many *assert* it. *(2026-10-11: the `MULTI_GRANTER_AUDIENCE_REV6` switch is removed and rev 6 `audience` is the only behaviour. go's check set sends the `system/hash` form since rev 6. The held-group and withdrawal rows this entry names test mechanisms M1 has deleted (`ROUTING-2026-10-11-a-entity-system-architecture-revision-11-analysed-every-token-less-write-is-the-root-and-two-of-them-were-ours`). The switch pattern stands.)*
 - **TRACE WHAT A ROW READS BEFORE MATCHING IT — two of go `7f10079`'s rows asserted something the text does not say.**
   2026-10-08. `multisig.withdrawal_*` failed on all five M1 peers with *"withdrawal answered a primitive/any record"*;
   the brief assumed a `tree:get` of the binding, and all five builders' A1 traces found the binding correct and the

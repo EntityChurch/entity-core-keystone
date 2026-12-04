@@ -1,14 +1,12 @@
-// OwnSignatureTests.swift — R-o of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19: §6.5 ingestion
-// skips the envelope's OWN signature (0.8.3.18). One whose `target` is the root's
-// content_hash is neither stored nor bound; a capability's signature carried in the
-// SAME envelope is still bound.
-//
-// This peer ingests on ONE path, `Peer.ingestSignatures` from `dispatchInner` (the
-// inbound request). Nothing is ingested from a response — the outbound client and the
-// dispatch-outbound reentry leg read the EXECUTE_RESPONSE and store none of it — so the
-// response arm has no site here. Driven through the whole dispatch chain.
+// OwnSignatureTests.swift — R-o of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 (§6.5: the
+// envelope's OWN signature is neither stored nor bound), as the rev-11 M1 round (D8,
+// 2026-10-11) restates carriage: NOTHING an envelope's `included` carries is written —
+// not its own signature, not a capability's signature, not a signer's `system/peer`. It
+// is the request's view for that dispatch only. (Until 2026-10-11 the capability's
+// signature here was asserted BOUND — the §6.5 ingestion path, now deleted.)
 //
 // PLANT O1: ingest every signature (drop the root-target skip) → this test.
+// PLANT D8a: restore `ingestSignatures` in `dispatchInner` → this test (capability row).
 
 import XCTest
 import Foundation
@@ -20,7 +18,7 @@ final class OwnSignatureTests: XCTestCase {
     let client = try! Identity(seed: Array(repeating: 0x72, count: 32))
     let local = try! Identity(seed: Array(repeating: UInt8(0x71), count: 32))
 
-    func testRoOwnSignatureSkippedCapabilitySignatureBound() async throws {
+    func testRoOwnSignatureAndCarriedCapabilitySignatureNotPersisted() async throws {
         let p = try await Peer(seed: seed, conformanceHandlers: true)
         let cap = try Model.make(type: "system/capability/token", data: .textMap([
             ("grants", .array([SeedGrant(handlers: ["system/validate/echo"], resources: [], operations: ["echo"]).toValue()])),
@@ -45,6 +43,10 @@ final class OwnSignatureTests: XCTestCase {
         let stored = await p.store.getByHash(own.hash)
         XCTAssertNil(stored, "the envelope's own signature was put in the content store")
         let capBound = await p.store.isBound(path: "/" + local.peerID + "/system/signature/" + Hex.encode(cap.hash))
-        XCTAssertTrue(capBound, "ANTECEDENT: a capability signature in the same envelope was not bound")
+        XCTAssertFalse(capBound, "D8: a carried capability signature was bound in the tree")
+        let capStored = await p.store.getByHash(capSig.hash)
+        XCTAssertNil(capStored, "D8: a carried capability signature was put in the content store")
+        let capTokStored = await p.store.getByHash(cap.hash)
+        XCTAssertNil(capTokStored, "D8: the carried capability itself was put in the content store")
     }
 }

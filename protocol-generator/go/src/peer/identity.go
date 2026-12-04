@@ -48,7 +48,7 @@ func peerIDOfPublicKey(publicKey []byte) string {
 // through the SAME table this peer verifies signatures with — "ed25519" -> 0x01 and
 // nothing else (Ed25519 is the only algorithm verified on the wire). Any other
 // key_type, absent included, has no peer_id: ok == false, and each call site treats
-// that as unresolvable (a root check denies; ingestion does not bind). Until
+// that as unresolvable (a root check denies; a carried signature is not bound). Until
 // 2026-10-01 every site derived Ed25519 from public_key and ignored key_type.
 func peerIDOf(peer Entity) (string, bool) {
 	kt, ok := peer.Text("key_type")

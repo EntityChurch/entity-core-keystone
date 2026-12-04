@@ -54,6 +54,9 @@ final class PolicyPatternTests: XCTestCase {
     func testQ8ConfigurePeerPatternForms() async throws {
         let responder = try await Peer(seed: seed, seedPolicy: .of([SeedEntry(grantee: "default", grants: [
             SeedGrant(handlers: ["system/capability"], resources: ["*", "/*/*"], operations: ["configure"], peers: ["*"]),
+            // S-15 (rev-11 M1 round, B1): `configure`'s entry grants ⊆ the caller's presented
+            // capability, so the caller must hold what the entry below grants (tree get).
+            SeedGrant(handlers: ["system/tree"], resources: ["*", "/*/*"], operations: ["get"], peers: ["*"]),
         ])]))
         let server = try Server(peer: responder, port: 0)
         await server.start()

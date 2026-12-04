@@ -157,9 +157,9 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	for _, o := range opts {
 		o(p)
 	}
-	// S-9: a cached (floor-only) peer revocation is bound the moment its key gains
-	// authority here — a stored link, a policy entry or a deny entry naming it.
-	p.store.RegisterTreeConsumer(p.promoteCachedRevocation)
+	// S-9: binding a key's revocation, or a deny entry without `before`, ends every
+	// live session authenticated as that key — whichever write path bound it.
+	p.store.RegisterTreeConsumer(p.onRevocationOrDenyBound)
 
 	// local identity entity in the store (root-granter resolution).
 	p.store.PutEntity(identity.PeerEntity())
@@ -202,11 +202,6 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 			p.bootstrapHandlerEntities(spec)
 		}
 	}
-
-	// S-7 rev 6: the quota counts are private state that survives a restart — rebuilt
-	// from `charged_to` in the revocations/ and withdrawals/ subtrees (empty on a fresh
-	// store; populated under WithStore).
-	p.rebuildQuotaCounts()
 
 	return p, nil
 }

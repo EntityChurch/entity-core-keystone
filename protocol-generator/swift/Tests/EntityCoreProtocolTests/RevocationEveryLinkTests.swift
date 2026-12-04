@@ -17,10 +17,11 @@
 //   R2 drop the inRevocationSubtree guard in tree put           → NOT caught here (not run): this
 //      file never drives tree put; the oracle's wire check revocation_marker_delete_refused is
 //      that guard's only test
-//   R3 granterMayRevoke returns false                           → testS7GranterRevokesOwnLink
-//      (3 failures: the three granter rows)
-//   R4 granterMayRevoke matches the grantee as well             → testS7GranterRevokesOwnLink
-//      (2 failures: "Y is l1's grantee", "Z is l2's grantee")
+//   R3, R4 (granterMayRevoke) — retired with case (b), 2026-10-11 (rev-11 M1 round, D2):
+//      testS7GranterRevokesOwnLink is deleted with the code it tested; `revoke` is the
+//      ordinary capability check. The grow-only subtree predicate (`inRevocationSubtree`)
+//      is deleted with the reservation (D6); what stays is "revoke never overwrites an
+//      existing marker".
 
 import XCTest
 import Foundation
@@ -118,7 +119,7 @@ final class RevocationEveryLinkTests: XCTestCase {
         XCTAssertTrue(revoked, "a link that does not resolve must read as revoked (fail closed)")
     }
 
-    func testS7MarkerSubtreeGrowOnly() async throws {
+    func testS7RepeatRevokeNeverOverwritesTheMarker() async throws {
         let c = try await chain()
         try await revoke(c, by: local, c.l1)
         let path = c.peer.revocationMarkerPath(c.l1.hash)
@@ -132,11 +133,6 @@ final class RevocationEveryLinkTests: XCTestCase {
         try await revoke(c, by: x, c.l1)
         let after = await c.peer.store.hashAt(path: path)
         XCTAssertEqual(after, before, "a second revoke must not overwrite the marker")
-        XCTAssertTrue(c.peer.inRevocationSubtree(path), "the marker path must be inside the grow-only subtree")
-        XCTAssertTrue(c.peer.inRevocationSubtree("/" + local.peerID + "/system/capability/revocations"),
-                      "the subtree root itself is inside")
-        XCTAssertFalse(c.peer.inRevocationSubtree("/" + local.peerID + "/system/capability/revocationsX"),
-                       "a sibling path that merely shares the prefix is not in the subtree")
     }
 
     // S-7 grow-only under concurrency (2026-10-06, ported from go b0554cae): `revoke` writes
@@ -157,22 +153,5 @@ final class RevocationEveryLinkTests: XCTestCase {
         XCTAssertFalse(boundSecond, "bindIfAbsent on a bound path must report false")
         let now = await store.hashAt(path: path)
         XCTAssertEqual(now, first.hash, "the first binding must survive the second call")
-    }
-
-    // PLANTS R3, R4.
-    func testS7GranterRevokesOwnLink() async throws {
-        let c = try await chain()
-        let rows: [(Identity, BuiltEntity, Bool, String)] = [
-            (x, c.l1, true, "X granted l1"),
-            (x, c.l2, true, "X granted a link above l2"),
-            (y, c.l2, true, "Y granted l2"),
-            (y, c.l1, false, "Y is l1's grantee, not a granter at or above it"),
-            (z, c.l2, false, "Z is l2's grantee and granted nothing"),
-            (z, c.root, false, "Z granted nothing on root's chain"),
-        ]
-        for (by, target, want, why) in rows {
-            let got = await c.peer.granterMayRevoke(execute: try revokeExec(by: by, target).entity, included: c.inc) != nil
-            XCTAssertEqual(got, want, "granterMayRevoke: \(why)")
-        }
     }
 }

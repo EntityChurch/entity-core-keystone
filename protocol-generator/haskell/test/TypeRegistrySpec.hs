@@ -40,15 +40,34 @@ spec = describe "A-HS-009: §9.5 53-type registry render byte-diff" $ do
       it "rendered exactly 53 core types" $
         coreTypeCount `shouldBe` (53 :: Int)
       forM_ allTypes $ \td ->
-        it (T.unpack (tdName td) ++ " content_hash byte-identical to the Go vector") $
-          case Map.lookup (tdName td) want of
-            Nothing -> expectationFailure ("type missing from vector set: " ++ T.unpack (tdName td))
-            Just wantHex ->
-              let e = makeEntity "system/type" (typeDefData td)
-                  -- entHash = 0x00 format byte ‖ 32-byte SHA-256 digest; the
-                  -- vector carries the bare digest after the "ecf-sha256:" prefix.
-                  gotHex = hexOf (BS.drop 1 (entHash e))
-               in gotHex `shouldBe` wantHex
+        let e = makeEntity "system/type" (typeDefData td)
+            -- entHash = 0x00 format byte ‖ 32-byte SHA-256 digest; the
+            -- vector carries the bare digest after the "ecf-sha256:" prefix.
+            gotHex = hexOf (BS.drop 1 (entHash e))
+         in case lookup (tdName td) aheadOfCorpus of
+              -- A DECLARED divergence, pinned both ways: not the corpus's bytes, and
+              -- exactly the bytes this peer chose.
+              Just (corpusHex, oursHex) ->
+                it (T.unpack (tdName td) ++ " is AHEAD of the Go vector, by a pinned hash") $ do
+                  Map.lookup (tdName td) want `shouldBe` Just corpusHex
+                  gotHex `shouldBe` oursHex
+              Nothing ->
+                it (T.unpack (tdName td) ++ " content_hash byte-identical to the Go vector") $
+                  case Map.lookup (tdName td) want of
+                    Nothing -> expectationFailure ("type missing from vector set: " ++ T.unpack (tdName td))
+                    Just wantHex -> gotHex `shouldBe` wantHex
+
+-- | Types this peer renders AHEAD of the shared go-rendered corpus, with (the
+-- corpus's digest, ours). D5 of the M1 round (2026-10-11): the multi-granter carries
+-- revision 6's required @audience@ (a @system/hash@), which the corpus at
+-- @shared/test-vectors/type-registry/@ predates. The corpus is not this peer's to
+-- edit; when it moves, this entry goes.
+aheadOfCorpus :: [(Text, (Text, Text))]
+aheadOfCorpus =
+  [ ( "system/capability/multi-granter"
+    , ("3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079", "71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6")
+    )
+  ]
 
 -- | Parse one @{name, content_hash, ...}@ vector row → (name, digest-hex).
 parseVector :: Value -> Either String (Text, Text)

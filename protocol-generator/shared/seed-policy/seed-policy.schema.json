@@ -29,6 +29,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/grant" }
         },
+        "ttl_ms": {
+          "description": "The policy entry's ttl_ms (§3.6): a ceiling, in ms, on the lifetime of tokens minted under this entry. 0 = expire immediately; absent = no bound.",
+          "type": "integer",
+          "minimum": 0
+        },
         "bounds": { "$ref": "#/$defs/bounds" }
       }
     },

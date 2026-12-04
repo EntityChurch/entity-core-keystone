@@ -9,8 +9,9 @@ package peer
 //
 // The invariant pointer is keyed by SIGNER: /{signer}/system/signature/{hex(target)}.
 // The check is made at the ONE choke point every bind passes through — Store.bindWhen —
-// so envelope ingest, tree:put and every handler that binds are covered by the same
-// test. A refused bind through tree:put answers 403 permission_denied (the
+// so tree:put, the carried signatures a bind takes with it (bindCarriedSignatures), and
+// every handler that binds are covered by the same test. (Envelope ingestion is gone,
+// 2026-10-11: carrying a thing persists nothing.) A refused bind through tree:put answers 403 permission_denied (the
 // reservation's code, confirmed by arch).
 //
 // K-28 (oracle candidate go@6e786f7, signature_junk_does_not_suppress_genuine): junk
@@ -133,29 +134,29 @@ func TestS10CallerOwnSlotThroughTreePut(t *testing.T) {
 	}
 }
 
-// Envelope ingest (§6.5) goes through the same choke point.
-// PLANT: bind in ingestSignatures without the store's check (a raw tree write).
-func TestS10IngestJunkGenuineJunk(t *testing.T) {
+// A bind's carried signatures (S-10 rev 9: an operation that binds an entity also binds
+// the verified signatures its `included` carries over it) go through the same choke
+// point. PLANT: bind in bindCarriedSignatures without the store's check (a raw write).
+func TestS10CarriedJunkGenuineJunk(t *testing.T) {
 	f := newRG(t)
 	p, X := f.p, f.x
-	target := s10Target("k28-ingest")
+	target := s10Target("k28-carried")
 	slot := s10Slot(X.PeerID(), target)
-	root := s10Target("k28-ingest-root")
-	ingest := func(sig Entity) {
+	carry := func(sig Entity) {
 		inc := make(Included)
 		inc.Add(X.PeerEntity())
 		inc.Add(sig)
-		p.ingestSignatures(Envelope{Root: root, Included: inc})
+		p.bindCarriedSignatures(target, inc)
 	}
 	junk, genuine := s10Junk(X, target), X.SignEntity(target)
-	ingest(junk)
+	carry(junk)
 	if _, ok := p.store.GetAt(slot); ok {
-		t.Error("ingest bound an unverified signature")
+		t.Error("an unverified carried signature was bound")
 	}
-	ingest(genuine)
-	ingest(junk)
+	carry(genuine)
+	carry(junk)
 	if e, ok := p.store.GetAt(slot); !ok || !bytesEqual(e.Hash, genuine.Hash) {
-		t.Error("ingest: the genuine signature must be bound and stay bound")
+		t.Error("the genuine signature must be bound and stay bound")
 	}
 }
 

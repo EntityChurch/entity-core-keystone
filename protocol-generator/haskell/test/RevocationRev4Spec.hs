@@ -1,37 +1,30 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Post-0.8.3.25 REVISION 4 — S-7's moves under work already built (rev 3), and
--- S-13's constraints half. Every row except the two pure ones goes through the
--- peer's REAL 'dispatch' (PeerHarness), so the wire answer is what is asserted.
+-- S-13's constraints half, AS THE M1 ROUND (2026-10-11, keystone's revision-11
+-- analysis) LEAVES THEM. Every row except the pure ones goes through the peer's REAL
+-- 'dispatch' (PeerHarness), so the wire answer is what is asserted.
 --
---   (1) case (b) is carried AS THE TARGET: a `revoke` whose `capability` equals
---       `params.token` is decided by "the target's chain verifies here by signature
---       and root, and the author is a granter at or above it" — not expiry, not
---       revocation. A revoke presenting any OTHER capability is case (a); the rev-3
---       fall-back to (b) after a Deny is gone.
---   (2) a constituent of a multi-granter root withdraws ITS OWN signature
---       (system/capability/withdrawals/{root}/{signer}); it is not a granter of
---       anything below the root (our reading, reported upstream).
---   (3) a multi-granter root counts verified, UNWITHDRAWN signatures against
---       `threshold`; and M6 (landed): the local peer must have SIGNED, not merely
---       be listed.
---   (5) case-(b) markers and withdrawals count against a per-revoker quota of
---       1024 → 429 rate_limited, nothing written; atomic under concurrency.
---   (6) the grow-only reservation covers withdrawals/ (prefix-boundary safe).
+--   (1) @revoke@ is authorized by the ordinary capability check and nothing else
+--       (landed §6.2: "no carve-out, no granter-identity check"). Case (b) — a
+--       granter revoking by presenting the target — is DELETED (D2); a holder whose
+--       own token covers revoke on itself still revokes it.
+--   (2) a constituent of a multi-granter root holds no withdrawal (D3).
+--   (3) M6 (landed): the local peer must have SIGNED, not merely be listed.
 --   (7) S-13 rev 4: a `constraints` key the TARGET handler does not declare makes
 --       that grant entry unreadable there — skipped, not a deny of the request.
---   (8) system/handler unregister cannot unbind a marker or a withdrawal through a
---       crafted pattern (the defect found on the go sibling; red here too).
+--   (8) system/handler unregister is authorized like register; a marker it unbinds
+--       is unbound (D6: no reserved subtree).
 --
--- RED (2026-10-07, against the rev-3 tree at 6021ac30, before any source change):
--- see the session report; every row marked [RED] failed its assertion there.
+-- DELETED in the M1 round with what they tested: case (b)'s upstream, expired and
+-- re-revoke rows; the four withdrawal rows of (2) and the two withdrawal-count rows
+-- of (3); the per-revoker quota (5, two rows: D1); grow-only withdrawals (6: D3/D6);
+-- unregister of a withdrawal (8: D3). RED evidence for the inverted rows is in this
+-- round's report: each failed against the rev-6 build before the source change.
 module RevocationRev4Spec (spec) where
 
-import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (forM, forM_, replicateM)
 import qualified Data.ByteString as BS
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import Data.Word (Word64, Word8)
 import Test.Hspec
@@ -119,7 +112,7 @@ callBy h by cap extra rel op params = do
           res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
        in Reply st (res >>= (`textField` "code")) res
 
--- | Case (b): @by@ revokes @target@, presenting the target itself.
+-- | @by@ revokes @target@, presenting the target itself (what case (b) was).
 revokeB :: H -> Identity -> Entity -> [Entity] -> IO Reply
 revokeB h by target extra = callBy h by target extra "system/capability" "revoke" (revokeParams target)
 
@@ -129,10 +122,6 @@ sc r = (rStatus r, rCode r)
 markerPath :: H -> Entity -> Text
 markerPath h t = "/" <> peerLocal (hPeer h) <> "/system/capability/revocations/" <> hexOf (entHash t)
 
-withdrawalPath :: H -> Entity -> Identity -> Text
-withdrawalPath h root s =
-  "/" <> peerLocal (hPeer h) <> "/system/capability/withdrawals/" <> hexOf (entHash root) <> "/" <> hexOf (idIdentityHash s)
-
 getAt :: H -> Text -> IO (Maybe Entity)
 getAt h = Store.getAt (peerStore (hPeer h))
 
@@ -140,7 +129,7 @@ peers :: [Identity] -> [Entity]
 peers = map idPeerEntity
 
 -- | Owner → client root (echo only), client → w link, w → v link; everything signed.
-data Chain = Chain {cRoot :: Entity, cLink :: Entity, cLink2 :: Entity, cBundle :: [Entity]}
+data Chain = Chain {cRoot :: Entity, cLink :: Entity, _cLink2 :: Entity, cBundle :: [Entity]}
 
 chainFor :: H -> [(Value, Value)] -> Chain
 chainFor h linkExtra =
@@ -155,50 +144,24 @@ withConstraints (VMap kvs) c = VMap (kvs ++ [(VText "constraints", c)])
 withConstraints g _ = g
 
 spec :: Spec
-spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, withdrawals, the count, the quota, undeclared constraints" $ do
-  describe "(1) case (b) is carried as the target" $ do
-    it "[RED] the granter presents the TARGET with no revoke capability: 200, marker revoked_by = author, expires_at copied" $ do
+spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves it: revoke by token alone, M6, undeclared constraints" $ do
+  describe "(1) revoke is authorized by the ordinary capability check" $ do
+    -- D2: RED against the rev-6 build (200 and a marker, case (b)).
+    it "[RED] the granter presents the TARGET, holding no revoke capability: 403 capability_denied, nothing written" $ do
       h <- newH True
       let c = chainFor h [(VText "expires_at", VUInt 9000000000000)]
       r <- revokeB h (hClient h) (cLink c) (cBundle c)
-      sc r `shouldBe` (200, Nothing)
-      Just m <- getAt h (markerPath h (cLink c))
-      bytesField m "revoked_by" `shouldBe` Just (idIdentityHash (hClient h))
-      uintField m "expires_at" `shouldBe` Just 9000000000000
+      sc r `shouldBe` (403, Just "capability_denied")
+      getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isNothing)
 
-    it "[RED] an upstream granter revokes a link two levels down by presenting it" $ do
-      h <- newH True
-      let c = chainFor h []
-      sc <$> revokeB h (hClient h) (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
-      getAt h (markerPath h (cLink2 c)) >>= (`shouldSatisfy` isJust)
-
-    it "[RED] presenting its OWN (non-target) capability is case (a): no revoke cap -> 403, nothing written" $ do
+    it "presenting its OWN capability, which does not cover revoke: 403, nothing written" $ do
       h <- newH True
       let c = chainFor h []
       r <- callBy h (hClient h) (cRoot c) (cBundle c) "system/capability" "revoke" (revokeParams (cLink c))
       sc r `shouldBe` (403, Just "capability_denied")
       getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isNothing)
 
-    it "[RED] an EXPIRED target is still revocable by its granter (expiry is not checked)" $ do
-      h <- newH True
-      let c = chainFor h [(VText "expires_at", VUInt 2)]
-      sc <$> revokeB h (hClient h) (cLink c) (cBundle c) `shouldReturn` (200, Nothing)
-      getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isJust)
-
-    it "[RED] an already-revoked target: case (b) answers 200 and the marker is never overwritten" $ do
-      h <- newH True
-      let c = chainFor h []
-          pre = makeEntity "system/capability/revocation" (VMap [(VText "token", VBytes (entHash (cLink c))), (VText "revoked_at", VUInt 1)])
-      Store.bind (peerStore (hPeer h)) (markerPath h (cLink c)) pre
-      sc <$> revokeB h (hClient h) (cLink c) (cBundle c) `shouldReturn` (200, Nothing)
-      Store.hashAt (peerStore (hPeer h)) (markerPath h (cLink c)) `shouldReturn` Just (entHash pre)
-
-    -- Re-pointed 2026-10-07 (M1 aligns with go-the-reference; our Q-31 reading): a
-    -- grantee presenting its OWN token to revoke that token fails the case-(b)
-    -- predicate (it is not a granter), so it is CASE (A) — ordinary verification and
-    -- check_permission on that same token. This row asserted 403 even when the token
-    -- grants revoke; it is split into the two case-(a) outcomes.
-    it "[RED] the target's GRANTEE presenting it, the token granting revoke on itself: case (a) -> 200 and the marker" $ do
+    it "the target's GRANTEE presenting it, the token granting revoke on itself: 200 and the marker, revoked_by = the grantee" $ do
       h <- newH True
       let cl = hClient h
           root = tok (hOwner h) cl Nothing [openGrant] []
@@ -207,8 +170,9 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       sc <$> revokeB h w link bundle `shouldReturn` (200, Nothing)
       Just m <- getAt h (markerPath h link)
       bytesField m "revoked_by" `shouldBe` Just (idIdentityHash w)
+      field m "charged_to" `shouldBe` Nothing
 
-    it "the target's GRANTEE presenting it, the token WITHOUT revoke scope: case (a) -> 403, nothing written" $ do
+    it "the target's GRANTEE presenting it, the token WITHOUT revoke scope: 403, nothing written" $ do
       h <- newH True
       let cl = hClient h
           root = tok (hOwner h) cl Nothing [openGrant] []
@@ -217,72 +181,40 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       sc <$> revokeB h w link bundle `shouldReturn` (403, Just "capability_denied")
       getAt h (markerPath h link) >>= (`shouldSatisfy` isNothing)
 
-    it "a chain not rooted at this peer: 403 capability_denied" $ do
+    it "the grantee presenting a revoke-scoped token whose chain is not rooted at this peer: 403 capability_denied" $ do
       h <- newH True
       let cl = hClient h
-          root = tok f cl Nothing [echoGrant] []
-          link = tok cl w (Just root) [echoGrant] []
-      sc <$> revokeB h cl link [root, signEntity f root, link, signEntity cl link, idPeerEntity f, idPeerEntity w]
+          revG = grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]
+          root = tok f cl Nothing [revG] []
+          link = tok cl w (Just root) [revG] []
+      sc <$> revokeB h w link [root, signEntity f root, link, signEntity cl link, idPeerEntity f, idPeerEntity w, idPeerEntity cl]
+        `shouldReturn` (403, Just "capability_denied")
+      getAt h (markerPath h link) >>= (`shouldSatisfy` isNothing)
+
+    it "the grantee presenting an UNSIGNED revoke-scoped token: 403 capability_denied" $ do
+      h <- newH True
+      let cl = hClient h
+          revG = grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]
+          root = tok (hOwner h) cl Nothing [openGrant] []
+          link = tok cl w (Just root) [revG] []
+      sc <$> revokeB h w link [root, signEntity (hOwner h) root, link, idPeerEntity w, idPeerEntity cl]
         `shouldReturn` (403, Just "capability_denied")
 
-    it "an unsigned target: 403 capability_denied" $ do
-      h <- newH True
-      let c = chainFor h []
-          unsigned = filter (/= signEntity (hClient h) (cLink c)) (cBundle c)
-      sc <$> revokeB h (hClient h) (cLink c) unsigned `shouldReturn` (403, Just "capability_denied")
-
-  describe "(2) a multi-granter root: a constituent withdraws its own signature" $ do
-    it "[RED] a signer withdraws: 200, a withdrawal record {token, signer, revoked_at}, NO revocation marker" $ do
+  describe "(2) a multi-granter root: no withdrawal (D3)" $
+    -- RED against the rev-6 build (200 and a withdrawal record).
+    it "[RED] a constituent revoking the root it signed, holding no revoke capability: 403, no withdrawal, no marker" $ do
       h <- newH True
       let g = groupRoot [hOwner h, hClient h, x] 2 w [echoGrant]
           bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g] ++ peers [w, x]
-      sc <$> revokeB h (hClient h) g bundle `shouldReturn` (200, Nothing)
-      Just wd <- getAt h (withdrawalPath h g (hClient h))
-      bytesField wd "token" `shouldBe` Just (entHash g)
-      bytesField wd "signer" `shouldBe` Just (idIdentityHash (hClient h))
-      uintField wd "revoked_at" `shouldSatisfy` isJust
+          wdPath = "/" <> peerLocal (hPeer h) <> "/system/capability/withdrawals/" <> hexOf (entHash g) <> "/" <> hexOf (idIdentityHash (hClient h))
+      sc <$> revokeB h (hClient h) g bundle `shouldReturn` (403, Just "capability_denied")
+      getAt h wdPath >>= (`shouldSatisfy` isNothing)
       getAt h (markerPath h g) >>= (`shouldSatisfy` isNothing)
+      -- and the root still authorizes its grantee
+      sc <$> callBy h w g (bundle ++ peers [hClient h]) "system/validate/echo" "echo" ping `shouldReturn` (200, Nothing)
 
-    it "a non-signer's case (b) on a group root: 403" $ do
-      h <- newH True
-      let g = groupRoot [hOwner h, hClient h, x] 2 w [echoGrant]
-          bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g] ++ peers [w, x, v]
-      sc <$> revokeB h v g bundle `shouldReturn` (403, Just "capability_denied")
-
-    it "a listed signer whose signature is absent cannot withdraw: 403" $ do
-      h <- newH True
-      let g = groupRoot [hOwner h, hClient h, x] 2 w [echoGrant]
-          bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g] ++ peers [w, x]
-      sc <$> revokeB h x g bundle `shouldReturn` (403, Just "capability_denied")
-
-    it "a constituent is NOT a granter of a link below the group root (our reading): 403" $ do
-      h <- newH True
-      let g = groupRoot [hOwner h, hClient h, x] 2 w [echoGrant]
-          l = tok w v (Just g) [echoGrant] []
-          bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g, l, signEntity w l] ++ peers [w, x, v]
-      sc <$> revokeB h (hClient h) l bundle `shouldReturn` (403, Just "capability_denied")
-      getAt h (markerPath h l) >>= (`shouldSatisfy` isNothing)
-
-  describe "(3) the multi-granter count: verified, unwithdrawn signatures against threshold" $ do
-    it "[RED] 2-of-2 signed by both: after one withdrawal the root authorizes nothing" $ do
-      h <- newH True
-      let g = groupRoot [hOwner h, hClient h] 2 w [echoGrant]
-          bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g] ++ peers [w, hClient h]
-      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (200, Nothing)
-      sc <$> revokeB h (hClient h) g bundle `shouldReturn` (200, Nothing)
-      -- L-18 (re-pointed 2026-10-08): a withdrawal-killed root is capability_revoked.
-      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_revoked")
-
-    it "[RED] 2-of-3 signed by all three: one withdrawal leaves it valid, a second kills it" $ do
-      h <- newH True
-      let g = groupRoot [hOwner h, hClient h, x] 2 w [echoGrant]
-          bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g, signEntity x g] ++ peers [w, x, hClient h]
-      sc <$> revokeB h (hClient h) g bundle `shouldReturn` (200, Nothing)
-      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (200, Nothing)
-      sc <$> revokeB h x g bundle `shouldReturn` (200, Nothing)
-      sc <$> callBy h w g bundle "system/validate/echo" "echo" ping `shouldReturn` (403, Just "capability_revoked")
-
-    it "[RED] M6: the local peer listed but NOT signed -> Deny, even with threshold met by others" $ do
+  describe "(3) M6 (landed)" $
+    it "M6: the local peer listed but NOT signed -> Deny, even with threshold met by others" $ do
       let local = identOf 0xD1
           a = identOf 0xD2
           b = identOf 0xD3
@@ -291,60 +223,6 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       fst (verifyCapabilityChain (idPeerId local) 0 (`lookup` inc) inc g) `shouldBe` Deny
       let inc' = inc ++ [(entHash s, s) | s <- [signEntity local g]]
       fst (verifyCapabilityChain (idPeerId local) 0 (`lookup` inc') inc' g) `shouldBe` Allow
-
-  describe "(5) the per-revoker quota (1024, markers and withdrawals together)" $ do
-    it "[RED] the 1025th case-(b) write is 429 rate_limited, nothing written; re-revoking is 200; another revoker is unaffected" $ do
-      h <- newH True
-      let cl = hClient h
-          root = tok (hOwner h) cl Nothing [echoGrant] []
-          base = [root, signEntity (hOwner h) root, idPeerEntity w]
-          linkN i = tok cl w (Just root) [echoGrant] [(VText "created_at", VUInt i)]
-          g1 = groupRoot [hOwner h, cl] 2 w [echoGrant]
-          g2 = groupRoot [hOwner h, cl, x] 2 w [echoGrant]
-          gBundle g = [g, signEntity (hOwner h) g, signEntity cl g] ++ peers [w, x]
-      -- One withdrawal + 1023 markers = 1024 writes by the client.
-      sc <$> revokeB h cl g1 (gBundle g1) `shouldReturn` (200, Nothing)
-      oks <- forM [1 .. 1023] $ \i -> let l = linkN i in rStatus <$> revokeB h cl l (base ++ [l, signEntity cl l])
-      filter (/= 200) oks `shouldBe` []
-      let over = linkN 5000
-      sc <$> revokeB h cl over (base ++ [over, signEntity cl over]) `shouldReturn` (429, Just "rate_limited")
-      getAt h (markerPath h over) >>= (`shouldSatisfy` isNothing)
-      -- A withdrawal is counted against the same revoker.
-      sc <$> revokeB h cl g2 (gBundle g2) `shouldReturn` (429, Just "rate_limited")
-      getAt h (withdrawalPath h g2 cl) >>= (`shouldSatisfy` isNothing)
-      -- An already-written marker is not a new write: still 200.
-      let l1 = linkN 1
-      sc <$> revokeB h cl l1 (base ++ [l1, signEntity cl l1]) `shouldReturn` (200, Nothing)
-      -- Another revoker has its own quota.
-      let l2 = tok w v (Just (linkN 1)) [echoGrant] []
-      sc <$> revokeB h w l2 (base ++ [linkN 1, signEntity cl (linkN 1), l2, signEntity w l2, idPeerEntity v])
-        `shouldReturn` (200, Nothing)
-
-    it "[RED] concurrent revokes cannot overshoot: 1020 written, 10 racing -> exactly 4 x 200 and 6 x 429" $ do
-      h <- newH True
-      let cl = hClient h
-          root = tok (hOwner h) cl Nothing [echoGrant] []
-          base = [root, signEntity (hOwner h) root, idPeerEntity w]
-          linkN i = tok cl w (Just root) [echoGrant] [(VText "created_at", VUInt i)]
-          go i = let l = linkN i in rStatus <$> revokeB h cl l (base ++ [l, signEntity cl l])
-      pre <- forM [1 .. 1020] go
-      filter (/= 200) pre `shouldBe` []
-      vars <- replicateM 10 newEmptyMVar
-      forM_ (zip [2001 ..] vars) $ \(i, mv) -> forkIO (go i >>= putMVar mv)
-      raced <- mapM takeMVar vars
-      (length (filter (== 200) raced), length (filter (== 429) raced)) `shouldBe` (4, 6)
-
-  describe "(6) grow-only covers withdrawals" $
-    it "[RED] tree put under withdrawals/ is 403 permission_denied; withdrawalsX is not refused" $ do
-      h <- newH True
-      let putCap = grantOf ["system/tree"] ["put"] ["*", "/*/*"]
-          e = makeEntity "primitive/any" (VMap [(VText "v", VUInt 1)])
-          params = makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor e)])
-          putAt rel = call h [putCap] "system/tree" "put" params (Just (treeGetResource [rel] []))
-      sc <$> putAt ("system/capability/withdrawals/" <> hexOf (entHash e) <> "/" <> hexOf (entHash e))
-        `shouldReturn` (403, Just "permission_denied")
-      sc <$> putAt "system/capability/withdrawals" `shouldReturn` (403, Just "permission_denied")
-      rStatus <$> putAt "system/capability/withdrawalsX" `shouldReturn` 200
 
   describe "(7) S-13 rev 4: an undeclared constraints key makes the ENTRY unreadable at that handler" $ do
     let undeclared = VMap [(VText "max_rows", VUInt 5)]
@@ -378,38 +256,24 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       checkPathPermission lp "get" path (tokOf (withConstraints treeG undeclared)) "system/tree" `shouldBe` False
       checkPathPermission lp "get" path (tokOf (withConstraints treeG (VMap []))) "system/tree" `shouldBe` True
 
-  describe "(8) system/handler unregister cannot unbind the grow-only sets" $ do
-    -- The defect (found on the go sibling, TestS7r4UnregisterCannotUnbindGrowOnly):
-    -- unregister unbinds `/{local}/{pattern}` for whatever pattern the resource names,
-    -- so `system/handler/system/capability/revocations/{hex}` deletes the marker and
-    -- the revoked chain revives. A marker or a withdrawal is written only by revoke.
-    let unregCap = grantOf ["system/handler"] ["unregister"] ["*", "/*/*"]
-        unreg h rel =
-          call h [unregCap] "system/handler" "unregister"
-            (makeEntity "system/handler/unregister-request" (VMap []))
-            (Just (treeGetResource ["system/handler/" <> rel] []))
-        echoBy h by cap bundle = sc <$> callBy h by cap bundle "system/validate/echo" "echo" ping
-    it "[RED] unregister naming a revocation marker: 403 permission_denied, marker intact, the chain stays revoked" $ do
+  describe "(8) system/handler unregister is authorized like register (D6: nothing reserved)" $
+    -- RED against the rev-6 build (403 permission_denied, the marker kept). A token
+    -- that covers the unbind un-revokes: that is what the token grants, and landed
+    -- §6.2 forbids a mechanism that would stop it.
+    it "[RED] unregister naming a revocation marker, covered: 200, the marker unbound, the chain served again" $ do
       h <- newH True
       let c = chainFor h []
           bundle = cBundle c ++ peers [hClient h]
-      echoBy h w (cLink c) bundle `shouldReturn` (200, Nothing)
-      sc <$> revokeB h (hClient h) (cLink c) (cBundle c) `shouldReturn` (200, Nothing)
-      echoBy h w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")
-      let rel = "system/capability/revocations/" <> hexOf (entHash (cLink c))
-      sc <$> unreg h rel `shouldReturn` (403, Just "permission_denied")
-      getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isJust)
-      echoBy h w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")
-      echoBy h v (cLink2 c) (bundle ++ peers [v]) `shouldReturn` (403, Just "capability_revoked")
-
-    it "[RED] unregister naming a withdrawal (and the bare withdrawals/ base): 403, withdrawal intact, the root stays dead" $ do
-      h <- newH True
-      let g = groupRoot [hOwner h, hClient h] 2 w [echoGrant]
-          bundle = [g, signEntity (hOwner h) g, signEntity (hClient h) g] ++ peers [w, hClient h]
-      echoBy h w g bundle `shouldReturn` (200, Nothing)
-      sc <$> revokeB h (hClient h) g bundle `shouldReturn` (200, Nothing)
-      let rel = "system/capability/withdrawals/" <> hexOf (entHash g) <> "/" <> hexOf (idIdentityHash (hClient h))
-      sc <$> unreg h rel `shouldReturn` (403, Just "permission_denied")
-      sc <$> unreg h "system/capability/withdrawals" `shouldReturn` (403, Just "permission_denied")
-      getAt h (withdrawalPath h g (hClient h)) >>= (`shouldSatisfy` isJust)
-      echoBy h w g bundle `shouldReturn` (403, Just "capability_revoked")
+          unregCap = grantOf ["system/handler"] ["unregister"] ["*", "/*/*"]
+          revokeCap = grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]
+          echoBy by cap bndl = sc <$> callBy h by cap bndl "system/validate/echo" "echo" ping
+          rel = "system/capability/revocations/" <> hexOf (entHash (cLink c))
+      echoBy w (cLink c) bundle `shouldReturn` (200, Nothing)
+      sc <$> call h [revokeCap] "system/capability" "revoke" (revokeParams (cLink c)) Nothing `shouldReturn` (200, Nothing)
+      echoBy w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")
+      sc <$> call h [unregCap] "system/handler" "unregister"
+        (makeEntity "system/handler/unregister-request" (VMap []))
+        (Just (treeGetResource ["system/handler/" <> rel] []))
+        `shouldReturn` (200, Nothing)
+      getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isNothing)
+      echoBy w (cLink c) bundle `shouldReturn` (200, Nothing)

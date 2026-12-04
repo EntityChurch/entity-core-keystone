@@ -28,6 +28,23 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# LOWERED 337 -> 334 (2026-10-11, the rev-11 M1 round: landed 0.8.3.25 plus what keystone's
+# revision-11 analysis keeps). -20 DELETED with the code they tested (a removal deletes its
+# tests): Rev56Tests 9 (testS6WithdrawalKilledRootIsCapabilityRevoked,
+# testS9CarriedRevocationRefusesAuthenticate, testS9PeerRevocationsAreGrowOnly,
+# testS9CacheIsBounded, testS9ChainNamedRevocationIsChargedToTheRootGrantee,
+# testAudienceRuleOffDoesNotReadAudience, testRev5CaseBChargedToTheRootGrantee,
+# testRev6PreThresholdWithdrawalNeedsTheHeldGroup, testRev6QuotaCountSurvivesRestart);
+# RevocationRev4Tests 10 (every case-(b), withdrawal, quota and grow-only row);
+# RevocationEveryLinkTests 1 (testS7GranterRevokesOwnLink). +17: Rev11Tests 16 (D2, D3, D6,
+# D8 x2 incl. the granter-frame fallback row, B1 x2, B2 x3, B3 x3, B4, B5, B6) and
+# TypeRegistryTests +1 (multi-granter declares `audience`). Red first, against HEAD 1a61392b in a
+# scratch copy: Rev11Tests 15 of 15 red (the seed-loader row cannot compile there), Rev56Tests 3
+# changed rows red (audience always on, G-2's code, S-9 retention), OwnSignatureTests red —
+# 37 tests, 54 failures. Changed in place: SignatureSlotTests' ingest row became the put-carriage
+# row, PeerIDOfTests' ingest and store-frame rows moved to the request view, PolicyPatternTests'
+# caller now holds what its entry grants (S-15), TypeRegistryTests declares the one type ahead of
+# the harvested corpus.
 # RAISED 331 -> 337 (2026-10-08, M1 fix-up after the go 7f10079 census): Rev56Tests +6 —
 # testAudienceRuleOffDoesNotReadAudience (A: rev 6's audience rule HELD behind
 # Capability.MULTI_GRANTER_AUDIENCE_REV6 = false; testRev6AudienceRequiredInSignersAndLocal
@@ -146,7 +163,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-337}"
+FLOOR="${SWIFT_TEST_FLOOR:-334}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

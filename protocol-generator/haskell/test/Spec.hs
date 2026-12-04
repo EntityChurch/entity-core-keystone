@@ -36,6 +36,7 @@ import qualified RevocationEveryLinkSpec
 import qualified RestrictionFailClosedSpec
 import qualified RevocationRev4Spec
 import qualified Rev56Spec
+import qualified M1Rev11Spec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -89,3 +90,4 @@ main = hspec $ do
   RestrictionFailClosedSpec.spec
   RevocationRev4Spec.spec
   Rev56Spec.spec
+  M1Rev11Spec.spec

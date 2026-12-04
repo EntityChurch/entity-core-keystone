@@ -8,7 +8,8 @@
           key_type, and the bytes verify. A slot holding a signature that does not verify is
           reclaimed by one that does; a verified binding is never displaced. ONE choke point:
           [Store.bind] / [Store.bind_checked] (every bind in src/ goes through it), so envelope
-          ingest, tree put, register and the bootstrap are all covered. A refused tree put
+          tree put (and a put's carried signatures over its entity), register and the
+          bootstrap are all covered. A refused tree put
           answers 403 permission_denied.
      F1   go found a party's signature written at ANOTHER peer's slot in four places; the slot
           check refuses that shape (S10f) and this file asserts the peer's own writes land at
@@ -133,7 +134,7 @@ let s10_store ~check =
   in
   check ("S10m no src/ file other than store.ml calls Store.bind_raw (" ^ String.concat "," offenders ^ ")") (offenders = [])
 
-(* ── S10 through the peer: tree put, ingest, register, bootstrap ───────────── *)
+(* ── S10 through the peer: tree put, a put's carried signatures, register, bootstrap ───────────── *)
 let tree_put_exec ~(by : Identity.t) ~cap_h target_path (e : Model.entity) =
   let params = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "entity", Model.to_cbor e) ]) in
   let exec =
@@ -155,12 +156,12 @@ let s10_peer ~check =
     Peer.mint_token p ~grantee_hash:c.Identity.identity_hash
       ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "/*/*" ] ] ()
   in
-  let put path e =
+  let put ?(extra = []) path e =
     let exec = tree_put_exec ~by:c ~cap_h:cap.Model.hash path e in
     let esig = Identity.sign_entity c exec in
     M1_rev4.status_code
       (Peer.dispatch p conn
-         { Model.root = exec; included = inc [ cap; capsig; p.Peer.identity.Identity.peer_entity; c.Identity.peer_entity; esig ] })
+         { Model.root = exec; included = inc ([ cap; capsig; p.Peer.identity.Identity.peer_entity; c.Identity.peer_entity; esig ] @ extra) })
   in
   let target = Model.make ~typ:"test/k28-target" (Cbor.Map [ (Cbor.Text "at", Cbor.Uint (Peer.now_ms ())) ]) in
   let path = slot c target in
@@ -178,17 +179,18 @@ let s10_peer ~check =
   row ~check "S10x the caller's genuine signature at the LOCAL peer's slot (F-1 shape)"
     (put (slot p.Peer.identity tgt2) (genuine c tgt2)) (403, "permission_denied");
   row ~check "S10x ANTECEDENT: an ordinary tree put through the same cap" (put ("/" ^ p.Peer.local_peer ^ "/app/s10/x") target) (200, "");
-  (* envelope ingest goes through the same check: junk in [included] does not bind, nor
-     displace; a genuine one binds at the SIGNER's slot *)
+  (* A put's carried signatures over ITS entity go through the same check (re-pointed
+     2026-10-11 from envelope ingestion, which D8 deletes): junk does not bind, nor
+     displace; a genuine one binds at the SIGNER's slot. *)
   let tgt3 = Model.make ~typ:"test/k28-target" (Cbor.Map [ (Cbor.Text "at", Cbor.Uint 3L) ]) in
-  let root = Model.make ~typ:"system/protocol/execute" (Cbor.Map []) in
-  Peer.ingest_signatures p { Model.root; included = inc [ junk c tgt3; c.Identity.peer_entity ] };
-  check "S10y ingest of a junk included signature binds nothing" (Store.hash_at p.Peer.store ~path:(slot c tgt3) = None);
-  Peer.ingest_signatures p { Model.root; included = inc [ genuine c tgt3; c.Identity.peer_entity ] };
-  check "S10y ANTECEDENT: ingest of the genuine one binds it at the signer's slot"
+  let tpath = "/" ^ p.Peer.local_peer ^ "/app/s10/y" in
+  ignore (put ~extra:[ junk c tgt3 ] tpath tgt3);
+  check "S10y a put carrying a junk signature over its entity binds nothing at the slot" (Store.hash_at p.Peer.store ~path:(slot c tgt3) = None);
+  ignore (put ~extra:[ genuine c tgt3 ] tpath tgt3);
+  check "S10y ANTECEDENT: a put carrying the genuine one binds it at the signer's slot"
     (Store.hash_at p.Peer.store ~path:(slot c tgt3) = Some (genuine c tgt3).Model.hash);
-  Peer.ingest_signatures p { Model.root; included = inc [ junk c tgt3; c.Identity.peer_entity ] };
-  check "S10y ingest of junk afterwards does not displace it"
+  ignore (put ~extra:[ junk c tgt3 ] tpath tgt3);
+  check "S10y a put carrying junk afterwards does not displace it"
     (Store.hash_at p.Peer.store ~path:(slot c tgt3) = Some (genuine c tgt3).Model.hash);
   (* S10r: the peer's own signature writes land at the SIGNER's (local) slot and verify *)
   let lp = p.Peer.local_peer in

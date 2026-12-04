@@ -2,10 +2,11 @@ package peer
 
 // Rev 5 + 6 fix-up after the first census at go 7f10079:
 //
-//   A  the rev-6 multi-granter `audience` rule is HELD behind MultiGranterAudienceRev6
-//      (off by default): off, `audience` is not read at all; M6 stays in force.
+//   A  (deleted 2026-10-11 with the MultiGranterAudienceRev6 switch: the `audience`
+//      rule is the only behaviour, pinned in rev56_test.go and rev11_test.go.)
 //   B  S-8's delegation edits (revision 5, §5.7): a link is refused when its created_at
-//      is later than F + S, or its expires_at later than its parent's; under a
+//      is later than F + S (403 capability_not_yet_valid since 2026-10-11, G-2), or its
+//      expires_at later than its parent's; under a
 //      max_delegation_ttl caveat a link with no expires_at is refused and child_ttl is
 //      measured from min(created_at, F + S); outside that caveat a link with no
 //      expires_at under a parent that has one is ACCEPTED; the parent's created_at is
@@ -20,39 +21,7 @@ import (
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
 
-// withAudienceRev6 runs one test with the held rev-6 audience rule ON.
-func withAudienceRev6(t *testing.T) {
-	t.Helper()
-	prev := MultiGranterAudienceRev6
-	MultiGranterAudienceRev6 = true
-	t.Cleanup(func() { MultiGranterAudienceRev6 = prev })
-}
-
 // ── A ───────────────────────────────────────────────────────────────────────
-
-func TestRev56AudienceHeldOffByDefault(t *testing.T) {
-	if MultiGranterAudienceRev6 {
-		t.Fatal("MultiGranterAudienceRev6 must default to false (held until the rev-6 oracle)")
-	}
-	gr := newR4Group(t)
-	L := gr.p.identity
-	ids := []Identity{L, gr.b, gr.c}
-	all := append(append([]Identity{}, ids...), gr.g)
-	run := func(aud *cbor.Value, signBy ...Identity) outcome {
-		root := r56Root(t, ids, 2, gr.g, aud)
-		return r56Get(gr.p, gr.g, root.Hash, r56Inc(root, all, signBy...))
-	}
-	r56Served(t, run(nil, L, gr.b), "off: a root with no audience is admitted")
-	pid := cbor.Text(L.PeerID())
-	r56Served(t, run(&pid, L, gr.b), "off: revision 5's peer-id audience is not read")
-	r56Served(t, run(audOf(gr.b), L, gr.b), "off: an audience naming another constituent is not read")
-	// M6 stays in force: the local peer listed AND signed.
-	r4Expect(t, run(nil, gr.b, gr.c), 403, "capability_denied", "off: threshold met without the local peer's signature")
-	outsider := []Identity{gr.b, gr.c, gr.d}
-	root := r56Root(t, outsider, 2, gr.g, nil)
-	r4Expect(t, r56Get(gr.p, gr.g, root.Hash, r56Inc(root, append(outsider, gr.g), gr.b, gr.c)), 403,
-		"capability_denied", "off: the local peer not listed")
-}
 
 // ── B ───────────────────────────────────────────────────────────────────────
 
@@ -116,10 +85,9 @@ func TestRev56DelegationFutureCreatedAtRefused(t *testing.T) {
 	now := nowMillis()
 	// created_at later than F + S, with a not_before that is already valid: the link's
 	// own validity interval passes, the future-dating rule refuses it.
-	o := r56Chain(t, f, nil, []cbor.Pair{at("created_at", now+3_600_000), at("not_before", now-60_000)})
-	if o.status != 403 {
-		t.Errorf("a future-dated link (created_at = F + 1 h): answered %d %q, want 403", o.status, ocCode(o))
-	}
+	// G-2 (revision 11): 403 capability_not_yet_valid — BEFORE: any 403 (it was denied).
+	r4Expect(t, r56Chain(t, f, nil, []cbor.Pair{at("created_at", now+3_600_000), at("not_before", now-60_000)}),
+		403, "capability_not_yet_valid", "a future-dated link (created_at = F + 1 h)")
 	// Inside S it is not future-dated.
 	r56Served(t, r56Chain(t, f, nil, []cbor.Pair{at("created_at", now+10_000), at("not_before", now-60_000)}),
 		"created_at 10 s ahead, inside S")
