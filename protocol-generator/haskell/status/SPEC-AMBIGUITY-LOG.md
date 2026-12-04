@@ -357,6 +357,23 @@ the next deliberate re-pin; the index-state already bounds it ≤ the LTS snapsh
 
 ---
 
+## A-HS-013: the `tls` package's TLS 1.3 exporter is wrong — known, recorded here, not filed
+
+**Section:** channel binding `tls13` (RFC 9266 `tls-exporter`; keystone finding F104). Found 2026-10-13 on the
+`tls13` spike, not on `dev`.
+**What:** `Network.TLS.Context.exporter` derives the exporter secret with `TranscriptHash ""` (empty bytes), where
+RFC 8446 §7.5 says `Derive-Secret(Secret, label, "")`, i.e. context `Hash("")`. The package's own key schedule
+passes `hash usedHash ""` at every other call site (`Handshake/Common13.hs`). Present in 2.4.3 and still in 2.4.11
+(read from source). haskell↔haskell `tls13` agrees with itself; haskell↔go fails on the session proof's binding,
+and correcting the one argument makes every cross-library pair pass.
+**Our handling:** the spike corrects the argument locally (uncommitted patch). When this peer's `tls13` leaves the
+spike branch it carries that correction, or a fixed `tls` release, and `tools/spike/tls13-interop.sh` against the go
+peer is its check.
+**Escalation:** operator — local. **Not filed upstream, by the operator's decision (2026-10-15):** known, recorded
+here, filed later if we pursue it. Not an open question; do not re-raise it as one.
+
+---
+
 ## S5 finalization — every item tagged; nothing untagged
 
 S5 publish gate: the ambiguity log is finalized — each item carries an owner + a

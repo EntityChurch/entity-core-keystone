@@ -564,3 +564,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   swift's `testPersistedAuthorityIsNotAPresentedCapability` (persist, then present by hash → 403); the same row
   was asked of go (`ROUTING-2026-10-12-b-entity-core-go-revision-14-is-built-on-m1-the-transport-vectors-match-yours-on-every-field-and-two-findings-in-s-15` §2).
   The other four M1 peers pass the full census, which is evidence, not a unit row — **a candidate** until each has it.
+
+- **A census driven by hand, outside `run-s4.sh`, skips six multisig rows unless the peer has a persistent identity
+  (2026-10-15, K-16).** Running go's oracle at `ee68ead` against the spike peers from an ad-hoc driver gave
+  `116 → 122` skips. The six were all `multisig.*` (*"no on-disk keypair matched peer_id"*): the validator co-signs AS
+  the peer, and `run-s4.sh` makes that possible by provisioning `~/.entity/peers/conformance/keypair` (seed `0x11×32`)
+  and starting the peer `--name conformance`. A driver that starts the peer ephemeral measures less and reports it
+  only as a skip count. **Mechanism:** a skip count is a sum, and a sum that moves by the same amount a harness
+  change would explain hides which one moved it. **Do:** before reading a skip total that differs from the pinned
+  report, diff the SKIP set by check name against `protocol-generator/<peer>/status/CONFORMANCE-REPORT.json`; any
+  new skip is the harness's until shown otherwise. **Enforcement point:** none yet beyond the driver itself (the
+  spike's `tools/spike/k16-cell.sh` provisions the key). A candidate: a census helper that refuses to start a peer
+  without `--name`.

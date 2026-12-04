@@ -662,14 +662,23 @@ plainInitiator st = do
     Nothing -> Left "plain: responder closed (it does not accept plain)"
 
 -- | The responder's side: read all 36 bytes before sending anything; a wrong
--- prefix, a version other than @0x01@ or a short read closes with NO byte.
+-- prefix, a version other than @0x01@ or a short read closes with NO byte. The
+-- prefix is checked a byte at a time, so a stream that is not a plain open is
+-- closed at its first wrong byte rather than held until 36 bytes arrive (K-16).
 plainResponder :: Stream -> IO (Either String ByteString)
-plainResponder st = do
-  m <- stRecv st 36
-  case m of
-    Just b | BS.take 4 b == plainPrefix -> do
-      rr <- getRandomBytes 32
-      stSend st (BS.singleton 0x00 <> rr)
-      pure (Right (plainBindingValue (BS.drop 4 b) rr))
-    Just _ -> pure (Left "plain: not \"ECP\" 0x01")
-    Nothing -> pure (Left "plain: short read")
+plainResponder st = go (BS.unpack plainPrefix)
+  where
+    go (p : ps) = do
+      m <- stRecv st 1
+      case m of
+        Just b | BS.unpack b == [p] -> go ps
+        Just _ -> pure (Left "plain: not \"ECP\" 0x01")
+        Nothing -> pure (Left "plain: short read")
+    go [] = do
+      m <- stRecv st 32
+      case m of
+        Just ri -> do
+          rr <- getRandomBytes 32
+          stSend st (BS.singleton 0x00 <> rr)
+          pure (Right (plainBindingValue ri rr))
+        Nothing -> pure (Left "plain: short read")

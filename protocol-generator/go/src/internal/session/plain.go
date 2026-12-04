@@ -85,19 +85,24 @@ func InitiatePlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
 }
 
 // AcceptPlain reads the initiator's 36 bytes and answers. A wrong prefix, a version
-// other than 0x01 or a short read closes with no byte (the caller closes raw).
+// other than 0x01 or a short read closes with no byte (the caller closes raw). The
+// prefix is checked a byte at a time, so a stream that is not a plain open is closed at
+// its first wrong byte rather than held until 36 bytes arrive (K-16: go's
+// session_malformed_flight_closed_no_byte sends a 27-byte HTTP line).
 func AcceptPlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
 	lc := &limitConn{Conn: raw}
 	lc.limit.Store(preLimit)
 	r := bufio.NewReaderSize(lc, 64*1024)
 	first := make([]byte, 36)
-	if _, err := io.ReadFull(r, first); err != nil {
-		return nil, ErrFailed
-	}
 	for i, b := range plainPrefix {
-		if first[i] != b {
+		got, err := r.ReadByte()
+		if err != nil || got != b {
 			return nil, ErrFailed
 		}
+		first[i] = got
+	}
+	if _, err := io.ReadFull(r, first[len(plainPrefix):]); err != nil {
+		return nil, ErrFailed
 	}
 	rr := make([]byte, 32)
 	if _, err := rand.Read(rr); err != nil {
