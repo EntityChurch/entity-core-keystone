@@ -48,10 +48,10 @@ nestV n = VArray [nestV (n - 1)]
 -- wherever the frame still decodes).
 helloAtDepth :: Text -> Int -> BS.ByteString
 helloAtDepth rid total =
-  let base = either (error . show) depthOf (decode (helloFrame "probe"))
-      -- the base frame's deepest container is the protocols array, a SIBLING of the
-      -- unknown field, so the field's value starts one level below `base - 1`
-   in helloWith rid [(VText "xdeep", nestV (total - (base - 1)))]
+  let base = either (error . show) depthOf (decode (helloWith "probe" [(VText "xdeep", VUInt 0)]))
+      -- with the field a scalar, the base frame's deepest container is the params
+      -- data map holding it, so the field's arrays start one level below `base`
+   in helloWith rid [(VText "xdeep", nestV (total - base))]
 
 isTooDeep :: Either CodecError a -> Bool
 isTooDeep (Left (TooDeep _)) = True
@@ -92,12 +92,12 @@ spec = describe "Q-7 / P-7: a declared received-nesting-depth bound (64), at eve
       -- one connection each: a second hello on an established connection is a 409
       let f64 = helloAtDepth "d-64" 64
       either (error . show) depthOf (decode f64) `shouldBe` 64
-      a0 <- withConn port $ \s -> rxSend s (helloFrame "d-own")
-      a1 <- withConn port $ \s -> rxSend s f64
+      a0 <- withEstConn port $ \s -> rxSend s (helloFrame "d-own")
+      a1 <- withEstConn port $ \s -> rxSend s f64
       (a0, a1) `shouldBe` (Answer 200 "" "d-own", Answer 200 "" "d-64")
 
   it "wire: bound + 1 (a hello nested to 65) → 400 invalid_request, and the same connection then serves a hello" $
-    withListeningPeer $ \_ port -> withConn port $ \s -> do
+    withListeningPeer $ \_ port -> withEstConn port $ \s -> do
       let f65 = helloAtDepth "d-65" 65
       isTooDeep (decode f65) `shouldBe` True
       a <- rxSend s f65
@@ -107,9 +107,9 @@ spec = describe "Q-7 / P-7: a declared received-nesting-depth bound (64), at eve
 
   it "wire: the 20 000-deep frame → 400 invalid_request (uncorrelated: no id is recoverable), the same connection then serves a hello, and so does a fresh one" $
     withListeningPeer $ \_ port -> do
-      (a, b) <- withConn port $ \s -> do
+      (a, b) <- withEstConn port $ \s -> do
         a <- rxSend s (nestA 20000)
         b <- rxSend s (helloFrame "deep-after")
         pure (a, b)
-      c <- withConn port $ \s -> rxSend s (helloFrame "deep-fresh")
+      c <- withEstConn port $ \s -> rxSend s (helloFrame "deep-fresh")
       (a, b, c) `shouldBe` (Answer 400 "invalid_request" "", Answer 200 "" "deep-after", Answer 200 "" "deep-fresh")

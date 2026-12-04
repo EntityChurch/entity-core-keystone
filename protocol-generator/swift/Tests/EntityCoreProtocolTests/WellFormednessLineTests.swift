@@ -33,18 +33,18 @@ final class WellFormednessLineTests: XCTestCase {
 
     let me = try! Identity(seed: Array(repeating: UInt8(0xF1), count: 32))
 
+    /// The base frame: `connect:renew` on the established session (§4.4; it reads no params),
+    /// its params carrying the splice sites.
     func hello(_ rid: String) throws -> [UInt8] {
-        let params = try Model.make(type: "system/protocol/connect/hello", fields: [
-            ("peer_id", .text(me.peerID)),
-            ("nonce", .bytes([UInt8](repeating: 0x5a, count: 32))),
+        let params = try Model.make(type: "primitive/any", fields: [
+            ("xbytes", .bytes([UInt8](repeating: 0x5a, count: 32))),
             ("protocols", .array([.text("entity-core/1.0")])),
-            ("timestamp", .uint(1_700_000_000_000)),
             ("xint", .uint(5)),
             ("xnan", .float(.nan)),
             ("xfloat", .float(1.5)),
         ])
         return try Wire.encodeEnvelope(root: try Wire.buildExecute(
-            requestID: rid, uri: "system/protocol/connect", operation: "hello", params: params))
+            requestID: rid, uri: "system/protocol/connect", operation: "renew", params: params))
     }
 
     func enc(_ v: CBORValue) -> [UInt8] { try! CBOR.encode(v) }
@@ -120,8 +120,9 @@ final class WellFormednessLineTests: XCTestCase {
         let port = await server.port
         var failures: [String] = []
         // Control: the base frame is admitted.
+        let pid = await p.localPeerID
         do {
-            let s = try Listener.dial(port: port)
+            let s = try await dialSession(port: port, as: me, expecting: pid)
             let f = try hello("wf-ok")
             _ = await onBlockingThread { s.writeFrame(f) }
             let a = try? await readRemote(s, within: 5, "control")
@@ -129,7 +130,7 @@ final class WellFormednessLineTests: XCTestCase {
             s.close()
         }
         for r in try rows() {
-            let s = try Listener.dial(port: port)
+            let s = try await dialSession(port: port, as: me, expecting: pid)
             defer { s.close() }
             _ = await onBlockingThread { s.writeFrame(r.frame) }
             let a = try? await readRemote(s, within: 5, r.member)

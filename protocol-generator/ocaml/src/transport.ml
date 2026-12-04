@@ -1,275 +1,438 @@
-(* Transport (L4) — TCP listener + per-connection serve loop via stdlib
-   [Unix] + [Thread] (§1.6 framing, §4.8 inbound concurrency, §6.11 reentry).
+(* Transport — TCP listener, the session (core §4.0) on every connection, and the
+   per-session frame loop (§1.6 framing, §4.8 inbound concurrency, §6.11 reentry).
 
-   Concurrency model: one reader thread per connection demuxes inbound frames
-   (§6.11). An EXECUTE_RESPONSE is routed to the awaiting outbound caller by
-   [request_id]; an EXECUTE is dispatched on its OWN thread (§4.8) so a handler
-   that originates an outbound EXECUTE (§6.13(b)) and awaits its response does NOT
-   block the reader — the reader keeps reading and routes the response back. Writes
-   (inbound responses + outbound requests share the fd) are serialized by a mutex.
+   Every connection is a session: the responder runs [Session.respond], sends its
+   first frame (its hello, §4.1), admits only `authenticate` and what is pipelined
+   behind it until the session is established (§4.2), and then serves frames from
+   either end (§4.1 symmetry). The initiator side ([dial]) runs [Session.initiate],
+   authenticates the responder from its first frame (§4.7) before identifying itself,
+   and then serves the same loop.
 
-   The handler-facing outbound seam (§6.13(b)) is the per-connection [outbound]
-   primitive below, exposed to handlers via [Peer.conn.outbound]. Even though no
-   core handler originates, the seam is present and routed through §6.11 reentry —
-   the substrate must support a handler-initiated outbound the moment one is
-   registered (§6.13(a)). [Condition.wait] has no stdlib timeout: on the plain
-   [outbound] a never-arriving response is bounded by connection close (which
-   broadcasts all pending waiters); [outbound_within] adds a per-CALL timer thread for
-   GUIDE-CONFORMANCE §7a.1b's deadline_ms (R-h), never a connection-wide one. *)
+   Concurrency: one reader thread per session demultiplexes inbound frames by root
+   type. An EXECUTE_RESPONSE is routed to the awaiting outbound caller by
+   [request_id] (§6.11(b)); one that answers nothing outstanding is discarded
+   (§4.2a). An EXECUTE runs on its OWN thread (§4.8), so a handler that originates an
+   outbound EXECUTE and awaits its response does not block the reader. Every write is
+   encrypt-and-write under the session's lock (§6.11 (a′)). *)
+
+(* Set PEER_DEBUG=1 to log why a session ended (stderr). *)
+let debug_on = Sys.getenv_opt "PEER_DEBUG" = Some "1"
+let debug fmt = Printf.ksprintf (fun s -> if debug_on then prerr_endline ("peer: " ^ s)) fmt
+
+(* ── declared bounds (§4.0, §4.10) ───────────────────────────────────────── *)
+
+(* §4.10(e): concurrent sessions whose initiator is not yet authenticated. As the
+   bound is reached the OLDEST is dropped (the text's SHOULD). *)
+let max_pre_auth_sessions = ref 256
+
+(* §4.10(f): time from accept to a verified authenticate (RECOMMENDED 10 s). *)
+let pre_auth_seconds = ref 10.0
+
+(* §4.0 Close: a drain MAY be cut off after a declared deadline (RECOMMENDED 30 s). *)
+let drain_seconds = 30.0
 
 type io = {
-  fd : Unix.file_descr;
-  write_mutex : Mutex.t;
+  session : Session.t;
   pending_mutex : Mutex.t;
   pending : (string, Model.envelope option ref * Condition.t) Hashtbl.t;
-  mutable closed : bool;
-  (* [inflight] counts ADMITTED inbound requests not yet answered (R-j, §4.11
-     0.8.2.29): "where any admitted request is in flight on that connection ... the
-     peer MUST NOT close". Incremented on the read loop BEFORE the request's thread
-     starts, so there is no window in which a dispatched request is uncounted, and
-     decremented after its response is written. Guarded by [pending_mutex]. *)
+  changed : Condition.t;           (* broadcast when [inflight] or the state below moves *)
+  mutable closed : bool;           (* no response can arrive any more *)
+  mutable peer_closed : bool;      (* the other end's CLOSE arrived: outstanding were NOT admitted *)
+  mutable closing : bool;          (* we stopped admitting: 503 session_closing (§4.0 Close (1)) *)
+  (* Admitted inbound requests not yet answered (§4.11: with any in flight the peer
+     MUST NOT close). Incremented before the request's thread starts. *)
   mutable inflight : int;
 }
 
-let make_io (fd : Unix.file_descr) : io =
-  { fd; write_mutex = Mutex.create (); pending_mutex = Mutex.create ();
-    pending = Hashtbl.create 16; closed = false; inflight = 0 }
+let make_io (session : Session.t) : io =
+  { session; pending_mutex = Mutex.create (); pending = Hashtbl.create 16; changed = Condition.create ();
+    closed = false; peer_closed = false; closing = false; inflight = 0 }
+
+let locked io f =
+  Mutex.lock io.pending_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock io.pending_mutex) f
 
 let inflight_add (io : io) (d : int) : unit =
-  Mutex.lock io.pending_mutex;
-  io.inflight <- io.inflight + d;
-  Mutex.unlock io.pending_mutex
+  locked io (fun () -> io.inflight <- io.inflight + d; Condition.broadcast io.changed)
 
-let inflight_count (io : io) : int =
-  Mutex.lock io.pending_mutex;
-  let n = io.inflight in
-  Mutex.unlock io.pending_mutex;
-  n
+let inflight_count (io : io) : int = locked io (fun () -> io.inflight)
 
-(* Serialized framed write (responses + outbound requests share the fd). *)
+(* One frame, encrypt-and-write under the session's lock (§6.11 (a′)). *)
 let write_framed (io : io) (env : Model.envelope) : unit =
-  Mutex.lock io.write_mutex;
-  Fun.protect ~finally:(fun () -> Mutex.unlock io.write_mutex)
-    (fun () -> Wire.write_frame io.fd (Wire.frame_of_envelope env))
+  Session.write_frame io.session (Wire.frame_of_envelope env)
 
-(* Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11 demux). *)
+(* Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11(b)). One
+   that answers nothing outstanding on this session is discarded (§4.2a). *)
 let route_response (io : io) (env : Model.envelope) : unit =
   let request_id = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
-  Mutex.lock io.pending_mutex;
-  (match Hashtbl.find_opt io.pending request_id with
-   | Some (slot, cond) -> slot := Some env; Condition.broadcast cond
-   | None -> ());
-  Mutex.unlock io.pending_mutex
+  locked io (fun () ->
+      match Hashtbl.find_opt io.pending request_id with
+      | Some (slot, cond) when !slot = None -> slot := Some env; Condition.broadcast cond
+      | _ -> ())
 
-(* §6.13(b) outbound primitive: send a request envelope, await its correlated
-   EXECUTE_RESPONSE. Blocks the calling (dispatch worker) thread; the reader routes
-   the response. Returns None if the connection closes first. *)
-let outbound (io : io) (request : Model.envelope) : Model.envelope option =
-  let request_id = Option.value ~default:"" (Model.text_field request.Model.root "request_id") in
-  let slot = ref None in
-  let cond = Condition.create () in
-  Mutex.lock io.pending_mutex;
-  Hashtbl.replace io.pending request_id (slot, cond);
-  Mutex.unlock io.pending_mutex;
-  write_framed io request;
-  Mutex.lock io.pending_mutex;
-  while !slot = None && not io.closed do
-    Condition.wait cond io.pending_mutex
-  done;
-  Hashtbl.remove io.pending request_id;
-  Mutex.unlock io.pending_mutex;
-  !slot
+type reply = [ `Reply of Model.envelope | `Closed | `Not_admitted | `Timeout ]
 
-(* [outbound_within io request ~deadline_s] is [outbound] with a PER-REQUEST deadline
-   (R-h; GUIDE-CONFORMANCE §7a.1b, core §6.11(c): "Per-request deadlines MUST be
-   enforced at the request layer, not via connection-wide deadline primitives ... that
-   would race across concurrent in-flight requests on the same connection").
+let ended_outcome io : reply = if io.peer_closed then `Not_admitted else `Closed
 
-   The stdlib [Condition] has NO timed wait, so the timer is a thread OWNED BY THIS
-   CALL: it sleeps in [Unix.select] on a private cancellation pipe for [deadline_s],
-   then marks THIS call's [expired] flag and wakes THIS call's condition. Nothing on
-   the socket, nothing shared with any other request -- two calls on one connection
-   carry two independent timers. When the call ends first (reply or close) it writes
-   the pipe, so the timer thread returns at once instead of sleeping out the deadline.
-
-   On expiry the pending entry is REMOVED, so a late reply finds no slot and is
-   dropped by [route_response] rather than mis-routed.
-
-   Answers [`Reply env], [`Closed] (connection closed first), or [`Timeout]. *)
-let outbound_within (io : io) (request : Model.envelope) ~(deadline_s : float)
-    : [ `Reply of Model.envelope | `Closed | `Timeout ] =
-  let request_id = Option.value ~default:"" (Model.text_field request.Model.root "request_id") in
-  let slot = ref None in
-  let expired = ref false in
-  let cond = Condition.create () in
-  Mutex.lock io.pending_mutex;
-  if io.closed then (Mutex.unlock io.pending_mutex; `Closed)
-  else begin
-    Hashtbl.replace io.pending request_id (slot, cond);
-    Mutex.unlock io.pending_mutex;
-    let cancel_r, cancel_w = Unix.pipe ~cloexec:true () in
-    let until = Unix.gettimeofday () +. deadline_s in
-    let timer () =
-      (* Readable [cancel_r] means the call closed [cancel_w]: it ended first. *)
-      let rec wait () =
-        let left = until -. Unix.gettimeofday () in
-        if left <= 0. then true
-        else
-          match Unix.select [ cancel_r ] [] [] left with
-          | [], _, _ -> wait ()
-          | _ -> false
-          | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait ()
+(* Send a request on the session and await its correlated response. With [deadline_s]
+   the deadline belongs to THIS call (a timer thread on a private pipe, §6.11(c)),
+   never to the session. [`Closed]: the transport ended first (§6.12
+   connection_broken); [`Not_admitted]: the other end's CLOSE arrived first (§4.0
+   Close (3)); [`Timeout]: the deadline expired. *)
+let request ?deadline_s (io : io) (req : Model.envelope) : reply =
+  let request_id = Option.value ~default:"" (Model.text_field req.Model.root "request_id") in
+  let slot = ref None and expired = ref false and cond = Condition.create () in
+  let refused =
+    locked io (fun () ->
+        if io.closed || io.peer_closed then Some (ended_outcome io)
+        else (Hashtbl.replace io.pending request_id (slot, cond); None))
+  in
+  match refused with
+  | Some r -> r
+  | None ->
+      let cancel =
+        match deadline_s with
+        | None -> None
+        | Some d ->
+            let cancel_r, cancel_w = Unix.pipe ~cloexec:true () in
+            let until = Unix.gettimeofday () +. d in
+            let timer () =
+              let rec wait () =
+                let left = until -. Unix.gettimeofday () in
+                if left <= 0. then true
+                else
+                  match Unix.select [ cancel_r ] [] [] left with
+                  | [], _, _ -> wait ()
+                  | _ -> false
+                  | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait ()
+              in
+              let fired = wait () in
+              (try Unix.close cancel_r with _ -> ());
+              if fired then locked io (fun () -> expired := true; Condition.broadcast cond)
+            in
+            let _ : Thread.t = Thread.create timer () in
+            Some cancel_w
       in
-      let fired = wait () in
-      (try Unix.close cancel_r with _ -> ());
-      if fired then begin
-        Mutex.lock io.pending_mutex;
-        expired := true;
-        Condition.broadcast cond;
-        Mutex.unlock io.pending_mutex
-      end
-    in
-    let _ : Thread.t = Thread.create timer () in
-    let sent = (try write_framed io request; true with _ -> false) in
-    Mutex.lock io.pending_mutex;
-    while sent && !slot = None && not io.closed && not !expired do
-      Condition.wait cond io.pending_mutex
-    done;
-    Hashtbl.remove io.pending request_id;
-    let outcome =
-      match !slot with
-      | Some env -> `Reply env
-      | None -> if sent && !expired && not io.closed then `Timeout else `Closed
-    in
-    Mutex.unlock io.pending_mutex;
-    (* Cancel the timer by CLOSING the write end (EOF makes [cancel_r] readable). Never
-       a write: if the timer already fired and closed its read end, a write would
-       raise SIGPIPE; a close is harmless either way. *)
-    (try Unix.close cancel_w with _ -> ());
-    outcome
-  end
+      let sent = (try write_framed io req; true with _ -> false) in
+      let outcome =
+        locked io (fun () ->
+            while sent && !slot = None && not io.closed && not io.peer_closed && not !expired do
+              Condition.wait cond io.pending_mutex
+            done;
+            Hashtbl.remove io.pending request_id;
+            match !slot with
+            | Some env -> `Reply env
+            | None -> if sent && !expired && not io.closed && not io.peer_closed then `Timeout else ended_outcome io)
+      in
+      (match cancel with Some w -> (try Unix.close w with _ -> ()) | None -> ());
+      outcome
 
-(* Wake every pending outbound waiter on connection close. *)
+let outbound (io : io) (req : Model.envelope) : Model.envelope option =
+  match request io req with `Reply e -> Some e | _ -> None
+
+let outbound_within (io : io) (req : Model.envelope) ~(deadline_s : float) : reply =
+  request ~deadline_s io req
+
+(* Wake every pending outbound waiter: the session is over. *)
 let close_io (io : io) : unit =
-  Mutex.lock io.pending_mutex;
-  io.closed <- true;
-  Hashtbl.iter (fun _ (_, cond) -> Condition.broadcast cond) io.pending;
-  Mutex.unlock io.pending_mutex
+  locked io (fun () ->
+      io.closed <- true;
+      Hashtbl.iter (fun _ (_, cond) -> Condition.broadcast cond) io.pending;
+      Condition.broadcast io.changed)
 
-(* The reader loop (§6.11 demux): EXECUTE_RESPONSE → route; EXECUTE → dispatch on its
-   own thread (§4.8). [on_execute] dispatches one inbound EXECUTE and writes its
-   response. Returns when the connection closes / a malformed frame ends it. *)
-(* [refuse_pre_admission] puts the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires
-   on the wire for a frame refused BEFORE it becomes an admitted request.
+let mark_peer_closed (io : io) : unit =
+  locked io (fun () ->
+      io.peer_closed <- true;
+      Hashtbl.iter (fun _ (_, cond) -> Condition.broadcast cond) io.pending;
+      Condition.broadcast io.changed)
 
-     "A peer that refuses a frame pre-admission MUST put a coded EXECUTE_RESPONSE
-      on the wire [MUST] — correlated by request_id where the id is available, and
-      otherwise as a best-effort coded frame carrying no correlation."
+(* Wait until nothing admitted is unanswered, or [until]. *)
+let await_idle (io : io) ~(until : float) : unit =
+  let rec go () =
+    let busy = inflight_count io > 0 in
+    if busy && Unix.gettimeofday () < until then (Thread.delay 0.005; go ())
+  in
+  go ()
 
-   §4.9(c)'s deliver-or-signal rule is scoped to "every request the peer ADMITS"
-   and therefore reaches NONE of these, which is why §4.11 exists. The two
-   non-conformant behaviours it names are SEPARATE failures and this peer had one
-   of each: DROPPING the frame (the un-salvageable arm below fell through to
-   silence — "the weaker of the two precisely because nothing surfaces it") and
-   CLOSING with no coded frame (the oversize arm, which ended the read loop).
-
-   An EMPTY [request_id] IS the best-effort form, not a bug: it is what the section
-   prescribes where no id can be recovered. *)
+(* §4.11: the coded EXECUTE_RESPONSE for a frame refused before admission, correlated
+   where the request_id survives and otherwise the uncorrelated best-effort frame. *)
 let refuse_pre_admission (io : io) ~(request_id : string) ~(status : int) ~(code : string) : unit =
   let resp =
-    { Model.root = Wire.make_response ~request_id ~status ~result:(Wire.error_result code);
-      Model.included = [] }
+    { Model.root = Wire.make_response ~request_id ~status ~result:(Wire.error_result code); Model.included = [] }
   in
   (try write_framed io resp with _ -> ())
 
-let read_loop (io : io) ~(on_execute : Model.envelope -> unit) : unit =
+(* The established frame loop (§4.1 symmetric): EXECUTE_RESPONSE -> route; EXECUTE ->
+   admitted on its own thread, or 503 session_closing once we stopped admitting, or
+   read and discarded once our CLOSE is sent; any other root -> [on_other]. Returns
+   why it ended: the other end's CLOSE, the transport ending, or a malformed message
+   (the session ends with no byte). [admit] is called with the frame before a thread
+   is started for it, and [`Reject] answers 503 session_closing. *)
+let read_loop ?(on_other : Model.envelope -> unit = fun _ -> ()) ?(on_response : Model.envelope -> unit = fun _ -> ()) (io : io)
+    ~(on_execute : Model.envelope -> unit) : [ `Peer_close | `Ended | `Abort ] =
+  let s = io.session in
   let rec loop () =
-    match (try Ok (Wire.read_frame_declared io.fd) with e -> Error e) with
-    | Ok (`Oversize declared) ->
-        (* §4.10(a): the 413 is emitted, always. Then OVERSIZE (R-j, §4.11 0.8.2.29):
-           the length prefix COMPLETED, so the stream is resynchronizable -- and
-           "where the close is a choice, it is bounded by what it costs": with an
-           admitted request in flight the peer MUST NOT close, because §4.9(c) owes
-           each of them a response. Stream-discard EXACTLY the declared length (never
-           buffered) and keep serving. With nothing in flight the close stays our
-           choice and we take it (the coordinator's option (b)): an idle connection
-           announcing a 4 GiB body costs one close, not a drain. The TRUNCATED arm
-           never resynchronizes and always ends the loop (below). *)
+    match Session.read_frame s with
+    | exception Session.Abort _ -> `Abort
+    | exception Session.Ended -> `Ended
+    | exception _ -> `Ended
+    | `Close -> `Peer_close
+    | `Oversize declared ->
+        (* §4.10(a): the 413 is always emitted. With an admitted request in flight the
+           peer MUST NOT close (§4.11), so exactly the declared length is discarded and
+           the loop continues; idle, this peer takes its choice and closes. *)
         let status, code = Wire.pre_admission_refusal Wire.Frame_too_large in
         refuse_pre_admission io ~request_id:"" ~status ~code;
         if inflight_count io > 0 then
-          (match Wire.discard_exact io.fd declared with
+          (match Session.discard s declared with
            | () -> loop ()
-           | exception _ -> ())
-    | Error e ->
-        (* The TRUNCATED arm (the oversize arm is handled above): the body never
-           arrived, so the stream is desynchronized and the coded frame goes out
-           and THEN the loop ends. §4.11 makes the frame mandatory and
-           leaves the close to us; closing is the only sound choice once the
-           framing is lost, and it is a choice rather than an alternative to
-           answering. An ordinary close ([Wire.Closed], EOF, a reset socket) is not
-           a refusal of anything and there is nobody left to answer. *)
-        if Wire.is_framing_refusal e then begin
-          let status, code = Wire.pre_admission_refusal e in
-          refuse_pre_admission io ~request_id:"" ~status ~code
-        end
-    | Ok (`Frame payload) ->
-        (match (try Ok (Wire.envelope_of_frame payload) with e -> Error e) with
-         | Error e ->
-             (* A COMPLETE frame the decoder refused. The framing is intact, so we
-                answer and KEEP SERVING — this used to drop the frame when even the
-                request_id was unrecoverable, which left the sender blocked until
-                its own §6.11(c) deadline and made a refusal indistinguishable from
-                a dead peer.
-
-                THE CODE IS THE CAUSE'S (§4.11, §5.2a). This answered
-                non_canonical_ecf for EVERY cause until 0.8.2.24/.25 pinned them
-                apart: a mis-keyed `included` entry is 400 hash_mismatch (its
-                encoding is canonical — what is false is the claim the key makes),
-                a tag-policy violation keeps non_canonical_ecf, and everything else
-                that never becomes an Envelope is 400 invalid_request.
-
-                The frame is still REJECTED — we only salvage enough to correlate
-                the response, and an unrecoverable id yields the uncorrelated
-                best-effort frame rather than silence. *)
-             let status, code = Wire.pre_admission_refusal e in
-             let request_id = Option.value ~default:"" (Wire.salvage_request_id payload) in
-             refuse_pre_admission io ~request_id ~status ~code;
-             loop ()
-         | Ok env ->
-             if String.equal env.Model.root.Model.typ "system/protocol/execute/response" then
-               route_response io env
-             else begin
-               (* Counted BEFORE the thread starts (R-j), released after
-                  [on_execute] -- which writes the response -- returns or raises. *)
-               inflight_add io 1;
-               let run env =
-                 Fun.protect ~finally:(fun () -> inflight_add io (-1)) (fun () -> on_execute env)
-               in
-               let _ : Thread.t = Thread.create run env in ()
-             end;
-             loop ())
+           | exception Session.Abort _ -> `Abort
+           | exception _ -> `Ended)
+        else `Ended
+    | `Frame payload -> (
+        match Wire.envelope_of_frame payload with
+        | exception e ->
+            (* A complete frame the decoder refused: answered by its cause's code, and
+               the stream stays synchronized. *)
+            let status, code = Wire.pre_admission_refusal e in
+            let request_id = Option.value ~default:"" (Wire.salvage_request_id payload) in
+            refuse_pre_admission io ~request_id ~status ~code;
+            loop ()
+        | env ->
+            let typ = env.Model.root.Model.typ in
+            if String.equal typ "system/protocol/execute/response" then (on_response env; route_response io env)
+            else if String.equal typ "system/protocol/execute" then begin
+              if s.Session.sent_close then ()   (* §4.0 Close (2): read and discarded, not admitted *)
+              else if io.closing then begin
+                let request_id = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
+                refuse_pre_admission io ~request_id ~status:503 ~code:"session_closing"
+              end
+              else begin
+                inflight_add io 1;
+                let run env = Fun.protect ~finally:(fun () -> inflight_add io (-1)) (fun () -> on_execute env) in
+                let _ : Thread.t = Thread.create run env in
+                ()
+              end
+            end
+            else on_other env;
+            loop ())
   in
-  (try loop () with _ -> ())
+  try loop () with _ -> `Ended
 
-(* Serve one accepted connection. A fresh per-connection [Peer.conn] holds the
-   handshake state and the §6.13(b) outbound seam (wired to this connection's io). *)
-let serve_connection (peer : Peer.t) (fd : Unix.file_descr) : unit =
-  let io = make_io fd in
-  let conn = Peer.new_conn () in
-  conn.Peer.outbound <- Some (fun req -> outbound io req);
-  conn.Peer.outbound_within <- Some (fun req deadline_s -> outbound_within io req ~deadline_s);
-  let on_execute env =
-    (* Per-request isolation: an exception on one adversarial request must NOT tear
-       down the connection (§3.3 every EXECUTE receives a response). *)
-    let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
-    match resp with
-    | Some resp -> (try write_framed io resp with _ -> ())
-    | None -> ()
-  in
-  read_loop io ~on_execute;
+(* ── closing (§4.0 Close — both directions) ──────────────────────────────── *)
+
+(* Our close: stop admitting (503 session_closing), and once nothing admitted is
+   unanswered (or the drain deadline passes) send CLOSE. The reader keeps reading
+   until the other end's CLOSE; [finish] ends the transport. *)
+let begin_close ?(deadline = drain_seconds) (io : io) : unit =
+  let first = locked io (fun () -> let f = not io.closing in io.closing <- true; f) in
+  if first then
+    let until = Unix.gettimeofday () +. deadline in
+    let _ : Thread.t =
+      Thread.create
+        (fun () ->
+          await_idle io ~until;
+          (try Session.send_close io.session with _ -> ());
+          (* the other end has the rest of the deadline to answer with its CLOSE *)
+          let rec wait () =
+            if not io.closed && Unix.gettimeofday () < until then (Thread.delay 0.01; wait ())
+          in
+          wait ();
+          if not io.closed then Session.close_transport io.session)
+        ()
+    in
+    ()
+
+(* How a session's frame loop ended, and what follows. On the other end's CLOSE:
+   our outstanding requests were not admitted; we answer what we admitted (bounded by
+   the drain deadline) and send our CLOSE. Ended any other way it was truncated, and
+   outstanding requests fail as connection_broken (§6.12). *)
+let finish (io : io) (why : [ `Peer_close | `Ended | `Abort ]) : unit =
+  (match why with
+   | `Peer_close ->
+       mark_peer_closed io;
+       await_idle io ~until:(Unix.gettimeofday () +. drain_seconds);
+       (try Session.send_close io.session with _ -> ())
+   | `Ended | `Abort -> Session.kill io.session);
   close_io io;
-  (try Unix.close fd with _ -> ())
+  Session.close_transport io.session
+
+(* ── the responder ──────────────────────────────────────────────────────── *)
+
+(* §4.10(e): the sessions not yet authenticated, oldest first. *)
+let pre_auth_lock = Mutex.create ()
+let pre_auth : (int * Unix.file_descr) Queue.t = Queue.create ()
+let pre_auth_seq = ref 0
+
+let pre_auth_enter (fd : Unix.file_descr) : int =
+  Mutex.lock pre_auth_lock;
+  incr pre_auth_seq;
+  let id = !pre_auth_seq in
+  (* drop the oldest as the bound is reached *)
+  while Queue.length pre_auth >= !max_pre_auth_sessions do
+    let _, old = Queue.pop pre_auth in
+    (try Unix.shutdown old Unix.SHUTDOWN_ALL with _ -> ())
+  done;
+  Queue.push (id, fd) pre_auth;
+  Mutex.unlock pre_auth_lock;
+  id
+
+let pre_auth_leave (id : int) : unit =
+  Mutex.lock pre_auth_lock;
+  let keep = Queue.create () in
+  Queue.iter (fun ((i, _) as e) -> if i <> id then Queue.push e keep) pre_auth;
+  Queue.clear pre_auth;
+  Queue.transfer keep pre_auth;
+  Mutex.unlock pre_auth_lock
+
+let is_authenticate_root (peer : Peer.t) ~(typ : string) ~(uri : string option) ~(operation : string option) =
+  String.equal typ "system/protocol/execute"
+  && (match uri with Some u -> Peer.is_connect_uri peer u | None -> false)
+  && operation = Some "authenticate"
+
+let is_authenticate peer (env : Model.envelope) =
+  is_authenticate_root peer ~typ:env.Model.root.Model.typ ~uri:(Model.text_field env.Model.root "uri")
+    ~operation:(Model.text_field env.Model.root "operation")
+
+(* A frame that did not decode is an `authenticate` (owed §4.11's coded refusal) when
+   its liberal decode says so; anything else before establishment ends the session. *)
+let salvaged_authenticate peer (payload : string) : bool =
+  match Cbor.decode_liberal payload with
+  | exception _ -> false
+  | c -> (
+      match Model.map_get c "root" with
+      | Some r -> (
+          let text k m = match Model.map_get m k with Some (Cbor.Text s) -> Some s | _ -> None in
+          match text "type" r, Model.map_get r "data" with
+          | Some typ, Some d -> is_authenticate_root peer ~typ ~uri:(text "uri" d) ~operation:(text "operation" d)
+          | _ -> false)
+      | None -> false)
+
+let session_id (conn : Peer.conn) = String.sub (Model.hex conn.Peer.binding) 0 16
+
+(* The established sessions of this process, by the remote peer_id, so either end can
+   originate on a session it holds (§4.1: "Which end dialed confers no authority"). *)
+let live_lock = Mutex.create ()
+let live : (string * (io * Peer.conn)) list ref = ref []
+
+let live_add io (conn : Peer.conn) =
+  match conn.Peer.remote_peer_id with
+  | Some pid -> Mutex.lock live_lock; live := (pid, (io, conn)) :: !live; Mutex.unlock live_lock
+  | None -> ()
+
+let live_remove io =
+  Mutex.lock live_lock;
+  live := List.filter (fun (_, (i, _)) -> i != io) !live;
+  Mutex.unlock live_lock
+
+(* The established sessions with [peer_id] held by this process, newest first. *)
+let sessions_with (peer_id : string) : (io * Peer.conn) list =
+  Mutex.lock live_lock;
+  let l = List.filter_map (fun (p, x) -> if String.equal p peer_id then Some x else None) !live in
+  Mutex.unlock live_lock;
+  l
+
+(* A session's frame-serving body, shared by both roles once established. *)
+let serve_established (peer : Peer.t) (io : io) (conn : Peer.conn) ~(address : string) : unit =
+  Peer.record_connection peer conn ~session:(session_id conn) ~address ~status:"active";
+  live_add io conn;
+  let on_execute env =
+    let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+    match resp with Some resp -> (try write_framed io resp with _ -> ()) | None -> ()
+  in
+  let on_other env =
+    match Peer.dispatch peer conn env with Some resp -> (try write_framed io resp with _ -> ()) | None -> ()
+  in
+  let why = read_loop io ~on_execute ~on_other in
+  live_remove io;
+  finish io why;
+  Peer.record_connection peer conn ~session:(session_id conn) ~address ~status:"closed"
+
+let wire_seam (io : io) (conn : Peer.conn) =
+  conn.Peer.outbound <- Some (fun req -> outbound io req);
+  conn.Peer.outbound_within <-
+    Some (fun req d -> match outbound_within io req ~deadline_s:d with
+                       | `Not_admitted -> `Closed
+                       | (`Reply _ | `Closed | `Timeout) as r -> r)
+
+(* Serve one accepted connection as the responder. *)
+let serve_connection (peer : Peer.t) ?(address = "") (fd : Unix.file_descr) : unit =
+  if not (Peer.admit peer.Peer.handshakes) then (try Unix.close fd with _ -> ())   (* §4.10(h) *)
+  else begin
+    let ticket = pre_auth_enter fd in
+    let authenticated = Atomic.make false in
+    (* §4.10(f): no verified authenticate within the bound -> the transport ends. *)
+    let _ : Thread.t =
+      Thread.create
+        (fun () ->
+          let until = Unix.gettimeofday () +. !pre_auth_seconds in
+          while (not (Atomic.get authenticated)) && Unix.gettimeofday () < until do Thread.delay 0.05 done;
+          (* Under the lock [done_pre_auth] takes before the descriptor can be closed,
+             so a reused descriptor number is never shut down. *)
+          Mutex.lock pre_auth_lock;
+          if not (Atomic.get authenticated) then (try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
+          Mutex.unlock pre_auth_lock)
+        ()
+    in
+    let done_pre_auth () =
+      Mutex.lock pre_auth_lock;
+      Atomic.set authenticated true;
+      Mutex.unlock pre_auth_lock;
+      pre_auth_leave ticket
+    in
+    match Session.respond fd with
+    | exception e -> debug "handshake ended: %s" (Printexc.to_string e); done_pre_auth (); (try Unix.close fd with _ -> ())
+    | s -> (
+        let io = make_io s in
+        let conn = Peer.new_conn ~binding:(Session.binding s) () in
+        wire_seam io conn;
+        let ended () = done_pre_auth (); close_io io; Session.close_transport s in
+        match write_framed io (Peer.first_frame peer conn) with
+        | exception _ -> ended ()
+        | () -> (
+            (* §4.2: before establishment only `authenticate`; anything else ends the
+               session with no frame. A refused authenticate is answered, then the
+               responder drains and closes: what was pipelined is discarded. *)
+            let refused_then_close () =
+              (try Session.send_close s with _ -> ());
+              let rec drain () =
+                match Session.read_frame s with
+                | `Frame _ | `Oversize _ -> drain ()
+                | `Close -> ()
+                | exception _ -> ()
+              in
+              drain ();
+              ended ()
+            in
+            match Session.read_frame s with
+            | exception e -> debug "before authenticate: %s" (Printexc.to_string e); ended ()
+            | `Close | `Oversize _ -> debug "before authenticate: CLOSE or oversize"; ended ()
+            | `Frame payload -> (
+                match Wire.envelope_of_frame payload with
+                | exception e ->
+                    debug "before authenticate: frame did not decode: %s" (Printexc.to_string e);
+                    if salvaged_authenticate peer payload then begin
+                      let status, code = Wire.pre_admission_refusal e in
+                      let request_id = Option.value ~default:"" (Wire.salvage_request_id payload) in
+                      refuse_pre_admission io ~request_id ~status ~code;
+                      refused_then_close ()
+                    end
+                    else ended ()
+                | env when not (is_authenticate peer env) ->
+                    debug "before authenticate: not an authenticate (%s %s %s)" env.Model.root.Model.typ
+                      (Option.value ~default:"-" (Model.text_field env.Model.root "uri"))
+                      (Option.value ~default:"-" (Model.text_field env.Model.root "operation"));
+                    ended ()
+                | env ->
+                    let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+                    (match resp with Some r -> (try write_framed io r with _ -> ()) | None -> ());
+                    if not conn.Peer.established then refused_then_close ()
+                    else begin
+                      Session.established s;
+                      done_pre_auth ();
+                      serve_established peer io conn ~address
+                    end)))
+  end
 
 (* Listen on 127.0.0.1:[port] (0 = auto). Returns the socket and the bound port. *)
 let listen ~(port : int) : Unix.file_descr * int =
@@ -277,17 +440,110 @@ let listen ~(port : int) : Unix.file_descr * int =
   Unix.setsockopt sock Unix.SO_REUSEADDR true;
   Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
   Unix.listen sock 64;
-  let bound =
-    match Unix.getsockname sock with Unix.ADDR_INET (_, p) -> p | _ -> port
-  in
+  let bound = match Unix.getsockname sock with Unix.ADDR_INET (_, p) -> p | _ -> port in
   (sock, bound)
+
+let string_of_sockaddr = function
+  | Unix.ADDR_INET (a, p) -> Unix.string_of_inet_addr a ^ ":" ^ string_of_int p
+  | Unix.ADDR_UNIX s -> s
 
 let accept_loop (peer : Peer.t) (sock : Unix.file_descr) : unit =
   let rec loop () =
     match (try Some (Unix.accept sock) with _ -> None) with
-    | Some (fd, _) ->
-        let _ : Thread.t = Thread.create (fun () -> serve_connection peer fd) () in
+    | Some (fd, addr) ->
+        let address = string_of_sockaddr addr in
+        let _ : Thread.t = Thread.create (fun () -> serve_connection peer ~address fd) () in
         loop ()
     | None -> ()
   in
   loop ()
+
+(* ── the initiator ──────────────────────────────────────────────────────── *)
+
+(* A dial names a peer (§4.7): [expect] is the peer_id the caller chose. Runs the key
+   exchange, authenticates the responder from its first frame (any failure ends the
+   session with no frame), and returns the session with the responder's first frame. *)
+let open_session ~(port : int) ?(host = Unix.inet_addr_loopback) ~(expect : string) ()
+    : (Session.t * Model.envelope * Model.entity, string) result =
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  match Unix.connect fd (Unix.ADDR_INET (host, port)) with
+  | exception e -> (try Unix.close fd with _ -> ()); Error (Printexc.to_string e)
+  | () -> (
+      match Session.initiate fd with
+      | exception Session.Abort why -> (try Unix.close fd with _ -> ()); Error ("session: " ^ why)
+      | exception e -> (try Unix.close fd with _ -> ()); Error ("session: " ^ Printexc.to_string e)
+      | s -> (
+          let fail why = Session.close_transport s; Error why in
+          match Session.read_frame s with
+          | exception _ -> fail "no first frame"
+          | `Close | `Oversize _ -> fail "no first frame"
+          | `Frame payload -> (
+              match Wire.envelope_of_frame payload with
+              | exception _ -> fail "first frame did not decode"
+              | env -> (
+                  match Peer.verify_first_frame ~expect ~binding:(Session.binding s) env with
+                  | Error why -> fail ("first frame: " ^ why)
+                  | Ok responder -> Ok (s, env, responder)))))
+
+type link = { io : io; conn : Peer.conn; first_frame : Model.envelope; auth_response : Model.envelope }
+
+(* Dial [expect] at [port] as [peer], authenticate, and serve the session (either end
+   may send an EXECUTE once established). [grant]: the capability this peer grants the
+   responder in `authenticate` (§4.4: a serving peer that dials sends at least its
+   floor), minted by default under the same rule as a handshake. *)
+let dial (peer : Peer.t) ~(port : int) ?host ~(expect : string) () : (link, string) result =
+  match open_session ~port ?host ~expect () with
+  | Error e -> Error e
+  | Ok (s, first_frame, responder) -> (
+      let io = make_io s in
+      let conn = Peer.new_conn ~binding:(Session.binding s) () in
+      conn.Peer.remote_peer_id <- Some expect;
+      conn.Peer.remote_peer <- Some responder;
+      wire_seam io conn;
+      let grant = Peer.mint_session_grant peer ~remote_peer:responder ~remote_peer_id:expect in
+      let auth = Peer.authenticate_envelope ~identity:peer.Peer.identity ~binding:(Session.binding s) ~grant () in
+      (* Before the authenticate response only responses are expected; an EXECUTE from
+         the responder before it has established the session ends it. *)
+      let on_execute env =
+        if not conn.Peer.established then Session.close_transport s
+        else
+          let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+          match resp with Some r -> (try write_framed io r with _ -> ()) | None -> ()
+      in
+      let on_other env =
+        match Peer.dispatch peer conn env with Some r -> (try write_framed io r with _ -> ()) | None -> ()
+      in
+      (* The authenticate response establishes the session on the reader, before the
+         next frame is read, so an EXECUTE right behind it is served. *)
+      let on_response (env : Model.envelope) =
+        if (not conn.Peer.established)
+           && Model.text_field env.Model.root "request_id" = Some "authenticate"
+           && Model.uint_field env.Model.root "status" = Some 200L
+        then (conn.Peer.established <- true; Session.established s)
+      in
+      let _ : Thread.t =
+        Thread.create
+          (fun () ->
+            let why = read_loop io ~on_execute ~on_other ~on_response in
+            live_remove io;
+            finish io why;
+            if conn.Peer.established then
+              Peer.record_connection peer conn ~session:(session_id conn) ~address:(string_of_int port) ~status:"closed")
+          ()
+      in
+      match request io auth with
+      | `Reply resp when Model.uint_field resp.Model.root "status" = Some 200L ->
+          (match Model.field resp.Model.root "result" with
+           | Some r -> conn.Peer.remote_grant <- Some (Model.of_cbor r, resp.Model.included)
+           | None -> ());
+          Peer.record_connection peer conn ~session:(session_id conn) ~address:(string_of_int port) ~status:"active";
+          live_add io conn;
+          Ok { io; conn; first_frame; auth_response = resp }
+      | `Reply resp ->
+          let code =
+            match Model.field resp.Model.root "result" with
+            | Some r -> Option.value ~default:"" (Model.text_field (Model.of_cbor r) "code")
+            | None -> ""
+          in
+          Error ("authenticate refused: " ^ code)
+      | `Closed | `Not_admitted | `Timeout -> Error "authenticate: the session ended")

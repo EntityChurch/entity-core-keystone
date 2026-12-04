@@ -9,10 +9,12 @@ import EntityCore.Capability
 import EntityCore.Wire
 import EntityCore.Peer
 import EntityCore.Transport
+import Lean.Data.Json
 
 open EntityCore (Value)
 open EntityCore.Capability
 open EntityCore.Model
+open EntityCore.Session (SessionIO)
 
 -- Carries `handlers`/`operations` `*` (Q-R R2, 2026-10-03): both are REQUIRED (§3.6), and
 -- a grant missing one is unreadable and attenuates nothing. These rows are about
@@ -29,6 +31,15 @@ def mkGrant (resIncl : List String) (resExcl : List String) : Value :=
 -- it passed only while check_path_permission ignored the authority's type — R-n).
 def tokenWith (grantVals : List Value) : Entity :=
   make "system/capability/token" (.map [(.text "grants", .array grantVals)])
+
+/-- The test EXECUTE builder: an authored EXECUTE names its `audience` (§3.2, 0.8.3.26),
+here the peer an absolute `uri` names (`aud` overrides; a relative `uri` names none). -/
+def tExec (requestId uri operation : String) (params : Entity) (author : ByteArray)
+    (capability : Option ByteArray) (resource : Option Value := none) (aud : Option String := none) : Entity :=
+  let derived := match uri.splitOn "/" with
+    | "" :: p :: _ => if p.isEmpty then none else some p
+    | _ => none
+  EntityCore.Wire.makeExecute requestId uri operation params author capability resource (aud.orElse (fun _ => derived))
 
 def cases : List (String × Bool × Bool) := [
   -- (name, got, expect)
@@ -451,7 +462,10 @@ def ioCases (peer : EntityCore.Peer.Peer) : IO (List (String × Bool × Bool)) :
   -- a bare close." This peer did something weaker still — it returned `none`, the
   -- transport wrote NOTHING and kept the connection open, which is §4.11's SILENT
   -- DROP, "the weaker of the two precisely because nothing surfaces it".
+  -- (on an ESTABLISHED session: before establishment any non-authenticate frame ends the
+  -- session with no frame, §4.2 0.8.3.26 — the prestablishment rows drive that arm)
   let conn ← EntityCore.Peer.Conn.new
+  conn.established.set true
   let otherRoot := make "system/protocol/some-other-thing" (.map [(.text "request_id", .text "r-1")])
   let nonExec ← EntityCore.Peer.dispatch peer conn { root := otherRoot, included := [] }
   let nonExecAnswer : Nat × String := match nonExec with
@@ -509,7 +523,7 @@ def registerDemo (peer : EntityCore.Peer.Peer) (pattern : String)
     (extra : List (Value × Value) := []) : IO Nat := do
   let manifest : Value := .map ([(.text "name", .text pattern), (.text "operations", .map [])] ++ extra)
   let req := make "system/handler/register-request" (.map [(.text "manifest", manifest)])
-  let exec := EntityCore.Wire.makeExecute "rc" (localAbs peer "system/handler") "register" req
+  let exec := tExec "rc" (localAbs peer "system/handler") "register" req
     peer.identity.identityHash none (some (targetsV ["system/handler/" ++ pattern]))
   let out ← EntityCore.Peer.register peer exec
   pure out.status
@@ -652,14 +666,107 @@ def raCases : IO (List (String × Bool × Bool)) := do
 def clientSelf : EntityCore.Identity.Self :=
   EntityCore.Identity.ofSeed (ByteArray.mk (List.replicate 32 (0x62 : UInt8)).toArray)
 
+-- ── in-process connect helpers (§4.6, §4.7; core 0.8.3.26) ─────────────────────
+-- The session's binding `h` is computed by the key exchange; an in-process row stands one
+-- in (`testH`) on the connection, which is all `authenticate` reads of the session.
+
+/-- `base` with `set` overriding fields and `drop` removing them. -/
+def rfFields (base set : List (String × Value)) (drop : List String) : Value :=
+  let keep := base.filter (fun kv => !(drop.contains kv.1) && !(set.any (·.1 == kv.1)))
+  .map ((keep ++ set).map (fun kv => (.text kv.1, kv.2)))
+
+/-- An `authenticate` from identity `k` for a session whose binding is `h` (§4.6), with
+params overrides `set`/`drop`, proof overrides `proofSet`, and the signature over the
+proof present (`sign`) or not; `signer` signs it (default `k`). -/
+def authEnvFor (k : EntityCore.Identity.Self) (h : ByteArray) (rid : String := "auth-1")
+    (set : List (String × Value) := []) (drop : List String := [])
+    (proofSet : List (String × Value) := []) (sign : Bool := true)
+    (signer : Option EntityCore.Identity.Self := none) (extra : List Entity := []) : Envelope :=
+  let params := make "system/protocol/connect/authenticate" (rfFields
+    [ ("peer_id", .text k.peerId), ("public_key", .bytes k.publicKey), ("key_type", .text "ed25519"),
+      ("protocols", .array [.text "entity-core/1.0"]), ("timestamp", .uint 1),
+      ("hash_formats", .array [.text "ecfv1-sha256"]), ("key_types", .array [.text "ed25519"]) ] set drop)
+  let proof := make "system/protocol/connect/session-proof" (rfFields
+    [ ("role", .text "initiator"), ("peer_id", .text k.peerId), ("binding", .bytes h) ] proofSet [])
+  let sig := EntityCore.Identity.signEntity (signer.getD k) proof
+  let exec := make "system/protocol/execute" (.map
+    [ (.text "request_id", .text rid), (.text "uri", .text "system/protocol/connect"),
+      (.text "operation", .text "authenticate"), (.text "params", toCbor params) ])
+  { root := exec,
+    included := [ (k.identityHash, k.peerEntity), (proof.hash, proof) ]
+                ++ (if sign then [(sig.hash, sig)] else []) ++ extra.map (fun e => (e.hash, e)) }
+
+/-- A stand-in binding for in-process rows (a session's `h` is 32 bytes). -/
+def testH : ByteArray := ByteArray.mk (Array.replicate 32 0x5c)
+
+/-- A fresh, not yet established connection whose binding is `testH`. -/
+def sessConn : IO EntityCore.Peer.Conn := do
+  let c ← EntityCore.Peer.Conn.new
+  c.binding.set testH
+  pure c
+
+/-- (status, code) of a dispatch; `(0, "NO FRAME")` when the session is ended without one. -/
+def dAns (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (env : Envelope) : IO (Nat × String) := do
+  match ← EntityCore.Peer.dispatch peer conn env with
+  | none => pure (0, "NO FRAME")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+/-- Placeholder params for a connect operation that reads none. -/
+def rfParams : Entity := make "primitive/any" (.map [])
+
+/-- Run connect `op` (`none` = the operation field absent) on `conn`, no author. -/
+def rfRun (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (op : Option String)
+    (params : Entity := rfParams) : IO (Nat × String) := do
+  let exec := make "system/protocol/execute" (.map
+    ([ (.text "request_id", .text "rf-1"), (.text "uri", .text "system/protocol/connect"),
+       (.text "params", toCbor params) ]
+     ++ (match op with | some o => [(.text "operation", .text o)] | none => [])))
+  dAns peer conn { root := exec, included := [] }
+
+/-- `authenticate` as `k` (default `clientSelf`) on `conn`, through the real dispatch. -/
+def rfAuth (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (sign : Bool := true)
+    (set : List (String × Value) := []) (drop : List String := [])
+    (proofSet : List (String × Value) := []) (k : EntityCore.Identity.Self := clientSelf)
+    (signer : Option EntityCore.Identity.Self := none) : IO (Nat × String) := do
+  dAns peer conn (authEnvFor k (← conn.binding.get) "rf-1" set drop proofSet sign signer)
+
+/-- A signed `authenticate` with params overrides on a FRESH connection. -/
+def rfFresh (peer : EntityCore.Peer.Peer) (set : List (String × Value) := [])
+    (drop : List String := []) : IO (Nat × String) := do
+  rfAuth peer (← sessConn) true set drop
+
+/-- A fresh connection established as `clientSelf`, and the authenticate's answer. -/
+def rfEstablished (peer : EntityCore.Peer.Peer) : IO (EntityCore.Peer.Conn × (Nat × String)) := do
+  let c ← sessConn
+  let a ← rfAuth peer c
+  pure (c, a)
+
+
 /-- A connection whose handshake has COMPLETED (Q-R R8, 2026-10-03). Every in-process row
 that dispatches a signed non-connect EXECUTE models an authenticated session, so it
 runs on an ESTABLISHED connection. Until 2026-10-03 these rows used a fresh, never-
 handshaken `Conn` and were served 200 — they were asserting the R8 defect (§4.2's third
 pre-authorization rule: such an EXECUTE is `401 authentication_failed`). Re-pointed, not
 counted; R8's own rows drive the pre-handshake arm. -/
-def establishedConn : IO EntityCore.Peer.Conn := do
+def establishedConn (k : EntityCore.Identity.Self := clientSelf) : IO EntityCore.Peer.Conn := do
   let c ← EntityCore.Peer.Conn.new
+  c.binding.set testH
+  c.remotePeer.set (some k.peerEntity)
+  c.remotePeerId.set (some k.peerId)
+  c.established.set true
+  pure c
+
+/-- An established session whose authenticated peer is the AUTHOR of `env`'s EXECUTE
+(§4.2a: a session carries only frames its peer authored), resolved from `included`. -/
+def establishedConnOf (env : Envelope) : IO EntityCore.Peer.Conn := do
+  let c ← EntityCore.Peer.Conn.new
+  c.binding.set testH
+  match (bytesField env.root "author").bind (includedGet env) with
+  | some pe =>
+    c.remotePeer.set (some pe)
+    c.remotePeerId.set (EntityCore.Identity.peerIdOf pe)
+  | none => pure ()
   c.established.set true
   pure c
 
@@ -668,14 +775,14 @@ with `grants`. Answers (status, code). -/
 def rdSendParams (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : String) (params : Entity)
     (conn? : Option EntityCore.Peer.Conn := none) : IO (Nat × String) := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
-  let exec := EntityCore.Wire.makeExecute "rd-1" (localAbs peer rel) op params
+  let exec := tExec "rd-1" (localAbs peer rel) op params
     clientSelf.identityHash (some cap.hash)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   let env : Envelope := { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (cap.hash, cap), (capSig.hash, capSig),
       (peer.identity.identityHash, peer.identity.peerEntity) ] }
-  let conn ← match conn? with | some c => pure c | none => establishedConn
+  let conn ← match conn? with | some c => pure c | none => establishedConnOf env
   match ← EntityCore.Peer.dispatch peer conn env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
@@ -846,15 +953,14 @@ def refusalOf (r : Except EnvelopeRefusal Entity) : String :=
   | .error .malformed => "malformed"
   | .error .unsupportedHashFormat => "unsupportedHashFormat"
 
-/-- A hello EXECUTE through the real connect handler on a fresh connection. -/
+/-- An `authenticate` (as `clientSelf`, presenting `peerId`) through the real connect
+handler on a fresh connection. -/
 def helloWith (peer : EntityCore.Peer.Peer) (peerId : String) (hashFormats : List String) : IO (Nat × String) := do
-  let hello := make "system/protocol/connect/hello" (.map
-    [ (.text "peer_id", .text peerId), (.text "nonce", .bytes (reHash 7 31)),
-      (.text "protocols", .array [.text "entity-core/1.0"]), (.text "timestamp", .uint 1),
-      (.text "hash_formats", .array (hashFormats.map (.text ·))), (.text "key_types", .array [.text "ed25519"]) ])
-  let exec := EntityCore.Wire.makeExecute "h-1" "system/protocol/connect" "hello" hello clientSelf.identityHash none
+  let env := authEnvFor clientSelf testH "h-1"
+    [("peer_id", .text peerId), ("hash_formats", .array (hashFormats.map (.text ·)))] [] [("peer_id", .text peerId)]
   let conn ← EntityCore.Peer.Conn.new
-  pure (outcomeAnswer (← EntityCore.Peer.connectHandler peer conn exec []))
+  conn.binding.set testH
+  pure (outcomeAnswer (← EntityCore.Peer.connectHandler peer conn env.root env.included))
 
 def reCases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -1095,159 +1201,87 @@ def ruOutbound (incl : List String) : IO (Nat × String) := do
       (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ])
   rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" params
 
--- ── R-i: §4.6 step 3 (0.8.2.29) — INVERTED at 0.8.3.21 ─────────────────────────
--- R-i pinned "the BINDING, not the FORM": a SHA-256-form peer_id for the right key
--- bound, and the stored remote id was canonicalized on acceptance. §1.5 (0.8.3.21) no
--- longer admits the SHA-256 form, so it is refused 400 unsupported_key_type — at step
--- 7 for hello, at §4.6 step 3's place for authenticate — and never reaches the binding.
--- Driven in-process through the real connect handler. The rows that asserted
--- acceptance are INVERTED (named "R-i/R-u"); the rest keep their meaning.
+-- ── R-i: §4.6 step 3 — identity binding; one peer-id per identity (0.8.3.21) ─────
+-- A SHA-256-form peer_id is not a form §1.5 admits: refused 400 unsupported_key_type,
+-- ordered with the key types (§4.7 step 7) — it never reaches the binding. A peer_id of
+-- another key, proved consistently by this key, is 401 identity_mismatch. Driven
+-- in-process through the real connect handler.
 
-/-- hello (as `helloPid`) then authenticate (as `authPid`, proving `clientSelf`'s key)
-on one fresh connection. Answers the hello (status, code), the authenticate (status,
-code), the stored remote id, and how many of the minted token's grants are the `app/ri`
-marker grant. -/
-def riHandshake (peer : EntityCore.Peer.Peer) (helloPid authPid : String) :
-    IO ((Nat × String) × (Nat × String) × Option String × Nat) := do
-  let conn ← EntityCore.Peer.Conn.new
-  let hello := make "system/protocol/connect/hello" (.map
-    [ (.text "peer_id", .text helloPid), (.text "nonce", .bytes (reHash 7 31)),
-      (.text "protocols", .array [.text "entity-core/1.0"]), (.text "timestamp", .uint 1),
-      (.text "hash_formats", .array [.text "ecfv1-sha256"]), (.text "key_types", .array [.text "ed25519"]) ])
-  let h ← EntityCore.Peer.connectHandler peer conn
-    (EntityCore.Wire.makeExecute "h-1" "system/protocol/connect" "hello" hello clientSelf.identityHash none) []
-  let nonce := (bytesField h.result "nonce").getD ByteArray.empty
-  let auth := make "system/protocol/connect/authenticate" (.map
-    [ (.text "peer_id", .text authPid), (.text "public_key", .bytes clientSelf.publicKey),
-      (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
-  let sig := EntityCore.Identity.signEntity clientSelf auth
-  let o ← EntityCore.Peer.connectHandler peer conn
-    (EntityCore.Wire.makeExecute "a-1" "system/protocol/connect" "authenticate" auth clientSelf.identityHash none)
-    [(sig.hash, sig)]
+/-- authenticate as `authPid` proving `clientSelf`'s key (the proof names `authPid` too).
+Answers (status, code), the stored remote id, and how many of the minted token's grants
+are the `app/ri` marker grant. -/
+def riHandshake (peer : EntityCore.Peer.Peer) (authPid : String) :
+    IO ((Nat × String) × Option String × Nat) := do
+  let conn ← sessConn
+  let env := authEnvFor clientSelf testH "a-1" [("peer_id", .text authPid)] [] [("peer_id", .text authPid)]
+  let o ← EntityCore.Peer.connectHandler peer conn env.root env.included
   let nGrants := match bytesField o.result "token" with
     | some th => match o.included.find? (fun kv => baEq kv.1 th) with
       | some (_, tk) => ((grantsOfToken tk).filter (fun g => g.handlers.incl == ["app/ri"])).length
       | none => 0
     | none => 0
-  pure (outcomeAnswer h, outcomeAnswer o, ← conn.helloPeerId.get, nGrants)
+  pure (outcomeAnswer o, ← conn.remotePeerId.get, nGrants)
 
 def riCases : IO (List (String × Bool × Bool)) := do
   let canon := clientSelf.peerId
   let sha := shaForm clientSelf
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let (_, a0, s0, _) ← riHandshake peer canon canon
-  let (_, a1, _, _) ← riHandshake peer canon sha
-  let (_, a2, _, _) ← riHandshake peer canon (shaForm ySelf)
-  let (h3, a3, _, _) ← riHandshake peer sha sha
-  let (h4, a4, _, _) ← riHandshake peer sha canon
-  let (_, a5, _, _) ← riHandshake peer ySelf.peerId canon
-  let (_, a6, _, _) ← riHandshake peer canon "not-a-peer-id-0OIl"
+  let (a0, s0, _) ← riHandshake peer canon
+  let (a1, _, _) ← riHandshake peer sha
+  let (a2, _, _) ← riHandshake peer (shaForm ySelf)
+  let (a5, _, _) ← riHandshake peer ySelf.peerId
+  let (a6, _, _) ← riHandshake peer "not-a-peer-id-0OIl"
   -- A seed-policy entry at the CANONICAL Base58 path is found under the presented
   -- (canonical) id — the only id a remote can now present.
   let pp ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   EntityCore.Store.bind pp.store ("/" ++ pp.localPeer ++ "/system/capability/policy/" ++ canon)
     (make "system/capability/policy-entry" (.map [(.text "grants", .array [gV ["app/ri"] ["app/ri/*"] ["get"]])]))
-  let (_, a7, _, n7) ← riHandshake pp canon canon
+  let (a7, _, n7) ← riHandshake pp canon
   pure [
-    ("R-i control: canonical hello + canonical authenticate -> 200, stored id is the presented canonical one",
+    ("R-i control: canonical authenticate -> 200, stored id is the presented canonical one",
       a0.1 == 200 && s0 == some canon, true),
     -- PLANT U1′ (accept the SHA-256 form at authenticate, the old binding).
-    ("R-i/R-u (1b) INVERTED: canonical hello, SHA-256-form authenticate for the same key -> 400 unsupported_key_type",
+    ("R-i/R-u (1b): a SHA-256-form authenticate for the same key -> 400 unsupported_key_type",
       a1 == (400, "unsupported_key_type"), true),
-    ("R-i/R-u INVERTED: a SHA-256-form peer_id of ANOTHER key -> 400 unsupported_key_type (the form, before the binding)",
+    ("R-i/R-u: a SHA-256-form peer_id of ANOTHER key -> 400 unsupported_key_type (the form, before the binding)",
       a2 == (400, "unsupported_key_type"), true),
-    ("R-i/R-u (1) INVERTED: a SHA-256-form hello -> 400 unsupported_key_type; its authenticate has no nonce (401 invalid_nonce)",
-      h3 == (400, "unsupported_key_type") && a3 == (401, "invalid_nonce"), true),
-    ("R-i/R-u INVERTED: SHA-256-form hello, canonical authenticate -> the hello is refused, the authenticate 401 invalid_nonce",
-      h4 == (400, "unsupported_key_type") && a4 == (401, "invalid_nonce"), true),
-    ("R-i: a hello naming ANOTHER identity -> 401 identity_mismatch", a5 == (401, "identity_mismatch"), true),
+    ("R-i: an authenticate naming ANOTHER identity, proved by this key -> 401 identity_mismatch",
+      a5 == (401, "identity_mismatch"), true),
     ("R-i/R-f′: an unparseable authenticate peer_id -> 400 invalid_request (step 4)",
       a6 == (400, "invalid_request"), true),
     ("R-i: seed policy is looked up under the presented canonical id",
       a7.1 == 200 && n7 == 1, true)
   ]
 
--- ── R-f′: §4.7's total refusal order (0.8.3.5, total at 0.8.3.14) ────────────
--- One single-failure input per step, one double failure per adjacent pair (the FIRST
--- step answers), and the consumed-nonce sequence (§4.6 Hardening). Driven in-process
--- through the real connect handler. The candidate oracle asks only the two
--- unknown-operation rows; the rest is here. Mirrors go's connect_order_test.go.
--- PLANTS (each must redden the named rows):
+-- ── R-f′: §4.7's total refusal order for `authenticate` (0.8.3.26) ────────────
+-- One single-failure input per step, one double failure per adjacent pair (the FIRST step
+-- answers), then §4.6's steps 1–3 after step 7. Driven in-process through the real
+-- dispatch. PLANTS (each must redden the named rows):
 --   F1 unknown connect op back to 400 invalid_request   → "R-f′ (2)"
---   F2 hello: structure before state                    → "R-f′ (3+4)"
---   F3 hello: hash_formats before protocols (swap 5/6)  → "R-f′ (5+6)"
---   F4 hello: key types before hash_formats (swap 6/7)  → "R-f′ (6+7)"
---   F4b hello: ONLY the peer_id key-type arm of step 7 ahead of hash_formats
---                                                       → "R-f′ (6+7′)"
---   F5 hello: protocols before structure (swap 4/5)     → "R-f′ (4+5)"
---   F6 a refused authenticate leaves the nonce live     → "R-f′ consumed"
---   F7 authenticate: structure before state             → "R-f′ authenticate (3)"
-
-/-- `base` with `set` overriding fields and `drop` removing them. -/
-def rfFields (base set : List (String × Value)) (drop : List String) : Value :=
-  let keep := base.filter (fun kv => !(drop.contains kv.1) && !(set.any (·.1 == kv.1)))
-  .map ((keep ++ set).map (fun kv => (.text kv.1, kv.2)))
-
-/-- A valid hello from `clientSelf`, with overrides. -/
-def rfHelloP (set : List (String × Value) := []) (drop : List String := []) : Entity :=
-  make "system/protocol/connect/hello" (rfFields
-    [ ("peer_id", .text clientSelf.peerId), ("nonce", .bytes (reHash 7 31)),
-      ("protocols", .array [.text "entity-core/1.0"]), ("timestamp", .uint 1),
-      ("hash_formats", .array [.text "ecfv1-sha256"]), ("key_types", .array [.text "ed25519"]) ]
-    set drop)
-
-/-- Run connect `op` (`none` = the operation field absent) on `conn`. -/
-def rfRun (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (op : Option String)
-    (params : Entity) (included : List (ByteArray × Entity) := []) : IO (Nat × String) := do
-  let exec := match op with
-    | some o => EntityCore.Wire.makeExecute "rf-1" "system/protocol/connect" o params clientSelf.identityHash none
-    | none => make "system/protocol/execute" (.map
-        [ (.text "request_id", .text "rf-1"), (.text "uri", .text "system/protocol/connect"),
-          (.text "params", toCbor params), (.text "author", .bytes clientSelf.identityHash) ])
-  pure (outcomeAnswer (← EntityCore.Peer.connectHandler peer conn exec included))
-
-/-- A valid authenticate against `conn`'s live nonce (or `nonce`), signed or not. -/
-def rfAuth (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (sign : Bool)
-    (set : List (String × Value) := []) (drop : List String := []) : IO (Nat × String) := do
-  let live := (← conn.issuedNonce.get).getD ByteArray.empty
-  let auth := make "system/protocol/connect/authenticate" (rfFields
-    [ ("peer_id", .text clientSelf.peerId), ("public_key", .bytes clientSelf.publicKey),
-      ("key_type", .text "ed25519"), ("nonce", .bytes live) ] set drop)
-  let sig := EntityCore.Identity.signEntity clientSelf auth
-  rfRun peer conn (some "authenticate") auth
-    ((if sign then [(sig.hash, sig)] else []) ++ [(clientSelf.identityHash, clientSelf.peerEntity)])
-
-def rfHelloOn (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn)
-    (set : List (String × Value) := []) (drop : List String := []) : IO (Nat × String) :=
-  rfRun peer conn (some "hello") (rfHelloP set drop)
-
-/-- A fresh connection, a hello on it, and the hello's answer. -/
-def rfHalfOpen (peer : EntityCore.Peer.Peer) : IO (EntityCore.Peer.Conn × (Nat × String)) := do
-  let c ← EntityCore.Peer.Conn.new
-  let h ← rfHelloOn peer c
-  pure (c, h)
-
-def rfFresh (peer : EntityCore.Peer.Peer) (set : List (String × Value) := [])
-    (drop : List String := []) : IO (Nat × String) := do
-  rfHelloOn peer (← EntityCore.Peer.Conn.new) set drop
+--   F2 authenticate: structure before state             → "R-f′ (3+4)"
+--   F3 hash_formats before protocols (swap 5/6)         → "R-f′ (5+6)"
+--   F4 key types before hash_formats (swap 6/7)         → "R-f′ (6+7)"
+--   F5 protocols before structure (swap 4/5)            → "R-f′ (4+5)"
+--   F6 the session binding before the key types         → "R-f′ (7+§4.6.1)"
+--   F7 the signature before the session binding         → "R-f′ §4.6 (1+2)"
 
 def rfCases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let strs (xs : List String) : Value := .array (xs.map (.text ·))
-  -- antecedent: a well-formed hello then a signed authenticate establish.
-  let (cE, hE) ← rfHalfOpen peer
-  let aE ← rfAuth peer cE true
-  -- (2) unknown op in every state.
-  let u1 ← rfRun peer (← EntityCore.Peer.Conn.new) (some "frobnicate") (rfHelloP)
-  let (cH, _) ← rfHalfOpen peer
-  let u2 ← rfRun peer cH (some "ping") (rfHelloP)
-  let u3 ← rfRun peer cE (some "frobnicate") (rfHelloP)
+  -- antecedent: a well-formed signed authenticate establishes.
+  let (cE, aE) ← rfEstablished peer
+  let estE ← cE.established.get
+  -- (2) unknown op on an established session, `hello` (the responder's declaration, not
+  -- an operation) and `ping` included.
+  let u1 ← rfRun peer cE (some "frobnicate")
+  let u2 ← rfRun peer cE (some "ping")
+  let u3 ← rfRun peer cE (some "hello")
   -- (4) absent operation name.
-  let u4 ← rfRun peer (← EntityCore.Peer.Conn.new) none (rfHelloP)
+  let u4 ← rfRun peer cE none
   -- (3+4) state before structure.
-  let s1 ← rfHelloOn peer cH [] ["protocols"]
-  let s2 ← rfHelloOn peer cE [] ["protocols"]
-  -- (4) hello structure singles.
+  let s2 ← rfAuth peer cE true [] ["protocols"]
+  let s3 ← rfAuth peer cE false [("key_type", .text "x")] ["public_key"]
+  -- (4) structure singles.
   let structIn : List (String × List (String × Value) × List String) :=
     [ ("protocols absent", [], ["protocols"]),
       ("protocols empty", [("protocols", strs [])], []),
@@ -1255,12 +1289,16 @@ def rfCases : IO (List (String × Bool × Bool)) := do
       ("hash_formats not a text array", [("hash_formats", .array [.uint 1])], []),
       ("key_types not a text array", [("key_types", .text "ed25519")], []),
       ("peer_id absent", [], ["peer_id"]),
-      ("nonce absent", [], ["nonce"]),
-      ("peer_id undecodable", [("peer_id", .text "0OIl")], []) ]
+      ("peer_id undecodable", [("peer_id", .text "0OIl")], []),
+      ("public_key absent", [], ["public_key"]),
+      ("public_key not bytes", [("public_key", .text "k")], []),
+      ("key_type absent", [], ["key_type"]),
+      ("timestamp absent", [], ["timestamp"]),
+      ("grant not a grant entity", [("grant", .uint 1)], []) ]
   let mut structRows : List (String × Bool × Bool) := []
   for (name, set, drop) in structIn do
     let r ← rfFresh peer set drop
-    structRows := structRows ++ [(s!"R-f′ (4) hello {name} -> 400 invalid_request", r == (400, "invalid_request"), true)]
+    structRows := structRows ++ [(s!"R-f′ (4) authenticate {name} -> 400 invalid_request", r == (400, "invalid_request"), true)]
   -- (7) a peer_id that DECODES under an unallocated key type is not structure.
   let unalloc := EntityCore.PeerId.formatPeerId 0x7f 0x00 (ByteArray.mk (Array.replicate 32 0))
   let k7 ← rfFresh peer [("peer_id", .text unalloc)]
@@ -1268,46 +1306,59 @@ def rfCases : IO (List (String × Bool × Bool)) := do
   let n5 ← rfFresh peer [("protocols", strs ["entity-core/9"])]
   let n6 ← rfFresh peer [("hash_formats", strs ["x"])]
   let n7 ← rfFresh peer [("key_types", strs ["x"])]
+  let n7k ← rfFresh peer [("key_type", .text "ed448")]
   -- doubles.
   let d45 ← rfFresh peer [("protocols", strs ["entity-core/9"])] ["peer_id"]
   let d56 ← rfFresh peer [("protocols", strs ["entity-core/9"]), ("hash_formats", strs ["x"])]
   let d67 ← rfFresh peer [("hash_formats", strs ["x"]), ("key_types", strs ["x"])]
-  -- Step 7 has TWO arms; d67 fails only the accept-set. This one fails the OTHER arm,
-  -- the peer_id's key type (a plant moving only that arm survived haskell's d67).
   let d67b ← rfFresh peer [("hash_formats", strs ["x"]), ("peer_id", .text unalloc)]
-  -- authenticate: state precedes structure and §4.6 step 0.
-  let a3 ← rfAuth peer (← EntityCore.Peer.Conn.new) true [("key_type", .text "x")] ["public_key"]
-  -- authenticate structure, unsigned (an absent field AND a bad signature → 400).
-  let mut authRows : List (String × Bool × Bool) := []
-  for f in ["nonce", "peer_id", "public_key", "key_type"] do
-    let (c, _) ← rfHalfOpen peer
-    let r ← rfAuth peer c false [] [f]
-    authRows := authRows ++ [(s!"R-f′ (4) authenticate {f} absent, unsigned -> 400 invalid_request",
-      r == (400, "invalid_request"), true)]
-  -- consumed nonce: refused at §4.6 step 2, then the right nonce, then a hello.
-  let (cN, _) ← rfHalfOpen peer
-  let n0 := (← cN.issuedNonce.get).getD ByteArray.empty
-  let c1 ← rfAuth peer cN false
-  let c2 ← rfAuth peer cN true [("nonce", .bytes n0)]
-  let c3 ← rfHelloOn peer cN
+  -- §4.6 step 1 — session binding.
+  let b1 ← rfAuth peer (← sessConn) true [] [] [("role", .text "responder")]
+  let b2 ← rfAuth peer (← sessConn) true [] [] [("peer_id", .text ySelf.peerId)]
+  let b3 ← rfAuth peer (← sessConn) true [] [] [("binding", .bytes (ByteArray.mk (Array.replicate 32 0x11)))]
+  let noProof : Envelope :=
+    let e := authEnvFor clientSelf testH "rf-1"
+    { e with included := e.included.filter (fun kv => kv.2.typ != "system/protocol/connect/session-proof") }
+  let b4 ← dAns peer (← sessConn) noProof
+  let twoProofs : Envelope :=
+    let p2 := make "system/protocol/connect/session-proof" (.map
+      [ (.text "role", .text "initiator"), (.text "peer_id", .text clientSelf.peerId),
+        (.text "binding", .bytes (ByteArray.mk (Array.replicate 32 0x22))) ])
+    let e := authEnvFor clientSelf testH "rf-1"
+    { e with included := e.included ++ [(p2.hash, p2)] }
+  let b5 ← dAns peer (← sessConn) twoProofs
+  -- §4.6 step 2 — proof of possession: absent, and by another key.
+  let p1 ← rfAuth peer (← sessConn) false
+  let p2 ← rfAuth peer (← sessConn) true [] [] [] clientSelf (some ySelf)
+  -- §4.6 step 3 — identity binding: peer_id of Y, proved and signed by clientSelf.
+  let i1 ← rfAuth peer (← sessConn) true [("peer_id", .text ySelf.peerId)] [] [("peer_id", .text ySelf.peerId)]
+  -- order across: (7 + §4.6.1), (§4.6 1+2), (§4.6 2+3).
+  let o1 ← rfAuth peer (← sessConn) true [("key_types", strs ["x"])] [] [("role", .text "responder")]
+  let o2 ← rfAuth peer (← sessConn) false [] [] [("role", .text "responder")]
+  let o3 ← rfAuth peer (← sessConn) false [("peer_id", .text ySelf.peerId)] [] [("peer_id", .text ySelf.peerId)]
+  -- a refused authenticate leaves the connection unestablished
+  let cR ← sessConn
+  let _ ← rfAuth peer cR false
+  let estR ← cR.established.get
   pure ([
-    ("R-f′ antecedent: well-formed hello 200, signed authenticate 200", hE.1 == 200 && aE.1 == 200, true),
-    ("R-f′ (2) unknown connect op on a fresh connection -> 501 unsupported_operation",
+    ("R-f′ antecedent: a well-formed signed authenticate -> 200, established", aE.1 == 200 && estE, true),
+    ("R-f′ (2) unknown connect op on an established session -> 501 unsupported_operation",
       u1 == (501, "unsupported_operation"), true),
-    ("R-f′ (2) ping on a half-open connection -> 501 unsupported_operation",
+    ("R-f′ (2) ping on an established session -> 501 unsupported_operation",
       u2 == (501, "unsupported_operation"), true),
-    ("R-f′ (2) unknown connect op on an established connection -> 501 unsupported_operation",
+    ("R-f′ (2) hello is not an operation: established -> 501 unsupported_operation",
       u3 == (501, "unsupported_operation"), true),
     ("R-f′ (4) operation name absent -> 400 invalid_request", u4 == (400, "invalid_request"), true),
-    ("R-f′ (3+4) second hello on half-open, protocols absent -> 409 connection_sequence_error",
-      s1 == (409, "connection_sequence_error"), true),
-    ("R-f′ (3+4) second hello on established, protocols absent -> 409 connection_already_established",
-      s2 == (409, "connection_already_established"), true) ] ++ structRows ++ [
+    ("R-f′ (3+4) second authenticate on established, protocols absent -> 409 connection_already_established",
+      s2 == (409, "connection_already_established"), true),
+    ("R-f′ (3) second authenticate, bad key_type, no public_key, unsigned -> 409 (params not evaluated)",
+      s3 == (409, "connection_already_established"), true) ] ++ structRows ++ [
     ("R-f′ (7) peer_id decoding to unallocated key type 0x7f -> 400 unsupported_key_type",
       k7 == (400, "unsupported_key_type"), true),
     ("R-f′ (5) protocols disjoint -> 400 incompatible_protocol", n5 == (400, "incompatible_protocol"), true),
     ("R-f′ (6) hash_formats disjoint -> 400 incompatible_hash_format", n6 == (400, "incompatible_hash_format"), true),
     ("R-f′ (7) key_types excludes ed25519 -> 400 unsupported_key_type", n7 == (400, "unsupported_key_type"), true),
+    ("R-f′ (7) key_type ed448 -> 400 unsupported_key_type", n7k == (400, "unsupported_key_type"), true),
     ("R-f′ (4+5) peer_id absent AND protocols disjoint -> 400 invalid_request", d45 == (400, "invalid_request"), true),
     ("R-f′ (5+6) protocols AND hash_formats disjoint -> 400 incompatible_protocol",
       d56 == (400, "incompatible_protocol"), true),
@@ -1315,14 +1366,27 @@ def rfCases : IO (List (String × Bool × Bool)) := do
       d67 == (400, "incompatible_hash_format"), true),
     ("R-f′ (6+7′) hash_formats disjoint AND peer_id key type 0x7f -> 400 incompatible_hash_format",
       d67b == (400, "incompatible_hash_format"), true),
-    ("R-f′ authenticate (3) pre-hello, bad key_type AND public_key absent -> 401 invalid_nonce",
-      a3 == (401, "invalid_nonce"), true) ] ++ authRows ++ [
-    ("R-f′ consumed: unsigned authenticate -> 401 authentication_failed",
-      c1 == (401, "authentication_failed"), true),
-    ("R-f′ consumed: then a signed authenticate echoing the same nonce -> 401 invalid_nonce",
-      c2 == (401, "invalid_nonce"), true),
-    ("R-f′ consumed: then a hello -> 409 connection_sequence_error",
-      c3 == (409, "connection_sequence_error"), true) ])
+    ("R-f′ §4.6 (1) proof role \"responder\" -> 401 authentication_failed", b1 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (1) proof peer_id not authenticate.peer_id -> 401 authentication_failed",
+      b2 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (1) proof binding not this session's h -> 401 authentication_failed",
+      b3 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (1) no session-proof -> 401 authentication_failed", b4 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (1) two session-proofs -> 401 authentication_failed (the proof is singular)",
+      b5 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (2) no signature over the proof -> 401 authentication_failed",
+      p1 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (2) the proof signed by another key -> 401 authentication_failed",
+      p2 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (3) peer_id of another key, proved by this one -> 401 identity_mismatch",
+      i1 == (401, "identity_mismatch"), true),
+    ("R-f′ (7+§4.6.1) key_types excludes ours AND a reflected proof -> 400 unsupported_key_type",
+      o1 == (400, "unsupported_key_type"), true),
+    ("R-f′ §4.6 (1+2) reflected proof AND unsigned -> 401 authentication_failed",
+      o2 == (401, "authentication_failed"), true),
+    ("R-f′ §4.6 (2+3) unsigned AND another identity's peer_id -> 401 authentication_failed (not identity_mismatch)",
+      o3 == (401, "authentication_failed"), true),
+    ("R-f′ a refused authenticate does not establish", estR, false) ])
 
 -- ── R-k: tag policy at ANY nesting depth, tag 55799 a member (§4.7, 0.8.2.29) ──
 -- Audit-only for this peer: one recursive decoder rejects major type 6 for every tag
@@ -1411,34 +1475,28 @@ def rlCases : IO (List (String × Bool × Bool)) := do
   ]
 
 -- ── R-m: a peer_id's code is its key_type AND its hash_type (0.8.3.16) ──────────
--- §1.5 allocates hash_type 0x00 and 0x01 only; any other is 400 unsupported_key_type —
--- at §4.7 step 7 for hello, at §4.6 step 3's place (AFTER the signature) for
--- authenticate. 400 invalid_request is kept for a peer_id that does not decode (§7.4);
--- a digest of the wrong length DECODES and is step 7 since post-0.8.3.24 rev 1 X-6
--- (it was invalid_request until 2026-10-05; the row is re-pinned). Mirrors go's
--- hash_type_test.go. PLANTS:
---   M1 accept any hash_type that parses            → "R-m hello", "R-m authenticate signed"
---   M2 refuse the hash_type at authenticate step 0 → "R-m authenticate unsigned"
+-- §1.5 allocates hash_type 0x00 and 0x01 only; any other is 400 unsupported_key_type at
+-- `authenticate`, ordered with the key types (§4.7 step 7) and so BEFORE §4.6's session
+-- binding and signature (0.8.3.26 §4.6 step 3: "never reaches this step"). 400
+-- invalid_request is kept for a peer_id that does not decode (§7.4); a digest of the
+-- wrong length DECODES and is step 7. PLANTS:
+--   M1 accept any hash_type that parses            → "R-m authenticate signed"
+--   M2 check the form after the signature          → "R-m authenticate unsigned"
 --   M3 drop the digest-length check (now in is_canonical_peer_id) → "R-m digest length"
 def rmCases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let ht7f := EntityCore.PeerId.formatPeerId 1 0x7f clientSelf.publicKey
-  let h ← rfFresh peer [("peer_id", .text ht7f)]
-  let (cS, _) ← rfHalfOpen peer
-  let aS ← rfAuth peer cS true [("peer_id", .text ht7f)]
-  let (cU, _) ← rfHalfOpen peer
-  let aU ← rfAuth peer cU false [("peer_id", .text ht7f)]
+  let aS ← rfAuth peer (← sessConn) true [("peer_id", .text ht7f)] [] [("peer_id", .text ht7f)]
+  let aU ← rfAuth peer (← sessConn) false [("peer_id", .text ht7f)] [] [("peer_id", .text ht7f)]
   let short := EntityCore.PeerId.formatPeerId 1 0 (ByteArray.mk (Array.replicate 31 0))
   let d ← rfFresh peer [("peer_id", .text short)]
   pure [
-    ("R-m hello: peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7)",
-      h == (400, "unsupported_key_type"), true),
-    ("R-m authenticate signed: peer_id hash_type 0x7f -> 400 unsupported_key_type (§4.6 step 3's place)",
+    ("R-m authenticate signed: peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7)",
       aS == (400, "unsupported_key_type"), true),
-    ("R-m authenticate unsigned: peer_id hash_type 0x7f -> 401 authentication_failed (signature first)",
-      aU == (401, "authentication_failed"), true),
-    -- Re-pinned 2026-10-05 (post-0.8.3.24 rev 1, X-6 = X6b), not counted: invalid_request -> step 7.
-    ("R-m digest length: hello peer_id with a 31-byte identity digest -> 400 unsupported_key_type (step 7, X-6)",
+    -- Re-pinned 0.8.3.26 (§4.6 step 3), not counted: 401 authentication_failed -> step 7.
+    ("R-m authenticate unsigned: peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7 precedes the signature)",
+      aU == (400, "unsupported_key_type"), true),
+    ("R-m digest length: authenticate peer_id with a 31-byte identity digest -> 400 unsupported_key_type (step 7)",
       d == (400, "unsupported_key_type"), true) ]
 
 -- ── R-n: check_path_permission on a null/non-capability authority DENIES; the
@@ -1481,38 +1539,109 @@ def within {α : Type} (ms : Nat) (act : IO α) : IO (Option α) := do
   let _ ← IO.asTask (do IO.sleep (UInt32.ofNat ms); p.resolve none) .dedicated
   pure ((← IO.wait p.result?).getD none)
 
-/-- A connected loopback pair: (server fd, client fd). -/
-def loopPair : IO (UInt32 × UInt32) := do
+/-- The two ends of a loopback SESSION, (responder, initiator): the key exchange is run
+for real by both halves of `Session` (§4.0), so every row driven over it is driven
+inside the encrypted session, as the wire now is. -/
+def loopPair : IO (SessionIO × SessionIO) := do
   let lfd ← EntityCore.Net.tcpListen 0
   let port ← EntityCore.Net.tcpBoundPort lfd
-  let c ← EntityCore.Net.tcpConnect port
+  let ct ← IO.asTask (do
+    let c ← EntityCore.Net.tcpConnect port
+    let s? ← EntityCore.Session.initiatorHandshake c
+    pure (c, s?)) .dedicated
   let s ← EntityCore.Net.tcpAccept lfd
   EntityCore.Net.tcpClose lfd
-  pure (s, c)
+  let cnt ← IO.mkRef 0
+  let rs ← EntityCore.Session.responderHandshake s cnt
+  let (c, cs) ← IO.ofExcept (← IO.wait ct)
+  match rs, cs with
+  | some r, some i => pure (← SessionIO.new s r cnt, ← SessionIO.new c i (← IO.mkRef 0))
+  | _, _ => throw (IO.userError "loopback session handshake failed")
 
 def nowN : IO Nat := do pure (← EntityCore.Net.nowMs ()).toNat
 
+/-- Write one frame on a session (the test is the other end). -/
+def cWrite (c : SessionIO) (env : Envelope) : IO Unit := do
+  let _ ← EntityCore.Session.sendFrame c env
+
+/-- Write raw frame-stream bytes on a session, as `DATA`. -/
+def cRaw (c : SessionIO) (bytes : ByteArray) : IO Unit := do
+  let _ ← EntityCore.Session.sendStream c bytes
+
+/-- Read one frame from a session: `none` on its end (CLOSE, EOF, a failure) or an
+undecodable frame. -/
+def cRead (c : SessionIO) : IO (Option Envelope) := do
+  match ← EntityCore.Session.readFrame c with
+  | .payload p => pure (EntityCore.Wire.envelopeOfPayload p)
+  | _ => pure none
+
+def cClose (c : SessionIO) : IO Unit := EntityCore.Net.tcpClose c.fd
+
 def mkReq (rid : String) : Envelope :=
-  { root := EntityCore.Wire.makeExecute rid "system/validate/echo" "echo"
+  { root := tExec rid "system/validate/echo" "echo"
               (make "primitive/any" (.map [(.text "x", .uint 1)])) clientSelf.identityHash none,
     included := [] }
 
 def mkResp (rid : String) : Envelope :=
   { root := EntityCore.Wire.makeResponse rid 200 (make "primitive/any" (.map [])), included := [] }
 
-/-- (request_id, status) of a frame read from `fd`, bounded; `none` = nothing (EOF or
-timeout — `eofWithin` tells them apart). -/
-def readIdStatus (fd : UInt32) (ms : Nat) : IO (Option (String × Nat)) := do
-  match ← within ms (EntityCore.Net.readFrame fd) with
+/-- (request_id, status) of a frame read from `c`, bounded; `none` = nothing (the session
+ended, or a timeout — `eofWithin` tells them apart). -/
+def readIdStatus (c : SessionIO) (ms : Nat) : IO (Option (String × Nat)) := do
+  match ← within ms (cRead c) with
   | some (some env) => pure (some ((textField env.root "request_id").getD "?",
                                     ((uintField env.root "status").getD 0).toNat))
   | _ => pure none
 
-/-- Did `fd` reach EOF (the other side closed) within `ms`? -/
-def eofWithin (fd : UInt32) (ms : Nat) : IO Bool := do
-  match ← within ms (EntityCore.Net.readFrame fd) with
-  | some none => pure true
-  | _ => pure false
+/-- How a session's read ended within `ms`: "closed" (the other end's CLOSE), "eof"
+(the transport ended), "failed", "frame", or "timeout". -/
+def endWithin (c : SessionIO) (ms : Nat) : IO String := do
+  match ← within ms (EntityCore.Session.readFrame c) with
+  | some .closed => pure "closed"
+  | some .eof => pure "eof"
+  | some .failed => pure "failed"
+  | some (.payload _) => pure "frame"
+  | some _ => pure "other"
+  | none => pure "timeout"
+
+/-- Did the session end (the other end's CLOSE, or its transport ending) within `ms`? -/
+def eofWithin (c : SessionIO) (ms : Nat) : IO Bool := do
+  let e ← endWithin c ms
+  pure (e == "closed" || e == "eof" || e == "failed")
+
+/-- Dial `peer`, served by the REAL `Transport.serveConnection`, over loopback: the key
+exchange, then the responder's first frame. -/
+def peerSession (peer : EntityCore.Peer.Peer) : IO (SessionIO × Option Envelope) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection peer s) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  let some sess ← EntityCore.Session.initiatorHandshake c
+    | throw (IO.userError "peerSession: the key exchange failed")
+  let sio ← SessionIO.new c sess (← IO.mkRef 0)
+  let first ← within 3000 (cRead sio)
+  pure (sio, first.getD none)
+
+/-- `authenticate` as `k` on a session from `peerSession`: (status, code). -/
+def cAuth (c : SessionIO) (k : EntityCore.Identity.Self) : IO (Nat × String) := do
+  cWrite c (authEnvFor k c.binding)
+  match ← within 3000 (cRead c) with
+  | some (some env) => pure (((uintField env.root "status").getD 0).toNat,
+      ((field env.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+  | _ => pure (0, "NO FRAME")
+
+/-- A session to `peer` after the key exchange and the first frame, NOT authenticated. -/
+def rawSession (peer : EntityCore.Peer.Peer) : IO (SessionIO × Option Envelope) := peerSession peer
+
+/-- A session to `peer` established as `k` (default `clientSelf`). -/
+def estSession (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self := clientSelf) :
+    IO SessionIO := do
+  let (c, _) ← peerSession peer
+  let _ ← cAuth c k
+  pure c
 
 def isTimedOut : Option EntityCore.Peer.OutboundResult → Bool
   | some .timedOut => true | _ => false
@@ -1544,14 +1673,14 @@ def rhTransport : IO (List (String × Bool × Bool)) := do
   let t2 ← nowN
   let ta ← IO.asTask (within 4000 (EntityCore.Transport.outboundWithin cio (mkReq "hA") (some 300))) .dedicated
   let tb ← IO.asTask (within 4000 (EntityCore.Transport.outboundWithin cio (mkReq "hB") (some 1500))) .dedicated
-  let _ ← within 2000 (do let _ ← EntityCore.Net.readFrame c; let _ ← EntityCore.Net.readFrame c; pure ())
+  let _ ← within 2000 (do let _ ← cRead c; let _ ← cRead c; pure ())
   let el ← nowN
   if el < t2 + 600 then IO.sleep (UInt32.ofNat (t2 + 600 - el))
-  EntityCore.Net.writeFrame c (mkResp "hB")
+  cWrite c (mkResp "hB")
   let ra := match ← IO.wait ta with | .ok r => r | .error _ => none
   let ea := (← nowN) - t2
   let rb := match ← IO.wait tb with | .ok r => r | .error _ => none
-  EntityCore.Net.tcpClose c
+  cClose c
   pure [
     ("R-h (1): a never-answering target times out with timedOut near the 300 ms deadline",
       isTimedOut r1 && e1 ≥ 300 && e1 < 1500, true),
@@ -1570,6 +1699,9 @@ def stubConn (res : EntityCore.Peer.OutboundResult) : IO (EntityCore.Peer.Conn �
   -- ESTABLISHED (Q-R R8, 2026-10-03): dispatch-outbound is only reachable on a handshaken
   -- connection; this stub was a never-handshaken one served 200. Re-pointed, not counted.
   let conn ← establishedConn
+  -- No remote peer_id: these rows are about the deadline's hand-off, so the onward target
+  -- stays the local peer (a relative target's destination is the session's peer, §1.4).
+  conn.remotePeerId.set none
   let seen ← IO.mkRef none
   conn.outbound.set (some (fun _ d => do seen.set (some d); pure res))
   pure (conn, seen)
@@ -1582,8 +1714,12 @@ def rhParams (deadline : Option Value) : Entity :=
 def rhHandler : IO (List (String × Bool × Bool)) := do
   let peer ← rdPeer
   let dout := "system/validate/dispatch-outbound"
-  let send (d : Option Value) (conn? : Option EntityCore.Peer.Conn := none) :=
-    rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams d) conn?
+  -- the default session names no remote peer_id, so a relative target stays local
+  let send (d : Option Value) (conn? : Option EntityCore.Peer.Conn := none) : IO (Nat × String) := do
+    let c ← match conn? with
+      | some c => pure c
+      | none => do let c ← establishedConn; c.remotePeerId.set none; pure c
+    rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams d) (some c)
   -- PLANT H4: treat 0 as absent.
   let r0 ← send (some (.uint 0))
   let rT ← send (some (.text "500"))
@@ -1619,15 +1755,16 @@ def rhHandler : IO (List (String × Bool × Bool)) := do
 -- read loop; the test is the client. The truncated arm is unchanged and not driven.
 
 /-- Serve `s` with the real read loop; each EXECUTE is answered 200 after `delayMs`. -/
-def rjServe (s : UInt32) (delayMs : Nat) : IO Unit := do
+def rjServe (s : SessionIO) (delayMs : Nat) : IO Unit := do
   let cio ← EntityCore.Transport.ConnIO.new s
   let onExecute (env : Envelope) : IO Unit := do
     IO.sleep (UInt32.ofNat delayMs)
-    try EntityCore.Transport.writeFramed cio (mkResp ((textField env.root "request_id").getD "")) catch _ => pure ()
+    let _ ← EntityCore.Transport.writeFramed cio (mkResp ((textField env.root "request_id").getD ""))
   let _ ← IO.asTask (do
-    EntityCore.Transport.readLoop cio onExecute
-    EntityCore.Transport.closeConn cio
-    EntityCore.Net.tcpClose s) .dedicated
+    let _ ← EntityCore.Transport.readLoop cio onExecute
+    EntityCore.Session.sendClose s
+    EntityCore.Transport.failPending cio .closed
+    EntityCore.Net.tcpClose s.fd) .dedicated
   pure ()
 
 def oversizeHeader : ByteArray := EntityCore.Net.be32 (EntityCore.Wire.maxFrame + 1)
@@ -1642,24 +1779,24 @@ def rjCases : IO (List (String × Bool × Bool)) := do
   -- never answer `after-1`. That was a race in this test, not in the peer (2026-10-02).
   let oversize := oversizeHeader ++ ByteArray.mk (Array.replicate (EntityCore.Wire.maxFrame + 1) 0)
   let _ ← within 5000 (do
-    EntityCore.Net.writeFrame c (mkReq "slow-1")
-    EntityCore.Net.tcpSendRaw c oversize
-    EntityCore.Net.writeFrame c (mkReq "after-1"))
+    cWrite c (mkReq "slow-1")
+    cRaw c oversize
+    cWrite c (mkReq "after-1"))
   let mut got : List (String × Nat) := []
   for _ in [0:3] do
     match ← readIdStatus c 3000 with
     | some f => got := got ++ [f]
     | none => pure ()
-  EntityCore.Net.tcpClose c
+  cClose c
   -- idle: one request completes, THEN an oversize prefix (no body is ever sent).
   let (s2, c2) ← loopPair
   rjServe s2 0
-  EntityCore.Net.writeFrame c2 (mkReq "q-1")
+  cWrite c2 (mkReq "q-1")
   let q1 ← readIdStatus c2 3000
-  EntityCore.Net.tcpSendRaw c2 oversizeHeader
+  cRaw c2 oversizeHeader
   let r413 ← readIdStatus c2 3000
   let closed ← eofWithin c2 2000
-  EntityCore.Net.tcpClose c2
+  cClose c2
   pure [
     -- PLANT J1: restore the unconditional close on oversize.
     ("R-j: oversize with a request in flight -> the 413 arrives", got.contains ("", 413), true),
@@ -1714,20 +1851,24 @@ def encV (v : Value) : ByteArray := EntityCore.Codec.encode v
 
 def rxSelf : EntityCore.Identity.Self := selfOfByte 0x71
 
-/-- `xfloat` (1.5), `xint` (5) and `xnan` (NaN) are unknown hello fields — MUST-ignore —
-giving the float, NaN and small-integer members a unique splice site inside `data`. The
-NaN row splices one NaN for another, so the content_hash still verifies and the only
-defect left is the encoding. -/
-def rxParams : Entity := make "system/protocol/connect/hello" (.map
-  [ (.text "peer_id", .text rxSelf.peerId),
-    (.text "nonce", .bytes (ByteArray.mk (Array.replicate 32 0x5a))),
+/-- The base frame is `connect:renew` on an established session (§4.4): no author, its
+params read by nothing, so `xfloat` (1.5), `xint` (5), `xnan` (NaN), `xbytes` and
+`protocols` are fields nothing interprets — MUST-ignore — giving the float, NaN, bytes,
+array and small-integer members a unique splice site inside `data`. The NaN row splices
+one NaN for another, so the content_hash still verifies and the only defect left is the
+encoding. -/
+def rxParams : Entity := make "primitive/any" (.map
+  [ (.text "xbytes", .bytes (ByteArray.mk (Array.replicate 32 0x5a))),
     (.text "protocols", .array [.text "entity-core/1.0"]),
     (.text "timestamp", .uint 1700000000000),
     (.text "xfloat", .float 1.5), (.text "xint", .uint 5), (.text "xnan", .float (0.0 / 0.0)) ])
 
+def rxExec (rid : String) : Entity := make "system/protocol/execute" (.map
+  [ (.text "request_id", .text rid), (.text "uri", .text "system/protocol/connect"),
+    (.text "operation", .text "renew"), (.text "params", toCbor rxParams) ])
+
 def rxHello (rid : String) : ByteArray :=
-  encV (envelopeToCbor { root := EntityCore.Wire.makeExecute rid "system/protocol/connect" "hello"
-                                   rxParams rxSelf.identityHash none, included := [] })
+  encV (envelopeToCbor { root := rxExec rid, included := [] })
 
 /-- `v` with the value at text key `k` replaced by `f` of it. -/
 def vAt (k : String) (f : Value → Value) : Value → Value
@@ -1797,7 +1938,7 @@ def rxCases : List (String × String × Option ByteArray × String × String) :=
     ("keys out of order", "data (params.data reversed)", rxMut "rx-ord-d" (onParams (vPairs List.reverse)), nce, "rx-ord-d"),
     ("keys out of order", "envelope (execute data reversed)", rxMut "rx-ord-e" (onExec (vPairs List.reverse)), nce, "rx-ord-e"),
     ("keys out of order", "entity wrapper (root reversed)", rxMut "rx-ord-w" (onRoot (vPairs List.reverse)), nce, "rx-ord-w"),
-    ("duplicate key", "data (params.data nonce twice)", rxMut "rx-dup-d" (onParams (vPairs (dupKey "nonce"))), nce, "rx-dup-d"),
+    ("duplicate key", "data (params.data xbytes twice)", rxMut "rx-dup-d" (onParams (vPairs (dupKey "xbytes"))), nce, "rx-dup-d"),
     ("duplicate key", "envelope (request_id twice)", rxMut "rx-dup-e" (onExec (vPairs (dupKey "request_id"))), nce, "rx-dup-e"),
     ("non-shortest float", "data (1.5 as fb)",
       spliceReplace (frame "rx-flt-d") xfloat (encV (.text "xfloat") ++ bytesOf [0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]), nce, "rx-flt-d"),
@@ -1815,9 +1956,9 @@ def rxCases : List (String × String × Option ByteArray × String × String) :=
 
 /-- Write `payload` as one frame and read one response back, bounded:
 (status, code, request_id), or `none` when no frame came back. -/
-def rxSendRead (c : UInt32) (payload : ByteArray) : IO (Option (Nat × String × String)) := do
-  EntityCore.Net.tcpSendRaw c (EntityCore.Net.be32 payload.size ++ payload)
-  match ← within 3000 (EntityCore.Net.readFrame c) with
+def rxSendRead (c : SessionIO) (payload : ByteArray) : IO (Option (Nat × String × String)) := do
+  cRaw c (EntityCore.Net.be32 payload.size ++ payload)
+  match ← within 3000 (cRead c) with
   | some (some env) =>
     pure (some (((uintField env.root "status").getD 0).toNat,
                 ((field env.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "",
@@ -1877,8 +2018,7 @@ def rxWire : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) :=
     [("R-x antecedent: rawEnc reproduces the canonical base frame (key-order rows are meaningful)", selfOk, true)]
   for (member, pos, frame?, code, rid) in rxCases do
-    let (s, c) ← loopPair
-    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s) .dedicated
+    let c ← estSession peer
     let ans ← match frame? with
       | some f => rxSendRead c f
       | none => pure none
@@ -1891,7 +2031,7 @@ def rxWire : IO (List (String × Bool × Bool)) := do
       let b ← rxSendRead c (rxHello "rx-after")
       after := rxShow b
       ok2 := match b with | some (200, _, "rx-after") => true | _ => false
-    EntityCore.Net.tcpClose c
+    cClose c
     let want := (if code == "" then "200" else s!"400 {code}") ++ (if rid == "" then "" else s!" rid={rid}")
     IO.println s!"RX | {member} | {pos} | {rxShow ans} | after: {after}"
     rows := rows ++ [(s!"R-x wire: {member} @ {pos} -> {want}, then the stream serves", ok1 && ok2, true)]
@@ -1906,34 +2046,21 @@ def rxWire : IO (List (String × Bool × Bool)) := do
 -- dispatch target — it satisfies no grant (§3.6 rule 2, §5.2). Arch's proposal-§4 cases
 -- (1)–(7) plus (8), each dispatch case at check_permission AND the §1.4 PD-2 gate.
 -- Replaces R-g (14) and R-T (14). Mirrors go's one_form_test.go. PLANTS:
---   U1 accept the SHA-256 form at hello (step 7 back to allocatedHashType) → "R-u (1) hello"
+--   U1 accept the SHA-256 form at authenticate (step 7 back to allocatedHashType) → "R-u (1b)"
 --   U2 skip peers_scope_readable on exclude only        → "R-u (3)"
 --   U3 skip the target predicate                        → "R-u (2)"
 --   U4 keep a canonicalizing arm (a SHA-256 value matches its identity-form peer) → "R-u (4)"
 --   U5 skip the form test in validate_absolute_path     → "R-u (7)" (pathFlexOk + the wire row)
 --   U6 deny everything (peersMatch false)               → "R-u (5)" + the inbound/PD-2 positives
 
-/-- hello + signed authenticate as `clientSelf` over the socket `c`: (hello status,
-authenticate status). -/
-def q5Establish (c : UInt32) : IO (Nat × Nat) := do
-  let hello := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-h" "system/protocol/connect" "hello"
-                                       (rfHelloP) clientSelf.identityHash none, included := [] })
-  EntityCore.Net.tcpSendRaw c (EntityCore.Net.be32 hello.size ++ hello)
-  match ← within 3000 (EntityCore.Net.readFrame c) with
-  | some (some env) =>
-    let hs := ((uintField env.root "status").getD 0).toNat
-    let nonce := ((field env.root "result").bind ofCbor |>.bind (fun e => bytesField e "nonce")).getD ByteArray.empty
-    let auth := make "system/protocol/connect/authenticate" (.map
-      [ (.text "peer_id", .text clientSelf.peerId), (.text "public_key", .bytes clientSelf.publicKey),
-        (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
-    let sig := EntityCore.Identity.signEntity clientSelf auth
-    let frame := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-a" "system/protocol/connect" "authenticate"
-                                          auth clientSelf.identityHash none,
-                                        included := [(sig.hash, sig), (clientSelf.identityHash, clientSelf.peerEntity)] })
-    match ← rxSendRead c frame with
-    | some (st, _, _) => pure (hs, st)
-    | none => pure (hs, 0)
-  | _ => pure (0, 0)
+/-- `authenticate` as `clientSelf` over a session from `rawSession`: (whether the
+responder's first frame was its hello — 200 — or not, the authenticate status). -/
+def q5Establish (c : SessionIO × Option Envelope) : IO (Nat × Nat) := do
+  let hs := match c.2 with
+    | some env => if env.root.typ == "system/protocol/connect/hello" then 200 else 0
+    | none => 0
+  let (st, _) ← cAuth c.1 clientSelf
+  pure (hs, st)
 
 /-- Fix-up F1 (2026-10-11): `capability:request` is bounded by the caller's MATCHED policy
 entry (landed §6.2 step 3). A peer as created matches the local peer to its owner token
@@ -1960,7 +2087,7 @@ def ruMint (peer : EntityCore.Peer.Peer) (op : String) (grants : List Value) : I
     | "delegate" => make "system/capability/delegate-request"
         (.map [(.text "parent", .bytes cap.hash), (.text "grants", .array grants)])
     | _ => make "system/capability/request" (.map [(.text "grants", .array grants)])
-  let exec := EntityCore.Wire.makeExecute "ru" "system/capability" op params peer.identity.identityHash none
+  let exec := tExec "ru" "system/capability" op params peer.identity.identityHash none
   pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some cap)))
 
 /-- A SIGNED `echo` EXECUTE at `uri` from `clientSelf`, holding an open capability the
@@ -1968,8 +2095,8 @@ peer minted, as one raw frame — so the verdict ALLOWS and §6.5's canonicalize
 what answers. -/
 def ruFrame (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
-  let exec := EntityCore.Wire.makeExecute "ru-7" uri "echo"
-    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let exec := tExec "ru-7" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash) (aud := some peer.localPeer)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   pure (encV (envelopeToCbor { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
@@ -2000,15 +2127,11 @@ def ruCases : IO (List (String × Bool × Bool)) := do
     | _ => false
   -- (1) / (1b) the handshake.
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let ch ← EntityCore.Peer.Conn.new
-  let h1 ← rfHelloOn peer ch [("peer_id", .text (shaForm clientSelf))]
-  let h1done ← ch.helloDone.get
   let h1o ← rfFresh peer [("peer_id", .text (shaForm clientSelf)), ("hash_formats", .array [.text "ecfv1-sha384"])]
-  let (ca, _) ← rfHalfOpen peer
-  let a1 ← rfAuth peer ca true [("peer_id", .text (shaForm clientSelf))]
+  let ca ← sessConn
+  let a1 ← rfAuth peer ca true [("peer_id", .text (shaForm clientSelf))] [] [("peer_id", .text (shaForm clientSelf))]
   let est ← ca.established.get
-  let (cu, _) ← rfHalfOpen peer
-  let a1u ← rfAuth peer cu false [("peer_id", .text (shaForm clientSelf))]
+  let a1u ← rfAuth peer (← sessConn) false [("peer_id", .text (shaForm clientSelf))] [] [("peer_id", .text (shaForm clientSelf))]
   -- (2)–(5), (8) the `peers` match, at check_permission and the PD-2 gate.
   let pY ← ruPeer [ySelf]      -- a RECORDED key changes nothing
   let pX ← ruPeer [xSelf]
@@ -2075,26 +2198,22 @@ def ruCases : IO (List (String × Bool × Bool)) := do
   -- (7) over a socket, through the real admission + dispatch path (signed, covered).
   let pw ← rdPeer
   let shaW := EntityCore.PeerId.formatPeerId 1 1 (EntityCore.Crypto.sha256 pw.identity.publicKey)
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
-  -- Q-R R8 (2026-10-03): ESTABLISHED first. This socket used to carry signed EXECUTEs with
-  -- no handshake and its antecedent asserted 200 — the R8 defect. Re-pointed, not counted.
-  let _ ← q5Establish c
+  -- Established first (`estSession`): a signed EXECUTE crosses only an authenticated session.
+  let c ← estSession pw
   let w7 ← rxSendRead c (← ruFrame pw ("/" ++ shaW ++ "/system/validate/echo"))
   let w7a ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/system/validate/echo"))
-  EntityCore.Net.tcpClose c
+  cClose c
   pure (predRows.map (fun (w, g, e) => (s!"R-u is_canonical_peer_id: {w}", g, e)) ++ [
     ("R-u derive_peer_id: an Ed25519 key of 40 bytes still derives the table's hash_type 0x00 (the table, not the size)",
       derive, true),
     -- PLANT U1.
-    ("R-u (1) hello: an Ed25519 SHA-256-form peer_id -> 400 unsupported_key_type, not recorded as answered",
-      h1 == (400, "unsupported_key_type") && !h1done, true),
-    ("R-u (1) hello: ordered at step 7 — SHA-256-form peer_id AND no common hash format -> 400 incompatible_hash_format",
+    ("R-u (1) authenticate: ordered at step 7 — SHA-256-form peer_id AND no common hash format -> 400 incompatible_hash_format",
       h1o == (400, "incompatible_hash_format"), true),
     ("R-u (1b) authenticate: signed, SHA-256-form peer_id for the signing key -> 400 unsupported_key_type, not established",
       a1 == (400, "unsupported_key_type") && !est, true),
-    ("R-u (1b) authenticate antecedent: UNSIGNED, the same peer_id -> 401 authentication_failed (signature first)",
-      a1u == (401, "authentication_failed"), true),
+    -- Re-pinned 0.8.3.26 (§4.6 step 3: the form "never reaches this step"), not counted.
+    ("R-u (1b) authenticate: UNSIGNED, the same peer_id -> 400 unsupported_key_type (step 7 precedes the signature)",
+      a1u == (400, "unsupported_key_type"), true),
     -- PLANT U3.
     ("R-u (2) check_permission: {*} exclude [Y], target Y SHA-256 -> deny", c2.1, false),
     ("R-u (2) PD-2: {*} exclude [Y], target Y SHA-256 -> deny", c2.2, false),
@@ -2157,8 +2276,8 @@ def ruCases : IO (List (String × Bool × Bool)) := do
 /-- `ruFrame` WITHOUT the exec signature: verify_request answers 401 first. -/
 def rzFrameUnsigned (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
-  let exec := EntityCore.Wire.makeExecute "rz-u" uri "echo"
-    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let exec := tExec "rz-u" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash) (aud := some peer.localPeer)
   pure (encV (envelopeToCbor { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity),
       (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }))
@@ -2195,8 +2314,7 @@ def rzShapes : List (String × Value) :=
 def rzCases : IO (List (String × Bool × Bool)) := do
   -- R1 over a socket, through the real admission + dispatch path.
   let pw ← rdPeer
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  let c ← estSession pw
   let echo := "system/validate/echo"
   let bad : List (String × String) :=
     [ ("/foo/…", "/foo/" ++ echo), ("/system/… (no peer segment)", "/" ++ echo),
@@ -2218,15 +2336,15 @@ def rzCases : IO (List (String × Bool × Bool)) := do
   -- Q-R R8 (2026-10-03): the local-spelling antecedents run on an ESTABLISHED socket. They
   -- ran on the pre-establishment one above and asserted 200 — the R8 defect (§4.2: 401).
   -- Re-pointed, not counted.
-  let (sE, cE) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw sE) .dedicated
-  let _ ← q5Establish cE
+  let cEp ← rawSession pw
+  let cE := cEp.1
+  let _ ← q5Establish cEp
   for (w, uri) in [("peer-relative", echo), ("absolute", "/" ++ pw.localPeer ++ "/" ++ echo),
                    ("entity://", "entity://" ++ pw.localPeer ++ "/" ++ echo)] do
     let r ← rxSendRead cE (← ruFrame pw uri)
     rows := rows ++ [(s!"RZ R1 wire antecedent: signed, covered EXECUTE at the {w} local spelling -> 200",
       (match r with | some (200, _, _) => true | _ => false), true)]
-  EntityCore.Net.tcpClose cE
+  cClose cE
   let fs ← rxSendRead c (← ruFrame pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
   let fu ← rxSendRead c (← rzFrameUnsigned pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
   rows := rows ++ [
@@ -2234,7 +2352,7 @@ def rzCases : IO (List (String × Bool × Bool)) := do
       (match fs with | some (400, "invalid_request", _) => true | _ => false), true),
     ("RZ R1 wire: a canonical FOREIGN namespace, unsigned -> 400 invalid_request (address before authentication, §4.7)",
       (match fu with | some (400, "invalid_request", _) => true | _ => false), true) ]
-  EntityCore.Net.tcpClose c
+  cClose c
   -- R2 at the three dispatch sites, every dimension × every shape.
   let ctl := rzSites (rzTok (rzGrant "none" .null))
   rows := rows ++ [("RZ R2 antecedent: the well-typed open grant allows at all three sites",
@@ -2318,14 +2436,14 @@ def rzaSend (peer : EntityCore.Peer.Peer) (parentG childG : Value) (rel op : Str
       (.text "grants", .array ([childG] ++ siblings)), (.text "created_at", .uint 1),
       (.text "parent", .bytes root.hash) ])
   let leafSig := EntityCore.Identity.signEntity clientSelf leaf
-  let exec := EntityCore.Wire.makeExecute "rza-1" (localAbs peer rel) op
+  let exec := tExec "rza-1" (localAbs peer rel) op
     (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some leaf.hash)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   let env : Envelope := { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (leaf.hash, leaf), (leafSig.hash, leafSig), (root.hash, root), (rootSig.hash, rootSig),
       (peer.identity.identityHash, peer.identity.peerEntity) ] }
-  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  match ← EntityCore.Peer.dispatch peer (← establishedConnOf env) env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
                     ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
@@ -2400,7 +2518,7 @@ def caMint (peer : EntityCore.Peer.Peer) (op : String) (parent child : Value) : 
     | "delegate" => make "system/capability/delegate-request"
         (.map [(.text "parent", .bytes cap.hash), (.text "grants", .array [child])])
     | _ => make "system/capability/request" (.map [(.text "grants", .array [child])])
-  let exec := EntityCore.Wire.makeExecute "ca" "system/capability" op params peer.identity.identityHash none
+  let exec := tExec "ca" "system/capability" op params peer.identity.identityHash none
   -- Fix-up F1 (2026-10-11): `request` is also bounded by the caller's matched policy entry;
   -- the entry here is the caller's own grant, so it bounds nothing the token does not
   -- (re-pointed, not counted).
@@ -2507,37 +2625,37 @@ def rvCases : IO (List (String × Bool × Bool)) := do
     [ ("text \"1\"", .text "1"), ("negative int", .nint 0), ("float 1.5", .float 1.5),
       ("null", .null), ("bytes", .bytes (bytesOf [1])) ]
   let mut rows : List (String × Bool × Bool) :=
-    [("R-v absent: a hello with no timestamp -> 400 invalid_request", absent == (400, "invalid_request"), true)]
+    [("R-v absent: an authenticate with no timestamp -> 400 invalid_request", absent == (400, "invalid_request"), true)]
   for (w, v) in wrong do
     let r ← rfFresh peer [("timestamp", v)]
-    rows := rows ++ [(s!"R-v type: hello timestamp {w} -> 400 invalid_request", r == (400, "invalid_request"), true)]
+    rows := rows ++ [(s!"R-v type: authenticate timestamp {w} -> 400 invalid_request", r == (400, "invalid_request"), true)]
   let now ← nowN
   let year := 365 * 24 * 3600 * 1000
   for (w, n) in [("0", 0), ("2^63", 2 ^ 63), ("2^64-1", 2 ^ 64 - 1), ("a year ago", now - year), ("a year ahead", now + year)] do
     let r ← rfFresh peer [("timestamp", .uint (UInt64.ofNat n))]
-    rows := rows ++ [(s!"R-v value: hello timestamp {w} -> 200 (never refused for its value)", r.1 == 200, true)]
+    rows := rows ++ [(s!"R-v value: authenticate timestamp {w} -> 200 (never refused for its value)", r.1 == 200, true)]
   let d1 ← rfFresh peer [("protocols", .array [])] ["timestamp"]
   let d2 ← rfFresh peer [("protocols", .array [.text "entity-core/9.9"])] ["timestamp"]
-  let (cE, _) ← rfHalfOpen peer
-  let aE ← rfAuth peer cE true
-  let st ← rfHelloOn peer cE [] ["timestamp"]
-  for k in ["compression", "encryption", "hash_formats", "key_types"] do
+  let (cE, aE) ← rfEstablished peer
+  let st ← rfAuth peer cE true [] ["timestamp"]
+  for k in ["hash_formats", "key_types"] do
     let r ← rfFresh peer [(k, .text "x")]
-    rows := rows ++ [(s!"R-v §3.8 membership: hello {k} not a text array -> 400 invalid_request", r == (400, "invalid_request"), true)]
-  let resp ← EntityCore.Peer.connectHandler peer (← EntityCore.Peer.Conn.new)
-    (EntityCore.Wire.makeExecute "rv" "system/protocol/connect" "hello" (rfHelloP) clientSelf.identityHash none) []
-  let (cH, _) ← rfHalfOpen peer
-  let ping ← rfRun peer cH (some "ping") (rfHelloP)
+    rows := rows ++ [(s!"R-v §3.8 membership: authenticate {k} not a text array -> 400 invalid_request", r == (400, "invalid_request"), true)]
+  -- `compression` and `encryption` are no longer declared (0.8.3.26): an unknown field.
+  for k in ["compression", "encryption"] do
+    let r ← rfFresh peer [(k, .text "x")]
+    rows := rows ++ [(s!"R-v §3.8: authenticate {k} is not a declared field (0.8.3.26) -> ignored, 200", r.1 == 200, true)]
+  -- the responder's own hello (its first frame) carries an unsigned timestamp and skew_ms
+  let first ← EntityCore.Peer.responderFirstFrame peer testH
   pure (rows ++ [
     ("R-v step 4: no timestamp AND empty protocols -> 400 invalid_request", d1 == (400, "invalid_request"), true),
     ("R-v step 4: no timestamp AND non-intersecting protocols -> 400 invalid_request, not step 5's incompatible_protocol",
       d2 == (400, "invalid_request"), true),
-    ("R-v state before structure: established, second hello with no timestamp -> 409 connection_already_established",
+    ("R-v state before structure: established, second authenticate with no timestamp -> 409 connection_already_established",
       aE.1 == 200 && st == (409, "connection_already_established"), true),
-    ("R-v own hello: the hello response carries an unsigned timestamp",
-      resp.status == 200 && (uintField resp.result "timestamp").isSome, true),
-    ("R-v half-open ping -> 501 unsupported_operation (this peer implements no ping; verified, not changed)",
-      ping == (501, "unsupported_operation"), true) ])
+    ("R-v own hello: the responder's first frame carries an unsigned timestamp and skew_ms (§5.5)",
+      first.root.typ == "system/protocol/connect/hello" && (uintField first.root "timestamp").isSome
+        && uintField first.root "skew_ms" == some (UInt64.ofNat EntityCore.Capability.SKEW_S_MS), true) ])
 
 -- ── Tranche A: the 28 L2 `check_path_permission` cells, IN-PROCESS (arch -b §2) ──
 -- (`python3 tools/scope-cell-table.py | grep '^| \`L2'`.) Not a spec rule and not a wire
@@ -2700,18 +2818,18 @@ def q7Nest (k : Nat) : Value := (List.range k).foldl (fun v _ => .array [v]) (.u
 /-- The raw `0x81`×k `0x00` frame. -/
 def q7Raw (k : Nat) : ByteArray := (ByteArray.mk (Array.replicate k 0x81)).push 0x00
 
-/-- A valid pre-auth `hello` whose params carry an unknown (MUST-ignore) field nested
-`k` deep. The frame's depth is 5 + k: envelope → root → root.data → params → params.data,
-then the k arrays (the `0` leaf is no level). -/
+/-- A valid `connect:renew` (on an established session) whose params carry an unknown
+(MUST-ignore) field nested `k` deep. The frame's depth is 5 + k: envelope → root →
+root.data → params → params.data, then the k arrays (the `0` leaf is no level). -/
 def q7Hello (rid : String) (k : Nat) : ByteArray :=
-  let params := make "system/protocol/connect/hello" (.map
-    [ (.text "peer_id", .text rxSelf.peerId),
-      (.text "nonce", .bytes (ByteArray.mk (Array.replicate 32 0x5a))),
+  let params := make "primitive/any" (.map
+    [ (.text "xbytes", .bytes (ByteArray.mk (Array.replicate 32 0x5a))),
       (.text "protocols", .array [.text "entity-core/1.0"]),
       (.text "timestamp", .uint 1700000000000),
       (.text "xdeep", q7Nest k) ])
-  encV (envelopeToCbor { root := EntityCore.Wire.makeExecute rid "system/protocol/connect" "hello"
-                                   params rxSelf.identityHash none, included := [] })
+  encV (envelopeToCbor { root := make "system/protocol/execute" (.map
+    [ (.text "request_id", .text rid), (.text "uri", .text "system/protocol/connect"),
+      (.text "operation", .text "renew"), (.text "params", toCbor params) ]), included := [] })
 
 def q7CodecRows : List (String × Bool × Bool) :=
   let B := EntityCore.Codec.maxNestingDepth
@@ -2749,17 +2867,16 @@ def q7Wire : IO (List (String × Bool × Bool)) := do
   let B := EntityCore.Codec.maxNestingDepth
   -- (label, frame, expected: none = admitted 200 correlated, some code = 400 code UNCORRELATED)
   let rowsIn : List (String × ByteArray × Option String × String) :=
-    [ ("a canonical hello (depth 6) — positive control", rxHello "q7-ok", none, "q7-ok"),
-      (s!"a hello whose frame depth is exactly the bound ({B}) — positive control", q7Hello "q7-at" (B - 5), none, "q7-at"),
-      (s!"a hello at depth bound + 1 ({B + 1})", q7Hello "q7-over" (B - 4), some "invalid_request", "q7-over"),
+    [ ("a canonical renew (depth 6) — positive control", rxHello "q7-ok", none, "q7-ok"),
+      (s!"a renew whose frame depth is exactly the bound ({B}) — positive control", q7Hello "q7-at" (B - 5), none, "q7-at"),
+      (s!"a renew at depth bound + 1 ({B + 1})", q7Hello "q7-over" (B - 4), some "invalid_request", "q7-over"),
       ("0x81 x 20 000 then 0x00", q7Raw 20000, some "invalid_request", ""),
-      ("a hello whose params nest 20 000 deep (request_id sorts AFTER params)", q7Hello "q7-deep" 20000, some "invalid_request", "q7-deep"),
+      ("a renew whose params nest 20 000 deep (request_id sorts AFTER params)", q7Hello "q7-deep" 20000, some "invalid_request", "q7-deep"),
       ("0x81 x 1 000 000 then 0x00 (aborted the UNCHANGED host: stack overflow, exit 134)",
         q7Raw 1000000, some "invalid_request", "") ]
   let mut rows : List (String × Bool × Bool) := []
   for (label, frame, want, rid) in rowsIn do
-    let (s, c) ← loopPair
-    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s) .dedicated
+    let c ← estSession peer
     let ans ← rxSendRead c frame
     let ok1 := match ans, want with
       | some (200, _, r), none => r == rid
@@ -2772,12 +2889,11 @@ def q7Wire : IO (List (String × Bool × Bool)) := do
       let b ← rxSendRead c (rxHello "q7-after")
       after := rxShow b
       ok2 := match b with | some (200, _, "q7-after") => true | _ => false
-    EntityCore.Net.tcpClose c
+    cClose c
     -- C-1: the PEER (not only the connection) still serves: a fresh connection's hello.
-    let (s2, c2) ← loopPair
-    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s2) .dedicated
+    let c2 ← estSession peer
     let fresh ← rxSendRead c2 (rxHello "q7-fresh")
-    EntityCore.Net.tcpClose c2
+    cClose c2
     let ok3 := match fresh with | some (200, _, "q7-fresh") => true | _ => false
     IO.println s!"P7 | {label} | {rxShow ans} | after: {after} | fresh: {rxShow fresh}"
     let wantS := match want with | none => s!"200 rid={rid}" | some w => s!"400 {w} uncorrelated"
@@ -2835,11 +2951,8 @@ def q3Cases : IO (List (String × Bool × Bool)) := do
   -- segment that is not this peer is the foreign-namespace answer (400 invalid_request),
   -- a failing one 400 invalid_path.
   let pw ← rdPeer
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
-  -- Q-R R8 (2026-10-03): ESTABLISHED first — the local antecedent asserted a pre-handshake
-  -- signed EXECUTE served 200 (the R8 defect). Re-pointed, not counted.
-  let _ ← q5Establish c
+  -- Established first (`estSession`): a signed EXECUTE crosses only an authenticated session.
+  let c ← estSession pw
   for (w, seg, want) in q3Segs do
     let r ← rxSendRead c (← ruFrame pw ("/" ++ seg ++ "/system/validate/echo"))
     let ok := match r with
@@ -2849,7 +2962,7 @@ def q3Cases : IO (List (String × Bool × Bool)) := do
   let r ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/system/validate/echo"))
   rows := rows ++ [("P-3 wire antecedent: the same request rooted at the local peer -> 200",
     (match r with | some (200, _, _) => true | _ => false), true)]
-  EntityCore.Net.tcpClose c
+  cClose c
   pure rows
 
 -- ── Q-1 re-confirm (P-1, already built) + Q-2 (P-2): the mint code ───────────────
@@ -2943,8 +3056,8 @@ def q2Cases : IO (List (String × Bool × Bool)) := do
 refuses it 401. -/
 def q5FrameBadSig (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
-  let exec := EntityCore.Wire.makeExecute "q5-bad" uri "echo"
-    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let exec := tExec "q5-bad" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash) (aud := some peer.localPeer)
   let execSig := EntityCore.Identity.signEntity xSelf exec
   pure (encV (envelopeToCbor { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
@@ -2959,8 +3072,7 @@ def q5Cases : IO (List (String × Bool × Bool)) := do
       ("./…", "./" ++ echo) ]
   let mut rows : List (String × Bool × Bool) := []
   -- pre-establishment
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  let c ← estSession pw
   for (w, uri) in invalid do
     let u ← rxSendRead c (← rzFrameUnsigned pw uri)
     let g ← rxSendRead c (← ruFrame pw uri)
@@ -2979,11 +3091,11 @@ def q5Cases : IO (List (String × Bool × Bool)) := do
       (match fo with | some (400, "invalid_request", _) => true | _ => false), true),
     (s!"P-5 pre-est: UNSIGNED EXECUTE at go's 0x00/0x38 fixture (addressable, P-3) -> 400 invalid_request ({rxShow foFix})",
       (match foFix with | some (400, "invalid_request", _) => true | _ => false), true) ]
-  EntityCore.Net.tcpClose c
+  cClose c
   -- established
-  let (s2, c2) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s2) .dedicated
-  let (hs, as) ← q5Establish c2
+  let c2p ← rawSession pw
+  let c2 := c2p.1
+  let (hs, as) ← q5Establish c2p
   rows := rows ++ [("P-5 antecedent: hello 200 then signed authenticate 200 on the socket (established)", hs == 200 && as == 200, true)]
   for (w, uri) in invalid do
     let u ← rxSendRead c2 (← rzFrameUnsigned pw uri)
@@ -3001,7 +3113,7 @@ def q5Cases : IO (List (String × Bool × Bool)) := do
   let ok ← rxSendRead c2 (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
   rows := rows ++ [(s!"P-5 established antecedent: valid signed EXECUTE at the own namespace -> 200 ({rxShow ok})",
     (match ok with | some (200, _, _) => true | _ => false), true)]
-  EntityCore.Net.tcpClose c2
+  cClose c2
   pure rows
 
 -- ── Q-6 (P-6): the invalid_request / non_canonical_ecf line is RFC 8949 well-formedness ──
@@ -3045,7 +3157,7 @@ def q6Cases : List (String × String × Option ByteArray × String × String) :=
     ("unassigned two-byte simple f8 20", "data (xint -> f8 20)", atX "q6-f820" [0xf8, 0x20], nce, "q6-f820"),
     ("unassigned two-byte simple f8 ff", "data (xint -> f8 ff)", atX "q6-f8ff" [0xf8, 0xff], nce, "q6-f8ff"),
     ("undefined f7", "envelope (request_id's neighbour: operation -> f7)",
-      spliceReplace (rxHello "q6-und-e") (encV (.text "operation") ++ encV (.text "hello")) (encV (.text "operation") ++ bytesOf [0xf7]), nce, "q6-und-e"),
+      spliceReplace (rxHello "q6-und-e") (encV (.text "operation") ++ encV (.text "renew")) (encV (.text "operation") ++ bytesOf [0xf7]), nce, "q6-und-e"),
     ("invalid UTF-8", "data (a lone continuation byte 80 in protocols[0])",
       spliceReplace (rxHello "q6-utf-c") proto ((proto.extract 0 (proto.size - 1)).push 0x80), nce, "q6-utf-c"),
     ("invalid UTF-8", "data (overlong NUL c0 80 in protocols[0])",
@@ -3060,8 +3172,7 @@ def q6Wire : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let mut rows : List (String × Bool × Bool) := []
   for (member, pos, frame?, code, rid) in q6Cases do
-    let (s, c) ← loopPair
-    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s) .dedicated
+    let c ← estSession peer
     let ans ← match frame? with
       | some f => rxSendRead c f
       | none => pure none
@@ -3070,7 +3181,7 @@ def q6Wire : IO (List (String × Bool × Bool)) := do
       | none => false
     let b ← rxSendRead c (rxHello "q6-after")
     let ok2 := match b with | some (200, _, "q6-after") => true | _ => false
-    EntityCore.Net.tcpClose c
+    cClose c
     IO.println s!"P6 | {member} | {pos} | {rxShow ans} | after: {rxShow b}"
     let want := s!"400 {code}" ++ (if rid == "" then "" else s!" rid={rid}")
     rows := rows ++ [(s!"P-6 wire: {member} @ {pos} -> {want}, then the stream serves", ok1 && ok2, true)]
@@ -3110,7 +3221,7 @@ def q6CodecRows : List (String × Bool × Bool) :=
 def q8Configure (peer : EntityCore.Peer.Peer) (pp : String) : IO (Nat × String) := do
   let params := make "system/capability/policy-entry"
     (.map [(.text "peer_pattern", .text pp), (.text "grants", .array [q2Grant []])])
-  let exec := EntityCore.Wire.makeExecute "q8" "system/capability" "configure" params peer.identity.identityHash none
+  let exec := tExec "q8" "system/capability" "configure" params peer.identity.identityHash none
   pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some (peersTok ["*"] []))))
 
 def q8Cases : IO (List (String × Bool × Bool)) := do
@@ -3184,7 +3295,7 @@ def qrMintRaw (peer : EntityCore.Peer.Peer) (op : String) (grants? : Option Valu
     | "delegate" => make "system/capability/delegate-request"
         (.map ([(.text "parent", .bytes cap.hash)] ++ gk))
     | _ => make "system/capability/request" (.map gk)
-  let exec := EntityCore.Wire.makeExecute "qr" "system/capability" op params peer.identity.identityHash none
+  let exec := tExec "qr" "system/capability" op params peer.identity.identityHash none
   pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some cap)))
 
 /-- check_permission (§5.2) for `echo` at `/{L}/system/validate/echo` with NO `resource`
@@ -3226,14 +3337,14 @@ def qrChainSend (peer : EntityCore.Peer.Peer) (parentGs childGs : List Value) (r
       (.text "grants", .array childGs), (.text "created_at", .uint 1),
       (.text "parent", .bytes root.hash) ])
   let leafSig := EntityCore.Identity.signEntity clientSelf leaf
-  let exec := EntityCore.Wire.makeExecute "qr-7" (localAbs peer rel) op
+  let exec := tExec "qr-7" (localAbs peer rel) op
     (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some leaf.hash)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   let env : Envelope := { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (leaf.hash, leaf), (leafSig.hash, leafSig), (root.hash, root), (rootSig.hash, rootSig),
       (peer.identity.identityHash, peer.identity.peerEntity) ] }
-  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  match ← EntityCore.Peer.dispatch peer (← establishedConnOf env) env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
                     ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
@@ -3440,48 +3551,51 @@ def qrWire : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
   let is (r : Option (Nat × String × String)) (st : Nat) (cd : String) : Bool :=
     match r with | some (s, c, _) => s == st && (cd == "" || c == cd) | none => false
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
-  let own ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
-  let rel ← rxSendRead c (← ruFrame pw echo)
-  let fo ← rxSendRead c (← ruFrame pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
-  let bad ← rxSendRead c (← ruFrame pw ("/foo/" ++ echo))
+  -- §4.2 (0.8.3.26): before establishment the responder accepts only `authenticate`;
+  -- anything else ends the session with NO frame — the address rows included (§6.5's
+  -- chain forks on the session state before the address gate). One session per frame.
+  let preEst (frame : ByteArray) : IO (Option (Nat × String × String) × Bool) := do
+    let (c, _) ← rawSession pw
+    let r ← rxSendRead c frame
+    let ended ← eofWithin c 2000
+    cClose c
+    pure (r, ended)
+  let (own, ownE) ← preEst (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
+  let (fo, foE) ← preEst (← ruFrame pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
+  let (bad, badE) ← preEst (← ruFrame pw ("/foo/" ++ echo))
+  let (hel, helE) ← preEst (encV (envelopeToCbor { root := make "system/protocol/execute" (.map
+      [ (.text "request_id", .text "qr-h"), (.text "uri", .text "system/protocol/connect"),
+        (.text "operation", .text "hello"), (.text "params", toCbor rfParams) ]), included := [] }))
+  let (ren, renE) ← preEst (rxHello "qr-renew")
+  let (rsp, rspE) ← preEst (encV (envelopeToCbor (mkResp "qr-resp")))
   rows := rows ++ [
-    (s!"Q-R R8 pre-est: SIGNED, covered EXECUTE at the own namespace -> 401 authentication_failed ({rxShow own})",
-      is own 401 "authentication_failed", true),
-    (s!"Q-R R8 pre-est: SIGNED, covered EXECUTE at the peer-relative spelling -> 401 authentication_failed ({rxShow rel})",
-      is rel 401 "authentication_failed", true),
-    (s!"Q-R R8 pre-est: SIGNED EXECUTE at a canonical FOREIGN namespace -> 400 invalid_request first ({rxShow fo})",
-      is fo 400 "invalid_request", true),
-    (s!"Q-R R8 pre-est: SIGNED EXECUTE at an invalid path -> 400 invalid_path first (Q-5) ({rxShow bad})",
-      is bad 400 "invalid_path", true) ]
-  -- half-open: hello answered, authenticate not yet — still not established.
-  let hello := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "qr-h" "system/protocol/connect" "hello"
-                                       (rfHelloP) clientSelf.identityHash none, included := [] })
-  let h ← rxSendRead c hello
-  let half ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
-  rows := rows ++ [
-    (s!"Q-R R8: connect hello is still served pre-establishment -> 200 ({rxShow h})", is h 200 "", true),
-    (s!"Q-R R8 half-open (hello done, no authenticate): SIGNED EXECUTE -> 401 authentication_failed ({rxShow half})",
-      is half 401 "authentication_failed", true) ]
-  EntityCore.Net.tcpClose c
+    (s!"pre-establishment: a SIGNED, covered EXECUTE at the own namespace -> no frame, session ended ({rxShow own})",
+      own.isNone && ownE, true),
+    (s!"pre-establishment: a SIGNED EXECUTE at a FOREIGN namespace -> no frame, session ended ({rxShow fo})",
+      fo.isNone && foE, true),
+    (s!"pre-establishment: a SIGNED EXECUTE at an invalid path -> no frame, session ended ({rxShow bad})",
+      bad.isNone && badE, true),
+    (s!"pre-establishment: connect hello -> no frame, session ended ({rxShow hel})", hel.isNone && helE, true),
+    (s!"pre-establishment: connect:renew before authenticate -> no frame, session ended ({rxShow ren})",
+      ren.isNone && renE, true),
+    (s!"pre-establishment: an EXECUTE_RESPONSE -> no frame, session ended ({rxShow rsp})", rsp.isNone && rspE, true) ]
   -- antecedent: the SAME frame on a connection whose handshake completed.
-  let (s2, c2) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s2) .dedicated
-  let (hs, as) ← q5Establish c2
+  let c2p ← rawSession pw
+  let c2 := c2p.1
+  let (hs, as) ← q5Establish c2p
   let est ← rxSendRead c2 (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
   rows := rows ++ [
-    ("Q-R R8 antecedent: hello 200 then signed authenticate 200 on the socket", hs == 200 && as == 200, true),
+    ("Q-R R8 antecedent: the responder's first frame is its hello, then signed authenticate 200", hs == 200 && as == 200, true),
     (s!"Q-R R8 antecedent: the same SIGNED EXECUTE after the handshake -> 200 ({rxShow est})", is est 200 "", true) ]
-  EntityCore.Net.tcpClose c2
+  cClose c2
   -- in-process: the same envelope on a fresh vs an established Conn.
   let fresh ← rdSendParams pw EntityCore.Peer.openGrantsScope echo "echo"
-    (make "primitive/any" (.map [(.text "ping", .uint 1)])) (some (← EntityCore.Peer.Conn.new))
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) (some (← sessConn))
   let estd ← rdSendParams pw EntityCore.Peer.openGrantsScope echo "echo"
     (make "primitive/any" (.map [(.text "ping", .uint 1)])) (some (← establishedConn))
   rows := rows ++ [
-    (s!"Q-R R8 in-process: signed EXECUTE on a never-handshaken Conn -> 401 authentication_failed (got {fresh.1} {fresh.2})",
-      fresh == (401, "authentication_failed"), true),
+    (s!"pre-establishment in-process: signed EXECUTE on a never-authenticated Conn -> no frame (got {fresh.1} {fresh.2})",
+      fresh == (0, "SILENTLY DROPPED"), true),
     (s!"Q-R R8 in-process antecedent: the same on an established Conn -> 200 (got {estd.1} {estd.2})", estd.1 == 200, true) ]
   -- THE SEAM (§6.11): on an established socket, dispatch-outbound sends its outbound
   -- EXECUTE back over the SAME connection; the client RE-ENTERS with a signed EXECUTE of
@@ -3494,20 +3608,20 @@ def qrWire : IO (List (String × Bool × Bool)) := do
   let (tk, sg) := EntityCore.Peer.mintTokenAt ps 1 ps.identity.identityHash none none [g]
   EntityCore.Store.bind ps.store (grantPathFor ps.localPeer dout) tk
   EntityCore.Store.bind ps.store (sigPathOf ps tk.hash) sg
-  let (s3, c3) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection ps s3) .dedicated
-  let (hs3, as3) ← q5Establish c3
+  let c3p ← rawSession ps
+  let c3 := c3p.1
+  let (hs3, as3) ← q5Establish c3p
   let (cap, capSig) ← EntityCore.Peer.mintToken ps clientSelf.identityHash none EntityCore.Peer.openGrantsScope
   let params := make "primitive/any" (.map
     [ (.text "target", .text ("/" ++ clientSelf.peerId ++ "/" ++ echo)),
       (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ])
-  let exec := EntityCore.Wire.makeExecute "qr-seam" (localAbs ps dout) "dispatch" params clientSelf.identityHash (some cap.hash)
+  let exec := tExec "qr-seam" (localAbs ps dout) "dispatch" params clientSelf.identityHash (some cap.hash)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   let frame := encV (envelopeToCbor { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
       (cap.hash, cap), (capSig.hash, capSig), (ps.identity.identityHash, ps.identity.peerEntity) ] })
-  EntityCore.Net.tcpSendRaw c3 (EntityCore.Net.be32 frame.size ++ frame)
-  let outReq ← within 3000 (EntityCore.Net.readFrame c3)
+  cRaw c3 (EntityCore.Net.be32 frame.size ++ frame)
+  let outReq ← within 3000 (cRead c3)
   let (outOk, reentry, final) ← match outReq with
     | some (some oenv) =>
       if oenv.root.typ != "system/protocol/execute" then pure (false, none, none)
@@ -3516,16 +3630,16 @@ def qrWire : IO (List (String × Bool × Bool)) := do
         -- re-enter before answering: a signed echo of our own on the same connection.
         let re ← rxSendRead c3 (← ruFrame ps ("/" ++ ps.localPeer ++ "/" ++ echo))
         let resp := encV (envelopeToCbor (mkResp orid))
-        EntityCore.Net.tcpSendRaw c3 (EntityCore.Net.be32 resp.size ++ resp)
-        let fin ← match ← within 3000 (EntityCore.Net.readFrame c3) with
+        cRaw c3 (EntityCore.Net.be32 resp.size ++ resp)
+        let fin ← match ← within 3000 (cRead c3) with
           | some (some fenv) => pure (some (((uintField fenv.root "status").getD 0).toNat,
                                             (textField fenv.root "request_id").getD ""))
           | _ => pure none
         pure (true, re, fin)
     | _ => pure (false, none, none)
-  EntityCore.Net.tcpClose c3
+  cClose c3
   rows := rows ++ [
-    ("Q-R R8 seam antecedent: the dispatch-outbound socket is established (hello 200, authenticate 200)", hs3 == 200 && as3 == 200, true),
+    ("Q-R R8 seam antecedent: the dispatch-outbound session is established (first frame hello, authenticate 200)", hs3 == 200 && as3 == 200, true),
     ("Q-R R8 seam: dispatch-outbound's outbound EXECUTE reaches the client over the same connection", outOk, true),
     (s!"Q-R R8 seam: the client's RE-ENTRANT signed EXECUTE during the outbound -> 200 ({rxShow reentry})", is reentry 200 "", true),
     (s!"Q-R R8 seam: dispatch-outbound completes -> 200 correlated (got {final})", final == some (200, "qr-seam"), true) ]
@@ -3670,16 +3784,16 @@ def v24Cases : IO (List (String × Bool × Bool)) := do
       (s!"{w}: resource target (pathFlexOk) -> {if want then "passes" else "invalid_path"}",
         EntityCore.Peer.pathFlexOk ("/" ++ seg ++ "/app/x"), want) ]
   let ps ← rdPeer
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection ps s) .dedicated
-  let _ ← q5Establish c
+  let cp ← rawSession ps
+  let c := cp.1
+  let _ ← q5Establish cp
   for (w, seg, want) in segs do
     let r ← rxSendRead c (← ruFrame ps ("/" ++ seg ++ "/system/validate/echo"))
     let ok := match r with
       | some (400, cd, _) => cd == (if want then "invalid_request" else "invalid_path")
       | _ => false
     rows := rows ++ [(s!"{w} wire: signed EXECUTE rooted there -> 400 {if want then "invalid_request (foreign namespace, addressable)" else "invalid_path"} ({rxShow r})", ok, true)]
-  EntityCore.Net.tcpClose c
+  cClose c
   -- V1g / V1h peer_pattern at configure
   let g1 ← q8Configure pm ed33
   let g2 ← q8Configure pm e448l
@@ -3806,8 +3920,8 @@ def xFE (n : Nat) : String := EntityCore.PeerId.formatPeerId 0xFE 0x01 (ByteArra
 `grants` (minted directly, so an unreadable grant is carried as signed). -/
 def xFrameCap (peer : EntityCore.Peer.Peer) (uri : String) (grants : List Value) : IO ByteArray := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
-  let exec := EntityCore.Wire.makeExecute "x2-cap" uri "echo"
-    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let exec := tExec "x2-cap" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash) (aud := some peer.localPeer)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   pure (encV (envelopeToCbor { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
@@ -3870,14 +3984,13 @@ def xCases : IO (List (String × Bool × Bool)) := do
     (s!"X5d wire control: exclude [local = the target] -> refused 403 (got {wdc.1} {wdc.2})", wdc.1 == 403, true),
     (s!"X5d wire: exclude [caller] -> 200 (peers scopes the target, not the caller) (got {wdcC.1} {wdcC.2})", wdcC.1 == 200, true) ]
   let x5e ← rfFresh pm [("peer_id", .text fe)]
-  let (cA, _) ← rfHalfOpen pm
-  let x5eA ← rfAuth pm cA true [("peer_id", .text fe)]
+  let x5eA ← rfAuth pm (← sessConn) true [("peer_id", .text fe)] [] [("peer_id", .text fe)]
   let x5f ← q8Configure pm fe
   let x5fS ← EntityCore.Store.getAt pm.store ("/" ++ pm.localPeer ++ "/system/capability/policy/" ++ fe)
   rows := rows ++ [
-    (s!"X5e hello.peer_id = FE (0xFE not implemented here) -> 400 unsupported_key_type (got {x5e.1} {x5e.2})",
+    (s!"X5e authenticate.peer_id = FE (0xFE not implemented here), proof unchanged -> 400 unsupported_key_type (got {x5e.1} {x5e.2})",
       x5e == (400, "unsupported_key_type"), true),
-    (s!"X5e authenticate.peer_id = FE, signed -> 400 unsupported_key_type (got {x5eA.1} {x5eA.2})",
+    (s!"X5e authenticate.peer_id = FE, its own proof, signed -> 400 unsupported_key_type (got {x5eA.1} {x5eA.2})",
       x5eA == (400, "unsupported_key_type"), true),
     (s!"X5f configure peer_pattern FE -> 200, stored (got {x5f.1} {x5f.2})", x5f.1 == 200 && x5fS.isSome, true),
     ("X5g first path segment FE: validate_absolute_path passes", validateAbsolutePath ("/" ++ fe ++ "/system/tree"), true),
@@ -3890,27 +4003,26 @@ def xCases : IO (List (String × Bool × Bool)) := do
   let x6b ← rfFresh pm [("peer_id", .text ed31)]
   let x6c ← rfFresh pm [("peer_id", .text "0OIl0OIl")]
   let x6d ← rfFresh pm [("peer_id", .text truncVarint)]
-  let (cE, _) ← rfHalfOpen pm
-  let x6e ← rfAuth pm cE true [("peer_id", .text ed33)]
-  let (cU, _) ← rfHalfOpen pm
-  let x6eU ← rfAuth pm cU false [("peer_id", .text ed33)]
+  let x6e ← rfAuth pm (← sessConn) true [("peer_id", .text ed33)] [] [("peer_id", .text ed33)]
+  let x6eU ← rfAuth pm (← sessConn) false [("peer_id", .text ed33)] [] [("peer_id", .text ed33)]
   rows := rows ++ [
     ("X6 antecedent: decode_peer_id(Base58(01 00 ‖ 33 B)) decodes (§7.4 checks no form)",
       (EntityCore.Identity.peerIdDecodes ed33).isSome, true),
     ("X6 antecedent: the truncated-varint value is Base58 and does not decode",
       (EntityCore.Base58.base58Decode truncVarint).isSome && (EntityCore.PeerId.parsePeerId truncVarint).isNone, true),
-    (s!"X6a hello.peer_id = Base58(01 00 ‖ 33 B) -> 400 unsupported_key_type (got {x6a.1} {x6a.2})",
+    (s!"X6a authenticate.peer_id = Base58(01 00 ‖ 33 B) -> 400 unsupported_key_type (got {x6a.1} {x6a.2})",
       x6a == (400, "unsupported_key_type"), true),
-    (s!"X6b hello.peer_id = Base58(01 00 ‖ 31 B) -> 400 unsupported_key_type (got {x6b.1} {x6b.2})",
+    (s!"X6b authenticate.peer_id = Base58(01 00 ‖ 31 B) -> 400 unsupported_key_type (got {x6b.1} {x6b.2})",
       x6b == (400, "unsupported_key_type"), true),
-    (s!"X6c hello.peer_id not Base58 (contains 0) -> 400 invalid_request (got {x6c.1} {x6c.2})",
+    (s!"X6c authenticate.peer_id not Base58 (contains 0) -> 400 invalid_request (got {x6c.1} {x6c.2})",
       x6c == (400, "invalid_request"), true),
-    (s!"X6d hello.peer_id a truncated varint -> 400 invalid_request (got {x6d.1} {x6d.2})",
+    (s!"X6d authenticate.peer_id a truncated varint -> 400 invalid_request (got {x6d.1} {x6d.2})",
       x6d == (400, "invalid_request"), true),
     (s!"X6e authenticate.peer_id = Base58(01 00 ‖ 33 B), signed -> 400 unsupported_key_type (got {x6e.1} {x6e.2})",
       x6e == (400, "unsupported_key_type"), true),
-    (s!"X6e authenticate the same, UNSIGNED -> 401 authentication_failed (signature first) (got {x6eU.1} {x6eU.2})",
-      x6eU == (401, "authentication_failed"), true) ]
+    -- Re-pinned 0.8.3.26 (§4.6 step 3: the form never reaches the binding), not counted.
+    (s!"X6e authenticate the same, UNSIGNED -> 400 unsupported_key_type (step 7 precedes the signature) (got {x6eU.1} {x6eU.2})",
+      x6eU == (400, "unsupported_key_type"), true) ]
   -- ── X-7 ──
   let ab49 := String.join (List.replicate 49 "ab")
   let table : List (String × String × Nat × String) :=
@@ -3937,29 +4049,33 @@ def xCases : IO (List (String × Bool × Bool)) := do
   let foreign := "/" ++ zSelf.peerId ++ "/" ++ echo
   let own := "/" ++ pw.localPeer ++ "/" ++ echo
   let unreadable := [qrG [("constraints", .uint 7)]]
-  let (s, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
-  let x3 ← rxSendRead c (← rzFrameUnsigned pw echo)
-  let x3s ← rxSendRead c (← ruFrame pw echo)
-  EntityCore.Net.tcpClose c
-  let (s2, c2) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s2) .dedicated
-  let (hs, as) ← q5Establish c2
+  -- pre-establishment (§4.2, 0.8.3.26): anything but authenticate → no frame, session ended
+  let (cx, _) ← rawSession pw
+  let x3 ← rxSendRead cx (← rzFrameUnsigned pw echo)
+  let x3e ← eofWithin cx 2000
+  cClose cx
+  let (cy, _) ← rawSession pw
+  let x3s ← rxSendRead cy (← ruFrame pw echo)
+  let x3se ← eofWithin cy 2000
+  cClose cy
+  let c2p ← rawSession pw
+  let c2 := c2p.1
+  let (hs, as) ← q5Establish c2p
   let x2a ← rxSendRead c2 (← q5FrameBadSig pw foreign)
   let x2b ← rxSendRead c2 (← xFrameCap pw foreign unreadable)
   let x2c ← rxSendRead c2 (← q5FrameBadSig pw "/foo/system/tree")
   let x2ctl ← rxSendRead c2 (← q5FrameBadSig pw own)
   let x2bctl ← rxSendRead c2 (← xFrameCap pw own unreadable)
   let x5gw ← rxSendRead c2 (← ruFrame pw ("/" ++ fe ++ "/" ++ echo))
-  EntityCore.Net.tcpClose c2
+  cClose c2
   let is (r : Option (Nat × String × String)) (st : Nat) (cd : String) : Bool :=
     match r with | some (st', cd', _) => st' == st && cd' == cd | none => false
   rows := rows ++ [
-    (s!"X3a pre-est: UNSIGNED relative own-namespace EXECUTE -> 401 authentication_failed ({rxShow x3})",
-      is x3 401 "authentication_failed", true),
-    (s!"X3a pre-est: signed relative own-namespace EXECUTE -> 401 authentication_failed ({rxShow x3s})",
-      is x3s 401 "authentication_failed", true),
-    ("X-2 antecedent: hello 200 then signed authenticate 200 on the socket (established)", hs == 200 && as == 200, true),
+    (s!"X3a pre-est: UNSIGNED relative own-namespace EXECUTE -> no frame, session ended ({rxShow x3})",
+      x3.isNone && x3e, true),
+    (s!"X3a pre-est: signed relative own-namespace EXECUTE -> no frame, session ended ({rxShow x3s})",
+      x3s.isNone && x3se, true),
+    ("X-2 antecedent: the first frame is the hello, then signed authenticate 200 (established)", hs == 200 && as == 200, true),
     (s!"X2a established: foreign-namespace EXECUTE, bad signature -> 400 invalid_request ({rxShow x2a})",
       is x2a 400 "invalid_request", true),
     (s!"X2b established: foreign namespace + a capability with an unreadable grant -> 400 invalid_request ({rxShow x2b})",
@@ -3986,19 +4102,20 @@ def xCases : IO (List (String × Bool × Bool)) := do
   let key := encV (.text "xint")
   let wire : List (String × List UInt8) := [("X9b 1f", [0x1f]), ("X9b 3f", [0x3f]), ("X9b df", [0xdf])]
   for (w, b) in wire do
-    let (s3, c3) ← loopPair
-    let _ ← IO.asTask (EntityCore.Transport.serveConnection pm s3) .dedicated
+    let c3 ← estSession pm
     let ans ← match spliceReplace (rxHello s!"x9-{b}") xint (key ++ bytesOf b) with
       | some f => rxSendRead c3 f
       | none => pure none
-    EntityCore.Net.tcpClose c3
+    cClose c3
     rows := rows ++ [(s!"{w} wire: data (xint -> {w}) -> 400 invalid_request ({rxShow ans})", is ans 400 "invalid_request", true)]
   -- ── X-10: the 503 spellings this peer emits (dispatch-outbound's seam) ──
   let pd ← rdPeer
   let dout := "system/validate/dispatch-outbound"
   let (cNo, _) ← stubConn .closed
   let x10c ← rdSendParams pd EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams none) (some cNo)
-  let x10n ← rdSendParams pd EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams none)
+  let cN ← establishedConn
+  cN.remotePeerId.set none
+  let x10n ← rdSendParams pd EntityCore.Peer.openGrantsScope dout "dispatch" (rhParams none) (some cN)
   rows := rows ++ [
     (s!"X10 503 no reentry seam -> service_unavailable (the default; was no_outbound_seam) (got {x10n.1} {x10n.2})",
       x10n == (503, "service_unavailable"), true),
@@ -4056,7 +4173,7 @@ def newS7 : IO S7Chain := do
 def S7Chain.env (c : S7Chain) (root : Entity) : Envelope := { root, included := c.inc }
 
 def s7RevokeExec (by_ : EntityCore.Identity.Self) (token : Entity) : Entity :=
-  EntityCore.Wire.makeExecute "s7" "system/capability" "revoke"
+  tExec "s7" "system/capability" "revoke"
     (make "system/capability/revoke-request" (.map [(.text "token", .bytes token.hash)]))
     by_.identityHash none
 
@@ -4217,13 +4334,13 @@ def r4Pairs (es : List Entity) : List (ByteArray × Entity) := es.map (fun e => 
 `presented` as the EXECUTE's `capability`, with `inc` as the bundle. (status, code). -/
 def r4Revoke (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (presented target : ByteArray)
     (inc : List (ByteArray × Entity)) (rid : String := "r4") : IO (Nat × String) := do
-  let exec := EntityCore.Wire.makeExecute rid (localAbs peer "system/capability") "revoke"
+  let exec := tExec rid (localAbs peer "system/capability") "revoke"
     (make "system/capability/revoke-request" (.map [(.text "token", .bytes target)]))
     by_.identityHash (some presented)
   let execSig := EntityCore.Identity.signEntity by_ exec
   let env : Envelope := { root := exec, included :=
     inc ++ [(by_.identityHash, by_.peerEntity), (execSig.hash, execSig)] }
-  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  match ← EntityCore.Peer.dispatch peer (← establishedConnOf env) env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
                     ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
@@ -4375,7 +4492,7 @@ def r4Run (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (exec :
   let execSig := EntityCore.Identity.signEntity by_ exec
   let env : Envelope := { root := exec, included :=
     inc ++ [(by_.identityHash, by_.peerEntity), (execSig.hash, execSig)] }
-  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  match ← EntityCore.Peer.dispatch peer (← establishedConnOf env) env with
   | none => pure (0, "SILENTLY DROPPED")
   | some r => pure (((uintField r.root "status").getD 0).toNat,
                     ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
@@ -4469,7 +4586,7 @@ def s10BoundIs (peer : EntityCore.Peer.Peer) (path : String) (e : Entity) : IO B
 /-- `tree:put` of `e` at `slot`, by `clientSelf` holding the open-grants scope. -/
 def s10Put (peer : EntityCore.Peer.Peer) (slot : String) (e : Entity) : IO (Nat × String) := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
-  let exec := EntityCore.Wire.makeExecute "s10" (localAbs peer "system/tree") "put"
+  let exec := tExec "s10" (localAbs peer "system/tree") "put"
     (make "system/tree/put-request" (.map [(.text "entity", toCbor e)]))
     clientSelf.identityHash (some cap.hash) (some (targetsV [slot]))
   r4Run peer clientSelf exec (r4Pairs [cap, capSig, peer.identity.peerEntity])
@@ -4599,7 +4716,7 @@ def s10Cases : IO (List (String × Bool × Bool)) := do
   let gBound := match ← EntityCore.Store.getAt peer.store gSlot with
     | some s => EntityCore.Identity.verifySignature s peer.identity.peerEntity
     | none => false
-  let exec := EntityCore.Wire.makeExecute "s10u" (localAbs peer "system/handler") "unregister"
+  let exec := tExec "s10u" (localAbs peer "system/handler") "unregister"
     EntityCore.Wire.emptyParams peer.identity.identityHash none (some (targetsV ["system/handler/app/s10"]))
   let u ← EntityCore.Peer.unregister peer exec
   rows := rows ++ [
@@ -4637,7 +4754,7 @@ def r56Run (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (exec 
   let execSig := EntityCore.Identity.signEntity by_ exec
   let env : Envelope := { root := exec, included :=
     inc ++ [(by_.identityHash, by_.peerEntity), (execSig.hash, execSig)] }
-  let conn ← match conn? with | some c => pure c | none => establishedConn
+  let conn ← match conn? with | some c => pure c | none => establishedConnOf env
   match ← EntityCore.Peer.dispatch peer conn env with
   | none => pure (0, "SILENTLY DROPPED", none)
   | some r =>
@@ -4650,7 +4767,7 @@ census runs the peer with `--debug-open-grants`), with `extra` in the bundle. -/
 def r56Tree (peer : EntityCore.Peer.Peer) (op rel : String) (params : Entity)
     (extra : List Entity := []) : IO (Nat × String × Option Entity) := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
-  let exec := EntityCore.Wire.makeExecute "r56t" (localAbs peer "system/tree") op
+  let exec := tExec "r56t" (localAbs peer "system/tree") op
     params clientSelf.identityHash (some cap.hash) (some (targetsV [rel]))
   r56Run peer clientSelf exec (r4Pairs ([cap, capSig, peer.identity.peerEntity] ++ extra))
 
@@ -4681,7 +4798,7 @@ def r56Tok (granter grantee : ByteArray) (grants : List Value) (extra : List (St
 /-- `by_` presents `tok` (with `inc` in the bundle) for `op` at local `rel`. -/
 def r56Use (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (tok : Entity)
     (inc : List Entity) (rel op : String) (extra : List Entity := []) : IO (Nat × String) := do
-  let exec := EntityCore.Wire.makeExecute "r56u" (localAbs peer rel) op r56Ping by_.identityHash (some tok.hash)
+  let exec := tExec "r56u" (localAbs peer rel) op r56Ping by_.identityHash (some tok.hash)
   let (st, c, _) ← r56Run peer by_ exec (r4Pairs (tok :: inc ++ extra))
   pure (st, c)
 
@@ -4707,22 +4824,9 @@ def r56Key (i : Nat) : EntityCore.Identity.Self :=
 /-- hello + authenticate as `k` on `conn`: the authenticate's (status, code). -/
 def r56Hs (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self)
     (conn? : Option EntityCore.Peer.Conn := none) : IO (Nat × String) := do
-  let conn ← match conn? with | some c => pure c | none => EntityCore.Peer.Conn.new
-  let hello := make "system/protocol/connect/hello" (.map
-    [ (.text "peer_id", .text k.peerId), (.text "nonce", .bytes (reHash 7 31)),
-      (.text "protocols", .array [.text "entity-core/1.0"]), (.text "timestamp", .uint 1),
-      (.text "hash_formats", .array [.text "ecfv1-sha256"]), (.text "key_types", .array [.text "ed25519"]) ])
-  let h ← EntityCore.Peer.connectHandler peer conn
-    (EntityCore.Wire.makeExecute "h-1" "system/protocol/connect" "hello" hello k.identityHash none) []
-  let nonce := (bytesField h.result "nonce").getD ByteArray.empty
-  let auth := make "system/protocol/connect/authenticate" (.map
-    [ (.text "peer_id", .text k.peerId), (.text "public_key", .bytes k.publicKey),
-      (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
-  let sig := EntityCore.Identity.signEntity k auth
-  let o ← EntityCore.Peer.connectHandler peer conn
-    (EntityCore.Wire.makeExecute "a-1" "system/protocol/connect" "authenticate" auth k.identityHash none)
-    [(sig.hash, sig)]
-  pure (outcomeAnswer o)
+  let conn ← match conn? with | some c => pure c | none => sessConn
+  let env := authEnvFor k (← conn.binding.get) "a-1"
+  pure (outcomeAnswer (← EntityCore.Peer.connectHandler peer conn env.root env.included))
 
 def r56V : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
@@ -4801,7 +4905,7 @@ def r56U : IO (List (String × Bool × Bool)) := do
   let ownerBefore := (← EntityCore.Store.hashAt pu.store ownerSlot).isSome
   -- rebind grants/{pattern} to ANOTHER token the peer signed, then unregister (the rev 5 attack)
   if let some ot := ownerTok then EntityCore.Store.bind pu.store (localAbs pu "system/capability/grants/app/u56") ot
-  let uexec := EntityCore.Wire.makeExecute "u56" (localAbs pu "system/handler") "unregister"
+  let uexec := tExec "u56" (localAbs pu "system/handler") "unregister"
     EntityCore.Wire.emptyParams pu.identity.identityHash none (some (targetsV ["system/handler/app/u56"]))
   let uo ← EntityCore.Peer.unregister pu uexec
   rows := rows ++ [
@@ -4947,7 +5051,7 @@ def r56D : IO (List (String × Bool × Bool)) := do
     r56Tok clientSelf.identityHash clientSelf.identityHash [gV ["system/tree"] [res] ["get"]]
       [("created_at", u (now - hr - 120000)), ("not_before", u (now - hr - 60000)), ("expires_at", u exp)]
       (some parent.hash)
-  let mkExec (tok : Entity) := EntityCore.Wire.makeExecute "r56d" (localAbs pd "system/tree") "get"
+  let mkExec (tok : Entity) := tExec "r56d" (localAbs pd "system/tree") "get"
     EntityCore.Wire.emptyParams clientSelf.identityHash (some tok.hash) (some (targetsV ["system/type/system/peer"]))
   let base := [parent, parentSig, pd.identity.peerEntity]
   let use (tok : Entity) : IO (Nat × String) := do
@@ -4998,7 +5102,7 @@ def m11Send (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (gran
     (rel op : String) (params : Entity) (resource : Option Value := none) (extra : List Entity := []) :
     IO (Nat × String × Option Entity) := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer by_.identityHash none grants
-  let exec := EntityCore.Wire.makeExecute "m11" (localAbs peer rel) op params by_.identityHash (some cap.hash) resource
+  let exec := tExec "m11" (localAbs peer rel) op params by_.identityHash (some cap.hash) resource
   r56Run peer by_ exec (r4Pairs ([cap, capSig, peer.identity.peerEntity] ++ extra))
 
 def m11Ans (r : Nat × String × Option Entity) : Nat × String := (r.1, r.2.1)
@@ -5026,20 +5130,10 @@ def m11Configure (peer : EntityCore.Peer.Peer) (grants : List Value) (pp : Strin
 (status, code, the minted token). -/
 def m11Hs (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (carry : List Entity := [])
     (conn? : Option EntityCore.Peer.Conn := none) : IO (Nat × String × Option Entity) := do
-  let conn ← match conn? with | some c => pure c | none => EntityCore.Peer.Conn.new
-  let hello := make "system/protocol/connect/hello" (.map
-    [ (.text "peer_id", .text k.peerId), (.text "nonce", .bytes (reHash 7 31)),
-      (.text "protocols", .array [.text "entity-core/1.0"]), (.text "timestamp", .uint 1),
-      (.text "hash_formats", .array [.text "ecfv1-sha256"]), (.text "key_types", .array [.text "ed25519"]) ])
-  let h ← EntityCore.Peer.connectHandler peer conn
-    (EntityCore.Wire.makeExecute "h-1" "system/protocol/connect" "hello" hello k.identityHash none) []
-  let nonce := (bytesField h.result "nonce").getD ByteArray.empty
-  let auth := make "system/protocol/connect/authenticate" (.map
-    [ (.text "peer_id", .text k.peerId), (.text "public_key", .bytes k.publicKey),
-      (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
-  let sig := EntityCore.Identity.signEntity k auth
-  let exec := EntityCore.Wire.makeExecute "a-1" "system/protocol/connect" "authenticate" auth k.identityHash none
-  match ← EntityCore.Peer.dispatch peer conn { root := exec, included := (sig.hash, sig) :: r4Pairs carry } with
+  let conn ← match conn? with | some c => pure c | none => sessConn
+  if (← conn.binding.get).size == 0 then conn.binding.set testH
+  let env := authEnvFor k (← conn.binding.get) "a-1" (extra := carry)
+  match ← EntityCore.Peer.dispatch peer conn env with
   | none => pure (0, "SILENTLY DROPPED", none)
   | some r =>
     let res := (field r.root "result").bind ofCbor
@@ -5115,7 +5209,7 @@ def m11D6 : IO (List (String × Bool × Bool)) := do
   let d6w ← r56Put c.peer "system/capability/withdrawals/aa/bb" (make "primitive/any" (.map [(.text "w", .uint 2)]))
   let d6s ← r56Put c.peer "system/peer/successions/aa" (make "primitive/any" (.map [(.text "s", .uint 3)]))
   let (uc, ucs) ← EntityCore.Peer.mintToken c.peer clientSelf.identityHash none openG
-  let uexec := EntityCore.Wire.makeExecute "m11u" (localAbs c.peer "system/handler") "unregister"
+  let uexec := tExec "m11u" (localAbs c.peer "system/handler") "unregister"
     EntityCore.Wire.emptyParams clientSelf.identityHash (some uc.hash) (some (targetsV ["system/handler/" ++ markerRel]))
   let d6u ← r4Run c.peer clientSelf uexec (r4Pairs [uc, ucs, c.peer.identity.peerEntity])
   rows := rows ++ [
@@ -5311,12 +5405,12 @@ def fxRequest (peer : EntityCore.Peer.Peer) (held ask : List Value) (ttl : Optio
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none held
   let params := make "system/capability/request" (.map
     ([(.text "grants", .array ask)] ++ (match ttl with | some t => [(.text "ttl_ms", u t)] | none => [])))
-  let exec := EntityCore.Wire.makeExecute "fx" (localAbs peer "system/capability") "request" params
+  let exec := tExec "fx" (localAbs peer "system/capability") "request" params
     clientSelf.identityHash (some cap.hash)
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   let inc := r4Pairs [cap, capSig, peer.identity.peerEntity, clientSelf.peerEntity, execSig]
   let env : Envelope := { root := exec, included := inc }
-  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  match ← EntityCore.Peer.dispatch peer (← establishedConnOf env) env with
   | none => pure (0, "SILENTLY DROPPED", none)
   | some r =>
     let res := (field r.root "result").bind ofCbor
@@ -5490,9 +5584,9 @@ def r12Cases : IO (List (String × Bool × Bool)) := do
       x1g.1 == 200, true) ]
   -- over a socket: carrying a session key's revocation ends nothing
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
-  let (sfd, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection peer sfd) .dedicated
-  let est ← q5Establish c
+  let cp ← rawSession peer
+  let c := cp.1
+  let est ← q5Establish cp
   EntityCore.Store.bind peer.store (localAbs peer ("system/capability/policy/" ++ hex clientSelf.identityHash))
     (make "system/capability/policy-entry" (.map [(.text "peer_pattern", .text (hex clientSelf.identityHash)), (.text "grants", .array [])]))
   let tC := r56Tok peer.identity.identityHash ySelf.identityHash [gV ["system/tree"] ["app/*"] ["get"]] [("created_at", u 1)]
@@ -5502,7 +5596,7 @@ def r12Cases : IO (List (String × Bool × Bool)) := do
   -- that leaves a reader blocked on `c` after the close, and the runtime waits on it at exit
   -- (a hung selftest, measured 2026-10-11).
   let alive ← try rxSendRead c (encV (envelopeToCbor (mkReq "x1w"))) catch _ => pure none
-  EntityCore.Net.tcpClose c
+  cClose c
   rows := rows ++ [
     (s!"X1 wire antecedent: clientSelf establishes a session (got {est})", est == (200, 200), true),
     (s!"X1 wire: another peer carries clientSelf's self-revocation -> the session still answers ({rxShow alive})",
@@ -5611,7 +5705,7 @@ def r14Tok (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (grant
 def r14Send (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (tok : Entity × Entity)
     (rel op : String) (params : Entity) (resource : Option Value := none) (extra : List Entity := []) :
     IO (Nat × String × Option Entity) := do
-  let exec := EntityCore.Wire.makeExecute "r14" (localAbs peer rel) op params by_.identityHash (some tok.1.hash) resource
+  let exec := tExec "r14" (localAbs peer rel) op params by_.identityHash (some tok.1.hash) resource
   r56Run peer by_ exec (r4Pairs ([tok.1, tok.2, peer.identity.peerEntity] ++ extra))
 
 def r14Register (peer : EntityCore.Peer.Peer) (tok : Entity × Entity) (pattern : String)
@@ -5780,7 +5874,7 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
      (.text "grants", .array []), (.text "created_at", u 1)])
   EntityCore.Store.bind pw.store (grantPathFor pw.localPeer "system/capability") emptyTok
   EntityCore.Store.bind pw.store (grantPathFor pw.localPeer "system/handler") emptyTok
-  let cfgExec := EntityCore.Wire.makeExecute "r14w" "system/capability" "configure" (m11Entry "default" [])
+  let cfgExec := tExec "r14w" "system/capability" "configure" (m11Entry "default" [])
     pw.identity.identityHash none
   let w1 ← EntityCore.Peer.capabilityHandler pw cfgExec none
   let w1e ← r14Entry pw "default"
@@ -5875,7 +5969,7 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   let eA1 ← useA tA
   let reqA (t : Option Entity) : IO (Nat × String) := match t with
     | some tok => do
-        let exec := EntityCore.Wire.makeExecute "r14q" (localAbs pc "system/capability") "request"
+        let exec := tExec "r14q" (localAbs pc "system/capability") "request"
           (make "system/capability/request" (.map [(.text "grants", .array [r56EchoG])])) kA.identityHash (some tok.hash)
         pure (m11Ans (← r56Run pc kA exec (r4Pairs [tok, sign pc.identity tok, pc.identity.peerEntity])))
     | none => pure (0, "no token")
@@ -5898,7 +5992,7 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   let (_, _, tB) ← m11Hs pc kB
   let qB ← match tB with
     | some tok => do
-        let exec := EntityCore.Wire.makeExecute "r14qb" (localAbs pc "system/capability") "request"
+        let exec := tExec "r14qb" (localAbs pc "system/capability") "request"
           (make "system/capability/request" (.map [(.text "grants", .array [r56EchoG])])) kB.identityHash (some tok.hash)
         r56Run pc kB exec (r4Pairs [tok, sign pc.identity tok, pc.identity.peerEntity])
     | none => pure (0, "no token", none)
@@ -5938,7 +6032,7 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
     r56Tok xSelf.identityHash clientSelf.identityHash
       [gV ["system/tree"] [localAbs pl "app/"] ["get"], gV ["system/tree"] pats ["get"]] [("created_at", u now)] (some rL.hash)
   let listAs (l : Entity) (tgt : String) : IO (Nat × String × Option Entity) := do
-    let exec := EntityCore.Wire.makeExecute "r14l" (localAbs pl "system/tree") "get" EntityCore.Wire.emptyParams
+    let exec := tExec "r14l" (localAbs pl "system/tree") "get" EntityCore.Wire.emptyParams
       clientSelf.identityHash (some l.hash) (some (targetsV [tgt]))
     r56Run pl clientSelf exec (r4Pairs [l, rL, sign ml rL, sign xSelf l, ml.peerEntity, xSelf.peerEntity])
   let names (r : Nat × String × Option Entity) : List String :=
@@ -5967,7 +6061,7 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   let otherP := r56Tok md.identityHash zSelf.identityHash [gV ["*"] ["*"] ["*"]] [("created_at", u now)]
   let nowhere := (make "test/r14-nowhere" (.map [(.text "n", .uint 1)])).hash
   let dlg (presented : Entity) (parent : ByteArray) (child : List Value) (inc : List Entity) : IO (Nat × String) := do
-    let exec := EntityCore.Wire.makeExecute "r14d" "system/capability" "delegate"
+    let exec := tExec "r14d" "system/capability" "delegate"
       (make "system/capability/delegate-request" (.map [(.text "parent", .bytes parent), (.text "grants", .array child)]))
       md.identityHash none
     pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler pd exec (some presented) (r4Pairs inc)))
@@ -6017,7 +6111,7 @@ def r15X : Value := gV ["system/tree"] ["app/*"] ["get"]
 /-- `k` asks `system/capability:request` for `gs`, presenting a wide token the peer granted it. -/
 def r15Req (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) (gs : List Value) : IO (Nat × String) := do
   let (tok, sgn) ← EntityCore.Peer.mintToken peer k.identityHash none [r56WideG]
-  let exec := EntityCore.Wire.makeExecute "r15q" (localAbs peer "system/capability") "request"
+  let exec := tExec "r15q" (localAbs peer "system/capability") "request"
     (make "system/capability/request" (.map [(.text "grants", .array gs)])) k.identityHash (some tok.hash)
   pure (m11Ans (← r56Run peer k exec (r4Pairs [tok, sgn, peer.identity.peerEntity])))
 
@@ -6128,7 +6222,7 @@ def r15R3 : IO (List (String × Bool × Bool)) := do
   EntityCore.Store.bind c.peer.store (localAbs c.peer "system/capability/policy/default") (m11Entry "default" [r56EchoG])
   let unreg (pattern : String) : IO (Nat × String) := do
     let (uc, ucs) ← EntityCore.Peer.mintToken c.peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
-    let ex := EntityCore.Wire.makeExecute "r15u" (localAbs c.peer "system/handler") "unregister"
+    let ex := tExec "r15u" (localAbs c.peer "system/handler") "unregister"
       EntityCore.Wire.emptyParams clientSelf.identityHash (some uc.hash) (some (targetsV ["system/handler/" ++ pattern]))
     pure (m11Ans (← r56Run c.peer clientSelf ex (r4Pairs [uc, ucs, c.peer.identity.peerEntity])))
   let m1 ← unreg markerRel
@@ -6184,7 +6278,7 @@ def r15R5R6 : IO (List (String × Bool × Bool)) := do
   let pg := [gV ["system/tree"] ["app/*"] ["get"]]
   let parentP := r56Tok md.identityHash md.identityHash pg [("created_at", u now)]
   let dlg (child : List Value) : IO (Nat × String) := do
-    let exec := EntityCore.Wire.makeExecute "r15d" "system/capability" "delegate"
+    let exec := tExec "r15d" "system/capability" "delegate"
       (make "system/capability/delegate-request" (.map [(.text "parent", .bytes parentP.hash), (.text "grants", .array child)]))
       md.identityHash none
     pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler pd exec (some wideP) (r4Pairs [parentP])))
@@ -6197,7 +6291,7 @@ def r15R5R6 : IO (List (String × Bool × Bool)) := do
   let a ← r14Register pr tT "app/r15-p1" (some [r15X])
   let persisted := (← EntityCore.Store.getByHash pr.store tT.1.hash).isSome
   let byHash (carry : Bool) (pattern : String) : IO (Nat × String) := do
-    let exec := EntityCore.Wire.makeExecute "r15p" (localAbs pr "system/handler") "register" (m11RegReq pattern (some [r15X]))
+    let exec := tExec "r15p" (localAbs pr "system/handler") "register" (m11RegReq pattern (some [r15X]))
       clientSelf.identityHash (some tT.1.hash) (some (targetsV ["system/handler/" ++ pattern]))
     let inc := (if carry then [tT.1] else []) ++ [tT.2, pr.identity.peerEntity]
     pure (m11Ans (← r56Run pr clientSelf exec (r4Pairs inc)))
@@ -6214,6 +6308,839 @@ def r15R5R6 : IO (List (String × Bool × Bool)) := do
 
 def r15Cases : IO (List (String × Bool × Bool)) := do
   pure ((← r15R1) ++ (← r15R2) ++ (← r15R3) ++ (← r15R4) ++ (← r15R5R6))
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- THE ENCRYPTED SESSION — core 0.8.3.26 §4 (S0–S6 of the M1 session round). Every row
+-- below is the gate for its rule; no oracle check reaches most of them.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+-- ── S0: an empty own grant serves nothing (§6.2, §6.8) ─────────────────────────
+-- A handler that declares nothing gets an empty grant, and a handler with no `max_scope`
+-- is bounded by its own grant: its serve bound is EMPTY, never absent and never "no
+-- ceiling". A caller whose token covers the target directs it nowhere. PLANT S0a:
+-- `serveBound` answers `none` for an empty `grants` array, and `callerPathAllowed` reads
+-- `none` as no ceiling → "S0".
+def s0Cases : IO (List (String × Bool × Bool)) := do
+  let f0 ← newRA ["get"] ["app/a/*"]
+  -- the caller's token covers the HANDLER as well as the target, so only the bound decides
+  let f : RaFix := { f0 with cap := tokenWith [gV ["*"] ["app/a/*"] ["get"]] }
+  let st ← registerDemo f.peer "app/s0-nothing"
+  let bound ← EntityCore.Peer.serveBound f.peer "app/s0-nothing"
+  let exec := make "system/protocol/execute"
+    (.map [(.text "operation", .text "get"), (.text "uri", .text "system/tree"), (.text "resource", targetsV ["app/a/x"])])
+  let viaNothing ← EntityCore.Peer.treeHandler f.peer { exec, callerCap := some f.cap, pattern := "app/s0-nothing" }
+  let viaTree ← EntityCore.Peer.treeHandler f.peer { exec, callerCap := some f.cap, pattern := "system/tree" }
+  let allowed ← EntityCore.Peer.callerPathAllowed f.peer { exec, callerCap := some f.cap, pattern := "app/s0-nothing" }
+    "get" (localAbs f.peer "app/a/x")
+  pure [
+    ("S0 antecedent: a handler registered declaring nothing -> 200, its serve bound is the EMPTY list",
+      st == 200 && (match bound with | some [] => true | _ => false), true),
+    ("S0 antecedent: the covering caller through the tree's own bound -> 200", viaTree.status == 200, true),
+    ("S0: check_caller_path under the empty bound, caller covers the target -> refused", allowed, false),
+    ("S0: a handler that declares nothing, directed by a covering caller -> 403 capability_denied",
+      outcomeAnswer viaNothing == (403, "capability_denied"), true) ]
+
+-- ── S1: the session layer (§4.0) ───────────────────────────────────────────────
+
+@[extern "ec_lean_session_new_seeded"]
+opaque sessionNewSeeded (role : UInt32) (prologue x dz m : @& ByteArray) : IO (Option EntityCore.Session.Session)
+@[extern "ec_lean_session_split_keys"]
+opaque sessionSplitKeys (s : @& EntityCore.Session.Session) : IO ByteArray
+@[extern "ec_lean_session_seeds_available"]
+opaque sessionSeedsAvailable (u : Unit) : Bool
+
+def hexVal (c : Char) : Nat :=
+  if c ≥ '0' && c ≤ '9' then c.toNat - 48
+  else if c ≥ 'a' && c ≤ 'f' then c.toNat - 87
+  else if c ≥ 'A' && c ≤ 'F' then c.toNat - 55 else 0
+
+def unhex (s : String) : ByteArray := Id.run do
+  let cs := s.toList.toArray
+  let mut out := ByteArray.empty
+  for i in [0:cs.size / 2] do
+    out := out.push (UInt8.ofNat (hexVal cs[2 * i]! * 16 + hexVal cs[2 * i + 1]!))
+  return out
+
+/-- The session known-answer corpus (`session-vectors.json`), from this peer's dir. -/
+def kvPath : System.FilePath := "../shared/test-vectors/session/session-vectors.json"
+
+def jstr (j : Lean.Json) (path : List String) : String :=
+  let rec go (j : Lean.Json) : List String → Option Lean.Json
+    | [] => some j
+    | k :: ks => (j.getObjVal? k).toOption.bind (go · ks)
+  match go j path with
+  | some (.str s) => s
+  | _ => ""
+
+/-- Replay one handshake from BOTH roles under `prologue`, comparing every field the
+corpus pins for it. Answers (field, matched) pairs. -/
+def kvHandshake (j : Lean.Json) (sect : String) : IO (List (String × Bool)) := do
+  let inp (k : String) := unhex (jstr j ["inputs", k])
+  let want (k : String) := unhex (jstr j [sect, k])
+  let P := want "prologue"
+  let some ini ← sessionNewSeeded 1 P (inp "initiator_x25519_private") (inp "initiator_mlkem768_seed_d_z")
+                   (ByteArray.mk (Array.replicate 32 0)) | return [(s!"{sect} seeded initiator", false)]
+  let some rsp ← sessionNewSeeded 2 P (inp "responder_x25519_private") (ByteArray.mk (Array.replicate 64 0))
+                   (inp "responder_encaps_m") | return [(s!"{sect} seeded responder", false)]
+  let m1 ← EntityCore.Session.writeHandshake ini
+  let r1 ← EntityCore.Session.readHandshake rsp m1
+  let m2 ← EntityCore.Session.writeHandshake rsp
+  let r2 ← EntityCore.Session.readHandshake ini m2
+  let hI ← EntityCore.Session.handshakeHash ini
+  let hR ← EntityCore.Session.handshakeHash rsp
+  let kI ← sessionSplitKeys ini
+  let kR ← sessionSplitKeys rsp
+  -- `h` after M1 is not exposed by the linked library (its `ec_session_handshake_hash`
+  -- answers only once established), so it is computed HERE from the wire bytes — Noise
+  -- rev 34's MixHash transcript: h = HASH(protocol name) (44 > 32 bytes), MixHash(P),
+  -- `e` MixHash(e.pub), `e1` EncryptAndHash(ek) with no key = MixHash(ek), the empty
+  -- payload MixHash(""). Continued over M2 (`e`; `ee` moves only ck; `ekem1`
+  -- EncryptAndHash(ct) = MixHash of its ciphertext; the empty payload MixHash of its
+  -- tag) it must land on the library's final `h`.
+  let H := EntityCore.Crypto.sha256
+  let h0 := H EntityCore.Session.suiteName.toUTF8
+  let hm1 := H (H (H (H (h0 ++ P) ++ m1.extract 0 32) ++ m1.extract 32 1216) ++ ByteArray.empty)
+  let hm2 := H (H (H (hm1 ++ m2.extract 0 32) ++ m2.extract 32 1136) ++ m2.extract 1136 1152)
+  let eq (a b : ByteArray) := baEq a b && a.size > 0
+  pure [ (s!"{sect}.M1 (initiator writes)", eq m1 (want "m1")),
+         (s!"{sect}.M1 read by the responder", r1 == 0),
+         (s!"{sect}.h_after_m1 (this peer's MixHash transcript over P ‖ M1)", eq hm1 (want "h_after_m1")),
+         (s!"{sect}.M2 (responder writes)", eq m2 (want "m2")),
+         (s!"{sect}.h (initiator, M2 read)", r2 == 0 && eq hI (want "h")),
+         (s!"{sect}.h (responder)", eq hR (want "h")),
+         (s!"{sect}.h (this peer's transcript continued over M2)", eq hm2 (want "h")),
+         (s!"{sect}.k1 (initiator)", eq (kI.extract 0 32) (want "k1")),
+         (s!"{sect}.k1 (responder)", eq (kR.extract 0 32) (want "k1")),
+         (s!"{sect}.k2 (initiator)", eq (kI.extract 32 64) (want "k2")),
+         (s!"{sect}.k2 (responder)", eq (kR.extract 32 64) (want "k2")) ]
+
+/-- The seven transport rows, sealed by their sender and opened by their receiver, both
+from the seeded main handshake. -/
+def kvTransport (j : Lean.Json) : IO (List (String × Bool)) := do
+  let inp (k : String) := unhex (jstr j ["inputs", k])
+  let P := unhex (jstr j ["handshake", "prologue"])
+  let some ini ← sessionNewSeeded 1 P (inp "initiator_x25519_private") (inp "initiator_mlkem768_seed_d_z")
+                   (ByteArray.mk (Array.replicate 32 0)) | return [("transport: seeded initiator", false)]
+  let some rsp ← sessionNewSeeded 2 P (inp "responder_x25519_private") (ByteArray.mk (Array.replicate 64 0))
+                   (inp "responder_encaps_m") | return [("transport: seeded responder", false)]
+  let m1 ← EntityCore.Session.writeHandshake ini
+  let _ ← EntityCore.Session.readHandshake rsp m1
+  let m2 ← EntityCore.Session.writeHandshake rsp
+  let _ ← EntityCore.Session.readHandshake ini m2
+  let rows := match j.getObjValAs? (Array Lean.Json) "transport" with
+    | .ok a => a.toList
+    | .error _ => []
+  let mut out : List (String × Bool) := []
+  let mut i := 0
+  for r in rows do
+    let dir := match r.getObjValAs? String "dir" with | .ok d => d | .error _ => ""
+    let ty : UInt8 := match r.getObjValAs? Nat "type" with | .ok n => UInt8.ofNat n | .error _ => 0
+    let body := unhex (match r.getObjValAs? String "body" with | .ok b => b | .error _ => "")
+    let t := unhex (match r.getObjValAs? String "t" with | .ok b => b | .error _ => "")
+    let (snd, rcv) := if dir == "i2r" then (ini, rsp) else (rsp, ini)
+    let sealed ← EntityCore.Session.sealMsg snd ty body
+    let opened ← EntityCore.Session.openMsg rcv (t.extract 2 t.size)
+    out := out ++ [ (s!"transport[{i}] {dir} type {ty}: sealed == t", baEq sealed t && t.size > 0),
+                    (s!"transport[{i}] {dir}: opened == type ‖ body", baEq opened ((ByteArray.mk #[ty]) ++ body)) ]
+    i := i + 1
+  pure out
+
+def kvCases : IO (List (String × Bool × Bool)) := do
+  let txt ← (IO.FS.readFile kvPath).toBaseIO
+  let some j := (match txt with | .ok t => (Lean.Json.parse t).toOption | .error _ => none)
+    | return [("S1 KAT: session-vectors.json read and parsed", false, true)]
+  if !sessionSeedsAvailable () then
+    return [("S1 KAT: the linked codec exports the TEST-ONLY seeded constructor (run with the test-seeds build, build-seeded-codec.sh)", false, true)]
+  let offer := EntityCore.Session.offerEncode [EntityCore.Session.suiteName]
+  let pro := (offer.map (EntityCore.Session.prologue ·)).getD ByteArray.empty
+  let inputs := [ ("inputs.offer == offerEncode [suite]", (offer.map (baEq · (unhex (jstr j ["inputs", "offer"])))).getD false),
+                  ("handshake.prologue == \"entity-core-session/1\" ‖ offer", baEq pro (unhex (jstr j ["handshake", "prologue"]))),
+                  ("retry_k1.prologue == P ‖ 0x01",
+                    (offer.map (fun o => baEq (EntityCore.Session.prologue o (some 1)) (unhex (jstr j ["retry_k1", "prologue"])))).getD false),
+                  ("inputs.suite is the registered suite", jstr j ["inputs", "suite"] == EntityCore.Session.suiteName) ]
+  let hs ← kvHandshake j "handshake"
+  let rt ← kvHandshake j "retry_k1"
+  let tr ← kvTransport j
+  let all := inputs ++ hs ++ rt ++ tr
+  let matched := (all.filter (·.2)).length
+  IO.println s!"KAT | session-vectors.json | {matched} / {all.length} fields matched"
+  pure (all.map (fun (n, ok) => (s!"S1 KAT {n}", ok, true)))
+
+/-- One raw TCP connection to a peer served by the real `serveConnection`. -/
+def rawConn (peer : EntityCore.Peer.Peer) : IO UInt32 := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection peer s) .dedicated
+  EntityCore.Net.tcpConnect port
+
+/-- Send `bytes` raw, end our sending half, and read everything the peer sends until it
+closes (bounded): the bytes it answered with. -/
+def rawExchange (peer : EntityCore.Peer.Peer) (bytes : ByteArray) (halfClose : Bool := true) : IO (Option ByteArray) := do
+  let fd ← rawConn peer
+  EntityCore.Net.tcpSendRaw fd bytes
+  if halfClose then EntityCore.Net.tcpShutdown fd 1
+  let r ← within 4000 (do
+    let mut got := ByteArray.empty
+    repeat
+      let b ← EntityCore.Net.tcpRecvExact fd 1
+      if b.size == 0 then break
+      got := got ++ b
+    pure got)
+  EntityCore.Net.tcpClose fd
+  pure r
+
+def offerOf (names : List String) : ByteArray := (EntityCore.Session.offerEncode names).getD ByteArray.empty
+
+/-- The peer closed having sent exactly `want` (empty: no byte at all). -/
+def answered (o : Option ByteArray) (want : List UInt8) : Bool :=
+  match o with | some b => b.data.toList == want | none => false
+
+def s1Cases : IO (List (String × Bool × Bool)) := do
+  let suite := EntityCore.Session.suiteName
+  let isMal (r : EntityCore.Session.OfferParse) := match r with | .malformed => true | _ => false
+  let isTr (r : EntityCore.Session.OfferParse) := match r with | .truncated => true | _ => false
+  let good := offerOf [suite]
+  let two := offerOf ["Bogus_suite", suite]
+  let withName (n : List UInt8) : ByteArray := (EntityCore.Session.offerMagic.push 1 |>.push (UInt8.ofNat n.length)) ++ ByteArray.mk n.toArray
+  let pure_ : List (String × Bool × Bool) := [
+    ("S1 offer: encode of the one suite is \"ECS\" 01 01 2c ‖ name", good.size == 4 + 1 + 1 + 44, true),
+    ("S1 offer: a two-name offer parses to its two names, consuming it all",
+      (match EntityCore.Session.offerParse two with | .ok ns c => ns.length == 2 && c == two.size | _ => false), true),
+    ("S1 offer: wrong prefix -> malformed", isMal (EntityCore.Session.offerParse ("ECT".toUTF8 ++ good.extract 3 good.size)), true),
+    ("S1 offer: version byte 02 -> malformed", isMal (EntityCore.Session.offerParse (("ECS".toUTF8.push 2) ++ good.extract 4 good.size)), true),
+    ("S1 offer: n = 0 -> malformed", isMal (EntityCore.Session.offerParse (EntityCore.Session.offerMagic.push 0)), true),
+    ("S1 offer: n = 17 -> malformed", isMal (EntityCore.Session.offerParse (EntityCore.Session.offerMagic.push 17)), true),
+    ("S1 offer: a name of length 0 -> malformed", isMal (EntityCore.Session.offerParse ((EntityCore.Session.offerMagic.push 1).push 0)), true),
+    ("S1 offer: a name of length 65 -> malformed", isMal (EntityCore.Session.offerParse (withName (List.replicate 65 0x41))), true),
+    ("S1 offer: a name of length 64 parses", (match EntityCore.Session.offerParse (withName (List.replicate 64 0x41)) with | .ok _ _ => true | _ => false), true),
+    ("S1 offer: a name byte 0x20 (space) -> malformed", isMal (EntityCore.Session.offerParse (withName [0x41, 0x20, 0x42])), true),
+    ("S1 offer: a name byte 0x7F -> malformed", isMal (EntityCore.Session.offerParse (withName [0x41, 0x7F])), true),
+    ("S1 offer: a duplicate name -> malformed", isMal (EntityCore.Session.offerParse ((EntityCore.Session.offerMagic.push 2) ++ (good.extract 5 good.size) ++ (good.extract 5 good.size))), true),
+    ("S1 offer: a truncated offer -> truncated (closed with no byte)", isTr (EntityCore.Session.offerParse (good.extract 0 20)), true),
+    ("S1 offer: encode refuses a duplicate, an empty name, 17 names",
+      (EntityCore.Session.offerEncode [suite, suite]).isNone && (EntityCore.Session.offerEncode [""]).isNone
+        && (EntityCore.Session.offerEncode ((List.range 17).map (s!"S{·}"))).isNone, true),
+    ("S1 responder choice: the first offered suite it supports (offer[0])", EntityCore.Session.responderChoice [suite.toUTF8] == some 0, true),
+    ("S1 responder choice: unsupported offer[0], ours at 1 -> retry k = 1",
+      EntityCore.Session.responderChoice ["Bogus_suite".toUTF8, suite.toUTF8] == some 1, true),
+    ("S1 responder choice: nothing supported -> 0xFF", EntityCore.Session.responderChoice ["Bogus_suite".toUTF8] == none, true),
+    ("S1 initiator: 0x00 continues", EntityCore.Session.initiatorOnFirstByte [suite] false 0 == .continue_, true),
+    ("S1 initiator: a k it did not offer (k = 1, one-suite offer) -> abort",
+      EntityCore.Session.initiatorOnFirstByte [suite] false 1 == .abort, true),
+    ("S1 initiator: k offered and supported -> retry", EntityCore.Session.initiatorOnFirstByte ["Bogus_suite", suite] false 1 == .retry 1, true),
+    ("S1 initiator: k offered and NOT supported -> abort", EntityCore.Session.initiatorOnFirstByte [suite, "Bogus_suite"] false 1 == .abort, true),
+    ("S1 initiator: a second retry -> abort", EntityCore.Session.initiatorOnFirstByte ["Bogus_suite", suite] true 1 == .abort, true),
+    ("S1 initiator: 0xFF -> abort", EntityCore.Session.initiatorOnFirstByte [suite] false 0xFF == .abort, true),
+    ("S1 initiator: any other byte (0x10) -> abort", EntityCore.Session.initiatorOnFirstByte [suite] false 0x10 == .abort, true),
+    ("S1 nonce: DATA at 2^64 - 2 is refused, CLOSE there is allowed",
+      !EntityCore.Session.nonceAllows 0xFFFFFFFFFFFFFFFE false && EntityCore.Session.nonceAllows 0xFFFFFFFFFFFFFFFE true, true),
+    ("S1 nonce: nothing is sealed at 2^64 - 1",
+      !EntityCore.Session.nonceAllows 0xFFFFFFFFFFFFFFFF false && !EntityCore.Session.nonceAllows 0xFFFFFFFFFFFFFFFF true, true),
+    ("S1 nonce: nonce 0 is allowed", EntityCore.Session.nonceAllows 0 false, true) ]
+  -- lengths and fresh ephemerals
+  let P := EntityCore.Session.prologue good
+  let some i1 ← EntityCore.Session.sessionNew 1 P | return pure_ ++ [("S1 sessionNew", false, true)]
+  let some i2 ← EntityCore.Session.sessionNew 1 P | return pure_ ++ [("S1 sessionNew", false, true)]
+  let some r1 ← EntityCore.Session.sessionNew 2 P | return pure_ ++ [("S1 sessionNew", false, true)]
+  let m1a ← EntityCore.Session.writeHandshake i1
+  let m1b ← EntityCore.Session.writeHandshake i2
+  let rr ← EntityCore.Session.readHandshake r1 m1a
+  let m2 ← EntityCore.Session.writeHandshake r1
+  let shortM1 ← do
+    let some r2 ← EntityCore.Session.sessionNew 2 P | pure 0
+    EntityCore.Session.readHandshake r2 (m1a.extract 0 1215)
+  -- a tampered M2 at the initiator: its AEAD tags fail and it aborts
+  let some i3 ← EntityCore.Session.sessionNew 1 P | return pure_
+  let some r3 ← EntityCore.Session.sessionNew 2 P | return pure_
+  let m13 ← EntityCore.Session.writeHandshake i3
+  let _ ← EntityCore.Session.readHandshake r3 m13
+  let m23 ← EntityCore.Session.writeHandshake r3
+  let tampered := m23.set! 100 (m23[100]! ^^^ 0x01)
+  let rt ← EntityCore.Session.readHandshake i3 tampered
+  -- a prologue that differs (an altered offer) makes M2's tag fail at the initiator
+  let some i4 ← EntityCore.Session.sessionNew 1 P | return pure_
+  let some r4 ← EntityCore.Session.sessionNew 2 (EntityCore.Session.prologue two) | return pure_
+  let m14 ← EntityCore.Session.writeHandshake i4
+  let _ ← EntityCore.Session.readHandshake r4 m14
+  let m24 ← EntityCore.Session.writeHandshake r4
+  let rp ← EntityCore.Session.readHandshake i4 m24
+  let lens := [
+    ("S1 lengths: M1 is exactly 1,216 bytes", m1a.size == 1216, true),
+    ("S1 lengths: M2 is exactly 1,152 bytes", rr == 0 && m2.size == 1152, true),
+    ("S1 lengths: an M1 of 1,215 bytes is refused", shortM1 != 0, true),
+    ("S1 ephemerals: two handshakes under one prologue send different M1s (fresh, never reused)",
+      !baEq m1a m1b, true),
+    ("S1 the initiator processes all of M2: a flipped byte aborts", rt != 0, true),
+    ("S1 an altered offer (prologue) fails M2's tag at the initiator", rp != 0, true) ]
+  -- flights over a socket against the REAL responder (serveConnection)
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let notThis ← rawExchange peer ("GET / HTTP/1.1\r\n".toUTF8)
+  let n0 ← rawExchange peer (EntityCore.Session.offerMagic.push 0)
+  let dup ← rawExchange peer ((EntityCore.Session.offerMagic.push 2) ++ (good.extract 5 good.size) ++ (good.extract 5 good.size))
+  let trunc ← rawExchange peer (good.extract 0 20)
+  let wrongLen ← rawExchange peer ((good ++ EntityCore.Session.be16 1215) ++ m1a.extract 0 1215)
+  let noneSup ← rawExchange peer ((offerOf ["Bogus_suite"] ++ EntityCore.Session.be16 1216) ++ m1a)
+  -- the retry: an offer whose offer[0] this peer does not support; the initiator retries
+  -- under offer[1] with fresh ephemerals and the session establishes.
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection peer s) .dedicated
+  let fd ← EntityCore.Net.tcpConnect port
+  let retried ← within 4000 (EntityCore.Session.initiatorHandshake fd ["Bogus_suite", suite])
+  let retryFirst ← match retried with
+    | some (some s) => do
+      let sio ← SessionIO.new fd s (← IO.mkRef 0)
+      match ← within 3000 (cRead sio) with
+      | some (some e) => pure (e.root.typ == "system/protocol/connect/hello")
+      | _ => pure false
+    | _ => pure false
+  EntityCore.Net.tcpClose fd
+  let sockets := [
+    ("S1 flight 1: a stream that is not this protocol -> closed with no byte", answered notThis [], true),
+    ("S1 flight 1: n = 0 -> closed with no byte", answered n0 [], true),
+    ("S1 flight 1: a duplicate name -> closed with no byte", answered dup [], true),
+    ("S1 flight 1: a truncated offer -> closed with no byte", answered trunc [], true),
+    ("S1 flight 1: an M1 of the wrong length under a supported offer[0] -> closed with no byte",
+      answered wrongLen [], true),
+    ("S1 flight 2: no offered suite supported -> 0xFF, then close", answered noneSup [0xFF], true),
+    ("S1 flight 2: unsupported offer[0] -> retry k, the initiator retries with fresh ephemerals, the first frame arrives",
+      retryFirst, true) ]
+  pure (pure_ ++ lens ++ sockets)
+
+/-- A frame stream is the content of DATA; a CLOSE not on a frame boundary, a message of a
+bad length, or one that does not open ends the session with no byte (§4.0). -/
+def s1Transport : IO (List (String × Bool × Bool)) := do
+  -- (1) the frame stream across messages, and an empty DATA is well-formed
+  let (s, c) ← loopPair
+  let env := mkReq "t-1"
+  let payload := EntityCore.Wire.payloadOfEnvelope env
+  let frame := EntityCore.Net.be32 payload.size ++ payload
+  cRaw c ByteArray.empty
+  cRaw c (frame.extract 0 3)
+  cRaw c (frame.extract 3 frame.size)
+  let got ← within 3000 (EntityCore.Session.readFrame s)
+  let streamOk := match got with | some (.payload p) => baEq p payload | _ => false
+  -- (2) a large frame is split over DATA messages of at most 65,518 body bytes
+  let big := make "primitive/any" (.map [(.text "b", .bytes (ByteArray.mk (Array.replicate 200000 7)))])
+  cWrite c { root := big, included := [] }
+  let gotBig ← within 5000 (EntityCore.Session.readFrame s)
+  let bigOk := match gotBig with | some (.payload p) => p.size > 200000 | _ => false
+  -- (3) concurrent writers: encrypt-and-write is one step under one lock (§6.11 (a′))
+  let tasks ← (List.range 40).mapM (fun i => IO.asTask (cWrite c (mkReq s!"cc-{i}")))
+  for t in tasks do let _ ← IO.wait t
+  let mut ccOk := 0
+  for _ in [0:40] do
+    match ← within 3000 (EntityCore.Session.readFrame s) with
+    | some (.payload p) => if (EntityCore.Wire.envelopeOfPayload p).isSome then ccOk := ccOk + 1
+    | _ => pure ()
+  -- (4) CLOSE on a frame boundary is a clean close; then nothing more is sent by us
+  EntityCore.Session.sendClose c
+  let closedAt ← within 3000 (EntityCore.Session.readFrame s)
+  let afterClose ← EntityCore.Session.sendFrame c env
+  cClose c; cClose s
+  -- (5) CLOSE inside a frame -> failed (no byte)
+  let (s2, c2) ← loopPair
+  cRaw c2 (frame.extract 0 10)
+  EntityCore.Session.sendClose c2
+  let mid ← within 3000 (EntityCore.Session.readFrame s2)
+  cClose c2; cClose s2
+  -- (6) a length below 17, and (7) a flipped ciphertext byte -> failed
+  let (s3, c3) ← loopPair
+  EntityCore.Net.tcpSendRaw c3.fd (EntityCore.Session.be16 16 ++ ByteArray.mk (Array.replicate 16 0))
+  let short ← within 3000 (EntityCore.Session.readFrame s3)
+  cClose c3; cClose s3
+  let (s4, c4) ← loopPair
+  let sealed ← EntityCore.Session.sealMsg c4.sess 1 frame
+  EntityCore.Net.tcpSendRaw c4.fd (sealed.set! 5 (sealed[5]! ^^^ 0x40))
+  let flipped ← within 3000 (EntityCore.Session.readFrame s4)
+  cClose c4; cClose s4
+  -- (8) the transport ends without CLOSE on a boundary: truncated
+  let (s5, c5) ← loopPair
+  cClose c5
+  let trunc ← within 3000 (EntityCore.Session.readFrame s5)
+  cClose s5
+  -- (9) the per-direction nonce: both counters move independently
+  let (s6, c6) ← loopPair
+  cWrite c6 env
+  cWrite c6 env
+  cWrite s6 env
+  let nC ← EntityCore.Session.counter c6.sess 1
+  let nS ← EntityCore.Session.counter s6.sess 1
+  cClose c6; cClose s6
+  let isF (o : Option EntityCore.Session.FrameRead) := match o with | some .failed => true | _ => false
+  pure [
+    ("S1 transport: a frame split across DATA messages, behind an empty DATA, reassembles", streamOk, true),
+    ("S1 transport: a 200 KB frame crosses as several DATA messages", bigOk, true),
+    ("S1 transport: 40 concurrent writers -> 40 intact frames (one lock, nonce order)", ccOk == 40, true),
+    ("S1 transport: CLOSE on a frame boundary is the other end's close",
+      (match closedAt with | some .closed => true | _ => false), true),
+    ("S1 transport: after our CLOSE nothing more is sent", afterClose, false),
+    ("S1 transport: CLOSE inside a frame ends the session (no byte)", isF mid, true),
+    ("S1 transport: a ciphertext length below 17 ends the session", isF short, true),
+    ("S1 transport: a message that does not open ends the session", isF flipped, true),
+    ("S1 transport: the stream ending on a boundary without CLOSE is truncated",
+      (match trunc with | some .eof => true | _ => false), true),
+    ("S1 transport: the nonce is per direction (2 sent one way, 1 the other)", nC == 2 && nS == 1, true) ]
+
+/-- A malformed message on an ESTABLISHED session of the real peer ends it with no byte. -/
+def s1Wire : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let c ← estSession peer
+  EntityCore.Net.tcpSendRaw c.fd (EntityCore.Session.be16 20 ++ ByteArray.mk (Array.replicate 20 0x33))
+  let ended ← endWithin c 3000
+  cClose c
+  pure [("S1 wire: a message that does not open, on an established session -> the peer ends it, no byte",
+          ended == "eof", true)]
+
+-- ── S2: the connect exchange (§4.1, §4.2, §4.4–§4.7) ────────────────────────────
+
+def frameAnswer (e : Option Envelope) : Nat × String :=
+  match e with
+  | some env => (((uintField env.root "status").getD 0).toNat,
+                 ((field env.root "result").bind ofCbor |>.bind (fun r => textField r "code")).getD "")
+  | none => (0, "NO FRAME")
+
+/-- A signed, covered `echo` at the local peer from `k`, holding a token the peer minted
+— as an envelope (the frame a session client sends). -/
+def echoEnv (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self := clientSelf) (rid : String := "e-1") : Envelope :=
+  let (cap, capSig) := EntityCore.Peer.mintTokenAt peer 1 k.identityHash none none EntityCore.Peer.openGrantsScope
+  let exec := tExec rid (localAbs peer "system/validate/echo") "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) k.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity k exec
+  { root := exec, included := [ (k.identityHash, k.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }
+
+def s2Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  -- (1) the responder's first frame, and the initiator's eight checks on it
+  let (c, first?) ← peerSession peer
+  let some first := first? | return [("S2 the responder sends its first frame immediately after M2", false, true)]
+  let h := c.binding
+  let chk (e : Envelope) := EntityCore.Peer.checkResponderFrame e peer.localPeer h
+  let proof := (EntityCore.Peer.theSessionProof first).getD default
+  let sig := (EntityCore.Peer.findSignatures first proof.hash).head?.getD default
+  let swap (old new : Entity) : Envelope :=
+    { first with included := first.included.map (fun kv => if baEq kv.1 old.hash then (new.hash, new) else kv) }
+  let reproof (role : String) (pid : String) (b : ByteArray) : Envelope :=
+    let p := make "system/protocol/connect/session-proof" (.map
+      [(.text "role", .text role), (.text "peer_id", .text pid), (.text "binding", .bytes b)])
+    let sg := EntityCore.Identity.signEntity peer.identity p
+    { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
+                              ++ [(p.hash, p), (sg.hash, sg)] }
+  let rehello (data : Value) : Envelope := { first with root := make "system/protocol/connect/hello" data }
+  let helloData (drop : String) : Value := match first.root.data with
+    | .map kvs => .map (kvs.filter (fun kv => match kv.1 with | .text t => t != drop | _ => true))
+    | v => v
+  let otherPeer := EntityCore.Identity.peerEntityOfPubkey ySelf.publicKey
+  let noSysPeer : Envelope := { first with included := first.included.filter (fun kv => kv.2.typ != "system/peer") ++ [(otherPeer.hash, otherPeer)] }
+  let badSig := EntityCore.Identity.signEntity ySelf proof
+  let firstRows := [
+    ("S2 first frame: root is the responder's hello, with skew_ms", first.root.typ == "system/protocol/connect/hello"
+        && (uintField first.root "skew_ms").isSome, true),
+    ("S2 first frame: proof role responder, binding = the initiator's h, peer_id the responder's",
+      textField proof "role" == some "responder" && (match bytesField proof "binding" with | some b => baEq b h | none => false)
+        && textField proof "peer_id" == some peer.localPeer, true),
+    ("S2 §4.7 checks: the real first frame authenticates the dialed peer", (chk first).isNone, true),
+    ("S2 §4.7 (1): root not a hello -> refused", (chk { first with root := make "primitive/any" first.root.data }).isSome, true),
+    ("S2 §4.7 (2): the proof names another peer than the one dialed -> refused",
+      (EntityCore.Peer.checkResponderFrame first ySelf.peerId h).isSome, true),
+    ("S2 §4.7 (3): no system/peer whose peer_id_of is the dialed peer -> refused", (chk noSysPeer).isSome, true),
+    ("S2 §4.7 (5): proof role initiator (reflected) -> refused", (chk (reproof "initiator" peer.localPeer h)).isSome, true),
+    ("S2 §4.7 (5): proof binds another session -> refused",
+      (chk (reproof "responder" peer.localPeer (ByteArray.mk (Array.replicate 32 9)))).isSome, true),
+    ("S2 §4.7 (6): the signature missing -> refused",
+      (chk { first with included := first.included.filter (fun kv => !baEq kv.1 sig.hash) }).isSome, true),
+    ("S2 §4.7 (6): the proof signed by another key -> refused", (chk (swap sig badSig)).isSome, true),
+    ("S2 §4.7 (7): hello names another peer -> refused",
+      (chk (rehello (vAt "peer_id" (fun _ => .text ySelf.peerId) first.root.data))).isSome, true),
+    ("S2 §4.7 (8): hello without protocols -> refused", (chk (rehello (helloData "protocols"))).isSome, true),
+    ("S2 §4.7 (8): hello without timestamp -> refused", (chk (rehello (helloData "timestamp"))).isSome, true),
+    ("S2 §4.7 (8) antecedent: hello without the optional skew_ms authenticates", (chk (rehello (helloData "skew_ms"))).isNone, true) ]
+  -- (2) authenticate with pipelining: the pipelined echo is answered after the grant
+  cWrite c (authEnvFor clientSelf h)
+  cWrite c (echoEnv peer)
+  let a1 ← within 3000 (cRead c)
+  let a2 ← within 3000 (cRead c)
+  let rid (o : Option (Option Envelope)) := match o with | some (some e) => (textField e.root "request_id").getD "" | _ => ""
+  let ans (o : Option (Option Envelope)) := frameAnswer (o.getD none)
+  -- (3) on the established session: 409 a second authenticate, 501 an unknown op
+  cWrite c (authEnvFor clientSelf h "auth-2")
+  let a409 ← within 3000 (cRead c)
+  cWrite c { root := make "system/protocol/execute" (.map [(.text "request_id", .text "x-1"),
+      (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "frobnicate"),
+      (.text "params", toCbor rfParams)]), included := [] }
+  let a501 ← within 3000 (cRead c)
+  -- (4) renew: the current grant on the live session
+  cWrite c { root := rxExec "renew-1", included := [] }
+  let aRenew ← within 3000 (cRead c)
+  cClose c
+  let renewTok : Option Entity := match aRenew with
+    | some (some e) => (e.included.find? (fun (kv : ByteArray × Entity) => kv.2.typ == "system/capability/token")).map (fun kv => kv.2)
+    | _ => none
+  -- (5) a refused authenticate discards what was pipelined, after its coded answer
+  let (c2, _) ← peerSession peer
+  cWrite c2 (authEnvFor clientSelf c2.binding "auth-u" (sign := false))
+  cWrite c2 (echoEnv peer clientSelf "e-2")
+  let r1 ← within 3000 (cRead c2)
+  let rEnd ← endWithin c2 3000
+  cClose c2
+  -- (6) the initiator's grant (§4.4) is recorded by the responder (in-process)
+  let gconn ← sessConn
+  let gToken := make "system/capability/grant" (.map [(.text "token", .bytes (ByteArray.mk (Array.replicate 33 1)))])
+  let _ ← rfAuth peer gconn true [("grant", toCbor gToken)]
+  let rg ← gconn.remoteGrant.get
+  pure (firstRows ++ [
+    (s!"S2 authenticate -> 200 grant (got {ans a1})", ans a1 == (200, "") && rid a1 == "auth-1", true),
+    (s!"S2 pipelined behind authenticate: the echo is answered after it (got {ans a2} {rid a2})",
+      (ans a2).1 == 200 && rid a2 == "e-1", true),
+    (s!"S2 a second authenticate -> 409 connection_already_established (got {ans a409})",
+      ans a409 == (409, "connection_already_established"), true),
+    (s!"S2 an unimplemented connect op -> 501 unsupported_operation (got {ans a501})",
+      ans a501 == (501, "unsupported_operation"), true),
+    (s!"S2 connect:renew on the live session -> 200 with a token for this identity (got {ans aRenew})",
+      (ans aRenew).1 == 200 && (match renewTok.bind (bytesField · "grantee") with | some g => baEq g clientSelf.identityHash | none => false), true),
+    (s!"S2 a refused authenticate is answered 401 before the close (got {frameAnswer (r1.getD none)})",
+      frameAnswer (r1.getD none) == (401, "authentication_failed"), true),
+    (s!"S2 ... what was pipelined behind it is discarded: the session closes with no other frame ({rEnd})",
+      rEnd == "closed" || rEnd == "eof", true),
+    ("S2 the initiator's grant (§4.4) is accepted with authenticate and recorded",
+      (rg.map (·.typ)) == some "system/capability/grant", true) ])
+
+/-- `connect:renew` mints exactly as the handshake does — including a DEAD matched entry:
+no grants from it, its `ttl_ms` kept, its `expires_at` not applied (§4.4, §6.2). And it
+counts against §4.10(h). -/
+def s2Renew : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let key := hex clientSelf.identityHash
+  let base := "/" ++ peer.localPeer ++ "/system/capability/policy/"
+  let now ← EntityCore.Net.nowMs ()
+  -- a live exact entry with ttl_ms 60000 and grants echo
+  EntityCore.Store.bind peer.store (base ++ key) (make "system/capability/policy-entry" (.map
+    [(.text "peer_pattern", .text key), (.text "grants", .array [r56EchoG]), (.text "ttl_ms", .uint 60000)]))
+  let (cn, _) ← rfEstablished peer
+  let o1 ← EntityCore.Peer.connectRenew peer cn
+  let tok1 : Option Entity := (o1.included.find? (fun (kv : ByteArray × Entity) => kv.2.typ == "system/capability/token")).map (fun kv => kv.2)
+  -- the same entry made DEAD by an expires_at in the past (and its ttl kept)
+  EntityCore.Store.bind peer.store (base ++ key) (make "system/capability/policy-entry" (.map
+    [(.text "peer_pattern", .text key), (.text "grants", .array [r56EchoG]), (.text "ttl_ms", .uint 60000),
+     (.text "expires_at", .uint (now - 3600000))]))
+  let o2 ← EntityCore.Peer.connectRenew peer cn
+  let tok2 : Option Entity := (o2.included.find? (fun (kv : ByteArray × Entity) => kv.2.typ == "system/capability/token")).map (fun kv => kv.2)
+  let grantsN (t : Option Entity) := match t.bind (field · "grants") with | some (.array l) => l.length | _ => 0
+  -- §4.10(h): the per-second budget spent -> 429 rate_limited
+  peer.limits.hsWindow.atomically (set ((← EntityCore.Net.nowMs ()).toNat / 1000, EntityCore.Peer.maxHandshakesPerSecond))
+  let o3 ← EntityCore.Peer.connectRenew peer cn
+  -- the connection path in each §1.4 spelling naming this peer; a foreign one is not ours
+  let atUri (u : String) : IO (Nat × String) := do
+    let e := authEnvFor clientSelf testH "u-1"
+    let ex := make "system/protocol/execute" (vAt "uri" (fun _ => .text u) e.root.data)
+    dAns peer (← sessConn) { e with root := ex }
+  let uS ← atUri ("entity://" ++ peer.localPeer ++ "/system/protocol/connect")
+  let uA ← atUri ("/" ++ peer.localPeer ++ "/system/protocol/connect")
+  let uF ← atUri ("entity://" ++ zSelf.peerId ++ "/system/protocol/connect")
+  pure [
+    ("S2 authenticate at entity://{local}/system/protocol/connect -> 200", uS.1 == 200, true),
+    ("S2 authenticate at /{local}/system/protocol/connect -> 200", uA.1 == 200, true),
+    ("S2 authenticate at ANOTHER peer's connect path, before establishment -> no frame", uF == (0, "NO FRAME"), true),
+    ("S2 renew under a live entry: floor ∪ the entry's grants, expires_at = created_at + ttl_ms",
+      o1.status == 200 && grantsN tok1 == EntityCore.Peer.discoveryFloor.length + 1 && m11TtlIs tok1 (some 60000), true),
+    ("S2 renew under a DEAD entry: no grants from it (the floor alone), its ttl_ms kept, its expires_at not applied",
+      o2.status == 200 && grantsN tok2 == EntityCore.Peer.discoveryFloor.length && m11TtlIs tok2 (some 60000), true),
+    ("S2 renew past the §4.10(h) budget -> 429 rate_limited", outcomeAnswer o3 == (429, "rate_limited"), true) ]
+
+-- ── S4: what a session carries (§4.2a) and symmetry (§4.1) ──────────────────────
+
+def s4Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let echo := "system/validate/echo"
+  -- an EXECUTE built and signed by `k`, sent on a session whose peer is clientSelf
+  let mk (k : EntityCore.Identity.Self) (uri : String) (aud : Option String) (signer : EntityCore.Identity.Self := k) : Envelope :=
+    let (cap, capSig) := EntityCore.Peer.mintTokenAt peer 1 k.identityHash none none EntityCore.Peer.openGrantsScope
+    let exec := EntityCore.Wire.makeExecute "s4" uri "echo" (make "primitive/any" (.map [(.text "ping", .uint 1)]))
+      k.identityHash (some cap.hash) none aud
+    let sg := EntityCore.Identity.signEntity signer exec
+    { root := exec, included := [ (k.identityHash, k.peerEntity), (sg.hash, sg), (cap.hash, cap), (capSig.hash, capSig),
+        (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  let own := localAbs peer echo
+  let send (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn clientSelf) e
+  let ok ← send (mk clientSelf own (some peer.localPeer))
+  let other ← send (mk ySelf own (some peer.localPeer))
+  let otherBadSig ← send (mk ySelf own (some peer.localPeer) xSelf)
+  let otherBadPath ← send (mk ySelf ("/foo/" ++ echo) (some peer.localPeer))
+  let otherForeign ← send (mk ySelf ("/" ++ zSelf.peerId ++ "/" ++ echo) (some peer.localPeer))
+  let otherAud ← send (mk ySelf own (some zSelf.peerId))
+  let audOther ← send (mk clientSelf own (some zSelf.peerId))
+  let audAbsent ← send (mk clientSelf own none)
+  -- over the wire: another identity's request on clientSelf's session
+  let c ← estSession peer
+  cWrite c (mk ySelf own (some peer.localPeer))
+  let wOther ← within 3000 (cRead c)
+  -- a response answering nothing outstanding is discarded; the session still serves
+  cWrite c (mkResp "nobody-asked")
+  cWrite c (mk clientSelf own (some peer.localPeer))
+  let wNext ← within 3000 (cRead c)
+  cClose c
+  -- symmetry: this peer DIALS a serving peer B (B runs dispatch-outbound), and B sends an
+  -- EXECUTE back on the same session, which this peer — the initiator — answers.
+  let pa ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let pb ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  -- B's dispatch-outbound grant reaches A (its peers dimension names A)
+  let dout := "system/validate/dispatch-outbound"
+  let gB := match EntityCore.Peer.ownGrantsFor dout with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV [pa.localPeer] [])])
+    | _ => .null
+  let (tkB, sgB) := EntityCore.Peer.mintTokenAt pb 1 pb.identity.identityHash none none [gB]
+  EntityCore.Store.bind pb.store (grantPathFor pb.localPeer dout) tkB
+  EntityCore.Store.bind pb.store (sigPathOf pb tkB.hash) sgB
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection pb s) .dedicated
+  let dialed ← within 5000 (EntityCore.Transport.dial pa port pb.localPeer)
+  let (dialOk, aToB, bToA, closedOk) ← match dialed with
+    | some (.ok d) => do
+      -- A → B: echo under the token B granted A in the authenticate response
+      let tok : Option Entity := (d.grantResponse.included.find? (fun (kv : ByteArray × Entity) => kv.2.typ == "system/capability/token")).map (fun kv => kv.2)
+      let r1 ← match tok with
+        | some t => do
+          let ex := EntityCore.Wire.makeExecute "ab-1" (localAbs pb echo) "echo"
+            (make "primitive/any" (.map [(.text "x", .uint 1)])) pa.identity.identityHash (some t.hash) none (some pb.localPeer)
+          let sg := EntityCore.Identity.signEntity pa.identity ex
+          let env : Envelope := { root := ex, included := d.grantResponse.included ++
+            [(pa.identity.identityHash, pa.identity.peerEntity), (sg.hash, sg)] }
+          match ← within 3000 (d.request env (some 2000)) with
+          | some (.reply e) => pure (frameAnswer (some e))
+          | _ => pure (0, "NO REPLY")
+        | none => pure (0, "NO TOKEN")
+      -- B → A: B's dispatch-outbound sends an echo to A over the same session (ambient:
+      -- no capability) — A answers it like any other EXECUTE (a refusal, here)
+      let (cap, capSig) := EntityCore.Peer.mintTokenAt pb 1 pa.identity.identityHash none none EntityCore.Peer.openGrantsScope
+      let params := make "primitive/any" (.map [ (.text "target", .text ("/" ++ pa.localPeer ++ "/" ++ echo)),
+        (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ])
+      let ex := EntityCore.Wire.makeExecute "ab-2" (localAbs pb "system/validate/dispatch-outbound") "dispatch" params
+        pa.identity.identityHash (some cap.hash) none (some pb.localPeer)
+      let sg := EntityCore.Identity.signEntity pa.identity ex
+      let env : Envelope := { root := ex, included := [ (pa.identity.identityHash, pa.identity.peerEntity), (sg.hash, sg),
+          (cap.hash, cap), (capSig.hash, capSig), (pb.identity.identityHash, pb.identity.peerEntity) ] }
+      let r2 ← match ← within 4000 (d.request env (some 3000)) with
+        | some (.reply e) =>
+          let inner := (field e.root "result").bind ofCbor
+          let st := (uintField e.root "status").getD 0
+          let innerSt := (inner.bind (uintField · "status")).getD 0
+          pure (st.toNat, innerSt.toNat)
+        | _ => pure (0, 0)
+      let closed ← within 5000 d.close
+      pure (true, r1, r2, closed.isSome)
+    | some (.error e) =>
+      IO.println s!"S4 DIAL ERROR: {match e with | .connect => "connect" | .handshake => "handshake" | .responder r => "responder: " ++ r | .refused r => "refused " ++ toString (frameAnswer (some r)) | .noAnswer => "no answer"}"
+      pure (false, (0, ""), (0, 0), false)
+    | _ => pure (false, (0, ""), (0, 0), false)
+  let wrongDial ← do
+    let lfd2 ← EntityCore.Net.tcpListen 0
+    let port2 ← EntityCore.Net.tcpBoundPort lfd2
+    let _ ← IO.asTask (do
+      let s ← EntityCore.Net.tcpAccept lfd2
+      EntityCore.Net.tcpClose lfd2
+      EntityCore.Transport.serveConnection pb s) .dedicated
+    match ← within 5000 (EntityCore.Transport.dial pa port2 ySelf.peerId) with
+    | some (.error (.responder _)) => pure true
+    | _ => pure false
+  pure [
+    ("S4 antecedent: an EXECUTE authored by the session's peer -> 200", ok.1 == 200, true),
+    ("S4 author not the session's peer -> 401 not_session_author", other == (401, "not_session_author"), true),
+    ("S4 ... before the signature check: another author AND a bad signature -> 401 not_session_author",
+      otherBadSig == (401, "not_session_author"), true),
+    ("S4 ... after the address gate: another author AND an invalid path -> 400 invalid_path",
+      otherBadPath == (400, "invalid_path"), true),
+    ("S4 ... another author AND a foreign namespace -> 400 invalid_request", otherForeign == (400, "invalid_request"), true),
+    ("S4 ... another author AND audience another peer -> 400 invalid_request", otherAud == (400, "invalid_request"), true),
+    ("S4 audience another peer -> 400 invalid_request (§3.2)", audOther == (400, "invalid_request"), true),
+    ("S4 an authored EXECUTE without audience -> 400 invalid_request (required with author)",
+      audAbsent == (400, "invalid_request"), true),
+    (s!"S4 wire: another identity's request on the session -> 401 not_session_author (got {frameAnswer (wOther.getD none)})",
+      frameAnswer (wOther.getD none) == (401, "not_session_author"), true),
+    (s!"S4 wire: a response answering nothing is discarded; the next request is answered (got {frameAnswer (wNext.getD none)})",
+      (match wNext with | some (some e) => textField e.root "request_id" == some "s4" && (frameAnswer (some e)).1 == 200 | _ => false), true),
+    ("S4 this peer dials a peer it names and the session establishes", dialOk, true),
+    (s!"S4 the initiator sends an EXECUTE under the granted token -> 200 (got {aToB})", aToB.1 == 200, true),
+    (s!"S4 the RESPONDER sends an EXECUTE on the same session; the initiator answers it (B's dispatch 200, A's answer 403 — it serves B nothing) (got {bToA})",
+      bToA == (200, 403), true),
+    ("S5 the initiator's close completes: CLOSE both ways, the transport ends", closedOk, true),
+    ("S2 a dial naming another peer than the responder ends at the §4.7 checks", wrongDial, true) ]
+
+-- ── S5: close (§4.0 Close — both directions) ────────────────────────────────────
+
+def s5Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  -- (1) this end closing refuses later EXECUTEs 503 session_closing
+  let cc ← establishedConn
+  cc.closing.set true
+  let r503 ← dAns peer cc (echoEnv peer)
+  -- (2) the other end's CLOSE: our outstanding request was not admitted; then our CLOSE
+  let (s, c) ← loopPair
+  let cio ← EntityCore.Transport.ConnIO.new s
+  let conn ← EntityCore.Peer.Conn.new
+  let run ← IO.asTask (EntityCore.Transport.runEstablished peer conn cio 0) .dedicated
+  let out ← IO.asTask (EntityCore.Transport.outboundWithin cio (mkReq "o-1") none) .dedicated
+  let _ ← within 3000 (cRead c)
+  EntityCore.Session.sendClose c
+  let outR ← within 3000 (IO.wait out)
+  let theirClose ← endWithin c 3000
+  let _ ← within 3000 (IO.wait run)
+  cClose c
+  -- (3) truncated: the transport ends without CLOSE -> connection_broken (closed)
+  let (s2, c2) ← loopPair
+  let cio2 ← EntityCore.Transport.ConnIO.new s2
+  let run2 ← IO.asTask (EntityCore.Transport.runEstablished peer (← EntityCore.Peer.Conn.new) cio2 0) .dedicated
+  let out2 ← IO.asTask (EntityCore.Transport.outboundWithin cio2 (mkReq "o-2") none) .dedicated
+  let _ ← within 3000 (cRead c2)
+  cClose c2
+  let outR2 ← within 3000 (IO.wait out2)
+  let _ ← within 3000 (IO.wait run2)
+  -- (4) drain: an admitted slow request is answered BEFORE our CLOSE; an EXECUTE after
+  -- our CLOSE is read and discarded
+  let (s3, c3) ← loopPair
+  let cio3 ← EntityCore.Transport.ConnIO.new s3
+  let conn3 ← EntityCore.Peer.Conn.new
+  let onEx (env : Envelope) : IO Unit := do
+    IO.sleep 400
+    let _ ← EntityCore.Transport.writeFramed cio3 (mkResp ((textField env.root "request_id").getD ""))
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio3 onEx) .dedicated
+  cWrite c3 (mkReq "slow")
+  IO.sleep 100
+  let closer ← IO.asTask (EntityCore.Transport.beginClose cio3 conn3) .dedicated
+  let first ← within 3000 (EntityCore.Session.readFrame c3)
+  let second ← within 3000 (EntityCore.Session.readFrame c3)
+  let _ ← within 3000 (IO.wait closer)
+  cWrite c3 (mkReq "after-close")
+  let late ← endWithin c3 800
+  cClose c3
+  let isNotAdmitted (o : Option (Except IO.Error EntityCore.Peer.OutboundResult)) :=
+    match o with | some (.ok .notAdmitted) => true | _ => false
+  let isClosed (o : Option (Except IO.Error EntityCore.Peer.OutboundResult)) :=
+    match o with | some (.ok .closed) => true | _ => false
+  pure [
+    ("S5 a closing end refuses a later EXECUTE 503 session_closing", r503 == (503, "session_closing"), true),
+    ("S5 at the other end's CLOSE, our outstanding request was NOT admitted", isNotAdmitted outR, true),
+    (s!"S5 ... and we answer with our own CLOSE ({theirClose})", theirClose == "closed", true),
+    ("S5 a transport that ends without CLOSE is truncated: the outstanding request fails (connection_broken)",
+      isClosed outR2, true),
+    ("S5 drain: the admitted request is answered BEFORE our CLOSE",
+      (match first, second with | some (.payload _), some .closed => true | _, _ => false), true),
+    (s!"S5 an EXECUTE after our CLOSE is read and discarded, never answered ({late})", late != "frame", true) ]
+
+/-- This peer's render of the three 4.7 connect types (pinned; see s6Cases). -/
+def HELLO_HASH : String := "0071cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3"
+def AUTH_HASH : String := "00c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371"
+def PROOF_HASH : String := "00f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79"
+
+-- ── S6: connection state and types (§3.13, ENTITY-NATIVE-TYPE-SYSTEM 4.7) ────────
+
+def typeHashOf (name : String) : String :=
+  match EntityCore.TypeDefs.coreTypes.find? (·.1 == name) with
+  | some (_, d) => hex (make "system/type" d).hash
+  | none => ""
+
+def s6Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let names := EntityCore.TypeDefs.coreTypes.map (·.1)
+  let published ← EntityCore.Store.entitiesOfType peer.store "system/type"
+  let fieldsOf (n : String) : List String :=
+    match EntityCore.TypeDefs.coreTypes.find? (·.1 == n) with
+    | some (_, d) => match mapGet d "fields" with
+      | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text t => some t | _ => none)
+      | _ => []
+    | none => []
+  let c ← estSession peer
+  IO.sleep 100
+  let snap ← EntityCore.Store.treeSnapshot peer.store
+  let connPfx := "/" ++ peer.localPeer ++ "/system/connection/" ++ clientSelf.peerId ++ "/"
+  let entries := snap.filter (·.1.startsWith connPfx)
+  let statusOf : IO (Option String) := do
+    match entries.head? with
+    | some (p, _) => pure ((← EntityCore.Store.getAt peer.store p).bind (textField · "status"))
+    | none => pure none
+  let active ← statusOf
+  EntityCore.Session.sendClose c
+  let _ ← endWithin c 3000
+  cClose c
+  IO.sleep 200
+  let closed ← statusOf
+  let hashes := [("system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello"),
+                 ("system/protocol/connect/authenticate", typeHashOf "system/protocol/connect/authenticate"),
+                 ("system/protocol/connect/session-proof", typeHashOf "system/protocol/connect/session-proof")]
+  for (n, hsh) in hashes do IO.println s!"TYPEHASH | {n} | {hsh}"
+  pure [
+    ("S6 the §9.5 floor is 54 types, each published at bootstrap", names.length == 54 && published.length ≥ 54, true),
+    ("S6 session-proof is served: role, peer_id, binding", fieldsOf "system/protocol/connect/session-proof" == ["role", "peer_id", "binding"], true),
+    ("S6 hello per 4.7: peer_id, protocols, timestamp, hash_formats, key_types, skew_ms — no nonce",
+      fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"], true),
+    ("S6 authenticate per 4.7: no nonce; protocols, timestamp, grant declared",
+      fieldsOf "system/protocol/connect/authenticate" == ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"], true),
+    ("S6 connection state is keyed by session: system/connection/{peer_id}/{session}, active while established",
+      entries.length == 1 && active == some "active", true),
+    ("S6 ... and updated on close", closed == some "closed", true),
+    -- THIS PEER'S RENDER of 4.7's three connect types (no shared corpus carries them yet);
+    -- diffed against the oracle's at the re-pin.
+    ("S6 type hash: system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello" == HELLO_HASH, true),
+    ("S6 type hash: system/protocol/connect/authenticate", typeHashOf "system/protocol/connect/authenticate" == AUTH_HASH, true),
+    ("S6 type hash: system/protocol/connect/session-proof", typeHashOf "system/protocol/connect/session-proof" == PROOF_HASH, true) ]
+
+-- ── §4.10 (e)–(h): the pre-authentication bounds ───────────────────────────────
+
+def boundsCases : IO (List (String × Bool × Bool)) := do
+  let good := offerOf [EntityCore.Session.suiteName]
+  let some i1 ← EntityCore.Session.sessionNew 1 (EntityCore.Session.prologue good) | return []
+  let m1 ← EntityCore.Session.writeHandshake i1
+  let flight := (good ++ EntityCore.Session.be16 1216) ++ m1
+  -- (h) the per-second handshake budget spent
+  let ph ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  ph.limits.hsWindow.atomically (set ((← EntityCore.Net.nowMs ()).toNat / 1000 + 0, EntityCore.Peer.maxHandshakesPerSecond))
+  let rh ← rawExchange ph flight
+  -- (e) the not-yet-authenticated bound reached
+  let pe ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  pe.limits.preAuth.atomically (set EntityCore.Peer.maxPreAuthSessions)
+  let re ← rawExchange pe flight
+  -- (f) no authenticate before the deadline (here 300 ms)
+  let pf ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  pf.limits.authDeadlineMs.set 300
+  let (cf, _) ← peerSession pf
+  let rf ← endWithin cf 3000
+  cClose cf
+  -- (g) more than 64 KiB before establishment
+  let pg ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let (cg, _) ← peerSession pg
+  let pad := make "primitive/any" (.map [(.text "pad", .bytes (ByteArray.mk (Array.replicate 70000 1)))])
+  cWrite cg (authEnvFor clientSelf cg.binding (extra := [pad]))
+  let rg ← endWithin cg 3000
+  cClose cg
+  -- the pre-auth count is returned when a session establishes or ends
+  let pc ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let c1 ← estSession pc
+  let (c2, _) ← peerSession pc
+  cClose c2
+  IO.sleep 300
+  let n ← pc.limits.preAuth.atomically get
+  cClose c1
+  pure [
+    ("§4.10(h): past the handshakes-per-second bound -> closed with no byte", answered rh [], true),
+    ("§4.10(e): past the pre-authentication session bound -> closed with no byte", answered re [], true),
+    (s!"§4.10(f): no verified authenticate by the deadline -> the session ends with no frame ({rf})", rf == "eof", true),
+    (s!"§4.10(g): more than 64 KiB before establishment -> ended with no frame ({rg})", rg == "eof", true),
+    ("§4.10(e): an established or ended session leaves the pre-authentication count", n == 0, true) ]
+
+def sessCases : IO (List (String × Bool × Bool)) := do
+  pure ((← s0Cases) ++ (← kvCases) ++ (← s1Cases) ++ (← s1Transport) ++ (← s1Wire) ++ (← s2Cases) ++ (← s2Renew)
+    ++ (← s4Cases) ++ (← s5Cases) ++ (← s6Cases) ++ (← boundsCases))
+
 
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -6234,7 +7161,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← sessCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -71,39 +71,18 @@ let hex98_00 = "00" ^ hex_of_bytes 48 (fun i -> (i * 29 + 3) land 0xff)
 let decodes v = match Peer_id.parse v with exception _ -> false | _ -> true
 let lower_hex v = v <> "" && String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) v
 
-(* ── in-process connect handler: hello / authenticate ────────────────────── *)
-let connect_exec op params =
-  Model.make ~typ:"system/protocol/execute"
-    (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
+(* ── in-process connect handler: authenticate (the declarations are read there,
+      §4.5 / §4.7 0.8.3.26) ─────────────────────────────────────────────────── *)
+let auth_me = Identity.of_seed (String.make 32 '\xb3')
 
-let hello_params pid =
-  Model.make ~typ:"system/protocol/connect/hello"
-    (Cbor.Map
-       [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (Peer.random_bytes 32));
-         (Cbor.Text "timestamp", Cbor.Uint (Peer.now_ms ())); (Cbor.Text "peer_id", Cbor.Text pid) ])
-
-let fresh_c () = (Peer.create ~seed:(String.make 32 '\xb2') ~open_grants:false (), Peer.new_conn ())
-
-let hello_answer pid =
-  let p, conn = fresh_c () in
-  code_of (Peer.connect_handler p conn (connect_exec "hello" (hello_params pid)) ~included:[])
-
-(* hello as [me] (canonical), then authenticate claiming [claimed], signed or not *)
+(* authenticate as [auth_me] claiming [claimed] (its proof names [claimed] too),
+   signed or not *)
 let auth_answer ~sign claimed =
-  let me = Identity.of_seed (String.make 32 '\xb3') in
-  let p, conn = fresh_c () in
-  let h = Peer.connect_handler p conn (connect_exec "hello" (hello_params me.Identity.peer_id)) ~included:[] in
-  if h.Peer.status <> 200 then (-2, "HELLO REFUSED")
-  else
-    let auth =
-      Model.make ~typ:"system/protocol/connect/authenticate"
-        (Cbor.Map
-           [ (Cbor.Text "peer_id", Cbor.Text claimed); (Cbor.Text "public_key", Cbor.Bytes me.Identity.public_key);
-             (Cbor.Text "key_type", Cbor.Text "ed25519");
-             (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-    in
-    let included = if sign then inc [ Identity.sign_entity me auth; me.Identity.peer_entity ] else [] in
-    code_of (Peer.connect_handler p conn (connect_exec "authenticate" auth) ~included)
+  let p = Peer.create ~seed:(String.make 32 '\xb2') ~open_grants:false () in
+  Sess.code_of
+    (Sess.authenticate ~sign ~set:[ ("peer_id", Cbor.Text claimed) ] ~proof_peer_id:claimed p (Peer.new_conn ()) auth_me)
+
+let decl_answer pid = auth_answer ~sign:true pid
 
 (* in-process configure, as Q-8 *)
 let configure_inproc pp =
@@ -164,9 +143,9 @@ let x5 ~check (p : Peer.t) port =
   row ~check "X5d wire: exclude:[FE, 33-byte digest] (not a peer-id) -> the grant is unreadable"
     (wire port (echo_env p [ excl fe_33 ])) (403, "capability_denied");
   (* X5e -- the peer must VERIFY the identity: hello / authenticate (step 7) *)
-  row ~check "X5e hello.peer_id = FE (this peer does not implement 0xFE) -> step 7" (hello_answer fe) (400, "unsupported_key_type");
-  row ~check "X5e hello ANTECEDENT: hello.peer_id = canonical Ed25519" (hello_answer xi) (200, "");
-  row ~check "X5e signed authenticate claiming FE -> step 0 (key type)" (auth_answer ~sign:true fe) (400, "unsupported_key_type");
+  row ~check "X5e authenticate.peer_id = FE (this peer does not implement 0xFE) -> step 7" (decl_answer fe) (400, "unsupported_key_type");
+  row ~check "X5e ANTECEDENT: authenticate.peer_id = its own canonical Ed25519" (decl_answer auth_me.Identity.peer_id) (200, "");
+  row ~check "X5e UNSIGNED authenticate claiming FE -> step 7 (key type, before the proof)" (auth_answer ~sign:false fe) (400, "unsupported_key_type");
   (* X5f -- configure *)
   let stored pp = Store.get_at p.Peer.store ~path:("/" ^ p.Peer.local_peer ^ "/system/capability/policy/" ^ pp) <> None in
   row ~check "X5f configure wire: peer_pattern = FE" (mint_wire p port "configure" ~pp:fe (Some (Cbor.Array []))) (200, "");
@@ -186,19 +165,19 @@ let x6 ~check =
   rowv ~check "X6 decode_peer_id(Ed25519, 33-byte digest) decodes" (b (Peer.decode_peer_id ed_33 <> None)) "true";
   rowv ~check "X6 decode_peer_id(Ed25519, 31-byte digest) decodes" (b (Peer.decode_peer_id ed_31 <> None)) "true";
   rowv ~check "X6 decode_peer_id(Ed25519, empty digest) does NOT decode" (b (Peer.decode_peer_id (pidf 0x01 0x00 "") <> None)) "false";
-  row ~check "X6a hello.peer_id = Base58(01 00 || 33 B)" (hello_answer ed_33) (400, "unsupported_key_type");
-  row ~check "X6b hello.peer_id = Base58(01 00 || 31 B)" (hello_answer ed_31) (400, "unsupported_key_type");
-  row ~check "X6c hello.peer_id not Base58 (contains 0) -> step 4 unchanged" (hello_answer ("0" ^ String.sub xi 1 (String.length xi - 1)))
-    (400, "invalid_request");
-  row ~check "X6d hello.peer_id a truncated varint (Base58 of 81) -> step 4" (hello_answer (Base58.encode "\x81")) (400, "invalid_request");
-  row ~check "X6d hello.peer_id = Base58(01 00), empty digest -> step 4" (hello_answer (pidf 0x01 0x00 "")) (400, "invalid_request");
-  row ~check "X6 hello ANTECEDENT: canonical Ed25519" (hello_answer xi) (200, "");
-  row ~check "X6e signed authenticate claiming Base58(01 00 || 33 B) -> step 3's place" (auth_answer ~sign:true ed_33)
+  row ~check "X6a authenticate.peer_id = Base58(01 00 || 33 B)" (decl_answer ed_33) (400, "unsupported_key_type");
+  row ~check "X6b authenticate.peer_id = Base58(01 00 || 31 B)" (decl_answer ed_31) (400, "unsupported_key_type");
+  row ~check "X6c authenticate.peer_id not Base58 (contains 0) -> step 4 unchanged"
+    (decl_answer ("0" ^ String.sub xi 1 (String.length xi - 1))) (400, "invalid_request");
+  row ~check "X6d authenticate.peer_id a truncated varint (Base58 of 81) -> step 4" (decl_answer (Base58.encode "\x81")) (400, "invalid_request");
+  row ~check "X6d authenticate.peer_id = Base58(01 00), empty digest -> step 4" (decl_answer (pidf 0x01 0x00 "")) (400, "invalid_request");
+  row ~check "X6 ANTECEDENT: its own canonical Ed25519" (decl_answer auth_me.Identity.peer_id) (200, "");
+  row ~check "X6e signed authenticate claiming Base58(01 00 || 33 B) -> step 7" (auth_answer ~sign:true ed_33)
     (400, "unsupported_key_type");
-  row ~check "X6e UNSIGNED authenticate claiming the same -> 401 (after the signature)" (auth_answer ~sign:false ed_33)
-    (401, "authentication_failed");
+  row ~check "X6e UNSIGNED authenticate claiming the same -> step 7 (before the proof)" (auth_answer ~sign:false ed_33)
+    (400, "unsupported_key_type");
   row ~check "X6e authenticate ANTECEDENT: signed, claiming its own canonical id"
-    (auth_answer ~sign:true (Identity.of_seed (String.make 32 '\xb3')).Identity.peer_id) (200, "")
+    (auth_answer ~sign:true auth_me.Identity.peer_id) (200, "")
 
 (* ── X-7 ───────────────────────────────────────────────────────────────── *)
 let x7 ~check =
@@ -234,7 +213,7 @@ let x2 ~check =
     let cap, capsig = Peer.mint_token p ~grantee_hash:caller.Identity.identity_hash ~grants () in
     let ex =
       Wire.make_execute ~request_id:"x2" ~uri ~operation:"get" ~params:Wire.empty_params ~author:caller.Identity.identity_hash
-        ~capability:cap.Model.hash ()
+        ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
     in
     let sigs = if not signed then [] else [ (if good then Identity.sign_entity caller ex else sign_as me caller.Identity.peer_entity ex) ] in
     let i = inc ([ cap; capsig; p.Peer.identity.Identity.peer_entity; caller.Identity.peer_entity ] @ sigs) in
@@ -328,7 +307,7 @@ let x9 ~check =
     let fd = M1_rx.dial port in
     let a = M1_rx.send fd payload in
     let after = M1_rx.send fd (M1_rx.hello_payload "x9-after") in
-    (try Unix.close fd with _ -> ());
+    Sess.close fd;
     ((a.M1_rx.status, a.M1_rx.acode), a.M1_rx.arid, after.M1_rx.got && after.M1_rx.status = 200)
   in
   List.iter

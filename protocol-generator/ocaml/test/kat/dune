@@ -1,0 +1,15 @@
+; The §4.0 known-answer replay. TEST-ONLY: links the seeded session build
+; (output/ocaml-kat/libeckat_session.so, built by build-kat-lib.sh in the
+; c-toolchain container), so it is enabled only when run-s2.sh sets EC_SESSION_KAT=1
+; and that library is on LIBRARY_PATH. The peer never links it.
+(executable
+ (name session_kat)
+ (enabled_if
+  (= %{env:EC_SESSION_KAT=0} 1))
+ (libraries entitycore_codec mirage-crypto)
+ (foreign_stubs
+  (language c)
+  (names kat_stubs)
+  (include_dirs ../../src)
+  (extra_deps ../../src/session_stubs.inc))
+ (link_flags (-cclib -leckat_session)))

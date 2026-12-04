@@ -13,12 +13,14 @@ package peer
 // the SHA-256-form first segment answered 401 authentication_failed — the keystone's
 // former reading, which P-5 reverses.
 //
-// PLANTS (each must redden TestQ5InvalidPathPreEstablishment):
-//   P5a the invalid-path test below the verdict on pre-est → row 1 goes 401
-//   P5b (retired by X-2: the arm now applies in every state; X2p is its inverse)
+// 0.8.3.26 RETIRED THE PRE-ESTABLISHMENT HALF: before establishment only
+// `authenticate` is accepted, and anything else ends the session with no frame (§4.2,
+// §6.5). The test now asserts exactly that, and keeps the established half.
+//
+// PLANT (must redden TestQ5InvalidPathPreEstablishment): answer a pre-establishment
+// non-connect EXECUTE (any code) instead of ending the session.
 
 import (
-	"net"
 	"testing"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -38,35 +40,21 @@ func TestQ5InvalidPathPreEstablishment(t *testing.T) {
 	other, _ := MakeIdentity(fixedSeed(0xB7))
 	local := responder.LocalPeer()
 
-	// ── pre-establishment: a raw connection that never handshakes; unsigned EXECUTEs.
-	raw, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	preRows := []struct {
-		what, uri string
-		status    uint64
-		code      string
-	}{
-		{"pre-est /foo/system/tree", "/foo/system/tree", 400, "invalid_path"},
-		{"pre-est Ed25519 SHA-256-form first segment", "/" + sha256Form(responder.identity) + "/system/tree", 400, "invalid_path"},
-		{"pre-est dot-relative", "./system/tree", 400, "invalid_path"},
-		{"pre-est own namespace", "/" + local + "/system/tree", 401, "authentication_failed"},
-		{"pre-est own namespace, relative", "system/tree", 401, "authentication_failed"},
-		{"pre-est canonical foreign", "/" + other.PeerID() + "/system/tree", 400, "invalid_request"},
-		{"pre-est no-declared-form foreign (go's fixture, P-3)", "/" + uasFixture + "/system/tree", 400, "invalid_request"},
-	}
-	for i, r := range preRows {
-		rid := "q5-" + itoa(i)
-		a := rxSend(t, raw, frameOf(t, NewEnvelope(MakeExecute(rid, r.uri, "get", EmptyParams()))))
-		if !a.got || a.status != r.status || a.code != r.code || a.rid != rid {
-			t.Errorf("%s (%s): %s, want %d %s rid=%s", r.what, r.uri, a, r.status, r.code, rid)
+	// ── pre-establishment (0.8.3.26 §4.2): a session that has not authenticated
+	// accepts only `authenticate`; any other EXECUTE — whatever its address — ends the
+	// session with no frame. The address codes below are the ESTABLISHED session's.
+	for i, uri := range []string{"/foo/system/tree", "/" + sha256Form(responder.identity) + "/system/tree",
+		"./system/tree", "/" + local + "/system/tree", "system/tree", "/" + other.PeerID() + "/system/tree",
+		"/" + uasFixture + "/system/tree"} {
+		w := rawSession(t, ln.Addr().String(), local)
+		if a := rxSend(t, w, frameOf(t, NewEnvelope(MakeExecute("q5-"+itoa(i), uri, "get", EmptyParams())))); a.got {
+			t.Errorf("pre-establishment EXECUTE %s: answered %s, want no frame", uri, a)
 		}
+		w.Close()
 	}
 
 	// ── established.
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +65,7 @@ func TestQ5InvalidPathPreEstablishment(t *testing.T) {
 	// A BAD SIGNATURE on an invalid path: the address answers first — 400 invalid_path (X-2).
 	badSig := func(uri string) Envelope {
 		exec := MakeExecute(cc.nextRequestID(), uri, "get", EmptyParams(),
-			withAuthor(me.IdentityHash()), withCapability(cc.capability.Hash))
+			withAuthor(me.IdentityHash()), withAudience(local), withCapability(cc.capability.Hash))
 		good := me.SignEntity(exec)
 		sigBytes, _ := good.Bytes("signature")
 		forged := append([]byte(nil), sigBytes...)

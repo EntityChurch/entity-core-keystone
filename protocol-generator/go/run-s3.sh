@@ -18,4 +18,4 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
   -v "$REPO_ROOT":/work:Z \
   entity-core-keystone/go:latest \
-  bash -lc 'cd /work/protocol-generator/go/src && CGO_ENABLED=0 GOFLAGS=-mod=mod go test ./peer -run 'Smoke' -v -count=1'
+  bash -lc 'cd /work/protocol-generator/go/src && CGO_ENABLED=1 GOFLAGS=-mod=mod go test -tags ecseeds ./peer -run 'Smoke' -v -count=1'

@@ -27,14 +27,15 @@ let rec depth = function
 
 let rec nest k leaf = if k = 0 then leaf else Cbor.Array [ nest (k - 1) leaf ]
 
-(* A hello EXECUTE with [rid], carrying extra (MUST-ignore) params fields. Returns the
+(* A connect:renew EXECUTE with [rid] (the session's own operation, no author),
+   carrying extra (MUST-ignore) params fields. Returns the
    envelope's CBOR value (for its depth) and its canonical bytes. *)
 let hello_env ?(extra = []) rid =
   let params =
-    Model.make ~typ:"system/protocol/connect/hello"
+    Model.make ~typ:"primitive/any"
       (Cbor.Map
          ([ (Cbor.Text "peer_id", Cbor.Text M1_rx.me.Identity.peer_id);
-            (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x5a'));
+            (Cbor.Text "blob", Cbor.Bytes (String.make 32 '\x5a'));
             (Cbor.Text "protocols", Cbor.Array [ Cbor.Text "entity-core/1.0" ]);
             (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L) ]
          @ List.map (fun (k, v) -> (Cbor.Text k, v)) extra))
@@ -44,7 +45,7 @@ let hello_env ?(extra = []) rid =
       (Cbor.Map
          [ (Cbor.Text "request_id", Cbor.Text rid);
            (Cbor.Text "uri", Cbor.Text "system/protocol/connect");
-           (Cbor.Text "operation", Cbor.Text "hello");
+           (Cbor.Text "operation", Cbor.Text "renew");
            (Cbor.Text "params", Model.to_cbor params) ])
   in
   let env = { Model.root; included = [] } in
@@ -94,25 +95,7 @@ let q7 ~check =
   (let p = Peer.create ~seed:(String.make 32 '\xd0') ~open_grants:false () in
    let conn = Peer.new_conn () in
    let me = Identity.of_seed (String.make 32 '\xd1') in
-   let exec op params =
-     Model.make ~typ:"system/protocol/execute"
-       (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-   in
-   let hello =
-     Model.make ~typ:"system/protocol/connect/hello"
-       (Cbor.Map
-          [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x07'));
-            (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L); (Cbor.Text "peer_id", Cbor.Text me.Identity.peer_id) ])
-   in
-   ignore (Peer.connect_handler p conn (exec "hello" hello) ~included:[]);
-   let auth =
-     Model.make ~typ:"system/protocol/connect/authenticate"
-       (Cbor.Map
-          [ (Cbor.Text "peer_id", Cbor.Text me.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes me.Identity.public_key);
-            (Cbor.Text "key_type", Cbor.Text "ed25519");
-            (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-   in
-   let o = Peer.connect_handler p conn (exec "authenticate" auth) ~included:(inc [ Identity.sign_entity me auth; me.Identity.peer_entity ]) in
+   let o = Sess.authenticate p conn me in
    let env = { Model.root = Wire.make_response ~request_id:"q7-own" ~status:o.Peer.status ~result:o.Peer.result; included = o.Peer.included } in
    let frame = Wire.frame_of_envelope env in
    check "Q-7 positive control: the deepest frame this peer produces (authenticate response + minted token) decodes"
@@ -127,7 +110,7 @@ let q7 ~check =
      &&
      let fd = M1_rx.dial port in
      let a = M1_rx.send fd f64 in
-     (try Unix.close fd with _ -> ());
+     Sess.close fd;
      served a && a.M1_rx.arid = "q7-64");
   check "Q-7 wire: the same hello nested to bound + 1 (65) -> 400 invalid_request, uncorrelated; the connection then serves"
     (depth v65 = 65
@@ -135,16 +118,16 @@ let q7 ~check =
      let fd = M1_rx.dial port in
      let a = M1_rx.send fd f65 in
      let after = M1_rx.send fd (M1_rx.hello_payload "q7-65-after") in
-     (try Unix.close fd with _ -> ());
+     Sess.close fd;
      refused_as "invalid_request" a && a.M1_rx.arid = "" && served after && after.M1_rx.arid = "q7-65-after");
   let deep_then_serves what payload =
     let fd = M1_rx.dial port in
     let a = M1_rx.send fd payload in
     let same = M1_rx.send fd (M1_rx.hello_payload "q7-same") in
-    (try Unix.close fd with _ -> ());
+    Sess.close fd;
     let fd2 = M1_rx.dial port in
     let fresh = M1_rx.send fd2 (M1_rx.hello_payload "q7-new") in
-    (try Unix.close fd2 with _ -> ());
+    Sess.close fd2;
     check (Printf.sprintf "Q-7 wire: %s -> 400 invalid_request" what) (refused_as "invalid_request" a);
     check (Printf.sprintf "Q-7 wire: after %s, a request on the SAME connection succeeds (C-1)" what)
       (served same && same.M1_rx.arid = "q7-same");
@@ -207,7 +190,7 @@ let q3 ~check =
                                         (Cbor.Text "operation", Cbor.Text "get");
                                         (Cbor.Text "params", Model.to_cbor Wire.empty_params) ]);
                                included = [] }) in
-    (try Unix.close fd with _ -> ());
+    Sess.close fd;
     (a.M1_rx.status, a.M1_rx.acode)
   in
   check "Q-3 wire: a dispatch to /{go fixture}/system/tree -> 400 invalid_request (the foreign-namespace answer)"
@@ -368,27 +351,10 @@ let q5 ~check =
   let p = rd_peer () in
   let conn = Peer.new_conn () in
   let me = Identity.of_seed (String.make 32 '\xe5') in
-  let exec op params =
-    Model.make ~typ:"system/protocol/execute"
-      (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-  in
-  let hello =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map
-         [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x07'));
-           (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L); (Cbor.Text "peer_id", Cbor.Text me.Identity.peer_id) ])
-  in
-  let h = Peer.connect_handler p conn (exec "hello" hello) ~included:[] in
-  let auth =
-    Model.make ~typ:"system/protocol/connect/authenticate"
-      (Cbor.Map
-         [ (Cbor.Text "peer_id", Cbor.Text me.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes me.Identity.public_key);
-           (Cbor.Text "key_type", Cbor.Text "ed25519");
-           (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-  in
-  let a = Peer.connect_handler p conn (exec "authenticate" auth) ~included:(inc [ Identity.sign_entity me auth; me.Identity.peer_entity ]) in
-  check "Q-5 the connection is ESTABLISHED by a real hello + authenticate (antecedent)"
-    (h.Peer.status = 200 && a.Peer.status = 200 && conn.Peer.established);
+  (* the session's peer is the requests' author (§4.2a) *)
+  let a = Sess.authenticate p conn caller in
+  check "Q-5 the connection is ESTABLISHED by a real authenticate (antecedent)"
+    (a.Peer.status = 200 && conn.Peer.established);
   let on ~(conn : Peer.conn) ~good uri =
     let cap, capsig =
       Peer.mint_token p ~grantee_hash:caller.Identity.identity_hash
@@ -396,7 +362,7 @@ let q5 ~check =
     in
     let ex =
       Wire.make_execute ~request_id:"q5" ~uri ~operation:"get" ~params:Wire.empty_params ~author:caller.Identity.identity_hash
-        ~capability:cap.Model.hash ()
+        ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
     in
     (* a BAD signature: made with another key, naming the caller as signer *)
     let esig = if good then Identity.sign_entity caller ex else sign_as me caller.Identity.peer_entity ex in
@@ -483,7 +449,7 @@ let q6 ~check =
     let fd = M1_rx.dial port in
     let a = M1_rx.send fd payload in
     let after = M1_rx.send fd (M1_rx.hello_payload "q6-after") in
-    (try Unix.close fd with _ -> ());
+    Sess.close fd;
     (a, served after && after.M1_rx.arid = "q6-after")
   in
   (let a, _ = drive (b "q6-ok") in

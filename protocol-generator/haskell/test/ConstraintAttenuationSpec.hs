@@ -34,8 +34,8 @@ import EntityCore.Capability (Verdict (..), verifyCapabilityChain)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (dispatch)
-import EntityCore.Wire (makeExecute)
+import EntityCore.Peer (Peer (..))
+import EntityCore.Wire (makeExecuteTo)
 import PeerHarness
 
 identOf :: Word8 -> Identity
@@ -108,13 +108,13 @@ mint op parentG childG = do
         "request" -> makeEntity "system/capability/request" (VMap [(VText "grants", VArray [childG])])
         _ -> makeEntity "system/capability/delegate-request" (VMap [(VText "parent", VBytes (entHash cap)), (VText "grants", VArray [childG])])
       cl = hClient h
-      exec = makeExecute "at" "system/capability" op params Nothing (idIdentityHash cl) (Just (entHash cap))
+      exec = makeExecuteTo (Just (peerLocal (hPeer h))) "at" "system/capability" op params Nothing (idIdentityHash cl) (Just (entHash cap))
       execSig = signEntity cl exec
       inc =
         [ (idIdentityHash cl, idPeerEntity cl), (entHash execSig, execSig)
         , (entHash cap, cap), (entHash capSig, capSig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
-  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+  menv <- dispatchAuthored (hPeer h) (Envelope exec inc)
   pure $ case menv of
     Nothing -> (-1, Nothing)
     Just env ->

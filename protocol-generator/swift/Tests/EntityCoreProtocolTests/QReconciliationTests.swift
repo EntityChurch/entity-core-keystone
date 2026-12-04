@@ -88,7 +88,7 @@ final class QReconciliationTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(responder, client)
         await client.close()
         await server.stop()
@@ -125,7 +125,7 @@ final class QReconciliationTests: XCTestCase {
         let exec = try Wire.buildExecute(
             requestID: rid, uri: uri ?? ("/" + local.peerID + "/system/validate/echo"), operation: "echo",
             params: try Model.make(type: "primitive/any", fields: [("v", .uint(1))]),
-            author: x.identityHash, capability: c.hash)
+            author: x.identityHash, capability: c.hash, audience: local.peerID)
         var inc: [BuiltEntity] = [try x.signatureEntity(target: exec.hash), x.peerEntity, c, local.peerEntity]
         if extra.isEmpty { inc.append(try local.signatureEntity(target: c.hash)) } else { inc += extra }
         return try Wire.encodeEnvelope(root: exec, included: inc)
@@ -379,35 +379,45 @@ final class QReconciliationTests: XCTestCase {
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
-    // MARK: - R8 — a signed non-connect EXECUTE before the handshake is 401
+    // MARK: - R8 — a signed non-connect EXECUTE before establishment
 
-    // PLANT R8p.
+    // 0.8.3.26 §4.2: before establishment the responder accepts only `authenticate`; anything
+    // else ends the session with NO frame (each row answered 401 authentication_failed, or the
+    // address code, until this round). Each row on its own fresh session.
+    // PLANT R8p: dispatch a non-authenticate EXECUTE on a session not established.
     func testR8SignedPreHandshakeExecuteIs401() async throws {
         var f: [String] = []
         let responder = try await Peer(seed: seed, seedPolicy: policy, conformanceHandlers: true)
         let server = try Server(peer: responder, port: 0)
         await server.start()
         let port = await server.port
-        let s = try Listener.dial(port: port)
-        defer { s.close() }
+        let pid = await responder.localPeerID
         let c = try cap([echoGrant()])
-        func send(_ rid: String, _ bytes: [UInt8]) async throws -> (UInt64, String) {
+        func send(_ s: SessionChannel, _ rid: String, _ bytes: [UInt8]) async throws -> (UInt64, String) {
             _ = await onBlockingThread { s.writeFrame(bytes) }
-            guard let a = try await readRemote(s, within: 10, rid) else { return (0, "closed") }
+            guard let a = try await readRemote(s, within: 10, rid) else { return (0, "no frame") }
             if a.requestID != rid { f.append("R8 \(rid): uncorrelated (\(a.requestID))") }
             return (a.status ?? 0, a.status == 200 ? "" : (a.code ?? ""))
         }
-        check(&f, "R8", "pre-handshake, signed echo (own namespace)", try await send("r8-1", try echoEnvelope("r8-1", cap: c)), (401, "authentication_failed"))
-        check(&f, "R8", "pre-handshake, signed echo (relative uri)", try await send("r8-2", try echoEnvelope("r8-2", cap: c, uri: "system/validate/echo")), (401, "authentication_failed"))
-        // Q-5's invalid-path row and the foreign-namespace row still answer first.
-        check(&f, "R8", "pre-handshake, signed, /foo/… (Q-5 first)", try await send("r8-3", try echoEnvelope("r8-3", cap: c, uri: "/foo/system/validate/echo")), (400, "invalid_path"))
-        check(&f, "R8", "pre-handshake, signed, foreign namespace (address first)",
-              try await send("r8-4", try echoEnvelope("r8-4", cap: c, uri: "/" + other.peerID + "/system/validate/echo")), (400, "invalid_request"))
-        // Antecedent: the same connection, handshaken, serves the same signed request.
-        let hs = try await rawHandshake(s, as: x)
-        print("QR-ROW | R8 | raw handshake on the same connection | \(hs)")
-        if hs != 200 { f.append("R8 precondition: raw handshake answered \(hs)") }
-        check(&f, "R8", "after the handshake, signed echo (control)", try await send("r8-5", try echoEnvelope("r8-5", cap: c)), (200, ""))
+        let rows: [(String, String, [UInt8])] = [
+            ("pre-establishment, signed echo (own namespace)", "r8-1", try echoEnvelope("r8-1", cap: c)),
+            ("pre-establishment, signed echo (relative uri)", "r8-2", try echoEnvelope("r8-2", cap: c, uri: "system/validate/echo")),
+            ("pre-establishment, signed, /foo/…", "r8-3", try echoEnvelope("r8-3", cap: c, uri: "/foo/system/validate/echo")),
+            ("pre-establishment, signed, foreign namespace", "r8-4",
+             try echoEnvelope("r8-4", cap: c, uri: "/" + other.peerID + "/system/validate/echo")),
+        ]
+        for (what, rid, bytes) in rows {
+            let s = try await dialUnauthenticated(port: port, expecting: pid)
+            check(&f, "R8", what + " — the session ends, no frame", try await send(s, rid, bytes), (0, "no frame"))
+            s.close()
+        }
+        // Antecedent: a session that authenticates first serves the same signed request.
+        let s = try await dialUnauthenticated(port: port, expecting: pid)
+        let hs = try await rawAuthenticate(s, as: x)
+        print("QR-ROW | R8 | authenticate on the session | \(hs)")
+        if hs != 200 { f.append("R8 precondition: authenticate answered \(hs)") }
+        check(&f, "R8", "after authenticate, signed echo (control)", try await send(s, "r8-5", try echoEnvelope("r8-5", cap: c)), (200, ""))
+        s.close()
         await server.stop()
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }

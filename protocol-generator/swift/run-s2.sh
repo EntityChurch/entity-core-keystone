@@ -28,6 +28,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 355 -> 398 (2026-10-13, core 0.8.3.26 §4: the encrypted session replaces the plaintext
+# connection). +40 NEW: SessionKATTests 5 (session-vectors.json replayed from both roles, 37/37
+# fields), SessionLayerTests 17 (offer, flights, retry, malformed flight 1, aborts, lengths,
+# fresh ephemerals, §7.2 key check, transport, malformed messages, nonce 2^64-1, replay, (g)),
+# SessionConnectTests 18 (first frame, refused authenticate coded then closed, pipelining,
+# renew incl. the dead-entry mint and (h), not_session_author and the address table, audience,
+# symmetry both ways, close in both directions, truncation, nonce-order writes, declared bounds,
+# state keyed by session). +1 CallerPathTests.testHandlerDeclaringNothingServesNothing (S0: an
+# empty own grant serves nothing; green from the start — this peer was not fail-open). +1
+# TypeRegistryTests.testConnectTypesAreThe0_8_3_26Shapes (floor 54). REWRITTEN with the hello
+# request and the nonce gone: ConnectOrderTests 16 -> 17, HelloTimestampTests 8 -> 6 (DELETED
+# testRvOptionalListsAreTyped, testRvHalfOpenPingIs501), InitiatorHelloTests 6 -> 8; changed in
+# place: BindingTests, AddressFloorTests X3/X5e/X6/X10, OneFormTests (1)/(1b), HashFormatTests'
+# declaration rows, QReconciliation R8, InvalidPathPreAuth Q5 pre-est (inverted: no frame),
+# NonCanonicalECF/WellFormedness/DepthBound (driven on an established session, probe = renew),
+# ScopeAlgebra's read-site rows (inside the session).
 # RAISED 347 -> 355 (2026-10-13, landed 0.8.3.26's §6.2/§6.8 rulings): +9 Rev15Tests (R1 x2 a dead
 # policy entry still matches and grants nothing; R2 x2 a handler grant whose parent fails is
 # 403 permission_denied; R3 unregister at a non-handler path is 404 not_registered; R4 a mint
@@ -213,7 +229,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-355}"
+FLOOR="${SWIFT_TEST_FLOOR:-398}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

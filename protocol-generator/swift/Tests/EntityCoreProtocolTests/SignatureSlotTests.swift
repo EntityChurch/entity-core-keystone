@@ -81,7 +81,7 @@ final class SignatureSlotTests: XCTestCase {
         let params = try Model.make(type: "system/tree/put-request", fields: [("entity", try CBOR.decode(entity.bytes))])
         let exec = try Wire.buildExecute(requestID: rid, uri: "/" + local.peerID + "/system/tree", operation: "put",
                                          params: params, author: x.identityHash, capability: c.hash,
-                                         resourceTargets: [path])
+                                         resourceTargets: [path], audience: local.peerID)
         let inc = [try x.signatureEntity(target: exec.hash), x.peerEntity, local.peerEntity, c,
                    try local.signatureEntity(target: c.hash)]
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc))

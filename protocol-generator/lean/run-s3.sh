@@ -23,4 +23,4 @@ podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
   -v "$REPO_ROOT/ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release":/codec:z,ro \
   -e LD_LIBRARY_PATH=/codec -e SELFTEST_FLOOR="${SELFTEST_FLOOR:-}" \
   localhost/entity-core-keystone/lean-toolchain:latest \
-  bash -lc 'cd /work/protocol-generator/lean && lake build selftest && sh ./selftest-floor.sh .lake/build/bin/selftest'
+  bash -lc 'cd /work/protocol-generator/lean && lake build selftest && S=.lake/codec-seeds/release && { [ -f "$S/libentitycore_codec.so" ] || { echo "run-s3: ERROR the seeded test codec is not built: run ./build-seeded-codec.sh first" >&2; exit 2; }; } && LD_LIBRARY_PATH="$S:/codec" sh ./selftest-floor.sh .lake/build/bin/selftest'

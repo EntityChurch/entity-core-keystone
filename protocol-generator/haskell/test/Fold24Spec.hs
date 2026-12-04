@@ -53,7 +53,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
-import Network.Socket (Socket)
+
 import Test.Hspec
 
 import EntityCore.Capability
@@ -70,7 +70,7 @@ import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), derivePeerId, formatPeerId, inDeclaredForm)
-import EntityCore.Wire (makeExecute)
+import EntityCore.Wire (makeExecuteTo)
 
 import PeerHarness (dropPolicyEntries)
 import WireHarness
@@ -132,7 +132,7 @@ admitted a = case a of Answer 200 _ _ -> True; _ -> False
 
 -- ── wire drivers ─────────────────────────────────────────────────────────────
 
-mintOn :: Socket -> Identity -> Text -> Value -> IO Answer
+mintOn :: WConn -> Identity -> Text -> Value -> IO Answer
 mintOn sock who op g =
   let gs = [(VText "grants", VArray [g])]
       mk parent = case op of
@@ -227,7 +227,7 @@ chainDispatch parentGs childGs = withListeningPeer $ \_ port -> withConn port $ 
       root = tokenOf peerOwner mid Nothing parentGs
       child = tokenOf mid cl (Just (entHash root)) childGs
       params = makeEntity "system/capability/request" (VMap [(VText "grants", VArray [])])
-      exec = makeExecute "c" "system/capability" "request" params Nothing (idIdentityHash cl) (Just (entHash child))
+      exec = makeExecuteTo (Just (idPeerId peerOwner)) "c" "system/capability" "request" params Nothing (idIdentityHash cl) (Just (entHash child))
       ents = [idPeerEntity cl, signEntity cl exec, root, signEntity peerOwner root, child, signEntity mid child, idPeerEntity mid, idPeerEntity peerOwner]
   rxSend sock (encode (envelopeToCbor (Envelope exec [(entHash e, e) | e <- ents])))
 

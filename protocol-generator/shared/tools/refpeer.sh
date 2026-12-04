@@ -32,7 +32,11 @@
 #   existed. This file is SOURCED rather than inlined precisely so its body is exempt
 #   from that constraint -- but the three call-site lines above are not.
 #
-# ENV: RPORT (default PORT+1), REFPEER (default the pinned entity-peer).
+# ENV: RPORT (default PORT+1), REFPEER (default the pinned entity-peer),
+#      SESSION=1 (core 0.8.3.26 §4.0: the reference AND the validator run the encrypted
+#      session). One switch for both, because a session reference beside a plaintext
+#      validator, or the reverse, cannot talk and reads as a peer defect. It rides on
+#      REFPEER_FLAG so no harness needs a fourth anchor.
 
 RPORT="${RPORT:-$((${PORT:-7777} + 1))}"
 # The reference peer defaults to the one BESIDE the validator in use, never to the pinned
@@ -64,7 +68,9 @@ refpeer_start() {
     exit 3
   fi
   echo "refpeer: starting $REFPEER" >&2
-  "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access >/tmp/ref.out 2>"$REFPEER_LOG" &
+  _REF_SESSION=""
+  [ "${SESSION:-0}" = 1 ] && _REF_SESSION="-session"
+  "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access $_REF_SESSION >/tmp/ref.out 2>"$REFPEER_LOG" &
   REF_PID=$!
 }
 
@@ -86,6 +92,7 @@ refpeer_wait() {
   while [ "$r" -lt 100 ]; do
     if grep -q "Ready to accept connections" "$REFPEER_LOG" 2>/dev/null; then
       REFPEER_FLAG="-reference-peer 127.0.0.1:$RPORT"
+      [ "${SESSION:-0}" = 1 ] && REFPEER_FLAG="$REFPEER_FLAG -session"
       return 0
     fi
     if ! kill -0 "$REF_PID" 2>/dev/null; then

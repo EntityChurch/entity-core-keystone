@@ -23,7 +23,7 @@ opaque ed25519Sign (seed msg : @& ByteArray) : ByteArray
 (C-ABI `ec_ed25519_keygen`). The S3 peer mints its identity from this at boot.
 `IO` because it draws fresh randomness. Takes a scalar arg (ignored) rather than
 `Unit`: Lean erases a `Unit` extern arg, which breaks the C arg count and faults
-on an obj-returning IO extern — mirroring `Net.randomBytes`'s proven shape. -/
+on an obj-returning IO extern. -/
 @[extern "ec_lean_ed25519_keygen"]
 opaque ed25519Keygen (salt : UInt32) : IO ByteArray
 

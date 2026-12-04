@@ -44,6 +44,28 @@ def salvageRequestId (payload : ByteArray) : Option String :=
           | none => none
       | none => none
 
+/-- Whether a frame the strict decoder rejected is, read by the same salvage pass, an
+`authenticate` (root an EXECUTE on `system/protocol/connect`, operation `authenticate`).
+Before establishment that is the only frame a refusal may answer (§4.2, §4.11: the
+coded-frame obligation reaches `authenticate` and what is pipelined behind it); any
+other refused frame ends the session with no frame. Nothing else is read out of it. -/
+def salvageIsAuthenticate (payload : ByteArray) : Bool :=
+  match EntityCore.Codec.decodeSalvage payload with
+  | .error _ => false
+  | .ok v =>
+    match mapGet v "root" with
+    | some r =>
+      let isText (o : Option Value) (t : String) : Bool :=
+        match o with | some (.text x) => x == t | _ => false
+      match mapGet r "data" with
+      | some d => isText (mapGet r "type") "system/protocol/execute"
+                  && (match mapGet d "uri" with
+                      | some (.text u) => u == "system/protocol/connect" || u.endsWith "/system/protocol/connect"
+                      | _ => false)
+                  && isText (mapGet d "operation") "authenticate"
+      | none => false
+    | none => false
+
 /-- Parse a CBOR payload to an envelope (`none` on malformed bytes). Retained for
 callers with no error channel; the reader loop uses `envelopeOfPayloadE`, because a
 caller that discards the CAUSE cannot answer the code §4.11 assigns it. -/
@@ -152,7 +174,8 @@ nothing to name. An empty `ByteArray` would NOT do — that is a present field h
 hash that resolves to nothing, which §5.2 reads as an unresolvable capability rather
 than as its absence. -/
 def makeExecute (requestId uri operation : String) (params : Entity)
-    (author : ByteArray) (capability : Option ByteArray) (resource : Option Value := none) : Entity :=
+    (author : ByteArray) (capability : Option ByteArray) (resource : Option Value := none)
+    (audience : Option String := none) : Entity :=
   make "system/protocol/execute"
     (.map ([(.text "request_id", .text requestId),
             (.text "uri", .text uri),
@@ -160,6 +183,8 @@ def makeExecute (requestId uri operation : String) (params : Entity)
             (.text "params", toCbor params),
             (.text "author", .bytes author)]
            ++ (match capability with | some c => [(.text "capability", .bytes c)] | none => [])
-           ++ (match resource with | some r => [(.text "resource", r)] | none => [])))
+           ++ (match resource with | some r => [(.text "resource", r)] | none => [])
+           -- §3.2 (0.8.3.26): `audience`, the peer the request is for, required with author
+           ++ (match audience with | some a => [(.text "audience", .text a)] | none => [])))
 
 end EntityCore.Wire

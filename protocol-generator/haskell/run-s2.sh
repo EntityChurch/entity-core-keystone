@@ -211,7 +211,16 @@ run() {
 #         a marker 403 capability_denied -> 404 not_registered.
 #   693 = 2026-10-13, §4.4 (0.8.3.26) a dead entry's ttl_ms still sets the floor
 #         token's lifetime (its expires_at does not), +1 Rev15Spec R1 row.
-FLOOR="${HS_TEST_FLOOR:-693}"
+#   767 = 2026-10-13, the §4.0 session (0.8.3.26): +39 SessionSpec (the session
+#         layer, the known-answer replay from both roles), +23 SessionPeerSpec
+#         (§4.2a session author, audience, §4.7's eight checks, admission, §3.13),
+#         +9 LiveSessionSpec, +1 LiveSpec close row, +1 ServeBoundSpec S0 row, +1
+#         type-registry row (session-proof); ConnectOrderSpec rewritten for
+#         authenticate on the session; the hello/nonce rows DELETED with the
+#         plaintext exchange (PreEstPathSpec's five pre-establishment rows folded
+#         into one NO-frame row, the hello rows of HashTypeSpec, HelloTimestampSpec,
+#         OneFormSpec and BindingSpec).
+FLOOR="${HS_TEST_FLOOR:-767}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

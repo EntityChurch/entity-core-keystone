@@ -65,7 +65,8 @@ final class StoreHeldCapabilityTests: XCTestCase {
         let exec = try Wire.buildExecute(
             requestID: "s1-\(path)-\(includeCap)", uri: "/" + f.localPeerID + "/system/tree",
             operation: "get", params: params,
-            author: client.identityHash, capability: f.cap.hash, resourceTargets: [path])
+            author: client.identityHash, capability: f.cap.hash, resourceTargets: [path],
+            audience: f.localPeerID)
         let sig = try client.signatureEntity(target: exec.hash)
         var included: [BuiltEntity] = [sig, client.peerEntity]
         // The chain verifier reads a link's SIGNATURE from `included` only, so the store

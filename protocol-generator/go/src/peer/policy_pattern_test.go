@@ -35,7 +35,7 @@ func TestQ8PolicyPatternForms(t *testing.T) {
 	defer ln.Close()
 	me, _ := MakeIdentity(fixedSeed(0xF9))
 	x, _ := MakeIdentity(fixedSeed(0xFA))
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		t.Fatal(err)
 	}

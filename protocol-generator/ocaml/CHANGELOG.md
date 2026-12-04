@@ -3,6 +3,25 @@
 All notable changes to this peer. Spec-version tracked literally per keystone lifecycle
 (S5 §Version-pin). Format loosely follows Keep a Changelog.
 
+## [Unreleased] — core 0.8.3.26 §4: the encrypted session
+
+- **Every connection is the session (§4.0)**: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`
+  (X25519 + ML-KEM-768, ChaCha20-Poly1305, SHA-256). The Noise state machine is the codec
+  C-ABI's session surface, so **the core peer now links `libentitycore_codec`** (it was
+  FFI-free); the offer, flights, transport framing and every refusal are `src/session.ml`.
+  There is no plaintext mode and no flag for one.
+- The connect exchange is the responder's first frame (`hello` + `session-proof`) and the
+  initiator's `authenticate` with its proof over the handshake hash; `connect:renew`
+  delivers the current grant on a live session. The issued nonce, the `hello` request,
+  `compression`/`encryption` and the codes `invalid_nonce` / `connection_sequence_error`
+  are gone.
+- A session carries only its peer's frames (`401 not_session_author`); `audience` is
+  required with `author` (`400 invalid_request` when absent or not this peer). Either end
+  sends EXECUTEs once established (`Transport.dial` is the initiator). Close in both
+  directions (`503 session_closing`, `CLOSE`, a 30 s drain deadline).
+- Connection state is keyed by session (`system/connection/{peer_id}/{session}`); the type
+  floor is 54 (`system/protocol/connect/session-proof` added).
+
 ## [0.1.0-pre]
 
 **Tracks V7 ENTITY-CORE-PROTOCOL-V7 v7.72 head + v7.73 (§PR-8 + Amendment-1) closeout.**

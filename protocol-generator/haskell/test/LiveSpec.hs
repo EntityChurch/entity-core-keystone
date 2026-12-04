@@ -22,70 +22,42 @@ module LiveSpec (spec) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (bracket)
 import qualified Data.ByteString as BS
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Network.Socket
-import Network.Socket.ByteString (recv, sendAll)
 import System.Timeout (timeout)
 import Test.Hspec
 
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (OutboundResult (..), Peer (..), createPeer, newConn)
+import EntityCore.Peer (DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame)
 import EntityCore.SeedPolicy (SeedPolicy (..))
-import EntityCore.Transport (acceptLoop, listenOn, pendingCount, runWithConn, sendOverWithin)
-import EntityCore.Wire (envelopeOfFrame, frameHeader, frameOfEnvelope, makeExecute, makeResponse, maxFrame, parseFrameLength)
+import EntityCore.Session (newChannel, releaseOps, responderHandshake)
+import EntityCore.Transport (Dialed (..), acceptLoop, dialSession, listenOn, pendingCount, sendOverWithin, socketStream)
+import EntityCore.Wire (frameHeader, frameOfEnvelope, makeExecute, makeResponse, maxFrame)
 import PeerHarness (H (..), capFor, grantOf)
-import WireHarness (wireHandshakeAs)
+import WireHarness (Got (..), WConn, closeW, dialSessionRaw, mkWConn, readFrameW, sendCloseW, sendFrameRaw, wireHandshakeAs)
 
--- ── bounded socket helpers ────────────────────────────────────────────────────
+-- ── bounded session helpers ───────────────────────────────────────────────────
 
 bound :: Int
 bound = 5000000 -- 5 s: every wait in this module is under it
 
-data Got = GotEnv Envelope | GotEof | GotTimeout | GotGarbage
-  deriving (Show)
-
-recvExact :: Socket -> Int -> IO (Maybe BS.ByteString)
-recvExact sock n = go BS.empty
-  where
-    go acc
-      | BS.length acc >= n = pure (Just acc)
-      | otherwise = do
-          -- IOException ONLY: catching SomeException would swallow the 'timeout'
-          -- exception and report a stalled read as EOF (it did, and a plant survived).
-          r <- try (recv sock (n - BS.length acc)) :: IO (Either IOException BS.ByteString)
-          case r of
-            Right chunk | not (BS.null chunk) -> go (acc <> chunk)
-            _ -> pure Nothing
-
 -- | Read one frame within @us@ microseconds.
-readFrameT :: Int -> Socket -> IO Got
-readFrameT us sock = do
-  r <- timeout us $ do
-    mh <- recvExact sock 4
-    case mh of
-      Nothing -> pure GotEof
-      Just hdr -> do
-        mb <- recvExact sock (parseFrameLength hdr)
-        pure $ case mb of
-          Nothing -> GotEof
-          Just body -> either (const GotGarbage) GotEnv (envelopeOfFrame body)
-  pure (fromMaybe GotTimeout r)
+readFrameT :: Int -> WConn -> IO Got
+readFrameT = readFrameW
 
-sendEnv :: Socket -> Envelope -> IO ()
-sendEnv sock env = sendAll sock (frameOfEnvelope env)
+sendEnv :: WConn -> Envelope -> IO ()
+sendEnv w env = () <$ sendFrameRaw w (frameOfEnvelope env)
 
--- | Send that reports failure instead of throwing (a closed peer is an outcome).
-sendRaw :: Socket -> BS.ByteString -> IO Bool
-sendRaw sock bs = do
-  r <- timeout bound (try (sendAll sock bs) :: IO (Either IOException ()))
-  pure (maybe False (either (const False) (const True)) r)
+-- | Send raw frame-stream bytes; reports failure instead of throwing.
+sendRaw :: WConn -> BS.ByteString -> IO Bool
+sendRaw w bs = fromMaybe False <$> timeout bound (sendFrameRaw w bs)
 
 statusCode :: Envelope -> (Text, Int, Maybe Text)
 statusCode env =
@@ -101,33 +73,20 @@ statusCode env =
 ident :: Int -> Identity
 ident b = either error id (identityOfSeed (BS.replicate 32 (fromIntegral b)))
 
-dial :: Int -> IO Socket
-dial port = do
-  addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just "127.0.0.1") (Just (show port))
-  s <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
-  connect s (addrAddress addr)
-  pure s
-
--- | A --validate peer listening on loopback, a raw client socket to it, and an
--- 'H' (for minting caller capabilities the peer will honour).
---
--- The socket is ESTABLISHED first — a real hello + authenticate as the harness
--- client. Until Q-R R8 (2026-10-03) these rows sent their signed EXECUTEs on a
--- never-handshaken connection and asserted them SERVED, which is the defect R8
--- fixes (§4.2's third pre-authorization rule: 401 authentication_failed); the rows
--- are about §4.11 / §7a.1b, not about the handshake, so they are re-pointed at an
--- established connection rather than inverted.
-withLive :: (H -> Socket -> IO a) -> IO a
+-- | A --validate peer listening on loopback, a client SESSION to it (§4.0), and an
+-- 'H' (for minting caller capabilities the peer will honour). The session is
+-- ESTABLISHED first — an authenticate as the harness client.
+withLive :: (H -> WConn -> IO a) -> IO a
 withLive act = do
   p <- createPeer (BS.replicate 32 0x61) SeedPolicyStandard True
   c <- newConn
   let h = H p c (ident 0x61) (ident 0x62) c
   bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) ->
     bracket (forkIO (acceptLoop p ls)) killThread $ \_ ->
-      bracket (dial port) close $ \sock -> do
-        hs <- wireHandshakeAs (hClient h) sock
+      bracket (dialSessionRaw port) closeW $ \w -> do
+        hs <- wireHandshakeAs (hClient h) w
         if hs then pure () else expectationFailure "precondition: the handshake was refused"
-        act h sock
+        act h w
 
 -- | A signed, capability-carrying EXECUTE from the harness client.
 execEnv :: H -> Text -> Text -> Text -> Entity -> Envelope
@@ -188,7 +147,7 @@ reentryCred h =
 
 -- | Admit a dispatch-outbound and read the reentry EXECUTE it originates back at
 -- us — the request is then held IN FLIGHT until we answer. Answers its request_id.
-admitHeld :: H -> Socket -> Text -> [(Value, Value)] -> IO Text
+admitHeld :: H -> WConn -> Text -> [(Value, Value)] -> IO Text
 admitHeld h sock rid extra = do
   sendEnv sock (execEnv h rid "system/validate/dispatch-outbound" "dispatch" (outboundParams (reentryCred h ++ extra)))
   g <- readFrameT bound sock
@@ -197,44 +156,62 @@ admitHeld h sock rid extra = do
       pure (fromMaybe "" (textField (envRoot env) "request_id"))
     other -> expectationFailure ("precondition: expected the reentry EXECUTE, got " ++ show other) >> pure ""
 
-answer :: Socket -> Text -> IO ()
+answer :: WConn -> Text -> IO ()
 answer sock rid =
   sendEnv sock (Envelope (makeResponse rid 200 (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)]))) [])
 
 oversizeHeader :: BS.ByteString
 oversizeHeader = frameHeader (maxFrame + 1)
 
-expectRefusal :: Socket -> Int -> Text -> IO ()
+expectRefusal :: WConn -> Int -> Text -> IO ()
 expectRefusal sock st code = do
   g <- readFrameT bound sock
   case g of
     GotEnv env -> let (_, s, c) = statusCode env in (s, c) `shouldBe` (st, Just code)
     other -> expectationFailure ("expected a " ++ show st ++ " coded frame, got " ++ show other)
 
-expectEof :: Socket -> IO ()
+-- | The session closes: this side sees the other end's CLOSE (a graceful close,
+-- §4.0) or the transport's end.
+expectEof :: WConn -> IO ()
 expectEof sock = do
   g <- readFrameT 3000000 sock
   case g of
     GotEof -> pure ()
-    other -> expectationFailure ("expected the connection to close, got " ++ show other)
+    GotClose -> pure ()
+    other -> expectationFailure ("expected the session to close, got " ++ show other)
 
--- ── R-h transport rows: a runWithConn connection whose remote is a raw socket ──
+-- ── R-h transport rows: a dialled session whose remote the test drives ─────────
 
--- | A peer's connection seam (@runWithConn@) dialled to a raw test-side socket.
-withSeam :: (Socket -> (Maybe Word64 -> Envelope -> IO OutboundResult) -> IO Int -> IO a) -> IO a
+-- | A peer's session seam: the peer DIALS (§4.1, the initiator) a test-side
+-- responder that completes the key exchange, sends a genuine first frame and
+-- accepts the authenticate, then is driven frame by frame by the row.
+withSeam :: (WConn -> (Maybe Word64 -> Envelope -> IO OutboundResult) -> IO Int -> IO a) -> IO a
 withSeam act = do
   p <- createPeer (BS.replicate 32 0x71) SeedPolicyStandard False
+  remotePeer <- createPeer (BS.replicate 32 0x72) SeedPolicyStandard False
   bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) -> do
     accepted <- newEmptyMVar
-    _ <- forkIO (accept ls >>= putMVar accepted . fst)
-    csock <- dial port
+    _ <- forkIO $ do
+      (sock, _) <- accept ls
+      let st = socketStream sock
+      Right (sess, h) <- responderHandshake releaseOps st
+      ch <- newChannel sess st
+      let w = mkWConn sock ch h
+      first <- responderFirstFrame remotePeer h
+      sendEnv w first
+      g <- readFrameT bound w
+      case g of
+        GotEnv env -> sendEnv w (Envelope (makeResponse (fromMaybe "" (textField (envRoot env) "request_id")) 200 (makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.replicate 33 0))]))) [])
+        _ -> pure ()
+      putMVar accepted w
+    d <- dialSession p "127.0.0.1" port (DialPeer (peerLocal remotePeer))
     mremote <- timeout bound (takeMVar accepted)
-    case mremote of
-      Nothing -> expectationFailure "precondition: accept timed out" >> fail "accept"
-      Just remote ->
-        bracket (pure remote) close $ \_ -> do
-          (_, hdl) <- runWithConn p csock
-          act remote (sendOverWithin hdl) (pendingCount hdl)
+    case (d, mremote) of
+      (Right dialed, Just remote) ->
+        bracket (pure remote) closeW $ \_ ->
+          act remote (sendOverWithin (dHandle dialed)) (pendingCount (dHandle dialed))
+      (Left e, _) -> expectationFailure ("precondition: dial refused: " ++ e) >> fail "dial"
+      _ -> expectationFailure "precondition: accept timed out" >> fail "accept"
 
 reqTo :: Text -> Envelope
 reqTo rid =
@@ -278,13 +255,35 @@ spec = do
         expectRefusal sock 413 "payload_too_large"
         expectEof sock
 
-    it "(3) the TRUNCATED arm still closes, even with a request in flight -> 400 invalid_request, then close" $
+    -- §4.0 (0.8.3.26): a CLOSE that is not on a frame boundary is a malformed
+    -- message — the session ends with NO byte, whatever is in flight (nothing the
+    -- receiver could send would be authenticated as an answer). The plaintext
+    -- transport's coded 400 for a truncated frame has no session analogue.
+    it "(3) a CLOSE inside a frame ends the session with no byte, even with a request in flight" $
       withLive $ \h sock -> do
         _ <- admitHeld h sock "held" []
         _ <- sendRaw sock (frameHeader 100 <> BS.replicate 10 0)
-        shutdown sock ShutdownSend
-        expectRefusal sock 400 "invalid_request"
-        expectEof sock
+        sendCloseW sock
+        g <- readFrameT 3000000 sock
+        case g of
+          GotEof -> pure ()
+          other -> expectationFailure ("expected the session to end with no byte, got " ++ show other)
+
+  describe "§4.0 close: the other end's CLOSE" $
+    -- PLANT C1: resolve outstanding requests as broken (connection_broken) at the
+    -- other end's CLOSE instead of not-admitted.
+    it "(C1) the client CLOSEs while the peer's reentry EXECUTE is outstanding at it -> that request was not admitted: dispatch-outbound 503 session_closing, then the peer's CLOSE" $
+      withLive $ \h sock -> do
+        _ <- admitHeld h sock "held" []
+        sendCloseW sock
+        g <- readFrameT bound sock
+        case g of
+          GotEnv env -> let (rid, st, code) = statusCode env in (rid, st, code) `shouldBe` ("held", 503, Just "session_closing")
+          other -> expectationFailure ("expected 503 session_closing, got " ++ show other)
+        g2 <- readFrameT bound sock
+        case g2 of
+          GotClose -> pure ()
+          other -> expectationFailure ("expected the peer's CLOSE, got " ++ show other)
 
   describe "R-h: deadline_ms is a PER-REQUEST timer at the request layer (§7a.1b, §6.11(c))" $ do
     -- PLANT H1: ignore the deadline in outboundWithin (wait for reply/close only).
@@ -303,7 +302,7 @@ spec = do
     -- seam-absent OutUnavailable (503 service_unavailable). PLANT X10p: fold the two.
     it "(X10) a call whose remote closes before answering -> OutBroken, and its pending entry is gone" $
       withSeam $ \remote send pendingN -> do
-        _ <- forkIO (threadDelay 100000 >> close remote)
+        _ <- forkIO (threadDelay 100000 >> closeW remote)
         r <- timeout bound (send Nothing (reqTo "closed"))
         fmap isBroken r `shouldBe` Just True
         pendingN `shouldReturn` 0

@@ -15,6 +15,10 @@
                            convention the Go entity-peer --name + peer-manager use).
                            Without --name a fresh per-boot keypair is minted.
 
+  Every accepted connection is an encrypted session (core 0.8.3.26 §4.0): the key
+  exchange, then the responder's first frame, then `authenticate`. There is no plaintext
+  mode and no flag selecting one.
+
   A single `LISTENING …` line on stdout signals readiness (run-s4 greps it).
 -/
 import EntityCore.Transport

@@ -43,7 +43,7 @@ import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
 import EntityCore.PeerId (parsePeerId)
-import EntityCore.Wire (makeExecute)
+import EntityCore.Wire (makeConnectExecute, makeExecute)
 
 import Fold24Spec
   ( admitted
@@ -85,52 +85,40 @@ inv = Answer 400 "invalid_request" "pp"
 ukA :: Text -> Answer
 ukA = Answer 400 "unsupported_key_type"
 
--- | A hello on a fresh connection whose @peer_id@ is @pid@ (signed by no one: hello
--- is pre-authorized); every other field valid.
-helloPid :: Text -> IO Answer
-helloPid pid = withListeningPeer $ \_ port -> withConn port $ \s -> rxSend s (helloFramePid "h" pid)
-
-helloFramePid :: Text -> Text -> BS.ByteString
-helloFramePid rid pid =
-  let me = helloIdentity
-      params =
+-- | An authenticate (0.8.3.26: the hello request is gone, §4.1) on a fresh session
+-- by 'helloIdentity' — its own key, its session proof over this session's h,
+-- signed — whose @peer_id@ (and the proof's) is @pid@; request_id @rid@.
+authFramePid :: BS.ByteString -> Text -> Text -> BS.ByteString
+authFramePid h rid pid =
+  let cl = helloIdentity
+      auth =
         makeEntity
-          "system/protocol/connect/hello"
+          "system/protocol/connect/authenticate"
           ( VMap
-              [ (VText "peer_id", VText pid)
-              , (VText "nonce", VBytes (BS.replicate 32 0x5a))
+              [ (VText "public_key", VBytes (idPublicKey cl))
+              , (VText "key_type", VText "ed25519")
+              , (VText "peer_id", VText pid)
               , (VText "protocols", VArray [VText "entity-core/1.0"])
               , (VText "timestamp", VUInt 1700000000000)
               , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
               , (VText "key_types", VArray [VText "ed25519"])
               ]
           )
-      exec = makeExecute rid "system/protocol/connect" "hello" params Nothing (idIdentityHash me) Nothing
-   in encode (envelopeToCbor (Envelope exec []))
-
--- | A real hello as 'helloIdentity', then an authenticate SIGNED by it (its own
--- 32-byte key, key_type ed25519, the issued nonce) whose @peer_id@ is @pid@.
-authPid :: Text -> IO Answer
-authPid pid = withListeningPeer $ \_ port -> withConn port $ \s -> do
-  h <- rxSendEnv s (helloAs helloIdentity "a-hello" [])
-  let cl = helloIdentity
-      nonce = maybe BS.empty id $ do
-        env <- h
-        res <- field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
-        bytesField res "nonce"
-      auth =
+      proof =
         makeEntity
-          "primitive/any"
-          ( VMap
-              [ (VText "public_key", VBytes (idPublicKey cl))
-              , (VText "key_type", VText "ed25519")
-              , (VText "nonce", VBytes nonce)
-              , (VText "peer_id", VText pid)
-              ]
-          )
-      exec = makeExecute "a" "system/protocol/connect" "authenticate" auth Nothing (idIdentityHash cl) Nothing
-      sg = signEntity cl auth
-  rxSend s (encode (envelopeToCbor (Envelope exec [(idIdentityHash cl, idPeerEntity cl), (entHash sg, sg)])))
+          "system/protocol/connect/session-proof"
+          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText pid), (VText "binding", VBytes h)])
+      sg = signEntity cl proof
+      exec = makeConnectExecute rid "authenticate" auth
+   in encode (envelopeToCbor (Envelope exec [(idIdentityHash cl, idPeerEntity cl), (entHash proof, proof), (entHash sg, sg)]))
+
+-- | 'authFramePid' on a fresh session, request_id "h" (the old hello rows).
+helloPid :: Text -> IO Answer
+helloPid pid = withListeningPeer $ \_ port -> withConn port $ \s -> rxSend s (authFramePid (wBinding s) "h" pid)
+
+-- | 'authFramePid' on a fresh session, request_id "a".
+authPid :: Text -> IO Answer
+authPid pid = withListeningPeer $ \_ port -> withConn port $ \s -> rxSend s (authFramePid (wBinding s) "a" pid)
 
 foreignId :: Text
 foreignId = idPeerId (either error id (identityOfSeed (BS.replicate 32 0x33)))
@@ -218,7 +206,7 @@ spec = describe "post-0.8.3.24 proposal rev 1 (SWEEP-RECIPE-0.8.3.24-to-proposal
       b <- helloPid trunc
       (a, b) `shouldBe` (Answer 400 "invalid_request" "h", Answer 400 "invalid_request" "h")
 
-    it "X6e authenticate (signed, valid nonce) with peer_id = Base58(01 00 ‖ 33 B) -> 400 unsupported_key_type (control: own id -> 200)" $ do
+    it "X6e authenticate (signed proof) with peer_id = Base58(01 00 ‖ 33 B) -> 400 unsupported_key_type (control: own id -> 200)" $ do
       a <- authPid ed33
       b <- authPid (idPeerId helloIdentity)
       (a, b) `shouldBe` (ukA "a", Answer 200 "" "a")
@@ -262,10 +250,12 @@ spec = describe "post-0.8.3.24 proposal rev 1 (SWEEP-RECIPE-0.8.3.24-to-proposal
       established False [wideG] "/foo/system/tree" `shouldReturn` (True, Answer 400 "invalid_path" "x2")
 
   describe "X-3 the pre-establishment gate canonicalizes first" $
-    it "X3a before the handshake a RELATIVE own-namespace EXECUTE -> 401 authentication_failed, not invalid_path (control: /foo/... -> 400 invalid_path)" $ do
+    -- INVERTED (0.8.3.26 §4.2): before establishment anything but authenticate ends
+    -- the session with NO frame, whatever its path.
+    it "X3a before the handshake a RELATIVE own-namespace EXECUTE, and /foo/... -> NO frame (§4.2)" $ do
       a <- preHandshake "system/tree"
       b <- preHandshake "/foo/system/tree"
-      (a, b) `shouldBe` (Answer 401 "authentication_failed" "x3", Answer 400 "invalid_path" "x3")
+      (a, b) `shouldBe` (NoFrame, NoFrame)
 
   it "fixtures: FE and F0 decode; FE is >= 46 Base58 chars" $
     (either (const False) (const True) (parsePeerId (TE.encodeUtf8 fe)), either (const False) (const True) (parsePeerId (TE.encodeUtf8 f0)), T.length fe >= 46)

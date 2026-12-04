@@ -237,7 +237,34 @@
 #         `r14ExpiryCases` (its token expired inside the skew window, which rule 2 now refuses;
 #         expiry is read at an advanced clock, 3 rows -> 5). RED first: 1324 pass · 25 fail of
 #         1349 against the revision-14 tree. PROOF_FLOOR 48 unchanged (no proof touched).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1349}"
+#   1511 = 1349 + 4 + 158, THE ENCRYPTED SESSION (core 0.8.3.26 §4; 2026-10-13,
+#         output/scratch/session-m1-brief.md). The plaintext connection is DELETED and every
+#         row that drove it was re-shaped onto the session, net +4 (1353): the hello/nonce
+#         rows of R-i, R-f′, R-m, R-u, R-v, X-5, X-6 now drive `authenticate` (§4.7 steps
+#         3–7, then §4.6 steps 1–3 by session proof), every socket row runs inside a real
+#         session (`loopPair`, `estSession`), the pre-establishment rows assert "no frame,
+#         session ended" (§4.2), and R-x / P-6 / P-7 frames are `connect:renew`. Re-pinned,
+#         not counted: an unsigned authenticate with a non-admitted peer_id form is 400
+#         unsupported_key_type (step 7 now precedes the signature). ADDED `sessCases` 158:
+#         S0 4 (an empty own grant serves nothing) · KAT 40 (session-vectors.json from both
+#         roles: 40/40) · S1 50 (offer codec 27, lengths/ephemerals/M2 tamper 6, flights over
+#         the real responder 7, transport 10) + 1 wire · S2 28 (first frame and §4.7's eight
+#         checks 14, authenticate + pipelining, 409, 501, renew, a refused authenticate
+#         discards what was pipelined, the initiator's grant; renew under a live and a DEAD
+#         entry, 429; the connection path in each §1.4 spelling) · S4 15 (not_session_author and its order, audience, a response that
+#         answers nothing, the dial naming its peer, EXECUTEs both ways on one session) · S5 6
+#         (503 session_closing, not admitted at the other end's CLOSE, truncated →
+#         connection_broken, drain before CLOSE, read-and-discard after it) · S6 9 (the
+#         54-type floor, the 4.7 connect types and this peer's render of their hashes,
+#         connection state keyed by session) · §4.10 (e)–(h) 5. The KAT rows need the
+#         TEST-ONLY seeded codec (build-seeded-codec.sh). Plants in a scratch copy (each
+#         reddened its rows): an empty own grant read as no ceiling (S0 3 + R-c), the
+#         session binding skipped (R-f′ §4.6 ×3), not_session_author skipped (S4 ×3), CLOSE
+#         without draining (S5 drain), the initiator's binding check skipped (S2 §4.7 (5)).
+#         Not caught, and not observable: the responder's own M1-length check removed (the
+#         codec refuses the M1 too, so the wire answer — close, no byte — is the same).
+#         PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1511}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

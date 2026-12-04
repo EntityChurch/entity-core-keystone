@@ -45,6 +45,8 @@ esac
 PROJ=/work/protocol-generator/ocaml
 cd "$PROJ"
 eval "$(opam env --switch=ec-ocaml)"
+# The peer links libentitycore_codec for the session layer (core §4.0).
+. "$PROJ/codec-env.sh"
 
 if [ "${NOBUILD:-0}" != "1" ]; then
   dune build

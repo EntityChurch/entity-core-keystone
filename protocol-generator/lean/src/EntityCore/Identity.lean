@@ -71,7 +71,7 @@ def parsePeerId (pid : String) : Option (Nat × Nat × ByteArray) :=
 /-- §4.7 step 4's "a `peer_id` that does not decode" is §7.4 `decode_peer_id`, exactly:
 not Base58, a malformed varint, or an empty digest. It does NOT check the form — a value
 that decodes in a form §1.5 does not admit, a WRONG DIGEST LENGTH included, is a key-type
-fact: step 7 at `hello`, §4.6 step 3's place at `authenticate`, `400 unsupported_key_type`
+fact: `authenticate`'s §4.7 step 7, `400 unsupported_key_type`
 (post-0.8.3.24 proposal rev 1, X-6; its §4.7 step-4 edit). Until 2026-10-05 an Ed25519
 (`0x01`, allocated hash_type) id with a digest other than 32 bytes did not decode here and
 was answered `400 invalid_request`, on §1.2's Status paragraph (*"a digest of the wrong

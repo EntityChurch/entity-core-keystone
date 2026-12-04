@@ -1,6 +1,6 @@
 package peer
 
-// typedefs.go — the V7 §9.5 core type-registry floor (53 types).
+// typedefs.go — the §9.5 core type-registry floor (54 types, core 0.8.3.26).
 //
 // CLEAN-ROOM: the type definitions below are an in-code MODEL rendered through
 // the peer's own S2 codec; the served entity's content_hash is computed by our
@@ -150,7 +150,7 @@ var (
 	spTypeName     = fref("system/type/name")
 )
 
-// coreTypeDefs is the V7 §9.5 core type floor (53 definitions).
+// coreTypeDefs is the §9.5 core type floor (54 definitions, core 0.8.3.26).
 func coreTypeDefs() []typeDef {
 	return []typeDef{
 		// primitives (8)
@@ -198,22 +198,33 @@ func coreTypeDefs() []typeDef {
 			f("target", fref("system/hash")),
 		),
 
-		// protocol surface (6)
+		// protocol surface (7)
+		// The three connect types, rendered from ENTITY-NATIVE-TYPE-SYSTEM 4.7 §9.2,
+		// §9.3 and its session-proof paragraph (core 0.8.3.26 §3.8): the challenge field,
+		// `compression` and `encryption` are gone; `hello` gains `skew_ms`;
+		// `authenticate` carries the declarations and `grant`.
 		def("system/protocol/connect/authenticate").withFields(
-			f("key_type", fref("primitive/string")),
-			f("nonce", fref("primitive/bytes")),
 			f("peer_id", fref("system/peer-id")),
 			f("public_key", fref("primitive/bytes")),
-		),
-		def("system/protocol/connect/hello").withFields(
+			f("key_type", fref("primitive/string")),
 			f("protocols", farray(spString)),
-			f("nonce", fref("primitive/bytes")),
-			f("peer_id", fref("system/peer-id")),
 			f("timestamp", fref("primitive/uint")),
-			f("compression", opt(farray(spString))),
-			f("encryption", opt(farray(spString))),
 			f("hash_formats", opt(farray(spString))),
 			f("key_types", opt(farray(spString))),
+			f("grant", opt(fref("system/capability/grant"))),
+		),
+		def("system/protocol/connect/hello").withFields(
+			f("peer_id", fref("system/peer-id")),
+			f("protocols", farray(spString)),
+			f("timestamp", fref("primitive/uint")),
+			f("hash_formats", opt(farray(spString))),
+			f("key_types", opt(farray(spString))),
+			f("skew_ms", opt(fref("primitive/uint"))),
+		),
+		def("system/protocol/connect/session-proof").withFields(
+			f("role", fref("primitive/string")),
+			f("peer_id", fref("system/peer-id")),
+			f("binding", fref("primitive/bytes")),
 		),
 		def("system/protocol/error").withFields(
 			f("code", fref("primitive/string")),

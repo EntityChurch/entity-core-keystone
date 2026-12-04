@@ -1,7 +1,7 @@
 // Peer.swift — L1–L4 peer machinery: handlers, dispatch chain, bootstrap, §6.9a.
 //
-// CONCURRENCY MODEL (the Swift idiom probe). `Peer` is an `actor`: identity, the
-// nonce table, and per-connection session state are actor-isolated. The `Store`
+// CONCURRENCY MODEL (the Swift idiom probe). `Peer` is an `actor`: identity and
+// per-session state are actor-isolated. The `Store`
 // is its own actor (§7b data-race-free). `async/await` carries all I/O; the
 // transport (Transport.swift) drives `dispatch` and reentry. This actor/structured-
 // concurrency model is genuinely distinct from all six prior peers (C# Tasks, TS
@@ -19,15 +19,23 @@ import struct Foundation.Data
 import Glibc
 #endif
 
-/// Per-connection session state (§4.1/§4.2). Lives on the Peer actor.
+/// Per-session state (§4.1/§4.2, §3.13: keyed by session, not by peer — two peers MAY hold
+/// more than one session). Lives on the Peer actor, keyed by the transport's session id.
 final class Session: @unchecked Sendable {
-    var helloReceived = false
+    /// This end's role in the key exchange.
+    var role: Connection.Role = .responder
+    /// The session's binding `h` (§4.0 *Keys*); `nil` for a session no key exchange produced,
+    /// which can bind no proof and therefore never establishes.
+    var binding: [UInt8]?
+    /// §4.2: the responder accepted `authenticate`.
     var established = false
-    /// The nonce this peer issued in its hello response (§4.6 nonce-echo).
-    var issuedNonce: [UInt8]?
-    /// The remote's authenticated identity hash, set at authenticate.
+    /// The remote's authenticated identity hash and peer-id (§4.6 / §4.7).
     var remoteIdentityHash: [UInt8]?
     var remotePeerID: String?
+    /// The initiator's `grant` for this peer (§4.4: `authenticate` MAY carry it), and the
+    /// entities its token rides with.
+    var remoteGrantToken: [UInt8]?
+    var remoteGrantIncluded: [HashKey: Entity] = [:]
 }
 
 /// The outbound-dispatch closure a handler uses to originate an EXECUTE over the
@@ -64,17 +72,22 @@ public final class HandlerContext: @unchecked Sendable {
     /// third surface). `nil` = no caller capability, or an internal context, which reads
     /// the local frame.
     public let callerFrame: String?
-    /// §6.13b: originate an outbound EXECUTE back over the inbound connection.
+    /// §6.13b: originate an outbound EXECUTE back over the inbound session.
     public let outbound: OutboundDispatch?
+    /// The peer on the other end of the session this request arrived on — the `audience` of
+    /// any EXECUTE `outbound` sends (§3.2 0.8.3.26). `nil` for an internal context.
+    public let sessionPeerID: String?
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
-         serveBound: [Capability.GrantEntry]?, callerFrame: String? = nil, outbound: OutboundDispatch?) {
+         serveBound: [Capability.GrantEntry]?, callerFrame: String? = nil, outbound: OutboundDispatch?,
+         sessionPeerID: String? = nil) {
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
         self.handlerGrant = handlerGrant; self.serveBound = serveBound
         self.callerFrame = callerFrame; self.outbound = outbound
+        self.sessionPeerID = sessionPeerID
     }
 }
 
@@ -84,7 +97,7 @@ public actor Peer {
     let seedPolicy: SeedPolicy
     let conformanceHandlers: Bool
 
-    /// per-Session nonce-and-identity state; keyed by an opaque connection id.
+    /// Per-session state (§3.13), keyed by the transport's session id.
     private var sessions: [Int: Session] = [:]
 
     /// Side-channel for a handler to attach result-side `included` entities (the
@@ -123,7 +136,7 @@ public actor Peer {
 
     private func bootstrap() async throws {
         let p = identity.peerID
-        // §6.9 step 2/3: publish core types at system/type/* (S3 seed; S4 full 53).
+        // §6.9 step 2/3: publish core types at system/type/* (the §9.5 floor, 54).
         try await TypeRegistry.publish(into: store, localPeerID: p)
         // Bind our own system/peer entity (identity surface).
         await store.bind(path: "/" + p + "/system/peer/" + Hex.encode(identity.identityHash), identity.peerEntity.entity)
@@ -136,7 +149,7 @@ public actor Peer {
             ("system/handler", "Handlers", ["register", "unregister"]),
             ("system/type", "Type", ["validate"]),
             ("system/capability", "Capability", ["request", "delegate", "revoke", "configure"]),
-            ("system/protocol/connect", "Connect", ["hello", "authenticate"]),
+            ("system/protocol/connect", "Connect", ["authenticate", "renew"]),
         ]
         for h in bootstrapHandlers {
             try await installHandler(pattern: h.pattern, name: h.name, operations: h.ops)
@@ -295,30 +308,81 @@ public actor Peer {
 
     // MARK: - Session lifecycle
 
+    /// The session's state, created on first use. A session no key exchange opened has no
+    /// binding and cannot establish.
     func session(_ id: Int) -> Session {
         if let s = sessions[id] { return s }
         let s = Session(); sessions[id] = s; return s
     }
     func dropSession(_ id: Int) { sessions.removeValue(forKey: id) }
 
-    /// The INITIATOR's half of establishment (Q-R R8): `PeerClient.connect` completed §4.1
-    /// legs 1–2 on `id` as the dialer, so the connection carries both identities and an
-    /// EXECUTE the responder originates back on it (§6.11 reentry, the B-role) is not
-    /// pre-handshake. Never called by the responder path, which establishes in
-    /// `authenticate`.
-    func markInitiatorEstablished(_ id: Int, remotePeerID: String) {
-        let s = session(id)
-        s.established = true
-        s.remotePeerID = remotePeerID
+    /// A key exchange completed on session `id` with binding `h` (§4.0).
+    func openSession(_ id: Int, binding: [UInt8], role: Connection.Role) {
+        let s = Session()
+        s.binding = binding
+        s.role = role
+        sessions[id] = s
     }
 
-    /// A fresh connection id for an initiator connection. Negative, so it can never collide
-    /// with a `Server`'s accepted ids; one per dial, so two clients sharing a serve peer do
-    /// not share (or tear down) one session — they all used `-1` until 2026-10-03.
+    func isEstablished(_ id: Int) -> Bool { sessions[id]?.established ?? false }
+
+    /// The INITIATOR's half of establishment: its `authenticate` answered 200, after it had
+    /// authenticated the responder from the first frame (§4.7). From here an EXECUTE the
+    /// responder sends on the session is served like any other (§4.1 symmetry).
+    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8]) {
+        let s = session(id)
+        s.role = .initiator
+        s.established = true
+        s.remotePeerID = remotePeerID
+        s.remoteIdentityHash = remoteIdentityHash
+    }
+
+    /// A fresh session id for an initiator session. Negative, so it can never collide with a
+    /// `Server`'s accepted ids; one per dial.
     private var nextInitiatorConnID = -1
     func allocateInitiatorConnID() -> Int {
         defer { nextInitiatorConnID -= 1 }
         return nextInitiatorConnID
+    }
+
+    /// §4.10(h): handshakes begun per second (all sources), `connect:renew` included. A
+    /// sliding one-second window over `SessionBounds.maxHandshakesPerSecond`.
+    private var handshakeTimes: [UInt64] = []
+    func admitHandshake(now: UInt64 = nowMillis()) -> Bool {
+        handshakeTimes.removeAll { $0 + 1000 <= now }
+        guard handshakeTimes.count < handshakeRateLimit else { return false }
+        handshakeTimes.append(now)
+        return true
+    }
+    /// The (h) bound in force (tests lower it).
+    var handshakeRateLimit = SessionBounds.maxHandshakesPerSecond
+    func setHandshakeRateLimit(_ n: Int) { handshakeRateLimit = n }
+
+    /// The responder's skew `S` (§5.5), declared in its `hello` as `skew_ms`.
+    nonisolated var skewMs: UInt64 { Capability.SKEW_S_MS }
+
+    /// The responder's first frame (§4.1, §4.4): root its `hello` (§3.8), `included` its
+    /// `system/peer`, its `session-proof` (`role: "responder"`, `binding: h`) and the signature
+    /// over that proof — all under ECFv1-SHA-256 (§4.5a items 1a, 1b).
+    func responderFirstFrame(binding: [UInt8]) throws -> [UInt8] {
+        let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
+            ("peer_id", .text(localPeerID)),
+            ("protocols", .array([.text("entity-core/1.0")])),
+            ("timestamp", .uint(nowMillis())),
+            ("hash_formats", .array([.text("ecfv1-sha256")])),
+            ("key_types", .array([.text("ed25519")])),
+            ("skew_ms", .uint(skewMs)),
+        ])
+        let proof = try Peer.sessionProof(role: "responder", peerID: localPeerID, binding: binding)
+        let sig = try identity.signatureEntity(target: proof.hash)
+        return try Wire.encodeEnvelope(root: hello, included: [identity.peerEntity, proof, sig])
+    }
+
+    /// A `system/protocol/connect/session-proof` (§3.8, §4.6).
+    static func sessionProof(role: String, peerID: String, binding: [UInt8]) throws(CodecError) -> BuiltEntity {
+        try Model.make(type: "system/protocol/connect/session-proof", fields: [
+            ("role", .text(role)), ("peer_id", .text(peerID)), ("binding", .bytes(binding)),
+        ])
     }
 
     // MARK: - Dispatch chain (§6.5)
@@ -329,6 +393,9 @@ public actor Peer {
     public struct DispatchResult: Sendable {
         public let response: BuiltEntity
         public let included: [BuiltEntity]
+        /// End the session with NO frame (§4.2 0.8.3.26: before establishment anything but
+        /// `authenticate` "ends the session with no frame"). `response` is not sent.
+        public var endSession: Bool = false
     }
 
     /// Process an inbound envelope on connection `connID`. `outbound` is the §6.13b
@@ -336,11 +403,25 @@ public actor Peer {
     /// same connection). EXECUTE_RESPONSE roots are routed by the transport (demux),
     /// not here — this handles EXECUTE roots.
     public func dispatch(_ env: Envelope, connID: Int, outbound: OutboundDispatch?) async -> DispatchResult {
+        // §4.2 / §6.5 (0.8.3.26): on a session not established, only `authenticate` (and what
+        // is pipelined behind it, which the transport reads only once it is decided) reaches
+        // the connection handler; anything else ends the session with no frame.
+        let sess = session(connID)
+        if !sess.established, !Peer.isAuthenticate(env) {
+            return DispatchResult(response: fallbackError(), included: [], endSession: true)
+        }
         pendingIncluded = []
         let response = await dispatchInner(env, connID: connID, outbound: outbound)
         let included = pendingIncluded
         pendingIncluded = []
         return DispatchResult(response: response, included: included)
+    }
+
+    /// An EXECUTE naming `system/protocol/connect:authenticate`.
+    static func isAuthenticate(_ env: Envelope) -> Bool {
+        let d = env.root.data
+        return env.root.type == Wire.executeType && isConnectURI(d.textAt("uri") ?? "")
+            && d.textAt("operation") == "authenticate"
     }
 
     private func dispatchInner(_ env: Envelope, connID: Int, outbound: OutboundDispatch?) async -> BuiltEntity {
@@ -367,66 +448,47 @@ public actor Peer {
         // something depended on the key — is DELETED with S-9. A carried entity of any type
         // is the request's view and decides nothing about who its author is.)
         let sess = session(connID)
-        let establishedAtEntry = sess.established
 
-        // Connection pre-authorization (§4.2): system/protocol/connect is the sole
-        // pre-authorized path, in ANY connection state; no author/capability required.
-        // Every connect EXECUTE goes to the connect handler, established or not: §4.7's
-        // refusal order (R-f′) puts the unimplemented-operation 501 (step 2) BEFORE
-        // the state refusals (step 3), so the established-state answers — 409 for a
-        // second hello, 401 invalid_nonce for a replayed authenticate (RT-6) — are
-        // the handler's step 3, not a dispatcher pre-emption that would shadow step 2.
+        // The session's own operations (§4.2, §4.2a): system/protocol/connect carries no author
+        // and no capability. §4.7's refusal order runs in the connection handler — 501 for an
+        // unimplemented operation (step 2) before the state refusals (step 3).
         if isConnectPath(uri) {
             return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess)
         }
 
-        // §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
-        // to sit below the verdict, so a pre-establishment EXECUTE naming a FOREIGN
-        // namespace took the 401 an unauthenticated request takes. §4.7's own reason: "a
-        // 401 directs the caller to authenticate and retry, and for a foreign-namespace
-        // address that retry cannot succeed at any authentication state — so the 401 names
-        // a remedy that does not exist." §6.5 step 3 calls it "a gate, not an ordering
-        // preference" and §1.4 makes the downstream permission check unreachable here.
+        // §6.5's address gate, evaluated before session authorship and before verification
+        // (§4.7 *Address is evaluated before authentication*): a path that, canonicalized,
+        // fails validate_absolute_path is 400 invalid_path; a foreign namespace, or an
+        // `audience` that is not the local peer, is 400 invalid_request. Nothing here reads the
+        // signature, the capability or the session.
         let canonURI = Capability.canonicalize(uri, frame: localPeerID)
         let targetPeer = Capability.extractPeer(canonURI, localPeerID: localPeerID)
-        // §1.4 dispatch_path: the canonical uri must pass the WHOLE validate_absolute_path.
-        // A path that fails it names NO peer — not `foo` in `/foo/…`, not the `neverMatch`
-        // a `./…`, `../…` or `*/…` uri canonicalizes to, not a first segment that decodes as
-        // a peer-id in a form §1.5 does not admit (0.8.3.21) — so it is not a foreign
-        // namespace either: it is refused 400 invalid_path just below, in every connection
-        // state (X-2). Until the M1
-        // reconciliation (2026-10-02) only the form arm ran here, and `extract_peer`
-        // reads a non-peer-id first segment as the LOCAL peer, so `/foo/system/tree` and
-        // `./system/tree` walked on to resolution and answered 404 handler_not_found.
         let pathValid = Capability.validateAbsolutePath(canonURI)
-        // §6.5's address gate, IN EVERY CONNECTION STATE (post-0.8.3.24 proposal rev 1, X-2:
-        // "The address precedes verification in every connection state [MUST]"; X-3: the
-        // canonicalize step above sits ahead of both states, so a RELATIVE own-namespace
-        // request before the handshake is 401, never invalid_path). A path failing
-        // validate_absolute_path is 400 invalid_path, then a foreign namespace is 400
-        // invalid_request — before the established/not-established fork, before
-        // verify_request. Nothing here reads the signature, the capability or the state.
-        // BEFORE (P-5 / M1 reconciliation R1): on an ESTABLISHED connection verify_request ran
-        // first, so an invalid path with a bad signature, or with no authority, answered 401
-        // (X2c red on this peer); the foreign-namespace row was already ahead of verification.
         if !pathValid {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
         }
         if targetPeer != localPeerID {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
+        // §3.2 (0.8.3.26): `audience` names the peer the request is for and is REQUIRED on every
+        // EXECUTE that carries `author`. A present `audience` that is not the local peer — and,
+        // where `author` is present, an absent one (it names no peer, so it is not the local
+        // peer) — is refused here.
+        let audience = root.data.mapValue("audience")
+        if let a = audience, a.textValue != localPeerID {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
+        if audience == nil, root.data.mapValue("author") != nil {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
+        }
 
-        // §4.2's third pre-authorization rule; §4.7's 0.8.2.5 note (Q-R R8, 2026-10-03): a
-        // non-connect EXECUTE on a connection whose handshake never completed carries no
-        // VERIFIED signer — the connection has no authenticated identity to bind one to — so
-        // it is auth-class: 401 authentication_failed, whatever it carries. After the two
-        // address rows above (Q-5's invalid path and the foreign namespace answer first),
-        // before verify_request. BEFORE (driven 2026-10-03): a SIGNED request with a valid
-        // capability was verified and SERVED (200) on a raw connection that never sent hello.
-        // An initiator's own connection is established by `PeerClient.connect` (the B-role
-        // reentry seam answers on it), never by this arm.
-        if !establishedAtEntry {
-            return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
+        // §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored. An
+        // `author` that is not the session's peer is 401 not_session_author — after the address
+        // gate, before the signature check (§4.7's address table).
+        if let author = root.data.mapValue("author") {
+            guard let mine = sess.remoteIdentityHash, case let .bytes(a) = author, a.elementsEqual(mine) else {
+                return (try? errorResponse(requestID: reqID, status: 401, code: "not_session_author")) ?? fallbackError()
+            }
         }
 
         // Any other path requires auth (§4.2): reject missing author/capability 403.
@@ -542,7 +604,7 @@ public actor Peer {
             execute: root, included: env.included, pattern: handlerPatternRel, suffix: resolved.suffix,
             resourceTarget: resourceTarget, callerIdentityHash: root.data.bytesAt("author"),
             callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, callerFrame: granterFrame,
-            outbound: outbound)
+            outbound: outbound, sessionPeerID: sess.remotePeerID)
         return await invokeHandler(pattern: handlerPatternRel, operation: operation, requestID: reqID, ctx: ctx)
     }
 
@@ -867,7 +929,9 @@ public actor Peer {
         return BuiltEntity(entity: e, hash: [], bytes: [])
     }
 
-    func isConnectPath(_ uri: String) -> Bool {
+    func isConnectPath(_ uri: String) -> Bool { Peer.isConnectURI(uri) }
+
+    static func isConnectURI(_ uri: String) -> Bool {
         uri == "system/protocol/connect" || uri.hasSuffix("/system/protocol/connect")
     }
 

@@ -74,6 +74,7 @@ final class CallerPathTests: XCTestCase {
             ("params", try CBOR.decode(p.bytes)),
             ("resource", .textMap(resource)),
             ("author", .bytes(client.identityHash)),
+            ("audience", .text(f.local.peerID)),
             ("capability", .bytes(f.cap.hash)),
         ]))
         let sig = try client.signatureEntity(target: exec.hash)
@@ -95,6 +96,27 @@ final class CallerPathTests: XCTestCase {
         let f = try await fixture(["app/a/*"])
         let (status, _) = try await send(f, op: "get", target: "app/a/x")
         XCTAssertEqual(status, 200, "both authorities cover app/a/x")
+    }
+
+    // An empty own grant serves nothing (§6.8 0.8.3.26: a handler with no `max_scope` is
+    // bounded by its own grant; §6.2: a handler declaring nothing gets an EMPTY grant). The
+    // tree's entity is rebound declaring nothing — no `max_scope` — so its bound is its own
+    // grant, `grants: []`. The caller's token covers the target; the request is refused.
+    // PLANTS: read an empty `grants` array as absent and absent as "no ceiling" in
+    // `Capability.serveBound`; or let `pathPermitted` serve on a `nil` bound.
+    func testHandlerDeclaringNothingServesNothing() async throws {
+        let f = try await fixture(["app/a/*"])
+        let h = try Model.make(type: "system/handler", fields: [
+            ("interface", .text("system/handler/system/tree")),
+        ])
+        await f.peer.store.bind(path: "/" + f.local.peerID + "/system/tree", h.entity)
+        let grant = await f.peer.store.getAt(path: Capability.grantPath(localPeerID: f.local.peerID, pattern: "system/tree"))
+        XCTAssertEqual(grant?.data.arrayAt("grants")?.count, 0, "precondition: the tree's own grant is empty")
+        let bound = await f.peer.serveBound(pattern: "system/tree", handlerGrant: grant)
+        XCTAssertEqual(bound?.count, 0, "the bound of a handler declaring nothing is its EMPTY own grant, never absent")
+        let (status, data) = try await send(f, op: "get", target: "app/a/x")
+        XCTAssertEqual(status, 403, "a handler declaring nothing served a covered caller")
+        XCTAssertEqual(data?.textAt("code"), "capability_denied")
     }
 
     // (1) the ceiling binds: caller covers P, the declared reach does not.

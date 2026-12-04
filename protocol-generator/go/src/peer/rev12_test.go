@@ -97,7 +97,7 @@ func TestRev12CarriedSelfRevocationPersistsNothingEndsNothing(t *testing.T) {
 		t.Errorf("%d entit(ies) bound under system/peer/revocations/ for being carried", n)
 	}
 	exec := MakeExecute("r12", "/"+p.localPeer+"/system/tree", "get", EmptyParams(),
-		withAuthor(k.IdentityHash()), withCapability(tok.Hash), withResource(ResourceTarget("system/handler/system/tree")))
+		withAuthor(k.IdentityHash()), withAudience(p.localPeer), withCapability(tok.Hash), withResource(ResourceTarget("system/handler/system/tree")))
 	next := p.runChain(live, NewEnvelope(exec, k.PeerEntity(), k.SignEntity(exec), tok, p.identity.PeerEntity(), p.identity.SignEntity(tok)), exec, "/"+p.localPeer+"/system/tree")
 	if next.status == 401 {
 		t.Errorf("K's next request on its live session: %d %q — a carried self-revocation ended the session", next.status, ocCode(next))
@@ -247,7 +247,7 @@ func TestRev12HandshakeTTLZeroTokenIsExpired(t *testing.T) {
 			t.Errorf("%s ttl_ms 0: expires_at %d (present %v), want created_at %d", key, ex, ok, cr)
 		}
 		exec := MakeExecute("r12", "/"+p.localPeer+"/system/tree", "get", EmptyParams(),
-			withAuthor(k.IdentityHash()), withCapability(tok.Hash), withResource(ResourceTarget("system/handler/system/tree")))
+			withAuthor(k.IdentityHash()), withAudience(p.localPeer), withCapability(tok.Hash), withResource(ResourceTarget("system/handler/system/tree")))
 		res := p.runChain(live, NewEnvelope(exec, k.PeerEntity(), k.SignEntity(exec), tok, p.identity.PeerEntity(), p.identity.SignEntity(tok)),
 			exec, "/"+p.localPeer+"/system/tree")
 		r4Expect(t, res, 403, "capability_expired", key+" ttl_ms 0: start < end fails, the token is expired")

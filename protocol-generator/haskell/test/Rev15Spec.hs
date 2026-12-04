@@ -32,7 +32,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), dispatch, ownGrantVerdict)
+import EntityCore.Peer (Peer (..), ownGrantVerdict)
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
 import PeerHarness
@@ -274,8 +274,8 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
           inc = [(idIdentityHash cl, idPeerEntity cl), (entHash execSig, execSig), (entHash tsig, tsig), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))]
           statusOf = fmap (\env -> sc' (envRoot env))
           sc' r = (uintField r "status", field r "result" >>= either (const Nothing) Just . entityOfCbor >>= (`textField` "code"))
-      statusOf <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc) `shouldReturn` Just (Just 403, Just "capability_denied")
-      statusOf <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec ((entHash t, t) : inc)) `shouldReturn` Just (Just 200, Nothing)
+      statusOf <$> dispatchAuthored (hPeer h) (Envelope exec inc) `shouldReturn` Just (Just 403, Just "capability_denied")
+      statusOf <$> dispatchAuthored (hPeer h) (Envelope exec ((entHash t, t) : inc)) `shouldReturn` Just (Just 200, Nothing)
 
   -- ── R7 ────────────────────────────────────────────────────────────────────
   describe "R7 parent is not a section 5.5 chain link: no linkage is checked across it" $ do

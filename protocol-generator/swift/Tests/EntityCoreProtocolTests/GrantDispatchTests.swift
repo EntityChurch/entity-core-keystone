@@ -49,7 +49,8 @@ final class GrantDispatchTests: XCTestCase {
         let params = try Model.make(type: "primitive/any", fields: [("ping", .uint(1))])
         let exec = try Wire.buildExecute(requestID: "rd-\(rel)-\(op)", uri: "/" + local.peerID + "/" + rel,
                                          operation: op, params: params,
-                                         author: client.identityHash, capability: capability.hash)
+                                         author: client.identityHash, capability: capability.hash,
+                                         audience: local.peerID)
         let included = [try client.signatureEntity(target: exec.hash), client.peerEntity, capability,
                         try local.signatureEntity(target: capability.hash), local.peerEntity]
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))

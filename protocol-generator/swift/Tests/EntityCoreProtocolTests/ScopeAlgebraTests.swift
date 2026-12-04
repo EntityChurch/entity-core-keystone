@@ -8,6 +8,9 @@
 // output/scratch/plant-swift.sh and is EXECUTED, not described.
 
 import XCTest
+#if canImport(Glibc)
+import Glibc
+#endif
 @testable import EntityCoreProtocol
 
 final class ScopeAlgebraTests: XCTestCase {
@@ -260,52 +263,53 @@ final class ScopeAlgebraTests: XCTestCase {
         XCTAssertFalse(Wire.isFramingRefusal(.malformed("x")))
     }
 
-    // MARK: the classification has to happen AT THE READ
+    // MARK: the classification has to happen AT THE READ — inside the session (§4.0 0.8.3.26)
 
-    /// The three checks above are pure functions of an error VALUE: they stay green while
-    /// `readFrame` reports the WRONG one. §4.11's distinction — "a clean close at a frame
-    /// BOUNDARY is an ordinary hangup and is owed nothing; a stream that ends mid-frame
-    /// is a REFUSAL and is owed a coded frame" — can only be made where the frame
-    /// boundary is known, so it is driven here over a real socketpair. A test that never
-    /// executes the site it is about is the never-executed-guard class wearing a green
-    /// tick.
-    func readAfter(_ sent: [UInt8]) -> Socket.FrameRead {
-        var fds: [Int32] = [0, 0]
-        XCTAssertEqual(socketpair(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0, &fds), 0)
-        let a = Socket(fd: fds[0]), b = Socket(fd: fds[1])
-        if !sent.isEmpty { _ = sent.withUnsafeBytes { write(fds[1], $0.baseAddress!, sent.count) } }
-        shutdown(fds[1], Int32(SHUT_WR))
-        let r = a.readFrame()
-        a.close(); b.close()
+    /// Frames are the content of the session's DATA messages, so the frame boundary is known
+    /// only at the session's read. Driven over a real session pair: the initiator writes
+    /// `sent` into the frame stream (one DATA message, when non-empty), then ends its
+    /// direction with CLOSE (`close: true`) or ends the transport with no CLOSE.
+    func readAfter(_ sent: [UInt8], close: Bool) async throws -> ChannelRead {
+        let (resp, ini) = try await sessionPair()
+        if !sent.isEmpty { XCTAssertTrue(ini.writeMessageForTesting(type: SessionSuite.typeData, body: sent)) }
+        if close { ini.writeClose() } else { shutdown(ini.socket.fd, Int32(SHUT_WR)) }
+        let r = try await readFrameBounded(resp, "read")
+        resp.close(); ini.close()
         return r
     }
 
-    func testCleanCloseAtABoundaryIsNotARefusal() {
-        guard case .closed = readAfter([]) else { return XCTFail("expected .closed") }
+    /// At a frame boundary: CLOSE is the other end's direction closing (§4.0 *Close* (2)); a
+    /// transport that ends with no CLOSE was truncated (4).
+    func testCleanCloseAtABoundaryIsNotARefusal() async throws {
+        guard case .closeReceived = try await readAfter([], close: true) else { return XCTFail("expected .closeReceived") }
+        guard case .ended = try await readAfter([], close: false) else { return XCTFail("expected .ended") }
     }
 
-    func testPartialLengthPrefixIsTruncated() {
-        guard case .refused(.truncatedFrame) = readAfter([0, 0]) else {
-            return XCTFail("expected .refused(.truncatedFrame)")
+    /// A partial length prefix: a CLOSE not on a frame boundary is malformed — the session
+    /// ends with no byte; with no CLOSE the transport was truncated.
+    func testPartialLengthPrefixIsTruncated() async throws {
+        guard case .failed = try await readAfter([0, 0], close: true) else { return XCTFail("expected .failed") }
+        guard case .ended = try await readAfter([0, 0], close: false) else { return XCTFail("expected .ended") }
+    }
+
+    func testPrefixDeclaringMoreThanArrivesIsTruncated() async throws {
+        guard case .failed = try await readAfter([0, 0, 0, 0x64, 0x61, 0x62], close: true) else {
+            return XCTFail("expected .failed")
+        }
+        guard case .ended = try await readAfter([0, 0, 0, 0x64, 0x61, 0x62], close: false) else {
+            return XCTFail("expected .ended")
         }
     }
 
-    func testPrefixDeclaringMoreThanArrivesIsTruncated() {
-        guard case .refused(.truncatedFrame) = readAfter([0, 0, 0, 0x64, 0x61, 0x62]) else {
-            return XCTFail("expected .refused(.truncatedFrame)")
+    /// The body arm: the prefix has been consumed, so ZERO body bytes is still mid-frame.
+    func testPrefixWithNoBodyAtAllIsStillTruncated() async throws {
+        guard case .failed = try await readAfter([0, 0, 0, 0x64], close: true) else {
+            return XCTFail("expected .failed")
         }
     }
 
-    /// The body arm is the one an "off == 0" inference gets wrong: the prefix has been
-    /// consumed, so ZERO body bytes is still a truncation and not a boundary.
-    func testPrefixWithNoBodyAtAllIsStillTruncated() {
-        guard case .refused(.truncatedFrame) = readAfter([0, 0, 0, 0x64]) else {
-            return XCTFail("expected .refused(.truncatedFrame)")
-        }
-    }
-
-    func testOverMaxLengthPrefixIsFrameTooLarge() {
-        guard case .refused(.frameTooLarge) = readAfter([0xff, 0xff, 0xff, 0xff]) else {
+    func testOverMaxLengthPrefixIsFrameTooLarge() async throws {
+        guard case .refused(.frameTooLarge, _) = try await readAfter([0xff, 0xff, 0xff, 0xff], close: false) else {
             return XCTFail("expected .refused(.frameTooLarge)")
         }
     }

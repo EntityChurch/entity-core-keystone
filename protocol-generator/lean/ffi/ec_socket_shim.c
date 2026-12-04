@@ -10,6 +10,7 @@
 #include <lean/lean.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/time.h>
@@ -113,6 +114,32 @@ LEAN_EXPORT lean_obj_res ec_tcp_recv_exact(uint32_t fd, uint32_t n, lean_obj_arg
     return lean_io_result_mk_ok(arr);
 }
 
+/* tcpShutdown : UInt32 -> UInt32 (0 read, 1 write, 2 both) -> IO Unit
+ * Ends one or both directions of the stream without releasing the fd: the session
+ * layer's pre-authentication deadline (§4.10(f)) uses it to wake a reader blocked in
+ * recv, and a sender uses the write half to end its stream after its CLOSE. */
+LEAN_EXPORT lean_obj_res ec_tcp_shutdown(uint32_t fd, uint32_t how, lean_obj_arg w) {
+    (void)w;
+    shutdown((int)fd, how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* tcpPeerAddr : UInt32 -> IO String  ("ip:port" of the remote end, "" when unknown) —
+ * the `address` of a `system/connection` entity (§3.13). */
+LEAN_EXPORT lean_obj_res ec_tcp_peer_addr(uint32_t fd, lean_obj_arg w) {
+    (void)w;
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    char buf[64];
+    buf[0] = 0;
+    if (getpeername((int)fd, (struct sockaddr *)&addr, &len) == 0 && addr.sin_family == AF_INET) {
+        char ip[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof ip) != NULL)
+            snprintf(buf, sizeof buf, "%s:%u", ip, (unsigned)ntohs(addr.sin_port));
+    }
+    return lean_io_result_mk_ok(lean_mk_string(buf));
+}
+
 /* tcpClose : UInt32 -> IO Unit */
 LEAN_EXPORT lean_obj_res ec_tcp_close(uint32_t fd, lean_obj_arg w) {
     (void)w;
@@ -131,22 +158,3 @@ LEAN_EXPORT lean_obj_res ec_now_ms(lean_obj_arg unit, lean_obj_arg w) {
     return lean_io_result_mk_ok(lean_box_uint64(ms));
 }
 
-/* randomBytes : UInt32 -> IO ByteArray  (§4.6 nonce; CSPRNG via /dev/urandom). */
-LEAN_EXPORT lean_obj_res ec_random_bytes(uint32_t n, lean_obj_arg w) {
-    (void)w;
-    size_t need = (size_t)n;
-    lean_object *arr = lean_alloc_sarray(1, need, need);
-    uint8_t *out = lean_sarray_cptr(arr);
-    int fd = open("/dev/urandom", O_RDONLY);
-    size_t off = 0;
-    if (fd >= 0) {
-        while (off < need) {
-            ssize_t r = read(fd, out + off, need - off);
-            if (r <= 0) break;
-            off += (size_t)r;
-        }
-        close(fd);
-    }
-    lean_sarray_set_size(arr, off);
-    return lean_io_result_mk_ok(arr);
-}

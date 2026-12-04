@@ -89,7 +89,7 @@ final class PathGuardTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         let params = try Model.make(type: "system/tree/get-request", fields: [])
         var failures: [String] = []
         for (what, seg, passes) in rows {

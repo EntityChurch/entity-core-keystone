@@ -234,11 +234,12 @@ public enum Wire {
 
     /// Build an EXECUTE entity (§3.2). `params` is a materialized entity. `author`
     /// and `capability` are content hashes (omitted for connect-path requests).
-    /// `resource` carries `{targets, exclude?}` (§3.2 path-as-resource).
+    /// `resource` carries `{targets, exclude?}` (§3.2 path-as-resource). `audience` is the
+    /// peer-id of the peer the request is for — required with `author` (§3.2 0.8.3.26).
     public static func buildExecute(
         requestID: String, uri: String, operation: String,
         params: BuiltEntity, author: [UInt8]? = nil, capability: [UInt8]? = nil,
-        resourceTargets: [String]? = nil
+        resourceTargets: [String]? = nil, audience: String? = nil
     ) throws(CodecError) -> BuiltEntity {
         var fields: [(String, CBORValue)] = [
             ("request_id", .text(requestID)),
@@ -251,6 +252,7 @@ public enum Wire {
         }
         if let a = author { fields.append(("author", .bytes(a))) }
         if let c = capability { fields.append(("capability", .bytes(c))) }
+        if let a = audience { fields.append(("audience", .text(a))) }
         return try Model.make(type: executeType, data: orderedExecuteData(fields))
     }
 

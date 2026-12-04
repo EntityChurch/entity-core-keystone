@@ -83,24 +83,27 @@ func reversed(ps []cbor.Pair) []cbor.Pair {
 	return out
 }
 
-// rxHello is the base frame: a valid hello EXECUTE with request_id rid. `xfloat`
-// (1.5), `xint` (5) and `xnan` (NaN) are unknown params fields — MUST-ignore — that
-// give the float, NaN and small-integer members a unique splice site inside `data`.
-// The NaN row splices one NaN for another, so the content_hash still verifies and
-// the only defect left is the encoding (a value change would be hash_mismatch).
+// rxHello is the base frame: a valid `connect:renew` EXECUTE with request_id rid,
+// answered 200 on an established session (0.8.3.26: the hello request is gone; renew
+// is the connect operation an established session admits without author or
+// capability, and its params are not evaluated). `xfloat` (1.5), `xint` (5) and `xnan`
+// (NaN) are unknown params fields — MUST-ignore — that give the float, NaN and
+// small-integer members a unique splice site inside `data`. The NaN row splices one
+// NaN for another, so the content_hash still verifies and the only defect left is the
+// encoding (a value change would be hash_mismatch).
 func rxHello(t *testing.T, rid string) []byte {
 	t.Helper()
 	me, _ := MakeIdentity(fixedSeed(0xC1))
-	params := mustEntity("system/protocol/connect/hello", cbor.NewMap(
+	params := mustEntity("primitive/any", cbor.NewMap(
 		cbor.Entry("peer_id", cbor.Text(me.PeerID())),
-		cbor.Entry("nonce", cbor.Bytes(bytes.Repeat([]byte{0x5a}, 32))),
+		cbor.Entry("xbytes", cbor.Bytes(bytes.Repeat([]byte{0x5a}, 32))),
 		cbor.Entry("protocols", strList("entity-core/1.0")),
 		cbor.Entry("timestamp", cbor.Uint(1_700_000_000_000)), // fixed: frames are compared byte-for-byte
 		cbor.Entry("xfloat", cbor.Float(1.5)),
 		cbor.Entry("xint", cbor.Uint(5)),
 		cbor.Entry("xnan", cbor.Float(math.NaN())),
 	))
-	return frameOf(t, NewEnvelope(MakeExecute(rid, "system/protocol/connect", "hello", params)))
+	return frameOf(t, NewEnvelope(MakeExecute(rid, "system/protocol/connect", "renew", params)))
 }
 
 func enc(v cbor.Value) []byte { b, _ := cbor.Encode(v); return b }
@@ -187,9 +190,9 @@ func rxCases(t *testing.T) []rxCase {
 	}), "non_canonical_ecf")
 
 	// duplicate map key
-	add("duplicate key", "data (params.data nonce twice)", "rx-dup-d", mutate("rx-dup-d", func(env *cbor.Value) {
+	add("duplicate key", "data (params.data xbytes twice)", "rx-dup-d", mutate("rx-dup-d", func(env *cbor.Value) {
 		d := paramsData(env)
-		d.Map = append(d.Map, cbor.Entry("nonce", *mapAt(t, d, "nonce")))
+		d.Map = append(d.Map, cbor.Entry("xbytes", *mapAt(t, d, "xbytes")))
 	}), "non_canonical_ecf")
 	add("duplicate key", "envelope (request_id twice)", "rx-dup-e", mutate("rx-dup-e", func(env *cbor.Value) {
 		d := execData(env)
@@ -269,7 +272,7 @@ func TestRxWireNonCanonicalMembers(t *testing.T) {
 	}
 	defer ln.Close()
 	for _, c := range rxCases(t) {
-		conn, err := net.Dial("tcp", ln.Addr().String())
+		conn, err := wireTo(t, ln)
 		if err != nil {
 			t.Fatal(err)
 		}

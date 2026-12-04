@@ -65,6 +65,19 @@ extern_lib libecsocketshim pkg := do
   let o ← ec_socket_shim.o.fetch
   buildStaticLib (pkg.staticLibDir / name) #[o]
 
+-- The session shim (core 0.8.3.26 §4.0): the codec C-ABI's Noise session behind a
+-- Lean external object. Its test-only symbols are weak references (see the file).
+target ec_session_shim.o pkg : FilePath := do
+  let oFile := pkg.buildDir / "ec_session_shim.o"
+  let srcJob ← inputTextFile <| pkg.dir / "ffi" / "ec_session_shim.c"
+  let leanDir := (← getLeanIncludeDir).toString
+  buildO oFile srcJob #["-I", leanDir, "-fPIC"] #[] "cc"
+
+extern_lib libecsessionshim pkg := do
+  let name := nameToStaticLib "ecsessionshim"
+  let o ← ec_session_shim.o.fetch
+  buildStaticLib (pkg.staticLibDir / name) #[o]
+
 @[default_target]
 lean_lib EntityCore where
   srcDir := "src"

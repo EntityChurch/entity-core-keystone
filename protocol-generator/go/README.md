@@ -30,11 +30,23 @@ A-GO-007.)
 
 ## What it is
 
-A pure-Go peer (**zero third-party modules — stdlib-only, `go.sum` is empty**):
-canonical-CBOR (ECF) codec, Ed25519 identity + deterministic signatures, capability
-authorization with chain attenuation, the handshake / dispatch machinery, the §9.5 53-type
-registry, and the CORE-TREE get/put/CAS/delete surface — no FFI, no cgo, no libsodium.
+A Go peer with **zero third-party Go modules (`go.sum` is empty)**: canonical-CBOR (ECF)
+codec, Ed25519 identity + deterministic signatures, capability authorization with chain
+attenuation, the encrypted session and the connect exchange (core 0.8.3.26 §4), dispatch,
+the §9.5 54-type registry, and the CORE-TREE get/put/CAS/delete surface.
 `go build` / `go test` pull nothing off the network.
+
+- **Session (§4.0):** `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256` through the codec
+  C-ABI's session surface (`ffi-generator/c-abi/spec/entitycore_session_draft.h`): cgo
+  compiles `entity-core-codec-ffi-c/src/session.c` in place (`src/internal/session`) and
+  links libsodium statically (pinned in `containers/go`). Go 1.25's standard library has no
+  public ChaCha20-Poly1305 and no seeded ML-KEM encapsulation, so a native suite could not
+  replay the known-answer corpus from the responder's side. The seeded constructor exists
+  only in the test build (`-tags ecseeds`); `run-s2.sh` checks the peer binary has none of it.
+  Declared bounds (§4.10 (e)–(h)): 256 unauthenticated sessions (the oldest is dropped),
+  10 s to a verified `authenticate`, 64 KiB before establishment, 1,000 handshakes/s
+  (`connect:renew` included, 429 `rate_limited` past it); drain deadline 30 s; `skew_ms`
+  30,000.
 
 - **Codec:** hand-rolled canonical CBOR (`internal/cbor`) — shortest-float minimization
   (f16 ⊂ f32 ⊂ f64, narrowest bit-exact round-trip), length-then-lex map-key sort on
@@ -63,19 +75,19 @@ registry, and the CORE-TREE get/put/CAS/delete surface — no FFI, no cgo, no li
 ## Build / test / run-conformance (in-container, offline)
 
 All build/test/conformance runs happen in the pinned `entity-core-keystone/go:latest`
-Podman image (`fedora:43` + `golang-1.25.10` via dnf, a reviewed distro channel). The peer
-is stdlib-only, so every run is fully sealed-offline (`--network=none`). There is no host Go
+Podman image (`fedora:43` + Koji-pinned `golang`, `gcc` and `libsodium`). The peer has no
+Go module dependency, so every run is fully sealed-offline (`--network=none`). There is no host Go
 dependency. The module root is `protocol-generator/go/src/` (`go.mod` lives there).
 
 ```sh
-# Build (stdlib-only — go.sum stays empty)
+# Build (cgo on: the session; go.sum stays empty)
 podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z -w /work/protocol-generator/go/src \
-  entity-core-keystone/go:latest go build ./...
+  -e CGO_ENABLED=1 entity-core-keystone/go:latest go build ./...
 
 # Unit + integration tests: S2 69/69 codec vectors + the §9.5 53-type byte-diff
 # (TestCoreTypeRegistryByteIdentical) + the S3 11/11 loopback smoke
 podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z -w /work/protocol-generator/go/src \
-  entity-core-keystone/go:latest go test ./...
+  -e CGO_ENABLED=1 entity-core-keystone/go:latest go test -tags ecseeds ./...
 
 # gofmt + go vet (the Go lint floor)
 podman run --memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4 --rm --network=none -v "$PWD":/work:Z -w /work/protocol-generator/go/src \

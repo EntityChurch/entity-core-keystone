@@ -78,7 +78,7 @@ let revoke_params token_h =
 let send (p : Peer.t) conn ~(by : Identity.t) ~cap_h ~token_h (inc_l : Model.entity list) =
   let exec =
     Wire.make_execute ~request_id:"rev4" ~uri:"system/capability" ~operation:"revoke" ~params:(revoke_params token_h)
-      ~author:(h by) ~capability:cap_h ()
+      ~author:(h by) ~audience:p.Peer.local_peer ~capability:cap_h ()
   in
   let esig = Identity.sign_entity by exec in
   status_code
@@ -168,7 +168,7 @@ let c ~check =
   let go grants uri op =
     let cap, capsig = Peer.mint_token p ~grantee_hash:(h caller_i) ~grants () in
     let exec =
-      Wire.make_execute ~request_id:"c" ~uri ~operation:op ~params:Wire.empty_params ~author:(h caller_i) ~capability:cap.Model.hash ()
+      Wire.make_execute ~request_id:"c" ~uri ~operation:op ~params:Wire.empty_params ~author:(h caller_i) ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
     in
     let esig = Identity.sign_entity caller_i exec in
     status_code
@@ -211,7 +211,7 @@ let exec_as (p : Peer.t) conn ~(by : Identity.t) ~uri ~op ~cap_h ~target (inc_l 
   let exec =
     Wire.make_execute ~request_id:"rev4x" ~uri ~operation:op ~params:Wire.empty_params
       ~resource:(Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text target ]) ])
-      ~author:(h by) ~capability:cap_h ()
+      ~author:(h by) ~audience:p.Peer.local_peer ~capability:cap_h ()
   in
   let esig = Identity.sign_entity by exec in
   status_code (Peer.dispatch p conn { Model.root = exec; included = inc (by.Identity.peer_entity :: esig :: inc_l) })

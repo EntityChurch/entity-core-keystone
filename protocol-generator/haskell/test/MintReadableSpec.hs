@@ -31,7 +31,7 @@ import Crypto.Hash (Digest, SHA256, hash)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Network.Socket (Socket)
+
 import Test.Hspec
 
 import EntityCore.Codec.Value (Value (..))
@@ -98,7 +98,7 @@ rows =
 exceedRow :: (String, Value, Answer -> Bool, String)
 exceedRow = ("control: well-typed, exceeding the caller (handlers system/tree)", with "handlers" (sc ["system/tree"]), exceed, "403 scope_exceeds_authority")
 
-mintOn :: Socket -> Identity -> Text -> Value -> IO Answer
+mintOn :: WConn -> Identity -> Text -> Value -> IO Answer
 mintOn sock who op g =
   let mk parent = case op of
         "configure" -> makeEntity "system/capability/policy-entry" (VMap [(VText "peer_pattern", VText "default"), (VText "grants", VArray [g])])

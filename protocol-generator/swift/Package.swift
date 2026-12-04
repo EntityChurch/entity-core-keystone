@@ -25,11 +25,25 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-asn1.git", exact: "1.7.0"),
     ],
     targets: [
+        // ML-KEM-768 for the session layer (§4.0 0.8.3.26): a thin C binding to the BoringSSL
+        // that swift-crypto 3.14.0 already compiles into this peer (no new dependency). It links
+        // against CCryptoBoringSSL's symbols, which reach every product through `Crypto`.
+        .target(
+            name: "CSessionKEM",
+            path: "Sources/CSessionKEM"
+        ),
         .target(
             name: "EntityCoreProtocol",
             dependencies: [
+                "CSessionKEM",
                 .product(name: "Crypto", package: "swift-crypto"),
             ]
+        ),
+        // TEST-ONLY: the seeded KeyGen_internal / Encaps_internal the session known-answer test
+        // replays. Only the test target depends on it, so neither the library nor the host links it.
+        .target(
+            name: "CSessionKEMSeeds",
+            path: "Tests/CSessionKEMSeeds"
         ),
         .executableTarget(
             name: "Host",
@@ -44,7 +58,7 @@ let package = Package(
             // Crypto directly: OneFormTests builds the SHA-256-form spelling of an
             // Ed25519 peer-id BY HAND, because the peer itself no longer constructs one
             // (§1.5 one form per key_type, 0.8.3.21).
-            dependencies: ["EntityCoreProtocol", .product(name: "Crypto", package: "swift-crypto")],
+            dependencies: ["EntityCoreProtocol", "CSessionKEMSeeds", .product(name: "Crypto", package: "swift-crypto")],
             // The normative ECF conformance corpus lives outside the package tree
             // (shared across all peers); it is loaded by absolute path at test time,
             // so no bundled resource here.

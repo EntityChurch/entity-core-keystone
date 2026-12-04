@@ -71,32 +71,17 @@ func r11Put(p *Peer, by Identity, capH []byte, rel string, e Entity, inc Include
 	return r4Run(p, exec, inc, by)
 }
 
-// r11Handshake runs hello then authenticate in-process on a fresh connection, the
-// authenticate envelope carrying `extra` beside the proof.
+// r11Handshake runs authenticate in-process on a fresh session conn (0.8.3.26: the
+// proof binds the session's h), the envelope carrying `extra` beside the proof.
 func r11Handshake(t *testing.T, p *Peer, id Identity, extra ...Entity) (outcome, *conn) {
 	t.Helper()
-	c := &conn{}
-	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(id.PeerID())),
-		cbor.Entry("nonce", cbor.Bytes(randomBytes(32))),
-		cbor.Entry("protocols", strList("entity-core/1.0")),
-		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
-	))
-	h := MakeExecute("h1", "system/protocol/connect", "hello", hello)
-	o := p.runChain(c, NewEnvelope(h), h, "system/protocol/connect")
-	if o.status != 200 {
-		t.Fatalf("hello: %d %q", o.status, ocCode(o))
+	c := newSessConn()
+	a := MakeExecute("h2", "system/protocol/connect", "authenticate", authEntity(authFields(id)))
+	inc := proofIncluded(id, id.PeerID(), "initiator", c.binding)
+	for _, e := range extra {
+		inc.Add(e)
 	}
-	nonce, _ := o.result.Bytes("nonce")
-	auth := mustEntity("system/protocol/connect/authenticate", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(id.PeerID())),
-		cbor.Entry("public_key", cbor.Bytes(id.PublicKey())),
-		cbor.Entry("key_type", cbor.Text("ed25519")),
-		cbor.Entry("nonce", cbor.Bytes(nonce)),
-	))
-	a := MakeExecute("h2", "system/protocol/connect", "authenticate", auth)
-	ents := append([]Entity{id.PeerEntity(), id.SignEntity(auth)}, extra...)
-	return p.runChain(c, NewEnvelope(a, ents...), a, "system/protocol/connect"), c
+	return p.runChain(c, Envelope{Root: a, Included: inc}, a, "system/protocol/connect"), c
 }
 
 func r11Token(o outcome) (Entity, bool) {

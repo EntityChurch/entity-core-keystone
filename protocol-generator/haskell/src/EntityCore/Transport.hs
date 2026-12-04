@@ -1,335 +1,446 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Transport (L4) — TCP listener + per-connection serve loop via GHC green
--- threads ('forkIO') + STM (§1.6 framing, §4.8 inbound concurrency, §6.11
--- reentry).
+-- | Transport (L4) — TCP, the §4.0 session over it, and the per-session serve loop
+-- on GHC green threads ('forkIO') + STM (§1.6 framing, §4.8 inbound concurrency,
+-- §6.11 reentry).
 --
--- == Concurrency model (A-HS-003 — the headline, a 3rd data-race-free shape)
+-- Every connection is the session (core 0.8.3.26 §4.0): there is no plaintext
+-- listener and no plaintext dialer. The §1.6 frame stream travels in the
+-- session's @DATA@ messages; the reader reassembles frames across messages and a
+-- frame is written as consecutive messages under the one write lock, each
+-- encrypted and written in nonce order (§6.11 (a′)).
 --
--- One reader green thread per connection demuxes inbound frames (§6.11). An
+-- == Concurrency model
+--
+-- One reader green thread per session demultiplexes inbound frames by root type
+-- (§4.1: the session is symmetric — either end sends EXECUTEs). An
 -- EXECUTE_RESPONSE is routed to the awaiting outbound caller by @request_id@
--- through an STM-'TVar' pending map; an EXECUTE is dispatched on its OWN green
--- thread ('forkIO', §4.8) so a handler that originates an outbound EXECUTE
--- (§6.13b) and awaits its response does NOT block the reader. Writes (inbound
--- responses + outbound requests share the socket) are serialized by an 'MVar'
--- held only around the syscall.
+-- through an STM-'TVar' pending map (§6.11 (b)); one that answers nothing
+-- outstanding on this session is discarded (§4.2a). An admitted EXECUTE runs on its
+-- OWN green thread (§4.8), so a handler that originates an outbound EXECUTE and
+-- awaits its response does not block the reader.
 --
--- The outbound await is the cleanest STM idiom in the codebase: the caller
--- 'retry's on an empty reply slot, and the reader 'writeTVar's the slot — no
--- condition variable, no manual signalling, no lost wakeup (STM blocks/wakes the
--- transaction automatically). Connection close fills every pending slot with
--- 'Nothing' so no waiter hangs.
+-- == Close (§4.0, both directions)
 --
--- == GHC RTS vs Swift's cooperative-pool trap (§7b)
---
--- Swift's structured-concurrency pool starved when blocking @read()@/@accept()@
--- ran on its bounded cooperative threads. GHC's @-threaded@ RTS sidesteps this:
--- the IO manager multiplexes blocking socket I/O over @epoll@, so a green thread
--- parked in 'recv' yields its capability to others — blocking reads do not starve
--- the scheduler. We additionally set @TCP_NODELAY@ (the Zig/Swift Nagle-churn
--- lesson) on every socket.
+-- A side that intends to close stops admitting (a later EXECUTE is answered
+-- @503 session_closing@), sends CLOSE once nothing it admitted is unanswered, and
+-- then reads and discards EXECUTEs. On the other end's CLOSE every request still
+-- outstanding there was not admitted; this side answers what it admitted and sends
+-- its own CLOSE. A transport that ends without both CLOSEs was truncated:
+-- outstanding requests fail @connection_broken@ (§6.12). The drain is cut off at
+-- 'drainDeadlineMs'.
 module EntityCore.Transport
   ( serveConnection
   , listenOn
   , acceptLoop
-  , runWithConn
+  , dialSession
+  , Dialed (..)
   , ConnIOHandle
   , sendOver
   , sendOverWithin
+  , sendRaw
+  , closeSession
+  , sessionEnded
   , pendingCount
+  , socketStream
   ) where
 
 import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (SomeException, finally, try)
-import Control.Monad (forever, void)
+import Control.Monad (forever, unless, void, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.IORef
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Data.IORef (writeIORef)
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Word (Word64)
 import Network.Socket
 import Network.Socket.ByteString (recv, sendAll)
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Timeout (timeout)
 
-import EntityCore.Model (Entity (..), Envelope (..), textField)
-import EntityCore.Peer (Conn (..), OutboundResult (..), Peer, dispatch, internalErrorResponse, newConn)
-import EntityCore.Wire (FramingRefusal (..), frameOfEnvelope, envelopeOfFrame, preAdmissionRefusal, salvageRequestId, makeResponse, errorResult, maxFrame, parseFrameLength)
+import EntityCore.Model (Entity (..), Envelope (..), entityOfCbor, field, textField, uintField)
+import EntityCore.Peer
+  ( Conn (..)
+  , DialTarget (..)
+  , OutboundResult (..)
+  , Peer
+  , Remote (..)
+  , admitHandshake
+  , authDeadlineMs
+  , dispatch
+  , drainDeadlineMs
+  , initiatorAuthenticate
+  , isAuthenticate
+  , internalErrorResponse
+  , newConn
+  , nextSessionId
+  , preEstablishmentBytes
+  , recordConnection
+  , registerPreAuth
+  , releasePreAuth
+  , responderFirstFrame
+  , verifyResponderFrame
+  )
+import EntityCore.Session hiding (Stream (..))
+import qualified EntityCore.Session as S
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageRequestId)
 
--- | Per-connection IO state.
+-- ── the byte stream under the session ────────────────────────────────────────
+
+-- | A TCP socket as §4.0's ordered, reliable byte stream. A reset or an EOF reads
+-- as the stream ending; a failed write is swallowed (the reader sees the end).
+socketStream :: Socket -> S.Stream
+socketStream sock = S.Stream rcv snd'
+  where
+    rcv n = go BS.empty
+      where
+        go acc
+          | BS.length acc >= n = pure (Just acc)
+          | otherwise = do
+              r <- try (recv sock (min 65536 (n - BS.length acc))) :: IO (Either SomeException ByteString)
+              case r of
+                Right chunk | not (BS.null chunk) -> go (acc <> chunk)
+                _ -> pure Nothing
+    snd' bs = void (try (sendAll sock bs) :: IO (Either SomeException ()))
+
+-- ── per-session IO state ─────────────────────────────────────────────────────
+
+data Reply = RReply Envelope | RBroken | RNotAdmitted
+
 data ConnIO = ConnIO
-  { ioSock :: Socket
-  , ioWriteLock :: MVar ()
-  , ioPending :: TVar (Map Text (TVar (Maybe (Maybe Envelope))))
-  , ioClosed :: TVar Bool
+  { ioChan :: Channel
+  , ioSock :: Socket
+  , ioPending :: TVar (Map Text (TVar (Maybe Reply)))
+  , ioEnded :: TVar Bool
+    -- ^ the transport is gone
   , ioInflight :: TVar Int
-    -- ^ §4.11 (0.8.2.29): ADMITTED inbound requests not yet answered. Incremented
-    -- on the read loop BEFORE the request's thread starts, decremented after its
-    -- response is written — so it bounds the oversize arm's close (R-j).
+    -- ^ ADMITTED inbound requests not yet answered (§4.0 Close, §4.11)
+  , ioClosing :: TVar Bool
+    -- ^ this side stopped admitting (§4.0 Close step 1)
+  , ioPeerClosed :: TVar Bool
+    -- ^ the other end's CLOSE was received
   }
 
-makeConnIO :: Socket -> IO ConnIO
-makeConnIO sock = ConnIO sock <$> newMVar () <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0
-
--- ── blocking framed read (the IO edge — exceptions live here, not in the codec) ──
-
--- | Read exactly @n@ bytes; 'Nothing' on EOF / closed socket.
-recvExact :: Socket -> Int -> IO (Maybe ByteString)
-recvExact sock n = go BS.empty
-  where
-    go acc
-      | BS.length acc >= n = pure (Just acc)
-      | otherwise = do
-          chunk <- recv sock (n - BS.length acc)
-          if BS.null chunk then pure Nothing else go (acc <> chunk)
-
--- | What one read of the socket produced (§1.6, §4.11).
---
--- THE THREE ARE NOT INTERCHANGEABLE AND THEY USED TO BE ONE 'Nothing'. An EOF is a
--- clean end of connection and is a refusal of nothing; an oversize prefix and a
--- truncated body are §4.11 PRE-ADMISSION REFUSALS, each owed a coded
--- EXECUTE_RESPONSE before the loop ends. Collapsing them meant this peer answered
--- an over-'maxFrame' envelope by returning straight out of the read loop with
--- nothing on the wire — §4.11's second named non-conformant behaviour, "closing
--- with no coded frame", which is indistinguishable from a network fault (§4.6) and
--- which on a multiplexed connection destroys unrelated ADMITTED requests.
-data FrameRead
-  = FrameOk ByteString
-  | -- | Clean EOF / closed socket. Nothing to answer, nobody to answer to.
-    FrameEof
-  | -- | A §4.11 refusal: the coded frame goes out and THEN the loop ends.
-    FrameRefused FramingRefusal
-  | -- | §4.10(a) oversize: the DECLARED length, body unread. The prefix completed,
-    -- so the stream is resynchronizable by discarding exactly that many bytes.
-    FrameOversize Int
-
--- | Read one full frame (§1.6), keeping the three outcomes apart.
---
--- The oversize test is on the DECLARED length and runs BEFORE the body is read, as
--- §4.10(a) requires ("reject before fully buffering") — draining the declared body
--- to keep the stream framed IS the fully-buffering that section forbids, and a
--- sender declaring 4 GiB and sending 1 KiB would park the peer forever.
-readFrame :: Socket -> IO FrameRead
-readFrame sock = do
-  mhdr <- recvExact sock 4
-  case mhdr of
-    Nothing -> pure FrameEof
-    Just hdr ->
-      let len = parseFrameLength hdr
-       in if len < 0 || len > maxFrame
-            then pure (FrameOversize len)
-            else do
-              mbody <- recvExact sock len
-              case mbody of
-                -- A length prefix arrived and the body did not: the sender is gone
-                -- mid-frame. §4.11's framing arm — a refusal, not an EOF.
-                Nothing -> pure (FrameRefused FrameTruncated)
-                Just body -> pure (FrameOk body)
-
--- | Discard exactly @n@ bytes off the socket, STREAMED in bounded chunks — never
--- buffered, so §4.10(a)'s allocation-safety still binds on the drain (§4.11 R-j).
--- 'False' when the sender went away first.
-discardExact :: Socket -> Int -> IO Bool
-discardExact sock = go
-  where
-    go 0 = pure True
-    go n = do
-      chunk <- recv sock (min n 65536)
-      if BS.null chunk then pure False else go (n - BS.length chunk)
-
--- | Serialized framed write (responses + outbound requests share the socket).
-writeFramed :: ConnIO -> Envelope -> IO ()
-writeFramed cio env =
-  withMVar (ioWriteLock cio) $ \_ -> do
-    r <- (try (sendAll (ioSock cio) (frameOfEnvelope env)) :: IO (Either SomeException ()))
-    case r of
-      Left e -> dbg ("writeFramed exc: " ++ show e)
-      Right () -> pure ()
-
--- ── §6.11 demux ────────────────────────────────────────────────────────────────
-
--- | Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller.
-routeResponse :: ConnIO -> Envelope -> IO ()
-routeResponse cio env = atomically $ do
-  let requestId = fromMaybe "" (textField (envRoot env) "request_id")
-  m <- readTVar (ioPending cio)
-  case Map.lookup requestId m of
-    Just slot -> writeTVar slot (Just (Just env))
-    Nothing -> pure ()
-
--- | §6.13(b) outbound primitive: register a reply slot, send the request, then
--- 'retry' until the reader fills the slot (or the connection closes).
--- The whole await is one composable STM transaction — no condition variable.
---
--- THE DEADLINE BELONGS TO THE CALL (§6.11(c), GUIDE-CONFORMANCE §7a.1b; R-h):
--- "Per-request deadlines MUST be enforced at the request layer, not via
--- connection-wide deadline primitives … that would race across concurrent
--- in-flight requests on the same connection." So the timer is a 'registerDelay'
--- TVar created for THIS request and raced in the SAME transaction ('orElse') as
--- this request's own reply slot — nothing on the socket, nothing shared with any
--- other pending request. On expiry the pending entry is removed (as on every
--- exit), so a late reply finds no slot and is dropped, never mis-routed.
--- @Nothing@ is no deadline: wait for the reply or the close, as before.
-outboundWithin :: ConnIO -> Maybe Word64 -> Envelope -> IO OutboundResult
-outboundWithin cio mdeadline request = do
-  let requestId = fromMaybe "" (textField (envRoot request) "request_id")
-  slot <- newTVarIO Nothing
-  atomically $ modifyTVar' (ioPending cio) (Map.insert requestId slot)
-  writeFramed cio request
-  expired <- case mdeadline of
-    Nothing -> pure Nothing
-    Just ms -> Just <$> registerDelay (fromIntegral ms * 1000)
-  let awaitReply = do
-        mres <- readTVar slot
-        closed <- readTVar (ioClosed cio)
-        case mres of
-          Just (Just env) -> pure (OutReply env)
-          Just Nothing -> pure OutBroken
-          Nothing -> if closed then pure OutBroken else retry
-      awaitExpiry = case expired of
-        Nothing -> retry
-        Just t -> readTVar t >>= check >> pure OutTimedOut
-  result <- atomically (awaitReply `orElse` awaitExpiry)
-  atomically $ modifyTVar' (ioPending cio) (Map.delete requestId)
-  pure result
-
--- | 'outboundWithin' with no deadline, in the old shape.
-outbound :: ConnIO -> Envelope -> IO (Maybe Envelope)
-outbound cio request = do
-  r <- outboundWithin cio Nothing request
-  pure $ case r of
-    OutReply env -> Just env
-    _ -> Nothing
-
--- | Wake every pending outbound waiter on connection close.
-closeConnIO :: ConnIO -> IO ()
-closeConnIO cio = atomically $ do
-  writeTVar (ioClosed cio) True
-  m <- readTVar (ioPending cio)
-  mapM_ (\slot -> writeTVar slot (Just Nothing)) (Map.elems m)
+makeConnIO :: Channel -> Socket -> IO ConnIO
+makeConnIO ch sock =
+  ConnIO ch sock <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
 dbgEnabled = unsafePerformIO (maybe False (const True) <$> lookupEnv "EC_DEBUG")
 
 dbg :: String -> IO ()
-dbg s = if dbgEnabled then hPutStrLn stderr ("[transport] " ++ s) else pure ()
+dbg s = when dbgEnabled (hPutStrLn stderr ("[transport] " ++ s))
 
--- ── reader loop (§6.11 demux + §4.8 concurrent dispatch) ──────────────────────
+-- | Write one envelope as one frame, atomically (§6.11 (a′)). 'False' after this
+-- side's CLOSE or on a dead transport.
+writeEnvelope :: ConnIO -> Envelope -> IO Bool
+writeEnvelope cio env = sendFrameBytes (ioChan cio) (frameOfEnvelope env)
 
--- | Put the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires on the wire for a
--- frame refused BEFORE it became an admitted request.
---
--- An EMPTY @request_id@ IS the best-effort form, not a bug: §4.11 prescribes
--- exactly that where no id can be recovered ("otherwise a best-effort coded frame
--- carrying no correlation"). The alternative this replaced was silence — §4.11's
--- other named non-conformant behaviour, "the weaker of the two precisely because
--- nothing surfaces it".
+-- ── reading frames off the session ───────────────────────────────────────────
+
+data FrameRead
+  = FrOk ByteString
+  | -- | §4.10(a): the DECLARED length is over 'maxFrame'; the body is unread.
+    FrOversize Int
+  | -- | The other end's CLOSE, on a frame boundary.
+    FrClosed
+  | -- | The transport ended without a CLOSE (truncated).
+    FrEnded
+  | -- | A malformed message, or a CLOSE inside a frame: end with no byte (§4.0).
+    FrBroken
+
+readFrameS :: Channel -> IO FrameRead
+readFrameS ch = do
+  h <- readPlain ch True 4
+  case h of
+    PlainOk hdr ->
+      let len = parseFrameLength hdr
+       in if len < 0 || len > maxFrame
+            then pure (FrOversize len)
+            else do
+              b <- readPlain ch False len
+              pure $ case b of
+                PlainOk body -> FrOk body
+                PlainEnded -> FrEnded
+                _ -> FrBroken
+    PlainClosed -> pure FrClosed
+    PlainEnded -> pure FrEnded
+    PlainBroken -> pure FrBroken
+
+-- | Discard exactly @n@ bytes of the frame stream, in bounded chunks (§4.10(a):
+-- never buffered whole). 'False' when the session ended first.
+discardPlain :: Channel -> Int -> IO Bool
+discardPlain ch = go
+  where
+    go 0 = pure True
+    go n = do
+      r <- readPlain ch False (min n 65536)
+      case r of
+        PlainOk b -> go (n - BS.length b)
+        _ -> pure False
+
+-- ── §6.11 demux ──────────────────────────────────────────────────────────────
+
+-- | Route an inbound EXECUTE_RESPONSE to its awaiting caller; one answering
+-- nothing outstanding on this session is discarded (§4.2a).
+routeResponse :: ConnIO -> Envelope -> IO ()
+routeResponse cio env = atomically $ do
+  let requestId = fromMaybe "" (textField (envRoot env) "request_id")
+  m <- readTVar (ioPending cio)
+  case Map.lookup requestId m of
+    Just slot -> writeTVar slot (Just (RReply env))
+    Nothing -> pure ()
+
+-- | Resolve every outstanding request with @r@ (the other end's CLOSE: not
+-- admitted; the transport's end: broken).
+resolveAll :: ConnIO -> Reply -> STM ()
+resolveAll cio r = do
+  m <- readTVar (ioPending cio)
+  mapM_ (\slot -> readTVar slot >>= maybe (writeTVar slot (Just r)) (const (pure ()))) (Map.elems m)
+
+-- | §6.13(b) outbound primitive: register a reply slot, send, then wait for the
+-- reader to fill it, the session to end, or THIS request's deadline (§6.11(c) —
+-- a timer owned by the call, never a connection-wide one).
+outboundWithin :: ConnIO -> Maybe Word64 -> Envelope -> IO OutboundResult
+outboundWithin cio mdeadline request = do
+  peerClosed <- readTVarIO (ioPeerClosed cio)
+  if peerClosed
+    then pure OutNotAdmitted
+    else do
+      let requestId = fromMaybe "" (textField (envRoot request) "request_id")
+      slot <- newTVarIO Nothing
+      atomically $ modifyTVar' (ioPending cio) (Map.insert requestId slot)
+      sent <- writeEnvelope cio request
+      result <-
+        if not sent
+          then pure OutBroken
+          else do
+            expired <- case mdeadline of
+              Nothing -> pure Nothing
+              Just ms -> Just <$> registerDelay (fromIntegral ms * 1000)
+            let awaitReply = do
+                  mres <- readTVar slot
+                  ended <- readTVar (ioEnded cio)
+                  case mres of
+                    Just (RReply env) -> pure (OutReply env)
+                    Just RBroken -> pure OutBroken
+                    Just RNotAdmitted -> pure OutNotAdmitted
+                    Nothing -> if ended then pure OutBroken else retry
+                awaitExpiry = case expired of
+                  Nothing -> retry
+                  Just t -> readTVar t >>= check >> pure OutTimedOut
+            atomically (awaitReply `orElse` awaitExpiry)
+      atomically $ modifyTVar' (ioPending cio) (Map.delete requestId)
+      pure result
+
+-- | The transport is gone: wake every waiter.
+markEnded :: ConnIO -> IO ()
+markEnded cio = atomically $ do
+  writeTVar (ioEnded cio) True
+  resolveAll cio RBroken
+
+-- | §4.11: the coded EXECUTE_RESPONSE for a frame refused before admission. An
+-- empty @request_id@ is the best-effort uncorrelated form.
 refusePreAdmission :: ConnIO -> Text -> Int -> Text -> IO ()
 refusePreAdmission cio requestId status code =
-  writeFramed cio (Envelope (makeResponse requestId status (errorResult Nothing code)) [])
+  void (writeEnvelope cio (Envelope (makeResponse requestId status (errorResult Nothing code)) []))
 
+-- ── close (§4.0) ─────────────────────────────────────────────────────────────
+
+-- | Stop admitting; send CLOSE once nothing admitted is unanswered (bounded by
+-- the drain deadline).
+beginClose :: ConnIO -> IO ()
+beginClose cio = do
+  already <- atomically $ do
+    c <- readTVar (ioClosing cio)
+    writeTVar (ioClosing cio) True
+    pure c
+  unless already $ void $ forkIO $ do
+    deadline <- registerDelay (drainDeadlineMs * 1000)
+    atomically $ do
+      n <- readTVar (ioInflight cio)
+      late <- readTVar deadline
+      ended <- readTVar (ioEnded cio)
+      check (n == 0 || late || ended)
+    sendCloseMsg (ioChan cio)
+    -- the drain is bounded: past the deadline the transport is cut off
+    expired <- registerDelay (drainDeadlineMs * 1000)
+    atomically $ readTVar expired >>= \e -> readTVar (ioEnded cio) >>= \d -> check (e || d)
+    ended <- readTVarIO (ioEnded cio)
+    unless ended $ void (try (close (ioSock cio)) :: IO (Either SomeException ()))
+
+-- ── the established session's read loop ──────────────────────────────────────
+
+-- | Read frames until the session ends. Answers when the transport is done with.
 readLoop :: ConnIO -> (Envelope -> IO ()) -> IO ()
 readLoop cio onExecute = loop
   where
+    ch = ioChan cio
     loop = do
-      mpayload <- (try (readFrame (ioSock cio)) :: IO (Either SomeException FrameRead))
-      case mpayload of
-        Left e -> dbg ("readFrame exc: " ++ show e)
-        Right FrameEof -> dbg "readFrame EOF"
-        -- §4.11 (0.8.2.29): WHERE THE CLOSE IS A CHOICE IT IS BOUNDED BY WHAT IS IN
-        -- FLIGHT. An oversize frame was consumed whole as far as framing goes — the
-        -- length prefix completed — so the stream is resynchronizable and the close
-        -- is a choice. With ADMITTED requests in flight, §4.9(c) owes each a response
-        -- and §4.10 forbids degrading service to them: answer 413, discard EXACTLY
-        -- the declared length (streamed, never buffered) and continue. Idle, the
-        -- close stays — it keeps a DoS-sized prefix cheap to refuse (coordinator's
-        -- option (b)). Only the TRUNCATED arm below may force a close.
-        Right (FrameOversize declared) -> do
+      fr <- readFrameS ch
+      case fr of
+        FrBroken -> dbg "malformed message: the session ends with no byte"
+        FrEnded -> dbg "transport ended without CLOSE (truncated)"
+        FrClosed -> do
+          -- The other end's CLOSE (§4.0 Close step 3): every request of ours still
+          -- outstanding there was not admitted. Answer what this side admitted,
+          -- then send this side's CLOSE; the transport ends after both.
+          atomically $ do
+            writeTVar (ioPeerClosed cio) True
+            writeTVar (ioClosing cio) True
+            resolveAll cio RNotAdmitted
+          deadline <- registerDelay (drainDeadlineMs * 1000)
+          atomically $ do
+            n <- readTVar (ioInflight cio)
+            late <- readTVar deadline
+            check (n == 0 || late)
+          sendCloseMsg ch
+        FrOversize declared -> do
+          -- §4.10(a) / §4.11: 413, correlated by nothing (the body is unread). The
+          -- prefix completed, so with ADMITTED requests in flight the stream is
+          -- resynchronized by discarding exactly the declared length and the
+          -- session continues; idle, this side closes.
           let (status, code) = preAdmissionRefusal (Left FrameTooLarge)
-          dbg ("oversize frame: " ++ show declared)
           refusePreAdmission cio "" status code
           inflight <- readTVarIO (ioInflight cio)
           if inflight > 0
             then do
-              drained <- (try (discardExact (ioSock cio) declared) :: IO (Either SomeException Bool))
-              case drained of
-                Right True -> loop
-                _ -> dbg "oversize drain: sender gone"
-            else pure ()
-        Right (FrameRefused fr) -> do
-          -- §4.11: the coded frame goes out and THEN the loop ends. A truncated
-          -- body never arrived — the sender is gone mid-frame and the framing is
-          -- lost — so this is the one arm that may force the close. It is a choice
-          -- made AFTER answering, never an alternative to answering. No id is
-          -- recoverable here (the body was never read), so this is the best-effort
-          -- uncorrelated form.
-          let (status, code) = preAdmissionRefusal (Left fr)
-          dbg ("framing refusal: " ++ show fr)
-          refusePreAdmission cio "" status code
-        Right (FrameOk payload) -> do
-          case envelopeOfFrame payload of
-            -- A COMPLETE frame the decoder refused. The framing is intact, so we
-            -- answer and keep serving — this used to drop the frame, which rejected
-            -- it (correct) and then said nothing (wrong): the sender blocked until
-            -- its own §6.11(c) deadline and a refusal was indistinguishable from a
-            -- dead peer.
-            --
-            -- THE CODE IS THE CAUSE'S (§4.11, §5.2a). Every cause answered
-            -- @non_canonical_ecf@ until 0.8.2.24/.25 pinned them apart: a mis-keyed
-            -- @included@ entry is @400 hash_mismatch@ (its encoding is canonical —
-            -- what is false is the claim the key makes), bytes that decode and are
-            -- not canonical ECF — the whole class, not only a tag (0.8.2.27, R-x) —
-            -- are @non_canonical_ecf@, and everything else that never becomes an
-            -- Envelope is @400 invalid_request@.
-            --
-            -- The frame is still REJECTED; only the request_id is salvaged, to
-            -- correlate the response, and an unrecoverable id yields the
-            -- uncorrelated best-effort frame rather than silence.
-            Left e -> do
-              dbg ("envelopeOfFrame FAIL: " ++ show e)
-              let (status, code) = preAdmissionRefusal (Right e)
-              refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
-              loop
-            Right env -> do
-              if entType (envRoot env) == "system/protocol/execute/response"
-                then dbg ("recv RESPONSE rid=" ++ show (textField (envRoot env) "request_id")) >> routeResponse cio env
-                else do
-                  dbg ("recv EXECUTE rid=" ++ show (textField (envRoot env) "request_id"))
-                  -- ADMITTED: counted before its thread starts, released after its
-                  -- response is written (or the attempt failed) — R-j's bound.
-                  atomically $ modifyTVar' (ioInflight cio) (+ 1)
-                  void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
-              loop
+              okD <- discardPlain ch declared
+              when okD loop
+            else
+              -- idle: nothing admitted is unanswered, so this side's CLOSE goes now;
+              -- the stream is not resynchronized, so the transport ends with it
+              sendCloseMsg ch
+        FrOk payload -> do
+          handleFrame payload
+          loop
+    handleFrame payload = case envelopeOfFrame payload of
+      Left e -> do
+        -- A complete frame the decoder refused: answered with the cause's code,
+        -- correlated where the id is recoverable (§4.11), and the session continues.
+        dbg ("envelopeOfFrame FAIL: " ++ show e)
+        let (status, code) = preAdmissionRefusal (Right e)
+        sent <- closeSent ch
+        unless sent $ refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
+      Right env
+        | entType (envRoot env) == "system/protocol/execute/response" -> routeResponse cio env
+        | otherwise -> do
+            sent <- closeSent ch
+            closing <- readTVarIO (ioClosing cio)
+            let rid = fromMaybe "" (textField (envRoot env) "request_id")
+            if sent
+              then dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
+              else
+                if closing && entType (envRoot env) == "system/protocol/execute"
+                  then refusePreAdmission cio rid 503 "session_closing"
+                  else do
+                    atomically $ modifyTVar' (ioInflight cio) (+ 1)
+                    void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
 
--- | Serve one accepted connection. A fresh per-connection 'Conn' holds the
--- handshake state + the §6.13(b) outbound seam wired to this connection's IO.
+-- | Dispatch one admitted inbound frame and write its response.
+executeWith :: Peer -> Conn -> ConnIO -> Envelope -> IO ()
+executeWith peer conn cio env = do
+  -- Per-request isolation: an exception on one adversarial request does NOT tear
+  -- down the session (§3.3 every EXECUTE receives a response).
+  resp <- (try (dispatch peer conn env) :: IO (Either SomeException (Maybe Envelope)))
+  let out = case resp of
+        Right r -> r
+        Left _ -> internalErrorResponse env
+  case out of
+    Just r -> void (writeEnvelope cio r)
+    Nothing -> pure ()
+
+-- | Run an established session to its end, then release the socket.
+runEstablished :: Peer -> Conn -> ConnIO -> IO ()
+runEstablished peer conn cio = do
+  readLoop cio (executeWith peer conn cio)
+  markEnded cio
+  void (try (close (ioSock cio)) :: IO (Either SomeException ()))
+
+-- ── responder ────────────────────────────────────────────────────────────────
+
+-- | Serve one accepted connection as the responder (§4.0, §4.1, §4.2). Within the
+-- (f) deadline: the key exchange, the first frame, and an @authenticate@. A
+-- session that fails before its first frame, or whose first frame from the
+-- initiator is anything but @authenticate@, ends with no byte. A refused
+-- @authenticate@ is answered, then the session drains and closes, discarding what
+-- was pipelined behind it.
 serveConnection :: Peer -> Socket -> IO ()
 serveConnection peer sock = do
   setSocketOption sock NoDelay 1
-  cio <- makeConnIO sock
-  conn <- newConn
-  writeIORef (connOutbound conn) (Just (outboundWithin cio))
-  let onExecute env = do
-        -- Per-request isolation: an exception on one adversarial request must NOT
-        -- tear down the connection (§3.3 every EXECUTE receives a response).
-        resp <- (try (dispatch peer conn env) :: IO (Either SomeException (Maybe Envelope)))
-        let out = case resp of
-              Right r -> r
-              Left _ -> internalErrorResponse env
-        case out of
-          Just r -> writeFramed cio r
-          Nothing -> pure ()
-  readLoop cio onExecute
-  closeConnIO cio
-  void (try (close sock) :: IO (Either SomeException ()))
+  address <- either (const "") show <$> (try (getPeerName sock) :: IO (Either SomeException SockAddr))
+  let hangUp = void (try (close sock) :: IO (Either SomeException ()))
+  -- (e): counted until authenticated; past the bound the oldest is dropped
+  ticket <- registerPreAuth peer hangUp
+  admitted <- admitHandshake peer -- (h)
+  if not admitted
+    then releasePreAuth peer ticket >> hangUp
+    else do
+      budget <- newIORef preEstablishmentBytes -- (g)
+      let st = limitStream budget (socketStream sock)
+      r <- timeout (authDeadlineMs * 1000) (preAuth st) -- (f)
+      releasePreAuth peer ticket
+      case r of
+        Just (Just (conn, cio, True)) -> do
+          writeIORef budget maxBound
+          session <- nextSessionId peer
+          writeIORef (connOutbound conn) (Just (outboundWithin cio))
+          recordConnection peer conn session (T.pack address) True
+          runEstablished peer conn cio `finally` recordConnection peer conn session "" False
+        Just (Just (_, cio, False)) -> do
+          -- refused authenticate: answered already; drain and close
+          writeIORef budget maxBound
+          beginClose cio
+          _ <- timeout (drainDeadlineMs * 1000) (discardUntilEnd cio)
+          markEnded cio
+          hangUp
+        _ -> hangUp
+  where
+    preAuth st = do
+      hs <- try (responderHandshake releaseOps st) :: IO (Either SomeException (Either String (Sess, ByteString)))
+      case hs of
+        Right (Right (sess, h)) -> do
+          ch <- newChannel sess st
+          cio <- makeConnIO ch sock
+          conn <- newConn
+          writeIORef (connBinding conn) h
+          first <- responderFirstFrame peer h
+          _ <- writeEnvelope cio first
+          fr <- readFrameS ch
+          case fr of
+            FrOk payload -> case envelopeOfFrame payload of
+              Right env
+                | isAuthenticate peer (envRoot env) -> do
+                    executeWith peer conn cio env
+                    est <- readIORef (connEstablished conn)
+                    pure (Just (conn, cio, est))
+                | otherwise -> do
+                    dbg ("pre-establishment frame is not authenticate: " ++ show (envRoot env))
+                    pure Nothing -- §4.2: anything else, no frame
+              Left e -> do
+                dbg ("pre-establishment frame refused: " ++ show e)
+                -- In authenticate's place and refused before admission: the
+                -- cause's code (§4.11 reaches authenticate), then drain and close.
+                let (status, code) = preAdmissionRefusal (Right e)
+                refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
+                pure (Just (conn, cio, False))
+            _ -> dbg "no frame after the first frame" >> pure Nothing
+        Right (Left e) -> dbg ("handshake: " ++ e) >> pure Nothing
+        Left e -> dbg ("handshake exception: " ++ show e) >> pure Nothing
+    discardUntilEnd cio = do
+      fr <- readFrameS (ioChan cio)
+      case fr of
+        FrOk _ -> discardUntilEnd cio
+        _ -> pure ()
 
 -- | Listen on 127.0.0.1:port (0 = auto). Returns the socket + the bound port.
 listenOn :: Int -> IO (Socket, Int)
@@ -347,39 +458,118 @@ acceptLoop peer sock = forever $ do
   (conn, _) <- accept sock
   void (forkIO (serveConnection peer conn))
 
--- | Run a single bidirectional connection's serve + dispatcher (used by the smoke
--- runner's client side: the dialing peer also serves reentrant EXECUTEs so the
--- §6.11 reentry surface works both directions). Returns the 'ConnIO' outbound
--- primitive so the caller can originate requests over the same connection.
-runWithConn :: Peer -> Socket -> IO (Conn, ConnIOHandle)
-runWithConn peer sock = do
-  setSocketOption sock NoDelay 1
-  cio <- makeConnIO sock
-  conn <- newConn
-  writeIORef (connOutbound conn) (Just (outboundWithin cio))
-  let onExecute env = do
-        resp <- (try (dispatch peer conn env) :: IO (Either SomeException (Maybe Envelope)))
-        let out = case resp of Right r -> r; Left _ -> internalErrorResponse env
-        case out of Just r -> writeFramed cio r; Nothing -> pure ()
-  _ <- forkIO $ do
-    readLoop cio onExecute
-    closeConnIO cio
-  pure (conn, ConnIOHandle cio)
+-- ── initiator ────────────────────────────────────────────────────────────────
 
--- | Opaque handle exposing the outbound send over a 'runWithConn' connection.
+-- | Opaque handle on one session this peer is part of.
 newtype ConnIOHandle = ConnIOHandle ConnIO
 
--- | Send an EXECUTE envelope over a 'runWithConn' connection, awaiting the
--- correlated EXECUTE_RESPONSE by @request_id@ (§6.11 demux). Used by the smoke
--- client to originate requests on the same bidirectional connection.
-sendOver :: ConnIOHandle -> Envelope -> IO (Maybe Envelope)
-sendOver (ConnIOHandle cio) = outbound cio
+-- | An established session this peer dialed.
+data Dialed = Dialed
+  { dConn :: Conn
+  , dHandle :: ConnIOHandle
+  , dRemote :: Remote
+  , dGrant :: Maybe (Entity, [(ByteString, Entity)])
+    -- ^ the responder's grant: the authenticate response's @result@ and @included@
+  }
 
--- | 'sendOver' with a per-request deadline in ms (§6.11(c)) — the R-h seam.
+-- | Dial @host:port@ as the initiator (§4.0, §4.1, §4.7). A dial names a peer;
+-- 'DialDiscover' authenticates whatever key answers and sends nothing after the
+-- exchange until its caller accepts the received peer-id. The responder is
+-- authenticated by §4.7's eight checks before this peer identifies itself; any
+-- failure ends the session with no frame. Then @authenticate@, and the session is
+-- established when the responder accepts it. This side serves the responder's
+-- EXECUTEs on the same session (§4.1: symmetric).
+dialSession :: Peer -> String -> Int -> DialTarget -> IO (Either String Dialed)
+dialSession peer host port target = do
+  addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just (show port))
+  sock <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
+  let hangUp = void (try (close sock) :: IO (Either SomeException ()))
+  c <- try (connect sock (addrAddress addr)) :: IO (Either SomeException ())
+  case c of
+    Left e -> hangUp >> pure (Left ("connect: " ++ show e))
+    Right () -> do
+      setSocketOption sock NoDelay 1
+      let st = socketStream sock
+      r <- timeout (authDeadlineMs * 1000) (initiate sock st)
+      case r of
+        Just (Right d) -> pure (Right d)
+        Just (Left e) -> hangUp >> pure (Left e)
+        Nothing -> hangUp >> pure (Left "dial: deadline")
+  where
+    initiate sock st = do
+      hs <- initiatorHandshake releaseOps [suiteName] st
+      case hs of
+        Left e -> pure (Left e)
+        Right (sess, h) -> do
+          ch <- newChannel sess st
+          fr <- readFrameS ch
+          case fr of
+            FrOk payload -> case envelopeOfFrame payload of
+              Left _ -> pure (Left "first frame does not decode")
+              Right env -> do
+                let dialed = case target of DialPeer pid -> Just pid; DialDiscover _ -> Nothing
+                case verifyResponderFrame h dialed env of
+                  Left why -> pure (Left ("responder not authenticated: " ++ why))
+                  Right remote -> do
+                    accepted <- case target of
+                      DialPeer _ -> pure True
+                      DialDiscover ok' -> ok' (remotePeerId remote)
+                    if not accepted
+                      then pure (Left "discovery dial: the caller did not accept the peer")
+                      else authenticateAs sock ch h remote
+            _ -> pure (Left "no first frame")
+    authenticateAs sock ch h remote = do
+      cio <- makeConnIO ch sock
+      conn <- newConn
+      writeIORef (connBinding conn) h
+      writeIORef (connRemote conn) (Just remote)
+      writeIORef (connOutbound conn) (Just (outboundWithin cio))
+      _ <- forkIO (runEstablished peer conn cio)
+      auth <- initiatorAuthenticate peer h remote "authenticate-1"
+      res <- outboundWithin cio (Just (fromIntegral authDeadlineMs)) auth
+      case res of
+        OutReply env
+          | uintField (envRoot env) "status" == Just 200 -> do
+              writeIORef (connEstablished conn) True
+              let result = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
+              writeIORef (connPeerGrant conn) result
+              session <- nextSessionId peer
+              recordConnection peer conn session (T.pack host <> ":" <> T.pack (show port)) True
+              pure (Right (Dialed conn (ConnIOHandle cio) remote ((\g -> (g, envIncluded env)) <$> result)))
+          | otherwise -> do
+              beginClose cio
+              pure (Left ("authenticate refused: " ++ show (uintField (envRoot env) "status")))
+        _ -> do
+          markEnded cio
+          pure (Left "authenticate: no response")
+
+-- | Send an EXECUTE envelope on a session, awaiting the correlated
+-- EXECUTE_RESPONSE by @request_id@ (§6.11 demux).
+sendOver :: ConnIOHandle -> Envelope -> IO (Maybe Envelope)
+sendOver h env = do
+  r <- sendOverWithin h Nothing env
+  pure $ case r of
+    OutReply e -> Just e
+    _ -> Nothing
+
+-- | 'sendOver' with a per-request deadline in ms (§6.11(c)).
 sendOverWithin :: ConnIOHandle -> Maybe Word64 -> Envelope -> IO OutboundResult
 sendOverWithin (ConnIOHandle cio) = outboundWithin cio
 
--- | How many outbound requests are awaiting a reply on this connection. Test
--- surface: an expired request's entry must be gone (R-h).
+-- | Write one envelope as a frame with no reply expected (test surface).
+sendRaw :: ConnIOHandle -> Envelope -> IO Bool
+sendRaw (ConnIOHandle cio) = writeEnvelope cio
+
+-- | Close the session from this side (§4.0 Close) and wait for its end.
+closeSession :: ConnIOHandle -> IO ()
+closeSession (ConnIOHandle cio) = do
+  beginClose cio
+  atomically (readTVar (ioEnded cio) >>= check)
+
+-- | Has the session ended?
+sessionEnded :: ConnIOHandle -> IO Bool
+sessionEnded (ConnIOHandle cio) = readTVarIO (ioEnded cio)
+
+-- | How many outbound requests await a reply on this session (test surface).
 pendingCount :: ConnIOHandle -> IO Int
 pendingCount (ConnIOHandle cio) = Map.size <$> readTVarIO (ioPending cio)

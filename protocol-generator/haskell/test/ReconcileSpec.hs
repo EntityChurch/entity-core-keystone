@@ -51,7 +51,7 @@ import qualified Data.ByteString as BS
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Network.Socket (Socket)
+
 import Test.Hspec
 
 import EntityCore.Codec.CBOR (encode)
@@ -59,7 +59,7 @@ import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), formatPeerId)
-import EntityCore.Wire (makeExecute)
+import EntityCore.Wire (makeExecuteTo)
 
 import PeerHarness (dropPolicyEntries)
 import WireHarness
@@ -103,7 +103,7 @@ admitted a = case a of Answer 200 _ _ -> True; _ -> False
 type Row = (String, Maybe Value, Answer -> Bool, String)
 
 -- | A mint at @op@ whose params carry @grants@ = the given value ('Nothing': absent).
-mintOn :: Socket -> Identity -> Text -> Maybe Value -> IO Answer
+mintOn :: WConn -> Identity -> Text -> Maybe Value -> IO Answer
 mintOn sock who op mg =
   let gs = maybe [] (\g -> [(VText "grants", g)]) mg
       mk parent = case op of
@@ -179,7 +179,7 @@ chainDispatch parentGs childGs = withListeningPeer $ \_ port -> withConn port $ 
       root = tokenOf peerOwner mid Nothing parentGs
       child = tokenOf mid cl (Just (entHash root)) childGs
       params = makeEntity "system/capability/request" (VMap [(VText "grants", VArray [])])
-      exec = makeExecute "c" "system/capability" "request" params Nothing (idIdentityHash cl) (Just (entHash child))
+      exec = makeExecuteTo (Just (idPeerId peerOwner)) "c" "system/capability" "request" params Nothing (idIdentityHash cl) (Just (entHash child))
       ents = [idPeerEntity cl, signEntity cl exec, root, signEntity peerOwner root, child, signEntity mid child, idPeerEntity mid, idPeerEntity peerOwner]
   rxSend sock (encode (envelopeToCbor (Envelope exec [(entHash e, e) | e <- ents])))
 
@@ -302,17 +302,18 @@ spec = describe "Q-R: the post-first-port reconciliation (R1-R8), over the wire"
       [a, b, c] `shouldBe` replicate 3 (Answer 403 "capability_denied" "c")
 
   describe "R8 a signed non-connect EXECUTE before the handshake (§4.2, §4.7 0.8.2.5)" $ do
-    it "R8 never-handshaken, signed, own namespace -> 401 authentication_failed (registered and unregistered path); control: after the handshake -> 200 / 404" $ do
+    it "R8 never-handshaken, signed, own namespace -> NO frame (registered and unregistered path); control: after the handshake -> 200 / 404" $ do
       let own rel = "/" <> idPeerId peerOwner <> "/" <> rel
       a <- preHandshake False (own "system/capability")
       b <- preHandshake False (own "app/nothing-here")
       c <- preHandshake True (own "system/capability")
       d <- preHandshake True (own "app/nothing-here")
-      (a, b, c, d) `shouldBe` (Answer 401 "authentication_failed" "p", Answer 401 "authentication_failed" "p", Answer 200 "" "p", Answer 404 "handler_not_found" "p")
-    it "R8 still answered FIRST before the handshake: an invalid path -> 400 invalid_path; a canonical foreign namespace -> 400 invalid_request" $ do
+      -- INVERTED (0.8.3.26 §4.2): before establishment, NO frame (was 401).
+      (a, b, c, d) `shouldBe` (NoFrame, NoFrame, Answer 200 "" "p", Answer 404 "handler_not_found" "p")
+    it "R8 before the handshake an invalid path and a canonical foreign namespace also get NO frame (§4.2; was 400)" $ do
       a <- preHandshake False "/foo/system/capability"
       b <- preHandshake False ("/" <> idPeerId mid <> "/system/capability")
-      (a, b) `shouldBe` (Answer 400 "invalid_path" "p", Answer 400 "invalid_request" "p")
+      (a, b) `shouldBe` (NoFrame, NoFrame)
   where
     withOps g v = case g of
       VMap kvs -> VMap ([(kk, vv) | (kk, vv) <- kvs, kk /= VText "operations"] ++ [(VText "operations", v)])

@@ -47,6 +47,9 @@ import qualified PropertySpec
 import qualified ScopeAlgebraSpec
 import qualified ServeBoundSpec
 import qualified SelftestSpec
+import qualified SessionSpec
+import qualified SessionPeerSpec
+import qualified LiveSessionSpec
 import qualified TypeRegistrySpec
 
 main :: IO ()
@@ -97,3 +100,6 @@ main = hspec $ do
   Rev12Spec.spec
   Rev14Spec.spec
   Rev15Spec.spec
+  SessionSpec.spec
+  SessionPeerSpec.spec
+  LiveSessionSpec.spec

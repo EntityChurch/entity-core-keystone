@@ -19,7 +19,8 @@
                             convention the Go entity-peer --name and peer-manager use).
                             Without --name a fixed test seed is used (stable peer_id).
 
-   Binds loopback; run validate-peer in the same network namespace. A single
+   Every connection is the encrypted session (core 0.8.3.26 §4.0); there is no
+   plaintext mode. Binds loopback; run validate-peer in the same network namespace. A single
    `LISTENING …` line on stdout signals readiness. *)
 
 open Entitycore_codec

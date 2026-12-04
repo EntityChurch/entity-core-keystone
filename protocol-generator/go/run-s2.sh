@@ -142,15 +142,24 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        TestRev14RawWritesAndMarkerUnbindRestores (200 → 404 not_registered).
 #  242 = + two §4.4 (0.8.3.26) rows in rev15_test.go: a dead matched entry's ttl_ms still
 #        bounds the handshake floor token; its expires_at does not.
-FLOOR="${GO_TEST_FLOOR:-242}"
+#  272 = the encrypted session (core 0.8.3.26 §4.0): internal/session (offer, flights,
+#        transport, the 30-field known-answer replay from both roles), the peer's session
+#        transport (session_peer_test.go, first_frame_test.go), the connect handler
+#        rewritten for authenticate/renew (connect_order_test.go), and S0's two
+#        empty-own-grant rows. Deleted with the plaintext connection: the hello-request,
+#        nonce and half-open rows.
+FLOOR="${GO_TEST_FLOOR:-272}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
-# workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.
+# workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the
+# codec C-ABI's session.c over libsodium (static), compiled by cgo. -tags ecseeds
+# compiles the TEST build of it (seeded ephemerals for the known-answer test); the
+# release check below proves the peer binary, built without the tag, has none of it.
 # No pipe: `cmd | tee` reports the exit status of tee.
 out="$(podman run $PODMAN_RUN_CAPS --rm --network=none --security-opt label=disable \
   -v "$REPO_ROOT":/work:Z -w /work/protocol-generator/go/src \
   entity-core-keystone/go:latest \
-  bash -lc 'CGO_ENABLED=0 GOWORK=off go test -v -count=1 ./...' 2>&1)" || {
+  bash -lc 'CGO_ENABLED=1 GOWORK=off go test -tags ecseeds -v -count=1 ./... && CGO_ENABLED=1 GOWORK=off go build -o /tmp/go-host ./cmd/host && n=$(go tool nm /tmp/go-host | grep -c "ec_session_new_seeded\|ec_session_test_split_keys\|gotest_" || true) && echo "release-seeded-symbols: $n" && [ "$n" -eq 0 ]' 2>&1)" || {
   echo "$out"; echo "run-s2: go test FAILED" >&2; exit 1; }
 echo "$out" | grep -E '^(ok|FAIL|---)' || true
 

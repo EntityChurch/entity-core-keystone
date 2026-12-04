@@ -70,37 +70,11 @@ func TestReReservedFormatInIncludedRefusesTheEnvelope(t *testing.T) {
 	}
 }
 
-// (3) a hello offering a reserved identifier ALONGSIDE a supported one is not
+// (3) an authenticate offering a reserved identifier ALONGSIDE a supported one is not
 // refused for it — it simply does not intersect. Regression row (already true).
-// PLANT: refuse the hello when hash_formats names any unknown identifier.
+// PLANT: refuse the authenticate when hash_formats names any unknown identifier.
 func TestReReservedIdentifierInOfferListDoesNotRefuse(t *testing.T) {
-	f := newRD(t)
-	defer f.done()
-	// The handshake above already completed; drive a second peer's hello on a
-	// fresh connection with the offer list under test.
-	ln, err := f.p.Listen(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	cc, err := Dial("127.0.0.1", ln.Port())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cc.Close()
-	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(f.me.PeerID())),
-		cbor.Entry("nonce", cbor.Bytes(randomBytes(32))),
-		cbor.Entry("protocols", strList("entity-core/1.0")),
-		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
-		cbor.Entry("hash_formats", strList("ecfv1-sha512", "ecfv1-sha256")),
-		cbor.Entry("key_types", strList("ed25519")),
-	))
-	env, ok := cc.send(NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", "hello", hello)))
-	if !ok {
-		t.Fatal("no response to hello")
-	}
-	if s := ResponseStatus(env); s != 200 {
-		t.Fatalf("hello offering [sha512, sha256] answered %d, want 200", s)
-	}
+	f := newRF(t)
+	s, c := f.auth(map[string]cbor.Value{"hash_formats": strList("ecfv1-sha512", "ecfv1-sha256")})
+	f.want("authenticate offering [sha512, sha256]", s, c, 200, "")
 }

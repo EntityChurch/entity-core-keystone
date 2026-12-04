@@ -1,45 +1,52 @@
 /-
-  Transport (L4) — TCP listener + per-connection serve loop over the FFI socket
-  shim (§1.6 framing, §4.8 inbound concurrency, §6.11 reentry).
+  Transport (L4) — a TCP listener and dialer whose every connection is a session
+  (core 0.8.3.26 §4.0; `Session`), the per-session serve loop (§1.6 frames inside
+  `DATA`, §4.8 inbound concurrency, §6.11 reentry), and the two-direction close.
 
-  Concurrency model (the §7b OS-thread posture): one reader runs per connection on
-  a `.dedicated` thread (blocking recv never starves the compute pool). The reader
-  demuxes inbound frames — an EXECUTE_RESPONSE is routed to its awaiting outbound
-  caller by `request_id` (via an `IO.Promise`, the clean Lean alternative to the
-  cohort's condition variables); an EXECUTE is dispatched on its OWN dedicated
-  thread so a handler that originates an outbound EXECUTE (§6.13(b)) and awaits its
-  response does NOT block the reader. Writes (responses + outbound requests share
-  the fd) are serialized by a `Std.Mutex`. Shared store safety is the store's own
-  mutex. The §6.13(b) handler-facing outbound seam is `outbound` below, wired to
-  `conn.outbound` so a runtime-registered handler can reach it (§6.11 reentry).
+  Concurrency model (the §7b OS-thread posture): one reader runs per session on a
+  `.dedicated` thread (blocking recv never starves the compute pool). The reader
+  demuxes inbound frames by root type — an EXECUTE_RESPONSE is routed to its awaiting
+  outbound caller by `request_id` (an `IO.Promise`); an EXECUTE is dispatched on the
+  task pool so a handler that originates an outbound EXECUTE (§6.13(b)) and awaits its
+  response does NOT block the reader. Either end may send an EXECUTE once the session
+  is established (§4.1): the same loop serves a session this peer accepted and one it
+  dialed. Encrypt-and-write is one step under one lock (§6.11 (a′), `Session.sendStream`).
 -/
 import EntityCore.Peer
+import EntityCore.Session
 import Std.Sync.Mutex
 
 namespace EntityCore.Transport
 
 open EntityCore.Model
+open EntityCore.Session (SessionIO)
 open EntityCore.Peer (Peer Conn dispatch internalErrorResponse OutboundResult)
 
-/-- Per-connection IO state: the fd, a write lock, the reentry pending-map, and the
-count of ADMITTED requests still in flight (§4.11's bound on a chosen close, R-j). -/
+/-- The declared drain deadline (§4.0 Close: RECOMMENDED 30 s): how long a closing end
+waits for what it admitted to be answered before it sends `CLOSE` regardless. -/
+def drainDeadlineMs : Nat := 30000
+
+/-- Per-session IO state: the session, the reentry pending-map, and the count of
+ADMITTED requests still unanswered (§4.0 Close, §4.11's bound on a chosen close).
+`closeSent` is read and written only under `inflight`'s lock, so admission and our
+`CLOSE` are ordered: nothing is admitted after the `CLOSE` decision. -/
 structure ConnIO where
-  fd : UInt32
-  writeMutex : Std.Mutex Unit
+  sio : SessionIO
   pending : Std.Mutex (List (String × IO.Promise OutboundResult))
-  closed : IO.Ref Bool
   inflight : Std.Mutex Nat
+  closeSent : IO.Ref Bool
 
-def ConnIO.new (fd : UInt32) : IO ConnIO := do
-  pure { fd, writeMutex := ← Std.Mutex.new (),
-         pending := ← Std.Mutex.new [], closed := ← IO.mkRef false,
-         inflight := ← Std.Mutex.new 0 }
+def ConnIO.new (sio : SessionIO) : IO ConnIO := do
+  pure { sio, pending := ← Std.Mutex.new [], inflight := ← Std.Mutex.new 0,
+         closeSent := ← IO.mkRef false }
 
-/-- Serialized framed write (responses + outbound requests share the fd). -/
-def writeFramed (cio : ConnIO) (env : Envelope) : IO Unit :=
-  cio.writeMutex.atomically (EntityCore.Net.writeFrame cio.fd env)
+/-- One frame, sealed and written as one step (§6.11 (a′)). `false` when the session
+can carry nothing more from us. -/
+def writeFramed (cio : ConnIO) (env : Envelope) : IO Bool :=
+  EntityCore.Session.sendFrame cio.sio env
 
-/-- Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11). -/
+/-- Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11 (b)). One
+that answers nothing outstanding on this session is discarded (§4.2a). -/
 def routeResponse (cio : ConnIO) (env : Envelope) : IO Unit := do
   let requestId := (textField env.root "request_id").getD ""
   let pendingList ← cio.pending.atomically get
@@ -47,14 +54,10 @@ def routeResponse (cio : ConnIO) (env : Envelope) : IO Unit := do
   | some (_, p) => p.resolve (.reply env)
   | none => pure ()
 
-/-- ONE request's deadline timer (§6.11(c), GUIDE-CONFORMANCE §7a.1b). It resolves
-THIS call's promise with `timedOut` at `deadline` (epoch ms) unless something resolved
-it first — `IO.Promise.resolve` is first-call-wins (`Init/System/Promise.lean`,
-v4.29.1), so a reply and an expiry race on the promise itself and exactly one of them
-lands. It wakes in short slices and exits as soon as the promise is resolved, so a
-long deadline does not hold a thread past its call. Nothing here touches the socket:
-a connection-wide deadline primitive would race across every concurrent in-flight
-request on the connection, which is what §6.11(c) forbids. -/
+/-- ONE request's deadline timer (§6.11(c), GUIDE-CONFORMANCE §7a.1b). It resolves THIS
+call's promise with `timedOut` at `deadline` (epoch ms) unless something resolved it
+first — `IO.Promise.resolve` is first-call-wins, so a reply and an expiry race on the
+promise and exactly one lands. Nothing here touches the socket (§6.11(c)). -/
 partial def requestTimer (p : IO.Promise OutboundResult) (deadline : Nat) : IO Unit := do
   if ← p.isResolved then return
   let now := (← EntityCore.Net.nowMs ()).toNat
@@ -63,11 +66,9 @@ partial def requestTimer (p : IO.Promise OutboundResult) (deadline : Nat) : IO U
     IO.sleep (UInt32.ofNat (min (deadline - now) 20))
     requestTimer p deadline
 
-/-- §6.13(b) outbound primitive: send a request, await ITS correlated response
-(blocks this dispatch thread; the reader routes the reply), under an optional
-per-request deadline in ms. The timer is owned by THIS CALL. On any outcome — expiry
-included — the pending entry is removed, so a late reply is dropped by `routeResponse`
-rather than mis-routed. -/
+/-- §6.13(b) outbound primitive: send a request on this session and await ITS correlated
+response under an optional per-request deadline. On any outcome the pending entry is
+removed, so a late reply is discarded by `routeResponse`. -/
 def outboundWithin (cio : ConnIO) (request : Envelope) (deadlineMs : Option Nat) :
     IO OutboundResult := do
   let requestId := (textField request.root "request_id").getD ""
@@ -76,31 +77,27 @@ def outboundWithin (cio : ConnIO) (request : Envelope) (deadlineMs : Option Nat)
   if let some d := deadlineMs then
     let deadline := (← EntityCore.Net.nowMs ()).toNat + d
     let _ ← IO.asTask (requestTimer p deadline) .dedicated
-  writeFramed cio request
+  if !(← writeFramed cio request) then p.resolve .closed
   let res ← IO.wait p.result?
   cio.pending.atomically (modify (fun l => l.filter (·.1 != requestId)))
   pure (res.getD .closed)
 
-/-- The unbounded form (no per-request deadline): `none` on close. -/
+/-- The unbounded form (no per-request deadline): `none` when no reply came. -/
 def outbound (cio : ConnIO) (request : Envelope) : IO (Option Envelope) := do
   match ← outboundWithin cio request none with
   | .reply env => pure (some env)
   | _ => pure none
 
-/-- Wake every pending outbound waiter on connection close. -/
-def closeConn (cio : ConnIO) : IO Unit := do
-  cio.closed.set true
+/-- Resolve every outstanding outbound request with `r`: `.closed` when the transport
+ended otherwise than by both `CLOSE`s (§6.12 `connection_broken`), `.notAdmitted` at the
+other end's `CLOSE` (§4.0 (3)). -/
+def failPending (cio : ConnIO) (r : OutboundResult) : IO Unit := do
   let pendingList ← cio.pending.atomically get
-  for kp in pendingList do kp.2.resolve .closed
+  for kp in pendingList do kp.2.resolve r
 
-/-- Put the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires on the wire for a frame
-refused BEFORE it became an admitted request.
-
-An EMPTY `request_id` IS the best-effort form, not a bug: §4.11 prescribes exactly
-that where no id can be recovered ("otherwise a best-effort coded frame carrying no
-correlation"). The alternative it replaced was silence — §4.11's other named
-non-conformant behaviour, "the weaker of the two precisely because nothing surfaces
-it". -/
+/-- §4.11: a coded EXECUTE_RESPONSE for a frame refused before it became an admitted
+request — correlated where the id is recoverable, otherwise the best-effort
+uncorrelated frame. -/
 def refusePreAdmission (cio : ConnIO) (requestId : String)
     (cause : EntityCore.Wire.PreAdmission) : IO Unit := do
   let (status, code) := EntityCore.Wire.preAdmissionRefusal cause
@@ -108,84 +105,236 @@ def refusePreAdmission (cio : ConnIO) (requestId : String)
     { root := EntityCore.Wire.makeResponse requestId status
                 (EntityCore.Wire.errorResult code none),
       included := [] }
-  try writeFramed cio resp catch _ => pure ()
+  let _ ← writeFramed cio resp
 
-/-- Reader loop (§6.11 demux): RESPONSE → route; EXECUTE → dispatch on its own
-dedicated thread (§4.8). Ends on connection close, or on a §4.11 framing refusal
-AFTER the coded frame has gone out. -/
-partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Unit := do
-  match ← EntityCore.Net.readFrameResult cio.fd with
-  | .eof => pure ()   -- connection finished; a refusal of nothing
-  | .refused cause =>
-    -- §4.11: the coded frame goes out and THEN the loop ends. This is the TRUNCATED
-    -- arm — the body never arrived, the sender is gone mid-frame, and nothing can
-    -- resynchronize the stream — the one arm §9.1(f) lets force a close. No id is
-    -- recoverable (the body was never read): the best-effort uncorrelated form.
-    refusePreAdmission cio "" cause
+/-- Send our `CLOSE` once nothing admitted is unanswered, or at the drain deadline
+(§4.0 Close (2)); admission stops at the same instant under `inflight`'s lock. -/
+partial def closeWhenDrained (cio : ConnIO) (deadline : Nat) : IO Unit := do
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let done ← cio.inflight.atomically do
+    let n ← get
+    if n == 0 || now ≥ deadline then
+      cio.closeSent.set true
+      EntityCore.Session.sendClose cio.sio
+      pure true
+    else pure false
+  if !done then
+    IO.sleep 5
+    closeWhenDrained cio deadline
+
+/-- This end intends to close (§4.0 Close (1)–(2)): stop admitting — a later EXECUTE is
+refused `503 session_closing` — then send `CLOSE` when nothing admitted is unanswered.
+The reader keeps running: it routes responses, reads and discards every EXECUTE after
+our `CLOSE`, and ends the transport at the other end's `CLOSE`. -/
+def beginClose (cio : ConnIO) (conn : Conn) : IO Unit := do
+  conn.closing.set true
+  closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+
+/-- How a reader loop ended. -/
+inductive LoopEnd where
+  /-- The other end's `CLOSE`, on a frame boundary. -/
+  | peerClosed
+  /-- The transport ended without a `CLOSE` (or inside a frame). -/
+  | truncated
+  /-- The session failed (a message that did not open, a malformed one): no byte. -/
+  | failed
+  /-- This end chose to close (an idle over-size refusal). -/
+  | weClose
+
+/-- Reader loop for an ESTABLISHED session (§4.1, §6.11 demux): RESPONSE → route;
+EXECUTE → admitted and dispatched on the pool, unless our `CLOSE` is out, after which
+it is read and discarded (§4.0 Close (2)). -/
+partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO LoopEnd := do
+  match ← EntityCore.Session.readFrame cio.sio with
+  | .closed => pure .peerClosed
+  | .eof => pure .truncated
+  | .failed => pure .failed
+  | .truncated =>
+    -- §4.11's framing arm: the transport ended inside a frame. The best-effort coded
+    -- frame goes out (the other end may only have ended its sending direction).
+    refusePreAdmission cio "" .frameTruncated
+    pure .truncated
   | .tooLarge declared =>
-    -- §4.11 (0.8.2.29): where the close is a CHOICE it is BOUNDED by what is in
-    -- flight. The length prefix completed, so the stream IS resynchronizable: with
-    -- any admitted request in flight the peer MUST NOT close (§4.9(c) owes each a
-    -- response) — it discards exactly the declared length, streamed in chunks and
-    -- never buffered (§4.10(a)), and continues. On an IDLE connection the close
-    -- stays: a DoS-sized prefix is refused without reading its body (the
-    -- coordinator's option (b), R-j).
+    -- §4.10(a) / §4.11: refused on the declared length, body unread. With an admitted
+    -- request in flight the peer MUST NOT close — it discards exactly the declared
+    -- length, in chunks, and continues; on an idle session it closes.
     refusePreAdmission cio "" .frameTooLarge
     if (← cio.inflight.atomically get) > 0 then
-      if ← EntityCore.Net.discardExact cio.fd declared then readLoop cio onExecute
-      else pure ()
+      if ← EntityCore.Session.discardExact cio.sio declared then readLoop cio onExecute
+      else pure .truncated
+    else pure .weClose
   | .payload payload =>
   match EntityCore.Wire.envelopeOfPayloadE payload with
   | .error cause =>
-    -- A rejected frame is owed a STATUS, not silence, and certainly not a closed
-    -- connection. This branch used to be indistinguishable from EOF, so ONE
-    -- malformed frame ended the read loop and every later request on the connection
-    -- failed — what turned a single CAP-6a refusal into an 81-check cascade.
-    --
-    -- THE CODE IS THE CAUSE'S (§4.11, §5.2a). Every cause answered
-    -- `non_canonical_ecf` until 0.8.2.24/.25 pinned them apart: a mis-keyed
-    -- `included` entry is `400 hash_mismatch` (its encoding is canonical — what is
-    -- false is the claim the key makes), a tag-policy violation keeps
-    -- `non_canonical_ecf`, and everything else that never becomes an Envelope is
-    -- `400 invalid_request`.
-    --
-    -- The frame is still REJECTED — only the request_id is salvaged, to correlate
-    -- the response — and an unrecoverable id yields the uncorrelated best-effort
-    -- frame rather than silence. The loop keeps serving.
+    -- A rejected frame is owed a STATUS (§4.11), coded by its CAUSE, and the loop keeps
+    -- serving: the length prefix completed, so the stream is synchronized.
     refusePreAdmission cio ((EntityCore.Wire.salvageRequestId payload).getD "") cause
     readLoop cio onExecute
   | .ok env =>
     if env.root.typ == "system/protocol/execute/response" then
       routeResponse cio env
     else
-      -- Dispatch on the shared task pool (reused threads), NOT a fresh .dedicated
-      -- thread per request: per-request thread creation is an O(requests)
-      -- sustained-load latency runaway (§6.11). The reader itself stays on its own
-      -- dedicated thread (blocking recv off the pool) and routes any reentry
-      -- response, so a pool worker blocked on an outbound await never deadlocks.
-      -- ADMITTED: counted on the READ LOOP, before the task starts, so a refusal read
-      -- next can never miss it; uncounted only once its response has been written
-      -- (`onExecute` writes it), however it ends.
-      cio.inflight.atomically (modify (· + 1))
-      let _ ← IO.asTask (tryFinally (onExecute env) (cio.inflight.atomically (modify (· - 1))))
-      pure ()
+      -- ADMITTED: counted on the reader, before the task starts, under the same lock
+      -- our CLOSE decision takes; uncounted once its response has been written.
+      let admitted ← cio.inflight.atomically do
+        if ← cio.closeSent.get then pure false
+        else modify (· + 1); pure true
+      if admitted then
+        let _ ← IO.asTask (tryFinally (onExecute env) (cio.inflight.atomically (modify (· - 1))))
     readLoop cio onExecute
 
-/-- Serve one accepted connection: wire the §6.13(b) outbound seam, then read. -/
+/-- Answer one inbound EXECUTE through the peer's dispatch (§4.8): per-request
+isolation — an exception on one request must not tear the session down. -/
+def answerExecute (peer : Peer) (conn : Conn) (cio : ConnIO) (env : Envelope) : IO Unit := do
+  let resp ← try dispatch peer conn env catch _ => pure (internalErrorResponse env)
+  match resp with
+  | some r => let _ ← writeFramed cio r
+  | none => pure ()
+
+/-- §3.13 (0.8.3.26): connection state is keyed by session —
+`system/connection/{peer_id}/{session}`, `{session}` this peer's local identifier for
+the session (the first 8 bytes of its binding, hex). Written at establishment and
+updated on close. -/
+def connectionPath (peer : Peer) (remotePeerId : String) (h : ByteArray) : String :=
+  "/" ++ peer.localPeer ++ "/system/connection/" ++ remotePeerId ++ "/" ++ hex (h.extract 0 8)
+
+def recordConnection (peer : Peer) (conn : Conn) (fd : UInt32) (status : String)
+    (establishedAt : UInt64) : IO Unit := do
+  let some rid ← conn.remotePeerId.get | return
+  let h ← conn.binding.get
+  let address ← EntityCore.Net.tcpPeerAddr fd
+  let e := make "system/connection"
+    (.map [(.text "peer_id", .text rid), (.text "transport", .text "tcp"),
+           (.text "address", .text address), (.text "status", .text status),
+           (.text "established_at", .uint establishedAt),
+           (.text "parameters", .map [(.text "protocol_version", .text "entity-core/1.0"),
+                                      (.text "hash_format", .text "ecfv1-sha256"),
+                                      (.text "suite", .text EntityCore.Session.suiteName)])])
+  try EntityCore.Store.bind peer.store (connectionPath peer rid h) e catch _ => pure ()
+
+/-- Run an established session to its end and close it (§4.0 Close (3)–(4)). -/
+def runEstablished (peer : Peer) (conn : Conn) (cio : ConnIO) (establishedAt : UInt64) : IO Unit := do
+  recordConnection peer conn cio.sio.fd "active" establishedAt
+  let how ← readLoop cio (answerExecute peer conn cio)
+  match how with
+  | .peerClosed =>
+    -- (3): our outstanding requests were not admitted; answer what we admitted, then
+    -- our own CLOSE. The transport ends after both CLOSEs.
+    failPending cio .notAdmitted
+    conn.closing.set true
+    closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+  | .weClose =>
+    conn.closing.set true
+    closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+    failPending cio .closed
+  | .truncated | .failed =>
+    -- (4): truncated — outstanding requests fail as connection_broken, outcome unknown.
+    failPending cio .closed
+  recordConnection peer conn cio.sio.fd "closed" establishedAt
+
+/-- How the pre-establishment phase ended at the responder (§4.2). -/
+inductive PreEnd where
+  | established
+  /-- `authenticate` was refused and answered: drain and close. -/
+  | refused
+  /-- Anything else: end the session with no frame. -/
+  | dropped
+
+/-- Before establishment the responder accepts only `authenticate` and what is pipelined
+behind it (§4.2). `authenticate` is answered here, on the reader, so nothing pipelined
+behind it is read before it is decided; a refused `authenticate` discards what was
+pipelined. Any other frame — a response, a root of another type, another operation, a
+frame that does not decode and is not an `authenticate` — ends the session with no frame.
+§4.10(g): a frame that would carry the session past the pre-establishment byte bound
+ends it too. -/
+def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
+  match ← EntityCore.Session.readFrame cio.sio with
+  | .payload payload =>
+    if (← cio.sio.bytesIn.get) > EntityCore.Peer.maxPreAuthBytes then return .dropped
+    match EntityCore.Wire.envelopeOfPayloadE payload with
+    | .error cause =>
+      -- §4.7 step 1: a pre-admission refusal of an `authenticate` is answered with its
+      -- code; any other undecodable frame is not an authenticate and is dropped.
+      if EntityCore.Wire.salvageIsAuthenticate payload then
+        refusePreAdmission cio ((EntityCore.Wire.salvageRequestId payload).getD "") cause
+        return .refused
+      else return .dropped
+    | .ok env =>
+      match ← dispatch peer conn env with
+      | none => return .dropped
+      | some r =>
+        let _ ← writeFramed cio r
+        if ← conn.established.get then return .established else return .refused
+  | .tooLarge _ => return .dropped
+  | _ => return .dropped
+
+/-- Read and discard until the other end's `CLOSE` or the transport ends, bounded by
+`deadline` (epoch ms) through the caller's watchdog. -/
+partial def drainUntilClosed (sio : SessionIO) : IO Unit := do
+  match ← EntityCore.Session.readFrame sio with
+  | .payload _ => drainUntilClosed sio
+  | .tooLarge n => if ← EntityCore.Session.discardExact sio n then drainUntilClosed sio
+  | _ => pure ()
+
+/-- The §4.10(f) watchdog: if the session is not established by `deadline`, end the
+transport (both directions), which wakes a reader blocked in recv. `finished` guards the
+fd: it is set, under the same lock, before the fd is closed, so a reused fd is never
+touched. -/
+partial def preAuthWatchdog (fd : UInt32) (conn : Conn) (finished : Std.Mutex Bool)
+    (deadline : Nat) : IO Unit := do
+  if (← conn.established.get) || (← finished.atomically get) then return
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  if now ≥ deadline then
+    finished.atomically do
+      if !(← get) && !(← conn.established.get) then EntityCore.Net.tcpShutdown fd 2
+  else
+    IO.sleep (UInt32.ofNat (min (deadline - now) 50))
+    preAuthWatchdog fd conn finished deadline
+
+/-- Serve one accepted connection as the RESPONDER (§4.0, §4.1): admit it under the
+§4.10 pre-authentication bounds, run the key exchange, send the first frame, accept
+`authenticate`, then serve the established session. Every refusal before the first
+frame is a close with no byte. -/
 def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
-  let cio ← ConnIO.new fd
+  let finished ← Std.Mutex.new false
+  let closeFd : IO Unit := do
+    finished.atomically (set true)
+    try EntityCore.Net.tcpClose fd catch _ => pure ()
+  -- §4.10(h) handshakes begun per second, then (e) not-yet-authenticated sessions.
+  if !(← peer.limits.takeHandshake (← EntityCore.Net.nowMs ())) then closeFd; return
+  if !(← peer.limits.enterPreAuth) then closeFd; return
   let conn ← Conn.new
-  conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
-  let onExecute (env : Envelope) : IO Unit := do
-    -- Per-request isolation: an exception on one request must not tear the
-    -- connection down (§3.3 every EXECUTE gets a response).
-    let resp ← try dispatch peer conn env catch _ => pure (internalErrorResponse env)
-    match resp with
-    | some r => (try writeFramed cio r catch _ => pure ())
-    | none => pure ()
-  readLoop cio onExecute
-  closeConn cio
-  try EntityCore.Net.tcpClose fd catch _ => pure ()
+  let preAuthLeft ← IO.mkRef false
+  let leavePreAuth : IO Unit := do
+    if !(← preAuthLeft.get) then preAuthLeft.set true; peer.limits.leavePreAuth
+  let deadline := (← EntityCore.Net.nowMs ()).toNat + (← peer.limits.authDeadlineMs.get)
+  let _ ← IO.asTask (preAuthWatchdog fd conn finished deadline) .dedicated
+  let count ← IO.mkRef 0
+  let res ← try EntityCore.Session.responderHandshake fd count catch _ => pure none
+  match res with
+  | none => leavePreAuth; closeFd
+  | some s =>
+    let sio ← SessionIO.new fd s count
+    conn.binding.set sio.binding
+    let cio ← ConnIO.new sio
+    conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
+    let first ← EntityCore.Peer.responderFirstFrame peer sio.binding
+    if !(← writeFramed cio first) then leavePreAuth; closeFd; return
+    let pre ← try preEstablish peer conn cio catch _ => pure .dropped
+    match pre with
+    | .established =>
+      leavePreAuth
+      runEstablished peer conn cio (← EntityCore.Net.nowMs ())
+      closeFd
+    | .refused =>
+      -- §4.6: the coded 401/400 went out BEFORE the drain and close. Nothing is
+      -- admitted, so our CLOSE follows at once; then read and discard until the other
+      -- end's CLOSE (bounded by the watchdog).
+      EntityCore.Session.sendClose sio
+      drainUntilClosed sio
+      leavePreAuth
+      closeFd
+    | .dropped => leavePreAuth; closeFd
 
 /-- Accept connections forever, each served on its own dedicated thread. -/
 partial def acceptLoop (peer : Peer) (lfd : UInt32) : IO Unit := do
@@ -194,5 +343,96 @@ partial def acceptLoop (peer : Peer) (lfd : UInt32) : IO Unit := do
   else
     let _ ← IO.asTask (serveConnection peer cfd) .dedicated
     acceptLoop peer lfd
+
+-- ── the initiator (§4.0, §4.1, §4.7) ────────────────────────────────────────
+
+/-- A session this peer dialed: the IO state, the per-session state, the authenticate
+response, and the reader's task. -/
+structure Dialed where
+  cio : ConnIO
+  conn : Conn
+  grantResponse : Envelope
+  reader : Task (Except IO.Error Unit)
+
+/-- Why a dial ended without a session. -/
+inductive DialError where
+  | connect
+  /-- The key exchange aborted (§4.0). -/
+  | handshake
+  /-- No first frame, or it failed one of §4.7's eight checks (the reason). -/
+  | responder (reason : String)
+  /-- `authenticate` was refused: the coded response. -/
+  | refused (resp : Envelope)
+  /-- The session ended before `authenticate` was answered. -/
+  | noAnswer
+  deriving Inhabited
+
+/-- Dial `port` as the INITIATOR, naming the peer it dials (`dialed`, §4.7 "A dial names a
+peer"): the key exchange, the eight checks on the responder's first frame — any failure
+ends the session with no frame — then `authenticate` carrying this peer's grant for the
+responder (a serving peer that dials sends `grant` with at least its floor, §4.4), and
+`pipelined` frames behind it (§4.1). On the responder's grant the session is
+established; the reader then serves it symmetrically. -/
+def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envelope := [])
+    (offer : List String := [EntityCore.Session.suiteName]) : IO (Except DialError Dialed) := do
+  let fd ← EntityCore.Net.tcpConnect port
+  if fd == EntityCore.Net.badfd then return .error .connect
+  let fail (e : DialError) : IO (Except DialError Dialed) := do
+    try EntityCore.Net.tcpClose fd catch _ => pure ()
+    pure (.error e)
+  let some s ← EntityCore.Session.initiatorHandshake fd offer | fail .handshake
+  let count ← IO.mkRef 0
+  let sio ← SessionIO.new fd s count
+  let conn ← Conn.new
+  conn.binding.set sio.binding
+  let cio ← ConnIO.new sio
+  -- the responder's first frame, read under the same pre-establishment byte bound
+  let env ← match ← EntityCore.Session.readFrame sio with
+    | .payload p =>
+      if p.size > EntityCore.Peer.maxPreAuthBytes then return ← fail (.responder "first frame too large")
+      match EntityCore.Wire.envelopeOfPayloadE p with
+      | .ok e => pure e
+      | .error _ => return ← fail (.responder "first frame does not decode")
+    | _ => return ← fail (.responder "no first frame")
+  if let some why := EntityCore.Peer.checkResponderFrame env dialed sio.binding then
+    return ← fail (.responder why)
+  let some respPeer := (EntityCore.Peer.includedOfType env "system/peer").find?
+      (fun p => EntityCore.Identity.peerIdOf p == some dialed)
+    | fail (.responder "no system/peer")
+  -- this peer's grant to the responder: floor ∪ its policy entry for that identity
+  let g ← EntityCore.Peer.currentGrant peer respPeer dialed
+  let auth ← EntityCore.Peer.authenticateEnvelope peer "authenticate-1" sio.binding
+               (some (g.result, g.included.map (·.2)))
+  if !(← writeFramed cio auth) then return ← fail .noAnswer
+  for p in pipelined do let _ ← writeFramed cio p
+  -- before establishment the initiator expects the authenticate response and nothing else
+  let resp ← match ← EntityCore.Session.readFrame sio with
+    | .payload p => match EntityCore.Wire.envelopeOfPayloadE p with
+      | .ok e => pure e
+      | .error _ => return ← fail .noAnswer
+    | _ => return ← fail .noAnswer
+  if resp.root.typ != "system/protocol/execute/response"
+      || textField resp.root "request_id" != some "authenticate-1" then
+    return ← fail .noAnswer
+  if uintField resp.root "status" != some 200 then return ← fail (.refused resp)
+  conn.remotePeer.set (some respPeer)
+  conn.remotePeerId.set (some dialed)
+  conn.established.set true
+  conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
+  let establishedAt ← EntityCore.Net.nowMs ()
+  let reader ← IO.asTask (do
+      runEstablished peer conn cio establishedAt
+      try EntityCore.Net.tcpClose fd catch _ => pure ()) .dedicated
+  pure (.ok { cio, conn, grantResponse := resp, reader })
+
+/-- Send one request on a dialed session and await its answer. -/
+def Dialed.request (d : Dialed) (env : Envelope) (deadlineMs : Option Nat := none) :
+    IO OutboundResult :=
+  outboundWithin d.cio env deadlineMs
+
+/-- Close a dialed session (§4.0 Close) and wait for its transport to end. -/
+def Dialed.close (d : Dialed) : IO Unit := do
+  beginClose d.cio d.conn
+  let _ ← IO.wait d.reader
 
 end EntityCore.Transport

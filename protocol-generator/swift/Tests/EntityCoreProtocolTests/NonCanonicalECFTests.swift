@@ -7,11 +7,11 @@
 // synchronized.
 //
 // DRIVEN OVER A SOCKET: a real `Server` on an ephemeral loopback port, each frame written
-// raw by a dialed `Socket`, the coded response read back — so the transport's own
+// into an established session (key exchange + authenticate), the coded response read back — so the transport's own
 // admission path (`Connection.readLoop` → `Wire.decodeEnvelope` → `preAdmissionRefusal`
 // / `salvageRequestID`) is what answers, not the decoder alone. The base frame is a valid
-// `hello` EXECUTE, admitted pre-authentication (the control row answers 200). After each
-// refusal the SAME connection is sent a canonical hello, which must be served. Mirrors
+// `connect:renew` EXECUTE (the control row answers 200). After each refusal the SAME session
+// is sent a canonical one, which must be served. Mirrors
 // go's non_canonical_ecf_test.go row for row.
 //
 // PLANTS (each must redden a named test):
@@ -52,22 +52,22 @@ final class NonCanonicalECFTests: XCTestCase {
         return out
     }
 
-    /// The base frame: a valid hello EXECUTE. `xfloat` (1.5), `xint` (5) and `xnan` (NaN)
-    /// are unknown params fields — MUST-ignore — giving the float, NaN and small-integer
-    /// members a unique splice site inside `data`. The NaN row swaps one NaN for another,
-    /// so the content_hash still verifies and the only defect left is the encoding.
+    /// The base frame: a valid `connect:renew` EXECUTE on the established session (§4.4 — the
+    /// session's own operation, served without author or capability; it reads no params).
+    /// Its params carry `protocols`, `xbytes`, `xfloat` (1.5), `xint` (5) and `xnan` (NaN),
+    /// giving the text, float, NaN and small-integer members a unique splice site inside
+    /// `data`. The NaN row swaps one NaN for another, so the content_hash still verifies and
+    /// the only defect left is the encoding.
     func hello(_ rid: String) throws -> [UInt8] {
-        let params = try Model.make(type: "system/protocol/connect/hello", fields: [
-            ("peer_id", .text(me.peerID)),
-            ("nonce", .bytes([UInt8](repeating: 0x5a, count: 32))),
+        let params = try Model.make(type: "primitive/any", fields: [
+            ("xbytes", .bytes([UInt8](repeating: 0x5a, count: 32))),
             ("protocols", .array([.text("entity-core/1.0")])),
-            ("timestamp", .uint(1_700_000_000_000)),
             ("xfloat", .float(1.5)),
             ("xint", .uint(5)),
             ("xnan", .float(.nan)),
         ])
         return try Wire.encodeEnvelope(root: try Wire.buildExecute(
-            requestID: rid, uri: "system/protocol/connect", operation: "hello", params: params))
+            requestID: rid, uri: "system/protocol/connect", operation: "renew", params: params))
     }
 
     func splice(_ b: [UInt8], _ needle: [UInt8], _ with: [UInt8]) -> [UInt8] {
@@ -178,8 +178,8 @@ final class NonCanonicalECFTests: XCTestCase {
             try mutate("rx-ord-w", at: "root") { $0.reverse() }, "non_canonical_ecf")
 
         // duplicate map key
-        add("duplicate key", "data (params.data nonce twice)", "rx-dup-d",
-            try mutate("rx-dup-d", at: "params") { $0.append((.text("nonce"), $0[self.idx($0, "nonce")].value)) },
+        add("duplicate key", "data (params.data xbytes twice)", "rx-dup-d",
+            try mutate("rx-dup-d", at: "params") { $0.append((.text("xbytes"), $0[self.idx($0, "xbytes")].value)) },
             "non_canonical_ecf")
         add("duplicate key", "envelope (request_id twice)", "rx-dup-e",
             try mutate("rx-dup-e", at: "data") { $0.append((.text("request_id"), .text("rx-dup-e"))) },
@@ -220,8 +220,9 @@ final class NonCanonicalECFTests: XCTestCase {
         await server.start()
         let port = await server.port
         var failures: [String] = []
+        let pid = await p.localPeerID
         for c in try cases() {
-            let s = try Listener.dial(port: port)
+            let s = try await dialSession(port: port, as: me, expecting: pid)
             defer { s.close() }
             let wrote = await onBlockingThread { s.writeFrame(c.frame) }
             XCTAssertTrue(wrote)

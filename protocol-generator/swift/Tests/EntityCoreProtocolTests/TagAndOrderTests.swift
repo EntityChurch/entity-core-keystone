@@ -90,7 +90,8 @@ final class TagAndOrderTests: XCTestCase {
         ]))
         let exec = try Wire.buildExecute(requestID: "rl-\(op)-\(granted)", uri: "/" + local.peerID + "/system/tree",
                                          operation: op, params: try Model.make(type: "primitive/any", fields: [("v", .uint(1))]),
-                                         author: client.identityHash, capability: cap.hash)
+                                         author: client.identityHash, capability: cap.hash,
+                                         audience: local.peerID)
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
             try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
             try local.signatureEntity(target: cap.hash), local.peerEntity]))

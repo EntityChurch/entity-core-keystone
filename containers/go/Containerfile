@@ -19,6 +19,14 @@
 # A tag is republished in place; a digest is not. Pinning the tag meant every
 # image in this tree floated on whatever the registry served that day, which is
 # not reproducible for anyone pulling the repo.
+# cgo + libsodium (2026-10-13, the encrypted session of core 0.8.3.26 §4.0): the
+#   go PEER links the codec C-ABI's session implementation
+#   (ffi-generator/c-abi/entity-core-codec-ffi-c/src/session.c, compiled in place by
+#   cgo) because Go 1.25's standard library has no public ChaCha20-Poly1305 and no
+#   seeded ML-KEM encapsulation. That makes gcc load-bearing, so it is pinned here
+#   with the SAME Koji NVRs and SHA-256s as containers/c-toolchain, and libsodium
+#   (static + devel; linked statically into the peer binary) likewise. The oracle
+#   builds keep CGO_ENABLED=0 and are unaffected.
 FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9fd93eea36b4506d438aceb95a7da0b
 
 COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
@@ -27,6 +35,16 @@ RUN chmod +x /usr/local/bin/koji-fetch.sh \
         golang:182439cc636a5cb6e932bf066c8ad9618a5dba57336077760fe195b12fc7124d \
         golang-bin:a380528f1b721488a3494cef0ddd205917784d4f5a6c6504f4409795b7c62748 \
         golang-src:518a8c9b41d0852cd013a5140243db7fb416d72f550250742f99e07c552675dc \
+    && koji-fetch.sh gcc 15.3.1 1.fc43 \
+        cpp:ba6af3406aa4af56d7ed293aac32e2c2f6b645d04414f915cfce0f381dedf69c \
+        libgomp:e71fd02a6c63a469af8e3e82ed8c46a79876dbf89fbc35f9a533a52c9f936208 \
+        gcc:5361a544a8412eecfdfb1dc117749b637bfcd19de41eaa9468f94cade6cf1824 \
+        libasan:aae22be593238a4192919a7ed44f79b90d3ab551d36e36edfacad246ae791e6c \
+        libubsan:cdb8babf852bbea9d574241bd402fb34d5c0544289e8142cdf516245251c83fd \
+    && koji-fetch.sh libsodium 1.0.22 1.fc43 \
+        libsodium:cb0c2c0df9e9bfa778848c717d218954b769c84a0abc6ba717edaa6a8ff035fa \
+        libsodium-static:72b3a920fad2ef8f64594d60c5e3e7b3c37957a011ea1bf63b7cd2aec0221ccb \
+        libsodium-devel:79555893dd91510682545b45ee14450f6b5bd0e213fc22d34982f6891818ea7b \
     && dnf install -y \
             /tmp/rpms/*.rpm \
             git \

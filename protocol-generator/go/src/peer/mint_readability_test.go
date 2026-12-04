@@ -119,7 +119,7 @@ func TestQ2MintRefusesUnreadableGrant(t *testing.T) {
 	defer ln.Close()
 	other, _ := MakeIdentity(fixedSeed(0xA3))
 	dial := func(id Identity) *ClientConnection {
-		cc, err := Dial("127.0.0.1", ln.Port())
+		cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 		if err != nil {
 			t.Fatal(err)
 		}

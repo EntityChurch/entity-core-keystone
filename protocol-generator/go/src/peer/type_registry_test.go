@@ -10,34 +10,40 @@ import (
 // golden-file drift target; verbatim ECF of the cross-blessed render). The peer
 // renders each type from its OWN model and must reproduce these byte-for-byte.
 var floorTypeHashes = map[string]string{
-	"primitive/any":                        "a004560007aac36b04c7af4be3c2bccd25cedb8b0a5aa87546aad284915e4268",
-	"primitive/bool":                       "1557fd1ac85235584214bfd9a38c41491ac7ff300098014f9ab94cf73a9b8701",
-	"primitive/bytes":                      "5044238b9e9fd06227da527366edf486ee52721ba7c4b4e197c818c24c091383",
-	"primitive/float":                      "9d2e3fcb0885a46f2b3dc7873fffac11fbd09831b62d4f1c67d28859993e1088",
-	"primitive/int":                        "eac87408aa4c42f5808409ec4ab39e32f5d3103216e0efe020f66d39c638db7f",
-	"primitive/null":                       "65bf4034c5ea3b53e290bcac0cb106e4f200ea415a6da7f9f3fe1b1ee3a134a9",
-	"primitive/string":                     "6bc8d94c120bc69edbbbb38dc7b6d27022fbd204e0a0e1962689e92f15253849",
-	"primitive/uint":                       "659fb438153f98f9f7c5ab5e5e57c1d86a5e94b4bd5b50e9f08a0fb135c20c9e",
-	"entity":                               "493669446020013dc15b78c55349765a6d39a797f584df617f48ab3c757d4bec",
-	"core/entity":                          "fd0582910fa8e619da587ca133d69b63cb5db3efcdf7895c858b07f803262e89",
-	"core/envelope":                        "27d7947fffe1a3b238c97fb38dc30054d5ee3685cf5e76e097588c01bab618f7",
-	"system/envelope":                      "90525ea5c11bfbb7b7c7238593ac9b7c564600e17463a5e36c46294c7dee65a5",
-	"system/protocol/envelope":             "8112fdcbdeb0d7c79dd2972ddb688910830e8eba89d9a4de78fe66351a7e84b8",
-	"system/hash":                          "cf4d3c3a47506f1229b640841e259862150eacefd432e6030bf77a4be2e6671f",
-	"system/peer":                          "47772b56d50baa96b99e42cec8dc7d63a699f874ff1e710622c948e9ed2ff322",
-	"system/peer-id":                       "1f12324501d421abaa53c39786526560b94ecded1c532bdbf42c322a1cc203e0",
-	"system/signature":                     "a15f82c83279a6a982d236b4c848f62ba5af6e25f2379fa9b769eafd18047024",
-	"system/protocol/connect/authenticate": "659b825342b5068724c02154fc8c1d3fac35bf2e54d9f9fe0061c057197746b8",
-	"system/protocol/connect/hello":        "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620",
-	"system/protocol/error":                "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
-	"system/protocol/execute":              "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77",
-	"system/protocol/execute/response":     "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5",
-	"system/protocol/resource-target":      "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
-	"system/capability/grant":              "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
-	"system/capability/grant-entry":        "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",
-	"system/capability/id-scope":           "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
-	"system/capability/path-scope":         "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",
-	"system/capability/request":            "ed632487bd13c3bd7d4fa1aab52c45c9392efc81784769f51d92d793d2eec8bc",
+	"primitive/any":            "a004560007aac36b04c7af4be3c2bccd25cedb8b0a5aa87546aad284915e4268",
+	"primitive/bool":           "1557fd1ac85235584214bfd9a38c41491ac7ff300098014f9ab94cf73a9b8701",
+	"primitive/bytes":          "5044238b9e9fd06227da527366edf486ee52721ba7c4b4e197c818c24c091383",
+	"primitive/float":          "9d2e3fcb0885a46f2b3dc7873fffac11fbd09831b62d4f1c67d28859993e1088",
+	"primitive/int":            "eac87408aa4c42f5808409ec4ab39e32f5d3103216e0efe020f66d39c638db7f",
+	"primitive/null":           "65bf4034c5ea3b53e290bcac0cb106e4f200ea415a6da7f9f3fe1b1ee3a134a9",
+	"primitive/string":         "6bc8d94c120bc69edbbbb38dc7b6d27022fbd204e0a0e1962689e92f15253849",
+	"primitive/uint":           "659fb438153f98f9f7c5ab5e5e57c1d86a5e94b4bd5b50e9f08a0fb135c20c9e",
+	"entity":                   "493669446020013dc15b78c55349765a6d39a797f584df617f48ab3c757d4bec",
+	"core/entity":              "fd0582910fa8e619da587ca133d69b63cb5db3efcdf7895c858b07f803262e89",
+	"core/envelope":            "27d7947fffe1a3b238c97fb38dc30054d5ee3685cf5e76e097588c01bab618f7",
+	"system/envelope":          "90525ea5c11bfbb7b7c7238593ac9b7c564600e17463a5e36c46294c7dee65a5",
+	"system/protocol/envelope": "8112fdcbdeb0d7c79dd2972ddb688910830e8eba89d9a4de78fe66351a7e84b8",
+	"system/hash":              "cf4d3c3a47506f1229b640841e259862150eacefd432e6030bf77a4be2e6671f",
+	"system/peer":              "47772b56d50baa96b99e42cec8dc7d63a699f874ff1e710622c948e9ed2ff322",
+	"system/peer-id":           "1f12324501d421abaa53c39786526560b94ecded1c532bdbf42c322a1cc203e0",
+	"system/signature":         "a15f82c83279a6a982d236b4c848f62ba5af6e25f2379fa9b769eafd18047024",
+	// The three connect types are THIS PEER'S OWN RENDER of ENTITY-NATIVE-TYPE-SYSTEM
+	// 4.7 (§9.2, §9.3, the session-proof paragraph; core 0.8.3.26 §3.8), not shared
+	// corpus vectors (none carries them yet); they are diffed against the oracle's at
+	// the re-pin. Their pre-0.8.3.26 corpus values were 659b8253…46b8 (authenticate)
+	// and 5c107209…0620 (hello).
+	"system/protocol/connect/authenticate":  "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
+	"system/protocol/connect/hello":         "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
+	"system/protocol/connect/session-proof": "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79",
+	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
+	"system/protocol/execute":               "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77",
+	"system/protocol/execute/response":      "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5",
+	"system/protocol/resource-target":       "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
+	"system/capability/grant":               "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
+	"system/capability/grant-entry":         "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",
+	"system/capability/id-scope":            "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
+	"system/capability/path-scope":          "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",
+	"system/capability/request":             "ed632487bd13c3bd7d4fa1aab52c45c9392efc81784769f51d92d793d2eec8bc",
 	// The CORPUS vector again (type-registry-vectors.diag): revision 13 withdrew the
 	// marker's `expires_at` (with it, revision 12, this peer rendered 7eabc485…cf5b).
 	"system/capability/revocation":         "959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584",
@@ -79,11 +85,11 @@ var floorTypeHashes = map[string]string{
 // field shape (key set, optional flag, carrier, layout) drifted from the floor.
 func TestCoreTypeRegistryByteIdentical(t *testing.T) {
 	defs := coreTypeDefs()
-	if len(defs) != 53 {
-		t.Fatalf("core type floor = %d, want 53", len(defs))
+	if len(defs) != 54 {
+		t.Fatalf("core type floor = %d, want 54 (§9.5, 0.8.3.26)", len(defs))
 	}
-	if len(floorTypeHashes) != 53 {
-		t.Fatalf("floor hash table = %d, want 53", len(floorTypeHashes))
+	if len(floorTypeHashes) != 54 {
+		t.Fatalf("floor hash table = %d, want 54", len(floorTypeHashes))
 	}
 	seen := map[string]bool{}
 	for _, td := range defs {

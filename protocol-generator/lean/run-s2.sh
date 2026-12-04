@@ -45,7 +45,13 @@ lake build
 echo "── ECF conformance corpus ──"
 .lake/build/bin/conformance "$CORPUS"
 echo "── uncovered-range selftests (count asserted: selftest-floor.sh) ──"
-sh ./selftest-floor.sh .lake/build/bin/selftest
+# The session known-answer rows replay seeded handshakes, which only the TEST-ONLY build of
+# the codec can do (build-seeded-codec.sh). It goes first on LD_LIBRARY_PATH for the
+# selftest alone; the host and the corpus run against the release library.
+SEEDS=/work/protocol-generator/lean/.lake/codec-seeds/release
+[ -f "$SEEDS/libentitycore_codec.so" ] || {
+  echo "run-s2: ERROR the seeded test codec is not built: run ./build-seeded-codec.sh first" >&2; exit 2; }
+LD_LIBRARY_PATH="$SEEDS:${LD_LIBRARY_PATH:-}" sh ./selftest-floor.sh .lake/build/bin/selftest
 
 # ── the proofs: THE proof check, and until 2026-09-03 nothing ran it ──────────
 # `lake build EntityCoreProofs` is called "the proof check" in three keystone

@@ -191,7 +191,8 @@ mintRaw op peersV = do
           makeEntity "system/capability/delegate-request"
             (VMap [(VText "parent", VBytes (entHash cap)), (VText "grants", mintGrant peersV)])
   -- An established connection (Q-R R8): this row is about mint, not the handshake.
-  callRaw h {hConn = hAuthConn h} True [wideStar] "system/capability" op params
+  conn <- connFor (hOwner h0)
+  callRaw h {hConn = conn} True [wideStar] (relPath h "system/capability") op params
 
 spec :: Spec
 spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
@@ -199,7 +200,10 @@ spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
     -- RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-2): the address gate,
     -- invalid_path included, precedes verify_request in EVERY state, so the
     -- established unauthenticated row is 400 invalid_path (was 401).
-    it "R1 /foo/system/tree: established, unauthenticated -> 400 invalid_path (X-2); authenticated -> 400 invalid_path; pre-establishment both -> 400 invalid_path (P-5)" $ do
+    -- RE-POINTED (0.8.3.26 §4.2): before establishment anything but authenticate
+    -- ends the session with NO frame — the pre-establishment rows (P-5's 400) are
+    -- now no frame at all.
+    it "R1 /foo/system/tree: established, unauthenticated -> 400 invalid_path (X-2); authenticated -> 400 invalid_path; pre-establishment both -> NO frame (§4.2)" $ do
       h <- newH False
       let q = makeEntity "primitive/any" (VMap [])
       preUn <- callRaw h False [wideStar] "/foo/system/tree" "get" q
@@ -208,7 +212,7 @@ spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
       un <- callRaw h False [wideStar] "/foo/system/tree" "get" q
       au <- callRaw h True [wideStar] "/foo/system/tree" "get" q
       (preUn, preAu, un, au)
-        `shouldBe` ((400, Just "invalid_path"), (400, Just "invalid_path"), (400, Just "invalid_path"), (400, Just "invalid_path"))
+        `shouldBe` ((-1, Nothing), (-1, Nothing), (400, Just "invalid_path"), (400, Just "invalid_path"))
 
   describe "R2 an ill-typed received scope satisfies no dispatch, every dimension" $ do
     site "check_permission" localBase permitsWith

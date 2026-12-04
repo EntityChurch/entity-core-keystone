@@ -40,7 +40,7 @@ let wire (p : Peer.t) conn ~(by : Identity.t) ?(uri = "system/validate/echo") ?(
   let resource = Option.map (fun t -> Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text t ]) ]) target in
   let exec =
     Wire.make_execute ~request_id:(Printf.sprintf "r56-%Ld" (now ())) ~uri ~operation:op ~params ?resource ~author:(h by)
-      ?capability:cap_h ()
+      ~audience:p.Peer.local_peer ?capability:cap_h ()
   in
   let esig = Identity.sign_entity by exec in
   status_code (Peer.dispatch p conn { Model.root = exec; included = inc (by.Identity.peer_entity :: esig :: inc_l) })
@@ -268,29 +268,7 @@ let ee ~check =
   let p = Peer.create ~seed:(String.make 32 '\xe4') ~open_grants:true ~conformance:true () in
   let c = Identity.of_seed (String.make 32 '\xe5') in
   let conn = Peer.new_conn () in
-  let exec op params =
-    Model.make ~typ:"system/protocol/execute"
-      (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-  in
-  let hello =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map
-         [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (Peer.random_bytes 32));
-           (Cbor.Text "timestamp", Cbor.Uint (now ())); (Cbor.Text "peer_id", Cbor.Text c.Identity.peer_id) ])
-  in
-  ignore (Peer.connect_handler p conn (exec "hello" hello) ~included:[]);
-  let auth =
-    Model.make ~typ:"system/protocol/connect/authenticate"
-      (Cbor.Map
-         [ (Cbor.Text "peer_id", Cbor.Text c.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes c.Identity.public_key);
-           (Cbor.Text "key_type", Cbor.Text "ed25519");
-           (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-  in
-  let sg = Identity.sign_entity c auth in
-  let o =
-    Peer.connect_handler p conn (exec "authenticate" auth)
-      ~included:[ (sg.Model.hash, sg); (c.Identity.peer_entity.Model.hash, c.Identity.peer_entity) ]
-  in
+  let o = Sess.authenticate p conn c in
   let parent = Option.bind (Model.bytes_field o.Peer.result "token") (fun t -> List.assoc_opt t o.Peer.included) in
   check "E1 ANTECEDENT: authenticate established the connection and returned its capability" (conn.Peer.established && parent <> None);
   match parent with

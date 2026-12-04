@@ -51,7 +51,7 @@ func scenario1(t *testing.T) {
 	defer ln.Close()
 	t.Logf("Responder listening on 127.0.0.1:%d (peer %s)", ln.Port(), responder.LocalPeer())
 
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -149,7 +149,7 @@ func scenario2(t *testing.T) {
 	}
 	defer ln.Close()
 
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

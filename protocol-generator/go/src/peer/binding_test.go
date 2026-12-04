@@ -8,7 +8,8 @@ package peer
 // SHA-256 form BOUND and was canonicalized on acceptance; rows (1) and (3) asserted
 // that and are inverted here, row (2)'s SHA-256 arm likewise.
 //
-// Driven through the connect handler in-process, so the STORED remote id — the
+// Driven through the connect handler in-process (authenticate on a session conn,
+// core 0.8.3.26), so the STORED remote id — the
 // half the wire cannot see — is asserted directly. Each test names its PLANT.
 
 import (
@@ -17,57 +18,36 @@ import (
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
 
-// handshakeAs runs hello then authenticate on a fresh conn with the given
-// peer_id spellings, signing with `signer`'s key. Returns the authenticate status,
-// code and the connection's stored remote id.
-func handshakeAs(t *testing.T, signer Identity, helloID, authID string) (uint64, string, string) {
+// handshakeAs runs authenticate on a fresh session conn with authID as the claimed
+// peer_id, proven (proof + signature) by `signer`. Returns the status, code and the
+// session's stored remote id ("" unless it established).
+func handshakeAs(t *testing.T, signer Identity, authID string) (uint64, string, string) {
 	t.Helper()
 	p, err := NewPeer(fixedSeed(0x90))
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := connectHandler{p}
-	c := &conn{}
-	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(helloID)),
-		cbor.Entry("nonce", cbor.Bytes(randomBytes(32))),
-		cbor.Entry("protocols", strList("entity-core/1.0")),
-		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
-		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
-		cbor.Entry("key_types", strList("ed25519")),
-	))
-	out := h.handleOp("hello", &dispatchCtx{exec: MakeExecute("h", "system/protocol/connect", "hello", hello), conn: c})
-	if out.status != 200 {
-		t.Fatalf("hello answered %d", out.status)
-	}
-	auth := mustEntity("system/protocol/connect/authenticate", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(authID)),
-		cbor.Entry("public_key", cbor.Bytes(signer.PublicKey())),
-		cbor.Entry("key_type", cbor.Text("ed25519")),
-		cbor.Entry("nonce", cbor.Bytes(c.issuedNonce)),
-	))
-	inc := make(Included)
-	inc.Add(signer.SignEntity(auth))
-	inc.Add(signer.PeerEntity())
-	out = h.handleOp("authenticate", &dispatchCtx{
-		exec: MakeExecute("a", "system/protocol/connect", "authenticate", auth), conn: c, included: inc})
+	c := newSessConn()
+	fields := authFields(signer)
+	fields["peer_id"] = cbor.Text(authID)
+	out := authenticateOn(p, c, authEntity(fields), proofIncluded(signer, authID, "initiator", c.binding))
 	code := ""
 	if out.status != 200 {
 		code, _ = out.result.Text("code")
 	}
-	return out.status, code, c.helloPeerID
+	return out.status, code, c.remotePeerID
 }
 
 // (1) a SHA-256-form peer_id for the presented key is refused 400
 // unsupported_key_type, and nothing is stored. PLANT: bind it (the 0.8.2.29 code).
 func TestRiSha256FormIsRefusedNotBound(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0x91))
-	status, code, stored := handshakeAs(t, me, me.PeerID(), sha256Form(me))
+	status, code, stored := handshakeAs(t, me, sha256Form(me))
 	if status != 400 || code != "unsupported_key_type" {
 		t.Fatalf("SHA-256-form authenticate peer_id for the presented key: %d %q, want 400 unsupported_key_type", status, code)
 	}
-	if stored != me.PeerID() {
-		t.Fatalf("stored remote id %q was rewritten (want the hello's %q) — there is no canonicalize-on-acceptance", stored, me.PeerID())
+	if stored != "" {
+		t.Fatalf("a refused authenticate stored remote id %q", stored)
 	}
 }
 
@@ -75,7 +55,7 @@ func TestRiSha256FormIsRefusedNotBound(t *testing.T) {
 // presented string.
 func TestRiCanonicalFormBinds(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0x91))
-	status, code, stored := handshakeAs(t, me, me.PeerID(), me.PeerID())
+	status, code, stored := handshakeAs(t, me, me.PeerID())
 	if status != 200 || stored != me.PeerID() {
 		t.Fatalf("canonical handshake: %d %q, stored %q", status, code, stored)
 	}
@@ -87,20 +67,13 @@ func TestRiCanonicalFormBinds(t *testing.T) {
 func TestRiOtherKeyIsIdentityMismatch(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0x91))
 	other, _ := MakeIdentity(fixedSeed(0x92))
-	if status, code, _ := handshakeAs(t, me, other.PeerID(), other.PeerID()); status != 401 || code != "identity_mismatch" {
+	if status, code, _ := handshakeAs(t, me, other.PeerID()); status != 401 || code != "identity_mismatch" {
 		t.Fatalf("peer_id for another key answered %d %q, want 401 identity_mismatch", status, code)
 	}
-	if status, code, _ := handshakeAs(t, me, me.PeerID(), sha256Form(other)); status != 400 || code != "unsupported_key_type" {
+	if status, code, _ := handshakeAs(t, me, sha256Form(other)); status != 400 || code != "unsupported_key_type" {
 		t.Fatalf("SHA-256 form of another key answered %d %q, want 400 unsupported_key_type", status, code)
 	}
 }
 
-// (3′) hello naming a DIFFERENT identity still mismatches.
-// PLANT: skip the hello comparison.
-func TestRiHelloForAnotherKeyMismatches(t *testing.T) {
-	me, _ := MakeIdentity(fixedSeed(0x91))
-	other, _ := MakeIdentity(fixedSeed(0x92))
-	if status, code, _ := handshakeAs(t, me, other.PeerID(), me.PeerID()); status != 401 || code != "identity_mismatch" {
-		t.Fatalf("hello for another key answered %d %q, want 401 identity_mismatch", status, code)
-	}
-}
+// (3′, DELETED with the hello request, 0.8.3.26: the initiator sends no hello.
+// A proof naming another key is TestRfSessionBinding's "proof names another key".)

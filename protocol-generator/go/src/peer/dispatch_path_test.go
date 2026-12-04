@@ -26,7 +26,7 @@ func reconWirePeer(t *testing.T) (*Peer, Identity, *ClientConnection, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		ln.Close()
 		t.Fatal(err)

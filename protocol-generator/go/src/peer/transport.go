@@ -1,23 +1,18 @@
 package peer
 
-// transport.go — Transport (L4): TCP listener + per-connection reader goroutine
-// (§1.6 framing, §4.8 inbound concurrency, §6.11 reentry). Plus the CLIENT
-// dialer/handshake that drives the two-peer loopback.
+// transport.go — the session transport (§4.0, §4.1, §4.2, §4.8, §4.10 (e)–(h), §4.11,
+// §6.11, §6.12; core 0.8.3.26). Every connection begins with the key exchange of §4.0
+// (internal/session) and nothing crosses it in the clear: there is no plaintext mode.
 //
-// CONCURRENCY MODEL (profile [concurrency].style = goroutines): one reader
-// goroutine per connection demuxes inbound frames (§6.11). An EXECUTE_RESPONSE
-// routes to its awaiting outbound caller by request_id through a per-conn
-// response-channel map; an inbound EXECUTE is dispatched on ITS OWN goroutine
-// (§4.8) so a handler that originates an outbound EXECUTE (§6.13(b)) and awaits
-// its response does NOT block the reader. Writes are serialized by a mutex.
-//
-// TCP_NODELAY (profile [concurrency].tcp_nodelay = true): SetNoDelay(true) on
-// EVERY accepted/dialed connection from day one — Nagle + delayed-ACK on small
-// req/resp frames was THE §7b throughput killer across the cohort. We never hold
-// the store lock across I/O (the store copies out under its lock; writes happen
-// outside it).
+// CONCURRENCY MODEL (profile [concurrency].style = goroutines): one reader goroutine per
+// session demultiplexes inbound frames by root type (§4.1 symmetry). An EXECUTE_RESPONSE
+// routes to its awaiting outbound caller by request_id through a per-session channel map
+// (§6.11 (b)); an inbound EXECUTE is dispatched on ITS OWN goroutine (§4.8). Every
+// frame is written by session.Conn.WriteData — encrypt-and-write, under one lock, in
+// nonce order (§6.11 (a′)). TCP_NODELAY is set on every connection (§7b).
 
 import (
+	"errors"
 	stdio "io"
 	"net"
 	"sync"
@@ -25,43 +20,75 @@ import (
 	"time"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
+	"github.com/entity-core/entity-core-protocol-go/internal/session"
 )
 
-// transportIO is a per-connection IO endpoint shared by server + client.
+// The declared bounds of §4.10 (e)–(h) (0.8.3.26; past each, close with no byte) and
+// §4.0's drain deadline. They are finite and declared here and in the README.
+const (
+	// (e) concurrent sessions whose initiator is not yet authenticated. Past it the
+	// OLDEST such session is closed (§4.10 (e) SHOULD drop the oldest).
+	MaxUnauthenticatedSessions = 256
+	// (g) bytes received before establishment (RECOMMENDED 64 KiB).
+	PreEstablishmentBytes = 64 * 1024
+	// (h) handshakes begun per second, across the peer; `connect:renew` counts too.
+	HandshakesPerSecond = 1000
+	// §4.0 *Close*: a drain is cut off after this (RECOMMENDED 30 s). A drain cut off
+	// ends the transport WITHOUT CLOSE, so the other end reads it as truncated
+	// (connection_broken, outcome unknown) rather than as "not admitted".
+	DrainDeadline = 30 * time.Second
+	// §3.13 records of closed sessions kept, newest first (§4.9 (b): bounded).
+	MaxClosedSessionRecords = 64
+)
+
+// AuthenticateDeadline is §4.10 (f): time from accept to a verified `authenticate`
+// (RECOMMENDED 10 s). Past it the session is closed with no byte. A variable only so a
+// test can shorten it; nothing in the peer writes it.
+var AuthenticateDeadline = 10 * time.Second
+
+// ── per-session IO ─────────────────────────────────────────────────────────
+
 type transportIO struct {
-	conn      net.Conn
-	writeLock sync.Mutex
+	sc *session.Conn
+	c  *conn // the session's dispatch state (bookkeeping: shutdown, tests)
 
 	pendingMu sync.Mutex
-	pending   map[string]chan Envelope // request_id -> response channel
+	pending   map[string]chan Envelope // request_id -> response channel (§6.11 (b))
 	closed    bool
 
-	// inflight counts ADMITTED inbound requests not yet answered (R-j, §4.11):
-	// "where any admitted request is in flight on that connection … the peer MUST
-	// NOT close". Incremented on the read loop BEFORE the request's goroutine
-	// starts, so there is no window in which a dispatched request is uncounted.
+	// inflight counts ADMITTED inbound requests not yet answered: §4.0 *Close* sends
+	// CLOSE only when it is zero, and §4.11 forbids closing past one. Incremented on
+	// the read loop BEFORE the request's goroutine starts.
 	inflight atomic.Int64
+	// closing: this end intends to close and stops admitting (§4.0 (1), 503
+	// session_closing).
+	closing atomic.Bool
+	// peerClosed: the other end's CLOSE arrived (§4.0 (3)).
+	peerClosed atomic.Bool
 }
 
-func newTransportIO(c net.Conn) *transportIO {
-	// TCP_NODELAY from day one (§7b).
-	if tc, ok := c.(*net.TCPConn); ok {
+func newTransportIO(sc *session.Conn) *transportIO {
+	if tc, ok := sc.Raw().(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	return &transportIO{conn: c, pending: make(map[string]chan Envelope)}
+	return &transportIO{sc: sc, pending: make(map[string]chan Envelope)}
 }
 
+// writeFramed writes one §1.6 frame inside the session: [4-byte length][payload],
+// sealed as DATA (§4.0 "body = bytes of the §1.6 frame stream").
 func (io *transportIO) writeFramed(env Envelope) error {
 	payload, err := FrameOfEnvelope(env)
 	if err != nil {
 		return err
 	}
-	io.writeLock.Lock()
-	defer io.writeLock.Unlock()
-	return WriteFrame(io.conn, payload)
+	frame := make([]byte, 4+len(payload))
+	frame[0], frame[1], frame[2], frame[3] = byte(len(payload)>>24), byte(len(payload)>>16), byte(len(payload)>>8), byte(len(payload))
+	copy(frame[4:], payload)
+	return io.sc.WriteData(frame)
 }
 
-// routeResponse delivers an EXECUTE_RESPONSE to its awaiting caller (§6.11 demux).
+// routeResponse delivers an EXECUTE_RESPONSE to its awaiting caller. One that answers
+// nothing outstanding on this session is discarded (§4.2a).
 func (io *transportIO) routeResponse(env Envelope) {
 	requestID, _ := env.Root.Text("request_id")
 	io.pendingMu.Lock()
@@ -75,46 +102,22 @@ func (io *transportIO) routeResponse(env Envelope) {
 	}
 }
 
-// outbound (§6.13(b)) sends a request envelope and awaits its correlated
-// EXECUTE_RESPONSE. Returns ok=false if the connection closes first.
+// outbound (§6.13(b)) sends a request on this session and awaits its correlated
+// EXECUTE_RESPONSE. ok=false: the session ended first (§6.12 connection_broken). A
+// request outstanding at the other end's CLOSE is answered here with a synthesized
+// 503 session_closing: it was NOT admitted (§4.0 *What a caller learns*).
 func (io *transportIO) outbound(req Envelope) (Envelope, bool) {
-	requestID, _ := req.Root.Text("request_id")
-	ch := make(chan Envelope, 1)
-	io.pendingMu.Lock()
-	if io.closed {
-		io.pendingMu.Unlock()
-		return Envelope{}, false
-	}
-	io.pending[requestID] = ch
-	io.pendingMu.Unlock()
-
-	defer func() {
-		io.pendingMu.Lock()
-		delete(io.pending, requestID)
-		io.pendingMu.Unlock()
-	}()
-
-	if err := io.writeFramed(req); err != nil {
-		return Envelope{}, false
-	}
-	env, ok := <-ch
+	env, ok, _ := io.outboundWithin(req, 0)
 	return env, ok
 }
 
-// outboundWithin is outbound with a PER-REQUEST deadline (R-h; §6.11(c): "Per-request
-// deadlines MUST be enforced at the request layer, not via connection-wide deadline
-// primitives … that would race across concurrent in-flight requests on the same
-// connection"). The timer belongs to THIS call only — a select against its own
-// response channel, never SetDeadline on the shared socket. On expiry the pending
-// entry is removed (by outbound's own cleanup, below) so a late reply is dropped by
-// routeResponse rather than delivered to nobody or mis-routed. d <= 0 means no
-// deadline: identical to outbound.
+// outboundWithin is outbound with a PER-REQUEST deadline (§6.11 (c)): a timer that
+// belongs to this call only, never a deadline on the shared socket. d <= 0: none.
 func (io *transportIO) outboundWithin(req Envelope, d time.Duration) (Envelope, bool, bool) {
-	if d <= 0 {
-		env, ok := io.outbound(req)
-		return env, ok, false
-	}
 	requestID, _ := req.Root.Text("request_id")
+	if io.peerClosed.Load() || io.sc.SentClose() {
+		return notAdmitted(requestID), true, false
+	}
 	ch := make(chan Envelope, 1)
 	io.pendingMu.Lock()
 	if io.closed {
@@ -129,19 +132,45 @@ func (io *transportIO) outboundWithin(req Envelope, d time.Duration) (Envelope, 
 		io.pendingMu.Unlock()
 	}()
 	if err := io.writeFramed(req); err != nil {
+		if errors.Is(err, session.ErrClosedLocally) {
+			return notAdmitted(requestID), true, false
+		}
 		return Envelope{}, false, false
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
+	var timeout <-chan time.Time
+	if d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	select {
 	case env, ok := <-ch:
 		return env, ok, false
-	case <-timer.C:
+	case <-timeout:
 		return Envelope{}, false, true
 	}
 }
 
-// closeIO marks the connection closed and wakes all awaiting callers.
+func notAdmitted(requestID string) Envelope {
+	return NewEnvelope(MakeResponse(requestID, 503, ErrorResult("session_closing", "not admitted: the session is closing")))
+}
+
+// resolveNotAdmitted answers every outstanding outbound request as not admitted: the
+// other end sent CLOSE while holding no admitted, unanswered request (§4.0 (3)).
+func (io *transportIO) resolveNotAdmitted() {
+	io.pendingMu.Lock()
+	defer io.pendingMu.Unlock()
+	for id, ch := range io.pending {
+		select {
+		case ch <- notAdmitted(id):
+		default:
+		}
+	}
+}
+
+// closeIO ends the transport. Every still-awaiting caller wakes with ok=false, which it
+// surfaces as connection_broken (§6.12): the transport ended without the CLOSE exchange
+// — truncated, outcome unknown (§4.0 (4)).
 func (io *transportIO) closeIO() {
 	io.pendingMu.Lock()
 	if io.closed {
@@ -153,87 +182,277 @@ func (io *transportIO) closeIO() {
 		close(ch)
 	}
 	io.pendingMu.Unlock()
-	_ = io.conn.Close()
+	_ = io.sc.Close()
 }
 
-// refusePreAdmission puts the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires on
-// the wire for a frame refused BEFORE it becomes an admitted request.
-//
-// "A peer that refuses a frame pre-admission MUST put a coded EXECUTE_RESPONSE on
-// the wire [MUST] — correlated by request_id where the id is available, and
-// otherwise as a best-effort coded frame carrying no correlation."
-//
-// §4.9(c)'s deliver-or-signal rule is scoped to "every request the peer ADMITS"
-// and therefore reaches none of these, which is why §4.11 exists. The two
-// non-conformant behaviours it names are SEPARATE failures and this peer had one
-// of each: DROPPING the frame (the un-salvageable arm below used to fall through
-// to silence — "the weaker of the two precisely because nothing surfaces it"), and
-// CLOSING with no coded frame (the oversize arm, which returned straight out of
-// the read loop). A bare close is indistinguishable from a network fault (§4.6),
-// and on a multiplexed connection it destroys unrelated ADMITTED requests.
-//
-// An empty requestID IS the best-effort form, not a bug: it is what the section
-// prescribes where no id can be recovered.
+// refusePreAdmission puts §4.11's coded EXECUTE_RESPONSE on the wire for a frame refused
+// before it became an admitted request — correlated where the id is available, else
+// the uncorrelated best-effort frame (an empty request_id; it carries no `request`).
 func (io *transportIO) refusePreAdmission(requestID string, status uint64, code string) {
 	_ = io.writeFramed(NewEnvelope(MakeResponse(requestID, status, ErrorResult(code, ""))))
 }
 
-// readLoop (§6.11 demux): EXECUTE_RESPONSE -> route; EXECUTE -> dispatch on its
-// own goroutine (§4.8). onExecute handles one inbound EXECUTE + writes its reply.
+// waitIdle waits until no admitted request is unanswered, or until the deadline.
+func (io *transportIO) waitIdle(deadline time.Duration) bool {
+	end := time.Now().Add(deadline)
+	for io.inflight.Load() > 0 {
+		if time.Now().After(end) {
+			return false
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return true
+}
+
+// finishAfterPeerClose is §4.0 *Close* (3) at the end that RECEIVED CLOSE: its
+// outstanding requests were not admitted; it answers what it admitted, then sends its
+// own CLOSE. A drain past DrainDeadline ends the transport without CLOSE.
+func (io *transportIO) finishAfterPeerClose() {
+	io.peerClosed.Store(true)
+	io.closing.Store(true)
+	io.resolveNotAdmitted()
+	if io.sc.SentClose() {
+		return // both directions closed: the transport ends
+	}
+	if io.waitIdle(DrainDeadline) {
+		_ = io.sc.SendClose()
+	}
+}
+
+// Shutdown is §4.0 *Close* (1)–(2) at the end that intends to close: stop admitting
+// (later EXECUTEs are 503 session_closing), and when nothing admitted is unanswered,
+// send CLOSE; the reader then discards EXECUTEs and ends the transport on the other
+// end's CLOSE. Past DrainDeadline the transport ends without CLOSE (truncated).
+func (io *transportIO) Shutdown() {
+	io.closing.Store(true)
+	if !io.waitIdle(DrainDeadline) {
+		io.closeIO()
+		return
+	}
+	_ = io.sc.SendClose()
+	time.AfterFunc(DrainDeadline, io.closeIO)
+}
+
+// readLoop serves an established session until it ends: §4.1's demultiplexer. A root
+// EXECUTE_RESPONSE routes to its caller; a root EXECUTE is admitted on its own goroutine
+// (§4.8) — unless this end is closing (503 session_closing, or discarded once CLOSE
+// is sent); any other root is §4.11's 400 invalid_request. A frame refused before
+// admission is answered and the session continues (§4.11: the length prefix
+// completed, so the stream is synchronized). A malformed message, a truncated frame
+// or the transport ending ends the session with no byte (§4.0).
 func (io *transportIO) readLoop(onExecute func(Envelope)) {
 	for {
-		payload, declared, err := readFrameDeclared(io.conn)
+		io.sc.BeginFrame()
+		payload, declared, err := readFrameDeclared(io.sc)
 		if err != nil {
-			if framingRefusal(err) {
-				status, code := preAdmissionRefusal(err)
-				io.refusePreAdmission("", status, code)
-			}
-			// OVERSIZE (R-j, §4.11 0.8.2.29): the length prefix COMPLETED, so the
-			// stream is resynchronizable — and "where the close is a choice, it is
-			// bounded by what it costs": with an admitted request in flight the
-			// peer MUST NOT close. Stream-discard exactly the declared length (never
-			// buffer it — §4.10(a) still binds) and keep serving. With nothing in
-			// flight the close stays our choice, and we take it: an idle
-			// connection announcing a 4 GiB body costs one close, not a drain.
-			// The TRUNCATED arm never resynchronizes and always ends the loop.
-			if err == ErrFrameTooLarge && io.inflight.Load() > 0 {
-				if _, derr := stdio.CopyN(stdio.Discard, io.conn, int64(declared)); derr == nil {
-					continue
+			switch {
+			case err == ErrFrameTooLarge:
+				// §4.10 (a) / §4.11: answer 413 at the prefix. With an admitted request
+				// in flight the peer MUST NOT close (§4.11 0.8.2.29): discard exactly the
+				// declared length, never buffering it, and keep serving. With nothing in
+				// flight the close is our choice and we take it — by §4.0 *Close*, so
+				// the other end learns its later requests were not admitted.
+				io.refusePreAdmission("", 413, "payload_too_large")
+				if io.inflight.Load() > 0 {
+					if _, derr := stdio.CopyN(stdio.Discard, io.sc, int64(declared)); derr == nil {
+						continue
+					}
+				} else {
+					_ = io.sc.SendClose()
 				}
+			case errors.Is(err, session.ErrPeerClosed):
+				io.finishAfterPeerClose()
 			}
 			return
 		}
 		env, err := EnvelopeOfFrame(payload)
 		if err != nil {
-			// A COMPLETE frame the decoder refused. The framing is intact, so we
-			// answer and keep serving — this used to `continue` with no response
-			// at all, which left the sender blocked until its own §6.11(c)
-			// deadline and made a refusal indistinguishable from a dead peer.
-			//
-			// THE CODE IS THE CAUSE'S (§4.11, §5.2a). This answered
-			// non_canonical_ecf for every cause until 0.8.2.24/.25 pinned them
-			// apart: a mis-keyed `included` entry is `400 hash_mismatch` (its
-			// encoding is canonical — what is false is the claim the key makes),
-			// a tag-policy violation keeps `non_canonical_ecf`, and everything
-			// else that never becomes an Envelope is `400 invalid_request`.
-			//
-			// The frame is still REJECTED — we only salvage enough to correlate
-			// the response, and an unrecoverable id yields the uncorrelated
-			// best-effort frame rather than silence.
 			status, code := preAdmissionRefusal(err)
 			reqID, _ := salvageRequestID(payload)
 			io.refusePreAdmission(reqID, status, code)
 			continue
 		}
-		if env.Root.Type == "system/protocol/execute/response" {
+		switch env.Root.Type {
+		case "system/protocol/execute/response":
 			io.routeResponse(env)
-		} else {
+		case "system/protocol/execute":
+			if io.sc.SentClose() {
+				continue // §4.0 (2): after CLOSE, read and discard, never admit
+			}
+			if io.closing.Load() {
+				requestID, _ := env.Root.Text("request_id")
+				io.refusePreAdmission(requestID, 503, "session_closing")
+				continue
+			}
 			io.inflight.Add(1)
 			go func() { // §4.8 inbound on its own goroutine
 				defer io.inflight.Add(-1)
 				onExecute(env)
 			}()
+		default:
+			requestID, _ := env.Root.Text("request_id")
+			io.refusePreAdmission(requestID, 400, "invalid_request")
 		}
+	}
+}
+
+// executeServer answers one inbound EXECUTE through peer p's dispatch chain. A panic on
+// one request answers 500 and never tears the session down (§4.9 (d)).
+func executeServer(p *Peer, c *conn, tio *transportIO) func(Envelope) {
+	return func(env Envelope) {
+		defer func() {
+			if r := recover(); r != nil {
+				requestID, _ := env.Root.Text("request_id")
+				_ = tio.writeFramed(NewEnvelope(MakeResponse(requestID, 500, ErrorResult("internal_error", ""))))
+			}
+		}()
+		resp, ok := p.dispatch(c, env)
+		if ok {
+			_ = tio.writeFramed(resp)
+		}
+	}
+}
+
+// ── peer-level session bookkeeping ─────────────────────────────────────────
+
+// netState holds what the peer's sessions share: the §4.10 (e) and (h) bounds, the
+// §3.13 records, and the live sessions a shutdown closes.
+type netState struct {
+	mu        sync.Mutex
+	unauth    []net.Conn // (e) oldest first
+	bucket    float64    // (h) token bucket
+	bucketAt  time.Time
+	sessionN  atomic.Uint64
+	closedRec []string // §3.13 paths of closed-session records, oldest first
+	live      map[*transportIO]struct{}
+}
+
+func (p *Peer) sessions() *netState {
+	p.netOnce.Do(func() {
+		p.netSt = &netState{bucket: HandshakesPerSecond, bucketAt: time.Now(), live: map[*transportIO]struct{}{}}
+	})
+	return p.netSt
+}
+
+// takeHandshake is §4.10 (h): one token per handshake begun (and per renew).
+func (p *Peer) takeHandshake() bool {
+	n := p.sessions()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := time.Now()
+	n.bucket += now.Sub(n.bucketAt).Seconds() * HandshakesPerSecond
+	if n.bucket > HandshakesPerSecond {
+		n.bucket = HandshakesPerSecond
+	}
+	n.bucketAt = now
+	if n.bucket < 1 {
+		return false
+	}
+	n.bucket--
+	return true
+}
+
+// admitUnauthenticated is §4.10 (e): past the bound the oldest unauthenticated session
+// is closed (no byte).
+func (p *Peer) admitUnauthenticated(raw net.Conn) {
+	n := p.sessions()
+	n.mu.Lock()
+	n.unauth = append(n.unauth, raw)
+	var drop net.Conn
+	if len(n.unauth) > MaxUnauthenticatedSessions {
+		drop = n.unauth[0]
+		n.unauth = n.unauth[1:]
+	}
+	n.mu.Unlock()
+	if drop != nil {
+		_ = drop.Close()
+	}
+}
+
+func (p *Peer) leaveUnauthenticated(raw net.Conn) {
+	n := p.sessions()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for i, c := range n.unauth {
+		if c == raw {
+			n.unauth = append(n.unauth[:i], n.unauth[i+1:]...)
+			return
+		}
+	}
+}
+
+func (p *Peer) trackLive(tio *transportIO, on bool) {
+	n := p.sessions()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if on {
+		n.live[tio] = struct{}{}
+	} else {
+		delete(n.live, tio)
+	}
+}
+
+// Shutdown closes every live session by §4.0 *Close* and waits (bounded) for them.
+func (p *Peer) Shutdown() {
+	n := p.sessions()
+	n.mu.Lock()
+	all := make([]*transportIO, 0, len(n.live))
+	for t := range n.live {
+		all = append(all, t)
+	}
+	n.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, t := range all {
+		wg.Add(1)
+		go func(t *transportIO) { defer wg.Done(); t.Shutdown() }(t)
+	}
+	wg.Wait()
+}
+
+// recordSession writes §3.13's system/connection/{peer_id}/{session} through the emit
+// pathway on establishment (status "active") and returns its path.
+func (p *Peer) recordSession(c *conn, remoteAddr string) string {
+	c.sessionID = "s" + itoa(int(p.sessions().sessionN.Add(1)))
+	path := "/" + p.localPeer + "/system/connection/" + c.remotePeerID + "/" + c.sessionID
+	c.establishedAt = nowMillis()
+	p.store.Bind(path, p.connectionEntity(c, remoteAddr, "active"))
+	return path
+}
+
+func (p *Peer) connectionEntity(c *conn, remoteAddr, status string) Entity {
+	return mustEntity("system/connection", cbor.NewMap(
+		cbor.Entry("peer_id", cbor.Text(c.remotePeerID)),
+		cbor.Entry("transport", cbor.Text("tcp")),
+		cbor.Entry("address", cbor.Text(remoteAddr)),
+		cbor.Entry("status", cbor.Text(status)),
+		cbor.Entry("established_at", cbor.Uint(c.establishedAt)),
+		cbor.Entry("parameters", cbor.NewMap(
+			cbor.Entry("protocol_version", cbor.Text("entity-core/1.0")),
+			cbor.Entry("hash_format", cbor.Text("ecfv1-sha256")),
+			cbor.Entry("suite", cbor.Text(session.Suite)),
+		)),
+	))
+}
+
+// closeSessionRecord updates the record on close (§3.13) and keeps at most
+// MaxClosedSessionRecords of them: older ones are unbound and forgotten (§4.9 (b)).
+func (p *Peer) closeSessionRecord(c *conn, path, remoteAddr string) {
+	prev := p.store.HashAt(path)
+	p.store.Bind(path, p.connectionEntity(c, remoteAddr, "closed"))
+	p.store.forget(prev)
+	n := p.sessions()
+	n.mu.Lock()
+	n.closedRec = append(n.closedRec, path)
+	var drop []string
+	if len(n.closedRec) > MaxClosedSessionRecords {
+		drop = append(drop, n.closedRec[:len(n.closedRec)-MaxClosedSessionRecords]...)
+		n.closedRec = n.closedRec[len(n.closedRec)-MaxClosedSessionRecords:]
+	}
+	n.mu.Unlock()
+	for _, d := range drop {
+		h := p.store.HashAt(d)
+		p.store.Unbind(d)
+		p.store.forget(h)
 	}
 }
 
@@ -245,8 +464,7 @@ type Listener struct {
 	ln   net.Listener
 }
 
-// Listen binds 127.0.0.1:port (0 = auto-assign) and starts accepting. Returns the
-// Listener (with Addr() for the bound port).
+// Listen binds 127.0.0.1:port (0 = auto-assign) and starts accepting.
 func (p *Peer) Listen(port int) (*Listener, error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", itoa(port)))
 	if err != nil {
@@ -272,89 +490,249 @@ func (l *Listener) acceptLoop() {
 		if err != nil {
 			return
 		}
-		go l.serveConnection(c)
+		go l.peer.serveSession(c)
 	}
 }
 
-func (l *Listener) serveConnection(c net.Conn) {
-	tio := newTransportIO(c)
-	cn := &conn{}
-	// wire the §6.13(b) outbound seam to this connection's io (§6.11 reentry).
-	cn.outbound = tio.outbound
-	cn.outboundWithin = tio.outboundWithin
-	onExecute := func(env Envelope) {
-		// per-request isolation: a panic on one adversarial request must NOT tear
-		// down the connection (§4.9 no-crash; §3.3 every EXECUTE gets a response).
-		defer func() {
-			if r := recover(); r != nil {
-				requestID, _ := env.Root.Text("request_id")
-				_ = tio.writeFramed(NewEnvelope(MakeResponse(requestID, 500, ErrorResult("internal_error", ""))))
-			}
-		}()
-		resp, ok := l.peer.dispatch(cn, env)
-		if ok {
-			_ = tio.writeFramed(resp)
+// serveSession is the responder: §4.0's exchange, the first frame (§4.1, §4.4), the
+// pre-establishment phase (§4.2), then the established session.
+func (p *Peer) serveSession(raw net.Conn) {
+	if !p.takeHandshake() { // (h)
+		_ = raw.Close()
+		return
+	}
+	p.admitUnauthenticated(raw) // (e)
+	var established atomic.Bool
+	deadline := time.AfterFunc(AuthenticateDeadline, func() { // (f)
+		if !established.Load() {
+			_ = raw.Close()
 		}
+	})
+	defer deadline.Stop()
+	defer p.leaveUnauthenticated(raw)
+
+	sc, err := session.Accept(raw, PreEstablishmentBytes) // (g) counted from the first byte
+	if err != nil {
+		_ = raw.Close() // malformed flight 1: closed with no byte
+		return
 	}
-	tio.readLoop(onExecute)
+	tio := newTransportIO(sc)
+	c := &conn{onSession: true, binding: sc.Binding()}
+	tio.c = c
+	c.outbound = tio.outbound
+	c.outboundWithin = tio.outboundWithin
+
+	// Immediately after M2, the responder's first frame (§4.1, §4.4).
+	if err := tio.writeFramed(p.responderFirstFrame(sc.Binding())); err != nil {
+		tio.closeIO()
+		return
+	}
+	if !p.preEstablishment(tio, c) {
+		tio.closeIO()
+		return
+	}
+	established.Store(true)
+	deadline.Stop()
+	sc.Established()
+	p.leaveUnauthenticated(raw)
+
+	addr := raw.RemoteAddr().String()
+	recPath := p.recordSession(c, addr)
+	p.trackLive(tio, true)
+	tio.readLoop(executeServer(p, c, tio))
+	p.trackLive(tio, false)
 	tio.closeIO()
+	p.closeSessionRecord(c, recPath, addr)
+}
+
+// responderFirstFrame is §4.4's first frame: root the responder's `hello` (with
+// `skew_ms`, §5.5), `included` its system/peer, its session-proof (role "responder",
+// binding h) and the signature over that proof — all under ECFv1-SHA-256 (§4.5a 1b).
+func (p *Peer) responderFirstFrame(h []byte) Envelope {
+	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
+		cbor.Entry("peer_id", cbor.Text(p.localPeer)),
+		cbor.Entry("protocols", strList("entity-core/1.0")),
+		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
+		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
+		cbor.Entry("key_types", strList("ed25519")),
+		cbor.Entry("skew_ms", cbor.Uint(VALIDITY_SKEW_MS)),
+	))
+	proof := sessionProof("responder", p.localPeer, h)
+	return NewEnvelope(hello, p.identity.PeerEntity(), proof, p.identity.SignEntity(proof))
+}
+
+// sessionProof is §4.6's proof entity: {role, peer_id, binding: h}.
+func sessionProof(role, peerID string, h []byte) Entity {
+	return mustEntity("system/protocol/connect/session-proof", cbor.NewMap(
+		cbor.Entry("role", cbor.Text(role)),
+		cbor.Entry("peer_id", cbor.Text(peerID)),
+		cbor.Entry("binding", cbor.Bytes(h)),
+	))
+}
+
+// preEstablishment is §4.2's first rule at the responder: accept only `authenticate`
+// (and, after it is accepted, what is pipelined behind it — readLoop serves those).
+// Anything else ends the session with no frame. A frame refused before admission is
+// answered (§4.11 "and to `authenticate` …": the first frame has been sent) and the
+// session drains and closes; so does a refused `authenticate`, whose coded response is
+// written BEFORE the drain (§4.6). Returns true when the session is established.
+func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
+	tio.sc.BeginFrame()
+	payload, _, err := readFrameDeclared(tio.sc)
+	if err != nil {
+		if err == ErrFrameTooLarge {
+			tio.refusePreAdmission("", 413, "payload_too_large")
+			p.drainAndClose(tio)
+		}
+		return false
+	}
+	env, err := EnvelopeOfFrame(payload)
+	if err != nil {
+		status, code := preAdmissionRefusal(err)
+		reqID, _ := salvageRequestID(payload)
+		tio.refusePreAdmission(reqID, status, code)
+		p.drainAndClose(tio)
+		return false
+	}
+	exec := env.Root
+	uri, _ := exec.Text("uri")
+	op, _ := exec.Text("operation")
+	if exec.Type != "system/protocol/execute" || !p.isConnectURI(uri) || op != "authenticate" {
+		return false // §4.2 / §6.5: anything else ends the session, no frame
+	}
+	oc := connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
+	requestID, _ := exec.Text("request_id")
+	if err := tio.writeFramed(NewEnvelope(MakeResponse(requestID, oc.status, oc.result), oc.included...)); err != nil {
+		return false
+	}
+	if oc.status != 200 {
+		p.drainAndClose(tio)
+		return false
+	}
+	return true
+}
+
+// isConnectURI reports whether uri addresses this peer's connect handler in any of
+// §1.4's spellings: peer-relative (§4.3's setup form), absolute, or scheme-absolute
+// (an initiator knows the peer it dialed, §4.7). A connect path naming another peer
+// is not this peer's connect handler.
+func (p *Peer) isConnectURI(uri string) bool {
+	if uri == "system/protocol/connect" {
+		return true
+	}
+	c, ok := canonicalize(p.localPeer, normalizeURI(uri))
+	return ok && c == "/"+p.localPeer+"/system/protocol/connect"
+}
+
+// drainAndClose follows a refused `authenticate` (§4.2): nothing was admitted, so CLOSE
+// goes at once; EXECUTEs pipelined behind it are read and discarded until the other
+// end's CLOSE, bounded by the (f) deadline that is already running.
+func (p *Peer) drainAndClose(tio *transportIO) {
+	if err := tio.sc.SendClose(); err != nil {
+		return
+	}
+	for {
+		tio.sc.BeginFrame()
+		payload, declared, err := readFrameDeclared(tio.sc)
+		if err == ErrFrameTooLarge {
+			if _, derr := stdio.CopyN(stdio.Discard, tio.sc, int64(declared)); derr == nil {
+				continue
+			}
+			return
+		}
+		if err != nil {
+			return
+		}
+		_ = payload // discarded, never admitted
+	}
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Client side — the dialer + initiator handshake (drives the two-peer loopback)
+// Initiator — a dial names the peer it dials (§4.7)
 // ══════════════════════════════════════════════════════════════════════════════
 
-// ClientConnection is an authenticated initiator-side session.
+// ClientConnection is an initiator-side session.
 type ClientConnection struct {
+	raw        net.Conn
+	expectPeer string
+	serve      *Peer // nil: serves nothing (an EXECUTE from the responder is refused 404)
 	io         *transportIO
+	c          *conn
 	reqCounter atomic.Int64
 
-	// populated by Handshake (the §4.4 authenticated session):
+	// populated by Handshake (§4.4):
 	remotePeerID string
 	capability   Entity
 	granterPeer  Entity
 	capSignature Entity
 }
 
-// RemotePeerID returns the responder's peer_id learned during the handshake.
+// RemotePeerID returns the authenticated responder's peer_id.
 func (cc *ClientConnection) RemotePeerID() string { return cc.remotePeerID }
+
+// Binding returns the session's h.
+func (cc *ClientConnection) Binding() []byte { return cc.io.sc.Binding() }
 
 // Capability returns the §4.4 capability token the responder minted.
 func (cc *ClientConnection) Capability() (Entity, bool) {
 	return cc.capability, cc.capability.Hash != nil
 }
 
-// nextRequestID allocates a connection-unique request_id. ATOMIC because Execute is
-// called concurrently (the smoke's 8-way demux): an unsynchronized `++` let two
-// goroutines take the same id, the second registration replaced the first's
-// pending channel, and the first Execute waited forever — run-s3 hung ~1 run in
-// 300 at the pre-sweep tip (§6.11(b): ids are unique per connection).
+// nextRequestID allocates a session-unique request_id, atomically (§6.11 (b)).
 func (cc *ClientConnection) nextRequestID() string {
 	return "req-" + itoa(int(cc.reqCounter.Add(1)))
 }
 
-// Dial opens a client connection and starts its reader goroutine. The client
-// reader routes EXECUTE_RESPONSEs (a core responder sends no inbound EXECUTEs).
-func Dial(host string, port int) (*ClientConnection, error) {
+// Dial opens a TCP connection to the peer named peerID; Handshake runs the session.
+// There is no discovery dial: a dial by address alone authenticates *a* key, not one
+// the caller chose (§4.7), so peerID is required.
+func Dial(host string, port int, peerID string) (*ClientConnection, error) {
+	if peerID == "" {
+		return nil, errors.New("peer: a dial names the peer it dials (§4.7); no discovery dial")
+	}
 	c, err := net.Dial("tcp", net.JoinHostPort(host, itoa(port)))
 	if err != nil {
 		return nil, err
 	}
-	tio := newTransportIO(c)
-	cc := &ClientConnection{io: tio}
-	go tio.readLoop(func(Envelope) {})
+	return &ClientConnection{raw: c, expectPeer: peerID}, nil
+}
+
+// Dial is the peer's own dial: its session serves the responder's EXECUTEs through
+// this peer's dispatch chain (§4.1 symmetry), and its `authenticate` carries `grant`,
+// this peer's floor ∪ policy entry for the responder (§4.4 "a serving peer that dials
+// sends grant with at least its floor").
+func (p *Peer) Dial(host string, port int, peerID string) (*ClientConnection, error) {
+	cc, err := Dial(host, port, peerID)
+	if err != nil {
+		return nil, err
+	}
+	cc.serve = p
 	return cc, nil
 }
 
 // send sends a request envelope and awaits its correlated EXECUTE_RESPONSE.
 func (cc *ClientConnection) send(req Envelope) (Envelope, bool) { return cc.io.outbound(req) }
 
-// Close tears down the client connection.
-func (cc *ClientConnection) Close() { cc.io.closeIO() }
+// Close ends the session by §4.0 *Close*: CLOSE when nothing admitted is unanswered,
+// then the transport once the other end's CLOSE arrives (bounded).
+func (cc *ClientConnection) Close() {
+	if cc.io == nil {
+		_ = cc.raw.Close()
+		return
+	}
+	cc.io.Shutdown()
+}
 
-// ── initiator handshake (§4.1 forward leg: hello -> authenticate) ───────────
+// Abort ends the transport with no CLOSE (the other end reads it as truncated).
+func (cc *ClientConnection) Abort() {
+	if cc.io == nil {
+		_ = cc.raw.Close()
+		return
+	}
+	cc.io.closeIO()
+}
 
-// HandshakeError reports a non-200 handshake step.
+// HandshakeError reports a failed handshake step.
 type HandshakeError struct {
 	Step   string
 	Status uint64
@@ -377,105 +755,172 @@ func requireOK(env Envelope, step string) error {
 	return &HandshakeError{Step: step, Status: status, Code: code}
 }
 
-// Handshake drives the §4.1 forward handshake as initiator (hello then
-// authenticate). On success, populates cc with the §4.4 capability the responder
-// minted. local is our identity.
+// Handshake runs the initiator: §4.0's exchange, §4.7's authentication of the
+// responder's first frame (any failure ends the session with no frame), then
+// `authenticate` (§4.6) and the §4.4 grant in its response.
 func (cc *ClientConnection) Handshake(local Identity) error {
-	// ── hello ──
-	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
+	_ = cc.raw.SetDeadline(time.Now().Add(AuthenticateDeadline))
+	sc, err := session.Initiate(cc.raw, PreEstablishmentBytes)
+	if err != nil {
+		_ = cc.raw.Close()
+		return &HandshakeError{Step: "session", Code: err.Error()}
+	}
+	sc.BeginFrame()
+	payload, _, err := readFrameDeclared(sc)
+	if err != nil {
+		_ = sc.Close()
+		return &HandshakeError{Step: "first-frame", Code: "unreadable"}
+	}
+	first, err := EnvelopeOfFrame(payload)
+	if err != nil {
+		_ = sc.Close()
+		return &HandshakeError{Step: "first-frame", Code: "undecodable"}
+	}
+	responder, why := authenticateResponder(first, cc.expectPeer, sc.Binding())
+	if why != "" {
+		_ = sc.Close() // ends the session with no frame (§4.7)
+		return &HandshakeError{Step: "first-frame", Code: why}
+	}
+	_ = cc.raw.SetDeadline(time.Time{})
+
+	tio := newTransportIO(sc)
+	cc.io = tio
+	c := &conn{onSession: true, binding: sc.Binding(), remotePeerID: cc.expectPeer, remotePeer: responder}
+	c.outbound = tio.outbound
+	c.outboundWithin = tio.outboundWithin
+	cc.c = c
+	go func() {
+		if cc.serve != nil {
+			tio.readLoop(executeServer(cc.serve, c, tio))
+		} else {
+			tio.readLoop(func(env Envelope) {
+				// A peer that serves nothing refuses like any other (§4.1): no handler.
+				requestID, _ := env.Root.Text("request_id")
+				_ = tio.writeFramed(NewEnvelope(MakeResponse(requestID, 404, ErrorResult("handler_not_found", ""))))
+			})
+		}
+		tio.closeIO()
+	}()
+
+	params := []cbor.Pair{
 		cbor.Entry("peer_id", cbor.Text(local.PeerID())),
-		cbor.Entry("nonce", cbor.Bytes(randomBytes(32))),
+		cbor.Entry("public_key", cbor.Bytes(local.PublicKey())),
+		cbor.Entry("key_type", cbor.Text("ed25519")),
 		cbor.Entry("protocols", strList("entity-core/1.0")),
 		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
 		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
 		cbor.Entry("key_types", strList("ed25519")),
-	))
-	r1, ok := cc.send(NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", "hello", hello)))
-	if !ok {
-		return &HandshakeError{Step: "hello", Status: 0, Code: "connection_broken"}
 	}
-	if err := requireOK(r1, "hello"); err != nil {
-		return err
+	proof := sessionProof("initiator", local.PeerID(), sc.Binding())
+	included := []Entity{local.PeerEntity(), proof, local.SignEntity(proof)}
+	if cc.serve != nil {
+		token, sig := cc.serve.mintHandshakeToken(responder, cc.expectPeer)
+		grant := mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash))))
+		params = append(params, cbor.Entry("grant", grant.ToCbor()))
+		included = append(included, token, sig)
 	}
-	remoteHello, ok := responseResult(r1)
-	if !ok {
-		return &HandshakeError{Step: "hello", Code: "bad_response"}
-	}
-	// The post-0.8.3.23 proposal's P-4 (§4.7 step 4, appended): "Both legs of hello
-	// are hello entities and §3.8 binds each. An initiator that receives a hello
-	// response failing §3.8's declarations MUST treat the handshake as failed and
-	// close. No coded frame is owed: it is answering no request." BEFORE (2026-10-03):
-	// this initiator read only `peer_id` and `nonce` and went on to authenticate.
-	if field, ok := helloMeetsDeclarations(remoteHello); !ok {
-		cc.Close()
-		return &HandshakeError{Step: "hello", Code: "response_hello_fails_declarations: " + field}
-	}
-	cc.remotePeerID, _ = remoteHello.Text("peer_id")
-	remoteNonce, _ := remoteHello.Bytes("nonce")
-
-	// ── authenticate ──
-	auth := mustEntity("system/protocol/connect/authenticate", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(local.PeerID())),
-		cbor.Entry("public_key", cbor.Bytes(local.PublicKey())),
-		cbor.Entry("key_type", cbor.Text("ed25519")),
-		cbor.Entry("nonce", cbor.Bytes(remoteNonce)),
-	))
-	authSig := local.SignEntity(auth)
-	r2, ok := cc.send(NewEnvelope(
-		MakeExecute(cc.nextRequestID(), "system/protocol/connect", "authenticate", auth),
-		local.PeerEntity(),
-		authSig,
-	))
+	auth := mustEntity("system/protocol/connect/authenticate", cbor.NewMap(params...))
+	r, ok := cc.send(NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", "authenticate", auth), included...))
 	if !ok {
 		return &HandshakeError{Step: "authenticate", Code: "connection_broken"}
 	}
-	if err := requireOK(r2, "authenticate"); err != nil {
+	if err := requireOK(r, "authenticate"); err != nil {
 		return err
 	}
-	// parse the §4.4 initial capability grant
-	grant, ok := responseResult(r2)
+	grant, ok := responseResult(r)
 	if !ok {
 		return &HandshakeError{Step: "authenticate", Code: "bad_grant"}
 	}
 	tokenH, _ := grant.Bytes("token")
-	token, ok := r2.Included.Get(tokenH)
+	token, ok := r.Included.Get(tokenH)
 	if !ok {
 		return &HandshakeError{Step: "authenticate", Code: "missing_token"}
 	}
 	granterH, _ := token.Bytes("granter")
-	granterPeer, gok := r2.Included.Get(granterH)
-	capSig, sok := findSignature(token.Hash, r2.Included)
+	granterPeer, gok := r.Included.Get(granterH)
+	capSig, sok := findSignature(token.Hash, r.Included)
 	if !gok || !sok {
 		return &HandshakeError{Step: "authenticate", Code: "missing_grant_authority"}
 	}
+	sc.Established()
+	c.established = true
+	cc.remotePeerID = cc.expectPeer
 	cc.capability = token
 	cc.granterPeer = granterPeer
 	cc.capSignature = capSig
 	return nil
 }
 
-// helloMeetsDeclarations is §3.8's hello declaration applied to a RECEIVED response
-// hello — the same membership the responder's step 4 enforces on a request hello: the
-// entity type; `peer_id` a text that is a canonical peer-id (X-4); `nonce` bytes; `protocols` a non-empty
-// text array; `timestamp` a primitive/uint (required, value never refused); and each
-// optional list (`hash_formats`, `key_types`, `compression`, `encryption`) a text
-// array where present. It returns the first field that fails.
+// authenticateResponder is §4.7's eight checks on the responder's first frame, in
+// order: the root is a `hello`; the proof's peer_id is the peer dialed; peer_id_of the
+// included system/peer equals it; its key_type is one we verify; the proof's role is
+// "responder" and its binding our h; the signature's signer is that system/peer's
+// content hash and it verifies against its key; the hello's peer_id equals the proof's
+// and is canonical; the hello carries every member §3.8 declares without
+// `optional: true`, each of its declared type. It returns the responder's system/peer,
+// or the first failing check.
+func authenticateResponder(env Envelope, dialed string, h []byte) (Entity, string) {
+	hello := env.Root
+	if hello.Type != "system/protocol/connect/hello" {
+		return Entity{}, "root is not a hello"
+	}
+	var proof Entity
+	nProofs := 0
+	for _, e := range env.Included {
+		if e.Type == "system/protocol/connect/session-proof" {
+			proof = e
+			nProofs++
+		}
+	}
+	if nProofs != 1 {
+		return Entity{}, "not exactly one session-proof"
+	}
+	proofPeer, _ := proof.Text("peer_id")
+	if proofPeer != dialed {
+		return Entity{}, "proof peer_id is not the peer dialed"
+	}
+	var peer Entity
+	found := false
+	for _, e := range env.Included {
+		if e.Type != "system/peer" {
+			continue
+		}
+		if pid, ok := peerIDOf(e); ok && pid == dialed {
+			peer, found = e, true
+			break
+		}
+	}
+	if !found {
+		return Entity{}, "no system/peer whose peer_id_of is the peer dialed"
+	}
+	if kt, _ := peer.Text("key_type"); kt != "ed25519" {
+		return Entity{}, "key_type not verifiable"
+	}
+	role, _ := proof.Text("role")
+	binding, _ := proof.Bytes("binding")
+	if role != "responder" || !bytesEqual(binding, h) {
+		return Entity{}, "proof role or binding"
+	}
+	sig, ok := findSignatureBy(proof.Hash, peer.Hash, env.Included)
+	if !ok || !VerifySignature(sig, peer) {
+		return Entity{}, "proof signature"
+	}
+	if hp, ok := hello.Text("peer_id"); !ok || hp != proofPeer || !isCanonicalPeerID(hp) {
+		return Entity{}, "hello peer_id"
+	}
+	if field, ok := helloMeetsDeclarations(hello); !ok {
+		return Entity{}, "hello fails §3.8: " + field
+	}
+	return peer, ""
+}
+
+// helloMeetsDeclarations is §3.8's hello declaration on a received hello: `peer_id` a
+// text; `protocols` a non-empty text array (§4.5: absent or empty is malformed);
+// `timestamp` a primitive/uint (required; its value is never refused); `hash_formats`
+// and `key_types` text arrays where present; `skew_ms` a primitive/uint where present.
 func helloMeetsDeclarations(h Entity) (string, bool) {
-	if h.Type != "system/protocol/connect/hello" {
-		return "type", false
-	}
-	if pid, ok := h.Text("peer_id"); !ok {
+	if _, ok := h.Text("peer_id"); !ok {
 		return "peer_id", false
-	} else if !isCanonicalPeerID(pid) {
-		// §4.7 + §1.5's form rule (post-0.8.3.24 proposal rev 1, X-4): the response's
-		// peer_id is a `peer_id` field, so one that is_canonical_peer_id rejects fails
-		// the handshake — a wrong digest length, the SHA-256 form of an Ed25519 key.
-		// BEFORE (2026-10-05): only "decodes" was asked, so Base58(01 00 ‖ 33 B) was
-		// recorded as the remote identity.
-		return "peer_id", false
-	}
-	if _, ok := h.Bytes("nonce"); !ok {
-		return "nonce", false
 	}
 	if present, typed := isTextArray(h, "protocols"); !present || !typed {
 		return "protocols", false
@@ -486,9 +931,14 @@ func helloMeetsDeclarations(h Entity) (string, bool) {
 	if _, ok := h.Uint("timestamp"); !ok {
 		return "timestamp", false
 	}
-	for _, k := range []string{"hash_formats", "key_types", "compression", "encryption"} {
+	for _, k := range []string{"hash_formats", "key_types"} {
 		if _, typed := isTextArray(h, k); !typed {
 			return k, false
+		}
+	}
+	if _, present := h.Field("skew_ms"); present {
+		if _, ok := h.Uint("skew_ms"); !ok {
+			return "skew_ms", false
 		}
 	}
 	return "", true
@@ -517,11 +967,12 @@ func ResponseResult(env Envelope) (Entity, bool) { return responseResult(env) }
 
 // ── authenticated EXECUTE (§5.8 full authority chain in `included`) ─────────
 
-// Execute builds, signs, and sends an authenticated EXECUTE; awaits the
-// correlated EXECUTE_RESPONSE. The full authority chain travels in `included`.
+// Execute builds, signs, and sends an authenticated EXECUTE — `author` and `audience`
+// (the responder, §3.2) — and awaits the correlated EXECUTE_RESPONSE.
 func (cc *ClientConnection) Execute(local Identity, uri, operation string, params Entity, resource ...cbor.Value) (Envelope, bool) {
 	opts := []execOpt{
 		withAuthor(local.IdentityHash()),
+		withAudience(cc.remotePeerID),
 		withCapability(cc.capability.Hash),
 	}
 	if len(resource) > 0 {

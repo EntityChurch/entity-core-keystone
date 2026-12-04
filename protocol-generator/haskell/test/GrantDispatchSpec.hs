@@ -69,6 +69,37 @@ outboundParams target op =
     "primitive/any"
     (VMap [(VText "target", VText target), (VText "operation", VText op), (VText "value", VMap [])])
 
+-- | 'outboundParams' carrying the §7a.2a reentry credential minted by the CLIENT —
+-- the session's authenticated peer (§4.2a) — to the peer: the onward dispatch's
+-- destination is the session's peer, a FOREIGN target, so Dimension 4 is decided
+-- by this credential's relaxation (§1.4 PD-2).
+outboundParamsCred :: H -> Text -> Text -> Entity
+outboundParamsCred h target op =
+  let cl = hClient h
+      sc xs = VMap [(VText "include", VArray (map VText xs))]
+      g = VMap [(VText "handlers", sc ["*"]), (VText "resources", sc ["*", "/*/*"]), (VText "operations", sc ["*"]), (VText "peers", sc ["*"])]
+      cap =
+        makeEntity
+          "system/capability/token"
+          ( VMap
+              [ (VText "granter", VBytes (idIdentityHash cl))
+              , (VText "grantee", VBytes (idIdentityHash (hOwner h)))
+              , (VText "grants", VArray [g])
+              , (VText "created_at", VUInt 1)
+              ]
+          )
+   in makeEntity
+        "primitive/any"
+        ( VMap
+            [ (VText "target", VText target)
+            , (VText "operation", VText op)
+            , (VText "value", VMap [])
+            , (VText "reentry_capability", entityToCbor cap)
+            , (VText "reentry_granter", entityToCbor (idPeerEntity cl))
+            , (VText "reentry_cap_signature", entityToCbor (signEntity cl cap))
+            ]
+        )
+
 spec :: Spec
 spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§6.8, 0.8.3.13)" $ do
   -- (A) antecedent. TRAP PLANT: discard the bootstrap grant's signature again
@@ -243,7 +274,7 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- PLANT: answer permission_denied for the PD-2 gate's refusal.
   it "R13 stands: a valid grant NOT covering the onward dispatch -> 403 capability_denied" $ do
     h <- newH True
-    ok' <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/validate/echo" "echo") Nothing
+    ok' <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParamsCred h "system/validate/echo" "echo") Nothing
     no <- call h openGrants "system/validate/dispatch-outbound" "dispatch" (outboundParams "system/tree" "put") Nothing
     ((rStatus ok', rCode ok'), (rStatus no, rCode no))
       `shouldBe` ((503, Just "service_unavailable"), (403, Just "capability_denied"))

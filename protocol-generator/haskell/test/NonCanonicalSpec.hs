@@ -9,12 +9,12 @@
 -- coded frame wherever the request_id survives, and the stream stays synchronized.
 --
 -- DRIVEN OVER A SOCKET, through the REAL admission path: each payload is written raw
--- (length prefix + bytes) to a peer listening via 'acceptLoop', so 'readLoop' /
--- 'envelopeOfFrame' / 'preAdmissionRefusal' / 'salvageRequestId' answer exactly as
--- they would for any client. The base frame is a valid @hello@ EXECUTE, which the
--- peer admits pre-authentication (the control row answers 200). After each refusal
--- the SAME connection is sent a canonical hello, which must be served: the stream
--- stayed synchronized. Mirrors go's @non_canonical_ecf_test.go@ row for row, plus an
+-- (length prefix + bytes) inside an established §4.0 session to a peer listening
+-- via 'acceptLoop', so 'readLoop' / 'envelopeOfFrame' / 'preAdmissionRefusal' /
+-- 'salvageRequestId' answer exactly as they would for any client. The base frame
+-- is a valid @connect:renew@ (the control row answers 200). After each refusal the
+-- SAME session is sent a canonical renew, which must be served: the stream stayed
+-- synchronized. Mirrors go's @non_canonical_ecf_test.go@ row for row, plus an
 -- @included@-entity position and a negative-NaN row.
 --
 -- PLANTS (each must redden a named example):
@@ -28,17 +28,14 @@
 module NonCanonicalSpec (spec) where
 
 import Control.Concurrent (forkIO, killThread)
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (bracket)
 import Data.Bits ((.&.), (.|.))
 import Data.List (isInfixOf)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Float (castWord64ToDouble)
-import Network.Socket
-import Network.Socket.ByteString (recv, sendAll)
-import System.Timeout (timeout)
+import Network.Socket (close)
 import Test.Hspec
 
 import EntityCore.Codec.CBOR (decode, encode)
@@ -48,7 +45,8 @@ import EntityCore.Model
 import EntityCore.Peer (createPeer)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Transport (acceptLoop, listenOn)
-import EntityCore.Wire (envelopeOfFrame, frameHeader, makeExecute, parseFrameLength, preAdmissionRefusal)
+import EntityCore.Wire (makeConnectExecute, preAdmissionRefusal)
+import WireHarness (Answer (..), rxSend, wireHandshakeAs, withConn)
 
 -- ── raw encoding: minimal heads, maps in the GIVEN order, duplicates kept ─────
 
@@ -89,7 +87,10 @@ nan = castWord64ToDouble 0x7ff8000000000000
 me :: Identity
 me = either error id (identityOfSeed (BS.replicate 32 0xC1))
 
--- | The base frame: a valid hello EXECUTE with request_id @rid@. @xfloat@ (1.5),
+-- | The base frame: a valid @connect:renew@ EXECUTE with request_id @rid@, sent on
+-- an ESTABLISHED session (0.8.3.26: the pre-authentication hello request is gone,
+-- and before establishment only authenticate is answered). The params carry the
+-- old hello's fields as MUST-ignore content so every splice site is unchanged. @xfloat@ (1.5),
 -- @xint@ (5) and @xnan@ (NaN) are unknown params fields — MUST-ignore — giving the
 -- float, NaN and small-integer members a unique splice site inside @data@; the
 -- one @included@ entity (@yint@: 7) is the included-entity position. The NaN rows
@@ -102,7 +103,7 @@ rxHello rid =
           "system/protocol/connect/hello"
           ( VMap
               [ (VText "peer_id", VText (idPeerId me))
-              , (VText "nonce", VBytes (BS.replicate 32 0x5a))
+              , (VText "xbytes", VBytes (BS.replicate 32 0x5a))
               , (VText "protocols", VArray [VText "entity-core/1.0"])
               , (VText "timestamp", VUInt 1700000000000)
               , (VText "xfloat", VFloat 1.5)
@@ -111,7 +112,7 @@ rxHello rid =
               ]
           )
       inc = makeEntity "primitive/any" (VMap [(VText "yint", VUInt 7)])
-      exec = makeExecute rid "system/protocol/connect" "hello" params Nothing (idIdentityHash me) Nothing
+      exec = makeConnectExecute rid "renew" params
    in encode (envelopeToCbor (Envelope exec [(entHash inc, inc)]))
 
 data RxCase = RxCase
@@ -155,7 +156,7 @@ rxCases =
   , mu "keys out of order" "entity wrapper (root reversed)" "rx-ord-w" (at "root" (atMap reverse)) nce
   , mu "keys out of order" "envelope (top map reversed)" "rx-ord-t" (atMap reverse) nce
   , -- duplicate map key
-    mu "duplicate key" "data (params.data nonce twice)" "rx-dup-d" (paramsData (atMap (\kvs -> kvs ++ [(VText "nonce", VBytes (BS.replicate 32 0x5a))]))) nce
+    mu "duplicate key" "data (params.data xbytes twice)" "rx-dup-d" (paramsData (atMap (\kvs -> kvs ++ [(VText "xbytes", VBytes (BS.replicate 32 0x5a))]))) nce
   , mu "duplicate key" "envelope (request_id twice)" "rx-dup-e" (execData (atMap (++ [(VText "request_id", VText "rx-dup-e")]))) nce
   , -- non-shortest float / non-canonical NaN
     sp "non-shortest float" "data (1.5 as fb)" "rx-flt-d" (BS.pack [0xf9, 0x3e, 0x00]) (BS.pack [0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]) nce
@@ -183,56 +184,11 @@ rxCases =
     execData f = at "root" (at "data" f)
     paramsData f = execData (at "params" (at "data" f))
 
--- ── the socket ────────────────────────────────────────────────────────────────
-
-recvExact :: Socket -> Int -> IO (Maybe BS.ByteString)
-recvExact sock n = go BS.empty
-  where
-    go acc
-      | BS.length acc >= n = pure (Just acc)
-      | otherwise = do
-          r <- try (recv sock (n - BS.length acc)) :: IO (Either IOException BS.ByteString)
-          case r of
-            Right chunk | not (BS.null chunk) -> go (acc <> chunk)
-            _ -> pure Nothing
-
-data Answer = Answer Int Text Text | NoFrame
-  deriving (Eq)
-
-instance Show Answer where
-  show NoFrame = "NO FRAME"
-  show (Answer s c r) = show s ++ (if T.null c then "" else " " ++ T.unpack c) ++ " rid=" ++ T.unpack r
-
--- | Write one length-prefixed payload, read one frame back (3 s bound).
-rxSend :: Socket -> BS.ByteString -> IO Answer
-rxSend sock payload = do
-  w <- try (sendAll sock (frameHeader (BS.length payload) <> payload)) :: IO (Either IOException ())
-  case w of
-    Left _ -> pure NoFrame
-    Right () -> fmap (fromMaybe NoFrame) . timeout 3000000 $ do
-      mh <- recvExact sock 4
-      case mh of
-        Nothing -> pure NoFrame
-        Just hdr -> do
-          mb <- recvExact sock (parseFrameLength hdr)
-          pure $ case mb >>= either (const Nothing) Just . envelopeOfFrame of
-            Nothing -> NoFrame
-            Just env ->
-              let root = envRoot env
-                  st = maybe (-1) fromIntegral (uintField root "status")
-                  res = field root "result" >>= either (const Nothing) Just . entityOfCbor
-               in Answer st (if st == 200 then "" else fromMaybe "" (res >>= (`textField` "code"))) (fromMaybe "" (textField root "request_id"))
-
-dial :: Int -> IO Socket
-dial port = do
-  addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just "127.0.0.1") (Just (show port))
-  s <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
-  connect s (addrAddress addr)
-  pure s
-
 -- | Drive one case on a fresh connection: (answer, after, ok).
 drive :: Int -> RxCase -> IO (Answer, Maybe Answer, Bool)
-drive port c = bracket (dial port) close $ \sock -> do
+drive port c = withConn port $ \sock -> do
+  hs <- wireHandshakeAs me sock
+  if hs then pure () else expectationFailure "precondition: authenticate refused"
   a <- rxSend sock (cFrame c)
   let okFirst = case (a, cCode c) of
         (NoFrame, _) -> False

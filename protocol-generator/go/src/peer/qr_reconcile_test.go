@@ -39,7 +39,6 @@ package peer
 //   R8p serve a signed pre-handshake EXECUTE               → TestQRR8PreHandshakeSignedExecuteIs401
 
 import (
-	"net"
 	"testing"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
@@ -76,7 +75,7 @@ func newQR(t *testing.T, seed byte) *qrFix {
 func (f *qrFix) close() { f.ccX.Close(); f.ccSelf.Close(); f.ln.Close() }
 
 func (f *qrFix) dial(id Identity) *ClientConnection {
-	cc, err := Dial("127.0.0.1", f.ln.Port())
+	cc, err := Dial("127.0.0.1", f.ln.Port(), f.responder.LocalPeer())
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -160,7 +159,7 @@ func one(k string, v *cbor.Value) map[string]*cbor.Value { return map[string]*cb
 func (f *qrFix) dispatchUnder(leaf Entity, extra ...Entity) (uint64, string) {
 	f.t.Helper()
 	exec := MakeExecute(f.ccX.nextRequestID(), "/"+f.responder.LocalPeer()+"/system/tree", "get", EmptyParams(),
-		withAuthor(f.x.IdentityHash()), withCapability(leaf.Hash))
+		withAuthor(f.x.IdentityHash()), withAudience(f.responder.LocalPeer()), withCapability(leaf.Hash))
 	inc := append([]Entity{exec, leaf, f.responder.identity.PeerEntity(), f.x.PeerEntity(), f.x.SignEntity(exec)}, extra...)
 	r, ok := f.ccX.send(NewEnvelope(inc[0], inc[1:]...))
 	if !ok {
@@ -475,7 +474,7 @@ func TestQRR7ChainWithUnreadableLinkFails(t *testing.T) {
 
 // ── R8 ──────────────────────────────────────────────────────────────────────
 
-func TestQRR8PreHandshakeSignedExecuteIs401(t *testing.T) {
+func TestQRR8PreHandshakeSignedExecuteEndsTheSession(t *testing.T) {
 	f := newQR(t, 0x5F)
 	defer f.close()
 	L := f.responder.LocalPeer()
@@ -483,57 +482,23 @@ func TestQRR8PreHandshakeSignedExecuteIs401(t *testing.T) {
 	// A fully signed EXECUTE carrying x's VALID handshake capability.
 	signed := func(rid, uri string) Envelope {
 		exec := MakeExecute(rid, uri, "get", EmptyParams(),
-			withAuthor(f.x.IdentityHash()), withCapability(f.ccX.capability.Hash))
+			withAuthor(f.x.IdentityHash()), withAudience(L), withCapability(f.ccX.capability.Hash))
 		return NewEnvelope(exec, f.ccX.capability, f.ccX.granterPeer, f.x.PeerEntity(), f.ccX.capSignature, f.x.SignEntity(exec))
 	}
-	// antecedent: the same request on the established connection is served
+	// antecedent: the same request on the established session is served
 	if r, ok := f.ccX.send(signed(f.ccX.nextRequestID(), "/"+L+"/system/tree")); !ok || ResponseStatus(r) != 200 {
-		t.Fatalf("antecedent: signed get on the established connection: %d %q", ResponseStatus(r), responseCode(r))
+		t.Fatalf("antecedent: signed get on the established session: %d %q", ResponseStatus(r), responseCode(r))
 	}
-	rows := []struct {
-		what, uri string
-		status    uint64
-		code      string
-	}{
-		{"own namespace, absolute", "/" + L + "/system/tree", 401, "authentication_failed"},
-		{"own namespace, relative", "system/tree", 401, "authentication_failed"},
-		{"own namespace, capability handler", "/" + L + "/system/capability", 401, "authentication_failed"},
-		// Q-5's invalid-path row and the foreign-namespace row still answer first.
-		{"invalid path (Q-5)", "/foo/system/tree", 400, "invalid_path"},
-		{"foreign namespace", "/" + other.PeerID() + "/system/tree", 400, "invalid_request"},
-	}
-	run := func(state string, raw net.Conn) {
-		for i, r := range rows {
-			rid := "r8-" + state + "-" + itoa(i)
-			a := rxSend(t, raw, frameOf(t, signed(rid, r.uri)))
-			if !a.got || a.status != r.status || a.code != r.code || a.rid != rid {
-				t.Errorf("%s / signed %s (%s): %s, want %d %s", state, r.what, r.uri, a, r.status, r.code)
-			}
+	// Before establishment the responder accepts only `authenticate` (§4.2, 0.8.3.26):
+	// any other EXECUTE — signed, valid capability, any address — ends the session with
+	// no frame. (Before 0.8.3.26 these were 401 authentication_failed, or the address
+	// codes, on a plaintext connection.)
+	for i, uri := range []string{"/" + L + "/system/tree", "system/tree", "/" + L + "/system/capability",
+		"/foo/system/tree", "/" + other.PeerID() + "/system/tree"} {
+		w := rawSession(t, f.ln.Addr().String(), L)
+		if a := rxSend(t, w, frameOf(t, signed("r8-"+itoa(i), uri))); a.got {
+			t.Errorf("pre-establishment signed EXECUTE %s: answered %s, want the session ended with no frame", uri, a)
 		}
+		w.Close()
 	}
-	// never handshaken
-	raw, err := net.Dial("tcp", f.ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	run("pre-hello", raw)
-	// half-open: hello answered, authenticate never sent
-	half, err := net.Dial("tcp", f.ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer half.Close()
-	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(f.x.PeerID())),
-		cbor.Entry("nonce", cbor.Bytes(randomBytes(32))),
-		cbor.Entry("protocols", strList("entity-core/1.0")),
-		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
-		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
-		cbor.Entry("key_types", strList("ed25519")),
-	))
-	if a := rxSend(t, half, frameOf(t, NewEnvelope(MakeExecute("h", "system/protocol/connect", "hello", hello)))); a.status != 200 {
-		t.Fatalf("half-open: hello answered %s", a)
-	}
-	run("half-open", half)
 }

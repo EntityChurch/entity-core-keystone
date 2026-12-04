@@ -208,6 +208,7 @@ func FrameOfEnvelope(env Envelope) ([]byte, error) {
 // execOpts carries optional EXECUTE fields.
 type execOpts struct {
 	author     []byte
+	audience   string
 	capability []byte
 	resource   cbor.Value
 	hasRes     bool
@@ -218,6 +219,10 @@ type execOpt func(*execOpts)
 
 func withAuthor(h []byte) execOpt     { return func(o *execOpts) { o.author = h } }
 func withCapability(h []byte) execOpt { return func(o *execOpts) { o.capability = h } }
+
+// withAudience names the peer the request is for (§3.2 0.8.3.26: required on every
+// EXECUTE that carries `author`; inside the signed entity).
+func withAudience(peerID string) execOpt { return func(o *execOpts) { o.audience = peerID } }
 func withResource(r cbor.Value) execOpt {
 	return func(o *execOpts) { o.resource = r; o.hasRes = true }
 }
@@ -237,6 +242,9 @@ func MakeExecute(requestID, uri, operation string, params Entity, opts ...execOp
 	}
 	if o.author != nil {
 		pairs = append(pairs, cbor.Entry("author", cbor.Bytes(o.author)))
+	}
+	if o.audience != "" {
+		pairs = append(pairs, cbor.Entry("audience", cbor.Text(o.audience)))
 	}
 	if o.capability != nil {
 		pairs = append(pairs, cbor.Entry("capability", cbor.Bytes(o.capability)))

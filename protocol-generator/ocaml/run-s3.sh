@@ -18,4 +18,4 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
   -v "$REPO_ROOT":/work:Z \
   entity-core-keystone/ocaml-toolchain:latest \
-  bash -lc 'cd /work/protocol-generator/ocaml && dune build test/selftest.exe 2>&1 && dune exec --no-build test/selftest.exe'
+  bash -lc 'cd /work/protocol-generator/ocaml && . ./codec-env.sh && dune build test/selftest.exe 2>&1 && dune exec --no-build test/selftest.exe'

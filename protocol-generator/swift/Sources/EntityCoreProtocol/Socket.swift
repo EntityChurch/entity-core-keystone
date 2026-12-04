@@ -29,7 +29,8 @@ func onBlockingThread<T: Sendable>(_ work: @escaping @Sendable () -> T) async ->
     }
 }
 
-/// A connected TCP socket file descriptor with blocking framed read/write.
+/// A connected TCP socket: raw blocking byte I/O and nothing else. Frames never touch it
+/// directly — every frame crosses inside a session (`SessionChannel`, §4.0 0.8.3.26).
 public final class Socket: @unchecked Sendable {
     let fd: Int32
     private var closed = false
@@ -65,84 +66,23 @@ public final class Socket: @unchecked Sendable {
         return (buf, got)
     }
 
-    /// The outcome of one frame read. A CLEAN CLOSE IS ITS OWN CASE, not an error:
-    /// §4.11 owes a coded EXECUTE_RESPONSE to a frame that was REFUSED, and an ordinary
-    /// hangup at a frame boundary refuses nothing and has nobody left to answer.
-    ///
-    /// This type exists because `readFrame` used to answer `[UInt8]?` and collapsed all
-    /// three outcomes into `nil` — so an over-max frame, a truncated one and an idle
-    /// disconnect were the same observation, and the reader's only possible response was
-    /// to close. That is §4.11's second non-conformant behaviour: "closing with no coded
-    /// frame ... indistinguishable from a network fault".
-    enum FrameRead {
-        case frame([UInt8])
-        case closed
-        case refused(CodecError)
-    }
-
-    /// Read one length-prefixed frame (§1.6): 4-byte BE length + payload.
-    func readFrame() -> FrameRead { readFrameDeclared().read }
-
-    /// `readFrame` that also reports the DECLARED length (0 where no prefix completed).
-    /// An oversize refusal needs it to resynchronize the stream (R-j, §4.11): the prefix
-    /// completed, so discarding exactly that many bytes lands on the next frame.
-    func readFrameDeclared() -> (read: FrameRead, declared: Int) {
-        let (prefix, prefixBytes) = readExact(4)
-        guard let prefix else {
-            // Nothing read AT A BOUNDARY is an ordinary close; a PARTIAL prefix means the
-            // stream died mid-frame and is owed a coded refusal (§4.11).
-            return (prefixBytes == 0 ? .closed : .refused(.truncatedFrame), 0)
-        }
-        guard let len = try? Wire.frameLength(prefix), len >= 0 else {
-            return (.refused(.truncatedFrame), 0)
-        }
-        // §4.10(a): the bound is checked at the LENGTH PREFIX, before the body is
-        // buffered, and since N14 the 413 MUST be emitted rather than merely licensed.
-        guard len < Wire.maxFrame else { return (.refused(.frameTooLarge), len) }
-        if len == 0 { return (.frame([]), 0) }
-        let (body, _) = readExact(len)
-        // Past the prefix the peer has COMMITTED to a frame, so a body that never
-        // arrives is a truncation even when not one byte of it was read. Inferring from
-        // "zero bytes" is right for the prefix and wrong here.
-        guard let body else { return (.refused(.truncatedFrame), len) }
-        return (.frame(body), len)
-    }
-
-    /// Read and DISCARD exactly `n` bytes, streamed through a fixed 64 KiB buffer and
-    /// never buffered whole — §4.10(a)'s allocation bound still binds a body the peer
-    /// has already refused (R-j). `false` on EOF/error before `n` bytes arrived.
-    func discard(_ n: Int) -> Bool {
-        var left = n
-        var buf = [UInt8](repeating: 0, count: 64 * 1024)
-        while left > 0 {
-            let want = min(left, buf.count)
-            let r = buf.withUnsafeMutableBytes { ptr -> Int in read(fd, ptr.baseAddress!, want) }
-            if r <= 0 { return false }
-            left -= r
-        }
-        return true
-    }
-
-    /// Write a complete framed payload (blocking, serialized).
+    /// Write every byte (blocking). Callers serialize: the session's write lock (§6.11 (a′))
+    /// is held around each sealed message.
     ///
     /// `send(…, MSG_NOSIGNAL)`, never `write`: a write to a connection the remote has
     /// already reset raises SIGPIPE, whose default action kills the whole HOST — every
-    /// connection, not this one. A client that sends two refusable frames and hangs up
-    /// with `SO_LINGER 0` took the peer down in three rounds (R-S1). With the flag the
-    /// write fails with EPIPE and only this connection ends.
-    func writeFrame(_ envelopeBytes: [UInt8]) -> Bool {
-        let framed = Wire.frame(envelopeBytes)
-        return lock.withLock {
-            var sent = 0
-            while sent < framed.count {
-                let w = framed.withUnsafeBytes { ptr -> Int in
-                    send(fd, ptr.baseAddress!.advanced(by: sent), framed.count - sent, Int32(MSG_NOSIGNAL))
-                }
-                if w <= 0 { return false }
-                sent += w
+    /// connection, not this one. With the flag the write fails with EPIPE and only this
+    /// connection ends (R-S1).
+    func writeAll(_ bytes: [UInt8]) -> Bool {
+        var sent = 0
+        while sent < bytes.count {
+            let w = bytes.withUnsafeBytes { ptr -> Int in
+                send(fd, ptr.baseAddress!.advanced(by: sent), bytes.count - sent, Int32(MSG_NOSIGNAL))
             }
-            return true
+            if w <= 0 { return false }
+            sent += w
         }
+        return true
     }
 
     func close() {
@@ -194,8 +134,9 @@ public final class Listener: @unchecked Sendable {
 
     public func close() { shutdown(fd, Int32(SHUT_RDWR)); Glibc.close(fd) }
 
-    /// Dial a loopback peer (blocking connect).
-    public static func dial(port: UInt16) throws -> Socket {
+    /// Open a loopback TCP stream (blocking connect). The stream carries nothing until the
+    /// session's key exchange runs over it (`SessionChannel.initiate`).
+    static func tcpConnect(port: UInt16) throws -> Socket {
         let s = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
         guard s >= 0 else { throw SocketError.cannotCreate }
         var addr = sockaddr_in()

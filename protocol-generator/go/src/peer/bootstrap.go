@@ -69,7 +69,9 @@ func coreBootstrapSpecs() []bootstrapSpec {
 			{"delegate", "system/capability/delegate-request", "system/capability/grant"}},
 			func(p *Peer) handler { return capabilityHandler{p} },
 			func(*Peer) cbor.Value { return capabilityHandlerScope() }, nil},
-		{"system/protocol/connect", "Connect", []opSpec{{"hello", "", ""}, {"authenticate", "", ""}},
+		{"system/protocol/connect", "Connect", []opSpec{
+			{"authenticate", "system/protocol/connect/authenticate", "system/capability/grant"},
+			{"renew", "", "system/capability/grant"}},
 			func(p *Peer) handler { return connectHandler{p} }, nil, nil},
 	}
 }

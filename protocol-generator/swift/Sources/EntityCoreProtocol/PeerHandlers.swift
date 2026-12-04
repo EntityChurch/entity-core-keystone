@@ -12,31 +12,25 @@ extension Peer {
 
     // MARK: - Connection handler (§4.1/§4.4/§4.6)
 
-    /// §4.7's refusal order (0.8.3.5, total at 0.8.3.14 — R-f′). Step 1 (pre-admission)
-    /// belongs to the transport; step 2 is this switch; `connectHello` and
-    /// `connectAuthenticate` run 3 → 4 → (5 → 6 → 7 | §4.6 steps 0–3). An input failing
-    /// several rows is answered by the FIRST. Reached in EVERY connection state:
-    /// the established state is step 3's business, not the dispatcher's.
+    /// §4.7's refusal order (0.8.3.5; 0.8.3.26). Step 1 (pre-admission) belongs to the
+    /// transport; step 2 is this switch — a well-formed connect operation this peer does not
+    /// implement is 501 `unsupported_operation` in any state; step 3 is each operation's state
+    /// refusal; `connectAuthenticate` then runs 4 → 5 → 6 → 7 → §4.6 steps 1–3.
+    ///
+    /// Implemented: `authenticate` (§4.6) and `renew` (§4.4). There is no `hello` operation: the
+    /// responder's `hello` is the root of its first frame (§4.1), never a request.
     func handleConnect(root: Entity, env: Envelope, operation: String, requestID: String,
                        session: Session) async -> BuiltEntity {
         switch operation {
-        case "hello":
-            return connectHello(root: root, requestID: requestID, session: session)
         case "authenticate":
             return await connectAuthenticate(root: root, env: env, requestID: requestID, session: session)
+        case "renew":
+            return await connectRenew(requestID: requestID, session: session)
         case "":
-            // §4.7 step 4: an operation name absent or not a text string (the
-            // dispatcher reads both as "") is STRUCTURE. It cannot be step 2 — there
-            // is no well-formed name to be unimplemented.
+            // §4.7 step 4: an operation name absent or not a text string is STRUCTURE.
             return connectRefusal(requestID, 400, "invalid_request")
         default:
-            // §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation
-            // this peer does not implement is 501 unsupported_operation IN ANY STATE,
-            // before state is consulted. It exists in no state, so it is not out of
-            // order, and it is not malformed, so 400 named a remedy it does not have.
-            // That includes `ping`: this peer implements no keepalive, and a 501 to a
-            // ping is an answer, not a miss (NETWORK 1.14, register F90). (This arm
-            // answered 400 invalid_request under 0.8.2.4's row 10 until R-f′.)
+            // §4.7 step 2 (§3.3's 501 row; §4.2: `ping` is not a core operation).
             return connectRefusal(requestID, 501, "unsupported_operation")
         }
     }
@@ -45,221 +39,134 @@ extension Peer {
         (try? errorResponse(requestID: requestID, status: status, code: code)) ?? fallbackError()
     }
 
-    /// `params[key]` present AND an array of text — the declared type of every
-    /// negotiated hello list (§4.7 step 4: "not of its declared type" is structure).
-    /// Returns (present, typed).
+    /// `params[key]` present AND an array of text. Returns (present, typed).
     private func textArrayField(_ p: CBORValue, _ key: String) -> (present: Bool, typed: Bool) {
         guard let v = p.mapValue(key) else { return (false, true) }
         guard let a = v.arrayValue else { return (true, false) }
         return (true, a.allSatisfy { $0.textValue != nil })
     }
 
-    /// §4.7 step 4's "a peer_id that does not decode": §7.4 `decode_peer_id` and nothing
-    /// more — not Base58, a malformed or truncated varint, an empty digest. It does NOT
-    /// check the form: a value that decodes in a form §1.5 does not admit, a wrong digest
-    /// length included, is step 7 (`400 unsupported_key_type`) at `hello` and §4.6 step 3's
-    /// place at `authenticate` (post-0.8.3.24 proposal rev 1, X-6: "a value that decodes in
-    /// a form §1.5 does not admit, including a wrong digest length, is step 7").
-    ///
-    /// ⚠ TEXT GAP, reported, not chosen: `0.8.3.24` §1.2's Status paragraph still says
-    /// "`400 invalid_request` is kept for a `peer_id` that does not decode — … a digest of
-    /// the wrong length for its declared types", and the proposal does not edit §1.2. This
-    /// builds the proposal's ruling. Until this sweep an Ed25519 id with a non-32-byte
-    /// digest failed HERE (400 invalid_request) — the §1.2 reading.
+    /// §4.7 step 4's "a peer_id that does not decode": §7.4 `decode_peer_id` and nothing more.
+    /// A value that decodes in a form §1.5 does not admit, a wrong digest length included, is
+    /// step 7 (`400 unsupported_key_type`).
     static func peerIDDecodes(_ s: String) -> PeerID? {
         try? PeerID.parse(s)
     }
 
-    /// The key types this peer can VERIFY an identity under — Ed25519 only. §1.5 "Where
-    /// this binds" (post-0.8.3.24 proposal rev 1, X-5): an unsupported `key_type` is
-    /// refused where the peer must verify the identity — a `peer_id` field at `hello`
-    /// (§4.7 step 7) or `authenticate` (§4.6 step 0) — and nowhere else. This is NOT
-    /// `isCanonicalPeerID`, which is a function of §1.5's tables and answers `true` for a
-    /// declared-form `0xFE` id; asking only that at step 7 would open `hello` to a `0xFE`
-    /// peer this peer cannot verify.
+    /// The key types this peer can VERIFY an identity under — Ed25519 only.
     static func implementsKeyType(_ keyType: UInt64) -> Bool { keyType == 0x01 }
 
-    private func connectHello(root: Entity, requestID: String, session: Session) -> BuiltEntity {
-        // (3) STATE. Parameters are not evaluated: no value of them makes a second
-        // hello runnable. Established → already_established; not established but a
-        // hello was already answered (half-open, or the nonce consumed by a refused
-        // authenticate) → sequence_error. Both 409. `helloReceived`, not the live
-        // nonce, is the half-open test: a consumed nonce must not reopen the hello.
+    /// The protocol versions (§8.4), hash formats and key types this peer declares.
+    static let supportedProtocols = ["entity-core/1.0"]
+    static let supportedHashFormats = ["ecfv1-sha256"]
+    static let supportedKeyTypes = ["ed25519"]
+
+    /// `authenticate` (§4.6) in §4.7's refusal order: step 3 state, then §4.6 step 0 (§4.7 steps
+    /// 4–7), then §4.6 steps 1–3. Success establishes the session and returns the grant (§4.4).
+    private func connectAuthenticate(root: Entity, env: Envelope, requestID: String,
+                                     session: Session) async -> BuiltEntity {
+        // (3) STATE: a second `authenticate` on an established session — parameters not
+        // evaluated.
         if session.established {
             return connectRefusal(requestID, 409, "connection_already_established")
         }
-        if session.helloReceived {
-            return connectRefusal(requestID, 409, "connection_sequence_error")
-        }
-        // (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration defines the
-        // membership, at every §2.11 level (0.8.3.22 — R-v): `params` absent;
-        // `protocols` absent, empty or not a text array; `peer_id`, `nonce` or
-        // `timestamp` absent or not of its type (`timestamp` is a REQUIRED
-        // primitive/uint); an optional list (`hash_formats`, `key_types`,
-        // `compression`, `encryption`) present and not a text array; a `peer_id` that
-        // does not decode as a peer-id. A peer_id that DECODES and names an unallocated
-        // key type is NOT structure: it is step 7. This peer authors and accepts only
-        // the floor format, so a supported non-floor hello cannot arise here (§4.5a).
-        //
-        // The timestamp's VALUE is never refused — 0, far-future, any skew (§4.6,
-        // 0.8.3.22): only its presence and type are structure. (Until R-v this peer had
-        // no timestamp check at all: absent → 200.)
-        guard let p = params(root) else { return connectRefusal(requestID, 400, "invalid_request") }
+        // (4) STRUCTURE — every member §3.8 declares without `optional: true` present and of its
+        // declared type, every optional member present only at its type, and a `peer_id` that
+        // decodes. `timestamp` is required and informational: its value is never refused.
+        guard let p = params(root), case .map = p else { return connectRefusal(requestID, 400, "invalid_request") }
         let protosField = textArrayField(p, "protocols")
         let protos = p.arrayAt("protocols")?.compactMap({ $0.textValue }) ?? []
         guard protosField.present, protosField.typed, !protos.isEmpty else {
             return connectRefusal(requestID, 400, "invalid_request")
         }
-        for k in ["hash_formats", "key_types", "compression", "encryption"] where !textArrayField(p, k).typed {
+        for k in ["hash_formats", "key_types"] where !textArrayField(p, k).typed {
             return connectRefusal(requestID, 400, "invalid_request")
         }
-        guard let claimed = p.textAt("peer_id"), p.bytesAt("nonce") != nil,
-              p.uintAt("timestamp") != nil,
-              let parsed = Self.peerIDDecodes(claimed) else {
-            return connectRefusal(requestID, 400, "invalid_request")
-        }
-        // (5) `protocols` — §8.4's identifiers (today the single entity-core/1.0, NOT
-        // this document's section numbering). Every other hello field is defined by
-        // the protocol version, so it is evaluated only once a version is shared.
-        // (Before R-f′ this ran LAST among the negotiated fields to match the
-        // reference peer; §4.7 now fixes the order, so AGILITY-UNKNOWN-1's probe —
-        // protocols ["entity-core/v7"] — answers incompatible_protocol. F56.)
-        if !protos.contains("entity-core/1.0") {
-            return connectRefusal(requestID, 400, "incompatible_protocol")
-        }
-        // (6) `hash_formats` — absent defaults to the floor (§4.5).
-        if let fmts = p.arrayAt("hash_formats")?.compactMap({ $0.textValue }), !fmts.contains("ecfv1-sha256") {
-            return connectRefusal(requestID, 400, "incompatible_hash_format")
-        }
-        // (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
-        // verifiability — the initiator's own key type rides in its peer_id, not in
-        // the accept-set), and the key_types accept-set (ours must be in it). A
-        // peer_id's code is its key_type AND its hash_type (0.8.3.16, R-m), and a
-        // peer_id in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key —
-        // is a key-type fact refused here with the same code (§1.5 one form, 0.8.3.21).
-        // Both halves are needed (post-0.8.3.24 rev 1, X-5): `isCanonicalPeerID` is true for
-        // a declared-form `0xFE` id on every peer now, so the implemented set must refuse it.
-        // A decoding Ed25519 id with a wrong digest length reaches here too (X-6).
-        if !Self.implementsKeyType(parsed.keyType) || !Capability.isCanonicalPeerID(claimed) {
-            return connectRefusal(requestID, 400, "unsupported_key_type")
-        }
-        if let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }), !kts.contains("ed25519") {
-            return connectRefusal(requestID, 400, "unsupported_key_type")
-        }
-        // §4.2 ordering: hello establishes the connection's claimed identity.
-        session.helloReceived = true
-        // Issue a fresh ≥32-byte nonce (§4.6 hardening) — single-use per conn.
-        var nonce = [UInt8](repeating: 0, count: 32)
-        for i in 0..<32 { nonce[i] = UInt8.random(in: 0...255) }
-        session.issuedNonce = nonce
-        session.remotePeerID = claimed
-        // §4.4/§4.5 hello response: carry our hello data + the negotiation
-        // accept-sets (hash_formats / key_types MUST be non-empty — the
-        // NEGOTIATE-*-1 a advertisement gate). Authored at the floor (0x00).
-        let hello = (try? Model.make(type: "system/protocol/connect/hello", fields: [
-            ("peer_id", .text(localPeerID)),
-            ("nonce", .bytes(nonce)),
-            ("protocols", .array([.text("entity-core/1.0")])),
-            ("hash_formats", .array([.text("ecfv1-sha256")])),
-            ("key_types", .array([.text("ed25519")])),
-            ("timestamp", .uint(nowMillis())),
-        ]))
-        guard let hello else { return fallbackError() }
-        return (try? okResponse(requestID: requestID, result: hello)) ?? fallbackError()
-    }
-
-    /// §4.7 steps 3 and 4, then §4.6's proof-of-possession steps 0–3 in §4.6's order.
-    private func connectAuthenticate(root: Entity, env: Envelope, requestID: String,
-                                     session: Session) async -> BuiltEntity {
-        // (3) STATE: authenticate's state is its nonce. Established (RT-6, a replay),
-        // pre-hello (FM-1, a captured authenticate replayed onto a fresh connection),
-        // or the nonce already consumed → 401 invalid_nonce, before §4.6 step 0,
-        // whatever the params carry.
-        guard !session.established, let issued = session.issuedNonce else {
-            return connectRefusal(requestID, 401, "invalid_nonce")
-        }
-        // Every admitted authenticate holding a live nonce CONSUMES it, accepted or
-        // refused at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt per
-        // issued challenge. A connection whose nonce is consumed without establishing
-        // is dead to the handshake.
-        session.issuedNonce = nil
-        // (4) STRUCTURE — every declared field of the authenticate entity present and
-        // of its type; a peer_id that does not decode. (Before R-f′ an absent field
-        // was 401 authentication_failed and an undecodable peer_id reached step 3.)
-        guard let p = params(root),
-              let peerIDClaim = p.textAt("peer_id"), let nonce = p.bytesAt("nonce"),
-              let pubkey = p.bytesAt("public_key"), let keyType = p.textAt("key_type"),
+        guard let peerIDClaim = p.textAt("peer_id"), let pubkey = p.bytesAt("public_key"),
+              let keyType = p.textAt("key_type"), p.uintAt("timestamp") != nil,
               let parsed = Self.peerIDDecodes(peerIDClaim) else {
             return connectRefusal(requestID, 400, "invalid_request")
         }
-        // §4.6 step 0: key-type support, before identity binding. The unsupported
-        // code can ride in THREE places: the key_type field, a non-32-byte public_key
-        // (the Hardening block's one rejection path for a malformed key), or the
-        // claimed peer_id's leading key_type byte (the 0xfd case — the field still
-        // reads "ed25519").
-        if keyType != "ed25519" || pubkey.count != 32 || !Self.implementsKeyType(parsed.keyType) {
+        // `grant` (optional) is a `system/capability/grant`: `{token: system/hash}`.
+        var offeredGrant: [UInt8]?
+        if let g = p.mapValue("grant") {
+            guard case .map = g, let t = g.bytesAt("token"), Capability.isWellFormedHash(t) else {
+                return connectRefusal(requestID, 400, "invalid_request")
+            }
+            offeredGrant = t
+        }
+        // (5) `protocols`: a non-empty set that does not intersect ours.
+        if !protos.contains(where: { Self.supportedProtocols.contains($0) }) {
+            return connectRefusal(requestID, 400, "incompatible_protocol")
+        }
+        // (6) `hash_formats` — absent defaults to the floor (§4.5).
+        let fmts = p.arrayAt("hash_formats")?.compactMap({ $0.textValue }) ?? ["ecfv1-sha256"]
+        if !fmts.contains(where: { Self.supportedHashFormats.contains($0) }) {
+            return connectRefusal(requestID, 400, "incompatible_hash_format")
+        }
+        // (7) key types: the key type `peer_id` encodes (in its canonical form, §1.5),
+        // `authenticate.key_type` itself and its public-key length (§4.6 Hardening), and the
+        // `key_types` accept-set, which must hold ours (§4.5 mutual verifiability).
+        if keyType != "ed25519" || pubkey.count != 32 || !Self.implementsKeyType(parsed.keyType)
+            || !Capability.isCanonicalPeerID(peerIDClaim) {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
-        // §4.6 step 1: nonce-echo (the mismatch arm; the no-live-nonce arm was state).
-        guard issued.elementsEqual(nonce) else {
-            return connectRefusal(requestID, 401, "invalid_nonce")
-        }
-        // Recompute authenticate entity hash (§4.6 hardening — don't trust wire hash).
-        guard let authEntity = try? Model.make(type: "system/protocol/connect/authenticate", fields: [
-            ("peer_id", .text(peerIDClaim)), ("public_key", .bytes(pubkey)),
-            ("key_type", .text(keyType)), ("nonce", .bytes(nonce)),
-        ]) else { return fallbackError() }
-        // §4.6 step 2: proof-of-possession — find signature over the authenticate hash.
-        guard let sig = Wire.findSignature(target: authEntity.hash, in: env.included),
-              let sigBytes = sig.data.bytesAt("signature"),
-              Signing.verify(publicKey: pubkey, message: authEntity.hash, signature: sigBytes) else {
-            return connectRefusal(requestID, 401, "authentication_failed")
-        }
-        // §4.6 step 3's place: a peer_id whose hash_type is unallocated (0.8.3.16, R-m),
-        // or allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21 —
-        // R-u), is a key-type fact refused 400 unsupported_key_type AFTER the signature
-        // — never 401 identity_mismatch, never 200. An unsigned authenticate carrying it
-        // is 401 authentication_failed (step 2).
-        if !Capability.isCanonicalPeerID(peerIDClaim) {
+        let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }) ?? ["ed25519"]
+        if !kts.contains("ed25519") {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
-        // §4.6 step 3: identity binding, derived and compared in the one form. Different
-        // key material is identity_mismatch.
-        guard Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
-            return connectRefusal(requestID, 401, "identity_mismatch")
+        // §4.6 step 1 — SESSION BINDING: an included proof whose role is "initiator", whose
+        // peer_id is `authenticate.peer_id` and whose binding is this end's own `h`. Each hash
+        // is recomputed from `{type, data}`, never read off the wire (§4.6 Hardening).
+        guard let h = session.binding else { return connectRefusal(requestID, 401, "authentication_failed") }
+        var proofHashes: [[UInt8]] = []
+        for (_, e) in env.included where e.type == "system/protocol/connect/session-proof" {
+            guard e.data.textAt("role") == "initiator", e.data.textAt("peer_id") == peerIDClaim,
+                  let b = e.data.bytesAt("binding"), b.elementsEqual(h),
+                  let ph = try? Entity(type: e.type, data: e.data).computeContentHash() else { continue }
+            proofHashes.append(ph)
         }
-        // Step 3, SECOND HALF: the authenticate's peer_id must also be the one the hello
-        // claimed (§4.7's identity_mismatch row names both inputs). One form per
-        // identity, so this is byte equality (it compared by binding both to the key
-        // under R-i, withdrawn at 0.8.3.21).
-        if let greeted = session.remotePeerID, greeted != peerIDClaim {
-            return connectRefusal(requestID, 401, "identity_mismatch")
-        }
-        let canonical = peerIDClaim
-        // Build the remote's system/peer entity; its hash is the identity hash.
+        guard !proofHashes.isEmpty else { return connectRefusal(requestID, 401, "authentication_failed") }
+        // §4.6 step 2 — PROOF OF POSSESSION: a signature in `included` over the proof's hash, whose
+        // signer is the identity built from {public_key, key_type}, verifying under public_key.
+        // Absent and invalid are both 401 authentication_failed.
         guard let remotePeer = try? Model.make(type: "system/peer", fields: [
             ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
         ]) else { return fallbackError() }
-        // (Rev-12 M1 round: S-9's authenticate refusal for a revoked or denied key is
-        // DELETED with S-9, proposal rev 12 §0.4. A stolen key is that identity; what it
-        // holds beyond the floor is what policy entries and tokens grant it, both
-        // withdrawn by `configure` and `revoke`.)
-        // The stored remote id is the PRESENTED one, which is canonical by construction
-        // (step 7 / step 3's place refused every other form) — there is no
-        // canonicalize-on-acceptance any more (0.8.3.21).
+        let possessed = proofHashes.contains { ph in
+            Capability.signaturesTargeting(ph, in: env.included).contains { sig in
+                guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(remotePeer.hash),
+                      sig.data.textAt("algorithm") == keyType,
+                      let sb = sig.data.bytesAt("signature") else { return false }
+                return Signing.verify(publicKey: pubkey, message: ph, signature: sb)
+            }
+        }
+        guard possessed else { return connectRefusal(requestID, 401, "authentication_failed") }
+        // §4.6 step 3 — IDENTITY BINDING, derived and compared in the one form.
+        guard Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
+            return connectRefusal(requestID, 401, "identity_mismatch")
+        }
         session.remoteIdentityHash = remotePeer.hash
-        session.remotePeerID = canonical
+        session.remotePeerID = peerIDClaim
+        if let t = offeredGrant {
+            session.remoteGrantToken = t
+            session.remoteGrantIncluded = env.included
+        }
         session.established = true
-        // Connection-time state is PRIVATE (rev 9, kept by keystone; fix-up F3): a
-        // connection binds nothing in the tree and persists nothing — the remote's
-        // `system/peer` is the session's identity hash above and nowhere else; its readers
-        // take the entity from the request's view (the author's travels in `included`).
-        // BEFORE (2026-10-11): `store.putEntity(remotePeer)` and a bind at
-        // `/{remote}/system/peer/{hex}` — every connecting identity left a durable record.
+        // Connection-time state is private: authenticate binds nothing in the tree.
+        return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: peerIDClaim)
+    }
 
-        // §4.4 / §6.9a.2: mint the initial capability from the seed policy
-        // (UNION discovery floor + matched policy entry per v7.62 §8).
-        return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: canonical)
+    /// `system/protocol/connect:renew` (§4.4 0.8.3.26): on an established session only, the
+    /// session's own operation; it returns what `authenticate` would deliver now and counts
+    /// against §4.10(h) — `429 rate_limited` past it. (Before establishment nothing but
+    /// `authenticate` reaches this handler: the transport ends the session.)
+    private func connectRenew(requestID: String, session: Session) async -> BuiltEntity {
+        guard session.established, let rh = session.remoteIdentityHash, let rp = session.remotePeerID else {
+            return connectRefusal(requestID, 401, "authentication_failed")
+        }
+        guard admitHandshake() else { return connectRefusal(requestID, 429, "rate_limited") }
+        return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: rh, remotePeerID: rp)
     }
 
     /// §4.4 authenticate response: a system/capability/grant whose token + granter
@@ -278,6 +185,21 @@ extension Peer {
     /// written by `configure` was never consulted at the handshake) and no token carried
     /// `expires_at`.
     func mintAuthenticateGrant(requestID: String, remoteIdentityHash: [UInt8], remotePeerID: String) async -> BuiltEntity {
+        guard let m = await mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID),
+              let grant = try? Model.make(type: "system/capability/grant", fields: [("token", .bytes(m.token.hash))]),
+              let resp = try? Wire.buildResponse(requestID: requestID, status: 200, result: grant) else {
+            return fallbackError()
+        }
+        // The token, the granter's `system/peer` and the token's signature ride in `included`.
+        pendingIncluded = [m.token, m.granter, m.signature]
+        return resp
+    }
+
+    /// The grant this peer delivers to `remoteIdentityHash` now (§4.4: both ends grant by one
+    /// rule, floor ∪ the granter's policy entry for that identity). Used by `authenticate`,
+    /// `renew`, and an initiator that serves (its `authenticate.grant`).
+    func mintGrant(remoteIdentityHash: [UInt8], remotePeerID: String) async
+        -> (token: BuiltEntity, granter: BuiltEntity, signature: BuiltEntity)? {
         let matched = await matchedPolicyEntry(identityHashHex: Hex.encode(remoteIdentityHash), peerID: remotePeerID)
         var grantValues = SeedPolicy.discoveryFloor.map { $0.toValue() }
         grantValues += policyGrants(matched) ?? []
@@ -293,20 +215,9 @@ extension Peer {
         if let exp = Capability.minDefined(policyLifetimeTerms(matched, createdAt: createdAt)) {
             fields.append(("expires_at", .uint(exp)))
         }
-        // Mint a token granted TO the remote identity, rooted at our authority.
-        guard let token = try? Model.make(type: "system/capability/token", data: .textMap(fields)) else {
-            return fallbackError()
-        }
-        guard let tokenSig = try? identity.signatureEntity(target: token.hash) else { return fallbackError() }
-        guard let grant = try? Model.make(type: "system/capability/grant", fields: [("token", .bytes(token.hash))]) else {
-            return fallbackError()
-        }
-        // included: token, granter identity (our peer entity), signature.
-        guard let resp = try? Wire.buildResponse(requestID: requestID, status: 200, result: grant) else { return fallbackError() }
-        // Carry the token/peer/sig in the response envelope's included — the
-        // transport encodes via encodeResponseEnvelope below.
-        pendingIncluded = [token, identity.peerEntity, tokenSig]
-        return resp
+        guard let token = try? Model.make(type: "system/capability/token", data: .textMap(fields)),
+              let tokenSig = try? identity.signatureEntity(target: token.hash) else { return nil }
+        return (token, identity.peerEntity, tokenSig)
     }
 
     /// The policy entry a mint consults (§4.4 / §6.2 *Resolution*, the dual-form lookup):

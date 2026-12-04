@@ -22,13 +22,14 @@ final class DeadlineTests: XCTestCase {
     /// reads after `delay(requestID, arrivalIndex)` milliseconds, or never on `nil`.
     final class Remote: @unchecked Sendable {
         let conn: Connection
-        let raw: Socket
+        let raw: SessionChannel
         let peer: Peer
         init(delay: @escaping @Sendable (String, Int) -> UInt32?) async throws {
             peer = try await Peer(seed: Array(repeating: 0xB1, count: 32))
-            let (a, b) = socketPair()
-            conn = Connection(socket: a, peer: peer, connID: 800)
+            let (a, b) = try await sessionPair()
+            conn = Connection(channel: a, peer: peer, connID: 800, role: .responder)
             raw = b
+            await conn.markEstablishedForTesting()
             await conn.start()
             let raw = self.raw
             Thread.detachNewThread {
@@ -42,7 +43,7 @@ final class DeadlineTests: XCTestCase {
                 }
             }
         }
-        func close() async { await conn.close(); raw.close() }
+        func close() async { await conn.abort(); raw.close() }
 
         /// originate with a deadline, bounded; answers (outcome, elapsed seconds).
         func call(_ id: String, deadlineMs: UInt64?, within: Double) async throws -> (Result<UInt64?, Error>, Double) {

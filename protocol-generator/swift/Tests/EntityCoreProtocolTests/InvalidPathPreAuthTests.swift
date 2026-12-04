@@ -39,34 +39,34 @@ final class InvalidPathPreAuthTests: XCTestCase {
             params: try Model.make(type: "system/tree/get-request", fields: [])))
     }
 
-    // PLANT P5a.
+    // PLANT P5a. INVERTED by 0.8.3.26 §4.2: before establishment the responder accepts only
+    // `authenticate`; any other EXECUTE — whatever its address — ends the session with NO frame
+    // (each row answered its address code, or 401, until this round). One fresh session per row.
     func testQ5PreEstablishment() async throws {
         let p = try await Peer(seed: seed)
         let server = try Server(peer: p, port: 0)
         await server.start()
         let port = await server.port
-        let rows: [(String, String, UInt64, String)] = [
-            ("/foo/system/tree", "/foo/system/tree", 400, "invalid_path"),
-            ("./system/tree", "./system/tree", 400, "invalid_path"),
-            ("*/system/tree", "*/system/tree", 400, "invalid_path"),
-            ("Ed25519 SHA-256-form first segment (the local key)", "/" + sha(local) + "/system/tree", 400, "invalid_path"),
-            ("Ed25519 SHA-256-form first segment (a foreign key)", "/" + sha(x) + "/system/tree", 400, "invalid_path"),
-            ("own namespace (control: authentication)", "/" + local.peerID + "/system/tree", 401, "authentication_failed"),
-            ("own namespace, relative (control)", "system/tree", 401, "authentication_failed"),
-            ("canonical foreign namespace (control: address)", "/" + x.peerID + "/system/tree", 400, "invalid_request"),
+        let pid = await p.localPeerID
+        let rows: [(String, String)] = [
+            ("/foo/system/tree", "/foo/system/tree"),
+            ("./system/tree", "./system/tree"),
+            ("*/system/tree", "*/system/tree"),
+            ("Ed25519 SHA-256-form first segment (the local key)", "/" + sha(local) + "/system/tree"),
+            ("Ed25519 SHA-256-form first segment (a foreign key)", "/" + sha(x) + "/system/tree"),
+            ("own namespace", "/" + local.peerID + "/system/tree"),
+            ("own namespace, relative", "system/tree"),
+            ("canonical foreign namespace", "/" + x.peerID + "/system/tree"),
         ]
         var failures: [String] = []
-        let s = try Listener.dial(port: port)
-        defer { s.close() }
-        for (i, (what, uri, st, code)) in rows.enumerated() {
-            let rid = "q5-\(i)"
-            let frame = try execute(rid, uri)
+        for (i, (what, uri)) in rows.enumerated() {
+            let s = try await dialUnauthenticated(port: port, expecting: pid)
+            let frame = try execute("q5-\(i)", uri)
             _ = await onBlockingThread { s.writeFrame(frame) }
             let a = try? await readRemote(s, within: 10, what)
-            print("Q5-ROW | pre-est | \(what) | \(a?.status ?? 0) \(a?.code ?? "") rid=\(a?.requestID ?? "")")
-            if a?.status != st || a?.code != code || a?.requestID != rid {
-                failures.append("pre-est \(what): \(a?.status ?? 0) \(a?.code ?? "") — want \(st) \(code)")
-            }
+            print("Q5-ROW | pre-est | \(what) | \(a.map { "\($0.status ?? 0) \($0.code ?? "")" } ?? "no frame")")
+            if a != nil { failures.append("pre-est \(what): answered a frame — want the session ended with none") }
+            s.close()
         }
         await server.stop()
         XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
@@ -79,7 +79,7 @@ final class InvalidPathPreAuthTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await p.localPeerID, identity: me) }
         let params = try Model.make(type: "system/tree/get-request", fields: [])
         var failures: [String] = []
         func code(_ e: Envelope) -> String { e.root.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? "" }
@@ -88,7 +88,8 @@ final class InvalidPathPreAuthTests: XCTestCase {
             // invalid_path (X-2; was 401).
             let rid = "q5-badsig-\(uri.count)"
             let exec = try Wire.buildExecute(requestID: rid, uri: uri, operation: "get", params: params,
-                                             author: x.identityHash, capability: client.capabilityHash)
+                                             author: x.identityHash, capability: client.capabilityHash,
+                                             audience: local.peerID)
             let wrongSig = try x.signatureEntity(target: params.hash)
             var inc: [BuiltEntity] = [wrongSig, x.peerEntity]
             for (_, e) in client.capabilityIncluded {

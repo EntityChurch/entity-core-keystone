@@ -1,37 +1,35 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | R-f′ of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 — §4.7's total refusal order
--- (0.8.3.5, total at 0.8.3.14) and §4.6 Hardening's nonce consumption. One
--- single-failure input per step, one double failure per adjacent pair (the FIRST
--- step answers), and the consumed-nonce sequence. Driven in-process through the
--- peer's real 'dispatch'. Mirrors go's @connect_order_test.go@ scenario for
--- scenario. The candidate oracle asks only the two unknown-operation rows; the
--- rest is here.
+-- | S2/S3 of the M1 session round — @authenticate@ on the session (core 0.8.3.26
+-- §4.2, §4.6, §4.7). §4.7's refusal order: (2) an unimplemented connect operation
+-- is 501 in any state; (3) a second @authenticate@ is 409 with its parameters not
+-- evaluated; (4) structure → (5) protocols → (6) hash_formats → (7) key types; then
+-- §4.6's (1) session binding → (2) proof of possession → (3) identity binding. One
+-- single failure per step and one double failure per adjacent pair, the FIRST step
+-- answering. Driven in-process through the peer's real 'dispatch' on a session
+-- whose binding is 'testBinding'.
 --
 -- PLANTS (each must redden a named example):
---   F1 unknown connect op back to 400 invalid_request   → "(1) unknown op is 501 in every state"
---   F2 hello: structure before state                    → "(3) state before structure"
---   F3 hello: hash_formats before protocols (swap 5/6)  → "(8) 5+6"
---   F4 hello: key types before hash_formats (swap 6/7)  → "(9) 6+7" — BOTH step-7 arms are
---      planted separately: the key_types accept-set, and the key type the peer_id
---      encodes. The second arm was a survivor until (9) gained its peer_id input.
---   F5 hello: protocols before structure (swap 4/5)     → "(7) 4+5"
---   F6 a refused authenticate leaves the nonce live     → "(12) a refused authenticate consumes the nonce"
---   F7 authenticate: structure before state             → "(10) authenticate: state before everything"
+--   F1 an unknown connect op answered 400                  → "(1)"
+--   F2 authenticate: structure before state                → "(3)"
+--   F3 hash_formats before protocols (swap 5/6)            → "(8)"
+--   F4 key types before hash_formats (swap 6/7)            → "(9)"
+--   F5 protocols before structure (swap 4/5)               → "(7)"
+--   F6 binding not compared to this session's h            → "(12) binding"
+--   F7 the proof's signature not required                  → "(13)"
+--   F8 identity binding skipped                            → "(14)"
 module ConnectOrderSpec
   ( spec
-    -- reused by HashTypeSpec (R-m)
-  , helloWith
+    -- reused by HashTypeSpec, HelloTimestampSpec, OneFormSpec
   , authWith
+  , proofFor
   , run
+  , runAuth
   , fresh
-  , halfOpen
   , established
-  , liveNonce
   ) where
 
 import qualified Data.ByteString as BS
-import Data.ByteString (ByteString)
 import Data.IORef (readIORef)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
@@ -40,9 +38,9 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), dispatch)
+import EntityCore.Peer (Conn (..), Remote (..), dispatch)
 import EntityCore.PeerId (PeerIdParts (..), formatPeerId)
-import EntityCore.Wire (makeExecute)
+import EntityCore.Wire (makeConnectExecute)
 import PeerHarness
 
 type Fields = [(Text, Value)]
@@ -59,24 +57,26 @@ shape base set dropped =
 strList :: [Text] -> Value
 strList = VArray . map VText
 
--- | A valid hello with fields overridden / dropped.
-helloWith :: H -> Fields -> [Text] -> Entity
-helloWith h set dropped =
-  makeEntity "system/protocol/connect/hello" $
-    shape
-      [ ("peer_id", VText (idPeerId (hClient h)))
-      , ("nonce", VBytes (BS.replicate 32 7))
-      , ("protocols", strList ["entity-core/1.0"])
-      , ("timestamp", VUInt 1)
-      , ("hash_formats", strList ["ecfv1-sha256"])
-      , ("key_types", strList ["ed25519"])
-      ]
-      set
-      dropped
+-- | The client's session proof (role "initiator", its peer_id, this session's h),
+-- with fields overridden, and — when @sign@ — its signature by the client.
+proofFor :: H -> Fields -> Bool -> [Entity]
+proofFor h set sign =
+  let cl = hClient h
+      proof =
+        makeEntity "system/protocol/connect/session-proof" $
+          shape
+            [ ("role", VText "initiator")
+            , ("peer_id", VText (idPeerId cl))
+            , ("binding", VBytes testBinding)
+            ]
+            set
+            []
+   in proof : [signEntity cl proof | sign]
 
--- | An authenticate echoing @nonce@, signed or not, with fields overridden / dropped.
-authWith :: H -> ByteString -> Bool -> Fields -> [Text] -> (Entity, [Entity])
-authWith h nonce sign set dropped =
+-- | A valid authenticate with fields overridden / dropped, and its included proof
+-- and (when @sign@) signature.
+authWith :: H -> Bool -> Fields -> [Text] -> (Entity, [Entity])
+authWith h sign set dropped =
   let cl = hClient h
       auth =
         makeEntity "system/protocol/connect/authenticate" $
@@ -84,17 +84,21 @@ authWith h nonce sign set dropped =
             [ ("peer_id", VText (idPeerId cl))
             , ("public_key", VBytes (idPublicKey cl))
             , ("key_type", VText "ed25519")
-            , ("nonce", VBytes nonce)
+            , ("protocols", strList ["entity-core/1.0"])
+            , ("timestamp", VUInt 1)
+            , ("hash_formats", strList ["ecfv1-sha256"])
+            , ("key_types", strList ["ed25519"])
             ]
             set
             dropped
-   in (auth, [signEntity cl auth | sign])
+   in (auth, proofFor h [] sign)
 
--- | One connect EXECUTE through dispatch; answers (status, code).
+-- | One connect EXECUTE (no author, no capability) through dispatch on the test
+-- session; answers (status, code). @(-1, Nothing)@ is "no frame".
 run :: H -> Text -> Entity -> [Entity] -> IO (Int, Maybe Text)
 run h op params extra = do
   let cl = hClient h
-      exec = makeExecute ("c-" <> op) "system/protocol/connect" op params Nothing (idIdentityHash cl) (Just BS.empty)
+      exec = makeConnectExecute ("c-" <> op) op params
       inc = (idIdentityHash cl, idPeerEntity cl) : [(entHash e, e) | e <- extra]
   menv <- dispatch (hPeer h) (hConn h) (Envelope exec inc)
   pure $ case menv of
@@ -104,128 +108,149 @@ run h op params extra = do
           res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
        in (st, if st == 200 then Nothing else res >>= (`textField` "code"))
 
-liveNonce :: H -> IO ByteString
-liveNonce h = maybe BS.empty id <$> readIORef (connIssuedNonce (hConn h))
+-- | 'run' of an authenticate built by 'authWith'.
+runAuth :: H -> (Entity, [Entity]) -> IO (Int, Maybe Text)
+runAuth h (a, extra) = run h "authenticate" a extra
 
 fresh :: IO H
 fresh = newH False
 
-halfOpen :: IO H
-halfOpen = do
-  h <- fresh
-  run h "hello" (helloWith h [] []) [] `shouldReturn` (200, Nothing)
-  pure h
-
 established :: IO H
 established = do
-  h <- halfOpen
-  n <- liveNonce h
-  let (a, sig) = authWith h n True [] []
-  run h "authenticate" a sig `shouldReturn` (200, Nothing)
+  h <- fresh
+  runAuth h (authWith h True [] []) `shouldReturn` (200, Nothing)
   pure h
 
 unallocatedKeyPeer :: Text
 unallocatedKeyPeer = TE.decodeUtf8 (formatPeerId (PeerIdParts 0x7f 0x00 (BS.replicate 32 0)))
 
+isEstablished :: H -> IO Bool
+isEstablished h = readIORef (connEstablished (hConn h))
+
 spec :: Spec
-spec = describe "R-f′: §4.7's refusal order is total; a refused authenticate consumes the nonce (0.8.3.14)" $ do
-  -- Step 2, in every state, including a ping (no keepalive here; NETWORK 1.14).
-  it "(1) unknown op is 501 in every state (fresh, half-open ping, established)" $ do
-    h <- fresh
-    run h "frobnicate" (helloWith h [] []) [] `shouldReturn` (501, Just "unsupported_operation")
-    g <- halfOpen
-    run g "ping" (helloWith g [] []) [] `shouldReturn` (501, Just "unsupported_operation")
+spec = describe "S2: authenticate on the session — §4.7's refusal order, §4.6's checks (0.8.3.26)" $ do
+  it "(1) an unknown connect op is 501 once established (ping, hello, frobnicate)" $ do
     e <- established
-    run e "frobnicate" (helloWith e [] []) [] `shouldReturn` (501, Just "unsupported_operation")
+    run e "frobnicate" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (501, Just "unsupported_operation")
+    run e "ping" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (501, Just "unsupported_operation")
+    run e "hello" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (501, Just "unsupported_operation")
 
-  -- Step 4 for an absent operation name — not step 2.
-  it "(2) an absent operation name is structure -> 400 invalid_request" $ do
+  -- §4.2: before establishment only authenticate is accepted; anything else ends
+  -- the session with no frame — including a connect op (renew, ping) and any
+  -- non-connect EXECUTE.
+  it "(1') before establishment anything but authenticate gets NO frame (renew, ping, an absent op)" $ do
     h <- fresh
-    run h "" (helloWith h [] []) [] `shouldReturn` (400, Just "invalid_request")
+    run h "renew" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (-1, Nothing)
+    run h "ping" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (-1, Nothing)
+    run h "" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (-1, Nothing)
 
-  -- Step 3: both 409s, and parameters are not evaluated (3+4).
-  it "(3) state before structure: second hello w/o protocols -> 409 (sequence_error half-open, already_established)" $ do
-    h <- halfOpen
-    run h "hello" (helloWith h [] ["protocols"]) [] `shouldReturn` (409, Just "connection_sequence_error")
+  it "(2) an absent operation name once established is structure -> 400 invalid_request" $ do
     e <- established
-    run e "hello" (helloWith e [] ["protocols"]) [] `shouldReturn` (409, Just "connection_already_established")
+    run e "" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (400, Just "invalid_request")
 
-  -- Step 4 single failures.
-  it "(4) hello structure singles -> 400 invalid_request" $ do
+  it "(3) state before structure: a second authenticate w/o protocols -> 409 connection_already_established" $ do
+    e <- established
+    runAuth e (authWith e True [] ["protocols"]) `shouldReturn` (409, Just "connection_already_established")
+
+  it "(4) structure singles -> 400 invalid_request" $ do
     let cases :: [(Text, Fields, [Text])]
         cases =
           [ ("protocols absent", [], ["protocols"])
           , ("protocols empty", [("protocols", strList [])], [])
           , ("protocols not array", [("protocols", VText "entity-core/1.0")], [])
           , ("peer_id absent", [], ["peer_id"])
-          , ("nonce absent", [], ["nonce"])
+          , ("public_key absent", [], ["public_key"])
+          , ("key_type absent", [], ["key_type"])
+          , ("timestamp absent", [], ["timestamp"])
           , ("peer_id undecodable", [("peer_id", VText "0OIl")], [])
+          , ("hash_formats not array", [("hash_formats", VText "x")], [])
+          , ("key_types not array", [("key_types", VText "x")], [])
+          , ("grant not a grant", [("grant", VText "x")], [])
           ]
-    got <- mapM (\(name, set, dropped) -> fresh >>= \h -> (,) name <$> run h "hello" (helloWith h set dropped) []) cases
+    got <- mapM (\(name, set, dropped) -> fresh >>= \h -> (,) name <$> runAuth h (authWith h True set dropped)) cases
     got `shouldBe` [(name, (400, Just "invalid_request")) | (name, _, _) <- cases]
 
-  -- A peer_id that DECODES and names an unallocated key type is step 7, not 4.
   it "(5) a peer_id with an unallocated key type -> 400 unsupported_key_type (step 7, not structure)" $ do
     h <- fresh
-    run h "hello" (helloWith h [("peer_id", VText unallocatedKeyPeer)] []) []
-      `shouldReturn` (400, Just "unsupported_key_type")
+    runAuth h (authWith h True [("peer_id", VText unallocatedKeyPeer)] []) `shouldReturn` (400, Just "unsupported_key_type")
 
-  -- Steps 5, 6, 7 single failures.
-  it "(6) negotiation singles: protocols, hash_formats, key_types" $ do
+  it "(6) negotiation singles: protocols, hash_formats, key_types, key_type" $ do
     h1 <- fresh
-    run h1 "hello" (helloWith h1 [("protocols", strList ["entity-core/9"])] []) []
-      `shouldReturn` (400, Just "incompatible_protocol")
+    runAuth h1 (authWith h1 True [("protocols", strList ["entity-core/9"])] []) `shouldReturn` (400, Just "incompatible_protocol")
     h2 <- fresh
-    run h2 "hello" (helloWith h2 [("hash_formats", strList ["x"])] []) []
-      `shouldReturn` (400, Just "incompatible_hash_format")
+    runAuth h2 (authWith h2 True [("hash_formats", strList ["x"])] []) `shouldReturn` (400, Just "incompatible_hash_format")
     h3 <- fresh
-    run h3 "hello" (helloWith h3 [("key_types", strList ["x"])] []) []
-      `shouldReturn` (400, Just "unsupported_key_type")
+    runAuth h3 (authWith h3 True [("key_types", strList ["x"])] []) `shouldReturn` (400, Just "unsupported_key_type")
+    h4 <- fresh
+    runAuth h4 (authWith h4 True [("key_type", VText "ed448")] []) `shouldReturn` (400, Just "unsupported_key_type")
 
   it "(7) 4+5: peer_id absent AND protocols disjoint -> 400 invalid_request" $ do
     h <- fresh
-    run h "hello" (helloWith h [("protocols", strList ["entity-core/9"])] ["peer_id"]) []
-      `shouldReturn` (400, Just "invalid_request")
+    runAuth h (authWith h True [("protocols", strList ["entity-core/9"])] ["peer_id"]) `shouldReturn` (400, Just "invalid_request")
 
   it "(8) 5+6: protocols AND hash_formats disjoint -> 400 incompatible_protocol" $ do
     h <- fresh
-    run h "hello" (helloWith h [("protocols", strList ["entity-core/9"]), ("hash_formats", strList ["x"])] []) []
+    runAuth h (authWith h True [("protocols", strList ["entity-core/9"]), ("hash_formats", strList ["x"])] [])
       `shouldReturn` (400, Just "incompatible_protocol")
 
   it "(9) 6+7: hash_formats disjoint AND (key_types excludes ours | peer_id key type unallocated) -> 400 incompatible_hash_format" $ do
     h <- fresh
-    run h "hello" (helloWith h [("hash_formats", strList ["x"]), ("key_types", strList ["x"])] []) []
+    runAuth h (authWith h True [("hash_formats", strList ["x"]), ("key_types", strList ["x"])] [])
       `shouldReturn` (400, Just "incompatible_hash_format")
     g <- fresh
-    run g "hello" (helloWith g [("hash_formats", strList ["x"]), ("peer_id", VText unallocatedKeyPeer)] []) []
+    runAuth g (authWith g True [("hash_formats", strList ["x"]), ("peer_id", VText unallocatedKeyPeer)] [])
       `shouldReturn` (400, Just "incompatible_hash_format")
 
-  -- authenticate: state precedes step 4 and §4.6 step 0.
-  it "(10) authenticate: state before everything — pre-hello, bad key_type, public_key absent -> 401 invalid_nonce" $ do
+  it "(10) 7 before §4.6: an unsupported key_types AND no proof at all -> 400 unsupported_key_type" $ do
     h <- fresh
-    let (a, sig) = authWith h (BS.replicate 32 1) True [("key_type", VText "x")] ["public_key"]
-    run h "authenticate" a sig `shouldReturn` (401, Just "invalid_nonce")
+    let (a, _) = authWith h False [("key_types", strList ["x"])] []
+    run h "authenticate" a [] `shouldReturn` (400, Just "unsupported_key_type")
 
-  -- authenticate step 4: an absent field AND a bad (absent) signature is 400, not 401.
-  it "(11) authenticate structure: each of nonce/peer_id/public_key/key_type absent, unsigned -> 400 invalid_request" $ do
-    let fields = ["nonce", "peer_id", "public_key", "key_type"] :: [Text]
-    got <- mapM
-      ( \f -> do
-          h <- halfOpen
-          n <- liveNonce h
-          let (a, sig) = authWith h n False [] [f]
-          (,) f <$> run h "authenticate" a sig
-      )
-      fields
-    got `shouldBe` [(f, (400, Just "invalid_request")) | f <- fields]
+  it "(11) the successful exchange: 200, a grant, established, the session's peer is the client" $ do
+    h <- fresh
+    runAuth h (authWith h True [] []) `shouldReturn` (200, Nothing)
+    isEstablished h `shouldReturn` True
+    r <- readIORef (connRemote (hConn h))
+    fmap remoteIdentity r `shouldBe` Just (idIdentityHash (hClient h))
 
-  -- §4.6 Hardening (0.8.3.14): a refused authenticate consumes the nonce. Refused at
-  -- step 2, then the right nonce is invalid_nonce, then a hello is out of order.
-  it "(12) a refused authenticate consumes the nonce; then right nonce -> 401 invalid_nonce, hello -> 409 sequence_error" $ do
-    h <- halfOpen
-    n <- liveNonce h
-    let (a, _) = authWith h n False [] []
-    run h "authenticate" a [] `shouldReturn` (401, Just "authentication_failed")
-    let (a2, sig2) = authWith h n True [] []
-    run h "authenticate" a2 sig2 `shouldReturn` (401, Just "invalid_nonce")
-    run h "hello" (helloWith h [] []) [] `shouldReturn` (409, Just "connection_sequence_error")
+  describe "(12) §4.6 step 1, session binding -> 401 authentication_failed" $ do
+    let bad set = do
+          h <- fresh
+          let (a, _) = authWith h True [] []
+          run h "authenticate" a (proofFor h set True) `shouldReturn` (401, Just "authentication_failed")
+          isEstablished h `shouldReturn` False
+    it "binding: another session's h" $ bad [("binding", VBytes (BS.replicate 32 0x69))]
+    it "role: a reflected responder proof" $ bad [("role", VText "responder")]
+    it "peer_id: another peer's" $ bad [("peer_id", VText (idPeerId (seedIdentity 0x63)))]
+    it "no proof at all" $ do
+      h <- fresh
+      let (a, _) = authWith h True [] []
+      run h "authenticate" a [] `shouldReturn` (401, Just "authentication_failed")
+
+  it "(13) §4.6 step 2: an absent signature and an invalid one are both 401 authentication_failed" $ do
+    h <- fresh
+    runAuth h (authWith h False [] []) `shouldReturn` (401, Just "authentication_failed")
+    g <- fresh
+    let (a, _) = authWith g True [] []
+        proofs = proofFor g [] False
+        others = map (signEntity (seedIdentity 0x63)) proofs
+    run g "authenticate" a (proofs ++ others) `shouldReturn` (401, Just "authentication_failed")
+
+  it "(14) §4.6 step 3: a peer_id naming other key material -> 401 identity_mismatch" $ do
+    h <- fresh
+    let otherPid = idPeerId (seedIdentity 0x63)
+        (a, _) = authWith h True [("peer_id", VText otherPid)] []
+    run h "authenticate" a (proofFor h [("peer_id", VText otherPid)] True) `shouldReturn` (401, Just "identity_mismatch")
+
+  it "(15) renew on an established session delivers a grant; a second authenticate stays 409" $ do
+    e <- established
+    run e "renew" (makeEntity "primitive/any" (VMap [])) [] `shouldReturn` (200, Nothing)
+    runAuth e (authWith e True [] []) `shouldReturn` (409, Just "connection_already_established")
+
+  it "(16) residue: invalid_nonce and connection_sequence_error are never emitted" $ do
+    h <- fresh
+    a <- runAuth h (authWith h False [] [])
+    b <- runAuth h (authWith h True [] [])
+    c <- runAuth h (authWith h True [] [])
+    map snd [a, b, c] `shouldNotContain` [Just "invalid_nonce"]
+    map snd [a, b, c] `shouldNotContain` [Just "connection_sequence_error"]

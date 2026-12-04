@@ -1,4 +1,4 @@
-(* A-OC-006 — type-registry byte-diff. Renders all 53 core types (§9.5) from the
+(* A-OC-006 — type-registry byte-diff. Renders all 54 core types (§9.5) from the
    in-code model and diffs each content_hash against the canonical
    type-registry-vectors (.diag source-of-truth). The peer-side dual of the
    S2 codec corpus: proves the render-from-model output is byte-identical to the
@@ -38,7 +38,18 @@ let parse_diag (path : string) : (string, string) Hashtbl.t =
    system/capability/revocation is NOT overridden: revision 13 section 0.4 withdrew the
    marker's expires_at, and it pins the corpus digest
    959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584 again. *)
-let overrides = [ ("system/capability/policy-entry", "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482") ]
+(* THE THREE CONNECT TYPES (core 0.8.3.26, ENTITY-NATIVE-TYPE-SYSTEM 4.7 §9.2/§9.3): hello
+   (skew_ms added; nonce, compression and encryption gone), authenticate (protocols,
+   timestamp, hash_formats, key_types and grant added; nonce gone) and the new
+   session-proof. The shared vectors predate the session. These digests are THIS PEER'S
+   RENDER of 4.7, computed OUTSIDE this codec by the same hand method, which first
+   reproduces the corpus digest 5c107209... for the pre-session hello. Diffed against the
+   oracle's render at the re-pin. *)
+let overrides =
+  [ ("system/capability/policy-entry", "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482");
+    ("system/protocol/connect/hello", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3");
+    ("system/protocol/connect/authenticate", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371");
+    ("system/protocol/connect/session-proof", "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79") ]
 
 let () =
   let diag = Sys.argv.(1) in

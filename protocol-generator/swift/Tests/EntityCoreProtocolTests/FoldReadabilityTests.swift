@@ -95,7 +95,7 @@ final class FoldReadabilityTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(client)
         await client.close()
         await server.stop()
@@ -121,7 +121,7 @@ final class FoldReadabilityTests: XCTestCase {
         let exec = try Wire.buildExecute(
             requestID: rid, uri: "/" + local.peerID + "/system/validate/echo", operation: "echo",
             params: try Model.make(type: "primitive/any", fields: [("v", .uint(1))]),
-            author: x.identityHash, capability: c.hash)
+            author: x.identityHash, capability: c.hash, audience: local.peerID)
         let inc: [BuiltEntity] = [try x.signatureEntity(target: exec.hash), x.peerEntity, c, local.peerEntity,
                                   try local.signatureEntity(target: c.hash)]
         let env = try Wire.encodeEnvelope(root: exec, included: inc)

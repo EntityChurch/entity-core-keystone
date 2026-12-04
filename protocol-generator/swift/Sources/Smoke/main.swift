@@ -59,9 +59,9 @@ struct SmokeMain {
         // reentrant EXECUTE in the dispatch-outbound self-check (§7a.2a).
         let initiatorIdentity = try Identity(seed: seed(0x22))
         let initiatorServePeer = try await Peer(seed: seed(0x22), conformanceHandlers: true)
-        let client = try await PeerClient.connect(to: port, identity: initiatorIdentity, servePeer: initiatorServePeer)
+        let client = try await PeerClient.connect(to: port, expecting: responderID, identity: initiatorIdentity, servePeer: initiatorServePeer)
 
-        // 1. handshake.
+        // 1. the key exchange (§4.0) and the connect exchange (§4.1).
         r.check("§4.1 handshake — session established", client.capabilityHash != nil)
         r.check("§4.1 handshake — remote peer_id correct", client.remotePeerID == responderID)
 
@@ -166,6 +166,10 @@ struct SmokeMain {
         let downResult = rDisp.root.data.mapValue("result")?.mapValue("data")?.mapValue("result")
         let echoedV = downResult?.mapValue("data")?.mapValue("v")?.uintValue
         r.check("§7a dispatch-outbound — value passthrough (echo v=42)", echoedV == 42)
+
+        // + connect:renew (§4.4): the current grant on the live session.
+        let rRenew = try await client.renew()
+        r.check("§4.4 connect:renew → 200", rRenew.root.data.uintAt("status") == 200)
 
         // 6. clean teardown.
         await client.close()

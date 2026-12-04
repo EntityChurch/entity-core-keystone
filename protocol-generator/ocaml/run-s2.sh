@@ -13,7 +13,8 @@
 # missing, and its transcribed agility pins went unchecked against a corpus that
 # had been superseded upstream.
 #
-#   ./run-s2.sh          # ECF corpus + selftests + type registry + agility
+#   ./run-s2.sh          # ECF corpus + selftests + type registry + session KAT + agility
+#   ./run-s2.sh kat      # the session known-answer replay only
 #   ./run-s2.sh agility  # the crypto-agility harness only
 #
 # FFI impl selection is inherited by run-agility.sh: FFI=c (default) or FFI=rust.
@@ -34,6 +35,7 @@ VEC=/work/protocol-generator/shared/test-vectors
 CORE='set -e
       cd /work/protocol-generator/ocaml
       eval "$(opam env --switch=ec-ocaml)"
+      . ./codec-env.sh
       dune build test/conformance.exe test/selftest.exe test/type_registry.exe
       echo "── ECF conformance corpus ──";  dune exec test/conformance.exe
       echo "── uncovered-range selftests ──"; dune exec test/selftest.exe
@@ -41,6 +43,25 @@ CORE='set -e
       dune exec test/type_registry.exe -- '"$VEC"'/type-registry/type-registry-vectors.diag'
 
 AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
+
+# The §4.0 known-answer replay (session-vectors.json, both roles). It needs the
+# TEST-ONLY seeded session library, built from the C-ABI source in the c-toolchain
+# image into output/ocaml-kat/ (never into the tree, never linked by the peer).
+KAT_LIB='sh /work/protocol-generator/ocaml/test/kat/build-kat-lib.sh'
+KAT='set -e
+     cd /work/protocol-generator/ocaml
+     eval "$(opam env --switch=ec-ocaml)"
+     . ./codec-env.sh
+     export EC_SESSION_KAT=1
+     export LIBRARY_PATH="/work/output/ocaml-kat:$LIBRARY_PATH" LD_LIBRARY_PATH="/work/output/ocaml-kat:$LD_LIBRARY_PATH"
+     dune build ./test/kat/session_kat.exe
+     dune exec ./test/kat/session_kat.exe'
+
+kat() {
+  podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
+    -v "$REPO_ROOT":/work:Z entity-core-keystone/c-toolchain:latest sh -c "$KAT_LIB" || return 1
+  run "$KAT"
+}
 
 # THE COUNT IS ASSERTED HERE TOO, NOT ONLY INSIDE THE EXECUTABLE (R-W of
 # SWEEP-RECIPE-0.8.2.31-to-0.8.3.13, added 2026-10-01). selftest.exe carries its own
@@ -169,7 +190,15 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #  1499 = 1493 + 6 (2026-10-13, section 4.4 0.8.3.26; test/m1_rev15.ml R1L): a dead matched
 #         entry's handshake token takes its ttl_ms, never its expires_at.
 #         Red first: "selftest: 1 of 1499 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1499}"
+#  1624 = 1499 + 122 + 5 - 2 (2026-10-13, core 0.8.3.26 section 4, the encrypted session):
+#         + 122 test/m1_session.ml (S0-S6); R-f′ 33 -> 38 (re-pointed to authenticate's
+#         section 4.7 order; the nonce and sequence rows deleted with the plaintext
+#         connection); the 8 plaintext framing rows -> 6 at the session's frame boundary
+#         (the three is_framing_refusal rows deleted with the plaintext read path). Every
+#         hello-request row is re-pointed to `authenticate` (section 4.5 reads the
+#         declarations there) or to the responder's first frame, count unchanged.
+#         The known-answer replay is separate: session_kat.exe, 56 checks (kat below).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1624}"
 
 core() {
   local out
@@ -188,5 +217,6 @@ core() {
 
 case "${1:-all}" in
   agility) run "$AGILITY" ;;
-  *)       core && run "$AGILITY" ;;
+  kat)     kat ;;
+  *)       core && kat && run "$AGILITY" ;;
 esac

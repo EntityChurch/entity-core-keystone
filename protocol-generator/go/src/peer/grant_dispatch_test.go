@@ -37,7 +37,7 @@ func newRD(t *testing.T, opts ...Option) rdFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), p.LocalPeer())
 	if err != nil {
 		ln.Close()
 		t.Fatal(err)

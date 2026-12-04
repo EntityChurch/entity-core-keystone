@@ -24,6 +24,14 @@ module PeerHarness
   , unbindAt
   , registerApp
   , dropPolicyEntries
+  , connFor
+  , remoteOf
+  , testBinding
+  , seedIdentity
+  , handshakeEnv
+  , handshakeEnvCarrying
+  , dispatchAuthored
+  , onSessionOf
   ) where
 
 import qualified Data.ByteString as BS
@@ -32,12 +40,12 @@ import Data.Text (Text)
 import Data.Word (Word8)
 
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
+import EntityCore.Identity (Identity (..), identityOfSeed, peerIdOf, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, newConn)
+import EntityCore.Peer (Conn (..), Peer (..), Remote (..), createPeer, dispatch, newConn)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Store as Store
-import EntityCore.Wire (makeExecute)
+import EntityCore.Wire (makeConnectExecute, makeExecute)
 
 data H = H
   { hPeer :: Peer
@@ -66,9 +74,35 @@ newH :: Bool -> IO H
 newH conformance = do
   p <- createPeer (seedOf 0x61) SeedPolicyStandard conformance
   c <- newConn
-  ca <- newConn
-  writeIORef (connEstablished ca) True
+  writeIORef (connBinding c) testBinding
+  ca <- connFor (identOf 0x62)
   pure (H p c (identOf 0x61) (identOf 0x62) ca)
+
+-- | The identity of seed byte @b@ (32 × b).
+seedIdentity :: Word8 -> Identity
+seedIdentity = identOf
+
+-- | The binding @h@ the in-process sessions carry (§4.0): any 32 bytes, since no
+-- key exchange runs in process.
+testBinding :: BS.ByteString
+testBinding = BS.replicate 32 0x68
+
+-- | The session's peer for an identity (§4.2a).
+remoteOf :: Identity -> Remote
+remoteOf i = Remote (idPeerId i) (idIdentityHash i) (idPeerEntity i)
+
+-- | An ESTABLISHED session whose authenticated peer is @i@ — what every
+-- authenticated EXECUTE authored by @i@ presupposes (§4.2a: a session carries only
+-- frames its peer authored). Marked established directly: a handshake mints a
+-- seed-policy token into the store, which would perturb the rows that count what
+-- the store holds.
+connFor :: Identity -> IO Conn
+connFor i = do
+  ca <- newConn
+  writeIORef (connBinding ca) testBinding
+  writeIORef (connRemote ca) (Just (remoteOf i))
+  writeIORef (connEstablished ca) True
+  pure ca
 
 -- | One grant: handlers / operations / resources includes, optional resource excludes.
 grantOf :: [Text] -> [Text] -> [Text] -> Value
@@ -170,3 +204,57 @@ dropPolicyEntries p = do
   let st = peerStore p
   bs <- Store.bindingsUnder st ("/" <> peerLocal p <> "/system/capability/policy/")
   mapM_ (Store.unbind st . fst) bs
+
+-- | An in-process §4.6 authenticate by @who@ on @conn@ (whose binding is set to
+-- 'testBinding'): the declarations, the session proof and its signature. Answers
+-- the authenticate response envelope.
+handshakeEnv :: Peer -> Conn -> Identity -> IO Envelope
+handshakeEnv p conn who = handshakeEnvCarrying p conn who []
+
+-- | 'handshakeEnv' whose authenticate also carries @carried@ in its included.
+handshakeEnvCarrying :: Peer -> Conn -> Identity -> [Entity] -> IO Envelope
+handshakeEnvCarrying p conn who carried = do
+  writeIORef (connBinding conn) testBinding
+  let auth =
+        makeEntity "system/protocol/connect/authenticate" $
+          VMap
+            [ (VText "peer_id", VText (idPeerId who))
+            , (VText "public_key", VBytes (idPublicKey who))
+            , (VText "key_type", VText "ed25519")
+            , (VText "protocols", VArray [VText "entity-core/1.0"])
+            , (VText "timestamp", VUInt 1)
+            ]
+      proof =
+        makeEntity "system/protocol/connect/session-proof" $
+          VMap
+            [ (VText "role", VText "initiator")
+            , (VText "peer_id", VText (idPeerId who))
+            , (VText "binding", VBytes testBinding)
+            ]
+      sig = signEntity who proof
+      exec = makeConnectExecute "c-authenticate" "authenticate" auth
+      inc = [(idIdentityHash who, idPeerEntity who), (entHash proof, proof), (entHash sig, sig)] ++ [(entHash e, e) | e <- carried]
+  menv <- dispatch p conn (Envelope exec inc)
+  maybe (error "authenticate: no frame") pure menv
+
+-- | Dispatch on an ESTABLISHED session whose peer is the EXECUTE's own author
+-- (resolved from @included@): §4.2a, a session carries only frames its peer
+-- authored. For the in-process rows about authorization, which author requests as
+-- several identities; the session-author rule itself is asserted in SessionPeerSpec.
+dispatchAuthored :: Peer -> Envelope -> IO (Maybe Envelope)
+dispatchAuthored p env = do
+  conn <- newConn
+  writeIORef (connBinding conn) testBinding
+  writeIORef (connEstablished conn) True
+  case bytesField (envRoot env) "author" of
+    Just a | Just e <- lookup a (envIncluded env) ->
+      writeIORef (connRemote conn) (Just (Remote (maybe "" id (peerIdOf e)) a e))
+    _ -> pure ()
+  dispatch p conn env
+
+-- | @conn@, unless it is the harness's shared established session ('hAuthConn',
+-- whose peer is the client) and @by@ is someone else: then a session of @by@'s own.
+onSessionOf :: H -> Conn -> Identity -> IO Conn
+onSessionOf h conn by
+  | connEstablished conn == connEstablished (hAuthConn h) && idIdentityHash by /= idIdentityHash (hClient h) = connFor by
+  | otherwise = pure conn

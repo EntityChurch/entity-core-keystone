@@ -76,17 +76,20 @@ own :: Text -> Text
 own rel = "/" <> idPeerId peerOwner <> "/" <> rel
 
 spec :: Spec
-spec = describe "Q-5 / P-5: before establishment an invalid path is 400 invalid_path, ahead of authentication" $ do
-  it "(1) pre-establishment /foo/system/tree -> 400 invalid_path" $
-    pre Unsigned "/foo/system/tree" `shouldReturn` Answer 400 "invalid_path" "q5"
-  it "(1′) pre-establishment /foo/system/tree, SIGNED -> 400 invalid_path (the signature changes nothing)" $
-    pre Signed "/foo/system/tree" `shouldReturn` Answer 400 "invalid_path" "q5"
-  it "(2) pre-establishment, the responder's Ed25519 SHA-256-form first segment -> 400 invalid_path" $
-    pre Unsigned ("/" <> sha256Form peerOwner <> "/system/tree") `shouldReturn` Answer 400 "invalid_path" "q5"
-  it "(3) pre-establishment own-namespace path, unauthenticated -> 401 authentication_failed" $
-    pre Unsigned (own "system/tree") `shouldReturn` Answer 401 "authentication_failed" "q5"
-  it "(4) pre-establishment canonical foreign namespace -> 400 invalid_request" $
-    pre Unsigned ("/" <> foreignId <> "/system/tree") `shouldReturn` Answer 400 "invalid_request" "q5"
+spec = describe "Q-5 / P-5 on the session: before establishment no frame (§4.2); after it the address precedes authentication" $ do
+  -- INVERTED (0.8.3.26 §4.2, §6.5): before establishment the responder accepts only
+  -- authenticate; anything else ends the session with NO frame. P-5's pre-
+  -- establishment address rows (400 invalid_path / 401 / 400 invalid_request) no
+  -- longer exist. PLANT: answer a pre-establishment EXECUTE.
+  it "(1)–(4) pre-establishment non-connect EXECUTEs (invalid path, signed or not; SHA-256 segment; own namespace; foreign) -> NO frame" $ do
+    got <- mapM (uncurry pre)
+      [ (Unsigned, "/foo/system/tree")
+      , (Signed, "/foo/system/tree")
+      , (Unsigned, "/" <> sha256Form peerOwner <> "/system/tree")
+      , (Unsigned, own "system/tree")
+      , (Unsigned, "/" <> foreignId <> "/system/tree")
+      ]
+    got `shouldBe` replicate 5 NoFrame
   it "(5) established, NO signature, invalid path -> 400 invalid_path (X-2: the address precedes verify_request in every state)" $
     est Unsigned "/foo/system/tree" `shouldReturn` (True, Answer 400 "invalid_path" "q5")
   it "(5′) established, a signature by the WRONG key, invalid path -> 400 invalid_path (X2c)" $

@@ -94,3 +94,21 @@ spec = describe "R-c: serve_bound (§6.3, 0.8.3.2); no default self-grant (revis
     registerApp h "rc-nogrant" [] `shouldReturn` 200
     unbindAt h "system/capability/grants/app/rc-nogrant"
     boundGrants <$> serveBound (hPeer h) "app/rc-nogrant" `shouldReturn` Nothing
+
+  -- §6.8 (0.8.3.26): "a handler with no max_scope is bounded by its own grant",
+  -- and §6.2: a handler declaring nothing gets an EMPTY grant. So a handler that
+  -- declares nothing serves nothing, whatever the caller's token covers. The tree
+  -- is re-declared with no max_scope (its own grant is already []), and the caller
+  -- holds a token covering the target: refused 403 capability_denied.
+  -- PLANT: read an empty or absent own grant as "no ceiling" in serveBoundOf or
+  -- checkCallerPathIn.
+  it "S0: a handler that declares nothing serves nothing — caller token covers the target -> 403" $ do
+    h <- newH False
+    bindAt h "app/s0/x" (makeEntity "primitive/any" (VMap [(VText "v", VText "x")]))
+    bindAt h "system/tree" $
+      makeEntity "system/handler" (VMap [(VText "interface", VText "system/handler/system/tree")])
+    ownGrants h "system/tree" `shouldReturn` Just (VArray [])
+    r <-
+      call h [grantOf ["system/tree"] ["get"] ["app/s0/*"]] "system/tree" "get" (makeEntity "primitive/any" (VMap []))
+        (Just (treeGetResource ["app/s0/x"] []))
+    (rStatus r, rCode r) `shouldBe` (403, Just "capability_denied")

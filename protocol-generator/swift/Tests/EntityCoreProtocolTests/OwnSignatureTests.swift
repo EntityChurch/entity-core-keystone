@@ -29,7 +29,8 @@ final class OwnSignatureTests: XCTestCase {
         let exec = try Wire.buildExecute(requestID: "ro", uri: "/" + local.peerID + "/system/validate/echo",
                                          operation: "echo",
                                          params: try Model.make(type: "primitive/any", fields: [("ro", .uint(1))]),
-                                         author: client.identityHash, capability: cap.hash)
+                                         author: client.identityHash, capability: cap.hash,
+                                         audience: local.peerID)
         let own = try client.signatureEntity(target: exec.hash)
         let capSig = try local.signatureEntity(target: cap.hash)
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(

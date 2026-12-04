@@ -73,7 +73,15 @@ library
     EntityCore.TypeDefs
     EntityCore.SeedPolicy
     EntityCore.Peer
+    EntityCore.Session
     EntityCore.Transport
+  -- §4.0 (core 0.8.3.26): the session is the codec C-ABI's (ENTITY-CODEC-C-ABI-V1
+  -- §4.7), compiled in place from the C implementation's source and linked against
+  -- libsodium (Koji-pinned in containers/ghc-toolchain). No EC_TEST_SEEDS here.
+  c-sources:        cbits/ec_session.c
+  include-dirs:     ../../ffi-generator/c-abi/spec
+                    ../../ffi-generator/c-abi/entity-core-codec-ffi-c/include
+  extra-libraries:  sodium
   build-depends:
       base       >=4.19 && <4.20
     , bytestring >=0.12 && <0.13
@@ -141,6 +149,15 @@ test-suite conformance
     Rev12Spec
     Rev14Spec
     Rev15Spec
+    SessionSpec
+    SessionHarness
+    SessionPeerSpec
+    LiveSessionSpec
+  -- TEST ONLY: the session with EC_TEST_SEEDS, every name renamed ec_* -> ects_*,
+  -- for the known-answer replay. Never linked into the library or the host.
+  c-sources:        test/cbits/ec_session_seeded.c
+  include-dirs:     ../../ffi-generator/c-abi/spec
+                    ../../ffi-generator/c-abi/entity-core-codec-ffi-c/include
   default-language: Haskell2010
   build-depends:
       base
@@ -152,6 +169,7 @@ test-suite conformance
     , containers
     , network
     , time
+    , stm
     , entity-core-protocol-haskell
     , hspec      >=2.11 && <2.12
     , QuickCheck >=2.14 && <2.16

@@ -39,7 +39,7 @@ let wire (p : Peer.t) conn ~(by : Identity.t) ?(uri = "system/validate/echo") ?(
   let resource = Option.map (fun t -> Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text t ]) ]) target in
   let exec =
     Wire.make_execute ~request_id:(Printf.sprintf "r11-%Ld" (now ())) ~uri ~operation:op ~params ?resource ~author:(h by)
-      ?capability:cap_h ()
+      ~audience:p.Peer.local_peer ?capability:cap_h ()
   in
   let esig = Identity.sign_entity by exec in
   status_code (Peer.dispatch p conn { Model.root = exec; included = inc (by.Identity.peer_entity :: esig :: inc_l) })
@@ -64,27 +64,16 @@ let revoked = (403, "capability_revoked")
 let put_params (e : Model.entity) = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "entity", Model.to_cbor e) ])
 let deletion = Model.make ~typ:"system/deletion-marker" (Cbor.Map [])
 
-(* hello + authenticate as [who], carrying [extra] in the authenticate's `included`.
+(* authenticate as [who], carrying [extra] in the authenticate's `included`.
    Answers the authenticate's (status, code) and the token it minted, if any. *)
 let auth ?(extra = []) (p : Peer.t) (who : Identity.t) =
   let conn = Peer.new_conn () in
-  let ex op params =
-    Model.make ~typ:"system/protocol/execute"
-      (Cbor.Map [ (Cbor.Text "request_id", Cbor.Text op); (Cbor.Text "uri", Cbor.Text "system/protocol/connect");
-                  (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
+  let a = Sess.auth_params who in
+  let env =
+    Peer.dispatch p conn
+      { Model.root = Sess.connect_exec "authenticate" a;
+        included = Sess.proof_inc who ~binding:conn.Peer.binding @ inc extra }
   in
-  let hello =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (Peer.random_bytes 32));
-                  u64 "timestamp" (now ()); (Cbor.Text "peer_id", Cbor.Text who.Identity.peer_id) ])
-  in
-  ignore (Peer.dispatch p conn { Model.root = ex "hello" hello; included = [] });
-  let a =
-    Model.make ~typ:"system/protocol/connect/authenticate"
-      (Cbor.Map [ (Cbor.Text "peer_id", Cbor.Text who.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes who.Identity.public_key);
-                  (Cbor.Text "key_type", Cbor.Text "ed25519"); (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-  in
-  let env = Peer.dispatch p conn { Model.root = ex "authenticate" a; included = inc (Identity.sign_entity who a :: who.Identity.peer_entity :: extra) } in
   let token =
     match env with
     | Some env ->

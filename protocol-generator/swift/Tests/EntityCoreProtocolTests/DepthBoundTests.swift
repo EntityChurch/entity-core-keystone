@@ -34,17 +34,15 @@ final class DepthBoundTests: XCTestCase {
 
     let me = try! Identity(seed: Array(repeating: UInt8(0xD1), count: 32))
 
+    /// The probe request: `connect:renew` on the established session (§4.4) — the session's own
+    /// operation, served without author or capability — with an optional deep `xdeep` member in
+    /// its params (renew reads no params).
     func hello(_ rid: String, deep: CBORValue? = nil) throws -> [UInt8] {
-        var fields: [(String, CBORValue)] = [
-            ("peer_id", .text(me.peerID)),
-            ("nonce", .bytes([UInt8](repeating: 0x5a, count: 32))),
-            ("protocols", .array([.text("entity-core/1.0")])),
-            ("timestamp", .uint(1_700_000_000_000)),
-        ]
+        var fields: [(String, CBORValue)] = []
         if let deep { fields.append(("xdeep", deep)) }
-        let params = try Model.make(type: "system/protocol/connect/hello", fields: fields)
+        let params = try Model.make(type: "primitive/any", fields: fields)
         return try Wire.encodeEnvelope(root: try Wire.buildExecute(
-            requestID: rid, uri: "system/protocol/connect", operation: "hello", params: params))
+            requestID: rid, uri: "system/protocol/connect", operation: "renew", params: params))
     }
 
     /// `k` nested arrays, innermost holding a scalar (`leaf`) or empty.
@@ -58,11 +56,11 @@ final class DepthBoundTests: XCTestCase {
         return v
     }
 
-    /// A hello envelope `{root, xdeep}` — the envelope is level 1, so `xdeep` of `k`
+    /// A probe envelope `{root, xdeep}` — the envelope is level 1, so `xdeep` of `k`
     /// containers makes a frame of total depth `k + 1`. Keys in ECF order (root < xdeep).
     func envelopeDeep(_ rid: String, _ deepBytes: [UInt8]) throws -> [UInt8] {
         let env = try hello(rid)
-        XCTAssertEqual(env[0], 0xa1, "a hello envelope is a one-key map")
+        XCTAssertEqual(env[0], 0xa1, "a probe envelope is a one-key map")
         let rootKey = try CBOR.encode(.text("root"))
         XCTAssertEqual(Array(env[1..<1 + rootKey.count]), rootKey)
         return [0xa2] + env.dropFirst() + (try CBOR.encode(.text("xdeep"))) + deepBytes
@@ -79,11 +77,11 @@ final class DepthBoundTests: XCTestCase {
         return "\(f.status.map(String.init) ?? "-") \(f.code ?? "") rid=\(f.requestID)"
     }
 
-    /// Write `frame` on a fresh connection, read the answer, then (when `followUp`) send a
-    /// canonical hello on the SAME connection and require it served 200.
-    func drive(_ port: UInt16, _ what: String, _ frame: [UInt8], wantCode: String?, rid: String,
+    /// Write `frame` on a fresh established session, read the answer, then (when refused) send
+    /// a canonical probe on the SAME session and require it served 200.
+    func drive(_ port: UInt16, _ pid: String, _ what: String, _ frame: [UInt8], wantCode: String?, rid: String,
                failures: inout [String]) async throws {
-        let s = try Listener.dial(port: port)
+        let s = try await dialSession(port: port, as: me, expecting: pid)
         defer { s.close() }
         let wrote = await onBlockingThread { s.writeFrame(frame) }
         let a = try? await readRemote(s, within: 30, what)
@@ -102,11 +100,11 @@ final class DepthBoundTests: XCTestCase {
         if !ok { failures.append("\(what): \(show(a)) — want \(wantCode.map { "400 " + $0 } ?? "200 rid=" + rid)") }
     }
 
-    func withServer(_ body: (UInt16) async throws -> Void) async throws {
+    func withServer(_ body: (UInt16, String) async throws -> Void) async throws {
         let p = try await Peer(seed: Array(repeating: 0xD0, count: 32))
         let server = try Server(peer: p, port: 0)
         await server.start()
-        try await body(await server.port)
+        try await body(await server.port, await p.localPeerID)
         await server.stop()
     }
 
@@ -117,12 +115,12 @@ final class DepthBoundTests: XCTestCase {
     func testQ7PositiveControlAtTheBound() async throws {
         XCTAssertEqual(CBOR.maxReceivedDepth, 64, "the declared default")
         var failures: [String] = []
-        try await withServer { port in
+        try await withServer { port, pid in
             for leaf in [true, false] {
-                try await drive(port, "envelope depth 64 (leaf \(leaf))",
+                try await drive(port, pid, "envelope depth 64 (leaf \(leaf))",
                                 try envelopeDeep("q7-e64-\(leaf)", nest(63, leaf: leaf)),
                                 wantCode: nil, rid: "q7-e64-\(leaf)", failures: &failures)
-                try await drive(port, "params depth 64 (leaf \(leaf))",
+                try await drive(port, pid, "params depth 64 (leaf \(leaf))",
                                 try paramsDeep("q7-p64-\(leaf)", total: 64, leaf: leaf),
                                 wantCode: nil, rid: "q7-p64-\(leaf)", failures: &failures)
             }
@@ -134,7 +132,7 @@ final class DepthBoundTests: XCTestCase {
         await server.start()
         let port = await server.port
         let id = me
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: id) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: id) }
         let grant: CBORValue = .textMap([
             ("handlers", .textMap([("include", .array([.text("system/tree")])), ("exclude", .array([.text("system/tree/x")]))])),
             ("operations", .textMap([("include", .array([.text("get")]))])),
@@ -155,18 +153,18 @@ final class DepthBoundTests: XCTestCase {
     // PLANT N1. One past the bound → 400 invalid_request, and the connection is kept.
     func testQ7BoundPlusOneIsInvalidRequest() async throws {
         var failures: [String] = []
-        try await withServer { port in
+        try await withServer { port, pid in
             for leaf in [true, false] {
-                try await drive(port, "envelope depth 65 (leaf \(leaf))",
+                try await drive(port, pid, "envelope depth 65 (leaf \(leaf))",
                                 try envelopeDeep("q7-e65-\(leaf)", nest(64, leaf: leaf)),
                                 wantCode: "invalid_request", rid: "", failures: &failures)
-                try await drive(port, "params depth 65 (leaf \(leaf))",
+                try await drive(port, pid, "params depth 65 (leaf \(leaf))",
                                 try paramsDeep("q7-p65-\(leaf)", total: 65, leaf: leaf),
                                 wantCode: "invalid_request", rid: "", failures: &failures)
             }
             // 65 TAG heads: a tag is a level too; the depth bound answers before the tag
             // policy, because pass 1 (well-formedness) runs first.
-            try await drive(port, "envelope: 64 tags around 0",
+            try await drive(port, pid, "envelope: 64 tags around 0",
                             try envelopeDeep("q7-t", [UInt8](repeating: 0xc0, count: 64) + [0x00]),
                             wantCode: "invalid_request", rid: "", failures: &failures)
         }
@@ -176,10 +174,10 @@ final class DepthBoundTests: XCTestCase {
     // PLANT N1. The 20 000-deep nest (C-1).
     func testQ7TwentyThousandDeepNestIsRefusedAndThePeerSurvives() async throws {
         var failures: [String] = []
-        try await withServer { port in
-            try await drive(port, "bare 20 000-deep nest", nest(20_000, leaf: true),
+        try await withServer { port, pid in
+            try await drive(port, pid, "bare 20 000-deep nest", nest(20_000, leaf: true),
                             wantCode: "invalid_request", rid: "", failures: &failures)
-            try await drive(port, "envelope xdeep 20 000-deep", try envelopeDeep("q7-20k", nest(20_000, leaf: true)),
+            try await drive(port, pid, "envelope xdeep 20 000-deep", try envelopeDeep("q7-20k", nest(20_000, leaf: true)),
                             wantCode: "invalid_request", rid: "", failures: &failures)
         }
         XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
@@ -188,8 +186,8 @@ final class DepthBoundTests: XCTestCase {
     // PLANTS N1, N2. A ~16 MiB nest — admitted by the 64 MiB frame limit — reaches every walk.
     func testQ7SixteenMiBNestIsRefusedAndThePeerSurvives() async throws {
         var failures: [String] = []
-        try await withServer { port in
-            try await drive(port, "envelope xdeep ~16 MiB nest",
+        try await withServer { port, pid in
+            try await drive(port, pid, "envelope xdeep ~16 MiB nest",
                             try envelopeDeep("q7-16m", nest(16 * 1024 * 1024 - 512, leaf: true)),
                             wantCode: "invalid_request", rid: "", failures: &failures)
         }

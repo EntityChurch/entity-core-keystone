@@ -5,13 +5,12 @@
    bytes that do NOT decode stay 400 invalid_request; a correlated coded frame
    wherever the request_id survives, and the stream stays synchronized.
 
-   DRIVEN OVER A REAL SOCKET: the peer is [Peer.create] behind [Transport.listen] +
+   DRIVEN OVER A REAL SESSION: the peer is [Peer.create] behind [Transport.listen] +
    [Transport.accept_loop] on 127.0.0.1 -- the same listener bin/host.ml runs -- and
-   each frame is written raw to a fresh TCP connection and the coded response read
-   back. So the transport/admission path a frame actually takes is what answers, not
-   the decoder function alone. The base frame is a valid `hello` EXECUTE (admitted
-   pre-authentication: the control row answers 200). After each refusal the SAME
-   connection is sent a canonical hello, which must be served (200, its own id): the
+   each frame is written raw (as DATA) on a fresh authenticated session and the coded
+   response read back. The base frame is a valid `connect:renew` EXECUTE (the session's
+   own operation, no author: the control row answers 200). After each refusal the SAME
+   session is sent a canonical renew, which must be served (200, its own id): the
    stream stayed synchronized.
 
    This module uses only APIs that existed BEFORE the sweep, so the identical harness
@@ -69,7 +68,7 @@ let me = Identity.of_seed (String.make 32 '\xc1')
 let inc_entity =
   Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "zz", Cbor.Text "rx-included"); (Cbor.Text "a", Cbor.Uint 1L) ])
 
-(* The base frame: a valid hello EXECUTE with request_id [rid]. `xfloat` (1.5),
+(* The base frame: a valid connect:renew EXECUTE with request_id [rid]. `xfloat` (1.5),
    `xint` (5) and `xnan` (NaN) are unknown params fields -- MUST-ignore -- that give
    the float, NaN and small-integer members a unique splice site inside `data`; the
    NaN row splices one NaN for another so the content_hash still verifies and the
@@ -77,10 +76,10 @@ let inc_entity =
    position. Fixed values: frames are compared byte-for-byte. *)
 let hello_payload rid =
   let params =
-    Model.make ~typ:"system/protocol/connect/hello"
+    Model.make ~typ:"primitive/any"
       (Cbor.Map
          [ (Cbor.Text "peer_id", Cbor.Text me.Identity.peer_id);
-           (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x5a'));
+           (Cbor.Text "blob", Cbor.Bytes (String.make 32 '\x5a'));
            (Cbor.Text "protocols", Cbor.Array [ Cbor.Text "entity-core/1.0" ]);
            (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L);
            (Cbor.Text "xfloat", Cbor.Float 1.5);
@@ -92,7 +91,7 @@ let hello_payload rid =
       (Cbor.Map
          [ (Cbor.Text "request_id", Cbor.Text rid);
            (Cbor.Text "uri", Cbor.Text "system/protocol/connect");
-           (Cbor.Text "operation", Cbor.Text "hello");
+           (Cbor.Text "operation", Cbor.Text "renew");
            (Cbor.Text "params", Model.to_cbor params) ])
   in
   Wire.frame_of_envelope { Model.root; included = [ (inc_entity.Model.hash, inc_entity) ] }
@@ -155,8 +154,8 @@ let cases () : case list =
     c "keys out of order" "entity wrapper (root reversed)" "rx-ord-w" (mutate "rx-ord-w" (fun env -> map_set env "root" (fun r -> rev r List.rev))) "non_canonical_ecf";
     c "keys out of order" "envelope (top map reversed)" "rx-ord-t" (mutate "rx-ord-t" (fun env -> rev env List.rev)) "non_canonical_ecf";
     (* duplicate map key *)
-    c "duplicate key" "data (params.data nonce twice)" "rx-dup-d"
-      (mutate "rx-dup-d" (params_data (fun d -> rev d (fun kvs -> kvs @ [ (Cbor.Text "nonce", map_find d "nonce") ]))))
+    c "duplicate key" "data (params.data blob twice)" "rx-dup-d"
+      (mutate "rx-dup-d" (params_data (fun d -> rev d (fun kvs -> kvs @ [ (Cbor.Text "blob", map_find d "blob") ]))))
       "non_canonical_ecf";
     c "duplicate key" "envelope (request_id twice)" "rx-dup-e"
       (mutate "rx-dup-e" (root_data (fun d -> rev d (fun kvs -> kvs @ [ (Cbor.Text "request_id", Cbor.Text "rx-dup-e") ]))))
@@ -176,46 +175,31 @@ let cases () : case list =
     c "simple(16) f0 (unsure: non-canonical)" "data (xint -> f0)" "rx-smp-d"
       (splice (b "rx-smp-d") xint (enc (Cbor.Text "xint") ^ "\xf0")) "non_canonical_ecf" ]
 
-(* ── the socket side ──────────────────────────────────────────────────────── *)
+(* ── the session side ─────────────────────────────────────────────────── *)
 
-let serve () =
-  let p = Peer.create ~seed:(String.make 32 '\xc0') ~open_grants:false () in
-  let sock, port = Transport.listen ~port:0 in
-  let _ : Thread.t = Thread.create (fun () -> Transport.accept_loop p sock) () in
+let served_peers : (int, string) Hashtbl.t = Hashtbl.create 8
+
+let serve ?conformance () =
+  let p, port = Sess.serve ?conformance () in
+  Hashtbl.replace served_peers port p.Peer.local_peer;
   (p, port)
 
-let dial port =
-  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
-  Unix.setsockopt_float fd Unix.SO_RCVTIMEO 3.0;
-  fd
+(* A fresh session to the peer [serve] started at [port], authenticated as [me]. *)
+let dial ?(who = me) port = Sess.connect_as ~port ~expect:(Hashtbl.find served_peers port) who
 
 type answer = { got : bool; status : int; acode : string; arid : string }
 
 let show a = if not a.got then "NO FRAME" else Printf.sprintf "%d %s rid=%s" a.status a.acode a.arid
 
-let send fd payload : answer =
-  let n = String.length payload in
-  let frame = String.init 4 (fun i -> Char.chr ((n lsr (8 * (3 - i))) land 0xff)) ^ payload in
-  match ignore (Unix.write_substring fd frame 0 (String.length frame)) with
+let send (c : Sess.client) payload : answer =
+  match Sess.send_payload c payload with
   | exception _ -> { got = false; status = 0; acode = ""; arid = "" }
   | () -> (
-      match Wire.read_frame fd with
-      | exception _ -> { got = false; status = 0; acode = ""; arid = "" }
-      | resp -> (
-          match Wire.envelope_of_frame resp with
-          | exception _ -> { got = true; status = 0; acode = "UNDECODABLE RESPONSE"; arid = "" }
-          | env ->
-              let st = Int64.to_int (Option.value ~default:0L (Model.uint_field env.Model.root "status")) in
-              let code =
-                if st = 200 then ""
-                else
-                  match Model.field env.Model.root "result" with
-                  | Some r -> ( match Model.map_get (Option.value ~default:Cbor.Null (Model.map_get r "data")) "code" with
-                      | Some (Cbor.Text c) -> c | _ -> "")
-                  | None -> ""
-              in
-              { got = true; status = st; acode = code; arid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") }))
+      match Sess.next c with
+      | `Env env ->
+          let st, code = Sess.answer_of env in
+          { got = true; status = st; acode = code; arid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") }
+      | _ -> { got = false; status = 0; acode = ""; arid = "" })
 
 let table = Sys.getenv_opt "RX_TABLE" = Some "1"
 
@@ -240,7 +224,7 @@ let r_x_wire ~check =
           (show b, ok && b.got && b.status = 200 && b.arid = "rx-after")
       in
       if table then Printf.printf "| %-38s | %-36s | %-42s | after: %s\n%!" c.member c.position (show a) after;
-      (try Unix.close fd with _ -> ());
+      Sess.close fd;
       check
         (Printf.sprintf "R-x wire: %s @ %s -> %s%s, then the stream serves" c.member c.position
            (if c.code = "" then "200" else "400 " ^ c.code)

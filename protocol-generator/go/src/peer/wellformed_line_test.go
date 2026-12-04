@@ -29,7 +29,6 @@ package peer
 
 import (
 	"errors"
-	"net"
 	"testing"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -84,8 +83,8 @@ func q6Rows(t *testing.T) []q6Row {
 		return rawEnc(t, v)
 	}
 	nc("keys out of order (params.data reversed)", "q6-ord", mut("q6-ord", func(d *cbor.Value) { d.Map = reversed(d.Map) }))
-	nc("duplicate keys (params.data nonce twice)", "q6-dup", mut("q6-dup", func(d *cbor.Value) {
-		d.Map = append(d.Map, cbor.Entry("nonce", *mapAt(t, d, "nonce")))
+	nc("duplicate keys (params.data xbytes twice)", "q6-dup", mut("q6-dup", func(d *cbor.Value) {
+		d.Map = append(d.Map, cbor.Entry("xbytes", *mapAt(t, d, "xbytes")))
 	}))
 	nc("invalid UTF-8 in a text string (61 ff)", "q6-utf", at("q6-utf", 0x61, 0xff))
 	nc("invalid UTF-8, overlong (62 c0 80)", "q6-utf2", at("q6-utf2", 0x62, 0xc0, 0x80))
@@ -110,14 +109,14 @@ func TestQ6WellFormednessLine(t *testing.T) {
 	defer ln.Close()
 	// control: the base frame is admitted
 	{
-		c, _ := net.Dial("tcp", ln.Addr().String())
+		c, _ := wireTo(t, ln)
 		if a := rxSend(t, c, rxHello(t, "q6-ok")); !a.got || a.status != 200 {
 			t.Fatalf("control hello answered %s", a)
 		}
 		c.Close()
 	}
 	for _, r := range q6Rows(t) {
-		c, err := net.Dial("tcp", ln.Addr().String())
+		c, err := wireTo(t, ln)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -33,7 +33,7 @@ import EntityCore.Capability (Verdict (..), checkPathPermission, verifyCapabilit
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), dispatch)
+import EntityCore.Peer (Peer (..))
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
 import PeerHarness
@@ -102,7 +102,7 @@ callBy h by cap extra rel op params = do
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
           ++ [(entHash e, e) | e <- extra]
-  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
+  menv <- dispatchAuthored (hPeer h) (Envelope exec included)
   pure $ case menv of
     Nothing -> Reply (-1) Nothing Nothing
     Just env ->

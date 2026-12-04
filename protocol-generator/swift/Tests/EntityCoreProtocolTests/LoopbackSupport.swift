@@ -59,8 +59,9 @@ struct RemoteFrame: Sendable {
     let code: String?
 }
 
-/// Read one frame from the raw remote end, bounded. `nil` is the connection closing.
-func readRemote(_ s: Socket, within seconds: Double, _ what: String) async throws -> RemoteFrame? {
+/// Read one frame from the remote end of a session, bounded. `nil` is the session ending
+/// (CLOSE, the transport's end, or a failure).
+func readRemote(_ s: SessionChannel, within seconds: Double, _ what: String) async throws -> RemoteFrame? {
     try await bounded(seconds, what) {
         let r = await onBlockingThread { s.readFrame() }
         guard case let .frame(bytes) = r else { return nil }
@@ -98,21 +99,18 @@ final class ReentryFixture: @unchecked Sendable {
     let client = try! Identity(seed: Array(repeating: UInt8(0xC2), count: 32))
     let peer: Peer
     let conn: Connection
-    let remote: Socket
+    let remote: SessionChannel
 
     init() async throws {
         peer = try await Peer(seed: Array(repeating: 0xC1, count: 32), conformanceHandlers: true)
-        let (a, b) = socketPair()
-        conn = Connection(socket: a, peer: peer, connID: 900)
-        remote = b
-        await conn.start()
-        // Q-R R8 (2026-10-03): the client completes the handshake first, as a real caller
-        // does — a signed dispatch-outbound on a never-handshaken connection is now 401.
-        let st = try await rawHandshake(remote, as: client)
-        XCTAssertEqual(st, 200, "precondition: the fixture client's handshake")
+        let (c, r) = try await responderSession(peer: peer, connID: 900)
+        conn = c
+        remote = r
+        let st = try await rawAuthenticate(remote, as: client)
+        XCTAssertEqual(st, 200, "precondition: the fixture client's authenticate")
     }
 
-    func close() async { await conn.close(); remote.close() }
+    func close() async { await conn.abort(); remote.close() }
 
     func requestDispatchOutbound(_ id: String, deadlineMs: CBORValue? = nil) throws -> [UInt8] {
         let cap = try Model.make(type: "system/capability/token", data: .textMap([
@@ -142,7 +140,8 @@ final class ReentryFixture: @unchecked Sendable {
         let exec = try Wire.buildExecute(requestID: id, uri: "/" + local.peerID + "/system/validate/dispatch-outbound",
                                          operation: "dispatch",
                                          params: try Model.make(type: "primitive/any", data: .textMap(fields)),
-                                         author: client.identityHash, capability: cap.hash)
+                                         author: client.identityHash, capability: cap.hash,
+                                         audience: local.peerID)
         return try Wire.encodeEnvelope(root: exec, included: [
             try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
             try local.signatureEntity(target: cap.hash), local.peerEntity])
@@ -156,68 +155,138 @@ final class ReentryFixture: @unchecked Sendable {
     }
 }
 
-/// §4.1 legs 1–2 written RAW on a dialed socket (or the remote end of a socketpair): hello,
-/// then authenticate signed by `id`. Returns the authenticate status (0: no answer). The
-/// Q-R R8 rule (a non-connect EXECUTE before the handshake is 401) makes this the
-/// precondition of every raw-socket test that sends a signed request and expects it served.
-func rawHandshake(_ s: Socket, as id: Identity) async throws -> UInt64 {
-    func roundTrip(_ bytes: [UInt8], _ what: String) async throws -> Envelope? {
-        _ = await onBlockingThread { s.writeFrame(bytes) }
-        return try await bounded(10, what) {
-            let r = await onBlockingThread { s.readFrame() }
-            guard case let .frame(b) = r else { return nil }
-            return try Wire.decodeEnvelope(b)
-        }
+/// One frame read on a session channel, BOUNDED: a read the code under test never satisfies
+/// fails the test by name instead of hanging the suite.
+func readFrameBounded(_ ch: SessionChannel, _ what: String, within seconds: Double = 10) async throws -> ChannelRead {
+    try await bounded(seconds, what) { await onBlockingThread { ch.readFrame() } }
+}
+
+/// The key exchange over a socketpair: the responder's side on `a`, the initiator's on `b`,
+/// run concurrently. Both channels are returned with the transport ciphers in place.
+func sessionPair(entropy: SessionEntropy = .system) async throws -> (responder: SessionChannel, initiator: SessionChannel) {
+    let (a, b) = socketPair()
+    async let r: SessionChannel? = onBlockingThread { SessionChannel.respond(a, budget: ByteBudget(), entropy: entropy) }
+    let i = try await onBlockingThread { () -> Result<SessionChannel, Error> in
+        Result { try SessionChannel.initiate(b, entropy: entropy) }
+    }.get()
+    guard let resp = await r else { throw SessionError.handshakeFailed("responder") }
+    return (resp, i)
+}
+
+/// A peer's RESPONDER session on one end of a socketpair, exactly as `Server.serve` runs it —
+/// key exchange, `openSession`, the first frame, then the `Connection` — and the test's
+/// INITIATOR channel on the other end, with the first frame already read and checked (§4.7).
+func responderSession(peer: Peer, connID: Int) async throws -> (Connection, SessionChannel) {
+    let (resp, ini) = try await sessionPair()
+    await peer.openSession(connID, binding: resp.binding, role: .responder)
+    let first = try await peer.responderFirstFrame(binding: resp.binding)
+    XCTAssertTrue(resp.writeFrame(first), "precondition: the first frame was written")
+    let conn = Connection(channel: resp, peer: peer, connID: connID, role: .responder)
+    await conn.start()
+    guard case let .frame(fb) = await onBlockingThread({ ini.readFrame() }) else {
+        throw SessionError.handshakeFailed("no first frame")
     }
-    let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
-        ("peer_id", .text(id.peerID)),
-        ("nonce", .bytes([UInt8](repeating: 5, count: 32))),
-        ("protocols", .array([.text("entity-core/1.0")])),
-        ("timestamp", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
-        ("hash_formats", .array([.text("ecfv1-sha256")])),
-        ("key_types", .array([.text("ed25519")])),
-    ])
-    let hx = try Wire.buildExecute(requestID: "raw-hello", uri: "system/protocol/connect", operation: "hello", params: hello)
-    guard let hr = try await roundTrip(try Wire.encodeEnvelope(root: hx), "raw hello"),
-          let nonce = hr.root.data.mapValue("result")?.mapValue("data")?.bytesAt("nonce") else { return 0 }
-    let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: [
+    let env = try Wire.decodeEnvelope(fb)
+    let pid = await peer.localPeerID
+    XCTAssertNil(PeerClient.firstFrameDefect(env, expecting: pid, binding: ini.binding),
+                 "precondition: the responder's first frame authenticates")
+    return (conn, ini)
+}
+
+/// The INITIATOR's `authenticate` params for `id` (§3.8), every declared member present.
+func authenticateParams(_ id: Identity, extra: [(String, CBORValue)] = [],
+                        drop: Set<String> = []) throws -> BuiltEntity {
+    var fields: [(String, CBORValue)] = [
         ("peer_id", .text(id.peerID)), ("public_key", .bytes(id.publicKey)),
-        ("key_type", .text("ed25519")), ("nonce", .bytes(nonce)),
-    ])
-    let ax = try Wire.buildExecute(requestID: "raw-auth", uri: "system/protocol/connect", operation: "authenticate", params: auth)
-    let ar = try await roundTrip(try Wire.encodeEnvelope(root: ax, included: [
-        try id.signatureEntity(target: auth.hash), id.peerEntity]), "raw authenticate")
-    return ar?.root.data.uintAt("status") ?? 0
+        ("key_type", .text("ed25519")), ("protocols", .array([.text("entity-core/1.0")])),
+        ("timestamp", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
+        ("hash_formats", .array([.text("ecfv1-sha256")])), ("key_types", .array([.text("ed25519")])),
+    ].filter { !drop.contains($0.0) }
+    for (k, v) in extra {
+        fields.removeAll { $0.0 == k }
+        fields.append((k, v))
+    }
+    return try Model.make(type: "system/protocol/connect/authenticate", fields: fields)
+}
+
+/// An `authenticate` envelope (§4.6): no author, no capability; `included` the signer's
+/// `system/peer`, its `session-proof` and the signature over the proof. Every part can be
+/// varied by a test.
+func authenticateEnvelope(_ id: Identity, binding: [UInt8], requestID: String = "raw-auth",
+                          params: BuiltEntity? = nil, role: String = "initiator", proofPeerID: String? = nil,
+                          signer: Identity? = nil, includeSignature: Bool = true,
+                          includeProof: Bool = true, extra: [BuiltEntity] = []) throws -> [UInt8] {
+    let p = try params ?? authenticateParams(id)
+    let proof = try Peer.sessionProof(role: role, peerID: proofPeerID ?? id.peerID, binding: binding)
+    var inc: [BuiltEntity] = [id.peerEntity]
+    if includeProof { inc.append(proof) }
+    if includeSignature { inc.append(try (signer ?? id).signatureEntity(target: proof.hash)) }
+    if let s = signer, !s.peerEntity.hash.elementsEqual(id.peerEntity.hash) { inc.append(s.peerEntity) }
+    var seen = Set<HashKey>()
+    inc = (inc + extra).filter { seen.insert(HashKey($0.hash)).inserted }
+    let x = try Wire.buildExecute(requestID: requestID, uri: "system/protocol/connect", operation: "authenticate", params: p)
+    return try Wire.encodeEnvelope(root: x, included: inc)
+}
+
+/// §4.6 written RAW on the initiator's channel: `authenticate` as `id`, bound to the
+/// channel's own `h`. Returns the response status (0: no answer).
+func rawAuthenticate(_ s: SessionChannel, as id: Identity) async throws -> UInt64 {
+    let bytes = try authenticateEnvelope(id, binding: s.binding)
+    _ = await onBlockingThread { s.writeFrame(bytes) }
+    let r = try await readRemote(s, within: 10, "raw authenticate")
+    return r?.status ?? 0
+}
+
+/// Dial a `Server` and run the key exchange, then read and check the first frame (§4.7) — the
+/// session is NOT established: nothing has authenticated the initiator.
+func dialUnauthenticated(port: UInt16, expecting peerID: String) async throws -> SessionChannel {
+    let sock = try Listener.tcpConnect(port: port)
+    let ch = try await onBlockingThread { () -> Result<SessionChannel, Error> in
+        Result { try SessionChannel.initiate(sock) }
+    }.get()
+    let first = try await bounded(10, "first frame") { await onBlockingThread { ch.readFrame() } }
+    guard case let .frame(fb) = first else { throw SessionError.handshakeFailed("no first frame") }
+    XCTAssertNil(PeerClient.firstFrameDefect(try Wire.decodeEnvelope(fb), expecting: peerID, binding: ch.binding))
+    return ch
+}
+
+/// Dial a `Server` and establish a session as `id`, RAW: key exchange, first frame (§4.7),
+/// `authenticate` (§4.6). The returned channel is the initiator's, established.
+func dialSession(port: UInt16, as id: Identity, expecting peerID: String) async throws -> SessionChannel {
+    let sock = try Listener.tcpConnect(port: port)
+    let ch = try await onBlockingThread { () -> Result<SessionChannel, Error> in
+        Result { try SessionChannel.initiate(sock) }
+    }.get()
+    let first = try await bounded(10, "first frame") { await onBlockingThread { ch.readFrame() } }
+    guard case let .frame(fb) = first else { throw SessionError.handshakeFailed("no first frame") }
+    XCTAssertNil(PeerClient.firstFrameDefect(try Wire.decodeEnvelope(fb), expecting: peerID, binding: ch.binding))
+    let st = try await rawAuthenticate(ch, as: id)
+    XCTAssertEqual(st, 200, "precondition: authenticate as \(id.peerID)")
+    return ch
 }
 
 extension Peer {
-    /// `dispatch` on a connection that has completed §4.1 legs 1–2 as `id` — the
-    /// handshake is run through `dispatch` itself, once per connection. Q-R R8
-    /// (2026-10-03) refuses a non-connect EXECUTE on a never-handshaken connection 401;
-    /// every in-process row below that dispatched a signed request on a bare `connID`
-    /// and expected it AUTHORIZED was asserting that defect as a precondition. They now
-    /// establish first, as a real caller does; what each one measures is unchanged.
+    /// Open session `connID` with a fresh binding (as a key exchange would) and run
+    /// `authenticate` as `id` through `dispatch` (`extra` rides in its `included`).
+    func authenticateSession(_ connID: Int, as id: Identity, extra: [BuiltEntity] = [],
+                             params: BuiltEntity? = nil) async throws -> DispatchResult {
+        let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
+        openSession(connID, binding: h, role: .responder)
+        return await dispatch(try Wire.decodeEnvelope(try authenticateEnvelope(id, binding: h, requestID: "est-auth",
+                                                                                params: params, extra: extra)),
+                              connID: connID, outbound: nil)
+    }
+
+    /// `dispatch` on a session that has completed §4.1 as `id`: a session is opened with a
+    /// fresh binding (as a key exchange would), and `authenticate` is run through `dispatch`
+    /// itself, once per session. What each in-process row measures is unchanged.
     func dispatchEstablished(_ env: Envelope, connID: Int = 1, as id: Identity) async throws -> DispatchResult {
         if !session(connID).established {
-            let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
-                ("peer_id", .text(id.peerID)), ("nonce", .bytes([UInt8](repeating: 9, count: 32))),
-                ("protocols", .array([.text("entity-core/1.0")])),
-                ("timestamp", .uint(UInt64(Date().timeIntervalSince1970 * 1000))),
-                ("hash_formats", .array([.text("ecfv1-sha256")])), ("key_types", .array([.text("ed25519")])),
-            ])
-            let hx = try Wire.buildExecute(requestID: "est-hello", uri: "system/protocol/connect", operation: "hello", params: hello)
-            let hr = await dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: hx)), connID: connID, outbound: nil)
-            guard let nonce = hr.response.entity.data.mapValue("result")?.mapValue("data")?.bytesAt("nonce") else {
-                XCTFail("precondition: hello as \(id.peerID) was not answered with a nonce"); return hr
-            }
-            let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: [
-                ("peer_id", .text(id.peerID)), ("public_key", .bytes(id.publicKey)),
-                ("key_type", .text("ed25519")), ("nonce", .bytes(nonce)),
-            ])
-            let ax = try Wire.buildExecute(requestID: "est-auth", uri: "system/protocol/connect", operation: "authenticate", params: auth)
-            let ar = await dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: ax, included: [
-                try id.signatureEntity(target: auth.hash), id.peerEntity])), connID: connID, outbound: nil)
-            XCTAssertEqual(ar.response.entity.data.uintAt("status"), 200, "precondition: the handshake as \(id.peerID)")
+            let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
+            openSession(connID, binding: h, role: .responder)
+            let ar = await dispatch(try Wire.decodeEnvelope(try authenticateEnvelope(id, binding: h, requestID: "est-auth")),
+                                    connID: connID, outbound: nil)
+            XCTAssertEqual(ar.response.entity.data.uintAt("status"), 200, "precondition: authenticate as \(id.peerID)")
         }
         return await dispatch(env, connID: connID, outbound: nil)
     }

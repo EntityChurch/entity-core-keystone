@@ -26,7 +26,7 @@ vectorsPath :: FilePath
 vectorsPath = "../shared/test-vectors/type-registry/type-registry-vectors.cbor"
 
 spec :: Spec
-spec = describe "A-HS-009: §9.5 53-type registry render byte-diff" $ do
+spec = describe "A-HS-009: §9.5 54-type registry render byte-diff" $ do
   raw <- runIO (BS.readFile vectorsPath)
   let parsed = do
         root <- either (Left . show) Right (decode raw)
@@ -37,19 +37,19 @@ spec = describe "A-HS-009: §9.5 53-type registry render byte-diff" $ do
     Left e -> it "loads the vector set" $ expectationFailure e
     Right rows -> do
       let want = Map.fromList rows
-      it "rendered exactly 53 core types" $
-        coreTypeCount `shouldBe` (53 :: Int)
+      it "rendered exactly 54 core types (the §9.5 floor at type system 4.7)" $
+        coreTypeCount `shouldBe` (54 :: Int)
       forM_ allTypes $ \td ->
         let e = makeEntity "system/type" (typeDefData td)
             -- entHash = 0x00 format byte ‖ 32-byte SHA-256 digest; the
             -- vector carries the bare digest after the "ecf-sha256:" prefix.
             gotHex = hexOf (BS.drop 1 (entHash e))
          in case lookup (tdName td) aheadOfCorpus of
-              -- A DECLARED divergence, pinned both ways: not the corpus's bytes, and
-              -- exactly the bytes this peer chose.
+              -- A DECLARED divergence, pinned both ways: not the corpus's bytes (or
+              -- absent from it), and exactly the bytes this peer chose.
               Just (corpusHex, oursHex) ->
                 it (T.unpack (tdName td) ++ " is AHEAD of the Go vector, by a pinned hash") $ do
-                  Map.lookup (tdName td) want `shouldBe` Just corpusHex
+                  Map.lookup (tdName td) want `shouldBe` corpusHex
                   gotHex `shouldBe` oursHex
               Nothing ->
                 it (T.unpack (tdName td) ++ " content_hash byte-identical to the Go vector") $
@@ -66,11 +66,23 @@ spec = describe "A-HS-009: §9.5 53-type registry render byte-diff" $ do
 -- the ordinary byte-identical one again. @system/capability/policy-entry@ gains
 -- S-15's optional @expires_at@ and @parent@. The second digest below is THIS PEER'S
 -- RENDER of the revision-14 shape, not a shared corpus vector.
-aheadOfCorpus :: [(Text, (Text, Text))]
+--
+-- The three connect types (core 0.8.3.26 §3.8; type system 4.7 §9.2, §9.3 and the
+-- session-proof paragraph) are THIS PEER'S OWN RENDER of 4.7 — no nonce, hello's
+-- skew_ms, authenticate's declarations and grant, session-proof new (absent from
+-- the corpus). They are diffed against the oracle's at the re-pin.
+aheadOfCorpus :: [(Text, (Maybe Text, Text))]
 aheadOfCorpus =
   [ ( "system/capability/policy-entry"
-    , ("35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482")
+    , (Just "35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482")
     )
+  , ( "system/protocol/connect/authenticate"
+    , (Just "659b825342b5068724c02154fc8c1d3fac35bf2e54d9f9fe0061c057197746b8", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371")
+    )
+  , ( "system/protocol/connect/hello"
+    , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3")
+    )
+  , ("system/protocol/connect/session-proof", (Nothing, "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79"))
   ]
 
 -- | Parse one @{name, content_hash, ...}@ vector row → (name, digest-hex).

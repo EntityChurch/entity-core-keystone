@@ -34,7 +34,6 @@ module Rev56Spec (spec) where
 
 import Control.Monad (forM_)
 import qualified Data.ByteString as BS
-import Data.IORef
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -123,7 +122,8 @@ callOn h conn by cap extra rel op params resource = do
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
           ++ [(entHash e, e) | e <- extra]
-  menv <- dispatch (hPeer h) conn (Envelope exec included)
+  conn' <- onSessionOf h conn by
+  menv <- dispatch (hPeer h) conn' (Envelope exec included)
   pure $ case menv of
     Nothing -> Reply (-1) Nothing Nothing
     Just env ->
@@ -176,38 +176,10 @@ handshake h conn who = handshakeCarrying h conn who []
 -- | 'handshake' whose authenticate also carries @extra@ in its included.
 handshakeCarrying :: H -> Conn -> Identity -> [Entity] -> IO (Int, Maybe Text)
 handshakeCarrying h conn who carried = do
-  let run :: Text -> Entity -> [Entity] -> IO (Int, Maybe Text)
-      run op params extra = do
-        let exec = makeExecute ("c-" <> op) "system/protocol/connect" op params Nothing (idIdentityHash who) (Just BS.empty)
-            inc = (idIdentityHash who, idPeerEntity who) : [(entHash e, e) | e <- extra]
-        menv <- dispatch (hPeer h) conn (Envelope exec inc)
-        pure $ case menv of
-          Nothing -> (-1, Nothing)
-          Just env ->
-            let st = maybe (-1) fromIntegral (uintField (envRoot env) "status")
-                res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
-             in (st, if st == 200 then Nothing else res >>= (`textField` "code"))
-      hello =
-        makeEntity "system/protocol/connect/hello" $
-          VMap
-            [ (VText "peer_id", VText (idPeerId who))
-            , (VText "nonce", VBytes (BS.replicate 32 7))
-            , (VText "protocols", VArray [VText "entity-core/1.0"])
-            , (VText "timestamp", VUInt 1)
-            , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
-            , (VText "key_types", VArray [VText "ed25519"])
-            ]
-  _ <- run "hello" hello []
-  nonce <- maybe BS.empty id <$> readIORef (connIssuedNonce conn)
-  let auth =
-        makeEntity "system/protocol/connect/authenticate" $
-          VMap
-            [ (VText "peer_id", VText (idPeerId who))
-            , (VText "public_key", VBytes (idPublicKey who))
-            , (VText "key_type", VText "ed25519")
-            , (VText "nonce", VBytes nonce)
-            ]
-  run "authenticate" auth (signEntity who auth : carried)
+  env <- handshakeEnvCarrying (hPeer h) conn who carried
+  let st = maybe (-1) fromIntegral (uintField (envRoot env) "status")
+      res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
+  pure (st, if st == 200 then Nothing else res >>= (`textField` "code"))
 
 -- | Owner → client root (echo), client → w, w → v; everything signed.
 data Chain = Chain {_cRoot :: Entity, cLink :: Entity, cLink2 :: Entity, cBundle :: [Entity]}
@@ -234,33 +206,7 @@ treePut h rel e extra =
 handshakeTok :: H -> Identity -> IO (Entity, Entity)
 handshakeTok h who = do
   conn <- newConn
-  let run :: Text -> Entity -> [Entity] -> IO Envelope
-      run op params extra = do
-        let exec = makeExecute ("c-" <> op) "system/protocol/connect" op params Nothing (idIdentityHash who) (Just BS.empty)
-            inc = (idIdentityHash who, idPeerEntity who) : [(entHash e, e) | e <- extra]
-        Just env <- dispatch (hPeer h) conn (Envelope exec inc)
-        pure env
-      hello =
-        makeEntity "system/protocol/connect/hello" $
-          VMap
-            [ (VText "peer_id", VText (idPeerId who))
-            , (VText "nonce", VBytes (BS.replicate 32 7))
-            , (VText "protocols", VArray [VText "entity-core/1.0"])
-            , (VText "timestamp", VUInt 1)
-            , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
-            , (VText "key_types", VArray [VText "ed25519"])
-            ]
-  _ <- run "hello" hello []
-  nonce <- maybe BS.empty id <$> readIORef (connIssuedNonce conn)
-  let auth =
-        makeEntity "system/protocol/connect/authenticate" $
-          VMap
-            [ (VText "peer_id", VText (idPeerId who))
-            , (VText "public_key", VBytes (idPublicKey who))
-            , (VText "key_type", VText "ed25519")
-            , (VText "nonce", VBytes nonce)
-            ]
-  env <- run "authenticate" auth [signEntity who auth]
+  env <- handshakeEnv (hPeer h) conn who
   let toks = [e | (_, e) <- envIncluded env, entType e == "system/capability/token"]
   case toks of
     [t] -> case [e | (_, e) <- envIncluded env, entType e == "system/signature", bytesField e "target" == Just (entHash t)] of
@@ -553,8 +499,7 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: vali
     let authzExpired res = do
           p <- createPeer (BS.replicate 32 0x61) SeedPolicyDebugOpen True
           c0 <- newConn
-          ca <- newConn
-          writeIORef (connEstablished ca) True
+          ca <- connFor (identOf 0x62)
           let h = H p c0 (identOf 0x61) (identOf 0x62) ca
               me = hClient h
           (parent, parentSig) <- handshakeTok h me

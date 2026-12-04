@@ -7,12 +7,12 @@
 // resulting content_hash is the S8 drift target (byte-identical to the Go
 // reference type-registry vectors). C# `CoreTypeRegistry`, TS `core-type-registry`,
 // OCaml `type_defs_data`, Zig `type_defs` all follow this exact shape; Swift
-// renders the same 53 floor types as value-type declarations.
+// renders the same 54 floor types as value-type declarations.
 //
-// SCOPE — core + operational + type-system bootstrap ONLY: the 53 types of the
+// SCOPE — core + operational + type-system bootstrap ONLY: the 54 types of the
 // §9.5 floor. Extension vocabularies (compute/*, content/*, subscription/*, …)
 // are NOT published by a core peer (refined G4 / F17). The oracle's `type_system`
-// category matches the 53 floor as a hard FAIL gate and WARNs (matched-if-present)
+// category matches the 54 floor as a hard FAIL gate and WARNs (matched-if-present)
 // on the non-floor types it also probes.
 //
 // OMIT-EMPTY semantics: an absent/false/zero field drops its key, so the rendered
@@ -111,7 +111,7 @@ public enum TypeRegistry {
     private static let spType = ref("system/type")
     private static let spMultiGranter = ref("system/capability/multi-granter")
 
-    // MARK: the 53 core type definitions
+    // MARK: the 54 core type definitions
     //
     // Faithful port of the cross-blessed C#/TS/OCaml/Zig registry (byte-identical
     // to the Go oracle vectors). Spec home: §9.5 Core Type Floor Manifest.
@@ -162,22 +162,32 @@ public enum TypeRegistry {
             ("target", ref("system/hash")),
         ]),
 
-        // protocol surface (6)
+        // protocol surface (7)
+        // The three connect types are ENTITY-NATIVE-TYPE-SYSTEM 4.7 §9.2–§9.3 / Appendix B
+        // (core 0.8.3.26 §3.8): this peer's own render, not a corpus vector (see
+        // TypeRegistryTests.aheadOfCorpus).
         TypeDef(name: "system/protocol/connect/authenticate", fields: [
-            ("key_type", ref("primitive/string")),
-            ("nonce", ref("primitive/bytes")),
             ("peer_id", ref("system/peer-id")),
             ("public_key", ref("primitive/bytes")),
-        ]),
-        TypeDef(name: "system/protocol/connect/hello", fields: [
+            ("key_type", ref("primitive/string")),
             ("protocols", arrayOf(spString)),
-            ("nonce", ref("primitive/bytes")),
-            ("peer_id", ref("system/peer-id")),
             ("timestamp", ref("primitive/uint")),
-            ("compression", opt(arrayOf(spString))),
-            ("encryption", opt(arrayOf(spString))),
             ("hash_formats", opt(arrayOf(spString))),
             ("key_types", opt(arrayOf(spString))),
+            ("grant", opt(ref("system/capability/grant"))),
+        ]),
+        TypeDef(name: "system/protocol/connect/hello", fields: [
+            ("peer_id", ref("system/peer-id")),
+            ("protocols", arrayOf(spString)),
+            ("timestamp", ref("primitive/uint")),
+            ("hash_formats", opt(arrayOf(spString))),
+            ("key_types", opt(arrayOf(spString))),
+            ("skew_ms", opt(ref("primitive/uint"))),
+        ]),
+        TypeDef(name: "system/protocol/connect/session-proof", fields: [
+            ("role", ref("primitive/string")),
+            ("peer_id", ref("system/peer-id")),
+            ("binding", ref("primitive/bytes")),
         ]),
         TypeDef(name: "system/protocol/error", fields: [
             ("code", ref("primitive/string")),
@@ -386,10 +396,10 @@ public enum TypeRegistry {
         TypeDef(name: "system/deletion-marker"),
     ]
 
-    /// The 53 core-type names (§9.5) — derived from the declarations (single source).
+    /// The 54 core-type names (§9.5) — derived from the declarations (single source).
     public static var coreTypeNames: [String] { allTypes.map { $0.name } }
 
-    /// Number of core types published (53).
+    /// Number of core types published (54).
     public static var coreTypeCount: Int { allTypes.count }
 
     /// Render every core type entity and publish at /{peer}/system/type/{name}.

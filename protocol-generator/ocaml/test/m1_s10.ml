@@ -135,13 +135,14 @@ let s10_store ~check =
   check ("S10m no src/ file other than store.ml calls Store.bind_raw (" ^ String.concat "," offenders ^ ")") (offenders = [])
 
 (* ── S10 through the peer: tree put, a put's carried signatures, register, bootstrap ───────────── *)
-let tree_put_exec ~(by : Identity.t) ~cap_h target_path (e : Model.entity) =
+let tree_put_exec ?(audience = "") ~(by : Identity.t) ~cap_h target_path (e : Model.entity) =
   let params = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "entity", Model.to_cbor e) ]) in
   let exec =
     Model.make ~typ:"system/protocol/execute"
       (Cbor.Map
          [ (Cbor.Text "request_id", Cbor.Text "s10"); (Cbor.Text "uri", Cbor.Text "system/tree");
            (Cbor.Text "operation", Cbor.Text "put"); (Cbor.Text "author", Cbor.Bytes by.Identity.identity_hash);
+           (Cbor.Text "audience", Cbor.Text audience);
            (Cbor.Text "capability", Cbor.Bytes cap_h);
            (Cbor.Text "resource", Cbor.Map [ (Cbor.Text "targets", text_arr [ target_path ]) ]);
            (Cbor.Text "params", Model.to_cbor params) ])
@@ -157,7 +158,7 @@ let s10_peer ~check =
       ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "/*/*" ] ] ()
   in
   let put ?(extra = []) path e =
-    let exec = tree_put_exec ~by:c ~cap_h:cap.Model.hash path e in
+    let exec = tree_put_exec ~audience:p.Peer.local_peer ~by:c ~cap_h:cap.Model.hash path e in
     let esig = Identity.sign_entity c exec in
     M1_rev4.status_code
       (Peer.dispatch p conn
@@ -231,10 +232,10 @@ let y2 ~check =
   check "Y2b Peer_id.parse refuses hash_type 80 00" (raises (fun () -> Peer_id.parse ht_nm));
   check "Y2b ANTECEDENT: the canonical spelling parses" (not (raises (fun () -> Peer_id.parse x.Identity.peer_id)));
   check "Y2b is_canonical is false for key_type 81 00" (not (Peer_id.is_canonical kt_nm));
-  row ~check "Y2c hello.peer_id with key_type 81 00 (oracle: connect_hello_non_minimal_varint_peer_id_invalid_request)"
-    (M1_post24.hello_answer kt_nm) (400, "invalid_request");
-  row ~check "Y2c hello.peer_id with hash_type 80 00" (M1_post24.hello_answer ht_nm) (400, "invalid_request");
-  row ~check "Y2c ANTECEDENT: hello with the canonical spelling" (M1_post24.hello_answer x.Identity.peer_id) (200, "");
+  row ~check "Y2c authenticate.peer_id with key_type 81 00 (structure, step 4)"
+    (M1_post24.decl_answer kt_nm) (400, "invalid_request");
+  row ~check "Y2c authenticate.peer_id with hash_type 80 00" (M1_post24.decl_answer ht_nm) (400, "invalid_request");
+  row ~check "Y2c ANTECEDENT: authenticate with the canonical spelling" (M1_post24.decl_answer M1_post24.auth_me.Identity.peer_id) (200, "");
   row ~check "Y2d authenticate claiming key_type 81 00 (structure, step 4)"
     (M1_post24.auth_answer ~sign:true kt_nm) (400, "invalid_request");
   (* the content_hash format code is a varint too (§7.3): 80 00 is a non-minimal 0 *)

@@ -4,113 +4,10 @@
 
 let max_frame = 16 * 1024 * 1024   (* §1.6 SHOULD bound — 16 MiB *)
 
-(* ── fd read/write of a full frame ────────────────────────────────────────── *)
-
-exception Closed
-
-(* [Frame_too_large] — the length prefix declares more than [max_frame], detected
-   BEFORE the body is buffered (§4.10(a)). Since 0.8.2.25 (N14) the 413 MUST be
-   EMITTED: §4.10(a)'s "SHOULD ... and otherwise MAY close after a best-effort
-   coded frame" became a MUST, because the condition is detected at the prefix with
-   the connection intact and nothing spent. Close-without-frame is no longer
-   licensed. *)
+(* [Frame_too_large] — a frame's 4-byte length prefix declares more than
+   [max_frame], detected BEFORE the body is buffered (§4.10(a)): the 413 is emitted
+   (Session.read_frame answers it as [`Oversize]). *)
 exception Frame_too_large
-
-(* [Truncated_frame] — the stream ended MID-FRAME: a partial length prefix, or a
-   prefix declaring N bytes followed by fewer. §4.11's framing arm names this input
-   explicitly ("un-parseable, truncated or non-canonical CBOR, or a length prefix
-   that never completes") and answers [400 invalid_request].
-
-   IT IS A SEPARATE VALUE FROM [Closed] BECAUSE THE TWO ARE DIFFERENT EVENTS AND
-   [read_exact] COLLAPSED THEM. A clean close at a frame BOUNDARY is an ordinary
-   hangup and is owed nothing; a stream that ends mid-frame is a REFUSAL and is
-   owed a coded frame. Without the distinction, a prefix declaring 100 bytes
-   followed by an immediate close is indistinguishable from an idle disconnect --
-   and it can only be made HERE, where the frame boundary is known. *)
-exception Truncated_frame
-
-(* [~at_boundary] says whether a zero-byte read at offset 0 is a CLEAN close or a
-   truncation. It is true only for the length prefix: once the prefix has been
-   consumed the peer has committed to a frame, so a body that never arrives is a
-   truncation even if not one byte of it was read.
-
-   Passing it explicitly rather than inferring from [off = 0] is the whole point:
-   the inference is right for the prefix and wrong for the body, and getting it
-   wrong reports a mid-frame hangup as an ordinary disconnect. *)
-let read_exact ?(at_boundary = false) (fd : Unix.file_descr) (n : int) : string =
-  let buf = Bytes.create n in
-  let rec loop off =
-    if off = n then Bytes.unsafe_to_string buf
-    else
-      let r = Unix.read fd buf off (n - off) in
-      if r = 0 then (if at_boundary && off = 0 then raise Closed else raise Truncated_frame)
-      else loop (off + r)
-  in
-  loop 0
-
-(* [read_frame_declared fd] is [read_frame] that answers an oversize prefix as a
-   VALUE carrying the DECLARED length instead of raising [Frame_too_large]: an
-   oversize refusal needs that length to resynchronize the stream (R-j, §4.11
-   0.8.2.29) -- the prefix completed, so discarding exactly that many bytes lands on
-   the next frame. Every other failure raises exactly as [read_frame] does. *)
-let read_frame_declared (fd : Unix.file_descr) : [ `Frame of string | `Oversize of int ] =
-  let hdr = read_exact ~at_boundary:true fd 4 in
-  let len =
-    (Char.code hdr.[0] lsl 24) lor (Char.code hdr.[1] lsl 16)
-    lor (Char.code hdr.[2] lsl 8) lor Char.code hdr.[3]
-  in
-  if len < 0 || len > max_frame then `Oversize len
-  else `Frame (read_exact fd len)
-
-let read_frame (fd : Unix.file_descr) : string =
-  match read_frame_declared fd with
-  | `Frame payload -> payload
-  | `Oversize _ -> raise Frame_too_large
-
-(* [discard_exact fd n] STREAMS [n] bytes off [fd] into a fixed 64 KiB buffer and
-   throws them away -- never buffering the declared body, because §4.10(a)'s
-   allocation-safety still binds the frame being refused. A stream that ends first
-   is [Truncated_frame]. *)
-let discard_exact (fd : Unix.file_descr) (n : int) : unit =
-  let buf = Bytes.create 65536 in
-  let rec loop left =
-    if left > 0 then begin
-      let r = Unix.read fd buf 0 (min left (Bytes.length buf)) in
-      if r = 0 then raise Truncated_frame else loop (left - r)
-    end
-  in
-  loop n
-
-(* A write to a connection the remote already reset raises SIGPIPE, whose DEFAULT
-   action kills the whole host -- every connection, not this one. A client that sends
-   two refusable frames and hangs up with SO_LINGER 0 took the peer down in three
-   rounds (R-S1). [Unix.write] has no MSG_NOSIGNAL, so the disposition is the only
-   lever: a DEFAULT one is upgraded to ignore, and the write then fails with EPIPE,
-   which every caller already treats as the connection ending. Checked at every write
-   rather than once at start-up, so nothing that resets the disposition later (an
-   embedder, a test) can reopen it; a handler someone installed on purpose is left
-   alone. *)
-let no_sigpipe_death () =
-  match Sys.signal Sys.sigpipe Sys.Signal_ignore with
-  | Sys.Signal_default | Sys.Signal_ignore -> ()
-  | installed -> Sys.set_signal Sys.sigpipe installed
-
-let write_frame (fd : Unix.file_descr) (payload : string) : unit =
-  no_sigpipe_death ();
-  let len = String.length payload in
-  let hdr = Bytes.create 4 in
-  Bytes.set hdr 0 (Char.chr ((len lsr 24) land 0xff));
-  Bytes.set hdr 1 (Char.chr ((len lsr 16) land 0xff));
-  Bytes.set hdr 2 (Char.chr ((len lsr 8) land 0xff));
-  Bytes.set hdr 3 (Char.chr (len land 0xff));
-  let full = Bytes.to_string hdr ^ payload in
-  let total = String.length full in
-  let rec loop off =
-    if off < total then
-      let w = Unix.write_substring fd full off (total - off) in
-      loop (off + w)
-  in
-  loop 0
 
 (* ── envelope <-> frame ───────────────────────────────────────────────────── *)
 
@@ -153,13 +50,6 @@ let pre_admission_refusal (e : exn) : int * string =
      Named, not left to the default arm, so a refactor of the default cannot move it. *)
   | Cbor.Too_deep -> (400, "invalid_request")
   | _ -> (400, "invalid_request")
-
-(* [is_framing_refusal exn] reports whether a [read_frame] failure is a REFUSAL
-   owed a coded frame (§4.11) rather than an ordinary end of connection. A closed
-   or reset socket is not a refusal of anything and there is nobody left to
-   answer. *)
-let is_framing_refusal (e : exn) : bool =
-  match e with Frame_too_large | Truncated_frame -> true | _ -> false
 
 (* [salvage_request_id payload] recovers ONLY the [request_id] from a frame the
    decoder rejected, so the rejection can be delivered as a CORRELATED response
@@ -218,8 +108,11 @@ let make_response ~(request_id : string) ~(status : int) ~(result : Model.entity
    is nothing to name. An empty string would NOT do — that is a present field holding
    a hash that resolves to nothing, which §5.2 reads as an unresolvable capability
    rather than as its absence. *)
+(* [audience] names the peer the request is for, required with [author] (§3.2,
+   0.8.3.26): inside the signed entity, so the request is valid at no other peer. *)
 let make_execute ~(request_id : string) ~(uri : string) ~(operation : string)
-    ~(params : Model.entity) ?(resource : Cbor.t option) ~(author : string) ?(capability : string option) () : Model.entity =
+    ~(params : Model.entity) ?(resource : Cbor.t option) ~(author : string) ?(audience : string option)
+    ?(capability : string option) () : Model.entity =
   Model.make ~typ:"system/protocol/execute"
     (Cbor.Map
        ([ (Cbor.Text "request_id", Cbor.Text request_id);
@@ -227,6 +120,7 @@ let make_execute ~(request_id : string) ~(uri : string) ~(operation : string)
           (Cbor.Text "operation", Cbor.Text operation);
           (Cbor.Text "params", Model.to_cbor params);
           (Cbor.Text "author", Cbor.Bytes author) ]
+        @ (match audience with Some a -> [ (Cbor.Text "audience", Cbor.Text a) ] | None -> [])
         @ (match capability with Some c -> [ (Cbor.Text "capability", Cbor.Bytes c) ] | None -> [])
         @ (match resource with Some r -> [ (Cbor.Text "resource", r) ] | None -> [])))
 

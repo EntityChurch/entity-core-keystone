@@ -36,15 +36,14 @@ func installSlow(f rdFixture) slowHandler {
 	return h
 }
 
-// Write an oversize frame on the client's connection: the prefix, then the body.
+// Write an oversize frame inside the client's session: the prefix, then the body,
+// each sealed as DATA (§4.0: the DATA body is bytes of the §1.6 frame stream).
 func sendOversize(t *testing.T, f rdFixture, withBody bool) {
 	t.Helper()
 	n := uint32(MaxFrame + 1)
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], n)
-	f.cc.io.writeLock.Lock()
-	defer f.cc.io.writeLock.Unlock()
-	if _, err := f.cc.io.conn.Write(hdr[:]); err != nil {
+	if err := f.cc.io.sc.WriteData(hdr[:]); err != nil {
 		t.Fatalf("write prefix: %v", err)
 	}
 	if withBody {
@@ -53,7 +52,7 @@ func sendOversize(t *testing.T, f rdFixture, withBody bool) {
 			if left < len(chunk) {
 				chunk = chunk[:left]
 			}
-			if _, err := f.cc.io.conn.Write(chunk); err != nil {
+			if err := f.cc.io.sc.WriteData(chunk); err != nil {
 				t.Fatalf("write body: %v", err)
 			}
 		}
@@ -108,14 +107,16 @@ func TestRjOversizeWithRequestInFlightDoesNotClose(t *testing.T) {
 	}
 }
 
-// Antecedent: with NOTHING in flight the close is a choice, and this peer takes it.
+// Antecedent: with NOTHING in flight the close is a choice, and this peer takes it —
+// by §4.0 *Close*: a later request is not admitted (503 session_closing, or the
+// session already gone).
 // PLANT: always drain-and-continue (the counter is then dead code).
 func TestRjOversizeOnIdleConnectionCloses(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
 	sendOversize(t, f, false)
 	time.Sleep(200 * time.Millisecond)
-	if r := await(t, executeAsync(f, "system/validate/echo", "echo"), "after idle oversize"); r.ok {
-		t.Fatalf("idle connection stayed open after an oversize prefix (status %d)", r.status)
+	if r := await(t, executeAsync(f, "system/validate/echo", "echo"), "after idle oversize"); r.ok && r.status != 503 {
+		t.Fatalf("idle session stayed open after an oversize prefix (status %d)", r.status)
 	}
 }

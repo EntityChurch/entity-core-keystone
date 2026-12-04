@@ -18,29 +18,21 @@ import Foundation
 
 final class BoundedCloseTests: XCTestCase {
 
-    /// Write an oversize frame's prefix and (optionally) its whole declared body, in
-    /// 1 MiB chunks, on a blocking thread.
-    func sendOversize(_ s: Socket, withBody: Bool) async throws {
+    /// Write an oversize frame's prefix and (optionally) its whole declared body into the
+    /// session's frame stream, as DATA messages, on a blocking thread.
+    func sendOversize(_ s: SessionChannel, withBody: Bool) async throws {
         let n = Wire.maxFrame   // the smallest refused length: the bound is `len < maxFrame`
         let prefix: [UInt8] = [UInt8(n >> 24 & 0xff), UInt8(n >> 16 & 0xff), UInt8(n >> 8 & 0xff), UInt8(n & 0xff)]
-        let ok = try await bounded(30, "write the oversize frame") {
+        let ok = try await bounded(60, "write the oversize frame") {
             await onBlockingThread {
-                func put(_ b: [UInt8]) -> Bool {
-                    var sent = 0
-                    while sent < b.count {
-                        let w = b.withUnsafeBytes { write(s.fd, $0.baseAddress!.advanced(by: sent), b.count - sent) }
-                        if w <= 0 { return false }
-                        sent += w
-                    }
-                    return true
-                }
-                guard put(prefix) else { return false }
+                guard s.writeMessageForTesting(type: SessionSuite.typeData, body: prefix) else { return false }
                 guard withBody else { return true }
-                let chunk = [UInt8](repeating: 0x5A, count: 1 << 20)
+                let chunk = [UInt8](repeating: 0x5A, count: SessionBounds.maxDataBody)
                 var left = n
                 while left > 0 {
                     let c = min(left, chunk.count)
-                    guard put(c == chunk.count ? chunk : Array(chunk[..<c])) else { return false }
+                    guard s.writeMessageForTesting(type: SessionSuite.typeData,
+                                                   body: c == chunk.count ? chunk : Array(chunk[..<c])) else { return false }
                     left -= c
                 }
                 return true
@@ -98,6 +90,8 @@ final class BoundedCloseTests: XCTestCase {
         let refusal = try await readRemote(f.remote, within: 10, "the 413")
         XCTAssertEqual(refusal?.status, 413, "the coded frame is owed on the idle arm too")
         let next = try await readRemote(f.remote, within: 5, "the close")
-        XCTAssertNil(next, "the idle connection stayed open after an oversize prefix")
+        XCTAssertNil(next, "the idle session stayed open after an oversize prefix")
+        // The close is the session's: CLOSE, not a bare end of the transport (§4.0).
+        XCTAssertTrue(f.remote.sawCloseForTesting, "the peer ended the transport without CLOSE")
     }
 }

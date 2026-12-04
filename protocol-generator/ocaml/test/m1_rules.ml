@@ -235,32 +235,7 @@ let rd_peer () = Peer.create ~seed ~open_grants:false ~conformance:true ()
    "authenticated" rows, Tranche A -- asserted serving a never-handshaken request,
    which is the defect R8 removes. It now drives an ESTABLISHED connection unless the
    row passes [~conn]. *)
-let establish (p : Peer.t) (who : Identity.t) : Peer.conn =
-  let conn = Peer.new_conn () in
-  let exec op params =
-    Model.make ~typ:"system/protocol/execute"
-      (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-  in
-  let hello =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map
-         [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (Peer.random_bytes 32));
-           (Cbor.Text "timestamp", Cbor.Uint (Peer.now_ms ())); (Cbor.Text "peer_id", Cbor.Text who.Identity.peer_id) ])
-  in
-  ignore (Peer.connect_handler p conn (exec "hello" hello) ~included:[]);
-  let auth =
-    Model.make ~typ:"system/protocol/connect/authenticate"
-      (Cbor.Map
-         [ (Cbor.Text "peer_id", Cbor.Text who.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes who.Identity.public_key);
-           (Cbor.Text "key_type", Cbor.Text "ed25519");
-           (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-  in
-  let sg = Identity.sign_entity who auth in
-  ignore
-    (Peer.connect_handler p conn (exec "authenticate" auth)
-       ~included:[ (sg.Model.hash, sg); (who.Identity.peer_entity.Model.hash, who.Identity.peer_entity) ]);
-  if not conn.Peer.established then failwith "M1_rules.establish: the handshake did not establish the connection";
-  conn
+let establish (p : Peer.t) (who : Identity.t) : Peer.conn = Sess.establish p who
 
 let drive ?conn (p : Peer.t) ~(handlers : string list) ~(ops : string list) ?params uri op =
   let conn = match conn with Some c -> c | None -> establish p caller in
@@ -270,7 +245,7 @@ let drive ?conn (p : Peer.t) ~(handlers : string list) ~(ops : string list) ?par
   in
   let params = match params with Some e -> e | None -> Wire.empty_params in
   let exec =
-    Wire.make_execute ~request_id:"rd" ~uri ~operation:op ~params ~author:caller.Identity.identity_hash
+    Wire.make_execute ~request_id:"rd" ~uri ~operation:op ~params ~author:caller.Identity.identity_hash ~audience:p.Peer.local_peer
       ~capability:cap.Model.hash ()
   in
   let esig = Identity.sign_entity caller exec in
@@ -516,33 +491,19 @@ let r_e ~check =
   check "R-e regression: put under 0x00 -> 200" (fst (put e.Model.hash) = 200);
   check "R-e regression: put under Reserved 0x02 -> 400 unsupported_content_hash_format"
     (put ("\x02" ^ digest ^ digest) = (400, "unsupported_content_hash_format"));
-  let hello params =
-    let exec =
-      Model.make ~typ:"system/protocol/execute"
-        (Cbor.Map
-           [ (Cbor.Text "operation", Cbor.Text "hello");
-             (Cbor.Text "params", Model.to_cbor (Model.make ~typ:"system/protocol/connect/hello" (Cbor.Map params))) ])
-    in
-    let o = Peer.connect_handler p (Peer.new_conn ()) exec ~included:[] in
-    (o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code"))
+  (* The negotiated lists are read at `authenticate` (§4.5, §4.7 steps 5-7). *)
+  let auth ?set () =
+    Sess.code_of (Sess.authenticate ?set p (Peer.new_conn ()) (Identity.of_seed (String.make 32 '\x06')))
   in
-  (* Every hello here carries a `nonce` (and the first a `peer_id`): §4.7 step 4
-     (R-f′, 0.8.3.14) makes both STRUCTURE, so a hello without them is 400
-     invalid_request before any negotiated field is read. *)
-  let protos = (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]) in
-  let nonce = (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x05')) in
-  (* ...and `timestamp`, REQUIRED since R-v (§4.7 step 4, 0.8.3.22). *)
-  let ts = (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L) in
-  let own_pid = (Cbor.Text "peer_id", Cbor.Text (Identity.of_seed (String.make 32 '\x06')).Identity.peer_id) in
   (* An offer list naming a reserved algorithm does not intersect; it is not refused.
-     PLANT E4: refuse a hello whose hash_formats names any unknown identifier. *)
-  check "R-e regression: hello offering ecfv1-sha512 + ecfv1-sha256 is accepted"
-    (fst (hello [ protos; nonce; ts; own_pid; (Cbor.Text "hash_formats", text_arr [ "ecfv1-sha512"; "ecfv1-sha256" ]) ]) = 200);
+     PLANT E4: refuse an authenticate whose hash_formats names any unknown identifier. *)
+  check "R-e regression: authenticate offering ecfv1-sha512 + ecfv1-sha256 is accepted"
+    (fst (auth ~set:[ ("hash_formats", text_arr [ "ecfv1-sha512"; "ecfv1-sha256" ]) ] ()) = 200);
   (* A Reserved key type IN AN ADDRESS (a peer_id) is refused with the table's code.
-     PLANT E5: answer any other code for a non-0x01 hello peer_id. *)
+     PLANT E5: answer any other code for a non-0x01 authenticate peer_id. *)
   let reserved_pid = Peer_id.format { Peer_id.key_type = 0x04; hash_type = 0x00; digest = String.make 32 '\x01' } in
-  check "R-e regression: hello peer_id under Reserved key type 0x04 -> 400 unsupported_key_type"
-    (hello [ protos; nonce; ts; (Cbor.Text "peer_id", Cbor.Text reserved_pid) ] = (400, "unsupported_key_type"))
+  check "R-e regression: authenticate peer_id under Reserved key type 0x04 -> 400 unsupported_key_type"
+    (auth ~set:[ ("peer_id", Cbor.Text reserved_pid) ] () = (400, "unsupported_key_type"))
   (* NOT written, on purpose (proposal §5 case 3): no row requires an Allocated 0x03
      to be refused or accepted. *)
 
@@ -729,75 +690,36 @@ let peers_grant ?(handlers = [ "*" ]) ?(operations = [ "*" ]) ?(resources = [ "*
    Driven through the connect handler in-process, so the STORED remote id -- the half
    the wire cannot see -- is asserted directly. *)
 
-let handshake_as (signer : Identity.t) ?hello_id auth_id =
+let handshake_as (signer : Identity.t) ?proof_id auth_id =
   let p = Peer.create ~seed:(String.make 32 '\x90') ~open_grants:false () in
   let conn = Peer.new_conn () in
-  let exec op params =
-    Model.make ~typ:"system/protocol/execute"
-      (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-  in
-  (* A hello's `peer_id` and `nonce` are STRUCTURE since R-f′ (§4.7 step 4, 0.8.3.14):
-     a hello naming no peer_id is now 400 at hello. Absent [hello_id] defaults to the
-     signer's canonical id. *)
-  let hello_id = Option.value ~default:signer.Identity.peer_id hello_id in
-  let hello =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map
-         [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]);
-           (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x07'));
-           (* REQUIRED since R-v (§4.7 step 4, 0.8.3.22). *)
-           (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L);
-           (Cbor.Text "peer_id", Cbor.Text hello_id) ])
-  in
-  let h = Peer.connect_handler p conn (exec "hello" hello) ~included:[] in
-  if h.Peer.status <> 200 then (h.Peer.status, "hello-refused", conn.Peer.hello_peer_id)
-  else
-    let auth =
-      Model.make ~typ:"system/protocol/connect/authenticate"
-        (Cbor.Map
-           [ (Cbor.Text "peer_id", Cbor.Text auth_id);
-             (Cbor.Text "public_key", Cbor.Bytes signer.Identity.public_key);
-             (Cbor.Text "key_type", Cbor.Text "ed25519");
-             (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-    in
-    let o =
-      Peer.connect_handler p conn (exec "authenticate" auth)
-        ~included:(inc [ Identity.sign_entity signer auth; signer.Identity.peer_entity ])
-    in
-    (o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code"), conn.Peer.hello_peer_id)
+  let proof_peer_id = Option.value ~default:auth_id proof_id in
+  let o = Sess.authenticate ~set:[ ("peer_id", Cbor.Text auth_id) ] ~proof_peer_id p conn signer in
+  let st, code = Sess.code_of o in
+  (st, code, conn.Peer.remote_peer_id)
 
-(* R-i was "the BINDING, not the FORM" (0.8.2.29). 0.8.3.21 withdrew it: a SHA-256-form
-   peer_id never reaches step 3 -- 400 unsupported_key_type at step 7 (hello) or step
-   3's place (authenticate) -- and nothing is canonicalized on acceptance. Four of the
-   seven rows asserted the withdrawn behaviour and are INVERTED below (R-u of
-   SWEEP-RECIPE-0.8.3.20-to-0.8.3.23); the three attack/structure rows stand.
-   PLANTS now: U1 (accept the SHA-256 form at hello) -> rows 1-2; U1b (bind in the
-   presented hash_type at authenticate) -> rows 4-5. *)
+(* R-i: a SHA-256-form peer_id never reaches §4.6 step 3 -- 400 unsupported_key_type at
+   §4.7 step 7 -- and nothing is canonicalized on acceptance. The responder reads the
+   initiator's identity from `authenticate` and its session-proof (0.8.3.26); there is
+   no hello from the initiator.
+   PLANTS: U1 (accept the SHA-256 form) -> row 1; I3 (test only the key_type) -> row 3. *)
 let r_i ~check =
   let me = Identity.of_seed (String.make 32 '\x91') and other = Identity.of_seed (String.make 32 '\x92') in
   let s = sha256_form me in
-  (* INVERTED (was: binds, stored id canonical -> 200). *)
-  check "R-i/R-u a SHA-256-form peer_id at hello -> 400 unsupported_key_type, nothing stored"
-    (handshake_as me ~hello_id:s s = (400, "hello-refused", None));
-  (* INVERTED (was: hello SHA-256, authenticate canonical -> 200 canonical). *)
-  check "R-i/R-u hello SHA-256 form, authenticate canonical -> the hello is refused 400"
-    (handshake_as me ~hello_id:s me.Identity.peer_id = (400, "hello-refused", None));
-  (* (2) the attack row. PLANT I3: test only the key_type (accept any Ed25519-typed id). *)
+  check "R-i/R-u a SHA-256-form peer_id at authenticate -> 400 unsupported_key_type, nothing stored"
+    (handshake_as me s = (400, "unsupported_key_type", None));
+  check "R-i the proof names the SHA-256 form, authenticate the canonical -> 401 authentication_failed (step 1)"
+    (let st, c, _ = handshake_as me ~proof_id:s me.Identity.peer_id in (st, c) = (401, "authentication_failed"));
   check "R-i a peer_id for ANOTHER key (identity form) -> 401 identity_mismatch"
     (let st, c, _ = handshake_as me other.Identity.peer_id in (st, c) = (401, "identity_mismatch"));
-  (* INVERTED (was: 401 identity_mismatch): the FORM is refused first, at step 3's place. *)
   check "R-i/R-u a peer_id for ANOTHER key (SHA-256 form) -> 400 unsupported_key_type"
     (let st, c, _ = handshake_as me (sha256_form other) in (st, c) = (400, "unsupported_key_type"));
-  (* INVERTED (was: accepted). *)
-  check "R-i/R-u hello canonical + authenticate SHA-256 form, same key -> 400 unsupported_key_type"
-    (let st, c, _ = handshake_as me ~hello_id:me.Identity.peer_id s in (st, c) = (400, "unsupported_key_type"));
-  (* (3') PLANT I5: skip the hello comparison. *)
-  check "R-i hello naming ANOTHER key, authenticate own -> 401 identity_mismatch"
-    (let st, c, _ = handshake_as me ~hello_id:other.Identity.peer_id me.Identity.peer_id in
-     (st, c) = (401, "identity_mismatch"));
-  (* An undecodable peer_id is STRUCTURE (§4.7 step 4, R-f′ 0.8.3.14): 400
-     invalid_request, ahead of §4.6 step 3. PLANT I6: answer 401 identity_mismatch. *)
-  check "R-i an unparseable authenticate peer_id -> 400 invalid_request (R-f′ step 4)"
+  check "R-i/R-u authenticate SHA-256 form, proof canonical, same key -> 400 unsupported_key_type (step 7 first)"
+    (let st, c, _ = handshake_as me ~proof_id:me.Identity.peer_id s in (st, c) = (400, "unsupported_key_type"));
+  check "R-i the proof naming ANOTHER key, authenticate own -> 401 authentication_failed (step 1)"
+    (let st, c, _ = handshake_as me ~proof_id:other.Identity.peer_id me.Identity.peer_id in
+     (st, c) = (401, "authentication_failed"));
+  check "R-i an unparseable authenticate peer_id -> 400 invalid_request (step 4)"
     (let st, c, _ = handshake_as me "0OIl-not-base58" in (st, c) = (400, "invalid_request"))
 
 (* ── R-k — tag policy at ANY nesting depth, tag 55799 a member (§4.7 0.8.2.29;
@@ -877,7 +799,7 @@ let exec_frame rid =
 (* A served connection whose handler for request_id "slow" blocks until released.
    Returns (client fd, io, started, release). *)
 let rj_serve () =
-  let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let b, a = Sess.pair () in
   let io = Transport.make_io a in
   let started = Atomic.make false and release = Atomic.make false in
   let on_execute (env : Model.envelope) =
@@ -893,23 +815,23 @@ let rj_serve () =
   let _ : Thread.t =
     Thread.create
       (fun () ->
-        Transport.read_loop io ~on_execute;
-        Transport.close_io io;
-        (try Unix.close a with _ -> ()))
+        Transport.finish io (Transport.read_loop io ~on_execute))
       ()
   in
   (b, io, started, release)
 
-let write_all fd s = ignore (Unix.write_substring fd s 0 (String.length s))
+(* Raw frame-stream bytes, sent as DATA on the client's session. *)
+let write_all (c : Session.t) s = Session.send_data c s
 let oversize_prefix = "\x01\x00\x00\x01"   (* 16 MiB + 1: one byte over Wire.max_frame *)
 
 (* Read frames off [fd] until [stop] holds for one or the stream ends; the list of
    (request_id, status) seen, and whether the stream ended. *)
-let read_until fd stop =
+let read_until (c : Session.t) stop =
   let rec go acc =
-    match Wire.read_frame fd with
+    match Session.read_frame c with
     | exception _ -> (List.rev acc, true)
-    | payload ->
+    | `Close | `Oversize _ -> (List.rev acc, true)
+    | `Frame payload ->
         let env = Wire.envelope_of_frame payload in
         let rid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
         let st = Option.value ~default:0L (Model.uint_field env.Model.root "status") in
@@ -941,7 +863,7 @@ let r_j ~check =
          let left = ref (16 * 1024 * 1024 + 1) in
          while !left > 0 do
            let n = min !left 65536 in
-           ignore (Unix.write_substring b chunk 0 n);
+           Session.send_data b (String.sub chunk 0 n);
            left := !left - n
          done
        with _ -> ());
@@ -955,7 +877,7 @@ let r_j ~check =
     (match ok with
      | Some ([ ("", 413) ], slow, next) -> List.mem ("slow", 200) slow && List.mem ("next", 200) next
      | _ -> false);
-  (try Unix.close b with _ -> ());
+  (Session.close_transport b);
   (* (2) antecedent: IDLE -> the close is a choice and this peer takes it.
      PLANT J2: always drain-and-continue (the counter is then dead code) -- the drain
      waits for a body that never comes, so no EOF arrives within the bound. *)
@@ -963,7 +885,7 @@ let r_j ~check =
   check "R-j ANTECEDENT: an oversize prefix on an IDLE connection -> 413, then the connection closes"
     (bounded_ok ~secs:5. (fun () -> write_all b oversize_prefix; read_until b (fun _ -> false))
      = Some ([ ("", 413) ], true));
-  (try Unix.close b with _ -> ());
+  (Session.close_transport b);
   (* (3) the counter comes back down. PLANT J3: never decrement. *)
   let b, io, _, _ = rj_serve () in
   check "R-j after its request is answered the connection is idle again (counter back to 0) -> oversize closes"
@@ -974,7 +896,7 @@ let r_j ~check =
        write_all b oversize_prefix;
        (got, idle, read_until b (fun _ -> false)))
      = Some ([ ("quick", 200) ], true, ([ ("", 413) ], true)));
-  (try Unix.close b with _ -> ())
+  (Session.close_transport b)
 
 (* ── R-h — deadline_ms on dispatch-outbound, at the REQUEST layer
       (GUIDE-CONFORMANCE §7a.1b; core §6.11(c)) ───────────────────────────────
@@ -990,16 +912,17 @@ let rh_request rid =
 (* An io over one end of a socketpair with its read loop running; [remote] plays the
    other end: it is handed each request_id it receives and the fd to answer on. *)
 let rh_pipe remote =
-  let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let a, b = Sess.pair () in
   let io = Transport.make_io a in
-  let _ : Thread.t = Thread.create (fun () -> Transport.read_loop io ~on_execute:(fun _ -> ())) () in
+  let _ : Thread.t = Thread.create (fun () -> ignore (Transport.read_loop io ~on_execute:(fun _ -> ()))) () in
   let _ : Thread.t =
     Thread.create
       (fun () ->
         let rec go () =
-          match Wire.read_frame b with
+          match Session.read_frame b with
           | exception _ -> ()
-          | payload ->
+          | `Close | `Oversize _ -> ()
+          | `Frame payload ->
               (match Wire.envelope_of_frame payload with
                | env -> remote (Option.value ~default:"" (Model.text_field env.Model.root "request_id")) b
                | exception _ -> ());
@@ -1008,11 +931,11 @@ let rh_pipe remote =
         go ())
       ()
   in
-  let close () = Transport.close_io io; (try Unix.close a with _ -> ()); (try Unix.close b with _ -> ()) in
+  let close () = Transport.close_io io; Session.close_transport a; Session.close_transport b in
   (io, close)
 
-let answer fd rid =
-  Wire.write_frame fd
+let answer (b : Session.t) rid =
+  Session.write_frame b
     (Wire.frame_of_envelope
        { Model.root = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params; included = [] })
 
@@ -1128,13 +1051,14 @@ let r_h ~check =
    DEFAULT first: r_j above sets it to ignore for the whole process, which is exactly
    how a suite stops being able to see this. Under the default, a write path that does
    not neutralize the signal kills this executable, and the floor check fails with it.
-   PLANT S1: delete the [no_sigpipe_death ()] call in [Wire.write_frame]. *)
+   PLANT S1: delete the [no_sigpipe ()] call in [Session.write_raw], the one write
+   path every session byte takes. *)
 let r_s1 ~check =
   Sys.set_signal Sys.sigpipe Sys.Signal_default;
   let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   Unix.close b;
   let epipe () =
-    match Wire.write_frame a "\xa0" with
+    match Session.write_raw a "\xa0" with
     | () -> false
     | exception Unix.Unix_error (Unix.EPIPE, _, _) -> true
   in
@@ -1152,198 +1076,133 @@ let r_s1 ~check =
    1-3 and 5 still DENY, now for the target's FORM; case 4 (target Z canonical ->
    ALLOW) is R-u's case 3'. All are re-asserted in test/m1_sweep23.ml. *)
 
-(* ── R-f′ — §4.7's TOTAL refusal order (0.8.3.5, total at 0.8.3.14) and §4.6
-      Hardening's nonce consumption (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) ──────────
+(* ── R-f′ — §4.7's TOTAL refusal order for `authenticate` (0.8.3.26) ──────────
    One single-failure input per step, one double failure per adjacent pair (the FIRST
-   step answers), and the consumed-nonce sequence. Driven through the connect handler
-   in-process; mirrors go's connect_order_test.go scenario for scenario. Every row
-   that needs a hello or a handshake first folds that ANTECEDENT into its condition.
+   step answers), §4.6 steps 1-3 after §4.7 step 7. Driven through the connect handler
+   in-process against the conn's binding.
    PLANTS (each planted in a scratch copy and seen to redden the named rows):
-     F1 unknown connect op back to 400 invalid_request   -> "unknown op ... 501" (3)
-     F2 hello: structure before state                    -> "state before structure" (2)
-     F3 hello: hash_formats before protocols (swap 5/6)  -> "5+6"
-     F4 hello: key types before hash_formats (swap 6/7)  -> "6+7" (both rows)
-     F4b hello: ONLY the peer_id key-type arm of step 7
-         ahead of hash_formats                           -> "6+7 ... peer_id key type"
-     F5 hello: protocols before structure (swap 4/5)     -> "4+5"
-     F6 a refused authenticate leaves the nonce live     -> "consumed nonce" rows
-     F7 authenticate: structure before state             -> "authenticate pre-hello" *)
+     F1 unknown connect op back to 400 invalid_request   -> "unknown op ... 501" (4)
+     F2 authenticate: structure before state             -> "state before structure"
+     F3 hash_formats before protocols (swap 5/6)         -> "5+6"
+     F4 key types before hash_formats (swap 6/7)         -> "6+7" (both rows)
+     F5 protocols before structure (swap 4/5)            -> "4+5"
+     F8 the session proof before the key types           -> "7+1" *)
 
 let rf_unallocated_pid =
   Peer_id.format { Peer_id.key_type = 0x7f; hash_type = 0x00; digest = String.make 32 '\000' }
 
 let r_f ~check =
-  let me = Identity.of_seed (String.make 32 '\xa1') in
-  let fresh () = (Peer.create ~seed:(String.make 32 '\xa0') ~open_grants:false (), Peer.new_conn ()) in
-  let replace fields set drop =
-    let fields = List.filter (fun (k, _) -> not (List.mem k drop) && not (List.mem_assoc k set)) fields in
-    List.map (fun (k, v) -> (Cbor.Text k, v)) (fields @ set)
+  let me = Identity.of_seed (String.make 32 '\xa1') and other = Identity.of_seed (String.make 32 '\xa2') in
+  let p = Peer.create ~seed:(String.make 32 '\xa0') ~open_grants:false () in
+  let auth ?conn ?set ?drop ?role ?proof_peer_id ?sign ?binding () =
+    let conn = match conn with Some c -> c | None -> Peer.new_conn () in
+    Sess.code_of (Sess.authenticate ?set ?drop ?role ?proof_peer_id ?sign ?binding p conn me)
   in
-  (* A valid hello with [set] overriding fields and [drop] removing them. *)
-  let hello_with ?(set = []) ?(drop = []) () =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map
-         (replace
-            [ ("peer_id", Cbor.Text me.Identity.peer_id);
-              ("nonce", Cbor.Bytes (Peer.random_bytes 32));
-              ("protocols", text_arr [ "entity-core/1.0" ]);
-              ("timestamp", Cbor.Uint (Peer.now_ms ()));
-              ("hash_formats", text_arr [ "ecfv1-sha256" ]);
-              ("key_types", text_arr [ "ed25519" ]) ]
-            set drop))
-  in
-  (* A valid authenticate against the connection's live nonce, signed or not. *)
-  let auth_with (conn : Peer.conn) ~sign ?(set = []) ?(drop = []) () =
-    let a =
-      Model.make ~typ:"system/protocol/connect/authenticate"
-        (Cbor.Map
-           (replace
-              [ ("peer_id", Cbor.Text me.Identity.peer_id);
-                ("public_key", Cbor.Bytes me.Identity.public_key);
-                ("key_type", Cbor.Text "ed25519");
-                ("nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ]
-              set drop))
-    in
-    (a, inc ((if sign then [ Identity.sign_entity me a ] else []) @ [ me.Identity.peer_entity ]))
-  in
-  let run ?op ?(included = []) (p, conn) (params : Model.entity) =
+  let raw ?(conn = Peer.new_conn ()) ?op () =
     let exec =
       Model.make ~typ:"system/protocol/execute"
         (Cbor.Map
            ((match op with Some o -> [ (Cbor.Text "operation", o) ] | None -> [])
-            @ [ (Cbor.Text "params", Model.to_cbor params) ]))
+            @ [ (Cbor.Text "params", Model.to_cbor (Sess.auth_params me)) ]))
     in
-    let o = Peer.connect_handler p conn exec ~included in
-    (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
+    Sess.code_of (Peer.connect_handler p conn exec ~included:(Sess.proof_inc me ~binding:conn.Peer.binding))
   in
-  let op s = Cbor.Text s in
-  let hello f = run ~op:(op "hello") f (hello_with ()) = (200, "") in
-  let establish ((_, conn) as f) =
-    hello f
-    && (let a, included = auth_with conn ~sign:true () in
-        run ~op:(op "authenticate") ~included f a = (200, ""))
-  in
-  (* Step 2, in every state, including a ping (no keepalive here; NETWORK 1.14). PLANT F1. *)
-  check "R-f′ unknown op on a fresh connection -> 501 unsupported_operation"
-    (run ~op:(op "frobnicate") (fresh ()) (hello_with ()) = (501, "unsupported_operation"));
-  check "R-f′ unknown op `ping` on a half-open connection -> 501 unsupported_operation"
-    (let f = fresh () in hello f && run ~op:(op "ping") f (hello_with ()) = (501, "unsupported_operation"));
-  check "R-f′ unknown op on an established connection -> 501 unsupported_operation"
-    (let f = fresh () in establish f && run ~op:(op "frobnicate") f (hello_with ()) = (501, "unsupported_operation"));
+  let established () = let c = Peer.new_conn () in (auth ~conn:c () = (200, ""), c) in
+  (* Step 2, in every state, including a ping (no keepalive here; NETWORK 1.14) and the
+     retired hello request. PLANT F1. *)
+  check "R-f′ unknown op on a fresh session -> 501 unsupported_operation"
+    (raw ~op:(Cbor.Text "frobnicate") () = (501, "unsupported_operation"));
+  check "R-f′ unknown op `ping` -> 501 unsupported_operation"
+    (raw ~op:(Cbor.Text "ping") () = (501, "unsupported_operation"));
+  check "R-f′ the retired `hello` request -> 501 unsupported_operation"
+    (raw ~op:(Cbor.Text "hello") () = (501, "unsupported_operation"));
+  check "R-f′ unknown op on an established session -> 501 unsupported_operation"
+    (let ok, conn = established () in ok && raw ~conn ~op:(Cbor.Text "frobnicate") () = (501, "unsupported_operation"));
   (* Step 4 for an absent / non-text operation name -- not step 2. *)
-  check "R-f′ operation absent -> 400 invalid_request"
-    (run (fresh ()) (hello_with ()) = (400, "invalid_request"));
-  check "R-f′ operation not a text string -> 400 invalid_request"
-    (run ~op:(Cbor.Uint 7L) (fresh ()) (hello_with ()) = (400, "invalid_request"));
-  (* Step 3: both 409s, and parameters are not evaluated (3+4). PLANT F2. *)
-  check "R-f′ state before structure: second hello, half-open, protocols absent -> 409 connection_sequence_error"
-    (let f = fresh () in
-     hello f && run ~op:(op "hello") f (hello_with ~drop:[ "protocols" ] ()) = (409, "connection_sequence_error"));
-  check "R-f′ state before structure: hello on established, protocols absent -> 409 connection_already_established"
-    (let f = fresh () in
-     establish f && run ~op:(op "hello") f (hello_with ~drop:[ "protocols" ] ()) = (409, "connection_already_established"));
+  check "R-f′ operation absent -> 400 invalid_request" (raw () = (400, "invalid_request"));
+  check "R-f′ operation not a text string -> 400 invalid_request" (raw ~op:(Cbor.Uint 7L) () = (400, "invalid_request"));
+  (* Step 3: parameters are not evaluated (3+4). PLANT F2. *)
+  check "R-f′ state before structure: authenticate on established, protocols absent -> 409 connection_already_established"
+    (let ok, conn = established () in ok && auth ~conn ~drop:[ "protocols" ] () = (409, "connection_already_established"));
   (* Step 4 single failures. *)
   List.iter
     (fun (what, set, drop) ->
-      check ("R-f′ hello structure: " ^ what ^ " -> 400 invalid_request")
-        (run ~op:(op "hello") (fresh ()) (hello_with ~set ~drop ()) = (400, "invalid_request")))
+      check ("R-f′ authenticate structure: " ^ what ^ " -> 400 invalid_request")
+        (auth ~set ~drop () = (400, "invalid_request")))
     [ ("protocols absent", [], [ "protocols" ]);
       ("protocols empty", [ ("protocols", text_arr []) ], []);
       ("protocols not an array", [ ("protocols", Cbor.Text "entity-core/1.0") ], []);
       ("peer_id absent", [], [ "peer_id" ]);
-      ("nonce absent", [], [ "nonce" ]);
-      ("peer_id undecodable", [ ("peer_id", Cbor.Text "0OIl") ], []) ];
+      ("public_key absent", [], [ "public_key" ]);
+      ("key_type absent", [], [ "key_type" ]);
+      ("timestamp absent", [], [ "timestamp" ]);
+      ("timestamp not an unsigned integer", [ ("timestamp", Cbor.Text "now") ], []);
+      ("peer_id undecodable", [ ("peer_id", Cbor.Text "0OIl") ], []);
+      ("hash_formats not a text array", [ ("hash_formats", Cbor.Text "ecfv1-sha256") ], []);
+      ("grant not a system/capability/grant", [ ("grant", Cbor.Text "x") ], []) ];
   (* A peer_id that DECODES and names an unallocated key type is step 7, not 4. *)
-  check "R-f′ hello peer_id naming an unallocated key type -> 400 unsupported_key_type (step 7, not structure)"
-    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text rf_unallocated_pid) ] ())
-     = (400, "unsupported_key_type"));
+  check "R-f′ peer_id naming an unallocated key type -> 400 unsupported_key_type (step 7, not structure)"
+    (auth ~set:[ ("peer_id", Cbor.Text rf_unallocated_pid) ] () = (400, "unsupported_key_type"));
   (* Steps 5, 6, 7 single failures. *)
-  check "R-f′ hello protocols disjoint -> 400 incompatible_protocol"
-    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] ())
-     = (400, "incompatible_protocol"));
-  check "R-f′ hello hash_formats disjoint -> 400 incompatible_hash_format"
-    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]) ] ())
-     = (400, "incompatible_hash_format"));
-  check "R-f′ hello key_types excludes ours -> 400 unsupported_key_type"
-    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("key_types", text_arr [ "x" ]) ] ())
-     = (400, "unsupported_key_type"));
+  check "R-f′ protocols disjoint -> 400 incompatible_protocol"
+    (auth ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] () = (400, "incompatible_protocol"));
+  check "R-f′ hash_formats disjoint -> 400 incompatible_hash_format"
+    (auth ~set:[ ("hash_formats", text_arr [ "x" ]) ] () = (400, "incompatible_hash_format"));
+  check "R-f′ key_types excludes ours -> 400 unsupported_key_type"
+    (auth ~set:[ ("key_types", text_arr [ "x" ]) ] () = (400, "unsupported_key_type"));
+  check "R-f′ key_type not one this peer verifies -> 400 unsupported_key_type"
+    (auth ~set:[ ("key_type", Cbor.Text "ed448") ] () = (400, "unsupported_key_type"));
   (* Adjacent doubles: the FIRST step answers. PLANTS F5, F3, F4. *)
   check "R-f′ 4+5: peer_id absent AND protocols disjoint -> 400 invalid_request"
-    (run ~op:(op "hello") (fresh ())
-       (hello_with ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] ~drop:[ "peer_id" ] ())
-     = (400, "invalid_request"));
+    (auth ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] ~drop:[ "peer_id" ] () = (400, "invalid_request"));
   check "R-f′ 5+6: protocols AND hash_formats disjoint -> 400 incompatible_protocol"
-    (run ~op:(op "hello") (fresh ())
-       (hello_with ~set:[ ("protocols", text_arr [ "entity-core/9" ]); ("hash_formats", text_arr [ "x" ]) ] ())
+    (auth ~set:[ ("protocols", text_arr [ "entity-core/9" ]); ("hash_formats", text_arr [ "x" ]) ] ()
      = (400, "incompatible_protocol"));
   check "R-f′ 6+7: hash_formats disjoint AND key_types excludes ours -> 400 incompatible_hash_format"
-    (run ~op:(op "hello") (fresh ())
-       (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]); ("key_types", text_arr [ "x" ]) ] ())
+    (auth ~set:[ ("hash_formats", text_arr [ "x" ]); ("key_types", text_arr [ "x" ]) ] ()
      = (400, "incompatible_hash_format"));
-  (* Step 7 has TWO arms -- the peer_id's key type and the key_types accept-set -- and the
-     6+7 double must drive BOTH. A plant moving ONLY the peer_id arm ahead of
-     hash_formats survived the row above on haskell (and would here). PLANT F4b. *)
   check "R-f′ 6+7: hash_formats disjoint AND peer_id key type unallocated -> 400 incompatible_hash_format"
-    (run ~op:(op "hello") (fresh ())
-       (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]); ("peer_id", Cbor.Text rf_unallocated_pid) ] ())
+    (auth ~set:[ ("hash_formats", text_arr [ "x" ]); ("peer_id", Cbor.Text rf_unallocated_pid) ] ()
      = (400, "incompatible_hash_format"));
-  (* authenticate: state precedes step 4 and §4.6 step 0. PLANT F7. *)
-  check "R-f′ authenticate pre-hello, public_key absent AND key_type unsupported -> 401 invalid_nonce"
-    (let ((_, conn) as f) = fresh () in
-     let a, included = auth_with conn ~sign:true ~set:[ ("key_type", Cbor.Text "x") ] ~drop:[ "public_key" ] () in
-     run ~op:(op "authenticate") ~included f a = (401, "invalid_nonce"));
-  (* authenticate step 4: an absent field AND a missing signature is 400, not 401. *)
-  List.iter
-    (fun field ->
-      check ("R-f′ authenticate " ^ field ^ " absent, unsigned -> 400 invalid_request")
-        (let ((_, conn) as f) = fresh () in
-         hello f
-         && (let a, included = auth_with conn ~sign:false ~drop:[ field ] () in
-             run ~op:(op "authenticate") ~included f a = (400, "invalid_request"))))
-    [ "nonce"; "peer_id"; "public_key"; "key_type" ];
-  (* §4.6 Hardening (0.8.3.14): a refused authenticate CONSUMES the nonce. Refused at
-     step 2, then the right nonce is invalid_nonce, then a hello is out of order. PLANT F6. *)
-  let ((_, conn) as f) = fresh () in
-  let antecedent = hello f in
-  let issued = conn.Peer.issued_nonce in
-  let a, included = auth_with conn ~sign:false () in
-  check "R-f′ consumed nonce: an unsigned authenticate -> 401 authentication_failed"
-    (antecedent && run ~op:(op "authenticate") ~included f a = (401, "authentication_failed"));
-  check "R-f′ consumed nonce: a correctly-signed authenticate echoing the SAME nonce -> 401 invalid_nonce"
-    (let a2, included =
-       auth_with conn ~sign:true ~set:[ ("nonce", Cbor.Bytes (Option.value ~default:"" issued)) ] ()
-     in
-     issued <> None && run ~op:(op "authenticate") ~included f a2 = (401, "invalid_nonce"));
-  check "R-f′ consumed nonce: a hello afterwards -> 409 connection_sequence_error"
-    (run ~op:(op "hello") f (hello_with ()) = (409, "connection_sequence_error"));
+  (* §4.6 steps 1-3 follow §4.7 step 7. PLANT F8. *)
+  check "R-f′ 7+1: key_types excludes ours AND the proof's binding is another session's -> 400 unsupported_key_type"
+    (auth ~set:[ ("key_types", text_arr [ "x" ]) ] ~binding:(String.make 32 'x') () = (400, "unsupported_key_type"));
+  (* Step 1, session binding; step 2, proof of possession; step 3 identity. *)
+  check "R-f′ step 1: the proof's binding is another session's -> 401 authentication_failed"
+    (auth ~binding:(String.make 32 'x') () = (401, "authentication_failed"));
+  check "R-f′ step 1: the proof's role is responder (a reflected proof) -> 401 authentication_failed"
+    (auth ~role:"responder" () = (401, "authentication_failed"));
+  check "R-f′ step 1: the proof names another peer -> 401 authentication_failed"
+    (auth ~proof_peer_id:other.Identity.peer_id () = (401, "authentication_failed"));
+  check "R-f′ step 1: no session-proof in included -> 401 authentication_failed"
+    (Sess.code_of
+       (Peer.connect_handler p (Peer.new_conn ()) (Sess.connect_exec "authenticate" (Sess.auth_params me))
+          ~included:[ (me.Identity.identity_hash, me.Identity.peer_entity) ])
+     = (401, "authentication_failed"));
+  check "R-f′ step 1: two session-proofs in included -> 401 authentication_failed"
+    (let conn = Peer.new_conn () in
+     let extra = Peer.session_proof ~role:"initiator" ~peer_id:me.Identity.peer_id ~binding:(String.make 32 'y') in
+     Sess.code_of
+       (Peer.connect_handler p conn (Sess.connect_exec "authenticate" (Sess.auth_params me))
+          ~included:(Sess.proof_inc me ~binding:conn.Peer.binding @ [ (extra.Model.hash, extra) ]))
+     = (401, "authentication_failed"));
+  check "R-f′ step 2: an unsigned proof -> 401 authentication_failed"
+    (auth ~sign:false () = (401, "authentication_failed"));
+  check "R-f′ 2+3: unsigned AND the peer_id names another key -> 401 authentication_failed"
+    (auth ~sign:false ~set:[ ("peer_id", Cbor.Text other.Identity.peer_id) ] ~proof_peer_id:other.Identity.peer_id ()
+     = (401, "authentication_failed"));
   (* ── R-m (0.8.3.16): a peer_id's code is its key_type AND its hash_type; §1.5
-     allocates hash_type 0x00 and 0x01 only. Same fixtures as R-f′ (go's
-     hash_type_test.go). The R-f′ antecedents above (a valid hello -> 200, a signed
-     authenticate -> 200) are what make a refusal here the hash_type's.
-     PLANTS: M1 accept any hash_type that parses -> the two unsupported_key_type rows;
-             M2 refuse the hash_type at authenticate step 0 -> the UNSIGNED row;
-             M3 drop the digest-length check -> the 31-byte row. *)
+     allocates hash_type 0x00 and 0x01 only -- a key-type fact, §4.7 step 7, ahead of
+     the proof. PLANTS: M1 accept any hash_type that parses; M3's successor X6p
+     (restore the length test in decode_peer_id). *)
   let ht7f = Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x7f; digest = me.Identity.public_key } in
-  check "R-m hello peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7)"
-    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text ht7f) ] ())
-     = (400, "unsupported_key_type"));
-  check "R-m signed authenticate, peer_id hash_type 0x7f -> 400 unsupported_key_type (step 3's place)"
-    (let ((_, conn) as f) = fresh () in
-     hello f
-     && (let a, included = auth_with conn ~sign:true ~set:[ ("peer_id", Cbor.Text ht7f) ] () in
-         run ~op:(op "authenticate") ~included f a = (400, "unsupported_key_type")));
-  check "R-m UNSIGNED authenticate, peer_id hash_type 0x7f -> 401 authentication_failed (after the signature)"
-    (let ((_, conn) as f) = fresh () in
-     hello f
-     && (let a, included = auth_with conn ~sign:false ~set:[ ("peer_id", Cbor.Text ht7f) ] () in
-         run ~op:(op "authenticate") ~included f a = (401, "authentication_failed")));
-  (* RE-POINTED 2026-10-05 (post-0.8.3.24 proposal rev 1, X-6): a wrong-length digest
-     DECODES (§7.4); at hello it is step 7. Was 400 invalid_request (step 4). PLANT M3's
-     successor is X6p (restore the length test in decode_peer_id). *)
-  check "R-m hello peer_id with a 31-byte identity digest -> 400 unsupported_key_type (decodes; step 7, X-6)"
+  check "R-m signed authenticate, peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7)"
+    (auth ~set:[ ("peer_id", Cbor.Text ht7f) ] () = (400, "unsupported_key_type"));
+  check "R-m UNSIGNED authenticate, peer_id hash_type 0x7f -> 400 unsupported_key_type (step 7 before the proof)"
+    (auth ~sign:false ~set:[ ("peer_id", Cbor.Text ht7f) ] () = (400, "unsupported_key_type"));
+  check "R-m peer_id with a 31-byte identity digest -> 400 unsupported_key_type (decodes; step 7, X-6)"
     (let short = Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x00; digest = String.make 31 '\x07' } in
-     run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text short) ] ())
-     = (400, "unsupported_key_type"))
+     auth ~set:[ ("peer_id", Cbor.Text short) ] () = (400, "unsupported_key_type"))
 
 (* ── R-n, R-o, R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) ─────────────────────────
    R-n (0.8.3.17) is an AUDIT: §6.3 check_path_permission over a null or
@@ -1394,7 +1253,7 @@ let r_nol ~check =
   in
   let exec =
     Wire.make_execute ~request_id:"ro" ~uri:"system/validate/echo" ~operation:"echo" ~params:Wire.empty_params
-      ~author:me.Identity.identity_hash ~capability:cap.Model.hash ()
+      ~author:me.Identity.identity_hash ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
   in
   let cap_tok = token_of [] in
   let own = Identity.sign_entity me exec and cap_sig = Identity.sign_entity me cap_tok in

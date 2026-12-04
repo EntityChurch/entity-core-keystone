@@ -119,7 +119,9 @@ let x2 ~check =
 
 (* ── X3 -- the landed multi-granter ──────────────────────────────────────────── *)
 let x3 ~check =
-  check "X3 no src/ file mentions \"audience\"" (M1_rev11.src_mentions "audience" = []);
+  (* `audience` is an EXECUTE field since 0.8.3.26 (§3.2); the withdrawn multi-granter
+     addressee was its own switch, and that name must not come back. *)
+  check "X3 no src/ file mentions the multi-granter audience switch" (M1_rev11.src_mentions "MULTI_GRANTER_AUDIENCE" = []);
   let mf =
     match List.assoc_opt "system/capability/multi-granter" Type_defs_data.core_types with
     | Some d -> ( match Model.map_get d "fields" with Some (Cbor.Map kvs) -> List.map fst kvs | _ -> [])
@@ -198,22 +200,7 @@ let c3 ~check =
        (Cbor.Map [ (Cbor.Text "peer_pattern", Cbor.Text "default"); (Cbor.Text "grants", Cbor.Array wide); u64 "ttl_ms" 0L ]));
   (* The handshake, keeping the connection and what authenticate delivered. *)
   let conn = Peer.new_conn () in
-  let exec op params =
-    Model.make ~typ:"system/protocol/execute" (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-  in
-  let hello =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (Cbor.Map [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]); (Cbor.Text "nonce", Cbor.Bytes (Peer.random_bytes 32));
-                  u64 "timestamp" (Peer.now_ms ()); (Cbor.Text "peer_id", Cbor.Text k.Identity.peer_id) ])
-  in
-  ignore (Peer.connect_handler p conn (exec "hello" hello) ~included:[]);
-  let a =
-    Model.make ~typ:"system/protocol/connect/authenticate"
-      (Cbor.Map [ (Cbor.Text "peer_id", Cbor.Text k.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes k.Identity.public_key);
-                  (Cbor.Text "key_type", Cbor.Text "ed25519"); (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-  in
-  let sg = Identity.sign_entity k a in
-  let o = Peer.connect_handler p conn (exec "authenticate" a) ~included:(inc [ sg; k.Identity.peer_entity ]) in
+  let o = Sess.authenticate p conn k in
   check "C3 ANTECEDENT: authenticate under a `default` entry with ttl_ms 0 -> 200, established" (o.Peer.status = 200 && conn.Peer.established);
   let token_h = Model.bytes_field o.Peer.result "token" in
   let token = Option.bind token_h (fun th -> List.assoc_opt th o.Peer.included) in

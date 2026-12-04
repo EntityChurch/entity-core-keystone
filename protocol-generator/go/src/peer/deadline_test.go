@@ -3,7 +3,7 @@ package peer
 // R-h of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — GUIDE-CONFORMANCE §7a.1b's
 // `deadline_ms` on dispatch-outbound, enforced at the REQUEST layer (§6.11(c);
 // CONFORMANCE-MATRIX fn ¹⁴(b), at 0 of 46 before this). Two layers:
-//   - transport: a per-call timer on transportIO.outboundWithin, over net.Pipe;
+//   - transport: a per-call timer on transportIO.outboundWithin, over a session;
 //   - handler: param validation, the deadline reaching the seam, expiry -> 503
 //     recv_timeout.
 // Every timing assertion is bounded so a regression fails rather than hangs.
@@ -20,11 +20,12 @@ func rhRequest(id string) Envelope {
 	return NewEnvelope(MakeExecute(id, "system/validate/echo", "echo", mustEntity("primitive/any", emptyMap())))
 }
 
-// A transportIO over one end of a pipe, its read loop routing responses; the
-// other end is returned raw for the test to play the remote.
+// A transportIO over one end of a session, its read loop routing responses; the
+// other end is returned as a frame-stream net.Conn for the test to play the remote.
 func rhPipe(t *testing.T) (*transportIO, net.Conn) {
 	t.Helper()
-	a, b := net.Pipe()
+	a, sb := sessionPair(t)
+	b := &sessWire{Conn: sb.Raw(), sc: sb}
 	tio := newTransportIO(a)
 	go tio.readLoop(func(Envelope) {})
 	t.Cleanup(func() { tio.closeIO(); b.Close() })

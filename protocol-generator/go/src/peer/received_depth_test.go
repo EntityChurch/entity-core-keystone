@@ -62,7 +62,7 @@ func valueDepth(v cbor.Value) int {
 	return 0
 }
 
-// deepHello is a VALID hello EXECUTE (admitted pre-authentication, 200) whose frame
+// deepHello is a VALID connect:renew EXECUTE (admitted on an established session, 200) whose frame
 // nests to exactly `depth`, through an unknown — MUST-ignore — params field `xdeep`
 // holding single-element arrays. Only the bound can refuse it.
 func deepHello(t *testing.T, rid string, depth int) []byte {
@@ -73,14 +73,14 @@ func deepHello(t *testing.T, rid string, depth int) []byte {
 		for i := 0; i < k; i++ {
 			x = cbor.Value{Kind: cbor.KindArray, Array: []cbor.Value{x}}
 		}
-		params := mustEntity("system/protocol/connect/hello", cbor.NewMap(
+		params := mustEntity("primitive/any", cbor.NewMap(
 			cbor.Entry("peer_id", cbor.Text(me.PeerID())),
-			cbor.Entry("nonce", cbor.Bytes(bytes.Repeat([]byte{0x5a}, 32))),
+			cbor.Entry("xbytes", cbor.Bytes(bytes.Repeat([]byte{0x5a}, 32))),
 			cbor.Entry("protocols", strList("entity-core/1.0")),
 			cbor.Entry("timestamp", cbor.Uint(1_700_000_000_000)),
 			cbor.Entry("xdeep", x),
 		))
-		env := NewEnvelope(MakeExecute(rid, "system/protocol/connect", "hello", params))
+		env := NewEnvelope(MakeExecute(rid, "system/protocol/connect", "renew", params))
 		if d := valueDepth(env.ToCbor()); d == depth {
 			return frameOf(t, env)
 		} else if d > depth {
@@ -102,7 +102,7 @@ func q7Listen(t *testing.T) (*Listener, func() net.Conn) {
 		t.Fatal(err)
 	}
 	return ln, func() net.Conn {
-		c, err := net.Dial("tcp", ln.Addr().String())
+		c, err := wireTo(t, ln)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +142,7 @@ func TestQ7PeerProducedDepthIsAdmitted(t *testing.T) {
 	}
 	defer ln.Close()
 	me, _ := MakeIdentity(fixedSeed(0x22))
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		t.Fatal(err)
 	}

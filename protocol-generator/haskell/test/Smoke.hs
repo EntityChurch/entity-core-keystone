@@ -3,12 +3,14 @@
 -- | S3 smoke runner — boots TWO Haskell peers over real loopback TCP and drives
 -- the lifecycle scenario, all green:
 --
---   1. §4.1 handshake (hello → authenticate; session + §4.4/§6.9a initial cap).
+--   1. §4.0 session + §4.1 exchange: the client DIALS (the library's initiator),
+--      authenticates the responder's first frame (§4.7), sends authenticate and
+--      receives the §4.4/§6.9a initial cap.
 --   2. EXECUTE on an unregistered path → 404.
 --   3. Authority-gated tree get → 200 (discovery-floor grant admits system/type/*).
 --   4. capability request → 200 (mints a bounded child cap).
 --   5. request_id demux (N7): N concurrent EXECUTEs each correlate to their reply.
---   6. Clean teardown (no hangs; STM/green-thread cleanup).
+--   6. Clean teardown: a graceful §4.0 close (both CLOSEs), no hangs.
 --   7. (--validate surface) register → dispatch round-trip + dispatch-outbound
 --      reentry self-check (the §7a handlers, B-role on the same connection).
 --
@@ -37,10 +39,10 @@ import System.Timeout (timeout)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), createPeer)
+import EntityCore.Peer (Conn (..), DialTarget (..), Remote (..), createPeer)
 import EntityCore.SeedPolicy (SeedPolicy (..))
-import EntityCore.Transport (ConnIOHandle, acceptLoop, listenOn, runWithConn, sendOver)
-import EntityCore.Wire (makeExecute)
+import EntityCore.Transport (ConnIOHandle, Dialed (..), acceptLoop, closeSession, dialSession, listenOn, sendOver)
+import EntityCore.Wire (makeConnectExecute, makeExecuteTo)
 
 -- ── test harness ──────────────────────────────────────────────────────────────
 
@@ -81,6 +83,7 @@ data Client = Client
   , clCap :: IORef (Maybe Entity) -- the §4.4 initial cap (the granted token)
   , clCapSig :: IORef (Maybe Entity) -- its signature
   , clGranter :: IORef (Maybe Entity) -- the server peer entity (granter)
+  , clServer :: Text -- the session's peer: every request's audience (§3.2)
   }
 
 -- | Atomic request-id allocation: 'atomicModifyIORef'' so 16 concurrent senders
@@ -101,7 +104,7 @@ sendAuthed cl uri operation params resource = do
   mgranter <- readIORef (clGranter cl)
   let ident = clIdent cl
       capHash = maybe BS.empty entHash mcap
-      exec = makeExecute rid uri operation params resource (idIdentityHash ident) (Just capHash)
+      exec = makeExecuteTo (Just (clServer cl)) rid uri operation params resource (idIdentityHash ident) (Just capHash)
       execSig = signEntity ident exec
       included =
         [ (idIdentityHash ident, idPeerEntity ident)
@@ -112,73 +115,22 @@ sendAuthed cl uri operation params resource = do
           ++ maybe [] (\g -> [(entHash g, g)]) mgranter
   sendOver (clHandle cl) (Envelope exec included)
 
--- ── handshake (§4.1 / §4.6) ───────────────────────────────────────────────────
+-- ── the session's grant (§4.4) ─────────────────────────────────────────────
 
-handshake :: Client -> IO Bool
-handshake cl = do
-  let ident = clIdent cl
-  -- hello (unauthenticated EXECUTE on system/protocol/connect)
-  ridH <- nextReqId cl
-  -- §4.5 makes `protocols` REQUIRED on a hello with NO default, so a client that omits it
-  -- is refused `400 invalid_request` by our own responder. This fixture omitted it and had
-  -- been red since the §4.7 connect-error ladder landed on this peer -- unswept, because
-  -- the peer had no run-s3.sh for the axis to reach. A test client is a peer too: every
-  -- in-tree site that BUILDS a hello has to carry the field. Key order is canonical
-  -- length-then-lex: nonce(5) peer_id(7) key_types(9) protocols(9) timestamp(9)
-  -- hash_formats(12).
-  -- R-f′ (0.8.3.14): `nonce` is REQUIRED too (§4.7 step 4), so it rides here with the
-  -- type's `timestamp`.
-  helloTs <- fmap (round . (* 1000)) getPOSIXTime
-  let helloParams = makeEntity "primitive/any" (VMap
-        [ (VText "nonce",        VBytes (BS.replicate 32 0x5a))
-        , (VText "peer_id",      VText (idPeerId ident))
-        , (VText "key_types",    VArray [VText "ed25519"])
-        , (VText "protocols",    VArray [VText "entity-core/1.0"])
-        , (VText "timestamp",    VUInt helloTs)
-        , (VText "hash_formats", VArray [VText "ecfv1-sha256"]) ])
-      helloExec = makeExecute ridH "system/protocol/connect" "hello" helloParams Nothing (idIdentityHash ident) (Just BS.empty)
-  helloResp <- sendOver (clHandle cl) (Envelope helloExec [(idIdentityHash ident, idPeerEntity ident)])
-  okHello <- assertEq "handshake: hello → 200" 200 (statusOf helloResp)
-  let nonce = case helloResp >>= resultEntityOf >>= (`bytesField` "nonce") of
-        Just nn -> nn
-        Nothing -> BS.empty
-      serverPeerId = fromMaybe "" (helloResp >>= resultEntityOf >>= (`textField` "peer_id"))
-  okPid <- assertEq "handshake: remote peer_id present" True (not (T.null serverPeerId))
-  -- authenticate: params carry public_key + echoed nonce + claimed peer_id; the
-  -- auth entity is signed (the §4.6 proof-of-possession).
-  ridA <- nextReqId cl
-  let authEntity =
-        makeEntity
-          "primitive/any"
-          ( VMap
-              [ (VText "public_key", VBytes (idPublicKey ident))
-              , (VText "key_type", VText "ed25519") -- required at §4.7 step 4 (R-f′)
-              , (VText "nonce", VBytes nonce)
-              , (VText "peer_id", VText (idPeerId ident))
-              ]
-          )
-      authSig = signEntity ident authEntity
-      authExec = makeExecute ridA "system/protocol/connect" "authenticate" authEntity Nothing (idIdentityHash ident) (Just BS.empty)
-      authIncluded =
-        [ (idIdentityHash ident, idPeerEntity ident)
-        , (entHash authSig, authSig)
-        ]
-  authResp <- sendOver (clHandle cl) (Envelope authExec authIncluded)
-  okAuth <- assertEq "handshake: authenticate → 200" 200 (statusOf authResp)
-  -- capture the granted cap + its signature + the granter (server) peer from the
-  -- authenticate response's included set, for subsequent authed EXECUTEs.
-  case authResp of
-    Just env -> do
-      let inc = envIncluded env
-          tokenHash = resultEntityOf env >>= (`bytesField` "token")
-          token = tokenHash >>= (`lookup` inc)
-          tokSig = token >>= \t -> findSigFor (entHash t) inc
-          granter = case [e | (_, e) <- inc, entType e == "system/peer"] of (e : _) -> Just e; _ -> Nothing
-      writeIORef (clCap cl) token
-      writeIORef (clCapSig cl) tokSig
-      writeIORef (clGranter cl) granter
-    Nothing -> pure ()
-  pure (okHello && okPid && okAuth)
+-- | Capture the granted cap, its signature and the granter (server) peer from the
+-- authenticate response, for subsequent authed EXECUTEs.
+captureGrant :: Client -> Maybe (Entity, [(BS.ByteString, Entity)]) -> IO Bool
+captureGrant cl mg = case mg of
+  Nothing -> pure False
+  Just (result, inc) -> do
+    let tokenHash = result `bytesField` "token"
+        token = tokenHash >>= (`lookup` inc)
+        tokSig = token >>= \t -> findSigFor (entHash t) inc
+        granter = case [e | (_, e) <- inc, entType e == "system/peer"] of (e : _) -> Just e; _ -> Nothing
+    writeIORef (clCap cl) token
+    writeIORef (clCapSig cl) tokSig
+    writeIORef (clGranter cl) granter
+    pure (token /= Nothing && tokSig /= Nothing)
   where
     findSigFor h inc = case [e | (_, e) <- inc, entType e == "system/signature", bytesField e "target" == Just h] of
       (e : _) -> Just e
@@ -214,33 +166,39 @@ main = withSocketsDo $ do
   -- the client's own system/validate/echo is reachable for the reentry target.
   clientPeer <- createPeer (idSeed clientIdent) SeedPolicyStandard True
 
-  -- Dial the server; get a bidirectional connection (the client's Peer serves
-  -- reentrant EXECUTEs on it).
-  addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just "127.0.0.1") (Just (show port))
-  csock <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
-  connect csock (addrAddress addr)
-  (clientConn, handle) <- runWithConn clientPeer csock
-
+  -- Dial the server as the INITIATOR (§4.0, §4.1): the key exchange, §4.7's
+  -- checks on the responder's first frame, authenticate. The client's Peer serves
+  -- the server's EXECUTEs on the same session (§4.1: symmetric).
+  dialed <- dialSession clientPeer "127.0.0.1" port (DialPeer (idPeerId serverIdent))
+  results <- newIORef []
+  let record b = modifyIORef' results (b :)
+  d <- case dialed of
+    Left e -> BC.putStrLn (BC.pack ("  FAIL dial: " ++ e)) >> exitFailure
+    Right x -> pure x
+  let handle = dHandle d
   ctr <- newIORef 0
   capRef <- newIORef Nothing
   capSigRef <- newIORef Nothing
   granterRef <- newIORef Nothing
-  let cl = Client clientIdent handle ctr capRef capSigRef granterRef
+  let cl = Client clientIdent handle ctr capRef capSigRef granterRef (idPeerId serverIdent)
 
-  results <- newIORef []
-  let record b = modifyIORef' results (b :)
+  -- 1. the session: established, the responder authenticated as the dialed peer,
+  -- the initial cap delivered
+  assertEq "session: the responder is the dialed peer (§4.7)" (idPeerId serverIdent) (remotePeerId (dRemote d)) >>= record
+  established <- readIORef (connEstablished (dConn d))
+  assertEq "session: established at the initiator" True established >>= record
+  captureGrant cl (dGrant d) >>= assertEq "session: authenticate delivered a signed grant (§4.4)" True >>= record
 
-  -- 1. handshake
-  hsOk <- handshake cl
-  record hsOk
-  -- The client is the INITIATOR, and this library has no initiator (Q-4: it never
-  -- dials and never sends a hello), so this driver stands in for one: once ITS
-  -- authenticate is answered 200 the connection is established from its side too.
-  -- Since Q-R R8 (2026-10-03) the client peer's dispatcher refuses every non-connect
-  -- EXECUTE on a connection that is not established (401 authentication_failed,
-  -- §4.2 / §4.7 0.8.2.5), and step 7b's reentrant echo arrives on THIS connection,
-  -- so without this line the reentry leg would be refused — correctly.
-  if hsOk then writeIORef (connEstablished clientConn) True else pure ()
+  -- 1b. a dial naming ANOTHER peer authenticates nobody: §4.7 check 2 ends it
+  wrong <- dialSession clientPeer "127.0.0.1" port (DialPeer (idPeerId clientIdent))
+  assertEq "dial naming the wrong peer → refused before identifying (§4.7)" True (either (const True) (const False) wrong) >>= record
+
+  -- 1c. connect operations on the established session (§4.2, §4.4, §4.7)
+  let connectOp rid op params = sendOverT handle (Envelope (makeConnectExecute rid op params) [])
+  rRenew <- connectOp "c-renew" "renew" (makeEntity "primitive/any" (VMap []))
+  assertEq "connect:renew → 200 (a fresh grant)" 200 (statusOf rRenew) >>= record
+  rPing <- connectOp "c-ping" "ping" (makeEntity "primitive/any" (VMap []))
+  assertEq "connect:ping → 501 unsupported_operation" (501, Just "unsupported_operation") (statusOf rPing, codeOf rPing) >>= record
 
   -- 2. EXECUTE on an unregistered path → 404
   let bogusParams = makeEntity "primitive/any" (VMap [])
@@ -418,11 +376,26 @@ main = withSocketsDo $ do
   rOther <- sendOverT (clHandle cl) (Envelope otherRoot [])
   assertEq "non-EXECUTE root → 400 invalid_request (a coded frame, not silence)" (400, Just "invalid_request") (statusOf rOther, codeOf rOther) >>= record
 
-  -- 6. teardown — close the client connection; the listener + green threads are
-  -- reaped on process exit (closing lsock under a blocked accept races a
-  -- threadWait, so we leave it to RTS shutdown).
-  close csock
-  threadDelay 50000
+  -- ── 10. §4.2a: a session carries only frames its peer authored ─────────────
+  let stranger = either error id (identityOfSeed (BC.replicate 32 '\x33'))
+  ridS <- nextReqId cl
+  let sExec = makeExecuteTo (Just (idPeerId serverIdent)) ridS "system/tree" "get" getParams (Just typeRes) (idIdentityHash stranger) Nothing
+      sSig = signEntity stranger sExec
+  rS <- sendOverT handle (Envelope sExec [(idIdentityHash stranger, idPeerEntity stranger), (entHash sSig, sSig)])
+  assertEq "author ≠ the session's peer → 401 not_session_author" (401, Just "not_session_author") (statusOf rS, codeOf rS) >>= record
+  -- the audience is in the signed request (§3.2): another peer's → 400
+  ridA <- nextReqId cl
+  mcapA <- readIORef capRef
+  let aExec = makeExecuteTo (Just (idPeerId clientIdent)) ridA "system/tree" "get" getParams (Just typeRes) (idIdentityHash clientIdent) (entHash <$> mcapA)
+      aSig = signEntity clientIdent aExec
+  rA <- sendOverT handle (Envelope aExec [(idIdentityHash clientIdent, idPeerEntity clientIdent), (entHash aSig, aSig)])
+  assertEq "audience ≠ the responder → 400 invalid_request" (400, Just "invalid_request") (statusOf rA, codeOf rA) >>= record
+
+  -- 6. teardown — a graceful §4.0 close from this side: CLOSE, the server answers
+  -- what it admitted and sends its own, the transport ends. Bounded.
+  closed <- timeout 5000000 (closeSession handle)
+  assertEq "graceful close: both CLOSEs, the session ends" (Just ()) closed >>= record
+  _ <- pure lsock
 
   rs <- readIORef results
   let passed = length (filter id rs)

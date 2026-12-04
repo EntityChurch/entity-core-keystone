@@ -174,3 +174,44 @@ local-env multisig skip (1). 0 FAIL-severity records confirms the summary.
 per-language conformance target string to the live `75c532e` value (653·0F·94S) so the
 reproducibility coordinate matches the pinned oracle, rather than carrying the 576 figure
 from an earlier oracle. NOT a conformance blocker.
+
+## A-GO-008: the encrypted session (core 0.8.3.26 §4) — where the text did not decide
+
+**Date:** 2026-10-13 · **Spec:** `spec-data/v0.8.3.26` · **Status:** decided locally, fail-closed where possible
+
+1. **An unimplemented connect operation before establishment.** §4.7 step 2: *"501
+   unsupported_operation … in any state"*; §4.2 and §6.5's tree: before establishment
+   *"`authenticate`, or pipelined behind it → Connection handler; anything else → end the
+   session, no frame"*. **Choice:** §4.2/§6.5 — no frame (a `ping`, `hello` or `renew` as the
+   first frame ends the session). On an established session it is 501.
+2. **The connect URI's spelling.** §4.3 says peer-relative during setup; the candidate oracle
+   authenticates at `entity://{peer}/system/protocol/connect`. **Choice:** every §1.4
+   spelling that names this peer reaches the connect handler; one naming another peer is
+   "anything else".
+3. **An EXECUTE with no `author` on a non-connect path.** §4.2a: *"Otherwise it is 401
+   not_session_author"*; §6.5's tree and §4.7's address table route only *"author present
+   and not the session's peer"* there. **Choice:** the tree — absent author reaches
+   `verify_request`, 401 `authentication_failed`. Both are 401.
+4. **`audience` absent on an EXECUTE carrying `author`.** §3.2 makes it required but names no
+   code for absence. **Choice:** 400 `invalid_request` at the address gate, the code for
+   `audience` ≠ local. A request not on a session (in-process dispatch) is not asked for it.
+   ENTITY-NATIVE-TYPE-SYSTEM 4.7 §9.4 does not declare `audience`; the execute type is
+   rendered from §9.4 unchanged.
+5. **A first frame whose root is not an EXECUTE.** §4.11's row answers 400 `invalid_request`;
+   §4.2 says anything but `authenticate` ends the session with no frame. **Choice:** no frame.
+   A first frame that never becomes an Envelope (undecodable, non-canonical, oversize) is
+   answered with its §4.11 code — it is the would-be `authenticate` and the first frame has
+   been sent — then drained and closed like a refused `authenticate`.
+6. **Which proof.** §4.6 step 1 says "the included proof". **Choice:** responder — the one
+   session-proof matching role, peer_id and binding, else 401; initiator — exactly one
+   session-proof in the first frame, else the session ends.
+7. **`authenticate.grant`.** Checked as structure (an embedded `system/capability/grant`
+   with a `token`), recorded on the session, not verified (nothing spends it yet).
+8. **Bounds (§4.10 (e)–(h)).** Declared: 256 unauthenticated sessions, oldest dropped; 10 s;
+   64 KiB; 1,000 handshakes/s across the peer (`renew` included). *"SHOULD also per source"*
+   is not implemented (one bucket).
+9. **Drain cut off.** Past the 30 s drain deadline the transport ends WITHOUT `CLOSE`: a CLOSE
+   would tell the other end that its admitted, unanswered requests were not admitted.
+10. **A retry.** This peer offers one suite, so any retry byte names a `k` it did not offer
+    and aborts; the "second retry" rule is unreachable from this initiator.
+11. **Session lifetime.** The RECOMMENDED replacement within 24 hours is not implemented.

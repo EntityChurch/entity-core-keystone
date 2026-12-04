@@ -69,8 +69,10 @@ final class Rev15Tests: XCTestCase {
     func send(_ peer: Peer, by: Identity, uri: String, op: String, params: BuiltEntity,
               capability: [UInt8], included: [BuiltEntity], targets: [String]? = nil,
               rid: String = "r15") async throws -> Resp {
+        let aud = await peer.localPeerID
         let exec = try Wire.buildExecute(requestID: rid, uri: uri, operation: op, params: params,
-                                         author: by.identityHash, capability: capability, resourceTargets: targets)
+                                         author: by.identityHash, capability: capability, resourceTargets: targets,
+                                         audience: aud)
         var seen = Set<HashKey>()
         let inc = ([try by.signatureEntity(target: exec.hash), by.peerEntity] + included)
             .filter { seen.insert(HashKey($0.hash)).inserted }
@@ -151,25 +153,9 @@ final class Rev15Tests: XCTestCase {
                               capability: op.hash, included: oinc, rid: rid)
     }
 
-    /// hello + authenticate as `id` on `conn`; the minted token.
+    /// The session's `authenticate` as `id` on `conn`; the minted token.
     func authenticate(_ peer: Peer, as id: Identity, conn: Int) async throws -> Entity? {
-        let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
-            ("peer_id", .text(id.peerID)), ("nonce", .bytes([UInt8](repeating: 9, count: 32))),
-            ("protocols", .array([.text("entity-core/1.0")])), ("timestamp", .uint(now)),
-            ("hash_formats", .array([.text("ecfv1-sha256")])), ("key_types", .array([.text("ed25519")])),
-        ])
-        let hx = try Wire.buildExecute(requestID: "r15-hello", uri: "system/protocol/connect", operation: "hello", params: hello)
-        let hr = await peer.dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: hx)), connID: conn, outbound: nil)
-        guard let nonce = hr.response.entity.data.mapValue("result")?.mapValue("data")?.bytesAt("nonce") else {
-            XCTFail("hello answered no nonce"); return nil
-        }
-        let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: [
-            ("peer_id", .text(id.peerID)), ("public_key", .bytes(id.publicKey)),
-            ("key_type", .text("ed25519")), ("nonce", .bytes(nonce)),
-        ])
-        let ax = try Wire.buildExecute(requestID: "r15-auth", uri: "system/protocol/connect", operation: "authenticate", params: auth)
-        let ar = await peer.dispatch(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: ax, included: [
-            try id.signatureEntity(target: auth.hash), id.peerEntity])), connID: conn, outbound: nil)
+        let ar = try await peer.authenticateSession(conn, as: id)
         XCTAssertEqual(ar.response.entity.data.uintAt("status"), 200, "precondition: the handshake")
         return ar.included.first(where: { $0.entity.type == "system/capability/token" })?.entity
     }

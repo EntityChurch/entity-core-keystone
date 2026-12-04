@@ -104,14 +104,14 @@ wellFormedNotEcf =
 spec :: Spec
 spec = describe "Q-6 / P-6: invalid_request is not well-formed; non_canonical_ecf is well-formed, not ECF (correlated)" $ do
   it "the base frame is canonical and admitted (control)" $
-    withListeningPeer $ \_ port -> withConn port $ \s ->
+    withListeningPeer $ \_ port -> withEstConn port $ \s ->
       rxSend s (base "wf-ok") `shouldReturn` Answer 200 "" "wf-ok"
   mapM_ (driveRow False) notWellFormed
   mapM_ (driveRow True) wellFormedNotEcf
   where
     driveRow correlated (member, code, mk) =
       it ((if correlated then "well-formed, not ECF: " else "not well-formed: ") ++ member ++ " -> 400 " ++ T.unpack code ++ (if correlated then ", correlated" else "") ++ "; the connection then serves a hello") $
-        withListeningPeer $ \_ port -> withConn port $ \s -> do
+        withListeningPeer $ \_ port -> withEstConn port $ \s -> do
           let rid = "wf-row"
           a <- rxSend s (mk rid)
           b <- rxSend s (helloFrame "wf-after")

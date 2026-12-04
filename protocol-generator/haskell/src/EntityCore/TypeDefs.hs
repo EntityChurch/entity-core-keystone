@@ -7,10 +7,10 @@
 -- through the native S2 codec, NOT by ingesting fixture bytes — the entity's
 -- content_hash is computed by our own encoder over the model, then byte-diffed
 -- against the canonical type-registry vectors (the S8 drift target). A core peer
--- publishes exactly the §9.5 floor — the 53 core + operational + type-system
+-- publishes exactly the §9.5 floor — the 54 core + operational + type-system
 -- bootstrap types; extension vocabularies (compute\/*, content\/*, …) are NOT
 -- published by a core peer (refined G4 \/ F17). The oracle's @type_system@
--- category matches the 53 floor as a hard FAIL gate and WARNs (matched-if-present)
+-- category matches the 54 floor as a hard FAIL gate and WARNs (matched-if-present)
 -- on the non-floor types it also probes.
 --
 -- Omit-empty: an absent\/false\/zero field drops the key, so the rendered ECF map
@@ -160,7 +160,7 @@ spListingEntry = fref "system/tree/listing-entry"
 spType         = fref "system/type"
 spTypeName     = fref "system/type/name"
 
--- ── the 53 core type definitions ──────────────────────────────────────────────
+-- ── the 54 core type definitions ──────────────────────────────────────────────
 
 allTypes :: [TypeDef]
 allTypes =
@@ -209,22 +209,34 @@ allTypes =
       , ("target", fref "system/hash")
       ]
 
-    -- protocol surface (6)
+    -- protocol surface (7)
+  -- The three connect types are this peer's own render of ENTITY-NATIVE-TYPE-SYSTEM
+  -- 4.7 §9.2, §9.3 and the session-proof paragraph (core 0.8.3.26 §3.8): no nonce,
+  -- hello's skew_ms, authenticate's declarations and grant. Their hashes are pinned
+  -- in TypeRegistrySpec as AHEAD of the shared corpus, to be diffed against the
+  -- oracle's at the re-pin.
   , def "system/protocol/connect/authenticate" `withFields`
-      [ ("key_type", fref "primitive/string")
-      , ("nonce", fref "primitive/bytes")
-      , ("peer_id", fref "system/peer-id")
+      [ ("peer_id", fref "system/peer-id")
       , ("public_key", fref "primitive/bytes")
-      ]
-  , def "system/protocol/connect/hello" `withFields`
-      [ ("protocols", farray spString)
-      , ("nonce", fref "primitive/bytes")
-      , ("peer_id", fref "system/peer-id")
+      , ("key_type", fref "primitive/string")
+      , ("protocols", farray spString)
       , ("timestamp", fref "primitive/uint")
-      , ("compression", opt (farray spString))
-      , ("encryption", opt (farray spString))
       , ("hash_formats", opt (farray spString))
       , ("key_types", opt (farray spString))
+      , ("grant", opt (fref "system/capability/grant"))
+      ]
+  , def "system/protocol/connect/hello" `withFields`
+      [ ("peer_id", fref "system/peer-id")
+      , ("protocols", farray spString)
+      , ("timestamp", fref "primitive/uint")
+      , ("hash_formats", opt (farray spString))
+      , ("key_types", opt (farray spString))
+      , ("skew_ms", opt (fref "primitive/uint"))
+      ]
+  , def "system/protocol/connect/session-proof" `withFields`
+      [ ("role", fref "primitive/string")
+      , ("peer_id", fref "system/peer-id")
+      , ("binding", fref "primitive/bytes")
       ]
   , def "system/protocol/error" `withFields`
       [ ("code", fref "primitive/string")
@@ -432,7 +444,7 @@ allTypes =
   , def "system/deletion-marker"
   ]
 
--- | The number of core types published (53).
+-- | The number of core types published (54, the §9.5 floor at 4.7).
 coreTypeCount :: Int
 coreTypeCount = length allTypes
 

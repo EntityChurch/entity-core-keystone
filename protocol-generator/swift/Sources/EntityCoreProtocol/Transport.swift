@@ -1,91 +1,109 @@
-// Transport.swift — L4: TCP listener/dialer + per-connection actor with reentrant
-// demux (§6.11), inbound-concurrent-with-outbound (§4.8), request_id correlation
-// (N7), and the §6.13b handler-outbound reentry seam.
+// Transport.swift — L4: the session listener, the per-session `Connection` actor with reentrant
+// demux (§6.11), inbound-concurrent-with-outbound (§4.8), request_id correlation per session
+// (§4.2a, §6.11 (b)), establishment (§4.1/§4.2), symmetry (either end sends an EXECUTE once
+// established, §4.1) and close in both directions (§4.0 *Close*).
 //
-// CONCURRENCY MODEL. Each connection is a `Connection` actor owning the pending-
-// response table (request_id → continuation) and the outbound request_id counter.
-// A single reader runs in a detached Task doing BLOCKING frame reads (on the
-// concurrency pool, so it doesn't stall cooperative tasks):
-//   - EXECUTE_RESPONSE → resume the awaiting continuation by request_id (§6.11(b)
-//     out-of-order tolerant; N7 demux). NOT serialized on the reader.
-//   - EXECUTE         → dispatch CONCURRENTLY on a child Task (§4.8 — inbound
-//     processing never blocks on outbound, and the reader keeps reading). The
-//     handler gets the §6.13b `outbound` closure that originates back over THIS
-//     same connection (reentry) and awaits the correlated reply.
-// Writes are serialized by the Socket's mutex. Per-request deadlines are at the
-// request layer (§6.11(c)), not connection-wide. This actor/structured-concurrency
-// model is distinct from all six prior peers (threads/event-loops/BEAM).
+// Every connection is a session (§4.0 0.8.3.26): the `Server` runs the responder's key exchange
+// on each accepted stream and sends its first frame; `PeerClient` runs the initiator's. A
+// `Connection` only ever reads and writes frames through its `SessionChannel`.
+//
+// CONCURRENCY MODEL. Each session is a `Connection` actor owning the pending-response table
+// (request_id → continuation) and the admission state. A single reader does BLOCKING reads on a
+// dedicated thread:
+//   - EXECUTE_RESPONSE → resume the awaiting call by request_id (§6.11(b)); one answering
+//     nothing outstanding on this session is discarded (§4.2a).
+//   - EXECUTE → admitted and dispatched CONCURRENTLY on a child Task (§4.8). A handler may
+//     originate back over THIS session (§6.13b reentry) and await the correlated reply.
+// Writes go through the channel's one lock (§6.11 (a′)). Deadlines are per request (§6.11(c)).
 
 import struct Foundation.Data
 
-/// A live connection: reader-demux + reentrant outbound. Bridges blocking socket
-/// I/O to the async Peer actor.
+/// A live session: reader-demux + reentrant outbound, as initiator or responder.
 public actor Connection {
-    private let socket: Socket
+    public enum Role: Sendable { case initiator, responder }
+
+    let channel: SessionChannel
     private let peer: Peer
     private let connID: Int
+    public let role: Role
     private var nextRequestSeq: UInt64 = 0
-    /// One outbound call awaiting its EXECUTE_RESPONSE. `token` is unique per CALL, not
-    /// per request_id: a per-call deadline (R-h) expires the call that armed it and no
-    /// other, even if a later call reuses the request_id.
+    /// One outbound call awaiting its EXECUTE_RESPONSE. `token` is unique per CALL (R-h).
     private struct PendingCall {
         let cont: CheckedContinuation<Envelope, Error>
         let token: UInt64
     }
-    /// request_id → the call awaiting an EXECUTE_RESPONSE (§6.11 demux). WHOEVER REMOVES
-    /// AN ENTRY RESUMES IT, and only they do — reply, deadline and teardown all go
-    /// through `removeValue`, on this actor — which is what makes the resume exactly once.
+    /// request_id → the call awaiting an EXECUTE_RESPONSE on THIS session (§4.2a: request_id is
+    /// per session). WHOEVER REMOVES AN ENTRY RESUMES IT, and only they do.
     private var pending: [String: PendingCall] = [:]
     private var nextToken: UInt64 = 0
-    /// ADMITTED inbound requests not yet answered (R-j, §4.11 0.8.2.29): "where any
-    /// admitted request is in flight on that connection ... the peer MUST NOT close".
-    /// Incremented on the actor BEFORE the request's task starts, so there is no window
-    /// in which a dispatched request is uncounted; decremented after its response is
-    /// written.
+    /// ADMITTED inbound requests not yet answered (§4.9(c), §4.11, §4.0 *Close* (2)).
     private var inflight = 0
     private var readerTask: Task<Void, Never>?
-    private var closed = false
-    /// Liveness flag readable WITHOUT entering the actor (for the server's churn
-    /// prune). Set false once the reader loop has torn down.
+    private var finished = false
+
+    /// §4.2: established once the responder accepts `authenticate`.
+    private var established = false
+    /// The initiator's own `authenticate` in flight: its request id and who it authenticated.
+    private var initiatorAuth: (requestID: String, remotePeerID: String, remoteIdentityHash: [UInt8])?
+    /// Called once, when the session is established (the server's §4.10(e) bookkeeping).
+    private let onEstablished: (@Sendable () -> Void)?
+
+    // §4.0 *Close — both directions*.
+    /// (1) Stopped admitting: a later EXECUTE is `503 session_closing`.
+    private var closing = false
+    /// (2) Our `CLOSE` is sent; inbound EXECUTEs are read and discarded.
+    private var closeSent = false
+    /// (3) The other end's `CLOSE` arrived.
+    private var closeReceived = false
+    private var drainTimer: Task<Void, Never>?
+
+    /// Liveness flag readable WITHOUT entering the actor (the server's churn prune).
     private let active = AtomicFlag(true)
     public nonisolated var readerActive: Bool { active.value }
 
-    public init(socket: Socket, peer: Peer, connID: Int) {
-        self.socket = socket
+    init(channel: SessionChannel, peer: Peer, connID: Int, role: Role,
+         onEstablished: (@Sendable () -> Void)? = nil) {
+        self.channel = channel
         self.peer = peer
         self.connID = connID
+        self.role = role
+        self.onEstablished = onEstablished
     }
 
-    /// Start the reader loop. Returns immediately; the loop runs until EOF/close. (The
-    /// closer it registered for S-9's session end is deleted with S-9, rev-12 M1 round.)
-    public func start() async {
+    /// Start the reader loop. Returns immediately.
+    func start() {
         readerTask = Task { [weak self] in
             await self?.readLoop()
         }
     }
 
-    /// Block until the reader loop finishes (used by the server-side serve task).
+    /// Block until the reader loop finishes.
     public func wait() async {
         await readerTask?.value
     }
 
-    /// Put the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires on the wire for a frame
-    /// refused BEFORE it becomes an admitted request.
-    ///
-    /// > "A peer that refuses a frame pre-admission MUST put a coded EXECUTE_RESPONSE on
-    /// > the wire `[MUST]` — correlated by `request_id` where the id is available, and
-    /// > otherwise as a best-effort coded frame carrying no correlation."
-    ///
-    /// §4.9(c)'s deliver-or-signal rule is scoped to *"every request the peer ADMITS"*
-    /// and therefore reaches NONE of these, which is why §4.11 exists. The two
-    /// non-conformant behaviours it names are SEPARATE failures and this peer had one of
-    /// each: DROPPING the frame (the un-salvageable arm below fell through to silence —
-    /// *"the weaker of the two precisely because nothing surfaces it"*) and CLOSING with
-    /// no coded frame (the oversize/truncated arm, which broke out of the read loop, and
-    /// the non-EXECUTE root, which called `teardown()` directly).
-    ///
-    /// An EMPTY `requestID` IS the best-effort form, not a bug: it is what the section
-    /// prescribes where no id can be recovered.
+    public var isEstablished: Bool { established }
+
+    /// Mark the session established (the responder after `authenticate` is accepted; the
+    /// initiator when its `authenticate` answers 200). Disarms the pre-establishment bounds.
+    private func markEstablished() {
+        guard !established else { return }
+        established = true
+        channel.budget.disarm()
+        onEstablished?()
+    }
+
+    /// The INITIATOR registers its `authenticate` before sending it, so the reader marks the
+    /// session established the moment the 200 arrives — before any EXECUTE the responder
+    /// sends behind it is read (§4.1: either end may send once established).
+    func expectAuthenticate(requestID: String, remotePeerID: String, remoteIdentityHash: [UInt8]) {
+        initiatorAuth = (requestID, remotePeerID, remoteIdentityHash)
+    }
+
+    /// Put the coded EXECUTE_RESPONSE §4.11 requires on the wire for a frame refused BEFORE it
+    /// becomes an admitted request — correlated by `request_id` where the id is available, and
+    /// otherwise as the best-effort uncorrelated frame (an empty `request_id`). Inside a
+    /// session only (§4.11 0.8.3.26).
     private func refusePreAdmission(requestID: String, status: UInt64, code: String) async {
         guard let err = try? Wire.errorEntity(code: code, message: nil),
               let root = try? Wire.buildResponse(requestID: requestID, status: status, result: err),
@@ -94,89 +112,129 @@ public actor Connection {
     }
 
     private func readLoop() async {
-        // Blocking reads happen on a detached task so the actor isn't pinned; each
-        // frame is handed back onto the actor for demux.
-        while !closed {
-            // Blocking read on a DEDICATED OS thread (§7b): a blocking read parked on
-            // the small cooperative pool starves accepts/other readers under churn
-            // (t2_2 i/o-timeout). A fresh thread per read keeps the pool free.
-            let (outcome, declared) = await onBlockingThread { [socket] in
-                socket.readFrameDeclared()
-            }
-            let frame: [UInt8]
+        while !finished {
+            let outcome = await onBlockingThread { [channel] in channel.readFrame() }
             switch outcome {
-            case .closed:
-                // An ordinary hangup at a frame boundary. Not a refusal of anything and
-                // nobody left to answer (§4.11).
-                await teardown()
+            case .failed:
+                // §4.0: a message that fails to decrypt or is malformed ends the session with
+                // no byte sent. So does an exceeded pre-establishment bound (§4.10 (e)–(h)).
+                await finish()
                 return
-            case .refused(let e):
-                // §4.11 makes the coded frame mandatory on both framing arms.
+            case .ended:
+                // The transport ended without CLOSE: truncated (§4.0 (4)); outstanding
+                // requests fail as connection_broken (§6.12).
+                await finish()
+                return
+            case .closeReceived:
+                await remoteClosed()
+                return
+            case .refused(let e, let declared):
+                // §4.10(a) at the length prefix. Before establishment nothing is answered
+                // but `authenticate`: the session ends with no frame (§4.2).
+                guard established else { await finish(); return }
                 let r = Wire.preAdmissionRefusal(e)
                 await refusePreAdmission(requestID: "", status: r.status, code: r.code)
-                // OVERSIZE (R-j, §4.11 0.8.2.29): the length prefix COMPLETED, so the
-                // stream is resynchronizable — and "where the close is a choice, it is
-                // bounded by what it costs": with an admitted request in flight the peer
-                // MUST NOT close. Discard exactly the declared length, streamed and never
-                // buffered (§4.10(a) still binds), and keep serving. With nothing in
-                // flight the close stays our choice and we take it: an idle connection
-                // announcing a huge body costs one close, not a drain (the coordinator's
-                // option (b)). This closed unconditionally until 2026-10-01.
-                //
-                // The TRUNCATED arm never resynchronizes — the body never arrived — and
-                // always ends the loop.
-                if case .frameTooLarge = e, inflight > 0 {
-                    let drained = await onBlockingThread { [socket] in socket.discard(declared) }
+                // The prefix completed, so the stream is resynchronizable: with an admitted
+                // request in flight the peer MUST NOT close (§4.11 0.8.2.29) — discard exactly
+                // the declared length and keep serving. Idle, the close is our choice.
+                if inflight > 0 {
+                    let drained = await onBlockingThread { [channel] in channel.discard(declared) }
                     if drained { continue }
+                    await finish()
+                    return
                 }
-                await teardown()
+                // Idle: nothing admitted is owed, so CLOSE goes out now; the declared body that
+                // follows is not read (the drain is cut off here rather than at the deadline).
+                beginClose()
+                await finish()
                 return
-            case .frame(let f):
-                frame = f
-            }
-            do {
-                let env = try Wire.decodeEnvelope(frame)
-                await handleFrame(env)
-            } catch let error as CodecError {
-                // A COMPLETE frame the decoder refused. The framing is intact, so we
-                // answer and KEEP SERVING — this used to tear the connection down, then
-                // (once that was fixed) still dropped the frame whenever the request_id
-                // was unrecoverable, which left the sender blocked until its own §6.11(c)
-                // deadline and made a refusal indistinguishable from a dead peer.
-                //
-                // THE CODE IS THE CAUSE'S (§4.11, §5.2a). This answered
-                // `non_canonical_ecf` for EVERY cause until 0.8.2.24/.25 pinned them
-                // apart: a mis-keyed `included` entry is 400 `hash_mismatch` (its encoding
-                // is canonical — what is false is the claim the key makes), a tag-policy
-                // violation keeps `non_canonical_ecf`, and everything else that never
-                // becomes an Envelope is 400 `invalid_request`.
-                //
-                // The frame is still REJECTED — we only salvage enough to correlate the
-                // response, and an unrecoverable id yields the uncorrelated best-effort
-                // frame rather than silence.
-                let r = Wire.preAdmissionRefusal(error)
-                await refusePreAdmission(requestID: Wire.salvageRequestID(frame) ?? "",
-                                         status: r.status, code: r.code)
+            case .frame(let frame):
+                await handleRaw(frame)
             }
         }
-        await teardown()
     }
 
-    private func handleFrame(_ env: Envelope) async {
+    private func handleRaw(_ frame: [UInt8]) async {
+        let env: Envelope
+        do {
+            env = try Wire.decodeEnvelope(frame)
+        } catch let error as CodecError {
+            // A complete frame the decoder refused. THE CODE IS THE CAUSE'S (§4.11, §5.2a).
+            let r = Wire.preAdmissionRefusal(error)
+            await refusePreAdmission(requestID: Wire.salvageRequestID(frame) ?? "",
+                                     status: r.status, code: r.code)
+            // Before establishment the obligation reaches only `authenticate` (§4.11
+            // 0.8.3.26), and a refused `authenticate` is followed by drain-and-close (§4.2).
+            if !established { refuseAuthenticateAndClose() }
+            return
+        } catch {
+            await finish()
+            return
+        }
+        if !established && closing {
+            // A refused `authenticate`'s pipeline: discarded, never admitted (§4.2).
+            if env.root.type == Wire.responseType { await routeResponse(env) }
+            return
+        }
+        if established {
+            await handleEstablished(env)
+        } else {
+            await handlePreEstablishment(env)
+        }
+    }
+
+    /// §4.2 (0.8.3.26): before establishment the responder accepts only `authenticate` and what
+    /// is pipelined behind it; anything else ends the session with no frame. The initiator,
+    /// before its `authenticate` is answered, accepts only that answer.
+    private func handlePreEstablishment(_ env: Envelope) async {
+        let root = env.root
+        switch role {
+        case .initiator:
+            guard root.type == Wire.responseType else { await finish(); return }
+            await routeResponse(env)
+        case .responder:
+            guard root.type == Wire.executeType else { await finish(); return }
+            // The `authenticate` is dispatched INLINE: what is pipelined behind it is read only
+            // once it is decided, so it is either served on the established session or
+            // discarded, never admitted, behind a refusal.
+            let result = await peer.dispatch(env, connID: connID, outbound: makeOutbound())
+            if result.endSession { await finish(); return }
+            if let bytes = try? Wire.encodeEnvelope(root: result.response, included: result.included) {
+                await send(bytes)
+            }
+            if await peer.isEstablished(connID) {
+                markEstablished()
+            } else {
+                refuseAuthenticateAndClose()
+            }
+        }
+    }
+
+    /// A refused `authenticate` is answered (already written), then the responder drains and
+    /// closes (§4.2, §4.6): nothing is admitted, so CLOSE goes out now, and every frame after it
+    /// is read and discarded until the other end's CLOSE, the transport's end, or the deadline.
+    private func refuseAuthenticateAndClose() {
+        beginClose()
+    }
+
+    private func handleEstablished(_ env: Envelope) async {
         let rootType = env.root.type
         if rootType == Wire.responseType {
-            // EXECUTE_RESPONSE → demux to the awaiting caller by request_id (N7).
-            let reqID = env.root.data.textAt("request_id") ?? ""
-            if let call = pending.removeValue(forKey: reqID) {
-                call.cont.resume(returning: env)
-            }
-            // (an unmatched response is dropped — no awaiter)
+            await routeResponse(env)
         } else if rootType == Wire.executeType {
-            // EXECUTE → dispatch CONCURRENTLY (§4.8). The reader keeps reading; the
-            // handler may originate outbound over this same connection (reentry).
+            if closeSent {
+                // §4.0 *Close* (2): after our CLOSE, read and discard every EXECUTE.
+                return
+            }
+            if closing {
+                // §4.0 *Close* (1): stopped admitting — refused, not admitted.
+                let reqID = env.root.data.textAt("request_id") ?? ""
+                await refusePreAdmission(requestID: reqID, status: 503, code: "session_closing")
+                return
+            }
             let connID = self.connID
             let outbound = self.makeOutbound()
-            inflight += 1   // R-j: counted before the task exists
+            inflight += 1   // counted before the task exists
             Task { [weak self, peer] in
                 let result = await peer.dispatch(env, connID: connID, outbound: outbound)
                 guard let self else { return }
@@ -186,34 +244,34 @@ public actor Connection {
                 await self.requestAnswered()
             }
         } else {
-            // §6.5's "Other type?" arm, as rewritten at 0.8.2.25 (N12/N17): "400
-            // invalid_request, coded frame; MAY then close (§3.3, §4.11). NOT a bare
-            // close — that is indistinguishable from a network fault."
-            //
-            // §3.3 read "the connection MUST be closed", assigning no code and requiring
-            // no frame, and §9.1's floor row MANDATED it; N18 replaced that row. This
-            // peer did exactly the bare close, which §4.11 names as non-conformant and
-            // which on a multiplexed connection costs every ADMITTED in-flight request
-            // its response.
-            //
-            // This is a PRE-ADMISSION refusal: the root is not an EXECUTE, so nothing was
-            // ever admitted and §4.9(c) — scoped to "every request the peer ADMITS" —
-            // does not reach it. `request_id` is read best-effort: an arbitrary root type
-            // is under no obligation to carry one, and §4.11 licenses the uncorrelated
-            // frame exactly there. We do NOT close; §4.11 leaves that to us.
-            //
-            // The peer layer's own arm for this (`dispatchInner`'s non-EXECUTE guard) is
-            // unreachable from here by construction — the transport decides which roots
-            // reach dispatch — so the code is fixed HERE, where the wire observes it.
-            // Both sites now answer `invalid_request` rather than diverging.
+            // §6.5's "Other type?" arm: a pre-admission refusal, 400 invalid_request, coded
+            // (§3.3, §4.11). Not a bare close.
             await refusePreAdmission(requestID: env.root.data.textAt("request_id") ?? "",
                                      status: 400, code: "invalid_request")
         }
     }
 
-    /// The §6.13b outbound-dispatch seam: send an EXECUTE over THIS connection and
-    /// await the correlated EXECUTE_RESPONSE (reentry to the caller). The caller's
-    /// request_id is taken from the EXECUTE envelope (the handler set it).
+    /// An EXECUTE_RESPONSE answers a request sent on this session; one answering nothing
+    /// outstanding here is discarded (§4.2a).
+    private func routeResponse(_ env: Envelope) async {
+        let reqID = env.root.data.textAt("request_id") ?? ""
+        if let auth = initiatorAuth, auth.requestID == reqID {
+            initiatorAuth = nil
+            if env.root.data.uintAt("status") == 200 {
+                // The peer's session view is established before the caller resumes and before
+                // the next frame is read (the read loop awaits this).
+                await peer.establishInitiatorSession(connID, remotePeerID: auth.remotePeerID,
+                                                     remoteIdentityHash: auth.remoteIdentityHash)
+                markEstablished()
+            }
+        }
+        if let call = pending.removeValue(forKey: reqID) {
+            call.cont.resume(returning: env)
+        }
+    }
+
+    /// The §6.13b outbound-dispatch seam: send an EXECUTE over THIS session and await the
+    /// correlated EXECUTE_RESPONSE.
     private func makeOutbound() -> OutboundDispatch {
         return { [weak self] envBytes, deadlineMs in
             guard let self else { throw SocketError.cannotConnect }
@@ -221,63 +279,38 @@ public actor Connection {
         }
     }
 
-    private func requestAnswered() { inflight -= 1 }
+    private func requestAnswered() {
+        inflight -= 1
+        if closing { maybeSendClose() }
+    }
 
-    /// Admitted inbound requests in flight (R-j). Read by tests.
+    /// Admitted inbound requests in flight. Read by tests.
     var inflightCount: Int { inflight }
 
-    /// Outbound calls awaiting a reply. Read by tests: an expired call MUST leave none.
+    /// Outbound calls awaiting a reply. Read by tests.
     var pendingCount: Int { pending.count }
 
-    /// Originate an outbound EXECUTE (handler reentry) and await its response.
-    ///
-    /// `deadlineMs` (R-h, GUIDE-CONFORMANCE §7a.1b; core §6.11(c)) is a PER-REQUEST
-    /// deadline, enforced HERE at the request layer: a timer owned by THIS CALL that, on
-    /// expiry, removes this call's pending entry and resumes its continuation with
-    /// `OutboundError.recvTimeout`. Never a connection-wide primitive — a socket timeout
-    /// or one shared timer "would race across concurrent in-flight requests on the same
-    /// connection" (§6.11(c)). A late reply then finds no entry and is dropped, never
-    /// mis-routed. `nil` is today's behaviour: wait for a reply or the close.
+    /// Originate an outbound EXECUTE (handler reentry, or the initiator's own requests) and
+    /// await its response. `deadlineMs` is a PER-REQUEST deadline (§6.11(c)).
     func originate(_ envBytes: [UInt8], deadlineMs: UInt64? = nil) async throws -> Envelope {
-        // Decode to recover the request_id used for correlation.
         let env = try Wire.decodeEnvelope(envBytes)
         let reqID = env.root.data.textAt("request_id") ?? freshRequestID()
         return try await awaitReply(envBytes, requestID: reqID, deadlineMs: deadlineMs)
     }
 
-    /// Send an outbound EXECUTE and await the correlated EXECUTE_RESPONSE. Used by
-    /// the client side (handshake + post-handshake requests). N7 demux.
+    /// Send an outbound EXECUTE and await the correlated EXECUTE_RESPONSE.
     public func execute(_ envBytes: [UInt8], requestID: String) async throws -> Envelope {
         try await awaitReply(envBytes, requestID: requestID, deadlineMs: nil)
     }
 
-    /// The one place a pending call is registered.
-    ///
-    /// THE RACE, AND WHY IT IS A TIMER TASK RATHER THAN A TASK GROUP. The recipe names
-    /// `withThrowingTaskGroup` racing `Task.sleep`; that shape puts the continuation in a
-    /// CHILD task, which registers asynchronously — so a short deadline can fire before
-    /// the entry exists, find nothing to expire, and leave the call waiting forever.
-    /// Here the entry is registered synchronously inside the continuation body, on this
-    /// actor, before the call can suspend, and the timer can only act by hopping onto the
-    /// same actor — so it always finds the entry or finds it already resolved. The timer
-    /// is owned by the call (cancelled when the call returns) and armed with the call's
-    /// token, so it can never expire a different call that reuses the request_id.
+    /// The one place a pending call is registered (registered synchronously on this actor
+    /// before the call can suspend, so a deadline always finds the entry or finds it resolved).
     private func awaitReply(_ envBytes: [UInt8], requestID: String, deadlineMs: UInt64?) async throws -> Envelope {
         nextToken += 1
         let token = nextToken
         var timer: Task<Void, Never>?
         if let ms = deadlineMs {
-            // The timer is ISOLATED TO THIS ACTOR (it captures `self` strongly, so the
-            // task inherits the actor context; `expire` is called synchronously, which
-            // only compiles because it is). Its first job is therefore enqueued HERE,
-            // before the call suspends, and runs on the actor right after it (R-h′). It
-            // holds the connection only until its sleep ends or is cancelled on return.
             timer = Task {
-                // `try?`: a cancelled sleep (the reply won) must not expire anything. A 0 ms
-                // deadline (in-process only — the wire's parse refuses 0) does not sleep at
-                // all: the expiry is then the first job on this actor after the call
-                // suspends, which is what lets a test discriminate the registration order
-                // (R-h′ — any registration that is not synchronous loses to it).
                 if ms > 0 {
                     guard (try? await Task.sleep(nanoseconds: Connection.deadlineNanoseconds(ms))) != nil else { return }
                 }
@@ -286,36 +319,31 @@ public actor Connection {
         }
         defer { timer?.cancel() }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
-            if closed { cont.resume(throwing: SocketError.cannotConnect); return }
+            if finished || closeReceived { cont.resume(throwing: SocketError.cannotConnect); return }
+            if closing { cont.resume(throwing: OutboundError.sessionClosing); return }
             pending[requestID] = PendingCall(cont: cont, token: token)
-            if !socket.writeFrame(envBytes) {
+            if !channel.writeFrame(envBytes) {
                 pending.removeValue(forKey: requestID)
                 cont.resume(throwing: SocketError.cannotConnect)
             }
         }
     }
 
-    /// A deadline in milliseconds as the timer's nanoseconds, SATURATING: a value whose
-    /// product overflows UInt64 (above ~1.8e13 ms, ~584 years) sleeps the longest
-    /// representable interval rather than wrapping to a short one (R-h′). `&*` wrapped
-    /// silently until 2026-10-01 — unreachable from the wire (the 600 000 ms ceiling at
-    /// the parse), latent for any in-process caller of `originate`.
+    /// A deadline in milliseconds as nanoseconds, SATURATING (R-h′).
     static func deadlineNanoseconds(_ ms: UInt64) -> UInt64 {
         let (ns, overflow) = ms.multipliedReportingOverflow(by: 1_000_000)
         return overflow ? UInt64.max : ns
     }
 
-    /// A call's deadline passed: remove ITS entry (only if it is still this call's) and
-    /// resume it with `recvTimeout`. Removal before resume is the exactly-once guarantee.
     private func expire(_ requestID: String, token: UInt64) {
         guard let call = pending[requestID], call.token == token else { return }
         pending.removeValue(forKey: requestID)
         call.cont.resume(throwing: OutboundError.recvTimeout)
     }
 
-    /// Serialized send of a response frame (no awaiter).
+    /// Serialized send of one frame (no awaiter). Encrypt-and-write under the channel's lock.
     func send(_ bytes: [UInt8]) async {
-        _ = socket.writeFrame(bytes)
+        _ = channel.writeFrame(bytes)
     }
 
     func freshRequestID() -> String {
@@ -323,27 +351,81 @@ public actor Connection {
         return "req-\(connID)-\(nextRequestSeq)"
     }
 
-    func teardown() async {
-        if closed { return }
-        closed = true
+    // MARK: - close (§4.0 *Close — both directions*)
+
+    /// (1) Stop admitting, then (2) send CLOSE once nothing admitted is unanswered. The drain
+    /// is cut off at `SessionBounds.drainDeadlineMs`.
+    func beginClose() {
+        guard !closing, !finished else { return }
+        closing = true
+        drainTimer = Task { [weak self] in
+            guard (try? await Task.sleep(nanoseconds: SessionBounds.drainDeadlineMs * 1_000_000)) != nil else { return }
+            await self?.finish()
+        }
+        maybeSendClose()
+    }
+
+    private func maybeSendClose() {
+        guard closing, !closeSent, !finished, inflight == 0 else { return }
+        closeSent = true
+        channel.writeClose()
+        // (4) The transport ends after a peer has sent and received CLOSE.
+        if closeReceived { Task { await self.finish() } }
+    }
+
+    /// (3) The other end's CLOSE: each of our outstanding requests on this session was NOT
+    /// admitted. Answer what we admitted, then send our own CLOSE; the transport then ends.
+    private func remoteClosed() async {
+        closeReceived = true
+        for (_, call) in pending { call.cont.resume(throwing: OutboundError.notAdmitted) }
+        pending.removeAll()
+        if closeSent { await finish(); return }
+        if !closing {
+            closing = true
+            drainTimer = Task { [weak self] in
+                guard (try? await Task.sleep(nanoseconds: SessionBounds.drainDeadlineMs * 1_000_000)) != nil else { return }
+                await self?.finish()
+            }
+        }
+        maybeSendClose()
+    }
+
+    /// End the transport. Every call still outstanding fails as `connection_broken` (§6.12,
+    /// §6.11's teardown contract): the session ended before its response.
+    func finish() async {
+        if finished { return }
+        finished = true
         active.value = false
-        // Resolve all in-flight requests with a connection-broken error (§6.11
-        // informative teardown contract) so callers aren't left hanging.
+        drainTimer?.cancel()
         for (_, call) in pending { call.cont.resume(throwing: SocketError.cannotConnect) }
         pending.removeAll()
-        socket.close()
+        channel.close()
         await peer.dropSession(connID)
     }
 
-    public func close() async { await teardown() }
+    #if DEBUG
+    /// Test-only: treat the session as established without running `authenticate` (a
+    /// transport-level row whose subject is not establishment).
+    func markEstablishedForTesting() { markEstablished() }
+    #endif
+
+    /// Close the session gracefully (§4.0 *Close*): stop admitting, send CLOSE once nothing
+    /// admitted is unanswered; the reader ends the transport on the other end's CLOSE.
+    public func close() async { beginClose() }
+
+    /// End the transport now, with no CLOSE (used where nothing may be sent).
+    public func abort() async { await finish() }
 }
 
-/// The server: accept loop, one Connection per inbound socket.
+/// The server: accept loop; each accepted stream runs the responder's key exchange, then gets
+/// its own `Connection`.
 public actor Server {
     let listener: Listener
     let peer: Peer
     private var nextConnID = 0
     private var connections: [Connection] = []
+    /// Accepted streams whose initiator is not yet authenticated, oldest first (§4.10(e)).
+    private var unauthenticated: [(id: Int, socket: Socket)] = []
     private var acceptTask: Task<Void, Never>?
 
     public var port: UInt16 { listener.port }
@@ -353,8 +435,6 @@ public actor Server {
         self.listener = try Listener(port: port)
     }
 
-    /// Start accepting. Each accepted socket gets its own Connection actor whose
-    /// reader runs concurrently (one reader per connection — §4.8/§6.11).
     public func start() {
         acceptTask = Task { [weak self] in
             await self?.acceptLoop()
@@ -363,32 +443,78 @@ public actor Server {
 
     private func acceptLoop() async {
         while true {
-            // Blocking accept on a dedicated OS thread (§7b — same rationale as the
-            // per-connection reader: never park the accept on the cooperative pool).
-            let sockOpt = await onBlockingThread { [listener] in
-                listener.accept()
-            }
+            let sockOpt = await onBlockingThread { [listener] in listener.accept() }
             guard let sock = sockOpt else { break }
             let id = nextConnID; nextConnID += 1
-            let conn = Connection(socket: sock, peer: peer, connID: id)
-            // Prune connections that have finished (churn would otherwise grow this
-            // unboundedly); cheap since a closed reader Task self-completes.
+            // §4.10(h): handshakes begun per second. Past it, close with no byte.
+            guard await peer.admitHandshake() else { sock.close(); continue }
+            // §4.10(e): as the bound is reached, drop the OLDEST unauthenticated session.
+            if unauthenticated.count >= SessionBounds.maxUnauthenticatedSessions {
+                let oldest = unauthenticated.removeFirst()
+                oldest.socket.close()
+            }
+            unauthenticated.append((id, sock))
             connections = connections.filter { $0.readerActive }
-            connections.append(conn)
-            await conn.start()
+            let peer = self.peer
+            Task { [weak self] in
+                await self?.serve(sock, id: id, peer: peer)
+            }
         }
     }
+
+    private func authenticated(_ id: Int) {
+        unauthenticated.removeAll { $0.id == id }
+    }
+
+    private func register(_ c: Connection) { connections.append(c) }
+
+    /// One accepted stream: the key exchange, the responder's first frame, then the session.
+    private func serve(_ sock: Socket, id: Int, peer: Peer) async {
+        // §4.10(f): accept → verified `authenticate` within the deadline, or close with no byte.
+        let deadline = Task { [weak self] in
+            guard (try? await Task.sleep(nanoseconds: SessionBounds.authenticateDeadlineMs * 1_000_000)) != nil else { return }
+            if let self, await self.isUnauthenticated(id) { sock.close() }
+        }
+        let budget = ByteBudget()
+        guard let channel = await onBlockingThread({ SessionChannel.respond(sock, budget: budget) }) else {
+            sock.close()
+            authenticated(id)
+            deadline.cancel()
+            return
+        }
+        await peer.openSession(id, binding: channel.binding, role: .responder)
+        // §4.1: immediately after M2, the responder's first frame.
+        guard let first = try? await peer.responderFirstFrame(binding: channel.binding),
+              channel.writeFrame(first) else {
+            channel.close()
+            authenticated(id)
+            deadline.cancel()
+            await peer.dropSession(id)
+            return
+        }
+        let conn = Connection(channel: channel, peer: peer, connID: id, role: .responder,
+                              onEstablished: { [weak self] in
+                                  Task { await self?.authenticated(id); deadline.cancel() } })
+        register(conn)
+        await conn.start()
+        await conn.wait()
+        authenticated(id)
+        deadline.cancel()
+    }
+
+    private func isUnauthenticated(_ id: Int) -> Bool { unauthenticated.contains { $0.id == id } }
 
     public func stop() async {
         acceptTask?.cancel()
         listener.close()
-        for c in connections { await c.close() }
+        for c in connections { await c.abort() }
+        for u in unauthenticated { u.socket.close() }
         connections.removeAll()
+        unauthenticated.removeAll()
     }
 }
 
-/// A mutex-guarded Bool readable from any isolation domain (the churn-prune liveness
-/// flag). A pthread mutex keeps it in Glibc — no Foundation/atomics dependency.
+/// A mutex-guarded Bool readable from any isolation domain.
 final class AtomicFlag: @unchecked Sendable {
     private var flag: Bool
     private let lock = NSLockBox()
@@ -399,9 +525,13 @@ final class AtomicFlag: @unchecked Sendable {
     }
 }
 
-/// An outbound call's own failure, as distinct from the connection's (R-h).
+/// An outbound call's own failure, as distinct from the transport's.
 public enum OutboundError: Error, Equatable {
-    /// The per-request `deadline_ms` passed with no reply (§6.11(c)) — surfaced by
-    /// dispatch-outbound as `503 recv_timeout` (GUIDE-CONFORMANCE §7a.1b).
+    /// The per-request `deadline_ms` passed with no reply (§6.11(c)) — `503 recv_timeout`.
     case recvTimeout
+    /// Outstanding at the other end's CLOSE, or refused because this end is closing: the
+    /// request was NOT admitted (§4.0 *What a caller learns*) — `503 session_closing`.
+    case notAdmitted
+    /// This session stopped admitting before the call was sent (§4.0 *Close* (1)).
+    case sessionClosing
 }

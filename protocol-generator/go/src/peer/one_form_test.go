@@ -2,7 +2,7 @@ package peer
 
 // R-u of SWEEP-RECIPE-0.8.3.20-to-0.8.3.23 — one peer-id per identity (§1.5 "One
 // form per key_type", 0.8.3.21). A value that decodes as a peer-id in a hash_type
-// other than its key_type's canonical one is NOT a peer-id: refused at hello (§4.7
+// other than its key_type's canonical one is NOT a peer-id: refused at authenticate (§4.7
 // step 7) and authenticate (§4.6 step 3's place) with 400 unsupported_key_type, at
 // mint with 400 unsupported_key_type / invalid_request (§3.6 rule 1), as an absolute
 // path's first segment with 400 invalid_path (§5.4), and in a received capability's
@@ -15,7 +15,7 @@ package peer
 // ({include:[X SHA-256]}, target X) is this file's case 4 and now DENIES.
 //
 // PLANTS (each must redden a named test):
-//   U1 accept the SHA-256 form at hello                → TestRuHelloSha256FormIsUnsupportedKeyType
+//   U1 accept the SHA-256 form at authenticate               → TestRuHelloSha256FormIsUnsupportedKeyType
 //   U2 skip peers_scope_readable on exclude only       → TestRuUnreadableExcludeDeniesEveryone
 //   U3 skip the target predicate                       → TestRuSha256TargetOfExcludedPeerDenies
 //   U4 keep a canonicalizing arm                       → TestRuSha256IncludeDoesNotReachItsPeer
@@ -153,40 +153,38 @@ func TestRuIsCanonicalPeerID(t *testing.T) {
 // (1) PLANT U1.
 func TestRuHelloSha256FormIsUnsupportedKeyType(t *testing.T) {
 	f := newRF(t)
-	s, c := f.run("hello", f.helloWith(map[string]cbor.Value{"peer_id": cbor.Text(sha256Form(f.me))}), nil)
-	f.want("hello with an Ed25519 SHA-256-form peer_id", s, c, 400, "unsupported_key_type")
-	if f.c.helloDone {
-		t.Error("a refused hello was recorded as answered")
+	s, c := f.auth(map[string]cbor.Value{"peer_id": cbor.Text(sha256Form(f.me))})
+	f.want("authenticate with an Ed25519 SHA-256-form peer_id", s, c, 400, "unsupported_key_type")
+	if f.c.established {
+		t.Error("a refused authenticate established the session")
 	}
 }
 
-// (1) ordered at step 7: a hello that ALSO fails step 6 answers step 6.
+// (1) ordered at step 7: an authenticate that ALSO fails step 6 answers step 6.
 func TestRuHelloSha256FormIsStepSeven(t *testing.T) {
 	f := newRF(t)
-	s, c := f.run("hello", f.helloWith(map[string]cbor.Value{
+	s, c := f.auth(map[string]cbor.Value{
 		"peer_id":      cbor.Text(sha256Form(f.me)),
 		"hash_formats": strList("ecfv1-sha384"),
-	}), nil)
+	})
 	f.want("SHA-256-form peer_id AND no common hash format", s, c, 400, "incompatible_hash_format")
 }
 
-// (1b) at §4.6 step 3's place: after the signature, never 401 identity_mismatch,
-// never 200.
+// (1b) at §4.7 step 7, before §4.6's proof (0.8.3.26): never 401 identity_mismatch,
+// never 401 authentication_failed, never 200.
 func TestRuAuthenticateSha256FormIsUnsupportedKeyType(t *testing.T) {
 	f := newRF(t)
-	f.hello()
 	a, inc := f.authWith(true, map[string]cbor.Value{"peer_id": cbor.Text(sha256Form(f.me))})
 	s, c := f.run("authenticate", a, inc)
 	f.want("signed authenticate, SHA-256-form peer_id for the signing key", s, c, 400, "unsupported_key_type")
 	if f.c.established {
 		t.Error("the connection was established")
 	}
-	// Antecedent: unsigned, the same input is refused at step 2 first.
+	// Unsigned, the same input is still step 7: the proof is never reached.
 	g := newRF(t)
-	g.hello()
 	a, inc = g.authWith(false, map[string]cbor.Value{"peer_id": cbor.Text(sha256Form(g.me))})
 	s, c = g.run("authenticate", a, inc)
-	g.want("UNSIGNED authenticate, SHA-256-form peer_id", s, c, 401, "authentication_failed")
+	g.want("UNSIGNED authenticate, SHA-256-form peer_id", s, c, 400, "unsupported_key_type")
 }
 
 // ── (2)–(5), (8) the `peers` match ──────────────────────────────────────────
@@ -337,7 +335,7 @@ func TestRuWireDispatchPathNonCanonicalIsInvalidPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	cc, err := Dial("127.0.0.1", ln.Port())
+	cc, err := Dial("127.0.0.1", ln.Port(), responder.LocalPeer())
 	if err != nil {
 		t.Fatal(err)
 	}

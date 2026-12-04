@@ -28,40 +28,94 @@ open EntityCore (Value)
 open EntityCore.Model
 open EntityCore.Store (Store)
 
+/-- §4.10 (e)–(h) pre-authentication bounds (0.8.3.26): each finite and declared; past
+each the session closes with no byte. Declared values: (e) 128 sessions whose initiator
+is not yet authenticated; (f) 10 s from accept to a verified `authenticate`; (g) 64 KiB
+received before establishment; (h) 500 handshakes begun per second, `connect:renew`
+included. -/
+structure Limits where
+  /-- (h): (the current one-second window, handshakes begun in it). -/
+  hsWindow : Std.Mutex (Nat × Nat)
+  /-- (e): sessions accepted and not yet established. -/
+  preAuth : Std.Mutex Nat
+  /-- (f): the deadline in ms from accept to a verified `authenticate` (declared 10 s). -/
+  authDeadlineMs : IO.Ref Nat
+
+def maxPreAuthSessions : Nat := 128
+def preAuthDeadlineMs : Nat := 10000
+def maxPreAuthBytes : Nat := 65536
+def maxHandshakesPerSecond : Nat := 500
+
+def Limits.new : IO Limits := do
+  pure { hsWindow := ← Std.Mutex.new (0, 0), preAuth := ← Std.Mutex.new 0,
+         authDeadlineMs := ← IO.mkRef preAuthDeadlineMs }
+
+/-- Take one handshake from §4.10(h)'s per-second budget; `false` past it. -/
+def Limits.takeHandshake (l : Limits) (now : UInt64) : IO Bool :=
+  l.hsWindow.atomically do
+    let (w, n) ← get
+    let sec := now.toNat / 1000
+    if sec != w then set (sec, 1); return true
+    if n ≥ maxHandshakesPerSecond then return false
+    set (w, n + 1); return true
+
+/-- Admit one more not-yet-authenticated session under §4.10(e); `false` past it. -/
+def Limits.enterPreAuth (l : Limits) : IO Bool :=
+  l.preAuth.atomically do
+    let n ← get
+    if n ≥ maxPreAuthSessions then return false
+    set (n + 1); return true
+
+def Limits.leavePreAuth (l : Limits) : IO Unit :=
+  l.preAuth.atomically (modify (fun n => n - 1))
+
 structure Peer where
   identity : EntityCore.Identity.Self
   store : Store
   localPeer : String
   openGrants : Bool
   conformance : Bool
+  limits : Limits
 
 /-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
 per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
 from the connection closing, and it surfaces as a different code. -/
 inductive OutboundResult where
   | reply (env : Envelope)
+  /-- The transport ended without both `CLOSE`s: truncated, outcome unknown (§4.0 (4),
+  §6.12 `connection_broken`). -/
   | closed
   | timedOut
+  /-- Outstanding at the other end's `CLOSE`: it was not admitted (§4.0 (3)). -/
+  | notAdmitted
 
 instance : Nonempty OutboundResult := ⟨.closed⟩
 
-/-- Per-connection state (§4.2). -/
+/-- Per-session state (§4.2: session state is per-session). -/
 structure Conn where
+  /-- The responder accepted `authenticate` (or, at an initiator, the responder's grant
+  arrived): the session is established. -/
   established : IO.Ref Bool
-  issuedNonce : IO.Ref (Option ByteArray)
-  helloPeerId : IO.Ref (Option String)
-  /-- A hello was ANSWERED on this connection (§4.7 step 3): a second one is out of
-  order even after a refused `authenticate` consumed the nonce (0.8.3.14). -/
-  helloDone : IO.Ref Bool
+  /-- The session's binding `h` (§4.0), the value both proofs sign. -/
+  binding : IO.Ref ByteArray
+  /-- The session's authenticated peer: its `system/peer` entity (§4.2a compares an
+  EXECUTE's `author` with its hash) and its peer_id. -/
+  remotePeer : IO.Ref (Option Entity)
+  remotePeerId : IO.Ref (Option String)
+  /-- The initiator's capability for this peer, if its `authenticate` carried one (§4.4). -/
+  remoteGrant : IO.Ref (Option Entity)
+  /-- This end intends to close: a later EXECUTE is refused `503 session_closing` (§4.0). -/
+  closing : IO.Ref Bool
   /-- The §6.11 seam: send one request and await ITS answer, under an optional
   per-request deadline in milliseconds — owned by the call, never by the connection. -/
   outbound : IO.Ref (Option (Envelope → Option Nat → IO OutboundResult))
   outCounter : IO.Ref Nat
 
 def Conn.new : IO Conn := do
-  pure { established := ← IO.mkRef false, issuedNonce := ← IO.mkRef none,
-         helloPeerId := ← IO.mkRef none, helloDone := ← IO.mkRef false, outbound := ← IO.mkRef none,
-         outCounter := ← IO.mkRef 0 }
+  pure { established := ← IO.mkRef false, binding := ← IO.mkRef ByteArray.empty,
+         remotePeer := ← IO.mkRef none, remotePeerId := ← IO.mkRef none,
+         remoteGrant := ← IO.mkRef none, closing := ← IO.mkRef false,
+         outbound := ← IO.mkRef none, outCounter := ← IO.mkRef 0 }
 
 /-- A fresh outbound request_id for this connection, taken ATOMICALLY (`modifyGet`). It
 was `modify` then a separate `get`: two concurrent sub-dispatches could read the same value
@@ -588,8 +642,11 @@ def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (param
   | none => pure none
   | some send =>
     let requestId ← conn.nextOutRequestId
+    -- `audience` names the peer the request is for (§3.2, 0.8.3.26): this seam sends on
+    -- the session, so that is the session's authenticated peer.
     let exec := EntityCore.Wire.makeExecute requestId uri operation params
                   peer.identity.identityHash (capability.map (·.hash)) resource
+                  (← conn.remotePeerId.get)
     let execSig := EntityCore.Identity.signEntity peer.identity exec
     let credCarried : List (ByteArray × Entity) :=
       match capability with
@@ -600,7 +657,7 @@ def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (param
                       (execSig.hash, execSig) ]
     some <$> send { root := exec, included } deadlineMs
 
--- ── connect: per-operation bodies (§4.6, §4.7) ─────────────────────────────────
+-- ── connect: the session's own operations (§4.1, §4.4, §4.6, §4.7) ─────────────
 
 /-- `params[key]` as declared by the type definition: `none` when absent; `some none`
 when present and NOT an array of text (structure, §4.7 step 4); else the list. -/
@@ -613,85 +670,117 @@ def textArrayField (params : Entity) (key : String) : Option (Option (List Strin
       | _, _ => none) (some []))
   | some _ => some none
 
-/-- §4.7 steps 3–7 for `hello` (0.8.3.5, total at 0.8.3.14). Step 1 is the
-pre-admission layer's and step 2 is `connectHandler`'s; an input failing several rows
-is answered by the FIRST. -/
-def connectHello (peer : Peer) (conn : Conn) (exec : Entity) : IO Outcome := do
-  -- (3) STATE. Parameters are NOT evaluated: no value of them makes a second hello
-  -- runnable. Established → already_established; not established but a hello was
-  -- already answered (half-open, or the nonce consumed by a refused authenticate)
-  -- → sequence_error. Both 409.
-  if ← conn.established.get then return err 409 "connection_already_established"
-  if ← conn.helloDone.get then return err 409 "connection_sequence_error"
-  -- (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration defines the
-  -- membership, at every §2.11 level (0.8.3.22): `params` absent; `protocols` absent,
-  -- empty or not a text array; `peer_id`, `nonce` or `timestamp` absent or not of its
-  -- type (`timestamp` is a REQUIRED primitive/uint); an optional list
-  -- (`hash_formats`, `key_types`, `compression`, `encryption`) present and not a text
-  -- array; a `peer_id` that does not decode as a peer-id. A peer_id that DECODES and
-  -- names an unallocated key type, or a form §1.5 does not admit, is NOT structure: it
-  -- is step 7. This peer authors and accepts only the floor format, so a supported
-  -- non-floor hello cannot arise here (§4.5a).
-  --
-  -- The timestamp's VALUE is never refused — 0, far-future, any skew (§4.6, 0.8.3.22):
-  -- only its presence and type are structure. Until 2026-10-02 this peer did not
-  -- check it at all (absent → 200).
-  let some params := entityField exec "params"
-    | return err 400 "invalid_request" (some "hello: params absent")
-  let protos := match textArrayField params "protocols" with | some (some l) => l | _ => []
-  if protos.isEmpty then
-    return err 400 "invalid_request" (some "hello: protocols absent, empty or not a text array")
-  let some hashFormats := (textArrayField params "hash_formats").getD (some [])
-    | return err 400 "invalid_request" (some "hello: hash_formats not a text array")
-  let hashPresent := (field params "hash_formats").isSome
-  let some keyTypes := (textArrayField params "key_types").getD (some [])
-    | return err 400 "invalid_request" (some "hello: key_types not a text array")
-  let keyPresent := (field params "key_types").isSome
-  for k in ["compression", "encryption"] do
-    if let some none := textArrayField params k then
-      return err 400 "invalid_request" (some s!"hello: {k} not a text array")
-  let some initiatorPeer := textField params "peer_id"
-    | return err 400 "invalid_request" (some "hello: peer_id absent")
-  if (bytesField params "nonce").isNone then
-    return err 400 "invalid_request" (some "hello: nonce absent")
-  if (uintField params "timestamp").isNone then
-    return err 400 "invalid_request" (some "hello: timestamp absent or not an unsigned integer")
-  -- "Does not decode" is §7.4 decode_peer_id only — not Base58, a malformed varint, an
-  -- empty digest. A wrong digest length DECODES and is step 7 (post-0.8.3.24 rev 1, X-6;
-  -- until 2026-10-05 it was refused here, invalid_request), as is an unallocated hash_type.
-  let some (initiatorKeyType, _, _) := EntityCore.Identity.peerIdDecodes initiatorPeer
-    | return err 400 "invalid_request" (some "hello: peer_id does not decode")
-  -- (5) `protocols` — §8.4's identifiers; every other hello field is defined by the
-  -- protocol version, so it is evaluated only once a version is shared.
-  if !protos.contains "entity-core/1.0" then return err 400 "incompatible_protocol"
-  -- (6) `hash_formats` — absent defaults to the floor (§4.5). An unknown identifier
-  -- in the offer is not a refusal; only an empty intersection is.
-  if hashPresent && !hashFormats.contains "ecfv1-sha256" then return err 400 "incompatible_hash_format"
-  -- (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
-  -- verifiability, the direction that is NOT the array), and the `key_types`
-  -- accept-set, which must hold our own. A peer_id's code is its key_type AND its
-  -- hash_type (0.8.3.16): an unallocated hash_type is refused here, not at step 4. And
-  -- a peer_id in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key — is a
-  -- key-type fact refused here with the same code (§1.5 one form, 0.8.3.21) — a wrong
-  -- digest length included (X-6). TWO tests, and the first is the IMPLEMENTED set, not
-  -- `is_canonical_peer_id`: a declared-form `0xFE` id IS canonical (X-5, §1.5 *Where this
-  -- binds*), and this peer, which implements Ed25519 only, must still refuse it here.
-  if initiatorKeyType != 1 || !EntityCore.PeerId.isCanonicalPeerId initiatorPeer then
-    return err 400 "unsupported_key_type"
-  if keyPresent && !keyTypes.contains "ed25519" then return err 400 "unsupported_key_type"
-  conn.helloPeerId.set (some initiatorPeer)
-  let nonce ← EntityCore.Net.randomBytes 32
-  conn.issuedNonce.set (some nonce)
-  conn.helloDone.set true
-  let now ← EntityCore.Net.nowMs ()
-  -- Authored at the floor format `0x00` (§4.7, 0.8.3.14): `make` hashes ECFv1-SHA-256.
-  pure (ok (make "system/protocol/connect/hello"
+/-- The responder's declaration (§3.8 `hello`, §4.5): authored at the floor format
+(§4.5a item 1b — `make` hashes ECFv1-SHA-256), with this peer's declared skew `S`
+(§5.5) as `skew_ms`. -/
+def helloEntity (peer : Peer) (now : UInt64) : Entity :=
+  make "system/protocol/connect/hello"
     (.map [(.text "peer_id", .text peer.localPeer),
-           (.text "nonce", .bytes nonce),
            (.text "protocols", .array [.text "entity-core/1.0"]),
            (.text "timestamp", .uint now),
            (.text "hash_formats", .array [.text "ecfv1-sha256"]),
-           (.text "key_types", .array [.text "ed25519"])])))
+           (.text "key_types", .array [.text "ed25519"]),
+           (.text "skew_ms", .uint (UInt64.ofNat EntityCore.Capability.SKEW_S_MS))])
+
+/-- This peer's session proof for `role` over binding `h`, and its signature (§4.6). -/
+def sessionProof (peer : Peer) (role : String) (h : ByteArray) : Entity × Entity :=
+  let proof := make "system/protocol/connect/session-proof"
+    (.map [(.text "role", .text role), (.text "peer_id", .text peer.localPeer),
+           (.text "binding", .bytes h)])
+  (proof, EntityCore.Identity.signEntity peer.identity proof)
+
+/-- The responder's first frame (§4.1, §4.4): root its `hello`; `included` its
+`system/peer`, its `session-proof` (`role: "responder"`, `binding: h`) and the signature.
+It answers no request and receives no response. -/
+def responderFirstFrame (peer : Peer) (h : ByteArray) : IO Envelope := do
+  let now ← EntityCore.Net.nowMs ()
+  let (proof, sig) := sessionProof peer "responder" h
+  pure { root := helloEntity peer now,
+         included := [ (peer.identity.identityHash, peer.identity.peerEntity),
+                       (proof.hash, proof), (sig.hash, sig) ] }
+
+/-- The included entities of one type. -/
+def includedOfType (env : Envelope) (typ : String) : List Entity :=
+  (env.included.filter (fun ke => ke.2.typ == typ)).map (·.2)
+
+/-- The one `session-proof` an envelope carries. Two or more is no proof: "the included
+proof" is singular (§4.6 step 1, §4.7), and choosing among several is a choice the text
+does not license, so it fails closed. -/
+def theSessionProof (env : Envelope) : Option Entity :=
+  match includedOfType env "system/protocol/connect/session-proof" with
+  | [p] => some p
+  | _ => none
+
+/-- The members §3.8 declares on `hello` without `optional: true`, each present and of
+its declared type, plus the optional ones' types when present. -/
+def helloWellFormed (hello : Entity) : Bool :=
+  let protosOk := match textArrayField hello "protocols" with | some (some (_ :: _)) => true | _ => false
+  let optList (k : String) := match textArrayField hello k with | some none => false | _ => true
+  (textField hello "peer_id").isSome && protosOk && (uintField hello "timestamp").isSome
+    && optList "hash_formats" && optList "key_types"
+    && (match field hello "skew_ms" with | none | some (.uint _) => true | _ => false)
+
+/-- The initiator authenticates the responder before it identifies itself `[MUST]`
+(§4.7, 0.8.3.26): the eight checks on the responder's first frame, in order. `none` =
+authenticated; `some reason` = end the session with no frame. `dialed` is the peer the
+dial named, `h` the initiator's own binding. -/
+def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray) : Option String := Id.run do
+  -- (1) the root is a hello
+  if env.root.typ != "system/protocol/connect/hello" then return some "root is not a hello"
+  let some proof := theSessionProof env | return some "no single session-proof"
+  -- (2) the proof's peer_id is the peer it dialed
+  if textField proof "peer_id" != some dialed then return some "proof names another peer"
+  -- (3) peer_id_of the included system/peer equals it
+  let peers := (includedOfType env "system/peer").filter
+    (fun p => EntityCore.Identity.peerIdOf p == some dialed)
+  let some sysPeer := peers.head? | return some "no system/peer whose peer_id_of is the dialed peer"
+  -- (4) its key_type is one this initiator can verify
+  if textField sysPeer "key_type" != some "ed25519" then return some "unverifiable key_type"
+  -- (5) role "responder", binding our own h
+  if textField proof "role" != some "responder" then return some "proof role is not responder"
+  match bytesField proof "binding" with
+  | some b => if !baEq b h then return some "proof binds another session"
+  | none => return some "proof carries no binding"
+  -- (6) the signature's signer is that system/peer's hash, and it verifies against its key
+  let sigOk := (findSignatures env proof.hash).any (fun s =>
+    (match bytesField s "signer" with | some sr => baEq sr sysPeer.hash | none => false)
+    && EntityCore.Identity.verifySignature s sysPeer)
+  if !sigOk then return some "no verifying signature over the proof"
+  -- (7) the hello's peer_id equals the proof's and is canonical
+  if textField env.root "peer_id" != some dialed then return some "hello names another peer"
+  if !EntityCore.PeerId.isCanonicalPeerId dialed then return some "hello peer_id not canonical"
+  -- (8) every member §3.8 declares without optional: true
+  if !helloWellFormed env.root then return some "hello lacks a required member"
+  return none
+
+/-- The initiator's `authenticate` (§4.6): an EXECUTE on `system/protocol/connect` with no
+`author` and no `capability`, params the `authenticate` entity, `included` its
+`system/peer`, its `session-proof` (`role: "initiator"`) and the signature. `grant`, when
+given, is this peer's capability for the responder (§4.4) and its bundle rides in
+`included`. -/
+def authenticateEnvelope (peer : Peer) (requestId : String) (h : ByteArray)
+    (grant : Option (Entity × List Entity) := none) : IO Envelope := do
+  let now ← EntityCore.Net.nowMs ()
+  let params := make "system/protocol/connect/authenticate"
+    (.map ([(.text "peer_id", .text peer.localPeer),
+            (.text "public_key", .bytes peer.identity.publicKey),
+            (.text "key_type", .text "ed25519"),
+            (.text "protocols", .array [.text "entity-core/1.0"]),
+            (.text "timestamp", .uint now),
+            (.text "hash_formats", .array [.text "ecfv1-sha256"]),
+            (.text "key_types", .array [.text "ed25519"])]
+           ++ (match grant with | some (g, _) => [(.text "grant", toCbor g)] | none => [])))
+  let exec := make "system/protocol/execute"
+    (.map [(.text "request_id", .text requestId), (.text "uri", .text "system/protocol/connect"),
+           (.text "operation", .text "authenticate"), (.text "params", toCbor params)])
+  let (proof, sig) := sessionProof peer "initiator" h
+  let base : List (ByteArray × Entity) :=
+    [ (peer.identity.identityHash, peer.identity.peerEntity), (proof.hash, proof), (sig.hash, sig) ]
+  -- `included` is a map: an entity the grant's bundle shares with the proof's (this
+  -- peer's own `system/peer`) is carried once.
+  let carried : List Entity := match grant with | some (_, es) => es | none => []
+  let extra := carried.filter (fun (e : Entity) => !base.any (fun kv => baEq kv.1 e.hash))
+  pure { root := exec, included := base ++ extra.map (fun e => (e.hash, e)) }
 
 /-- The handshake's mint (§4.4, revision 11 B2): `expires_at = created_at + ttl_ms` of the
 matched policy entry when it has one (`ttl_ms 0` → `expires_at = created_at`, landed §5.6
@@ -716,91 +805,125 @@ def handshakeMint (peer : Peer) (granteeHash : ByteArray) (grants : List Value)
     (ttl : Option UInt64) (entryExpiry : Option UInt64 := none) : IO (Entity × Entity) := do
   handshakeMintAt peer (← EntityCore.Net.nowMs ()) granteeHash grants ttl entryExpiry
 
-/-- §4.7 steps 3 and 4 for `authenticate`, then §4.6's proof-of-possession steps 0–3
-in §4.6's order (0.8.3.14). -/
-def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
-    (included : List (ByteArray × Entity)) : IO Outcome := do
-  -- (3) STATE: authenticate's state is its nonce. Established (a replay — RT-6, §4.6
-  -- 0.8.1), pre-hello, or the nonce already consumed → 401 invalid_nonce, before §4.6
-  -- step 0, whatever the params carry.
-  if ← conn.established.get then return err 401 "invalid_nonce"
-  let some issued ← conn.issuedNonce.get | return err 401 "invalid_nonce"
-  -- Every admitted authenticate holding a live nonce CONSUMES it, accepted or refused
-  -- at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt per issued
-  -- challenge. A connection whose nonce is consumed without establishing is dead to
-  -- the handshake (a later hello is 409 sequence_error: `helloDone` stays set).
-  conn.issuedNonce.set none
-  -- (4) STRUCTURE — every declared field of the authenticate type definition present
-  -- and of its type; a peer_id that does not decode.
-  let some auth := entityField exec "params"
-    | return err 400 "invalid_request" (some "authenticate: params absent")
-  let some claimedPeer := textField auth "peer_id"
-    | return err 400 "invalid_request" (some "authenticate: peer_id absent")
-  let some echoed := bytesField auth "nonce"
-    | return err 400 "invalid_request" (some "authenticate: nonce absent")
-  let some publicKey := bytesField auth "public_key"
-    | return err 400 "invalid_request" (some "authenticate: public_key absent")
-  let some keyType := textField auth "key_type"
-    | return err 400 "invalid_request" (some "authenticate: key_type absent")
-  let some (pidKeyType, _, _) := EntityCore.Identity.peerIdDecodes claimedPeer
-    | return err 400 "invalid_request" (some "authenticate: peer_id does not decode")
-  -- §4.6 step 0: key-type support, before identity binding — the field, a non-32-byte
-  -- key (the Hardening block's one rejection path for a malformed key), and the
-  -- claimed peer_id's leading key_type varint (AGILITY-UNKNOWN-1's 0xFD case).
-  if keyType != "ed25519" || publicKey.size != 32 || pidKeyType != 1 then
-    return err 400 "unsupported_key_type"
-  -- §4.6 step 1: nonce-echo (the mismatch arm; the no-live-nonce arm was state).
-  if !baEq echoed issued then return err 401 "invalid_nonce"
-  -- §4.6 step 2: proof of possession.
-  let sigOk := match findSignature { root := auth, included } auth.hash with
-    | some sgn => match bytesField sgn "signature" with
-                  | some sb => EntityCore.Crypto.ed25519Verify publicKey auth.hash sb
-                  | none => false
-    | none => false
-  if !sigOk then return err 401 "authentication_failed"
-  -- §4.6 step 3's place: a peer_id whose hash_type is unallocated (0.8.3.16), or
-  -- allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21), or of the
-  -- wrong digest length (it decodes since post-0.8.3.24 rev 1 X-6; until 2026-10-05 it was
-  -- step 4's invalid_request), is a
-  -- key-type fact refused 400 unsupported_key_type AFTER the signature — so an unsigned
-  -- authenticate carrying it is 401 authentication_failed above — never 401
-  -- identity_mismatch, never 200.
-  if !EntityCore.PeerId.isCanonicalPeerId claimedPeer then return err 400 "unsupported_key_type"
-  -- §4.6 step 3: identity binding, derived and compared in the one form.
-  if !EntityCore.Identity.bindsPeerId claimedPeer publicKey then return err 401 "identity_mismatch"
-  -- hello vs authenticate: one form per identity, so this is byte equality. The stored
-  -- remote id is the presented one, which is canonical by construction — there is no
-  -- canonicalize-on-acceptance any more (0.8.3.21).
-  let helloOk := match ← conn.helloPeerId.get with
-    | none => true
-    | some h => h == claimedPeer
-  if !helloOk then return err 401 "identity_mismatch"
-  let remotePeer := EntityCore.Identity.peerEntityOfPubkey publicKey
-  -- Revision 11 (B2): the mint carries the MATCHED entry's `ttl_ms` as its lifetime.
-  let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer claimedPeer
+/-- The grant the granter delivers to `remotePeer` now (§4.2, §4.4): floor ∪ the matched
+policy entry, minted with that entry's lifetime — one function for `authenticate` and
+`renew`, so the two cannot drift. -/
+def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome := do
+  let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer remotePeerId
   let (token, sgn) ← handshakeMint peer remotePeer.hash grants ttl entryExp
-  conn.established.set true
   let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
   pure (ok grantResult [ (token.hash, token),
                          (peer.identity.identityHash, peer.identity.peerEntity),
                          (sgn.hash, sgn) ])
 
+/-- `authenticate` at the responder (§4.6, §4.7, 0.8.3.26): §4.7's refusal order steps
+3–7 (step 1 is the pre-admission layer's, step 2 `connectHandler`'s), then §4.6 steps
+1–3. Success returns the grant (§4.4) and establishes the session. An input failing
+several steps is answered by the FIRST. -/
+def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
+    (included : List (ByteArray × Entity)) : IO Outcome := do
+  -- (3) STATE: a second authenticate. Its parameters are not evaluated.
+  if ← conn.established.get then return err 409 "connection_already_established"
+  -- (4) STRUCTURE — §3.8's declaration defines the membership, at every §2.11 level.
+  let some auth := entityField exec "params"
+    | return err 400 "invalid_request" (some "authenticate: params absent")
+  let some claimedPeer := textField auth "peer_id"
+    | return err 400 "invalid_request" (some "authenticate: peer_id absent or not text")
+  let some publicKey := bytesField auth "public_key"
+    | return err 400 "invalid_request" (some "authenticate: public_key absent or not bytes")
+  let some keyType := textField auth "key_type"
+    | return err 400 "invalid_request" (some "authenticate: key_type absent or not text")
+  let protos := match textArrayField auth "protocols" with | some (some l) => l | _ => []
+  if protos.isEmpty then
+    return err 400 "invalid_request" (some "authenticate: protocols absent, empty or not a text array")
+  if (uintField auth "timestamp").isNone then
+    return err 400 "invalid_request" (some "authenticate: timestamp absent or not an unsigned integer")
+  let some hashFormats := (textArrayField auth "hash_formats").getD (some [])
+    | return err 400 "invalid_request" (some "authenticate: hash_formats not a text array")
+  let hashPresent := (field auth "hash_formats").isSome
+  let some keyTypes := (textArrayField auth "key_types").getD (some [])
+    | return err 400 "invalid_request" (some "authenticate: key_types not a text array")
+  let keyPresent := (field auth "key_types").isSome
+  let grantE ← match field auth "grant" with
+    | none => pure none
+    | some v => match ofCbor v with
+      | some g => if g.typ == "system/capability/grant" && (bytesField g "token").isSome
+                  then pure (some g)
+                  else return err 400 "invalid_request" (some "authenticate: grant is not a system/capability/grant")
+      | none => return err 400 "invalid_request" (some "authenticate: grant is not an entity")
+  -- "Does not decode" is §7.4 decode_peer_id only; a wrong digest length or an
+  -- unallocated hash_type DECODES and is step 7.
+  let some (pidKeyType, _, _) := EntityCore.Identity.peerIdDecodes claimedPeer
+    | return err 400 "invalid_request" (some "authenticate: peer_id does not decode")
+  -- (5) protocols
+  if !protos.contains "entity-core/1.0" then return err 400 "incompatible_protocol"
+  -- (6) hash_formats — absent defaults to the floor (§4.5)
+  if hashPresent && !hashFormats.contains "ecfv1-sha256" then return err 400 "incompatible_hash_format"
+  -- (7) key types: `key_type` itself, a key not of its length (§4.6 Hardening), the key
+  -- type the peer_id encodes, a peer_id in a form §1.5 does not admit, and the
+  -- `key_types` accept-set, which must hold our own (§4.5 mutual verifiability).
+  if keyType != "ed25519" || publicKey.size != 32 || pidKeyType != 1 then
+    return err 400 "unsupported_key_type"
+  if !EntityCore.PeerId.isCanonicalPeerId claimedPeer then return err 400 "unsupported_key_type"
+  if keyPresent && !keyTypes.contains "ed25519" then return err 400 "unsupported_key_type"
+  -- §4.6 step 1 — session binding: the proof's role, peer_id and binding.
+  let env : Envelope := { root := exec, included }
+  let h ← conn.binding.get
+  let some proof := theSessionProof env
+    | return err 401 "authentication_failed" (some "authenticate: no single session-proof")
+  let bindOk := textField proof "role" == some "initiator"
+    && textField proof "peer_id" == some claimedPeer
+    && (match bytesField proof "binding" with | some b => h.size == 32 && baEq b h | none => false)
+  if !bindOk then return err 401 "authentication_failed" (some "authenticate: proof does not bind this session")
+  -- §4.6 step 2 — proof of possession: a signature over the proof, by the identity
+  -- built from {public_key, key_type}, verifying against public_key. Absent and invalid
+  -- are one answer.
+  let identity := EntityCore.Identity.peerEntityOfPubkey publicKey
+  let sigOk := (findSignatures env proof.hash).any (fun s =>
+    (match bytesField s "signer" with | some sr => baEq sr identity.hash | none => false)
+    && EntityCore.Identity.verifySignature s identity)
+  if !sigOk then return err 401 "authentication_failed"
+  -- §4.6 step 3 — identity binding, derived and compared in the one form.
+  if !EntityCore.Identity.bindsPeerId claimedPeer publicKey then return err 401 "identity_mismatch"
+  let out ← currentGrant peer identity claimedPeer
+  conn.remotePeer.set (some identity)
+  conn.remotePeerId.set (some claimedPeer)
+  conn.remoteGrant.set grantE
+  conn.established.set true
+  pure out
+
+/-- `connect:renew` (§4.4, 0.8.3.26): on an established session only, with no `author`
+and no `capability`; returns what the `authenticate` exchange would deliver now, and
+counts against §4.10(h) — `429 rate_limited` past it. -/
+def connectRenew (peer : Peer) (conn : Conn) : IO Outcome := do
+  let some remotePeerId ← conn.remotePeerId.get
+    | return err 400 "invalid_request" (some "renew: the session is not established")
+  let some identity ← conn.remotePeer.get
+    | return err 400 "invalid_request" (some "renew: the session is not established")
+  if !(← peer.limits.takeHandshake (← EntityCore.Net.nowMs ())) then
+    return err 429 "rate_limited" (some "renew: handshake rate bound (section 4.10(h))")
+  currentGrant peer identity remotePeerId
+
 -- ── connect handler (§4.1, §4.6, §4.7) ──────────────────────────────────────────
 
+/-- The session's own operations. The transport hands this handler only `authenticate`
+before establishment (§4.2); on an established session every connect operation arrives
+here, and is ordered by §4.7: an unimplemented operation (501, any state), the state
+(409), then the operation's own steps. -/
 def connectHandler (peer : Peer) (conn : Conn) (exec : Entity)
     (included : List (ByteArray × Entity)) : IO Outcome := do
   match textField exec "operation" with
-  | some "hello" => connectHello peer conn exec
   | some "authenticate" => connectAuthenticate peer conn exec included
+  | some "renew" =>
+    if ← conn.established.get then connectRenew peer conn
+    else pure (err 400 "invalid_request" (some "renew: the session is not established"))
   -- §4.7 step 4: an operation name absent or not a text string is STRUCTURE. It
   -- cannot be step 2 — there is no well-formed name to be unimplemented.
   | none | some "" => pure (err 400 "invalid_request" (some "connect: operation absent or not text"))
-  -- §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation this peer
-  -- does not implement is 501 unsupported_operation IN ANY STATE, before state is
-  -- consulted. It exists in no state, so it is not out of order; and it is not
-  -- malformed, so the 400 this arm answered until 0.8.3.14 named a remedy a
-  -- well-formed call does not have. That includes `ping`: this peer implements no
-  -- keepalive, and a 501 to a ping is an answer, not a miss (NETWORK 1.14, F90).
+  -- §4.7 step 2 (§3.3's 501 row): a well-formed connect operation this peer does not
+  -- implement is 501 unsupported_operation IN ANY STATE, before state is consulted —
+  -- `hello` included (it is the responder's declaration, not an operation), and `ping`
+  -- (this peer implements no keepalive).
   | some other => pure (err 501 "unsupported_operation" (some s!"connect: {other}"))
 
 -- ── tree handler (§6.3) ───────────────────────────────────────────────────────
@@ -1876,7 +1999,7 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
         -- remote, so that is the fallback -- without it Dimension 4 passes vacuously.
         let uriPeer := EntityCore.Capability.extractPeer peer.localPeer target
         let targetPeer ← if uriPeer == peer.localPeer then
-                            pure ((← conn.helloPeerId.get).getD uriPeer)
+                            pure ((← conn.remotePeerId.get).getD uriPeer)
                           else pure uriPeer
         -- §1.4 PD-2: check_permission runs BEFORE the sub-dispatch leaves the peer,
         -- all four dimensions, on THIS handler's own grant -- with a target-minted
@@ -1918,6 +2041,9 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
             -- §7a.1b: expiry of THIS request's deadline surfaces as recv_timeout.
             | some .timedOut =>
                 pure (err 503 "recv_timeout" (some "dispatch-outbound deadline_ms expired"))
+            -- §4.0 (3): outstanding at the other end's CLOSE, so it was not admitted.
+            | some .notAdmitted =>
+                pure (err 503 "session_closing" (some "the other end closed the session before admitting the request"))
             | some (.reply renv) =>
                 let status := (uintField renv.root "status").getD 0
                 let resultCbor := (field renv.root "result").getD (.map [])
@@ -1992,6 +2118,9 @@ def internalErrorResponse (env : Envelope) : Option Envelope :=
 
 def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope) := do
   let exec := env.root
+  -- §4.2 (0.8.3.26): before establishment anything but `authenticate` ends the session
+  -- with no frame — a root of any other type included.
+  if exec.typ != "system/protocol/execute" && !(← conn.established.get) then return none
   if exec.typ != "system/protocol/execute" then
     -- §6.5's "Other type?" arm, as REWRITTEN at 0.8.2.25 (N12/N17): "400
     -- invalid_request, coded frame; MAY then close (§3.3, §4.11). NOT a bare close —
@@ -2018,33 +2147,35 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
   else do
     let requestId := (textField exec "request_id").getD ""
     let uri := (textField exec "uri").getD ""
+    let respond (o : Outcome) : Option Envelope :=
+      some { root := EntityCore.Wire.makeResponse requestId o.status o.result, included := o.included }
+    -- §4.2 (0.8.3.26): before establishment the responder accepts only `authenticate`
+    -- and what is pipelined behind it; anything else ends the session with NO frame.
+    -- (The transport ends it; pipelined frames are read only after authenticate.)
+    -- The connection path in any §1.4 spelling that names this peer (`system/protocol/
+    -- connect`, `/{local}/…`, `entity://{local}/…`); a foreign peer's is not ours.
+    let isConnect := EntityCore.Capability.dispatchPath peer.localPeer uri
+      == some ("/" ++ peer.localPeer ++ "/system/protocol/connect")
+    if !(← conn.established.get) then
+      if isConnect && textField exec "operation" == some "authenticate" then
+        return respond (← connectHandler peer conn exec env.included)
+      else return none
+    -- §4.0 Close (1): a peer that intends to close stops admitting — a later EXECUTE is
+    -- refused `503 session_closing` (not admitted; the caller MAY send it elsewhere).
+    if ← conn.closing.get then
+      return respond (err 503 "session_closing")
     let outcome ← do
-      if uri == "system/protocol/connect" then connectHandler peer conn exec env.included
+      -- §6.5 (established): the connection path goes to the connection handler, no
+      -- authentication required (§4.2).
+      if isConnect then connectHandler peer conn exec env.included
       else do
-        -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
-        -- to sit inside the .allow arm, so a pre-establishment EXECUTE naming a FOREIGN
-        -- namespace took the 401 an unauthenticated request takes. §4.7's own reason: "a
-        -- 401 directs the caller to authenticate and retry, and for a foreign-namespace
-        -- address that retry cannot succeed at any authentication state — so the 401 names
-        -- a remedy that does not exist." §6.5 step 3 calls it "a gate, not an ordering
-        -- preference" and §1.4 makes the downstream permission check unreachable here.
-        -- §1.4 dispatch_path: canonicalize + the FULL validate_absolute_path. `none` is
-        -- a path that names no peer — not a foreign namespace — answered 400 invalid_path
-        -- by the first row below, in every state (X-2).
+        -- §4.7 / §6.5 — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION, in every state:
+        -- canonicalize + validate_absolute_path (400 invalid_path), then a foreign
+        -- namespace (400 invalid_request), then `audience` ≠ the local peer (400
+        -- invalid_request, §3.2). Nothing here reads the signature, the capability or
+        -- the session, so no value of them changes these answers; a 401 here would name
+        -- a remedy (authenticate and retry) that cannot succeed.
         let addr := EntityCore.Capability.dispatchPath peer.localPeer uri
-        -- P-5 of the post-0.8.3.23 proposal (rev 1; operator-accepted 2026-10-03): §4.7's
-        -- address-before-authentication table gains a row — a PRE-ESTABLISHMENT EXECUTE
-        -- whose canonicalized path fails `validate_absolute_path` is `400 invalid_path`,
-        -- ordered before the foreign-namespace row. A 401 would name a remedy (authenticate
-        -- and retry) that cannot succeed at any authentication state. (Until X-2 below, an
-        -- ESTABLISHED connection ran verify_request first; superseded 2026-10-05.) This
-        -- answered 401 (unsigned) / 400 invalid_path after the verdict (signed) until 2026-10-03.
-        --
-        -- post-0.8.3.24 proposal rev 1, X-2: the address is evaluated before
-        -- `verify_request` IN EVERY CONNECTION STATE — §6.5's chain moves canonicalize,
-        -- validate_absolute_path and the local-peer test above the state fork. Until
-        -- 2026-10-05 this row was pre-establishment only, so on an ESTABLISHED connection
-        -- an invalid path with a bad (or no) signature answered 401 from verify_request.
         if addr.isNone then
           pure (err 400 "invalid_path" (some uri))
         else
@@ -2053,16 +2184,29 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
             | none => false) then
           pure (err 400 "invalid_request" (some "not local peer"))
         else
-        -- §4.2's third pre-authorization rule (and §4.7's 0.8.2.5 note, `.23` text): a
-        -- non-connect EXECUTE on a connection whose handshake has NOT COMPLETED carries no
-        -- verified signer — the connection authenticated no one — so it is auth-class,
-        -- `401 authentication_failed`, signed or not. The two address rows above still
-        -- answer first. Until 2026-10-03 (Q-R R8) a SIGNED, covered EXECUTE was served
-        -- 200 here before any hello: the per-frame signature was read as the session's
-        -- authentication. An established connection (the §6.11 reentry seam included —
-        -- dispatch-outbound runs only on an accepted, handshaken connection) is untouched.
-        if !(← conn.established.get) then
-          pure (err 401 "authentication_failed" (some "connection not established"))
+        -- §3.2 (0.8.3.26): `audience` is required on every EXECUTE that carries `author`
+        -- and names the peer the request is for; the address gate refuses one that is
+        -- not this peer. An authored request with no `audience` names no receiver, and
+        -- "required" is read fail-closed: refused the same way.
+        let audienceOk := match field exec "audience", field exec "author" with
+          | some (.text a), _ => a == peer.localPeer
+          | none, none => true
+          | _, _ => false
+        if !audienceOk then
+          pure (err 400 "invalid_request" (some "audience is not this peer"))
+        else
+        -- §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored.
+        -- `author` present and not the session's peer → 401 not_session_author, after the
+        -- address gate and before the signature check (§5.2).
+        let sessionPeerOk ← match bytesField exec "author", field exec "author" with
+          | _, none => pure true
+          | some a, _ => do
+            match ← conn.remotePeer.get with
+            | some rp => pure (baEq a rp.hash)
+            | none => pure false
+          | none, some _ => pure false
+        if !sessionPeerOk then
+          pure (err 401 "not_session_author")
         else
         -- Every request, `revoke` included, is verified the one way (landed §6.2: no
         -- carve-out, no granter-identity check; case (b) is deleted, revision 11 round).
@@ -2138,8 +2282,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
                | "system/validate/dispatch-outbound" =>
                    dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env ownGrant
                | _ => entityNativeDispatch peer pattern
-    let response := EntityCore.Wire.makeResponse requestId outcome.status outcome.result
-    pure (some { root := response, included := outcome.included })
+    pure (respond outcome)
 
 -- ── bootstrap (§6.9) ──────────────────────────────────────────────────────────
 
@@ -2160,7 +2303,7 @@ def bootstrapHandlers : List (String × String × List (String × Option String 
       ("revoke", some "system/capability/revoke-request", none),
       ("configure", some "system/capability/policy-entry", none),
       ("delegate", some "system/capability/delegate-request", some "system/capability/grant")]),
-    ("system/protocol/connect", "Connect", [("hello", none, none), ("authenticate", none, none)]) ]
+    ("system/protocol/connect", "Connect", [("authenticate", none, none), ("renew", none, none)]) ]
 
 /-- A built-in handler's OWN grant (§6.8) — the authority it spends on its own impure
 operations, as distinct from any capability a caller presents. Post-0.8.3.25 rev 14 S-15:
@@ -2238,10 +2381,11 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
     | some s => pure (EntityCore.Identity.ofSeed s)
     | none => EntityCore.Identity.generate
   let store ← EntityCore.Store.create
-  let peer : Peer := { identity, store, localPeer := identity.peerId, openGrants, conformance }
+  let peer : Peer := { identity, store, localPeer := identity.peerId, openGrants, conformance,
+                       limits := ← Limits.new }
   -- local identity entity in the store (root-granter resolution)
   EntityCore.Store.putEntity store identity.peerEntity
-  -- publish the 53 core types (§9.5)
+  -- publish the 54 core types (§9.5)
   for (name, data) in EntityCore.TypeDefs.coreTypes do
     EntityCore.Store.bind store ("/" ++ peer.localPeer ++ "/system/type/" ++ name) (make "system/type" data)
   -- bootstrap the core handlers

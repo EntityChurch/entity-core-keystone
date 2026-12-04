@@ -19,23 +19,22 @@ func op501(op string) outcome { return errOutcome(501, "unsupported_operation", 
 
 type connectHandler struct{ p *Peer }
 
+// handleOp is the connect handler on an established session (§4.2: before
+// establishment the transport admits only `authenticate` — preEstablishment in
+// transport.go — and ends the session on anything else, with no frame). §4.7's order:
+// step 2 (an unimplemented operation, 501, in any state) answers before step 3 (state).
 func (h connectHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	switch op {
-	case "hello":
-		return h.hello(ctx)
 	case "authenticate":
 		return h.authenticate(ctx)
+	case "renew":
+		return h.renew(ctx)
 	case "":
 		// §4.7 step 4: an operation name absent or not a text string is STRUCTURE.
-		// It cannot be step 2 — there is no well-formed name to be unimplemented.
 		return errOutcome(400, "invalid_request", "operation")
 	default:
-		// §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation
-		// this peer does not implement is 501 unsupported_operation IN ANY STATE,
-		// before state is consulted. It exists in no state, so it is not out of
-		// order, and it is not malformed, so 400 named a remedy it does not have.
-		// That includes `ping`: this peer implements no keepalive, and a 501 to a
-		// ping is an answer, not a miss (NETWORK 1.14, register F90).
+		// §4.7 step 2 (§3.3's 501 row): a well-formed connect operation this peer does
+		// not implement — `ping` and `hello` included — is 501 unsupported_operation.
 		return op501(op)
 	}
 }
@@ -55,8 +54,8 @@ func strArray(exec Entity, key string) ([]string, bool) {
 }
 
 // isTextArray reports whether params[key] is present AND an array of text — the
-// declared type of every negotiated hello list (§4.7 step 4: "not of its declared
-// type" is structure).
+// declared type of every negotiated list (§4.7 step 4: "not of its declared type" is
+// structure).
 func isTextArray(params Entity, key string) (present, ok bool) {
 	v, has := params.Field(key)
 	if !has {
@@ -73,147 +72,47 @@ func isTextArray(params Entity, key string) (present, ok bool) {
 	return true, true
 }
 
-// peerIDDecodes is §4.7 step 4's "a peer_id that decode_peer_id (§7.4) cannot
-// decode": not Base58, a malformed varint, an empty digest — and nothing else. It
-// does NOT check the form. A value that decodes in a form §1.5 does not admit,
-// INCLUDING A WRONG DIGEST LENGTH, is step 7 (§4.6 step 3's place at authenticate),
-// 400 unsupported_key_type (post-0.8.3.24 proposal rev 1, X-6).
-//
-// BEFORE (2026-10-05): an Ed25519 id with an allocated hash_type and a digest other
-// than 32 bytes failed HERE, so hello.peer_id = Base58(01 00 ‖ 33 B) was 400
-// invalid_request — §1.2's Status paragraph ("a digest of the wrong length for its
-// declared types" does not decode) still says so, and the proposal does not edit
-// §1.2: a known text gap, built to the proposal's ruling.
+// peerIDDecodes is §4.7 step 4's "a peer_id that decode_peer_id (§7.4) cannot decode":
+// not Base58, a malformed varint, an empty digest — and nothing else. A value that
+// decodes in a form §1.5 does not admit, a wrong digest length included, is step 7
+// (0.8.3.25), 400 unsupported_key_type.
 func peerIDDecodes(s string) (entitycore.PeerID, bool) {
 	id, err := entitycore.ParsePeerID(s)
 	return id, err == nil
 }
 
-// hello runs §4.7's refusal order (0.8.3.5, total at 0.8.3.14): step 1 is the
-// pre-admission layer's and step 2 is handleOp's; here, 3 state → 4 structure →
-// 5 protocols → 6 hash_formats → 7 key types. An input failing several rows is
-// answered by the FIRST.
-func (h connectHandler) hello(ctx *dispatchCtx) outcome {
+// authenticate is §4.7's refusal order for `authenticate` (steps 1 and 2 are the
+// pre-admission layer's and handleOp's), then §4.6's steps 1–3 (0.8.3.26):
+//
+//	3 state      established → 409 connection_already_established (params not evaluated)
+//	4 structure  §3.8's declaration: peer_id (decodes), public_key, key_type, protocols
+//	             (a non-empty text array), timestamp (uint); hash_formats, key_types (text
+//	             arrays) and grant (a system/capability/grant) where present → 400
+//	             invalid_request
+//	5 protocols  none in common → 400 incompatible_protocol
+//	6 formats    no common hash format → 400 incompatible_hash_format
+//	7 key types  key_type, the key type peer_id encodes, a peer_id in a form §1.5 does
+//	             not admit, a key_types set excluding ours, a public_key of the wrong
+//	             length → 400 unsupported_key_type
+//	§4.6 1       the included proof: role "initiator", peer_id = authenticate.peer_id,
+//	             binding = our h → else 401 authentication_failed
+//	§4.6 2       a signature over the proof by the identity built from {public_key,
+//	             key_type}, verifying → else 401 authentication_failed
+//	§4.6 3       peer_id derived from public_key → else 401 identity_mismatch
+//
+// Success returns the grant (§4.4) and establishes the session.
+func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	p, c, exec := h.p, ctx.conn, ctx.exec
-	// (3) STATE. Parameters are not evaluated: no value of them makes a second
-	// hello runnable. Established → already_established; not established but a
-	// hello was already answered (half-open, or the nonce consumed by a refused
-	// authenticate) → sequence_error. Both 409.
 	if c.established {
 		return errOutcome(409, "connection_already_established", "")
 	}
-	if c.helloDone {
-		return errOutcome(409, "connection_sequence_error", "")
-	}
-	// (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration defines the
-	// membership, at every §2.11 level (0.8.3.22): `protocols` absent, empty or not
-	// a text array; `peer_id`, `nonce` or `timestamp` absent or not of its type
-	// (`timestamp` is a REQUIRED primitive/uint); an optional list present and not a
-	// text array; a `peer_id` that decode_peer_id cannot decode. A peer_id that
-	// decodes in a form §1.5 does not admit — an unallocated or unimplemented key
-	// type, or a wrong digest length (post-0.8.3.24 rev 1, X-6) — is NOT structure:
-	// it is step 7.
-	// This peer authors and accepts only the floor format, so a supported
-	// non-floor hello cannot arise here (§4.5a).
-	//
-	// The timestamp's VALUE is never refused — 0, far-future, any skew (§4.6,
-	// 0.8.3.22): only its presence and type are structure.
-	params, ok := paramsEntity(exec)
-	if !ok {
-		return errOutcome(400, "invalid_request", "params")
-	}
-	present, typed := isTextArray(params, "protocols")
-	protos, _ := strArray(exec, "protocols")
-	if !present || !typed || len(protos) == 0 {
-		return errOutcome(400, "invalid_request", "protocols")
-	}
-	for _, k := range []string{"hash_formats", "key_types", "compression", "encryption"} {
-		if _, typed := isTextArray(params, k); !typed {
-			return errOutcome(400, "invalid_request", k)
-		}
-	}
-	initiatorPeer, ok := params.Text("peer_id")
-	if !ok {
-		return errOutcome(400, "invalid_request", "peer_id")
-	}
-	if _, ok := params.Bytes("nonce"); !ok {
-		return errOutcome(400, "invalid_request", "nonce")
-	}
-	if _, ok := params.Uint("timestamp"); !ok {
-		return errOutcome(400, "invalid_request", "timestamp")
-	}
-	parsed, decodes := peerIDDecodes(initiatorPeer)
-	if !decodes {
-		return errOutcome(400, "invalid_request", "peer_id")
-	}
-	// (5) `protocols` — §8.4's identifiers; every other hello field is defined by
-	// the protocol version, so it is evaluated only once a version is shared.
-	if !contains(protos, "entity-core/1.0") {
-		return errOutcome(400, "incompatible_protocol", "")
-	}
-	// (6) `hash_formats` — absent defaults to the floor (§4.5).
-	if f, ok := strArray(exec, "hash_formats"); ok && !contains(f, "ecfv1-sha256") {
-		return errOutcome(400, "incompatible_hash_format", "")
-	}
-	// (7) key types: the key type the hello's peer_id encodes, and the key_types
-	// accept-set (§4.5 mutual verifiability — our own key type must be in it).
-	// A peer_id's code is its key_type AND its hash_type (0.8.3.16), and a peer_id
-	// in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key, or (post-
-	// 0.8.3.24 rev 1, X-6) a digest of the wrong length — is a key-type fact refused
-	// here with the same code (§1.5 one form, 0.8.3.21).
-	// THIS is where the peer must VERIFY the identity, so it asks the IMPLEMENTED
-	// key_type set (Ed25519), never is_canonical_peer_id alone: a declared-form 0xFE
-	// id is a peer-id (X-5) and is still 400 unsupported_key_type here (§1.5 "Where
-	// this binds", post-0.8.3.24 rev 1).
-	if parsed.KeyType != entitycore.KeyTypeEd25519 || !isCanonicalPeerID(initiatorPeer) {
-		return errOutcome(400, "unsupported_key_type", "")
-	}
-	if k, ok := strArray(exec, "key_types"); ok && !contains(k, "ed25519") {
-		return errOutcome(400, "unsupported_key_type", "")
-	}
-	nonce := randomBytes(32)
-	c.helloPeerID = initiatorPeer
-	c.issuedNonce = nonce
-	c.helloDone = true
-	return okOutcome(mustEntity("system/protocol/connect/hello", cbor.NewMap(
-		cbor.Entry("peer_id", cbor.Text(p.localPeer)),
-		cbor.Entry("nonce", cbor.Bytes(nonce)),
-		cbor.Entry("protocols", strList("entity-core/1.0")),
-		cbor.Entry("timestamp", cbor.Uint(nowMillis())),
-		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
-		cbor.Entry("key_types", strList("ed25519")),
-	)))
-}
-
-// authenticate runs §4.7 steps 3 and 4, then §4.6's proof-of-possession steps
-// 0–3 in §4.6's order (0.8.3.14).
-func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
-	p, c, exec := h.p, ctx.conn, ctx.exec
-	// (3) STATE: authenticate's state is its nonce. Established (a replay), pre-
-	// hello, or the nonce already consumed → 401 invalid_nonce, before §4.6 step 0,
-	// whatever the params carry.
-	if c.established || c.issuedNonce == nil {
-		return errOutcome(401, "invalid_nonce", "")
-	}
-	// Every admitted authenticate holding a live nonce CONSUMES it, accepted or
-	// refused at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt per
-	// issued challenge. A connection whose nonce is consumed without establishing
-	// is dead to the handshake.
-	issued := c.issuedNonce
-	c.issuedNonce = nil
-	// (4) STRUCTURE — every declared field of the authenticate entity present
-	// and of its type; a peer_id that does not decode.
 	auth, ok := paramsEntity(exec)
-	if !ok {
+	if !ok || auth.Type != "system/protocol/connect/authenticate" {
 		return errOutcome(400, "invalid_request", "params")
 	}
 	claimed, ok := auth.Text("peer_id")
 	if !ok {
 		return errOutcome(400, "invalid_request", "peer_id")
-	}
-	echoed, ok := auth.Bytes("nonce")
-	if !ok {
-		return errOutcome(400, "invalid_request", "nonce")
 	}
 	pub, ok := auth.Bytes("public_key")
 	if !ok {
@@ -223,61 +122,128 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(400, "invalid_request", "key_type")
 	}
+	present, typed := isTextArray(auth, "protocols")
+	protos, _ := strArray(exec, "protocols")
+	if !present || !typed || len(protos) == 0 {
+		return errOutcome(400, "invalid_request", "protocols")
+	}
+	if _, ok := auth.Uint("timestamp"); !ok {
+		return errOutcome(400, "invalid_request", "timestamp")
+	}
+	for _, k := range []string{"hash_formats", "key_types"} {
+		if _, typed := isTextArray(auth, k); !typed {
+			return errOutcome(400, "invalid_request", k)
+		}
+	}
+	var grant Entity
+	if _, present := auth.Field("grant"); present {
+		g, ok := auth.SubEntity("grant")
+		if !ok || g.Type != "system/capability/grant" {
+			return errOutcome(400, "invalid_request", "grant")
+		}
+		if _, ok := g.Bytes("token"); !ok {
+			return errOutcome(400, "invalid_request", "grant")
+		}
+		grant = g
+	}
 	parsed, decodes := peerIDDecodes(claimed)
 	if !decodes {
 		return errOutcome(400, "invalid_request", "peer_id")
 	}
-	// §4.6 step 0: key-type support, before identity binding. A non-32-byte key
-	// is the Hardening block's one rejection path for a malformed key.
-	if kt != "ed25519" || len(pub) != ed25519.PublicKeySize || parsed.KeyType != entitycore.KeyTypeEd25519 {
+	// (5) protocols — §8.4's identifiers.
+	if !contains(protos, "entity-core/1.0") {
+		return errOutcome(400, "incompatible_protocol", "")
+	}
+	// (6) hash_formats — absent defaults to the floor (§4.5).
+	if f, ok := strArray(exec, "hash_formats"); ok && !contains(f, "ecfv1-sha256") {
+		return errOutcome(400, "incompatible_hash_format", "")
+	}
+	// (7) key types: the declared key_type and the one peer_id encodes must be one we
+	// verify (Ed25519), the peer_id must be in the form §1.5 admits (0.8.3.21: a key-
+	// type fact, never 401 identity_mismatch), our own key type must be in its
+	// key_types accept-set (mutual verifiability), and — §4.6 Hardening — a public key
+	// of the wrong length for its key type is refused here, up front.
+	if kt != "ed25519" || parsed.KeyType != entitycore.KeyTypeEd25519 || !isCanonicalPeerID(claimed) {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
-	// §4.6 step 1: nonce-echo (the mismatch arm; the no-live-nonce arm was state).
-	if !bytesEqual(echoed, issued) {
-		return errOutcome(401, "invalid_nonce", "")
+	if k, ok := strArray(exec, "key_types"); ok && !contains(k, "ed25519") {
+		return errOutcome(400, "unsupported_key_type", "")
 	}
-	// §4.6 step 2: proof of possession.
-	sgn, sgnOK := findSignature(auth.Hash, ctx.included)
-	sigOK := false
-	if sgnOK {
-		if sb, ok := sgn.Bytes("signature"); ok {
-			sigOK = ed25519.Verify(ed25519.PublicKey(pub), auth.Hash, sb)
-		}
+	if len(pub) != ed25519.PublicKeySize {
+		return errOutcome(400, "unsupported_key_type", "")
 	}
-	if !sigOK {
+	// §4.6 step 1: session binding.
+	proof, ok := initiatorProof(ctx.included, claimed, c.binding)
+	if !ok {
 		return errOutcome(401, "authentication_failed", "")
 	}
-	// §4.6 step 3's place: a peer_id whose hash_type is unallocated (0.8.3.16), or
-	// allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21), is a
-	// key-type fact refused 400 unsupported_key_type, AFTER the signature — never
-	// 401 identity_mismatch, never 200.
-	if !isCanonicalPeerID(claimed) {
-		return errOutcome(400, "unsupported_key_type", "")
+	// §4.6 step 2: proof of possession — signer is the identity built from
+	// {public_key, key_type}; absent and invalid are one answer.
+	remotePeer := PeerEntityOfPublicKey(pub)
+	sig, ok := findSignatureBy(proof.Hash, remotePeer.Hash, ctx.included)
+	if !ok || !VerifySignature(sig, remotePeer) {
+		return errOutcome(401, "authentication_failed", "")
 	}
 	// §4.6 step 3: identity binding, derived and compared in the one form.
 	if !bindsPeerID(claimed, pub) {
 		return errOutcome(401, "identity_mismatch", "")
 	}
-	// hello vs authenticate: one form per identity, so this is byte equality. The
-	// stored remote id is the presented one, which is canonical by construction —
-	// there is no canonicalize-on-acceptance any more (0.8.3.21).
-	if c.helloPeerID != "" && c.helloPeerID != claimed {
-		return errOutcome(401, "identity_mismatch", "")
-	}
-	// (Revision 12 withdrew S-9: no key-revocation or deny state is read here. A stolen
-	// key holds what policy entries and tokens grant it, both withdrawn by `configure`
-	// and `revoke`; the floor is what any fresh identity gets.)
-	remotePeer := PeerEntityOfPublicKey(pub)
-	// success: mint the §4.4 / §6.9a initial capability for the remote.
-	token, sig := p.mintHandshakeToken(remotePeer, claimed)
+	token, tsig := p.mintHandshakeToken(remotePeer, claimed)
+	c.remotePeerID = claimed
+	c.remotePeer = remotePeer
+	c.receivedGrant = grant
 	c.established = true
 	return okOutcome(
-		mustEntity("system/capability/grant", cbor.NewMap(
-			cbor.Entry("token", cbor.Bytes(token.Hash)),
-		)),
+		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
 		token,
 		p.identity.PeerEntity(),
-		sig,
+		tsig,
+	)
+}
+
+// initiatorProof finds §4.6 step 1's proof in `included`: a session-proof whose role is
+// "initiator", whose peer_id is the claimed one and whose binding is this session's h.
+// A proof is valid only under its own session's keys (§4.6), so a session with no
+// binding (an in-process dispatch) has none.
+func initiatorProof(included Included, claimed string, h []byte) (Entity, bool) {
+	if len(h) == 0 {
+		return Entity{}, false
+	}
+	for _, e := range included {
+		if e.Type != "system/protocol/connect/session-proof" {
+			continue
+		}
+		role, _ := e.Text("role")
+		pid, _ := e.Text("peer_id")
+		b, _ := e.Bytes("binding")
+		if role == "initiator" && pid == claimed && bytesEqual(b, h) {
+			return e, true
+		}
+	}
+	return Entity{}, false
+}
+
+// renew is `system/protocol/connect:renew` (§4.4, 0.8.3.26): on an established session
+// only, the session's own operation (no author, no capability), returning what the
+// `authenticate` exchange would deliver now — minted exactly as the handshake mints —
+// and counted against §4.10 (h): past it, 429 rate_limited. Its params are empty and
+// not evaluated (§3.8: "takes empty params").
+func (h connectHandler) renew(ctx *dispatchCtx) outcome {
+	p, c := h.p, ctx.conn
+	if !c.established || c.remotePeer.Hash == nil {
+		// Unreachable on the wire: before establishment the transport admits only
+		// `authenticate`. An in-process caller with no session gets the §4.2a answer.
+		return errOutcome(401, "authentication_failed", "")
+	}
+	if !p.takeHandshake() {
+		return errOutcome(429, "rate_limited", "")
+	}
+	token, tsig := p.mintHandshakeToken(c.remotePeer, c.remotePeerID)
+	return okOutcome(
+		mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash)))),
+		token,
+		p.identity.PeerEntity(),
+		tsig,
 	)
 }
 
@@ -1471,8 +1437,8 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 	// Dimension 4 would pass vacuously on the default `{include: [local]}` and the
 	// exemption would never be exercised.
 	targetPeer := extractPeer(p.localPeer, target)
-	if targetPeer == p.localPeer && ctx.conn.helloPeerID != "" {
-		targetPeer = ctx.conn.helloPeerID
+	if targetPeer == p.localPeer && ctx.conn.remotePeerID != "" {
+		targetPeer = ctx.conn.remotePeerID
 	}
 	if !checkOutboundSubDispatch(p.localPeer, targetPeer, relTarget, operation,
 		p.store, ownGrant, resource, capability, hasCred, bundle) {

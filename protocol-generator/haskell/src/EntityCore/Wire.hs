@@ -21,6 +21,8 @@ module EntityCore.Wire
   , frameOfEnvelope
   , makeResponse
   , makeExecute
+  , makeExecuteTo
+  , makeConnectExecute
   , errorResult
   , emptyParams
   ) where
@@ -29,6 +31,7 @@ import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
+import qualified Data.Text as T
 
 import EntityCore.Codec.CBOR (decode, decodeSalvage, encode)
 import EntityCore.Codec.Error (CodecError (..))
@@ -179,7 +182,15 @@ makeResponse requestId status result =
 -- a present field holding a hash that resolves to nothing, which §5.2 reads as an
 -- unresolvable capability rather than as its absence.
 makeExecute :: Text -> Text -> Text -> Entity -> Maybe Value -> ByteString -> Maybe ByteString -> Entity
-makeExecute requestId uri operation params resource author capability =
+makeExecute requestId uri = makeExecuteTo (uriPeer uri) requestId uri
+
+-- | 'makeExecute' with an explicit @audience@ (§3.2, 0.8.3.26: "names the peer the
+-- request is for", required with @author@, inside the signed entity). 'makeExecute'
+-- takes it from an absolute @uri@ — the peer the request names — and a
+-- peer-relative @uri@ names none, so such a request carries none and its receiver
+-- refuses it; the session's own outbound path names the session's peer explicitly.
+makeExecuteTo :: Maybe Text -> Text -> Text -> Text -> Entity -> Maybe Value -> ByteString -> Maybe ByteString -> Entity
+makeExecuteTo audience requestId uri operation params resource author capability =
   makeEntity
     "system/protocol/execute"
     ( VMap
@@ -191,8 +202,33 @@ makeExecute requestId uri operation params resource author capability =
           ]
             ++ maybe [] (\c -> [(VText "capability", VBytes c)]) capability
             ++ maybe [] (\r -> [(VText "resource", r)]) resource
+            ++ maybe [] (\a -> [(VText "audience", VText a)]) audience
         )
     )
+
+-- | A connect operation (§4.2, §4.6): the session's own, so it carries no
+-- @author@, no @capability@ and no @audience@.
+makeConnectExecute :: Text -> Text -> Entity -> Entity
+makeConnectExecute requestId operation params =
+  makeEntity
+    "system/protocol/execute"
+    ( VMap
+        [ (VText "request_id", VText requestId)
+        , (VText "uri", VText "system/protocol/connect")
+        , (VText "operation", VText operation)
+        , (VText "params", entityToCbor params)
+        ]
+    )
+
+-- | The peer an absolute URI names: @/{peer}/…@ or @entity://{peer}/…@.
+uriPeer :: Text -> Maybe Text
+uriPeer uri = case T.stripPrefix "entity://" uri of
+  Just rest -> seg rest
+  Nothing -> case T.stripPrefix "/" uri of
+    Just rest -> seg rest
+    Nothing -> Nothing
+  where
+    seg r = let p = T.takeWhile (/= '/') r in if T.null p then Nothing else Just p
 
 -- | @system/protocol/error@ result entity (§3.3).
 errorResult :: Maybe Text -> Text -> Entity

@@ -361,3 +361,20 @@ func sortRows(rows []listingRow) {
 		}
 	}
 }
+
+// forget drops the content entry with hex hash h when no tree path binds it. It is
+// used only for the peer's own §3.13 session records, which nothing references by
+// hash, so the record count stays bounded under churn (§4.9 (b)).
+func (s *Store) forget(h string) {
+	if h == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, bound := range s.tree {
+		if bound == h {
+			return
+		}
+	}
+	delete(s.content, h)
+}

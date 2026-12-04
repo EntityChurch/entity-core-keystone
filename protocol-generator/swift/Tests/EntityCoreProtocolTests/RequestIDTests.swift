@@ -17,9 +17,10 @@ final class RequestIDTests: XCTestCase {
     func testClientRequestIDsAreUniqueUnderConcurrency() async throws {
         let me = try Identity(seed: Array(repeating: 0xD1, count: 32))
         let peer = try await Peer(seed: Array(repeating: 0xD0, count: 32))
-        let (a, b) = socketPair()
+        let (a, b) = try await sessionPair()
         defer { a.close(); b.close() }
-        let client = PeerClient(identity: me, connection: Connection(socket: a, peer: peer, connID: 1), socket: a)
+        let client = PeerClient(identity: me, connection: Connection(channel: b, peer: peer, connID: 1, role: .initiator),
+                                channel: b, remotePeerID: "", remoteHello: .null)
         let tasks = 8, perTask = 20_000
         let ids = await withTaskGroup(of: [String].self) { g in
             for _ in 0..<tasks {
@@ -35,9 +36,9 @@ final class RequestIDTests: XCTestCase {
 
     func testServerOriginatedRequestIDsAreUnique() async throws {
         let peer = try await Peer(seed: Array(repeating: 0xD2, count: 32))
-        let (a, b) = socketPair()
+        let (a, b) = try await sessionPair()
         defer { a.close(); b.close() }
-        let conn = Connection(socket: a, peer: peer, connID: 2)
+        let conn = Connection(channel: a, peer: peer, connID: 2, role: .responder)
         let ids = await withTaskGroup(of: [String].self) { g in
             for _ in 0..<8 {
                 g.addTask { var out: [String] = []; for _ in 0..<2_000 { out.append(await conn.freshRequestID()) }; return out }

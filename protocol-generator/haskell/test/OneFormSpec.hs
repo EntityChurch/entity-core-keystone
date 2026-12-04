@@ -37,10 +37,10 @@ import EntityCore.Capability (Verdict (..), checkOutboundSubDispatch, checkPermi
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), dispatch)
+import EntityCore.Peer (Conn (..), Peer (..))
 import EntityCore.PeerId (PeerIdParts (..), derivePeerId, formatPeerId)
-import EntityCore.Wire (makeExecute)
-import ConnectOrderSpec (authWith, fresh, halfOpen, helloWith, liveNonce, run)
+import EntityCore.Wire (makeExecute, makeExecuteTo)
+import ConnectOrderSpec (authWith, fresh, runAuth)
 import PeerHarness
 
 ident :: Int -> Identity
@@ -134,7 +134,7 @@ callUri :: H -> [Value] -> Text -> Text -> Entity -> Maybe Value -> IO (Int, May
 callUri h grants uri op params resource = do
   let (cap, capSig) = capFor h grants
       cl = hClient h
-      exec = makeExecute "ru" uri op params resource (idIdentityHash cl) (Just (entHash cap))
+      exec = makeExecuteTo (Just (peerLocal (hPeer h))) "ru" uri op params resource (idIdentityHash cl) (Just (entHash cap))
       execSig = signEntity cl exec
       inc =
         [ (idIdentityHash cl, idPeerEntity cl)
@@ -143,7 +143,7 @@ callUri h grants uri op params resource = do
         , (entHash capSig, capSig)
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h))
         ]
-  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+  menv <- dispatchAuthored (hPeer h) (Envelope exec inc)
   pure $ case menv of
     Nothing -> (-1, Nothing)
     Just env ->
@@ -228,29 +228,24 @@ spec = describe "R-u: one peer-id per identity (§1.5, §3.6, §4.6, §4.7, §5.
       )
         `shouldBe` (0x00, False, True)
 
-  describe "(1) / (1b) the handshake" $ do
+  describe "(1) / (1b) the handshake (authenticate, 0.8.3.26)" $ do
     -- PLANT U1.
-    it "(1) hello with an Ed25519 SHA-256-form peer_id -> 400 unsupported_key_type, nothing recorded" $ do
+    it "(1) SIGNED authenticate, SHA-256-form peer_id for the signing key -> 400 unsupported_key_type, not established" $ do
       h <- fresh
-      run h "hello" (helloWith h [("peer_id", VText (sha256Form (hClient h)))] []) []
+      runAuth h (authWith h True [("peer_id", VText (sha256Form (hClient h)))] [])
         `shouldReturn` (400, Just "unsupported_key_type")
-      readIORef (connHelloDone (hConn h)) `shouldReturn` False
-      readIORef (connHelloPeerId (hConn h)) `shouldReturn` Nothing
+      readIORef (connEstablished (hConn h)) `shouldReturn` False
+      readIORef (connRemote (hConn h)) >>= (`shouldBe` True) . null
     it "(1') ordered at step 7: SHA-256 form AND no common hash format -> 400 incompatible_hash_format" $ do
       h <- fresh
-      run h "hello" (helloWith h [("peer_id", VText (sha256Form (hClient h))), ("hash_formats", VArray [VText "ecfv1-sha384"])] []) []
+      runAuth h (authWith h True [("peer_id", VText (sha256Form (hClient h))), ("hash_formats", VArray [VText "ecfv1-sha384"])] [])
         `shouldReturn` (400, Just "incompatible_hash_format")
-    it "(1b) SIGNED authenticate, SHA-256-form peer_id for the signing key -> 400 unsupported_key_type, not established" $ do
-      h <- halfOpen
-      n <- liveNonce h
-      let (a, sig) = authWith h n True [("peer_id", VText (sha256Form (hClient h)))] []
-      run h "authenticate" a sig `shouldReturn` (400, Just "unsupported_key_type")
-      readIORef (connEstablished (hConn h)) `shouldReturn` False
-    it "(1b') antecedent: UNSIGNED, the same input is refused at step 2 first -> 401 authentication_failed" $ do
-      h <- halfOpen
-      n <- liveNonce h
-      let (a, sig) = authWith h n False [("peer_id", VText (sha256Form (hClient h)))] []
-      run h "authenticate" a sig `shouldReturn` (401, Just "authentication_failed")
+    -- RE-POINTED (0.8.3.26 §4.6 step 3): the form is a key-type fact at §4.7 step 7,
+    -- before the proof — an UNSIGNED authenticate carrying it is no longer 401.
+    it "(1b) UNSIGNED, the same input is ALSO step 7 -> 400 unsupported_key_type" $ do
+      h <- fresh
+      runAuth h (authWith h False [("peer_id", VText (sha256Form (hClient h)))] [])
+        `shouldReturn` (400, Just "unsupported_key_type")
 
   describe "(2)–(5), (8) the `peers` match" $ do
     -- PLANT U3.

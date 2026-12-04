@@ -52,7 +52,7 @@ final class ReconciliationTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(client, local.peerID)
         await client.close()
         await server.stop()
@@ -254,7 +254,8 @@ final class ReconciliationTests: XCTestCase {
             let exec = try Wire.buildExecute(
                 requestID: "rc-\(tag)", uri: "/" + local.peerID + "/system/tree", operation: "get",
                 params: try Model.make(type: "system/tree/get-request", fields: []),
-                author: client.identityHash, capability: cap.hash, resourceTargets: ["public/thing"])
+                author: client.identityHash, capability: cap.hash, resourceTargets: ["public/thing"],
+                audience: local.peerID)
             let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
                 try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
                 try local.signatureEntity(target: cap.hash), local.peerEntity]))

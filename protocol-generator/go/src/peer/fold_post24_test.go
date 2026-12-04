@@ -36,7 +36,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"net"
 	"strings"
 	"testing"
 
@@ -202,13 +201,12 @@ func TestX5ReceivedGrantExcludingFE(t *testing.T) {
 func TestX5HelloAndAuthenticateRefuseFE(t *testing.T) {
 	fe := feID(32)
 	f := newRF(t)
-	s, c := f.run("hello", f.helloWith(map[string]cbor.Value{"peer_id": cbor.Text(fe)}), nil)
-	f.want("X5e hello.peer_id = FE", s, c, 400, "unsupported_key_type")
-	if f.c.helloDone {
-		t.Error("X5e: a refused hello was recorded as answered")
+	s, c := f.auth(map[string]cbor.Value{"peer_id": cbor.Text(fe)})
+	f.want("X5e authenticate.peer_id = FE", s, c, 400, "unsupported_key_type")
+	if f.c.established {
+		t.Error("X5e: a refused authenticate established the session")
 	}
 	f2 := newRF(t)
-	f2.hello()
 	a, inc := f2.authWith(true, map[string]cbor.Value{"peer_id": cbor.Text(fe)})
 	s, c = f2.run("authenticate", a, inc)
 	f2.want("X5e authenticate.peer_id = FE (signed)", s, c, 400, "unsupported_key_type")
@@ -257,11 +255,10 @@ func TestX6WrongLengthPeerIDIsStepSeven(t *testing.T) {
 		{"X6d truncated varint (01 80)", truncated, "invalid_request"},
 	} {
 		g := newRF(t)
-		s, c := g.run("hello", g.helloWith(map[string]cbor.Value{"peer_id": cbor.Text(r.pid)}), nil)
-		g.want(r.what+" at hello", s, c, 400, r.code)
+		s, c := g.auth(map[string]cbor.Value{"peer_id": cbor.Text(r.pid)})
+		g.want(r.what+" at authenticate", s, c, 400, r.code)
 	}
 	// X6e: authenticate carries a peer_id. Signed, so §4.6 step 3's place answers.
-	f.hello()
 	a, inc := f.authWith(true, map[string]cbor.Value{"peer_id": cbor.Text(long)})
 	s, c := f.run("authenticate", a, inc)
 	f.want("X6e authenticate.peer_id = Base58(01 00 ‖ 33 B), signed", s, c, 400, "unsupported_key_type")
@@ -309,44 +306,30 @@ func TestX7ConfigureClassificationOrder(t *testing.T) {
 
 // ── X-4 ─────────────────────────────────────────────────────────────────────
 
-// TestX4InitiatorRefusesNonCanonicalPeerID — X4a/X4b/X4c, through Q-4's relay (a real
-// responder whose hello RESPONSE is re-minted with the peer_id replaced). PLANT X4p.
+// TestX4InitiatorRefusesNonCanonicalPeerID — the initiator's §4.7 check that the
+// responder's hello peer_id is canonical. Since 0.8.3.26 the hello is the responder's
+// signed first frame and no relay can rewrite it, so the frame is built here,
+// re-minted and re-signed by the responder's key, with only the peer_id replaced.
+// PLANT X4p: drop is_canonical_peer_id from authenticateResponder.
 func TestX4InitiatorRefusesNonCanonicalPeerID(t *testing.T) {
 	responder, err := NewPeer(fixedSeed(0x4C))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := responder.Listen(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	me, _ := MakeIdentity(fixedSeed(0x4D))
 	rid := responder.LocalPeer()
 	for _, r := range []struct {
-		what string
-		edit func(cbor.Value) cbor.Value
-		ok   bool
+		what, pid string
+		ok        bool
 	}{
-		{"X4c response peer_id canonical, re-minted (control)", replaced("peer_id", cbor.Text(rid)), true},
-		{"X4a response peer_id Base58(01 00 ‖ 33 B)", replaced("peer_id", cbor.Text(wrongLen(t, rid, +1))), false},
-		{"X4b response peer_id Ed25519 SHA-256-form", replaced("peer_id", cbor.Text(sha256Form(responder.identity))), false},
+		{"X4c hello peer_id canonical (control)", rid, true},
+		{"X4a hello peer_id Base58(01 00 ‖ 33 B)", wrongLen(t, rid, +1), false},
+		{"X4b hello peer_id Ed25519 SHA-256-form", sha256Form(responder.identity), false},
 	} {
-		port, after := helloRelay(t, ln.Addr().String(), r.edit)
-		cc, err := Dial("127.0.0.1", port)
-		if err != nil {
-			t.Fatal(err)
-		}
-		herr := cc.Handshake(me)
-		next := <-after
-		cc.Close()
-		switch {
-		case r.ok && (herr != nil || next != "frame"):
-			t.Errorf("%s: handshake err=%v, initiator next=%s; want success", r.what, herr, next)
-		case !r.ok && herr == nil:
-			t.Errorf("%s: the dial SUCCEEDED; want the handshake failed", r.what)
-		case !r.ok && next != "closed":
-			t.Errorf("%s: the initiator %s; want it closed with no frame", r.what, next)
+		h := randomBytes(32)
+		env := firstFrameWith(responder, h, func(m map[string]cbor.Value) { m["peer_id"] = cbor.Text(r.pid) }, nil)
+		_, why := authenticateResponder(env, rid, h)
+		if (why == "") != r.ok {
+			t.Errorf("%s: initiator verdict %q, want ok=%v", r.what, why, r.ok)
 		}
 	}
 }
@@ -401,7 +384,7 @@ func TestX2AddressBeforeVerifyEstablished(t *testing.T) {
 	cc, me := f.ccX, f.x
 	send := func(uri string, cap Entity, extra []Entity, forge bool) (uint64, string) {
 		exec := MakeExecute(cc.nextRequestID(), uri, "get", EmptyParams(),
-			withAuthor(me.IdentityHash()), withCapability(cap.Hash))
+			withAuthor(me.IdentityHash()), withAudience(f.responder.LocalPeer()), withCapability(cap.Hash))
 		sig := me.SignEntity(exec)
 		if forge {
 			sb, _ := sig.Bytes("signature")
@@ -507,7 +490,7 @@ func TestX9WellFormednessCodes(t *testing.T) {
 	for i, r := range rows {
 		rid := "x9-" + itoa(i)
 		frame := splice(t, rxHello(t, rid), xint, append(enc(cbor.Text("xint")), r.member...))
-		c, err := net.Dial("tcp", ln.Addr().String())
+		c, err := wireTo(t, ln)
 		if err != nil {
 			t.Fatal(err)
 		}

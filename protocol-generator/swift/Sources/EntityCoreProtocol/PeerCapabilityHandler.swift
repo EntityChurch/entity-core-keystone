@@ -707,7 +707,7 @@ extension Peer {
         let outExec = try Wire.buildExecute(
             requestID: requestID + "-reentry", uri: target, operation: op, params: outParams,
             author: identity.identityHash, capability: hasCred ? capEnt?.contentHash : nil,
-            resourceTargets: nil)
+            resourceTargets: nil, audience: ctx.sessionPeerID)
         let execSig = try identity.signatureEntity(target: outExec.hash)
         var execIncluded: [BuiltEntity] = []
         if hasCred, let c = capEnt {
@@ -732,6 +732,11 @@ extension Peer {
             // §6.11(c) expiry surfaces as `recv_timeout` (§7a.1b), 503 — the deadline
             // the caller set, not a fault of this peer's.
             return try errorResponse(requestID: requestID, status: 503, code: "recv_timeout")
+        } catch OutboundError.notAdmitted {
+            // §4.0 *What a caller learns*: outstanding at the other end's CLOSE, so NOT admitted.
+            return try errorResponse(requestID: requestID, status: 503, code: "session_closing")
+        } catch OutboundError.sessionClosing {
+            return try errorResponse(requestID: requestID, status: 503, code: "session_closing")
         } catch SocketError.cannotConnect {
             // §6.12: the transport closed before the response — `503 connection_broken`,
             // not the dispatcher's generic `500 internal_error` (2026-10-05, beside X-10).

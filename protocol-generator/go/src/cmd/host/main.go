@@ -113,4 +113,8 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
+	// §4.0 *Close*: stop accepting, stop admitting (503 session_closing), answer what
+	// was admitted, send CLOSE on every session — bounded by the drain deadline.
+	ln.Close()
+	p.Shutdown()
 }

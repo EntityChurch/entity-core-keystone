@@ -13,6 +13,7 @@ package peer
 
 import (
 	"crypto/rand"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,9 @@ type Peer struct {
 	conformance bool // --validate: §7a system/validate/* handlers
 
 	handlers map[string]handler // pattern -> handler instance
+
+	netOnce sync.Once
+	netSt   *netState // the sessions' shared bounds and records (transport.go)
 }
 
 // Identity returns the peer's identity.
@@ -39,13 +43,23 @@ func (p *Peer) Store() *Store { return p.store }
 // LocalPeer returns the peer's local peer_id.
 func (p *Peer) LocalPeer() string { return p.localPeer }
 
-// conn is per-connection state (§4.2).
+// conn is per-session state (§4.2: "Session state is per-session"). A conn with
+// onSession == false is an in-process dispatch, which no session carries: §4.2a's
+// session-author rule and §3.2's required `audience` are properties of a request on a
+// session and are not asked of it.
 type conn struct {
 	established bool
-	issuedNonce []byte // the LIVE nonce we issued in our hello response; nil once consumed
-	helloDone   bool   // a hello was answered on this connection (§4.7 step 3: a second one is out of order)
-	helloPeerID string // initiator's claimed peer_id from hello
-	outbound    outboundFn
+	onSession   bool
+	binding     []byte // the session's h (§4.0): what every session-proof must bind
+	// The authenticated remote (§4.6 / §4.7): its peer-id and its system/peer, whose
+	// content hash is the only `author` this session carries (§4.2a).
+	remotePeerID string
+	remotePeer   Entity
+	// receivedGrant is `authenticate.grant` — the initiator's capability for us (§4.4).
+	receivedGrant Entity
+	sessionID     string // §3.13 {session}
+	establishedAt uint64
+	outbound      outboundFn
 	// outboundWithin is the same seam with a per-request deadline (R-h). nil on a
 	// connection that cannot honour one — the caller then refuses a requested
 	// deadline rather than silently waiting without it.
@@ -127,7 +141,7 @@ type handler interface {
 	handleOp(op string, ctx *dispatchCtx) outcome
 }
 
-// ── randomness (nonce; §4.6 SHOULD >=32-byte CSPRNG) ────────────────────────
+// ── randomness (crypto/rand) ─────────────────────────────────────────────────
 
 func randomBytes(n int) []byte {
 	b := make([]byte, n)
@@ -333,6 +347,7 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 	// separate question from whether any capability covers the request.
 	opts := []execOpt{
 		withAuthor(p.identity.IdentityHash()),
+		withAudience(c.remotePeerID), // §3.2: required with author — the session's peer
 		withResource(resource),
 	}
 	ambient := len(granterPeers) == 0 && len(capSigs) == 0
@@ -648,7 +663,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// (Revision 12 withdrew S-9: no envelope's `included` is read for a key's
 	// self-revocation, nothing is retained, and no session is ended by one.)
 
-	if uri == "system/protocol/connect" {
+	if p.isConnectURI(uri) {
 		h := p.handlers["system/protocol/connect"]
 		return h.handleOp(operation, &dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
@@ -689,6 +704,24 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	}
 	if extractPeer(p.localPeer, addrPath) != p.localPeer {
 		return errOutcome(400, "invalid_request", "not local peer")
+	}
+	// §3.2 / §6.5 (0.8.3.26): `audience` names the peer the request is for and is
+	// required on every EXECUTE that carries `author`; the address gate refuses one
+	// that is not the local peer — absent with an author included — 400
+	// invalid_request. Present on any request, a foreign audience is refused alike.
+	author, hasAuthor := exec.Bytes("author")
+	audience, hasAudience := exec.Text("audience")
+	if _, present := exec.Field("audience"); present && !hasAudience {
+		return errOutcome(400, "invalid_request", "audience")
+	}
+	if (hasAudience && audience != p.localPeer) || (c.onSession && hasAuthor && !hasAudience) {
+		return errOutcome(400, "invalid_request", "audience")
+	}
+	// §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored.
+	// An `author` that is not the session's peer is 401 not_session_author — after the
+	// address gate, before the signature check (§4.7's address table, §6.5).
+	if c.onSession && hasAuthor && !bytesEqual(author, c.remotePeer.Hash) {
+		return errOutcome(401, "not_session_author", "")
 	}
 	// §4.2's third pre-authorization rule, pointed at from §4.7's 0.8.2.5 note: a
 	// non-connect EXECUTE arriving before the handshake completes "carries no

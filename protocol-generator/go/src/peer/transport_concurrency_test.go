@@ -2,7 +2,6 @@ package peer
 
 import (
 	"fmt"
-	"net"
 	"sync"
 	"testing"
 )
@@ -12,14 +11,12 @@ import (
 // diagnostics/rt13-write-concurrency-classes.md). The gap this closes: the ground-up Go
 // peer's own connection_multiplex_test.go exercises the write path but asserts
 // response routing, not that concurrent writers never interleave two frames'
-// bytes on the wire — a property writeLock (transport.go) is supposed to
+// bytes on the wire — a property session.Conn.WriteData's one write lock (§6.11 (a′)) is supposed to
 // guarantee and which this test would catch a regression in.
 //
 // Run under the race detector: `go test -race -run TestConcurrentWritersFrameBoundaryIntegrity ./peer/...`
 func TestConcurrentWritersFrameBoundaryIntegrity(t *testing.T) {
-	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
+	clientConn, serverConn := sessionPair(t)
 
 	io := newTransportIO(clientConn)
 

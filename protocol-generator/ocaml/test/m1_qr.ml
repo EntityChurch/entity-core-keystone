@@ -7,7 +7,7 @@
    NO ORACLE CHECK SEES ANY OF THIS (the pinned 797-check set predates the proposal).
    Where the answer is a wire answer the row is driven over a REAL SOCKET: [serve] is
    [Transport.listen] + [Transport.accept_loop] -- the listener bin/host.ml runs -- and
-   the client below does a real hello + authenticate, then sends a signed EXECUTE with
+   the client below runs the session and a real authenticate, then sends a signed EXECUTE with
    its capability bundle. `delegate` is same-peer-only (author = the local identity),
    so its rows drive [Peer.capability_handler] in-process, as Q-2's do. Every refusal
    row has its ANTECEDENT (the same request with the defect removed is admitted).
@@ -49,60 +49,14 @@ let gr ?(base = base_dims) ?(set = []) ?(drop = []) () =
 
 (* ── the wire client ─────────────────────────────────────────────────────── *)
 
-let serve () =
-  let p = Peer.create ~seed:(String.make 32 '\xc7') ~open_grants:false ~conformance:true () in
-  let sock, port = Transport.listen ~port:0 in
-  let _ : Thread.t = Thread.create (fun () -> Transport.accept_loop p sock) () in
-  (p, port)
-
-let rpc fd (env : Model.envelope) : Model.envelope option =
-  let payload = Wire.frame_of_envelope env in
-  let n = String.length payload in
-  let frame = String.init 4 (fun i -> Char.chr ((n lsr (8 * (3 - i))) land 0xff)) ^ payload in
-  match ignore (Unix.write_substring fd frame 0 (String.length frame)) with
-  | exception _ -> None
-  | () -> ( match Wire.read_frame fd with exception _ -> None | r -> ( try Some (Wire.envelope_of_frame r) with _ -> None))
+let serve () = M1_rx.serve ~conformance:true ()
 
 let result_of (env : Model.envelope) = Option.map Model.of_cbor (Model.field env.Model.root "result")
-
-let answer = function
-  | None -> (-1, "NO FRAME")
-  | Some (env : Model.envelope) ->
-      let st = match Model.uint_field env.Model.root "status" with Some s -> Int64.to_int s | None -> -1 in
-      let code =
-        if st = 200 then "" else match result_of env with Some r -> Option.value ~default:"" (Model.text_field r "code") | None -> ""
-      in
-      (st, code)
 
 let connect_exec rid op params =
   Model.make ~typ:"system/protocol/execute"
     (m [ ("request_id", Cbor.Text rid); ("uri", Cbor.Text "system/protocol/connect"); ("operation", Cbor.Text op);
          ("params", Model.to_cbor params) ])
-
-(* hello only: the issued nonce, or None *)
-let hello_only fd (who : Identity.t) : string option =
-  let h =
-    Model.make ~typ:"system/protocol/connect/hello"
-      (m [ ("peer_id", Cbor.Text who.Identity.peer_id); ("nonce", Cbor.Bytes (Peer.random_bytes 32));
-           ("protocols", text_arr [ "entity-core/1.0" ]); ("timestamp", Cbor.Uint (Peer.now_ms ())) ])
-  in
-  match rpc fd { Model.root = connect_exec "qr-hello" "hello" h; included = [] } with
-  | Some env when answer (Some env) = (200, "") -> Option.bind (result_of env) (fun r -> Model.bytes_field r "nonce")
-  | _ -> None
-
-let handshake fd (who : Identity.t) : bool =
-  match hello_only fd who with
-  | None -> false
-  | Some nonce ->
-      let auth =
-        Model.make ~typ:"system/protocol/connect/authenticate"
-          (m [ ("peer_id", Cbor.Text who.Identity.peer_id); ("public_key", Cbor.Bytes who.Identity.public_key);
-               ("key_type", Cbor.Text "ed25519"); ("nonce", Cbor.Bytes nonce) ])
-      in
-      answer
-        (rpc fd { Model.root = connect_exec "qr-auth" "authenticate" auth;
-                  included = inc [ Identity.sign_entity who auth; who.Identity.peer_entity ] })
-      = (200, "")
 
 let who = Identity.of_seed (String.make 32 '\xc8')
 
@@ -113,18 +67,30 @@ let dedupe (l : Model.entity list) =
 let signed ?resource ~(cap : Model.entity) ~(bundle : Model.entity list) (p : Peer.t) uri op params =
   let exec =
     Wire.make_execute ~request_id:"qr" ~uri ~operation:op ~params ?resource ~author:who.Identity.identity_hash
-      ~capability:cap.Model.hash ()
+      ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
   in
   { Model.root = exec;
     included = inc (dedupe ((cap :: bundle) @ [ p.Peer.identity.Identity.peer_entity; who.Identity.peer_entity; Identity.sign_entity who exec ])) }
 
-(* Drive [env] on a NEW connection taken to [hs]: `Full (hello + authenticate),
-   `Hello (hello only), `None (never handshaken). *)
+(* Drive [env] on a NEW session taken to [hs]: `Full (authenticated as [who]), `Refused
+   (an authenticate refused first: the responder drains and closes), `None (the session
+   is up, never authenticated). (-1, "NO FRAME") when the session ends with no answer. *)
 let wire ?(hs = `Full) port env =
-  let fd = M1_rx.dial port in
-  let ready = match hs with `Full -> handshake fd who | `Hello -> hello_only fd who <> None | `None -> true in
-  let a = if ready then answer (rpc fd env) else (-2, "HANDSHAKE FAILED") in
-  (try Unix.close fd with _ -> ());
+  let a =
+    match hs with
+    | `Full ->
+        let c = M1_rx.dial ~who port in
+        let a = Sess.rpc c env in
+        Sess.close c; a
+    | `None | `Refused ->
+        let c = Sess.connect ~port ~expect:(Hashtbl.find M1_rx.served_peers port) in
+        let ready =
+          hs = `None
+          || fst (fst (Sess.authenticate_wire ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] c who)) = 400
+        in
+        let a = if ready then Sess.rpc c env else (-2, "AUTHENTICATE NOT REFUSED") in
+        Sess.close c; a
+  in
   a
 
 let cap_for (p : Peer.t) grants = Peer.mint_token p ~grantee_hash:who.Identity.identity_hash ~grants ()
@@ -336,22 +302,25 @@ let qr ~check =
   row ~check "R7 wire: parent [{h *, o: 7, r /*/*}] ONLY, child [{h *, o echo, r /*/*}] -> refused"
     (wire port (chain_echo_env p [ echo_g ] [ unreadable_wide ])) (403, "capability_denied");
   (* ── R8 -- a SIGNED non-connect EXECUTE before the handshake completes is 401 ── *)
-  row ~check "R8 wire ANTECEDENT: signed echo with a valid cap, after hello + authenticate" (wire port (echo_env p [ gr () ])) (200, "");
-  row ~check "R8 wire: the same signed echo on a NEVER-handshaken connection" (wire ~hs:`None port (echo_env p [ gr () ])) (401, "authentication_failed");
-  row ~check "R8 wire: the same signed echo after hello only (no authenticate)" (wire ~hs:`Hello port (echo_env p [ gr () ]))
-    (401, "authentication_failed");
-  row ~check "R8 wire: a signed capability request on a never-handshaken connection (nothing is minted)"
+  row ~check "R8 wire ANTECEDENT: signed echo with a valid cap, after authenticate" (wire port (echo_env p [ gr () ])) (200, "");
+  (* Before establishment only `authenticate` is admitted; anything else ends the session
+     with no frame (§4.2, 0.8.3.26) -- the address gate is not reached. *)
+  row ~check "R8 wire: the same signed echo before authenticate -> the session ends, no frame"
+    (wire ~hs:`None port (echo_env p [ gr () ])) (-1, "NO FRAME");
+  row ~check "R8 wire: the same signed echo after a REFUSED authenticate -> discarded, no frame"
+    (wire ~hs:`Refused port (echo_env p [ gr () ])) (-1, "NO FRAME");
+  row ~check "R8 wire: a signed capability request before authenticate (nothing is minted) -> no frame"
     (let cap, sg = cap_for p mint_caller_grants in
      wire ~hs:`None port (signed ~cap ~bundle:[ sg ] p "system/capability" "request" (params_for "request" (Some (Cbor.Array [ rg () ])))))
-    (401, "authentication_failed");
-  row ~check "R8 wire: signed, never-handshaken, uri /foo/app/x -> Q-5's invalid_path answers first"
+    (-1, "NO FRAME");
+  row ~check "R8 wire: signed, before authenticate, uri /foo/app/x -> no frame (the address gate is not reached)"
     (let cap, sg = cap_for p [ gr () ] in wire ~hs:`None port (signed ~cap ~bundle:[ sg ] p "/foo/app/x" "get" Wire.empty_params))
-    (400, "invalid_path");
-  row ~check "R8 wire: signed, never-handshaken, a FOREIGN canonical namespace -> the foreign-namespace row answers first"
+    (-1, "NO FRAME");
+  row ~check "R8 wire: signed, before authenticate, a FOREIGN canonical namespace -> no frame"
     (let cap, sg = cap_for p [ gr () ] in
      wire ~hs:`None port
        (signed ~cap ~bundle:[ sg ] p ("/" ^ (Identity.of_seed (String.make 32 '\xcc')).Identity.peer_id ^ "/app/x") "get" Wire.empty_params))
-    (400, "invalid_request");
+    (-1, "NO FRAME");
   let rp = rd_peer () in
   row ~check "R8 in-process ANTECEDENT: M1_rules.drive on an ESTABLISHED connection, echo"
     (drive rp ~handlers:[ "*" ] ~ops:[ "echo" ] "system/validate/echo" "echo") (200, "");

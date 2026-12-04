@@ -3,6 +3,21 @@
 All notable changes to this peer. Spec-version tracked literally per keystone lifecycle
 (S5 §Version-pin). Format loosely follows Keep a Changelog.
 
+## [Unreleased] — the encrypted session (core 0.8.3.26 §4)
+
+- **Every connection is the §4.0 session**: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`
+  via the codec C-ABI's `session.c` (cgo, static libsodium), the offer/retry/0xFF flights,
+  `len16 ‖ ciphertext` transport with DATA/CLOSE. Known answers: 30/30 fields of
+  `test-vectors/session` replayed from both roles.
+- **The connect exchange**: the responder's first frame (`hello` + `session-proof`), the
+  initiator's eight §4.7 checks, `authenticate` with §4.7's order and §4.6's proof steps,
+  `connect:renew`, `audience`, `401 not_session_author`, symmetric EXECUTEs, §4.0 close,
+  §3.13 session records, §4.10 (e)–(h).
+- **Removed**: the plaintext connection — the nonce, the hello request/response, `compression`
+  and `encryption`, `invalid_nonce`, `connection_sequence_error`.
+- Type floor 54 (`session-proof`); the three connect types are this peer's own render of
+  ENTITY-NATIVE-TYPE-SYSTEM 4.7.
+
 ## [0.1.0-pre]
 
 **Tracks V7 ENTITY-CORE-PROTOCOL-V7 spec-data v7.75. Codec corpus v0.8.0 (byte-identical

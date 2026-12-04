@@ -157,7 +157,7 @@ final class HashFormatTests: XCTestCase {
             let exec = try Wire.buildExecute(requestID: "re-e2e", uri: "/" + local.peerID + "/system/tree", operation: "get",
                                              params: try Model.make(type: "system/tree/get-request", fields: []),
                                              author: client.identityHash, capability: cap.hash,
-                                             resourceTargets: ["private/secret"])
+                                             resourceTargets: ["private/secret"], audience: local.peerID)
             let bytes = try Wire.encodeEnvelope(root: exec, included: [
                 try client.signatureEntity(target: exec.hash), client.peerEntity, presented,
                 try local.signatureEntity(target: cap.hash), local.peerEntity])
@@ -186,19 +186,12 @@ final class HashFormatTests: XCTestCase {
         }
     }
 
+    /// The initiator's declarations (§4.5, 0.8.3.26: they ride in `authenticate`, signed by
+    /// `client`, whose proof names `peerID`), on a fresh session `connID`.
     func hello(_ peer: Peer, connID: Int, peerID: String, hashFormats: [String]) async throws -> (UInt64?, String?) {
-        let h = try Model.make(type: "system/protocol/connect/hello", fields: [
-            ("peer_id", .text(peerID)),
-            ("nonce", .bytes([UInt8](repeating: 7, count: 32))),
-            ("protocols", .array([.text("entity-core/1.0")])),
-            ("hash_formats", .array(hashFormats.map { .text($0) })),
-            ("key_types", .array([.text("ed25519")])),
-            ("timestamp", .uint(1)),
-        ])
-        let exec = try Wire.buildExecute(requestID: "re-hello-\(connID)", uri: "system/protocol/connect",
-                                         operation: "hello", params: h)
-        let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec))
-        let resp = await peer.dispatch(env, connID: connID, outbound: nil).response
+        let params = try authenticateParams(client, extra: [("peer_id", .text(peerID)),
+                                                            ("hash_formats", .array(hashFormats.map { .text($0) }))])
+        let resp = try await peer.authenticateSession(connID, as: client, params: params).response
         return (resp.entity.data.uintAt("status"), resp.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
 

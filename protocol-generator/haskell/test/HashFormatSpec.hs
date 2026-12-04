@@ -21,12 +21,12 @@ import Test.Hspec
 
 import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (Identity (..))
+
 import EntityCore.Model
-import EntityCore.Peer (dispatch)
 import EntityCore.PeerId (PeerIdParts (..), formatPeerId)
-import EntityCore.Wire (makeExecute, preAdmissionRefusal)
+import EntityCore.Wire (preAdmissionRefusal)
 import PeerHarness
+import ConnectOrderSpec (authWith, runAuth)
 
 reEntity :: Entity
 reEntity = makeEntity "primitive/any" (VMap [(VText "v", VUInt 1)])
@@ -42,28 +42,11 @@ reHash fmt n = BS.cons fmt (BS.replicate n 0xAB)
 codeOfDecode :: Either CodecError a -> (Int, Text)
 codeOfDecode = either (preAdmissionRefusal . Right) (const (200, "decoded"))
 
+-- | The initiator's declaration is @authenticate@ on the session (0.8.3.26 §4.6;
+-- the hello request is gone): its hash_formats and, optionally, another peer_id.
 hello :: H -> [Text] -> Maybe Text -> IO (Int, Maybe Text)
-hello h hashFormats mpid = do
-  let params =
-        makeEntity
-          "system/protocol/connect/hello"
-          ( VMap
-              [ (VText "peer_id", VText (maybe (idPeerId (hClient h)) id mpid))
-              , (VText "nonce", VBytes (BS.replicate 32 7))
-              , (VText "protocols", VArray [VText "entity-core/1.0"])
-              , (VText "timestamp", VUInt 1)
-              , (VText "hash_formats", VArray (map VText hashFormats))
-              , (VText "key_types", VArray [VText "ed25519"])
-              ]
-          )
-      exec = makeExecute "h" "system/protocol/connect" "hello" params Nothing (idIdentityHash (hClient h)) Nothing
-  menv <- dispatch (hPeer h) (hConn h) (Envelope exec [])
-  pure $ case menv of
-    Nothing -> (-1, Nothing)
-    Just env ->
-      ( maybe (-1) fromIntegral (uintField (envRoot env) "status")
-      , field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor >>= (`textField` "code")
-      )
+hello h hashFormats mpid =
+  runAuth h (authWith h True ([("hash_formats", VArray (map VText hashFormats))] ++ [("peer_id", VText pid) | Just pid <- [mpid]]) [])
 
 spec :: Spec
 spec = describe "R-e: a reserved hash format in an address is unsupported, not mismatched (§1.2, 0.8.3.8/.12)" $ do
@@ -100,7 +83,7 @@ spec = describe "R-e: a reserved hash format in an address is unsupported, not m
   -- PLANT E5: refuse the hello when hash_formats names any unknown identifier.
   it "(3) a hello offering [ecfv1-sha512, ecfv1-sha256] is accepted (no intersection, no refusal)" $ do
     h <- newH False
-    fst <$> hello h ["ecfv1-sha512", "ecfv1-sha256"] Nothing `shouldReturn` 200
+    hello h ["ecfv1-sha512", "ecfv1-sha256"] Nothing `shouldReturn` (200, Nothing)
 
   -- (4) REGRESSION: a hello whose peer_id encodes a Reserved key type (0x04) is a
   -- code in an address -> 400 unsupported_key_type. Antecedent: (3)'s own peer_id.

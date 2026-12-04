@@ -1,10 +1,12 @@
-// PeerClient.swift — the initiator side of a connection (§4.1 handshake + execute).
+// PeerClient.swift — the INITIATOR side of a session (§4.0, §4.1, §4.6, §4.7).
 //
-// A client-style initiator (§4.1 legs 1–2; client does not serve inbound — leg 3
-// is reachability-gated and not sent). It dials, runs hello → authenticate, holds
-// the session's initial capability (§4.4), and issues authenticated EXECUTEs. For
-// the §6.13b reentry self-check the client ALSO runs a Connection reader so it can
-// answer the target's reentrant EXECUTE (B-role on the same connection, §7a.2a).
+// A dial names a peer (§4.7 *A dial names a peer*): `connect` takes the peer-id the caller
+// chose, runs the key exchange, authenticates the responder from its first frame by §4.7's
+// checks in order — any failure ends the session with no frame — and only then identifies
+// itself with `authenticate`. This peer makes no discovery dial.
+//
+// The session is symmetric (§4.1): the client runs a `Connection` reader, so an EXECUTE the
+// responder sends once the session is established is served by `servePeer` (§6.13b reentry).
 
 import struct Foundation.Data
 
@@ -12,9 +14,11 @@ import struct Foundation.Data
 public final class PeerClient: @unchecked Sendable {
     public let identity: Identity
     public let connection: Connection
-    private let socket: Socket
-    /// Remote peer_id learned at hello.
-    public private(set) var remotePeerID: String = ""
+    let channel: SessionChannel
+    /// The peer this client dialed — the authenticated responder.
+    public let remotePeerID: String
+    /// The responder's `hello` (§3.8) from its first frame.
+    public let remoteHello: CBORValue
     /// The initial capability token hash delivered at authenticate (§4.4).
     public private(set) var capabilityHash: [UInt8]?
     /// The full included set from the authenticate response (token, granter, sig).
@@ -22,103 +26,184 @@ public final class PeerClient: @unchecked Sendable {
     private var seq: UInt64 = 0
     private let seqLock = NSLockBox()
 
-    /// Dial + handshake. `servePeer` (optional) makes this initiator ALSO answer
-    /// inbound EXECUTEs on the connection (B-role for the §6.13b reentry self-check).
-    public static func connect(to port: UInt16, identity: Identity, servePeer: Peer? = nil) async throws -> PeerClient {
-        let socket = try Listener.dial(port: port)
-        // The Connection's `peer` answers any inbound EXECUTE (reentry B-role). For a
-        // pure client with no serve peer, supply `identity`'s own peer so an
-        // unexpected inbound EXECUTE is handled rather than crashing; a client that
-        // never receives one (legs 1–2) simply never uses it.
+    /// Dial `port`, expecting `peerID`, and establish the session. `servePeer` (optional) makes
+    /// this initiator ALSO serve the EXECUTEs the responder sends on the session, and sends the
+    /// responder a `grant` (§4.4: "a serving peer that dials sends `grant` with at least its
+    /// floor"). Without it the client serves nothing and grants nothing.
+    public static func connect(to port: UInt16, expecting peerID: String, identity: Identity,
+                               servePeer: Peer? = nil) async throws -> PeerClient {
+        let socket = try Listener.tcpConnect(port: port)
+        let channel: SessionChannel
+        do {
+            channel = try await onBlockingThread { () -> Result<SessionChannel, Error> in
+                Result { try SessionChannel.initiate(socket) }
+            }.get()
+        } catch {
+            socket.close()
+            throw error
+        }
+        return try await establish(channel: channel, expecting: peerID, identity: identity, servePeer: servePeer)
+    }
+
+    /// The initiator's half of §4.1 on a channel whose key exchange is complete: read the
+    /// responder's first frame, authenticate it (§4.7), then send `authenticate` (§4.6).
+    static func establish(channel: SessionChannel, expecting peerID: String, identity: Identity,
+                          servePeer: Peer?) async throws -> PeerClient {
+        let first = await onBlockingThread { channel.readFrame() }
+        guard case let .frame(bytes) = first, let env = try? Wire.decodeEnvelope(bytes) else {
+            channel.close()
+            throw HandshakeError.responderRejected("no first frame")
+        }
+        if let defect = PeerClient.firstFrameDefect(env, expecting: peerID, binding: channel.binding) {
+            // Any failure ends the session with no frame: the initiator answers no request.
+            channel.close()
+            throw HandshakeError.responderRejected(defect)
+        }
+        guard let remotePeer = PeerClient.responderPeer(env, peerID: peerID) else {
+            channel.close()
+            throw HandshakeError.responderRejected("no system/peer whose peer_id_of is the dialed peer")
+        }
         let backingPeer: Peer
         if let sp = servePeer { backingPeer = sp } else { backingPeer = try await Peer(seed: identity.seed) }
         let connID = await backingPeer.allocateInitiatorConnID()
-        let conn = Connection(socket: socket, peer: backingPeer, connID: connID)
-        let client = PeerClient(identity: identity, connection: conn, socket: socket)
+        await backingPeer.openSession(connID, binding: channel.binding, role: .initiator)
+        let conn = Connection(channel: channel, peer: backingPeer, connID: connID, role: .initiator)
+        let client = PeerClient(identity: identity, connection: conn, channel: channel,
+                                remotePeerID: peerID, remoteHello: env.root.data)
         await conn.start()
-        try await client.handshake()
-        // Q-R R8: the dialer's side of the connection is established now — the responder's
-        // reentrant EXECUTE on it must be served, not refused as pre-handshake.
-        await backingPeer.markInitiatorEstablished(connID, remotePeerID: client.remotePeerID)
+        do {
+            try await client.authenticate(remoteIdentityHash: remotePeer.contentHash ?? [],
+                                          grantFrom: servePeer)
+        } catch {
+            await conn.abort()
+            throw error
+        }
         return client
     }
 
-    init(identity: Identity, connection: Connection, socket: Socket) {
+    init(identity: Identity, connection: Connection, channel: SessionChannel,
+         remotePeerID: String, remoteHello: CBORValue) {
         self.identity = identity
         self.connection = connection
-        self.socket = socket
+        self.channel = channel
+        self.remotePeerID = remotePeerID
+        self.remoteHello = remoteHello
     }
 
     func nextRequestID() -> String {
         seqLock.withLock { seq += 1; return "c-\(seq)" }
     }
 
-    /// §4.1 legs 1–2: hello → authenticate.
-    func handshake() async throws {
-        // Leg 1: hello (EXECUTE on system/protocol/connect, no auth fields).
-        // Every declared hello field (§4.4/§4.5): a responder running §4.7's step 4
-        // (R-f′, 0.8.3.14) refuses a hello without `nonce` as 400 invalid_request.
-        var helloNonce = [UInt8](repeating: 0, count: 32)
-        for i in 0..<32 { helloNonce[i] = UInt8.random(in: 0...255) }
-        let helloParams = try Model.make(type: "system/protocol/connect/hello", fields: [
+    /// The `system/peer` in `included` whose `peer_id_of` (§7.4) is `peerID`.
+    static func responderPeer(_ env: Envelope, peerID: String) -> Entity? {
+        env.included.values.first { $0.type == "system/peer" && Capability.peerIDOf($0) == peerID }
+    }
+
+    /// §4.7's eight checks on the responder's first frame, in order. `nil` = authenticated;
+    /// otherwise the first failure, named.
+    static func firstFrameDefect(_ env: Envelope, expecting dialed: String, binding h: [UInt8]) -> String? {
+        let root = env.root
+        // 1. the root is a `hello`.
+        guard root.type == "system/protocol/connect/hello" else { return "root is not a hello" }
+        let proofs = env.included.values.filter { $0.type == "system/protocol/connect/session-proof" }
+        guard proofs.count == 1, let proof = proofs.first else { return "not exactly one session-proof" }
+        // 2. the proof's peer_id is the peer it dialed.
+        guard proof.data.textAt("peer_id") == dialed else { return "proof peer_id is not the dialed peer" }
+        // 3. peer_id_of the included system/peer equals it.
+        guard let peer = responderPeer(env, peerID: dialed) else { return "no system/peer whose peer_id_of is the dialed peer" }
+        // 4. its key_type is one the initiator can verify.
+        guard peer.data.textAt("key_type") == "ed25519", let pk = peer.data.bytesAt("public_key"), pk.count == 32 else {
+            return "key_type the initiator cannot verify"
+        }
+        // 5. the proof's role is "responder" and its binding is the initiator's own h.
+        guard proof.data.textAt("role") == "responder" else { return "proof role is not responder" }
+        guard let b = proof.data.bytesAt("binding"), b.elementsEqual(h) else { return "proof binding is not this session's h" }
+        // 6. the signature's signer is that system/peer's content hash and verifies under its key.
+        guard let proofHash = try? Entity(type: proof.type, data: proof.data).computeContentHash(),
+              let peerHash = try? Entity(type: peer.type, data: peer.data).computeContentHash() else {
+            return "proof or peer does not hash"
+        }
+        let verified = Capability.signaturesTargeting(proofHash, in: env.included).contains { sig in
+            guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(peerHash),
+                  let sb = sig.data.bytesAt("signature") else { return false }
+            return Signing.verify(publicKey: pk, message: proofHash, signature: sb)
+        }
+        guard verified else { return "no signature by the responder over its proof" }
+        // 7. the hello's peer_id equals the proof's, and is canonical (§5.2).
+        guard let hp = root.data.textAt("peer_id"), hp == dialed else { return "hello peer_id is not the proof's" }
+        guard PeerID.isCanonical(hp) else { return "hello peer_id is not canonical" }
+        // 8. the hello carries every member §3.8 declares without `optional: true`, each of its
+        //    declared type, and every optional member it carries is of its type.
+        guard case .map = root.data else { return "hello data is not a map" }
+        guard let protos = root.data.arrayAt("protocols"), protos.allSatisfy({ $0.textValue != nil }) else {
+            return "protocols absent or not a text array"
+        }
+        guard root.data.uintAt("timestamp") != nil else { return "timestamp absent or not a uint" }
+        for k in ["hash_formats", "key_types"] {
+            if let v = root.data.mapValue(k), !(v.arrayValue?.allSatisfy({ $0.textValue != nil }) ?? false) {
+                return "\(k) present and not a text array"
+            }
+        }
+        if let v = root.data.mapValue("skew_ms"), v.uintValue == nil { return "skew_ms present and not a uint" }
+        return nil
+    }
+
+    /// §4.6: `authenticate` — no `author`, no `capability`; `included` our `system/peer`, our
+    /// `session-proof` (`role: "initiator"`, `binding: h`) and the signature over it.
+    func authenticate(remoteIdentityHash: [UInt8], grantFrom servePeer: Peer?) async throws {
+        var fields: [(String, CBORValue)] = [
             ("peer_id", .text(identity.peerID)),
-            ("nonce", .bytes(helloNonce)),
+            ("public_key", .bytes(identity.publicKey)),
+            ("key_type", .text("ed25519")),
             ("protocols", .array([.text("entity-core/1.0")])),
             ("timestamp", .uint(nowMillis())),
             ("hash_formats", .array([.text("ecfv1-sha256")])),
             ("key_types", .array([.text("ed25519")])),
-        ])
-        let helloReqID = nextRequestID()
-        let helloExec = try Wire.buildExecute(
-            requestID: helloReqID, uri: "system/protocol/connect", operation: "hello", params: helloParams)
-        let helloEnv = try Wire.encodeEnvelope(root: helloExec)
-        let helloResp = try await connection.execute(helloEnv, requestID: helloReqID)
-        // §4.7 step 4, the INITIATOR's half (post-0.8.3.23 proposal P-4, draft rev 1): both
-        // legs of `hello` are `hello` entities and §3.8 binds each. A response hello that
-        // fails §3.8's declarations — `timestamp` absent is the driven case — means the
-        // handshake has FAILED: close, send no coded frame (it answers no request), and
-        // surface the failure to the caller of the dial. Until this sweep the initiator read
-        // `nonce` and `peer_id` and nothing else, so a responder omitting `timestamp` was
-        // authenticated against — two permissive peers agreeing on a defect (rust §1.1).
-        let helloResult = helloResp.root.data.mapValue("result") ?? .null
-        let defect = helloResp.root.data.uintAt("status") == 200
-            ? PeerClient.helloResponseDefect(helloResult) : "hello response status is not 200"
-        guard defect == nil, let helloData = helloResult.mapValue("data"),
-              let nonce = helloData.bytesAt("nonce") else {
-            await connection.close()
-            throw HandshakeError.helloResponseRejected(defect ?? "hello response carries no nonce")
+        ]
+        var grantIncluded: [BuiltEntity] = []
+        if let sp = servePeer {
+            let minted = await sp.mintGrant(remoteIdentityHash: remoteIdentityHash, remotePeerID: remotePeerID)
+            if let m = minted {
+                fields.append(("grant", .textMap([("token", .bytes(m.token.hash))])))
+                // The granter is this peer, whose `system/peer` is already carried.
+                grantIncluded = [m.token, m.signature]
+                if !m.granter.hash.elementsEqual(identity.peerEntity.hash) { grantIncluded.append(m.granter) }
+            }
         }
-        remotePeerID = helloData.textAt("peer_id") ?? ""
-
-        // Leg 2: authenticate. Build the authenticate entity, sign it, include the
-        // peer + signature (§4.6).
-        let authEntity = try Model.make(type: "system/protocol/connect/authenticate", fields: [
-            ("peer_id", .text(identity.peerID)),
-            ("public_key", .bytes(identity.publicKey)),
-            ("key_type", .text("ed25519")),
-            ("nonce", .bytes(nonce)),
-        ])
-        let sig = try identity.signatureEntity(target: authEntity.hash)
-        let authReqID = nextRequestID()
-        let authParams = try Model.make(type: "system/protocol/connect/authenticate", fields: [
-            ("peer_id", .text(identity.peerID)),
-            ("public_key", .bytes(identity.publicKey)),
-            ("key_type", .text("ed25519")),
-            ("nonce", .bytes(nonce)),
-        ])
-        let authExec = try Wire.buildExecute(
-            requestID: authReqID, uri: "system/protocol/connect", operation: "authenticate", params: authParams)
-        // included carries the signature over the authenticate entity + our peer.
-        let authEnv = try Wire.encodeEnvelope(root: authExec, included: [sig, identity.peerEntity])
-        let authResp = try await connection.execute(authEnv, requestID: authReqID)
-        guard authResp.root.data.uintAt("status") == 200 else { throw SocketError.cannotConnect }
+        let params = try Model.make(type: "system/protocol/connect/authenticate", fields: fields)
+        let proof = try Peer.sessionProof(role: "initiator", peerID: identity.peerID, binding: channel.binding)
+        let sig = try identity.signatureEntity(target: proof.hash)
+        let reqID = nextRequestID()
+        let exec = try Wire.buildExecute(requestID: reqID, uri: "system/protocol/connect",
+                                         operation: "authenticate", params: params)
+        let env = try Wire.encodeEnvelope(root: exec, included: [identity.peerEntity, proof, sig] + grantIncluded)
+        await connection.expectAuthenticate(requestID: reqID, remotePeerID: remotePeerID,
+                                            remoteIdentityHash: remoteIdentityHash)
+        let resp = try await connection.execute(env, requestID: reqID)
+        guard resp.root.data.uintAt("status") == 200 else {
+            let code = resp.root.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? "?"
+            throw HandshakeError.authenticateRefused(resp.root.data.uintAt("status") ?? 0, code)
+        }
         // §4.4: result is system/capability/grant; token + granter + sig in included.
-        capabilityHash = authResp.root.data.mapValue("result")?.mapValue("data")?.bytesAt("token")
-        capabilityIncluded = authResp.included
+        capabilityHash = resp.root.data.mapValue("result")?.mapValue("data")?.bytesAt("token")
+        capabilityIncluded = resp.included
     }
 
-    /// Issue an authenticated EXECUTE. Builds + signs the EXECUTE, bundles author +
-    /// capability + chain into `included`, awaits the response.
+    /// `system/protocol/connect:renew` (§4.4): the grant the responder would deliver now.
+    public func renew() async throws -> Envelope {
+        let reqID = nextRequestID()
+        let exec = try Wire.buildExecute(requestID: reqID, uri: "system/protocol/connect",
+                                         operation: "renew", params: try Model.emptyParams())
+        let resp = try await connection.execute(try Wire.encodeEnvelope(root: exec), requestID: reqID)
+        if resp.root.data.uintAt("status") == 200 {
+            capabilityHash = resp.root.data.mapValue("result")?.mapValue("data")?.bytesAt("token")
+            capabilityIncluded = resp.included
+        }
+        return resp
+    }
+
+    /// Issue an authenticated EXECUTE: signed, `author` = us, `audience` = the peer this
+    /// session is with (§3.2), the capability chain in `included`.
     public func execute(uri: String, operation: String, params: BuiltEntity,
                         resourceTargets: [String]? = nil, includeAuthority: Bool = true) async throws -> Envelope {
         let reqID = nextRequestID()
@@ -127,12 +212,11 @@ public final class PeerClient: @unchecked Sendable {
             requestID: reqID, uri: uri, operation: operation, params: params,
             author: includeAuthority ? author : nil,
             capability: includeAuthority ? capabilityHash : nil,
-            resourceTargets: resourceTargets)
+            resourceTargets: resourceTargets,
+            audience: includeAuthority ? remotePeerID : nil)
         let sig = try identity.signatureEntity(target: exec.hash)
         var included: [BuiltEntity] = [sig, identity.peerEntity]
         if includeAuthority {
-            // Bundle the capability chain (token + granter peer + token sig) from
-            // the authenticate response's included (§5.8 full chain in included).
             for (_, e) in capabilityIncluded {
                 included.append(BuiltEntity(entity: e, hash: e.contentHash ?? [], bytes: (try? e.encode()) ?? []))
             }
@@ -141,41 +225,19 @@ public final class PeerClient: @unchecked Sendable {
         return try await connection.execute(env, requestID: reqID)
     }
 
-    public func close() async { await connection.close() }
-
-    /// §3.8's `system/protocol/connect/hello` declarations, asked of the RESPONSE leg (P-4):
-    /// the result is a `hello` entity whose data carries `peer_id` (text that is a canonical
-    /// peer-id, §5.2 / §1.5 — X-4), `nonce` (bytes), `protocols` (a non-empty text array) and `timestamp`
-    /// (`primitive/uint` — REQUIRED, its value never judged), and whose optional lists
-    /// (`hash_formats`, `key_types`, `compression`, `encryption`) are absent or text
-    /// arrays. The same membership the responder's step 4 holds a request hello to.
-    /// `nil`: conforms; otherwise the first defect, named.
-    static func helloResponseDefect(_ result: CBORValue) -> String? {
-        guard result.textAt("type") == "system/protocol/connect/hello" else { return "result is not a hello entity" }
-        guard let d = result.mapValue("data"), case .map = d else { return "hello data is not a map" }
-        // `peer_id` is a `peer_id` field, so §1.5's form rule binds it too (post-0.8.3.24
-        // proposal rev 1, X-4): a value `is_canonical_peer_id` rejects — a wrong digest length,
-        // the SHA-256 spelling of an Ed25519 key — fails the handshake. Until this sweep any
-        // value that merely DECODED (§7.4) was accepted and recorded as the remote identity.
-        guard let pid = d.textAt("peer_id") else { return "peer_id absent" }
-        guard (try? PeerID.parse(pid)) != nil else { return "peer_id does not decode" }
-        guard PeerID.isCanonical(pid) else { return "peer_id is not a canonical peer-id" }
-        guard d.bytesAt("nonce") != nil else { return "nonce absent or not bytes" }
-        guard let protos = d.arrayAt("protocols"), !protos.isEmpty, protos.allSatisfy({ $0.textValue != nil }) else {
-            return "protocols absent, empty or not a text array"
-        }
-        guard d.uintAt("timestamp") != nil else { return "timestamp absent or not a uint" }
-        for k in ["hash_formats", "key_types", "compression", "encryption"] {
-            if let v = d.mapValue(k), !(v.arrayValue?.allSatisfy({ $0.textValue != nil }) ?? false) {
-                return "\(k) present and not a text array"
-            }
-        }
-        return nil
+    /// Send pre-encoded envelope bytes on the session and await the response to `requestID`.
+    public func send(_ envBytes: [UInt8], requestID: String) async throws -> Envelope {
+        try await connection.execute(envBytes, requestID: requestID)
     }
+
+    /// Close the session (§4.0 *Close*): stop admitting, CLOSE once nothing admitted is
+    /// unanswered; the transport ends on the responder's CLOSE.
+    public func close() async { await connection.close() }
 }
 
-/// An initiator-side handshake failure (P-4): the dial is surfaced as failed and the
-/// connection is closed with no coded frame.
+/// An initiator-side handshake failure: the dial is surfaced as failed and the session ended
+/// with no frame (§4.7), or the responder refused `authenticate` (§4.6).
 public enum HandshakeError: Error, Equatable {
-    case helloResponseRejected(String)
+    case responderRejected(String)
+    case authenticateRefused(UInt64, String)
 }

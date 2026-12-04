@@ -57,49 +57,26 @@ let r_u ~check =
      | None -> false);
   (* ── (1) / (1b) the handshake, in-process through the connect handler ── *)
   let me = Identity.of_seed (String.make 32 '\x83') in
-  let fresh_c () = (Peer.create ~seed:(String.make 32 '\x84') ~open_grants:false (), Peer.new_conn ()) in
-  let run ?(included = fun _ -> []) (p, conn) op fields =
-    let params =
-      Model.make
-        ~typ:(if op = "hello" then "system/protocol/connect/hello" else "system/protocol/connect/authenticate")
-        (Cbor.Map (List.map (fun (k, v) -> (Cbor.Text k, v)) fields))
-    in
-    let exec =
-      Model.make ~typ:"system/protocol/execute"
-        (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-    in
-    let o = Peer.connect_handler p conn exec ~included:(included params) in
-    (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
-  in
-  let hello ?(pid = me.Identity.peer_id) ?(hfs = [ "ecfv1-sha256" ]) f =
-    run f "hello"
-      [ ("peer_id", Cbor.Text pid); ("nonce", Cbor.Bytes (String.make 32 '\x07'));
-        ("protocols", text_arr [ "entity-core/1.0" ]); ("timestamp", Cbor.Uint 1_700_000_000_000L);
-        ("hash_formats", text_arr hfs) ]
-  in
-  let auth ~sign ~pid ((_, conn) as f) =
-    run f "authenticate"
-      [ ("peer_id", Cbor.Text pid); ("public_key", Cbor.Bytes me.Identity.public_key); ("key_type", Cbor.Text "ed25519");
-        ("nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ]
-      ~included:(fun a -> inc ((if sign then [ Identity.sign_entity me a ] else []) @ [ me.Identity.peer_entity ]))
+  let p84 = Peer.create ~seed:(String.make 32 '\x84') ~open_grants:false () in
+  let auth ?(sign = true) ?set ~pid conn =
+    Sess.code_of
+      (Sess.authenticate ~sign ~set:((("peer_id", Cbor.Text pid)) :: Option.value ~default:[] set) ~proof_peer_id:pid p84 conn me)
   in
   (* (1) PLANT U1. *)
-  check "R-u (1) hello with an Ed25519 SHA-256-form peer_id -> 400 unsupported_key_type, not recorded as answered"
-    (let ((_, conn) as f) = fresh_c () in
-     hello ~pid:(sha256_form me) f = (400, "unsupported_key_type") && not conn.Peer.hello_done);
-  (* (1) ordered at step 7: a hello that ALSO fails step 6 answers step 6. *)
+  check "R-u (1) authenticate with an Ed25519 SHA-256-form peer_id -> 400 unsupported_key_type, not established"
+    (let conn = Peer.new_conn () in
+     auth ~pid:(sha256_form me) conn = (400, "unsupported_key_type") && not conn.Peer.established);
+  (* (1) ordered at step 7: one that ALSO fails step 6 answers step 6. *)
   check "R-u (1) SHA-256-form peer_id AND no common hash format -> 400 incompatible_hash_format (step 6 first)"
-    (hello ~pid:(sha256_form me) ~hfs:[ "ecfv1-sha384" ] (fresh_c ()) = (400, "incompatible_hash_format"));
-  (* (1b) PLANT U1b: at §4.6 step 3's place, after the signature. *)
-  check "R-u (1b) SIGNED authenticate, SHA-256-form peer_id for the signing key -> 400 unsupported_key_type, not established"
-    (let ((_, conn) as f) = fresh_c () in
-     hello f = (200, "") && auth ~sign:true ~pid:(sha256_form me) f = (400, "unsupported_key_type") && not conn.Peer.established);
-  check "R-u (1b) UNSIGNED authenticate, SHA-256-form peer_id -> 401 authentication_failed (the signature step first)"
-    (let f = fresh_c () in
-     hello f = (200, "") && auth ~sign:false ~pid:(sha256_form me) f = (401, "authentication_failed"));
+    (auth ~pid:(sha256_form me) ~set:[ ("hash_formats", text_arr [ "ecfv1-sha384" ]) ] (Peer.new_conn ())
+     = (400, "incompatible_hash_format"));
+  check "R-u (1b) SIGNED authenticate, SHA-256-form peer_id for the signing key -> 400 unsupported_key_type, nothing recorded"
+    (let conn = Peer.new_conn () in
+     auth ~pid:(sha256_form me) conn = (400, "unsupported_key_type") && conn.Peer.remote_peer_id = None);
+  check "R-u (1b) UNSIGNED authenticate, SHA-256-form peer_id -> 400 unsupported_key_type (step 7 before the proof)"
+    (auth ~sign:false ~pid:(sha256_form me) (Peer.new_conn ()) = (400, "unsupported_key_type"));
   check "R-u (1b) ANTECEDENT: signed authenticate, canonical peer_id -> 200"
-    (let f = fresh_c () in
-     hello f = (200, "") && auth ~sign:true ~pid:me.Identity.peer_id f = (200, ""));
+    (auth ~pid:me.Identity.peer_id (Peer.new_conn ()) = (200, ""));
   (* ── (2)-(5), (8): the `peers` match, at check_permission AND the PD-2 gate ── *)
   let permits (p : Peer.t) target ?excl incl =
     let exec =
@@ -262,7 +239,7 @@ let r_u_wire ~check =
   let ask uri =
     let fd = M1_rx.dial port in
     let a = M1_rx.send fd (exec_to uri "ru-w") in
-    (try Unix.close fd with _ -> ());
+    Sess.close fd;
     (a.M1_rx.status, a.M1_rx.acode)
   in
   (* AMENDED by P-5 (post-0.8.3.23 proposal rev 1, operator-accepted 2026-10-03): the
@@ -403,8 +380,8 @@ let r_recon ~check =
         (mint op (Cbor.Map [ (Cbor.Text "include", text_arr [ "*" ]); (Cbor.Text "exclude", Cbor.Text "x") ]) = (400, "invalid_request")))
     [ "configure"; "request"; "delegate" ]
 
-(* ── R-v — hello.timestamp is REQUIRED; its value is never refused (0.8.3.22; §4.6,
-      §4.7 step 4) ────────────────────────────────────────────────────────────────
+(* ── R-v — a declaration's timestamp is REQUIRED; its value is never refused (§4.6
+      Hardening, §4.7 step 4) — read at `authenticate` (0.8.3.26) ─────────────────
    PLANTS:
      V1 make timestamp optional (absent -> 200)       -> "R-v absent"
      V2 refuse a timestamp of 0 or skewed              -> "R-v value ... admitted"
@@ -412,65 +389,45 @@ let r_recon ~check =
 
 let r_v ~check =
   let me = Identity.of_seed (String.make 32 '\xb1') in
-  let fresh () = (Peer.create ~seed:(String.make 32 '\xb0') ~open_grants:false (), Peer.new_conn ()) in
-  let hello_with ?(set = []) ?(drop = []) () =
-    let base =
-      [ ("peer_id", Cbor.Text me.Identity.peer_id); ("nonce", Cbor.Bytes (Peer.random_bytes 32));
-        ("protocols", text_arr [ "entity-core/1.0" ]); ("timestamp", Cbor.Uint (Peer.now_ms ())) ]
-    in
-    let kept = List.filter (fun (k, _) -> not (List.mem k drop) && not (List.mem_assoc k set)) base in
-    Model.make ~typ:"system/protocol/connect/hello" (Cbor.Map (List.map (fun (k, v) -> (Cbor.Text k, v)) (kept @ set)))
-  in
-  let run ?(included = []) (p, conn) op (params : Model.entity) =
-    let exec =
-      Model.make ~typ:"system/protocol/execute"
-        (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
-    in
-    let o = Peer.connect_handler p conn exec ~included in
-    (o, (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code")))
-  in
-  let hello ?set ?drop f = snd (run f "hello" (hello_with ?set ?drop ())) in
-  check "R-v absent -> 400 invalid_request" (hello ~drop:[ "timestamp" ] (fresh ()) = (400, "invalid_request"));
+  let p = Peer.create ~seed:(String.make 32 '\xb0') ~open_grants:false () in
+  let auth ?set ?drop ?(conn = Peer.new_conn ()) () = Sess.code_of (Sess.authenticate ?set ?drop p conn me) in
+  check "R-v absent -> 400 invalid_request" (auth ~drop:[ "timestamp" ] () = (400, "invalid_request"));
   List.iter
     (fun (what, v) ->
-      check ("R-v " ^ what ^ " -> 400 invalid_request") (hello ~set:[ ("timestamp", v) ] (fresh ()) = (400, "invalid_request")))
+      check ("R-v " ^ what ^ " -> 400 invalid_request") (auth ~set:[ ("timestamp", v) ] () = (400, "invalid_request")))
     [ ("text \"1\"", Cbor.Text "1"); ("negative int -1", Cbor.Nint 0L); ("float 1.5", Cbor.Float 1.5);
       ("null", Cbor.Null); ("bytes", Cbor.Bytes "\x01") ];
   let year = Int64.mul 31_536_000L 1000L in
   List.iter
     (fun (what, v) ->
-      check ("R-v value " ^ what ^ " -> admitted 200") (hello ~set:[ ("timestamp", Cbor.Uint v) ] (fresh ()) = (200, "")))
+      check ("R-v value " ^ what ^ " -> admitted 200") (auth ~set:[ ("timestamp", Cbor.Uint v) ] () = (200, "")))
     [ ("0", 0L); ("2^63", Int64.min_int); ("2^64-1", -1L);
       ("a year ago", Int64.sub (Peer.now_ms ()) year); ("a year ahead", Int64.add (Peer.now_ms ()) year) ];
   check "R-v step 4 is both: no timestamp AND empty protocols -> 400 invalid_request"
-    (hello ~set:[ ("protocols", text_arr []) ] ~drop:[ "timestamp" ] (fresh ()) = (400, "invalid_request"));
+    (auth ~set:[ ("protocols", text_arr []) ] ~drop:[ "timestamp" ] () = (400, "invalid_request"));
   check "R-v step 4 before step 5: no timestamp AND non-intersecting protocols -> 400 invalid_request"
-    (hello ~set:[ ("protocols", text_arr [ "entity-core/9.9" ]) ] ~drop:[ "timestamp" ] (fresh ()) = (400, "invalid_request"));
-  (* State before structure: established, then a hello with no timestamp -> 409. *)
-  check "R-v state first: a second hello with no timestamp on an ESTABLISHED connection -> 409 connection_already_established"
-    (let ((_, conn) as f) = fresh () in
-     hello f = (200, "")
-     && (let a =
-           Model.make ~typ:"system/protocol/connect/authenticate"
-             (Cbor.Map
-                [ (Cbor.Text "peer_id", Cbor.Text me.Identity.peer_id); (Cbor.Text "public_key", Cbor.Bytes me.Identity.public_key);
-                  (Cbor.Text "key_type", Cbor.Text "ed25519");
-                  (Cbor.Text "nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ])
-         in
-         snd (run ~included:(inc [ Identity.sign_entity me a; me.Identity.peer_entity ]) f "authenticate" a) = (200, ""))
-     && hello ~drop:[ "timestamp" ] f = (409, "connection_already_established"));
+    (auth ~set:[ ("protocols", text_arr [ "entity-core/9.9" ]) ] ~drop:[ "timestamp" ] () = (400, "invalid_request"));
+  check "R-v state first: a second authenticate with no timestamp on an ESTABLISHED session -> 409 connection_already_established"
+    (let conn = Peer.new_conn () in
+     auth ~conn () = (200, "") && auth ~conn ~drop:[ "timestamp" ] () = (409, "connection_already_established"));
+  (* `compression` and `encryption` are no longer declared (0.8.3.26): an unknown member
+     is ignored, whatever its type. *)
+  List.iter
+    (fun k ->
+      check ("R-v the retired member " ^ k ^ ", present and not a text array, is ignored -> 200")
+        (auth ~set:[ (k, Cbor.Text "x") ] () = (200, "")))
+    [ "compression"; "encryption" ];
   List.iter
     (fun k ->
       check ("R-v the optional list " ^ k ^ " present and not a text array -> 400 invalid_request")
-        (hello ~set:[ (k, Cbor.Text "x") ] (fresh ()) = (400, "invalid_request")))
-    [ "compression"; "encryption"; "hash_formats"; "key_types" ];
-  check "R-v our hello response carries an unsigned timestamp"
-    (let o, _ = run (fresh ()) "hello" (hello_with ()) in
-     Model.uint_field o.Peer.result "timestamp" <> None);
-  (* Half-open ping (0.8.3.22): 501 from a responder that does not implement ping. Verified, not changed. *)
-  check "R-v half-open ping -> 501 unsupported_operation"
-    (let f = fresh () in
-     hello f = (200, "") && snd (run f "ping" (hello_with ())) = (501, "unsupported_operation"))
+        (auth ~set:[ (k, Cbor.Text "x") ] () = (400, "invalid_request")))
+    [ "hash_formats"; "key_types" ];
+  check "R-v the responder's first-frame hello carries an unsigned timestamp and skew_ms"
+    (let h = (Peer.first_frame p (Peer.new_conn ())).Model.root in
+     Model.uint_field h "timestamp" <> None && Model.uint_field h "skew_ms" = Some Capability.skew_ms);
+  check "R-v ping before the session is established -> 501 unsupported_operation (step 2 before state)"
+    (Sess.code_of (Peer.connect_handler p (Peer.new_conn ()) (Sess.connect_exec "ping" (Sess.auth_params me)) ~included:[])
+     = (501, "unsupported_operation"))
 
 (* ── R-x — the codec partition: does-not-decode is NOT the non-canonical class;
       every member IS. PLANT X2 (let a non-minimal head decode) is caught HERE, by the

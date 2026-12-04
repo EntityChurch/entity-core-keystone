@@ -7,24 +7,43 @@
    [Transport]; this module is the pure protocol brain (one connection's state +
    a function from inbound envelope to outbound response envelope). *)
 
-(* Per-connection state (§4.2 connection state is per-connection). *)
+(* Per-session state (§4.2: session state is per-session). [binding] is the session's
+   final handshake hash h (§4.0 Keys); the remote fields are the peer the session
+   authenticated (§4.6 at the responder, §4.7 at the initiator). *)
 type conn = {
   mutable established : bool;
-  mutable issued_nonce : string option;     (* nonce we issued in our hello response *)
-  mutable hello_peer_id : string option;    (* initiator's claimed peer_id from hello *)
-  mutable hello_done : bool;   (* a hello was answered here (§4.7 step 3: a second one is out of order) *)
-  (* §6.13(b) handler-facing outbound seam: send an EXECUTE envelope over this
-     connection and await its correlated EXECUTE_RESPONSE (§6.11 reentry). Set by the
-     transport; None when the request did not arrive over a reentrant connection. *)
+  binding : string;
+  mutable remote_peer_id : string option;
+  mutable remote_peer : Model.entity option;     (* its system/peer: content_hash = identity *)
+  (* The capability the other end granted us (§4.4 "Both ends grant by one rule"): the
+     initiator's `authenticate.grant` at the responder, the authenticate response at
+     the initiator. Kept with what was carried beside it. *)
+  mutable remote_grant : (Model.entity * (string * Model.entity) list) option;
+  (* §6.13(b) handler-facing outbound seam: send an EXECUTE envelope on this session
+     and await its correlated EXECUTE_RESPONSE (§6.11 reentry). Set by the transport;
+     None when the request did not arrive on a session. *)
   mutable outbound : (Model.envelope -> Model.envelope option) option;
-  (* The same seam with a PER-REQUEST deadline in seconds (R-h, GUIDE-CONFORMANCE
-     §7a.1b / §6.11(c)): the timer belongs to the CALL, never to the connection. None
-     on a connection that cannot honour one -- the caller then answers as for a
-     missing seam rather than silently waiting without the deadline. *)
+  (* The same seam with a PER-REQUEST deadline in seconds (GUIDE-CONFORMANCE §7a.1b /
+     §6.11(c)): the timer belongs to the CALL, never to the session. *)
   mutable outbound_within :
     (Model.envelope -> float -> [ `Reply of Model.envelope | `Closed | `Timeout ]) option;
-  out_counter : int Atomic.t;               (* connection-scoped outbound request_id counter; next_out_request_id only *)
+  out_counter : int Atomic.t;               (* session-scoped outbound request_id counter *)
 }
+
+(* §4.10(h): handshakes begun per second, a finite declared bound. [renew] counts
+   against it too (§4.4). *)
+type limiter = { lock : Mutex.t; mutable window : float; mutable count : int; per_second : int }
+
+let handshakes_per_second = 1000
+
+let admit (l : limiter) : bool =
+  Mutex.lock l.lock;
+  let now = Unix.gettimeofday () in
+  if now -. l.window >= 1.0 then (l.window <- now; l.count <- 0);
+  let ok = l.count < l.per_second in
+  if ok then l.count <- l.count + 1;
+  Mutex.unlock l.lock;
+  ok
 
 type t = {
   identity : Identity.t;
@@ -32,11 +51,16 @@ type t = {
   local_peer : string;
   open_grants : bool;      (* --debug-open-grants: mint a wide admin cap (§ test harness) *)
   conformance : bool;      (* --validate: register the system/validate/* conformance handlers (§7a) *)
+  handshakes : limiter;    (* §4.10(h) *)
 }
 
-let new_conn () =
-  { established = false; issued_nonce = None; hello_peer_id = None; hello_done = false;
+(* An in-process session has no key exchange; its binding is a fixed test value. The
+   transport always constructs a session's conn with the real h. *)
+let new_conn ?(binding = String.make 32 '\000') () =
+  { established = false; binding; remote_peer_id = None; remote_peer = None; remote_grant = None;
     outbound = None; outbound_within = None; out_counter = Atomic.make 0 }
+
+let remote_hash (conn : conn) = Option.map (fun (e : Model.entity) -> e.Model.hash) conn.remote_peer
 
 (* A fresh outbound request_id for this connection, taken ATOMICALLY. It was an
    increment and a separate read. Under OCaml 5.2 systhreads on one domain no poll
@@ -51,11 +75,11 @@ type outcome = { status : int; result : Model.entity; included : (string * Model
 let ok ?(included = []) result = { status = 200; result; included }
 let err ?message status code = { status; result = Wire.error_result ?message code; included = [] }
 
-(* ── randomness (nonce; §4.6 SHOULD ≥32-byte CSPRNG) ──────────────────────── *)
+(* ── randomness ───────────────────────────────────────────────────────────── *)
 
 let random_bytes (n : int) : string =
   let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
-  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> Wire.read_exact fd n)
+  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> Session.read_raw fd n)
 
 (* ── grant construction (§4.4 / §5.4) ─────────────────────────────────────── *)
 
@@ -314,9 +338,15 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
   | None -> `No_seam   (* no reentrant connection → seam unavailable *)
   | Some send ->
       let request_id = next_out_request_id conn in
+      (* The audience is the peer the uri names; a peer-relative uri names the
+         session's other end, where the request is sent. *)
+      let named = Capability.extract_peer ~local_peer:t.local_peer uri in
+      let audience =
+        if String.equal named t.local_peer then Option.value ~default:named conn.remote_peer_id else named
+      in
       let exec =
         Wire.make_execute ~request_id ~uri ~operation ~params ?resource
-          ~author:t.identity.identity_hash
+          ~author:t.identity.identity_hash ~audience
           ?capability:(Option.map (fun (c : Model.entity) -> c.Model.hash) capability) ()
       in
       let exec_sig = Identity.sign_entity t.identity exec in
@@ -341,13 +371,13 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
    rule or session termination remains (2026-10-11). A `tree:put` under system/peer/ is an
    ordinary authorized write with no type-specific meaning. *)
 
-(* ── connect handler (§4.1, §4.6) ─────────────────────────────────────────── *)
+(* ── connect handler and the session's two frames (§4.1, §4.4, §4.6, §4.7) ── *)
 
 let entity_field (e : Model.entity) (key : string) : Model.entity option =
   Option.map Model.of_cbor (Model.field e key)
 
-(* A field of [params] read as §4.7 step 4 reads a negotiated hello list: absent, an
-   array of text (its declared type), or present but not of its declared type. *)
+(* A field of [params] read as §4.7 step 4 reads a negotiated list: absent, an array
+   of text (its declared type), or present but not of its declared type. *)
 let text_array (params : Model.entity) (key : string) =
   match Model.field params key with
   | None -> `Absent
@@ -355,18 +385,9 @@ let text_array (params : Model.entity) (key : string) =
       `List (List.filter_map (function Cbor.Text s -> Some s | _ -> None) l)
   | Some _ -> `Mistyped
 
-(* A peer_id DECODES when it is §7.4's decode_peer_id: Base58, two well-formed
-   varints, a non-empty digest -- and nothing else. "It does NOT check the form:
-   is_canonical_peer_id (§5.2) does that." A decoding peer_id in a form §1.5 does not
-   admit -- an unallocated key_type or hash_type, the SHA-256 form of an Ed25519 key, or
-   a digest of the WRONG LENGTH -- is §4.7 step 7 at hello (§4.6 step 3's place at
-   authenticate), 400 unsupported_key_type, never step 4's invalid_request.
-   UNTIL post-0.8.3.24 rev 1 X-6 this also refused an Ed25519 (0x01, hash_type 0x00 /
-   0x01) digest other than 32 bytes as "does not decode", reading §1.2's length rule
-   (which governs content_hash values, not peer-ids) and §1.2's Status paragraph, which
-   still says invalid_request is kept for "a digest of the wrong length for its declared
-   types". The proposal does not edit §1.2; X-6 is the ruling built here, and the §1.2
-   sentence is a known text gap (recipe SITES). PLANT X6p: restore the length test. *)
+(* §7.4's decode_peer_id: Base58, two well-formed varints, a non-empty digest. It does
+   not check the form; a peer_id that decodes in a form §1.5 does not admit is §4.7
+   step 7, never step 4. *)
 let decode_peer_id (s : string) : Peer_id.components option =
   match Peer_id.parse s with
   | exception _ -> None
@@ -375,207 +396,279 @@ let decode_peer_id (s : string) : Peer_id.components option =
 let params_of (exec : Model.entity) : Model.entity option =
   try entity_field exec "params" with _ -> None
 
-(* §4.7 "Refusal order across rows" (0.8.3.5, TOTAL at 0.8.3.14) — R-f′ of
-   SWEEP-RECIPE-0.8.3.13-to-0.8.3.19. Step 1 (pre-admission) is the frame layer's.
-   Here: 2 operation → 3 state → 4 structure → 5 protocols → 6 hash_formats → 7 key
-   types; an input failing several rows is answered by the FIRST. *)
+let protocol_version = "entity-core/1.0"
+let floor_format = "ecfv1-sha256"
+
+(* §4.6: a session proof, signed by its peer's identity key over its content hash. *)
+let session_proof ~(role : string) ~(peer_id : string) ~(binding : string) : Model.entity =
+  Model.make ~typ:"system/protocol/connect/session-proof"
+    (Cbor.Map
+       [ (Cbor.Text "role", Cbor.Text role); (Cbor.Text "peer_id", Cbor.Text peer_id);
+         (Cbor.Text "binding", Cbor.Bytes binding) ])
+
+let proof_bundle (identity : Identity.t) ~role ~binding : (string * Model.entity) list =
+  let proof = session_proof ~role ~peer_id:identity.Identity.peer_id ~binding in
+  let sgn = Identity.sign_entity identity proof in
+  [ (identity.Identity.identity_hash, identity.Identity.peer_entity); (proof.Model.hash, proof); (sgn.Model.hash, sgn) ]
+
+let of_type typ (included : (string * Model.entity) list) =
+  List.filter_map (fun (_, (e : Model.entity)) -> if String.equal e.Model.typ typ then Some e else None) included
+
+(* "The included proof": exactly one session-proof in [included]. Two are refused --
+   the text names one, and choosing between them is a choice the sender did not
+   sign. *)
+let the_proof included =
+  match of_type "system/protocol/connect/session-proof" included with [ p ] -> Some p | _ -> None
+
+(* A signature in [included] whose target is [target], whose signer is [signer] (the
+   content hash of a system/peer) and which verifies against [public_key]. *)
+let proof_signed ~(target : string) ~(signer : string) ~(public_key : string) included : bool =
+  List.exists
+    (fun (sg : Model.entity) ->
+      Model.bytes_field sg "target" = Some target
+      && Model.bytes_field sg "signer" = Some signer
+      && match Model.bytes_field sg "signature" with
+         | Some sb -> Sign.verify ~pub:public_key ~signature:sb ~msg:target
+         | None -> false)
+    (of_type "system/signature" included)
+
+(* What either handshake end grants the other (§4.4, 0.8.3.26): "floor ∪ the granter's
+   policy entry for that identity", with the matched entry's lifetime. One mint for
+   authenticate, renew and the initiator's `grant`. Returns the
+   system/capability/grant result and what is carried beside it. *)
+let mint_session_grant (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : string)
+    : Model.entity * (string * Model.entity) list =
+  let grants, ttl, entry_exp = derive_seed_grants t ~remote_peer ~remote_peer_id in
+  let created = now_ms () in
+  let expires_at = Capability.min_defined [ Option.bind ttl (Capability.add_ttl created); entry_exp ] in
+  let token, sgn = mint_token t ~grantee_hash:remote_peer.Model.hash ~created_at:created ?expires_at ~grants () in
+  ( Model.make ~typ:"system/capability/grant" (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.Model.hash) ]),
+    [ (token.Model.hash, token); (t.identity.identity_hash, t.identity.peer_entity); (sgn.Model.hash, sgn) ] )
+
+(* ── the responder's first frame (§4.1, §4.4) ─────────────────────────────
+
+   Not an EXECUTE and not a response: its root is the responder's `hello`, and its
+   `included` carries its system/peer, its session-proof (role "responder", binding h)
+   and the signature over the proof. Authored under the floor format (§4.5a 1b). *)
+let hello_entity (t : t) : Model.entity =
+  Model.make ~typ:"system/protocol/connect/hello"
+    (Cbor.Map
+       [ (Cbor.Text "peer_id", Cbor.Text t.local_peer);
+         (Cbor.Text "protocols", Cbor.Array [ Cbor.Text protocol_version ]);
+         (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
+         (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text floor_format ]);
+         (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]);
+         (Cbor.Text "skew_ms", Cbor.Uint Capability.skew_ms) ])
+
+let first_frame (t : t) (conn : conn) : Model.envelope =
+  { Model.root = hello_entity t; included = proof_bundle t.identity ~role:"responder" ~binding:conn.binding }
+
+(* ── the initiator authenticates the responder (§4.7, 0.8.3.26) ───────────
+
+   The eight checks, in order, on the responder's first frame. Any failure ends the
+   session with no frame. [expect] is the peer the initiator dialed: there is no
+   discovery dial here, so a dial always names a peer. Answers the responder's
+   system/peer. *)
+let verify_first_frame ~(expect : string) ~(binding : string) (env : Model.envelope) : (Model.entity, string) result =
+  let hello = env.Model.root in
+  let ( let* ) = Result.bind in
+  let req b why = if b then Ok () else Error why in
+  let* () = req (String.equal hello.Model.typ "system/protocol/connect/hello") "the root is not a hello" in
+  let* proof = Option.to_result ~none:"no single session-proof" (the_proof env.Model.included) in
+  let* () = req (Model.text_field proof "peer_id" = Some expect) "the proof does not name the dialed peer" in
+  let* peer =
+    Option.to_result ~none:"no single system/peer" (match of_type "system/peer" env.Model.included with [ p ] -> Some p | _ -> None)
+  in
+  let* () = req (Identity.peer_id_of peer = Some expect) "peer_id_of the included system/peer is not the dialed peer" in
+  let* () = req (Model.text_field peer "key_type" = Some "ed25519") "a key_type this peer cannot verify" in
+  let* () =
+    req (Model.text_field proof "role" = Some "responder" && Model.bytes_field proof "binding" = Some binding)
+      "the proof's role or binding"
+  in
+  let* () =
+    req
+      (match Model.bytes_field peer "public_key" with
+       | Some pk -> proof_signed ~target:proof.Model.hash ~signer:peer.Model.hash ~public_key:pk env.Model.included
+       | None -> false)
+      "the proof's signature"
+  in
+  let* () =
+    req
+      (match Model.text_field hello "peer_id" with
+       | Some h -> String.equal h expect && Capability.is_canonical_peer_id h
+       | None -> false)
+      "the hello's peer_id is not the proof's, or not canonical"
+  in
+  let* () =
+    req
+      ((match text_array hello "protocols" with `List _ -> true | _ -> false)
+       && Model.uint_field hello "timestamp" <> None)
+      "the hello lacks a required member"
+  in
+  Ok peer
+
+(* The initiator's `authenticate` EXECUTE (§4.6): no author, no capability; params the
+   authenticate entity; `included` its system/peer, its session-proof (role
+   "initiator", binding h) and the signature, plus [grant]'s carried entities. *)
+let authenticate_envelope ~(identity : Identity.t) ~(binding : string) ?(request_id = "authenticate")
+    ?(grant : (Model.entity * (string * Model.entity) list) option) () : Model.envelope =
+  let auth =
+    Model.make ~typ:"system/protocol/connect/authenticate"
+      (Cbor.Map
+         ([ (Cbor.Text "peer_id", Cbor.Text identity.Identity.peer_id);
+            (Cbor.Text "public_key", Cbor.Bytes identity.Identity.public_key);
+            (Cbor.Text "key_type", Cbor.Text "ed25519");
+            (Cbor.Text "protocols", Cbor.Array [ Cbor.Text protocol_version ]);
+            (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
+            (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text floor_format ]);
+            (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]) ]
+         @ match grant with Some (g, _) -> [ (Cbor.Text "grant", Model.to_cbor g) ] | None -> []))
+  in
+  let exec =
+    Model.make ~typ:"system/protocol/execute"
+      (Cbor.Map
+         [ (Cbor.Text "request_id", Cbor.Text request_id);
+           (Cbor.Text "uri", Cbor.Text "system/protocol/connect");
+           (Cbor.Text "operation", Cbor.Text "authenticate");
+           (Cbor.Text "params", Model.to_cbor auth) ])
+  in
+  let carried = match grant with Some (_, inc) -> inc | None -> [] in
+  let included =
+    List.fold_left
+      (fun acc (k, e) -> if List.mem_assoc k acc then acc else acc @ [ (k, e) ])
+      [] (proof_bundle identity ~role:"initiator" ~binding @ carried)
+  in
+  { Model.root = exec; included }
+
+(* §4.7 step 4 for `authenticate`: every member §3.8 declares without optional present
+   and of its type; an optional member present and of its type. *)
+let authenticate_structure (auth : Model.entity) =
+  let grant_ok =
+    match Model.field auth "grant" with
+    | None -> true
+    | Some g -> (
+        match Model.of_cbor g with
+        | e -> String.equal e.Model.typ "system/capability/grant" && Model.bytes_field e "token" <> None
+        | exception _ -> false)
+  in
+  if not (String.equal auth.Model.typ "system/protocol/connect/authenticate") then Error "params are not an authenticate"
+  else
+    match text_array auth "protocols", Model.text_field auth "peer_id", Model.bytes_field auth "public_key",
+          Model.text_field auth "key_type" with
+    | (`Absent | `Mistyped | `List []), _, _, _ -> Error "protocols absent, empty or not a text array"
+    | _, None, _, _ -> Error "peer_id absent or not text"
+    | _, _, None, _ -> Error "public_key absent or not bytes"
+    | _, _, _, None -> Error "key_type absent or not text"
+    | `List protos, Some pid, Some pk, Some kt ->
+        if Model.uint_field auth "timestamp" = None then Error "timestamp absent or not an unsigned integer"
+        else if text_array auth "hash_formats" = `Mistyped then Error "hash_formats not a text array"
+        else if text_array auth "key_types" = `Mistyped then Error "key_types not a text array"
+        else if not grant_ok then Error "grant not a system/capability/grant"
+        else (
+          match decode_peer_id pid with
+          | None -> Error "peer_id does not decode"
+          | Some parsed -> Ok (protos, pid, parsed, pk, kt))
+
+(* §4.6 `authenticate`, in §4.7's refusal order: (4) structure -> (5) protocols -> (6)
+   hash_formats -> (7) key types -> §4.6 (1) session binding -> (2) proof of possession
+   -> (3) identity binding. Success returns the grant (§4.4) and establishes. *)
+let authenticate (t : t) (conn : conn) (exec : Model.entity) ~(included : (string * Model.entity) list) : outcome =
+  match Option.to_result ~none:"params absent" (params_of exec) |> Result.map (fun a -> (a, authenticate_structure a)) with
+  | Error why | Ok (_, Error why) -> err 400 "invalid_request" ~message:("authenticate: " ^ why)
+  | Ok (auth, Ok (protos, claimed_peer, parsed, public_key, kt)) ->
+      if not (List.mem protocol_version protos) then err 400 "incompatible_protocol"
+      else if (match text_array auth "hash_formats" with `List l -> not (List.mem floor_format l) | _ -> false) then
+        err 400 "incompatible_hash_format"
+      (* (7) the key type the peer_id encodes, in a form §1.5 admits; the declared
+         key_type and its key length; and the accept-set must hold ours. *)
+      else if parsed.Peer_id.key_type <> 0x01 || not (Capability.is_canonical_peer_id claimed_peer)
+              || kt <> "ed25519" || String.length public_key <> 32
+              || (match text_array auth "key_types" with `List l -> not (List.mem "ed25519" l) | _ -> false)
+      then err 400 "unsupported_key_type"
+      else begin
+        let remote_peer = Identity.peer_entity_of_pubkey public_key in
+        (* §4.6 step 1: role "initiator", peer_id = authenticate.peer_id, binding = our h. *)
+        match the_proof included with
+        | Some proof
+          when Model.text_field proof "role" = Some "initiator"
+               && Model.text_field proof "peer_id" = Some claimed_peer
+               && Model.bytes_field proof "binding" = Some conn.binding ->
+            (* step 2: a signature over the proof by the identity built from
+               {public_key, key_type}, verifying against public_key. *)
+            if not (proof_signed ~target:proof.Model.hash ~signer:remote_peer.Model.hash ~public_key included) then
+              err 401 "authentication_failed" ~message:"session proof signature absent or invalid"
+            (* step 3: the peer_id names this key material. *)
+            else if not (Identity.binds_peer_id claimed_peer public_key) then err 401 "identity_mismatch"
+            else begin
+              let result, carried = mint_session_grant t ~remote_peer ~remote_peer_id:claimed_peer in
+              conn.established <- true;
+              conn.remote_peer_id <- Some claimed_peer;
+              conn.remote_peer <- Some remote_peer;
+              (match Model.field auth "grant" with
+               | Some g -> conn.remote_grant <- Some (Model.of_cbor g, included)
+               | None -> ());
+              ok result ~included:carried
+            end
+        | _ -> err 401 "authentication_failed" ~message:"session binding (section 4.6 step 1)"
+      end
+
+(* The session's own path: `system/protocol/connect`, in any §1.4 spelling that names
+   this peer's (peer-relative, absolute, or entity://). *)
+let is_connect_uri (t : t) (uri : string) : bool =
+  String.equal uri "system/protocol/connect"
+  || String.equal
+       (Capability.canonicalize ~local_peer:t.local_peer (Capability.normalize_uri uri))
+       ("/" ^ t.local_peer ^ "/system/protocol/connect")
+
+(* §4.7's refusal order for connect operations: (2) an operation this peer does not
+   implement is 501 in any state; (3) state; then the operation's own steps. Step 1
+   (pre-admission) is the frame layer's. *)
 let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (string * Model.entity) list) : outcome =
   match Model.text_field exec "operation" with
-  | None | Some "" ->
-      (* §4.7 step 4: an operation name absent or not a text string is STRUCTURE. It
-         cannot be step 2 — there is no well-formed name to be unimplemented. *)
-      err 400 "invalid_request" ~message:"connect: operation absent or not text"
-  | Some "hello" ->
-      (* (3) STATE. Parameters are NOT evaluated: no value of them makes a second hello
-         runnable. Established → already_established; not established but a hello
-         was already answered (half-open, OR the nonce consumed by a refused
-         authenticate) → sequence_error. Both 409. *)
-      if conn.established then err 409 "connection_already_established"
-      else if conn.hello_done then err 409 "connection_sequence_error"
-      else begin
-        match params_of exec with
-        | None -> err 400 "invalid_request" ~message:"hello: params absent"
-        | Some params ->
-            (* (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration DEFINES the
-               membership, at every §2.11 level (0.8.3.22): `protocols` absent, empty
-               or not a text array; an optional list (hash_formats, key_types,
-               compression, encryption) present and not a text array; `peer_id`,
-               `nonce` or `timestamp` absent or not of its type -- `timestamp` is a
-               REQUIRED primitive/uint; a `peer_id` that does not decode. This peer
-               authors and accepts only the floor format (§4.5a).
-               The timestamp's VALUE is never refused -- 0, far-future, any skew
-               (§4.6 Hardening, 0.8.3.22): only its presence and type are structure.
-               Until R-v this step did not look at timestamp at all (absent -> 200). *)
-            let protos = text_array params "protocols" in
-            let hfs = text_array params "hash_formats" in
-            let kts = text_array params "key_types" in
-            let initiator_peer = Model.text_field params "peer_id" in
-            let structure =
-              match protos with
-              | `Absent | `Mistyped | `List [] -> Some "protocols absent, empty or not a text array"
-              | `List _ ->
-                  if hfs = `Mistyped then Some "hash_formats not a text array"
-                  else if kts = `Mistyped then Some "key_types not a text array"
-                  else if text_array params "compression" = `Mistyped then Some "compression not a text array"
-                  else if text_array params "encryption" = `Mistyped then Some "encryption not a text array"
-                  else if initiator_peer = None then Some "peer_id absent"
-                  else if Model.bytes_field params "nonce" = None then Some "nonce absent"
-                  else if Model.uint_field params "timestamp" = None then Some "timestamp absent or not an unsigned integer"
-                  else if Option.bind initiator_peer decode_peer_id = None then Some "peer_id does not decode"
-                  else None
-            in
-            match structure with
-            | Some why -> err 400 "invalid_request" ~message:("hello: " ^ why)
-            | None ->
-                let protos = match protos with `List l -> l | _ -> [] in
-                let parsed = Option.get (Option.bind initiator_peer decode_peer_id) in
-                (* (5) `protocols` — §8.4's identifiers; every other hello field is
-                   defined by the protocol version, so it is evaluated only once a
-                   version is shared. *)
-                if not (List.mem "entity-core/1.0" protos) then err 400 "incompatible_protocol"
-                (* (6) `hash_formats` — absent defaults to the floor (§4.5). *)
-                else if (match hfs with `List l -> not (List.mem "ecfv1-sha256" l) | _ -> false) then
-                  err 400 "incompatible_hash_format"
-                (* (7) key types: the key type the peer_id encodes (§4.5 mutual
-                   verifiability, the direction that is NOT the array), then the
-                   key_types accept-set (our own key type must be in it).
-                   A peer_id's code is its key_type AND its hash_type (0.8.3.16), and a
-                   peer_id in a form §1.5 does not admit -- the SHA-256 form of an
-                   Ed25519 key -- is a key-type fact refused here with the same code
-                   (§1.5 one form per key_type, 0.8.3.21) -- a WRONG-LENGTH digest
-                   included: it decodes, so it is this step, not step 4 (post-0.8.3.24
-                   rev 1 X-6). The first test reads the key type this peer IMPLEMENTS
-                   (Ed25519), never [is_canonical_peer_id]'s allocated set: a
-                   declared-form 0xFE id is a peer-id everywhere (X-5) and is still
-                   refused HERE, where the peer must verify it (§1.5 "Where this binds").
-                   PLANT X5p2: drop the key-type test (consult is_canonical only). *)
-                else if parsed.Peer_id.key_type <> 0x01
-                        || not (Capability.is_canonical_peer_id (Option.get initiator_peer)) then
-                  err 400 "unsupported_key_type"
-                else if (match kts with `List l -> not (List.mem "ed25519" l) | _ -> false) then
-                  err 400 "unsupported_key_type"
-                else begin
-                  conn.hello_peer_id <- initiator_peer;
-                  let nonce = random_bytes 32 in
-                  conn.issued_nonce <- Some nonce;
-                  conn.hello_done <- true;
-                  let hello =
-                    Model.make ~typ:"system/protocol/connect/hello"
-                      (Cbor.Map
-                         [ (Cbor.Text "peer_id", Cbor.Text t.local_peer);
-                           (Cbor.Text "nonce", Cbor.Bytes nonce);
-                           (Cbor.Text "protocols", Cbor.Array [ Cbor.Text "entity-core/1.0" ]);
-                           (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
-                           (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text "ecfv1-sha256" ]);
-                           (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]) ])
-                  in
-                  ok hello
-                end
-      end
-  | Some "authenticate" -> (
-      (* (3) STATE: authenticate's state is its nonce. Established (a replay — RT-6),
-         pre-hello, or the nonce already consumed → 401 invalid_nonce, before §4.6
-         step 0, whatever the params carry. *)
-      match conn.issued_nonce with
-      | _ when conn.established -> err 401 "invalid_nonce"
-      | None -> err 401 "invalid_nonce"
-      | Some issued -> (
-          (* Every admitted authenticate holding a live nonce CONSUMES it, accepted or
-             refused at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt
-             per issued challenge. A connection whose nonce is consumed without
-             establishing is dead to the handshake. *)
-          conn.issued_nonce <- None;
-          (* (4) STRUCTURE — every declared field present and of its type; a peer_id
-             that does not decode. *)
-          let structure =
-            match params_of exec with
-            | None -> Error "params absent"
-            | Some auth -> (
-                match Model.text_field auth "peer_id", Model.bytes_field auth "nonce",
-                      Model.bytes_field auth "public_key", Model.text_field auth "key_type" with
-                | None, _, _, _ -> Error "peer_id absent"
-                | _, None, _, _ -> Error "nonce absent"
-                | _, _, None, _ -> Error "public_key absent"
-                | _, _, _, None -> Error "key_type absent"
-                | Some pid, Some echoed, Some pub, Some kt -> (
-                    match decode_peer_id pid with
-                    | None -> Error "peer_id does not decode"
-                    | Some parsed -> Ok (auth, pid, parsed, echoed, pub, kt)))
-          in
-          match structure with
-          | Error why -> err 400 "invalid_request" ~message:("authenticate: " ^ why)
-          | Ok (auth, claimed_peer, parsed, echoed, public_key, kt) ->
-              (* §4.6 step 0: key-type support, before identity binding. The
-                 unsupported code can ride in key_type, in a non-32-byte public_key,
-                 or in the claimed peer_id's key_type (AGILITY-UNKNOWN-1). *)
-              if kt <> "ed25519" || String.length public_key <> 32 || parsed.Peer_id.key_type <> 0x01 then
-                err 400 "unsupported_key_type"
-              (* §4.6 step 1: nonce-echo (the mismatch arm; no-live-nonce was state). *)
-              else if not (String.equal echoed issued) then err 401 "invalid_nonce"
-              else begin
-                (* §4.6 step 2: proof of possession *)
-                let sig_ok =
-                  match Capability.find_signature ~target:auth.hash included with
-                  | Some sgn -> (
-                      match Model.bytes_field sgn "signature" with
-                      | Some sb -> Sign.verify ~pub:public_key ~signature:sb ~msg:auth.hash
-                      | None -> false)
-                  | None -> false
-                in
-                if not sig_ok then err 401 "authentication_failed"
-                (* §4.6 step 3's place: a peer_id whose hash_type is unallocated
-                   (0.8.3.16), or allocated but not its key_type's canonical one (§1.5
-                   one form, 0.8.3.21), is a key-type fact refused 400
-                   unsupported_key_type, AFTER the signature -- never 401
-                   identity_mismatch, never 200. An unsigned authenticate carrying it
-                   is 401 above. *)
-                else if not (Capability.is_canonical_peer_id claimed_peer) then err 400 "unsupported_key_type"
-                (* §4.6 step 3: identity binding, derived and compared in the one form. *)
-                else if not (Identity.binds_peer_id claimed_peer public_key) then err 401 "identity_mismatch"
-                (* hello vs authenticate: one form per identity, so this is byte
-                   equality. The stored remote id is the PRESENTED one, canonical by
-                   construction -- canonicalize-on-acceptance is deleted (0.8.3.21). *)
-                else if (match conn.hello_peer_id with
-                         | Some h -> not (String.equal h claimed_peer)
-                         | None -> false) then
-                  err 401 "identity_mismatch"
-                else begin
-                  (* success: mint the initial capability for the remote (§4.4 /
-                     §6.9a). Scope derived from the declared seed policy read from the
-                     tree — NOT a hardcoded initialGrants/openGrants fork (§6.9a
-                     declares that non-conformant) — UNION'd with the §4.4 discovery
-                     floor (v7.62 §8). *)
-                  let remote_peer = Identity.peer_entity_of_pubkey public_key in
-                  let grants, ttl, entry_exp =
-                    derive_seed_grants t ~remote_peer ~remote_peer_id:claimed_peer
-                  in
-                  (* B2: the matched entry's ttl_ms is the minted token's lifetime. A fresh
-                     mint every time, so it is never one already revoked or not valid now.
-                     Revision 14 S-15: and no later than the entry's own expires_at. *)
-                  let created = now_ms () in
-                  let expires_at =
-                    Capability.min_defined [ Option.bind ttl (Capability.add_ttl created); entry_exp ]
-                  in
-                  let token, sgn = mint_token t ~grantee_hash:remote_peer.hash ~created_at:created ?expires_at ~grants () in
-                  conn.established <- true;
-                  let grant_result =
-                    Model.make ~typ:"system/capability/grant"
-                      (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.hash) ])
-                  in
-                  ok grant_result
-                    ~included:
-                      [ (token.hash, token);
-                        (t.identity.identity_hash, t.identity.peer_entity);
-                        (sgn.hash, sgn) ]
-                end
-              end))
-  (* §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation this
-     peer does not implement is 501 unsupported_operation IN ANY STATE, before state
-     is consulted. It exists in no state, so it is not out of order, and it is not
-     malformed, so the 400 this arm answered until 0.8.3.14 named a remedy it does
-     not have. That includes `ping`: this peer implements no keepalive, and a 501 to
-     a ping is an answer, not a miss (NETWORK 1.14, register F90). *)
+  | None | Some "" -> err 400 "invalid_request" ~message:"connect: operation absent or not text"
+  | Some "authenticate" ->
+      if conn.established then err 409 "connection_already_established" else authenticate t conn exec ~included
+  | Some "renew" -> (
+      (* §4.4: on an established session only; returns what authenticate would deliver
+         now; counts against §4.10(h). Before establishment the transport admits only
+         authenticate, so this arm is reached only in-process. *)
+      match conn.remote_peer, conn.remote_peer_id with
+      | Some remote_peer, Some remote_peer_id when conn.established ->
+          if not (admit t.handshakes) then err 429 "rate_limited"
+          else
+            let result, carried = mint_session_grant t ~remote_peer ~remote_peer_id in
+            ok result ~included:carried
+      | _ -> err 401 "authentication_failed" ~message:"renew: the session is not established")
   | Some other -> err 501 "unsupported_operation" ~message:("connect: " ^ other)
+
+(* §3.13 (0.8.3.26): connection state is keyed by session --
+   system/connection/{peer_id}/{session}, written on establishment and updated on
+   close. [session] is this peer's local identifier for the session. *)
+let record_connection (t : t) (conn : conn) ~(session : string) ~(address : string) ~(status : string) : unit =
+  match conn.remote_peer_id with
+  | None -> ()
+  | Some pid ->
+      let path = "/" ^ t.local_peer ^ "/system/connection/" ^ pid ^ "/" ^ session in
+      let established_at =
+        match Option.bind (Store.get_at t.store ~path) (fun e -> Model.uint_field e "established_at") with
+        | Some at -> at
+        | None -> now_ms ()
+      in
+      let e =
+        Model.make ~typ:"system/connection"
+          (Cbor.Map
+             [ (Cbor.Text "peer_id", Cbor.Text pid);
+               (Cbor.Text "transport", Cbor.Text "tcp");
+               (Cbor.Text "address", Cbor.Text address);
+               (Cbor.Text "status", Cbor.Text status);
+               (Cbor.Text "established_at", Cbor.Uint established_at);
+               (Cbor.Text "parameters",
+                Cbor.Map
+                  [ (Cbor.Text "protocol_version", Cbor.Text protocol_version);
+                    (Cbor.Text "hash_format", Cbor.Text floor_format);
+                    (Cbor.Text "suite", Cbor.Text Session.suite) ]) ])
+      in
+      Store.bind t.store ~path e
 
 (* ── tree handler (§6.3) ──────────────────────────────────────────────────── *)
 
@@ -1842,7 +1935,7 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
           let uri_peer = Capability.extract_peer ~local_peer:t.local_peer target in
           let target_peer =
             if String.equal uri_peer t.local_peer then
-              Option.value ~default:uri_peer conn.hello_peer_id
+              Option.value ~default:uri_peer conn.remote_peer_id
             else uri_peer
           in
           (* §1.4 PD-2: check_permission runs BEFORE the sub-dispatch leaves the peer,
@@ -1937,7 +2030,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
     let uri = Option.value ~default:"" (Model.text_field exec "uri") in
     let outcome =
       try
-      if String.equal uri "system/protocol/connect" then
+      if is_connect_uri t uri then
         connect_handler t conn exec ~included:env.included
       else begin
         (* §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used
@@ -1979,6 +2072,15 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
           err 400 "invalid_path" ~message:"dispatch path fails validate_absolute_path"
         else if not (String.equal (Capability.extract_peer ~local_peer:t.local_peer addr_path) t.local_peer) then
           err 400 "invalid_request" ~message:"not local peer"
+        (* §3.2 / §6.5 (0.8.3.26): `audience` names the peer the request is for and is
+           required with `author`; one that is not this peer -- or absent beside an
+           author -- is refused at the address gate. *)
+        else if (match Model.field exec "audience", Model.field exec "author" with
+                 | Some (Cbor.Text a), _ -> not (String.equal a t.local_peer)
+                 | Some _, _ -> true
+                 | None, Some _ -> true
+                 | None, None -> false) then
+          err 400 "invalid_request" ~message:"audience is not this peer"
         (* Q-R R8 (2026-10-03; §4.2's third pre-authorization rule, §4.7's 0.8.2.5 note --
            `.23` text, not the proposal): a non-connect EXECUTE on a connection that has
            not completed the handshake "carries no verified signer, so it is auth-class
@@ -1994,6 +2096,13 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            reach [dispatch]. PLANT R8p (drop this arm) -> the R8 rows. *)
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
+        (* §4.2a (0.8.3.26): a session carries only frames its authenticated peer
+           authored -- after the address gate, before the signature check. *)
+        else if (match Model.field exec "author" with
+                 | Some (Cbor.Bytes a) -> remote_hash conn <> Some a
+                 | Some _ -> true
+                 | None -> false) then
+          err 401 "not_session_author" ~message:"author is not the session's peer"
         else
         (* S-5's pinned order: chain, scope and expiry (403) -> revocation of every link
            (403). verify_request decides the chain and reports the time; the
@@ -2130,18 +2239,21 @@ let bootstrap_handlers =
        ("revoke", (Some "system/capability/revoke-request", None));
        ("configure", (Some "system/capability/policy-entry", None));
        ("delegate", (Some "system/capability/delegate-request", Some "system/capability/grant")) ]);
-    ("system/protocol/connect", "Connect", [ ("hello", (None, None)); ("authenticate", (None, None)) ]) ]
+    ("system/protocol/connect", "Connect",
+     [ ("authenticate", (Some "system/protocol/connect/authenticate", Some "system/capability/grant"));
+       ("renew", (None, Some "system/capability/grant")) ]) ]
 
 let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t =
   let identity = Identity.of_seed seed in
   let store = Store.create () in
   let local_peer = identity.peer_id in
   let t =
-    { identity; store; local_peer; open_grants; conformance }
+    { identity; store; local_peer; open_grants; conformance;
+      handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second } }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;
-  (* publish the 53 core types (§9.5) *)
+  (* publish the 54 core types (§9.5) *)
   Type_defs.publish store ~local_peer;
   (* bootstrap handlers: handler entity at pattern, interface at index, grant *)
   List.iter

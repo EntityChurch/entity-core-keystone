@@ -191,7 +191,7 @@ gofmt_clean                   = true           # gofmt + go vet clean is a hard 
 context_for_cancellation      = true           # context.Context threads cancellation/deadline through the transport (§6.11 deadlines) — the Go-native cancellation idiom
 uint64_native                 = true           # Go has native uint64/int64 → the §3.2 full uint/nint range (corpus int.10/15/16/17, the [2^63,2^64-1] band) maps directly onto uint64/int64 carriers; no BigInt ceremony (contrast TS F7) and no 63-bit trap (contrast OCaml A-OC-001). Watch the negative-int wire form: nint encodes -1-n, so the [-2^64,-1] band needs careful uint64-carrier arithmetic.
 go_version                    = "1.25.x"       # matches the container (golang-1.25.10) + entity-core-go's declared go 1.25.0 minimum
-stdlib_only                   = true           # the core peer pulls ZERO third-party modules — crypto/ed25519 + crypto/sha256 + crypto/sha512 + net + testing cover everything; CBOR/base58/varint hand-rolled
+stdlib_only                   = false          # ZERO third-party Go modules, but the §4.0 session (core 0.8.3.26) is the codec C-ABI's session.c over a static libsodium via cgo — Go 1.25's stdlib has no public ChaCha20-Poly1305 and no seeded ML-KEM encapsulation (see README "Session")
 
 [deps]
 # Exact pins (S11). Go's stdlib ships WITH the toolchain, so the single pin is the
@@ -201,7 +201,7 @@ stdlib_only                   = true           # the core peer pulls ZERO third-
 # memo the ≥30-day age floor relaxes to "pin exactly for reproducibility"; the
 # 1.25.10 patch is a settled release regardless.
 go                = "1.25.10"                  # from containers/go/Containerfile (fedora golang-1.25.10, dnf/distro channel). Satisfies entity-core-go's `go 1.25.0` minimum.
-# (no third-party modules — stdlib_only = true; go.sum empty)
+# (no third-party Go modules — go.sum empty; cgo for the session only)
 
 [spec]
 v7_version_pinned = "7.75"                      # spec read for profile + peer = spec-data/v7.75 (latest available snapshot; SHA-pinned verbatim copy of authoritative V7)

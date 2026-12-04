@@ -55,7 +55,7 @@ let lpe (p : Peer.t) = p.Peer.identity.Identity.peer_entity
 let wire_env (p : Peer.t) conn ~(by : Identity.t) ~uri ~op ?params ?target ~cap_h (inc_l : Model.entity list) =
   let params = match params with Some e -> e | None -> Wire.empty_params in
   let resource = Option.map (fun t -> Cbor.Map [ (Cbor.Text "targets", Cbor.Array [ Cbor.Text t ]) ]) target in
-  let exec = Wire.make_execute ~request_id:"r14" ~uri ~operation:op ~params ?resource ~author:(h by) ~capability:cap_h () in
+  let exec = Wire.make_execute ~request_id:"r14" ~uri ~operation:op ~params ?resource ~author:(h by) ~audience:p.Peer.local_peer ~capability:cap_h () in
   let esig = Identity.sign_entity by exec in
   Peer.dispatch p conn { Model.root = exec; included = inc (by.Identity.peer_entity :: esig :: inc_l) }
 

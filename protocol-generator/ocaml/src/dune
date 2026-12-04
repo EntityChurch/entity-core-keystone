@@ -1,4 +1,13 @@
+; The peer links libentitycore_codec for the session's Noise state machine (core
+; §4.0; codec C-ABI §4.7, src/session_stubs.c). The build resolves
+; -lentitycore_codec via LIBRARY_PATH and loads it via LD_LIBRARY_PATH; codec-env.sh
+; sets both for every harness.
 (library
  (name entitycore_codec)
  (public_name entity-core-protocol-ocaml)
- (libraries digestif mirage-crypto-ec mirage-crypto-rng unix threads.posix))
+ (libraries digestif mirage-crypto-ec mirage-crypto-rng unix threads.posix)
+ (foreign_stubs
+  (language c)
+  (names session_stubs)
+  (extra_deps session_stubs.inc))
+ (c_library_flags (-lentitycore_codec)))

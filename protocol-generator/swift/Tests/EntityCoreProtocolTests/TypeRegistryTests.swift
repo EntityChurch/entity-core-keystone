@@ -48,18 +48,36 @@ final class TypeRegistryTests: XCTestCase {
     /// with it this test goes red and the entry must be removed. (`system/capability/revocation`
     /// left this set in the same round: rev 13 withdraws rev 12's marker `expires_at`, and the
     /// type is the landed shape again, byte-identical to the corpus.)
-    static let aheadOfCorpus: Set<String> = ["system/capability/policy-entry"]
+    ///
+    /// The three connect types are core 0.8.3.26's (ENTITY-NATIVE-TYPE-SYSTEM 4.7 §9.2–§9.3,
+    /// Appendix B): `hello` and `authenticate` without the retired `nonce` (and `hello` without
+    /// `compression` / `encryption`, with `skew_ms`; `authenticate` with its declarations and
+    /// `grant`), and `session-proof`, which the corpus does not carry at all. Their digests are
+    /// THIS PEER'S OWN RENDER of 4.7 (`connectRenders` below), diffed against the oracle's at the
+    /// re-pin.
+    static let aheadOfCorpus: Set<String> = [
+        "system/capability/policy-entry",
+        "system/protocol/connect/hello", "system/protocol/connect/authenticate",
+        "system/protocol/connect/session-proof",
+    ]
+
+    /// This peer's render of the three 0.8.3.26 connect types (NOT corpus vectors).
+    static let connectRenders: [String: String] = [
+        "system/protocol/connect/authenticate": "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
+        "system/protocol/connect/hello": "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
+        "system/protocol/connect/session-proof": "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79",
+    ]
 
     func testCoreTypeFloorRendersByteIdentical() throws {
         let want = try loadWant()
-        XCTAssertEqual(TypeRegistry.coreTypeCount, 53, "core floor must be exactly 53 types")
+        XCTAssertEqual(TypeRegistry.coreTypeCount, 54, "core floor must be exactly 54 types (§9.5, 0.8.3.26)")
 
         var matched = 0
         var mismatches: [String] = []
         for (name, digest) in try TypeRegistry.renderedDigests() {
             let got = Hex.encode(digest)
             guard let expect = want[name] else {
-                mismatches.append("MISSING from vectors: \(name)")
+                if !Self.aheadOfCorpus.contains(name) { mismatches.append("MISSING from vectors: \(name)") }
                 continue
             }
             if Self.aheadOfCorpus.contains(name) {
@@ -70,9 +88,26 @@ final class TypeRegistryTests: XCTestCase {
             else { mismatches.append("MISMATCH \(name)\n    want \(expect)\n    got  \(got)") }
         }
         if !mismatches.isEmpty {
-            XCTFail("type-registry byte-diff: \(matched)/\(53 - Self.aheadOfCorpus.count) identical\n" + mismatches.joined(separator: "\n"))
+            XCTFail("type-registry byte-diff: \(matched)/\(54 - Self.aheadOfCorpus.count) identical\n" + mismatches.joined(separator: "\n"))
         }
-        XCTAssertEqual(matched, 53 - Self.aheadOfCorpus.count)
+        XCTAssertEqual(matched, 54 - Self.aheadOfCorpus.count)
+    }
+
+    /// The 0.8.3.26 connect types (S6): the field sets 4.7 declares — the nonce gone from both
+    /// declarations, `session-proof` added — and this peer's render of each pinned.
+    func testConnectTypesAreThe0_8_3_26Shapes() throws {
+        func fields(_ n: String) -> Set<String>? {
+            TypeRegistry.allTypes.first(where: { $0.name == n }).map { Set($0.fields.map { $0.0 }) }
+        }
+        XCTAssertEqual(fields("system/protocol/connect/hello"),
+                       ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"])
+        XCTAssertEqual(fields("system/protocol/connect/authenticate"),
+                       ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"])
+        XCTAssertEqual(fields("system/protocol/connect/session-proof"), ["role", "peer_id", "binding"])
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        for (n, d) in Self.connectRenders {
+            XCTAssertEqual(digests[n], d, "\(n): this peer's render moved")
+        }
     }
 
     /// Rev 12 (X3): the multi-granter is the LANDED shape again — `{signers, threshold}`,

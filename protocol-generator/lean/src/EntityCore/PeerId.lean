@@ -61,7 +61,7 @@ this binds*): `0xFE` in its declared form is a peer-id in a `peers` value, a pol
 `peer_pattern` and a path segment on every peer, so two peers decide one grant's
 readability identically. This peer implements Ed25519 only; the `unsupported_key_type`
 refusal of an unimplemented key binds ONLY where the identity must be verified — a
-`peer_id` field at `hello`/`authenticate` (§4.7 step 7, §4.6 step 0), which ask the
+`peer_id` field at `authenticate` (§4.7 step 7, §4.6 step 0), which asks the
 implemented set (`key_type == 0x01`), never this list. `0xF0`–`0xFD` have no declared form,
 so `inDeclaredForm` keeps them non-canonical. Until 2026-10-05 this was `[0x01, 0x02, 0x03]`
 and a declared-form `0xFE` id was not a peer-id here. -/

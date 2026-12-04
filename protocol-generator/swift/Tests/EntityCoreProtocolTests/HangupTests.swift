@@ -5,7 +5,7 @@
 // SIG_IGN process-wide, and that is exactly why the suite never saw this defect: any
 // earlier test that touched the helper masked it for every later one. Under SIG_DFL a
 // writer without MSG_NOSIGNAL kills the test process, so the suite reddens by dying —
-// the PLANT (`send` back to `write` in `Socket.writeFrame`) is caught that way.
+// the PLANT (`send` back to `write` in `Socket.writeAll`) is caught that way.
 
 import XCTest
 #if canImport(Glibc)
@@ -25,8 +25,8 @@ final class HangupTests: XCTestCase {
 
         // Two writes, as in the probe: the first may be absorbed by the kernel, the
         // second meets the reset. Neither may end the process.
-        let first = peerEnd.writeFrame([0xA0])
-        let second = peerEnd.writeFrame([0xA0])
+        let first = peerEnd.writeAll([0, 0, 0, 1, 0xA0])
+        let second = peerEnd.writeAll([0, 0, 0, 1, 0xA0])
         XCTAssertFalse(first && second, "a write to a closed peer reported success twice")
         peerEnd.close()
     }

@@ -40,7 +40,7 @@ let request (p : Peer.t) conn ~(by : Identity.t) ~cap:((cap : Model.entity), cap
   in
   let exec =
     Wire.make_execute ~request_id:"fix11" ~uri:"system/capability" ~operation:"request" ~params ~author:(h by)
-      ~capability:cap.Model.hash ()
+      ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
   in
   let esig = Identity.sign_entity by exec in
   let env =

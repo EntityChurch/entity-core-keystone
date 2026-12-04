@@ -1,0 +1,2 @@
+# dune writes this when a library has C stubs (src/session_stubs.c)
+compile_commands.json

@@ -114,6 +114,23 @@ RUN set -eux; \
 
 ENV PATH=/opt/cabal/bin:$PATH
 
+# ── libsodium 1.0.22 (Koji-pinned) for the §4.0 session ──────────────────────
+# core 0.8.3.26 §4.0: every connection is the Noise_NNhfs_25519+MLKEM768 session.
+# crypton 1.0.4 has no ML-KEM-768, so the peer compiles the codec C-ABI's session
+# implementation (ffi-generator/c-abi/entity-core-codec-ffi-c/src/session.c) into
+# itself, and that needs libsodium — the same NVR and the same SHA-256s
+# containers/c-toolchain pins, fetched from Koji's permanent archive. Placed
+# BEFORE the Hackage closure so the closure is resolved against a host that has it.
+COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
+RUN chmod +x /usr/local/bin/koji-fetch.sh \
+    && koji-fetch.sh libsodium 1.0.22 1.fc43 \
+        libsodium:cb0c2c0df9e9bfa778848c717d218954b769c84a0abc6ba717edaa6a8ff035fa \
+        libsodium-static:72b3a920fad2ef8f64594d60c5e3e7b3c37957a011ea1bf63b7cd2aec0221ccb \
+        libsodium-devel:79555893dd91510682545b45ee14450f6b5bd0e213fc22d34982f6891818ea7b \
+    && dnf install -y /tmp/rpms/*.rpm \
+    && rm -rf /tmp/rpms \
+    && dnf clean all
+
 # ── Vendored Hackage closure, DERIVED FROM THE PEER'S OWN LOCKFILE ────────────
 # The header above says "the one-time Hackage/cabal dependency resolve ... needs
 # network at BUILD time". It described an intention: no such step existed, and

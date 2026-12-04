@@ -95,7 +95,7 @@ final class AddressFloorTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         try await body(client)
         await client.close()
         await server.stop()
@@ -123,7 +123,7 @@ final class AddressFloorTests: XCTestCase {
         let params = try Model.make(type: "primitive/any", fields: [("v", .uint(1))])
         let exec = try Wire.buildExecute(
             requestID: rid, uri: uri ?? "/" + local.peerID + "/system/validate/echo", operation: "echo",
-            params: params, author: x.identityHash, capability: c.hash)
+            params: params, author: x.identityHash, capability: c.hash, audience: local.peerID)
         let sig = try x.signatureEntity(target: badSignature ? params.hash : exec.hash)
         let inc: [BuiltEntity] = [sig, x.peerEntity, c, local.peerEntity, try local.signatureEntity(target: c.hash)]
         let env = try Wire.encodeEnvelope(root: exec, included: inc)
@@ -138,45 +138,42 @@ final class AddressFloorTests: XCTestCase {
         return answer(r)
     }
 
-    // MARK: fixtures — §4.7 connect through Peer.dispatch on one connection id
+    // MARK: fixtures — §4.7 connect through Peer.dispatch on one session
 
     final class Conn {
         let peer: Peer
         let connID = 21
-        var issued: [UInt8] = []
+        let binding = [UInt8](repeating: 0x4D, count: 32)
         init(_ peer: Peer) { self.peer = peer }
     }
 
-    func conn() async throws -> Conn { Conn(try await Peer(seed: seed)) }
-
-    func helloParams(_ peerID: String) throws -> BuiltEntity {
-        try Model.make(type: "system/protocol/connect/hello", fields: [
-            ("peer_id", .text(peerID)),
-            ("nonce", .bytes([UInt8](repeating: 3, count: 32))),
-            ("protocols", .array([.text("entity-core/1.0")])),
-            ("timestamp", .uint(1)),
-            ("hash_formats", .array([.text("ecfv1-sha256")])),
-            ("key_types", .array([.text("ed25519")])),
-        ])
+    func conn() async throws -> Conn {
+        let c = Conn(try await Peer(seed: seed))
+        await c.peer.openSession(c.connID, binding: c.binding, role: .responder)
+        return c
     }
 
     func connect(_ c: Conn, _ op: String, _ params: BuiltEntity, included: [BuiltEntity] = []) async throws -> (UInt64, String) {
         let exec = try Wire.buildExecute(requestID: "x-\(op)", uri: "system/protocol/connect", operation: op, params: params)
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))
-        let r = await c.peer.dispatch(env, connID: c.connID, outbound: nil).response
+        let res = await c.peer.dispatch(env, connID: c.connID, outbound: nil)
+        if res.endSession { return (0, "session ended, no frame") }
+        let r = res.response
         let st = r.entity.data.uintAt("status") ?? 0
-        if st == 200, let n = r.entity.data.mapValue("result")?.mapValue("data")?.bytesAt("nonce") { c.issued = n }
         return (st, st == 200 ? "" : (r.entity.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? ""))
     }
 
-    /// A SIGNED authenticate by `x` against the live nonce, with `peer_id` replaced.
-    func authenticate(_ c: Conn, peerID: String) async throws -> (UInt64, String) {
-        let fields: [(String, CBORValue)] = [
-            ("peer_id", .text(peerID)), ("public_key", .bytes(x.publicKey)),
-            ("key_type", .text("ed25519")), ("nonce", .bytes(c.issued)),
-        ]
-        let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: fields)
-        return try await connect(c, "authenticate", auth, included: [try x.signatureEntity(target: auth.hash), x.peerEntity])
+    /// An authenticate by `x` with `peer_id` replaced — its proof names that peer_id and is
+    /// signed by `x` when `signed`, absent otherwise.
+    func authenticate(_ c: Conn, peerID: String, signed: Bool = true) async throws -> (UInt64, String) {
+        let params = try authenticateParams(x, extra: [("peer_id", .text(peerID))])
+        let env = try Wire.decodeEnvelope(try authenticateEnvelope(x, binding: c.binding, requestID: "x-authenticate",
+                                                                   params: params, proofPeerID: peerID,
+                                                                   includeSignature: signed, includeProof: signed))
+        let res = await c.peer.dispatch(env, connID: c.connID, outbound: nil)
+        let r = res.response
+        let st = r.entity.data.uintAt("status") ?? 0
+        return (st, st == 200 ? "" : (r.entity.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? ""))
     }
 
     // MARK: - X-1 — a hex peer_pattern is `00` + 64 lowercase hex, on every home
@@ -248,14 +245,14 @@ final class AddressFloorTests: XCTestCase {
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
-    // PLANT X5p2 (X5e). This peer does NOT implement 0xFE (Ed25519 only).
-    func testX5eHelloAndAuthenticateStillRefuseFE() async throws {
+    // PLANT X5p2 (X5e). This peer does NOT implement 0xFE (Ed25519 only). (0.8.3.26: there is
+    // no `hello` request; the initiator's peer_id rides only in `authenticate`.)
+    func testX5eAuthenticateStillRefusesFE() async throws {
         var f: [String] = []
         let c = try await conn()
-        check(&f, "X5e", "hello.peer_id = FE", try await connect(c, "hello", try helloParams(fe)), (400, "unsupported_key_type"))
+        check(&f, "X5e", "signed authenticate.peer_id = FE", try await authenticate(c, peerID: fe), (400, "unsupported_key_type"))
         let c2 = try await conn()
-        check(&f, "X5e", "hello canonical (antecedent)", try await connect(c2, "hello", try helloParams(x.peerID)), (200, ""))
-        check(&f, "X5e", "signed authenticate.peer_id = FE", try await authenticate(c2, peerID: fe), (400, "unsupported_key_type"))
+        check(&f, "X5e", "signed authenticate canonical (antecedent)", try await authenticate(c2, peerID: x.peerID), (200, ""))
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
@@ -269,10 +266,10 @@ final class AddressFloorTests: XCTestCase {
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
-    // MARK: - X-6 — a wrong-length peer_id decodes; at hello it is step 7
+    // MARK: - X-6 — a wrong-length peer_id decodes; at authenticate it is step 7
 
     // PLANT X6p (X6a red; X6c stays green).
-    func testX6WrongLengthPeerIDAtHelloIsStepSeven() async throws {
+    func testX6WrongLengthPeerIDAtAuthenticateIsStepSeven() async throws {
         var f: [String] = []
         let rows: [(String, String, String, (UInt64, String))] = [
             ("X6a", "Base58(01 00 ‖ 33 B)", ed25519Long, (400, "unsupported_key_type")),
@@ -284,23 +281,22 @@ final class AddressFloorTests: XCTestCase {
         ]
         for (id, what, p, want) in rows {
             let c = try await conn()
-            check(&f, id, "hello.peer_id \(what)", try await connect(c, "hello", try helloParams(p)), want)
+            check(&f, id, "authenticate.peer_id \(what)", try await authenticate(c, peerID: p), want)
         }
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
-    // Authenticate carries a peer_id: a signed one with a wrong digest length is §4.6 step 3's
-    // place, 400 unsupported_key_type (never 400 invalid_request, never 401 identity_mismatch).
+    // A form §1.5 does not admit is ordered with the key types (§4.7 step 7, 0.8.3.26), so it
+    // is refused AHEAD of §4.6 steps 1–3: an authenticate with no proof and no signature is
+    // still 400 unsupported_key_type (never 401 authentication_failed, never identity_mismatch).
     func testX6eAuthenticateWrongLengthIsUnsupportedKeyType() async throws {
         var f: [String] = []
         for (what, p) in [("Base58(01 00 ‖ 33 B)", ed25519Long), ("Base58(01 00 ‖ 31 B)", ed25519Short)] {
             let c = try await conn()
-            check(&f, "X6e", "hello canonical (antecedent)", try await connect(c, "hello", try helloParams(x.peerID)), (200, ""))
-            check(&f, "X6e", "signed authenticate.peer_id \(what)", try await authenticate(c, peerID: p), (400, "unsupported_key_type"))
+            check(&f, "X6e", "unsigned authenticate.peer_id \(what)", try await authenticate(c, peerID: p, signed: false), (400, "unsupported_key_type"))
         }
         let c = try await conn()
-        _ = try await connect(c, "hello", try helloParams(x.peerID))
-        check(&f, "X6e", "signed authenticate canonical (control)", try await authenticate(c, peerID: x.peerID), (200, ""))
+        check(&f, "X6e", "unsigned authenticate canonical (control: step 1)", try await authenticate(c, peerID: x.peerID, signed: false), (401, "authentication_failed"))
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
@@ -356,20 +352,23 @@ final class AddressFloorTests: XCTestCase {
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 
-    // MARK: - X-3 (verify) and X-10 — before the handshake; the generic code at 401/409
+    // MARK: - X-3 and X-10 — before establishment; the connect state refusals
 
+    // 0.8.3.26 §4.2: before establishment anything but `authenticate` ends the session with no
+    // frame (X3a answered 401 authentication_failed until this round). After establishment a
+    // `hello` is an unimplemented connect operation (501, §4.7 step 2) and a second
+    // `authenticate` is 409 connection_already_established (step 3).
     func testX3aRelativeOwnNamespaceBeforeHandshakeAndX10Spellings() async throws {
         var f: [String] = []
         let c = try await conn()
         let exec = try Wire.buildExecute(requestID: "x3a", uri: "system/tree", operation: "get",
                                          params: try Model.make(type: "system/tree/get-request", fields: []))
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec))
-        let r = await c.peer.dispatch(env, connID: c.connID, outbound: nil).response
-        let got = (r.entity.data.uintAt("status") ?? 0, r.entity.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? "")
-        check(&f, "X3a", "pre-handshake RELATIVE own-namespace EXECUTE (X-10: generic 401)", got, (401, "authentication_failed"))
-        // X-10, 409: the connect state refusals carry §4.7's more-specific codes (kept).
-        check(&f, "X10", "hello (antecedent)", try await connect(c, "hello", try helloParams(x.peerID)), (200, ""))
-        check(&f, "X10", "second hello, half-open (409 more-specific)", try await connect(c, "hello", try helloParams(x.peerID)), (409, "connection_sequence_error"))
+        let res = await c.peer.dispatch(env, connID: c.connID, outbound: nil)
+        check(&f, "X3a", "pre-establishment RELATIVE own-namespace EXECUTE ends the session, no frame", res.endSession, true)
+        check(&f, "X10", "authenticate (antecedent)", try await authenticate(c, peerID: x.peerID), (200, ""))
+        check(&f, "X10", "hello after establishment (501, step 2)", try await connect(c, "hello", try Model.emptyParams()), (501, "unsupported_operation"))
+        check(&f, "X10", "second authenticate (409, step 3)", try await authenticate(c, peerID: x.peerID), (409, "connection_already_established"))
         XCTAssertTrue(f.isEmpty, f.joined(separator: "\n"))
     }
 

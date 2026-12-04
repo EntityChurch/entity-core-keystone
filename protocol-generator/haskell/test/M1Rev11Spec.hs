@@ -23,7 +23,6 @@
 module M1Rev11Spec (spec) where
 
 import qualified Data.ByteString as BS
-import Data.IORef (readIORef)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Word (Word64, Word8)
@@ -32,7 +31,7 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), dispatch, handshakeMint, newConn)
+import EntityCore.Peer (Peer (..), handshakeMint, newConn)
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
 import PeerHarness
@@ -92,33 +91,7 @@ policyEntry pp grants ttl =
 handshakeTok :: H -> Identity -> IO Entity
 handshakeTok h who = do
   conn <- newConn
-  let run :: Text -> Entity -> [Entity] -> IO Envelope
-      run op params extra = do
-        let exec = makeExecute ("c-" <> op) "system/protocol/connect" op params Nothing (idIdentityHash who) (Just BS.empty)
-            inc = (idIdentityHash who, idPeerEntity who) : [(entHash e, e) | e <- extra]
-        Just env <- dispatch (hPeer h) conn (Envelope exec inc)
-        pure env
-      hello =
-        makeEntity "system/protocol/connect/hello" $
-          VMap
-            [ (VText "peer_id", VText (idPeerId who))
-            , (VText "nonce", VBytes (BS.replicate 32 7))
-            , (VText "protocols", VArray [VText "entity-core/1.0"])
-            , (VText "timestamp", VUInt 1)
-            , (VText "hash_formats", VArray [VText "ecfv1-sha256"])
-            , (VText "key_types", VArray [VText "ed25519"])
-            ]
-  _ <- run "hello" hello []
-  nonce <- maybe BS.empty id <$> readIORef (connIssuedNonce conn)
-  let auth =
-        makeEntity "system/protocol/connect/authenticate" $
-          VMap
-            [ (VText "peer_id", VText (idPeerId who))
-            , (VText "public_key", VBytes (idPublicKey who))
-            , (VText "key_type", VText "ed25519")
-            , (VText "nonce", VBytes nonce)
-            ]
-  env <- run "authenticate" auth [signEntity who auth]
+  env <- handshakeEnv (hPeer h) conn who
   case [e | (_, e) <- envIncluded env, entType e == "system/capability/token"] of
     [t] -> pure t
     _ -> error "authenticate: expected exactly one minted token"
@@ -152,7 +125,7 @@ callBare h by cap extra rel op params = do
       included =
         [(idIdentityHash by, idPeerEntity by), (entHash execSig, execSig), (entHash cap, cap)]
           ++ [(entHash e, e) | e <- extra]
-  menv <- dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
+  menv <- dispatchAuthored (hPeer h) (Envelope exec included)
   pure $ case menv of
     Nothing -> Reply (-1) Nothing Nothing
     Just env ->
@@ -185,7 +158,7 @@ requestMint h grants ttl = do
       included =
         [ (idIdentityHash cl, idPeerEntity cl), (entHash execSig, execSig), (entHash cap, cap), (entHash capSig, capSig)
         , (idIdentityHash (hOwner h), idPeerEntity (hOwner h)) ]
-  Just env <- dispatch (hPeer h) (hAuthConn h) (Envelope exec included)
+  Just env <- dispatchAuthored (hPeer h) (Envelope exec included)
   let st = maybe (-1) fromIntegral (uintField (envRoot env) "status")
       res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
       toks = [e | (_, e) <- envIncluded env, entType e == "system/capability/token"]

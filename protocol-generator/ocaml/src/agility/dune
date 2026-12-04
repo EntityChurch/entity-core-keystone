@@ -2,8 +2,8 @@
 ; v7.67). Ed25519 + SHA-256 + SHA-384 are native (in entitycore_codec / digestif);
 ; Ed448 (key_type 0x02) is sourced from libentitycore_codec over the C-ABI v1.1
 ; (A-OC-002 hybrid: no conformant native OCaml Ed448). This is a SEPARATE library
-; from the core peer so the shipped Ed25519+SHA-256 peer stays self-contained and
-; FFI-free; consumers that need the agility higher bar link this and the .so.
+; from the core peer; consumers that need the agility higher bar link this. (The
+; core peer itself links libentitycore_codec for the session since core 0.8.3.26.)
 ;
 ; Link/runtime: the build resolves -lentitycore_codec via LIBRARY_PATH and loads
 ; it via LD_LIBRARY_PATH (both set by run-agility.sh, pointing at the prebuilt

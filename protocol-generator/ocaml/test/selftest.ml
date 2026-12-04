@@ -152,17 +152,19 @@ let () =
      by request_id; the "remote" end echoes a 200 for the outbound request. Proves the
      §6.11 reentry primitive end-to-end (write request → reader routes correlated
      response → outbound unblocks) — the machinery the handler-facing closure rides. *)
-  let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let a, b = Sess.pair () in
   let io = Transport.make_io a in
-  let _reader : Thread.t = Thread.create (fun () -> Transport.read_loop io ~on_execute:(fun _ -> ())) () in
+  let _reader : Thread.t = Thread.create (fun () -> ignore (Transport.read_loop io ~on_execute:(fun _ -> ()))) () in
   let _remote : Thread.t =
     Thread.create
       (fun () ->
-        let payload = Wire.read_frame b in
-        let env = Wire.envelope_of_frame payload in
-        let rid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
-        let resp = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params in
-        Wire.write_frame b (Wire.frame_of_envelope { Model.root = resp; included = [] }))
+        match Session.read_frame b with
+        | `Frame payload ->
+            let env = Wire.envelope_of_frame payload in
+            let rid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
+            let resp = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params in
+            Session.write_frame b (Wire.frame_of_envelope { Model.root = resp; included = [] })
+        | _ -> ())
       ()
   in
   let zero33 = String.make 33 '\000' in
@@ -178,8 +180,8 @@ let () =
          && (match Model.uint_field env.Model.root "status" with Some 200L -> true | _ -> false)
      | None -> false);
   Transport.close_io io;
-  (try Unix.close a with _ -> ());
-  (try Unix.close b with _ -> ());
+  Session.close_transport a;
+  Session.close_transport b;
 
   (* ── §7a conformance handlers (the system/validate namespace) — GUIDE-CONFORMANCE §7a ──
      echo (resolve→dispatch, closes A-011) + dispatch-outbound (reentry origination,
@@ -611,40 +613,33 @@ let () =
     (Wire.pre_admission_refusal (Model.Bad_entity "x") = (400, "invalid_request"));
   check "pre-admission: an oversize frame is 413 payload_too_large"
     (Wire.pre_admission_refusal Wire.Frame_too_large = (413, "payload_too_large"));
-  (* §4.11's framing arm is owed a coded frame; an ordinary close is NOT a refusal
-     of anything and there is nobody left to answer. *)
-  check "framing refusal: oversize is owed a frame" (Wire.is_framing_refusal Wire.Frame_too_large);
-  check "framing refusal: truncation is owed a frame" (Wire.is_framing_refusal Wire.Truncated_frame);
-  check "framing refusal: a clean close is NOT" (not (Wire.is_framing_refusal Wire.Closed));
-
-  (* ...AND THE CLASSIFICATION HAS TO HAPPEN AT THE READ, WHICH THE THREE CHECKS
-     ABOVE CANNOT SEE. They are pure functions of an exception VALUE: they stay
-     green while [read_frame] raises the WRONG one. §4.11's whole distinction —
-     "a clean close at a frame BOUNDARY is an ordinary hangup and is owed nothing;
-     a stream that ends mid-frame is a REFUSAL and is owed a coded frame" — can
-     only be made where the frame boundary is known, so it is driven here over a
-     real socketpair. A test that never executes the site it is about is the
-     never-executed-guard class wearing a green tick. *)
-  let read_after ?(shutdown_write = true) (bytes_sent : string) : exn option =
-    let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-    if String.length bytes_sent > 0 then
-      ignore (Unix.write_substring b bytes_sent 0 (String.length bytes_sent));
-    if shutdown_write then Unix.shutdown b Unix.SHUTDOWN_SEND;
-    let r = try ignore (Wire.read_frame a); None with e -> Some e in
-    (try Unix.close a with _ -> ()); (try Unix.close b with _ -> ());
-    r in
-  check "read_frame: a clean close AT A BOUNDARY is Closed, not a refusal"
-    (read_after "" = Some Wire.Closed);
-  check "read_frame: a PARTIAL length prefix is Truncated_frame"
-    (read_after "\x00\x00" = Some Wire.Truncated_frame);
-  check "read_frame: a prefix declaring more than arrives is Truncated_frame"
-    (read_after "\x00\x00\x00\x64ab" = Some Wire.Truncated_frame);
-  (* The body arm is the one an [off = 0] inference gets wrong: the prefix has
-     been consumed, so ZERO body bytes is still a truncation and not a boundary. *)
-  check "read_frame: a prefix with NO body at all is still Truncated_frame"
-    (read_after "\x00\x00\x00\x64" = Some Wire.Truncated_frame);
-  check "read_frame: an over-max length prefix is Frame_too_large"
-    (read_after "\xff\xff\xff\xff" = Some Wire.Frame_too_large);
+  (* The frame boundary inside a session (§4.0): a CLOSE at a boundary is the other
+     end's close; a CLOSE while a frame is incomplete is "not on a frame boundary" and
+     malformed (the session ends with no byte); a transport that ends without CLOSE is
+     truncated. Driven over a real session pair, where the boundary is known. *)
+  let read_after ?(close = true) (bytes_sent : string) =
+    let a, b = Sess.pair () in
+    if String.length bytes_sent > 0 then Session.send_data b bytes_sent;
+    if close then Session.send_close b else (try Unix.shutdown b.Session.fd Unix.SHUTDOWN_SEND with _ -> ());
+    let r =
+      match Session.read_frame a with
+      | `Close -> `Close
+      | `Frame _ -> `Frame
+      | `Oversize n -> `Oversize n
+      | exception Session.Abort _ -> `Abort
+      | exception Session.Ended -> `Ended
+    in
+    Session.close_transport a; Session.close_transport b;
+    r
+  in
+  check "read_frame: a CLOSE AT A BOUNDARY is the other end's close" (read_after "" = `Close);
+  check "read_frame: a CLOSE after a PARTIAL length prefix is malformed (no byte)" (read_after "\x00\x00" = `Abort);
+  check "read_frame: a CLOSE after a prefix declaring more than arrived is malformed"
+    (read_after "\x00\x00\x00\x64ab" = `Abort);
+  check "read_frame: a CLOSE after a prefix with NO body at all is malformed" (read_after "\x00\x00\x00\x64" = `Abort);
+  check "read_frame: an over-max length prefix is answered as oversize" (read_after "\xff\xff\xff\xff" = `Oversize 0xffffffff);
+  check "read_frame: the transport ending mid-frame with no CLOSE is truncated"
+    (read_after ~close:false "\x00\x00\x00\x64ab" = `Ended);
 
   (* ── SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 (tier M1): R-c, R-a, R-d, R-e, R-b ──
      The 0.8.3.x rules have NO oracle check; these are their only gate. *)
@@ -674,6 +669,8 @@ let () =
   M1_sweep23.r_v ~check;
   M1_sweep23.r_x_codec ~check;
   M1_rx.r_x_wire ~check;
+  (* Core 0.8.3.26 §4: the encrypted session (test/m1_session.ml). *)
+  M1_session.run ~check;
   M1_sweep23.tranche_a ~check;
   (* SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1 (2026-10-03): the post-0.8.3.23
      proposal, draft rev 1 -- Q-7, Q-3, Q-1 (re-confirmed), Q-2, Q-5, Q-6, Q-8. *)
@@ -874,8 +871,11 @@ let () =
      1499 = 1493 + 6 (2026-10-13, section 4.4 0.8.3.26; test/m1_rev15.ml R1L): a dead
      matched entry's handshake token takes its ttl_ms, never its expires_at.
      Red first: "selftest: 1 of 1499 FAILED".
+     1624 = 1499 + 122 + 5 - 2 (2026-10-13, core 0.8.3.26 section 4, the encrypted session):
+     test/m1_session.ml 122; R-f′ 33 -> 38; the 8 plaintext framing rows -> 6 at the
+     session's frame boundary. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1499 in
+  let floor = 1624 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

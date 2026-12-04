@@ -56,8 +56,10 @@ PROJ=/work/protocol-generator/go
 cd "$PROJ/src"
 
 if [ "${NOBUILD:-0}" != "1" ]; then
-  # stdlib-only core peer; go.sum empty; builds offline (CGO off — no race here).
-  CGO_ENABLED=0 go build -o /tmp/go-host ./cmd/host
+  # go.sum empty; builds offline. CGO on: the §4.0 session is the codec C-ABI's
+  # session.c over a static libsodium (containers/go). Built WITHOUT -tags ecseeds,
+  # so the seeded test constructor is not in the binary.
+  CGO_ENABLED=1 go build -o /tmp/go-host ./cmd/host
 fi
 HOST_BIN=/tmp/go-host
 

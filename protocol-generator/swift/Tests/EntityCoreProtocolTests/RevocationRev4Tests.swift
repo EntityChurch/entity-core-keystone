@@ -98,8 +98,10 @@ final class RevocationRev4Tests: XCTestCase {
     func send(_ peer: Peer, by: Identity, uri: String, op: String, params: BuiltEntity,
               capability: [UInt8], included: [BuiltEntity], targets: [String]? = nil,
               rid: String = "r4") async throws -> (UInt64?, String?) {
+        let aud = await peer.localPeerID
         let exec = try Wire.buildExecute(requestID: rid, uri: uri, operation: op, params: params,
-                                         author: by.identityHash, capability: capability, resourceTargets: targets)
+                                         author: by.identityHash, capability: capability, resourceTargets: targets,
+                                         audience: aud)
         var seen = Set<HashKey>()
         let inc = ([try by.signatureEntity(target: exec.hash), by.peerEntity] + included)
             .filter { seen.insert(HashKey($0.hash)).inserted }

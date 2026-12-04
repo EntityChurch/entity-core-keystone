@@ -139,75 +139,68 @@ final class OneFormTests: XCTestCase {
         }
     }
 
-    // MARK: - (1) / (1b) the handshake
+    // MARK: - (1) / (1b) the handshake (0.8.3.26: the initiator's peer_id rides in `authenticate`)
 
     struct Hs {
         let p: Peer
-        var issued: [UInt8] = []
         let connID = 21
+        let binding = [UInt8](repeating: 0x2E, count: 32)
     }
 
-    func helloParams(_ peerID: String, set: [String: CBORValue] = [:]) throws -> BuiltEntity {
-        let fields: [(String, CBORValue)] = [
-            ("peer_id", .text(peerID)), ("nonce", .bytes([UInt8](repeating: 3, count: 32))),
-            ("protocols", .array([.text("entity-core/1.0")])), ("timestamp", .uint(1)),
-            ("hash_formats", .array([.text("ecfv1-sha256")])), ("key_types", .array([.text("ed25519")])),
-        ]
-        return try Model.make(type: "system/protocol/connect/hello", fields: fields.map { ($0.0, set[$0.0] ?? $0.1) })
+    func hs() async throws -> Hs {
+        let h = Hs(p: try await peer())
+        await h.p.openSession(h.connID, binding: h.binding, role: .responder)
+        return h
     }
 
-    func run(_ h: inout Hs, _ op: String, _ params: BuiltEntity, included: [BuiltEntity] = []) async throws -> (UInt64?, String?) {
-        let exec = try Wire.buildExecute(requestID: "ru", uri: "system/protocol/connect", operation: op, params: params)
-        let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: included))
+    /// `authenticate` by `x` claiming `peerID` (its proof names it), `set` overriding members;
+    /// the proof and its signature carried only when `sign`.
+    func authenticate(_ h: Hs, peerID: String, sign: Bool, set: [(String, CBORValue)] = []) async throws -> (UInt64?, String?) {
+        let params = try authenticateParams(x, extra: [("peer_id", .text(peerID))] + set)
+        let env = try Wire.decodeEnvelope(try authenticateEnvelope(x, binding: h.binding, requestID: "ru", params: params,
+                                                                   proofPeerID: peerID, includeSignature: sign,
+                                                                   includeProof: sign))
         let r = await h.p.dispatch(env, connID: h.connID, outbound: nil).response.entity.data
         let st = r.uintAt("status")
-        if st == 200, let n = r.mapValue("result")?.mapValue("data")?.bytesAt("nonce") { h.issued = n }
         return (st, st == 200 ? nil : r.mapValue("result")?.mapValue("data")?.textAt("code"))
     }
 
-    func authenticate(_ h: inout Hs, peerID: String, sign: Bool) async throws -> (UInt64?, String?) {
-        let auth = try Model.make(type: "system/protocol/connect/authenticate", fields: [
-            ("peer_id", .text(peerID)), ("public_key", .bytes(x.publicKey)),
-            ("key_type", .text("ed25519")), ("nonce", .bytes(h.issued)),
-        ])
-        var inc: [BuiltEntity] = [x.peerEntity]
-        if sign { inc.append(try x.signatureEntity(target: auth.hash)) }
-        return try await run(&h, "authenticate", auth, included: inc)
-    }
-
-    // (1) PLANT U1.
+    // (1) PLANT U1. A SHA-256-form peer_id in the initiator's declaration is §4.7 step 7.
     func testRuHelloSha256FormIsUnsupportedKeyType() async throws {
-        var h = Hs(p: try await peer())
-        let r = try await run(&h, "hello", try helloParams(sha(x)))
-        XCTAssertEqual(r.0, 400, "hello with an Ed25519 SHA-256-form peer_id: \(r.1 ?? "")")
+        let h = try await hs()
+        let r = try await authenticate(h, peerID: sha(x), sign: true)
+        XCTAssertEqual(r.0, 400, "authenticate with an Ed25519 SHA-256-form peer_id: \(r.1 ?? "")")
         XCTAssertEqual(r.1, "unsupported_key_type")
-        let s = await h.p.session(h.connID).helloReceived
-        XCTAssertFalse(s, "a refused hello was recorded as answered")
+        let est = await h.p.session(h.connID).established
+        XCTAssertFalse(est, "a refused authenticate established the session")
     }
 
-    // (1) ordered at step 7: a hello that ALSO fails step 6 answers step 6.
+    // (1) ordered at step 7: a declaration that ALSO fails step 6 answers step 6.
     func testRuHelloSha256FormIsStepSeven() async throws {
-        var h = Hs(p: try await peer())
-        let r = try await run(&h, "hello", try helloParams(sha(x), set: ["hash_formats": .array([.text("ecfv1-sha384")])]))
+        let h = try await hs()
+        let r = try await authenticate(h, peerID: sha(x), sign: true,
+                                       set: [("hash_formats", .array([.text("ecfv1-sha384")]))])
         XCTAssertEqual(r.0, 400)
         XCTAssertEqual(r.1, "incompatible_hash_format", "SHA-256-form peer_id AND no common hash format")
     }
 
-    // (1b) at §4.6 step 3's place: after the signature, never 401, never 200. Antecedent:
-    // unsigned, the same input is refused at step 2 first.
+    // (1b) INVERTED by 0.8.3.26: a form §1.5 does not admit "never reaches" §4.6 step 3 and is
+    // ordered with the key types (§4.7 step 7) — AHEAD of the proof steps, so it is 400
+    // unsupported_key_type signed or not (the unsigned arm was 401 authentication_failed).
     func testRuAuthenticateSha256FormIsUnsupportedKeyType() async throws {
-        var h = Hs(p: try await peer())
-        _ = try await run(&h, "hello", try helloParams(x.peerID))
-        let r = try await authenticate(&h, peerID: sha(x), sign: true)
+        let h = try await hs()
+        let r = try await authenticate(h, peerID: sha(x), sign: true)
         XCTAssertEqual(r.0, 400, "signed authenticate, SHA-256-form peer_id: \(r.1 ?? "")")
         XCTAssertEqual(r.1, "unsupported_key_type")
         let est = await h.p.session(h.connID).established
-        XCTAssertFalse(est, "the connection was established")
-        var g = Hs(p: try await peer())
-        _ = try await run(&g, "hello", try helloParams(x.peerID))
-        let u = try await authenticate(&g, peerID: sha(x), sign: false)
-        XCTAssertEqual(u.0, 401, "UNSIGNED authenticate, SHA-256-form peer_id")
-        XCTAssertEqual(u.1, "authentication_failed")
+        XCTAssertFalse(est, "the session was established")
+        let g = try await hs()
+        let u = try await authenticate(g, peerID: sha(x), sign: false)
+        XCTAssertEqual(u.0, 400, "UNSIGNED authenticate, SHA-256-form peer_id")
+        XCTAssertEqual(u.1, "unsupported_key_type")
+        let c = try await hs()
+        let ok = try await authenticate(c, peerID: x.peerID, sign: true)
+        XCTAssertEqual(ok.0, 200, "ANTECEDENT: the canonical id, signed")
     }
 
     // MARK: - (2)–(5), (8) the `peers` match
@@ -314,7 +307,8 @@ final class OneFormTests: XCTestCase {
             let exec = try Wire.buildExecute(
                 requestID: "ru-\(peersSpelling)", uri: "/" + local.peerID + "/system/tree", operation: "get",
                 params: try Model.make(type: "system/tree/get-request", fields: []),
-                author: client.identityHash, capability: cap.hash, resourceTargets: ["public/thing"])
+                author: client.identityHash, capability: cap.hash, resourceTargets: ["public/thing"],
+                audience: local.peerID)
             let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
                 try client.signatureEntity(target: exec.hash), client.peerEntity, cap,
                 try local.signatureEntity(target: cap.hash), local.peerEntity]))
@@ -448,7 +442,7 @@ final class OneFormTests: XCTestCase {
         await server.start()
         let port = await server.port
         let me = x
-        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, identity: me) }
+        let client = try await bounded(10, "handshake") { try await PeerClient.connect(to: port, expecting: await responder.localPeerID, identity: me) }
         let params = try Model.make(type: "system/tree/get-request", fields: [])
         let shaURI = "/" + sha(local) + "/system/tree", canonURI = "/" + local.peerID + "/system/tree"
         let bad = try await bounded(10, "execute sha uri") {
