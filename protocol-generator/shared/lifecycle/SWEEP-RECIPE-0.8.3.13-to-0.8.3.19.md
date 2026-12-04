@@ -263,6 +263,13 @@ records SITES here.
 
 ## Done means
 
+✅ **MET on tier M1, 2026-10-01.** Every rule landed on go, haskell, lean, ocaml and swift, each with its own unit gate
+and planted defects. cand3 measured `797 · 347P/336W/0F/114S` on all five. `tools/oracle-pin.env` was re-pinned to that
+set, M1's tracked reports were re-measured there, and M1's `spec_pin` is `0.8.3.20`. The re-pin census also caught
+`F92` (an outbound request_id race on go, haskell and lean), fixed before the pin landed. **Owed to the lower tiers:**
+this recipe, plus a read of their request_id allocation (`F92`), before any of them moves to the new set.
+
+
 Pinned: 0 moved of 778 **for every rule except R-f′**. Candidate (cand3, go `765b37a`, `check_set_digest`
 `7eeafd21…`): **797 · 0F** on all five. ⚠ **R-f′ MOVES THREE PINNED CHECKS, BY DESIGN** (measured on go
 2026-10-01): `connect_unknown_operation{,_established}` (the pinned oracle still asserts the pre-`.10` `400`) and

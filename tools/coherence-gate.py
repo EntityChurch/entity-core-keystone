@@ -87,6 +87,7 @@ A gate that made anyone feel the walk was covered would be worse than no gate.
 Exit 0 clean, 1 on any gating failure.  `--self-test` runs the regression suite.
 """
 
+import hashlib
 import json
 import pathlib
 import re
@@ -325,19 +326,31 @@ def pin_facts():
             r"^retired_core_executed_check_set_digest\w*\s*=\s*([0-9a-f]{64})", env, re.M
         )
     }
-    # The current TOTAL is not a field — it is a property of the committed reports, which
-    # check-set-gate has already proved are all at the pinned digest. Deriving it from them
-    # rather than from a hand-typed number is the same discipline this check enforces.
+    # The current TOTAL is not a field — it is a property of the committed reports AT THE
+    # CURRENT DIGEST. Deriving it from them rather than from a hand-typed number is the same
+    # discipline this check enforces.
+    #
+    # Only the reports at the current digest count. This read "every committed report" on
+    # the premise that check-set-gate had proved they were all at the pin. Under the tier
+    # policy that premise is false BY DESIGN after a re-pin: M1 moves, the lower tiers stay
+    # at a retired digest, and check-set-gate reports them as disclosed debt. Measured
+    # 2026-10-01, the first re-pin since the policy turned on: 5 reports at 797, 41 at 778,
+    # and this gate refused the tree for it.
     totals = set()
     for d in sorted((REPO / "protocol-generator").iterdir()):
         f = d / "status" / "CONFORMANCE-REPORT.json"
         if f.is_file():
             try:
-                totals.add(json.loads(f.read_text(encoding="utf-8"))["summary"]["total"])
+                doc = json.loads(f.read_text(encoding="utf-8"))
+                names = sorted(f'{c["category"]}/{c["name"]}' for c in doc.get("checks", []))
+                if hashlib.sha256("\n".join(names).encode()).hexdigest() != cur.group(1):
+                    continue
+                totals.add(doc["summary"]["total"])
             except (OSError, ValueError, KeyError):
                 pass
     if len(totals) != 1:
-        raise SystemExit(f"coherence-gate: committed reports disagree on total: {sorted(totals)}")
+        raise SystemExit("coherence-gate: committed reports AT THE CURRENT DIGEST disagree on "
+                         f"total, or there are none: {sorted(totals)}")
     return cur.group(1)[:8], totals.pop(), retired
 
 

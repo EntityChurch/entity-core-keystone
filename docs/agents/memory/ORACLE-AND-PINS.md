@@ -53,7 +53,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - **A score is only a score if every peer was measured on the same checks — and that is now
   ENFORCED, not assumed.** `tools/check-set-gate.py` requires every report in a census to have
   executed the identical check set, pinned as `core_executed_check_set_digest` in
-  `tools/oracle-pin.env` (**`7aa6f3de…` = 778 checks @ `78db4a9`**; the retired values are recorded
+  `tools/oracle-pin.env` (**`b210e9b3…` = 797 checks @ `765b37a`**, re-pinned 2026-10-01 — the then-current `7aa6f3de…` = 778 checks @ `78db4a9` is retired, and the lower tiers stay there by policy; the retired values are recorded
   as `retired_core_executed_check_set_digest*` in that same file — **no two are comparable, so never
   diff a row across a re-pin**. This sentence itself named the 755-check set as current for three
   flips; `coherence-gate` check 6 now gates the class and found it here), and hard-fails on any
@@ -328,7 +328,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 - **A CANDIDATE ORACLE CAN MAKE THE DOCUMENTED ENTRY POINT REPORT `FAIL` — AND EXIT NON-ZERO — ON A
   PEER THAT IS 0-FAIL, INCLUDING THE REFERENCE PEER.** Candidate (2026-09-08, and it is a re-pin
-  blocker rather than a peer defect). At go `78db4a9` (778 executed) `connectivity/
+  blocker rather than a peer defect). At go `78db4a9` (778 executed, then-current) `connectivity/
   connect_ping_before_hello` SKIPs on any peer that does not serve the NETWORK-extension `ping`,
   and that skip is **not** in the §9.0 profile carve-out: the run prints `106 skip(s)
   auto-allowlisted … 1 skip(s) count as FAIL` and ends `Result: FAIL (un-allowlisted skips)` with

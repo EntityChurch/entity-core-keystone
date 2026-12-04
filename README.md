@@ -159,7 +159,7 @@ architecture, never patched here. They are gitignored local tools, not committed
   **`--profile core` is the gating profile.**
 
 Every published number is **anchored on a content digest with its full breakdown** — the `go` peer
-reads `778 · 0F — 335P/336W/0F/107S @ 7aa6f3de…` — never a bare percentage, and never a commit hash ([ADR-0012]
+reads `797 · 0F — 347P/336W/0F/114S @ b210e9b3…` — never a bare percentage, and never a commit hash ([ADR-0012]
 Amendment 1: published commits are authored fresh at the release boundary, so a hash from our
 internal history resolves for no outside reader, while a digest of the oracle's own check set
 survives it — `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set). A skip counts as a failure. A peer measured on a different set of
@@ -233,19 +233,22 @@ target, not a normative pin, and says so in its own changelog.
 
 ## Conformance state, honestly
 
-The whole cohort is measured at **one** pin — the 778-check set `7aa6f3de…`, against the spec
-snapshot the **oracle** is built from, `v0.8.2.11` — with every row a fresh measurement at that pin:
+The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
+797-check set `b210e9b3…`, against the oracle's spec snapshot `v0.8.3.19` (2026-10-01), and the other
+41 at the retired 778-check set `7aa6f3de…`, against `v0.8.2.11` (2026-09-08). Every row is a fresh
+measurement at the pin it names, and no row is compared across the two:
 
 > **Two pins move independently here, and a reader outside this repo cannot tell them apart from a
-> version string alone.** `v0.8.2.11` is the snapshot the *conformance oracle* measures against;
+> version string alone.** `v0.8.3.19` (M1) and `v0.8.2.11` (the rest) are what the *conformance oracle* measures against;
 > `tools/peer-tiers.tsv`'s `spec_pin` column is the revision each peer's *source* has been swept to,
 > currently `0.8.2.25`. A peer can implement a rule the pinned oracle has no vector for — that is
 > most of what the `0.8.2.x` arc has been — so the source pin runs ahead of the measurement pin by
 > design, and a conformance number is only ever a claim about the second one.
 
-- **All 46 peers pass `--profile core` 0-FAIL** (2026-09-08, re-measured at the 778-check set).
-  Tiers M1 (5/5), M2 (8/8), M3 (13/13), probes 18/18, exploratory 2/2 — every peer in the tree,
-  with no exclusions, and every committed per-peer report at the same pin the matrix publishes.
+- **All 46 peers pass `--profile core` 0-FAIL**, each at the pin its row names: tier M1 (5/5) at the
+  797-check set (2026-10-01), and M2 (8/8), M3 (13/13), probes 18/18 and exploratory 2/2 at the
+  778-check set (2026-09-08). Every peer in the tree, with no exclusions, and every committed per-peer
+  report at the same pin the matrix publishes for it.
 - **The 756th check — added at the pin two flips before this one — was a privilege escalation, and
   five peers were live to it.** An inbound EXECUTE
   naming *another* peer's namespace must be refused on the address, before any handler is resolved

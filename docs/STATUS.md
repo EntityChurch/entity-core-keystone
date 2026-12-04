@@ -170,7 +170,7 @@ there.
 ⚠ **The screen that separates swept from unswept is one grep, and it is clean: `reentry_granters`
 (§7a.1's plural carrier, a wire field name) is present in all 26 swept peers and absent in all 20
 unswept.** For the three delegating peers it lives in the parent, which is the inheritance claim
-stated precisely. **The rule's own behaviour is NOT visible to the pinned 778-check set** — §6.8 says
+stated precisely. **The rule's own behaviour is NOT visible to the then-current 778-check set** — §6.8 says
 the confused-deputy defect is invisible on the wire, and `arc-probe` files the PD-2 arm under
 `notDriven` — so a green census proves *no regression*, never *the rule landed*. The discriminating
 vector is a valid credential presented to a handler whose own grant does not cover the request, and
@@ -484,7 +484,7 @@ addition is that one commit.
 ### The closing claim is three ROSTER RUNS, not a sum of tranche reports
 
 **Conformance — `tools/run-cohort-census.sh`, all 46, one at a time (`CONCURRENCY` stays 1).**
-46 of 46 conforming at the pinned 778-check set, every peer on the identical check set, report-age
+46 of 46 conforming at the then-current 778-check set, every peer on the identical check set, report-age
 span **0.315 h**, report set asserted equal to the roster (none missing, none extra), every report
 content-checked for the row being counted, **no `budget_exhausted` anywhere**, and every denominator
 asserted non-zero (46 of 46). Compared per-check against all 46 committed reports: **1 of 35 788
@@ -574,7 +574,7 @@ the `fortran` sweep). It is quiet now.
 **What IS true, and it is 44 peers rather than 46.** The spec had moved fourteen revisions under a
 cohort pinned at `v0.8.2.11`; the peers were brought forward a tranche at a time and the last nine
 — `asm-arm64` `asm-x86_64` `riscv64` `wasm-wat` `cobol` `forth` `oz` `pd` `smalltalk` — landed on
-2026-09-15. **The oracle pin did NOT move**: every row is still measured on the 778-check set
+2026-09-15. **The oracle pin did NOT move**: every row was still measured on the then-current 778-check set
 `7aa6f3de…`, so the numbers stay comparable with each other and with the pre-sweep tree. **All 46
 peers remain `778 · 0F`** — the two unswept peers are 0-FAIL on the executed check set exactly like
 the other 44, which is the whole point of the section below.
@@ -695,10 +695,21 @@ evolving as spec amendments run through the generator.
 
 ## Conformance state
 
-**46 peers in the tree · 46 measured · all 46 at one pin — the 778-check set
-`7aa6f3de…` (2026-09-08).** The pin is a content digest, not a commit; `CONFORMANCE-MATRIX.md`
-§"The pin" carries the full anchor set and why. Nothing is carried forward from an earlier pin.
-The modal row is `335P/336W/0F/107S`, shared exactly by 27 peers.
+**46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
+at the current 797-check set `b210e9b3…` (2026-10-01), all five `347P/336W/0F/114S`; the other 41 at
+the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
+a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
+why. Nothing is carried forward from an earlier pin.
+
+**The set moved on 2026-10-01 for tier M1: `778 → 797`.** The oracle now measures against spec snapshot
+`v0.8.3.19`, and M1's source is swept to `0.8.3.20`. Fourteen checks are new in core categories. **Three
+checks in both sets reverse their verdict** (`connect_unknown_operation`, its established-state twin,
+and `agility_unknown_1`): they pass on the old set exactly when a peer has NOT implemented §4.7's total
+refusal order (0.8.3.14), and fail on the new one. So the 41 lower-tier rows hold their 0-FAIL at the
+old set, and moving them is that work, not a re-run. Re-measuring M1 at the new set also caught a
+latent race present since the initial release: haskell could reuse an outbound request_id under
+concurrency, and one reentry's response reached another caller. go and lean had the same shape. All
+three are fixed, and ocaml is hardened.
 
 | State | Count | Peers |
 |---|---:|---|
@@ -766,7 +777,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Today it withholds nothing — all
-forty-six peers have a green report at the 778-check pin. Per [ADR-0012] they are **cohort-consistent, not independent
+forty-six peers have a green report at the pin their row names (M1 at the 797-check pin, 2026-10-01; the other 41 at the then-current 778-check pin, 2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes

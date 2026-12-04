@@ -22,7 +22,7 @@ scaffold grant and the `403 capability_denied`) were already present **by constr
 - **`src/test/pd2.test.mjs`** — 57 driven cases for §1.4's PD-2 gate. Not a grep and not a
   census: §6.8 says the defect the gate closes is WIRE-INVISIBLE, the oracle's
   `dispatch_outbound_*` checks are not evidence for it, `tools/arc-probe` files the arm under
-  `notDriven`, and nothing in the pinned 778-check set drives the discriminating input —
+  `notDriven`, and nothing in the then-current 778-check set drives the discriminating input —
   *a valid credential presented to a handler whose own grant does not cover the request*, which
   this file drives twice (through the handler, and through this peer's own `run handler body`
   seam). Every refusal row is paired with an antecedent, so *"refuses everything"* cannot pass.

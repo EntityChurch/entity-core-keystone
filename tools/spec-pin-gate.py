@@ -284,8 +284,11 @@ def check_vendored(agents_text=None, root=None):
 # roster moved to 34/12 (eight backlog peers pinned 2026-09-28) — found 2026-10-01 by a
 # recipe-drafting read, not by any gate. Every count the sentence names must equal the
 # roster's count for that pin.
-IMPLEMENTS_CLAIM = re.compile(
-    r"IMPLEMENTS is\s+\*\*`(\d+(?:\.\d+){1,3})` on (\d+) rows and `(\d+(?:\.\d+){1,3})` on (\d+)\*\*")
+# Any number of `<pin>` on N clauses, and every pin the roster carries must be named
+# (2026-10-01): the first re-pin under the tier policy left THREE implemented pins (M1 swept
+# ahead to 0.8.3.20), and a two-pin regex could not read the sentence that said so.
+IMPLEMENTS_CLAIM = re.compile(r"IMPLEMENTS is\s+\*\*(.+?)\*\*", re.S)
+PIN_COUNT = re.compile(r"`(\d+(?:\.\d+){1,3})` on (?:the )?(\d+)\b")
 
 
 def check_implemented(roster, agents_text=None):
@@ -293,20 +296,21 @@ def check_implemented(roster, agents_text=None):
     from collections import Counter
     text = agents_text if agents_text is not None else AGENTS.read_text(encoding="utf-8")
     m = IMPLEMENTS_CLAIM.search(text)
-    if not m:
+    pairs = PIN_COUNT.findall(m.group(1)) if m else []
+    if not pairs:
         return ["AGENTS.md: the sentence stating what the cohort IMPLEMENTS (**`<pin>` on N rows "
                 "and `<pin>` on M**) is GONE or reworded past check 4b. Change the regex in "
                 "the same commit as the wording."]
     have = Counter(v for _, _, v in roster)
     errs = []
-    for pin, n in ((m.group(1), int(m.group(2))), (m.group(3), int(m.group(4)))):
+    for pin, n in ((p, int(c)) for p, c in pairs):
         if have.get(pin, 0) != n:
             errs.append(f"AGENTS.md: claims `{pin}` on {n} rows; tools/peer-tiers.tsv has "
                         f"{have.get(pin, 0)}. The prose has rotted while the column held.")
-    claimed = {m.group(1), m.group(3)}
+    claimed = {p for p, _ in pairs}
     other = {p: c for p, c in have.items() if p not in claimed}
     if other:
-        errs.append(f"AGENTS.md: the IMPLEMENTS sentence names two pins but the roster also "
+        errs.append(f"AGENTS.md: the IMPLEMENTS sentence names {sorted(claimed)} but the roster also "
                     f"carries {dict(other)} — the sentence no longer describes the cohort.")
     return errs
 
@@ -582,11 +586,16 @@ def self_test():
     expect("clean tree: AGENTS.md's IMPLEMENTS counts match the roster",
            check_implemented(read_roster(), agents_src), False)
     # Plant 9 — the historical rot, verbatim in shape: the counts from before eight peers moved.
-    stale_n = IMPLEMENTS_CLAIM.sub(lambda m: m.group(0).replace(f" on {m.group(2)} rows", " on 26 rows")
-                                   .replace(f" on {m.group(4)}**", " on 20**"), agents_src, count=1)
+    _span = IMPLEMENTS_CLAIM.search(agents_src).group(1)
+    _stale = PIN_COUNT.sub(lambda x: x.group(0)[: -len(x.group(2))] + str(int(x.group(2)) + 1), _span, count=1)
+    stale_n = agents_src.replace(_span, _stale, 1)
     assert stale_n != agents_src, "plant 9 did not apply"
-    expect("plant: AGENTS.md IMPLEMENTS counts are stale (26/20)",
+    expect("plant: AGENTS.md IMPLEMENTS counts are stale (one count off by one)",
            check_implemented(read_roster(), stale_n), True)
+    # Plant 11 - a pin the roster carries is dropped from the sentence.
+    _first = PIN_COUNT.search(_span).group(0)
+    expect("plant: the IMPLEMENTS sentence omits a pin the roster carries",
+           check_implemented(read_roster(), agents_src.replace(_first, "`9.9.9` on 0", 1)), True)
     # Plant 10 — reworded past the regex.
     expect("plant: the IMPLEMENTS sentence is reworded past the regex",
            check_implemented(read_roster(), agents_src.replace("IMPLEMENTS is", "implements is", 1)), True)

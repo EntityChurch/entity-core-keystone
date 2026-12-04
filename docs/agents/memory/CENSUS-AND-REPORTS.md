@@ -530,3 +530,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   day was out. That is `entity-system-conformance`'s `K-ASK-1` / our `Y-2` earning itself: the
   `spec_pin` column in `tools/peer-tiers.tsv`, **written by the sweep and gated so a sweep that does
   not update it fails**, would have failed the sweep that skipped these two.
+
+- **ONE FAIL IN TEN RUNS IS A DEFECT WITH A RATE, NOT FLAKE — and a re-pin census is where it surfaces** 2026-10-01: the
+  M1 re-pin's `--to-status` run showed `haskell` `1F` on `concurrency/t1_2_concurrent_reentry`, after four clean
+  runs at the same oracle and before five more clean ones. Its message carried two symptoms, a cross-routed value and
+  a timeout, and tracing the value (A1) led straight to an outbound request_id taken as increment-then-read. That
+  shape existed since the initial release on go, haskell and lean (register `F92`). **Re-running until green would
+  have published it.** Enforcement point: a FAIL that does not reproduce is traced from its own message before any
+  re-run is banked, and the fix ships with a test that reproduces it on demand (here, 64×500 concurrent allocations).
