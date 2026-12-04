@@ -602,3 +602,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement point:** the order in the K-31-1 commit — install the pin, then run the probe; a `ref` read
   against a candidate sets `REF_DIR=output/s4-oracles-cand-<sha>` (added to `run.py` the same day). The retired entries have none yet; a
   candidate check is that every executed digest named in a RE-PIN note appears as current or `retired_*`.
+
+- **Two different digests both go by the name `check_set_digest`, so compare by method, never by name.** ⬜ candidate
+  (2026-11-26). Ours (`tools/oracle-bootstrap.sh`, `tools/oracle-pin.env`) hashes the sorted *declared check names*.
+  go's per-pass value in its packets (`9b30640a…`, `85be6631…`, `d9282123…`) hashes the *declaring source plus its
+  helpers*. At go `ab384aaa` ours read `8fa302e6…` while go published other values for the same tree, and both were
+  correct. A reader who matches go's number against our pin concludes "different oracle" or "same oracle", and both
+  conclusions are unfounded. **Mechanism:** one name for two measures. Neither is wrong, so nothing errors.
+  **Enforcement point:** none yet. Candidate: `oracle-bootstrap.sh` labels its output `keystone_check_set_digest
+  (declared names)` and refuses a pin value it cannot recompute from a tree.

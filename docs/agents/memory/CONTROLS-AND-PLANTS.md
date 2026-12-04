@@ -768,3 +768,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   needs a fixture across the old suite, the new rows must not use it, and a plant must prove they still go red.**
   **Enforcement point:** per peer — the kd/KDraft2 rows use raw create/dispatch; no cross-peer gate.
 
+- **A CHECK THAT NEVER CONTACTS THE TARGET STILL SCORES AS THE TARGET'S PASS (2026-11-23, `cap_freeze_1`).**
+  `format_agility/cap_freeze_1` builds a two-link chain in the validator's own memory and walks it with go's own
+  `corecap`. It reaches no peer and has no `self_check` flag, so all five M1 peers "pass" a cap-chain format freeze
+  that none of them implements. Only the four `crypto_agility` rows are flagged `self_check`. **Before you cite a
+  category as evidence of a peer behaviour, read whether its rows dial the peer.** A census `P` says only that the
+  check ran clean. **Enforcement point:** none yet. Routed to go as K-O-5 (ours `-23-a`). The gate to build is a
+  census reader that counts rows with no target traffic as `S`, not `P`.

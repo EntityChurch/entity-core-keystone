@@ -606,3 +606,23 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   diff the per-row `severity`, not the summary**, and account for every PASS → SKIP as a coverage claim retracted.
   **Enforcement point:** none yet. Candidate: a census-to-census diff in `run-cohort-census.sh` that prints every
   row whose severity changed, the way `amend-probe` prints `splits.tsv`.
+- **AN ADVERTISED FORMAT OR KEY TYPE IS A CLAIM, AND NOTHING TESTS IT UNLESS SOMETHING NEGOTIATES IT (2026-11-23).**
+  Four peers (csharp, typescript, node-red, turbowarp) advertise `ecfv1-sha384` and author every entity at `0x00`.
+  Seven advertise `ed448`, and three of those (the asm trio) never call a verifier. No census noticed, for two
+  reasons:
+  - the oracle negotiates at the floor;
+  - the `crypto_agility` rows are validator self-checks.
+  
+  The matrix's `Ed448 / SHA-384 agility` column describes **libraries**, but it sits in a per-peer table, so it reads as
+  wire capability. That is how the operator came to believe we had built SHA-384. **Keep three columns apart: the
+  library can compute it · the peer advertises it · a census negotiated it.** Only the third is evidence.
+  **Enforcement point:** none yet. Candidate gate: compare each census's `advertised hash_formats`/`key_types` with what
+  `profile.toml` declares wired (HANDOFF-2026-11-23-a §6).
+
+- **A figure measures the profile it claims, and "a skip counts as a failure" applies inside that profile only.**
+  Operator ruling 2026-11-26 (A-19e-10(4)). A check outside the claimed profile is not in the measurement at all: it is
+  not a skip, not a pass and not a failure. An in-profile check that did not run is a failure. A core rule that only a
+  non-core category tests is a **check-set defect**, fixed in the check set, never by how a figure is read. **What it
+  used to cost:** on 11-26 we read go's pass 1b "125/126 S (profile-keyed)" as 125 possible failures, and a packet
+  (`-26-a` §2) went out on that before it was withdrawn. **Enforcement point:** none yet. Candidate: census reports
+  print out-of-profile rows under a separate `not_in_profile` key, never under `skipped`.
