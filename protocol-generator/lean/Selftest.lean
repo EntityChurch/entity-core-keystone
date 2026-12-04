@@ -1444,6 +1444,25 @@ def rkCases : List (String × Bool × Bool) :=
 
 -- ── R-l: 501 is reachable only AFTER check_permission (§6.5, 0.8.2.30) ─────────
 -- Through the real dispatch: the tree implements get/put and not `frobnicate`.
+-- §6.11(b): concurrent outbound request_ids on one connection are distinct.
+-- PLANT C1: put back `modify` + a separate `get` in Conn.nextOutRequestId.
+def outIdCases : IO (List (String × Bool × Bool)) := do
+  let conn ← EntityCore.Peer.Conn.new
+  let tasks ← (List.range 32).mapM fun _ =>
+    IO.asTask (do
+      let mut acc : Array String := #[]
+      for _ in [0:500] do acc := acc.push (← conn.nextOutRequestId)
+      pure acc) .dedicated
+  let mut all : Array String := #[]
+  for t in tasks do
+    match ← IO.wait t with
+    | .ok a => all := all ++ a
+    | .error _ => pure ()
+  let sorted := all.qsort (· < ·)
+  let dups := (List.range (sorted.size - 1)).filter (fun i => sorted[i]! == sorted[i+1]!) |>.length
+  pure [("§6.11(b) 32 tasks x 500 concurrent outbound request_ids are all distinct",
+         all.size == 16000 && dups == 0, true)]
+
 def rlCases : IO (List (String × Bool × Bool)) := do
   let p ← rdPeer
   -- PLANT L1: test the operation's existence before check_permission.
@@ -1755,7 +1774,7 @@ def main : IO Unit := do
   let rn ← rnCases
   let ro ← roCases
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ rt ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
-    ++ rm ++ rn ++ ro
+    ++ rm ++ rn ++ ro ++ (← outIdCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

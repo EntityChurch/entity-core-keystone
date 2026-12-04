@@ -63,7 +63,8 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         address code, 0.8.3.16), R-n 2 (null authority DENIES; no existence oracle,
 #         0.8.3.17), R-o 1 (the envelope's own signature is not ingested, 0.8.3.18),
 #         R-l′ 1, and R-f′'s second 6+7 double (the peer_id arm of step 7).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-227}"
+#   228 = + 1 concurrent outbound request_id check (r_outid): the §6.11(b) cross-talk race, hardened.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-228}"
 
 core() {
   local out

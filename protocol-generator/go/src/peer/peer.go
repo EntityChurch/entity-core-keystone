@@ -13,6 +13,7 @@ package peer
 
 import (
 	"crypto/rand"
+	"sync/atomic"
 	"time"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -49,7 +50,16 @@ type conn struct {
 	// connection that cannot honour one — the caller then refuses a requested
 	// deadline rather than silently waiting without it.
 	outboundWithin func(req Envelope, d time.Duration) (Envelope, bool, bool)
-	outCounter     int
+	outCounter     atomic.Uint64 // taken only through nextOutRequestID
+}
+
+// nextOutRequestID is a fresh outbound request_id for this connection, taken
+// ATOMICALLY. It was `outCounter++` and a separate read, unsynchronized, while §4.8
+// serves one connection's frames concurrently: two sub-dispatches could send the
+// same request_id, and one reply would reach the wrong caller (§6.11(b) cross-talk;
+// observed on the haskell peer, which had the same shape, 2026-10-01).
+func (c *conn) nextOutRequestID() string {
+	return "out-" + itoa(int(c.outCounter.Add(1)))
 }
 
 // outboundFn sends an EXECUTE envelope over the connection and awaits its
@@ -290,8 +300,7 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 	if c.outbound == nil {
 		return Envelope{}, false, false
 	}
-	c.outCounter++
-	requestID := "out-" + itoa(c.outCounter)
+	requestID := c.nextOutRequestID()
 	// The AMBIENT arm carries no credential (GUIDE-CONFORMANCE §7a.1: omitting the
 	// triple selects it), so the EXECUTE carries no `capability` field and the
 	// bundle carries no cap, granter or cap-signature. It still authenticates as

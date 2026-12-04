@@ -21,7 +21,8 @@
 #         audit), R-o 1 (0.8.3.18), R-l′ 1, R-f′ 1 (the 6+7 double's peer_id arm).
 #
 #   usage: sh selftest-floor.sh <selftest command...>
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-223}"
+#   224 = + 1 concurrent outbound request_id row (outIdCases): the §6.11(b) cross-talk race.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-224}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

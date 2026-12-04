@@ -31,12 +31,19 @@ type conn = {
      missing seam rather than silently waiting without the deadline. *)
   mutable outbound_within :
     (Model.envelope -> float -> [ `Reply of Model.envelope | `Closed | `Timeout ]) option;
-  mutable out_counter : int;                (* connection-scoped outbound request_id counter *)
+  out_counter : int Atomic.t;               (* connection-scoped outbound request_id counter; next_out_request_id only *)
 }
 
 let new_conn () =
   { established = false; issued_nonce = None; hello_peer_id = None; hello_done = false;
-    outbound = None; outbound_within = None; out_counter = 0 }
+    outbound = None; outbound_within = None; out_counter = Atomic.make 0 }
+
+(* A fresh outbound request_id for this connection, taken ATOMICALLY. It was an
+   increment and a separate read. Under OCaml 5.2 systhreads on one domain no poll
+   point sits between them, so it did not race here. go, haskell and lean had the same
+   shape, and there it DID race: two sub-dispatches sent one request_id, and one reply
+   reached the wrong caller (§6.11(b) cross-talk, 2026-10-01). Hardened, not fixed. *)
+let next_out_request_id conn = "out-" ^ string_of_int (Atomic.fetch_and_add conn.out_counter 1 + 1)
 
 (* A handler outcome: status, result entity, and any protocol entities to bundle. *)
 type outcome = { status : int; result : Model.entity; included : (string * Model.entity) list }
@@ -207,8 +214,7 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
   match send with
   | None -> `No_seam   (* no reentrant connection → seam unavailable *)
   | Some send ->
-      conn.out_counter <- conn.out_counter + 1;
-      let request_id = "out-" ^ string_of_int conn.out_counter in
+      let request_id = next_out_request_id conn in
       let exec =
         Wire.make_execute ~request_id ~uri ~operation ~params ?resource
           ~author:t.identity.identity_hash

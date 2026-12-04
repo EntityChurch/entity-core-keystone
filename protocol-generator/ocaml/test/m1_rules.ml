@@ -1457,3 +1457,20 @@ let r_nol ~check =
   register_body p "app/rd/nobody" ();
   check "R-l′ uncovered caller at a bodiless handler with a valid own grant -> 403 capability_denied, never 501"
     (drive p ~handlers:[ "app/rd/*" ] ~ops:[ "other" ] "app/rd/nobody" "compute" = (403, "capability_denied"))
+
+(* §6.11(b): concurrent outbound request_ids on one connection are distinct. 32
+   threads x 500. PLANT C1 (put back the increment-then-read) is EXPECTED TO SURVIVE
+   on this runtime (OCaml 5.2 systhreads, one domain, no poll point between the two
+   statements). The row pins the property, and the hardening is for a multi-domain
+   future. *)
+let r_outid ~check =
+  let conn = Peer.new_conn () in
+  let m = Mutex.create () and all = ref [] in
+  let worker () =
+    let local = List.init 500 (fun _ -> Peer.next_out_request_id conn) in
+    Mutex.lock m; all := local @ !all; Mutex.unlock m
+  in
+  List.iter Thread.join (List.init 32 (fun _ -> Thread.create worker ()));
+  let sorted = List.sort_uniq compare !all in
+  check "§6.11(b) 32 threads x 500 concurrent outbound request_ids are all distinct"
+    (List.length !all = 16000 && List.length sorted = 16000)

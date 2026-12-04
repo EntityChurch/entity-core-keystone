@@ -54,7 +54,8 @@ run() {
 #   321 = + the twelve R-f′ §4.7 total-refusal-order examples (ConnectOrderSpec).
 #   329 = + the eight R-m/R-n/R-o/R-l′ examples (HashTypeSpec 4, Level2Spec 2,
 #         OwnSignatureSpec 1, GrantDispatchSpec 1).
-FLOOR="${HS_TEST_FLOOR:-329}"
+#   330 = + OutRequestIdSpec: concurrent outbound request_ids are distinct (the §6.11(b) cross-talk race).
+FLOOR="${HS_TEST_FLOOR:-330}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

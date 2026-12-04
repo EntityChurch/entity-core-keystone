@@ -34,7 +34,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  105 = + two R-n Level-2 pins (level2_test.go, 0.8.3.17).
 #  106 = + one R-o own-signature test (own_signature_test.go, 0.8.3.18).
 #  110 = + four R-m hash_type tests (hash_type_test.go, 0.8.3.16).
-FLOOR="${GO_TEST_FLOOR:-110}"
+#  111 = + one concurrent request_id test (out_request_id_test.go): the §6.11(b) cross-talk race.
+FLOOR="${GO_TEST_FLOOR:-111}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

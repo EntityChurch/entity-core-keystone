@@ -20,6 +20,7 @@ module EntityCore.Peer
   , Conn (..)
   , createPeer
   , newConn
+  , nextOutRequestId
   , dispatch
   , internalErrorResponse
   , outboundDispatch
@@ -280,15 +281,24 @@ outboundDispatch ::
   [Entity] -> -- capability signatures
   Maybe Word64 -> -- per-request deadline, ms (GUIDE-CONFORMANCE §7a.1b); Nothing = none
   IO OutboundResult
+-- | A fresh outbound request_id for this connection, taken ATOMICALLY. It was an
+-- increment followed by a separate read, so two concurrent sub-dispatches could both
+-- read the same n and send the same request_id: the second pending slot replaced the
+-- first, one reply reached the wrong caller and the other caller timed out. That is
+-- the §6.11(b) reentry cross-talk the oracle's t1_2_concurrent_reentry caught once in
+-- about ten runs, 2026-10-01. The race had been there since the initial release.
+nextOutRequestId :: Conn -> IO Text
+nextOutRequestId conn = do
+  n <- atomicModifyIORef' (connOutCounter conn) (\c -> (c + 1, c + 1))
+  pure ("out-" <> T.pack (show n))
+
 outboundDispatch p conn uri operation params resource mcapability granterPeers capSignatures mdeadline = do
   mSend <- readIORef (connOutbound conn)
   case mSend of
     Nothing -> pure OutUnavailable -- no reentrant connection → seam unavailable
     Just send -> do
-      modifyIORef' (connOutCounter conn) (+ 1)
-      n <- readIORef (connOutCounter conn)
-      let requestId = "out-" <> T.pack (show n)
-          exec = makeExecute requestId uri operation params resource (idIdentityHash (peerIdentity p)) (entHash <$> mcapability)
+      requestId <- nextOutRequestId conn
+      let exec = makeExecute requestId uri operation params resource (idIdentityHash (peerIdentity p)) (entHash <$> mcapability)
           execSig = signEntity (peerIdentity p) exec
           credCarried = case mcapability of
             Nothing -> []

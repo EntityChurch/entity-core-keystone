@@ -11,6 +11,7 @@ import qualified HashFormatSpec
 import qualified HashTypeSpec
 import qualified Level2Spec
 import qualified OwnSignatureSpec
+import qualified OutRequestIdSpec
 import qualified MultiSigSpec
 import qualified PD2Spec
 import qualified PeerIdOfSpec
@@ -47,3 +48,4 @@ main = hspec $ do
   HashTypeSpec.spec
   Level2Spec.spec
   OwnSignatureSpec.spec
+  OutRequestIdSpec.spec

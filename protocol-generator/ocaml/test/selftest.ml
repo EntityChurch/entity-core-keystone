@@ -646,6 +646,7 @@ let () =
   M1_rules.r_t ~check;
   M1_rules.r_f ~check;
   M1_rules.r_nol ~check;
+  M1_rules.r_outid ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -658,8 +659,9 @@ let () =
      check_permission AND the PD-2 gate); 218 = + 28 R-f′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19:
      §4.7's total connect refusal order + §4.6 Hardening's nonce consumption);
      227 = + 9 (same recipe): R-m 4, R-n 2, R-o 1, R-l′ 1, and R-f′'s second 6+7 double.
+     228 = + 1 (r_outid): concurrent outbound request_ids are distinct.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 227 in
+  let floor = 228 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

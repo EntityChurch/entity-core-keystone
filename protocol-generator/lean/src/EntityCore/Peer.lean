@@ -61,6 +61,14 @@ def Conn.new : IO Conn := do
          helloPeerId := ← IO.mkRef none, helloDone := ← IO.mkRef false, outbound := ← IO.mkRef none,
          outCounter := ← IO.mkRef 0 }
 
+/-- A fresh outbound request_id for this connection, taken ATOMICALLY (`modifyGet`). It
+was `modify` then a separate `get`: two concurrent sub-dispatches could read the same value
+and send the same request_id, so one reply reached the wrong caller (§6.11(b) cross-talk;
+observed on the haskell peer, which had the same shape, 2026-10-01). -/
+def Conn.nextOutRequestId (conn : Conn) : IO String := do
+  let n ← conn.outCounter.modifyGet (fun c => (c + 1, c + 1))
+  pure s!"out-{n}"
+
 /-- A handler outcome: status, result entity, and bundled protocol entities. -/
 structure Outcome where
   status : Nat
@@ -377,8 +385,7 @@ def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (param
   match ← conn.outbound.get with
   | none => pure none
   | some send =>
-    conn.outCounter.modify (· + 1)
-    let requestId := s!"out-{← conn.outCounter.get}"
+    let requestId ← conn.nextOutRequestId
     let exec := EntityCore.Wire.makeExecute requestId uri operation params
                   peer.identity.identityHash (capability.map (·.hash)) resource
     let execSig := EntityCore.Identity.signEntity peer.identity exec
