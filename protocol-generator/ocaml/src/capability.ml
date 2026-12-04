@@ -253,7 +253,15 @@ let never_match = "/never-match"
    the exception escaped the matcher, the resilience frame caught it, and "../x" in
    a resource exclude answered 500 (measured 2026-09-14). The diagnostic belongs at
    admission (§6.5), which has a caller to answer. *)
+(* Post-0.8.3.29 DRAFT 2 D-15 (F161): canonicalize's FIRST step is §1.4's normalize, so
+   `entity://{p}/x` canonicalizes as `/{p}/x` -- the scheme's `//` is URI syntax, not an
+   empty segment. Still total. normalize is the identity on every input that does not
+   start with `entity://`, so a caller that normalized first (dispatch_path) is unchanged.
+   Until D-15 `entity://{p}/x` fell to the peer-relative arm below and became
+   `/{local}/entity://{p}/x`: unmatchable, and refused at admission for its `//`.
+   PLANT P-D15: drop the normalize -> m1_post29 "D15" rows red. *)
 let canonicalize ~local_peer (path : string) : string =
+  let path = normalize_uri path in
   if starts_with ~prefix:"./" path || starts_with ~prefix:"../" path then never_match
   else if starts_with ~prefix:"*/" path then never_match
   else if starts_with ~prefix:"/" path then path
@@ -360,9 +368,93 @@ let extract_peer ~local_peer (uri : string) : string =
   let first = first_segment (normalize_uri uri) in
   if is_peer_id first then first else local_peer
 
-(* check_resource_scope — concrete-target subset only (the core surface the
-   oracle exercises: tree get/put carry concrete resource targets). Pattern
-   targets fall back to include-coverage.
+(* §5.4 validate_absolute_path's 0.8.3.21 arm, NARROWED by the post-0.8.3.23 proposal
+   rev 1 (P-3): an absolute path whose first segment DECODES (§7.4) as (kt, ht, _)
+   names no peer -- "400 invalid_path" at every call site -- only when kt HAS A
+   DECLARED canonical form (§1.5's canonical-form table: 0x01-0x0A and 0xFE, Reserved
+   included) and ht is not that form. A key_type with no declared form (0x00,
+   0x0B-0xFD, ...) is left to [is_peer_id]: the universal address space addresses
+   identities this peer cannot verify (§1.4), and §1.5's agility path requires it.
+
+   UNTIL P-3 this was the LITERAL guard -- [not (is_canonical_peer_id seg)] -- which
+   refused every path rooted at a key_type this peer does not allocate, go's fixture
+   1HtVq...oooo2z (0x00/0x38) included. It deliberately does NOT call
+   [is_canonical_peer_id]: that predicate's "allocated" excludes Reserved codes (it
+   INCLUDES 0xF0-0xFE since post-0.8.3.24 rev 1 X-5, Peer_id.is_allocated), and a
+   Reserved code in its declared form must still pass here.
+   PLANTS: Q3a the literal guard back; Q3b no guard; Q3c declared = allocated only. *)
+let non_canonical_peer_segment (path : string) : bool =
+  starts_with ~prefix:"/" path
+  &&
+  let seg = first_segment path in
+  match Peer_id.parse seg with
+  | exception _ -> false
+  | { Peer_id.key_type; hash_type; digest } ->
+      (* 0.8.3.24: has_declared_form(kt) and not in_declared_form(kt, ht, digest) --
+         the declared digest LENGTH too, not the hash_type alone (V-1). *)
+      Peer_id.has_declared_form key_type && not (Peer_id.in_declared_form ~key_type ~hash_type digest)
+
+(* Post-0.8.3.29 DRAFT 2 D-16 (F162, F163): §1.4's path rules, at their ONE site.
+   A path holds no control character -- U+0000..U+001F or U+007F -- and no empty segment
+   (`//`). Every other character is valid: C1 (U+0080..U+009F) is two UTF-8 bytes, both
+   >= 0x80, and SPACE is a naming character. A byte test is exact here: in UTF-8 a byte
+   <= 0x1F or = 0x7F is always that code point, never part of a multi-byte sequence.
+   Called by [validate_absolute_path] first (dispatch, storage) and by §6.5 admission on
+   each normalized resource entry (Peer.resource_inadmissible). Until D-16 only NUL was
+   refused, and only at the tree handler; `a\x01b` was stored.
+   PLANT P-D16: test NUL only -> m1_post29 "D16" rows red. *)
+let path_rules_hold (path : string) : bool =
+  let n = String.length path in
+  let rec go i =
+    if i >= n then true
+    else
+      let c = Char.code path.[i] in
+      if c <= 0x1F || c = 0x7F then false
+      else if c = Char.code '/' && i + 1 < n && path.[i + 1] = '/' then false
+      else go (i + 1)
+  in
+  go 0
+
+(* §5.4 validate_absolute_path, whole: §1.4's path rules FIRST (D-16), absolute, a
+   peer-id-shaped first segment, and not a non-canonical spelling of one. NEVER_MATCH
+   fails by construction. *)
+let validate_absolute_path (path : string) : bool =
+  path_rules_hold path
+  && starts_with ~prefix:"/" path && is_peer_id (first_segment path) && not (non_canonical_peer_segment path)
+
+(* The survivors of a [resource]'s targets after the caller's own excludes -- §5.2
+   [effective_targets], the ONE derivation the authorizer (below) and the handler
+   ([effective_targets]) share (§5.2: "THE AUTHORIZER AND THE HANDLER MUST BOTH DERIVE
+   THEIR SUBJECT FROM THIS ONE FUNCTION"). F156's arm is first: an unmatchable caller
+   exclude covers every target. *)
+let effective_survivors ~local_peer (targets : string list) (caller_excl : string list) : string list =
+  if List.exists (fun x -> String.equal (canonicalize ~local_peer x) never_match) caller_excl then []
+  else
+    List.filter
+      (fun t ->
+        let ct = canonicalize ~local_peer t in
+        not (List.exists (fun x -> matches_pattern ct (canonicalize ~local_peer x)) caller_excl))
+      targets
+
+let is_pattern_target (ct : string) : bool =
+  String.length ct > 0 && ct.[String.length ct - 1] = '*'
+
+let strip_wildcard (p : string) : string =
+  if String.equal p "*" then ""
+  else if String.length p >= 2 && String.sub p (String.length p - 2) 2 = "/*" then String.sub p 0 (String.length p - 2)
+  else p
+
+let patterns_overlap (a : string) (b : string) : bool =
+  let pa = strip_wildcard a and pb = strip_wildcard b in
+  starts_with ~prefix:pb pa || starts_with ~prefix:pa pb
+
+(* check_resource_scope -- §5.2's pseudocode, whole (K-33 follow-up, 2026-10-20). Until
+   then this was "concrete-target subset only": it skipped caller-excluded targets inline
+   (a second derivation of the effective set), never ran [validate_absolute_path] on a
+   concrete target -- so F164's `/not-a-peer-id/x` passed scope here and reached the store
+   as 404, where the text and the reference answer 403 -- and had no pattern arm, so a
+   pattern target was judged only on include coverage and a grant exclude overlapping it
+   was never required to be covered by a caller exclude.
 
    §PR-8 frame discipline (v7.73): the GRANT's resource patterns (s.incl/s.excl)
    canonicalize against the GRANTER's peer_id [~granter_peer], NOT the verifier's.
@@ -392,10 +484,19 @@ let check_resource_scope ~local_peer ~granter_peer (resource : Cbor.t) (s : scop
   List.for_all
     (fun tgt ->
       let ct = canonicalize ~local_peer tgt in
-      if covered_local caller_excl ct then true          (* caller excluded it (local frame) *)
+      (* Concrete targets are validated at the protocol boundary, verdict consumed. *)
+      if (not (is_pattern_target ct)) && not (validate_absolute_path ct) then false
       else if not (covered_grant s.incl ct) then false   (* not in grant include (granter frame) *)
+      else if is_pattern_target ct then
+        (* every grant exclude overlapping the pattern must be covered by a caller exclude *)
+        List.for_all
+          (fun ge ->
+            let cge = canonicalize ~local_peer:granter_peer ge in
+            (not (String.equal cge never_match))
+            && ((not (patterns_overlap ct cge)) || covered_local caller_excl cge))
+          s.excl
       else not (covered_grant s.excl ct))                (* in grant exclude → deny (granter frame) *)
-    targets
+    (effective_survivors ~local_peer targets caller_excl)
 
 (* granter_frame (§PR-8 / §5.5a) — the frame a presented capability's resource patterns
    are evaluated in: its GRANTER's peer_id. A multi-signature root (M3: root-only; its
@@ -448,36 +549,6 @@ let peers_match ~local_peer (target_peer : string) (s : scope) : bool =
   && is_canonical_peer_id target_peer
   && matches_scope ~local_peer ~kind:Id_scope target_peer s
 
-(* §5.4 validate_absolute_path's 0.8.3.21 arm, NARROWED by the post-0.8.3.23 proposal
-   rev 1 (P-3): an absolute path whose first segment DECODES (§7.4) as (kt, ht, _)
-   names no peer -- "400 invalid_path" at every call site -- only when kt HAS A
-   DECLARED canonical form (§1.5's canonical-form table: 0x01-0x0A and 0xFE, Reserved
-   included) and ht is not that form. A key_type with no declared form (0x00,
-   0x0B-0xFD, ...) is left to [is_peer_id]: the universal address space addresses
-   identities this peer cannot verify (§1.4), and §1.5's agility path requires it.
-
-   UNTIL P-3 this was the LITERAL guard -- [not (is_canonical_peer_id seg)] -- which
-   refused every path rooted at a key_type this peer does not allocate, go's fixture
-   1HtVq...oooo2z (0x00/0x38) included. It deliberately does NOT call
-   [is_canonical_peer_id]: that predicate's "allocated" excludes Reserved codes (it
-   INCLUDES 0xF0-0xFE since post-0.8.3.24 rev 1 X-5, Peer_id.is_allocated), and a
-   Reserved code in its declared form must still pass here.
-   PLANTS: Q3a the literal guard back; Q3b no guard; Q3c declared = allocated only. *)
-let non_canonical_peer_segment (path : string) : bool =
-  starts_with ~prefix:"/" path
-  &&
-  let seg = first_segment path in
-  match Peer_id.parse seg with
-  | exception _ -> false
-  | { Peer_id.key_type; hash_type; digest } ->
-      (* 0.8.3.24: has_declared_form(kt) and not in_declared_form(kt, ht, digest) --
-         the declared digest LENGTH too, not the hash_type alone (V-1). *)
-      Peer_id.has_declared_form key_type && not (Peer_id.in_declared_form ~key_type ~hash_type digest)
-
-(* §5.4 validate_absolute_path, whole: absolute, a peer-id-shaped first segment, and
-   not a non-canonical spelling of one. NEVER_MATCH fails by construction. *)
-let validate_absolute_path (path : string) : bool =
-  starts_with ~prefix:"/" path && is_peer_id (first_segment path) && not (non_canonical_peer_segment path)
 
 (* check_permission gates the wire request at the dispatch authorization boundary.
    [~granter_peer] is the §PR-8 canonicalization frame for the cap's grant resource
@@ -584,20 +655,15 @@ let effective_targets ~local_peer (exec : Model.entity) : string list * bool =
           let caller_excl =
             match Model.map_get r "exclude" with Some a -> text_list a | None -> []
           in
-          let survivors =
-            List.filter
-              (fun t ->
-                let ct = canonicalize ~local_peer t in
-                (* The caller-exclude arm is fail-OPEN on an unmatchable pattern
-                   (§5.4's table rules it separately from the grant arm):
-                   [canonicalize] answers [never_match] and [matches_pattern] then
-                   answers false, so the target simply survives. That asymmetry is
-                   0.8.2.21's whole point and it is INHERITED here rather than
-                   restated. *)
-                not (List.exists (fun x -> matches_pattern ct (canonicalize ~local_peer x)) caller_excl))
-              targets
-          in
-          (survivors, true))
+          (* 0.8.3.29 F156: AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET. FIRST, before
+             any target is tested: matches_pattern is false on NEVER_MATCH, so the loop
+             below cannot see it, the exclude is ignored and the operation is wider than
+             the request. An inbound request never reaches here with one (§6.5 admission
+             refuses it, Peer.resource_inadmissible); in-process sub-dispatch can. The set
+             is empty: §3.3's narrowed-to-empty, with `resource` PRESENT.
+             The arm lives in [effective_survivors], shared with [check_resource_scope].
+             PLANT P-F156: drop that arm -> m1_post29 "F156" rows red. *)
+          (effective_survivors ~local_peer targets caller_excl, true))
   | _ -> ([], false)
 
 (* [check_path_permission] is §6.3's handler-level path check.
@@ -798,24 +864,43 @@ let temporal_at ?(s = skew_ms) ~(f : int64) ~(r : int64) (link : Model.entity) :
 
 let temporal_now (link : Model.entity) : temporal = temporal_at ~f:(now_ms ()) ~r:r_initial_ms link
 
-(* Amendment DRAFT 2 D-5: find_signature_by_signer(root, author). ANY signature in
-   [included] whose `target` is [target] and whose `signer` is [signer] and which
-   verifies under [signer_peer] suffices; every other signature over [target] -- by
-   anyone, valid or forged, wherever it sorts -- is ignored. Order-independent and
-   fail-closed: no verifying signature by [signer] is [false]. Until DRAFT 2 this took
-   the FIRST signature over the target and then required its signer to be the author,
-   so a third party on a `plain` path denied an honest request by adding any signature
-   over its root (401). Used for the request's root and for every chain link's granter.
-   PLANT P-D5: take the first signature over the target -> m1_amend2 "D5" rows red. *)
-let signed_by ~(target : string) ~(signer : string) ~(signer_peer : Model.entity)
-    (included : (string * Model.entity) list) : bool =
-  List.exists
+(* 0.8.3.29 F159 / post-0.8.3.29 DRAFT 2 F160 item 1: §5.2 signature_verifies(target,
+   signer_id, signer, included). EVERY check in this peer that a named signer signed a
+   target, with candidates drawn from an envelope's `included`, IS this predicate: it holds
+   when ANY candidate whose `target` is [target] and whose `signer` is [signer_id] verifies
+   under [signer] (the signer's system/peer). Signatures by other signers, and ones by this
+   signer that do not verify, are ignored -- wherever they sort. Nothing here selects one
+   candidate and then judges it: `included` is outside the signed root and whoever adds to
+   it would choose what is selected. Order-independent and fail-closed.
+   Sites (the F160 sweep): the request's own signature (verify_request), each single-sig
+   chain link (chain_verdict), each multi-sig constituent and the count of them
+   (verifying_signers, so M4 and M6), the session proof in both directions
+   (Peer.proof_signed: §4.6 step 2 and §4.7), a response's signature
+   (Peer.response_signed_by: §3.3/§6.5's EXECUTE_RESPONSE arm), and the validator's
+   dispatch-outbound gate (through chain_verdict).
+   [verifying_signature] is the same test answering the candidate that satisfied it, for
+   a reader downstream of the check (F160 item 6) -- it never re-selects by signer.
+   History: until amendment DRAFT 2 (D-5) the request's root and every chain link took the
+   FIRST signature over the target; `find_signatures_targeting` (a target-only lookup)
+   was removed with DRAFT 2 F160 item 5.
+   PLANTS P-F159R / P-F159L / P-F159M (the request, a chain link, a multi-sig constituent):
+   take the first signature by the signer and judge it -> m1_amend2 "D5" / m1_post29 "F159"
+   rows red. *)
+let verifying_signature ~(target : string) ~(signer_id : string) ~(signer : Model.entity)
+    (included : (string * Model.entity) list) : Model.entity option =
+  List.find_map
     (fun (_, e) ->
-      String.equal e.Model.typ "system/signature"
-      && (match Model.bytes_field e "target" with Some t -> hash_equals t target | None -> false)
-      && (match Model.bytes_field e "signer" with Some s -> hash_equals s signer | None -> false)
-      && Identity.verify_signature e signer_peer)
+      if String.equal e.Model.typ "system/signature"
+         && (match Model.bytes_field e "target" with Some t -> hash_equals t target | None -> false)
+         && (match Model.bytes_field e "signer" with Some s -> hash_equals s signer_id | None -> false)
+         && Identity.verify_signature e signer
+      then Some e
+      else None)
     included
+
+let signature_verifies ~(target : string) ~(signer_id : string) ~(signer : Model.entity)
+    (included : (string * Model.entity) list) : bool =
+  verifying_signature ~target ~signer_id ~signer included <> None
 
 let resolve included store h =
   match List.assoc_opt h (List.map (fun (k, e) -> (k, e)) included) with
@@ -1104,16 +1189,6 @@ let has_duplicate_signers (signers : string list) : bool =
   in
   go [] signers
 
-let find_signatures_targeting ~(target : string) (included : (string * Model.entity) list) :
-    Model.entity list =
-  List.filter_map
-    (fun (_, e) ->
-      if String.equal e.Model.typ "system/signature"
-         && (match Model.bytes_field e "target" with Some t -> hash_equals t target | None -> false)
-      then Some e
-      else None)
-    included
-
 (* [verifying_signers] -- the DISTINCT members of [mg.signers] with a signature over
    the cap's content hash that verifies against the signer's own system/peer.
 
@@ -1123,10 +1198,11 @@ let find_signatures_targeting ~(target : string) (included : (string * Model.ent
    whose signatures are only in the envelope -- carriage persists nothing (D8), so that
    is every use -- is admitted (test/m1_rev56.ml N1). Each signer's system/peer is
    resolved through the request's view ([resolve_fn]); one that resolves nowhere does
-   not count (test/m1_rev11.ml D8). *)
+   not count (test/m1_rev11.ml D8). Each constituent is [signature_verifies] (0.8.3.29
+   F159, DRAFT 2 F160 item 1): ANY verifying signature by that signer counts it, never
+   the first one by that signer. *)
 let verifying_signers ~resolve_fn (cap : Model.entity) (mg : multi_granter)
     (included : (string * Model.entity) list) : string list =
-  let sigs = find_signatures_targeting ~target:cap.Model.hash included in
   List.rev
     (List.fold_left
        (fun acc s ->
@@ -1135,16 +1211,8 @@ let verifying_signers ~resolve_fn (cap : Model.entity) (mg : multi_granter)
            match resolve_fn s with
            | None -> acc
            | Some signer_peer ->
-               let signed =
-                 List.exists
-                   (fun sgn ->
-                     (match Model.bytes_field sgn "signer" with
-                      | Some sg -> hash_equals sg s
-                      | None -> false)
-                     && Identity.verify_signature sgn signer_peer)
-                   sigs
-               in
-               if signed then s :: acc else acc)
+               if signature_verifies ~target:cap.Model.hash ~signer_id:s ~signer:signer_peer included then s :: acc
+               else acc)
        [] mg.signers)
 
 (* The M3 structure: root-only; a real quorum (n >= 2); a usable threshold
@@ -1262,7 +1330,7 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
                | Some gh ->
                    (match resolve_fn gh with
                     | Some granter ->
-                        if not (signed_by ~target:current.Model.hash ~signer:gh ~signer_peer:granter included) then
+                        if not (signature_verifies ~target:current.Model.hash ~signer_id:gh ~signer:granter included) then
                           ok := false
                     | None -> ok := false)
                | None -> ok := false);
@@ -1384,7 +1452,7 @@ let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.en
   match author_h, Option.bind author_h (fun a -> Model.included_get env a) with
   | None, _ | _, None -> Req_authn_fail
   | Some author_hash, Some author ->
-            if not (signed_by ~target:exec.hash ~signer:author_hash ~signer_peer:author included) then Req_authn_fail
+            if not (signature_verifies ~target:exec.hash ~signer_id:author_hash ~signer:author included) then Req_authn_fail
             else if deadline_passed then Req_request_expired
             else
               match Option.bind (Model.bytes_field exec "capability")

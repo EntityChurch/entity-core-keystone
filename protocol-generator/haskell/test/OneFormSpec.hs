@@ -317,10 +317,16 @@ spec = describe "R-u: one peer-id per identity (§1.5, §3.6, §4.6, §4.7, §5.
       -- antecedent: the canonical spelling dispatches.
       (st, _) <- callUri h [wide ["*"]] ("/" <> peerLocal (hPeer h) <> "/system/tree") "get" (makeEntity "primitive/any" (VMap [])) Nothing
       st `shouldNotBe` 400
-    it "(7) through dispatch: a tree get whose resource target names the SHA-256 form -> 400 invalid_path" $ do
+    -- RE-POINTED (K-34, post-0.8.3.29 DRAFT 2 F164): this row asserted 400
+    -- invalid_path, which the TREE HANDLER answered by testing the first segment
+    -- after admission. F164: "admission does not call validate_absolute_path ... a
+    -- concrete entry whose first segment is not a peer-id is admitted and is
+    -- answered by scope" — and §5.2 check_resource_scope consumes
+    -- validate_absolute_path on a concrete target, so the scope check DENIES it.
+    it "(7) through dispatch: a tree get whose resource target names the SHA-256 form -> 403 capability_denied (answered by scope, F164; was 400)" $ do
       h <- newH False
       callUri h [wide ["*"]] "system/tree" "get" (makeEntity "primitive/any" (VMap [])) (Just (treeGetResource ["/" <> sha256Form (hOwner h) <> "/app/x"] []))
-        `shouldReturn` (400, Just "invalid_path")
+        `shouldReturn` (403, Just "capability_denied")
     -- Gap (a) of the 0.8.3.23 sweep: §1.4's dispatch_path consumes the WHOLE verdict.
     it "(7') dispatch_path: no peer-id first segment (/foo/..., a NEVER_MATCH ./x) -> 400 invalid_path, never 404" $ do
       h <- newH False

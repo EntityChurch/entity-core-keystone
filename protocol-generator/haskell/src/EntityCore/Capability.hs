@@ -31,8 +31,11 @@ module EntityCore.Capability
   , peersMatch
   , nonCanonicalPeerSegment
   , validateAbsolutePath
+  , pathRulesHold
+  , resourceEntryAdmitted
     -- * §5.2 effective targets + §6.3 handler-level path check
   , effectiveTargets
+  , checkResourceScope
   , checkPathPermission
   , checkPathPermissionIn
     -- * §6.3 serve bound (0.8.3.2); there is no default self-grant (S-15, rev 14)
@@ -86,8 +89,6 @@ module EntityCore.Capability
   , parsePeerIdKt
   , extractPeer
   , firstSegment
-  , findSignature
-  , findSignatureBySigner
     -- * §5.6 temporal ceiling (CAP-5 / CAP-6) + §6.2 CAP-6a ingest
   , addTtl
   , minDefined
@@ -112,7 +113,7 @@ import Data.Word (Word64)
 
 import qualified EntityCore.Codec.CBOR as CBOR
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (peerIdOf, verifySignature)
+import EntityCore.Identity (peerIdOf, signatureVerifies)
 import EntityCore.Model
 import qualified EntityCore.PeerId as PeerId
 
@@ -369,12 +370,20 @@ neverMatch = "/never-match"
 -- escaped the matcher, the resilience frame caught it, and @../x@ in a resource
 -- exclude answered 500 (measured 2026-09-14). The diagnostic belongs at admission
 -- (§6.5), which has a caller to answer.
+--
+-- Post-0.8.3.29 DRAFT 2 D-15: the FIRST step is @normalize@ (§1.4) — the scheme is
+-- not a segment, so @entity://{p}/x@ canonicalizes as @/{p}/x@ does. 'normalizeUri'
+-- is the identity on every input that does not start with @entity://@, so a
+-- caller that already normalized is unchanged. Until K-33 @entity://{p}/x@ fell to
+-- the peer-relative arm and became @/{local}/entity://{p}/x@.
 canonicalize :: Text -> Text -> Text
-canonicalize localPeer path
+canonicalize localPeer path0
   | "./" `T.isPrefixOf` path || "../" `T.isPrefixOf` path = neverMatch
   | "*/" `T.isPrefixOf` path = neverMatch
   | "/" `T.isPrefixOf` path = path
   | otherwise = "/" <> localPeer <> "/" <> path
+  where
+    path = normalizeUri path0
 
 -- | Match a canonical (absolute) path against a canonical pattern.
 matchesPattern :: Text -> Text -> Bool
@@ -491,6 +500,32 @@ extractPeer localPeer uri =
 -- | §PR-8 frame discipline: the GRANT's resource patterns (@s.incl@/@s.excl@)
 -- canonicalize against the GRANTER's peer_id (@granterPeer@), NOT the verifier's.
 -- The request TARGET and caller-supplied EXCLUDE stay on the local frame (§5.4).
+-- | §5.2 @effective_targets@' set: the ONE derivation the authorizer ('checkResourceScope')
+-- and the handler ('effectiveTargets') share — §5.2: "THE AUTHORIZER AND THE HANDLER MUST BOTH
+-- DERIVE THEIR SUBJECT FROM THIS ONE FUNCTION" (K-33 follow-up).
+--
+-- 0.8.3.29 F156: AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET, judged FIRST, before any
+-- target is tested — 'matchesPattern' is False on 'neverMatch', so without this arm the exclude
+-- is ignored and the operation is WIDER than the request. The set is empty (§3.3's
+-- narrowed-to-empty). The wire never reaches here with one (§6.5 admission refuses it);
+-- in-process sub-dispatch can. (SUPERSEDED: this used to be fail-OPEN — the target survived.)
+effectiveSurvivors :: Text -> [Text] -> [Text] -> [Text]
+effectiveSurvivors localPeer targets callerExcl
+  | any (\x -> canonicalize localPeer x == neverMatch) callerExcl = []
+  | otherwise = filter (not . dropped) targets
+  where
+    dropped t =
+      let ct = canonicalize localPeer t
+       in any (\x -> matchesPattern ct (canonicalize localPeer x)) callerExcl
+
+-- | §5.2 @patterns_overlap@: one pattern's fixed prefix is a prefix of the other's.
+patternsOverlap :: Text -> Text -> Bool
+patternsOverlap a b =
+  let strip p = if p == "*" then "" else maybe p id (T.stripSuffix "/*" p)
+      pa = strip a
+      pb = strip b
+   in pb `T.isPrefixOf` pa || pa `T.isPrefixOf` pb
+
 checkResourceScope :: Text -> Text -> Value -> Scope -> Bool
 checkResourceScope localPeer granterPeer resource s =
   let targets = maybe [] textList (mapGet resource "targets")
@@ -505,13 +540,32 @@ checkResourceScope localPeer granterPeer resource s =
         && all
           ( \tgt ->
               let ct = canonicalize localPeer tgt
-               in if coveredLocal callerExcl ct
-                    then True
-                    else
-                      coveredGrant (scIncl s) ct
-                        && not (coveredGrant (scExcl s) ct)
+                  isPat = T.any (== '*') ct
+               in -- §5.2 check_resource_scope: a CONCRETE target is validated here, at
+                  -- the scope check, and the verdict is consumed — fail closed (0.8.2.20).
+                  -- Admission does not test the first segment (post-0.8.3.29 DRAFT 2
+                  -- F164), so a concrete entry whose first segment is not a peer-id is
+                  -- "answered by scope": this DENY.
+                  (isPat || validateAbsolutePath ct)
+                    && coveredGrant (scIncl s) ct
+                    && ( if isPat
+                           then
+                             -- §5.2's pattern arm (K-33 follow-up; there was none): every
+                             -- grant exclude overlapping the pattern must be covered by a
+                             -- caller exclude.
+                             all
+                               ( \ge ->
+                                   let cge = canonicalize granterPeer ge
+                                    in cge /= neverMatch
+                                         && (not (patternsOverlap ct cge) || coveredLocal callerExcl cge)
+                               )
+                               (scExcl s)
+                           else not (coveredGrant (scExcl s) ct)
+                       )
           )
-          targets
+          -- The subject is effective_targets (§5.2), never a second inline derivation
+          -- (K-33 follow-up: this used to skip caller-excluded targets itself).
+          (effectiveSurvivors localPeer targets callerExcl)
 
 -- | §PR-8: the frame for canonicalizing a cap's grant resource patterns is the
 -- GRANTER's peer_id. Single-sig granter → derive peer_id from public_key;
@@ -585,11 +639,38 @@ nonCanonicalPeerSegment path =
 -- 'isPeerId', and — 0.8.3.21 — not a peer-id in a non-canonical form. 'False' is
 -- the error every caller MUST consume (0.8.2.20): on the dispatch path it is §1.4's
 -- @400 invalid_path@. 'neverMatch' fails by construction.
+--
+-- Post-0.8.3.29 DRAFT 2 D-16: 'pathRulesHold' FIRST, before the absolute-path test.
 validateAbsolutePath :: Text -> Bool
 validateAbsolutePath path =
-  "/" `T.isPrefixOf` path
+  pathRulesHold path
+    && "/" `T.isPrefixOf` path
     && isPeerId (firstSegment path)
     && not (nonCanonicalPeerSegment path)
+
+-- | §1.4's path rules, the ONE site (post-0.8.3.29 DRAFT 2 D-16, F163): no control
+-- character — U+0000 to U+001F, or U+007F — and no empty segment (@//@). Called by
+-- 'validateAbsolutePath' (dispatch, storage, entity-data path fields) and by §6.5
+-- admission on each normalized resource entry ('resourceEntryAdmitted'). C1
+-- (U+0080–U+009F) and SPACE are not in the set. Until K-33 only the null byte was
+-- refused, and only by the tree handler; @a\x01b@ was stored.
+pathRulesHold :: Text -> Bool
+pathRulesHold path =
+  not (T.any (\c -> c <= '\x1F' || c == '\x7F') path)
+    && not ("//" `T.isInfixOf` path)
+
+-- | §6.5 resource admission for ONE entry of @resource.targets@ or
+-- @resource.exclude@ (0.8.3.29 F157; post-0.8.3.29 DRAFT 2 D-15, D-16, F164): the
+-- entry, NORMALIZED (§1.4) and otherwise as written, keeps §1.4's path rules
+-- ('pathRulesHold') and does not canonicalize to 'neverMatch'. 'False' is @400
+-- invalid_path@. Admission does NOT call 'validateAbsolutePath' and does not test
+-- the first segment (F164): an entry may be a pattern (@/*/secret@), and a
+-- concrete entry whose first segment is not a peer-id (@/not-a-peer-id/x@) is
+-- answered by scope.
+resourceEntryAdmitted :: Text -> Text -> Bool
+resourceEntryAdmitted localPeer entry =
+  let n = normalizeUri entry
+   in pathRulesHold n && canonicalize localPeer n /= neverMatch
 
 -- | Gate the wire request at the dispatch authorization boundary. @granterPeer@
 -- is the §PR-8 frame for the cap's grant resource patterns; every other dimension
@@ -673,15 +754,7 @@ effectiveTargets localPeer exec =
       Just targetsV ->
         let targets = textList targetsV
             callerExcl = maybe [] textList (mapGet r "exclude")
-            -- The caller-exclude arm is fail-OPEN on an unmatchable pattern (§5.4's
-            -- table rules it separately from the grant arm): 'canonicalize' answers
-            -- 'neverMatch' and 'matchesPattern' then answers False, so the target
-            -- simply survives. That asymmetry is 0.8.2.21's whole point and it is
-            -- INHERITED from the primitives here rather than restated.
-            dropped t =
-              let ct = canonicalize localPeer t
-               in any (\x -> matchesPattern ct (canonicalize localPeer x)) callerExcl
-         in (filter (not . dropped) targets, True)
+         in (effectiveSurvivors localPeer targets callerExcl, True)
     _ -> ([], False)
 
 -- | §6.3's handler-level path check.
@@ -865,16 +938,6 @@ hasDuplicateSigners = go []
     go _ [] = False
     go seen (s : rest) = s `elem` seen || go (s : seen) rest
 
--- | All @system/signature@ entities in the included set whose @target@ == the given
--- hash (the cap's content_hash, for M4).
-signaturesTargeting :: ByteString -> [(ByteString, Entity)] -> [Entity]
-signaturesTargeting target included =
-  [ e
-  | (_, e) <- included
-  , entType e == "system/signature"
-  , case bytesField e "target" of Just t -> t == target; Nothing -> False
-  ]
-
 -- | The revocation state a verdict reads: S-7's markers, on every link. (Revision 12
 -- withdrew S-9, peer-key revocation, entirely: there is no key predicate. A marker
 -- is the only revocation authority.)
@@ -921,25 +984,20 @@ multiSigStructureOk cap mg =
 -- its first use). A duplicate signature from one signer counts once.
 verifiedSigners :: Resolver -> [(ByteString, Entity)] -> Entity -> MultiGranter -> [ByteString]
 verifiedSigners resolve included cap mg =
-  let sigs = signaturesTargeting (entHash cap) included
-   in foldl
-        ( \acc s ->
-            if s `elem` acc
-              then acc
-              else case resolve s of
-                Nothing -> acc
-                Just signerPeer ->
-                  let signed =
-                        any
-                          ( \sgn ->
-                              (case bytesField sgn "signer" of Just sg -> sg == s; Nothing -> False)
-                                && verifySignature sgn signerPeer
-                          )
-                          sigs
-                   in if signed then acc ++ [s] else acc
-        )
-        []
-        (mgSigners mg)
+  -- 0.8.3.29 F159 / DRAFT 2 F160 item 1: a constituent counts when
+  -- 'signatureVerifies' holds for it — ANY of its signatures over the cap verifies.
+  foldl
+    ( \acc s ->
+        if s `elem` acc
+          then acc
+          else case resolve s of
+            Nothing -> acc
+            Just signerPeer
+              | signatureVerifies (entHash cap) s signerPeer included -> acc ++ [s]
+              | otherwise -> acc
+    )
+    []
+    (mgSigners mg)
 
 -- | One reading of a multi-granter root at the local peer, as landed §5.5 states it
 -- (M3, M4, M6): structure; the local peer is among the signers whose signature
@@ -970,27 +1028,6 @@ reIssuedHere re =
   reStruct re && reLocalSigned re && fromIntegral (length (reVerified re)) >= reThreshold re
 
 -- ── §5.5 / §5.6 chain verification + attenuation ───────────────────────────────
-
-findSignature :: ByteString -> [(ByteString, Entity)] -> Maybe Entity
-findSignature target included =
-  let match (_, e) =
-        entType e == "system/signature"
-          && (case bytesField e "target" of Just t -> t == target; Nothing -> False)
-   in lookupBy match included
-  where
-    lookupBy p = foldr (\x acc -> if p x then Just (snd x) else acc) Nothing
-
--- | Amendment DRAFT 2, D-5: @find_signature_by_signer(root, author)@ — every
--- @system/signature@ in @included@ whose @target@ is @target@ and whose @signer@ is
--- @signer@, in any order. The caller accepts when ANY of them verifies.
-findSignatureBySigner :: ByteString -> ByteString -> [(ByteString, Entity)] -> [Entity]
-findSignatureBySigner target signer included =
-  [ e
-  | (_, e) <- included
-  , entType e == "system/signature"
-  , bytesField e "target" == Just target
-  , bytesField e "signer" == Just signer
-  ]
 
 -- | §5.5a per-link granter frame. Multi-sig root (no @granter@) → local frame;
 -- single-sig → derive from public_key; **preferred hard-fail** ('Nothing') on an
@@ -1282,12 +1319,15 @@ verifyChain ctx rootPeer resolve included capability =
             | isMultiSig current =
                 (False, i == n - 1 && maybe False (const True) (bytesField current "grantee" >>= resolve))
             | otherwise =
+                -- 0.8.3.29 F159: ANY signature over the link by its granter that
+                -- verifies suffices ('signatureVerifies'); other signatures over it
+                -- are ignored. Until K-33 this took the FIRST signature over the
+                -- link ('findSignature', by target alone) and judged that one, so
+                -- an extra signature sorting first denied an honest chain.
                 let sigOk = case bytesField current "granter" of
-                      Just gh -> case (findSignature (entHash current) included, resolve gh) of
-                        (Just sgn, Just granter) ->
-                          let signerOk = case bytesField sgn "signer" of Just s -> s == gh; Nothing -> False
-                           in signerOk && verifySignature sgn granter
-                        _ -> False
+                      Just gh -> case resolve gh of
+                        Just granter -> signatureVerifies (entHash current) gh granter included
+                        Nothing -> False
                       Nothing -> False
                     -- §5.5 PR-3's 401 carve-out is the LEAF's (B5 of the M1 round:
                     -- "only for an absent, zero or malformed grantee, or the
@@ -1411,18 +1451,18 @@ verifyRequest ctx resolve env =
       included = envIncluded env
    in -- 2. signature / author — authentication class (→ 401).
       --
-      -- Amendment DRAFT 2, D-5 (a security ruling): ANY signature whose @target@ is
-      -- the root and whose @signer@ is the @author@ and that verifies suffices
-      -- ('findSignatureBySigner'); every other signature over the root, by anyone,
-      -- valid or forged, is ignored. Order-independent. Until DRAFT 2 the FIRST
-      -- signature over the root decided ('findSignature'), so a third party on a
+      -- Amendment DRAFT 2, D-5 (a security ruling; 0.8.3.29 §5.2 step 2): ANY
+      -- signature whose @target@ is the root and whose @signer@ is the @author@ and
+      -- that verifies suffices ('signatureVerifies'); every other signature over
+      -- the root, by anyone, valid or forged, is ignored. Order-independent. Until
+      -- DRAFT 2 the FIRST signature over the root decided, so a third party on a
       -- @plain@ path denied an honest request (401) by adding any signature over
       -- its root that sorted ahead of the author's.
       let authorH = bytesField exec "author"
        in case authorH >>= \a -> (,) a <$> includedGet env a of
             Nothing -> ReqAuthnFail
             Just (aH, author)
-              | not (any (`verifySignature` author) (findSignatureBySigner (entHash exec) aH included)) -> ReqAuthnFail
+              | not (signatureVerifies (entHash exec) aH author included) -> ReqAuthnFail
               | otherwise -> -- 3. capability / chain — authorization class (→ 403).
                         case bytesField exec "capability" >>= includedGet env of
                           Nothing -> ReqAuthzDeny

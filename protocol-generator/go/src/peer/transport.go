@@ -162,7 +162,7 @@ func (io *transportIO) signedBySessionPeer(env Envelope) bool {
 	if io.c == nil || io.c.remotePeer.Hash == nil {
 		return false
 	}
-	_, ok := verifiedSignatureBy(env.Root.Hash, io.c.remotePeer, env.Included) // D-5's form
+	_, ok := signatureVerifies(env.Root.Hash, io.c.remotePeer.Hash, io.c.remotePeer, env.Included) // F160 item 4
 	return ok
 }
 
@@ -1253,20 +1253,9 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	if err := requireOK(r, "authenticate"); err != nil {
 		return err
 	}
-	grant, ok := responseResult(r)
-	if !ok {
-		return &HandshakeError{Step: "authenticate", Code: "bad_grant"}
-	}
-	tokenH, _ := grant.Bytes("token")
-	token, ok := r.Included.Get(tokenH)
-	if !ok {
-		return &HandshakeError{Step: "authenticate", Code: "missing_token"}
-	}
-	granterH, _ := token.Bytes("granter")
-	granterPeer, gok := r.Included.Get(granterH)
-	capSig, sok := findSignature(token.Hash, r.Included)
-	if !gok || !sok {
-		return &HandshakeError{Step: "authenticate", Code: "missing_grant_authority"}
+	token, granterPeer, capSig, code := acceptDeliveredGrant(r)
+	if code != "" {
+		return &HandshakeError{Step: "authenticate", Code: code}
 	}
 	sc.Established()
 	c.established = true
@@ -1275,6 +1264,41 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	cc.granterPeer = granterPeer
 	cc.capSignature = capSig
 	return nil
+}
+
+// acceptDeliveredGrant is the initiator's acceptance of the grant an `authenticate`
+// response delivers (§6.9a.2): the token its result names, carried in `included`, its
+// granter's system/peer, and a signature by that granter over the token.
+//
+// F160 item 1 (post-0.8.3.29 DRAFT 2): this is a check that a named signer (the token's
+// granter) signed a target (the token) with candidates drawn from `included`, so it IS
+// signature_verifies — any verifying candidate by the granter suffices. Item 6: the
+// signature returned, which Grant() later presents as the grant's link signature, is the
+// one that satisfied the check, never one re-selected from `included`.
+// BEFORE (2026-10-20): findSignature(token, included) took the FIRST signature over the
+// token in map order, by anyone, and verified nothing — a third party's or a forged
+// signature could be kept and later presented as the grant's link signature.
+// code != "": the handshake step's failure code.
+func acceptDeliveredGrant(r Envelope) (token, granterPeer, capSig Entity, code string) {
+	grant, ok := responseResult(r)
+	if !ok {
+		return Entity{}, Entity{}, Entity{}, "bad_grant"
+	}
+	tokenH, _ := grant.Bytes("token")
+	token, ok = r.Included.Get(tokenH)
+	if !ok {
+		return Entity{}, Entity{}, Entity{}, "missing_token"
+	}
+	granterH, _ := token.Bytes("granter")
+	granterPeer, gok := r.Included.Get(granterH)
+	if !gok || granterPeer.Type != "system/peer" {
+		return Entity{}, Entity{}, Entity{}, "missing_grant_authority"
+	}
+	capSig, sok := signatureVerifies(token.Hash, granterH, granterPeer, r.Included)
+	if !sok {
+		return Entity{}, Entity{}, Entity{}, "missing_grant_authority"
+	}
+	return token, granterPeer, capSig, ""
 }
 
 // proofPeerOf is the peer_id of the one session-proof in a first frame ("" if not
@@ -1329,21 +1353,38 @@ func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Enti
 	if proofPeer != dialed {
 		return Entity{}, "proof peer_id is not the peer dialed"
 	}
-	var peer Entity
-	found := false
+	// F160 item 3 (post-0.8.3.29 DRAFT 2): "some system/peer in included has peer_id_of
+	// equal to it and a key_type the initiator can verify, and a signature in included
+	// over the proof, whose signer is that entity's content hash, verifies against that
+	// entity's key. The three hold of one candidate; the frame passes if any candidate
+	// satisfies all three." The first pass only names which clause no candidate meets
+	// (the reason string); the decision is the last loop, over every candidate. Two
+	// system/peer entities are never refused (§4.4's "exactly one" is the proof's).
+	// Item 6: the identity returned — what the session records as its peer and the key
+	// every response is later verified against — is the candidate that satisfied all
+	// three. Where two would (one public_key, one peer_id, two hashes), the one returned
+	// is one the proof's signature names, since its signer IS that candidate's hash
+	// (keystone F170: the text does not say which; both carry the same key).
+	// BEFORE (2026-10-20): the FIRST system/peer whose peer_id_of matched (`break`) was
+	// THE peer, and its key_type and the signature were judged on it alone, so a decoy
+	// with the same key and an extra data member ended the handshake whenever map order
+	// put it first.
+	derives, verifiable := false, false
 	for _, e := range env.Included {
 		if e.Type != "system/peer" {
 			continue
 		}
 		if pid, ok := peerIDOf(e); ok && pid == dialed {
-			peer, found = e, true
-			break
+			derives = true
+			if kt, _ := e.Text("key_type"); kt == "ed25519" {
+				verifiable = true
+			}
 		}
 	}
-	if !found {
+	if !derives {
 		return Entity{}, "no system/peer whose peer_id_of is the peer dialed"
 	}
-	if kt, _ := peer.Text("key_type"); kt != "ed25519" {
+	if !verifiable {
 		return Entity{}, "key_type not verifiable"
 	}
 	role, _ := proof.Text("role")
@@ -1354,7 +1395,24 @@ func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Enti
 	if !proofNamesThis(proof, channel, hello.Hash) {
 		return Entity{}, "proof channel or declarations (K-1/K-2)"
 	}
-	if _, ok := verifiedSignatureBy(proof.Hash, peer, env.Included); !ok { // D-5's form
+	var peer Entity
+	found := false
+	for _, e := range env.Included {
+		if e.Type != "system/peer" {
+			continue
+		}
+		if pid, ok := peerIDOf(e); !ok || pid != dialed {
+			continue
+		}
+		if kt, _ := e.Text("key_type"); kt != "ed25519" {
+			continue
+		}
+		if _, ok := signatureVerifies(proof.Hash, e.Hash, e, env.Included); ok {
+			peer, found = e, true
+			break
+		}
+	}
+	if !found {
 		return Entity{}, "proof signature"
 	}
 	if hp, ok := hello.Text("peer_id"); !ok || hp != proofPeer || !isCanonicalPeerID(hp) {
@@ -1533,7 +1591,7 @@ func (cc *ClientConnection) ResponseVerifies(resp Envelope, reqHash []byte) bool
 	if !ok || !bytesEqual(got, reqHash) || cc.c == nil {
 		return false
 	}
-	_, ok = verifiedSignatureBy(resp.Root.Hash, cc.c.remotePeer, resp.Included) // D-5's form
+	_, ok = signatureVerifies(resp.Root.Hash, cc.c.remotePeer.Hash, cc.c.remotePeer, resp.Included) // F160 item 4
 	return ok
 }
 

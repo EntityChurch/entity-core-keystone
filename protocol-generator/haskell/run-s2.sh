@@ -295,7 +295,14 @@ run() {
 #         Re-pointed, not added: ReconcileSpec R6 and Fold24Spec V2d/V3a (a root listing
 #         under no covering readable grant: 200 count 0 -> 403, D-10); Align291Spec (A2)'s
 #         expires_at arms (the client now refuses them unsent, D-13).
-FLOOR="${HS_TEST_FLOOR:-967}"
+#   996 = K-33-1 / K-34 / K-35-1, 0.8.3.29 + post-0.8.3.29 DRAFT 2, +29 Post29Spec: F156 2,
+#         F157 3, F159 3, F160 item 1 4, items 3/6 2, item 4 1, D-15 3, D-16 5, F164 2, D-17 4.
+#         Re-pointed, not added: ScopeAlgebraSpec's caller-exclude row (fail-OPEN -> ([], True),
+#         F156); SignatureSlotSpec's refused puts (403 permission_denied -> 400
+#         signature_path_conflict, D-17); OneFormSpec (7)'s SHA-256-form resource target (400
+#         invalid_path -> 403 capability_denied, answered by scope, F164).
+#   997 = + the CRS example (K-33 follow-up: check_resource_scope is §5.2's pseudocode whole).
+FLOOR="${HS_TEST_FLOOR:-997}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

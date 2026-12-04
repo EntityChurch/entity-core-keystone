@@ -127,14 +127,13 @@ let sign_response (t : t) ?(request : string option) (env : Model.envelope) : Mo
 
 (* §3a, the caller's signature half: a system/signature in [env.included] over the
    response root's content hash, by [responder] (its system/peer: signer = its content
-   hash), that verifies under its key. *)
+   hash), that verifies under its key. Post-0.8.3.29 DRAFT 2 F160 item 4 (§6.5's
+   EXECUTE_RESPONSE arm): accept only if signature_verifies holds over the root for the
+   peer asked -- any verifying candidate, never the first by that signer. [responder] is
+   the identity the session's check verified (F160 item 6), not one re-read from this
+   frame. *)
 let response_signed_by ~(responder : Model.entity) (env : Model.envelope) : bool =
-  List.exists
-    (fun (_, (sg : Model.entity)) ->
-      String.equal sg.Model.typ "system/signature"
-      && Model.bytes_field sg "target" = Some env.Model.root.Model.hash
-      && Model.bytes_field sg "signer" = Some responder.Model.hash
-      && Identity.verify_signature sg responder)
+  Capability.signature_verifies ~target:env.Model.root.Model.hash ~signer_id:responder.Model.hash ~signer:responder
     env.Model.included
 
 (* ── grant construction (§4.4 / §5.4) ─────────────────────────────────────── *)
@@ -569,17 +568,12 @@ let of_type typ (included : (string * Model.entity) list) =
 let the_proof included =
   match of_type "system/protocol/connect/session-proof" included with [ p ] -> Some p | _ -> None
 
-(* A signature in [included] whose target is [target], whose signer is [signer] (the
-   content hash of a system/peer) and which verifies against [public_key]. *)
-let proof_signed ~(target : string) ~(signer : string) ~(public_key : string) included : bool =
-  List.exists
-    (fun (sg : Model.entity) ->
-      Model.bytes_field sg "target" = Some target
-      && Model.bytes_field sg "signer" = Some signer
-      && match Model.bytes_field sg "signature" with
-         | Some sb -> Sign.verify ~pub:public_key ~signature:sb ~msg:target
-         | None -> false)
-    (of_type "system/signature" included)
+(* The session proof's signature, both directions (§4.6 step 2, §4.7): signature_verifies
+   (§5.2; post-0.8.3.29 DRAFT 2 F160 items 1-2) over [target] by [signer] (a system/peer:
+   its content hash is the `signer`, its key verifies) -- any verifying candidate in
+   [included] satisfies it. *)
+let proof_signed ~(target : string) ~(signer : Model.entity) included : bool =
+  Capability.signature_verifies ~target ~signer_id:signer.Model.hash ~signer included
 
 (* What either handshake end grants the other (§4.4, 0.8.3.26): "floor ∪ the granter's
    policy entry for that identity", with the matched entry's lifetime. One mint for
@@ -628,22 +622,34 @@ let verify_first_frame ?(channel = "ecs") ~(expect : string) ~(binding : string)
   let* () = req (String.equal hello.Model.typ "system/protocol/connect/hello") "the root is not a hello" in
   let* proof = Option.to_result ~none:"no single session-proof" (the_proof env.Model.included) in
   let* () = req (Model.text_field proof "peer_id" = Some expect) "the proof does not name the dialed peer" in
-  let* peer =
-    Option.to_result ~none:"no single system/peer" (match of_type "system/peer" env.Model.included with [ p ] -> Some p | _ -> None)
-  in
-  let* () = req (Identity.peer_id_of peer = Some expect) "peer_id_of the included system/peer is not the dialed peer" in
-  let* () = req (Model.text_field peer "key_type" = Some "ed25519") "a key_type this peer cannot verify" in
   let* () =
     req (Model.text_field proof "role" = Some "responder" && Model.bytes_field proof "binding" = Some binding)
       "the proof's role or binding"
   in
   let* () = req (proof_names_its_session proof ~channel ~declared:hello) "the proof's channel or declarations (K-1/K-2)" in
-  let* () =
-    req
-      (match Model.bytes_field peer "public_key" with
-       | Some pk -> proof_signed ~target:proof.Model.hash ~signer:peer.Model.hash ~public_key:pk env.Model.included
-       | None -> false)
-      "the proof's signature"
+  (* Post-0.8.3.29 DRAFT 2 F160 item 3: the identity clause and the signature clause are
+     ONE condition on ONE candidate -- some system/peer in `included` has peer_id_of equal
+     to the dialed peer and a key_type this peer can verify, and a signature over the proof
+     whose `signer` is THAT entity's content hash verifies against THAT entity's key. Any
+     candidate satisfying all three passes the frame. Until DRAFT 2 the frame had to carry
+     exactly one system/peer and that one was judged: a decoy (same key, an extra data
+     member, so the same peer_id under another hash) ended the handshake. Two system/peer
+     entities are NOT refused -- §4.4's "exactly one" is the session-proof's.
+     F160 item 6: the candidate that satisfied the check is the identity answered (and so
+     recorded by the transport); nothing downstream re-selects from `included`. Where two
+     satisfy, the first in `included` order is kept -- both derive the dialed peer_id and
+     both signed the proof, so the recorded peer_id is the same either way (keystone F170:
+     the text does not say which entity to keep).
+     PLANT P-F160-3: the single-system/peer selection back -> m1_post29 "F160-3" rows red. *)
+  let satisfies (peer : Model.entity) =
+    Identity.peer_id_of peer = Some expect
+    && Model.text_field peer "key_type" = Some "ed25519"
+    && proof_signed ~target:proof.Model.hash ~signer:peer env.Model.included
+  in
+  let* peer =
+    Option.to_result
+      ~none:"no system/peer naming the dialed peer, with a verifiable key_type, whose signature over the proof verifies"
+      (List.find_opt satisfies (of_type "system/peer" env.Model.included))
   in
   let* () =
     req
@@ -756,7 +762,11 @@ let authenticate (t : t) (conn : conn) (exec : Model.entity) ~(included : (strin
                && proof_names_its_session proof ~channel:conn.channel ~declared:auth ->
             (* step 2: a signature over the proof by the identity built from
                {public_key, key_type}, verifying against public_key. *)
-            if not (proof_signed ~target:proof.Model.hash ~signer:remote_peer.Model.hash ~public_key included) then
+            (* signature_verifies (F160 items 1-2): any verifying candidate by that
+               identity satisfies the step. The identity is ONE value, built from
+               authenticate's own {public_key, key_type}; nothing is selected from
+               `included`, and it is what the session records (item 6). *)
+            if not (proof_signed ~target:proof.Model.hash ~signer:remote_peer included) then
               err 401 "authentication_failed" ~message:"session proof signature absent or invalid"
             (* step 3: the peer_id names this key material. *)
             else if not (Identity.binds_peer_id claimed_peer public_key) then err 401 "identity_mismatch"
@@ -891,8 +901,21 @@ let resource_target (exec : Model.entity) : string option =
    interior empty segments (// ). A single trailing "/" is the listing marker.
    And §5.4 validate_absolute_path's 0.8.3.21 arm: an absolute target whose first
    segment decodes as a peer-id in a form §1.5 does not admit names no peer. *)
-let path_flex_ok (target : string) : bool =
-  if String.contains target '\000' then false
+(* Post-0.8.3.29 DRAFT 2: D-15 -- the target is normalized first (`entity://{p}/x` is
+   `/{p}/x`); D-16 -- §1.4's path rules are Capability.path_rules_hold, the one site (a
+   control character U+0000..U+001F or U+007F, or `//`). Until D-16 only NUL was refused
+   here and `a\x01b` was stored.
+   [~first_segment:false] (a tree GET's target, post-0.8.3.29 DRAFT 2 F164): the first
+   segment of an absolute target is NOT tested -- neither that it is peer-id-shaped nor
+   its form. F164: "A concrete entry whose first segment is not a peer-id is admitted and
+   is answered by scope"; a read of a path no peer's namespace can hold answers from scope
+   and the store (403 / 404), never 400 invalid_path. A PUT keeps the whole test: storage
+   calls validate_absolute_path (D-16), and nothing is stored outside a peer's namespace.
+   Until DRAFT 2 a get of /not-a-peer-id/x under a scope covering it was 400 invalid_path.
+   PLANT P-F164G: test the first segment on get again -> m1_post29 "F164 get" rows red. *)
+let path_flex_ok ?(first_segment = true) (target : string) : bool =
+  let target = Capability.normalize_uri target in
+  if not (Capability.path_rules_hold target) then false
   else
     (* An absolute path "/{peer_id}/rest" is valid (universal address space, §1.4);
        a leading slash whose first segment is NOT a peer_id is rejected. *)
@@ -900,6 +923,7 @@ let path_flex_ok (target : string) : bool =
     let abs_ok, body =
       if Capability.starts_with ~prefix:"/" target then
         (match segs0 with
+         | "" :: first :: _ when not first_segment -> (not (String.equal first ""), List.tl segs0)
          | "" :: first :: _ ->
              (Capability.is_peer_id first && not (Capability.non_canonical_peer_segment target), List.tl segs0)
          | _ -> (false, segs0))
@@ -1193,7 +1217,7 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
         err 400 "ambiguous_resource" ~message:"tree: more than one effective target"
       else
         let target = List.hd eff in
-        if not (path_flex_ok target) then err 400 "invalid_path" ~message:target
+        if not (path_flex_ok ~first_segment:false target) then err 400 "invalid_path" ~message:target
         else if target = "" || target.[String.length target - 1] = '/' then
           build_listing t ~included ~caller_cap ~pattern ~exclude
             ~path:(Capability.canonicalize ~local_peer:t.local_peer target) ()
@@ -1271,12 +1295,25 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
                              at each signer's slot (the store's choke point verifies). *)
                           bind_carried_signatures t ~included e;
                           ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))
+                      (* Post-0.8.3.29 DRAFT 2 D-17 (F166): a put at a signature slot
+                         /{p}/system/signature/{hex(t)} binds only a system/signature whose
+                         `target` IS t, whose `signer` derives p and which verifies
+                         (Store.verifies_at_slot compares all three); anything else -- another
+                         signer or target, one that does not verify, not a signature, or a
+                         slot holding a DIFFERENT verifying signature -- binds nothing, here
+                         or anywhere (never relocated), and is 400 signature_path_conflict.
+                         The SAME signature already bound is a re-bind, not a conflict.
+                         Ingestion (bind_carried_signatures) is unchanged: a carried
+                         signature that cannot bind is skipped, never a refusal (keystone
+                         F167). Until D-17 both arms were 403 permission_denied -- a fact
+                         about the handler's own grant, which nothing here judged.
+                         PLANT P-D17: 403 permission_denied back -> m1_post29 "D17" rows red. *)
                       | Error `Unverified ->
-                          err 403 "permission_denied"
-                            ~message:"tree: a signature slot binds only a signature that verifies for its signer and target"
+                          err 400 "signature_path_conflict"
+                            ~message:"tree: a signature slot binds only a signature over its target, by its signer, that verifies"
                       | Error `Slot_taken ->
-                          err 403 "permission_denied"
-                            ~message:"tree: the signature slot already holds a verified signature"))
+                          err 400 "signature_path_conflict"
+                            ~message:"tree: the signature slot already holds a different verified signature"))
               | None -> err 400 "unexpected_params" ~message:"put: missing entity")
   | other -> err 501 "unsupported_operation" ~message:("tree: " ^ other)
 
@@ -1391,14 +1428,16 @@ let authority_to_persist (t : t) ~(included : (string * Model.entity) list) (cap
     match peer_of signer_h with
     | None -> None
     | Some signer -> (
-        match Identity.peer_id_of signer, Capability.find_signatures_targeting ~target:link.Model.hash included with
-        | Some pid, sigs -> (
-            match List.find_opt (fun (sg : Model.entity) -> Model.bytes_field sg "signer" = Some signer_h) sigs with
-            | Some sg ->
-                let path = "/" ^ pid ^ "/system/signature/" ^ Model.hex link.Model.hash in
-                if Store.hash_at t.store ~path = Some sg.Model.hash then None else Some (path, sg)
-            | None -> None)
-        | None, _ -> None)
+        (* Post-0.8.3.29 DRAFT 2 F160 item 6: persist the signature that SATISFIES the
+           check (Capability.verifying_signature), never the first one by this signer --
+           which may be a planted one that does not verify. Until DRAFT 2 this took the
+           first signature by the signer from a target-only lookup (now removed). *)
+        match Identity.peer_id_of signer,
+              Capability.verifying_signature ~target:link.Model.hash ~signer_id:signer_h ~signer included with
+        | Some pid, Some sg ->
+            let path = "/" ^ pid ^ "/system/signature/" ^ Model.hex link.Model.hash in
+            if Store.hash_at t.store ~path = Some sg.Model.hash then None else Some (path, sg)
+        | _ -> None)
   in
   let per_link (link : Model.entity) =
     let signers =
@@ -2235,13 +2274,28 @@ let internal_error_response (env : Model.envelope) : Model.envelope option =
    Until DRAFT 3 only `targets` was admitted, and an unmatchable exclude emptied the
    effective set (get: 400 path_required) or was ignored (200).
    PLANT P-D14: admit `targets` only -> m1_amend3 "D14" rows red. *)
+(* 0.8.3.29 F157 + post-0.8.3.29 DRAFT 2 (D-15, D-16, F164): each entry of `targets` AND
+   `exclude`, NORMALIZED (§1.4; `entity://{p}/x` is `/{p}/x`, D-15) and otherwise as
+   written, that breaks §1.4's path rules (Capability.path_rules_hold: a control
+   character, an empty segment -- D-16) or canonicalizes to NEVER_MATCH is 400
+   invalid_path. Admission does NOT call validate_absolute_path and does not test the first
+   segment (F164): `exclude: ["/*/secret"]` and `targets: ["/not-a-peer-id/x"]` are
+   admitted and answered by scope. Admission runs before scope, so `a\x01b` is 400 even
+   under a grant that would deny it.
+   Until 0.8.3.29 an entry with an empty segment (`/a//secret`) or a control character
+   was admitted; `entity://{p}/x` was refused (its `//`).
+   PLANTS: P-F157 drop path_rules_hold here; P-D15A test the entry before normalize. *)
+let entry_inadmissible ~local_peer (p : string) : bool =
+  let n = Capability.normalize_uri p in
+  (not (Capability.path_rules_hold n)) || String.equal (Capability.canonicalize ~local_peer n) Capability.never_match
+
 let resource_inadmissible (t : t) (exec : Model.entity) : bool =
   let unmatchable key =
     match Option.bind (Model.field exec "resource") (fun r -> Model.map_get r key) with
     | Some (Cbor.Array l) ->
         List.exists
           (function
-            | Cbor.Text p -> String.equal (Capability.canonicalize ~local_peer:t.local_peer p) Capability.never_match
+            | Cbor.Text p -> entry_inadmissible ~local_peer:t.local_peer p
             | _ -> true)
           l
     | _ -> false

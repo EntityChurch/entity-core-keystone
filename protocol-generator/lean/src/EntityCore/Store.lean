@@ -194,7 +194,8 @@ def bindCore (s : Store) (path : String) (e : Entity) (extra : List Entity)
       pure true
 
 /-- `bind`, reporting whether it bound: `false` only for an S-10 refusal at a signature
-slot. A wire handler answers that refusal (tree:put: 403 `permission_denied`). -/
+slot. A wire handler answers that refusal (tree:put: `400 signature_path_conflict`,
+post-0.8.3.29 DRAFT 2 D-17; it was 403 `permission_denied`). -/
 def bindChecked (s : Store) (path : String) (e : Entity) (extra : List Entity := []) : IO Bool :=
   bindCore s path e extra false
 

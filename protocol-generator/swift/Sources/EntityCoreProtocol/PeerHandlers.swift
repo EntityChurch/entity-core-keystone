@@ -173,13 +173,12 @@ extension Peer {
         guard let remotePeer = try? Model.make(type: "system/peer", fields: [
             ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
         ]) else { return fallbackError() }
+        // F160 item 2 (post-0.8.3.29 DRAFT 2): `signature_verifies` (§5.2) — any such signature
+        // that verifies satisfies the step. The identity is `authenticate`'s own one value; nothing
+        // is selected from `included` (§4.6 is unaffected by item 3).
         let possessed = proofHashes.contains { ph in
-            Capability.signaturesTargeting(ph, in: env.included).contains { sig in
-                guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(remotePeer.hash),
-                      sig.data.textAt("algorithm") == keyType,
-                      let sb = sig.data.bytesAt("signature") else { return false }
-                return Signing.verify(publicKey: pubkey, message: ph, signature: sb)
-            }
+            Capability.signatureVerifies(target: ph, signerID: remotePeer.hash, publicKey: pubkey,
+                                         included: env.included, algorithm: keyType)
         }
         guard possessed else { return connectRefusal(requestID, 401, "authentication_failed") }
         // §4.6 step 3 — IDENTITY BINDING, derived and compared in the one form.
@@ -512,12 +511,18 @@ extension Peer {
                     return try errorResponse(requestID: requestID, status: 409, code: "hash_mismatch")
                 }
             }
-            // S-10 (post-0.8.3.25 rev 4): a signature slot binds only a signature that
-            // verifies there and never displaces a verified one — refused in the store's
-            // bind step itself (the one choke point), answered 403 `permission_denied`. The
-            // signer resolves through the request's view.
+            // S-10 (post-0.8.3.25 rev 4) as ruled by post-0.8.3.29 DRAFT 2 D-17 (F166): a put at
+            // `/{p}/system/signature/{hex(t)}` binds only a `system/signature` whose `target` IS
+            // `t` (compared), whose `signer` derives `p` (§7.4) and which verifies — and never
+            // displaces a different verifying one. Otherwise it binds NOTHING, at that path or
+            // any other (never relocated; the carried-signature step below is not reached), and
+            // answers `400 signature_path_conflict` (§3.5): the caller's bytes and the slot
+            // disagree, which depends only on the request and the slot, not on any handler grant.
+            // The same signature already bound is a no-op, not a conflict. Refused in the store's
+            // bind step (the one choke point); the signer resolves through the request's view.
+            // BEFORE: 403 `permission_denied`, §3.3's code for a failed HANDLER grant.
             guard await store.bind(path: canon, entity, view: ctx.included) else {
-                return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
+                return try errorResponse(requestID: requestID, status: 400, code: "signature_path_conflict",
                                          message: "tree: a signature slot binds only a signature that verifies for that signer and target, and never displaces a verified one")
             }
             // D8's one exception: the verified signatures `included` carries over THE ENTITY
@@ -600,8 +605,14 @@ extension Peer {
     /// target before canonicalize. Reject null byte, a leading slash whose first
     /// segment is not a peer_id, and `.`/`..`/interior-empty (`//`) segments. A
     /// single trailing "/" is the listing marker (allowed).
-    func pathFlexOK(_ target: String) -> Bool {
-        if target.utf8.contains(0) { return false }
+    ///
+    /// post-0.8.3.29 DRAFT 2: the target is NORMALIZED first (D-15 — `entity://{p}/x` is `/{p}/x`;
+    /// BEFORE, the raw scheme's `//` read as an empty segment and the read answered 400), and
+    /// §1.4's rules are `pathRulesHold` (D-16 — U+0000…U+001F and U+007F refused at a tree write
+    /// and read; BEFORE, only NUL was).
+    func pathFlexOK(_ rawTarget: String) -> Bool {
+        let target = Capability.normalizeURI(rawTarget)
+        guard Capability.pathRulesHold(target) else { return false }
         var segs = target.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         if target.hasPrefix("/") {
             // segs[0] == "" (leading slash); segs[1] must be a peer_id.

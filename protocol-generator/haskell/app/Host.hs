@@ -56,7 +56,7 @@ import qualified Data.Text as T
 
 import EntityCore.Codec.CBOR (encode)
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
+import EntityCore.Identity (Identity (..), identityOfSeed, signEntity, verifySignature)
 import EntityCore.Model (Entity (..), Envelope (..), bytesField, entityOfCbor, entityToCbor, envelopeName, envelopeToCbor, field, makeEntity, textField, uintField)
 import EntityCore.Peer (Conn (..), DialTarget (..), OutboundResult (..), Peer (..), Remote (..), channelName, createPeer, responseAcceptable, responseSignedBy, signResponsesRef, verifyResponsesRef, withFields)
 import EntityCore.SeedPolicy (SeedPolicy (..))
@@ -255,10 +255,14 @@ credOf ident d = do
   (result, inc) <- dGrant d
   th <- bytesField result "token"
   token <- lookup th inc
-  sig <- case [e | (_, e) <- inc, entType e == "system/signature", bytesField e "target" == Just th] of
+  -- Post-0.8.3.29 DRAFT 2 F160 items 1/6: the token's signature carried forward is
+  -- one by the granter that VERIFIES — never the first signature over the token,
+  -- which anyone who could add to included chose.
+  let granter = remotePeerEntity (dRemote d)
+  sig <- case [e | (_, e) <- inc, entType e == "system/signature", bytesField e "target" == Just th, bytesField e "signer" == Just (entHash granter), verifySignature e granter] of
     (e : _) -> Just e
     _ -> Nothing
-  pure (Cred ident token sig (remotePeerEntity (dRemote d)))
+  pure (Cred ident token sig granter)
 
 nowMsH :: IO Word64
 nowMsH = round . (* 1000) <$> getPOSIXTime

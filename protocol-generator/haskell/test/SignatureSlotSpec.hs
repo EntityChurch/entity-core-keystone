@@ -10,8 +10,11 @@
 -- signatures it carries, register, bootstrap, the owner cap, revoke) goes through it
 -- — so the rows below drive it from each entry: tree put through the real
 -- 'dispatch', and 'Store.bind' directly (what every handler calls). A refused tree
--- put answers 403 @permission_denied@. (Envelope ingestion is gone: D8 of the M1
--- round, 2026-10-11 — row (3) now asserts it binds nothing.)
+-- put answers 400 @signature_path_conflict@ — RE-POINTED (K-34, post-0.8.3.29
+-- DRAFT 2 D-17): it answered 403 @permission_denied@ until then, a code §3.3 gives
+-- to the handler's own grant. The row names below still say "403"; the assertion
+-- is 'pd'. (Envelope ingestion is gone: D8 of the M1 round, 2026-10-11 — row (3)
+-- now asserts it binds nothing.)
 --
 -- RED (2026-10-07, before any source change): rows (1)-(7) and (9) failed — every
 -- junk/mis-slotted/mis-targeted/non-signature put answered 200 and bound, and the
@@ -81,8 +84,10 @@ slotOf who t = "/" <> idPeerId who <> "/system/signature/" <> hexOf (entHash t)
 boundAt :: H -> Text -> IO (Maybe BS.ByteString)
 boundAt h = Store.hashAt (peerStore (hPeer h))
 
+-- | The refusal of a tree put at a signature slot: D-17's 400
+-- signature_path_conflict (was 403 permission_denied).
 pd :: (Int, Maybe Text)
-pd = (403, Just "permission_denied")
+pd = (400, Just "signature_path_conflict")
 
 spec :: Spec
 spec = describe "S-10 (post-0.8.3.25 rev 4): a signature is bound at its slot only after it verifies" $ do

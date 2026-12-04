@@ -258,9 +258,20 @@ def splitSegs (s : String) : List String :=
   | "" :: rest => rest
   | parts => parts
 
-/-- §1.4 URI normalization: strip the `entity://` scheme to an absolute path. -/
+/-- §1.4 URI normalization: strip the `entity://` scheme to an absolute path. The identity on
+every input that does not start with `entity://`. -/
 def normalizeUri (uri : String) : String :=
   if uri.startsWith "entity://" then "/" ++ (uri.drop "entity://".length).toString else uri
+
+/-- §1.4's path rules, THE ONE SITE (post-0.8.3.29 DRAFT 2, D-16 / F163): no control
+character — U+0000 to U+001F, or U+007F — and no empty segment (consecutive `/`). Every other
+UTF-8 character is valid in a segment: C1 (U+0080–U+009F, two bytes in UTF-8) and SPACE are
+admitted. Called first by `validateAbsolutePath` (dispatch, storage, entity-data path fields)
+and by §6.5 resource admission on each NORMALIZED entry (`Peer.resourceEntryAdmissible`).
+`true` = the rules hold. -/
+def pathRulesHold (path : String) : Bool :=
+  !path.toList.any (fun c => c.toNat ≤ 0x1F || c.toNat == 0x7F)
+    && (path.splitOn "//").length == 1
 
 /-- The unmatchable value (0.8.2.20), in this peer's SEGMENT representation:
 `splitSegs "/never-match"`. Unreachable as a canonical path by CONSTRUCTION — its
@@ -280,9 +291,18 @@ matched no literal, so a grant exclude carrying it carved out nothing and the gr
 was silently wider than its author wrote (measured on the wire 2026-09-14). A
 non-match is the desired outcome in an INCLUDE and the opposite of it in an EXCLUDE. -/
 def canonSegs (frame : String) (path : String) : List String :=
-  if path.startsWith "./" || path.startsWith "../" then neverMatch
+  -- An absolute path passes through. Tested FIRST: no absolute path starts with `./`, `../`,
+  -- `*/` or `entity://`, so the order of these arms is unobservable, and this one is the arm
+  -- `canonSegs_absolute_frame_independent` reduces by.
+  if path.startsWith "/" then splitSegs path
+  -- post-0.8.3.29 DRAFT 2, D-15: `canonicalize`'s FIRST step is `normalize` (§1.4) — the
+  -- scheme's `//` is URI syntax, not two separators, so `entity://{p}/x` is `/{p}/x`. Without
+  -- it the peer-relative arm below rooted it as `/{local}/entity:/…/x`, unmatchable.
+  -- `entity://{p}//x` and `entity:///x` normalize to paths with an empty segment, which §1.4's
+  -- path rules (admission) still refuse.
+  else if path.startsWith "entity://" then splitSegs (normalizeUri path)
+  else if path.startsWith "./" || path.startsWith "../" then neverMatch
   else if path.startsWith "*/" then neverMatch
-  else if path.startsWith "/" then splitSegs path
   else splitSegs ("/" ++ frame ++ "/" ++ path)
 
 /-- Pattern match over canonical segments (§5.4). Total, structurally recursive on
@@ -896,7 +916,9 @@ def nonCanonicalPeerSegment (path : String) : Bool :=
 /-- §5.4 `canonicalize` over a STRING, total: the reserved relative forms (`./`, `../`)
 and the bare peer wildcard (`*/`) yield `NEVER_MATCH` (`/never-match`); an absolute
 path passes through; a peer-relative one is rooted at `/{localPeer}/`. -/
-def canonicalizePath (localPeer path : String) : String :=
+def canonicalizePath (localPeer path0 : String) : String :=
+  -- D-15: normalize first (the identity on everything but `entity://…`).
+  let path := normalizeUri path0
   if path.startsWith "./" || path.startsWith "../" || path.startsWith "*/" then "/never-match"
   else if path.startsWith "/" then path
   else "/" ++ localPeer ++ "/" ++ path
@@ -907,6 +929,9 @@ segment that decodes as a peer-id whose key_type has a declared form is in that 
 a key_type with no declared form passes on `is_peer_id` alone). `NEVER_MATCH` fails by
 construction (`never-match` is not a peer-id). `true` = ok. -/
 def validateAbsolutePath (path : String) : Bool :=
+  -- post-0.8.3.29 DRAFT 2, D-16: §1.4's path rules FIRST (`pathRulesHold`), then the
+  -- absolute-path and first-segment tests. Its callers answer `400 invalid_path`.
+  pathRulesHold path &&
   path.startsWith "/" &&
   (let seg := (((path.drop 1).toString.splitOn "/").head?).getD ""
    isPeerId seg
@@ -922,9 +947,33 @@ def extractPeer (localPeer uri : String) : String :=
   let first := firstSegment (normalizeUri uri)
   if isPeerId first then first else localPeer
 
-/-- §5.4 concrete-target resource subset under the §PR-8 frame split: the request
-TARGET + caller EXCLUDE stay on the local frame; the GRANT's resource patterns
-canonicalize on the GRANTER frame. -/
+/-- §5.2 `effective_targets`' set, as one function the authorizer (`checkResourceScope`)
+and the handler (`effectiveTargets`) share — §5.2: "THE AUTHORIZER AND THE HANDLER MUST
+BOTH DERIVE THEIR SUBJECT FROM THIS ONE FUNCTION". F156's arm first: an unmatchable caller
+exclude covers every target. -/
+def effectiveSurvivors (localPeer : String) (targets callerExcl : List String) : List String :=
+  if callerExcl.any (fun x => canonSegs localPeer x == neverMatch) then [] else
+  targets.filter (fun t =>
+    !(callerExcl.any (fun x => matchesSegNM (canonSegs localPeer t) (canonSegs localPeer x))))
+
+/-- A pattern target ends in `*` (§5.2: "Pattern targets (ending in *)"). -/
+def isPatternSegs (ct : List String) : Bool :=
+  (ct.getLast?.map (fun s => s.endsWith "*")).getD false
+
+/-- §5.2 `patterns_overlap`: one pattern's fixed prefix is a prefix of the other's. -/
+def patternsOverlapSegs (a b : List String) : Bool :=
+  let strip (p : List String) : List String := if p.getLast? == some "*" then p.dropLast else p
+  let pa := strip a
+  let pb := strip b
+  pb.isPrefixOf pa || pa.isPrefixOf pb
+
+/-- §5.2 `check_resource_scope`, the pseudocode whole (K-33 follow-up, 2026-10-20), under the
+§PR-8 frame split: the request TARGET + caller EXCLUDE stay on the local frame; the GRANT's
+resource patterns canonicalize on the GRANTER frame. Until then this was the "concrete-target
+subset": it skipped caller-excluded targets inline (a second derivation of the effective set),
+never ran `validateAbsolutePath` on a concrete target — so F164's `/not-a-peer-id/x` passed
+scope and reached the store as `404` where the text and the reference answer `403` — and had
+no pattern arm. -/
 def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : Scope) : Bool :=
   let targets := match mapGet resource "targets" with | some a => textList a | none => []
   let callerExcl := match mapGet resource "exclude" with | some a => textList a | none => []
@@ -937,10 +986,16 @@ def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : 
   -- reached on a sentinel, because matchesSegNM answers false.
   !excludeUnmatchable granterPeer s.excl &&
   !targets.isEmpty &&
-  targets.all (fun tgt =>
+  (effectiveSurvivors localPeer targets callerExcl).all (fun tgt =>
     let ct := canonSegs localPeer tgt
-    if coveredLocal callerExcl ct then true
+    -- Concrete targets are validated at the protocol boundary, the verdict consumed.
+    if !isPatternSegs ct && !validateAbsolutePath (canonicalizePath localPeer tgt) then false
     else if !coveredGrant s.incl ct then false
+    else if isPatternSegs ct then
+      -- every grant exclude overlapping the pattern must be covered by a caller exclude
+      s.excl.all (fun ge =>
+        let cge := canonSegs granterPeer ge
+        cge != neverMatch && (!patternsOverlapSegs ct cge || coveredLocal callerExcl cge))
     else !coveredGrant s.excl ct)
 
 /-- Post-0.8.3.25 rev 4 S-13, the `constraints` half: every key of a grant entry's
@@ -1011,15 +1066,17 @@ def effectiveTargets (localPeer : String) (exec : Entity) : List String × Bool 
     | some targetsV =>
       let targets := textList targetsV
       let callerExcl := match mapGet r "exclude" with | some a => textList a | none => []
-      -- The caller-exclude arm is fail-OPEN on an unmatchable pattern (§5.4's table
-      -- rules it separately from the grant arm): `canonSegs` answers the sentinel and
-      -- `matchesSegNM` then answers false, so the target simply SURVIVES. That
-      -- asymmetry is 0.8.2.21's whole point and it is INHERITED from the primitives
-      -- here rather than restated.
-      let dropped (t : String) : Bool :=
-        let ct := canonSegs localPeer t
-        callerExcl.any (fun x => matchesSegNM ct (canonSegs localPeer x))
-      (targets.filter (fun t => !dropped t), true)
+      -- 0.8.3.29 F156: AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET. FIRST, before any
+      -- target is tested: `matchesSegNM` is false on `NEVER_MATCH`, so without this arm the
+      -- exclude is ignored and the operation is wider than the request. An inbound request
+      -- never reaches here with one (§6.5 admission refuses it); in-process sub-dispatch can.
+      -- The set is empty: §3.3's narrowed-to-empty (`resource` PRESENT).
+      -- (This SUPERSEDES the 0.8.2.21 reading this site used to carry — the caller arm here
+      -- was fail-OPEN on the sentinel and the target SURVIVED. §5.4's table now rules this
+      -- site as the fifth: the sentinel covers every target. `is_covered_by` elsewhere, the
+      -- per-entry listing filter, is unchanged.) The arm lives in `effectiveSurvivors`,
+      -- shared with `checkResourceScope`.
+      (effectiveSurvivors localPeer targets callerExcl, true)
   | _ => ([], false)
 
 /-- §6.3's handler-level path check.

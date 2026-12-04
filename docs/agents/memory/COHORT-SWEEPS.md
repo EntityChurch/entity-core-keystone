@@ -20,6 +20,23 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A SPIKE BUILT TO A DRAFT'S END STATE ENFORCES WHAT THE DRAFT PHASES IN — CARRYING IT TO `dev` UNCHANGED CUTS OFF EVERY SEAT STILL MID-PHASE
 
 - A BUILDER BRIEF'S EXAMPLE IS A CLAIM ABOUT THE TEXT — AND WHEN IT IS WRONG, THE SPLIT IT CAUSES READS EXACTLY LIKE ONE THE TEXT CAUSED
+- A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest
+
+- **A FUNCTION THE SPEC GIVES AS PSEUDOCODE DRIFTS IN EVERY GENERATED PEER AT ONCE, AND A 0F CENSUS CANNOT SEE IT — the oracle's rows drive the inputs its author pictured, and the handler's re-check masks the rest.** CANDIDATE 2026-10-20 (first occurrence). **What happened:** the K-34 probe split one input,
+  `targets: ["/not-a-peer-id/x"]` — `404` at lean and ocaml, `403` at go, haskell, swift and go's reference.
+  Reading each peer's `check_resource_scope` against §5.2's pseudocode then found three gaps, on all five, at
+  a `905 · 0F` pin: the subject derived a second time inline instead of from `effective_targets` (against the
+  section's own *"MUST BOTH DERIVE THEIR SUBJECT FROM THIS ONE FUNCTION"*), no pattern arm at four, no concrete
+  validation at two. **Mechanism:** one generation lineage paraphrased the function once (*"concrete-target
+  subset only"*, said a comment) and every peer inherited the paraphrase; the oracle's rows drive concrete
+  targets under catch-all grants, where the paraphrase and the text agree; and §6.3's handler re-check refused
+  what the scope check let through, so nothing reached the wire. **The same build found the F160 class at all
+  five (§4.7's identity selected before judged)**, which no site list named — the same shape: a check set built
+  from the inputs someone pictured is blind to the paraphrase. **Enforcement point (OWED, not built):** a
+  pseudocode-transcription unit test per M1 peer, rows taken from the arms of §5.2's `check_resource_scope`,
+  `effective_targets` and `signature_verifies` — each arm one input, refused beside admitted. Until it exists,
+  this entry is a candidate and the K-33 follow-up's per-peer `CRS` tests are the only coverage.
+
 ---
 
 - **CURRENT STATE 2026-08-21 — the `c1b0708` re-pin IS landed; M1 is 5/5 at 0-FAIL.** Both anchors

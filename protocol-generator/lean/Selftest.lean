@@ -302,11 +302,13 @@ def scopeCases : List (String × Bool × Bool) := [
   ("effectiveTargets: a non-array `targets` is PRESENT-and-empty, never absent",
     effectiveTargets lp (execRes (.map [(.text "targets", .text "not-an-array")]))
       == (([] : List String), true), true),
-  -- §5.4 rules the CALLER arm separately from the grant arm: the sentinel carves out
-  -- nothing here, so the target SURVIVES. Fail-OPEN, and the asymmetry is the point.
-  ("effectiveTargets: the caller-exclude arm is fail-OPEN on an unmatchable pattern",
+  -- SUPERSEDED IN PLACE (0.8.3.29 F156): this row asserted the caller arm was fail-OPEN on an
+  -- unmatchable exclude ("the target SURVIVES"). §5.4's table now rules effective_targets as a
+  -- fifth consumer: an unmatchable caller exclude covers EVERY target, so the set is empty.
+  -- The K33 F156 rows (k33Cases) carry the plant and the paired admitted input.
+  ("effectiveTargets: an unmatchable caller exclude covers every target -> ([], true) (F156)",
     effectiveTargets lp (execRes (targetsExclV ["system/type/qA"] ["../nope"]))
-      == (["system/type/qA"], true), true),
+      == (([] : List String), true), true),
 
   -- ── §6.3 check_path_permission ──
   -- THE FIXTURE-VALIDATING CASE. Without it the denies below would all pass against
@@ -4712,9 +4714,9 @@ def s10Cases : IO (List (String × Bool × Bool)) := do
   let p2 ← s10Put peer cSlot cGood
   let p3 ← s10Put peer cSlot cJunk
   rows := rows ++ [
-    (s!"S10t junk at the client's own slot -> 403 permission_denied (got {p1})", r4Is p1 403 "permission_denied", true),
+    (s!"S10t junk at the client's own slot -> 400 signature_path_conflict (D-17; was 403 permission_denied) (got {p1})", r4Is p1 400 "signature_path_conflict", true),
     (s!"S10t the genuine signature -> 200 (got {p2})", r4Is p2 200 "", true),
-    (s!"S10t junk again -> 403 permission_denied (got {p3})", r4Is p3 403 "permission_denied", true),
+    (s!"S10t junk again -> 400 signature_path_conflict (D-17) (got {p3})", r4Is p3 400 "signature_path_conflict", true),
     ("S10t ... and the genuine signature is still bound", ← s10BoundIs peer cSlot cGood, true) ]
   let lSlot := s10SlotOf peer.localPeer tgt.hash
   let lJunk := s10Sig tgt.hash peer.identity.identityHash s10Zero
@@ -4724,11 +4726,11 @@ def s10Cases : IO (List (String × Bool × Bool)) := do
   let q3 ← s10Put peer lSlot lJunk
   let q4 ← s10Put peer lSlot cGood
   rows := rows ++ [
-    (s!"S10t junk at the local peer's slot -> 403 permission_denied (got {q1})", r4Is q1 403 "permission_denied", true),
+    (s!"S10t junk at the local peer's slot -> 400 signature_path_conflict (D-17) (got {q1})", r4Is q1 400 "signature_path_conflict", true),
     (s!"S10t the local peer's genuine signature -> 200 (got {q2})", r4Is q2 200 "", true),
-    (s!"S10t junk again -> 403 permission_denied (got {q3})", r4Is q3 403 "permission_denied", true),
-    (s!"S10t the CLIENT's genuine signature at the LOCAL slot (F-1) -> 403 permission_denied (got {q4})",
-      r4Is q4 403 "permission_denied", true),
+    (s!"S10t junk again -> 400 signature_path_conflict (D-17) (got {q3})", r4Is q3 400 "signature_path_conflict", true),
+    (s!"S10t the CLIENT's genuine signature at the LOCAL slot (F-1) -> 400 signature_path_conflict (D-17) (got {q4})",
+      r4Is q4 400 "signature_path_conflict", true),
     ("S10t ... and the local signature is still bound", ← s10BoundIs peer lSlot lGood, true) ]
   -- ── S10i: envelope ingest ────────────────────────────────────────────────────
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -9281,6 +9283,471 @@ def k32Cases : IO (List (String × Bool × Bool)) := do
       d14OkNoH == (404, "handler_not_found"), true) ]
 
 
+
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- K33 — 0.8.3.29 (F156 F157 F159) and post-0.8.3.29 DRAFT 2 (F160 items 1–6, D-15, D-16,
+-- F164, D-17). One group per ruling; every refused input beside an admitted one
+-- (GUIDE-CONFORMANCE §2.4a, F165); every decoy planted in BOTH orders.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- A one-character string (`Char.ofNat n`): the control characters D-16 rules on. -/
+def k33Ch (n : Nat) : String := String.singleton (Char.ofNat n)
+
+/-- Lexicographic `<` on byte lists: ECF's order for equal-length map keys. -/
+def k33LtL : List UInt8 → List UInt8 → Bool
+  | [], _ :: _ => true
+  | _, [] => false
+  | x :: xs, y :: ys => if x < y then true else if y < x then false else k33LtL xs ys
+
+def k33Lt (a b : ByteArray) : Bool := k33LtL a.toList b.toList
+
+/-- A decoy `system/peer`: `honest`'s `public_key` and `key_type` (so the same `peer_id`)
+plus an extra data member the decoder ignores, so another content hash — ground until it sorts
+BEFORE (`first`) or AFTER the honest entity in ECF key order. -/
+def k33Decoy (honest : Entity) (first : Bool) : Entity := Id.run do
+  let base : List (Value × Value) := match honest.data with | .map kvs => kvs | _ => []
+  let mut d := make "system/peer" (.map (base ++ [(.text "k33_decoy", .uint 0)]))
+  for n in [0:512] do
+    d := make "system/peer" (.map (base ++ [(.text "k33_decoy", .uint (UInt64.ofNat n))]))
+    if k33Lt d.hash honest.hash == first then return d
+  return d
+
+/-- `sig` re-attributed to `signer` (the same target and the same bytes): it verifies under
+the same key, whichever of two same-key entities it names. -/
+def k33Reattr (sig : Entity) (signer : ByteArray) : Entity :=
+  match sig.data with
+  | .map kvs => make "system/signature" (.map (kvs.map (fun kv => match kv.1 with
+      | .text "signer" => (kv.1, .bytes signer) | _ => kv)))
+  | _ => sig
+
+/-- `sig` with its optional `algorithm` member dropped: a DIFFERENT entity that still verifies. -/
+def k33NoAlg (sig : Entity) : Entity :=
+  match sig.data with
+  | .map kvs => make "system/signature" (.map (kvs.filter (fun kv => match kv.1 with
+      | .text "algorithm" => false | _ => true)))
+  | _ => sig
+
+/-- Dial `pb` (served with `edit` applied to its first frame) from `pa`; `some d` when the
+session established. -/
+def k33Dial (pa pb : EntityCore.Peer.Peer) (edit : Envelope → Envelope) :
+    IO (Option EntityCore.Transport.Dialed) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection pb s (firstFrameEdit := edit)) .dedicated
+  match ← within 8000 (EntityCore.Transport.dial pa port pb.localPeer) with
+  | some (.ok d) => pure (some d)
+  | _ => pure none
+
+set_option maxRecDepth 16000 in
+def k33Cases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let lp := peer.localPeer
+  let ip := (400, "invalid_path")
+  let send (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn clientSelf) e
+  let narrowTree := [gV ["system/tree"] ["app/*"] ["get"]]
+  let treeReq (op : String) (extra : List (String × Value)) (rid : String)
+      (grants : List Value := EntityCore.Peer.openGrantsScope) (params : Option Entity := none) : Envelope :=
+    let base := k29Req peer clientSelf extra (grants := grants) (rel := "system/tree") (op := op) (rid := rid)
+    match params with
+    | none => base
+    | some p =>
+      let root := k29With base.root [("params", toCbor p)]
+      let sg := EntityCore.Identity.signEntity clientSelf root
+      { root, included := base.included.filter (fun kv => kv.2.typ != "system/signature"
+            || !(match bytesField kv.2 "target" with | some t => baEq t base.root.hash | none => false))
+          ++ [(sg.hash, sg)] }
+  let get (extra : List (String × Value)) (rid : String) (grants : List Value := EntityCore.Peer.openGrantsScope) :=
+    send (treeReq "get" extra rid grants)
+  let echo (extra : List (String × Value)) (rid : String) (grants : List Value := EntityCore.Peer.openGrantsScope) :=
+    send (k29Req peer clientSelf extra (grants := grants) (rid := rid))
+  let putReq (rel : String) (e : Entity) (rid : String) : IO (Nat × String) :=
+    send (treeReq "put" [("resource", targetsV [rel])] rid
+      (params := some (make "system/tree/put-request" (.map [(.text "entity", toCbor e)]))))
+  -- ══ F156 (0.8.3.29): effective_targets — an unmatchable CALLER exclude covers every target.
+  -- PLANT K33-F156: drop effectiveTargets' NEVER_MATCH guard — the rows answer (["app/x"], true).
+  let execRes (r : Value) : Entity := make "system/protocol/execute" (.map [(.text "resource", r)])
+  let et (ts xs : List String) := EntityCore.Capability.effectiveTargets lp (execRes (targetsExclV ts xs))
+  let f156a := et ["app/x"] ["../nope"]
+  let f156b := et ["app/x", "app/y"] ["*/x"]
+  let f156c := et ["app/x"] ["app/z", "./q"]
+  let f156d := et ["app/x"] ["./q", "app/z"]
+  let f156ok := et ["app/x", "app/y"] ["app/y"]
+  let f156none := et ["app/x"] ["app/z"]
+  -- ══ F157 (0.8.3.29): admission over targets AND exclude — §1.4's rules, or NEVER_MATCH → 400.
+  -- PLANT K33-F157: resourceAdmissible back to `targets` only — the exclude rows answer 200.
+  let f157tDbl ← echo [("resource", targetsV ["/a//secret"])] "k33-157td"
+  let f157xDbl ← echo [("resource", targetsExclV ["app/x"] ["/a//secret"])] "k33-157xd"
+  let f157xNul ← echo [("resource", targetsExclV ["app/x"] ["a" ++ k33Ch 0 ++ "b"])] "k33-157xn"
+  let f157xNM ← echo [("resource", targetsExclV ["app/x"] ["../x"])] "k33-157xm"
+  let f157tNM ← echo [("resource", targetsV ["*/x"])] "k33-157tm"
+  let f157xOk ← echo [("resource", targetsExclV ["app/x"] ["/*/secret"])] "k33-157xo"
+  let f157tOk ← echo [("resource", targetsV ["app/x"])] "k33-157to"
+  -- ══ F164 (DRAFT 2): admission does not call validate_absolute_path, nor test segment one.
+  -- PLANT K33-F164: admission runs validateAbsolutePath on an absolute entry — the
+  -- not-a-peer-id rows answer 400 invalid_path.
+  let f164open ← echo [("resource", targetsV ["/not-a-peer-id/x"])] "k33-164o"
+  let f164narrow ← echo [("resource", targetsV ["/not-a-peer-id/x"])] "k33-164n" (grants := narrowTree)
+  let f164star ← get [("resource", targetsExclV [""] ["/*/secret"])] "k33-164s"
+  let f164dbl ← echo [("resource", targetsV ["//x"])] "k33-164d"
+  let f164xdbl ← echo [("resource", targetsExclV ["app/x"] ["/a//secret"])] "k33-164x"
+  -- ... and at the TREE: a read is answered by scope (found nothing: 404), a write is refused at
+  -- storage (validate_absolute_path). PLANT K33-F164t: treeGet back to the storage check.
+  let f164tget ← get [("resource", targetsV ["/not-a-peer-id/x"])] "k33-164tg"
+  let f164tgetN ← get [("resource", targetsV ["/not-a-peer-id/x"])] "k33-164tn" narrowTree
+  let f164tput ← putReq "/not-a-peer-id/x" (make "test/k33-164" (.map [(.text "v", .uint 1)])) "k33-164tp"
+  -- ══ D-15 (DRAFT 2): the scheme is not a segment; canonicalize normalizes first.
+  -- PLANT K33-D15a: drop canonSegs' `entity://` arm — under the narrowed child the schemed
+  -- spelling answers 403 where the absolute one answers 200. PLANT K33-D15b: admission tests the
+  -- raw entry — every `entity://{p}/x` row answers 400 invalid_path.
+  let held := make "test/k33-held" (.map [(.text "v", .uint 15)])
+  EntityCore.Store.bind peer.store (localAbs peer "app/k33") held
+  let schemed := "entity://" ++ lp ++ "/app/k33"
+  let absol := "/" ++ lp ++ "/app/k33"
+  let d15s ← get [("resource", targetsV [schemed])] "k33-15s"
+  let d15a ← get [("resource", targetsV [absol])] "k33-15a"
+  let d15sN ← get [("resource", targetsV [schemed])] "k33-15sn" narrowTree
+  let d15aN ← get [("resource", targetsV [absol])] "k33-15an" narrowTree
+  let fp := ySelf.peerId
+  let d15fs ← get [("resource", targetsV ["entity://" ++ fp ++ "/x"])] "k33-15fs"
+  let d15fa ← get [("resource", targetsV ["/" ++ fp ++ "/x"])] "k33-15fa"
+  let d15es ← echo [("resource", targetsV ["entity://" ++ fp ++ "/x"])] "k33-15es"
+  let d15ea ← echo [("resource", targetsV ["/" ++ fp ++ "/x"])] "k33-15ea"
+  let d15dblL ← echo [("resource", targetsV ["entity://" ++ lp ++ "//x"])] "k33-15dl"
+  let d15dblF ← echo [("resource", targetsV ["entity://" ++ fp ++ "//x"])] "k33-15df"
+  let d15tri ← echo [("resource", targetsV ["entity:///x"])] "k33-15t"
+  let d15bare ← echo [("resource", targetsV ["entity://"])] "k33-15b"
+  -- an exclude in the schemed spelling narrows exactly as the absolute one does
+  let d15xs ← get [("resource", targetsExclV ["app/k33"] [schemed])] "k33-15xs"
+  let d15xa ← get [("resource", targetsExclV ["app/k33"] [absol])] "k33-15xa"
+  -- ══ D-16 (DRAFT 2): §1.4's path rules in one predicate — C0, DEL and `//`.
+  -- PLANT K33-D16: drop pathRulesHold's control-character arm — the U+0001/U+007F rows answer
+  -- 404/200 and the pure rows flip.
+  let c01 := "app/a" ++ k33Ch 1 ++ "b"
+  let c7f := "app/a" ++ k33Ch 0x7f ++ "b"
+  let c85 := "app/a" ++ k33Ch 0x85 ++ "b"
+  let csp := "app/a b"
+  let d16get01 ← get [("resource", targetsV [c01])] "k33-16g1"
+  let d16get7f ← get [("resource", targetsV [c7f])] "k33-16g7"
+  let d16get85 ← get [("resource", targetsV [c85])] "k33-16g8"
+  let d16getSp ← get [("resource", targetsV [csp])] "k33-16gs"
+  let d16x01 ← get [("resource", targetsExclV ["app/k33"] [c01])] "k33-16x1"
+  -- under a child whose operations exclude get: admission precedes scope, so 400, not 403
+  let putOnly := [gV ["system/tree"] ["app/*"] ["put"]]
+  let d16po01 ← get [("resource", targetsV [c01])] "k33-16p1" putOnly
+  let d16poSp ← get [("resource", targetsV [csp])] "k33-16ps" putOnly
+  -- at a tree write, and the admitted spellings round-trip
+  let w := make "test/k33-w" (.map [(.text "v", .uint 16)])
+  let d16put01 ← putReq c01 w "k33-16w1"
+  let d16put7f ← putReq c7f w "k33-16w7"
+  let d16put85 ← putReq c85 w "k33-16w8"
+  let d16putSp ← putReq csp w "k33-16ws"
+  let rt85 ← EntityCore.Store.hashAt peer.store (localAbs peer c85)
+  let rtSp ← EntityCore.Store.hashAt peer.store (localAbs peer csp)
+  let rt01 ← EntityCore.Store.hashAt peer.store (localAbs peer c01)
+  -- the one predicate, and its callers
+  let prh := EntityCore.Capability.pathRulesHold
+  let pure16 := [!prh c01, !prh c7f, !prh ("a" ++ k33Ch 0x1f), !prh ("a" ++ k33Ch 0 ++ "b"), !prh "a//b",
+    prh c85, prh csp, prh "app/x/", prh ("/" ++ lp ++ "/")]
+  let vap01 := EntityCore.Capability.validateAbsolutePath ("/" ++ lp ++ "/" ++ c01)
+  let vapOk := EntityCore.Capability.validateAbsolutePath ("/" ++ lp ++ "/" ++ c85)
+  let dp01 := EntityCore.Capability.dispatchPath lp ("system/validate/echo" ++ k33Ch 1)
+  let dpOk := EntityCore.Capability.dispatchPath lp "system/validate/echo"
+  let flex01 := EntityCore.Peer.pathFlexOk c01
+  let flex85 := EntityCore.Peer.pathFlexOk c85
+  -- ══ D-17 (DRAFT 2): a write at a signature slot that cannot bind there.
+  -- PLANT K33-D17a: tree:put's refusal back to 403 permission_denied. PLANT K33-D17b: drop
+  -- verifiesAtSlot's target comparison — the t′-at-t's-slot row answers 200.
+  let t := make "test/k33-t" (.map [(.text "t", .uint 1)])
+  let t' := make "test/k33-t" (.map [(.text "t", .uint 2)])
+  let cPid := clientSelf.peerId
+  let xPid := xSelf.peerId
+  let cSlot := s10SlotOf cPid t.hash
+  let xSlot := s10SlotOf xPid t.hash
+  let xSig := EntityCore.Identity.signEntity xSelf t
+  let cSigT' := EntityCore.Identity.signEntity clientSelf t'
+  let cSig := EntityCore.Identity.signEntity clientSelf t
+  -- the signers' system/peer entities ride in included (S-10 resolves the signer there)
+  let putSlot (slot : String) (e : Entity) (rid : String) : IO (Nat × String) := do
+    let base := treeReq "put" [("resource", targetsV [slot])] rid
+      (params := some (make "system/tree/put-request" (.map [(.text "entity", toCbor e)])))
+    send { base with included := base.included ++ [(xSelf.identityHash, xSelf.peerEntity)] }
+  let d17stranger ← putSlot cSlot xSig "k33-17a"
+  let d17strangerC ← EntityCore.Store.hashAt peer.store cSlot
+  let d17strangerX ← EntityCore.Store.hashAt peer.store xSlot
+  let d17own ← putSlot xSlot xSig "k33-17b"
+  let d17ownBound ← s10BoundIs peer xSlot xSig
+  let d17wrongT ← putSlot cSlot cSigT' "k33-17c"
+  let d17wrongTC ← EntityCore.Store.hashAt peer.store cSlot
+  let d17wrongTT' ← EntityCore.Store.hashAt peer.store (s10SlotOf cPid t'.hash)
+  let d17junk ← putSlot cSlot (s10Sig t.hash clientSelf.identityHash s10Zero) "k33-17d"
+  let d17notSig ← putSlot cSlot t "k33-17e"
+  let d17genuine ← putSlot cSlot cSig "k33-17f"
+  let d17again ← putSlot cSlot cSig "k33-17g"
+  let d17other ← putSlot cSlot (k33NoAlg cSig) "k33-17h"
+  let d17stillC ← s10BoundIs peer cSlot cSig
+  -- ingestion unchanged: a carried signature whose slot holds ANOTHER verifying one is skipped,
+  -- and the operation is not refused (§3.5 "never displaced"; keystone F167)
+  let ingE := make "test/k33-ing" (.map [(.text "i", .uint 1)])
+  let ingSlot := s10SlotOf cPid ingE.hash
+  let ingGood := EntityCore.Identity.signEntity clientSelf ingE
+  let ingPre ← putSlot ingSlot ingGood "k33-17i0"
+  let ingBase := treeReq "put" [("resource", targetsV ["app/k33-ing"])] "k33-17i"
+    (params := some (make "system/tree/put-request" (.map [(.text "entity", toCbor ingE)])))
+  let ingOther := k33NoAlg ingGood
+  let d17ing ← send { ingBase with included := ingBase.included ++ [(ingOther.hash, ingOther)] }
+  let d17ingSlot ← s10BoundIs peer ingSlot ingGood
+  -- ══ F159 (0.8.3.29): ANY verifying signature by a link's granter suffices.
+  -- PLANT K33-F159: resolveLink back to the first signature over the link (then judge it) —
+  -- the forged-first rows answer 403 capability_denied.
+  let sign := EntityCore.Identity.signEntity
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let pv ← rdPeer
+  let me := pv.identity
+  let rootX := r56Tok me.identityHash xSelf.identityHash [r56AbsG pv "*" "*"] [("created_at", u now)]
+  let lx := r56Tok xSelf.identityHash clientSelf.identityHash [r56AbsG pv "system/validate/echo" "echo"]
+    [("created_at", u now)] (some rootX.hash)
+  let forgedLink := s10Sig lx.hash xSelf.identityHash s10Zero
+  let forgedRoot := s10Sig rootX.hash me.identityHash s10Zero
+  let lxSig := sign xSelf lx
+  let chainEs := [rootX, sign me rootX, lxSig, me.peerEntity, xSelf.peerEntity]
+  let use (inc : List Entity) := r56Use pv clientSelf lx inc "system/validate/echo" "echo"
+  let f159first ← use (forgedLink :: chainEs)
+  let f159last ← use (chainEs ++ [forgedLink])
+  let f159rootFirst ← use (forgedRoot :: chainEs)
+  let f159rootLast ← use (chainEs ++ [forgedRoot])
+  let f159only ← use (forgedLink :: chainEs.filter (fun e => !baEq e.hash lxSig.hash))
+  let f159plain ← use chainEs
+  -- a multi-sig constituent: a forged signature by a signer, sorted first
+  -- PLANT K33-F159m: rootAuthorityOf's constituent test back to the first signature by that signer.
+  let pk ← rdPeer
+  let mk := pk.identity
+  let Rf := r56Multi [mk.identityHash, aSelf.identityHash] 2 ySelf.identityHash [r56EchoG] [] 133
+  let forgedA := s10Sig Rf.hash aSelf.identityHash s10Zero
+  let aRf := sign aSelf Rf
+  let mEs := [mk.peerEntity, aSelf.peerEntity, ySelf.peerEntity, sign mk Rf, aRf]
+  let museE (inc : List Entity) := r56Use pk ySelf Rf inc "system/validate/echo" "echo"
+  let f159mFirst ← museE (forgedA :: mEs)
+  let f159mLast ← museE (mEs ++ [forgedA])
+  let f159mOnly ← museE (forgedA :: mEs.filter (fun e => !baEq e.hash aRf.hash))
+  -- ══ F160 item 1/2 (DRAFT 2): the session proof at the RESPONDER (§4.6 step 2).
+  -- PLANT K33-F160-2: connectAuthenticate takes the first signature by the identity, then
+  -- judges it — the forged-first row answers 401.
+  let aBase := authEnvFor clientSelf testH "k33-f2"
+  let aProof := (EntityCore.Peer.theSessionProof aBase).getD default
+  let aForged := s10Sig aProof.hash clientSelf.identityHash s10Zero
+  let aGenuine := aBase.included.filter (fun kv => kv.2.typ == "system/signature")
+  let aRest := aBase.included.filter (fun kv => kv.2.typ != "system/signature")
+  let authOn (inc : List (ByteArray × Entity)) : IO (Nat × String × Bool) := do
+    let c ← sessConn
+    let a ← dAns peer c { aBase with included := inc }
+    pure (a.1, a.2, ← c.established.get)
+  let f2first ← authOn (aRest ++ [(aForged.hash, aForged)] ++ aGenuine)
+  let f2last ← authOn (aRest ++ aGenuine ++ [(aForged.hash, aForged)])
+  let f2only ← authOn (aRest ++ [(aForged.hash, aForged)])
+  -- ══ F160 item 4 (DRAFT 2): the EXECUTE_RESPONSE arm — signature_verifies over the root.
+  -- PLANT K33-F160-4: signedBy takes the first signature over the root, then judges it.
+  let rq := k29Req peer clientSelf (rid := "k33-f4")
+  let rsp := k29Resp rq (some ySelf) (some (EntityCore.Model.envelopeName rq))
+  let rForged := s10Sig rsp.root.hash ySelf.identityHash s10Zero
+  let rGen := rsp.included
+  let named (inc : List (ByteArray × Entity)) : Bool :=
+    match EntityCore.Transport.responseVerdict (some ySelf.peerEntity) { rsp with included := inc } with
+    | .named _ _ => true
+    | .discard _ => false
+  let f4first := named ((rForged.hash, rForged) :: rGen)
+  let f4last := named (rGen ++ [(rForged.hash, rForged)])
+  let f4only := named [(rForged.hash, rForged)]
+  -- ══ F160 item 3 (DRAFT 2): §4.7 — one condition over ONE candidate.
+  -- PLANT K33-F160-3: authenticateResponderFrame selects the first system/peer deriving the
+  -- dialed peer, then judges its key_type and signature — the decoy-first row is refused.
+  let (sc, first?) ← peerSession peer
+  let first := first?.getD default
+  let h := sc.binding
+  let honest := peer.identity.peerEntity
+  let fProof := (EntityCore.Peer.theSessionProof first).getD default
+  let fSig := (first.included.filter (fun kv => kv.2.typ == "system/signature")).map (·.2)
+  let noPeers := first.included.filter (fun kv => kv.2.typ != "system/peer")
+  let arf (inc : List (ByteArray × Entity)) :=
+    EntityCore.Peer.authenticateResponderFrame { first with included := inc } lp h
+  let chosenIs (r : Except String Entity) (e : Entity) : Bool :=
+    match r with | .ok p => baEq p.hash e.hash | .error _ => false
+  let dFirst := k33Decoy honest true
+  let dLast := k33Decoy honest false
+  let i3first := arf ([(dFirst.hash, dFirst), (honest.hash, honest)] ++ noPeers)
+  let i3last := arf ([(honest.hash, honest), (dLast.hash, dLast)] ++ noPeers)
+  let i3plain := arf first.included
+  -- a decoy whose OWN copied signature verifies (two candidates satisfy): the honest one is kept
+  let dSig := k33Reattr (fSig.head?.getD default) dFirst.hash
+  let i3both := arf ([(dFirst.hash, dFirst), (dSig.hash, dSig), (honest.hash, honest)] ++ noPeers)
+  -- a decoy with a key_type nobody verifies, sorted first
+  let dKt := make "system/peer" (.map [(.text "public_key", .bytes peer.identity.publicKey), (.text "key_type", .text "x-none")])
+  let i3kt := arf ([(dKt.hash, dKt), (honest.hash, honest)] ++ noPeers)
+  -- guard: an identity that derives (A) and a signature that verifies by a DIFFERENT entity (B)
+  -- satisfy each clause separately and no candidate all three -> refused
+  let ySig := sign ySelf fProof
+  let i3split := arf ([(dFirst.hash, dFirst), (ySelf.identityHash, ySelf.peerEntity), (ySig.hash, ySig)]
+    ++ noPeers.filter (fun kv => kv.2.typ != "system/signature"))
+  let i3none := arf ([(dFirst.hash, dFirst)] ++ noPeers)
+  cClose sc
+  -- ══ F160 item 6 (DRAFT 2), over a real dial: the identity the session RECORDS is the one
+  -- that satisfied the check. PLANT K33-F160-6: dial re-selects the system/peer by `find?` on
+  -- peer_id_of — with the decoy sorted first the authenticate answer is discarded, no session.
+  let pa ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let pb ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  let hb := pb.identity.peerEntity
+  let addDecoy (withSig : Bool) (sortFirst : Bool) (e : Envelope) : Envelope :=
+    let d := k33Decoy hb sortFirst
+    let sigs := (e.included.filter (fun kv => kv.2.typ == "system/signature")).map (·.2)
+    let copies : List (ByteArray × Entity) :=
+      if withSig then sigs.map (fun s => let c := k33Reattr s d.hash; (c.hash, c)) else []
+    { e with included := e.included ++ ((d.hash, d) :: copies) }
+  let dialRow (edit : Envelope → Envelope) : IO (Bool × Bool) := do
+    match ← k33Dial pa pb edit with
+    | some d =>
+      let recd := baEq d.responder.hash hb.hash && d.responderId == pb.localPeer
+      let _ ← within 5000 d.close
+      pure (true, recd)
+    | none => pure (false, false)
+  let (dlFirstOk, dlFirstRec) ← dialRow (addDecoy false true)
+  let (dlLastOk, dlLastRec) ← dialRow (addDecoy false false)
+  let (dlBothOk, dlBothRec) ← dialRow (addDecoy true true)
+  let (dlPlainOk, dlPlainRec) ← dialRow id
+  -- (F160 item 5 — no core helper returns ONE candidate — is checked by the build: the two
+  -- removed names no longer exist; `signatureVerifies` is the one predicate.)
+  pure [
+    (s!"K33 F156 effective_targets: exclude [../nope] covers every target -> ([], true) (got {f156a})", f156a == ([], true), true),
+    (s!"K33 F156 ... exclude [*/x] over two targets -> ([], true) (got {f156b})", f156b == ([], true), true),
+    (s!"K33 F156 ... an unmatchable exclude written SECOND -> ([], true) (got {f156c})", f156c == ([], true), true),
+    (s!"K33 F156 ... and written FIRST -> ([], true) (got {f156d})", f156d == ([], true), true),
+    (s!"K33 F156 paired: a matchable exclude narrows to the survivor (got {f156ok})", f156ok == (["app/x"], true), true),
+    (s!"K33 F156 paired: an exclude covering nothing leaves the target (got {f156none})", f156none == (["app/x"], true), true),
+    (s!"K33 F157 targets [/a//secret] -> 400 invalid_path (got {f157tDbl})", f157tDbl == ip, true),
+    (s!"K33 F157 exclude [/a//secret] -> 400 invalid_path (got {f157xDbl})", f157xDbl == ip, true),
+    (s!"K33 F157 exclude [a<NUL>b] -> 400 invalid_path (got {f157xNul})", f157xNul == ip, true),
+    (s!"K33 F157 exclude [../x] (NEVER_MATCH) -> 400 invalid_path (got {f157xNM})", f157xNM == ip, true),
+    (s!"K33 F157 targets [*/x] (NEVER_MATCH) -> 400 invalid_path (got {f157tNM})", f157tNM == ip, true),
+    (s!"K33 F157 paired: exclude [/*/secret] admitted -> 200 (got {f157xOk})", f157xOk.1 == 200, true),
+    (s!"K33 F157 paired: targets [app/x] admitted -> 200 (got {f157tOk})", f157tOk.1 == 200, true),
+    (s!"K33 F164 targets [/not-a-peer-id/x] under a catch-all grant: admitted, answered by scope -> 403 capability_denied (check_resource_scope validates a concrete target, §5.2; K-33 follow-up, was 200) (got {f164open})",
+      f164open == (403, "capability_denied"), true),
+    (s!"K33 F164 ... under a narrowed child: answered by scope -> 403 capability_denied, not 400 (got {f164narrow})",
+      f164narrow == (403, "capability_denied"), true),
+    (s!"K33 F164 exclude [/*/secret] admitted -> 200 (got {f164star})", f164star.1 == 200, true),
+    (s!"K33 F164 paired: targets [//x] -> 400 invalid_path (got {f164dbl})", f164dbl == ip, true),
+    (s!"K33 F164 paired: exclude [/a//secret] -> 400 invalid_path (got {f164xdbl})", f164xdbl == ip, true),
+    (s!"K33 F164 tree get /not-a-peer-id/x under a catch-all grant -> 403 capability_denied by scope, never 400 invalid_path (K-33 follow-up, was 404) (got {f164tget})",
+      f164tget == (403, "capability_denied"), true),
+    (s!"K33 F164 tree get /not-a-peer-id/x under a narrowed child -> 403 capability_denied (got {f164tgetN})",
+      f164tgetN == (403, "capability_denied"), true),
+    (s!"K33 F164 tree PUT /not-a-peer-id/x -> 403 capability_denied at check_permission, before storage (K-33 follow-up, was 400) (got {f164tput})",
+      f164tput == (403, "capability_denied"), true),
+    (s!"K33 CRS concrete target the grant covers -> true (antecedent)",
+      EntityCore.Capability.checkResourceScope lp lp (targetsV ["app/x"]) { incl := ["app/*"], excl := [] }, true),
+    (s!"K33 CRS concrete target failing validate_absolute_path -> false though /*/* covers it",
+      EntityCore.Capability.checkResourceScope lp lp (targetsV ["/not-a-peer-id/x"]) { incl := ["/*/*"], excl := [] }, false),
+    (s!"K33 CRS pattern target overlapping a grant exclude, no caller exclude -> false",
+      EntityCore.Capability.checkResourceScope lp lp (targetsV ["app/*"]) { incl := ["app/*"], excl := ["app/secret"] }, false),
+    (s!"K33 CRS ... the caller excludes it -> true",
+      EntityCore.Capability.checkResourceScope lp lp (targetsExclV ["app/*"] ["app/secret"]) { incl := ["app/*"], excl := ["app/secret"] }, true),
+    (s!"K33 CRS subject is effective_targets: an unmatchable caller exclude empties it -> true",
+      EntityCore.Capability.checkResourceScope lp lp (targetsExclV ["outside"] ["../x"]) { incl := ["app/*"], excl := [] }, true),
+    (s!"K33 CRS ... beside a well-formed exclude: the uncovered target is judged -> false",
+      EntityCore.Capability.checkResourceScope lp lp (targetsExclV ["outside"] ["app/y"]) { incl := ["app/*"], excl := [] }, false),
+    (s!"K33 D-15 entity://LOCAL/app/k33 answers as /LOCAL/app/k33 (got {d15s} vs {d15a})", d15s == d15a && d15s.1 == 200, true),
+    (s!"K33 D-15 ... and under a narrowed child app/* (got {d15sN} vs {d15aN})", d15sN == d15aN && d15sN.1 == 200, true),
+    (s!"K33 D-15 a FOREIGN peer id: entity://Y/x answers as /Y/x at the tree (got {d15fs} vs {d15fa})",
+      d15fs == d15fa && d15fs != ip, true),
+    (s!"K33 D-15 ... and at echo (got {d15es} vs {d15ea})", d15es == d15ea && d15es != ip, true),
+    (s!"K33 D-15 entity://LOCAL//x -> 400 invalid_path (got {d15dblL})", d15dblL == ip, true),
+    (s!"K33 D-15 entity://Y//x -> 400 invalid_path (got {d15dblF})", d15dblF == ip, true),
+    (s!"K33 D-15 entity:///x -> 400 invalid_path (got {d15tri})", d15tri == ip, true),
+    (s!"K33 D-15 entity:// alone normalizes to / and is admitted (answered by scope, not 400 invalid_path) (got {d15bare})",
+      d15bare != ip && d15bare.1 != 0, true),
+    (s!"K33 D-15 an exclude in the schemed spelling narrows as the absolute one (got {d15xs} vs {d15xa})",
+      d15xs == d15xa && d15xs == (400, "path_required"), true),
+    (s!"K33 D-16 get app/a<U+0001>b -> 400 invalid_path (got {d16get01})", d16get01 == ip, true),
+    (s!"K33 D-16 get app/a<U+007F>b -> 400 invalid_path (got {d16get7f})", d16get7f == ip, true),
+    (s!"K33 D-16 paired: get app/a<U+0085>b admitted (404, nothing there) (got {d16get85})", d16get85 == (404, "not_found"), true),
+    (s!"K33 D-16 paired: get app/a b admitted (404) (got {d16getSp})", d16getSp == (404, "not_found"), true),
+    (s!"K33 D-16 exclude app/a<U+0001>b -> 400 invalid_path (got {d16x01})", d16x01 == ip, true),
+    (s!"K33 D-16 under a child whose operations exclude get: <U+0001> -> 400, not 403 (got {d16po01})", d16po01 == ip, true),
+    (s!"K33 D-16 paired: ... app/a b -> 403 capability_denied (scope) (got {d16poSp})", d16poSp == (403, "capability_denied"), true),
+    (s!"K33 D-16 put app/a<U+0001>b -> 400 invalid_path, nothing bound (got {d16put01}, bound {rt01.isSome})",
+      d16put01 == ip && rt01.isNone, true),
+    (s!"K33 D-16 put app/a<U+007F>b -> 400 invalid_path (got {d16put7f})", d16put7f == ip, true),
+    (s!"K33 D-16 paired: put app/a<U+0085>b -> 200 and round-trips (got {d16put85})",
+      d16put85.1 == 200 && (rt85.map (baEq · w.hash)).getD false, true),
+    (s!"K33 D-16 paired: put app/a b -> 200 and round-trips (got {d16putSp})",
+      d16putSp.1 == 200 && (rtSp.map (baEq · w.hash)).getD false, true),
+    (s!"K33 D-16 pathRulesHold: C0, NUL, U+001F, DEL and // refused; U+0085, SPACE, a listing slash admitted ({pure16})",
+      pure16.all id, true),
+    (s!"K33 D-16 validate_absolute_path calls it first: /P/app/a<U+0001>b fails ({vap01}), U+0085 passes ({vapOk})",
+      !vap01 && vapOk, true),
+    (s!"K33 D-16 dispatch_path: a uri with U+0001 -> none (400 invalid_path) ({dp01.isNone}); the plain uri resolves ({dpOk.isSome})",
+      dp01.isNone && dpOk.isSome, true),
+    (s!"K33 D-16 the tree's storage check: pathFlexOk refuses U+0001 ({flex01}), admits U+0085 ({flex85})", !flex01 && flex85, true),
+    (s!"K33 D-17 a stranger's verifying signature over t at the CLIENT's slot -> 400 signature_path_conflict (got {d17stranger})",
+      d17stranger == (400, "signature_path_conflict"), true),
+    (s!"K33 D-17 ... binds nothing at that slot ({d17strangerC.isNone}) and is NOT relocated to the stranger's ({d17strangerX.isNone})",
+      d17strangerC.isNone && d17strangerX.isNone, true),
+    (s!"K33 D-17 paired: the same signature at the stranger's OWN slot -> 200, bound (got {d17own}, {d17ownBound})",
+      d17own.1 == 200 && d17ownBound, true),
+    (s!"K33 D-17 a signature over t' at the slot for t -> 400 signature_path_conflict (got {d17wrongT})",
+      d17wrongT == (400, "signature_path_conflict"), true),
+    (s!"K33 D-17 ... nothing bound at t's slot ({d17wrongTC.isNone}) nor at t''s ({d17wrongTT'.isNone})",
+      d17wrongTC.isNone && d17wrongTT'.isNone, true),
+    (s!"K33 D-17 a signature that does not verify -> 400 signature_path_conflict (got {d17junk})", d17junk == (400, "signature_path_conflict"), true),
+    (s!"K33 D-17 an entity that is not a signature -> 400 signature_path_conflict (got {d17notSig})", d17notSig == (400, "signature_path_conflict"), true),
+    (s!"K33 D-17 paired: the genuine signature at its own slot -> 200 (got {d17genuine})", d17genuine.1 == 200, true),
+    (s!"K33 D-17 a put of the SAME signature already bound is not a conflict -> 200 (got {d17again})", d17again.1 == 200, true),
+    (s!"K33 D-17 a DIFFERENT verifying signature at a slot holding one -> 400 signature_path_conflict (got {d17other})",
+      d17other == (400, "signature_path_conflict"), true),
+    ("K33 D-17 ... the bound one stays", d17stillC, true),
+    (s!"K33 D-17 ingestion unchanged: antecedent bind (got {ingPre}); a carried signature whose slot holds another verifying one does not refuse the put (got {d17ing})",
+      ingPre.1 == 200 && d17ing.1 == 200, true),
+    ("K33 D-17 ... and is not bound (never displaced)", d17ingSlot, true),
+    (s!"K33 F159 a forged link signature by its granter, sorted FIRST -> 200 (got {f159first})", f159first.1 == 200, true),
+    (s!"K33 F159 ... sorted LAST -> 200 (got {f159last})", f159last.1 == 200, true),
+    (s!"K33 F159 a forged ROOT signature by its granter, first -> 200 (got {f159rootFirst})", f159rootFirst.1 == 200, true),
+    (s!"K33 F159 ... last -> 200 (got {f159rootLast})", f159rootLast.1 == 200, true),
+    (s!"K33 F159 paired: only the forged link signature -> 403 capability_denied (got {f159only})",
+      f159only == (403, "capability_denied"), true),
+    (s!"K33 F159 antecedent: the honest chain -> 200 (got {f159plain})", f159plain.1 == 200, true),
+    (s!"K33 F159 multi-sig: a forged constituent signature by a signer, first -> 200 (got {f159mFirst})", f159mFirst.1 == 200, true),
+    (s!"K33 F159 multi-sig: ... last -> 200 (got {f159mLast})", f159mLast.1 == 200, true),
+    (s!"K33 F159 multi-sig paired: that signer's only signature forged -> 403 (2-of-2 not met) (got {f159mOnly})",
+      f159mOnly.1 == 403, true),
+    (s!"K33 F160-2 session proof (§4.6 step 2): a forged signature by the identity, first -> 200, established (got {f2first})",
+      f2first.1 == 200 && f2first.2.2, true),
+    (s!"K33 F160-2 ... last -> 200, established (got {f2last})", f2last.1 == 200 && f2last.2.2, true),
+    (s!"K33 F160-2 paired: only the forged signature -> 401 authentication_failed, not established (got {f2only})",
+      (f2only.1, f2only.2.1) == (401, "authentication_failed") && !f2only.2.2, true),
+    (s!"K33 F160-4 a response: a forged signature by the peer asked, first -> accepted ({f4first})", f4first, true),
+    (s!"K33 F160-4 ... last -> accepted ({f4last})", f4last, true),
+    (s!"K33 F160-4 paired: only the forged signature -> discarded ({f4only})", !f4only, true),
+    (s!"K33 F160-3 §4.7: a same-key decoy system/peer FIRST -> authenticated, the honest one chosen ({chosenIs i3first honest})",
+      chosenIs i3first honest, true),
+    (s!"K33 F160-3 ... the decoy LAST -> authenticated, the honest one chosen ({chosenIs i3last honest})", chosenIs i3last honest, true),
+    (s!"K33 F160-3 antecedent: the real first frame -> the honest one ({chosenIs i3plain honest})", chosenIs i3plain honest, true),
+    (s!"K33 F160-3 two candidates satisfy (the decoy's own copied signature verifies): the honest one is kept (F170) ({chosenIs i3both honest})",
+      chosenIs i3both honest, true),
+    (s!"K33 F160-3 a decoy with an unverifiable key_type, first -> the honest one ({chosenIs i3kt honest})", chosenIs i3kt honest, true),
+    ("K33 F160-3 guard: identity by one entity and signature by ANOTHER -> refused (the three hold of ONE candidate)",
+      (match i3split with | .error _ => true | .ok _ => false), true),
+    ("K33 F160-3 paired: only the decoy, no signature names it -> refused",
+      (match i3none with | .error _ => true | .ok _ => false), true),
+    (s!"K33 F160-6 a dial whose responder carries a decoy sorted FIRST establishes ({dlFirstOk}) and records the honest identity ({dlFirstRec})",
+      dlFirstOk && dlFirstRec, true),
+    (s!"K33 F160-6 ... the decoy sorted LAST ({dlLastOk}, {dlLastRec})", dlLastOk && dlLastRec, true),
+    (s!"K33 F160-6 ... the decoy with its own verifying signature, sorted first ({dlBothOk}) records the honest identity ({dlBothRec})",
+      dlBothOk && dlBothRec, true),
+    (s!"K33 F160-6 antecedent: a plain dial ({dlPlainOk}, {dlPlainRec})", dlPlainOk && dlPlainRec, true) ]
+
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -9300,7 +9767,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

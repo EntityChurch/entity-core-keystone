@@ -110,7 +110,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.ContentHash (contentHash)
-import EntityCore.Identity (Identity (..), bindsPeerId, ed25519VerifyRaw, identityOfSeed, peerEntityOfPubkey, peerIdOf, signEntity, verifySignature)
+import EntityCore.Identity (Identity (..), bindsPeerId, identityOfSeed, peerEntityOfPubkey, peerIdOf, signEntity, signatureVerifies, verifySignature)
 import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), parsePeerId)
 import EntityCore.SeedPolicy (SeedPolicy (..))
@@ -270,17 +270,13 @@ responseAcceptable responder env = do
 
 -- | §3.3's signature half alone: a @system/signature@ over the response root's
 -- content hash by @responder@, in @included@, that verifies ('True' with caller
--- verification off).
+-- verification off). Post-0.8.3.29 DRAFT 2 F160 item 4 (§6.5's EXECUTE_RESPONSE
+-- arm): 'signatureVerifies' over the root for the peer asked — any verifying one.
 responseSignedBy :: Entity -> Envelope -> IO Bool
 responseSignedBy responder env = do
   verify <- readIORef verifyResponsesRef
   let root = envRoot env
-      sigOk s =
-        entType s == "system/signature"
-          && bytesField s "target" == Just (entHash root)
-          && bytesField s "signer" == Just (entHash responder)
-          && verifySignature s responder
-  pure (not verify || any (sigOk . snd) (envIncluded env))
+  pure (not verify || signatureVerifies (entHash root) (entHash responder) responder (envIncluded env))
 
 -- | Per-session state (§4.2: "Session state is per-session"). The binding @h@
 -- (§4.0) is set by the transport when the key exchange completes; the session's
@@ -813,16 +809,12 @@ connectHandler p conn exec included = do
       -- §4.6 step 2, proof of possession: a signature whose target is the proof's
       -- content hash, whose signer is the identity built from {public_key,
       -- key_type}, verifying against public_key. Absent and invalid are both 401.
-      let signs pr =
-            [ ()
-            | (_, s) <- included
-            , entType s == "system/signature"
-            , bytesField s "target" == Just (entHash pr)
-            , bytesField s "signer" == Just (entHash identity)
-            , Just sb <- [bytesField s "signature"]
-            , either (const False) id (ed25519VerifyRaw publicKey (entHash pr) sb)
-            ]
-      if any (not . null . signs) proofs then Right () else Left (errOc 401 "authentication_failed")
+      -- Post-0.8.3.29 DRAFT 2 F160 items 1-2: 'signatureVerifies' — ANY such
+      -- signature that verifies satisfies the step (it already was an any-of).
+      -- The identity is built from authenticate's own {public_key, key_type}, one
+      -- value: nothing is selected from included (§4.6 is unaffected by item 3).
+      let signs pr = signatureVerifies (entHash pr) (entHash identity) identity included
+      if any signs proofs then Right () else Left (errOc 401 "authentication_failed")
       -- §4.6 step 3, identity binding, in the one form.
       if bindsPeerId publicKey claimed then Right () else Left (errOc 401 "identity_mismatch")
       Right (claimed, publicKey, mgrant)
@@ -949,12 +941,6 @@ verifyResponderFrame chan binding dialed env = do
   ppid <- maybe (Left "proof peer_id absent") Right (textField proof "peer_id")
   -- (2) the proof's peer_id is the peer it dialed (a discovery dial: its caller's)
   req "proof peer_id is not the dialed peer" (maybe True (== ppid) dialed)
-  -- (3) peer_id_of the included system/peer equals it
-  peer <- case [e | e <- inc, entType e == "system/peer", peerIdOf e == Just ppid] of
-    (e : _) -> Right (makeEntity (entType e) (entData e))
-    [] -> Left "no included system/peer whose peer_id_of is the proof's"
-  -- (4) its key_type is one this initiator can verify
-  req "responder key_type not verifiable" (textField peer "key_type" == Just "ed25519")
   -- (5) role "responder", binding = this initiator's own h, and (K-1) channel =
   -- the binding this session runs
   req "proof role is not responder" (textField proof "role" == Just "responder")
@@ -963,13 +949,32 @@ verifyResponderFrame chan binding dialed env = do
   -- hello it arrived with (declarations); either absent fails, on every binding
   req "proof names another channel" (proofNamesThisChannel chan proof)
   req "proof does not cover the hello's declarations" (proofCoversDeclarations chan proof root)
-  -- (6) a signature by that system/peer over the proof, verifying against its key
-  let sigOk s =
-        entType s == "system/signature"
-          && bytesField s "target" == Just (entHash proof)
-          && bytesField s "signer" == Just (entHash peer)
-          && verifySignature s peer
-  req "no valid responder signature over the proof" (any sigOk inc)
+  -- (3) + (4) + (6) — post-0.8.3.29 DRAFT 2 F160 item 3, ONE condition on ONE
+  -- candidate: "some system/peer in included has peer_id_of equal to it and a
+  -- key_type the initiator can verify, and a signature in included over the proof,
+  -- whose signer is that entity's content hash, verifies against that entity's key
+  -- (signature_verifies). The three hold of one candidate; the frame passes if any
+  -- candidate satisfies all three." Until K-33 this took the FIRST system/peer
+  -- whose peer_id_of matched and judged it: a decoy with the same key and an extra
+  -- data member (same peer_id, different hash) placed first ended the handshake.
+  -- Item 6: the Remote recorded is THE candidate that satisfied the check — never
+  -- re-selected from included. Where two satisfy, both derive the dialed peer_id;
+  -- the entity kept is the one the proof's verifying signature names (keystone
+  -- F170: the text does not say which entity; the peer_id is what is recorded).
+  -- Two system/peer entities in one frame are NOT refused (§4.4's "exactly one"
+  -- is the session-proof's).
+  let candidates =
+        [ makeEntity (entType e) (entData e) -- hash recomputed
+        | e <- inc
+        , entType e == "system/peer"
+        ]
+      satisfies c =
+        peerIdOf c == Just ppid
+          && textField c "key_type" == Just "ed25519"
+          && signatureVerifies (entHash proof) (entHash c) c (envIncluded env)
+  peer <- case filter satisfies candidates of
+    (c : _) -> Right c
+    [] -> Left "no included system/peer that derives the proof's peer_id, has a verifiable key_type and signed the proof"
   -- (7) the hello's peer_id equals the proof's and is canonical
   req "hello peer_id is not the proof's" (textField root "peer_id" == Just ppid)
   req "hello peer_id is not canonical" (Cap.isCanonicalPeerIdT ppid)
@@ -1115,9 +1120,23 @@ resourcePaths exec = concatMap member ["targets", "exclude"]
       _ -> []
 
 -- | §1.4 / §5.4 path-flex validation before canonicalize.
-pathFlexOk :: Text -> Bool
-pathFlexOk target
-  | T.elem '\0' target = False
+--
+-- Post-0.8.3.29 DRAFT 2: the target is NORMALIZED first (D-15 — @entity://{p}/x@
+-- is @/{p}/x@, the scheme's @//@ is not an empty segment), and §1.4's path rules
+-- are 'Cap.pathRulesHold' (D-16 — every C0 control and DEL, not the null byte
+-- alone, and no @//@). Admission has already refused both on the wire; this is
+-- the tree write's own consume-the-rule site.
+--
+-- @storage@ says whether the path is about to be STORED (a put): only then is the
+-- first segment tested, as 'validate_absolute_path' (storage) tests it. A READ of
+-- an absolute path whose first segment is not a peer-id is answered by scope and
+-- then by what the tree holds — post-0.8.3.29 DRAFT 2 F164: "a concrete entry
+-- whose first segment is not a peer-id is admitted and is answered by scope". Until
+-- K-33 the get answered such a target 400 invalid_path here, after admission had
+-- admitted it.
+pathFlexOk :: Bool -> Text -> Bool
+pathFlexOk storage target0
+  | not (Cap.pathRulesHold target) = False
   | otherwise =
       let segs0 = T.splitOn "/" target
           (absOk, body0) =
@@ -1125,12 +1144,14 @@ pathFlexOk target
               then case segs0 of
                 -- validate_absolute_path (§5.4): a first segment that is a peer-id,
                 -- and — 0.8.3.21 — not one in a form §1.5 does not admit.
-                ("" : first : _) -> (isPeerId first && not (Cap.nonCanonicalPeerSegment target), drop 1 segs0)
+                ("" : first : _) -> (not storage || (isPeerId first && not (Cap.nonCanonicalPeerSegment target)), drop 1 segs0)
                 _ -> (False, segs0)
               else (True, segs0)
        in absOk
             && let body = case reverse body0 of ("" : rest) -> reverse rest; _ -> body0
                 in all (\s -> not (T.null s) && s /= "." && s /= "..") body
+  where
+    target = normalizeUri target0
 
 isDeletionMarker :: Peer -> ByteString -> IO Bool
 isDeletionMarker p h = do
@@ -1385,7 +1406,7 @@ treeGet p ctx = do
       -- BROAD-RESULT means.
       | otherwise -> pure (errMsg 400 "path_required" "tree: effective target list is empty")
     [target]
-      | not (pathFlexOk target) -> pure (errMsg 400 "invalid_path" target)
+      | not (pathFlexOk False target) -> pure (errMsg 400 "invalid_path" target)
       | T.null target || T.last target == '/' ->
           buildListing p ctx (canonicalize (peerLocal p) target)
       | isPatternPath target -> pure (errMsg 400 "malformed_resource" target)
@@ -1438,7 +1459,7 @@ treePut p ctx = do
   case eff of
     [] -> pure (errMsg 400 "path_required" "tree: put requires a resource target")
     [target]
-      | not (pathFlexOk target) -> pure (errMsg 400 "invalid_path" target)
+      | not (pathFlexOk True target) -> pure (errMsg 400 "invalid_path" target)
       | isPatternPath target -> pure (errMsg 400 "malformed_resource" target)
       | otherwise -> do
           let path = canonicalize (peerLocal p) target
@@ -1475,11 +1496,23 @@ treePut p ctx = do
     -- S-10 (post-0.8.3.25 rev 4): at a signature slot the bind is refused unless the
     -- entity is a signature by the slot's signer, over the slot's target, that
     -- verifies — and a verified binding is never displaced. The check is the
-    -- store's (every bind's); here it is answered: 403 permission_denied.
+    -- store's (every bind's), and it compares the signature's @target@ with the
+    -- slot's @t@ ('Store.verifiesAtSlot').
+    --
+    -- Post-0.8.3.29 DRAFT 2 D-17 (F166): the answer is 400 signature_path_conflict
+    -- (§3.5), binding nothing at that path or any other (never relocated): another
+    -- signer or target, a signature that does not verify, a non-signature, or a
+    -- slot already holding a DIFFERENT verifying signature. Re-putting the SAME
+    -- signature already bound is not a conflict (the store does not govern it).
+    -- SUPERSEDED: until K-33 this answered 403 permission_denied — a code §3.3
+    -- gives to the handler's own grant, which nothing here concerns. Ingestion
+    -- ('bindCarriedSignatures') is NOT changed: a carried signature whose slot
+    -- holds a different verifying one is simply not bound (§3.5 "never
+    -- displaced"; keystone F167 queries DRAFT 2's last D-17 sentence).
     bindPut path e =
       Store.bindChecked (peerStore p) (`lookup` dcIncluded ctx) path e >>= \case
-        Left Store.SlotTaken -> pure (errMsg 403 "permission_denied" "tree: the signature slot already holds a verified signature")
-        Left _ -> pure (errMsg 403 "permission_denied" "tree: a signature slot binds only a signature by its signer over its target that verifies")
+        Left Store.SlotTaken -> pure (errMsg 400 "signature_path_conflict" "tree: the signature slot already holds a different verified signature")
+        Left _ -> pure (errMsg 400 "signature_path_conflict" "tree: a signature slot binds only a signature by its signer over its target that verifies")
         Right () -> do
           -- D8 / S-10 rev 9: an operation that binds an entity also binds the
           -- verified signatures its included carries over THAT entity — the one
@@ -2262,7 +2295,7 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                     -- in-band), so they are not in the parent's included and a verifier
                     -- handed that alone cannot resolve a single link — every credential
                     -- then reads as invalid and the legitimate reentry is refused.
-                    -- BOTH halves must be extended: the assoc list (findSignature walks
+                    -- BOTH halves must be extended: the assoc list (signatureVerifies walks
                     -- it) AND the resolver (granter/grantee resolution goes by hash).
                     -- Extending only one leaves the credential half-resolvable, which
                     -- fails closed and reads at the wire as an authority refusal.
@@ -2663,8 +2696,14 @@ dispatch p conn env = do
                         -- reach the in-predicate rule (it covers everything) and
                         -- answer 200 or path_required; that rule stays as the
                         -- second layer for a path that reaches it otherwise.
-                        else if any (\tg -> Cap.canonicalize (peerLocal p) tg == Cap.neverMatch) (resourcePaths exec)
-                        then pure (errMsg 400 "invalid_path" "resource target does not canonicalize (section 5.4)")
+                        -- 0.8.3.29 F157 + post-0.8.3.29 DRAFT 2 D-15, D-16, F164: each
+                        -- entry, NORMALIZED and otherwise as written, keeps §1.4's
+                        -- path rules (no control character, no empty segment) and
+                        -- does not canonicalize to NEVER_MATCH
+                        -- ('Cap.resourceEntryAdmitted'). It does not call
+                        -- validate_absolute_path and does not test the first segment.
+                        else if not (all (Cap.resourceEntryAdmitted (peerLocal p)) (resourcePaths exec))
+                        then pure (errMsg 400 "invalid_path" "resource path breaks section 1.4's path rules or does not canonicalize (section 5.4)")
                         else do
                           mres <- resolveHandler p path
                           case mres of

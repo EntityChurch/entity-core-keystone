@@ -139,11 +139,13 @@ spec = do
       effectiveTargets local (execWithResource (VMap [(VText "targets", VText "not-an-array")]))
         `shouldBe` ([], True)
 
-    it "the caller-exclude arm is fail-OPEN on an unmatchable pattern (§5.4)" $
-      -- `../nope` canonicalizes to the sentinel, matchesPattern then answers False,
-      -- and the target simply SURVIVES. §5.4 rules the caller arm separately from
-      -- the grant arm, where the same value is fail-CLOSED. Inherited from the
-      -- primitives, and asserted here because the asymmetry is the whole point.
+    it "an unmatchable caller exclude covers every target (0.8.3.29 F156; was fail-OPEN)" $
+      -- RE-POINTED (K-33-1, 0.8.3.29 F156): this row asserted the caller arm was
+      -- fail-OPEN — `../nope` canonicalized to the sentinel, matchesPattern
+      -- answered False and the target SURVIVED. §5.4's table now rules
+      -- effective_targets: an unmatchable caller exclude covers every target, the
+      -- set is empty, judged before any target is tested. Post29Spec (F156) carries
+      -- the paired admitted input and the plant.
       effectiveTargets
         local
         ( execWithResource
@@ -153,7 +155,7 @@ spec = do
                 ]
             )
         )
-        `shouldBe` (["system/type/qA"], True)
+        `shouldBe` ([], True)
 
   -- ── §6.3 check_path_permission ──────────────────────────────────────────────
   describe "checkPathPermission — §6.3's handler-level path check" $ do

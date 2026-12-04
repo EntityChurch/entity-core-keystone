@@ -348,18 +348,35 @@ def resolveHash (peer : Peer) (env : Envelope) (h : ByteArray) : IO (Option Enti
   | some e => pure (some e)
   | none => EntityCore.Store.getByHash peer.store h
 
-/-- Find a `system/signature` in `included` targeting `target`. -/
-def findSignature (env : Envelope) (target : ByteArray) : Option Entity :=
-  (env.included.find? (fun ke =>
-    ke.2.typ == "system/signature"
-    && (match bytesField ke.2 "target" with | some t => baEq t target | none => false))).map (·.2)
-
-/-- Find ALL `system/signature` entities in `included` targeting `target` (the
-§3.6 quorum needs every signature, not the first). -/
+/-- ALL `system/signature` entities in `included` targeting `target`. A LIST, never a pick: it
+locates, it decides nothing — every check that a named signer signed is `signatureVerifies`
+below. (Its one other reader binds each carried signature at its own slot, `persistAuthority`,
+where the store verifies each one.) -/
 def findSignatures (env : Envelope) (target : ByteArray) : List Entity :=
   (env.included.filter (fun ke =>
     ke.2.typ == "system/signature"
     && (match bytesField ke.2 "target" with | some t => baEq t target | none => false))).map (·.2)
+
+/-- §5.2 `signature_verifies(target, signer_id, signer, included)` (0.8.3.29, F159; the class
+rule of post-0.8.3.29 DRAFT 2, F160 item 1) `[MUST]`: true when ANY `system/signature` in
+`included` whose `target` is `target` AND whose `signer` is `signerId` verifies against
+`signer`'s key. Signatures by other signers, and ones by this signer that do not verify, are
+ignored; no verifying one is false (fail-closed). Order-independent by construction.
+
+**Every check in this peer that a named signer signed a target with candidates drawn from an
+envelope's `included` IS this predicate** — the request's own signature (`authenticateExec`),
+each single-sig chain link (`resolveLink`), each multi-sig constituent and its count
+(`rootAuthorityOf`), the session proof in both directions (`connectAuthenticate`,
+`authenticateResponderFrame`) and a response's signature (`Transport.signedBy`). There is no
+helper that returns ONE candidate by target or by signer: `find_signature` and
+`find_signature_by_signer` are gone, because a first match is a selection anyone who can add
+to `included` chooses (DRAFT 2 removes the latter from the text). -/
+def signatureVerifies (env : Envelope) (target signerId : ByteArray) (signer : Entity) : Bool :=
+  env.included.any (fun ke =>
+    ke.2.typ == "system/signature"
+    && (match bytesField ke.2 "target" with | some t => baEq t target | none => false)
+    && (match bytesField ke.2 "signer" with | some sr => baEq sr signerId | none => false)
+    && EntityCore.Identity.verifySignature ke.2 signer)
 
 -- ── §5.5 resolve layer: build the ResolvedChain for the pure verdict ──────────
 
@@ -396,14 +413,16 @@ def linkGranterPeer (peer : Peer) (env : Envelope) (cap : Entity) : IO (Option S
 validity over the FFI, grantee resolvability). -/
 def resolveLink (peer : Peer) (env : Envelope) (cap : Entity) : IO EntityCore.Capability.ResolvedLink := do
   let granterPeer ← linkGranterPeer peer env cap
-  -- §5.5 signature: signer == granter, verify against the granter identity
+  -- §5.5 signature, 0.8.3.29 F159: ANY signature over the link by its granter that verifies
+  -- against the granter identity suffices (`signatureVerifies`). This took the FIRST signature
+  -- over the link (`findSignature`) and then judged its signer and its bytes, so one extra
+  -- signature over the link — a forgery claiming the granter, sorting first — denied an honest
+  -- chain (measured: `session_amend_f159_any_link_signature_suffices`, 403).
   let sigValid ← do
     match bytesField cap "granter" with
-    | some gh => match findSignature env cap.hash, ← resolveHash peer env gh with
-                 | some sgn, some granter =>
-                     let signerOk := match bytesField sgn "signer" with | some s => baEq s gh | none => false
-                     pure (signerOk && EntityCore.Identity.verifySignature sgn granter)
-                 | _, _ => pure false
+    | some gh => match ← resolveHash peer env gh with
+                 | some granter => pure (signatureVerifies env cap.hash gh granter)
+                 | none => pure false
     | none => pure false
   let granteeResolvable ← do
     match bytesField cap "grantee" with
@@ -441,16 +460,16 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
       -- root is accepted only where the LOCAL peer is in `signers` AND its signature over the
       -- root verifies — `isLocal` (derived peer_id, §7.4) and `verified` below; the pure
       -- `multiSigRootOk` asks for a signer that is both. No other field of the granter is read.
-      let sigs := findSignatures env root.hash
       let signers ← signersHashes.mapM (fun sh => do
         let p ← resolveHash peer env sh
         let isLocal := match p with
           | some pe => EntityCore.Identity.peerIdOf pe == some peer.localPeer   -- §7.4
           | none => false
+        -- `signature_verifies` per constituent (0.8.3.29; DRAFT 2 F160 item 1): any verifying
+        -- signature by THIS signer over the root counts it once (M4 counts signers, distinct
+        -- by M3, never signatures, so a duplicate cannot inflate the quorum).
         let verified := match p with
-          | some pe => sigs.any (fun sgn =>
-              (match bytesField sgn "signer" with | some s => baEq s sh | none => false)
-              && EntityCore.Identity.verifySignature sgn pe)
+          | some pe => signatureVerifies env root.hash sh pe
           | none => false
         -- §5.5 M4 counts the constituent signatures that VERIFY for this request, found in
         -- `included` (never only those already bound). Nothing else enters the count
@@ -664,13 +683,6 @@ inductive ReqVerdict | allow | authnFail | authzDeny | chainTooDeep | unresolvab
   | expired | notYetValid | revoked
   deriving BEq
 
-/-- `find_signature_by_signer(root, author)` (amendment DRAFT 2, D-5): the signatures in
-`included` whose `target` is `target` AND whose `signer` is `signer`. Every other signature
-over the target — by anyone, valid or forged — is not consulted. -/
-def findSignaturesBySigner (env : Envelope) (target signer : ByteArray) : List Entity :=
-  (findSignatures env target).filter (fun s =>
-    match bytesField s "signer" with | some sr => baEq sr signer | none => false)
-
 /-- §5.2 step 2, author authentication (signature over the exec) — the 401 class.
 `some author-hash` when SOME signature over the root, by the author, verifies.
 
@@ -679,7 +691,9 @@ the root (`findSignature`) and refused when its signer was not the author, so a 
 on a `plain` path denied an honest request by adding ANY signature over its root, by any
 signer, that sorted first in `included` (measured: `session_amend_d5_…`, `401`). Now any
 author signature that verifies suffices, the others are ignored, and the verdict is
-order-independent; a request with no verifying author signature is `401` as before. -/
+order-independent; a request with no verifying author signature is `401` as before. Since
+0.8.3.29 it is `signatureVerifies` itself (the D-5 filter-then-any helper is removed with
+`find_signature_by_signer`, post-0.8.3.29 DRAFT 2 F160 item 5). -/
 def authenticateExec (env : Envelope) : Option ByteArray :=
   let exec := env.root
   match bytesField exec "author" with
@@ -688,8 +702,7 @@ def authenticateExec (env : Envelope) : Option ByteArray :=
     match includedGet env a with
     | none => none
     | some author =>
-      if (findSignaturesBySigner env exec.hash a).any (EntityCore.Identity.verifySignature · author)
-      then some a else none
+      if signatureVerifies env exec.hash a author then some a else none
 
 /-- The §5.5 verdict with S-6's validity codes, on a collected chain rooted at THIS peer. -/
 def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) :
@@ -900,41 +913,65 @@ def helloWellFormed (hello : Entity) : Bool :=
     && (match field hello "skew_ms" with | none | some (.uint _) => true | _ => false)
 
 /-- The initiator authenticates the responder before it identifies itself `[MUST]`
-(§4.7, 0.8.3.26): the eight checks on the responder's first frame, in order. `none` =
-authenticated; `some reason` = end the session with no frame. `dialed` is the peer the
-dial named, `h` the initiator's own binding. -/
-def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray)
-    (channel : EntityCore.Channel.Binding := .ecs) : Option String := Id.run do
+(§4.7, 0.8.3.26): the checks on the responder's first frame, in order. `.ok sysPeer` =
+authenticated, and `sysPeer` is THE candidate that satisfied the identity check — the caller
+records it and never selects again (post-0.8.3.29 DRAFT 2, F160 item 6); `.error reason` = end
+the session with no frame. `dialed` is the peer the dial named, `h` the initiator's own binding.
+
+**F160 item 3 (DRAFT 2) — one condition over one candidate.** *"Some `system/peer` in
+`included` has `peer_id_of` equal to [the dialed peer] and a `key_type` the initiator can verify,
+and a signature in `included` over the proof, whose `signer` is that entity's content hash,
+verifies against that entity's key. The three hold of one candidate; the frame passes if any
+candidate satisfies all three."* This took the FIRST `system/peer` deriving the dialed peer and
+then judged its `key_type` and its signature, so a decoy — the same key with an extra data
+member, so the same `peer_id` under another content hash — examined first ended the handshake.
+Two `system/peer` entities in one frame are not refused (§4.4's "exactly one" is the proof).
+
+**Which candidate is recorded when two satisfy all three** (keystone F170 — the text does not
+say): the one whose content hash is the identity rebuilt from its own `{public_key, key_type}`
+(`peerEntityOfPubkey`) when one is, else the first satisfying one. Every satisfying candidate
+derives the dialed `peer_id` and verifies under the same key, so the `peer_id` recorded is one
+value whichever is kept. -/
+def authenticateResponderFrame (env : Envelope) (dialed : String) (h : ByteArray)
+    (channel : EntityCore.Channel.Binding := .ecs) : Except String Entity := Id.run do
   -- (1) the root is a hello
-  if env.root.typ != "system/protocol/connect/hello" then return some "root is not a hello"
-  let some proof := theSessionProof env | return some "no single session-proof"
+  if env.root.typ != "system/protocol/connect/hello" then return .error "root is not a hello"
+  let some proof := theSessionProof env | return .error "no single session-proof"
   -- (2) the proof's peer_id is the peer it dialed
-  if textField proof "peer_id" != some dialed then return some "proof names another peer"
-  -- (3) peer_id_of the included system/peer equals it
-  let peers := (includedOfType env "system/peer").filter
-    (fun p => EntityCore.Identity.peerIdOf p == some dialed)
-  let some sysPeer := peers.head? | return some "no system/peer whose peer_id_of is the dialed peer"
-  -- (4) its key_type is one this initiator can verify
-  if textField sysPeer "key_type" != some "ed25519" then return some "unverifiable key_type"
+  if textField proof "peer_id" != some dialed then return .error "proof names another peer"
   -- (5) role "responder", binding our own h
-  if textField proof "role" != some "responder" then return some "proof role is not responder"
+  if textField proof "role" != some "responder" then return .error "proof role is not responder"
   match bytesField proof "binding" with
-  | some b => if !baEq b h then return some "proof binds another session"
-  | none => return some "proof carries no binding"
+  | some b => if !baEq b h then return .error "proof binds another session"
+  | none => return .error "proof carries no binding"
   -- (5′) its `channel` names the binding the initiator dialed, and its `declarations` is
   -- the content hash of the `hello` it arrived with (0.8.3.27)
-  if let some fault := proofChannelDeclarationsFault proof env.root channel then return some fault
-  -- (6) the signature's signer is that system/peer's hash, and it verifies against its key
-  let sigOk := (findSignatures env proof.hash).any (fun s =>
-    (match bytesField s "signer" with | some sr => baEq sr sysPeer.hash | none => false)
-    && EntityCore.Identity.verifySignature s sysPeer)
-  if !sigOk then return some "no verifying signature over the proof"
+  if let some fault := proofChannelDeclarationsFault proof env.root channel then return .error fault
+  -- (3)+(4)+(6), ONE condition over ONE candidate (F160 item 3): peer_id_of the candidate is
+  -- the dialed peer, its key_type is one this initiator can verify, and a signature over the
+  -- proof by THAT entity's content hash verifies against THAT entity's key.
+  let sat := (includedOfType env "system/peer").filter (fun p =>
+    EntityCore.Identity.peerIdOf p == some dialed
+    && textField p "key_type" == some "ed25519"
+    && signatureVerifies env proof.hash p.hash p)
+  let chosen := (sat.find? (fun p => match bytesField p "public_key" with
+      | some k => baEq (EntityCore.Identity.peerEntityOfPubkey k).hash p.hash
+      | none => false)).orElse (fun _ => sat.head?)
+  let some sysPeer := chosen
+    | return .error "no system/peer that derives the dialed peer, has a verifiable key_type and verifies the proof's signature"
   -- (7) the hello's peer_id equals the proof's and is canonical
-  if textField env.root "peer_id" != some dialed then return some "hello names another peer"
-  if !EntityCore.PeerId.isCanonicalPeerId dialed then return some "hello peer_id not canonical"
+  if textField env.root "peer_id" != some dialed then return .error "hello names another peer"
+  if !EntityCore.PeerId.isCanonicalPeerId dialed then return .error "hello peer_id not canonical"
   -- (8) every member §3.8 declares without optional: true
-  if !helloWellFormed env.root then return some "hello lacks a required member"
-  return none
+  if !helloWellFormed env.root then return .error "hello lacks a required member"
+  return .ok sysPeer
+
+/-- `authenticateResponderFrame`'s verdict alone: `none` = authenticated. -/
+def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray)
+    (channel : EntityCore.Channel.Binding := .ecs) : Option String :=
+  match authenticateResponderFrame env dialed h channel with
+  | .ok _ => none
+  | .error why => some why
 
 /-- The initiator's `authenticate` (§4.6): an EXECUTE on `system/protocol/connect` with no
 `author` and no `capability`, params the `authenticate` entity, `included` its
@@ -1072,11 +1109,11 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
   -- §4.6 step 2 — proof of possession: a signature over the proof, by the identity
   -- built from {public_key, key_type}, verifying against public_key. Absent and invalid
   -- are one answer.
+  -- `signature_verifies` (§5.2; post-0.8.3.29 DRAFT 2 F160 item 2): any such signature that
+  -- verifies satisfies the step. The identity is ONE value built from `authenticate`'s own
+  -- `{public_key, key_type}` — nothing is selected from `included` (F160 item 3's last line).
   let identity := EntityCore.Identity.peerEntityOfPubkey publicKey
-  let sigOk := (findSignatures env proof.hash).any (fun s =>
-    (match bytesField s "signer" with | some sr => baEq sr identity.hash | none => false)
-    && EntityCore.Identity.verifySignature s identity)
-  if !sigOk then return err 401 "authentication_failed"
+  if !signatureVerifies env proof.hash identity.hash identity then return err 401 "authentication_failed"
   -- §4.6 step 3 — identity binding, derived and compared in the one form.
   if !EntityCore.Identity.bindsPeerId claimedPeer publicKey then return err 401 "identity_mismatch"
   let out ← currentGrant peer identity claimedPeer
@@ -1157,16 +1194,26 @@ def resourceTarget (exec : Entity) : Option String :=
               | some (.array (.text t :: _)) => some t | _ => none
   | none => none
 
-/-- §1.4/§5.4 path validation before canonicalize. -/
-def pathFlexOk (target : String) : Bool :=
-  if target.toList.contains (Char.ofNat 0) then false
+/-- §1.4/§5.4 path validation before canonicalize, at the tree handler's storage boundary.
+§1.4's path rules first (`pathRulesHold`: no control character U+0000–U+001F or U+007F, no
+empty segment — post-0.8.3.29 DRAFT 2, D-16, which widened this from the null byte alone), then
+the absolute form's first segment, then no `.`/`..` segment. The caller has already normalized
+the `entity://` scheme away (D-15).
+
+`write` (default) is the STORAGE check — `validate_absolute_path`'s first-segment test applies to
+a path that will be stored. A READ (`treeGet`, `write := false`) skips that one test: DRAFT 2
+F164 — *"a concrete entry whose first segment is not a peer-id is admitted and is answered by
+scope"*, never `400 invalid_path`. Nothing can be stored under such a path, so a read of it that
+scope allows finds nothing (`404`). -/
+def pathFlexOk (target : String) (write : Bool := true) : Bool :=
+  if !EntityCore.Capability.pathRulesHold target then false
   else
     let segs0 := target.splitOn "/"
     let res : Bool × List String :=
       if target.startsWith "/" then
         match segs0 with
-        | "" :: first :: _ => (EntityCore.Capability.isPeerId first
-                                 && !EntityCore.Capability.nonCanonicalPeerSegment target, segs0.drop 1)
+        | "" :: first :: _ => (!write || (EntityCore.Capability.isPeerId first
+                                 && !EntityCore.Capability.nonCanonicalPeerSegment target), segs0.drop 1)
         | _ => (false, segs0)
       else (true, segs0)
     if !res.1 then false
@@ -1174,43 +1221,37 @@ def pathFlexOk (target : String) : Bool :=
       let body := match res.2.reverse with | "" :: rest => rest.reverse | _ => res.2
       body.all (fun s => s != "" && s != "." && s != "..")
 
-/-- §6.5 "Admit resource targets" (§5.4; amendment DRAFT 2, F128): every entry of
-`execute.resource.targets` is a path `pathFlexOk` admits (no NUL, no empty, `.` or `..`
-segment, an absolute path's first segment a peer-id in its one form) whose canonical form
-is not `NEVER_MATCH` (`./`, `../`, `*/` leading). Member types (D-2) has already typed
-`targets` as an array of text; an absent `resource` admits trivially. -/
-def resourceTargetsAdmissible (localPeer : String) (exec : Entity) : Bool :=
-  match (field exec "resource").bind (fun r => mapGet r "targets") with
-  | some (.array ts) => ts.all (fun t => match t with
-      | .text p => pathFlexOk p && EntityCore.Capability.canonSegs localPeer p != EntityCore.Capability.neverMatch
-      | _ => false)
-  | _ => true
+/-- ONE `resource` entry, admitted (§6.5, 0.8.3.29 F157; post-0.8.3.29 DRAFT 2 D-15, D-16,
+F164): the entry NORMALIZED (§1.4 — `entity://{p}/x` is `/{p}/x`; the scheme's `//` is not an
+empty segment) and otherwise as written, holds §1.4's path rules (`pathRulesHold`: no control
+character, no empty segment) and does not canonicalize to `NEVER_MATCH` (`./`, `../`, `*/`
+leading). EXACTLY those causes, for a target and an exclude alike:
 
-/-- One `resource.exclude` entry, admitted (amendment DRAFT 3, D-14). An exclude entry is a
-PATTERN (`/*/secret` is one), so `pathFlexOk`'s peer-id test on an absolute first segment does
-not apply; the rest of the path rule does — no NUL, no empty, `.` or `..` segment — and its
-canonical form is not `NEVER_MATCH` (`./`, `../`, `*/` leading). -/
-def excludeEntryAdmissible (localPeer p : String) : Bool :=
-  !p.toList.contains (Char.ofNat 0)
+* **F164** — admission does NOT call `validate_absolute_path` and does not test the first
+  segment: an entry may be a pattern (`/*/secret`), and a concrete entry whose first segment is
+  not a peer-id (`/not-a-peer-id/x`) is admitted and answered by scope. Until DRAFT 2 targets ran
+  `pathFlexOk` here, which tests the first segment, and refused it `400`.
+* `.`/`..` INTERIOR segments are not one of §1.4's path rules, so admission no longer refuses
+  them (DRAFT 3's `excludeEntryAdmissible` did); the tree handler still does, at its storage
+  boundary (`pathFlexOk`). A leading `./`/`../` is `NEVER_MATCH` and is refused here. -/
+def resourceEntryAdmissible (localPeer p : String) : Bool :=
+  EntityCore.Capability.pathRulesHold (EntityCore.Capability.normalizeUri p)
     && EntityCore.Capability.canonSegs localPeer p != EntityCore.Capability.neverMatch
-    && (let segs := (if p.startsWith "/" then (p.drop 1).toString else p).splitOn "/"
-        let body := match segs.reverse with | "" :: rest => rest.reverse | _ => segs
-        body.all (fun s => s != "" && s != "." && s != ".."))
 
-/-- §6.5 resource admission over EVERY path the caller writes in `resource` (amendment
-DRAFT 3, D-14, F155 b): each entry of `targets` (`resourceTargetsAdmissible`, F128) AND each
-entry of `exclude` (`excludeEntryAdmissible`) — one that yields `NEVER_MATCH` is `400
-invalid_path`, at the same step, before `404` and `403`. Until DRAFT 3 an exclude of
-`../system/tree` was admitted and then covered nothing (the caller arm is fail-open), so a
-listing it was meant to narrow answered `200`. The in-predicate rule stays as the second layer
-for a path that reaches a matcher without admission. -/
+/-- §6.5 resource admission over EVERY path the caller writes in `resource` (0.8.3.29 F157,
+both members; DRAFT 3 D-14): each entry of `targets` AND of `exclude` is a
+`resourceEntryAdmissible` path, else `400 invalid_path`, at one step — after the chain, before
+handler resolution (`404`) and scope (`403`): an inadmissible path is a fault in the caller's own
+bytes, the same for every caller. Member types has already typed both as lists of text (a
+non-text entry cannot reach here; it is refused as one anyway). An absent `resource` admits. -/
 def resourceAdmissible (localPeer : String) (exec : Entity) : Bool :=
-  resourceTargetsAdmissible localPeer exec
-    && (match (field exec "resource").bind (fun r => mapGet r "exclude") with
-        | some (.array xs) => xs.all (fun x => match x with
-            | .text p => excludeEntryAdmissible localPeer p
-            | _ => false)
-        | _ => true)
+  let entriesOk (k : String) : Bool :=
+    match (field exec "resource").bind (fun r => mapGet r k) with
+    | some (.array xs) => xs.all (fun x => match x with
+        | .text p => resourceEntryAdmissible localPeer p
+        | _ => false)
+    | _ => true
+  entriesOk "targets" && entriesOk "exclude"
 
 def isDeletionMarker (peer : Peer) (h : ByteArray) : IO Bool := do
   match ← EntityCore.Store.getByHash peer.store h with
@@ -1480,8 +1521,10 @@ def treeGet (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       -- root listing is wider than what was asked for, which is what BROAD-RESULT
       -- means.
       pure (err 400 "path_required" (some "tree: effective target list is empty"))
-  | [target] =>
-    if !pathFlexOk target then pure (err 400 "invalid_path" (some target))
+  | [target0] =>
+    -- D-15: the scheme is not a segment — `entity://{p}/x` is answered exactly as `/{p}/x`.
+    let target := EntityCore.Capability.normalizeUri target0
+    if !pathFlexOk target (write := false) then pure (err 400 "invalid_path" (some target))
     else if target == "" || target.endsWith "/" then
       buildListing peer ctx (canonPath peer.localPeer target)
     else if isPatternPath target then
@@ -1533,7 +1576,8 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
   let (eff, _) := EntityCore.Capability.effectiveTargets peer.localPeer ctx.exec
   match eff with
   | [] => pure (err 400 "path_required" (some "tree: put requires a resource target"))
-  | [target] =>
+  | [target0] =>
+    let target := EntityCore.Capability.normalizeUri target0   -- D-15
     if !pathFlexOk target then pure (err 400 "invalid_path" (some target))
     else if isPatternPath target then
       pure (err 400 "malformed_resource" (some target))
@@ -1557,7 +1601,9 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
              | .error refusal => pure refusal
              -- post-0.8.3.25 rev 4, S-10: at a §3.5 signature slot the store binds only a
              -- signature that verifies for that slot's signer and target, and never
-             -- displaces a verified one. The refusal is 403 permission_denied (arch).
+             -- displaces a verified one (`Store.admitAtPath`: the entity is a
+             -- `system/signature`, its `target` COMPARED with the slot's, its `signer`
+             -- deriving the slot's peer, verifying; a re-put of the bound one is no conflict).
              | .ok e => do
                if ← EntityCore.Store.bindChecked peer.store path e (ctx.included.map (·.2)) then
                  -- S-10 (revision 11 keeps it): the operation that binds an entity also
@@ -1567,8 +1613,15 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
                  -- ordinary authorized write with no type-specific meaning.)
                  pure (ok (make "system/hash" (.bytes e.hash)))
                else
-                 pure (err 403 "permission_denied"
-                   (some "tree: a signature slot binds only a signature that verifies for its signer and target, and never displaces a verified one"))
+                 -- post-0.8.3.29 DRAFT 2, D-17 (F166): the refusal is `400
+                 -- signature_path_conflict` (§3.5 its home), and it binds NOTHING — at this
+                 -- path or any other: the write is never relocated to the slot the signer
+                 -- derives (the caller's capability was checked against the path it named).
+                 -- It was `403 permission_denied`, which §3.3 gives to a handler's own grant.
+                 -- (Ingestion is unchanged: a carried signature whose slot holds another
+                 -- verifying one is skipped, `bindCarriedSignatures`; keystone F167.)
+                 pure (err 400 "signature_path_conflict"
+                   (some "tree: a signature slot binds only a signature whose target and signer are the slot's and that verifies, and never displaces a verified one"))
            | none => pure (err 400 "unexpected_params" (some "put: missing entity"))
   | _ => pure (err 400 "ambiguous_resource" (some "tree: more than one effective target"))
 
@@ -2092,7 +2145,7 @@ def typesHandler (_peer : Peer) (exec : Entity) : IO Outcome := do
 -- ── §6.5 envelope `included` (revision 11, D8) ─────────────────────────────────
 -- Carrying a thing persists nothing: what an envelope's `included` carries — signatures,
 -- `system/peer` entities, capability links — is visible through the request's view
--- (`resolveHash`, `findSignature`: `included`, then the store) for that dispatch only, and
+-- (`resolveHash`, `signatureVerifies`: `included`, then the store) for that dispatch only, and
 -- is written to neither the content store nor the tree. The landed dispatcher-level
 -- ingestion (`ingestSignatures`) is deleted. The one exception is an operation that binds
 -- an entity: `tree:put` binds the verified signatures carried over THAT entity

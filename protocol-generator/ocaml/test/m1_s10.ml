@@ -10,7 +10,8 @@
           [Store.bind] / [Store.bind_checked] (every bind in src/ goes through it), so envelope
           tree put (and a put's carried signatures over its entity), register and the
           bootstrap are all covered. A refused tree put
-          answers 403 permission_denied.
+          answers 400 signature_path_conflict (post-0.8.3.29 DRAFT 2 D-17; it was 403
+          permission_denied until then -- S10w/S10x re-pointed, count unchanged).
      F1   go found a party's signature written at ANOTHER peer's slot in four places; the slot
           check refuses that shape (S10f) and this file asserts the peer's own writes land at
           the signer's slot (S10r).
@@ -169,16 +170,16 @@ let s10_peer ~check =
   let at () = Store.hash_at p.Peer.store ~path in
   let g = genuine c target and j = junk c target in
   (* the oracle's sequence: junk, genuine, junk -- at the caller's own slot *)
-  row ~check "S10w junk signature put at the caller's own slot" (put path j) (403, "permission_denied");
+  row ~check "S10w junk signature put at the caller's own slot" (put path j) (400, "signature_path_conflict");
   check "S10w ... nothing is bound" (at () = None);
   row ~check "S10w ANTECEDENT: the genuine signature put after it" (put path g) (200, "");
   check "S10w ... is bound" (at () = Some g.Model.hash);
-  row ~check "S10w junk again" (put path j) (403, "permission_denied");
+  row ~check "S10w junk again" (put path j) (400, "signature_path_conflict");
   check "S10w ... the genuine one is still bound (never displaced)" (at () = Some g.Model.hash);
   (* F-1 over the wire: the caller's genuine signature written at the PEER's slot *)
   let tgt2 = Model.make ~typ:"test/k28-target" (Cbor.Map [ (Cbor.Text "at", Cbor.Uint 2L) ]) in
   row ~check "S10x the caller's genuine signature at the LOCAL peer's slot (F-1 shape)"
-    (put (slot p.Peer.identity tgt2) (genuine c tgt2)) (403, "permission_denied");
+    (put (slot p.Peer.identity tgt2) (genuine c tgt2)) (400, "signature_path_conflict");
   row ~check "S10x ANTECEDENT: an ordinary tree put through the same cap" (put ("/" ^ p.Peer.local_peer ^ "/app/s10/x") target) (200, "");
   (* A put's carried signatures over ITS entity go through the same check (re-pointed
      2026-10-11 from envelope ingestion, which D8 deletes): junk does not bind, nor

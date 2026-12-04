@@ -94,10 +94,10 @@ response root's content hash, by `responder`, verifying under its identity key. 
 signature in `included` — one on a grant token the response carries — is not the
 response's and decides nothing. -/
 def signedBy (responder : Entity) (env : Envelope) : Bool :=
-  env.included.any (fun kv => kv.2.typ == "system/signature"
-    && (match bytesField kv.2 "target" with | some t => baEq t env.root.hash | none => false)
-    && (match bytesField kv.2 "signer" with | some s => baEq s responder.hash | none => false)
-    && EntityCore.Identity.verifySignature kv.2 responder)
+  -- §6.5's EXECUTE_RESPONSE arm as post-0.8.3.29 DRAFT 2 F160 item 4 words it: accept only
+  -- if `signature_verifies` holds over the root for the peer asked. (It already was an
+  -- any-over-candidates test; it is now the one predicate, not a copy of it.)
+  EntityCore.Peer.signatureVerifies env env.root.hash responder.hash responder
 
 /-- How a caller treats one received EXECUTE_RESPONSE (§3.3). -/
 inductive ResponseVerdict where
@@ -468,7 +468,11 @@ listener serves (an address serves the binding it names, §4.0a): admit it under
 pre-authentication bounds, run the binding's exchange, send the first frame, accept
 `authenticate`, then serve the established session. Every refusal before the first frame
 is a close with no byte. -/
-def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Binding := .ecs) :
+def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Binding := .ecs)
+    -- A TEST SEAM, `id` everywhere but the selftest: an edit of this end's first frame
+    -- before it is written (post-0.8.3.29 DRAFT 2 F160 items 3/6 are driven by a responder
+    -- whose first frame carries a decoy `system/peer`; no production caller passes one).
+    (firstFrameEdit : Envelope → Envelope := id) :
     IO Unit := do
   let finished ← Std.Mutex.new false
   let closeFd : IO Unit := do
@@ -491,7 +495,7 @@ def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Bi
     conn.binding.set sio.binding
     let cio ← ConnIO.new sio (some peer.identity) (some conn.remotePeer)
     conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
-    let first ← EntityCore.Peer.responderFirstFrame peer sio.binding binding
+    let first := firstFrameEdit (← EntityCore.Peer.responderFirstFrame peer sio.binding binding)
     if !(← writeFramed cio first) then leavePreAuth; closeFd; return
     let pre ← try preEstablish peer conn cio catch _ => pure .dropped
     match pre with
@@ -590,11 +594,14 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
   -- whose caller asked for it makes one (the host's `-check`), never the peer itself.
   let dialed := if !dialed.isEmpty then dialed else
     ((EntityCore.Peer.theSessionProof env).bind (fun pr => textField pr "peer_id")).getD ""
-  if let some why := EntityCore.Peer.checkResponderFrame env dialed sio.binding binding then
-    return ← fail (.responder why)
-  let some respPeer := (EntityCore.Peer.includedOfType env "system/peer").find?
-      (fun p => EntityCore.Identity.peerIdOf p == some dialed)
-    | fail (.responder "no system/peer")
+  -- post-0.8.3.29 DRAFT 2, F160 item 6: the identity this session records for its peer is
+  -- THE candidate that satisfied §4.7's check. It was re-selected here by the old first match
+  -- (`find?` on `peer_id_of`), which once the check became a quantifier could land on a decoy
+  -- the check had passed over — the planted entity, on the trusted side, and every later
+  -- response (signed by the honest entity) then discarded.
+  let respPeer ← match EntityCore.Peer.authenticateResponderFrame env dialed sio.binding binding with
+    | .ok p => pure p
+    | .error why => return ← fail (.responder why)
   -- this peer's grant to the responder: floor ∪ its policy entry for that identity
   let g ← EntityCore.Peer.currentGrant peer respPeer dialed
   -- F108: `authenticate`'s request_id is minted like every other (16 random bytes, hex).

@@ -516,11 +516,11 @@ let () =
        (Model.make ~typ:"system/protocol/execute"
           (Cbor.Map [ (Cbor.Text "resource", Cbor.Map [ (Cbor.Text "exclude", Cbor.Array []) ]) ]))
      = ([], false));
-  (* §5.4's caller-exclude arm is fail-OPEN on an unmatchable pattern (the grant
-     arm is fail-CLOSED): canonicalize answers the sentinel, matches_pattern then
-     answers false, and the target simply SURVIVES. *)
-  check "eff: unmatchable caller exclude carves out nothing"
-    (eff (exec_with ~targets:[ "qA" ] ~exclude:[ "../nope" ] ()) = ([ "qA" ], true));
+  (* RE-POINTED 0.8.3.29 F156 (count unchanged): an unmatchable caller exclude COVERS
+     EVERY TARGET -- effective_targets returns the empty set, resource present. Until
+     0.8.3.29 this row asserted the fail-OPEN reading (the target survived). *)
+  check "eff: unmatchable caller exclude covers every target (F156)"
+    (eff (exec_with ~targets:[ "qA" ] ~exclude:[ "../nope" ] ()) = ([], true));
 
   (* §6.3 check_path_permission. THE ACCEPT CASE IS WHAT VALIDATES THE FIXTURE —
      a predicate test built only from deny cases is indistinguishable from one
@@ -766,6 +766,9 @@ let () =
      prefix, stated minimums, malformed-wins hash format, the four authoring members on a
      connect EXECUTE, exclude admitted). test/m1_amend3.ml. *)
   M1_amend3.amend3 ~check;
+  (* K-33-1 / K-34 / K-35-1 (2026-10-20): 0.8.3.29 (F156, F157, F159) and post-0.8.3.29
+     DRAFT 2 (F160 items 1/3/4/6, D-15, D-16, F164, D-17; C-5 proved). test/m1_post29.ml. *)
+  M1_post29.post29 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks

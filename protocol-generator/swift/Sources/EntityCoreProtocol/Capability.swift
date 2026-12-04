@@ -234,9 +234,26 @@ public enum Capability {
         return segment.utf8.allSatisfy { Base58.alphabetContains($0) }
     }
 
+    /// §5.4 `path_rules_hold` (post-0.8.3.29 DRAFT 2 D-16, F163): §1.4's path rules, the ONE
+    /// site. A path MUST NOT contain a control character — U+0000…U+001F or U+007F — and MUST NOT
+    /// contain an empty segment (`//`). Every other character is valid: C1 (U+0080…U+009F, two
+    /// UTF-8 bytes ≥ 0x80) and SPACE are admitted. Called by `validateAbsolutePath` first and by
+    /// §6.5 resource admission on each NORMALIZED entry (`Peer.resourceAdmissible`).
+    /// BEFORE: admission tested nothing of §1.4 (only `NEVER_MATCH` and the whole of
+    /// `validate_absolute_path`), and storage refused NUL alone — `a\u{1}b` was stored.
+    public static func pathRulesHold(_ path: String) -> Bool {
+        for u in path.unicodeScalars where u.value <= 0x1F || u.value == 0x7F { return false }
+        return !path.contains("//")
+    }
+
     /// §5.4 validate_absolute_path: first segment after "/" must be a peer_id.
     /// Called on concrete (non-pattern) targets only.
+    ///
+    /// post-0.8.3.29 DRAFT 2 D-16 / F163: `path_rules_hold` is called FIRST, so every caller —
+    /// dispatch's address gate, storage (`pathFlexOK`), entity-data path fields
+    /// (`checkResourceScope`) — refuses §1.4's control characters and empty segments.
     static func validateAbsolutePath(_ path: String) -> Bool {
+        guard pathRulesHold(path) else { return false }
         guard path.hasPrefix("/") else { return false }
         let segs = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard let first = segs.first else { return false }
@@ -557,10 +574,13 @@ public enum Capability {
         // site is the defect. Do NOT "fix" this by copying the `kind == .path` guard
         // across.
         if excludeIsUnmatchable(grantResources.exclude, frame: granterFrame) { return false }
-        for target in rt.targets {
+        // §5.2: "THE AUTHORIZER AND THE HANDLER MUST BOTH DERIVE THEIR SUBJECT FROM THIS ONE
+        // FUNCTION" — the loop runs over `effectiveTargets`, never over a second, inline
+        // derivation (keystone K-33 follow-up: this loop used to skip caller-excluded targets
+        // itself, so F156's narrowed-to-empty arm reached the handler and not the authorizer).
+        for target in effectiveTargets(targets: rt.targets, exclude: callerExclude, localPeerID: localPeerID) {
             let ct = canonicalize(target, frame: localPeerID)
             if !isPattern(ct) && !validateAbsolutePath(ct) { return false }
-            if isCoveredBy(ct, callerExclude, frame: localPeerID) { continue }
             // grant include/exclude canonicalize against the GRANTER (§5.5a).
             if !isCoveredBy(ct, grantResources.include, frame: granterFrame) { return false }
             if isPattern(ct) {
@@ -643,12 +663,20 @@ public enum Capability {
         guard let targetsValue = r.mapValue("targets") else { return nil }
         let targets = (targetsValue.arrayValue ?? []).compactMap { $0.textValue }
         let callerExclude = (r.arrayAt("exclude") ?? []).compactMap { $0.textValue }
+        return effectiveTargets(targets: targets, exclude: callerExclude, localPeerID: localPeerID)
+    }
+
+    /// The one derivation of the effective set, shared by the handler (above) and the
+    /// authorizer (`checkResourceScope`), as §5.2 requires.
+    public static func effectiveTargets(targets: [String], exclude callerExclude: [String], localPeerID: String) -> [String] {
+        // 0.8.3.29 F156: AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET — FIRST, before any
+        // target is tested. `matchesPattern` is false on `neverMatch`, so without this arm the
+        // exclude was ignored and the operation was WIDER than the request. An inbound request
+        // never reaches here with one (§6.5 admission refuses it, F157); in-process callers can.
+        // The set is empty: §3.3's narrowed-to-empty. BEFORE: fail-OPEN (the target survived).
+        for e in callerExclude where canonicalize(e, frame: localPeerID) == neverMatch { return [] }
         return targets.filter { t in
             let ct = canonicalize(t, frame: localPeerID)
-            // The caller-exclude arm is fail-OPEN on an unmatchable pattern (§5.4's table
-            // rules it separately from the grant arm): `canonicalize` answers `neverMatch`
-            // and `matchesPattern` then answers false, so the target simply survives. That
-            // asymmetry is 0.8.2.21's whole point and it is INHERITED here, not restated.
             return !callerExclude.contains { matchesPattern(ct, canonicalize($0, frame: localPeerID)) }
         }
     }
@@ -886,15 +914,16 @@ public enum Capability {
         if !temporalFieldsRepresentable(cap) { return .invalid }   // CAP-6a
         guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return .invalid }
         guard let target = cap.contentHash else { return .invalid }
-        let sigs = signaturesTargeting(target, in: included)
         var verified: [[UInt8]] = []
         var seen = Set<HashKey>()
         for signerHash in mg.signers where seen.insert(HashKey(signerHash)).inserted {
             guard let signerPeer = resolve(signerHash) else { continue }
-            let signed = sigs.contains { sig in
-                (sig.data.bytesAt("signer")?.elementsEqual(signerHash) ?? false) && verifySignature(sig, by: signerPeer)
+            // 0.8.3.29 §5.5 M4: `signature_verifies(root.content_hash, candidate, identity,
+            // included)` per constituent (F159) — the count is of constituents for which ANY
+            // candidate verifies.
+            if signatureVerifies(target: target, signerID: signerHash, signer: signerPeer, included: included) {
+                verified.append(signerHash)
             }
-            if signed { verified.append(signerHash) }
         }
         // §5.5 M6 (landed): "the local peer MUST be in the signer set AND have signed" —
         // a VERIFIED constituent whose identity's derived peer_id is the local one.
@@ -1026,8 +1055,10 @@ public enum Capability {
             // over the link was taken and required to be the granter's.
             guard let granterHash = current.data.bytesAt("granter"),
                   let granter = resolve(granterHash) else { return deny }
-            guard Wire.hasVerifyingSignature(target: current.contentHash ?? [], signer: granterHash,
-                                             signerEntity: granter, in: included) else { return deny }
+            // 0.8.3.29 §5.5: `signature_verifies(current.content_hash, current.granter, granter,
+            // included)` (F159 — the single-sig link).
+            guard signatureVerifies(target: current.contentHash ?? [], signerID: granterHash,
+                                    signer: granter, included: included) else { return deny }
 
             // Grantee resolution (PR-3): per-link, MUST resolve to a present peer.
             guard let granteeHash = current.data.bytesAt("grantee"), resolve(granteeHash) != nil else {
@@ -1294,6 +1325,45 @@ public enum Capability {
               let signature = sig.data.bytesAt("signature"),
               let pubkey = peer.data.bytesAt("public_key") else { return false }
         return Signing.verify(publicKey: pubkey, message: target, signature: signature)
+    }
+
+    /// §5.2 `signature_verifies(target, signer_id, signer, included)` (0.8.3.29 F159; post-0.8.3.29
+    /// DRAFT 2 F160 item 1, the class rule `[MUST]`). EVERY check in this peer that a named signer
+    /// signed a target, with the candidate signatures drawn from an envelope's `included`, IS this
+    /// predicate: true when ANY `system/signature` in `included` whose `target` is `target` and
+    /// whose `signer` is `signerID` verifies under `publicKey`. A candidate by another signer, over
+    /// another target, or by this signer that does not verify is ignored; none verifying is false
+    /// (fail-closed). Order-independent by construction — `included` is outside the signed root,
+    /// so a check that SELECTED one candidate (by target, by signer, by position) and then judged
+    /// it would let anyone who can add to `included` choose what is judged.
+    ///
+    /// `algorithm`, when given, is a further condition ON THE SAME CANDIDATE (its `algorithm`
+    /// member must equal it) — the session proof's `key_type` test (§4.6), never a selector.
+    ///
+    /// The sites (F160 sweep, 2026-10-20): the request's own signature (§5.2 step 2,
+    /// `Peer.verifyRequestBody`), every single-sig chain link (`verifyChainDetailed`), each
+    /// multi-sig constituent counted at the root (`evaluateMultiSigRoot`), the session proof in
+    /// both directions (§4.6 step 2 `PeerHandlers` connect handler; §4.7 `PeerClient`), and the
+    /// response signature (§6.5's EXECUTE_RESPONSE arm, `Wire.responseSigned`, which the transport
+    /// and the interop validator both call). This peer has no writer check (§5.5) and no
+    /// `authenticate.grant` acceptance check (an offered grant is recorded, never verified here).
+    public static func signatureVerifies(target: [UInt8], signerID: [UInt8], publicKey: [UInt8],
+                                         included: [HashKey: Entity], algorithm: String? = nil) -> Bool {
+        included.values.contains { e in
+            guard e.type == "system/signature",
+                  let t = e.data.bytesAt("target"), t.elementsEqual(target),
+                  let s = e.data.bytesAt("signer"), s.elementsEqual(signerID),
+                  let sb = e.data.bytesAt("signature") else { return false }
+            if let a = algorithm, e.data.textAt("algorithm") != a { return false }
+            return Signing.verify(publicKey: publicKey, message: target, signature: sb)
+        }
+    }
+
+    /// `signatureVerifies` with the signer given as its `system/peer` entity (its `public_key`).
+    public static func signatureVerifies(target: [UInt8], signerID: [UInt8], signer: Entity,
+                                         included: [HashKey: Entity]) -> Bool {
+        guard let pk = signer.data.bytesAt("public_key") else { return false }
+        return signatureVerifies(target: target, signerID: signerID, publicKey: pk, included: included)
     }
 
     // MARK: helpers

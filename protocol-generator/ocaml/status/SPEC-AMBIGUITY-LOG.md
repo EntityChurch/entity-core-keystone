@@ -238,10 +238,12 @@ on this peer with one test group per ruling in `test/m1_amend3.ml`, each planted
 | — (F152, measured by the oracle) | **D-11**: `targets: []` and `request_id: ""` → 400 at member types | `Peer.execute_mistyped` |
 
 What this peer writes as `request_id` on the `request_id: ""` refusal: `""` (the value
-D-8 reserves; nothing else was read). `a//b` in `exclude` is NOT refused at admission:
-§5.4's `canonicalize` yields `NEVER_MATCH` only for `./`, `../` and `*/` leading paths, and
-D-14 refuses only what yields `NEVER_MATCH`; an interior empty segment in a `get` *target* is
-still the tree handler's `400 invalid_path` (`path_flex_ok`).
+D-8 reserves; nothing else was read). ~~`a//b` in `exclude` is NOT refused at admission~~
+— **superseded 2026-10-20 (K-33-1, A-OC-012):** 0.8.3.29 F157 refuses an empty segment in
+`targets` and `exclude` at admission (`400 invalid_path`). Until then: §5.4's `canonicalize`
+yielded `NEVER_MATCH` only for `./`, `../` and `*/` leading paths, D-14 refused only what
+yields `NEVER_MATCH`, and an interior empty segment in a `get` *target* was the tree
+handler's `400 invalid_path` (`path_flex_ok`).
 
 What it used to say (DRAFT 2 era):
 
@@ -272,3 +274,51 @@ Also decided here without a text to quote, and recorded so it is visible: D-2's
 not refused (open, §2.10). F128's admission tests `resource.targets` only, as §6.5's
 diagram states (*"canonicalize each entry of execute.resource.targets"*); an `exclude`
 entry yielding NEVER_MATCH is not refused at dispatch.
+
+## A-OC-012: 0.8.3.29 and post-0.8.3.29 DRAFT 2 (K-33-1 / K-34 / K-35-1) · RULED, BUILT — three readings recorded
+
+**Texts:** vendored `v0.8.3.29` (`ENTITY-CORE-PROTOCOL.md` sha256 `1804033a…`) and
+`PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-SCHEME-IS-NOT-A-SEGMENT`
+**DRAFT 2** (entity-core-protocol `dev` @ `d21c900`). Built with one test group per ruling in
+`test/m1_post29.ml`, each planted red (selftest floor 2117 → 2229).
+
+| ruling | built as |
+|---|---|
+| F156 — an unmatchable caller exclude empties `effective_targets` | `Capability.effective_targets` (first arm) |
+| F157 — admission tests `targets` AND `exclude` against §1.4's rules | `Peer.entry_inadmissible` / `resource_inadmissible` |
+| F159 / F160 item 1 — every by-signer check is `signature_verifies` | `Capability.signature_verifies` / `verifying_signature`; `find_signatures_targeting` removed |
+| F160 item 3 — §4.7: one `system/peer` candidate satisfies identity + key type + signature | `Peer.verify_first_frame` (two `system/peer` entities are not refused) |
+| F160 item 4 — the response arm | `Peer.response_signed_by` |
+| F160 item 6 — downstream readers take the satisfying candidate | `verify_first_frame` answers it; `authority_to_persist` persists `verifying_signature` |
+| D-15 — `canonicalize` normalizes first; admission tests the normalized entry | `Capability.canonicalize`, `Peer.entry_inadmissible`, `Peer.path_flex_ok` |
+| D-16 — `path_rules_hold` (C0, DEL, `//`) | `Capability.path_rules_hold`, called by `validate_absolute_path`, admission and `path_flex_ok` |
+| F164 — admission does not test the first segment | `Peer.entry_inadmissible` (never calls `validate_absolute_path`) |
+| D-17 — a put at a slot it cannot bind at → `400 signature_path_conflict` | `Peer.tree_handler` put (`Store.bind_checked`'s refusals) |
+
+Readings this peer took where the text does not say, recorded so they are visible:
+
+1. **F164 at the tree handler, not only at admission.** *"A concrete entry whose first
+   segment is not a peer-id is admitted and is answered by scope."* The sentence sits in
+   §6.5's admission step; this peer's tree handler ALSO tested the first segment
+   (`path_flex_ok`, CORE-TREE-PATH-FLEX-1's *"reject leading slash in caller-supplied
+   paths"*), so under a scope covering `/not-a-peer-id/x` a `get` answered `400
+   invalid_path` — the candidate oracle (go `dc839a4`) failed that. Built: a `get` target's
+   first segment is not tested (scope, then the store: `403` / `404`); a `put` keeps the
+   whole test, reading D-16's *"`validate_absolute_path` (dispatch, storage, …)"* as
+   covering a write. Ask: does the tree handler's own path validation test the first
+   segment of a READ's target?
+2. **Two satisfying `system/peer` candidates at §4.7 (keystone F170).** The text does not
+   say which entity to keep. This peer keeps the first in `included` order; both derive
+   the dialed `peer_id` and both signed the proof, so the recorded `peer_id` is the same
+   either way.
+3. **D-17's last sentence (keystone F167).** *"That is also the code for §6.5's ingestion of a
+   carried signature whose slot holds a different one that verifies."* Not built:
+   ingestion (`bind_carried_signatures`) still skips a carried signature that cannot bind
+   and never refuses the operation (§3.5 *"never displaced"*), per the brief.
+
+Also: D-16 names `validate_absolute_path`'s *"entity-data path fields"* caller; this peer has
+no entity-data path-field validation site, so none was added there. §4.0 C-5 (a frame
+spanning `DATA` bodies) already held (`Session.take` reassembles); `test/m1_post29.ml` C5
+proves it. PD-2: this peer originates only over the session it is serving (the §6.11
+reentry seam) and never dials, so there is no refuse-before-connect path to change.
+

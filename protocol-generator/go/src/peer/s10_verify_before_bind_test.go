@@ -11,7 +11,7 @@ package peer
 // The check is made at the ONE choke point every bind passes through — Store.bindWhen —
 // so tree:put, the carried signatures a bind takes with it (bindCarriedSignatures), and
 // every handler that binds are covered by the same test. (Envelope ingestion is gone,
-// 2026-10-11: carrying a thing persists nothing.) A refused bind through tree:put answers 403 permission_denied (the
+// 2026-10-11: carrying a thing persists nothing.) A refused bind through tree:put answers 400 signature_path_conflict (post-0.8.3.29 DRAFT 2 D-17; until 2026-10-20 403 permission_denied, the
 // reservation's code, confirmed by arch).
 //
 // K-28 (oracle candidate go@6e786f7, signature_junk_does_not_suppress_genuine): junk
@@ -87,12 +87,12 @@ func TestS10JunkGenuineJunkThroughTreePut(t *testing.T) {
 	junk, genuine := s10Junk(L, target), L.SignEntity(target)
 
 	r4Expect(t, s10PutSig(c, wide, "app/s10-ok", genuine), 200, "", "antecedent: Y may put elsewhere")
-	r4Expect(t, s10PutSig(c, wide, rel, junk), 403, "permission_denied", "junk first")
+	r4Expect(t, s10PutSig(c, wide, rel, junk), 400, "signature_path_conflict", "junk first")
 	if _, ok := p.store.GetAt(slot); ok {
 		t.Error("junk was bound before it verified")
 	}
 	r4Expect(t, s10PutSig(c, wide, rel, genuine), 200, "", "genuine after junk (no suppression)")
-	r4Expect(t, s10PutSig(c, wide, rel, junk), 403, "permission_denied", "junk again (no displacement)")
+	r4Expect(t, s10PutSig(c, wide, rel, junk), 400, "signature_path_conflict", "junk again (no displacement)")
 	if e, ok := p.store.GetAt(slot); !ok || !bytesEqual(e.Hash, genuine.Hash) {
 		t.Error("the genuine signature must remain bound at the signer's slot")
 	}
@@ -126,9 +126,9 @@ func TestS10CallerOwnSlotThroughTreePut(t *testing.T) {
 	if o.status == 403 && ocCode(o) == "capability_denied" {
 		t.Fatalf("the fixture's capability does not reach %s — unmeasured", slot)
 	}
-	r4Expect(t, o, 403, "permission_denied", "junk first at the caller's own slot")
+	r4Expect(t, o, 400, "signature_path_conflict", "junk first at the caller's own slot")
 	r4Expect(t, s10PutSig(c, capAll, slot, genuine), 200, "", "genuine after junk")
-	r4Expect(t, s10PutSig(c, capAll, slot, junk), 403, "permission_denied", "junk again")
+	r4Expect(t, s10PutSig(c, capAll, slot, junk), 400, "signature_path_conflict", "junk again")
 	if e, ok := p.store.GetAt(slot); !ok || !bytesEqual(e.Hash, genuine.Hash) {
 		t.Error("the caller's genuine signature must remain bound")
 	}

@@ -10,6 +10,7 @@ package peer
 // §4.10(b) over-depth structural excess -> 400 chain_depth_exceeded.
 
 import (
+	"strings"
 	"time"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
@@ -255,6 +256,12 @@ const neverMatch = "/never-match"
 // it — under the spec they would reach the same refusal through
 // validate_absolute_path, which neverMatch fails by construction.
 func canonicalize(localPeer, path string) (string, bool) {
+	// D-15 (post-0.8.3.29 DRAFT 2, F161): the first step is normalize (§1.4), so
+	// `entity://{p}/x` is `/{p}/x` and the scheme's `//` is never a segment. normalize
+	// is the identity on every input not starting with `entity://`, so dispatch_path's
+	// own call is unchanged. BEFORE (2026-10-20): `entity://{p}/x` fell to the
+	// peer-relative arm and became `/{local}/entity://{p}/x`.
+	path = normalizeURI(path)
 	switch {
 	case startsWith("./", path) || startsWith("../", path):
 		return neverMatch, false
@@ -454,10 +461,35 @@ func nonCanonicalPeerSegment(path string) bool {
 	return declared && !entitycore.InDeclaredForm(id)
 }
 
+// pathRulesHold is §5.4's path_rules_hold (post-0.8.3.29 DRAFT 2 D-16, F163): §1.4's
+// path rules, the one site. A path MUST NOT contain a control character — U+0000 to
+// U+001F, or U+007F — and MUST NOT contain an empty segment (consecutive `/`). Called
+// by validAbsolutePath (dispatch's address gate), by pathFlexOK (the tree handler's
+// target, i.e. a tree write) and by §6.5's resource admission on each normalized
+// entry. Each of those code points is one byte in UTF-8 and no byte below 0x80
+// appears inside a multi-byte sequence, so a byte scan is exact; C1 (U+0080–U+009F,
+// e.g. U+0085) and SPACE are not in the set and pass.
+// BEFORE (2026-10-20): only NUL was refused, and only in pathFlexOK; `a\x01b` and
+// `a\x7fb` were stored 200, and dispatch's validate_absolute_path tested neither rule.
+func pathRulesHold(path string) bool {
+	for i := 0; i < len(path); i++ {
+		if c := path[i]; c <= 0x1F || c == 0x7F {
+			return false
+		}
+		if path[i] == '/' && i+1 < len(path) && path[i+1] == '/' {
+			return false
+		}
+	}
+	return true
+}
+
 // validAbsolutePath is §5.4's validate_absolute_path in full: absolute, a first
 // segment that is_peer_id, and (0.8.3.21, narrowed by P-3) not a second spelling of a
 // key_type whose canonical form §1.5 declares. NEVER_MATCH fails it by construction ("never-match" is not a peer_id).
 func validAbsolutePath(path string) bool {
+	if !pathRulesHold(path) { // D-16: §1.4's path rules first (post-0.8.3.29 DRAFT 2)
+		return false
+	}
 	if !startsWith("/", path) {
 		return false
 	}
@@ -527,18 +559,60 @@ func checkResourceScope(localPeer, granterPeer string, resource cbor.Value, s sc
 		}
 		return false
 	}
-	for _, tgt := range targets {
+	// The subject is effective_targets (§5.2), never a second inline derivation of it.
+	// BEFORE (2026-10-20, K-33 follow-up): this loop skipped caller-excluded targets
+	// itself, so F156's narrowed-to-empty arm reached the handler and not this check.
+	for _, tgt := range effectiveSurvivors(localPeer, targets, callerExcl) {
 		ct := canon(localPeer, tgt)
 		switch {
-		case coveredLocal(callerExcl, ct):
-			// excluded by caller — admitted (caller narrowed it out)
+		case !isPatternPath(ct) && !validAbsolutePath(ct):
+			// §5.2 check_resource_scope: "Validate concrete path targets at the protocol
+			// boundary … if validate_absolute_path(ct) is error: return false" — the
+			// first-segment test lives HERE, in scope, not at admission (F164,
+			// post-0.8.3.29 DRAFT 2: "a concrete entry whose first segment is not a
+			// peer-id is admitted and is answered by scope"), so `/not-a-peer-id/x` is
+			// 403 capability_denied even under a `/*/*` grant.
+			// BEFORE (2026-10-20): no such test; the target passed scope under `/*/*`
+			// and the tree handler's own path guard answered 400 invalid_path.
+			return false
 		case !coveredGrant(s.incl, ct):
 			return false
+		case isPatternPath(ct):
+			// §5.2's pattern arm: every grant exclude overlapping the pattern must be
+			// covered by a caller exclude, or the effective target includes paths the
+			// grant forbids. BEFORE (2026-10-20, K-33 follow-up): no pattern arm — a
+			// pattern target was judged on include coverage and a concrete-style
+			// exclude match only.
+			for _, ge := range s.excl {
+				cge := canon(granterPeer, ge)
+				if cge == neverMatch {
+					return false
+				}
+				if !patternsOverlap(ct, cge) {
+					continue
+				}
+				if !coveredLocal(callerExcl, cge) {
+					return false
+				}
+			}
 		case coveredGrant(s.excl, ct):
 			return false
 		}
 	}
 	return true
+}
+
+// patternsOverlap is §5.2 patterns_overlap: one pattern's fixed prefix is a prefix of
+// the other's.
+func patternsOverlap(a, b string) bool {
+	strip := func(p string) string {
+		if p == "*" {
+			return ""
+		}
+		return strings.TrimSuffix(p, "/*")
+	}
+	pa, pb := strip(a), strip(b)
+	return strings.HasPrefix(pa, pb) || strings.HasPrefix(pb, pa)
 }
 
 // grantReadable is §5.2's grant_readable (0.8.3.24) — THE one readability predicate,
@@ -656,18 +730,6 @@ func capResolve(included Included, store *Store) resolveFn {
 	}
 }
 
-// findSignature finds a system/signature in included whose target == target.
-func findSignature(target []byte, included Included) (Entity, bool) {
-	for _, e := range included {
-		if e.Type != "system/signature" {
-			continue
-		}
-		if tg, ok := e.Bytes("target"); ok && bytesEqual(tg, target) {
-			return e, true
-		}
-	}
-	return Entity{}, false
-}
 
 // scopeSubset (§5.5a): child include patterns must be covered by parent include;
 // parent exclude patterns must be covered by child exclude. childPeer/parentPeer
@@ -1161,7 +1223,7 @@ func multisigSigned(resolve resolveFn, root Entity, signer []byte, included Incl
 	if !bytesEqual(s.Hash, signer) {
 		return false
 	}
-	_, ok = verifiedSignatureBy(root.Hash, s, included) // D-5: order-independent
+	_, ok = signatureVerifies(root.Hash, signer, s, included) // F159: any verifying one
 	return ok
 }
 
@@ -1214,34 +1276,28 @@ func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included I
 	return multisigCount(resolve, root, sh, included) >= sh.threshold
 }
 
-// findSignatureBy returns the signature over target authored by signerHash.
-// Multi-sig needs the per-signer signature, not just the first for the target.
-func findSignatureBy(target, signerHash []byte, included Included) (Entity, bool) {
-	for _, e := range included {
-		if e.Type != "system/signature" {
-			continue
-		}
-		if tg, ok := e.Bytes("target"); !ok || !bytesEqual(tg, target) {
-			continue
-		}
-		if sg, ok := e.Bytes("signer"); ok && bytesEqual(sg, signerHash) {
-			return e, true
-		}
+// signatureVerifies is §5.2's signature_verifies(target, signer_id, signer, included)
+// (0.8.3.29 F159; post-0.8.3.29 DRAFT 2 F160 item 1, the rule over the class): true when
+// ANY system/signature in `included` whose `target` is target and whose `signer` is
+// signerID verifies against signer's key. Signatures by other signers, and ones by this
+// signer that do not verify, are ignored. It never selects one candidate and then
+// judges it: `included` is outside the signed root, so anyone who can add to it would
+// choose what is selected. Order-independent (Included is a Go map) and fail-closed.
+// signer must be the entity whose content hash is signerID; a mismatch is false.
+//
+// It returns the candidate that satisfied it, because F160 item 6 says a reader
+// downstream of the check takes THAT candidate and never re-selects from `included`.
+// Every signature check by a named signer in this peer is this function — there is
+// no other helper that returns a candidate by signer (DRAFT 2 item 5 removes
+// find_signature_by_signer; findSignature/findSignatureBy were deleted 2026-10-20).
+//
+// BEFORE (2026-10-18, as verifiedSignatureBy): the same loop, without signerID —
+// it compared `signer` with signer.Hash, which is the same test when the caller
+// resolved signer BY signerID, and every caller did.
+func signatureVerifies(target, signerID []byte, signer Entity, included Included) (Entity, bool) {
+	if !bytesEqual(signer.Hash, signerID) {
+		return Entity{}, false
 	}
-	return Entity{}, false
-}
-
-// verifiedSignatureBy is find_signature_by_signer with D-5's rule (amendment DRAFT 2): ANY
-// system/signature in `included` whose `target` is target and whose `signer` is signer's
-// content hash, and that verifies against signer's key, suffices; every other signature
-// over target — by anyone, valid or forged — is ignored. It is order-independent: it does
-// not stop at the first candidate, so no map order (Included is a Go map) and no extra
-// signature a third party adds on a path can turn an honest request into a refusal. No
-// verifying signature by signer → false, as before (fail-closed).
-// BEFORE (2026-10-18): verifyRequest took the FIRST signature over the root in map order
-// and refused when its signer was not the author or it did not verify, so an extra
-// author-named forged signature made one honest request 200 or 401 from run to run.
-func verifiedSignatureBy(target []byte, signer Entity, included Included) (Entity, bool) {
 	for _, e := range included {
 		if e.Type != "system/signature" {
 			continue
@@ -1249,7 +1305,7 @@ func verifiedSignatureBy(target []byte, signer Entity, included Included) (Entit
 		if tg, ok := e.Bytes("target"); !ok || !bytesEqual(tg, target) {
 			continue
 		}
-		if sg, ok := e.Bytes("signer"); !ok || !bytesEqual(sg, signer.Hash) {
+		if sg, ok := e.Bytes("signer"); !ok || !bytesEqual(sg, signerID) {
 			continue
 		}
 		if VerifySignature(e, signer) {
@@ -1342,7 +1398,7 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			if !gok || !bytesEqual(granter.Hash, gh) {
 				return VerdictAuthzDeny
 			}
-			if _, sok := verifiedSignatureBy(current.Hash, granter, included); !sok {
+			if _, sok := signatureVerifies(current.Hash, gh, granter, included); !sok { // F159
 				return VerdictAuthzDeny
 			}
 		} else if !isMultisig(current) {
@@ -1473,7 +1529,7 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	if !ok {
 		return VerdictAuthnFail
 	}
-	if _, ok := verifiedSignatureBy(exec.Hash, author, included); !ok {
+	if _, ok := signatureVerifies(exec.Hash, authorH, author, included); !ok { // F159
 		return VerdictAuthnFail
 	}
 	capH, ok := exec.Bytes("capability")
@@ -1584,26 +1640,46 @@ func effectiveTargets(localPeer string, exec Entity) ([]string, bool) {
 	targets := textElems(targetsV)
 	exclV, _ := MapField(r, "exclude")
 	callerExcl := textElems(exclV)
+	return effectiveSurvivors(localPeer, targets, callerExcl), true
+}
+
+// effectiveSurvivors is §5.2 effective_targets' set, the ONE derivation the authorizer
+// (checkResourceScope) and the handler (effectiveTargets) share — §5.2: "THE AUTHORIZER
+// AND THE HANDLER MUST BOTH DERIVE THEIR SUBJECT FROM THIS ONE FUNCTION" (K-33 follow-up).
+func effectiveSurvivors(localPeer string, targets, callerExcl []string) []string {
+	// F156 (0.8.3.29 §5.2): AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET. FIRST,
+	// before any target is tested: matchesPattern is false on NEVER_MATCH, so without
+	// this arm the exclude is ignored and the operation is wider than the request. An
+	// inbound request never reaches here with one (§6.5 admission refuses it, F157);
+	// an in-process caller can. The set is empty — §3.3's narrowed-to-empty, so a
+	// handler that requires a resource answers path_required.
+	// BEFORE (2026-10-20): the caller-exclude arm was fail-OPEN on the sentinel and
+	// the target survived.
+	for _, x := range callerExcl {
+		if canon(localPeer, x) == neverMatch {
+			return []string{}
+		}
+	}
 	out := make([]string, 0, len(targets))
 	for _, t := range targets {
 		ct := canon(localPeer, t)
 		dropped := false
 		for _, x := range callerExcl {
-			// The caller-exclude arm is fail-OPEN on an unmatchable pattern
-			// (§5.4's table rules it separately from the grant arm): canon
-			// answers neverMatch and matchesPattern then answers false, so the
-			// target simply survives. That asymmetry is 0.8.2.21's whole point
-			// and it is inherited here rather than restated.
+			// (An unmatchable caller exclude never reaches this loop: F156's arm
+			// above has already answered the empty set.)
 			if matchesPattern(ct, canon(localPeer, x)) {
 				dropped = true
 				break
 			}
 		}
 		if !dropped {
-			out = append(out, t)
+			// D-15: the survivor is handed on NORMALIZED, so a handler reading it
+			// (pathFlexOK, canonicalize) sees `/{p}/x` for `entity://{p}/x` and
+			// answers both spellings alike.
+			out = append(out, normalizeURI(t))
 		}
 	}
-	return out, true
+	return out
 }
 
 // checkPathPermission is §6.3's handler-level path check.

@@ -93,15 +93,17 @@ public final class PeerClient: @unchecked Sendable {
             }
             env = e
         }
-        if let defect = PeerClient.firstFrameDefect(env, expecting: peerID, binding: channel.binding,
-                                                    channel: channel.channel) {
+        // F160 item 6 (post-0.8.3.29 DRAFT 2): the identity this session records is THE CANDIDATE
+        // THAT SATISFIED §4.7's check, never a second selection from `included`.
+        let remotePeer: Entity
+        switch PeerClient.authenticateFirstFrame(env, expecting: peerID, binding: channel.binding,
+                                                 channel: channel.channel) {
+        case let .defect(defect):
             // Any failure ends the session with no frame: the initiator answers no request.
             channel.close()
             throw HandshakeError.responderRejected(defect)
-        }
-        guard let remotePeer = PeerClient.responderPeer(env, peerID: peerID) else {
-            channel.close()
-            throw HandshakeError.responderRejected("no system/peer whose peer_id_of is the dialed peer")
+        case let .authenticated(responder):
+            remotePeer = responder
         }
         let backingPeer: Peer
         if let sp = servePeer { backingPeer = sp } else { backingPeer = try await Peer(seed: identity.seed) }
@@ -144,65 +146,106 @@ public final class PeerClient: @unchecked Sendable {
     /// client, so a resend on a new connection reused its first send's id.
     func nextRequestID() -> String { Wire.freshRequestID() }
 
-    /// The `system/peer` in `included` whose `peer_id_of` (§7.4) is `peerID`.
-    static func responderPeer(_ env: Envelope, peerID: String) -> Entity? {
-        env.included.values.first { $0.type == "system/peer" && Capability.peerIDOf($0) == peerID }
+    /// EVERY `system/peer` in `included` whose `peer_id_of` (§7.4) is `peerID` — §4.7's
+    /// candidates. F160 items 3/6: BEFORE this was `responderPeer`, the FIRST such entity in
+    /// hash-table order, read twice (by the check and again by `establish`).
+    static func responderCandidates(_ env: Envelope, peerID: String) -> [Entity] {
+        env.included.values.filter { $0.type == "system/peer" && Capability.peerIDOf($0) == peerID }
     }
 
     /// §4.7's eight checks on the responder's first frame, in order. `nil` = authenticated;
     /// otherwise the first failure, named. `channel` is the binding the initiator DIALED.
     static func firstFrameDefect(_ env: Envelope, expecting dialed: String, binding h: [UInt8],
                                  channel: ChannelBinding = .ecs) -> String? {
+        switch authenticateFirstFrame(env, expecting: dialed, binding: h, channel: channel) {
+        case .authenticated: return nil
+        case let .defect(d): return d
+        }
+    }
+
+    /// What §4.7's check of the responder's first frame decided: the `system/peer` that
+    /// satisfied the identity-and-signature condition, or the first failure, named.
+    enum FirstFrameOutcome {
+        case authenticated(responder: Entity)
+        case defect(String)
+    }
+
+    /// §4.7's eight checks, returning THE CANDIDATE THAT SATISFIED THEM (post-0.8.3.29 DRAFT 2
+    /// F160 items 3 and 6). Checks 3, 4 and 6 are ONE condition on ONE candidate: some
+    /// `system/peer` in `included` has `peer_id_of` equal to the dialed peer and a `key_type` the
+    /// initiator can verify, AND a signature over the proof whose `signer` is THAT entity's
+    /// content hash verifies against THAT entity's key; the frame passes if any candidate
+    /// satisfies all three. BEFORE: "the included system/peer" was the FIRST in `included`'s
+    /// (hash-table) order whose peer_id_of matched, and `establish` re-selected it the same way —
+    /// a decoy `system/peer` (same key, an extra data member: same peer_id, another hash) seen
+    /// first ended the handshake, and on the accept path the recorded identity hash could be the
+    /// decoy's. Two `system/peer` entities in the frame are not refused (§4.4's "exactly one" is
+    /// the session-proof's). Where two candidates both satisfy, the one with the lowest content
+    /// hash is kept (deterministic; keystone F170 — the text does not say which; both derive the
+    /// same peer_id, which is what the session records).
+    static func authenticateFirstFrame(_ env: Envelope, expecting dialed: String, binding h: [UInt8],
+                                       channel: ChannelBinding = .ecs) -> FirstFrameOutcome {
+        func fail(_ s: String) -> FirstFrameOutcome { .defect(s) }
         let root = env.root
         // 1. the root is a `hello`.
-        guard root.type == "system/protocol/connect/hello" else { return "root is not a hello" }
+        guard root.type == "system/protocol/connect/hello" else { return fail("root is not a hello") }
         let proofs = env.included.values.filter { $0.type == "system/protocol/connect/session-proof" }
-        guard proofs.count == 1, let proof = proofs.first else { return "not exactly one session-proof" }
+        guard proofs.count == 1, let proof = proofs.first else { return fail("not exactly one session-proof") }
         // 2. the proof's peer_id is the peer it dialed.
-        guard proof.data.textAt("peer_id") == dialed else { return "proof peer_id is not the dialed peer" }
-        // 3. peer_id_of the included system/peer equals it.
-        guard let peer = responderPeer(env, peerID: dialed) else { return "no system/peer whose peer_id_of is the dialed peer" }
-        // 4. its key_type is one the initiator can verify.
-        guard peer.data.textAt("key_type") == "ed25519", let pk = peer.data.bytesAt("public_key"), pk.count == 32 else {
-            return "key_type the initiator cannot verify"
+        guard proof.data.textAt("peer_id") == dialed else { return fail("proof peer_id is not the dialed peer") }
+        // 3. + 4. the CANDIDATES: every `system/peer` in `included` whose peer_id_of is the dialed
+        //    peer and whose key_type the initiator can verify. Each is a candidate, none is "the".
+        let byPeerID = responderCandidates(env, peerID: dialed)
+        guard !byPeerID.isEmpty else { return fail("no system/peer whose peer_id_of is the dialed peer") }
+        let verifiable = byPeerID.filter { c in
+            c.data.textAt("key_type") == "ed25519" && (c.data.bytesAt("public_key")?.count ?? 0) == 32
         }
+        guard !verifiable.isEmpty else { return fail("key_type the initiator cannot verify") }
         // 5. the proof's role is "responder" and its binding is the initiator's own h.
-        guard proof.data.textAt("role") == "responder" else { return "proof role is not responder" }
-        guard let b = proof.data.bytesAt("binding"), b.elementsEqual(h) else { return "proof binding is not this session's h" }
+        guard proof.data.textAt("role") == "responder" else { return fail("proof role is not responder") }
+        guard let b = proof.data.bytesAt("binding"), b.elementsEqual(h) else { return fail("proof binding is not this session's h") }
         // 5a. (0.8.3.27) the proof's `channel` names the binding the initiator dialed and its
         //     `declarations` is this hello's content hash. Absent is a failure, on every binding.
         guard let helloHash = try? Entity(type: root.type, data: root.data).computeContentHash(),
               Peer.proofBindsChannelAndDeclarations(proof.data, declared: helloHash, channel: channel) else {
-            return "proof does not name the dialed binding or cover this hello (§4.7)"
+            return fail("proof does not name the dialed binding or cover this hello (4.7)")
         }
-        // 6. the signature's signer is that system/peer's content hash and verifies under its key.
-        guard let proofHash = try? Entity(type: proof.type, data: proof.data).computeContentHash(),
-              let peerHash = try? Entity(type: peer.type, data: peer.data).computeContentHash() else {
-            return "proof or peer does not hash"
+        // 6. ON THE SAME CANDIDATE: a signature over the proof whose `signer` is that candidate's
+        //    content hash (recomputed, never read off the wire) verifies against that candidate's
+        //    key — `signature_verifies` (§5.2). Any candidate satisfying 3, 4 and 6 passes.
+        guard let proofHash = try? Entity(type: proof.type, data: proof.data).computeContentHash() else {
+            return fail("proof or peer does not hash")
         }
-        let verified = Capability.signaturesTargeting(proofHash, in: env.included).contains { sig in
-            guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(peerHash),
-                  let sb = sig.data.bytesAt("signature") else { return false }
-            return Signing.verify(publicKey: pk, message: proofHash, signature: sb)
-        }
-        guard verified else { return "no signature by the responder over its proof" }
-        // 7. the hello's peer_id equals the proof's, and is canonical (§5.2).
-        guard let hp = root.data.textAt("peer_id"), hp == dialed else { return "hello peer_id is not the proof's" }
-        guard PeerID.isCanonical(hp) else { return "hello peer_id is not canonical" }
-        // 8. the hello carries every member §3.8 declares without `optional: true`, each of its
-        //    declared type, and every optional member it carries is of its type.
-        guard case .map = root.data else { return "hello data is not a map" }
-        guard let protos = root.data.arrayAt("protocols"), protos.allSatisfy({ $0.textValue != nil }) else {
-            return "protocols absent or not a text array"
-        }
-        guard root.data.uintAt("timestamp") != nil else { return "timestamp absent or not a uint" }
-        for k in ["hash_formats", "key_types"] {
-            if let v = root.data.mapValue(k), !(v.arrayValue?.allSatisfy({ $0.textValue != nil }) ?? false) {
-                return "\(k) present and not a text array"
+        var satisfied: [(hash: [UInt8], entity: Entity)] = []
+        for c in verifiable {
+            guard let ch = try? Entity(type: c.type, data: c.data).computeContentHash(),
+                  let pk = c.data.bytesAt("public_key") else { continue }
+            if Capability.signatureVerifies(target: proofHash, signerID: ch, publicKey: pk, included: env.included) {
+                satisfied.append((ch, c))
             }
         }
-        if let v = root.data.mapValue("skew_ms"), v.uintValue == nil { return "skew_ms present and not a uint" }
-        return nil
+        guard let chosen = satisfied.min(by: { $0.hash.lexicographicallyPrecedes($1.hash) }) else {
+            return fail("no signature by the responder over its proof")
+        }
+        // 7. the hello's peer_id equals the proof's, and is canonical (§5.2).
+        guard let hp = root.data.textAt("peer_id"), hp == dialed else { return fail("hello peer_id is not the proof's") }
+        guard PeerID.isCanonical(hp) else { return fail("hello peer_id is not canonical") }
+        // 8. the hello carries every member §3.8 declares without `optional: true`, each of its
+        //    declared type, and every optional member it carries is of its type.
+        guard case .map = root.data else { return fail("hello data is not a map") }
+        guard let protos = root.data.arrayAt("protocols"), protos.allSatisfy({ $0.textValue != nil }) else {
+            return fail("protocols absent or not a text array")
+        }
+        guard root.data.uintAt("timestamp") != nil else { return fail("timestamp absent or not a uint") }
+        for k in ["hash_formats", "key_types"] {
+            if let v = root.data.mapValue(k), !(v.arrayValue?.allSatisfy({ $0.textValue != nil }) ?? false) {
+                return fail("\(k) present and not a text array")
+            }
+        }
+        if let v = root.data.mapValue("skew_ms"), v.uintValue == nil { return fail("skew_ms present and not a uint") }
+        // The candidate that satisfied the check, carrying its RECOMPUTED content hash.
+        return .authenticated(responder: Entity(type: chosen.entity.type, data: chosen.entity.data,
+                                                contentHash: chosen.hash))
     }
 
     /// §4.6: `authenticate` — no `author`, no `capability`; `included` our `system/peer`, our

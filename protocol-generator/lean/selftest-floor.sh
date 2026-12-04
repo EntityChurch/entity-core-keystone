@@ -366,7 +366,18 @@
 #         sender's half) · D-14 12 (every exclude entry admitted; 400 invalid_path before 404/403).
 #         Every group planted red (7 plants; D-12 by a planted positional order). PROOF_FLOOR 51
 #         unchanged (no proved property moved).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1895}"
+#   1979  2026-10-20, K-33-1/K-34/K-35-1: 0.8.3.29 + post-0.8.3.29 DRAFT 2 (`k33Cases`, +84) —
+#         F156 6 (an unmatchable caller exclude empties effective_targets) · F157 7 (targets AND
+#         exclude admitted on §1.4's rules or NEVER_MATCH) · F164 8 (no first-segment test at
+#         admission; at the tree a read answers by scope, a write is storage's) · D-15 9 (entity:// normalized first) · D-16 15 (C0/DEL/`//` in one
+#         predicate, at admission, dispatch_path and the tree write) · D-17 13 (a signature-slot
+#         write that cannot bind: 400 signature_path_conflict, binds nothing; ingestion skips) ·
+#         F159 9 (any verifying link / constituent signature) · F160 item 2 3, item 4 3, item 3 7,
+#         item 6 4 (one candidate; the dial records it). Six rows superseded in place, not
+#         counted (the fail-OPEN caller-exclude row; five S10t 403 rows -> 400). Every group
+#         planted red (16 plants). PROOF_FLOOR 51 unchanged (the `canonSegs` theorem re-checked).
+#   1985  2026-10-20, K-33 follow-up: checkResourceScope is §5.2's pseudocode whole (+6 CRS rows).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1985}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

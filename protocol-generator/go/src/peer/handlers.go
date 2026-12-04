@@ -226,7 +226,7 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	// §4.6 step 2: proof of possession — signer is the identity built from
 	// {public_key, key_type}; absent and invalid are one answer.
 	remotePeer := PeerEntityOfPublicKey(pub)
-	if _, ok := verifiedSignatureBy(proof.Hash, remotePeer, ctx.included); !ok { // D-5's form
+	if _, ok := signatureVerifies(proof.Hash, remotePeer.Hash, remotePeer, ctx.included); !ok { // F160 item 1, §4.6 step 2
 		return errOutcome(401, "authentication_failed", "")
 	}
 	// §4.6 step 3: identity binding, derived and compared in the one form.
@@ -386,10 +386,8 @@ func execResourceTarget(exec Entity) (string, bool) {
 
 // pathFlexOK validates a caller-supplied resource target (§1.4 / §5.4).
 func pathFlexOK(target string) bool {
-	for i := 0; i < len(target); i++ {
-		if target[i] == 0 {
-			return false
-		}
+	if !pathRulesHold(target) { // D-16 (was: NUL only)
+		return false
 	}
 	segs := splitSlash(target)
 	var body []string
@@ -766,8 +764,19 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 			}
 		}
 	}
+	// D-17 (post-0.8.3.29 DRAFT 2, F166): Store.Bind refuses ONLY at a signature slot
+	// /{p}/system/signature/{hex(t)}, and only when the entity is not a system/signature,
+	// its target is not t (compared, signatureVerifiesAtSlot), its signer does not derive
+	// p, it does not verify, or the slot holds a DIFFERENT verifying signature. That is
+	// 400 signature_path_conflict, and nothing is bound at that path or any other — the
+	// signature is never relocated to the slot it does derive (bindCarriedSignatures
+	// below does not run). A put of the same signature already bound binds (prev == next).
+	// Ingestion is unchanged: a carried signature whose slot is taken is skipped, never a
+	// refusal (§3.5 "never displaced"; keystone F167).
+	// BEFORE (2026-10-20): 403 permission_denied — the handler's-own-grant code, for a
+	// fault in the caller's bytes.
 	if !p.store.Bind(path, entity) {
-		return errOutcome(403, "permission_denied", "tree: a signature slot binds only a signature that verifies there, and never displaces a verified one (S-10)")
+		return errOutcome(400, "signature_path_conflict", "tree: a signature slot binds only a signature over its target, by its signer, that verifies, and never displaces a verified one (section 3.5, D-17)")
 	}
 	// S-10 rev 9: an operation that binds an entity also binds the verified signatures
 	// its `included` carries OVER THAT ENTITY. The only carried material put persists.

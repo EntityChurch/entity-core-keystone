@@ -243,10 +243,12 @@ and is kept as the record; where it says "unchanged", DRAFT 2 now says otherwise
 4. **Two signatures over one root.** §3.3 "the signature is one whose `target` is the response's
    root"; §5.2's `find_signature` returns the first match. Neither says what a response (or a
    request) carrying two signatures by the expected signer over its root, one not verifying, is.
-   §4.6 answers the same question for session proofs ("exactly one"). **Choice (unchanged):** the
-   first match found by target and signer decides (Go map order: not deterministic for that
-   input). Over `plain` anyone on the path can add such an entry to a response's `included`,
-   which no signature covers — an availability effect, not an authenticity one.
+   §4.6 answers the same question for session proofs ("exactly one"). **RULED and built:**
+   0.8.3.29 F159's `signature_verifies` and post-0.8.3.29 DRAFT 2 F160 item 4 — the response is
+   accepted when ANY signature over its root by the peer asked verifies (`signatureVerifies`,
+   `transportIO.signedBySessionPeer`, `ClientConnection.ResponseVerifies`; K-33,
+   `TestPost29F160Item4ResponseArm`). This item used to record the choice "the first match found
+   by target and signer decides (Go map order: not deterministic for that input)".
 5. **A `connect` EXECUTE that carries `author`.** §4.2a: an EXECUTE on a session "either targets
    `system/protocol/connect` with no `author` …, or carries `author`, `capability`, `audience`
    and a signature". No disposition is given for the third case. **Choice (unchanged):** the
@@ -285,11 +287,13 @@ signature; order-independent), 5 by D-6 (a connect EXECUTE carrying `author` or 
    `400 invalid_request`. **Choice:** an unsupported format inside `params` is also `400
    invalid_request` (the binding cannot be shown), not `unsupported_content_hash_format`, which
    §1.2 names for an address at the receive boundary.
-4. **D-5's reach.** The ruling names the EXECUTE root. **Choice:** the same order-independent
-   `find_signature_by_signer` + verify is used at every site this peer looked up a signature by
-   first match: each capability-chain link (by its granter), §3.6 multisig members, the session
-   proof at both ends, and the caller's response check. The same third-party-denial argument
-   applies at each.
+4. **D-5's reach.** **RULED by post-0.8.3.29 DRAFT 2 F160 item 1 (the rule over the class) and
+   built (K-34):** every check that a named signer signed a target with candidates from
+   `included` is `signature_verifies`. This item used to record that choice for five sites —
+   chain links, multisig members, the session proof at both ends, the response check — and the
+   K-34 sweep found a sixth it had missed: the initiator's acceptance of the grant `authenticate`
+   delivers took the FIRST signature over the token, by anyone, and verified nothing
+   (`acceptDeliveredGrant` now). `findSignature` and `findSignatureBy` are deleted.
 5. **D-6's sender half, "by construction".** **Choice:** `MakeExecute` does not write `author`,
    `capability` or `audience` for a connect path in any §1.4 spelling, for any peer (the sender's
    test names no local peer); `BuildExecute` and `outboundDispatch` build a connect operation bare,
@@ -328,10 +332,55 @@ authoring members, `MakeExecute` writes none of them; D-14 — `resourceTargetsA
    which reading was taken; the text needs no change, recorded so the coincidence is not mistaken
    for a D-8 refusal.
 3. **D-14's `NEVER_MATCH` set is §5.4's `canonicalize`, exactly.** `./`, `../` and `*/` leading
-   forms yield it. **`a//b` does not**: §5.4's `canonicalize` returns `"/" + local + "/a//b"` for
-   it, so it is admitted by D-14 and caught later (`validate_absolute_path` for a target the
-   handler reads, the in-predicate rule otherwise). A brief that listed `a//b` among the
-   `NEVER_MATCH` inputs read §1.4's empty-segment rule into `canonicalize`; this peer follows the
-   pseudocode.
+   forms yield it; `a//b` does not. **SUPERSEDED by 0.8.3.29 F157 and post-0.8.3.29 DRAFT 2 D-16,
+   built (K-33/K-35):** admission now also refuses an entry breaking §1.4's path rules
+   (`path_rules_hold`: a control character or `//`), so `a//b` is `400 invalid_path` at admission.
+   This item used to say `a//b` was admitted by D-14 and caught later by the handler.
 4. **D-12's root hash is in the set.** *"Across the hashes of one envelope"* is read as the root's
    `content_hash`, every `included` key and every included entity's `content_hash`.
+
+## A-GO-012: 0.8.3.29 (F156, F157, F159) and post-0.8.3.29 DRAFT 2 — built, and what the text still leaves
+
+**Date:** 2026-10-20 · **Spec:** `spec-data/v0.8.3.29` (`ENTITY-CORE-PROTOCOL.md` sha256 `1804033a…`) +
+`PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-SCHEME-IS-NOT-A-SEGMENT`
+DRAFT 2 (entity-core-protocol `dev` @ `d21c900`) · **Status:** built (K-33-1, K-34, K-35-1),
+`peer/post29_test.go`, each ruling planted red
+
+Built: F156 (`effectiveTargets` answers `[]` when any caller exclude is `NEVER_MATCH`, first); F157
+with D-15/D-16 (`resourceTargetsAdmissible`: each normalized entry of `targets` and `exclude`,
+`path_rules_hold` and `NEVER_MATCH`); F159/F160 (`signatureVerifies` is the one helper; every site
+listed in item 4 of A-GO-010; §4.7's identity is one candidate, `authenticateResponder`); D-15
+(`canonicalize` normalizes first; `effectiveTargets` hands survivors on normalized); D-16
+(`pathRulesHold`, called first by `validAbsolutePath` and by `pathFlexOK`); D-17 (a refused slot put
+is `400 signature_path_conflict`). Choices the text did not make:
+
+1. **F164's first-segment test lives in scope, and this peer did not have it there.** §5.2's
+   `check_resource_scope` runs `validate_absolute_path` on each concrete target and returns false.
+   This peer's `checkResourceScope` never did, so under a `/*/*` grant `/not-a-peer-id/x` passed
+   scope and the tree handler's own guard answered `400 invalid_path` — the one answer F164 rules
+   out. **Built:** the call, in the effective-target loop (a caller-excluded target is not
+   validated, as the pseudocode loops `effective_targets`). `/not-a-peer-id/x` is now `403
+   capability_denied` under every grant. Not a text gap; recorded because admission alone did not
+   satisfy F164.
+2. **Item 6 where two candidates satisfy §4.7's three clauses** (keystone F170). Two `system/peer`
+   entities with one key and one `peer_id` both satisfy when each has a verifying signature naming
+   its own hash. **Choice:** the first candidate found to satisfy all three is recorded; it is one
+   the proof's signature names, and both carry the same key, so every later verification is the
+   same. The text does not say which entity a handler persisting one should keep.
+3. **D-17's last sentence, ingestion** (keystone F167). DRAFT 2 also names `signature_path_conflict`
+   for §6.5's ingestion of a carried signature whose slot holds a different verifying one.
+   **Choice (per the brief, under query):** ingestion is unchanged — such a signature is skipped
+   (`bindCarriedSignatures` ignores the refused bind) and the operation is served (§3.5 "never
+   displaced"). Tested in `TestPost29D17SignaturePathConflict`.
+4. **D-16 at "entity-data path fields".** The ruling names `validate_absolute_path`'s callers
+   (dispatch, storage, entity-data path fields). This peer calls it at dispatch and (through
+   `pathFlexOK`) at the tree write; it has no separate validation of `system/tree/path`-typed
+   fields inside stored entities (handler `pattern`, `expression_path`), which member types and the
+   type registry judge as strings. Not built; nothing in the check set drives it.
+5. **PD-2, "connect first, then gate".** This peer's only outbound sub-dispatch is §6.11 reentry
+   over the session it is serving; it never dials a new connection, so there is no refusal before
+   connecting to remove. The presented credential arrives in `params` (GUIDE-CONFORMANCE §7a.1).
+   Recorded so the absence is not read as a skipped item.
+6. **C-5.** Both readers (`session.Conn.Read`, `PlainConn.Read`) are frame streams over `DATA`
+   bodies and already reassembled; `TestPost29C5FrameSpansDataMessages` pins a frame written as
+   3-byte `DATA` messages and an empty one.

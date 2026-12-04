@@ -232,13 +232,35 @@ that seat (or at the probe — check the row's control first).
 | `d11_two_empties_control` | `targets: [P], exclude: [P]` | `400 path_required` — the two empties are untouched |
 | `d14_own_exclude_control` | a good target with an admissible `exclude` | `200` |
 | `d14_own_exclude_{dotdot,dot,star_seg}` | `exclude` = `../system/tree`, `./x`, `*/x` | `400 invalid_path` (each canonicalizes to `NEVER_MATCH`, §5.4) |
-| `d14_own_exclude_double_slash` | `exclude: ["a//b"]` | **not ruled by D-14**: §5.4's `canonicalize` yields `NEVER_MATCH` only for a leading `./`, `../` or `*/`, so an empty interior segment is not one. Recorded, not judged — go's reference refuses it (go `-18-b` §2) |
+| `d14_own_exclude_double_slash` | `exclude: ["a//b"]` | `400 invalid_path` — **ruled in `0.8.3.29` (F157)**: admission applies §1.4's path rules to every entry as written. Until then it was not ruled by D-14 |
 | `d14_narrow_exclude_dotdot` | `exclude: ["../system/tree"]` under the narrowed child | `400 invalid_path`, not `403` — admission precedes scope |
 | `d12_unsupported_only` | (repeated) an included key of format `0x7e`, 6 bytes | `400 unsupported_content_hash_format` |
 | `d12_both_unsupported_sorts_first` | (repeated) that key beside a SHA-256 key at 8 bytes | `400 invalid_request`, every run |
 | `d12_both_malformed_sorts_first` | (repeated) that key beside a SHA-256 key at 2 bytes | `400 invalid_request`, every run |
 | `d13_renew_with_audience` / `_expires_at` | `renew` carrying `audience` alone / `expires_at` alone | `400 invalid_request` |
 | `d13_unimpl_connect_with_audience` / `_expires_at` | `connect:frobnicate` carrying one of them | `501` — step 4 follows step 2 |
+
+### `0.8.3.29` and post-`0.8.3.29` DRAFT 2 — F157, F164, D-15, D-16
+
+Each refused input sits beside an admitted one (`GUIDE-CONFORMANCE` §2.4a, F165).
+
+| row | sends | means |
+|---|---|---|
+| `k34_f164_exclude_star_secret` | `exclude: ["/*/secret"]` | `200` — admission does not test the first segment (F164) |
+| `k34_f157_exclude_abs_double_slash` | `exclude: ["/a//secret"]` | `400 invalid_path` (F157) |
+| `k34_f164_targets_not_peer_id` | `targets: ["/not-a-peer-id/x"]` | answered by scope, never `400` (F164) |
+| `k34_f157_targets_leading_double_slash` | `targets: ["//x"]` | `400 invalid_path` |
+| `k34_d15_abs_local_control` / `_uri_local` | `/{p}/system/type/system/peer` / `entity://{p}/…` | the same answer for both (D-15) |
+| `k34_d15_abs_foreign_control` / `_uri_foreign` | `/{f}/x` / `entity://{f}/x` for a foreign id | the same answer for both |
+| `k34_d15_uri_{local,foreign}_double_slash` | `entity://{p}//x`, `entity://{f}//x` | `400 invalid_path` |
+| `k34_d15_uri_no_peer` | `entity:///x` | `400 invalid_path` |
+| `k34_d15_uri_bare` | `entity://` | normalizes to `/`: answered by scope, never `400` |
+| `k34_d16_{own,narrow}_{c0,del}` | `system/a\x01b`, `system/a\x7fb`, own grant and narrowed child | `400 invalid_path` in both — at admission, so before the narrowed child's `403` (D-16) |
+| `k34_d16_{own,narrow}_{c1,space}` | `system/a\u0085b`, `system/a b` | admitted: whatever the plain path answers under that grant |
+
+D-17 and F159/F160 are not here: they need a signature planted by a second identity, which this probe's initiator does
+not mint. go's `signature_path_conflict_refuses_and_binds_nowhere` and `session_amend_f159_any_link_signature_suffices`
+drive them in the census.
 
 ### go's extra
 

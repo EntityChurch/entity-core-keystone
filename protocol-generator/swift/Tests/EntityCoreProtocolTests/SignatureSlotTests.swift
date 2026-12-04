@@ -2,7 +2,8 @@
 // invariant pointer only after it verifies. A slot holding a signature that does not
 // verify is reclaimed by one that does; a verified binding is never displaced." The
 // invariant pointer is landed §3.5's `/{signer}/system/signature/{hex(target)}`, keyed
-// by SIGNER. A refused bind through `tree:put` answers 403 `permission_denied`.
+// by SIGNER. A refused bind through `tree:put` answers 400 `signature_path_conflict` (post-0.8.3.29
+// DRAFT 2 D-17, F166; was 403 `permission_denied` until 2026-10-20).
 //
 // The choke point is `Store.bind` — every tree write in this peer (tree:put and the
 // signatures it carries over the entity it binds, register, bootstrap, revoke's
@@ -69,6 +70,7 @@ final class SignatureSlotTests: XCTestCase {
                     .text("/" + x.peerID + "/system/signature/*"),
                     .text("/" + y.peerID + "/system/signature/*"),
                     .text("/" + local.peerID + "/system/signature/*"),
+                    .text("/" + local.peerID + "/d17/*"),
                 ]))])),
             ])])),
             ("created_at", .uint(now - 10_000)),
@@ -76,14 +78,15 @@ final class SignatureSlotTests: XCTestCase {
     }
 
     /// tree:put `entity` at `path` as x on its established connection.
-    func put(_ peer: Peer, _ entity: BuiltEntity, at path: String, rid: String) async throws -> (UInt64?, String?) {
+    func put(_ peer: Peer, _ entity: BuiltEntity, at path: String, rid: String,
+             extra: [BuiltEntity] = []) async throws -> (UInt64?, String?) {
         let c = try cap()
         let params = try Model.make(type: "system/tree/put-request", fields: [("entity", try CBOR.decode(entity.bytes))])
         let exec = try Wire.buildExecute(requestID: rid, uri: "/" + local.peerID + "/system/tree", operation: "put",
                                          params: params, author: x.identityHash, capability: c.hash,
                                          resourceTargets: [path], audience: local.peerID)
         let inc = [try x.signatureEntity(target: exec.hash), x.peerEntity, local.peerEntity, c,
-                   try local.signatureEntity(target: c.hash)]
+                   try local.signatureEntity(target: c.hash)] + extra
         let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: inc))
         let resp = try await peer.dispatchEstablished(env, connID: 7, as: x).response
         return (resp.entity.data.uintAt("status"), resp.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"))
@@ -98,14 +101,14 @@ final class SignatureSlotTests: XCTestCase {
         let s = slot(x, t.hash)
         let genuine = try sig(t.hash, signer: x), bad = try junk(t.hash, signer: x)
         var (st, code) = try await put(peer, bad, at: s, rid: "s10-1")
-        XCTAssertEqual(st, 403, "junk at an empty slot is refused (verify BEFORE bind)")
-        XCTAssertEqual(code, "permission_denied")
+        XCTAssertEqual(st, 400, "junk at an empty slot is refused (verify BEFORE bind)")
+        XCTAssertEqual(code, "signature_path_conflict")
         do { let v = await peer.store.isBound(path: s); XCTAssertFalse(v, "nothing bound by the refused junk") }
         (st, code) = try await put(peer, genuine, at: s, rid: "s10-2")
         XCTAssertEqual(st, 200, "the genuine signature binds (got \(code ?? ""))")
         (st, code) = try await put(peer, bad, at: s, rid: "s10-3")
-        XCTAssertEqual(st, 403, "junk never displaces a verified binding")
-        XCTAssertEqual(code, "permission_denied")
+        XCTAssertEqual(st, 400, "junk never displaces a verified binding")
+        XCTAssertEqual(code, "signature_path_conflict")
         do { let v = await peer.store.hashAt(path: s); XCTAssertEqual(v, genuine.hash, "the genuine signature is what is bound") }
         // A re-put of the bound genuine signature is a no-op, not a displacement.
         (st, code) = try await put(peer, genuine, at: s, rid: "s10-4")
@@ -117,7 +120,7 @@ final class SignatureSlotTests: XCTestCase {
             ("signature", .bytes(try x.sign(contentHash: t.hash))),
         ])
         (st, code) = try await put(peer, other, at: s, rid: "s10-5")
-        XCTAssertEqual(st, 403, "a verified binding is NEVER displaced, even by another verifying signature")
+        XCTAssertEqual(st, 400, "a verified binding is NEVER displaced, even by another verifying signature")
         do { let v = await peer.store.hashAt(path: s); XCTAssertEqual(v, genuine.hash) }
     }
 
@@ -142,6 +145,61 @@ final class SignatureSlotTests: XCTestCase {
         do { let v = await peer.store.hashAt(path: s); XCTAssertEqual(v, genuine.hash, "junk never displaces it") }
     }
 
+    // MARK: - D-17 (post-0.8.3.29 DRAFT 2, F166) — refused, binds nowhere, never relocated
+
+    /// D-17's three paired inputs (§3.5 as ruled): a stranger's (y's) VERIFYING signature over
+    /// `t` put at the client's (x's) slot → `400 signature_path_conflict`, and the same signature
+    /// at y's own slot → 200; a signature over `t′` put at the slot for `t` → 400. After each
+    /// refusal NOTHING is bound by it — not at the named path and not at the slot its signer
+    /// derives (never relocated). The `(status, code)` pair is asserted, not status alone.
+    /// BEFORE: 403 `permission_denied`.
+    func testD17RefusedPutBindsNowhereAndIsNeverRelocated() async throws {
+        let peer = try await Peer(seed: localSeed)
+        await peer.store.putEntity(y.peerEntity.entity)
+        let t = try target("d17"), u = try target("d17-other")
+        let ySig = try sig(t.hash, signer: y)
+        var (st, code) = try await put(peer, ySig, at: slot(x, t.hash), rid: "d17-1")
+        XCTAssertEqual(st, 400); XCTAssertEqual(code, "signature_path_conflict", "a stranger's verifying signature at the client's slot")
+        do {
+            let atNamed = await peer.store.isBound(path: slot(x, t.hash))
+            let atOwn = await peer.store.isBound(path: slot(y, t.hash))
+            XCTAssertFalse(atNamed, "nothing bound at the path the request named")
+            XCTAssertFalse(atOwn, "and nothing relocated to the slot the signer derives")
+        }
+        (st, code) = try await put(peer, ySig, at: slot(y, t.hash), rid: "d17-2")
+        XCTAssertEqual(st, 200, "paired admitted input: the same signature at the stranger's own slot (got \(code ?? ""))")
+        (st, code) = try await put(peer, try sig(u.hash, signer: x), at: slot(x, t.hash), rid: "d17-3")
+        XCTAssertEqual(st, 400); XCTAssertEqual(code, "signature_path_conflict", "a signature over t′ at the slot for t")
+        do {
+            let atNamed = await peer.store.isBound(path: slot(x, t.hash))
+            let atOwn = await peer.store.isBound(path: slot(x, u.hash))
+            XCTAssertFalse(atNamed, "nothing bound at the slot for t")
+            XCTAssertFalse(atOwn, "nothing relocated to the slot for t′")
+        }
+        // The same signature already bound is not a conflict.
+        (st, code) = try await put(peer, ySig, at: slot(y, t.hash), rid: "d17-4")
+        XCTAssertEqual(st, 200, "a re-put of the bound signature (got \(code ?? ""))")
+    }
+
+    /// D-17 does NOT change ingestion (§3.5 "never displaced"; keystone F167): a carried
+    /// signature whose slot already holds a DIFFERENT verifying one is simply not bound, and the
+    /// operation carrying it is not refused.
+    func testD17IngestionSkipsAConflictingCarriedSignature() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let t = try target("d17-ingest")
+        let genuine = try sig(t.hash, signer: x)
+        var (st, code) = try await put(peer, genuine, at: slot(x, t.hash), rid: "d17-i1")
+        XCTAssertEqual(st, 200, "precondition: x's signature over t bound (got \(code ?? ""))")
+        let otherVerifying = try Model.make(type: "system/signature", fields: [
+            ("target", .bytes(t.hash)), ("signer", .bytes(x.identityHash)),
+            ("signature", .bytes(try x.sign(contentHash: t.hash))),
+        ])
+        (st, code) = try await put(peer, t, at: "/" + local.peerID + "/d17/t", rid: "d17-i2", extra: [otherVerifying])
+        XCTAssertEqual(st, 200, "the put carrying a conflicting signature is NOT refused (got \(code ?? ""))")
+        let held = await peer.store.hashAt(path: slot(x, t.hash))
+        XCTAssertEqual(held, genuine.hash, "the carried one is not bound; the verified binding is never displaced")
+    }
+
     // MARK: - 2. the slot is keyed by SIGNER (the F-1 shape)
 
     // BEFORE: 200 — x's genuine signature bound at y's slot.
@@ -151,13 +209,13 @@ final class SignatureSlotTests: XCTestCase {
         await peer.store.putEntity(y.peerEntity.entity)
         let t = try target("wrong-slot")
         let (st, code) = try await put(peer, try sig(t.hash, signer: x), at: slot(y, t.hash), rid: "s10-ws")
-        XCTAssertEqual(st, 403, "x's signature at y's slot claims y signed it")
-        XCTAssertEqual(code, "permission_denied")
+        XCTAssertEqual(st, 400, "x's signature at y's slot claims y signed it")
+        XCTAssertEqual(code, "signature_path_conflict")
         let (ok, _) = try await put(peer, try sig(t.hash, signer: x), at: slot(x, t.hash), rid: "s10-ws-ok")
         XCTAssertEqual(ok, 200, "ANTECEDENT: the same signature at x's own slot binds")
         // The local peer's own slot is not x's either.
         let (st2, _) = try await put(peer, try sig(t.hash, signer: x), at: slot(local, t.hash), rid: "s10-ws-l")
-        XCTAssertEqual(st2, 403, "x's signature at the local peer's slot is refused")
+        XCTAssertEqual(st2, 400, "x's signature at the local peer's slot is refused")
     }
 
     // BEFORE: 200. `algorithm` names the key type, never an entity type ("system/peer").
@@ -165,8 +223,8 @@ final class SignatureSlotTests: XCTestCase {
         let peer = try await Peer(seed: localSeed)
         let t = try target("alg")
         let (st, code) = try await put(peer, try sig(t.hash, signer: x, algorithm: "system/peer"), at: slot(x, t.hash), rid: "s10-alg")
-        XCTAssertEqual(st, 403, "an algorithm that is not the signer's key_type does not verify")
-        XCTAssertEqual(code, "permission_denied")
+        XCTAssertEqual(st, 400, "an algorithm that is not the signer's key_type does not verify")
+        XCTAssertEqual(code, "signature_path_conflict")
     }
 
     // BEFORE: 200 — a genuine signature over ANOTHER target bound at this target's slot.
@@ -174,8 +232,8 @@ final class SignatureSlotTests: XCTestCase {
         let peer = try await Peer(seed: localSeed)
         let t = try target("t"), u = try target("u")
         let (st, code) = try await put(peer, try sig(u.hash, signer: x), at: slot(x, t.hash), rid: "s10-tm")
-        XCTAssertEqual(st, 403)
-        XCTAssertEqual(code, "permission_denied")
+        XCTAssertEqual(st, 400)
+        XCTAssertEqual(code, "signature_path_conflict")
     }
 
     // BEFORE: 200 — any entity bound at a signature slot.
@@ -184,8 +242,8 @@ final class SignatureSlotTests: XCTestCase {
         let t = try target("ns")
         let (st, code) = try await put(peer, try Model.make(type: "primitive/string", data: .text("x")),
                                        at: slot(x, t.hash), rid: "s10-ns")
-        XCTAssertEqual(st, 403)
-        XCTAssertEqual(code, "permission_denied")
+        XCTAssertEqual(st, 400)
+        XCTAssertEqual(code, "signature_path_conflict")
     }
 
     // MARK: - 3. every local signature write lands at a slot where it verifies

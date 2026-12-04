@@ -408,11 +408,58 @@ reference and routed as F151–F155); recorded now as ruled and built, one line 
   `author` / `capability` at §4.7 step 4 (after `501`, `409`); `Wire.senderRefusal` refuses to send
   any of the four on a connect EXECUTE; `Peer.outboundDispatch`'s connect branch already sent it bare.
 - **D-14 (F155 b)** — `Peer.dispatch` admission canonicalizes `exclude` entries too (`resourcePaths`).
-  **Open, small:** D-14 refuses an entry that *yields `NEVER_MATCH`*, and §5.4's `canonicalize`
-  yields it only for a `./`, `../` or `*/` lead. An empty interior segment (`a//b`) does not yield
-  it, so in `exclude` this peer admits `a//b` (in `targets` the handler's path-flex check still
-  answers `400 invalid_path`). Whether D-14 means "yields `NEVER_MATCH`" or "is not a valid path" is
-  not decided by the text; built as written.
+  ~~**Open, small:** whether D-14 refuses only an entry that yields `NEVER_MATCH`, or any entry that
+  is not a valid path (`a//b` in `exclude` was admitted).~~ **SETTLED by `0.8.3.29` F157 and
+  post-0.8.3.29 DRAFT 2 D-16 — ruled and built (K-33-1, A-HS-016):** admission refuses an entry
+  breaking §1.4's path rules (an empty segment included) as well as one yielding `NEVER_MATCH`.
+
+## A-HS-016: `0.8.3.29` (F156, F157, F159) and post-0.8.3.29 DRAFT 2 — ruled and built (K-33-1, K-34, K-35-1)
+
+Built against `0.8.3.29` (`ENTITY-CORE-PROTOCOL.md` sha256 `1804033a…`) plus DRAFT 2 of
+`PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-SCHEME-IS-NOT-A-SEGMENT`
+(entity-core-protocol `dev` @ `d21c900`, not folded). Tests: `test/Post29Spec.hs`, one group per id,
+every refused input beside an admitted one, every decoy in both orders; each fix planted → red.
+
+- **F156** — `Capability.effectiveTargets`: an unmatchable caller exclude empties the set, first.
+  Superseded in place: `ScopeAlgebraSpec`'s "fail-OPEN" row now asserts `([], True)`.
+- **F157 / D-15 / D-16 / F164** — `Capability.resourceEntryAdmitted` (normalize, `pathRulesHold`,
+  not `NEVER_MATCH`; no first-segment test) at `Peer.dispatch` admission; `Capability.pathRulesHold`
+  (U+0000–U+001F, U+007F, `//`) called first by `validateAbsolutePath` and by the tree handler's
+  `pathFlexOk`; `Capability.canonicalize` normalizes first (`entity://{p}/x` ≡ `/{p}/x`).
+- **F159 / F160 items 1, 4, 5** — `Identity.signatureVerifies` is the one predicate; every check by a
+  named signer over `included` calls it (request signature, every chain link, multi-sig constituents
+  and their count, §4.6 session proof, §4.7, response signature). `findSignature` (first match by
+  target — the chain link's, select-then-judge) and `findSignatureBySigner` are removed.
+- **F160 items 3 / 6** — `Peer.verifyResponderFrame`: one `system/peer` candidate must derive the
+  dialed peer_id, have a verifiable `key_type` and have signed the proof; the `Remote` recorded is that
+  candidate. Two `system/peer` entities are not refused.
+- **D-17** — `Peer.treePut`'s signature-slot refusal is `400 signature_path_conflict` (was `403
+  permission_denied`); `Store.verifiesAtSlot` already compared `target`. Ingestion unchanged.
+  Superseded in place: `SignatureSlotSpec`'s refused rows assert the new code.
+
+**Judgment calls (recorded, not routed by this peer):**
+
+1. **"Answered by scope" (F164) has two readings, and the check set accepts both.** §5.2's
+   `check_resource_scope` calls `validate_absolute_path` on every CONCRETE target and fails closed, so
+   by the pseudocode `targets: ["/not-a-peer-id/x"]` is always `403 capability_denied` — scope never
+   lets it reach the tree. This peer's scope check had not called it (it relied on the tree handler's
+   first-segment test, `400 invalid_path`, which F164 makes wrong). Built to the pseudocode: `403`.
+   The candidate row `session_post29_f164_first_segment_not_tested` passed this peer at `404` (scope
+   not calling it) and at `403`; it does not pin which. `OneFormSpec` (7)'s SHA-256-form resource
+   target moved `400 invalid_path` → `403 capability_denied` for the same reason, re-pointed.
+2. **Which entity §4.7 keeps where two candidates satisfy (keystone F170).** The text says the
+   frame passes if any candidate satisfies all three; it does not say which entity is recorded. Both
+   derive the dialed peer_id, which is what the session records; this peer keeps the first satisfying
+   candidate in `included` order — whose own signature over the proof verified.
+3. **D-17's last sentence (keystone F167)** — that ingestion of a carried signature whose slot holds a
+   different verifying one also answers `400 signature_path_conflict` — is under query. Built the
+   skip: a carried signature that cannot bind is not bound and refuses nothing (§3.5 "never
+   displaced").
+4. **§1.4 PD-2's "connect first"** has no site here: this peer originates a sub-dispatch only over the
+   caller's live §6.11 reentry session (`dispatch-outbound`), never by dialing a new connection, and
+   gates it with `checkOutboundSubDispatch` before sending. §4.0 C-5 (a frame spanning `DATA` bodies)
+   holds: `Session.readPlain` reassembles; `SessionSpec` "a frame larger than one message spans DATA
+   messages and reassembles".
 
 ## S5 finalization — every item tagged; nothing untagged
 

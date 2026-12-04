@@ -9,6 +9,19 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed in ways that can break an existing caller
 
+- **Tier M1's five peers are built to spec `0.8.3.29`** (unreleased) **and to the first proposed amendment to it:**
+  - **Any signature by the named signer that verifies satisfies a check** — the request's, each chain link's and
+    constituent's, the session proof in both directions, a response's, and a delivered grant's. A third party who adds a
+    signature that does not verify, or a second `system/peer` that derives the same identity, no longer denies anything.
+  - **A resource entry (`targets` and `exclude`) with an empty path segment or a control character (U+0000–U+001F,
+    U+007F) is `400 invalid_path`**, as is a tree write of such a path. `entity://{p}/x` answers exactly as `/{p}/x`.
+  - **A concrete resource entry whose first segment is not a peer id is no longer `400`**: it is answered by scope
+    (`403 capability_denied`), and an `exclude` pattern such as `/*/secret` is admitted.
+  - **A `tree:put` at a signature slot that cannot bind there is `400 signature_path_conflict`** (was
+    `403 permission_denied`) and binds nothing anywhere.
+- Measured at the 911-check set `96437c8d…`: **0F on all five** (`457P/338W/0F/116S`, `lean`
+  `458P/337W/0F/116S`). See `CONFORMANCE-MATRIX.md`.
+
 - **Tier M1's five peers (`go`, `haskell`, `lean`, `ocaml`, `swift`) are built to spec `0.8.3.28`** (unreleased
   text; `0.8.3.27` folded the revision these peers had implemented ahead of it, and `0.8.3.28` restates it without
   changing a rule), **and a counterpart that has not built it is refused.** A frame's wrapper is closed: an

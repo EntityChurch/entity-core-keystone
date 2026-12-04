@@ -428,7 +428,7 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 // signer's system/peer in the content store, before any handler was selected — a
 // durable write per signature for any authenticated caller, with no token behind it.
 // What `included` carries is now visible through the request's view for that dispatch
-// only (capResolve / findSignature / findSignatureBy read `included` first).
+// only (capResolve / signatureVerifies read `included` first).
 func (p *Peer) bindCarriedSignatures(entity Entity, included Included) {
 	for _, e := range included {
 		if e.Type != "system/signature" {
@@ -990,6 +990,10 @@ func joinSlash(segs []string) string {
 	return out
 }
 
+// BEFORE (2026-10-20, 0.8.3.28 + DRAFT 3): NEVER_MATCH only — `exclude: ["/a//secret"]`,
+// `a\x01b` and `entity://{p}//x` were admitted, and `entity://{p}/x` was refused
+// (canonicalize did not normalize, so the entry read as peer-relative).
+//
 // resourceTargetsAdmissible is §6.5's resource admission (F128): no entry of
 // execute.resource.targets — and, DRAFT 3 D-14 (F155 b), no entry of
 // execute.resource.exclude — canonicalizes to NEVER_MATCH (§5.4). No `resource` admits.
@@ -1008,7 +1012,17 @@ func resourceTargetsAdmissible(localPeer string, exec Entity) bool {
 	for _, key := range []string{"targets", "exclude"} {
 		lv, _ := MapField(r, key)
 		for _, t := range lv.Array {
-			if t.Kind == cbor.KindText && canon(localPeer, t.Text) == neverMatch {
+			if t.Kind != cbor.KindText {
+				continue // member types' (already judged)
+			}
+			// F157 (0.8.3.29) with D-15/D-16 (post-0.8.3.29 DRAFT 2): each entry,
+			// normalized (§1.4) and otherwise as written, breaking §1.4's path rules
+			// (path_rules_hold) or canonicalizing to NEVER_MATCH → 400 invalid_path.
+			// F164: admission does NOT call validate_absolute_path and does not test
+			// the first segment — `/*/secret` and `/not-a-peer-id/x` are admitted and
+			// answered by scope.
+			n := normalizeURI(t.Text)
+			if !pathRulesHold(n) || canon(localPeer, n) == neverMatch {
 				return false
 			}
 		}

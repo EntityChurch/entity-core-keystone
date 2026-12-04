@@ -97,7 +97,11 @@ public actor Store {
     /// register, bootstrap, revoke — reaches the tree through here, so verify-before-bind
     /// at a §3.5 invariant-pointer signature slot is enforced once, in the same actor
     /// step as the write. Answers `false` (nothing bound, nothing stored) when
-    /// `slotRefusal` refuses; tree:put maps that to 403 `permission_denied`.
+    /// `slotRefusal` refuses; tree:put maps that to 400 `signature_path_conflict` (post-0.8.3.29
+    /// DRAFT 2 D-17; was 403 `permission_denied`). Ingestion of a carried signature
+    /// (`bindCarriedSignatures`, `persistAuthority`) treats the same refusal as "not bound" and
+    /// refuses nothing (§3.5 "never displaced"; keystone F167 — DRAFT 2's last D-17 sentence is
+    /// under query, so the skip is what is built).
     ///
     /// `view` is the request's view (its `included`), consulted to resolve a slot
     /// signature's SIGNER when the content store does not hold it. When a signature binds

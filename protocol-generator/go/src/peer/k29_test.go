@@ -48,8 +48,7 @@ func authedRaw(t *testing.T, ch string, seed byte) (*Peer, *sessWire) {
 func signedAnswer(t *testing.T, ch string, p *Peer, w *sessWire) (uint64, string, string, []byte) {
 	t.Helper()
 	env := readEnvOn(t, w)
-	sig, ok := findSignatureBy(env.Root.Hash, p.identity.IdentityHash(), env.Included)
-	if !ok || !VerifySignature(sig, p.identity.PeerEntity()) {
+	if _, ok := signatureVerifies(env.Root.Hash, p.identity.IdentityHash(), p.identity.PeerEntity(), env.Included); !ok {
 		t.Errorf("%s: not signed by the responder", ch)
 	}
 	st, _ := env.Root.Uint("status")

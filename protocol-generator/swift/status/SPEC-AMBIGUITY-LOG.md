@@ -324,12 +324,15 @@ Also built from DRAFT 3, with no prior entry here: D-10 (F151, the absent-`resou
 on the root, `403`) and D-11 (F152, `targets: []` and `request_id: ""` at member types).
 **Escalation:** arch, via the K-31 overseer's packet; items 1–2 closed by DRAFT 3; item 3 open.
 
-## A-SW-012: amendment DRAFT 3 (post-0.8.3.28) — what building D-10–D-14 met (K-32-1, 2026-10-18)
+## A-SW-012: amendment DRAFT 3 (post-0.8.3.28) — what building D-10–D-14 met (K-32-1, 2026-10-18) — items 1 and 2 RULED by 0.8.3.29 / post-0.8.3.29 DRAFT 2 and BUILT (K-33-1, K-34)
 
 **Text:** the same proposal, DRAFT 3 (sha256 `a2c03690…`), over the vendored `v0.8.3.28`. None
 blocks; all five `session_amend_d1{0..4}` rows PASS on the candidate (go `68cb9fa`).
 
-1. **D-14's "second layer" is not what `0.8.3.28` says for a CALLER exclude.** D-14: *"The other
+1. **RULED: 0.8.3.29 F156, BUILT (K-33-1).** `effective_targets` now returns `[]` FIRST when any
+   caller exclude canonicalizes to `NEVER_MATCH` (`Capability.effectiveTargets`;
+   `ScopeAlgebraTests.testF156UnmatchableCallerExcludeCoversEveryTarget`, which supersedes
+   `testUnmatchableCallerExcludeCarvesOutNothing`). *Was:* **D-14's "second layer" is not what `0.8.3.28` says for a CALLER exclude.** D-14: *"The other
    answer, an exclude that covers everything and empties the set, is fail-closed but tells the
    caller supply a resource (`path_required`)"* and *"The in-predicate rule stays as the second
    layer (\"`check_resource_scope` treat[s] an unmatchable `exclude` entry as covering
@@ -342,7 +345,13 @@ blocks; all five `session_amend_d1{0..4}` rows PASS on the candidate (go `68cb9f
    *"exclude ../system/tree: answered 200"*). After D-14 the inbound path never reaches it; an
    in-process caller still gets the pseudocode's fail-open reading. **Built:** unchanged second
    layer. Recommend the fold state which reading the caller-exclude arm takes.
-2. **D-14's test is NEVER_MATCH; this peer applies the target test to `exclude`.** The ruling
+2. **RULED: 0.8.3.29 F157 + post-0.8.3.29 DRAFT 2 F164/D-15/D-16, BUILT (K-33-1, K-34).**
+   Admission is now exactly three causes over each NORMALIZED entry of both lists — §1.4's path
+   rules (`Capability.pathRulesHold`: a control character, `//`) or `NEVER_MATCH` — and does NOT
+   run `validate_absolute_path` (`Peer.resourceAdmissible`); `a//b` in an exclude is `400
+   invalid_path`, and a concrete entry whose first segment is not a peer-id is admitted and
+   answered by scope (`Post29Draft2Tests.testF157AdmissionJudgesTargetsAndExcludeAndF164NotTheFirstSegment`).
+   *Was:* **D-14's test is NEVER_MATCH; this peer applies the target test to `exclude`.** The ruling
    names *"one yielding `NEVER_MATCH`"*. `resourceAdmissible` runs the SAME admission over both
    lists — `NEVER_MATCH`, or a concrete path failing `validate_absolute_path` — so a concrete
    exclude whose first segment is not a peer_id is `400 invalid_path` too. Headline also says
@@ -358,3 +367,37 @@ blocks; all five `session_amend_d1{0..4}` rows PASS on the candidate (go `68cb9f
    the root is `/{local}/`. Under a catch-all grant the absent case and `targets: [""]` give the
    same `200` and count (`testD10GetWithNoResourceIsCheckedOnItsPrefix`).
 **Escalation:** item 1 (and 2's `a//b` note) to arch via the K-32 overseer.
+
+## A-SW-013: 0.8.3.29 + post-0.8.3.29 DRAFT 2 — what building F156/F157/F159, F160, D-15–D-17 and F164 met (K-33-1, K-34, K-35-1, 2026-10-20)
+
+**Text:** vendored `v0.8.3.29` (`ENTITY-CORE-PROTOCOL.md` sha256 `1804033a…`) and
+`PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-SCHEME-IS-NOT-A-SEGMENT`
+DRAFT 2 (2026-10-19, entity-core-protocol `dev` @ `d21c900`), built ahead of its fold. Tests:
+`Post29Draft2Tests` (12), `SignatureSlotTests` (D-17, +2, six rows re-coded), `ScopeAlgebraTests` (F156).
+
+1. **F160 item 6 / keystone F170 — two candidates that both satisfy §4.7.** *"if you must keep an
+   entity, keep the one the proof's signature names"* does not decide the case where the frame
+   carries two same-key `system/peer` entities AND a verifying signature naming each. **Built:**
+   the satisfying candidate with the lowest content hash (`PeerClient.authenticateFirstFrame`);
+   both derive the one `peer_id`, which is what the session records as its peer. The identity
+   hash recorded (`remoteIdentityHash`, against which every later response signature is verified)
+   is that candidate's recomputed hash — never a second selection from `included`.
+2. **F164's "answered by scope" for `/not-a-peer-id/x` is always `403` here.** Admission passes
+   it; `check_resource_scope` (§5.2) then calls `validate_absolute_path` on every concrete target
+   and consumes the verdict, so even a catch-all grant refuses it `403 capability_denied`. That is
+   the pseudocode as written; if "answered by scope" was meant to allow `200` under a grant that
+   covers it, `check_resource_scope`'s call needs to say so. Same for `entity://` alone (→ `/`).
+3. **`check_resource_scope` here does not iterate `effective_targets`.** It skips caller-excluded
+   targets with its own `isCoveredBy` (the result the §5.2 pseudocode reaches), so F156's
+   unmatchable-caller-exclude arm makes the HANDLER's set empty while the AUTHORIZER still judges
+   every target against the grant — stricter in-process, unreachable inbound (admission refuses
+   such an exclude). Left as built; noted because §5.2 says both MUST derive from the one function.
+4. **PD-2 (DRAFT 2 §5).** This peer has no handler that dials a remote peer: `dispatch-outbound`
+   reenters over the inbound session, already connected, so "connect first" holds trivially. The
+   `authenticate.grant` an initiator offers is recorded (`Session.remoteGrantToken`) and read by
+   nothing — no acceptance check exists to be select-then-judge, and the ambient arm does not
+   present it.
+5. **D-17's ingestion sentence (keystone F167, under query).** Built the skip: a carried signature
+   whose slot holds a different verifying one is not bound and refuses nothing
+   (`testD17IngestionSkipsAConflictingCarriedSignature`).
+**Escalation:** items 1–3 to arch via the K-33 overseer.

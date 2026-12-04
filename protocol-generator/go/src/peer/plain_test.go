@@ -134,8 +134,7 @@ func TestEveryResponseIsSignedAndNamesItsRequest(t *testing.T) {
 			if req != nil && (!has || !bytes.Equal(got, req)) {
 				t.Errorf("%s, %s: request %x, want %x", ch, what, got, req)
 			}
-			sig, ok := findSignatureBy(env.Root.Hash, p.identity.IdentityHash(), env.Included)
-			if !ok || !VerifySignature(sig, p.identity.PeerEntity()) {
+			if _, ok := signatureVerifies(env.Root.Hash, p.identity.IdentityHash(), p.identity.PeerEntity(), env.Included); !ok {
 				t.Errorf("%s, %s: no valid responder signature over the response", ch, what)
 			}
 		}

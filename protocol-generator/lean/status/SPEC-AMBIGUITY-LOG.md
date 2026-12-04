@@ -217,7 +217,17 @@ ruling, each planted red. What was built, so the next session does not re-derive
 - **D-14 (F155 b)** — `Peer.resourceAdmissible` = the F128 targets gate AND
   `excludeEntryAdmissible` on every `exclude` entry, at the same dispatch step.
 
-### A-LEAN-K32-1 — D-14 says "yielding `NEVER_MATCH`", and an exclude is a PATTERN → **OPEN (chosen, logged)**
+### A-LEAN-K32-1 — D-14 says "yielding `NEVER_MATCH`", and an exclude is a PATTERN → **RULED by 0.8.3.29 F157 and post-0.8.3.29 DRAFT 2 F164 / D-16, BUILT (K-33-1, 2026-10-20)**
+**Superseded in place.** 0.8.3.29 §6.5 admits each entry of `targets` and `exclude` on exactly
+three causes — §1.4's path rules, or `NEVER_MATCH` — and DRAFT 2 names the rules' one site
+(`path_rules_hold`, D-16: C0, DEL, `//`) and says admission does NOT test the first segment
+(F164). Built as `Peer.resourceEntryAdmissible`, one predicate for both members. **What the chosen
+reading below used to do and no longer does:** it refused interior `.`/`..` segments in an
+exclude, and the targets gate refused an absolute target whose first segment is not a peer-id
+(`/not-a-peer-id/x`); neither is one of the three causes, so both are now admitted at admission and
+answered by scope (the tree handler still refuses a `.`/`..` segment at its storage boundary,
+`pathFlexOk`). The original body:
+
 D-14: *"each entry of `targets` **and of `exclude`** is canonicalized at admission, and one yielding
 `NEVER_MATCH` is **`400 invalid_path`**"*. By §5.4's `canonicalize` only `./`, `../` and `*/`
 leading yield `NEVER_MATCH`; `a//b` does not, yet the targets gate (F128, CORE-TREE-PATH-FLEX-1)
@@ -248,4 +258,68 @@ is not row 1"*. Built as row 1. The tree handler's serve bound (`/*/*`) covers t
 (`["{local}", ""]`), so the result equals the principal's `check_path_permission`, and the
 catch-all equivalence row holds. Recorded so a reader of D-10's sentence does not "fix" it to a
 single call.
+
+## K-33-1 / K-34 / K-35-1 — `0.8.3.29` (F156 F157 F159) and post-`0.8.3.29` DRAFT 2, built 2026-10-20
+
+Built from `ENTITY-CORE-PROTOCOL` `0.8.3.29` (vendored, sha256 `1804033a…`) and
+`PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-SCHEME-IS-NOT-A-SEGMENT`
+DRAFT 2 (protocol `origin/dev`, read from the working tree; the brief names `d21c900`). Rows:
+Selftest `k33Cases`, one group per ruling, each planted red. What was built:
+
+- **F156** — `Capability.effectiveTargets`: an unmatchable caller exclude → `([], true)`, before any
+  target. The `scopeCases` row that asserted the caller arm fail-OPEN is superseded in place.
+- **F157 / F164 / D-15 / D-16** — `Peer.resourceEntryAdmissible`: the entry normalized, then
+  `Capability.pathRulesHold`, then not `NEVER_MATCH`; nothing else (no first-segment test).
+  `pathRulesHold` is also the first test of `validateAbsolutePath` (so `dispatchPath`) and of the
+  tree's `pathFlexOk`. `canonSegs` and `canonicalizePath` normalize first (D-15); the tree handler
+  normalizes its effective target before its storage check. **F164 at the tree:** a `get` of
+  `/not-a-peer-id/x` was still `400 invalid_path` after admission was fixed — the handler's own
+  `pathFlexOk` tested the first segment (measured: `session_post29_f164_first_segment_not_tested`
+  red on the first category run). A read now skips that one test (`pathFlexOk (write := false)`)
+  and is answered by scope (`403`, or `404` where scope allows); a `put` keeps it (storage,
+  `validate_absolute_path`). See A-LEAN-K33-4.
+- **F159 / F160 item 1, 2, 4, 5** — `Peer.signatureVerifies`, the one predicate: request signature,
+  each chain link (`resolveLink`, which was select-then-judge — the F159 defect), each multi-sig
+  constituent, the §4.6 proof, the response arm (`Transport.signedBy`). `findSignature` and
+  `findSignaturesBySigner` are deleted.
+- **F160 items 3, 6** — `Peer.authenticateResponderFrame`: one condition over one `system/peer`
+  candidate, returning the candidate; `Transport.dial` records it (it re-selected by `find?`).
+- **D-17** — `Peer.treePut` at a signature slot: `400 signature_path_conflict` (was `403
+  permission_denied`), nothing bound anywhere. The store's slot test (`Store.verifiesAtSlot`)
+  already compared the target. Ingestion unchanged (`bindCarriedSignatures` skips).
+
+### A-LEAN-K33-1 — two candidates satisfy §4.7 and the session must record one → **OPEN (chosen; = keystone F170)**
+DRAFT 2 F160 item 6: *"A reader downstream of the check … takes the candidate that satisfied the
+check"* — and item 3 lets more than one satisfy: a decoy `system/peer` with the honest key and an
+extra data member, plus a copy of the honest signature re-attributed to the decoy's hash, satisfies
+all three clauses (Ed25519 signs the target, not the `signer` field). The text does not say which
+is recorded. **Chosen here:** the candidate whose content hash is the identity rebuilt from its own
+`{public_key, key_type}` (`peerEntityOfPubkey`) when one is, else the first satisfying one. It is
+not cosmetic: this peer verifies every later response by `signer == responder.hash`, so recording
+the decoy discards every honest response on the session (planted: `K33-F170`, the dial fails). The
+`peer_id` is one value either way. Wants the text to say which entity a session keeps.
+
+### A-LEAN-K33-2 — §1.4's path rules do not include `.`/`..` segments, and the tree handler refuses them → **NOTE**
+§1.4 (as D-16 rewrites it) and §6.5 admission name control characters and empty segments only.
+This peer refuses an interior `.`/`..` segment at the tree handler (`pathFlexOk`, from
+`EXTENSION-TREE`'s malformed-path rows) and no longer at admission. So `get a/../b` is `400
+invalid_path` at the tree and admitted (answered by scope) at any other handler. Logged so a reader
+does not move it back into admission; whether `.`/`..` is a §1.4 rule is the text's to say.
+
+### A-LEAN-K33-3 — PD-2's "the grant the target delivered in `authenticate`" on the reentry seam → **NOTE (not built)**
+DRAFT 2 §5: a sub-dispatch's presented credential comes from the target, by `authenticate`'s grant.
+`system/validate/dispatch-outbound` here sends on the session the request arrived on (the §6.11
+reentry seam), so it is connected before it gates; but when params carry no reentry credential it
+gates on the handler's grant alone and never presents the grant the remote delivered in its
+`authenticate` (`Conn.remoteGrant` is recorded and read by nothing). No measured row fails on it;
+building it changes which ambient rows pass, so it was not built in K-33.
+
+### A-LEAN-K33-4 — F164 says admission does not test the first segment; it does not say what a READ at the handler does → **OPEN (chosen)**
+DRAFT 2 F164: *"A concrete entry whose first segment is not a peer-id is admitted and is answered
+by scope."* D-16: `validate_absolute_path` is called by *"dispatch, storage, entity-data path
+fields"*. A `tree:get` of `/not-a-peer-id/x` that scope allows reaches the handler, which is
+neither dispatch nor a write. **Chosen here:** a read is not storage, so it skips the first-segment
+test and finds nothing (`404 not_found`); a write is storage and is `400 invalid_path`. The
+candidate's `session_post29_f164_first_segment_not_tested` passes with this and failed without it.
+Wants the text to say whether a handler READ of such a path is `404` or `400`.
 

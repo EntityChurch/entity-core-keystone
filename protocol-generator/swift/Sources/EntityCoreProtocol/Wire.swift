@@ -433,14 +433,11 @@ public enum Wire {
     /// `included` whose `target` is the root's content hash, whose `signer` is `signerHash`,
     /// and whose bytes verify under the key.
     public static func responseSigned(_ env: Envelope, signerHash: [UInt8], publicKey: [UInt8]) -> Bool {
+        // F160 item 4 (post-0.8.3.29 DRAFT 2): §6.5's EXECUTE_RESPONSE arm accepts only if
+        // `signature_verifies` holds over the root for the peer asked — one predicate.
         guard let rh = env.root.contentHash else { return false }
-        return env.included.values.contains { s in
-            guard s.type == "system/signature",
-                  let t = s.data.bytesAt("target"), t.elementsEqual(rh),
-                  let signer = s.data.bytesAt("signer"), signer.elementsEqual(signerHash),
-                  let sb = s.data.bytesAt("signature") else { return false }
-            return Signing.verify(publicKey: publicKey, message: rh, signature: sb)
-        }
+        return Capability.signatureVerifies(target: rh, signerID: signerHash, publicKey: publicKey,
+                                            included: env.included)
     }
 
     /// A fresh `request_id`: 16 random bytes, hex (F108, carried-request DRAFT 3 §4.2a — a
@@ -570,40 +567,12 @@ public enum Wire {
     }
 
     // MARK: signature lookup (§3.5 / §5.2)
-
-    /// Scan `included` for a `system/signature` whose `data.target` equals
-    /// `targetHash` (§5.2 find_signature).
-    public static func findSignature(target: [UInt8], in included: [HashKey: Entity]) -> Entity? {
-        for (_, e) in included where e.type == "system/signature" {
-            if let t = e.data.bytesAt("target"), t.elementsEqual(target) { return e }
-        }
-        return nil
-    }
-
-    /// D-5 (amendment DRAFT 2) — `find_signature_by_signer(target, signer)`, ORDER-INDEPENDENT:
-    /// true iff ANY `system/signature` in `included` whose `target` is `target` and whose `signer`
-    /// is `signer` verifies under `signerEntity`. Every other signature over the target — by
-    /// anyone, valid or forged — is ignored. `included` is a dictionary, so a first-match lookup
-    /// answered by hash-table order: one extra signature over an honest root, by any signer on
-    /// the path, denied the request on some runs and not others. Fail-closed is kept: no
-    /// verifying signature by `signer` is `false`.
-    public static func hasVerifyingSignature(target: [UInt8], signer: [UInt8], signerEntity: Entity,
-                                             in included: [HashKey: Entity]) -> Bool {
-        included.values.contains { e in
-            guard e.type == "system/signature", let t = e.data.bytesAt("target"), t.elementsEqual(target),
-                  let s = e.data.bytesAt("signer"), s.elementsEqual(signer) else { return false }
-            return Capability.verifySignature(e, by: signerEntity)
-        }
-    }
-
-    /// Multi-sig variant (§5.2 find_signature_by_signer): match BOTH target and signer.
-    public static func findSignature(target: [UInt8], signer: [UInt8], in included: [HashKey: Entity]) -> Entity? {
-        for (_, e) in included where e.type == "system/signature" {
-            if let t = e.data.bytesAt("target"), t.elementsEqual(target),
-               let s = e.data.bytesAt("signer"), s.elementsEqual(signer) { return e }
-        }
-        return nil
-    }
+    //
+    // F160 item 5 (post-0.8.3.29 DRAFT 2): `find_signature` and `find_signature_by_signer` are
+    // REMOVED from this peer. A helper that returns ONE candidate is the shape of the
+    // select-then-judge defect F160 closes; every verification is `Capability.signatureVerifies`.
+    // BEFORE: `Wire.findSignature(target:in:)` and `Wire.findSignature(target:signer:in:)` (no
+    // caller left after D-5) and `Wire.hasVerifyingSignature` (D-5's predicate, now that one).
 
     // MARK: internals
 

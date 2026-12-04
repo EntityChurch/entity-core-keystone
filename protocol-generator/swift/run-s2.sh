@@ -28,6 +28,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 491 -> 505 (2026-10-20, K-33-1/K-34/K-35-1: 0.8.3.29 + post-0.8.3.29 DRAFT 2), then 506 (the K-33 follow-up: checkResourceScope derives its subject from effectiveTargets, §5.2). +12
+# Post29Draft2Tests (F157+F164 admission; F159 request / chain link / multi-sig constituent,
+# F160.4 response, F160.2 the §4.6 proof — each with a non-verifying decoy, 24 trials, both
+# iteration orders asserted seen; F160.3 decoy system/peer and the one-candidate pair; F160.6 a
+# real dial that completes only if the recorded identity is the verified candidate; D-15; D-16 x2)
+# +2 SignatureSlotTests (D-17: refused, binds nowhere, never relocated; ingestion skips). Changed
+# in place: SignatureSlotTests' six slot refusals 403 permission_denied -> 400
+# signature_path_conflict (D-17); ScopeAlgebraTests' fail-open caller exclude -> F156's [].
 # RAISED 484 -> 491 (2026-10-18, K-32-1: amendment DRAFT 3, Part D's D-10..D-14). +7
 # AmendDraft3Tests: D-10 (a `get` with no `resource` checked on its prefix, 403; absent ==
 # `targets: [""]` under a catch-all), D-11 x2 (`targets: []` and `request_id: ""` at member
@@ -306,7 +314,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-491}"
+FLOOR="${SWIFT_TEST_FLOOR:-506}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

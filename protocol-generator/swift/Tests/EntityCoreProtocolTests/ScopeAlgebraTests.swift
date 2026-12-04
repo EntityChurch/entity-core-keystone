@@ -100,12 +100,41 @@ final class ScopeAlgebraTests: XCTestCase {
         XCTAssertNil(Capability.effectiveTargets(execute(resourceOmitsTargets: true), localPeerID: local))
     }
 
-    /// §5.4's caller-exclude arm is fail-OPEN on an unmatchable pattern (the GRANT arm is
-    /// fail-CLOSED): `canonicalize` answers the sentinel, `matchesPattern` then answers
-    /// false, and the target simply SURVIVES.
-    func testUnmatchableCallerExcludeCarvesOutNothing() {
-        XCTAssertEqual(Capability.effectiveTargets(execute(targets: ["qA"], exclude: ["../nope"]),
-                                                   localPeerID: local) ?? [], ["qA"])
+    /// 0.8.3.29 F156 — SUPERSEDED IN PLACE. This test used to assert §5.4's caller-exclude
+    /// arm was fail-OPEN on an unmatchable pattern (`../nope` carved out nothing and `qA`
+    /// SURVIVED). `effective_targets` now returns `[]` FIRST when any caller exclude
+    /// canonicalizes to `NEVER_MATCH` — the operation is never wider than the request. In-process
+    /// only: admission refuses such a request on the wire (F157). Paired with an admitted
+    /// (well-formed, non-covering) exclude, under which the target survives.
+    func testF156UnmatchableCallerExcludeCoversEveryTarget() {
+        for bad in ["../nope", "./nope", "*/nope"] {
+            XCTAssertEqual(Capability.effectiveTargets(execute(targets: ["qA", "qB/*"], exclude: [bad]),
+                                                       localPeerID: local) ?? ["absent"], [],
+                           "F156: an unmatchable caller exclude \(bad) covers every target")
+            XCTAssertEqual(Capability.effectiveTargets(execute(targets: ["qA"], exclude: ["other", bad]),
+                                                       localPeerID: local) ?? ["absent"], [],
+                           "F156: wherever it sits in the list")
+        }
+        XCTAssertEqual(Capability.effectiveTargets(execute(targets: ["qA"], exclude: ["other"]),
+                                                   localPeerID: local) ?? [], ["qA"],
+                       "paired admitted input: a well-formed exclude that covers nothing narrows nothing")
+    }
+
+    /// §5.2: the authorizer derives its subject from `effectiveTargets`, the one function
+    /// the handler uses (K-33 follow-up). An unmatchable caller exclude empties the set for
+    /// BOTH, so an uncovered target is not judged; beside it, the same target with a
+    /// well-formed exclude is judged and refused.
+    func testCheckResourceScopeDerivesItsSubjectFromEffectiveTargets() {
+        let grantScope = Capability.Scope(include: ["q/*"])
+        let emptied = Capability.ResourceTarget(targets: ["outside"], exclude: ["../nope"])
+        XCTAssertTrue(Capability.checkResourceScope(emptied, grantScope, localPeerID: local, granterFrame: local),
+                      "the effective set is empty (F156), so the authorizer judges nothing, as the handler sees nothing")
+        let judged = Capability.ResourceTarget(targets: ["outside"], exclude: ["other"])
+        XCTAssertFalse(Capability.checkResourceScope(judged, grantScope, localPeerID: local, granterFrame: local),
+                       "paired: a surviving target outside the grant is refused")
+        let excluded = Capability.ResourceTarget(targets: ["outside"], exclude: ["outside"])
+        XCTAssertTrue(Capability.checkResourceScope(excluded, grantScope, localPeerID: local, granterFrame: local),
+                      "a target the caller excluded is not in the subject")
     }
 
     // MARK: §6.3 check_path_permission

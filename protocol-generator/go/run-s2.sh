@@ -218,7 +218,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        checked on its prefix), D-11 (stated minimums at member types), D-12 (malformed
 #        hash wins), D-13 receiver and sender (a connect EXECUTE carries no authoring
 #        member), D-14 (exclude admitted) — each planted red.
-FLOOR="${GO_TEST_FLOOR:-350}"
+#  362 = 0.8.3.29 + post-0.8.3.29 DRAFT 2 (K-33-1, K-34, K-35-1): + twelve in
+#        peer/post29_test.go — F159, F160 item 1 (session proof, responder side; the
+#        delivered grant), item 3 (+ item 6), item 4, item 5, F156, F157+F164, D-15, D-16,
+#        D-17, C-5 — eleven plants each red. Inverted in place, not added: the S-10 slot
+#        refusals (403 permission_denied → 400 signature_path_conflict, D-17).
+#  363 = + TestPost29CheckResourceScopeIsThePseudocode (K-33 follow-up: effective_targets subject, the pattern arm).
+FLOOR="${GO_TEST_FLOOR:-363}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

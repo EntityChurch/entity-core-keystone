@@ -798,6 +798,35 @@ func main() {
 	p.row("d13_unimpl_connect_with_audience", func(cc *peer.ClientConnection) (peer.Envelope, error) { return connectEnv("frobnicate", audT), nil })
 	p.row("d13_unimpl_connect_with_expires_at", func(cc *peer.ClientConnection) (peer.Envelope, error) { return connectEnv("frobnicate", expT), nil })
 
+	// ── 0.8.3.29 + post-0.8.3.29 DRAFT 2 (K-33/K-34): admission, each refused input beside
+	// an admitted one (GUIDE-CONFORMANCE §2.4a, F165) ──
+	// F157 / F164: §1.4's path rules on each entry as written; no first-segment test.
+	p.row("k34_f164_exclude_star_secret", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", exclRes("/*/secret")), nil })
+	p.row("k34_f157_exclude_abs_double_slash", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", exclRes("/a//secret")), nil })
+	p.row("k34_f164_targets_not_peer_id", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", setTarget("/not-a-peer-id/x")), nil })
+	p.row("k34_f157_targets_leading_double_slash", func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", setTarget("//x")), nil })
+	// D-15: the scheme is not a segment. Same answer as the absolute form, local and foreign.
+	foreign := "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFZ"
+	for _, x := range []struct{ n, v string }{
+		{"abs_local_control", "/" + p.responder + "/system/type/system/peer"},
+		{"uri_local", "entity://" + p.responder + "/system/type/system/peer"},
+		{"abs_foreign_control", "/" + foreign + "/x"},
+		{"uri_foreign", "entity://" + foreign + "/x"},
+		{"uri_local_double_slash", "entity://" + p.responder + "//x"},
+		{"uri_foreign_double_slash", "entity://" + foreign + "//x"},
+		{"uri_no_peer", "entity:///x"},
+		{"uri_bare", "entity://"},
+	} {
+		x := x
+		p.row("k34_d15_"+x.n, func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", setTarget(x.v)), nil })
+	}
+	// D-16: C0 and DEL refused at admission, also where scope would deny; C1 and SPACE admitted.
+	for _, x := range []struct{ n, v string }{{"c0", "system/a\x01b"}, {"del", "system/a\x7fb"}, {"c1", "system/a\u0085b"}, {"space", "system/a b"}} {
+		x := x
+		p.row("k34_d16_own_"+x.n, func(cc *peer.ClientConnection) (peer.Envelope, error) { return p.own(cc, p.tree(), "get", setTarget(x.v)), nil })
+		narrowRow("k34_d16_narrow_"+x.n, setTarget(x.v))
+	}
+
 	// ── go's extra: an extension-added EXECUTE member, mistyped ──
 	p.row("x_deliver_token_mistyped", func(cc *peer.ClientConnection) (peer.Envelope, error) {
 		return p.own(cc, p.tree(), "get", set("deliver_token", cbor.Uint(5))), nil

@@ -29,6 +29,7 @@ module EntityCore.Identity
   , bindsPeerId
   , signEntity
   , verifySignature
+  , signatureVerifies
   , ed25519VerifyRaw
   ) where
 
@@ -147,6 +148,29 @@ verifySignature signature signerPeer =
     (Just target, Just sigBytes, Just pub) ->
       either (const False) id (Sig.ed25519Verify pub target sigBytes)
     _ -> False
+
+-- | §5.2 @signature_verifies(target, signer_id, signer, included)@ (0.8.3.29 F159;
+-- post-0.8.3.29 DRAFT 2 F160 item 1, a rule over a CLASS): true when ANY
+-- @system/signature@ in @included@ whose @target@ is @target@ and whose @signer@ is
+-- @signerId@ verifies against @signer@. Signatures by other signers, and ones by
+-- this signer that do not verify, are ignored; no verifying one is 'False'.
+--
+-- EVERY check in this peer that a named signer signed a target with candidates
+-- drawn from an envelope's @included@ IS this predicate — the request's own
+-- signature, each chain link and multi-sig constituent (and their count), the
+-- session proof in both directions, a response's signature. A check that SELECTS
+-- one candidate (by target, by signer, by position) and then judges it is the
+-- defect: @included@ is outside the signed root, and whoever can add to it chooses
+-- what is selected. (Superseded: the core helpers @findSignature@, first match by
+-- target, and @findSignatureBySigner@ are removed — DRAFT 2 F160 item 5.)
+signatureVerifies :: ByteString -> ByteString -> Entity -> [(ByteString, Entity)] -> Bool
+signatureVerifies target signerId signer = any (ok . snd)
+  where
+    ok e =
+      entType e == "system/signature"
+        && bytesField e "target" == Just target
+        && bytesField e "signer" == Just signerId
+        && verifySignature e signer
 
 -- | Verify a raw Ed25519 signature over @msg@ under @pubkey@ (the §4.6
 -- proof-of-possession check, where there is no @system/signature@ entity yet).

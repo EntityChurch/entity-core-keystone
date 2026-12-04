@@ -746,9 +746,9 @@ public actor Peer {
         // canonURI/targetPeer are already computed and local.)
 
         // RESOURCE ADMISSION (F128 / CORE-TREE-PATH-FLEX-1, amendment DRAFT 2 Part C): after the
-        // chain, before handler resolution and before scope. A resource target that,
-        // canonicalized (§5.4), is not admissible — `neverMatch` (`./`, `../`, `*/…`), or a
-        // concrete path failing `validate_absolute_path` — is `400 invalid_path`: a fault in the
+        // chain, before handler resolution and before scope. A resource entry that, normalized,
+        // breaks §1.4's path rules or canonicalizes to `neverMatch` (`./`, `../`, `*/…`) —
+        // `resourceAdmissible`, 0.8.3.29 F157 / D-15 / D-16 / F164 — is `400 invalid_path`: a fault in the
         // caller's own bytes, the same answer for every caller, whatever it holds and whether or
         // not a handler exists. BEFORE: the target reached `check_resource_scope`, which matched
         // nothing — `403 capability_denied` at a handler, `404` at no handler.
@@ -1016,8 +1016,10 @@ public actor Peer {
         // suffices; every other signature over the root is ignored. BEFORE: the FIRST signature
         // over the root in `included`'s (hash-table) order was taken and then required to be the
         // author's and to verify — so one extra signature by anyone answered 401 on some runs.
-        guard Wire.hasVerifyingSignature(target: claimedHash, signer: author, signerEntity: authorEntity,
-                                         in: env.included) else { return .authDeny }
+        // 0.8.3.29 §5.2 step 2: `signature_verifies(execute.content_hash, author, author_entity,
+        // included)` (F159/F160 — the one predicate).
+        guard Capability.signatureVerifies(target: claimedHash, signerID: author, signer: authorEntity,
+                                           included: env.included) else { return .authDeny }
 
         // THE AUTHOR'S DEADLINE (carried-request §3, §5.2's new order): `expires_at` is the
         // author's only once the signature says the author wrote it, so it is judged HERE —
@@ -1244,11 +1246,22 @@ public actor Peer {
     /// the in-predicate "covers everything" → `400 path_required`. That in-predicate rule
     /// (`checkResourceScope`, §5.4) stays as the second layer for a path reaching it without
     /// admission. BEFORE: excludes were not admitted here.
+    ///
+    /// 0.8.3.29 F157 + post-0.8.3.29 DRAFT 2 D-15/D-16/F164 — THE RULE NOW: each entry of
+    /// `targets` and `exclude`, NORMALIZED (§1.4; `entity://{p}/x` → `/{p}/x`, so the scheme's
+    /// `//` is not a segment) and otherwise as written, breaking §1.4's path rules
+    /// (`pathRulesHold`: a control character, an empty segment) or canonicalizing to
+    /// `NEVER_MATCH` → `400 invalid_path`. NOTHING ELSE: admission does not call
+    /// `validate_absolute_path` and does not test the first segment (F164) — an entry may be a
+    /// pattern (`/*/secret`), and a concrete entry whose first segment is not a peer-id is
+    /// admitted and answered by scope (`checkResourceScope`, which does call it). BEFORE: the
+    /// whole of `validate_absolute_path` ran here on the canonical form, so `/not-a-peer-id/x`
+    /// was 400 here and `a\u{1}b` passed (and was answered 404 by the handler).
     static func resourceAdmissible(_ rt: Capability.ResourceTarget, localPeerID: String) -> Bool {
         (rt.targets + rt.exclude).allSatisfy { t in
-            let ct = Capability.canonicalize(t, frame: localPeerID)
-            if ct == Capability.neverMatch { return false }
-            return Capability.isPattern(ct) || Capability.validateAbsolutePath(ct)
+            let n = Capability.normalizeURI(t)
+            guard Capability.pathRulesHold(n) else { return false }
+            return Capability.canonicalize(n, frame: localPeerID) != Capability.neverMatch
         }
     }
 

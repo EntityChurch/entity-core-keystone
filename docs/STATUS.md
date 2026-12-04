@@ -696,8 +696,8 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 905-check set `cfc73bc1…` (2026-10-18, encrypted-session mode, the session in the core
-profile), **0F on all five** — `451P/338W/0F/116S` on four, `452P/337W/0F/116S` on `lean`; the other 41 at
+at the current 911-check set `96437c8d…` (2026-10-20, encrypted-session mode, the session in the core
+profile), **0F on all five** — `457P/338W/0F/116S` on four, `458P/337W/0F/116S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
@@ -713,6 +713,21 @@ why. Nothing is carried forward from an earlier pin.
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
 deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
+
+**Tier M1 went `905 · 0F` → `911 · 0F` on 2026-10-20, built to the folded `0.8.3.29` and the first proposed amendment to it.**
+The fold ruled two more resource-admission choices (an `exclude` entry is judged on the same path rules as a target, and an
+exclude that can never match empties the request's targets) and fixed one security defect: a signature check took the first
+candidate it found and judged it, so a third party who added a signature that does not verify could deny an honest chain.
+The proposed amendment states that rule for every signature check and adds three path rulings and one code. M1's declared spec
+moves to `0.8.3.29`. Against the 905 set: 6 checks added (5 in `session_layer`, 1 in `security`), all PASS; none removed; one
+widened; no verdict of a check in both sets moved. Measured before the source change, every row failed 5 or 6 of them and nothing
+else. **Building it found the same defect class in these peers that the fold found in the reference:** on all five, the
+session's check of the responder's identity selected one candidate before judging it; at two, a chain link did; at one, a
+delivered grant's signature was kept without being verified. All are fixed with a unit test each that fails with the fix reverted.
+A probe of the amendment's inputs against the reference also showed every peer's resource scope check had drifted from the
+spec's own pseudocode (a second derivation of the request's subject, and no pattern arm at four); all five now follow it.
+`457P/338W/0F/116S` on four and `458P/337W/0F/116S` on `lean`, executed set `96437c8d…`, identical on all five; 75 of 75
+pair-bindings interoperate; on the probe's 103 inputs every ruled row agrees with the reference at all six seats.
 
 **Tier M1 went `900 · 0F` → `905 · 0F` later on 2026-10-18, on the amendment's next draft.** It rules five more
 choices the text had left open, and it is still not folded, so M1's declared spec stays `0.8.3.28`. Against the 900
@@ -917,7 +932,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Tier M1's five have a green report
-at the 905-check pin (2026-10-18), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+at the 911-check pin (2026-10-20), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes
