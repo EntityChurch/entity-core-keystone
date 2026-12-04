@@ -108,6 +108,22 @@ func TestFirstFrameChecks(t *testing.T) {
 			}
 			return e
 		}, ""},
+		{"(5) no session-proof (§4.7: exactly one)", func() Envelope {
+			e := good()
+			for k, x := range e.Included {
+				if x.Type == "system/protocol/connect/session-proof" {
+					delete(e.Included, k)
+				}
+			}
+			return e
+		}, ""},
+		{"(5) two session-proofs, one valid (§4.7: exactly one)", func() Envelope {
+			e := good()
+			for _, x := range firstFrameWith(p, h, nil, set("binding", cbor.Bytes(randomBytes(32)))).Included {
+				e.Included.Add(x)
+			}
+			return e
+		}, ""},
 		{"(7) hello peer_id is another peer", func() Envelope { return firstFrameWith(p, h, set("peer_id", cbor.Text(other.PeerID())), nil) }, ""},
 		{"(8) hello without timestamp", func() Envelope { return firstFrameWith(p, h, without("timestamp"), nil) }, ""},
 		{"(8) hello timestamp as text", func() Envelope { return firstFrameWith(p, h, set("timestamp", cbor.Text("1")), nil) }, ""},

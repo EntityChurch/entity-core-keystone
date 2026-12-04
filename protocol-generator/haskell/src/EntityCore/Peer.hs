@@ -34,6 +34,7 @@ module EntityCore.Peer
   , registerPreAuth
   , releasePreAuth
   , nextSessionId
+  , closedConnectionsMax
   , preAuthMax
   , handshakesPerSecond
   , authDeadlineMs
@@ -61,7 +62,7 @@ import qualified Data.Map.Strict as Map
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -122,6 +123,8 @@ data Admission = Admission
     -- ^ (e): sessions whose initiator is not yet authenticated, oldest first, each
     -- with the action that drops it
   , admSeq :: TVar Int
+  , admClosed :: TVar [Text]
+    -- ^ §3.13: the closed @system/connection@ paths, oldest-closed first
   }
 
 -- | (e) concurrent sessions whose initiator is not yet authenticated.
@@ -140,12 +143,18 @@ authDeadlineMs = 10000
 preEstablishmentBytes :: Int
 preEstablishmentBytes = 65536
 
+-- | §3.13 (0.8.3.26): how many CLOSED @system/connection@ entries are kept; past
+-- it the oldest-closed is removed, so connection churn does not grow the tree
+-- without bound (§4.9(b)).
+closedConnectionsMax :: Int
+closedConnectionsMax = 64
+
 -- | §4.0 Close: the declared drain deadline (the RECOMMENDED 30 s).
 drainDeadlineMs :: Int
 drainDeadlineMs = 30000
 
 newAdmission :: IO Admission
-newAdmission = Admission <$> newTVarIO (0, 0) <*> newTVarIO Map.empty <*> newTVarIO 0
+newAdmission = Admission <$> newTVarIO (0, 0) <*> newTVarIO Map.empty <*> newTVarIO 0 <*> newTVarIO []
 
 -- | (h): take one handshake from this second's budget; 'False' past it. Both a key
 -- exchange and @connect:renew@ count.
@@ -640,14 +649,18 @@ connectHandler p conn exec included = do
         || lacks "ed25519" keyTypes
         then Left (errOc 400 "unsupported_key_type")
         else Right ()
-      -- §4.6 step 1, session binding: an included proof with role "initiator",
-      -- peer_id = authenticate.peer_id and binding = this session's h.
+      -- §4.6 step 1, session binding: THE included proof (§4.6 step 1, §4.7
+      -- 0.8.3.26 — exactly one; zero or two-plus fails closed, 401) with role
+      -- "initiator", peer_id = authenticate.peer_id and binding = this session's h.
       let identity = peerEntityOfPubkey publicKey
-          proofs =
-            [ pr
+          carried =
+            [ makeEntity (entType e) (entData e) -- hash recomputed (§4.6 Hardening)
             | (_, e) <- included
             , entType e == "system/protocol/connect/session-proof"
-            , let pr = makeEntity (entType e) (entData e) -- hash recomputed (§4.6 Hardening)
+            ]
+          proofs =
+            [ pr
+            | [pr] <- [carried]
             , textField pr "role" == Just "initiator"
             , textField pr "peer_id" == Just claimed
             , maybe False (\b -> not (BS.null binding) && b == binding) (bytesField pr "binding")
@@ -812,9 +825,12 @@ initiatorAuthenticate p binding remote requestId = do
     )
 
 -- | §3.13 (0.8.3.26): connection state is keyed by session —
--- @system/connection/{peer_id}/{session}@ — written through the emit pathway on
--- establishment and updated on close. A closed session's entry is removed: under
--- connection churn the tree must not grow without bound (§4.9(b)).
+-- @system/connection/{peer_id}/{session}@ — "written through the emit pathway on
+-- session establishment. Updated on close or failure." Establishment binds it
+-- with @status: "active"@; close or failure rebinds the same path with
+-- @status: "closed"@. Closed entries are bounded ('closedConnectionsMax', the
+-- oldest-closed removed first) so connection churn does not grow the tree
+-- without bound (§4.9(b)).
 recordConnection :: Peer -> Conn -> Text -> Text -> Bool -> IO ()
 recordConnection p conn session address active = do
   mremote <- readIORef (connRemote conn)
@@ -823,7 +839,19 @@ recordConnection p conn session address active = do
     Just remote -> do
       let path = "/" <> peerLocal p <> "/system/connection/" <> remotePeerId remote <> "/" <> session
       if not active
-        then Store.unbind (peerStore p) path
+        then do
+          prior <- Store.getAt (peerStore p) path
+          case prior of
+            Just e | entType e == "system/connection" -> do
+              Store.bind (peerStore p) path (makeEntity (entType e) (setStatus (entData e)))
+              evicted <- atomically $ do
+                q <- readTVar (admClosed (peerAdmission p))
+                let q' = filter (/= path) q ++ [path]
+                    (old, kept) = splitAt (length q' - closedConnectionsMax) q'
+                writeTVar (admClosed (peerAdmission p)) kept
+                pure old
+              mapM_ (Store.unbind (peerStore p)) evicted
+            _ -> pure ()
         else do
           t <- nowMs
           Store.bind (peerStore p) path $
@@ -844,6 +872,9 @@ recordConnection p conn session address active = do
                     )
                   ]
               )
+  where
+    setStatus (VMap kvs) = VMap [(k, if k == VText "status" then VText "closed" else v) | (k, v) <- kvs]
+    setStatus v = v
 
 -- | §4.7 step 4's "a @peer_id@ that does not decode": exactly §7.4's
 -- @decode_peer_id@ — not Base58, a malformed varint, or an empty digest. It does NOT
@@ -2276,11 +2307,13 @@ dispatch p conn env = do
               -- session be valid at any peer (the fail-closed reading).
               else if (isJust author || isJust (field exec "audience")) && textField exec "audience" /= Just (peerLocal p)
               then pure (errMsg 400 "invalid_request" "audience is not this peer")
-              -- §4.2a (0.8.3.26): a session carries only frames its authenticated
-              -- peer authored — `author` present and not the session's peer is 401
-              -- not_session_author, after the address gate and before the
-              -- signature check.
-              else if isJust author && author /= (remoteIdentity <$> mremote)
+              -- §4.2a 0.8.3.26 [MUST]: an EXECUTE on a session "has no `author` and
+              -- targets `system/protocol/connect`, or has `author` equal to the
+              -- session's peer. Otherwise it is 401 not_session_author, after the
+              -- address gate and before the signature check." This arm is never
+              -- connect, so an absent `author` is refused here too (§6.5's tree
+              -- names only the author-present arm; §4.2a governs).
+              else if isNothing author || author /= (remoteIdentity <$> mremote)
               then pure (errOc 401 "not_session_author")
               else do
                 let ctx =

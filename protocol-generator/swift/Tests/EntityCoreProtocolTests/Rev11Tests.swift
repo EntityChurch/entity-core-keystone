@@ -561,7 +561,10 @@ final class Rev11Tests: XCTestCase {
         let stored = await peer.store.getByHash(w.identityHash)
         XCTAssertNil(stored, "the content store holds no W system/peer")
         let hex = Hex.encode(w.identityHash)
-        let bindings = await peer.store.allBindings()
+        // The §3.13 0.8.3.26 session entry `system/connection/{W}/{session}` is the one binding
+        // that names W: it describes the (now closed) session, not W's key or authority.
+        let session = "/" + local.peerID + "/system/connection/" + w.peerID + "/"
+        let bindings = await peer.store.allBindings().filter { !$0.path.hasPrefix(session) }
         for (path, e) in bindings {
             XCTAssertFalse(path.contains(w.peerID) || path.contains(hex), "a binding about W: \(path)")
             for k in ["granter", "grantee", "peer", "signer"] {

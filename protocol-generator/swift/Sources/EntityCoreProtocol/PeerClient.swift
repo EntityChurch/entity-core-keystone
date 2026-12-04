@@ -66,7 +66,8 @@ public final class PeerClient: @unchecked Sendable {
         let backingPeer: Peer
         if let sp = servePeer { backingPeer = sp } else { backingPeer = try await Peer(seed: identity.seed) }
         let connID = await backingPeer.allocateInitiatorConnID()
-        await backingPeer.openSession(connID, binding: channel.binding, role: .initiator)
+        await backingPeer.openSession(connID, binding: channel.binding, role: .initiator,
+                                      address: channel.socket.peerAddress())
         let conn = Connection(channel: channel, peer: backingPeer, connID: connID, role: .initiator)
         let client = PeerClient(identity: identity, connection: conn, channel: channel,
                                 remotePeerID: peerID, remoteHello: env.root.data)

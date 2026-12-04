@@ -220,7 +220,12 @@ run() {
 #         plaintext exchange (PreEstPathSpec's five pre-establishment rows folded
 #         into one NO-frame row, the hello rows of HashTypeSpec, HelloTimestampSpec,
 #         OneFormSpec and BindingSpec).
-FLOOR="${HS_TEST_FLOOR:-767}"
+#   775 = 2026-10-13, the M1 session alignment (0.8.3.26), +8 SessionPeerSpec: exactly
+#         one session proof, §4.6 step 1 / §4.7 (P1-P4); §4.2a governs an unauthored
+#         non-connect EXECUTE, 401 not_session_author after the address gate (N1-N3);
+#         §3.13 closed entries bounded at closedConnectionsMax = 64 (C2). Re-pointed,
+#         not added: (C1) a closed session's entry is UPDATED to "closed", not removed.
+FLOOR="${HS_TEST_FLOOR:-775}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

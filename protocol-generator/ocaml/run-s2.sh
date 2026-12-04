@@ -198,7 +198,15 @@ kat() {
 #         hello-request row is re-pointed to `authenticate` (section 4.5 reads the
 #         declarations there) or to the responder's first frame, count unchanged.
 #         The known-answer replay is separate: session_kat.exe, 56 checks (kat below).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1624}"
+#  1645 = 1624 + 21 (2026-10-13, the cohort's session alignment; test/m1_session.ml SA):
+#         A1 9 (exactly one session proof: zero or two-plus on authenticate -> 401
+#         authentication_failed; on the responder's first frame -> the session ends),
+#         A2 5 (§4.2a: no author off the connect path -> 401 not_session_author, after
+#         the address gate), A3 7 (§3.13: active -> closed in place; closed entries
+#         bounded at the newest 64). Red first: "selftest: 3 of 1645 FAILED".
+#         Re-pointed, count unchanged: m1_sweep23 R-u (7)'s wire antecedent (an authorless
+#         EXECUTE on an established session) to 401 not_session_author.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1645}"
 
 core() {
   local out

@@ -6761,7 +6761,16 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
       (chk (rehello (vAt "peer_id" (fun _ => .text ySelf.peerId) first.root.data))).isSome, true),
     ("S2 §4.7 (8): hello without protocols -> refused", (chk (rehello (helloData "protocols"))).isSome, true),
     ("S2 §4.7 (8): hello without timestamp -> refused", (chk (rehello (helloData "timestamp"))).isSome, true),
-    ("S2 §4.7 (8) antecedent: hello without the optional skew_ms authenticates", (chk (rehello (helloData "skew_ms"))).isNone, true) ]
+    ("S2 §4.7 (8) antecedent: hello without the optional skew_ms authenticates", (chk (rehello (helloData "skew_ms"))).isNone, true),
+    -- §4.7 0.8.3.26 "the included proof" is singular: zero or two-plus fail closed.
+    ("S2 §4.7 first frame with NO session-proof -> refused (the initiator ends the session, no frame)",
+      (chk { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash) }).isSome, true),
+    ("S2 §4.7 first frame with TWO session-proofs, one valid -> refused (the proof is singular)",
+      (chk (let p2 := make "system/protocol/connect/session-proof" (.map
+          [(.text "role", .text "responder"), (.text "peer_id", .text peer.localPeer),
+           (.text "binding", .bytes (ByteArray.mk (Array.replicate 32 0x22)))])
+        let sg2 := EntityCore.Identity.signEntity peer.identity p2
+        { first with included := first.included ++ [(p2.hash, p2), (sg2.hash, sg2)] })).isSome, true) ]
   -- (2) authenticate with pipelining: the pipelined echo is answered after the grant
   cWrite c (authEnvFor clientSelf h)
   cWrite c (echoEnv peer)
@@ -6877,6 +6886,14 @@ def s4Cases : IO (List (String × Bool × Bool)) := do
   let otherAud ← send (mk ySelf own (some zSelf.peerId))
   let audOther ← send (mk clientSelf own (some zSelf.peerId))
   let audAbsent ← send (mk clientSelf own none)
+  -- §4.2a 0.8.3.26: an EXECUTE with no `author` that does not target system/protocol/connect
+  let noAuthor (uri : String) : Envelope :=
+    { root := make "system/protocol/execute" (.map [(.text "request_id", .text "s4n"), (.text "uri", .text uri),
+        (.text "operation", .text "echo"), (.text "params", toCbor (make "primitive/any" (.map [(.text "ping", .uint 1)])))]),
+      included := [] }
+  let naOwn ← send (noAuthor own)
+  let naForeign ← send (noAuthor ("/" ++ zSelf.peerId ++ "/" ++ echo))
+  let naBadPath ← send (noAuthor ("/foo/" ++ echo))
   -- over the wire: another identity's request on clientSelf's session
   let c ← estSession peer
   cWrite c (mk ySelf own (some peer.localPeer))
@@ -6965,6 +6982,11 @@ def s4Cases : IO (List (String × Bool × Bool)) := do
     ("S4 audience another peer -> 400 invalid_request (§3.2)", audOther == (400, "invalid_request"), true),
     ("S4 an authored EXECUTE without audience -> 400 invalid_request (required with author)",
       audAbsent == (400, "invalid_request"), true),
+    ("S4 §4.2a no author, own namespace (not connect) -> 401 not_session_author", naOwn == (401, "not_session_author"), true),
+    ("S4 §4.2a ... after the address gate: no author AND a foreign namespace -> 400 invalid_request",
+      naForeign == (400, "invalid_request"), true),
+    ("S4 §4.2a ... after the address gate: no author AND an invalid path -> 400 invalid_path",
+      naBadPath == (400, "invalid_path"), true),
     (s!"S4 wire: another identity's request on the session -> 401 not_session_author (got {frameAnswer (wOther.getD none)})",
       frameAnswer (wOther.getD none) == (401, "not_session_author"), true),
     (s!"S4 wire: a response answering nothing is discarded; the next request is answered (got {frameAnswer (wNext.getD none)})",
@@ -7023,6 +7045,34 @@ def s5Cases : IO (List (String × Bool × Bool)) := do
   cWrite c3 (mkReq "after-close")
   let late ← endWithin c3 800
   cClose c3
+  -- (5) §4.0 (3), core 0.8.3.26: an EXECUTE read BEFORE the other end's CLOSE was
+  -- admitted — answered normally, then our CLOSE. Both frames in one burst, so the reader
+  -- reaches the CLOSE while the EXECUTE's dispatch task is still running; repeated, since
+  -- the defect was a race (the CLOSE set `closing`, which that dispatch then read as OUR
+  -- intent to close and refused 503 session_closing). Twin: our OWN close initiated first
+  -- -> the same EXECUTE is refused 503 session_closing.
+  let peerV ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let mut admitted : List ((Nat × String) × String) := []
+  for i in [0:3] do
+    let (s5, c5) ← loopPair
+    let cio5 ← EntityCore.Transport.ConnIO.new s5
+    let conn5 ← establishedConn
+    let run5 ← IO.asTask (EntityCore.Transport.runEstablished peerV conn5 cio5 0) .dedicated
+    -- Hold the task pool for 300 ms, so the EXECUTE's dispatch task is queued behind it
+    -- and the reader (a dedicated thread) reaches the CLOSE first, every time: the order
+    -- the oracle hit by chance under a CPU cap, made deterministic.
+    let busy ← (List.range 256).mapM (fun _ => IO.asTask (IO.sleep 300))
+    cWrite c5 (echoEnv peerV clientSelf s!"adm-{i}")
+    EntityCore.Session.sendClose c5
+    let ans ← within 3000 (cRead c5)
+    let fin ← endWithin c5 3000
+    let _ ← within 3000 (IO.wait run5)
+    cClose c5
+    for b in busy do let _ ← IO.wait b
+    admitted := admitted ++ [(frameAnswer (ans.getD none), fin)]
+  let ownFirst ← establishedConn
+  ownFirst.closing.set true
+  let deny ← dAns peerV ownFirst (echoEnv peerV)
   let isNotAdmitted (o : Option (Except IO.Error EntityCore.Peer.OutboundResult)) :=
     match o with | some (.ok .notAdmitted) => true | _ => false
   let isClosed (o : Option (Except IO.Error EntityCore.Peer.OutboundResult)) :=
@@ -7035,7 +7085,13 @@ def s5Cases : IO (List (String × Bool × Bool)) := do
       isClosed outR2, true),
     ("S5 drain: the admitted request is answered BEFORE our CLOSE",
       (match first, second with | some (.payload _), some .closed => true | _, _ => false), true),
-    (s!"S5 an EXECUTE after our CLOSE is read and discarded, never answered ({late})", late != "frame", true) ]
+    (s!"S5 an EXECUTE after our CLOSE is read and discarded, never answered ({late})", late != "frame", true),
+    (s!"S5 §4.0(3) an EXECUTE read before the other end's CLOSE was admitted: answered 200, x3 ({admitted.map (·.1)})",
+      admitted.length == 3 && admitted.all (·.1 == (200, "")), true),
+    (s!"S5 §4.0(3) ... and THEN our own CLOSE, x3 ({admitted.map (·.2)})",
+      admitted.length == 3 && admitted.all (·.2 == "closed"), true),
+    (s!"S5 §4.0(1) twin: our own close initiated first -> the same EXECUTE is 503 session_closing ({deny})",
+      deny == (503, "session_closing"), true) ]
 
 /-- This peer's render of the three 4.7 connect types (pinned; see s6Cases). -/
 def HELLO_HASH : String := "0071cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3"
@@ -7074,6 +7130,22 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
   cClose c
   IO.sleep 200
   let closed ← statusOf
+  let snapAfter ← EntityCore.Store.treeSnapshot peer.store
+  let samePath := match entries.head? with
+    | some (p, _) => snapAfter.any (·.1 == p)
+    | none => false
+  -- §3.13 0.8.3.26 (SHOULD): churn past the bound — 70 more closed entries, as
+  -- recordConnection retains them; the newest maxClosedConnections stay, the oldest go.
+  let churnPfx := "/" ++ peer.localPeer ++ "/system/connection/" ++ ySelf.peerId ++ "/"
+  for i in [0:70] do
+    let path := churnPfx ++ toString i
+    EntityCore.Store.bind peer.store path (make "system/connection" (.map
+      [(.text "peer_id", .text ySelf.peerId), (.text "status", .text "closed")]))
+    EntityCore.Peer.retainClosedConnection peer path
+  let snap2 ← EntityCore.Store.treeSnapshot peer.store
+  let allConn := snap2.filter (·.1.startsWith ("/" ++ peer.localPeer ++ "/system/connection/"))
+  let keptChurn := snap2.filter (·.1.startsWith churnPfx)
+  let has (i : Nat) := keptChurn.any (·.1 == churnPfx ++ toString i)
   let hashes := [("system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello"),
                  ("system/protocol/connect/authenticate", typeHashOf "system/protocol/connect/authenticate"),
                  ("system/protocol/connect/session-proof", typeHashOf "system/protocol/connect/session-proof")]
@@ -7088,6 +7160,10 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
     ("S6 connection state is keyed by session: system/connection/{peer_id}/{session}, active while established",
       entries.length == 1 && active == some "active", true),
     ("S6 ... and updated on close", closed == some "closed", true),
+    ("S6 ... updated in place: the same path, now closed, not deleted", samePath, true),
+    (s!"S6 closed entries are bounded under churn: {EntityCore.Peer.maxClosedConnections} kept of 71 (got {allConn.length})",
+      allConn.length == EntityCore.Peer.maxClosedConnections, true),
+    ("S6 ... the newest are kept and the oldest evicted", has 69 && has 6 && !has 5 && !has 0, true),
     -- THIS PEER'S RENDER of 4.7's three connect types (no shared corpus carries them yet);
     -- diffed against the oracle's at the re-pin.
     ("S6 type hash: system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello" == HELLO_HASH, true),

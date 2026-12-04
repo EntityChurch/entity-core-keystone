@@ -118,15 +118,18 @@ extension Peer {
         // §4.6 step 1 — SESSION BINDING: an included proof whose role is "initiator", whose
         // peer_id is `authenticate.peer_id` and whose binding is this end's own `h`. Each hash
         // is recomputed from `{type, data}`, never read off the wire (§4.6 Hardening).
+        // "The included proof" (§4.6 step 1, §4.7 0.8.3.26) is read as EXACTLY ONE: zero or two-plus
+        // `session-proof` entities in `included` fail closed, 401 authentication_failed — a second
+        // proof is never skipped over to find a valid one.
         guard let h = session.binding else { return connectRefusal(requestID, 401, "authentication_failed") }
-        var proofHashes: [[UInt8]] = []
-        for (_, e) in env.included where e.type == "system/protocol/connect/session-proof" {
-            guard e.data.textAt("role") == "initiator", e.data.textAt("peer_id") == peerIDClaim,
-                  let b = e.data.bytesAt("binding"), b.elementsEqual(h),
-                  let ph = try? Entity(type: e.type, data: e.data).computeContentHash() else { continue }
-            proofHashes.append(ph)
+        let proofs = env.included.values.filter { $0.type == "system/protocol/connect/session-proof" }
+        guard proofs.count == 1, let e = proofs.first,
+              e.data.textAt("role") == "initiator", e.data.textAt("peer_id") == peerIDClaim,
+              let b = e.data.bytesAt("binding"), b.elementsEqual(h),
+              let ph = try? Entity(type: e.type, data: e.data).computeContentHash() else {
+            return connectRefusal(requestID, 401, "authentication_failed")
         }
-        guard !proofHashes.isEmpty else { return connectRefusal(requestID, 401, "authentication_failed") }
+        let proofHashes: [[UInt8]] = [ph]
         // §4.6 step 2 — PROOF OF POSSESSION: a signature in `included` over the proof's hash, whose
         // signer is the identity built from {public_key, key_type}, verifying under public_key.
         // Absent and invalid are both 401 authentication_failed.
@@ -153,7 +156,8 @@ extension Peer {
             session.remoteGrantIncluded = env.included
         }
         session.established = true
-        // Connection-time state is private: authenticate binds nothing in the tree.
+        // Connection-time state is private: the handler binds nothing in the tree. (The §3.13
+        // session entry is written by the session layer in `dispatch`, not under this handler.)
         return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: peerIDClaim)
     }
 

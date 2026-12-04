@@ -8,6 +8,7 @@ package peer
 //   S1 answer a non-authenticate first frame        → TestSessPreEstablishmentOnlyAuthenticate
 //   S2 admit what is pipelined behind a refusal     → TestSessRefusedAuthenticateIsAnsweredThenDrained
 //   S3 drop the not_session_author gate             → TestSessWhatASessionCarries
+//   S3b admit a non-connect EXECUTE with no author  → TestSessWhatASessionCarries
 //   S4 skip the audience gate                       → TestSessWhatASessionCarries
 //   S5 keep admitting while closing                 → TestSessShutdownDrains
 //   S6 count no pre-establishment bytes             → TestSessPreEstablishmentByteBound
@@ -211,7 +212,11 @@ func TestSessWhatASessionCarries(t *testing.T) {
 		{"author not the session's peer, foreign namespace", other, "/" + other.PeerID() + "/system/tree", full(other, L), false, 400, "invalid_request"},
 		{"author not the session's peer, audience another peer", other, tree, full(other, other.PeerID()), false, 400, "invalid_request"},
 		{"own author, bad signature", f.me, tree, full(f.me, L), true, 401, "authentication_failed"},
-		{"no author (non-connect)", f.me, tree, []execOpt{withCapability(cc.capability.Hash)}, false, 401, "authentication_failed"},
+		// §4.2a (0.8.3.26): no `author` and not system/protocol/connect → not_session_author,
+		// after the address gate; with `author` = the session's peer it proceeds (the control).
+		{"no author (non-connect), own namespace", f.me, tree, []execOpt{withCapability(cc.capability.Hash)}, false, 401, "not_session_author"},
+		{"no author (non-connect), foreign namespace", f.me, "/" + other.PeerID() + "/system/tree", []execOpt{withCapability(cc.capability.Hash)}, false, 400, "invalid_request"},
+		{"no author (non-connect), invalid path", f.me, "/foo/system/tree", []execOpt{withCapability(cc.capability.Hash)}, false, 400, "invalid_path"},
 	} {
 		a := send(r.by, r.uri, r.opts, r.forge)
 		if a.status != r.status || (r.code != "" && a.code != r.code) {

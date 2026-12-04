@@ -627,6 +627,106 @@ let s6 ~check =
          | None -> false)
      | None -> false)
 
+(* ── SA: the cohort's reading of three silent or conflicting spots ──────────
+
+     A1  exactly one session proof (§4.6 step 1, §4.7 "the included proof"): zero or
+         two-plus -> 401 authentication_failed on `authenticate`; the initiator ends
+         the session on such a first frame.
+     A2  §4.2a 0.8.3.26 governs: an established-session EXECUTE to a non-connect path
+         with no `author` is 401 not_session_author, after the address gate.
+     A3  §3.13 0.8.3.26: system/connection/{peer_id}/{session} written `active` on
+         establishment, updated to `closed` (not deleted); closed entries bounded. *)
+
+let sa ~check =
+  (* A1, in-process *)
+  let p = rd_peer () in
+  let two_proofs conn =
+    let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') in
+    Sess.proof_inc who ~binding:conn.Peer.binding @ inc [ stray; Identity.sign_entity who stray ]
+  in
+  let auth_with conn included =
+    sc (Sess.code_of (Peer.connect_handler p conn (Sess.connect_exec "authenticate" (Sess.auth_params who)) ~included))
+  in
+  let conn = Peer.new_conn () in
+  row ~check "SA A1 ANTECEDENT: one valid session proof establishes" (auth_with conn (Sess.proof_inc who ~binding:conn.Peer.binding)) "200";
+  let conn = Peer.new_conn () in
+  row ~check "SA A1 two session proofs, one valid" (auth_with conn (two_proofs conn)) "401 authentication_failed";
+  check "SA A1 ... and the session is not established" (not conn.Peer.established);
+  let conn = Peer.new_conn () in
+  row ~check "SA A1 zero session proofs"
+    (auth_with conn (List.filter (fun (_, (e : Model.entity)) -> e.Model.typ <> "system/protocol/connect/session-proof")
+                       (Sess.proof_inc who ~binding:conn.Peer.binding)))
+    "401 authentication_failed";
+  (* A1, the initiator's view of the responder's first frame *)
+  let b = String.make 32 'h' in
+  let v env = match Peer.verify_first_frame ~expect:who.Identity.peer_id ~binding:b env with Ok _ -> "ok" | Error _ -> "end" in
+  let good = frame_by who ~binding:b in
+  row ~check "SA A1 initiator ANTECEDENT: one responder proof" (v good) "ok";
+  let stray = Peer.session_proof ~role:"responder" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') in
+  row ~check "SA A1 initiator: two responder proofs, one valid -> the session ends"
+    (v { good with Model.included = good.Model.included @ inc [ stray; Identity.sign_entity who stray ] }) "end";
+  row ~check "SA A1 initiator: zero responder proofs -> the session ends"
+    (v { good with Model.included = List.filter (fun (_, (e : Model.entity)) -> e.Model.typ <> "system/protocol/connect/session-proof") good.Model.included })
+    "end";
+  (* A1 + A2 on the wire *)
+  let p, port = M1_rx.serve ~conformance:true () in
+  let c = Sess.connect ~port ~expect:p.Peer.local_peer in
+  let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') in
+  let env = { Model.root = Sess.connect_exec "authenticate" (Sess.auth_params who);
+              included = Sess.proof_inc who ~binding:(Session.binding c.Sess.s) @ inc [ stray; Identity.sign_entity who stray ] } in
+  row ~check "SA A1 wire: two proofs, one valid -> coded" (sc (Sess.rpc c env)) "401 authentication_failed";
+  check "SA A1 wire: ... then CLOSE" (Sess.next c = `Close);
+  Sess.close c;
+  let echo ?(author = true) ?(uri = "system/validate/echo") (by : Identity.t) =
+    let cap, capsig =
+      Peer.mint_token p ~grantee_hash:by.Identity.identity_hash ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ] ()
+    in
+    let fields =
+      [ (Cbor.Text "request_id", Cbor.Text "sa"); (Cbor.Text "uri", Cbor.Text uri); (Cbor.Text "operation", Cbor.Text "echo");
+        (Cbor.Text "params", Model.to_cbor (Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "v", Cbor.Uint 1L) ])));
+        (Cbor.Text "audience", Cbor.Text p.Peer.local_peer); (Cbor.Text "capability", Cbor.Bytes cap.Model.hash) ]
+      @ if author then [ (Cbor.Text "author", Cbor.Bytes by.Identity.identity_hash) ] else []
+    in
+    let exec = Model.make ~typ:"system/protocol/execute" (Cbor.Map fields) in
+    { Model.root = exec;
+      included = inc [ cap; capsig; p.Peer.identity.Identity.peer_entity; by.Identity.peer_entity; Identity.sign_entity by exec ] }
+  in
+  let c = M1_rx.dial ~who port in
+  row ~check "SA A2 ANTECEDENT: author = the session's peer proceeds" (sc (Sess.rpc c (echo who))) "200";
+  row ~check "SA A2 no author, own namespace" (sc (Sess.rpc c (echo ~author:false who))) "401 not_session_author";
+  row ~check "SA A2 no author, a foreign namespace: the address answers first"
+    (sc (Sess.rpc c (echo ~author:false ~uri:("/" ^ other.Identity.peer_id ^ "/app/x") who))) "400 invalid_request";
+  row ~check "SA A2 no author, an invalid path: the address answers first"
+    (sc (Sess.rpc c (echo ~author:false ~uri:"/foo/app/x" who))) "400 invalid_path";
+  row ~check "SA A2 no author on the connect path is still connect's (renew)"
+    (sc (Sess.rpc c { Model.root = Sess.connect_exec ~rid:"renew" "renew" Wire.empty_params; included = [] })) "200";
+  Sess.close c;
+  (* A3 *)
+  let q = rd_peer () in
+  let conn = establish q who in
+  let at sid = "/" ^ q.Peer.local_peer ^ "/system/connection/" ^ who.Identity.peer_id ^ "/" ^ sid in
+  let status sid = Option.bind (Store.get_at q.Peer.store ~path:(at sid)) (fun e -> Model.text_field e "status") in
+  Peer.record_connection q conn ~session:"sa-0" ~address:"x" ~status:"active";
+  row ~check "SA A3 on establishment the entry is active" (Option.value ~default:"absent" (status "sa-0")) "active";
+  check "SA A3 ... typed system/connection"
+    (match Store.get_at q.Peer.store ~path:(at "sa-0") with Some e -> e.Model.typ = "system/connection" | None -> false);
+  Peer.record_connection q conn ~session:"sa-0" ~address:"x" ~status:"closed";
+  row ~check "SA A3 after close the same path reads closed (updated, not deleted)" (Option.value ~default:"absent" (status "sa-0")) "closed";
+  Peer.record_connection q conn ~session:"sa-live" ~address:"x" ~status:"active";
+  let churn = Peer.max_closed_connections + 36 in
+  for k = 1 to churn do
+    let sid = Printf.sprintf "sa-%d" k in
+    Peer.record_connection q conn ~session:sid ~address:"x" ~status:"active";
+    Peer.record_connection q conn ~session:sid ~address:"x" ~status:"closed"
+  done;
+  let entries = Store.listing q.Peer.store ~prefix:("/" ^ q.Peer.local_peer ^ "/system/connection/" ^ who.Identity.peer_id ^ "/") in
+  let closed = List.filter (fun (sid, _, _) -> status sid = Some "closed") entries in
+  check (Printf.sprintf "SA A3 under churn the closed entries are bounded at %d" Peer.max_closed_connections)
+    (List.length closed = Peer.max_closed_connections);
+  check "SA A3 ... the newest closed entry is kept" (status (Printf.sprintf "sa-%d" churn) = Some "closed");
+  check "SA A3 ... the oldest closed entries are the ones dropped" (status "sa-0" = None && status "sa-1" = None);
+  check "SA A3 ... an active entry is never dropped by the bound" (status "sa-live" = Some "active")
+
 let run ~check =
   s0 ~check;
   s1 ~check;
@@ -634,4 +734,5 @@ let run ~check =
   s3 ~check;
   s456 ~check;
   s5 ~check;
-  s6 ~check
+  s6 ~check;
+  sa ~check

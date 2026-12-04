@@ -85,6 +85,20 @@ public final class Socket: @unchecked Sendable {
         return true
     }
 
+    /// The remote's `host:port` (IPv4), or "" where the transport has none (a socket pair).
+    func peerAddress() -> String {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let r = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &len) }
+        }
+        guard r == 0, addr.sin_family == sa_family_t(AF_INET) else { return "" }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var a = addr.sin_addr
+        guard inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return "" }
+        return String(cString: buf) + ":" + String(UInt16(bigEndian: addr.sin_port))
+    }
+
     func close() {
         lock.withLock {
             if !closed { closed = true; shutdown(fd, Int32(SHUT_RDWR)); Glibc.close(fd) }

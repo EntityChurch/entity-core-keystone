@@ -264,7 +264,19 @@
 #         Not caught, and not observable: the responder's own M1-length check removed (the
 #         codec refuses the M1 too, so the wire answer — close, no byte — is the same).
 #         PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1511}"
+#   1519 = + 8, the M1 session alignment (core 0.8.3.26): S2 +2 (§4.7 a responder first
+#         frame with zero, or two with one valid, session-proofs is refused) · S4 +3 (§4.2a
+#         no `author` at a non-connect path -> 401 not_session_author; foreign namespace 400
+#         and invalid path 400 still answer first) · S6 +3 (§3.13 the entry is updated in
+#         place to closed; closed entries bounded at maxClosedConnections = 64, oldest out).
+#   1522 = + 3, §4.0 (3) close — both directions (core 0.8.3.26, found by the candidate
+#         oracle's session_close_answers_admitted_then_closes): S5 +3 — an EXECUTE read
+#         before the other end's CLOSE (one burst, the task pool held so the reader reaches
+#         the CLOSE first) is answered 200, x3; then our own CLOSE, x3; twin: our own close
+#         initiated first -> 503 session_closing. RED first: 1521 · 1 fail of 1522 (all three
+#         answered 503 session_closing: runEstablished set conn.closing at the peer's CLOSE).
+#         PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1522}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

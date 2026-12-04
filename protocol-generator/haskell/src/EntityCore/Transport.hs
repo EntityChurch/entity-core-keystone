@@ -535,6 +535,9 @@ dialSession peer host port target = do
               writeIORef (connPeerGrant conn) result
               session <- nextSessionId peer
               recordConnection peer conn session (T.pack host <> ":" <> T.pack (show port)) True
+              -- §3.13 0.8.3.26: "Updated on close or failure" — the initiator's
+              -- entry goes to "closed" when the session ends, however it ends.
+              _ <- forkIO (atomically (readTVar (ioEnded cio) >>= check) >> recordConnection peer conn session "" False)
               pure (Right (Dialed conn (ConnIOHandle cio) remote ((\g -> (g, envIncluded env)) <$> result)))
           | otherwise -> do
               beginClose cio

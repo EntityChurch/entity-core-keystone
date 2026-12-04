@@ -28,6 +28,17 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 398 -> 408 (2026-10-13, M1 session alignment — three cohort readings of 0.8.3.26):
+# +10 SessionAlignTests. A1 exactly one session proof (§4.6 step 1, §4.7): two proofs, one valid
+# -> 401 authentication_failed; zero -> 401; one -> established; the initiator refuses a first
+# frame with two or zero. A2 §4.2a governs a no-author non-connect EXECUTE: 401
+# not_session_author after the address gate (foreign -> 400 invalid_request, bad path -> 400
+# invalid_path); author = session peer proceeds. A3 §3.13 system/connection/{peer_id}/{session}
+# written active at establishment (responder and initiator), updated to closed (not unbound),
+# closed entries bounded at Peer.maxClosedConnections = 64. Red first: 5 tests, 12 failures
+# (A1 two-proof, A2 no-author, A3 x3); 5 green from the start (zero proof, one proof, initiator
+# first frame, address-first, author proceeds). Changed in place: Rev11 F3 and Rev12 X1's
+# "nothing about W is bound" set aside the §3.13 session entry.
 # RAISED 355 -> 398 (2026-10-13, core 0.8.3.26 §4: the encrypted session replaces the plaintext
 # connection). +40 NEW: SessionKATTests 5 (session-vectors.json replayed from both roles, 37/37
 # fields), SessionLayerTests 17 (offer, flights, retry, malformed flight 1, aborts, lengths,
@@ -229,7 +240,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-398}"
+FLOOR="${SWIFT_TEST_FLOOR:-408}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -874,8 +874,12 @@ let () =
      1624 = 1499 + 122 + 5 - 2 (2026-10-13, core 0.8.3.26 section 4, the encrypted session):
      test/m1_session.ml 122; R-f′ 33 -> 38; the 8 plaintext framing rows -> 6 at the
      session's frame boundary. See run-s2.sh.
+     1645 = 1624 + 21 (2026-10-13, the cohort's session alignment; test/m1_session.ml SA):
+     A1 9 (exactly one session proof, both ends), A2 5 (no author off the connect path
+     is 401 not_session_author, §4.2a), A3 7 (§3.13 active -> closed, bounded at 64).
+     Red first: "selftest: 3 of 1645 FAILED".
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1624 in
+  let floor = 1645 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

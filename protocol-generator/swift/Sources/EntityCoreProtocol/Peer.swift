@@ -36,6 +36,13 @@ final class Session: @unchecked Sendable {
     /// entities its token rides with.
     var remoteGrantToken: [UInt8]?
     var remoteGrantIncluded: [HashKey: Entity] = [:]
+    /// The transport's remote address (`host:port`; empty where the transport has none).
+    var address = ""
+    /// §3.13: the session's `system/connection` entry once established, and when it was.
+    var connectionPath: String?
+    var establishedAt: UInt64 = 0
+    /// The session ended (close or failure) — its entry is `closed`.
+    var ended = false
 }
 
 /// The outbound-dispatch closure a handler uses to originate an EXECUTE over the
@@ -308,19 +315,73 @@ public actor Peer {
 
     // MARK: - Session lifecycle
 
+    /// §3.13 connection state: how many `closed` `system/connection` entries are kept (the
+    /// newest); past it the oldest closed entry is unbound. An `active` entry is never evicted.
+    public static let maxClosedConnections = 64
+    /// Paths of the `closed` entries, oldest first.
+    private var closedConnections: [String] = []
+
+    /// §3.13 0.8.3.26: on establishment write `system/connection/{peer_id}/{session}` through the
+    /// emit pathway (`Store.bind`), `status: "active"`. `{session}` is this peer's local
+    /// identifier for the session: the hex of its binding `h` (§4.0), unique per session.
+    func recordEstablished(_ s: Session) async {
+        guard s.connectionPath == nil, let rp = s.remotePeerID, let h = s.binding else { return }
+        let path = "/" + localPeerID + "/system/connection/" + rp + "/" + Hex.encode(h)
+        s.connectionPath = path
+        s.establishedAt = nowMillis()
+        await writeConnection(s, status: "active")
+        // A close that ran while the write was in flight wins (§3.13 "updated on close").
+        if s.ended { await writeConnection(s, status: "closed") }
+    }
+
+    private func writeConnection(_ s: Session, status: String) async {
+        guard let path = s.connectionPath, let rp = s.remotePeerID,
+              let e = try? Model.make(type: "system/connection", fields: [
+                  ("peer_id", .text(rp)),
+                  ("transport", .text("tcp")),
+                  ("address", .text(s.address)),
+                  ("status", .text(status)),
+                  ("established_at", .uint(s.establishedAt)),
+                  ("parameters", .textMap([
+                      ("protocol_version", .text("entity-core/1.0")),
+                      ("hash_format", .text("ecfv1-sha256")),
+                      ("suite", .text(SessionSuite.name)),
+                  ])),
+              ]) else { return }
+        await store.bind(path: path, e.entity)
+    }
+
+    /// §3.13 0.8.3.26: on close or failure the entry is UPDATED to `status: "closed"` (not
+    /// unbound); the closed entries are bounded at `maxClosedConnections`, the oldest evicted.
+    private func recordEnded(_ s: Session) async {
+        guard !s.ended else { return }
+        s.ended = true
+        guard let path = s.connectionPath else { return }
+        await writeConnection(s, status: "closed")
+        closedConnections.append(path)
+        while closedConnections.count > Peer.maxClosedConnections {
+            await store.unbind(path: closedConnections.removeFirst())
+        }
+    }
+
     /// The session's state, created on first use. A session no key exchange opened has no
     /// binding and cannot establish.
     func session(_ id: Int) -> Session {
         if let s = sessions[id] { return s }
         let s = Session(); sessions[id] = s; return s
     }
-    func dropSession(_ id: Int) { sessions.removeValue(forKey: id) }
+    func dropSession(_ id: Int) async {
+        guard let s = sessions.removeValue(forKey: id) else { return }
+        await recordEnded(s)
+    }
 
-    /// A key exchange completed on session `id` with binding `h` (§4.0).
-    func openSession(_ id: Int, binding: [UInt8], role: Connection.Role) {
+    /// A key exchange completed on session `id` with binding `h` (§4.0), over a transport whose
+    /// remote is `address`.
+    func openSession(_ id: Int, binding: [UInt8], role: Connection.Role, address: String = "") {
         let s = Session()
         s.binding = binding
         s.role = role
+        s.address = address
         sessions[id] = s
     }
 
@@ -329,12 +390,13 @@ public actor Peer {
     /// The INITIATOR's half of establishment: its `authenticate` answered 200, after it had
     /// authenticated the responder from the first frame (§4.7). From here an EXECUTE the
     /// responder sends on the session is served like any other (§4.1 symmetry).
-    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8]) {
+    func establishInitiatorSession(_ id: Int, remotePeerID: String, remoteIdentityHash: [UInt8]) async {
         let s = session(id)
         s.role = .initiator
         s.established = true
         s.remotePeerID = remotePeerID
         s.remoteIdentityHash = remoteIdentityHash
+        await recordEstablished(s)
     }
 
     /// A fresh session id for an initiator session. Negative, so it can never collide with a
@@ -414,6 +476,9 @@ public actor Peer {
         let response = await dispatchInner(env, connID: connID, outbound: outbound)
         let included = pendingIncluded
         pendingIncluded = []
+        // §3.13: a session that just established gets its `system/connection` entry, written
+        // before the response goes out.
+        if sess.established, sess.connectionPath == nil { await recordEstablished(sess) }
         return DispatchResult(response: response, included: included)
     }
 
@@ -482,13 +547,14 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
 
-        // §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored. An
-        // `author` that is not the session's peer is 401 not_session_author — after the address
-        // gate, before the signature check (§4.7's address table).
-        if let author = root.data.mapValue("author") {
-            guard let mine = sess.remoteIdentityHash, case let .bytes(a) = author, a.elementsEqual(mine) else {
-                return (try? errorResponse(requestID: reqID, status: 401, code: "not_session_author")) ?? fallbackError()
-            }
+        // §4.2a 0.8.3.26 [MUST]: an EXECUTE on a session has no `author` and targets
+        // system/protocol/connect, or has `author` equal to the session's peer; otherwise 401
+        // not_session_author — after the address gate, before the signature check (§4.7's
+        // address table). §4.2a governs the no-author arm too (§6.5's tree names only the
+        // author-present arm): a non-connect EXECUTE with no `author` is not_session_author.
+        guard let author = root.data.mapValue("author"), let mine = sess.remoteIdentityHash,
+              case let .bytes(a) = author, a.elementsEqual(mine) else {
+            return (try? errorResponse(requestID: reqID, status: 401, code: "not_session_author")) ?? fallbackError()
         }
 
         // Any other path requires auth (§4.2): reject missing author/capability 403.

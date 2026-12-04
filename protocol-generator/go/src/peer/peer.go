@@ -720,7 +720,10 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored.
 	// An `author` that is not the session's peer is 401 not_session_author — after the
 	// address gate, before the signature check (§4.7's address table, §6.5).
-	if c.onSession && hasAuthor && !bytesEqual(author, c.remotePeer.Hash) {
+	// An EXECUTE with NO `author` is admitted only to system/protocol/connect (handled
+	// above); any other path is 401 not_session_author too (§4.2a 0.8.3.26 governs where
+	// §6.5's tree names only the author-present arm).
+	if c.onSession && (!hasAuthor || !bytesEqual(author, c.remotePeer.Hash)) {
 		return errOutcome(401, "not_session_author", "")
 	}
 	// §4.2's third pre-authorization rule, pointed at from §4.7's 0.8.2.5 note: a

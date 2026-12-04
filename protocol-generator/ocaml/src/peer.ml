@@ -52,6 +52,7 @@ type t = {
   open_grants : bool;      (* --debug-open-grants: mint a wide admin cap (§ test harness) *)
   conformance : bool;      (* --validate: register the system/validate/* conformance handlers (§7a) *)
   handshakes : limiter;    (* §4.10(h) *)
+  closed_log : string Queue.t * Mutex.t;  (* §3.13: closed connection paths, oldest first *)
 }
 
 (* An in-process session has no key exchange; its binding is a fixed test value. The
@@ -643,7 +644,12 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
 
 (* §3.13 (0.8.3.26): connection state is keyed by session --
    system/connection/{peer_id}/{session}, written on establishment and updated on
-   close. [session] is this peer's local identifier for the session. *)
+   close or failure -- updated to `closed`, not deleted. [session] is this peer's local
+   identifier for the session. §3.13 sets no retention, so closed entries are BOUNDED:
+   the newest [max_closed_connections] are kept and the oldest closed entry is unbound
+   past it. An `active` entry is never dropped by the bound. *)
+let max_closed_connections = 64
+
 let record_connection (t : t) (conn : conn) ~(session : string) ~(address : string) ~(status : string) : unit =
   match conn.remote_peer_id with
   | None -> ()
@@ -668,7 +674,27 @@ let record_connection (t : t) (conn : conn) ~(session : string) ~(address : stri
                     (Cbor.Text "hash_format", Cbor.Text floor_format);
                     (Cbor.Text "suite", Cbor.Text Session.suite) ]) ])
       in
-      Store.bind t.store ~path e
+      Store.bind t.store ~path e;
+      if String.equal status "closed" then begin
+        let q, mu = t.closed_log in
+        Mutex.lock mu;
+        let drop =
+          Fun.protect ~finally:(fun () -> Mutex.unlock mu) (fun () ->
+              let q' = Queue.create () in
+              Queue.iter (fun p -> if not (String.equal p path) then Queue.push p q') q;
+              Queue.clear q;
+              Queue.transfer q' q;
+              Queue.push path q;
+              let rec pop acc = if Queue.length q > max_closed_connections then pop (Queue.pop q :: acc) else acc in
+              pop [])
+        in
+        List.iter
+          (fun old ->
+            match Option.bind (Store.get_at t.store ~path:old) (fun e -> Model.text_field e "status") with
+            | Some "closed" -> Store.unbind t.store ~path:old
+            | _ -> ())
+          drop
+      end
 
 (* ── tree handler (§6.3) ──────────────────────────────────────────────────── *)
 
@@ -2096,12 +2122,15 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            reach [dispatch]. PLANT R8p (drop this arm) -> the R8 rows. *)
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
-        (* §4.2a (0.8.3.26): a session carries only frames its authenticated peer
-           authored -- after the address gate, before the signature check. *)
+        (* §4.2a 0.8.3.26 [MUST]: "An EXECUTE on a session has no `author` and targets
+           system/protocol/connect, or has `author` equal to the session's peer.
+           Otherwise it is 401 not_session_author, after the address gate and before
+           the signature check." The connect path never reaches here, so an absent
+           author is refused too; §6.5's tree names only the present-and-foreign arm,
+           and §4.2a governs. *)
         else if (match Model.field exec "author" with
                  | Some (Cbor.Bytes a) -> remote_hash conn <> Some a
-                 | Some _ -> true
-                 | None -> false) then
+                 | Some _ | None -> true) then
           err 401 "not_session_author" ~message:"author is not the session's peer"
         else
         (* S-5's pinned order: chain, scope and expiry (403) -> revocation of every link
@@ -2249,7 +2278,8 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
   let local_peer = identity.peer_id in
   let t =
     { identity; store; local_peer; open_grants; conformance;
-      handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second } }
+      handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second };
+      closed_log = (Queue.create (), Mutex.create ()) }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;

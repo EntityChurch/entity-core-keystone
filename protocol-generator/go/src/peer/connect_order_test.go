@@ -15,6 +15,7 @@ package peer
 //   F5 protocols before structure (swap 4/5)               → TestRfStructureBeforeProtocols
 //   F6 the proof's binding not compared with h             → TestRfSessionBinding
 //   F7 key types after the proof (the pre-0.8.3.26 order)  → TestRfKeyTypesBeforeProof
+//   F8 take the first valid of several proofs              → TestRfExactlyOneSessionProof
 
 import (
 	"testing"
@@ -250,6 +251,39 @@ func TestRfSessionBinding(t *testing.T) {
 	a, _ := f.authWith(true, nil)
 	s, c := f.run("authenticate", a, proofIncluded(f.me, f.me.PeerID(), "initiator", nil))
 	f.want("no session (no binding)", s, c, 401, "authentication_failed")
+}
+
+// §4.6 step 1 and §4.7 (0.8.3.26) speak of "the included proof": exactly one. An
+// `authenticate` whose `included` carries two session-proofs — even when one of them is
+// valid — is 401 authentication_failed and establishes nothing (fail closed); one valid
+// proof alone establishes (the admit twin). Zero is TestRfSessionBinding's "no proof".
+func TestRfExactlyOneSessionProof(t *testing.T) {
+	for name, second := range map[string]func(f *rfFixture) Included{
+		"a valid proof and one binding another h": func(f *rfFixture) Included {
+			return proofIncluded(f.me, f.me.PeerID(), "initiator", randomBytes(32))
+		},
+		"a valid proof and one with role responder": func(f *rfFixture) Included {
+			return proofIncluded(f.me, f.me.PeerID(), "responder", f.c.binding)
+		},
+	} {
+		f := newRF(t)
+		a, inc := f.authWith(true, nil)
+		for _, e := range second(f) {
+			inc.Add(e)
+		}
+		s, c := f.run("authenticate", a, inc)
+		f.want(name, s, c, 401, "authentication_failed")
+		if f.c.established {
+			t.Errorf("%s: the session was established", name)
+		}
+	}
+	f := newRF(t)
+	a, inc := f.authWith(true, nil)
+	s, c := f.run("authenticate", a, inc)
+	f.want("exactly one valid proof", s, c, 200, "")
+	if !f.c.established {
+		t.Error("exactly one valid proof: the session was not established")
+	}
 }
 
 // §4.6 step 2: absent and invalid signatures are one answer.

@@ -148,7 +148,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        rewritten for authenticate/renew (connect_order_test.go), and S0's two
 #        empty-own-grant rows. Deleted with the plaintext connection: the hello-request,
 #        nonce and half-open rows.
-FLOOR="${GO_TEST_FLOOR:-272}"
+#  274 = M1 session alignment (273 at that tip — the floor was not raised with it): + one
+#        §4.6 step 1 / §4.7 test (connect_order_test.go TestRfExactlyOneSessionProof:
+#        two session-proofs, one valid → 401). Rows, not tests: the initiator's zero/two
+#        proofs (first_frame_test.go), §4.2a's no-author non-connect EXECUTE → 401
+#        not_session_author after the address gate (session_peer_test.go, inverted from
+#        authentication_failed in place).
+FLOOR="${GO_TEST_FLOOR:-274}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

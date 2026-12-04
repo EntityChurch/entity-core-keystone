@@ -194,7 +194,8 @@ def answerExecute (peer : Peer) (conn : Conn) (cio : ConnIO) (env : Envelope) : 
 /-- §3.13 (0.8.3.26): connection state is keyed by session —
 `system/connection/{peer_id}/{session}`, `{session}` this peer's local identifier for
 the session (the first 8 bytes of its binding, hex). Written at establishment and
-updated on close. -/
+updated to `closed` on close or failure; the newest `maxClosedConnections` closed entries
+are kept. -/
 def connectionPath (peer : Peer) (remotePeerId : String) (h : ByteArray) : String :=
   "/" ++ peer.localPeer ++ "/system/connection/" ++ remotePeerId ++ "/" ++ hex (h.extract 0 8)
 
@@ -210,7 +211,10 @@ def recordConnection (peer : Peer) (conn : Conn) (fd : UInt32) (status : String)
            (.text "parameters", .map [(.text "protocol_version", .text "entity-core/1.0"),
                                       (.text "hash_format", .text "ecfv1-sha256"),
                                       (.text "suite", .text EntityCore.Session.suiteName)])])
-  try EntityCore.Store.bind peer.store (connectionPath peer rid h) e catch _ => pure ()
+  let path := connectionPath peer rid h
+  try EntityCore.Store.bind peer.store path e catch _ => pure ()
+  -- §3.13 0.8.3.26: updated (not deleted) on close; the closed entries are bounded.
+  if status == "closed" then EntityCore.Peer.retainClosedConnection peer path
 
 /-- Run an established session to its end and close it (§4.0 Close (3)–(4)). -/
 def runEstablished (peer : Peer) (conn : Conn) (cio : ConnIO) (establishedAt : UInt64) : IO Unit := do
@@ -220,8 +224,13 @@ def runEstablished (peer : Peer) (conn : Conn) (cio : ConnIO) (establishedAt : U
   | .peerClosed =>
     -- (3): our outstanding requests were not admitted; answer what we admitted, then
     -- our own CLOSE. The transport ends after both CLOSEs.
+    -- `conn.closing` is NOT set here: it means "THIS end intends to close" (§4.0 (1)) and
+    -- dispatch refuses on it with 503 session_closing. Every EXECUTE the reader read
+    -- before their CLOSE was admitted, and its dispatch task may not have run yet — set
+    -- here, it refused those admitted requests (the oracle's
+    -- session_close_answers_admitted_then_closes, 2026-10-13). Nothing is read after
+    -- their CLOSE, so there is no later EXECUTE for the flag to refuse.
     failPending cio .notAdmitted
-    conn.closing.set true
     closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
   | .weClose =>
     conn.closing.set true

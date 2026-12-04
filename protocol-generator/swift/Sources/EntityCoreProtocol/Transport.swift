@@ -482,7 +482,7 @@ public actor Server {
             deadline.cancel()
             return
         }
-        await peer.openSession(id, binding: channel.binding, role: .responder)
+        await peer.openSession(id, binding: channel.binding, role: .responder, address: sock.peerAddress())
         // §4.1: immediately after M2, the responder's first frame.
         guard let first = try? await peer.responderFirstFrame(binding: channel.binding),
               channel.writeFrame(first) else {

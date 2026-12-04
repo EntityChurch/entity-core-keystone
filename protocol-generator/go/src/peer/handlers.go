@@ -201,24 +201,31 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	)
 }
 
-// initiatorProof finds §4.6 step 1's proof in `included`: a session-proof whose role is
-// "initiator", whose peer_id is the claimed one and whose binding is this session's h.
-// A proof is valid only under its own session's keys (§4.6), so a session with no
-// binding (an in-process dispatch) has none.
+// initiatorProof finds §4.6 step 1's proof in `included`: "the included proof" (§4.6
+// step 1, §4.7 0.8.3.26) is exactly one session-proof — zero or two-plus fail closed,
+// even when one of several would pass — and it must have role "initiator", the claimed
+// peer_id and this session's h as its binding. A proof is valid only under its own
+// session's keys (§4.6), so a session with no binding (an in-process dispatch) has none.
 func initiatorProof(included Included, claimed string, h []byte) (Entity, bool) {
 	if len(h) == 0 {
 		return Entity{}, false
 	}
+	var proof Entity
+	n := 0
 	for _, e := range included {
-		if e.Type != "system/protocol/connect/session-proof" {
-			continue
+		if e.Type == "system/protocol/connect/session-proof" {
+			proof = e
+			n++
 		}
-		role, _ := e.Text("role")
-		pid, _ := e.Text("peer_id")
-		b, _ := e.Bytes("binding")
-		if role == "initiator" && pid == claimed && bytesEqual(b, h) {
-			return e, true
-		}
+	}
+	if n != 1 {
+		return Entity{}, false
+	}
+	role, _ := proof.Text("role")
+	pid, _ := proof.Text("peer_id")
+	b, _ := proof.Bytes("binding")
+	if role == "initiator" && pid == claimed && bytesEqual(b, h) {
+		return proof, true
 	}
 	return Entity{}, false
 }

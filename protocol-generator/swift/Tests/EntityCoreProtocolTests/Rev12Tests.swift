@@ -202,7 +202,10 @@ final class Rev12Tests: XCTestCase {
         XCTAssertTrue(alive, "no session ends because of a key's revocation")
         let afterRaw = try await rawGet(peer, as: w, conn: 320, token: tok, rid: "r12-x1a")
         XCTAssertTrue(served(afterRaw.status), "W's session still serves W (got \(afterRaw.code ?? ""))")
-        let bindings = await peer.store.allBindings()
+        // The §3.13 0.8.3.26 session entry `system/connection/{W}/{session}` aside (it describes
+        // the session, not W's key).
+        let session = "/" + local.peerID + "/system/connection/" + w.peerID + "/"
+        let bindings = await peer.store.allBindings().filter { !$0.path.hasPrefix(session) }
         let hexW = Hex.encode(w.identityHash)
         XCTAssertFalse(bindings.contains { $0.path.contains(hexW) || $0.path.contains(w.peerID) }, "nothing about W is bound")
         // An authenticate carrying W's own revocation.

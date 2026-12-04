@@ -40,6 +40,8 @@ structure Limits where
   preAuth : Std.Mutex Nat
   /-- (f): the deadline in ms from accept to a verified `authenticate` (declared 10 s). -/
   authDeadlineMs : IO.Ref Nat
+  /-- §3.13: the closed `system/connection` paths kept, oldest first. -/
+  closedConns : Std.Mutex (Array String)
 
 def maxPreAuthSessions : Nat := 128
 def preAuthDeadlineMs : Nat := 10000
@@ -48,7 +50,7 @@ def maxHandshakesPerSecond : Nat := 500
 
 def Limits.new : IO Limits := do
   pure { hsWindow := ← Std.Mutex.new (0, 0), preAuth := ← Std.Mutex.new 0,
-         authDeadlineMs := ← IO.mkRef preAuthDeadlineMs }
+         authDeadlineMs := ← IO.mkRef preAuthDeadlineMs, closedConns := ← Std.Mutex.new #[] }
 
 /-- Take one handshake from §4.10(h)'s per-second budget; `false` past it. -/
 def Limits.takeHandshake (l : Limits) (now : UInt64) : IO Bool :=
@@ -76,6 +78,21 @@ structure Peer where
   openGrants : Bool
   conformance : Bool
   limits : Limits
+
+/-- §3.13 0.8.3.26: connection state is updated, not deleted, on close; the closed
+entries this peer keeps are bounded — the newest 64, oldest evicted first. -/
+def maxClosedConnections : Nat := 64
+
+/-- Note `path` as a closed `system/connection` entry and unbind the oldest closed ones
+past `maxClosedConnections` (§3.13 0.8.3.26). -/
+def retainClosedConnection (peer : Peer) (path : String) : IO Unit := do
+  let evicted ← peer.limits.closedConns.atomically (modifyGet fun q =>
+    let q := (q.filter (· != path)).push path
+    if q.size > maxClosedConnections then
+      let k := q.size - maxClosedConnections
+      ((q.extract 0 k).toList, q.extract k q.size)
+    else ([], q))
+  for p in evicted do EntityCore.Store.unbind peer.store p
 
 /-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
 per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
@@ -2195,11 +2212,12 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         if !audienceOk then
           pure (err 400 "invalid_request" (some "audience is not this peer"))
         else
-        -- §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored.
-        -- `author` present and not the session's peer → 401 not_session_author, after the
-        -- address gate and before the signature check (§5.2).
+        -- §4.2a 0.8.3.26: an EXECUTE on a session has no `author` and targets
+        -- system/protocol/connect, or has `author` equal to the session's peer; otherwise
+        -- 401 not_session_author, after the address gate and before the signature check
+        -- (§5.2). The connect path was answered above, so here no `author` is refused too.
         let sessionPeerOk ← match bytesField exec "author", field exec "author" with
-          | _, none => pure true
+          | _, none => pure false
           | some a, _ => do
             match ← conn.remotePeer.get with
             | some rp => pure (baEq a rp.hash)
