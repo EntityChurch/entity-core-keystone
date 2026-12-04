@@ -607,3 +607,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement:** `ffi-generator/c-abi/run-ffi-gate.sh` stage 6 re-derives `conformance/session-vectors-draft.json`
   from both builds field by field (control run: one moved byte in `k2` → 41/1, red); a provider re-pin that changes
   either fact turns it red. That gate needs the network for the Rust crate closure and is NOT in `make lint`.
+  **Revision 14 (2026-10-12):** the transport moved to plaintext `type ‖ body` with no REKEY/padding/key limit; the
+  set is now 60 fields, and **Go's independent `nnhfs-vectors-go.json` equals C and Rust on every handshake,
+  `retry_k1` and transport field** (plus a raw ChaCha20-Poly1305 recomputation of the 7 rows). The handshake bytes
+  have not moved since revision 3 — a transport-only revision that changes `m1`…`k2` is a bug in the change.

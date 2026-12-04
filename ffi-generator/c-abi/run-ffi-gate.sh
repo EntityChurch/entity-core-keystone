@@ -67,7 +67,10 @@ RIMG=localhost/entity-core-keystone/cargo:latest
 FLOOR_REGRESSION="${FLOOR_REGRESSION:-12}"
 FLOOR_CORPUS="${FLOOR_CORPUS:-71}"
 FLOOR_DIFFERENTIAL="${FLOOR_DIFFERENTIAL:-101}"
-FLOOR_SESSION_FIELDS="${FLOOR_SESSION_FIELDS:-62}"
+# 60, not 62, since the revision-14 schema (2026-10-12): the set lost key_limit (3) and
+# every row's pad (8) and gained retry_k1 (7) and six negatives — a different set, not a
+# smaller check. A floor moves only with the schema it counts.
+FLOOR_SESSION_FIELDS="${FLOOR_SESSION_FIELDS:-60}"
 
 fail=0
 stage() { printf '\n\033[1m── [%s] %s\033[0m\n' "$1" "$2"; }
@@ -163,9 +166,10 @@ printf '  leak records: %s\n' "$NLEAK"
 
 stage 6 "session vectors, §4.7 DRAFT — each impl vs conformance/session-vectors-draft.json (floor: $FLOOR_SESSION_FIELDS fields)"
 # Two independently written implementations produced this file and agreed on every
-# field (2026-10-06). The stage re-derives it from each, so a provider re-pin or an
-# edit that moves one byte of the handshake, the Split keys or a transport record turns
-# it red. It is still a MUTUAL check until the Go reference's vectors agree (§4.7).
+# field (2026-10-06; revision-14 transport 2026-10-12). The stage re-derives it from
+# each, so a provider re-pin or an edit that moves one byte of the handshake, the Split
+# keys or a transport record turns it red. Go's independent vectors agree on every
+# handshake, retry_k1 and transport field (2026-10-12); the negative codes are ours alone.
 VEC="$ROOT/output/scratch/session-vectors"
 mkdir -p "$VEC"
 podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z "$CIMG" \

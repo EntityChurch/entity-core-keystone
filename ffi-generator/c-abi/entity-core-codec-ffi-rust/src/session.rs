@@ -3,14 +3,13 @@
 //! Suite: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`.
 //!
 //! Derived from: Noise Protocol Framework rev 34 (§5 CipherState / SymmetricState /
-//! HandshakeState, §11.3 Rekey, §12.3 ChaChaPoly nonce), `noise_hfs.md` rev 1 (the `e1` /
-//! `ekem1` tokens), the keystone pinning in `ENTITY-CODEC-C-ABI-V1.md` §4.7 (`e1` →
+//! HandshakeState, §12.3 ChaChaPoly nonce), `noise_hfs.md` rev 1 (the `e1` / `ekem1`
+//! tokens), the keystone pinning in `ENTITY-CODEC-C-ABI-V1.md` §4.7 (`e1` →
 //! EncryptAndHash(ek), which with no key is MixHash(ek); `ekem1` → EncryptAndHash(ct) THEN
-//! MixKey(ss)), and the core proposal post-0.8.3.25 rev 4 S-1 (transport record format;
-//! rekey is SIGNALLED: sealing a REKEY (0x03) runs Rekey() on the send state right after
-//! encrypting it, opening one runs Rekey() on the receive state after decrypting it; the
-//! nonce continues; a key protects at most 2^16 messages, the last of which is a REKEY;
-//! a CLOSE ends its direction). There is no automatic and no bare Rekey().
+//! MixKey(ss)), and the core proposal post-0.8.3.25 rev 14 S-1 (transport: plaintext =
+//! type (1 byte) ‖ body, associated data empty, nonce = messages in that direction; types
+//! DATA 0x01 and CLOSE 0x02 only; a CLOSE carries no body and ends its direction). There
+//! is no Rekey(), no padding and no per-key message limit (revision 4's REKEY is gone).
 //!
 //! The prototypes are exactly those of `spec/entitycore_session_draft.h`. The two
 //! `EC_TEST_SEEDS` symbols are compiled only with the `test-seeds` cargo feature.
@@ -52,12 +51,11 @@ pub const EC_SESSION_M2_LEN: usize = 1152;
 pub const EC_SESSION_HASH_LEN: usize = 32;
 pub const EC_SESSION_MAX_CT: usize = 65535;
 pub const EC_SESSION_TAG_LEN: usize = 16;
-/// Per key, the last of which must be a REKEY (§4.7, rev 4).
-pub const EC_SESSION_KEY_MAX_MESSAGES: u64 = 65536;
+/// The type byte and the tag (§4.7, rev 14).
+pub const EC_SESSION_MIN_CT: usize = 17;
 
 pub const EC_SESSION_DATA: u8 = 1;
 pub const EC_SESSION_CLOSE: u8 = 2;
-pub const EC_SESSION_REKEY: u8 = 3;
 
 const DHLEN: usize = 32;
 const EK_LEN: usize = 1184; // ML-KEM-768 encapsulation key
@@ -110,15 +108,6 @@ fn aead_encrypt(k: &[u8; 32], n: u64, ad: &[u8], pt: &[u8]) -> Vec<u8> {
 fn aead_decrypt(k: &[u8; 32], n: u64, ad: &[u8], ct: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let c = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(k));
     c.decrypt(chacha20poly1305::Nonce::from_slice(&nonce(n)), Payload { msg: ct, aad: ad }).ok().map(Zeroizing::new)
-}
-
-/// Noise §4.2 default REKEY(k): first 32 bytes of ENCRYPT(k, 2^64−1, zerolen, zeros32).
-fn rekey_key(k: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let mut ct = aead_encrypt(k, u64::MAX, &[], &[0u8; 32]);
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&ct[..32]);
-    ct.zeroize();
-    out
 }
 
 /// Noise §5.1 CipherState. `k == None` is Noise's `empty`.
@@ -238,40 +227,25 @@ enum Phase {
     Dead,
 }
 
-/// One transport direction: a CipherState whose `n` is also the carried-message count
-/// (it continues across Rekey()), the number of messages the CURRENT key has protected,
-/// and whether a CLOSE has ended the direction.
+/// One transport direction: a CipherState whose `n` is the carried-message count, and
+/// whether a CLOSE has ended the direction.
 struct Transport {
     cs: CipherState,
-    uses: u64,
     closed: bool,
 }
 
 impl Transport {
     fn new(k: Zeroizing<[u8; 32]>) -> Self {
-        Transport { cs: CipherState::with_key(k), uses: 0, closed: false }
+        Transport { cs: CipherState::with_key(k), closed: false }
     }
     fn key(&self) -> &[u8; 32] {
         self.cs.k.as_ref().expect("transport cipher states always have a key")
     }
-    /// A key's 2^16-th message — the last it may protect — must be a REKEY.
-    fn at_key_limit(&self) -> bool {
-        self.uses == EC_SESSION_KEY_MAX_MESSAGES - 1
-    }
-    /// One message of type `ty` was carried: advance the nonce and the key's use count,
-    /// then apply what the type means for this direction (Rekey() for REKEY, end for CLOSE).
+    /// One message of type `ty` was carried: advance the nonce; a CLOSE ends the direction.
     fn commit(&mut self, ty: u8) {
         self.cs.n += 1;
-        self.uses += 1;
-        match ty {
-            EC_SESSION_REKEY => {
-                // Noise §11.3: k <- REKEY(k); n is NOT reset.
-                let k = rekey_key(self.key());
-                self.cs.k = Some(k);
-                self.uses = 0;
-            }
-            EC_SESSION_CLOSE => self.closed = true,
-            _ => {}
+        if ty == EC_SESSION_CLOSE {
+            self.closed = true;
         }
     }
 }
@@ -575,11 +549,13 @@ impl Session {
         Ok(())
     }
 
+    /// The current `h` (C-ABI §4.7): the session's binding once established, the running
+    /// handshake hash before, so a vector can record `h` after each message.
     pub fn handshake_hash(&self) -> Result<[u8; 32], SessErr> {
         match self.phase {
             Phase::Established => Ok(self.hs_hash),
             Phase::Dead => Err(SessErr::Failed),
-            _ => Err(SessErr::InvalidArgument),
+            _ => Ok(self.ss.h),
         }
     }
 
@@ -591,47 +567,37 @@ impl Session {
         }
     }
 
-    /// One transport message: returns `len16be ‖ ciphertext`. Caller errors (a type
-    /// outside 1–3, a REKEY/CLOSE with a body, a seal after CLOSE, a non-REKEY at the key
-    /// limit, too long, too small a buffer) change no state and leave the session alive.
-    pub fn seal(&mut self, ty: u8, body: &[u8], pad: usize, out_cap: usize) -> Result<Vec<u8>, SessErr> {
+    /// One transport message: returns `len16be ‖ ciphertext`, plaintext `type ‖ body`.
+    /// Caller errors (a type other than DATA/CLOSE, a CLOSE with a body, a seal after
+    /// CLOSE, too long, too small a buffer) change no state and leave the session alive.
+    pub fn seal(&mut self, ty: u8, body: &[u8], out_cap: usize) -> Result<Vec<u8>, SessErr> {
         self.established()?;
-        if !(EC_SESSION_DATA..=EC_SESSION_REKEY).contains(&ty) {
+        if ty != EC_SESSION_DATA && ty != EC_SESSION_CLOSE {
             return Err(SessErr::InvalidArgument);
         }
-        if ty != EC_SESSION_DATA && !body.is_empty() {
+        if ty == EC_SESSION_CLOSE && !body.is_empty() {
             return Err(SessErr::InvalidArgument);
         }
-        {
-            let tr = self.send.as_ref().ok_or(SessErr::Internal)?;
-            if tr.closed {
-                return Err(SessErr::InvalidArgument);
-            }
-            if tr.at_key_limit() && ty != EC_SESSION_REKEY {
-                return Err(SessErr::InvalidArgument);
-            }
-        }
-        let pt_len = body.len().checked_add(1).and_then(|v| v.checked_add(pad)).ok_or(SessErr::InvalidArgument)?;
-        let ct_len = pt_len.checked_add(EC_SESSION_TAG_LEN).ok_or(SessErr::InvalidArgument)?;
-        if ct_len > EC_SESSION_MAX_CT {
+        if self.send.as_ref().ok_or(SessErr::Internal)?.closed {
             return Err(SessErr::InvalidArgument);
         }
+        if body.len() > EC_SESSION_MAX_CT - EC_SESSION_MIN_CT {
+            return Err(SessErr::InvalidArgument);
+        }
+        let ct_len = EC_SESSION_MIN_CT + body.len();
         let need = 2 + ct_len;
         if out_cap < need {
             return Err(SessErr::OutOfSpace(need));
         }
         if self.send.as_ref().ok_or(SessErr::Internal)?.cs.n == u64::MAX {
-            // Nonce exhausted: Noise §5.1 — the session must end.
+            // Nonce 2^64−1 is never used (Noise §5.1): the session must end.
             return Err(self.die());
         }
         let tr = self.send.as_mut().ok_or(SessErr::Internal)?;
-        let mut pt = Zeroizing::new(Vec::with_capacity(pt_len));
-        pt.extend_from_slice(body);
+        let mut pt = Zeroizing::new(Vec::with_capacity(1 + body.len()));
         pt.push(ty);
-        pt.resize(pt_len, 0);
+        pt.extend_from_slice(body);
         let ct = aead_encrypt(tr.key(), tr.cs.n, &[], &pt);
-        // Encrypting and the REKEY's Rekey() are one step (§4.7): the caller cannot rekey
-        // without telling the other end.
         tr.commit(ty);
         let mut out = Vec::with_capacity(need);
         out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
@@ -640,16 +606,16 @@ impl Session {
     }
 
     /// Decrypt one ciphertext (no length prefix). Every malformed message is terminal.
-    /// OUT_OF_SPACE on the body changes no state (no nonce consumed, no Rekey() applied),
-    /// so a retry with a larger buffer succeeds.
+    /// OUT_OF_SPACE on the body changes no state (no nonce consumed), so a retry with a
+    /// larger buffer succeeds.
     pub fn open(&mut self, ct: &[u8], body_cap: usize) -> Result<(u8, Zeroizing<Vec<u8>>), SessErr> {
         self.established()?;
         let tr = self.recv.as_ref().ok_or(SessErr::Internal)?;
-        let (closed, n, at_limit) = (tr.closed, tr.cs.n, tr.at_key_limit());
+        let (closed, n) = (tr.closed, tr.cs.n);
         if closed {
             return Err(self.die()); // anything after a CLOSE in this direction
         }
-        if ct.len() < EC_SESSION_TAG_LEN + 1 || ct.len() > EC_SESSION_MAX_CT {
+        if ct.len() < EC_SESSION_MIN_CT || ct.len() > EC_SESSION_MAX_CT {
             return Err(self.die());
         }
         if n == u64::MAX {
@@ -660,21 +626,17 @@ impl Session {
             Some(p) => p,
             None => return Err(self.die()),
         };
-        let last = match pt.iter().rposition(|&b| b != 0) {
-            Some(i) => i,
-            None => return Err(self.die()), // all-zero plaintext is malformed
-        };
-        let ty = pt[last];
-        let malformed = !(EC_SESSION_DATA..=EC_SESSION_REKEY).contains(&ty) // unknown type
-            || (ty != EC_SESSION_DATA && last != 0)                          // REKEY/CLOSE with a body
-            || (at_limit && ty != EC_SESSION_REKEY); // a key's 2^16-th message must be a REKEY
+        let ty = pt[0]; // ct.len() >= 17, so the plaintext has at least the type byte
+        let body = &pt[1..];
+        let malformed = (ty != EC_SESSION_DATA && ty != EC_SESSION_CLOSE) // unknown type
+            || (ty == EC_SESSION_CLOSE && !body.is_empty()); // CLOSE with a body
         if malformed {
             return Err(self.die());
         }
-        if last > body_cap {
-            return Err(SessErr::OutOfSpace(last));
+        if body.len() > body_cap {
+            return Err(SessErr::OutOfSpace(body.len()));
         }
-        let body = Zeroizing::new(pt[..last].to_vec());
+        let body = Zeroizing::new(body.to_vec());
         self.recv.as_mut().ok_or(SessErr::Internal)?.commit(ty);
         Ok((ty, body))
     }
@@ -687,15 +649,9 @@ impl Session {
         }
     }
 
-    /// The nonce in that direction (continues across Rekey()); `None` for a bad direction.
+    /// The nonce in that direction (messages carried); `None` for a bad direction.
     pub fn counter(&self, direction: i32) -> Option<u64> {
         Some(self.transport(direction)?.map(|t| t.cs.n).unwrap_or(0))
-    }
-
-    /// Messages the current key in that direction has protected (`0` after the handshake
-    /// and after each Rekey()); `None` for a bad direction.
-    pub fn key_uses(&self, direction: i32) -> Option<u64> {
-        Some(self.transport(direction)?.map(|t| t.uses).unwrap_or(0))
     }
 
     #[cfg(feature = "test-seeds")]
@@ -973,8 +929,7 @@ pub unsafe extern "C" fn ec_session_handshake_hash(session: *const Session, out3
 
 #[no_mangle]
 pub unsafe extern "C" fn ec_session_seal(session: *mut Session, ty: u8, body: *const u8, body_len: usize,
-                                         pad_len: usize, out: *mut u8, out_cap: usize,
-                                         out_len: *mut usize) -> i32 {
+                                         out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
     with_session(session, |s| {
         if out_len.is_null() {
             return EC_INVALID_ARGUMENT;
@@ -984,7 +939,7 @@ pub unsafe extern "C" fn ec_session_seal(session: *mut Session, ty: u8, body: *c
             None => return EC_INVALID_ARGUMENT,
         };
         let cap = if out.is_null() { 0 } else { out_cap };
-        match s.seal(ty, body, pad_len, cap) {
+        match s.seal(ty, body, cap) {
             Ok(t) => {
                 *out_len = t.len();
                 ptr::copy_nonoverlapping(t.as_ptr(), out, t.len());
@@ -1028,16 +983,6 @@ pub unsafe extern "C" fn ec_session_open(session: *mut Session, ct: *const u8, c
             Err(e) => e.code(),
         }
     })
-}
-
-/// Returns UINT64_MAX for a NULL session or an unknown direction (no error channel; a
-/// key's use count never exceeds 2^16, so the value cannot be mistaken for a real one).
-#[no_mangle]
-pub unsafe extern "C" fn ec_session_key_uses(session: *const Session, direction: i32) -> u64 {
-    if session.is_null() {
-        return u64::MAX;
-    }
-    catch_unwind(AssertUnwindSafe(|| (*session).key_uses(direction).unwrap_or(u64::MAX))).unwrap_or(u64::MAX)
 }
 
 /// Returns UINT64_MAX for a NULL session or an unknown direction: the header gives this

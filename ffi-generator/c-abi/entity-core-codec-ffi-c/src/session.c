@@ -5,10 +5,12 @@
  * Suite: Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256.
  *   -> e, e1
  *   <- e, ee, ekem1
- * Noise rev 34 §5 (CipherState / SymmetricState / HandshakeState), §11.3 Rekey
- * (revision 4: signalled only — sealing/opening a REKEY (type 3) runs it; no automatic
- * and no bare rekey),
- * §12.3 ChaChaPoly nonce, HFS e1/ekem1 with the keystone pinning:
+ * Noise rev 34 §5 (CipherState / SymmetricState / HandshakeState), §12.3 ChaChaPoly
+ * nonce. Transport is the core proposal post-0.8.3.25 revision 14's: plaintext =
+ * type (1 byte) || body, types DATA (1) and CLOSE (2) only — no Rekey(), no padding,
+ * no per-key message limit (revision 4's REKEY type 3 is gone, and is now an unknown
+ * type like any other).
+ * HFS e1/ekem1 with the keystone pinning:
  *   e1    -> EncryptAndHash(ek)          (no key in NN msg 1, so MixHash in effect)
  *   ekem1 -> EncryptAndHash(ct), THEN MixKey(ss)
  * Handshake payloads are empty but are still EncryptAndHash'd (msg 1: MixHash of the
@@ -40,7 +42,7 @@
 #define MLKEM_CT_LEN crypto_kem_mlkem768_CIPHERTEXTBYTES  /* 1088 */
 #define MLKEM_SS_LEN crypto_kem_mlkem768_SHAREDSECRETBYTES /* 32 */
 #define MLKEM_Q 3329u
-#define NONCE_MAX UINT64_MAX /* 2^64-1: reserved for Rekey (Noise §5.1) */
+#define NONCE_MAX UINT64_MAX /* 2^64-1: never used (Noise §5.1); a peer closes before it */
 
 #if MLKEM_EK_LEN != 1184 || MLKEM_CT_LEN != 1088
 #error "unexpected ML-KEM-768 sizes"
@@ -58,7 +60,6 @@ typedef struct {
     uint8_t k[KEYLEN];
     int has_key;
     uint64_t n;        /* the nonce: messages carried in this direction */
-    uint64_t uses;     /* messages the CURRENT key has protected (reset by Rekey()) */
     int closed;        /* a CLOSE was sealed (send) / opened (recv) in this direction */
 } cipher_state;
 
@@ -170,15 +171,6 @@ static int aead_dec(const uint8_t k[KEYLEN], uint64_t n, const uint8_t *ad, size
     nonce12(n, nonce);
     return crypto_aead_chacha20poly1305_ietf_decrypt(out, &plen, NULL, ct, ctlen, ad, adlen,
                                                      nonce, k) == 0 ? 0 : -1;
-}
-
-/* Noise §11.3: REKEY(k) = first 32 bytes of ENCRYPT(k, 2^64-1, zerolen, zeros[32]). */
-static void rekey_key(const uint8_t k[KEYLEN], uint8_t out[KEYLEN]) {
-    uint8_t zeros[32] = {0};
-    uint8_t buf[32 + 16];
-    aead_enc(k, NONCE_MAX, NULL, 0, zeros, sizeof zeros, buf);
-    memcpy(out, buf, KEYLEN);
-    sodium_memzero(buf, sizeof buf);
 }
 
 /* EncryptAndHash: out receives len (+16 if keyed) bytes. Returns bytes written. */
@@ -321,8 +313,8 @@ static void split(ec_session_t *s) {
     hkdf2(s->ck, NULL, 0, k1, k2);
     cipher_state *c_i2r = (s->role == EC_SESSION_INITIATOR) ? &s->send : &s->recv;
     cipher_state *c_r2i = (s->role == EC_SESSION_INITIATOR) ? &s->recv : &s->send;
-    memcpy(c_i2r->k, k1, KEYLEN); c_i2r->has_key = 1; c_i2r->n = 0; c_i2r->uses = 0; c_i2r->closed = 0;
-    memcpy(c_r2i->k, k2, KEYLEN); c_r2i->has_key = 1; c_r2i->n = 0; c_r2i->uses = 0; c_r2i->closed = 0;
+    memcpy(c_i2r->k, k1, KEYLEN); c_i2r->has_key = 1; c_i2r->n = 0; c_i2r->closed = 0;
+    memcpy(c_r2i->k, k2, KEYLEN); c_r2i->has_key = 1; c_r2i->n = 0; c_r2i->closed = 0;
 #ifdef EC_TEST_SEEDS
     memcpy(s->split_k1, k1, KEYLEN);
     memcpy(s->split_k2, k2, KEYLEN);
@@ -486,54 +478,36 @@ int32_t ec_session_test_split_keys(const ec_session_t *s, uint8_t *k1_32, uint8_
 
 /* ── transport ─────────────────────────────────────────────────────────────── */
 
-/* Revision 4: rekey is signalled, never counted. A key protects at most
- * EC_SESSION_KEY_MAX_MESSAGES (2^16) messages and the last one it may protect is a
- * REKEY; the REKEY itself counts as one of the key's messages. */
-#define KEY_LAST_USE (EC_SESSION_KEY_MAX_MESSAGES - 1u) /* uses before the key's last message */
-
-static void apply_rekey(cipher_state *c) {
-    uint8_t k[KEYLEN];
-    rekey_key(c->k, k);
-    memcpy(c->k, k, KEYLEN);
-    sodium_memzero(k, sizeof k);
-    c->uses = 0; /* a fresh key; n is NOT reset (Noise §11.3) */
-}
+/* Revision 14: T = len16 || ENCRYPT(k, n, "", type || body); 17 <= ciphertext <= 65535. */
 
 int32_t ec_session_seal(ec_session_t *s, uint8_t type, const uint8_t *body, size_t body_len,
-                        size_t pad_len, uint8_t *out, size_t out_cap, size_t *out_len) {
+                        uint8_t *out, size_t out_cap, size_t *out_len) {
     if (!s || !out_len || (!body && body_len)) return EC_INVALID_ARGUMENT;
     if (s->state == ST_DEAD) return EC_SESSION_FAILED;
     if (s->state != ST_ESTABLISHED) return EC_INVALID_ARGUMENT;
-    if (type != EC_SESSION_DATA && type != EC_SESSION_CLOSE && type != EC_SESSION_REKEY)
-        return EC_INVALID_ARGUMENT;
-    if (type != EC_SESSION_DATA && body_len != 0) return EC_INVALID_ARGUMENT; /* REKEY/CLOSE: empty */
+    if (type != EC_SESSION_DATA && type != EC_SESSION_CLOSE) return EC_INVALID_ARGUMENT;
+    if (type == EC_SESSION_CLOSE && body_len != 0) return EC_INVALID_ARGUMENT; /* CLOSE: empty */
     cipher_state *c = &s->send;
     if (c->closed) return EC_INVALID_ARGUMENT;          /* CLOSE ends the direction */
-    if (c->uses >= KEY_LAST_USE && type != EC_SESSION_REKEY)
-        return EC_INVALID_ARGUMENT;                     /* the key's last message must be REKEY */
-    /* ciphertext = body + type + pad + tag <= 65535 (overflow-safe) */
-    const size_t max_pt = EC_SESSION_MAX_CT - EC_SESSION_TAG_LEN; /* 65519 */
-    if (body_len > max_pt - 1 || pad_len > max_pt - 1 - body_len) return EC_INVALID_ARGUMENT;
-    size_t pt_len = body_len + 1 + pad_len;
+    /* ciphertext = type + body + tag <= 65535 (overflow-safe) */
+    if (body_len > EC_SESSION_MAX_CT - EC_SESSION_MIN_CT) return EC_INVALID_ARGUMENT;
+    size_t pt_len = 1 + body_len;
     size_t ct_len = pt_len + EC_SESSION_TAG_LEN;
     size_t need = 2 + ct_len;
     if (!out || out_cap < need) {
         *out_len = need;
-        return EC_OUT_OF_SPACE; /* no nonce consumed, no Rekey() applied */
+        return EC_OUT_OF_SPACE; /* no nonce consumed */
     }
-    if (c->n == NONCE_MAX) return fail(s); /* nonce space exhausted: 2^64-1 is reserved */
+    if (c->n == NONCE_MAX) return fail(s); /* nonce space exhausted: 2^64-1 is never used */
 
     uint8_t *p = out + 2;
-    if (body_len) memmove(p, body, body_len);
-    p[body_len] = type;
-    if (pad_len) memset(p + body_len + 1, 0, pad_len);
-    aead_enc(c->k, c->n, NULL, 0, p, pt_len, p); /* in place */
+    if (body_len) memmove(p + 1, body, body_len);   /* body may alias out */
+    p[0] = type;
+    aead_enc(c->k, c->n, NULL, 0, p, pt_len, p);    /* in place */
     out[0] = (uint8_t)(ct_len >> 8);
     out[1] = (uint8_t)(ct_len & 0xFF);
     c->n++;
-    c->uses++;
-    if (type == EC_SESSION_REKEY) apply_rekey(c);    /* immediately after encrypting it */
-    else if (type == EC_SESSION_CLOSE) c->closed = 1;
+    if (type == EC_SESSION_CLOSE) c->closed = 1;
     *out_len = need;
     return EC_OK;
 }
@@ -546,51 +520,32 @@ int32_t ec_session_open(ec_session_t *s, const uint8_t *ct, size_t ct_len, uint8
     if (s->state != ST_ESTABLISHED) return EC_INVALID_ARGUMENT;
     cipher_state *c = &s->recv;
     if (c->closed) return fail(s); /* anything after a CLOSE in this direction is malformed */
-    if (ct_len < EC_SESSION_TAG_LEN + 1 || ct_len > EC_SESSION_MAX_CT) return fail(s);
+    if (ct_len < EC_SESSION_MIN_CT || ct_len > EC_SESSION_MAX_CT) return fail(s);
     if (c->n == NONCE_MAX) return fail(s);
 
     size_t pt_len = ct_len - EC_SESSION_TAG_LEN;
     if (aead_dec(c->k, c->n, NULL, 0, ct, ct_len, s->scratch) != 0) return fail(s);
-    /* strip trailing zeros; the last non-zero byte is the type */
-    size_t i = pt_len;
-    while (i > 0 && s->scratch[i - 1] == 0) i--;
-    if (i == 0) {
-        sodium_memzero(s->scratch, pt_len);
-        return fail(s); /* all-zero plaintext is malformed */
-    }
-    uint8_t type = s->scratch[i - 1];
-    size_t blen = i - 1;
-    int malformed =
-        (type != EC_SESSION_DATA && type != EC_SESSION_CLOSE && type != EC_SESSION_REKEY) ||
-        (type != EC_SESSION_DATA && blen != 0) ||               /* REKEY/CLOSE carry no body */
-        (c->uses >= KEY_LAST_USE && type != EC_SESSION_REKEY);  /* key's 2^16-th not a REKEY */
+    uint8_t type = s->scratch[0];
+    size_t blen = pt_len - 1;
+    int malformed = (type != EC_SESSION_DATA && type != EC_SESSION_CLOSE) || /* unknown type */
+                    (type == EC_SESSION_CLOSE && blen != 0);                 /* CLOSE with a body */
     if (malformed) {
         sodium_memzero(s->scratch, pt_len);
         return fail(s);
     }
     if (blen > body_cap) {
-        /* Refused before commit: nonce and key unchanged, the caller may retry. */
+        /* Refused before commit: nonce unchanged, the caller may retry. */
         *body_len = blen;
         sodium_memzero(s->scratch, pt_len);
         return EC_OUT_OF_SPACE;
     }
     *out_type = type;
-    if (blen) memcpy(body, s->scratch, blen);
+    if (blen) memcpy(body, s->scratch + 1, blen);
     *body_len = blen;
     sodium_memzero(s->scratch, pt_len);
     c->n++;
-    c->uses++;
-    if (type == EC_SESSION_REKEY) apply_rekey(c);    /* after decrypting it */
-    else if (type == EC_SESSION_CLOSE) c->closed = 1;
+    if (type == EC_SESSION_CLOSE) c->closed = 1;
     return EC_OK;
-}
-
-/* No error channel: a NULL handle or an unknown direction answers UINT64_MAX (§4.7). */
-uint64_t ec_session_key_uses(const ec_session_t *s, int32_t direction) {
-    if (!s) return UINT64_MAX;
-    if (direction == EC_SESSION_SEND) return s->send.uses;
-    if (direction == EC_SESSION_RECV) return s->recv.uses;
-    return UINT64_MAX;
 }
 
 /* No error channel: a NULL handle or an unknown direction answers UINT64_MAX, a

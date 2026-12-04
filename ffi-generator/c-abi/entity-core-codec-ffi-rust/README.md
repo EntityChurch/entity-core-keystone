@@ -86,12 +86,14 @@ must print nothing).
 
 ```
 cargo test --release --locked                        # handshake + transport, random ephemerals
-cargo test --release --locked --features test-seeds  # + seeded vectors -> output/scratch/session-vectors/rust{,-rev4}.json (rev 4)
+cargo test --release --locked --features test-seeds  # + seeded vectors -> output/scratch/session-vectors/rust{,-rev14}.json (rev 14)
                                                      #   + every negative row of SESSION-VECTORS-DRAFT.md
 ```
 
-These vectors are self-generated; until they agree with the C impl's and the Go reference's
-independently produced ones they establish determinism, not correctness.
+These vectors are self-generated. At revision 14 (2026-10-12) they agree with the C impl's on
+every field and with the Go reference's independently produced ones on every handshake,
+`retry_k1` and transport field (`conformance/session-vectors-draft.json`); the negative codes are
+the two FFI impls' alone.
 
 ### Implementation notes
 

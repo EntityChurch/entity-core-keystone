@@ -7,10 +7,12 @@
  * meanwhile so that they implement one set of prototypes.
  *
  * Suite: Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256 (core proposal post-0.8.3.25
- * rev 4, S-1). Token processing: e1 -> EncryptAndHash(ek) (= MixHash, no key yet);
+ * rev 14, S-1). Token processing: e1 -> EncryptAndHash(ek) (= MixHash, no key yet);
  * ekem1 -> EncryptAndHash(ct) then MixKey(ss). M1 = 1216 bytes, M2 = 1152 bytes.
- * Rekey is signalled (rev 4): sealing/opening a REKEY message runs Rekey(); there is
- * no automatic and no bare rekey.
+ * Transport (rev 14): plaintext = type (1 byte) || body, associated data empty, nonce =
+ * messages in that direction from zero. Types DATA and CLOSE only: no REKEY, no padding,
+ * no per-key message limit (rev 4's EC_SESSION_REKEY, EC_SESSION_KEY_MAX_MESSAGES,
+ * seal's pad_len and ec_session_key_uses are removed).
  */
 #ifndef ENTITYCORE_SESSION_DRAFT_H
 #define ENTITYCORE_SESSION_DRAFT_H
@@ -35,11 +37,10 @@ extern "C" {
 #define EC_SESSION_HASH_LEN   32
 #define EC_SESSION_MAX_CT     65535
 #define EC_SESSION_TAG_LEN    16
-#define EC_SESSION_KEY_MAX_MESSAGES 65536u /* per key, the last of which is a REKEY */
+#define EC_SESSION_MIN_CT     17    /* the type byte and the tag */
 
 #define EC_SESSION_DATA         1
 #define EC_SESSION_CLOSE        2
-#define EC_SESSION_REKEY        3
 
 typedef struct ec_session ec_session_t;
 
@@ -53,16 +54,13 @@ int32_t ec_session_read_handshake(ec_session_t *session, const uint8_t *in, size
 int32_t ec_session_is_established(const ec_session_t *session);
 int32_t ec_session_handshake_hash(const ec_session_t *session, uint8_t *out32);
 
-/* out receives len16be || ciphertext. */
+/* out receives len16be || ciphertext; plaintext is type || body. */
 int32_t ec_session_seal(ec_session_t *session, uint8_t type, const uint8_t *body,
-                        size_t body_len, size_t pad_len, uint8_t *out, size_t out_cap,
-                        size_t *out_len);
+                        size_t body_len, uint8_t *out, size_t out_cap, size_t *out_len);
 /* ct is the ciphertext WITHOUT its 2-byte length prefix. */
 int32_t ec_session_open(ec_session_t *session, const uint8_t *ct, size_t ct_len,
                         uint8_t *out_type, uint8_t *body, size_t body_cap, size_t *body_len);
-/* Messages the current key in that direction has protected; UINT64_MAX on a bad argument. */
-uint64_t ec_session_key_uses(const ec_session_t *session, int32_t direction);
-/* The nonce in that direction (continues across Rekey()); UINT64_MAX on a bad argument. */
+/* The nonce in that direction (messages carried); UINT64_MAX on a bad argument. */
 uint64_t ec_session_counter(const ec_session_t *session, int32_t direction);
 
 /* "ECS" 0x01 || n || n x (len || name). names are (ptr,len) pairs. */
