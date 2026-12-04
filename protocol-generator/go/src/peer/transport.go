@@ -55,6 +55,7 @@ var AuthenticateDeadline = 10 * time.Second
 // drainDeadline is what bounds a refused `authenticate`'s drain (§4.2, §4.0): the
 // declared DrainDeadline. A variable only so a test can shorten it; nothing in the peer
 // writes it.
+// It runs from the decision on the refused `authenticate` (startDrainDeadline).
 var drainDeadline = DrainDeadline
 
 // afterAuthenticateDecided, when set, runs at the responder between its decision on the
@@ -942,6 +943,7 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		if !tio.decide() {
 			return false // (f) expired before the decision: no byte
 		}
+		startDrainDeadline(tio) // refused: the drain deadline runs from here
 		if afterAuthenticateDecided != nil {
 			afterAuthenticateDecided()
 		}
@@ -973,6 +975,9 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	}
 	if !tio.decide() {
 		return false // (f) expired before the decision: no byte
+	}
+	if oc.status != 200 {
+		startDrainDeadline(tio) // refused: the drain deadline runs from here
 	}
 	if afterAuthenticateDecided != nil {
 		afterAuthenticateDecided()
@@ -1032,6 +1037,19 @@ func (p *Peer) isConnectURI(uri string) bool {
 	return ok && c == "/"+p.localPeer+"/system/protocol/connect"
 }
 
+// startDrainDeadline starts the declared drain deadline of a refused first `authenticate`
+// AT THE DECISION — keystone's reading of PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.2: the drain
+// deadline runs from the decision (K-02d-1, 2026-12-02; the peer declares the deadline, so
+// when it starts is ours to declare). It is ONE budget, set on the transport for reads and
+// writes alike, bounding writing the coded refusal, writing the responder's CLOSE, and the
+// drain; drainAndClose does not restart it. Called after tio.decide, so (f) still ends at
+// the decision; never on an accepted `authenticate`.
+// BEFORE (until 2026-12-02): from the drain's start — a read deadline set in
+// drainAndClose after the refusal was written, so the two writes ran under no deadline.
+func startDrainDeadline(tio *transportIO) {
+	_ = tio.sc.Raw().SetDeadline(time.Now().Add(drainDeadline))
+}
+
 // drainAndClose follows a refused `authenticate` (§4.2): nothing was admitted, so the
 // responder closes as §4.0 *Close* (2) closes a session — CLOSE first, then the drain.
 //
@@ -1042,8 +1060,9 @@ func (p *Peer) isConnectURI(uri string) bool {
 // end, at a message §4.0 ends a session on, at the drain deadline (§4.0), or when
 // §4.10(e) drops the session, and at nothing else." So: (g) is lifted (Established lifts
 // it: the session is not established, and nothing read here is ever acted on); (f) was
-// already discharged by tio.decide at the decision; the read deadline is the declared
-// DrainDeadline (iv); and each Read takes at most the rest of ONE transport message's
+// already discharged by tio.decide at the decision; the deadline is the declared
+// DrainDeadline (iv), running from the decision (startDrainDeadline), not restarted here;
+// and each Read takes at most the rest of ONE transport message's
 // body (tls13: of one record) and discards it. BeginFrame before every Read means no
 // frame boundary is ever assumed, so a CLOSE is the initiator's CLOSE wherever it falls
 // (ErrPeerClosed, (i)), a malformed message — failed protection, an unknown type, a CLOSE
@@ -1058,7 +1077,6 @@ func (p *Peer) isConnectURI(uri string) bool {
 // the drain, but on tls13 without the close_notify that follows two crossed CLOSEs; and
 // it stopped the (f) timer here, after the refusal had been written, not at the decision.
 func (p *Peer) drainAndClose(tio *transportIO) {
-	_ = tio.sc.Raw().SetReadDeadline(time.Now().Add(drainDeadline))
 	tio.sc.Established()
 	if err := tio.sc.SendClose(); err != nil {
 		return

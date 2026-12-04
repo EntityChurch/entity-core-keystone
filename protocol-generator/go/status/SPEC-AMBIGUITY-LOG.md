@@ -564,3 +564,18 @@ tls13 89/89, P4-b and P7-a included); what moved is wire-invisible. Tests in `sr
   Both end the drain at once. (2) "A CLOSE before the responder's first frame": this responder writes its first frame
   before it reads any input, so such a CLOSE is received after it. The first frame is still sent, and then nothing.
 - `run-s2.sh` 437 · 0 failed · 0 skipped (floor 431 → 437).
+
+## 2026-12-02 — the drain deadline runs from the decision (keystone's call, K-02d-1)
+
+**Reading taken** (keystone's, of `-42-A` DRAFT 6 §4.2; the peer declares its drain deadline, so when it starts is
+ours to declare): after a refused first `authenticate`, the declared `DrainDeadline` (30 s) runs FROM THE DECISION,
+before the coded refusal is written, and is ONE budget for writing the refusal, writing the responder's CLOSE, and the
+drain; it is not restarted when the drain begins. (f) still ends at the decision (unchanged).
+- **Changed.** `startDrainDeadline` (`src/peer/transport.go`) sets the transport's read AND write deadline right after
+  `tio.decide` on both refusal paths (handler, receive boundary), never on an accepted one; `drainAndClose` no longer
+  sets one. BEFORE (until 2026-12-02): a read deadline set at the drain's start, after the refusal was written, so the
+  two writes ran under no deadline (the DRAFT 6 entry above: "from the start of the drain").
+- `TestD6DrainDeadlineRunsFromTheDecision` (`p4_draft6_test.go`): drain deadline 600 ms, the answer's write held 400 ms
+  past the decision; the transport ended 1.00 s after the decision before (red ×3 bindings), 0.60 s after.
+  CLOSE-first, the drain's closed list of ends and P7-a unchanged (every `TestD6*`/`TestP4*` green).
+- `run-s2.sh` 438 · 0 failed · 0 skipped (floor 437 → 438).

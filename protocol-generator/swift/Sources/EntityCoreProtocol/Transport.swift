@@ -20,6 +20,9 @@
 // Writes go through the channel's one lock (§6.11 (a′)). Deadlines are per request (§6.11(c)).
 
 import struct Foundation.Data
+#if canImport(Glibc)
+import Glibc
+#endif
 
 /// A live session: reader-demux + reentrant outbound, as initiator or responder.
 public actor Connection {
@@ -57,8 +60,9 @@ public actor Connection {
     private var initiatorAuth: (requestID: String, remotePeerID: String, remoteIdentityHash: [UInt8])?
     /// Called once, when the session is established (the server's §4.10(e) bookkeeping).
     private let onEstablished: (@Sendable () -> Void)?
-    /// Called when a refused `authenticate`'s drain begins: the server stops §4.10(f)'s clock,
-    /// since the drain deadline bounds the drain (§4.2, DRAFT 5, K-02b-4).
+    /// Called when a refused `authenticate` is DECIDED, before its refusal is written: the server
+    /// stops §4.10(f)'s clock, since the drain deadline — running from that decision — bounds the
+    /// two writes and the drain (§4.2, DRAFT 5, K-02b-4; DRAFT 6, K-02d-1).
     private let onRefused: (@Sendable () -> Void)?
 
     // §3.3, the caller's half (0.8.3.27).
@@ -88,6 +92,8 @@ public actor Connection {
     /// (3) The other end's `CLOSE` arrived.
     private var closeReceived = false
     private var drainTimer: Task<Void, Never>?
+    /// The declared drain deadline, `SessionBounds.drainDeadlineMs` (a test shortens it).
+    private var drainDeadlineMs = SessionBounds.drainDeadlineMs
 
     /// Liveness flag readable WITHOUT entering the actor (the server's churn prune).
     private let active = AtomicFlag(true)
@@ -162,9 +168,10 @@ public actor Connection {
             // it ends at the initiator's `CLOSE`, at the transport's end, or at the drain deadline
             // (§4.0)". So it reads transport messages and assembles no frame: nothing is answered
             // (§4.2: only the session's first `authenticate` is), nothing held, and no frame's
-            // size or bytes can end it. The drain deadline (`beginClose`) ends the transport under
-            // it. BEFORE (until 2026-12-02): the drain read FRAMES, holding each whole, and ended
-            // with input unread at a prefix past §4.10(a) or at a frame that did not decode.
+            // size or bytes can end it. The drain deadline (`armDrainDeadline`, from the decision —
+            // `refusalDecided`) ends the transport under it. BEFORE (until 2026-12-02): the drain
+            // read FRAMES, holding each whole, and ended with input unread at a prefix past
+            // §4.10(a) or at a frame that did not decode.
             // DRAFT 6 (K-02c-3) closes the list: the responder's CLOSE goes first (`beginClose`,
             // §4.0 *Close* (2)), and the drain ends at the initiator's CLOSE, the transport's end,
             // a message §4.0 ends a session on (`.failed`), the drain deadline
@@ -277,6 +284,7 @@ public actor Connection {
             // A complete frame the decoder refused. THE CODE IS THE CAUSE'S (§4.11, §5.2a).
             // Refused at the receive boundary, so it names NO `request` (DRAFT 6/7 §3a).
             let r = Wire.preAdmissionRefusal(error)
+            if !established { refusalDecided() }
             await refusePreAdmission(requestID: Wire.salvageRequestID(frame) ?? "",
                                      status: r.status, code: r.code, request: nil)
             // Before establishment the obligation reaches only `authenticate` (§4.11
@@ -314,6 +322,7 @@ public actor Connection {
             // `authenticate`'s place, its fields mistyped: refused before admission, named by
             // its envelope (it passed the receive boundary — DRAFT 6/7 §3a), then drain and close.
             if Peer.isAuthenticate(env), Wire.executeMistyped(root) {
+                refusalDecided()
                 await refusePreAdmission(requestID: root.data.textAt("request_id") ?? "",
                                          status: 400, code: "invalid_request", request: env.name)
                 refuseAuthenticateAndClose()
@@ -324,10 +333,14 @@ public actor Connection {
             // discarded, never admitted, behind a refusal.
             let result = await peer.dispatch(env, connID: connID, outbound: makeOutbound())
             if result.endSession { await finish("pre-establishment: not authenticate"); return }
+            // The decision is in (`dispatch` established the session or did not): a refusal is
+            // decided HERE, before its answer is written.
+            let accepted = await peer.isEstablished(connID)
+            if !accepted { refusalDecided() }
             if let bytes = seal(result.response, included: result.included, request: env.name) {
                 await send(bytes)
             }
-            if await peer.isEstablished(connID) {
+            if accepted {
                 remoteKey = await peer.sessionRemoteKey(connID)
                 markEstablished()
             } else {
@@ -336,12 +349,24 @@ public actor Connection {
         }
     }
 
+    /// The responder has DECIDED to refuse the session's first `authenticate`; its coded refusal
+    /// is not yet written. §4.10(f) is met at the decision, so its clock stops here. And the drain
+    /// deadline starts here — keystone's reading of PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.2: the
+    /// drain deadline runs from the decision (K-02d-1, 2026-12-02). One budget,
+    /// `SessionBounds.drainDeadlineMs` (30 s), bounds writing the refusal, writing our CLOSE and the
+    /// drain; `beginClose` does not restart it. BEFORE (until 2026-12-02): from the drain's start —
+    /// armed in `beginClose`, after the refusal was written, so neither write was under a deadline;
+    /// and (f) stopped only after the refusal was written.
+    private func refusalDecided() {
+        onRefused?()
+        armDrainDeadline()
+    }
+
     /// A refused `authenticate` is answered (already written), then the responder closes as §4.0
     /// closes a session (§4.2, PROPOSAL-POST-0.8.3.42-A DRAFT 6): nothing is admitted, so CLOSE
     /// goes out now, then the drain (`readLoop`) discards every transport message until one of
-    /// its five ends. §4.10(f) was met at this decision, so its clock stops here.
+    /// its five ends. The drain deadline is already running, from the decision (`refusalDecided`).
     private func refuseAuthenticateAndClose() {
-        onRefused?()
         beginClose()
     }
 
@@ -528,6 +553,9 @@ public actor Connection {
 
     /// Serialized send of one frame (no awaiter). Encrypt-and-write under the channel's lock.
     func send(_ bytes: [UInt8]) async {
+        #if DEBUG
+        if role == .responder && !established { stallForTesting(.refusal) }
+        #endif
         _ = channel.writeFrame(bytes)
     }
 
@@ -535,20 +563,36 @@ public actor Connection {
     // MARK: - close (§4.0 *Close — both directions*)
 
     /// (1) Stop admitting, then (2) send CLOSE once nothing admitted is unanswered. The drain
-    /// is cut off at `SessionBounds.drainDeadlineMs`.
+    /// is cut off at `SessionBounds.drainDeadlineMs` — from here, or from a refused
+    /// `authenticate`'s decision when one armed it first (`refusalDecided`).
     func beginClose() {
         guard !closing, !finished else { return }
         closing = true
-        drainTimer = Task { [weak self] in
-            guard (try? await Task.sleep(nanoseconds: SessionBounds.drainDeadlineMs * 1_000_000)) != nil else { return }
-            await self?.finish()
-        }
+        armDrainDeadline()
         maybeSendClose()
+    }
+
+    /// Arm the drain deadline once; a deadline already running is not restarted. On expiry the
+    /// transport is shut down FIRST, from outside this actor — a write blocked on an initiator
+    /// that never reads holds the actor, and `finish` cannot enter it until that write returns —
+    /// then the session ends.
+    private func armDrainDeadline() {
+        guard drainTimer == nil, !finished else { return }
+        let ms = drainDeadlineMs
+        let socket = channel.socket
+        drainTimer = Task { [weak self] in
+            guard (try? await Task.sleep(nanoseconds: ms * 1_000_000)) != nil else { return }
+            socket.shutdownBoth()
+            await self?.finish("the drain deadline")
+        }
     }
 
     private func maybeSendClose() {
         guard closing, !closeSent, !finished, inflight == 0 else { return }
         closeSent = true
+        #if DEBUG
+        stallForTesting(.close)
+        #endif
         channel.writeClose()
         // (4) The transport ends after a peer has sent and received CLOSE.
         if closeReceived { Task { await self.finish() } }
@@ -572,10 +616,7 @@ public actor Connection {
         if closeSent { await finish(); return }
         if !closing {
             closing = true
-            drainTimer = Task { [weak self] in
-                guard (try? await Task.sleep(nanoseconds: SessionBounds.drainDeadlineMs * 1_000_000)) != nil else { return }
-                await self?.finish()
-            }
+            armDrainDeadline()
         }
         maybeSendClose()
     }
@@ -604,6 +645,29 @@ public actor Connection {
     func markEstablishedForTesting(remote: Identity? = nil) {
         if let r = remote { remoteKey = (r.identityHash, r.publicKey) }
         markEstablished()
+    }
+
+    /// Test-only: a write that stalls, as one to an initiator that never reads does — it blocks
+    /// this session's executor until the transport is shut down under it (or `capMs` passes).
+    enum WriteStallForTesting: Sendable, Equatable {
+        /// The responder's first write after a refused `authenticate`'s decision: the refusal.
+        case refusal
+        /// The responder's `CLOSE`.
+        case close
+    }
+    private var writeStall: (point: WriteStallForTesting, capMs: UInt64)?
+
+    /// Test-only: a shorter drain deadline, and one stalled write.
+    func setTestHooks(drainDeadlineMs ms: UInt64?, writeStall stall: (point: WriteStallForTesting, capMs: UInt64)?) {
+        if let ms { drainDeadlineMs = ms }
+        writeStall = stall
+    }
+
+    private func stallForTesting(_ p: WriteStallForTesting) {
+        guard let s = writeStall, s.point == p else { return }
+        writeStall = nil
+        let until = monotonicNanos() + s.capMs * 1_000_000
+        while !channel.socket.isShutForTesting && monotonicNanos() < until { usleep(10_000) }
     }
     #endif
 
@@ -637,6 +701,14 @@ public actor Server {
     #if DEBUG
     /// TEST HOOK: a shorter §4.10(f) deadline, for a row that must outlive it.
     func setAuthenticateDeadlineForTesting(_ ms: UInt64) { authenticateDeadlineMs = ms }
+    /// TEST HOOKS for the next accepted sessions: a shorter drain deadline, and one stalled write.
+    private var connectionDrainDeadlineMs: UInt64?
+    private var connectionWriteStall: (point: Connection.WriteStallForTesting, capMs: UInt64)?
+    func setConnectionHooksForTesting(drainDeadlineMs: UInt64?,
+                                      writeStall: (point: Connection.WriteStallForTesting, capMs: UInt64)?) {
+        connectionDrainDeadlineMs = drainDeadlineMs
+        connectionWriteStall = writeStall
+    }
     #endif
 
     public init(peer: Peer, port: UInt16, bindings: Set<ChannelBinding> = [.ecs]) throws {
@@ -711,13 +783,17 @@ public actor Server {
                                   Task { await self?.authenticated(id); deadline.cancel() } },
                               // §4.10(f) (DRAFT 6) is "time from accept to the responder's decision
                               // on the session's first `authenticate`"; it is met when the accepted
-                              // one establishes (above) or the refused one is answered (here). Once
+                              // one establishes (above) or the refused one is decided, before its
+                              // refusal is written (here; before 2026-12-02, once it was answered). Once
                               // one is refused and answered, the session is in its drain, which
                               // §4.2 (PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-4) ends only at the
                               // initiator's CLOSE, the transport's end or the drain deadline. It
                               // stays an unauthenticated session for (e). BEFORE (until
                               // 2026-12-02): (f) closed the socket mid-drain, input unread.
                               onRefused: { deadline.cancel() })
+        #if DEBUG
+        await conn.setTestHooks(drainDeadlineMs: connectionDrainDeadlineMs, writeStall: connectionWriteStall)
+        #endif
         register(conn)
         await conn.start()
         await conn.wait()

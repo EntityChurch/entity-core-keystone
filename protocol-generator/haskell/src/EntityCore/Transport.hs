@@ -75,6 +75,9 @@ module EntityCore.Transport
   , socketStream
   , FrameRead (..)
   , readFirstFrame
+    -- * test seams (production never writes them)
+  , drainDeadlineRef
+  , afterDecisionHook
   ) where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
@@ -203,6 +206,19 @@ dbgEnabled = unsafePerformIO (maybe False (const True) <$> lookupEnv "EC_DEBUG")
 
 dbg :: String -> IO ()
 dbg s = when dbgEnabled (hPutStrLn stderr ("[transport] " ++ s))
+
+-- | TEST SEAM: the drain deadline a refused first @authenticate@ is bounded by,
+-- in ms. Production never writes it; it stays the declared 'drainDeadlineMs'.
+{-# NOINLINE drainDeadlineRef #-}
+drainDeadlineRef :: IORef Int
+drainDeadlineRef = unsafePerformIO (newIORef drainDeadlineMs)
+
+-- | TEST SEAM: run at the responder's decision on the session's first
+-- @authenticate@, before its answer is written (a stalled write, in a test).
+-- Production never writes it; it stays @pure ()@.
+{-# NOINLINE afterDecisionHook #-}
+afterDecisionHook :: IORef (IO ())
+afterDecisionHook = unsafePerformIO (newIORef (pure ()))
 
 -- | Write one envelope as one frame, atomically (§6.11 (a′)). 'False' after this
 -- side's CLOSE or on a dead transport.
@@ -549,14 +565,20 @@ admission sent closing root
 
 -- | Dispatch one admitted inbound frame and write its response.
 executeWith :: Peer -> Conn -> ConnIO -> Envelope -> IO ()
-executeWith peer conn cio env = do
+executeWith peer conn cio env = decideExecute peer conn cio env >>= id
+
+-- | Decide one inbound frame ('dispatch'), returning the write of its answer
+-- unrun: the responder's first @authenticate@ is decided under §4.10(f) and
+-- answered after it.
+decideExecute :: Peer -> Conn -> ConnIO -> Envelope -> IO (IO ())
+decideExecute peer conn cio env = do
   -- Per-request isolation: an exception on one adversarial request does NOT tear
   -- down the session (§3.3 every EXECUTE receives a response).
   resp <- (try (dispatch peer conn env) :: IO (Either SomeException (Maybe Envelope)))
   let out = case resp of
         Right r -> r
         Left _ -> internalErrorResponse env
-  case out of
+  pure $ case out of
     Just r -> signResponseEnv peer (Just (envelopeName env)) r >>= void . writeEnvelope cio
     Nothing -> pure ()
 
@@ -677,19 +699,24 @@ serveConnectionOn serve peer sock = do
       budget <- newIORef preEstablishmentBytes -- (g)
       -- PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.10(f) (K-02c-3): "time from accept to
       -- the responder's decision on the session's first authenticate" — so the
-      -- timeout ends here, at the decision, and nothing after it (the drain
-      -- included) runs under it.
+      -- timeout ends here, at the decision, and nothing after it (the answer's
+      -- write and the drain included) runs under it: 'preAuth' returns the answer
+      -- decided and unwritten.
+      -- BEFORE (until 2026-12-02): the answer was written inside this timeout.
       r <- timeout (authDeadlineMs * 1000) (secureResponder serve budget sock >>= either (\e -> dbg e >> pure Nothing) (preAuth budget)) -- (f)
+      let afterDecision = readIORef afterDecisionHook >>= id -- test seam; production: no-op
       case r of
-        Just (Just (conn, cio, True)) -> do
+        Just (Just (conn, cio, True, answer)) -> do
+          afterDecision
+          answer
           releasePreAuth peer ticket
           writeIORef budget maxBound
           session <- nextSessionId peer
           writeIORef (connOutbound conn) (Just (outboundWithin cio))
           recordConnection peer conn session (T.pack address) True
           runEstablished peer conn cio `finally` recordConnection peer conn session "" False
-        Just (Just (_, cio, False)) -> do
-          -- refused authenticate: answered already. PROPOSAL-POST-0.8.3.42-A DRAFT 6
+        Just (Just (_, cio, False, answer)) -> do
+          -- refused authenticate: decided, not yet answered. PROPOSAL-POST-0.8.3.42-A DRAFT 6
           -- §4.2 (K-02c-6): the responder "then closes as §4.0 closes a session: it
           -- sends CLOSE, then drains". The CLOSE is written HERE, before the first
           -- byte of the drain is read; 'beginClose' only marks the session closing
@@ -699,15 +726,26 @@ serveConnectionOn serve peer sock = do
           -- waiting behind the authenticate ended the drain and the transport before
           -- that thread ran: 401, then a bare transport end (20/20 on every binding,
           -- Draft6Spec "(O2)").
-          writeIORef budget maxBound
-          sendCloseMsg (ioChan cio)
-          beginClose cio
           -- §4.10(e) (K-02c-3 (v)): "a draining refused session still counts toward
           -- (e)" — its ticket is held through the drain, and (e) dropping it (the
           -- ticket's action closes the socket) ends the drain.
           -- BEFORE (until 2026-12-02): the ticket was released at the decision, so a
           -- draining session escaped (e) for up to the 30 s drain deadline.
-          _ <- timeout (drainDeadlineMs * 1000) (discardUntilEnd cio)
+          -- The drain deadline ('drainDeadlineMs', 30 s) runs FROM THE DECISION
+          -- (K-02d-1, keystone's reading of PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.2:
+          -- the drain deadline runs from the decision): ONE budget bounds the coded
+          -- refusal's write, the CLOSE's write and the drain, and it is not restarted
+          -- when the drain begins. Past it the transport ends, whatever was written.
+          -- BEFORE (until 2026-12-02): from the drain's start — the refusal was
+          -- written under (f) and the CLOSE under no deadline at all.
+          writeIORef budget maxBound
+          drainMs <- readIORef drainDeadlineRef -- test seam; production: 'drainDeadlineMs'
+          _ <- timeout (drainMs * 1000) $ do
+            afterDecision
+            answer
+            sendCloseMsg (ioChan cio)
+            beginClose cio
+            discardUntilEnd cio
           releasePreAuth peer ticket
           markEnded cio
           hangUp
@@ -729,12 +767,11 @@ serveConnectionOn serve peer sock = do
             | isAuthenticate peer (envRoot env) && executeMistyped (envRoot env) -> do
                 -- authenticate's place, its fields mistyped: refused before
                 -- admission, named by its envelope (§3.3), then drain and close
-                refusePreAdmission cio (Just (envelopeName env)) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"
-                pure (Just (conn, cio, False))
+                pure (Just (conn, cio, False, refusePreAdmission cio (Just (envelopeName env)) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"))
             | isAuthenticate peer (envRoot env) -> do
-                executeWith peer conn cio env
+                answer <- decideExecute peer conn cio env
                 est <- readIORef (connEstablished conn)
-                pure (Just (conn, cio, est))
+                pure (Just (conn, cio, est, answer))
             -- §3.3 (0.8.3.27): a response is never answered — in authenticate's
             -- place it answers nothing outstanding, so it is discarded AND counted;
             -- like any frame but authenticate here, the session ends with no frame.
@@ -766,8 +803,7 @@ serveConnectionOn serve peer sock = do
                 -- before admission: the cause's code (§4.11 reaches authenticate),
                 -- then drain and close.
                 let (status, code) = preAdmissionRefusal (Right e)
-                refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
-                pure (Just (conn, cio, False))
+                pure (Just (conn, cio, False, refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code))
             | otherwise -> do
                 -- -41-B G1 (DRAFT 5): every other frame refused before establishment
                 -- (bytes that do not decode, a root that is not an EXECUTE, a renew,
@@ -782,7 +818,7 @@ serveConnectionOn serve peer sock = do
     -- initiator's CLOSE, at the transport's end, or at the drain deadline (§4.0)".
     -- So it drains TRANSPORT MESSAGES, never frames: nothing is assembled, no frame
     -- length is read, and no per-frame bound ends it. A malformed message ends it
-    -- too (§4.0: the session ends). Bounded by 'drainDeadlineMs' above.
+    -- too (§4.0: the session ends). Bounded by 'drainDeadlineMs' above, from the decision.
     -- PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.2 (K-02c-3) closes the list: it "ends at
     -- the initiator's CLOSE (MsgClose), at the transport's end (MsgEnded), at a
     -- message §4.0 ends a session on (MsgBroken: fails the protection, an unknown

@@ -711,3 +711,18 @@ already 92/92 `ecs` and 89/89 `tls13` here before any change: every fix below is
 - **Reading taken (may go back to arch):** P7's *"a CLOSE before the responder's first frame likewise"*: this
   responder writes its first frame (`hello`) without reading, so a CLOSE the initiator sent before reading it is
   read only after the hello is out; the hello is read as sent unasked, not as an answer, and nothing follows it.
+
+## 2026-12-02 — K-02d-1: the drain deadline runs from the decision (keystone's reading of -42-A DRAFT 6 §4.2)
+
+- **Reading (ours; the peer declares its drain deadline, so when it starts is ours to declare):** after a refused first
+  `authenticate`, `drainDeadlineMs` (30 s) runs FROM THE DECISION and bounds, as one budget, the coded refusal's write,
+  the responder's CLOSE's write and the drain; it is not restarted when the drain begins. (f) still ends at the decision.
+- **Fixed.** `Transport.serveConnectionOn` wrote the refusal inside the (f) `timeout`, the CLOSE under no deadline, and
+  started the drain deadline at the drain. `preAuth` now returns the decided answer unwritten (`decideExecute`), (f)
+  ends at the decision, and one `timeout drainDeadlineMs` wraps answer, CLOSE and drain. The accepted answer is
+  written after (f), under no pre-establishment bound (as ocaml: accepted -> none). CLOSE-first, the drain's closed
+  list of ends and P7-a unchanged (Draft6Spec's 25 earlier rows still green).
+- **Test seams** (production never writes them): `Transport.drainDeadlineRef`, `Transport.afterDecisionHook`.
+- **Tests:** `test/Draft6Spec.hs` +6, (K-02d-1 a) a stall past the deadline after the decision ends the session at it
+  with no byte, (K-02d-1 b) a 1 s stall under a 1.5 s deadline leaves the drain 0.5 s; per binding. Red x6 before
+  (GotTimeout), green after. `run-s2.sh` floor 1147 -> 1153.

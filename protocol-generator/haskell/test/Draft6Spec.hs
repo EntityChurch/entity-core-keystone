@@ -21,6 +21,10 @@
 --   O4      §4.10(f) is met at the decision: it does not end the drain.
 --   P7-a    before establishment a CLOSE before any authenticate ends the session
 --           with no byte, never a CLOSE in reply.
+--   K-02d-1 keystone's reading of DRAFT 6 §4.2: the drain deadline runs FROM THE
+--           DECISION and bounds, as one budget, the refusal's write, the CLOSE's
+--           write and the drain (a short deadline and a stall after the decision,
+--           through the test seams 'drainDeadlineRef' / 'afterDecisionHook').
 --
 -- PLANTS (each must redden a named example; each is the fix removed or the
 -- held behaviour broken):
@@ -33,8 +37,8 @@
 --   D6-7 answer a pre-establishment CLOSE with a CLOSE                              → "(P7-a"
 module Draft6Spec (spec) where
 
-import Control.Concurrent (forkIO, killThread, threadWaitRead)
-import Control.Exception (bracket)
+import Control.Concurrent (forkIO, killThread, threadDelay, threadWaitRead)
+import Control.Exception (bracket, bracket_)
 import Control.Monad (replicateM, replicateM_)
 import qualified Data.ByteString as BS
 import Data.IORef
@@ -44,12 +48,12 @@ import Network.Socket
 import System.Timeout (timeout)
 import Test.Hspec
 
-import EntityCore.Peer (ChannelKind (..), Peer, createPeer, preAuthMax, preEstablishmentBytes, registerPreAuth)
+import EntityCore.Peer (ChannelKind (..), Peer, createPeer, drainDeadlineMs, preAuthMax, preEstablishmentBytes, registerPreAuth)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Session as S
 import EntityCore.Session (initiatorHandshake, newChannel, newClearChannel, plainInitiator, releaseOps, suiteName)
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Transport (FrameRead (..), Serve (..), acceptLoopOn, listenOn, readFirstFrame, socketStream)
+import EntityCore.Transport (FrameRead (..), Serve (..), acceptLoopOn, afterDecisionHook, drainDeadlineRef, listenOn, readFirstFrame, socketStream)
 import EntityCore.Wire (frameHeader)
 import PipelinedAuthSpec (chanText, frameOf, statusOf)
 import WireHarness
@@ -141,6 +145,14 @@ refuse chan s = do
   a <- readFrameW 5000000 (s6Conn s)
   b <- readFrameW 5000000 (s6Conn s)
   pure (fmap (fmap show) (statusOf a), show b)
+
+-- | Run @act@ with the drain deadline at @ms@ and a stall of @us@ after the
+-- responder's decision on the first authenticate (the test seams), restored after.
+withDecisionStall :: Int -> Int -> IO a -> IO a
+withDecisionStall ms us =
+  bracket_
+    (writeIORef drainDeadlineRef ms >> writeIORef afterDecisionHook (threadDelay us))
+    (writeIORef drainDeadlineRef drainDeadlineMs >> writeIORef afterDecisionHook (pure ()))
 
 refused :: (Maybe (Int, String), String)
 refused = (Just (401, "\"authentication_failed\""), "GotClose")
@@ -282,5 +294,22 @@ spec = describe "PROPOSAL-POST-0.8.3.42-A DRAFT 6: the unit read whole, CLOSE-fi
           b <- nextAfterQuiet 3000000 (s6Conn s)
           pure (isEnv a, show b)
         got `shouldBe` (True, "GotEof")
+
+      -- K-02d-1: one deadline from the decision covers the refusal's write, the
+      -- CLOSE's write and the drain. BEFORE (until 2026-12-02) it started when the
+      -- drain began, so the two writes were under no deadline: (a) waited out the
+      -- whole stall and then answered; (b) drained a full deadline after the CLOSE.
+      it "(K-02d-1 a) the drain deadline runs from the decision: a write stalled past it ends the session at it, with no byte" $ do
+        got <- withDecisionStall 1000 3000000 $ withSess6 chan True $ \s -> do
+          _ <- sendFrameRaw (s6Conn s) (badAuth chan)
+          nextAfterQuiet 2000000 (s6Conn s)
+        show got `shouldBe` "GotEof"
+
+      it "(K-02d-1 b) the writes and the drain share the one deadline: a 1 s stall under 1.5 s leaves the drain 0.5 s, not 1.5 s" $ do
+        got <- withDecisionStall 1500 1000000 $ withSess6 chan True $ \s -> do
+          r <- refuse chan s
+          end <- nextAfterQuiet 1000000 (s6Conn s)
+          pure (r, show end)
+        got `shouldBe` (refused, "GotEof")
       where
         isEnv g = case g of GotEnv _ -> True; _ -> False

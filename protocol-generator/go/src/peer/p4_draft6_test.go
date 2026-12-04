@@ -18,6 +18,9 @@ package peer
 //     `authenticate`" — once decided, (f) ends nothing. → TestD6FIsMetAtTheDecision
 //   P7-a (§4.2, §4.0 "no byte"): a CLOSE before the `authenticate` ends the session with
 //     no transport message. → TestD6P7aCloseBeforeTheAuthenticateNoByte
+//   K-02d-1 (keystone's reading of §4.2): the drain deadline runs from the decision — one
+//     budget for the refusal's write, the CLOSE and the drain.
+//     → TestD6DrainDeadlineRunsFromTheDecision
 //
 // PLANTS (each must redden a named test):
 //   E1 count the unit's later bytes (ecs InputThrough = c.r.n; tls13 = c.lc.n)
@@ -443,6 +446,49 @@ func TestD6P7aCloseBeforeTheAuthenticateNoByte(t *testing.T) {
 			sc.BeginFrame()
 			if _, _, err := readFrameDeclared(sc); err == nil || err == session.ErrPeerClosed {
 				t.Fatalf("after the first frame: %v, want the transport ended with no CLOSE and no frame", err)
+			}
+		})
+	}
+}
+
+// Keystone's reading of PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.2 (K-02d-1, 2026-12-02): the
+// declared drain deadline runs FROM THE DECISION on a refused first `authenticate` — one
+// budget for writing the coded refusal, writing the responder's CLOSE and the drain — and
+// is not restarted when the drain begins. With the drain deadline at 600 ms and the
+// refusal's write held 400 ms past the decision (the test seam), an initiator that reads
+// the refusal and the CLOSE and never sends its own: the refusal and the CLOSE arrive,
+// and the transport ends by the deadline measured from the decision (here: under 850 ms
+// of it), not 600 ms after the drain began (~1000 ms). Red before (the deadline was set
+// at the drain's start).
+func TestD6DrainDeadlineRunsFromTheDecision(t *testing.T) {
+	oldD := drainDeadline
+	drainDeadline = 600 * time.Millisecond
+	decided := make(chan time.Time, 1)
+	afterAuthenticateDecided = func() {
+		decided <- time.Now()
+		time.Sleep(400 * time.Millisecond)
+	}
+	defer func() { drainDeadline, afterAuthenticateDecided = oldD, nil }()
+	for i, ch := range p4Bindings {
+		t.Run(ch, func(t *testing.T) {
+			p, ln := sessPeerOn(t, ch, byte(0xC0+i))
+			me, _ := MakeIdentity(fixedSeed(byte(0xC8 + i)))
+			w := rawSessionOn(t, ch, ln.Addr().String(), p.LocalPeer())
+			defer w.Close()
+			d6Refuse(t, w, me) // the coded refusal, then the CLOSE: both inside the budget
+			var at time.Time
+			select {
+			case at = <-decided:
+			default:
+				t.Fatal("the decision seam never ran")
+			}
+			ended, err := rawEnded(w, 3*time.Second)
+			end := time.Since(at)
+			if !ended {
+				t.Fatalf("the drain still open %v after the decision", end)
+			}
+			if end > 850*time.Millisecond {
+				t.Fatalf("the transport ended %v after the decision (%v), want by the 600 ms drain deadline measured from the decision", end, err)
 			}
 		})
 	}

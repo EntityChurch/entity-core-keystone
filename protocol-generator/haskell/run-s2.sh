@@ -364,7 +364,9 @@ run() {
 #         address is inside the dial's one bound, +1 DialBoundSpec (a resolver that does not
 #         answer; red at 25 s with the lookup put back ahead of the clock). The floor also
 #         takes up the six examples added since 1140 without a raise.
-FLOOR="${HS_TEST_FLOOR:-1147}"
+#   1153 = 2026-12-02, K-02d-1 (keystone's reading of -42-A DRAFT 6 §4.2: the drain deadline
+#         runs from the decision), +6 Draft6Spec (K-02d-1 a/b per binding; red x6 before).
+FLOOR="${HS_TEST_FLOOR:-1153}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

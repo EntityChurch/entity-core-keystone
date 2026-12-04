@@ -287,7 +287,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        TestP4InputThroughCountsToTheDeliveredByte → …CountsToTheMessageEnd.
 #  437 = PROPOSAL-POST-0.8.3.42-A DRAFT 6 (2026-12-02): + six in p4_draft6_test.go (the unit's
 #        later bytes given back, the drain's ends (i)/(iii)/(v), (f) met at the decision, P7-a).
-FLOOR="${GO_TEST_FLOOR:-437}"
+#  438 = K-02d-1 (2026-12-02, keystone's reading of -42-A DRAFT 6 §4.2): + TestD6DrainDeadlineRunsFromTheDecision
+#        (p4_draft6_test.go: the drain deadline runs from the decision, one budget for the refusal's write,
+#        the CLOSE and the drain), red before on all three bindings.
+FLOOR="${GO_TEST_FLOOR:-438}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

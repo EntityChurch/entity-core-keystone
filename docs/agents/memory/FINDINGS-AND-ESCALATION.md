@@ -876,3 +876,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   go (T1), each asserted that §7.3 does not pin Ed448, and the paragraph does. A negative about the text is still a
   negative: open the paragraph. **Enforcement:** none yet. The procedure lives here until a second blind round shows
   whether it generalizes.
+
+- **Spec question or ours: the line is not just "different bytes" (2026-12-02, `-42-A` DRAFT 8).** Arch's test, *"bring
+  it if two implementations could put different bytes on the wire for one input"*, is right for timers: where (f)
+  stops and where the drain deadline starts are ours (we decided them in `-02-d`; arch's DRAFT 7 ruled them and DRAFT 8
+  withdrew the rulings). But the same withdrawal dropped the only text requiring a refused session to END at all
+  (§4.0's drain deadline is a MAY), which sends identical bytes either way. **The split we use:** the *value* of a
+  bound and *where it starts* are the implementation's; *that a bound exists* is the spec's (§4.10's own division);
+  and *whether and when the transport ends* is output, not internal. Raised as K-02e-1 in ours `-02-e`. **Also on the
+  line, kept as a reading:** *received before the responder's first frame* (only a non-conformant initiator sees it).
+  **Enforcement:** none; a candidate until the line is crossed a second time.

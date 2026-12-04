@@ -289,6 +289,7 @@ contract — check it (not the dated STATUS narrative) first.
   are the spec's type definitions.)
 - **`protocol-generator/<lang>/reference/` golden files** — a drift signal (diff across runs),
   not a determinism guarantee; never edited to mask a regression.
+- **A choice the text leaves to the implementer is ours: decide it, build it, state it so arch can disagree. Never route it as a question.**
 - **Never write to the architecture repo** (or any sibling). Reviews, proposals, and feedback are
   **written in THIS repo's `docs/outbox/`**; the recipient pulls them in
   on its own schedule. A direct cross-repo commit, even with good content, lands as an

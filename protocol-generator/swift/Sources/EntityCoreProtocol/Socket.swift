@@ -34,6 +34,8 @@ func onBlockingThread<T: Sendable>(_ work: @escaping @Sendable () -> T) async ->
 public final class Socket: @unchecked Sendable {
     let fd: Int32
     private var closed = false
+    /// `shutdownBoth` ran (the descriptor is kept).
+    private var shut = false
     private let lock = NSLockBox()
 
     init(fd: Int32) {
@@ -118,8 +120,14 @@ public final class Socket: @unchecked Sendable {
     /// can reuse the number under a blocked reader): every blocked read and write on it returns.
     /// The dial bound (§4.10(i)) uses it to end an establishment that ran out of time.
     func shutdownBoth() {
-        lock.withLock { if !closed { _ = shutdown(fd, Int32(SHUT_RDWR)) } }
+        lock.withLock { if !closed { shut = true; _ = shutdown(fd, Int32(SHUT_RDWR)) } }
     }
+
+    #if DEBUG
+    /// Test-only: the stream was shut down or closed (a stalled-write hook waits on it, as a
+    /// write blocked on a peer that never reads returns only then).
+    var isShutForTesting: Bool { lock.withLock { shut || closed } }
+    #endif
 }
 
 /// A TCP listener.

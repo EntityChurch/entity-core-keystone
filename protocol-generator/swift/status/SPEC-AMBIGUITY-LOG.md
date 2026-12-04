@@ -599,3 +599,23 @@ the three binding rows), on top of the DRAFT 5 build above. `Draft6Tests` (4 cas
   after the first frame was read: red before, green after. Go's DRAFT 6 oracle saw the old CLOSE as 19 bytes (ecs)
   and 3 (tls13).
 - **Other pre-establishment exits: no byte, unchanged** (`testO4…`, PC/PD, DepthBoundTests).
+
+## 2026-12-02 — K-02d-1: the drain deadline runs from the decision (keystone's call)
+
+**Reading taken (keystone's, of `PROPOSAL-POST-0.8.3.42-A` DRAFT 6 §4.2):** *"at the drain deadline (§4.0)"* does not
+say when the deadline starts; the peer declares it (`SessionBounds.drainDeadlineMs`, 30 s), so the start is ours to
+declare. It runs **from the decision** to refuse the session's first `authenticate`, before the coded refusal is
+written, and bounds — as one budget, never restarted — writing the refusal, writing our `CLOSE`, and the drain.
+**BEFORE (until 2026-12-02): from the drain's start** — armed in `beginClose`, after the refusal was written, so
+neither write was under any deadline; and the timer's expiry entered the `Connection` actor, which a blocked write
+holds, so even the `CLOSE` write was unbounded in practice.
+
+- `Connection.refusalDecided` (new) runs at each of the three refusal decisions (`handleRaw`'s salvaged authenticate,
+  `handlePreEstablishment`'s mistyped one, and the dispatched one — `peer.isEstablished` is now read before the answer
+  is sent): `onRefused` (§4.10(f) stops — moved with it from after the write to the decision) and
+  `armDrainDeadline` (new; arms once, `beginClose` and `remoteClosed` no longer restart it). On expiry it shuts the
+  socket down from outside the actor (`Socket.shutdownBoth`), then `finish`es.
+- `DrainFromDecisionTests` (2 cases, all three bindings, drain deadline 1 s via a test hook, one write stalled until
+  the transport is shut under it or 6 s): DD1 stalled refusal, DD2 stalled `CLOSE`. Red before (DD1 ~7.0 s, DD2
+  ~6.0 s, limit 2.5 s); green after (~1 s). Plants in the file header, both run red.
+- CLOSE-first, the closed list of drain ends, P7-a: unchanged (`Draft6Tests`, `HoldAndDrainTests` green).

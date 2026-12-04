@@ -500,6 +500,39 @@ func RunA42(addr, peer string) A42Report {
 	p4("P4-b/one-message", "401, then the close; nothing answers the pipelined frame", true, true)
 	p4("P4-b/separate", "401, then the close; nothing answers the pipelined frame", true, false)
 
+	// Q-close is a KEYSTONE row (2026-12-02, DRAFT 6 §4.2's CLOSE-first): the refused
+	// authenticate and the initiator's CLOSE are written back to back, nothing read between,
+	// so the CLOSE is already waiting when the responder decides. go's rows send their CLOSE
+	// only after reading the responder's, and so cannot see a responder whose CLOSE is sent
+	// from another task than its drain and lost to the queued one (haskell until a10133c4:
+	// 401, then a bare transport end, 20/20).
+	func() {
+		const name, want = "Q-close", "401, then the responder's CLOSE, with the initiator's CLOSE already queued"
+		rs, sh, err := a42Open(addr)
+		if err != nil {
+			add(name, false, want, err.Error(), "error")
+			return
+		}
+		defer rs.close()
+		auth, err := a42RefusedAuth(rs, sh)
+		if err == nil {
+			err = rs.sendFrame(auth)
+		}
+		if err == nil {
+			err = rs.sendClose()
+		}
+		if err != nil {
+			add(name, false, want, err.Error(), "error")
+			return
+		}
+		st, _, _, got := a42Next(rs)
+		ok, why := rs.endsWithClose(5 * time.Second)
+		if ok {
+			why = "the responder's CLOSE"
+		}
+		add(name, false, want, got+"; then "+why, yn(st == 401 && ok))
+	}()
+
 	// X-1 and X-2 are KEYSTONE'S rows, not -42-A §4's: a frame past the nesting-depth bound
 	// pipelined behind an authenticate. DRAFT 3's §4.2 judges it after the authenticate,
 	// "a frame on the established session", which is a coded 400 invalid_request (§4.10(d),

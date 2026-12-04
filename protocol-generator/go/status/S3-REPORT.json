@@ -3,10 +3,10 @@
   "axis": "s3",
   "result": "GREEN",
   "rc": 0,
-  "seconds": 30,
+  "seconds": 31,
   "oracle_commit": "4d8a5999f024bbbd44dfa049a9d9611cea383b86",
-  "tree_digest": "6d01e635325086c30a2bd67bd3400839fca2a1cc6727a8d31dd19b4549585bf4",
-  "taken_at": "2026-12-03T00:02:17Z",
+  "tree_digest": "066b04b1916d40643673b1678177330c5f44f35c3e03f98c0629cab51d1bc3e7",
+  "taken_at": "2026-12-03T00:45:56Z",
   "log_tail": [
     "dial-probe: ok channel=ecs responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes",
     "dial-probe: ok channel=tls13 responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes",
