@@ -372,7 +372,7 @@ mod seeded {
         out
     }
 
-    /// The SESSION-VECTORS-DRAFT.md negative rows, in its order, with the codes §4.7 fixes:
+    /// The C-ABI-SESSION-VECTORS-DRAFT.md negative rows, in its order, with the codes §4.7 fixes:
     /// a caller error at seal is EC_INVALID_ARGUMENT (session alive), every wire or crypto
     /// failure is EC_SESSION_FAILED (terminal).
     #[test]

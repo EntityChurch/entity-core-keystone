@@ -118,7 +118,7 @@ target_include_directories(regression_test
 target_link_libraries(regression_test PRIVATE ${SODIUM_LIB})
 
 # ── session test (EC_TEST_SEEDS): handshake + transport, the seeded vector set
-# (spec/SESSION-VECTORS-DRAFT.md) -> JSON, the negative rows. Not a release artifact.
+# (spec/C-ABI-SESSION-VECTORS-DRAFT.md) -> JSON, the negative rows. Not a release artifact.
 add_executable(session_test src/session_test.c $<TARGET_OBJECTS:core_obj> $<TARGET_OBJECTS:ed448_obj> $<TARGET_OBJECTS:session_testseeds_obj>)
 target_include_directories(session_test PRIVATE ${SESSION_INCLUDES})
 target_compile_definitions(session_test PRIVATE EC_TEST_SEEDS)

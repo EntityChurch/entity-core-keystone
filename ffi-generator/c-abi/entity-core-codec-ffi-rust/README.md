@@ -87,7 +87,7 @@ must print nothing).
 ```
 cargo test --release --locked                        # handshake + transport, random ephemerals
 cargo test --release --locked --features test-seeds  # + seeded vectors -> output/scratch/session-vectors/rust{,-rev14}.json (rev 14)
-                                                     #   + every negative row of SESSION-VECTORS-DRAFT.md
+                                                     #   + every negative row of C-ABI-SESSION-VECTORS-DRAFT.md
 ```
 
 These vectors are self-generated. At revision 14 (2026-10-12) they agree with the C impl's on

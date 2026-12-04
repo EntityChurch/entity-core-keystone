@@ -296,7 +296,7 @@ A standalone `ec_entity_original_bytes(bytes_ptr,len, out_ptr,out_len_ptr)` MAY 
 > as revisions 3–14 write it (unchanged since revision 3), the transport as revision 14 writes it — plaintext
 > `type ‖ body`, `DATA` and `CLOSE` only, no rekeying and no padding. **Both implementations carry it** (C over
 > libsodium 1.0.22, Rust over RustCrypto `ml-kem` 0.3.2), written independently of each other, and their seeded
-> vectors (`SESSION-VECTORS-DRAFT.md`) agree on every field — the agreed set is
+> vectors (`C-ABI-SESSION-VECTORS-DRAFT.md`) agree on every field — the agreed set is
 > `conformance/session-vectors-draft.json`. **The Go reference's independently produced vectors agree on every
 > handshake, retry-prologue and transport field** (2026-10-12); the negative codes are this ABI's alone. The
 > symbols are exported, but declared only in `entitycore_session_draft.h`; nothing below enters

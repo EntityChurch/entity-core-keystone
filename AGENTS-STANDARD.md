@@ -65,9 +65,17 @@ with an independent lifecycle. You are working inside one of them; see its `AGEN
   coordination goes through a review hand-off. If you read a sibling repo, treat its git as
   read-only: `git status` first, stage **specific paths**, never `git add -A` in a repo that
   is not your working directory.
+- **Commit every unit of work; push every session.** Work that is uncommitted or unpushed
+  exists on one disk only.
+- **On the host, touch only what you created.** Do not end a process you did not start: hand
+  the operator the exact command, ready to paste — `kill <pid>`, the PID found yourself, and
+  what it is. Never a list of ports. No host-wide cleanup (`podman * prune`, `system
+  prune`). Never build under `/tmp` (it is RAM): use `~/.cache/scratch/<name>`, delete it after.
 
 ## Build & toolchain
 
+- **Name every podman cache mount** (`--mount=type=cache,id=<repo>-<purpose>`). An unnamed one
+  is shared by every image on the host and breaks a clean build.
 - **System toolchains, minimal dependencies.** Prefer stock tools (raw `podman run`, not
   podman-compose). Avoid `mise`, `just`, and bespoke toolchain managers.
 - **`make <verb>` is the build interface.** Most repos are thin `make` orchestration over
@@ -107,111 +115,12 @@ with an independent lifecycle. You are working inside one of them; see its `AGEN
 
 ## Routing packets — how a finding reaches another seat
 
-**Delivery in this polyrepo is: you commit a document to your own tree and the other party
-reads it.** There is no notification and no queue, so **a packet nobody enumerates is a
-packet nobody receives.**
-
-**Writing the packet is part of the work: never ask whether to.** When research or a review concludes,
-write up the results, write the packet for every seat they reach, commit both, and report them. *"Should I
-write a packet or handoff?"* is not a decision for the operator. It is the work, left undone.
-
-A routing packet lives in **`docs/outbox/`** — packets you have **sent**, and nothing else —
-named `ROUTING-<date>-<letter>-<recipient>-<slug>.md`. Once its recipients have acknowledged
-it, it moves to **`docs/archive/outbox/`**. **Never declare either in `CANONICAL-DOCS.toml`**:
-routing is internal. Not `inbox/` — that name is protocol surface in three repos.
-
-It **MUST** open with an addressee block, each field on its own line:
-
-```
-**To:** `entity-core-go`
-**From:** `entity-system-generator`
-**cc:** `entity-core-rust`, `entity-core-py`
-**Re:** <full stem of what this answers — never an abbreviated form>
-**Tip:** `dev` @ <sha>
-```
-
-`To:`, `From:` and `Tip:` are required. **A packet whose claim cannot be re-derived is an
-opinion**, so the tip is not optional. **Your addressable name is your repo's directory
-name**, and you state it in one line of your `AGENTS.md`.
-
-- **`To:` names repositories, one per line-item, never a person or a nickname.** Write the
-  full repo name. A brace list (`entity-core-{go,rust,py}`) is fine and is expanded.
-- **Check a `To:` by OPENING the named tree and finding the subject in it.** A
-  wrong-but-parseable `To:` is indistinguishable from a right one to every instrument there
-  is. Address the repo that holds the subject, not the one whose name matches the topic.
-- **`cc:` is a real distinction, not decoration** — it says *this is not addressed to you and
-  you are not on the hook for it.* A packet you need acted on goes in `To:`.
-- **The three fields go on their own lines.**
-
-### The id is unique or it is not an id
-
-`<date>-<letter>` is unique to one repository on one day, which is not unique.
-
-- **Cite a packet by its FULL stem**, never by date and letter alone — a citation the reader
-  cannot resolve is the failure that matters.
-- **Letters are per-day and per-repo** — never reuse one within a day in your own tree.
-
-### Record what you deliberately did NOT send
-
-**Your tracker gets a section for what you analysed and chose not to route**, with the reason,
-including anything you drafted and withdrew. **Deliberately-not-sent is invisible from the
-other side and reads identically to forgotten.**
-
-### Tracking what is open between two seats
-
-**Keep one tracker per counterpart at `docs/status/TRACKER-<counterpart-repo>.md`** — a living
-index, edited in place, so *"what is open between us"* is never reconstructed from a directory
-listing. Four sections: **open asks · corrections you owe them · filed, nothing owed back ·
-closed.**
-
-- **Stable ids, never renumbered.** A closed ask keeps its id.
-- **An ask is one sentence naming what must be decided**, not a summary of the packet.
-- **"Filed, nothing owed back" is a real section.** Most documents belong there; a review sent
-  for information is not an open ask.
-- **Say what state delivery is in.** *Filed* ≠ *routed* ≠ *answered*. Default to not
-  established.
-- **Archived is not delivered.** Close an ask on the counterpart's receipt or reply, never
-  because your own side of the work finished.
-
-### Receiving — the watermark
-
-**Every packet addressed to you gets a row on your tracker**, created by the session that
-learns of it, and it is discharged only by the owner confirming in their own tree. Answering
-in a reply and never recording it silts up the channel: the reply is in your outbox, and the
-next session reads neither. **A row is owed for packets you decline too** — from the sender's
-side a refusal and a silence are indistinguishable.
-
-**But first you have to know it exists.** One line in each
-`docs/status/TRACKER-<counterpart>.md`:
-
-```markdown
-_Last read `<counterpart>`'s outbox through `<date>`, at `dev` @ `<short-sha>`._
-```
-
-Fetch their repo, list every packet ADDED to their outbox since the tip you recorded
-(`git diff --name-only --diff-filter=A <tip> origin/dev -- docs/outbox docs/archive/outbox`),
-read the header, act or ignore, then move the line and record the tip you scanned at. That is the
-whole protocol — no tool, no registry, nobody writing into anyone else's tree. It finds
-packets that named you wrong and packets where you are only `cc:`, and it answers *"what have
-I not seen?"*
-
-Two things keep it honest, and skipping either turns it into a control that lies:
-
-- **Fetch first, and go by the recorded tip — never a filename date or file mtime.** A packet
-  committed later the same day carries your watermark's date and is not "after" it. A checkout you have
-  not pulled lists nothing new and looks exactly like a clean scan, and your watermark then
-  advances **past** packets you never saw — a permanent miss, not a late one. The tip you
-  record is what makes *"nothing new and I checked"* a different claim from *"nothing new."*
-- **If you cannot reach a counterpart's tree, write that in the tracker.** *Could not look* is
-  not *nothing to see*, and an omitted row reads as clean.
-
-**Any scanner of yours keyed to a PATH rather than to a counterpart goes blind the day a
-counterpart moves, and prints byte-identically to a clean scan.** Glob both homes, and name a
-counterpart with neither rather than counting it as zero.
-
-**And when you move your own packets, re-run your full gate set.** An exclusion keyed to
-`docs/status/` has just stopped covering them: a gate that fires on a packet you did not
-change is the gate starting to work, not the migration breaking something.
+**Delivery is: you commit a document to your own tree and the other party reads it.** No
+notification, no queue: **a packet nobody enumerates is a packet nobody receives.** **Writing
+the packet is part of the work: never ask whether to.** Packets you send live in
+`docs/outbox/`, never declared in `CANONICAL-DOCS.toml`. **Before you send, receive or track a
+packet, open `METHODOLOGY.md` §13**: the name, the required `To:`/`From:`/`Tip:` header, the
+per-counterpart tracker, and the watermark.
 
 ## Respect the protocol
 
@@ -251,6 +160,7 @@ only the part named. Open **one** doctrine, at task start, never speculatively.
 | you are about to add, change or claim a rule | **§3** the promotion ladder |
 | a named failure mode is in play | **§8** the anti-pattern catalog |
 | you are deciding what loads when | **§12** progressive discovery |
+| you are sending, receiving or tracking a routing packet | **§13** routing packets |
 
 **Then go and read the actual area** — the spec section, the substrate's real behavior, the
 sibling implementation's source — canonically, per D12, never from a summary of a summary.
@@ -315,6 +225,12 @@ Clean as you go. Drift is rejected at the PR gate by a tree-hygiene linter.
 
 - **One canonical home per fact.** Cross-reference, do not duplicate; the authoritative
   source wins on overlap. Never dump handoffs or analysis at repo root.
+- **Nothing executable under `docs/`, and no agent configuration committed** (`.claude/`,
+  hooks): programs go in `scripts/` or a tooling repo. A folder declared internal still
+  publishes its non-prose files.
+- **A released `CHANGELOG.md` section never changes.** New work goes under `[Unreleased]`; a
+  gate that reads the changelog reads only the section being prepared.
+- **One vendored spec text per pin.** Moving the pin removes the old copy in the same commit.
 - **Archive, do not delete.** Move closed docs to `docs/archive/` with an `INDEX.md`
   breadcrumb. Status snapshots are immutable once published. No `-v2` files.
 
@@ -398,7 +314,7 @@ Never push to the mirror; never `git push --mirror` or `--prune`.
 
 Scratch notes, personal preferences and machine-specific paths go in the git-ignored
 **`AGENTS.local.md`**, or a git-ignored **`.agents/`** directory for more than one file
-([ADR-0020]). Both are injectable, never committed, never shared — **not** in this file.
+([ADR-0020]). **If `AGENTS.local.md` exists, read it after `AGENTS.md`.** Never committed, never shared.
 
 ---
 

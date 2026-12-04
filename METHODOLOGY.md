@@ -158,6 +158,14 @@ Two corollaries, both learned the hard way:
   (workbench-go §5.)
 - **Assistants honor candidates pre-ratification.** A candidate is not "not yet a rule" — it is
   a rule whose *generality* is unproven. Apply it; just don't yet claim it generalizes.
+- **A named enforcement point that does not resolve is no enforcement point.** A gate renamed or
+  deleted under a rule leaves the rule reading enforced and enforcing nothing, and no review sees
+  it, because the sentence still names something. Check that every named gate resolves, by a lint
+  over the charter, not by the session that wrote it. (browser-rust: a ratified rule's two named
+  tests, one deleted and one renamed, months before anything noticed.)
+- **An early promotion carries its review.** A rule promoted under the exception below records
+  what it will be reviewed against and by when, and the review either discharges the terms or
+  demotes the rule. Terms with no review are a ratification nobody signed.
 
 There is one sanctioned exception to second-incident: a candidate may promote early when a
 **second distinct shape** of the same class is identified even without a second outage — e.g.
@@ -374,6 +382,25 @@ fix without knowing the root cause.
 subtask (F0–F8 in miniature); the audit pauses at the fix proposal, the feature builds the
 surface, the audit resumes and verifies on top of it.
 
+**Audit → foundation.** The same surface has needed a new fix in **three consecutive rounds**,
+or a fix has needed a fix **twice**: stop. The next step is FA0, not A0 — the premise is
+suspect, not the implementation. **Trigger it from the packet stream, not from memory:** a
+packet reporting a defect carries two header lines beside `Tip:`:
+
+```
+**Surface:** <spec> §<section>   (or `none`)
+**Fixes-hole-from:** <full packet stem>   (or `none`)
+```
+
+Once tripped, the next packet on that surface carries a **`## Foundation question`** section —
+*the holes*, each with a class label · *what the core already answers*, and why it is not
+reused · *the nearest outside analogue* (FA1 tier 1) — and the sender opens an ask on its
+architecture tracker: *is this surface's design right?* Fixing a live defect in your own code
+does not wait; **relaying the next cut does.** Opening the Foundation Audit is the operator's
+priority call. The two lines are optional until your repo adopts a gate that counts them; a
+gate that counts them fails on a defect packet with no `Surface:`, on a stem that resolves to
+no file, and on zero packets parsed.
+
 ---
 
 ## 8. The anti-pattern catalog
@@ -407,6 +434,16 @@ Cross-repo anti-patterns worth knowing by name everywhere:
   APIs and code, never the outcome the user sees. Generalizes well beyond pixels: any claim whose
   observable is outside what the harness can reach needs either a real gate or an **explicit
   disclosure in the commit body**.
+- **Error read as absence** — a read that could not establish a fact (not loaded yet, unreadable,
+  refused, not synced) answers *nothing there*, and something acts on it: a default written over the
+  real value, a boot mirror cleared, a grant revoked from a partial set. A two-valued read
+  (`Option`) of a four-valued fact is the shape. Fix shape: the read answers *here / absent / not
+  yet / unreadable*, and **an actor that cannot establish a fact acts on neither answer.** The
+  first symptom is often one boot or one reload later than the read, which is why it is misread.
+- **A gate named for a mechanism it does not exercise** — the gate passes with the mechanism
+  removed, because something upstream of it already did the work (a pass spawned before the
+  condition the gate sets up). Falsify the gate by removing its subject **before** naming what it
+  gates; a gate that stays green is a regression row under another name.
 
 ---
 
@@ -581,7 +618,116 @@ recursively, Codex has no import syntax and concatenates only files *named* `AGE
 **A tier that is declared but not wired is a control that does not exist.** If you add a tier-0
 file, wire it and say how it loads — do not write it into this table and assume a mechanism.
 
+**A tier-2 or tier-3 file is addressable by section, or it is capped.** "Opened by trigger" only
+saves context if the trigger opens *part* of the file. A looked-up file that must be read whole to
+find one entry is tier 0 by another route. Give it an index (an area file per topic, an `INDEX.md`
+with counts, stable anchors), or cap it.
+
 **And then go and read the actual area.** The doctrines tell you the shape of the work; they
 do not tell you the domain. Once the matching doctrine is open, the next move is research on
 the surface in front of you — the spec section, the substrate's real behavior, the sibling
 implementation's source — **read canonically, per D12, never from a summary of a summary.**
+
+---
+
+## 13. Routing packets — how a finding reaches another seat
+
+**Delivery in this polyrepo is: you commit a document to your own tree and the other party
+reads it.** There is no notification and no queue, so **a packet nobody enumerates is a
+packet nobody receives.** **Writing the packet is part of the work: never ask whether to.**
+When a review concludes, write the packet for every seat it reaches, commit, and report it.
+
+A routing packet lives in **`docs/outbox/`** — packets you have **sent**, and nothing else —
+named `ROUTING-<date>-<letter>-<recipient>-<slug>.md`. Once its recipients have acknowledged
+it, it moves to **`docs/archive/outbox/`**. **Never declare either in `CANONICAL-DOCS.toml`**:
+routing is internal. Not `inbox/` — that name is protocol surface in three repos.
+
+It **MUST** open with an addressee block, each field on its own line:
+
+```
+**To:** `entity-core-go`
+**From:** `entity-system-generator`
+**cc:** `entity-core-rust`, `entity-core-py`
+**Re:** <full stem of what this answers — never an abbreviated form>
+**Tip:** `dev` @ <sha>
+```
+
+`To:`, `From:` and `Tip:` are required. **A packet whose claim cannot be re-derived is an
+opinion**, so the tip is not optional. **Your addressable name is your repo's directory
+name**, and you state it in one line of your `AGENTS.md`.
+
+- **`To:` names repositories, one per line-item, never a person or a nickname.** Write the
+  full repo name. A brace list (`entity-core-{go,rust,py}`) is fine and is expanded.
+- **Check a `To:` by OPENING the named tree and finding the subject in it.** Address the repo
+  that holds the subject, not the one whose name matches the topic.
+- **`cc:` is a real distinction, not decoration** — it says *this is not addressed to you and
+  you are not on the hook for it.* A packet you need acted on goes in `To:`.
+
+### The id is unique or it is not an id
+
+`<date>-<letter>` is unique to one repository on one day, which is not unique.
+
+- **Cite a packet by its FULL stem**, never by date and letter alone — a citation the reader
+  cannot resolve is the failure that matters.
+- **Letters are per-day and per-repo** — never reuse one within a day in your own tree.
+
+### Record what you deliberately did NOT send
+
+**Your tracker gets a section for what you analysed and chose not to route**, with the reason,
+including anything you drafted and withdrew. **Deliberately-not-sent is invisible from the
+other side and reads identically to forgotten.**
+
+### Tracking what is open between two seats
+
+**Keep one tracker per counterpart at `docs/status/TRACKER-<counterpart-repo>.md`** — a living
+index, edited in place, so *"what is open between us"* is never reconstructed from a directory
+listing. Four sections: **open asks · corrections you owe them · filed, nothing owed back ·
+closed.**
+
+- **Stable ids, never renumbered.** A closed ask keeps its id.
+- **An ask is one sentence naming what must be decided**, not a summary of the packet.
+- **"Filed, nothing owed back" is a real section.** Most documents belong there; a review sent
+  for information is not an open ask.
+- **Say what state delivery is in.** *Filed* ≠ *routed* ≠ *answered*. Default to not
+  established.
+- **Archived is not delivered.** Close an ask on the counterpart's receipt or reply, never
+  because your own side of the work finished.
+
+### Receiving — the watermark
+
+**Every packet addressed to you gets a row on your tracker**, created by the session that
+learns of it, and it is discharged only by the owner confirming in their own tree. Answering
+in a reply and never recording it silts up the channel: the reply is in your outbox, and the
+next session reads neither. **A row is owed for packets you decline too** — from the sender's
+side a refusal and a silence are indistinguishable.
+
+**But first you have to know it exists.** One line in each
+`docs/status/TRACKER-<counterpart>.md`:
+
+```markdown
+_Last read `<counterpart>`'s outbox through `<date>`, at `dev` @ `<short-sha>`._
+```
+
+Fetch their repo, ask git which packet files were **added** since the tip you recorded, read
+the header, act or ignore, then move the line and record the new tip. That is the whole
+protocol, and it also finds packets that named you wrong or only `cc:` you.
+
+Two things keep it honest, and skipping either turns it into a control that lies:
+
+- **Fetch first, and scan by the recorded TIP — never a filename date, never file mtime.** An
+  unpulled checkout lists nothing new and looks exactly like a clean scan, and your watermark
+  then advances **past** packets you never saw — a permanent miss, not a late one. **And a
+  date is not a position:** a packet committed later the same day as your scan carries your
+  watermark's own date and is not "after" it. Ask git what arrived:
+  `git diff --name-only --diff-filter=A <recorded-tip> origin/<their-branch> -- docs/outbox docs/archive/outbox`.
+  Recording the tip is what makes *"nothing new and I checked"* a different claim from
+  *"nothing new."*
+- **If you cannot reach a counterpart's tree, write that in the tracker.** *Could not look* is
+  not *nothing to see*, and an omitted row reads as clean.
+
+**Any scanner of yours keyed to a PATH rather than to a counterpart goes blind the day a
+counterpart moves, and prints byte-identically to a clean scan.** Glob both homes, and name a
+counterpart with neither rather than counting it as zero.
+
+**When you move your own packets, re-run your full gate set**: an exclusion keyed to the old
+path has stopped covering them.

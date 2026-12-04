@@ -6,7 +6,7 @@
  * 1. libsodium API facts the implementation depends on (ML-KEM seed formats, whether
  *    enc checks ek, X25519 zero output), asserted against FIPS 203 via SHA3.
  * 2. a full initiator<->responder handshake with CSPRNG ephemerals + transport.
- * 3. the seeded vector set (SESSION-VECTORS-DRAFT.md) -> JSON.
+ * 3. the seeded vector set (C-ABI-SESSION-VECTORS-DRAFT.md) -> JSON.
  * 4. every negative row returns its EC code (EC_SESSION_FAILED for wire input, after
  *    which the handle is dead; EC_INVALID_ARGUMENT for a caller error, which is not).
  * 5. revision 14's transport: plaintext type || body, DATA/CLOSE only, CLOSE with a
@@ -235,7 +235,7 @@ static negrow NEG[32];
 static size_t NNEG = 0;
 static void neg(const char *name, int32_t code) { NEG[NNEG].name = name; NEG[NNEG].code = code; NNEG++; }
 
-/* The transport negatives of SESSION-VECTORS-DRAFT.md, each beside a control that the
+/* The transport negatives of C-ABI-SESSION-VECTORS-DRAFT.md, each beside a control that the
  * same construction with the one defect removed is accepted. */
 static void rev14_negatives(void) {
     ec_session_t *i, *r;
