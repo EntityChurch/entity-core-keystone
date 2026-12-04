@@ -578,10 +578,20 @@ cls class compile: 'execHandlerPath: anExec
  This implementation has no such early return (the leading / is stripped and the SAME
  conditional decides both spellings), so both inputs do reach it; tests/pd2.st drives both and
  labels which one is load-bearing, so the pair survives a later refactor that adds a guard."
+"⚠ CORRECTED 2026-10-25 (recipe C18(c)): the two spellings are NOT one conditional. This used
+ to drop `entity://` and then hand the authority to the same isPeerIdSeg: test as the absolute
+ form's first segment, so `entity://{non-base58}/system/tree` came back with its AUTHORITY still
+ attached. On the scheme spelling the authority is stripped UNCONDITIONALLY — it is the authority
+ by URI grammar, not a segment that happens to look like a peer-id; only `/X/p` asks the test.
+ tests/pd2.st pins both (`R3: scheme + NON-peer-id authority ...`)."
 cls class compile: 'peerRelativeOf: aUri
 	| u idx first |
 	u := aUri.
-	(u beginsWith: ''entity://'') ifTrue: [ u := u copyFrom: 10 to: u size ].
+	(u beginsWith: ''entity://'') ifTrue: [
+		u := u copyFrom: 10 to: u size.
+		idx := u indexOf: $/.
+		idx = 0 ifTrue: [ ^ '''' ].
+		^ u copyFrom: idx + 1 to: u size ].
 	(u beginsWith: ''/'') ifTrue: [ u := u copyFrom: 2 to: u size ].
 	idx := u indexOf: $/.
 	idx = 0 ifTrue: [ ^ u ].

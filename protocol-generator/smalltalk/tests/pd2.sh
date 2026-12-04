@@ -20,7 +20,7 @@
 # was consulted"), so a census cannot tell you what was dropped.
 set -uo pipefail
 
-PD2_FLOOR=41
+PD2_FLOOR=47
 
 ST_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ST_DIR"

@@ -14,9 +14,43 @@ All notable changes to this peer. Spec-version tracked literally per the keyston
 ### `0.8.2.25` → `0.8.2.31` sweep — §1.4's PD-2 outbound sub-dispatch gate
 
 Applied per `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`, including its
-FIELD CORRECTIONS C1–C17. **Nothing was executed:** the `pharo-toolchain` image does not
-currently build (its Pharo VM comes from a rolling URL whose content changed), so this change is
-source-verified against the swept reference peers and is **owed a census** before any pin moves.
+FIELD CORRECTIONS C1–C17. It was written from reading alone (the `pharo-toolchain` image could
+not build: its Pharo VM came from a rolling URL whose content changed), and was **loaded, run and
+measured on 2026-10-25** — see *Verified* below.
+
+#### Verified (2026-10-25)
+
+- **Image:** `pharo-toolchain` builds again. The VM is fetched from its versioned, immutable
+  name (`PharoVM-v10.3.9+0.33e04bb`, re-pinned by SHA-256 at fetch time) instead of the
+  `get-files/130/…-stable.zip` alias, and every fetch is bounded (`--speed-limit`/`--max-time`).
+- **Gates:** S2 green (conformance 71/71, int-boundary, crypto-accept, SUnit 6/6 + 4/4);
+  S3 green (SELFTEST 25/25, handler-resolution 6/6, **PD-2 47/47 at floor 47**, SMOKE 6/6).
+- **Census** at the retired `78db4a9` oracle, executed set `7aa6f3de…`:
+  **`778 · 334P/337W/0F/107S`**, check-set gate PASS, no `budget_exhausted`, and **0 of 778
+  severities moved** against the prior report. The one non-carve-out skip is
+  `connect_ping_before_hello`, the cohort-wide disclosed gap present in the baseline.
+  `dispatch_outbound_reentry` PASSES. The predicted ambient `400 → 403` transition moves
+  nothing because the `78db4a9` set has no ambient probe (recipe C25).
+- **Two substrate defects in the swept test file, both fatal before case one:** `tests/pd2.st`
+  as swept did not COMPILE — 64 top-level temporaries exceed one method's frame
+  (`Cannot compile -- stack including temps is too deep`; past 64 it is `genStorePopTemp: index
+  out of range 0 to 63`). Section temps now live in `[ | … | … ] value` blocks. And a handler
+  case that got past the gate raised out of `drive` and killed the driver with no case named;
+  `drive` now answers the raise as a red case.
+- **Two source fixes:** `peerRelativeOf:` stripped the `entity://` authority only when it was
+  peer-id-shaped — recipe C18(c) says the authority is stripped UNCONDITIONALLY; and the
+  dispatch-outbound bundle now carries THIS peer's identity (C20), which the per-link grantee
+  check needs when a caller's envelope does not.
+- **Six cases added (41 → 47):** R3 scheme + non-peer-id authority (C18(c)); a THIRD-peer-minted
+  credential (antecedent: verifies rooted at its real minter; refused in the target frame;
+  relaxes nothing); and the relaxation's own `peers` scope end to end (antecedent scoped to the
+  target → ALLOW; scoped to a third peer → REFUSE).
+- **Plants, each reddening named cases and restored byte-for-byte:** D1, D2, D3 (one BYPASS row
+  each); D4 (BYPASS/D4, AMBIENT, the scope row, R13); R7 root-granter (four R7 rows incl. both
+  third-party rows); R8 quorum guard (R8(b), R8(c) — antecedent R8(a) stays green); R9 clauses
+  1–5 (each its own clause row; clause 2 also the third-party and quorum rows); relaxation scope
+  ignored (BYPASS/D4 + the scope row); R3 unconditional strip; C18(c) authority conditional;
+  R5 own-grant check removed.
 
 **The arc is one mechanism, not eleven:** `check_permission` now runs on the executing handler's
 OWN grant, on all four dimensions, BEFORE a locally-originated sub-dispatch leaves the peer
@@ -46,7 +80,8 @@ minted by the TARGET peer relaxing Dimension 4 — and only Dimension 4.
 - `src/EntityCore-Peer/EcHandlerContext.st` + `EcPeer.st` — the dispatcher carries the RESOLVED
   handler pattern into the context (it keys the handler's own grant), and binds that grant at
   install; `EcWire` gained the optional §4.4 `resource` on the EXECUTE builder.
-- `tests/pd2.st` + `tests/pd2.sh` + `Makefile` + `run-s3.sh` — **41 local PD-2 assertions**, and
+- `tests/pd2.st` + `tests/pd2.sh` + `Makefile` + `run-s3.sh` — **41 local PD-2 assertions** (47
+  after verification, above), and
   they are the only thing that measures the rule: the gate has no wire-observable surface, so
   the oracle's `dispatch_outbound_*` checks going green is not evidence for it. The harness
   reads the driver's **exit code** AND asserts a **pass-count floor** — the first catches a case

@@ -87,7 +87,7 @@ carried a stale note that a counterpart had no committed `docs/outbox/` — all 
 while its own body recorded and closed their `09-16-a`** — the index understating what had been read,
 which is the opposite direction from the usual failure and just as wrong.
 
-### The peer catch-up: 8 of 20 pinned to `0.8.2.31`, and what the sweep actually IS
+### The peer catch-up: 20 of 20 pinned to `0.8.2.31`, and what the sweep actually IS
 
 **Oracles built and anchor-matched** (`78db4a9`, fingerprint `8261a033…`, check set `866ef058…`), and
 the rig was proven before anything was touched: `python` re-measured **778 · 335P/336W/0F/107S**,
@@ -109,22 +109,28 @@ listening.
 named cases red — `tcl` 17 of 17 caught. **Then three more, measured the same way** — `sql` (16/16, 55
 checks, plant-verified), `fortran` (15 + 1 N/A, 53 assertions, its own gate floor raised 18 → 71) and
 `oz` (15 + 1 N/A, 40 cases, four per-dimension rows; `328P/343W/0F/107S`, matching its own baseline
-exactly). **12 remain**, and the counter only moves on a verified census: a pin does not move on a
-worker's report.
+exactly). The counter only moves on a verified census: a pin does not move on a worker's report.
 
-**Eight of those twelve are swept in source and awaiting measurement** — `forth`, `datalog`, `unison`,
-`apl`, `pd`, `wasm-wat`, `smalltalk` and `turbowarp`, each with its own gate authored (`pd`'s is a
-65-case known-answer test compiled from its real external, with the verdict placed on the Pure Data
-canvas so the refusal is discharged by graph topology rather than by a string in C; `turbowarp` owed
-only the gate, because it loads its whole protocol engine from a peer that is already swept).
-**Not one of the eight has been compiled or run**, so none of them is a number: the recipe's own meta-lesson is that a worker's green
-suite is not a measurement, and it was earned by `io` passing 96 of its own cases and 29 of 29 planted
-defects before its census came back red. `io` itself is swept and owed a quiet lane; `smalltalk`'s
-measurement is blocked on a toolchain image that does not build.
+**The last twelve closed on 2026-10-25, each measured the same way** — `forth`, `datalog`, `unison`,
+`apl`, `pd`, `wasm-wat`, `smalltalk`, `turbowarp` and `io`, which had been swept in source from
+reading alone and never run, and the three ISA peers `asm-x86_64`, `asm-arm64` and `riscv64`, which
+had not been swept at all and were ported from the verified `wasm-wat` structure. Every one is
+`778 · 0F` at the set it was last measured at, with **0 of 778 severities moved**. Each ran its own
+gate for the first time and was planted until named cases turned red. Two of the eight read-only
+sweeps did not compile or load as written (`smalltalk`'s test exceeded a Pharo method frame;
+`wasm-wat`'s hand-laid test data overwrote its own hashes). The swept gate code itself was right
+wherever it ran. What was wrong was the evidence. **On every peer measured for it — seven of seven —
+deleting the check that a credential's root is the *target* turned nothing red**, because no test
+fixture was minted by a third party. Each of those peers gained that case, and the recipe now
+requires it. `io`'s earlier red census was host load against a 60-second idle close; on a quiet host
+it measured `778 · 0F` like the rest.
 
-⛔ **And the recipe is the artifact the sweep is actually producing.** Thirteen peers swept against it
-have returned **36 defects in the recipe itself**, seven of them reached independently by two or more
-workers — most in its EVIDENCE tests rather than its rules, which is the failure that matters: a rule
+The whole cohort now implements at least `0.8.2.31`. That is still a statement about one set of
+vectors and one generation lineage — cohort-consistent, not independent convergence.
+
+⛔ **And the recipe is the artifact the sweep is actually producing.** Sixteen peers swept against it,
+and the first execution of the eight read-only sweeps, have returned **45 defects in the recipe
+itself**, nine of them reached independently by two or more workers — most in its EVIDENCE tests rather than its rules, which is the failure that matters: a rule
 whose test is inert certifies the absence of the thing it was written to find. The heaviest are a
 URI-normalization rule that never stated its own ordering (so a peer silently keeps the peer segment,
 and the correction's own replacement test does not catch it), a "narrow the scaffold grant" rule that

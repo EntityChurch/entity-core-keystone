@@ -173,6 +173,12 @@ ecPeer compile: 'handleValidateDispatchOutbound: ctx
 	 resolves OUT OF THE BUNDLE, plus the negative (drop the cap signature -> unverifiable)."
 	bundle := EcEnvelope root: ctx envelope root.
 	ctx envelope included do: [ :e | bundle include: e ].
+	"C20: THIS PEER''S OWN IDENTITY IS A BUNDLE MEMBER. A credential minted FOR us names US as
+	 grantee, and §5.5''s per-link grantee check resolves it out of this bundle; a caller need not
+	 carry our identity in its envelope, and if it does not every legitimate reentry fails closed
+	 with a symptom indistinguishable from an authority refusal. Added to the BUNDLE, never the
+	 store — the store route would also let a cap rooted at us verify with its granter absent."
+	bundle include: identity peerEntity.
 	hasCred ifTrue: [
 		bundle include: capEnt.
 		granters do: [ :e | bundle include: e ].

@@ -260,6 +260,21 @@ check("and the wrapper refuses the target-minted root, as it did before the swee
 check("R7 relaxes root trust ONLY: a bad per-link signature still DENYs in the target frame",
     Capability verifyCapabilityChainRootedAt(LP, TP, store,
         credBadSig, bundleOf(list(credBadSig, idT peerEntity, idX peerEntity, sigBad))) == "DENY")
+// ⛔ recipe C37 (2026-10-25): every fixture above is target-, local- or quorum-minted, and
+// none of them separates "the root must be the TARGET" from "the root must not be LOCAL".
+// Only a credential minted by a THIRD peer does. Antecedent first: it is a valid chain.
+credThird := mintBy(idX, idL idHash, narrowGrants(nil))
+sigThird := idX sign(credThird)
+bThird := bundleOf(list(credThird, idX peerEntity, idL peerEntity, sigThird))
+check("C37 antecedent: a THIRD-PARTY-minted root is accepted in ITS OWN frame",
+    Capability verifyCapabilityChainRootedAt(LP, XP, store, credThird, bThird) == "ALLOW")
+check("C37: the same third-party-minted root is REFUSED in the TARGET frame",
+    Capability verifyCapabilityChainRootedAt(LP, TP, store, credThird, bThird) == "DENY")
+check("C37: ... and in the LOCAL frame",
+    Capability verifyCapabilityChainRootedAt(LP, LP, store, credThird, bThird) == "DENY")
+xrel := Capability targetMintedPeersRelaxation(LP, TP, store, credThird, bThird, false)
+check("C37: a third-party-minted credential relaxes NOTHING toward the target",
+    xrel at(0) == false and(xrel at(1) == nil))
 
 // ══════════════════════════════════════════════════════════════════════════════
 // R8 — a MULTI-SIGNATURE (K-of-N) root NEVER relaxes Dimension 4 (§1.4, 0.8.2.19)
@@ -622,7 +637,7 @@ check("presented: a TWO-granter, TWO-signature K-of-N bundle all reaches `includ
 ("=== sweep 0.8.2.31: " .. (ran - fails) .. " pass / " .. fails .. " fail (" .. ran .. " cases) ===") println
 // ASSERT THE COUNT, not merely that the failure list is empty: a gate that examined zero
 // things prints the same word as one that examined every case.
-if(ran < 96, ("FAIL: only " .. ran .. " cases executed; the suite lost cases") println; System exit(1))
+if(ran < 100, ("FAIL: only " .. ran .. " cases executed; the suite lost cases") println; System exit(1))
 if(fails > 0, System exit(1))
 // THE POSITIVE VERDICT LINE IS THE GATE, NOT THE EXIT CODE, and that is measured rather than
 // stylistic: `io` EXITS 0 ON AN UNCAUGHT EXCEPTION (verified in this peer's own image -- a

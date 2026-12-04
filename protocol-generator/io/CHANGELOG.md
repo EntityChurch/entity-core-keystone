@@ -1,5 +1,20 @@
 # Changelog — entity-core-protocol-io
 
+## [Unreleased]
+
+### Measured — the `.31` sweep holds at the 778 set, on a quiet host
+
+- **The 2026-09-27 census was VOID, not red.** It read `314P/337W/20F` because host load pushed
+  the oracle's silent shared session past `Transport.io`'s 60 s idle close. It has now been
+  re-measured on a quiet host (2026-10-25): `concurrency` took 1m52s and 1m35s, inside the
+  quiet range. Census at the retired 778 set: `778 · 334P/337W/0F/107S`, 0 of 778 severities
+  moved against the pre-sweep report.
+- **R7 was blind to a third-party mint (recipe C37).** Every R7 fixture was target-, local- or
+  quorum-minted, so a root check that only refused LOCAL granters in a foreign frame passed all
+  96 cases. Four rows were added with a credential minted by a third peer: it is accepted in its
+  own frame (the antecedent), refused in the target and local frames, and relaxes nothing toward
+  the target. Under that plant, exactly the two rule rows redden. The floor is 100.
+
 ## v0.1.0-pre (2026-07-15)
 
 Initial full core peer — **tracks ENTITY-CORE-PROTOCOL v0.8.0 / V8** (Layers 0–4).

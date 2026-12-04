@@ -15,7 +15,7 @@ entry doit (the live-image single-doit constraint, A-ST-010).
 
 ## Dependencies
 
-- **Pharo 13.0** (build.732, on the Linux-x86_64 stable VM) — the VM + base image. Bundles UFFI
+- **Pharo 13.0** (build.732, on PharoVM v10.3.9 Linux-x86_64) — the VM + base image. Bundles UFFI
   (the `ffiCall:module:` FFI wordset), SUnit, the `Socket` class, `Float asIEEE64BitWord`/
   `asIEEE32BitWord`, and arbitrary-precision integers. The `pharo-toolchain` container pins the
   image + VM by SHA-256 (`containers/pharo-toolchain/Containerfile`).

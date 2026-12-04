@@ -60,7 +60,7 @@ native tag `2026.04.20-native-final`; Socket + EntityCodec addons; the C-ABI cod
 # origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:
 # the separate harness was retired 2026-09-03 and its three checks run for all 46 peers.
 make s2                     # (inside the container) codec gate
-make pd2                    # (inside the container) the §1.4 PD-2 gate, 96 cases
+make pd2                    # (inside the container) the §1.4 PD-2 gate, 100 cases
 make unit                   # (inside the container) multisig accept path + both sweeps
 io src/main.io --port <p> --name <NAME> [--validate] [--debug-open-grants]
 ```

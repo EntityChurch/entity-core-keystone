@@ -26,21 +26,18 @@ Covers, from the 0.8.2.25 -> 0.8.2.31 sweep recipe:
 Runs headless against the peer image; no network, no container beyond the toolchain. Prints
 `=== pd2: <pass> pass / <fail> fail` and RAISES on any failure."
 
-"ALL temporaries declared at the top: a single live-image doit compiles as ONE method, so a
- temp declaration cannot follow a statement (A-ST-010 / A-ST-013)."
+"Temporaries SHARED across sections are declared at the top: a single live-image doit compiles
+ as ONE method, so a temp declaration cannot follow a statement (A-ST-010 / A-ST-013). Every
+ section`s OWN temps live in a `[ | ... | ... ] value` block instead, and that is not style.
+ ⛔ ONE METHOD`S FRAME HAS A HARD CEILING. As swept (64 top-level temps, all at the top) this
+ file did not COMPILE: `Cannot compile -- stack including temps is too deep` (CompiledMethod
+ needsFrameSize:), and past 64 it is `genStorePopTemp: index out of range 0 to 63`. Either is a
+ compile error that kills the whole driver before case one, so a temp added up here is a temp
+ that can take all of PD-2 down. Add it to its section`s block (measured 2026-10-25)."
 | out pass fail check localIdent targetIdent thirdIdent otherIdent local targetId otherId
   scopeOf grantEntry mkCred mkEnv
-  cred credSig credEnv pairC relaxed relaxScope
-  qGmap qRoot qSigLocal qSigTarget qEnv qPair
-  selfCred selfSig selfEnv selfPair
-  badSig badEnv badPair
-  elseCred elseSig elseEnv elsePair
-  noGrantsCred noGrantsSig noGrantsEnv noGrantsPair
-  unresCred unresSig unresEnv unresPair
-  noSigEnv
-  peer ownGrant echoGrant ownEntry opsInc opsVals
-  gate mkParams mkCtx drive res unboundPath
-  listOf p1 p2 p3 p4 |
+  cred credSig credEnv relaxed relaxScope qRoot qEnv
+  peer ownGrant gate |
 
 out := WriteStream on: String new.
 pass := 0. fail := 0.
@@ -95,6 +92,8 @@ check value: ((EcCapAuthz peerRelativeOf: '/', targetId, '/system/tree') = 'syst
 	value: 'R3: /{peer}/system/tree -> system/tree (peer-id first segment IS stripped)'.
 check value: ((EcCapAuthz peerRelativeOf: 'entity://', targetId, '/system/tree') = 'system/tree')
 	value: 'R3: entity://{peer}/system/tree -> system/tree (scheme dropped, then the peer-id)'.
+check value: ((EcCapAuthz peerRelativeOf: 'entity://not-a-peer-id/system/tree') = 'system/tree')
+	value: 'R3: scheme + NON-peer-id authority -> system/tree (the authority is stripped UNCONDITIONALLY, C18(c))'.
 
 "══════════ R4 — grantPathFor: both pattern spellings, ONE key ══════════"
 check value: ((EcCapAuthz grantPathFor: 'system/validate/dispatch-outbound' local: local)
@@ -105,6 +104,7 @@ check value: ((EcCapAuthz grantPathFor: '/', local, '/system/validate/dispatch-o
 	value: 'R4: ABSOLUTE pattern maps to the SAME key (no doubled peer segment)'.
 
 "══════════ R14 — the scaffold grant, read off the peer that bootstrapped it ══════════"
+[ | echoGrant ownEntry opsInc opsVals |
 peer := EcPeer new.
 peer validate: true; openGrants: false.
 peer bootstrapWithSeed: (ByteArray new: 32 withAll: 16r11).
@@ -126,7 +126,10 @@ check value: (ownEntry notNil and: [ (EcCapAuthz grantScope: ownEntry key: 'peer
 check value: (echoGrant notNil and: [ (EcCapAuthz grantsOf: echoGrant) items isEmpty ])
 	value: 'R14: the echo handler grant is EMPTY (a table keyed by pattern, not a widened default)'.
 
+] value.
+
 "══════════ R7/R8/R9 — the chain fixtures ══════════"
+[ | qGmap qSigLocal qSigTarget |
 "(c) a SINGLE-SIGNATURE credential minted BY THE TARGET, naming this peer as grantee."
 cred := mkCred value: targetIdent value: localIdent idHash.
 credSig := targetIdent signatureEntityFor: cred contentHash.
@@ -138,6 +141,27 @@ check value: ((EcCapAuthz verifyChain: cred local: local rootedAt: local in: cre
 	value: 'R7: the same credential is REFUSED in the local frame (§5.5 root trust, unchanged)'.
 check value: ((EcCapAuthz verifyChain: cred local: local in: credEnv) ~= #allow)
 	value: 'R7: the un-parameterized call still means `rooted at local` (no call site changed meaning)'.
+
+"⛔ A credential minted by a THIRD peer — neither the target nor this peer. The target-minted and
+ self-minted fixtures above cannot see the ROOT-GRANTER test deleted on the TARGET arm: a target-
+ minted root passes it in the target frame either way, and a self-minted one is decided by
+ clause 1. Only a root whose granter is somebody else turns that test into the deciding one. The
+ ANTECEDENT is that this chain is otherwise valid — it verifies when rooted at its REAL minter —
+ so a refusal below can only come from the root-granter comparison."
+[ | thirdId thirdCred thirdSig thirdEnv thirdPair |
+thirdId := thirdIdent peerId.
+thirdCred := mkCred value: thirdIdent value: localIdent idHash.
+thirdSig := thirdIdent signatureEntityFor: thirdCred contentHash.
+thirdEnv := mkEnv value: thirdCred value: {
+	thirdCred. thirdSig. thirdIdent peerEntity. localIdent peerEntity. targetIdent peerEntity }.
+check value: ((EcCapAuthz verifyChain: thirdCred local: local rootedAt: thirdId in: thirdEnv) = #allow)
+	value: 'R7 third-party antecedent: a THIRD-peer-minted credential verifies rooted at its real minter'.
+check value: ((EcCapAuthz verifyChain: thirdCred local: local rootedAt: targetId in: thirdEnv) ~= #allow)
+	value: 'R7 third-party: the same credential is REFUSED in the TARGET frame (root granter is not the target)'.
+thirdPair := EcCapAuthz targetMintedRelaxation: thirdCred local: local target: targetId revoked: false in: thirdEnv.
+check value: (thirdPair first not)
+	value: 'R7/R9 third-party: a credential minted by a THIRD peer relaxes NOTHING for the target'.
+] value.
 
 "(a)+(b) a GENUINE 2-of-3 quorum root, co-signed by the local peer AND the target.
  ⭐ BOTH must be signers, and both must have signed: a quorum co-signed by the target but not
@@ -165,7 +189,10 @@ check value: ((EcCapAuthz verifyChain: qRoot local: local rootedAt: local in: qE
 check value: ((EcCapAuthz verifyChain: qRoot local: local rootedAt: targetId in: qEnv) ~= #allow)
 	value: 'R8(b): a K-of-N root co-signed BY THE TARGET is refused in the target frame'.
 
+] value.
+
 "══════════ R9 — the relaxation, clause by clause ══════════"
+[ | pairC qPair selfCred selfSig selfEnv selfPair badSig badEnv badPair elseCred elseSig elseEnv elsePair noGrantsCred noGrantsSig noGrantsEnv noGrantsPair unresCred unresSig unresEnv unresPair |
 pairC := EcCapAuthz targetMintedRelaxation: cred local: local target: targetId revoked: false in: credEnv.
 relaxed := pairC first. relaxScope := pairC second.
 check value: (relaxed and: [ relaxScope isNil ])
@@ -237,7 +264,10 @@ unresPair := [ EcCapAuthz targetMintedRelaxation: unresCred local: local target:
 check value: (unresPair ~= #raised and: [ unresPair first not ])
 	value: 'R9/C15: an UNRESOLVABLE grantee relaxes nothing and does NOT escape as a 401 refusal'.
 
+] value.
+
 "══════════ R6 — the merged in-band bundle ══════════"
+[ | noSigEnv |
 check value: ((credEnv includedForHash: cred contentHash) == cred)
 	value: 'R6: the credential resolves OUT OF the merged bundle, keyed by content hash'.
 "The NEGATIVE, which is the half the wire cannot check: the validator also carries the credential
@@ -245,6 +275,8 @@ check value: ((credEnv includedForHash: cred contentHash) == cred)
 noSigEnv := mkEnv value: cred value: { cred. targetIdent peerEntity. localIdent peerEntity }.
 check value: ((EcCapAuthz verifyChain: cred local: local rootedAt: targetId in: noSigEnv) ~= #allow)
 	value: 'R6 negative: drop the cap signature from the bundle and the chain is unverifiable'.
+
+] value.
 
 "══════════ R10 — the gate: COMPOSE, one BYPASS row PER DIMENSION, ambient, quorum ══════════"
 "gate — the peer`s OWN bound grant against one (target, handler, operation, resource) tuple. The
@@ -286,7 +318,40 @@ check value: (gate value: { local. 'system/validate/echo'. 'echo'.
 		'system/handler/system/validate/echo'. false. nil })
 	value: 'R10 D4 default: an absent `peers` scope resolves to {include:[local]} and PASSES for self'.
 
+"⛔ THE RELAXATION`S OWN `peers` SCOPE, END TO END. The D4 BYPASS row above hands the gate a
+ hand-built scope; these two derive it from REAL target-minted credentials through
+ targetMintedRelaxation:, so a relaxation that is honoured while its scope is ignored (or never
+ read off the credential) reddens here. The antecedent is the SAME shape scoped to the target."
+[ | thirdId mkScopedCred scCred scSig scEnv scPair okCred okSig okEnv okPair |
+mkScopedCred := [ :peerVals |
+	EcEntity type: 'system/capability/token' data: (EcVal map: {
+		'granter' -> (EcVal bytes: targetIdent idHash).
+		'grantee' -> (EcVal bytes: localIdent idHash).
+		'grants' -> (EcVal array: { EcVal map: {
+			'handlers' -> (scopeOf value: #('*')).
+			'operations' -> (scopeOf value: #('*')).
+			'resources' -> (scopeOf value: #('*')).
+			'peers' -> (scopeOf value: peerVals) } }).
+		'created_at' -> (EcVal uint: 1) }) ].
+thirdId := thirdIdent peerId.
+okCred := mkScopedCred value: (Array with: targetId).
+okSig := targetIdent signatureEntityFor: okCred contentHash.
+okEnv := mkEnv value: okCred value: { okCred. okSig. targetIdent peerEntity. localIdent peerEntity }.
+okPair := EcCapAuthz targetMintedRelaxation: okCred local: local target: targetId revoked: false in: okEnv.
+check value: (okPair first and: [ gate value: { targetId. 'system/validate/echo'. 'echo'.
+		'system/handler/system/validate/echo'. okPair first. okPair second } ])
+	value: 'R10 scope antecedent: a target-minted credential scoped {include:[target]} -> ALLOW'.
+scCred := mkScopedCred value: (Array with: thirdId).
+scSig := targetIdent signatureEntityFor: scCred contentHash.
+scEnv := mkEnv value: scCred value: { scCred. scSig. targetIdent peerEntity. localIdent peerEntity }.
+scPair := EcCapAuthz targetMintedRelaxation: scCred local: local target: targetId revoked: false in: scEnv.
+check value: (scPair first and: [ (gate value: { targetId. 'system/validate/echo'. 'echo'.
+		'system/handler/system/validate/echo'. scPair first. scPair second }) not ])
+	value: 'R10 scope: a VALID target-minted credential scoped to a THIRD peer relaxes nothing for the target -> REFUSE'.
+] value.
+
 "══════════ R1 — the plural carriers ══════════"
+[ | listOf p1 p2 p3 p4 |
 listOf := [ :m | peer entityListField: (EcEntity type: 'primitive/any' data: m)
 	key: 'reentry_granters' singular: 'reentry_granter' ].
 p1 := listOf value: (EcVal map: { 'reentry_granters' -> (EcVal array: { targetIdent peerEntity asWireMap }) }).
@@ -304,7 +369,10 @@ check value: (p3 isEmpty)
 p4 := listOf value: (EcVal map: { 'other' -> (EcVal text: 'x') }).
 check value: (p4 isEmpty) value: 'R1: an absent carrier is the empty list'.
 
+] value.
+
 "══════════ R2 / R5 / R13 — through the handler body ══════════"
+[ | mkParams mkCtx drive res unboundPath |
 mkParams := [ :pairs | EcEntity type: 'primitive/any' data: (EcVal map: pairs) ].
 mkCtx := [ :paramsEnt |
 	| exec env c |
@@ -316,11 +384,15 @@ mkCtx := [ :paramsEnt |
 	c ].
 "drive — {status. code. message} of the handler`s answer. The connection is nil on purpose:
  every case below must refuse BEFORE the seam is touched, so a case that reaches the dispatch
- would raise here rather than silently pass."
+ raises — and the raise is CAUGHT and answered as {#raised. ...}, so it reddens the ONE case
+ that got through instead of killing the driver. Uncaught (as swept), a gate that let the
+ ambient arm through died here with no case named and every earlier verdict unprinted — red,
+ but red for no reason anyone could read (measured 2026-10-25, the D4 plant)."
 drive := [ :paramsEnt |
-	| r |
-	r := peer handleValidateDispatchOutbound: (mkCtx value: paramsEnt).
-	{ r status. r result textAt: 'code'. (r result textAt: 'message') ifNil: [ '' ] } ].
+	[ | r |
+	  r := peer handleValidateDispatchOutbound: (mkCtx value: paramsEnt).
+	  { r status. r result textAt: 'code'. (r result textAt: 'message') ifNil: [ '' ] } ]
+		on: Error do: [ :e | { #raised. e messageText asString. '' } ] ].
 
 res := drive value: (mkParams value: {
 	'target' -> (EcVal text: '/', targetId, '/system/validate/echo').
@@ -359,6 +431,8 @@ res := drive value: (mkParams value: {
 check value: ((res at: 1) = 403 and: [ (res at: 2) = 'capability_denied'
 		and: [ (res at: 3) beginsWith: 'no handler grant' ] ])
 	value: 'R5: with the handler grant ABSENT the dispatch fails closed (403, never a 503 or a success)'.
+
+] value.
 
 out nextPut: Character lf.
 out nextPutAll: '=== pd2: '; print: pass; nextPutAll: ' pass / '; print: fail; nextPutAll: ' fail'; nextPut: Character lf.

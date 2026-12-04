@@ -457,4 +457,28 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the IMAGE BUILD — which is the right place to find out. The second copy of the pins is deleted
   rather than re-synced. **Generalize: any image that vendors a dependency closure must derive it
   from the tree's own lockfile, not from a hand-maintained restatement of the top-level pins.**
+- **A GIT WORKTREE NESTED INSIDE THE CHECKOUT IS RELABELED BY EVERY CONTAINER THAT MOUNTS THE CHECKOUT
+  (2026-10-25).** Every harness mounts its tree with `:Z`, a recursive PRIVATE SELinux relabel. A worktree under
+  `.claude/worktrees/` sits inside the main tree, so any container started on the main checkout relabels it too.
+  A census running in the worktree then fails its writes partway with `permission denied`, which reads as a peer
+  defect. Measured: minutes after a worktree was created, its `output/` carried the main checkout's container
+  label (`s0:c1022,c1023`). ⇒ **Put a worktree that runs containers OUTSIDE the main tree** (`~/worktrees/…`).
+  Give each concurrently-running agent its own worktree, and serialize censuses across them with one lock file
+  (`flock ~/worktrees/.census.lock …`). A rootless-podman write from a sandboxed BACKGROUND shell can also fail
+  `EACCES` where the same command in the foreground succeeds (`unison`); run podman-heavy steps in the foreground.
+- **THREE BUILD INPUTS THAT EXISTED ON ONE DISK AND NOWHERE ELSE (2026-10-25, found by executing the
+  read-only sweeps).**
+  - (a) `datalog`'s recipe copied `entity-core-codec-ffi-c` alone, but the codec's CMake reads its draft session
+    header from the sibling `../spec`, so `session.c` would not compile.
+  - (b) Its GO-gate `Cargo.lock` was "committed" according to a comment, but `**/Cargo.lock` in `.gitignore`
+    swallowed it.
+  - (c) `riscv64`'s codec needs libsodium ≥ 1.0.21 for ML-KEM, and its Debian sysroot ships 1.0.18. Every earlier
+    measurement ran on a `.so` left from before `session.c` existed, because the build rule runs only when the
+    `.so` is absent.
+
+  The common mechanism: the artifact or input survives locally, so nothing goes red until a FRESH tree builds.
+  ⇒ Candidate checks, not yet written: every lockfile a recipe passes `--locked` against must be a tracked file;
+  any `COPY` of a codec directory must carry `c-abi/spec` to the matching sibling path; and a peer's
+  `profile.toml` interpreter version must agree with its Containerfile `ARG` (`apl`'s docs claimed GNU APL 1.9 for
+  two months after the image moved to 2.0).
 

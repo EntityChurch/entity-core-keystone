@@ -60,18 +60,21 @@
 #        - Pharo 13.0 image build.732 (sha e84a2d15c7), dated 2026-04-21 — well
 #          over the 30-day supply-chain cool-down at authoring (2026-07-12).
 #          Pharo 13.0.0 released 2025-05-24; 13 is the current stable major line.
-#        - Pharo VM: the Pharo-13 stable Linux x86_64 VM artifact
-#          (get-files/130/pharo-vm-Linux-x86_64-stable.zip), a FIXED build
-#          last-modified 2025-11-17 (8 months old; a stable-line artifact, not a
-#          rolling nightly). Pinned by URL + SHA-256.
+#        - Pharo VM: PharoVM v10.3.9+0.33e04bb, Linux x86_64 (the release tag of the
+#          Pharo-13 stable line, published 2025-11-17), fetched from its VERSIONED name
+#          under vm/pharo-spur64-headless/. Pinned by URL + SHA-256.
+#          ⚠ CORRECTED 2026-10-25: this used to read `get-files/130/pharo-vm-Linux-
+#          x86_64-stable.zip, a FIXED build`. It was not fixed — it is a rolling alias,
+#          re-published 2026-10-23, after which its bytes no longer matched the pin and
+#          the image could not build. See the ARG block below.
 #      libentitycore_codec statically+privately links the image's libsodium.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 # PIN STATUS: pinned (S11). Versions confirmed available (2026-07-12):
 #   Pharo image   13.0 build.732 / sha e84a2d15c7  (2026-04-21)
 #                 SHA-256 5977dac81cddae745bb4b1747b3047900fbe4d64af10bfef36d01679e1ad5a5f
-#   Pharo VM      Linux-x86_64 stable (last-mod 2025-11-17)
-#                 SHA-256 b4b344a8236f43f08eedad205ca6a292f85bbcbe107f5d68aed04595c43e83ed
+#   Pharo VM      v10.3.9+0.33e04bb Linux-x86_64 (2025-11-17; re-pinned 2026-10-25)
+#                 SHA-256 80b106bbfd27f4db997e15831978836157043541c1e2b1e29fe3f10839bf78de
 #   libtool/gcc/cmake (image) — build the C-ABI codec (libentitycore_codec).
 #   libffi        (image)     — the Pharo VM marshals UFFI call-outs via libffi.
 #   libsodium     1.0.22      — statically+privately linked into
@@ -115,17 +118,36 @@ ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 # ── Fetch + SHA-256-VERIFY the pinned Pharo VM + image (S11). A floating
 #    stable/latest alias is NEVER trusted; the exact bytes are pinned. ──
-ARG PHARO_VM_URL=https://files.pharo.org/get-files/130/pharo-vm-Linux-x86_64-stable.zip
-ARG PHARO_VM_SHA256=b4b344a8236f43f08eedad205ca6a292f85bbcbe107f5d68aed04595c43e83ed
+#
+# ⛔ THE VM IS FETCHED FROM ITS VERSIONED, IMMUTABLE ARTIFACT, NEVER FROM `get-files/130/
+#    pharo-vm-Linux-x86_64-stable.zip`. That alias is ROLLING: it was re-published on
+#    2026-10-23 (Last-Modified moved off 2025-11-17, Content-Length 70496291), so its bytes
+#    no longer hash to the pin and this image could not build. Pinning a moving alias by
+#    digest does not make it immutable — it makes the build die the day the alias moves.
+#    The versioned name below is the stable-line RELEASE TAG published the same day as the
+#    alias's old Last-Modified (2025-11-17), from the per-build archive that keeps every VM
+#    ever published. ⚠ It is NOT the old pin's bytes: the old digest (b4b344a8…) does not
+#    match this file, two same-day builds (v10.3.8+2, v10.3.8+11) were not fetched to check
+#    (~45 min a file from here), and the server publishes no checksums — so this is a RE-PIN
+#    to a different, immutable artifact, not a recovery of the old one. The digest is NEW,
+#    recorded at fetch time (2026-10-25) over a host-side download of this exact URL.
+# ⛔ AND EVERY FETCH IS BOUNDED. files.pharo.org serves this host at ~25-30 KB/s per
+#    connection (a 70 MB VM is ~45 min); an unbounded `curl` on a stalled connection hangs
+#    the build forever, which is how STEP 9 sat >40 min with no output. --speed-limit/
+#    --speed-time turn a stall into a failure, -C - + --retry resume, --max-time caps the whole.
+ARG PHARO_VM_URL=https://files.pharo.org/vm/pharo-spur64-headless/Linux-x86_64/PharoVM-v10.3.9%2B0.33e04bb-Linux-x86_64-bin.zip
+ARG PHARO_VM_SHA256=80b106bbfd27f4db997e15831978836157043541c1e2b1e29fe3f10839bf78de
 ARG PHARO_IMAGE_URL=https://files.pharo.org/image/130/Pharo13.0-SNAPSHOT.build.732.sha.e84a2d15c7.arch.64bit.zip
 ARG PHARO_IMAGE_SHA256=5977dac81cddae745bb4b1747b3047900fbe4d64af10bfef36d01679e1ad5a5f
 
 WORKDIR /opt/pharo
-RUN curl -fsSL -o vm.zip "$PHARO_VM_URL" \
+ARG CURL_BOUNDED="-fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 120 --retry 8 --retry-all-errors --retry-delay 10 -C - --max-time 5400"
+RUN curl $CURL_BOUNDED -o vm.zip "$PHARO_VM_URL" \
     && echo "$PHARO_VM_SHA256  vm.zip" | sha256sum -c - \
     && unzip -q vm.zip -d vm \
-    && rm -f vm.zip \
-    && curl -fsSL -o image.zip "$PHARO_IMAGE_URL" \
+    && rm -f vm.zip
+# Separate layer: a failure fetching the image does not re-fetch the 70 MB VM.
+RUN curl $CURL_BOUNDED -o image.zip "$PHARO_IMAGE_URL" \
     && echo "$PHARO_IMAGE_SHA256  image.zip" | sha256sum -c - \
     && unzip -q image.zip -d image \
     && rm -f image.zip \
@@ -227,7 +249,7 @@ WORKDIR /work
 LABEL org.entity-core-keystone.role="pharo-toolchain"
 LABEL org.entity-core-keystone.version="1"
 LABEL org.entity-core-keystone.pharo-image="13.0/130-build.732-e84a2d15c7 (image reports Pharo13.1.0SNAPSHOT)"
-LABEL org.entity-core-keystone.pharo-vm="Linux-x86_64-stable-20251117"
+LABEL org.entity-core-keystone.pharo-vm="v10.3.9+0.33e04bb-Linux-x86_64"
 LABEL org.entity-core-keystone.experimental="pure-object-live-image-message-passing-alien-substrate-probe"
 
 CMD ["/bin/bash"]

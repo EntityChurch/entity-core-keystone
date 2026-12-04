@@ -794,6 +794,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   with exit 3 rather than running silently as a session. **Enforcement point:** that exit 3, and the call sites
   `|| exit 3`. **Do:** at every re-pin, `<binary> -h | grep -E '^  -(session|temporary|channel|plain)'` on BOTH
   the validator and the reference peer before the first census.
+  ⚠ **Superseded in part 2026-10-25 — "neither flag" has TWO meanings, and `-h` cannot tell them apart.** This entry
+  said a binary with neither flag is session-only. A binary from BEFORE the session (go `78db4a9`, the retired 778
+  set that the lower tiers are measured at) also declares neither, and the exit 3 refused every lower-tier run
+  against it (`has no plaintext mode (session only)`). Neither binary mentions the session in `-h`. So
+  `_transport_flag` now asks the binary's CONTENT: with no `Noise_NN` compiled in, it predates the session and is
+  plaintext only, and `SESSION=1` against it exits 3 instead. Measured: 0 in both `78db4a9` binaries, 1 in
+  `b8ce950` and `ac298cd`. **Do:** when a measurement needs a RETIRED pin, use `CENSUS_PIN=<retired ref>
+  tools/run-cohort-census.sh`, never `ORACLE=`. `ORACLE=` stamps the roster with the CURRENT ref and gates against
+  the current digest. `CENSUS_PIN` labels, stamps and gates against the retired entry in `oracle-pin.env`, and it
+  refuses unless `output/s4-oracles-<ref>/PROVENANCE.txt` names that commit.
+  ⚠ **And `sweep-verify.py --pinned` diffs the LAST scratch census, not the tracked report you just refreshed.**
+  After a wire plant followed by `--to-status`, it reports the plant's FAILs. Re-run a clean scratch census before
+  you read it (`riscv64`, 2026-10-25).
 - **A worktree under `/tmp` crashed `make lint` (2026-10-16).** `doc-standard-gate`'s counterpart scan stats every
   sibling of the repo root, and `/tmp` holds `systemd-private-*` directories it may not read: `PermissionError`, lint
   red for a reason unrelated to the tree. Fixed on `spike/plain` (`10daf687`): an unreadable sibling is skipped, not

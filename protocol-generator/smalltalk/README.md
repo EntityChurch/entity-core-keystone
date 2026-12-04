@@ -120,7 +120,7 @@ which files-in the Tonel packages and snapshots a peer `.image`.
 ## Build / test / run (in-container, offline)
 
 All build/test/conformance runs happen in the pinned `pharo-toolchain` Podman image (`fedora:43`
-base + **Pharo 13.0 build.732** on the Linux-x86_64 stable VM, libsodium pre-installed). Every
+base + **Pharo 13.0 build.732** on PharoVM v10.3.9 Linux-x86_64, libsodium pre-installed). Every
 run is sealed-offline (`--network=none`): the C-ABI codec `.so` is byte-built inside the
 container (gitignored, not committed); only sources (`src/`, `tests/`, `bin/`, `load.st`) + the
 run scripts are. There is **no host Pharo dependency**. Cap every `podman run` per
