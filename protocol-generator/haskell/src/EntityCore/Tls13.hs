@@ -1,0 +1,244 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | The @tls13@ channel binding (spike: post-0.8.3.26 proposal §4.2, as fixed by
+-- @research/stewardship/SPIKE-2026-10-13-tls13-binding-what-the-spike-builds.md@).
+--
+-- TLS 1.3 from the @tls@ package, configured to the spike's table and nothing else:
+--
+-- * TLS 1.3 only; @X25519MLKEM768@ the ONLY group offered and accepted, and after
+--   the handshake each end reads the negotiated group and ends the connection if it
+--   is anything else;
+-- * no early data, no session cache at either end (a PSK offered is a full
+--   handshake). The package still SENDS a NewSessionTicket (lifetime 0; read from
+--   its source, not measured) — see 'tlsServer';
+-- * the server presents a fresh self-signed Ed25519 certificate, requests no client
+--   certificate, and the client accepts any server certificate — no certificate is
+--   ever an input to identity, which comes from layer A alone;
+-- * ALPN @entity-core/1@, required at both ends;
+-- * the binding value is the RFC 9266 exporter: label @EXPORTER-Channel-Binding@,
+--   empty context, 32 bytes — as the package computes it, which is NOT RFC
+--   8446 §7.5 (see 'exporterBinding': haskell ↔ haskell only).
+--
+-- What this module returns is a TLS 'TLS.Context' that has passed every check, and
+-- its binding. The transport messages (@len16 ‖ type ‖ body@) travel inside it;
+-- they are 'EntityCore.Session''s, carried in the clear by us and encrypted by TLS.
+module EntityCore.Tls13
+  ( -- * configuration
+    alpnId
+  , bindingGroup
+  , TlsOpts (..)
+  , defaultTlsOpts
+    -- * the server's certificate
+  , ServerCred
+  , newServerCred
+    -- * handshakes
+  , TLS.Context
+  , tlsServer
+  , tlsClient
+  , exporterBinding
+    -- * the byte stream inside TLS
+  , tlsStream
+  , tlsBye
+  ) where
+
+import Control.Exception (SomeException, try)
+import Control.Monad (void)
+import qualified Crypto.PubKey.Ed25519 as Ed25519
+import Crypto.Random (getRandomBytes)
+import Data.ASN1.OID (getObjectID)
+import Data.ASN1.Types.String (ASN1StringEncoding (UTF8))
+import qualified Data.ByteArray as BA
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import Data.Default (def)
+import Data.Hourglass (Date (..), DateTime (..), Month (..), TimeOfDay (..))
+import Data.IORef
+import Data.X509
+import Network.Socket (Socket)
+import qualified Network.TLS as TLS
+import System.Timeout (timeout)
+
+import qualified EntityCore.Session as S
+
+-- ── configuration ───────────────────────────────────────────────────────────
+
+-- | The ALPN protocol id, required at both ends.
+alpnId :: ByteString
+alpnId = "entity-core/1"
+
+-- | The one group offered, accepted, and required after the handshake.
+bindingGroup :: TLS.Group
+bindingGroup = TLS.X25519MLKEM768
+
+-- | What an end offers. The binding is 'defaultTlsOpts'; the other values exist so
+-- a test can drive a NON-conforming end (a classical group, no ALPN) against a
+-- conforming one. The post-handshake checks never read these: they always demand
+-- 'bindingGroup' and 'alpnId'.
+data TlsOpts = TlsOpts
+  { toGroups :: [TLS.Group]
+    -- ^ the groups this end offers (client) or accepts (server)
+  , toAlpn :: Maybe ByteString
+    -- ^ the ALPN id this end offers (client) or selects (server); 'Nothing' = none
+  }
+
+defaultTlsOpts :: TlsOpts
+defaultTlsOpts = TlsOpts [bindingGroup] (Just alpnId)
+
+supportedFor :: TlsOpts -> TLS.Supported
+supportedFor o =
+  def
+    { TLS.supportedVersions = [TLS.TLS13]
+    , TLS.supportedGroups = toGroups o
+    , TLS.supportedGroupsTLS13 = [toGroups o]
+    }
+
+-- ── the server's certificate ────────────────────────────────────────────────
+
+-- | A self-signed certificate and its key, generated once per listener at
+-- startup. Nothing reads it but TLS: the client accepts any certificate.
+newtype ServerCred = ServerCred TLS.Credential
+
+-- | A fresh Ed25519 key and a self-signed certificate over it (any subject; a
+-- fixed wide validity, since nothing checks it).
+newServerCred :: IO ServerCred
+newServerCred = do
+  sk <- Ed25519.generateSecretKey
+  serial <- getRandomBytes 8 :: IO ByteString
+  let pk = Ed25519.toPublic sk
+      alg = SignatureALG_IntrinsicHash PubKeyALG_Ed25519
+      dn = DistinguishedName [(getObjectID DnCommonName, ASN1CharacterString UTF8 "entity-core")]
+      jan1 y = DateTime (Date y January 1) (TimeOfDay 0 0 0 0)
+      cert =
+        Certificate
+          { certVersion = 2
+          , certSerial = BS.foldl' (\a b -> a * 256 + fromIntegral b) 1 serial
+          , certSignatureAlg = alg
+          , certIssuerDN = dn
+          , certValidity = (jan1 2000, jan1 2100)
+          , certSubjectDN = dn
+          , certPubKey = PubKeyEd25519 pk
+          , certExtensions = Extensions Nothing
+          }
+      signer bytes = (BA.convert (Ed25519.sign sk pk bytes), alg, ())
+      (signed, ()) = objectToSignedExact signer cert
+  pure (ServerCred (CertificateChain [signed], PrivKeyEd25519 sk))
+
+-- ── handshakes ──────────────────────────────────────────────────────────────
+
+-- | The responder's end: a TLS 1.3 server over an accepted socket. 'Right' is the
+-- context and its binding once the handshake completed AND every check passed;
+-- on 'Left' the caller closes the socket (nothing of ours was sent).
+tlsServer :: TlsOpts -> ServerCred -> Socket -> IO (Either String (TLS.Context, ByteString))
+tlsServer o (ServerCred cred) sock = do
+  let params =
+        (TLS.defaultParamsServer :: TLS.ServerParams)
+          { TLS.serverWantClientCert = False
+          , TLS.serverShared =
+              def
+                { TLS.sharedCredentials = TLS.Credentials [cred]
+                , TLS.sharedSessionManager = TLS.noSessionManager
+                }
+          , TLS.serverSupported = supportedFor o
+          , TLS.serverHooks = def {TLS.onALPNClientSuggest = selectAlpn <$> toAlpn o}
+          , TLS.serverEarlyDataSize = 0
+          , -- the tls package (2.4.3, sendNewSessionTicket in Handshake/Server/TLS13.hs;
+            -- read, not measured) sends a NewSessionTicket to every TLS 1.3 client that
+            -- offers psk_dhe_ke, session manager or not; a lifetime of 0 is RFC
+            -- 8446's "discard immediately", and with no session manager a PSK
+            -- presented later finds nothing (a full handshake)
+            TLS.serverTicketLifetime = 0
+          }
+      -- an offer without ours: "" is the package's no_application_protocol abort
+      selectAlpn ours offered = pure (if ours `elem` offered then ours else "")
+  ctx <- TLS.contextNew sock params
+  handshakeAndCheck ctx
+
+-- | The initiator's end: a TLS 1.3 client over a connected socket. No SNI, no
+-- client certificate, and any server certificate is accepted (identity is layer
+-- A's).
+tlsClient :: TlsOpts -> Socket -> IO (Either String (TLS.Context, ByteString))
+tlsClient o sock = do
+  let params =
+        (TLS.defaultParamsClient "entity-core" "")
+          { TLS.clientUseServerNameIndication = False
+          , TLS.clientShared = def {TLS.sharedSessionManager = TLS.noSessionManager}
+          , TLS.clientSupported = supportedFor o
+          , TLS.clientHooks =
+              def
+                { TLS.onServerCertificate = \_ _ _ _ -> pure []
+                , TLS.onSuggestALPN = pure ((: []) <$> toAlpn o)
+                , TLS.onSelectKeyShareGroups = take 1
+                }
+          , TLS.clientUseEarlyData = False
+          }
+  ctx <- TLS.contextNew sock params
+  handshakeAndCheck ctx
+
+-- | The handshake, then the checks each end makes on what was negotiated: TLS 1.3,
+-- the group, ALPN, and a 32-byte binding.
+handshakeAndCheck :: TLS.Context -> IO (Either String (TLS.Context, ByteString))
+handshakeAndCheck ctx = do
+  r <- try (TLS.handshake ctx) :: IO (Either SomeException ())
+  case r of
+    Left e -> pure (Left ("tls handshake: " ++ show e))
+    Right () -> do
+      minfo <- TLS.contextGetInformation ctx
+      proto <- TLS.getNegotiatedProtocol ctx
+      mb <- exporterBinding ctx
+      pure $ case minfo of
+        Nothing -> Left "tls: no information after the handshake"
+        Just info
+          | TLS.infoVersion info /= TLS.TLS13 -> Left "tls: not TLS 1.3"
+          | TLS.infoSupportedGroup info /= Just bindingGroup ->
+              Left ("tls: negotiated group " ++ show (TLS.infoSupportedGroup info) ++ ", not X25519MLKEM768")
+          | proto /= Just alpnId -> Left ("tls: ALPN " ++ show proto ++ ", not entity-core/1")
+          | otherwise -> case mb of
+              Just b | BS.length b == 32 -> Right (ctx, b)
+              _ -> Left "tls: no exporter"
+
+-- | The binding: RFC 9266's tls-exporter — TLS-Exporter("EXPORTER-Channel-Binding",
+-- empty context, 32) — as far as the @tls@ package can give it.
+--
+-- ⚠ IT IS NOT RFC 8446 §7.5 IN @tls@ 2.4.3 (and unchanged in 2.4.11). The
+-- package's @exporter@ (Network/TLS/Context.hs) derives the per-label secret as
+-- @deriveSecret h secret label (TranscriptHash "")@, i.e. HKDF-Expand-Label with
+-- an EMPTY context, where §7.5's @Derive-Secret(Secret, label, "")@ hashes the
+-- empty message list: the context must be @Hash("")@. Measured 2026-10-13 against
+-- Go 1.25 crypto/tls on the same connection: the two values differ in both
+-- directions, and agree in both once that one argument is @TranscriptHash (hash h
+-- "")@. The package exposes no exporter master secret, so the correct value cannot
+-- be computed here. Consequence: @tls13@ haskell ↔ haskell is self-consistent;
+-- haskell ↔ any conforming stack fails the session proof's @binding@ check.
+exporterBinding :: TLS.Context -> IO (Maybe ByteString)
+exporterBinding = TLS.getTLSExporter
+
+-- ── the byte stream inside TLS ──────────────────────────────────────────────
+
+-- | TLS application data as §4.0's ordered, reliable byte stream. A close_notify,
+-- an EOF and an error all read as the stream ending — WHICH of them it was decides
+-- nothing: truncation is decided by the transport messages' CLOSE alone.
+tlsStream :: TLS.Context -> IO S.Stream
+tlsStream ctx = do
+  buf <- newIORef BS.empty
+  let rcv n = go
+        where
+          go = do
+            b <- readIORef buf
+            if BS.length b >= n
+              then do
+                let (a, rest) = BS.splitAt n b
+                writeIORef buf rest
+                pure (Just a)
+              else do
+                r <- try (TLS.recvData ctx) :: IO (Either SomeException ByteString)
+                case r of
+                  Right chunk | not (BS.null chunk) -> writeIORef buf (b <> chunk) >> go
+                  _ -> pure Nothing
+      snd' bs = void (try (TLS.sendData ctx (BL.fromStrict bs)) :: IO (Either SomeException ()))
+  pure (S.Stream rcv snd')
+
+-- | TLS close_notify, sent after this side has sent and received CLOSE. Bounded:
+-- the package's client 'TLS.bye' may wait one RTT for a NewSessionTicket.
+tlsBye :: TLS.Context -> IO ()
+tlsBye ctx = void (try (timeout 2000000 (TLS.bye ctx)) :: IO (Either SomeException (Maybe ())))

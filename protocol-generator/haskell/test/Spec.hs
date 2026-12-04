@@ -50,6 +50,7 @@ import qualified SelftestSpec
 import qualified SessionSpec
 import qualified SessionPeerSpec
 import qualified LiveSessionSpec
+import qualified Tls13Spec
 import qualified TypeRegistrySpec
 
 main :: IO ()
@@ -103,3 +104,4 @@ main = hspec $ do
   SessionSpec.spec
   SessionPeerSpec.spec
   LiveSessionSpec.spec
+  Tls13Spec.spec

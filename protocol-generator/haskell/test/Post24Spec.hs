@@ -107,7 +107,7 @@ authFramePid h rid pid =
       proof =
         makeEntity
           "system/protocol/connect/session-proof"
-          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText pid), (VText "binding", VBytes h)])
+          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText pid), (VText "binding", VBytes h), (VText "channel", VText "ecs")])
       sg = signEntity cl proof
       exec = makeConnectExecute rid "authenticate" auth
    in encode (envelopeToCbor (Envelope exec [(idIdentityHash cl, idPeerEntity cl), (entHash proof, proof), (entHash sg, sg)]))

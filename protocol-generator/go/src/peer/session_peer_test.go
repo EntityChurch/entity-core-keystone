@@ -76,7 +76,7 @@ func TestSessPreEstablishmentOnlyAuthenticate(t *testing.T) {
 		"connect:ping":             frameOf(t, NewEnvelope(MakeExecute("p", "system/protocol/connect", "ping", EmptyParams()))),
 		"tree get, unsigned":       frameOf(t, NewEnvelope(MakeExecute("g", "system/tree", "get", EmptyParams()))),
 		"an EXECUTE_RESPONSE root": frameOf(t, NewEnvelope(MakeResponse("x", 200, EmptyParams()))),
-		"a hello root":             frameOf(t, p.responderFirstFrame(randomBytes(32))),
+		"a hello root":             frameOf(t, p.responderFirstFrame("ecs", randomBytes(32))),
 	}
 	for what, f := range frames {
 		w := rawSession(t, ln.Addr().String(), p.LocalPeer())

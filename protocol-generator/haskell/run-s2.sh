@@ -23,7 +23,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
-IMAGE="entity-core-keystone/ghc-toolchain:latest"
+# GHC_IMAGE: a differently-tagged build of containers/ghc-toolchain (spike/tls13
+# builds its changed closure as :spike-tls13 so the shared :latest is untouched).
+IMAGE="${GHC_IMAGE:-entity-core-keystone/ghc-toolchain:latest}"
 WORKDIR="/work/protocol-generator/haskell"
 
 # `-f dev` turns on -Werror. The distributed build deliberately keeps -Wall

@@ -154,7 +154,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        proofs (first_frame_test.go), §4.2a's no-author non-connect EXECUTE → 401
 #        not_session_author after the address gate (session_peer_test.go, inverted from
 #        authentication_failed in place).
-FLOOR="${GO_TEST_FLOOR:-274}"
+#  288 = SPIKE tls13 (branch spike/tls13 only; 275 at its base — the floor was one
+#        behind): + eight in internal/session/tls13_test.go (the binding: loopback and
+#        exporter, close order, hybrid group only, ALPN, no resumption, close_notify
+#        without CLOSE is truncated, malformed messages, address naming) and five in
+#        peer/channel_binding_test.go (both-binding loopback, K-1 at the responder and
+#        at the initiator, truncation at the peer, one binding per listener).
+FLOOR="${GO_TEST_FLOOR:-288}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

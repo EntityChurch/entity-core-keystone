@@ -19,7 +19,7 @@ import EntityCore.Codec.CBOR (encode)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..))
 import EntityCore.Model
-import EntityCore.Peer (Remote (..), verifyResponderFrame)
+import EntityCore.Peer (ChannelKind (..), Remote (..), verifyResponderFrame)
 import EntityCore.Wire (frameHeader, makeResponse)
 import WireHarness
 
@@ -40,7 +40,7 @@ spec :: Spec
 spec = describe "S2/S5 live: the responder before and after establishment, and close (§4.0–§4.2, 0.8.3.26)" $ do
   it "(L0) the responder's first frame arrives right after M2 and passes the initiator's §4.7 checks" $
     withListeningPeer $ \_ port -> withConn port $ \w -> do
-      let v = maybe (Left "no first frame") (verifyResponderFrame (wBinding w) (Just (idPeerId peerOwner))) (wFirst w)
+      let v = maybe (Left "no first frame") (verifyResponderFrame ChanEcs (wBinding w) (Just (idPeerId peerOwner))) (wFirst w)
       fmap remotePeerId v `shouldBe` Right (idPeerId peerOwner)
 
   it "(L1) before establishment a non-authenticate EXECUTE (renew, a signed tree get) gets NO frame and the session ends" $

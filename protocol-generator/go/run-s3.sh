@@ -19,3 +19,23 @@ podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
   -v "$REPO_ROOT":/work:Z \
   entity-core-keystone/go:latest \
   bash -lc 'cd /work/protocol-generator/go/src && CGO_ENABLED=1 GOFLAGS=-mod=mod go test -tags ecseeds ./peer -run 'Smoke' -v -count=1'
+
+# SPIKE tls13 (branch spike/tls13): the host binary's dial probe (spike file §5), go →
+# go, over each binding and each spelling of an address. The host is the release build
+# (no seeded symbols); each probe prints its one line, and any non-zero exit fails.
+PROBE='set -u; cd /work/protocol-generator/go/src
+CGO_ENABLED=1 GOWORK=off go build -o /tmp/go-host ./cmd/host || exit 1
+fail=0
+for spec in ecs: ecs:ecs:// tls13:tls13://; do
+  ch=${spec%%:*}; scheme=${spec#*:}
+  /tmp/go-host -channel $ch -port 0 >/tmp/listen-$ch 2>/dev/null & pid=$!
+  for i in $(seq 100); do grep -q LISTENING /tmp/listen-$ch && break; sleep 0.1; done
+  port=$(cut -d" " -f2 /tmp/listen-$ch)
+  /tmp/go-host -dial-probe ${scheme}127.0.0.1:$port || fail=1
+  kill $pid; wait $pid 2>/dev/null
+done
+exit $fail'
+podman run $PODMAN_RUN_CAPS --rm --security-opt label=disable --network=none \
+  -v "$REPO_ROOT":/work:Z \
+  entity-core-keystone/go:latest \
+  bash -lc "$PROBE"

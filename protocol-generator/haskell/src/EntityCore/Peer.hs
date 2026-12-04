@@ -20,6 +20,8 @@ module EntityCore.Peer
   , Conn (..)
   , Remote (..)
     -- * the session (§4.0–§4.7, 0.8.3.26)
+  , ChannelKind (..)
+  , channelName
   , responderFirstFrame
   , verifyResponderFrame
   , initiatorAuthenticate
@@ -187,6 +189,17 @@ nextSessionId p = atomically $ do
   writeTVar (admSeq (peerAdmission p)) (t + 1)
   pure ("s" <> T.pack (show t))
 
+-- | The secure channel a session runs on — its binding (post-0.8.3.26 proposal
+-- §4; spike K-1). The session proof names it in @channel@, and each end compares
+-- that with the binding the session actually runs: a proof made for one binding
+-- does not verify on another, whatever its @binding@ bytes.
+data ChannelKind = ChanEcs | ChanTls13 deriving (Eq, Show)
+
+-- | The proof's @channel@ value.
+channelName :: ChannelKind -> Text
+channelName ChanEcs = "ecs"
+channelName ChanTls13 = "tls13"
+
 -- | Per-session state (§4.2: "Session state is per-session"). The binding @h@
 -- (§4.0) is set by the transport when the key exchange completes; the session's
 -- peer is set when the session is established (§4.6 accepted, or §4.7's checks
@@ -195,7 +208,10 @@ nextSessionId p = atomically $ do
 data Conn = Conn
   { connEstablished :: IORef Bool
   , connBinding :: IORef ByteString
-    -- ^ §4.0's @h@; empty until the key exchange completes
+    -- ^ §4.0's @h@ (on @tls13@, the RFC 9266 exporter); empty until the channel
+    -- is up
+  , connChannel :: IORef ChannelKind
+    -- ^ the binding the session runs (K-1); @ecs@ until the transport says
   , connRemote :: IORef (Maybe Remote)
     -- ^ the session's authenticated peer (§4.2a)
   , connPeerGrant :: IORef (Maybe Entity)
@@ -230,7 +246,7 @@ data OutboundResult
     OutNotAdmitted
 
 newConn :: IO Conn
-newConn = Conn <$> newIORef False <*> newIORef BS.empty <*> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing <*> newIORef 0
+newConn = Conn <$> newIORef False <*> newIORef BS.empty <*> newIORef ChanEcs <*> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing <*> newIORef 0
 
 -- | A handler outcome: status, result entity, any protocol entities to bundle.
 data Outcome = Outcome
@@ -553,7 +569,8 @@ connectHandler p conn exec included = do
   where
     authenticateOp = do
       binding <- readIORef (connBinding conn)
-      case authRefusal binding of
+      chan <- readIORef (connChannel conn)
+      case authRefusal chan binding of
         Left o -> pure o
         Right (claimed, publicKey, mgrant) -> do
           let remotePeer = peerEntityOfPubkey publicKey
@@ -591,7 +608,7 @@ connectHandler p conn exec included = do
 
     -- §4.7 steps 4–7 (= §4.6 step 0), then §4.6 steps 1–3, the FIRST failure
     -- answering. 'Right' carries the identity to establish.
-    authRefusal binding = do
+    authRefusal chan binding = do
       let invalid what = Left (errMsg 400 "invalid_request" ("authenticate: " <> what))
       auth <- maybe (invalid "params absent") Right (entityField exec "params")
       let arr key = case field auth key of
@@ -644,7 +661,9 @@ connectHandler p conn exec included = do
         else Right ()
       -- §4.6 step 1, session binding: THE included proof (§4.6 step 1, §4.7
       -- 0.8.3.26 — exactly one; zero or two-plus fails closed, 401) with role
-      -- "initiator", peer_id = authenticate.peer_id and binding = this session's h.
+      -- "initiator", peer_id = authenticate.peer_id, binding = this session's h,
+      -- and (K-1) channel = the binding this session runs: a mismatch is a failed
+      -- proof, on every binding.
       let identity = peerEntityOfPubkey publicKey
           carried =
             [ makeEntity (entType e) (entData e) -- hash recomputed (§4.6 Hardening)
@@ -657,6 +676,7 @@ connectHandler p conn exec included = do
             , textField pr "role" == Just "initiator"
             , textField pr "peer_id" == Just claimed
             , maybe False (\b -> not (BS.null binding) && b == binding) (bytesField pr "binding")
+            , textField pr "channel" == Just (channelName chan)
             ]
       if null proofs then Left (errOc 401 "authentication_failed") else Right ()
       -- §4.6 step 2, proof of possession: a signature whose target is the proof's
@@ -687,9 +707,10 @@ mintGrantFor p remotePeer remotePid = do
 
 -- ── the session's frames (§4.1, §4.4, §4.6, §4.7) ─────────────────────────────
 
--- | This peer's session proof (§4.6) over the binding @h@, and its signature.
-sessionProof :: Peer -> Text -> ByteString -> (Entity, Entity)
-sessionProof p role binding =
+-- | This peer's session proof (§4.6) over the binding @h@ on the channel @chan@
+-- (K-1), and its signature.
+sessionProof :: Peer -> Text -> ChannelKind -> ByteString -> (Entity, Entity)
+sessionProof p role chan binding =
   let proof =
         makeEntity
           "system/protocol/connect/session-proof"
@@ -697,6 +718,7 @@ sessionProof p role binding =
               [ (VText "role", VText role)
               , (VText "peer_id", VText (peerLocal p))
               , (VText "binding", VBytes binding)
+              , (VText "channel", VText (channelName chan))
               ]
           )
    in (proof, signEntity (peerIdentity p) proof)
@@ -705,8 +727,8 @@ sessionProof p role binding =
 -- @skew_ms@, §5.5), @included@ its @system/peer@, its session proof (role
 -- "responder", binding @h@) and the signature. Authored under the floor (§4.5a
 -- item 1b). It answers no request.
-responderFirstFrame :: Peer -> ByteString -> IO Envelope
-responderFirstFrame p binding = do
+responderFirstFrame :: Peer -> ChannelKind -> ByteString -> IO Envelope
+responderFirstFrame p chan binding = do
   t <- nowMs
   let hello =
         makeEntity
@@ -720,7 +742,7 @@ responderFirstFrame p binding = do
               , (VText "skew_ms", VUInt Cap.skewS)
               ]
           )
-      (proof, sgn) = sessionProof p "responder" binding
+      (proof, sgn) = sessionProof p "responder" chan binding
   pure
     ( Envelope
         hello
@@ -736,8 +758,8 @@ data DialTarget = DialPeer Text | DialDiscover (Text -> IO Bool)
 
 -- | The initiator's eight checks on the responder's first frame (§4.7), in order.
 -- Any failure ends the session with no frame. 'Right' is the responder's identity.
-verifyResponderFrame :: ByteString -> Maybe Text -> Envelope -> Either String Remote
-verifyResponderFrame binding dialed env = do
+verifyResponderFrame :: ChannelKind -> ByteString -> Maybe Text -> Envelope -> Either String Remote
+verifyResponderFrame chan binding dialed env = do
   let root = envRoot env
       inc = map snd (envIncluded env)
       req what ok' = if ok' then Right () else Left what
@@ -755,9 +777,11 @@ verifyResponderFrame binding dialed env = do
     [] -> Left "no included system/peer whose peer_id_of is the proof's"
   -- (4) its key_type is one this initiator can verify
   req "responder key_type not verifiable" (textField peer "key_type" == Just "ed25519")
-  -- (5) role "responder", binding = this initiator's own h
+  -- (5) role "responder", binding = this initiator's own h, and (K-1) channel =
+  -- the binding this session runs
   req "proof role is not responder" (textField proof "role" == Just "responder")
   req "proof binding is not this session's h" (bytesField proof "binding" == Just binding)
+  req "proof channel is not this session's binding" (textField proof "channel" == Just (channelName chan))
   -- (6) a signature by that system/peer over the proof, verifying against its key
   let sigOk s =
         entType s == "system/signature"
@@ -784,8 +808,8 @@ verifyResponderFrame binding dialed env = do
 -- @grant@, its capability for the responder (§4.4); @included@ its system/peer,
 -- its session proof (role "initiator", binding @h@), the signature, and the
 -- grant's token and signature.
-initiatorAuthenticate :: Peer -> ByteString -> Remote -> Text -> IO Envelope
-initiatorAuthenticate p binding remote requestId = do
+initiatorAuthenticate :: Peer -> ChannelKind -> ByteString -> Remote -> Text -> IO Envelope
+initiatorAuthenticate p chan binding remote requestId = do
   t <- nowMs
   (token, tokSig) <- mintGrantFor p (remotePeerEntity remote) (remotePeerId remote)
   let ident = peerIdentity p
@@ -804,7 +828,7 @@ initiatorAuthenticate p binding remote requestId = do
               , (VText "grant", entityToCbor grant)
               ]
           )
-      (proof, sgn) = sessionProof p "initiator" binding
+      (proof, sgn) = sessionProof p "initiator" chan binding
       exec = makeConnectExecute requestId "authenticate" auth
   pure
     ( Envelope

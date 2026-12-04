@@ -46,7 +46,7 @@ func TestRvOwnDeclarationsCarryTimestamp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := responder.responderFirstFrame(randomBytes(32))
+	first := responder.responderFirstFrame("ecs", randomBytes(32))
 	if _, ok := first.Root.Uint("timestamp"); !ok {
 		t.Error("the first frame's hello carries no unsigned timestamp")
 	}

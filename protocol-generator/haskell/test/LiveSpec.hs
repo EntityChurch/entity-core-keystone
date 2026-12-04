@@ -35,7 +35,7 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame)
+import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (newChannel, releaseOps, responderHandshake)
 import EntityCore.Transport (Dialed (..), acceptLoop, dialSession, listenOn, pendingCount, sendOverWithin, socketStream)
@@ -197,7 +197,7 @@ withSeam act = do
       Right (sess, h) <- responderHandshake releaseOps st
       ch <- newChannel sess st
       let w = mkWConn sock ch h
-      first <- responderFirstFrame remotePeer h
+      first <- responderFirstFrame remotePeer ChanEcs h
       sendEnv w first
       g <- readFrameT bound w
       case g of

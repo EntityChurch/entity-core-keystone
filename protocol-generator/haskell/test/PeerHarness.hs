@@ -230,6 +230,7 @@ handshakeEnvCarrying p conn who carried = do
             [ (VText "role", VText "initiator")
             , (VText "peer_id", VText (idPeerId who))
             , (VText "binding", VBytes testBinding)
+            , (VText "channel", VText "ecs")
             ]
       sig = signEntity who proof
       exec = makeConnectExecute "c-authenticate" "authenticate" auth

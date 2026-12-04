@@ -82,7 +82,8 @@ aheadOfCorpus =
   , ( "system/protocol/connect/hello"
     , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3")
     )
-  , ("system/protocol/connect/session-proof", (Nothing, "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79"))
+  , -- spike/tls13 K-1: + channel (primitive/string); was f5a4482d… without it
+    ("system/protocol/connect/session-proof", (Nothing, "1a0de0f4e22337d712cd9f7f48ae9dc9188cf0e2ba565f37b5ed71d67e54a1b0"))
   ]
 
 -- | Parse one @{name, content_hash, ...}@ vector row → (name, digest-hex).

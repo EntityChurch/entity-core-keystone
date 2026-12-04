@@ -10,12 +10,20 @@
 //	                    0x11 x 32, the cohort responder seed — peer_id byte-stable)
 //	-debug-open-grants  mint the degenerate [default -> *] seed (reach write ops)
 //	-validate           bootstrap the §7a system/validate/* conformance handlers
+//	-channel            the channel binding the listener serves: ecs (default) or
+//	                    tls13 (SPIKE; a listener serves one binding)
+//	-dial-probe ADDR    one-shot client (SPIKE): dial ADDR under the binding it names
+//	                    (tls13://host:port, or ecs://host:port / host:port), handshake
+//	                    and authenticate under a fresh identity, one connect:renew,
+//	                    close by CLOSE/CLOSE (then close_notify on tls13), print ONE line
+//	                    and exit 0 on ok, 1 otherwise
 //
 // On startup it prints a single line "LISTENING <port>" so a harness can learn
 // the bound port, then serves until killed.
 package main
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"flag"
@@ -25,9 +33,47 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/entity-core/entity-core-protocol-go/peer"
 )
+
+// dialProbe is the spike's interop probe (§5): exactly one output line, and the exit
+// code. ok needs the handshake, `authenticate`, a correlated response to the one
+// request, and a clean close (CLOSE sent and the responder's CLOSE received).
+func dialProbe(address string) int {
+	fail := func(why string) int {
+		fmt.Printf("dial-probe: FAIL %s\n", why)
+		return 1
+	}
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return fail("identity: " + err.Error())
+	}
+	me, err := peer.MakeIdentity(seed)
+	if err != nil {
+		return fail("identity: " + err.Error())
+	}
+	cc, err := peer.DialProbe(address)
+	if err != nil {
+		return fail("dial: " + err.Error())
+	}
+	if err := cc.Handshake(me); err != nil {
+		cc.Abort()
+		return fail("handshake: " + err.Error())
+	}
+	r, ok := cc.Renew()
+	if !ok {
+		cc.Abort()
+		return fail("renew: connection_broken")
+	}
+	status := peer.ResponseStatus(r)
+	if !cc.CloseAndWait(peer.DrainDeadline + 5*time.Second) {
+		return fail("close: truncated (no CLOSE received)")
+	}
+	fmt.Printf("dial-probe: ok channel=%s responder=%s status=%d\n", cc.Channel(), cc.RemotePeerID(), status)
+	return 0
+}
 
 // loadSeedFromName loads the 32-byte Ed25519 seed from the standard on-disk
 // keypair (Go entity-peer --name / peer-manager convention):
@@ -69,7 +115,17 @@ func main() {
 	seedHex := flag.String("seed", "", "hex 32-byte Ed25519 seed (additive override)")
 	openGrants := flag.Bool("debug-open-grants", false, "mint the degenerate [default -> *] seed")
 	validate := flag.Bool("validate", false, "bootstrap the §7a system/validate/* handlers")
+	channel := flag.String("channel", "ecs", "channel binding the listener serves: ecs | tls13")
+	probe := flag.String("dial-probe", "", "one-shot client: dial ADDRESS, renew once, close, print one line")
 	flag.Parse()
+
+	if *probe != "" {
+		os.Exit(dialProbe(*probe))
+	}
+	if *channel != "ecs" && *channel != "tls13" {
+		fmt.Fprintln(os.Stderr, "host: -channel must be ecs or tls13")
+		os.Exit(2)
+	}
 
 	seed := make([]byte, 32)
 	for i := range seed {
@@ -100,7 +156,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "host: bootstrap:", err)
 		os.Exit(1)
 	}
-	ln, err := p.Listen(*port)
+	ln, err := p.ListenChannel(*port, *channel)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "host: listen:", err)
 		os.Exit(1)
@@ -108,7 +164,7 @@ func main() {
 	defer ln.Close()
 
 	fmt.Printf("LISTENING %d\n", ln.Port())
-	fmt.Fprintf(os.Stderr, "host: peer %s on 127.0.0.1:%d\n", p.LocalPeer(), ln.Port())
+	fmt.Fprintf(os.Stderr, "host: peer %s on 127.0.0.1:%d (%s)\n", p.LocalPeer(), ln.Port(), ln.Channel())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

@@ -237,6 +237,7 @@ allTypes =
       [ ("role", fref "primitive/string")
       , ("peer_id", fref "system/peer-id")
       , ("binding", fref "primitive/bytes")
+      , ("channel", fref "primitive/string")
       ]
   , def "system/protocol/error" `withFields`
       [ ("code", fref "primitive/string")

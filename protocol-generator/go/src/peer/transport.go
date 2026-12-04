@@ -1,17 +1,21 @@
 package peer
 
 // transport.go — the session transport (§4.0, §4.1, §4.2, §4.8, §4.10 (e)–(h), §4.11,
-// §6.11, §6.12; core 0.8.3.26). Every connection begins with the key exchange of §4.0
+// §6.11, §6.12; core 0.8.3.26). Every connection begins with a secure channel
 // (internal/session) and nothing crosses it in the clear: there is no plaintext mode.
+// SPIKE (tls13): the channel is a binding — `ecs` (§4.0's exchange) or `tls13` — named
+// by the dial address and by the listener's configuration, never by bytes; everything
+// below reads a session.Channel and nothing of either binding's internals.
 //
 // CONCURRENCY MODEL (profile [concurrency].style = goroutines): one reader goroutine per
 // session demultiplexes inbound frames by root type (§4.1 symmetry). An EXECUTE_RESPONSE
 // routes to its awaiting outbound caller by request_id through a per-session channel map
 // (§6.11 (b)); an inbound EXECUTE is dispatched on ITS OWN goroutine (§4.8). Every
-// frame is written by session.Conn.WriteData — encrypt-and-write, under one lock, in
-// nonce order (§6.11 (a′)). TCP_NODELAY is set on every connection (§7b).
+// frame is written by session.Channel.WriteData — one atomic write, under one lock, in
+// the channel's order (§6.11 (a′)). TCP_NODELAY is set on every connection (§7b).
 
 import (
+	"crypto/tls"
 	"errors"
 	stdio "io"
 	"net"
@@ -47,12 +51,13 @@ var AuthenticateDeadline = 10 * time.Second
 // ── per-session IO ─────────────────────────────────────────────────────────
 
 type transportIO struct {
-	sc *session.Conn
+	sc session.Channel
 	c  *conn // the session's dispatch state (bookkeeping: shutdown, tests)
 
 	pendingMu sync.Mutex
 	pending   map[string]chan Envelope // request_id -> response channel (§6.11 (b))
 	closed    bool
+	ended     chan struct{} // closed by closeIO: the transport has ended
 
 	// inflight counts ADMITTED inbound requests not yet answered: §4.0 *Close* sends
 	// CLOSE only when it is zero, and §4.11 forbids closing past one. Incremented on
@@ -65,11 +70,11 @@ type transportIO struct {
 	peerClosed atomic.Bool
 }
 
-func newTransportIO(sc *session.Conn) *transportIO {
+func newTransportIO(sc session.Channel) *transportIO {
 	if tc, ok := sc.Raw().(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	return &transportIO{sc: sc, pending: make(map[string]chan Envelope)}
+	return &transportIO{sc: sc, pending: make(map[string]chan Envelope), ended: make(chan struct{})}
 }
 
 // writeFramed writes one §1.6 frame inside the session: [4-byte length][payload],
@@ -181,6 +186,7 @@ func (io *transportIO) closeIO() {
 	}
 	io.pendingMu.Unlock()
 	_ = io.sc.Close()
+	close(io.ended)
 }
 
 // refusePreAdmission puts §4.11's coded EXECUTE_RESPONSE on the wire for a frame refused
@@ -426,7 +432,7 @@ func (p *Peer) connectionEntity(c *conn, remoteAddr, status string) Entity {
 		cbor.Entry("parameters", cbor.NewMap(
 			cbor.Entry("protocol_version", cbor.Text("entity-core/1.0")),
 			cbor.Entry("hash_format", cbor.Text("ecfv1-sha256")),
-			cbor.Entry("suite", cbor.Text(session.Suite)),
+			cbor.Entry("suite", cbor.Text(c.suite)),
 		)),
 	))
 }
@@ -446,22 +452,46 @@ func (p *Peer) removeSessionRecord(path string) {
 
 // ── server ──────────────────────────────────────────────────────────────────
 
-// Listener is a running TCP listener for a peer.
+// Listener is a running TCP listener for a peer. It serves ONE channel binding.
 type Listener struct {
-	peer *Peer
-	ln   net.Listener
+	peer    *Peer
+	ln      net.Listener
+	channel string
+	cert    tls.Certificate // tls13: the self-signed certificate made at listen time
 }
 
-// Listen binds 127.0.0.1:port (0 = auto-assign) and starts accepting.
+// Listen binds 127.0.0.1:port (0 = auto-assign) and starts accepting `ecs` sessions.
 func (p *Peer) Listen(port int) (*Listener, error) {
+	return p.ListenChannel(port, session.ChannelECS)
+}
+
+// ListenChannel is Listen serving the named binding (spike §4: a listener serves one
+// binding; no bytes choose between bindings). A tls13 listener presents a fresh
+// self-signed certificate, generated here; it is never an input to identity.
+func (p *Peer) ListenChannel(port int, channel string) (*Listener, error) {
+	l := &Listener{peer: p, channel: channel}
+	switch channel {
+	case session.ChannelECS:
+	case session.ChannelTLS13:
+		cert, err := session.NewTLS13Certificate()
+		if err != nil {
+			return nil, err
+		}
+		l.cert = cert
+	default:
+		return nil, errors.New("peer: unknown channel binding " + channel)
+	}
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", itoa(port)))
 	if err != nil {
 		return nil, err
 	}
-	l := &Listener{peer: p, ln: ln}
+	l.ln = ln
 	go l.acceptLoop()
 	return l, nil
 }
+
+// Channel is the binding this listener serves.
+func (l *Listener) Channel() string { return l.channel }
 
 // Addr returns the listener's bound address.
 func (l *Listener) Addr() net.Addr { return l.ln.Addr() }
@@ -478,13 +508,13 @@ func (l *Listener) acceptLoop() {
 		if err != nil {
 			return
 		}
-		go l.peer.serveSession(c)
+		go l.peer.serveSession(c, l)
 	}
 }
 
 // serveSession is the responder: §4.0's exchange, the first frame (§4.1, §4.4), the
 // pre-establishment phase (§4.2), then the established session.
-func (p *Peer) serveSession(raw net.Conn) {
+func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 	if !p.takeHandshake() { // (h)
 		_ = raw.Close()
 		return
@@ -499,19 +529,25 @@ func (p *Peer) serveSession(raw net.Conn) {
 	defer deadline.Stop()
 	defer p.leaveUnauthenticated(raw)
 
-	sc, err := session.Accept(raw, PreEstablishmentBytes) // (g) counted from the first byte
+	var sc session.Channel
+	var err error
+	if l.channel == session.ChannelTLS13 { // (g) counted from the first byte, either way
+		sc, err = session.AcceptTLS13(raw, l.cert, PreEstablishmentBytes)
+	} else {
+		sc, err = session.Accept(raw, PreEstablishmentBytes)
+	}
 	if err != nil {
-		_ = raw.Close() // malformed flight 1: closed with no byte
+		_ = raw.Close() // malformed flight 1, or a failed TLS check: closed with no byte
 		return
 	}
 	tio := newTransportIO(sc)
-	c := &conn{onSession: true, binding: sc.Binding()}
+	c := &conn{onSession: true, binding: sc.Binding(), channel: sc.ChannelName(), suite: sc.Suite()}
 	tio.c = c
 	c.outbound = tio.outbound
 	c.outboundWithin = tio.outboundWithin
 
-	// Immediately after M2, the responder's first frame (§4.1, §4.4).
-	if err := tio.writeFramed(p.responderFirstFrame(sc.Binding())); err != nil {
+	// As soon as the channel is established, the responder's first frame (§4.1, §4.4).
+	if err := tio.writeFramed(p.responderFirstFrame(sc.ChannelName(), sc.Binding())); err != nil {
 		tio.closeIO()
 		return
 	}
@@ -535,8 +571,9 @@ func (p *Peer) serveSession(raw net.Conn) {
 
 // responderFirstFrame is §4.4's first frame: root the responder's `hello` (with
 // `skew_ms`, §5.5), `included` its system/peer, its session-proof (role "responder",
-// binding h) and the signature over that proof — all under ECFv1-SHA-256 (§4.5a 1b).
-func (p *Peer) responderFirstFrame(h []byte) Envelope {
+// the channel's name and binding value) and the signature over that proof — all under
+// ECFv1-SHA-256 (§4.5a 1b).
+func (p *Peer) responderFirstFrame(channel string, h []byte) Envelope {
 	hello := mustEntity("system/protocol/connect/hello", cbor.NewMap(
 		cbor.Entry("peer_id", cbor.Text(p.localPeer)),
 		cbor.Entry("protocols", strList("entity-core/1.0")),
@@ -545,16 +582,19 @@ func (p *Peer) responderFirstFrame(h []byte) Envelope {
 		cbor.Entry("key_types", strList("ed25519")),
 		cbor.Entry("skew_ms", cbor.Uint(VALIDITY_SKEW_MS)),
 	))
-	proof := sessionProof("responder", p.localPeer, h)
+	proof := sessionProof(channel, "responder", p.localPeer, h)
 	return NewEnvelope(hello, p.identity.PeerEntity(), proof, p.identity.SignEntity(proof))
 }
 
-// sessionProof is §4.6's proof entity: {role, peer_id, binding: h}.
-func sessionProof(role, peerID string, h []byte) Entity {
+// sessionProof is §4.6's proof entity: {role, peer_id, binding, channel}. K-1 (spike
+// §1): `channel` names the binding the value came from, so the signature names the
+// protocol its value came from — on `ecs` too.
+func sessionProof(channel, role, peerID string, h []byte) Entity {
 	return mustEntity("system/protocol/connect/session-proof", cbor.NewMap(
 		cbor.Entry("role", cbor.Text(role)),
 		cbor.Entry("peer_id", cbor.Text(peerID)),
 		cbor.Entry("binding", cbor.Bytes(h)),
+		cbor.Entry("channel", cbor.Text(channel)),
 	))
 }
 
@@ -642,7 +682,11 @@ func (p *Peer) drainAndClose(tio *transportIO) {
 // ClientConnection is an initiator-side session.
 type ClientConnection struct {
 	raw        net.Conn
+	channel    string // the binding the dial address named
 	expectPeer string
+	// discover: no peer was named; the responder's proven peer_id is taken (the dial
+	// probe only — §4.7 has no discovery dial).
+	discover   bool
 	serve      *Peer // nil: serves nothing (an EXECUTE from the responder is refused 404)
 	io         *transportIO
 	c          *conn
@@ -658,8 +702,11 @@ type ClientConnection struct {
 // RemotePeerID returns the authenticated responder's peer_id.
 func (cc *ClientConnection) RemotePeerID() string { return cc.remotePeerID }
 
-// Binding returns the session's h.
+// Binding returns the session's binding value.
 func (cc *ClientConnection) Binding() []byte { return cc.io.sc.Binding() }
+
+// Channel returns the binding this connection runs.
+func (cc *ClientConnection) Channel() string { return cc.channel }
 
 // Capability returns the §4.4 capability token the responder minted.
 func (cc *ClientConnection) Capability() (Entity, bool) {
@@ -678,11 +725,43 @@ func Dial(host string, port int, peerID string) (*ClientConnection, error) {
 	if peerID == "" {
 		return nil, errors.New("peer: a dial names the peer it dials (§4.7); no discovery dial")
 	}
-	c, err := net.Dial("tcp", net.JoinHostPort(host, itoa(port)))
+	return dialChannel(session.ChannelECS, net.JoinHostPort(host, itoa(port)), peerID)
+}
+
+// DialAddress dials an address that names its binding (spike §4): "tls13://host:port"
+// runs tls13; "ecs://host:port" or a bare "host:port" runs ecs.
+func DialAddress(address, peerID string) (*ClientConnection, error) {
+	if peerID == "" {
+		return nil, errors.New("peer: a dial names the peer it dials (§4.7); no discovery dial")
+	}
+	channel, hostport, ok := session.ParseAddress(address)
+	if !ok {
+		return nil, errors.New("peer: unparseable address " + address)
+	}
+	return dialChannel(channel, hostport, peerID)
+}
+
+// DialProbe dials address WITHOUT naming the peer: the responder's own proof names it,
+// and every other §4.7 check applies. It is the dial probe's alone (spike §5).
+func DialProbe(address string) (*ClientConnection, error) {
+	channel, hostport, ok := session.ParseAddress(address)
+	if !ok {
+		return nil, errors.New("unparseable address " + address)
+	}
+	cc, err := dialChannel(channel, hostport, "")
 	if err != nil {
 		return nil, err
 	}
-	return &ClientConnection{raw: c, expectPeer: peerID}, nil
+	cc.discover = true
+	return cc, nil
+}
+
+func dialChannel(channel, hostport, peerID string) (*ClientConnection, error) {
+	c, err := net.Dial("tcp", hostport)
+	if err != nil {
+		return nil, err
+	}
+	return &ClientConnection{raw: c, channel: channel, expectPeer: peerID}, nil
 }
 
 // Dial is the peer's own dial: its session serves the responder's EXECUTEs through
@@ -701,6 +780,12 @@ func (p *Peer) Dial(host string, port int, peerID string) (*ClientConnection, er
 // send sends a request envelope and awaits its correlated EXECUTE_RESPONSE.
 func (cc *ClientConnection) send(req Envelope) (Envelope, bool) { return cc.io.outbound(req) }
 
+// Renew sends `system/protocol/connect:renew` (§4.4) — the session's own operation, no
+// author and no capability — and awaits its response.
+func (cc *ClientConnection) Renew() (Envelope, bool) {
+	return cc.send(NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", "renew", EmptyParams())))
+}
+
 // Close ends the session by §4.0 *Close*: CLOSE when nothing admitted is unanswered,
 // then the transport once the other end's CLOSE arrives (bounded).
 func (cc *ClientConnection) Close() {
@@ -709,6 +794,23 @@ func (cc *ClientConnection) Close() {
 		return
 	}
 	cc.io.Shutdown()
+}
+
+// CloseAndWait is Close, then waits up to d for the transport to end. It reports
+// whether the close was clean: CLOSE sent and the other end's CLOSE received before
+// the transport ended (on tls13, close_notify follows both).
+func (cc *ClientConnection) CloseAndWait(d time.Duration) bool {
+	cc.Close()
+	if cc.io == nil {
+		return false
+	}
+	select {
+	case <-cc.io.ended:
+	case <-time.After(d):
+		cc.io.closeIO()
+		return false
+	}
+	return cc.io.peerClosed.Load() && cc.io.sc.SentClose()
 }
 
 // Abort ends the transport with no CLOSE (the other end reads it as truncated).
@@ -748,7 +850,14 @@ func requireOK(env Envelope, step string) error {
 // `authenticate` (§4.6) and the §4.4 grant in its response.
 func (cc *ClientConnection) Handshake(local Identity) error {
 	_ = cc.raw.SetDeadline(time.Now().Add(AuthenticateDeadline))
-	sc, err := session.Initiate(cc.raw, PreEstablishmentBytes)
+	var sc session.Channel
+	var err error
+	if cc.channel == session.ChannelTLS13 {
+		sc, err = session.InitiateTLS13(cc.raw, PreEstablishmentBytes)
+	} else {
+		cc.channel = session.ChannelECS
+		sc, err = session.Initiate(cc.raw, PreEstablishmentBytes)
+	}
 	if err != nil {
 		_ = cc.raw.Close()
 		return &HandshakeError{Step: "session", Code: err.Error()}
@@ -764,7 +873,10 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 		_ = sc.Close()
 		return &HandshakeError{Step: "first-frame", Code: "undecodable"}
 	}
-	responder, why := authenticateResponder(first, cc.expectPeer, sc.Binding())
+	if cc.discover {
+		cc.expectPeer = proofPeerOf(first)
+	}
+	responder, why := authenticateResponder(first, cc.expectPeer, sc.ChannelName(), sc.Binding())
 	if why != "" {
 		_ = sc.Close() // ends the session with no frame (§4.7)
 		return &HandshakeError{Step: "first-frame", Code: why}
@@ -773,7 +885,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 
 	tio := newTransportIO(sc)
 	cc.io = tio
-	c := &conn{onSession: true, binding: sc.Binding(), remotePeerID: cc.expectPeer, remotePeer: responder}
+	c := &conn{onSession: true, binding: sc.Binding(), channel: sc.ChannelName(), suite: sc.Suite(), remotePeerID: cc.expectPeer, remotePeer: responder}
 	c.outbound = tio.outbound
 	c.outboundWithin = tio.outboundWithin
 	cc.c = c
@@ -799,7 +911,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
 		cbor.Entry("key_types", strList("ed25519")),
 	}
-	proof := sessionProof("initiator", local.PeerID(), sc.Binding())
+	proof := sessionProof(sc.ChannelName(), "initiator", local.PeerID(), sc.Binding())
 	included := []Entity{local.PeerEntity(), proof, local.SignEntity(proof)}
 	if cc.serve != nil {
 		token, sig := cc.serve.mintHandshakeToken(responder, cc.expectPeer)
@@ -839,15 +951,32 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	return nil
 }
 
+// proofPeerOf is the peer_id of the one session-proof in a first frame ("" if not
+// exactly one) — what a dial that named no peer takes as the peer it dialed.
+func proofPeerOf(env Envelope) string {
+	pid, n := "", 0
+	for _, e := range env.Included {
+		if e.Type == "system/protocol/connect/session-proof" {
+			pid, _ = e.Text("peer_id")
+			n++
+		}
+	}
+	if n != 1 {
+		return ""
+	}
+	return pid
+}
+
 // authenticateResponder is §4.7's eight checks on the responder's first frame, in
 // order: the root is a `hello`; the proof's peer_id is the peer dialed; peer_id_of the
 // included system/peer equals it; its key_type is one we verify; the proof's role is
-// "responder" and its binding our h; the signature's signer is that system/peer's
+// "responder", its binding our binding value and (K-1) its channel the binding this
+// session runs; the signature's signer is that system/peer's
 // content hash and it verifies against its key; the hello's peer_id equals the proof's
 // and is canonical; the hello carries every member §3.8 declares without
 // `optional: true`, each of its declared type. It returns the responder's system/peer,
 // or the first failing check.
-func authenticateResponder(env Envelope, dialed string, h []byte) (Entity, string) {
+func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Entity, string) {
 	hello := env.Root
 	if hello.Type != "system/protocol/connect/hello" {
 		return Entity{}, "root is not a hello"
@@ -888,6 +1017,9 @@ func authenticateResponder(env Envelope, dialed string, h []byte) (Entity, strin
 	binding, _ := proof.Bytes("binding")
 	if role != "responder" || !bytesEqual(binding, h) {
 		return Entity{}, "proof role or binding"
+	}
+	if ch, ok := proof.Text("channel"); !ok || ch != channel {
+		return Entity{}, "proof channel is not the binding this session runs"
 	}
 	sig, ok := findSignatureBy(proof.Hash, peer.Hash, env.Included)
 	if !ok || !VerifySignature(sig, peer) {

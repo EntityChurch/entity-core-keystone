@@ -51,6 +51,7 @@ module EntityCore.Session
     -- * transport messages
   , Channel
   , newChannel
+  , newClearChannel
   , chanSess
   , Msg (..)
   , recvMsg
@@ -441,22 +442,60 @@ responderHandshake ops st = do
 
 -- ── transport messages ───────────────────────────────────────────────────────
 
--- | A session's transport: the established 'Sess' over its byte stream. Writes are
--- serialized by 'cWrite' — encrypt-and-write is one step under one lock, in nonce
--- order (§6.11 (a′)) — and the reader alone owns 'cBuf', the plaintext of the
--- §1.6 frame stream received but not yet consumed.
+-- | What carries the transport messages. @ecs@: each one sealed by the session
+-- (@len16 ‖ ciphertext@). A binding whose secure channel lies BELOW the byte
+-- stream (@tls13@, spike): each one in the clear, @len16 ‖ type ‖ body@ — the
+-- same messages, the same malformed rules, encrypted by the channel instead.
+data Carrier
+  = CarrierSess Sess
+  | -- | the clear carrier; True once the other end's CLOSE was received (§4.0:
+    -- anything after it in that direction is malformed — the C state enforces
+    -- this for @ecs@)
+    CarrierClear (IORef Bool)
+
+-- | A session's transport: the established binding over its byte stream. Writes
+-- are serialized by 'cWrite' — encrypt-and-write is one step under one lock, in
+-- nonce order (§6.11 (a′)) — and the reader alone owns 'cBuf', the plaintext of
+-- the §1.6 frame stream received but not yet consumed.
 data Channel = Channel
-  { cSess :: Sess
+  { cCarrier :: Carrier
   , cStream :: Stream
   , cWrite :: MVar Bool -- ^ True once this side's CLOSE is sent
   , cBuf :: IORef ByteString
   }
 
+-- | An @ecs@ session's channel.
 newChannel :: Sess -> Stream -> IO Channel
-newChannel s st = Channel s st <$> newMVar False <*> newIORef BS.empty
+newChannel s st = Channel (CarrierSess s) st <$> newMVar False <*> newIORef BS.empty
 
-chanSess :: Channel -> Sess
-chanSess = cSess
+-- | A channel over a byte stream already secured beneath it (@tls13@): the
+-- transport messages travel unsealed.
+newClearChannel :: Stream -> IO Channel
+newClearChannel st = do
+  rc <- newIORef False
+  Channel (CarrierClear rc) st <$> newMVar False <*> newIORef BS.empty
+
+-- | The @ecs@ session under a channel, if that is its binding.
+chanSess :: Channel -> Maybe Sess
+chanSess ch = case cCarrier ch of
+  CarrierSess s -> Just s
+  CarrierClear _ -> Nothing
+
+-- | The largest body one transport message carries on this channel: @ecs@'s
+-- 'maxBody'; in the clear, @65,535 − 1 (type)@.
+chanMaxBody :: Channel -> Int
+chanMaxBody ch = case cCarrier ch of
+  CarrierSess _ -> maxBody
+  CarrierClear _ -> maxCt - 1
+
+-- | One transport message, ready to write: sealed (@ecs@) or @len16 ‖ type ‖
+-- body@. 'Nothing' when the session refuses it.
+sealMsg :: Channel -> Word8 -> ByteString -> IO (Maybe ByteString)
+sealMsg ch ty body = case cCarrier ch of
+  CarrierSess s -> sessSeal s ty body
+  CarrierClear _
+    | BS.length body > maxCt - 1 -> pure Nothing
+    | otherwise -> pure (Just (len16 (1 + BS.length body) <> BS.singleton ty <> body))
 
 -- | One received transport message.
 data Msg
@@ -468,25 +507,46 @@ data Msg
     MsgBroken
 
 recvMsg :: Channel -> IO Msg
-recvMsg ch = do
-  ml <- stRecv (cStream ch) 2
-  case ml of
-    Nothing -> pure MsgEnded
-    Just lb -> do
-      let l = unLen16 lb
-      if l < minCt
-        then pure MsgBroken
-        else do
-          mct <- stRecv (cStream ch) l
-          case mct of
-            Nothing -> pure MsgEnded
-            Just ct -> do
-              r <- sessOpen (cSess ch) ct
-              pure $ case r of
-                Just (t, body)
-                  | t == msgData -> MsgData body
-                  | t == msgClose -> MsgClose
-                _ -> MsgBroken
+recvMsg ch = case cCarrier ch of
+  CarrierSess s -> do
+    ml <- stRecv (cStream ch) 2
+    case ml of
+      Nothing -> pure MsgEnded
+      Just lb -> do
+        let l = unLen16 lb
+        if l < minCt
+          then pure MsgBroken
+          else do
+            mct <- stRecv (cStream ch) l
+            case mct of
+              Nothing -> pure MsgEnded
+              Just ct -> do
+                r <- sessOpen s ct
+                pure $ case r of
+                  Just (t, body)
+                    | t == msgData -> MsgData body
+                    | t == msgClose -> MsgClose
+                  _ -> MsgBroken
+  CarrierClear closedIn -> do
+    -- @len16 ‖ type ‖ body@, 1 ≤ len16 ≤ 65,535, and the malformed rules @ecs@
+    -- has: an unknown type, a CLOSE with a body, anything after CLOSE.
+    ml <- stRecv (cStream ch) 2
+    case ml of
+      Nothing -> pure MsgEnded
+      Just lb -> do
+        let l = unLen16 lb
+        if l < 1
+          then pure MsgBroken
+          else do
+            mpt <- stRecv (cStream ch) l
+            after <- readIORef closedIn
+            case mpt of
+              Nothing -> pure MsgEnded
+              Just _ | after -> pure MsgBroken
+              Just pt
+                | BS.head pt == msgData -> pure (MsgData (BS.drop 1 pt))
+                | BS.head pt == msgClose && BS.length pt == 1 -> writeIORef closedIn True >> pure MsgClose
+                | otherwise -> pure MsgBroken
 
 -- | What a read of the plaintext frame stream produced.
 data PlainRead
@@ -536,8 +596,8 @@ sendFrameBytes ch frame = modifyMVar (cWrite ch) $ \closed ->
     go bs
       | BS.null bs = pure True
       | otherwise = do
-          let (chunk, rest) = BS.splitAt maxBody bs
-          mt <- sessSeal (cSess ch) msgData chunk
+          let (chunk, rest) = BS.splitAt (chanMaxBody ch) bs
+          mt <- sealMsg ch msgData chunk
           case mt of
             Nothing -> pure False
             Just t -> stSend (cStream ch) t >> go rest
@@ -548,7 +608,7 @@ sendCloseMsg ch = modifyMVar_ (cWrite ch) $ \closed ->
   if closed
     then pure True
     else do
-      mt <- sessSeal (cSess ch) msgClose BS.empty
+      mt <- sealMsg ch msgClose BS.empty
       case mt of
         Just t -> do
           _ <- try (stSend (cStream ch) t) :: IO (Either SomeException ())

@@ -22,6 +22,7 @@ import (
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
+	"github.com/entity-core/entity-core-protocol-go/internal/session"
 )
 
 type rfFixture struct {
@@ -335,7 +336,7 @@ func TestRfIdentityBinding(t *testing.T) {
 			delete(inc, k)
 		}
 	}
-	inc.Add(sessionProof("initiator", other.PeerID(), g.c.binding))
+	inc.Add(sessionProof(session.ChannelECS, "initiator", other.PeerID(), g.c.binding))
 	s, c = g.run("authenticate", a, inc)
 	g.want("peer_id of another key AND unsigned", s, c, 401, "authentication_failed")
 }

@@ -611,3 +611,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   set is now 60 fields, and **Go's independent `nnhfs-vectors-go.json` equals C and Rust on every handshake,
   `retry_k1` and transport field** (plus a raw ChaCha20-Poly1305 recomputation of the 7 rows). The handshake bytes
   have not moved since revision 3 — a transport-only revision that changes `m1`…`k2` is a bug in the change.
+
+- **A TLS stack that "has the exporter" can compute it wrong, and two peers on that stack still agree (2026-10-13,
+  F104).** The Haskell `tls` package's RFC 9266 exporter derives its secret with an empty context instead of
+  `Hash("")` (`Network.TLS.Context.exporter`, 2.4.3 through 2.4.11), while its own key schedule uses `Hash("")`
+  everywhere else. haskell↔haskell `tls13` passed; go↔haskell failed on the session proof's binding; one argument
+  fixed it (8/8). The desk census had counted the stack as having the exporter — **an API census is a census of
+  claims; a binding value is only known correct against a second implementation.** **Enforcement:**
+  `tools/spike/tls13-interop.sh` on branch `spike/tls13` (cross-library pairs, both directions); before any peer's
+  `tls13` is called done, run it against the go peer. Candidate for a gate when `tls13` leaves the spike branch.

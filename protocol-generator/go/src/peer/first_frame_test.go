@@ -34,6 +34,7 @@ func firstFrameWith(p *Peer, h []byte, editHello, editProof func(map[string]cbor
 		"role":    cbor.Text("responder"),
 		"peer_id": cbor.Text(p.localPeer),
 		"binding": cbor.Bytes(h),
+		"channel": cbor.Text(session.ChannelECS),
 	}
 	if editHello != nil {
 		editHello(hello)
@@ -60,7 +61,7 @@ func TestFirstFrameChecks(t *testing.T) {
 	other, _ := MakeIdentity(fixedSeed(0x4F))
 	h := randomBytes(32)
 	good := func() Envelope { return firstFrameWith(p, h, nil, nil) }
-	if _, why := authenticateResponder(good(), p.localPeer, h); why != "" {
+	if _, why := authenticateResponder(good(), p.localPeer, session.ChannelECS, h); why != "" {
 		t.Fatalf("control: an honest first frame fails: %s", why)
 	}
 	without := func(k string) func(map[string]cbor.Value) {
@@ -137,7 +138,7 @@ func TestFirstFrameChecks(t *testing.T) {
 		if r.dialed != "" {
 			dialed = r.dialed
 		}
-		if _, why := authenticateResponder(r.env(), dialed, h); why == "" {
+		if _, why := authenticateResponder(r.env(), dialed, session.ChannelECS, h); why == "" {
 			t.Errorf("%s: the initiator accepted the responder", r.what)
 		}
 	}
@@ -146,7 +147,7 @@ func TestFirstFrameChecks(t *testing.T) {
 		delete(m, "hash_formats")
 		delete(m, "key_types")
 		delete(m, "skew_ms")
-	}, nil), p.localPeer, h); why != "" {
+	}, nil), p.localPeer, session.ChannelECS, h); why != "" {
 		t.Errorf("a hello without its optional members was refused: %s", why)
 	}
 }

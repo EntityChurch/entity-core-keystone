@@ -30,17 +30,34 @@
 -- its own CLOSE. A transport that ends without both CLOSEs was truncated:
 -- outstanding requests fail @connection_broken@ (§6.12). The drain is cut off at
 -- 'drainDeadlineMs'.
+--
+-- == Bindings (spike: post-0.8.3.26 proposal §4)
+--
+-- Layer S (the transport messages, close) and layer A (the first frame,
+-- @authenticate@) run unchanged over either binding. @ecs@ is §4.0's session over
+-- TCP. @tls13@ is TLS 1.3 over TCP ('EntityCore.Tls13') with the same transport
+-- messages carried in the clear inside it; its binding is the exporter, and after
+-- both CLOSEs each end sends TLS close_notify. A dial names its binding by the
+-- address (@tls13://host:port@; bare or @ecs://@ is @ecs@); a listener serves one.
 module EntityCore.Transport
   ( serveConnection
+  , serveConnectionOn
+  , Serve (..)
   , listenOn
   , acceptLoop
+  , acceptLoopOn
   , dialSession
+  , Binding (..)
+  , dialSessionVia
+  , parseDialAddress
+  , dialAddress
   , Dialed (..)
   , ConnIOHandle
   , sendOver
   , sendOverWithin
   , sendRaw
   , closeSession
+  , closeSessionClean
   , sessionEnded
   , pendingCount
   , socketStream
@@ -56,6 +73,7 @@ import Data.IORef
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
@@ -68,7 +86,8 @@ import System.Timeout (timeout)
 
 import EntityCore.Model (Entity (..), Envelope (..), entityOfCbor, field, textField, uintField)
 import EntityCore.Peer
-  ( Conn (..)
+  ( ChannelKind (..)
+  , Conn (..)
   , DialTarget (..)
   , OutboundResult (..)
   , Peer
@@ -91,6 +110,7 @@ import EntityCore.Peer
   )
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
+import qualified EntityCore.Tls13 as Tls
 import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageRequestId)
 
 -- ── the byte stream under the session ────────────────────────────────────────
@@ -118,6 +138,9 @@ data Reply = RReply Envelope | RBroken | RNotAdmitted
 data ConnIO = ConnIO
   { ioChan :: Channel
   , ioSock :: Socket
+  , ioBye :: IO ()
+    -- ^ the binding's own clean close, once both CLOSEs crossed (@tls13@: TLS
+    -- close_notify; @ecs@: nothing)
   , ioPending :: TVar (Map Text (TVar (Maybe Reply)))
   , ioEnded :: TVar Bool
     -- ^ the transport is gone
@@ -129,9 +152,9 @@ data ConnIO = ConnIO
     -- ^ the other end's CLOSE was received
   }
 
-makeConnIO :: Channel -> Socket -> IO ConnIO
-makeConnIO ch sock =
-  ConnIO ch sock <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
+makeConnIO :: Channel -> Socket -> IO () -> IO ConnIO
+makeConnIO ch sock bye =
+  ConnIO ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
@@ -359,23 +382,91 @@ executeWith peer conn cio env = do
     Just r -> void (writeEnvelope cio r)
     Nothing -> pure ()
 
--- | Run an established session to its end, then release the socket.
+-- | Run an established session to its end, then release the socket. A close in
+-- which both CLOSEs crossed ends with the binding's own close (@tls13@:
+-- close_notify) first; any other end is a cut.
 runEstablished :: Peer -> Conn -> ConnIO -> IO ()
 runEstablished peer conn cio = do
   readLoop cio (executeWith peer conn cio)
+  bothClosed <- (&&) <$> readTVarIO (ioPeerClosed cio) <*> closeSent (ioChan cio)
+  when bothClosed (ioBye cio)
   markEnded cio
   void (try (close (ioSock cio)) :: IO (Either SomeException ()))
 
+-- ── the channel under the session ────────────────────────────────────────────
+
+-- | A secured channel, before layer A: the transport-message channel, which
+-- binding it is, its binding value, and the binding's clean close.
+data Secured = Secured Channel ChannelKind ByteString (IO ())
+
+-- | The binding a listener serves. 'Tls.TlsOpts' is what its TLS end accepts — the
+-- binding's is 'Tls.defaultTlsOpts'; anything else is a test's non-conforming end.
+data Serve = ServeEcs | ServeTls13 Tls.TlsOpts Tls.ServerCred
+
+-- | The binding a dial uses (and, for @tls13@, what its TLS end offers).
+data Binding = BindEcs | BindTls13 Tls.TlsOpts
+
+-- | The responder's channel: §4.0's key exchange, or the TLS 1.3 server
+-- handshake and its checks. The (g) byte bound covers what is read inside it
+-- before establishment (for @tls13@, the frame stream; the TLS handshake itself
+-- is bounded by the (f) deadline).
+secureResponder :: Serve -> IORef Int -> Socket -> IO (Either String Secured)
+secureResponder serve budget sock = case serve of
+  ServeEcs -> do
+    let st = limitStream budget (socketStream sock)
+    hs <- try (responderHandshake releaseOps st) :: IO (Either SomeException (Either String (Sess, ByteString)))
+    case hs of
+      Right (Right (sess, h)) -> do
+        ch <- newChannel sess st
+        pure (Right (Secured ch ChanEcs h (pure ())))
+      Right (Left e) -> pure (Left ("handshake: " ++ e))
+      Left e -> pure (Left ("handshake exception: " ++ show e))
+  ServeTls13 o cred -> do
+    r <- try (Tls.tlsServer o cred sock) :: IO (Either SomeException (Either String (Tls.Context, ByteString)))
+    secureTls r
+  where
+    secureTls r = case r of
+      Right (Right (ctx, h)) -> do
+        st <- limitStream budget <$> Tls.tlsStream ctx
+        ch <- newClearChannel st
+        pure (Right (Secured ch ChanTls13 h (Tls.tlsBye ctx)))
+      Right (Left e) -> pure (Left e)
+      Left e -> pure (Left ("tls exception: " ++ show e))
+
+-- | The initiator's channel.
+secureInitiator :: Binding -> Socket -> IO (Either String Secured)
+secureInitiator b sock = case b of
+  BindEcs -> do
+    let st = socketStream sock
+    hs <- initiatorHandshake releaseOps [suiteName] st
+    case hs of
+      Left e -> pure (Left e)
+      Right (sess, h) -> do
+        ch <- newChannel sess st
+        pure (Right (Secured ch ChanEcs h (pure ())))
+  BindTls13 o -> do
+    r <- try (Tls.tlsClient o sock) :: IO (Either SomeException (Either String (Tls.Context, ByteString)))
+    case r of
+      Right (Right (ctx, h)) -> do
+        ch <- newClearChannel =<< Tls.tlsStream ctx
+        pure (Right (Secured ch ChanTls13 h (Tls.tlsBye ctx)))
+      Right (Left e) -> pure (Left e)
+      Left e -> pure (Left ("tls exception: " ++ show e))
+
 -- ── responder ────────────────────────────────────────────────────────────────
 
--- | Serve one accepted connection as the responder (§4.0, §4.1, §4.2). Within the
--- (f) deadline: the key exchange, the first frame, and an @authenticate@. A
--- session that fails before its first frame, or whose first frame from the
--- initiator is anything but @authenticate@, ends with no byte. A refused
--- @authenticate@ is answered, then the session drains and closes, discarding what
--- was pipelined behind it.
+-- | Serve one accepted connection as the responder on @ecs@.
 serveConnection :: Peer -> Socket -> IO ()
-serveConnection peer sock = do
+serveConnection = serveConnectionOn ServeEcs
+
+-- | Serve one accepted connection as the responder (§4.0, §4.1, §4.2). Within the
+-- (f) deadline: the channel, the first frame, and an @authenticate@. A session
+-- that fails before its first frame, or whose first frame from the initiator is
+-- anything but @authenticate@, ends with no byte. A refused @authenticate@ is
+-- answered, then the session drains and closes, discarding what was pipelined
+-- behind it.
+serveConnectionOn :: Serve -> Peer -> Socket -> IO ()
+serveConnectionOn serve peer sock = do
   setSocketOption sock NoDelay 1
   address <- either (const "") show <$> (try (getPeerName sock) :: IO (Either SomeException SockAddr))
   let hangUp = void (try (close sock) :: IO (Either SomeException ()))
@@ -386,8 +477,7 @@ serveConnection peer sock = do
     then releasePreAuth peer ticket >> hangUp
     else do
       budget <- newIORef preEstablishmentBytes -- (g)
-      let st = limitStream budget (socketStream sock)
-      r <- timeout (authDeadlineMs * 1000) (preAuth st) -- (f)
+      r <- timeout (authDeadlineMs * 1000) (secureResponder serve budget sock >>= either (\e -> dbg e >> pure Nothing) preAuth) -- (f)
       releasePreAuth peer ticket
       case r of
         Just (Just (conn, cio, True)) -> do
@@ -405,37 +495,32 @@ serveConnection peer sock = do
           hangUp
         _ -> hangUp
   where
-    preAuth st = do
-      hs <- try (responderHandshake releaseOps st) :: IO (Either SomeException (Either String (Sess, ByteString)))
-      case hs of
-        Right (Right (sess, h)) -> do
-          ch <- newChannel sess st
-          cio <- makeConnIO ch sock
-          conn <- newConn
-          writeIORef (connBinding conn) h
-          first <- responderFirstFrame peer h
-          _ <- writeEnvelope cio first
-          fr <- readFrameS ch
-          case fr of
-            FrOk payload -> case envelopeOfFrame payload of
-              Right env
-                | isAuthenticate peer (envRoot env) -> do
-                    executeWith peer conn cio env
-                    est <- readIORef (connEstablished conn)
-                    pure (Just (conn, cio, est))
-                | otherwise -> do
-                    dbg ("pre-establishment frame is not authenticate: " ++ show (envRoot env))
-                    pure Nothing -- §4.2: anything else, no frame
-              Left e -> do
-                dbg ("pre-establishment frame refused: " ++ show e)
-                -- In authenticate's place and refused before admission: the
-                -- cause's code (§4.11 reaches authenticate), then drain and close.
-                let (status, code) = preAdmissionRefusal (Right e)
-                refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
-                pure (Just (conn, cio, False))
-            _ -> dbg "no frame after the first frame" >> pure Nothing
-        Right (Left e) -> dbg ("handshake: " ++ e) >> pure Nothing
-        Left e -> dbg ("handshake exception: " ++ show e) >> pure Nothing
+    preAuth (Secured ch chan h bye) = do
+      cio <- makeConnIO ch sock bye
+      conn <- newConn
+      writeIORef (connBinding conn) h
+      writeIORef (connChannel conn) chan
+      first <- responderFirstFrame peer chan h
+      _ <- writeEnvelope cio first
+      fr <- readFrameS ch
+      case fr of
+        FrOk payload -> case envelopeOfFrame payload of
+          Right env
+            | isAuthenticate peer (envRoot env) -> do
+                executeWith peer conn cio env
+                est <- readIORef (connEstablished conn)
+                pure (Just (conn, cio, est))
+            | otherwise -> do
+                dbg ("pre-establishment frame is not authenticate: " ++ show (envRoot env))
+                pure Nothing -- §4.2: anything else, no frame
+          Left e -> do
+            dbg ("pre-establishment frame refused: " ++ show e)
+            -- In authenticate's place and refused before admission: the
+            -- cause's code (§4.11 reaches authenticate), then drain and close.
+            let (status, code) = preAdmissionRefusal (Right e)
+            refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
+            pure (Just (conn, cio, False))
+        _ -> dbg "no frame after the first frame" >> pure Nothing
     discardUntilEnd cio = do
       fr <- readFrameS (ioChan cio)
       case fr of
@@ -454,9 +539,13 @@ listenOn port = do
   pure (sock, fromIntegral bound)
 
 acceptLoop :: Peer -> Socket -> IO ()
-acceptLoop peer sock = forever $ do
+acceptLoop = acceptLoopOn ServeEcs
+
+-- | Accept forever, serving every connection on the one binding @serve@.
+acceptLoopOn :: Serve -> Peer -> Socket -> IO ()
+acceptLoopOn serve peer sock = forever $ do
   (conn, _) <- accept sock
-  void (forkIO (serveConnection peer conn))
+  void (forkIO (serveConnectionOn serve peer conn))
 
 -- ── initiator ────────────────────────────────────────────────────────────────
 
@@ -480,7 +569,34 @@ data Dialed = Dialed
 -- established when the responder accepts it. This side serves the responder's
 -- EXECUTEs on the same session (§4.1: symmetric).
 dialSession :: Peer -> String -> Int -> DialTarget -> IO (Either String Dialed)
-dialSession peer host port target = do
+dialSession = dialSessionVia BindEcs
+
+-- | A dial address names its binding (proposal §4.3): @tls13://host:port@ is
+-- @tls13@; @ecs://host:port@ or a bare @host:port@ is @ecs@. No bytes choose.
+parseDialAddress :: String -> Either String (Binding, String, Int)
+parseDialAddress a
+  | "tls13://" `isPrefixOf` a = hostPort (BindTls13 Tls.defaultTlsOpts) (drop 8 a)
+  | "ecs://" `isPrefixOf` a = hostPort BindEcs (drop 6 a)
+  | "://" `isInfixOf` a = Left ("unknown binding in " ++ show a)
+  | otherwise = hostPort BindEcs a
+  where
+    hostPort b hp = case break (== ':') (reverse hp) of
+      (rp, ':' : rh) | not (null rp), all (`elem` ['0' .. '9']) rp, not (null rh) ->
+        Right (b, unbracket (reverse rh), read (reverse rp))
+      _ -> Left ("not host:port: " ++ show hp)
+    unbracket h = case h of
+      '[' : rest | not (null rest), last rest == ']' -> init rest
+      _ -> h
+
+-- | Dial an address (see 'parseDialAddress').
+dialAddress :: Peer -> String -> DialTarget -> IO (Either String Dialed)
+dialAddress peer addr target = case parseDialAddress addr of
+  Left e -> pure (Left e)
+  Right (b, host, port) -> dialSessionVia b peer host port target
+
+-- | 'dialSession' over the binding @b@.
+dialSessionVia :: Binding -> Peer -> String -> Int -> DialTarget -> IO (Either String Dialed)
+dialSessionVia b peer host port target = do
   addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just (show port))
   sock <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
   let hangUp = void (try (close sock) :: IO (Either SomeException ()))
@@ -489,43 +605,38 @@ dialSession peer host port target = do
     Left e -> hangUp >> pure (Left ("connect: " ++ show e))
     Right () -> do
       setSocketOption sock NoDelay 1
-      let st = socketStream sock
-      r <- timeout (authDeadlineMs * 1000) (initiate sock st)
+      r <- timeout (authDeadlineMs * 1000) (secureInitiator b sock >>= either (pure . Left) (initiate sock))
       case r of
         Just (Right d) -> pure (Right d)
         Just (Left e) -> hangUp >> pure (Left e)
         Nothing -> hangUp >> pure (Left "dial: deadline")
   where
-    initiate sock st = do
-      hs <- initiatorHandshake releaseOps [suiteName] st
-      case hs of
-        Left e -> pure (Left e)
-        Right (sess, h) -> do
-          ch <- newChannel sess st
-          fr <- readFrameS ch
-          case fr of
-            FrOk payload -> case envelopeOfFrame payload of
-              Left _ -> pure (Left "first frame does not decode")
-              Right env -> do
-                let dialed = case target of DialPeer pid -> Just pid; DialDiscover _ -> Nothing
-                case verifyResponderFrame h dialed env of
-                  Left why -> pure (Left ("responder not authenticated: " ++ why))
-                  Right remote -> do
-                    accepted <- case target of
-                      DialPeer _ -> pure True
-                      DialDiscover ok' -> ok' (remotePeerId remote)
-                    if not accepted
-                      then pure (Left "discovery dial: the caller did not accept the peer")
-                      else authenticateAs sock ch h remote
-            _ -> pure (Left "no first frame")
-    authenticateAs sock ch h remote = do
-      cio <- makeConnIO ch sock
+    initiate sock (Secured ch chan h bye) = do
+      fr <- readFrameS ch
+      case fr of
+        FrOk payload -> case envelopeOfFrame payload of
+          Left _ -> pure (Left "first frame does not decode")
+          Right env -> do
+            let dialed = case target of DialPeer pid -> Just pid; DialDiscover _ -> Nothing
+            case verifyResponderFrame chan h dialed env of
+              Left why -> pure (Left ("responder not authenticated: " ++ why))
+              Right remote -> do
+                accepted <- case target of
+                  DialPeer _ -> pure True
+                  DialDiscover ok' -> ok' (remotePeerId remote)
+                if not accepted
+                  then pure (Left "discovery dial: the caller did not accept the peer")
+                  else authenticateAs sock ch chan h bye remote
+        _ -> pure (Left "no first frame")
+    authenticateAs sock ch chan h bye remote = do
+      cio <- makeConnIO ch sock bye
       conn <- newConn
       writeIORef (connBinding conn) h
+      writeIORef (connChannel conn) chan
       writeIORef (connRemote conn) (Just remote)
       writeIORef (connOutbound conn) (Just (outboundWithin cio))
       _ <- forkIO (runEstablished peer conn cio)
-      auth <- initiatorAuthenticate peer h remote "authenticate-1"
+      auth <- initiatorAuthenticate peer chan h remote "authenticate-1"
       res <- outboundWithin cio (Just (fromIntegral authDeadlineMs)) auth
       case res of
         OutReply env
@@ -568,6 +679,13 @@ closeSession :: ConnIOHandle -> IO ()
 closeSession (ConnIOHandle cio) = do
   beginClose cio
   atomically (readTVar (ioEnded cio) >>= check)
+
+-- | 'closeSession', answering whether the close was clean: this side's CLOSE sent
+-- AND the other end's received. Anything else was a truncation (§4.0).
+closeSessionClean :: ConnIOHandle -> IO Bool
+closeSessionClean h@(ConnIOHandle cio) = do
+  closeSession h
+  (&&) <$> readTVarIO (ioPeerClosed cio) <*> closeSent (ioChan cio)
 
 -- | Has the session ended?
 sessionEnded :: ConnIOHandle -> IO Bool

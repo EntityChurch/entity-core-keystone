@@ -95,7 +95,8 @@ func peerIDDecodes(s string) (entitycore.PeerID, bool) {
 //	             not admit, a key_types set excluding ours, a public_key of the wrong
 //	             length → 400 unsupported_key_type
 //	§4.6 1       the included proof: role "initiator", peer_id = authenticate.peer_id,
-//	             binding = our h → else 401 authentication_failed
+//	             binding = our binding value, channel = the binding this session
+//	             runs (K-1) → else 401 authentication_failed
 //	§4.6 2       a signature over the proof by the identity built from {public_key,
 //	             key_type}, verifying → else 401 authentication_failed
 //	§4.6 3       peer_id derived from public_key → else 401 identity_mismatch
@@ -173,7 +174,7 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
 	// §4.6 step 1: session binding.
-	proof, ok := initiatorProof(ctx.included, claimed, c.binding)
+	proof, ok := initiatorProof(ctx.included, claimed, c.channel, c.binding)
 	if !ok {
 		return errOutcome(401, "authentication_failed", "")
 	}
@@ -204,9 +205,11 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 // initiatorProof finds §4.6 step 1's proof in `included`: "the included proof" (§4.6
 // step 1, §4.7 0.8.3.26) is exactly one session-proof — zero or two-plus fail closed,
 // even when one of several would pass — and it must have role "initiator", the claimed
-// peer_id and this session's h as its binding. A proof is valid only under its own
-// session's keys (§4.6), so a session with no binding (an in-process dispatch) has none.
-func initiatorProof(included Included, claimed string, h []byte) (Entity, bool) {
+// peer_id, this session's binding value as its binding and — K-1 — the binding this
+// session runs as its channel (a mismatch is a failed proof). A proof is valid only
+// under its own session's keys (§4.6), so a session with no binding (an in-process
+// dispatch) has none.
+func initiatorProof(included Included, claimed, channel string, h []byte) (Entity, bool) {
 	if len(h) == 0 {
 		return Entity{}, false
 	}
@@ -224,7 +227,8 @@ func initiatorProof(included Included, claimed string, h []byte) (Entity, bool) 
 	role, _ := proof.Text("role")
 	pid, _ := proof.Text("peer_id")
 	b, _ := proof.Bytes("binding")
-	if role == "initiator" && pid == claimed && bytesEqual(b, h) {
+	ch, _ := proof.Text("channel")
+	if role == "initiator" && pid == claimed && bytesEqual(b, h) && ch == channel && channel != "" {
 		return proof, true
 	}
 	return Entity{}, false

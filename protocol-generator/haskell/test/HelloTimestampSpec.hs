@@ -20,7 +20,7 @@ import Test.Hspec
 import EntityCore.Capability (skewS)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model
-import EntityCore.Peer (responderFirstFrame)
+import EntityCore.Peer (ChannelKind (..), responderFirstFrame)
 import ConnectOrderSpec (authWith, established, fresh, runAuth)
 import PeerHarness
 
@@ -76,7 +76,7 @@ spec = describe "R-v: a declaration's timestamp is required; its value is never 
 
   it "(7) the responder's hello (its first frame) carries an unsigned timestamp and its skew_ms" $ do
     h <- fresh
-    env <- responderFirstFrame (hPeer h) testBinding
+    env <- responderFirstFrame (hPeer h) ChanEcs testBinding
     let hello = envRoot env
     entType hello `shouldBe` "system/protocol/connect/hello"
     fmap (const ()) (uintField hello "timestamp") `shouldBe` Just ()

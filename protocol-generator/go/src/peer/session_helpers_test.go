@@ -13,8 +13,10 @@ import (
 	"github.com/entity-core/entity-core-protocol-go/internal/session"
 )
 
-// newSessConn is a conn on a session whose binding is h (a fresh random value).
-func newSessConn() *conn { return &conn{onSession: true, binding: randomBytes(32)} }
+// newSessConn is a conn on an `ecs` session whose binding is h (a fresh random value).
+func newSessConn() *conn {
+	return &conn{onSession: true, binding: randomBytes(32), channel: session.ChannelECS}
+}
 
 // authFields is a valid authenticate for me, as a field map to override.
 func authFields(me Identity) map[string]cbor.Value {
@@ -43,11 +45,17 @@ func authEntity(fields map[string]cbor.Value, drop ...string) Entity {
 	return mustEntity("system/protocol/connect/authenticate", cbor.NewMap(es...))
 }
 
-// proofIncluded is `included` for an authenticate: the signer's system/peer, a
-// session-proof {role, peer_id: claimed, binding: h} and the signer's signature over it.
+// proofIncluded is `included` for an authenticate on an `ecs` session: the signer's
+// system/peer, a session-proof {role, peer_id: claimed, binding: h, channel: "ecs"} and
+// the signer's signature over it.
 func proofIncluded(signer Identity, claimed, role string, h []byte) Included {
+	return proofIncludedOn(session.ChannelECS, signer, claimed, role, h)
+}
+
+// proofIncludedOn is proofIncluded with the proof's `channel` given (K-1).
+func proofIncludedOn(channel string, signer Identity, claimed, role string, h []byte) Included {
 	inc := make(Included)
-	proof := sessionProof(role, claimed, h)
+	proof := sessionProof(channel, role, claimed, h)
 	inc.Add(signer.PeerEntity())
 	inc.Add(proof)
 	inc.Add(signer.SignEntity(proof))
@@ -78,7 +86,7 @@ func establishIn(t *testing.T, p *Peer, me Identity) (*conn, outcome) {
 // raw frame bytes with it — including bytes no conformant encoder produces.
 type sessWire struct {
 	net.Conn
-	sc *session.Conn
+	sc session.Channel
 }
 
 func (w *sessWire) Read(b []byte) (int, error) { return w.sc.Read(b) }
@@ -94,12 +102,23 @@ func (w *sessWire) Close() error { return w.sc.Close() }
 // It does NOT authenticate.
 func rawSession(t *testing.T, addr, peerID string) *sessWire {
 	t.Helper()
+	return rawSessionOn(t, session.ChannelECS, addr, peerID)
+}
+
+// rawSessionOn is rawSession over the named binding.
+func rawSessionOn(t *testing.T, channel, addr, peerID string) *sessWire {
+	t.Helper()
 	raw, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
-	sc, err := session.Initiate(raw, -1)
+	var sc session.Channel
+	if channel == session.ChannelTLS13 {
+		sc, err = session.InitiateTLS13(raw, -1)
+	} else {
+		sc, err = session.Initiate(raw, -1)
+	}
 	if err != nil {
 		t.Fatalf("session: %v", err)
 	}
@@ -112,7 +131,7 @@ func rawSession(t *testing.T, addr, peerID string) *sessWire {
 	if err != nil {
 		t.Fatalf("first frame: %v", err)
 	}
-	if _, why := authenticateResponder(first, peerID, sc.Binding()); why != "" {
+	if _, why := authenticateResponder(first, peerID, sc.ChannelName(), sc.Binding()); why != "" {
 		t.Fatalf("first frame: %s", why)
 	}
 	_ = raw.SetDeadline(time.Time{})
@@ -123,7 +142,7 @@ func rawSession(t *testing.T, addr, peerID string) *sessWire {
 func authFrame(t *testing.T, w *sessWire, me Identity, rid string) []byte {
 	t.Helper()
 	exec := MakeExecute(rid, "system/protocol/connect", "authenticate", authEntity(authFields(me)))
-	inc := proofIncluded(me, me.PeerID(), "initiator", w.sc.Binding())
+	inc := proofIncludedOn(w.sc.ChannelName(), me, me.PeerID(), "initiator", w.sc.Binding())
 	env := Envelope{Root: exec, Included: inc}
 	return frameOf(t, env)
 }

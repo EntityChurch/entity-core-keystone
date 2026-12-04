@@ -42,6 +42,7 @@ import (
 	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/base58"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
+	"github.com/entity-core/entity-core-protocol-go/internal/session"
 )
 
 // feID is Base58(fe 01 ‖ 01 ‖ digest): a 0xFE (experimental-test) id; its declared
@@ -327,7 +328,7 @@ func TestX4InitiatorRefusesNonCanonicalPeerID(t *testing.T) {
 	} {
 		h := randomBytes(32)
 		env := firstFrameWith(responder, h, func(m map[string]cbor.Value) { m["peer_id"] = cbor.Text(r.pid) }, nil)
-		_, why := authenticateResponder(env, rid, h)
+		_, why := authenticateResponder(env, rid, session.ChannelECS, h)
 		if (why == "") != r.ok {
 			t.Errorf("%s: initiator verdict %q, want ok=%v", r.what, why, r.ok)
 		}

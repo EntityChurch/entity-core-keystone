@@ -92,7 +92,7 @@ stranger = seedIdentity 0x77
 -- | The responder's first frame with one entity rewritten: @f@ over each entity of
 -- the given type (re-hashed), and the proof re-signed only when @resign@.
 firstFrame :: H -> BS.ByteString -> IO Envelope
-firstFrame h = responderFirstFrame (hPeer h)
+firstFrame h = responderFirstFrame (hPeer h) ChanEcs
 
 retype :: Text -> (Value -> Value) -> Envelope -> Envelope
 retype ty f env =
@@ -138,7 +138,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
 
   describe "§4.7 the initiator's eight checks on the responder's first frame" $ do
     let h0 = testBinding
-        verify h env = verifyResponderFrame h0 (Just (peerLocal (hPeer h))) env
+        verify h env = verifyResponderFrame ChanEcs h0 (Just (peerLocal (hPeer h))) env
         isLeftE = either (const True) (const False)
     it "(V0) antecedent: the responder's own first frame verifies, naming it" $ do
       h <- newH False
@@ -151,7 +151,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
     it "(V2) the proof's peer_id is not the dialed peer (a dial naming another peer)" $ do
       h <- newH False
       env <- firstFrame h h0
-      isLeftE (verifyResponderFrame h0 (Just (idPeerId stranger)) env) `shouldBe` True
+      isLeftE (verifyResponderFrame ChanEcs h0 (Just (idPeerId stranger)) env) `shouldBe` True
     it "(V3) no included system/peer whose peer_id_of is the proof's" $ do
       h <- newH False
       env <- firstFrame h h0
@@ -165,7 +165,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       h <- newH False
       env <- firstFrame h h0
       isLeftE (verify h (retype "system/protocol/connect/session-proof" (setK "role" (VText "initiator")) env)) `shouldBe` True
-      isLeftE (verifyResponderFrame (BS.replicate 32 0x01) (Just (peerLocal (hPeer h))) env) `shouldBe` True
+      isLeftE (verifyResponderFrame ChanEcs (BS.replicate 32 0x01) (Just (peerLocal (hPeer h))) env) `shouldBe` True
     it "(V6) the signature over the proof is absent, or by another key" $ do
       h <- newH False
       env <- firstFrame h h0
@@ -190,7 +190,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       a <- newH False
       b <- newH False
       let remoteB = Remote (peerLocal (hPeer b)) (idIdentityHash (hOwner b)) (idPeerEntity (hOwner b))
-      env <- initiatorAuthenticate (hPeer a) testBinding remoteB "ia"
+      env <- initiatorAuthenticate (hPeer a) ChanEcs testBinding remoteB "ia"
       conn <- newConn
       writeIORef (connBinding conn) testBinding
       answer <$> dispatch (hPeer b) conn env `shouldReturn` (200, Nothing)
@@ -201,7 +201,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       a <- newH False
       b <- newH False
       let remoteB = Remote (peerLocal (hPeer b)) (idIdentityHash (hOwner b)) (idPeerEntity (hOwner b))
-      env <- initiatorAuthenticate (hPeer a) testBinding remoteB "ia"
+      env <- initiatorAuthenticate (hPeer a) ChanEcs testBinding remoteB "ia"
       conn <- newConn
       writeIORef (connBinding conn) (BS.replicate 32 0x01)
       answer <$> dispatch (hPeer b) conn env `shouldReturn` (401, Just "authentication_failed")
@@ -278,7 +278,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
   describe "M1 cohort alignment (0.8.3.26)" $ do
     let authOn a b binding = do
           let remoteB = Remote (peerLocal (hPeer b)) (idIdentityHash (hOwner b)) (idPeerEntity (hOwner b))
-          env <- initiatorAuthenticate (hPeer a) testBinding remoteB "ia"
+          env <- initiatorAuthenticate (hPeer a) ChanEcs testBinding remoteB "ia"
           conn <- newConn
           writeIORef (connBinding conn) binding
           pure (env, conn)
@@ -289,6 +289,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
                 [ (VText "role", VText "initiator")
                 , (VText "peer_id", VText (peerLocal (hPeer a)))
                 , (VText "binding", VBytes (BS.replicate 32 0x02))
+                , (VText "channel", VText "ecs")
                 ]
             )
     -- §4.6 step 1 / §4.7 0.8.3.26: "the included proof" — exactly one, fail closed.
@@ -318,7 +319,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
           two = env {envIncluded = envIncluded env ++ [(entHash pr, pr)]}
           none = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e /= "system/protocol/connect/session-proof"]}
           isLeftE = either (const True) (const False)
-      map (isLeftE . verifyResponderFrame testBinding (Just (peerLocal (hPeer h)))) [two, none] `shouldBe` [True, True]
+      map (isLeftE . verifyResponderFrame ChanEcs testBinding (Just (peerLocal (hPeer h)))) [two, none] `shouldBe` [True, True]
     -- Close-out B, C-14: a non-connect EXECUTE with no author is 401
     -- authentication_failed (§5.2's signature step), after the address gate.
     let unauthored h uri = do

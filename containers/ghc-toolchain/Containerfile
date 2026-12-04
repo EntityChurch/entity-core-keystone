@@ -16,11 +16,12 @@
 #                        23.27 is built against exactly 9.8.4 (so the whole dependency
 #                        snapshot is coherent against this compiler).
 #   cabal-install 3.14.2.0 — released 2025-04-07 (~14 months old; clears the floor).
-#   crypton 1.0.4      — released 2025-03-30; the version Stackage LTS 23.27
-#                        (published 2025-07-06, ~11 months old) pins. Resolved at S2 via
-#                        a committed cabal.project.freeze derived from the LTS 23.27 set —
-#                        a SINGLE dated snapshot pins the whole transitive closure ≥30 days
-#                        old, sidestepping the SwiftPM transitive-age trap (A-SW-005).
+#   crypton 1.1.5 / tls 2.4.3 — (spike/tls13, 2026-10-13) the closure is the peer's
+#                        cabal.project.freeze, a cabal resolve at index-state 2026-09-12
+#                        (every package >= 30 days old at the resolve). It was the
+#                        Stackage LTS 23.27 set (crypton 1.0.4) until `tls` with
+#                        X25519MLKEM768 needed crypton >= 1.1. The image derives the
+#                        closure from that lockfile (below), so no pin is restated here.
 #
 # WHY THE OFFICIAL BINDIST TARBALL, NOT `dnf install ghc` AND NOT bare `ghcup`:
 #   Fedora 43 ships no `ghc` 9.8.4 (and a distro GHC is whatever the channel carries,
@@ -116,7 +117,7 @@ ENV PATH=/opt/cabal/bin:$PATH
 
 # ── libsodium 1.0.22 (Koji-pinned) for the §4.0 session ──────────────────────
 # core 0.8.3.26 §4.0: every connection is the Noise_NNhfs_25519+MLKEM768 session.
-# crypton 1.0.4 has no ML-KEM-768, so the peer compiles the codec C-ABI's session
+# crypton has no ML-KEM-768 session, so the peer compiles the codec C-ABI's session
 # implementation (ffi-generator/c-abi/entity-core-codec-ffi-c/src/session.c) into
 # itself, and that needs libsodium — the same NVR and the same SHA-256s
 # containers/c-toolchain pins, fetched from Koji's permanent archive. Placed

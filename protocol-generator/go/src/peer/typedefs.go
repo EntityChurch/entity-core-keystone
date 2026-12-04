@@ -225,6 +225,8 @@ func coreTypeDefs() []typeDef {
 			f("role", fref("primitive/string")),
 			f("peer_id", fref("system/peer-id")),
 			f("binding", fref("primitive/bytes")),
+			// K-1 (SPIKE tls13, proposal DRAFT 1 §3): the binding the value came from.
+			f("channel", fref("primitive/string")),
 		),
 		def("system/protocol/error").withFields(
 			f("code", fref("primitive/string")),

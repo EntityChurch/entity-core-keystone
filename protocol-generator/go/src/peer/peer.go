@@ -56,7 +56,9 @@ func (p *Peer) LocalPeer() string { return p.localPeer }
 type conn struct {
 	established bool
 	onSession   bool
-	binding     []byte // the session's h (§4.0): what every session-proof must bind
+	binding     []byte // the channel's binding value: what every session-proof must bind
+	channel     string // the binding this session runs (K-1): every proof's `channel`
+	suite       string // what the binding negotiated (§3.13 parameters.suite)
 	// The authenticated remote (§4.6 / §4.7): its peer-id and its system/peer, whose
 	// content hash is the only `author` this session carries (§4.2a).
 	remotePeerID string

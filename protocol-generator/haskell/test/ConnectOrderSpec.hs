@@ -68,6 +68,7 @@ proofFor h set sign =
             [ ("role", VText "initiator")
             , ("peer_id", VText (idPeerId cl))
             , ("binding", VBytes testBinding)
+            , ("channel", VText "ecs")
             ]
             set
             []

@@ -1,26 +1,23 @@
 -- cabal.project — entity-core-protocol-haskell (peer #8).
 --
--- The dependency closure is pinned via the committed cabal.project.freeze,
--- DERIVED FROM Stackage LTS 23.27 (GHC 9.8.4, published 2025-07-06). A single
--- dated snapshot pins the whole transitive closure ≥30 days old in one
--- build-tested set (the S11 supply-chain answer to per-dep age audit; see
--- PROFILE-RATIONALE + A-HS-005). The pinned index-state freezes the Hackage
--- index so a warm-store rebuild is fully deterministic + offline-able.
+-- The dependency closure is pinned via the committed cabal.project.freeze. It was
+-- DERIVED FROM Stackage LTS 23.27 (GHC 9.8.4) until the tls13 spike
+-- (branch spike/tls13, 2026-10-13): TLS 1.3 with X25519MLKEM768 needs `tls` >= 2.3.1,
+-- which needs crypton >= 1.1 (and `ram` in place of `memory`), outside the LTS
+-- 23.27 set. The closure is now a cabal resolve at the pinned
+-- index-state below — every package in it uploaded >= 30 days before the resolve
+-- (index-state 2026-09-12, resolved 2026-10-13) — frozen by the freeze file.
 
 packages: .
 
--- Pin the Hackage index. The container's cabal store only carries the freshly
--- fetched HEAD snapshot (incremental index), so the index-state records the
--- resolve timestamp; the EXACT closure is frozen by the `constraints` below +
--- the committed cabal.project.freeze (the authoritative S11 lockfile). The
--- profile (S6) authorizes crypton 1.0.4 — pinned exactly here so a newer index
--- cannot float the resolver onto a later crypton.
-index-state: 2026-06-14T11:08:48Z
+-- Pin the Hackage index; the EXACT closure is frozen by the `constraints` below +
+-- the committed cabal.project.freeze (the authoritative S11 lockfile).
+index-state: 2026-09-12T00:00:00Z
 
--- Exact dependency pins (S6 profile authority + S11 lockfile). The crypton/
--- memory/basement trio is the LTS 23.27 set; the rest are GHC-9.8.4-bundled.
+-- Exact dependency pins (S11 lockfile). tls 2.4.3 is the newest release
+-- older than the 30-day floor; crypton/ram are what it resolves against.
 constraints:
-    crypton ==1.0.4
-  , memory ==0.18.0
-  , basement ==0.0.16
+    tls ==2.4.3
+  , crypton ==1.1.5
+  , ram ==0.22.1
 
