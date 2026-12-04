@@ -60,7 +60,7 @@ PODMAN_BUILD_CAPS := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(_cap_mem) --memory-swap=$(_cap_swap) \
                      --pids-limit=$(_cap_pids) --cpus=$(_cap_cpus) $(_cap_cgp)
 
-.PHONY: build images images-cold images-audit caps test lint fmt check clean help $(TOOLCHAINS)
+.PHONY: build images images-cold images-audit watermarks caps test lint fmt check clean help $(TOOLCHAINS)
 
 .DEFAULT_GOAL := help
 
@@ -81,6 +81,7 @@ help:
 	@echo "  images-cold   rebuild EVERY image with --no-cache (what a clean pull does)"
 	@echo "  images-audit  network audit: every pinned RPM still resolves, digests match,"
 	@echo "                and each pin group carries its version-locked siblings"
+	@echo "  watermarks    fetch every counterpart and list packets naming us since the tracker's tip"
 	@echo "  <name>   build one toolchain image, e.g. 'make go' / 'make lean-toolchain'"
 	@echo "  test     substrate smoke (base image builds); per-language conformance"
 	@echo "           runs per-toolchain via /entity-rosetta + the oracles"
@@ -116,6 +117,14 @@ images-cold:
 images-audit:
 	@python3 tools/koji-pin.py verify
 	@python3 tools/koji-pin.py closure
+
+# Every packet a counterpart committed since the tip our tracker recorded, and which of
+# them name us with no row. Keyed on the TIP, never the date: a packet committed later the
+# same day as the watermark is invisible to a date listing (missed twice, 2026-10-02 and
+# 2026-10-26). Not in `lint` — it reads sibling trees and a sibling's packet must not
+# block our commit. Run at every session start and before moving a watermark line.
+watermarks:
+	@python3 tools/watermark-scan.py --fetch
 
 # Per-toolchain image, e.g. `make go`, `make dotnet9`, `make zig-toolchain`.
 $(TOOLCHAINS):
@@ -316,7 +325,8 @@ lint:
 	@python3 tools/ascii-wire-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: ascii-wire-gate — re-run: python3 tools/ascii-wire-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/spec-pin-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: spec-pin-gate — re-run: python3 tools/spec-pin-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/doc-standard-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: doc-standard-gate — re-run: python3 tools/doc-standard-gate.py --self-test" >&2; exit 1; }
-	@echo "lint: 8 gate self-tests OK (harness, coherence, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard)"
+	@python3 tools/watermark-scan.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: watermark-scan — re-run: python3 tools/watermark-scan.py --self-test" >&2; exit 1; }
+	@echo "lint: 11 gate self-tests OK (harness, zlabel, coherence, review-authority, kind-c, skip-provenance, keystone-spec, ascii-wire, spec-pin, doc-standard, watermark-scan)"
 	@echo "lint: gating the Kind C publication boundary (read-only)…"
 	@# The tenth gate, and the newest kind of thing in the tree. Kind C is a check
 	@# THIS repo authors, from the spec, at the same normative target as the oracle

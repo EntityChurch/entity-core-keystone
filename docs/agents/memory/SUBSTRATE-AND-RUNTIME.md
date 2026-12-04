@@ -35,7 +35,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - Authority IS a query; the protocol around it is a state machine (the declarative-query/logic frontier, now closed)
 - Oz: a non-ASCII byte baked into a compiled string constant can crash the peer at runtime, not at compile time
 - RATIFIED (second occurrence, different shape — promoted off the candidate ladder): a non-ASCII byte in a WIRE-VISIBLE string can crash a peer's own encode path, independent of language/substrate
-- WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME'S SIGPIPE DISPOSITION — and a test harness that ignores SIGPIPE for itself hides the crash from the suite
+- WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME — SIGPIPE (ocaml, swift) and Node's unlistened 'error' (typescript) are one failure
 - A TOOLCHAIN THAT LINKS AGAINST ITS OWN SYSROOT CANNOT TAKE `-L/usr/lib64` — link a system library BY PATH
 - ONE TLS OBJECT SHARED BY A READER THREAD AND WRITER THREADS: drive it through MEMORY BIOS, and `recv_max_early_data = 0` ABORTS where it should REFUSE
 
@@ -540,7 +540,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `grep -RP '"[^"]*[\x80-\xff]' protocol-generator/*/src` scoped to fail()/err()/
   Out_Err()-style wire-message call sites specifically, not comments.
 
-- **WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME'S SIGPIPE DISPOSITION — and a test harness that ignores SIGPIPE for itself hides the crash from the suite** Found 2026-10-01, driven: a client sends two complete garbage
+- **WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME — a failed write is an error on some and a
+  process exit on others, and a test harness that changes that for itself hides the crash from the suite.**
+  ⭐ **SECOND SHAPE, 2026-10-26 (`typescript`, Node): an `'error'` event with no listener is THROWN and exits the
+  process.** entity-system-conformance routed it on 2026-10-01 (KS-A1) and we saw it 25 days late. A truncated frame
+  ends the reader loop, whose `socket.iterator()` listens only while it iterates; the §4.11 refusal is written after,
+  the caller has reset, and EPIPE has no listener. A write CALLBACK does not suppress the event. Fixed with a
+  lifetime `socket.on("error", …)` in `PeerConnection`; test `§4.10 — a caller that resets before reading the refusal`
+  (red before: EPIPE uncaughtException). node-red and turbowarp already had handlers. **Two shapes, one failure:
+  the runtime turns a failed write into process exit** — promotion candidate; the enforcement it lacks is a cohort
+  hang-up probe (conformance's `ECP-R66-pending-c` sees it from outside). First shape, SIGPIPE: Found 2026-10-01, driven: a client sends two complete garbage
   frames (each owes a coded refusal, so the peer WRITES twice) and closes with `SO_LINGER 0`. **ocaml and swift
   died after 3 rounds** (at committed `HEAD` too — not a sweep regression); go, haskell and lean survive 300.
   ✅ **FIXED on both, 2026-10-01** — swift `send(…, MSG_NOSIGNAL)` in `Socket.writeFrame`; ocaml

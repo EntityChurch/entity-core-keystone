@@ -21,7 +21,6 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - THE WATERMARK EARNED ITSELF ON ITS FIRST RUN, AND TWO COUNTERPART CHECKOUTS WERE BEHIND
 - FOURTH OCCURRENCE — SIX SEATS TRACKED US AND WE KEPT FIVE, AND THE TWO MISSING BOTH HAD OPEN ITEMS
 - READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines
-- A WATERMARK THAT SAYS "THROUGH <TODAY>" DOES NOT COVER THE REST OF TODAY — compare the tip, not the date
 - "NOTHING DIFFERS FROM WHAT YOU BUILT" IS AN EXCULPATION ABOUT YOUR CODE — check it rule by rule against the source, and check your own "built" the same way
 
 ---
@@ -297,18 +296,6 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   rescan read lines 1–8 whole and found it. Same class as conformance's `-09-27-a` to meta (a wrapped `To:`
   lost by a line-keyed scanner): **an addressee test must read the header as a BLOCK.** Also: glob `docs/`
   whole (archive included), never only `docs/outbox/`. The tracker line for py records the miss.
-
-- **A WATERMARK THAT SAYS "THROUGH <TODAY>" DOES NOT COVER THE REST OF TODAY — compare the tip, not
-  the date.** 2026-10-02: the rust and py watermarks read *"through 2026-10-01"*, scanned on
-  2026-10-01. Both seats then committed a second packet dated 2026-10-01 (`-b`), and both `cc:` us.
-  A scan that lists *filenames dated after the watermark* finds neither, because the date is not
-  after. What caught them was that the recorded tip (`ba4c4e4`, `9604373`) differed from the
-  fetched one. **Mechanism:** the watermark protocol keys on a date, and a same-day scan leaves the
-  rest of that day open. **Enforcement point, until it is a tool:** on every rescan, if
-  `origin/dev` differs from the recorded tip, run `git diff --name-only <recorded-tip> origin/dev --
-  docs/` and read every added packet, whatever its date. An unchanged tip is the only "nothing new"
-  that needs no listing. Candidate for a check that fails when a tracker's tip is behind and a packet
-  was added since it.
 
 - **A `cc:` LINE DOES NOT MEAN NOTHING IS ASKED OF US — read the body for our name (2026-10-15).** py's
   `ROUTING-2026-10-12-a-…-s-15-rule-3-was-inert-at-this-seat-until-the-gate-said-so` names keystone only in `cc:`,

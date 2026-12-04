@@ -188,7 +188,11 @@ census_one() {
   # When this run started. Used below to tell "this run wrote a report" from "a report
   # from some EARLIER run is sitting there" -- see the STALE JSON branch.
   local t0; t0=$(date +%s)
-  local rc=0
+  local rc=0 probed=0
+  # A probe-only recipe below sets `probed` and FALLS THROUGH to the common tail. Both used
+  # to `return` early, which skipped the only line this function prints to stdout: the census
+  # announced N peers and printed N-1 summary lines, and the missing one was always lean or
+  # unison, whatever its position (entity-system-conformance's KS-A2, 2026-10-01).
   # PROBE-ONLY special case. `lean` and `unison` re-exec into their container, so an
   # ORACLE set in the environment used to be silently DROPPED at that boundary and the
   # inner run fell back to the real validator — invisible, because the run SUCCEEDS and
@@ -212,18 +216,16 @@ census_one() {
         run_podman "$peer" localhost/entity-core-keystone/lean-toolchain:latest \
           --network=none -e INCONTAINER=1 -e HOME=/root \
           -v "$REPO_ROOT/ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release":/codec:z,ro \
-          -e LD_LIBRARY_PATH=/codec >>"$log" 2>&1; rc=$?
-        echo "=== $peer done rc=$rc $(date -u +%H:%M:%S) ===" >>"$log"; return $rc ;;
+          -e LD_LIBRARY_PATH=/codec >>"$log" 2>&1; rc=$?; probed=1 ;;
       unison)
         # Entered directly, so the repo is at /work here regardless of what
         # unison's own host-side REPO_ROOT resolution would have chosen.
         ORACLE=/work/output/s4-oracles/$PROBE; export ORACLE
         run_podman "$peer" localhost/entity-core-keystone/unison-toolchain:latest \
-          --network=none -e INCONTAINER=1 >>"$log" 2>&1; rc=$?
-        echo "=== $peer done rc=$rc $(date -u +%H:%M:%S) ===" >>"$log"; return $rc ;;
+          --network=none -e INCONTAINER=1 >>"$log" 2>&1; rc=$?; probed=1 ;;
     esac
   fi
-  case "$peer" in
+  [ "$probed" -eq 1 ] || case "$peer" in
     # ---- Mode A: self-contained, CLI passthrough ----
     # NOTE: passing explicit args here overrides EVERY default the script would
     # otherwise substitute (the `if [ "$#" -eq 0 ]` pattern is all-or-nothing) —
@@ -354,7 +356,7 @@ census_one() {
       return $rc
     fi
     local summary
-    summary=$(python3 -c "import json,sys; d=json.load(open('$hostout')); s=d.get('summary',{}); print(f\"{s.get('total','?')}\/{s.get('passed','?')}\/{s.get('warned','?')}\/{s.get('failed','?')}\/{s.get('skipped','?')}\")" 2>/dev/null || echo "unparseable")
+    summary=$(python3 -c "import json,sys; d=json.load(open('$hostout')); s=d.get('summary',{}); print(f\"{s.get('total','?')}/{s.get('passed','?')}/{s.get('warned','?')}/{s.get('failed','?')}/{s.get('skipped','?')}\")" 2>/dev/null || echo "unparseable")
     echo "$peer: rc=$rc P/W/F/S total=$summary"
   else
     echo "$peer: rc=$rc NO JSON PRODUCED (see $log)"
@@ -587,10 +589,12 @@ if [ "$DEST" = "probe" ]; then
   for peer in "${PEERS[@]}"; do
     f="$(hostout_for "$peer")"
     if [ -f "$f" ]; then
-      python3 - "$f" <<'PYEOF'
+      # The name is the shell's, not the report's: a probe report need not carry a `peer`
+      # member, and reading it from there printed an empty PEER column for every success.
+      python3 - "$f" "$peer" <<'PYEOF'
 import json,sys
 d=json.load(open(sys.argv[1]))
-print("  %-24s %-8s %-28s %s" % (d.get("peer",""), d.get("status",""),
+print("  %-24s %-8s %-28s %s" % (sys.argv[2], d.get("status",""),
       d.get("code","") or "-", "yes" if d.get("trusted") else "NO — untrusted"))
 PYEOF
     else

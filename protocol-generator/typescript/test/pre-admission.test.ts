@@ -234,6 +234,46 @@ test("§4.11 — a truncated frame is answered 400 invalid_request", async () =>
   }
 });
 
+// §4.10 "Rejection is clean, not collapse": the peer KEEPS SERVING. A caller that sends a
+// truncated frame and RESETS before reading the refusal makes that refusal's write fail
+// (EPIPE / ECONNRESET) after the reader loop has already let go of the socket. With no
+// socket 'error' listener, Node throws the event and the whole PROCESS exits — one
+// ordinary disconnect, every later caller refused. Reported by entity-system-conformance
+// (KS-A1, 2026-10-01) from its own probe; the 778-check set never drove it. Repeated
+// because the reset races the peer's write, and the survivor check is the assertion.
+test("§4.10 — a caller that resets before reading the refusal does not take the peer down", async () => {
+  const peer = new Peer({ seedPolicy: SeedPolicy.debugOpen() });
+  const port = await peer.listen(0);
+  try {
+    for (let i = 0; i < 40; i++) {
+      const s = await new Promise<net.Socket>((resolve, reject) => {
+        const c = net.createConnection({ host: "127.0.0.1", port }, () => resolve(c));
+        c.once("error", reject);
+      });
+      s.on("error", () => {});
+      s.write(Buffer.from([0x00, 0x00, 0x10, 0x00, 0xa1]));
+      s.end();
+      await new Promise((r) => setImmediate(r));
+      s.resetAndDestroy();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const sock = await new Promise<net.Socket>((resolve, reject) => {
+      const c = net.createConnection({ host: "127.0.0.1", port }, () => resolve(c));
+      c.once("error", reject);
+    });
+    try {
+      sock.write(Buffer.from([0x00, 0x00, 0x10, 0x00, 0xa1]));
+      sock.end();
+      const { status } = await readRefusal(sock);
+      assert.equal(status, 400, "the peer stopped serving after callers hung up on it");
+    } finally {
+      sock.destroy();
+    }
+  } finally {
+    await peer.dispose();
+  }
+});
+
 // THE CONTROL. A clean EOF at a frame boundary is an ordinary hangup, NOT a refusal, and
 // is owed nothing. Without this row every assertion above is satisfied by a peer that
 // answers 400 to everyone who hangs up, which would be a new defect rather than a fix.

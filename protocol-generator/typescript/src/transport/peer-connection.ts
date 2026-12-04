@@ -44,6 +44,13 @@ export class PeerConnection {
     // to `ConnectionState`'s constructor because this is the only object that knows
     // the effective value.
     this.#state.maxFrameBytes = maxFrameBytes;
+    // A socket 'error' with NO listener is thrown by Node and exits the PROCESS, not the
+    // connection (§4.10: "Rejection is clean, not collapse"). The reader's iterator listens
+    // only while it iterates, and a write callback does not suppress the event, so a caller
+    // that resets before reading a §4.11 refusal killed the peer with EPIPE. This listener
+    // lives as long as the socket; a write's own failure still reaches its caller.
+    // (entity-system-conformance KS-A1, 2026-10-01.)
+    socket.on("error", () => this.#destroy());
   }
 
   get state(): ConnectionState {

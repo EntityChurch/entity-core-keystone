@@ -323,11 +323,11 @@ contract — check it (not the dated STATUS narrative) first.
     id) and `**Tip:**` — *a packet whose claim cannot be re-derived is an opinion.*
   - **Packets we receive are found by watermark, one per counterpart.** Each
     `docs/status/TRACKER-<counterpart>.md` carries `_Last read <counterpart>'s outbox through
-    <date>, at <branch> @ <sha>._` **Fetch their tree first**, list their `docs/outbox/` for a
-    filename dated after the watermark, act or ignore, then move the line and record the tip you
-    scanned at. A checkout you have not pulled lists nothing new and looks exactly like a clean
-    scan. **If you could not reach a tree, write that in the tracker** — *could not look* is not
-    *nothing to see*.
+    <date>, at <branch> @ <sha>._` **Run `make watermarks`**: it fetches every tree and lists each
+    packet added since the recorded TIP. **Never list by date** — a packet committed later the same
+    day is not "dated after", and we missed one for 25 days. Act or ignore, then move the line to
+    the new tip. **If you could not reach a tree, write that in the tracker** — *could not look* is
+    not *nothing to see*.
   - **Every packet addressed to us gets a row, including ones we decline** — from the sender's
     side a refusal and a silence are indistinguishable. Ids are stable and never renumbered (ours
     are the register's `F<NN>` for arch, and that deviation is stated in the tracker itself).

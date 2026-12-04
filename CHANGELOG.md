@@ -134,6 +134,13 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- **The `typescript` peer exited when a client hung up on it.** A caller that sent a truncated frame and
+  reset the connection before reading the refusal made the refusal's write fail, and with no socket error
+  listener Node ended the whole process, so every later caller was refused. A failed socket now closes
+  that one connection and the peer keeps serving. The peer's suite has a test that crashed before the fix.
+- **The cohort census printed one summary line too few in probe mode.** `lean` and `unison` returned
+  before printing theirs, and the probe table showed an empty peer name for every probe that succeeded.
+  Every announced peer now prints exactly one line.
 - **An honest request could be denied by anyone on its path.** A request's author signature was found by
   taking the first signature over the root, so an extra signature added by a third party — valid or forged,
   by any signer — made the request fail: on three of the five whenever the extra signature happened to

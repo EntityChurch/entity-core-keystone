@@ -184,15 +184,18 @@ side a refusal and a silence are indistinguishable.
 _Last read `<counterpart>`'s outbox through `<date>`, at `dev` @ `<short-sha>`._
 ```
 
-Fetch their repo, list their `docs/outbox/` for a filename dated after your watermark, read
-the header, act or ignore, then move the line and record the tip you scanned at. That is the
+Fetch their repo, list every packet ADDED to their outbox since the tip you recorded
+(`git diff --name-only --diff-filter=A <tip> origin/dev -- docs/outbox docs/archive/outbox`),
+read the header, act or ignore, then move the line and record the tip you scanned at. That is the
 whole protocol — no tool, no registry, nobody writing into anyone else's tree. It finds
 packets that named you wrong and packets where you are only `cc:`, and it answers *"what have
 I not seen?"*
 
 Two things keep it honest, and skipping either turns it into a control that lies:
 
-- **Fetch first, and go by the date in the filename — never file mtime.** A checkout you have
+- **Fetch first, and go by the recorded tip — never a filename date or file mtime.** A packet
+  committed later the same day as your scan carries your watermark's date and is not "after"
+  it. A checkout you have
   not pulled lists nothing new and looks exactly like a clean scan, and your watermark then
   advances **past** packets you never saw — a permanent miss, not a late one. The tip you
   record is what makes *"nothing new and I checked"* a different claim from *"nothing new."*
