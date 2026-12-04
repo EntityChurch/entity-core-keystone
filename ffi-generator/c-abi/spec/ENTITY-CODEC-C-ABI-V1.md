@@ -253,10 +253,14 @@ A standalone `ec_entity_original_bytes(bytes_ptr,len, out_ptr,out_len_ptr)` MAY 
 
 ### 4.7 Session — DRAFT, not yet in `entitycore_codec.h` (targets ABI 1.3)
 
-> **Status: DRAFT (2026-10-06).** Tracks the core proposal post-`0.8.3.25` revision 3, S-1 (one hybrid Noise
-> session per connection), which is not folded. Nothing here is exported, and no symbol below enters the header,
-> until **both** implementations carry it and the differential (§10.1) agrees on the suite vectors exchanged with
-> the Go reference. Open points the ruling may move are marked ⚑.
+> **Status: DRAFT (2026-10-06; moved to revision 4 on 2026-10-07).** Tracks the core proposal post-`0.8.3.25`
+> revision 4, S-1 (one hybrid Noise session per connection), which is not folded. Revision 4 replaced the counted
+> rekey with a signalled `REKEY` message; the vectors below were regenerated for it. **Both implementations carry it** (C over libsodium 1.0.22, Rust
+> over RustCrypto `ml-kem` 0.3.2), written independently of each other, and their seeded vectors
+> (`SESSION-VECTORS-DRAFT.md`) agree on every field — the agreed set is
+> `conformance/session-vectors-draft.json`. The symbols are exported, but declared only in
+> `entitycore_session_draft.h`; nothing below enters `entitycore_codec.h` or §10's conformance contract until the
+> Go reference's independently produced vectors agree too. Open points the ruling may move are marked ⚑.
 
 **Why the session is in the codec ABI at all.** §1.3 puts connection management out of scope, and that stays true:
 transport, framing of flights, timeouts and the close protocol remain peer machinery. What moves in is the
@@ -267,8 +271,9 @@ machine over primitives. This is additive (minor bump, §9), and it is the first
 calls; §5 rule 5's *"no state held across calls"* gains its one exception, an opaque handle the caller owns.
 
 **Suite.** Exactly one: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256` — Noise rev 34 `NN` with the HFS `e1`/`ekem1`
-tokens, ML-KEM-768 per FIPS 203. Token processing, pinned here because `noise_hfs.md` (rev 1) does not fix it ⚑:
-`e1` → MixHash(ek) (NN message 1 has no key); `ekem1` → EncryptAndHash(ct), **then** MixKey(ss). `M1` = 1,216 bytes,
+tokens, ML-KEM-768 per FIPS 203. Token processing, as revision 4's §4.0 now writes it normatively:
+`e1` → EncryptAndHash(ek), which is MixHash(ek) because NN message 1 has no key; `ekem1` → EncryptAndHash(ct),
+**then** MixKey(ss). `M1` = 1,216 bytes,
 `M2` = 1,152 bytes; any other length is refused. The responder applies FIPS 203 §7.2's encapsulation-key check to
 `e1`. An all-zero X25519 output aborts.
 
@@ -280,10 +285,10 @@ tokens, ML-KEM-768 per FIPS 203. Token processing, pinned here because `noise_hf
 | `ec_session_read_handshake(session, in, in_len)` | Responder reads `M1`; initiator reads `M2`. Enforces the lengths, the ek check, the zero-DH abort, and `M2`'s tags. Any failure → `EC_SESSION_FAILED`, after which the handle accepts only `ec_session_free`. |
 | `ec_session_is_established(session)` | `1` once both handshake messages are processed, else `0`. |
 | `ec_session_handshake_hash(session, out32)` | The final `h` — the session's binding, which the identity proofs sign. Public, not secret. |
-| `ec_session_seal(session, type, body, body_len, pad_len, out, out_cap, out_len)` | One transport message: plaintext `body ‖ type ‖ 0x00 × pad_len`, encrypted under the next send nonce; writes `len16be ‖ ciphertext`. `type` ≠ 0; ciphertext ≤ 65,535. After 2¹⁶ messages in a direction the cipher state `Rekey()`s; the nonce continues. |
-| `ec_session_open(session, ct, ct_len, out_type, body, body_cap, body_len)` | Decrypt one ciphertext (without its length prefix) under the next receive nonce; strip trailing zeros; return the type and body. A tag failure, an all-zero plaintext or `ct_len` < 17 → `EC_SESSION_FAILED` (terminal, as above). Types are the caller's to interpret. |
-| `ec_session_rekey(session, direction)` | Force `Rekey()` on `EC_SESSION_SEND` or `EC_SESSION_RECV` now ⚑ (for a signalled rekey, should the ruling add one). |
-| `ec_session_counter(session, direction)` | Messages carried in that direction, so the host can enforce the 2⁶⁴ − 1 bound and its replacement policy. |
+| `ec_session_seal(session, type, body, body_len, pad_len, out, out_cap, out_len)` | One transport message: plaintext `body ‖ type ‖ 0x00 × pad_len`, encrypted under the next send nonce; writes `len16be ‖ ciphertext`. `type` ∈ {`EC_SESSION_DATA` 1, `EC_SESSION_CLOSE` 2, `EC_SESSION_REKEY` 3}; ciphertext ≤ 65,535. **Sealing `REKEY` calls `Rekey()` on the send cipher state immediately after encrypting it** — the one step, so a caller cannot rekey without telling the other end. |
+| `ec_session_open(session, ct, ct_len, out_type, body, body_cap, body_len)` | Decrypt one ciphertext (without its length prefix) under the next receive nonce; strip trailing zeros; return the type and body. **Opening a `REKEY` calls `Rekey()` on the receive cipher state after decrypting it.** A tag failure, an all-zero plaintext, an unknown type, a `REKEY` or `CLOSE` with a non-empty body, anything after a `CLOSE`, a key's 2¹⁶-th message that is not a `REKEY`, or `ct_len` < 17 → `EC_SESSION_FAILED` (terminal, as above). |
+| `ec_session_key_uses(session, direction)` | Messages the **current** key in that direction has protected (`0` after the handshake and after each `Rekey()`), so the host knows when to send `REKEY`; it also owns the 10-minute bound, since the library holds no clock. |
+| `ec_session_counter(session, direction)` | Messages carried in that direction (the nonce, which continues across `Rekey()`), so the host can enforce the 2⁶⁴ − 1 bound and its replacement policy. |
 | `ec_offer_encode` / `ec_offer_parse` | The flight-1 offer: `"ECS" 0x01 ‖ n ‖ n × (len ‖ name)`, with the malformed-offer rules (n 1–16, names 1–64 printable ASCII, no duplicates). Parse reports bytes consumed. |
 
 **Test-only.** `ec_session_new_seeded(role, prologue, prologue_len, x25519_ephemeral32, mlkem_seed64,
@@ -291,11 +296,55 @@ encaps_coins32, out_session)` replaces the CSPRNG for known-answer vectors. It i
 implementation is built with `EC_TEST_SEEDS`, and a release artifact MUST NOT export it (checked by the release
 build's symbol list). It exists because the vector exchange needs seeded `M1`/`M2` from two implementations.
 
+**Semantics both implementations share, where the table is silent** (each was a divergence or an open choice
+when the two were written, and is settled here):
+- **Which failures are terminal.** Malformed or failing wire input and every cryptographic failure →
+  `EC_SESSION_FAILED`, after which every call except `ec_session_free` answers it. A caller error — a call in the
+  wrong phase or role, `type` 0, a seal whose ciphertext would exceed 65,535 bytes, a bad direction — is
+  `EC_INVALID_ARGUMENT` and leaves the session alive. `EC_OUT_OF_SPACE` from seal or open consumes no nonce and
+  runs no `Rekey()` (a `REKEY` that does not fit is not sent), so the retry succeeds.
+- **Seal's caller errors (revision 4)** — a `type` outside 1–3, a `REKEY` or `CLOSE` with a body, any seal after a
+  sealed `CLOSE`, and anything but a `REKEY` when the send key has protected 2¹⁶ − 1 messages — are
+  `EC_INVALID_ARGUMENT`, consume no nonce, and are checked before `EC_OUT_OF_SPACE`. **Padding is allowed on every
+  type**, `REKEY` and `CLOSE` included (`body` empty means the bytes before the type byte, after stripping).
+- **Open's order (revision 4).** Anything after an opened `CLOSE` fails before decryption. After decryption, the
+  malformed checks (unknown type, a non-empty `REKEY`/`CLOSE` body, a key's 2¹⁶-th message that is not a `REKEY`) run
+  **before** `EC_OUT_OF_SPACE`, so a malformed message is terminal whatever the caller's buffer. An opened `CLOSE`
+  ends the receive direction; the next open kills the session. A sealed `CLOSE` ends only the send direction: the
+  session still opens.
+- **`ec_session_open`** refuses a ciphertext under 17 bytes or over 65,535 as `EC_SESSION_FAILED`. It returns any
+  non-zero type; interpreting it is the caller's.
+- **Rekey is signalled, never counted (revision 4).** There is no automatic rekey and no bare `Rekey()` entry
+  point: a `Rekey()` the other end is not told about desynchronises the session. `Rekey()` is Noise §11.3's — `k ←
+  ENCRYPT(k, 2⁶⁴ − 1, empty, 32 × 0x00)[0..32]` — and **does not reset the nonce**. **A key protects at most 2¹⁶
+  messages, and the last one it may protect is a `REKEY`** (the reading of *"before its current key has protected
+  2¹⁶ messages"* we implement ⚑): `ec_session_seal` of a `DATA` or `CLOSE` when the current send key has protected
+  2¹⁶ − 1 messages is `EC_INVALID_ARGUMENT` (the session lives; send `REKEY`), and `ec_session_open` of such a
+  message at the receiver is `EC_SESSION_FAILED`. The `REKEY` itself counts as one of the key's messages. Nonce
+  2⁶⁴ − 1 is never used (Noise reserves it); reaching it is `EC_SESSION_FAILED`.
+- **`CLOSE` ends a direction.** After sealing a `CLOSE`, every seal is `EC_INVALID_ARGUMENT`; after opening one,
+  every open is `EC_SESSION_FAILED`. Whether a `CLOSE` falls on a frame boundary is the caller's to check (the
+  library does not parse frames).
+- **`ec_session_handshake_hash`** returns the current `h` at any point after the first handshake message, so a
+  vector can record `h` after each message; after the handshake it is the session's binding.
+- **`ec_session_counter` and `ec_session_key_uses`** have no error channel: a `NULL` handle or an unknown direction answers `UINT64_MAX`, a
+  value no counter reaches — never `0`, which reads as a fresh session.
+- **Offer codec.** Encode: a `NULL` pointer → `EC_INVALID_ARGUMENT`; a rule violation (count, length,
+  non-printable, duplicate) → `EC_ENCODE_ERROR`. Parse: any violation or truncation → `EC_DECODE_ERROR`; trailing
+  bytes are left unread and reported through `consumed`. *Printable ASCII* is `0x20`–`0x7E`, space included ⚑ (the
+  core text does not say; a stricter reading is `0x21`–`0x7E`). A duplicate is a byte-equal name.
+- **The empty payloads are still processed**: message 1's `EncryptAndHash(empty)` is a `MixHash` of nothing and
+  moves `h`; message 2's carries a 16-byte tag. Skipping either is the most likely way an implementation diverges.
+- **The ek check runs where the ek is read** (the responder's `ec_session_read_handshake` of `M1`), so every refusal
+  surfaces at a read. Both providers also check it inside encapsulation (libsodium's `enc` and `ml-kem`'s key
+  decode each refuse a non-reduced key, verified); the explicit check stays so the rule survives a provider change.
+
 **New error code (⚑ §9 makes an error-code change a major bump; this one is additive and is argued as minor):**
 `EC_SESSION_FAILED -10` — the handshake or a transport message failed; the session is dead.
 
 **Conformance (§10) for this section, when it leaves DRAFT.** Both implementations reproduce the seeded vectors
-byte-for-byte (`M1`, `M2`, `h` after each message, both Split keys, transport messages across a forced `Rekey()`),
+byte-for-byte (`M1`, `M2`, `h` after each message, both Split keys, transport messages across a `REKEY` in each
+direction and at the 2¹⁶ boundary),
 the FIPS 203 ML-KEM-768 KATs and the Noise rev 34 vectors for the parts they cover; and they agree with the Go
 reference's independently produced vectors before either side pins them. Implementations: C over libsodium ≥ 1.0.21
 (`crypto_kem_mlkem768_*`, already statically linked), Rust over RustCrypto `ml-kem`.

@@ -29,6 +29,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A REFUSAL THAT EXISTS BUT CANNOT BE REACHED IS A §4.9(c) SILENT DROP — check that the answer path is REACHABLE, not just present
 - THE §2.4a NEGATIVE HALF NEEDS A CONSTRUCTOR, NOT AN ASSERTION — a refusal observed through the raw primitive is the bypass the rule exists to forbid
 - TWO SITES FOR ONE REFUSAL, AND ONLY THE ONE THAT RUNS FIRST IS OBSERVABLE — so correcting the other is a measurable NO-OP that reads as "the fix did not work."
+- THE TWO ML-KEM PROVIDERS UNDER THE C-ABI, AS MEASURED — seed formats, the ek check, and where an NNhfs implementation diverges
 
 ---
 
@@ -593,3 +594,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   source read). **The other 41 peers are unknown, not clean.** A wire vector is asked of
   `entity-core-go` (tracker G-A4).
 
+- **THE TWO ML-KEM PROVIDERS UNDER THE C-ABI, AS MEASURED — seed formats, the ek check, and where an NNhfs implementation diverges.** (2026-10-06, verified by test in the C and Rust session builds, not read from docs.)
+  **libsodium 1.0.22:** `crypto_kem_mlkem768_seed_keypair`'s 64-byte seed is FIPS 203 `d ‖ z` (`sk`'s tail is
+  `z`, the `ek`'s ρ is `SHA3-512(d ‖ 0x03)[0:32]` — final FIPS 203 with the `k` domain separator);
+  `enc_deterministic`'s seed is `m` exactly (no pre-hash); `enc` **refuses** a non-reduced `ek` (−1).
+  **RustCrypto `ml-kem` 0.3.2:** `DecapsulationKey768::from_seed` splits `d ‖ z`; `encapsulate_deterministic(m)` is
+  `Encaps_internal` (public, doc-hidden without `hazmat`); `EncapsulationKey::new` round-trips
+  ByteEncode12/ByteDecode12 and refuses a non-reduced key. **Where two NNhfs implementations part:** the empty
+  message-1 payload still runs `EncryptAndHash` and so moves `h` (one more `MixHash`); `ekem1` is EncryptAndHash
+  then MixKey; and an altered prologue fails at `ekem1`'s decryption, not at the payload tag. The two independent
+  builds agreed on all 42 vector fields once the token order was written down (`ENTITY-CODEC-C-ABI-V1.md` §4.7).
+  **Enforcement:** `ffi-generator/c-abi/run-ffi-gate.sh` stage 6 re-derives `conformance/session-vectors-draft.json`
+  from both builds field by field (control run: one moved byte in `k2` → 41/1, red); a provider re-pin that changes
+  either fact turns it red. That gate needs the network for the Rust crate closure and is NOT in `make lint`.

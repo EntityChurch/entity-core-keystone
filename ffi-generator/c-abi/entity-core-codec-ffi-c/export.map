@@ -6,5 +6,9 @@
   global:
     ec_*;
   local:
+    /* Test-only (ABI §4.7, EC_TEST_SEEDS): never exported by a release artifact,
+     * even if a build compiled them. An exact name outranks the ec_* glob. */
+    ec_session_new_seeded;
+    ec_session_test_split_keys;
     *;
 };

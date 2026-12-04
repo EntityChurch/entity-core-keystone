@@ -31,6 +31,8 @@
 #                    A CONTROL is not run here (it needs the pre-fix tree); the
 #                    control lives in conformance/leak-probe-with-control.sh and is
 #                    cited in the FFI status doc.
+#     [6] session vectors (§4.7 DRAFT): each impl reproduces
+#                    conformance/session-vectors-draft.json field for field
 #
 # WHAT IT DOES NOT ASSERT, STATED RATHER THAN IMPLIED
 #   The Rust impl has NO independent conformance harness in this tree.  Its
@@ -65,6 +67,7 @@ RIMG=localhost/entity-core-keystone/cargo:latest
 FLOOR_REGRESSION="${FLOOR_REGRESSION:-12}"
 FLOOR_CORPUS="${FLOOR_CORPUS:-71}"
 FLOOR_DIFFERENTIAL="${FLOOR_DIFFERENTIAL:-101}"
+FLOOR_SESSION_FIELDS="${FLOOR_SESSION_FIELDS:-62}"
 
 fail=0
 stage() { printf '\n\033[1m── [%s] %s\033[0m\n' "$1" "$2"; }
@@ -157,6 +160,40 @@ printf '  leak records: %s\n' "$NLEAK"
 [ "$NLEAK" -eq 0 ] && good "no leaks through the exported ABI" || {
   bad "$NLEAK leak record(s) through the exported ABI"
   printf '%s\n' "$OUT" | grep -A6 'Direct leak' | head -14 | sed 's/^/    /'; }
+
+stage 6 "session vectors, §4.7 DRAFT — each impl vs conformance/session-vectors-draft.json (floor: $FLOOR_SESSION_FIELDS fields)"
+# Two independently written implementations produced this file and agreed on every
+# field (2026-10-06). The stage re-derives it from each, so a provider re-pin or an
+# edit that moves one byte of the handshake, the Split keys or a transport record turns
+# it red. It is still a MUTUAL check until the Go reference's vectors agree (§4.7).
+VEC="$ROOT/output/scratch/session-vectors"
+mkdir -p "$VEC"
+podman run $CAPS --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
+  /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build/session_test /work/output/scratch/session-vectors/gate-c.json \
+  >/dev/null 2>&1 || bad "C session_test did not pass"
+podman run $CAPS --rm -v "$ROOT":/work:Z -v kc-cargo:/cargo "$RIMG" \
+  sh -c "cd /work/ffi-generator/c-abi/entity-core-codec-ffi-rust && cargo test --release --locked --features test-seeds --test session" \
+  >/dev/null 2>&1 || bad "Rust session tests did not pass (needs the network for the crate closure, as stage 1)"
+for impl in gate-c rust; do
+  OUT=$(python3 - "$CABI/conformance/session-vectors-draft.json" "$VEC/$impl.json" <<'PY'
+import json, sys
+def flat(d, p=""):
+    if isinstance(d, dict):
+        return {k2: v2 for k, v in d.items() for k2, v2 in flat(v, f"{p}.{k}" if p else k).items()}
+    if isinstance(d, list):
+        return {k2: v2 for i, v in enumerate(d) for k2, v2 in flat(v, f"{p}[{i}]").items()}
+    return {p: d}
+want = flat(json.load(open(sys.argv[1]))); got = flat(json.load(open(sys.argv[2])))
+want.pop("_note", None); got.pop("impl", None)
+bad = [k for k in want if want[k] != got.get(k)] + [k for k in got if k not in want]
+print(len(want) - len([k for k in bad if k in want]), len(bad), " ".join(bad[:5]))
+PY
+  ) || OUT="0 1 unreadable"
+  set -- $OUT
+  printf '  %s: %s fields match, %s differ %s\n' "$impl" "$1" "$2" "${3:-}"
+  [ "$2" -eq 0 ] && [ "$1" -ge "$FLOOR_SESSION_FIELDS" ] && good "$impl reproduces the session vectors" \
+    || bad "$impl does not reproduce the session vectors"
+done
 
 printf '\n\033[1m══ ffi-generator gate: %s ══\033[0m\n' "$([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 exit $fail

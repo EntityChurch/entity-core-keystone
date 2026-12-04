@@ -35,6 +35,23 @@ rand          = "=0.8.5"      # OsRng for ec_ed25519_keygen / ec_ed448_keygen (R
 # agility addendum.
 ed448-goldilocks = "=0.14.0-pre.13"  # Ed448 sign/verify/seed→pubkey (key_type 0x02)
 ed448            = "=0.5.0"          # Ed448 signature/key newtypes (goldilocks surface)
+# Session surface (C-ABI §4.7, DRAFT): Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256.
+# Pinned 2026-10-06; every pin is >= 30 days old at pin time (spec §8.3):
+#   ml-kem 0.3.2 (2026-05-10) · x25519-dalek 2.0.1 (2024-02-07) · chacha20poly1305 0.10.1
+#   (2022-08-10) · hmac 0.12.1 (2022-02-17) · zeroize 1.8.2 (2025-09-29, already in the lock).
+# x25519-dalek/chacha20poly1305/hmac stay on the digest-0.10 / curve25519-dalek-4 line that
+# ed25519-dalek and sha2 0.10.9 already pull, so no second copy of those stacks enters.
+ml-kem           = { version = "=0.3.2", features = ["zeroize"] }
+x25519-dalek     = { version = "=2.0.1", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+hmac             = "=0.12.1"
+zeroize          = "=1.8.2"
+
+[features]
+# Test-only seeded constructor + split-key accessor (EC_TEST_SEEDS in
+# entitycore_session_draft.h). NEVER enabled in a release build: §4.7 requires that a
+# release artifact does not export these symbols.
+test-seeds = []
 
 [profile.release]
 panic = "unwind"   # MUST stay unwind so catch_unwind works at the FFI boundary (R6)

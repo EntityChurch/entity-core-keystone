@@ -27,6 +27,8 @@
 pub mod decode;
 pub mod encode;
 pub mod value;
+/// Session surface (C-ABI §4.7, DRAFT).
+pub mod session;
 
 /// Safe Rust surface mirroring the ABI. The harness links this (rlib); the FFI
 /// block below wraps the same functions.

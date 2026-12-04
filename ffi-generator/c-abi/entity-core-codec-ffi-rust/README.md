@@ -62,8 +62,8 @@ backlog, not a property of the design.
   measures 5 552 bytes/pass on the same instrument.
 
 **What is NOT covered, stated rather than implied.** This crate has **no independent
-conformance harness in this tree** — no `[[bin]]`, no `tests/`, and `src/bin` has never
-existed in git history. Its correctness rests entirely on agreeing with the C impl, which is
+conformance harness for the codec in this tree** — no `[[bin]]`, and `src/bin` has never
+existed in git history (`tests/session.rs` covers only the DRAFT session surface below). Its correctness rests entirely on agreeing with the C impl, which is
 a *mutual* check: a defect both impls shared would pass it. The C impl is separately graded
 against architecture's vendored ECF corpus (71/71); this one is not.
 
@@ -73,6 +73,25 @@ against architecture's vendored ECF corpus (71/71); this one is not.
 > It has been withdrawn rather than restated. The owed fix is to drive the corpus *through
 > the ABI*, so one harness can grade either impl against architecture's fixture instead of
 > against its sibling.
+
+### Session surface (C-ABI §4.7, DRAFT)
+
+`src/session.rs` implements `../spec/entitycore_session_draft.h` —
+`Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256` over `x25519-dalek` 2.0.1, `ml-kem` 0.3.2,
+`chacha20poly1305` 0.10.1 and `hmac` 0.12.1. Exported by the default build; the two
+`EC_TEST_SEEDS` symbols (`ec_session_new_seeded`, `ec_session_test_split_keys`) exist only
+under the `test-seeds` cargo feature and MUST NOT appear in a release `.so`
+(`nm -D --defined-only target/release/libentitycore_codec.so | grep -E 'seeded|split_keys'`
+must print nothing).
+
+```
+cargo test --release --locked                        # handshake + transport, random ephemerals
+cargo test --release --locked --features test-seeds  # + seeded vectors -> output/scratch/session-vectors/rust{,-rev4}.json (rev 4)
+                                                     #   + every negative row of SESSION-VECTORS-DRAFT.md
+```
+
+These vectors are self-generated; until they agree with the C impl's and the Go reference's
+independently produced ones they establish determinism, not correctness.
 
 ### Implementation notes
 

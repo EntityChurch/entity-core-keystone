@@ -64,9 +64,23 @@ target_include_directories(ed448_obj PRIVATE
 # -Wall -Wextra -pedantic noise that applies to our own code.
 target_compile_options(ed448_obj PRIVATE -w)
 
+# ── session (ABI §4.7, DRAFT): spec/entitycore_session_draft.h is read in place
+# from ../spec (not copied — it is deleted when §4.7 leaves DRAFT). Two object
+# libraries from ONE source: the release build compiles session.c WITHOUT
+# EC_TEST_SEEDS, so ec_session_new_seeded / ec_session_test_split_keys do not
+# exist in libentitycore_codec.{so,a}; export.map also names them local:, a
+# second fence. The seeded build is linked only into session_test.
+set(SESSION_INCLUDES ${SODIUM_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../spec)
+add_library(session_obj OBJECT src/session.c)
+target_include_directories(session_obj PRIVATE ${SESSION_INCLUDES})
+add_library(session_testseeds_obj OBJECT src/session.c)
+target_include_directories(session_testseeds_obj PRIVATE ${SESSION_INCLUDES})
+target_compile_definitions(session_testseeds_obj PRIVATE EC_TEST_SEEDS)
+
 # ── shared library: the dlopen artifact. Version script exports only ec_*,
 # localizes libsodium. --exclude-libs hides archive symbols belt-and-suspenders.
-add_library(entitycore_codec SHARED $<TARGET_OBJECTS:core_obj> $<TARGET_OBJECTS:ed448_obj>)
+add_library(entitycore_codec SHARED $<TARGET_OBJECTS:core_obj> $<TARGET_OBJECTS:ed448_obj> $<TARGET_OBJECTS:session_obj>)
 set_target_properties(entitycore_codec PROPERTIES OUTPUT_NAME entitycore_codec)
 target_link_libraries(entitycore_codec PRIVATE ${SODIUM_LIB})
 target_link_options(entitycore_codec PRIVATE
@@ -75,7 +89,7 @@ target_link_options(entitycore_codec PRIVATE
 
 # ── static library: our objects + (bundled) libsodium objects merged into one
 # self-contained archive via an `ar` MRI script (post-build).
-add_library(entitycore_codec_static STATIC $<TARGET_OBJECTS:core_obj> $<TARGET_OBJECTS:ed448_obj>)
+add_library(entitycore_codec_static STATIC $<TARGET_OBJECTS:core_obj> $<TARGET_OBJECTS:ed448_obj> $<TARGET_OBJECTS:session_obj>)
 set_target_properties(entitycore_codec_static PROPERTIES OUTPUT_NAME entitycore_codec)
 if(SODIUM_STATIC)
   set(MERGED $<TARGET_FILE:entitycore_codec_static>)
@@ -101,3 +115,10 @@ add_executable(regression_test src/regression_test.c $<TARGET_OBJECTS:core_obj> 
 target_include_directories(regression_test
   PRIVATE ${SODIUM_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(regression_test PRIVATE ${SODIUM_LIB})
+
+# ── session test (EC_TEST_SEEDS): handshake + transport, the seeded vector set
+# (spec/SESSION-VECTORS-DRAFT.md) -> JSON, the negative rows. Not a release artifact.
+add_executable(session_test src/session_test.c $<TARGET_OBJECTS:core_obj> $<TARGET_OBJECTS:ed448_obj> $<TARGET_OBJECTS:session_testseeds_obj>)
+target_include_directories(session_test PRIVATE ${SESSION_INCLUDES})
+target_compile_definitions(session_test PRIVATE EC_TEST_SEEDS)
+target_link_libraries(session_test PRIVATE ${SODIUM_LIB})
