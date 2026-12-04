@@ -105,8 +105,9 @@ func TestSessRefusedAuthenticateIsAnsweredThenDrained(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0xD3))
 	w := rawSession(t, ln.Addr().String(), p.LocalPeer())
 	defer w.Close()
-	exec := MakeExecute("auth", "system/protocol/connect", "authenticate", authEntity(authFields(me)))
-	bad := frameOf(t, Envelope{Root: exec, Included: proofIncluded(me, me.PeerID(), "initiator", randomBytes(32))})
+	auth := authEntity(authFields(me))
+	exec := MakeExecute("auth", "system/protocol/connect", "authenticate", auth)
+	bad := frameOf(t, Envelope{Root: exec, Included: proofIncluded(me, me.PeerID(), "initiator", randomBytes(32), auth.Hash)})
 	piped := renewFrame(t, "piped")
 	w.Write(append(append(lenPrefix(bad), bad...), append(lenPrefix(piped), piped...)...))
 	a, err := readFrameOn(t, w)
@@ -161,7 +162,10 @@ func TestSessFirstFramePreAdmissionRefusal(t *testing.T) {
 }
 
 // §4.2a and §4.7's address table: invalid_path 400 → foreign namespace / audience 400
-// invalid_request → not_session_author 401 → §5.2a.
+// invalid_request → §5.2a. SPIKE plain (carried-request DRAFT 2): not_session_author is
+// gone; a request authored by another than the session's peer is CARRIED — it must
+// carry expires_at (400 without), and it runs under its own capability only (the
+// carrier's grant names the carrier: 403).
 func TestSessWhatASessionCarries(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
@@ -206,8 +210,11 @@ func TestSessWhatASessionCarries(t *testing.T) {
 		{"control: own author, audience local", f.me, tree, full(f.me, L), false, 200, ""},
 		{"audience absent with author", f.me, tree, full(f.me, ""), false, 400, "invalid_request"},
 		{"audience another peer", f.me, tree, full(f.me, other.PeerID()), false, 400, "invalid_request"},
-		{"author not the session's peer", other, tree, full(other, L), false, 401, "not_session_author"},
-		{"author not the session's peer, bad signature", other, tree, full(other, L), true, 401, "not_session_author"},
+		// BEFORE (SPIKE plain): both rows were 401 not_session_author (0.8.3.26 §4.2a).
+		{"author not the session's peer (carried), no expires_at", other, tree, full(other, L), false, 400, "invalid_request"},
+		{"author not the session's peer (carried), bad signature, no expires_at", other, tree, full(other, L), true, 400, "invalid_request"},
+		{"carried with expires_at, bad signature", other, tree, append(full(other, L), withExpiresAt(nowMillis()+60000)), true, 401, "authentication_failed"},
+		{"carried with expires_at, the carrier's grant (M-2)", other, tree, append(full(other, L), withExpiresAt(nowMillis()+60000)), false, 403, "capability_denied"},
 		{"author not the session's peer, invalid path", other, "/foo/system/tree", full(other, L), false, 400, "invalid_path"},
 		{"author not the session's peer, foreign namespace", other, "/" + other.PeerID() + "/system/tree", full(other, L), false, 400, "invalid_request"},
 		{"author not the session's peer, audience another peer", other, tree, full(other, other.PeerID()), false, 400, "invalid_request"},
@@ -494,8 +501,9 @@ func TestSessConnectURISpellings(t *testing.T) {
 		{"entity://" + other.PeerID() + "/system/protocol/connect", false},
 	} {
 		w := rawSession(t, ln.Addr().String(), p.LocalPeer())
-		exec := MakeExecute("auth", r.uri, "authenticate", authEntity(authFields(me)))
-		f := frameOf(t, Envelope{Root: exec, Included: proofIncluded(me, me.PeerID(), "initiator", w.sc.Binding())})
+		auth := authEntity(authFields(me))
+		exec := MakeExecute("auth", r.uri, "authenticate", auth)
+		f := frameOf(t, Envelope{Root: exec, Included: proofIncluded(me, me.PeerID(), "initiator", w.sc.Binding(), auth.Hash)})
 		w.Write(append(lenPrefix(f), f...))
 		a, err := readFrameOn(t, w)
 		if r.ok && (err != nil || a.status != 200) {

@@ -35,7 +35,7 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame)
+import EntityCore.Peer (ChannelKind (..), DialTarget (..), OutboundResult (..), Peer (..), createPeer, newConn, responderFirstFrame, signResponseEnv, withFields)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (newChannel, releaseOps, responderHandshake)
 import EntityCore.Transport (Dialed (..), acceptLoop, dialSession, listenOn, pendingCount, sendOverWithin, socketStream)
@@ -147,18 +147,24 @@ reentryCred h =
 
 -- | Admit a dispatch-outbound and read the reentry EXECUTE it originates back at
 -- us — the request is then held IN FLIGHT until we answer. Answers its request_id.
-admitHeld :: H -> WConn -> Text -> [(Value, Value)] -> IO Text
+admitHeld :: H -> WConn -> Text -> [(Value, Value)] -> IO (Maybe Envelope)
 admitHeld h sock rid extra = do
   sendEnv sock (execEnv h rid "system/validate/dispatch-outbound" "dispatch" (outboundParams (reentryCred h ++ extra)))
   g <- readFrameT bound sock
   case g of
-    GotEnv env | entType (envRoot env) == "system/protocol/execute" ->
-      pure (fromMaybe "" (textField (envRoot env) "request_id"))
-    other -> expectationFailure ("precondition: expected the reentry EXECUTE, got " ++ show other) >> pure ""
+    GotEnv env | entType (envRoot env) == "system/protocol/execute" -> pure (Just env)
+    other -> expectationFailure ("precondition: expected the reentry EXECUTE, got " ++ show other) >> pure Nothing
 
-answer :: WConn -> Text -> IO ()
-answer sock rid =
-  sendEnv sock (Envelope (makeResponse rid 200 (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)]))) [])
+-- | Answer the peer's request @req@ as @who@: §3a (spike) — the response names
+-- its request and carries @who@'s signature, or the peer discards it.
+answer :: Identity -> WConn -> Maybe Envelope -> IO ()
+answer who sock mreq = case mreq of
+  Nothing -> pure ()
+  Just req ->
+    let rid = fromMaybe "" (textField (envRoot req) "request_id")
+        root = withFields (makeResponse rid 200 (makeEntity "primitive/any" (VMap [(VText "ping", VUInt 1)]))) [(VText "request", VBytes (entHash (envRoot req)))]
+        sgn = signEntity who root
+     in sendEnv sock (Envelope root [(entHash sgn, sgn)])
 
 oversizeHeader :: BS.ByteString
 oversizeHeader = frameHeader (maxFrame + 1)
@@ -201,7 +207,7 @@ withSeam act = do
       sendEnv w first
       g <- readFrameT bound w
       case g of
-        GotEnv env -> sendEnv w (Envelope (makeResponse (fromMaybe "" (textField (envRoot env) "request_id")) 200 (makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.replicate 33 0))]))) [])
+        GotEnv env -> signResponseEnv remotePeer (Just (entHash (envRoot env))) (Envelope (makeResponse (fromMaybe "" (textField (envRoot env) "request_id")) 200 (makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.replicate 33 0))]))) []) >>= sendEnv w
         _ -> pure ()
       putMVar accepted w
     d <- dialSession p "127.0.0.1" port (DialPeer (peerLocal remotePeer))
@@ -236,7 +242,7 @@ spec = do
         expectRefusal sock 413 "payload_too_large"
         sent <- sendRaw sock (BS.replicate (maxFrame + 1) 0)
         sent `shouldBe` True
-        answer sock out
+        answer (hClient h) sock out
         g <- readFrameT bound sock
         case g of
           GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("held", 200)
@@ -319,13 +325,13 @@ spec = do
         -- the remote reads both requests, then answers ONLY b, between the deadlines
         f1 <- readFrameT bound remote
         f2 <- readFrameT bound remote
-        case (f1, f2) of
-          (GotEnv _, GotEnv _) -> pure ()
-          other -> expectationFailure ("precondition: remote got " ++ show other)
+        reqB <- case (f1, f2) of
+          (GotEnv e1, GotEnv e2) -> pure [e | e <- [e1, e2], textField (envRoot e) "request_id" == Just "b"]
+          other -> expectationFailure ("precondition: remote got " ++ show other) >> pure []
         a <- timeout bound (takeMVar ra)
         fmap isTimedOut a `shouldBe` Just True
         threadDelay 300000
-        answer remote "b"
+        answer (ident 0x72) remote (case reqB of (e : _) -> Just e; [] -> Nothing)
         b <- timeout bound (takeMVar rb)
         fmap isReply b `shouldBe` Just True
 
@@ -366,7 +372,7 @@ spec = do
     it "(V3) antecedent: deadline_ms AT the ceiling is honoured — the call leaves the peer and its reply is relayed" $
       withLive $ \h sock -> do
         out <- admitHeld h sock "at" [(VText "deadline_ms", VUInt 600000)]
-        answer sock out
+        answer (hClient h) sock out
         g <- readFrameT bound sock
         case g of
           GotEnv env -> let (rid, st, _) = statusCode env in (rid, st) `shouldBe` ("at", 200)

@@ -30,6 +30,9 @@ type rfFixture struct {
 	p  *Peer
 	c  *conn
 	me Identity
+	// decl is the content hash of the last authenticate authWith built: what a proof
+	// covers (K-2, SPIKE plain §1).
+	decl []byte
 }
 
 func newRF(t *testing.T) *rfFixture {
@@ -51,7 +54,8 @@ func (f *rfFixture) authWith(sign bool, set map[string]cbor.Value, drop ...strin
 		fields[k] = v
 	}
 	auth := authEntity(fields, drop...)
-	inc := proofIncluded(f.me, f.me.PeerID(), "initiator", f.c.binding)
+	f.decl = auth.Hash
+	inc := proofIncluded(f.me, f.me.PeerID(), "initiator", f.c.binding, f.decl)
 	if !sign {
 		for k, e := range inc {
 			if e.Type == "system/signature" {
@@ -234,9 +238,9 @@ func TestRfSessionBinding(t *testing.T) {
 	other, _ := MakeIdentity(fixedSeed(0xA2))
 	for name, inc := range map[string]func(f *rfFixture) Included{
 		"no proof":                func(f *rfFixture) Included { return Included{} },
-		"role responder":          func(f *rfFixture) Included { return proofIncluded(f.me, f.me.PeerID(), "responder", f.c.binding) },
-		"binding of another h":    func(f *rfFixture) Included { return proofIncluded(f.me, f.me.PeerID(), "initiator", randomBytes(32)) },
-		"proof names another key": func(f *rfFixture) Included { return proofIncluded(f.me, other.PeerID(), "initiator", f.c.binding) },
+		"role responder":          func(f *rfFixture) Included { return proofIncluded(f.me, f.me.PeerID(), "responder", f.c.binding, f.decl) },
+		"binding of another h":    func(f *rfFixture) Included { return proofIncluded(f.me, f.me.PeerID(), "initiator", randomBytes(32), f.decl) },
+		"proof names another key": func(f *rfFixture) Included { return proofIncluded(f.me, other.PeerID(), "initiator", f.c.binding, f.decl) },
 	} {
 		f := newRF(t)
 		a, _ := f.authWith(true, nil)
@@ -250,7 +254,7 @@ func TestRfSessionBinding(t *testing.T) {
 	f := newRF(t)
 	f.c = &conn{}
 	a, _ := f.authWith(true, nil)
-	s, c := f.run("authenticate", a, proofIncluded(f.me, f.me.PeerID(), "initiator", nil))
+	s, c := f.run("authenticate", a, proofIncluded(f.me, f.me.PeerID(), "initiator", nil, f.decl))
 	f.want("no session (no binding)", s, c, 401, "authentication_failed")
 }
 
@@ -261,10 +265,10 @@ func TestRfSessionBinding(t *testing.T) {
 func TestRfExactlyOneSessionProof(t *testing.T) {
 	for name, second := range map[string]func(f *rfFixture) Included{
 		"a valid proof and one binding another h": func(f *rfFixture) Included {
-			return proofIncluded(f.me, f.me.PeerID(), "initiator", randomBytes(32))
+			return proofIncluded(f.me, f.me.PeerID(), "initiator", randomBytes(32), f.decl)
 		},
 		"a valid proof and one with role responder": func(f *rfFixture) Included {
-			return proofIncluded(f.me, f.me.PeerID(), "responder", f.c.binding)
+			return proofIncluded(f.me, f.me.PeerID(), "responder", f.c.binding, f.decl)
 		},
 	} {
 		f := newRF(t)
@@ -297,7 +301,7 @@ func TestRfProofOfPossession(t *testing.T) {
 
 	g := newRF(t)
 	a, _ = g.authWith(true, nil)
-	inc = proofIncluded(other, g.me.PeerID(), "initiator", g.c.binding) // signed by another key
+	inc = proofIncluded(other, g.me.PeerID(), "initiator", g.c.binding, g.decl) // signed by another key
 	s, c = g.run("authenticate", a, inc)
 	g.want("proof signed by another key", s, c, 401, "authentication_failed")
 
@@ -327,7 +331,7 @@ func TestRfIdentityBinding(t *testing.T) {
 	other, _ := MakeIdentity(fixedSeed(0xA2))
 	f := newRF(t)
 	a, _ := f.authWith(true, map[string]cbor.Value{"peer_id": cbor.Text(other.PeerID())})
-	s, c := f.run("authenticate", a, proofIncluded(f.me, other.PeerID(), "initiator", f.c.binding))
+	s, c := f.run("authenticate", a, proofIncluded(f.me, other.PeerID(), "initiator", f.c.binding, f.decl))
 	f.want("peer_id of another key", s, c, 401, "identity_mismatch")
 	g := newRF(t)
 	a, inc := g.authWith(false, map[string]cbor.Value{"peer_id": cbor.Text(other.PeerID())})
@@ -336,7 +340,7 @@ func TestRfIdentityBinding(t *testing.T) {
 			delete(inc, k)
 		}
 	}
-	inc.Add(sessionProof(session.ChannelECS, "initiator", other.PeerID(), g.c.binding))
+	inc.Add(sessionProof(session.ChannelECS, "initiator", other.PeerID(), g.c.binding, g.decl))
 	s, c = g.run("authenticate", a, inc)
 	g.want("peer_id of another key AND unsigned", s, c, 401, "authentication_failed")
 }

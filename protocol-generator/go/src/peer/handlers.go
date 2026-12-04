@@ -174,7 +174,7 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
 	// §4.6 step 1: session binding.
-	proof, ok := initiatorProof(ctx.included, claimed, c.channel, c.binding)
+	proof, ok := initiatorProof(ctx.included, claimed, c.channel, c.binding, auth.Hash)
 	if !ok {
 		return errOutcome(401, "authentication_failed", "")
 	}
@@ -209,7 +209,10 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 // session runs as its channel (a mismatch is a failed proof). A proof is valid only
 // under its own session's keys (§4.6), so a session with no binding (an in-process
 // dispatch) has none.
-func initiatorProof(included Included, claimed, channel string, h []byte) (Entity, bool) {
+//
+// K-2 (SPIKE plain §1): its `declarations` is the content hash of the `authenticate`
+// params it arrived with; a mismatch or an absence is a failed proof.
+func initiatorProof(included Included, claimed, channel string, h, declarations []byte) (Entity, bool) {
 	if len(h) == 0 {
 		return Entity{}, false
 	}
@@ -228,6 +231,10 @@ func initiatorProof(included Included, claimed, channel string, h []byte) (Entit
 	pid, _ := proof.Text("peer_id")
 	b, _ := proof.Bytes("binding")
 	ch, _ := proof.Text("channel")
+	d, dok := proof.Bytes("declarations")
+	if !dok || !bytesEqual(d, declarations) {
+		return Entity{}, false
+	}
 	if role == "initiator" && pid == claimed && bytesEqual(b, h) && ch == channel && channel != "" {
 		return proof, true
 	}

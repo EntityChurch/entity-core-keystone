@@ -227,6 +227,9 @@ func coreTypeDefs() []typeDef {
 			f("binding", fref("primitive/bytes")),
 			// K-1 (SPIKE tls13, proposal DRAFT 1 §3): the binding the value came from.
 			f("channel", fref("primitive/string")),
+			// K-2 (SPIKE plain, channel DRAFT 3 §3): the content hash of the declaration
+			// entity the proof is sent with (the hello root; the authenticate params).
+			f("declarations", fref("system/hash")),
 		),
 		def("system/protocol/error").withFields(
 			f("code", fref("primitive/string")),
@@ -245,12 +248,19 @@ func coreTypeDefs() []typeDef {
 			f("deliver_token", opt(fref("system/hash"))),
 			f("durability_request", opt(fref("system/durability-request"))),
 			f("resource", opt(fref("system/protocol/resource-target"))),
+			// SPIKE plain (carried-request DRAFT 2 §3, §6): the author's signed deadline
+			// and its at-most-once request.
+			f("expires_at", opt(fref("primitive/uint"))),
+			f("once", opt(fref("primitive/bool"))),
 		),
 		def("system/protocol/execute/response").withFields(
 			f("request_id", fref("primitive/string")),
 			f("result", fref("core/entity")),
 			f("status", fref("primitive/uint")),
 			f("durability", opt(fref("system/durability-result"))),
+			// SPIKE plain (carried-request DRAFT 2 §3a): the content hash of the EXECUTE
+			// answered. Optional in the type: §4.11's uncorrelated refusal has none.
+			f("request", opt(fref("system/hash"))),
 		),
 		def("system/protocol/resource-target").withFields(
 			f("targets", farray(spTreePath)),

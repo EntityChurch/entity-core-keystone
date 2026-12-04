@@ -55,7 +55,13 @@ type transportIO struct {
 	c  *conn // the session's dispatch state (bookkeeping: shutdown, tests)
 
 	pendingMu sync.Mutex
-	pending   map[string]chan Envelope // request_id -> response channel (§6.11 (b))
+	// request_id -> the awaiting calls (§6.11 (b)). More than one only when two authors
+	// on one session chose the same request_id; `request` tells them apart (§3a).
+	pending map[string][]pendingCall
+
+	// signer signs every EXECUTE_RESPONSE this end sends (SPIKE plain §3, carried-request
+	// DRAFT 2 §3a). nil only on a connection that cannot answer (none on the wire).
+	signer *Identity
 	closed    bool
 	ended     chan struct{} // closed by closeIO: the transport has ended
 
@@ -70,12 +76,81 @@ type transportIO struct {
 	peerClosed atomic.Bool
 }
 
+// pendingCall is one outstanding outbound request: where its response goes, and the
+// content hash its response's `request` must name (§3a).
+type pendingCall struct {
+	ch  chan Envelope
+	req []byte
+}
+
+// SignResponses and VerifyResponses are the §3a bench toggles (SPIKE plain §3). Both
+// are true in every conformance run; only the host's -bench flags clear them, to
+// measure what signing every response costs.
+var (
+	SignResponses   = true
+	VerifyResponses = true
+)
+
 func newTransportIO(sc session.Channel) *transportIO {
 	if tc, ok := sc.Raw().(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	return &transportIO{sc: sc, pending: make(map[string]chan Envelope), ended: make(chan struct{})}
+	return &transportIO{sc: sc, pending: make(map[string][]pendingCall), ended: make(chan struct{})}
 }
+
+// sealResponse is §3a at the responder: the response names the EXECUTE it answers
+// (`request`, its content hash; nil for §4.11's uncorrelated refusal) and carries the
+// responder's signature over its root in `included`.
+func (io *transportIO) sealResponse(env Envelope, reqHash []byte) Envelope {
+	root := env.Root
+	if reqHash != nil && root.Type == "system/protocol/execute/response" {
+		pairs := append([]cbor.Pair(nil), root.Data.Map...)
+		kept := pairs[:0]
+		for _, pr := range pairs {
+			if pr.Key.Kind == cbor.KindText && pr.Key.Text == "request" {
+				continue
+			}
+			kept = append(kept, pr)
+		}
+		kept = append(kept, cbor.Entry("request", cbor.Bytes(reqHash)))
+		root = mustEntity(root.Type, cbor.NewMap(kept...))
+	}
+	out := Envelope{Root: root, Included: make(Included, len(env.Included)+1)}
+	for k, e := range env.Included {
+		out.Included[k] = e
+	}
+	if io.signer != nil && SignResponses {
+		out.Included.Add(io.signer.SignEntity(root))
+	}
+	return out
+}
+
+// writeResponse seals and writes one EXECUTE_RESPONSE (§3a).
+func (io *transportIO) writeResponse(env Envelope, reqHash []byte) error {
+	return io.writeFramed(io.sealResponse(env, reqHash))
+}
+
+// responseHolds is §3a at the caller: the response's signature verifies under the
+// identity key of the session's peer, and its `request` is the content hash of the
+// request it is routed to. A response failing either is discarded and the request
+// stays outstanding.
+func (io *transportIO) responseHolds(env Envelope, want []byte) bool {
+	if !VerifyResponses {
+		return true
+	}
+	if io.c == nil || io.c.remotePeer.Hash == nil {
+		return false
+	}
+	got, ok := env.Root.Bytes("request")
+	if !ok || !bytesEqual(got, want) {
+		return false
+	}
+	sig, ok := findSignatureBy(env.Root.Hash, io.c.remotePeer.Hash, env.Included)
+	return ok && VerifySignature(sig, io.c.remotePeer)
+}
+
+// DiscardedResponses counts responses a caller discarded under §3a (tests, -check).
+var DiscardedResponses atomic.Int64
 
 // writeFramed writes one §1.6 frame inside the session: [4-byte length][payload],
 // sealed as DATA (§4.0 "body = bytes of the §1.6 frame stream").
@@ -92,17 +167,27 @@ func (io *transportIO) writeFramed(env Envelope) error {
 
 // routeResponse delivers an EXECUTE_RESPONSE to its awaiting caller. One that answers
 // nothing outstanding on this session is discarded (§4.2a).
+//
+// SPIKE plain (§3a): it must also verify — signed by the session's peer and naming the
+// request it is routed to — or it is discarded silently and the request waits on.
 func (io *transportIO) routeResponse(env Envelope) {
 	requestID, _ := env.Root.Text("request_id")
 	io.pendingMu.Lock()
-	ch := io.pending[requestID]
+	calls := append([]pendingCall(nil), io.pending[requestID]...)
 	io.pendingMu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- env:
-		default:
+	if len(calls) == 0 {
+		return
+	}
+	for _, pc := range calls {
+		if io.responseHolds(env, pc.req) {
+			select {
+			case pc.ch <- env:
+			default:
+			}
+			return
 		}
 	}
+	DiscardedResponses.Add(1)
 }
 
 // outbound (§6.13(b)) sends a request on this session and awaits its correlated
@@ -127,11 +212,22 @@ func (io *transportIO) outboundWithin(req Envelope, d time.Duration) (Envelope, 
 		io.pendingMu.Unlock()
 		return Envelope{}, false, false
 	}
-	io.pending[requestID] = ch
+	io.pending[requestID] = append(io.pending[requestID], pendingCall{ch: ch, req: req.Root.Hash})
 	io.pendingMu.Unlock()
 	defer func() {
 		io.pendingMu.Lock()
-		delete(io.pending, requestID)
+		calls := io.pending[requestID]
+		for i, pc := range calls {
+			if pc.ch == ch {
+				calls = append(calls[:i:i], calls[i+1:]...)
+				break
+			}
+		}
+		if len(calls) == 0 {
+			delete(io.pending, requestID)
+		} else {
+			io.pending[requestID] = calls
+		}
 		io.pendingMu.Unlock()
 	}()
 	if err := io.writeFramed(req); err != nil {
@@ -163,11 +259,27 @@ func notAdmitted(requestID string) Envelope {
 func (io *transportIO) resolveNotAdmitted() {
 	io.pendingMu.Lock()
 	defer io.pendingMu.Unlock()
-	for id, ch := range io.pending {
-		select {
-		case ch <- notAdmitted(id):
-		default:
+	for id, calls := range io.pending {
+		for _, pc := range calls {
+			select {
+			case pc.ch <- notAdmitted(id):
+			default:
+			}
 		}
+	}
+}
+
+// resolveUnknown ends every outstanding outbound request OUTCOME-UNKNOWN, exactly as
+// connection_broken does: a CLOSE received on a binding that is not secure proves only
+// that the direction ended (channel DRAFT 3 §3) — anyone on the path can write one.
+func (io *transportIO) resolveUnknown() {
+	io.pendingMu.Lock()
+	defer io.pendingMu.Unlock()
+	for id, calls := range io.pending {
+		for _, pc := range calls {
+			close(pc.ch)
+		}
+		delete(io.pending, id)
 	}
 }
 
@@ -181,8 +293,11 @@ func (io *transportIO) closeIO() {
 		return
 	}
 	io.closed = true
-	for _, ch := range io.pending {
-		close(ch)
+	for id, calls := range io.pending {
+		for _, pc := range calls {
+			close(pc.ch)
+		}
+		delete(io.pending, id)
 	}
 	io.pendingMu.Unlock()
 	_ = io.sc.Close()
@@ -192,8 +307,10 @@ func (io *transportIO) closeIO() {
 // refusePreAdmission puts §4.11's coded EXECUTE_RESPONSE on the wire for a frame refused
 // before it became an admitted request — correlated where the id is available, else
 // the uncorrelated best-effort frame (an empty request_id; it carries no `request`).
-func (io *transportIO) refusePreAdmission(requestID string, status uint64, code string) {
-	_ = io.writeFramed(NewEnvelope(MakeResponse(requestID, status, ErrorResult(code, ""))))
+// reqHash is the refused EXECUTE's content hash when it decoded (§3a `request`), nil
+// otherwise.
+func (io *transportIO) refusePreAdmission(requestID string, reqHash []byte, status uint64, code string) {
+	_ = io.writeResponse(NewEnvelope(MakeResponse(requestID, status, ErrorResult(code, ""))), reqHash)
 }
 
 // waitIdle waits until no admitted request is unanswered, or until the deadline.
@@ -214,7 +331,11 @@ func (io *transportIO) waitIdle(deadline time.Duration) bool {
 func (io *transportIO) finishAfterPeerClose() {
 	io.peerClosed.Store(true)
 	io.closing.Store(true)
-	io.resolveNotAdmitted()
+	if session.Secure(io.sc.ChannelName()) {
+		io.resolveNotAdmitted()
+	} else {
+		io.resolveUnknown()
+	}
 	if io.sc.SentClose() {
 		return // both directions closed: the transport ends
 	}
@@ -256,7 +377,7 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 				// declared length, never buffering it, and keep serving. With nothing in
 				// flight the close is our choice and we take it — by §4.0 *Close*, so
 				// the other end learns its later requests were not admitted.
-				io.refusePreAdmission("", 413, "payload_too_large")
+				io.refusePreAdmission("", nil, 413, "payload_too_large")
 				if io.inflight.Load() > 0 {
 					if _, derr := stdio.CopyN(stdio.Discard, io.sc, int64(declared)); derr == nil {
 						continue
@@ -273,7 +394,7 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 		if err != nil {
 			status, code := preAdmissionRefusal(err)
 			reqID, _ := salvageRequestID(payload)
-			io.refusePreAdmission(reqID, status, code)
+			io.refusePreAdmission(reqID, nil, status, code)
 			continue
 		}
 		switch env.Root.Type {
@@ -285,7 +406,7 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 			}
 			if io.closing.Load() {
 				requestID, _ := env.Root.Text("request_id")
-				io.refusePreAdmission(requestID, 503, "session_closing")
+				io.refusePreAdmission(requestID, env.Root.Hash, 503, "session_closing")
 				continue
 			}
 			io.inflight.Add(1)
@@ -295,7 +416,7 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 			}()
 		default:
 			requestID, _ := env.Root.Text("request_id")
-			io.refusePreAdmission(requestID, 400, "invalid_request")
+			io.refusePreAdmission(requestID, nil, 400, "invalid_request")
 		}
 	}
 }
@@ -307,12 +428,12 @@ func executeServer(p *Peer, c *conn, tio *transportIO) func(Envelope) {
 		defer func() {
 			if r := recover(); r != nil {
 				requestID, _ := env.Root.Text("request_id")
-				_ = tio.writeFramed(NewEnvelope(MakeResponse(requestID, 500, ErrorResult("internal_error", ""))))
+				_ = tio.writeResponse(NewEnvelope(MakeResponse(requestID, 500, ErrorResult("internal_error", ""))), env.Root.Hash)
 			}
 		}()
 		resp, ok := p.dispatch(c, env)
 		if ok {
-			_ = tio.writeFramed(resp)
+			_ = tio.writeResponse(resp, env.Root.Hash)
 		}
 	}
 }
@@ -433,6 +554,8 @@ func (p *Peer) connectionEntity(c *conn, remoteAddr, status string) Entity {
 			cbor.Entry("protocol_version", cbor.Text("entity-core/1.0")),
 			cbor.Entry("hash_format", cbor.Text("ecfv1-sha256")),
 			cbor.Entry("suite", cbor.Text(c.suite)),
+			// channel DRAFT 3 §4.3 (py CH-PY-3): the binding, on every record, ecs too.
+			cbor.Entry("channel", cbor.Text(c.channel)),
 		)),
 	))
 }
@@ -471,7 +594,7 @@ func (p *Peer) Listen(port int) (*Listener, error) {
 func (p *Peer) ListenChannel(port int, channel string) (*Listener, error) {
 	l := &Listener{peer: p, channel: channel}
 	switch channel {
-	case session.ChannelECS:
+	case session.ChannelECS, session.ChannelPlain:
 	case session.ChannelTLS13:
 		cert, err := session.NewTLS13Certificate()
 		if err != nil {
@@ -531,9 +654,12 @@ func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 
 	var sc session.Channel
 	var err error
-	if l.channel == session.ChannelTLS13 { // (g) counted from the first byte, either way
+	switch l.channel { // (g) counted from the first byte, every binding
+	case session.ChannelTLS13:
 		sc, err = session.AcceptTLS13(raw, l.cert, PreEstablishmentBytes)
-	} else {
+	case session.ChannelPlain:
+		sc, err = session.AcceptPlain(raw, PreEstablishmentBytes)
+	default:
 		sc, err = session.Accept(raw, PreEstablishmentBytes)
 	}
 	if err != nil {
@@ -543,6 +669,7 @@ func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 	tio := newTransportIO(sc)
 	c := &conn{onSession: true, binding: sc.Binding(), channel: sc.ChannelName(), suite: sc.Suite()}
 	tio.c = c
+	tio.signer = &p.identity
 	c.outbound = tio.outbound
 	c.outboundWithin = tio.outboundWithin
 
@@ -582,19 +709,22 @@ func (p *Peer) responderFirstFrame(channel string, h []byte) Envelope {
 		cbor.Entry("key_types", strList("ed25519")),
 		cbor.Entry("skew_ms", cbor.Uint(VALIDITY_SKEW_MS)),
 	))
-	proof := sessionProof(channel, "responder", p.localPeer, h)
+	proof := sessionProof(channel, "responder", p.localPeer, h, hello.Hash)
 	return NewEnvelope(hello, p.identity.PeerEntity(), proof, p.identity.SignEntity(proof))
 }
 
-// sessionProof is §4.6's proof entity: {role, peer_id, binding, channel}. K-1 (spike
-// §1): `channel` names the binding the value came from, so the signature names the
-// protocol its value came from — on `ecs` too.
-func sessionProof(channel, role, peerID string, h []byte) Entity {
+// sessionProof is §4.6's proof entity: {role, peer_id, binding, channel, declarations}.
+// K-1 (spike tls13 §1): `channel` names the binding the value came from, so the
+// signature names the protocol its value came from — on `ecs` too. K-2 (SPIKE plain §1):
+// `declarations` is the content hash of the declaration entity the proof is sent with,
+// so no binding can alter the declarations.
+func sessionProof(channel, role, peerID string, h, declarations []byte) Entity {
 	return mustEntity("system/protocol/connect/session-proof", cbor.NewMap(
 		cbor.Entry("role", cbor.Text(role)),
 		cbor.Entry("peer_id", cbor.Text(peerID)),
 		cbor.Entry("binding", cbor.Bytes(h)),
 		cbor.Entry("channel", cbor.Text(channel)),
+		cbor.Entry("declarations", cbor.Bytes(declarations)),
 	))
 }
 
@@ -609,7 +739,7 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	payload, _, err := readFrameDeclared(tio.sc)
 	if err != nil {
 		if err == ErrFrameTooLarge {
-			tio.refusePreAdmission("", 413, "payload_too_large")
+			tio.refusePreAdmission("", nil, 413, "payload_too_large")
 			p.drainAndClose(tio)
 		}
 		return false
@@ -618,7 +748,7 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	if err != nil {
 		status, code := preAdmissionRefusal(err)
 		reqID, _ := salvageRequestID(payload)
-		tio.refusePreAdmission(reqID, status, code)
+		tio.refusePreAdmission(reqID, nil, status, code)
 		p.drainAndClose(tio)
 		return false
 	}
@@ -630,7 +760,7 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	}
 	oc := connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
 	requestID, _ := exec.Text("request_id")
-	if err := tio.writeFramed(NewEnvelope(MakeResponse(requestID, oc.status, oc.result), oc.included...)); err != nil {
+	if err := tio.writeResponse(NewEnvelope(MakeResponse(requestID, oc.status, oc.result), oc.included...), exec.Hash); err != nil {
 		return false
 	}
 	if oc.status != 200 {
@@ -694,6 +824,12 @@ type ClientConnection struct {
 
 	// populated by Handshake (§4.4):
 	remotePeerID string
+	// SPIKE plain (-check): the responder's proof and hello, and the authenticate
+	// exchange, as they arrived.
+	responderProof Entity
+	helloHash      []byte
+	authRequest    []byte
+	authResponse   Envelope
 	capability   Entity
 	granterPeer  Entity
 	capSignature Entity
@@ -707,6 +843,15 @@ func (cc *ClientConnection) Binding() []byte { return cc.io.sc.Binding() }
 
 // Channel returns the binding this connection runs.
 func (cc *ClientConnection) Channel() string { return cc.channel }
+
+// channelAddress is the address this connection dialed, naming its binding.
+func (cc *ClientConnection) channelAddress() string {
+	hp := cc.raw.RemoteAddr().String()
+	if cc.channel == session.ChannelECS {
+		return hp
+	}
+	return cc.channel + "://" + hp
+}
 
 // Capability returns the §4.4 capability token the responder minted.
 func (cc *ClientConnection) Capability() (Entity, bool) {
@@ -780,6 +925,13 @@ func (p *Peer) Dial(host string, port int, peerID string) (*ClientConnection, er
 // send sends a request envelope and awaits its correlated EXECUTE_RESPONSE.
 func (cc *ClientConnection) send(req Envelope) (Envelope, bool) { return cc.io.outbound(req) }
 
+// SendWithin sends a request envelope and awaits its response for at most d. timedOut
+// reports §6.12's recv_timeout: no response that verified arrived in time (§3a: a
+// response that fails verification is discarded, and the request waits on).
+func (cc *ClientConnection) SendWithin(req Envelope, d time.Duration) (env Envelope, ok, timedOut bool) {
+	return cc.io.outboundWithin(req, d)
+}
+
 // Renew sends `system/protocol/connect:renew` (§4.4) — the session's own operation, no
 // author and no capability — and awaits its response.
 func (cc *ClientConnection) Renew() (Envelope, bool) {
@@ -852,9 +1004,12 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	_ = cc.raw.SetDeadline(time.Now().Add(AuthenticateDeadline))
 	var sc session.Channel
 	var err error
-	if cc.channel == session.ChannelTLS13 {
+	switch cc.channel {
+	case session.ChannelTLS13:
 		sc, err = session.InitiateTLS13(cc.raw, PreEstablishmentBytes)
-	} else {
+	case session.ChannelPlain:
+		sc, err = session.InitiatePlain(cc.raw, PreEstablishmentBytes)
+	default:
 		cc.channel = session.ChannelECS
 		sc, err = session.Initiate(cc.raw, PreEstablishmentBytes)
 	}
@@ -881,6 +1036,12 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 		_ = sc.Close() // ends the session with no frame (§4.7)
 		return &HandshakeError{Step: "first-frame", Code: why}
 	}
+	cc.helloHash = first.Root.Hash
+	for _, e := range first.Included {
+		if e.Type == "system/protocol/connect/session-proof" {
+			cc.responderProof = e
+		}
+	}
 	_ = cc.raw.SetDeadline(time.Time{})
 
 	tio := newTransportIO(sc)
@@ -889,6 +1050,13 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	c.outbound = tio.outbound
 	c.outboundWithin = tio.outboundWithin
 	cc.c = c
+	tio.c = c
+	if cc.serve != nil {
+		tio.signer = &cc.serve.identity
+	} else {
+		signer := local
+		tio.signer = &signer
+	}
 	go func() {
 		if cc.serve != nil {
 			tio.readLoop(executeServer(cc.serve, c, tio))
@@ -896,7 +1064,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 			tio.readLoop(func(env Envelope) {
 				// A peer that serves nothing refuses like any other (§4.1): no handler.
 				requestID, _ := env.Root.Text("request_id")
-				_ = tio.writeFramed(NewEnvelope(MakeResponse(requestID, 404, ErrorResult("handler_not_found", ""))))
+				_ = tio.writeResponse(NewEnvelope(MakeResponse(requestID, 404, ErrorResult("handler_not_found", ""))), env.Root.Hash)
 			})
 		}
 		tio.closeIO()
@@ -911,8 +1079,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 		cbor.Entry("hash_formats", strList("ecfv1-sha256")),
 		cbor.Entry("key_types", strList("ed25519")),
 	}
-	proof := sessionProof(sc.ChannelName(), "initiator", local.PeerID(), sc.Binding())
-	included := []Entity{local.PeerEntity(), proof, local.SignEntity(proof)}
+	var included []Entity
 	if cc.serve != nil {
 		token, sig := cc.serve.mintHandshakeToken(responder, cc.expectPeer)
 		grant := mustEntity("system/capability/grant", cbor.NewMap(cbor.Entry("token", cbor.Bytes(token.Hash))))
@@ -920,10 +1087,15 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 		included = append(included, token, sig)
 	}
 	auth := mustEntity("system/protocol/connect/authenticate", cbor.NewMap(params...))
-	r, ok := cc.send(NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", "authenticate", auth), included...))
+	// K-2: the proof covers the declarations it is sent with — the authenticate params.
+	proof := sessionProof(sc.ChannelName(), "initiator", local.PeerID(), sc.Binding(), auth.Hash)
+	included = append(included, local.PeerEntity(), proof, local.SignEntity(proof))
+	authEnv := NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", "authenticate", auth), included...)
+	r, ok := cc.send(authEnv)
 	if !ok {
 		return &HandshakeError{Step: "authenticate", Code: "connection_broken"}
 	}
+	cc.authRequest, cc.authResponse = authEnv.Root.Hash, r
 	if err := requireOK(r, "authenticate"); err != nil {
 		return err
 	}
@@ -1021,6 +1193,10 @@ func authenticateResponder(env Envelope, dialed, channel string, h []byte) (Enti
 	if ch, ok := proof.Text("channel"); !ok || ch != channel {
 		return Entity{}, "proof channel is not the binding this session runs"
 	}
+	// K-2 (SPIKE plain §1): the proof covers the hello it arrived with; absent fails.
+	if d, ok := proof.Bytes("declarations"); !ok || !bytesEqual(d, hello.Hash) {
+		return Entity{}, "proof declarations are not the hello it arrived with"
+	}
 	sig, ok := findSignatureBy(proof.Hash, peer.Hash, env.Included)
 	if !ok || !VerifySignature(sig, peer) {
 		return Entity{}, "proof signature"
@@ -1089,22 +1265,107 @@ func ResponseResult(env Envelope) (Entity, bool) { return responseResult(env) }
 
 // Execute builds, signs, and sends an authenticated EXECUTE — `author` and `audience`
 // (the responder, §3.2) — and awaits the correlated EXECUTE_RESPONSE.
+//
+// SPIKE plain: on a binding that is not secure every authored request is carried
+// (carried-request DRAFT 2 §4.2a), so Execute signs its author's deadline into it,
+// DefaultRequestLifetime ahead.
 func (cc *ClientConnection) Execute(local Identity, uri, operation string, params Entity, resource ...cbor.Value) (Envelope, bool) {
+	o := ExecOptions{}
+	if len(resource) > 0 {
+		o.Resource, o.HasResource = resource[0], true
+	}
+	return cc.send(cc.BuildExecute(local, uri, operation, params, o))
+}
+
+// DefaultRequestLifetime is the deadline Execute signs into a request that the channel
+// cannot protect.
+const DefaultRequestLifetime = 60 * time.Second
+
+// ExecOptions shapes an authored EXECUTE beyond Execute's defaults (the -check rows,
+// the attack driver and the bench).
+type ExecOptions struct {
+	Resource    cbor.Value
+	HasResource bool
+	// ExpiresAt: 0 → Execute's default (a deadline only on a binding that is not
+	// secure); NoExpiry → none, whatever the binding; otherwise the value.
+	ExpiresAt uint64
+	Once      bool
+	RequestID string
+	// Capability, CapabilityChain: present a capability other than the session grant
+	// (a carried request under its author's own grant). Nil → the session grant.
+	Capability      *Entity
+	CapabilityChain []Entity
+}
+
+// NoExpiry asks BuildExecute for a request with no `expires_at`.
+const NoExpiry = ^uint64(0)
+
+// BuildExecute builds and signs an authored EXECUTE as local, for this session's peer.
+func (cc *ClientConnection) BuildExecute(local Identity, uri, operation string, params Entity, o ExecOptions) Envelope {
+	capability := cc.capability
+	chain := []Entity{cc.granterPeer, cc.capSignature}
+	if o.Capability != nil {
+		capability, chain = *o.Capability, o.CapabilityChain
+	}
 	opts := []execOpt{
 		withAuthor(local.IdentityHash()),
 		withAudience(cc.remotePeerID),
-		withCapability(cc.capability.Hash),
+		withCapability(capability.Hash),
 	}
-	if len(resource) > 0 {
-		opts = append(opts, withResource(resource[0]))
+	if o.HasResource {
+		opts = append(opts, withResource(o.Resource))
 	}
-	exec := MakeExecute(cc.nextRequestID(), uri, operation, params, opts...)
-	execSig := local.SignEntity(exec)
-	env := NewEnvelope(exec,
-		cc.capability,
-		cc.granterPeer,
-		local.PeerEntity(),
-		cc.capSignature,
-		execSig)
-	return cc.send(env)
+	switch {
+	case o.ExpiresAt == NoExpiry:
+	case o.ExpiresAt != 0:
+		opts = append(opts, withExpiresAt(o.ExpiresAt))
+	case !session.Secure(cc.channel):
+		opts = append(opts, withExpiresAt(nowMillis()+uint64(DefaultRequestLifetime/time.Millisecond)))
+	}
+	if o.Once {
+		opts = append(opts, withOnce())
+	}
+	rid := o.RequestID
+	if rid == "" {
+		rid = cc.nextRequestID()
+	}
+	exec := MakeExecute(rid, uri, operation, params, opts...)
+	inc := append([]Entity{exec, capability, local.PeerEntity(), local.SignEntity(exec)}, chain...)
+	return NewEnvelope(inc[0], inc[1:]...)
 }
+
+// ResponderProof is the responder's session-proof and the content hash of the hello it
+// arrived with (K-1, K-2).
+func (cc *ClientConnection) ResponderProof() (proof Entity, helloHash []byte) {
+	return cc.responderProof, cc.helloHash
+}
+
+// AuthenticateExchange is the authenticate request's content hash and its response.
+func (cc *ClientConnection) AuthenticateExchange() ([]byte, Envelope) {
+	return cc.authRequest, cc.authResponse
+}
+
+// ResponseVerifies is §3a's caller test, stated on its own: resp names reqHash and
+// carries a signature by the session's peer that verifies.
+func (cc *ClientConnection) ResponseVerifies(resp Envelope, reqHash []byte) bool {
+	got, ok := resp.Root.Bytes("request")
+	if !ok || !bytesEqual(got, reqHash) || cc.c == nil {
+		return false
+	}
+	sig, ok := findSignatureBy(resp.Root.Hash, cc.c.remotePeer.Hash, resp.Included)
+	return ok && VerifySignature(sig, cc.c.remotePeer)
+}
+
+// ConnectEnvelope is a session operation (no author, no capability) on this session.
+func (cc *ClientConnection) ConnectEnvelope(op string) Envelope {
+	return NewEnvelope(MakeExecute(cc.nextRequestID(), "system/protocol/connect", op, EmptyParams()))
+}
+
+// Grant is the session grant the responder delivered at authenticate, with the
+// entities that verify it (a carried request presents it as its own capability).
+func (cc *ClientConnection) Grant() (token Entity, chain []Entity) {
+	return cc.capability, []Entity{cc.granterPeer, cc.capSignature}
+}
+
+// Send sends a prepared request envelope and awaits its response (no deadline).
+func (cc *ClientConnection) Send(req Envelope) (Envelope, bool) { return cc.send(req) }

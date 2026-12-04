@@ -27,9 +27,23 @@ func rhPipe(t *testing.T) (*transportIO, net.Conn) {
 	a, sb := sessionPair(t)
 	b := &sessWire{Conn: sb.Raw(), sc: sb}
 	tio := newTransportIO(a)
+	// §3a (SPIKE plain): the caller accepts only a response signed by the session's peer
+	// and naming its request — the pipe's far end is rhRemote.
+	tio.c = &conn{remotePeer: rhRemote.PeerEntity()}
 	go tio.readLoop(func(Envelope) {})
 	t.Cleanup(func() { tio.closeIO(); b.Close() })
 	return tio, b
+}
+
+// rhRemote is the identity the pipe's far end answers as (§3a).
+var rhRemote, _ = MakeIdentity(fixedSeed(0x7E))
+
+// rhAnswer is a response to req, sealed as a responder signs it (§3a).
+func rhAnswer(req Envelope, status uint64) []byte {
+	id, _ := req.Root.Text("request_id")
+	signer := &transportIO{signer: &rhRemote}
+	resp, _ := FrameOfEnvelope(signer.sealResponse(NewEnvelope(MakeResponse(id, status, mustEntity("primitive/any", emptyMap()))), req.Root.Hash))
+	return resp
 }
 
 func rhPendingCount(tio *transportIO) int {
@@ -91,8 +105,7 @@ func TestRhStaggeredDeadlinesAreIndependent(t *testing.T) {
 			}
 			if id, _ := env.Root.Text("request_id"); id == "rh-late" {
 				time.Sleep(100 * time.Millisecond)
-				resp, _ := FrameOfEnvelope(NewEnvelope(MakeResponse(id, 200, mustEntity("primitive/any", emptyMap()))))
-				_ = WriteFrame(remote, resp)
+				_ = WriteFrame(remote, rhAnswer(env, 200))
 			}
 		}
 	}()

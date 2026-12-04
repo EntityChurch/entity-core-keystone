@@ -3,10 +3,9 @@
 -- | S2/S4/S6 of the M1 session round, in process, through the peer's real
 -- 'dispatch' and the session-frame builders (core 0.8.3.26).
 --
---   * §4.2a — a session carries only frames its peer authored: @author@ ≠ the
---     session's peer is 401 not_session_author, AFTER the address gate (§4.7's
---     address table: invalid_path → foreign namespace / audience → not_session_author
---     → §5.2a) and BEFORE the signature check.
+--   * §4.2a — SPIKE (carried-request DRAFT 2): 0.8.3.26's 401 not_session_author is
+--     DELETED. @author@ ≠ the session's peer makes the request CARRIED: it must carry
+--     @expires_at@ (400 invalid_request without one), refused after the address gate.
 --   * §3.2 — @audience@ is required with @author@ and ≠ the local peer is 400.
 --   * §4.7 — the initiator's eight checks on the responder's first frame.
 --   * §4.4 — the initiator's @authenticate@ carries its grant; renew counts against
@@ -20,7 +19,7 @@
 --     401 authentication_failed.
 --
 -- PLANTS (each must redden a named example):
---   A1 drop the not_session_author check            → "(A1)"
+--   A1 drop the carried-request expiry check          → "(A1)"
 --   A2 check session authorship before the address  → "(A2)", "(A3)"
 --   A3 accept an authored request with no audience  → "(A5)"
 --   V* skip any one of §4.7's checks                → the matching "(V…)" row
@@ -114,9 +113,10 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
     it "(A0) antecedent: the session's own peer, audience this peer -> 200" $ do
       h <- newH True
       echoBy h (hClient h) (Just (peerLocal (hPeer h))) (relPath h "system/validate/echo") `shouldReturn` (200, Nothing)
-    it "(A1) author ≠ the session's peer, everything else valid -> 401 not_session_author" $ do
+    -- Spike (carried-request DRAFT 2 §3): was 401 not_session_author (0.8.3.26).
+    it "(A1) author ≠ the session's peer, no expires_at -> 400 invalid_request (a carried request carries its expiry)" $ do
       h <- newH True
-      echoBy h stranger (Just (peerLocal (hPeer h))) (relPath h "system/validate/echo") `shouldReturn` (401, Just "not_session_author")
+      echoBy h stranger (Just (peerLocal (hPeer h))) (relPath h "system/validate/echo") `shouldReturn` (400, Just "invalid_request")
     it "(A2) author ≠ the session's peer AND an invalid path -> 400 invalid_path (the address first)" $ do
       h <- newH True
       echoBy h stranger (Just (peerLocal (hPeer h))) "/foo/system/validate/echo" `shouldReturn` (400, Just "invalid_path")

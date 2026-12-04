@@ -48,14 +48,17 @@ func authEntity(fields map[string]cbor.Value, drop ...string) Entity {
 // proofIncluded is `included` for an authenticate on an `ecs` session: the signer's
 // system/peer, a session-proof {role, peer_id: claimed, binding: h, channel: "ecs"} and
 // the signer's signature over it.
-func proofIncluded(signer Identity, claimed, role string, h []byte) Included {
-	return proofIncludedOn(session.ChannelECS, signer, claimed, role, h)
+//
+// K-2 (SPIKE plain §1): decl is the content hash of the authenticate params the proof
+// covers.
+func proofIncluded(signer Identity, claimed, role string, h, decl []byte) Included {
+	return proofIncludedOn(session.ChannelECS, signer, claimed, role, h, decl)
 }
 
 // proofIncludedOn is proofIncluded with the proof's `channel` given (K-1).
-func proofIncludedOn(channel string, signer Identity, claimed, role string, h []byte) Included {
+func proofIncludedOn(channel string, signer Identity, claimed, role string, h, decl []byte) Included {
 	inc := make(Included)
-	proof := sessionProof(channel, role, claimed, h)
+	proof := sessionProof(channel, role, claimed, h, decl)
 	inc.Add(signer.PeerEntity())
 	inc.Add(proof)
 	inc.Add(signer.SignEntity(proof))
@@ -72,7 +75,8 @@ func authenticateOn(p *Peer, c *conn, auth Entity, inc Included) outcome {
 func establishIn(t *testing.T, p *Peer, me Identity) (*conn, outcome) {
 	t.Helper()
 	c := newSessConn()
-	o := authenticateOn(p, c, authEntity(authFields(me)), proofIncluded(me, me.PeerID(), "initiator", c.binding))
+	auth := authEntity(authFields(me))
+	o := authenticateOn(p, c, auth, proofIncluded(me, me.PeerID(), "initiator", c.binding, auth.Hash))
 	if o.status != 200 {
 		t.Fatalf("authenticate: %d %q", o.status, ocCode(o))
 	}
@@ -116,6 +120,8 @@ func rawSessionOn(t *testing.T, channel, addr, peerID string) *sessWire {
 	var sc session.Channel
 	if channel == session.ChannelTLS13 {
 		sc, err = session.InitiateTLS13(raw, -1)
+	} else if channel == session.ChannelPlain {
+		sc, err = session.InitiatePlain(raw, -1)
 	} else {
 		sc, err = session.Initiate(raw, -1)
 	}
@@ -141,8 +147,9 @@ func rawSessionOn(t *testing.T, channel, addr, peerID string) *sessWire {
 // authFrame is a framed authenticate EXECUTE for me on w's session.
 func authFrame(t *testing.T, w *sessWire, me Identity, rid string) []byte {
 	t.Helper()
-	exec := MakeExecute(rid, "system/protocol/connect", "authenticate", authEntity(authFields(me)))
-	inc := proofIncludedOn(w.sc.ChannelName(), me, me.PeerID(), "initiator", w.sc.Binding())
+	auth := authEntity(authFields(me))
+	exec := MakeExecute(rid, "system/protocol/connect", "authenticate", auth)
+	inc := proofIncludedOn(w.sc.ChannelName(), me, me.PeerID(), "initiator", w.sc.Binding(), auth.Hash)
 	env := Envelope{Root: exec, Included: inc}
 	return frameOf(t, env)
 }

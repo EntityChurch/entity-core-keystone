@@ -620,3 +620,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   claims; a binding value is only known correct against a second implementation.** **Enforcement:**
   `tools/spike/tls13-interop.sh` on branch `spike/tls13` (cross-library pairs, both directions); before any peer's
   `tls13` is called done, run it against the go peer. Candidate for a gate when `tls13` leaves the spike branch.
+- **A new check on the CALLER's side locks out every counterpart that has not built the sender's side yet
+  (2026-10-15, F113).** The `plain` spike made both M1 spike peers discard unsigned responses (§3a). Against go's
+  oracle at `03e8b27` both went from 3 F to 9 F: the six were reentry rows, where the peer dials out and the
+  oracle's side answers unsigned. With caller verification off, 3 F. The proposal staged K-1/K-2 as *emit first,
+  enforce second* and did not stage §3a, so the same lockout would hit every seat. **Mechanism:** a receive-side
+  `MUST` is only safe once every sender emits. **Enforcement:** any spike or build adding a receive-side refusal
+  of a new field runs the oracle census with the refusal on and off, and attributes the difference by row before
+  reporting.
+

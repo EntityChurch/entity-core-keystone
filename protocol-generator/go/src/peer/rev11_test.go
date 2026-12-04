@@ -76,8 +76,9 @@ func r11Put(p *Peer, by Identity, capH []byte, rel string, e Entity, inc Include
 func r11Handshake(t *testing.T, p *Peer, id Identity, extra ...Entity) (outcome, *conn) {
 	t.Helper()
 	c := newSessConn()
-	a := MakeExecute("h2", "system/protocol/connect", "authenticate", authEntity(authFields(id)))
-	inc := proofIncluded(id, id.PeerID(), "initiator", c.binding)
+	auth := authEntity(authFields(id))
+	a := MakeExecute("h2", "system/protocol/connect", "authenticate", auth)
+	inc := proofIncluded(id, id.PeerID(), "initiator", c.binding, auth.Hash)
 	for _, e := range extra {
 		inc.Add(e)
 	}

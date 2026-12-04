@@ -5,8 +5,9 @@
 -- on GHC green threads ('forkIO') + STM (§1.6 framing, §4.8 inbound concurrency,
 -- §6.11 reentry).
 --
--- Every connection is the session (core 0.8.3.26 §4.0): there is no plaintext
--- listener and no plaintext dialer. The §1.6 frame stream travels in the
+-- Every connection is the session (core 0.8.3.26 §4.0). Spike/plain (channel
+-- DRAFT 3 §4.4): a @plain@ listener (@-channel plain@, the operator's opt-in) and a
+-- @plain://@ dialer carry the same session with no channel protection. The §1.6 frame stream travels in the
 -- session's @DATA@ messages; the reader reassembles frames across messages and a
 -- frame is written as consecutive messages under the one write lock, each
 -- encrypted and written in nonce order (§6.11 (a′)).
@@ -38,7 +39,8 @@
 -- TCP. @tls13@ is TLS 1.3 over TCP ('EntityCore.Tls13') with the same transport
 -- messages carried in the clear inside it; its binding is the exporter, and after
 -- both CLOSEs each end sends TLS close_notify. A dial names its binding by the
--- address (@tls13://host:port@; bare or @ecs://@ is @ecs@); a listener serves one.
+-- address (@tls13://host:port@, @plain://host:port@; bare or @ecs://@ is @ecs@); a
+-- listener serves one. A dial that fails is never retried on another binding.
 module EntityCore.Transport
   ( serveConnection
   , serveConnectionOn
@@ -102,8 +104,11 @@ import EntityCore.Peer
   , newConn
   , nextSessionId
   , preEstablishmentBytes
+  , chanSecure
   , recordConnection
   , registerPreAuth
+  , responseAcceptable
+  , signResponseEnv
   , releasePreAuth
   , responderFirstFrame
   , verifyResponderFrame
@@ -136,12 +141,21 @@ socketStream sock = S.Stream rcv snd'
 data Reply = RReply Envelope | RBroken | RNotAdmitted
 
 data ConnIO = ConnIO
-  { ioChan :: Channel
+  { ioPeer :: Peer
+  , ioConn :: Conn
+    -- ^ the session's state: its peer's identity is what a response is verified
+    -- under (§3a)
+  , ioKind :: ChannelKind
+    -- ^ the binding: on one that is not secure a received CLOSE proves only the
+    -- end of the direction (channel DRAFT 3 §3)
+  , ioChan :: Channel
   , ioSock :: Socket
   , ioBye :: IO ()
     -- ^ the binding's own clean close, once both CLOSEs crossed (@tls13@: TLS
     -- close_notify; @ecs@: nothing)
-  , ioPending :: TVar (Map Text (TVar (Maybe Reply)))
+  , ioPending :: TVar (Map ByteString (TVar (Maybe Reply)))
+    -- ^ keyed by the outstanding request's CONTENT HASH (§3a: a response is
+    -- correlated by @request@, so two authors' equal @request_id@s are told apart)
   , ioEnded :: TVar Bool
     -- ^ the transport is gone
   , ioInflight :: TVar Int
@@ -152,9 +166,9 @@ data ConnIO = ConnIO
     -- ^ the other end's CLOSE was received
   }
 
-makeConnIO :: Channel -> Socket -> IO () -> IO ConnIO
-makeConnIO ch sock bye =
-  ConnIO ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
+makeConnIO :: Peer -> Conn -> ChannelKind -> Channel -> Socket -> IO () -> IO ConnIO
+makeConnIO peer conn kind ch sock bye =
+  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
@@ -213,15 +227,24 @@ discardPlain ch = go
 
 -- ── §6.11 demux ──────────────────────────────────────────────────────────────
 
--- | Route an inbound EXECUTE_RESPONSE to its awaiting caller; one answering
--- nothing outstanding on this session is discarded (§4.2a).
+-- | Route an inbound EXECUTE_RESPONSE to its awaiting caller (§3a, spike): it is
+-- accepted only if it is signed by the session's peer and its @request@ names a
+-- request outstanding here. Anything else is DISCARDED and the request stays
+-- outstanding until its deadline: a forged response must not end a wait it could
+-- not answer.
 routeResponse :: ConnIO -> Envelope -> IO ()
-routeResponse cio env = atomically $ do
-  let requestId = fromMaybe "" (textField (envRoot env) "request_id")
-  m <- readTVar (ioPending cio)
-  case Map.lookup requestId m of
-    Just slot -> writeTVar slot (Just (RReply env))
-    Nothing -> pure ()
+routeResponse cio env = do
+  mremote <- readIORef (connRemote (ioConn cio))
+  verdict <- case mremote of
+    Nothing -> pure (Left "no authenticated session peer")
+    Just remote -> responseAcceptable (remotePeerEntity remote) env
+  case verdict of
+    Left why -> dbg ("response discarded: " ++ why)
+    Right h -> atomically $ do
+      m <- readTVar (ioPending cio)
+      case Map.lookup h m of
+        Just slot -> writeTVar slot (Just (RReply env))
+        Nothing -> pure ()
 
 -- | Resolve every outstanding request with @r@ (the other end's CLOSE: not
 -- admitted; the transport's end: broken).
@@ -239,7 +262,7 @@ outboundWithin cio mdeadline request = do
   if peerClosed
     then pure OutNotAdmitted
     else do
-      let requestId = fromMaybe "" (textField (envRoot request) "request_id")
+      let requestId = entHash (envRoot request)
       slot <- newTVarIO Nothing
       atomically $ modifyTVar' (ioPending cio) (Map.insert requestId slot)
       sent <- writeEnvelope cio request
@@ -272,10 +295,13 @@ markEnded cio = atomically $ do
   resolveAll cio RBroken
 
 -- | §4.11: the coded EXECUTE_RESPONSE for a frame refused before admission. An
--- empty @request_id@ is the best-effort uncorrelated form.
-refusePreAdmission :: ConnIO -> Text -> Int -> Text -> IO ()
-refusePreAdmission cio requestId status code =
-  void (writeEnvelope cio (Envelope (makeResponse requestId status (errorResult Nothing code)) []))
+-- empty @request_id@ is the best-effort uncorrelated form. Signed (§3a); it names
+-- its @request@ only when the frame became an entity (a 503 session_closing does;
+-- a frame that never decoded has no content hash to name).
+refusePreAdmission :: ConnIO -> Maybe ByteString -> Text -> Int -> Text -> IO ()
+refusePreAdmission cio mreq requestId status code = do
+  env <- signResponseEnv (ioPeer cio) mreq (Envelope (makeResponse requestId status (errorResult Nothing code)) [])
+  void (writeEnvelope cio env)
 
 -- ── close (§4.0) ─────────────────────────────────────────────────────────────
 
@@ -317,10 +343,13 @@ readLoop cio onExecute = loop
           -- The other end's CLOSE (§4.0 Close step 3): every request of ours still
           -- outstanding there was not admitted. Answer what this side admitted,
           -- then send this side's CLOSE; the transport ends after both.
+          -- Channel DRAFT 3 §3: on a binding that is not secure anyone on the
+          -- path can write a CLOSE, so it proves only that the direction ended:
+          -- outstanding requests are outcome-UNKNOWN, as after connection_broken.
           atomically $ do
             writeTVar (ioPeerClosed cio) True
             writeTVar (ioClosing cio) True
-            resolveAll cio RNotAdmitted
+            resolveAll cio (if chanSecure (ioKind cio) then RNotAdmitted else RBroken)
           deadline <- registerDelay (drainDeadlineMs * 1000)
           atomically $ do
             n <- readTVar (ioInflight cio)
@@ -333,7 +362,7 @@ readLoop cio onExecute = loop
           -- resynchronized by discarding exactly the declared length and the
           -- session continues; idle, this side closes.
           let (status, code) = preAdmissionRefusal (Left FrameTooLarge)
-          refusePreAdmission cio "" status code
+          refusePreAdmission cio Nothing "" status code
           inflight <- readTVarIO (ioInflight cio)
           if inflight > 0
             then do
@@ -353,7 +382,7 @@ readLoop cio onExecute = loop
         dbg ("envelopeOfFrame FAIL: " ++ show e)
         let (status, code) = preAdmissionRefusal (Right e)
         sent <- closeSent ch
-        unless sent $ refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
+        unless sent $ refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
       Right env
         | entType (envRoot env) == "system/protocol/execute/response" -> routeResponse cio env
         | otherwise -> do
@@ -364,7 +393,7 @@ readLoop cio onExecute = loop
               then dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
               else
                 if closing && entType (envRoot env) == "system/protocol/execute"
-                  then refusePreAdmission cio rid 503 "session_closing"
+                  then refusePreAdmission cio (Just (entHash (envRoot env))) rid 503 "session_closing"
                   else do
                     atomically $ modifyTVar' (ioInflight cio) (+ 1)
                     void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
@@ -379,7 +408,7 @@ executeWith peer conn cio env = do
         Right r -> r
         Left _ -> internalErrorResponse env
   case out of
-    Just r -> void (writeEnvelope cio r)
+    Just r -> signResponseEnv peer (Just (entHash (envRoot env))) r >>= void . writeEnvelope cio
     Nothing -> pure ()
 
 -- | Run an established session to its end, then release the socket. A close in
@@ -401,10 +430,10 @@ data Secured = Secured Channel ChannelKind ByteString (IO ())
 
 -- | The binding a listener serves. 'Tls.TlsOpts' is what its TLS end accepts — the
 -- binding's is 'Tls.defaultTlsOpts'; anything else is a test's non-conforming end.
-data Serve = ServeEcs | ServeTls13 Tls.TlsOpts Tls.ServerCred
+data Serve = ServeEcs | ServeTls13 Tls.TlsOpts Tls.ServerCred | ServePlain
 
 -- | The binding a dial uses (and, for @tls13@, what its TLS end offers).
-data Binding = BindEcs | BindTls13 Tls.TlsOpts
+data Binding = BindEcs | BindTls13 Tls.TlsOpts | BindPlain
 
 -- | The responder's channel: §4.0's key exchange, or the TLS 1.3 server
 -- handshake and its checks. The (g) byte bound covers what is read inside it
@@ -421,6 +450,16 @@ secureResponder serve budget sock = case serve of
         pure (Right (Secured ch ChanEcs h (pure ())))
       Right (Left e) -> pure (Left ("handshake: " ++ e))
       Left e -> pure (Left ("handshake exception: " ++ show e))
+  ServePlain -> do
+    -- (g) counts from the first byte, the 36-byte exchange included (F106)
+    let st = limitStream budget (socketStream sock)
+    hs <- try (plainResponder st) :: IO (Either SomeException (Either String ByteString))
+    case hs of
+      Right (Right h) -> do
+        ch <- newClearChannel st
+        pure (Right (Secured ch ChanPlain h (pure ())))
+      Right (Left e) -> pure (Left e)
+      Left e -> pure (Left ("plain exception: " ++ show e))
   ServeTls13 o cred -> do
     r <- try (Tls.tlsServer o cred sock) :: IO (Either SomeException (Either String (Tls.Context, ByteString)))
     secureTls r
@@ -444,6 +483,14 @@ secureInitiator b sock = case b of
       Right (sess, h) -> do
         ch <- newChannel sess st
         pure (Right (Secured ch ChanEcs h (pure ())))
+  BindPlain -> do
+    let st = socketStream sock
+    hs <- plainInitiator st
+    case hs of
+      Left e -> pure (Left e)
+      Right h -> do
+        ch <- newClearChannel st
+        pure (Right (Secured ch ChanPlain h (pure ())))
   BindTls13 o -> do
     r <- try (Tls.tlsClient o sock) :: IO (Either SomeException (Either String (Tls.Context, ByteString)))
     case r of
@@ -496,8 +543,8 @@ serveConnectionOn serve peer sock = do
         _ -> hangUp
   where
     preAuth (Secured ch chan h bye) = do
-      cio <- makeConnIO ch sock bye
       conn <- newConn
+      cio <- makeConnIO peer conn chan ch sock bye
       writeIORef (connBinding conn) h
       writeIORef (connChannel conn) chan
       first <- responderFirstFrame peer chan h
@@ -518,7 +565,7 @@ serveConnectionOn serve peer sock = do
             -- In authenticate's place and refused before admission: the
             -- cause's code (§4.11 reaches authenticate), then drain and close.
             let (status, code) = preAdmissionRefusal (Right e)
-            refusePreAdmission cio (fromMaybe "" (salvageRequestId payload)) status code
+            refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
             pure (Just (conn, cio, False))
         _ -> dbg "no frame after the first frame" >> pure Nothing
     discardUntilEnd cio = do
@@ -559,6 +606,10 @@ data Dialed = Dialed
   , dRemote :: Remote
   , dGrant :: Maybe (Entity, [(ByteString, Entity)])
     -- ^ the responder's grant: the authenticate response's @result@ and @included@
+  , dAuthResponse :: Envelope
+    -- ^ the accepted authenticate response (§3a: signed, naming the request)
+  , dAuthRequest :: ByteString
+    -- ^ the content hash of the authenticate EXECUTE it answered
   }
 
 -- | Dial @host:port@ as the initiator (§4.0, §4.1, §4.7). A dial names a peer;
@@ -577,6 +628,7 @@ parseDialAddress :: String -> Either String (Binding, String, Int)
 parseDialAddress a
   | "tls13://" `isPrefixOf` a = hostPort (BindTls13 Tls.defaultTlsOpts) (drop 8 a)
   | "ecs://" `isPrefixOf` a = hostPort BindEcs (drop 6 a)
+  | "plain://" `isPrefixOf` a = hostPort BindPlain (drop 8 a)
   | "://" `isInfixOf` a = Left ("unknown binding in " ++ show a)
   | otherwise = hostPort BindEcs a
   where
@@ -629,8 +681,8 @@ dialSessionVia b peer host port target = do
                   else authenticateAs sock ch chan h bye remote
         _ -> pure (Left "no first frame")
     authenticateAs sock ch chan h bye remote = do
-      cio <- makeConnIO ch sock bye
       conn <- newConn
+      cio <- makeConnIO peer conn chan ch sock bye
       writeIORef (connBinding conn) h
       writeIORef (connChannel conn) chan
       writeIORef (connRemote conn) (Just remote)
@@ -649,7 +701,7 @@ dialSessionVia b peer host port target = do
               -- §3.13 / close-out B C-2: the entry lives as long as its session —
               -- the initiator's is removed when the session ends, however it ends.
               _ <- forkIO (atomically (readTVar (ioEnded cio) >>= check) >> recordConnection peer conn session "" False)
-              pure (Right (Dialed conn (ConnIOHandle cio) remote ((\g -> (g, envIncluded env)) <$> result)))
+              pure (Right (Dialed conn (ConnIOHandle cio) remote ((\g -> (g, envIncluded env)) <$> result) env (entHash (envRoot auth))))
           | otherwise -> do
               beginClose cio
               pure (Left ("authenticate refused: " ++ show (uintField (envRoot env) "status")))

@@ -30,7 +30,8 @@ func handshakeAs(t *testing.T, signer Identity, authID string) (uint64, string, 
 	c := newSessConn()
 	fields := authFields(signer)
 	fields["peer_id"] = cbor.Text(authID)
-	out := authenticateOn(p, c, authEntity(fields), proofIncluded(signer, authID, "initiator", c.binding))
+	auth := authEntity(fields)
+	out := authenticateOn(p, c, auth, proofIncluded(signer, authID, "initiator", c.binding, auth.Hash))
 	code := ""
 	if out.status != 200 {
 		code, _ = out.result.Text("code")

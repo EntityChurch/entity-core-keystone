@@ -235,7 +235,14 @@ run() {
 #         bound row replaced by "none at boot" (C-2), (N1) 401 not_session_author
 #         -> 401 authentication_failed (C-14); GrantDispatchSpec's echo grant rows
 #         and Rev14Spec B1/B2/B4 onto the tree (echo no longer has a grant).
-FLOOR="${HS_TEST_FLOOR:-780}"
+#   833 = spike/plain (2026-10-15; branch only, never dev): +28 PlainSpec (K-2 both ends x 3
+#         bindings 6, plain exchange 5, §3a discards 6, CLOSE per binding 2, expires_at /
+#         once order 9), +2 ConnectOrderSpec K-2 rows, +3 Tls13Spec rows (the K-1 and
+#         loopback loops gain plain). Re-pointed, not added: SessionPeerSpec (A1) and the
+#         smoke's row 10 401 not_session_author -> 400 invalid_request (carried, no
+#         expiry); TypeRegistrySpec pins execute, execute/response and session-proof
+#         ahead of the corpus; LiveSpec's scripted remotes sign their responses (§3a).
+FLOOR="${HS_TEST_FLOOR:-833}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

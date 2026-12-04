@@ -309,3 +309,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   docs/` and read every added packet, whatever its date. An unchanged tip is the only "nothing new"
   that needs no listing. Candidate for a check that fails when a tracker's tip is behind and a packet
   was added since it.
+
+- **A `cc:` LINE DOES NOT MEAN NOTHING IS ASKED OF US — read the body for our name (2026-10-15).** py's
+  `ROUTING-2026-10-12-a-…-s-15-rule-3-was-inert-at-this-seat-until-the-gate-said-so` names keystone only in `cc:`,
+  and its body puts four questions to keystone by name (§3.1, §3.2, §5, §6). They sat unrowed for three days: the
+  py and rust watermarks had not moved since 2026-10-10, because every session scanned only arch and go, the two
+  seats that write `To:` us. **Mechanism:** the scan reads the header block, and the header is the sender's
+  routing, not a complete list of who is asked. **Enforcement point, until it is a tool:** on every scan,
+  `git show <tip>:<packet> | grep -n -i keystone` for each new packet, `cc:` included, and give every hit in the
+  body a row. Scan **every** tracker's counterpart each session, not only the ones expected to write `To:` us.
+  Candidate for a check: a tracker whose watermark date is older than the newest packet naming us anywhere.
+

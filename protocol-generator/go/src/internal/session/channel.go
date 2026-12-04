@@ -54,8 +54,9 @@ func (c *Conn) ChannelName() string { return ChannelECS }
 var _ Channel = (*Conn)(nil)
 
 // ParseAddress splits a dial address into the binding it names and host:port (spike
-// §4): "tls13://host:port" → tls13; "ecs://host:port" or a bare "host:port" → ecs. Any
-// other scheme is refused, never defaulted.
+// §4): "tls13://host:port" → tls13; "plain://host:port" → plain (SPIKE plain §2);
+// "ecs://host:port" or a bare "host:port" → ecs. Any other scheme is refused, never
+// defaulted, and a dial that fails on one binding is never retried on another.
 func ParseAddress(addr string) (channel, hostport string, ok bool) {
 	if i := strings.Index(addr, "://"); i >= 0 {
 		switch addr[:i] {
@@ -63,6 +64,8 @@ func ParseAddress(addr string) (channel, hostport string, ok bool) {
 			channel = ChannelTLS13
 		case ChannelECS:
 			channel = ChannelECS
+		case ChannelPlain:
+			channel = ChannelPlain
 		default:
 			return "", "", false
 		}

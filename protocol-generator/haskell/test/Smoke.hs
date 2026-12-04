@@ -376,13 +376,15 @@ main = withSocketsDo $ do
   rOther <- sendOverT (clHandle cl) (Envelope otherRoot [])
   assertEq "non-EXECUTE root → 400 invalid_request (a coded frame, not silence)" (400, Just "invalid_request") (statusOf rOther, codeOf rOther) >>= record
 
-  -- ── 10. §4.2a: a session carries only frames its peer authored ─────────────
+  -- ── 10. §4.2a (spike): a request the session's peer did not author is carried ──
   let stranger = either error id (identityOfSeed (BC.replicate 32 '\x33'))
   ridS <- nextReqId cl
   let sExec = makeExecuteTo (Just (idPeerId serverIdent)) ridS "system/tree" "get" getParams (Just typeRes) (idIdentityHash stranger) Nothing
       sSig = signEntity stranger sExec
   rS <- sendOverT handle (Envelope sExec [(idIdentityHash stranger, idPeerEntity stranger), (entHash sSig, sSig)])
-  assertEq "author ≠ the session's peer → 401 not_session_author" (401, Just "not_session_author") (statusOf rS, codeOf rS) >>= record
+  -- spike (carried-request DRAFT 2): not_session_author is deleted; a carried
+  -- request with no expires_at is 400 invalid_request
+  assertEq "author ≠ the session's peer, no expires_at → 400 invalid_request (carried)" (400, Just "invalid_request") (statusOf rS, codeOf rS) >>= record
   -- the audience is in the signed request (§3.2): another peer's → 400
   ridA <- nextReqId cl
   mcapA <- readIORef capRef

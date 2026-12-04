@@ -162,6 +162,7 @@ test-suite conformance
     SessionPeerSpec
     LiveSessionSpec
     Tls13Spec
+    PlainSpec
   -- TEST ONLY: the session with EC_TEST_SEEDS, every name renamed ec_* -> ects_*,
   -- for the known-answer replay. Never linked into the library or the host.
   c-sources:        test/cbits/ec_session_seeded.c
@@ -212,6 +213,7 @@ executable host
     , text
     , network
     , crypton
+    , time
     , entity-core-protocol-haskell
   ghc-options: -threaded -rtsopts -with-rtsopts=-N
 

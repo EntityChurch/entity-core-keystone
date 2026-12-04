@@ -33,13 +33,16 @@ var floorTypeHashes = map[string]string{
 	// the re-pin. Their pre-0.8.3.26 corpus values were 659b8253…46b8 (authenticate)
 	// and 5c107209…0620 (hello). SPIKE tls13, K-1: session-proof + `channel`
 	// (primitive/string, required); at 0.8.3.26, without it, this peer rendered
-	// f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79.
+	// f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79. SPIKE plain:
+	// session-proof + K-2 `declarations` (system/hash, required; with K-1 alone
+	// 1a0de0f4…1b0); execute + `expires_at`, `once` (both optional; was 71dd3207…da77);
+	// execute/response + `request` (system/hash, optional; was abb33f58…eb5).
 	"system/protocol/connect/authenticate":  "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
 	"system/protocol/connect/hello":         "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
-	"system/protocol/connect/session-proof": "1a0de0f4e22337d712cd9f7f48ae9dc9188cf0e2ba565f37b5ed71d67e54a1b0",
+	"system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
 	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
-	"system/protocol/execute":               "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77",
-	"system/protocol/execute/response":      "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5",
+	"system/protocol/execute":               "19c7f122be129e60923149a94465ab4533e8be72d8cb66a38f175850af1a4ed3",
+	"system/protocol/execute/response":      "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
 	"system/protocol/resource-target":       "dcbda85691f9fe9c85421068f4697894169c6f1419da340093d6e2cd6d213ebe",
 	"system/capability/grant":               "fbfe941a08e468872bdb6fa88cd546dffca04381f3e2b87b4b101b3585f3a4f3",
 	"system/capability/grant-entry":         "2589e2924c1690352c431d426799f0207ab7a61116a7360cae441fd7e85aa86e",

@@ -22,6 +22,13 @@ module EntityCore.Peer
     -- * the session (§4.0–§4.7, 0.8.3.26)
   , ChannelKind (..)
   , channelName
+  , chanSecure
+    -- * §3a every response signed (spike: carried-request DRAFT 2)
+  , signResponsesRef
+  , verifyResponsesRef
+  , signResponseEnv
+  , responseAcceptable
+  , withFields
   , responderFirstFrame
   , verifyResponderFrame
   , initiatorAuthenticate
@@ -71,6 +78,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64)
+import System.IO.Unsafe (unsafePerformIO)
 
 import EntityCore.Capability
   ( ReqVerdict (..)
@@ -193,12 +201,72 @@ nextSessionId p = atomically $ do
 -- §4; spike K-1). The session proof names it in @channel@, and each end compares
 -- that with the binding the session actually runs: a proof made for one binding
 -- does not verify on another, whatever its @binding@ bytes.
-data ChannelKind = ChanEcs | ChanTls13 deriving (Eq, Show)
+data ChannelKind = ChanEcs | ChanTls13 | ChanPlain deriving (Eq, Show)
 
 -- | The proof's @channel@ value.
 channelName :: ChannelKind -> Text
 channelName ChanEcs = "ecs"
 channelName ChanTls13 = "tls13"
+channelName ChanPlain = "plain"
+
+-- | Is the binding a SECURE one (channel DRAFT 3 §3: C-1 to C-4 as well as C-0 and
+-- C-5)? The core reads this in exactly three places: whether an authored request
+-- on its author's session needs @expires_at@ (carried-request §4.2a), what a
+-- received @CLOSE@ proves, and P-2/P-3/P-5.
+chanSecure :: ChannelKind -> Bool
+chanSecure ChanPlain = False
+chanSecure _ = True
+
+-- ── §3a (spike: carried-request DRAFT 2) ─────────────────────────────────────
+
+-- | Bench toggles only (spike §3): @-sign-responses=false@ / @-verify-responses=false@.
+-- Never off in a conformance run.
+{-# NOINLINE signResponsesRef #-}
+signResponsesRef :: IORef Bool
+signResponsesRef = unsafePerformIO (newIORef True)
+
+{-# NOINLINE verifyResponsesRef #-}
+verifyResponsesRef :: IORef Bool
+verifyResponsesRef = unsafePerformIO (newIORef True)
+
+-- | An entity with extra @data@ members (the encoder sorts the keys).
+withFields :: Entity -> [(Value, Value)] -> Entity
+withFields e extra = case entData e of
+  VMap kvs -> makeEntity (entType e) (VMap (kvs ++ extra))
+  _ -> e
+
+-- | §3a: every EXECUTE_RESPONSE carries @request@ (the content hash of the EXECUTE
+-- it answers; absent only on §4.11's uncorrelated refusal, or on a pre-admission
+-- refusal whose frame never became an entity) and is signed by its responder: a
+-- @system/signature@ over the response root's content hash, in @included@.
+signResponseEnv :: Peer -> Maybe ByteString -> Envelope -> IO Envelope
+signResponseEnv p mreq (Envelope root inc) = do
+  let root' = maybe root (\h -> withFields root [(VText "request", VBytes h)]) mreq
+  sign <- readIORef signResponsesRef
+  pure $
+    if sign
+      then let sgn = signEntity (peerIdentity p) root' in Envelope root' (inc ++ [(entHash sgn, sgn)])
+      else Envelope root' inc
+
+-- | §3a, the caller's test: the response names a request (@request@ present —
+-- the caller then matches it against what it has outstanding) and carries a
+-- signature over its root by @responder@ that verifies. 'Left' says why it is
+-- discarded.
+responseAcceptable :: Entity -> Envelope -> IO (Either String ByteString)
+responseAcceptable responder env = do
+  verify <- readIORef verifyResponsesRef
+  let root = envRoot env
+      sigOk s =
+        entType s == "system/signature"
+          && bytesField s "target" == Just (entHash root)
+          && bytesField s "signer" == Just (entHash responder)
+          && verifySignature s responder
+  pure $ case bytesField root "request" of
+    Nothing -> Left "no request (uncorrelated: information only)"
+    Just h
+      | not verify -> Right h
+      | any (sigOk . snd) (envIncluded env) -> Right h
+      | otherwise -> Left "no valid responder signature"
 
 -- | Per-session state (§4.2: "Session state is per-session"). The binding @h@
 -- (§4.0) is set by the transport when the key exchange completes; the session's
@@ -522,7 +590,12 @@ outboundDispatch p conn uri operation params resource mcapability granterPeers c
       requestId <- nextOutRequestId conn
       mremote <- readIORef (connRemote conn)
       -- §3.2: the audience is the session's peer — the one this request is for.
-      let exec = makeExecuteTo (remotePeerId <$> mremote) requestId uri operation params resource (idIdentityHash (peerIdentity p)) (entHash <$> mcapability)
+      chanK <- readIORef (connChannel conn)
+      t <- nowMs
+      -- Spike (carried-request DRAFT 2 §3): on a binding that is not secure every
+      -- authored request is carried, so it carries its author's expiry.
+      let exec0 = makeExecuteTo (remotePeerId <$> mremote) requestId uri operation params resource (idIdentityHash (peerIdentity p)) (entHash <$> mcapability)
+          exec = if chanSecure chanK then exec0 else withFields exec0 [(VText "expires_at", VUInt (t + 60000))]
           execSig = signEntity (peerIdentity p) exec
           credCarried = case mcapability of
             Nothing -> []
@@ -677,6 +750,9 @@ connectHandler p conn exec included = do
             , textField pr "peer_id" == Just claimed
             , maybe False (\b -> not (BS.null binding) && b == binding) (bytesField pr "binding")
             , textField pr "channel" == Just (channelName chan)
+              -- K-2: declarations = the content hash of THIS authenticate's
+              -- params (recomputed); absent is a failed proof (spike §1)
+            , bytesField pr "declarations" == Just (entHash (makeEntity (entType auth) (entData auth)))
             ]
       if null proofs then Left (errOc 401 "authentication_failed") else Right ()
       -- §4.6 step 2, proof of possession: a signature whose target is the proof's
@@ -709,8 +785,8 @@ mintGrantFor p remotePeer remotePid = do
 
 -- | This peer's session proof (§4.6) over the binding @h@ on the channel @chan@
 -- (K-1), and its signature.
-sessionProof :: Peer -> Text -> ChannelKind -> ByteString -> (Entity, Entity)
-sessionProof p role chan binding =
+sessionProof :: Peer -> Text -> ChannelKind -> ByteString -> ByteString -> (Entity, Entity)
+sessionProof p role chan declarations binding =
   let proof =
         makeEntity
           "system/protocol/connect/session-proof"
@@ -719,6 +795,7 @@ sessionProof p role chan binding =
               , (VText "peer_id", VText (peerLocal p))
               , (VText "binding", VBytes binding)
               , (VText "channel", VText (channelName chan))
+              , (VText "declarations", VBytes declarations) -- K-2
               ]
           )
    in (proof, signEntity (peerIdentity p) proof)
@@ -742,7 +819,7 @@ responderFirstFrame p chan binding = do
               , (VText "skew_ms", VUInt Cap.skewS)
               ]
           )
-      (proof, sgn) = sessionProof p "responder" chan binding
+      (proof, sgn) = sessionProof p "responder" chan (entHash hello) binding
   pure
     ( Envelope
         hello
@@ -782,6 +859,9 @@ verifyResponderFrame chan binding dialed env = do
   req "proof role is not responder" (textField proof "role" == Just "responder")
   req "proof binding is not this session's h" (bytesField proof "binding" == Just binding)
   req "proof channel is not this session's binding" (textField proof "channel" == Just (channelName chan))
+  -- (5′) K-2: declarations = the content hash of the hello it arrived with
+  -- (recomputed); absent fails too (spike §1)
+  req "proof declarations are not this hello's hash" (bytesField proof "declarations" == Just (entHash (makeEntity (entType root) (entData root))))
   -- (6) a signature by that system/peer over the proof, verifying against its key
   let sigOk s =
         entType s == "system/signature"
@@ -828,7 +908,7 @@ initiatorAuthenticate p chan binding remote requestId = do
               , (VText "grant", entityToCbor grant)
               ]
           )
-      (proof, sgn) = sessionProof p "initiator" chan binding
+      (proof, sgn) = sessionProof p "initiator" chan (entHash auth) binding
       exec = makeConnectExecute requestId "authenticate" auth
   pure
     ( Envelope
@@ -2306,6 +2386,18 @@ dispatch p conn env = do
             let addrPath = canonicalize (peerLocal p) (normalizeUri uri)
                 author = bytesField exec "author"
             mremote <- readIORef (connRemote conn)
+            chanK <- readIORef (connChannel conn)
+            -- Spike (carried-request DRAFT 2 §3, §4.2b): `expires_at` and `once`.
+            -- A request is CARRIED when its author is not the session's peer, or
+            -- when it is authored at all on a binding that is not secure (`plain`):
+            -- the channel cannot protect it, so it protects itself.
+            let onceF = field exec "once"
+                onceSet = onceF == Just (VBool True)
+                expF = field exec "expires_at"
+                expAt = uintField exec "expires_at"
+                carried = isJust author && (author /= (remoteIdentity <$> mremote) || not (chanSecure chanK))
+                expired = maybe False (\e -> t >= e + Cap.skewS) expAt
+                isBoolV v = case v of VBool _ -> True; _ -> False
             if not (Cap.validateAbsolutePath addrPath)
               then pure (errMsg 400 "invalid_path" uri)
               else if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
@@ -2318,17 +2410,28 @@ dispatch p conn env = do
               -- session be valid at any peer (the fail-closed reading).
               else if (isJust author || isJust (field exec "audience")) && textField exec "audience" /= Just (peerLocal p)
               then pure (errMsg 400 "invalid_request" "audience is not this peer")
+              -- Spike §4 step 1, the structural refusals: a mistyped `once` or
+              -- `expires_at`; `once` with no author (it has no key, O-7) or no
+              -- expiry; a carried request with no expiry.
+              else if maybe False (not . isBoolV) onceF || (isJust expF && isNothing expAt)
+              then pure (errMsg 400 "invalid_request" "once / expires_at of the wrong type")
+              else if onceSet && isNothing author
+              then pure (errMsg 400 "invalid_request" "once on an EXECUTE with no author")
+              else if onceSet && isNothing expAt
+              then pure (errMsg 400 "invalid_request" "once with no expires_at")
+              else if carried && isNothing expAt
+              then pure (errMsg 400 "invalid_request" "a carried request carries expires_at")
               -- Close-out B, C-14: a non-connect EXECUTE with NO `author` is
               -- 401 authentication_failed — §5.2's signature step is what an
               -- absent author fails (this arm is never connect). Superseded: it
               -- was not_session_author under §4.2a's reading until C-14.
               else if isNothing author
               then pure (errOc 401 "authentication_failed")
-              -- §4.2a 0.8.3.26 [MUST]: an `author` present but not the session's
-              -- peer is 401 not_session_author, after the address gate and before
-              -- the signature check.
-              else if author /= (remoteIdentity <$> mremote)
-              then pure (errOc 401 "not_session_author")
+              -- Spike (carried-request DRAFT 2 §3): 0.8.3.26 §4.2a's 401
+              -- not_session_author is DELETED. An authored EXECUTE is verified on
+              -- its own author, capability, audience and signature, whoever sent it,
+              -- and runs under its own capability only (verify_request's
+              -- grantee == author already refuses a carrier's grant).
               else do
                 let ctx =
                       Cap.VCtx
@@ -2395,6 +2498,11 @@ dispatch p conn env = do
                                     -- permission_denied, never 501.
                                     _ -> validateOwnGrant p t resolve revoked pattern >>= \case
                                      Left code -> pure (errOc 403 code)
+                                     -- Spike §4 step 5: this peer does not offer
+                                     -- `once` (§4.2b item 2), so it refuses it — after
+                                     -- authorization, since 0.8.3.26 emits a 501
+                                     -- only after check_permission.
+                                     Right _ | onceSet -> pure (errOc 501 "once_unsupported")
                                      Right ownGrant -> case stripLocal p pattern of
                                      -- §6.3 needs the OWNING handler's pattern and the
                                      -- caller's capability; both were just computed here,
@@ -2420,8 +2528,12 @@ dispatch p conn env = do
                 case verifyRequest ctx resolve env of
                   ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
-                  ReqAuthzDeny -> pure (errOc 403 "capability_denied")
                   ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
+                  -- Spike §4 step 3: the author's deadline, after the signature
+                  -- and before the capability check (§5.5's predicate: expired at
+                  -- or past expires_at + S).
+                  _ | expired -> pure (errOc 403 "request_expired")
+                  ReqAuthzDeny -> pure (errOc 403 "capability_denied")
                   ReqAllow -> authorized Nothing
                   ReqAllowRevoked code -> authorized (Just code)
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)

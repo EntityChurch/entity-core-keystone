@@ -2,7 +2,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The session layer (§4.0, core 0.8.3.26): every connection begins with a key
--- exchange and nothing crosses it in the clear. There is no plaintext mode.
+-- exchange and nothing crosses it in the clear. (Spike/plain: channel DRAFT 3 §4.4
+-- registers @plain@, which carries the same transport messages in the clear; its
+-- exchange is at the end of this module, and it is only ever chosen by address.)
 --
 -- The suite is @Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256@. Its primitives and
 -- the Noise state machine are the codec C-ABI's session
@@ -60,9 +62,17 @@ module EntityCore.Session
   , sendFrameBytes
   , sendCloseMsg
   , closeSent
+    -- * the @plain@ binding (spike: channel proposal DRAFT 3 §4.4)
+  , plainLabel
+  , plainBindingValue
+  , plainInitiator
+  , plainResponder
   ) where
 
 import Control.Concurrent.MVar
+import Crypto.Hash (Digest, SHA256, hash)
+import Crypto.Random (getRandomBytes)
+import qualified Data.ByteArray as BA
 import Control.Exception (SomeException, try)
 import Control.Monad (foldM)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
@@ -617,3 +627,49 @@ sendCloseMsg ch = modifyMVar_ (cWrite ch) $ \closed ->
 
 closeSent :: Channel -> IO Bool
 closeSent ch = readMVar (cWrite ch)
+
+-- ── the @plain@ binding (spike: channel proposal DRAFT 3 §4.4) ───────────────
+
+-- | @plain@'s exchange gives no confidentiality and no integrity: it carries the
+-- transport messages in the clear ('newClearChannel') and contributes only C-0,
+-- a fresh binding value both ends computed from both ends' randomness:
+--
+-- @
+-- initiator → "ECP" 0x01 ‖ r_i     (36 bytes)
+-- responder → 0x00 ‖ r_r           (33 bytes)
+-- binding   = SHA-256("entity-core-plain/1" ‖ r_i ‖ r_r)
+-- @
+plainLabel :: ByteString
+plainLabel = BS.pack (map (fromIntegral . fromEnum) "entity-core-plain/1")
+
+plainBindingValue :: ByteString -> ByteString -> ByteString
+plainBindingValue ri rr = BA.convert (hash (plainLabel <> ri <> rr) :: Digest SHA256)
+
+plainPrefix :: ByteString
+plainPrefix = BS.pack [0x45, 0x43, 0x50, 0x01] -- "ECP" 0x01
+
+-- | The initiator's side: send @"ECP" 0x01 ‖ r_i@, take @0x00 ‖ r_r@. Anything
+-- else (or an end) is a failure; a responder that does not accept @plain@ closes
+-- with no byte.
+plainInitiator :: Stream -> IO (Either String ByteString)
+plainInitiator st = do
+  ri <- getRandomBytes 32
+  stSend st (plainPrefix <> ri)
+  m <- stRecv st 33
+  pure $ case m of
+    Just b | BS.head b == 0x00 -> Right (plainBindingValue ri (BS.drop 1 b))
+    Just _ -> Left "plain: responder answered something other than 0x00"
+    Nothing -> Left "plain: responder closed (it does not accept plain)"
+
+-- | The responder's side: read all 36 bytes before sending anything; a wrong
+-- prefix, a version other than @0x01@ or a short read closes with NO byte.
+plainResponder :: Stream -> IO (Either String ByteString)
+plainResponder st = do
+  m <- stRecv st 36
+  case m of
+    Just b | BS.take 4 b == plainPrefix -> do
+      rr <- getRandomBytes 32
+      stSend st (BS.singleton 0x00 <> rr)
+      pure (Right (plainBindingValue (BS.drop 4 b) rr))
+    Just _ -> pure (Left "plain: not \"ECP\" 0x01")
+    Nothing -> pure (Left "plain: short read")

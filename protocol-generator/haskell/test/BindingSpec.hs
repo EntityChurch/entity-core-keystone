@@ -79,7 +79,7 @@ handshakeWith h proofPid authPid = do
       proof =
         makeEntity
           "system/protocol/connect/session-proof"
-          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText proofPid), (VText "binding", VBytes testBinding), (VText "channel", VText "ecs")])
+          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText proofPid), (VText "binding", VBytes testBinding), (VText "channel", VText "ecs"), (VText "declarations", VBytes (entHash auth))])
   connect h "authenticate" auth [proof, signEntity cl proof]
 
 handshakeAs :: H -> Text -> IO (Int, Maybe Text, Maybe Envelope)

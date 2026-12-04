@@ -36,12 +36,6 @@ func firstFrameWith(p *Peer, h []byte, editHello, editProof func(map[string]cbor
 		"binding": cbor.Bytes(h),
 		"channel": cbor.Text(session.ChannelECS),
 	}
-	if editHello != nil {
-		editHello(hello)
-	}
-	if editProof != nil {
-		editProof(proof)
-	}
 	mk := func(typ string, m map[string]cbor.Value) Entity {
 		var ps []cbor.Pair
 		for k, v := range m {
@@ -49,8 +43,16 @@ func firstFrameWith(p *Peer, h []byte, editHello, editProof func(map[string]cbor
 		}
 		return mustEntity(typ, cbor.NewMap(ps...))
 	}
+	if editHello != nil {
+		editHello(hello)
+	}
+	he := mk("system/protocol/connect/hello", hello)
+	proof["declarations"] = cbor.Bytes(he.Hash) // K-2 (SPIKE plain §1)
+	if editProof != nil {
+		editProof(proof)
+	}
 	pr := mk("system/protocol/connect/session-proof", proof)
-	return NewEnvelope(mk("system/protocol/connect/hello", hello), p.identity.PeerEntity(), pr, p.identity.SignEntity(pr))
+	return NewEnvelope(he, p.identity.PeerEntity(), pr, p.identity.SignEntity(pr))
 }
 
 func TestFirstFrameChecks(t *testing.T) {
@@ -123,6 +125,16 @@ func TestFirstFrameChecks(t *testing.T) {
 			for _, x := range firstFrameWith(p, h, nil, set("binding", cbor.Bytes(randomBytes(32)))).Included {
 				e.Included.Add(x)
 			}
+			return e
+		}, ""},
+		// K-2 (SPIKE plain §1): the proof covers the hello it arrived with.
+		// (5) a proof WITHOUT declarations is accepted on ecs until the fold: TestFoldTriggerProof.
+		{"(5) K-2 proof covers another hello", func() Envelope {
+			return firstFrameWith(p, h, nil, set("declarations", cbor.Bytes(randomBytes(33))))
+		}, ""},
+		{"(5) K-2 hello altered after its proof", func() Envelope {
+			e := good()
+			e.Root = firstFrameWith(p, h, set("protocols", strList("entity-core/1.0", "entity-core/9.9")), nil).Root
 			return e
 		}, ""},
 		{"(7) hello peer_id is another peer", func() Envelope { return firstFrameWith(p, h, set("peer_id", cbor.Text(other.PeerID())), nil) }, ""},

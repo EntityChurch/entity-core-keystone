@@ -238,6 +238,9 @@ allTypes =
       , ("peer_id", fref "system/peer-id")
       , ("binding", fref "primitive/bytes")
       , ("channel", fref "primitive/string")
+        -- spike K-2 (channel DRAFT 3): the content hash of the declaration entity
+        -- the proof is sent with (the hello root / the authenticate params)
+      , ("declarations", fref "system/hash")
       ]
   , def "system/protocol/error" `withFields`
       [ ("code", fref "primitive/string")
@@ -255,6 +258,10 @@ allTypes =
       , ("deliver_to", opt (fref "system/delivery-spec"))
       , ("deliver_token", opt (fref "system/hash"))
       , ("durability_request", opt (fref "system/durability-request"))
+        -- spike (carried-request DRAFT 2 §3, §4.2b): the author's deadline (ms
+        -- since the epoch) and at-most-once at the author's request
+      , ("expires_at", opt (fref "primitive/uint"))
+      , ("once", opt (fref "primitive/bool"))
       , ("resource", opt (fref "system/protocol/resource-target"))
       ]
   , def "system/protocol/execute/response" `withFields`
@@ -262,6 +269,10 @@ allTypes =
       , ("result", fref "core/entity")
       , ("status", fref "primitive/uint")
       , ("durability", opt (fref "system/durability-result"))
+        -- spike §3a (carried-request DRAFT 2): the content hash of the EXECUTE
+        -- answered. Optional in the TYPE because §4.11's uncorrelated refusal has
+        -- none; the rule requires it on every other response.
+      , ("request", opt (fref "system/hash"))
       ]
   , def "system/protocol/resource-target" `withFields`
       [ ("targets", farray spTreePath)

@@ -77,6 +77,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   Enforcement: `run-cohort-census.sh` derives `SESSION=1` from the tier (`SESSION_TIERS`, default
   `M1`), never from a global switch, and `check-set-gate.py` rejects a report run in the wrong mode
   as a check-set deviation.
+  **A run-s4.sh invoked BY HAND for an M1 peer needs `-e SESSION=1` too (2026-10-15).** Without it the
+  peer starts in its legacy mode, the encrypted oracle reads EOF on every handshake, and the run reports
+  ~37 checks with a wall of `connectivity` FAILs that look like a broken peer. Read the total before any
+  row: a session-mode core run at `03e8b27` is 862.
   **Two method notes, both of which cost time here.** (a) **A `.Declare("…")` grep is the wrong
   vocabulary** — `connectivity_conn_errors.go` is 774 new lines registering checks as `const name =
   "…"`, so a Declare-only scan reported **+4** where the truth was **+15**. Our own

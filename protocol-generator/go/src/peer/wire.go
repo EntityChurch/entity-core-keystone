@@ -212,6 +212,8 @@ type execOpts struct {
 	capability []byte
 	resource   cbor.Value
 	hasRes     bool
+	expiresAt  *uint64
+	once       bool
 }
 
 // execOpt configures an EXECUTE.
@@ -223,6 +225,12 @@ func withCapability(h []byte) execOpt { return func(o *execOpts) { o.capability 
 // withAudience names the peer the request is for (§3.2 0.8.3.26: required on every
 // EXECUTE that carries `author`; inside the signed entity).
 func withAudience(peerID string) execOpt { return func(o *execOpts) { o.audience = peerID } }
+// withExpiresAt is the author's signed deadline (SPIKE plain §4; carried-request DRAFT 2).
+func withExpiresAt(ms uint64) execOpt { return func(o *execOpts) { o.expiresAt = &ms } }
+
+// withOnce asks for at-most-once at the audience (carried-request DRAFT 2 §4.2b).
+func withOnce() execOpt { return func(o *execOpts) { o.once = true } }
+
 func withResource(r cbor.Value) execOpt {
 	return func(o *execOpts) { o.resource = r; o.hasRes = true }
 }
@@ -251,6 +259,12 @@ func MakeExecute(requestID, uri, operation string, params Entity, opts ...execOp
 	}
 	if o.hasRes {
 		pairs = append(pairs, cbor.Entry("resource", o.resource))
+	}
+	if o.expiresAt != nil {
+		pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(*o.expiresAt)))
+	}
+	if o.once {
+		pairs = append(pairs, cbor.Entry("once", cbor.Bool(true)))
 	}
 	return mustEntity("system/protocol/execute", cbor.NewMap(pairs...))
 }

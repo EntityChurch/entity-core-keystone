@@ -43,7 +43,7 @@ import EntityCore.Identity (Identity (..))
 import EntityCore.Model
 import EntityCore.Peer
 import EntityCore.SeedPolicy (SeedPolicy (..))
-import EntityCore.Session (Channel, PlainRead (..), initiatorHandshake, newChannel, newClearChannel, readPlain, releaseOps, responderHandshake, sendCloseMsg, sendFrameBytes, suiteName)
+import EntityCore.Session (Channel, PlainRead (..), initiatorHandshake, newChannel, newClearChannel, plainInitiator, plainResponder, readPlain, releaseOps, responderHandshake, sendCloseMsg, sendFrameBytes, suiteName)
 import qualified EntityCore.Tls13 as Tls
 import EntityCore.Transport
 import EntityCore.Wire (envelopeOfFrame, frameOfEnvelope, makeConnectExecute, parseFrameLength)
@@ -75,6 +75,7 @@ isLeftWith needle = either (needle `isInfixOf`) (const False)
 other :: ChannelKind -> ChannelKind
 other ChanEcs = ChanTls13
 other ChanTls13 = ChanEcs
+other ChanPlain = ChanEcs
 
 renew :: Text -> Envelope
 renew rid = Envelope (makeConnectExecute rid "renew" (makeEntity "primitive/any" (VMap []))) []
@@ -87,10 +88,12 @@ peerOf seed = createPeer seed SeedPolicyStandard False
 serveFor :: ChannelKind -> IO Serve
 serveFor ChanEcs = pure ServeEcs
 serveFor ChanTls13 = ServeTls13 Tls.defaultTlsOpts <$> Tls.newServerCred
+serveFor ChanPlain = pure ServePlain
 
 bindFor :: ChannelKind -> Binding
 bindFor ChanEcs = BindEcs
 bindFor ChanTls13 = BindTls13 Tls.defaultTlsOpts
+bindFor ChanPlain = BindPlain
 
 -- | A real peer listening on @serve@; @act@ gets its port.
 withListener :: Peer -> Serve -> (Int -> IO a) -> IO a
@@ -123,6 +126,12 @@ rawDial chan o port = do
       case hs of
         Left e -> pure (Left e)
         Right (s, h) -> (\ch -> Right (Hand ch h (pure ()) sock)) <$> newChannel s st
+    ChanPlain -> do
+      let st = socketStream sock
+      hs <- plainInitiator st
+      case hs of
+        Left e -> pure (Left e)
+        Right h -> (\ch -> Right (Hand ch h (pure ()) sock)) <$> newClearChannel st
     ChanTls13 -> do
       r <- Tls.tlsClient o sock
       case r of
@@ -141,6 +150,12 @@ rawAccept chan o ls = do
       case hs of
         Left e -> pure (Left e)
         Right (s, h) -> (\ch -> Right (Hand ch h (pure ()) sock)) <$> newChannel s st
+    ChanPlain -> do
+      let st = socketStream sock
+      hs <- plainResponder st
+      case hs of
+        Left e -> pure (Left e)
+        Right h -> (\ch -> Right (Hand ch h (pure ()) sock)) <$> newClearChannel st
     ChanTls13 -> do
       cred <- Tls.newServerCred
       r <- Tls.tlsServer o cred sock
@@ -183,7 +198,8 @@ scriptedResponder p chan proofChan ls andThen = do
           writeIORef (connBinding conn) (rH raw)
           writeIORef (connChannel conn) chan
           resp <- dispatch p conn auth
-          mapM_ (writeEnv (rCh raw)) resp
+          -- §3a (spike): every response is signed and names its request
+          mapM_ (\out -> signResponseEnv p (Just (entHash (envRoot auth))) out >>= writeEnv (rCh raw)) resp
           andThen raw
 
 spec :: Spec
@@ -210,7 +226,7 @@ spec = describe "spike tls13: the binding and K-1" $ do
             unit (verifyResponderFrame chan testBinding (Just (peerLocal (hPeer h))) wrong) `shouldSatisfy` isLeftWith "channel"
             unit (verifyResponderFrame chan testBinding (Just (peerLocal (hPeer h))) right) `shouldBe` Right ()
       )
-      [ChanEcs, ChanTls13]
+      [ChanEcs, ChanTls13, ChanPlain]
 
   describe "K-1 live, both ends, both bindings" $
     mapM_
@@ -236,7 +252,7 @@ spec = describe "spike tls13: the binding and K-1" $ do
               r <- dialSessionVia (bindFor chan) client "127.0.0.1" port (DialPeer (peerLocal server))
               unit r `shouldSatisfy` isLeftWith "channel"
       )
-      [ChanEcs, ChanTls13]
+      [ChanEcs, ChanTls13, ChanPlain]
 
   describe "loopback: handshake, authenticate, one request, a clean close" $
     mapM_
@@ -251,15 +267,16 @@ spec = describe "spike tls13: the binding and K-1" $ do
             (fst . answer <$> sendOver (dHandle d) (renew "r1")) `shouldReturn` 200
             closeSessionClean (dHandle d) `shouldReturn` True
       )
-      [ChanEcs, ChanTls13]
+      [ChanEcs, ChanTls13, ChanPlain]
 
   describe "the dial address names the binding" $
     it "(N1) tls13://, ecs:// and bare host:port; an unknown scheme is refused" $ do
-      let shape = fmap (\(b, h, p) -> (case b of BindEcs -> "ecs"; BindTls13 _ -> "tls13" :: String, h, p)) . parseDialAddress
+      let shape = fmap (\(b, h, p) -> (case b of BindEcs -> "ecs"; BindTls13 _ -> "tls13"; BindPlain -> "plain" :: String, h, p)) . parseDialAddress
       shape "tls13://127.0.0.1:7001" `shouldBe` Right ("tls13", "127.0.0.1", 7001)
       shape "ecs://h:1" `shouldBe` Right ("ecs", "h", 1)
       shape "localhost:9" `shouldBe` Right ("ecs", "localhost", 9)
       shape "tls13://[::1]:9" `shouldBe` Right ("tls13", "::1", 9)
+      shape "plain://127.0.0.1:9" `shouldBe` Right ("plain", "127.0.0.1", 9)
       either (const True) (const False) (shape "quic://h:1") `shouldBe` True
 
   describe "group: X25519MLKEM768 only" $ do

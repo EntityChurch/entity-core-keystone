@@ -62,16 +62,23 @@ func dialProbe(address string) int {
 		cc.Abort()
 		return fail("handshake: " + err.Error())
 	}
-	r, ok := cc.Renew()
+	// SPIKE plain: the handshake already checked K-1 and K-2 on the responder's proof
+	// (a mismatch fails it); the renew response must verify under §3a.
+	renew := cc.ConnectEnvelope("renew")
+	r, ok, _ := cc.SendWithin(renew, 10*time.Second)
 	if !ok {
 		cc.Abort()
-		return fail("renew: connection_broken")
+		return fail("renew: no verified response (connection_broken or recv_timeout)")
+	}
+	if !cc.ResponseVerifies(r, renew.Root.Hash) {
+		cc.Abort()
+		return fail("renew: the response does not verify (§3a)")
 	}
 	status := peer.ResponseStatus(r)
 	if !cc.CloseAndWait(peer.DrainDeadline + 5*time.Second) {
 		return fail("close: truncated (no CLOSE received)")
 	}
-	fmt.Printf("dial-probe: ok channel=%s responder=%s status=%d\n", cc.Channel(), cc.RemotePeerID(), status)
+	fmt.Printf("dial-probe: ok channel=%s responder=%s status=%d signed=yes\n", cc.Channel(), cc.RemotePeerID(), status)
 	return 0
 }
 
@@ -115,15 +122,35 @@ func main() {
 	seedHex := flag.String("seed", "", "hex 32-byte Ed25519 seed (additive override)")
 	openGrants := flag.Bool("debug-open-grants", false, "mint the degenerate [default -> *] seed")
 	validate := flag.Bool("validate", false, "bootstrap the §7a system/validate/* handlers")
-	channel := flag.String("channel", "ecs", "channel binding the listener serves: ecs | tls13")
+	channel := flag.String("channel", "ecs", "channel binding the listener serves: ecs | tls13 | plain (plain is the operator's opt-in; never a default)")
 	probe := flag.String("dial-probe", "", "one-shot client: dial ADDRESS, renew once, close, print one line")
+	check := flag.String("check", "", "SPIKE plain: one-shot client: run the layer A/S and draft rows against ADDRESS")
+	signResponses := flag.Bool("sign-responses", true, "BENCH ONLY: false sends responses without the §3a signature")
+	verifyResponses := flag.Bool("verify-responses", true, "BENCH ONLY: false accepts responses without verifying them (§3a)")
+	bench := flag.String("bench", "", "SPIKE plain: one-shot client: load ADDRESS and print one bench line")
+	benchOp := flag.String("op", "get", "-bench: get | list")
+	benchN := flag.Int("n", 10000, "-bench: requests")
+	benchC := flag.Int("c", 1, "-bench: concurrency")
+	benchSeed := flag.Int("bench-seed", 0, "server: seed a listing directory with this many children (-bench -op list)")
+	victim := flag.String("mitm-victim", "", "SPIKE plain: one-shot client: MODE,ADDRESS — the exchange a plain-mitm mode needs")
 	flag.Parse()
 
+	peer.SignResponses = *signResponses
+	peer.VerifyResponses = *verifyResponses
 	if *probe != "" {
 		os.Exit(dialProbe(*probe))
 	}
-	if *channel != "ecs" && *channel != "tls13" {
-		fmt.Fprintln(os.Stderr, "host: -channel must be ecs or tls13")
+	if *check != "" {
+		os.Exit(runCheck(*check))
+	}
+	if *bench != "" {
+		os.Exit(runBench(*bench, *benchOp, *benchN, *benchC))
+	}
+	if *victim != "" {
+		os.Exit(runVictim(*victim))
+	}
+	if *channel != "ecs" && *channel != "tls13" && *channel != "plain" {
+		fmt.Fprintln(os.Stderr, "host: -channel must be ecs, tls13 or plain")
 		os.Exit(2)
 	}
 
@@ -155,6 +182,12 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "host: bootstrap:", err)
 		os.Exit(1)
+	}
+	if *benchSeed > 0 {
+		if err := p.SeedBenchListing(*benchSeed); err != nil {
+			fmt.Fprintln(os.Stderr, "host: bench seed:", err)
+			os.Exit(1)
+		}
 	}
 	ln, err := p.ListenChannel(*port, *channel)
 	if err != nil {

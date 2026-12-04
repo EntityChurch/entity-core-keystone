@@ -22,6 +22,7 @@ import (
 // Identity is a peer's keypair plus its derived peer entity and identity hash.
 type Identity struct {
 	seed       []byte
+	priv       ed25519.PrivateKey // expanded once (SPIKE plain: every response is signed)
 	publicKey  []byte
 	peerID     string
 	peerEntity Entity
@@ -90,6 +91,7 @@ func MakeIdentity(seed []byte) (Identity, error) {
 	copy(s, seed)
 	return Identity{
 		seed:       s,
+		priv:       ed25519.NewKeyFromSeed(s),
 		publicKey:  pub,
 		peerID:     peerIDOfPublicKey(pub),
 		peerEntity: peerEntity,
@@ -113,7 +115,10 @@ func (id Identity) IdentityHash() []byte { return id.hash }
 // system/signature entity (§3.5): target = signed entity hash, signer = our
 // identity hash, signature = Ed25519 over the 33-byte content_hash.
 func (id Identity) SignEntity(target Entity) Entity {
-	priv := ed25519.NewKeyFromSeed(id.seed)
+	priv := id.priv
+	if priv == nil {
+		priv = ed25519.NewKeyFromSeed(id.seed)
+	}
 	sig := ed25519.Sign(priv, target.Hash)
 	return mustEntity("system/signature", cbor.NewMap(
 		cbor.Entry("target", cbor.Bytes(target.Hash)),

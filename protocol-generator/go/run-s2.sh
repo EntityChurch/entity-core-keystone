@@ -160,7 +160,17 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        without CLOSE is truncated, malformed messages, address naming) and five in
 #        peer/channel_binding_test.go (both-binding loopback, K-1 at the responder and
 #        at the initiator, truncation at the peer, one binding per listener).
-FLOOR="${GO_TEST_FLOOR:-288}"
+#  300 = SPIKE plain (branch spike/plain only): + five in internal/session/plain_test.go
+#        (loopback, binding value and messages; refusals close with no byte; truncation
+#        by CLOSE alone; malformed messages; address naming) and seven in
+#        peer/plain_test.go (three-binding loopback with parameters.channel; K-2 at the
+#        responder; every response signed and naming its request; the caller discards
+#        an unverified response; CLOSE proves not-admitted only on a secure binding;
+#        the carried request, expires_at and once; an ecs listener refuses "ECP").
+#        Inverted in place, not added: TestSessWhatASessionCarries (not_session_author
+#        → 400 carried-without-expiry / 403 the carrier's grant); TestFirstFrameChecks
+#        gains three K-2 rows.
+FLOOR="${GO_TEST_FLOOR:-300}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the
