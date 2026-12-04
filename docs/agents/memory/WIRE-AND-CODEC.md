@@ -690,3 +690,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `authenticate` structure tables now carry an envelope row (go `TestRfAuthenticateStructure`, haskell
   `ConnectOrderSpec (4)`/`(4g)`, lean `R-f′ (4)`, ocaml `m1_rules.ml`, swift `testAuthenticateStructure`),
   and `tools/channel-interop/run.sh` is what catches a shared-lineage mistake that no single suite can.
+
+- **DETERMINISTIC SIGNING DOES NOT MEAN ONE SIGNATURE. A uniqueness claim about a signature scheme is a claim
+  about VERIFICATION, and Ed25519 verification cannot see the nonce** (2026-10-22, F176). Arch's A DRAFT 2,
+  go's `TreeSet` comment and our own `-21-a` §4 all said "under Ed25519 exactly one entity verifies at a
+  pointer". RFC 8032 fixes `r = H(prefix ‖ M)` for the *signer*. The verifier checks `[S]B = R + [k]A` and accepts
+  any `r`, so **the keyholder** can mint as many valid signatures over one message as it likes (twenty lines with
+  `filippo.io/edwards25519`). A party **without** the key cannot, because strict Ed25519 is strongly unforgeable,
+  and that is the property security rests on. **Ask the question as "who can make a second one": a third
+  party, or the keyholder.** The two answers lead to different rules. The same review found the other half: a
+  `system/signature` is the one entity no signature covers, so every member, and the encoding itself, is free
+  unless the predicate pins it as *"the canonical encoding of exactly the four fields, in the home format"*.
+  **Enforcement point:** not a check yet. go's row `security.signature_slot_takes_only_the_signers_own_entity`
+  drives the third-party half on the wire. The keyholder half has no row by ruling (`[operator]`: the pointer
+  holds whichever admissible entity the peer put there). Evidence and runnable source: stewardship spike
+  2026-10-22 *the signature pointer under the math*. M1 owes the predicate when it builds the fold.

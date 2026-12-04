@@ -28,6 +28,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - WHEN A FINDING SAYS *NOBODY VALIDATES X*, THE FIX IS A RULE ABOUT WHO SUPPLIES X — AND DEMANDING A REFUSAL WHEN X IS WRONG PUTS BACK THE MECHANISM THE SAME REVISION JUST REMOVED
 - A RULE STATED AS ARITHMETIC GETS IMPLEMENTED AS ARITHMETIC — and a count that is a correct CONSEQUENCE can be a hole as a PRIMITIVE, including one that removes a protection already in place
 - A RECONSTRUCTED "BEFORE" THAT *BORROWS* FUNCTIONS FROM THE CURRENT TREE IS ONLY FAITHFUL IF THE BORROWED ONES DID NOT MOVE — AND THEY ARE NOT THE ONES A REVIEWER CHECKS
+- A CHECK A READER SKIPS BECAUSE THE WRITER GUARANTEED IT IS A CHECK EVERY READER SILENTLY DEPENDS ON — WHEN A FOLD CHANGES WHO WRITES, ASK WHO NEEDS IT LATER, WHO KEEPS IT AND FOR HOW LONG, BEFORE ANY NEW RULE
 - A PATH SWEEP'S FALSE NEGATIVE IS THE DIRECTORY AS A SEPARATE STRING — VERIFY THAT PATHS RESOLVE, NEVER THAT THE OLD STRING IS GONE
 - A RULE WITH TWO INDEPENDENT VARIABLES NEEDS A VECTOR AT THE CORNER — TWO CHECKS THAT EACH COVER ONE AXIS READ AS COVERAGE OF THE SURFACE, AND NEITHER CAN SEE THE INTERSECTION
 - AN AUDIT'S SUMMARY CAN CONTRADICT ITS OWN TABLE, AND THE SUMMARY IS THE PART THAT GETS RELAYED
@@ -760,3 +761,24 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   candidate before-run's red rows, or a probe row) and cited as such, or labelled *source read, unmeasured*. The
   before-run on a candidate is already the standard step at every re-pin, so the cost is that a packet routing a
   finding states the cohort split only where a row has driven it.
+
+- **A CHECK A READER SKIPS BECAUSE THE WRITER GUARANTEED IT IS A CHECK EVERY READER SILENTLY DEPENDS ON — WHEN A
+  FOLD CHANGES WHO WRITES, ASK WHO NEEDS IT LATER, WHO KEEPS IT AND FOR HOW LONG, BEFORE ANY NEW RULE.**
+  (2026-10-24, K-C-1, F178/F179; `research/stewardship/ANALYSIS-2026-10-24-signatures-what-is-signed-who-needs-it-later-and-for-how-long.md`.)
+  `0.8.0`'s dispatcher stored every carried signature at the path built from its own `target`, so
+  `EXTENSION-ATTESTATION` §4.0 never checked `target` — correctly, then. `0.8.3.26` changed who writes the pointer
+  (*carrying persists nothing*), the extensions were not swept, and from then on the only thing standing in for
+  the missing reader check was the core's later write rule. Proposal C removes that rule, and the reader becomes
+  a forgery path (F178). Meanwhile four signature rules in eleven days (`0.8.3.26` permanence, `0.8.3.30` write rule
+  and held slot, A DRAFTs 1–3) each answered a symptom of the unasked question — who needs a stored signature
+  later, who keeps it, for how long (F179) — and we reviewed each rule on its own text. **Mechanism:** a guarantee
+  placed in the writer is invisible at the reader; it is found only by tracing who writes the location, and the
+  trace has to be redone every time the set of writers changes. **This is the second occurrence, in a different
+  shape, of the 2026-10-13 candidate *"a simplification that deletes state moves a property rather than removing
+  it"*** — same fold (`0.8.3.26`), there the replay record, here the signature store — so it is eligible for
+  ratification under §3. **Do:** when a fold removes or moves stored state, (1) list every consumer of that state
+  across core *and* extensions with how it finds it and what it checks, and (2) write the lifecycle table (what,
+  who needs it later, who keeps it, how long) before reviewing any rule built on it. **Enforcement point: none yet
+  as a gate** — the stewardship analysis's §2 table and §3 consumer inventory are the shape; the gate would be a
+  review question at every fold that touches §6.5 or §3.5.
+
