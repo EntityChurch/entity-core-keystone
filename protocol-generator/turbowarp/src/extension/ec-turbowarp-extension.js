@@ -12,6 +12,16 @@
 
 import { createKernel, newSession, codec } from "./ec-core-browser.js";
 
+// debugFlag — an OPT-IN debug posture, read from `process.env` under node (the harnesses)
+// or from a page global in a browser. Until 2026-11-06 both extensions defaulted to
+// `debugOpenGrants: true, validate: true` (a browser has no `process`, so the env opt-out
+// could never fire): every connecting peer held `default -> *` and the standing
+// `dispatch-outbound` dialer was live (keystone handoff 2026-11-06 a). OFF unless asked.
+function debugFlag(name) {
+  if (typeof process !== "undefined" && process.env && process.env[name] === "1") return true;
+  return typeof globalThis !== "undefined" && globalThis[name] === true;
+}
+
 class EntityCoreExtension {
   constructor(runtime) {
     this.runtime = runtime;
@@ -49,7 +59,7 @@ class EntityCoreExtension {
   // ---- transport + delegated dispatch (mechanical) ----
   connect(args) {
     if (this.ws) return;
-    this.kernel = createKernel({ debugOpenGrants: true, validate: true });
+    this.kernel = createKernel({ debugOpenGrants: debugFlag("EC_DEBUG_OPEN_GRANTS"), validate: debugFlag("EC_VALIDATE") });
     this.state.peerId = this.kernel.identity.peerId;
     const url = args.URL;
     const ws = new WebSocket(url);

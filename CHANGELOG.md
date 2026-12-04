@@ -9,6 +9,16 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed in ways that can break an existing caller
 
+- **Four peers no longer give every connecting peer full authority by default.** forth and smalltalk minted a
+  wildcard capability (`default → *`) on every successful authenticate, whatever their flags said: forth's
+  `--debug-open-grants` was parsed and ignored, and smalltalk's `EC_PEER_OPEN_GRANTS` set a value nothing read.
+  turbowarp's two browser extensions ran with open grants and the conformance handlers always on, because the
+  opt-out read an environment variable a browser does not have. node-red's editor demo defaulted both on, and its
+  node enabled the conformance handlers unless told not to. All four now mint the §4.4 discovery floor unless open
+  grants are asked for explicitly (`--debug-open-grants`, `EC_PEER_OPEN_GRANTS=1`, or `EC_DEBUG_OPEN_GRANTS=1`), and
+  `EC_VALIDATE=1` turns the conformance handlers on. forth and smalltalk gain self-tests that pin the seed grant in
+  both postures. **A client that relied on the open default now receives `403`.** The conformance harnesses already
+  pass the flags explicitly, so their measurements do not change.
 - **Tier M1's five peers are built to the fifth draft of the signature amendment:**
   - **At a signature's storage path, no field of the entity is compared, not even its type.** An entity there counts
     as B's signature over H exactly when its bytes verify over H under B's key. A signature whose unsigned `signer`

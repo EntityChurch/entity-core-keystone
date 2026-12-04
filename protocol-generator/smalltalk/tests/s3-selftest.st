@@ -121,6 +121,20 @@ pend deliverReplyFor: 'req-A' root: replyRoot.
 check value: (recA isDone and: [ recB isDone not ])
 	value: '6.11: reply correlates to its OWN request_id record (no cross-talk)'.
 
+"── §4.4 seed grant: the discovery floor by default, default -> * only behind the flag.
+    Until 2026-11-06 openGrantsOn was read by nothing and every authenticate minted *. ──"
+[ | sp sw granteeH |
+  sp := EcPeer new.
+  sp bootstrapWithSeed: (ByteArray new: 32 withAll: 16r22).
+  granteeH := (EcIdentity fromSeed: (ByteArray new: 32 withAll: 16r33)) idHash.
+  sw := (sp mintSeedTokenFor: granteeH) asWireBytes asString.
+  check value: (sw includesSubstring: '/*/*') not value: 'seed: default is NOT open (no /*/*)'.
+  check value: ((sw includesSubstring: 'system/handler/*') and: [ sw includesSubstring: 'system/capability' ])
+	value: 'seed: default is the discovery floor'.
+  sp openGrants: true.
+  sw := (sp mintSeedTokenFor: granteeH) asWireBytes asString.
+  check value: (sw includesSubstring: '/*/*') value: 'seed: EC_PEER_OPEN_GRANTS=1 mints the open scope' ] value.
+
 out nextPut: Character lf; nextPutAll: 'SELFTEST '; print: pass; nextPut: $/; print: total; nextPut: Character lf.
 "exit non-zero on any failure: raise AFTER emitting the summary (the eval handler prints the
  doit''s value only on success, so print the summary to stdout ourselves, then raise)."

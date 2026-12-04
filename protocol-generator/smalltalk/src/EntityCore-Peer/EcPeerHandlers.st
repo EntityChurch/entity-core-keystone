@@ -189,21 +189,20 @@ ecPeer compile: 'handleAuthenticate: ctx
 	^ res'.
 
 "mintSeedTokenFor: — a root single-sig capability token (granter = us, grantee = the auth''d
- peer) granting the §4.4 open-grants floor (default -> * on handlers/operations/peers/
- resources). created_at is stamped so a delegated child never collides on content_hash with
- the seed (§5.1 revocation-cascade avoidance)."
+ peer) granting the §4.4 discovery floor, or the degenerate default -> * open scope only when
+ EC_PEER_OPEN_GRANTS=1 (--debug-open-grants). Until 2026-11-06 it minted the open scope
+ unconditionally and openGrantsOn was read by nothing (keystone handoff 2026-11-06 a).
+ created_at is stamped so a delegated child never collides on content_hash with the seed
+ (§5.1 revocation-cascade avoidance)."
 ecPeer compile: 'mintSeedTokenFor: aGranteeHash
-	| star grantEntry |
-	star := [ :field | field -> (EcVal map: { ''include'' -> (EcVal array: { EcVal text: ''*'' }) }) ].
-	grantEntry := EcVal map: {
-		(star value: ''handlers'').
-		(star value: ''operations'').
-		(star value: ''peers'').
-		''resources'' -> (EcVal map: { ''include'' -> (EcVal array: { EcVal text: ''*''. EcVal text: ''/*/*'' }) }) }.
+	| grants |
+	grants := self openGrantsOn
+		ifTrue: [ { self openGrantScope } ]
+		ifFalse: [ self discoveryFloorGrants ].
 	^ EcEntity type: ''system/capability/token'' data: (EcVal map: {
 		''grantee'' -> (EcVal bytes: aGranteeHash).
 		''granter'' -> (EcVal bytes: identity idHash).
-		''grants'' -> (EcVal array: { grantEntry }).
+		''grants'' -> (EcVal array: grants).
 		''created_at'' -> (EcVal uint: self nowMillis) })'.
 
 "nowMillis — wall-clock ms since the epoch (§2a handler-set timestamps)."

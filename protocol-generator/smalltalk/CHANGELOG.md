@@ -11,6 +11,11 @@ All notable changes to this peer. Spec-version tracked literally per the keyston
 
 ## [Unreleased]
 
+### Security — the default seed grant is the discovery floor (2026-11-06)
+- `EC_PEER_OPEN_GRANTS=1` now does what it says. `mintSeedTokenFor:` minted the open `default → *` scope
+  unconditionally and `openGrantsOn` was read by nothing. The default seed grant is the §4.4 discovery floor
+  (`discoveryFloorGrants`). `tests/s3-selftest.st` pins both postures.
+
 ### `0.8.2.25` → `0.8.2.31` sweep — §1.4's PD-2 outbound sub-dispatch gate
 
 Applied per `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md`, including its

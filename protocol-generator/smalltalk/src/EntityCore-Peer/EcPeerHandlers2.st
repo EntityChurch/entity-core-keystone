@@ -624,4 +624,20 @@ ecPeer compile: 'openGrantScope
 		''peers'' -> (EcVal map: { ''include'' -> (EcVal array: { EcVal text: ''*'' }) }).
 		''resources'' -> (EcVal map: { ''include'' -> (EcVal array: { EcVal text: ''*''. EcVal text: ''/*/*'' }) }) }'.
 
+"discoveryFloorGrants — the §4.4 discovery floor, byte-parity with Rexx _discovery_floor and
+ TypeScript SeedPolicy.discoveryFloor: tree get over system/type/* + system/handler/*, and
+ system/capability request with an empty resources scope."
+ecPeer compile: 'discoveryFloorGrants
+	| inc |
+	inc := [ :items | EcVal map: { ''include'' -> (EcVal array: (items collect: [ :t | EcVal text: t ])) } ].
+	^ {
+		EcVal map: {
+			''handlers'' -> (inc value: #(''system/tree'')).
+			''operations'' -> (inc value: #(''get'')).
+			''resources'' -> (inc value: #(''system/type/*'' ''system/handler/*'')) }.
+		EcVal map: {
+			''handlers'' -> (inc value: #(''system/capability'')).
+			''operations'' -> (inc value: #(''request'')).
+			''resources'' -> (inc value: #()) } }'.
+
 'EntityCore-Peer:EcPeer S4 handlers installed'

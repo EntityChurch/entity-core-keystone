@@ -208,10 +208,10 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   turn named cases red after an unplanted copy runs green. `rust` is the one peer brought up (certified,
   13/13 plants caught). `docs/spec/SPEC-KEYSTONE-PEER.md` v1.0 stays pinned until v2 is ratified.
 - **Peer startup convention: `--name NAME`** loads the peer's Ed25519 identity from
-  `~/.entity/peers/NAME/keypair` (entity-core PEM = base64 of a 32-byte seed) — persistent
-  identity + peer-manager interop. `--validate` enables the `system/validate/*` conformance
+  `~/.entity/peers/NAME/keypair` (entity-core PEM = base64 of a 32-byte seed) — persistent identity
+  + peer-manager interop. `--validate` enables the `system/validate/*` conformance
   handlers, **off by default** (`dispatch-outbound` is a standing dialer, never live in
-  production). `--debug-open-grants` is the degenerate seed policy `default→*`, deprecated.
+  production). `--debug-open-grants` = seed policy `default→*`, deprecated. Opt-in at all 46 (forth, smalltalk, turbowarp ignored it until 11-06).
 - **Origination-core probes are reference-peer-gated, and they run inside `run-s4.sh`.**
   ⛔ **The separate `run-origination-core.sh` axis is RETIRED — the script is deleted on all
   31 peers that had one and there is no shim.** It existed for 31 of 46 peers, so the three
@@ -267,13 +267,10 @@ their whole conformance scaffolding from it), `lifecycle/` (S1–S5 phase prompt
 
 **All-source-in-repo until stabilization** — generated source stays in
 `protocol-generator/<lang>/src/`; FFI outputs in `ffi-generator/<shape>/output/`. Migration
-to per-language sibling repos is deferred until the pipeline stabilizes / package-manager
-friction demands it / a community asks. (FFI impls are *named* as future repos so they lift
-out cleanly.)
+to per-language sibling repos waits for a stable pipeline, package-manager friction, or a community ask. (FFI impls are named as future repos.)
 
 The generator's phases are **loose LLM guidance, not a deterministic pipeline** — document
-process as plain prose (a README), don't formalize it into state machines / DAGs / rigid
-gates. Live status lives in each peer's `status/` + `research/stewardship/` session notes;
+process as plain prose (a README), never as state machines / DAGs / rigid gates. Live status lives in each peer's `status/` + `research/stewardship/` session notes;
 `CONFORMANCE-MATRIX.md` (repo root) is the adopter-facing per-peer/tier transparency
 contract — check it (not the dated STATUS narrative) first.
 

@@ -10,6 +10,11 @@ All notable changes to this peer. Spec-version tracked literally per the keyston
 
 ## [Unreleased]
 
+### Security — the default seed grant is the discovery floor (2026-11-06)
+- `--debug-open-grants` now does what it says. It was parsed and ignored, and every authenticate minted the open
+  `default → *` scope. The default seed grant is the §4.4 discovery floor, byte-for-byte the Rexx and TypeScript
+  peers' floor. `test/s3-selftest.fs` pins both postures.
+
 ### Changed — the `0.8.2.25 → 0.8.2.31` rules (§1.4 PD-2, the outbound sub-dispatch gate)
 - `system/validate/dispatch-outbound` is now gated before a locally-originated sub-dispatch
   leaves: `check_permission` over all four dimensions of the executing handler's **own** grant

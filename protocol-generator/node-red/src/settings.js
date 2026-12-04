@@ -44,7 +44,7 @@ module.exports = {
   entityCore: {
     port: process.env.EC_PORT ? Number(process.env.EC_PORT) : 7801,
     peerName: process.env.PEERNAME || "conformance",
-    validate: process.env.EC_VALIDATE !== "0",
+    validate: process.env.EC_VALIDATE === "1", // opt-in, like debugOpenGrants (2026-11-06; was on unless "0")
     // Conformance-host parity with the TS run-s4 (`host … --debug-open-grants`):
     // the degenerate default→* seed policy so capability checks don't 403 before
     // handlers run. Off in a production peer (standard §4.4 discovery-floor policy).

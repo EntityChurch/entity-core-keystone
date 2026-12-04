@@ -51,8 +51,11 @@ printf '%s\n%s\n%s\n' \
 
 cd "$NR"
 echo "Node-RED editor → http://localhost:${NR_ADMIN_PORT}   (peer protocol port ${EC_PORT})"
-# Editor ENABLED (NR_HEADLESS unset), admin UI on 0.0.0.0, debug-open-grants for a live demo.
-EC_VALIDATE=1 EC_DEBUG_OPEN_GRANTS="${EC_DEBUG_OPEN_GRANTS:-1}" \
+# Editor ENABLED (NR_HEADLESS unset), admin UI on 0.0.0.0. The peer runs the conformant
+# discovery-floor seed policy: open grants and the conformance handlers are OPT-IN
+# (EC_DEBUG_OPEN_GRANTS=1, EC_VALIDATE=1). Until 2026-11-06 this demo defaulted both on,
+# so every client that connected held `default -> *` (keystone handoff 2026-11-06 a).
+EC_VALIDATE="${EC_VALIDATE:-0}" EC_DEBUG_OPEN_GRANTS="${EC_DEBUG_OPEN_GRANTS:-0}" \
   EC_PORT="$EC_PORT" NR_ADMIN_PORT="$NR_ADMIN_PORT" NR_ADMIN_HOST=0.0.0.0 \
   PEERNAME="$PEERNAME" NR_LOG="${NR_LOG:-info}" \
   exec node_modules/.bin/node-red --userDir "$NR" --settings "$NR/settings.js" flows.json

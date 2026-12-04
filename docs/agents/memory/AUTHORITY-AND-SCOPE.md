@@ -99,8 +99,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   passed. It breaks for exactly one case: a cap whose granter is the *caller*, where a parent
   handler scope of `["*"]` canonicalizes to `/<thisPeer>/*` while the child's canonicalizes to
   `/<callerPeer>/…`, so a **universal parent grant cannot cover any child grant** and every request
-  presenting a delegated cap returns 403. Same trap on the §6.2 **mint-time** subset check, which
-  must stay on the local frame on BOTH sides (go and ocaml say so in a comment; swift did not).
+  presenting a delegated cap returns 403. The §6.2 **mint-time** subset check has the
+  same two-frame shape — see the ⛔ correction below; this sentence used to say it *"must stay on the
+  local frame on BOTH sides"*, and that was the defect.
   **This is A-PD-017's "bare-star is granter-local, never universal" reached from the frame side
   rather than the seed side** — the two are the same defect wearing different clothes. **Enforcement:
   `grep -n 'scopeSubset\|grantSubset' <peer>` and check that only the RESOURCES call receives the
@@ -120,11 +121,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
     foreign-granted bare `*` canonicalized to the VERIFIER's `/{local}/*` and falsely covered a leaf
     naming the verifier's namespace — §5.5a names this exact failure ("canon-against-wrong-frame")
     and pins three vectors at it.
-  - **The §6.2 MINT-TIME subset takes LOCAL on BOTH sides**, because that mint is self-issued and
-    the granter is this peer on both. `sql`'s first cut read the parent side through the
-    granter-framed CTE and **denied the CAP-5 probe outright**: the presented cap's
-    `resources: ["*"]` canonicalized to `/{caller}/*` while the identical requested pattern
-    canonicalized to `/{local}/*`.
+  - **⛔ CORRECTED 2026-11-06 — the §6.2 MINT-TIME subset takes TWO frames: the minted grant in the
+    local frame, the presented capability in ITS GRANTER's frame** (canon(new, P) ⊆ canon(L,
+    granter(L)); handlers and the `peers` default stay local). **This bullet used to say "LOCAL on
+    BOTH sides, because that mint is self-issued"** — true of the minted token's granter, false of
+    the presented leaf's. Its evidence was `sql`'s granter-framed first cut "denying the CAP-5
+    probe outright"; **that probe (go's `request_mint_temporal_ceiling`) presents a client-granted
+    `*` and asks for `*`, so 403 was the RIGHT answer and the oracle row is wrong** (F211, G-K46-1).
+    We ratified an oracle reading into a rule and all 46 peers followed it: driven at go M1, a
+    caller holding `/X/data/*` was minted `/P/data/*` by `request`, `configure` and `register`
+    (arch's X-12). **The lesson that generalizes: when a frame-correct peer fails an oracle row,
+    read the row's input in both frames before "fixing" the peer — oracle-plus-cohort agreement is
+    cohort-consistent, not correct.** Enforcement: owed — `AUTHZ-MINT-FOREIGN-GRANTER-SUBSET-1`
+    (G-K46-2) plus a plant restoring the local-both read; until then this is prose.
   So the failure modes are mirror images — over-applying the frame REFUSES legitimate delegated
   caps, under-applying it ADMITS illegitimate ones — and a peer can have one without the other.
   Check both call sites, not just the one the grep lands on first.

@@ -31,6 +31,16 @@ import { isSupportedKeyType, isHandshakeSupportedKeyType, keyAlgorithmByName } f
 import { SUPPORTED_HASH_FORMAT_NAMES } from "../../../typescript/dist/src/codec/hash-formats.js";
 import { EntityCodecError } from "../../../typescript/dist/src/errors.js";
 
+// debugFlag — an OPT-IN debug posture, read from `process.env` under node (the harnesses)
+// or from a page global in a browser. Until 2026-11-06 both extensions defaulted to
+// `debugOpenGrants: true, validate: true` (a browser has no `process`, so the env opt-out
+// could never fire): every connecting peer held `default -> *` and the standing
+// `dispatch-outbound` dialer was live (keystone handoff 2026-11-06 a). OFF unless asked.
+function debugFlag(name) {
+  if (typeof process !== "undefined" && process.env && process.env[name] === "1") return true;
+  return typeof globalThis !== "undefined" && globalThis[name] === true;
+}
+
 const { Envelope, Execute, ExecuteResponse, Entity, Ecf, TypeNames } = codec;
 
 class EntityCoreUtils {
@@ -175,21 +185,10 @@ class EntityCoreUtils {
   // ================= transport (JS: socket + framing) =================
   connect(args) {
     if (this.ws) return;
-    // `debugOpenGrants` IS READ FROM THE ENVIRONMENT RATHER THAN HARDCODED, and that is a
-    // MEASURABILITY fix, not a feature — the same one `harness/ec-peer-node.js` already
-    // carries, and for the same reason. It was a hardcoded `true` here, so the grant
-    // configuration the block peer runs under was invisible to every instrument: an
-    // arc-probe family that makes exactly one edit to a peer (remove that flag) and
-    // REFUSES to run a peer that does not carry it cannot reach a boolean frozen in
-    // source, and the gap then reads as a property of the substrate.
-    //
-    // It stays ON BY DEFAULT so the launched configuration is byte-for-byte what every
-    // measurement so far was taken under; `EC_DEBUG_OPEN_GRANTS=0` now removes it. Note
-    // this is the SEED POLICY (what a CALLER's capability covers) and not the handler's
-    // own grant — §1.4's PD-2 gate reads the latter, so it discriminates either way.
-    const openGrants =
-      typeof process !== "undefined" && process.env && process.env.EC_DEBUG_OPEN_GRANTS === "0" ? false : true;
-    this.kernel = createKernel({ debugOpenGrants: openGrants, validate: true });
+    // The seed policy and the conformance handlers are OPT-IN (EC_DEBUG_OPEN_GRANTS=1,
+    // EC_VALIDATE=1): see debugFlag. Harnesses that measure under them say so explicitly
+    // (run-blocks.mjs sets both before importing this file).
+    this.kernel = createKernel({ debugOpenGrants: debugFlag("EC_DEBUG_OPEN_GRANTS"), validate: debugFlag("EC_VALIDATE") });
     const ws = new WebSocket(args.URL);
     ws.binaryType = "arraybuffer";
     this.ws = ws;

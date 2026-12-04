@@ -83,7 +83,7 @@ create path-buf 512 allot
     2dup s" --name"     str= if 2drop next-arg opt-name swap dup opt-name-len ! move else
     2dup s" --seed"     str= if 2drop next-arg opt-seed-hex 2! else
     2dup s" --validate" str= if 2drop 1 opt-validate ! else
-    2dup s" --debug-open-grants" str= if 2drop else
+    2dup s" --debug-open-grants" str= if 2drop 1 open-grants? ! else
       2drop                          \ unknown flag: ignore (S3 is permissive)
     then then then then then
   repeat 2drop ;

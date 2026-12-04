@@ -19,6 +19,10 @@ globalThis.WebSocket = WebSocket; // the extension's connect() uses the global
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TW = join(__dirname, "..");
 
+// The extension's debug postures are opt-in (ec-utils-extension.js debugFlag); this harness
+// measures under both, so it says so here rather than relying on a default.
+process.env.EC_DEBUG_OPEN_GRANTS ??= "1";
+process.env.EC_VALIDATE ??= "1";
 await import(join(TW, "extension/ec-utils-extension.js")); // side-effect: globalThis.EntityCoreUtils
 const EntityCoreUtils = globalThis.EntityCoreUtils;
 

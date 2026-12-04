@@ -4,6 +4,11 @@ Versions track peer maturity, not the spec (spec surface: entity-core v0.8.0 / V
 
 ## [Unreleased]
 
+### Security — the default seed grant is the discovery floor (2026-11-06)
+- Both browser extensions now run the conformant seed policy, with the conformance handlers off. Open grants and
+  `validate` are opt-in (`EC_DEBUG_OPEN_GRANTS=1` / `EC_VALIDATE=1` under node, or the same names as page
+  globals). Before this, both were always on in a browser. `harness/run-blocks.mjs` opts in explicitly.
+
 ### Measured — the sweep holds at the 778 set, and the block path no longer drops a request
 
 - **First execution of the sweep's 57 PD-2 cases (2026-10-25): 57/57.** Two plants into the

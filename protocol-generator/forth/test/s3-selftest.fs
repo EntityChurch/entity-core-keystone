@@ -186,10 +186,24 @@ create sd1 32 allot   create sd2 32 allot   create sd3 32 allot
   lexa incB-addr incB-len incB-n lpa lpu cap3 check-permission
     s" peers: omitted -> defaults to {include:[local]}, local target -> ALLOW" check ;
 
+: has? ( a u s-addr s-u -- flag )  search nip nip ;
+\ ── §4.4 seed grant: the discovery floor by default, `default -> *` only behind the flag ──
+\ Until 2026-11-06 --debug-open-grants was a no-op and EVERY authenticate minted `*`; nothing
+\ asserted which scope the seed carried, so this pins it both ways.
+: t-seed-grant ( -- )
+  store-reset  sd1 32 id-init
+  0 open-grants? !  sd2 32 mint-seed-token { fu } { fa }
+  fa fu s" /*/*" has? 0=                              s" seed: default is NOT open (no /*/*)" check
+  fa fu s" system/handler/*" has?  fa fu s" system/capability" has?  and
+                                                      s" seed: default is the discovery floor" check
+  1 open-grants? !  sd2 32 mint-seed-token { ou } { oa }
+  oa ou s" /*/*" has?                                 s" seed: --debug-open-grants mints the open scope" check
+  0 open-grants? ! ;
+
 : run-selftest ( -- )
   0 pass ! 0 total !
   setup
-  t-identity  t-store  t-envelope-n5  t-chain-depth  t-payload-cap  t-wire  t-peers-scope
+  t-identity  t-store  t-envelope-n5  t-chain-depth  t-payload-cap  t-wire  t-peers-scope  t-seed-grant
   cr ." SELFTEST " pass @ 0 .r ." /" total @ 0 .r cr
   pass @ total @ = if 0 else 1 then (bye) ;
 run-selftest

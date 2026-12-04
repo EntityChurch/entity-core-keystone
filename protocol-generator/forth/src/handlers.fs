@@ -304,6 +304,42 @@ create ifr-buf 512 allot
   am-mark { mk }  [char] m b,  1 4 >be
   s" include" tv-text 2drop  aaddr au baddr bu text-array2 2drop  mk am-span ;
 
+\ open-grants? -- the degenerate `default -> *` seed policy (--debug-open-grants). OFF by
+\ default: until 2026-11-06 the flag was parsed as a no-op and EVERY authenticate minted the
+\ open scope below, so every connecting peer held `*` (keystone handoff 2026-11-06 a).
+variable open-grants?  0 open-grants? !
+\ path-scope-inc0 ( -- mtv )  {include: []} as a map TV (an empty scope, Rexx Ecf_Scope('')).
+: path-scope-inc0 ( -- maddr mu )
+  am-mark { mk }  [char] m b,  1 4 >be
+  s" include" tv-text 2drop  am-mark { amk } [char] a b, 0 4 >be  amk am-span 2drop  mk am-span ;
+\ seed-grants-open ( -- atv )  [{handlers:[*], operations:[*], peers:[*], resources:[*, /*/*]}].
+: seed-grants-open ( -- aaddr au )
+  am-mark { gemk }
+  [char] m b,  4 4 >be
+  s" handlers"   tv-text 2drop  s" *" path-scope-inc1 2drop
+  s" operations" tv-text 2drop  s" *" path-scope-inc1 2drop
+  s" peers"      tv-text 2drop  s" *" path-scope-inc1 2drop
+  s" resources"  tv-text 2drop  s" *" s" /*/*" path-scope-inc2 2drop
+  gemk am-span { geu } { geaddr }
+  am-mark { amk }  [char] a b, 1 4 >be  geaddr geu bytes,  amk am-span ;
+\ seed-grants-floor ( -- atv )  the §4.4 discovery floor, two entries:
+\   {handlers:[system/tree], operations:[get], resources:[system/type/*, system/handler/*]}
+\   {handlers:[system/capability], operations:[request], resources:[]}
+: seed-grants-floor ( -- aaddr au )
+  am-mark { g1mk }
+  [char] m b,  3 4 >be
+  s" handlers"   tv-text 2drop  s" system/tree" path-scope-inc1 2drop
+  s" operations" tv-text 2drop  s" get" path-scope-inc1 2drop
+  s" resources"  tv-text 2drop  s" system/type/*" s" system/handler/*" path-scope-inc2 2drop
+  g1mk am-span { g1u } { g1addr }
+  am-mark { g2mk }
+  [char] m b,  3 4 >be
+  s" handlers"   tv-text 2drop  s" system/capability" path-scope-inc1 2drop
+  s" operations" tv-text 2drop  s" request" path-scope-inc1 2drop
+  s" resources"  tv-text 2drop  path-scope-inc0 2drop
+  g2mk am-span { g2u } { g2addr }
+  am-mark { amk }  [char] a b, 2 4 >be  g1addr g1u bytes,  g2addr g2u bytes,  amk am-span ;
+
 \ mint-seed-token ( grantee-h-addr grantee-h-u -- token-eaddr token-eu )  build+bind a root
 \ token entity granting the floor, then return it (the caller signs it + adds to included).
 \ §4.4 SHOULD floor: under the peer-owner-write (--debug-open-grants) seed policy the
@@ -312,27 +348,17 @@ create ifr-buf 512 allot
 \ probe system/tree over system/type/* and system/handler/* with `get`) all match, and the
 \ authenticated EXECUTE legs (request_id_echoed, tree.get, handler manifest reads) authorize.
 : mint-seed-token { gaddr gu -- teaddr teu }
-  \ grant-entry (the §9.0 open-grants scope, byte-parity with the Rexx cohort peer's
-  \ _open_grants_scope): {handlers:{include:[*]}, operations:{include:[*]},
-  \ peers:{include:[*]}, resources:{include:[*, /*/*]}}. The resources dimension carries
-  \ BOTH the bare "*" (local-namespace wildcard) AND "/*/*" (the cross-peer universal form,
-  \ §1.4) so the validator's advertised-grant coverage checks — including the
-  \ universal_address_space category's grants_sufficient gate, which probes a FOREIGN
-  \ absolute path /<other>/... — see the foreign namespace covered.
-  am-mark { gemk }
-  [char] m b,  4 4 >be
-  s" handlers"   tv-text 2drop  s" *" path-scope-inc1 2drop
-  s" operations" tv-text 2drop  s" *" path-scope-inc1 2drop
-  s" peers"      tv-text 2drop  s" *" path-scope-inc1 2drop
-  s" resources"  tv-text 2drop  s" *" s" /*/*" path-scope-inc2 2drop
-  gemk am-span { geu } { geaddr }
+  \ The grants array: under --debug-open-grants the §9.0 open-grants scope (byte-parity with
+  \ the Rexx cohort peer's _open_grants_scope); otherwise the §4.4 discovery floor (byte-
+  \ parity with Rexx _discovery_floor and TypeScript SeedPolicy.discoveryFloor).
+  open-grants? @ if seed-grants-open else seed-grants-floor then { gau } { gaaddr }
   \ token data: {grantee, granter, grants:[grant-entry], created_at}
   am-mark { tmk }
   [char] m b,  4 4 >be
   s" grantee"    tv-text 2drop  gaddr gu tv-bytes 2drop
   s" granter"    tv-text 2drop  id-idhash tv-bytes 2drop
   s" grants"     tv-text 2drop
-     am-mark [char] a b, 1 4 >be  geaddr geu bytes,  drop
+     gaaddr gau bytes,
   s" created_at" tv-text 2drop  hnd-now-ms tv-uint 2drop
   tmk am-span
   s" system/capability/token" 2swap ent-make ;

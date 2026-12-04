@@ -5,6 +5,10 @@ peer's maturity, not the spec version (spec surface is entity-core v0.8.0 / V8).
 
 ## [Unreleased]
 
+### Security — the default seed grant is the discovery floor (2026-11-06)
+- `run-editor.sh` no longer defaults open grants and the conformance handlers on, and `settings.js` enables
+  `validate` only on `EC_VALIDATE=1` (it was on unless `"0"`). `run-s4.sh` still opts in explicitly.
+
 ### Changed
 - **§6.5 dispatch chain decomposed into visible nodes** (`flows.json` 7 → 16 nodes). The single
   `n-dispatch` node (one delegated `Dispatcher.dispatch()` call) is replaced by the visible chain
