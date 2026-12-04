@@ -31,6 +31,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - RATIFIED — A CONTROL THAT CANNOT OBSERVE THE DEFECT IS FOUND BY DESIGNING ITS PLANT, AND NOT BY RUNNING IT
 - A GUARD THAT WAS NEVER EXECUTED IS NOT A GUARD — and "it's just a preflight" is exactly how one ships unrun
 - A GATE'S SCOPE STATEMENT IS ITSELF UNGATED, AND IT IS THE ONE SENTENCE THAT EXEMPTS YOU FROM A CHECK
+- PLANTS CHOSEN BY THE CODE'S AUTHOR SHARE THE CODE'S BLIND SPOTS — the independent plant is the one that finds the missing row
 
 ---
 
@@ -605,3 +606,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   it**, and when you find such a sentence, resolve it from the source rather than from the
   sentence's plausibility. The tell is that this one had survived every gate, every release
   sweep and every ratchet pass, because no instrument in the repo reads prose about instruments.
+
+- **PLANTS CHOSEN BY THE CODE'S AUTHOR SHARE THE CODE'S BLIND SPOTS — the independent plant is the one that finds the missing row** 2026-10-01: four porting agents each reported 25–34 plants caught. An independent pass with plants the
+  porters did not choose found three things theirs could not: (1) R-l — an early `501` for a bodiless handler WITH
+  a valid own grant SURVIVED on ocaml and lean, and was caught by a single unrelated R-d row on haskell and swift:
+  every porter planted the variant the recipe's rows already named; (2) swift's deadline — the registration race
+  its design exists to prevent SURVIVED, because no row uses a deadline under 50 ms: the design is right and the
+  suite cannot tell; (3) lean — the "SIGPIPE crash" its porter fixed cannot occur under the Lean runtime. **A
+  plant set authored with the rule is a regression net, not a coverage claim.** Enforcement point: the
+  verification step of every sweep includes plants chosen by someone other than the porter, at least one per rule
+  aimed at the variant the recipe's EVIDENCE does not list (recipe `SWEEP-RECIPE-0.8.3.13-to-0.8.3.19.md` R-l′,
+  R-h′).

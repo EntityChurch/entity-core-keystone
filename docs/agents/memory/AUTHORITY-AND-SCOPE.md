@@ -28,6 +28,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - Content-addressed mint timestamps: ms precision is CORRECTNESS, not formatting
 - A GRANT MINTED BEFORE THE IDENTITY EXISTS SATISFIES "NEVER ABSENT" AND AUTHORIZES NOTHING — a dormant ordering hazard presents as an authorization bug, not a startup bug
 - TWO ROUTES RESOLVE THE PRESENTED CAPABILITY AND ONLY ONE WAS CHECKED — a verifier that accepts a store-held capability and a dispatcher that authorizes only an `included` one is a scope bypass the wire suite cannot see
+- CANONICALIZING ONE OPERAND OF A MATCH IS AN EXCLUDE BYPASS ON THE OTHER — and an identity-form id carries the key that decides it
 
 ---
 
@@ -481,3 +482,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   check, and a wire vector from `entity-core-go`. Until both exist, *"the cohort does not have this"*
   is unknown, not no.
 
+- **CANONICALIZING ONE OPERAND OF A MATCH IS AN EXCLUDE BYPASS ON THE OTHER — and an identity-form id carries the key that decides it** Driven 2026-10-01 on all five M1 peers: grant `{include:["*"], exclude:[Y]}` (Y identity form), execute
+  addressed to Y's SHA-256 form → **ALLOW** at `check_permission` and the PD-2 gate. R-g canonicalized the GRANT
+  (`resolve_peer_scope`) and the target went in raw — exactly as §5.2's pseudocode does, under a comment that says
+  *both operands*. haskell canonicalized the target from STORED keys and still failed open when Y was never
+  contacted — though the exclude entry, being identity form, IS Y's public key. **Two lessons:** a match is only as
+  canonical as its least canonical operand, and "no key on hand" must count the keys the evaluation is already
+  holding. Recipe R-T; routed as N-2. **Enforcement point:** the R-T rows (target in SHA-256 form against an
+  identity-form exclude, key stored AND not stored) once landed; until then nothing gates it — go's oracle has no
+  vector.

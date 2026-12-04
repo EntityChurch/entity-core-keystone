@@ -1,0 +1,158 @@
+# Sweep recipe — `0.8.3.13` → `0.8.3.19` (tier M1)
+
+**Scope:** tier M1 (`go haskell lean ocaml swift`), after `SWEEP-RECIPE-0.8.2.31-to-0.8.3.13.md` (R-a…R-l, R-W)
+is landed on all five. The other 41 peers are parked by operator direction; this file does not reach them.
+
+**Text:** `spec-data/v0.8.3.19/` (core `f6831281…`). The `.13 → .19` diff of the core text is 27 `diff` hunks, header included (measured). All of it
+was read for this file, not summarized from the fold packets. **Oracle:** candidate `output/s4-oracles-cand2/`,
+built from go `0492b99` (`core_gate_fingerprint` `8261a033…`, `check_set_digest` `448ed03a…`, 796 checks).
+
+**Written 2026-10-01 by the coordinator from the spec text.** Per-peer SITES are NOT mapped here. The go vanguard
+records each site it finds in this file before the other four start. The previous recipe's site map was
+drafted by a subagent and turned out to be a map, not a verified source.
+
+## ⛔ READ FIRST
+
+1. **R-f is RELEASED.** Both conditions in its banner in the previous recipe hold. (1) §4.7 is total at `.14`,
+   vendored. All four objections from our review are answered in the text: PoP is excluded from step 1, there is
+   one answer per post-establishment op, an absent `nonce` is structure, and the step reference reads "6 or 7".
+   (2) The candidate oracle scores `connect_unknown_operation{,_established}` at `501`. `agility_unknown_1` now
+   offers `entity-core/1.0`, so a protocols-first peer still reaches the key-type refusal. **Re-derive from §4.7
+   as `.14` states it; do NOT apply the old draft verbatim** — its RULE paragraph predates `.14`.
+2. **Every rule here is invisible to the PINNED oracle by construction**, and most are invisible to the candidate
+   too. The pinned census answers *did anything regress*. A unit test with a plant answers *did the rule land*.
+   Expected candidate movers are named per rule.
+3. **Two items are NOT spec rules and are not keystone semantics.** They are defects found by stress tests on
+   2026-10-01 (R-S1 and R-T below). R-T has a spec finding routed alongside it (arch tracker N-2). Implement the
+   part the text already mandates and nothing further.
+
+## The rules
+
+### R-f′ — §4.7 total refusal order (`.10`, `.14`)
+
+**RULE.** A connect input failing several rows is answered by the FIRST in this order: (1) pre-admission, every
+§4.11 cause **except** the proof-of-possession row → (2) operation: an unimplemented connect op is
+**`501 unsupported_operation`** in any state → (3) state: a second `hello` on an **established** connection is
+`409 connection_already_established`; on a **not-established** one (half-open, or after a refused `authenticate`
+consumed the nonce) it is `409 connection_sequence_error`; an `authenticate` with **no live nonce** (pre-hello
+or consumed) is `401 invalid_nonce`. Parameters are NOT evaluated for a state refusal → (4) structure,
+`400 invalid_request`: `protocols` absent/empty, an absent `peer_id` or `nonce` **field** in either op, an
+undecodable `peer_id`, an absent/non-text op name, **a `hello` authored under a supported non-floor format** →
+then for `hello`: (5) `protocols` `400 incompatible_protocol` → (6) `hash_formats`
+`400 incompatible_hash_format` → (7) key types `400 unsupported_key_type`, including a strict peer's refusal of a
+non-canonical `peer_id` form. For `authenticate`, after (4) run §4.6 steps 0–3 in §4.6's order.
+
+**Plus, in the same commit:**
+- **Every admitted `authenticate` holding a live nonce consumes it, accepted OR refused** (§4.6 Hardening, `.14`).
+- An implemented keepalive op is **served in every state**. None of ours implements one, so (2) answers it `501`.
+  That is conformant to core and is arch-tracker N-1.
+- **Both legs of `hello` are authored at the floor `0x00`.** Our responses already are; check it, and refuse a
+  supported non-floor `hello` at (4).
+
+**EVIDENCE.** One single-failure input per step. One double failure per adjacent pair (5+6, 6+7, 3+4, and an
+authenticate with an absent `nonce` AND a bad signature → 400). An `authenticate` refused at §4.6 step 2, then
+a second `authenticate` with the right nonce → `401 invalid_nonce`, then a `hello` → `409
+connection_sequence_error`. **PLANTS:** swap each adjacent pair; restore `400` for the unknown op; let a refused
+`authenticate` leave the nonce live.
+
+**CANDIDATE MOVERS:** `connect_unknown_operation`, `connect_unknown_operation_established` go FAIL → PASS. Those
+are the only two FAILs every M1 peer shows at cand2 (`344P/336W/2F/114S`, measured 2026-10-01).
+
+### R-m — a `peer_id`'s `hash_type` is an address code (`.16`)
+
+**RULE.** A `peer_id` whose `hash_type` is unallocated, or allocated but not implemented here, is
+**`400 unsupported_key_type`** wherever the protocol dispatches on it or dereferences it. *Address* is `.16`'s
+definition: `content_hash`, every `included` key, a capability's `parent`, a signature's `target`/`signer`, a
+grant's `grantee`/`granter`, a `key_type`, a `peer_id`. An opaque `system/hash` in application `data` is refused
+only where something resolves it.
+
+**EVIDENCE.** A hello whose `peer_id` carries `hash_type` `0x7F` → 400 `unsupported_key_type` (at step 7). The
+same code in a grant's `grantee` → refused where verification resolves it. An opaque hash in `data` → **not**
+refused. PLANT: accept any `hash_type` that parses.
+
+### R-n — `check_path_permission` on a null or undecodable authority DENIES; the Level-2 property (`.17`)
+
+**RULE.** (a) `if authority is null or not decodable as a capability: return DENY`. (b) **For a path the caller
+has no Level-2 authority over, the answer depends only on the caller's capability and the handler's state. It
+carries no fact about the path.** No answer may depend on the path's existence or content before
+`check_caller_path` passes. (c) §6.8 item 2: a missing or invalid **own grant** → `403 permission_denied`; a
+caller capability that does not cover → `403 capability_denied`, in §6.5's order.
+
+**EVIDENCE.** Same caller, no authority over `/p` (existing) and `/q` (absent): byte-identical status and code.
+Plant: check existence first. A null authority → DENY. Plant: treat null as peer-root.
+**AUDIT, not a rewrite:** R-a already moved row 1 to `check_caller_path`. This is a test pin on the null arm and
+an existence-oracle row.
+
+### R-o — the envelope's own signature is not ingested (`.18`)
+
+**RULE.** In §6.5 ingestion, skip a signature in `included` whose `target` is the envelope's **root**
+`content_hash` (request or response), in the content store and the tree alike. Every other signature is
+ingested as before.
+
+**EVIDENCE.** Send one signed EXECUTE. Afterwards there is no `/{signer}/system/signature/{hex(root)}`, and a
+capability signature carried in the same envelope IS bound. PLANT: ingest everything. Check the
+response-ingestion path too: the outbound reentry leg receives an EXECUTE_RESPONSE.
+
+### R-l′ — the discriminating row R-l never listed (stress test, 2026-10-01)
+
+An independent plant survived on **ocaml and lean** (and on haskell and swift the early-501 plant was caught by
+ONE R-d row only): return `501` for a bodiless dynamic handler with a **valid own grant** *before* `check_permission`. R-l's rows drive only `system/tree`, and R-d's no-body row uses a covered caller.
+**Row:** a caller that `check_permission` refuses → a registered handler with a valid grant and no body →
+**`403 capability_denied`**, never `501`. Add this row on every peer. Its absence is how the plant survived.
+
+### R-T — the target peer is form-canonicalized before the `peers` match (§1.5 MUST; finding N-2)
+
+**What is mandated, and so is done here:** §1.5's *"Before any tree-lookup, cap-state operation, or stored-policy
+entry, the impl MUST canonicalize"*, and §5.2's *"§1.5 FORM canonicalization applies to BOTH operands"*.
+Canonicalize `target_peer` with `canonical_peer_id` before `matches_scope` in `check_permission` AND the PD-2
+gate. **"Public key on hand" includes the key that an identity-form entry of the grant being evaluated
+embeds.** An identity-form id IS its key, so a SHA-256-form target is decidable against every identity-form
+entry with no stored `system/peer`.
+
+**What is NOT mandated, and is NOT done here:** what an unresolvable target does when an exclude entry might
+name it. After the step above that case cannot arise for an identity-form exclude; an unresolvable SHA-256-form
+exclude already nulls the grant. The residual case is routed as N-2. Do not invent an answer.
+
+**DRIVEN 2026-10-01**, grant `{include:["*"], exclude:[Y identity]}`, target Y in SHA-256 form:
+
+| | Y stored | Y not stored |
+|---|---|---|
+| go `checkPermission` / PD-2 gate (committed) | ALLOW / ALLOW | ALLOW / ALLOW |
+| ocaml `check_permission` / PD-2 gate (port) | ALLOW / ALLOW | ALLOW / ALLOW |
+| lean `checkPermission` (port; PD-2 not driven) | ALLOW | ALLOW |
+| swift `checkPermission` / PD-2 gate (port) | ALLOW / ALLOW | ALLOW / ALLOW |
+| haskell `checkPermission` / PD-2 gate (port, canonicalizes the target from the STORE only) | DENY / DENY | ALLOW / ALLOW |
+
+Identity-form target → DENY everywhere. **EVIDENCE:** both columns → DENY. PLANT: drop the target
+canonicalization; drop the grant-embedded keys (the right column goes back to ALLOW).
+
+### R-S1 — a peer survives a client that hangs up (not a spec rule; a crash)
+
+**FOUND 2026-10-01.** The client sends two complete garbage frames and closes with `SO_LINGER 0`. Each frame owes
+a coded refusal, so the peer writes twice. **ocaml and swift die after 3 rounds, at committed `HEAD` as well**,
+so this predates the `.13` sweep. go and haskell survive 300 rounds because their runtimes ignore SIGPIPE.
+lean's port adds `MSG_NOSIGNAL`; **the Lean runtime already ignores SIGPIPE** (`SigIgn` bit 13 set in the
+process; plant-verified 2026-10-01), so lean was never exposed and the flag is defence in depth, not a fix. **Fix:** swift `send(…, MSG_NOSIGNAL)` in `Socket.writeFrame`; ocaml ignores SIGPIPE in the transport,
+because `Unix.write` has no flag. **EVIDENCE:** the probe, `output/scratch/m1-verify/hangup/` (run through
+`run-s4.sh` with `ORACLE=` pointed at its wrapper), plus a unit test that does NOT inherit a test-support
+`SIG_IGN`. swift's `LoopbackSupport.socketPair()` ignores SIGPIPE, and that is why its suite never saw this.
+
+### R-h′ — the swift deadline race has no discriminating row
+
+swift's design (register the call on the actor before it can suspend) is sound by reasoning, **but the suite does not
+discriminate it**: a plant that moves registration into an async hop SURVIVES, because the smallest deadline in
+the suite is 50 ms. Add a row with a deadline of ~1 ms (and 0-delay timer) that must still expire with no pending
+entry left. Same row on every peer whose registration is not obviously synchronous. Also swift's
+`ms &* 1_000_000` wraps silently above ~1.8e13 ms — unreachable from the wire (600 000 ms ceiling at the parse),
+latent for any in-process caller: use a trapping multiply or a guard.
+
+## Apply order
+
+R-S1 (own commit, first; it is a crash) → R-f′ → R-m → R-n → R-o → R-l′ → R-h′ → R-T. The go vanguard goes first and
+records SITES here.
+
+## Done means
+
+Pinned: 0 moved of 778. Candidate: **796 · 0F** on all five, with the two R-f′ movers named. Every rule's
+plants run and caught. Then `tools/oracle-pin.env` re-pins to the candidate. That is the existing tier policy:
+M1 gates the re-pin, and lower tiers lag at the old pin and say so.

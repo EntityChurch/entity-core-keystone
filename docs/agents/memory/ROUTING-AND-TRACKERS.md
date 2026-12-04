@@ -20,6 +20,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
 - A PACKET NOBODY ENUMERATES IS A PACKET NOBODY RECEIVES — one TRACKER per counterpart, at a predictable path, edited in place
 - THE WATERMARK EARNED ITSELF ON ITS FIRST RUN, AND TWO COUNTERPART CHECKOUTS WERE BEHIND
 - FOURTH OCCURRENCE — SIX SEATS TRACKED US AND WE KEPT FIVE, AND THE TWO MISSING BOTH HAD OPEN ITEMS
+- READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines
 
 ---
 
@@ -272,3 +273,9 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the live trackers are
   no siblings, and a gate that is red on every clone is a gate people switch off. Its zero case
   prints *"could not look — that is not 'nothing to see'"*, because those two must never print the
   same word.
+
+- **READ A PACKET'S HEADER BLOCK WHOLE — a scan that takes the first N `To:`/`cc:` matches misses the `cc:` behind three `To:` lines** 2026-10-01: a scan for packets naming us used `grep -m3 -E '^\*\*(To|cc):'` per file and
+  **missed py's `-10-01-a`**, whose header has three `To:` lines before its `cc: entity-core-keystone`. The
+  rescan read lines 1–8 whole and found it. Same class as conformance's `-09-27-a` to meta (a wrapped `To:`
+  lost by a line-keyed scanner): **an addressee test must read the header as a BLOCK.** Also: glob `docs/`
+  whole (archive included), never only `docs/outbox/`. The tracker line for py records the miss.

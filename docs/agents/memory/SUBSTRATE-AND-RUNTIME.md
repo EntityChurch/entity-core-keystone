@@ -35,6 +35,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - Authority IS a query; the protocol around it is a state machine (the declarative-query/logic frontier, now closed)
 - Oz: a non-ASCII byte baked into a compiled string constant can crash the peer at runtime, not at compile time
 - RATIFIED (second occurrence, different shape — promoted off the candidate ladder): a non-ASCII byte in a WIRE-VISIBLE string can crash a peer's own encode path, independent of language/substrate
+- WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME'S SIGPIPE DISPOSITION — and a test harness that ignores SIGPIPE for itself hides the crash from the suite
 
 ---
 
@@ -536,3 +537,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   peer's own `run-s4.sh`, not by static analysis) — a candidate lint would be
   `grep -RP '"[^"]*[\x80-\xff]' protocol-generator/*/src` scoped to fail()/err()/
   Out_Err()-style wire-message call sites specifically, not comments.
+
+- **WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME'S SIGPIPE DISPOSITION — and a test harness that ignores SIGPIPE for itself hides the crash from the suite** Found 2026-10-01, driven: a client sends two complete garbage
+  frames (each owes a coded refusal, so the peer WRITES twice) and closes with `SO_LINGER 0`. **ocaml and swift
+  die after 3 rounds** (at committed `HEAD` too — not a sweep regression); go, haskell and lean survive 300.
+  **The mechanism is the runtime, not the peer code:** Go and GHC install SIGPIPE-ignore and Lean's runtime does
+  too (`SigIgn` bit 13 set in its process, plant-verified), so a write into a reset socket is an `EPIPE` error;
+  the OCaml runtime and Swift/Foundation leave the default, which kills the process. Every write site reads
+  correctly in all five. **Why no test saw it:** swift's `LoopbackSupport.socketPair()` calls
+  `signal(SIGPIPE, SIG_IGN)` for the TEST process — several plants close a socket mid-write — so the suite runs
+  under a disposition the shipped host never has. **A test-support line that changes process-global state
+  changes what the suite measures.** Fix shape: a per-call flag where the API has one (`send(…, MSG_NOSIGNAL)`;
+  lean's shim already does this) and process-wide ignore where it does not (`Unix.write` has no flag). **Enforcement point:**
+  the probe at `output/scratch/m1-verify/hangup/` (scratch — a CANDIDATE gate, not yet wired), run through
+  `run-s4.sh` with `ORACLE` pointed at its wrapper; recipe `SWEEP-RECIPE-0.8.3.13-to-0.8.3.19.md` R-S1. **The
+  other 41 peers were not asked** (their images are pruned on this host); c, cpp and fortran's net shim carry
+  explicit handling, the rest are unknown, not clean.

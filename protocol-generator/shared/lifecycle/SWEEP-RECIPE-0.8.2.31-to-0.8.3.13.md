@@ -574,6 +574,9 @@ survived every row the recipe lists**, because a verbatim SHA-256 string can nev
 identity-form target. The discriminating row spells the **target** in that same SHA-256 form. Census
 moved 0 of 778 / 790. *Not acted on:* the target peer from the URI is not form-canonicalized; that is
 §1.4's URI canonicalization, not R-g.
+⚠ **Corrected 2026-10-01 — that "not acted on" was the defect.** §5.2 says the canonicalization *"applies to
+BOTH operands"*; leaving the target raw lets `exclude:[Y]` admit Y's SHA-256 form. Driven ALLOW on all five.
+See `SWEEP-RECIPE-0.8.3.13-to-0.8.3.19.md` R-T and the arch finding N-2.
 
 ## R-h — `deadline_ms` on `dispatch-outbound`, enforced at the REQUEST layer (`GUIDE-CONFORMANCE` §7a.1b, fn ¹⁴(b))
 
