@@ -1290,7 +1290,10 @@ let is_revoked ~local_peer ~store (capability : Model.entity)
    a group root is [Case_b_deny].
 
    A revoke whose `capability` is NOT the target is case (a) and never reaches here:
-   the rev 3 fallback (try (b) after check_permission denied) is removed. *)
+   the rev 3 fallback (try (b) after check_permission denied) is removed. A revoke whose
+   `capability` IS the target but for which this predicate answers [Case_b_deny] is ALSO
+   case (a) (go-the-reference alignment, Q-31): the dispatcher routes it to ordinary
+   verification + check_permission on that same capability. *)
 type case_b = Case_b_marker | Case_b_withdraw | Case_b_deny
 
 (* Is [exec] a case-(b) revoke by its shape: [params.token] present and byte-equal to

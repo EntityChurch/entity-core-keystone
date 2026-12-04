@@ -126,7 +126,12 @@ run() {
 #         tree put x6, ingest, Store.bind; 2 guards; 3 pure verdict rows);
 #         re-pointed, not added: GrantDispatchSpec (6d) (its forged-over-genuine
 #         bind is now refused, so it asserts the refusal both ways).
-FLOOR="${HS_TEST_FLOOR:-594}"
+#   595 = 2026-10-07, the self-held revoke is CASE (A) (M1 aligns with go-the-reference;
+#         our Q-31 reading): a case-(b)-shaped revoke whose predicate fails falls through
+#         to ordinary verification + check_permission. RevocationRev4Spec's one
+#         "GRANTEE is not a granter: 403" row split in two: token granting revoke on
+#         itself -> 200 + marker (red first: 403), token without revoke scope -> 403.
+FLOOR="${HS_TEST_FLOOR:-595}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

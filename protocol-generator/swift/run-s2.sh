@@ -28,6 +28,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 306 -> 307 (2026-10-07): RevocationRev4Tests +1, testSelfHeldRevokeIsCaseA — a target-carried
+# revoke whose case-(b) predicate fails is CASE (A) (go 9695805, Q-31): Z presenting its own
+# revoke-capable l2 -> 200 + marker; Z's own tree:get-only token -> 403. Red first: 2 failures (403,
+# no marker). The old "Z presenting l2 -> 403" row in testCaseBIsDecidedByTheTargetPredicate removed.
 # RAISED 298 -> 306 (2026-10-07): SignatureSlotTests 8 — post-0.8.3.25 rev 4 S-10, verify-before-bind
 # at the one choke point (Store.bind): junk -> genuine -> junk through tree:put (403 permission_denied)
 # and through envelope ingest, the slot keyed by SIGNER (another signer's slot, the local slot),
@@ -122,7 +126,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-306}"
+FLOOR="${SWIFT_TEST_FLOOR:-307}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

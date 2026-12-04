@@ -1721,13 +1721,21 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         (* S-7 case (b), carried as the target (post-0.8.3.25 rev 4): a revoke at
            system/capability whose `capability` IS [params.token] is decided by the
            case-(b) predicate inside verify_request's chain step, and check_permission
-           is not asked -- there is no covering capability in that request to ask about. *)
+           is not asked -- there is no covering capability in that request to ask about.
+           ROUTING (go-the-reference alignment, Q-31, 2026-10-07): the SHAPE alone no
+           longer decides (b). Only when the case-(b) predicate HOLDS (target chain
+           verifies by signature + linkage + root, author a granter at or above it) is
+           the request case (b). Otherwise -- e.g. a grantee presenting its own token as
+           the target -- it is case (a): ordinary verify_request + check_permission on
+           that same capability, a marker if it covers revoke, 403 if not, no quota. *)
         let case_b =
           Model.text_field exec "operation" = Some "revoke"
           && Capability.revoke_target_is_capability exec
           && (match resolve_handler t addr_path with
               | Some (pat, _) -> String.equal (strip_local t pat) "system/capability"
               | None -> false)
+          && Capability.case_b_decide ~local_peer:t.local_peer ~store:t.store exec env.Model.included
+             <> Capability.Case_b_deny
         in
         match Capability.verify_request ~case_b ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"

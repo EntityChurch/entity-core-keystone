@@ -1764,7 +1764,9 @@ dispatch p conn env = do
               then pure (errOc 401 "authentication_failed")
               else do
                 -- Rev 4 S-7: a revoke at system/capability whose capability IS its
-                -- target is case (b), decided in verify_request's chain step.
+                -- target is case (b) when the case-(b) predicate holds, decided in
+                -- verify_request's chain step; otherwise it is case (a) and arrives
+                -- here as ReqAllow, to be decided by check_permission below.
                 let atCapability = addrPath == "/" <> peerLocal p <> "/system/capability"
                     authorized caseB = do
                       -- (The §1.4 address gate that used to sit here has moved ABOVE the

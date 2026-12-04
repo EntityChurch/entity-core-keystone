@@ -8,7 +8,8 @@
 //       verification — the target's chain verifies to this peer by signature and root
 //       only (no expiry, no revocation), and the author is the granter of a link at or
 //       above the target. A revoke carrying any OTHER capability is case (a) and gets no
-//       case-(b) fallback.
+//       case-(b) fallback. A target-carried revoke the predicate REFUSES is case (a) too
+//       (go 9695805, Q-31): a holder revokes its own token iff that token covers revoke.
 //   S-7 "A multi-granter root (rev 4)": a constituent's case-(b) revoke of the group root
 //       writes a WITHDRAWAL at withdrawals/{hex(root)}/{hex(signer)}, never a marker; the
 //       root counts only unwithdrawn verifying signatures against `threshold`.
@@ -141,13 +142,32 @@ final class RevocationRev4Tests: XCTestCase {
         XCTAssertEqual(m?.data.bytesAt("revoked_by"), x.identityHash, "the marker records X as the revoker")
         (s, code) = try await revoke(peer, by: y, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
         XCTAssertEqual(s, 200, "Y granted l2 itself: case (b) must accept (got \(code ?? ""))")
+        // Z (l2's grantee, a granter of nothing) presenting l2 used to be asserted 403 here as
+        // "case (b) must refuse". It is case (a) now — see testSelfHeldRevokeIsCaseA.
+    }
+
+    // A holder revoking its OWN token while presenting it (`capability` == target, author ==
+    // the target's grantee, a granter of nothing at or above it) fails the case-(b) predicate
+    // and is decided as CASE (A): ordinary verification + check_permission on that same
+    // token. Aligned with go (9695805) and our Q-31 recommendation.
+    // BEFORE (2026-10-07, `swift test --filter RevocationRev4Tests`): the revoke-capable row
+    // answered 403 capability_denied — every target-carried revoke was case (b) only.
+    func testSelfHeldRevokeIsCaseA() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let c = try chain()
+        var (s, code) = try await revoke(peer, by: z, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
+        XCTAssertEqual(s, 200, "Z holds l2, whose scope covers system/capability:revoke on it: case (a) (got \(code ?? ""))")
+        let m = await peer.store.getAt(path: markerPath(c.l2.hash))
+        XCTAssertEqual(m?.data.bytesAt("revoked_by"), z.identityHash, "case (a) writes the marker, Z as the revoker")
 
         let peer2 = try await Peer(seed: localSeed)
-        (s, code) = try await revoke(peer2, by: z, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
-        XCTAssertEqual(s, 403, "Z is l2's grantee, not a granter: a target-carried revoke is case (b) and must refuse")
+        let narrow = try token(y, z, parent: c.l1.hash, grants: [narrowGrant(handler: "system/tree", op: "get")])
+        let inc = c.all + [narrow, try y.signatureEntity(target: narrow.hash)]
+        (s, code) = try await revoke(peer2, by: z, target: narrow.hash, presenting: narrow.hash, included: inc)
+        XCTAssertEqual(s, 403, "Z's own token without revoke scope: case (a) check_permission refuses")
         XCTAssertEqual(code, "capability_denied")
-        let bound = await peer2.store.isBound(path: markerPath(c.l2.hash))
-        XCTAssertFalse(bound, "a refused case-(b) revoke writes nothing")
+        let bound = await peer2.store.isBound(path: markerPath(narrow.hash))
+        XCTAssertFalse(bound, "a refused revoke writes nothing")
     }
 
     func testCaseBIgnoresExpiryAndRevocation() async throws {

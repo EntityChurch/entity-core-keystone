@@ -189,11 +189,26 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25): case (b) as the target, 
       sc <$> revokeB h (hClient h) (cLink c) (cBundle c) `shouldReturn` (200, Nothing)
       Store.hashAt (peerStore (hPeer h)) (markerPath h (cLink c)) `shouldReturn` Just (entHash pre)
 
-    it "[RED] the target's GRANTEE is not a granter: 403, even when the target grants revoke" $ do
+    -- Re-pointed 2026-10-07 (M1 aligns with go-the-reference; our Q-31 reading): a
+    -- grantee presenting its OWN token to revoke that token fails the case-(b)
+    -- predicate (it is not a granter), so it is CASE (A) — ordinary verification and
+    -- check_permission on that same token. This row asserted 403 even when the token
+    -- grants revoke; it is split into the two case-(a) outcomes.
+    it "[RED] the target's GRANTEE presenting it, the token granting revoke on itself: case (a) -> 200 and the marker" $ do
       h <- newH True
       let cl = hClient h
           root = tok (hOwner h) cl Nothing [openGrant] []
           link = tok cl w (Just root) [grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]] []
+          bundle = [root, signEntity (hOwner h) root, link, signEntity cl link, idPeerEntity w, idPeerEntity cl]
+      sc <$> revokeB h w link bundle `shouldReturn` (200, Nothing)
+      Just m <- getAt h (markerPath h link)
+      bytesField m "revoked_by" `shouldBe` Just (idIdentityHash w)
+
+    it "the target's GRANTEE presenting it, the token WITHOUT revoke scope: case (a) -> 403, nothing written" $ do
+      h <- newH True
+      let cl = hClient h
+          root = tok (hOwner h) cl Nothing [openGrant] []
+          link = tok cl w (Just root) [echoGrant] []
           bundle = [root, signEntity (hOwner h) root, link, signEntity cl link, idPeerEntity w, idPeerEntity cl]
       sc <$> revokeB h w link bundle `shouldReturn` (403, Just "capability_denied")
       getAt h (markerPath h link) >>= (`shouldSatisfy` isNothing)

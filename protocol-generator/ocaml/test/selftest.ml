@@ -790,8 +790,10 @@ let () =
      slot, ingest, own-signature slots), Y2 15 (one encoding per varint: codec, peer_id,
      hello, authenticate, content_hash); + 1 R-d 6b fixture row (the corrupted slot is
      staged with Store.bind_raw and asserted).
+     1157 = 1156 + 1 (2026-10-07, test/m1_rev4.ml B3: a self-held revoke that fails the
+     case-(b) predicate is case (a) -- go-the-reference alignment, Q-31; + the marker row).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1156 in
+  let floor = 1157 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

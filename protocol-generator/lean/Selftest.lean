@@ -4277,12 +4277,33 @@ def r4Cases : IO (List (String × Bool × Bool)) := do
   let a2 ← r4Revoke c.peer xSelf c.l2.hash c.l2.hash c.inc
   rows := rows ++ [
     (s!"R4b X revokes l2 (it granted l1, upstream) presenting l2 -> 200 (got {a2})", r4Is a2 200 "", true) ]
+  -- A holder presenting its OWN token as the target, where the case-(b) predicate does not
+  -- hold (Z granted nothing), is CASE (A) (go `9695805`; our Q-31 reading): ordinary
+  -- verification + check_permission on that same token. l2 grants `*` → it covers
+  -- `revoke` on itself → 200 and the marker, not quota-charged. Until 2026-10-07 this row
+  -- asserted 403 (case (b) decided every `capability == params.token` revoke).
   let c ← newS7
   let a3 ← r4Revoke c.peer zSelf c.l2.hash c.l2.hash c.inc
+  let m3 ← r4Marker c.peer c.l2.hash
+  let by3 := (m3.bind (fun m => bytesField m "revoked_by")).map (baEq · zSelf.identityHash) |>.getD false
+  let q3 := (← c.peer.caseBQuota.atomically get).size
   rows := rows ++ [
-    (s!"R4b Z (l2's grantee, granted nothing) presenting l2 as the target -> 403 capability_denied (got {a3})",
-      r4Is a3 403 "capability_denied", true),
-    ("R4b ... and nothing is written", (← r4Marker c.peer c.l2.hash).isNone, true) ]
+    (s!"R4b Z (l2's grantee, granted nothing) presenting l2 (revoke-capable) as the target -> 200, case (a) (got {a3})",
+      r4Is a3 200 "", true),
+    ("R4b ... the marker is written and records revoked_by = Z", m3.isSome && by3, true),
+    (s!"R4b ... case (a) is not quota-charged (quota entries {q3})", q3 == 0, true) ]
+  -- ... and a self-held token WITHOUT revoke scope: case (a) refuses it -> 403
+  let c ← newS7
+  let l2n := make "system/capability/token" (.map
+    [ (.text "granter", .bytes ySelf.identityHash), (.text "grantee", .bytes zSelf.identityHash),
+      (.text "grants", .array [gV ["system/tree"] ["*"] ["get"]]), (.text "created_at", .uint 1),
+      (.text "parent", .bytes c.l1.hash) ])
+  let incN := c.inc ++ r4Pairs [l2n, sign ySelf l2n]
+  let a3n ← r4Revoke c.peer zSelf l2n.hash l2n.hash incN
+  rows := rows ++ [
+    (s!"R4b Z presenting its own token WITHOUT revoke scope as the target -> 403 capability_denied (got {a3n})",
+      r4Is a3n 403 "capability_denied", true),
+    ("R4b ... and nothing is written", (← r4Marker c.peer l2n.hash).isNone, true) ]
   -- an expired target: revoking a dead link is harmless, expiry is not checked
   let c ← newS7
   let l2x := r4Link c.peer.localPeer ySelf.identityHash zSelf.identityHash c.l1.hash 1 (some 2)

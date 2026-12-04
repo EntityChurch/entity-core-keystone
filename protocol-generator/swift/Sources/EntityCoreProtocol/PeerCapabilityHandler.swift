@@ -248,10 +248,13 @@ extension Peer {
         let author = ctx.execute.data.bytesAt("author")
         var revokedToken = ctx.included[HashKey(token)]
         if revokedToken == nil { revokedToken = await store.getByHash(token) }
-        // Post-0.8.3.25 rev 4 S-7: a revoke whose `capability` IS the target is case (b),
-        // already decided by `verifyRequest`'s case-(b) predicate (the dispatcher ran no
-        // check_permission for it). Its writes count against the per-revoker quota.
-        let caseB = isCaseBRevoke(ctx.execute)
+        // Post-0.8.3.25 rev 4 S-7: case (b) was decided ONCE, by `verifyRequest`'s case-(b)
+        // predicate (the dispatcher ran no check_permission for it), and is carried here in
+        // the context. Its writes count against the per-revoker quota. A target-carried
+        // revoke the predicate refused and check_permission authorized is case (a): a plain
+        // marker, never a withdrawal, never charged. (This read `isCaseBRevoke(execute)` —
+        // the request's SHAPE — which would have charged case (a) as (b).)
+        let caseB = ctx.revokeCaseB
         if caseB, let author, let target = revokedToken, Capability.isMultiSig(target) {
             // A constituent's case-(b) revoke of a K-of-N root WITHDRAWS its own signature
             // (`caseBPermits` admitted it only as a signer with a verifying signature) —

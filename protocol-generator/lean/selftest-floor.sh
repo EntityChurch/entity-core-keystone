@@ -132,7 +132,13 @@
 #         signature bound; unregister removes it, landed §6.13 / Q-33). Red first: 1147 ·
 #         20 fail of 1167. Re-pointed, not counted: R-d 6d/6e/6f plant their bad signatures
 #         RAW (`plantRaw`) — `Store.bind` no longer produces that state. PROOF_FLOOR 44.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1167}"
+#   1170 = + 3, a holder revoking its own token while presenting it is CASE (A) (2026-10-07,
+#         go `9695805`, our Q-31 reading): the R4b "Z presenting l2" row flips 403 -> 200 and
+#         gains the marker (revoked_by Z) and not-quota-charged rows; a new pair asserts a
+#         self-held token WITHOUT revoke scope -> 403 + nothing written. Routing: dispatch takes
+#         case (b) only when `verifyRevokeByGranter` allows, else `verifyRequest` +
+#         check_permission. Red first: 1168 · 2 fail of 1170. PROOF_FLOOR 44 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1170}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

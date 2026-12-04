@@ -99,14 +99,48 @@ func TestS7r4CaseBCarriedAsTarget(t *testing.T) {
 	c = newS7(t)
 	r4Expect(t, r4Dispatch(c.f.p, c.f.x, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "X granted a link above l2")
 
-	// The grantee is not a granter.
+	// A HOLDER revoking its own token while presenting it (Q-31; go-the-reference
+	// decides it the same way): the grantee is not a granter, so the case-(b)
+	// predicate fails and the request is CASE (A) — ordinary verification plus
+	// check_permission on that same token. l2 is wildcard, so it covers revoke on
+	// itself: 200, a marker by Z, and no case-(b) quota charge.
+	//
+	// BEFORE (2026-10-07, M1 rev 4): every revoke carrying its target was decided by
+	// the case-(b) predicate alone, so this row answered 403 capability_denied.
 	c = newS7(t)
-	r4Expect(t, r4Dispatch(c.f.p, c.z, c.l2.Hash, c.l2.Hash, c.inc), 403, "capability_denied", "Z is l2's grantee")
-	if _, ok := c.f.p.store.GetAt(revocationMarkerPath(c.f.p.localPeer, c.l2.Hash)); ok {
-		t.Error("a refused case-(b) revoke must write nothing")
+	r4Expect(t, r4Dispatch(c.f.p, c.z, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "Z presents l2 (covers revoke) to revoke l2")
+	if m, ok := c.f.p.store.GetAt(revocationMarkerPath(c.f.p.localPeer, c.l2.Hash)); !ok {
+		t.Error("a case-(a) self-held revoke must bind a marker")
+	} else if by, _ := m.Bytes("revoked_by"); !bytesEqual(by, c.z.IdentityHash()) {
+		t.Error("the self-held marker must record revoked_by = Z")
 	}
-	// Y is l1's grantee, not a granter at or above l1.
-	r4Expect(t, r4Dispatch(c.f.p, c.f.y, c.l1.Hash, c.l1.Hash, c.inc), 403, "capability_denied", "Y revoking l1")
+	if n := c.f.p.caseBCount[hexOf(c.z.IdentityHash())]; n != 0 || len(c.f.p.caseBCount) != 0 {
+		t.Errorf("a case-(a) revoke must not be charged to the case-(b) quota (count %v)", c.f.p.caseBCount)
+	}
+	// Y holds l1 (wildcard) and is not a granter at or above it: case (a), 200.
+	r4Expect(t, r4Dispatch(c.f.p, c.f.y, c.l1.Hash, c.l1.Hash, c.inc), 200, "", "Y presents l1 (covers revoke) to revoke l1")
+
+	// A self-held token WITHOUT revoke scope: case (b) fails (not a granter), case (a)
+	// fails (check_permission: system/tree only) — 403, nothing written.
+	c = newS7(t)
+	narrow, _ := MakeEntity("system/capability/token", cbor.NewMap(
+		cbor.Entry("granter", cbor.Bytes(c.f.y.IdentityHash())),
+		cbor.Entry("grantee", cbor.Bytes(c.z.IdentityHash())),
+		cbor.Entry("parent", cbor.Bytes(c.l1.Hash)),
+		cbor.Entry("grants", valList(cbor.NewMap(
+			cbor.Entry("handlers", scopeCbor([]string{"system/tree"}, nil)),
+			cbor.Entry("operations", scopeCbor([]string{"*"}, nil)),
+			cbor.Entry("resources", scopeCbor([]string{"/" + c.f.p.localPeer + "/*"}, nil)),
+			cbor.Entry("peers", scopeCbor([]string{"*"}, nil)),
+		))),
+	))
+	c.inc.Add(narrow)
+	c.inc.Add(c.f.y.SignEntity(narrow))
+	r4Expect(t, r4Dispatch(c.f.p, c.z, narrow.Hash, narrow.Hash, c.inc), 403, "capability_denied",
+		"Z presents its own tree-only token to revoke it")
+	if _, ok := c.f.p.store.GetAt(revocationMarkerPath(c.f.p.localPeer, narrow.Hash)); ok {
+		t.Error("a refused self-held revoke must write nothing")
+	}
 
 	// Expiry is not checked: an expired target is still revocable, expires_at copied.
 	c = newS7(t)

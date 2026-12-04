@@ -1334,8 +1334,9 @@ const CASE_B_QUOTA_PER_REVOKER = 1024
 
 // isCaseBRevoke: a `revoke` at the capability handler whose `capability` IS the
 // revoke target (params.token). S-7 rev 4: that request is decided by the case-(b)
-// predicate (granterMayRevoke) INSTEAD of normal capability verification, and a
-// revoke presenting any other capability is case (a).
+// predicate (granterMayRevoke) INSTEAD of normal capability verification when the
+// predicate holds; when it does not, it is case (a) (runChain routes it), as is a
+// revoke presenting any other capability.
 func isCaseBRevoke(exec Entity, handlerRel string) bool {
 	if op, _ := exec.Text("operation"); op != "revoke" || handlerRel != "system/capability" {
 		return false

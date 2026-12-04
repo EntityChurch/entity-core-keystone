@@ -1769,8 +1769,12 @@ def handlerConstraintKeys (peer : Peer) (pattern : String) : IO (List String) :=
   | _ => pure []
 
 /-- §6.2 case (b)'s FORM (rev 4 S-7): a `revoke` at the capability handler whose
-`capability` equals its `params.token`. Such a request is decided by
-`verifyRevokeByGranter` INSTEAD of capability verification; any other `revoke` is
+`capability` equals its `params.token`. The form alone does not make it case (b): it is
+case (b) when `verifyRevokeByGranter` ALLOWS it (the author granted at or above the
+target), and otherwise it is case (a) — ordinary `verifyRequest` + `check_permission` on
+that same token, so a holder whose own token covers `revoke` on itself may revoke it
+(go `9695805`; our Q-31 reading). Until 2026-10-07 the form routed every such request to
+case (b) and a self-held revoke-capable token was refused 403. Any other `revoke` is
 case (a). -/
 def isCaseBRevoke (peer : Peer) (addr : Option String) (exec : Entity) : IO Bool := do
   if textField exec "operation" != some "revoke" then return false
@@ -1862,8 +1866,12 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         if !(← conn.established.get) then
           pure (err 401 "authentication_failed" (some "connection not established"))
         else
-        let caseB ← isCaseBRevoke peer addr exec
-        match ← (if caseB then verifyRevokeByGranter peer env else verifyRequest peer env) with
+        -- Case (b) iff the form holds AND its predicate allows; otherwise case (a), the
+        -- ordinary verification on the same capability (a self-held revoke, Q-31).
+        let caseB ← if ← isCaseBRevoke peer addr exec then
+            pure ((← verifyRevokeByGranter peer env) == .allow)
+          else pure false
+        match ← (if caseB then pure .allow else verifyRequest peer env) with
         | .unresolvableGrantee => pure (err 401 "unresolvable_grantee")
         | .authnFail => pure (err 401 "authentication_failed")
         | .authzDeny => pure (err 403 "capability_denied")
@@ -1894,8 +1902,9 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               -- S-7 rev 4: a case-(b) revoke was authorized by `verifyRevokeByGranter`
               -- (its `capability` is the TARGET, not authority), so check_permission is
               -- not asked. Every other request — a `revoke` presenting anything but its
-              -- target included — is check_permission's (case (a)); rev 3's fallback to
-              -- case (b) after a Deny is gone.
+              -- target, and a target-presenting `revoke` whose case-(b) predicate failed
+              -- (a holder revoking its own token) — is check_permission's (case (a)), not
+              -- quota-charged; rev 3's fallback to case (b) after a Deny is gone.
               let declared ← handlerConstraintKeys peer pattern
               let permitted := caseB ||
                 EntityCore.Capability.checkPermission peer.localPeer granterPeer exec cap

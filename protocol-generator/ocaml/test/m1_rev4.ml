@@ -3,8 +3,11 @@
      B   (S-7 "How case (b) is carried")  a revoke whose `capability` IS the target is
          decided by the case-(b) predicate: the target's chain verifies to this peer by
          SIGNATURE AND ROOT only (no expiry, no revocation), and the author is the
-         granter of a link at or above the target. Anything else -> 403
-         capability_denied. A revoke whose `capability` is not the target is case (a),
+         granter of a link at or above the target. When that predicate
+         fails, the request is case (a) on that same capability (go-the-reference
+         alignment, Q-31, 2026-10-07): B2 a self-held token without revoke scope -> 403,
+         B3 one covering revoke -> 200 + marker (RED against the shape-only routing:
+         "2 of 1157 FAILED"; GREEN after). A revoke whose `capability` is not the target is case (a),
          decided as before -- the rev 3 "fall back to (b) after check_permission
          denied" path is gone.
      W   (S-7 "A multi-granter root")     a constituent that signed a multi-granter
@@ -118,14 +121,32 @@ let b ~check =
   row ~check "B1 X (granter above l2) revokes l2 carrying capability = l2" (send p cx ~by:x ~cap_h:l2.Model.hash ~token_h:l2.Model.hash base) ok200;
   check "B1 the marker records revoked_by = X"
     (Option.bind (at p (marker_path p l2.Model.hash)) (fun m -> Model.bytes_field m "revoked_by") = Some (h x));
-  row ~check "B2 Y (l1's GRANTEE, not a granter at or above l1) revokes l1 carrying l1"
-    (send p cy ~by:y ~cap_h:l1.Model.hash ~token_h:l1.Model.hash base) denied;
-  check "B2 no marker for l1 after the refused revoke" (at p (marker_path p l1.Model.hash) = None);
-  (* B3: the grantee presenting its own token as the target is NOT a granter. On a
-     fresh peer (same identity), so l2 carries no marker and only the predicate refuses. *)
+  (* B2/B3 (go-the-reference alignment, Q-31): a grantee presenting its OWN token as
+     the target fails the case-(b) predicate (it is not a granter at or above it), so
+     the request is case (a) -- ordinary verification + check_permission on that same
+     token. B2: the token does NOT cover system/capability:revoke -> 403, no marker. *)
+  let l1n, s1n =
+    let t =
+      Model.make ~typ:"system/capability/token"
+        (Cbor.Map
+           [ (Cbor.Text "granter", Cbor.Bytes (h x)); (Cbor.Text "grantee", Cbor.Bytes (h y));
+             (Cbor.Text "grants", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "/*/*" ] ]);
+             (Cbor.Text "parent", Cbor.Bytes root.Model.hash) ])
+    in
+    (t, Identity.sign_entity x t)
+  in
+  row ~check "B2 Y (l1n's GRANTEE, l1n does not cover revoke) revokes l1n carrying l1n -- case (a) denies"
+    (send p cy ~by:y ~cap_h:l1n.Model.hash ~token_h:l1n.Model.hash (base @ [ l1n; s1n ])) denied;
+  check "B2 no marker for l1n after the refused revoke" (at p (marker_path p l1n.Model.hash) = None);
+  (* B3: the grantee presenting its own token that DOES cover revoke on itself (all
+     grants) -> case (a) authorizes it: 200 and a marker, revoked_by = Z. On a fresh peer
+     (same identity), so l2 carries no marker beforehand. *)
   let p3 = Peer.create ~seed:(String.make 32 '\xe1') ~open_grants:false ~conformance:true () in
   let cz3 = establish p3 z in
-  row ~check "B3 Z (l2's grantee) revokes l2 carrying l2 -- not a granter" (send p3 cz3 ~by:z ~cap_h:l2.Model.hash ~token_h:l2.Model.hash base) denied;
+  row ~check "B3 Z (l2's grantee, l2 covers revoke) revokes l2 carrying l2 -- case (a) authorizes"
+    (send p3 cz3 ~by:z ~cap_h:l2.Model.hash ~token_h:l2.Model.hash base) ok200;
+  check "B3 the case-(a) marker for l2 records revoked_by = Z"
+    (Option.bind (at p3 (marker_path p3 l2.Model.hash)) (fun m -> Model.bytes_field m "revoked_by") = Some (h z));
   (* B4: an EXPIRED target is still revocable by its granter (expiry not checked). *)
   let l2e, s2e = link ~parent:l1 ~extra:[ (Cbor.Text "expires_at", Cbor.Uint 1000L) ] y z in
   row ~check "B4 Y revokes its EXPIRED link carrying it -- expiry is not checked"

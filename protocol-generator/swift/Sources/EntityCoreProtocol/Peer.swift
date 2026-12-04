@@ -62,16 +62,22 @@ public final class HandlerContext: @unchecked Sendable {
     public let serveBound: [Capability.GrantEntry]?
     /// §6.13b: originate an outbound EXECUTE back over the inbound connection.
     public let outbound: OutboundDispatch?
+    /// S-7: dispatch admitted this `revoke` as CASE (B) (`verifyRequest`'s case-(b)
+    /// predicate held) — its write is a marker or a withdrawal charged to the
+    /// per-revoker quota. `false` for case (a), including a target-carried revoke the
+    /// predicate refused and ordinary verification then authorized (a holder revoking
+    /// its own revoke-capable token).
+    public let revokeCaseB: Bool
 
     init(execute: Entity, included: [HashKey: Entity], pattern: String, suffix: String,
          resourceTarget: Capability.ResourceTarget?, callerIdentityHash: [UInt8]?,
          callerCapability: Entity?, handlerGrant: Entity? = nil,
-         serveBound: [Capability.GrantEntry]?, outbound: OutboundDispatch?) {
+         serveBound: [Capability.GrantEntry]?, outbound: OutboundDispatch?, revokeCaseB: Bool = false) {
         self.execute = execute; self.included = included; self.pattern = pattern
         self.suffix = suffix; self.resourceTarget = resourceTarget
         self.callerIdentityHash = callerIdentityHash; self.callerCapability = callerCapability
         self.handlerGrant = handlerGrant; self.serveBound = serveBound
-        self.outbound = outbound
+        self.outbound = outbound; self.revokeCaseB = revokeCaseB
     }
 }
 
@@ -367,7 +373,7 @@ public actor Peer {
 
         // Any other path requires auth (§4.2): reject missing author/capability 403.
         // §5.2 verify_request.
-        let verdict = await verifyRequest(env)
+        let (verdict, revokeCaseB) = await verifyRequestRouted(env)
         switch verdict {
         case .authDeny:
             return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
@@ -413,14 +419,16 @@ public actor Peer {
         let caller: Entity? = cap
         let resourceTarget = Capability.ResourceTarget.from(root.data.mapValue("resource"))
         let handlerPatternRel = patternRelative(resolved.pattern)
-        // Post-0.8.3.25 rev 4 S-7: a case-(b) revoke (its `capability` IS the target) was
-        // decided by `verifyRequest`'s case-(b) predicate INSTEAD of capability
+        // Post-0.8.3.25 rev 4 S-7: a case-(b) revoke (its `capability` IS the target AND the
+        // case-(b) predicate held) was decided by that predicate INSTEAD of capability
         // verification; the target is the link being revoked, not an authority, so no
-        // check_permission runs on it. Every other request — a revoke carrying any other
+        // check_permission runs on it. A target-carried revoke the predicate REFUSED is case
+        // (a) (go 9695805, our Q-31 reading): it was verified as an ordinary chain and gets
+        // check_permission here like any other request. Every other request — a revoke carrying any other
         // capability included — is check_permission's alone: the rev-3 "fall back to case
         // (b) after a deny" arm is gone (BEFORE: a narrow non-target capability refused here
         // was then accepted because its author granted the target).
-        if !isCaseBRevoke(root) {
+        if !revokeCaseB {
             let granterFrame = (await granterPeerID(of: cap)) ?? localPeerID
             // S-13 (rev 4): the target handler's declared constraint keys, read from its
             // stored `system/handler` entity (`constraint_keys`, absent = none). Built-in
@@ -459,7 +467,8 @@ public actor Peer {
         let ctx = HandlerContext(
             execute: root, included: env.included, pattern: handlerPatternRel, suffix: resolved.suffix,
             resourceTarget: resourceTarget, callerIdentityHash: root.data.bytesAt("author"),
-            callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, outbound: outbound)
+            callerCapability: caller, handlerGrant: ownGrant, serveBound: bound, outbound: outbound,
+            revokeCaseB: revokeCaseB)
         return await invokeHandler(pattern: handlerPatternRel, operation: operation, requestID: reqID, ctx: ctx)
     }
 
@@ -508,6 +517,19 @@ public actor Peer {
     // MARK: - verify_request (§5.2)
 
     func verifyRequest(_ env: Envelope) async -> Verdict {
+        await verifyRequestRouted(env).verdict
+    }
+
+    /// `verifyRequest`, also reporting whether the request was admitted as an S-7 case-(b)
+    /// revoke — the route dispatch (no check_permission) and the handler (quota-charged
+    /// marker / withdrawal) must follow. Decided ONCE, here.
+    func verifyRequestRouted(_ env: Envelope) async -> (verdict: Verdict, revokeCaseB: Bool) {
+        var caseB = false
+        let v = await verifyRequestBody(env, caseB: &caseB)
+        return (v, v == .allow && caseB)
+    }
+
+    private func verifyRequestBody(_ env: Envelope, caseB: inout Bool) async -> Verdict {
         let execute = env.root
         // 1. content hash check.
         guard let claimedHash = execute.contentHash,
@@ -530,11 +552,20 @@ public actor Peer {
         // Post-0.8.3.25 rev 4 S-7, "How case (b) is carried": a `revoke` whose
         // `capability` is the target (`params.token`) is checked by the case-(b) predicate
         // in place of the chain step — signature and root, author a granter at or above
-        // the target; no expiry, no revocation. Any failure is 403 capability_denied
-        // (a too-deep or unresolvable chain included: `collectChain` fails it closed).
-        if isCaseBRevoke(execute) {
-            return await granterMayRevoke(execute: execute, included: env.included)
-                ? .allow : .authzDeny(code: "capability_denied")
+        // the target; no expiry, no revocation.
+        //
+        // When the predicate does NOT hold the request is CASE (A), not a refusal: ordinary
+        // chain verification below, then check_permission in dispatch, on that same
+        // capability (go-the-reference 9695805; our Q-31 recommendation). That is how a
+        // holder revokes its own token while presenting it: authorized iff the token's own
+        // scope covers `system/capability:revoke`. BEFORE (2026-10-07): any predicate
+        // failure was 403 capability_denied, so a grantee presenting its own revoke-capable
+        // token to revoke it was refused (RevocationRev4Tests.testSelfHeldRevokeIsCaseA).
+        // A constituent below a group root still gets 403: it is not the grantee of the
+        // descendant it names, so the §5.2 grantee == author check refuses it here.
+        if isCaseBRevoke(execute), await granterMayRevoke(execute: execute, included: env.included) {
+            caseB = true
+            return .allow
         }
         let capOpt: Entity?
         if let inc = env.included(capHash) { capOpt = inc } else { capOpt = await store.getByHash(capHash) }

@@ -564,14 +564,21 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(401, "authentication_failed", "")
 	}
 
-	// S-7 rev 4: a revoke carrying its own target as `capability` is case (b) — the
-	// chain step asks granterMayRevoke instead of the ordinary verification, and no
-	// check_permission follows (case (b) needs no capability). The handler is
-	// resolved here only to recognise it; its 404 still answers below, after the
-	// verdict, as before.
+	// S-7 rev 4: a revoke carrying its own target as `capability` is case (b) WHEN the
+	// case-(b) predicate holds — the chain step asks granterMayRevoke instead of the
+	// ordinary verification, and no check_permission follows (case (b) needs no
+	// capability). OTHERWISE it is case (a): a holder presenting its own token to
+	// revoke that token is verified and check_permission'd like any other revoke
+	// (Q-31's recommended reading; go-the-reference decides it the same way).
+	// The predicate is only a ROUTING test here: verifyRequest still authenticates
+	// first and re-asks it. The handler is resolved here only to recognise the
+	// shape; its 404 still answers below, after the verdict, as before.
+	//
+	// BEFORE (2026-10-07, M1 rev 4): the shape alone selected case (b), so a grantee
+	// presenting its own revoke-capable token to revoke it was refused 403.
 	caseB := false
-	if pat, ok := p.resolveHandler(addrPath); ok {
-		caseB = isCaseBRevoke(exec, p.stripLocal(pat))
+	if pat, ok := p.resolveHandler(addrPath); ok && isCaseBRevoke(exec, p.stripLocal(pat)) {
+		caseB = granterMayRevoke(p.localPeer, p.store, exec, env.Included)
 	}
 	switch verifyRequest(p.localPeer, p.store, env, caseB) {
 	case VerdictAuthnFail:
@@ -613,7 +620,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 			granterPeer = p.localPeer
 		}
 		// S-7 rev 4: the rev-3 fallback ("check_permission denied → try case (b)") is
-		// gone; a revoke carrying a capability that is not its target is case (a) only.
+		// gone; a revoke carrying a capability that is not its target — or carrying its
+		// target when the case-(b) predicate fails — is case (a) only.
 		if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern)) {
 			return errOutcome(403, "capability_denied", "")
 		}

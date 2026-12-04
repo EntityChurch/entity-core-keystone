@@ -117,7 +117,10 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         genuine -> junk, F-1 wrong slot, ingest, algorithm), one encoding per varint
 #         (hello peer_id key_type 81 00 -> 400 invalid_request); + 1 R-d 6b fixture row.
 #         Red first: "selftest: 29 of 1155 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1156}"
+#  1157 = 1156 + 1 (2026-10-07; test/m1_rev4.ml B3): a self-held revoke failing the
+#         case-(b) predicate is case (a) (go alignment, Q-31) + its marker row.
+#         Red first: "selftest: 2 of 1157 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1157}"
 
 core() {
   local out

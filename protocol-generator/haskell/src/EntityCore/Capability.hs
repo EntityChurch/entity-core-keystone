@@ -1323,7 +1323,9 @@ isCaseBShaped atCapabilityHandler exec =
 -- OUR READING (reported upstream): a constituent of a multi-granter root is a
 -- granter ONLY for withdrawing its own signature from that root, never "a granter
 -- of a link above" a descendant of it — so a constituent's case-(b) revoke of a
--- link below a group root is refused. 'Nothing' is 403 @capability_denied@.
+-- link below a group root is refused. 'Nothing' routes the request to case (a)
+-- (ordinary verification + check_permission), which refuses it 403
+-- @capability_denied@ unless the presented token itself authorizes the revoke.
 caseBRevoke :: Text -> Resolver -> [(ByteString, Entity)] -> ByteString -> Entity -> Maybe CaseB
 caseBRevoke localPeer resolve included author target =
   case collectChain resolve target of
@@ -1412,7 +1414,8 @@ withdrawalsBase localPeer = "/" <> localPeer <> "/system/capability/withdrawals"
 -- @atCapabilityHandler@ says the canonical address is this peer's
 -- @system/capability@; with it, a revoke whose @capability@ is its own target is
 -- decided by the case-(b) predicate in the chain step (post-0.8.3.25 rev 4 S-7) —
--- after the same authentication and the same depth bound. @withdrawn@ feeds the
+-- after the same authentication and the same depth bound — and, when that
+-- predicate fails, by the ordinary case-(a) path like any other request. @withdrawn@ feeds the
 -- multi-signature root count.
 verifyRequest :: Text -> Word64 -> (ByteString -> Bool) -> Withdrawn -> Bool -> Resolver -> Envelope -> ReqVerdict
 verifyRequest localPeer nowMs revoked withdrawn atCapabilityHandler resolve env =
@@ -1441,13 +1444,18 @@ verifyRequest localPeer nowMs revoked withdrawn atCapabilityHandler resolve env 
                             -- Arch v7.75 ruling: 400 lets the caller distinguish "shorten
                             -- your chain" from "you lack the capability".
                             | chainExceedsDepth resolve capability -> ReqChainTooDeep
-                            -- S-7 rev 4 case (b): the capability IS the target. Not
-                            -- expiry, not revocation, not grantee == author; any
-                            -- failure is 403 capability_denied.
-                            | isCaseBShaped atCapabilityHandler exec ->
-                                case authorH >>= \a -> caseBRevoke localPeer resolve included a capability of
-                                  Just k -> ReqAllowCaseB k
-                                  Nothing -> ReqAuthzDeny
+                            -- S-7 rev 4 case (b): the capability IS the target and the
+                            -- case-(b) predicate holds (not expiry, not revocation, not
+                            -- grantee == author).
+                            | isCaseBShaped atCapabilityHandler exec
+                            , Just k <- authorH >>= \a -> caseBRevoke localPeer resolve included a capability ->
+                                ReqAllowCaseB k
+                            -- Otherwise — INCLUDING a case-(b)-shaped revoke whose predicate
+                            -- fails, e.g. a grantee presenting its own token to revoke it —
+                            -- it is case (a): ordinary verification here, then check_permission
+                            -- on that same capability at dispatch (aligned with
+                            -- go-the-reference; our Q-31 reading). Until 2026-10-07 a failed
+                            -- predicate was 403 outright, whatever the token's own scope.
                             | otherwise ->
                             case verifyCapabilityChainW withdrawn localPeer nowMs resolve included capability of
                               (_, True) -> ReqUnresolvable
