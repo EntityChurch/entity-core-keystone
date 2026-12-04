@@ -831,19 +831,38 @@ func reqGrants(params Entity) cbor.Value {
 // subset (grantSubset, §5.6) of some grant of the caller's presented capability — and
 // S-15 (revision 11) applies the SAME test to every mint at a caller's request:
 // `request`/`delegate`, a handler's grant at `register`, and a policy entry's grants at
-// `configure`. An empty list is trivially within. Self-issued mint: granter = local
-// peer, so both frames are local.
-func grantsWithinCapability(localPeer string, grantsV cbor.Value, callerCap Entity) bool {
-	return grantsWithin(localPeer, grantsV, grantsOfToken(callerCap))
+// `configure`. An empty list is trivially within.
+//
+// FRAMES (§5.5a surface 4, 0.8.3.32): what is minted is read in THIS peer's frame —
+// this peer signs it — and the presented capability in ITS granter's frame, resources
+// dimension only (grantSubset keeps handlers and the peers default local). A granter
+// that does not resolve in the request's view admits nothing; there is no fallback to
+// the local frame (§6.5).
+// BEFORE (until 2026-11-09, X-12): both sides were read locally ("self-issued mint:
+// granter = local peer, so both frames are local"), which is true of the minted token
+// and false of the presented leaf. A chain X→C holding /{X}/data/* minted /{P}/data/*
+// from an ask of `data/*`, and refused the in-scope ask /{X}/data/sub/*.
+func grantsWithinCapability(localPeer string, grantsV cbor.Value, callerCap Entity, resolve resolveFn) bool {
+	parentFrame, ok := linkGranterPeer(resolve, localPeer, callerCap)
+	if !ok {
+		return false
+	}
+	return grantsWithinFramed(localPeer, parentFrame, grantsV, grantsOfToken(callerCap))
 }
 
-// grantsWithin: every grant of grantsV is a subset of some grant in parentGrants.
+// grantsWithin: every grant of grantsV is a subset of some grant in parentGrants, both
+// sides this peer's own (a policy ceiling).
 func grantsWithin(localPeer string, grantsV cbor.Value, parentGrants []grantRec) bool {
+	return grantsWithinFramed(localPeer, localPeer, grantsV, parentGrants)
+}
+
+// grantsWithinFramed: the minted side read locally, parentGrants in parentFrame.
+func grantsWithinFramed(localPeer, parentFrame string, grantsV cbor.Value, parentGrants []grantRec) bool {
 	for _, cg := range asList(grantsV) {
 		c := parseGrant(cg)
 		hit := false
 		for _, pg := range parentGrants {
-			if grantSubset(localPeer, localPeer, localPeer, c, pg) {
+			if grantSubset(localPeer, localPeer, parentFrame, c, pg) {
 				hit = true
 				break
 			}
@@ -938,7 +957,7 @@ func (h capabilityHandler) request(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(403, "capability_denied", "")
 	}
-	within := func(g cbor.Value) bool { return grantsWithinCapability(h.p.localPeer, g, ctx.callerCap) }
+	within := func(g cbor.Value) bool { return grantsWithinCapability(h.p.localPeer, g, ctx.callerCap, capResolve(ctx.included, h.p.store)) }
 	return h.mintBounded(ctx, reqGrants(params), author, nil, h.p.requestCeiling(ctx, author), mintBound{within: within})
 }
 
@@ -1125,7 +1144,7 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	// valid (landed CAP-2 — the withdrawal form). A configure the peer makes itself (no
 	// caller capability) is its own act and is not bounded. BEFORE (until 2026-10-11):
 	// no bound against the caller — a configure-only token minted any policy.
-	if ctx.hasCap && !grantsWithinCapability(p.localPeer, g, ctx.callerCap) {
+	if ctx.hasCap && !grantsWithinCapability(p.localPeer, g, ctx.callerCap, capResolve(ctx.included, p.store)) {
 		return errOutcome(403, "scope_exceeds_authority", "configure: the entry grants more than the caller's capability covers")
 	}
 	// Revision 14 S-15 rules 2–3 (B3): the entry carries `expires_at` = the presented
@@ -1260,7 +1279,7 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	} else if hasInternal && internalScope.Kind == cbor.KindArray {
 		grantScope = internalScope
 	}
-	if ctx.hasCap && !grantsWithinCapability(p.localPeer, grantScope, ctx.callerCap) {
+	if ctx.hasCap && !grantsWithinCapability(p.localPeer, grantScope, ctx.callerCap, capResolve(ctx.included, p.store)) {
 		return errOutcome(403, "scope_exceeds_authority", "register: the handler's grant exceeds the caller's capability")
 	}
 

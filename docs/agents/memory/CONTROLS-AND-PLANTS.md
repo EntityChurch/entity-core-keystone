@@ -700,7 +700,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   starting point. **Third shape, same day (go, Q-R):** the host disk filled (ENOSPC, five porters building at once against
   ~31 GB free) and a planted suite printed NOTHING, which go's runner read as SURVIVED. Fixed there: a run with no
   `ok`/`FAIL` line is `NO RESULT`. **So the rule is three outcomes plus one: caught · survived · build-failed ·
-  no-result, and only a run that printed a verdict line may be scored.**
+  no-result, and only a run that printed a verdict line may be scored.** **Fourth occurrence (2026-11-09, go, X-12):** a
+  hand-rolled loop scored a plant by `grep -c '^--- FAIL'`. Go refuses an unused variable, so two plants that
+  removed a variable's only use did not compile, and the loop reported `[0]`. That read as "survived", and one of
+  the two was LB, the exact pre-fix defect. Re-planted with `_ = v` they were caught. The class is now four for
+  four in hand-written runners and zero in a shared one, which is the argument for `tools/plant.py`.
 - **Plant the BEHAVIOUR, not one line of it: a defence two layers deep survives a one-layer plant (2026-10-16).**
   Planting "F119 admitted" by relaxing only the closed-wrapper shape check left the row green, because the width
   rule's form check refuses a missing `content_hash` too. That green did not mean the row was blind; it meant the

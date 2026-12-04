@@ -60,10 +60,17 @@ rather than sitting there reading as load-bearing.
 
 | | function | § | dimensions consulted | subject | frame |
 |---|---|---|---|---|---|
-| **L1** | `check_permission` / `check_grant_covers` | §5.2 | 4 | value (resources: a **set**) | local |
-| **L2** | `check_path_permission` | §6.8/§6.3 | **3** — no `peers` | value | local |
-| **L3** | `scope_subset` via `is_attenuated` | §5.5a | 4 | pattern | **per-link granter** |
-| **L4** | `scope_subset` at the §6.2 mint | §6.2 | 4 | pattern | local (both sides) |
+| **L1** | `check_permission` / `check_grant_covers` | §5.2 | 4 | value (resources: a **set**) | local; **resources:** grant patterns in the presented capability's granter frame (`.32`) |
+| **L2** | `check_path_permission` | §6.8/§6.3 | **3** — no `peers` | value | local; **resources:** grant patterns in `frame_of` the authority (`.32`) |
+| **L3** | `scope_subset` via `is_attenuated` | §5.5a | 4 | pattern | local; **resources:** each side in its own granter frame (`.32`) |
+| **L4** | `scope_subset` at the §6.2 mint | §6.2 | 4 | pattern | local; **resources:** minted side local, presented capability in its granter frame (`.32`) |
+
+> **The frame column was revised for spec `0.8.3.32` (2026-11-09).** At `0.8.2.21` this column gave one frame per
+> layer: L1 and L2 `local`, L3 `per-link granter`, L4 `local (both sides)`. Under `0.8.3.32` the frame depends on the
+> dimension: `resources` is read in the granter's frame at all four layers, and handlers, operations and the `peers`
+> default are read locally at all four (§5.4, §5.5a surfaces 1–4, `frame_of`). The L4 entry was wrong for the
+> presented side even before `.32`. It recorded the mint frame every implementation then used, and that frame was the
+> X-12 escalation. The cell counts below do not change: frame is an attribute of a cell, not an axis of the census.
 
 **Axis 2 — dimension.** Four. **Scope type is not an independent axis** — it is fixed per
 dimension by `system/capability/grant-entry`. This halves the space and is the reason a

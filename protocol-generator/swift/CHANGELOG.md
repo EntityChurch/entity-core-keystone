@@ -5,6 +5,14 @@ All notable changes to this peer. Spec-version tracked literally per keystone li
 
 ## [Unreleased]
 
+### Changed — core 0.8.3.32
+- A mint at a caller's request (`request`, `configure`, `register`) reads what it mints in this
+  peer's frame and the presented capability in its granter's frame (§5.5a surface 4). Before, both
+  were read locally, so a capability another peer granted could mint this peer's namespace.
+- A remote caller's `system/signature:keep` names the path P its target is bound at, keeps only its
+  own signature, needs `system/tree:get` on P, and is answered *held* only when the target is bound
+  at P. The peer's own keep is unchanged.
+
 ### Changed — core 0.8.3.27 (the fold), built to the 0.8.3.28 text
 - Every response is signed over its root and names its request, and a caller discards anything
   else, on every binding; a session proof without `channel` and `declarations` is refused in both

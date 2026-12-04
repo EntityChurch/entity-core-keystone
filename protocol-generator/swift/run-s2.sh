@@ -28,6 +28,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 576 -> 581 (2026-11-09, core 0.8.3.32 X-12 + X-2): X12MintFrameTests, 3 cases — request,
+# configure and register read the mint in this peer's frame and the presented capability in its
+# granter's (§5.5a surface 4), delegate the parent link in its granter's; X2RemoteKeepTests, 2 cases
+# — a remote caller's keep walks §6.2's order (P named, signer = author, get P, held = bound at P),
+# and keep is not in the discovery floor. Plants in each test header.
 # RAISED 571 -> 576 (2026-11-03, post-0.8.3.30 C DRAFT 10 item 3c + D DRAFT 3 item 2, K-C-15):
 # KC15Tests, 5 cases — a register/configure retention ends when its grant or entry is no longer
 # bound (unregister, removal, replacement without L; control: replacement with L keeps it), put's
@@ -350,7 +355,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-576}"
+FLOOR="${SWIFT_TEST_FLOOR:-581}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

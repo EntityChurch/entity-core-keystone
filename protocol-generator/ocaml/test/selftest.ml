@@ -793,6 +793,12 @@ let () =
      after the path check and before the precondition; register's pattern from the
      effective target. test/m1_kc15.ml. *)
   M1_kc15.kc15 ~check;
+  (* Core 0.8.3.32 (2026-11-09): X-12, a mint at a caller's request reads the minted side
+     locally and the presented capability in its granter's frame (request, configure,
+     register; delegate's parent link likewise); X-2, a remote caller's keep is bounded by
+     a get of the one path P it names, signs as the author, and is held only at P.
+     test/m1_v32.ml. *)
+  M1_v32.v32 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1011,8 +1017,11 @@ let () =
      2514 = 2477 + 37 (2026-11-03, K-C-15, core proposals C DRAFT 10 item 3c and D DRAFT 3
        item 2, and §6.2's register pattern; test/m1_kc15.ml): REG 13, CFG 11, PUT 4,
        PUT-H 3, PATTERN 7. See run-s2.sh.
+     2579 = 2514 + 65 (2026-11-09, core 0.8.3.32 X-12 and X-2; test/m1_v32.ml 63, m1_c5
+       C5-AUTH +2). Re-pointed, count unchanged: every other C5 / C6 keep row to the
+       peer's OWN keep road (Peer.signature_keep_own). See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2514 in
+  let floor = 2579 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

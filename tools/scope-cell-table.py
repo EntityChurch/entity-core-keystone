@@ -60,7 +60,8 @@ class Layer:
     section: str
     dims: tuple[str, ...]
     subject: str  # what is compared against the scope
-    frame: str  # whose peer_id canonicalization is relative to
+    frame: str  # whose peer_id canonicalization is relative to: handlers, operations, peers
+    res_frame: str  # the same, for the resources dimension (0.8.3.32: it differs)
 
 
 LAYERS = (
@@ -71,6 +72,7 @@ LAYERS = (
         ("handlers", "operations", "peers", "resources"),
         "value (resources: a target SET)",
         "local",
+        "targets + caller excludes local; grant patterns in the presented cap's granter frame (§5.5a surface 1, `pattern_frame`)",
     ),
     Layer(
         "L2",
@@ -79,6 +81,7 @@ LAYERS = (
         ("handlers", "operations", "resources"),
         "value",
         "local",
+        "path local; grant patterns in `frame_of(authority)` (a K-of-N root: local)",
     ),
     Layer(
         "L3",
@@ -86,7 +89,8 @@ LAYERS = (
         "§5.5a",
         ("handlers", "operations", "peers", "resources"),
         "pattern",
-        "per-link granter",
+        "local",
+        "each side in its own granter frame, before the subset (§5.5a surface 2, `absolute`)",
     ),
     Layer(
         "L4",
@@ -94,7 +98,8 @@ LAYERS = (
         "§6.2",
         ("handlers", "operations", "peers", "resources"),
         "pattern",
-        "local (both sides)",
+        "local",
+        "minted side local; presented cap in its granter frame (§5.5a surface 4, X-12)",
     ),
 )
 
@@ -243,7 +248,7 @@ def classify(c: Cell) -> None:
     if L == "L3":
         c.note = (
             (c.note + " · " if c.note else "")
-            + "per-link GRANTER frame (§5.5a); a K-of-N root has no granter and takes local"
+            + "per-link GRANTER frame on resources (§5.5a); a K-of-N root has no granter and takes local"
         )
 
     # ---- peers under 0.8.3.21: a value is `*` or a peer-id, or the scope is unreadable --
@@ -420,7 +425,7 @@ def main() -> int:
         v = ", ".join(f"`{x}`" for x in c.vectors) if c.vectors else "**—**"
         print(
             f"| `{c.cid}` | {c.layer.key} | `{c.layer.fn.split(' ')[0]}` | {c.dim} | "
-            f"{c.stype} | {c.polarity} | `{c.operand}` | {c.layer.frame} | {c.ruled} | {v} |"
+            f"{c.stype} | {c.polarity} | `{c.operand}` | {c.layer.res_frame if c.dim == 'resources' else c.layer.frame} | {c.ruled} | {v} |"
         )
     if collapsed and "--gaps" not in sys.argv:
         print(

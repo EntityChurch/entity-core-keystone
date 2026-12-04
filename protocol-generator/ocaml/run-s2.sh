@@ -315,7 +315,16 @@ kat() {
 #         PATTERN 7 (register reads effective_targets[0], canonicalized). Nothing re-pointed.
 #         Plants P1-P5 each turned named rows red (P2 also the four m1_rev14 B5 retention
 #         rows, which read the same retention); see the test file's header.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2514}"
+#  2579 = 2514 + 65 (2026-11-09, core 0.8.3.32; test/m1_v32.ml 63 + m1_c5 C5-AUTH 2):
+#         X-12 (§5.5a surface 4: request, configure, register read the minted side locally
+#         and the presented capability in its granter's frame; delegate's parent link
+#         likewise, 9 of them) 32, X-2 (a remote caller's keep: P named, signer = author, get P,
+#         held = bound at P; keep not in §4.4's floor) 31 + C5-AUTH 2. Re-pointed, count
+#         unchanged: every other m1_c5 / m1_c6 keep row to the peer's OWN keep road -- they
+#         asserted the withdrawn remote rule (any signer, no resource, held anywhere).
+#         Plants P-X12-LL, -CC, -DL, -FB, P-X2-GET, -SIGNER, -SIGPATH, -HELD each turned
+#         named rows red (test/m1_v32.ml's header).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2579}"
 
 core() {
   local out

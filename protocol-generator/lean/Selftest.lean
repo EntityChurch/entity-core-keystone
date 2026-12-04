@@ -10188,9 +10188,10 @@ def c5Vectors : IO (Except String (List (String × ByteArray × ByteArray × Byt
 /-- A keep request at `peer` by `clientSelf` holding `grants`, params `params`, `extra`
 carried in `included`. Answers (status, code, result entity). -/
 def c5Keep (peer : EntityCore.Peer.Peer) (grants : List Value) (params : Entity)
-    (extra : List Entity := []) (op : String := "keep") : IO (Nat × String × Option Entity) := do
+    (extra : List Entity := []) (op : String := "keep") (resource : Option Value := none) :
+    IO (Nat × String × Option Entity) := do
   let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
-  let exec := tExec "c5-keep" (localAbs peer "system/signature") op params clientSelf.identityHash (some cap.hash)
+  let exec := tExec "c5-keep" (localAbs peer "system/signature") op params clientSelf.identityHash (some cap.hash) resource
   let execSig := EntityCore.Identity.signEntity clientSelf exec
   let env : Envelope := { root := exec, included :=
     [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
@@ -10202,6 +10203,18 @@ def c5Keep (peer : EntityCore.Peer.Peer) (grants : List Value) (params : Entity)
     let res := (field r.root "result").bind ofCbor
     pure (((uintField r.root "status").getD 0).toNat,
           (res.bind (fun e => textField e "code")).getD "", res)
+
+/-- The PEER'S OWN keep (§6.2, 0.8.3.32: *"The peer's own `keep` and a remote caller's differ"*):
+the request check (`keepParse`) and then `keepCore` — any signer, held = bound anywhere or
+retained — the road the peer's own handlers take (`keepEntity`). Answers as `c5Keep` does.
+X-2 (2026-11-09): the identity, key-type, bytes, junk-repair and held rows below asked this
+road through the wire, which since 0.8.3.32 is a remote caller's keep (`x2Cases`). -/
+def c5KeepOwn (peer : EntityCore.Peer.Peer) (params : Entity) : IO (Nat × String × Option Entity) := do
+  let exec := tExec "c5-own" (localAbs peer "system/signature") "keep" params peer.identity.identityHash none
+  let o ← match EntityCore.Peer.keepParse exec with
+    | .error o => pure o
+    | .ok (sigKvs, idKvs) => EntityCore.Peer.keepCore peer sigKvs idKvs
+  pure (o.status, (textField o.result "code").getD "", some o.result)
 
 /-- `system/signature/keep-request` params: both members are DATA maps. -/
 def c5KeepReq (sig : Entity) (identity : Option Value) : Entity :=
@@ -10284,7 +10297,9 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
        | none => false), true),
     ("PCk0 ... a system/handler is bound at system/signature", (hEnt.map (·.typ)) == some "system/handler", true),
     ("PCk0 ... and it holds no grant (its store at a pointer is the peer's own write, §6.8)", noGrant.isNone, true) ]
-  -- keep stores what verifies (+ controls)
+  -- keep stores what verifies (+ controls) — the PEER'S OWN keep (`c5KeepOwn`).
+  -- BEFORE (until 2026-11-09, X-2): the same rows over the wire (`c5Keep`), any signer, no
+  -- resource; a remote caller's keep is now signer = author, by path (`x2Cases`).
   let p1 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let T := make "test/c5-keep" (.map [(.text "k", .uint 1)])
   let T2 := make "test/c5-keep" (.map [(.text "k", .uint 2)])
@@ -10295,15 +10310,15 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   let ptrT2 := s10SlotOf K.peerId T2.hash
   let gT := sign K T
   let idBefore ← EntityCore.Store.getByHash p1.store K.identityHash
-  let k1 ← c5Keep p1 keepG (c5KeepReq gT (some kId))
+  let k1 ← c5KeepOwn p1 (c5KeepReq gT (some kId))
   let k1b ← s10BoundIs p1 ptrT gT
   let k1f ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T.hash
   let k1i ← EntityCore.Store.getByHash p1.store K.identityHash
-  let ks ← c5Keep p1 keepG (c5KeepReq (pcPlusL (sign K T2)) (some kId))
+  let ks ← c5KeepOwn p1 (c5KeepReq (pcPlusL (sign K T2)) (some kId))
   let ksb ← EntityCore.Store.hashAt p1.store ptrT2
-  let kt ← c5Keep p1 keepG (c5KeepReq (pcWith (sign K U) "target" (some (.bytes T2.hash))) (some kId))
+  let kt ← c5KeepOwn p1 (c5KeepReq (pcWith (sign K U) "target" (some (.bytes T2.hash))) (some kId))
   let ktb ← EntityCore.Store.hashAt p1.store ptrT2
-  let ku ← c5Keep p1 keepG (c5KeepReq (sign K U) (some kId))
+  let ku ← c5KeepOwn p1 (c5KeepReq (sign K U) (some kId))
   let kub ← EntityCore.Store.hashAt p1.store (s10SlotOf K.peerId U.hash)
   rows := rows ++ [
     ("PCk1 antecedent: the peer has not met the signer (its identity is not stored)", idBefore.isNone, true),
@@ -10324,15 +10339,15 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   let junk := s10Sig T2.hash K.identityHash s10Zero
   EntityCore.Store.bind p1.store ptrT2 junk
   let gT2 := sign K T2
-  let r1 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let r1 ← c5KeepOwn p1 (c5KeepReq gT2 (some kId))
   let r1b ← s10BoundIs p1 ptrT2 gT2
   let r1f ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T2.hash
-  let r2 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let r2 ← c5KeepOwn p1 (c5KeepReq gT2 (some kId))
   let r2b ← s10BoundIs p1 ptrT2 gT2
   -- a DIFFERENT entity that verifies (a leftover member) already at the pointer: kept as is
   let other := pcWith gT2 "algorithm" (some (.text "ed25519"))
   EntityCore.Store.bind p1.store ptrT2 other
-  let r3 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let r3 ← c5KeepOwn p1 (c5KeepReq gT2 (some kId))
   let r3b ← s10BoundIs p1 ptrT2 other
   -- M1 DRAFT 5 decision 1: an entity of ANOTHER TYPE whose `signature` bytes verify, at the
   -- pointer, is K's signature there (its type is a field; no field is compared) — found by
@@ -10340,16 +10355,16 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   let otherTyped := make "test/not-a-signature" (.map [(.text "signature", (field gT2 "signature").getD (.bytes s10Zero))])
   EntityCore.Store.bind p1.store ptrT2 otherTyped
   let ot1 ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T2.hash
-  let ot2 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let ot2 ← c5KeepOwn p1 (c5KeepReq gT2 (some kId))
   let ot2b ← s10BoundIs p1 ptrT2 otherTyped
   EntityCore.Store.bind p1.store ptrT2 (make "test/not-a-signature" (.map [(.text "signature", .bytes s10Zero)]))
   let ot3 ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T2.hash
   EntityCore.Store.bind p1.store ptrT2 other
   -- relabels: signer rewritten (identity = the one it now names), target rewritten
   let Z := selfOfByte 0x82
-  let rl1 ← c5Keep p1 keepG (c5KeepReq (pcWith gT "signer" (some (.bytes Z.identityHash))) (some Z.peerEntity.data))
+  let rl1 ← c5KeepOwn p1 (c5KeepReq (pcWith gT "signer" (some (.bytes Z.identityHash))) (some Z.peerEntity.data))
   let rl1b ← EntityCore.Store.hashAt p1.store (s10SlotOf Z.peerId T.hash)
-  let rl2 ← c5Keep p1 keepG (c5KeepReq (pcWith gT "target" (some (.bytes T2.hash))) (some kId))
+  let rl2 ← c5KeepOwn p1 (c5KeepReq (pcWith gT "target" (some (.bytes T2.hash))) (some kId))
   let rl2b ← s10BoundIs p1 ptrT2 other
   rows := rows ++ [
     (s!"PCk2 junk at the pointer, then keep of the genuine signature -> 200, stored: true (got {r1.1} {r1.2.1})",
@@ -10385,34 +10400,39 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
     let aNoSigner ← c5Keep p keepG (c5KeepReq (pcWith gH "signer" none) (some kId))
     let aNoTarget ← c5Keep p keepG (c5KeepReq (pcWith gH "target" none) (some kId))
     let aNoBytes ← c5Keep p keepG (c5KeepReq (pcWith gH "signature" none) (some kId))
-    let w ← c5Keep p keepG (c5KeepReq gH (some Z.peerEntity.data))
-    let x ← c5Keep p keepG (c5KeepReq gH (some (.map [(.text "public_key", .bytes K.publicKey),
+    -- From here the PEER'S OWN keep (`c5KeepOwn`): a remote caller's signer is its author,
+    -- whose identity and key the handshake verified, so these refusals are exercised by the
+    -- peer's own road (§6.2, 0.8.3.32). BEFORE (until 2026-11-09, X-2): over the wire.
+    let w ← c5KeepOwn p (c5KeepReq gH (some Z.peerEntity.data))
+    let x ← c5KeepOwn p (c5KeepReq gH (some (.map [(.text "public_key", .bytes K.publicKey),
       (.text "key_type", .text "ed25519"), (.text "note", .text "extra")])))
     -- the extra member WITH a signer naming that 3-member map: the hash matches, K's bytes
     -- verify over H — only "exactly {public_key, key_type}" refuses it
     let id3 : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text "ed25519"),
       (.text "note", .text "extra")]
-    let x3 ← c5Keep p keepG (c5KeepReq (pcWith gH "signer" (some (.bytes (make "system/peer" id3).hash))) (some id3))
+    let x3 ← c5KeepOwn p (c5KeepReq (pcWith gH "signer" (some (.bytes (make "system/peer" id3).hash))) (some id3))
     -- an ed448 identity the signature names: a key_type this peer cannot verify
     let k448 : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text "ed448")]
     let g448 := pcWith gH "signer" (some (.bytes (make "system/peer" k448).hash))
-    let e448 ← c5Keep p keepG (c5KeepReq g448 (some k448))
+    let e448 ← c5KeepOwn p (c5KeepReq g448 (some k448))
     -- C DRAFT 6 item 7: ML-DSA-65 and SLH-DSA are not verifiable here either
     let ktRow (kt : String) : IO (Nat × String × Option Entity) := do
       let kv : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text kt)]
-      c5Keep p keepG (c5KeepReq (pcWith gH "signer" (some (.bytes (make "system/peer" kv).hash))) (some kv))
+      c5KeepOwn p (c5KeepReq (pcWith gH "signer" (some (.bytes (make "system/peer" kv).hash))) (some kv))
     let eMl ← ktRow "ml-dsa-65"
     let eSlh ← ktRow "slh-dsa-sha2-128s"
     let ptrAfter ← EntityCore.Store.hashAt p.store ptrH
-    -- the target only in the keep request's own `included`
+    -- the target only in a keep request's own `included`: the peer's own road has no envelope,
+    -- so this row is the "never stored" half; `x2Cases` carries the target in a remote
+    -- caller's `included`. BEFORE (until 2026-11-09, X-2): over the wire, [C, gC, K] carried.
     let C := make "test/c5-req" (.map [(.text "h", .uint 2)])
     let gC := sign K C
-    let c ← c5Keep p keepG (c5KeepReq gC (some kId)) [C, gC, K.peerEntity]
+    let c ← c5KeepOwn p (c5KeepReq gC (some kId))
     let cT ← EntityCore.Store.getByHash p.store C.hash
     let cS ← EntityCore.Store.getByHash p.store gC.hash
     let cP ← EntityCore.Store.hashAt p.store (s10SlotOf K.peerId C.hash)
     c5Hold p C
-    let c2 ← c5Keep p keepG (c5KeepReq gC (some kId))
+    let c2 ← c5KeepOwn p (c5KeepReq gC (some kId))
     pure [
       ("identity absent -> 400 invalid_params", c5Is a 400 "invalid_params"),
       ("identity without key_type -> 400 invalid_params", c5Is aNoKt 400 "invalid_params"),
@@ -10432,7 +10452,7 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
       ("an identity of key_type ml-dsa-65 -> 400 unsupported_key_type", c5Is eMl 400 "unsupported_key_type"),
       ("an identity of key_type slh-dsa-sha2-128s -> 400 unsupported_key_type", c5Is eSlh 400 "unsupported_key_type"),
       ("... and after all of those the pointer is unchanged (empty)", ptrAfter.isNone),
-      ("a genuine signature over a target carried only in the keep request's included -> 404 target_not_held",
+      ("a genuine signature over a target never stored (own keep) -> 404 target_not_held",
         c5Is c 404 "target_not_held"),
       ("... and afterwards neither the target nor the signature is stored", cT.isNone && cS.isNone && cP.isNone),
       ("control: the same target bound first, the same keep -> 200, stored: true",
@@ -10452,10 +10472,23 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   let wrongOp ← c5Keep p4 [gV ["system/signature"] [] ["drop"]] (c5KeepReq g4 (some kId))
   let pathOnly ← c5Keep p4 [gV ["system/tree"] ["/*/system/signature/*"] ["get", "put", "keep"]] (c5KeepReq g4 (some kId))
   let wrongOpB ← EntityCore.Store.hashAt p4.store (s10SlotOf K.peerId H4.hash)
-  let okOp ← c5Keep p4 keepG (c5KeepReq g4 (some kId))
+  -- 0.8.3.32 (X-2): a remote caller's keep names P, its signer is the author, and it needs a
+  -- system/tree:get of P as well as the keep grant. BEFORE (until 2026-11-09, X-2): K's
+  -- signature, no resource, keepG alone -> 200 ("authorized by the operation alone").
+  let P4 := localAbs p4 ("test/held/" ++ hex H4.hash)   -- where `c5Hold` bound H4
+  let gY4 := sign clientSelf H4
+  let yId : Value := clientSelf.peerEntity.data
+  let keepP := [gV ["system/signature"] ["test/*"] ["keep"]]
+  let keepGetP := keepP ++ [gV ["system/tree"] ["test/*"] ["get"]]
+  let keepAlone ← c5Keep p4 keepP (c5KeepReq gY4 (some yId)) (resource := some (targetsV [P4]))
+  let keepAloneB ← EntityCore.Store.hashAt p4.store (s10SlotOf clientSelf.peerId H4.hash)
+  let okOp ← c5Keep p4 keepGetP (c5KeepReq gY4 (some yId)) (resource := some (targetsV [P4]))
   let unimpl ← c5Keep p4 [gV ["system/signature"] [] ["drop"]] (c5KeepReq g4 (some kId)) (op := "drop")
   rows := rows ++ [
-    (s!"PCk4 a grant naming system/signature and keep, NO grant over any system/signature/ path -> 200 (got {okOp.1} {okOp.2.1})",
+    (s!"PCk4 a keep grant covering P, NO get of P, NO grant over any system/signature/ path -> 403 capability_denied (got {keepAlone.1} {keepAlone.2.1})",
+      c5Is keepAlone 403 "capability_denied", true),
+    ("PCk4 ... and nothing is stored at the author's pointer", keepAloneB.isNone, true),
+    (s!"PCk4 keep + get of P, NO grant over any system/signature/ path -> 200, stored: true (got {okOp.1} {okOp.2.1})",
       okOp.1 == 200 && c5Stored okOp == some true, true),
     (s!"PCk4 control: a grant naming system/signature but not keep -> 403 capability_denied (got {wrongOp.1} {wrongOp.2.1})",
       c5Is wrongOp 403 "capability_denied", true),
@@ -10480,7 +10513,6 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
 
 def c67Cases : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
-  let keepG := [gV ["system/signature"] [] ["keep"]]
   let K := selfOfByte 0x83
   -- ── PCh: held is visible retention ──────────────────────────────────────────────
   let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -10491,12 +10523,14 @@ def c67Cases : IO (List (String × Bool × Bool)) := do
   EntityCore.Store.bind p.store a T
   EntityCore.Store.unbind p.store a
   let stillThere ← EntityCore.Store.getByHash p.store T.hash
-  let k1 ← c5Keep p keepG (c5KeepReq gT (some K.peerEntity.data))
+  -- the PEER'S OWN keep (held = bound anywhere or retained is that road's rule; a remote
+  -- caller's is bound at P, `x2Cases`). BEFORE (until 2026-11-09, X-2): over the wire.
+  let k1 ← c5KeepOwn p (c5KeepReq gT (some K.peerEntity.data))
   let k1p ← EntityCore.Store.hashAt p.store (s10SlotOf K.peerId T.hash)
   EntityCore.Store.bind p.store a T
   EntityCore.Store.bind p.store b T
   EntityCore.Store.unbind p.store a
-  let k2 ← c5Keep p keepG (c5KeepReq gT (some K.peerEntity.data))
+  let k2 ← c5KeepOwn p (c5KeepReq gT (some K.peerEntity.data))
   rows := rows ++ [
     ("PCh antecedent: removing T's only binding leaves T in the content store", stillThere.isSome, true),
     (s!"PCh keep of a genuine signature over T after its only binding was deleted -> 404 target_not_held (got {k1.1} {k1.2.1})",
@@ -10864,6 +10898,290 @@ def kc15Cases : IO (List (String × Bool × Bool)) := do
       outcomeAnswer seam == (400, "invalid_resource") && seamNone, true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- X-2 (core 0.8.3.32, 2026-11-09, `x2Cases`): a REMOTE caller's `system/signature:keep`
+-- (§6.2 *"The peer's own `keep` and a remote caller's differ [MUST]"*), through `dispatch`
+-- in-process (an established connection, no socket), rung by rung, each refusal beside the
+-- control that differs from it in that rung, the author's pointer unwritten after each:
+--   X2-0 dispatch's scope check first · X2-1 not a keep-request → invalid_params · X2-2
+--   exactly one concrete P (path_required / ambiguous_resource / malformed_resource) · X2-3
+--   signer = author, P not under system/signature → invalid_params · X2-4 identity · bytes →
+--   signature_unverified · X2-5 get P (the presented capability in its GRANTER's frame, and
+--   the tree's serve bound) → 403 capability_denied · X2-6 held = bound AT P — not elsewhere,
+--   not retained, not carried in `included` → 404 target_not_held · X2-7 the control → 200 at
+--   the author's pointer · X2-F get P read in a foreign granter's frame.
+-- The peer's own keep (any signer, held = bound anywhere or retained) is `c5KeepOwn`'s rows.
+-- PLANTED red 2026-11-09, one at a time in a scratch copy, each built: no get-P check → 10
+-- (X2-5 ×4, X2-F, PCk4 keep-alone ×2, and the pointer rows after them) · no signer = author →
+-- 2 (X2-3 another signer) · no system/signature refusal → 1 (X2-3, answered 404) · held =
+-- `Store.held` → 5 (X2-6 elsewhere / another entity / retained). Nothing outside these reddened.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def x2Cases : IO (List (String × Bool × Bool)) := do
+  let sign := EntityCore.Identity.signEntity
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let L := p.localPeer
+  let Y := clientSelf                       -- `c5Keep`'s author
+  let S := selfOfByte 0x84                  -- another signer
+  let X := selfOfByte 0x85                  -- a foreign granter (X2-F)
+  let T := make "test/x2-keep" (.map [(.text "t", .uint 1)])
+  let P := localAbs p ("test/x2/" ++ hex T.hash)
+  EntityCore.Store.bind p.store P T
+  let sigY := sign Y T
+  let yId : Value := Y.peerEntity.data
+  let ptrY := s10SlotOf Y.peerId T.hash
+  let req := c5KeepReq sigY (some yId)
+  let both := [gV ["system/signature"] ["*"] ["keep"], gV ["system/tree"] ["test/*"] ["get"]]
+  let at_ (ts : List String) : Option Value := some (targetsV ts)
+  let unwritten : IO Bool := do pure (← EntityCore.Store.hashAt p.store ptrY).isNone
+  -- X2-0 / X2-1 / X2-2
+  let r0 ← c5Keep p [gV ["system/tree"] ["test/*"] ["get"]] (c5KeepReq sigY none)
+  let r1 ← c5Keep p both (c5KeepReq sigY none)
+  let r2a ← c5Keep p both req
+  let r2b ← c5Keep p both req (resource := at_ [P, localAbs p "test/x2/other"])
+  let r2c ← c5Keep p both req (resource := at_ ["test/x2/*"])
+  let r2d ← c5Keep p both req (resource := at_ ["test/x2/"])
+  let r2e ← c5Keep p both req (resource := some (targetsExclV [P] [P]))
+  let w2 ← unwritten
+  -- X2-3
+  let r3a ← c5Keep p both (c5KeepReq (sign S T) (some S.peerEntity.data)) (resource := at_ [P])
+  let r3aB ← EntityCore.Store.hashAt p.store (s10SlotOf S.peerId T.hash)
+  let sigPath := localAbs p ("system/signature/" ++ hex T.hash)
+  let bothSig := both ++ [gV ["system/tree"] ["system/signature/*"] ["get"]]
+  let r3b ← c5Keep p bothSig req (resource := at_ [sigPath])
+  let w3 ← unwritten
+  -- X2-4 (key_type cannot fail once signer = author: the handshake verified that key)
+  let r4a ← c5Keep p both (c5KeepReq sigY (some S.peerEntity.data)) (resource := at_ [P])
+  let r4b ← c5Keep p both (c5KeepReq (pcWith sigY "signature" (some (.bytes s10Zero))) (some yId)) (resource := at_ [P])
+  let w4 ← unwritten
+  -- X2-5: get P before held
+  let outside := localAbs p ("other/x2/" ++ hex T.hash)
+  let r5a ← c5Keep p both req (resource := at_ [outside])
+  EntityCore.Store.bind p.store outside T
+  let r5b ← c5Keep p both req (resource := at_ [outside])
+  EntityCore.Store.unbind p.store outside
+  let r5c ← c5Keep p [gV ["system/signature"] ["*"] ["keep"]] req (resource := at_ [P])
+  let w5 ← unwritten
+  -- X2-6: held = bound at P
+  let empty := localAbs p "test/x2/empty"
+  let r6a ← c5Keep p both req (resource := at_ [empty])
+  let T3 := make "test/x2-keep" (.map [(.text "t", .uint 3)])   -- never stored
+  let r6b ← c5Keep p both (c5KeepReq (sign Y T3) (some yId)) [T3, Y.peerEntity] (resource := at_ [empty])
+  let r6bS ← EntityCore.Store.getByHash p.store T3.hash
+  let second := localAbs p "test/x2/second"
+  EntityCore.Store.bind p.store second (make "test/x2-keep" (.map [(.text "t", .uint 2)]))
+  let r6c ← c5Keep p both req (resource := at_ [second])
+  let T4 := make "test/x2-keep" (.map [(.text "t", .uint 4)])
+  let owner := make "test/x2-owner" (.map [(.text "o", .uint 1)])
+  EntityCore.Store.putEntity p.store T4
+  EntityCore.Store.bind p.store (localAbs p "test/x2/owner") owner
+  EntityCore.Store.retain p.store T4.hash owner.hash
+  let t4Held ← EntityCore.Store.held p.store T4.hash
+  let r6d ← c5Keep p both (c5KeepReq (sign Y T4) (some yId)) (resource := at_ [empty])
+  let r6dB ← EntityCore.Store.hashAt p.store (s10SlotOf Y.peerId T4.hash)
+  let w6 ← unwritten
+  -- X2-7: the control every refusal above differs from in one rung
+  let r7 ← c5Keep p both req (resource := at_ [P])
+  let r7v ← EntityCore.Peer.signatureFoundAt p Y.peerEntity T.hash
+  let r7b ← c5Keep p both req (resource := at_ [P])
+  -- X2-F: get P's resources read in the presented capability's GRANTER's frame
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let R := r56Tok p.identity.identityHash X.identityHash [gV ["*"] ["/*/*"] ["*"]] [("created_at", u now)]
+  let leaf (getRes : String) : Entity := r56Tok X.identityHash Y.identityHash
+    [gV ["system/signature"] ["/" ++ L ++ "/*"] ["keep"], gV ["system/tree"] [getRes] ["get"]]
+    [("created_at", u now)] (parent := some R.hash)
+  let viaX (lf : Entity) : IO (Nat × String × Option Entity) := do
+    let exec := tExec "x2f" (localAbs p "system/signature") "keep" req Y.identityHash (some lf.hash) (at_ [P])
+    r56Run p Y exec (r4Pairs [R, sign p.identity R, lf, sign X lf, X.peerEntity, p.identity.peerEntity])
+  let rF ← viaX (leaf "test/*")
+  let rFc ← viaX (leaf ("/" ++ L ++ "/test/*"))
+  pure [
+    (s!"X2-0 no keep grant, a malformed request, no resource -> 403 (dispatch's scope check first) (got {r0.1} {r0.2.1})",
+      r0.1 == 403, true),
+    (s!"X2-1 identity absent, no resource -> 400 invalid_params (before the resource ladder) (got {r1.1} {r1.2.1})",
+      c5Is r1 400 "invalid_params", true),
+    (s!"X2-2 no resource -> 400 path_required (got {r2a.1} {r2a.2.1})", c5Is r2a 400 "path_required", true),
+    (s!"X2-2 two targets -> 400 ambiguous_resource (got {r2b.1} {r2b.2.1})", c5Is r2b 400 "ambiguous_resource", true),
+    (s!"X2-2 a pattern target -> 400 malformed_resource (got {r2c.1} {r2c.2.1})", c5Is r2c 400 "malformed_resource", true),
+    (s!"X2-2 a trailing-/ listing target -> 400 malformed_resource (got {r2d.1} {r2d.2.1})", c5Is r2d 400 "malformed_resource", true),
+    (s!"X2-2 P excluded by the caller's own exclude -> 400 path_required (got {r2e.1} {r2e.2.1})", c5Is r2e 400 "path_required", true),
+    ("X2-2 ... and the author's pointer is unwritten", w2, true),
+    (s!"X2-3 a genuine signature by ANOTHER signer, at P -> 400 invalid_params (got {r3a.1} {r3a.2.1})",
+      c5Is r3a 400 "invalid_params", true),
+    ("X2-3 ... and nothing is stored at that signer's pointer", r3aB.isNone, true),
+    (s!"X2-3 P under /LOCAL/system/signature/, get of it granted -> 400 invalid_params (got {r3b.1} {r3b.2.1})",
+      c5Is r3b 400 "invalid_params", true),
+    ("X2-3 ... and the author's pointer is unwritten", w3, true),
+    (s!"X2-4 an identity that is not the one the author's signature names -> 400 signature_unverified (got {r4a.1} {r4a.2.1})",
+      c5Is r4a 400 "signature_unverified", true),
+    (s!"X2-4 bytes that do not verify -> 400 signature_unverified (got {r4b.1} {r4b.2.1})",
+      c5Is r4b 400 "signature_unverified", true),
+    ("X2-4 ... and the author's pointer is unwritten", w4, true),
+    (s!"X2-5 P outside the caller's get, nothing bound there -> 403 capability_denied (got {r5a.1} {r5a.2.1})",
+      c5Is r5a 403 "capability_denied", true),
+    (s!"X2-5 P outside the caller's get, T bound there -> 403 capability_denied (the same answer) (got {r5b.1} {r5b.2.1})",
+      c5Is r5b 403 "capability_denied", true),
+    (s!"X2-5 the keep grant alone, T bound at P -> 403 capability_denied (got {r5c.1} {r5c.2.1})",
+      c5Is r5c 403 "capability_denied", true),
+    ("X2-5 ... and the author's pointer is unwritten", w5, true),
+    (s!"X2-6 nothing bound at P (T bound elsewhere) -> 404 target_not_held (got {r6a.1} {r6a.2.1})",
+      c5Is r6a 404 "target_not_held", true),
+    (s!"X2-6 the target carried only in the request's included -> 404 target_not_held (got {r6b.1} {r6b.2.1})",
+      c5Is r6b 404 "target_not_held", true),
+    ("X2-6 ... and the carried target is not stored", r6bS.isNone, true),
+    (s!"X2-6 another entity bound at P, T bound elsewhere -> 404 target_not_held (got {r6c.1} {r6c.2.1})",
+      c5Is r6c 404 "target_not_held", true),
+    ("X2-6 antecedent: T4 is HELD for the peer's own keep (retained, its owner bound)", t4Held, true),
+    (s!"X2-6 ... a remote caller's keep of T4 at P (T4 retained, not bound at P) -> 404 target_not_held (got {r6d.1} {r6d.2.1})",
+      c5Is r6d 404 "target_not_held" && r6dB.isNone, true),
+    ("X2-6 ... and the author's pointer is unwritten", w6, true),
+    (s!"X2-7 control: the author's signature over T, bound at P, keep + get P -> 200, stored: true (got {r7.1} {r7.2.1})",
+      r7.1 == 200 && c5Stored r7 == some true, true),
+    ("X2-7 ... at the AUTHOR's pointer, where the §3.5 recipe finds it", c5Path r7 == some ptrY && r7v, true),
+    (s!"X2-7 ... the same keep again -> 200, stored: false (got {r7b.1})", r7b.1 == 200 && c5Stored r7b == some false, true),
+    (s!"X2-F get granted as X's relative test/* (X's namespace, not ours) -> 403 capability_denied (got {rF.1} {rF.2.1})",
+      c5Is rF 403 "capability_denied", true),
+    (s!"X2-F control: get granted as /LOCAL/test/* by X -> 200 (got {rFc.1} {rFc.2.1})", rFc.1 == 200, true) ]
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- X-12 (core 0.8.3.32 §5.5a surface 4, 2026-11-09, `x12Cases`): a mint at a caller's request
+-- reads what is minted in THIS peer's frame and the presented capability in ITS granter's —
+-- canon(new, P) ⊆ canon(presented, granter(presented)), resources only. Through `dispatch`
+-- in-process (an established connection, no socket); `delegate` is same-peer-only here (501
+-- to any other author), so its rows call `capabilityHandler` directly:
+--   R : P → X  grants [data(rRes), mint]     (root, signed by P)
+--   L : X → C  grants [data(lRes), mint]     (parent R, signed by X)
+-- L's relative `data/*` is X's `/{X}/data/*`: an ask of `data/*` is `/{P}/data/*`, outside L.
+-- BEFORE (until 2026-11-09, X-12): `withinCaller` read both sides locally (A, A′, B″ and the
+-- configure/register refusals answered 200; B, B′ answered 403), and delegate read its parent
+-- link locally (D-1, D-4 answered 200; D-2, D-3 403).
+-- PLANTED red 2026-11-09 (scratch copy, each built): the presented side read locally
+-- (local-both) → 21 (A, A′, B, B′, B″, every configure/register row, D-1..D-4) · the ask read
+-- in the caller's frame (caller-both) → 13 (A, B″, C, the four refusals ×2 postures, D-1, D-4)
+-- · delegate's parent read locally → 5 (D-1..D-5). No row outside x12Cases reddened.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def x12Data (res : List String) : Value := gV ["*"] res ["*"]
+
+def x12Mint (P : String) : Value :=
+  gV ["system/capability", "system/handler", "system/tree"] ["/" ++ P ++ "/system/*"]
+    ["request", "configure", "register", "delegate"]
+
+/-- L (X → C, `lRes`, parent R : P → X, `rRes`) and what a request presenting it carries. -/
+def x12Chain (p : EntityCore.Peer.Peer) (X C : EntityCore.Identity.Self) (rRes lRes : List String)
+    (now : Nat) : Entity × List Entity :=
+  let R := r56Tok p.identity.identityHash X.identityHash [x12Data rRes, x12Mint p.localPeer] [("created_at", u now)]
+  let Lk := r56Tok X.identityHash C.identityHash [x12Data lRes, x12Mint p.localPeer] [("created_at", u now)]
+    (parent := some R.hash)
+  (Lk, [Lk, R, EntityCore.Identity.signEntity p.identity R, EntityCore.Identity.signEntity X Lk,
+        X.peerEntity, p.identity.peerEntity])
+
+def x12Send (p : EntityCore.Peer.Peer) (C : EntityCore.Identity.Self) (cap : Entity) (inc : List Entity)
+    (rel op : String) (params : Entity) (res : Option Value := none) : IO (Nat × String) := do
+  let exec := tExec "x12" (localAbs p rel) op params C.identityHash (some cap.hash) res
+  pure (m11Ans (← r56Run p C exec (r4Pairs inc)))
+
+def x12Ask (ask : String) : Entity :=
+  make "system/capability/request" (.map [(.text "grants", .array [x12Data [ask]])])
+
+def x12Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let X := selfOfByte 0x86
+  let C := selfOfByte 0x87
+  -- ── request, under open grants (no policy ceiling masks the frame) ─────────────────
+  let p ← EntityCore.Peer.create (openGrants := true) (conformance := false)
+  let P := p.localPeer
+  let xd := "/" ++ X.peerId ++ "/data/"
+  let (Lk, ch) := x12Chain p X C [xd ++ "*"] ["data/*"] now
+  let req (cap : Entity) (inc : List Entity) (ask : String) := x12Send p C cap inc "system/capability" "request" (x12Ask ask)
+  let a ← req Lk ch "data/*"
+  let a' ← req Lk ch ("/" ++ P ++ "/data/*")
+  let b ← req Lk ch (xd ++ "sub/*")
+  let b' ← req Lk ch (xd ++ "*")
+  let b'' ← req Lk ch "data/sub/*"
+  let (LC, chC) := x12Chain p X C [xd ++ "*", "/" ++ P ++ "/data/*"] ["/" ++ P ++ "/data/*"] now
+  let c ← req LC chC "data/*"
+  let RD := r56Tok p.identity.identityHash C.identityHash [x12Data ["data/*"], x12Mint P] [("created_at", u now)]
+  let d ← req RD [RD, EntityCore.Identity.signEntity p.identity RD, p.identity.peerEntity] "data/*"
+  -- the handler, in-process, with X's identity NOT in the view: no fallback to the local frame
+  let unres ← EntityCore.Peer.capabilityHandler p
+    (tExec "x12u" "system/capability" "request" (x12Ask "data/sub/*") C.identityHash (some Lk.hash))
+    (some Lk) (r4Pairs (ch.filter (fun e => !baEq e.hash X.peerEntity.hash)))
+  rows := rows ++ [
+    (s!"X12 request A  ask data/* (= /P/data/*, outside L's /X/data/*) -> 403 scope_exceeds_authority (got {a})",
+      r4Is a 403 "scope_exceeds_authority", true),
+    (s!"X12 request A' ask /P/data/* (absolute, outside L) -> 403 scope_exceeds_authority (got {a'})",
+      r4Is a' 403 "scope_exceeds_authority", true),
+    (s!"X12 request B  ask /X/data/sub/* (inside L) -> 200 (got {b})", b.1 == 200, true),
+    (s!"X12 request B' ask /X/data/* (equal to L) -> 200 (got {b'})", b'.1 == 200, true),
+    (s!"X12 request B'' ask data/sub/* (= /P/data/sub/*) -> 403 scope_exceeds_authority (got {b''})",
+      r4Is b'' 403 "scope_exceeds_authority", true),
+    (s!"X12 request C  L names /P/data/* (R covers it), ask data/* -> 200 (got {c})", c.1 == 200, true),
+    (s!"X12 request D  a root P -> C data/*, ask data/* -> 200 (the same-peer control) (got {d})", d.1 == 200, true),
+    (s!"X12 request: L's granter unresolvable in the view, ask data/sub/* -> 403 scope_exceeds_authority, no local fallback (got {outcomeAnswer unres})",
+      outcomeAnswer unres == (403, "scope_exceeds_authority"), true) ]
+  -- ── configure and register, in both postures ──────────────────────────────────────
+  for (posture, open_, sd) in [("open grants", true, (0x88 : UInt8)), ("discovery floor", false, (0x8C : UInt8))] do
+    let q ← EntityCore.Peer.create (openGrants := open_) (conformance := false)
+    let qxd := "/" ++ X.peerId ++ "/data/*"
+    let (Lq, chq) := x12Chain q X C [qxd] ["data/*"] now
+    let conf (b : UInt8) (res : String) : IO ((Nat × String) × Bool) := do
+      let pp := (selfOfByte b).peerId
+      let r ← x12Send q C Lq chq "system/capability" "configure" (m11Entry pp [x12Data [res]])
+      pure (r, (← r14Entry q pp).isSome)
+    let (c1, c1b) ← conf sd "data/*"
+    let (c2, c2b) ← conf (sd + 1) qxd
+    let reg (pat res : String) : IO ((Nat × String) × Bool) := do
+      let r ← x12Send q C Lq chq "system/handler" "register" (m11RegReq pat (some [x12Data [res]]))
+        (some (targetsV ["system/handler/" ++ pat]))
+      pure (r, (← r14Grant q pat).isSome)
+    let (g1, g1b) ← reg "app/x12-refused" "data/*"
+    let (g2, g2b) ← reg "app/x12-admitted" qxd
+    rows := rows ++ [
+      (s!"X12 configure ({posture}): grants data/* (= /P/data/*) under L -> 403 scope_exceeds_authority (got {c1})",
+        r4Is c1 403 "scope_exceeds_authority", true),
+      (s!"X12 configure ({posture}): ... and no entry is written", c1b, false),
+      (s!"X12 configure ({posture}) control: grants /X/data/* -> 200, the entry written (got {c2})",
+        c2.1 == 200 && c2b, true),
+      (s!"X12 register ({posture}): requested_scope data/* under L -> 403 scope_exceeds_authority (got {g1})",
+        r4Is g1 403 "scope_exceeds_authority", true),
+      (s!"X12 register ({posture}): ... and no grant is bound", g1b, false),
+      (s!"X12 register ({posture}) control: requested_scope /X/data/* -> 200, the grant bound (got {g2})",
+        g2.1 == 200 && g2b, true) ]
+  -- ── delegate (same-peer-only: in-process at capabilityHandler) ─────────────────────
+  -- §5.5a surfaces 2/4, `is_attenuated` with `frame_of`: the child (this peer signs it) in
+  -- this peer's frame, the PARENT LINK in its granter's. Lp : X → P (parent R : P → X).
+  let pd ← EntityCore.Peer.create (openGrants := true) (conformance := false)
+  let me := pd.identity
+  let dxd := "/" ++ X.peerId ++ "/data/"
+  let Rd := r56Tok me.identityHash X.identityHash [x12Data [dxd ++ "*"]] [("created_at", u now)]
+  let Lp := r56Tok X.identityHash me.identityHash [x12Data ["data/*"]] [("created_at", u now)] (parent := some Rd.hash)
+  let Ls := r56Tok me.identityHash me.identityHash [x12Data ["data/*"]] [("created_at", u now)]
+  let dlg (parent : Entity) (res : String) (inc : List Entity) : IO (Nat × String) := do
+    let exec := tExec "x12d" "system/capability" "delegate"
+      (make "system/capability/delegate-request" (.map [(.text "parent", .bytes parent.hash),
+        (.text "grants", .array [x12Data [res]])])) me.identityHash none
+    pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler pd exec (some parent) (r4Pairs inc)))
+  let incX := [Lp, Rd, X.peerEntity]
+  let d1 ← dlg Lp "data/*" incX
+  let d2 ← dlg Lp (dxd ++ "sub/*") incX
+  let d3 ← dlg Lp (dxd ++ "*") incX
+  let d4 ← dlg Lp "data/sub/*" incX
+  let d5 ← dlg Lp "data/sub/*" [Lp, Rd]
+  let d6 ← dlg Ls "data/sub/*" [Ls]
+  rows := rows ++ [
+    (s!"X12 delegate D-1 child data/* (= /P/data/*) under parent X->P data/* (= /X/data/*) -> 403 scope_exceeds_authority (got {d1})",
+      r4Is d1 403 "scope_exceeds_authority", true),
+    (s!"X12 delegate D-2 child /X/data/sub/* -> 200 (got {d2})", d2.1 == 200, true),
+    (s!"X12 delegate D-3 child /X/data/* (equal) -> 200 (got {d3})", d3.1 == 200, true),
+    (s!"X12 delegate D-4 child data/sub/* (= /P/data/sub/*) -> 403 scope_exceeds_authority (got {d4})",
+      r4Is d4 403 "scope_exceeds_authority", true),
+    (s!"X12 delegate D-5 the parent's granter unresolvable, child data/sub/* -> 403 scope_exceeds_authority, no local fallback (got {d5})",
+      r4Is d5 403 "scope_exceeds_authority", true),
+    (s!"X12 delegate D-6 control: a parent P granted (P -> P data/*), child data/sub/* -> 200 (got {d6})", d6.1 == 200, true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -10883,7 +11201,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -28,9 +28,18 @@
 //                                       `entity` absent or null removes the binding (404 not_found
 //                                       on an unbound path).
 //
-// Every wire row is driven through `dispatch` on an established connection. A target is made
-// HELD by binding it at a test path (`hold`) — C DRAFT 6: content-store presence is not held.
-// BEFORE (DRAFT 5): `store.putEntity(t)` made it held.
+// A target is made HELD by binding it at a test path (`hold`) — C DRAFT 6: content-store presence
+// is not held. BEFORE (DRAFT 5): `store.putEntity(t)` made it held.
+//
+// X-2 (core 0.8.3.32 §6.2, "The peer's own `keep` and a remote caller's differ `[MUST]`"): a
+// REMOTE caller's keep names the path P its target is bound at, signs as itself, may `get` P, and
+// is held only at P. The shape, identity, key-type, bytes, junk-repair and held rows here assert
+// the PEER'S OWN road (`keep` below → `Peer.keepOwn`), which is unchanged — any signer, held =
+// bound anywhere or retained; "they are exercised by the peer's own keep". The remote road's
+// order is `X2RemoteKeepTests`.
+// BEFORE (until 2026-11-09, X-2): every row was driven through `dispatch` as x keeping y's
+// signature with no `resource` — the withdrawn remote rule (any signer over the wire, held =
+// bound anywhere or retained).
 
 import XCTest
 import Foundation
@@ -91,8 +100,6 @@ final class SignatureKeepTests: XCTestCase {
         ])
     }
 
-    /// The operation grant: `system/signature` + `keep`, and no resources at all.
-    func keepCap() throws -> BuiltEntity { try cap([grant("system/signature", ["keep"])]) }
 
     struct Answer { let status: UInt64?; let code: String?; let result: CBORValue? }
 
@@ -109,19 +116,31 @@ final class SignatureKeepTests: XCTestCase {
         return Answer(status: resp.entity.data.uintAt("status"), code: r?.mapValue("data")?.textAt("code"), result: r)
     }
 
-    /// `system/signature:keep` with a raw params data map.
-    func keepRaw(_ peer: Peer, _ data: CBORValue, cap c: BuiltEntity? = nil, extra: [BuiltEntity] = [],
-                 rid: String) async throws -> Answer {
-        let params = try Model.make(type: "system/signature/keep-request", data: data)
-        return try await dispatch(peer, uri: "system/signature", op: "keep", params: params,
-                                  cap: try c ?? keepCap(), extra: extra, rid: rid)
+    /// The PEER'S OWN keep with a raw keep-request data map (`Peer.keepOwn`). `rid` names the row.
+    /// BEFORE (until 2026-11-09, X-2): `system/signature:keep` dispatched by x under a keep grant naming no resources.
+    func keepRaw(_ peer: Peer, _ data: CBORValue, rid: String) async throws -> Answer {
+        switch await peer.keepOwn(data) {
+        case let .refused(st, code):
+            return Answer(status: st, code: code, result: nil)
+        case let .kept(path, st):
+            return Answer(status: 200, code: nil,
+                          result: .textMap([("data", .textMap([("path", .text(path)), ("stored", .bool(st))]))]))
+        }
     }
 
-    func keep(_ peer: Peer, _ sig: CBORValue, identity: CBORValue?, cap c: BuiltEntity? = nil,
-              extra: [BuiltEntity] = [], rid: String) async throws -> Answer {
+    func keep(_ peer: Peer, _ sig: CBORValue, identity: CBORValue?, rid: String) async throws -> Answer {
         var f: [(String, CBORValue)] = [("signature", sig)]
         if let i = identity { f.append(("identity", i)) }
-        return try await keepRaw(peer, .textMap(f), cap: c, extra: extra, rid: rid)
+        return try await keepRaw(peer, .textMap(f), rid: rid)
+    }
+
+    /// A REMOTE caller's keep over the wire: x keeps ITS OWN signature, naming `targets`.
+    func remoteKeep(_ peer: Peer, _ sig: CBORValue, cap c: BuiltEntity, targets: [String]?,
+                    extra: [BuiltEntity] = [], rid: String) async throws -> Answer {
+        let params = try Model.make(type: "system/signature/keep-request",
+                                    data: .textMap([("signature", sig), ("identity", peerData(x))]))
+        return try await dispatch(peer, uri: "system/signature", op: "keep", params: params, cap: c,
+                                  targets: targets, extra: extra, rid: rid)
     }
 
     func stored(_ a: Answer) -> Bool? {
@@ -242,7 +261,7 @@ final class SignatureKeepTests: XCTestCase {
             r = try await keep(peer, sd, identity: peerData(y), rid: "k-ok")
             XCTAssertEqual(r.status, 200, "\(where_) (got \(r.code ?? ""))")
             XCTAssertEqual(stored(r), true, where_)
-            XCTAssertEqual(r.result?.mapValue("type")?.textValue, "system/signature/keep-result")
+            // (The wire result's `type`, keep-result, is asserted on the remote road, X2RemoteKeepTests.)
             XCTAssertEqual(r.result?.mapValue("data")?.textAt("path"), p, where_)
             let held = await peer.store.hashAt(path: p)
             XCTAssertEqual(held, try Model.make(type: "system/signature", data: sd).hash, where_)
@@ -339,39 +358,61 @@ final class SignatureKeepTests: XCTestCase {
         }
     }
 
+    /// Over the wire — the one road with an `included` to read. x keeps its own signature over t
+    /// at P, under a grant covering keep and get P: t carried only in the request is not held.
+    /// BEFORE (until 2026-11-09, X-2): x kept y's signature with no `resource`, and the control
+    /// held t at any path; now the control binds t AT P.
     func testKeepReadsNothingFromItsIncluded() async throws {
         for (where_, peer) in try await peers() {
             let t = try target("onlyincluded-\(where_)")
-            let sd = try sigData(t.hash, by: y)
+            let sd = try sigData(t.hash, by: x)
             let sigEntity = try Model.make(type: "system/signature", data: sd)
+            let p = "/" + local.peerID + "/test/held/" + Hex.encode(t.hash)
+            let c = try cap([grant("system/signature", ["keep"], resources: ["*"]),
+                             grant("system/tree", ["get"], resources: ["test/*"])])
             // The target (and the signature and identity) carried only in the keep's own included.
-            let r = try await keep(peer, sd, identity: peerData(y), extra: [t, sigEntity, y.peerEntity], rid: "k-oi")
+            let r = try await remoteKeep(peer, sd, cap: c, targets: [p], extra: [t, sigEntity], rid: "k-oi")
             XCTAssertEqual(r.status, 404, where_); XCTAssertEqual(r.code, "target_not_held", where_)
             let tHeld = await peer.store.getByHash(t.hash); XCTAssertNil(tHeld, "\(where_): target stored")
             let sHeld = await peer.store.getByHash(sigEntity.hash); XCTAssertNil(sHeld, "\(where_): signature stored")
-            let b = await peer.store.isBound(path: pointer(y, t.hash)); XCTAssertFalse(b, where_)
-            // Control: the same target stored first, then the same keep → 200.
+            let b = await peer.store.isBound(path: pointer(x, t.hash)); XCTAssertFalse(b, where_)
+            // Control: the same target bound at P first, then the same keep → 200.
             await hold(peer, t.entity)
-            let ok = try await keep(peer, sd, identity: peerData(y), extra: [t, sigEntity, y.peerEntity], rid: "k-oi-ok")
+            let ok = try await remoteKeep(peer, sd, cap: c, targets: [p], extra: [t, sigEntity], rid: "k-oi-ok")
             XCTAssertEqual(ok.status, 200, "\(where_) control (got \(ok.code ?? ""))")
             XCTAssertEqual(stored(ok), true, where_)
         }
     }
 
-    // MARK: - §6 keep is authorized by the operation
+    // MARK: - §6 keep is authorized by the operation AND by get P (remote road)
 
+    /// A remote caller's keep needs the keep grant over P (dispatch) and that it may `get` P
+    /// (§6.2 0.8.3.32: "a `system/tree:get` of P by this caller would pass `check_caller_path`").
+    /// BEFORE (until 2026-11-09, X-2): "a grant naming system/signature + keep, no path grant →
+    /// 200" — keep was authorized by the operation alone, with y's signature and no resource.
     func testKeepIsAuthorizedByTheOperation() async throws {
         let peer = try await Peer(seed: localSeed)
         let t = try target("auth"); await hold(peer, t.entity)
-        let sd = try sigData(t.hash, by: y)
+        let p = "/" + local.peerID + "/test/held/" + Hex.encode(t.hash)
+        let sd = try sigData(t.hash, by: x)
         // A grant over every signature path by tree:put, and the handler without the operation.
-        let noKeep = try cap([grant("system/signature", ["get"]),
-                              grant("system/tree", ["put"], resources: ["/*/system/signature/*"])])
-        var r = try await keep(peer, sd, identity: peerData(y), cap: noKeep, rid: "k-a403")
+        let noKeep = try cap([grant("system/signature", ["get"], resources: ["*"]),
+                              grant("system/tree", ["put"], resources: ["/*/system/signature/*"]),
+                              grant("system/tree", ["get"], resources: ["test/*"])])
+        var r = try await remoteKeep(peer, sd, cap: noKeep, targets: [p], rid: "k-a403")
         XCTAssertEqual(r.status, 403, "a grant not naming keep (got \(r.code ?? ""))")
-        do { let b = await peer.store.isBound(path: pointer(y, t.hash)); XCTAssertFalse(b) }
-        r = try await keep(peer, sd, identity: peerData(y), rid: "k-a200")
-        XCTAssertEqual(r.status, 200, "a grant naming system/signature + keep, no path grant (got \(r.code ?? ""))")
+        do { let b = await peer.store.isBound(path: pointer(x, t.hash)); XCTAssertFalse(b) }
+        // The keep grant alone, over every path: no get P → 403 capability_denied.
+        let keepOnly = try cap([grant("system/signature", ["keep"], resources: ["*"])])
+        r = try await remoteKeep(peer, sd, cap: keepOnly, targets: [p], rid: "k-a403g")
+        XCTAssertEqual(r.status, 403, "keep alone, no get P (got \(r.code ?? ""))")
+        XCTAssertEqual(r.code, "capability_denied")
+        do { let b = await peer.store.isBound(path: pointer(x, t.hash)); XCTAssertFalse(b) }
+        // keep + get P → 200.
+        let both = try cap([grant("system/signature", ["keep"], resources: ["*"]),
+                            grant("system/tree", ["get"], resources: [p])])
+        r = try await remoteKeep(peer, sd, cap: both, targets: [p], rid: "k-a200")
+        XCTAssertEqual(r.status, 200, "keep + get P (got \(r.code ?? ""))")
         XCTAssertEqual(stored(r), true)
     }
 

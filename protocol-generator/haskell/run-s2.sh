@@ -339,7 +339,13 @@ run() {
 #         unbound or replaced, per target, with controls), PO1-PO2 (put: path ->
 #         admission -> expected_hash), RP1 (register / unregister read the pattern from
 #         the effective target, canonicalized). Five plants, each red on its named rows.
-FLOOR="${HS_TEST_FLOOR:-1071}"
+#   1077 = 2026-11-09, core 0.8.3.32 (X-12, X-2), +6 Core32Spec: X12 request / configure /
+#         register / delegate (a mint reads the presented capability, or delegate's parent,
+#         in its granter's frame), X2 the remote keep's order (one row, every rung), FL keep
+#         not in the floor. Re-pointed, not added: PostCSpec KP1-KP3, KP5, KP6, KP9, KP10 ask
+#         the peer's OWN keep (ownKeep); KP3's carried-target row and KP4 the remote road
+#         (KP4: keep grant alone 200 -> 403, keep + get P -> 200). Seven plants, each red.
+FLOOR="${HS_TEST_FLOOR:-1077}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

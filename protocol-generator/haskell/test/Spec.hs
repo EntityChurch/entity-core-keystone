@@ -59,6 +59,7 @@ import qualified Amend2Spec
 import qualified Amend3Spec
 import qualified Post29Spec
 import qualified KC15Spec
+import qualified Core32Spec
 import qualified PTSpec
 import qualified ExporterVectorSpec
 import qualified TypeRegistrySpec
@@ -123,5 +124,6 @@ main = hspec $ do
   Amend3Spec.spec
   Post29Spec.spec
   KC15Spec.spec
+  Core32Spec.spec
   PTSpec.spec
   ExporterVectorSpec.spec

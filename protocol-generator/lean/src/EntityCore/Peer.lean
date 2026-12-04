@@ -242,7 +242,8 @@ handlers handlers' tree WRITES to it:
 * `system/protocol/connect` — the handshake mint READS `system/capability/policy/…` and
   `system/capability/revocations/…` (declared; reads are not gated in this peer).
 * `system/type`, `system/validate/echo` — pure: none.
-* `system/signature` — `keep` stores at a §3.5 invariant pointer in ANY signer's namespace, but
+* `system/signature` — `keep` stores at a §3.5 invariant pointer in the signer's namespace (any
+  signer for the peer's own keep; the AUTHOR's for a remote caller's, 0.8.3.32), but
   as the PEER'S OWN write under `keep`'s contract (§6.8 peer-level writes; post-0.8.3.30 C
   DRAFT 5 §2 item 3c: *"no grant over any `system/signature/` path is issued for it"*): none.
 * `system/validate/dispatch-outbound` — NARROW BY DESIGN (GUIDE-CONFORMANCE §7a.1): with a
@@ -592,11 +593,53 @@ def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
     | .valid => pure !(← isRevoked peer durableEnv p)
     | _ => pure false
 
-/-- `system/signature:keep`'s steps b–f (post-0.8.3.30 C §2 item 3c; the ORDER is ruled at
-DRAFT 6: *"It checks in this order, and answers the first that fails"*), shared by the keep
-operation (`signatureHandler`, after its step a) and the peer's own handlers
-(`keepAuthoritySigs`, `register` — C DRAFT 7 item 3c: *"a handler of the peer's own keeps one
-through `keep` as well"*). `sigKvs` / `idKvs` are the two maps AS CARRIED.
+/-- `keep`'s identity, key-type and bytes checks (b–d below), in that order, shared by the
+peer's own keep (`keepCore`) and a remote caller's (`signatureHandler`, 0.8.3.32). Answers the
+signature and identity entities as carried, the target, and the signer's peer_id. -/
+def keepAdmit (sigKvs idKvs : List (Value × Value)) :
+    Except Outcome (Entity × Entity × ByteArray × String) :=
+  let unverified (m : String) : Except Outcome (Entity × Entity × ByteArray × String) :=
+    .error (err 400 "signature_unverified" (some m))
+  let unsupported : Except Outcome (Entity × Entity × ByteArray × String) :=
+    .error (err 400 "unsupported_key_type" (some "keep: a key_type this peer cannot verify"))
+  let sig := make "system/signature" (.map sigKvs)
+  let identity := make "system/peer" (.map idKvs)
+  let keyOf (k : Value) : Option String := match k with | .text t => some t | _ => none
+  let names := idKvs.map (fun kv => keyOf kv.1)
+  let exactlyTwo := idKvs.length == 2 && names.contains (some "public_key") && names.contains (some "key_type")
+  let signerOk := match bytesField sig "signer" with | some sh => baEq sh identity.hash | none => false
+  if !(exactlyTwo && signerOk) then
+    unverified "keep: identity is not the identity the signature's signer names"
+  else if textField identity "key_type" != some "ed25519" then unsupported
+  else match bytesField sig "target" with
+  | none => unverified "keep: the signature names no target"
+  | some target =>
+    if !EntityCore.Identity.verifiesOver sig target identity then
+      unverified "keep: the signature does not verify over its target under its signer's key"
+    else match EntityCore.Identity.peerIdOf identity with
+    | none => unsupported
+    | some pid => .ok (sig, identity, target, pid)
+
+/-- `keep`'s step f, the PEER'S OWN write at the signer's invariant pointer, unless what is
+there already verifies; the identity goes to the content store either way. -/
+def keepStore (peer : Peer) (sig identity : Entity) (target : ByteArray) (pid : String) : IO Outcome := do
+  let ptr := "/" ++ pid ++ "/system/signature/" ++ hex target
+  let already ← match ← EntityCore.Store.getAt peer.store ptr with
+    | some cur => pure (EntityCore.Identity.verifiesOver cur target identity)
+    | none => pure false
+  EntityCore.Store.putEntity peer.store identity
+  if !already then EntityCore.Store.bind peer.store ptr sig
+  pure (ok (make "system/signature/keep-result"
+    (.map [(.text "path", .text ptr), (.text "stored", .bool !already)])))
+
+/-- The PEER'S OWN `system/signature:keep`, steps b–f (post-0.8.3.30 C §2 item 3c; the ORDER is
+ruled at DRAFT 6: *"It checks in this order, and answers the first that fails"*), used by the
+peer's own handlers (`keepAuthoritySigs`, `register` — C DRAFT 7 item 3c: *"a handler of the
+peer's own keeps one through `keep` as well"*): any signer, and held = bound anywhere or
+retained. `sigKvs` / `idKvs` are the two maps AS CARRIED. b–d are `keepAdmit` and f is
+`keepStore`, which a remote caller's keep (`signatureHandler`) shares; e is this road's alone.
+BEFORE (until 2026-11-09, X-2): the keep OPERATION (`signatureHandler`) took this road too, so a
+remote caller learned whether the peer held an entity at a path it could not read.
 
 b. `identity` is the identity `signer` names only when its RAW map has EXACTLY the two members
    `{public_key, key_type}` (read off the decoded CBOR map, never re-encoded from a struct
@@ -616,32 +659,12 @@ f. if the pointer already holds an entity whose bytes verify over `target` under
    identity is stored in the content store. Result `system/signature/keep-result {path,
    stored}`. -/
 def keepCore (peer : Peer) (sigKvs idKvs : List (Value × Value)) : IO Outcome := do
-  let unverified (m : String) : Outcome := err 400 "signature_unverified" (some m)
-  let unsupported : Outcome := err 400 "unsupported_key_type" (some "keep: a key_type this peer cannot verify")
-  let sig := make "system/signature" (.map sigKvs)
-  let identity := make "system/peer" (.map idKvs)
-  let keyOf (k : Value) : Option String := match k with | .text t => some t | _ => none
-  let names := idKvs.map (fun kv => keyOf kv.1)
-  let exactlyTwo := idKvs.length == 2 && names.contains (some "public_key") && names.contains (some "key_type")
-  let signerOk := match bytesField sig "signer" with | some sh => baEq sh identity.hash | none => false
-  if !(exactlyTwo && signerOk) then
-    return unverified "keep: identity is not the identity the signature's signer names"
-  if textField identity "key_type" != some "ed25519" then return unsupported
-  let some target := bytesField sig "target"
-    | return unverified "keep: the signature names no target"
-  if !EntityCore.Identity.verifiesOver sig target identity then
-    return unverified "keep: the signature does not verify over its target under its signer's key"
-  if !(← EntityCore.Store.held peer.store target) then
-    return err 404 "target_not_held" (some "keep: this peer does not hold the signed entity")
-  let some pid := EntityCore.Identity.peerIdOf identity | return unsupported
-  let ptr := "/" ++ pid ++ "/system/signature/" ++ hex target
-  let already ← match ← EntityCore.Store.getAt peer.store ptr with
-    | some cur => pure (EntityCore.Identity.verifiesOver cur target identity)
-    | none => pure false
-  EntityCore.Store.putEntity peer.store identity
-  if !already then EntityCore.Store.bind peer.store ptr sig
-  pure (ok (make "system/signature/keep-result"
-    (.map [(.text "path", .text ptr), (.text "stored", .bool !already)])))
+  match keepAdmit sigKvs idKvs with
+  | .error o => pure o
+  | .ok (sig, identity, target, pid) =>
+    if !(← EntityCore.Store.held peer.store target) then
+      return err 404 "target_not_held" (some "keep: this peer does not hold the signed entity")
+    keepStore peer sig identity target pid
 
 /-- The in-process form of a keep-request: a signature entity and the identity that signed it,
 through `keepCore` (steps b–f). Used by the peer's own handlers. -/
@@ -1853,16 +1876,36 @@ def mintReadabilityRefusal (grants : List Value) : Option Outcome :=
 /-- `request`'s subset-validation (landed §6.2), the ONE subset test every mint at a
 caller's request uses (revision 11, S-15: `register`, `configure`): every requested grant
 is a `grantSubset` of some grant of the caller's PRESENTED capability. No capability (an
-internal call) bounds nothing here — `none` is never "the caller holds everything". -/
-def withinCaller (peer : Peer) (callerCap : Option Entity) (reqGrants : List Value) : Bool :=
-  match callerCap with
-  | none => false
-  | some cap =>
+internal call) bounds nothing here — `none` is never "the caller holds everything".
+
+FRAMES (§5.5a surface 4, 0.8.3.32): what is minted is read in THIS peer's frame — this peer
+signs it — and the presented capability in ITS granter's frame (`presentedFrame`), resources
+dimension only (`grantSubset` keeps handlers, operations and the `peers` default local, and
+reads each side's excludes in that side's frame). `parentFrame = none` is a granter that does
+not resolve in the request's view, and admits nothing — no fallback to the local frame (§6.5).
+BEFORE (until 2026-11-09, X-12): both sides were read locally, which is true of the minted
+token and false of a foreign-granted presented link: a chain X→C holding `data/*` (X's
+`/{X}/data/*`) minted `/{P}/data/*` from an ask of `data/*`, and refused the in-scope ask
+`/{X}/data/sub/*`. -/
+def withinCaller (peer : Peer) (callerCap : Option Entity) (parentFrame : Option String)
+    (reqGrants : List Value) : Bool :=
+  match callerCap, parentFrame with
+  | some cap, some frame =>
       let parentGrants := EntityCore.Capability.grantsOfToken cap
       reqGrants.all (fun cg =>
         let c := EntityCore.Capability.parseGrant cg
         parentGrants.any (fun pg =>
-          EntityCore.Capability.grantSubset peer.localPeer peer.localPeer peer.localPeer c pg))
+          EntityCore.Capability.grantSubset peer.localPeer peer.localPeer frame c pg))
+  | _, _ => false
+
+/-- §5.5a `frame_of` for a capability presented at a mint (0.8.3.32): its single granter's
+peer_id, resolved through the request's view (`included`, then the store) and derived (§7.4);
+a multi-signature root's is this peer's; `none` when the granter does not resolve. -/
+def presentedFrame (peer : Peer) (exec : Entity) (included : List (ByteArray × Entity))
+    (callerCap : Option Entity) : IO (Option String) :=
+  match callerCap with
+  | none => pure none
+  | some cap => linkGranterPeer peer { root := exec, included } cap
 
 /-- The one mint path of `request` and `delegate`. §3.6 rule 1's `peers` refusal sits
 here, BEFORE the subset check: a minted capability carries only peer-ids (0.8.3.21). -/
@@ -1882,7 +1925,12 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     | some eg => reqGrants.all (fun cg =>
         let c := EntityCore.Capability.parseGrant cg
         eg.any (fun pg => EntityCore.Capability.grantSubset peer.localPeer peer.localPeer peer.localPeer c (EntityCore.Capability.parseGrant pg)))
-  let bounded := withinCaller peer callerCap reqGrants && withinEntry
+  -- §5.5a surface 4 (request) / surface 2 (delegate): the bound — the presented capability,
+  -- or delegate's PARENT LINK — is read in its own granter's frame, the child in this peer's.
+  let boundFrame ← match callerCap with
+    | none => pure none
+    | some c => linkGranterPeer peer (env.getD { root := c, included := [] }) c
+  let bounded := withinCaller peer callerCap boundFrame reqGrants && withinEntry
   if !bounded then pure (err 403 "scope_exceeds_authority")
   else do
     -- §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
@@ -1966,8 +2014,9 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
            | none => EntityCore.Store.getByHash peer.store granteeHash)
          let pid := authorEnt.bind EntityCore.Identity.peerIdOf
          let entry ← matchedPolicyEntryOf peer granteeHash pid
+         -- The request's view, for the presented capability's granter frame (X-12).
          mintBounded peer callerCap (reqGrantsOf params) (reqTtlOf params) granteeHash none
-           none entry)
+           (some { root := exec, included }) entry)
   | "delegate" =>
     (match params.bind (fun p => bytesField p "parent") with
      | none => pure (err 400 "unexpected_params" (some "delegate: parent required"))
@@ -2049,10 +2098,13 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
        -- `request`'s subset test; beyond it, 403 scope_exceeds_authority and nothing is
        -- written. An empty `grants` is trivially within (landed CAP-2). An internal call
        -- (no capability) is the peer's own configuration and is not a caller's request.
-       else if callerCap.isSome && !withinCaller peer callerCap (reqGrantsOf params) then
-         pure (err 403 "scope_exceeds_authority" (some "configure: grants exceed the caller's capability"))
+       -- §5.5a surface 4 (0.8.3.32, X-12): the entry's grants in this peer's frame, the
+       -- presented capability in its granter's (`withinCaller`).
        else match params with
             | some p => do
+                if callerCap.isSome
+                    && !withinCaller peer callerCap (← presentedFrame peer exec included callerCap) (reqGrantsOf params) then
+                  return err 403 "scope_exceeds_authority" (some "configure: grants exceed the caller's capability")
                 -- §6.2 0.8.3.26 rule 2: the entry's `expires_at` (the presented capability's)
                 -- must be later than the mint time; else 403 capability_expired, nothing written.
                 if let some x := callerCap.bind (fun c => uintField c "expires_at") then
@@ -2170,7 +2222,9 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
           | some (.array l), _ => l
           | _, some (.array l) => l
           | _, _ => []
-        if callerCap.isSome && !withinCaller peer callerCap grantScope then
+        -- §5.5a surface 4 (0.8.3.32, X-12): the handler grant in this peer's frame, the
+        -- presented capability in its granter's (`withinCaller`).
+        if callerCap.isSome && !withinCaller peer callerCap (← presentedFrame peer exec included callerCap) grantScope then
           return err 403 "scope_exceeds_authority" (some "register: the handler's grant exceeds the caller's capability")
         let now ← EntityCore.Net.nowMs ()
         -- §6.2 0.8.3.26 rule 2: the grant's `expires_at` (the presented capability's) must be
@@ -2323,18 +2377,69 @@ def keepParse (exec : Entity) : Except Outcome (List (Value × Value) × List (V
   | some _, none => bad "keep: identity is required"
   | _, _ => bad "keep: signature and identity are DATA maps"
 
-/-- `system/signature:keep` (§6.2, post-0.8.3.30 C §2 item 3c): *"stores a signature at its
-invariant pointer, and stores nothing that does not verify"*. Step a is `keepParse`; b–f are
-`keepCore`, which the peer's own handlers share. The write is the PEER'S OWN (§6.8 peer-level
-writes), made under `keep`'s contract — this handler declares no scope and holds no grant
-(`ownGrantsFor`), and no path capability is consulted. Authority is on the operation:
-dispatch's `check_permission` against a grant naming `system/signature` and `keep`.
+/-- A canonical `/{peer}/system/signature`, or anything under it — any peer's (0.8.3.32: *"a
+signature pointer is never a held location for a remote caller"*). -/
+def underSignaturePath (canonical : String) : Bool :=
+  match canonical.splitOn "/" with
+  | "" :: _peer :: "system" :: "signature" :: _ => true
+  | _ => false
+
+/-- `system/signature:keep` at a REMOTE CALLER's request (§6.2, 0.8.3.32: *"The peer's own `keep`
+and a remote caller's differ [MUST]"*). Dispatch's scope check has already applied the
+caller's `keep` grant to `resource`, so its 403 precedes everything here. Then, first failure
+answers:
+  a. params not a keep-request (`keepParse`)                         → 400 invalid_params
+  b. the EFFECTIVE targets of `resource` (after the caller's excludes) are not exactly one
+     concrete path P → 400 path_required (none) / ambiguous_resource (more than one) /
+     malformed_resource (a pattern, the root or a trailing-`/` listing) — §3.3 as `treePut`
+     assigns them; an inadmissible path is `invalid_path`, as at `treeGet`
+  c. `signature.signer` is not the request's `author`, or P is `/{any}/system/signature` or
+     under it                                                         → 400 invalid_params
+  d–f. identity · key_type · the bytes (`keepAdmit`, shared with the peer's own keep)
+  g. a `system/tree:get` of P by this caller would fail `check_caller_path` — the presented
+     capability in its granter's frame (`ctx.granterPeer`) AND `system/tree`'s serve bound,
+     handler pattern `system/tree` (`callerPathAllowed`)              → 403 capability_denied
+  h. the entity BOUND AT P is not the one `target` names              → 404 target_not_held
+Every check before h reads the request, the capability and the serve bound, never the peer's
+state, so h is exactly the answer `get P` already gives this caller. A retention is never
+*held* for a remote caller, and neither is the content store; nothing in `included` is read.
+The pointer is the author's (signer = author). The write is the PEER'S OWN (§6.8 peer-level
+writes) — this handler declares no scope and holds no grant (`ownGrantsFor`).
+BEFORE (until 2026-11-09, X-2): a, then `keepCore` — any signer, no resource, held = bound
+anywhere or retained, authorized by the `keep` operation alone.
 Lifetime (*"a kept signature lasts as long as the peer holds its target"*): this peer has no
 garbage collection, so nothing is ever collected and there is nothing to do. -/
-def signatureHandler (peer : Peer) (exec : Entity) : IO Outcome := do
-  match keepParse exec with
+def signatureHandler (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
+  match keepParse ctx.exec with
   | .error o => pure o
-  | .ok (sigKvs, idKvs) => keepCore peer sigKvs idKvs
+  | .ok (sigKvs, idKvs) =>
+  let (eff, _) := EntityCore.Capability.effectiveTargets peer.localPeer ctx.exec
+  match eff with
+  | [] => pure (err 400 "path_required" (some "keep: a remote caller's keep names the path P its target is bound at"))
+  | [target0] =>
+    let target := EntityCore.Capability.normalizeUri target0   -- D-15
+    if !pathFlexOk target (write := false) then pure (err 400 "invalid_path" (some target))
+    else if isPatternPath target || target == "" || target.endsWith "/" then
+      pure (err 400 "malformed_resource" (some target))
+    else do
+    let path := canonPath peer.localPeer target
+    let signerIsAuthor := match bytesField ctx.exec "author", (mapGet (.map sigKvs) "signer") with
+      | some a, some (.bytes s) => baEq a s
+      | _, _ => false
+    if !signerIsAuthor then
+      return err 400 "invalid_params" (some "keep: at a remote caller's request the signer is the author")
+    if underSignaturePath path then
+      return err 400 "invalid_params" (some "keep: a signature pointer is never a held location for a remote caller")
+    match keepAdmit sigKvs idKvs with
+    | .error o => pure o
+    | .ok (sig, identity, tgt, pid) =>
+      if !(← callerPathAllowed peer { ctx with pattern := "system/tree" } "get" path) then
+        return err 403 "capability_denied" (some path)
+      match ← EntityCore.Store.getAt peer.store path with
+      | some e => if baEq e.hash tgt then keepStore peer sig identity tgt pid
+                  else pure (err 404 "target_not_held" (some path))
+      | none => pure (err 404 "target_not_held" (some path))
+  | _ => pure (err 400 "ambiguous_resource" (some "keep: more than one effective target"))
 
 -- ── §6.5 envelope `included` (revision 11, D8) ─────────────────────────────────
 -- Carrying a thing persists nothing: what an envelope's `included` carries — signatures,
@@ -2927,7 +3032,9 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
                | "system/capability" => capabilityHandler peer exec callerCap env.included (some granterPeer)
                | "system/handler" => handlersHandler peer exec callerCap env.included
                | "system/type" => typesHandler peer exec
-               | "system/signature" => signatureHandler peer exec
+               | "system/signature" =>
+                 signatureHandler peer { exec, callerCap, pattern := "system/signature",
+                                         granterPeer := some granterPeer }
                | "system/validate/echo" => echoHandler peer exec
                -- §1.4 PD-2 needs the OWNING handler's peer-relative pattern (Dimension
                -- 1 is matched peer-relative) and the parent envelope (the §7a.2a

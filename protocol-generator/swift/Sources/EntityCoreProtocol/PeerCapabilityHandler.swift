@@ -35,8 +35,10 @@ extension Peer {
             // S-15 (B1): a handler a CALLER registers gets a grant ⊆ the caller's presented
             // capability, by `request`'s subset test — beyond it, 403
             // scope_exceeds_authority, before anything is written.
+            // Each side in its own frame (§5.5a surface 4, 0.8.3.32): `presentedFrame`.
             let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
-            if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), callerGrants) {
+            if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), callerGrants,
+                                  presentedFrame: await presentedFrame(ctx)) {
                 return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
             }
             // §6.2 *Mints at a caller's request* rule 2 (0.8.3.26): the grant's `expires_at`
@@ -279,13 +281,40 @@ extension Peer {
     }
 
     /// S-15: every grant in `scope` ⊆ the caller's presented capability, by the subset
-    /// test `capability:request` applies (§6.2; both sides in the LOCAL frame). An empty
-    /// scope is within anything.
-    func scopeWithinCaller(_ scope: [CBORValue], _ callerGrants: [Capability.GrantEntry]) -> Bool {
-        scope.allSatisfy { g in
+    /// test `capability:request` applies (§6.2). An empty scope is within anything.
+    ///
+    /// FRAMES (§5.5a surface 4, 0.8.3.32): what is minted is read in THIS peer's frame — this
+    /// peer signs it — and the presented capability in ITS granter's frame
+    /// (`presentedFrame`), resources dimension only (`grantSubset` keeps handlers, operations
+    /// and the `peers` default local). A `nil` frame — a granter that does not resolve in the
+    /// request's view — admits nothing; there is no fallback to the local frame (§6.5).
+    /// BEFORE (until 2026-11-09, X-12): both sides were read in the LOCAL frame, which is
+    /// true of the minted grant and false of a presented leaf another peer granted. A chain
+    /// X→C holding /{X}/data/* minted /{P}/data/* from an ask of `data/*`, and refused the
+    /// in-scope ask /{X}/data/sub/*.
+    func scopeWithinCaller(_ scope: [CBORValue], _ callerGrants: [Capability.GrantEntry],
+                           presentedFrame: String?) -> Bool {
+        if scope.isEmpty { return true }
+        guard let frame = presentedFrame else { return false }
+        return scope.allSatisfy { g in
             Capability.grantCoveredBy(Capability.GrantEntry.from(g), callerGrants,
-                                      childFrame: localPeerID, parentFrame: localPeerID, localPeerID: localPeerID)
+                                      childFrame: localPeerID, parentFrame: frame, localPeerID: localPeerID)
         }
+    }
+
+    /// The §5.5a frame the PRESENTED capability's resources are read in at a mint (surface 4):
+    /// its granter's peer_id through the request's view — the frame dispatch already resolved
+    /// (`ctx.callerFrame`), else resolved here through `included` and the store; a multi-sig
+    /// root's is this peer's (`granterFrame`). No capability: this peer's own act, local.
+    /// `nil` = the granter does not resolve, which the caller refuses.
+    func presentedFrame(_ ctx: HandlerContext) async -> String? {
+        if let f = ctx.callerFrame { return f }
+        guard let cap = ctx.callerCapability else { return localPeerID }
+        var view = ctx.included
+        if let gh = cap.data.bytesAt("granter"), view[HashKey(gh)] == nil, let gp = await store.getByHash(gh) {
+            view[HashKey(gh)] = gp
+        }
+        return granterFrame(of: cap, view: view)
     }
 
     enum HandlerPatternDerivation { case pattern(String), refused(UInt64, String) }
@@ -361,22 +390,20 @@ extension Peer {
         }
         // Validate each requested grant is a subset of the caller's authenticated cap.
         let callerGrants = Capability.grants(of: callerCap)
-        // §6.2 MINT-TIME subset check — the capability-handler surface, NOT the
-        // §5.5 dispatch chain walk. Both sides stay on the LOCAL frame, matching
-        // go and ocaml.
+        // §6.2 MINT-TIME subset check — the capability-handler surface, NOT the §5.5 dispatch
+        // chain walk. §5.5a surface 4 (0.8.3.32): the ask in THIS peer's frame, the presented
+        // capability in its granter's (`scopeWithinCaller`, which carries the rule and its
+        // BEFORE). "Both single-frame readings are non-conformant."
         //
-        // This used to pass the caller cap's granter as `parentFrame`. For a
-        // DELEGATED caller cap that frame is the caller's peer, and §5.5a
-        // canonicalization makes a bare `*` granter-LOCAL — so the child's `["*"]`
-        // became `/<thisPeer>/*` while the parent's identical `["*"]` became
-        // `/<callerPeer>/*`, and a grant could not be a subset of ITSELF. Same
-        // bare-star trap as A-PD-017, reached from the frame side rather than the
-        // seed side.
+        // BEFORE (until 2026-11-09, X-12): both sides on the LOCAL frame, "matching go and
+        // ocaml". The reason given for it — a delegated cap's bare `*` read as `/<callerPeer>/*`
+        // could not cover the identical child `*` read as `/<thisPeer>/*` — is the rule
+        // working, not a trap: that ask names this peer's namespace, which the delegated cap
+        // never granted. (The shape it reverted — the granter frame as `parentFrame` — is
+        // this one; it failed then because `grantSubset` also framed handlers and `peers`.)
         let requestedGrants = requested.map { Capability.GrantEntry.from($0) }
-        for rg in requestedGrants {
-            if !Capability.grantCoveredBy(rg, callerGrants, childFrame: localPeerID, parentFrame: localPeerID, localPeerID: localPeerID) {
-                return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
-            }
+        if !scopeWithinCaller(requested, callerGrants, presentedFrame: await presentedFrame(ctx)) {
+            return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
         }
         // Mint the token with the requested grants, granted to the caller.
         guard let grantee = ctx.callerIdentityHash else {
@@ -591,8 +618,11 @@ extension Peer {
         // S-15 (B1): the entry's `grants` ⊆ the caller's presented capability, by
         // `request`'s subset test — else 403 scope_exceeds_authority. An empty `grants`
         // is within anything and stays valid (landed CAP-2, the withdrawal form).
+        // Each side in its own frame (§5.5a surface 4, 0.8.3.32) — the consequence is largest
+        // here: an entry admitted wider than the presented capability mints at every later
+        // handshake and renew.
         let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
-        if !scopeWithinCaller(g, callerGrants) {
+        if !scopeWithinCaller(g, callerGrants, presentedFrame: await presentedFrame(ctx)) {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
         }
         // §6.2 rule 2 (0.8.3.26): an entry whose `expires_at` would not be later than the

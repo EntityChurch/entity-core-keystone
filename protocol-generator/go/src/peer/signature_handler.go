@@ -122,43 +122,149 @@ func identityExactlyTwo(m cbor.Value) bool {
 	return true
 }
 
+// keep is a REMOTE CALLER's keep (0.8.3.32, §6.2 "The peer's own keep and a remote
+// caller's differ [MUST]"). Dispatch's scope check has already applied the caller's keep
+// grant to `resource`, so its 403 precedes everything here. Then, first failure answers:
+//
+//	a. params not a keep-request                                     → 400 invalid_params
+//	b. the EFFECTIVE targets of `resource` (after the caller's excludes) are not exactly
+//	   one concrete path P → 400 path_required / ambiguous_resource / malformed_resource
+//	   (§3.3, as tree:put assigns them; a malformed path is invalid_path, as at put)
+//	c. signature.signer is not the request's author, or P is under a
+//	   system/signature/ path                                        → 400 invalid_params
+//	d–f. identity · key_type · the bytes (keepAdmit, shared with the peer's own keep)
+//	g. a system/tree:get of P by this caller would fail check_caller_path — the presented
+//	   capability in its granter's frame, and system/tree's serve bound
+//	                                                                 → 403 capability_denied
+//	h. the entity bound at P is not the one `target` names           → 404 target_not_held
+//
+// Every check before h reads the request, the capability and the serve bound, never the
+// peer's state, so h is exactly the answer `get P` already gives this caller: `keep`
+// answers *held* only at a path the caller may read. A retention is never *held* for a
+// remote caller, and neither is the content store. The pointer is the author's.
+// BEFORE (until 2026-11-09, X-2): a remote caller's keep took the peer's own road —
+// any signer, held = bound anywhere or retained, no resource — so it answered whether
+// the peer held an entity the caller could not read, at any path.
 func (h signatureHandler) keep(ctx *dispatchCtx) outcome {
-	kr, ok := decodeKeepRequest(ctx.exec)
+	p, exec := h.p, ctx.exec
+	kr, ok := decodeKeepRequest(exec)
 	if !ok {
 		return errOutcome(400, "invalid_params", "keep: params are not a keep-request (signature, identity{public_key, key_type})")
 	}
-	return h.p.keepVerified(kr)
+	eff, hasResource := effectiveTargets(p.localPeer, exec)
+	switch {
+	case !hasResource, len(eff) == 0:
+		return errOutcome(400, "path_required", "keep: a remote caller's keep names the path P its target is bound at")
+	case len(eff) > 1:
+		return errOutcome(400, "ambiguous_resource", "keep: more than one effective target")
+	}
+	target := eff[0]
+	if !pathFlexOK(target) {
+		return errOutcome(400, "invalid_path", target)
+	}
+	if isPatternPath(target) || target == "" || target[len(target)-1] == '/' {
+		return errOutcome(400, "malformed_resource", target)
+	}
+	path, _ := canonicalize(p.localPeer, target)
+	author, ok := exec.Bytes("author")
+	if !ok || !bytesEqual(author, kr.signer) {
+		return errOutcome(400, "invalid_params", "keep: at a remote caller's request the signer is the author")
+	}
+	if underSignaturePath(path) {
+		return errOutcome(400, "invalid_params", "keep: a signature pointer is never a held location for a remote caller")
+	}
+	identity, sig, pid, refusal, refused := keepAdmit(kr)
+	if refused {
+		return refusal
+	}
+	if !p.callerMayGet(ctx, path) {
+		return errOutcome(403, "capability_denied", path)
+	}
+	if e, ok := p.store.GetAt(path); !ok || !bytesEqual(e.Hash, kr.target) {
+		return errOutcome(404, "target_not_held", path)
+	}
+	return p.keepStore(sig, identity, pid, kr.target)
 }
 
-// keepVerified is steps b–f, shared by the keep operation and the peer's own handlers
-// (chainPlan.apply). `kr.identity` is the identity map AS CARRIED (C DRAFT 7).
-func (p *Peer) keepVerified(kr keepRequest) outcome {
-	// b. identity is the identity `signer` names.
+// underSignaturePath: a canonical /{peer}/system/signature or anything under it.
+func underSignaturePath(canonical string) bool {
+	if len(canonical) < 2 || canonical[0] != '/' {
+		return false
+	}
+	rest := canonical[1:]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '/' {
+			rest = rest[i+1:]
+			return rest == "system/signature" || startsWith("system/signature/", rest)
+		}
+	}
+	return false
+}
+
+// callerMayGet is check_caller_path for a system/tree:get of path by this request's
+// caller (§6.3): the presented capability, its resources in its granter's frame (a
+// multi-signature root, and a capability this peer granted, in this peer's), then
+// system/tree's serve bound. No capability is §6.8's peer-root row, as at the tree.
+func (p *Peer) callerMayGet(ctx *dispatchCtx, path string) bool {
+	if !ctx.hasCap {
+		return true
+	}
+	bound, ok := p.serveBound("system/tree")
+	if !ok {
+		return false
+	}
+	frame, ok := linkGranterPeer(capResolve(ctx.included, p.store), p.localPeer, ctx.callerCap)
+	if !ok || frame == "" {
+		return false
+	}
+	return checkCallerPathIn(p.localPeer, frame, "get", path, ctx.callerCap, bound, "system/tree")
+}
+
+// keepAdmit is the identity, key-type and bytes checks, in that order, shared by both
+// roads. `kr.identity` is the identity map AS CARRIED (C DRAFT 7).
+func keepAdmit(kr keepRequest) (identity, sig Entity, pid string, refusal outcome, refused bool) {
+	// identity is the identity `signer` names.
 	if !identityExactlyTwo(kr.identity) {
-		return errOutcome(400, "signature_unverified", "keep: identity is not exactly {public_key, key_type}")
+		return identity, sig, "", errOutcome(400, "signature_unverified", "keep: identity is not exactly {public_key, key_type}"), true
 	}
 	identity, err := MakeEntity("system/peer", kr.identity)
 	if err != nil || !bytesEqual(identity.Hash, kr.signer) {
-		return errOutcome(400, "signature_unverified", "keep: identity's content_hash is not signer")
+		return identity, sig, "", errOutcome(400, "signature_unverified", "keep: identity's content_hash is not signer"), true
 	}
-	// c. a key_type this peer verifies, and from which it derives a peer_id (§7.4).
+	// a key_type this peer verifies, and from which it derives a peer_id (§7.4).
 	pid, ok := peerIDOf(identity)
 	if !ok {
-		return errOutcome(400, "unsupported_key_type", "keep: a key_type this peer cannot verify")
+		return identity, sig, "", errOutcome(400, "unsupported_key_type", "keep: a key_type this peer cannot verify"), true
 	}
-	// d. strict verification over `target` under identity's key (§7.3).
-	sig, err := MakeEntity("system/signature", kr.sigData)
+	// strict verification over `target` under identity's key (§7.3).
+	sig, err = MakeEntity("system/signature", kr.sigData)
 	if err != nil || !verifySignatureOver(sig, identity, kr.target) {
-		return errOutcome(400, "signature_unverified", "keep: the signature does not verify over target under identity's key")
+		return identity, sig, "", errOutcome(400, "signature_unverified", "keep: the signature does not verify over target under identity's key"), true
+	}
+	return identity, sig, pid, outcome{}, false
+}
+
+// keepVerified is the PEER'S OWN keep (steps b–f above), used by its own handlers
+// (chainPlan.apply): any signer, and held = bound at a path or retained as a declared
+// effect, apart from this request. Never reached from the wire since X-2.
+func (p *Peer) keepVerified(kr keepRequest) outcome {
+	identity, sig, pid, refusal, refused := keepAdmit(kr)
+	if refused {
+		return refusal
 	}
 	// e. held: bound at a path, or retained — apart from this request.
 	if !p.store.Held(kr.target) {
 		return errOutcome(404, "target_not_held", "keep: "+hexOf(kr.target))
 	}
-	// f. the peer's own write at the invariant pointer.
-	path := signerPointer(pid, kr.target)
+	return p.keepStore(sig, identity, pid, kr.target)
+}
+
+// keepStore is step f: the peer's own write at the signer's invariant pointer, unless
+// what is there already verifies; identity goes to the content store either way.
+func (p *Peer) keepStore(sig, identity Entity, pid string, target []byte) outcome {
+	path := signerPointer(pid, target)
 	stored := false
-	if _, already := verifiedAt(p.store, path, identity, kr.target); !already {
+	if _, already := verifiedAt(p.store, path, identity, target); !already {
 		p.store.Bind(path, sig)
 		stored = true
 	}

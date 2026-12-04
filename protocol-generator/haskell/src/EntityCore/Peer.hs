@@ -70,6 +70,8 @@ module EntityCore.Peer
   , grantScopeEmpty
   , admitsNothing
   , ownNoScopeHandler
+    -- * X-2: the peer's own keep road (the remote road is the wire's)
+  , ownKeep
   ) where
 
 import Control.Concurrent.STM
@@ -1687,14 +1689,16 @@ policyPatternRefusal pp
 -- @bound@ is the authority the mint is attenuated from: the caller's PRESENTED
 -- capability for @request@, the PARENT LINK for @delegate@ (§6.2 / §3.6 delegate:
 -- "grants are a subset of parent's" — ⊆, so a child equal to its parent is
--- admitted). Its @expires_at@ is a MIN_DEFINED term either way.
-mintBounded :: Peer -> Maybe Entity -> Maybe ([Value], Maybe Word64, Maybe Word64) -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
-mintBounded _ _ _ reqGrants _ _ _
+-- admitted). Its @expires_at@ is a MIN_DEFINED term either way. @boundFrame@ is
+-- the frame @bound@'s resources are read in — its granter's ('boundFrameOf';
+-- 'Nothing', an unresolvable granter, admits nothing).
+mintBounded :: Peer -> Maybe Entity -> Maybe Text -> Maybe ([Value], Maybe Word64, Maybe Word64) -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
+mintBounded _ _ _ _ reqGrants _ _ _
   | Just o <- mintReadabilityRefusal reqGrants = pure o
   | Just o <- mintPeersRefusal reqGrants = pure o
-mintBounded p bound policy reqGrants reqTtlMs granteeHash parent = do
+mintBounded p bound boundFrame policy reqGrants reqTtlMs granteeHash parent = do
   let withinEntry = maybe True (\(eg, _, _) -> coveredBy p (map Cap.parseGrant eg) reqGrants) policy
-  if not (coveredByCaller p bound reqGrants) || not withinEntry
+  if not (coveredByCaller p boundFrame bound reqGrants) || not withinEntry
     then pure (errOc 403 "scope_exceeds_authority")
     else do
       -- §5.6 MIN_DEFINED temporal ceiling (CAP-5 / CAP-6). Sample created_at ONCE
@@ -1726,10 +1730,27 @@ mintBounded p bound policy reqGrants reqTtlMs granteeHash parent = do
 -- test to every mint at a caller's request — @register@'s handler grant and
 -- @configure@'s policy entry (B1 of the M1 round). No presented capability covers
 -- nothing; an empty request is covered by anything.
-coveredByCaller :: Peer -> Maybe Entity -> [Value] -> Bool
-coveredByCaller p callerCap reqGrants = case callerCap of
-  Nothing -> False
-  Just cap -> coveredBy p (grantsOfToken cap) reqGrants
+--
+-- FRAMES (§5.5a surface 4, 0.8.3.32): what is MINTED is read in this peer's frame —
+-- this peer signs it — and the presented capability in ITS GRANTER's frame
+-- (@mframe@, from 'boundFrameOf'), resources dimension only ('Cap.grantSubset'
+-- keeps handlers, operations and the @peers@ default local). 'Nothing' — a granter
+-- that does not resolve through the request's view — covers nothing: no fallback
+-- to the local frame (§6.5).
+-- BEFORE (until 2026-11-09, X-12): both sides were read locally, which is true of
+-- the minted grant and false of a foreign-granted presented leaf: a chain X→C
+-- holding @data/*@ (= /{X}/data/*) minted /{P}/data/* from an ask of @data/*@, and
+-- refused the in-scope ask /{X}/data/sub/*.
+coveredByCaller :: Peer -> Maybe Text -> Maybe Entity -> [Value] -> Bool
+coveredByCaller p mframe callerCap reqGrants = case (callerCap, mframe) of
+  (Just cap, Just frame) -> coveredByIn p frame (grantsOfToken cap) reqGrants
+  _ -> False
+
+-- | §5.6 @frame_of@ (0.8.3.32) for the authority a mint is bounded by: a
+-- single-sig capability's granter's @peer_id@, resolved through the request's view
+-- (§5.1 @resolve@) and DERIVED (§7.4); a multi-sig root's is this peer's.
+boundFrameOf :: Peer -> Resolver -> Maybe Entity -> Maybe Text
+boundFrameOf p resolve mcap = mcap >>= Cap.linkGranterPeer resolve (peerLocal p)
 
 -- | §6.2 Mints at a caller's request, rule 2 (0.8.3.26): the mint's @expires_at@
 -- is the presented capability's, and it must be later than the mint time @t@
@@ -1739,13 +1760,19 @@ mintOutlivesNow t callerCap = maybe True (> t) (callerCap >>= (`uintField` "expi
 
 -- | Every requested grant is covered by some grant of @parentGrants@ (§5.2
 -- @matches_scope@ per grant pair). An empty request is covered by anything; a
--- non-empty one by nothing empty.
+-- non-empty one by nothing empty. Both sides this peer's own: a policy ceiling
+-- (§6.2 request step 3, "the policy entry's grants are this peer's own").
 coveredBy :: Peer -> [Cap.Grant] -> [Value] -> Bool
-coveredBy p parentGrants =
+coveredBy p = coveredByIn p (peerLocal p)
+
+-- | 'coveredBy' with @parentGrants@' resources read in @parentFrame@ and the
+-- requested grants in this peer's (§5.5a surface 4).
+coveredByIn :: Peer -> Text -> [Cap.Grant] -> [Value] -> Bool
+coveredByIn p parentFrame parentGrants =
   all
     ( \cg ->
         let c = Cap.parseGrant cg
-         in any (\pg -> Cap.grantSubset (peerLocal p) (peerLocal p) (peerLocal p) c pg) parentGrants
+         in any (\pg -> Cap.grantSubset (peerLocal p) (peerLocal p) parentFrame c pg) parentGrants
     )
 
 reqGrantsOf :: Maybe Entity -> [Value]
@@ -1794,7 +1821,7 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
           Just (e, True) -> do
             eg <- seedEntryGrants p e
             pure (Just (eg, policyEntryTtl e, policyEntryExpiry e))
-        mintBounded p callerCap policy (reqGrantsOf params) (reqTtlOf params) granteeHash Nothing
+        mintBounded p callerCap (boundFrameOf p resolve callerCap) policy (reqGrantsOf params) (reqTtlOf params) granteeHash Nothing
     -- B9, landed §6.2 / §3.6 delegate-request: same-peer-only (501 otherwise); "the
     -- caller holds the parent directly (parent.grantee == caller's authenticated
     -- identity)"; "grants are a subset of parent's" (⊆). The parent resolves
@@ -1803,6 +1830,12 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
     -- it — the text names no code). The child is bounded by the PARENT LINK, not by
     -- the presented capability: beyond the parent is 403 scope_exceeds_authority,
     -- the code of a mint exceeding its authority (revision 14 S-7).
+    --
+    -- §5.5a surfaces 2 and 4 (0.8.3.32): the parent link is read in ITS granter's
+    -- frame, the child (this peer signs it) in this peer's. BEFORE (until
+    -- 2026-11-09, X-12): the parent was read locally — a parent X→P holding
+    -- @data/*@ (= /{X}/data/*) admitted a child @data/*@ (= /{P}/data/*) and
+    -- refused the child /{X}/data/sub/*.
     "delegate" -> case params >>= (`bytesField` "parent") of
       Nothing -> pure (errMsg 400 "unexpected_params" "delegate: parent required")
       Just ph | isZeroHash ph -> pure (errMsg 400 "unexpected_params" "delegate: zero parent")
@@ -1816,7 +1849,7 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
               Just parent
                 | entType parent == "system/capability/token"
                 , bytesField parent "grantee" == Just granteeHash ->
-                    mintBounded p (Just parent) Nothing (reqGrantsOf params) (reqTtlOf params) granteeHash (Just ph)
+                    mintBounded p (Just parent) (boundFrameOf p resolve (Just parent)) Nothing (reqGrantsOf params) (reqTtlOf params) granteeHash (Just ph)
               _ -> pure (errMsg 403 "capability_denied" "delegate: the caller does not hold the parent")
     -- Landed §6.2 "Authorization on revoke": the caller's capability covers
     -- system/capability:revoke — decided by check_permission before this handler
@@ -1866,7 +1899,9 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                   -- capability, by request's subset test, AFTER the readability
                   -- refusals (so 403 is only ever real excess). An empty grants is
                   -- covered by anything (landed CAP-2: the withdrawal form).
-                  | not (coveredByCaller p callerCap (reqGrantsOf params)) -> pure (errOc 403 "scope_exceeds_authority")
+                  -- Each side in its own frame (§5.5a surface 4, 0.8.3.32): the entry
+                  -- in this peer's, the presented capability in its granter's.
+                  | not (coveredByCaller p (boundFrameOf p resolve callerCap) callerCap (reqGrantsOf params)) -> pure (errOc 403 "scope_exceeds_authority")
                 Just prm -> do
                  t <- nowMs
                  -- §6.2 Mints at a caller's request, rule 2 (0.8.3.26): an entry whose
@@ -2021,10 +2056,89 @@ keepEntity p sg ident = case keepFields (entData sg) (entData ident) of
 -- the peer's own keeps one through keep as well"); none holds a system/signature/
 -- grant. Lifetime: a kept signature lasts while its target is held; this peer's
 -- store collects nothing, so nothing is owed.
-signatureHandler :: Peer -> Entity -> IO Outcome
-signatureHandler p exec = case keepRequest exec of
+--
+-- That ladder is now the PEER'S OWN keep ('ownKeep', 'keepEntity'). A REMOTE
+-- caller's keep is 'remoteKeep' (0.8.3.32, X-2).
+signatureHandler :: Peer -> Entity -> Entity -> Text -> IO Outcome
+signatureHandler = remoteKeep
+
+-- | The peer's own keep from a keep-request entity (its handlers keep through
+-- 'keepEntity'; this is the same road, answering): step (a), then 'keepWith'.
+-- Exported for the rows that ask the own road's identity / key-type / bytes /
+-- held checks, which a remote caller can no longer reach.
+ownKeep :: Peer -> Entity -> IO (Int, Entity)
+ownKeep p prm = do
+  o <- case keepRequestOf (Just prm) of
+    Left why -> pure (errMsg 400 "invalid_params" why)
+    Right kr -> keepWith p kr
+  pure (ocStatus o, ocResult o)
+
+-- | A REMOTE caller's @system/signature:keep@ (0.8.3.32, §6.2 "The peer's own keep
+-- and a remote caller's differ [MUST]"). Dispatch's scope check has already applied
+-- the caller's keep grant to @resource@, so its 403 precedes everything here. Then,
+-- first failure answers:
+--
+--   (a) @params@ is not a keep-request → @400 invalid_params@ ('keepRequest');
+--   (b) the EFFECTIVE targets of @resource@ (after the caller's excludes) are not
+--       exactly one concrete path P → @400 path_required@ (absent or empty),
+--       @ambiguous_resource@ (more than one), @malformed_resource@ (a pattern, or a
+--       trailing-slash listing) — as 'treePut' assigns them, @invalid_path@
+--       included;
+--   (c) @signature.signer@ is not the request's @author@, or P is
+--       @/{any}/system/signature@ or under it → @400 invalid_params@;
+--   (d)–(f) identity · key_type · the bytes ('keepAdmit', shared with the own road;
+--       for a remote caller they cannot fail once (c) holds of an accepted session,
+--       and are kept for their place in the order);
+--   (g) a @system/tree:get@ of P by this caller would fail @check_caller_path@ —
+--       the presented capability in its granter's frame (@frame@, as dispatch
+--       resolved it), and system/tree's serve bound, handler pattern system/tree,
+--       operation get → @403 capability_denied@;
+--   (h) the entity BOUND AT P is not the one @target@ names → @404
+--       target_not_held@. A retention and the content store do not count.
+--
+-- Every check before (h) reads the request, the capability and the serve bound,
+-- never the peer's state, so (h) is exactly the answer @get P@ already gives this
+-- caller. The pointer is the author's (= the signer's, by (c)).
+-- BEFORE (until 2026-11-09, X-2): a remote caller's keep took the own road — any
+-- signer, no resource, held = bound anywhere or retained — so it answered whether
+-- the peer held an entity the caller could not read, at any path.
+remoteKeep :: Peer -> Entity -> Entity -> Text -> IO Outcome
+remoteKeep p exec cap frame = case keepRequest exec of
   Left why -> pure (errMsg 400 "invalid_params" why)
-  Right kr -> keepWith p kr
+  Right kr -> case Cap.effectiveTargets (peerLocal p) exec of
+    (_, False) -> pure (errMsg 400 "path_required" "keep: a remote caller's keep names the path P its target is bound at")
+    ([], _) -> pure (errMsg 400 "path_required" "keep: effective target list is empty")
+    ([target], _)
+      | not (pathFlexOk True target) -> pure (errMsg 400 "invalid_path" target)
+      | isPatternPath target || T.null target || T.last target == '/' -> pure (errMsg 400 "malformed_resource" target)
+      | otherwise -> do
+          let path = canonicalize (peerLocal p) target
+          if bytesField exec "author" /= Just (krSigner kr)
+            then pure (errMsg 400 "invalid_params" "keep: at a remote caller's request the signer is the author")
+            else
+              if underSignaturePath path
+                then pure (errMsg 400 "invalid_params" "keep: a signature pointer is never a held location for a remote caller")
+                else case keepAdmit kr of
+                  Just refusal -> pure refusal
+                  Nothing -> do
+                    let treePattern = "/" <> peerLocal p <> "/system/tree"
+                    bound <- serveBound p treePattern
+                    if not (checkCallerPathIn (peerLocal p) frame "get" path cap bound treePattern)
+                      then pure (errMsg 403 "capability_denied" path)
+                      else do
+                        atP <- Store.getAt (peerStore p) path
+                        if fmap entHash atP /= Just (krTarget kr)
+                          then pure (errMsg 404 "target_not_held" path)
+                          else keepStore p kr
+    _ -> pure (errMsg 400 "ambiguous_resource" "keep: more than one effective target")
+
+-- | A canonical @/{peer}/system/signature@, or anything under it.
+underSignaturePath :: Text -> Bool
+underSignaturePath canonical = case T.splitOn "/" canonical of
+  ("" : _peer : rest) -> case rest of
+    ("system" : "signature" : _) -> True
+    _ -> False
+  _ -> False
 
 -- | A keep-request's members, as carried: the signature's and identity's raw data
 -- maps and the fields read from them.
@@ -2034,49 +2148,66 @@ data KeepReq = KeepReq
   , krKeyType :: Text
   }
 
--- | Steps (b)–(f), shared by the keep operation and the peer's own handlers.
+-- | Steps (b)–(f) of the PEER'S OWN keep, used by its own handlers ('keepEntity')
+-- and 'ownKeep': any signer, held = bound at a path or retained as a declared
+-- effect ('Store.held'). Never reached from the wire since X-2 ('remoteKeep').
 keepWith :: Peer -> KeepReq -> IO Outcome
-keepWith p kr
-  | not (isFloorIdentity (krIdKvs kr) (krSigner kr)) = pure (errMsg 400 "signature_unverified" "identity is not the identity signer names")
-  | krKeyType kr /= "ed25519" = pure (errMsg 400 "unsupported_key_type" ("key_type this peer cannot verify: " <> krKeyType kr))
+keepWith p kr = case keepAdmit kr of
+  Just refusal -> pure refusal
+  Nothing -> do
+    isHeld <- Store.held (peerStore p) (krTarget kr)
+    if not isHeld
+      then pure (errOc 404 "target_not_held")
+      else keepStore p kr
+
+-- | Steps (b)–(d): identity, key type, the bytes, in that order — shared by both
+-- roads. 'Nothing': admitted.
+keepAdmit :: KeepReq -> Maybe Outcome
+keepAdmit kr
+  | not (isFloorIdentity (krIdKvs kr) (krSigner kr)) = Just (errMsg 400 "signature_unverified" "identity is not the identity signer names")
+  | krKeyType kr /= "ed25519" = Just (errMsg 400 "unsupported_key_type" ("key_type this peer cannot verify: " <> krKeyType kr))
   | not (either (const False) id (Sig.ed25519Verify (krPub kr) (krTarget kr) (krSigBytes kr))) =
-      pure (errMsg 400 "signature_unverified" "signature does not verify over target under identity's key")
-  | otherwise = do
-      isHeld <- Store.held (peerStore p) (krTarget kr)
-      if not isHeld
-        then pure (errOc 404 "target_not_held")
-        else do
-          let target = krTarget kr
-              identityE = makeEntity "system/peer" (VMap (krIdKvs kr))
-              sigE = makeEntity "system/signature" (VMap (krSigKvs kr))
-          case peerIdOf identityE of
-            -- unreachable: (c) admitted ed25519 only, which always derives
-            Nothing -> pure (errMsg 400 "unsupported_key_type" "identity derives no peer_id")
-            Just pid -> do
-              let path = "/" <> pid <> "/system/signature/" <> hexOf target
-                  -- decided against the pointer in the same transaction as the
-                  -- write: bind only if the binding is still the one judged
-                  attempt = do
-                    cur <- Store.getAt (peerStore p) path
-                    if signatureAtPointer target identityE cur
-                      then pure False
-                      else do
-                        won <- Store.bindWhen (== (entHash <$> cur)) (peerStore p) path sigE
-                        if won then pure True else attempt
-              storedNow <- attempt
-              Store.putEntity (peerStore p) identityE
-              pure
-                ( ok
-                    ( makeEntity
-                        "system/signature/keep-result"
-                        (VMap [(VText "path", VText path), (VText "stored", VBool storedNow)])
-                    )
-                )
+      Just (errMsg 400 "signature_unverified" "signature does not verify over target under identity's key")
+  | otherwise = Nothing
+
+-- | Step (f): the peer's own write at the signer's invariant pointer, unless what
+-- is there already verifies; the identity goes to the content store either way.
+keepStore :: Peer -> KeepReq -> IO Outcome
+keepStore p kr = do
+  let target = krTarget kr
+      identityE = makeEntity "system/peer" (VMap (krIdKvs kr))
+      sigE = makeEntity "system/signature" (VMap (krSigKvs kr))
+  case peerIdOf identityE of
+    -- unreachable: (c) admitted ed25519 only, which always derives
+    Nothing -> pure (errMsg 400 "unsupported_key_type" "identity derives no peer_id")
+    Just pid -> do
+      let path = "/" <> pid <> "/system/signature/" <> hexOf target
+          -- decided against the pointer in the same transaction as the
+          -- write: bind only if the binding is still the one judged
+          attempt = do
+            cur <- Store.getAt (peerStore p) path
+            if signatureAtPointer target identityE cur
+              then pure False
+              else do
+                won <- Store.bindWhen (== (entHash <$> cur)) (peerStore p) path sigE
+                if won then pure True else attempt
+      storedNow <- attempt
+      Store.putEntity (peerStore p) identityE
+      pure
+        ( ok
+            ( makeEntity
+                "system/signature/keep-result"
+                (VMap [(VText "path", VText path), (VText "stored", VBool storedNow)])
+            )
+        )
 
 -- | Step (a): the keep-request's shape.
 keepRequest :: Entity -> Either Text KeepReq
-keepRequest exec = do
-  req <- maybe (Left "keep: missing params") Right (entityField exec "params")
+keepRequest exec = keepRequestOf (entityField exec "params")
+
+keepRequestOf :: Maybe Entity -> Either Text KeepReq
+keepRequestOf mreq = do
+  req <- maybe (Left "keep: missing params") Right mreq
   if entType req /= "system/signature/keep-request"
     then Left ("keep expects system/signature/keep-request, got " <> entType req)
     else Right ()
@@ -2212,9 +2343,10 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
                 Just (VMap kvs) -> [(tn, v) | (VText tn, v) <- kvs]
                 _ -> []
           -- S-15 rule 1: the handler's grant ⊆ the registrant's presented
-          -- capability, by request's subset test — before anything is written.
+          -- capability, by request's subset test — before anything is written —
+          -- each side in its own frame (§5.5a surface 4, 0.8.3.32).
           t <- nowMs
-          if not (coveredByCaller p callerCap grantScope)
+          if not (coveredByCaller p (boundFrameOf p resolve callerCap) callerCap grantScope)
             then pure (errOc 403 "scope_exceeds_authority")
             -- §6.2 Mints at a caller's request, rule 2 (0.8.3.26): "A mint whose
             -- expires_at would not be later than its created_at (the mint time) is
@@ -2986,7 +3118,7 @@ dispatch p conn env = do
                                        "system/capability" -> capabilityHandler p resolve principalFrame ownGrant exec (envIncluded env) callerCap
                                        "system/handler" -> handlersHandler p resolve ownGrant (envIncluded env) callerCap exec
                                        "system/type" -> typesHandler p exec
-                                       "system/signature" -> signatureHandler p exec
+                                       "system/signature" -> signatureHandler p exec cap principalFrame
                                        "system/validate/echo" -> echoHandler p exec
                                        -- §1.4 PD-2 needs the OWNING handler's pattern (Dimension 1
                                        -- is matched peer-relative), the resolver + revocation

@@ -25,6 +25,11 @@
                 keep and no path -> 200; a grant naming another operation, or only a tree
                 path grant over system/signature/, -> 403. The handler is installed like
                 the other system handlers and holds no grant.
+                RE-POINTED 2026-11-09 (0.8.3.32 X-2): a remote caller's keep is
+                authorized by keep over P AND a system/tree get of P -- keep alone (with
+                resources [] or "*") -> 403, keep + get P -> 200. Every other C5 row now
+                asks the peer's OWN road ([keep_call]); the remote order is
+                test/m1_v32.ml's X2.
      C5-SHAPE   the remaining admission arms (the order C DRAFT 6 rules, see
                 Peer.keep_verified): a params of another type, an identity missing
                 key_type -> 400 invalid_params; a key_type the peer cannot verify -> 400
@@ -151,10 +156,20 @@ let keep_params ?(typ = "system/signature/keep-request") ~(signature : Cbor.t op
   Model.make ~typ
     (pmap (List.filter_map (fun (k, v) -> Option.map (fun v -> (k, v)) v) [ ("signature", signature); ("identity", identity) ]))
 
-(* One system/signature:keep by C; answers (status, code) and the keep-result, if any. *)
-let keep_call ?(extra = []) (p, (c : Identity.t), conn, cap, capsig) params =
+let result_of_env (env : Model.envelope option) =
+  match env with
+  | Some e -> (
+      match Model.field e.Model.root "result" with
+      | Some r -> ( try Some (Model.of_cbor r) with _ -> None)
+      | None -> None)
+  | None -> None
+
+(* One system/signature:keep by C OVER THE WIRE (the remote road, 0.8.3.32 X-2), naming
+   [resource] when given; answers (status, code) and the keep-result, if any. *)
+let keep_wire ?(extra = []) ?resource (p, (c : Identity.t), conn, cap, capsig) params =
+  let resource = Option.map (fun r -> Cbor.Map [ (Cbor.Text "targets", text_arr [ r ]) ]) resource in
   let exec =
-    Wire.make_execute ~request_id:"c5keep" ~uri:"system/signature" ~operation:"keep" ~params
+    Wire.make_execute ~request_id:"c5keep" ~uri:"system/signature" ~operation:"keep" ~params ?resource
       ~author:c.Identity.identity_hash ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
   in
   let esig = Identity.sign_entity c exec in
@@ -162,15 +177,26 @@ let keep_call ?(extra = []) (p, (c : Identity.t), conn, cap, capsig) params =
     Peer.dispatch p conn
       { Model.root = exec; included = inc ([ cap; capsig; p.Peer.identity.Identity.peer_entity; c.Identity.peer_entity; esig ] @ extra) }
   in
-  let result =
-    match env with
-    | Some e -> (
-        match Model.field e.Model.root "result" with
-        | Some r -> ( try Some (Model.of_cbor r) with _ -> None)
-        | None -> None)
-    | None -> None
+  (M1_rev4.status_code env, result_of_env env)
+
+(* One keep on the PEER'S OWN road ([Peer.signature_keep_own]: step a, then
+   [Peer.keep_verified] -- any signer; held = bound anywhere or retained), from the same
+   keep-request EXECUTE. RE-POINTED 2026-11-09 (0.8.3.32 X-2): every C5 / C6 keep row
+   below asks the signer S's signature, kept by a caller C who is not S, with no
+   `resource` -- the shape of the peer's own keep (§6.5 "Who keeps a signature"), which
+   0.8.3.32 leaves unchanged. BEFORE (until 2026-11-09, X-2): driven over the wire by C,
+   where 0.8.3.32 now refuses each as 400 path_required / invalid_params (signer is not
+   the author); the remote road's own order is test/m1_v32.ml's X2 rows. [extra] is
+   ignored: the own road has no envelope, so a target "carried only in included" is
+   simply held nowhere. *)
+let keep_call ?extra:_ (p, (c : Identity.t), _conn, cap, _capsig) params =
+  let exec =
+    Wire.make_execute ~request_id:"c5keep" ~uri:"system/signature" ~operation:"keep" ~params
+      ~author:c.Identity.identity_hash ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
   in
-  (M1_rev4.status_code env, result)
+  let o = Peer.signature_keep_own p exec in
+  ((o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code")),
+   if o.Peer.status = 200 then Some o.Peer.result else None)
 
 let keep_of ?extra fx (sg : Model.entity) (id : Model.entity) =
   keep_call ?extra fx (keep_params ~signature:(Some sg.Model.data) ~identity:(Some id.Model.data) ())
@@ -335,16 +361,28 @@ let c5_req ~check =
 
 (* ── C5-AUTH ────────────────────────────────────────────────────────────────── *)
 let c5_auth ~check =
-  let s = Identity.of_seed (String.make 32 '\xf1') in
-  let t = Model.make ~typ:"test/c5-auth" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
-  let g = Identity.sign_entity s t in
+  (* RE-POINTED 2026-11-09 (0.8.3.32 X-2): C keeps ITS OWN signature over T, T bound at P,
+     naming P -- the one shape a remote caller's keep admits -- so the grant is the only
+     thing these rows vary. *)
   let try_with grants seed =
     let fx = setup ~grants seed in
-    hold (p_of fx) t;
-    (fst (keep_of fx g s.Identity.peer_entity), fx)
+    let p, c, _, _, _ = fx in
+    let t = Model.make ~typ:"test/c5-auth" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
+    hold p t;
+    let pth = "/" ^ p.Peer.local_peer ^ "/test/held/" ^ Model.hex t.Model.hash in
+    let g = Identity.sign_entity c t in
+    (fst (keep_wire ~resource:pth fx (keep_params ~signature:(Some g.Model.data) ~identity:(Some c.Identity.peer_entity.Model.data) ())), fx)
   in
-  let a, fx = try_with [ keep_grant ] '\xf3' in
-  row ~check "C5-AUTH a grant naming system/signature + keep, resources [] (no path grant)" a (200, "");
+  (* BEFORE (until 2026-11-09, X-2): "a grant naming system/signature + keep, resources []
+     (no path grant) -> 200" -- keep was authorized by the operation alone. 0.8.3.32: the
+     dispatcher applies the keep grant to P, and the handler asks a get of P. *)
+  let a, _ = try_with [ keep_grant ] '\xf2' in
+  row ~check "C5-AUTH a grant naming system/signature + keep, resources [] (no path grant), naming P" a (403, "capability_denied");
+  let keep_any = grant ~handlers:[ "system/signature" ] ~operations:[ "keep" ] ~resources:[ "*" ] in
+  let a, _ = try_with [ keep_any ] '\xf4' in
+  row ~check "C5-AUTH keep over every path, no system/tree get of P" a (403, "capability_denied");
+  let a, fx = try_with [ keep_any; grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "test/*" ] ] '\xf3' in
+  row ~check "C5-AUTH keep AND system/tree get of P" a (200, "");
   let p = p_of fx in
   let lp = p.Peer.local_peer in
   check "C5-AUTH the handler is installed: system/signature is a system/handler"

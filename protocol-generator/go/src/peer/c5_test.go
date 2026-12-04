@@ -146,6 +146,22 @@ func (k keepFix) keep(capTok Entity, params Entity, extra ...Entity) outcome {
 	return r4Run(p, exec, p29Copy(k.c.inc, extra...), k.c.f.y)
 }
 
+// own runs the PEER'S OWN keep (keepVerified) on the same params: any signer, held =
+// bound at a path or retained. Since X-2 (0.8.3.32) a remote caller's keep is a different
+// road — signer = author, by path, `get P` first — and the identity, key-type and bytes
+// checks "cannot fail once the session is accepted … they are exercised by the peer's own
+// keep" (§6.2). So every row below that varies the signer, its identity or its key is
+// asked of this road; TestX2RemoteKeep asks the remote one.
+func (k keepFix) own(params Entity) outcome {
+	exec := MakeExecute("c-keep-own", "/"+k.p.localPeer+"/system/signature", "keep", params,
+		withAuthor(k.p.identity.IdentityHash()))
+	kr, ok := decodeKeepRequest(exec)
+	if !ok {
+		return errOutcome(400, "invalid_params", "keep: params are not a keep-request")
+	}
+	return k.p.keepVerified(kr)
+}
+
 func (k keepFix) ptr() string { return s10Slot(k.S.PeerID(), k.T) }
 
 func keepResult(t *testing.T, o outcome) (string, bool) {
@@ -209,7 +225,7 @@ func TestCKeepStoresWhatVerifies(t *testing.T) {
 
 	// Controls first, so "unchanged" means still empty.
 	plus := cPlusL(t, genuine)
-	r4Expect(t, k.keep(k.keepCap, keepParams(plus, idData(k.S))), 400, "signature_unverified", "keep of S + L")
+	r4Expect(t, k.own(keepParams(plus, idData(k.S))), 400, "signature_unverified", "keep of S + L")
 	other := s10Target("c-keep-other")
 	holdAt(k.p, other)
 	sb, _ := genuine.Bytes("signature")
@@ -218,7 +234,7 @@ func TestCKeepStoresWhatVerifies(t *testing.T) {
 		cbor.Entry("signer", cbor.Bytes(k.S.IdentityHash())),
 		cbor.Entry("signature", cbor.Bytes(sb)),
 	))
-	r4Expect(t, k.keep(k.keepCap, keepParams(wrongTarget, idData(k.S))), 400, "signature_unverified", "keep over a target other than the one it signs")
+	r4Expect(t, k.own(keepParams(wrongTarget, idData(k.S))), 400, "signature_unverified", "keep over a target other than the one it signs")
 	if _, ok := k.p.store.GetAt(k.ptr()); ok {
 		t.Error("a refused keep wrote the pointer")
 	}
@@ -226,12 +242,12 @@ func TestCKeepStoresWhatVerifies(t *testing.T) {
 		t.Error("a refused keep wrote the other target's pointer")
 	}
 	unheld := newKeepFix(t, false, false)
-	r4Expect(t, unheld.keep(unheld.keepCap, keepParams(unheld.S.SignEntity(unheld.T), idData(unheld.S))), 404, "target_not_held", "keep over an entity the peer does not hold")
+	r4Expect(t, unheld.own(keepParams(unheld.S.SignEntity(unheld.T), idData(unheld.S))), 404, "target_not_held", "keep over an entity the peer does not hold")
 	if _, ok := unheld.p.store.GetAt(unheld.ptr()); ok {
 		t.Error("keep of an unheld target wrote the pointer")
 	}
 
-	o := k.keep(k.keepCap, keepParams(genuine, idData(k.S)))
+	o := k.own(keepParams(genuine, idData(k.S)))
 	r4Expect(t, o, 200, "", "keep of a genuine signature over a held target")
 	path, stored := keepResult(t, o)
 	if !stored || path != k.ptr() {
@@ -270,7 +286,7 @@ func TestCKeepRepairsJunkLeavesGenuine(t *testing.T) {
 	genuine := k.S.SignEntity(k.T)
 	junk := s10Junk(k.S, k.T)
 	k.p.store.Bind(k.ptr(), junk)
-	o := k.keep(k.keepCap, keepParams(genuine, idData(k.S)))
+	o := k.own(keepParams(genuine, idData(k.S)))
 	r4Expect(t, o, 200, "", "keep over junk")
 	if _, stored := keepResult(t, o); !stored {
 		t.Error("keep over junk: stored false")
@@ -282,7 +298,7 @@ func TestCKeepRepairsJunkLeavesGenuine(t *testing.T) {
 	// verifies: no field compared, so it stays.
 	variant := s10Sig(k.S, k.S.PeerEntity(), k.T, "ed25519", nil)
 	k.p.store.Bind(k.ptr(), variant)
-	o = k.keep(k.keepCap, keepParams(genuine, idData(k.S)))
+	o = k.own(keepParams(genuine, idData(k.S)))
 	r4Expect(t, o, 200, "", "keep over a verifying signature")
 	if _, stored := keepResult(t, o); stored {
 		t.Error("keep over a verifying signature: stored true")
@@ -292,7 +308,7 @@ func TestCKeepRepairsJunkLeavesGenuine(t *testing.T) {
 	}
 	// The same signature again: stored false.
 	k.p.store.Bind(k.ptr(), genuine)
-	o = k.keep(k.keepCap, keepParams(genuine, idData(k.S)))
+	o = k.own(keepParams(genuine, idData(k.S)))
 	if _, stored := keepResult(t, o); stored || k.p.store.HashAt(k.ptr()) != hexOf(genuine.Hash) {
 		t.Error("keep of the same signature: stored true or pointer changed")
 	}
@@ -300,8 +316,8 @@ func TestCKeepRepairsJunkLeavesGenuine(t *testing.T) {
 	X := k.c.f.x
 	k.p.store.PutEntity(X.PeerEntity())
 	relabelSigner := cRelabel(k.S, X.PeerEntity(), k.T)
-	r4Expect(t, k.keep(k.keepCap, keepParams(relabelSigner, idData(X))), 400, "signature_unverified", "a relabel (signer rewritten, identity the one it names)")
-	r4Expect(t, k.keep(k.keepCap, keepParams(relabelSigner, idData(k.S))), 400, "signature_unverified", "a relabel (signer rewritten, identity the real signer)")
+	r4Expect(t, k.own(keepParams(relabelSigner, idData(X))), 400, "signature_unverified", "a relabel (signer rewritten, identity the one it names)")
+	r4Expect(t, k.own(keepParams(relabelSigner, idData(k.S))), 400, "signature_unverified", "a relabel (signer rewritten, identity the real signer)")
 	other := s10Target("c-keep-relabel")
 	holdAt(k.p, other)
 	sb, _ := genuine.Bytes("signature")
@@ -310,7 +326,7 @@ func TestCKeepRepairsJunkLeavesGenuine(t *testing.T) {
 		cbor.Entry("signer", cbor.Bytes(k.S.IdentityHash())),
 		cbor.Entry("signature", cbor.Bytes(sb)),
 	))
-	r4Expect(t, k.keep(k.keepCap, keepParams(relabelTarget, idData(k.S))), 400, "signature_unverified", "a relabel (target rewritten)")
+	r4Expect(t, k.own(keepParams(relabelTarget, idData(k.S))), 400, "signature_unverified", "a relabel (target rewritten)")
 	if _, ok := k.p.store.GetAt(s10Slot(X.PeerID(), k.T)); ok {
 		t.Error("a relabel was stored at the named signer's pointer")
 	}
@@ -335,7 +351,7 @@ func TestCPointerComparesNoTypeField(t *testing.T) {
 	if _, ok := signatureAtPointer(k.p.store, k.S.PeerEntity(), k.T.Hash); !ok {
 		t.Error("an entity of another type whose bytes verify was not read as S's signature")
 	}
-	o := k.keep(k.keepCap, keepParams(genuine, idData(k.S)))
+	o := k.own(keepParams(genuine, idData(k.S)))
 	r4Expect(t, o, 200, "", "keep over a verifying entity of another type")
 	if _, stored := keepResult(t, o); stored || k.p.store.HashAt(k.ptr()) != hexOf(other.Hash) {
 		t.Error("keep displaced a verifying entity of another type")
@@ -376,14 +392,14 @@ func TestCKeepSignatureShapeIsInvalidParams(t *testing.T) {
 		"signature lacks signature": without("signature"),
 	}
 	for name, sv := range cases {
-		r4Expect(t, k.keep(k.keepCap, withSig(sv)), 400, "invalid_params", name)
+		r4Expect(t, k.own(withSig(sv)), 400, "invalid_params", name)
 	}
 	absent := mustEntity("system/signature/keep-request", cbor.NewMap(cbor.Entry("identity", *idData(k.S))))
-	r4Expect(t, k.keep(k.keepCap, absent), 400, "invalid_params", "signature absent")
+	r4Expect(t, k.own(absent), 400, "invalid_params", "signature absent")
 	if _, ok := k.p.store.GetAt(k.ptr()); ok {
 		t.Error("a shapeless keep wrote the pointer")
 	}
-	r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 200, "", "control: the whole signature")
+	r4Expect(t, k.own(keepParams(genuine, idData(k.S))), 200, "", "control: the whole signature")
 }
 
 // §6 "keep is decided by the request, never by what the peer has met. A keep whose identity
@@ -406,14 +422,14 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 			k := newKeepFix(t, met, true)
 			genuine := k.S.SignEntity(k.T)
 			X := k.c.f.x
-			r4Expect(t, k.keep(k.keepCap, keepParams(genuine, nil)), 400, "invalid_params", "identity absent")
-			r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(X))), 400, "signature_unverified", "identity whose content_hash is not signer")
+			r4Expect(t, k.own(keepParams(genuine, nil)), 400, "invalid_params", "identity absent")
+			r4Expect(t, k.own(keepParams(genuine, idData(X))), 400, "signature_unverified", "identity whose content_hash is not signer")
 			extra := cbor.NewMap(
 				cbor.Entry("public_key", cbor.Bytes(k.S.PublicKey())),
 				cbor.Entry("key_type", cbor.Text("ed25519")),
 				cbor.Entry("peer_id", cbor.Text(k.S.PeerID())),
 			)
-			r4Expect(t, k.keep(k.keepCap, keepParams(genuine, &extra)), 400, "signature_unverified", "identity with a member beyond {public_key, key_type}")
+			r4Expect(t, k.own(keepParams(genuine, &extra)), 400, "signature_unverified", "identity with a member beyond {public_key, key_type}")
 			// The sharp form: `signer` IS the content hash of the three-member map, and the
 			// bytes are S's over T — only the exact-two rule refuses it (a decoder that
 			// drops unknown members and re-hashes would not even get here; one that hashes
@@ -424,9 +440,9 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 				cbor.Entry("signer", cbor.Bytes(extID.Hash)),
 				cbor.Entry("signature", cbor.Bytes(func() []byte { b, _ := genuine.Bytes("signature"); return b }())),
 			))
-			r4Expect(t, k.keep(k.keepCap, keepParams(extSig, &extra)), 400, "signature_unverified", "identity with a further member, signer its own hash")
+			r4Expect(t, k.own(keepParams(extSig, &extra)), 400, "signature_unverified", "identity with a further member, signer its own hash")
 			noKT := cbor.NewMap(cbor.Entry("public_key", cbor.Bytes(k.S.PublicKey())))
-			r4Expect(t, k.keep(k.keepCap, keepParams(genuine, &noKT)), 400, "invalid_params", "identity missing key_type")
+			r4Expect(t, k.own(keepParams(genuine, &noKT)), 400, "invalid_params", "identity missing key_type")
 			unsupported := cbor.NewMap(
 				cbor.Entry("public_key", cbor.Bytes(k.S.PublicKey())),
 				cbor.Entry("key_type", cbor.Text("ed448")),
@@ -438,7 +454,7 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 				cbor.Entry("signer", cbor.Bytes(unsupID.Hash)),
 				cbor.Entry("signature", cbor.Bytes(sb)),
 			))
-			r4Expect(t, k.keep(k.keepCap, keepParams(unsupSig, &unsupported)), 400, "unsupported_key_type", "a key_type the peer cannot verify (C DRAFT 6, §1.5)")
+			r4Expect(t, k.own(keepParams(unsupSig, &unsupported)), 400, "unsupported_key_type", "a key_type the peer cannot verify (C DRAFT 6, §1.5)")
 			for _, kt := range []string{"ml-dsa-65", "slh-dsa-sha2-128s"} {
 				m := cbor.NewMap(cbor.Entry("public_key", cbor.Bytes(k.S.PublicKey())), cbor.Entry("key_type", cbor.Text(kt)))
 				id := mustEntity("system/peer", m)
@@ -447,7 +463,7 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 					cbor.Entry("signer", cbor.Bytes(id.Hash)),
 					cbor.Entry("signature", cbor.Bytes(sb)),
 				))
-				r4Expect(t, k.keep(k.keepCap, keepParams(sg, &m)), 400, "unsupported_key_type", "key_type "+kt+" (not verifiable: C DRAFT 6 item 7)")
+				r4Expect(t, k.own(keepParams(sg, &m)), 400, "unsupported_key_type", "key_type "+kt+" (not verifiable: C DRAFT 6 item 7)")
 			}
 			if _, ok := k.p.store.GetAt(k.ptr()); ok {
 				t.Error("a refused keep wrote the pointer")
@@ -458,37 +474,25 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 				}
 			}
 
-			// The target carried only in the keep request's own included.
-			T2 := s10Target("c-keep-carried-only")
-			sig2 := k.S.SignEntity(T2)
-			r4Expect(t, k.keep(k.keepCap, keepParams(sig2, idData(k.S)), T2, sig2, k.S.PeerEntity()), 404, "target_not_held", "target only in the keep request's included")
-			if _, ok := k.p.store.GetByHash(T2.Hash); ok {
-				t.Error("the carried target was stored")
-			}
-			if _, ok := k.p.store.GetAt(s10Slot(k.S.PeerID(), T2)); ok {
-				t.Error("the signature over a carried-only target was stored at its pointer")
-			}
-			if _, ok := k.p.store.GetByHash(sig2.Hash); ok {
-				t.Error("the carried signature reached the content store")
-			}
-			// Control: the same target stored first → 200.
-			holdAt(k.p, T2)
-			r4Expect(t, k.keep(k.keepCap, keepParams(sig2, idData(k.S))), 200, "", "control: target stored first")
-			r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 200, "", "control: the genuine keep")
+			// The target carried only in a keep request's own included is a REMOTE row
+			// (the peer's own keep is handed no envelope): TestX2RemoteKeep asks it.
+			r4Expect(t, k.own(keepParams(genuine, idData(k.S))), 200, "", "control: the genuine keep")
 		})
 	}
 }
 
-// §6 "keep is authorized by the operation. A caller whose grant names system/signature and
-// keep → 200, with no grant over any system/signature/ path. Control: a caller whose grant
-// does not name the operation → 403." And the keep grant gives no path write: a tree:put at
-// the pointer under it → 403.
-// PLANT: gate keep's store on a path grant over the pointer (ownPut / callerPathAllowed —
-// the 200 row goes red).
+// keep is authorized by the operation AND by `get P` (0.8.3.32, X-2). A caller whose grant
+// does not name keep → 403 at dispatch. The keep grant gives no path write: a tree:put at
+// the pointer under it → 403. And since X-2 the keep grant ALONE is not enough at a remote
+// caller's request: "a system/tree:get of P by this caller would pass check_caller_path …
+// → 403 capability_denied".
+// BEFORE (C DRAFT 5 until 2026-11-09): "a grant naming system/signature and keep → 200,
+// with no grant over any system/signature/ path" — the row this test used to pin, which is
+// the withdrawn rule (keep answered *held* for an entity the caller could not read).
+// PLANT: skip callerMayGet in keep (the keep-only row answers 200).
 func TestCKeepAuthorizedByTheOperation(t *testing.T) {
 	k := newKeepFix(t, false, true)
 	genuine := k.S.SignEntity(k.T)
-	// Control first: a grant on the handler not naming keep.
 	notKeep := keepGrantCap(k.c, "get")
 	k.c.inc.Add(notKeep)
 	k.c.inc.Add(k.p.identity.SignEntity(notKeep))
@@ -498,16 +502,161 @@ func TestCKeepAuthorizedByTheOperation(t *testing.T) {
 	if _, ok := k.p.store.GetAt(k.ptr()); ok {
 		t.Error("a refused keep wrote the pointer")
 	}
-	// The keep grant gives no path write at the pointer.
 	if o := s10PutSig(k.c, k.keepCap, k.ptr(), genuine); o.status != 403 {
 		t.Errorf("tree:put at the pointer under the keep grant: answered %d %q, want 403", o.status, ocCode(o))
 	}
-	r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 200, "", "a grant naming system/signature and keep, no path grant")
-	if _, ok := signatureAtPointer(k.p.store, k.S.PeerEntity(), k.T.Hash); !ok {
-		t.Error("keep under the operation grant stored nothing that verifies")
+	x := newX2(t)
+	keepOnly := x.cap(grantSpec{handlers: []string{"system/signature"}, operations: []string{"keep"}, resources: []string{"*"}})
+	r4Expect(t, x.keep(keepOnly, x.params(x.sigY), &x.P), 403, "capability_denied", "the keep grant alone, an author-signed signature over T bound at P")
+	if _, ok := x.p.store.GetAt(x.ptrY()); ok {
+		t.Error("a keep refused for get P wrote the pointer")
 	}
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &x.P), 200, "", "control: keep and get P")
 }
 
+// ── X-2: a remote caller's keep (0.8.3.32 §6.2) ──────────────────────────────
+
+// x2Fix is a peer L, its caller Y (the author), a target T bound at P = /{L}/test/x2/…,
+// Y's genuine signature over T, and `both` = a root L→Y naming keep (any path) and
+// system/tree get over test/*.
+type x2Fix struct {
+	keepFix
+	Y    Identity
+	P    string
+	sigY Entity
+	both Entity
+}
+
+func newX2(t *testing.T) x2Fix {
+	t.Helper()
+	k := newKeepFix(t, false, false)
+	x := x2Fix{keepFix: k, Y: k.c.f.y}
+	x.P = "/" + k.p.localPeer + "/test/x2/" + hexOf(k.T.Hash)
+	k.p.store.Bind(x.P, k.T)
+	x.sigY = x.Y.SignEntity(k.T)
+	x.both = x.cap(
+		grantSpec{handlers: []string{"system/signature"}, operations: []string{"keep"}, resources: []string{"*"}},
+		grantSpec{handlers: []string{"system/tree"}, operations: []string{"get"}, resources: []string{"test/*"}},
+	)
+	return x
+}
+
+func (x x2Fix) cap(gs ...grantSpec) Entity {
+	var gv []cbor.Value
+	for _, g := range gs {
+		gv = append(gv, g.toCbor())
+	}
+	tok := mustEntity("system/capability/token", cbor.NewMap(
+		cbor.Entry("granter", cbor.Bytes(x.p.identity.IdentityHash())),
+		cbor.Entry("grantee", cbor.Bytes(x.Y.IdentityHash())),
+		cbor.Entry("grants", valList(gv...)),
+	))
+	x.c.inc.Add(tok)
+	x.c.inc.Add(x.p.identity.SignEntity(tok))
+	return tok
+}
+
+func (x x2Fix) params(sig Entity) Entity { return keepParams(sig, idData(x.Y)) }
+func (x x2Fix) ptrY() string            { return s10Slot(x.Y.PeerID(), x.T) }
+
+// keep is Y's keep naming `targets` (nil = no resource), with `extra` in included.
+func (x x2Fix) keep(capTok, params Entity, target *string, extra ...Entity) outcome {
+	var targets []string
+	if target != nil {
+		targets = []string{*target}
+	}
+	return x.keepAt(capTok, params, targets, extra...)
+}
+
+func (x x2Fix) keepAt(capTok, params Entity, targets []string, extra ...Entity) outcome {
+	opts := []execOpt{withAuthor(x.Y.IdentityHash()), withCapability(capTok.Hash)}
+	if targets != nil {
+		opts = append(opts, withResource(ResourceTarget(targets...)))
+	}
+	exec := MakeExecute("x2-keep", "/"+x.p.localPeer+"/system/signature", "keep", params, opts...)
+	return r4Run(x.p, exec, p29Copy(x.c.inc, extra...), x.Y)
+}
+
+// TestX2RemoteKeep walks §6.2's remote-caller order rung by rung, each refusal beside a
+// control that differs from it in that rung only, and the pointer unwritten after every
+// refusal. PLANTS: drop the signer = author test (the S-signed row answers 200); drop the
+// system/signature/ refusal; answer held from Store.Held instead of the binding at P (the
+// second-path, retained and other-entity rows answer 200); run the get check after the
+// binding check (the unreadable-and-unbound row answers 404, leaking that nothing is there).
+func TestX2RemoteKeep(t *testing.T) {
+	x := newX2(t)
+	L := x.p.localPeer
+	unwritten := func(why string) {
+		t.Helper()
+		if _, ok := x.p.store.GetAt(x.ptrY()); ok {
+			t.Fatalf("%s: the pointer was written", why)
+		}
+	}
+	// 0. dispatch's scope check precedes every answer below: a request that is wrong on
+	// every later rung, under a grant that does not name keep, is 403.
+	getOnly := x.cap(grantSpec{handlers: []string{"system/tree"}, operations: []string{"get"}, resources: []string{"test/*"}})
+	r4Expect(t, x.keepAt(getOnly, keepParams(x.sigY, nil), nil), 403, "", "no keep grant, malformed request, no resource")
+	// 1. params → 400 invalid_params, before the resource ladder.
+	r4Expect(t, x.keepAt(x.both, keepParams(x.sigY, nil), nil), 400, "invalid_params", "identity absent, no resource")
+	// 2. the effective targets are exactly one concrete path.
+	r4Expect(t, x.keepAt(x.both, x.params(x.sigY), nil), 400, "path_required", "no resource")
+	r4Expect(t, x.keepAt(x.both, x.params(x.sigY), []string{x.P, "/" + L + "/test/x2/other"}), 400, "ambiguous_resource", "two targets")
+	pat := "test/x2/*"
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &pat), 400, "malformed_resource", "a pattern")
+	unwritten("the resource ladder")
+	// 3. signer = author, and P is not under system/signature/.
+	sigS := x.S.SignEntity(x.T)
+	r4Expect(t, x.keep(x.both, keepParams(sigS, idData(x.S)), &x.P), 400, "invalid_params", "a genuine signature by another signer")
+	if _, ok := x.p.store.GetAt(x.ptr()); ok {
+		t.Error("another signer's signature was stored at its pointer")
+	}
+	sigPtr := "/" + L + "/system/signature/" + hexOf(x.T.Hash)
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &sigPtr), 400, "invalid_params", "P under system/signature/")
+	// 4. identity · key type · bytes (the peer's own road asks the rest).
+	r4Expect(t, x.keep(x.both, keepParams(x.sigY, idData(x.S)), &x.P), 400, "signature_unverified", "identity not the author's")
+	sb, _ := x.sigY.Bytes("signature")
+	bad := append([]byte(nil), sb...)
+	bad[0] ^= 1
+	forged := mustEntity("system/signature", cbor.NewMap(
+		cbor.Entry("target", cbor.Bytes(x.T.Hash)),
+		cbor.Entry("signer", cbor.Bytes(x.Y.IdentityHash())),
+		cbor.Entry("signature", cbor.Bytes(bad)),
+	))
+	r4Expect(t, x.keep(x.both, x.params(forged), &x.P), 400, "signature_unverified", "bytes that do not verify")
+	unwritten("signer, path and bytes")
+	// 5. get P before held: an unreadable P answers 403 whether or not T is bound there,
+	// so keep tells the caller nothing get would not.
+	outside := "/" + L + "/other/x2/" + hexOf(x.T.Hash)
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &outside), 403, "capability_denied", "P outside get, nothing bound there")
+	x.p.store.Bind(outside, x.T)
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &outside), 403, "capability_denied", "P outside get, T bound there")
+	x.p.store.Unbind(outside)
+	unwritten("get P")
+	// 6. held = T bound AT P, nothing else.
+	empty := "/" + L + "/test/x2/empty"
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &empty), 404, "target_not_held", "nothing bound at P")
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &empty, x.T, x.Y.PeerEntity()), 404, "target_not_held", "T carried only in included")
+	second := "/" + L + "/test/x2/second"
+	x.p.store.Bind(second, s10Target("x2-another"))
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &second), 404, "target_not_held", "another entity bound at P, T bound elsewhere")
+	x.p.store.Retain(x.T.Hash, []byte("x2-owner"))
+	r4Expect(t, x.keep(x.both, x.params(x.sigY), &empty), 404, "target_not_held", "T retained, not bound at P")
+	unwritten("held")
+	// Control: the request every refusal above differs from in one rung.
+	o := x.keep(x.both, x.params(x.sigY), &x.P)
+	r4Expect(t, o, 200, "", "control: Y's signature over T, bound at P, keep and get P")
+	path, stored := keepResult(t, o)
+	if !stored || path != x.ptrY() {
+		t.Errorf("keep-result {%q, %v}, want {%q, true}: the pointer is the author's", path, stored, x.ptrY())
+	}
+	if _, ok := signatureAtPointer(x.p.store, x.Y.PeerEntity(), x.T.Hash); !ok {
+		t.Error("the kept signature does not verify at the author's pointer")
+	}
+	o = x.keep(x.both, x.params(x.sigY), &x.P)
+	if _, stored := keepResult(t, o); stored {
+		t.Error("the same keep again: stored true")
+	}
+}
 
 // holdAt binds e at a test path: C DRAFT 6's *held* is a binding or a declared retention,
 // never content-store presence.
@@ -531,11 +680,11 @@ func TestCKeepHeldIsVisibleRetention(t *testing.T) {
 	if _, ok := p.store.GetByHash(k.T.Hash); !ok {
 		t.Fatal("antecedent: removal left T out of the content store")
 	}
-	r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 404, "target_not_held", "keep after T's only binding was deleted")
+	r4Expect(t, k.own(keepParams(genuine, idData(k.S))), 404, "target_not_held", "keep after T's only binding was deleted")
 	p.store.Bind(a, k.T)
 	p.store.Bind(b, k.T)
 	p.store.Unbind(a)
-	r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 200, "", "control: T still bound at a second path")
+	r4Expect(t, k.own(keepParams(genuine, idData(k.S))), 200, "", "control: T still bound at a second path")
 }
 
 // §6.3: "When `entity` is absent or null: removes the binding at the path. The entity

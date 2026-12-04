@@ -464,7 +464,15 @@
 #         keeps it) · KP 3 + KQ 2 (put: admission before the precondition, after the path
 #         check) · KN 8 (relative/absolute/entity:// spellings install and unregister; a foreign
 #         namespace installs nothing, wire and seam). PLANTED red: see kc15Cases's header.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2202}"
+#   2261 = 2202 + 59 (2026-11-09, core 0.8.3.32): `x2Cases` 31 (X-2, a remote caller's keep:
+#         dispatch first, invalid_params, the one-concrete-P ladder, signer = author, no
+#         system/signature P, identity/bytes, get P in the granter's frame, held = bound AT P,
+#         the control at the author's pointer) · `x12Cases` 26 (X-12, §5.5a surface 4: request
+#         8, configure/register 12 in both postures, delegate 6 against its parent link's
+#         granter frame) · PCk4 +2 (keep grant alone -> 403, nothing stored). The PCk1-3 and PCh
+#         identity/key/bytes/junk/held rows re-pointed at the peer's OWN keep (`c5KeepOwn`), not
+#         counted; PCk4's keep-alone -> 200 row rewritten to keep + get P -> 200.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2261}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

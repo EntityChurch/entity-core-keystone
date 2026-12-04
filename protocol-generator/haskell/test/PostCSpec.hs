@@ -27,7 +27,10 @@
 --        is decided by the request (each row at a peer that has met the signer and
 --        one that has not), is authorized by the operation; DRAFTs 6/7: its types
 --        are published (KP8), an unverifiable key_type is unsupported_key_type
---        (KP9), held is a binding or a declared retention (KP10)
+--        (KP9), held is a binding or a declared retention (KP10). Since X-2
+--        (0.8.3.32) a remote caller's keep is its own road (Core32Spec X2): the
+--        identity / key-type / bytes / junk-repair / held rows ask the PEER'S OWN
+--        keep ('ownKeep'), and KP4 asks the remote road's get-P rule
 --   TR   §6.3: tree:put with entity absent or null removes the binding (refused
 --        from v0.8.0 to 2026-10-26)
 --
@@ -51,7 +54,7 @@ import Test.Hspec
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity, signatureAtPointer, verifySignature)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), dispatch, newConn, responseSignedBy)
+import EntityCore.Peer (Peer (..), dispatch, newConn, ownKeep, responseSignedBy)
 import qualified EntityCore.Signature as Sig
 import qualified EntityCore.Store as Store
 import qualified EntityCore.TypeDefs as TypeDefs
@@ -238,8 +241,27 @@ keepAs h grants extra prm = do
       stored' = case res >>= (`field` "stored") of Just (VBool b) -> Just b; _ -> Nothing
   pure (rStatus r, rCode r, if rStatus r == 200 then res >>= (`textField` "path") else Nothing, stored')
 
+-- | The PEER'S OWN keep (X-2, 0.8.3.32): any signer, held = bound anywhere or
+-- retained. BEFORE (until 2026-11-09, X-2): this was the wire keep ('keepAs' under
+-- 'keepGrant'), which took the own road for a remote caller; that reading is
+-- withdrawn, and the rows that used it ask the own road here.
 keep :: H -> Entity -> Maybe Value -> IO (Int, Maybe Text, Maybe Text, Maybe Bool)
-keep h sg mid = keepAs h keepGrant [] (keepParams sg mid)
+keep h sg mid = do
+  (st, res) <- ownKeep (hPeer h) (keepParams sg mid)
+  let stored' = case field res "stored" of Just (VBool b) -> Just b; _ -> Nothing
+  pure (st, if st == 200 then Nothing else textField res "code", if st == 200 then textField res "path" else Nothing, stored')
+
+-- | A system/tree get grant over the test subtree (X-2: a remote keep reads P).
+keepGetGrant :: [Value]
+keepGetGrant = [grantOf ["system/tree"] ["get"] ["test/*"]]
+
+-- | A REMOTE keep by the client naming @targets@ as its resource.
+keepAt :: H -> [Value] -> [Entity] -> Entity -> [Text] -> IO (Int, Maybe Text, Maybe Text, Maybe Bool)
+keepAt h grants extra prm targets = do
+  r <- callAs h (capFor h grants) extra "system/signature" "keep" prm (Just (treeGetResource targets []))
+  let res = rResult r
+      stored' = case res >>= (`field` "stored") of Just (VBool b) -> Just b; _ -> Nothing
+  pure (rStatus r, rCode r, if rStatus r == 200 then res >>= (`textField` "path") else Nothing, stored')
 
 -- | Bind @t@ at a test path: C DRAFT 6's /held/ is a binding or a declared
 -- retention, never content-store presence. BEFORE (DRAFT 5): 'Store.putEntity'.
@@ -608,16 +630,21 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
             b <- keep h g (idMap stranger)
             c <- keep h g (Just (VMap [(VText "public_key", VBytes (idPublicKey signer)), (VText "key_type", VText "ed25519"), (VText "peer_id", VText (idPeerId signer))]))
             pb <- boundAt h ptr
-            -- a target carried only in the keep request's own included
+            -- a target carried only in the keep request's own included. X-2: asked
+            -- on the REMOTE road (the own road reads no envelope at all), so the
+            -- signer is the author (the client) and the request names P.
+            -- BEFORE (until 2026-11-09, X-2): signed by `signer`, no resource.
             let t2 = targetE "kp-carried"
-                g2 = signEntity signer t2
-            d <- keepAs h keepGrant [t2, g2, idPeerEntity signer] (keepParams g2 (idMap signer))
+                cl = hClient h
+                g2 = signEntity cl t2
+                p2 = "test/held/" <> hexOf (entHash t2)
+            d <- keepAt h (keepGetGrant ++ keepGrant) [t2, g2] (keepParams g2 (idMap cl)) [relPath h p2]
             t2Stored <- stored h (entHash t2)
             g2Stored <- stored h (entHash g2)
-            pd <- boundAt h (ptrOf signer t2)
-            -- control: the same target stored first
+            pd <- boundAt h (ptrOf cl t2)
+            -- control: the same target bound at P first
             holdT h t2
-            e <- keep h g2 (idMap signer)
+            e <- keepAt h (keepGetGrant ++ keepGrant) [] (keepParams g2 (idMap cl)) [relPath h p2]
             pure (a, b, c, pb, d, t2Stored, g2Stored, pd, e)
       met <- run True
       unmet <- run False
@@ -630,22 +657,32 @@ spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; 
             , False
             , False
             , Nothing
-            , (200, Nothing, Just (ptrOf signer (targetE "kp-carried")), Just True)
+            , (200, Nothing, Just (ptrOf (seedIdentity 0x62) (targetE "kp-carried")), Just True)
             )
       (met, unmet) `shouldBe` (want, want)
-    it "(KP4) keep is authorized by the operation: a grant naming system/signature + keep (no tree grant at all) -> 200; a grant naming another operation -> 403; a tree:put grant over /*/system/signature/* -> 403" $ do
+    -- X-2 (0.8.3.32): a remote caller's keep is authorized by the keep grant AND a
+    -- get of P. BEFORE (until 2026-11-09, X-2): "keep is authorized by the
+    -- operation: a grant naming system/signature + keep (no tree grant at all) ->
+    -- 200", by another signer, with no resource.
+    it "(KP4) a remote keep needs the keep grant and a get of P: another operation -> 403; a tree:put grant over /*/system/signature/* -> 403; the keep grant alone -> 403 capability_denied; keep + get P -> 200" $ do
       h <- newH False
+      let cl = hClient h
+          gc = signEntity cl t
+          prm = keepParams gc (idMap cl)
+          pP = [relPath h ("test/held/" <> hexOf (entHash t))]
+          ptrC = ptrOf cl t
       holdT h t
-      let prm = keepParams g (idMap signer)
-      no1 <- keepAs h [grantOf ["system/signature"] ["not-keep"] ["/*/*"]] [] prm
-      no2 <- keepAs h [grantOf ["system/tree"] ["put"] ["/*/system/signature/*"]] [] prm
-      pNo <- boundAt h ptr
-      yes <- keepAs h keepGrant [] prm
-      (no1, no2, pNo, yes)
+      no1 <- keepAt h [grantOf ["system/signature"] ["not-keep"] ["/*/*"]] [] prm pP
+      no2 <- keepAt h [grantOf ["system/tree"] ["put"] ["/*/system/signature/*"]] [] prm pP
+      no3 <- keepAt h keepGrant [] prm pP
+      pNo <- boundAt h ptrC
+      yes <- keepAt h (keepGrant ++ keepGetGrant) [] prm pP
+      (no1, no2, no3, pNo, yes)
         `shouldBe` ( (403, Just "capability_denied", Nothing, Nothing)
                    , (403, Just "capability_denied", Nothing, Nothing)
+                   , (403, Just "capability_denied", Nothing, Nothing)
                    , Nothing
-                   , (200, Nothing, Just ptr, Just True)
+                   , (200, Nothing, Just ptrC, Just True)
                    )
     it "(KP5) a leftover algorithm member on the kept signature is ignored: 200 stored:true; a non-map signature or identity -> 400 invalid_params" $ do
       h <- newH False

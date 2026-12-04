@@ -14,7 +14,11 @@
                 (expected_hash) and the caller-path check still come first.
      C6-KT      item 3c step c: a key_type the peer cannot verify -> 400
                 unsupported_key_type (ML-DSA-65, SLH-DSA-SHA2-128s; Ed448 is C5-SHAPE's
-                row), nothing stored. *)
+                row), nothing stored.
+   RE-POINTED 2026-11-09 (0.8.3.32 X-2): C6-HELD and C6-KT ask the peer's OWN keep road
+   (M1_c5.keep_call -> Peer.signature_keep_own), where held is still "bound at a path or
+   retained" and any signer is kept. BEFORE (until 2026-11-09, X-2): over the wire, by a
+   caller who is not the signer, with no resource -- the withdrawn remote rule. *)
 
 open Entitycore_codec
 open M1_rules

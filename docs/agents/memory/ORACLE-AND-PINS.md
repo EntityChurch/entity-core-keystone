@@ -581,6 +581,19 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement point: that re-pin step, manual.** ⬜ **An automated gate is OWED:** a `-profile full` run against
   the reference peer at candidate time, flagging any check outside `coreProfileCategories` whose description cites
   core. Routed upstream both times (ours `ROUTING-2026-10-13-a-…` §3 item 5; F207 / A-K45-2 / G-K45-1).
+- **THE MIRROR SHAPE (third occurrence of the root, 2026-11-09, candidate go `3099c3f`) — AN EXTENSION ROW FILED
+  INSIDE A CORE CATEGORY FAILS EVERY CORE-ONLY PEER, AND THE ORACLE AUTHOR'S GATE CANNOT SEE IT.** go added
+  `authz_mint_foreign_granter_subset_{role_assign,role_define,identity_configure,continuation_deliver_to}` to
+  `authz`, and `tree_root_key_absolute` / `tree_prefix_slash_tracking_config` (EXTENSION-TREE §3.4.1/§3.4.1a) to
+  `tree_operations`, with no not-hosted arm and outside §9.0's carve-out. Their siblings (`tracked_root_*`,
+  `snapshot_*`) do skip under it. A core-only peer, ROLE/IDENTITY/CONTINUATION/TREE-tracking absent, reads **6 F
+  however correct it is**. go M1 was `956 · 6F` after building everything the core owes. **Why nobody saw it:** go's
+  three-seat gate runs go, rust and py, and all three host every extension. **Do, at every re-pin, beside the step
+  above:** for each added check in a CORE category whose `Declare` text cites an `EXTENSION-*` or an extension
+  proposal, check that it has a not-hosted outcome (the COMPUTE-required `security` rows that pass as not applicable
+  are the worked example). A row that FAILs at our core-only M1 on a 404 from its own rig is this class, not a peer
+  defect. **Enforcement point:** that manual re-pin step. Routed as `G-K-09a-1` (ours
+  `ROUTING-2026-11-09-a-…`). Never relax the row here; the re-pin waits or ships with the six disclosed by name.
 - **READ A PROBE'S `ref` COLUMN ONLY AFTER THE RE-PIN, AND RETIRE THE OLD DIGESTS AT EVERY RE-PIN (2026-10-18).**
   `tools/amend-probe/` starts go's reference peer from `output/s4-oracles/`, the PINNED build. An early run before
   the `ac298cd` re-pin compared M1 against the previous cut, so D-9's `deliver_token` row and the authored `d7` rows

@@ -1419,13 +1419,12 @@ let own_writes (t : t) ~(pattern : string) (paths : string list) : outcome optio
     (fun path -> match own_tree_access t ~pattern ~operation:"put" path with Ok () -> None | Error o -> Some o)
     paths
 
-(* [keep_verified t ~sigm ~idm] is system/signature:keep's steps b-f (core proposal C
-   DRAFT 6/7 item 3c), over a system/signature DATA map [sigm] and the identity map AS
-   CARRIED [idm]. Shared by the keep operation ([signature_keep], after its step a) and the
-   peer's own handlers ([keep_authority_sigs], register's grant signature): "a handler of the
-   peer's own keeps one through keep as well" (DRAFT 7). *)
-let keep_verified (t : t) ~(sigm : Cbor.t) ~(idm : Cbor.t) : outcome =
-  let unverified why = err 400 "signature_unverified" ~message:("keep: " ^ why) in
+(* [keep_admit ~sigm ~idm] is keep's identity, key-type and bytes checks, in that order,
+   shared by both roads (the peer's own [keep_verified] and a remote caller's
+   [signature_keep]), over a system/signature DATA map [sigm] and the identity map AS
+   CARRIED [idm]. [Ok (identity, signature, signer_peer_id, target)] or the refusal. *)
+let keep_admit ~(sigm : Cbor.t) ~(idm : Cbor.t) : (Model.entity * Model.entity * string * string, outcome) result =
+  let unverified why = Error (err 400 "signature_unverified" ~message:("keep: " ^ why)) in
   match Model.map_get sigm "signer", Model.map_get sigm "target", idm with
   | Some (Cbor.Bytes signer), Some (Cbor.Bytes target), Cbor.Map id_kvs -> (
       (* (b) EXACTLY {public_key, key_type}, read off the RAW map -- never a decode that
@@ -1450,26 +1449,39 @@ let keep_verified (t : t) ~(sigm : Cbor.t) ~(idm : Cbor.t) : outcome =
             (* (d) strict verification over `target` under identity's key *)
             if not (Identity.verify_over ~target sig_e identity_e) then
               unverified "signature does not verify over target under identity's key"
-            (* (e) held: bound at a path or retained ([Store.held]) -- never mere
-               content-store presence, and never this envelope's `included`.
-               BEFORE (DRAFT 5): [Store.get_by_hash], content-store presence. *)
-            else if not (Store.held t.store target) then
-              err 404 "target_not_held" ~message:"keep: target is not held"
-            else
-              (* (f) the pointer; an entity there that verifies (item 2: no field
-                 compared) is left alone -- the test and the write are one store step
-                 ([Store.bind_unless]). *)
-              let path = "/" ^ signer_peer_id ^ "/system/signature/" ^ Model.hex target in
-              let stored =
-                Store.bind_unless t.store ~path sig_e
-                  ~keep:(fun cur -> Identity.verify_over ~target cur identity_e)
-              in
-              Store.put_entity t.store identity_e;
-              ok
-                (Model.make ~typ:"system/signature/keep-result"
-                   (Cbor.Map [ (Cbor.Text "path", Cbor.Text path); (Cbor.Text "stored", Cbor.Bool stored) ]))
-        | _ -> err 400 "unsupported_key_type" ~message:"keep: identity's key_type is one this peer cannot verify")
-  | _ -> err 400 "invalid_params" ~message:"keep: signature lacks signer/target, or identity is not a map"
+            else Ok (identity_e, sig_e, signer_peer_id, target)
+        | _ -> Error (err 400 "unsupported_key_type" ~message:"keep: identity's key_type is one this peer cannot verify"))
+  | _ -> Error (err 400 "invalid_params" ~message:"keep: signature lacks signer/target, or identity is not a map")
+
+(* [keep_store] is step f: the signer's invariant pointer; an entity there that verifies
+   (item 2: no field compared) is left alone -- the test and the write are one store step
+   ([Store.bind_unless]). The identity goes to the content store either way. *)
+let keep_store (t : t) (identity_e, sig_e, signer_peer_id, target) : outcome =
+  let path = "/" ^ signer_peer_id ^ "/system/signature/" ^ Model.hex target in
+  let stored =
+    Store.bind_unless t.store ~path sig_e ~keep:(fun cur -> Identity.verify_over ~target cur identity_e)
+  in
+  Store.put_entity t.store identity_e;
+  ok
+    (Model.make ~typ:"system/signature/keep-result"
+       (Cbor.Map [ (Cbor.Text "path", Cbor.Text path); (Cbor.Text "stored", Cbor.Bool stored) ]))
+
+(* [keep_verified t ~sigm ~idm] is the PEER'S OWN keep (0.8.3.32 §6.2: "When the peer
+   keeps a signature as its own effect ... it checks the request, the identity, the key
+   type and the bytes in the order below, and then that it holds T -- bound at a path or
+   retained as a declared effect"; the pointer is the signer's): steps b-f, used by the
+   peer's own handlers ([keep_authority_sigs], register's grant signature) -- "a handler
+   of the peer's own keeps one through keep as well" (C DRAFT 7). Any signer. Never
+   reached from the wire since X-2 (2026-11-09): [signature_keep] is the remote road. *)
+let keep_verified (t : t) ~(sigm : Cbor.t) ~(idm : Cbor.t) : outcome =
+  match keep_admit ~sigm ~idm with
+  | Error refusal -> refusal
+  | Ok ((_, _, _, target) as admitted) ->
+      (* (e) held: bound at a path or retained ([Store.held]) -- never mere
+         content-store presence, and never this envelope's `included`.
+         BEFORE (DRAFT 5): [Store.get_by_hash], content-store presence. *)
+      if not (Store.held t.store target) then err 404 "target_not_held" ~message:"keep: target is not held"
+      else keep_store t admitted
 
 (* ── S-10: what a handler that stores authority for later persists (revision 14 B5) ──
 
@@ -1624,22 +1636,45 @@ let mint_readability_refusal (grants : Cbor.t list) : outcome option =
       | _ -> Some (err 400 "invalid_request" ~message:"grant: not a map"))
     grants
 
-(* [within_caller t cap grants] -- every grant in [grants] is a subset of some grant
-   [cap] (the caller's PRESENTED capability) carries: §6.2's subset-validation, the one
-   test `request`, `delegate` and -- S-15 (revision 11) -- `register` and `configure`
-   apply. The capability-handler surface, not the dispatch chain walk: kept on the
-   local frame (child = parent = local). An empty [grants] is trivially within. *)
-let within_grants (t : t) (parent_grants : Capability.grant list) (grants : Cbor.t list) : bool =
+(* [within_caller t ~included cap grants] -- every grant in [grants] is a subset of some
+   grant [cap] (the caller's PRESENTED capability; for `delegate`, the PARENT link)
+   carries: §6.2's subset-validation, the one test `request`, `delegate` and -- S-15
+   (revision 11) -- `register` and `configure` apply. An empty [grants] is trivially
+   within.
+   FRAMES (§5.5a surface 4, 0.8.3.32): what is minted is read in THIS peer's frame --
+   this peer signs it -- and [cap] in ITS granter's frame (§5.6 frame_of: the granter
+   resolved through the request's view, [included] then durable state, its peer_id
+   derived; a multi-signature root, which has no granter hash, in this peer's frame).
+   Resources dimension only: [Capability.grant_subset] keeps handlers, operations and the
+   `peers` default local. A granter that does not resolve admits nothing -- no fallback
+   to the local frame (§6.5). Each side's excludes are canonicalized with their own
+   side's patterns inside [scope_subset], so the reversed exclude test never sees a frame
+   swapped with its pattern. `delegate`'s parent is read the same way (§5.5a surface 2,
+   is_attenuated's frame_of(parent)); its child is this peer's mint, so local.
+   BEFORE (until 2026-11-09, X-12): both sides local ("the capability-handler surface,
+   not the dispatch chain walk: kept on the local frame"), true of the mint and false of
+   a foreign-granted presented leaf: a chain X -> C holding /{X}/data/* (its `data/*` in
+   X's frame) minted /{P}/data/* from an ask of `data/*`, and refused /{X}/data/sub/*.
+   PLANTS P-X12-LL (parent_frame := local), P-X12-CC (the minted side in the parent's
+   frame), P-X12-DL (delegate's parent bypasses the frame) and P-X12-FB (an unresolvable
+   granter falls back to local) -> test/m1_v32.ml "V32 X12" / "V32 X12D" rows red. *)
+let within_grants_framed (t : t) ~(parent_frame : string) (parent_grants : Capability.grant list) (grants : Cbor.t list) : bool =
   List.for_all
     (fun cg ->
       let c = Capability.parse_grant cg in
       List.exists
-        (fun pg -> Capability.grant_subset ~local_peer:t.local_peer ~child_peer:t.local_peer ~parent_peer:t.local_peer c pg)
+        (fun pg -> Capability.grant_subset ~local_peer:t.local_peer ~child_peer:t.local_peer ~parent_peer:parent_frame c pg)
         parent_grants)
     grants
 
-let within_caller (t : t) (cap : Model.entity) (grants : Cbor.t list) : bool =
-  within_grants t (Capability.grants_of_token cap) grants
+(* A policy ceiling: the entry is this peer's own, so both sides are local. *)
+let within_grants (t : t) (parent_grants : Capability.grant list) (grants : Cbor.t list) : bool =
+  within_grants_framed t ~parent_frame:t.local_peer parent_grants grants
+
+let within_caller (t : t) ~(included : (string * Model.entity) list) (cap : Model.entity) (grants : Cbor.t list) : bool =
+  match Capability.link_granter_peer ~resolve_fn:(Capability.resolve included t.store) ~local_peer:t.local_peer cap with
+  | None -> false
+  | Some parent_frame -> within_grants_framed t ~parent_frame (Capability.grants_of_token cap) grants
 
 (* mint a token for [grantee_hash], bounded as a subset of the caller's
    authenticated cap (§6.2 subset-validation), returning the grant result. It is the
@@ -1685,7 +1720,7 @@ let mint_bounded (t : t) ?(included = []) ?(policy : (Cbor.t list * int64 option
   | Error refusal -> refusal
   | Ok caller_cap ->
   let bounded =
-    (match caller_cap with None -> false | Some cap -> within_caller t cap req_grants)
+    (match caller_cap with None -> false | Some cap -> within_caller t ~included cap req_grants)
     && (match policy with None -> true | Some (entry_grants, _, _) ->
         (* an unreadable stored grant bounds nothing (it covers no request), as on a token *)
         within_grants t (List.filter_map (fun g -> if Capability.grant_readable g then Some (Capability.parse_grant g) else None) entry_grants) req_grants)
@@ -1758,7 +1793,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
           let policy =
             Option.map (policy_entry_bound t) (matched_policy_entry t ~remote_hash:grantee_hash ~remote_peer_id)
           in
-          mint_bounded t ?policy ~caller_cap ~req_grants:(req_grants_of params)
+          mint_bounded t ~included ?policy ~caller_cap ~req_grants:(req_grants_of params)
             ?req_ttl_ms:(req_ttl_of params) ~grantee_hash ())
   | "delegate" -> (
       (* parent MUST be present and non-zero (v7.62 §9), checked before the
@@ -1844,7 +1879,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                        bounded. Raw tree:put on policy/ is NOT bounded this way: write
                        authority over that subtree is authority over everything an entry
                        there can grant (the analysis, section 3). *)
-                    | None when (match caller_cap with Some cap -> not (within_caller t cap gs) | None -> false) ->
+                    | None when (match caller_cap with Some cap -> not (within_caller t ~included cap gs) | None -> false) ->
                         err 403 "scope_exceeds_authority"
                     (* §6.2 "Mints at a caller's request" rule 2 (0.8.3.26): the entry
                        carries the caller's expires_at; one not later than the mint time is
@@ -2002,7 +2037,7 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
              capability_expired -- "a peer never stores a grant that is already empty". *)
           let created = now_ms () in
           match caller_cap with
-          | Some cap when not (within_caller t cap grant_scope) ->
+          | Some cap when not (within_caller t ~included cap grant_scope) ->
               err 403 "scope_exceeds_authority" ~message:("register: the handler's grant exceeds the caller's capability: " ^ pattern)
           | Some cap when (match Model.uint_field cap "expires_at" with Some e -> Int64.unsigned_compare e created <= 0 | None -> false) ->
               err 403 "capability_expired" ~message:("register: the grant would be empty (expires_at not after created_at): " ^ pattern)
@@ -2136,14 +2171,20 @@ let handlers_handler (t : t) ?caller_cap ?included (exec : Model.entity) : outco
    [keep_verified], shared with the peer's own handlers ([keep_authority_sigs], register).
 
    Authority is on the OPERATION (dispatch's check_permission over handler
-   system/signature + operation keep); the pointer write below is the peer's own write
+   system/signature + operation keep, applied to `resource` = P since 0.8.3.32), and for a
+   remote caller ALSO on a system/tree:get of P ([signature_keep] step g, X-2; BEFORE
+   (until 2026-11-09): on the operation alone); the pointer write below is the peer's own write
    (§6.8), made under keep's contract, so it goes to the store directly and is gated by
    no path capability -- the handler declares no scope and holds no grant
    ([declares_no_scope]). Lifetime ("a kept signature lasts as long as the peer holds its
    target"): this peer has no garbage collection and removes nothing, so there is nothing
    to do. *)
-let signature_keep (t : t) (exec : Model.entity) : outcome =
-  let invalid why = err 400 "invalid_params" ~message:("keep: " ^ why) in
+(* (a) params against keep-request: [Ok (sigm, idm)] -- a system/signature DATA map that
+   reads as one (signer, target and signature bytes; any further member -- a leftover
+   `algorithm` -- is MUST-ignored) and an identity carrying public_key (bytes) and key_type
+   (text) -- or 400 invalid_params. Shared by both roads. *)
+let keep_request_of (exec : Model.entity) : (Cbor.t * Cbor.t, outcome) result =
+  let invalid why = Error (err 400 "invalid_params" ~message:("keep: " ^ why)) in
   let bytes_member m k = match Model.map_get m k with Some (Cbor.Bytes b) -> Some b | _ -> None in
   match params_of exec with
   | None -> invalid "params is not an entity"
@@ -2153,18 +2194,90 @@ let signature_keep (t : t) (exec : Model.entity) : outcome =
       match Model.field params "signature", Model.field params "identity" with
       | None, _ | Some _, None -> invalid "signature and identity are required"
       | Some (Cbor.Map _ as sigm), Some (Cbor.Map _ as idm) -> (
-          (* (a) a system/signature DATA map reads as one: signer, target and signature
-             bytes (any further member -- a leftover `algorithm` -- is MUST-ignored);
-             identity carries public_key (bytes) and key_type (text). *)
           match bytes_member sigm "signer", bytes_member sigm "target", bytes_member sigm "signature",
                 Model.map_get idm "public_key", Model.map_get idm "key_type" with
-          | Some _, Some _, Some _, Some (Cbor.Bytes _), Some (Cbor.Text _) -> keep_verified t ~sigm ~idm
+          | Some _, Some _, Some _, Some (Cbor.Bytes _), Some (Cbor.Text _) -> Ok (sigm, idm)
           | _ -> invalid "signature lacks signer/target/signature bytes, or identity lacks public_key/key_type")
       | _ -> invalid "signature and identity must be maps")
 
-let signature_handler (t : t) (exec : Model.entity) : outcome =
+(* The peer's own keep from a keep-request EXECUTE (no dispatch, no caller): step a, then
+   [keep_verified]. The in-process seam test/m1_c5.ml and m1_c6.ml drive the own road
+   through. *)
+let signature_keep_own (t : t) (exec : Model.entity) : outcome =
+  match keep_request_of exec with Error refusal -> refusal | Ok (sigm, idm) -> keep_verified t ~sigm ~idm
+
+(* [under_signature_path] -- a canonical /{peer}/system/signature or anything under it. *)
+let under_signature_path (canonical : string) : bool =
+  match String.index_from_opt canonical 1 '/' with
+  | Some i when String.length canonical > 0 && canonical.[0] = '/' ->
+      let rest = String.sub canonical (i + 1) (String.length canonical - i - 1) in
+      String.equal rest "system/signature" || Capability.starts_with ~prefix:"system/signature/" rest
+  | _ -> false
+
+(* [signature_keep] is a REMOTE CALLER's keep (0.8.3.32 §6.2: "The peer's own keep and a
+   remote caller's differ [MUST]"). Dispatch's scope check has already applied the caller's
+   keep grant to `resource`, so its 403 precedes everything here. Then, first failure
+   answers:
+     a. params not a keep-request                                  -> 400 invalid_params
+     b. the EFFECTIVE targets of `resource` (§5.2, after the caller's excludes) are not
+        exactly one concrete path P -> 400 path_required (absent, or every target
+        excluded) / ambiguous_resource (more than one) / malformed_resource (a pattern,
+        or a listing: "" or a trailing `/`), as §3.3 assigns them and tree:put does; a
+        path put refuses as invalid_path is invalid_path here too
+     c. signature.signer is not the request's `author`, or P is /{any}/system/signature
+        or under it                                                -> 400 invalid_params
+     d-f. identity, key_type, the bytes ([keep_admit], shared with the own road)
+     g. a system/tree:get of P by this caller would fail check_caller_path (§6.3) -- the
+        presented capability, its resources in its granter's frame, AND system/tree's
+        serve bound, handler pattern system/tree ([caller_path_allowed], the tree's own
+        check)                                                     -> 403 capability_denied
+     h. the entity BOUND AT P is not the one `target` names         -> 404 target_not_held
+   "keep answers *held* only at a path the caller may read [MUST]": every check before h
+   reads the request, the capability and the serve bound, never the peer's state, so h is
+   exactly the answer `get P` already gives this caller. A retention is never *held* for a
+   remote caller, nor is the content store, nor `included`. The pointer is the author's
+   (c makes the signer the author). [included] is read only to resolve the presented
+   capability's granter (the request's view, §6.5), never for the target or identity.
+   BEFORE (until 2026-11-09, X-2): a remote caller's keep took the peer's own road --
+   any signer, no resource, held = bound anywhere or retained -- so it answered whether
+   the peer held an entity the caller could not read, at any path, and kept a signature
+   by any party at that party's pointer.
+   PLANTS P-X2-GET (drop g), P-X2-SIGNER (drop c's signer test), P-X2-SIGPATH (drop c's
+   path test), P-X2-HELD (h := Store.held) -> test/m1_v32.ml "V32 X2" rows red. *)
+let signature_keep (t : t) ?(included = []) ~(caller_cap : Model.entity option) (exec : Model.entity) : outcome =
+  match keep_request_of exec with
+  | Error refusal -> refusal
+  | Ok (sigm, idm) -> (
+      let eff, has_resource = Capability.effective_targets ~local_peer:t.local_peer exec in
+      if (not has_resource) || eff = [] then
+        err 400 "path_required" ~message:"keep: a remote caller's keep names the path P its target is bound at"
+      else if List.length eff > 1 then err 400 "ambiguous_resource" ~message:"keep: more than one effective target"
+      else
+        let target = List.hd eff in
+        if not (path_flex_ok target) then err 400 "invalid_path" ~message:target
+        else if is_pattern_path target || target = "" || target.[String.length target - 1] = '/' then
+          err 400 "malformed_resource" ~message:target
+        else
+          let path = Capability.canonicalize ~local_peer:t.local_peer target in
+          let signer = match Model.map_get sigm "signer" with Some (Cbor.Bytes b) -> Some b | _ -> None in
+          if signer = None || Model.bytes_field exec "author" <> signer then
+            err 400 "invalid_params" ~message:"keep: at a remote caller's request the signer is the author"
+          else if under_signature_path path then
+            err 400 "invalid_params" ~message:"keep: a signature pointer is never a held location for a remote caller"
+          else
+            match keep_admit ~sigm ~idm with
+            | Error refusal -> refusal
+            | Ok ((_, _, _, kept_target) as admitted) ->
+                if not (caller_path_allowed t ~included ~caller_cap ~pattern:("/" ^ t.local_peer ^ "/system/tree")
+                          ~operation:"get" path)
+                then err 403 "capability_denied" ~message:path
+                else if Store.hash_at t.store ~path <> Some kept_target then
+                  err 404 "target_not_held" ~message:path
+                else keep_store t admitted)
+
+let signature_handler (t : t) ?included ~(caller_cap : Model.entity option) (exec : Model.entity) : outcome =
   match Option.value ~default:"" (Model.text_field exec "operation") with
-  | "keep" -> signature_keep t exec
+  | "keep" -> signature_keep t ?included ~caller_cap exec
   | other -> err 501 "unsupported_operation" ~message:("signature: " ^ other)
 
 (* Entity-native dispatch (v7.74 §6.13(a)): a dynamically-registered handler has no
@@ -2890,9 +3003,12 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                               capability_handler t ~included:env.Model.included exec ~caller_cap
                           | "system/handler" -> handlers_handler t ~caller_cap:cap ~included:env.Model.included exec
                           | "system/type" -> types_handler t exec
-                          (* Core proposal C DRAFT 5 item 3c. Handed the EXECUTE only:
-                             `keep` reads nothing from the envelope's `included`. *)
-                          | "system/signature" -> signature_handler t exec
+                          (* Core proposal C DRAFT 5 item 3c; 0.8.3.32 X-2: a remote
+                             caller's keep. `included` is handed over ONLY to resolve the
+                             presented capability's granter for the get-P check; `keep`
+                             reads no target and no identity from it. *)
+                          | "system/signature" ->
+                              signature_handler t ~included:env.Model.included ~caller_cap:(Some cap) exec
                           (* §7a conformance handlers — only resolvable when bootstrapped
                              under --validate (off by default → resolve_handler 404s). *)
                           | "system/validate/echo" -> echo_handler t exec
