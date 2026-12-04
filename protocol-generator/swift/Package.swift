@@ -41,7 +41,10 @@ let package = Package(
         ),
         .testTarget(
             name: "EntityCoreProtocolTests",
-            dependencies: ["EntityCoreProtocol"],
+            // Crypto directly: OneFormTests builds the SHA-256-form spelling of an
+            // Ed25519 peer-id BY HAND, because the peer itself no longer constructs one
+            // (§1.5 one form per key_type, 0.8.3.21).
+            dependencies: ["EntityCoreProtocol", .product(name: "Crypto", package: "swift-crypto")],
             // The normative ECF conformance corpus lives outside the package tree
             // (shared across all peers); it is loaded by absolute path at test time,
             // so no bundled resource here.

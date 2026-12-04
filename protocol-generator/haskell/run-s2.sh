@@ -55,7 +55,20 @@ run() {
 #   329 = + the eight R-m/R-n/R-o/R-l′ examples (HashTypeSpec 4, Level2Spec 2,
 #         OwnSignatureSpec 1, GrantDispatchSpec 1).
 #   330 = + OutRequestIdSpec: concurrent outbound request_ids are distinct (the §6.11(b) cross-talk race).
-FLOOR="${HS_TEST_FLOOR:-330}"
+#   361 = the 0.8.3.23 sweep (SWEEP-RECIPE-0.8.3.20-to-0.8.3.23), net +31:
+#         − 26 PeerScopeSpec (R-g 12 + R-T 14) DELETED — withdrawn by 0.8.3.21;
+#         + 43 OneFormSpec (R-u, incl. the non-text `peers` member row), + 1
+#         BindingSpec (R-i rows inverted, one split);
+#         + 8 HelloTimestampSpec (R-v), + 4 NonCanonicalSpec (R-x: wire table,
+#         codec partition, named members, Rule 4a encoder), + 1 TrancheASpec (28 L2
+#         cells / 48 arms in one example).
+#   378 = + the seventeen 0.8.3.23 cohort-reconciliation examples (IllTypedScopeSpec:
+#         R1 1, R2 12 per-site-per-dimension + 1 through dispatch + 1 relaxation, R3 2).
+#   389 = + the eleven attenuation-typing examples (AttenuationTypedSpec: 4 parent-ill-typed
+#         + 4 child-ill-typed per dimension, 1 array-exclude antecedent, 2 mint).
+#   399 = + the ten §5.5a constraint/allowance attenuation examples
+#         (ConstraintAttenuationSpec: 5 row groups × {chain walk, mint bound}).
+FLOOR="${HS_TEST_FLOOR:-399}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

@@ -33,20 +33,47 @@ public struct PeerID: Sendable, Equatable {
         return Base58.encode(data)
     }
 
-    /// Parse a Base58 peer-id string back to (key_type, hash_type, digest).
-    /// The digest is everything after the two leading varints. Throws on invalid
-    /// Base58 or a truncated prefix.
+    /// §7.4 `decode_peer_id`: Base58 → varint key_type → varint hash_type → the rest as
+    /// the digest, which MUST be non-empty (0.8.3.21). Throws on invalid Base58, a
+    /// malformed or truncated varint, or an empty digest. It does NOT check the form;
+    /// `isCanonical` does.
     public static func parse(_ string: String) throws(CodecError) -> PeerID {
         let bytes = try Base58.decode(string)
         let (keyType, afterKey) = try Varint.decode(bytes, at: 0)
         let (hashType, afterHash) = try Varint.decode(bytes, at: afterKey)
         let digest = Array(bytes[afterHash...])
+        guard !digest.isEmpty else { throw .malformed("peer-id with an empty digest") }
         return PeerID(keyType: keyType, hashType: hashType, digest: digest)
     }
 
-    /// Derive a peer-id directly from an Ed25519 public key (key_type 0x01).
-    /// Canonical form is identity-multihash (hash_type 0x00): digest = raw pubkey
-    /// (§1.5 table). Pubkey MUST be 32 bytes.
+    /// §1.5's canonical-form table for the ALLOCATED key types — Production (Ed25519),
+    /// Validated (Ed448) and Allocated-validation-deferred (ML-DSA-65), §1.2's Status
+    /// column. Reserved codes have a canonical form fixed in advance but are not usable,
+    /// and the experimental range (0xF0–0xFE) is deployment-local; neither names a peer-id
+    /// this peer recognizes. `nil`: not allocated. (Same cut as the go vanguard.)
+    public static func canonicalHashType(_ keyType: UInt64) -> UInt64? {
+        switch keyType {
+        case 0x01: return 0x00          // Ed25519 → identity-multihash
+        case 0x02, 0x03: return 0x01    // Ed448, ML-DSA-65 → SHA-256 form
+        default: return nil
+        }
+    }
+
+    /// §5.2 `is_canonical_peer_id` (0.8.3.21): `s` decodes, its key_type is allocated,
+    /// and its hash_type is that key_type's canonical one. One form per key_type (§1.5):
+    /// a value that decodes in any other form — the SHA-256 form of an Ed25519 key — is
+    /// NOT a peer-id, so equal identities are equal strings and no comparison of peer-ids
+    /// needs a public key.
+    public static func isCanonical(_ s: String) -> Bool {
+        guard let id = try? parse(s), let h = canonicalHashType(id.keyType) else { return false }
+        return id.hashType == h
+    }
+
+    /// Derive a peer-id directly from an Ed25519 public key (key_type 0x01) — §7.4
+    /// `derive_peer_id` for the one key type this peer verifies. The hash_type is
+    /// `canonical_hash_type(0x01)` = 0x00 from the §1.5 TABLE, never chosen by key size:
+    /// digest = raw pubkey. A key that is not 32 bytes is not an Ed25519 key and derives
+    /// nothing (throws) — this peer never constructs a non-canonical id (§1.5, 0.8.3.21).
     public static func fromEd25519(publicKey: [UInt8]) throws(CodecError) -> PeerID {
         guard publicKey.count == 32 else { throw .unsupportedKeyType(0x01) }
         return PeerID(keyType: 0x01, hashType: 0x00, digest: publicKey)

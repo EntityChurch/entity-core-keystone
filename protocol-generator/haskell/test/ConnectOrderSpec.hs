@@ -26,6 +26,7 @@ module ConnectOrderSpec
   , run
   , fresh
   , halfOpen
+  , established
   , liveNonce
   ) where
 

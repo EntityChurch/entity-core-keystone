@@ -486,9 +486,10 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// permission check unreachable on this path, so evaluating authentication first can
 	// only mislead.
 	//
-	// Guarded on pathOK so a MALFORMED path keeps its existing disposition (400
-	// invalid_path, below, after the verdict) rather than being silently re-coded here.
-	if path, pathOK := canonicalize(p.localPeer, normalizeURI(uri)); pathOK &&
+	// Guarded on the FULL validate_absolute_path so an INVALID path keeps its own
+	// disposition (400 invalid_path, below, after the verdict) rather than being
+	// silently re-coded here — an invalid path names no peer, foreign or local.
+	if path, _ := canonicalize(p.localPeer, normalizeURI(uri)); validAbsolutePath(path) &&
 		extractPeer(p.localPeer, path) != p.localPeer {
 		return errOutcome(400, "invalid_request", "not local peer")
 	}
@@ -504,8 +505,15 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(401, "unresolvable_grantee", "")
 	}
 	// VerdictAllow:
-	path, pathOK := canonicalize(p.localPeer, normalizeURI(uri))
-	if !pathOK {
+	// §1.4 dispatch_path: the WHOLE validate_absolute_path runs on the canonicalized
+	// uri path, after verify_request (an unauthenticated request keeps its 401) and
+	// before handler resolution (cohort reconciliation, 2026-10-02). Until then only
+	// NEVER_MATCH and the 0.8.3.21 form arm were consumed here, so `/foo/system/tree`
+	// — a first segment that is not a peer_id — read as LOCAL and answered 404
+	// handler_not_found. A non-canonical first segment is invalid_path, not the
+	// foreign-namespace invalid_request above, which it skips.
+	path, _ := canonicalize(p.localPeer, normalizeURI(uri))
+	if !validAbsolutePath(path) {
 		return errOutcome(400, "invalid_path", uri)
 	}
 	// (The §1.4 / §6.5 step 3 address gate that used to sit here has moved ABOVE the
@@ -526,7 +534,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if granterPeer == "" {
 		granterPeer = p.localPeer
 	}
-	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.store) {
+	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern) {
 		return errOutcome(403, "capability_denied", "")
 	}
 	// §6.5 (0.8.3.13): the handler grant is validated AFTER check_permission — so a

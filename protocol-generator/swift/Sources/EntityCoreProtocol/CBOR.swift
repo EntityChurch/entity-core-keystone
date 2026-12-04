@@ -172,35 +172,182 @@ public enum CBOR {
 
     // MARK: - Decode
 
-    /// Decode a single complete top-level ECF data item. Throws if there are
-    /// trailing bytes, on any tag (N2), on duplicate keys, on non-canonical /
-    /// indefinite-length / malformed input, or on invalid UTF-8.
+    /// Decode a single complete top-level ECF data item. It answers in TWO CLASSES,
+    /// because §4.7 / §4.11 give them two codes and two remedies (R-x, 0.8.2.27/.23):
+    ///
+    /// * bytes that do NOT decode as CBOR — truncated, a reserved additional-info value,
+    ///   a misplaced break, an indefinite head on a type that has none, a mismatched
+    ///   chunk, a two-byte simple value below 32, invalid UTF-8, trailing bytes — throw
+    ///   `.truncated` / `.malformed` / `.invalidUTF8` / `.trailingBytes` (→ 400
+    ///   `invalid_request`, the framing arm);
+    /// * bytes that DO decode and are not canonical ECF throw a member of the
+    ///   NON-CANONICAL CLASS — `.tagRejected`, `.duplicateKey` or `.nonCanonicalECF` (→
+    ///   400 `non_canonical_ecf`), wherever the defect sits: `data` at any depth, the
+    ///   envelope, an entity wrapper, or a tag around the whole frame.
+    ///
+    /// THE ORDER IS THE PARTITION. Pass 1 (`Liberal`) reads any well-formed CBOR, so a
+    /// frame that is both truncated and non-canonical is the framing arm. Pass 2, the
+    /// strict decoder, names the member it meets first; anything it refuses in input pass
+    /// 1 accepted is non-canonical by construction (an `undefined`, an unassigned simple
+    /// value — well-formed CBOR with no ECF value — included). Pass 3 is ECF §10.3's own
+    /// detection rule, re-encode and COMPARE (§9.2, §5.4(a)): the only thing that sees
+    /// keys out of Rule 2 order, a float wider than Rule 4 allows, and a NaN that is not
+    /// Rule 4a's F9 7E00. Until the 0.8.3.23 sweep those three were ADMITTED (200 on the
+    /// wire) and every member but the tag answered `invalid_request`.
     public static func decode(_ bytes: [UInt8]) throws(CodecError) -> CBORValue {
+        var liberal = Liberal(bytes: bytes)
+        _ = try liberal.item(depth: 0)
+        if liberal.offset != bytes.count { throw .trailingBytes }
         var decoder = Decoder(bytes: bytes)
-        let value = try decoder.decodeItem(depth: 0)
-        if decoder.offset != bytes.count { throw .trailingBytes }
+        let value: CBORValue
+        do {
+            value = try decoder.decodeItem(depth: 0)
+        } catch {
+            switch error {
+            case .tagRejected, .duplicateKey, .nonCanonicalECF, .limitExceeded: throw error
+            default: throw .nonCanonicalECF("not ECF: \(error)")
+            }
+        }
+        guard let again = try? encode(value), again == bytes else {
+            throw .nonCanonicalECF("bytes differ from their canonical re-encoding")
+        }
         return value
     }
 
-    /// Like `decode` but does NOT reject tags: a major-type-6 head is skipped and
-    /// the item it wraps is returned in its place.
+    /// Pass 1 of `decode`, for ONE caller — `Wire.salvageRequestID`, which recovers the
+    /// `request_id` of a frame it is REJECTING so the rejection is delivered correlated
+    /// (§4.11: "correlated by `request_id` where the id is available"). It reads every
+    /// non-canonical member liberally — a tag is looked THROUGH (the wrapped item is
+    /// returned in its place), a non-minimal or indefinite head is read for its value, a
+    /// duplicate or out-of-order key is kept — and refuses only what does not decode.
     ///
-    /// Used by ONE caller — `Wire.salvageRequestID`, which recovers the
-    /// `request_id` of a frame it is REJECTING so the rejection can be delivered as
-    /// §6.3's mandated `400 non_canonical_ecf` rather than as silence (§4.9(c)
-    /// deliver-or-signal says the same from the other side). Not a weakening of the
-    /// tag reject: the frame is still rejected, the salvage result yields one string
-    /// and is never turned into an entity, stored, or forwarded, so §6.3's MUST NOT
-    /// strip / preserve / interpret all hold. Every ingestion route uses `decode`.
+    /// Not a weakening of any reject: the frame is still rejected, the salvage result
+    /// yields one string and is never turned into an entity, stored, or forwarded, so
+    /// §6.3's MUST NOT strip / preserve / interpret all hold. Every ingestion route uses
+    /// `decode`. Trailing bytes are not checked here.
     public static func decodeAllowingTags(_ bytes: [UInt8]) throws(CodecError) -> CBORValue {
-        var decoder = Decoder(bytes: bytes, allowTags: true)
-        return try decoder.decodeItem(depth: 0)
+        var liberal = Liberal(bytes: bytes)
+        return try liberal.item(depth: 0)
+    }
+
+    /// RFC 8949 well-formedness (§3, Appendix C) and nothing stricter. What it refuses is
+    /// what does not decode. INVALID UTF-8 IS CLASSED HERE, deliberately (go's call, kept
+    /// for the cohort): RFC 8949 §5.3.1 calls a decoder that accepts it invalid, ECF §9.2
+    /// lists "Validate UTF-8" as its own decoder MUST, and there is no canonical
+    /// re-encoding to send the caller to.
+    struct Liberal {
+        let bytes: [UInt8]
+        var offset: Int = 0
+
+        /// `n` bytes, or `.truncated` — compared against what REMAINS, so a declared
+        /// length near 2^64 is a truncation, never an `Int(...)` trap or an overflowing
+        /// `offset + n`.
+        mutating func take(_ n: UInt64) throws(CodecError) -> [UInt8] {
+            guard n <= UInt64(bytes.count - offset) else { throw CodecError.truncated }
+            let out = Array(bytes[offset..<offset + Int(n)])
+            offset += Int(n)
+            return out
+        }
+
+        mutating func arg(_ ai: UInt8) throws(CodecError) -> UInt64 {
+            if ai < 24 { return UInt64(ai) }
+            guard ai <= 27 else { throw CodecError.malformed("reserved additional info \(ai)") }
+            var v: UInt64 = 0
+            for b in try take(UInt64(1) << UInt64(ai - 24)) { v = (v << 8) | UInt64(b) }
+            return v
+        }
+
+        mutating func peekBreak() throws(CodecError) -> Bool {
+            guard offset < bytes.count else { throw CodecError.truncated }
+            if bytes[offset] == 0xff { offset += 1; return true }
+            return false
+        }
+
+        mutating func item(depth: Int) throws(CodecError) -> CBORValue {
+            if depth > Decoder.maxDepth { throw CodecError.limitExceeded("nesting depth") }
+            guard offset < bytes.count else { throw CodecError.truncated }
+            let ib = bytes[offset]
+            offset += 1
+            let major = ib >> 5, ai = ib & 0x1f
+            if ai >= 28 && ai <= 30 { throw CodecError.malformed("reserved additional info \(ai)") }
+            switch major {
+            case 0, 1:
+                if ai == 31 { throw CodecError.malformed("indefinite head on an integer") }
+                let v = try arg(ai)
+                return major == 0 ? .uint(v) : .nint(v)
+            case 2, 3:
+                var raw: [UInt8] = []
+                if ai == 31 {
+                    while !(try peekBreak()) {
+                        let cb = bytes[offset]
+                        offset += 1
+                        if cb >> 5 != major || cb & 0x1f == 31 || (cb & 0x1f >= 28) {
+                            throw CodecError.malformed("indefinite string chunk of the wrong type")
+                        }
+                        let chunk = try take(try arg(cb & 0x1f))
+                        if major == 3 && !CBOR.validUTF8(chunk) { throw CodecError.invalidUTF8 }
+                        raw += chunk
+                    }
+                } else {
+                    raw = try take(try arg(ai))
+                }
+                if major == 2 { return .bytes(raw) }
+                guard CBOR.validUTF8(raw) else { throw CodecError.invalidUTF8 }
+                return .text(String(decoding: raw, as: UTF8.self))
+            case 4, 5:
+                let indefinite = ai == 31
+                let n: UInt64 = try indefinite ? 0 : arg(ai)
+                var items: [CBORValue] = []
+                var pairs: [(key: CBORValue, value: CBORValue)] = []
+                var i: UInt64 = 0
+                while indefinite || i < n {
+                    if indefinite, try peekBreak() { break }
+                    let k = try item(depth: depth + 1)
+                    if major == 4 { items.append(k) } else { pairs.append((k, try item(depth: depth + 1))) }
+                    i += 1
+                }
+                return major == 4 ? .array(items) : .map(pairs)
+            case 6:
+                if ai == 31 { throw CodecError.malformed("indefinite head on a tag") }
+                _ = try arg(ai)
+                return try item(depth: depth + 1)   // looked THROUGH, never interpreted
+            default:
+                switch ai {
+                case 20: return .bool(false)
+                case 21: return .bool(true)
+                case 24:
+                    let v = try take(1)[0]
+                    if v < 32 { throw CodecError.malformed("two-byte simple value below 32") }
+                    return .null           // well-formed, and a simple value ECF does not have
+                case 25, 26, 27:
+                    _ = try take(UInt64(1) << UInt64(ai - 24))
+                    return .null
+                case 31: throw CodecError.malformed("break outside an indefinite item")
+                default: return .null      // null, undefined, unassigned 0...19: well-formed
+                }
+            }
+        }
+    }
+
+    /// RFC 3629 UTF-8 validity, over the bytes as received. The standard library's
+    /// parser rather than `String(bytes:encoding:)`: a Foundation decode is free to drop
+    /// a leading byte-order mark, which would change a canonical text string's bytes and
+    /// read as a non-canonical one at pass 3.
+    static func validUTF8(_ raw: [UInt8]) -> Bool {
+        var it = raw.makeIterator()
+        var parser = Unicode.UTF8.ForwardParser()
+        while true {
+            switch parser.parseScalar(from: &it) {
+            case .valid: continue
+            case .emptyInput: return true
+            case .error: return false
+            }
+        }
     }
 
     struct Decoder {
         let bytes: [UInt8]
         var offset: Int = 0
-        var allowTags: Bool = false
         static let maxDepth = 64   // §10.2 DoS bound
 
         mutating func readByte() throws(CodecError) -> UInt8 {
@@ -211,7 +358,7 @@ public enum CBOR {
         }
 
         mutating func readBytes(_ n: Int) throws(CodecError) -> [UInt8] {
-            guard offset + n <= bytes.count else { throw CodecError.truncated }
+            guard n <= bytes.count - offset else { throw CodecError.truncated }
             let slice = Array(bytes[offset..<offset + n])
             offset += n
             return slice
@@ -264,12 +411,14 @@ public enum CBOR {
                 return .nint(try readArgument(ai))
             case 2: // byte string
                 let len = try readArgument(ai)
+                guard len <= UInt64(bytes.count - offset) else { throw CodecError.truncated }
                 return .bytes(try readBytes(Int(len)))
             case 3: // text string — validate UTF-8 (§9.2.5)
                 let len = try readArgument(ai)
+                guard len <= UInt64(bytes.count - offset) else { throw CodecError.truncated }
                 let raw = try readBytes(Int(len))
-                guard let s = String(bytes: raw, encoding: .utf8) else { throw CodecError.invalidUTF8 }
-                return .text(s)
+                guard CBOR.validUTF8(raw) else { throw CodecError.invalidUTF8 }
+                return .text(String(decoding: raw, as: UTF8.self))
             case 4: // array
                 let count = try readArgument(ai)
                 var items: [CBORValue] = []
@@ -291,16 +440,8 @@ public enum CBOR {
                     pairs.append((key, value))
                 }
                 return .map(pairs)
-            case 6: // tag — N2 / §6.3: MUST reject, at any depth.
-                if allowTags {
-                    // Salvage path only (`decodeAllowingTags`): skip the tag head
-                    // and decode the item it wraps, so a caller REJECTING this
-                    // frame can still reach the request_id needed to answer §6.3's
-                    // mandated 400 non_canonical_ecf instead of dropping it in
-                    // silence. Nothing tagged survives.
-                    _ = try readArgument(ai)
-                    return try decodeItem(depth: depth + 1)
-                }
+            case 6: // tag — §6.3: MUST reject, at ANY position (data, envelope, entity
+                    // wrapper, the whole frame — 0.8.3.23). Never interpreted or stripped.
                 throw CodecError.tagRejected
             case 7:
                 return try decodeSimpleOrFloat(ai)

@@ -64,7 +64,19 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         0.8.3.17), R-o 1 (the envelope's own signature is not ingested, 0.8.3.18),
 #         R-l′ 1, and R-f′'s second 6+7 double (the peer_id arm of step 7).
 #   228 = + 1 concurrent outbound request_id check (r_outid): the §6.11(b) cross-talk race, hardened.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-228}"
+#   408 = 228 - 26 + 206 (2026-10-02, SWEEP-RECIPE-0.8.3.20-to-0.8.3.23, spec 0.8.3.23): R-g 12
+#         and R-T 14 DELETED (0.8.3.21 withdrew both canonicalizers; their successors are
+#         R-u's); + R-u 66, gap (a) 2, R-v 20, R-x 67 (codec 40 + a 27-row socket table),
+#         Tranche A 51 (test/m1_sweep23.ml, test/m1_rx.ml). The floor DROPS 26 rows that
+#         asserted withdrawn behaviour -- named, not lost.
+#   482 = 408 + 74 (2026-10-02, cohort reconciliation of the same recipe): R1 4 + 1 wire
+#         (§1.4 dispatch_path's invalid_path taken AFTER verify_request), R2 63 (an
+#         ill-typed scope fails closed in every dimension: 4 x 5 shapes x 3 sites + 3
+#         antecedents), R3 6 (mint refuses a non-text / non-array `peers` side).
+#   536 = 482 + 54 (2026-10-02, spec 0.8.3.23 §5.5a grant_subset): R-CA -- constraint
+#         retention / allowance containment, byte-equal, non-map refused; 18 rows (7
+#         accept, 11 refuse) x 3 sites (chain walk, mint via request, mint via delegate).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-536}"
 
 core() {
   local out

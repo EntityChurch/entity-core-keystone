@@ -12,10 +12,16 @@ import qualified HashTypeSpec
 import qualified Level2Spec
 import qualified OwnSignatureSpec
 import qualified OutRequestIdSpec
+import qualified NonCanonicalSpec
 import qualified MultiSigSpec
 import qualified PD2Spec
 import qualified PeerIdOfSpec
-import qualified PeerScopeSpec
+import qualified OneFormSpec
+import qualified HelloTimestampSpec
+import qualified TrancheASpec
+import qualified IllTypedScopeSpec
+import qualified AttenuationTypedSpec
+import qualified ConstraintAttenuationSpec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -40,7 +46,7 @@ main = hspec $ do
   GrantDispatchSpec.spec
   HashFormatSpec.spec
   PeerIdOfSpec.spec
-  PeerScopeSpec.spec
+  OneFormSpec.spec
   BindingSpec.spec
   TagAndOrderSpec.spec
   LiveSpec.spec
@@ -49,3 +55,9 @@ main = hspec $ do
   Level2Spec.spec
   OwnSignatureSpec.spec
   OutRequestIdSpec.spec
+  NonCanonicalSpec.spec
+  HelloTimestampSpec.spec
+  TrancheASpec.spec
+  IllTypedScopeSpec.spec
+  AttenuationTypedSpec.spec
+  ConstraintAttenuationSpec.spec

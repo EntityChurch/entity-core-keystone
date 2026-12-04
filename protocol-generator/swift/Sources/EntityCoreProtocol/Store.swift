@@ -124,13 +124,6 @@ public actor Store {
 
     public func isBound(path: String) -> Bool { tree[path] != nil }
 
-    /// Every `system/peer` in the content store — the public keys this peer has on
-    /// hand. A scan (the store keeps no type index); its one caller resolves a
-    /// SHA-256-form peer-id for `resolve_peer_scope` (§5.2, 0.8.2.29 — R-g).
-    public func peerEntities() -> [Entity] {
-        content.values.filter { $0.type == "system/peer" }
-    }
-
     // MARK: listing (§3.9) — one level under a prefix path
 
     /// One-level listing under `prefix` (a path ending in "/"). Returns

@@ -24,14 +24,12 @@ let peer_entity_of_pubkey (public_key : string) : Model.entity =
        [ (Cbor.Text "public_key", Cbor.Bytes public_key);
          (Cbor.Text "key_type", Cbor.Text "ed25519") ])
 
-(* Ed25519 canonical peer_id is identity-multihash form (§1.5 v7.65 table):
-   key_type=0x01, hash_type=0x00 (identity), digest = the RAW public_key (≤32 B
-   fits below the Base58 floor). NOTE: §7.4's "NORMATIVE" pseudocode still shows
-   the pre-v7.65 SHA-256-form (hash_type=0x01, SHA256(public_key)) — that
-   contradicts the §1.5 canonical-form table for Ed25519. We follow §1.5 (the
-   later, specific contract); the §7.4/§1.5 divergence is logged as A-OC-007. *)
+(* Ed25519 canonical peer_id is identity-multihash form (§1.5 table): key_type=0x01,
+   hash_type=0x00 (identity), digest = the RAW public_key. §7.4's derive_peer_id
+   takes the hash_type from that table (canonical_hash_type), never from the key's
+   size -- [Peer_id.derive] -- and this is its Ed25519 row. *)
 let peer_id_of_pubkey (public_key : string) : string =
-  Peer_id.format { key_type = 0x01; hash_type = 0x00; digest = public_key }
+  Option.get (Peer_id.derive ~key_type:0x01 public_key)
 
 (* [peer_id_of] is §7.4's peer_id_of (0.8.3.1): the peer_id of a RESOLVED system/peer
    entity, DERIVED through its key_type, never read and never assumed:
@@ -58,22 +56,15 @@ let peer_id_of (peer : Model.entity) : string option =
   | Some 0x01, Some pk -> Some (peer_id_of_pubkey pk)
   | _ -> None
 
-(* [binds_peer_id presented public_key] is §4.6 step 3 (0.8.2.29): "This step tests
-   the BINDING, not the FORM [MUST]. The derivation is run in the hash_type the
-   presented peer_id declares, not in the canonical one" -- so a well-formed
-   SHA-256-form id (hash_type 0x01) for this Ed25519 key binds, as does the identity
-   form. On a binding it answers the CANONICAL form ("canonicalize on acceptance",
-   §1.5); [None] is different key material or an unparseable id, which the caller
-   answers 401 identity_mismatch exactly as before. Until 2026-10-01 the presented
-   string was compared to the canonical derivation, refusing a correct binding. *)
-let binds_peer_id (presented : string) (public_key : string) : string option =
-  match Peer_id.parse presented with
-  | exception _ -> None
-  | { Peer_id.key_type = 0x01; hash_type = 0x00; digest } when String.equal digest public_key ->
-      Some (peer_id_of_pubkey public_key)
-  | { Peer_id.key_type = 0x01; hash_type = 0x01; digest } when String.equal digest (Hash.sha256 public_key) ->
-      Some (peer_id_of_pubkey public_key)
-  | _ -> None
+(* [binds_peer_id presented public_key] is §4.6 step 3 (0.8.3.21): "derives and
+   compares in the one form". §1.5 admits one peer-id per identity, so the binding is
+   BYTE EQUALITY with the canonical derivation. A non-canonical spelling never
+   reaches this step -- it is 400 unsupported_key_type at step 3's place -- so false
+   here means only that the peer-id names different key material (401
+   identity_mismatch). 0.8.2.29-0.8.3.20 ran the derivation in the presented
+   hash_type and canonicalized on acceptance; 0.8.3.21 withdrew both. *)
+let binds_peer_id (presented : string) (public_key : string) : bool =
+  String.equal presented (peer_id_of_pubkey public_key)
 
 let of_seed (seed : string) : t =
   let public_key = Sign.public_of_seed seed in

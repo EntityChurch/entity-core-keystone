@@ -62,8 +62,17 @@ func TestPreAdmissionRefusalCodeIsTheCauses(t *testing.T) {
 		// §5.2a / §1.8 resolution integrity. 0.8.2.24 pins this and rules
 		// non_canonical_ecf NON-CONFORMANT here.
 		{"mis-keyed included entry", ErrHashMismatch, 400, "hash_mismatch"},
-		// ENTITY-CBOR-ENCODING §5.4 — the tag-policy arm keeps its own code.
-		{"CBOR tag in a data field", cbor.ErrTagRejected, 400, "non_canonical_ecf"},
+		// §4.7 / §4.11 arm 5a — the non-canonical CLASS, one code for every member
+		// (0.8.2.27). The errors are the decoder's own, so the mapping and the
+		// classification are pinned together.
+		{"CBOR tag", mustDecodeErr(t, []byte{0xc0, 0x60}), 400, "non_canonical_ecf"},
+		{"non-minimal integer", mustDecodeErr(t, []byte{0x18, 0x05}), 400, "non_canonical_ecf"},
+		{"indefinite length", mustDecodeErr(t, []byte{0x9f, 0xff}), 400, "non_canonical_ecf"},
+		{"duplicate key", mustDecodeErr(t, []byte{0xa2, 0x61, 'a', 0x01, 0x61, 'a', 0x02}), 400, "non_canonical_ecf"},
+		{"keys out of order", mustDecodeErr(t, []byte{0xa2, 0x62, 'b', 'b', 0x01, 0x61, 'a', 0x02}), 400, "non_canonical_ecf"},
+		{"non-shortest float", mustDecodeErr(t, []byte{0xfa, 0x3f, 0x80, 0, 0}), 400, "non_canonical_ecf"},
+		{"truncated CBOR (decoder)", mustDecodeErr(t, []byte{0x62, 'a'}), 400, "invalid_request"},
+		{"invalid UTF-8 (decoder)", mustDecodeErr(t, []byte{0x61, 0xff}), 400, "invalid_request"},
 		// §4.7 / §4.11 framing arm: bytes that never become an Envelope.
 		{"truncated frame", ErrTruncatedFrame, 400, "invalid_request"},
 		{"un-parseable CBOR", cbor.ErrTruncated, 400, "invalid_request"},
@@ -192,4 +201,14 @@ func TestNonExecuteRootIsAnswered(t *testing.T) {
 	if rid, _ := resp.Root.Text("request_id"); rid != "x-1" {
 		t.Errorf("expected the request_id to be echoed, got %q", rid)
 	}
+}
+
+// mustDecodeErr is the error cbor.Decode returns for b, which must be refused.
+func mustDecodeErr(t *testing.T, b []byte) error {
+	t.Helper()
+	_, err := cbor.Decode(b)
+	if err == nil {
+		t.Fatalf("cbor.Decode(%x) accepted bytes the row says it refuses", b)
+	}
+	return err
 }

@@ -73,13 +73,13 @@ let () =
         (* Named rather than left to escape: an uncaught exception kills the suite
            before it can report WHICH check failed, so a regression here would read
            as a crash instead of as a red test. *)
-        | Cbor.Decode_error _ -> false);
+        | Cbor.Decode_error _ | Cbor.Non_canonical _ -> false);
   (* And the other direction: a STRUCTURAL fault must NOT come back as
      [Tag_rejected], or the split is one-way and every malformed frame answers
      non_canonical_ecf again. "c1" is a tag head with its argument missing. *)
   check "structural-fault is not tag-reject"
     (try ignore (Cbor.decode (unhex "1b00")); false
-     with Cbor.Tag_rejected -> false | Cbor.Decode_error _ -> true);
+     with Cbor.Tag_rejected | Cbor.Non_canonical _ -> false | Cbor.Decode_error _ -> true);
 
   (* ── F3 emit pathway (§6.10 / §6.13(c)): event-type derivation + no-op suppression ── *)
   let st = Store.create () in
@@ -636,17 +636,26 @@ let () =
   M1_rules.r_b ~check;
   (* Second tranche: R-g, R-i, R-k, R-l, R-j, R-h. R-f was HELD there; R-f′ (below,
      SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) is its successor and is applied. *)
-  M1_rules.r_g ~check;
+  (* M1_rules.r_g and M1_rules.r_t were DELETED by R-u (0.8.3.21 withdrew both
+     canonicalizers); their successors are M1_sweep23.r_u. *)
   M1_rules.r_i ~check;
   M1_rules.r_k ~check;
   M1_rules.r_l ~check;
   M1_rules.r_j ~check;
   M1_rules.r_h ~check;
   M1_rules.r_s1 ~check;
-  M1_rules.r_t ~check;
   M1_rules.r_f ~check;
   M1_rules.r_nol ~check;
   M1_rules.r_outid ~check;
+  (* SWEEP-RECIPE-0.8.3.20-to-0.8.3.23: R-u, R-v, R-x (codec + a socket table), Tranche A. *)
+  M1_sweep23.r_u ~check;
+  M1_sweep23.r_u_wire ~check;
+  M1_sweep23.r_recon ~check;
+  M1_sweep23.r_ca ~check;
+  M1_sweep23.r_v ~check;
+  M1_sweep23.r_x_codec ~check;
+  M1_rx.r_x_wire ~check;
+  M1_sweep23.tranche_a ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -660,8 +669,19 @@ let () =
      §4.7's total connect refusal order + §4.6 Hardening's nonce consumption);
      227 = + 9 (same recipe): R-m 4, R-n 2, R-o 1, R-l′ 1, and R-f′'s second 6+7 double.
      228 = + 1 (r_outid): concurrent outbound request_ids are distinct.
+     408 = 228 - 26 + 206 (SWEEP-RECIPE-0.8.3.20-to-0.8.3.23): R-g's 12 and R-T's 14
+     DELETED (0.8.3.21 withdrew both canonicalizers; R-i's 7 kept, 4 inverted); added
+     R-u 66 (incl. 2 wire), gap (a) 2, R-v 20, R-x 67 (codec 40 + a 27-row socket
+     table), Tranche A 51 (28 L2 cells, 50 arms, + the table's own shape check) = 206.
+     482 = 408 + 74 (cohort reconciliation, 2026-10-02, test/m1_sweep23.ml r_recon):
+     R1 4 (invalid_path AFTER verify_request) + 1 wire row (foreign namespace still
+     before auth), R2 63 (ill-typed scope fails closed: 4 dimensions x 5 shapes x 3
+     sites + 3 antecedents), R3 6 (mint refuses non-text / non-array peers).
+     536 = 482 + 54 (2026-10-02, spec 0.8.3.23 §5.5a grant_subset, test/m1_sweep23.ml
+     r_ca): R-CA constraint/allowance attenuation, 18 rows (7 accept, 11 refuse) x 3 sites
+     (chain walk, mint via request, mint via delegate).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 228 in
+  let floor = 536 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

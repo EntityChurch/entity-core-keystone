@@ -114,15 +114,19 @@ func EnvelopeOfFrame(payload []byte) (Envelope, error) {
 //	  EXECUTE_RESPONSE                  400 invalid_request         (§3.3, §4.11 — in
 //	                                                                dispatch, not here)
 //
-// The CBOR tag-policy arm keeps `non_canonical_ecf` and that is deliberate.
-// §4.11 rules that code non-conformant "on the framing arm" and gives its reason
-// in the same sentence: ENTITY-CBOR-ENCODING §5.4 "defines that code for CBOR
-// tag-policy violations specifically", which that document still MUSTs at decode
-// time. The two texts are only compatible if the tag case is not read as part of
-// the framing arm even though §4.11's row says "non-canonical CBOR" and a tagged
-// frame is literally that. Reported as an ambiguity rather than resolved here;
-// this branch takes the reading that keeps BOTH MUSTs satisfiable and preserves
-// the behaviour the `tag_reject` vectors were written against.
+//	non-canonical ECF — bytes that
+//	  DO decode as CBOR and are not
+//	  canonical, any member, anywhere   400 non_canonical_ecf       (§1.11, §4.7,
+//	                                                                §4.11 arm 5a; ECF
+//	                                                                §6.3, §9.2)
+//
+// The last row is a CLASS (0.8.2.27): a tag at any position (0.8.3.23 widened it
+// from `data` to the envelope, entity wrappers and the whole frame), a non-minimal
+// integer or length, an indefinite length, keys out of order, a duplicate key, a
+// non-shortest or non-canonical float. cbor.Decode marks every member
+// errors.Is(err, cbor.ErrNonCanonical) and leaves bytes that do not decode — the
+// framing arm — unmarked. Until the 0.8.3.23 sweep only the tag reached this code;
+// the rest answered invalid_request, and key order and float width were admitted.
 func preAdmissionRefusal(err error) (uint64, string) {
 	switch {
 	case err == ErrFrameTooLarge:
@@ -131,7 +135,7 @@ func preAdmissionRefusal(err error) (uint64, string) {
 		return 400, "hash_mismatch"
 	case err == ErrUnsupportedHashFormat:
 		return 400, "unsupported_content_hash_format"
-	case errors.Is(err, cbor.ErrTagRejected):
+	case errors.Is(err, cbor.ErrNonCanonical):
 		return 400, "non_canonical_ecf"
 	default:
 		return 400, "invalid_request"
@@ -150,28 +154,41 @@ func framingRefusal(err error) bool {
 // than as the uncorrelated best-effort frame §4.11 falls back to.
 //
 // The frame stays rejected. Nothing else is read out of it: no entity is built,
-// nothing is stored, and the offending tag is never interpreted. The envelope
-// and entity-wrapper shapes are fixed maps with no legal tag position (§6.3), so
-// a frame whose ONLY defect is a tag inside some entity's `data` still has a
-// structurally sound root — which is exactly the case this recovers.
+// nothing is stored, and the offending item is never interpreted. cbor.DecodeSalvage
+// reads every non-canonical member liberally, and a tag is looked THROUGH at each
+// step of the path (the whole frame, the root, its data, the request_id itself) —
+// a tag anywhere is a refusal since 0.8.3.23, and the id it wraps still survives.
+// Bytes that do not decode at all have no id to salvage.
 func salvageRequestID(payload []byte) (string, bool) {
 	v, err := cbor.DecodeSalvage(payload)
-	if err != nil || v.Kind != cbor.KindMap {
+	if err != nil {
+		return "", false
+	}
+	v = untag(v)
+	if v.Kind != cbor.KindMap {
 		return "", false
 	}
 	rootV, ok := MapField(v, "root")
-	if !ok || rootV.Kind != cbor.KindMap {
+	if rootV = untag(rootV); !ok || rootV.Kind != cbor.KindMap {
 		return "", false
 	}
 	dataV, ok := MapField(rootV, "data")
-	if !ok || dataV.Kind != cbor.KindMap {
+	if dataV = untag(dataV); !ok || dataV.Kind != cbor.KindMap {
 		return "", false
 	}
 	ridV, ok := MapField(dataV, "request_id")
-	if !ok || ridV.Kind != cbor.KindText {
+	if ridV = untag(ridV); !ok || ridV.Kind != cbor.KindText {
 		return "", false
 	}
 	return ridV.Text, true
+}
+
+// untag looks through any number of tags wrapping v (salvage only).
+func untag(v cbor.Value) cbor.Value {
+	for v.Kind == cbor.KindTag && v.TagItem != nil {
+		v = *v.TagItem
+	}
+	return v
 }
 
 // FrameOfEnvelope encodes an Envelope to a frame payload.

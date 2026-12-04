@@ -484,3 +484,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   retract the standing advice to drive a starved category with `-category` instead of re-running the
   suite — it sharpens it: **read such a run for the specific check you are chasing, never for its
   Summary line**, and never compare its P/W/F/S to a `--profile core` row.
+- **A "NO PINNED CHECK MOVES" PREDICTION FROM A SOURCE READ MISSED THE FIXTURES** 2026-10-02, the `0.8.3.23` M1 sweep:
+  before building `.21` we searched the pinned oracle for SHA-256-form peer-ids, found none that `.21` reverses, and
+  predicted `0 of 797` movement. The census moved **5 on all five peers**: the oracle's universal-address-space fixture
+  `1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z` decodes to the Reserved `key_type 0x00`, so it was never a peer-id,
+  and `.21` made `validate_absolute_path` able to see that. **A spec revision that tightens a VALIDATOR reverses every
+  check whose FIXTURE only passed the old validator** — search for the inputs the new predicate refuses, not for the
+  form the revision is about. Enforcement point (candidate): when a revision adds a refusal, run the new predicate over
+  every literal of that type in the oracle source (here: decode every 46+-char Base58 literal under
+  `cmd/internal/validate/` and check `is_canonical_peer_id`) before predicting movement. The census is the measurement;
+  the prediction is only allowed to say where to look.

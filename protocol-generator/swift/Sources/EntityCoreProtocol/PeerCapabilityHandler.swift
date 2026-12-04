@@ -154,6 +154,11 @@ extension Peer {
         guard let p = params(ctx.execute), let requested = p.arrayAt("grants") else {
             return try errorResponse(requestID: requestID, status: 400, code: "bad_request")
         }
+        // §3.6 rule 1 (0.8.3.21): a minted capability carries only peer-ids — a `peers`
+        // value that is neither `*` nor a peer-id is refused before the subset check.
+        if let r = Capability.mintPeersRefusal(requested) {
+            return try errorResponse(requestID: requestID, status: r.status, code: r.code)
+        }
         guard let callerCap = ctx.callerCapability else {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
         }
@@ -240,6 +245,12 @@ extension Peer {
         }
         guard peerPattern == "default" || isFullHex || Capability.isPeerID(peerPattern) else {
             return try errorResponse(requestID: requestID, status: 400, code: "invalid_peer_pattern")
+        }
+        // §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored policy
+        // carries only peer-ids — `*`, or the one form §1.5 admits. (A `grants` that is
+        // present and not an array mints nothing to refuse here; it is not a peers value.)
+        if let g = p.arrayAt("grants"), let r = Capability.mintPeersRefusal(g) {
+            return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         let entity = Entity(type: "system/capability/policy-entry", data: p,
                             contentHash: try? ContentHash.contentHash(type: "system/capability/policy-entry", data: p))
@@ -488,14 +499,12 @@ extension Peer {
         if let c = cred, let ch = c.contentHash {
             credRevoked = await isRevoked(cap: c, capHash: ch, snapshot: snapshot)
         }
-        let canonicalPeer = await peerCanonicalizer()
         return Capability.checkOutboundSubDispatch(
             localPeerID: localPeerID, targetPeerID: targetPeerID, handlerPattern: relTarget,
             operation: operation, handlerGrant: ownGrant, resource: resource, cred: cred,
             included: snapshot, now: nowMillis(), resolve: resolver,
             granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
-            isRevoked: { _ in credRevoked },
-            canonicalPeer: canonicalPeer)
+            isRevoked: { _ in credRevoked })
     }
 
     /// Rebuild a `BuiltEntity` (with wire bytes + content_hash) from an `Entity`

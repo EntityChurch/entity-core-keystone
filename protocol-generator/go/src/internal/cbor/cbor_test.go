@@ -2,6 +2,7 @@ package cbor
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"testing"
 )
@@ -57,7 +58,9 @@ func TestEmptyMapIsA0(t *testing.T) {
 }
 
 // TestRejectNonMinimalInt confirms the decoder rejects a non-minimal integer
-// encoding (e.g. 0x1800 = value 0 written with a 1-byte argument).
+// encoding (e.g. 0x1800 = value 0 written with a 1-byte argument) as a member of
+// the non-canonical class, NAMED by the strict pass (Rule 1) — not merely caught by
+// the re-encode compare behind it, which would refuse it with the same code.
 func TestRejectNonMinimalInt(t *testing.T) {
 	for _, b := range [][]byte{
 		{0x18, 0x00},                   // uint 0 in 2 bytes
@@ -65,8 +68,12 @@ func TestRejectNonMinimalInt(t *testing.T) {
 		{0x19, 0x00, 0xff},             // uint 255 in 3 bytes
 		{0x1a, 0x00, 0x00, 0xff, 0xff}, // uint 65535 in 5 bytes
 	} {
-		if _, err := Decode(b); err == nil {
+		_, err := Decode(b)
+		if err == nil {
 			t.Fatalf("non-minimal %x was accepted", b)
+		}
+		if !errors.Is(err, ErrNonCanonical) || !errors.Is(err, errNonMinimal) {
+			t.Fatalf("non-minimal %x: %v, want the non-canonical class naming Rule 1", b, err)
 		}
 	}
 }
@@ -79,8 +86,12 @@ func TestRejectIndefinite(t *testing.T) {
 		{0x5f, 0x40, 0xff}, // indefinite byte string
 		{0x7f, 0x60, 0xff}, // indefinite text string
 	} {
-		if _, err := Decode(b); err == nil {
+		_, err := Decode(b)
+		if err == nil {
 			t.Fatalf("indefinite %x was accepted", b)
+		}
+		if !errors.Is(err, ErrNonCanonical) || !errors.Is(err, ErrIndefinite) {
+			t.Fatalf("indefinite %x: %v, want the non-canonical class naming Rule 3", b, err)
 		}
 	}
 }
@@ -89,7 +100,7 @@ func TestRejectIndefinite(t *testing.T) {
 func TestRejectDuplicateKeys(t *testing.T) {
 	// decode: map(2) with two "a" keys.
 	dup := []byte{0xa2, 0x61, 'a', 0x01, 0x61, 'a', 0x02}
-	if _, err := Decode(dup); err != ErrDuplicateKey {
+	if _, err := Decode(dup); !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, ErrNonCanonical) {
 		t.Fatalf("decode dup keys: got %v want ErrDuplicateKey", err)
 	}
 	// encode: a map Value carrying two identical keys.
@@ -101,7 +112,7 @@ func TestRejectDuplicateKeys(t *testing.T) {
 
 // TestRejectTopLevelTag confirms a bare tag is rejected (§6.3 / N2).
 func TestRejectTopLevelTag(t *testing.T) {
-	if _, err := Decode([]byte{0xc0, 0x60}); err != ErrTagRejected {
+	if _, err := Decode([]byte{0xc0, 0x60}); !errors.Is(err, ErrTagRejected) || !errors.Is(err, ErrNonCanonical) {
 		t.Fatalf("top-level tag: got %v want ErrTagRejected", err)
 	}
 }

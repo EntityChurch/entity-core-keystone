@@ -106,6 +106,10 @@ def pd2HandlerGrant : Entity :=
   make "system/capability/token"
     (.map [(.text "grants", .array (EntityCore.Peer.ownGrantsFor "system/validate/dispatch-outbound"))])
 
+/-- Two canonical (identity-form) Ed25519 peer-ids; only their form matters. -/
+def pd2Alice : String := EntityCore.PeerId.formatPeerId 1 0 (ByteArray.mk (Array.replicate 32 0x0a))
+def pd2Bob : String := EntityCore.PeerId.formatPeerId 1 0 (ByteArray.mk (Array.replicate 32 0x0b))
+
 def pd2Resource : Value :=
   .map [(.text "targets", .array [.text "system/handler/system/validate/echo"])]
 
@@ -168,16 +172,19 @@ def msCases : List (String × Bool × Bool) := [
       (frameIsLocal := false) == .allow, true),
 
   -- ── §1.4 PD-2: one gate and one exemption (§6.8 confused-deputy) ───────────
+  -- `alice`/`bob` are canonical Ed25519 peer-ids: since 0.8.3.21 a target that is not
+  -- a peer-id satisfies no grant, so a bare name would make COMPOSE deny for the wrong
+  -- reason.
   ("PD-2 COMPOSE: credential + a handler grant that covers -> allow",
-    checkOutboundSubDispatch (fun _ => some) "alice" "bob" "system/validate/echo" "echo"
-      pd2HandlerGrant pd2Resource (some { incl := ["bob"], excl := [] }), true),
+    checkOutboundSubDispatch pd2Alice pd2Bob "system/validate/echo" "echo"
+      pd2HandlerGrant pd2Resource (some { incl := [pd2Bob], excl := [] }), true),
   -- The ONLY input that separates the two readings: both obvious vectors agree under
   -- either one (sources agree -> allow, no source -> refuse).
   ("PD-2 BYPASS: the SAME relaxation, an op the grant does NOT cover -> refuse",
-    checkOutboundSubDispatch (fun _ => some) "alice" "bob" "system/validate/echo" "put"
-      pd2HandlerGrant pd2Resource (some { incl := ["bob"], excl := [] }), false),
+    checkOutboundSubDispatch pd2Alice pd2Bob "system/validate/echo" "put"
+      pd2HandlerGrant pd2Resource (some { incl := [pd2Bob], excl := [] }), false),
   ("PD-2 AMBIENT: no relaxation, foreign target, grant names no peers -> refuse",
-    checkOutboundSubDispatch (fun _ => some) "alice" "bob" "system/validate/echo" "echo"
+    checkOutboundSubDispatch pd2Alice pd2Bob "system/validate/echo" "echo"
       pd2HandlerGrant pd2Resource none, false),
 
   -- §1.4's three spellings onto the one form a grant can match.
@@ -378,10 +385,10 @@ def scopeCases : List (String × Bool × Bool) := [
     EntityCore.Wire.preAdmissionRefusal .frameTooLarge == (413, "payload_too_large"), true),
   ("§4.11 table: a truncated frame is 400 invalid_request",
     EntityCore.Wire.preAdmissionRefusal .frameTruncated == (400, "invalid_request"), true),
-  -- ENTITY-CBOR-ENCODING §5.4 defines this code for tag-policy violations
-  -- SPECIFICALLY, and §6.3 disjoins the two cases by CAUSE — so the tag arm keeps it.
-  ("§4.11 table: a CBOR tag in a data field keeps non_canonical_ecf",
-    EntityCore.Wire.preAdmissionRefusal .tagRejected == (400, "non_canonical_ecf"), true),
+  -- §4.11's non-canonical row is a CLASS (0.8.2.27; every position 0.8.3.23) — the tag
+  -- is one member of it (R-x pins the members on the wire).
+  ("§4.11 table: a non-canonical ECF frame is 400 non_canonical_ecf",
+    EntityCore.Wire.preAdmissionRefusal .nonCanonical == (400, "non_canonical_ecf"), true),
   ("§4.11 table: resolution integrity is 400 hash_mismatch",
     EntityCore.Wire.preAdmissionRefusal .hashMismatch == (400, "hash_mismatch"), true)
 ]
@@ -994,22 +1001,22 @@ def rbCases : IO (List (String × Bool × Bool)) := do
     ("R-b (b): an ed448 signer's signature is NOT bound", ingBad, false)
   ]
 
--- ── R-g: resolve_peer_scope (§5.2, 0.8.2.29) — FORM canonicalization of `peers` ──
--- Every `peers` matcher: inbound check_permission, the PD-2 gate's grant, and the
--- credential's relaxation. The go vanguard's lesson is carried: a row that spells the
--- TARGET in the same SHA-256 form is the only one that catches "keep an unresolvable
--- include verbatim" (G2) — a verbatim SHA-256 string never matches an identity-form
--- target, so every other row is blind to it.
+-- ── `peers` fixtures (R-u; R-g and R-T WITHDRAWN at 0.8.3.21) ────────────────
+-- R-g (resolve_peer_scope, 0.8.2.29) and R-T (canonical_peer_id on the target,
+-- 0.8.3.20) are withdrawn by §1.5's ONE FORM PER key_type: a SHA-256-form value is not
+-- a peer-id, so nothing resolves it. Their 28 rows are DELETED (14 + 14); every one
+-- that asserted ALLOW on a SHA-256-form value — R-T case 6 above all — now reads DENY,
+-- and the R-u rows below (`ruCases`) carry the inputs that still discriminate.
 
 def selfOfByte (b : UInt8) : EntityCore.Identity.Self :=
   EntityCore.Identity.ofSeed (ByteArray.mk (List.replicate 32 b).toArray)
 
-/-- Two identities whose system/peer this test controls (the caller `clientSelf` is
-ingested by dispatch, so it is never the "not on hand" key). -/
 def ySelf : EntityCore.Identity.Self := selfOfByte 0x63
 def zSelf : EntityCore.Identity.Self := selfOfByte 0x64
+def xSelf : EntityCore.Identity.Self := selfOfByte 0x65
 
-/-- The §1.5 wire-acceptance SHA-256 form (`hash_type 0x01`) of an Ed25519 identity. -/
+/-- The SHA-256-form spelling (`hash_type 0x01`) of an Ed25519 identity — which
+0.8.3.21 says is NOT a peer-id. Built by hand: nothing in the peer constructs one. -/
 def shaForm (s : EntityCore.Identity.Self) : String :=
   EntityCore.PeerId.formatPeerId 1 1 (EntityCore.Crypto.sha256 s.publicKey)
 
@@ -1018,30 +1025,35 @@ def peersTok (incl excl : List String) : Entity :=
       [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*"] []),
         (.text "operations", scopeV ["*"] []), (.text "peers", scopeV incl excl) ]])])
 
-/-- check_permission on `get` of `/{target}/system/tree`, through the STORE-BACKED
-resolver the dispatch path uses. -/
-def rgPerm (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : IO Bool := do
+/-- check_permission on `get` of `/{target}/system/tree`. -/
+def ruPerm (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : Bool :=
   let exec := make "system/protocol/execute"
     (.map [(.text "operation", .text "get"), (.text "uri", .text ("/" ++ target ++ "/system/tree"))])
-  pure (checkPermission (← EntityCore.Peer.peerResolver peer) peer.localPeer peer.localPeer exec
-          (peersTok incl excl) "system/tree" == .allow)
+  checkPermission peer.localPeer peer.localPeer exec (peersTok incl excl) "system/tree" == .allow
 
-def rgPeer (stored : List EntityCore.Identity.Self) : IO EntityCore.Peer.Peer := do
+def ruPeer (stored : List EntityCore.Identity.Self) : IO EntityCore.Peer.Peer := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   for s in stored do EntityCore.Store.putEntity peer.store s.peerEntity
   pure peer
 
-/-- PD-2 (pure gate) with a credential relaxation `relax`, foreign target `zSelf`. -/
-def rgRelax (peer : EntityCore.Peer.Peer) (relax : Scope) : IO Bool := do
-  pure (checkOutboundSubDispatch (← EntityCore.Peer.peerResolver peer) peer.localPeer zSelf.peerId
-          "system/validate/echo" "echo" pd2HandlerGrant pd2Resource (some relax))
+/-- The §1.4 PD-2 gate, ambient arm (no relaxation), its handler grant's `peers` =
+`incl`/`excl`, the sub-dispatch aimed at `target`. -/
+def ruPd2 (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : Bool :=
+  let g := match EntityCore.Peer.ownGrantsFor "system/validate/dispatch-outbound" with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV incl excl)])
+    | _ => .null
+  let tk := make "system/capability/token" (.map [(.text "grants", .array [g])])
+  checkOutboundSubDispatch peer.localPeer target "system/validate/echo" "echo" tk pd2Resource none
+
+/-- One case at both sites: (check_permission, PD-2). -/
+def ruBoth (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : Bool × Bool :=
+  (ruPerm peer target incl excl, ruPd2 peer target incl excl)
 
 /-- dispatch-outbound through the REAL dispatch, its own grant re-minted (signed, so R-d
 admits it) with `peers` = `incl`, ambient arm, target on `zSelf`. A gate that passes
 reaches the seam, which this unit has none of: 503 no_outbound_seam. -/
-def rgOutbound (stored : List EntityCore.Identity.Self) (incl : List String) : IO (Nat × String) := do
+def ruOutbound (incl : List String) : IO (Nat × String) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
-  for s in stored do EntityCore.Store.putEntity peer.store s.peerEntity
   let dout := "system/validate/dispatch-outbound"
   let g := match EntityCore.Peer.ownGrantsFor dout with
     | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV incl [])])
@@ -1054,125 +1066,20 @@ def rgOutbound (stored : List EntityCore.Identity.Self) (incl : List String) : I
       (.text "operation", .text "echo"), (.text "value", .map [(.text "x", .uint 1)]) ])
   rdSendParams peer EntityCore.Peer.openGrantsScope dout "dispatch" params
 
-def rgCases : IO (List (String × Bool × Bool)) := do
-  let idZ := zSelf.peerId
-  let pZ ← rgPeer [zSelf]
-  let pNone ← rgPeer []
-  let pY ← rgPeer [ySelf]
-  let c0 ← rgPerm pNone idZ [idZ] []
-  let c1 ← rgPerm pZ idZ [shaForm zSelf] []
-  let c1n ← rgPerm pNone idZ [shaForm zSelf] []
-  let c2 ← rgPerm pNone (shaForm ySelf) [shaForm ySelf] []
-  let c3a ← rgPerm pY idZ ["*"] [shaForm ySelf]
-  let c3 ← rgPerm pNone idZ ["*"] [shaForm ySelf]
-  let c3b ← rgPerm pY ySelf.peerId ["*"] [shaForm ySelf]
-  let r4a ← rgRelax pY { incl := ["*"], excl := [shaForm ySelf] }
-  let r4 ← rgRelax pNone { incl := ["*"], excl := [shaForm ySelf] }
-  let r5a ← rgRelax pZ { incl := [shaForm zSelf], excl := [] }
-  let o6 ← rgOutbound [zSelf] [shaForm zSelf]
-  let o6n ← rgOutbound [] [shaForm zSelf]
-  let pL ← rdPeer
-  let shaLocal := EntityCore.PeerId.formatPeerId 1 1 (EntityCore.Crypto.sha256 pL.identity.publicKey)
-  let all := ["*"]
-  let i7 ← rdSend pL [.map [ (.text "handlers", scopeV all []), (.text "resources", scopeV ["*", "/*/*"] []),
-                             (.text "operations", scopeV all []), (.text "peers", scopeV [shaLocal] []) ]]
-             "system/validate/echo" "echo"
-  let i7n ← rdSend pL [.map [ (.text "handlers", scopeV all []), (.text "resources", scopeV ["*", "/*/*"] []),
-                              (.text "operations", scopeV all []), (.text "peers", scopeV [shaForm ySelf] []) ]]
-              "system/validate/echo" "echo"
-  pure [
-    ("R-g control: an identity-form include matches its target", c0, true),
-    -- PLANT G1: resolvePeerScope returns the scope unresolved (literal match).
-    ("R-g (1): include [X in SHA-256 form], X's system/peer stored -> target X allowed", c1, true),
-    ("R-g (1) antecedent: the same include with X NOT on hand is dropped -> refused", c1n, false),
-    -- PLANT G2: keep an unresolvable include verbatim instead of dropping it.
-    ("R-g (3): an unresolvable include is DROPPED even against a target spelled the same way", c2, false),
-    ("R-g (2) antecedent: exclude [Y sha], Y resolvable, target != Y -> allowed", c3a, true),
-    -- PLANT G3: skip an unresolvable exclude (treat it as non-matching).
-    ("R-g (2): exclude [Y sha], Y NOT resolvable -> the grant is skipped -> refused", c3, false),
-    -- PLANT G4: keep exclude entries verbatim (resolve includes only).
-    ("R-g: a resolvable SHA-256-form exclude excludes its identity-form target", c3b, false),
-    ("R-g PD-2 relaxation antecedent: exclude [Y sha], Y resolvable -> relaxes", r4a, true),
-    -- PLANT G5: match the credential's relaxation without resolve_peer_scope.
-    ("R-g PD-2 relaxation: exclude [Y sha], Y NOT resolvable -> relaxes nothing", r4, false),
-    ("R-g PD-2 relaxation: include [Z sha], Z stored -> relaxes to Z", r5a, true),
-    -- PLANT G6: the PD-2 site passes `some` (no store resolver). PLANT G7: the PD-2
-    -- grant arm matches `peers` literally.
-    ("R-g PD-2 dispatch: own grant peers [Z sha], Z stored -> gate passes (503 no_outbound_seam)",
-      o6 == (503, "no_outbound_seam"), true),
-    ("R-g PD-2 dispatch antecedent: Z not on hand -> 403 capability_denied",
-      o6n == (403, "capability_denied"), true),
-    -- PLANT G8: inbound dispatch passes `some` to checkPermission.
-    ("R-g inbound dispatch: caller grant peers [local in SHA-256 form] -> 200", i7.1 == 200, true),
-    ("R-g inbound dispatch antecedent: peers [unresolvable Y sha] -> 403", i7n == (403, "capability_denied"), true)
-  ]
-
--- ── R-T: the TARGET is form-canonicalized before the `peers` match (0.8.3.20, F91) ──
--- §5.2 `canonical_peer_id` on the other operand, at BOTH sites: check_permission and
--- the §1.4 PD-2 gate (the pure gate the dispatch-outbound shell calls, through the same
--- store-backed resolver). Matched raw, an exclude of Y missed Y's SHA-256 form. Case 6
--- is the ONLY row that sees the scope-embedded arm (b): with the fail-closed arm in
--- place, cases 1-5 answer the same whether (b) exists or not.
-
-def xSelf : EntityCore.Identity.Self := selfOfByte 0x65
-def wSelf : EntityCore.Identity.Self := selfOfByte 0x66
-
-/-- The §1.4 PD-2 gate, ambient arm (no relaxation), its handler grant's `peers` =
-`incl`/`excl`, the sub-dispatch aimed at `target`. -/
-def rtPd2 (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : IO Bool := do
-  let g := match EntityCore.Peer.ownGrantsFor "system/validate/dispatch-outbound" with
-    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV incl excl)])
-    | _ => .null
-  let tk := make "system/capability/token" (.map [(.text "grants", .array [g])])
-  pure (checkOutboundSubDispatch (← EntityCore.Peer.peerResolver peer) peer.localPeer target
-          "system/validate/echo" "echo" tk pd2Resource none)
-
-/-- One R-T case at both sites: (check_permission, PD-2). -/
-def rtBoth (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) :
-    IO (Bool × Bool) :=
-  return (← rgPerm peer target incl excl, ← rtPd2 peer target incl excl)
-
-def rtCases : IO (List (String × Bool × Bool)) := do
-  let pNone ← rgPeer []
-  let pY ← rgPeer [ySelf]
-  let pW ← rgPeer [wSelf]
-  let exY := [ySelf.peerId]
-  let t1 ← rtBoth pNone (shaForm ySelf) ["*"] exY
-  let t2 ← rtBoth pY (shaForm ySelf) ["*"] exY
-  let t3 ← rtBoth pNone ySelf.peerId ["*"] exY
-  let t4 ← rtBoth pNone zSelf.peerId ["*"] exY
-  let t5 ← rtBoth pNone (shaForm wSelf) ["*"] []
-  let t5a ← rtBoth pW (shaForm wSelf) ["*"] []
-  let t6 ← rtBoth pNone (shaForm xSelf) [xSelf.peerId] []
-  pure [
-    -- PLANT T1: match the target raw. PLANT T3 (unresolvable target matched raw): 5.
-    ("R-T (1) check_permission: exclude [Y id], target Y sha, Y NOT recorded -> deny", t1.1, false),
-    ("R-T (1) PD-2: exclude [Y id], target Y sha, Y NOT recorded -> deny", t1.2, false),
-    ("R-T (2) check_permission: exclude [Y id], target Y sha, Y recorded -> deny", t2.1, false),
-    ("R-T (2) PD-2: exclude [Y id], target Y sha, Y recorded -> deny", t2.2, false),
-    ("R-T (3) check_permission: exclude [Y id], target Y id -> deny", t3.1, false),
-    ("R-T (3) PD-2: exclude [Y id], target Y id -> deny", t3.2, false),
-    -- PLANT T4: the peers match always false.
-    ("R-T (4) control check_permission: exclude [Y id], target Z id -> allow", t4.1, true),
-    ("R-T (4) control PD-2: exclude [Y id], target Z id -> allow", t4.2, true),
-    ("R-T (5) check_permission: include [*], target sha of an UNRECORDED key -> deny", t5.1, false),
-    ("R-T (5) PD-2: include [*], target sha of an UNRECORDED key -> deny", t5.2, false),
-    ("R-T (5) antecedent check_permission: the same handle, key recorded -> allow", t5a.1, true),
-    ("R-T (5) antecedent PD-2: the same handle, key recorded -> allow", t5a.2, true),
-    -- PLANT T2: delete the scope-embedded (b) arm of canonical_peer_id.
-    ("R-T (6) check_permission: include [X id], target X sha, X NOT recorded -> allow", t6.1, true),
-    ("R-T (6) PD-2: include [X id], target X sha, X NOT recorded -> allow", t6.2, true)
-  ]
-
--- ── R-i: §4.6 step 3 tests the BINDING, not the FORM (0.8.2.29) ──────────────
--- Driven in-process through the real connect handler so the STORED remote id is
--- asserted (the drivable half of "canonicalize on acceptance").
+-- ── R-i: §4.6 step 3 (0.8.2.29) — INVERTED at 0.8.3.21 ─────────────────────────
+-- R-i pinned "the BINDING, not the FORM": a SHA-256-form peer_id for the right key
+-- bound, and the stored remote id was canonicalized on acceptance. §1.5 (0.8.3.21) no
+-- longer admits the SHA-256 form, so it is refused 400 unsupported_key_type — at step
+-- 7 for hello, at §4.6 step 3's place for authenticate — and never reaches the binding.
+-- Driven in-process through the real connect handler. The rows that asserted
+-- acceptance are INVERTED (named "R-i/R-u"); the rest keep their meaning.
 
 /-- hello (as `helloPid`) then authenticate (as `authPid`, proving `clientSelf`'s key)
-on one fresh connection. Answers the authenticate (status, code), the stored remote id,
-and how many of the minted token's grants are the `app/ri` marker grant. -/
+on one fresh connection. Answers the hello (status, code), the authenticate (status,
+code), the stored remote id, and how many of the minted token's grants are the `app/ri`
+marker grant. -/
 def riHandshake (peer : EntityCore.Peer.Peer) (helloPid authPid : String) :
-    IO ((Nat × String) × Option String × Nat) := do
+    IO ((Nat × String) × (Nat × String) × Option String × Nat) := do
   let conn ← EntityCore.Peer.Conn.new
   let hello := make "system/protocol/connect/hello" (.map
     [ (.text "peer_id", .text helloPid), (.text "nonce", .bytes (reHash 7 31)),
@@ -1193,51 +1100,41 @@ def riHandshake (peer : EntityCore.Peer.Peer) (helloPid authPid : String) :
       | some (_, tk) => ((grantsOfToken tk).filter (fun g => g.handlers.incl == ["app/ri"])).length
       | none => 0
     | none => 0
-  pure (outcomeAnswer o, ← conn.helloPeerId.get, nGrants)
+  pure (outcomeAnswer h, outcomeAnswer o, ← conn.helloPeerId.get, nGrants)
 
 def riCases : IO (List (String × Bool × Bool)) := do
   let canon := clientSelf.peerId
   let sha := shaForm clientSelf
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let (a0, s0, _) ← riHandshake peer canon canon
-  let (a1, s1, _) ← riHandshake peer canon sha
-  let (a2, _, _) ← riHandshake peer canon (shaForm ySelf)
-  let (a3, s3, _) ← riHandshake peer sha sha
-  let (a4, _, _) ← riHandshake peer sha canon
-  let (a5, _, _) ← riHandshake peer ySelf.peerId canon
-  let (a6, _, _) ← riHandshake peer canon "not-a-peer-id-0OIl"
-  -- A seed-policy entry at the CANONICAL Base58 path: a tree lookup keyed on the
-  -- presented SHA-256 spelling misses it and mints the discovery floor alone.
+  let (_, a0, s0, _) ← riHandshake peer canon canon
+  let (_, a1, _, _) ← riHandshake peer canon sha
+  let (_, a2, _, _) ← riHandshake peer canon (shaForm ySelf)
+  let (h3, a3, _, _) ← riHandshake peer sha sha
+  let (h4, a4, _, _) ← riHandshake peer sha canon
+  let (_, a5, _, _) ← riHandshake peer ySelf.peerId canon
+  let (_, a6, _, _) ← riHandshake peer canon "not-a-peer-id-0OIl"
+  -- A seed-policy entry at the CANONICAL Base58 path is found under the presented
+  -- (canonical) id — the only id a remote can now present.
   let pp ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   EntityCore.Store.bind pp.store ("/" ++ pp.localPeer ++ "/system/capability/policy/" ++ canon)
     (make "system/capability/policy-entry" (.map [(.text "grants", .array [gV ["app/ri"] ["app/ri/*"] ["get"]])]))
-  let (a7, _, n7) ← riHandshake pp canon sha
+  let (_, a7, _, n7) ← riHandshake pp canon canon
   pure [
-    ("R-i control: canonical hello + canonical authenticate -> 200, stored canonical",
+    ("R-i control: canonical hello + canonical authenticate -> 200, stored id is the presented canonical one",
       a0.1 == 200 && s0 == some canon, true),
-    -- PLANT I1: compare against the canonical derivation (the pre-.29 test).
-    ("R-i (1)/(3): canonical hello, SHA-256-form authenticate for the same key -> accepted",
-      a1.1 == 200, true),
-    ("R-i (1): the stored remote id is the CANONICAL form after a SHA-256-form authenticate",
-      s1 == some canon, true),
-    -- PLANT I3: compare only the key_type of the presented peer_id.
-    ("R-i (2): a SHA-256-form peer_id of ANOTHER key -> 401 identity_mismatch",
-      a2 == (401, "identity_mismatch"), true),
-    -- PLANT I2: keep the presented (hello) spelling as the stored remote id.
-    ("R-i: hello AND authenticate in SHA-256 form -> accepted, stored id canonical",
-      a3.1 == 200 && s3 == some canon, true),
-    -- PLANT I4: compare hello vs authenticate peer_ids as strings.
-    ("R-i (3): SHA-256-form hello, canonical authenticate, same key -> accepted",
-      a4.1 == 200, true),
-    -- PLANT I5: drop the hello-vs-authenticate comparison.
+    -- PLANT U1′ (accept the SHA-256 form at authenticate, the old binding).
+    ("R-i/R-u (1b) INVERTED: canonical hello, SHA-256-form authenticate for the same key -> 400 unsupported_key_type",
+      a1 == (400, "unsupported_key_type"), true),
+    ("R-i/R-u INVERTED: a SHA-256-form peer_id of ANOTHER key -> 400 unsupported_key_type (the form, before the binding)",
+      a2 == (400, "unsupported_key_type"), true),
+    ("R-i/R-u (1) INVERTED: a SHA-256-form hello -> 400 unsupported_key_type; its authenticate has no nonce (401 invalid_nonce)",
+      h3 == (400, "unsupported_key_type") && a3 == (401, "invalid_nonce"), true),
+    ("R-i/R-u INVERTED: SHA-256-form hello, canonical authenticate -> the hello is refused, the authenticate 401 invalid_nonce",
+      h4 == (400, "unsupported_key_type") && a4 == (401, "invalid_nonce"), true),
     ("R-i: a hello naming ANOTHER identity -> 401 identity_mismatch", a5 == (401, "identity_mismatch"), true),
-    -- R-f′ (§4.7 step 4, 0.8.3.14): a peer_id that does not decode is STRUCTURE, so
-    -- this row, which pinned 401 identity_mismatch before the refusal order was
-    -- total, now pins 400 invalid_request.
     ("R-i/R-f′: an unparseable authenticate peer_id -> 400 invalid_request (step 4)",
       a6 == (400, "invalid_request"), true),
-    -- PLANT I6: hand the PRESENTED peer_id to the seed-policy lookup.
-    ("R-i: seed policy is looked up under the canonical id after a SHA-256-form authenticate",
+    ("R-i: seed policy is looked up under the presented canonical id",
       a7.1 == 200 && n7 == 1, true)
   ]
 
@@ -1721,9 +1618,14 @@ def rjCases : IO (List (String × Bool × Bool)) := do
   -- in flight: a slow request is admitted, then an oversize frame, then one more.
   let (s, c) ← loopPair
   rjServe s 400
+  -- Build the oversize frame BEFORE the slow request goes out. Built after it, a starved
+  -- host could take longer than the handler's 400 ms to allocate it, `slow-1` would finish
+  -- first, and the peer would correctly read the oversize prefix as IDLE (413 + close) and
+  -- never answer `after-1`. That was a race in this test, not in the peer (2026-10-02).
+  let oversize := oversizeHeader ++ ByteArray.mk (Array.replicate (EntityCore.Wire.maxFrame + 1) 0)
   let _ ← within 5000 (do
     EntityCore.Net.writeFrame c (mkReq "slow-1")
-    EntityCore.Net.tcpSendRaw c (oversizeHeader ++ ByteArray.mk (Array.replicate (EntityCore.Wire.maxFrame + 1) 0))
+    EntityCore.Net.tcpSendRaw c oversize
     EntityCore.Net.writeFrame c (mkReq "after-1"))
   let mut got : List (String × Nat) := []
   for _ in [0:3] do
@@ -1754,6 +1656,936 @@ def rjCases : IO (List (String × Bool × Bool)) := do
     ("R-j idle: with nothing in flight the oversize prefix still CLOSES the connection", closed, true)
   ]
 
+-- ── R-x: every non-canonical ECF frame is 400 non_canonical_ecf (§1.11, §4.7, §4.11;
+-- ECF §6.3, §9.2; required since 0.8.2.27, tag positions widened to the whole frame at
+-- 0.8.3.23) ─────────────────────────────────────────────────────────────────────
+-- DRIVEN OVER A SOCKET through the REAL admission path: each frame is written raw to a
+-- loopback connection served by `Transport.serveConnection` (read loop →
+-- `envelopeOfPayloadE` → `refusePreAdmission` → `dispatch`) and the coded response read
+-- back. The base frame is a valid `hello` EXECUTE, admitted pre-authentication (the
+-- control answers 200). After each refusal the SAME connection is sent a canonical hello,
+-- which must be served: the stream stayed synchronized. Mirrors go's
+-- non_canonical_ecf_test.go. PLANTS (each must redden the named rows):
+--   X1 map one member (indefinite length) back to invalid_request → "R-x wire: indefinite …"
+--   X2 let a non-minimal integer decode (strict pass)  → "R-x codec: non-minimal …" (the
+--      re-encode compare still refuses it on the wire); X2a = X2 + no compare → wire rows
+--   X3 tag-transparent strict pass ("tags in data only" cannot be expressed in a
+--      position-blind decoder; this is its superset)   → "R-x codec: tag …"; X3a = X3 + no
+--      compare → wire tag rows
+--   X4 drop the re-encode compare                      → "R-x wire: non-canonical NaN …"
+
+/-- Encode `v` with minimal heads but every map's pairs IN THE GIVEN ORDER, duplicates
+kept — the one thing `Codec.encode` refuses to do. Scalars go through `Codec.encode`. -/
+partial def rawEnc : Value → ByteArray
+  | .array xs => EntityCore.Codec.buildHead 4 (UInt64.ofNat xs.length)
+      ++ xs.foldl (fun acc x => acc ++ rawEnc x) ByteArray.empty
+  | .map kvs => EntityCore.Codec.buildHead 5 (UInt64.ofNat kvs.length)
+      ++ kvs.foldl (fun acc kv => acc ++ rawEnc kv.1 ++ rawEnc kv.2) ByteArray.empty
+  | v => EntityCore.Codec.encode v
+
+/-- Replace the FIRST occurrence of `needle` in `hay` by `repl` (`none` if absent). -/
+def spliceReplace (hay needle repl : ByteArray) : Option ByteArray := Id.run do
+  if needle.size == 0 || needle.size > hay.size then return none
+  for i in [0 : hay.size - needle.size + 1] do
+    if baEq (hay.extract i (i + needle.size)) needle then
+      return some (hay.extract 0 i ++ repl ++ hay.extract (i + needle.size) hay.size)
+  return none
+
+def bytesOf (l : List UInt8) : ByteArray := ByteArray.mk l.toArray
+def encV (v : Value) : ByteArray := EntityCore.Codec.encode v
+
+def rxSelf : EntityCore.Identity.Self := selfOfByte 0x71
+
+/-- `xfloat` (1.5), `xint` (5) and `xnan` (NaN) are unknown hello fields — MUST-ignore —
+giving the float, NaN and small-integer members a unique splice site inside `data`. The
+NaN row splices one NaN for another, so the content_hash still verifies and the only
+defect left is the encoding. -/
+def rxParams : Entity := make "system/protocol/connect/hello" (.map
+  [ (.text "peer_id", .text rxSelf.peerId),
+    (.text "nonce", .bytes (ByteArray.mk (Array.replicate 32 0x5a))),
+    (.text "protocols", .array [.text "entity-core/1.0"]),
+    (.text "timestamp", .uint 1700000000000),
+    (.text "xfloat", .float 1.5), (.text "xint", .uint 5), (.text "xnan", .float (0.0 / 0.0)) ])
+
+def rxHello (rid : String) : ByteArray :=
+  encV (envelopeToCbor { root := EntityCore.Wire.makeExecute rid "system/protocol/connect" "hello"
+                                   rxParams rxSelf.identityHash none, included := [] })
+
+/-- `v` with the value at text key `k` replaced by `f` of it. -/
+def vAt (k : String) (f : Value → Value) : Value → Value
+  | .map kvs => .map (kvs.map (fun kv => match kv.1 with
+      | .text s => if s == k then (kv.1, f kv.2) else kv
+      | _ => kv))
+  | v => v
+
+def vPairs (f : List (Value × Value) → List (Value × Value)) : Value → Value
+  | .map kvs => .map (f kvs)
+  | v => v
+
+def onRoot (f : Value → Value) : Value → Value := vAt "root" f
+def onExec (f : Value → Value) : Value → Value := onRoot (vAt "data" f)
+def onParams (f : Value → Value) : Value → Value := onExec (vAt "params" (vAt "data" f))
+
+/-- Decode the canonical base frame (maps in ECF order), apply `f`, re-encode RAW. -/
+def rxMut (rid : String) (f : Value → Value) : Option ByteArray :=
+  match EntityCore.Codec.decode (rxHello rid) with
+  | .ok v => some (rawEnc (f v))
+  | .error _ => none
+
+def dupKey (k : String) (kvs : List (Value × Value)) : List (Value × Value) :=
+  kvs ++ kvs.filter (fun kv => match kv.1 with | .text s => s == k | _ => false)
+
+/-- (member, position, frame, expected code — "" = admitted 200, request_id the answer
+must carry — "" = uncorrelated allowed). -/
+def rxCases : List (String × String × Option ByteArray × String × String) :=
+  let proto := encV (.text "entity-core/1.0")
+  let uri := encV (.text "system/protocol/connect")
+  let typ := encV (.text "system/protocol/execute")
+  let rid (r : String) := encV (.text r)
+  let xint := encV (.text "xint") ++ bytesOf [0x05]
+  let xfloat := encV (.text "xfloat") ++ bytesOf [0xf9, 0x3e, 0x00]
+  let xnan := encV (.text "xnan") ++ bytesOf [0xf9, 0x7e, 0x00]
+  let nce := "non_canonical_ecf"
+  let trunc := rxHello "rx-trunc"
+  let frame (r : String) := rxHello r
+  [ ("canonical (control)", "-", some (frame "rx-ok"), "", "rx-ok"),
+    ("truncated item (does not decode)", "whole frame", some (trunc.extract 0 (trunc.size - 3)), "invalid_request", ""),
+    ("trailing bytes (does not decode)", "whole frame", some (frame "rx-trail" ++ bytesOf [0x00]), "invalid_request", ""),
+    ("reserved additional-info 0x1c (does not decode)", "data (xint -> 1c)",
+      spliceReplace (frame "rx-rsv") xint (encV (.text "xint") ++ bytesOf [0x1c]), "invalid_request", ""),
+    ("tag", "data (params.protocols[0])",
+      spliceReplace (frame "rx-tag-d") proto (bytesOf [0xc0] ++ proto), nce, "rx-tag-d"),
+    ("tag", "envelope (tag 32 on uri)",
+      spliceReplace (frame "rx-tag-e") uri (bytesOf [0xd8, 0x20] ++ uri), nce, "rx-tag-e"),
+    ("tag", "envelope (tag on request_id)",
+      spliceReplace (frame "rx-tag-e2") (rid "rx-tag-e2") (bytesOf [0xc0] ++ rid "rx-tag-e2"), nce, "rx-tag-e2"),
+    ("tag", "entity wrapper (tag on root.type)",
+      spliceReplace (frame "rx-tag-w") typ (bytesOf [0xc0] ++ typ), nce, "rx-tag-w"),
+    ("tag 55799", "whole frame", some (bytesOf [0xd9, 0xd9, 0xf7] ++ frame "rx-tag-f"), nce, "rx-tag-f"),
+    ("non-minimal integer", "data (xint 5 as 18 05)",
+      spliceReplace (frame "rx-nmi-d") xint (encV (.text "xint") ++ bytesOf [0x18, 0x05]), nce, "rx-nmi-d"),
+    ("non-minimal length", "data (protocols array 98 01)",
+      spliceReplace (frame "rx-nml-d") (bytesOf [0x81] ++ proto) (bytesOf [0x98, 0x01] ++ proto), nce, "rx-nml-d"),
+    ("non-minimal length", "envelope (request_id text 78 len)",
+      spliceReplace (frame "rx-nml-e") (rid "rx-nml-e") (bytesOf [0x78, 8] ++ "rx-nml-e".toUTF8), nce, "rx-nml-e"),
+    ("non-minimal length", "whole frame (top map b8 n)",
+      (let b := frame "rx-nml-f"; some (bytesOf [0xb8, b[0]! &&& 0x1f] ++ b.extract 1 b.size)), nce, "rx-nml-f"),
+    ("indefinite length", "data (protocols 9f..ff)",
+      spliceReplace (frame "rx-ind-d") (bytesOf [0x81] ++ proto) (bytesOf [0x9f] ++ proto ++ bytesOf [0xff]), nce, "rx-ind-d"),
+    ("indefinite length", "envelope (request_id 7f..ff)",
+      spliceReplace (frame "rx-ind-e") (rid "rx-ind-e") (bytesOf [0x7f] ++ rid "rx-ind-e" ++ bytesOf [0xff]), nce, "rx-ind-e"),
+    ("indefinite length", "whole frame (top map bf..ff)",
+      (let b := frame "rx-ind-f"; some (bytesOf [0xbf] ++ b.extract 1 b.size ++ bytesOf [0xff])), nce, "rx-ind-f"),
+    ("keys out of order", "data (params.data reversed)", rxMut "rx-ord-d" (onParams (vPairs List.reverse)), nce, "rx-ord-d"),
+    ("keys out of order", "envelope (execute data reversed)", rxMut "rx-ord-e" (onExec (vPairs List.reverse)), nce, "rx-ord-e"),
+    ("keys out of order", "entity wrapper (root reversed)", rxMut "rx-ord-w" (onRoot (vPairs List.reverse)), nce, "rx-ord-w"),
+    ("duplicate key", "data (params.data nonce twice)", rxMut "rx-dup-d" (onParams (vPairs (dupKey "nonce"))), nce, "rx-dup-d"),
+    ("duplicate key", "envelope (request_id twice)", rxMut "rx-dup-e" (onExec (vPairs (dupKey "request_id"))), nce, "rx-dup-e"),
+    ("non-shortest float", "data (1.5 as fb)",
+      spliceReplace (frame "rx-flt-d") xfloat (encV (.text "xfloat") ++ bytesOf [0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]), nce, "rx-flt-d"),
+    ("non-canonical NaN", "data (xnan f9 7e00 -> f9 7e01)",
+      spliceReplace (frame "rx-nan-d") xnan (encV (.text "xnan") ++ bytesOf [0xf9, 0x7e, 0x01]), nce, "rx-nan-d"),
+    -- UNSURE members (the text names neither; classified as go did — see the recipe).
+    ("invalid UTF-8 (unsure: does not decode)", "data (protocols[0])",
+      spliceReplace (frame "rx-utf-d") proto ((proto.extract 0 (proto.size - 1)).push 0xff), "invalid_request", ""),
+    ("undefined f7 (unsure: non-canonical)", "data (xint -> f7)",
+      spliceReplace (frame "rx-und-d") xint (encV (.text "xint") ++ bytesOf [0xf7]), nce, "rx-und-d"),
+    ("simple(16) f0 (unsure: non-canonical)", "data (xint -> f0)",
+      spliceReplace (frame "rx-smp-d") xint (encV (.text "xint") ++ bytesOf [0xf0]), nce, "rx-smp-d") ]
+
+/-- Write `payload` as one frame and read one response back, bounded:
+(status, code, request_id), or `none` when no frame came back. -/
+def rxSendRead (c : UInt32) (payload : ByteArray) : IO (Option (Nat × String × String)) := do
+  EntityCore.Net.tcpSendRaw c (EntityCore.Net.be32 payload.size ++ payload)
+  match ← within 3000 (EntityCore.Net.readFrame c) with
+  | some (some env) =>
+    pure (some (((uintField env.root "status").getD 0).toNat,
+                ((field env.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "",
+                (textField env.root "request_id").getD ""))
+  | _ => pure none
+
+def rxShow : Option (Nat × String × String) → String
+  | some (s, c, r) => s!"{s} {c} rid={r}"
+  | none => "NO FRAME"
+
+/-- The partition at the CODEC: every member is the non-canonical class, every
+does-not-decode input is not, and canonical bytes decode. PLANTS X2 / X3 (the strict
+pass's member tests) redden their rows here even while the re-encode compare keeps the
+wire answer right. -/
+def rxCodecRows : List (String × Bool × Bool) :=
+  let cls (b : List UInt8) : String := match EntityCore.Codec.decode (bytesOf b) with
+    | .ok _ => "accepted"
+    | .error e => if e.isNonCanonical then "non-canonical" else "does-not-decode"
+  -- the strict pass names the member (not the compare's generic cause)
+  let strictNames (b : List UInt8) (pfx : String) : Bool := match EntityCore.Codec.decode (bytesOf b) with
+    | .error e => e.message.startsWith pfx
+    | .ok _ => false
+  let nc : List (String × List UInt8) :=
+    [ ("non-minimal uint 18 05", [0x18, 0x05]), ("non-minimal nint 38 05", [0x38, 0x05]),
+      ("non-minimal length 78 01 61", [0x78, 0x01, 0x61]), ("indefinite array 9f 01 ff", [0x9f, 0x01, 0xff]),
+      ("indefinite text 7f 61 61 ff", [0x7f, 0x61, 0x61, 0xff]),
+      ("keys out of order {bb, a}", [0xa2, 0x62, 0x62, 0x62, 0x01, 0x61, 0x61, 0x02]),
+      ("duplicate key", [0xa2, 0x61, 0x61, 0x01, 0x61, 0x61, 0x02]), ("tag 0", [0xc0, 0x60]),
+      ("tag 55799 around a uint", [0xd9, 0xd9, 0xf7, 0x01]),
+      ("float 1.0 as fa", [0xfa, 0x3f, 0x80, 0, 0]), ("NaN payload f9 7e01", [0xf9, 0x7e, 0x01]),
+      ("negative NaN f9 fe00", [0xf9, 0xfe, 0x00]), ("unassigned simple value f0 (simple 16)", [0xf0]),
+      ("undefined f7", [0xf7]), ("two-byte simple f8 20", [0xf8, 0x20]) ]
+  let dnd : List (String × List UInt8) :=
+    [ ("truncated text", [0x62, 0x61]), ("reserved additional info 0x1c", [0x1c]),
+      ("lone break ff", [0xff]), ("simple value < 32 in f8", [0xf8, 0x10]), ("invalid UTF-8", [0x61, 0xff]),
+      ("trailing bytes", [0x01, 0x01]), ("indefinite text with a byte-string chunk", [0x7f, 0x41, 0x61, 0xff]),
+      ("tag then truncation", [0xc0, 0x62, 0x61]), ("indefinite uint 1f", [0x1f]),
+      ("non-minimal integer, then the array is truncated", [0x82, 0x18, 0x05]) ]
+  let ok : List (String × List UInt8) :=
+    [ ("1.0 as f9 3c00", [0xf9, 0x3c, 0x00]), ("sorted map {a:2, bb:1}", [0xa2, 0x61, 0x61, 0x02, 0x62, 0x62, 0x62, 0x01]),
+      ("null f6", [0xf6]) ]
+  nc.map (fun (w, b) => (s!"R-x codec: {w} -> non-canonical", cls b == "non-canonical", true))
+  ++ dnd.map (fun (w, b) => (s!"R-x codec: {w} -> does not decode", cls b == "does-not-decode", true))
+  ++ ok.map (fun (w, b) => (s!"R-x codec antecedent: canonical {w} decodes", cls b == "accepted", true))
+  ++ [ ("R-x codec: the STRICT pass names a non-minimal integer (not only the compare)",
+          strictNames [0x18, 0x05] "non-minimal", true),
+       ("R-x codec: the STRICT pass names a tag (not only the compare)",
+          strictNames [0xc0, 0x60] "major-type-6", true) ]
+
+def rxWire : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let selfOk := match EntityCore.Codec.decode (rxHello "rx-self") with
+    | .ok v => baEq (rawEnc v) (rxHello "rx-self")
+    | .error _ => false
+  let mut rows : List (String × Bool × Bool) :=
+    [("R-x antecedent: rawEnc reproduces the canonical base frame (key-order rows are meaningful)", selfOk, true)]
+  for (member, pos, frame?, code, rid) in rxCases do
+    let (s, c) ← loopPair
+    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s) .dedicated
+    let ans ← match frame? with
+      | some f => rxSendRead c f
+      | none => pure none
+    let ok1 := match ans with
+      | some (st, cd, r) => (if code == "" then st == 200 else st == 400 && cd == code) && (rid == "" || r == rid)
+      | none => false
+    let mut after := "-"
+    let mut ok2 := true
+    if code != "" then
+      let b ← rxSendRead c (rxHello "rx-after")
+      after := rxShow b
+      ok2 := match b with | some (200, _, "rx-after") => true | _ => false
+    EntityCore.Net.tcpClose c
+    let want := (if code == "" then "200" else s!"400 {code}") ++ (if rid == "" then "" else s!" rid={rid}")
+    IO.println s!"RX | {member} | {pos} | {rxShow ans} | after: {after}"
+    rows := rows ++ [(s!"R-x wire: {member} @ {pos} -> {want}, then the stream serves", ok1 && ok2, true)]
+  pure rows
+
+-- ── R-u: one peer-id per identity (§1.5 "One form per key_type", 0.8.3.21) ──────
+-- A value that decodes as a peer-id in a hash_type other than its key_type's canonical
+-- one is NOT a peer-id: refused at hello (§4.7 step 7) and authenticate (§4.6 step 3's
+-- place) with 400 unsupported_key_type, at mint with 400 unsupported_key_type /
+-- invalid_request (§3.6 rule 1), as an absolute path's first segment with 400
+-- invalid_path (§5.4), and in a received capability's `peers` scope — or as the
+-- dispatch target — it satisfies no grant (§3.6 rule 2, §5.2). Arch's proposal-§4 cases
+-- (1)–(7) plus (8), each dispatch case at check_permission AND the §1.4 PD-2 gate.
+-- Replaces R-g (14) and R-T (14). Mirrors go's one_form_test.go. PLANTS:
+--   U1 accept the SHA-256 form at hello (step 7 back to allocatedHashType) → "R-u (1) hello"
+--   U2 skip peers_scope_readable on exclude only        → "R-u (3)"
+--   U3 skip the target predicate                        → "R-u (2)"
+--   U4 keep a canonicalizing arm (a SHA-256 value matches its identity-form peer) → "R-u (4)"
+--   U5 skip the form test in validate_absolute_path     → "R-u (7)" (pathFlexOk + the wire row)
+--   U6 deny everything (peersMatch false)               → "R-u (5)" + the inbound/PD-2 positives
+
+def ruMintGrants (incl excl : List String) : List Value :=
+  [ .map [ (.text "handlers", scopeV ["system/tree"] []), (.text "operations", scopeV ["get"] []),
+           (.text "resources", scopeV ["app/*"] []), (.text "peers", scopeV incl excl) ] ]
+
+/-- `configure` / `request` / `delegate` through the real capability handler, the
+caller holding `peersTok ["*"] []` (so the subset check is not what refuses). -/
+def ruMint (peer : EntityCore.Peer.Peer) (op : String) (grants : List Value) : IO (Nat × String) := do
+  let params : Entity := match op with
+    | "configure" => make "system/capability/policy-entry"
+        (.map [(.text "peer_pattern", .text "default"), (.text "grants", .array grants)])
+    | "delegate" => make "system/capability/delegate-request"
+        (.map [(.text "parent", .bytes (peersTok ["*"] []).hash), (.text "grants", .array grants)])
+    | _ => make "system/capability/request" (.map [(.text "grants", .array grants)])
+  let exec := EntityCore.Wire.makeExecute "ru" "system/capability" op params peer.identity.identityHash none
+  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some (peersTok ["*"] []))))
+
+/-- A SIGNED `echo` EXECUTE at `uri` from `clientSelf`, holding an open capability the
+peer minted, as one raw frame — so the verdict ALLOWS and §6.5's canonicalize step is
+what answers. -/
+def ruFrame (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let exec := EntityCore.Wire.makeExecute "ru-7" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  pure (encV (envelopeToCbor { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }))
+
+def ruCases : IO (List (String × Bool × Bool)) := do
+  let pid (kt ht n : Nat) := EntityCore.PeerId.formatPeerId kt ht (ByteArray.mk (Array.replicate n 0x11))
+  let isC := EntityCore.PeerId.isCanonicalPeerId
+  let predRows : List (String × Bool × Bool) := [
+      ("Ed25519 identity form", isC xSelf.peerId, true),
+      ("Ed25519 SHA-256 form", isC (shaForm xSelf), false),
+      ("Ed448 SHA-256 form (its canonical)", isC (pid 2 1 32), true),
+      ("Ed448 identity form", isC (pid 2 0 57), false),
+      ("reserved key_type 0x04", isC (pid 4 0 32), false),
+      ("experimental key_type 0xFE", isC (pid 0xfe 1 32), false),
+      ("empty digest (does not decode, §7.4)", isC (pid 1 0 0), false),
+      ("not Base58", isC "0OIl", false),
+      ("*", isC "*", false) ]
+  -- derive_peer_id never constructs a non-canonical id, whatever the key's size.
+  let derive := isC (EntityCore.Identity.peerIdOfPubkey (ByteArray.mk (Array.replicate 40 0x22)))
+  -- (1) / (1b) the handshake.
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let ch ← EntityCore.Peer.Conn.new
+  let h1 ← rfHelloOn peer ch [("peer_id", .text (shaForm clientSelf))]
+  let h1done ← ch.helloDone.get
+  let h1o ← rfFresh peer [("peer_id", .text (shaForm clientSelf)), ("hash_formats", .array [.text "ecfv1-sha384"])]
+  let (ca, _) ← rfHalfOpen peer
+  let a1 ← rfAuth peer ca true [("peer_id", .text (shaForm clientSelf))]
+  let est ← ca.established.get
+  let (cu, _) ← rfHalfOpen peer
+  let a1u ← rfAuth peer cu false [("peer_id", .text (shaForm clientSelf))]
+  -- (2)–(5), (8) the `peers` match, at check_permission and the PD-2 gate.
+  let pY ← ruPeer [ySelf]      -- a RECORDED key changes nothing
+  let pX ← ruPeer [xSelf]
+  let p0 ← ruPeer []
+  let c2 := ruBoth pY (shaForm ySelf) ["*"] [ySelf.peerId]
+  let c2b := ruBoth pY (shaForm xSelf) ["*"] []
+  let c3 := ruBoth pY xSelf.peerId ["*"] [shaForm ySelf]
+  let c3a := ruBoth pY xSelf.peerId ["*"] [ySelf.peerId]
+  -- (3″) a NON-TEXT exclude entry, and an exclude that is not an array: unreadable, not dropped.
+  let rawPeersTok (peers : Value) : Entity := make "system/capability/token" (.map [(.text "grants", .array [.map
+      [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*"] []),
+        (.text "operations", scopeV ["*"] []), (.text "peers", peers) ]])])
+  let execTo (t : String) := make "system/protocol/execute"
+    (.map [(.text "operation", .text "get"), (.text "uri", .text ("/" ++ t ++ "/system/tree"))])
+  let nonText : List Value := [ .map [(.text "include", .array [.text "*"]), (.text "exclude", .array [.uint 7])],
+                                .map [(.text "include", .array [.text "*"]), (.text "exclude", .text ySelf.peerId)] ]
+  let c3nt := nonText.map (fun pv =>
+    checkPermission pY.localPeer pY.localPeer (execTo xSelf.peerId) (rawPeersTok pv) "system/tree" == .allow
+    || (match EntityCore.Peer.ownGrantsFor "system/validate/dispatch-outbound" with
+        | [.map kvs] => checkOutboundSubDispatch pY.localPeer xSelf.peerId "system/validate/echo" "echo"
+            (make "system/capability/token" (.map [(.text "grants", .array [.map (kvs ++ [(.text "peers", pv)])])]))
+            pd2Resource none
+        | _ => true))
+  let c4 := ruBoth p0 xSelf.peerId [shaForm xSelf] []
+  let c4r := ruBoth pX xSelf.peerId [shaForm xSelf] []
+  let c4m := ruBoth p0 xSelf.peerId [xSelf.peerId, shaForm xSelf] []
+  let c5 := ruBoth p0 xSelf.peerId [xSelf.peerId] []
+  let c8 := [xSelf.peerId, ySelf.peerId, p0.localPeer].map (fun t =>
+    let a := ruBoth p0 t ["abc/*"] []
+    let b := ruBoth p0 t ["*"] ["/x/y"]
+    a.1 || a.2 || b.1 || b.2)
+  -- the same two sites through the REAL paths: inbound dispatch (check_permission on the
+  -- caller's grant) and dispatch-outbound (the PD-2 gate on the handler's own grant).
+  let pL ← rdPeer
+  let shaLocal := EntityCore.PeerId.formatPeerId 1 1 (EntityCore.Crypto.sha256 pL.identity.publicKey)
+  let callerG (peers : List String) : List Value :=
+    [.map [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*", "/*/*"] []),
+            (.text "operations", scopeV ["*"] []), (.text "peers", scopeV peers []) ]]
+  let iSha ← rdSend pL (callerG [shaLocal]) "system/validate/echo" "echo"
+  let iCan ← rdSend pL (callerG [pL.localPeer]) "system/validate/echo" "echo"
+  let oSha ← ruOutbound [shaForm zSelf]
+  let oCan ← ruOutbound [zSelf.peerId]
+  -- (6) mint.
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mut mintRows : List (String × Bool × Bool) := []
+  for op in ["configure", "request", "delegate"] do
+    let sI ← ruMint pm op (ruMintGrants [shaForm xSelf] [])
+    let sE ← ruMint pm op (ruMintGrants ["*"] [shaForm xSelf])
+    let f ← ruMint pm op (ruMintGrants ["foo/*"] [])
+    let pth ← ruMint pm op (ruMintGrants [xSelf.peerId, "/x/y"] [])
+    let ok ← ruMint pm op (ruMintGrants [xSelf.peerId, "*"] [])
+    mintRows := mintRows ++ [
+      (s!"R-u (6) {op}: a SHA-256-form peers include -> 400 unsupported_key_type", sI == (400, "unsupported_key_type"), true),
+      (s!"R-u (6) {op}: a SHA-256-form peers exclude -> 400 unsupported_key_type", sE == (400, "unsupported_key_type"), true),
+      (s!"R-u (6) {op}: peers \"foo/*\" -> 400 invalid_request", f == (400, "invalid_request"), true),
+      (s!"R-u (6) {op}: peers [X, \"/x/y\"] -> 400 invalid_request", pth == (400, "invalid_request"), true),
+      (s!"R-u (6) {op} antecedent: peers [X, *] mints (200)", ok.1 == 200, true) ]
+  -- (7) validate_absolute_path: a resource target and a dispatch path.
+  let p7a := EntityCore.Peer.pathFlexOk ("/" ++ shaForm xSelf ++ "/app/x")
+  let p7b := EntityCore.Peer.pathFlexOk ("/" ++ xSelf.peerId ++ "/app/x")
+  let p7c := nonCanonicalPeerSegment ("/" ++ shaForm peer.identity ++ "/system/tree")
+    && !nonCanonicalPeerSegment ("/" ++ peer.localPeer ++ "/system/tree")
+  -- (7) over a socket, through the real admission + dispatch path (signed, covered).
+  let pw ← rdPeer
+  let shaW := EntityCore.PeerId.formatPeerId 1 1 (EntityCore.Crypto.sha256 pw.identity.publicKey)
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  let w7 ← rxSendRead c (← ruFrame pw ("/" ++ shaW ++ "/system/validate/echo"))
+  let w7a ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/system/validate/echo"))
+  EntityCore.Net.tcpClose c
+  pure (predRows.map (fun (w, g, e) => (s!"R-u is_canonical_peer_id: {w}", g, e)) ++ [
+    ("R-u derive_peer_id: an Ed25519 key of 40 bytes still derives the canonical form (the table, not the size)",
+      derive, true),
+    -- PLANT U1.
+    ("R-u (1) hello: an Ed25519 SHA-256-form peer_id -> 400 unsupported_key_type, not recorded as answered",
+      h1 == (400, "unsupported_key_type") && !h1done, true),
+    ("R-u (1) hello: ordered at step 7 — SHA-256-form peer_id AND no common hash format -> 400 incompatible_hash_format",
+      h1o == (400, "incompatible_hash_format"), true),
+    ("R-u (1b) authenticate: signed, SHA-256-form peer_id for the signing key -> 400 unsupported_key_type, not established",
+      a1 == (400, "unsupported_key_type") && !est, true),
+    ("R-u (1b) authenticate antecedent: UNSIGNED, the same peer_id -> 401 authentication_failed (signature first)",
+      a1u == (401, "authentication_failed"), true),
+    -- PLANT U3.
+    ("R-u (2) check_permission: {*} exclude [Y], target Y SHA-256 -> deny", c2.1, false),
+    ("R-u (2) PD-2: {*} exclude [Y], target Y SHA-256 -> deny", c2.2, false),
+    ("R-u (2′) check_permission: {*}, target X SHA-256 -> deny", c2b.1, false),
+    ("R-u (2′) PD-2: {*}, target X SHA-256 -> deny", c2b.2, false),
+    -- PLANT U2.
+    ("R-u (3) check_permission: {*} exclude [Y SHA-256], target Z canonical -> deny", c3.1, false),
+    ("R-u (3) PD-2: {*} exclude [Y SHA-256], target Z canonical -> deny", c3.2, false),
+    -- PLANT U2b (peers parsed by parseScope, which DROPS a non-text entry).
+    ("R-u (3″): a non-text peers exclude [7], and an exclude that is not an array, deny target Z at both sites",
+      c3nt.all (· == false), true),
+    ("R-u (3′) antecedent check_permission: exclude [Y canonical], target Z -> allow", c3a.1, true),
+    ("R-u (3′) antecedent PD-2: exclude [Y canonical], target Z -> allow", c3a.2, true),
+    -- PLANT U4. R-T's case 6, reversed.
+    ("R-u (4) check_permission: include [X SHA-256], target X, X not recorded -> deny", c4.1, false),
+    ("R-u (4) PD-2: include [X SHA-256], target X, X not recorded -> deny", c4.2, false),
+    ("R-u (4) check_permission: include [X SHA-256], target X, X recorded -> deny", c4r.1, false),
+    ("R-u (4) PD-2: include [X SHA-256], target X, X recorded -> deny", c4r.2, false),
+    ("R-u (4) check_permission: include [X, X SHA-256] (unreadable scope) -> deny", c4m.1, false),
+    ("R-u (4) PD-2: include [X, X SHA-256] (unreadable scope) -> deny", c4m.2, false),
+    -- PLANT U6.
+    ("R-u (5) control check_permission: include [X], target X -> allow", c5.1, true),
+    ("R-u (5) control PD-2: include [X], target X -> allow", c5.2, true),
+    ("R-u (8): include [\"abc/*\"] and {*} exclude [\"/x/y\"] deny every target at both sites",
+      c8.all (· == false), true),
+    ("R-u inbound dispatch: caller grant peers [local SHA-256] -> 403 capability_denied",
+      iSha == (403, "capability_denied"), true),
+    ("R-u inbound dispatch control: caller grant peers [local] -> 200", iCan.1 == 200, true),
+    ("R-u PD-2 dispatch: own grant peers [Z SHA-256] -> 403 capability_denied", oSha == (403, "capability_denied"), true),
+    ("R-u PD-2 dispatch control: own grant peers [Z] -> gate passes (503 no_outbound_seam)",
+      oCan == (503, "no_outbound_seam"), true),
+    -- PLANT U5.
+    ("R-u (7): a resource target under a SHA-256-form first segment fails validate_absolute_path", p7a, false),
+    ("R-u (7) antecedent: a resource target under a canonical first segment passes", p7b, true),
+    ("R-u (7): the form test classifies the local peer's two spellings", p7c, true),
+    ("R-u (7) wire: a signed, covered EXECUTE whose uri names the responder in SHA-256 form -> 400 invalid_path",
+      (match w7 with | some (400, "invalid_path", _) => true | _ => false), true),
+    ("R-u (7) wire antecedent: the same signed request at the canonical spelling -> 200",
+      (match w7a with | some (200, _, _) => true | _ => false), true) ] ++ mintRows)
+
+-- ── RZ: cohort reconciliation (2026-10-02) — R1 dispatch_path · R2 ill-typed scope ·
+-- R3 mint `peers` shape ────────────────────────────────────────────────────────────
+-- R1 (§1.4 dispatch_path, §6.5): inbound wire dispatch runs the FULL
+--   validate_absolute_path on the canonicalized URI path, AFTER verify_request (an
+--   unauthenticated request keeps its 401) and before handler resolution: a first
+--   segment that is not a peer-id (`/foo/…`, `/system/…`, short Base58), a reserved
+--   relative form (`./`, `../`, `*/` → NEVER_MATCH) → 400 invalid_path. This peer
+--   answered 404 handler_not_found for the first two and the `./` form (measured).
+-- R2 (§5.2/§3.6, extended fail-closed to every dimension — reported as a spec gap): a
+--   received grant whose scope in ANY dimension carries a non-text entry, or an
+--   include/exclude that is not an array, satisfies NO dispatch — at check_permission,
+--   the PD-2 gate and check_path_permission. `parseScope` filter-mapped such entries
+--   away, so an exclude [7] carved out nothing (fail-open).
+-- R3 (§3.6 rule 1): at mint, a `peers` include/exclude present and not an array, or
+--   with a non-text entry → 400 invalid_request.
+-- PLANTS: Z1 drop the dispatch validate_absolute_path → "RZ R1 wire"; Z2 drop the
+--   well-typed test from the dispatch grant predicate → "RZ R2"; Z3 accept a non-array
+--   peers side at mint → "RZ R3 … not an array".
+
+/-- `ruFrame` WITHOUT the exec signature: verify_request answers 401 first. -/
+def rzFrameUnsigned (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let exec := EntityCore.Wire.makeExecute "rz-u" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  pure (encV (envelopeToCbor { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity),
+      (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }))
+
+/-- One grant: every dimension well-typed and open (`peers` absent → §5.2's
+`{include:[local]}`), except `dim`, which carries `sv` verbatim. -/
+def rzGrant (dim : String) (sv : Value) (res : List String := ["*"]) : Value :=
+  let base : List (String × Value) :=
+    [("handlers", scopeV ["*"] []), ("resources", scopeV res []), ("operations", scopeV ["*"] [])]
+  let kvs := (base.filter (·.1 != dim)) ++ (if dim == "peers" || base.any (·.1 == dim) then [(dim, sv)] else [])
+  .map (kvs.map (fun (k, v) => (.text k, v)))
+
+def rzTok (g : Value) : Entity := make "system/capability/token" (.map [(.text "grants", .array [g])])
+
+/-- The three dispatch sites over one token, local frame `L`, request `get` of
+`/{L}/app/x` through handler `system/tree`: (check_permission, PD-2, check_path_permission). -/
+def rzSites (tk : Entity) : Bool × Bool × Bool :=
+  let L := xSelf.peerId
+  let res : Value := .map [(.text "targets", .array [.text "app/x"])]
+  let exec := make "system/protocol/execute"
+    (.map [(.text "operation", .text "get"), (.text "uri", .text ("/" ++ L ++ "/system/tree")),
+           (.text "resource", res)])
+  (checkPermission L L exec tk "system/tree" == .allow,
+   checkOutboundSubDispatch L L "system/tree" "get" tk res none,
+   checkPathPermission L "get" "app/x" tk "system/tree")
+
+/-- The four ill-typed shapes, each beside a `*` include so a dropped entry is ALLOW. -/
+def rzShapes : List (String × Value) :=
+  [ ("exclude [7]", .map [(.text "include", .array [.text "*"]), (.text "exclude", .array [.uint 7])]),
+    ("include [*, 7]", .map [(.text "include", .array [.text "*", .uint 7])]),
+    ("exclude \"zzz\" (not an array)", .map [(.text "include", .array [.text "*"]), (.text "exclude", .text "zzz")]),
+    ("include \"*\" (not an array)", .map [(.text "include", .text "*")]) ]
+
+def rzCases : IO (List (String × Bool × Bool)) := do
+  -- R1 over a socket, through the real admission + dispatch path.
+  let pw ← rdPeer
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  let echo := "system/validate/echo"
+  let bad : List (String × String) :=
+    [ ("/foo/…", "/foo/" ++ echo), ("/system/… (no peer segment)", "/" ++ echo),
+      ("./…", "./" ++ echo), ("../…", "../" ++ echo), ("*/…", "*/" ++ echo),
+      ("entity://foo/…", "entity://foo/" ++ echo),
+      ("a 45-char Base58 first segment", "/" ++ String.ofList (List.replicate 45 'z') ++ "/" ++ echo) ]
+  let mut rows : List (String × Bool × Bool) := []
+  for (w, uri) in bad do
+    let r ← rxSendRead c (← ruFrame pw uri)
+    rows := rows ++ [(s!"RZ R1 wire: signed, covered EXECUTE at {w} -> 400 invalid_path",
+      (match r with | some (400, "invalid_path", _) => true | _ => false), true)]
+  for (w, uri) in [("/foo/…", "/foo/" ++ echo), ("./…", "./" ++ echo), ("/system/…", "/" ++ echo)] do
+    let r ← rxSendRead c (← rzFrameUnsigned pw uri)
+    rows := rows ++ [(s!"RZ R1 wire: UNSIGNED EXECUTE at {w} keeps the auth refusal -> 401 authentication_failed",
+      (match r with | some (401, "authentication_failed", _) => true | _ => false), true)]
+  for (w, uri) in [("peer-relative", echo), ("absolute", "/" ++ pw.localPeer ++ "/" ++ echo),
+                   ("entity://", "entity://" ++ pw.localPeer ++ "/" ++ echo)] do
+    let r ← rxSendRead c (← ruFrame pw uri)
+    rows := rows ++ [(s!"RZ R1 wire antecedent: signed, covered EXECUTE at the {w} local spelling -> 200",
+      (match r with | some (200, _, _) => true | _ => false), true)]
+  let fs ← rxSendRead c (← ruFrame pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
+  let fu ← rxSendRead c (← rzFrameUnsigned pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
+  rows := rows ++ [
+    ("RZ R1 wire: a canonical FOREIGN namespace is still the address gate -> 400 invalid_request (signed)",
+      (match fs with | some (400, "invalid_request", _) => true | _ => false), true),
+    ("RZ R1 wire: a canonical FOREIGN namespace, unsigned -> 400 invalid_request (address before authentication, §4.7)",
+      (match fu with | some (400, "invalid_request", _) => true | _ => false), true) ]
+  EntityCore.Net.tcpClose c
+  -- R2 at the three dispatch sites, every dimension × every shape.
+  let ctl := rzSites (rzTok (rzGrant "none" .null))
+  rows := rows ++ [("RZ R2 antecedent: the well-typed open grant allows at all three sites",
+    ctl == (true, true, true), true)]
+  for dim in ["handlers", "resources", "operations", "peers"] do
+    -- peers' well-typed control (include [*]) — so a deny below is the shape, not `*`.
+    if dim == "peers" then
+      rows := rows ++ [("RZ R2 antecedent peers: include [*] allows at all three sites",
+        rzSites (rzTok (rzGrant "peers" (scopeV ["*"] []))) == (true, true, true), true)]
+    for (w, sv) in rzShapes do
+      let (a, b, d) := rzSites (rzTok (rzGrant dim sv))
+      rows := rows ++ [
+        (s!"RZ R2 {dim} {w}: check_permission denies", a, false),
+        (s!"RZ R2 {dim} {w}: PD-2 denies", b, false),
+        (s!"RZ R2 {dim} {w}: check_path_permission denies", d, false) ]
+  -- R2 through the REAL inbound dispatch (the caller's signed grant).
+  let pL ← rdPeer
+  let callerG (dim : String) (sv : Value) : List Value := [rzGrant dim sv ["*", "/*/*"]]
+  let dOk ← rdSend pL (callerG "none" .null) echo "echo"
+  let dOps ← rdSend pL (callerG "operations" (rzShapes.head!.2)) echo "echo"
+  let dHnd ← rdSend pL (callerG "handlers" (rzShapes.head!.2)) echo "echo"
+  rows := rows ++ [
+    ("RZ R2 dispatch antecedent: a well-typed caller grant -> 200", dOk.1 == 200, true),
+    ("RZ R2 dispatch: caller grant operations exclude [7] -> 403 capability_denied",
+      dOps == (403, "capability_denied"), true),
+    ("RZ R2 dispatch: caller grant handlers exclude [7] -> 403 capability_denied",
+      dHnd == (403, "capability_denied"), true) ]
+  -- R3 at mint.
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mintG (pv : Value) : List Value :=
+    [ .map [ (.text "handlers", scopeV ["system/tree"] []), (.text "operations", scopeV ["get"] []),
+             (.text "resources", scopeV ["app/*"] []), (.text "peers", pv) ] ]
+  let r3 : List (String × Value) :=
+    [ ("include \"*\" not an array", .map [(.text "include", .text "*")]),
+      ("exclude not an array", .map [(.text "include", .array [.text "*"]), (.text "exclude", .text xSelf.peerId)]),
+      ("include [7] a non-text entry", .map [(.text "include", .array [.uint 7])]),
+      ("exclude [7] a non-text entry", .map [(.text "include", .array [.text "*"]), (.text "exclude", .array [.uint 7])]),
+      ("peers \"*\" not a map", .text "*") ]
+  for op in ["configure", "request", "delegate"] do
+    for (w, pv) in r3 do
+      let r ← ruMint pm op (mintG pv)
+      rows := rows ++ [(s!"RZ R3 {op}: peers {w} -> 400 invalid_request", r == (400, "invalid_request"), true)]
+    let ok ← ruMint pm op (mintG (.map [(.text "include", .array [.text "*"]), (.text "exclude", .array [])]))
+    rows := rows ++ [(s!"RZ R3 {op} antecedent: peers include [*], exclude [] mints (200)", ok.1 == 200, true)]
+  pure rows
+
+-- ── RZA: an ill-typed scope on EITHER side of a delegation link fails attenuation ──
+-- (cohort reconciliation, attenuation, 2026-10-02.) RZ R2 made an ill-typed grant
+-- satisfy NO dispatch, but only at the dispatch sites, and the dispatch sites see the
+-- LEAF. §5.6 attenuation (`grantSubset` via `isAttenuated` via `edgeOk`) still read
+-- every scope through the lossy `parseScope`, so a PARENT whose exclude was ill-typed
+-- (`operations exclude:"delete"`) lost that exclude, and a well-typed, WIDER child
+-- `{operations include:["*"]}` was judged a subset — fail-open across the chain. The
+-- cohort rule: an ill-typed scope on either side of a link fails that link's subset
+-- test (→ `deny` → 403 capability_denied, as for any non-attenuated chain).
+-- PLANT ZA: drop the well-typed conjunct from `grantSubset` → "RZA … parent" rows red.
+
+/-- Two links leaf → root under one local frame, root single-sig and local: the only
+thing that can fail is the edge's `isAttenuated`. -/
+def rzaChain (child parent : Value) : ChainVerdict :=
+  let L := xSelf.peerId
+  let g := ByteArray.mk #[1, 2, 3]
+  let leaf := make "system/capability/token" (.map
+    [ (.text "granter", .bytes g), (.text "grantee", .bytes (ByteArray.mk #[9])),
+      (.text "grants", .array [child]) ])
+  let root := make "system/capability/token" (.map
+    [ (.text "granter", .bytes (ByteArray.mk #[7])), (.text "grantee", .bytes g),
+      (.text "grants", .array [parent]) ])
+  let link (e : Entity) : ResolvedLink :=
+    { entity := e, granterPeer := some L, sigValid := true, granteeResolvable := true }
+  verifyChain { links := [link leaf, link root], rootAuthority := .single true } L 0
+
+/-- A wire two-link chain: the peer grants `clientSelf` `parentG` (the root), and
+`clientSelf` re-delegates `childG` to itself (the leaf) and presents the leaf. -/
+def rzaSend (peer : EntityCore.Peer.Peer) (parentG childG : Value) (rel op : String) :
+    IO (Nat × String) := do
+  let (root, rootSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none [parentG]
+  let leaf := make "system/capability/token" (.map
+    [ (.text "granter", .bytes clientSelf.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
+      (.text "grants", .array [childG]), (.text "created_at", .uint 1),
+      (.text "parent", .bytes root.hash) ])
+  let leafSig := EntityCore.Identity.signEntity clientSelf leaf
+  let exec := EntityCore.Wire.makeExecute "rza-1" (localAbs peer rel) op
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some leaf.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (leaf.hash, leaf), (leafSig.hash, leafSig), (root.hash, root), (rootSig.hash, rootSig),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  match ← EntityCore.Peer.dispatch peer (← EntityCore.Peer.Conn.new) env with
+  | none => pure (0, "SILENTLY DROPPED")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+def rzaCases : IO (List (String × Bool × Bool)) := do
+  let allow (v : ChainVerdict) : Bool := v == .allow
+  let openG := rzGrant "none" .null
+  let mut rows : List (String × Bool × Bool) :=
+    [("RZA antecedent: well-typed open parent, well-typed open child -> chain allows",
+      allow (rzaChain openG openG), true)]
+  for (dim, x) in [("handlers", "system/tree"), ("resources", "app/secret"),
+                   ("operations", "delete"), ("peers", zSelf.peerId)] do
+    -- The wider child: `peers` must be named (absent reads {include:[local]}).
+    let wide := if dim == "peers" then rzGrant "peers" (scopeV ["*"] []) else openG
+    let shapes : List (String × Value) :=
+      [ (s!"exclude \"{x}\" (not an array)",
+          .map [(.text "include", .array [.text "*"]), (.text "exclude", .text x)]),
+        ("exclude [7] (a non-text entry)",
+          .map [(.text "include", .array [.text "*"]), (.text "exclude", .array [.uint 7])]),
+        ("\"*\" (the dimension is not a map)", .text "*") ]
+    for (w, sv) in shapes do
+      rows := rows ++ [
+        (s!"RZA {dim} parent {w}, child well-typed and wider -> chain denies",
+          allow (rzaChain wide (rzGrant dim sv)), false),
+        (s!"RZA {dim} child {w}, parent well-typed include [*] -> chain denies",
+          allow (rzaChain (rzGrant dim sv) wide), false) ]
+    let withExcl := rzGrant dim (scopeV ["*"] [x])
+    rows := rows ++ [
+      (s!"RZA {dim} antecedent: parent exclude [{x}] (a real array), child drops it -> chain denies",
+        allow (rzaChain wide withExcl), false),
+      (s!"RZA {dim} antecedent: parent exclude [{x}], child carries it -> chain allows",
+        allow (rzaChain withExcl withExcl), true) ]
+  -- Through the REAL inbound dispatch: verify_request resolves both links.
+  let p ← rdPeer
+  let echo := "system/validate/echo"
+  let res := ["*", "/*/*"]
+  let wideW := rzGrant "none" .null res
+  let notArr (x : String) : Value :=
+    .map [(.text "include", .array [.text "*"]), (.text "exclude", .text x)]
+  let ok ← rzaSend p wideW wideW echo "echo"
+  let dOps ← rzaSend p (rzGrant "operations" (notArr "delete") res) wideW echo "echo"
+  let dHnd ← rzaSend p (rzGrant "handlers" (notArr "system/tree") res) wideW echo "echo"
+  rows := rows ++ [
+    ("RZA dispatch antecedent: a well-typed two-link chain -> 200", ok.1 == 200, true),
+    ("RZA dispatch: parent operations exclude \"delete\" (not an array), wider child -> 403 capability_denied",
+      dOps == (403, "capability_denied"), true),
+    ("RZA dispatch: parent handlers exclude \"system/tree\" (not an array), wider child -> 403 capability_denied",
+      dHnd == (403, "capability_denied"), true) ]
+  pure rows
+
+-- ── CA: §5.5a grant_subset constraint/allowance attenuation (0.8.3.23 text) ──────
+-- After the four scope dimensions `grant_subset` requires: parent/child `constraints`
+-- (absent → {}) MUST be maps, every PARENT constraint key present in the child with a
+-- byte-equal value; parent/child `allowances` (absent → {}) MUST be maps, every CHILD
+-- allowance key present in the parent with a byte-equal value. Driven through the
+-- chain walk (`rzaChain` → `verifyChain` → `isAttenuated`) AND the mint subset check
+-- (`capabilityHandler` request + delegate → `mintBounded`), which share `grantSubset`.
+-- PLANTS: CA1 drop the constraint loop · CA2 drop the allowance loop · CA3 read a
+-- non-map as {} — each turns named rows below red.
+-- CA4 read a present null as not-a-map (refuse it) — turns the two null-accept rows red.
+
+/-- The open grant (handlers/resources/operations `*`) plus extra top-level fields. -/
+def caG (extra : List (String × Value)) : Value :=
+  match rzGrant "none" .null with
+  | .map kvs => .map (kvs ++ extra.map (fun (k, v) => (.text k, v)))
+  | v => v
+
+/-- `request`/`delegate` minting `[child]` for a caller holding `rzTok parent`. -/
+def caMint (peer : EntityCore.Peer.Peer) (op : String) (parent child : Value) : IO (Nat × String) := do
+  let cap := rzTok parent
+  let params : Entity := match op with
+    | "delegate" => make "system/capability/delegate-request"
+        (.map [(.text "parent", .bytes cap.hash), (.text "grants", .array [child])])
+    | _ => make "system/capability/request" (.map [(.text "grants", .array [child])])
+  let exec := EntityCore.Wire.makeExecute "ca" "system/capability" op params peer.identity.identityHash none
+  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some cap)))
+
+def caCases : IO (List (String × Bool × Bool)) := do
+  let c1 : Value := .map [(.text "max_bytes", .uint 100)]
+  let c1b : Value := .map [(.text "max_bytes", .uint 200)]
+  let c2 : Value := .map [(.text "max_bytes", .uint 100), (.text "region", .text "eu")]
+  let a1 : Value := .map [(.text "burst", .uint 5)]
+  let a1b : Value := .map [(.text "burst", .uint 6)]
+  let a2 : Value := .map [(.text "burst", .uint 5), (.text "late", .bool true)]
+  let notMapC : Value := .array [.text "max_bytes", .uint 100]
+  let notMapA : Value := .uint 7
+  -- (label, parent, child, accepted?)
+  let table : List (String × Value × Value × Bool) :=
+    [ ("child drops a parent constraint",
+        caG [("constraints", c1)], caG [], false),
+      ("child changes a constraint value",
+        caG [("constraints", c1)], caG [("constraints", c1b)], false),
+      ("child adds an allowance the parent lacks",
+        caG [("allowances", a1)], caG [("allowances", a2)], false),
+      ("child changes an allowance value",
+        caG [("allowances", a1)], caG [("allowances", a1b)], false),
+      ("parent constraints not a map (child none)",
+        caG [("constraints", notMapC)], caG [], false),
+      ("child constraints not a map (parent none)",
+        caG [], caG [("constraints", notMapC)], false),
+      ("parent allowances not a map (child none)",
+        caG [("allowances", notMapA)], caG [], false),
+      ("child allowances not a map (parent none)",
+        caG [], caG [("allowances", notMapA)], false),
+      ("antecedent: child carries the parent constraints byte-equal",
+        caG [("constraints", c1)], caG [("constraints", c1)], true),
+      ("antecedent: child adds a further constraint (narrower)",
+        caG [("constraints", c1)], caG [("constraints", c2)], true),
+      ("antecedent: child allowances a subset of the parent's",
+        caG [("allowances", a2)], caG [("allowances", a1)], true),
+      ("antecedent: no constraints or allowances on either side",
+        caG [], caG [], true),
+      ("null constraints+allowances on both sides (null = absent)",
+        caG [("constraints", .null), ("allowances", .null)],
+        caG [("constraints", .null), ("allowances", .null)], true),
+      ("parent constraints null, child none (null = absent)",
+        caG [("constraints", .null)], caG [], true),
+      ("parent has a constraint, child constraints null (drops the key)",
+        caG [("constraints", c1)], caG [("constraints", .null)], false) ]
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mut rows : List (String × Bool × Bool) := []
+  for (w, parent, child, acc) in table do
+    let rq ← caMint pm "request" parent child
+    let dg ← caMint pm "delegate" parent child
+    let mintOk (r : Nat × String) : Bool :=
+      if acc then r.1 == 200 else r == (403, "scope_exceeds_authority")
+    rows := rows ++ [
+      (s!"CA chain: {w} -> {if acc then "allow" else "deny"}", rzaChain child parent == .allow, acc),
+      (s!"CA request: {w} -> {if acc then "200" else "403 scope_exceeds_authority"}", mintOk rq, true),
+      (s!"CA delegate: {w} -> {if acc then "200" else "403 scope_exceeds_authority"}", mintOk dg, true) ]
+  -- Through the REAL inbound dispatch (two-link chain, leaf presented).
+  let p ← rdPeer
+  let echo := "system/validate/echo"
+  let res := ["*", "/*/*"]
+  let wG (extra : List (String × Value)) : Value :=
+    match rzGrant "none" .null res with
+    | .map kvs => .map (kvs ++ extra.map (fun (k, v) => (.text k, v)))
+    | v => v
+  let okC ← rzaSend p (wG [("constraints", c1)]) (wG [("constraints", c1)]) echo "echo"
+  let dropC ← rzaSend p (wG [("constraints", c1)]) (wG []) echo "echo"
+  let addA ← rzaSend p (wG []) (wG [("allowances", a1)]) echo "echo"
+  rows := rows ++ [
+    ("CA dispatch antecedent: constraints carried byte-equal down a two-link chain -> 200", okC.1 == 200, true),
+    ("CA dispatch: leaf drops the root's constraint -> 403 capability_denied",
+      dropC == (403, "capability_denied"), true),
+    ("CA dispatch: leaf adds an allowance the root lacks -> 403 capability_denied",
+      addA == (403, "capability_denied"), true) ]
+  pure rows
+
+-- ── R-v: hello.timestamp is required; its value is never refused (§4.6, §4.7 step 4,
+-- 0.8.3.22) ──────────────────────────────────────────────────────────────────────
+-- §3.8 declares `timestamp` primitive/uint without `optional: true`, and step 4 owes
+-- every such field at every §2.11 level. This peer had NO timestamp check (absent →
+-- 200). Driven in-process through the real connect handler. This peer has no outbound
+-- dialer, so "our own hello carries it" is the response leg only. PLANTS:
+--   V1 make timestamp optional (absent → 200)        → "R-v absent"
+--   V2 refuse a timestamp of 0 or skewed             → "R-v value"
+--   V3 check it after protocols (step 5)             → "R-v step 4"
+def rvCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let absent ← rfFresh peer [] ["timestamp"]
+  let wrong : List (String × Value) :=
+    [ ("text \"1\"", .text "1"), ("negative int", .nint 0), ("float 1.5", .float 1.5),
+      ("null", .null), ("bytes", .bytes (bytesOf [1])) ]
+  let mut rows : List (String × Bool × Bool) :=
+    [("R-v absent: a hello with no timestamp -> 400 invalid_request", absent == (400, "invalid_request"), true)]
+  for (w, v) in wrong do
+    let r ← rfFresh peer [("timestamp", v)]
+    rows := rows ++ [(s!"R-v type: hello timestamp {w} -> 400 invalid_request", r == (400, "invalid_request"), true)]
+  let now ← nowN
+  let year := 365 * 24 * 3600 * 1000
+  for (w, n) in [("0", 0), ("2^63", 2 ^ 63), ("2^64-1", 2 ^ 64 - 1), ("a year ago", now - year), ("a year ahead", now + year)] do
+    let r ← rfFresh peer [("timestamp", .uint (UInt64.ofNat n))]
+    rows := rows ++ [(s!"R-v value: hello timestamp {w} -> 200 (never refused for its value)", r.1 == 200, true)]
+  let d1 ← rfFresh peer [("protocols", .array [])] ["timestamp"]
+  let d2 ← rfFresh peer [("protocols", .array [.text "entity-core/9.9"])] ["timestamp"]
+  let (cE, _) ← rfHalfOpen peer
+  let aE ← rfAuth peer cE true
+  let st ← rfHelloOn peer cE [] ["timestamp"]
+  for k in ["compression", "encryption", "hash_formats", "key_types"] do
+    let r ← rfFresh peer [(k, .text "x")]
+    rows := rows ++ [(s!"R-v §3.8 membership: hello {k} not a text array -> 400 invalid_request", r == (400, "invalid_request"), true)]
+  let resp ← EntityCore.Peer.connectHandler peer (← EntityCore.Peer.Conn.new)
+    (EntityCore.Wire.makeExecute "rv" "system/protocol/connect" "hello" (rfHelloP) clientSelf.identityHash none) []
+  let (cH, _) ← rfHalfOpen peer
+  let ping ← rfRun peer cH (some "ping") (rfHelloP)
+  pure (rows ++ [
+    ("R-v step 4: no timestamp AND empty protocols -> 400 invalid_request", d1 == (400, "invalid_request"), true),
+    ("R-v step 4: no timestamp AND non-intersecting protocols -> 400 invalid_request, not step 5's incompatible_protocol",
+      d2 == (400, "invalid_request"), true),
+    ("R-v state before structure: established, second hello with no timestamp -> 409 connection_already_established",
+      aE.1 == 200 && st == (409, "connection_already_established"), true),
+    ("R-v own hello: the hello response carries an unsigned timestamp",
+      resp.status == 200 && (uintField resp.result "timestamp").isSome, true),
+    ("R-v half-open ping -> 501 unsupported_operation (this peer implements no ping; verified, not changed)",
+      ping == (501, "unsupported_operation"), true) ])
+
+-- ── Tranche A: the 28 L2 `check_path_permission` cells, IN-PROCESS (arch -b §2) ──
+-- (`python3 tools/scope-cell-table.py | grep '^| \`L2'`.) Not a spec rule and not a wire
+-- run: no oracle vector reaches any L2 cell at the pinned set, so this table — driven at
+-- this peer's `Capability.checkPathPermission` — is the only measurement, and it is
+-- reported as exactly that. Ported from go's tranche_a_test.go with the SAME operands
+-- and arms; every expected answer was RE-DERIVED from the text before the table ran:
+-- §6.3 check_path_permission → §5.2 matches_scope / scope_value_matches → §5.4
+-- canonicalize + matches_pattern (handlers, resources: path-scope) or the §5.2 id-scope
+-- grammar (operations: literal, bare `*`, trailing `/*` literal segment-prefix, NO §5.4
+-- transforms). Frame L = local_peer_id, F = a second canonical peer-id.
+--
+-- SHAPE: one grant; the two dimensions not under test carry `["*"]`; the dimension
+-- under test carries the operand as its include (IN) or `include:["*"]` plus the operand
+-- as its exclude (GX). A DENY arm and a POSITIVE control per cell, except —
+-- ONE-ARM CELLS (counted as one arm, never two):
+--   *-IN-NEVER_MATCH  the include canonicalizes to NEVER_MATCH, admits nothing — no positive arm
+--   *-GX-NEVER_MATCH  an unmatchable path-scope exclude excludes EVERYTHING (0.8.2.21) — no positive arm
+--   OPE-IN-bareS      id-scope bare `*` matches every value — no deny arm
+--   OPE-GX-bareS      include `*` minus exclude `*` is empty; nothing wider than `*` — no positive arm
+-- HAN-GX-bareS / RES-GX-bareS keep TWO arms by WIDENING the positive arm's include to
+-- `/*/*` (go's call, kept for cohort uniformity): under `include:["*"]` both sides are
+-- /L/* and no positive arm exists. Bare `*` is /L/* (§5.4), so a foreign subject is
+-- admitted by `/*/*` and NOT carved out by the `*` exclude — the cell's discriminating fact.
+-- 28 cells, 50 arms (22 × 2 + 6 × 1).
+-- PLANTS: A1 drop the exclude test on one dimension (A1h handlers / A1o operations / A1r
+-- resources) → every GX deny on it; A2 canonicalize `operations` as a path →
+-- OPE-*-path-formstring; A3 matches_pattern treats NEVER_MATCH as `*` → *-IN-NEVER_MATCH.
+
+/-- (expected ALLOW, the probe value on the dimension under test, a widened include,
+why). -/
+abbrev TaArm := Bool × String × Option (List String) × String
+
+/-- (cell id, dimension, grant-exclude?, operand, one-arm reason, arms). -/
+abbrev TaCell := String × String × Bool × String × String × List TaArm
+
+def taCells (L F : String) : List TaCell :=
+  let abs (p : String) := "/" ++ L ++ "/" ++ p
+  let fgn (p : String) := "/" ++ F ++ "/" ++ p
+  [ -- handlers (path-scope; the value is handler_pattern, canonicalized to /L/…)
+    ("L2-HAN-IN-concrete", "handlers", false, "system/tree", "", [
+      (false, "system/capability", none, "/L/system/capability ≠ /L/system/tree"),
+      (true, "system/tree", none, "exact match after canonicalization")]),
+    ("L2-HAN-IN-trailingS", "handlers", false, "system/*", "", [
+      (false, "app/notes", none, "/L/app/notes lacks prefix /L/system/"),
+      (true, "system/tree", none, "/L/system/tree has prefix /L/system/")]),
+    ("L2-HAN-IN-Sinterior", "handlers", false, "/*/system/tree", "", [
+      (false, "system/capability", none, "rest system/capability ≠ system/tree"),
+      (true, "system/tree", none, "peer segment stripped; rest == system/tree")]),
+    ("L2-HAN-IN-bareS", "handlers", false, "*", "", [
+      (false, fgn "system/tree", none, "bare * is /L/* (§5.4), not universal"),
+      (true, "system/tree", none, "/L/system/tree under /L/*")]),
+    ("L2-HAN-IN-NEVER_MATCH", "handlers", false, "*/system/tree", "include canonicalizes to NEVER_MATCH and admits nothing", [
+      (false, "system/tree", none, "matches_pattern false on a NEVER_MATCH operand")]),
+    ("L2-HAN-GX-concrete", "handlers", true, "system/tree", "", [
+      (false, "system/tree", none, "excluded exactly"),
+      (true, "system/capability", none, "not the excluded handler")]),
+    ("L2-HAN-GX-trailingS", "handlers", true, "system/*", "", [
+      (false, "system/tree", none, "under the excluded subtree"),
+      (true, "app/notes", none, "outside /L/system/")]),
+    ("L2-HAN-GX-Sinterior", "handlers", true, "/*/system/tree", "", [
+      (false, "system/tree", none, "any peer's system/tree is excluded"),
+      (true, "system/capability", none, "rest ≠ system/tree")]),
+    ("L2-HAN-GX-bareS", "handlers", true, "*", "", [
+      (false, "system/tree", none, "exclude /L/* covers every local handler"),
+      (true, fgn "system/tree", some ["/*/*"], "include WIDENED to /*/*: /F/… admitted, /L/* does not exclude it")]),
+    ("L2-HAN-GX-NEVER_MATCH", "handlers", true, "*/system/tree", "an unmatchable exclude excludes everything", [
+      (false, "system/capability", none, "even a handler the exclude's spelling does not name")]),
+    -- operations (id-scope: literal; bare * and trailing /* only; no §5.4)
+    ("L2-OPE-IN-literal", "operations", false, "get", "", [
+      (false, "put", none, "put ≠ get"), (true, "get", none, "get == get")]),
+    ("L2-OPE-IN-trailingS", "operations", false, "compute/*", "", [
+      (false, "compute", none, "compute lacks the literal prefix compute/"),
+      (true, "compute/apply", none, "literal segment-prefix compute/")]),
+    ("L2-OPE-IN-bareS", "operations", false, "*", "id-scope bare * matches every value; no deny arm exists", [
+      (true, "get", none, "bare * matches any value")]),
+    ("L2-OPE-IN-path-formstring", "operations", false, "/*/get", "", [
+      (false, "get", none, "F40: /*/get is a literal; it does not match get"),
+      (true, "/*/get", none, "the literal equals itself")]),
+    ("L2-OPE-GX-literal", "operations", true, "put", "", [
+      (false, "put", none, "excluded literally"), (true, "get", none, "get ≠ put")]),
+    ("L2-OPE-GX-trailingS", "operations", true, "compute/*", "", [
+      (false, "compute/apply", none, "under the excluded literal prefix"),
+      (true, "compute", none, "compute lacks the prefix compute/")]),
+    ("L2-OPE-GX-bareS", "operations", true, "*", "include * minus exclude * is empty; nothing wider than * exists", [
+      (false, "get", none, "bare * excludes every value")]),
+    ("L2-OPE-GX-path-formstring", "operations", true, "/*/get", "", [
+      (false, "/*/get", none, "the literal excludes only itself"),
+      (true, "get", none, "F40: the literal /*/get does NOT exclude get")]),
+    -- resources (path-scope; the subject path is canonicalized)
+    ("L2-RES-IN-concrete", "resources", false, "app/notes/a", "", [
+      (false, abs "app/notes/b", none, "≠ /L/app/notes/a"), (true, abs "app/notes/a", none, "exact match")]),
+    ("L2-RES-IN-trailingS", "resources", false, "app/notes/*", "", [
+      (false, abs "app/other/a", none, "lacks prefix /L/app/notes/"),
+      (true, abs "app/notes/a", none, "has prefix /L/app/notes/")]),
+    ("L2-RES-IN-Sinterior", "resources", false, "/*/app/notes/a", "", [
+      (false, abs "app/notes/b", none, "rest app/notes/b ≠ app/notes/a"),
+      (true, fgn "app/notes/a", none, "any peer: rest app/notes/a matches")]),
+    ("L2-RES-IN-bareS", "resources", false, "*", "", [
+      (false, fgn "app/notes/a", none, "bare * is /L/* (§5.4); /F/… is outside it"),
+      (true, abs "app/notes/a", none, "under /L/*")]),
+    ("L2-RES-IN-NEVER_MATCH", "resources", false, "*/app/notes/a", "include canonicalizes to NEVER_MATCH and admits nothing", [
+      (false, abs "app/notes/a", none, "matches_pattern false on a NEVER_MATCH operand")]),
+    ("L2-RES-GX-concrete", "resources", true, "app/notes/a", "", [
+      (false, abs "app/notes/a", none, "excluded exactly"), (true, abs "app/notes/b", none, "a sibling is not excluded")]),
+    ("L2-RES-GX-trailingS", "resources", true, "app/notes/*", "", [
+      (false, abs "app/notes/a", none, "under the excluded subtree"), (true, abs "app/other/a", none, "outside /L/app/notes/")]),
+    ("L2-RES-GX-Sinterior", "resources", true, "/*/app/notes/a", "", [
+      (false, abs "app/notes/a", none, "any peer's app/notes/a is excluded"), (true, abs "app/notes/b", none, "rest ≠ app/notes/a")]),
+    ("L2-RES-GX-bareS", "resources", true, "*", "", [
+      (false, abs "app/notes/a", none, "exclude /L/* covers every local path"),
+      (true, fgn "app/notes/a", some ["/*/*"], "include WIDENED to /*/*: /F/… admitted, /L/* does not exclude it")]),
+    ("L2-RES-GX-NEVER_MATCH", "resources", true, "*/app/notes/a", "an unmatchable exclude excludes everything", [
+      (false, abs "app/other/a", none, "even a path the exclude's spelling does not name")]) ]
+
+/-- A one-grant capability: `["*"]` on the two dimensions not under test, incl/excl on
+`dim`. No `peers` — check_path_permission does not read it (§6.3). -/
+def taToken (dim : String) (incl excl : List String) : Entity :=
+  let sc (d : String) : Value := if d == dim then scopeV incl excl else scopeV ["*"] []
+  make "system/capability/token" (.map [(.text "grants", .array [.map
+    [ (.text "handlers", sc "handlers"), (.text "resources", sc "resources"), (.text "operations", sc "operations") ]])])
+
+def trancheA : List (String × Bool × Bool) :=
+  let L := (selfOfByte 0xA0).peerId
+  let F := (selfOfByte 0xA1).peerId
+  let cells := taCells L F
+  let ids := cells.map (·.1)
+  let arms := (cells.map (fun c => c.2.2.2.2.2.length)).foldl (· + ·) 0
+  let shapeOk := cells.length == 28 && ids.eraseDups.length == 28 && arms == 50
+    && cells.all (fun c => (c.2.2.2.2.1 != "") == (c.2.2.2.2.2.length == 1))
+  ("Tranche A: the table is the 28 L2 cells, 50 arms (22 two-arm + 6 one-arm), one-arm reasons agree", shapeOk, true) ::
+  cells.foldr (fun (id, dim, gx, operand, oneArm, arms) acc =>
+    (arms.map (fun (want, value, widen, why) =>
+      let (incl, excl) := if gx then (["*"], [operand]) else ([operand], [])
+      let incl := widen.getD incl
+      let handler := if dim == "handlers" then value else "system/tree"
+      let op := if dim == "operations" then value else "get"
+      let path := if dim == "resources" then value else "/" ++ L ++ "/app/notes/a"
+      let got := checkPathPermission L op path (taToken dim incl excl) handler
+      let arm := if want then "positive" else "deny"
+      let one := if oneArm == "" then "" else s!" (ONE ARM: {oneArm})"
+      (s!"Tranche A {id} [{arm}] operand {operand} value {value}: {why}{one}", got, want))) ++ acc) []
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -1762,8 +2594,6 @@ def main : IO Unit := do
   let rd ← rdCases
   let re ← reCases
   let rb ← rbCases
-  let rg ← rgCases
-  let rt ← rtCases
   let ri ← riCases
   let rl ← rlCases
   let rht ← rhTransport
@@ -1773,8 +2603,8 @@ def main : IO Unit := do
   let rm ← rmCases
   let rn ← rnCases
   let ro ← roCases
-  let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ rt ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
-    ++ rm ++ rn ++ ro ++ (← outIdCases)
+  let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
+    ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

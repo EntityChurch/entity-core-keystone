@@ -27,7 +27,13 @@ import Data.Word (Word8, Word16, Word32, Word64)
 
 -- | Encode a 'Double' in the shortest CBOR float width that preserves it.
 encodeFloatShortest :: Double -> BS.ByteString
-encodeFloatShortest d =
+encodeFloatShortest d
+  -- Rule 4a: NaN is F9 7E00, EXACTLY — whatever its sign or payload. The ladder
+  -- below kept a NaN's sign bit (a negative NaN encoded F9 FE00) and could not
+  -- narrow a NaN whose payload f16 cannot hold (it encoded FB 7FF0…01); both are
+  -- bytes Rule 4a forbids, and the decoder's re-encode-and-compare now refuses them.
+  | isNaN d = BS.pack [0xf9, 0x7e, 0x00]
+  | otherwise =
   case tryHalf d of
     Just !h -> BS.pack (0xf9 : be16 h)
     Nothing ->

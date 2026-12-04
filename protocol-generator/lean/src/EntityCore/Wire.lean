@@ -20,14 +20,17 @@ def payloadOfEnvelope (env : Envelope) : ByteArray :=
   EntityCore.Codec.encode (envelopeToCbor env)
 
 /-- Recover ONLY the `request_id` from a frame the strict decoder rejected, so the
-rejection can be delivered as a correlated `400 non_canonical_ecf` response (§6.3)
-instead of silence or a closed connection.
+rejection can be delivered as a correlated response (§4.11: "correlated by `request_id`
+where the id is available") instead of an uncorrelated one.
 
 The frame stays rejected. Nothing else is read out of it: no entity is built,
-nothing is stored, and the offending tag is discarded rather than interpreted. The
-envelope and entity-wrapper shapes are fixed maps with no legal tag position
-(§6.3), so a frame whose only defect is a tag inside some entity's `data` still has
-a structurally sound root -- exactly the case this recovers. -/
+nothing is stored, and a tag is discarded rather than interpreted. The salvage decoder
+is the WELL-FORMEDNESS pass (R-x, 0.8.3.23): it reads every non-canonical member — a
+tag at any position including the whole frame and the `request_id` itself, a
+non-minimal head, an indefinite length, keys out of order, a duplicate key — so every
+non-canonical frame whose `request_id` is a text string is answered correlated. Until
+2026-10-02 salvage was the strict decoder minus tags, and every member but a tag was
+answered uncorrelated. -/
 def salvageRequestId (payload : ByteArray) : Option String :=
   match EntityCore.Codec.decodeSalvage payload with
   | .error _ => none
@@ -61,8 +64,12 @@ inductive PreAdmission where
   DISTINCT from EOF: a clean close is not a refusal of anything and there is nobody
   left to answer. -/
   | frameTruncated
-  /-- §6.3 / ENTITY-CBOR-ENCODING §5.4: a major-type-6 tag in a data-field position. -/
-  | tagRejected
+  /-- §4.11's non-canonical row (§1.11, ECF §9.2; 0.8.2.27, every position 0.8.3.23):
+  bytes that DECODE as CBOR and are not canonical ECF — a tag anywhere in the frame, a
+  non-minimal head, an indefinite length, keys out of order, a duplicate key, a
+  non-shortest float. Was `tagRejected` and reached by a tag only; every other member
+  answered `invalid_request` until 2026-10-02. -/
+  | nonCanonical
   /-- §1.8 / §5.2a resolution integrity — a hash claim that does not bind. -/
   | hashMismatch
   /-- Bytes that never become an Envelope. -/
@@ -86,23 +93,23 @@ connect-auth proof-of-possession    401 authentication_failed  (the connect hand
 envelope over the configured max     413 payload_too_large      (§4.10(a), N14)
 resolution integrity (mis-keyed)     400 hash_mismatch          (§5.2a, §1.8)
 content_hash format not computed     400 unsupported_content_hash_format (§1.2, 0.8.3.12)
-framing / never becomes an Envelope  400 invalid_request        (§4.7, §4.11)
+decodes as CBOR, not canonical ECF   400 non_canonical_ecf      (§4.11, §1.11, ECF §9.2)
+framing / does not decode as CBOR    400 invalid_request        (§4.7, §4.11)
 root neither EXECUTE nor RESPONSE    400 invalid_request        (§3.3, N12/N17 — in
                                                                  dispatch, not here)
 ```
 
-The CBOR tag-policy arm keeps `non_canonical_ecf` and that is deliberate. §4.11 rules
-that code non-conformant "on the framing arm" and gives its reason in the same
-sentence: ENTITY-CBOR-ENCODING §5.4 "defines that code for CBOR tag-policy violations
-specifically", which that document still MUSTs at decode time. §6.3 disjoins the two
-by CAUSE — a tag in a DATA-FIELD position is the policy violation; bytes that never
-become an Envelope are the framing arm — so there is no conflict of MUSTs to
-reconcile, and this branch keeps the behaviour the `tag_reject` vectors were written
-against. -/
+THE NON-CANONICAL ROW IS A CLASS, NOT THE TAG MEMBER (§4.11, §1.11, ECF §9.2 —
+required since 0.8.2.27; tags at every position 0.8.3.23). This arm used to be the CBOR
+tag-policy arm alone, and every other member reached `.malformed`: a non-minimal
+integer, an indefinite length, keys out of order and a duplicate key all answered
+`invalid_request`, which names a remedy (send something parseable) the caller's
+already-parseable frame does not have. The line is drawn by `Codec.decode`'s
+well-formedness pass, never by member. -/
 def preAdmissionRefusal : PreAdmission → Nat × String
   | .frameTooLarge => (413, "payload_too_large")
   | .frameTruncated => (400, "invalid_request")
-  | .tagRejected => (400, "non_canonical_ecf")
+  | .nonCanonical => (400, "non_canonical_ecf")
   | .hashMismatch => (400, "hash_mismatch")
   | .malformed => (400, "invalid_request")
   | .unsupportedHashFormat => (400, "unsupported_content_hash_format")
@@ -110,8 +117,7 @@ def preAdmissionRefusal : PreAdmission → Nat × String
 /-- Parse a CBOR payload to an envelope, keeping the §4.11 CAUSE. -/
 def envelopeOfPayloadE (payload : ByteArray) : Except PreAdmission Envelope :=
   match EntityCore.Codec.decode payload with
-  | .error (.tagRejected _) => .error .tagRejected
-  | .error _ => .error .malformed
+  | .error e => .error (if e.isNonCanonical then .nonCanonical else .malformed)
   | .ok v =>
     match envelopeOfCborE v with
     | .ok e => .ok e

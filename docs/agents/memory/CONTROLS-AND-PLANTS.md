@@ -647,3 +647,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   point (candidate):** each recipe rule lists one plant PER ARM, and a plant that survives adds the row that isolates
   its arm (R-T case 6, the R-f′ F4b row, the R-n N1b fixture). Not yet a gate; ratify it with a checker over the
   recipes' plant lists, or remove it within a release cycle.
+- **PARALLEL PLANT RUNNERS SHARING A FIXED BACKUP PATH OVERWRITE EACH OTHER'S SOURCE** 2026-10-02, the 0.8.3.23 M1
+  sweep: the haskell and lean attenuation agents ran concurrently and both backed up their `Capability.*` to
+  `/tmp/cap.bak` before planting. haskell's last revert copied **Lean source into `haskell/src/EntityCore/Capability.hs`**,
+  erasing two uncommitted layers of work. It was rebuilt by replaying the earlier agents' edit scripts onto `HEAD`
+  and proved exact against the `src_hash` GHC had recorded in the last good `.hi`, which is luck, not a control.
+  **Rule: a plant backup lives in a per-run directory (`mktemp -d`, or `output/scratch/<peer>-<rule>-<random>/`), and a
+  revert verifies the sha256 of the file it restores against the pre-plant copy before writing it back.** Prefer
+  planting in a scratch COPY of the peer (go's `output/plant.py`, ocaml's `/tmp` copy) over planting in place.
+  Enforcement point: none yet; every porter prompt carries the rule. Candidate for a shared `tools/plant.py` that
+  copies, plants, runs and never writes to the working tree.

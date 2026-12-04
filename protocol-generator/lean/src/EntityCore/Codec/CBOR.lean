@@ -10,7 +10,11 @@
     * shortest-form float ladder (Rule 4 / 4a) — `EntityCore.Codec.Float`, bit-level;
     * definite lengths only (Rule 3); indefinite heads rejected on decode;
     * recursive major-type-6 (tag) rejection on decode (§6.3 Option B);
-    * canonical key order + duplicate-key rejection enforced on decode.
+    * canonical key order + duplicate-key rejection enforced on decode;
+    * decode is THREE passes (R-x, 0.8.3.23): well-formedness ("does it decode as
+      CBOR?" → `invalid_request`), the strict member tests, then re-encode-and-compare
+      (ECF §10.3) — so every non-canonical member, anywhere in the frame, is the
+      `non_canonical_ecf` class (`CodecError.isNonCanonical`).
 
   PROVE-VS-RUN CUT (S1 stance-1): `encode` (`buildValue`) is TOTAL and structurally
   recursive — it is the running encoder AND the T2/T3 proof surface. The decoder is
@@ -139,13 +143,11 @@ def readArg (ai : UInt8) (bs : ByteArray) (pos : Nat) : Except CodecError (UInt6
   else .error (.nonCanonical s!"reserved additional-info {n}")
 
 mutual
+  /-- The STRICT pass: decode one item, refusing every non-canonical member it meets
+  (a non-minimal head, an indefinite length, a tag, keys out of order or duplicated, a
+  non-shortest float, a simple value ECF has no value for). Run by `decode` only AFTER
+  the well-formedness pass, so an error here is always the non-canonical class. -/
   partial def decodeItem (bs : ByteArray) (pos : Nat) : Except CodecError (Value × Nat) :=
-    decodeItemT false bs pos
-
-  /-- `decodeItem` with an explicit tag policy. `keepTags := true` is the SALVAGE
-  path only (see `decodeSalvage`); every ingestion route uses `keepTags := false`,
-  which is byte-for-byte the original behaviour. -/
-  partial def decodeItemT (keepTags : Bool) (bs : ByteArray) (pos : Nat) : Except CodecError (Value × Nat) :=
     if pos < bs.size then
       let ib := bs[pos]!
       let major := (ib >>> 5).toNat
@@ -166,42 +168,34 @@ mutual
             | some s => pure (.text s, p + k)
             | none => .error (.badUtf8 "text: invalid UTF-8")
           else .error (.truncated "text string payload")
-      | 4 => do let (len, p) ← readArg ai bs (pos + 1); decodeArrayT keepTags bs p len.toNat []
-      | 5 => do let (len, p) ← readArg ai bs (pos + 1); decodeMapT keepTags bs p len.toNat [] none
-      | 6 =>
-          if keepTags then do
-            -- Salvage path only: skip the tag head and decode the item it wraps,
-            -- so a caller REJECTING this frame can still reach the request_id
-            -- needed to answer §6.3's mandated 400 non_canonical_ecf instead of
-            -- dropping it in silence. Nothing tagged survives.
-            let (_, p) ← readArg ai bs (pos + 1)
-            decodeItemT keepTags bs p
-          else .error (.tagRejected s!"major-type-6 tag (ai={ai.toNat}) on the wire (§6.3)")
+      | 4 => do let (len, p) ← readArg ai bs (pos + 1); decodeArray bs p len.toNat []
+      | 5 => do let (len, p) ← readArg ai bs (pos + 1); decodeMap bs p len.toNat [] none
+      | 6 => .error (.tagRejected s!"major-type-6 tag (ai={ai.toNat}) in the frame (§6.3, 0.8.3.23)")
       | 7 => decodeSimple ai bs (pos + 1)
       | _ => .error (.nonCanonical "impossible major type")
     else .error (.truncated "decode: unexpected end of input")
 
-  partial def decodeArrayT (keepTags : Bool) (bs : ByteArray) (pos count : Nat) (acc : List Value)
+  partial def decodeArray (bs : ByteArray) (pos count : Nat) (acc : List Value)
       : Except CodecError (Value × Nat) :=
     match count with
     | 0 => pure (.array acc.reverse, pos)
     | k + 1 => do
-        let (v, p) ← decodeItemT keepTags bs pos
-        decodeArrayT keepTags bs p k (v :: acc)
+        let (v, p) ← decodeItem bs pos
+        decodeArray bs p k (v :: acc)
 
-  partial def decodeMapT (keepTags : Bool) (bs : ByteArray) (pos count : Nat) (acc : List (Value × Value))
+  partial def decodeMap (bs : ByteArray) (pos count : Nat) (acc : List (Value × Value))
       (prevKey : Option ByteArray) : Except CodecError (Value × Nat) :=
     match count with
     | 0 => pure (.map acc.reverse, pos)
     | k + 1 => do
-        let (key, p1) ← decodeItemT keepTags bs pos
-        let (val, p2) ← decodeItemT keepTags bs p1
+        let (key, p1) ← decodeItem bs pos
+        let (val, p2) ← decodeItem bs p1
         let kb := buildValue key
         match prevKey with
-        | none => decodeMapT keepTags bs p2 k ((key, val) :: acc) (some kb)
+        | none => decodeMap bs p2 k ((key, val) :: acc) (some kb)
         | some pb =>
             match keyCmp pb kb with
-            | .lt => decodeMapT keepTags bs p2 k ((key, val) :: acc) (some kb)
+            | .lt => decodeMap bs p2 k ((key, val) :: acc) (some kb)
             | .eq => .error (.duplicateKey "map: duplicate key")
             | .gt => .error (.nonCanonical "map: keys not in canonical order")
 
@@ -234,27 +228,174 @@ mutual
     | n => .error (.unsupported s!"simple value ai={n} not in ECF")
 end
 
-/-- Decode for the SALVAGE path: identical to `decode` except a major-type-6 tag
-yields the item it wraps instead of an error, and trailing bytes are tolerated.
+-- ── The well-formedness pass (RFC 8949 §3, §5.3.1) ───────────────────────────
+-- "Does it decode as CBOR?" is a different question from "is it canonical ECF?", and
+-- §4.11 / §1.11 / ECF §9.2 answer them with different codes (0.8.2.27): bytes that do
+-- not decode are `400 invalid_request`, bytes that decode and are not canonical are
+-- `400 non_canonical_ecf`. A strict decoder that stops at the FIRST problem cannot draw
+-- that line — a frame with a non-minimal integer near the front and a truncation at the
+-- back is "does not decode", whatever it met first — so this pass reads EVERY
+-- non-canonical member (any head width, indefinite lengths, tags, any key order,
+-- duplicate keys, any float width, any well-formed simple value) and refuses only what
+-- is not CBOR at all. Its result is also the SALVAGE value: tags are read through and
+-- discarded, so a request_id survives a tag at any position.
 
-Used by ONE caller — `EntityCore.Wire.salvageRequestId`, which recovers the
-`request_id` of a frame it is REJECTING so the rejection can be delivered as
-§6.3's mandated `400 non_canonical_ecf` rather than as silence (§4.9(c)
-deliver-or-signal says the same from the other side). Not a weakening of the tag
-reject: the frame is still rejected, the salvage result yields one string and is
-never turned into an entity, stored, or forwarded, so §6.3's MUST NOT strip /
-preserve / interpret all hold. Every ingestion route uses `decode`. -/
-def decodeSalvage (bs : ByteArray) : Except CodecError Value :=
-  match decodeItemT true bs 0 with
-  | .error e => .error e
-  | .ok (v, _) => .ok v
+/-- A head argument read LIBERALLY: any width, minimal or not. `none` = indefinite. -/
+def readArgLiberal (ai : UInt8) (bs : ByteArray) (pos : Nat) : Except CodecError (Option UInt64 × Nat) :=
+  let n := ai.toNat
+  if n < 24 then .ok (some ai.toUInt64, pos)
+  else if n ≤ 27 then
+    match readBE (2 ^ (n - 24)) bs pos with
+    | none => .error (.truncated "head argument")
+    | some (v, p) => .ok (some v, p)
+  else if n == 31 then .ok (none, pos)
+  else .error (.malformed s!"reserved additional-info {n}")
 
-/-- Decode a single top-level value, rejecting trailing bytes. -/
-def decode (bs : ByteArray) : Except CodecError Value :=
-  match decodeItem bs 0 with
+/-- `k` payload bytes at `pos`, or truncated. -/
+def liberalBytes (bs : ByteArray) (pos k : Nat) : Except CodecError (ByteArray × Nat) :=
+  if pos + k ≤ bs.size then .ok (bs.extract pos (pos + k), pos + k)
+  else .error (.truncated "string payload")
+
+def liberalUtf8 (b : ByteArray) : Except CodecError String :=
+  match String.fromUTF8? b with
+  | some s => .ok s
+  | none => .error (.badUtf8 "text: invalid UTF-8")
+
+mutual
+  /-- One item, well-formedness only. -/
+  partial def liberalItem (bs : ByteArray) (pos : Nat) : Except CodecError (Value × Nat) := do
+    if pos ≥ bs.size then throw (.truncated "decode: unexpected end of input")
+    let ib := bs[pos]!
+    let major := (ib >>> 5).toNat
+    let ai := ib &&& 0x1F
+    if major == 7 then liberalSimple ai bs (pos + 1)
+    else
+      let (arg, p) ← readArgLiberal ai bs (pos + 1)
+      match major, arg with
+      | 0, some a => pure (.uint a, p)
+      | 1, some a => pure (.nint a, p)
+      | 2, some a => do let (b, q) ← liberalBytes bs p a.toNat; pure (.bytes b, q)
+      | 2, none => do let (b, q) ← liberalChunks 2 bs p ByteArray.empty; pure (.bytes b, q)
+      | 3, some a => do
+          let (b, q) ← liberalBytes bs p a.toNat
+          pure (.text (← liberalUtf8 b), q)
+      | 3, none => do
+          let (b, q) ← liberalChunks 3 bs p ByteArray.empty
+          pure (.text (← liberalUtf8 b), q)
+      | 4, n => liberalArray bs p (n.map (·.toNat)) []
+      | 5, n => liberalMap bs p (n.map (·.toNat)) []
+      | 6, some _ => liberalItem bs p          -- read THROUGH the tag; the tag is discarded
+      | _, _ => throw (.malformed "indefinite length on a major type that has none")
+
+  /-- The chunks of an indefinite string: each a DEFINITE string of the same major type
+  (and, for text, valid UTF-8 on its own), up to the break. -/
+  partial def liberalChunks (major : Nat) (bs : ByteArray) (pos : Nat) (acc : ByteArray)
+      : Except CodecError (ByteArray × Nat) := do
+    if pos ≥ bs.size then throw (.truncated "indefinite string: no break")
+    let ib := bs[pos]!
+    if ib == 0xFF then return (acc, pos + 1)
+    if (ib >>> 5).toNat != major then throw (.malformed "indefinite string: chunk of another type")
+    match ← readArgLiberal (ib &&& 0x1F) bs (pos + 1) with
+    | (none, _) => throw (.malformed "indefinite string: nested indefinite chunk")
+    | (some k, p) =>
+      let (b, q) ← liberalBytes bs p k.toNat
+      if major == 3 then let _ ← liberalUtf8 b
+      liberalChunks major bs q (acc ++ b)
+
+  partial def liberalArray (bs : ByteArray) (pos : Nat) (count : Option Nat) (acc : List Value)
+      : Except CodecError (Value × Nat) := do
+    match count with
+    | some 0 => pure (.array acc.reverse, pos)
+    | none =>
+      if pos < bs.size && bs[pos]! == 0xFF then pure (.array acc.reverse, pos + 1)
+      else
+        let (v, p) ← liberalItem bs pos
+        liberalArray bs p none (v :: acc)
+    | some (k + 1) =>
+        let (v, p) ← liberalItem bs pos
+        liberalArray bs p (some k) (v :: acc)
+
+  partial def liberalMap (bs : ByteArray) (pos : Nat) (count : Option Nat) (acc : List (Value × Value))
+      : Except CodecError (Value × Nat) := do
+    match count with
+    | some 0 => pure (.map acc.reverse, pos)
+    | none =>
+      if pos < bs.size && bs[pos]! == 0xFF then pure (.map acc.reverse, pos + 1)
+      else
+        let (key, p1) ← liberalItem bs pos
+        let (val, p2) ← liberalItem bs p1
+        liberalMap bs p2 none ((key, val) :: acc)
+    | some (k + 1) =>
+        let (key, p1) ← liberalItem bs pos
+        let (val, p2) ← liberalItem bs p1
+        liberalMap bs p2 (some k) ((key, val) :: acc)
+
+  /-- Major type 7. Every simple value is well-formed CBOR except a two-byte one below
+  32 (RFC 8949 §3.3); ECF gives no value to `undefined` or an unassigned simple, so
+  they read as `null` here and the strict pass refuses them as non-canonical. A break
+  reaching this function is outside any indefinite item. -/
+  partial def liberalSimple (ai : UInt8) (bs : ByteArray) (pos : Nat)
+      : Except CodecError (Value × Nat) :=
+    match ai.toNat with
+    | 20 => pure (.bool false, pos)
+    | 21 => pure (.bool true, pos)
+    | 24 =>
+        match readBE 1 bs pos with
+        | none => .error (.truncated "simple value")
+        | some (v, p) => if v < 32 then .error (.malformed "two-byte simple value below 32") else pure (.null, p)
+    | 25 => match readBE 2 bs pos with
+            | none => .error (.truncated "float16")
+            | some (w, p) => pure (.float (decodeFloat16 w.toUInt16), p)
+    | 26 => match readBE 4 bs pos with
+            | none => .error (.truncated "float32")
+            | some (w, p) => pure (.float (decodeFloat32 w.toUInt32), p)
+    | 27 => match readBE 8 bs pos with
+            | none => .error (.truncated "float64")
+            | some (w, p) => pure (.float (decodeFloat64 w), p)
+    | 31 => .error (.malformed "break outside an indefinite item")
+    | n => if n ≥ 28 then .error (.malformed s!"reserved additional-info {n}") else pure (.null, pos)
+end
+
+/-- Pass 1 alone: does `bs` decode as ONE CBOR item with nothing after it? -/
+def wellFormed (bs : ByteArray) : Except CodecError Value :=
+  match liberalItem bs 0 with
   | .error e => .error e
   | .ok (v, p) =>
       if p == bs.size then .ok v
       else .error (.trailing s!"{bs.size - p} trailing byte(s)")
+
+/-- Decode for the SALVAGE path: pass 1, with trailing bytes tolerated. Every
+non-canonical member is read through — a tag at ANY position (the whole frame, the
+envelope, an entity wrapper, `data`) is discarded and the item it wraps returned — so a
+caller REJECTING the frame can still reach its `request_id` and answer §4.11's
+correlated `400 non_canonical_ecf` rather than an uncorrelated one.
+
+Used by ONE caller — `EntityCore.Wire.salvageRequestId`. Not a weakening of any
+refusal: the frame is still rejected, the salvage result yields one string and is never
+turned into an entity, stored, or forwarded, so §6.3's MUST NOT strip / preserve /
+interpret all hold. Every ingestion route uses `decode`. -/
+def decodeSalvage (bs : ByteArray) : Except CodecError Value :=
+  match liberalItem bs 0 with
+  | .error e => .error e
+  | .ok (v, _) => .ok v
+
+/-- Decode a single top-level value: THREE passes (R-x, 0.8.3.23).
+1. well-formedness (`wellFormed`) — its errors are "does not decode";
+2. the strict pass (`decodeItem`) — after (1) every error is the non-canonical class,
+   and any that does not already say so is wrapped `.nonCanonical`;
+3. RE-ENCODE AND COMPARE (ECF §10.3): the canonical encoding of the decoded value must
+   be the received bytes. This catches what (2) does not test member by member — a NaN
+   with a non-canonical payload or sign decoded as a float16 (Rule 4a), which the
+   strict pass ADMITTED before 2026-10-02. -/
+def decode (bs : ByteArray) : Except CodecError Value :=
+  match wellFormed bs with
+  | .error e => .error e
+  | .ok _ =>
+    match decodeItem bs 0 with
+    | .error e => .error (if e.isNonCanonical then e else .nonCanonical e.message)
+    | .ok (v, p) =>
+        if p != bs.size then .error (.nonCanonical "strict pass did not consume the item")
+        else if (encode v).data == bs.data then .ok v
+        else .error (.nonCanonical "re-encoding differs from the received bytes (ECF §10.3)")
 
 end EntityCore.Codec

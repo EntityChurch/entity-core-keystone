@@ -1,6 +1,7 @@
 package cbor
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"unicode/utf8"
@@ -22,62 +23,94 @@ var (
 	ErrTrailing = errors.New("cbor: trailing bytes after item")
 	// ErrReserved signals a reserved/unsupported simple value.
 	ErrReserved = errors.New("cbor: reserved or unsupported simple value")
+	// ErrNonCanonical is the CLASS, not a cause: bytes that DO decode as CBOR and
+	// are not canonical ECF (§1.11, §4.7, ENTITY-CBOR-ENCODING §9.2) — a tag, a
+	// non-minimal integer or length, an indefinite length, keys out of order, a
+	// duplicate key, a non-shortest or non-canonical float, a simple value ECF does
+	// not have. Every member takes one code, 400 non_canonical_ecf, because every
+	// member takes one remedy: re-encode canonically. Test with errors.Is; the
+	// member's own error (ErrTagRejected, ErrIndefinite, ...) stays reachable
+	// through errors.Is / Unwrap for diagnostics.
+	ErrNonCanonical = errors.New("cbor: non-canonical ECF")
+	// errIllFormed signals bytes that are not well-formed CBOR at all (a lone or
+	// misplaced break, an indefinite-length head on a type that has none, a
+	// mismatched chunk in an indefinite string, a two-byte simple value below 32).
+	errIllFormed = errors.New("cbor: not well-formed")
+	// errNotReencoded is the catch-all member found by re-encode-and-compare.
+	errNotReencoded = errors.New("cbor: bytes differ from their canonical re-encoding")
 )
 
-// decoder walks a byte slice producing Values. It tracks whether it is inside
-// a data-bearing position so it can reject tags per §6.3.
+// nonCanonicalError carries the member that made a decodable frame non-canonical.
+type nonCanonicalError struct{ cause error }
+
+func (e nonCanonicalError) Error() string        { return "cbor: non-canonical ECF: " + e.cause.Error() }
+func (e nonCanonicalError) Unwrap() error        { return e.cause }
+func (e nonCanonicalError) Is(target error) bool { return target == ErrNonCanonical }
+
+// decoder walks a byte slice producing Values. decodeItem is the STRICT pass
+// (canonical ECF only, tags rejected at any position per §6.3); liberalItem is
+// the well-formedness pass (any well-formed CBOR, for Decode's partition and for
+// DecodeSalvage).
 type decoder struct {
 	b   []byte
 	pos int
-	// keepTags makes decodeItem yield a KindTag Value instead of returning
-	// ErrTagRejected. It exists for ONE caller — DecodeSalvage — and is never
-	// set on the strict path. See DecodeSalvage for why this is not a
-	// weakening of the §6.3 tag reject.
-	keepTags bool
 }
 
-// Decode parses exactly one canonical-ECF data item from b, rejecting any CBOR
-// tag (major type 6) at any depth (§6.3 / N2) and any indefinite-length item
-// (Rule 3). Trailing bytes after the item are an error.
+// Decode parses exactly one canonical-ECF data item from b. It answers in two
+// classes, because §4.7 / §4.11 give them two codes and two remedies:
+//
+//   - bytes that do NOT decode as CBOR — truncated, a reserved additional-info
+//     value, a misplaced break, invalid UTF-8 in a text string, trailing bytes
+//     after the item — return their own error (→ 400 invalid_request);
+//   - bytes that DO decode and are not canonical ECF return an error that
+//     errors.Is(err, ErrNonCanonical) (→ 400 non_canonical_ecf).
+//
+// The order is the partition: a well-formedness pass first, so a frame that is
+// both truncated and non-canonical is the framing arm ("your bytes are truncated"
+// is not "re-encode"). Then the strict pass, which names the member it meets (a tag
+// at any depth, §6.3; Rule 1; Rule 3; Rule 5). Then §10.3's detection rule itself —
+// re-encode and COMPARE (ENTITY-CBOR-ENCODING §9.2, §5.4 (a)) — which is the only
+// thing that sees keys out of Rule 2 order, a float wider than Rule 4 allows, or a
+// NaN that is not Rule 4a's F9 7E00. Until 0.8.3.23's sweep those three were
+// ADMITTED, and every other member except the tag answered invalid_request.
 func Decode(b []byte) (Value, error) {
+	l := &decoder{b: b}
+	if _, err := l.liberalItem(); err != nil {
+		return Value{}, err
+	}
+	if l.pos != len(b) {
+		return Value{}, ErrTrailing
+	}
 	d := &decoder{b: b}
 	v, err := d.decodeItem()
 	if err != nil {
-		return Value{}, err
+		return Value{}, nonCanonicalError{err}
 	}
-	if d.pos != len(b) {
-		return Value{}, ErrTrailing
+	if e, err := Encode(v); err != nil || !bytes.Equal(e, b) {
+		return Value{}, nonCanonicalError{errNotReencoded}
 	}
 	return v, nil
 }
 
 // DecodeSalvage parses b for the sole purpose of REPORTING a rejection, not of
-// accepting one. It is identical to Decode except that a major-type-6 tag yields
-// a KindTag Value rather than ErrTagRejected.
+// accepting one: it is the well-formedness pass of Decode, which reads every
+// non-canonical member liberally — a tag yields a KindTag Value, a non-minimal or
+// indefinite head is read for its value, a duplicate or out-of-order key is kept —
+// so the caller can locate the request_id of a frame Decode refused.
 //
-// Why this exists (§6.3, and it is a conformance requirement rather than a
-// convenience): the tag rule is *"Implementations MUST reject any received
-// protocol frame containing a CBOR tag on a data field. **Rejection returns
-// `400 non_canonical_ecf`**."* Rejecting by dropping the frame on the floor
-// satisfies the first sentence and violates the second — the peer owes the
-// sender a status, and §4.9(c) deliver-or-signal says the same thing from the
-// other direction. But the status has to be carried on a response correlated by
-// `request_id`, and the strict decoder cannot reach the request_id in a frame it
-// refuses to parse. This function recovers exactly that much and nothing more.
+// Why this exists (§4.11, and it is a conformance requirement rather than a
+// convenience): a pre-admission refusal owes a coded frame "correlated by
+// request_id where the id is available", and the strict decoder cannot reach the
+// request_id in a frame it refuses to parse. This function recovers exactly that
+// much and nothing more.
 //
-// This is NOT a weakening of the tag reject. The frame is still rejected; a
-// KindTag Value is never converted to an Entity, never stored, never forwarded,
-// and never interpreted — §6.3's "MUST NOT silently strip / MUST NOT preserve /
-// MUST NOT attempt to interpret" all still hold. The strict Decode path used by
-// every real ingestion route is byte-for-byte unchanged, which is what keeps the
-// `tag_reject` wire-conformance vectors meaningful.
+// This is NOT a weakening of any reject. The frame is still rejected; a salvaged
+// Value is never converted to an Entity, never stored, never forwarded, and never
+// interpreted — §6.3's "MUST NOT silently strip / MUST NOT preserve / MUST NOT
+// attempt to interpret" all still hold. Trailing bytes are not checked here.
 func DecodeSalvage(b []byte) (Value, error) {
-	d := &decoder{b: b, keepTags: true}
-	v, err := d.decodeItem()
-	if err != nil {
-		return Value{}, err
-	}
-	return v, nil
+	d := &decoder{b: b}
+	return d.liberalItem()
 }
 
 // DecodeFirst parses one item and returns the number of bytes consumed, leaving
@@ -182,24 +215,9 @@ func (d *decoder) decodeItem() (Value, error) {
 		}
 		return Value{Kind: KindMap, Map: pairs}, nil
 	case mtTag:
-		// §6.3 / N2: any major-type-6 item in a data position is rejected.
-		// We do not interpret, strip, or preserve. (The tag argument is
-		// still consumed only to report a clean error, not to accept it.)
-		if d.keepTags {
-			// Salvage path only (DecodeSalvage): surface the tag as a value so
-			// the caller can locate the request_id and SIGNAL the rejection.
-			// The frame is still rejected — the tag is never interpreted and
-			// never reaches an entity.
-			tagNum, err := d.readArg(ai)
-			if err != nil {
-				return Value{}, err
-			}
-			inner, err := d.decodeItem()
-			if err != nil {
-				return Value{}, err
-			}
-			return Value{Kind: KindTag, Tag: tagNum, TagItem: &inner}, nil
-		}
+		// §6.3 / N2 (1.10): a major-type-6 item ANYWHERE in the frame — data,
+		// envelope, entity wrapper, or wrapping the whole frame — is rejected.
+		// We do not interpret, strip, or preserve.
 		return Value{}, ErrTagRejected
 	case mtSimp:
 		return d.decodeSimple(ai)
@@ -359,4 +377,190 @@ func halfToFloat64(h uint16) float64 {
 		bits := sign | (uint64(exp-15+1023) << 52) | (mant << 42)
 		return math.Float64frombits(bits)
 	}
+}
+
+// ── the well-formedness pass ────────────────────────────────────────────────
+
+// liberalItem reads one well-formed CBOR item (RFC 8949 §3, Appendix C) and
+// nothing stricter: non-minimal heads, indefinite lengths, tags, duplicate and
+// out-of-order keys, every float width and every simple value are READ. What it
+// refuses is what does not decode: truncation, additional-info 28–30, a break
+// outside an indefinite item, an indefinite head on a major type that has none, a
+// chunk of the wrong type inside an indefinite string, a two-byte simple value
+// below 32, and invalid UTF-8 in a text string.
+//
+// INVALID UTF-8 IS CLASSED AS "DOES NOT DECODE", deliberately: RFC 8949 §3.1 makes
+// a text string's content UTF-8 and §5.3.1 calls a decoder that accepts otherwise
+// invalid, and ENTITY-CBOR-ENCODING §9.2 lists "Validate UTF-8" as a decoder MUST
+// separate from item 1's canonical refusal. There is no canonical re-encoding to
+// send the caller to, so "re-encode" is not its remedy.
+func (d *decoder) liberalItem() (Value, error) {
+	if d.pos >= len(d.b) {
+		return Value{}, ErrTruncated
+	}
+	ib := d.b[d.pos]
+	mt := ib & 0xe0
+	ai := ib & 0x1f
+	d.pos++
+	if ai >= 28 && ai <= 30 {
+		return Value{}, errReservedAI
+	}
+
+	switch mt {
+	case mtUint, mtNint:
+		if ai == 31 {
+			return Value{}, errIllFormed
+		}
+		arg, err := d.liberalArg(ai)
+		if err != nil {
+			return Value{}, err
+		}
+		if mt == mtUint {
+			return Value{Kind: KindUint, Uint: arg}, nil
+		}
+		return Value{Kind: KindNint, Nint: arg}, nil
+	case mtBytes, mtText:
+		var raw []byte
+		if ai == 31 {
+			for {
+				if d.pos >= len(d.b) {
+					return Value{}, ErrTruncated
+				}
+				cb := d.b[d.pos]
+				if cb == 0xff {
+					d.pos++
+					break
+				}
+				if cb&0xe0 != mt || cb&0x1f == 31 || (cb&0x1f >= 28) {
+					return Value{}, errIllFormed
+				}
+				d.pos++
+				n, err := d.liberalArg(cb & 0x1f)
+				if err != nil {
+					return Value{}, err
+				}
+				chunk, err := d.readN(n)
+				if err != nil {
+					return Value{}, err
+				}
+				if mt == mtText && !utf8.Valid(chunk) {
+					return Value{}, ErrInvalidUTF8
+				}
+				raw = append(raw, chunk...)
+			}
+		} else {
+			n, err := d.liberalArg(ai)
+			if err != nil {
+				return Value{}, err
+			}
+			if raw, err = d.readN(n); err != nil {
+				return Value{}, err
+			}
+		}
+		if mt == mtText {
+			if !utf8.Valid(raw) {
+				return Value{}, ErrInvalidUTF8
+			}
+			return Value{Kind: KindText, Text: string(raw)}, nil
+		}
+		return Value{Kind: KindBytes, Bytes: append([]byte(nil), raw...)}, nil
+	case mtArray, mtMap:
+		var n uint64
+		indef := ai == 31
+		if !indef {
+			var err error
+			if n, err = d.liberalArg(ai); err != nil {
+				return Value{}, err
+			}
+		}
+		var arr []Value
+		var pairs []Pair
+		for i := uint64(0); indef || i < n; i++ {
+			if indef {
+				if d.pos >= len(d.b) {
+					return Value{}, ErrTruncated
+				}
+				if d.b[d.pos] == 0xff {
+					d.pos++
+					break
+				}
+			}
+			el, err := d.liberalItem()
+			if err != nil {
+				return Value{}, err
+			}
+			if mt == mtArray {
+				arr = append(arr, el)
+				continue
+			}
+			val, err := d.liberalItem()
+			if err != nil {
+				return Value{}, err
+			}
+			pairs = append(pairs, Pair{Key: el, Val: val})
+		}
+		if mt == mtArray {
+			return Value{Kind: KindArray, Array: arr}, nil
+		}
+		return Value{Kind: KindMap, Map: pairs}, nil
+	case mtTag:
+		if ai == 31 {
+			return Value{}, errIllFormed
+		}
+		tagNum, err := d.liberalArg(ai)
+		if err != nil {
+			return Value{}, err
+		}
+		inner, err := d.liberalItem()
+		if err != nil {
+			return Value{}, err
+		}
+		return Value{Kind: KindTag, Tag: tagNum, TagItem: &inner}, nil
+	}
+	// mtSimp
+	switch {
+	case ai == 20:
+		return Value{Kind: KindBool, Bool: false}, nil
+	case ai == 21:
+		return Value{Kind: KindBool, Bool: true}, nil
+	case ai == 31:
+		return Value{}, errIllFormed // a break with no indefinite item open
+	case ai == 24:
+		raw, err := d.readN(1)
+		if err != nil {
+			return Value{}, err
+		}
+		if raw[0] < 32 {
+			return Value{}, errIllFormed // RFC 8949 §3.3: not well-formed
+		}
+		return Value{Kind: KindNull}, nil // a well-formed simple value ECF does not have
+	case ai == 25, ai == 26, ai == 27:
+		raw, err := d.readN(uint64(1) << (ai - 24))
+		if err != nil {
+			return Value{}, err
+		}
+		_ = raw
+		return Value{Kind: KindFloat}, nil
+	}
+	// null, undefined, and the unassigned simple values 0..19: well-formed.
+	return Value{Kind: KindNull}, nil
+}
+
+// liberalArg reads a head argument for its value, minimal or not.
+func (d *decoder) liberalArg(ai byte) (uint64, error) {
+	if ai < 24 {
+		return uint64(ai), nil
+	}
+	if ai > 27 {
+		return 0, errReservedAI
+	}
+	raw, err := d.readN(uint64(1) << (ai - 24))
+	if err != nil {
+		return 0, err
+	}
+	var v uint64
+	for _, c := range raw {
+		v = v<<8 | uint64(c)
+	}
+	return v, nil
 }

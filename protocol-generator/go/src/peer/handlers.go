@@ -74,8 +74,9 @@ func isTextArray(params Entity, key string) (present, ok bool) {
 }
 
 // peerIDDecodes is §4.7 step 4's "a peer_id that does not decode": not Base58, a
-// truncated varint, or a digest of the wrong length for its DECLARED types. Only an
-// allocated (key_type, hash_type) pair declares a length; an unallocated code is not
+// truncated varint, an empty digest (§7.4 decode_peer_id), or a digest of the wrong
+// length for its DECLARED types (§1.2). Only an allocated (key_type, hash_type) pair
+// declares a length; an unallocated code, or a non-canonical form (0.8.3.21), is not
 // structure but a key-type fact (step 7 / §4.6 step 3, 0.8.3.16).
 func peerIDDecodes(s string) (entitycore.PeerID, bool) {
 	id, err := entitycore.ParsePeerID(s)
@@ -89,7 +90,8 @@ func peerIDDecodes(s string) (entitycore.PeerID, bool) {
 }
 
 // allocatedHashType: §1.5's hash_type registry allocates 0x00 and 0x01 and nothing
-// else (0.8.3.16). This peer implements both for Ed25519 (0x01 by the R-i carve-out).
+// else (0.8.3.16). Used ONLY to decide whether a pair declares a digest length; which
+// pair is a peer-id is isCanonicalPeerID's question (one form per key_type, 0.8.3.21).
 func allocatedHashType(h uint64) bool {
 	return h == entitycore.HashTypeIdentity || h == entitycore.HashTypeSHA256
 }
@@ -110,11 +112,17 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	if c.helloDone {
 		return errOutcome(409, "connection_sequence_error", "")
 	}
-	// (4) STRUCTURE — 400 invalid_request. `protocols` absent, empty or not a
-	// text array; `peer_id` or `nonce` absent; a `peer_id` that does not decode
-	// as a peer-id. A peer_id that decodes and names an unallocated key type is
-	// NOT structure: it is step 7. This peer authors and accepts only the floor
-	// format, so a supported non-floor hello cannot arise here (§4.5a).
+	// (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration defines the
+	// membership, at every §2.11 level (0.8.3.22): `protocols` absent, empty or not
+	// a text array; `peer_id`, `nonce` or `timestamp` absent or not of its type
+	// (`timestamp` is a REQUIRED primitive/uint); an optional list present and not a
+	// text array; a `peer_id` that does not decode as a peer-id. A peer_id that
+	// decodes and names an unallocated key type is NOT structure: it is step 7.
+	// This peer authors and accepts only the floor format, so a supported
+	// non-floor hello cannot arise here (§4.5a).
+	//
+	// The timestamp's VALUE is never refused — 0, far-future, any skew (§4.6,
+	// 0.8.3.22): only its presence and type are structure.
 	params, ok := paramsEntity(exec)
 	if !ok {
 		return errOutcome(400, "invalid_request", "params")
@@ -124,7 +132,7 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	if !present || !typed || len(protos) == 0 {
 		return errOutcome(400, "invalid_request", "protocols")
 	}
-	for _, k := range []string{"hash_formats", "key_types"} {
+	for _, k := range []string{"hash_formats", "key_types", "compression", "encryption"} {
 		if _, typed := isTextArray(params, k); !typed {
 			return errOutcome(400, "invalid_request", k)
 		}
@@ -135,6 +143,9 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	}
 	if _, ok := params.Bytes("nonce"); !ok {
 		return errOutcome(400, "invalid_request", "nonce")
+	}
+	if _, ok := params.Uint("timestamp"); !ok {
+		return errOutcome(400, "invalid_request", "timestamp")
 	}
 	parsed, decodes := peerIDDecodes(initiatorPeer)
 	if !decodes {
@@ -151,8 +162,10 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	}
 	// (7) key types: the key type the hello's peer_id encodes, and the key_types
 	// accept-set (§4.5 mutual verifiability — our own key type must be in it).
-	// A peer_id's code is its key_type AND its hash_type (0.8.3.16).
-	if parsed.KeyType != entitycore.KeyTypeEd25519 || !allocatedHashType(parsed.HashType) {
+	// A peer_id's code is its key_type AND its hash_type (0.8.3.16), and a peer_id
+	// in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key — is a
+	// key-type fact refused here with the same code (§1.5 one form, 0.8.3.21).
+	if parsed.KeyType != entitycore.KeyTypeEd25519 || !isCanonicalPeerID(initiatorPeer) {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
 	if k, ok := strArray(exec, "key_types"); ok && !contains(k, "ed25519") {
@@ -234,28 +247,23 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if !sigOK {
 		return errOutcome(401, "authentication_failed", "")
 	}
-	// §4.6 step 3's place: a peer_id whose hash_type is unallocated is a key-type
-	// fact, refused 400 unsupported_key_type, AFTER the signature (0.8.3.16).
-	if !allocatedHashType(parsed.HashType) {
+	// §4.6 step 3's place: a peer_id whose hash_type is unallocated (0.8.3.16), or
+	// allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21), is a
+	// key-type fact refused 400 unsupported_key_type, AFTER the signature — never
+	// 401 identity_mismatch, never 200.
+	if !isCanonicalPeerID(claimed) {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
-	// §4.6 step 3: identity binding — the BINDING, not the FORM (R-i, 0.8.2.29). The
-	// canonical form is what every later comparison and lookup uses.
-	canonical, binds := bindsPeerID(claimed, pub)
-	if !binds {
+	// §4.6 step 3: identity binding, derived and compared in the one form.
+	if !bindsPeerID(claimed, pub) {
 		return errOutcome(401, "identity_mismatch", "")
 	}
-	// hello vs authenticate: compare in canonical form — a hello in one well-formed
-	// spelling and an authenticate in another, for the same key, are one identity.
-	if c.helloPeerID != "" {
-		if hc, ok := bindsPeerID(c.helloPeerID, pub); !ok || hc != canonical {
-			return errOutcome(401, "identity_mismatch", "")
-		}
+	// hello vs authenticate: one form per identity, so this is byte equality. The
+	// stored remote id is the presented one, which is canonical by construction —
+	// there is no canonicalize-on-acceptance any more (0.8.3.21).
+	if c.helloPeerID != "" && c.helloPeerID != claimed {
+		return errOutcome(401, "identity_mismatch", "")
 	}
-	// Canonicalize on acceptance (§1.5): the remote id this connection carries from
-	// here on — the PD-2 target fallback reads it — is the canonical form.
-	c.helloPeerID = canonical
-	claimed = canonical
 	// success: mint the §4.4 / §6.9a initial capability for the remote.
 	remotePeer := PeerEntityOfPublicKey(pub)
 	grants := p.deriveSeedGrants(remotePeer, claimed)
@@ -313,7 +321,7 @@ func pathFlexOK(target string) bool {
 	var body []string
 	if startsWith("/", target) {
 		if len(segs) >= 2 && segs[0] == "" {
-			if !isPeerID(segs[1]) {
+			if !isPeerID(segs[1]) || nonCanonicalPeerSegment(target) {
 				return false
 			}
 			body = segs[1:]
@@ -678,9 +686,15 @@ func reqGrants(params Entity) cbor.Value {
 	return cbor.Value{Kind: cbor.KindArray}
 }
 
-// mintBounded mints a token bounded as a subset of callerCap (§6.2 subset).
+// mintBounded mints a token bounded as a subset of callerCap (§6.2 subset). It is
+// the one mint path of `request` and `delegate`, so §3.6 rule 1's refusal of a
+// `peers` value that is not `*` or a peer-id sits here, before the subset check: a
+// minted capability carries only peer-ids (0.8.3.21).
 func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte) outcome {
 	p := h.p
+	if refusal, refused := mintPeersRefusal(reqGrantsV); refused {
+		return refusal
+	}
 	bounded := false
 	if ctx.hasCap {
 		parentGrants := grantsOfToken(ctx.callerCap)
@@ -789,6 +803,13 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	isHex := len(pp) == 66 && allHexLower(pp)
 	if pp != "default" && !isHex && !isPeerID(pp) {
 		return errOutcome(400, "invalid_peer_pattern", pp)
+	}
+	// §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
+	// policy carries only peer-ids — `*`, or the one form §1.5 admits.
+	if g, ok := params.Field("grants"); ok {
+		if refusal, refused := mintPeersRefusal(g); refused {
+			return refusal
+		}
 	}
 	p.store.Bind("/"+p.localPeer+"/system/capability/policy/"+pp, params)
 	return okOutcome(EmptyParams())

@@ -54,9 +54,10 @@ extension Peer {
     }
 
     /// §4.7 step 4's "a peer_id that does not decode" (0.8.3.16, R-m): not Base58, a
-    /// truncated varint, or a digest of the wrong length for its DECLARED types. Only an
-    /// allocated (key_type, hash_type) pair declares a length (Ed25519: 32); an
-    /// unallocated code is not structure but a key-type fact (step 7 / §4.6 step 3).
+    /// truncated varint, an empty digest (§7.4 `decode_peer_id`, 0.8.3.21), or a digest of
+    /// the wrong length for its DECLARED types. Only an allocated (key_type, hash_type)
+    /// pair declares a length (Ed25519: 32); an unallocated code, or a non-canonical form
+    /// (0.8.3.21), is not structure but a key-type fact (step 7 / §4.6 step 3).
     static func peerIDDecodes(_ s: String) -> PeerID? {
         guard let id = try? PeerID.parse(s) else { return nil }
         if id.keyType == 0x01 && allocatedHashType(id.hashType) && id.digest.count != 32 { return nil }
@@ -64,7 +65,8 @@ extension Peer {
     }
 
     /// §1.5's hash_type registry allocates 0x00 and 0x01 and nothing else (0.8.3.16).
-    /// This peer implements both for Ed25519 (0x01 by the R-i carve-out).
+    /// Used ONLY to decide whether a pair declares a digest length; which pair is a
+    /// peer-id is `isCanonicalPeerID`'s question (one form per key_type, 0.8.3.21).
     static func allocatedHashType(_ h: UInt64) -> Bool { h == 0x00 || h == 0x01 }
 
     private func connectHello(root: Entity, requestID: String, session: Session) -> BuiltEntity {
@@ -79,22 +81,30 @@ extension Peer {
         if session.helloReceived {
             return connectRefusal(requestID, 409, "connection_sequence_error")
         }
-        // (4) STRUCTURE — 400 invalid_request. `params` absent; `protocols` absent,
-        // empty or not a text array; `hash_formats`/`key_types` present but not a text
-        // array; `peer_id` or `nonce` absent; a `peer_id` that does not decode as a
-        // peer-id. A peer_id that DECODES and names an unallocated key type is NOT
-        // structure: it is step 7. This peer authors and accepts only the floor
-        // format, so a supported non-floor hello cannot arise here (§4.5a).
+        // (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration defines the
+        // membership, at every §2.11 level (0.8.3.22 — R-v): `params` absent;
+        // `protocols` absent, empty or not a text array; `peer_id`, `nonce` or
+        // `timestamp` absent or not of its type (`timestamp` is a REQUIRED
+        // primitive/uint); an optional list (`hash_formats`, `key_types`,
+        // `compression`, `encryption`) present and not a text array; a `peer_id` that
+        // does not decode as a peer-id. A peer_id that DECODES and names an unallocated
+        // key type is NOT structure: it is step 7. This peer authors and accepts only
+        // the floor format, so a supported non-floor hello cannot arise here (§4.5a).
+        //
+        // The timestamp's VALUE is never refused — 0, far-future, any skew (§4.6,
+        // 0.8.3.22): only its presence and type are structure. (Until R-v this peer had
+        // no timestamp check at all: absent → 200.)
         guard let p = params(root) else { return connectRefusal(requestID, 400, "invalid_request") }
         let protosField = textArrayField(p, "protocols")
         let protos = p.arrayAt("protocols")?.compactMap({ $0.textValue }) ?? []
         guard protosField.present, protosField.typed, !protos.isEmpty else {
             return connectRefusal(requestID, 400, "invalid_request")
         }
-        for k in ["hash_formats", "key_types"] where !textArrayField(p, k).typed {
+        for k in ["hash_formats", "key_types", "compression", "encryption"] where !textArrayField(p, k).typed {
             return connectRefusal(requestID, 400, "invalid_request")
         }
         guard let claimed = p.textAt("peer_id"), p.bytesAt("nonce") != nil,
+              p.uintAt("timestamp") != nil,
               let parsed = Self.peerIDDecodes(claimed) else {
             return connectRefusal(requestID, 400, "invalid_request")
         }
@@ -114,8 +124,10 @@ extension Peer {
         // (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
         // verifiability — the initiator's own key type rides in its peer_id, not in
         // the accept-set), and the key_types accept-set (ours must be in it). A
-        // peer_id's code is its key_type AND its hash_type (0.8.3.16, R-m).
-        if parsed.keyType != 0x01 || !Self.allocatedHashType(parsed.hashType) {
+        // peer_id's code is its key_type AND its hash_type (0.8.3.16, R-m), and a
+        // peer_id in a form §1.5 does not admit — the SHA-256 form of an Ed25519 key —
+        // is a key-type fact refused here with the same code (§1.5 one form, 0.8.3.21).
+        if parsed.keyType != 0x01 || !Capability.isCanonicalPeerID(claimed) {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
         if let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }), !kts.contains("ed25519") {
@@ -189,35 +201,34 @@ extension Peer {
               Signing.verify(publicKey: pubkey, message: authEntity.hash, signature: sigBytes) else {
             return connectRefusal(requestID, 401, "authentication_failed")
         }
-        // §4.6 step 3's place (0.8.3.16, R-m): a peer_id whose hash_type is unallocated
-        // is a key-type fact, refused 400 unsupported_key_type AFTER the signature — an
-        // unsigned authenticate carrying it is 401 authentication_failed (step 2).
-        if !Self.allocatedHashType(parsed.hashType) {
+        // §4.6 step 3's place: a peer_id whose hash_type is unallocated (0.8.3.16, R-m),
+        // or allocated but not its key_type's canonical one (§1.5 one form, 0.8.3.21 —
+        // R-u), is a key-type fact refused 400 unsupported_key_type AFTER the signature
+        // — never 401 identity_mismatch, never 200. An unsigned authenticate carrying it
+        // is 401 authentication_failed (step 2).
+        if !Capability.isCanonicalPeerID(peerIDClaim) {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
-        // §4.6 step 3: identity binding — the BINDING, not the FORM (0.8.2.29 — R-i).
-        // The derivation runs in the hash_type the presented peer_id DECLARES, so a
-        // well-formed SHA-256-form id for this key binds; `canonical` is what every
-        // later comparison, lookup and stored id uses ("canonicalize on acceptance").
-        // Different key material stays identity_mismatch.
-        guard let canonical = Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
+        // §4.6 step 3: identity binding, derived and compared in the one form. Different
+        // key material is identity_mismatch.
+        guard Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
             return connectRefusal(requestID, 401, "identity_mismatch")
         }
-        // Step 3, SECOND HALF: the authenticate's peer_id must also be the one the
-        // hello claimed (§4.7's identity_mismatch row names both inputs), COMPARED
-        // CANONICALLY (R-i): the hello id is canonicalized by binding it to the SAME
-        // presented key — it binds iff it names this identity in some form.
-        if let greeted = session.remotePeerID,
-           Capability.bindsPeerID(greeted, publicKey: pubkey) != canonical {
+        // Step 3, SECOND HALF: the authenticate's peer_id must also be the one the hello
+        // claimed (§4.7's identity_mismatch row names both inputs). One form per
+        // identity, so this is byte equality (it compared by binding both to the key
+        // under R-i, withdrawn at 0.8.3.21).
+        if let greeted = session.remotePeerID, greeted != peerIDClaim {
             return connectRefusal(requestID, 401, "identity_mismatch")
         }
+        let canonical = peerIDClaim
         // Build the remote's system/peer entity; its hash is the identity hash.
         guard let remotePeer = try? Model.make(type: "system/peer", fields: [
             ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
         ]) else { return fallbackError() }
-        // Canonicalize on acceptance (§1.5): the session's remote id, the tree path
-        // the remote's system/peer is bound at, and the seed-policy lookup all take
-        // the CANONICAL form, never the presented spelling.
+        // The stored remote id is the PRESENTED one, which is canonical by construction
+        // (step 7 / step 3's place refused every other form) — there is no
+        // canonicalize-on-acceptance any more (0.8.3.21).
         session.remoteIdentityHash = remotePeer.hash
         session.remotePeerID = canonical
         session.remotePeerEntity = remotePeer.entity
@@ -510,7 +521,10 @@ extension Peer {
         var segs = target.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         if target.hasPrefix("/") {
             // segs[0] == "" (leading slash); segs[1] must be a peer_id.
-            guard segs.count >= 2, Capability.isPeerID(segs[1]) else { return false }
+            // validate_absolute_path (§5.4): a peer_id first segment, in the one form §1.5
+            // admits (0.8.3.21 — a SHA-256-form spelling names no peer).
+            guard segs.count >= 2, Capability.isPeerID(segs[1]),
+                  !Capability.nonCanonicalPeerSegment(target) else { return false }
             segs = Array(segs.dropFirst(2))
         }
         // A single trailing "/" leaves a trailing empty segment — drop it.

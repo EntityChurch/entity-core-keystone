@@ -14,7 +14,6 @@ package peer
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 
 	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
@@ -63,33 +62,15 @@ func peerIDOf(peer Entity) (string, bool) {
 	return peerIDOfPublicKey(pk), true
 }
 
-// bindsPeerID is §4.6 step 3 (0.8.2.29): "This step tests the BINDING, not the
-// FORM [MUST]" — derive the peer-id from `publicKey` IN THE hash_type THE
-// PRESENTED peer_id DECLARES and compare, so a well-formed non-canonical form
-// (SHA-256-form, hash_type 0x01, for an Ed25519 key) that decodes to the key
-// binds. On success it returns the CANONICAL form ("canonicalize on acceptance",
-// §1.5). ok == false is different key material (or an unparseable id): the caller
-// answers 401 identity_mismatch, as before. Until 2026-10-01 the presented string
-// was compared to the canonical derivation, refusing a correct binding.
-func bindsPeerID(presented string, publicKey []byte) (string, bool) {
-	id, err := entitycore.ParsePeerID(presented)
-	if err != nil || id.KeyType != entitycore.KeyTypeEd25519 {
-		return "", false
-	}
-	switch id.HashType {
-	case entitycore.HashTypeIdentity:
-		if !bytesEqual(id.Digest, publicKey) {
-			return "", false
-		}
-	case entitycore.HashTypeSHA256:
-		d := sha256.Sum256(publicKey)
-		if !bytesEqual(id.Digest, d[:]) {
-			return "", false
-		}
-	default:
-		return "", false
-	}
-	return peerIDOfPublicKey(publicKey), true
+// bindsPeerID is §4.6 step 3, identity binding: `presented` is the peer-id derived
+// from `publicKey` in its key_type's canonical form (§1.5 / §7.4). A presented id in
+// a form §1.5 does not admit never reaches this step — the caller refuses it 400
+// unsupported_key_type first (0.8.3.21) — so this derives and compares in the one
+// form, and false means different key material: 401 identity_mismatch. Until
+// 0.8.3.21 this derived in whatever hash_type the presented id declared, so that a
+// SHA-256-form spelling of the key bound and was canonicalized on acceptance.
+func bindsPeerID(presented string, publicKey []byte) bool {
+	return presented == peerIDOfPublicKey(publicKey)
 }
 
 // MakeIdentity constructs an identity from a 32-byte Ed25519 seed.

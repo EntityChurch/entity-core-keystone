@@ -392,12 +392,23 @@ connectHandler p conn exec included = do
             -- peer-id. A peer_id that decodes and names an unallocated key type is
             -- NOT structure: it is step 7. This peer authors and accepts only the
             -- floor format, so a supported non-floor hello cannot arise (§4.5a).
+            --
+            -- R-v (0.8.3.22): §3.8's declaration defines the membership, at every
+            -- §2.11 level — `timestamp` is a REQUIRED primitive/uint, so absent or
+            -- not an unsigned integer is structure here; and `compression` /
+            -- `encryption` are declared optional text arrays like the other two. The
+            -- timestamp's VALUE is never refused (0, far-future, any skew — §4.6):
+            -- only its presence and type are structure. Until this sweep this peer
+            -- had no timestamp check at all (absent → 200).
             [ invalid "protocols absent, empty or not a text array"
                 <$ guard (case protos of ArrOk (_ : _) -> False; _ -> True)
             , invalid "hash_formats not a text array" <$ guard (case hashFormats of ArrBad -> True; _ -> False)
             , invalid "key_types not a text array" <$ guard (case keyTypes of ArrBad -> True; _ -> False)
+            , invalid "compression not a text array" <$ guard (case arr "compression" of ArrBad -> True; _ -> False)
+            , invalid "encryption not a text array" <$ guard (case arr "encryption" of ArrBad -> True; _ -> False)
             , invalid "peer_id absent" <$ guard (pid == Nothing)
             , invalid "nonce absent" <$ guard (bytesField params "nonce" == Nothing)
+            , invalid "timestamp absent or not an unsigned integer" <$ guard (uintField params "timestamp" == Nothing)
             , invalid "peer_id does not decode" <$ guard (parsed == Nothing)
             , -- (5) `protocols` — §8.4's identifiers; every other hello field is
               -- defined by the protocol version, so it is evaluated only once a
@@ -409,9 +420,11 @@ connectHandler p conn exec included = do
               -- verifiability — the initiator's own key type rides in its peer_id,
               -- not in the accept-set), and the key_types accept-set itself. A
               -- peer_id's code is its key_type AND its hash_type (R-m, 0.8.3.16): an
-              -- unallocated hash_type is a key-type fact, not structure.
+              -- unallocated hash_type is a key-type fact, not structure — and so is a
+              -- peer_id in a form §1.5 does not admit, the SHA-256 form of an Ed25519
+              -- key (§1.5 one form per key_type, R-u, 0.8.3.21).
               errOc 400 "unsupported_key_type" <$ guard (fmap pidKeyType parsed /= Just 0x01)
-            , errOc 400 "unsupported_key_type" <$ guard (maybe False (not . allocatedHashType . pidHashType) parsed)
+            , errOc 400 "unsupported_key_type" <$ guard (maybe False (not . Cap.isCanonicalPeerIdT) pid)
             , errOc 400 "unsupported_key_type" <$ guard (lacks "ed25519" keyTypes)
             ]
 
@@ -443,10 +456,12 @@ connectHandler p conn exec included = do
               | echoed /= issued -> pure (errOc 401 "invalid_nonce")
               -- §4.6 step 2: proof of possession.
               | not (sigOk publicKey) -> pure (errOc 401 "authentication_failed")
-              -- §4.6 step 3's place (R-m, 0.8.3.16): a peer_id whose hash_type is
-              -- unallocated is a key-type fact, refused AFTER the signature — an
-              -- unsigned authenticate carrying one is 401 at step 2 above.
-              | not (allocatedHashType (pidHashType parts)) -> pure (errOc 400 "unsupported_key_type")
+              -- §4.6 step 3's place (R-m, 0.8.3.16; R-u, 0.8.3.21): a peer_id whose
+              -- hash_type is unallocated, OR allocated but not its key_type's
+              -- canonical one (§1.5 one form), is a key-type fact refused AFTER the
+              -- signature — never 401 identity_mismatch, never 200. An unsigned
+              -- authenticate carrying one is 401 at step 2 above.
+              | not (Cap.isCanonicalPeerIdT claimed) -> pure (errOc 400 "unsupported_key_type")
               | otherwise -> bindAndAccept claimed publicKey
 
     -- (4) STRUCTURE — every declared field of the authenticate entity present and
@@ -470,27 +485,23 @@ connectHandler p conn exec included = do
           Nothing -> False
         Nothing -> False
 
-    -- §4.6 step 3 (0.8.2.29) tests the BINDING, not the FORM: derive in the
-    -- hash_type the presented peer_id declares. A SHA-256-form id for THIS key
-    -- binds and is accepted; only different key material is identity_mismatch.
-    -- The strict-400 arm §4.6 permits is not taken.
-    bindAndAccept claimed publicKey = case bindsPeerId publicKey claimed of
-      Nothing -> pure (errOc 401 "identity_mismatch")
-      Just canonicalPid -> do
+    -- §4.6 step 3: identity binding, derived and compared in the ONE form (§1.5,
+    -- 0.8.3.21). Until then this derived in the presented id's hash_type, accepted
+    -- a SHA-256-form spelling and canonicalized it on acceptance; R-u deleted that.
+    bindAndAccept claimed publicKey
+      | not (bindsPeerId publicKey claimed) = pure (errOc 401 "identity_mismatch")
+      | otherwise = do
         helloPid <- readIORef (connHelloPeerId conn)
-        -- hello vs authenticate, compared CANONICALLY: the hello id must bind the
-        -- same key, in whatever form.
-        if isJust helloPid && (helloPid >>= bindsPeerId publicKey) /= Just canonicalPid
+        -- hello vs authenticate: one form per identity, so this is byte equality.
+        -- The stored remote id is the hello's, which is canonical by construction
+        -- (step 7 refused any other form), so there is nothing to canonicalize.
+        if isJust helloPid && helloPid /= Just claimed
           then pure (errOc 401 "identity_mismatch")
           else do
-            -- CANONICALIZE ON ACCEPTANCE (§1.5): the stored remote id is later read
-            -- as the remote's identity (dispatch-outbound's PD-2 target fallback),
-            -- so it is overwritten with the canonical form here.
-            writeIORef (connHelloPeerId conn) (Just canonicalPid)
             -- success: mint the §4.4 / §6.9a initial cap from the declared seed
-            -- policy (UNION discovery floor), looked up by the CANONICAL id.
+            -- policy (UNION discovery floor), looked up by the (canonical) id.
             let remotePeer = peerEntityOfPubkey publicKey
-            grants <- deriveSeedGrants p remotePeer canonicalPid
+            grants <- deriveSeedGrants p remotePeer claimed
             (token, sgn) <- mintToken p (entHash remotePeer) Nothing grants
             writeIORef (connEstablished conn) True
             let grantResult =
@@ -504,8 +515,9 @@ connectHandler p conn exec included = do
                 grantResult
 
 -- | §1.5's @hash_type@ registry allocates @0x00@ and @0x01@ and nothing else
--- (0.8.3.16, R-m). This peer implements both for Ed25519 (0x01 by the R-i
--- binding-not-form carve-out).
+-- (0.8.3.16, R-m). Used ONLY to decide whether a pair declares a digest length;
+-- which pair is a peer-id is 'Cap.isCanonicalPeerIdT''s question (one form per
+-- key_type, 0.8.3.21).
 allocatedHashType :: Integer -> Bool
 allocatedHashType h = h == 0x00 || h == 0x01
 
@@ -550,7 +562,9 @@ pathFlexOk target
           (absOk, body0) =
             if "/" `T.isPrefixOf` target
               then case segs0 of
-                ("" : first : _) -> (isPeerId first, drop 1 segs0)
+                -- validate_absolute_path (§5.4): a first segment that is a peer-id,
+                -- and — 0.8.3.21 — not one in a form §1.5 does not admit.
+                ("" : first : _) -> (isPeerId first && not (Cap.nonCanonicalPeerSegment target), drop 1 segs0)
                 _ -> (False, segs0)
               else (True, segs0)
        in absOk
@@ -886,7 +900,48 @@ resolveToken p h = Store.getByHash (peerStore p) h
 isZeroHash :: ByteString -> Bool
 isZeroHash = BS.all (== 0)
 
+-- | §3.6 rule 1 at mint (@configure@, @request@, @delegate@; 0.8.3.21): a @peers@
+-- value that is neither @*@ nor a peer-id is refused — @400 invalid_request@ when it
+-- does not decode as a peer-id (or is not a text string), @400
+-- unsupported_key_type@ when it decodes in a form §1.5 does not admit. Stored policy
+-- and minted capabilities therefore carry only peer-ids. 'Nothing': nothing to refuse.
+mintPeersRefusal :: [Value] -> Maybe Outcome
+mintPeersRefusal grants =
+  listToMaybe
+    [ o
+    | g <- grants
+    , Just pv <- [mapGet g "peers"]
+    , Just o <- [shape pv]
+    ]
+  where
+    -- Reconciliation R3 (2026-10-02): a side that is present but NOT AN ARRAY is
+    -- refused too. It used to be skipped, so `peers {include:"*"}` and
+    -- `{include:["*"], exclude:"x"}` minted 200 — stored policy and a minted
+    -- capability carrying a scope no receiver can read.
+    shape pv = case pv of
+      VMap _ ->
+        listToMaybe
+          [ o
+          | side <- ["include", "exclude"]
+          , Just vs <- [mapGet pv side]
+          , o <- case vs of
+              VArray l -> [o' | Just o' <- map refusal l]
+              _ -> [errMsg 400 "invalid_request" ("peers." <> side <> ": not an array")]
+          ]
+      _ -> Just (errMsg 400 "invalid_request" "peers: not a map")
+    refusal = \case
+      VText "*" -> Nothing
+      VText t
+        | Cap.isCanonicalPeerIdT t -> Nothing
+        | Right _ <- parsePeerId (TE.encodeUtf8 t) -> Just (errMsg 400 "unsupported_key_type" ("peers: " <> t))
+        | otherwise -> Just (errMsg 400 "invalid_request" ("peers: " <> t))
+      _ -> Just (errMsg 400 "invalid_request" "peers: not a text value")
+
+-- | The one mint path of @request@ and @delegate@. §3.6 rule 1's @peers@ refusal
+-- sits FIRST, before the subset check: a minted capability carries only peer-ids.
 mintBounded :: Peer -> Maybe Entity -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
+mintBounded _ _ reqGrants _ _ _
+  | Just o <- mintPeersRefusal reqGrants = pure o
 mintBounded p callerCap reqGrants reqTtlMs granteeHash parent = do
   let bounded = case callerCap of
         Nothing -> False
@@ -972,6 +1027,11 @@ capabilityHandler p exec callerCap = do
          in if not (pp == "default" || isHex || isPeerId pp)
               then pure (errMsg 400 "invalid_peer_pattern" pp)
               else case params of
+                -- §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and
+                -- stored policy carries only peer-ids — `*`, or the one form §1.5
+                -- admits.
+                Just _
+                  | Just o <- mintPeersRefusal (reqGrantsOf params) -> pure o
                 Just prm -> do
                   Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/policy/" <> pp) prm
                   pure (ok emptyParams)
@@ -1173,9 +1233,8 @@ dispatchOutboundHandler ::
   Resolver ->
   (ByteString -> Bool) ->   -- revocation membership
   [(ByteString, Entity)] -> -- the parent envelope's `included`
-  Cap.KnownPeers ->         -- §5.2 resolve_peer_scope key set (R-g)
   IO Outcome
-dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded known0 = case entityField exec "params" of
+dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = case entityField exec "params" of
   Nothing -> pure (errMsg 400 "invalid_params" "dispatch-outbound requires a params entity")
   Just prm ->
     let target = fromMaybe "" (textField prm "target")
@@ -1250,8 +1309,6 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded know
                         else []
                     bundle = [(entHash e, e) | e <- credEntities] ++ baseIncluded
                     resolve' h = case lookup h bundle of Just e -> Just e; Nothing -> resolve h
-                    -- R-g: the credential's granters are keys on hand too.
-                    known = [e | e <- credEntities, entType e == "system/peer"] ++ known0
                     -- §1.4: target_peer = extract_peer(uri, local_peer_id). The
                     -- validator sends the absolute form, so the URI names the target.
                     -- Where the uri is PEER-RELATIVE there is no peer in it and the
@@ -1278,7 +1335,7 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded know
                 -- an access is therefore capability_denied, never permission_denied").
                 case () of
                   _
-                    | not (checkOutboundSubDispatch (peerLocal p) targetPeer relTarget operation t revoked resolve' bundle ownGrant resource mcred known) ->
+                    | not (checkOutboundSubDispatch (peerLocal p) targetPeer relTarget operation t revoked resolve' bundle ownGrant resource mcred) ->
                         -- §7a.1a: the surfaced code is the AUTHORIZATION domain's code.
                         -- A generic transport- or gateway-class code would launder an
                         -- authorization verdict into a route fault, and the ambient and
@@ -1462,10 +1519,6 @@ dispatch p conn env = do
           else do
             ingestSignatures p env
             (resolve, revoked) <- buildResolver p env
-            -- §5.2 resolve_peer_scope's key set (R-g): the store's peers plus any the
-            -- envelope carries, snapshotted once with the resolver (N8).
-            storedPeers <- Store.peerEntities (peerStore p)
-            let known = [e | (_, e) <- envIncluded env, entType e == "system/peer"] ++ storedPeers
             t <- nowMs
             -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate
             -- used to sit inside the ReqAllow arm, so a pre-establishment EXECUTE naming a
@@ -1475,8 +1528,12 @@ dispatch p conn env = do
             -- state — so the 401 names a remedy that does not exist." §6.5 step 3 calls it
             -- "a gate, not an ordering preference" and §1.4 makes the downstream permission
             -- check unreachable here, so evaluating authentication first can only mislead.
+            --
+            -- A first segment that DECODES as a peer-id in a form §1.5 does not admit
+            -- names no peer (0.8.3.21): it is validate_absolute_path's invalid_path
+            -- below, not this foreign-namespace refusal, which it skips.
             let addrPath = canonicalize (peerLocal p) (normalizeUri uri)
-            if extractPeer (peerLocal p) addrPath /= peerLocal p
+            if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
               then pure (errMsg 400 "invalid_request" "not local peer")
               else case verifyRequest (peerLocal p) t revoked resolve env of
               ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
@@ -1488,7 +1545,14 @@ dispatch p conn env = do
                 -- verdict — §4.7 0.8.2.6 orders it before authentication. Reaching this
                 -- arm at all now means the path is local.)
                 let path = addrPath
-                do
+                -- §1.4 dispatch_path: validate_absolute_path(canonical) MUST be
+                -- consumed — an error is 400 invalid_path (0.8.2.20). Every arm: no
+                -- peer-id first segment (a NEVER_MATCH path, `/foo/...`), and the
+                -- 0.8.3.21 non-canonical peer-id segment (R-u). Until this sweep the
+                -- path went straight to handler resolution and answered 404.
+                if not (Cap.validateAbsolutePath path)
+                  then pure (errMsg 400 "invalid_path" uri)
+                  else do
                     mres <- resolveHandler p path
                     case mres of
                       Nothing -> pure (errMsg 404 "handler_not_found" path)
@@ -1498,7 +1562,7 @@ dispatch p conn env = do
                           Nothing -> pure (errOc 403 "capability_denied")
                           Just cap -> do
                             let granterPeer = fromMaybe (peerLocal p) (resolveGranterPeerId resolve cap)
-                            case checkPermission (peerLocal p) granterPeer exec cap pattern known of
+                            case checkPermission (peerLocal p) granterPeer exec cap pattern of
                               Deny -> pure (errOc 403 "capability_denied")
                               -- §6.5 (0.8.3.13): the handler grant is validated AFTER
                               -- check_permission — so a caller check_permission refuses
@@ -1529,7 +1593,7 @@ dispatch p conn env = do
                                 -- parent `included` (the §7a.2a bundle base). All four were
                                 -- computed above, so they are CARRIED rather than recomputed.
                                 "system/validate/dispatch-outbound" ->
-                                  dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env) known
+                                  dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
                                 _ -> entityNativeDispatch p pattern
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)
       pure (Just (Envelope response (ocIncluded outcome)))

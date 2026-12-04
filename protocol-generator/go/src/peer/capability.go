@@ -12,6 +12,7 @@ package peer
 import (
 	"time"
 
+	entitycore "github.com/entity-core/entity-core-protocol-go"
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
 
@@ -45,15 +46,46 @@ type resolveFn func(h []byte) (Entity, bool)
 type scope struct {
 	incl []string
 	excl []string
+	// illTyped: an include or exclude that is present and not an array, or that
+	// holds a non-text entry. Such a scope satisfies NO dispatch, on every dimension
+	// and at every matcher (cohort reconciliation 2026-10-02, extending §5.2's
+	// "authority is never computed from a scope the verifier cannot read" from
+	// `peers` to all four). parseScope used to read both sides through textElems,
+	// which DROPPED a non-text entry and read a non-array side as empty — so
+	// `{include:["*"], exclude:[42]}` excluded nobody (fail-open, driven).
+	illTyped bool
+}
+
+// textArray reads one side of a scope: ok == false when it is not an array or
+// holds a non-text entry.
+func textArray(v cbor.Value) ([]string, bool) {
+	if v.Kind != cbor.KindArray {
+		return nil, false
+	}
+	out := make([]string, 0, len(v.Array))
+	for _, el := range v.Array {
+		if el.Kind != cbor.KindText {
+			return nil, false
+		}
+		out = append(out, el.Text)
+	}
+	return out, true
 }
 
 func parseScope(v cbor.Value) scope {
 	if v.Kind != cbor.KindMap {
 		return scope{}
 	}
-	inclV, _ := MapField(v, "include")
-	exclV, _ := MapField(v, "exclude")
-	return scope{incl: textElems(inclV), excl: textElems(exclV)}
+	var s scope
+	if inclV, ok := MapField(v, "include"); ok {
+		incl, typed := textArray(inclV)
+		s.incl, s.illTyped = incl, s.illTyped || !typed
+	}
+	if exclV, ok := MapField(v, "exclude"); ok {
+		excl, typed := textArray(exclV)
+		s.excl, s.illTyped = excl, s.illTyped || !typed
+	}
+	return s
 }
 
 type grantRec struct {
@@ -61,6 +93,21 @@ type grantRec struct {
 	resources  scope
 	operations scope
 	peers      *scope // nil when absent
+	// constraints / allowances (§5.5a attenuation): the raw values, read as {} when
+	// absent or null. Kept raw, not pre-parsed, so a non-map survives to grantSubset
+	// and is REFUSED there rather than read as empty.
+	constraints cbor.Value
+	allowances  cbor.Value
+}
+
+// grantMapField reads `constraints` / `allowances`: absent or null → {} (the
+// pseudocode's `x or {}`); anything else is kept verbatim for the is_map check.
+func grantMapField(v cbor.Value, key string) cbor.Value {
+	f, ok := MapField(v, key)
+	if !ok || f.Kind == cbor.KindNull {
+		return cbor.NewMap()
+	}
+	return f
 }
 
 func parseGrant(v cbor.Value) grantRec {
@@ -68,7 +115,8 @@ func parseGrant(v cbor.Value) grantRec {
 		f, _ := MapField(v, k)
 		return parseScope(f)
 	}
-	g := grantRec{handlers: sc("handlers"), resources: sc("resources"), operations: sc("operations")}
+	g := grantRec{handlers: sc("handlers"), resources: sc("resources"), operations: sc("operations"),
+		constraints: grantMapField(v, "constraints"), allowances: grantMapField(v, "allowances")}
 	if pv, ok := MapField(v, "peers"); ok {
 		ps := parseScope(pv)
 		g.peers = &ps
@@ -244,6 +292,9 @@ func covered(localPeer, value string, pats []string, kind scopeKind) bool {
 }
 
 func matchesScope(localPeer, value string, s scope, kind scopeKind) bool {
+	if s.illTyped {
+		return false // an unreadable scope satisfies nothing (cohort, 2026-10-02)
+	}
 	// SCOPED TO PATH-SCOPE (0.8.2.24). §5.2's exclude loop tests the sentinel
 	// INSIDE `if dimension_type == "system/capability/path-scope"`, and §5.4's
 	// rule is likewise "a capability carrying an unmatchable PATH-SCOPE pattern
@@ -284,6 +335,31 @@ func isPeerID(seg string) bool {
 	return true
 }
 
+// nonCanonicalPeerSegment is validate_absolute_path's 0.8.3.21 arm (§5.4): an
+// absolute path whose first segment DECODES as a peer-id in a form §1.5 does not
+// admit names no peer, and the path is invalid — 400 invalid_path at every call
+// site. A first segment that does not decode at all keeps its existing disposition.
+func nonCanonicalPeerSegment(path string) bool {
+	if !startsWith("/", path) {
+		return false
+	}
+	seg := firstSegment(path)
+	if _, err := entitycore.ParsePeerID(seg); err != nil {
+		return false
+	}
+	return !isCanonicalPeerID(seg)
+}
+
+// validAbsolutePath is §5.4's validate_absolute_path in full: absolute, a first
+// segment that is_peer_id, and (0.8.3.21) not a peer-id in a form §1.5 does not
+// admit. NEVER_MATCH fails it by construction ("never-match" is not a peer_id).
+func validAbsolutePath(path string) bool {
+	if !startsWith("/", path) {
+		return false
+	}
+	return isPeerID(firstSegment(path)) && !nonCanonicalPeerSegment(path)
+}
+
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 func inBase58Alphabet(c byte) bool {
@@ -309,6 +385,9 @@ func extractPeer(localPeer, uri string) string {
 // self-issued dominant path granter == local, so this is byte-identical to the
 // pre-fix behaviour.
 func checkResourceScope(localPeer, granterPeer string, resource cbor.Value, s scope) bool {
+	if s.illTyped {
+		return false // an unreadable grant scope satisfies nothing (cohort, 2026-10-02)
+	}
 	targetsV, _ := MapField(resource, "targets")
 	targets := textElems(targetsV)
 	exclV, _ := MapField(resource, "exclude")
@@ -377,7 +456,7 @@ func resolveGranterPeerID(resolve resolveFn, cap Entity) string {
 // checkPermission gates the wire request at the dispatch authorization boundary
 // (§3.2.3). granterPeer is the §PR-8 canonicalization frame for the cap's grant
 // resource patterns; every other dimension stays on the local frame.
-func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string, store *Store) bool {
+func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string) bool {
 	operation, _ := exec.Text("operation")
 	uri, _ := exec.Text("uri")
 	targetPeer := extractPeer(localPeer, uri)
@@ -394,10 +473,11 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 		if g.peers != nil {
 			peers = *g.peers
 		}
-		// R-g / R-T: §5.2 resolve_peer_scope, then the target canonicalized
-		// against the same scope (0.8.3.20); a null scope or an unresolvable
-		// target skips this grant (another may still authorize).
-		if !peersMatch(localPeer, targetPeer, peers, store) {
+		// §5.2 (0.8.3.21): peers_scope_readable, then is_canonical_peer_id(target),
+		// then the literal id-scope match. A scope holding a value that is not a
+		// peer-id, or a target that is not one, skips this grant (another may
+		// still authorize).
+		if !peersMatch(localPeer, targetPeer, peers) {
 			continue
 		}
 		if hasResource && resource.Kind == cbor.KindMap {
@@ -437,12 +517,24 @@ func findSignature(target []byte, included Included) (Entity, bool) {
 // scopeSubset (§5.5a): child include patterns must be covered by parent include;
 // parent exclude patterns must be covered by child exclude. childPeer/parentPeer
 // are the per-link granter frames (resource dimension only).
-func scopeSubset(childPeer, parentPeer string, child, parent scope) bool {
+//
+// DISPATCHES ON THE DIMENSION'S SCOPE TYPE, supplied by the call site (§5.5a
+// scope_subset / pattern_covers, 0.8.2.16/0.8.2.22). This used to canonicalize every
+// dimension, so `operations` and `peers` — both id-scope — went through the §5.4 path
+// transforms: a parent `peers` of `/*/*` covered a child `[X]` (the F40 over-grant,
+// down a delegation chain, where nobody re-checks), and a parent `operations` of
+// `*/x` covered nothing, not even `*/x` (NEVER_MATCH, over-denial). Driven
+// 2026-10-02; see peers_subset_test.go.
+func scopeSubset(childPeer, parentPeer string, child, parent scope, kind scopeKind) bool {
+	// Neither side can be compared if it cannot be read: a child is never shown to
+	// be within an unreadable parent (whose dropped exclude used to vanish here too).
+	if child.illTyped || parent.illTyped {
+		return false
+	}
 	for _, cp := range child.incl {
-		cc := canon(childPeer, cp)
 		hit := false
 		for _, pp := range parent.incl {
-			if matchesPattern(cc, canon(parentPeer, pp)) {
+			if patternCovers(pp, cp, kind, parentPeer, childPeer) {
 				hit = true
 				break
 			}
@@ -452,10 +544,9 @@ func scopeSubset(childPeer, parentPeer string, child, parent scope) bool {
 		}
 	}
 	for _, pe := range parent.excl {
-		cpe := canon(parentPeer, pe)
 		hit := false
 		for _, ce := range child.excl {
-			if matchesPattern(cpe, canon(childPeer, ce)) {
+			if patternCovers(ce, pe, kind, childPeer, parentPeer) {
 				hit = true
 				break
 			}
@@ -467,14 +558,25 @@ func scopeSubset(childPeer, parentPeer string, child, parent scope) bool {
 	return true
 }
 
+// patternCovers is §5.5a's pattern_covers: does `outer` authorize at least everything
+// `inner` does? id-scope is the literal grammar of matchesIDPattern applied to a
+// pattern (`*`, trailing `/*` as a prefix, else equality) — no path transforms;
+// path-scope canonicalizes each side on its own frame and uses matchesPattern.
+func patternCovers(outer, inner string, kind scopeKind, outerFrame, innerFrame string) bool {
+	if kind == kindID {
+		return matchesIDPattern(inner, outer)
+	}
+	return matchesPattern(canon(innerFrame, inner), canon(outerFrame, outer))
+}
+
 func grantSubset(localPeer, childPeer, parentPeer string, child, parent grantRec) bool {
-	if !scopeSubset(localPeer, localPeer, child.handlers, parent.handlers) {
+	if !scopeSubset(localPeer, localPeer, child.handlers, parent.handlers, kindPath) {
 		return false
 	}
-	if !scopeSubset(localPeer, localPeer, child.operations, parent.operations) {
+	if !scopeSubset(localPeer, localPeer, child.operations, parent.operations, kindID) {
 		return false
 	}
-	if !scopeSubset(childPeer, parentPeer, child.resources, parent.resources) {
+	if !scopeSubset(childPeer, parentPeer, child.resources, parent.resources, kindPath) {
 		return false
 	}
 	cp := scope{incl: []string{localPeer}}
@@ -485,7 +587,58 @@ func grantSubset(localPeer, childPeer, parentPeer string, child, parent grantRec
 	if parent.peers != nil {
 		pp = *parent.peers
 	}
-	return scopeSubset(localPeer, localPeer, cp, pp)
+	if !scopeSubset(localPeer, localPeer, cp, pp, kindID) {
+		return false
+	}
+	// Constraint attenuation (§5.5a): both MUST be maps; every PARENT key is
+	// retained by the child with a byte-equal value (dropped or changed → false).
+	// A child may add constraints — that narrows.
+	if child.constraints.Kind != cbor.KindMap || parent.constraints.Kind != cbor.KindMap {
+		return false
+	}
+	if !mapKeysContained(parent.constraints, child.constraints) {
+		return false
+	}
+	// Allowance attenuation (§5.5a): both MUST be maps; every CHILD key is present
+	// in the parent with a byte-equal value (added or changed → false). A child may
+	// drop allowances.
+	if child.allowances.Kind != cbor.KindMap || parent.allowances.Kind != cbor.KindMap {
+		return false
+	}
+	return mapKeysContained(child.allowances, parent.allowances)
+}
+
+// mapKeysContained: every key of `sub` is a key of `sup` and the two values are
+// byte-equal (canonical ECF encoding). Keys are compared by encoding too, so a
+// non-text key is neither dropped nor coerced. An unencodable value is not equal.
+func mapKeysContained(sub, sup cbor.Value) bool {
+	for _, sp := range sub.Map {
+		sk, err := cbor.Encode(sp.Key)
+		if err != nil {
+			return false
+		}
+		sv, err := cbor.Encode(sp.Val)
+		if err != nil {
+			return false
+		}
+		found := false
+		for _, pp := range sup.Map {
+			pk, err := cbor.Encode(pp.Key)
+			if err != nil || !bytesEqual(sk, pk) {
+				continue
+			}
+			pv, err := cbor.Encode(pp.Val)
+			if err != nil || !bytesEqual(sv, pv) {
+				return false // value changed
+			}
+			found = true
+			break
+		}
+		if !found {
+			return false // key missing
+		}
+	}
+	return true
 }
 
 func isAttenuated(localPeer, childPeer, parentPeer string, child, parent Entity) bool {
@@ -1238,13 +1391,13 @@ func checkOutboundSubDispatch(
 		if g.peers != nil {
 			peers = *g.peers
 		}
-		// R-g / R-T: every `peers` matcher resolves the scope AND canonicalizes the
-		// target (0.8.3.20) — the grant's own scope and the credential's relaxation
-		// alike. A null relaxation relaxes nothing.
-		if peersMatch(localPeer, targetPeer, peers, store) {
+		// Every `peers` matcher runs the same three §5.2 steps (0.8.3.21) — the
+		// grant's own scope and the credential's relaxation alike. A null
+		// relaxation relaxes nothing; an unreadable one relaxes nothing either.
+		if peersMatch(localPeer, targetPeer, peers) {
 			return true
 		}
-		if relaxTo != nil && peersMatch(localPeer, targetPeer, *relaxTo, store) {
+		if relaxTo != nil && peersMatch(localPeer, targetPeer, *relaxTo) {
 			return true
 		}
 	}

@@ -30,7 +30,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
 
-import EntityCore.Codec.CBOR (decode, decodeAllowTags, encode)
+import EntityCore.Codec.CBOR (decode, decodeSalvage, encode)
 import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model
@@ -61,18 +61,19 @@ envelopeOfFrame :: ByteString -> Either CodecError Envelope
 envelopeOfFrame payload = decode payload >>= envelopeOfCbor
 
 -- | Recover ONLY the @request_id@ from a frame the strict decoder rejected, so
--- the rejection can be delivered as a correlated @400 non_canonical_ecf@
--- response (§6.3) instead of silence.
+-- the rejection can be delivered CORRELATED (§4.11) instead of uncorrelated.
 --
 -- The frame stays rejected. Nothing else is read out of it: no entity is built,
--- nothing is stored, and the offending tag is discarded rather than interpreted.
--- The envelope and entity-wrapper shapes are fixed maps with no legal tag
--- position (§6.3), so a frame whose only defect is a tag inside some entity's
--- @data@ still has a structurally sound root -- exactly the case this recovers.
--- 'Nothing' when even the request_id is unreachable, leaving the frame
--- unattributable and silence the only remaining option.
+-- nothing is stored, and every non-canonical member is read rather than
+-- interpreted. 'decodeSalvage' is the decoder's well-formedness pass, so EVERY
+-- member of the non-canonical class is correlated wherever the id survives — a
+-- tag anywhere (looked through at every step, the whole frame included), a
+-- non-minimal or indefinite request_id, keys out of order or duplicated. Until the
+-- 0.8.3.23 sweep only a tag was looked through and everything else answered
+-- uncorrelated. 'Nothing' when the bytes do not decode at all: §4.11's best-effort
+-- uncorrelated frame.
 salvageRequestId :: ByteString -> Maybe Text
-salvageRequestId payload = case decodeAllowTags payload of
+salvageRequestId payload = case decodeSalvage payload of
   Left _ -> Nothing
   Right v -> do
     root <- mapGet v "root"
@@ -115,19 +116,18 @@ data FramingRefusal
 -- resolution integrity (mis-keyed)     400 hash_mismatch          (§5.2a, §1.8)
 -- carried hash format not computed     400 unsupported_content_hash_format (§1.2,
 --                                                                 0.8.3.8\/.12)
+-- decodes, not canonical ECF           400 non_canonical_ecf      (§4.7, §1.11 —
+--                                                                 the CLASS, 0.8.2.27)
 -- framing \/ never becomes an Envelope  400 invalid_request        (§4.7, §4.11)
 -- root neither EXECUTE nor RESPONSE    400 invalid_request        (§3.3, N12\/N17 —
 --                                                                 in dispatch, not here)
 -- @
 --
--- The CBOR tag-policy arm keeps @non_canonical_ecf@ and that is deliberate. §4.11
--- rules that code non-conformant "on the framing arm" and gives its reason in the
--- same sentence: @ENTITY-CBOR-ENCODING@ §5.4 "defines that code for CBOR
--- tag-policy violations specifically", which that document still MUSTs at decode
--- time. §6.3 disjoins the two by CAUSE — a tag in a DATA-FIELD position is the
--- policy violation; bytes that never become an Envelope are the framing arm — so
--- there is no conflict of MUSTs to reconcile, and this branch keeps the behaviour
--- the @tag_reject@ vectors were written against.
+-- The three 400 codes partition the input by the remedy each selects (§4.7):
+-- malformed frame → invalid_request; decodes but not canonical → non_canonical_ecf;
+-- canonical but its claim about the content is false → hash_mismatch. This comment
+-- used to scope non_canonical_ecf to "tag-policy violations specifically" — the
+-- reading 0.8.2.27 retired — and every other member answered invalid_request.
 preAdmissionRefusal :: Either FramingRefusal CodecError -> (Int, Text)
 preAdmissionRefusal (Left FrameTooLarge) = (413, "payload_too_large")
 preAdmissionRefusal (Left FrameTruncated) = (400, "invalid_request")
@@ -136,7 +136,18 @@ preAdmissionRefusal (Right e) = case e of
   -- §1.2 (0.8.3.8/.12): a content_hash naming a format this peer does not compute
   -- is a CODE IN AN ADDRESS, refused with the table's unsupported code.
   UnsupportedHashFormat _ -> (400, "unsupported_content_hash_format")
+  -- §4.7 / §1.11 (0.8.2.27): non_canonical_ecf names a CLASS — bytes that DO decode
+  -- as CBOR and are not canonical ECF. Every member takes it: a tag at any position,
+  -- a non-minimal integer or length, an indefinite length, keys out of order, a
+  -- duplicate key, a non-shortest or non-Rule-4a float, a simple value ECF does not
+  -- have. Until the 0.8.3.23 sweep only the tag did and the rest answered
+  -- invalid_request (R-x). 'decode' guarantees these three constructors never
+  -- describe bytes that fail to decode.
   TagRejected _ -> (400, "non_canonical_ecf")
+  NonCanonicalEcf _ -> (400, "non_canonical_ecf")
+  DuplicateKey _ -> (400, "non_canonical_ecf")
+  -- Does not decode (Truncated, Malformed, TrailingBytes), or decodes into no
+  -- Envelope: §4.11's framing arm.
   _ -> (400, "invalid_request")
 
 frameOfEnvelope :: Envelope -> ByteString

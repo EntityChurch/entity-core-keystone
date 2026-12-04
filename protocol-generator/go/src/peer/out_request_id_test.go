@@ -36,3 +36,35 @@ func TestOutRequestIDsAreDistinctUnderConcurrency(t *testing.T) {
 		t.Fatalf("%d distinct request_ids from %d allocations — two concurrent calls shared one", len(seen), goroutines*each)
 	}
 }
+
+// The same property on the DIALER (ClientConnection.Execute, which the smoke's
+// 8-way demux calls concurrently). F92 fixed the peer's own allocator and left this
+// one a plain `reqCounter++`: a duplicated id replaced the first caller's pending
+// channel and that Execute waited forever — run-s3 hung roughly once in 300 runs at
+// the pre-sweep tip. PLANT C2: put back the plain int and `++` (probabilistic, as C1).
+func TestClientRequestIDsAreDistinctUnderConcurrency(t *testing.T) {
+	cc := &ClientConnection{}
+	const goroutines, each = 64, 500
+	var mu sync.Mutex
+	seen := make(map[string]bool, goroutines*each)
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]string, 0, each)
+			for i := 0; i < each; i++ {
+				local = append(local, cc.nextRequestID())
+			}
+			mu.Lock()
+			for _, id := range local {
+				seen[id] = true
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(seen) != goroutines*each {
+		t.Fatalf("%d distinct request_ids from %d allocations — two concurrent Executes shared one", len(seen), goroutines*each)
+	}
+}

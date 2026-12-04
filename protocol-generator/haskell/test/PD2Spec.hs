@@ -114,7 +114,7 @@ spec = describe "§1.4 PD-2 outbound sub-dispatch gate" $ do
       gate inc mcred op =
         checkOutboundSubDispatch
           localPeer targetPeer "system/validate/echo" op 0 never
-          (resolve inc) inc handlerGrant echoResource mcred []
+          (resolve inc) inc handlerGrant echoResource mcred
 
   describe "§1.4: a MULTI-SIGNATURE root never relaxes Dimension 4" $ do
     -- The quorum the local peer IS a member of. The oracle cannot build this

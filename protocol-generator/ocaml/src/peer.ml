@@ -252,8 +252,9 @@ let text_array (params : Model.entity) (key : string) =
 
 (* [allocated_hash_type] — §1.5's hash_type registry allocates 0x00 and 0x01 and
    nothing else (0.8.3.16, R-m of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19). This peer
-   implements both for Ed25519 (0x01 by the R-i carve-out). A peer_id's code is its
-   key_type AND its hash_type: any other hash_type is 400 unsupported_key_type. *)
+   uses it ONLY to decide whether a pair DECLARES a digest length (§1.2); which pair
+   is a peer-id is [Capability.is_canonical_peer_id]'s question (one form per
+   key_type, 0.8.3.21) -- any other form is 400 unsupported_key_type. *)
 let allocated_hash_type (h : int) : bool = h = 0x00 || h = 0x01
 
 (* A peer_id DECODES when its Base58 body and both varints parse (§1.5), AND its
@@ -294,10 +295,16 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
         match params_of exec with
         | None -> err 400 "invalid_request" ~message:"hello: params absent"
         | Some params ->
-            (* (4) STRUCTURE — 400 invalid_request: `protocols` absent, empty or not a
-               text array; hash_formats/key_types present but not a text array;
-               `peer_id` or `nonce` absent; a `peer_id` that does not decode. This
-               peer authors and accepts only the floor format (§4.5a). *)
+            (* (4) STRUCTURE — 400 invalid_request. §3.8's hello declaration DEFINES the
+               membership, at every §2.11 level (0.8.3.22): `protocols` absent, empty
+               or not a text array; an optional list (hash_formats, key_types,
+               compression, encryption) present and not a text array; `peer_id`,
+               `nonce` or `timestamp` absent or not of its type -- `timestamp` is a
+               REQUIRED primitive/uint; a `peer_id` that does not decode. This peer
+               authors and accepts only the floor format (§4.5a).
+               The timestamp's VALUE is never refused -- 0, far-future, any skew
+               (§4.6 Hardening, 0.8.3.22): only its presence and type are structure.
+               Until R-v this step did not look at timestamp at all (absent -> 200). *)
             let protos = text_array params "protocols" in
             let hfs = text_array params "hash_formats" in
             let kts = text_array params "key_types" in
@@ -308,8 +315,11 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
               | `List _ ->
                   if hfs = `Mistyped then Some "hash_formats not a text array"
                   else if kts = `Mistyped then Some "key_types not a text array"
+                  else if text_array params "compression" = `Mistyped then Some "compression not a text array"
+                  else if text_array params "encryption" = `Mistyped then Some "encryption not a text array"
                   else if initiator_peer = None then Some "peer_id absent"
                   else if Model.bytes_field params "nonce" = None then Some "nonce absent"
+                  else if Model.uint_field params "timestamp" = None then Some "timestamp absent or not an unsigned integer"
                   else if Option.bind initiator_peer decode_peer_id = None then Some "peer_id does not decode"
                   else None
             in
@@ -328,8 +338,12 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                 (* (7) key types: the key type the peer_id encodes (§4.5 mutual
                    verifiability, the direction that is NOT the array), then the
                    key_types accept-set (our own key type must be in it).
-                   A peer_id's code is its key_type AND its hash_type (0.8.3.16). *)
-                else if parsed.Peer_id.key_type <> 0x01 || not (allocated_hash_type parsed.Peer_id.hash_type) then
+                   A peer_id's code is its key_type AND its hash_type (0.8.3.16), and a
+                   peer_id in a form §1.5 does not admit -- the SHA-256 form of an
+                   Ed25519 key -- is a key-type fact refused here with the same code
+                   (§1.5 one form per key_type, 0.8.3.21). *)
+                else if parsed.Peer_id.key_type <> 0x01
+                        || not (Capability.is_canonical_peer_id (Option.get initiator_peer)) then
                   err 400 "unsupported_key_type"
                 else if (match kts with `List l -> not (List.mem "ed25519" l) | _ -> false) then
                   err 400 "unsupported_key_type"
@@ -401,29 +415,24 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                       | None -> false)
                   | None -> false
                 in
-                (* §4.6 step 3: identity binding -- the BINDING, not the FORM (§4.6,
-                   0.8.2.29; R-i). [canonical] is what every later comparison and
-                   lookup uses. *)
-                let canonical = Identity.binds_peer_id claimed_peer public_key in
                 if not sig_ok then err 401 "authentication_failed"
-                (* §4.6 step 3's place: a peer_id whose hash_type is unallocated is a
-                   key-type fact, 400 unsupported_key_type, AFTER the signature -- an
-                   unsigned authenticate carrying it is 401 above (0.8.3.16). *)
-                else if not (allocated_hash_type parsed.Peer_id.hash_type) then err 400 "unsupported_key_type"
-                else if canonical = None then err 401 "identity_mismatch"
-                (* hello vs authenticate, compared CANONICALLY: a hello in one
-                   well-formed spelling and an authenticate in another, for the same
-                   key, are one identity. *)
+                (* §4.6 step 3's place: a peer_id whose hash_type is unallocated
+                   (0.8.3.16), or allocated but not its key_type's canonical one (§1.5
+                   one form, 0.8.3.21), is a key-type fact refused 400
+                   unsupported_key_type, AFTER the signature -- never 401
+                   identity_mismatch, never 200. An unsigned authenticate carrying it
+                   is 401 above. *)
+                else if not (Capability.is_canonical_peer_id claimed_peer) then err 400 "unsupported_key_type"
+                (* §4.6 step 3: identity binding, derived and compared in the one form. *)
+                else if not (Identity.binds_peer_id claimed_peer public_key) then err 401 "identity_mismatch"
+                (* hello vs authenticate: one form per identity, so this is byte
+                   equality. The stored remote id is the PRESENTED one, canonical by
+                   construction -- canonicalize-on-acceptance is deleted (0.8.3.21). *)
                 else if (match conn.hello_peer_id with
-                         | Some h -> Identity.binds_peer_id h public_key <> canonical
+                         | Some h -> not (String.equal h claimed_peer)
                          | None -> false) then
                   err 401 "identity_mismatch"
                 else begin
-                  (* Canonicalize on acceptance (§1.5): [hello_peer_id] is read later
-                     as the remote's identity (dispatch-outbound's PD-2 target
-                     fallback), so from here on it is the canonical form. *)
-                  conn.hello_peer_id <- canonical;
-                  let claimed_peer = canonical in
                   (* success: mint the initial capability for the remote (§4.4 /
                      §6.9a). Scope derived from the declared seed policy read from the
                      tree — NOT a hardcoded initialGrants/openGrants fork (§6.9a
@@ -431,8 +440,7 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                      floor (v7.62 §8). *)
                   let remote_peer = Identity.peer_entity_of_pubkey public_key in
                   let grants =
-                    derive_seed_grants t ~remote_peer
-                      ~remote_peer_id:(Option.value ~default:"" claimed_peer)
+                    derive_seed_grants t ~remote_peer ~remote_peer_id:claimed_peer
                   in
                   let token, sgn = mint_token t ~grantee_hash:remote_peer.hash ~grants () in
                   conn.established <- true;
@@ -465,7 +473,9 @@ let resource_target (exec : Model.entity) : string option =
 
 (* §1.4 / §5.4 / CORE-TREE-PATH-FLEX-1: validate a caller-supplied resource
    target before canonicalize. Reject null byte, caller leading slash, ./ ../ and
-   interior empty segments (// ). A single trailing "/" is the listing marker. *)
+   interior empty segments (// ). A single trailing "/" is the listing marker.
+   And §5.4 validate_absolute_path's 0.8.3.21 arm: an absolute target whose first
+   segment decodes as a peer-id in a form §1.5 does not admit names no peer. *)
 let path_flex_ok (target : string) : bool =
   if String.contains target '\000' then false
   else
@@ -474,7 +484,10 @@ let path_flex_ok (target : string) : bool =
     let segs0 = String.split_on_char '/' target in
     let abs_ok, body =
       if Capability.starts_with ~prefix:"/" target then
-        (match segs0 with "" :: first :: _ -> (Capability.is_peer_id first, List.tl segs0) | _ -> (false, segs0))
+        (match segs0 with
+         | "" :: first :: _ ->
+             (Capability.is_peer_id first && not (Capability.non_canonical_peer_segment target), List.tl segs0)
+         | _ -> (false, segs0))
       else (true, segs0)
     in
     if not abs_ok then false
@@ -797,10 +810,44 @@ let tree_handler (t : t) ~(caller_cap : Model.entity option) ~(pattern : string)
 
 let is_zero_hash (h : string) : bool = String.for_all (fun c -> c = '\000') h
 
+(* [mint_peers_refusal grants] is §3.6 rule 1 at mint (`configure`, `request`,
+   `delegate`; 0.8.3.21): a `peers` value that is neither "*" nor a peer-id is
+   refused -- 400 invalid_request when it does not decode as a peer-id (or is not a
+   text string at all), 400 unsupported_key_type when it decodes in a form §1.5 does
+   not admit. Stored policy and minted capabilities therefore carry only peer-ids.
+   [None]: nothing to refuse. *)
+let mint_peers_refusal (grants : Cbor.t list) : outcome option =
+  let value = function
+    | Cbor.Text "*" -> None
+    | Cbor.Text v when Capability.is_canonical_peer_id v -> None
+    | Cbor.Text v -> (
+        match Peer_id.parse v with
+        | exception _ -> Some (err 400 "invalid_request" ~message:("peers: " ^ v))
+        | _ -> Some (err 400 "unsupported_key_type" ~message:("peers: " ^ v)))
+    | _ -> Some (err 400 "invalid_request" ~message:"peers: not a text value")
+  in
+  let side scope key =
+    match Model.map_get scope key with
+    | None -> None
+    | Some (Cbor.Array l) -> List.find_map value l
+    | Some _ -> Some (err 400 "invalid_request" ~message:("peers." ^ key ^ ": not an array"))
+  in
+  List.find_map
+    (fun g ->
+      match Model.map_get g "peers" with
+      | None -> None
+      | Some sc -> ( match side sc "include" with Some o -> Some o | None -> side sc "exclude"))
+    grants
+
 (* mint a token for [grantee_hash], bounded as a subset of the caller's
-   authenticated cap (§6.2 subset-validation), returning the grant result. *)
+   authenticated cap (§6.2 subset-validation), returning the grant result. It is the
+   one mint path of `request` and `delegate`, so §3.6 rule 1's `peers` refusal sits
+   here, BEFORE the subset check: a minted capability carries only peer-ids. *)
 let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : Cbor.t list)
     ?(req_ttl_ms : int64 option) ~(grantee_hash : string) ?parent () : outcome =
+  match mint_peers_refusal req_grants with
+  | Some refusal -> refusal
+  | None ->
   let bounded =
     match caller_cap with
     | None -> false
@@ -899,12 +946,19 @@ let capability_handler (t : t) (exec : Model.entity) ~(caller_cap : Model.entity
       | Some pp ->
           let is_hex = String.length pp = 66 && String.for_all (fun c ->
             (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) pp in
-          (* v7.65 rule 3 lazy-canon: a full Base58 peer_id for an unknown peer is
-             accepted (pending canonicalization). Partial prefixes are still rejected. *)
+          (* A full Base58 peer_id is accepted as the pattern; partial prefixes are
+             rejected. UNSURE, left as the go vanguard left it: a SHA-256-form
+             string still passes here -- it is not a `peers` value and §1.5 names no
+             code for it -- and it can no longer match anything, because the seed
+             lookup keys on the presented remote id, which is canonical. *)
           if not (String.equal pp "default" || is_hex || Capability.is_peer_id pp) then
             err 400 "invalid_peer_pattern" ~message:pp
           else (
             match params with
+            (* §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and
+               stored policy carries only peer-ids. *)
+            | Some p when mint_peers_refusal (req_grants_of (Some p)) <> None ->
+                Option.get (mint_peers_refusal (req_grants_of (Some p)))
             | Some p ->
                 Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp) p;
                 ok Wire.empty_params
@@ -1437,7 +1491,21 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            a remedy that does not exist." §6.5 step 3 calls it "a gate, not an ordering
            preference" and §1.4 makes the downstream permission check unreachable here. *)
         let addr_path = Capability.canonicalize ~local_peer:t.local_peer (Capability.normalize_uri uri) in
-        if not (String.equal (Capability.extract_peer ~local_peer:t.local_peer addr_path) t.local_peer) then
+        (* §1.4 dispatch_path: "if validate_absolute_path(canonical) is error: return
+           error(400, "invalid_path")" -- the WHOLE validator, consumed (0.8.2.20).
+           Its 0.8.3.21 arm refuses a first segment in a form §1.5 does not admit,
+           which would otherwise read as a foreign namespace (invalid_request); and
+           a first segment that is not a peer-id at all ("/foo/...", NEVER_MATCH)
+           used to fall through as LOCAL and reach handler resolution.
+
+           ORDER (cohort reconciliation, 2026-10-02): §6.5's chain is verify_request ->
+           dispatch_path -> peer_id check -> resolution, so the invalid_path refusal is
+           taken AFTER the verdict -- an unauthenticated request keeps its 401. Only the
+           §4.7 foreign-namespace gate runs before authentication, and only on a path
+           that validates (a malformed path is not a foreign namespace). PLANT R1 (the
+           refusal moved back above verify_request) -> the "R1 unauthenticated" rows. *)
+        let path_valid = Capability.validate_absolute_path addr_path in
+        if path_valid && not (String.equal (Capability.extract_peer ~local_peer:t.local_peer addr_path) t.local_peer) then
           err 400 "invalid_request" ~message:"not local peer"
         else
         match Capability.verify_request ~local_peer:t.local_peer ~store:t.store env with
@@ -1445,6 +1513,8 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
         | Capability.Req_authz_deny -> err 403 "capability_denied"
         | Capability.Req_chain_too_deep -> err 400 "chain_depth_exceeded"
+        | Capability.Req_allow when not path_valid ->
+            err 400 "invalid_path" ~message:"dispatch path fails validate_absolute_path"
         | Capability.Req_allow -> (
             (* The §1.4 address gate that used to sit here has moved ABOVE the verdict —
                §4.7 0.8.2.6 orders it before authentication. Reaching this arm at all now
@@ -1468,7 +1538,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                         | Some p -> p
                         | None -> t.local_peer
                       in
-                      match Capability.check_permission ~local_peer:t.local_peer ~granter_peer ~store:t.store exec cap ~handler_pattern:pattern with
+                      match Capability.check_permission ~local_peer:t.local_peer ~granter_peer exec cap ~handler_pattern:pattern with
                       | Capability.Deny -> err 403 "capability_denied"
                       | Capability.Allow -> (
                           (* §6.5 (0.8.3.13): "The handler grant is validated AFTER

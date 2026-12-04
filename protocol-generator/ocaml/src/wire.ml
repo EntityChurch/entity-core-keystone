@@ -133,23 +133,22 @@ let envelope_of_frame (payload : string) : Model.envelope =
      root neither EXECUTE nor
        EXECUTE_RESPONSE                  400 invalid_request        (§3.3, §4.11 -- in
                                                                     dispatch, not here)
+     bytes that decode, not canonical    400 non_canonical_ecf      (§1.11, §4.7, §4.11;
+                                                                    ENTITY-CBOR-ENCODING §9.2)
 
-   The CBOR tag-policy arm keeps [non_canonical_ecf] and that is deliberate. §4.11
-   rules the code non-conformant "on the framing arm" and gives its reason in the
-   same sentence: ENTITY-CBOR-ENCODING §5.4 "defines that code for CBOR tag-policy
-   violations specifically", which that document still MUSTs at decode time. The
-   two texts are compatible only if the tag case is not read as part of the framing
-   arm, even though §4.11's row says "non-canonical CBOR" and a tagged frame is
-   literally that. Reported as an ambiguity rather than resolved here; this branch
-   takes the reading that keeps BOTH MUSTs satisfiable and preserves the behaviour
-   the tag_reject vectors were written against. *)
+   THE NON-CANONICAL ROW IS A CLASS (§4.7, 0.8.2.27), mapped here by CLASS and not by
+   member: a tag at any position ([Cbor.Tag_rejected]) and every other member
+   ([Cbor.Non_canonical]) take the one code, because they take the one remedy --
+   re-encode. Until R-x (0.8.3.23 sweep) only the tag reached it, read as "§5.4
+   defines that code for tag-policy violations specifically"; §4.7 retired that
+   reading at 0.8.2.27 and the frame-position scope was widened at 0.8.3.23. *)
 let pre_admission_refusal (e : exn) : int * string =
   match e with
   | Frame_too_large -> (413, "payload_too_large")
   | Model.Hash_mismatch _ -> (400, "hash_mismatch")
   (* §1.2 (0.8.3.8/.12): a format code in an address this peer does not support. *)
   | Model.Unsupported_hash_format _ -> (400, "unsupported_content_hash_format")
-  | Cbor.Tag_rejected -> (400, "non_canonical_ecf")
+  | Cbor.Tag_rejected | Cbor.Non_canonical _ -> (400, "non_canonical_ecf")
   | _ -> (400, "invalid_request")
 
 (* [is_framing_refusal exn] reports whether a [read_frame] failure is a REFUSAL
@@ -160,18 +159,21 @@ let is_framing_refusal (e : exn) : bool =
   match e with Frame_too_large | Truncated_frame -> true | _ -> false
 
 (* [salvage_request_id payload] recovers ONLY the [request_id] from a frame the
-   strict decoder rejected, so the rejection can be delivered as a CORRELATED
-   response rather than as the uncorrelated best-effort frame §4.11 falls back to.
+   decoder rejected, so the rejection can be delivered as a CORRELATED response
+   rather than as the uncorrelated best-effort frame §4.11 falls back to.
 
    The frame stays rejected. Nothing else is read out of it: no entity is built,
-   nothing is stored, and the offending tag is discarded rather than interpreted.
-   The envelope and entity-wrapper shapes are fixed maps with no legal tag
-   position (§6.3), so a frame whose only defect is a tag inside some entity's
-   [data] still has a structurally sound root — which is exactly the case this
-   recovers. Returns [None] when even the request_id is unreachable; the caller
-   then emits the UNCORRELATED best-effort frame §4.11 prescribes, NOT silence. *)
+   nothing is stored, and no tag is interpreted. It reads through
+   [Cbor.decode_liberal], which accepts every member of the non-canonical class --
+   a tag at ANY position (the whole frame, the envelope, the request_id itself), a
+   non-minimal head, an indefinite length, out-of-order or duplicate keys -- so the
+   id survives wherever the defect sits (§4.11: "correlated by request_id where the
+   id is available"). Until R-x it looked through tags only, so a tag wrapping the
+   whole frame or a non-minimal request_id answered uncorrelated. Returns [None]
+   when the bytes do not decode at all; the caller then emits the UNCORRELATED
+   best-effort frame §4.11 prescribes, NOT silence. *)
 let salvage_request_id (payload : string) : string option =
-  match Cbor.decode ~keep_tags:true payload with
+  match Cbor.decode_liberal payload with
   | exception _ -> None
   | c -> (
       match Model.map_get c "root" with

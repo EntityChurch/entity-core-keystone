@@ -184,13 +184,3 @@ let listing (t : t) ~(prefix : string) : (string * string option * bool) list =
       t.tree);
   Hashtbl.fold (fun seg (h, c) acc -> (seg, !h, !c) :: acc) acc []
   |> List.sort (fun (a, _, _) (b, _, _) -> String.compare a b)
-
-(* Every [system/peer] in the content store -- the public keys this peer has on hand.
-   A scan: the store keeps no type index, and the one caller is the resolution of a
-   SHA-256-form peer-id ([Capability.canonical_peer_id], §5.2 resolve_peer_scope),
-   which is rare. Under the lock for the same reason [listing] iterates under it. *)
-let peer_entities (t : t) : Model.entity list =
-  with_lock t (fun () ->
-    Hashtbl.fold
-      (fun _ (e : Model.entity) acc -> if String.equal e.Model.typ "system/peer" then e :: acc else acc)
-      t.content [])

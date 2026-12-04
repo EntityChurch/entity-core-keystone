@@ -77,7 +77,10 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # 0.8.2.22) move the §5.4 sentinel onto the attenuation path — `scopeSubset` now
 # calls the GUARDED wrapper — without re-deriving the T5a surface. `matchesSeg` is
 # untouched, so its five rfl-level arm-characterization lemmas still hold.
-PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=41
+# 41 → 44 on 2026-10-02: `attenuationSubset_{iff,trans,refl}` — §5.5a constraint
+# retention + allowance containment (0.8.3.23) joined `grantSubset`, and T5a
+# (`grantSubset_trans` → `isAttenuated_trans`) now carries it through the chain.
+PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=44
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {
   echo "run-s2: ERROR EntityCoreProofs failed to build" >&2; cat "$proof_log" >&2; rm -f "$proof_log"; exit 1; }

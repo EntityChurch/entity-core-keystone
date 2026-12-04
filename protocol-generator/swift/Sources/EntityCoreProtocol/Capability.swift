@@ -162,7 +162,18 @@ public enum Capability {
         guard path.hasPrefix("/") else { return false }
         let segs = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard let first = segs.first else { return false }
-        return isPeerID(String(first))
+        return isPeerID(String(first)) && !nonCanonicalPeerSegment(path)
+    }
+
+    /// `validate_absolute_path`'s 0.8.3.21 arm (§5.4): an absolute path whose first
+    /// segment DECODES as a peer-id in a form §1.5 does not admit names no peer, and the
+    /// path is invalid — 400 `invalid_path` at every call site (`pathFlexOK`, dispatch).
+    /// A first segment that does not decode at all keeps its existing disposition.
+    static func nonCanonicalPeerSegment(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let first = String(path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).first ?? "")
+        guard (try? PeerID.parse(first)) != nil else { return false }
+        return !isCanonicalPeerID(first)
     }
 
     // MARK: §5.2 matches_scope (typed by scope kind — 0.8.1, F40)
@@ -171,15 +182,28 @@ public enum Capability {
     public struct Scope: Sendable {
         public let include: [String]
         public let exclude: [String]
-        public init(include: [String], exclude: [String] = []) {
-            self.include = include; self.exclude = exclude
+        /// False when the received scope carried something `from` could not keep: a
+        /// non-map scope, an `include`/`exclude` that is not an array, or a non-text
+        /// entry (dropped by `compactMap`). Read by `peersScopeReadable` (§3.6 rule 2,
+        /// 0.8.3.21), where a dropped exclude entry would otherwise carve out nothing.
+        public let wellFormed: Bool
+        public init(include: [String], exclude: [String] = [], wellFormed: Bool = true) {
+            self.include = include; self.exclude = exclude; self.wellFormed = wellFormed
         }
         /// Read a scope off a CBORValue map `{include:[...], exclude?:[...]}`.
         public static func from(_ v: CBORValue?) -> Scope {
             guard let v else { return Scope(include: []) }
-            let inc = (v.arrayAt("include") ?? []).compactMap { $0.textValue }
-            let exc = (v.arrayAt("exclude") ?? []).compactMap { $0.textValue }
-            return Scope(include: inc, exclude: exc)
+            guard case .map = v else { return Scope(include: [], wellFormed: false) }
+            var ok = true
+            func texts(_ key: String) -> [String] {
+                guard let raw = v.mapValue(key) else { return [] }
+                guard let arr = raw.arrayValue else { ok = false; return [] }
+                let t = arr.compactMap { $0.textValue }
+                if t.count != arr.count { ok = false }
+                return t
+            }
+            let inc = texts("include"), exc = texts("exclude")
+            return Scope(include: inc, exclude: exc, wellFormed: ok)
         }
     }
 
@@ -245,15 +269,41 @@ public enum Capability {
         public let peers: Scope?               // absent ⇒ local peer only
         public let constraints: [(key: CBORValue, value: CBORValue)]
         public let allowances: [(key: CBORValue, value: CBORValue)]
+        /// `constraints` and `allowances` are each absent or a map (§5.6 `grant_subset`:
+        /// "Reject non-map values defensively"). A present non-map used to read as `{}` —
+        /// `mapPairs ?? []` — which is the fail-open reading on whichever side is ITERATED:
+        /// a parent whose `constraints` was `"x"` imposed nothing on its child, and a child
+        /// whose `allowances` was `"x"` claimed nothing to check (driven: allow at the chain
+        /// walk, 200 at the `request` mint check). Asked by `grantSubset` only; dispatch
+        /// does not read either field.
+        public let extrasWellTyped: Bool
+
+        /// ILL-TYPED IN ANY DIMENSION FAILS CLOSED (M1 cohort reconciliation, 2026-10-02).
+        /// A received grant whose `handlers`, `operations`, `resources` or `peers` scope is
+        /// not a map, has an `include`/`exclude` that is not an array, or holds a non-text
+        /// entry satisfies NO dispatch — every authorization site asks this first and
+        /// `continue`s. `Scope.from` reads such a scope by dropping what it cannot keep,
+        /// which NARROWS an include but WIDENS through an exclude: `exclude: [7]` used to
+        /// exclude nobody and `include: ["*", 7]` read as `*` (driven: ALLOW at all four
+        /// sites). The text says it for `peers` only (§3.6 rule 2); the other three
+        /// dimensions are a fail-closed extension the cohort reports as a spec gap. A
+        /// signed capability is never repaired.
+        public var wellFormed: Bool {
+            handlers.wellFormed && resources.wellFormed && operations.wellFormed && (peers?.wellFormed ?? true)
+        }
 
         public static func from(_ v: CBORValue) -> GrantEntry {
-            GrantEntry(
+            // A present `null` is read as absent (§5.5a's `or {}`; cohort rule 2026-10-02).
+            let absentIfNull: (CBORValue?) -> CBORValue? = { if case .null? = $0 { return nil }; return $0 }
+            let c = absentIfNull(v.mapValue("constraints")), a = absentIfNull(v.mapValue("allowances"))
+            return GrantEntry(
                 handlers: Scope.from(v.mapValue("handlers")),
                 resources: Scope.from(v.mapValue("resources")),
                 operations: Scope.from(v.mapValue("operations")),
                 peers: v.mapValue("peers").map { Scope.from($0) },
-                constraints: v.mapValue("constraints")?.mapPairs ?? [],
-                allowances: v.mapValue("allowances")?.mapPairs ?? [])
+                constraints: c?.mapPairs ?? [],
+                allowances: a?.mapPairs ?? [],
+                extrasWellTyped: (c == nil || c?.mapPairs != nil) && (a == nil || a?.mapPairs != nil))
         }
     }
 
@@ -270,16 +320,18 @@ public enum Capability {
     public static func checkPermission(
         operation: String, handlerPattern: String, targetPeer: String,
         resourceTarget: ResourceTarget?, grants: [GrantEntry],
-        localPeerID: String, granterFrame: String, canonicalPeer: PeerCanonicalizer
+        localPeerID: String, granterFrame: String
     ) -> Bool {
         for g in grants {
+            if !g.wellFormed { continue }   // ill-typed in any dimension: satisfies nothing
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
-            // §5.2 resolve_peer_scope (0.8.2.29, R-g) before the literal match; an
-            // unresolvable exclude skips this grant (another may still authorize). The
-            // target is canonicalized too (0.8.3.20, R-T); an unresolvable one skips it.
+            // §5.2 (0.8.3.21): peers_scope_readable, then is_canonical_peer_id(target),
+            // then the literal id-scope match. A scope holding a value that is not a
+            // peer-id, or a target that is not one, skips this grant (another may still
+            // authorize). No key lookup: one form per identity.
             let peersScope = g.peers ?? Scope(include: [localPeerID])
-            if !peersMatch(targetPeer, peersScope, localPeerID: localPeerID, canonical: canonicalPeer) { continue }
+            if !peersMatch(targetPeer, peersScope, localPeerID: localPeerID) { continue }
             if let rt = resourceTarget {
                 if !checkResourceScope(rt, g.resources, localPeerID: localPeerID, granterFrame: granterFrame) { continue }
             }
@@ -451,6 +503,7 @@ public enum Capability {
     ) -> Bool {
         let canonicalPath = canonicalize(path, frame: localPeerID)
         for g in grants {
+            if !g.wellFormed { continue }   // ill-typed in any dimension: satisfies nothing
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
             if !matchesScope(canonicalPath, g.resources, frame: localPeerID, kind: .path) { continue }
@@ -837,6 +890,9 @@ public enum Capability {
         let cp = child.peers ?? Scope(include: [localPeerID])
         let pp = parent.peers ?? Scope(include: [localPeerID])
         if !scopeSubset(cp, pp, childFrame: localPeerID, parentFrame: localPeerID, kind: .id) { return false }
+        // Constraints and allowances default to {} and MUST be maps: a present non-map on
+        // EITHER side fails the link, never reads as empty (§5.6, 0.8.3.23).
+        if !child.extrasWellTyped || !parent.extrasWellTyped { return false }
         // Constraint key retention + byte equality.
         for (k, v) in parent.constraints {
             guard let cv = child.constraints.first(where: { cborEqual($0.key, k) })?.value, cborEqual(cv, v) else { return false }
@@ -869,7 +925,15 @@ public enum Capability {
     /// On the PATH arm each side canonicalizes against ITS OWN granter frame (§5.5a). The
     /// ID arm takes no frame at all: an id pattern is a literal, and there is nothing to
     /// canonicalize it against.
+    ///
+    /// AN ILL-TYPED SCOPE ON EITHER SIDE FAILS THE LINK (M1 cohort rule, 2026-10-02; go and
+    /// ocaml the same). `Scope.from` drops what it cannot keep, and a dropped parent EXCLUDE
+    /// carves out nothing — so a parent `exclude: "delete"` used to admit a child
+    /// `include: ["*"]` as a subset, fail-open across a delegation chain (driven: `.allow`
+    /// in all four dimensions, at the chain walk and at the §6.2 mint check, both sides).
+    /// Neither side is compared if it cannot be read. `AttenuationTests` is the gate.
     static func scopeSubset(_ child: Scope, _ parent: Scope, childFrame: String, parentFrame: String, kind: ScopeKind) -> Bool {
+        guard child.wellFormed && parent.wellFormed else { return false }
         if kind == .id {
             for cp in child.include {
                 if !parent.include.contains(where: { matchesIDPattern(cp, $0) }) { return false }
@@ -1026,7 +1090,9 @@ public enum Capability {
         // The credential's own `peers` scope is what Dimension 4 relaxes TO. Absent
         // means the granter — the target peer — which is the ordinary reentry shape:
         // "you may dispatch back to me."
-        guard let g = grants(of: cred).first else { return nil }
+        // An ill-typed credential grant relaxes nothing (the reconciliation's fail-closed
+        // rule; its `peers` scope alone was already refused by `peersScopeReadable`).
+        guard let g = grants(of: cred).first, g.wellFormed else { return nil }
         return g.peers ?? Scope(include: [targetPeerID])
     }
 
@@ -1067,8 +1133,7 @@ public enum Capability {
         localPeerID: String, targetPeerID: String, handlerPattern: String, operation: String,
         handlerGrant: Entity, resource: ResourceTarget, cred: Entity?,
         included: [HashKey: Entity], now: UInt64, resolve: Resolver,
-        granterPeerID: (Entity) -> String?, isRevoked: (Entity) -> Bool,
-        canonicalPeer: PeerCanonicalizer
+        granterPeerID: (Entity) -> String?, isRevoked: (Entity) -> Bool
     ) -> Bool {
         // Computed FIRST and consulted LAST, so no credential can stand in for 1-3.
         let relaxTo: Scope? = cred.flatMap {
@@ -1077,6 +1142,7 @@ public enum Capability {
                                         granterPeerID: granterPeerID, isRevoked: isRevoked)
         }
         for g in grants(of: handlerGrant) {
+            guard g.wellFormed else { continue }   // ill-typed in any dimension: satisfies nothing
             guard matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) else { continue }
             guard matchesScope(operation, g.operations, frame: localPeerID, kind: .id) else { continue }
             guard checkResourceScope(resource, g.resources, localPeerID: localPeerID,
@@ -1085,13 +1151,12 @@ public enum Capability {
             // {include: [local_peer_id]}, so a foreign target fails unless this grant
             // names it or a target-minted credential relaxes it.
             //
-            // R-g (§5.2, 0.8.2.29): BOTH `peers` matchers here resolve first — the
-            // grant's own scope and the credential's relaxation alike. A relaxation
-            // whose exclude cannot be resolved relaxes nothing. R-T (0.8.3.20): both
-            // canonicalize the TARGET as well, inside `peersMatch`.
+            // Every `peers` matcher runs the same three §5.2 steps (0.8.3.21) — the
+            // grant's own scope and the credential's relaxation alike. A null relaxation
+            // relaxes nothing; an unreadable one relaxes nothing either.
             let peers = g.peers ?? Scope(include: [localPeerID])
-            if peersMatch(targetPeerID, peers, localPeerID: localPeerID, canonical: canonicalPeer) { return true }
-            if let r = relaxTo, peersMatch(targetPeerID, r, localPeerID: localPeerID, canonical: canonicalPeer) { return true }
+            if peersMatch(targetPeerID, peers, localPeerID: localPeerID) { return true }
+            if let r = relaxTo, peersMatch(targetPeerID, r, localPeerID: localPeerID) { return true }
         }
         return false
     }

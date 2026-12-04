@@ -263,6 +263,45 @@ theorem scopeSubset_trans (kind : ScopeKind) (hid : IdPatternTrans)
 
 #print axioms scopeSubset_trans
 
+/-- `attenuationSubset` unfolded: all four fields are maps, parent constraints ⊆ child
+constraints and child allowances ⊆ parent allowances (as `(key, value)` byte pairs). -/
+theorem attenuationSubset_iff (c p : Grant) :
+    attenuationSubset c p = true ↔
+      ∃ cc pc ca pa, c.constraints = some cc ∧ p.constraints = some pc ∧
+        c.allowances = some ca ∧ p.allowances = some pa ∧
+        (∀ kv ∈ pc, kv ∈ cc) ∧ (∀ kv ∈ ca, kv ∈ pa) := by
+  obtain ⟨_, _, _, _, _, ccs, cas⟩ := c
+  obtain ⟨_, _, _, _, _, pcs, pas⟩ := p
+  cases ccs <;> cases pcs <;> cases cas <;> cases pas <;>
+    simp [attenuationSubset, List.all_eq_true]
+
+/-- §5.5a constraint retention + allowance containment composes: constraints flow
+DOWN (C's ⊆ B's ⊆ A's) and allowances flow UP (A's ⊆ B's ⊆ C's), both by membership
+transitivity; a non-map anywhere already refused one of the two edges. -/
+theorem attenuationSubset_trans (A B C : Grant)
+    (h1 : attenuationSubset A B = true) (h2 : attenuationSubset B C = true) :
+    attenuationSubset A C = true := by
+  rw [attenuationSubset_iff] at h1 h2 ⊢
+  obtain ⟨ac, bc, aa, ba, h1ac, h1bc, h1aa, h1ba, h1c, h1a⟩ := h1
+  obtain ⟨bc', cc, ba', ca, h2bc, h2cc, h2ba, h2ca, h2c, h2a⟩ := h2
+  rw [h1bc] at h2bc; cases h2bc
+  rw [h1ba] at h2ba; cases h2ba
+  exact ⟨ac, cc, aa, ca, h1ac, h2cc, h1aa, h2ca,
+    fun kv hk => h1c kv (h2c kv hk), fun kv hk => h2a kv (h1a kv hk)⟩
+
+/-- A grant whose two fields are maps is its own attenuation (`none` = not a map). -/
+theorem attenuationSubset_refl (g : Grant)
+    (hc : g.constraints.isSome = true) (ha : g.allowances.isSome = true) :
+    attenuationSubset g g = true := by
+  rw [attenuationSubset_iff]
+  obtain ⟨cs, hcs⟩ := Option.isSome_iff_exists.mp hc
+  obtain ⟨as, has⟩ := Option.isSome_iff_exists.mp ha
+  exact ⟨cs, cs, as, as, hcs, hcs, has, has, fun _ h => h, fun _ h => h⟩
+
+#print axioms attenuationSubset_iff
+#print axioms attenuationSubset_trans
+#print axioms attenuationSubset_refl
+
 /-- §5.6 grant subset composes: each of the four dimensions composes via
 `scopeSubset_trans`, the middle frame `fB` shared.
 
@@ -279,12 +318,13 @@ theorem grantSubset_trans (hid : IdPatternTrans) (lp fA fB fC : String) (A B C :
     grantSubset lp fA fC A C = true := by
   unfold grantSubset at h1 h2 ⊢
   simp only [Bool.and_eq_true] at h1 h2 ⊢
-  obtain ⟨⟨⟨h1h, h1o⟩, h1r⟩, h1p⟩ := h1
-  obtain ⟨⟨⟨h2h, h2o⟩, h2r⟩, h2p⟩ := h2
-  exact ⟨⟨⟨scopeSubset_trans .path hid lp lp lp _ _ _ h1h h2h,
+  obtain ⟨⟨⟨⟨⟨⟨h1wa, _⟩, h1h⟩, h1o⟩, h1r⟩, h1p⟩, h1c⟩ := h1
+  obtain ⟨⟨⟨⟨⟨⟨_, h2wc⟩, h2h⟩, h2o⟩, h2r⟩, h2p⟩, h2c⟩ := h2
+  exact ⟨⟨⟨⟨⟨⟨h1wa, h2wc⟩, scopeSubset_trans .path hid lp lp lp _ _ _ h1h h2h⟩,
            scopeSubset_trans .id hid lp lp lp _ _ _ h1o h2o⟩,
           scopeSubset_trans .path hid fA fB fC _ _ _ h1r h2r⟩,
-         scopeSubset_trans .id hid lp lp lp _ _ _ h1p h2p⟩
+         scopeSubset_trans .id hid lp lp lp _ _ _ h1p h2p⟩,
+        attenuationSubset_trans A B C h1c h2c⟩
 
 /-- **T5a, the entity-level security theorem.** §5.6 attenuation composes along a
 delegation chain: if entity `A` is an attenuation of granter `B` (in frames
@@ -472,10 +512,10 @@ theorem matchesSeg_refl : ∀ x, matchesSeg x x = true := by
 
 /-- **Deny-by-default.** A token carrying no grants can never authorize a request —
 `checkPermission` returns `.deny`. (No grant ⇒ no `.any` witness ⇒ the else branch.) -/
-theorem checkPermission_no_grants_deny (resolve : PeerCanon) (lp gp : String)
+theorem checkPermission_no_grants_deny (lp gp : String)
     (exec token : EntityCore.Model.Entity)
     (hp : String) (h : grantsOfToken token = []) :
-    checkPermission resolve lp gp exec token hp = .deny := by
+    checkPermission lp gp exec token hp = .deny := by
   unfold checkPermission; rw [h]; rfl
 
 /-- **Excludes cannot be bypassed** (path-scope). If a value falls in a scope's exclude
@@ -526,9 +566,14 @@ def scopeMatchable (f : String) (s : Scope) : Prop :=
 
 /-- A grant's two PATH-scope dimensions are matchable. `operations`/`peers` are
 id-scope and the sentinel does not reach them (0.8.2.24, N2/N3), so they are absent
-here by design rather than by omission. -/
+here by design rather than by omission. The grant is also WELL-TYPED: `grantSubset`
+refuses an ill-typed grant on either side (attenuation reconciliation, 2026-10-02),
+so an ill-typed grant is not its own subset either — the same guard-one-layer-up
+reading as the sentinel. Its `constraints`/`allowances` are maps (or absent) for the
+same reason: §5.5a refuses a non-map on either side (0.8.3.23). -/
 def grantMatchable (lp f : String) (g : Grant) : Prop :=
-  scopeMatchable lp g.handlers ∧ scopeMatchable f g.resources
+  scopeMatchable lp g.handlers ∧ scopeMatchable f g.resources ∧ g.wellTyped = true
+    ∧ g.constraints.isSome = true ∧ g.allowances.isSome = true
 
 /-- Every grant a token carries is matchable. -/
 def entityMatchable (lp f : String) (e : EntityCore.Model.Entity) : Prop :=
@@ -561,10 +606,11 @@ theorem grantSubset_refl (hidr : IdPatternRefl) (lp f : String) (g : Grant)
     (hm : grantMatchable lp f g) : grantSubset lp f f g g = true := by
   unfold grantSubset
   simp only [Bool.and_eq_true]
-  exact ⟨⟨⟨scopeSubset_refl .path hidr _ _ (fun _ => hm.1),
+  exact ⟨⟨⟨⟨⟨⟨hm.2.2.1, hm.2.2.1⟩, scopeSubset_refl .path hidr _ _ (fun _ => hm.1)⟩,
            scopeSubset_refl .id hidr _ _ (by intro h; exact ScopeKind.noConfusion h)⟩,
-          scopeSubset_refl .path hidr _ _ (fun _ => hm.2)⟩,
-         scopeSubset_refl .id hidr _ _ (by intro h; exact ScopeKind.noConfusion h)⟩
+          scopeSubset_refl .path hidr _ _ (fun _ => hm.2.1)⟩,
+         scopeSubset_refl .id hidr _ _ (by intro h; exact ScopeKind.noConfusion h)⟩,
+        attenuationSubset_refl g hm.2.2.2.1 hm.2.2.2.2⟩
 
 theorem isAttenuated_refl (hidr : IdPatternRefl) (lp f : String)
     (e : EntityCore.Model.Entity) (hm : entityMatchable lp f e) :

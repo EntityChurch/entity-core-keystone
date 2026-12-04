@@ -21,6 +21,11 @@ type grant = {
   resources : scope;
   operations : scope;
   peers : scope option;
+  (* §5.5a's two domain-specific dimensions, carried RAW: [grant_subset] owns their
+     shape test (MUST be maps) and their byte-equality, so nothing is normalised here.
+     [None] = absent. *)
+  constraints : Cbor.t option;
+  allowances : Cbor.t option;
 }
 
 (* ── parse helpers ────────────────────────────────────────────────────────── *)
@@ -35,16 +40,66 @@ let parse_scope (c : Cbor.t) : scope =
   let excl = match Model.map_get c "exclude" with Some a -> text_list a | None -> [] in
   { incl; excl }
 
+(* A `peers` scope is parsed WITHOUT dropping what it cannot read: §5.2's
+   peers_scope_readable (0.8.3.21) asks that EVERY value be "*" or a peer-id, and a
+   member that is not a text string -- or a side that is present and not an array --
+   is neither. [text_list] would drop it, and a dropped EXCLUDE member is an exclude
+   that carves out nothing: the grant silently WIDER than its author wrote. Such a
+   value is kept as [unreadable_peer], which no peer-id equals, so
+   [peers_scope_readable] refuses the grant. *)
+let unreadable_peer = ""
+
+let parse_peers_scope (c : Cbor.t) : scope =
+  let side key =
+    match Model.map_get c key with
+    | None -> []
+    | Some (Cbor.Array l) -> List.map (function Cbor.Text s -> s | _ -> unreadable_peer) l
+    | Some _ -> [ unreadable_peer ]
+  in
+  { incl = side "include"; excl = side "exclude" }
+
 let parse_grant (c : Cbor.t) : grant =
   let sc key = match Model.map_get c key with Some s -> parse_scope s | None -> { incl = []; excl = [] } in
   { handlers = sc "handlers";
     resources = sc "resources";
     operations = sc "operations";
-    peers = (match Model.map_get c "peers" with Some s -> Some (parse_scope s) | None -> None) }
+    peers = (match Model.map_get c "peers" with Some s -> Some (parse_peers_scope s) | None -> None);
+    constraints = Model.map_get c "constraints";
+    allowances = Model.map_get c "allowances" }
+
+(* ILL-TYPED SCOPES FAIL CLOSED, EVERY DIMENSION (cohort reconciliation R2,
+   2026-10-02). [text_list] reads a non-text member, or a non-array side, as if it were
+   not there -- fail-CLOSED in an include (covers less) and fail-OPEN in an exclude
+   (carves out nothing: {include:["*"], exclude:[7]} on operations admitted every
+   operation). §5.2 refuses such a value only for `peers` (peers_scope_readable); the
+   cohort extends the same disposition to handlers, operations and resources: a
+   received grant with ANY dimension present and not a map, or with an include/exclude
+   present and not an array of text, satisfies NO dispatch. It is dropped here, at the
+   one reader every dispatch site (check_permission, the PD-2 gate and its relaxation,
+   check_path_permission) and the attenuation/mint subset checks go through -- dropping
+   a grant only ever narrows what a token confers. A signed grant is not repaired.
+   PLANT WF (return [List.map parse_grant l] unfiltered) -> the "R2 ..." rows. *)
+let grant_well_formed (c : Cbor.t) : bool =
+  let side_ok sc key =
+    match Model.map_get sc key with
+    | None -> true
+    | Some (Cbor.Array l) -> List.for_all (function Cbor.Text _ -> true | _ -> false) l
+    | Some _ -> false
+  in
+  match c with
+  | Cbor.Map _ ->
+      List.for_all
+        (fun dim ->
+          match Model.map_get c dim with
+          | None -> true
+          | Some (Cbor.Map _ as sc) -> side_ok sc "include" && side_ok sc "exclude"
+          | Some _ -> false)
+        [ "handlers"; "operations"; "resources"; "peers" ]
+  | _ -> false
 
 let grants_of_token (token : Model.entity) : grant list =
   match Model.field token "grants" with
-  | Some (Cbor.Array l) -> List.map parse_grant l
+  | Some (Cbor.Array l) -> List.filter_map (fun g -> if grant_well_formed g then Some (parse_grant g) else None) l
   | _ -> []
 
 (* ── §6.2 CAP-6a: unrepresentable temporal fields on INGEST ────────────────── *)
@@ -289,91 +344,56 @@ let resolve_granter_peer_id ~resolve_fn (cap : Model.entity) : string option =
        | Some g -> Identity.peer_id_of g                   (* multisig / no single key → local *)
        | None -> None)                                     (* unresolvable granter → local *)
 
-(* ── §5.2 resolve_peer_scope (0.8.2.29) — FORM canonicalization of `peers` ──── *)
+(* ── §5.2 `peers`: one form per key_type (0.8.3.21) ────────────────────────── *)
 
-(* [canonical_peer_id ~store ~scope_values p] is §5.2's canonical_peer_id (0.8.3.20):
-   §1.5 FORM canonicalization of one peer-id value, used for BOTH operands of the
-   `peers` match. The table is the one this peer verifies with (R-b): Ed25519 only.
-     - identity form (key_type 0x01, hash_type 0x00, a 32-byte key) IS canonical and
-       resolves to itself;
-     - SHA-256 form (hash_type 0x01) resolves only if the public key is ON HAND, which
-       is exactly two cases: (a) RECORDED -- a stored system/peer whose key hashes to
-       the digest, resolving to that peer's derived peer_id (§7.4 peer_id_of); (b) an
-       identity-form value in [scope_values] -- the raw include + exclude of the scope
-       under evaluation -- whose embedded key hashes to it. (b) needs no stored state
-       and is not §1.5's prohibited correlation: the SHA-256 form is a function of
-       the value;
-     - anything else (unparseable, another key type, a SHA-256 handle whose key is not
-       on hand) is UNRESOLVABLE: [None]. *)
-let canonical_peer_id ~store ~(scope_values : string list) (p : string) : string option =
-  match Peer_id.parse p with
-  | exception _ -> None
-  | { Peer_id.key_type = 0x01; hash_type = 0x00; digest } when String.length digest = 32 ->
-      Some (Identity.peer_id_of_pubkey digest)
-  | { Peer_id.key_type = 0x01; hash_type = 0x01; digest } -> (
-      let recorded =                                         (* (a) *)
-        List.find_map
-          (fun pe ->
-            match Model.bytes_field pe "public_key" with
-            | Some pk when String.equal (Hash.sha256 pk) digest -> Identity.peer_id_of pe
-            | _ -> None)
-          (Store.peer_entities store)
-      in
-      match recorded with
-      | Some _ -> recorded
-      | None ->                                              (* (b) *)
-          List.find_map
-            (fun q ->
-              if String.equal q "*" then None
-              else
-                match Peer_id.parse q with
-                | exception _ -> None
-                | { Peer_id.key_type = 0x01; hash_type = 0x00; digest = qk }
-                  when String.length qk = 32 && String.equal (Hash.sha256 qk) digest ->
-                    Some (Identity.peer_id_of_pubkey qk)
-                | _ -> None)
-            scope_values)
-  | _ -> None
+(* §1.5 "One form per key_type" (0.8.3.21): a value that decodes as a peer-id in a
+   hash_type other than its key_type's canonical one is NOT a peer-id. Each identity
+   has exactly one peer-id string, every comparison of peer-ids is byte equality, and
+   NOTHING HERE NEEDS A PUBLIC KEY.
 
-(* The include + exclude of a raw `peers` scope: the values whose embedded keys are on
-   hand for [canonical_peer_id] (§5.2, 0.8.3.20). *)
-let scope_values (s : scope) : string list = s.incl @ s.excl
+   This section used to hold §5.2's canonical_peer_id (0.8.3.20) and
+   resolve_peer_scope (0.8.2.29): a SHA-256-form value resolved through a RECORDED
+   system/peer or an identity-form value EMBEDDED in the scope under evaluation, an
+   unresolvable include was dropped and an unresolvable exclude refused the grant.
+   0.8.3.21 withdrew all of it, with Store.peer_entities, which only it read -- and
+   so `{include:[X SHA-256]}` against target X now DENIES where 0.8.3.20 allowed it. *)
 
-(* [resolve_peer_scope ~store s] is §5.2's resolve_peer_scope (0.8.2.29), run before
-   EVERY `peers` match. FAIL-CLOSED ASYMMETRIC, and the asymmetry is the point:
+(* §5.2 is_canonical_peer_id. *)
+let is_canonical_peer_id (p : string) : bool = Peer_id.is_canonical p
 
-     "UNRESOLVABLE INCLUDE -> DROP IT. The grant is narrower than its author wrote,
-      which is the fail-CLOSED direction" -- and with nothing left the grant covers
-      no peer, so it is skipped ([None]);
-     "UNRESOLVABLE EXCLUDE -> REFUSE THE GRANT. ... treating "cannot tell" as "does
-      not match" carves out nothing: the grant is SILENTLY WIDER than its author
-      wrote and the excluded peer is admitted." -- [None].
+(* §5.2 peers_scope_readable: every value, include AND exclude, is "*" or a peer-id
+   (§3.6 rule 2). A grant whose scope fails it satisfies no dispatch, whichever
+   position the value sits in -- an unreadable exclude must not carve out nothing, and
+   an unreadable include must not grant. A received capability is signed; it is not
+   repaired. *)
+let peers_scope_readable (s : scope) : bool =
+  List.for_all (fun p -> String.equal p "*" || is_canonical_peer_id p) (s.incl @ s.excl)
 
-   [*] passes through on both sides. [None] means "skip this grant"; another grant
-   may still authorize. *)
-let resolve_peer_scope ~store (s : scope) : scope option =
-  let scope_values = scope_values s in
-  let canon p = if String.equal p "*" then Some p else canonical_peer_id ~store ~scope_values p in
-  match List.filter_map canon s.incl with
-  | [] -> None
-  | incl ->
-      let excl = List.map canon s.excl in
-      if List.mem None excl then None
-      else Some { incl; excl = List.filter_map Fun.id excl }
+(* Dimension 4 at EVERY call site (§5.2 check_permission, the §1.4 PD-2 gate and its
+   relaxation), per grant and in the text's order: peers_scope_readable ->
+   is_canonical_peer_id(target) -> matches_scope, the last being the id-scope literal
+   match. One function, so no call site can skip a step. *)
+let peers_match ~local_peer (target_peer : string) (s : scope) : bool =
+  peers_scope_readable s
+  && is_canonical_peer_id target_peer
+  && matches_scope ~local_peer ~kind:Id_scope target_peer s
 
-(* The one `peers` matcher every call site uses (check_permission, the §1.4 PD-2 gate,
-   its relaxation): resolve the scope, then canonicalize the TARGET against the same raw
-   values, then the literal id-scope match. An unresolvable scope matches nothing, and
-   neither does a target that cannot be canonicalized (§3.6 rule 4's third fail-closed
-   arm, 0.8.3.20). Matched raw, an exclude of Y missed Y's SHA-256 form and admitted it
-   (register F91). One function, so no call site can canonicalize one operand only. *)
-let peers_match ~local_peer ~store (target_peer : string) (s : scope) : bool =
-  match resolve_peer_scope ~store s with
-  | None -> false
-  | Some r -> (
-      match canonical_peer_id ~store ~scope_values:(scope_values s) target_peer with
-      | Some t -> matches_scope ~local_peer ~kind:Id_scope t r
-      | None -> false)
+(* §5.4 validate_absolute_path's 0.8.3.21 arm: an absolute path whose first segment
+   DECODES as a peer-id in a form §1.5 does not admit names no peer -- "400
+   invalid_path" at every call site. A first segment that does not decode at all is
+   the [is_peer_id] arm's question, not this one's. *)
+let non_canonical_peer_segment (path : string) : bool =
+  starts_with ~prefix:"/" path
+  &&
+  let seg = first_segment path in
+  match Peer_id.parse seg with
+  | exception _ -> false
+  | _ -> not (is_canonical_peer_id seg)
+
+(* §5.4 validate_absolute_path, whole: absolute, a peer-id-shaped first segment, and
+   not a non-canonical spelling of one. NEVER_MATCH fails by construction. *)
+let validate_absolute_path (path : string) : bool =
+  starts_with ~prefix:"/" path && is_peer_id (first_segment path) && not (non_canonical_peer_segment path)
 
 (* check_permission gates the wire request at the dispatch authorization boundary.
    [~granter_peer] is the §PR-8 canonicalization frame for the cap's grant resource
@@ -381,10 +401,10 @@ let peers_match ~local_peer ~store (target_peer : string) (s : scope) : bool =
    other dimension — operation, handler, target peer scope — stays on the local
    frame. Per §3.2.3 the v7.73 gate is this dispatch boundary only.
 
-   [~store] is the resolver §5.2's resolve_peer_scope needs (0.8.2.29): the `peers`
-   dimension is FORM-canonicalized before the literal match, and a SHA-256-form id
-   resolves only against a key the store holds. *)
-let check_permission ~local_peer ~granter_peer ~store (exec : Model.entity) (token : Model.entity)
+   The `peers` dimension is §5.2's three steps (0.8.3.21) -- peers_scope_readable,
+   is_canonical_peer_id(target), the literal id-scope match -- and needs no store:
+   there is no second spelling of an identity to resolve. *)
+let check_permission ~local_peer ~granter_peer (exec : Model.entity) (token : Model.entity)
     ~(handler_pattern : string) : verdict =
   let operation = Option.value ~default:"" (Model.text_field exec "operation") in
   let uri = Option.value ~default:"" (Model.text_field exec "uri") in
@@ -394,7 +414,7 @@ let check_permission ~local_peer ~granter_peer ~store (exec : Model.entity) (tok
     matches_scope ~local_peer ~kind:Id_scope operation g.operations
     && matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
     && (let peers = Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers in
-        peers_match ~local_peer ~store target_peer peers)
+        peers_match ~local_peer target_peer peers)
     && (match resource with
         | None -> true
         | Some r -> check_resource_scope ~local_peer ~granter_peer r g.resources)
@@ -693,6 +713,38 @@ let scope_subset ~child_peer ~parent_peer ~(kind : scope_kind) (child : scope) (
    the RESOURCE dimension only; handlers/operations/peers stay on [~local_peer].
    [~kind] follows §5.2's dimension table, not the frame: handlers/resources are
    path-scope, operations/peers id-scope. *)
+(* §5.5a constraint/allowance attenuation (grant_subset, after the four scope
+   dimensions). [domain_map v] is [v or {}] then is_map: an absent field -- or a present
+   NULL, which §1 says to treat as absent for application logic -- is {}; any other
+   non-map is [None], and [grant_subset] answers false (NOT read as {} -- that would let a
+   malformed parent constraint vanish). [entries_retained ~sub ~sup]: every key of [sub]
+   is in [sup] with a byte-equal value (canonical encodings compared; an unencodable
+   value fails closed). Constraints: sub = parent, sup = child (a key dropped or changed
+   escalates). Allowances: sub = child, sup = parent (a key added or changed escalates).
+   PLANTS CA1 (constraints -> true), CA2 (allowances -> true), CA3 (non-map -> Some []):
+   the R-CA rows of test/m1_sweep23.ml. *)
+let domain_map = function
+  | None | Some Cbor.Null -> Some []
+  | Some (Cbor.Map kvs) -> Some kvs
+  | Some _ -> None
+
+let entries_retained ~(sub : (Cbor.t * Cbor.t) list) ~(sup : (Cbor.t * Cbor.t) list) : bool =
+  let enc v = try Some (Cbor.encode v) with _ -> None in
+  let bytes_equal a b = match enc a, enc b with Some x, Some y -> String.equal x y | _ -> false in
+  List.for_all
+    (fun (k, v) ->
+      match List.find_opt (fun (k', _) -> bytes_equal k k') sup with
+      | Some (_, v') -> bytes_equal v v'
+      | None -> false)
+    sub
+
+let domain_attenuated (child : grant) (parent : grant) : bool =
+  match domain_map parent.constraints, domain_map child.constraints,
+        domain_map child.allowances, domain_map parent.allowances with
+  | Some pc, Some cc, Some ca, Some pa ->
+      entries_retained ~sub:pc ~sup:cc && entries_retained ~sub:ca ~sup:pa
+  | _ -> false
+
 let grant_subset ~local_peer ~child_peer ~parent_peer (child : grant) (parent : grant) : bool =
   scope_subset ~child_peer:local_peer ~parent_peer:local_peer ~kind:Path_scope child.handlers parent.handlers
   && scope_subset ~child_peer:local_peer ~parent_peer:local_peer ~kind:Id_scope child.operations parent.operations
@@ -700,6 +752,7 @@ let grant_subset ~local_peer ~child_peer ~parent_peer (child : grant) (parent : 
   && (let cp = Option.value ~default:{ incl = [ local_peer ]; excl = [] } child.peers in
       let pp = Option.value ~default:{ incl = [ local_peer ]; excl = [] } parent.peers in
       scope_subset ~child_peer:local_peer ~parent_peer:local_peer ~kind:Id_scope cp pp)
+  && domain_attenuated child parent
 
 let is_attenuated ~local_peer ~child_peer ~parent_peer (child : Model.entity) (parent : Model.entity) : bool =
   let cg = grants_of_token child and pg = grants_of_token parent in
@@ -1185,12 +1238,13 @@ let check_outbound_sub_dispatch ~(local_peer : string) ~(target_peer : string)
     (* Dimension 4. §5.2's default for an absent [peers] scope is
        {include: [local_peer_id]}, so a foreign target fails unless this grant names it
        or a target-minted credential relaxes it. *)
-    (* R-g: BOTH `peers` matchers resolve first (§5.2 resolve_peer_scope) -- the
-       grant's own scope and the credential's relaxation alike. *)
-    && (peers_match ~local_peer ~store target_peer
+    (* Every `peers` matcher runs §5.2's three steps (0.8.3.21) -- the grant's own
+       scope and the credential's relaxation alike. An unreadable relaxation relaxes
+       nothing. *)
+    && (peers_match ~local_peer target_peer
           (Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers)
         || (match relax_to with
-            | Some s -> peers_match ~local_peer ~store target_peer s
+            | Some s -> peers_match ~local_peer target_peer s
             | None -> false))
   in
   List.exists grant_ok (grants_of_token handler_grant)

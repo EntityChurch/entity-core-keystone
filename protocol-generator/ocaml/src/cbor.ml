@@ -26,26 +26,27 @@ type t =
   | Null
   | Float of float  (* major 7; 0xf9/0xfa/0xfb *)
 
-(* Decode failures, SEPARATED BY CAUSE because the peer layer maps them to
-   different codes (§4.11, 0.8.2.25: "the frame obligation belongs to the class;
-   the CODE belongs to the cause [MUST]").
+(* Decode failures, SEPARATED BY CLASS because the peer layer maps them to
+   different codes (§4.7, §4.11; ENTITY-CBOR-ENCODING §9.2): "the frame obligation
+   belongs to the class; the CODE belongs to the cause [MUST]".
 
-   [Decode_error] is every structural fault -- truncation, a non-minimal integer,
-   an indefinite length, duplicate keys, trailing bytes -- input that never
-   becomes an Envelope at all. §4.11's framing arm answers those [400
+   [Decode_error] is bytes that do NOT decode as CBOR -- truncation, a reserved
+   additional-info value, a misplaced break, invalid UTF-8, trailing bytes -- input
+   that never becomes an Envelope at all. §4.11's framing arm answers those [400
    invalid_request].
 
-   [Tag_rejected] is the ONE cause that keeps [400 non_canonical_ecf]:
-   ENTITY-CBOR-ENCODING §5.4 defines that code for CBOR TAG-POLICY violations
-   specifically -- a major-type-6 item in a data-field position -- and still MUSTs
-   it at decode time. §4.11 rules the code non-conformant "on the framing arm";
-   the two texts are compatible only if the tag case is not read as part of that
-   arm, and this split is what keeps both MUSTs satisfiable while preserving the
-   behaviour the tag_reject vectors were written against. It used to be one
-   [Decode_error] whose MESSAGE named the cause, which is a discrimination no
-   caller can make. *)
+   [Tag_rejected] and [Non_canonical] are the NON-CANONICAL CLASS: bytes that DO
+   decode as CBOR and are not canonical ECF. Both answer [400 non_canonical_ecf]
+   (§4.7's row, 0.8.2.27: "names a CLASS, and the tag-policy rule is one member of
+   it"). The tag member keeps its own exception for the callers that pin it;
+   [Non_canonical] carries the name of every other member (a non-minimal head, an
+   indefinite length, keys out of order, a duplicate key, a non-shortest float or
+   NaN, a simple value ECF has no value for). Until R-x (0.8.3.23 sweep) this
+   decoder treated the tag as the ONLY member and answered the rest
+   invalid_request -- or, for key order, duplicates and floats, admitted them. *)
 exception Decode_error of string
 exception Tag_rejected
+exception Non_canonical of string
 
 (* ── half-precision (float16) helpers ─────────────────────────────────────── *)
 
@@ -179,74 +180,197 @@ and encode (v : t) : string =
   encode_to buf v;
   Buffer.contents buf
 
-(* ── decode (rejects tags + indefinite lengths) ───────────────────────────── *)
+(* ── decode: well-formed CBOR first, then canonical ECF (R-x, 0.8.3.23) ─────── *)
 
-(* [decode ?keep_tags s] parses one canonical-ECF item.
+(* The first non-canonical MEMBER a walk met. [`Tag] is kept apart only so the
+   tag member keeps its own exception ([Tag_rejected]); both answer the one code. *)
+type nc_member = [ `Tag | `Member of string ]
 
-   [keep_tags] exists for ONE caller — [Transport]'s §6.3 rejection path — and is
-   never set on any ingestion route. With it set, a major-type-6 tag yields its
-   INNER item instead of raising, so the caller can locate the [request_id] of a
-   frame it is REJECTING and answer [400 non_canonical_ecf] as §6.3 requires
-   ("Rejection returns 400 non_canonical_ecf") rather than dropping the frame in
-   silence, which also violates §4.9(c) deliver-or-signal.
+(* [walk s] reads ONE item of any WELL-FORMED CBOR and answers its value together
+   with the first non-canonical member it met, if any.
 
-   This is not a weakening of the tag reject. The frame is still rejected: the
-   salvage result is used to read one string and is never turned into an entity,
-   stored, or forwarded, so §6.3's MUST NOT strip / preserve / interpret all hold
-   — nothing tagged survives the call. The default-[false] path every real decode
-   uses is byte-for-byte unchanged, which is what keeps the [tag_reject]
-   wire-conformance vectors meaningful. *)
-let decode ?(keep_tags = false) (s : string) : t =
+   THE PARTITION (§1.11, §4.7, §4.11; ENTITY-CBOR-ENCODING §6.3, §9.2). Bytes that
+   do NOT decode as CBOR raise [Decode_error] here, wherever they sit -- truncation
+   (an item, a length or a string that runs past the end), a reserved additional
+   info 28-30, a break outside an indefinite item, an indefinite head on an integer
+   or tag, a chunk of another type inside an indefinite string, a two-byte simple
+   value below 32, invalid UTF-8 in a text string, trailing bytes -- and §4.11
+   answers them 400 invalid_request. Every member of the non-canonical class is
+   READ, not refused, and recorded: a tag (major 6, 55799 included -- its inner item
+   is what the walk returns), a non-minimal integer or length argument, an indefinite
+   length, map keys out of length-then-lex order, a duplicate key, a float that is
+   not the shortest form of its value or a NaN other than F9 7E00, and a simple value
+   ECF has no value for (undefined, an unassigned simple). Reading them is what puts
+   well-formedness FIRST: a frame that is both tagged and truncated is the framing
+   arm, because "your bytes are truncated" is not "re-encode".
+
+   Invalid UTF-8 is classed as does-not-decode (RFC 8949 §5.3.1 makes it invalid
+   CBOR; ECF §9.2 lists UTF-8 validation as its own item). That is an UNSURE call --
+   §4.7/§4.11 name only un-parseable, truncated and never-completing frames -- taken
+   to match the go vanguard so the cohort answers one way. [undefined] and the
+   unassigned simples are well-formed CBOR with no ECF value: non-canonical.
+
+   The value returned for an unassignable simple is a placeholder ([Null]); a walk
+   that met a member is never admitted, so the placeholder is never read as data. *)
+let walk (s : string) : t * nc_member option =
   let pos = ref 0 in
   let n = String.length s in
-  let need k = if !pos + k > n then raise (Decode_error "truncated") in
+  let first : nc_member option ref = ref None in
+  let note m = if !first = None then first := Some m in
+  let need k = if k < 0 || k > n - !pos then raise (Decode_error "truncated") in
   let u8 () = need 1; let c = Char.code s.[!pos] in incr pos; c in
   let take k = need k; let r = String.sub s !pos k in pos := !pos + k; r in
   let be k = need k; let v = ref 0L in
     for _ = 1 to k do v := Int64.logor (Int64.shift_left !v 8) (Int64.of_int (Char.code s.[!pos])); incr pos done;
     !v
   in
+  (* Rule 1: the shortest argument. A longer head still DECODES, so it is a member. *)
   let read_arg ai =
     if ai < 24 then Int64.of_int ai
-    else if ai = 24 then be 1
-    else if ai = 25 then be 2
-    else if ai = 26 then be 4
-    else if ai = 27 then be 8
-    else raise (Decode_error "non_canonical_ecf: indefinite/reserved length") (* 28..31 *)
+    else if ai <= 27 then begin
+      let v = be (1 lsl (ai - 24)) in
+      let floor = match ai with 24 -> 24L | 25 -> 256L | 26 -> 65536L | _ -> 4294967296L in
+      if Int64.unsigned_compare v floor < 0 then note (`Member "non-minimal integer or length argument");
+      v
+    end
+    else raise (Decode_error "reserved additional information (28-31)")
   in
+  (* A declared count must fit what is left: every element is at least one byte, so
+     a larger count is a truncation -- and is refused before anything is allocated. *)
+  let count v =
+    if Int64.unsigned_compare v (Int64.of_int (n - !pos)) > 0 then raise (Decode_error "truncated");
+    Int64.to_int v
+  in
+  let utf8 str = if not (String.is_valid_utf_8 str) then raise (Decode_error "invalid UTF-8 in a text string") in
+  let at_break () = !pos < n && s.[!pos] = '\xff' in
   let rec item () =
+    let start = !pos in
     let ib = u8 () in
     let major = ib lsr 5 and ai = ib land 0x1f in
     match major with
+    | 0 | 1 | 6 when ai = 31 -> raise (Decode_error "indefinite-length head on an integer or tag")
     | 0 -> Uint (read_arg ai)
     | 1 -> Nint (read_arg ai)
-    | 2 -> Bytes (take (Int64.to_int (read_arg ai)))
-    | 3 -> Text (take (Int64.to_int (read_arg ai)))
-    | 4 ->
-        let len = Int64.to_int (read_arg ai) in
-        let rec loop i acc = if i = 0 then List.rev acc else loop (i - 1) (item () :: acc) in
-        Array (loop len [])
-    | 5 ->
-        let len = Int64.to_int (read_arg ai) in
-        let rec loop i acc =
-          if i = 0 then List.rev acc
-          else let k = item () in let v = item () in loop (i - 1) ((k, v) :: acc)
+    | 2 | 3 when ai = 31 ->
+        note (`Member "indefinite length");
+        let buf = Buffer.create 16 in
+        let rec chunks () =
+          if at_break () then incr pos
+          else begin
+            let cb = u8 () in
+            if cb lsr 5 <> major || cb land 0x1f = 31 then
+              raise (Decode_error "indefinite string chunk of another type");
+            let c = take (count (read_arg (cb land 0x1f))) in
+            if major = 3 then utf8 c;
+            Buffer.add_string buf c;
+            chunks ()
+          end
         in
-        Map (loop len [])
+        chunks ();
+        if major = 2 then Bytes (Buffer.contents buf) else Text (Buffer.contents buf)
+    | 2 -> Bytes (take (count (read_arg ai)))
+    | 3 -> let str = take (count (read_arg ai)) in utf8 str; Text str
+    | 4 ->
+        let items =
+          if ai = 31 then begin
+            note (`Member "indefinite length");
+            let rec loop acc = if at_break () then (incr pos; List.rev acc) else loop (item () :: acc) in
+            loop []
+          end
+          else
+            let len = count (read_arg ai) in
+            let rec loop i acc = if i = 0 then List.rev acc else loop (i - 1) (item () :: acc) in
+            loop len []
+        in
+        Array items
+    | 5 ->
+        (* Rule 2 / Rule 5: each key's ENCODED bytes, as they sit on the wire, strictly
+           above the previous key's -- equal is a duplicate. *)
+        let prev = ref None in
+        let entry () =
+          let k0 = !pos in
+          let k = item () in
+          let kb = String.sub s k0 (!pos - k0) in
+          (match !prev with
+           | Some p ->
+               let c = compare_canon p kb in
+               if c = 0 then note (`Member "duplicate map key")
+               else if c > 0 then note (`Member "map keys out of order")
+           | None -> ());
+          prev := Some kb;
+          let v = item () in
+          (k, v)
+        in
+        let pairs =
+          if ai = 31 then begin
+            note (`Member "indefinite length");
+            let rec loop acc = if at_break () then (incr pos; List.rev acc) else loop (entry () :: acc) in
+            loop []
+          end
+          else
+            let len = count (read_arg ai) in
+            let rec loop i acc = if i = 0 then List.rev acc else loop (i - 1) (entry () :: acc) in
+            loop len []
+        in
+        Map pairs
     | 6 ->
-        if keep_tags then (ignore (read_arg ai); item ())
-        else raise Tag_rejected
-    | 7 ->
-        (match ai with
-         | 20 -> Bool false
-         | 21 -> Bool true
-         | 22 -> Null
-         | 25 -> Float (half_to_double (Int64.to_int (be 2)))
-         | 26 -> Float (Int32.float_of_bits (Int64.to_int32 (be 4)))
-         | 27 -> Float (Int64.float_of_bits (be 8))
-         | _ -> raise (Decode_error "unsupported simple/float value"))
-    | _ -> raise (Decode_error "unreachable major type")
+        (* §6.3: any tag, any position, 55799 included. Read its argument (Rule 1
+           applies to it too) and return the item it wraps. *)
+        ignore (read_arg ai);
+        note `Tag;
+        item ()
+    | _ -> (
+        (* major 7 *)
+        let float x =
+          (* Rule 4 / 4a: the bytes must be this value's one canonical float. *)
+          let b = Buffer.create 9 in
+          encode_float b x;
+          if not (String.equal (Buffer.contents b) (String.sub s start (!pos - start))) then
+            note (`Member "non-shortest or non-canonical float");
+          Float x
+        in
+        match ai with
+        | 20 -> Bool false
+        | 21 -> Bool true
+        | 22 -> Null
+        | 23 -> note (`Member "undefined (simple 23)"); Null
+        | 24 ->
+            if Int64.compare (be 1) 32L < 0 then raise (Decode_error "two-byte simple value below 32");
+            note (`Member "unassigned simple value"); Null
+        | 25 -> float (half_to_double (Int64.to_int (be 2)))
+        | 26 -> float (Int32.float_of_bits (Int64.to_int32 (be 4)))
+        | 27 -> float (Int64.float_of_bits (be 8))
+        | 31 -> raise (Decode_error "break outside an indefinite-length item")
+        | a when a < 20 -> note (`Member "unassigned simple value"); Null
+        | _ -> raise (Decode_error "reserved additional information (28-30)"))
   in
   let v = item () in
   if !pos <> n then raise (Decode_error "trailing bytes after top-level item");
-  v
+  (v, !first)
+
+(* [decode_liberal s] -- any well-formed CBOR, non-canonical members read through
+   (tags skipped). For two callers only: [Wire.salvage_request_id], which reads ONE
+   string out of a frame it is REJECTING, and the ECF corpus harness, whose fixture
+   carries non-canonical inputs on purpose. Never an ingestion route. *)
+let decode_liberal (s : string) : t = fst (walk s)
+
+(* [decode s] parses one canonical-ECF item, or raises by CLASS:
+     [Decode_error]           does not decode as CBOR      -> 400 invalid_request
+     [Tag_rejected]           a tag was the first member   -> 400 non_canonical_ecf
+     [Non_canonical member]   any other member             -> 400 non_canonical_ecf
+   After the walk, §10.3's detection rule itself: RE-ENCODE AND COMPARE
+   (ENTITY-CBOR-ENCODING §9.2). Any byte the walk let through that is not the
+   canonical encoding of the value is the class -- the backstop that does not
+   depend on the walk naming every member. Until 0.8.3.23's sweep this decoder
+   refused only tags as non-canonical, answered non-minimal heads and indefinite
+   lengths invalid_request, and ADMITTED keys out of order, duplicate keys,
+   non-shortest floats and non-canonical NaNs. *)
+let decode (s : string) : t =
+  match walk s with
+  | _, Some `Tag -> raise Tag_rejected
+  | _, Some (`Member m) -> raise (Non_canonical m)
+  | v, None -> (
+      match encode v with
+      | e when String.equal e s -> v
+      | _ -> raise (Non_canonical "bytes differ from their canonical re-encoding")
+      | exception _ -> raise (Non_canonical "value does not re-encode"))

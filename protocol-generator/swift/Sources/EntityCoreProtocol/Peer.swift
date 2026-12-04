@@ -298,7 +298,17 @@ public actor Peer {
         // preference" and §1.4 makes the downstream permission check unreachable here.
         let canonURI = Capability.canonicalize(uri, frame: localPeerID)
         let targetPeer = Capability.extractPeer(canonURI, localPeerID: localPeerID)
-        if targetPeer != localPeerID {
+        // §1.4 dispatch_path: the canonical uri must pass the WHOLE validate_absolute_path.
+        // A path that fails it names NO peer — not `foo` in `/foo/…`, not the `neverMatch`
+        // a `./…`, `../…` or `*/…` uri canonicalizes to, not a first segment that decodes as
+        // a peer-id in a form §1.5 does not admit (0.8.3.21) — so it is not a foreign
+        // namespace either: it skips this gate and is refused 400 invalid_path below,
+        // AFTER the verdict (M1 cohort reconciliation, 2026-10-02: an unauthenticated
+        // request keeps its 401). Until then only the form arm ran here, and `extract_peer`
+        // reads a non-peer-id first segment as the LOCAL peer, so `/foo/system/tree` and
+        // `./system/tree` walked on to resolution and answered 404 handler_not_found.
+        let pathValid = Capability.validateAbsolutePath(canonURI)
+        if pathValid && targetPeer != localPeerID {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
 
@@ -316,6 +326,14 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "chain_depth_exceeded")) ?? fallbackError()
         case .allow:
             break
+        }
+
+        // §1.4 dispatch_path / §6.5: validate_absolute_path's verdict, CONSUMED — after
+        // verify_request, before handler resolution. An EXECUTE addressed under a path
+        // that is not `/{peer_id}/…` (or under a non-canonical spelling of a peer-id — the
+        // local peer's SHA-256 form, say) is 400 invalid_path, never a dispatch.
+        if !pathValid {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
         }
 
         // Ingest signatures from envelope.included (§6.5 dispatcher-level).
@@ -352,12 +370,10 @@ public actor Peer {
         let handlerPatternRel = patternRelative(resolved.pattern)
         do {
             let granterFrame = (await granterPeerID(of: cap)) ?? localPeerID
-            let canonicalPeer = await peerCanonicalizer()
             let permitted = Capability.checkPermission(
                 operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
                 resourceTarget: resourceTarget, grants: Capability.grants(of: cap),
-                localPeerID: localPeerID, granterFrame: granterFrame,
-                canonicalPeer: canonicalPeer)
+                localPeerID: localPeerID, granterFrame: granterFrame)
             if !permitted {
                 return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
             }
@@ -642,16 +658,6 @@ public actor Peer {
                 await store.bind(path: path, e)
             }
         }
-    }
-
-    // MARK: - §1.5 peer-id form resolution (R-g)
-
-    /// `resolve_peer_scope`'s resolver (§5.2, 0.8.2.29), snapshotted from the keys on
-    /// hand: every `system/peer` in the store. A SHA-256-form peer-id resolves only
-    /// through one of them. Taken per check, so a peer met after a grant was minted
-    /// resolves from then on.
-    func peerCanonicalizer() async -> Capability.PeerCanonicalizer {
-        Capability.peerCanonicalizer(peers: await store.peerEntities())
     }
 
     // MARK: - granter-frame resolution (§5.5a)

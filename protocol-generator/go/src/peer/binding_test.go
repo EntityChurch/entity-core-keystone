@@ -1,9 +1,12 @@
 package peer
 
-// R-i of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — §4.6 step 3 tests the BINDING, not
-// the FORM (0.8.2.29; CONFORMANCE-MATRIX fn ¹⁴(c)): a well-formed non-canonical
-// peer_id that decodes to the presented key binds and is canonicalized on
-// acceptance; 401 identity_mismatch is for different key material only.
+// R-i of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13, as REVERSED by R-u of
+// SWEEP-RECIPE-0.8.3.20-to-0.8.3.23 (§1.5 one form per key_type, 0.8.3.21). §4.6
+// step 3 derives and compares in the ONE form: a SHA-256-form peer_id for the
+// presented key never reaches it — 400 unsupported_key_type at step 3's place — and
+// 401 identity_mismatch means only different key material. At 0.8.2.29–0.8.3.20 the
+// SHA-256 form BOUND and was canonicalized on acceptance; rows (1) and (3) asserted
+// that and are inverted here, row (2)'s SHA-256 arm likewise.
 //
 // Driven through the connect handler in-process, so the STORED remote id — the
 // half the wire cannot see — is asserted directly. Each test names its PLANT.
@@ -55,43 +58,44 @@ func handshakeAs(t *testing.T, signer Identity, helloID, authID string) (uint64,
 	return out.status, code, c.helloPeerID
 }
 
-// (1) a SHA-256-form peer_id for the presented key binds, and the stored remote id
-// is CANONICAL. PLANT: compare the presented string to the canonical derivation
-// (the pre-fix code) → 401 identity_mismatch.
-func TestRiSha256FormBindsAndIsCanonicalized(t *testing.T) {
+// (1) a SHA-256-form peer_id for the presented key is refused 400
+// unsupported_key_type, and nothing is stored. PLANT: bind it (the 0.8.2.29 code).
+func TestRiSha256FormIsRefusedNotBound(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0x91))
-	s := sha256Form(me)
-	status, code, stored := handshakeAs(t, me, s, s)
-	if status != 200 {
-		t.Fatalf("SHA-256-form peer_id for the presented key refused: %d %s", status, code)
+	status, code, stored := handshakeAs(t, me, me.PeerID(), sha256Form(me))
+	if status != 400 || code != "unsupported_key_type" {
+		t.Fatalf("SHA-256-form authenticate peer_id for the presented key: %d %q, want 400 unsupported_key_type", status, code)
 	}
 	if stored != me.PeerID() {
-		t.Fatalf("stored remote id %q is not canonical (want %q) — canonicalize on acceptance", stored, me.PeerID())
+		t.Fatalf("stored remote id %q was rewritten (want the hello's %q) — there is no canonicalize-on-acceptance", stored, me.PeerID())
 	}
 }
 
-// (2) attack row / antecedent: a peer_id for ANOTHER key is identity_mismatch.
+// (1′) antecedent: the canonical form binds, and the stored remote id is the
+// presented string.
+func TestRiCanonicalFormBinds(t *testing.T) {
+	me, _ := MakeIdentity(fixedSeed(0x91))
+	status, code, stored := handshakeAs(t, me, me.PeerID(), me.PeerID())
+	if status != 200 || stored != me.PeerID() {
+		t.Fatalf("canonical handshake: %d %q, stored %q", status, code, stored)
+	}
+}
+
+// (2) attack row: a canonical peer_id for ANOTHER key is identity_mismatch; the
+// other key's SHA-256 form is not a peer-id at all and never reaches step 3.
 // PLANT: compare only the key-type, or accept any well-formed id.
 func TestRiOtherKeyIsIdentityMismatch(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0x91))
 	other, _ := MakeIdentity(fixedSeed(0x92))
-	for _, id := range []string{other.PeerID(), sha256Form(other)} {
-		if status, code, _ := handshakeAs(t, me, id, id); status != 401 || code != "identity_mismatch" {
-			t.Fatalf("peer_id %q for another key answered %d %q, want 401 identity_mismatch", id, status, code)
-		}
+	if status, code, _ := handshakeAs(t, me, other.PeerID(), other.PeerID()); status != 401 || code != "identity_mismatch" {
+		t.Fatalf("peer_id for another key answered %d %q, want 401 identity_mismatch", status, code)
+	}
+	if status, code, _ := handshakeAs(t, me, me.PeerID(), sha256Form(other)); status != 400 || code != "unsupported_key_type" {
+		t.Fatalf("SHA-256 form of another key answered %d %q, want 400 unsupported_key_type", status, code)
 	}
 }
 
-// (3) hello canonical, authenticate SHA-256 form, same key → one identity.
-// PLANT: compare hello and authenticate peer_ids as strings.
-func TestRiHelloAndAuthenticateCompareCanonically(t *testing.T) {
-	me, _ := MakeIdentity(fixedSeed(0x91))
-	if status, code, _ := handshakeAs(t, me, me.PeerID(), sha256Form(me)); status != 200 {
-		t.Fatalf("hello canonical + authenticate SHA-256 form, same key: %d %s", status, code)
-	}
-}
-
-// (3′) antecedent: hello naming a DIFFERENT identity still mismatches.
+// (3′) hello naming a DIFFERENT identity still mismatches.
 // PLANT: skip the hello comparison.
 func TestRiHelloForAnotherKeyMismatches(t *testing.T) {
 	me, _ := MakeIdentity(fixedSeed(0x91))

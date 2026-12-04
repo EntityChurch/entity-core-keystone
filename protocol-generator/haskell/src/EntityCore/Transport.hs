@@ -285,8 +285,9 @@ readLoop cio onExecute = loop
             -- THE CODE IS THE CAUSE'S (§4.11, §5.2a). Every cause answered
             -- @non_canonical_ecf@ until 0.8.2.24/.25 pinned them apart: a mis-keyed
             -- @included@ entry is @400 hash_mismatch@ (its encoding is canonical —
-            -- what is false is the claim the key makes), a tag-policy violation
-            -- keeps @non_canonical_ecf@, and everything else that never becomes an
+            -- what is false is the claim the key makes), bytes that decode and are
+            -- not canonical ECF — the whole class, not only a tag (0.8.2.27, R-x) —
+            -- are @non_canonical_ecf@, and everything else that never becomes an
             -- Envelope is @400 invalid_request@.
             --
             -- The frame is still REJECTED; only the request_id is salvaged, to

@@ -1,145 +1,79 @@
-// PeerScope.swift — §1.5 FORM canonicalization of peer-ids, for the two places a
-// peer-id is compared rather than merely carried:
+// PeerScope.swift — one peer-id per identity (§1.5 "One form per key_type", 0.8.3.21).
 //
-//   * `resolve_peer_scope` (§5.2, 0.8.2.29 — R-g): the `peers` dimension of EVERY
-//     grant match — `check_permission` and the PD-2 gate's Dimension 4, on the
-//     handler's grant AND on a credential's relaxation — and, since 0.8.3.20 (R-T),
-//     the TARGET peer those matches compare, through the same `canonical_peer_id`;
-//   * §4.6 step 3 (0.8.2.29 — R-i): authenticate tests the BINDING of the presented
-//     peer_id to the presented key, not its FORM.
+// A value that decodes as a peer-id in a hash_type other than its key_type's canonical
+// one is NOT a peer-id, so each identity has exactly one peer-id string and every
+// comparison of peer-ids is byte equality. Nothing here needs a public key.
 //
-// Both rest on the same fact: an Ed25519 peer-id has two well-formed spellings —
-// identity form (`hash_type 0x00`, digest = the raw key, CANONICAL) and SHA-256 form
-// (`hash_type 0x01`, digest = SHA-256(key)) — and a literal string comparison treats
-// them as two peers. The key-type table is R-b's: this peer verifies Ed25519 only.
-
-import Crypto
+// This file used to hold §5.2's `canonical_peer_id` (0.8.3.20, R-T) and
+// `resolve_peer_scope` (0.8.2.29, R-g): a SHA-256-form value was resolved through a
+// RECORDED `system/peer` or an identity-form value EMBEDDED in the scope under
+// evaluation, an unresolvable include was dropped and an unresolvable exclude refused the
+// grant; and §4.6 step 3 bound a SHA-256-form peer_id and canonicalized it on acceptance
+// (R-i). 0.8.3.21 withdrew all of it — there is no second spelling left to resolve — so
+// `{include: [X SHA-256]}` against target X now DENIES where 0.8.3.20 allowed it, and a
+// SHA-256-form peer_id at the handshake is 400 unsupported_key_type. `OneFormTests` is
+// the gate.
 
 extension Capability {
 
-    /// Answers the CANONICAL peer-id for one `peers` operand, or `nil` when it cannot be
-    /// resolved. The second argument is `scope_values` — the raw include + exclude of the
-    /// scope under evaluation. Built once per check from the keys on hand
-    /// (`Peer.peerCanonicalizer`) and passed into the pure matchers — the matchers stay
-    /// synchronous and the store is never re-entered mid-check.
-    public typealias PeerCanonicalizer = @Sendable (String, [String]) -> String?
+    /// §5.2 `is_canonical_peer_id` (0.8.3.21) — `PeerID.isCanonical`.
+    public static func isCanonicalPeerID(_ p: String) -> Bool { PeerID.isCanonical(p) }
 
-    /// §5.2 `canonical_peer_id` (0.8.3.20): §1.5 FORM canonicalization of ONE peer-id,
-    /// used for BOTH operands of the `peers` match. Identity form is canonical and
-    /// resolves to itself (re-formatted, so a non-minimal varint spelling is not a second
-    /// identity). A SHA-256-form id resolves only when its public key is ON HAND, which
-    /// is exactly two cases:
+    /// §5.2 `peers_scope_readable` (0.8.3.21): every value, include AND exclude, is `*` or
+    /// a peer-id (§3.6 rule 2). A grant whose scope fails it satisfies no dispatch — an
+    /// unreadable exclude must not carve out nothing, and an unreadable include must not
+    /// grant. A received capability is signed; it is not repaired.
     ///
-    /// * (a) RECORDED — one of `peers`, the `system/peer` entities in the store, carries
-    ///   an Ed25519 key that hashes to its digest;
-    /// * (b) EMBEDDED — an identity-form value in `scopeValues` (`*` skipped) carries a
-    ///   key that hashes to it. No stored state, and not §1.5's prohibited correlation:
-    ///   the SHA-256 form is a function of the value.
-    ///
-    /// Anything else — unparseable, a key_type outside R-b's table, a SHA-256 handle for
-    /// a key on hand in neither way — is unresolvable: `nil`.
-    public static func canonicalPeerID(_ p: String, peers: [Entity], scopeValues: [String] = []) -> String? {
-        guard let id = try? PeerID.parse(p), id.keyType == 0x01 else { return nil }
-        switch id.hashType {
-        case 0x00:
-            guard id.digest.count == 32 else { return nil }
-            return try? PeerID.fromEd25519(publicKey: id.digest).format()
-        case 0x01:
-            guard id.digest.count == 32 else { return nil }
-            for pe in peers where keyTypeCode(pe.data.textAt("key_type")) == 0x01 {   // (a)
-                guard let pk = pe.data.bytesAt("public_key") else { continue }
-                if Array(SHA256.hash(data: pk)).elementsEqual(id.digest) { return peerIDOf(pe) }
-            }
-            for q in scopeValues where q != "*" {                                       // (b)
-                guard let qid = try? PeerID.parse(q), qid.keyType == id.keyType,
-                      qid.hashType == 0x00, qid.digest.count == 32 else { continue }
-                if Array(SHA256.hash(data: qid.digest)).elementsEqual(id.digest) {
-                    return try? PeerID.fromEd25519(publicKey: qid.digest).format()
+    /// A value that is not a TEXT string, or an `include`/`exclude` present and not an
+    /// array, is unreadable too (`Scope.wellFormed`): `Scope.from` drops a non-text entry,
+    /// so without this an `exclude: [7]` read as an empty exclude and excluded nobody.
+    public static func peersScopeReadable(_ s: Scope) -> Bool {
+        guard s.wellFormed else { return false }
+        for p in s.include + s.exclude where p != "*" && !isCanonicalPeerID(p) { return false }
+        return true
+    }
+
+    /// Dimension 4 at every call site (§5.2 check_permission, the §1.4 PD-2 gate and its
+    /// relaxation), per grant and in the text's order: `peers_scope_readable` →
+    /// `is_canonical_peer_id(target)` → `matches_scope`, the last being the id-scope
+    /// literal match. One function, so no call site can skip a step.
+    static func peersMatch(_ targetPeer: String, _ scope: Scope, localPeerID: String) -> Bool {
+        guard peersScopeReadable(scope) else { return false }
+        guard isCanonicalPeerID(targetPeer) else { return false }
+        return matchesScope(targetPeer, scope, frame: localPeerID, kind: .id)
+    }
+
+    /// §3.6 rule 1 at mint (`configure`, `request`, `delegate`): a `peers` value that is
+    /// neither `*` nor a peer-id is refused — 400 `invalid_request` when it does not
+    /// decode as a peer-id (or is not a text string at all), 400 `unsupported_key_type`
+    /// when it decodes in a form §1.5 does not admit. Stored policy and minted
+    /// capabilities therefore carry only peer-ids. `nil`: nothing to refuse.
+    static func mintPeersRefusal(_ grants: [CBORValue]) -> (status: UInt64, code: String)? {
+        for g in grants {
+            guard let pv = g.mapValue("peers") else { continue }
+            for side in ["include", "exclude"] {
+                guard let vs = pv.mapValue(side) else { continue }
+                guard let arr = vs.arrayValue else { return (400, "invalid_request") }
+                for v in arr {
+                    guard let t = v.textValue else { return (400, "invalid_request") }
+                    if t == "*" || isCanonicalPeerID(t) { continue }
+                    if (try? PeerID.parse(t)) == nil { return (400, "invalid_request") }
+                    return (400, "unsupported_key_type")
                 }
             }
-            return nil
-        default:
-            return nil
         }
+        return nil
     }
 
-    /// A canonicalizer over a fixed set of `system/peer` entities.
-    public static func peerCanonicalizer(peers: [Entity]) -> PeerCanonicalizer {
-        { p, values in canonicalPeerID(p, peers: peers, scopeValues: values) }
-    }
-
-    /// `scope_values` of a raw `peers` scope: its include + exclude, the values whose
-    /// embedded keys are on hand for `canonical_peer_id` (§5.2, 0.8.3.20).
-    static func scopeValues(_ s: Scope) -> [String] { s.include + s.exclude }
-
-    /// §5.2 `resolve_peer_scope` (0.8.2.29), applied before every `peers` match.
-    /// FAIL-CLOSED ASYMMETRIC, and the asymmetry is the rule:
-    ///
-    /// * an UNRESOLVABLE INCLUDE is DROPPED — the grant is narrower than its author
-    ///   wrote; with nothing left the grant has no peers and the answer is `nil`;
-    /// * an UNRESOLVABLE EXCLUDE REFUSES THE GRANT (`nil`) — "cannot tell" read as "does
-    ///   not match" carves out nothing and admits the excluded peer.
-    ///
-    /// `*` passes through on both sides. `nil` makes the caller skip THIS grant;
-    /// another may still authorize.
-    ///
-    /// Until 2026-10-01 every `peers` matcher on this peer compared literally, so a
-    /// grant naming a peer in SHA-256 form never matched it and — the fail-open half — a
-    /// SHA-256-form exclude never excluded anyone. `PeerScopeTests` is the gate.
-    public static func resolvePeerScope(_ s: Scope, canonical: PeerCanonicalizer) -> Scope? {
-        let values = scopeValues(s)
-        var inc: [String] = []
-        for p in s.include {
-            if p == "*" { inc.append(p); continue }
-            if let c = canonical(p, values) { inc.append(c) }
-        }
-        guard !inc.isEmpty else { return nil }
-        var exc: [String] = []
-        for p in s.exclude {
-            if p == "*" { exc.append(p); continue }
-            guard let c = canonical(p, values) else { return nil }
-            exc.append(c)
-        }
-        return Scope(include: inc, exclude: exc)
-    }
-
-    /// The `peers` match, resolved: `resolve_peer_scope` on the grant's scope, then
-    /// `canonical_peer_id` on the TARGET against the same raw scope values (0.8.3.20,
-    /// R-T), then the literal id-scope match. A null scope or a target that cannot be
-    /// canonicalized does not satisfy the grant (§3.6 rule 4's third fail-closed arm).
-    /// Until 2026-10-01 the target was matched raw, so `{include: ["*"], exclude: [Y]}`
-    /// admitted a dispatch addressed to Y's SHA-256 form (register F91).
-    /// The ONE spelling every `peers` matcher on this peer goes through, so no call site
-    /// can canonicalize one operand only. `TargetCanonicalTests` is the gate.
-    static func peersMatch(_ targetPeer: String, _ scope: Scope, localPeerID: String,
-                           canonical: PeerCanonicalizer) -> Bool {
-        guard let resolved = resolvePeerScope(scope, canonical: canonical) else { return false }
-        guard let t = canonical(targetPeer, scopeValues(scope)) else { return false }
-        return matchesScope(t, resolved, frame: localPeerID, kind: .id)
-    }
-
-    /// §4.6 step 3 (0.8.2.29): "This step tests the BINDING, not the FORM `[MUST]`."
-    /// Derive the peer-id from `publicKey` IN THE `hash_type` THE PRESENTED ID DECLARES
-    /// and compare digests. On success answer the CANONICAL form ("canonicalize on
-    /// acceptance", §1.5); `nil` is different key material or an unparseable id, which
-    /// the caller answers `401 identity_mismatch` exactly as before. Until 2026-10-01
-    /// the presented string was compared with the canonical derivation, so a correct
-    /// SHA-256-form binding was refused.
-    public static func bindsPeerID(_ presented: String, publicKey: [UInt8]) -> String? {
-        guard publicKey.count == 32, let id = try? PeerID.parse(presented), id.keyType == 0x01 else { return nil }
-        switch id.hashType {
-        case 0x00:
-            guard id.digest.elementsEqual(publicKey) else { return nil }
-        case 0x01:
-            guard id.digest.elementsEqual(Array(SHA256.hash(data: publicKey))) else { return nil }
-        default:
-            return nil
-        }
-        return try? PeerID.fromEd25519(publicKey: publicKey).format()
-    }
-
-    /// The SHA-256-form spelling of an Ed25519 key's peer-id (tests and fixtures).
-    public static func sha256FormPeerID(publicKey: [UInt8]) -> String {
-        PeerID(keyType: 0x01, hashType: 0x01, digest: Array(SHA256.hash(data: publicKey))).format()
+    /// §4.6 step 3, identity binding: `presented` is the peer-id derived from `publicKey`
+    /// in its key_type's canonical form (§1.5 / §7.4). A presented id in a form §1.5 does
+    /// not admit never reaches this step — the caller refuses it 400
+    /// unsupported_key_type first (0.8.3.21) — so this is string equality with the one
+    /// derivation, and `false` means different key material: 401 identity_mismatch. Until
+    /// 0.8.3.21 this derived in whatever hash_type the presented id declared, so that a
+    /// SHA-256-form spelling of the key bound and was canonicalized on acceptance.
+    public static func bindsPeerID(_ presented: String, publicKey: [UInt8]) -> Bool {
+        guard let derived = try? PeerID.fromEd25519(publicKey: publicKey).format() else { return false }
+        return presented == derived
     }
 }

@@ -30,7 +30,7 @@
 module EntityCore.Codec.CBOR
   ( encode
   , decode
-  , decodeAllowTags
+  , decodeSalvage
   , encodeKey
   ) where
 
@@ -106,38 +106,201 @@ buildMap kvs =
 -- Decode (total Either; canonical-form enforcing; recursive tag rejection N2)
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- | Decode a single top-level 'Value' from strict bytes, rejecting any
--- major-type-6 tag at any nesting depth (N2), indefinite-length heads, simple
--- values other than false/true/null, non-minimal int heads, non-shortest
--- floats, out-of-order or duplicate map keys, and trailing bytes.
-decode :: BS.ByteString -> Either CodecError Value
-decode = decodeWith True
-
--- | Like 'decode' but does NOT reject tags: a major-type-6 head is skipped and
--- the item it wraps is returned in its place.
+-- | Decode a single top-level canonical-ECF 'Value' from strict bytes. It answers
+-- in TWO CLASSES, because §4.7 / §4.11 give them two codes and two remedies
+-- (R-x of SWEEP-RECIPE-0.8.3.20-to-0.8.3.23):
 --
--- Used for the file-marker surface and for ONE wire caller —
--- 'EntityCore.Wire.salvageRequestId', which recovers the @request_id@ of a frame
--- it is REJECTING so the rejection can be delivered as §6.3's mandated
--- @400 non_canonical_ecf@ rather than as silence (§4.9(c) deliver-or-signal says
--- the same from the other side). That is not a weakening of the tag reject: the
--- frame is still rejected, the salvage result yields one string and is never
--- turned into an entity, stored, or forwarded, so §6.3's MUST NOT strip /
--- preserve / interpret all hold. The protocol ingestion path uses 'decode'.
-decodeAllowTags :: BS.ByteString -> Either CodecError Value
-decodeAllowTags = decodeWith False
-
-decodeWith :: Bool -> BS.ByteString -> Either CodecError Value
-decodeWith rejectTags bs = do
-  (!v, !rest) <- decodeItem rejectTags bs
+--   * bytes that do NOT decode as CBOR — truncated, a reserved additional-info
+--     value, a misplaced break, a wrong-type chunk, a two-byte simple value below
+--     32, invalid UTF-8 in a text string, trailing bytes after the item — answer
+--     'Truncated' / 'Malformed' / 'TrailingBytes' (→ 400 invalid_request);
+--   * bytes that DO decode and are not canonical ECF answer 'NonCanonicalEcf',
+--     'TagRejected' or 'DuplicateKey' — the non-canonical CLASS (→ 400
+--     non_canonical_ecf), whatever the member and wherever it sits.
+--
+-- The order IS the partition: a well-formedness pass first ('liberalItem'), so a
+-- frame that is both truncated and non-canonical is the framing arm ("your bytes
+-- are truncated" is not "re-encode"). Then the strict pass, which names the member
+-- it meets (a tag at any depth, §6.3; Rule 1; Rule 3; Rule 5; key order; shortest
+-- float). Then §10.3's detection rule itself — re-encode and COMPARE (ENTITY-CBOR-
+-- ENCODING §9.2, §5.4 (a)) — which is the only thing that sees a NaN that is not
+-- Rule 4a's F9 7E00. Until this sweep every member but the tag answered
+-- invalid_request, and a NaN payload (F9 7E01) was ADMITTED.
+--
+-- INVALID UTF-8 IS CLASSED AS "DOES NOT DECODE", as the go vanguard did: RFC 8949
+-- §3.1 makes a text string's content UTF-8, and ECF §9.2 lists "Validate UTF-8" as
+-- its own decoder MUST beside item 1's canonical refusal. A WELL-FORMED simple value
+-- ECF has no value for (undefined, an unassigned simple) decodes as CBOR, so it is
+-- non-canonical. Both are the recipe's ⚠ unsure items, classified the cohort's way.
+decode :: BS.ByteString -> Either CodecError Value
+decode bs = do
+  (_, !rest) <- liberalItem bs
   if BS.null rest
-    then Right v
+    then Right ()
     else Left (TrailingBytes ("decode: " ++ show (BS.length rest) ++ " trailing byte(s)"))
+  (!v, _) <- either (Left . asNonCanonical) Right (decodeItem bs)
+  if encode v == bs
+    then Right v
+    else Left (NonCanonicalEcf "bytes differ from their canonical re-encoding (ECF §10.3)")
+
+-- | Every refusal the STRICT pass makes after the well-formedness pass accepted the
+-- bytes is a member of the non-canonical class. The member's own constructor is kept
+-- where it has one (diagnostics); anything else is re-labelled, never re-classed.
+asNonCanonical :: CodecError -> CodecError
+asNonCanonical e = case e of
+  NonCanonicalEcf _ -> e
+  TagRejected _ -> e
+  DuplicateKey _ -> e
+  other -> NonCanonicalEcf (show other)
+
+-- | Parse @bs@ for the sole purpose of REPORTING a rejection, not of accepting one:
+-- it is 'decode''s well-formedness pass, which READS every non-canonical member — a
+-- tag is looked through, a non-minimal or indefinite head is read for its value, a
+-- duplicate or out-of-order key is kept, any simple value reads as null — so the
+-- caller can locate the @request_id@ of a frame 'decode' refused (§4.11: "correlated
+-- by request_id where the id is available"). Trailing bytes are not checked.
+--
+-- Used by ONE wire caller, 'EntityCore.Wire.salvageRequestId'. That is not a
+-- weakening of any reject: the frame is still rejected, the salvage result yields
+-- one string and is never turned into an entity, stored, or forwarded, so §6.3's
+-- MUST NOT strip / preserve / interpret all hold. The ingestion path uses 'decode'.
+-- (It replaces @decodeAllowTags@, which looked through tags only and was strict
+-- about everything else, so a frame whose request_id was itself non-minimal or
+-- indefinite answered uncorrelated.)
+decodeSalvage :: BS.ByteString -> Either CodecError Value
+decodeSalvage bs = fst <$> liberalItem bs
+
+-- ── the well-formedness pass ─────────────────────────────────────────────────
+
+-- | Read one WELL-FORMED CBOR item (RFC 8949 §3, Appendix C) and nothing stricter:
+-- non-minimal heads, indefinite lengths, tags, duplicate and out-of-order keys,
+-- every float width and every simple value are READ. What it refuses is what does
+-- not decode: truncation, additional-info 28–30, a break outside an indefinite
+-- item, an indefinite head on a major type that has none, a chunk of the wrong type
+-- inside an indefinite string, a two-byte simple value below 32, invalid UTF-8.
+liberalItem :: BS.ByteString -> Either CodecError (Value, BS.ByteString)
+liberalItem bs = case BS.uncons bs of
+  Nothing -> Left (Truncated "decode: empty input")
+  Just (!ib, !rest) ->
+    let !major = ib `shiftR` 5
+        !ai = ib .&. 0x1f
+     in if ai >= 28 && ai <= 30
+          then Left (Malformed ("reserved additional-info " ++ show ai))
+          else case major of
+            0 -> do (!a, !r) <- definite ai rest; Right (VUInt a, r)
+            1 -> do (!a, !r) <- definite ai rest; Right (VNInt a, r)
+            2 -> do (!b, !r) <- liberalString 2 ai rest; Right (VBytes b, r)
+            3 -> do
+              (!b, !r) <- liberalString 3 ai rest
+              case TE.decodeUtf8' b of
+                Left _ -> Left (Malformed "text: invalid UTF-8")
+                Right !t -> Right (VText t, r)
+            4 -> do
+              (!xs, !r) <- liberalCollect ai rest liberalItem
+              Right (VArray xs, r)
+            5 -> do
+              (!kvs, !r) <- liberalCollect ai rest liberalPair
+              Right (VMap kvs, r)
+            6 -> do
+              -- Looked THROUGH, never kept: the tag is reported by the strict pass.
+              (_, !r) <- definite ai rest
+              liberalItem r
+            _ -> liberalSimple ai rest
+  where
+    definite ai r
+      | ai == 31 = Left (Malformed "indefinite-length head on a type that has none")
+      | otherwise = liberalArg ai r
+
+liberalPair :: BS.ByteString -> Either CodecError ((Value, Value), BS.ByteString)
+liberalPair r = do
+  (!k, !r1) <- liberalItem r
+  (!v, !r2) <- liberalItem r1
+  Right ((k, v), r2)
+
+-- | A container's elements: @ai@ 31 reads to the break, anything else reads the
+-- head's count (minimal or not). Each element consumes at least one byte, so a
+-- huge declared count ends in 'Truncated', never in a long loop over nothing.
+liberalCollect ::
+  Word8 -> BS.ByteString -> (BS.ByteString -> Either CodecError (a, BS.ByteString)) -> Either CodecError ([a], BS.ByteString)
+liberalCollect ai rest0 el
+  | ai == 31 = indef [] rest0
+  | otherwise = do
+      (!n, !r) <- liberalArg ai rest0
+      counted [] n r
+  where
+    counted acc 0 r = Right (reverse acc, r)
+    counted acc k r = do
+      (!e, !r') <- el r
+      counted (e : acc) (k - 1) r'
+    indef acc r = case BS.uncons r of
+      Nothing -> Left (Truncated "indefinite item: no break")
+      Just (0xff, r') -> Right (reverse acc, r')
+      Just _ -> do
+        (!e, !r') <- el r
+        indef (e : acc) r'
+
+-- | A string's payload: definite, or indefinite as chunks of the SAME major type,
+-- each definite, up to the break. Lengths are compared before any conversion, so
+-- a 2^64-1 length is 'Truncated' rather than a negative 'Int'.
+liberalString :: Word8 -> Word8 -> BS.ByteString -> Either CodecError (BS.ByteString, BS.ByteString)
+liberalString major ai rest0
+  | ai == 31 = chunks [] rest0
+  | otherwise = do
+      (!n, !r) <- liberalArg ai rest0
+      liberalTake n r
+  where
+    chunks acc r = case BS.uncons r of
+      Nothing -> Left (Truncated "indefinite string: no break")
+      Just (0xff, r') -> Right (BS.concat (reverse acc), r')
+      Just (cb, r')
+        | cb `shiftR` 5 /= major || cb .&. 0x1f >= 28 ->
+            Left (Malformed "indefinite string: a chunk of the wrong type")
+        | otherwise -> do
+            (!n, !r1) <- liberalArg (cb .&. 0x1f) r'
+            (!c, !r2) <- liberalTake n r1
+            -- RFC 8949 §3.2.3: each text chunk is itself a valid text string.
+            case (major, TE.decodeUtf8' c) of
+              (3, Left _) -> Left (Malformed "text chunk: invalid UTF-8")
+              _ -> chunks (c : acc) r2
+
+liberalTake :: Word64 -> BS.ByteString -> Either CodecError (BS.ByteString, BS.ByteString)
+liberalTake n r
+  | toInteger n > toInteger (BS.length r) = Left (Truncated ("need " ++ show n ++ " bytes, have " ++ show (BS.length r)))
+  | otherwise = Right (BS.splitAt (fromIntegral n) r)
+
+-- | A head argument read for its VALUE, minimal or not (@ai@ 0..27 only).
+liberalArg :: Word8 -> BS.ByteString -> Either CodecError (Word64, BS.ByteString)
+liberalArg ai r
+  | ai < 24 = Right (fromIntegral ai, r)
+  | ai <= 27 = do
+      (!w, !r') <- liberalTake (2 ^ (fromIntegral ai - 24 :: Int)) r
+      Right (beWord w, r')
+  | otherwise = Left (Malformed ("additional-info " ++ show ai ++ " has no argument"))
+
+-- | Major type 7, liberally: every simple value and every float width READ. A
+-- simple value ECF has no value for reads as null (it is refused, as the
+-- non-canonical member it is, by the strict pass).
+liberalSimple :: Word8 -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+liberalSimple ai rest = case ai of
+  20 -> Right (VBool False, rest)
+  21 -> Right (VBool True, rest)
+  24 -> do
+    (!w, !r) <- liberalTake 1 rest
+    if BS.head w < 32
+      then Left (Malformed "two-byte simple value below 32 (RFC 8949 §3.3)")
+      else Right (VNull, r)
+  25 -> do (!w, !r) <- liberalTake 2 rest; Right (VFloat (decodeFloat16 (fromIntegral (beWord w))), r)
+  26 -> do (!w, !r) <- liberalTake 4 rest; Right (VFloat (decodeFloat32 (fromIntegral (beWord w))), r)
+  27 -> do (!w, !r) <- liberalTake 8 rest; Right (VFloat (decodeFloat64 (beWord w)), r)
+  31 -> Left (Malformed "a break with no indefinite item open")
+  _ -> Right (VNull, rest) -- null, undefined, unassigned 0..19: well-formed
+
+-- ── the strict pass ──────────────────────────────────────────────────────────
 
 -- | Decode one item, returning it and the remaining bytes. Cursor is a strict
 -- slice; each step is bang-bound.
-decodeItem :: Bool -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
-decodeItem rejectTags bs = case BS.uncons bs of
+decodeItem :: BS.ByteString -> Either CodecError (Value, BS.ByteString)
+decodeItem bs = case BS.uncons bs of
   Nothing -> Left (Truncated "decode: empty input")
   Just (!ib, !rest) ->
     let !major = ib `shiftR` 5
@@ -157,22 +320,14 @@ decodeItem rejectTags bs = case BS.uncons bs of
               Right !t -> Right (VText t, r')
           4 -> do
             (!len, !r) <- readArg ai rest
-            decodeArray rejectTags (fromIntegral len) r
+            decodeArray (fromIntegral len) r
           5 -> do
             (!len, !r) <- readArg ai rest
-            decodeMap rejectTags (fromIntegral len) r
-          6 ->
-            if rejectTags
-              then Left (TagRejected ("tag major-type-6 (ai=" ++ show ai ++ ") on the wire"))
-              else do
-                -- Salvage path only ('decodeAllowTags'). Skip the tag head and
-                -- decode the item it wraps, so a caller REJECTING this frame can
-                -- still reach the request_id needed to answer §6.3's mandated
-                -- 400 non_canonical_ecf instead of dropping it in silence.
-                -- Nothing tagged survives: the wrapper is discarded, never
-                -- interpreted, and the result is never turned into an entity.
-                (!_tagNum, !r) <- readArg ai rest
-                decodeItem rejectTags r
+            decodeMap (fromIntegral len) r
+          -- §6.3 / N2 (ECF 1.10): a major-type-6 item ANYWHERE in the frame —
+          -- data, envelope, entity wrapper, or wrapping the whole frame — is
+          -- rejected. Not interpreted, not stripped, not preserved.
+          6 -> Left (TagRejected ("tag major-type-6 (ai=" ++ show ai ++ ") on the wire"))
           7 -> decodeSimpleOrFloat ai rest
           _ -> Left (NonCanonicalEcf "decode: impossible major type")
 
@@ -212,25 +367,25 @@ takeN n bs
   | BS.length bs < n = Left (Truncated ("need " ++ show n ++ " bytes, have " ++ show (BS.length bs)))
   | otherwise = Right (BS.splitAt n bs)
 
-decodeArray :: Bool -> Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
-decodeArray rejectTags = go []
+decodeArray :: Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+decodeArray = go []
   where
     go acc 0 r = Right (VArray (reverse acc), r)
     go acc k r = do
-      (!v, !r') <- decodeItem rejectTags r
+      (!v, !r') <- decodeItem r
       go (v : acc) (k - 1) r'
 
 -- | Decode a map of @n@ entries, enforcing canonical key order
 -- (length-then-lex over encoded key bytes) AND duplicate-key rejection (N3
 -- neighborhood). The previous key's encoded bytes thread through so each new
 -- key is checked to be strictly greater.
-decodeMap :: Bool -> Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
-decodeMap rejectTags total = go [] Nothing total
+decodeMap :: Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+decodeMap total = go [] Nothing total
   where
     go acc _ 0 r = Right (VMap (reverse acc), r)
     go acc prevKey k r = do
-      (!key, !r1) <- decodeItem rejectTags r
-      (!val, !r2) <- decodeItem rejectTags r1
+      (!key, !r1) <- decodeItem r
+      (!val, !r2) <- decodeItem r1
       let !kb = encode key
       case prevKey of
         Nothing -> pure ()

@@ -1,21 +1,21 @@
 (* peer_id derivation + home-format system/peer construction under crypto
-   agility (V7 §1.5). The §1.5 size-cutoff: a public key at or below the
-   identity-multihash floor (≤32 bytes — Ed25519) uses hash_type 0x00 with the
-   RAW public key as digest; a larger key (Ed448, 57 bytes) uses SHA-256-form,
-   hash_type 0x01, digest = SHA256(public_key). (§7.4's NORMATIVE pseudocode
-   still shows SHA-256-form for ALL keys, which contradicts §1.5 for Ed25519 —
-   A-OC-007; §1.5 is authoritative.) peer_id is home-format-independent; the
-   system/peer content_hash tracks the peer's home content_hash_format. *)
+   agility (§1.5, §7.4). derive_peer_id takes the hash_type from the §1.5
+   canonical-form TABLE for the key_type -- Ed25519 0x00 identity-multihash (digest =
+   the raw public key), Ed448 and experimental-test 0x01 SHA-256 form -- and NEVER
+   chooses it by key size (§7.4, 0.8.3.21: "Implementations MUST NOT construct" a
+   non-canonical id). It used to choose by length (<= 32 bytes -> identity), which
+   agrees with the table on every well-formed key and derived the SHA-256 form for
+   an Ed25519 key of the wrong length -- the shape the go vanguard found live.
+   peer_id is home-format-independent; the system/peer content_hash tracks the
+   peer's home content_hash_format. *)
 open Entitycore_codec
-
-let identity_cutoff = 32
 
 let derive_peer_id (algo : Key_types.algo) (public_key : string) : string =
   let key_type = Key_types.code algo in
-  if String.length public_key <= identity_cutoff then
-    Peer_id.format { key_type; hash_type = 0x00; digest = public_key }
-  else
-    Peer_id.format { key_type; hash_type = 0x01; digest = Hash.sha256 public_key }
+  match algo with
+  | Key_types.Ed25519 -> Peer_id.format { key_type; hash_type = 0x00; digest = public_key }
+  | Key_types.Ed448 | Key_types.Experimental_test ->
+      Peer_id.format { key_type; hash_type = 0x01; digest = Hash.sha256 public_key }
 
 (* The ECFv1-SHA-256 floor — the §9.1 conformance floor, and the format the
    system/peer identity entity is pinned to unconditionally (§4.5a item 1a). *)

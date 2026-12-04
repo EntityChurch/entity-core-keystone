@@ -69,7 +69,7 @@ let () =
     if Array.length Sys.argv > 1 then Sys.argv.(1)
     else "../shared/test-vectors/ecf-conformance/conformance-vectors.cbor"
   in
-  let vectors = match Cbor.decode (read_file path) with
+  let vectors = match Cbor.decode_liberal (read_file path) with
     | Cbor.Array l -> l
     | _ -> failwith "fixture is not a CBOR array"
   in

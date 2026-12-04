@@ -18,12 +18,20 @@ import GHC.Generics (Generic)
 -- | Every way the pure codec can reject input. @deriving Eq, Show@ for test
 -- assertions; @NFData@ so decoded results can be forced at the API edge.
 data CodecError
-  = -- | Major-type-6 tag on the wire, indefinite length, non-minimal int /
-    -- non-shortest float, duplicate map key, or any other canonical-form
-    -- violation. Maps to protocol status @400 non_canonical_ecf@.
+  = -- | Bytes that DECODE as CBOR and are not canonical ECF: indefinite length,
+    -- non-minimal int / length, non-shortest or non-Rule-4a float, keys out of
+    -- order, a simple value ECF does not have, bytes that differ from their
+    -- re-encoding. With 'TagRejected' and 'DuplicateKey' this is the CLASS that
+    -- maps to @400 non_canonical_ecf@ (§4.7, 0.8.2.27).
     NonCanonicalEcf !String
   | -- | Input ended before a complete item was decoded.
     Truncated !String
+  | -- | Bytes that are not WELL-FORMED CBOR at all (RFC 8949 §3, Appendix C): a
+    -- reserved additional-info value, a misplaced break, an indefinite head on a
+    -- type that has none, a wrong-type chunk, a two-byte simple value below 32,
+    -- invalid UTF-8 in a text string. "Does not decode" — 400 invalid_request,
+    -- never the non-canonical class (§4.7, §4.11; R-x, 0.8.3.23 sweep).
+    Malformed !String
   | -- | A CBOR major-type-6 (tag) item was found in a @data@ region (N2).
     TagRejected !String
   | -- | §1.8 / §5.2a RESOLUTION INTEGRITY: an @included@ entry filed under a map

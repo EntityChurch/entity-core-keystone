@@ -38,6 +38,7 @@ Usage:
     python3 tools/scope-cell-table.py            # markdown table to stdout
     python3 tools/scope-cell-table.py --summary  # counts only
     python3 tools/scope-cell-table.py --gaps     # unruled / dead / uncovered only
+    python3 tools/scope-cell-table.py --notes    # each cell's ruling note (the table omits them)
 """
 
 from __future__ import annotations
@@ -244,6 +245,32 @@ def classify(c: Cell) -> None:
             + "per-link GRANTER frame (§5.5a); a K-of-N root has no granter and takes local"
         )
 
+    # ---- peers under 0.8.3.21: a value is `*` or a peer-id, or the scope is unreadable --
+    # §3.6 rule 1 refuses anything else at mint; §5.2 `peers_scope_readable` makes a
+    # received grant holding one satisfy no dispatch, in EITHER polarity.  A peer-id in a
+    # form §1.5 does not admit is a third member of the same unreadable class, which is why
+    # no form-of-value axis is added: under .21 form is a readability question, and these
+    # two operands already ask it.  Outside `peers` the form question does not arise as an
+    # operand: a non-canonical first path segment fails `validate_absolute_path` (§5.4),
+    # which is the NEVER_MATCH operand, and `operations` carries no peer-ids.
+    if dim == "peers" and op in ("trailing/*", "path-form string"):
+        if L == "L1":
+            c.note = (c.note + " · " if c.note else "") + (
+                "0.8.3.21: unreadable (§5.2 peers_scope_readable) -- the grant satisfies NO "
+                "dispatch, include AND exclude; expected DENY for every target. The exclude "
+                "row REVERSES: it used to exclude nobody and grant the rest"
+            )
+        elif L == "L4":
+            c.note = (c.note + " · " if c.note else "") + (
+                "0.8.3.21: refused at mint, 400 invalid_request (§3.6 rule 1)"
+            )
+        elif L == "L3":
+            c.note = (c.note + " · " if c.note else "") + (
+                "0.8.3.21: fail-closed by construction -- no peer-id contains '/', so this "
+                "parent value covers no readable child value, and an inherited unreadable "
+                "exclude makes the child unreadable at L1"
+            )
+
 
 # --------------------------------------------------------------------------------------
 # COVERAGE -- a source read of the 778-check executed set, by NAME.  Conservative: a
@@ -355,6 +382,12 @@ def main() -> int:
         print(f"    ruled but UNGATED     {len(ungated)}")
         if "--summary" in sys.argv:
             return 0
+
+    if "--notes" in sys.argv:
+        for c in cells:
+            if c.note:
+                print(f"- `{c.cid}` -- {c.note}")
+        return 0
 
     rows = live if "--gaps" not in sys.argv else [c for c in live if not c.vectors]
     print("| cell | layer | fn | dim | type | polarity | operand | frame | ruled | vector |")

@@ -23,10 +23,12 @@ module EntityCore.Capability
   , Resolver
   , verifyRequest
   , checkPermission
-    -- * §5.2 resolve_peer_scope (0.8.2.29) — §1.5 FORM canonicalization of @peers@
-  , KnownPeers
-  , canonicalPeerId
-  , resolvePeerScope
+    -- * §1.5 one form per key_type (0.8.3.21) — the @peers@ dimension and paths
+  , isCanonicalPeerIdT
+  , peersScopeReadable
+  , peersMatch
+  , nonCanonicalPeerSegment
+  , validateAbsolutePath
     -- * §5.2 effective targets + §6.3 handler-level path check
   , effectiveTargets
   , checkPathPermission
@@ -72,18 +74,16 @@ module EntityCore.Capability
   , temporalFieldsRepresentable
   ) where
 
-import Crypto.Hash (Digest, SHA256, hash)
-import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 
+import qualified EntityCore.Codec.CBOR as CBOR
 import EntityCore.Codec.Value (Value (..))
-import EntityCore.Identity (peerIdOf, peerIdOfPubkey, verifySignature)
+import EntityCore.Identity (peerIdOf, verifySignature)
 import EntityCore.Model
 import qualified EntityCore.PeerId as PeerId
 
@@ -108,6 +108,15 @@ data Grant = Grant
   , grResources :: Scope
   , grOperations :: Scope
   , grPeers :: Maybe Scope
+  , grWellTyped :: Bool
+  -- ^ 'False' when ANY dimension's scope is ill-typed ('scopeWellTyped'). Such a
+  -- grant satisfies no dispatch at any call site (cohort reconciliation of the
+  -- 0.8.3.23 sweep, R2).
+  , grConstraints :: Maybe Value
+  -- ^ §5.5a: the received @constraints@ value VERBATIM, 'Nothing' when absent.
+  -- Not validated here: a non-map is kept so 'grantSubset' can refuse it.
+  , grAllowances :: Maybe Value
+  -- ^ §5.5a: the received @allowances@ value VERBATIM, 'Nothing' when absent.
   }
 
 -- ── parse helpers ─────────────────────────────────────────────────────────────
@@ -126,7 +135,46 @@ parseGrant :: Value -> Grant
 parseGrant c =
   let sc key = maybe (Scope [] []) parseScope (mapGet c key)
    in Grant (sc "handlers") (sc "resources") (sc "operations")
-        (parseScope <$> mapGet c "peers")
+        (parsePeersScope <$> mapGet c "peers")
+        (all (maybe True scopeWellTyped . mapGet c) ["handlers", "resources", "operations", "peers"])
+        (mapGet c "constraints")
+        (mapGet c "allowances")
+
+-- | A received scope is WELL-TYPED when it is a map whose @include@ and @exclude@,
+-- where present, are arrays of text strings. 'textList' DROPS a non-text member and
+-- reads a non-array side as empty, so before this test
+-- @operations {include:["*"], exclude:[7]}@ excluded nothing and ALLOWED, and
+-- @include:["*", 7]@ granted @*@ — fail-OPEN, in every dimension. A received
+-- capability is signed; it is not repaired: a grant with an ill-typed scope in ANY
+-- dimension satisfies no dispatch (check_permission, the PD-2 gate and its
+-- relaxation, check_path_permission). The text states this only for @peers@ (§3.6
+-- rule 2, @peers_scope_readable@); the other three dimensions are a cohort
+-- fail-closed extension, reported upstream as a spec gap.
+scopeWellTyped :: Value -> Bool
+scopeWellTyped c@(VMap _) = all side ["include", "exclude"]
+  where
+    side k = case mapGet c k of
+      Nothing -> True
+      Just (VArray l) -> all isText l
+      Just _ -> False
+    isText (VText _) = True
+    isText _ = False
+scopeWellTyped _ = False
+
+-- | A @peers@ scope, read so that 'peersScopeReadable' can SEE every value (§3.6
+-- rule 2, 0.8.3.21). 'textList' drops a non-text member and reads a non-array side as
+-- empty — on a received @peers {include:["*"], exclude:[42]}@ that is NO exclude, so
+-- the grant admitted everyone (fail-open; found by the ocaml and swift porters, and
+-- present here). A non-text member, or a side that is not an array, is kept as the
+-- empty string: neither @*@ nor a peer-id, so the scope is unreadable and the grant
+-- satisfies nothing.
+parsePeersScope :: Value -> Scope
+parsePeersScope c = Scope (side "include") (side "exclude")
+  where
+    side k = case mapGet c k of
+      Nothing -> []
+      Just (VArray l) -> map (\v -> case v of VText t -> t; _ -> "") l
+      Just _ -> [""]
 
 -- ── §5.6 temporal ceiling (CAP-5 / CAP-6) ───────────────────────────────────
 
@@ -365,115 +413,74 @@ resolveGranterPeerId resolve cap =
     Nothing -> Nothing
     Just gh -> resolve gh >>= peerIdOf -- §7.4 peer_id_of: no peer_id -> unresolvable
 
--- ── §5.2 resolve_peer_scope (0.8.2.29) ────────────────────────────────────────
+-- ── §1.5 one form per key_type (0.8.3.21) ───────────────────────────────────
 
--- | The @system/peer@ entities this peer has ON HAND — the public keys a
--- SHA-256-form peer-id can be resolved against (§1.5). A pure snapshot, captured
--- once per dispatch like the 'Resolver' (N8): the content store's peers plus any
--- carried in the envelope's @included@. Carrying a key cannot forge a resolution —
--- the digest IS @SHA-256(public_key)@, so a key resolves exactly the one id it
--- hashes to.
-type KnownPeers = [Entity]
+-- | §5.2's @is_canonical_peer_id@ on a 'Text' value ('PeerId.isCanonicalPeerId').
+isCanonicalPeerIdT :: Text -> Bool
+isCanonicalPeerIdT = PeerId.isCanonicalPeerId . TE.encodeUtf8
 
--- | §5.2's @canonical_peer_id@ (0.8.3.20): §1.5 FORM canonicalization of ONE
--- peer-id value, and the ONLY one — used for BOTH operands of the @peers@ match
--- (§3.6 rule 4), so no call site can canonicalize one operand only.
---
--- Identity form (@hash_type 0x00@) IS the Ed25519 canonical form and resolves to
--- itself, re-encoded. A SHA-256-form id (@hash_type 0x01@) resolves only when its
--- public key is ON HAND, which is exactly two cases:
---
---   (a) RECORDED — a known @system/peer@ whose key hashes to the digest; the
---       answer is that peer's DERIVED id (§7.4 @peer_id_of@, the table that
---       verifies);
---   (b) EMBEDDED in @scopeValues@ — the raw include + exclude of the scope under
---       evaluation: an identity-form value whose key hashes to the digest. It needs
---       no stored state and is not §1.5's prohibited correlation, because the
---       SHA-256 form is a function of the value.
---
--- Any other value — unparseable, another key_type (this peer verifies Ed25519 only,
--- R-b's table), a wildcard pattern, a SHA-256 handle with no key on hand — is
--- UNRESOLVABLE: 'Nothing'. The caller decides what that means, by POSITION.
-canonicalPeerId :: KnownPeers -> [Text] -> Text -> Maybe Text
-canonicalPeerId known scopeValues p = case PeerId.parsePeerId (TE.encodeUtf8 p) of
-  Right (PeerId.PeerIdParts 0x01 0x00 d)
-    | BS.length d == 32 -> Just (peerIdOfPubkey d)
-  Right (PeerId.PeerIdParts 0x01 0x01 d)
-    | BS.length d == 32 ->
-        listToMaybe $
-          [ pid -- (a) recorded
-          | pe <- known
-          , entType pe == "system/peer"
-          , Just pk <- [bytesField pe "public_key"]
-          , sha256Of pk == d
-          , Just pid <- [peerIdOf pe]
-          ]
-            ++ [ peerIdOfPubkey qd -- (b) embedded in the scope under evaluation
-               | q <- scopeValues
-               , q /= "*"
-               , Right (PeerId.PeerIdParts 0x01 0x00 qd) <- [PeerId.parsePeerId (TE.encodeUtf8 q)]
-               , BS.length qd == 32
-               , sha256Of qd == d
-               ]
-  _ -> Nothing
-  where
-    sha256Of :: ByteString -> ByteString
-    sha256Of b = BA.convert (hash b :: Digest SHA256)
-
--- | The include + exclude of a RAW @peers@ scope: the values whose embedded keys
--- are on hand for 'canonicalPeerId' (§5.2, 0.8.3.20).
-scopeValuesOf :: Scope -> [Text]
-scopeValuesOf (Scope incl excl) = incl ++ excl
-
--- | §5.2's @resolve_peer_scope@ (0.8.2.29), applied before EVERY @peers@ match.
--- FAIL-CLOSED ASYMMETRIC, and the asymmetry is the rule:
---
---   * an UNRESOLVABLE INCLUDE is DROPPED — the grant is narrower than its author
---     wrote (authority withheld). Nothing left → 'Nothing', the grant is skipped;
---   * an UNRESOLVABLE EXCLUDE REFUSES THE GRANT ('Nothing') — "cannot tell" read as
---     "does not match" carves out nothing and admits the excluded peer: authority
---     granted by a canonicalization gap. Another grant may still authorize.
---
--- @*@ passes through on both sides. Keeping an unresolvable include VERBATIM is
--- not equivalent to dropping it: it still matches a target spelled the same way.
-resolvePeerScope :: KnownPeers -> Scope -> Maybe Scope
-resolvePeerScope known s@(Scope incl excl) =
-  let canon p = if p == "*" then Just p else canonicalPeerId known (scopeValuesOf s) p
-      inclOut = mapMaybe canon incl
-   in if null inclOut
-        then Nothing
-        else Scope inclOut <$> traverse canon excl
+-- | §5.2's @peers_scope_readable@ (0.8.3.21): every value, include AND exclude, is
+-- @*@ or a peer-id (§3.6 rule 2). A grant whose scope fails it satisfies no
+-- dispatch, WHICHEVER position the value sits in — an unreadable exclude must not
+-- carve out nothing, and an unreadable include must not grant. A received
+-- capability is signed; it is not repaired.
+peersScopeReadable :: Scope -> Bool
+peersScopeReadable (Scope incl excl) = all (\p -> p == "*" || isCanonicalPeerIdT p) (incl ++ excl)
 
 -- | The @peers@ dimension (Dimension 4) at EVERY call site — §5.2
--- @check_permission@, the §1.4 PD-2 gate and its relaxation: resolve the RAW
--- scope, canonicalize the TARGET against the same raw values, then the literal
--- id-scope match. A null scope or a target that cannot be canonicalized does not
--- satisfy the grant (§3.6 rule 4's third fail-closed arm, 0.8.3.20). Matched raw,
--- an exclude of Y missed Y's SHA-256 form and admitted it (register F91); this
--- peer used to canonicalize the target from recorded keys only and match it
--- as spelled when that failed — a second canonicalizer, now gone.
-peersCover :: Text -> KnownPeers -> Text -> Scope -> Bool
-peersCover localPeer known targetPeer raw = fromMaybe False $ do
-  rs <- resolvePeerScope known raw
-  t <- canonicalPeerId known (scopeValuesOf raw) targetPeer
-  pure (matchesScope localPeer t rs IdScope)
+-- @check_permission@, the §1.4 PD-2 gate and its relaxation — per grant and in the
+-- text's order: @peers_scope_readable@ → @is_canonical_peer_id(target)@ → the
+-- id-scope literal match. One function, so no call site can skip a step.
+--
+-- This replaced @canonicalPeerId@ / @resolvePeerScope@ / @peersCover@ (0.8.2.29,
+-- 0.8.3.20): a SHA-256-form value was resolved through a RECORDED @system/peer@ or
+-- an identity-form value EMBEDDED in the scope, an unresolvable include was dropped
+-- and an unresolvable exclude refused the grant. 0.8.3.21 withdrew all of it —
+-- there is no second spelling left to resolve — so @{include:[X SHA-256]}@ against
+-- target X now DENIES where 0.8.3.20 allowed it (R-T's case 6, reversed).
+peersMatch :: Text -> Text -> Scope -> Bool
+peersMatch localPeer targetPeer s =
+  peersScopeReadable s
+    && isCanonicalPeerIdT targetPeer
+    && matchesScope localPeer targetPeer s IdScope
+
+-- | @validate_absolute_path@'s 0.8.3.21 arm (§5.4): an absolute path whose first
+-- segment DECODES as a peer-id in a form §1.5 does not admit names no peer. A first
+-- segment that does not decode at all is the other arms' business.
+nonCanonicalPeerSegment :: Text -> Bool
+nonCanonicalPeerSegment path =
+  "/" `T.isPrefixOf` path
+    && let seg = firstSegment path
+        in either (const False) (const True) (PeerId.parsePeerId (TE.encodeUtf8 seg))
+             && not (isCanonicalPeerIdT seg)
+
+-- | §5.4's @validate_absolute_path@, whole: absolute, a first segment that
+-- 'isPeerId', and — 0.8.3.21 — not a peer-id in a non-canonical form. 'False' is
+-- the error every caller MUST consume (0.8.2.20): on the dispatch path it is §1.4's
+-- @400 invalid_path@. 'neverMatch' fails by construction.
+validateAbsolutePath :: Text -> Bool
+validateAbsolutePath path =
+  "/" `T.isPrefixOf` path
+    && isPeerId (firstSegment path)
+    && not (nonCanonicalPeerSegment path)
 
 -- | Gate the wire request at the dispatch authorization boundary. @granterPeer@
 -- is the §PR-8 frame for the cap's grant resource patterns; every other dimension
--- (operation, handler, target-peer scope) stays on the local frame. @known@ is the
--- §5.2 @resolve_peer_scope@ key set for the @peers@ dimension (R-g).
-checkPermission :: Text -> Text -> Entity -> Entity -> Text -> KnownPeers -> Verdict
-checkPermission localPeer granterPeer exec token handlerPattern known =
+-- (operation, handler, target-peer scope) stays on the local frame.
+checkPermission :: Text -> Text -> Entity -> Entity -> Text -> Verdict
+checkPermission localPeer granterPeer exec token handlerPattern =
   let operation = fromMaybe "" (textField exec "operation")
       uri = fromMaybe "" (textField exec "uri")
       targetPeer = extractPeer localPeer uri
       resource = field exec "resource"
       grantOk g =
-        matchesScope localPeer operation (grOperations g) IdScope
+        grWellTyped g -- R2: an ill-typed scope in any dimension satisfies nothing
+          && matchesScope localPeer operation (grOperations g) IdScope
           && matchesScope localPeer handlerPattern (grHandlers g) PathScope
-          -- 0.8.2.29 / 0.8.3.20: resolve_peer_scope AND canonical_peer_id on the
-          -- target, then match; a null scope or target skips the grant.
-          && peersCover localPeer known targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
+          -- 0.8.3.21: peers_scope_readable, is_canonical_peer_id(target), then the
+          -- literal id-scope match; a scope or target that is not a peer-id skips
+          -- the grant (another may still authorize).
+          && peersMatch localPeer targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
           && case resource of
             Nothing -> True
             Just r -> checkResourceScope localPeer granterPeer r (grResources g)
@@ -565,7 +572,8 @@ checkPathPermission :: Text -> Text -> Text -> Entity -> Text -> Bool
 checkPathPermission localPeer operation path token handlerPattern =
   let cp = canonicalize localPeer path
       grantOk g =
-        matchesScope localPeer handlerPattern (grHandlers g) PathScope
+        grWellTyped g -- R2: an ill-typed scope in any dimension satisfies nothing
+          && matchesScope localPeer handlerPattern (grHandlers g) PathScope
           && matchesScope localPeer operation (grOperations g) IdScope
           && matchesScope localPeer cp (grResources g) PathScope
    in -- R-n (0.8.3.17): "if authority is null or not decodable as a capability:
@@ -844,14 +852,54 @@ scopeSubset kind childPeer parentPeer child parent =
 -- RESOURCE dimension only; handlers/operations/peers stay on @localPeer@. The scope
 -- KIND is named per dimension alongside the frame: @handlers@/@resources@ are
 -- path-scope, @operations@/@peers@ id-scope (§3.6, F40/F50).
+--
+-- AN ILL-TYPED SCOPE ON EITHER SIDE FAILS THE TEST (cohort reconciliation of the
+-- 0.8.3.23 sweep, attenuation half). 'Scope' is read through the lossy 'textList',
+-- so a PARENT @operations {include:["*"], exclude:"delete"}@ arrived here with no
+-- exclude and a well-typed child @{include:["*"]}@ was judged a subset — fail-OPEN
+-- across a delegation chain, which the dispatch-time 'grWellTyped' test cannot
+-- see because it reads only the leaf. Checked FIRST, on both operands, so the
+-- chain walk (§5.6) and the mint bound (request / delegate) both refuse.
+--
+-- AFTER the four dimensions, §5.5a's constraint / allowance attenuation
+-- (0.8.3.23): parent constraints retained byte-equal in the child, child
+-- allowances contained byte-equal in the parent, both fields maps or refused.
+-- Before 2026-10-02 this function stopped at the dimensions, so a child that
+-- dropped a constraint or added an allowance was accepted on both paths.
 grantSubset :: Text -> Text -> Text -> Grant -> Grant -> Bool
 grantSubset localPeer childPeer parentPeer child parent =
-  scopeSubset PathScope localPeer localPeer (grHandlers child) (grHandlers parent)
+  grWellTyped child
+    && grWellTyped parent
+    && scopeSubset PathScope localPeer localPeer (grHandlers child) (grHandlers parent)
     && scopeSubset IdScope localPeer localPeer (grOperations child) (grOperations parent)
     && scopeSubset PathScope childPeer parentPeer (grResources child) (grResources parent)
     && let cp = fromMaybe (Scope [localPeer] []) (grPeers child)
            pp = fromMaybe (Scope [localPeer] []) (grPeers parent)
         in scopeSubset IdScope localPeer localPeer cp pp
+    && caMap (grConstraints parent) `retainedIn` caMap (grConstraints child)
+    && caMap (grAllowances child) `retainedIn` caMap (grAllowances parent)
+
+-- | §5.5a's @x or {}@ followed by @is_map@: an absent field — or a PRESENT CBOR
+-- @null@, which is what @x or {}@ makes of it (cohort rule: go, ocaml, swift,
+-- haskell) — reads as the empty map; any other non-map is 'Nothing', and refuses.
+-- A non-map is NOT read as empty: that would let a parent's unreadable
+-- @constraints@ impose nothing and a child's unreadable @allowances@ pass.
+caMap :: Maybe Value -> Maybe [(Value, Value)]
+caMap Nothing = Just []
+caMap (Just VNull) = Just []
+caMap (Just (VMap kvs)) = Just kvs
+caMap (Just _) = Nothing
+
+-- | @need `retainedIn` have@: every key of @need@ is present in @have@ with a
+-- byte-equal value (§5.5a). Constraints: parent ⊆ child (a dropped or changed
+-- key escalates). Allowances: child ⊆ parent (an added or changed key
+-- escalates). Keys and values compare by their canonical encodings (bytes_equal).
+-- Either side not a map -> False.
+retainedIn :: Maybe [(Value, Value)] -> Maybe [(Value, Value)] -> Bool
+retainedIn (Just need) (Just have) =
+  let haveB = [(CBOR.encode k, CBOR.encode v) | (k, v) <- have]
+   in all (\(k, v) -> lookup (CBOR.encode k) haveB == Just (CBOR.encode v)) need
+retainedIn _ _ = False
 
 isAttenuated :: Text -> Text -> Text -> Entity -> Entity -> Bool
 isAttenuated localPeer childPeer parentPeer child parent =
@@ -1137,7 +1185,9 @@ targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included 
               -- Absent means the granter — the target peer — which is the ordinary
               -- reentry shape: "you may dispatch back to me."
               case grantsOfToken cred of
-                (g : _) -> Just (fromMaybe (Scope [targetPeer] []) (grPeers g))
+                -- R2: an ill-typed credential grant relaxes nothing.
+                (g : _) | grWellTyped g -> Just (fromMaybe (Scope [targetPeer] []) (grPeers g))
+                (_ : _) -> Nothing
                 [] -> Nothing
         _ -> Nothing
   where
@@ -1191,28 +1241,28 @@ checkOutboundSubDispatch ::
   Entity ->           -- the handler's OWN grant
   Value ->            -- resource
   Maybe Entity ->     -- presented reentry credential, or Nothing for the ambient arm
-  KnownPeers ->       -- §5.2 resolve_peer_scope key set (R-g)
   Bool
-checkOutboundSubDispatch localPeer targetPeer handlerPattern operation nowMs revoked resolve included handlerGrant resource mcred known =
+checkOutboundSubDispatch localPeer targetPeer handlerPattern operation nowMs revoked resolve included handlerGrant resource mcred =
   any grantOk (grantsOfToken handlerGrant)
   where
-    -- The target goes in AS SPELLED (R-T, 0.8.3.20): every Dimension-4 match
-    -- canonicalizes it inside 'peersCover', against that scope's own values. The
-    -- relaxation's root-at-target test compares it to a DERIVED id, so a
-    -- non-canonical spelling relaxes nothing — fail-closed, as go does.
+    -- The target goes in AS SPELLED: every Dimension-4 match tests it with
+    -- is_canonical_peer_id inside 'peersMatch' (0.8.3.21), so a non-canonical
+    -- spelling satisfies no grant. The relaxation's root-at-target test compares it
+    -- to a DERIVED id, so it relaxes nothing either.
     -- Computed FIRST and consulted LAST, so no credential can stand in for 1-3.
     relaxTo = mcred >>= targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included
     grantOk g =
-      matchesScope localPeer handlerPattern (grHandlers g) PathScope
+      grWellTyped g -- R2: an ill-typed scope in any dimension satisfies nothing
+        && matchesScope localPeer handlerPattern (grHandlers g) PathScope
         && matchesScope localPeer operation (grOperations g) IdScope
         && checkResourceScope localPeer localPeer resource (grResources g)
         -- Dimension 4. §5.2's default for an absent `peers` scope is
         -- {include: [local_peer_id]}, so a foreign target fails unless this grant
         -- names it or a target-minted credential relaxes it.
         --
-        -- R-g / R-T: EVERY `peers` matcher resolves the scope AND canonicalizes the
-        -- target (0.8.3.20) — the grant's own scope AND the credential's
-        -- relaxation alike. A null relaxation relaxes nothing.
-        && ( peersCover localPeer known targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
-               || maybe False (peersCover localPeer known targetPeer) relaxTo
+        -- Every `peers` matcher runs the same three §5.2 steps (0.8.3.21) — the
+        -- grant's own scope AND the credential's relaxation alike. A null
+        -- relaxation relaxes nothing; an unreadable one relaxes nothing either.
+        && ( peersMatch localPeer targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
+               || maybe False (peersMatch localPeer targetPeer) relaxTo
            )

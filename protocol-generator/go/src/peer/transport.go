@@ -307,7 +307,7 @@ func (l *Listener) serveConnection(c net.Conn) {
 // ClientConnection is an authenticated initiator-side session.
 type ClientConnection struct {
 	io         *transportIO
-	reqCounter int
+	reqCounter atomic.Int64
 
 	// populated by Handshake (the §4.4 authenticated session):
 	remotePeerID string
@@ -324,9 +324,13 @@ func (cc *ClientConnection) Capability() (Entity, bool) {
 	return cc.capability, cc.capability.Hash != nil
 }
 
+// nextRequestID allocates a connection-unique request_id. ATOMIC because Execute is
+// called concurrently (the smoke's 8-way demux): an unsynchronized `++` let two
+// goroutines take the same id, the second registration replaced the first's
+// pending channel, and the first Execute waited forever — run-s3 hung ~1 run in
+// 300 at the pre-sweep tip (§6.11(b): ids are unique per connection).
 func (cc *ClientConnection) nextRequestID() string {
-	cc.reqCounter++
-	return "req-" + itoa(cc.reqCounter)
+	return "req-" + itoa(int(cc.reqCounter.Add(1)))
 }
 
 // Dial opens a client connection and starts its reader goroutine. The client

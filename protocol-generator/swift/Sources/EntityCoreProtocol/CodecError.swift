@@ -6,7 +6,8 @@
 // `Result<T,E>` is reserved for stored/async outcomes (S3), not the codec path.
 //
 // Each case maps to a protocol-status code at the module boundary (peer layer):
-//   .nonCanonicalECF / .tagRejected / .duplicateKey / .truncated / ...  → 400 non_canonical_ecf
+//   .nonCanonicalECF / .tagRejected / .duplicateKey (decodes, not canonical) → 400 non_canonical_ecf
+//   .truncated / .malformed / .invalidUTF8 / .trailingBytes (does not decode) → 400 invalid_request
 //   .unsupportedHashFormat                                              → 400 unsupported_content_hash_format
 //   .unsupportedKeyType                                                 → 400 unsupported_key_type
 // (status mapping lives in the peer layer at S3; the codec only names the condition.)

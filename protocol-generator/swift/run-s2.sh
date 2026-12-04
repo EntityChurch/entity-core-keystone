@@ -28,6 +28,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 218 -> 221 (2026-10-02): ConstraintAllowanceTests 3 — §5.6 grant_subset's constraint
+# retention / allowance containment (byte-equal) and its non-map refusal, each row driven through
+# the chain walk AND the §6.2 `request` mint check. Plants C1–C4 in its header.
+# RAISED 214 -> 218 (2026-10-02): AttenuationTests 4 — an ill-typed scope on EITHER side of a
+# delegation link fails the §5.6 subset test (scopeSubset; chain walk and §6.2 mint check), per
+# dimension, plus the well-typed exclude-inheritance antecedent. Plants A1–A4 in its header.
+# RAISED 206 -> 214 (2026-10-02): the M1 cohort reconciliation of the 0.8.3.23 sweep —
+# ReconciliationTests 8: R1 (dispatch_path's WHOLE validate_absolute_path after verify, 2 wire
+# cases), R2 (an ill-typed scope in any dimension satisfies no dispatch, 5), R3 (an ill-typed
+# `peers` at mint is 400 invalid_request, 1). Plants P1–P8 in its header.
+# RAISED 195 -> 206 (2026-10-02): the 0.8.3.23 sweep (R-u, R-v, R-x, Tranche A). +31 / -20:
+# OneFormTests 17 (R-u), HelloTimestampTests 8 (R-v), NonCanonicalECFTests 3 (R-x),
+# TrancheATests 1 (28 cells / 50 arms in one table), RequestIDTests 2 (request_id atomicity
+# pinned); DELETED as withdrawn by 0.8.3.21: PeerScopeTests 12 (R-g) and
+# TargetCanonicalTests 7 (R-T); BindingTests 7 -> 6 (R-i inverted, two rows merged). Plants
+# for each in the files' headers.
 # RAISED 185 -> 195 (2026-10-01): R-m, R-n, R-o, R-l′, R-h′ of the 0.8.3.19 sweep, 10 cases —
 # ConnectOrderTests 4 (R-m), CallerPathTests 2 (R-n), OwnSignatureTests 1 (R-o), GrantDispatchTests 1
 # (R-l′), DeadlineTests 2 (R-h′); R-f′'s F4b row extends testHashFormatsBeforeKeyTypes (no new case).
@@ -53,7 +69,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-195}"
+FLOOR="${SWIFT_TEST_FLOOR:-221}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -35,7 +35,23 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  106 = + one R-o own-signature test (own_signature_test.go, 0.8.3.18).
 #  110 = + four R-m hash_type tests (hash_type_test.go, 0.8.3.16).
 #  111 = + one concurrent request_id test (out_request_id_test.go): the §6.11(b) cross-talk race.
-FLOOR="${GO_TEST_FLOOR:-111}"
+#  119 = 0.8.3.23 sweep: − seven R-T (target_canonical_test.go) and − eight R-g
+#        (peer_scope_test.go), both WITHDRAWN by 0.8.3.21; + thirteen R-u
+#        (one_form_test.go), + eight R-v (hello_timestamp_test.go), + two R-x
+#        (non_canonical_ecf_test.go). binding_test.go's four are inverted, not removed.
+#  120 = + one dialer request_id test (out_request_id_test.go): ClientConnection's
+#        `reqCounter++` race, which hung run-s3's 8-way demux ~1 run in 300.
+#  121 = + one Tranche A table test (tranche_a_test.go): the 28 L2 check_path_permission
+#        cells, 50 arms, as ONE top-level test — its rows are table rows, not tests, so a
+#        shrinking table is caught by the test's own 28-cell/50-arm count, not here.
+#  125 = cohort reconciliation 2026-10-02: + two R1 dispatch_path wire tests
+#        (dispatch_path_test.go), + two R2/R3 ill-typed-scope tests (ill_typed_scope_test.go).
+#  126 = + one §5.5a subset-typing test (peers_subset_test.go, 2026-10-02): `peers` and
+#        `operations` are covered under the id-scope grammar, not §5.4 path transforms.
+#  128 = + two §5.5a constraint/allowance attenuation tests (grant_attenuation_test.go,
+#        2026-10-02): grant_subset's constraint-retention and allowance-containment
+#        loops and the non-map refusal, on chain verification and the request/delegate mint.
+FLOOR="${GO_TEST_FLOOR:-128}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

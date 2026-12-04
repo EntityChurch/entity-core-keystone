@@ -5,10 +5,11 @@
 
   §1.5 v7.65 canonical Ed25519 peer_id is identity-multihash form:
     key_type = 0x01, hash_type = 0x00 (identity), digest = the RAW public_key.
-  NOTE: §7.4's "NORMATIVE" pseudocode still shows the pre-v7.65 SHA-256 form
-  (hash_type=0x01, SHA256(public_key)), which contradicts the §1.5 canonical-form
-  table. We follow §1.5 (the later, specific contract); the divergence is the
-  cohort's A-OC-007 / A-SW-008 finding — re-confirmed by this peer (§7. log).
+  ONE FORM PER key_type (§1.5, 0.8.3.21): any other hash_type — the SHA-256 form of an
+  Ed25519 key included — is NOT a peer-id. This module never constructs one, and
+  `derive` takes the hash_type from §1.5's TABLE (`PeerId.canonicalHashType`), never
+  from the key's size. (§7.4's skeleton once showed the SHA-256 form — the cohort's
+  A-OC-007 / A-SW-008 finding; 0.8.3.21's §7.4 derives in `canonical_hash_type`.)
 
   `verifySignature` is the §5.5 chain-walk crypto boundary: it calls the opaque
   FFI `ed25519Verify`, so it is part of the unproven shell, not the pure core.
@@ -22,9 +23,12 @@ namespace EntityCore.Identity
 open EntityCore (Value)
 open EntityCore.Model
 
-/-- §1.5 Ed25519 → identity-multihash peer_id: `Base58(varint(1) ‖ varint(0) ‖ pub)`. -/
+/-- §7.4 `derive_peer_id` for Ed25519, in its §1.5 canonical form — `canonicalHashType
+0x01` is identity (`0x00`), so `Base58(varint(1) ‖ varint(0) ‖ pub)`. The form comes from
+the table, whatever the key's length: a malformed over-long Ed25519 key still derives the
+identity form (and fails to verify), never the SHA-256 one. -/
 def peerIdOfPubkey (publicKey : ByteArray) : String :=
-  EntityCore.PeerId.formatPeerId 0x01 0x00 publicKey
+  EntityCore.PeerId.formatPeerId 0x01 ((EntityCore.PeerId.canonicalHashType 0x01).getD 0x00) publicKey
 
 /-- §7.4's `peer_id_of` (0.8.3.1): the peer_id of a resolved `system/peer`, DERIVED
 from `(public_key, key_type)` and never read from a field. `key_type` maps through
@@ -59,17 +63,14 @@ def peerIdKeyType (pid : String) : Option Nat := do
       else none
   go 0 0 0 10
 
-/-- Decode a Base58 peer_id into `(key_type, hash_type, digest)` (§1.5 / §7.4). `none`
-when it is not Base58 or either varint does not decode. -/
-def parsePeerId (pid : String) : Option (Nat × Nat × ByteArray) := do
-  let bs ← EntityCore.Base58.base58Decode pid
-  let (kt, n1) ← EntityCore.Codec.Varint.varintDecode bs
-  let rest := bs.extract n1 bs.size
-  let (ht, n2) ← EntityCore.Codec.Varint.varintDecode rest
-  pure (kt, ht, rest.extract n2 rest.size)
+/-- Decode a Base58 peer_id into `(key_type, hash_type, digest)` — §7.4's
+`decode_peer_id`, which lives in `PeerId` (pure) so the capability core can ask it. -/
+def parsePeerId (pid : String) : Option (Nat × Nat × ByteArray) :=
+  EntityCore.PeerId.parsePeerId pid
 
 /-- §1.5's `hash_type` registry allocates `0x00` and `0x01` and nothing else (0.8.3.16).
-This peer implements both for Ed25519 (`0x01` by the R-i carve-out). -/
+Used ONLY to decide whether a pair DECLARES a digest length (§4.7 step 4); which pair is
+a peer-id is `PeerId.isCanonicalPeerId`'s question (one form per key_type, 0.8.3.21). -/
 def allocatedHashType (ht : Nat) : Bool := ht == 0 || ht == 1
 
 /-- §4.7 step 4's "a `peer_id` that does not decode" (0.8.3.16): not Base58, a truncated
@@ -82,58 +83,16 @@ def peerIdDecodes (pid : String) : Option (Nat × Nat × ByteArray) := do
   if kt == 1 && allocatedHashType ht && d.size != 32 then none
   else pure (kt, ht, d)
 
-/-- The digest of an Ed25519 key under a `hash_type`: identity (`0x00`) is the raw key,
-SHA-256-form (`0x01`) its SHA-256 (§1.5's table). Any other hash_type has none. -/
-def ed25519Digest (hashType : Nat) (publicKey : ByteArray) : Option ByteArray :=
-  match hashType with
-  | 0 => some publicKey
-  | 1 => some (EntityCore.Crypto.sha256 publicKey)
-  | _ => none
-
-/-- §4.6 step 3 (0.8.2.29): does `pid` BIND `publicKey`? The derivation runs in the
-`hash_type` the presented peer_id DECLARES, not the canonical one — "this step tests
-the BINDING, not the FORM": a SHA-256-form peer_id for the right Ed25519 key binds, and
-only different key material fails. Compared by re-deriving the whole string, so a
-peer_id that decodes but is not the derived spelling does not bind. -/
+/-- §4.6 step 3, identity binding: `pid` is the peer-id derived from `publicKey` in its
+key_type's canonical form (§1.5 / §7.4). A presented id in a form §1.5 does not admit
+never reaches this step — `connectAuthenticate` refuses it `400 unsupported_key_type`
+first (0.8.3.21) — so this derives and compares in the ONE form: byte equality, and
+`false` means different key material (`401 identity_mismatch`). Until 0.8.3.21 this
+derived in whatever hash_type the presented id declared, so a SHA-256-form spelling of
+the key bound and was canonicalized on acceptance; `canonicalPeerId` (0.8.3.20's
+recorded-key / scope-embedded resolution) is DELETED with it. -/
 def bindsPeerId (pid : String) (publicKey : ByteArray) : Bool :=
-  match parsePeerId pid with
-  | some (1, ht, _) =>
-    match ed25519Digest ht publicKey with
-    | some d => EntityCore.PeerId.formatPeerId 1 ht d == pid
-    | none => false
-  | _ => false
-
-/-- §5.2 `canonical_peer_id(p, local_peer_id, scope_values)` (0.8.3.20): the §1.5 FORM
-canonicalization of ONE peer-id value, used for BOTH operands of the `peers` match
-(§3.6 rule 4) and for the handshake's stored-id check. THE one canonicalizer — every
-`peers` call site reaches it through `Peer.peerResolver`.
-
-Identity form (`hash_type 0x00`) is canonical and resolves to itself. A SHA-256-form
-id resolves only when its public key is ON HAND, which is exactly two cases:
-* (a) RECORDED — a `system/peer` in `known` (the store) whose key hashes to the digest;
-* (b) EMBEDDED — an identity-form value in `scopeValues` (the raw include + exclude of
-  the scope under evaluation; `*` skipped) whose key hashes to it. Needs no stored
-  state and is not §1.5's prohibited correlation: the SHA-256 form is a function of
-  the value.
-Anything else — unparseable, another key type (the R-b table: Ed25519 only), a SHA-256
-handle with no key on hand — is unresolvable (`none`). -/
-def canonicalPeerId (known : List Entity) (scopeValues : List String) (p : String) :
-    Option String :=
-  match parsePeerId p with
-  | some (1, 0, d) => if d.size == 32 then some (peerIdOfPubkey d) else none
-  | some (1, 1, d) =>
-    let recorded := known.findSome? (fun pe =>   -- (a)
-      match peerIdOf pe, bytesField pe "public_key" with
-      | some id, some pk => if baEq (EntityCore.Crypto.sha256 pk) d then some id else none
-      | _, _ => none)
-    recorded <|> scopeValues.findSome? (fun q =>   -- (b)
-      if q == "*" then none
-      else match parsePeerId q with
-        | some (1, 0, qd) =>
-          if qd.size == 32 && baEq (EntityCore.Crypto.sha256 qd) d then some (peerIdOfPubkey qd)
-          else none
-        | _ => none)
-  | _ => none
+  pid == peerIdOfPubkey publicKey
 
 /-- The `system/peer` entity (§3.5, v7.65: NO peer_id in the hashable basis). -/
 def peerEntityOfPubkey (publicKey : ByteArray) : Entity :=

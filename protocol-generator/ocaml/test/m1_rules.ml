@@ -468,16 +468,18 @@ let r_e ~check =
      invalid_request before any negotiated field is read. *)
   let protos = (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]) in
   let nonce = (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x05')) in
+  (* ...and `timestamp`, REQUIRED since R-v (§4.7 step 4, 0.8.3.22). *)
+  let ts = (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L) in
   let own_pid = (Cbor.Text "peer_id", Cbor.Text (Identity.of_seed (String.make 32 '\x06')).Identity.peer_id) in
   (* An offer list naming a reserved algorithm does not intersect; it is not refused.
      PLANT E4: refuse a hello whose hash_formats names any unknown identifier. *)
   check "R-e regression: hello offering ecfv1-sha512 + ecfv1-sha256 is accepted"
-    (fst (hello [ protos; nonce; own_pid; (Cbor.Text "hash_formats", text_arr [ "ecfv1-sha512"; "ecfv1-sha256" ]) ]) = 200);
+    (fst (hello [ protos; nonce; ts; own_pid; (Cbor.Text "hash_formats", text_arr [ "ecfv1-sha512"; "ecfv1-sha256" ]) ]) = 200);
   (* A Reserved key type IN AN ADDRESS (a peer_id) is refused with the table's code.
      PLANT E5: answer any other code for a non-0x01 hello peer_id. *)
   let reserved_pid = Peer_id.format { Peer_id.key_type = 0x04; hash_type = 0x00; digest = String.make 32 '\x01' } in
   check "R-e regression: hello peer_id under Reserved key type 0x04 -> 400 unsupported_key_type"
-    (hello [ protos; nonce; (Cbor.Text "peer_id", Cbor.Text reserved_pid) ] = (400, "unsupported_key_type"))
+    (hello [ protos; nonce; ts; (Cbor.Text "peer_id", Cbor.Text reserved_pid) ] = (400, "unsupported_key_type"))
   (* NOT written, on purpose (proposal §5 case 3): no row requires an Allocated 0x03
      to be refused or accepted. *)
 
@@ -640,8 +642,13 @@ let bounded_ok ~secs f = match bounded ~secs f with Some (Ok v) -> Some v | _ ->
 let sha256_form (id : Identity.t) =
   Peer_id.format { Peer_id.key_type = 0x01; hash_type = 0x01; digest = Hash.sha256 id.Identity.public_key }
 
-(* ── R-g — §5.2 resolve_peer_scope (0.8.2.29): FORM canonicalization of `peers`,
-      fail-closed asymmetric ─────────────────────────────────────────────────── *)
+(* R-g (§5.2 resolve_peer_scope, 0.8.2.29) was DELETED here by R-u of
+   SWEEP-RECIPE-0.8.3.20-to-0.8.3.23: 0.8.3.21 withdrew resolve_peer_scope with the
+   second spelling it resolved, and five of its twelve rows asserted ALLOW on a
+   SHA-256-form `peers` value (an include of X with X stored; an exclude of Y read as
+   excluding only Y; the PD-2 grant and its relaxation spelled SHA-256). Their
+   successors, now DENY, are R-u's rows (test/m1_sweep23.ml). [peers_grant] stays: R-u
+   builds on it. *)
 
 let peers_grant ?(handlers = [ "*" ]) ?(operations = [ "*" ]) ?(resources = [ "*"; "/*/*" ]) ?excl incl =
   Cbor.Map
@@ -652,90 +659,6 @@ let peers_grant ?(handlers = [ "*" ]) ?(operations = [ "*" ]) ?(resources = [ "*
        Cbor.Map
          ((Cbor.Text "include", text_arr incl)
           :: (match excl with Some e -> [ (Cbor.Text "exclude", text_arr e) ] | None -> []))) ]
-
-let r_g ~check =
-  let x = Identity.of_seed (String.make 32 '\x81') and y = Identity.of_seed (String.make 32 '\x82') in
-  let fresh () = Peer.create ~seed ~open_grants:false () in
-  (* check_permission for a tree get addressed at [target_spelling]'s namespace. *)
-  let allows (p : Peer.t) target_spelling g =
-    let exec =
-      Wire.make_execute ~request_id:"rg" ~uri:("/" ^ target_spelling ^ "/app/x") ~operation:"get"
-        ~params:Wire.empty_params ~author:caller.Identity.identity_hash ()
-    in
-    Capability.check_permission ~local_peer:p.Peer.local_peer ~granter_peer:p.Peer.local_peer
-      ~store:p.Peer.store exec (token_of [ g ]) ~handler_pattern:(abs p "system/tree")
-    = Capability.Allow
-  in
-  let stored (p : Peer.t) (id : Identity.t) = Store.put_entity p.Peer.store id.Identity.peer_entity; p in
-  (* Regression: an identity-form include matches as before. *)
-  check "R-g ANTECEDENT: an identity-form peers include of X matches target X"
-    (allows (fresh ()) x.Identity.peer_id (peers_grant [ x.Identity.peer_id ]));
-  (* (1) PLANT G1: match peers literally (skip resolve_peer_scope in check_permission). *)
-  check "R-g a SHA-256-form include of X, X's system/peer stored -> target X allowed"
-    (allows (stored (fresh ()) x) x.Identity.peer_id (peers_grant [ sha256_form x ]));
-  (* (3) the same include with X's key NOT on hand: dropped, no peers left -> refused. *)
-  check "R-g an unresolvable SHA-256-form include is dropped -> target X refused"
-    (not (allows (fresh ()) x.Identity.peer_id (peers_grant [ sha256_form x ])));
-  (* (3b) THE go LESSON: against an identity-form target a verbatim SHA-256 string can
-     never match, so the row above survives "keep it verbatim". Spell the TARGET the
-     same way. PLANT G2: keep an unresolvable include verbatim instead of dropping it. *)
-  let xs = sha256_form x in
-  check "R-g precondition: a SHA-256-spelled target is extracted as that spelling"
-    (Capability.extract_peer ~local_peer:(fresh ()).Peer.local_peer ("/" ^ xs ^ "/app/x") = xs);
-  check "R-g an unresolvable include does not match a target spelled the same way"
-    (not (allows (fresh ()) xs (peers_grant [ xs ])));
-  (* (2') antecedent of (2): `*` minus a RESOLVABLE exclude Y still admits X. *)
-  check "R-g ANTECEDENT: include *, exclude Y (resolvable) -> target X allowed"
-    (allows (stored (fresh ()) y) x.Identity.peer_id (peers_grant ~excl:[ sha256_form y ] [ "*" ]));
-  (* (2) PLANT G3: drop an unresolvable exclude (read "cannot tell" as "does not match")
-     -- the fail-open the function exists to close. *)
-  check "R-g include *, exclude Y UNRESOLVABLE -> the grant is skipped, target X refused"
-    (not (allows (fresh ()) x.Identity.peer_id (peers_grant ~excl:[ sha256_form y ] [ "*" ])));
-  (* PLANT G4: keep a resolvable exclude in its presented spelling (no canonicalization). *)
-  check "R-g a resolvable SHA-256-form exclude of Y excludes target Y"
-    (not (allows (stored (fresh ()) y) y.Identity.peer_id (peers_grant ~excl:[ sha256_form y ] [ "*" ])));
-  (* The PD-2 gate's Dimension 4 is a `peers` matcher too -- the grant's own scope... *)
-  let echo_res = Cbor.Map [ (Cbor.Text "targets", text_arr [ "system/handler/system/validate/echo" ]) ] in
-  let gate (p : Peer.t) ~handler_grant ~cred included =
-    Capability.check_outbound_sub_dispatch ~local_peer:p.Peer.local_peer ~target_peer:x.Identity.peer_id
-      ~handler_pattern:"system/validate/echo" ~operation:"echo" ~store:p.Peer.store ~handler_grant
-      ~resource:echo_res ~cred included
-  in
-  let echo_grant peers =
-    token_of
-      [ (match peers with
-         | Some incl ->
-             peers_grant ~handlers:[ "system/validate/echo" ] ~operations:[ "echo" ]
-               ~resources:[ "system/handler/system/validate/echo" ] incl
-         | None ->
-             grant ~handlers:[ "system/validate/echo" ] ~operations:[ "echo" ]
-               ~resources:[ "system/handler/system/validate/echo" ]) ]
-  in
-  check "R-g ANTECEDENT: PD-2 gate, grant peers SHA-256 X UNRESOLVABLE -> refused"
-    (not (gate (fresh ()) ~handler_grant:(echo_grant (Some [ sha256_form x ])) ~cred:None []));
-  (* PLANT G5: skip resolve_peer_scope on the grant's peers in check_outbound_sub_dispatch. *)
-  check "R-g PD-2 gate: grant peers SHA-256 X, X stored -> dispatch to X allowed"
-    (gate (stored (fresh ()) x) ~handler_grant:(echo_grant (Some [ sha256_form x ])) ~cred:None []);
-  (* ...and the credential's relaxation. A credential minted BY X for the local peer,
-     its peers scope spelled in X's SHA-256 form; the handler grant names no peers. *)
-  let p = fresh () in
-  let me = p.Peer.identity in
-  let cred_with peers_field =
-    Model.make ~typ:"system/capability/token"
-      (Cbor.Map
-         [ (Cbor.Text "granter", Cbor.Bytes x.Identity.identity_hash);
-           (Cbor.Text "grantee", Cbor.Bytes me.Identity.identity_hash);
-           (Cbor.Text "grants", Cbor.Array [ Cbor.Map peers_field ]) ])
-  in
-  let carried c = inc [ me.Identity.peer_entity; x.Identity.peer_entity; Identity.sign_entity x c ] in
-  let plain = cred_with [] in
-  check "R-g ANTECEDENT: PD-2 gate, a target-minted credential with peers absent relaxes to X"
-    (gate p ~handler_grant:(echo_grant None) ~cred:(Some plain) (carried plain));
-  let shaped = cred_with [ (Cbor.Text "peers", scope [ sha256_form x ]) ] in
-  ignore (stored p x);
-  (* PLANT G6: skip resolve_peer_scope on the relaxation scope. *)
-  check "R-g PD-2 gate: the credential's relaxation spelled SHA-256 X, X stored -> allowed"
-    (gate p ~handler_grant:(echo_grant None) ~cred:(Some shaped) (carried shaped))
 
 (* ── R-i — §4.6 step 3 tests the BINDING, not the FORM (0.8.2.29) ──────────────
    Driven through the connect handler in-process, so the STORED remote id -- the half
@@ -757,6 +680,8 @@ let handshake_as (signer : Identity.t) ?hello_id auth_id =
       (Cbor.Map
          [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]);
            (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x07'));
+           (* REQUIRED since R-v (§4.7 step 4, 0.8.3.22). *)
+           (Cbor.Text "timestamp", Cbor.Uint 1_700_000_000_000L);
            (Cbor.Text "peer_id", Cbor.Text hello_id) ])
   in
   let h = Peer.connect_handler p conn (exec "hello" hello) ~included:[] in
@@ -776,34 +701,37 @@ let handshake_as (signer : Identity.t) ?hello_id auth_id =
     in
     (o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code"), conn.Peer.hello_peer_id)
 
+(* R-i was "the BINDING, not the FORM" (0.8.2.29). 0.8.3.21 withdrew it: a SHA-256-form
+   peer_id never reaches step 3 -- 400 unsupported_key_type at step 7 (hello) or step
+   3's place (authenticate) -- and nothing is canonicalized on acceptance. Four of the
+   seven rows asserted the withdrawn behaviour and are INVERTED below (R-u of
+   SWEEP-RECIPE-0.8.3.20-to-0.8.3.23); the three attack/structure rows stand.
+   PLANTS now: U1 (accept the SHA-256 form at hello) -> rows 1-2; U1b (bind in the
+   presented hash_type at authenticate) -> rows 4-5. *)
 let r_i ~check =
   let me = Identity.of_seed (String.make 32 '\x91') and other = Identity.of_seed (String.make 32 '\x92') in
   let s = sha256_form me in
-  (* (1) PLANT I1: compare the presented string to the canonical derivation (the
-     pre-fix code). PLANT I2: do not canonicalize on acceptance (keep the presented id). *)
-  check "R-i a SHA-256-form peer_id for the presented key binds, and the stored remote id is CANONICAL"
-    (handshake_as me ~hello_id:s s = (200, "", Some me.Identity.peer_id));
-  (* Was "hello with no peer_id": since R-f′ a hello without a peer_id is 400 at
-     step 4, so the row now presents the SHA-256 form at hello and the canonical one at
-     authenticate -- the stored id is still canonical, and the hello/authenticate
-     comparison runs in the reverse direction from (3). *)
-  check "R-i hello SHA-256 form, authenticate canonical: the stored remote id is the canonical form"
-    (handshake_as me ~hello_id:s me.Identity.peer_id = (200, "", Some me.Identity.peer_id));
+  (* INVERTED (was: binds, stored id canonical -> 200). *)
+  check "R-i/R-u a SHA-256-form peer_id at hello -> 400 unsupported_key_type, nothing stored"
+    (handshake_as me ~hello_id:s s = (400, "hello-refused", None));
+  (* INVERTED (was: hello SHA-256, authenticate canonical -> 200 canonical). *)
+  check "R-i/R-u hello SHA-256 form, authenticate canonical -> the hello is refused 400"
+    (handshake_as me ~hello_id:s me.Identity.peer_id = (400, "hello-refused", None));
   (* (2) the attack row. PLANT I3: test only the key_type (accept any Ed25519-typed id). *)
   check "R-i a peer_id for ANOTHER key (identity form) -> 401 identity_mismatch"
     (let st, c, _ = handshake_as me other.Identity.peer_id in (st, c) = (401, "identity_mismatch"));
-  check "R-i a peer_id for ANOTHER key (SHA-256 form) -> 401 identity_mismatch"
-    (let st, c, _ = handshake_as me (sha256_form other) in (st, c) = (401, "identity_mismatch"));
-  (* (3) PLANT I4: compare hello and authenticate peer_ids as strings. *)
-  check "R-i hello canonical + authenticate SHA-256 form, same key -> accepted"
-    (let st, _, _ = handshake_as me ~hello_id:me.Identity.peer_id s in st = 200);
-  (* (3') antecedent. PLANT I5: skip the hello comparison. *)
+  (* INVERTED (was: 401 identity_mismatch): the FORM is refused first, at step 3's place. *)
+  check "R-i/R-u a peer_id for ANOTHER key (SHA-256 form) -> 400 unsupported_key_type"
+    (let st, c, _ = handshake_as me (sha256_form other) in (st, c) = (400, "unsupported_key_type"));
+  (* INVERTED (was: accepted). *)
+  check "R-i/R-u hello canonical + authenticate SHA-256 form, same key -> 400 unsupported_key_type"
+    (let st, c, _ = handshake_as me ~hello_id:me.Identity.peer_id s in (st, c) = (400, "unsupported_key_type"));
+  (* (3') PLANT I5: skip the hello comparison. *)
   check "R-i hello naming ANOTHER key, authenticate own -> 401 identity_mismatch"
     (let st, c, _ = handshake_as me ~hello_id:other.Identity.peer_id me.Identity.peer_id in
      (st, c) = (401, "identity_mismatch"));
   (* An undecodable peer_id is STRUCTURE (§4.7 step 4, R-f′ 0.8.3.14): 400
-     invalid_request, ahead of §4.6 step 3. Until R-f′ this row pinned 401
-     identity_mismatch. PLANT I6 (now): answer 401 identity_mismatch for it. *)
+     invalid_request, ahead of §4.6 step 3. PLANT I6: answer 401 identity_mismatch. *)
   check "R-i an unparseable authenticate peer_id -> 400 invalid_request (R-f′ step 4)"
     (let st, c, _ = handshake_as me "0OIl-not-base58" in (st, c) = (400, "invalid_request"))
 
@@ -1151,70 +1079,13 @@ let r_s1 ~check =
   check "R-S1 a write to a hung-up client is EPIPE and the host survives"
     (first || second)
 
-(* SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 R-T -- §5.2 canonical_peer_id on the TARGET operand
-   of the `peers` match (0.8.3.20, register F91). Every case is asserted at BOTH sites,
-   check_permission and the §1.4 PD-2 gate, as separate rows so a plant names its site.
-   No oracle check asks any of them; these rows are the gate.
-   PLANTS:
-     T1 match the target raw in [peers_match]           -> cases 1, 2, 5, 6
-     T2 delete canonical_peer_id's scope-embedded arm    -> case 6 (case 1 does NOT see
-        it: the fail-closed arm denies an unresolvable target anyway)
-     T3 match the raw target when it is unresolvable     -> case 5
-     T4 make [peers_match] always false                  -> case 4, case 5's antecedent, 6 *)
-let r_t ~check =
-  let x = Identity.of_seed (String.make 32 '\x91') and y = Identity.of_seed (String.make 32 '\x92') in
-  let fresh () = Peer.create ~seed ~open_grants:false () in
-  let stored (p : Peer.t) (id : Identity.t) = Store.put_entity p.Peer.store id.Identity.peer_entity; p in
-  let permits (p : Peer.t) target ?excl incl =
-    let exec =
-      Wire.make_execute ~request_id:"rt" ~uri:("/" ^ target ^ "/app/x") ~operation:"get"
-        ~params:Wire.empty_params ~author:caller.Identity.identity_hash ()
-    in
-    Capability.check_permission ~local_peer:p.Peer.local_peer ~granter_peer:p.Peer.local_peer
-      ~store:p.Peer.store exec (token_of [ peers_grant ?excl incl ]) ~handler_pattern:(abs p "system/tree")
-    = Capability.Allow
-  in
-  let gate_admits (p : Peer.t) target ?excl incl =
-    let echo = "system/handler/system/validate/echo" in
-    Capability.check_outbound_sub_dispatch ~local_peer:p.Peer.local_peer ~target_peer:target
-      ~handler_pattern:"system/validate/echo" ~operation:"echo" ~store:p.Peer.store
-      ~handler_grant:
-        (token_of
-           [ peers_grant ~handlers:[ "system/validate/echo" ] ~operations:[ "echo" ] ~resources:[ echo ]
-               ?excl incl ])
-      ~resource:(Cbor.Map [ (Cbor.Text "targets", text_arr [ echo ]) ])
-      ~cred:None []
-  in
-  let both what p target ?excl incl ~want =
-    check ("R-T " ^ what ^ " [check_permission]") (permits p target ?excl incl = want);
-    check ("R-T " ^ what ^ " [PD-2 gate]") (gate_admits p target ?excl incl = want)
-  in
-  let yi = y.Identity.peer_id and ys = sha256_form y in
-  (* Case 1 -- the discriminating vector: Y's key NOT recorded; the identity-form
-     exclude embeds it. PLANT T1. *)
-  both "case 1: include *, exclude Y; target Y SHA-256, Y not recorded -> deny"
-    (fresh ()) ys ~excl:[ yi ] [ "*" ] ~want:false;
-  (* Case 2 -- the same, Y recorded. PLANT T1. *)
-  both "case 2: include *, exclude Y; target Y SHA-256, Y recorded -> deny"
-    (stored (fresh ()) y) ys ~excl:[ yi ] [ "*" ] ~want:false;
-  (* Case 3 -- control: Y in identity form. *)
-  both "case 3: include *, exclude Y; target Y identity -> deny"
-    (fresh ()) yi ~excl:[ yi ] [ "*" ] ~want:false;
-  (* Case 4 -- positive control: Z != Y in canonical form, so the denials above are not
-     a grant that admits nothing. PLANT T4. *)
-  both "case 4: include *, exclude Y; target Z canonical -> allow"
-    (fresh ()) x.Identity.peer_id ~excl:[ yi ] [ "*" ] ~want:true;
-  (* Case 5 -- an unresolvable target does not satisfy even `*`. PLANT T3. *)
-  both "case 5: include *; target an UNRECORDED key's SHA-256 handle -> deny"
-    (fresh ()) (sha256_form x) [ "*" ] ~want:false;
-  (* ...and its antecedent: the SAME handle with the key recorded resolves, so case 5
-     denies for the reason it names, not because a SHA-256 target never matches. *)
-  both "case 5 ANTECEDENT: include *; the same handle, key recorded -> allow"
-    (stored (fresh ()) x) (sha256_form x) [ "*" ] ~want:true;
-  (* Case 6 -- the ONLY row that sees the scope-embedded arm: every DENY above denies
-     with or without it. PLANT T2. *)
-  both "case 6: include [X identity]; target X SHA-256, X not recorded -> allow"
-    (fresh ()) (sha256_form x) [ x.Identity.peer_id ] ~want:true
+(* R-T (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19, §5.2 canonical_peer_id on the TARGET,
+   0.8.3.20) was DELETED here by R-u of SWEEP-RECIPE-0.8.3.20-to-0.8.3.23: 0.8.3.21
+   withdrew canonical_peer_id. Its 14 rows: case 6 (include [X identity], target X
+   SHA-256 -> ALLOW) and case 5's antecedent (include *, a stored key's SHA-256 handle
+   -> ALLOW) asserted withdrawn behaviour and now DENY (R-u case 4 and case 2'); cases
+   1-3 and 5 still DENY, now for the target's FORM; case 4 (target Z canonical ->
+   ALLOW) is R-u's case 3'. All are re-asserted in test/m1_sweep23.ml. *)
 
 (* ── R-f′ — §4.7's TOTAL refusal order (0.8.3.5, total at 0.8.3.14) and §4.6
       Hardening's nonce consumption (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) ──────────

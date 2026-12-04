@@ -1,8 +1,12 @@
-// BindingTests.swift — R-i of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13: §4.6 step 3 tests the
-// BINDING, not the FORM (0.8.2.29; CONFORMANCE-MATRIX fn ¹⁴(c)). A well-formed
-// non-canonical peer_id that decodes to the presented key binds and is CANONICALIZED ON
-// ACCEPTANCE; `401 identity_mismatch` is for different key material only; hello and
-// authenticate ids are compared canonically.
+// BindingTests.swift — R-i of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13, as REVERSED by R-u of
+// SWEEP-RECIPE-0.8.3.20-to-0.8.3.23 (§1.5 one form per key_type, 0.8.3.21). §4.6 step 3
+// derives and compares in the ONE form: a SHA-256-form peer_id for the presented key
+// never reaches it — 400 unsupported_key_type at step 3's place — and 401
+// identity_mismatch means only different key material. At 0.8.2.29–0.8.3.20 the SHA-256
+// form BOUND and was canonicalized on acceptance; `testSha256FormBindsAndIsCanonicalized`
+// and `testHelloAndAuthenticateCompareCanonically` asserted that and are INVERTED here
+// (now `testSha256FormIsRefusedNotBound`, `testHelloAndAuthenticateCompareAsStrings`),
+// and the SHA-256 arms of the two mismatch rows likewise.
 //
 // Driven through `Peer.dispatch` (hello, then authenticate, on one connection id), so
 // the STORED remote id — the half the wire cannot see — is asserted directly from the
@@ -10,6 +14,7 @@
 
 import XCTest
 import Foundation
+import Crypto
 @testable import EntityCoreProtocol
 
 final class BindingTests: XCTestCase {
@@ -17,7 +22,9 @@ final class BindingTests: XCTestCase {
     let me = try! Identity(seed: Array(repeating: UInt8(0x91), count: 32))
     let other = try! Identity(seed: Array(repeating: UInt8(0x92), count: 32))
 
-    func sha(_ id: Identity) -> String { Capability.sha256FormPeerID(publicKey: id.publicKey) }
+    func sha(_ id: Identity) -> String {
+        PeerID(keyType: 0x01, hashType: 0x01, digest: Array(SHA256.hash(data: id.publicKey))).format()
+    }
 
     struct Outcome { let status: UInt64?; let code: String?; let stored: String?; let boundAtCanonical: Bool }
 
@@ -58,69 +65,61 @@ final class BindingTests: XCTestCase {
         return Outcome(status: st, code: code, stored: stored, boundAtCanonical: bound)
     }
 
-    // Precondition: the SHA-256 spelling really is a different string.
+    // Precondition: the SHA-256 spelling really is a different string, and it does not
+    // bind (one form per identity).
     func testTheSpellingsDiffer() {
         XCTAssertNotEqual(sha(me), me.peerID)
-        XCTAssertEqual(Capability.bindsPeerID(sha(me), publicKey: me.publicKey), me.peerID)
-        XCTAssertNil(Capability.bindsPeerID(sha(other), publicKey: me.publicKey))
+        XCTAssertFalse(Capability.bindsPeerID(sha(me), publicKey: me.publicKey))
+        XCTAssertTrue(Capability.bindsPeerID(me.peerID, publicKey: me.publicKey))
+        XCTAssertFalse(Capability.bindsPeerID(other.peerID, publicKey: me.publicKey))
     }
 
-    // Antecedent: the canonical handshake still succeeds and stores the canonical id.
+    // Antecedent: the canonical handshake succeeds and stores the presented (canonical) id.
     func testCanonicalHandshakeStillBinds() async throws {
         let o = try await handshake(signer: me, helloID: me.peerID, authID: me.peerID)
         XCTAssertEqual(o.status, 200, "canonical handshake: \(o.code ?? "")")
         XCTAssertEqual(o.stored, me.peerID)
+        XCTAssertTrue(o.boundAtCanonical)
     }
 
-    // (1) a SHA-256-form peer_id for the presented key BINDS, and the stored remote id
-    // (and the path its system/peer is bound at) is CANONICAL.
-    // PLANT I1: compare the presented string to the canonical derivation (pre-fix code).
-    // PLANT I2: store the PRESENTED spelling (`session.remotePeerID = peerIDClaim`).
-    func testSha256FormBindsAndIsCanonicalized() async throws {
-        let o = try await handshake(signer: me, helloID: sha(me), authID: sha(me))
-        XCTAssertEqual(o.status, 200, "SHA-256-form peer_id for the presented key refused: \(o.code ?? "")")
-        XCTAssertEqual(o.stored, me.peerID, "stored remote id is not canonical — canonicalize on acceptance")
-        XCTAssertTrue(o.boundAtCanonical, "the remote's system/peer is not bound under its CANONICAL peer_id")
+    // (1) INVERTED: a SHA-256-form authenticate peer_id for the presented key is refused
+    // 400 unsupported_key_type, and the stored remote id is NOT rewritten.
+    // PLANT I1: bind it (the 0.8.2.29 code — derive in the presented hash_type).
+    func testSha256FormIsRefusedNotBound() async throws {
+        let o = try await handshake(signer: me, helloID: me.peerID, authID: sha(me))
+        XCTAssertEqual(o.status, 400, "SHA-256-form authenticate peer_id: \(o.code ?? "")")
+        XCTAssertEqual(o.code, "unsupported_key_type")
+        XCTAssertEqual(o.stored, me.peerID, "the stored remote id was rewritten — there is no canonicalize-on-acceptance")
+        XCTAssertFalse(o.boundAtCanonical, "a refused authenticate bound the remote's system/peer")
     }
 
-    // (2) attack row / antecedent: a peer_id for ANOTHER key, in either form, is
-    // identity_mismatch. PLANT I3: compare only the key-type, or accept any well-formed id.
+    // (2) attack row: a canonical peer_id for ANOTHER key is identity_mismatch; the other
+    // key's SHA-256 form is not a peer-id and never reaches step 3.
+    // PLANT I3: compare only the key-type, or accept any well-formed id.
     func testOtherKeyIsIdentityMismatch() async throws {
-        for id in [other.peerID, sha(other)] {
-            let o = try await handshake(signer: me, helloID: id, authID: id)
-            XCTAssertEqual(o.status, 401, "peer_id \(id) for another key")
-            XCTAssertEqual(o.code, "identity_mismatch", "peer_id \(id) for another key")
-        }
+        let o = try await handshake(signer: me, helloID: other.peerID, authID: other.peerID)
+        XCTAssertEqual(o.status, 401, "peer_id for another key")
+        XCTAssertEqual(o.code, "identity_mismatch")
+        let s = try await handshake(signer: me, helloID: me.peerID, authID: sha(other))
+        XCTAssertEqual(s.status, 400, "SHA-256 form of another key")
+        XCTAssertEqual(s.code, "unsupported_key_type")
     }
 
     // A peer_id that does not PARSE is STRUCTURE, §4.7 step 4 (R-f′, 0.8.3.14):
     // `400 invalid_request`, ahead of every §4.6 step. A parse failure is not a "form"
-    // and not a mismatch. (Until R-f′ this row pinned 401 identity_mismatch; §4.7 now
-    // lists "a `peer_id` that does not decode as a peer-id" among the structure members.)
-    // PLANT I6: let an unparseable peer_id reach step 3 (401 identity_mismatch).
+    // and not a mismatch. PLANT I6: let an unparseable peer_id reach step 3.
     func testUnparseablePeerIDIsStructure() async throws {
         let o = try await handshake(signer: me, helloID: me.peerID, authID: "0OIl-not-base58")
         XCTAssertEqual(o.status, 400)
         XCTAssertEqual(o.code, "invalid_request")
     }
 
-    // (3) hello canonical, authenticate SHA-256 form, same key → one identity; and the
-    // reverse. PLANT I4: compare the hello and authenticate ids as strings.
-    func testHelloAndAuthenticateCompareCanonically() async throws {
-        let a = try await handshake(signer: me, helloID: me.peerID, authID: sha(me))
-        XCTAssertEqual(a.status, 200, "hello canonical + authenticate SHA-256 form: \(a.code ?? "")")
-        let b = try await handshake(signer: me, helloID: sha(me), authID: me.peerID)
-        XCTAssertEqual(b.status, 200, "hello SHA-256 form + authenticate canonical: \(b.code ?? "")")
-        XCTAssertEqual(b.stored, me.peerID)
-    }
-
-    // (3′) antecedent: a hello naming a DIFFERENT identity still mismatches, in either
-    // form. PLANT I5: skip the hello comparison.
-    func testHelloForAnotherKeyMismatches() async throws {
-        for id in [other.peerID, sha(other)] {
-            let o = try await handshake(signer: me, helloID: id, authID: me.peerID)
-            XCTAssertEqual(o.status, 401, "hello as \(id)")
-            XCTAssertEqual(o.code, "identity_mismatch", "hello as \(id)")
-        }
+    // (3) INVERTED: hello and authenticate ids are compared as STRINGS — one form per
+    // identity. Hello naming another (canonical) identity mismatches even though the
+    // authenticate binds. PLANT I5: skip the hello comparison.
+    func testHelloAndAuthenticateCompareAsStrings() async throws {
+        let o = try await handshake(signer: me, helloID: other.peerID, authID: me.peerID)
+        XCTAssertEqual(o.status, 401, "hello as another identity")
+        XCTAssertEqual(o.code, "identity_mismatch")
     }
 }

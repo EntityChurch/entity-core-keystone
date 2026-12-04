@@ -22,7 +22,27 @@
 #
 #   usage: sh selftest-floor.sh <selftest command...>
 #   224 = + 1 concurrent outbound request_id row (outIdCases): the §6.11(b) cross-talk race.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-224}"
+#   379 = the 0.8.3.23 sweep (SWEEP-RECIPE-0.8.3.20-to-0.8.3.23), 2026-10-02:
+#         − 28 R-g/R-T rows (withdrawn by 0.8.3.21) − 1 R-i row (9 → 8, five inverted)
+#         + R-x 57 (1 antecedent + 26 wire rows over a socket + 30 codec partition rows)
+#         + R-u 56 + R-v 20 + Tranche A 51 (1 shape row + 50 arms over the 28 L2 cells).
+#   465 = + RZ 86, the cohort reconciliation (2026-10-02): R1 15 (dispatch_path's full
+#         validate_absolute_path: 7 bad paths -> 400 invalid_path, 3 unsigned keep 401,
+#         3 local spellings 200, 2 foreign-namespace 400 invalid_request) · R2 53 (ill-typed
+#         scope in any dimension: 4 dims x 4 shapes x 3 sites + 2 antecedents + 3 real
+#         dispatch rows) · R3 18 (mint peers shape, 3 ops x (5 refusals + 1 antecedent)).
+#   501 = + RZA 36, the attenuation reconciliation (2026-10-02): an ill-typed scope on
+#         EITHER side of a delegation link fails `grantSubset` (1 antecedent + 4 dims x
+#         (3 shapes x parent/child + 2 real-array-exclude antecedents) + 3 wire rows).
+#   540 = + CA 39, §5.5a constraint/allowance attenuation (0.8.3.23 text, 2026-10-02):
+#         12 rows (8 refusals + 4 antecedents) x (chain walk, request mint, delegate mint)
+#         + 3 wire rows (1 antecedent + leaf drops a constraint + leaf adds an allowance).
+#   549 = + 9 CA null rows (2026-10-02, cohort rule shared with go/ocaml/swift): a PRESENT
+#         CBOR null constraints/allowances reads as ABSENT ({}) — §5.5a's `x or {}`, §1's
+#         "SHOULD treat as equivalent to absent"; any other non-map still fails. 3 rows
+#         (both-null accept · parent-null/child-none accept · parent c1/child-null refuse)
+#         x (chain walk, request mint, delegate mint).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-549}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

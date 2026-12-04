@@ -84,17 +84,18 @@ public enum Wire {
         return try CBOR.encode(.map(pairs))
     }
 
-    /// Decode envelope bytes into `Envelope`. The root entity and each included
-    /// entity are decoded; tags (N2) and duplicate keys are rejected by the codec.
-    /// Recover ONLY the `request_id` from a frame the strict decoder rejected, so
-    /// the rejection can be delivered as a correlated `400 non_canonical_ecf`
-    /// response (§6.3) instead of silence or a closed connection.
+    /// Recover ONLY the `request_id` from a frame the strict decoder rejected, so the
+    /// rejection can be delivered as a correlated coded response (§4.11) instead of an
+    /// uncorrelated one. `CBOR.decodeAllowingTags` is `decode`'s well-formedness pass: it
+    /// reads every non-canonical member liberally and looks THROUGH a tag at every step of
+    /// the path (the whole frame, the root, its data, the request_id itself) — a tag
+    /// anywhere is a refusal since 0.8.3.23, and the id it wraps still survives. Bytes
+    /// that do not decode at all have no id to salvage. Until the 0.8.3.23 sweep this
+    /// skipped tags only, so every other member (non-minimal, indefinite, duplicate key)
+    /// answered UNCORRELATED.
     ///
-    /// The frame stays rejected. Nothing else is read out of it: no entity is
-    /// built, nothing is stored, the tag is discarded rather than interpreted. The
-    /// envelope and entity-wrapper shapes are fixed maps with no legal tag position
-    /// (§6.3), so a frame whose only defect is a tag inside some entity's `data`
-    /// still has a structurally sound root — exactly the case this recovers.
+    /// The frame stays rejected. Nothing else is read out of it: no entity is built,
+    /// nothing is stored, the offending item is never interpreted.
     public static func salvageRequestID(_ bytes: [UInt8]) -> String? {
         guard let v = try? CBOR.decodeAllowingTags(bytes),
               let root = v.mapValue("root"),
@@ -109,6 +110,8 @@ public enum Wire {
         guard case .map = value, let rootVal = value.mapValue("root") else {
             throw .malformed("envelope missing root")
         }
+        // Decode envelope bytes into `Envelope`. The root entity and each included entity
+        // are decoded; every non-canonical member is refused by the codec (`CBOR.decode`).
         let root = try entityFromValue(rootVal)
         _ = try admitReceived(root)
         var included: [HashKey: Entity] = [:]
@@ -193,22 +196,26 @@ public enum Wire {
     ///       EXECUTE_RESPONSE                  400 invalid_request        (§3.3, §4.11 — in
     ///                                                                     dispatch, not here)
     ///
-    /// The CBOR tag-policy arm keeps `non_canonical_ecf` and that is deliberate. §4.11
-    /// rules the code non-conformant *"on the framing arm"* and gives its reason in the
-    /// same sentence: `ENTITY-CBOR-ENCODING` §5.4 *"defines that code for CBOR tag-policy
-    /// violations specifically"*, which that document still MUSTs at decode time. The two
-    /// texts are compatible only if the tag case is not read as part of the framing arm,
-    /// even though §4.11's row says "non-canonical CBOR" and a tagged frame is literally
-    /// that. Reported as an ambiguity rather than resolved here; this branch takes the
-    /// reading that keeps BOTH MUSTs satisfiable and preserves the behaviour the
-    /// `tag_reject` vectors were written against.
+    ///     non-canonical ECF — bytes that
+    ///       DO decode as CBOR and are not
+    ///       canonical, any member, anywhere   400 non_canonical_ecf    (§1.11, §4.7, §4.11;
+    ///                                                                   ECF §6.3, §9.2)
+    ///
+    /// The last row is a CLASS (0.8.2.27): a tag at any position (0.8.3.23 widened it from
+    /// `data` to the envelope, entity wrappers and the whole frame), a non-minimal integer
+    /// or length, an indefinite length, keys out of order, a duplicate key, a non-shortest
+    /// or non-canonical float, a simple value ECF does not have. `CBOR.decode` throws one
+    /// of `.tagRejected` / `.duplicateKey` / `.nonCanonicalECF` for every member and
+    /// leaves bytes that do not decode — the framing arm — in the other cases. Until the
+    /// 0.8.3.23 sweep only the tag reached this code; every other member answered
+    /// `invalid_request`, and key order and float width were admitted.
     public static func preAdmissionRefusal(_ e: CodecError) -> (status: UInt64, code: String) {
         switch e {
         case .frameTooLarge: return (413, "payload_too_large")
         case .hashMismatch: return (400, "hash_mismatch")
         // §1.2 (0.8.3.8/.12): a code in an address this peer does not recompute.
         case .unsupportedHashFormat: return (400, "unsupported_content_hash_format")
-        case .tagRejected: return (400, "non_canonical_ecf")
+        case .tagRejected, .duplicateKey, .nonCanonicalECF: return (400, "non_canonical_ecf")
         default: return (400, "invalid_request")
         }
     }
