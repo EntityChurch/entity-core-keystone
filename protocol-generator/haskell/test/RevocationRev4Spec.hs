@@ -79,10 +79,8 @@ groupRoot signers k grantee grants =
     ( VMap
         [ ( VText "granter"
           , VMap
-              ( [(VText "signers", VArray (map (VBytes . idIdentityHash) signers)), (VText "threshold", VUInt k)]
-                  -- rev 6 (re-pointed 2026-10-08): the required audience, the first signer.
-                  ++ [(VText "audience", VBytes (idIdentityHash a)) | (a : _) <- [signers]]
-              )
+              [(VText "signers", VArray (map (VBytes . idIdentityHash) signers)), (VText "threshold", VUInt k)]
+              -- (revision 12: the rev-6 audience is withdrawn; landed shape)
           )
         , (VText "grantee", VBytes (idIdentityHash grantee))
         , (VText "grants", VArray grants)
@@ -161,7 +159,7 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves i
       sc r `shouldBe` (403, Just "capability_denied")
       getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isNothing)
 
-    it "the target's GRANTEE presenting it, the token granting revoke on itself: 200 and the marker, revoked_by = the grantee" $ do
+    it "the target's GRANTEE presenting it, the token granting revoke on itself: 200 and the marker, with no revoked_by (rev 12 X2)" $ do
       h <- newH True
       let cl = hClient h
           root = tok (hOwner h) cl Nothing [openGrant] []
@@ -169,7 +167,7 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves i
           bundle = [root, signEntity (hOwner h) root, link, signEntity cl link, idPeerEntity w, idPeerEntity cl]
       sc <$> revokeB h w link bundle `shouldReturn` (200, Nothing)
       Just m <- getAt h (markerPath h link)
-      bytesField m "revoked_by" `shouldBe` Just (idIdentityHash w)
+      field m "revoked_by" `shouldBe` Nothing
       field m "charged_to" `shouldBe` Nothing
 
     it "the target's GRANTEE presenting it, the token WITHOUT revoke scope: 403, nothing written" $ do

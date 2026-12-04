@@ -38,16 +38,18 @@ var floorTypeHashes = map[string]string{
 	"system/capability/id-scope":           "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
 	"system/capability/path-scope":         "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",
 	"system/capability/request":            "ed632487bd13c3bd7d4fa1aab52c45c9392efc81784769f51d92d793d2eec8bc",
-	"system/capability/revocation":         "959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584",
+	// Revision 12 S-7: + `expires_at` (optional). THIS PEER'S RENDER of the rev-12 shape,
+	// not a shared corpus vector (none carries it yet). The landed-0.8.3.25 vector, without
+	// expires_at, was 959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584.
+	"system/capability/revocation":         "7eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b",
 	"system/capability/revoke-request":     "fc7e38519508a5545c68ec7d05f7bdfbff25937bd41a8841660a6fb8056d990c",
 	"system/capability/delegate-request":   "4bbde1cc47eeafb1c5dc5c5421d1575da6e4e776ef233505d55cee0a07228ef5",
 	"system/capability/delegation-caveats": "21782403f0fd2200e91f4617b6131dededbb8791e579a271ac16697deb1af00c",
 	"system/capability/policy-entry":       "35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7",
 	"system/capability/token":              "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b",
-	// + `audience: system/hash` (required), S-7 kept by revision 11 (2026-10-11). The
-	// landed-0.8.3.25 vector, without audience, was 3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079;
-	// this value is this peer's render, not a shared corpus vector (none carries it yet).
-	"system/capability/multi-granter": "71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6",
+	// The landed-0.8.3.25 vector again (revision 12 withdrew `audience`; with it, revisions
+	// 6–11, this peer rendered 71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6).
+	"system/capability/multi-granter": "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079",
 	"system/handler":                  "dd2302c241b75a2f412b6208b0140782dcc1443280a27c27a5baa4d6c0919935",
 	"system/handler/interface":        "a8b9f03f9692f9b39a1040dd2139afcf8a49b3746719ae5681a1dbd32f7e621a",
 	"system/handler/manifest":         "cae7ff32dada03996aaf05682ef7413746606e7c31ba47e025e9c26d63f1e2e7",

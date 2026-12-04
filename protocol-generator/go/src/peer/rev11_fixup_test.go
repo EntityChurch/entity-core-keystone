@@ -6,7 +6,7 @@ package peer
 //       3–4): the requested grants ⊆ the entry's grants when an entry matches; the
 //       entry's ttl_ms enters the MIN_DEFINED expiry; no entry → no such bound; an
 //       EMPTY entry refuses every non-empty request (CAP-2's ceiling reading).
-//   F2  S-9 retention gains a term: a LIVE SESSION with the key is a dependency.
+//   F2  (S-9 retention's live-session term — DELETED with S-9 by revision 12.)
 
 import (
 	"testing"
@@ -115,44 +115,4 @@ func TestRev11FixupRequestAppliesTheMatchedPolicyEntry(t *testing.T) {
 	r4Expect(t, fxRequest(p, k, callerCap,
 		r11Grant([]string{"system/handler"}, []string{"*"}, []string{"*"})), 403, "scope_exceeds_authority",
 		"no entry: still bounded by the caller's token")
-}
-
-func TestRev11FixupLiveSessionIsADependency(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	carry := func(k Identity) {
-		rv, sg := r56Revocation(k, k)
-		r56Get(p, c.f.y, c.l1.Hash, r11Copy(c.inc, rv, sg, k.PeerEntity()))
-	}
-
-	// K is connected and nothing else here depends on it.
-	k, _ := MakeIdentity(fixedSeed(0xE1))
-	o, live := r11Handshake(t, p, k)
-	r4Expect(t, o, 200, "", "antecedent: K authenticates")
-	tok, _ := r11Token(o)
-
-	// Another peer carries K's self-revocation.
-	carry(k)
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, k)); !ok {
-		t.Error("a key with a live session here: its revocation is persisted")
-	}
-	if !live.ended.Load() {
-		t.Error("binding it ends K's live session")
-	}
-	exec := MakeExecute("fx", "/"+p.localPeer+"/system/tree", "get", EmptyParams(),
-		withAuthor(k.IdentityHash()), withCapability(tok.Hash), withResource(ResourceTarget("app/x")))
-	next := p.runChain(live, NewEnvelope(exec, k.PeerEntity(), k.SignEntity(exec), tok), exec, "/"+p.localPeer+"/system/tree")
-	r4Expect(t, next, 401, "peer_revoked", "K's next request on its session")
-	o, _ = r11Handshake(t, p, k)
-	r4Expect(t, o, 401, "peer_revoked", "K's next authenticate")
-
-	// A session that has closed is no longer a dependency.
-	j, _ := MakeIdentity(fixedSeed(0xE2))
-	o, gone := r11Handshake(t, p, j)
-	r4Expect(t, o, 200, "", "antecedent: J authenticates")
-	p.untrackConn(gone)
-	carry(j)
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, j)); ok {
-		t.Error("a key whose only session closed: nothing depends on it, not persisted")
-	}
 }

@@ -282,9 +282,6 @@ func (l *Listener) serveConnection(c net.Conn) {
 	// wire the §6.13(b) outbound seam to this connection's io (§6.11 reentry).
 	cn.outbound = tio.outbound
 	cn.outboundWithin = tio.outboundWithin
-	// S-9: binding a revocation of the key this session authenticated as ends it.
-	cn.closeFn = tio.closeIO
-	defer l.peer.untrackConn(cn)
 	onExecute := func(env Envelope) {
 		// per-request isolation: a panic on one adversarial request must NOT tear
 		// down the connection (§4.9 no-crash; §3.3 every EXECUTE gets a response).

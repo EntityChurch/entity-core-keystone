@@ -120,14 +120,6 @@ LEAN_EXPORT lean_obj_res ec_tcp_close(uint32_t fd, lean_obj_arg w) {
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* tcpShutdown : UInt32 -> IO Unit  (S-9: end a session from another thread; the
- * reader's blocking recv then returns EOF, which a bare close() does not guarantee). */
-LEAN_EXPORT lean_obj_res ec_tcp_shutdown(uint32_t fd, lean_obj_arg w) {
-    (void)w;
-    shutdown((int)fd, SHUT_RDWR);
-    return lean_io_result_mk_ok(lean_box(0));
-}
-
 /* nowMs : Unit -> IO UInt64  (wall-clock epoch milliseconds; the verdict `now`
  * and cap created_at/expires_at — must be real epoch to compare with the
  * validator's cap timestamps). */

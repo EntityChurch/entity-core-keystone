@@ -232,10 +232,14 @@ public enum TypeRegistry {
             ("grants", arrayOf(spGrantEntry)),
             ("ttl_ms", opt(ref("primitive/uint"))),
         ]),
+        // Proposal rev 12 S-7 adds the optional `expires_at` (the earliest on the revoked
+        // chain when it resolves here). AHEAD of the harvested corpus, which carries the
+        // landed 0.8.3.25 shape; this peer's render is pinned in TypeRegistryTests.
         TypeDef(name: "system/capability/revocation", fields: [
             ("token", ref("system/hash")),
             ("revoked_at", ref("primitive/uint")),
             ("reason", opt(ref("primitive/string"))),
+            ("expires_at", opt(ref("primitive/uint"))),
         ]),
         TypeDef(name: "system/capability/revoke-request", fields: [
             ("token", ref("system/hash")),
@@ -268,10 +272,8 @@ public enum TypeRegistry {
             ("parent", opt(ref("system/hash"))),
             ("resource_limits", opt(ref("system/resource-limits"))),
         ]),
-        // Post-0.8.3.25 rev 6 (the only behaviour since the rev-11 M1 round): `audience`,
-        // a REQUIRED `system/hash` — the local peer's `system/peer` content hash.
+        // The landed 0.8.3.25 shape (rev-12 M1 round: rev 6's `audience` is withdrawn).
         TypeDef(name: "system/capability/multi-granter", fields: [
-            ("audience", ref("system/hash")),
             ("signers", arrayOf(spHash)),
             ("threshold", ref("primitive/uint")),
         ]),

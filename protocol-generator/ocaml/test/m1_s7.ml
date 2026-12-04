@@ -72,10 +72,14 @@ let s7a ~check =
   ignore (revoke c c.p.Peer.identity c.l1.Model.hash);
   rowb ~check "S7a a marker on the intermediate link l1 revokes the chain presented at l2" (revoked c c.l2) true;
   rowb ~check "S7a revoking l1 does not revoke its parent (root)" (revoked c c.root) false;
-  (* Additions over go's test: the marker's two new fields. *)
-  check "S7a the marker records revoked_by = the EXECUTE's author"
-    (Option.bind (marker c c.l1.Model.hash) (fun m -> Model.bytes_field m "revoked_by")
-     = Some c.p.Peer.identity.Identity.identity_hash);
+  (* Additions over go's test: the marker's fields. Re-pointed 2026-10-11 (revision 12
+     X2): the marker names no revoker -- the field is withdrawn; only expires_at stays. *)
+  check "S7a the marker carries no revoker field (rev 12 X2: token, revoked_at, expires_at? only)"
+    (match marker c c.l1.Model.hash with
+     | Some m -> (match m.Model.data with
+                  | Cbor.Map kvs -> List.for_all (fun (k, _) -> List.mem k [ Cbor.Text "token"; Cbor.Text "revoked_at"; Cbor.Text "expires_at"; Cbor.Text "reason" ]) kvs
+                  | _ -> false)
+     | None -> false);
   let exp_tok =
     Model.make ~typ:"system/capability/token"
       (Cbor.Map

@@ -111,7 +111,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        by the matched policy entry (grants and ttl_ms), F2 a live session is an S-9
 #        retention dependency. (215 before it: the floor had not been raised to the
 #        rev-11 round's count.) TestRev56PeerRevocationWire inverted in place.
-FLOOR="${GO_TEST_FLOOR:-217}"
+#  219 = proposal revision 12 (2026-10-11): − eight tests of what it withdraws (S-9:
+#        TestRev11CarriedRevocationDeniesOnlyItsRequest, TestRev11RevocationPersisted-
+#        WhileDependedOn, TestRev11FixupLiveSessionIsADependency, TestRev56Forged-
+#        PeerRevocationIgnored, TestRev56PeerRevocationEnforcedOnEveryLink,
+#        TestRev56PeerRevocationWire; the multi-granter audience: TestRev11Audience-
+#        AlwaysRequired, TestRev56MultiGranterAudience); + ten in rev12_test.go (X1–X3
+#        absence pins, C1 revoke's capability_denied, C3 ttl_ms 0 expired, C4 delegate's
+#        unresolved parent). TestRev11MarkerRevokedByAndResolvedExpiry renamed
+#        TestRev11MarkerResolvedExpiry.
+FLOOR="${GO_TEST_FLOOR:-219}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

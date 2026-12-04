@@ -17,14 +17,13 @@ extension Peer {
     /// `connectAuthenticate` run 3 → 4 → (5 → 6 → 7 | §4.6 steps 0–3). An input failing
     /// several rows is answered by the FIRST. Reached in EVERY connection state:
     /// the established state is step 3's business, not the dispatcher's.
-    func handleConnect(root: Entity, env: Envelope, operation: String, requestID: String, session: Session,
-                       carriedRevokedKeys: Set<HashKey> = []) async -> BuiltEntity {
+    func handleConnect(root: Entity, env: Envelope, operation: String, requestID: String,
+                       session: Session) async -> BuiltEntity {
         switch operation {
         case "hello":
             return connectHello(root: root, requestID: requestID, session: session)
         case "authenticate":
-            return await connectAuthenticate(root: root, env: env, requestID: requestID, session: session,
-                                             carriedRevokedKeys: carriedRevokedKeys)
+            return await connectAuthenticate(root: root, env: env, requestID: requestID, session: session)
         case "":
             // §4.7 step 4: an operation name absent or not a text string (the
             // dispatcher reads both as "") is STRUCTURE. It cannot be step 2 — there
@@ -170,8 +169,8 @@ extension Peer {
     }
 
     /// §4.7 steps 3 and 4, then §4.6's proof-of-possession steps 0–3 in §4.6's order.
-    private func connectAuthenticate(root: Entity, env: Envelope, requestID: String, session: Session,
-                                     carriedRevokedKeys: Set<HashKey>) async -> BuiltEntity {
+    private func connectAuthenticate(root: Entity, env: Envelope, requestID: String,
+                                     session: Session) async -> BuiltEntity {
         // (3) STATE: authenticate's state is its nonce. Established (RT-6, a replay),
         // pre-hello (FM-1, a captured authenticate replayed onto a fresh connection),
         // or the nonce already consumed → 401 invalid_nonce, before §4.6 step 0,
@@ -241,26 +240,20 @@ extension Peer {
         guard let remotePeer = try? Model.make(type: "system/peer", fields: [
             ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
         ]) else { return fallbackError() }
-        // S-9: a key whose revocation is bound here, or carried verified in THIS
-        // envelope (B3: denied for the request that carried it, kept or not), or denied
-        // without `before`: its authenticate is 401 peer_revoked — after the proof, so only
-        // the key's holder learns it. (The bounded cache that also answered here is
-        // deleted, rev-11 M1 round D7.)
-        if await isKeyRevoked(remotePeer.hash, carried: carriedRevokedKeys) {
-            return connectRefusal(requestID, 401, "peer_revoked")
-        }
+        // (Rev-12 M1 round: S-9's authenticate refusal for a revoked or denied key is
+        // DELETED with S-9, proposal rev 12 §0.4. A stolen key is that identity; what it
+        // holds beyond the floor is what policy entries and tokens grant it, both
+        // withdrawn by `configure` and `revoke`.)
         // The stored remote id is the PRESENTED one, which is canonical by construction
         // (step 7 / step 3's place refused every other form) — there is no
         // canonicalize-on-acceptance any more (0.8.3.21).
         session.remoteIdentityHash = remotePeer.hash
         session.remotePeerID = canonical
-        session.remotePeerEntity = remotePeer.entity
         session.established = true
         // Connection-time state is PRIVATE (rev 9, kept by keystone; fix-up F3): a
         // connection binds nothing in the tree and persists nothing — the remote's
-        // `system/peer` lives in the session above and nowhere else. Its readers take it
-        // from the request's view (the author's entity travels in `included`) or from a
-        // live session (`sessionPeerEntity`), and refuse when neither has it.
+        // `system/peer` is the session's identity hash above and nowhere else; its readers
+        // take the entity from the request's view (the author's travels in `included`).
         // BEFORE (2026-10-11): `store.putEntity(remotePeer)` and a bind at
         // `/{remote}/system/peer/{hex}` — every connecting identity left a durable record.
 
@@ -362,7 +355,8 @@ extension Peer {
         guard let bound = ctx.serveBound else { return false }
         return Capability.checkCallerPath(
             operation: operation, path: path, principal: Capability.authorityGrants(cap),
-            ceiling: bound, handlerPattern: ctx.pattern, localPeerID: localPeerID)
+            ceiling: bound, handlerPattern: ctx.pattern, localPeerID: localPeerID,
+            principalFrame: ctx.callerFrame ?? localPeerID)
     }
 
     func treeHandler(operation: String, requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
@@ -464,27 +458,17 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
             }
             // D6 (rev-11 M1 round): no path is reserved. Writes under
-            // `system/capability/revocations/`, `withdrawals/`, `system/peer/revocations/` and
-            // `system/peer/successions/` are governed by the ordinary capability check
-            // (`pathPermitted`, above), like every path — landed §6.2: "capabilities govern
-            // all writes; there is no mechanism to forbid raw `tree:put`, and there should
-            // not be." BEFORE (2026-10-11): 403 permission_denied for every caller.
+            // `system/capability/revocations/`, `withdrawals/` and every `system/peer/…` path
+            // are governed by the ordinary capability check (`pathPermitted`, above), like
+            // every path — landed §6.2: "capabilities govern all writes; there is no
+            // mechanism to forbid raw `tree:put`, and there should not be." BEFORE
+            // (2026-10-11): 403 permission_denied for every caller.
             //
-            // B3 / S-10: a put under `system/peer/revocations/` is verify-before-bind — the
-            // entity must be a `system/peer/revocation` at ITS key's path, whose signature
-            // (carried in `included`) is by that key and verifies. Anything else there is
-            // 403 permission_denied, the code a refused signature slot answers.
-            var peerRevocation: (peer: [UInt8], sig: Entity, key: Entity)?
-            let peerRevPrefix = "/" + localPeerID + "/system/peer/revocations/"
-            if canon.hasPrefix(peerRevPrefix) {
-                guard let raw = params(ctx.execute)?.mapValue("entity"), case let .admitted(e) = admitPut(raw),
-                      let v = await verifiedRevocation(e, included: ctx.included),
-                      canon == peerRevocationPath(v.peer) else {
-                    return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
-                        message: "tree: system/peer/revocations/ binds only the key's own verified revocation, at its path")
-                }
-                peerRevocation = v
-            }
+            // Rev-12 M1 round: S-9 is withdrawn, so a put under `system/peer/…` is an
+            // ordinary authorized write of an entity with no type-specific meaning. BEFORE
+            // (rev-11 round): `system/peer/revocations/` was verify-before-bind for the key's
+            // own revocation (else 403 permission_denied), and binding it — or a
+            // `system/peer/deny` without `before` — ended the key's live sessions.
             // params is a system/tree/put-request: the entity to bind lives at
             // params.data.entity (§6.3); expected_hash drives §3.9 CAS.
             guard let p = params(ctx.execute) else {
@@ -534,17 +518,6 @@ extension Peer {
             // carried is written.
             if let h = entity.contentHash {
                 await bindCarriedSignatures(over: h, included: ctx.included)
-            }
-            // S-9: binding a revocation, or a deny entry without `before`, ends every session
-            // with that key. The key's `system/peer` is stored: verifying the binding needs it.
-            if let v = peerRevocation {
-                await store.putEntity(v.key)
-                endSessions(of: v.peer)
-            }
-            let denyPrefix = "/" + localPeerID + "/system/peer/deny/"
-            if canon.hasPrefix(denyPrefix), entity.type == "system/peer/deny", let peer = entity.data.bytesAt("peer"),
-               canon == peerDenyPath(peer), entity.data.uintAt("before") == nil {
-                endSessions(of: peer)
             }
             // §6.3 put result: the bound entity's hash.
             let result = try Model.make(type: "system/hash", data: .bytes(entity.contentHash ?? []))

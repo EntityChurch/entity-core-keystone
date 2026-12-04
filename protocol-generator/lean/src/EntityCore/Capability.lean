@@ -13,12 +13,13 @@
       A-LEAN-1: §5.5 samples time per-link (V7:2630) while §5.10 demands a
       cross-peer-deterministic verdict listing TTL as a Layer-1 input.
 
-    • REVOCATION is EXCLUDED from the pure core (the core-peer
-      `supports_revocation = false` path, V7:2080). `is_revoked` reads the local
-      mutable entity tree (V7:1969) — not cross-peer state — so it cannot live in
-      a function "of the chain and Layer-1 inputs only." That is A-LEAN-2; the
-      running `verifyRequest` (shell) composes this proven core with the unproven
-      revocation + Layer-2 post-gate.
+    • REVOCATION is EXCLUDED from the pure core — a factoring, NOT an opt-out:
+      `is_revoked` reads the local mutable entity tree (V7:1969) — not cross-peer
+      state — so it cannot live in a function "of the chain and Layer-1 inputs
+      only." That is A-LEAN-2; the running `verifyRequest` (shell) composes this
+      proven core with `Peer.isRevoked`, which reads a marker at EVERY link on every
+      request (revision 12 S-7 deletes `supports_revocation` and its `false` arm,
+      and the ancestor short-circuit; this peer keeps no revocation cache).
 
     • CRYPTO (Ed25519 verify) is opaque FFI, so per-link signature validity is a
       RESOLVED `Bool` input (`ResolvedLink.sigValid`), exactly as `Float.toBits`

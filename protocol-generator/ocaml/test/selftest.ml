@@ -277,10 +277,7 @@ let () =
     let granter =
       Cbor.Map
         [ (Cbor.Text "signers", Cbor.Array (List.map (fun s -> Cbor.Bytes s) signers));
-          (Cbor.Text "threshold", Cbor.Uint threshold);
-          (* rev 6 M6: `audience` is the local peer's system/peer (id1 is the local key).
-             Re-pointed 2026-10-08: a root without one is refused. *)
-          (Cbor.Text "audience", Cbor.Bytes id1.Identity.identity_hash) ]
+          (Cbor.Text "threshold", Cbor.Uint threshold) ]
     in
     let fields =
       [ (Cbor.Text "granter", granter);
@@ -296,8 +293,7 @@ let () =
          [ (Cbor.Text "granter",
             Cbor.Map
               [ (Cbor.Text "signers", Cbor.Array (List.map (fun s -> Cbor.Bytes s) signers));
-                (Cbor.Text "threshold", Cbor.Uint threshold);
-                (Cbor.Text "audience", Cbor.Bytes id1.Identity.identity_hash) ]);
+                (Cbor.Text "threshold", Cbor.Uint threshold) ]);
            (Cbor.Text "grantee", Cbor.Bytes id1.Identity.identity_hash);
            (* Q-R R2 (2026-10-03): was [Cbor.Map []]. With the three required dimensions
               absent the grant is UNREADABLE, so grants_of_token drops it and the
@@ -705,10 +701,10 @@ let () =
   (* post-0.8.3.25 rev 4 S-10 (2026-10-07): verify-before-bind at every signature slot,
      the F-1 wrong-slot shape; core proposal Y-2: one encoding per varint. *)
   M1_s10.s10 ~check;
-  (* post-0.8.3.25 core proposal revisions 5 + 6 (2026-10-08), what survives revision 11:
-     validity codes and S-8's skewed predicate, unregister keeps signatures, marker
-     expiry, S-9 peer key revocation, the multi-granter audience, the K-of-N count over
-     included, S-8's delegation edits. *)
+  (* post-0.8.3.25 core proposal revisions 5 + 6 (2026-10-08), what survives revisions 11
+     and 12: validity codes and S-8's skewed predicate, unregister keeps signatures,
+     marker expiry, landed M6 on a multi-granter root, the K-of-N count over included,
+     S-8's delegation edits. *)
   M1_rev56.rev56 ~check;
   (* M1 back to landed text plus what keystone's revision-11 analysis keeps (2026-10-11):
      D1-D8 deleted and asserted gone, B1-B6 built. *)
@@ -716,6 +712,10 @@ let () =
   (* The fix-up after the revision-11 round (2026-10-11): F1 request is bounded by the
      matched policy entry (grants and ttl_ms); F2 a live session is an S-9 dependency. *)
   M1_fix11.fix11 ~check;
+  (* M1 to proposal revision 12 (2026-10-11): S-9, the marker's revoker and the
+     multi-granter addressee withdrawn and asserted gone; revoke's refusal code, unregister,
+     the ttl_ms-0 handshake token, and the delegate lead confirmed. *)
+  M1_rev12.rev12 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -835,8 +835,18 @@ let () =
      (m1_rev56) and B3's K/chain rows (m1_rev11) to F2; R-u (6), R-CA, Q-2 and m1_qr's
      wire mint (R1, V1a, X5c) to no matched entry (M1_rules.no_policy).
      Red first: "selftest: 15 of 1339 FAILED".
+     1310 = 1339 - 75 + 46 (2026-10-11, M1 to proposal revision 12, which withdraws S-9,
+     the marker's revoker and the multi-granter addressee). DELETED with what they
+     asserted: m1_rev56 40 (K 36, G2-G5 4), m1_rev11 26 (B3 14, D5 4, D6's
+     system/peer/revocations/ rows 6, D7 2), m1_fix11 9 (F2). ADDED: test/m1_rev12.ml 46
+     (X1 20, X2 5, X3 7, X4 3, C1 2, C2 4, C3 3, C4 2). Re-pointed, count unchanged: the
+     revoker rows S7a, B3, B9, B4 x2 to "names no revoker"; every multi-granter fixture
+     to the landed {signers, threshold} (selftest mk_cap / mk_cap_grants, m1_rev4
+     group_root, m1_rules R-b, m1_rev56 G1/G6).
+     Red first: 38 FAIL rows of 1310 executed (the revision-11 tree; C1-C4 and one X1
+     row already held there).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1339 in
+  let floor = 1310 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

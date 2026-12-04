@@ -187,10 +187,29 @@
 #         policy entry that bounds nothing they ask (a peer as created matches its owner token
 #         or the floor `default`); P's K1 and B3's kA disconnect before "holds nothing here".
 #         PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1267}"
+#   1242 = 1267 + 24 - 49, REVISION 12 of the core proposal (2026-10-11,
+#         output/scratch/rev12-m1-brief.md). ADDED `r12Cases` 24: X1 11 (S-9 withdrawn: a
+#         carried / bound / denied `system/peer/revocation` or `system/peer/deny` refuses
+#         nothing, ends no session over a socket, and a tree:put of one is an ordinary
+#         write; the K-of-N count is verified signatures) · X2 2 (no revoked_by) · X3 6
+#         (the landed multi-granter root without `audience`, M6, the multi-granter type
+#         hash 3b9cd006…, a render check against the corpus's revocation 959ece…, and this
+#         peer's render of the rev-12 revocation 7eabc485…) · C1 2 · C3 2 (a ttl_ms 0
+#         handshake token is born expired). RED first: 1278 pass · 13 fail of 1291.
+#         DELETED with S-9 and revoked_by (a removal deletes its tests): r56P 17, r56A 5,
+#         r56S's S-9 wire 2, m11B3 16, fxF2 8, S7c's revoked_by row 1. Re-pointed, not
+#         counted: R4b's and M's marker rows (no revoked_by), B4's (a marker is bound),
+#         and the r4MultiRoot / rbQuorum / r56Multi fixtures lose `audience`.
+#         PROOF_FLOOR 48 unchanged (no proof touched).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1242}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
-printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true
+# Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,
+# and one that lands mid-line after a `P6 |` row does not start a line. This display was
+# `^FAIL` and the unanchored print below ran only when the selftest exited 0 — which it never
+# does with a failure — so a mid-line FAIL's NAME was swallowed on exactly the run that needed
+# it (measured on the rev-12 RED run: 13 fail counted, 12 names printed).
+printf '%s\n' "$st_out" | grep -E 'FAIL|^verdict-core selftest:' || true
 if [ "$st_rc" -ne 0 ]; then
   echo "selftest-floor: ERROR the selftest exited $st_rc" >&2
   exit 1
@@ -204,10 +223,7 @@ pass=$(printf '%s\n' "$marker" | sed -E 's/^verdict-core selftest: ([0-9]+) pass
 fail=$(printf '%s\n' "$marker" | sed -E 's/.* ([0-9]+) fail .*/\1/')
 total=$(printf '%s\n' "$marker" | sed -E 's/.*\(of ([0-9]+)\)$/\1/')
 if [ "$fail" -ne 0 ] || [ "$pass" -ne "$total" ]; then
-  # Unanchored on purpose (2026-10-05): stderr's FAIL lines interleave with stdout, and one
-  # that lands mid-line after a `P6 |` row is invisible to the `^FAIL` display above. The
-  # count fails the gate either way; this makes the failing row's NAME reach the reader.
-  printf '%s\n' "$st_out" | grep -E 'FAIL' | grep -vE '^FAIL' >&2 || true
+  # (The failing rows' names were printed above, unanchored.)
   echo "selftest-floor: ERROR $pass of $total passed, $fail failed" >&2
   exit 1
 fi

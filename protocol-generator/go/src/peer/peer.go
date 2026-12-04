@@ -13,7 +13,6 @@ package peer
 
 import (
 	"crypto/rand"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,11 +28,6 @@ type Peer struct {
 	conformance bool // --validate: §7a system/validate/* handlers
 
 	handlers map[string]handler // pattern -> handler instance
-
-	// S-9: live sessions, so binding a revocation can end every one authenticated as
-	// the revoked key.
-	connsMu sync.Mutex
-	conns   map[*conn]struct{}
 }
 
 // Identity returns the peer's identity.
@@ -57,12 +51,6 @@ type conn struct {
 	// deadline rather than silently waiting without it.
 	outboundWithin func(req Envelope, d time.Duration) (Envelope, bool, bool)
 	outCounter     atomic.Uint64 // taken only through nextOutRequestID
-
-	// S-9: the key this session authenticated as, the transport's close, and whether a
-	// revocation of that key ended it.
-	remoteHash []byte
-	closeFn    func()
-	ended      atomic.Bool
 }
 
 // nextOutRequestID is a fresh outbound request_id for this connection, taken
@@ -524,15 +512,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	operation, _ := exec.Text("operation")
 
 	// The connect handler is reached pre-authentication (the handshake itself).
-	// S-9 (revision 11): a verified self-revocation in the `included` of ANY envelope —
-	// the handshake's too — is PERSISTED here only when something here depends on its key
-	// (retainPeerRevocations); it denies the key for this request whether or not it is
-	// kept (the readers take `included`).
-	p.retainPeerRevocations(env)
-	if c != nil && c.ended.Load() {
-		// The session's key was revoked: it authenticates nothing more here.
-		return errOutcome(401, "peer_revoked", "")
-	}
+	// (Revision 12 withdrew S-9: no envelope's `included` is read for a key's
+	// self-revocation, nothing is retained, and no session is ended by one.)
 
 	if uri == "system/protocol/connect" {
 		h := p.handlers["system/protocol/connect"]
@@ -595,7 +576,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	}
 
 	// S-5's pinned order: … → chain, scope and expiry (403) → revocation of every link
-	// and key (403). The four deferred verdicts are answered only after the scope step
+	// (403). The three deferred verdicts are answered only after the scope step
 	// (check_permission, below) passes; a scope failure is capability_denied first.
 	var deferred outcome
 	hasDeferred := false
@@ -614,8 +595,6 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		deferred, hasDeferred = errOutcome(403, "capability_not_yet_valid", ""), true
 	case VerdictRevoked:
 		deferred, hasDeferred = errOutcome(403, "capability_revoked", ""), true
-	case VerdictPeerRevoked:
-		deferred, hasDeferred = errOutcome(403, "peer_revoked", ""), true
 	}
 	// VerdictAllow:
 	// §1.4 dispatch_path: the WHOLE validate_absolute_path runs on the canonicalized
@@ -645,7 +624,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// resolved through the request's view. A granter that does not resolve, or does not
 	// derive a peer_id, REFUSES the request — never a fallback to the local peer (S-10
 	// rev 10: every entity means every one). A multi-granter root's frame is the local
-	// peer, which its audience was verified to be.
+	// peer, which landed §5.5 M6 verified is listed in its signers and signed it.
 	// BEFORE (until 2026-10-11): `granterPeer == "" → p.localPeer`, a fail-open frame.
 	granterPeer, frameOK := linkGranterPeer(capResolve(env.Included, p.store), p.localPeer, callerCap)
 	if !frameOK || granterPeer == "" {

@@ -106,8 +106,7 @@ final class PeerIDOfTests: XCTestCase {
         func quorum(_ me: BuiltEntity) throws -> Verdict {
             let fe = foreign.peerEntity
             let tok = try Model.make(type: "system/capability/token", fields: [
-                ("granter", .textMap([("signers", .array([.bytes(me.hash), .bytes(fe.hash)])), ("threshold", .uint(2)),
-                                      ("audience", .bytes(me.hash))])),   // rev 6
+                ("granter", .textMap([("signers", .array([.bytes(me.hash), .bytes(fe.hash)])), ("threshold", .uint(2))])),   // landed shape
                 ("grantee", .bytes(local.identityHash)), ("grants", .array([readableAnyGrant])),
             ])
             var inc: [HashKey: Entity] = [:]

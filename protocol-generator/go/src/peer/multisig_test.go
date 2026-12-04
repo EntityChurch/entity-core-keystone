@@ -39,9 +39,8 @@ func msArray(vs ...cbor.Value) cbor.Value { return cbor.Value{Kind: cbor.KindArr
 
 // msBuild builds a K-of-N quorum cap co-signed by signBy, plus its included set
 // (each signer's + the grantee's peer entity, and one signature per signBy).
-//
-// Its `audience` (post-0.8.3.25 rev 6: required, a system/hash, a member of signers) is
-// signers[0] — the local peer in every caller that expects the root to verify.
+// It is the landed 0.8.3.25 shape, {signers, threshold}: revision 12 withdrew the
+// `audience` this carried from revision 6 to revision 11.
 func msBuild(t *testing.T, signers []Identity, threshold uint64, grantee Identity, signBy []Identity) (Entity, Included) {
 	t.Helper()
 	sh := make([]cbor.Value, len(signers))
@@ -52,7 +51,6 @@ func msBuild(t *testing.T, signers []Identity, threshold uint64, grantee Identit
 		cbor.Entry("granter", cbor.NewMap(
 			cbor.Entry("signers", msArray(sh...)),
 			cbor.Entry("threshold", cbor.Uint(threshold)),
-			cbor.Entry("audience", sh[0]),
 		)),
 		cbor.Entry("grantee", cbor.Bytes(grantee.IdentityHash())),
 	))

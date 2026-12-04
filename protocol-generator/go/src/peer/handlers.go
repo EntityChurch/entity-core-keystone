@@ -264,19 +264,13 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	if c.helloPeerID != "" && c.helloPeerID != claimed {
 		return errOutcome(401, "identity_mismatch", "")
 	}
-	// S-9: a key that is revoked (its own signed revocation, bound here or carried in
-	// this request's `included`), or denied without `before`, authenticates nothing: 401
-	// peer_revoked, after the identity binding (the key is the one proven) and before any
-	// capability is minted.
+	// (Revision 12 withdrew S-9: no key-revocation or deny state is read here. A stolen
+	// key holds what policy entries and tokens grant it, both withdrawn by `configure`
+	// and `revoke`; the floor is what any fresh identity gets.)
 	remotePeer := PeerEntityOfPublicKey(pub)
-	if keyFullyRevoked(p.localPeer, p.store, remotePeer.Hash, ctx.included) {
-		return errOutcome(401, "peer_revoked", "")
-	}
 	// success: mint the §4.4 / §6.9a initial capability for the remote.
 	token, sig := p.mintHandshakeToken(remotePeer, claimed)
 	c.established = true
-	c.remoteHash = remotePeer.Hash
-	p.trackConn(c)
 	return okOutcome(
 		mustEntity("system/capability/grant", cbor.NewMap(
 			cbor.Entry("token", cbor.Bytes(token.Hash)),
@@ -664,11 +658,11 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !h.callerPathAllowed(ctx, "put", path) {
 		return errOutcome(403, "capability_denied", path)
 	}
-	// D6 (2026-10-11): writes and deletes under system/capability/revocations/,
-	// system/peer/revocations/ (and the deleted withdrawals/ and successions/) are
-	// governed by the ordinary capability check above, like every path — "capabilities
-	// govern all writes; there is no mechanism to forbid raw tree:put, and there should
-	// not be" (landed §6.2). BEFORE: a grow-only reservation refused every caller there,
+	// D6 (2026-10-11): writes and deletes under system/capability/revocations/ (and the
+	// deleted withdrawals/ and successions/), and — revision 12, S-9 withdrawn — under
+	// system/peer/…, are governed by the ordinary capability check above, like every
+	// path — "capabilities govern all writes; there is no mechanism to forbid raw
+	// tree:put, and there should not be" (landed §6.2). BEFORE: a grow-only reservation refused every caller there,
 	// a restriction no token could lift.
 	params, _ := paramsEntity(exec)
 	rawEntity, hasEntity := params.Field("entity")
@@ -694,16 +688,10 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !admitted {
 		return refusal
 	}
-	// S-9 verify-before-bind: a system/peer/revocation binds at system/peer/revocations/
-	// only as that key's own verified statement, at exactly {hex(peer)} (S-10: a
-	// statement counts only when its signature does). A deletion marker there is an
-	// ordinary authorized delete.
-	if inPeerRevocationSubtree(p.localPeer, path) && entity.Type != "system/deletion-marker" {
-		key, ok := peerRevocationVerifies(entity, ctx.included, p.store)
-		if !ok || path != peerRevocationPath(p.localPeer, key) {
-			return errOutcome(403, "permission_denied", "tree: system/peer/revocations/{hex(peer)} binds only that key's own signed revocation")
-		}
-	}
+	// (Revision 12: a `put` under system/peer/… — the former S-9 revocations/ and deny/
+	// subtrees — is an ordinary authorized write of an entity with no type-specific
+	// meaning. BEFORE: a system/peer/revocation bound there only as its key's verified
+	// statement, and anything else was 403 permission_denied.)
 	// S-10: a signature slot binds only a signature that verifies there (the check is
 	// Store.bindWhen's). The signer it names is resolved from the content store, so the
 	// signer's system/peer, from the request's view, is stored first — exactly the one
@@ -724,7 +712,7 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
 }
 
-// chainEarliestExpiry is the marker's `expires_at` (S-7, kept by revision 11): the
+// chainEarliestExpiry is the marker's `expires_at` (S-7, kept by revision 12): the
 // EARLIEST expires_at on the target's chain — the chain dies when its first link does —
 // WHEN THE WHOLE CHAIN RESOLVES HERE (the request's view: `included`, then the store).
 // A chain that does not resolve to its root gives no term: the marker is then permanent.
@@ -933,10 +921,13 @@ func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
 // system/capability/revocations/{hex(target)} and answers 200 as it always has; a marker
 // already bound is never overwritten (a repeat revoke is idempotent).
 //
-// The marker carries (B4, revision 11): `token`; `revoked_at`, handler-set; `revoked_by`,
-// the revoking caller's system/peer hash — this peer's own for a revocation it makes on
-// its own decision (no author); and `expires_at`, the earliest on the target's chain
-// when that chain resolves here, else absent (permanent).
+// The marker carries (revision 12, S-7): `token`; `revoked_at`, handler-set; and
+// `expires_at`, the earliest on the target's chain when that chain resolves here (the
+// request's view, then the store), else absent (permanent). A caller who lacks revoke
+// authority is refused by dispatch's check_permission, 403 capability_denied — never
+// scope_exceeds_authority, which is a mint's code (S-15).
+// BEFORE (revision 11, until 2026-10-11): the marker also carried `revoked_by`, the
+// revoking caller's system/peer hash; revision 12 withdraws it.
 //
 // BEFORE (until 2026-10-11): a revoke whose `capability` was its own target and whose
 // author was a granter at or above it was S-7 case (b) — authorized by NO capability —
@@ -952,14 +943,9 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	case isZeroHash(tokenH):
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
 	}
-	revokedBy, ok := exec.Bytes("author")
-	if !ok {
-		revokedBy = p.identity.IdentityHash()
-	}
 	entries := []cbor.Pair{
 		cbor.Entry("token", cbor.Bytes(tokenH)),
 		cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
-		cbor.Entry("revoked_by", cbor.Bytes(revokedBy)),
 	}
 	resolve := capResolve(ctx.included, p.store)
 	if tok, ok := resolve(tokenH); ok {

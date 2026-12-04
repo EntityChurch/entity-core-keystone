@@ -268,9 +268,13 @@ func coreTypeDefs() []typeDef {
 			f("grants", farray(spGrantEntry)),
 			f("ttl_ms", opt(fref("primitive/uint"))),
 		),
+		// Revision 12 S-7: + `expires_at` (optional) — the earliest expires_at on the
+		// target's chain when that chain resolves here; absent otherwise. (No
+		// `revoked_by`: revision 12 withdraws it.)
 		def("system/capability/revocation").withFields(
 			f("token", fref("system/hash")),
 			f("revoked_at", fref("primitive/uint")),
+			f("expires_at", opt(fref("primitive/uint"))),
 			f("reason", opt(fref("primitive/string"))),
 		),
 		def("system/capability/revoke-request").withFields(
@@ -304,10 +308,9 @@ func coreTypeDefs() []typeDef {
 			f("parent", opt(fref("system/hash"))),
 			f("resource_limits", opt(fref("system/resource-limits"))),
 		),
-		// `audience` (post-0.8.3.25 S-7, kept by revision 11): required, the system/peer
-		// hash of the one peer at which the root is valid; a member of `signers`.
+		// Landed 0.8.3.25 shape. (Revision 12 withdrew the rev-6…rev-11 required
+		// `audience`.)
 		def("system/capability/multi-granter").withFields(
-			f("audience", fref("system/hash")),
 			f("signers", farray(spHash)),
 			f("threshold", fref("primitive/uint")),
 		),

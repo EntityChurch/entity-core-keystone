@@ -3,8 +3,8 @@ package peer
 // Post-0.8.3.25 proposal REVISION 4 — the S-7 and S-13 moves, as revision 11's analysis
 // leaves them (2026-10-11).
 //
-//   item 3  a multi-granter root counts only signatures by unrevoked keys; and landed M6
-//           (local peer in signers AND signed).
+//   item 3  a multi-granter root's count (M4) and landed M6 (local peer in signers AND
+//           signed). Revision 12: the "by unrevoked keys" term is gone with S-9.
 //   item 7  S-13 constraints: an undeclared constraint key makes THAT ENTRY unreadable
 //           (skip, not deny); constraint_keys is carried from the manifest.
 //
@@ -91,12 +91,8 @@ func (gr r4Group) root(t *testing.T, thr uint64, signBy ...Identity) (Entity, In
 func TestS7r4MultiGranterCount(t *testing.T) {
 	gr := newR4Group(t)
 	L := gr.p.identity
-	// Revision 11: the count is of signatures by keys not revoked here (S-9). A deny
-	// entry without `before` revokes a constituent's key at this peer.
-	deny := func(s Identity) {
-		gr.p.store.Bind("/"+gr.p.localPeer+"/system/peer/deny/"+hexOf(s.IdentityHash()), mustEntity("system/peer/deny",
-			cbor.NewMap(cbor.Entry("peer", cbor.Bytes(s.IdentityHash())))))
-	}
+	// Revision 12: the count is the constituent signatures that verify (§5.5 M4); the
+	// rev-11 "by an unrevoked key" term went with S-9 (TestRev12MultiGranterCount…).
 	verdict := func(root Entity, inc Included) Verdict {
 		v := verifyCapabilityChain(gr.p.localPeer, gr.p.store, root, inc)
 		if v == VerdictAllow && isRevoked(gr.p.localPeer, gr.p.store, root, inc) {
@@ -105,18 +101,15 @@ func TestS7r4MultiGranterCount(t *testing.T) {
 		return v
 	}
 
-	// Signed by 3 of threshold 2: survives one revoked key, dies at the second.
 	root, inc := gr.root(t, 2, L, gr.b, gr.c)
 	if verdict(root, inc) != VerdictAllow {
 		t.Fatal("antecedent: a 2-of-3 root signed by all three verifies")
 	}
-	deny(gr.b)
-	if verdict(root, inc) != VerdictAllow {
-		t.Error("one revoked constituent key must not kill a root with slack")
-	}
-	deny(gr.c)
-	if verdict(root, inc) != VerdictRevoked {
-		t.Error("a root with fewer than threshold signatures by unrevoked keys is revoked")
+	// M4: below threshold (only the local peer signed) does not verify.
+	gr = newR4Group(t)
+	below, incB := gr.root(t, 2, gr.p.identity)
+	if verdict(below, incB) != VerdictAuthzDeny {
+		t.Error("M4: one verifying signature of threshold 2 must not verify")
 	}
 
 	// Landed M6: the local peer is in signers AND HAS SIGNED.

@@ -35,9 +35,7 @@ mkMultiCap signers threshold parent =
           ( [ (VText "signers", VArray (map VBytes signers))
             , (VText "threshold", VUInt threshold)
             ]
-              -- rev 6 (post-0.8.3.25): a required audience, the system/peer hash of
-              -- the one peer the root is valid at — here the first signer.
-              ++ [(VText "audience", VBytes a) | (a : _) <- [signers]]
+              -- (revision 12: the rev-6 audience is withdrawn; landed shape)
           )
       fields =
         [ (VText "granter", granter)

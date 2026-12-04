@@ -222,7 +222,6 @@ func TestPD2MultisigRootNeverRelaxesDimension4(t *testing.T) {
 				cbor.Bytes(remote.identity.IdentityHash()),
 			)),
 			cbor.Entry("threshold", cbor.Uint(2)),
-			cbor.Entry("audience", cbor.Bytes(local.identity.IdentityHash())), // rev 6
 		)),
 		cbor.Entry("grantee", cbor.Bytes(local.identity.IdentityHash())),
 		cbor.Entry("grants", grants),

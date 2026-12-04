@@ -141,7 +141,13 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         session is an S-9 retention dependency). Re-pointed, count unchanged: K4-K6,
 #         K10/K12, B3, and the request mint fixtures to no matched entry.
 #         Red first: "selftest: 15 of 1339 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1339}"
+#  1310 = 1339 - 75 + 46 (2026-10-11, M1 to proposal revision 12: S-9, the marker's
+#         revoker and the multi-granter addressee withdrawn; test/m1_rev12.ml). The floor
+#         DROPS: 75 rows asserted withdrawn behaviour (m1_rev56 K 36 + G2-G5 4, m1_rev11
+#         B3 14 + D5 4 + D6 6 + D7 2, m1_fix11 F2 9) -- named, not lost. + 46 new rows
+#         (X1 20, X2 5, X3 7, X4 3, C1 2, C2 4, C3 3, C4 2).
+#         Red first: 38 FAIL rows of 1310 executed (the revision-11 src).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1310}"
 
 core() {
   local out

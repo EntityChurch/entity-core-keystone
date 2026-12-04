@@ -36,8 +36,8 @@ const (
 	// VerdictUnresolvableGrantee — a grantee that cannot be resolved (§5.5 401
 	// carve-out, distinct from a 403 authz denial).
 	VerdictUnresolvableGrantee
-	// The four below are DEFERRED 403s (post-0.8.3.25 rev 5/6, S-5's pinned
-	// verify_request order: chain, scope and expiry → revocation of every link and key).
+	// The three below are DEFERRED 403s (post-0.8.3.25 rev 5/6, S-5's pinned
+	// verify_request order: chain, scope and expiry → revocation of every link).
 	// verifyRequest returns them only once the chain verified structurally; the
 	// dispatcher still runs check_permission (scope) first, and a scope failure answers
 	// capability_denied in their place.
@@ -47,13 +47,10 @@ const (
 	// VerdictNotYetValid — S-6/S-8: a link is not yet valid (-> 403
 	// capability_not_yet_valid).
 	VerdictNotYetValid
-	// VerdictRevoked — S-7/S-9 (L-18): a marker on a link, a multi-granter root with
-	// fewer than threshold signatures by unrevoked keys, or a revoked key on a link
-	// (-> 403 capability_revoked).
+	// VerdictRevoked — S-7 (L-18): a marker on a link, or a link that does not resolve
+	// (-> 403 capability_revoked). (Revision 12 withdrew S-9: no key is revoked, so
+	// VerdictPeerRevoked and its 403 peer_revoked are deleted.)
 	VerdictRevoked
-	// VerdictPeerRevoked — S-9: the request's author key is revoked or denied
-	// (-> 403 peer_revoked).
-	VerdictPeerRevoked
 )
 
 // ── S-8: one validity predicate, on the verifier's clock ─────────────────────
@@ -1121,26 +1118,20 @@ func isMultisig(cap Entity) bool {
 	return ok && v.Kind == cbor.KindMap
 }
 
-// msShape is a multi-granter root's quorum after M3 and revision 6's `audience` checks.
+// msShape is a multi-granter root's quorum after the M3 checks.
 type msShape struct {
 	signers   [][]byte
 	threshold uint64
-	// audience: the constituent the root is valid at — the local peer's system/peer.
-	audience []byte
 }
 
-// multisigShape checks a §3.6 multi-granter root's STRUCTURE: M3 (root-only, N ≥ 2,
-// 2 ≤ threshold ≤ N, distinct signers) and the `audience` (post-0.8.3.25 S-7, "A
-// multi-granter root", kept by keystone's revision-11 analysis): REQUIRED, a
-// `system/hash`, a MEMBER OF `signers`, and — §5.5 M6 as amended — the content hash of
-// the LOCAL peer's `system/peer`. A group that wants authority at several peers issues
-// one root per peer. This is the only behaviour: the MultiGranterAudienceRev6 switch
-// that held it off (and read no audience) is removed (2026-10-11).
+// multisigShape checks a §3.6 multi-granter root's STRUCTURE — landed §5.5 M3: root-only,
+// N ≥ 2, 2 ≤ threshold ≤ N, distinct signers. Nothing else in the granter map is read.
 //
-// BEFORE (switch off, the default until 2026-10-11): no audience was read; a root was
-// valid at EVERY constituent that signed it. Revision 5's peer-id form of `audience`
-// is refused (it is not a system/hash).
-func multisigShape(localPeer string, resolve resolveFn, root Entity) (msShape, bool) {
+// BEFORE (revision 6 → revision 11, until 2026-10-11): a REQUIRED `audience`, a
+// system/hash that was a member of `signers` and the local peer's system/peer, so a
+// root was valid at one constituent only. Revision 12 withdraws it; landed §5.5 stands
+// (M6, multisigRootOK).
+func multisigShape(root Entity) (msShape, bool) {
 	gv, ok := root.Field("granter")
 	if !ok || gv.Kind != cbor.KindMap {
 		return msShape{}, false
@@ -1174,28 +1165,6 @@ func multisigShape(localPeer string, resolve resolveFn, root Entity) (msShape, b
 			}
 		}
 	}
-	av, ok := MapField(gv, "audience")
-	if !ok || av.Kind != cbor.KindBytes {
-		return msShape{}, false // absent, or not a system/hash (rev 5's peer-id form)
-	}
-	member := false
-	for _, s := range sh.signers {
-		if bytesEqual(s, av.Bytes) {
-			member = true
-			break
-		}
-	}
-	if !member {
-		return msShape{}, false
-	}
-	ap, ok := resolve(av.Bytes)
-	if !ok || ap.Type != "system/peer" {
-		return msShape{}, false
-	}
-	if pid, ok := peerIDOf(ap); !ok || pid != localPeer {
-		return msShape{}, false
-	}
-	sh.audience = av.Bytes
 	return sh, true
 }
 
@@ -1212,14 +1181,11 @@ func multisigSigned(resolve resolveFn, root Entity, signer []byte, included Incl
 	return ok && VerifySignature(sgn, s)
 }
 
-// multisigCount is M4's count: DISTINCT signers (distinct by M3) with a verifying
-// signature in `included`, skipping any `excluded` reports (nil: none).
-func multisigCount(resolve resolveFn, root Entity, sh msShape, included Included, excluded func(signer []byte) bool) uint64 {
+// multisigCount is M4's count: DISTINCT signers (distinct by M3) with a signature in
+// `included` that verifies — nothing else (revision 12: no "unrevoked key" term).
+func multisigCount(resolve resolveFn, root Entity, sh msShape, included Included) uint64 {
 	valid := uint64(0)
 	for _, s := range sh.signers {
-		if excluded != nil && excluded(s) {
-			continue
-		}
 		if multisigSigned(resolve, root, s, included) {
 			valid++
 		}
@@ -1227,34 +1193,41 @@ func multisigCount(resolve resolveFn, root Entity, sh msShape, included Included
 	return valid
 }
 
-// multisigRootOK verifies a §3.6 / §5.5 multi-signature quorum root: multisigShape (M3
-// + audience), M6 (the local peer — the audience — HAS SIGNED), M4 (at least threshold
-// verifying signatures, less any `excluded`).
+// multisigLocalSigned is landed §5.5 M6: some entry of `signers` resolves to a
+// system/peer whose derived peer_id is the local peer AND has a verifying signature
+// over the root among the ones this request carries.
+func multisigLocalSigned(localPeer string, resolve resolveFn, root Entity, sh msShape, included Included) bool {
+	for _, s := range sh.signers {
+		sp, ok := resolve(s)
+		if !ok {
+			continue
+		}
+		if pid, ok := peerIDOf(sp); !ok || pid != localPeer {
+			continue
+		}
+		if multisigSigned(resolve, root, s, included) {
+			return true
+		}
+	}
+	return false
+}
+
+// multisigRootOK verifies a §3.6 / §5.5 multi-signature quorum root: M3 (multisigShape),
+// M6 (the local peer is listed in `signers` and its signature verifies), M4 (at least
+// threshold verifying constituent signatures).
 //
-// excluded: nil = every verifying signature counts (the chain step). The live count —
-// a signature by a key revoked or denied here (S-9), or revoked by a self-revocation
-// carried in this request, does not count — is S-9's "the key's signature is one count
-// against threshold", asked by isRevoked, so a root a revoked key kills answers
-// capability_revoked. (Withdrawals are DELETED, 2026-10-11: they were reached only
-// through case (b), and a token-less write is gone with it.)
-func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included Included, excluded func(signer []byte) bool) bool {
-	sh, ok := multisigShape(localPeer, resolve, root)
+// BEFORE (revisions 6–11, until 2026-10-11): M6 read the `audience`, and the count run
+// by isRevoked excluded signatures by keys S-9 revoked or denied here, so a root a
+// revoked key took below threshold answered capability_revoked. Both are withdrawn.
+func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included Included) bool {
+	sh, ok := multisigShape(root)
 	if !ok {
 		return false
 	}
-	if !multisigSigned(resolve, root, sh.audience, included) {
-		return false // M6: the local peer (the audience) is listed AND has signed
+	if !multisigLocalSigned(localPeer, resolve, root, sh, included) {
+		return false // M6: the local peer is listed AND has signed
 	}
-	return multisigCount(resolve, root, sh, included, excluded) >= sh.threshold
-}
-
-// multisigLiveExcluded is the S-9 live-count exclusion at this peer: a signature by a
-// key revoked or denied here, or revoked by a self-revocation this request carries,
-// does not count toward threshold.
-func multisigLiveExcluded(localPeer string, store *Store, root Entity, included Included) func(signer []byte) bool {
-	return func(signer []byte) bool {
-		return keyRevokedFor(localPeer, store, signer, root, included)
-	}
+	return multisigCount(resolve, root, sh, included) >= sh.threshold
 }
 
 // findSignatureBy returns the signature over target authored by signerHash.
@@ -1313,10 +1286,8 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 		if rootPeer != localPeer {
 			return VerdictAuthzDeny
 		}
-		// §3.6 / §5.5 K-of-N quorum root (M3/M4/M6 + audience). No single granter.
-		// Every verifying signature counts HERE; revoked keys are the revocation step's
-		// (isRevoked), so a root they kill answers capability_revoked.
-		if !multisigRootOK(localPeer, resolve, root, included, nil) {
+		// §3.6 / §5.5 K-of-N quorum root (M3/M4/M6). No single granter.
+		if !multisigRootOK(localPeer, resolve, root, included) {
 			return VerdictAuthzDeny
 		}
 	} else {
@@ -1436,23 +1407,8 @@ func isRevoked(localPeer string, store *Store, capability Entity, included Inclu
 		if revocationMarkerExists(localPeer, store, current.Hash) {
 			return true
 		}
-		// S-9 any_key_revoked: every granter and the grantee of every link; for a
-		// multi-granter root, fewer than `threshold` signatures by unrevoked keys. A
-		// revoked constituent does NOT kill the root outright — its signature simply
-		// stops counting. A key is revoked here when its revocation is bound, a deny
-		// entry covers it, or THIS REQUEST carries its verified self-revocation.
-		if ge, ok := current.Bytes("grantee"); ok && keyRevokedFor(localPeer, store, ge, current, included) {
-			return true
-		}
-		if gr, ok := current.Bytes("granter"); ok {
-			if keyRevokedFor(localPeer, store, gr, current, included) {
-				return true
-			}
-		} else if isMultisig(current) {
-			if !multisigRootOK(localPeer, resolve, current, included, multisigLiveExcluded(localPeer, store, current, included)) {
-				return true
-			}
-		}
+		// (Revision 12 withdrew S-9's any_key_revoked: no key of a link is consulted
+		// here. A marker is the only revocation authority.)
 		ph, ok := current.Bytes("parent")
 		if !ok {
 			return false
@@ -1532,8 +1488,7 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	if chainExceedsDepth(store, cap, included) {
 		return VerdictChainTooDeep
 	}
-	// S-5's pinned order: chain, scope, validity (403) → revocation of every link and
-	// key (403). Scope is check_permission, which the dispatcher runs on every deferred
+	// S-5's pinned order: chain, scope, validity (403) → revocation of every link (403). Scope is check_permission, which the dispatcher runs on every deferred
 	// verdict below before answering it.
 	switch v := verifyCapabilityChain(localPeer, store, cap, included); v {
 	case VerdictAuthzDeny:
@@ -1543,9 +1498,6 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	case VerdictAllow, VerdictExpired, VerdictNotYetValid:
 		if v != VerdictAllow {
 			return v // capability_expired / capability_not_yet_valid
-		}
-		if authorRevoked(localPeer, store, exec, included) {
-			return VerdictPeerRevoked
 		}
 		if isRevoked(localPeer, store, cap, included) {
 			return VerdictRevoked // L-18: capability_revoked (was capability_denied)

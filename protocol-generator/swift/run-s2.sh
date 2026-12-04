@@ -28,6 +28,20 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# LOWERED 339 -> 336 (2026-10-11, the rev-12 M1 round: proposal revision 12 withdraws S-9,
+# `revoked_by` and the multi-granter `audience`). -12 DELETED with the code they tested:
+# Rev56Tests 8 (testS9RevocationNotSignedByTheKeyIsIgnored, testS9DurableAuthorityBindsTheRevocation,
+# testS9RevokedAuthorsRequestIsPeerRevoked, testS9ChainThroughARevokedKeyIsRevoked,
+# testS9RevokedConstituentStopsCounting, testS9DenyEntry, testS9BindingEndsLiveSession,
+# testRev6AudienceRequiredInSignersAndLocal); Rev11Tests 4 (testB3ACarriedRevocationDeniesOnlyTheRequestThatCarriedIt,
+# testB3KeptWhileSomethingHereDependsOnTheKey, testB3PeerRevocationsPutIsAnOrdinaryVerifiedWrite,
+# testF2CarriedRevocationOfAKeyWithALiveSessionIsBound). +9: Rev12Tests 8 (X1 x2, X2, X3, C1, C2,
+# C3, C4) and TypeRegistryTests +1 (the audience row became the landed-shape row; the rev-12
+# revocation-shape row is new). Red first: X1 x2, X2, X3 and both type rows against HEAD
+# e2ca1dfe (6 tests, 21 failures); C4 against the post-deletion tree (1 failure); C1-C3 were
+# green from the start (confirmations). Changed in place: Rev11 B4 and Rev56's marker row
+# assert NO revoked_by; RevocationEveryLink's repeat-revoke row sleeps 5 ms so the two markers
+# differ by revoked_at; every K-of-N fixture is the landed {signers, threshold}.
 # RAISED 334 -> 339 (2026-10-11, the rev-11 fix-up F1-F3): Rev11Tests +5 —
 # testF1EntryNarrowerThanTheCallersTokenBoundsTheRequest, testF1EntryTTLCapsTheMintedLifetime,
 # testF1NoEntryUnchangedEmptyEntryRefuses (request applies the matched policy entry, landed
@@ -171,7 +185,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-339}"
+FLOOR="${SWIFT_TEST_FLOOR:-336}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

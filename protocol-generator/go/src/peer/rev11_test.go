@@ -7,12 +7,12 @@ package peer
 //
 //   D2  revoke is the ordinary capability check — no case (b)
 //   D3  no withdrawals            D4  no held group
-//   D5  `audience` always required (the switch is gone)
+//   D5  `audience` always required — WITHDRAWN by revision 12 (rev12_test.go)
 //   D6  no grow-only reservation (ordinary paths; revoke still never overwrites)
 //   D7  no key-revocation cache   D8  carrying a thing persists nothing
 //   B1  S-15 at register / configure      B2  the handshake mint takes the entry's ttl_ms
-//   B3  S-9 retention: request-scoped denial; persisted only while depended on
-//   B4  revoked_by on every marker; expires_at only when the chain resolves
+//   B3  S-9 retention — WITHDRAWN with S-9 by revision 12 (rev12_test.go)
+//   B4  expires_at only when the chain resolves (revoked_by: withdrawn by revision 12)
 //   B5  the leaf grantee matched to the author first
 //   B6  G-2: a future-dated link is 403 capability_not_yet_valid
 //
@@ -134,10 +134,8 @@ func TestRev11RevokeIsTheOrdinaryCapabilityCheck(t *testing.T) {
 		"Y's own token does not cover system/capability:revoke")
 	// The holder's own token covers revoke on itself (l2 is a wildcard): ordinary, 200.
 	r4Expect(t, r4Dispatch(p, c.z, c.l2.Hash, c.l2.Hash, c.inc), 200, "", "Z presents l2, which covers revoke, to revoke l2")
-	if m, ok := p.store.GetAt(revocationMarkerPath(p.localPeer, c.l2.Hash)); !ok {
+	if _, ok := p.store.GetAt(revocationMarkerPath(p.localPeer, c.l2.Hash)); !ok {
 		t.Error("an authorized revoke binds a marker")
-	} else if by, _ := m.Bytes("revoked_by"); !bytesEqual(by, c.z.IdentityHash()) {
-		t.Error("revoked_by = the revoking caller")
 	}
 	if _, ok := m11Field(p, c.l2.Hash, "charged_to"); ok {
 		t.Error("no marker carries charged_to")
@@ -184,21 +182,6 @@ func TestRev11NoWithdrawalsNoHeldGroup(t *testing.T) {
 	r4Expect(t, r56Get(gr.p, gr.g, root.Hash, inc), 403, "capability_revoked", "the revoked root")
 }
 
-func TestRev11AudienceAlwaysRequired(t *testing.T) {
-	gr := newR4Group(t)
-	L := gr.p.identity
-	ids := []Identity{L, gr.b}
-	all := []Identity{L, gr.b, gr.g}
-	noAud := r56Root(t, ids, 2, gr.g, nil)
-	r4Expect(t, r56Get(gr.p, gr.g, noAud.Hash, r56Inc(noAud, all, L, gr.b)), 403, "capability_denied",
-		"a root with no audience, fully signed (was admitted with the switch off)")
-	other := r56Root(t, ids, 2, gr.g, audOf(gr.b))
-	r4Expect(t, r56Get(gr.p, gr.g, other.Hash, r56Inc(other, all, L, gr.b)), 403, "capability_denied",
-		"audience = another constituent")
-	good := r56Root(t, ids, 2, gr.g, audOf(L))
-	r56Served(t, r56Get(gr.p, gr.g, good.Hash, r56Inc(good, all, L, gr.b)), "audience = the local peer")
-}
-
 // ── D6 · no reservation ─────────────────────────────────────────────────────
 
 func TestRev11FormerlyReservedPathsAreOrdinary(t *testing.T) {
@@ -220,102 +203,11 @@ func TestRev11FormerlyReservedPathsAreOrdinary(t *testing.T) {
 	if _, ok := p.store.GetAt("/" + p.localPeer + "/" + rel); ok {
 		t.Error("the token covered the path; the write it grants was not made")
 	}
-	// system/peer/revocations/: ordinary authorization, plus verify-before-bind.
-	k, _ := MakeIdentity(fixedSeed(0xC5))
-	prel := "system/peer/revocations/" + hexOf(k.IdentityHash())
-	rv, sg := r56Revocation(k, k)
-	r4Expect(t, r11Put(p, c.f.y, wide.Hash, prel, rv, r11Copy(c.inc, sg, k.PeerEntity())), 200, "", "a valid self-revocation")
-	rv2 := mustEntity("system/peer/revocation", cbor.NewMap(cbor.Entry("peer", cbor.Bytes(k.IdentityHash())), cbor.Entry("revoked_at", cbor.Uint(1))))
-	r4Expect(t, r11Put(p, c.f.y, wide.Hash, prel, rv2, r11Copy(c.inc, k.SignEntity(rv2), k.PeerEntity())), 200, "",
-		"another valid self-revocation over a bound one (no grow-only refusal)")
-	r4Expect(t, r11Put(p, c.f.y, wide.Hash, prel, junk, c.inc), 403, "permission_denied", "junk: verify-before-bind")
-	rv3 := mustEntity("system/peer/revocation", cbor.NewMap(cbor.Entry("peer", cbor.Bytes(k.IdentityHash())), cbor.Entry("revoked_at", cbor.Uint(3))))
-	r4Expect(t, r11Put(p, c.f.y, wide.Hash, prel, rv3, r11Copy(c.inc, c.f.y.SignEntity(rv3), k.PeerEntity())), 403, "permission_denied",
-		"a revocation signed by someone other than the key")
+	// (system/peer/revocations/ — revision 12, S-9 withdrawn — is an ordinary write with
+	// no verify-before-bind: TestRev12PeerSubtreeIsAnOrdinaryWrite.)
 }
 
 // ── B3 / D7 · S-9 retention ─────────────────────────────────────────────────
-
-func TestRev11CarriedRevocationDeniesOnlyItsRequest(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	// K: a key nothing here depends on, holding a carried (unstored) root.
-	k, _ := MakeIdentity(fixedSeed(0xC1))
-	inc := make(Included)
-	kc := r11Cap(t, p, k, inc, s7Grant(p.localPeer))
-	inc.Add(k.PeerEntity())
-	rv, sg := r56Revocation(k, k)
-	r4Expect(t, r56Get(p, k, kc.Hash, r11Copy(inc, rv, sg)), 403, "peer_revoked", "a request K authors carrying K's revocation")
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, k)); ok {
-		t.Error("nothing here depends on K: its revocation is not persisted")
-	}
-	r56Served(t, r56Get(p, k, kc.Hash, inc), "K's next request, carrying nothing (was refused from the cache)")
-
-	// A chain link's key: Y granted l1→… Z's request carrying Y's revocation is refused;
-	// the chain is only carried, so nothing persists, and Z's next request is served.
-	rvY, sgY := r56Revocation(c.f.y, c.f.y)
-	r4Expect(t, r56Get(p, c.z, c.l2.Hash, r11Copy(c.inc, rvY, sgY)), 403, "capability_revoked", "a link granted by a key revoked in this request")
-	r56Served(t, r56Get(p, c.z, c.l2.Hash, c.inc), "the same chain, next request (was bound by the chain-beside tier)")
-
-	// authenticate: carrying its own revocation → 401 peer_revoked; the next one → 200.
-	o, _ := r11Handshake(t, p, k, rv, sg)
-	r4Expect(t, o, 401, "peer_revoked", "authenticate carrying the key's own revocation")
-	o, _ = r11Handshake(t, p, k)
-	r4Expect(t, o, 200, "", "the next authenticate, carrying nothing (was refused from the cache)")
-}
-
-func TestRev11RevocationPersistedWhileDependedOn(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	carry := func(k Identity) {
-		rv, sg := r56Revocation(k, k)
-		r56Get(p, c.f.y, c.l1.Hash, r11Copy(c.inc, rv, sg, k.PeerEntity()))
-	}
-	// A policy entry naming the key.
-	k1, _ := MakeIdentity(fixedSeed(0xC2))
-	r11Policy(p, k1.PeerID())
-	carry(k1)
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, k1)); !ok {
-		t.Error("a key a policy entry names: persisted")
-	}
-	// A bound statement the key signed.
-	k2, _ := MakeIdentity(fixedSeed(0xC3))
-	stmt := s10Target("k2-statement")
-	p.store.PutEntity(k2.PeerEntity())
-	if !p.store.Bind(s10Slot(k2.PeerID(), stmt), k2.SignEntity(stmt)) {
-		t.Fatal("antecedent: bind k2's statement")
-	}
-	carry(k2)
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, k2)); !ok {
-		t.Error("a key with a bound statement here: persisted (was cached)")
-	}
-	// A stored chain naming the key.
-	k3, _ := MakeIdentity(fixedSeed(0xC4))
-	p.store.Bind("/"+p.localPeer+"/app/caps/k3", r56Token(t, p.identity, k3, p.localPeer, nil, s7Grant(p.localPeer)))
-	carry(k3)
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, k3)); !ok {
-		t.Error("a key a stored link names: persisted")
-	}
-	// Nothing depends on k4: only the content store holds a link naming it.
-	k4, _ := MakeIdentity(fixedSeed(0xC6))
-	p.store.PutEntity(r56Token(t, p.identity, k4, p.localPeer, nil, s7Grant(p.localPeer)))
-	carry(k4)
-	if _, ok := p.store.GetAt(r56PeerRevPath(p, k4)); ok {
-		t.Error("content-store presence is not a dependency: not persisted")
-	}
-	// A persisted revocation ends the key's live session.
-	o, kc := r11Handshake(t, p, k1)
-	r4Expect(t, o, 401, "peer_revoked", "k1's revocation is bound: authenticate refused")
-	_ = kc
-	k5, _ := MakeIdentity(fixedSeed(0xC7))
-	o, live := r11Handshake(t, p, k5)
-	r4Expect(t, o, 200, "", "antecedent: k5 authenticates")
-	r11Policy(p, k5.PeerID())
-	carry(k5)
-	if !live.ended.Load() {
-		t.Error("a bound revocation ends the key's live session")
-	}
-}
 
 // ── D8 · carrying persists nothing ──────────────────────────────────────────
 
@@ -530,17 +422,12 @@ func TestRev11HandshakeNeverReturnsARevokedToken(t *testing.T) {
 
 // ── B4 · the marker ─────────────────────────────────────────────────────────
 
-func TestRev11MarkerRevokedByAndResolvedExpiry(t *testing.T) {
+// (Revision 12 withdrew revoked_by — TestRev12MarkerHasNoRevokedBy; this test was
+// TestRev11MarkerRevokedByAndResolvedExpiry.)
+func TestRev11MarkerResolvedExpiry(t *testing.T) {
 	c := newS7(t)
 	p := c.f.p
 	L := p.identity
-	// A revocation this peer makes on its own decision names this peer.
-	params := mustEntity("system/capability/revoke-request", cbor.NewMap(cbor.Entry("token", cbor.Bytes(c.root.Hash))))
-	own := MakeExecute("r11", "system/capability", "revoke", params)
-	capabilityHandler{p}.handleOp("revoke", &dispatchCtx{exec: own, included: c.inc})
-	if by, ok := m11Field(p, c.root.Hash, "revoked_by"); !ok || !bytesEqual(by.Bytes, L.IdentityHash()) {
-		t.Error("a marker this peer writes on its own decision carries revoked_by = this peer")
-	}
 	// expires_at only when the WHOLE chain resolves here.
 	now := nowMillis()
 	w := s7Grant(L.PeerID())

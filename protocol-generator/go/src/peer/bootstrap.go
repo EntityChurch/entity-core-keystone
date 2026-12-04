@@ -157,10 +157,6 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	for _, o := range opts {
 		o(p)
 	}
-	// S-9: binding a key's revocation, or a deny entry without `before`, ends every
-	// live session authenticated as that key — whichever write path bound it.
-	p.store.RegisterTreeConsumer(p.onRevocationOrDenyBound)
-
 	// local identity entity in the store (root-granter resolution).
 	p.store.PutEntity(identity.PeerEntity())
 

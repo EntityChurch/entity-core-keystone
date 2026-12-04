@@ -55,21 +55,16 @@ let link ?parent ?(extra = []) (granter : Identity.t) (grantee : Identity.t) =
   (t, Identity.sign_entity granter t)
 
 (* A K-of-N root (§3.6 M3) over [signers], granted to [grantee], signed by [signed_by].
-   Rev 6 (S-7 "A multi-granter root", M6): the root carries `audience`, a system/hash --
-   the system/peer of the one peer at which it is valid. [?audience] defaults to the
-   FIRST signer, and every fixture in this file lists the local peer first, so each root
-   here is addressed to the peer under test. (Re-pointed 2026-10-08: these fixtures
-   carried no audience, which rev 6 refuses.) *)
-let group_root ?audience ?(extra = []) ~(signers : Identity.t list) ~threshold ~(grantee : Identity.t) (signed_by : Identity.t list) =
-  let audience = match audience, signers with Some a, _ -> Some a | None, s :: _ -> Some s | None, [] -> None in
+   The landed 0.8.3.25 shape {signers, threshold} (re-pointed 2026-10-11: revision 12
+   withdrew the addressee field revision 6 added). *)
+let group_root ?(extra = []) ~(signers : Identity.t list) ~threshold ~(grantee : Identity.t) (signed_by : Identity.t list) =
   let r =
     Model.make ~typ:"system/capability/token"
       (Cbor.Map
          ([ (Cbor.Text "granter",
              Cbor.Map
-               ([ (Cbor.Text "signers", Cbor.Array (List.map (fun i -> Cbor.Bytes (h i)) signers));
-                  (Cbor.Text "threshold", Cbor.Uint threshold) ]
-                @ match audience with Some a -> [ (Cbor.Text "audience", Cbor.Bytes (h a)) ] | None -> []));
+               [ (Cbor.Text "signers", Cbor.Array (List.map (fun i -> Cbor.Bytes (h i)) signers));
+                 (Cbor.Text "threshold", Cbor.Uint threshold) ]);
             (Cbor.Text "grantee", Cbor.Bytes (h grantee)); (Cbor.Text "grants", Cbor.Array all_grants) ]
           @ extra))
   in
@@ -91,6 +86,14 @@ let send (p : Peer.t) conn ~(by : Identity.t) ~cap_h ~token_h (inc_l : Model.ent
 
 let marker_path (p : Peer.t) th = "/" ^ p.Peer.local_peer ^ "/system/capability/revocations/" ^ Model.hex th
 let at (p : Peer.t) path = Store.get_at p.Peer.store ~path
+
+(* Revision 12 S-7 / X2: a marker's fields are token, revoked_at, reason? and
+   expires_at? -- nothing names who revoked. *)
+let no_revoker (m : Model.entity) =
+  match m.Model.data with
+  | Cbor.Map kvs ->
+      List.for_all (fun (k, _) -> List.mem k [ Cbor.Text "token"; Cbor.Text "revoked_at"; Cbor.Text "expires_at"; Cbor.Text "reason" ]) kvs
+  | _ -> false
 
 let ids seed n = List.init n (fun i -> Identity.of_seed (String.make 31 seed ^ String.make 1 (Char.chr i)))
 
@@ -123,14 +126,15 @@ let b ~check =
     (send p cy ~by:y ~cap_h:l1n.Model.hash ~token_h:l1n.Model.hash (base @ [ l1n; s1n ])) denied;
   check "B2 no marker for l1n after the refused revoke" (at p (marker_path p l1n.Model.hash) = None);
   (* B3: the grantee presenting its own token that DOES cover revoke on itself (all
-     grants) -> the ordinary check authorizes it: 200 and a marker, revoked_by = Z. On a
+     grants) -> the ordinary check authorizes it: 200 and a marker. On a
      fresh peer (same identity), so l2 carries no marker beforehand. *)
   let p3 = Peer.create ~seed:(String.make 32 '\xe1') ~open_grants:false ~conformance:true () in
   let cz3 = establish p3 z in
   row ~check "B3 Z (l2's grantee, l2 covers revoke) revokes l2 carrying l2 -- the ordinary check authorizes"
     (send p3 cz3 ~by:z ~cap_h:l2.Model.hash ~token_h:l2.Model.hash base) ok200;
-  check "B3 the marker for l2 records revoked_by = Z"
-    (Option.bind (at p3 (marker_path p3 l2.Model.hash)) (fun m -> Model.bytes_field m "revoked_by") = Some (h z));
+  (* Re-pointed 2026-10-11 (revision 12 X2): the marker names no revoker. *)
+  check "B3 the marker for l2 is bound and names no revoker"
+    (match at p3 (marker_path p3 l2.Model.hash) with Some m -> no_revoker m | None -> false);
   let cx = establish p x in
   (* B8: X carries its OWN capability (not the target), which does not cover revoke; that
      X is a granter above the target rescues nothing. *)
@@ -147,8 +151,8 @@ let b ~check =
   in
   row ~check "B9 ANTECEDENT: Z with a covering capability revokes l2c"
     (send p (establish p z) ~by:z ~cap_h:cov.Model.hash ~token_h:l2c.Model.hash (base @ [ cov; covs; l2c; s2c ])) ok200;
-  check "B9 the marker records revoked_by = Z"
-    (Option.bind (at p (marker_path p l2c.Model.hash)) (fun m -> Model.bytes_field m "revoked_by") = Some (h z))
+  check "B9 the marker for l2c is bound and names no revoker"
+    (match at p (marker_path p l2c.Model.hash) with Some m -> no_revoker m | None -> false)
 
 (* ── C -- S-13 rev 4: an undeclared constraint key makes the ENTRY unreadable ───── *)
 let c ~check =

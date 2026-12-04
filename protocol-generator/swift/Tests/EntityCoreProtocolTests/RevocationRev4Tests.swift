@@ -85,8 +85,7 @@ final class RevocationRev4Tests: XCTestCase {
     func groupRoot(signers: [Identity], threshold: UInt64, grantee: Identity) throws -> BuiltEntity {
         try Model.make(type: "system/capability/token", fields: [
             ("granter", .textMap([("signers", .array(signers.map { .bytes($0.identityHash) })),
-                                  ("threshold", .uint(threshold)),
-                                  ("audience", .bytes(local.identityHash))])),   // rev 6
+                                  ("threshold", .uint(threshold))])),   // landed shape (rev 12)
             ("grantee", .bytes(grantee.identityHash)),
             ("grants", .array([wideGrant()])),
             ("created_at", .uint(now - 10_000)),
@@ -148,7 +147,7 @@ final class RevocationRev4Tests: XCTestCase {
         var (s, code) = try await revoke(peer, by: z, target: c.l2.hash, presenting: c.l2.hash, included: c.all)
         XCTAssertEqual(s, 200, "Z holds l2, whose scope covers system/capability:revoke on it: case (a) (got \(code ?? ""))")
         let m = await peer.store.getAt(path: markerPath(c.l2.hash))
-        XCTAssertEqual(m?.data.bytesAt("revoked_by"), z.identityHash, "case (a) writes the marker, Z as the revoker")
+        XCTAssertEqual(m?.data.bytesAt("token"), c.l2.hash, "case (a) writes the marker (rev 12: no revoked_by)")
 
         let peer2 = try await Peer(seed: localSeed)
         let narrow = try token(y, z, parent: c.l1.hash, grants: [narrowGrant(handler: "system/tree", op: "get")])

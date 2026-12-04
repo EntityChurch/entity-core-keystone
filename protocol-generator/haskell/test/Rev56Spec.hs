@@ -8,13 +8,14 @@
 --       capability_not_yet_valid, capability_revoked — on one predicate with skew S;
 --       chain, scope and expiry BEFORE revocation.
 --   (2) rev 5: unregister removes no signature.
---   (4) the marker: the earliest expires_at on the chain; revoked_by; no charged_to.
---   (5) S-9: peer key revocation — a carried one denies its key for the request
---       that carries it; it is KEPT only while something here depends on the key
---       (B3 of the M1 round); a bound one ends live sessions.
---   (6) rev 6: a multi-granter root names its audience (a system/hash, a signer) and
---       is valid only where that is the local peer's system/peer.
---   (8) rev 6: the K-of-N count is over the signatures in `included`.
+--   (4) the marker: the earliest expires_at on the chain; no revoked_by (rev 12);
+--       no charged_to.
+--   (5) revision 12: S-9 (peer-key revocation) is WITHDRAWN — a key has no
+--       revocation state; a put under system/peer/… is an ordinary write.
+--   (6) revision 12: the rev-6 multi-granter audience is WITHDRAWN — landed §5.5
+--       M6: the root is accepted at a peer listed in signers whose signature is
+--       among the verified ones.
+--   (8) the K-of-N count is over the signatures in `included`.
 --
 -- Rows marked [RED] failed against the tree at 94f49858 before any source change.
 --
@@ -26,6 +27,10 @@
 -- follow B3's one-sentence retention; the future-dated-link row answers G-2's
 -- capability_not_yet_valid (B6). Rows marked [RED M1] failed against the rev-6
 -- build before this round's source change.
+--
+-- REVISION 12 ROUND (2026-10-11): (5)'s fifteen S-9 rows and (6)'s five audience
+-- rows are deleted with what they tested; (5) and (6) now hold the rows that show
+-- the withdrawals hold. Rows marked [RED R12] failed against the M1 build.
 module Rev56Spec (spec) where
 
 import Control.Monad (forM_)
@@ -41,7 +46,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, forgetSession, newConn)
+import EntityCore.Peer (Conn (..), Peer (..), createPeer, dispatch, newConn)
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
@@ -81,7 +86,8 @@ tok granter grantee parent grants extra =
         )
     )
 
--- | A K-of-N root granted to @grantee@, its @audience@ inside the granter (§3.6).
+-- | A K-of-N root granted to @grantee@. @aud@, when given, puts a field named
+-- @audience@ inside the granter — revision 12 withdrew it, so it means nothing.
 groupRootA :: [Identity] -> Word64 -> Maybe Value -> Identity -> [(Value, Value)] -> Entity
 groupRootA signers kk aud grantee extra =
   makeEntity
@@ -100,9 +106,9 @@ groupRootA signers kk aud grantee extra =
         )
     )
 
--- | A group root whose audience is the peer under test.
+-- | A group root (landed shape: signers + threshold).
 groupRoot :: H -> [Identity] -> Word64 -> Identity -> Entity
-groupRoot h signers kk grantee = groupRootA signers kk (Just (VBytes (idIdentityHash (hOwner h)))) grantee []
+groupRoot _ signers kk grantee = groupRootA signers kk Nothing grantee []
 
 revokeParams :: Entity -> Entity
 revokeParams t = makeEntity "system/capability/revoke-request" (VMap [(VText "token", VBytes (entHash t))])
@@ -227,16 +233,6 @@ treePut h rel e extra =
     (makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor e)]))
     (Just (treeGetResource [rel] []))
 
--- | A policy entry naming @key@ (Base58), configured by a caller whose token covers
--- configure AND the entry's grants (B1: S-15 bounds configure by the caller's
--- presented capability).
-namePolicy :: H -> Identity -> IO ()
-namePolicy h key = do
-  let cfg = makeEntity "system/capability/policy-entry"
-        (VMap [(VText "peer_pattern", VText (idPeerId key)), (VText "grants", VArray [echoGrant])])
-  r <- call h [grantOf ["system/capability"] ["configure"] ["*", "/*/*"], echoGrant] "system/capability" "configure" cfg Nothing
-  rStatus r `shouldBe` 200
-
 -- | Like 'handshake', on a fresh connection, answering the token the authenticate
 -- minted (the connection grant) and its signature.
 handshakeTok :: H -> Identity -> IO (Entity, Entity)
@@ -277,7 +273,7 @@ handshakeTok h who = do
     _ -> error "authenticate: expected exactly one minted token"
 
 spec :: Spec
-spec = describe "post-0.8.3.25 revisions 5 + 6, as the M1 round leaves them: validity codes, unregister, the marker, S-9, audience" $ do
+spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: validity codes, unregister, the marker, S-9 and audience withdrawn" $ do
   -- ── (1) ───────────────────────────────────────────────────────────────────
   describe "(1) S-6 / S-8 / L-18 validity codes" $ do
     it "[RED] an expired capability is 403 capability_expired" $ do
@@ -395,14 +391,14 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as the M1 round leaves them: val
 
   -- ── (4) ───────────────────────────────────────────────────────────────────
   describe "(4) the marker (B4)" $ do
-    it "expires_at is the EARLIEST on the target's chain (resolved through the request's view); revoked_by is the revoker; no charged_to" $ do
+    it "[RED R12] expires_at is the EARLIEST on the target's chain (resolved through the request's view); no revoked_by; no charged_to" $ do
       h <- newH True
       let c = chainWith h w v [(VText "expires_at", VUInt 9500000000000)] [(VText "expires_at", VUInt 9000000000000)] []
       sc <$> revokeA h (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
       Just m <- getAt h (markerPath h (cLink2 c))
       uintField m "expires_at" `shouldBe` Just 9000000000000
       field m "charged_to" `shouldBe` Nothing
-      bytesField m "revoked_by" `shouldBe` Just (idIdentityHash (hClient h))
+      field m "revoked_by" `shouldBe` Nothing
 
     it "a marker carries no expires_at when no link has one" $ do
       h <- newH True
@@ -418,221 +414,96 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as the M1 round leaves them: val
       sc <$> revokeA h target [] `shouldReturn` (200, Nothing)
       Just m <- getAt h (markerPath h target)
       uintField m "expires_at" `shouldBe` Nothing
-      bytesField m "revoked_by" `shouldBe` Just (idIdentityHash (hClient h))
+      field m "revoked_by" `shouldBe` Nothing
 
   -- ── (5) ───────────────────────────────────────────────────────────────────
-  describe "(5) S-9 peer key revocation (B3: enforced for the carrying request; kept while something here depends on the key)" $ do
-    -- F2 (2026-10-11): a LIVE SESSION is a dependency too, so this row's key now
-    -- closes its session before the carry (it asserted "not kept" with k's session
-    -- still live — exactly the case F2 reverses; that case is the next row).
-    it "[RED M1] carried by ANOTHER peer, for a key nothing here depends on (its session closed): NOT kept — the key's later authenticate is 200" $ do
-      h <- newH True
-      c1 <- newConn
-      handshake h c1 k `shouldReturn` (200, Nothing)
-      forgetSession (hPeer h) c1
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
-      c2 <- newConn
-      handshake h c2 k `shouldReturn` (200, Nothing)
-
-    it "[RED F2] carried by ANOTHER peer for a key with a LIVE SESSION here (nothing else depends on it): kept, the session ends, its next request is refused and its next authenticate is 401 peer_revoked" $ do
-      h <- newH True
-      c1 <- newConn
-      closed <- newIORef False
-      writeIORef (connClose c1) (writeIORef closed True)
-      handshake h c1 k `shouldReturn` (200, Nothing)
-      let kt = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
-          kb = [signEntity (hOwner h) kt]
-      sc <$> callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing `shouldReturn` (200, Nothing)
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
-      Just b <- getAt h (peerRevPath h k)
-      entHash b `shouldBe` entHash rv
-      readIORef closed `shouldReturn` True
-      r <- callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing
-      rStatus r `shouldNotBe` 200
-      c2 <- newConn
-      handshake h c2 k `shouldReturn` (401, Just "peer_revoked")
-
-    it "carried in the key's OWN authenticate: 401 peer_revoked, whether or not it is kept" $ do
+  describe "(5) revision 12: S-9 withdrawn — a key has no revocation state here" $ do
+    it "[RED R12] an authenticate carrying the key's own signed self-revocation is 200, and nothing is bound" $ do
       h <- newH True
       c2 <- newConn
       let (rv, sg) = peerRevocation k k
-      handshakeCarrying h c2 k [rv, sg] `shouldReturn` (401, Just "peer_revoked")
+      handshakeCarrying h c2 k [rv, sg] `shouldReturn` (200, Nothing)
       getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
 
-    it "kept even from an envelope whose request is then refused, when a policy entry names the key" $ do
-      h <- newH True
-      namePolicy h k
-      let (rv, sg) = peerRevocation k k
-      r <- callAs h (capFor h [echoGrant]) [rv, sg, idPeerEntity k] "system/tree" "get" (makeEntity "primitive/any" (VMap [])) Nothing
-      rStatus r `shouldBe` 403
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isJust)
-      c2 <- newConn
-      handshake h c2 k `shouldReturn` (401, Just "peer_revoked")
-
-    it "a revocation signed by ANOTHER key is not the key's statement: ignored, even where a policy names the key" $ do
-      h <- newH True
-      namePolicy h k
-      let (rv, sg) = peerRevocation k w
-      carry h [rv, sg, idPeerEntity k, idPeerEntity w] `shouldReturn` (200, Nothing)
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
-      c2 <- newConn
-      handshake h c2 k `shouldReturn` (200, Nothing)
-
-    it "binding a revocation ends the key's live session: its next request there is not served" $ do
-      h <- newH True
-      c1 <- newConn
-      closed <- newIORef False
-      writeIORef (connClose c1) (writeIORef closed True)
-      handshake h c1 k `shouldReturn` (200, Nothing)
-      let kt = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
-          kb = [signEntity (hOwner h) kt]
-      -- a stored link naming k: something here depends on the key
-      bindAt h "app/stored-link" kt
-      sc <$> callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing `shouldReturn` (200, Nothing)
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
-      readIORef closed `shouldReturn` True
-      r <- callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing
-      rStatus r `shouldNotBe` 200
-
-    it "[RED M1] a request carrying its author's own revocation is 403 peer_revoked; nothing depends on the key, so the next request (not carrying it) is served" $ do
+    it "[RED R12] a request carrying its author's own self-revocation is served (200); carrying persists nothing" $ do
       h <- newH True
       let kt = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
           kb = [signEntity (hOwner h) kt]
           (rv, sg) = peerRevocation k k
-      echoBy h k kt kb `shouldReturn` (200, Nothing)
-      echoBy h k kt (kb ++ [rv, sg]) `shouldReturn` (403, Just "peer_revoked")
-      echoBy h k kt kb `shouldReturn` (200, Nothing)
+      bindAt h "app/stored-link" kt -- a stored link naming k: no longer a "dependency"
+      echoBy h k kt (kb ++ [rv, sg]) `shouldReturn` (200, Nothing)
+      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
+      getAt h ("/" <> idPeerId k <> "/system/signature/" <> hexOf (entHash rv)) >>= (`shouldSatisfy` isNothing)
 
-    it "[RED M1] a chain with a link the revoked key GRANTED is capability_revoked for the request carrying the revocation; the chain is not stored, so it is not kept" $ do
+    it "[RED R12] a key's live session is not ended by its revocation carried by another peer; its next request is served" $ do
+      h <- newH True
+      c1 <- newConn
+      handshake h c1 k `shouldReturn` (200, Nothing)
+      let kt = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
+          kb = [signEntity (hOwner h) kt]
+          (rv, sg) = peerRevocation k k
+      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
+      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
+      sc <$> callOn h c1 k kt kb "system/validate/echo" "echo" ping Nothing `shouldReturn` (200, Nothing)
+
+    it "[RED R12] a chain with a link the key GRANTED, carrying the key's self-revocation: 200 (no any_key_revoked)" $ do
       h <- newH True
       let c = chainWith h k v [] [] []
           (rv, sg) = peerRevocation k k
-      echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
-      echoBy h v (cLink2 c) (cBundle c ++ [rv, sg]) `shouldReturn` (403, Just "capability_revoked")
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
-      echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
+      echoBy h v (cLink2 c) (cBundle c ++ [rv, sg]) `shouldReturn` (200, Nothing)
 
-    it "a multi-granter root: a revoked constituent's signature stops counting (slack survives, at threshold it dies)" $ do
+    it "[RED R12] a multi-granter root at exactly its threshold, a constituent's self-revocation carried: 200 (the count is verified signatures)" $ do
       h <- newH True
-      let g3 = groupRoot h [hOwner h, k, x] 2 w
-          b3 = [g3, signEntity (hOwner h) g3, signEntity k g3, signEntity x g3] ++ peers [w, k, x]
-          g2 = groupRoot h [hOwner h, k] 2 w
+      let g2 = groupRoot h [hOwner h, k] 2 w
           b2 = [g2, signEntity (hOwner h) g2, signEntity k g2] ++ peers [w, k]
           (rv, sg) = peerRevocation k k
-      echoBy h w g3 b3 `shouldReturn` (200, Nothing)
-      echoBy h w g2 b2 `shouldReturn` (200, Nothing)
-      echoBy h w g3 (b3 ++ [rv, sg]) `shouldReturn` (200, Nothing)
-      echoBy h w g2 (b2 ++ [rv, sg]) `shouldReturn` (403, Just "capability_revoked")
+      echoBy h w g2 (b2 ++ [rv, sg]) `shouldReturn` (200, Nothing)
 
-    it "[RED M1] retention: a key holding a STORED link is bound at system/peer/revocations/{hex}; a floor-only key's is not kept, and its later authenticate is 200" $ do
+    it "[RED R12] tree:put under system/peer/revocations/ is an ordinary authorized write: junk is bound; a bound self-revocation changes nothing" $ do
       h <- newH True
-      let held = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
-      bindAt h "app/stored-link" held
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
-      Just b <- getAt h (peerRevPath h k)
-      entHash b `shouldBe` entHash rv
-      -- its own signature is bound beside it, at k's slot
-      getAt h ("/" <> idPeerId k <> "/system/signature/" <> hexOf (entHash rv)) >>= (`shouldSatisfy` isJust)
-      -- floor only: y authenticated (floor), nothing stored names it
-      cy <- newConn
-      handshake h cy y `shouldReturn` (200, Nothing)
-      forgetSession (hPeer h) cy -- F2: a live session would be a dependency
-      let (ry, sy) = peerRevocation y y
-      carry h [ry, sy, idPeerEntity y] `shouldReturn` (200, Nothing)
-      getAt h (peerRevPath h y) >>= (`shouldSatisfy` isNothing)
-      c2 <- newConn
-      handshake h c2 y `shouldReturn` (200, Nothing)
-
-    it "retention: a key named in a policy entry is kept (bound)" $ do
-      h <- newH True
-      namePolicy h k
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isJust)
-
-    it "retention: a key with a bound statement here (its signature bound by a tree:put) is kept" $ do
-      h <- newH True
-      let stmt = makeEntity "primitive/any" (VMap [(VText "said-by", VText "k")])
-      sc <$> treePut h "app/k-statement" stmt [signEntity k stmt, idPeerEntity k] `shouldReturn` (200, Nothing)
-      getAt h ("/" <> idPeerId k <> "/system/signature/" <> hexOf (entHash stmt)) >>= (`shouldSatisfy` isJust)
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isJust)
-
-    it "[RED M1] D6: nothing reserved — an authorized put may overwrite a bound peer revocation with another the key signed; junk is refused by verify-before-bind; unregister naming it unbinds it" $ do
-      h <- newH True
-      let held = tok (hOwner h) k Nothing [echoGrant] [(VText "created_at", VUInt 1)]
-      bindAt h "app/stored-link" held
-      let (rv, sg) = peerRevocation k k
-      carry h [rv, sg, idPeerEntity k] `shouldReturn` (200, Nothing)
       let rel = "system/peer/revocations/" <> hexOf (idIdentityHash k)
           junk = makeEntity "primitive/any" (VMap [(VText "v", VUInt 1)])
-          rv2 = makeEntity "system/peer/revocation" (VMap [(VText "peer", VBytes (idIdentityHash k)), (VText "revoked_at", VUInt 2)])
-      sc <$> treePut h rel junk [] `shouldReturn` (403, Just "permission_denied")
-      sc <$> treePut h rel rv2 [signEntity k rv2, idPeerEntity k] `shouldReturn` (200, Nothing)
-      Just b <- getAt h (peerRevPath h k)
-      entHash b `shouldBe` entHash rv2
-      rStatus <$> treePut h "system/peer/revocationsX" junk [] `shouldReturn` 200
-      r <- call h [grantOf ["system/handler"] ["unregister"] ["*", "/*/*"]] "system/handler" "unregister"
-        (makeEntity "system/handler/unregister-request" (VMap []))
-        (Just (treeGetResource ["system/handler/" <> rel] []))
-      sc r `shouldBe` (200, Nothing)
-      getAt h (peerRevPath h k) >>= (`shouldSatisfy` isNothing)
-
-    it "tree put of a revocation: authorized and self-signed -> bound; signed by another key -> 403" $ do
-      h <- newH True
-      let (rv, sg) = peerRevocation k k
+          (rv, sg) = peerRevocation k k
           (bad, bsg) = peerRevocation w x
+      sc <$> treePut h rel junk [] `shouldReturn` (200, Nothing)
       sc <$> treePut h ("system/peer/revocations/" <> hexOf (idIdentityHash w)) bad [bsg, idPeerEntity w, idPeerEntity x]
-        `shouldReturn` (403, Just "permission_denied")
-      rStatus <$> treePut h ("system/peer/revocations/" <> hexOf (idIdentityHash k)) rv [sg, idPeerEntity k] `shouldReturn` 200
+        `shouldReturn` (200, Nothing)
+      sc <$> treePut h rel rv [sg, idPeerEntity k] `shouldReturn` (200, Nothing)
+      Just b <- getAt h (peerRevPath h k)
+      entHash b `shouldBe` entHash rv
       c2 <- newConn
-      handshake h c2 k `shouldReturn` (401, Just "peer_revoked")
+      handshake h c2 k `shouldReturn` (200, Nothing)
+      let c = chainWith h k v [] [] []
+      echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
 
-    it "[RED] a deny entry without `before`: authenticate 401 peer_revoked; with `before`, links created at or before it are revoked and later ones are not" $ do
+    it "[RED R12] a `system/peer/deny` entity bound under system/peer/deny/ means nothing: the key authenticates and its links are honoured" $ do
       h <- newH True
-      let denyAt key bf =
-            makeEntity "system/peer/deny" (VMap ((VText "peer", VBytes (idIdentityHash key)) : [(VText "before", VUInt b) | Just b <- [bf]]))
-      rStatus <$> treePut h ("system/peer/deny/" <> hexOf (idIdentityHash k)) (denyAt k Nothing) [] `shouldReturn` 200
+      let deny = makeEntity "system/peer/deny" (VMap [(VText "peer", VBytes (idIdentityHash k))])
+      sc <$> treePut h ("system/peer/deny/" <> hexOf (idIdentityHash k)) deny [] `shouldReturn` (200, Nothing)
       c2 <- newConn
-      handshake h c2 k `shouldReturn` (401, Just "peer_revoked")
-      rStatus <$> treePut h ("system/peer/deny/" <> hexOf (idIdentityHash x)) (denyAt x (Just 100)) [] `shouldReturn` 200
-      c3 <- newConn
-      handshake h c3 x `shouldReturn` (200, Nothing)
-      let early = chainWith h x v [] [(VText "created_at", VUInt 50)] []
-          late = chainWith h x v [] [(VText "created_at", VUInt 500)] [(VText "created_at", VUInt 501)]
-      echoBy h v (cLink2 early) (cBundle early) `shouldReturn` (403, Just "capability_revoked")
-      echoBy h v (cLink2 late) (cBundle late) `shouldReturn` (200, Nothing)
+      handshake h c2 k `shouldReturn` (200, Nothing)
+      let c = chainWith h k v [] [(VText "created_at", VUInt 50)] []
+      echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
 
   -- ── (6) ───────────────────────────────────────────────────────────────────
-  describe "(6) rev 6: a multi-granter root's audience" $ do
-    let mk h aud = groupRootA [hOwner h, x, y] 2 aud w []
-        bundleOf h g = [g, signEntity (hOwner h) g, signEntity x g, signEntity y g] ++ peers [w, x, y]
-    it "positive control: audience = the local peer's system/peer hash, local signed -> 200" $ do
+  describe "(6) revision 12: landed §5.5 M6 — accepted only at a listed peer whose signature verified" $ do
+    let bundleOf _ g signers = [g] ++ map (`signEntity` g) signers ++ peers [w, x, y]
+    it "positive control: the local peer listed and signed, threshold met -> 200" $ do
       h <- newH True
-      let g = mk h (Just (VBytes (idIdentityHash (hOwner h))))
-      echoBy h w g (bundleOf h g) `shouldReturn` (200, Nothing)
-    it "[RED] audience absent -> 403 capability_denied" $ do
+      let g = groupRootA [hOwner h, x, y] 2 Nothing w []
+      echoBy h w g (bundleOf h g [hOwner h, x]) `shouldReturn` (200, Nothing)
+    it "the local peer listed, threshold met by the others, the local peer NOT signed -> 403 capability_denied" $ do
       h <- newH True
-      let g = mk h Nothing
-      echoBy h w g (bundleOf h g) `shouldReturn` (403, Just "capability_denied")
-    it "[RED] audience = another constituent -> 403 capability_denied" $ do
+      let g = groupRootA [hOwner h, x, y] 2 Nothing w []
+      echoBy h w g (bundleOf h g [x, y]) `shouldReturn` (403, Just "capability_denied")
+    it "the local peer not listed (2-of-2 by others, both signed) -> 403 capability_denied" $ do
       h <- newH True
-      let g = mk h (Just (VBytes (idIdentityHash x)))
-      echoBy h w g (bundleOf h g) `shouldReturn` (403, Just "capability_denied")
-    it "[RED] audience not a member of signers (a non-signer's hash) -> 403 capability_denied" $ do
+      let g = groupRootA [x, y] 2 Nothing w []
+      echoBy h w g (bundleOf h g [x, y]) `shouldReturn` (403, Just "capability_denied")
+    it "[RED R12] a granter carrying a field named `audience` that names another constituent: the field means nothing -> 200" $ do
       h <- newH True
-      let g = mk h (Just (VBytes (idIdentityHash v)))
-      echoBy h w g (bundleOf h g) `shouldReturn` (403, Just "capability_denied")
-    it "[RED] revision 5's form (the local peer-id as text) is not accepted -> 403 capability_denied" $ do
-      h <- newH True
-      let g = mk h (Just (VText (local h)))
-      echoBy h w g (bundleOf h g) `shouldReturn` (403, Just "capability_denied")
+      let g = groupRootA [hOwner h, x, y] 2 (Just (VBytes (idIdentityHash x))) w []
+      echoBy h w g (bundleOf h g [hOwner h, x]) `shouldReturn` (200, Nothing)
 
   -- ── (B) ───────────────────────────────────────────────────────────────────
   describe "(B) S-8's delegation edits (rev 5, §5.7): two fields compared exactly, no clock but F + S" $ do
@@ -722,7 +593,7 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as the M1 round leaves them: val
       authzExpired "/*/*" `shouldReturn` (403, Just "capability_expired")
 
   -- ── (8) ───────────────────────────────────────────────────────────────────
-  describe "(8) rev 6: the K-of-N count is over the signatures in included" $
+  describe "(8) the K-of-N count is over the signatures in included" $
     it "a valid root on its FIRST use, its signatures only in included (none bound), is admitted" $ do
       h <- newH True
       let g = groupRoot h [hOwner h, x, y] 2 w

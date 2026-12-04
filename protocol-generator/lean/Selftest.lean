@@ -949,9 +949,7 @@ def chainVerdict (peer : EntityCore.Peer.Peer) (env : Envelope) (cap : Entity) :
     let now ← EntityCore.Net.nowMs ()
     match verifyChain { links, rootAuthority := auth } peer.localPeer now with
     | .allow =>
-      -- 2026-10-08 (core post-0.8.3.25 rev 4/6): a multi-granter root below `threshold`
-      -- LIVE signatures (withdrawn, or a revoked key) is REVOKED (S-7 `is_revoked`), not
-      -- unverifiable: §5.5 M4 counts the signatures it verified.
+      -- A chain that verifies is then asked S-7's `is_revoked` (a marker at any link).
       pure (if ← EntityCore.Peer.isRevoked peer env cap then "revoked" else "allow")
     | .deny => pure "deny"
     | .unresolvableGrantee => pure "unresolvable"
@@ -986,8 +984,7 @@ def rbQuorum (peer : EntityCore.Peer.Peer) (keyType : String) : IO String := do
   let x := peerEntityAs peer.identity.publicKey keyType
   let y := clientSelf.peerEntity
   let tok := make "system/capability/token" (.map
-    [ (.text "granter", .map [(.text "signers", .array [.bytes x.hash, .bytes y.hash]), (.text "threshold", .uint 2),
-                              (.text "audience", .bytes x.hash)]),
+    [ (.text "granter", .map [(.text "signers", .array [.bytes x.hash, .bytes y.hash]), (.text "threshold", .uint 2)]),
       (.text "grantee", .bytes peer.identity.identityHash),
       (.text "grants", .array [gV ["system/tree"] ["app/*"] ["get"]]), (.text "created_at", .uint 1) ])
   let sx := signAs peer tok x
@@ -4095,14 +4092,10 @@ def s7Cases : IO (List (String × Bool × Bool)) := do
   c.revoke p.identity c.l1
   let path := EntityCore.Peer.revocationMarkerPath p.localPeer c.l1.hash
   let first ← EntityCore.Store.hashAt p.store path
-  let byOk := match (← EntityCore.Store.getAt p.store path) with
-    | some m => (bytesField m "revoked_by").map (baEq · p.identity.identityHash) |>.getD false
-    | none => false
   c.revoke xSelf c.l1
   let second ← EntityCore.Store.hashAt p.store path
   rows := rows ++ [
     ("S7c antecedent: revoke binds a marker", first.isSome, true),
-    ("S7c the marker records revoked_by = the revoking author", byOk, true),
     ("S7c a second revoke does not overwrite the marker",
       (match first, second with | some a, some b => baEq a b | _, _ => false), true) ]
   -- S7e: Store.bindIfAbsent — check and write in one critical section (2026-10-06, ported
@@ -4247,10 +4240,8 @@ def r4Marker (peer : EntityCore.Peer.Peer) (h : ByteArray) : IO (Option Entity) 
 /-- A K-of-N root: `signers` (identity hashes), `threshold`, granted to `grantee`. -/
 def r4MultiRoot (rootPeer : String) (signers : List ByteArray) (threshold : Nat) (grantee : ByteArray) (tag : Nat := 0) : Entity :=
   make "system/capability/token" (.map
-    -- rev 6 (2026-10-08): `audience` is REQUIRED — the local peer, which every caller
-    -- lists first. Re-pointed, not counted: without it every root here is refused.
-    [ (.text "granter", .map ([(.text "signers", .array (signers.map Value.bytes)), (.text "threshold", .uint threshold.toUInt64)]
-        ++ (match signers.head? with | some a => [(.text "audience", .bytes a)] | none => []))),
+    -- Landed §3.6 `{signers, threshold}` (revision 12 withdraws rev 6's `audience`).
+    [ (.text "granter", .map [(.text "signers", .array (signers.map Value.bytes)), (.text "threshold", .uint threshold.toUInt64)]),
       (.text "grantee", .bytes grantee),
       (.text "grants", .array [EntityCore.Peer.grantV ["*"] ["/" ++ rootPeer ++ "/*"] ["*"] (some ["*"])]),
       (.text "created_at", .uint (1 + tag.toUInt64)) ])
@@ -4275,11 +4266,10 @@ def r4Cases : IO (List (String × Bool × Bool)) := do
   let c ← newS7
   let a3 ← r4Revoke c.peer zSelf c.l2.hash c.l2.hash c.inc
   let m3 ← r4Marker c.peer c.l2.hash
-  let by3 := (m3.bind (fun m => bytesField m "revoked_by")).map (baEq · zSelf.identityHash) |>.getD false
   rows := rows ++ [
     (s!"R4b Z (l2's grantee) presenting l2 (revoke-capable) as the target -> 200 (got {a3})",
       r4Is a3 200 "", true),
-    ("R4b ... the marker is written and records revoked_by = Z", m3.isSome && by3, true) ]
+    ("R4b ... the marker is written", m3.isSome, true) ]
   -- ... and a self-held token WITHOUT revoke scope: refused -> 403
   let c ← newS7
   let l2n := make "system/capability/token" (.map
@@ -4637,10 +4627,8 @@ def s10Cases : IO (List (String × Bool × Bool)) := do
 --   U    `unregister` removes no signature (rev 5).
 --   W    the withdrawal record read back by tree:get (the A1 trace) — expires_at, charged_to.
 --   M    a marker's expires_at is the EARLIEST on the target's chain; charged_to on case (b).
---   P    S-9: a self-signed peer revocation from any envelope, retention by authority,
---        401/403 peer_revoked, a chain link it granted or holds, a multi-granter count,
---        sessions end, the grow-only subtree, deny entries, the bounded cache.
---   A    rev 6 `audience` on a multi-granter root.
+--   P, A DELETED (revision 12, 2026-10-11): S-9 and the multi-granter `audience` are
+--        withdrawn; `r12Cases` asserts their absence.
 --   Q    the root-grantee quota, the held group, pre-threshold withdrawals, the restart.
 --   K    the K-of-N count is over `included` (rev 6): first use admitted.
 -- ════════════════════════════════════════════════════════════════════════════════
@@ -4700,12 +4688,11 @@ def r56Use (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (tok :
   let (st, c, _) ← r56Run peer by_ exec (r4Pairs (tok :: inc ++ extra))
   pure (st, c)
 
-/-- A K-of-N root with an optional `audience` value and extra fields. -/
-def r56Multi (signers : List ByteArray) (threshold : Nat) (grantee : ByteArray) (audience : Option Value)
+/-- A landed K-of-N root `{signers, threshold}`, with extra fields. -/
+def r56Multi (signers : List ByteArray) (threshold : Nat) (grantee : ByteArray)
     (grants : List Value) (extra : List (String × Value) := []) (tag : Nat := 0) : Entity :=
   make "system/capability/token" (.map
-    ([ (.text "granter", .map ([(.text "signers", .array (signers.map Value.bytes)), (.text "threshold", u threshold)]
-          ++ (match audience with | some a => [(.text "audience", a)] | none => []))),
+    ([ (.text "granter", .map [(.text "signers", .array (signers.map Value.bytes)), (.text "threshold", u threshold)]),
        (.text "grantee", .bytes grantee), (.text "grants", .array grants), (.text "created_at", u (1 + tag)) ]
      ++ extra.map (fun kv => (.text kv.1, kv.2))))
 
@@ -4719,16 +4706,6 @@ def r56Bytes (e : Option Entity) (k : String) (want : ByteArray) : Bool :=
 /-- A fresh key, from a two-byte tag (keys beyond `selfOfByte`'s 256). -/
 def r56Key (i : Nat) : EntityCore.Identity.Self :=
   EntityCore.Identity.ofSeed (ByteArray.mk ((UInt8.ofNat (i / 256) :: UInt8.ofNat (i % 256) :: List.replicate 30 (0xA5 : UInt8)).toArray))
-
-/-- `k`'s own signed revocation, with its signature and its `system/peer`. -/
-def r56RevOf (k : EntityCore.Identity.Self) (at_ : Nat := 5) : Entity :=
-  make "system/peer/revocation" (.map [(.text "peer", .bytes k.identityHash), (.text "revoked_at", u at_)])
-def r56RevBundle (k : EntityCore.Identity.Self) (at_ : Nat := 5) : List Entity :=
-  let r := r56RevOf k at_
-  [r, EntityCore.Identity.signEntity k r, k.peerEntity]
-
-def r56PeerRevPath (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self) : String :=
-  "system/peer/revocations/" ++ hex k.identityHash
 
 /-- hello + authenticate as `k` on `conn`: the authenticate's (status, code). -/
 def r56Hs (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self)
@@ -4749,14 +4726,6 @@ def r56Hs (peer : EntityCore.Peer.Peer) (k : EntityCore.Identity.Self)
     (EntityCore.Wire.makeExecute "a-1" "system/protocol/connect" "authenticate" auth k.identityHash none)
     [(sig.hash, sig)]
   pure (outcomeAnswer o)
-
-/-- `clientSelf` carries `bundle` in the `included` of a request the peer REFUSES (an echo
-under a token that does not cover it). Answers that refusal. -/
-def r56Carry (peer : EntityCore.Peer.Peer) (bundle : List Entity)
-    (carrier : EntityCore.Identity.Self := clientSelf) : IO (Nat × String) := do
-  let me := peer.identity
-  let t := r56Tok me.identityHash carrier.identityHash [gV ["system/tree"] ["app/*"] ["get"]] [("created_at", u 1)]
-  r56Use peer carrier t [EntityCore.Identity.signEntity me t, me.peerEntity] "system/validate/echo" "echo" bundle
 
 def r56V : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
@@ -4869,124 +4838,10 @@ def r56M : IO (List (String × Bool × Bool)) := do
   let mka ← r4Marker pm2 l2b.hash
   rows := rows ++ [
     (s!"M antecedent: X revokes l2, presenting its root -> 200 (got {ma})", r4Is ma 200 "", true),
-    ("M the marker carries revoked_by = X and no charged_to (the quota is deleted)",
-      r56Bytes mka "revoked_by" xSelf.identityHash && (mka.bind (fun e => field e "charged_to")).isNone, true),
+    ("M the marker carries no revoked_by (revision 12) and no charged_to (the quota is deleted)",
+      (mka.bind (fun e => field e "revoked_by")).isNone && (mka.bind (fun e => field e "charged_to")).isNone, true),
     ("M its expires_at is the EARLIEST on l2's chain (l1's), not l2's own",
       (mka.bind (fun e => uintField e "expires_at")) == some (UInt64.ofNat (now + 18000000)), true) ]
-  pure rows
-
-def r56P : IO (List (String × Bool × Bool)) := do
-  let mut rows : List (String × Bool × Bool) := []
-  let sign := EntityCore.Identity.signEntity
-  -- ── P: S-9, peer key revocation (retention re-pointed to revision 11, 2026-10-11) ──
-  let pp ← rdPeer
-  let mp := pp.identity
-  let k1 := r56Key 1
-  -- K1 authenticates and DISCONNECTS (fix-up F2, 2026-10-11: a live session is a dependency,
-  -- so "holds nothing here" now needs the session to have ended; re-pointed, not counted)
-  let c1 ← EntityCore.Peer.Conn.new
-  let p0 ← r56Hs pp k1 (some c1)
-  EntityCore.Peer.unregisterSession pp c1
-  let carried ← r56Carry pp (r56RevBundle k1)
-  let p1 ← r56Hs pp k1
-  rows := rows ++ [
-    (s!"P antecedent: K1 authenticates -> 200 (got {p0})", p0.1 == 200, true),
-    (s!"P another peer carries K1's revocation in a request that is then REFUSED (got {carried})", carried.1 == 403, true),
-    ("P ... K1 holds nothing here: the revocation is not bound (and there is no cache)",
-      (← EntityCore.Store.hashAt pp.store (localAbs pp (r56PeerRevPath pp k1))).isNone, true),
-    (s!"P ... so K1's next authenticate, carrying nothing, is not refused -> 200 (got {p1})", p1.1 == 200, true) ]
-  -- a revocation signed by a DIFFERENT key is not K2's statement
-  let k2 := r56Key 2
-  let k3 := r56Key 3
-  let bad := r56RevOf k2
-  let _ ← r56Carry pp [bad, sign k3 bad, k2.peerEntity, k3.peerEntity]
-  let p2 ← r56Hs pp k2
-  rows := rows ++ [(s!"P K2's revocation signed by K3 is ignored: K2 authenticates -> 200 (got {p2})", p2.1 == 200, true)]
-  -- K3 is named in a policy entry -> bound
-  EntityCore.Store.bind pp.store (localAbs pp ("system/capability/policy/" ++ hex k3.identityHash))
-    (make "system/capability/policy-entry" (.map [(.text "peer_pattern", .text (hex k3.identityHash)), (.text "grants", .array [])]))
-  let _ ← r56Carry pp (r56RevBundle k3)
-  rows := rows ++ [
-    ("P K3 is named in a policy entry: its revocation is BOUND at system/peer/revocations/{hex}",
-      (← EntityCore.Store.hashAt pp.store (localAbs pp (r56PeerRevPath pp k3))).isSome, true),
-    (s!"P ... and K3 authenticates -> 401 peer_revoked", r4Is (← r56Hs pp k3) 401 "peer_revoked", true) ]
-  -- multi-granter: a revoked constituent's signature stops counting
-  let a5 := r56Key 5
-  let b5 := r56Key 6
-  let mg := [mp.identityHash, a5.identityHash, b5.identityHash]
-  let Rk := r56Multi mg 2 ySelf.identityHash (some (.bytes mp.identityHash)) [r56EchoG] [] 50
-  let Rs := r56Multi mg 2 ySelf.identityHash (some (.bytes mp.identityHash)) [r56EchoG] [] 51
-  let ids := [mp.peerEntity, a5.peerEntity, b5.peerEntity, ySelf.peerEntity]
-  let pk0 ← r56Use pp ySelf Rk (ids ++ [sign mp Rk, sign a5 Rk]) "system/validate/echo" "echo"
-  let pk1 ← r56Use pp ySelf Rk (ids ++ [sign mp Rk, sign a5 Rk]) "system/validate/echo" "echo" (r56RevBundle a5)
-  let pk2 ← r56Use pp ySelf Rs (ids ++ [sign mp Rs, sign a5 Rs, sign b5 Rs]) "system/validate/echo" "echo" (r56RevBundle a5)
-  rows := rows ++ [
-    (s!"P antecedent: a 2-of-3 root signed by local + A5 -> 200 (got {pk0})", pk0.1 == 200, true),
-    (s!"P A5's revocation carried with the request: its signature stops counting, 1 < 2 -> 403 capability_revoked (got {pk1})",
-      r4Is pk1 403 "capability_revoked", true),
-    (s!"P ... a root with slack (all three signed) survives A5's revocation -> 200 (got {pk2})", pk2.1 == 200, true) ]
-  -- binding a revocation ends every live session authenticated as that key (K7 is named
-  -- in a policy entry, so its revocation is kept — revision 11's retention)
-  let k7 := r56Key 7
-  EntityCore.Store.bind pp.store (localAbs pp ("system/capability/policy/" ++ hex k7.identityHash))
-    (make "system/capability/policy-entry" (.map [(.text "peer_pattern", .text (hex k7.identityHash)), (.text "grants", .array [])]))
-  let conn7 ← EntityCore.Peer.Conn.new
-  let closed7 ← IO.mkRef false
-  conn7.closer.set (some (closed7.set true))
-  let h7 ← r56Hs pp k7 (some conn7)
-  let _ ← r56Carry pp (r56RevBundle k7)
-  rows := rows ++ [
-    (s!"P antecedent: K7 holds a live session (got {h7})", h7.1 == 200, true),
-    ("P ... another peer carries K7's revocation: it is bound, and K7's session is ENDED", ← closed7.get, true) ]
-  -- deny entries: without `before` (everything), with `before` (links at or before it)
-  let pg ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let now := (← EntityCore.Net.nowMs ()).toNat
-  let k10 := r56Key 10
-  let k11 := r56Key 11
-  let d0 ← r56Put pg ("system/peer/deny/" ++ hex k10.identityHash)
-    (make "system/peer/deny" (.map [(.text "peer", .bytes k10.identityHash)]))
-  let d1 ← r56Put pg ("system/peer/deny/" ++ hex k11.identityHash)
-    (make "system/peer/deny" (.map [(.text "peer", .bytes k11.identityHash), (.text "before", u 1000)]))
-  let mg2 := pg.identity
-  let r11 := r56Tok mg2.identityHash k11.identityHash [r56AbsG pg "*" "*"] [("created_at", u now)]
-  let lOld := r56Tok k11.identityHash clientSelf.identityHash [r56AbsG pg "system/tree" "get"] [("created_at", u 500)] (some r11.hash)
-  let lNew := r56Tok k11.identityHash clientSelf.identityHash [r56AbsG pg "system/tree" "get"] [("created_at", u now)] (some r11.hash)
-  let inc11 := [r11, sign mg2 r11, mg2.peerEntity, k11.peerEntity]
-  let dOld ← r56Use pg clientSelf lOld (inc11 ++ [sign k11 lOld]) "system/tree" "get"
-  let dNew ← r56Use pg clientSelf lNew (inc11 ++ [sign k11 lNew]) "system/tree" "get"
-  rows := rows ++ [
-    (s!"P deny entries, by a token covering system/peer/deny/: tree:put -> 200 / 200 (got {d0} / {d1})", d0.1 == 200 && d1.1 == 200, true),
-    (s!"P K10 denied without before: authenticate -> 401 peer_revoked", r4Is (← r56Hs pg k10) 401 "peer_revoked", true),
-    (s!"P K11 denied before 1000: a link it granted at 500 -> 403 capability_revoked (got {dOld})",
-      r4Is dOld 403 "capability_revoked", true),
-    (s!"P ... a link it granted after it is untouched -> 200 (got {dNew})", dNew.1 == 200, true),
-    (s!"P ... and a deny WITH before does not refuse authenticate", (← r56Hs pg k11).1 == 200, true) ]
-  pure rows
-
-def r56A : IO (List (String × Bool × Bool)) := do
-  let mut rows : List (String × Bool × Bool) := []
-  let sign := EntityCore.Identity.signEntity
-  let now := (← EntityCore.Net.nowMs ()).toNat
-  -- ── A: rev 6 `audience` on a multi-granter root — the only behaviour (the switch and
-  -- its OFF rows are deleted, revision 11 round, 2026-10-11) ────────────────────────
-  let pa ← rdPeer
-  let ma := pa.identity
-  let sg := [ma.identityHash, aSelf.identityHash, bSelf.identityHash]
-  let idsA := [ma.peerEntity, aSelf.peerEntity, bSelf.peerEntity, ySelf.peerEntity]
-  let useA (r : Entity) : IO (Nat × String) :=
-    r56Use pa ySelf r (idsA ++ [sign ma r, sign aSelf r, sign bSelf r]) "system/validate/echo" "echo"
-  let a0 ← useA (r56Multi sg 2 ySelf.identityHash (some (.bytes ma.identityHash)) [r56EchoG] [] 60)
-  let a1 ← useA (r56Multi sg 2 ySelf.identityHash none [r56EchoG] [] 61)
-  let a2 ← useA (r56Multi sg 2 ySelf.identityHash (some (.bytes aSelf.identityHash)) [r56EchoG] [] 62)
-  let a3 ← useA (r56Multi sg 2 ySelf.identityHash (some (.text pa.localPeer)) [r56EchoG] [] 63)
-  let a4 ← useA (r56Multi [aSelf.identityHash, bSelf.identityHash] 2 ySelf.identityHash (some (.bytes ma.identityHash)) [r56EchoG] [] 64)
-  rows := rows ++ [
-    (s!"A antecedent: audience = the local system/peer hash -> 200 (got {a0})", a0.1 == 200, true),
-    (s!"A no audience -> 403 capability_denied (got {a1})", r4Is a1 403 "capability_denied", true),
-    (s!"A audience = another constituent -> 403 capability_denied (got {a2})", r4Is a2 403 "capability_denied", true),
-    (s!"A audience in revision 5's form (a system/peer-id string) -> 403 capability_denied (got {a3})",
-      r4Is a3 403 "capability_denied", true),
-    (s!"A audience = local but local not in signers -> 403 capability_denied (got {a4})", r4Is a4 403 "capability_denied", true) ]
   pure rows
 
 def r56K : IO (List (String × Bool × Bool)) := do
@@ -4996,7 +4851,7 @@ def r56K : IO (List (String × Bool × Bool)) := do
   -- ── K: the K-of-N count is over `included` (rev 6) ─────────────────────────────
   let pk ← rdPeer
   let mk := pk.identity
-  let Rf := r56Multi [mk.identityHash, aSelf.identityHash] 2 ySelf.identityHash (some (.bytes mk.identityHash)) [r56EchoG] [] 80
+  let Rf := r56Multi [mk.identityHash, aSelf.identityHash] 2 ySelf.identityHash [r56EchoG] [] 80
   let unbound := (← EntityCore.Store.hashAt pk.store (s10SlotOf pk.localPeer Rf.hash)).isNone
   let kf ← r56Use pk ySelf Rf [mk.peerEntity, aSelf.peerEntity, ySelf.peerEntity, sign mk Rf, sign aSelf Rf]
     "system/validate/echo" "echo"
@@ -5005,14 +4860,15 @@ def r56K : IO (List (String × Bool × Bool)) := do
     (s!"K a valid root on its FIRST use, its signatures only in included -> 200 (got {kf})", kf.1 == 200, true) ]
   pure rows
 
-/-- S-8's predicate at its boundaries (K-24), pure, and S-9's session end over a socket. -/
+/-- S-8's predicate at its boundaries (K-24), pure. (S-9's session-end rows are deleted with
+S-9, revision 12.) -/
 def r56S : IO (List (String × Bool × Bool)) := do
   let S := EntityCore.Capability.SKEW_S_MS
   let R := EntityCore.Capability.DISCARD_RECORD_R_MS
   let iv := EntityCore.Capability.intervalValidity
   let st := R + 1000000
   let en := R + 2000000
-  let mut rows : List (String × Bool × Bool) := [
+  let rows : List (String × Bool × Bool) := [
     ("S8 K-24: F = end + S - 1 -> valid", iv (some st) (some en) (en + S - 1) R S == .valid, true),
     ("S8 K-24: F = end + S -> expired", iv (some st) (some en) (en + S) R S == .expired, true),
     ("S8 K-24: F = start - S - 1 -> not yet valid", iv (some st) (some en) (st - S - 1) R S == .notYetValid, true),
@@ -5022,20 +4878,6 @@ def r56S : IO (List (String × Bool × Bool)) := do
       iv none (some (R - S)) 0 R S == .expired, true),
     ("S8: no bounds at all -> valid", iv none none 0 R S == .valid, true),
     ("S8: S = 30 s, within S_MAX = 300 s", S == 30000 && S ≤ EntityCore.Capability.SKEW_S_MAX_MS, true) ]
-  -- S-9 over a real socket: a key's live session ENDS when another peer carries its revocation
-  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
-  let (sfd, c) ← loopPair
-  let _ ← IO.asTask (EntityCore.Transport.serveConnection peer sfd) .dedicated
-  let est ← q5Establish c
-  -- revision 11's retention: kept (and the session ended) because a policy entry names it
-  EntityCore.Store.bind peer.store (localAbs peer ("system/capability/policy/" ++ hex clientSelf.identityHash))
-    (make "system/capability/policy-entry" (.map [(.text "peer_pattern", .text (hex clientSelf.identityHash)), (.text "grants", .array [])]))
-  let _ ← r56Carry peer (r56RevBundle clientSelf) ySelf
-  let ended ← eofWithin c 3000
-  EntityCore.Net.tcpClose c
-  rows := rows ++ [
-    (s!"S9 wire antecedent: clientSelf establishes a session over a socket (got {est})", est == (200, 200), true),
-    ("S9 wire: another peer carries clientSelf's revocation -> its session is closed (EOF)", ended, true) ]
   pure rows
 
 /-- S-8's delegation edits (rev 5, §5.7): `created_at > F + S` refused; `expires_at` no later
@@ -5150,13 +4992,13 @@ def r56D : IO (List (String × Bool × Bool)) := do
 -- revision 11's S-7, S-9, S-10 and S-15 for what is KEPT. The rule: a token grants what it
 -- grants — no write without one, nothing decided by who a party is.
 --   D2  case (b) is gone: a granter holding no revoke capability cannot revoke.
---   D3  withdrawals are gone; the K-of-N count is verified signatures of unrevoked keys.
---   D5  rev 6's `audience` is the only behaviour (the switch is removed).
+--   D3  withdrawals are gone; the K-of-N count is verified signatures (revision 12: of any key).
+--   D5  (superseded by revision 12: `audience` is withdrawn — see r12Cases X3).
 --   D6  no reservation: revocations/, withdrawals/, successions/ are ordinary paths.
 --   D7  no key-revocation cache.
 --   D8  carriage persists nothing; a failed resolution through the request view refuses.
 --   B1  S-15 at register and configure.        B2  the handshake mint takes the entry's ttl_ms.
---   B3  S-9 retention, one sentence.           B4  revoked_by on every marker; expires_at.
+--   B3  DELETED (revision 12: S-9).            B4  a marker is bound; expires_at.
 --   B5  the leaf grantee is matched first.     B6  G-2 (already built; see V/B rows of r56).
 -- ════════════════════════════════════════════════════════════════════════════════
 
@@ -5243,7 +5085,7 @@ def m11D3 : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
   let sign := EntityCore.Identity.signEntity
   let now := (← EntityCore.Net.nowMs ()).toNat
-  -- ── D3: no withdrawals; the count is verified signatures of unrevoked keys ──────
+  -- ── D3: no withdrawals; the count is the constituent signatures that verify ─────
   let pw ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let mw := pw.identity
   let R := r4MultiRoot pw.localPeer [mw.identityHash, aSelf.identityHash, bSelf.identityHash] 2 ySelf.identityHash
@@ -5264,9 +5106,8 @@ def m11D3 : IO (List (String × Bool × Bool)) := do
     ("D3 ... a MARKER is bound at revocations/{root}", (← r4Marker pw R.hash).isSome, true) ]
   pure rows
 
--- D5 (rev 6's audience, the only behaviour) is asserted by r56A, which now runs on a peer
--- as created; its RED (3 rows here, against the switch-OFF default) was taken 2026-10-11 and
--- the rows were then dropped as duplicates of r56A's.
+-- D5 (rev 6's audience) is withdrawn by revision 12; r56A is deleted and r12Cases X3 holds
+-- the landed M6 rule.
 
 def m11D6 : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
@@ -5415,76 +5256,9 @@ def m11B2 : IO (List (String × Bool × Bool)) := do
     (s!"B2 no entry at all (the floor alone) -> 200, no expires_at (got {h6s})", h6s == 200 && m11TtlIs h6t none, true) ]
   pure rows
 
-def m11B3 : IO (List (String × Bool × Bool)) := do
-  let mut rows : List (String × Bool × Bool) := []
-  let sign := EntityCore.Identity.signEntity
-  let now := (← EntityCore.Net.nowMs ()).toNat
-  -- ── B3: S-9 retention — kept while something here depends on the key ───────────
-  let ps ← rdPeer
-  let ms := ps.identity
-  let kA := r56Key 70
-  let tA := r56Tok ms.identityHash kA.identityHash [r56EchoG] [("created_at", u now)]
-  let sA ← r56Use ps kA tA [sign ms tA, ms.peerEntity] "system/validate/echo" "echo" (r56RevBundle kA)
-  -- kA's authenticate is followed by a DISCONNECT (fix-up F2: a live session is a
-  -- dependency; "kA holds nothing here" needs the session ended — re-pointed, not counted)
-  let cA ← EntityCore.Peer.Conn.new
-  let sAh ← m11Hs ps kA [] (some cA)
-  EntityCore.Peer.unregisterSession ps cA
-  let sAc ← m11Hs ps kA (r56RevBundle kA)
-  rows := rows ++ [
-    (s!"B3 a request kA authors, carrying kA's own revocation -> 403 peer_revoked (got {sA})", r4Is sA 403 "peer_revoked", true),
-    ("B3 ... kA holds nothing here: the revocation is not kept", !(← m11Bound ps (r56PeerRevPath ps kA)), true),
-    (s!"B3 ... so kA's next authenticate, carrying nothing -> 200 (got {m11Ans sAh})", sAh.1 == 200, true),
-    (s!"B3 an authenticate carrying kA's own revocation -> 401 peer_revoked (got {m11Ans sAc})",
-      m11Ans sAc == (401, "peer_revoked"), true) ]
-  -- a bound statement the key signed
-  let kB := r56Key 71
-  let tB := make "test/m11-stmt" (.map [(.text "b", .uint 1)])
-  EntityCore.Store.bind ps.store (localAbs ps "app/m11-stmt") tB
-  let _ ← EntityCore.Store.bindChecked ps.store
-    (s10SlotOf (EntityCore.Identity.peerIdOf kB.peerEntity).get! tB.hash) (sign kB tB) [kB.peerEntity]
-  let _ ← r56Carry ps (r56RevBundle kB)
-  -- a STORED chain naming the key
-  let kC := r56Key 72
-  let rC := r56Tok ms.identityHash kC.identityHash [r56EchoG] [("created_at", u now)]
-  EntityCore.Store.bind ps.store (localAbs ps "app/m11-stored") rC
-  let _ ← r56Carry ps (r56RevBundle kC)
-  rows := rows ++ [
-    ("B3 kB signed a statement bound here: its revocation is BOUND", ← m11Bound ps (r56PeerRevPath ps kB), true),
-    ("B3 kC is named by a stored chain: its revocation is BOUND", ← m11Bound ps (r56PeerRevPath ps kC), true),
-    (s!"B3 ... and kC authenticates -> 401 peer_revoked", (m11Ans (← m11Hs ps kC)) == (401, "peer_revoked"), true) ]
-  -- a PRESENTED chain naming the key: refused for that request, not kept
-  let kD := r56Key 73
-  let rD := r56Tok ms.identityHash kD.identityHash [r56AbsG ps "*" "*"] [("created_at", u 1)]
-  let lD := r56Tok kD.identityHash clientSelf.identityHash [r56AbsG ps "system/validate/echo" "echo"] [("created_at", u 2)] (some rD.hash)
-  let incD := [rD, sign ms rD, sign kD lD, ms.peerEntity, kD.peerEntity]
-  let dA ← r56Use ps clientSelf lD incD "system/validate/echo" "echo"
-  let dB ← r56Use ps clientSelf lD incD "system/validate/echo" "echo" (r56RevBundle kD)
-  let dC ← r56Use ps clientSelf lD incD "system/validate/echo" "echo"
-  rows := rows ++ [
-    (s!"B3 antecedent: root(local->kD) -> l(kD->client) -> 200 (got {dA})", dA.1 == 200, true),
-    (s!"B3 kD's revocation carried beside that chain -> 403 capability_revoked (got {dB})", r4Is dB 403 "capability_revoked", true),
-    ("B3 ... a presented chain is not a stored one: the revocation is not kept", !(← m11Bound ps (r56PeerRevPath ps kD)), true),
-    (s!"B3 ... so the next use, carrying nothing -> 200 (got {dC})", dC.1 == 200, true) ]
-  -- tree:put at system/peer/revocations/: an ordinary authorized write, verify-before-bind
-  let pg ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let k8 := r56Key 74
-  let k9 := r56Key 75
-  let g1 ← r56Put pg (r56PeerRevPath pg k8) (r56RevOf k8) [sign k8 (r56RevOf k8), k8.peerEntity]
-  let g2 ← r56Put pg (r56PeerRevPath pg k8) (r56RevOf k8 6) [sign k8 (r56RevOf k8 6), k8.peerEntity]
-  let g3 ← r56Put pg (r56PeerRevPath pg k9) (r56RevOf k9)
-  let g4 ← r56Put pg (r56PeerRevPath pg k9) (r56RevOf k8) [sign k8 (r56RevOf k8), k8.peerEntity]
-  rows := rows ++ [
-    (s!"B3 tree:put of k8's own signed revocation -> 200 (got {g1})", g1.1 == 200, true),
-    (s!"B3 tree:put over it, by a token covering the path -> 200 (no reservation) (got {g2})", g2.1 == 200, true),
-    (s!"B3 an UNSIGNED revocation -> 403 permission_denied (verify-before-bind) (got {g3})", r4Is g3 403 "permission_denied", true),
-    (s!"B3 k8's revocation at k9's slot -> 403 permission_denied (got {g4})", r4Is g4 403 "permission_denied", true),
-    (s!"B3 ... and k8 authenticates -> 401 peer_revoked", (m11Ans (← m11Hs pg k8)) == (401, "peer_revoked"), true) ]
-  pure rows
-
 def m11B4 : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
-  -- ── B4: revoked_by on every marker; expires_at only from a resolved chain ──────
+  -- ── B4: a marker is bound; expires_at only from a resolved chain ───────────────
   let c ← newS7
   let execNA := make "system/protocol/execute" (.map
     [ (.text "request_id", .text "m11-na"), (.text "uri", .text "system/capability"), (.text "operation", .text "revoke"),
@@ -5496,8 +5270,7 @@ def m11B4 : IO (List (String × Bool × Bool)) := do
   let _ ← EntityCore.Peer.capabilityHandler c.peer (s7RevokeExec c.peer.identity tU) none [(tU.hash, tU)]
   let mU ← r4Marker c.peer tU.hash
   rows := rows ++ [
-    ("B4 a revoke this peer makes on its own decision (no author) records revoked_by = this peer",
-      r56Bytes mNA "revoked_by" c.peer.identity.identityHash, true),
+    ("B4 a revoke this peer makes on its own decision (no author) binds a marker", mNA.isSome, true),
     ("B4 a target whose chain does not resolve here: the marker is bound", mU.isSome, true),
     ("B4 ... with NO expires_at (permanent), not the target's own", (mU.bind (fun e => field e "expires_at")).isNone, true) ]
   pure rows
@@ -5534,7 +5307,7 @@ def m11B5 : IO (List (String × Bool × Bool)) := do
 --       steps 2-4): grants ⊆ the entry's when one matches (else 403 scope_exceeds_authority);
 --       no entry → no such bound; an EMPTY entry refuses every non-empty request; the
 --       entry's `ttl_ms` is a MIN_DEFINED term of `expires_at` (0 = now; overflow drops it).
---   F2  S-9 retention gains a term: a LIVE SESSION with the key is a dependency.
+--   F2  DELETED (revision 12: S-9 withdrawn).
 -- ════════════════════════════════════════════════════════════════════════════════
 
 /-- `capability:request` for `ask` (optional `ttl_ms`) by `clientSelf`, presenting a token the
@@ -5625,53 +5398,194 @@ def fxF1 : IO (List (String × Bool × Bool)) := do
     (s!"F1 an entry ttl_ms that overflows created_at drops the term: 200, no expires_at (got {a9})",
       a9 == 200 && m11TtlIs t9 none, true) ]
 
-def fxF2 : IO (List (String × Bool × Bool)) := do
+def m11Cases : IO (List (String × Bool × Bool)) := do
+  pure ((← m11D2) ++ (← m11D3) ++ (← m11D6) ++ (← m11D8) ++ (← m11B1) ++ (← m11B2) ++ (← m11B4) ++ (← m11B5)
+    ++ (← fxF1))
+
+def r56Cases : IO (List (String × Bool × Bool)) := do
+  pure ((← r56S) ++ (← r56V) ++ (← r56U) ++ (← r56M) ++ (← r56K)
+    ++ (← r56B) ++ (← r56D))
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- REVISION 12 of the core proposal (`r12Cases`, 2026-10-11; output/scratch/rev12-m1-brief.md).
+-- Authority: proposal revision 12 §0.3/§0.4 (S-9 withdrawn), S-7 (markers; `revoke`'s refusal
+-- is 403 capability_denied), S-8, S-10, S-15; landed 0.8.3.25 §5.5 M3-M7 and §3.6 for the
+-- multi-granter root. The rule: a token grants what it grants.
+--   X1  S-9 is gone: a `system/peer/revocation` is an ordinary entity with no meaning here —
+--       carried, bound or denied, it refuses nothing, ends no session, and a `tree:put` of
+--       one is an ordinary authorized write. The K-of-N count is verified signatures only.
+--   X2  the revocation marker carries no `revoked_by`.
+--   X3  the multi-granter root is landed §5.5 again: no `audience`; accepted only where the
+--       local peer is in `signers` AND its signature verifies (M6). Type-hash vectors.
+--   C1  `revoke` without a covering capability -> 403 capability_denied, never
+--       scope_exceeds_authority.
+--   C3  the handshake mint under an entry with ttl_ms 0 is an EMPTY interval -> expired.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- `k`'s self-signed `system/peer/revocation` (the withdrawn S-9 shape — now just an entity). -/
+def r12Rev (k : EntityCore.Identity.Self) : Entity :=
+  make "system/peer/revocation" (.map [(.text "peer", .bytes k.identityHash), (.text "revoked_at", u 5)])
+def r12RevBundle (k : EntityCore.Identity.Self) : List Entity :=
+  [r12Rev k, EntityCore.Identity.signEntity k (r12Rev k), k.peerEntity]
+
+/-- A landed §3.6 K-of-N root: `{signers, threshold}` and nothing else in the granter. -/
+def r12Multi (signers : List ByteArray) (threshold : Nat) (grantee : ByteArray) (grants : List Value)
+    (tag : Nat) : Entity :=
+  make "system/capability/token" (.map
+    [ (.text "granter", .map [(.text "signers", .array (signers.map Value.bytes)), (.text "threshold", u threshold)]),
+      (.text "grantee", .bytes grantee), (.text "grants", .array grants), (.text "created_at", u (1 + tag)) ])
+
+/-- The content hash (hex, `00` format code + digest) of the `system/type` this peer publishes. -/
+def r12TypeHash (name : String) : String :=
+  match EntityCore.TypeDefs.coreTypes.lookup name with
+  | some d => hex (make "system/type" d).hash
+  | none => "absent"
+
+def r12Cases : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
   let sign := EntityCore.Identity.signEntity
-  -- in-process: K holds NOTHING here but a live session
-  let ps ← rdPeer
-  let k := r56Key 90
-  let conn ← EntityCore.Peer.Conn.new
-  let (h0, _, _) ← m11Hs ps k [] (some conn)
-  let tK := r56Tok ps.identity.identityHash k.identityHash [r56EchoG] [("created_at", u 1)]
-  let useK : IO (Nat × String) := do
-    let exec := EntityCore.Wire.makeExecute "fx2" (localAbs ps "system/validate/echo") "echo"
-      (make "primitive/any" (.map [(.text "ping", .uint 1)])) k.identityHash (some tK.hash)
-    pure (m11Ans (← r56Run ps k exec (r4Pairs [tK, sign ps.identity tK, ps.identity.peerEntity]) (some conn)))
-  let u0 ← useK
-  let _ ← r56Carry ps (r56RevBundle k) ySelf
-  let kept ← m11Bound ps (r56PeerRevPath ps k)
-  let u1 ← useK
-  let live ← ps.sessions.atomically (do pure ((← get).2.any (·.key == hex k.identityHash)))
-  let (h1, c1, _) ← m11Hs ps k
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  -- ── X1: S-9 withdrawn ─────────────────────────────────────────────────────────
+  let pk ← rdPeer
+  let me := pk.identity
+  let k := r56Key 120
+  let x1a ← m11Hs pk k (r12RevBundle k)
+  let tK := r56Tok me.identityHash k.identityHash [r56EchoG] [("created_at", u now)]
+  let x1b ← r56Use pk k tK [sign me tK, me.peerEntity] "system/validate/echo" "echo" (r12RevBundle k)
   rows := rows ++ [
-    (s!"F2 antecedent: K authenticates (got {h0}) and uses its session -> 200 (got {u0})", h0 == 200 && u0.1 == 200, true),
-    ("F2 another peer carries K's self-revocation: K's live session is a dependency, so it is BOUND", kept, true),
-    ("F2 ... and K's session is ended (no longer live)", !live, true),
-    (s!"F2 ... K's next request on that connection -> 403 peer_revoked (got {u1})", r4Is u1 403 "peer_revoked", true),
-    (s!"F2 ... K's next authenticate -> 401 peer_revoked (got {h1} {c1})", h1 == 401 && c1 == "peer_revoked", true) ]
-  -- over a socket, with NO policy entry: the session alone keeps the revocation
+    (s!"X1 an authenticate carrying the key's own self-revocation -> 200 (got {m11Ans x1a})", x1a.1 == 200, true),
+    (s!"X1 a request the key authors, carrying its own self-revocation -> 200 (got {x1b})", x1b.1 == 200, true) ]
+  -- tree:put under system/peer/revocations/ is an ordinary authorized write of an entity
+  let k1 := r56Key 121
+  let k2 := r56Key 122
+  let x1c ← r56Put pk ("system/peer/revocations/" ++ hex k1.identityHash) (r12Rev k1)
+  let x1d ← r56Put pk ("system/peer/revocations/" ++ hex k2.identityHash) (r12Rev k2) [sign k2 (r12Rev k2), k2.peerEntity]
+  let x1d2 ← m11Hs pk k2
+  rows := rows ++ [
+    (s!"X1 tree:put of an UNSIGNED system/peer/revocation by a covering token -> 200 (no type meaning) (got {x1c})",
+      x1c.1 == 200, true),
+    (s!"X1 tree:put of a signed one at its key's path -> 200 (got {x1d})", x1d.1 == 200, true),
+    (s!"X1 ... and that key still authenticates -> 200 (got {m11Ans x1d2})", x1d2.1 == 200, true) ]
+  -- a `system/peer/deny` entry is an ordinary entity
+  let k3 := r56Key 123
+  let x1e ← r56Put pk ("system/peer/deny/" ++ hex k3.identityHash)
+    (make "system/peer/deny" (.map [(.text "peer", .bytes k3.identityHash)]))
+  let x1e2 ← m11Hs pk k3
+  let t3 := r56Tok me.identityHash k3.identityHash [r56EchoG] [("created_at", u now)]
+  let x1e3 ← r56Use pk k3 t3 [sign me t3, me.peerEntity] "system/validate/echo" "echo"
+  rows := rows ++ [
+    (s!"X1 a system/peer/deny entity bound by a covering token -> 200 (got {x1e})", x1e.1 == 200, true),
+    (s!"X1 ... the key it names authenticates -> 200 (got {m11Ans x1e2})", x1e2.1 == 200, true),
+    (s!"X1 ... and its requests are served -> 200 (got {x1e3})", x1e3.1 == 200, true) ]
+  -- a chain link granted by a key whose self-revocation rides along
+  let kD := r56Key 124
+  let rD := r56Tok me.identityHash kD.identityHash [r56AbsG pk "*" "*"] [("created_at", u 1)]
+  let lD := r56Tok kD.identityHash clientSelf.identityHash [r56AbsG pk "system/validate/echo" "echo"] [("created_at", u 2)] (some rD.hash)
+  let incD := [rD, sign me rD, sign kD lD, me.peerEntity, kD.peerEntity]
+  let x1f ← r56Use pk clientSelf lD incD "system/validate/echo" "echo" (r12RevBundle kD)
+  rows := rows ++ [
+    (s!"X1 a chain whose link-granter's self-revocation is carried beside it -> 200 (got {x1f})", x1f.1 == 200, true) ]
+  -- the K-of-N count is the constituent signatures that VERIFY (landed §5.5 M4)
+  let a5 := r56Key 125
+  let b5 := r56Key 126
+  let Rk := r12Multi [me.identityHash, a5.identityHash, b5.identityHash] 2 ySelf.identityHash [r56EchoG] 120
+  let x1g ← r56Use pk ySelf Rk [me.peerEntity, a5.peerEntity, b5.peerEntity, ySelf.peerEntity, sign me Rk, sign a5 Rk]
+    "system/validate/echo" "echo" (r12RevBundle a5)
+  rows := rows ++ [
+    (s!"X1 a 2-of-3 root signed by local + A, A's self-revocation carried: both signatures verify -> 200 (got {x1g})",
+      x1g.1 == 200, true) ]
+  -- over a socket: carrying a session key's revocation ends nothing
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
   let (sfd, c) ← loopPair
   let _ ← IO.asTask (EntityCore.Transport.serveConnection peer sfd) .dedicated
   let est ← q5Establish c
-  let _ ← r56Carry peer (r56RevBundle clientSelf) ySelf
-  let ended ← eofWithin c 3000
+  EntityCore.Store.bind peer.store (localAbs peer ("system/capability/policy/" ++ hex clientSelf.identityHash))
+    (make "system/capability/policy-entry" (.map [(.text "peer_pattern", .text (hex clientSelf.identityHash)), (.text "grants", .array [])]))
+  let tC := r56Tok peer.identity.identityHash ySelf.identityHash [gV ["system/tree"] ["app/*"] ["get"]] [("created_at", u 1)]
+  let _ ← r56Use peer ySelf tC [sign peer.identity tC, peer.identity.peerEntity] "system/validate/echo" "echo"
+    (r12RevBundle clientSelf)
+  -- The session still ANSWERS (a request on it gets its frame back). Not `eofWithin … == false`:
+  -- that leaves a reader blocked on `c` after the close, and the runtime waits on it at exit
+  -- (a hung selftest, measured 2026-10-11).
+  let alive ← try rxSendRead c (encV (envelopeToCbor (mkReq "x1w"))) catch _ => pure none
   EntityCore.Net.tcpClose c
-  let (hw, cw, _) ← m11Hs peer clientSelf
   rows := rows ++ [
-    (s!"F2 wire antecedent: clientSelf establishes a session, no policy entry names it (got {est})", est == (200, 200), true),
-    ("F2 wire: another peer carries its revocation -> the session is closed (EOF)", ended, true),
-    (s!"F2 wire: ... and its next authenticate -> 401 peer_revoked (got {hw} {cw})", hw == 401 && cw == "peer_revoked", true) ]
+    (s!"X1 wire antecedent: clientSelf establishes a session (got {est})", est == (200, 200), true),
+    (s!"X1 wire: another peer carries clientSelf's self-revocation -> the session still answers ({rxShow alive})",
+      (match alive with | some (_, _, rid) => rid == "x1w" | none => false), true) ]
+  -- ── X2: the marker carries no revoked_by ───────────────────────────────────────
+  let c2 ← newS7
+  let x2 ← r4Revoke c2.peer xSelf c2.root.hash c2.l2.hash c2.inc
+  let m2 ← r4Marker c2.peer c2.l2.hash
+  rows := rows ++ [
+    (s!"X2 antecedent: X revokes l2 presenting its covering root -> 200 (got {x2})", r4Is x2 200 "", true),
+    ("X2 the marker is {token, revoked_at} and carries no revoked_by",
+      (m2.bind (fun m => bytesField m "token")).map (baEq · c2.l2.hash) == some true
+      && (m2.bind (fun m => uintField m "revoked_at")).isSome
+      && (m2.bind (fun m => field m "revoked_by")).isNone, true) ]
+  -- ── X3: the landed multi-granter root ──────────────────────────────────────────
+  let pm ← rdPeer
+  let mm := pm.identity
+  let sg := [mm.identityHash, aSelf.identityHash, bSelf.identityHash]
+  let idsM := [mm.peerEntity, aSelf.peerEntity, bSelf.peerEntity, ySelf.peerEntity]
+  let R0 := r12Multi sg 2 ySelf.identityHash [r56EchoG] 130
+  let R1 := r12Multi sg 2 ySelf.identityHash [r56EchoG] 131
+  let R2 := r12Multi [aSelf.identityHash, bSelf.identityHash] 2 ySelf.identityHash [r56EchoG] 132
+  let x3a ← r56Use pm ySelf R0 (idsM ++ [sign mm R0, sign aSelf R0]) "system/validate/echo" "echo"
+  let x3b ← r56Use pm ySelf R1 (idsM ++ [sign aSelf R1, sign bSelf R1]) "system/validate/echo" "echo"
+  let x3c ← r56Use pm ySelf R2 (idsM ++ [sign aSelf R2, sign bSelf R2]) "system/validate/echo" "echo"
+  let mgH := r12TypeHash "system/capability/multi-granter"
+  let rvH := r12TypeHash "system/capability/revocation"
+  -- the landed (0.8.3.25) revocation shape, rendered here: it must equal the shared corpus's
+  -- 959ece…, which is what shows this render is the corpus's render.
+  let landedRev := make "system/type" (.map [(.text "name", .text "system/capability/revocation"), (.text "fields", .map [
+    (.text "reason", .map [(.text "type_ref", .text "primitive/string"), (.text "optional", .bool true)]),
+    (.text "revoked_at", .map [(.text "type_ref", .text "primitive/uint")]),
+    (.text "token", .map [(.text "type_ref", .text "system/hash")])])])
+  rows := rows ++ [
+    (s!"X3 a 2-of-3 root with NO audience, signed by local + A -> 200 (got {x3a})", x3a.1 == 200, true),
+    (s!"X3 local listed in signers but NOT signed (A + B reach K) -> 403 capability_denied (M6) (got {x3b})",
+      r4Is x3b 403 "capability_denied", true),
+    (s!"X3 local not in signers (A + B, 2-of-2) -> 403 capability_denied (got {x3c})", r4Is x3c 403 "capability_denied", true),
+    (s!"X3 type-hash vector: system/capability/multi-granter is landed 0.8.3.25's 3b9cd006… (got {mgH})",
+      mgH == "003b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079", true),
+    (s!"X3 render check: landed system/capability/revocation renders to the corpus's 959ece… (got {hex landedRev.hash})",
+      hex landedRev.hash == "00959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584", true),
+    -- THIS PEER'S RENDER of revision 12's shape (landed + optional `expires_at`), not a shared
+    -- corpus vector: no corpus carries the rev-12 shape yet.
+    (s!"X3 type-hash vector (this peer's render, rev 12): system/capability/revocation (got {rvH})",
+      rvH == "007eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b", true) ]
+  -- ── C1: revoke's scope refusal is capability_denied ───────────────────────────
+  let c1 ← newS7
+  let yTok := make "system/capability/token" (.map
+    [ (.text "granter", .bytes c1.peer.identity.identityHash), (.text "grantee", .bytes ySelf.identityHash),
+      (.text "grants", .array [r56EchoG]), (.text "created_at", .uint 1) ])
+  let c1r ← r4Revoke c1.peer ySelf yTok.hash c1.l2.hash (c1.inc ++ r4Pairs [yTok, sign c1.peer.identity yTok])
+  rows := rows ++ [
+    (s!"C1 revoke presenting a token that does not cover system/capability:revoke -> 403 capability_denied, not scope_exceeds_authority (got {c1r})",
+      r4Is c1r 403 "capability_denied", true),
+    ("C1 ... and nothing is written", (← r4Marker c1.peer c1.l2.hash).isNone, true) ]
+  -- ── C3: the handshake token under an entry with ttl_ms 0 is born expired (S-8) ──
+  let ph ← rdPeer
+  let k0 := r56Key 127
+  let k6 := r56Key 128
+  EntityCore.Store.bind ph.store (localAbs ph ("system/capability/policy/" ++ hex k0.identityHash))
+    (m11Entry (hex k0.identityHash) [r56EchoG] (some 0))
+  EntityCore.Store.bind ph.store (localAbs ph ("system/capability/policy/" ++ hex k6.identityHash))
+    (m11Entry (hex k6.identityHash) [r56EchoG] (some 60000))
+  let (h0, _, t0) ← m11Hs ph k0
+  let (h6, _, t6) ← m11Hs ph k6
+  let useH (k : EntityCore.Identity.Self) (t : Option Entity) : IO (Nat × String) := match t with
+    | some tok => r56Use ph k tok [sign ph.identity tok, ph.identity.peerEntity] "system/validate/echo" "echo"
+    | none => pure (0, "no token")
+  let c3a ← useH k0 t0
+  let c3b ← useH k6 t6
+  rows := rows ++ [
+    (s!"C3 antecedent: an entry with ttl_ms 60000 -> the handshake token serves echo -> 200 (got {h6} / {c3b})",
+      h6 == 200 && c3b.1 == 200, true),
+    (s!"C3 an entry with ttl_ms 0 -> the handshake token's interval is empty -> 403 capability_expired (got {h0} / {c3a})",
+      h0 == 200 && r4Is c3a 403 "capability_expired", true) ]
   pure rows
-
-def m11Cases : IO (List (String × Bool × Bool)) := do
-  pure ((← m11D2) ++ (← m11D3) ++ (← m11D6) ++ (← m11D8) ++ (← m11B1) ++ (← m11B2) ++ (← m11B3) ++ (← m11B4) ++ (← m11B5)
-    ++ (← fxF1) ++ (← fxF2))
-
-def r56Cases : IO (List (String × Bool × Bool)) := do
-  pure ((← r56S) ++ (← r56V) ++ (← r56U) ++ (← r56M) ++ (← r56P) ++ (← r56A) ++ (← r56K)
-    ++ (← r56B) ++ (← r56D))
 
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -5692,7 +5606,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

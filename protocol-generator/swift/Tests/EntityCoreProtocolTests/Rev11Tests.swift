@@ -15,8 +15,8 @@
 //       local frame (the fallback row).
 //   B1  S-15 at `register` and `configure` (403 scope_exceeds_authority).
 //   B2  the handshake token's lifetime is the matched policy entry's `ttl_ms`.
-//   B3  S-9 retention in one sentence; a carried revocation denies its own request only.
-//   B4  `revoked_by` on every marker; `expires_at` only when the chain resolves here.
+//   B3  (deleted in the rev-12 M1 round with S-9; see Rev12Tests X1)
+//   B4  `expires_at` only when the chain resolves here (rev 12: no `revoked_by`).
 //   B5  the leaf grantee matched by hash before any resolution.
 //   B6  (in Rev56Tests.testS8FutureDatedLinkIsRefused) G-2's code; here, its order.
 //
@@ -169,16 +169,6 @@ final class Rev11Tests: XCTestCase {
                 ar.included.first(where: { $0.entity.type == "system/capability/token" })?.entity)
     }
 
-    /// `who`'s own signed `system/peer/revocation`, its signature, its peer entity.
-    func selfRevocation(_ who: Identity, at: UInt64? = nil) throws -> [BuiltEntity] {
-        let r = try Model.make(type: "system/peer/revocation", fields: [
-            ("peer", .bytes(who.identityHash)), ("revoked_at", .uint(at ?? now))])
-        return [r, try who.signatureEntity(target: r.hash), who.peerEntity]
-    }
-
-    func peerRevocationPath(_ who: Identity) -> String {
-        "/" + local.peerID + "/system/peer/revocations/" + Hex.encode(who.identityHash)
-    }
     func markerPath(_ h: [UInt8]) -> String { "/" + local.peerID + "/system/capability/revocations/" + Hex.encode(h) }
     func policyPath(_ key: String) -> String { "/" + local.peerID + "/system/capability/policy/" + key }
     var refusedCap: [UInt8] { [0x00] + [UInt8](repeating: 0x11, count: 32) }
@@ -211,7 +201,7 @@ final class Rev11Tests: XCTestCase {
         let peer = try await Peer(seed: localSeed)
         let m = try Model.make(type: "system/capability/token", fields: [
             ("granter", .textMap([("signers", .array([local, a, b].map { .bytes($0.identityHash) })),
-                                  ("threshold", .uint(2)), ("audience", .bytes(local.identityHash))])),
+                                  ("threshold", .uint(2))])),
             ("grantee", .bytes(z.identityHash)), ("grants", .array([wideGrant()])), ("created_at", .uint(now - 10_000))])
         let inc = [local.peerEntity, a.peerEntity, b.peerEntity, z.peerEntity, m,
                    try local.signatureEntity(target: m.hash), try a.signatureEntity(target: m.hash),
@@ -340,6 +330,16 @@ final class Rev11Tests: XCTestCase {
         XCTAssertFalse(wrote, "a refused register writes nothing")
         r = try await register(peer, by: y, cap: cap.hash, included: inc, pattern: "app/b1", scope: [regGrant], rid: "r11-b1b")
         XCTAssertEqual(r.status, 200, "a scope within the caller's capability (got \(r.code ?? ""))")
+        // §3.12 register-result is `{pattern, grant}`: the handler's grant, inline, and it is
+        // exactly the requested scope. BEFORE (2026-10-11): `{pattern, registered: true}`.
+        let rr = r.result?.mapValue("data")
+        XCTAssertEqual(rr?.textAt("pattern"), "app/b1")
+        XCTAssertNil(rr?.mapValue("registered"), "`registered` is no field of register-result")
+        let gs = rr?.mapValue("grant")?.arrayAt("grants") ?? []
+        XCTAssertEqual(gs.count, 1, "register-result carries the grant, exactly the requested scope")
+        for k in ["handlers", "operations", "resources"] {
+            XCTAssertEqual(gs.first?.mapValue(k)?.arrayAt("include"), regGrant.mapValue(k)?.arrayAt("include"), k)
+        }
         r = try await register(peer, by: y, cap: cap.hash, included: inc, pattern: "app/b1e", scope: nil, rid: "r11-b1c")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let g = await peer.store.getAt(path: p + "system/capability/grants/app/b1e")
@@ -437,123 +437,27 @@ final class Rev11Tests: XCTestCase {
         XCTAssertNil(none?.data.mapValue("ttl_ms"), "absent stays absent")
     }
 
-    // MARK: - B3: S-9 retention, one sentence
+    // (B3, S-9 retention: DELETED in the rev-12 M1 round with S-9 — proposal revision 12
+    // §0.4. Rev12Tests X1 asserts the opposite of every row that stood here.)
 
-    /// BEFORE: W's revocation, carried by Y, was held in the bounded cache and W's later
-    /// authenticate was 401.
-    ///
-    /// Revised by fix-up F2 (a live session is a dependency): W's first handshake is
-    /// dropped before the carrying authenticate, so nothing here depends on W there; the
-    /// request W authors carrying its own revocation runs on a LIVE session of W's, so that
-    /// one IS kept and the session ends (until 2026-10-11 this row asserted W's next
-    /// request was served).
-    func testB3ACarriedRevocationDeniesOnlyTheRequestThatCarriedIt() async throws {
-        let peer = try await Peer(seed: localSeed)
-        _ = try await get(peer, by: y, cap: refusedCap, included: try selfRevocation(w))
-        var bound = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertFalse(bound, "nothing here depends on W: not kept")
-        var r = try await authenticate(peer, as: w, conn: 310)
-        XCTAssertEqual(r.status, 200, "not kept, not carried now: W authenticates (got \(r.code ?? ""))")
-        await peer.dropSession(310)
-        r = try await authenticate(peer, as: w, conn: 311, extra: try selfRevocation(w))
-        XCTAssertEqual(r.status, 401, "an authenticate CARRYING W's revocation")
-        XCTAssertEqual(r.code, "peer_revoked")
-        bound = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertFalse(bound, "a refused authenticate is no session: not kept")
-        // A request W authors, carrying its own revocation, is refused — and W's session is
-        // a dependency, so the revocation is kept and the session ends.
-        let (cap, inc) = try rootCap(w)
-        let g = try await get(peer, by: w, cap: cap.hash, included: inc + (try selfRevocation(w)), rid: "r11-w1")
-        XCTAssertEqual(g.status, 403)
-        XCTAssertEqual(g.code, "peer_revoked")
-        bound = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertTrue(bound, "carried on W's live session: kept")
-        let alive = await peer.session(connID(w)).established
-        XCTAssertFalse(alive, "and W's session ended")
-    }
+    // MARK: - B4: expires_at only when the chain resolves (rev 12: no revoked_by)
 
-    /// Kept while something here depends on the key — each of the four, one peer each.
-    /// BEFORE: a bound statement the key signed did not count (the revocation was cached).
-    func testB3KeptWhileSomethingHereDependsOnTheKey() async throws {
-        func carriedThenBound(_ setup: (Peer) async throws -> Void, _ why: String) async throws {
-            let peer = try await Peer(seed: localSeed)
-            try await setup(peer)
-            _ = try await get(peer, by: y, cap: refusedCap, included: try selfRevocation(w))
-            let bound = await peer.store.isBound(path: peerRevocationPath(w))
-            XCTAssertTrue(bound, "kept: \(why)")
-        }
-        try await carriedThenBound({ p in
-            await p.store.bind(path: self.policyPath(self.w.peerID), try self.entry([], ttl: nil))
-        }, "a policy entry names W")
-        try await carriedThenBound({ p in
-            let d = try Model.make(type: "system/peer/deny", fields: [("peer", .bytes(self.w.identityHash)), ("before", .uint(1))])
-            await p.store.bind(path: "/" + self.local.peerID + "/system/peer/deny/" + Hex.encode(self.w.identityHash), d.entity)
-        }, "a deny entry names W")
-        try await carriedThenBound({ p in
-            let t = try Model.make(type: "primitive/any", fields: [("b3", .text("stmt"))])
-            await p.store.putEntity(self.w.peerEntity.entity)
-            let ok = await p.store.bind(path: "/" + self.w.peerID + "/system/signature/" + Hex.encode(t.hash),
-                                        try self.w.signatureEntity(target: t.hash).entity)
-            XCTAssertTrue(ok, "precondition: W's statement is bound")
-        }, "a statement W signed is bound here")
-        try await carriedThenBound({ p in
-            let t = try self.token(self.local, self.w, parent: nil)
-            await p.store.bind(path: "/" + self.local.peerID + "/app/tok", t.entity)
-        }, "a stored chain names W")
-        // And a key nothing depends on is not kept (the control).
-        let peer = try await Peer(seed: localSeed)
-        _ = try await get(peer, by: y, cap: refusedCap, included: try selfRevocation(w))
-        let bound = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertFalse(bound, "control: nothing depends on W")
-    }
-
-    /// A tree:put at `system/peer/revocations/` is an ordinary authorized write with
-    /// verify-before-bind. BEFORE: an overwrite (even by the key's own verified
-    /// revocation) and an unregister were refused for every caller (grow-only).
-    func testB3PeerRevocationsPutIsAnOrdinaryVerifiedWrite() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let (cap, inc) = try rootCap(y)
-        let rel = "system/peer/revocations/" + Hex.encode(w.identityHash)
-        let first = try selfRevocation(w, at: now - 2_000), second = try selfRevocation(w, at: now - 1_000)
-        var r = try await put(peer, by: y, cap: cap.hash, included: inc + first, path: rel, entity: first[0])
-        XCTAssertEqual(r.status, 200, "W's verified revocation at its path (got \(r.code ?? ""))")
-        let sigBound = await peer.store.isBound(path: "/" + w.peerID + "/system/signature/" + Hex.encode(first[0].hash))
-        XCTAssertTrue(sigBound, "the revocation's own signature binds with it (D8's exception)")
-        r = try await put(peer, by: y, cap: cap.hash, included: inc + second, path: rel, entity: second[0], rid: "r11-put2")
-        XCTAssertEqual(r.status, 200, "an overwrite is what the token grants (got \(r.code ?? ""))")
-        r = try await put(peer, by: y, cap: cap.hash, included: inc, path: rel,
-                          entity: try Model.make(type: "primitive/string", data: .text("junk")), rid: "r11-put3")
-        XCTAssertEqual(r.status, 403, "verify-before-bind: not a verified revocation by the key")
-        XCTAssertEqual(r.code, "permission_denied")
-        r = try await put(peer, by: y, cap: cap.hash, included: inc + (try selfRevocation(x)),
-                          path: rel, entity: (try selfRevocation(x))[0], rid: "r11-put4")
-        XCTAssertEqual(r.status, 403, "X's revocation at W's path")
-        let (s, code, _) = try await authenticate(peer, as: w, conn: 312)
-        XCTAssertEqual(s, 401, "the bound revocation is enforced")
-        XCTAssertEqual(code, "peer_revoked")
-        r = try await unregister(peer, by: y, cap: cap.hash, included: inc, pattern: rel)
-        XCTAssertEqual(r.status, 200, "unregister is authorized like any write (got \(r.code ?? ""))")
-        let still = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertFalse(still)
-    }
-
-    // MARK: - B4: revoked_by; expires_at only when the chain resolves
-
-    /// BEFORE: the marker took l2's `expires_at` though l1 was neither carried nor stored,
-    /// and a revoke with no author wrote no `revoked_by`.
-    func testB4MarkerRevokedByAndPermanentWhenTheChainDoesNotResolve() async throws {
+    /// BEFORE: the marker took l2's `expires_at` though l1 was neither carried nor stored.
+    /// (Rev-12 M1 round: the `revoked_by` half of this row is reversed — no marker carries
+    /// it, revision 12 withdraws the field.)
+    func testB4MarkerPermanentWhenTheChainDoesNotResolve() async throws {
         let peer = try await Peer(seed: localSeed)
         let c = try chain(l2Exp: now + 600_000)
         let partial = c.all.filter { $0.hash != c.l1.hash }
         var r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: partial)
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let m = await peer.store.getAt(path: markerPath(c.l2.hash))
-        XCTAssertEqual(m?.data.bytesAt("revoked_by"), x.identityHash, "revoked_by: the revoking caller")
+        XCTAssertNil(m?.data.mapValue("revoked_by"), "rev 12: no revoked_by")
         XCTAssertNil(m?.data.mapValue("expires_at"), "the chain does not resolve here: no expires_at, permanent")
         r = try await revoke(peer, by: x, target: [0x00] + [UInt8](repeating: 0x42, count: 32),
                              presenting: c.root.hash, included: c.all, rid: "r11-rv2")
         XCTAssertEqual(r.status, 200, "a hash that resolves to nothing: a permanent marker, no 404")
-        // This peer's own decision (no author): revoked_by is the local peer.
+        // This peer's own decision (no author): no revoked_by either.
         let params = try Model.make(type: "system/capability/revoke-request", fields: [("token", .bytes(c.l1.hash))])
         let exec = try Wire.buildExecute(requestID: "own", uri: "system/capability", operation: "revoke", params: params)
         let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/capability", suffix: "",
@@ -561,7 +465,8 @@ final class Rev11Tests: XCTestCase {
                                  serveBound: nil, outbound: nil)
         _ = try await peer.capabilityHandler(operation: "revoke", requestID: "own", ctx: ctx)
         let own = await peer.store.getAt(path: markerPath(c.l1.hash))
-        XCTAssertEqual(own?.data.bytesAt("revoked_by"), local.identityHash, "own decision: this peer's hash")
+        XCTAssertNotNil(own, "own decision: the marker is bound")
+        XCTAssertNil(own?.data.mapValue("revoked_by"), "rev 12: no revoked_by")
     }
 
     // MARK: - B5: the leaf grantee is matched before it is resolved
@@ -680,42 +585,7 @@ final class Rev11Tests: XCTestCase {
         XCTAssertEqual(r.code, "scope_exceeds_authority")
     }
 
-    // MARK: - F2: a live session is a dependency (S-9 retention)
-
-    /// BEFORE: K's revocation carried by Y was not kept (nothing STORED depended on K), so
-    /// K's session lived on and K re-authenticated.
-    func testF2CarriedRevocationOfAKeyWithALiveSessionIsBound() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let r0 = try await authenticate(peer, as: w, conn: 320)
-        XCTAssertEqual(r0.status, 200, "precondition: W connected")
-        guard let wTok = r0.token else { return XCTFail("no handshake token") }
-        let tok = try Model.make(type: wTok.type, data: wTok.data)
-        // W's request on its own connection — raw, so nothing re-handshakes it.
-        func wGet(_ rid: String) async throws -> UInt64? {
-            let exec = try Wire.buildExecute(requestID: rid, uri: "/" + local.peerID + "/system/tree", operation: "get",
-                                             params: try Model.make(type: "system/tree/get-request", fields: []),
-                                             author: w.identityHash, capability: tok.hash,
-                                             resourceTargets: ["system/handler/system/tree"])
-            let env = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec, included: [
-                try w.signatureEntity(target: exec.hash), w.peerEntity, local.peerEntity, tok,
-                try local.signatureEntity(target: tok.hash)]))
-            return await peer.dispatch(env, connID: 320, outbound: nil).response.entity.data.uintAt("status")
-        }
-        let before = try await wGet("r11-f2a")
-        XCTAssertFalse([401, 403].contains(before ?? 0), "ANTECEDENT: W's request is served (got \(before ?? 0))")
-        // Carried by ANOTHER peer, without W's system/peer: the key resolves from W's session.
-        let rev = try selfRevocation(w)
-        _ = try await get(peer, by: y, cap: refusedCap, included: [rev[0], rev[1]])
-        let bound = await peer.store.isBound(path: peerRevocationPath(w))
-        XCTAssertTrue(bound, "W has a live session here: its revocation is kept")
-        let alive = await peer.session(320).established
-        XCTAssertFalse(alive, "binding ended W's session")
-        let after = try await wGet("r11-f2b")
-        XCTAssertTrue([401, 403].contains(after ?? 0), "W's next request on its session is refused (got \(after ?? 0))")
-        let a = try await authenticate(peer, as: w, conn: 321)
-        XCTAssertEqual(a.status, 401, "W's next authenticate")
-        XCTAssertEqual(a.code, "peer_revoked")
-    }
+    // (F2, a live session as an S-9 dependency: DELETED with S-9, rev-12 M1 round.)
 
     // MARK: - F3: authenticate writes nothing durable about the remote
 

@@ -268,6 +268,11 @@ func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterKeepsIt(t *testing.T
 	if _, ok := p.validateOwnGrant("app/s10"); !ok {
 		t.Error("the registered grant must validate")
 	}
+	for _, rel := range []string{"app/s10", "system/handler/app/s10"} {
+		if _, ok := p.store.GetAt("/" + p.localPeer + "/" + rel); !ok {
+			t.Fatalf("antecedent: register bound nothing at %s", rel)
+		}
+	}
 	un := MakeExecute("s10", "/"+p.localPeer+"/system/handler", "unregister", EmptyParams(), res)
 	if o := (handlersHandler{p}).unregister(&dispatchCtx{exec: un}); o.status != 200 {
 		t.Fatalf("unregister: %d %q", o.status, ocCode(o))
@@ -277,5 +282,11 @@ func TestS10RegisterBindsVerifiedGrantSignatureAndUnregisterKeepsIt(t *testing.T
 	}
 	if _, ok := p.store.GetAt(grantPathFor(p.localPeer, "app/s10")); ok {
 		t.Error("unregister must still unbind the grant")
+	}
+	// Revision 12 S-7 (C2): it unbinds the manifest and the interface too.
+	for _, rel := range []string{"app/s10", "system/handler/app/s10"} {
+		if _, ok := p.store.GetAt("/" + p.localPeer + "/" + rel); ok {
+			t.Errorf("unregister must unbind %s", rel)
+		}
 	}
 }

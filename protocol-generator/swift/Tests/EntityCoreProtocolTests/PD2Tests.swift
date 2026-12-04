@@ -45,8 +45,7 @@ final class PD2Tests: XCTestCase {
         try! Model.make(type: "system/capability/token", fields: [
             ("granter", .textMap([
                 ("signers", .array(signers.map { .bytes($0.identityHash) })),
-                ("threshold", .uint(threshold)),
-                ("audience", .bytes(local.identityHash)),   // rev 6: the local peer
+                ("threshold", .uint(threshold)),   // landed shape (rev 12: no `audience`)
             ])),
             ("grantee", .bytes(grantee.identityHash)),
             ("grants", .array([readableAnyGrant])),

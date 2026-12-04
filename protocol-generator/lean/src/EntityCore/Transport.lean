@@ -176,9 +176,6 @@ def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
   let cio ← ConnIO.new fd
   let conn ← Conn.new
   conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
-  -- S-9: a revocation of the key this connection authenticates ends it. `shutdown`
-  -- wakes the reader's blocking recv (a bare close from another thread does not).
-  conn.closer.set (some (EntityCore.Net.tcpShutdown fd))
   let onExecute (env : Envelope) : IO Unit := do
     -- Per-request isolation: an exception on one request must not tear the
     -- connection down (§3.3 every EXECUTE gets a response).
@@ -188,7 +185,6 @@ def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
     | none => pure ()
   readLoop cio onExecute
   closeConn cio
-  EntityCore.Peer.unregisterSession peer conn
   try EntityCore.Net.tcpClose fd catch _ => pure ()
 
 /-- Accept connections forever, each served on its own dedicated thread. -/

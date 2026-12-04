@@ -177,7 +177,19 @@ run() {
 #         AttenuationTypedSpec / ConstraintAttenuationSpec / MintReadableSpec /
 #         ReconcileSpec / Fold24Spec drop the policy entries (their subject is the
 #         caller's bound, not the policy ceiling).
-FLOOR="${HS_TEST_FLOOR:-646}"
+#   645 = 2026-10-11, proposal revision 12 (S-9, revoked_by and the multi-granter
+#         audience WITHDRAWN; revoke's refusal capability_denied), net −1. A
+#         removal deletes its tests: Rev56Spec (5)'s fifteen S-9 rows and (6)'s five
+#         audience rows DELETED; ADDED Rev56Spec (5) 7 rows showing S-9 gone (a
+#         carried self-revocation, a deny entity, a put under system/peer/… — all
+#         ordinary) and (6) 4 landed-M6 rows; Rev12Spec 8 (C1 revoke 403
+#         capability_denied 3, C3 handshake ttl_ms 0 -> capability_expired 2, C4
+#         delegate parent 3). Re-pointed, not added: revoked_by asserted ABSENT
+#         (Rev56Spec (4), RevocationEveryLinkSpec, RevocationRev4Spec); every group
+#         root fixture drops the audience (MultiSigSpec, PD2Spec, PeerIdOfSpec,
+#         RevocationRev4Spec); TypeRegistrySpec's multi-granter back on the corpus,
+#         the revocation marker's render pinned ahead of it.
+FLOOR="${HS_TEST_FLOOR:-645}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

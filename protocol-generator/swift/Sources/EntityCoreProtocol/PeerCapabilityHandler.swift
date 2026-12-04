@@ -39,10 +39,13 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
             }
             // The five §6.13a writes (manifest, types, grant, grant-sig, interface).
-            try await registerHandler(pattern: pattern, request: params(ctx.execute), byCaller: true)
-            // register-result.
+            let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute), byCaller: true)
+            // register-result (§3.12): `{pattern, grant}`, the grant the handler now holds,
+            // inline. BEFORE (2026-10-11): `{pattern, registered: true}` — `grant` is
+            // required and `registered` is no field of the type; go's K-37 row
+            // (`s15_register_within_caller_is_that_grant`) read an empty grant.
             let result = try Model.make(type: "system/handler/register-result", fields: [
-                ("pattern", .text(pattern)), ("registered", .bool(true)),
+                ("pattern", .text(pattern)), ("grant", grant.data),
             ])
             return try okResponse(requestID: requestID, result: result)
 
@@ -68,7 +71,8 @@ extension Peer {
     /// `byCaller`: the registration is at a CALLER's request (S-15) — a handler that
     /// declares no scope then gets an EMPTY grant; the §6.8 default self-grant is only for
     /// handlers the peer registers itself (`byCaller: false`).
-    func registerHandler(pattern: String, request: CBORValue? = nil, byCaller: Bool = false) async throws {
+    @discardableResult
+    func registerHandler(pattern: String, request: CBORValue? = nil, byCaller: Bool = false) async throws -> BuiltEntity {
         let p = identity.peerID
         // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
         // a materialized `{type, data}` wrapper is tolerated and unwrapped.
@@ -109,6 +113,7 @@ extension Peer {
             ("pattern", .text(pattern)), ("name", .text(pattern)),
         ])
         await store.bind(path: "/" + p + "/system/handler/" + pattern, iface.entity)
+        return grant
     }
 
     /// `unregister` (post-0.8.3.25 rev 5, §6.2 / §6.13(a)): unbinds the manifest, the
@@ -282,11 +287,15 @@ extension Peer {
     /// granter-identity check"). DELETED (rev-11 M1 round, D1/D2/D3): case (b), the
     /// withdrawal record, `charged_to` and the 429 quota arm.
     ///
-    /// THE MARKER (B4): `token`, `revoked_at`, `revoked_by` — the revoking caller's
-    /// `system/peer` hash (this peer's own for a revocation it makes on its own decision,
-    /// i.e. a call with no author) — and `expires_at`, the EARLIEST on the target's chain
-    /// when that chain resolves here (through the request's view), else absent: permanent.
-    /// A marker already bound is never overwritten (a repeat revoke is idempotent).
+    /// THE MARKER (rev 12 S-7): `token`, `revoked_at`, and `expires_at` — the EARLIEST on
+    /// the target's chain when that chain resolves here (through the request's view), else
+    /// absent: permanent. A marker already bound is never overwritten (a repeat revoke is
+    /// idempotent). (Rev-12 M1 round: `revoked_by` is WITHDRAWN by revision 12 and no
+    /// longer written.)
+    ///
+    /// A caller whose presented capability does not cover `system/capability:revoke` is
+    /// refused by dispatch's check_permission, 403 `capability_denied` (rev 12 S-7); this
+    /// handler has no `scope_exceeds_authority` arm, which is the code for a MINT only.
     ///
     /// THE RESPONSE IS THE EMPTY PARAMS ENTITY (`primitive/any`), as before: no
     /// `revoke-result`, no `404`.
@@ -299,11 +308,9 @@ extension Peer {
         if token.allSatisfy({ $0 == 0 }) {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        let revokedBy = ctx.execute.data.bytesAt("author") ?? identity.identityHash
         var revokedToken = ctx.included[HashKey(token)]
         if revokedToken == nil { revokedToken = await store.getByHash(token) }
-        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis())),
-                                             ("revoked_by", .bytes(revokedBy))]
+        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
         if let target = revokedToken, let exp = await earliestExpiry(onChainOf: target, included: ctx.included) {
             fields.append(("expires_at", .uint(exp)))
         }

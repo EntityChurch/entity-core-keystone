@@ -642,13 +642,16 @@ public enum Capability {
     /// §6.5 step 3, before any handler runs), and §6.3's signature names only handlers,
     /// operations and resources.
     ///
-    /// THE FRAME IS `localPeerID`, NOT THE GRANTER, AND THAT IS THE SPEC'S OWN SIGNATURE
-    /// RATHER THAN A CHOICE. §6.3's block reads
-    /// `matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)` —
-    /// there is no granter parameter to pass. §5.5a governs chain ATTENUATION, where the
-    /// subject is a pattern being compared against a parent's pattern; this call site
-    /// compares a CONCRETE LOCAL PATH the handler is about to touch. The first `go` cut
-    /// threaded the per-link granter frame in by analogy with §5.5a and was wrong.
+    /// THE SUBJECT'S FRAME IS `localPeerID`: §6.3's block reads
+    /// `matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)`, and
+    /// the path the handler is about to touch is a CONCRETE LOCAL PATH. The GRANTS'
+    /// resource patterns, though, are a capability's, and landed §5.5a's third surface
+    /// ("handler-internal re-check") canonicalizes them in that capability's GRANTER frame
+    /// when the authority is the caller's capability — `resourceFrame` below. (Until the
+    /// rev-12 M1 round this comment read §6.3's signature as excluding the granter frame
+    /// everywhere; for this peer's own grant the two coincide, for a foreign-granted
+    /// caller capability they do not — see `resourceFrame`. The §6.3 / §5.5a tension is a
+    /// spec finding.)
     ///
     /// There is no caller-exclude set here: the subject is a single concrete path, and the
     /// caller's exclusions have already been applied in deriving it. Every grant exclude
@@ -659,9 +662,18 @@ public enum Capability {
     /// tree paths) and DENIES every path here, which is what that note says it should. And
     /// a malformed path canonicalizes to `neverMatch`, which matches no grant (§5.4), so
     /// it falls through to DENY rather than being matched against anything.
+    ///
+    /// `resourceFrame` (rev-12 M1 round, C4): the frame the GRANTS' resource patterns
+    /// canonicalize in. Landed §5.5a's third surface — "when a handler re-authorizes a
+    /// params-derived path … against the caller's capability, the resource pattern MUST
+    /// canonicalize against the capability's granter `peer_id`" — so the caller's half of
+    /// `check_caller_path` passes its capability's granter frame; the serve bound (this
+    /// peer's own grant) and every own-authority check pass none, which is the local frame.
+    /// The subject path is always local. BEFORE (2026-10-11): always local, so a listing
+    /// showed a foreign granter's bare-path entry the dispatch check refused.
     public static func checkPathPermission(
         operation: String, path: String, handlerPattern: String,
-        grants: [GrantEntry], localPeerID: String
+        grants: [GrantEntry], localPeerID: String, resourceFrame: String? = nil
     ) -> Bool {
         let canonicalPath = canonicalize(path, frame: localPeerID)
         for g in grants {
@@ -673,7 +685,7 @@ public enum Capability {
             if !g.constraintKeysDeclared(by: []) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
-            if !matchesScope(canonicalPath, g.resources, frame: localPeerID, kind: .path) { continue }
+            if !matchesScope(canonicalPath, g.resources, frame: resourceFrame ?? localPeerID, kind: .path) { continue }
             return true
         }
         return false
@@ -753,12 +765,14 @@ public enum Capability {
     /// `check_path_permission` call on either set alone is not row 1"* — on the caller
     /// alone it omits the ceiling; on the handler's grant alone it is the substitution
     /// §6.8 forbids. `checkPathPermission` itself stays single-authority (row 2).
+    /// `principalFrame`: the granter frame of the principal's capability (§5.5a).
     public static func checkCallerPath(
         operation: String, path: String, principal: [GrantEntry], ceiling: [GrantEntry],
-        handlerPattern: String, localPeerID: String
+        handlerPattern: String, localPeerID: String, principalFrame: String
     ) -> Bool {
         guard checkPathPermission(operation: operation, path: path, handlerPattern: handlerPattern,
-                                  grants: principal, localPeerID: localPeerID) else { return false }
+                                  grants: principal, localPeerID: localPeerID,
+                                  resourceFrame: principalFrame) else { return false }
         return checkPathPermission(operation: operation, path: path, handlerPattern: handlerPattern,
                                    grants: ceiling, localPeerID: localPeerID)
     }
@@ -787,17 +801,15 @@ public enum Capability {
 
     /// A multi-signature granter descriptor (§3.6). The `granter` field of a
     /// `system/capability/token` is a UNION: a single `system/hash` (bytes) for the
-    /// single-sig path, or this `{signers: [system/hash], threshold: uint, audience}` map
-    /// for a K-of-N quorum root. Multi-sig is ROOT-ONLY (M3).
+    /// single-sig path, or this `{signers: [system/hash], threshold: uint}` map for a
+    /// K-of-N quorum root. Multi-sig is ROOT-ONLY (M3).
     ///
-    /// `audience` (post-0.8.3.25 rev 6, the ONLY behaviour since the rev-11 M1 round): the
-    /// content hash of the `system/peer` of the ONE peer at which the root is valid.
-    /// Required; a member of `signers`. `nil` when absent or not bytes — which M6 refuses.
-    /// (The `MULTI_GRANTER_AUDIENCE_REV6` switch that held this rule off is removed.)
+    /// The landed 0.8.3.25 shape. (Rev-12 M1 round: rev 6's required `audience` is
+    /// WITHDRAWN by proposal revision 12 and removed; a field beside `signers` and
+    /// `threshold` is MUST-ignore and is not read.)
     public struct MultiSigGranter: Sendable {
         public let signers: [[UInt8]]
         public let threshold: UInt64
-        public let audience: [UInt8]?
     }
 
     /// Parse the `granter` field as a multi-sig descriptor. Returns nil when the
@@ -808,7 +820,7 @@ public enum Capability {
         guard let g = cap.data.mapValue("granter"), case .map = g else { return nil }
         let signers = (g.arrayAt("signers") ?? []).compactMap { $0.bytesValue }
         let threshold = g.uintAt("threshold") ?? 0
-        return MultiSigGranter(signers: signers, threshold: threshold, audience: g.bytesAt("audience"))
+        return MultiSigGranter(signers: signers, threshold: threshold)
     }
 
     /// True iff this cap's `granter` is a multi-sig descriptor (a map, not bytes).
@@ -828,22 +840,14 @@ public enum Capability {
         }
     }
 
-    /// §3.6 M3 structure plus rev 6's M6 audience half: not off-root; a real quorum
-    /// (n ≥ 2); 2 ≤ threshold ≤ n; distinct signers; and `audience` present, a member of
-    /// `signers`, and the content hash of the LOCAL peer's `system/peer` (resolved, its
-    /// hash recomputed, its peer_id local). The test is on hashes, which is why
-    /// `audience` is a `system/hash`.
-    public static func multiSigStructureAndAudience(_ cap: Entity, granter mg: MultiSigGranter,
-                                                    localPeerID: String, resolve: Resolver) -> Bool {
+    /// §3.6 M3 structure: not off-root; a real quorum (n ≥ 2); 2 ≤ threshold ≤ n;
+    /// distinct signers.
+    public static func multiSigStructure(_ cap: Entity, granter mg: MultiSigGranter) -> Bool {
         if cap.data.bytesAt("parent") != nil { return false }
         let n = mg.signers.count
         if n < 2 { return false }
         if mg.threshold < 2 || mg.threshold > UInt64(n) { return false }
         if hasDuplicateSigners(mg.signers) { return false }
-        guard let audience = mg.audience, mg.signers.contains(where: { $0.elementsEqual(audience) }),
-              let peer = resolve(audience), peer.type == "system/peer",
-              let rehash = try? Entity(type: peer.type, data: peer.data).computeContentHash(),
-              rehash.elementsEqual(audience), peerIDOf(peer) == localPeerID else { return false }
         return true
     }
 
@@ -851,30 +855,26 @@ public enum Capability {
     public enum RootOutcome: Sendable, Equatable {
         /// Fails M3 / M6 / M4 on its own signatures — 403 `capability_denied`.
         case invalid
-        /// Valid on its verified signatures, but fewer than `threshold` of them belong to
-        /// unrevoked keys (S-9's count) — the root is REVOKED (`capability_revoked`).
-        case killed
         case valid
     }
 
-    /// §3.6 M3 / §5.5 M4·M6 — evaluate a multi-signature ROOT capability. Structural
-    /// validation (M3, then rev 6's `audience`) precedes signature counting (§3.6
+    /// §3.6 M3 / §5.5 M4·M6 (landed 0.8.3.25) — evaluate a multi-signature ROOT
+    /// capability. Structural validation (M3) precedes signature counting (§3.6
     /// precedence 25). M4 counts DISTINCT signers with a verifying signature over the
     /// root's hash, FOUND IN `included` — the request's view (a count of bound signatures
-    /// would refuse a valid root on first use). M6: the local peer (`audience`) has
-    /// signed. Temporal validity is NOT judged here — the chain walk applies S-8's
-    /// predicate to every link, this one included.
+    /// would refuse a valid root on first use). M6: the local peer is listed in `signers`
+    /// (a constituent whose `system/peer` resolves and whose derived peer_id is the local
+    /// one) AND its signature is among the verified ones. Temporal validity is NOT judged
+    /// here — the chain walk applies S-8's predicate to every link, this one included.
     ///
-    /// S-9's count (kept by revision 11): a signature counts toward `threshold` only while
-    /// its key is not `keyDead` — a revoked constituent is one count, never a veto. Below
-    /// threshold ONLY for that reason is `.killed`. (Withdrawals are deleted.)
+    /// The count is of constituent signatures that verify, and nothing else (rev-12 M1
+    /// round: S-9's "belongs to an unrevoked key" term and the `.killed` outcome are
+    /// DELETED with S-9; rev 6's `audience` is DELETED with its withdrawal).
     public static func evaluateMultiSigRoot(
         _ cap: Entity, granter mg: MultiSigGranter, included: [HashKey: Entity],
-        localPeerID: String, resolve: Resolver, keyDead: ([UInt8]) -> Bool = { _ in false }
+        localPeerID: String, resolve: Resolver
     ) -> RootOutcome {
-        guard multiSigStructureAndAudience(cap, granter: mg, localPeerID: localPeerID, resolve: resolve) else {
-            return .invalid
-        }
+        guard multiSigStructure(cap, granter: mg) else { return .invalid }
         if !temporalFieldsRepresentable(cap) { return .invalid }   // CAP-6a
         guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return .invalid }
         guard let target = cap.contentHash else { return .invalid }
@@ -888,14 +888,11 @@ public enum Capability {
             }
             if signed { verified.append(signerHash) }
         }
-        // §5.5 M6 (landed): the local peer HAS SIGNED — `audience` is the local peer and a
-        // member of `signers`, so this is "audience among the verified".
-        guard let localHash = mg.audience, verified.contains(where: { $0.elementsEqual(localHash) }) else {
-            return .invalid
-        }
-        if UInt64(verified.count) < mg.threshold { return .invalid }
-        let live = verified.filter { !keyDead($0) }
-        return UInt64(live.count) >= mg.threshold ? .valid : .killed
+        // §5.5 M6 (landed): "the local peer MUST be in the signer set AND have signed" —
+        // a VERIFIED constituent whose identity's derived peer_id is the local one.
+        let localSigned = verified.contains { h in resolve(h).flatMap { peerIDOf($0) } == localPeerID }
+        guard localSigned else { return .invalid }
+        return UInt64(verified.count) >= mg.threshold ? .valid : .invalid
     }
 
     // MARK: §5.5 chain walk
@@ -943,15 +940,12 @@ public enum Capability {
 
     /// What `verifyChainDetailed` found. `verdict` is the STRUCTURAL answer (signatures,
     /// root, grantees, attenuation, caveats, M3/M4/M6): anything but `.allow` is final.
-    /// `validity` (S-8) and `rootKilled` (S-7's one count) are reported, not applied,
-    /// because S-5 pins the order: chain → scope and expiry → revocation. The caller
-    /// applies them after its scope check.
+    /// `validity` (S-8) is reported, not applied, because S-5 pins the order: chain →
+    /// scope and expiry → revocation. The caller applies it after its scope check.
     public struct ChainOutcome: Sendable, Equatable {
         public let verdict: Verdict
         /// The first link (leaf → root) S-8's predicate refuses, else `.valid`.
         public let validity: Validity
-        /// A K-of-N root valid on its signatures whose LIVE count fell below threshold.
-        public let rootKilled: Bool
     }
 
     /// §5.5 verify_capability_chain, with the post-0.8.3.25 rev 5/6 split of the answer
@@ -972,15 +966,14 @@ public enum Capability {
     /// K-of-N root is a GROUP's authority — its co-signers authorized it too.
     /// Verifying the quorum here and accepting it would let any one signer's target
     /// confer the whole group's grant, which is E3/F66's over-acceptance. §5.5's M6
-    /// also requires the LOCAL peer as `audience`, so the quorum arm has no meaning in
-    /// a foreign frame even on its own terms.
+    /// also requires the LOCAL peer to be a signer that has signed, so the quorum arm
+    /// has no meaning in a foreign frame even on its own terms.
     public static func verifyChainDetailed(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
         resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
-        keyDead: ([UInt8]) -> Bool = { _ in false },
         discardRecord: UInt64 = R_DISCARD_RECORD_MS
     ) -> ChainOutcome {
-        let deny = ChainOutcome(verdict: .authzDeny(code: "capability_denied"), validity: .valid, rootKilled: false)
+        let deny = ChainOutcome(verdict: .authzDeny(code: "capability_denied"), validity: .valid)
         let rootPeer = rootPeerID ?? localPeerID
         guard let chain = collectChain(cap, resolve: resolve) else { return deny }
         var validity = Validity.valid
@@ -991,16 +984,13 @@ public enum Capability {
         // Root check (§5.5): a single-sig root's granter must resolve to a present
         // peer entity AND its peer_id must equal `rootPeer` (sole root authority);
         // a §3.6 M3 multi-sig root (root-only) instead passes K-of-N quorum
-        // verification (M3 structure → audience → grantee → M4 → M6), and only in the
-        // LOCAL frame.
+        // verification (M3 structure → grantee → M4 → M6), and only in the LOCAL frame.
         guard let root = chain.last else { return deny }
-        var rootKilled = false
         if let mg = multiGranter(of: root) {
             guard rootPeer == localPeerID else { return deny }
             switch evaluateMultiSigRoot(root, granter: mg, included: included, localPeerID: localPeerID,
-                                        resolve: resolve, keyDead: keyDead) {
+                                        resolve: resolve) {
             case .invalid: return deny
-            case .killed: rootKilled = true
             case .valid: break
             }
         } else {
@@ -1030,7 +1020,7 @@ public enum Capability {
 
             // Grantee resolution (PR-3): per-link, MUST resolve to a present peer.
             guard let granteeHash = current.data.bytesAt("grantee"), resolve(granteeHash) != nil else {
-                return ChainOutcome(verdict: .unresolvableGrantee, validity: .valid, rootKilled: false)
+                return ChainOutcome(verdict: .unresolvableGrantee, validity: .valid)
             }
 
             // CAP-6a FIRST — the range checks use `uintAt`, which cannot tell "absent"
@@ -1052,7 +1042,7 @@ public enum Capability {
                 // that is a refusal — never the local frame by default (D8 trace,
                 // 2026-10-11: `?? localPeerID` here read an unresolvable granter's bare `*`
                 // as THIS peer's namespace). A K-of-N root's frame is the local peer: M6
-                // makes it valid only here (`audience`).
+                // accepts it only at a listed signer that has signed (landed §5.5).
                 func frame(_ link: Entity) -> String? {
                     isMultiSig(link) ? localPeerID : granterPeerID(link)
                 }
@@ -1069,24 +1059,22 @@ public enum Capability {
                 if !checkDelegationCaveats(parent: parent, child: current, depth: i, now: now) { return deny }
             }
         }
-        return ChainOutcome(verdict: .allow, validity: validity, rootKilled: rootKilled)
+        return ChainOutcome(verdict: .allow, validity: validity)
     }
 
     /// `verifyChainDetailed` folded to one verdict for callers that have no scope step
     /// between the chain and its validity (unit tests, PD-2's credential): structure,
-    /// then S-8's code, then a killed root as `capability_revoked`.
+    /// then S-8's code.
     public static func verifyChain(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
         resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
-        keyDead: ([UInt8]) -> Bool = { _ in false },
         discardRecord: UInt64 = R_DISCARD_RECORD_MS
     ) -> Verdict {
         let o = verifyChainDetailed(cap, included: included, localPeerID: localPeerID, now: now, resolve: resolve,
                                     granterPeerID: granterPeerID, rootPeerID: rootPeerID,
-                                    keyDead: keyDead, discardRecord: discardRecord)
+                                    discardRecord: discardRecord)
         guard o.verdict == .allow else { return o.verdict }
         if let code = o.validity.code { return .authzDeny(code: code) }
-        if o.rootKilled { return .authzDeny(code: "capability_revoked") }
         return .allow
     }
 

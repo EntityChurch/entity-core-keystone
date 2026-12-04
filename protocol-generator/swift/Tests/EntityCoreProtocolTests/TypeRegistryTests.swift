@@ -42,11 +42,13 @@ final class TypeRegistryTests: XCTestCase {
     }
 
     /// DECLARED DIVERGENCES from the harvested drift target, each AHEAD of it on purpose.
-    /// `system/capability/multi-granter` carries rev 6's required `audience: system/hash`
-    /// (rev-11 M1 round, D5, 2026-10-11); the corpus was harvested from a go pin that
-    /// predates it. The row asserts the digest still DIFFERS, so the day the corpus is
-    /// re-harvested with `audience` this test goes red and the entry must be removed.
-    static let aheadOfCorpus: Set<String> = ["system/capability/multi-granter"]
+    /// `system/capability/revocation` carries proposal rev 12 S-7's optional `expires_at`
+    /// (rev-12 M1 round, 2026-10-11); the corpus carries the landed 0.8.3.25 shape. The row
+    /// asserts the digest still DIFFERS, so the day the corpus is re-harvested with it this
+    /// test goes red and the entry must be removed. (`system/capability/multi-granter` left
+    /// this set in the same round: rev 6's `audience` is withdrawn and the type is the
+    /// landed shape again, byte-identical to the corpus.)
+    static let aheadOfCorpus: Set<String> = ["system/capability/revocation"]
 
     func testCoreTypeFloorRendersByteIdentical() throws {
         let want = try loadWant()
@@ -73,11 +75,30 @@ final class TypeRegistryTests: XCTestCase {
         XCTAssertEqual(matched, 53 - Self.aheadOfCorpus.count)
     }
 
-    /// D5: the multi-granter type carries `audience`, a required `system/hash`.
-    func testMultiGranterDeclaresRequiredAudience() throws {
+    /// Rev 12 (X3): the multi-granter is the LANDED shape again — `{signers, threshold}`,
+    /// no `audience` — and its digest is the landed 0.8.3.25 one, which is also the corpus's.
+    func testMultiGranterIsTheLandedShape() throws {
         guard let def = TypeRegistry.allTypes.first(where: { $0.name == "system/capability/multi-granter" }) else {
             return XCTFail("system/capability/multi-granter is not in the core floor")
         }
-        XCTAssertEqual(def.fields.map { $0.0 }, ["audience", "signers", "threshold"])
+        XCTAssertEqual(def.fields.map { $0.0 }, ["signers", "threshold"])
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        XCTAssertEqual(digests["system/capability/multi-granter"],
+                       "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079")
     }
+
+    /// Rev 12 S-7 (X2): the revocation marker is `{token, revoked_at, reason?, expires_at?}`
+    /// — no `revoked_by`. The digest pinned here is THIS PEER'S RENDER of the rev-12 shape,
+    /// not a shared corpus vector (the corpus still carries the landed shape).
+    func testRevocationIsTheRev12Shape() throws {
+        guard let def = TypeRegistry.allTypes.first(where: { $0.name == "system/capability/revocation" }) else {
+            return XCTFail("system/capability/revocation is not in the core floor")
+        }
+        XCTAssertEqual(def.fields.map { $0.0 }, ["token", "revoked_at", "reason", "expires_at"])
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        XCTAssertEqual(digests["system/capability/revocation"], Self.revocationRev12Render)
+    }
+
+    /// This peer's render of rev 12's `system/capability/revocation` (NOT a corpus vector).
+    static let revocationRev12Render = "7eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b"
 }

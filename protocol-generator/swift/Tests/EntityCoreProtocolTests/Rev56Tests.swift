@@ -9,10 +9,8 @@
 //   2. rev 5 §6.2/§6.13: unregister removes no signature.
 //   3. the withdrawal record, read by tree:get; revoke answers the empty params (fix-up C).
 //   4. a marker's expires_at is the EARLIEST on the target's chain; charged_to on (b).
-//   5. S-9, peer key revocation: accepted from any envelope's `included`, kept by
-//      authority, enforced at authenticate / request / chain / count, ends sessions,
-//      grow-only.
-//   6. rev 6: a multi-granter root's `audience` (system/hash), required, in signers, local.
+//   5. (S-9, peer key revocation — deleted in the rev-12 M1 round.)
+//   6. (rev 6's multi-granter field — deleted in the rev-12 M1 round.)
 //   7. the quota: charged to the root grantee; the held group; pre-threshold withdrawal
 //      charged to its constituent; counts are private state rebuilt at start.
 //   8. the K-of-N count is over the signatures in `included` (first use admitted).
@@ -21,6 +19,11 @@
 //
 // FIX-UP (2026-10-08, after the go 7f10079 census): B. S-8's §5.7 delegation edits;
 // C. revoke answers the empty params again; D. go's authz_expired_1.
+//
+// REV-12 M1 ROUND (2026-10-11): proposal revision 12 withdraws S-9, `revoked_by` and the
+// multi-granter `audience`. DELETED here: every S-9 row (5) and the audience row (6); the
+// group fixtures are the landed `{signers, threshold}` shape; the marker row asserts no
+// `revoked_by`. Replacements are in Rev12Tests.
 //
 // REV-11 M1 ROUND (2026-10-11): back to landed text plus what keystone's revision-11
 // analysis keeps. DELETED here with the code they tested: the withdrawal-killed root and
@@ -82,13 +85,11 @@ final class Rev56Tests: XCTestCase {
         return try Model.make(type: "system/capability/token", fields: fields)
     }
 
-    /// A K-of-N root. `audience` defaults to the local peer; `.some(nil)` omits it.
+    /// A K-of-N root in the landed `{signers, threshold}` shape (rev 12: no `audience`).
     func groupRoot(signers: [Identity], threshold: UInt64, grantee: Identity,
-                   audience: Identity?? = .none, expiresAt: UInt64? = nil) throws -> BuiltEntity {
-        var g: [(String, CBORValue)] = [("signers", .array(signers.map { .bytes($0.identityHash) })),
+                   expiresAt: UInt64? = nil) throws -> BuiltEntity {
+        let g: [(String, CBORValue)] = [("signers", .array(signers.map { .bytes($0.identityHash) })),
                                         ("threshold", .uint(threshold))]
-        let aud: Identity? = { if case .some(let v) = audience { return v }; return local }()
-        if let aud { g.append(("audience", .bytes(aud.identityHash))) }
         var fields: [(String, CBORValue)] = [
             ("granter", .textMap(g)),
             ("grantee", .bytes(grantee.identityHash)),
@@ -175,18 +176,7 @@ final class Rev56Tests: XCTestCase {
                 ar.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), ar.included)
     }
 
-    /// `who`'s own signed `system/peer/revocation`, with its signature and its peer entity.
-    func selfRevocation(_ who: Identity, signedBy: Identity? = nil) throws -> [BuiltEntity] {
-        let r = try Model.make(type: "system/peer/revocation", fields: [
-            ("peer", .bytes(who.identityHash)), ("revoked_at", .uint(now)), ("reason", .text("key lost"))])
-        return [r, try (signedBy ?? who).signatureEntity(target: r.hash), who.peerEntity]
-    }
-
     func markerPath(_ h: [UInt8]) -> String { "/" + local.peerID + "/system/capability/revocations/" + Hex.encode(h) }
-    func peerRevocationPath(_ who: Identity) -> String {
-        "/" + local.peerID + "/system/peer/revocations/" + Hex.encode(who.identityHash)
-    }
-
     struct Chain { let root: BuiltEntity, l1: BuiltEntity, l2: BuiltEntity; let all: [BuiltEntity] }
 
     /// local → X (root) → Y (l1) → Z (l2), every link signed by its granter.
@@ -203,8 +193,8 @@ final class Rev56Tests: XCTestCase {
     struct Group { let root: BuiltEntity; let all: [BuiltEntity] }
 
     /// M = {local, A, B} threshold 2, granted to Z, signed by `signedBy`.
-    func group(signedBy: [Identity], audience: Identity?? = .none, expiresAt: UInt64? = nil) throws -> Group {
-        let m = try groupRoot(signers: [local, a, b], threshold: 2, grantee: z, audience: audience, expiresAt: expiresAt)
+    func group(signedBy: [Identity], expiresAt: UInt64? = nil) throws -> Group {
+        let m = try groupRoot(signers: [local, a, b], threshold: 2, grantee: z, expiresAt: expiresAt)
         var all = [local.peerEntity, a.peerEntity, b.peerEntity, z.peerEntity, m]
         for s in signedBy { all.append(try s.signatureEntity(target: m.hash)) }
         return Group(root: m, all: all)
@@ -322,7 +312,7 @@ final class Rev56Tests: XCTestCase {
     }
 
     /// The marker's `expires_at` is the EARLIEST on the target's chain when that chain
-    /// resolves here; `revoked_by` is the revoking caller; no `charged_to` (D1).
+    /// resolves here; no `revoked_by` (rev 12); no `charged_to` (D1).
     func testMarkerExpiresAtIsEarliestOnTheChain() async throws {
         let peer = try await Peer(seed: localSeed)
         let e2 = now + 3_600_000, e1 = now + 1_800_000
@@ -331,121 +321,13 @@ final class Rev56Tests: XCTestCase {
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let m = await peer.store.getAt(path: markerPath(c.l2.hash))
         XCTAssertEqual(m?.data.uintAt("expires_at"), e1, "the earliest expires_at on the chain (l2 has none)")
-        XCTAssertEqual(m?.data.bytesAt("revoked_by"), x.identityHash)
+        XCTAssertNil(m?.data.mapValue("revoked_by"), "rev 12: no revoked_by")
         XCTAssertNil(m?.data.mapValue("charged_to"), "D1: no marker carries charged_to")
     }
 
-    // MARK: - 5. S-9
-
-    func testS9RevocationNotSignedByTheKeyIsIgnored() async throws {
-        let peer = try await Peer(seed: localSeed)
-        _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32),
-                          included: try selfRevocation(w, signedBy: y))
-        let (s, _) = try await authenticate(peer, as: w, conn: 202)
-        XCTAssertEqual(s, 200, "a revocation signed by another key is not W's statement")
-    }
-
-    func testS9DurableAuthorityBindsTheRevocation() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let entry = try Model.make(type: "system/capability/policy-entry", fields: [("grants", .array([]))])
-        await peer.store.bind(path: "/" + local.peerID + "/system/capability/policy/" + w.peerID, entry.entity)
-        _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32), included: try selfRevocation(w))
-        let bound = await peer.store.getAt(path: peerRevocationPath(w))
-        XCTAssertEqual(bound?.type, "system/peer/revocation", "W is named in a policy entry: durable, bound")
-        XCTAssertEqual(bound?.data.bytesAt("peer"), w.identityHash)
-    }
-
-    func testS9RevokedAuthorsRequestIsPeerRevoked() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let (cap, inc) = try rootCap(w)
-        var r = try await get(peer, by: w, cap: cap.hash, included: inc)
-        XCTAssertNotEqual(r.status, 403, "precondition: W is served")
-        // B3: kept only while something here depends on W — a policy entry naming it.
-        let entry = try Model.make(type: "system/capability/policy-entry", fields: [("grants", .array([]))])
-        await peer.store.bind(path: "/" + local.peerID + "/system/capability/policy/" + w.peerID, entry.entity)
-        _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32), included: try selfRevocation(w))
-        // W's own session has ended; its request carried on Y's live connection is refused
-        // at verify_request's revocation step.
-        r = try await get(peer, by: w, cap: cap.hash, included: inc, rid: "r56-get2", conn: connID(y))
-        XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "peer_revoked", "S-9: a request a revoked key authors is 403 peer_revoked")
-    }
-
-    func testS9ChainThroughARevokedKeyIsRevoked() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let c = try chain()
-        var r = try await get(peer, by: z, cap: c.l2.hash, included: c.all)
-        XCTAssertNotEqual(r.status, 403, "positive control")
-        // X's revocation arrives beside a chain rooted here that verifies and names X.
-        r = try await get(peer, by: z, cap: c.l2.hash, included: c.all + (try selfRevocation(x)), rid: "r56-get2")
-        XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "capability_revoked", "a chain with a link X granted or holds is revoked")
-        // B3: a CARRIED chain is not a stored one — nothing here depends on X, so the
-        // revocation is not kept (the rev-5 chain-named tier is deleted).
-        let bound = await peer.store.isBound(path: peerRevocationPath(x))
-        XCTAssertFalse(bound, "B3: nothing here depends on X: the revocation is not kept")
-        r = try await get(peer, by: z, cap: c.l2.hash, included: c.all, rid: "r56-get3")
-        XCTAssertNotEqual(r.status, 403, "not carried again, not kept: the chain is honoured (got \(r.code ?? ""))")
-    }
-
-    func testS9RevokedConstituentStopsCounting() async throws {
-        let exact = try group(signedBy: [local, a])
-        let p1 = try await Peer(seed: localSeed)
-        var r = try await readAsZ(p1, exact, extra: try selfRevocation(a))
-        XCTAssertEqual(r.status, 403)
-        XCTAssertEqual(r.code, "capability_revoked", "exactly threshold, one constituent key revoked")
-        let slack = try group(signedBy: [local, a, b])
-        let p2 = try await Peer(seed: localSeed)
-        r = try await readAsZ(p2, slack, extra: try selfRevocation(a))
-        XCTAssertNotEqual(r.status, 403, "with slack, a revoked constituent is one count, not a veto (got \(r.code ?? ""))")
-    }
-
-    func testS9DenyEntry() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let deny = try Model.make(type: "system/peer/deny", fields: [("peer", .bytes(w.identityHash))])
-        await peer.store.bind(path: "/" + local.peerID + "/system/peer/deny/" + Hex.encode(w.identityHash), deny.entity)
-        var (s, code) = try await authenticate(peer, as: w, conn: 204)
-        XCTAssertEqual(s, 401)
-        XCTAssertEqual(code, "peer_revoked", "a deny entry without before refuses authenticate")
-        // With `before`: links X granted or holds created at or before it are revoked.
-        let c = try chain()
-        let before = try Model.make(type: "system/peer/deny", fields: [("peer", .bytes(x.identityHash)), ("before", .uint(now))])
-        await peer.store.bind(path: "/" + local.peerID + "/system/peer/deny/" + Hex.encode(x.identityHash), before.entity)
-        let r = try await get(peer, by: z, cap: c.l2.hash, included: c.all)
-        XCTAssertEqual(r.code, "capability_revoked", "deny with before covers X's earlier links")
-        (s, code) = try await authenticate(peer, as: x, conn: 205)
-        XCTAssertEqual(s, 200, "a deny entry WITH before does not refuse authenticate")
-    }
-
-    func testS9BindingEndsLiveSession() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let (sa, sb) = socketPair()
-        let conn = Connection(socket: sa, peer: peer, connID: 950)
-        await conn.start()
-        let st = try await rawHandshake(sb, as: w)
-        XCTAssertEqual(st, 200, "precondition: W's live session")
-        // B3: kept (and so bound) because a policy entry names W.
-        let entry = try Model.make(type: "system/capability/policy-entry", fields: [("grants", .array([]))])
-        await peer.store.bind(path: "/" + local.peerID + "/system/capability/policy/" + w.peerID, entry.entity)
-        _ = try await get(peer, by: y, cap: [0x00] + [UInt8](repeating: 0x11, count: 32), included: try selfRevocation(w))
-        let frame = try await readRemote(sb, within: 3, "W's session after its revocation")
-        XCTAssertNil(frame, "binding a revocation ends every session with that key")
-        await conn.close(); sb.close()
-    }
-
-    // MARK: - 6. multi-granter audience (rev 6)
-
-    /// D5: rev 6's rule is the only behaviour — no switch.
-    func testRev6AudienceRequiredInSignersAndLocal() async throws {
-        let peer = try await Peer(seed: localSeed)
-        var r = try await readAsZ(peer, try group(signedBy: [local, a]))
-        XCTAssertNotEqual(r.status, 403, "audience = the local peer's system/peer hash (got \(r.code ?? ""))")
-        for (label, aud) in [("absent", Identity??.some(nil)), ("another constituent", .some(a)), ("not in signers", .some(w))] {
-            r = try await readAsZ(peer, try group(signedBy: [local, a], audience: aud), rid: "r56-aud-\(label)")
-            XCTAssertEqual(r.status, 403, "audience \(label)")
-            XCTAssertEqual(r.code, "capability_denied", "audience \(label)")
-        }
-    }
+    // (5. S-9 and 6. the multi-granter `audience`: DELETED in the rev-12 M1 round with the
+    // code they tested — proposal revision 12 withdraws both. Rev12Tests holds what replaces
+    // them: X1, carried and bound `system/peer/…` entities decide nothing; X3, landed M6.)
 
     // MARK: - B. S-8's delegation edits (revision 5, §5.7)
 

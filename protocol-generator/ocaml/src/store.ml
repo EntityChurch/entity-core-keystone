@@ -209,7 +209,7 @@ let verifies_at_slot ~(lookup : string -> Model.entity option) (e : Model.entity
 
 (* [bind_core] is the one body of every bind. [?keep] names a current binding that must
    NOT be replaced (the bind then answers [`Present]): `revoke` keeps an existing
-   marker, a peer revocation an existing revocation. [?resolve] lets a caller offer entities the
+   marker. [?resolve] lets a caller offer entities the
    content store does not hold (the envelope's `included`) for signer resolution. The new signature is verified OUTSIDE
    the lock (it does not depend on what the slot holds); the slot's current binding is
    read and, when it must be, re-verified INSIDE it, so a racing junk / genuine pair
@@ -340,10 +340,3 @@ let listing (t : t) ~(prefix : string) : (string * string option * bool) list =
       t.tree);
   Hashtbl.fold (fun seg (h, c) acc -> (seg, !h, !c) :: acc) acc []
   |> List.sort (fun (a, _, _) (b, _, _) -> String.compare a b)
-
-(* [all_bindings] -- every bound (path, entity): S-9's retention test ("a stored chain
-   naming it", "a bound statement it signed") reads the peer's own tree (bindings),
-   never the content store. *)
-let all_bindings (t : t) : (string * Model.entity) list =
-  with_lock t (fun () ->
-    Hashtbl.fold (fun path h acc -> match Hashtbl.find_opt t.content h with Some e -> (path, e) :: acc | None -> acc) t.tree [])

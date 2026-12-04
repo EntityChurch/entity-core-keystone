@@ -30,15 +30,12 @@ module EntityCore.Peer
   , serveBound
     -- * B2: the handshake mint (exported for its unit rows)
   , handshakeMint
-    -- * S-9 sessions
-  , forgetSession
   ) where
 
-import Control.Monad (forM_, guard, join, when)
+import Control.Monad (forM_, guard, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
-import Data.List (partition)
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -89,9 +86,6 @@ data Peer = Peer
   , peerLocal :: Text
   , peerSeedPolicy :: SeedPolicy
   , peerConformance :: Bool -- ^ --validate: register the system/validate/* §7a handlers
-  , peerSessions :: IORef [(ByteString, Conn)]
-    -- ^ every established session, by the system/peer hash it authenticated (S-9:
-    -- binding a revocation ends every session with that key)
   }
 
 -- | Per-connection state (§4.2). Mutable handshake fields + the §6.13(b)
@@ -107,11 +101,6 @@ data Conn = Conn
   , connOutbound :: IORef (Maybe (Maybe Word64 -> Envelope -> IO OutboundResult))
     -- ^ the §6.13(b) seam: an optional PER-REQUEST deadline in ms, then the request
   , connOutCounter :: IORef Int
-  , connClose :: IORef (IO ())
-    -- ^ ends this connection (S-9: binding a revocation ends every session with that
-    -- key). The transport sets it; in-process it is a no-op.
-  , connPeerKey :: IORef (Maybe ByteString)
-    -- ^ the system/peer hash this connection authenticated, once established
   }
 
 -- | What one outbound EXECUTE through the §6.11 reentry seam came to.
@@ -128,7 +117,7 @@ data OutboundResult
     OutTimedOut
 
 newConn :: IO Conn
-newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef False <*> newIORef Nothing <*> newIORef 0 <*> newIORef (pure ()) <*> newIORef Nothing
+newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef False <*> newIORef Nothing <*> newIORef 0
 
 -- | A handler outcome: status, result entity, any protocol entities to bundle.
 data Outcome = Outcome
@@ -559,36 +548,23 @@ connectHandler p conn exec included = do
           else do
             let remotePeer = peerEntityOfPubkey publicKey
                 kh = entHash remotePeer
-            -- S-9: "A key that is revoked, or denied without before: its
-            -- authenticate is 401 peer_revoked" — after the proof (the key is now
-            -- known to be the presenter's), before anything is minted. A verified
-            -- self-revocation CARRIED in this authenticate's own included denies it
-            -- too (B3: request-scoped), whether or not it is kept.
-            carried <- carriedRevokedKeys p included
-            keyRevoked <- verdictState p carried
-            if keyRevoked kh Nothing
-              then pure (errOc 401 "peer_revoked")
-              else do
-                -- success: mint the §4.4 / §6.9a initial cap from the declared seed
-                -- policy (UNION discovery floor), looked up by the (canonical) id,
-                -- with the matched entry's ttl_ms as its lifetime (B2).
-                (grants, ttl) <- deriveSeedGrants p remotePeer claimed
-                t <- nowMs
-                (token, sgn) <- handshakeMint p t kh grants ttl
-                writeIORef (connEstablished conn) True
-                -- S-9: the session is registered by its key, so that binding a
-                -- revocation can end it.
-                writeIORef (connPeerKey conn) (Just kh)
-                atomicModifyIORef' (peerSessions p) (\ss -> ((kh, conn) : ss, ()))
-                let grantResult =
-                      makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
-                pure $
-                  okI
-                    [ (entHash token, token)
-                    , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
-                    , (entHash sgn, sgn)
-                    ]
-                    grantResult
+            -- success: mint the §4.4 / §6.9a initial cap from the declared seed
+            -- policy (UNION discovery floor), looked up by the (canonical) id,
+            -- with the matched entry's ttl_ms as its lifetime (B2). (Revision 12
+            -- withdrew S-9: nothing here asks whether the key is "revoked".)
+            (grants, ttl) <- deriveSeedGrants p remotePeer claimed
+            t <- nowMs
+            (token, sgn) <- handshakeMint p t kh grants ttl
+            writeIORef (connEstablished conn) True
+            let grantResult =
+                  makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
+            pure $
+              okI
+                [ (entHash token, token)
+                , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
+                , (entHash sgn, sgn)
+                ]
+                grantResult
 
 -- | §4.7 step 4's "a @peer_id@ that does not decode": exactly §7.4's
 -- @decode_peer_id@ — not Base58, a malformed varint, or an empty digest. It does NOT
@@ -935,7 +911,7 @@ treePut p ctx = do
           if not (pathPermitted p ctx "put" path)
             then pure (errMsg 403 "capability_denied" path)
             -- D6 (M1 round, revision 11 analysis): NO subtree is reserved. Writes
-            -- under system/capability/revocations/, system/peer/revocations/ and the
+            -- under system/capability/revocations/, system/peer/… and the
             -- rest are governed by the ordinary capability check above, like every
             -- path — landed §6.2: "capabilities govern all writes; there is no
             -- mechanism to forbid raw tree:put, and there should not be". (Until this
@@ -953,18 +929,12 @@ treePut p ctx = do
               if not casOk
                 then pure (errMsg 409 "hash_mismatch" path)
                 else case entity of
+                  -- Revision 12 (S-9 withdrawn): a put under system/peer/… is an
+                  -- ordinary authorized write of an entity; no type has a special
+                  -- meaning there.
                   Just raw -> case admitPut raw of
                     Left refusal -> pure refusal
-                    Right e
-                      -- B3 (S-9): system/peer/revocations/ binds only a revocation
-                      -- signed by the key it names, at that key's path —
-                      -- verify-before-bind, as S-10 does for a signature slot.
-                      | Cap.inPeerRevocationSubtree (peerLocal p) path -> do
-                          mk <- selfSignedRevocation p (dcIncluded ctx) e
-                          case mk of
-                            Just kh | path == Cap.peerRevocationPath (peerLocal p) kh -> bindPut path e
-                            _ -> pure (errMsg 403 "permission_denied" "tree: system/peer/revocations/ binds only a revocation signed by the key it names, at that key's path")
-                      | otherwise -> bindPut path e
+                    Right e -> bindPut path e
                   Nothing -> pure (errMsg 400 "unexpected_params" "put: missing entity")
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
   where
@@ -981,7 +951,6 @@ treePut p ctx = do
           -- verified signatures its included carries over THAT entity — the one
           -- route by which a carried signature persists.
           bindCarriedSignatures p (dcIncluded ctx) e
-          afterTreeBind p path e
           pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
 
 -- | D8 (S-10 rev 9, kept by the revision-11 analysis): bind every signature in
@@ -997,15 +966,6 @@ bindCarriedSignatures p included e =
     case signer >>= peerIdOf of
       Just pid -> () <$ Store.bindChecked (peerStore p) (`lookup` included) ("/" <> pid <> "/system/signature/" <> hexOf (entHash e)) sg
       Nothing -> pure ()
-
--- | After an ordinary tree:put binds @e@ at @path@ (S-9, rev 4, kept): a deny entry
--- WITHOUT @before@, or a key's own revocation, ends the key's sessions.
-afterTreeBind :: Peer -> Text -> Entity -> IO ()
-afterTreeBind p path e = do
-  when ((("/" <> peerLocal p <> "/system/peer/deny/") `T.isPrefixOf` path) && entType e == "system/peer/deny" && uintField e "before" == Nothing) $
-    forM_ (bytesField e "peer") (endSessions p)
-  when (Cap.inPeerRevocationSubtree (peerLocal p) path && entType e == "system/peer/revocation") $
-    forM_ (bytesField e "peer") (endSessions p)
 
 treeHandler :: Peer -> DispatchCtx -> IO Outcome
 treeHandler p ctx = case fromMaybe "" (textField (dcExec ctx) "operation") of
@@ -1272,17 +1232,15 @@ capabilityHandler p resolve exec callerCap = do
       Just tokenH | isZeroHash tokenH -> pure (errMsg 400 "unexpected_params" "revoke: zero token")
       Just tokenH -> do
         t <- nowMs
-        -- B4: the marker records who revoked (revoked_by, the revoking caller's
-        -- system/peer hash — always present here, the author is verified); its
-        -- expires_at is the EARLIEST on the target's chain when the target resolves
-        -- here (through the request's view), else absent: permanent.
+        -- Revision 12 S-7: the marker's expires_at is the EARLIEST on the target's
+        -- chain when the target resolves here (through the request's view), else
+        -- absent: permanent. (revoked_by is withdrawn by revision 12.)
         let expiresAt = resolve tokenH >>= Cap.chainExpiryOf resolve
             marker =
               makeEntity
                 "system/capability/revocation"
                 ( VMap
                     ( [(VText "token", VBytes tokenH), (VText "revoked_at", VUInt t)]
-                        ++ [(VText "revoked_by", VBytes a) | Just a <- [author]]
                         ++ [(VText "expires_at", VUInt ex) | Just ex <- [expiresAt]]
                     )
                 )
@@ -1757,132 +1715,6 @@ validateOwnGrant p now pattern = do
           pure (if sigOk && temporalOk then Just g else Nothing)
     _ -> pure Nothing
 
--- ── post-0.8.3.25 S-9: peer key revocation ───────────────────────────────────
-
--- | S-9's key predicate over durable state plus THIS request's carried
--- revocations: a key is revoked here when its own revocation is bound at
--- @system/peer/revocations/{hex}@, when a verified self-revocation is carried in the
--- request being decided (@carried@ — request-scoped, B3), or by a deny entry.
--- (M1 round: the bounded cache and the held-group predicate are gone — D7, D4.)
-verdictState :: Peer -> [ByteString] -> IO Cap.KeyRevoked
-verdictState p carried = do
-  getE <- Store.snapshotGetFn (peerStore p)
-  let local = peerLocal p
-      keyRevoked h mdate =
-        h `elem` carried
-          || isJust (getE (Cap.peerRevocationPath local h))
-          || case getE (Cap.peerDenyPath local h) of
-            -- "denied without before" is everything; with before, the links and
-            -- statements created at or before it. An undated request is neither.
-            Just d | entType d == "system/peer/deny" -> case uintField d "before" of
-              Nothing -> True
-              Just b -> maybe False (<= b) mdate
-            _ -> False
-  pure keyRevoked
-
--- | The key a @system/peer/revocation@ revokes, when the bundle carries its
--- signature by THAT key (signer == peer) and it verifies against it. The key's
--- @system/peer@ is resolved through the request's view (@included@, then the
--- store); one that does not resolve verifies nothing — a refusal, never a fallback.
--- Anything else is not the key's statement and is ignored.
-selfSignedRevocation :: Peer -> [(ByteString, Entity)] -> Entity -> IO (Maybe ByteString)
-selfSignedRevocation p included rv
-  | entType rv /= "system/peer/revocation" = pure Nothing
-  | otherwise = case bytesField rv "peer" of
-      Nothing -> pure Nothing
-      Just kh -> do
-        mpeer <- maybe (Store.getByHash (peerStore p) kh) (pure . Just) (lookup kh included)
-        let signedByKey = case mpeer of
-              Just pe
-                | entType pe == "system/peer" ->
-                    any
-                      ( \(_, sg) ->
-                          entType sg == "system/signature"
-                            && bytesField sg "target" == Just (entHash rv)
-                            && bytesField sg "signer" == Just kh
-                            && verifySignature sg pe
-                      )
-                      included
-              _ -> False
-        pure (if signedByKey then Just kh else Nothing)
-
--- | Every key whose verified self-revocation this envelope carries (B3): denied for
--- THIS request whatever is kept.
-carriedRevokedKeys :: Peer -> [(ByteString, Entity)] -> IO [ByteString]
-carriedRevokedKeys p included =
-  catMaybes <$> mapM (selfSignedRevocation p included) [e | (_, e) <- included, entType e == "system/peer/revocation"]
-
--- | B3, S-9 retention as the revision-11 analysis restates it, in one sentence: a
--- carried revocation is PERSISTED only while something here depends on the key — a
--- policy or deny entry naming it, a bound statement it signed, a STORED chain
--- naming it, or (F2, S-9 retention, P-11) a LIVE SESSION with it. Otherwise it is not kept (it was enforced for its own request, by
--- 'carriedRevokedKeys'). Kept, it is bound at @system/peer/revocations/{hex}@ with
--- its own verified signature at its slot (so the statement stays verifiable), and
--- every session with the key ends.
-retainCarriedRevocations :: Peer -> [(ByteString, Entity)] -> IO ()
-retainCarriedRevocations p included =
-  forM_ [e | (_, e) <- included, entType e == "system/peer/revocation"] $ \rv ->
-    selfSignedRevocation p included rv >>= \case
-      Nothing -> pure ()
-      Just kh -> do
-        let path = Cap.peerRevocationPath (peerLocal p) kh
-            keyPeer = lookup kh included
-        bound <- isJust <$> Store.hashAt (peerStore p) path
-        depends <- dependsOnKey p kh keyPeer
-        when (not bound && depends) $ do
-          ok' <- Store.bindIfAbsent (peerStore p) path rv
-          when ok' $ do
-            bindCarriedSignatures p included rv
-            endSessions p kh
-
--- | Does anything HERE depend on the key (B3)? A policy entry naming it (hex, or its
--- Base58 peer-id — the pre-contact form), a deny entry naming it, a live session
--- with it (F2), a bound statement it signed (a signature at its slots), or a stored
--- chain naming it (a capability
--- link bound in the tree whose granter or grantee it is, or a multi-granter root
--- listing it). A lookup by key, never a judgement about who the key is.
-dependsOnKey :: Peer -> ByteString -> Maybe Entity -> IO Bool
-dependsOnKey p kh mpeer0 = do
-  let st = peerStore p
-      local = peerLocal p
-      policy = "/" <> local <> "/system/capability/policy/"
-  mpeer <- maybe (Store.getByHash st kh) (pure . Just) mpeer0
-  let pid = mpeer >>= peerIdOf
-      named = (policy <> hexOf kh) : Cap.peerDenyPath local kh : [policy <> i | Just i <- [pid]]
-  inConfig <- or <$> mapM (fmap isJust . Store.hashAt st) named
-  -- F2: a live session with the key is a dependency.
-  liveSession <- any ((== kh) . fst) <$> readIORef (peerSessions p)
-  signedHere <- case pid of
-    Just i -> not . null <$> Store.bindingsUnder st ("/" <> i <> "/system/signature/")
-    Nothing -> pure False
-  if inConfig || liveSession || signedHere
-    then pure True
-    else any (namesKey kh . snd) <$> Store.bindingsUnder st "/"
-
--- | A capability link that names the key as granter, grantee or group signer.
-namesKey :: ByteString -> Entity -> Bool
-namesKey kh e =
-  entType e == "system/capability/token"
-    && ( bytesField e "granter" == Just kh
-           || bytesField e "grantee" == Just kh
-           || maybe False ((kh `elem`) . Cap.mgSigners) (Cap.multiGranterOfEntity e)
-       )
-
--- | S-9 (rev 4): "Binding a revocation, or a deny entry without before, ends every
--- session with that key": its sessions close (truncated, §4.0), and the connection is
--- no longer established, so nothing more is served on it.
-endSessions :: Peer -> ByteString -> IO ()
-endSessions p kh = do
-  hit <- atomicModifyIORef' (peerSessions p) (\ss -> let (a, b) = partition ((== kh) . fst) ss in (b, a))
-  forM_ hit $ \(_, c) -> do
-    writeIORef (connEstablished c) False
-    join (readIORef (connClose c))
-
--- | Drop a closed connection from the session registry (the transport calls this).
-forgetSession :: Peer -> Conn -> IO ()
-forgetSession p conn =
-  atomicModifyIORef' (peerSessions p) (\ss -> (filter (\(_, c) -> connEstablished c /= connEstablished conn) ss, ()))
-
 -- ── dispatch chain (§6.5) ──────────────────────────────────────────────────────
 
 internalErrorResponse :: Envelope -> Maybe Envelope
@@ -1942,18 +1774,9 @@ dispatch p conn env = do
           uri = fromMaybe "" (textField exec "uri")
       outcome <-
         if uri == "system/protocol/connect"
-          then do
-            -- S-9 / B3: a carried revocation is kept only while something here
-            -- depends on its key (and denies the key for this request either way).
-            retainCarriedRevocations p (envIncluded env)
-            connectHandler p conn exec (envIncluded env)
+          then connectHandler p conn exec (envIncluded env)
           else do
-            -- D8: nothing carried is ingested. S-9 / B3: before anything is decided,
-            -- a carried revocation is retained when something here depends on its
-            -- key — so it is taken even from an envelope whose request is then
-            -- refused — and denies its key for THIS request either way.
-            retainCarriedRevocations p (envIncluded env)
-            carried <- carriedRevokedKeys p (envIncluded env)
+            -- D8 / S-10: nothing carried is ingested — carrying persists nothing.
             (resolve, revoked) <- buildResolver p env
             t <- nowMs
             -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate
@@ -2003,23 +1826,11 @@ dispatch p conn env = do
               else if not established
               then pure (errOc 401 "authentication_failed")
               else do
-               keyRevoked <- verdictState p carried
-               sessionKey <- readIORef (connPeerKey conn)
-               -- S-9 (rev 4): "a key that is revoked mid-session authenticates nothing
-               -- more on that session than on a new one". Binding ends the session
-               -- ('endSessions'); this is the belt for a session that a revocation
-               -- reached some other way (a deny entry, or one carried and not kept).
-               if maybe False (`keyRevoked` Nothing) sessionKey
-                then do
-                  mapM_ (endSessions p) sessionKey
-                  pure (errOc 401 "peer_revoked")
-                else do
                 let ctx =
                       Cap.VCtx
                         { Cap.vcLocal = peerLocal p
-                        , Cap.vcLocalHash = idIdentityHash (peerIdentity p)
                         , Cap.vcNow = t
-                        , Cap.vcRev = Cap.Rev revoked keyRevoked
+                        , Cap.vcRev = Cap.Rev revoked
                         }
                     authorized pendingRevoked = do
                       -- (The §1.4 address gate that used to sit here has moved ABOVE the
@@ -2065,7 +1876,7 @@ dispatch p conn env = do
                                     -- A capability whose chain holds but which is expired,
                                     -- not yet valid or revoked is refused here, after scope
                                     -- (S-6 capability_expired / capability_not_yet_valid;
-                                    -- L-18 capability_revoked; S-9 peer_revoked).
+                                    -- L-18 capability_revoked).
                                     Allow | Just code <- pendingRevoked -> pure (errOc 403 code)
                                     -- §6.5 (0.8.3.13): the handler grant is validated AFTER
                                     -- check_permission — so a caller check_permission refuses
@@ -2200,9 +2011,8 @@ createPeer :: ByteString -> SeedPolicy -> Bool -> IO Peer
 createPeer seed seedPolicy conformance = do
   identity <- either error pure (identityOfSeed seed)
   store <- Store.newStore
-  sessions <- newIORef []
   let localPeer = idPeerId identity
-      p = Peer identity store localPeer seedPolicy conformance sessions
+      p = Peer identity store localPeer seedPolicy conformance
   -- local identity entity in the store (root-granter resolution)
   Store.putEntity store (idPeerEntity identity)
   -- §9.5 type floor (render-from-model seam; minimal seed at S3, A-HS-009)

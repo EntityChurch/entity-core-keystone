@@ -30,10 +30,9 @@ let abs (p : Peer.t) rel = "/" ^ p.Peer.local_peer ^ "/" ^ rel
    (re-pointed 2026-10-11, F1: until then request read no policy entry at all). *)
 let no_policy (p : Peer.t) =
   let pre = abs p "system/capability/policy/" in
-  let n = String.length pre in
   List.iter
-    (fun (path, _) -> if String.length path > n && String.sub path 0 n = pre then Store.unbind p.Peer.store ~path)
-    (Store.all_bindings p.Peer.store)
+    (fun (seg, h, _) -> if h <> None then Store.unbind p.Peer.store ~path:(pre ^ seg))
+    (Store.listing p.Peer.store ~prefix:pre)
 let grants_at (p : Peer.t) pattern =
   match Store.get_at p.Peer.store ~path:(abs p ("system/capability/grants/" ^ pattern)) with
   | Some g -> ( match Model.field g "grants" with Some (Cbor.Array l) -> Some l | _ -> None)
@@ -628,10 +627,7 @@ let r_b ~check =
               [ (Cbor.Text "signers",
                  Cbor.Array (List.map (fun h -> Cbor.Bytes h)
                                [ l448.Model.hash; other.Identity.identity_hash; id3.Identity.identity_hash ]));
-                (Cbor.Text "threshold", Cbor.Uint 2L);
-                (* rev 6: `audience` names the ed448-filed member -- a signer, but not the
-                   local peer's system/peer, so M6 is still what refuses it. *)
-                (Cbor.Text "audience", Cbor.Bytes l448.Model.hash) ]);
+                (Cbor.Text "threshold", Cbor.Uint 2L) ]);
            (Cbor.Text "grantee", Cbor.Bytes local.Identity.identity_hash);
            (Cbor.Text "grants", Cbor.Array all_grants) ])
   in

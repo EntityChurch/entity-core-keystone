@@ -12,13 +12,18 @@
      D7 the key-revocation cache            D8 durable ingestion of carried material
    BUILT:
      B1 S-15 at register and configure      B2 the handshake mint takes the matched ttl_ms
-     B3 S-9 retention, one sentence         B4 revoked_by; marker expires_at = chain's earliest
+     B4 marker expires_at = chain's earliest
      B5 the leaf grantee matched by hash before resolution
      B6 a future-dated link is 403 capability_not_yet_valid
 
    Every row drives the real section 6.5 chain through [Peer.dispatch] on an ESTABLISHED
    connection unless it names a function. RED first: this file was run against the
-   revision-6 tree before any source changed (see run-s2.sh's floor note). *)
+   revision-6 tree before any source changed (see run-s2.sh's floor note).
+
+   REVISION 12 (2026-10-11) withdrew S-9, the marker's revoker field and the
+   multi-granter addressee: B3 (S-9 retention), D5 (the addressee as the only behaviour),
+   D6's system/peer/revocations/ verify-before-bind rows and D7 are DELETED; B4's revoker
+   rows are re-pointed to "names no revoker". test/m1_rev12.ml asserts the withdrawals. *)
 
 open Entitycore_codec
 open M1_rules
@@ -54,7 +59,6 @@ let wide = [ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ]
 let pd = (403, "permission_denied")
 let sea = (403, "scope_exceeds_authority")
 let revoked = (403, "capability_revoked")
-let pr401 = (401, "peer_revoked") and pr403 = (403, "peer_revoked")
 
 (* The entity a tree:put row writes, and the put itself (over the wire, as [by]). *)
 let put_params (e : Model.entity) = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "entity", Model.to_cbor e) ])
@@ -89,12 +93,6 @@ let auth ?(extra = []) (p : Peer.t) (who : Identity.t) =
     | None -> None
   in
   (status_code env, token)
-
-let rev_of (k : Identity.t) =
-  let r = Model.make ~typ:"system/peer/revocation" (Cbor.Map [ (Cbor.Text "peer", Cbor.Bytes (h k)); u64 "revoked_at" (now ()) ]) in
-  (r, Identity.sign_entity k r)
-
-let rev_path (p : Peer.t) k = abs p ("system/peer/revocations/" ^ Model.hex (h k))
 
 (* A source grep over src/: no file mentions [needle]. The enforcement point of a deletion
    (a removed mechanism that comes back by name reddens its row). *)
@@ -184,63 +182,7 @@ let d ~check =
   row ~check "D6 unregister by a token that does not cover that pattern -> 403 capability_denied"
     (wire p oc ~by:o ~uri:"system/handler" ~op:"unregister" ~params:Wire.empty_params
        ~target:("system/handler/system/capability/revocations/" ^ Model.hex l1.Model.hash) ~cap_h:narrow.Model.hash
-       [ narrow; narrows; l.Identity.peer_entity ]) denied;
-  (* D6 + S-10 at system/peer/revocations/: verify-before-bind is kept. *)
-  let w = Identity.of_seed (String.make 32 '\x95') in
-  let wrv, wrvs = rev_of w in
-  let junk = Model.make ~typ:"primitive/any" (Cbor.Map [ u64 "x" 1L ]) in
-  let wrel = "system/peer/revocations/" ^ Model.hex (h w) in
-  row ~check "D6 tree:put of an entity that is not W's verified revocation at W's revocations/ path -> 403 permission_denied"
-    (put wrel junk) pd;
-  let other = Identity.of_seed (String.make 32 '\x96') in
-  let forged = Identity.sign_entity other wrv in
-  row ~check "D6 W's revocation signed by ANOTHER key (signer != the revoked key) -> 403 permission_denied"
-    (put ~extra:[ forged; w.Identity.peer_entity; other.Identity.peer_entity ] wrel wrv) pd;
-  row ~check "D6 ANTECEDENT: W's own signed revocation at its path -> 200"
-    (put ~extra:[ wrvs; w.Identity.peer_entity ] wrel wrv) ok200;
-  row ~check "D6 ... W is revoked: authenticate -> 401 peer_revoked" (fst (auth p w)) pr401;
-  row ~check "D6 a covering token deletes W's bound revocation -> 200" (put wrel deletion) ok200;
-  row ~check "D6 ... and W authenticates again (what the token grants)" (fst (auth p w)) ok200;
-  (* D7: a key nothing here depends on -- its carried revocation is not kept anywhere. *)
-  let f = Identity.of_seed (String.make 32 '\x97') in
-  let frv, frvs = rev_of f in
-  ignore (wire p oc ~by:o ~cap_h:(String.make 33 '\001') [ frv; frvs; f.Identity.peer_entity ]);
-  row ~check "D7 F's revocation carried in O's (refused) request is not kept: F authenticates afterwards" (fst (auth p f)) ok200;
-  check "D7 ... and nothing is bound at F's revocations/ path" (at p (rev_path p f) = None)
-
-(* ── D5 -- the multi-granter `audience` is the only behaviour ────────────────── *)
-let d5 ~check =
-  let p = Peer.create ~seed:(String.make 32 '\x98') ~open_grants:false ~conformance:true () in
-  let l = p.Peer.identity in
-  let a, b, g = match ids '\x99' 3 with [ a; b; c ] -> (a, b, c) | _ -> assert false in
-  let peers = List.map (fun (i : Identity.t) -> i.Identity.peer_entity) [ l; a; b; g ] in
-  let gc = establish p g in
-  let root ?audience n signed =
-    let r =
-      Model.make ~typ:"system/capability/token"
-        (Cbor.Map
-           [ (Cbor.Text "granter",
-              Cbor.Map
-                ([ (Cbor.Text "signers", Cbor.Array (List.map (fun i -> Cbor.Bytes (h i)) [ l; a; b ]));
-                   (Cbor.Text "threshold", Cbor.Uint 2L) ]
-                 @ match audience with Some au -> [ (Cbor.Text "audience", au) ] | None -> []));
-             (Cbor.Text "grantee", Cbor.Bytes (h g)); (Cbor.Text "grants", Cbor.Array all_grants); u64 "created_at" n ])
-    in
-    (r, List.map (fun i -> Identity.sign_entity i r) signed)
-  in
-  let use ((r : Model.entity), s) = wire p gc ~by:g ~cap_h:r.Model.hash (peers @ (r :: s)) in
-  row ~check "D5 a root with NO audience (L and A signed) -> 403 capability_denied (no switch)" (use (root 1L [ l; a ])) denied;
-  row ~check "D5 revision 5's system/peer-id audience -> 403 capability_denied (no switch)"
-    (use (root ~audience:(Cbor.Text p.Peer.local_peer) 2L [ l; a ])) denied;
-  row ~check "D5 ANTECEDENT: audience = the local system/peer, L and A signed -> 200" (use (root ~audience:(Cbor.Bytes (h l)) 3L [ l; a ])) ok200;
-  let mg = List.assoc_opt "system/capability/multi-granter" Type_defs_data.core_types in
-  check "D5 the type registry's system/capability/multi-granter carries audience: {type_ref: system/hash}, required"
-    (match Option.bind mg (fun d -> Model.map_get d "fields") with
-     | Some fields -> (
-         match Model.map_get fields "audience" with
-         | Some au -> Model.map_get au "type_ref" = Some (Cbor.Text "system/hash") && Model.map_get au "optional" = None
-         | None -> false)
-     | None -> false)
+       [ narrow; narrows; l.Identity.peer_entity ]) denied
 
 (* ── D8 -- carriage persists nothing; every reader resolves through the request's view ── *)
 let d8 ~check =
@@ -404,79 +346,7 @@ let b2 ~check =
   Store.unbind p.Peer.store ~path:(base ^ "default");
   check "B2 no entry matched (the floor alone) -> no expires_at (no forced floor expiry)" (life k1 = `None)
 
-(* ── B3 -- S-9 retention ─────────────────────────────────────────────────────── *)
-let b3 ~check =
-  let p = Peer.create ~seed:(String.make 32 '\xa8') ~open_grants:true ~conformance:true () in
-  let l = p.Peer.identity in
-  let lp = p.Peer.local_peer in
-  let k = Identity.of_seed (String.make 32 '\xa9') in
-  let krv, krvs = rev_of k in
-  let carried = [ krv; krvs; k.Identity.peer_entity ] in
-  row ~check "B3 authenticate carrying the key's own verified revocation -> 401 peer_revoked" (fst (auth ~extra:carried p k)) pr401;
-  row ~check "B3 ... not kept (nothing here depends on K): K authenticates without it" (fst (auth p k)) ok200;
-  let kc = establish p k in
-  let own, owns = Peer.mint_token p ~grantee_hash:(h k) ~grants:wide () in
-  row ~check "B3 a request K authors carrying K's revocation -> 403 peer_revoked"
-    (wire p kc ~by:k ~cap_h:own.Model.hash ([ own; owns; l.Identity.peer_entity ] @ carried)) pr403;
-  (* F2 (2026-10-11): K's live session is a dependency, so carrying it bound it. *)
-  row ~check "B3 ... K had a live session here, so it was BOUND: the next request without it -> 403 peer_revoked"
-    (wire p kc ~by:k ~cap_h:own.Model.hash [ own; owns; l.Identity.peer_entity ]) pr403;
-  (* The carried-chain rows use G, a granter with no session here (F2). *)
-  let g = Identity.of_seed (String.make 32 '\xb7') in
-  let grv, grvs = rev_of g in
-  let c = Identity.of_seed (String.make 32 '\xaa') in
-  let cc = establish p c in
-  let root, rs = tok l (h g) in
-  let leaf, ls = tok ~parent:root g (h c) in
-  let chain = [ root; rs; leaf; ls; l.Identity.peer_entity; g.Identity.peer_entity ] in
-  row ~check "B3 a carried chain with a link G granted, carrying G's revocation -> 403 capability_revoked"
-    (wire p cc ~by:c ~cap_h:leaf.Model.hash (chain @ [ grv; grvs ])) revoked;
-  check "B3 ... a chain that is CARRIED (not stored) does not persist the revocation" (at p (rev_path p g) = None);
-  row ~check "B3 ... and the same chain without it is served" (wire p cc ~by:c ~cap_h:leaf.Model.hash chain) ok200;
-  let o = Identity.of_seed (String.make 32 '\xab') in
-  let oc = establish p o in
-  let ocap, ocaps = Peer.mint_token p ~grantee_hash:(h o) ~grants:wide () in
-  let o_send extra = wire p oc ~by:o ~cap_h:ocap.Model.hash ([ ocap; ocaps; l.Identity.peer_entity ] @ extra) in
-  (* persisted while something here depends on the key *)
-  let pk = Identity.of_seed (String.make 32 '\xac') in
-  Store.bind p.Peer.store ~path:(abs p ("system/capability/policy/" ^ pk.Identity.peer_id))
-    (Model.make ~typ:"system/capability/policy-entry" (Cbor.Map [ (Cbor.Text "peer_pattern", Cbor.Text pk.Identity.peer_id); (Cbor.Text "grants", Cbor.Array []) ]));
-  let pconn = establish p pk in
-  let pclosed = ref false in
-  pconn.Peer.close_session <- Some (fun () -> pclosed := true);
-  let prv, prvs = rev_of pk in
-  ignore (o_send [ prv; prvs; pk.Identity.peer_entity ]);
-  check "B3 a key named in a policy entry: its revocation is BOUND" (match at p (rev_path p pk) with Some e -> e.Model.hash = prv.Model.hash | None -> false);
-  check "B3 ... and the key's live session ended when it was bound" !pclosed;
-  row ~check "B3 ... and the key is refused thereafter" (fst (auth p pk)) pr401;
-  let dk = Identity.of_seed (String.make 32 '\xad') in
-  Store.bind p.Peer.store ~path:(abs p ("system/peer/deny/" ^ Model.hex (h dk)))
-    (Model.make ~typ:"system/peer/deny" (Cbor.Map [ (Cbor.Text "peer", Cbor.Bytes (h dk)); u64 "before" 1L ]));
-  let drv, drvs = rev_of dk in
-  ignore (o_send [ drv; drvs; dk.Identity.peer_entity ]);
-  check "B3 a key named in a deny entry: its revocation is BOUND" (at p (rev_path p dk) <> None);
-  let sk = Identity.of_seed (String.make 32 '\xae') in
-  let st = Model.make ~typ:"test/r11-stmt" (Cbor.Map [ u64 "n" 1L ]) in
-  Store.put_entity p.Peer.store sk.Identity.peer_entity;
-  Store.bind p.Peer.store ~path:("/" ^ sk.Identity.peer_id ^ "/system/signature/" ^ Model.hex st.Model.hash) (Identity.sign_entity sk st);
-  let srv, srvs = rev_of sk in
-  ignore (o_send [ srv; srvs; sk.Identity.peer_entity ]);
-  check "B3 a key with a bound statement it signed: its revocation is BOUND" (at p (rev_path p sk) <> None);
-  let tk = Identity.of_seed (String.make 32 '\xaf') in
-  let stored, _ = Peer.mint_token p ~grantee_hash:(h tk) ~grants:all_grants () in
-  Store.bind p.Peer.store ~path:(abs p "system/capability/grants/app/tk") stored;
-  let trv, trvs = rev_of tk in
-  ignore (o_send [ trv; trvs; tk.Identity.peer_entity ]);
-  check "B3 a key named by a STORED chain: its revocation is BOUND" (at p (rev_path p tk) <> None);
-  let ck = Identity.of_seed (String.make 32 '\xb0') in
-  let ct, _ = Peer.mint_token p ~grantee_hash:(h ck) ~grants:all_grants () in
-  Store.put_entity p.Peer.store ct;
-  let crv, crvs = rev_of ck in
-  ignore (o_send [ crv; crvs; ck.Identity.peer_entity ]);
-  check "B3 a key whose link is only in the CONTENT STORE (not bound): not kept" (at p (rev_path p ck) = None);
-  ignore lp
-
-(* ── B4 -- revoked_by, and the marker's expires_at ────────────────────────────── *)
+(* ── B4 -- the marker's expires_at (and, revision 12, no revoker) ─────────────────── *)
 let b4 ~check =
   let p = Peer.create ~seed:(String.make 32 '\xb1') ~open_grants:false ~conformance:true () in
   let l = p.Peer.identity in
@@ -493,11 +363,11 @@ let b4 ~check =
   let rv token_h inc_l = send p oc ~by:o ~cap_h:cov.Model.hash ~token_h (cov :: covs :: inc_l) in
   let mk th key = Option.bind (at p (marker_path p th)) (fun e -> Model.field e key) in
   row ~check "B4 ANTECEDENT: O (revoke token) revokes l2, the whole chain carried" (rv l2.Model.hash (peers @ [ root; rs; l1; s1; l2; s2 ])) ok200;
-  check "B4 the marker records revoked_by = O's system/peer" (mk l2.Model.hash "revoked_by" = Some (Cbor.Bytes (h o)));
+  check "B4 the marker names no revoker (rev 12 X2)" (match at p (marker_path p l2.Model.hash) with Some m -> no_revoker m | None -> false);
   check "B4 its expires_at is the EARLIEST on the chain (the root's e1)" (mk l2.Model.hash "expires_at" = Some (Cbor.Uint e1));
   row ~check "B4 ANTECEDENT: O revokes l1 carrying l1 but NOT its parent" (rv l1.Model.hash (peers @ [ l1; s1 ])) ok200;
   check "B4 a target whose chain does not resolve here -> no expires_at (permanent)" (mk l1.Model.hash "expires_at" = None);
-  check "B4 ... and it still records revoked_by" (mk l1.Model.hash "revoked_by" = Some (Cbor.Bytes (h o)));
+  check "B4 ... and it names no revoker either" (match at p (marker_path p l1.Model.hash) with Some m -> no_revoker m | None -> false);
   row ~check "B4 ANTECEDENT: O revokes a hash that resolves nowhere" (rv (String.make 1 '\x00' ^ String.make 32 '\x4b') []) ok200;
   check "B4 ... a marker with no expires_at" (match at p (marker_path p (String.make 1 '\x00' ^ String.make 32 '\x4b')) with Some m -> Model.field m "expires_at" = None | None -> false);
   check "B4 no marker carries charged_to" (mk l2.Model.hash "charged_to" = None && mk l1.Model.hash "charged_to" = None)
@@ -545,4 +415,4 @@ let guard ~check name f = try f ~check with e -> check (name ^ " raised " ^ Prin
 
 let rev11 ~check =
   List.iter (fun (n, f) -> guard ~check n f)
-    [ ("D", d); ("D5", d5); ("D8", d8); ("B1", b1); ("B2", b2); ("B3", b3); ("B4", b4); ("B5", b5); ("B6", b6) ]
+    [ ("D", d); ("D8", d8); ("B1", b1); ("B2", b2); ("B4", b4); ("B5", b5); ("B6", b6) ]

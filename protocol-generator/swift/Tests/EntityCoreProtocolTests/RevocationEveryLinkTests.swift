@@ -127,9 +127,10 @@ final class RevocationEveryLinkTests: XCTestCase {
             return XCTFail("ANTECEDENT: revoke must bind a marker")
         }
         let marker = await c.peer.store.getAt(path: path)
-        XCTAssertEqual(marker?.data.bytesAt("revoked_by"), local.identityHash,
-                       "the marker records who revoked")
-        // A second revoke never overwrites the marker.
+        XCTAssertEqual(marker?.data.bytesAt("token"), c.l1.hash, "the marker names its token")
+        // A second revoke never overwrites the marker. (Rev 12 removed `revoked_by`, which
+        // made the two markers differ; a later `revoked_at` does now.)
+        try await Task.sleep(nanoseconds: 5_000_000)
         try await revoke(c, by: x, c.l1)
         let after = await c.peer.store.hashAt(path: path)
         XCTAssertEqual(after, before, "a second revoke must not overwrite the marker")

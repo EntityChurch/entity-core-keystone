@@ -9,9 +9,8 @@
          ("step 3 only enforces bounds that exist"); an EMPTY entry refuses every
          non-empty request; the entry's `ttl_ms` is a MIN_DEFINED term of the minted
          expires_at.
-   F2 -- S-9 retention gains its fourth dependency: A LIVE SESSION with the key. A
-         verified self-revocation carried in ANY envelope (another peer's included) for
-         a key with a live session here is BOUND, and binding ends that key's sessions.
+   F2 -- (DELETED 2026-10-11: revision 12 withdraws S-9, so a live session is a
+         dependency of nothing; test/m1_rev12.ml asserts the withdrawal.)
 
    Every row drives [Peer.dispatch] on an ESTABLISHED connection. RED first: run against
    the tree before any source changed (see run-s2.sh's floor note). *)
@@ -138,36 +137,5 @@ let f1 ~check =
   put_entry chex (entry chex [ tget; tput ]);
   row ~check "F1 entry {get, put} wider than the caller's cap {request, get}: request tree:put" (st (request p cc ~by:c ~cap:narrow [ tput ])) sea
 
-(* ── F2 -- a live session is a dependency (S-9 retention) ──────────────────────── *)
-let f2 ~check =
-  let p = Peer.create ~seed:(String.make 32 '\xc3') ~open_grants:true ~conformance:true () in
-  let l = p.Peer.identity in
-  let k = Identity.of_seed (String.make 32 '\xc4') in
-  let kc = establish p k in
-  let kclosed = ref false in
-  kc.Peer.close_session <- Some (fun () -> kclosed := true);
-  let kcap, kcaps = Peer.mint_token p ~grantee_hash:(h k) ~grants:M1_rev11.wide () in
-  let k_send () = M1_rev11.wire p kc ~by:k ~cap_h:kcap.Model.hash [ kcap; kcaps; l.Identity.peer_entity ] in
-  row ~check "F2 ANTECEDENT: K (live session here) is served" (k_send ()) ok200;
-  let o = Identity.of_seed (String.make 32 '\xc5') in
-  let oc = establish p o in
-  let ocap, ocaps = Peer.mint_token p ~grantee_hash:(h o) ~grants:M1_rev11.wide () in
-  let o_send extra = M1_rev11.wire p oc ~by:o ~cap_h:ocap.Model.hash ([ ocap; ocaps; l.Identity.peer_entity ] @ extra) in
-  let krv, krvs = M1_rev11.rev_of k in
-  row ~check "F2 O's request carrying K's self-revocation is served (it is not O's)" (o_send [ krv; krvs; k.Identity.peer_entity ]) ok200;
-  check "F2 K has a live session here: its revocation is BOUND"
-    (match at p (M1_rev11.rev_path p k) with Some e -> e.Model.hash = krv.Model.hash | None -> false);
-  check "F2 ... and K's live session ended when it was bound" !kclosed;
-  row ~check "F2 ... K's next request on its session is refused" (k_send ()) M1_rev11.pr403;
-  row ~check "F2 ... K's next authenticate" (fst (M1_rev11.auth p k)) M1_rev11.pr401;
-  (* A key whose session has CLOSED (the transport's session_closed) has no live session. *)
-  let j = Identity.of_seed (String.make 32 '\xc6') in
-  let jc = establish p j in
-  Peer.session_closed p jc;
-  let jrv, jrvs = M1_rev11.rev_of j in
-  row ~check "F2 ANTECEDENT: O carries J's revocation (J's session closed)" (o_send [ jrv; jrvs; j.Identity.peer_entity ]) ok200;
-  check "F2 a key whose session CLOSED (nothing else depends on it): not kept" (at p (M1_rev11.rev_path p j) = None);
-  row ~check "F2 ... J authenticates again without it" (fst (M1_rev11.auth p j)) ok200
-
 let fix11 ~check =
-  List.iter (fun (n, f) -> M1_rev11.guard ~check n f) [ ("F1", f1); ("F2", f2) ]
+  List.iter (fun (n, f) -> M1_rev11.guard ~check n f) [ ("F1", f1) ]
