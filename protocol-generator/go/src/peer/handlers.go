@@ -1185,10 +1185,19 @@ func (h handlersHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 // BEFORE (until 2026-11-03): a raw prefix test on the target as sent, so the absolute and
 // URI spellings of the local path answered 400 invalid_resource (go 06dc70d's C DRAFT 10
 // register row is the first to send the absolute form).
+// §6.2's cardinality, from the effective list: zero → path_required, more than one →
+// ambiguous_resource, a single pattern → malformed_resource. BEFORE (until 2026-11-05):
+// zero and many both answered ambiguous_resource, and a pattern target installed at 200
+// (go b66e7eb's register_cardinality rows, which sit outside --profile core).
 func registerPattern(localPeer string, exec Entity) (string, outcome, bool) {
 	eff, hasResource := effectiveTargets(localPeer, exec)
-	if !hasResource || len(eff) != 1 {
+	switch {
+	case !hasResource, len(eff) == 0:
+		return "", errOutcome(400, "path_required", "register/unregister require a resource target"), false
+	case len(eff) > 1:
 		return "", errOutcome(400, "ambiguous_resource", "register/unregister require exactly one resource target"), false
+	case isPatternPath(eff[0]):
+		return "", errOutcome(400, "malformed_resource", eff[0]), false
 	}
 	prefix := "/" + localPeer + "/system/handler/"
 	target, ok := canonicalize(localPeer, eff[0]) // survivors are normalized, not canonical (as in put)

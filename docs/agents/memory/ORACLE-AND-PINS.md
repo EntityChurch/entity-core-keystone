@@ -564,20 +564,23 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   "not compiled in" would have sent us to rebuild a correct oracle. **Enforcement: the AGENTS.md
   recipe is unanchored (`strings … | grep <vector_name>`); keep it so, and use `grep -o` to count.**
 
-- **THE ORACLE'S PROFILE CAN FILE A NEWLY-CORE AXIS AS AN EXTENSION, AND A CORE CENSUS THEN NEVER ASKS IT**
-  (2026-10-13, the 0.8.3.26 session pin). At 0.8.3.26 the session is core (§4.0: *"There is no plaintext mode"*),
-  but go's validator still lists `session` and `session_layer` outside `--profile core`, as it did while the session
-  was a proposal. A `--profile core -session` census connects through the session, so it *exercises* it, yet it
-  runs none of the 27 `session_layer` checks: they appear as one SKIP placeholder, auto-allowlisted, and the Summary
-  reads like coverage. **Naming the category does not help under core** — `-profile core -category session_layer`
-  still answers *"outside --profile core"*; it takes `-profile full -category session_layer`, read for that
-  category's rows only. That run found a real lean defect (a request before the other end's CLOSE answered `503`)
-  that the pinned census could not see. **Mechanism:** the profile is the oracle's classification, frozen at the
-  revision it was written for; a fold that moves an axis into core does not move it in the oracle. **Do:** after any
-  fold, list each category the fold made normative and check its profile placement before trusting a core census;
-  run misplaced ones by name under `full` and record them beside the row (matrix footnote ¹⁵ does). **Enforcement
-  point: none yet** — routed to go (our `ROUTING-2026-10-13-a-…` §3 item 5) so the placement is fixed at the source.
-
+- **RATIFIED (second occurrence, 2026-11-05, different shape) — A CORE `[MUST]` FILED IN A CATEGORY OUTSIDE
+  `--profile core` IS ASKED BY NO CORE CENSUS, AND EVERY SEAT'S `0F` IS SILENT ON IT.** *First (2026-10-13,
+  0.8.3.26):* the session became core by a fold, and go's validator kept `session`/`session_layer` outside core;
+  `-profile full -category session_layer` found a lean defect the pinned census could not see. *Second (K-C-19, go
+  `b66e7eb`):* nothing moved by a fold. **§9.0's own enumeration omits `resource_effective`** while §11 names its
+  vector `CORE-RESOURCE-EFFECTIVE-1` core, go's map matches §9.0 exactly (so its drift test passes), and go filed two
+  new §6.2 `register` rows there. All five M1 peers failed both (a pattern target installed at `200`) while reading
+  `942 · 0F` (F207). **Mechanism:** the profile is a classification, and nobody re-asks it when a check is ADDED to a
+  category; the oracle can be right against the text and the text wrong against itself. **Naming the category does
+  not help under core** — `-profile core -category X` still answers *"outside --profile core"* for a non-core X; it
+  takes `-profile full -category X`, read for that category's rows only. **Do, at every re-pin:** attribute each
+  added check BY CATEGORY against `coreProfileCategories`; for every added check in a non-core category whose
+  `Declare` text cites `ENTITY-CORE-PROTOCOL` (or a core `§`), run that category by name under `full` on M1 and
+  record what it shows beside the row (the 11-05 re-pin note in `tools/oracle-pin.env` is the worked example).
+  **Enforcement point: that re-pin step, manual.** ⬜ **An automated gate is OWED:** a `-profile full` run against
+  the reference peer at candidate time, flagging any check outside `coreProfileCategories` whose description cites
+  core. Routed upstream both times (ours `ROUTING-2026-10-13-a-…` §3 item 5; F207 / A-K45-2 / G-K45-1).
 - **READ A PROBE'S `ref` COLUMN ONLY AFTER THE RE-PIN, AND RETIRE THE OLD DIGESTS AT EVERY RE-PIN (2026-10-18).**
   `tools/amend-probe/` starts go's reference peer from `output/s4-oracles/`, the PINNED build. An early run before
   the `ac298cd` re-pin compared M1 against the previous cut, so D-9's `deliver_token` row and the authored `d7` rows

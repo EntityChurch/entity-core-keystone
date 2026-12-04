@@ -2098,10 +2098,16 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
 pattern. A target in another peer's namespace installs nothing here.
 BEFORE (until 2026-11-03): a raw `system/handler/` prefix test on `resource.targets[0]` as sent,
 so the absolute and URI spellings of the local path answered 400 invalid_resource (go 06dc70d's
-C DRAFT 10 register row is the first to send the absolute form). -/
+C DRAFT 10 register row is the first to send the absolute form).
+§6.2's cardinality, from the effective list: zero → 400 path_required, more than one → 400
+ambiguous_resource, a single pattern target → 400 malformed_resource. BEFORE (until 2026-11-05):
+zero and many both answered ambiguous_resource and a pattern target installed at 200 (go
+b66e7eb's register_cardinality rows, outside --profile core). -/
 def registerPattern (localPeer : String) (exec : Entity) : Except Outcome String :=
   match EntityCore.Capability.effectiveTargets localPeer exec with
+  | ([], _) | (_, false) => .error (err 400 "path_required" (some "register/unregister require a resource target"))
   | ([target0], _) =>
+    if isPatternPath target0 then .error (err 400 "malformed_resource" (some target0)) else
     -- survivors are normalized, not canonical (as in `treePut`); `canonicalizePath`
     -- normalizes (D-15) and roots a peer-relative target at the local peer.
     let target := EntityCore.Capability.canonicalizePath localPeer target0

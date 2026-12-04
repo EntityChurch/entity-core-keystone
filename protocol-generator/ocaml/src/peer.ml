@@ -1927,10 +1927,12 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
    (§6.2: "read as `effective_targets(EXECUTE.resource, local_peer_id)[0]`", and "never
    from `EXECUTE.resource.targets[0]`"), canonicalized, so `system/handler/x`,
    `/{local}/system/handler/x` and `entity://{local}/system/handler/x` name one pattern. A
-   target in another peer's namespace installs nothing here. Exactly one effective target
-   is required -- else 400 ambiguous_resource, for zero as for many (unchanged here; §6.2
-   names zero 400 path_required and a single pattern target 400 malformed_resource, which
-   this function does not yet distinguish -- left for a sweep, not decided in K-C-15).
+   target in another peer's namespace installs nothing here. §6.2's cardinality, from the
+   effective list: zero -> 400 path_required, more than one -> 400 ambiguous_resource, a
+   single pattern target -> 400 malformed_resource. BEFORE (until 2026-11-05): zero and many
+   both answered ambiguous_resource and a pattern target installed at 200 (go b66e7eb's
+   register_cardinality rows, which run outside --profile core).
+   PLANT P6: back to one [| _ -> ambiguous_resource] arm -> test/m1_kc15.ml "KC19" rows red.
    BEFORE (until 2026-11-03): a raw `system/handler/` prefix test on targets[0] as sent,
    so the absolute and URI spellings of the local path answered 400 invalid_resource, and
    a caller-excluded first target was still read (go 06dc70d's C DRAFT 10 register row is
@@ -1938,6 +1940,8 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
    PLANT P5: back to the raw prefix test -> test/m1_kc15.ml "KC15 PATTERN" rows red. *)
 let register_pattern ~(local_peer : string) (exec : Model.entity) : (string, outcome) result =
   match Capability.effective_targets ~local_peer exec with
+  | [], _ | _, false -> Error (err 400 "path_required" ~message:"register/unregister require a resource target")
+  | [ target ], true when is_pattern_path target -> Error (err 400 "malformed_resource" ~message:target)
   | [ target ], true ->
       let prefix = "/" ^ local_peer ^ "/system/handler/" in
       let target = Capability.canonicalize ~local_peer target in

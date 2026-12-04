@@ -2122,8 +2122,16 @@ isFloorIdentity kvs signer =
 -- as sent, so the absolute and URI spellings of the local path answered 400
 -- invalid_resource (go 06dc70d's C DRAFT 10 register row is the first to send the
 -- absolute form), and a second target was silently ignored.
+--
+-- §6.2's cardinality, from the effective list: zero → 400 path_required, more than one →
+-- 400 ambiguous_resource, a single pattern target → 400 malformed_resource. BEFORE (until
+-- 2026-11-05): zero and many both answered ambiguous_resource and a pattern target
+-- installed at 200 (go b66e7eb's register_cardinality rows, outside --profile core).
 registerPattern :: Text -> Entity -> Either Outcome Text
 registerPattern localPeer exec = case Cap.effectiveTargets localPeer exec of
+  (_, False) -> Left (errMsg 400 "path_required" "register/unregister require a resource target")
+  ([], _) -> Left (errMsg 400 "path_required" "register/unregister require a resource target")
+  ([target], True) | isPatternPath target -> Left (errMsg 400 "malformed_resource" target)
   ([target], True) ->
     -- survivors are normalized, not canonical (as in 'treePut')
     let prefix = "/" <> localPeer <> "/system/handler/"

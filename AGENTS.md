@@ -171,8 +171,8 @@ Two conformance **oracles** are ground truth (built from `entity-core-go`, see B
   RAN`, the JSON files them under `skipped`. **Grep any census JSON for `budget_exhausted`
   before trusting its summary**; a starved run is an incomplete measurement and its P/W/F/S is a
   floor. Record the budget alongside the breakdown. To surface a starved category, prefer
-  `-category <name>` — but note that **naming a category OVERRIDES the `--profile core`
-  carve-out**, so read such a run for the one check you are chasing, never for its Summary line.
+  `-category <name>`: in a core category it runs the extension checks core skips, and a NON-core
+  one needs `-profile full`. Read it for the one check you chase, never its Summary line.
 - **One census at a time.** Two concurrent runs share `output/scratch/`, ports and the host
   budget, and the loser's failures read as peer defects. `CONCURRENCY` is a knob on the census
   itself and its default is 1 for exactly this race.

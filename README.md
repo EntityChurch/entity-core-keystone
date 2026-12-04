@@ -234,7 +234,7 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
-942-check set `1634746f…`, against the oracle's spec snapshot `v0.8.3.29` plus proposed amendments to it that M1 also implements (2026-11-03, with the session in the core
+942-check set `1634746f…`, against the oracle's spec snapshot `v0.8.3.29` plus proposed amendments to it that M1 also implements (re-measured 2026-11-05, with the session in the core
 profile; the then-current 939-check set `1d8f974a…` held from 2026-11-01, the 928-check set `3eba062a…` held from 2026-10-26, the 912-check set `23552437…` held from 2026-10-21, the 911-check set `96437c8d…` held from 2026-10-20, the 905-check set `cfc73bc1…` held from 2026-10-18, the 900-check set `eb9585af…` held earlier that day, the 889-check set `c8214dbe…` held from 2026-10-17, the 881-check set `d2237b05…` held from 2026-10-16, the 862-check set `f216c639…` held from 2026-10-15, the 856-check set `efd636b8…` held from 2026-10-13, the 828-check set `95578d3d…` held earlier that day, and the 798-check set `8c590c56…` against `v0.8.3.23` held from 2026-10-05), and the other
 41 at the retired 778-check set `7aa6f3de…`, against `v0.8.2.11` (2026-09-08). Every row is a fresh
 measurement at the pin it names, and no row is compared across the two:

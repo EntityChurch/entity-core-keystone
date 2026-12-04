@@ -21,6 +21,7 @@ package peer
 //                                                                     TestKC15ConfigureRetentionEnds (held after the write)
 //   P3 treeHandler.put admits after the precondition (the old order) → TestKC15PutAdmissionBeforePrecondition
 //   P4 treeHandler.put admits before the path check                → TestKC15PutPathBeforeAdmission
+//   P6 registerPattern answers one ambiguous_resource for 0 and >1, no pattern arm → TestKC19RegisterCardinality
 
 import (
 	"testing"
@@ -186,5 +187,33 @@ func TestKC15RegisterPatternIsTheEffectiveTarget(t *testing.T) {
 	other, _ := MakeIdentity(fixedSeed(0xE8))
 	if o := reg("/" + other.PeerID() + "/system/handler/app/kc15d"); o.status == 200 {
 		t.Error("a target in another peer's namespace installed a handler here")
+	}
+}
+
+// §6.2: "zero — an absent or empty resource, or one target the caller excluded — with 400
+// path_required, and a single pattern target with 400 malformed_resource". Found by go
+// b66e7eb's register_cardinality rows, run outside --profile core (2026-11-05): zero answered
+// ambiguous_resource, and a pattern target installed at 200.
+// PLANT P6: registerPattern back to one `len(eff) != 1 → ambiguous_resource` arm, no pattern arm.
+func TestKC19RegisterCardinality(t *testing.T) {
+	c, _ := kc15Chains(t)
+	p := c.f.p
+	send := func(op string, res cbor.Value) outcome {
+		exec := MakeExecute("kc19", "/"+p.localPeer+"/system/handler", op,
+			mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(
+				cbor.Entry("name", cbor.Text("h")),
+				cbor.Entry("operations", cbor.NewMap(cbor.Entry("run", emptyMap()))),
+			)))), withAuthor(c.z.IdentityHash()), withCapability(c.l2.Hash), withResource(res))
+		return r4Run(p, exec, c.inc, c.z)
+	}
+	excl := "system/handler/app/kc19x"
+	selfExcluded := cbor.NewMap(cbor.Entry("targets", strList(excl)), cbor.Entry("exclude", strList(excl)))
+	for _, op := range []string{"register", "unregister"} {
+		r4Expect(t, send(op, selfExcluded), 400, "path_required", op+" targets:[P] exclude:[P]")
+		r4Expect(t, send(op, ResourceTarget("system/handler/app/kc19a", "system/handler/app/kc19b")), 400, "ambiguous_resource", op+" two targets")
+		r4Expect(t, send(op, ResourceTarget("system/handler/app/kc19-*")), 400, "malformed_resource", op+" a pattern target")
+	}
+	if _, ok := p.store.GetAt("/" + p.localPeer + "/system/handler/app/kc19-*"); ok {
+		t.Error("a pattern target installed a handler")
 	}
 }

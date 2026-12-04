@@ -295,16 +295,21 @@ extension Peer {
     /// (as `put` does), so `system/handler/x`, `/{local}/system/handler/x` and
     /// `entity://{local}/system/handler/x` name one pattern `x`. A target in another peer's
     /// namespace, or outside `system/handler/`, installs nothing here: 400 invalid_resource.
-    /// Exactly one effective target, else 400 ambiguous_resource (unchanged).
+    /// §6.2's cardinality, from the effective list: zero → 400 path_required, more than one →
+    /// 400 ambiguous_resource, a single pattern target → 400 malformed_resource. BEFORE (until
+    /// 2026-11-05): zero and many both answered ambiguous_resource and a pattern target
+    /// installed at 200 (go b66e7eb's register_cardinality rows, outside --profile core).
     ///
     /// BEFORE (until 2026-11-03): `patternFromHandlerResource` took `resource.targets[0]` as sent
     /// — never the effective list — and cut it after the first `system/handler/` it found
     /// anywhere, so `/{other}/system/handler/x` installed `x` HERE, and a target with no
     /// `system/handler/` segment was installed as a pattern verbatim.
     func handlerPattern(_ execute: Entity) -> HandlerPatternDerivation {
-        guard let eff = Capability.effectiveTargets(execute, localPeerID: localPeerID), eff.count == 1 else {
-            return .refused(400, "ambiguous_resource")
+        guard let eff = Capability.effectiveTargets(execute, localPeerID: localPeerID), !eff.isEmpty else {
+            return .refused(400, "path_required")
         }
+        guard eff.count == 1 else { return .refused(400, "ambiguous_resource") }
+        if isPatternPath(eff[0]) { return .refused(400, "malformed_resource") }
         let prefix = "/" + localPeerID + "/system/handler/"
         let target = Capability.canonicalize(eff[0], frame: localPeerID)
         guard target.hasPrefix(prefix), target.count > prefix.count else {
