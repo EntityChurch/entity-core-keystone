@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The @tls13@ channel binding (spike: post-0.8.3.26 proposal §4.2, as fixed by
--- @research/stewardship/SPIKE-2026-10-13-tls13-binding-what-the-spike-builds.md@).
+-- the 2026-10-13 tls13 spike note in the stewardship log).
 --
 -- TLS 1.3 from the @tls@ package, configured to the spike's table and nothing else:
 --

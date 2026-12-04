@@ -116,8 +116,8 @@ func TestK2ResponderRefusesOtherDeclarations(t *testing.T) {
 }
 
 // §3a, every binding: every response the peer sends names the request it answers and
-// carries the responder's signature over its root; §4.11's uncorrelated refusal is
-// signed and has no `request`.
+// carries the responder's signature over its root, a pre-admission refusal included
+// (F117: by the refused root's hash).
 func TestEveryResponseIsSignedAndNamesItsRequest(t *testing.T) {
 	for _, ch := range threeChannels {
 		p, ln := sessPeerOn(t, ch, 0x72)
@@ -150,9 +150,12 @@ func TestEveryResponseIsSignedAndNamesItsRequest(t *testing.T) {
 		f = frameOf(t, bad)
 		_, _ = w.Write(append(lenPrefix(f), f...))
 		check("a 401 refusal", readEnvOn(t, w), bad.Root.Hash)
-		odd := frameOf(t, NewEnvelope(mustEntity("primitive/any", cbor.NewMap(cbor.Entry("request_id", cbor.Text("r3"))))))
+		// F117 (carried DRAFT 4 §3a): a third root type is a hashed entity, so its
+		// refusal names that hash (DRAFT 3 named none).
+		oddRoot := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("request_id", cbor.Text("r3"))))
+		odd := frameOf(t, NewEnvelope(oddRoot))
 		_, _ = w.Write(append(lenPrefix(odd), odd...))
-		check("a root that is no EXECUTE (uncorrelated)", readEnvOn(t, w), nil)
+		check("a root that is no EXECUTE", readEnvOn(t, w), oddRoot.Hash)
 		_ = w.Close()
 		ln.Close()
 	}

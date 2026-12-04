@@ -68,3 +68,17 @@ func TestClientRequestIDsAreDistinctUnderConcurrency(t *testing.T) {
 		t.Fatalf("%d distinct request_ids from %d allocations — two concurrent Executes shared one", len(seen), goroutines*each)
 	}
 }
+
+// F108 (carried DRAFT 4 §4.2a): a resend is a new request, so ids never repeat across
+// connections. Both allocators were counters that restarted with each connection: the
+// first request on every connection was req-1 (client) or out-1 (peer outbound), and a
+// resend after a reconnect was byte-identical over ecs and tls13. PLANT C3: put back
+// either counter.
+func TestResendOnANewConnectionIsANewRequestID(t *testing.T) {
+	if a, b := (&ClientConnection{}).nextRequestID(), (&ClientConnection{}).nextRequestID(); a == b {
+		t.Errorf("client: two connections' first request_id is %q both times", a)
+	}
+	if a, b := (&conn{}).nextOutRequestID(), (&conn{}).nextOutRequestID(); a == b {
+		t.Errorf("peer outbound: two connections' first request_id is %q both times", a)
+	}
+}

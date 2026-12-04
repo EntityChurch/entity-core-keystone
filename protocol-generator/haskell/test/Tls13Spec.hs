@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Spike (branch spike/tls13): the @tls13@ channel binding and K-1, as fixed by
--- @research/stewardship/SPIKE-2026-10-13-tls13-binding-what-the-spike-builds.md@ §6.
+-- the 2026-10-13 tls13 spike note in the stewardship log, §6.
 --
 --   * K-1 — @channel@ in the session proof: a proof made for one binding fails on
 --     the other, at the responder (401 authentication_failed) and at the initiator

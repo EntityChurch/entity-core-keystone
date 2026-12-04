@@ -156,7 +156,33 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        authentication_failed in place).
 #  279 = re-pin at go 03e8b27: + TestC10PresentedMintedUnderIsRefused, TestK1K2Responder,
 #        TestK1K2Initiator, TestK1K2Emitted (278 before c10; 274 the session floor).
-FLOOR="${GO_TEST_FLOOR:-279}"
+#  288 = SPIKE tls13 (branch spike/tls13, carried onto dev by K-29-1; 275 at its base — the floor was one
+#        behind): + eight in internal/session/tls13_test.go (the binding: loopback and
+#        exporter, close order, hybrid group only, ALPN, no resumption, close_notify
+#        without CLOSE is truncated, malformed messages, address naming) and five in
+#        peer/channel_binding_test.go (both-binding loopback, K-1 at the responder and
+#        at the initiator, truncation at the peer, one binding per listener).
+#  300 = SPIKE plain (branch spike/plain, carried onto dev by K-29-1): + five in internal/session/plain_test.go
+#        (loopback, binding value and messages; refusals close with no byte; truncation
+#        by CLOSE alone; malformed messages; address naming) and seven in
+#        peer/plain_test.go (three-binding loopback with parameters.channel; K-2 at the
+#        responder; every response signed and naming its request; the caller discards
+#        an unverified response; CLOSE proves not-admitted only on a secure binding;
+#        the carried request, expires_at and once; an ecs listener refuses "ECP").
+#        Inverted in place, not added: TestSessWhatASessionCarries (not_session_author
+#        → 400 carried-without-expiry / 403 the carrier's grant); TestFirstFrameChecks
+#        gains three K-2 rows.
+#  305 = spike/plain K-28-1 (carried-request DRAFT 4 §3a, F117), as measured (300 was 3 under
+#        the suite): + two in peer/k27_test.go
+#        (a root whose hash does not bind is named by its recomputed hash; a typeless
+#        root, with and without content_hash, by its request_id alone). Renamed in
+#        place: TestUndecodedRootRefusedWithRequestIDOnly → TestRootNotAnExecuteNamedByItsHash.
+#  306 = + TestResendOnANewConnectionIsANewRequestID (out_request_id_test.go; F108, both
+#        allocators were per-connection counters).
+#  314 = K-29-1, the M1 carry: spike/plain (308 at 2ed27aec) merged onto dev (+ C-10 and the
+#        three TestK1K2*), + TestFoldTriggerResponse, TestFoldTriggerProof (FoldTrigger, F113:
+#        emit first, enforce second; plants FT1-FT3). Absence rows inverted in place on ecs/tls13.
+FLOOR="${GO_TEST_FLOOR:-314}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

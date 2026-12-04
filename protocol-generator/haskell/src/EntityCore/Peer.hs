@@ -71,6 +71,7 @@ module EntityCore.Peer
 import Control.Concurrent.STM
 import Control.Monad (forM_, when)
 import qualified Data.Map.Strict as Map
+import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
@@ -581,16 +582,14 @@ outboundDispatch ::
   [Entity] -> -- capability signatures
   Maybe Word64 -> -- per-request deadline, ms (GUIDE-CONFORMANCE §7a.1b); Nothing = none
   IO OutboundResult
--- | A fresh outbound request_id for this connection, taken ATOMICALLY. It was an
--- increment followed by a separate read, so two concurrent sub-dispatches could both
--- read the same n and send the same request_id: the second pending slot replaced the
--- first, one reply reached the wrong caller and the other caller timed out. That is
--- the §6.11(b) reentry cross-talk the oracle's t1_2_concurrent_reentry caught once in
--- about ten runs, 2026-10-01. The race had been there since the initial release.
+-- | A fresh outbound request_id: 16 random bytes, hex. A resend is a new request
+-- (F108, carried-request DRAFT 4 §4.2a), so an id never repeats. It was a counter on
+-- this connection (made atomic after a cross-talk race, 2026-10-01), and a counter
+-- that restarts with each connection gives a resend after a reconnect its first
+-- send's id — over a binding that adds no default expires_at, its first send's bytes,
+-- so a kept answer to the first verifies on the second (go found the same, go 6506c3e).
 nextOutRequestId :: Conn -> IO Text
-nextOutRequestId conn = do
-  n <- atomicModifyIORef' (connOutCounter conn) (\c -> (c + 1, c + 1))
-  pure ("out-" <> T.pack (show n))
+nextOutRequestId _ = hexOf <$> (getRandomBytes 16 :: IO ByteString)
 
 outboundDispatch p conn uri operation params resource mcapability granterPeers capSignatures mdeadline = do
   mSend <- readIORef (connOutbound conn)

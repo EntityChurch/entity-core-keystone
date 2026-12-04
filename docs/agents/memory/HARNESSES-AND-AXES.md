@@ -777,3 +777,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   pin, never over it). **Benign noise to recognise, not chase:** a candidate build prints `go: … cannot find
   module … ext/httplive` from `go mod tidy` in the throwaway `/src/core` copy and then installs all three
   binaries — the tidy loop's status is not the build's.
+- **A worktree under `/tmp` crashed `make lint` (2026-10-16).** `doc-standard-gate`'s counterpart scan stats every
+  sibling of the repo root, and `/tmp` holds `systemd-private-*` directories it may not read: `PermissionError`, lint
+  red for a reason unrelated to the tree. Fixed on `spike/plain` (`10daf687`): an unreadable sibling is skipped, not
+  fatal. **It reaches `dev` with the M1 carry**; until then, run `make lint` for a `/tmp` worktree from a checkout
+  beside the real siblings, or expect this.

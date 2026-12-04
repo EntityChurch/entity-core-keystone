@@ -117,7 +117,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageRequestId)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, refusedRootHash, salvageRequestId)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -249,8 +249,8 @@ routeResponse cio env = do
         Just (_, slot) -> writeTVar slot (Just (RReply env))
         Nothing -> pure ()
     Left why
-      -- Carried-request DRAFT 3 §3a (F114): a refusal naming no @request@ (its root
-      -- did not decode at the responder) is matched by @request_id@ alone — only on
+      -- Carried-request DRAFT 4 §3a (F114, F117): a refusal naming no @request@ (no
+      -- hash of its root could be computed at the responder) is matched by @request_id@ alone — only on
       -- a session, only signed by the session's peer, only a refusal, and only when
       -- exactly one request outstanding here carries that @request_id@. It then
       -- means not admitted. Otherwise it is information only.
@@ -322,8 +322,8 @@ markEnded cio = atomically $ do
 
 -- | §4.11: the coded EXECUTE_RESPONSE for a frame refused before admission. An
 -- empty @request_id@ is the best-effort uncorrelated form. Signed (§3a); it names
--- its @request@ only when the frame became an entity (a 503 session_closing does;
--- a frame that never decoded has no content hash to name).
+-- its @request@ wherever the root's hash can be computed ('refusedRootHash', F117);
+-- a root nobody can hash names its @request_id@ alone.
 refusePreAdmission :: ConnIO -> Maybe ByteString -> Text -> Int -> Text -> IO ()
 refusePreAdmission cio mreq requestId status code = do
   env <- signResponseEnv (ioPeer cio) mreq (Envelope (makeResponse requestId status (errorResult Nothing code)) [])
@@ -408,7 +408,7 @@ readLoop cio onExecute = loop
         dbg ("envelopeOfFrame FAIL: " ++ show e)
         let (status, code) = preAdmissionRefusal (Right e)
         sent <- closeSent ch
-        unless sent $ refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
+        unless sent $ refusePreAdmission cio (refusedRootHash payload) (fromMaybe "" (salvageRequestId payload)) status code
       Right env
         | entType (envRoot env) == "system/protocol/execute/response" -> routeResponse cio env
         | otherwise -> do
@@ -419,10 +419,10 @@ readLoop cio onExecute = loop
               then dbg "EXECUTE after this side's CLOSE: discarded, not admitted"
               else
                 if executeMistyped (envRoot env)
-                  -- Carried-request DRAFT 3 §3 / §3a (F110, F114): structure before
+                  -- Carried-request DRAFT 4 §3 / §3a (F110, F117): structure before
                   -- the signature; a root whose fields do not type as an EXECUTE is
-                  -- refused before admission, naming its request_id and no request.
-                  then refusePreAdmission cio Nothing rid 400 "invalid_request"
+                  -- refused before admission, named by its hash and its request_id.
+                  then refusePreAdmission cio (Just (entHash (envRoot env))) rid 400 "invalid_request"
                 else if closing && entType (envRoot env) == "system/protocol/execute"
                   then refusePreAdmission cio (Just (entHash (envRoot env))) rid 503 "session_closing"
                   else do
@@ -585,9 +585,9 @@ serveConnectionOn serve peer sock = do
         FrOk payload -> case envelopeOfFrame payload of
           Right env
             | isAuthenticate peer (envRoot env) && executeMistyped (envRoot env) -> do
-                -- authenticate's place, its fields mistyped (DRAFT 3 §3a, F114):
-                -- refused before admission, then drain and close
-                refusePreAdmission cio Nothing (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"
+                -- authenticate's place, its fields mistyped (DRAFT 4 §3a, F117):
+                -- refused before admission, named by its hash, then drain and close
+                refusePreAdmission cio (Just (entHash (envRoot env))) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"
                 pure (Just (conn, cio, False))
             | isAuthenticate peer (envRoot env) -> do
                 executeWith peer conn cio env
@@ -601,7 +601,7 @@ serveConnectionOn serve peer sock = do
             -- In authenticate's place and refused before admission: the
             -- cause's code (§4.11 reaches authenticate), then drain and close.
             let (status, code) = preAdmissionRefusal (Right e)
-            refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
+            refusePreAdmission cio (refusedRootHash payload) (fromMaybe "" (salvageRequestId payload)) status code
             pure (Just (conn, cio, False))
         _ -> dbg "no frame after the first frame" >> pure Nothing
     discardUntilEnd cio = do

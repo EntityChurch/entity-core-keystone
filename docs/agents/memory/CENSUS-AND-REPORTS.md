@@ -576,3 +576,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   new skip is the harness's until shown otherwise. **Enforcement point:** none yet beyond the driver itself (the
   spike's `tools/spike/k16-cell.sh` provisions the key). A candidate: a census helper that refuses to start a peer
   without `--name`.
+- **Under `--profile core` or `-category`, go's live stream prints FAIL for rows the summary files as SKIP
+  (2026-10-16, `af4c572`).** `connectivity.keepalive_ping_pong` prints `FAIL` in every cell; the JSON files it as
+  `SKIP outside --profile core` (NETWORK extension), and under `-category` it is absent from the JSON entirely.
+  **Read a row's verdict from the JSON `severity`, and read the stream for what the JSON omits** (starved
+  categories, `NEVER RAN`). Reported to go in our `-16-a` §5.4.

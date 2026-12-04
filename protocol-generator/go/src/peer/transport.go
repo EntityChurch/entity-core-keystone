@@ -15,7 +15,9 @@ package peer
 // the channel's order (§6.11 (a′)). TCP_NODELAY is set on every connection (§7b).
 
 import (
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	stdio "io"
 	"net"
@@ -190,8 +192,8 @@ func (io *transportIO) routeResponse(env Envelope) {
 	if len(calls) == 0 {
 		return
 	}
-	// F114 (carried DRAFT 3 §3a): a refusal of a root that did not decode carries
-	// request_id and no `request`. On a session it is matched by request_id alone, only
+	// F114/F117 (carried DRAFT 4 §3a): a refusal of a root whose hash could not be
+	// computed carries request_id and no `request`. On a session it is matched by request_id alone, only
 	// when signed by the session's peer, only at a refusal status, and only when exactly
 	// one outstanding request carries that id; it then means not admitted.
 	if _, named := env.Root.Bytes("request"); !named {
@@ -363,8 +365,8 @@ func executeFieldsTyped(exec Entity) bool {
 // refusePreAdmission puts §4.11's coded EXECUTE_RESPONSE on the wire for a frame refused
 // before it became an admitted request — correlated where the id is available, else
 // the uncorrelated best-effort frame (an empty request_id; it carries no `request`).
-// reqHash is the refused EXECUTE's content hash when it decoded (§3a `request`), nil
-// otherwise.
+// reqHash is the refused root's recomputed content hash wherever one can be computed
+// (DRAFT 4 §3a `request`, F117; refusedRootHash), nil otherwise.
 func (io *transportIO) refusePreAdmission(requestID string, reqHash []byte, status uint64, code string) {
 	_ = io.writeResponse(NewEnvelope(MakeResponse(requestID, status, ErrorResult(code, ""))), reqHash)
 }
@@ -450,7 +452,7 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 		if err != nil {
 			status, code := preAdmissionRefusal(err)
 			reqID, _ := salvageRequestID(payload)
-			io.refusePreAdmission(reqID, nil, status, code)
+			io.refusePreAdmission(reqID, refusedRootHash(payload), status, code)
 			continue
 		}
 		switch env.Root.Type {
@@ -465,12 +467,12 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 				io.refusePreAdmission(requestID, env.Root.Hash, 503, "session_closing")
 				continue
 			}
-			// F110/F114 (carried DRAFT 3 §3, §3a): structure before signature. A root
-			// whose fields do not type as an EXECUTE did not decode as one: a signed 400
-			// carrying the request_id if it reads, and no `request`.
+			// F110 (carried §3): structure before signature. F117 (DRAFT 4 §3a): a root
+			// whose fields do not type as an EXECUTE is still a hashed entity, so its
+			// signed 400 names that hash, recomputed, as well as its request_id.
 			if !executeFieldsTyped(env.Root) {
 				requestID, _ := env.Root.Text("request_id")
-				io.refusePreAdmission(requestID, nil, 400, "invalid_request")
+				io.refusePreAdmission(requestID, env.Root.Hash, 400, "invalid_request")
 				continue
 			}
 			io.inflight.Add(1)
@@ -478,9 +480,9 @@ func (io *transportIO) readLoop(onExecute func(Envelope)) {
 				defer io.inflight.Add(-1)
 				onExecute(env)
 			}()
-		default:
+		default: // F117: a third root type decoded and hashed, so it is named by its hash
 			requestID, _ := env.Root.Text("request_id")
-			io.refusePreAdmission(requestID, nil, 400, "invalid_request")
+			io.refusePreAdmission(requestID, env.Root.Hash, 400, "invalid_request")
 		}
 	}
 }
@@ -818,7 +820,7 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	if err != nil {
 		status, code := preAdmissionRefusal(err)
 		reqID, _ := salvageRequestID(payload)
-		tio.refusePreAdmission(reqID, nil, status, code)
+		tio.refusePreAdmission(reqID, refusedRootHash(payload), status, code)
 		p.drainAndClose(tio)
 		return false
 	}
@@ -890,7 +892,6 @@ type ClientConnection struct {
 	serve      *Peer // nil: serves nothing (an EXECUTE from the responder is refused 404)
 	io         *transportIO
 	c          *conn
-	reqCounter atomic.Int64
 
 	// populated by Handshake (§4.4):
 	remotePeerID string
@@ -934,8 +935,20 @@ func (cc *ClientConnection) Capability() (Entity, bool) {
 }
 
 // nextRequestID allocates a session-unique request_id, atomically (§6.11 (b)).
-func (cc *ClientConnection) nextRequestID() string {
-	return "req-" + itoa(int(cc.reqCounter.Add(1)))
+func (cc *ClientConnection) nextRequestID() string { return newRequestID() }
+
+// newRequestID mints a request_id: 16 random bytes, hex. A resend is a new request
+// (F108, carried DRAFT 4 §4.2a): an author that sends a request again sends it under a
+// new request_id. Both allocators were counters that restarted with each connection,
+// so a resend after a reconnect got its first send's id, and over a binding that adds
+// no default expires_at its first send's bytes; a kept answer to the first then
+// verifies on the second (go found the same in its caller, go 6506c3e).
+func newRequestID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic("peer: no randomness for a request_id: " + err.Error())
+	}
+	return hex.EncodeToString(b)
 }
 
 // Dial opens a TCP connection to the peer named peerID; Handshake runs the session.

@@ -245,7 +245,12 @@ run() {
 #   839 = spike/plain K-27-1 (carried-request DRAFT 3 §3a, F114): +6 PlainSpec (U1 a mistyped
 #         root refused before the signature, signed, request_id and no request, x 3
 #         bindings; U2-U4 the caller's request_id-only match of a refusal).
-FLOOR="${HS_TEST_FLOOR:-839}"
+#   842 = spike/plain K-28-1 (carried-request DRAFT 4 §3a, F117): +3 F117Spec (H1 a root
+#         whose hash does not bind is named by its recomputed hash; H2-H3 a typeless root,
+#         with and without content_hash, is named by its request_id alone). U1 inverted
+#         in place: the mistyped root is now named by its hash.
+#   843 = + OutRequestIdSpec F108 row (two connections' first request_ids differ).
+FLOOR="${HS_TEST_FLOOR:-843}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

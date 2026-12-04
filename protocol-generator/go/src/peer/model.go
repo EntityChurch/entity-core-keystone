@@ -211,6 +211,46 @@ func EntityOfCbor(m cbor.Value) (Entity, error) {
 	return e, nil
 }
 
+// refusedRootHash is carried-request DRAFT 4 §3a (F117): the name a pre-admission
+// refusal gives the root it refuses. It is the hash RECOMPUTED over the root's {type,
+// data} as received, under its format, whatever the root is refused for — its
+// encoding, its hash, fields that do not type as an EXECUTE, a missing member. It is
+// never read off the carried content_hash, which may be why the frame was refused.
+// nil when no hash can be computed: no text `type`, no `data`, a content_hash under a
+// format we do not run, or data with no ECF encoding (a tag). The refusal then names
+// its request_id alone, where one was read.
+//
+// The root is read with the salvage decoder and only hashed: it is never made an
+// Entity, stored, forwarded or interpreted (cbor.DecodeSalvage's contract).
+func refusedRootHash(payload []byte) []byte {
+	v, err := cbor.DecodeSalvage(payload)
+	if err != nil {
+		return nil
+	}
+	rootV, ok := MapField(untag(v), "root")
+	if rootV = untag(rootV); !ok || rootV.Kind != cbor.KindMap {
+		return nil
+	}
+	typV, ok := MapField(rootV, "type")
+	if typV = untag(typV); !ok || typV.Kind != cbor.KindText {
+		return nil
+	}
+	data, ok := MapField(rootV, "data")
+	if !ok {
+		return nil
+	}
+	if carried, ok := MapField(rootV, "content_hash"); ok && carried.Kind == cbor.KindBytes {
+		if code, _, err := entitycore.DecodeHashFormat(carried.Bytes); err == nil && code != 0x00 {
+			return nil // §1.2: not a format we can compute
+		}
+	}
+	h, err := entitycore.Entity{Type: typV.Text, Data: data}.ContentHash(entitycore.FormatECFv1SHA256)
+	if err != nil {
+		return nil
+	}
+	return h
+}
+
 // ── envelope (§3.1) ─────────────────────────────────────────────────────────
 
 // Included is the envelope's included-entity set, keyed by content_hash (hex).

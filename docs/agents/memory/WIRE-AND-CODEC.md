@@ -629,3 +629,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   of a new field runs the oracle census with the refusal on and off, and attributes the difference by row before
   reporting.
 
+- **A request_id counter that restarts per connection breaks F108, and it was in every seat we looked at
+  (2026-10-16).** go found it in its caller (go `6506c3e`); the same day both keystone M1 spike peers had it in all
+  three allocators (Go client `"req-N"`, Go and Haskell outbound `"out-N"`). A resend after a reconnect gets the
+  first send's id, and over a binding that adds no default `expires_at` the first send's bytes, so a kept answer to
+  the first verifies on the second. The earlier fix to the same allocators (atomic increment, 2026-10-01) made ids
+  distinct *within* a connection and hid the question of distinct *across* connections. **Enforcement:** Go
+  `TestResendOnANewConnectionIsANewRequestID`, Haskell `OutRequestIdSpec` row 1 (both deterministic; red with a
+  counter back). `dev`'s five M1 rows still carry counters until the carry (G-K28-3); every generated peer's
+  allocator is worth the same grep before F108 folds.
+- **"Recomputed over the bytes received" is two hashes when the bytes are not canonical (2026-10-16, F118).** Three
+  seats given identical non-canonical roots named RAW (go), CANON (keystone) and, on a tag, id-only vs CANON within
+  keystone itself. Every check set passed all three, because no row sends a non-canonical root and reads `request`.
+  **The method that found it:** after the oracle is green, drive the same bytes at every seat and diff the answers.
+  The oracle asserts what its author thought of; the diff asserts nothing and still finds the disagreement.
+  `tools/spike/f117-probe.py` on `spike/plain` is the instance.

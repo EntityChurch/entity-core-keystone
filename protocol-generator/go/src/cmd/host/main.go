@@ -72,7 +72,7 @@ func dialProbe(address string) int {
 	}
 	if !cc.ResponseVerifies(r, renew.Root.Hash) {
 		cc.Abort()
-		return fail("renew: the response does not verify (§3a)")
+		return fail("renew: the response does not verify (section 3a)")
 	}
 	status := peer.ResponseStatus(r)
 	if !cc.CloseAndWait(peer.DrainDeadline + 5*time.Second) {

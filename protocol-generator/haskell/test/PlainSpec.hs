@@ -295,10 +295,10 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
         writeEnv ch genuine >> pure ()
       take 5 (label r) `shouldBe` "reply"
 
-  describe "carried-request DRAFT 3 §3a (F114): a root that does not type as an EXECUTE" $ do
+  describe "carried-request DRAFT 4 §3a (F114, F117): a root that does not type as an EXECUTE" $ do
     mapM_
       ( \(name, serveM, bnd) ->
-          it ("(U1 " ++ name ++ ") unsigned, operation an integer -> a signed 400 with its request_id and no request, matched by request_id alone") $ within $ do
+          it ("(U1 " ++ name ++ ") unsigned, operation an integer -> a signed 400 with its request_id, named by its hash") $ within $ do
             server <- peerOf 0x96
             client <- peerOf 0x97
             serve <- serveM
@@ -318,7 +318,7 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                 OutReply e -> do
                   answer (Just e) `shouldBe` (400, Just "invalid_request")
                   textField (envRoot e) "request_id" `shouldBe` Just "u-mistyped"
-                  bytesField (envRoot e) "request" `shouldBe` Nothing
+                  bytesField (envRoot e) "request" `shouldBe` Just (entHash bad)
                   responseSignedBy (remotePeerEntity (dRemote d)) e `shouldReturn` True
                 other -> expectationFailure ("want a reply, got " ++ label other)
       )

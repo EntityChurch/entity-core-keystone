@@ -260,7 +260,11 @@ def check_counterpart_set(root: Path, r: Result) -> None:
     keep_one_for_us, looked = [], 0
     if siblings.is_dir():
         for d in sorted(siblings.iterdir()):
-            if not (d / ".git").exists() or d.name == me:
+            try:  # a sibling we may not stat (e.g. /tmp's systemd-private-*) is not a repo
+                is_repo = (d / ".git").exists()
+            except OSError:
+                continue
+            if not is_repo or d.name == me:
                 continue
             looked += 1
             if (d / "docs/status" / f"TRACKER-{me}.md").is_file():
