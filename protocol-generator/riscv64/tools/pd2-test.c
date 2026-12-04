@@ -258,6 +258,32 @@ typedef struct {
     int omit_value;
 } DoReq;
 
+/* THE INBOUND CALLER. Since 2026-10-25 serve_dispatch_outbound runs the §5.2 ladder (depth, 401
+ * auth, 403 caller capability) before anything else, as asm-x86_64 and wasm-wat do, so every
+ * request is AUTHORED by the validator's identity T, signed by T over root.content_hash, and
+ * carries a session capability L→T (granted by us, the shape §4.4 issues at connect). g_auth
+ * selects one defect at a time for the h_inbound_* rows; AUTH_OK is every other handler row's
+ * positive antecedent, because every one of them runs through the same ladder. */
+enum { AUTH_OK, AUTH_NO_AUTHOR, AUTH_BAD_ROOT_SIG, AUTH_NO_CAPABILITY, AUTH_FOREIGN_ROOTED_CAP };
+static int g_auth = AUTH_OK;
+static Tok g_sess, g_sess_foreign;      /* L→T (ours) and C→T (rooted at a third peer) */
+static void mksess(Tok *t, const Peer *granter, const Peer *grantee) {
+    memset(t, 0, sizeof(*t));
+    W w = { t->data, 0 };
+    wmap(&w, 4);
+    wtext(&w, "grants"); warr(&w, 1); wmap(&w, 3);
+    wtext(&w, "handlers"); wscope1(&w, "*");
+    wtext(&w, "resources"); wscope1(&w, "*");
+    wtext(&w, "operations"); wscope1(&w, "*");
+    wtext(&w, "grantee"); wbytes(&w, grantee->ih, 33);
+    wtext(&w, "granter"); wbytes(&w, granter->ih, 33);
+    wtext(&w, "created_at"); wuint(&w, g_created++);
+    t->datalen = w.n;
+    ec_content_hash((const uint8_t *)"system/capability/token", 23, t->data, t->datalen, t->ch);
+    ent_build(t->ent, &t->entlen, "system/capability/token", t->data, t->datalen, t->ch);
+    mksig(granter, t->ch, t->sig_data, &t->sig_datalen, t->sig_ch, t->sig_ent, &t->sig_entlen);
+}
+
 static uint8_t g_frame_tmp[65536];
 static void build_dispatch_req(const DoReq *r) {
     uint8_t pd[16384]; W w = { pd, 0 };
@@ -290,21 +316,35 @@ static void build_dispatch_req(const DoReq *r) {
     /* exec data {uri, author, params, operation, request_id} */
     char uri[256];
     snprintf(uri, sizeof(uri), "entity://%.*s/system/validate/dispatch-outbound", (int)L.pidlen, L.pid);
+    const Tok *sess = g_auth == AUTH_FOREIGN_ROOTED_CAP ? &g_sess_foreign : &g_sess;
+    int with_author = g_auth != AUTH_NO_AUTHOR, with_cap = g_auth != AUTH_NO_CAPABILITY;
     W e = { g_frame_tmp, 0 };
-    wmap(&e, 5);
+    wmap(&e, (uint64_t)(4 + with_author + with_cap));
     wtext(&e, "uri"); wtext(&e, uri);
-    wtext(&e, "author"); wbytes(&e, T.ih, 33);
+    if (with_author) { wtext(&e, "author"); wbytes(&e, T.ih, 33); }
     wtext(&e, "params"); wraw(&e, pent, pentlen);
     wtext(&e, "operation"); wtext(&e, "dispatch");
+    if (with_cap) { wtext(&e, "capability"); wbytes(&e, sess->ch, 33); }
     wtext(&e, "request_id"); wtext(&e, "d1");
     uint8_t ech[33];
     ec_content_hash((const uint8_t *)"system/protocol/execute", 23, g_frame_tmp, e.n, ech);
     uint8_t rootent[20000]; size_t rootlen;
     ent_build(rootent, &rootlen, "system/protocol/execute", g_frame_tmp, e.n, ech);
+    /* the root signature: by T, or (AUTH_BAD_ROOT_SIG) by C's key under T's name */
+    uint8_t rs_data[256], rs_ch[33], rs_ent[512]; size_t rs_dlen, rs_elen;
+    if (g_auth == AUTH_BAD_ROOT_SIG) {
+        Peer forged = T; memcpy(forged.seed, C.seed, 32);
+        mksig(&forged, ech, rs_data, &rs_dlen, rs_ch, rs_ent, &rs_elen);
+    } else mksig(&T, ech, rs_data, &rs_dlen, rs_ch, rs_ent, &rs_elen);
     W env = { b_req, 0 };
     wmap(&env, 2);
     wtext(&env, "root"); wraw(&env, rootent, rootlen);
-    wtext(&env, "included"); wmap(&env, 1); wbytes(&env, T.ih, 33); wraw(&env, T.ent, T.entlen);
+    wtext(&env, "included"); wmap(&env, 5);
+    wbytes(&env, T.ih, 33); wraw(&env, T.ent, T.entlen);
+    wbytes(&env, L.ih, 33); wraw(&env, L.ent, L.entlen);
+    wbytes(&env, sess->ch, 33); wraw(&env, sess->ent, sess->entlen);
+    wbytes(&env, sess->sig_ch, 33); wraw(&env, sess->sig_ent, sess->sig_entlen);
+    wbytes(&env, rs_ch, 33); wraw(&env, rs_ent, rs_elen);
 }
 
 typedef struct { int ok; const uint8_t *root; const uint8_t *data; char type[64]; uint64_t status; char code[64]; } Frame;
@@ -372,6 +412,8 @@ int main(void) {
     peer_bootstrap();
     CHECK(memcmp(g_identity_hash, L.ih, 33) == 0, "fixture.identity_hash_matches_peer_bootstrap");
     seed_dispatch_entities();
+    mksess(&g_sess, &L, &T);            /* the inbound caller's authority (ours, to T) */
+    mksess(&g_sess_foreign, &C, &T);    /* the same shape rooted at a THIRD peer */
     char tgt_T[256], tgt_C[256];
     snprintf(tgt_T, sizeof(tgt_T), "entity://%.*s/system/validate/echo", (int)T.pidlen, T.pid);
     snprintf(tgt_C, sizeof(tgt_C), "entity://%.*s/system/validate/echo", (int)C.pidlen, C.pid);
@@ -646,6 +688,23 @@ int main(void) {
       Frame f = drive(&r);
       CHECK(is_outbound(&f) && outbound_has_cap(&f) && outbound_op_is(&f, "echo") && pending_n == 1,
             "h_COMPOSE_singular_triple_emits_the_echo_with_the_credential");
+      /* THE INBOUND LADDER (A-RISCV-010, closed 2026-10-25). The request is the COMPOSE just
+       * above, the one row the PD-2 gate ALLOWS, so a refusal here can only come from the inbound
+       * check. Each row changes ONE thing about the caller; the row above is the antecedent
+       * through the same call, and the row after the four re-runs it to show the ladder still
+       * opens. Codes are asm-x86_64's (A-ASM-019): 401 authentication_failed, 403 capability_denied. */
+      g_auth = AUTH_NO_AUTHOR; f = drive(&r);
+      CHECK(is_err(&f, 401, "authentication_failed") && pending_n == 0, "h_inbound_no_author_is_401_authentication_failed");
+      g_auth = AUTH_BAD_ROOT_SIG; f = drive(&r);
+      CHECK(is_err(&f, 401, "authentication_failed") && pending_n == 0,
+            "h_inbound_root_signature_by_another_key_is_401_authentication_failed");
+      g_auth = AUTH_NO_CAPABILITY; f = drive(&r);
+      CHECK(is_err(&f, 403, "capability_denied") && pending_n == 0, "h_inbound_no_caller_capability_is_403_capability_denied");
+      g_auth = AUTH_FOREIGN_ROOTED_CAP; f = drive(&r);
+      CHECK(is_err(&f, 403, "capability_denied") && pending_n == 0,
+            "h_inbound_caller_capability_not_rooted_at_us_is_403_capability_denied");
+      g_auth = AUTH_OK; f = drive(&r);
+      CHECK(is_outbound(&f) && pending_n == 1, "h_inbound_antecedent_authorized_caller_still_emits");
       DoReq rp = { 3, &tT, &T, tgt_T, NULL, 0 };
       f = drive(&rp);
       CHECK(is_outbound(&f) && outbound_has_cap(&f), "h_COMPOSE_plural_triple_emits_the_echo");

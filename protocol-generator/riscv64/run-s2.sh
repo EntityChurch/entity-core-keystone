@@ -76,7 +76,10 @@ run_gate peers-scope-test
 #
 # This peer has no run-s3.sh (recipe C17), so the suite rides the S2 harness; the S2 and PD-2
 # verdicts stay separately readable because each gate prints its own rc line.
-PD2_FLOOR=88
+# PD2_FLOOR = the real case count present: 93 (2026-10-25) — the sweep's 88 plus the five
+# h_inbound_* rows (four caller refusals and their antecedent) added when dispatch-outbound gained
+# its inbound auth + caller-capability check (A-RISCV-010). Raise it with a case; never lower it.
+PD2_FLOOR=93
 PD2_OUT="${TMPDIR:-/tmp}/riscv64-pd2-test.out"
 echo "── pd2-test ──"
 set +e

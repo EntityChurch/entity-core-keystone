@@ -21,7 +21,7 @@ Only the riscv64-specific substrate/porting entries live here. Severity: `decisi
 | A-RISCV-007 | info | S4 | `dispatch-outbound` used to answer NOTHING for a missing credential, target or params; it now answers 400/403 (recipe C14) |
 | A-RISCV-008 | info | S4 | The INBOUND `grants_permit` matches `handlers` with the literal-or-`*` id matcher; the new outbound gate uses the PATH matcher §3.6 requires (recipe C23) — logged, not fixed in the sweep |
 | A-RISCV-009 | info | S4 | Only `system/validate/dispatch-outbound` mints its own §6.8 grant; `system/validate/echo` and the native handlers still bind none |
-| A-RISCV-010 | info | S4 | `dispatch-outbound` performs no inbound caller authentication or caller-capability check before the gate (pre-existing; the gate does not depend on it) |
+| A-RISCV-010 | info → **resolved 2026-10-25** | S4 | `dispatch-outbound` now runs the inbound §5.2 ladder (depth → 401 auth → 403 caller capability) before the gate, as asm-x86_64 and wasm-wat do; it used to run none of it |
 | A-RISCV-011 | info | S4 | §1.4's "a relaxing credential must authorize the request on its own four dimensions `[MUST]`" is deliberately NOT implemented — cohort-wide, `F86` (recipe C5) |
 
 ---
@@ -185,12 +185,32 @@ handlers still bind none: nothing on this peer reads their grants, and an empty 
 new store entry for no reader. §6.8 states the grant is never absent for every handler; this peer
 meets that only for the handler whose dispatch consults it.
 
-## A-RISCV-010 — `dispatch-outbound` checks no inbound caller authority (info, S4)
+## A-RISCV-010 — `dispatch-outbound` authenticates its caller (info, S4 — resolved 2026-10-25)
 
-The handler runs without `verify_get_auth` / `verify_get_cap`: the `dispatch` operation is routed
-straight to it. The sibling flat-memory peer runs both before its body. The §1.4 gate does not
-depend on the caller's capability — its ceiling is the handler's own grant — so the sweep leaves
-this as it found it. Recorded so that the next change to this handler decides it deliberately.
+*(This entry used to read: "The handler runs without `verify_get_auth` / `verify_get_cap`: the
+`dispatch` operation is routed straight to it. The sibling flat-memory peer runs both before its
+body. The §1.4 gate does not depend on the caller's capability — its ceiling is the handler's own
+grant — so the sweep leaves this as it found it." The last clause was true and beside the point:
+the gate bounds what LEAVES, and nothing bounded WHO could make it leave.)*
+
+`serve_dispatch_outbound` now opens with the ladder `serve_register` runs — `chain_depth_check` →
+`verify_get_auth` (401 `authentication_failed`) → `verify_get_cap` (403 `capability_denied`, rooted
+at the local peer) — before any params are read, in asm-x86_64's order (A-ASM-019) and wasm-wat's.
+No new authorization path: the three routines every other handler uses. `tools/pd2-test.c`'s
+request builder now frames every request as the validator does (author T, root signed by T, a
+session capability L→T in `included`) and adds four `h_inbound_*` refusals — no author, root signed
+by another key, no `capability`, a capability rooted at a third peer — each on the COMPOSE request
+the gate otherwise allows, plus an authorized antecedent through the same call: **93 / 93**, floor
+88 → **93**. **Plants** (scratch copies, not committed — this peer has no plant tool): the
+pre-fix shape (both calls removed) reddens exactly the four refusals; dropping `verify_get_auth`
+alone reddens exactly the two 401 rows; dropping `verify_get_cap` alone exactly the two 403 rows;
+the COMPOSE and inbound antecedents stay green in every one. Re-run of the C20 plant (our identity
+left out of the bundle): still caught by the direct `merge_bundle` rows, but the e2e COMPOSE row no
+longer reddens, because an authenticated caller's session capability needs our `system/peer` in the
+envelope, which then also supplies C20's member. Census @ `78db4a9` (executed set `7aa6f3de…`,
+check-set PASS, no `budget_exhausted`, default budget): **`778 · 335P/336W/0F/107S`, moved 0 of
+778**; `validate_echo_dispatch`, `dispatch_outbound_reentry` and `t1_2_concurrent_reentry` PASS —
+the oracle's reentry caller is authorized by the new check.
 
 ## A-RISCV-011 — The relaxing credential's own four dimensions are not checked (info, S4)
 

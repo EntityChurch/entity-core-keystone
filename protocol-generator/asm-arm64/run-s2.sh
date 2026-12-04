@@ -75,9 +75,9 @@ run_gate peers-scope-test
 # cases it counts (C33), so deleting a case and its floor is two files, not one. The output goes
 # to a FILE and the rc is read directly — never through a pipe, which would report the reader's
 # status rather than make's (C33).
-# PD2_FLOOR = the real case count present (77, 2026-10-25). Raise it when a case is added; never
+# PD2_FLOOR = the real case count present (82, 2026-10-25: the sweep's 77 plus the five e2e.inbound_* rows — four caller refusals and their antecedent — added when dispatch-outbound gained its inbound auth + caller-capability check). Raise it when a case is added; never
 # lower it to make a run green.
-PD2_FLOOR=77
+PD2_FLOOR=82
 pd2_log="$(mktemp)"
 echo "── pd2-test ──"
 set +e

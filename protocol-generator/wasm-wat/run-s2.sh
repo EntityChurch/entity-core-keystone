@@ -78,8 +78,8 @@ run_gate dispatch-test
 # with nothing red. The module prints `pd2-test: CASES <n>`; the floor lives HERE and not in
 # the .wat whose cases it counts (C33), so deleting a case and its floor is two files, not one.
 # Output goes to a file, never through a pipe: a pipe reports the reader's status, not make's.
-# PD2_FLOOR = the real case count present (31: the 29 the sweep authored plus 55 and 65, added 2026-10-25 when a plant showed the target-frame root compare unguarded).
-PD2_FLOOR=31
+# PD2_FLOOR = the real case count present (33: the 29 the sweep authored, plus 55 and 65, added 2026-10-25 when a plant showed the target-frame root compare unguarded, plus 15 and 33, added 2026-10-25 for recipe C18(c) — the schemed authority stripped unconditionally in R3 and peer-id-tested in R11).
+PD2_FLOOR=33
 pd2_log="$(mktemp)"
 echo "── pd2-test ──"
 set +e

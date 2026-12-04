@@ -248,9 +248,34 @@ static int arr_is_one(const uint8_t *a, const char *s)
 }
 
 /* ---------------- end-to-end driver ---------------- */
-/* Builds b_req = {root:{data:<exec>, type:system/protocol/execute, content_hash}, included:<incl>}
- * and calls serve_dispatch_outbound on the exec map inside it. `pd_extra` is appended to
- * params.data after target + value (+ operation); `npd_extra` counts its pairs. */
+/* THE INBOUND CALLER. Since 2026-10-25 serve_dispatch_outbound runs the §5.2 ladder (depth, 401
+ * auth, 403 caller capability) before anything else, as asm-x86_64 and wasm-wat do, so every
+ * e2e request is AUTHORED by the validator's identity T, signed by T over root.content_hash, and
+ * carries a session capability L→T (granted by us, the shape §4.4 issues at connect). g_auth
+ * selects one defect at a time for the inbound refusal rows; AUTH_OK is every other row's
+ * positive antecedent, because every one of them emits through the same ladder. */
+enum { AUTH_OK, AUTH_NO_AUTHOR, AUTH_BAD_ROOT_SIG, AUTH_NO_CAPABILITY, AUTH_FOREIGN_ROOTED_CAP };
+static int g_auth = AUTH_OK;
+static cap_t g_sess, g_sess_foreign;   /* L→T (ours) and C→T (rooted at a third peer) */
+static void mk_session(cap_t *c, const ident_t *gr, const ident_t *ge)
+{
+    buf_t d = { .n = 0 };
+    map(&d, 4);
+    txt(&d, "grants"); arr(&d, 1);
+    map(&d, 3);
+    txt(&d, "handlers"); map(&d, 1); txt(&d, "include"); arr(&d, 1); txt(&d, "*");
+    txt(&d, "resources"); map(&d, 1); txt(&d, "include"); arr(&d, 1); txt(&d, "*");
+    txt(&d, "operations"); map(&d, 1); txt(&d, "include"); arr(&d, 1); txt(&d, "*");
+    txt(&d, "grantee"); bst(&d, ge->peer.ch, 33);
+    txt(&d, "granter"); bst(&d, gr->peer.ch, 33);
+    txt(&d, "created_at"); head(&d, 0, g_created_ctr++);
+    mk_ent(&c->tok, "system/capability/token", &d);
+    mk_sig(&c->sig, gr, c->tok.ch);
+}
+/* Builds b_req = {root:{data:<exec>, type:system/protocol/execute, content_hash}, included:<the
+ * inbound caller's members, then incl's>} and calls serve_dispatch_outbound on the exec map inside
+ * it. `pd_extra` is appended to params.data after target + value (+ operation); `npd_extra`
+ * counts its pairs. */
 static void e2e(const char *target, const char *operation, const buf_t *pd_extra, int npd_extra,
                 const buf_t *incl, int omit_value)
 {
@@ -261,17 +286,51 @@ static void e2e(const char *target, const char *operation, const buf_t *pd_extra
     if (operation) { txt(&pd, "operation"); txt(&pd, operation); }
     if (pd_extra) raw(&pd, pd_extra);
     ent_t params; mk_ent(&params, "primitive/any", &pd);
+    const cap_t *sess = g_auth == AUTH_FOREIGN_ROOTED_CAP ? &g_sess_foreign : &g_sess;
+    int with_author = g_auth != AUTH_NO_AUTHOR, with_cap = g_auth != AUTH_NO_CAPABILITY;
     buf_t ex = { .n = 0 };
-    map(&ex, 4);
+    map(&ex, 4 + with_author + with_cap);
     txt(&ex, "uri"); txt(&ex, "system/validate/dispatch-outbound");
+    if (with_author) { txt(&ex, "author"); bst(&ex, T.peer.ch, 33); }
     txt(&ex, "params"); raw(&ex, &params.e);
     txt(&ex, "operation"); txt(&ex, "dispatch");
+    if (with_cap) { txt(&ex, "capability"); bst(&ex, sess->tok.ch, 33); }
     txt(&ex, "request_id"); txt(&ex, "rq-1");
     ent_t root; mk_ent(&root, "system/protocol/execute", &ex);
+    /* the root signature: by T, or (AUTH_BAD_ROOT_SIG) by C under T's name */
+    ent_t rsig;
+    if (g_auth == AUTH_BAD_ROOT_SIG) {
+        uint8_t sg[64];
+        ec_ed25519_sign(C.seed, root.ch, 33, sg);
+        buf_t sd = { .n = 0 };
+        map(&sd, 4);
+        txt(&sd, "signer"); bst(&sd, T.peer.ch, 33);
+        txt(&sd, "target"); bst(&sd, root.ch, 33);
+        txt(&sd, "algorithm"); txt(&sd, "ed25519");
+        txt(&sd, "signature"); bst(&sd, sg, 64);
+        mk_ent(&rsig, "system/signature", &sd);
+    } else mk_sig(&rsig, &T, root.ch);
+    /* included = the caller's five members, then the row's own `incl` members. A duplicate key
+     * (T.peer is in most rows' incl too) resolves to identical bytes on a linear scan. */
+    static buf_t inc2;
+    inc2.n = 0;
+    uint64_t extra = 0; size_t off = 0;
+    if (incl && incl->n) {
+        uint8_t b0 = incl->b[0];
+        if ((b0 >> 5) != 5 || (b0 & 31) >= 24) { fprintf(stderr, "e2e: unexpected incl head\n"); exit(2); }
+        extra = b0 & 31; off = 1;
+    }
+    map(&inc2, 5 + extra);
+    bst(&inc2, T.peer.ch, 33); raw(&inc2, &T.peer.e);
+    bst(&inc2, L.peer.ch, 33); raw(&inc2, &L.peer.e);
+    bst(&inc2, sess->tok.ch, 33); raw(&inc2, &sess->tok.e);
+    bst(&inc2, sess->sig.ch, 33); raw(&inc2, &sess->sig.e);
+    bst(&inc2, rsig.ch, 33); raw(&inc2, &rsig.e);
+    if (extra) put(&inc2, incl->b + off, incl->n - off);
     buf_t env = { .n = 0 };
-    map(&env, incl ? 2 : 1);
+    map(&env, 2);
     txt(&env, "root"); raw(&env, &root.e);
-    if (incl) { txt(&env, "included"); raw(&env, incl); }
+    txt(&env, "included"); raw(&env, &inc2);
     memcpy(b_req, env.b, env.n);
     /* the exec map inside b_req: root → data */
     uint8_t *rootp = map_find(b_req, "root", 4);
@@ -315,6 +374,8 @@ int main(void)
     peer_bootstrap();
     expect(memcmp(g_identity_hash, L.peer.ch, 33) == 0, "setup.identity_hash_is_the_local_peer_entity_hash");
     seed_dispatch_entities();   /* installs the handlers AND mints their own grants (R14) */
+    mk_session(&g_sess, &L, &T);            /* the inbound caller's authority (ours, to T) */
+    mk_session(&g_sess_foreign, &C, &T);    /* the same shape rooted at a THIRD peer */
 
     uint8_t out[2048]; uint64_t n; char s[512];
 
@@ -572,6 +633,30 @@ int main(void)
     e2e(tgtT, NULL, &px, np, &inc, 0);
     expect(emitted_execute() && cap_has_capability_key() && pending_n == 1,
            "e2e.presented_target_minted_singular_carriers_emit_the_execute");
+    /* THE INBOUND LADDER (A-ARM64-004's finding, closed 2026-10-25). The request is the COMPOSE
+     * just above, the one row the PD-2 gate ALLOWS, so a refusal here can only come from the
+     * inbound check. Each row changes ONE thing about the caller; the row above is the antecedent
+     * through the same call, and the row after the four re-runs it to show the ladder still opens.
+     * Codes are asm-x86_64's (A-ASM-019): 401 authentication_failed, 403 capability_denied. */
+    g_auth = AUTH_NO_AUTHOR;
+    e2e(tgtT, NULL, &px, np, &inc, 0);
+    expect(refused_with("authentication_failed") && !emitted_execute() && pending_n == 0,
+           "e2e.inbound_no_author_is_401_authentication_failed");
+    g_auth = AUTH_BAD_ROOT_SIG;
+    e2e(tgtT, NULL, &px, np, &inc, 0);
+    expect(refused_with("authentication_failed") && !emitted_execute() && pending_n == 0,
+           "e2e.inbound_root_signature_by_another_key_is_401_authentication_failed");
+    g_auth = AUTH_NO_CAPABILITY;
+    e2e(tgtT, NULL, &px, np, &inc, 0);
+    expect(refused_with("capability_denied") && !emitted_execute() && pending_n == 0,
+           "e2e.inbound_no_caller_capability_is_403_capability_denied");
+    g_auth = AUTH_FOREIGN_ROOTED_CAP;
+    e2e(tgtT, NULL, &px, np, &inc, 0);
+    expect(refused_with("capability_denied") && !emitted_execute() && pending_n == 0,
+           "e2e.inbound_caller_capability_not_rooted_at_us_is_403_capability_denied");
+    g_auth = AUTH_OK;
+    e2e(tgtT, NULL, &px, np, &inc, 0);
+    expect(emitted_execute() && pending_n == 1, "e2e.inbound_antecedent_authorized_caller_still_emits");
     triple(&px, &np, &capT, &T, 1, 7);
     e2e(tgtT, NULL, &px, np, &inc, 0);
     expect(emitted_execute() && cap_has_capability_key(), "e2e.presented_target_minted_plural_carriers_emit_the_execute");

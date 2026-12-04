@@ -5953,6 +5953,23 @@ serve_dispatch_outbound:
 	stp  x25, x26, [sp, #64]
 	stp  x27, x28, [sp, #80]
 	mov  x19, x0                     // exec
+	// ---- the INBOUND §5.2 ladder, as serve_register runs it: depth, 401 auth, 403 caller
+	//      capability. Each stage sends its own error and answers non-zero. This handler used to
+	//      run NONE of it (A-ARM64-004's finding, closed 2026-10-25): the `dispatch` operation was
+	//      served to an unauthenticated caller holding no capability at all. The order is
+	//      asm-x86_64's (A-ASM-019) and wasm-wat's — the caller is authorized BEFORE the params
+	//      are read, and the §1.4 PD-2 gate below is a SECOND, separate check on what leaves.
+	//      tools/pd2-test.c `e2e.inbound_*` pins each refusal beside its positive antecedent.
+	mov  x0, x19
+	bl   chain_depth_check
+	cbnz x0, .Lsdo_ret
+	mov  x0, x19
+	bl   verify_get_auth
+	cbnz x0, .Lsdo_ret
+	mov  x0, x19
+	bl   verify_get_cap
+	cbnz x0, .Lsdo_ret
+	mov  x0, x19
 	// ---- params.data. A dispatch-outbound with no params is a malformed REQUEST, answered
 	//      400 invalid_params — it used to return here having sent NOTHING, a §4.9(c) silent
 	//      drop billed to the caller's deadline. Same for a missing/non-text `target` (recipe

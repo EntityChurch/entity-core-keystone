@@ -122,9 +122,28 @@ no local reentry probe; the target-minted shape lives in the pd2-test fixtures i
   `handlers.include` with the literal-or-`*` ID matcher (`array_contains_star`) while §3.6 types
   `handlers` as PATH-scope; the new outbound gate uses the path matcher (`patterns_cover_local`).
   The two agree on every well-formed grant the oracle drives.
-- **This peer runs no authentication or caller-capability check on `dispatch-outbound` at all**
-  (wasm-wat runs `verify_auth` + `verify_cap` first). That is not one of R1–R16 and is left
-  as found; the handler is only reachable as a `--validate` scaffold.
+- **RESOLVED 2026-10-25 — `dispatch-outbound` now authenticates its caller.** *(This bullet used
+  to read: "This peer runs no authentication or caller-capability check on `dispatch-outbound` at
+  all (wasm-wat runs `verify_auth` + `verify_cap` first). That is not one of R1–R16 and is left as
+  found; the handler is only reachable as a `--validate` scaffold.")* `serve_dispatch_outbound` now
+  opens with the same §5.2 ladder `serve_register` runs — `chain_depth_check` → `verify_get_auth`
+  (401 `authentication_failed`) → `verify_get_cap` (403 `capability_denied`, rooted at the local
+  peer) — before any params are read, in asm-x86_64's order (A-ASM-019) and wasm-wat's. No new
+  authorization path: the three routines every other handler uses. `tools/pd2-test.c`'s e2e driver
+  now frames every request as the validator does (author T, root signed by T, a session capability
+  L→T in `included`), and adds four `e2e.inbound_*` refusals — no author, root signed by another
+  key, no `capability`, a capability rooted at a third peer — each on the COMPOSE request the gate
+  otherwise allows, plus an authorized antecedent through the same call (floor 77 → **82**).
+  `tools/pd2-plants.py` gains two plants (drop `verify_get_auth`; drop `verify_get_cap`), each
+  reddening exactly its two rows with both antecedents green: **21/21 caught**. One consequence,
+  stated rather than hidden: the C20 plant no longer reddens the e2e presented row, because an
+  authenticated caller's session capability needs our `system/peer` in the envelope (measured: drop
+  it and every authorized row goes 403), so the envelope already supplies what C20's bundle member
+  supplies; C20 is now observable through the direct `merge_bundle` row only, which still reddens.
+  Census @ `78db4a9` (executed set `7aa6f3de…`, check-set PASS, no `budget_exhausted`, default
+  budget): **`778 · 335P/336W/0F/107S`, moved 0 of 778**; `validate_echo_dispatch`,
+  `dispatch_outbound_reentry` and `t1_2_concurrent_reentry` PASS — the oracle's reentry caller is
+  authorized by the new check.
 - **The pinned check set reaches one row of this arc, and it does discriminate.** Planting the
   relaxation away (`target_minted_relax` always "relaxes nothing") moved the census to
   `778 · 333P/336W/2F/107S` — `dispatch_outbound_reentry` and `t1_2_concurrent_reentry` FAIL —

@@ -137,6 +137,28 @@ Legend: **[decision]** a build/profile choice · **[finding]** something the sub
   `system/capability/grants/{pattern}`. `$grant_path_for` matches the peer's own store, not the
   recipe's literal `/{local}/…`; the tolerance requirement is unchanged and is tested (case 21).
 
+  **Decision — R3 strips a schemed authority UNCONDITIONALLY; R11 keeps the peer-id test
+  (2026-10-25).** *(This used to be one conditional for both spellings: `$peer_relative_of`
+  normalized `entity://X` to `/X` and then stripped `X` only if peer-id-shaped, so
+  `entity://host/system/tree` answered `host/system/tree` — a Dimension 1 pattern no grant names,
+  i.e. silent over-denial, and the cohort divergence `asm-x86_64` logged as A-ASM-020. Found by the
+  x86_64 and arm64 sweeps independently.)* `$peer_relative_of` now follows recipe C18(c): on
+  `entity://X/p` the authority comes off by URI grammar whatever it looks like; on `/X/p` only a
+  peer-id-shaped first segment does. **Case 15** pins it and was RED (exit 15) on the old source
+  with case 13 — the peer-id-shaped antecedent — green; that run is also its plant. **`$extract_peer_of`
+  is deliberately left as it was**, and **case 33** pins that: C18 corrects R3 only, and R11 is
+  §1.4's `extract_peer`, whose normative pseudocode at v0.8.2.31 is `first = first_segment(uri);
+  if is_peer_id(first): return first; return local_peer_id`, beside §1.x's "Normalization strips
+  the scheme and produces an absolute path" — so a non-peer-id authority answers LOCAL, and R11's
+  call-site fallback then tests Dimension 4 against the connection's remote. **This is a cohort
+  divergence and is stated as one:** `asm-x86_64` and `asm-arm64` return the raw authority (`host`)
+  from `extract_peer_of` (C18(c) applied to R11 as well) and so refuse where this peer falls back to
+  the remote. Neither is wire-visible at the pinned oracle (no probe sends a non-peer-id authority);
+  the spec text is the tiebreak here, and whether `first_segment` of a schemed uri takes the
+  peer-id test is the coordinator's to route. `pd2-test` floor 31 → **33**. Census after the change
+  @ `78db4a9` (executed set `7aa6f3de…`, check-set PASS, no `budget_exhausted`, default budget):
+  **`778 · 335P/336W/0F/107S`, moved 0 of 778**; the three reentry checks PASS.
+
   **Decision — `params.operation` is now honoured** (defaulting to `echo`) and is forwarded to
   the downstream EXECUTE. It was hardcoded. **The gate must authorize what actually leaves**, and
   with the operation hardcoded Dimension 2's BYPASS row could never be driven from the wire. This

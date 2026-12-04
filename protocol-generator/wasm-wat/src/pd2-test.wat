@@ -56,11 +56,14 @@
 ;;   12  R3 "/{pidT}/system/tree" did not answer "system/tree"
 ;;   13  R3 "entity://{pidT}/system/tree" did not answer "system/tree"
 ;;   14  R3 "/{pidT}/system/protocol/connect" lost "system"
+;;   15  R3 "entity://host/system/tree" kept its NON-peer-id authority   [C18(c)]
 ;;   20  R4 peer-relative pattern built the wrong key
 ;;   21  R4 ABSOLUTE pattern built a different key (doubled peer segment)
 ;;   30  R11 schemed absolute uri did not answer the target peer
 ;;   31  R11 peer-relative uri did not answer the LOCAL peer
 ;;   32  R11 absolute non-peer-id first segment did not answer the LOCAL peer
+;;   33  R11 "entity://host/system/tree" did not answer the LOCAL peer (§1.4 extract_peer's
+;;       is_peer_id test applies to the authority — reasoning at the case)
 ;;   40  R10 COMPOSE refused          (valid credential + the grant covers)
 ;;   41  R10 BYPASS Dimension 1 allowed (handler pattern the grant does not cover)
 ;;   42  R10 BYPASS Dimension 2 allowed (operation the grant does not cover)
@@ -126,6 +129,7 @@
   (data $u_put    "put")                                          ;; 3
   (data $u_gkey   "system/capability/grants/system/validate/echo") ;; 45
   (data $u_cases  "pd2-test: CASES ")                             ;; 16
+  (data $u_host   "host")                                         ;; 4  (a NON-peer-id authority)
 
   ;; ── memory map, all inside 0x470000..0x47FFFF (between dispatch's rodata, which ends at
   ;; ── 0x466D40, and host.wat's event-loop tables at 0x480000 — neither of which this unit
@@ -160,6 +164,7 @@
   ;;   0x477000 narrow grant   0x477400 grant with an explicit `peers`
   ;;   0x477800 relax scope {include:[pidT]}   0x477C00 relax scope {include:[pidC]}
   ;;   0x478000 uri/path literals   0x478200.. runtime-built uris (4 × 0x200)
+;;   0x478180 "host" (4)   0x478A00 runtime-built "entity://host/system/tree" (25, own slot)
   ;;   0x479000 credT  0x479400 sigT  0x479800 credL  0x479C00 sigL
   ;;   0x47A000 credQ  0x47A400 sigQL 0x47A800 sigQT  0x47AC00 credX  0x47B000 sigX   (1 KiB each)
   ;;   0x47B400 credC  0x47B800 sigC   0x47C000 bundleCF (L, C, credC, sigC)
@@ -364,7 +369,7 @@
     (local $n i32) (local $m i32) (local $lpl i32) (local $tpl i32) (local $cpl i32)
     (local $bT i32) (local $bL i32) (local $bQ i32) (local $bX i32) (local $bNS i32)
     (local $gN i32) (local $gP i32) (local $sT i32) (local $sC i32)
-    (local $uA i32) (local $uB i32) (local $uC i32) (local $uD i32) (local $k i32) (local $bCF i32)
+    (local $uA i32) (local $uB i32) (local $uC i32) (local $uD i32) (local $k i32) (local $bCF i32) (local $uH i32)
     ;; 256 pages = 16 MiB. COUPLED TO dispatch.wat's MEMORY MAP: it keeps its store index at
     ;; 0xA00000 and grows the entity arena upward from 0xA10000, so a smaller grow runs off the
     ;; end on the first store write with an out-of-bounds trap that has no code-table entry and
@@ -428,6 +433,16 @@
     (local.set $uC (call $mk_abs (i32.const 0x470300) (local.get $tpl) (i32.const 0x478000) (i32.const 23) (i32.const 0x478600)))
     (local.set $n (call $peer_relative_of (i32.const 0x478600) (local.get $uC) (i32.const 0x47D000)))
     (call $expect_eq (i32.const 0x47D000) (local.get $n) (i32.const 0x478000) (i32.const 23) (i32.const 14))
+    ;; 15 — recipe C18(c): THE TWO SPELLINGS ARE NOT ONE CONDITIONAL. On `entity://X/p` the
+    ;;      authority X is stripped UNCONDITIONALLY — it is the authority by URI grammar, not a
+    ;;      segment that happens to look like a peer-id. Normalizing `entity://X` to `/X` and then
+    ;;      applying the peer-id test keeps a non-base58 authority: "host/system/tree". Case 13 is
+    ;;      this case's ANTECEDENT (a peer-id-shaped authority still strips), so a peer that strips
+    ;;      nothing reddens 13 and a peer that peer-id-tests the authority reddens only 15.
+    (memory.init $u_host (i32.const 0x478180) (i32.const 0) (i32.const 4))
+    (local.set $uH (call $mk_scheme (i32.const 0x478180) (i32.const 4) (i32.const 0x478060) (i32.const 11) (i32.const 0x478A00)))
+    (local.set $n (call $peer_relative_of (i32.const 0x478A00) (local.get $uH) (i32.const 0x47D000)))
+    (call $expect_eq (i32.const 0x47D000) (local.get $n) (i32.const 0x478060) (i32.const 11) (i32.const 15))
 
     ;; ── R4 · grant_path_for ──────────────────────────────────────────────────────────────
     ;; Both spellings must land on ONE key. §6.6's tree walk answers an ABSOLUTE pattern because
@@ -453,6 +468,16 @@
     ;; 32 — an ABSOLUTE uri whose first segment is not a peer-id also answers the local peer
     (call $extract_peer_of (i32.const 0x478040) (i32.const 12) (i32.const 0x47DC00) (i32.const 0x47DC80))
     (call $expect_eq (i32.const 0x47DC00) (i32.load (i32.const 0x47DC80)) (i32.const 0x420200) (local.get $lpl) (i32.const 32))
+    ;; 33 — a SCHEMED uri whose authority is NOT peer-id-shaped answers the LOCAL peer. This is
+    ;;      DELIBERATELY not C18(c)'s unconditional strip: C18 corrects R3 (the handler PATTERN,
+    ;;      where the authority must come off whatever it looks like), while R11 is §1.4's
+    ;;      `extract_peer`, whose normative pseudocode (v0.8.2.31 ENTITY-CORE-PROTOCOL.md) is
+    ;;      `first = first_segment(uri); if is_peer_id(first): return first; return local_peer_id`
+    ;;      — the peer-id test IS the rule there. Answering LOCAL is what lets R11's call-site
+    ;;      fallback test Dimension 4 against the connection's remote, which is where the frame
+    ;;      actually goes. Case 30 is the antecedent (a peer-id authority names the target).
+    (call $extract_peer_of (i32.const 0x478A00) (local.get $uH) (i32.const 0x47DC00) (i32.const 0x47DC80))
+    (call $expect_eq (i32.const 0x47DC00) (i32.load (i32.const 0x47DC80)) (i32.const 0x420200) (local.get $lpl) (i32.const 33))
 
     ;; ── R10 · the four-dimension gate ────────────────────────────────────────────────────
     ;; The grant under test is the one R14 mints: handlers=[system/validate/echo],

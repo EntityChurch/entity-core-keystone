@@ -4210,8 +4210,15 @@
   ;; probe, because a sub-dispatch that succeeds cannot report that the grant was read too
   ;; loosely."
   ;;
-  ;; The scheme is dropped first (`entity://X` normalizes to the absolute `/X`), then the first
-  ;; path segment is dropped ONLY IF IT IS A PEER-ID.
+  ;; THE TWO SPELLINGS ARE NOT ONE CONDITIONAL (recipe C18(c)):
+  ;;   entity://X/p  the authority X is stripped UNCONDITIONALLY — it is the authority by URI
+  ;;                 grammar, not a segment that happens to look like a peer-id;
+  ;;   /X/p          the first segment is stripped ONLY IF it is peer-id-shaped, and the
+  ;;                 leading '/' comes off either way;
+  ;;   p             already peer-relative → itself.
+  ;; ⚠ CORRECTED 2026-10-25. This function used to normalize `entity://X` to `/X` and then apply
+  ;; the peer-id test to X, so a non-base58 authority was KEPT (`entity://host/p` → `host/p`) —
+  ;; the cohort divergence asm-x86_64 logged as A-ASM-020. pd2-test case 15 pins it.
   ;;
   ;; ⚠ THE CONDITIONAL STRIP IS THE HALF A GREP CANNOT SEE, AND THE OBVIOUS TEST FOR IT IS
   ;; INERT. f("system/protocol/connect") == "system/protocol/connect" returns at the
@@ -4222,12 +4229,22 @@
   ;; grant unusable WHILE THE HANDSHAKE STAYS GREEN — the standing defect on smalltalk and forth.
   (func $peer_relative_of (export "peer_relative_of") (param $p i32) (param $len i32) (param $out i32) (result i32)
     (local $seglen i32) (local $adv i32)
-    ;; normalize_uri: "entity://X" → "/X". Advancing 8 of the scheme's 9 bytes leaves the
-    ;; SECOND '/' in place, which is the absolute form's own leading slash.
+    ;; schemed: drop "entity://" and the authority up to and including its closing '/',
+    ;; with NO peer-id test. "entity://X" with no path has nothing peer-relative → empty.
     (if (i32.ge_u (local.get $len) (i32.const 9))
       (then (if (call $streq (local.get $p) (i32.const 9) (i32.const 0x462380) (i32.const 9))
-        (then (local.set $p (i32.add (local.get $p) (i32.const 8)))
-              (local.set $len (i32.sub (local.get $len) (i32.const 8)))))))
+        (then (local.set $p (i32.add (local.get $p) (i32.const 9)))
+              (local.set $len (i32.sub (local.get $len) (i32.const 9)))
+              (block $ad (loop $al
+                (br_if $ad (i32.ge_u (local.get $seglen) (local.get $len)))
+                (br_if $ad (i32.eq (i32.load8_u (i32.add (local.get $p) (local.get $seglen))) (i32.const 0x2f)))
+                (local.set $seglen (i32.add (local.get $seglen) (i32.const 1)))
+                (br $al)))
+              (if (i32.ge_u (local.get $seglen) (local.get $len)) (then (return (i32.const 0))))
+              (local.set $adv (i32.add (local.get $seglen) (i32.const 1)))
+              (memory.copy (local.get $out) (i32.add (local.get $p) (local.get $adv))
+                           (i32.sub (local.get $len) (local.get $adv)))
+              (return (i32.sub (local.get $len) (local.get $adv)))))))
     (if (i32.eqz (local.get $len)) (then (return (i32.const 0))))
     ;; already peer-relative → itself. THE EARLY RETURN THAT MAKES THE SUGGESTED TEST INERT.
     (if (i32.ne (i32.load8_u (local.get $p)) (i32.const 0x2f))
@@ -4290,6 +4307,13 @@
   ;; Separate from $derive_handler, which answers the same question for `data.uri` but only for
   ;; the SCHEMED spelling and defaults the handler to system/tree. The target here is a PARAMS
   ;; field and arrives in any of §1.4's three spellings.
+  ;;
+  ;; ⚠ THE PEER-ID TEST APPLIES TO A SCHEMED AUTHORITY HERE, and that is deliberate — unlike R3's
+  ;; $peer_relative_of above (recipe C18(c)). §1.4's normative `extract_peer` is
+  ;; `if is_peer_id(first_segment(uri)): return first; return local_peer_id` over the NORMALIZED
+  ;; (absolute) uri, so `entity://host/p` answers LOCAL and the call site's connection-remote
+  ;; fallback takes over. asm-x86_64 / asm-arm64 return `host` instead; logged in A-WAT-009 and
+  ;; pinned by pd2-test case 33.
   (func $extract_peer_of (export "extract_peer_of") (param $p i32) (param $len i32) (param $out i32) (param $lenp i32)
     (local $seglen i32)
     (if (i32.ge_u (local.get $len) (i32.const 9))

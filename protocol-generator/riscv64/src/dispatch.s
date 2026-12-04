@@ -6253,6 +6253,7 @@ fill_incl_ent:
 # ⛔ SINCE THE 0.8.2.31 SWEEP THIS IS A §1.4 OUTBOUND SUB-DISPATCH, AND IT IS GATED BEFORE IT
 # LEAVES THE PEER (R10). Before the sweep this body forwarded the presented credential
 # unconditionally and answered NOTHING when it was absent (a §4.9(c) silent drop). In order:
+#   0   the inbound §5.2 ladder: depth → 401 auth → 403 caller capability (A-RISCV-010, closed);
 #   1   params.data / target / value read; any missing → 400 invalid_params (R2's own `value`
 #       row; recipe C13 for `target`, which had no answer at all before);
 #   2   R1  the three credential carriers, PLURAL first, singular as a list of one;
@@ -6263,8 +6264,8 @@ fill_incl_ent:
 #   7   R6+R9 presented arm only: the merged bundle (over-size → 403), then the relaxation;
 #   8   R10+R13 the four-dimension gate → 403 capability_denied;
 #   9   R12 the ambient arm's EXECUTE carries NO `capability` field at all.
-# Recipe C7(b): this peer's dispatch layer resolves only the CALLER's capability (and on this
-# path, not even that — see A-RISCV-010), so there is no resolved handler grant to carry down;
+# Recipe C7(b): this peer's dispatch layer resolves only the CALLER's capability (step 0; until
+# 2026-10-25 not even that on this path — A-RISCV-010), so there is no resolved handler grant to carry down;
 # the store read in step 6 is the sole option, not a drift risk.
 	.type serve_dispatch_outbound, @function
 	.globl serve_dispatch_outbound
@@ -6281,6 +6282,23 @@ serve_dispatch_outbound:
 	sd   s7, 64(sp)
 	mv   s0, sp
 	mv   s1, a0                      # exec (was r12)
+	# ---- 0. the INBOUND §5.2 ladder, as serve_register runs it: depth, 401 auth, 403 caller
+	#      capability. Each stage sends its own error and answers non-zero. This handler used to
+	#      run NONE of it (A-RISCV-010, closed 2026-10-25): the `dispatch` operation was served to
+	#      an unauthenticated caller holding no capability at all. The order is asm-x86_64's
+	#      (A-ASM-019) and wasm-wat's — the caller is authorized BEFORE the params are read, and
+	#      the §1.4 PD-2 gate below is a SECOND, separate check on what leaves the peer.
+	#      tools/pd2-test.c `h_inbound_*` pins each refusal beside its positive antecedent.
+	mv   a0, s1
+	call chain_depth_check
+	bnez a0, .Lsdo_ret
+	mv   a0, s1
+	call verify_get_auth
+	bnez a0, .Lsdo_ret
+	mv   a0, s1
+	call verify_get_cap
+	bnez a0, .Lsdo_ret
+	mv   a0, s1
 	# ---- 1. pd = exec.params.data → s2 -------------------------------------------------------
 	lla  a1, k_params
 	li   a2, 6

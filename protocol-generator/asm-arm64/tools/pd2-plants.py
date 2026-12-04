@@ -95,6 +95,18 @@ PLANTS = [
      sub_in(*RELAX, "\tbl   memeq\n\tcbnz x0, .Ltm_no\n", "\tbl   memeq\n"),
      ["r9c1.self_minted_credential_with_target_local_relaxes_nothing"],
      ["r9c1.antecedent_self_minted_chain_verifies_in_the_local_frame"]),
+    ("inbound: dispatch-outbound skips verify_get_auth (A-ARM64-004's closed finding)",
+     sub_in(*SDO, "\tmov  x0, x19\n\tbl   verify_get_auth\n\tcbnz x0, .Lsdo_ret\n", ""),
+     ["e2e.inbound_no_author_is_401_authentication_failed",
+      "e2e.inbound_root_signature_by_another_key_is_401_authentication_failed"],
+     ["e2e.presented_target_minted_singular_carriers_emit_the_execute",
+      "e2e.inbound_antecedent_authorized_caller_still_emits"]),
+    ("inbound: dispatch-outbound skips verify_get_cap (the caller's capability)",
+     sub_in(*SDO, "\tmov  x0, x19\n\tbl   verify_get_cap\n\tcbnz x0, .Lsdo_ret\n", ""),
+     ["e2e.inbound_no_caller_capability_is_403_capability_denied",
+      "e2e.inbound_caller_capability_not_rooted_at_us_is_403_capability_denied"],
+     ["e2e.presented_target_minted_singular_carriers_emit_the_execute",
+      "e2e.inbound_antecedent_authorized_caller_still_emits"]),
     ("R2: a partial triple read as presented",
      sub_in(*SDO, "\tcmp  x9, #3\n\tb.ne .Lsdo_400\n", "\tcmp  x9, #3\n"),
      ["e2e.r2_credential_alone_is_400_invalid_params", "e2e.r2_two_of_three_is_400_invalid_params"]),
@@ -120,8 +132,13 @@ PLANTS = [
            sub_in("merge_bundle", "target_minted_relax", "5:\t// C20 — our own identity\n", "5:\tb    9f\n"),
            sub_in("merge_bundle", "target_minted_relax", "\tadr_l x0, b_bundle\n\tb    .Lmb_ret\n",
                   "9:\tadr_l x0, b_bundle\n\tb    .Lmb_ret\n")),
-     ["r6.credential_resolves_out_of_the_merged_bundle_with_our_identity_in_it",
-      "e2e.presented_target_minted_singular_carriers_emit_the_execute"]),
+     # The e2e presented row USED to be named here too. Since dispatch-outbound authenticates its
+     # caller (2026-10-25), an e2e request that reaches the gate at all carries a session capability
+     # granted by US, whose verification needs our system/peer entity in the envelope's `included`
+     # (measured: drop it and every authorized e2e row goes 403). So on the end-to-end path the
+     # envelope already supplies our identity and C20's bundle member is redundant there; the
+     # property is now observable only through the direct merge_bundle row, which still reddens.
+     ["r6.credential_resolves_out_of_the_merged_bundle_with_our_identity_in_it"]),
     ("R6: verify against the bare envelope, no merge",
      sub_in(*SDO, "\tbl   merge_bundle\n", "\tmov  x0, x0\n"),
      ["e2e.presented_target_minted_singular_carriers_emit_the_execute",
