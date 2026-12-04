@@ -58,6 +58,23 @@ let peer_id_of (peer : Model.entity) : string option =
   | Some 0x01, Some pk -> Some (peer_id_of_pubkey pk)
   | _ -> None
 
+(* [binds_peer_id presented public_key] is §4.6 step 3 (0.8.2.29): "This step tests
+   the BINDING, not the FORM [MUST]. The derivation is run in the hash_type the
+   presented peer_id declares, not in the canonical one" -- so a well-formed
+   SHA-256-form id (hash_type 0x01) for this Ed25519 key binds, as does the identity
+   form. On a binding it answers the CANONICAL form ("canonicalize on acceptance",
+   §1.5); [None] is different key material or an unparseable id, which the caller
+   answers 401 identity_mismatch exactly as before. Until 2026-10-01 the presented
+   string was compared to the canonical derivation, refusing a correct binding. *)
+let binds_peer_id (presented : string) (public_key : string) : string option =
+  match Peer_id.parse presented with
+  | exception _ -> None
+  | { Peer_id.key_type = 0x01; hash_type = 0x00; digest } when String.equal digest public_key ->
+      Some (peer_id_of_pubkey public_key)
+  | { Peer_id.key_type = 0x01; hash_type = 0x01; digest } when String.equal digest (Hash.sha256 public_key) ->
+      Some (peer_id_of_pubkey public_key)
+  | _ -> None
+
 let of_seed (seed : string) : t =
   let public_key = Sign.public_of_seed seed in
   let peer_entity = peer_entity_of_pubkey public_key in

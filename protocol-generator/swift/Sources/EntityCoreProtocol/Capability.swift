@@ -270,13 +270,15 @@ public enum Capability {
     public static func checkPermission(
         operation: String, handlerPattern: String, targetPeer: String,
         resourceTarget: ResourceTarget?, grants: [GrantEntry],
-        localPeerID: String, granterFrame: String
+        localPeerID: String, granterFrame: String, canonicalPeer: PeerCanonicalizer
     ) -> Bool {
         for g in grants {
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
+            // §5.2 resolve_peer_scope (0.8.2.29, R-g) before the literal match; an
+            // unresolvable exclude skips this grant (another may still authorize).
             let peersScope = g.peers ?? Scope(include: [localPeerID])
-            if !matchesScope(targetPeer, peersScope, frame: localPeerID, kind: .id) { continue }
+            if !peersMatch(targetPeer, peersScope, localPeerID: localPeerID, canonical: canonicalPeer) { continue }
             if let rt = resourceTarget {
                 if !checkResourceScope(rt, g.resources, localPeerID: localPeerID, granterFrame: granterFrame) { continue }
             }
@@ -1039,7 +1041,8 @@ public enum Capability {
         localPeerID: String, targetPeerID: String, handlerPattern: String, operation: String,
         handlerGrant: Entity, resource: ResourceTarget, cred: Entity?,
         included: [HashKey: Entity], now: UInt64, resolve: Resolver,
-        granterPeerID: (Entity) -> String?, isRevoked: (Entity) -> Bool
+        granterPeerID: (Entity) -> String?, isRevoked: (Entity) -> Bool,
+        canonicalPeer: PeerCanonicalizer
     ) -> Bool {
         // Computed FIRST and consulted LAST, so no credential can stand in for 1-3.
         let relaxTo: Scope? = cred.flatMap {
@@ -1055,9 +1058,13 @@ public enum Capability {
             // Dimension 4. §5.2's default for an absent `peers` scope is
             // {include: [local_peer_id]}, so a foreign target fails unless this grant
             // names it or a target-minted credential relaxes it.
+            //
+            // R-g (§5.2, 0.8.2.29): BOTH `peers` matchers here resolve first — the
+            // grant's own scope and the credential's relaxation alike. A relaxation
+            // whose exclude cannot be resolved relaxes nothing.
             let peers = g.peers ?? Scope(include: [localPeerID])
-            if matchesScope(targetPeerID, peers, frame: localPeerID, kind: .id) { return true }
-            if let r = relaxTo, matchesScope(targetPeerID, r, frame: localPeerID, kind: .id) { return true }
+            if peersMatch(targetPeerID, peers, localPeerID: localPeerID, canonical: canonicalPeer) { return true }
+            if let r = relaxTo, peersMatch(targetPeerID, r, localPeerID: localPeerID, canonical: canonicalPeer) { return true }
         }
         return false
     }

@@ -289,12 +289,69 @@ let resolve_granter_peer_id ~resolve_fn (cap : Model.entity) : string option =
        | Some g -> Identity.peer_id_of g                   (* multisig / no single key → local *)
        | None -> None)                                     (* unresolvable granter → local *)
 
+(* ── §5.2 resolve_peer_scope (0.8.2.29) — FORM canonicalization of `peers` ──── *)
+
+(* [canonical_peer_id ~store p] is §1.5 FORM canonicalization of one peer-id value.
+   The table is the one this peer verifies with (R-b): Ed25519 only.
+     - identity form (key_type 0x01, hash_type 0x00, a 32-byte key) IS canonical and
+       resolves to itself;
+     - SHA-256 form (hash_type 0x01) resolves only if the public key is ON HAND -- a
+       stored system/peer whose key hashes to the digest -- and then to that peer's
+       derived peer_id (§7.4 peer_id_of);
+     - anything else (unparseable, another key type, a SHA-256 handle for a peer
+       never seen) is UNRESOLVABLE: [None]. *)
+let canonical_peer_id ~store (p : string) : string option =
+  match Peer_id.parse p with
+  | exception _ -> None
+  | { Peer_id.key_type = 0x01; hash_type = 0x00; digest } when String.length digest = 32 ->
+      Some (Identity.peer_id_of_pubkey digest)
+  | { Peer_id.key_type = 0x01; hash_type = 0x01; digest } ->
+      List.find_map
+        (fun pe ->
+          match Model.bytes_field pe "public_key" with
+          | Some pk when String.equal (Hash.sha256 pk) digest -> Identity.peer_id_of pe
+          | _ -> None)
+        (Store.peer_entities store)
+  | _ -> None
+
+(* [resolve_peer_scope ~store s] is §5.2's resolve_peer_scope (0.8.2.29), run before
+   EVERY `peers` match. FAIL-CLOSED ASYMMETRIC, and the asymmetry is the point:
+
+     "UNRESOLVABLE INCLUDE -> DROP IT. The grant is narrower than its author wrote,
+      which is the fail-CLOSED direction" -- and with nothing left the grant covers
+      no peer, so it is skipped ([None]);
+     "UNRESOLVABLE EXCLUDE -> REFUSE THE GRANT. ... treating "cannot tell" as "does
+      not match" carves out nothing: the grant is SILENTLY WIDER than its author
+      wrote and the excluded peer is admitted." -- [None].
+
+   [*] passes through on both sides. [None] means "skip this grant"; another grant
+   may still authorize. *)
+let resolve_peer_scope ~store (s : scope) : scope option =
+  let canon p = if String.equal p "*" then Some p else canonical_peer_id ~store p in
+  match List.filter_map canon s.incl with
+  | [] -> None
+  | incl ->
+      let excl = List.map canon s.excl in
+      if List.mem None excl then None
+      else Some { incl; excl = List.filter_map Fun.id excl }
+
+(* The one `peers` matcher every call site uses: resolve, then the literal id-scope
+   match. An unresolvable scope matches nothing. *)
+let peers_match ~local_peer ~store (target_peer : string) (s : scope) : bool =
+  match resolve_peer_scope ~store s with
+  | Some r -> matches_scope ~local_peer ~kind:Id_scope target_peer r
+  | None -> false
+
 (* check_permission gates the wire request at the dispatch authorization boundary.
    [~granter_peer] is the §PR-8 canonicalization frame for the cap's grant resource
    patterns (resolved at the dispatch site via [resolve_granter_peer_id]); every
    other dimension — operation, handler, target peer scope — stays on the local
-   frame. Per §3.2.3 the v7.73 gate is this dispatch boundary only. *)
-let check_permission ~local_peer ~granter_peer (exec : Model.entity) (token : Model.entity)
+   frame. Per §3.2.3 the v7.73 gate is this dispatch boundary only.
+
+   [~store] is the resolver §5.2's resolve_peer_scope needs (0.8.2.29): the `peers`
+   dimension is FORM-canonicalized before the literal match, and a SHA-256-form id
+   resolves only against a key the store holds. *)
+let check_permission ~local_peer ~granter_peer ~store (exec : Model.entity) (token : Model.entity)
     ~(handler_pattern : string) : verdict =
   let operation = Option.value ~default:"" (Model.text_field exec "operation") in
   let uri = Option.value ~default:"" (Model.text_field exec "uri") in
@@ -304,7 +361,7 @@ let check_permission ~local_peer ~granter_peer (exec : Model.entity) (token : Mo
     matches_scope ~local_peer ~kind:Id_scope operation g.operations
     && matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
     && (let peers = Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers in
-        matches_scope ~local_peer ~kind:Id_scope target_peer peers)
+        peers_match ~local_peer ~store target_peer peers)
     && (match resource with
         | None -> true
         | Some r -> check_resource_scope ~local_peer ~granter_peer r g.resources)
@@ -1090,10 +1147,12 @@ let check_outbound_sub_dispatch ~(local_peer : string) ~(target_peer : string)
     (* Dimension 4. §5.2's default for an absent [peers] scope is
        {include: [local_peer_id]}, so a foreign target fails unless this grant names it
        or a target-minted credential relaxes it. *)
-    && (matches_scope ~local_peer ~kind:Id_scope target_peer
+    (* R-g: BOTH `peers` matchers resolve first (§5.2 resolve_peer_scope) -- the
+       grant's own scope and the credential's relaxation alike. *)
+    && (peers_match ~local_peer ~store target_peer
           (Option.value ~default:{ incl = [ local_peer ]; excl = [] } g.peers)
         || (match relax_to with
-            | Some s -> matches_scope ~local_peer ~kind:Id_scope target_peer s
+            | Some s -> peers_match ~local_peer ~store target_peer s
             | None -> false))
   in
   List.exists grant_ok (grants_of_token handler_grant)

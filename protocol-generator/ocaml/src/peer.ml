@@ -24,12 +24,18 @@ type conn = {
      connection and await its correlated EXECUTE_RESPONSE (§6.11 reentry). Set by the
      transport; None when the request did not arrive over a reentrant connection. *)
   mutable outbound : (Model.envelope -> Model.envelope option) option;
+  (* The same seam with a PER-REQUEST deadline in seconds (R-h, GUIDE-CONFORMANCE
+     §7a.1b / §6.11(c)): the timer belongs to the CALL, never to the connection. None
+     on a connection that cannot honour one -- the caller then answers as for a
+     missing seam rather than silently waiting without the deadline. *)
+  mutable outbound_within :
+    (Model.envelope -> float -> [ `Reply of Model.envelope | `Closed | `Timeout ]) option;
   mutable out_counter : int;                (* connection-scoped outbound request_id counter *)
 }
 
 let new_conn () =
   { established = false; issued_nonce = None; hello_peer_id = None;
-    outbound = None; out_counter = 0 }
+    outbound = None; outbound_within = None; out_counter = 0 }
 
 (* A handler outcome: status, result entity, and any protocol entities to bundle. *)
 type outcome = { status : int; result : Model.entity; included : (string * Model.entity) list }
@@ -179,11 +185,26 @@ let mint_token (t : t) ~grantee_hash ?parent ?created_at ?expires_at
    EXECUTE carries no [capability] field and the bundle carries no cap, granter or
    cap-signature. It still authenticates as this peer -- §5.2a's auth class is a
    separate question from whether any capability covers the request. *)
+(* [?deadline_ms] applies GUIDE-CONFORMANCE §7a.1b's per-request deadline through
+   [conn.outbound_within] (R-h); absent, the plain seam is used exactly as before.
+   Answers [`Reply env], [`No_seam] (no reentrant connection, or it closed first) or
+   [`Timeout] (the deadline expired; the caller surfaces 503 recv_timeout). *)
 let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string)
-    ~(params : Model.entity) ?(resource : Cbor.t option) ~(capability : Model.entity option)
-    ~(granter_peers : Model.entity list) ~(capability_signatures : Model.entity list) () : Model.envelope option =
-  match conn.outbound with
-  | None -> None   (* no reentrant connection → seam unavailable *)
+    ~(params : Model.entity) ?(resource : Cbor.t option) ?(deadline_ms : int64 option)
+    ~(capability : Model.entity option)
+    ~(granter_peers : Model.entity list) ~(capability_signatures : Model.entity list) ()
+    : [ `Reply of Model.envelope | `No_seam | `Timeout ] =
+  let send : (Model.envelope -> [ `Reply of Model.envelope | `No_seam | `Timeout ]) option =
+    match deadline_ms, conn.outbound, conn.outbound_within with
+    | None, Some send, _ ->
+        Some (fun req -> match send req with Some e -> `Reply e | None -> `No_seam)
+    | Some ms, _, Some within ->
+        let d = Int64.to_float ms /. 1000. in
+        Some (fun req -> match within req d with `Reply e -> `Reply e | `Closed -> `No_seam | `Timeout -> `Timeout)
+    | _ -> None
+  in
+  match send with
+  | None -> `No_seam   (* no reentrant connection → seam unavailable *)
   | Some send ->
       conn.out_counter <- conn.out_counter + 1;
       let request_id = "out-" ^ string_of_int conn.out_counter in
@@ -347,13 +368,26 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
                             | None -> false)
                         | None -> false
                       in
+                      (* step 3: identity binding -- the BINDING, not the FORM (§4.6,
+                         0.8.2.29; R-i). [canonical] is what every later comparison
+                         and lookup uses. *)
+                      let canonical = Option.bind claimed_peer (fun c -> Identity.binds_peer_id c public_key) in
                       if not sig_ok then err 401 "authentication_failed"
-                      (* step 3: identity binding *)
-                      else if claimed_peer <> Some (Identity.peer_id_of_pubkey public_key) then
+                      else if canonical = None then
                         err 401 "identity_mismatch"
-                      else if conn.hello_peer_id <> None && conn.hello_peer_id <> claimed_peer then
+                      (* hello vs authenticate, compared CANONICALLY: a hello in one
+                         well-formed spelling and an authenticate in another, for the
+                         same key, are one identity. *)
+                      else if (match conn.hello_peer_id with
+                               | Some h -> Identity.binds_peer_id h public_key <> canonical
+                               | None -> false) then
                         err 401 "identity_mismatch"
                       else begin
+                        (* Canonicalize on acceptance (§1.5): [hello_peer_id] is read
+                           later as the remote's identity (dispatch-outbound's PD-2
+                           target fallback), so from here on it is the canonical form. *)
+                        conn.hello_peer_id <- canonical;
+                        let claimed_peer = canonical in
                         (* success: mint the initial capability for the remote (§4.4 /
                            §6.9a). Scope derived from the declared seed policy read from
                            the tree — NOT a hardcoded initialGrants/openGrants fork
@@ -1096,6 +1130,10 @@ let echo_handler (_t : t) (exec : Model.entity) : outcome =
    §6.11 reentry seam back to the caller (target/operation/value in params), return the
    downstream response. The reentry direction can only be authorized by the caller, so
    the caller carries the cap it minted for this peer in-band (three nested entities). *)
+(* The largest deadline_ms this peer honours: 10 minutes. §7a.1b requires refusing
+   what cannot be honoured, not any particular ceiling. *)
+let max_deadline_ms = 600_000L
+
 let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
     ~(own_grant : Model.entity)
     ~(included : (string * Model.entity) list) : outcome =
@@ -1148,12 +1186,30 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
         List.length (List.filter (fun b -> b)
           [ capability <> None; non_empty granter_peers; non_empty cap_signatures ])
       in
-      match Model.field p "value" with
-      | None -> err 400 "invalid_params" ~message:"dispatch-outbound requires value"
-      | Some value when n_present <> 0 && n_present <> 3 ->
+      (* GUIDE-CONFORMANCE §7a.1b (R-h): an optional per-request deadline for THIS
+         invocation's outbound reentry EXECUTE, independent of the triple's
+         all-or-none rule. "A value of 0, or a non-integer, is 400 invalid_params",
+         and "A peer that cannot honour the requested deadline_ms MUST refuse the
+         invocation with 400 invalid_params. It MUST NOT apply a different value" --
+         so a value above [max_deadline_ms] is REFUSED, never clamped. [Cbor.Uint]
+         carries an unsigned int64, so the comparisons are unsigned. *)
+      let deadline =
+        match Model.field p "deadline_ms" with
+        | None -> Ok None
+        | Some (Cbor.Uint ms) when Int64.equal ms 0L ->
+            Error "deadline_ms must be a positive integer"
+        | Some (Cbor.Uint ms) when Int64.unsigned_compare ms max_deadline_ms > 0 ->
+            Error "deadline_ms exceeds what this peer can honour"
+        | Some (Cbor.Uint ms) -> Ok (Some ms)
+        | Some _ -> Error "deadline_ms must be a positive integer"
+      in
+      match Model.field p "value", deadline with
+      | None, _ -> err 400 "invalid_params" ~message:"dispatch-outbound requires value"
+      | Some _, Error m -> err 400 "invalid_params" ~message:m
+      | Some value, Ok _ when n_present <> 0 && n_present <> 3 ->
           ignore value;
           err 400 "invalid_params" ~message:"dispatch-outbound reentry authority is all-or-none"
-      | Some value -> (
+      | Some value, Ok deadline_ms -> (
           let has_cred = n_present = 3 in
           let granter_peers = if has_cred then Option.value ~default:[] granter_peers else [] in
           let cap_signatures = if has_cred then Option.value ~default:[] cap_signatures else [] in
@@ -1220,11 +1276,13 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
               else
                 match
                   outbound_dispatch t conn ~uri:target ~operation ~params:inner ~resource
-                    ~capability:cred ~granter_peers ~capability_signatures:cap_signatures ()
+                    ?deadline_ms ~capability:cred ~granter_peers ~capability_signatures:cap_signatures ()
                 with
                 (* ASCII-only wire message (AGENTS.md) — see the forbidden_pattern arm. *)
-                | None -> err 503 "no_outbound_seam" ~message:"no live section 6.11 reentry connection"
-                | Some env ->
+                | `No_seam -> err 503 "no_outbound_seam" ~message:"no live section 6.11 reentry connection"
+                (* §6.11(c) expiry surfaces as recv_timeout (§7a.1b). *)
+                | `Timeout -> err 503 "recv_timeout" ~message:"outbound reentry exceeded deadline_ms"
+                | `Reply env ->
                     let status = Option.value ~default:0L (Model.uint_field env.Model.root "status") in
                     let result_cbor = Option.value ~default:(Cbor.Map []) (Model.field env.Model.root "result") in
                     ok
@@ -1381,7 +1439,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                         | Some p -> p
                         | None -> t.local_peer
                       in
-                      match Capability.check_permission ~local_peer:t.local_peer ~granter_peer exec cap ~handler_pattern:pattern with
+                      match Capability.check_permission ~local_peer:t.local_peer ~granter_peer ~store:t.store exec cap ~handler_pattern:pattern with
                       | Capability.Deny -> err 403 "capability_denied"
                       | Capability.Allow -> (
                           (* §6.5 (0.8.3.13): "The handler grant is validated AFTER

@@ -17,6 +17,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0   /* not on every platform; SIGPIPE is then the platform default */
+#endif
+
 #define BADFD ((uint32_t)0xFFFFFFFFu)
 
 /* tcpListen : UInt16 -> IO UInt32 */
@@ -80,7 +84,11 @@ LEAN_EXPORT lean_obj_res ec_tcp_send(uint32_t fd, b_lean_obj_arg data, lean_obj_
     const uint8_t *ptr = lean_sarray_cptr(data);
     size_t off = 0;
     while (off < len) {
-        ssize_t n = send((int)fd, ptr + off, len - off, 0);
+        /* MSG_NOSIGNAL: a send to a connection the other side has closed is an
+           ordinary error (EPIPE), never a process-killing SIGPIPE. Since R-j a peer
+           keeps answering in-flight requests across a refusal, and a client that
+           hung up must not take the host down with it. */
+        ssize_t n = send((int)fd, ptr + off, len - off, MSG_NOSIGNAL);
         if (n <= 0) break;
         off += (size_t)n;
     }

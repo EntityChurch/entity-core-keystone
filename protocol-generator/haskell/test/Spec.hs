@@ -10,6 +10,10 @@ import qualified HashFormatSpec
 import qualified MultiSigSpec
 import qualified PD2Spec
 import qualified PeerIdOfSpec
+import qualified PeerScopeSpec
+import qualified BindingSpec
+import qualified TagAndOrderSpec
+import qualified LiveSpec
 import qualified PropertySpec
 import qualified ScopeAlgebraSpec
 import qualified ServeBoundSpec
@@ -31,3 +35,7 @@ main = hspec $ do
   GrantDispatchSpec.spec
   HashFormatSpec.spec
   PeerIdOfSpec.spec
+  PeerScopeSpec.spec
+  BindingSpec.spec
+  TagAndOrderSpec.spec
+  LiveSpec.spec

@@ -271,6 +271,10 @@ extension Peer {
     /// inbound connection (reentry), awaits the response, and relays it VERBATIM.
     /// The relay MUST NOT re-wrap `value` (the §7b matrix pin). Cap-passing
     /// convention: in-band params (Go ruling (a)).
+    /// The largest `deadline_ms` this peer honours: 10 minutes. §7a.1b requires
+    /// REFUSING what cannot be honoured, not any particular ceiling.
+    static let maxDeadlineMs: UInt64 = 600_000
+
     func dispatchOutboundHandler(operation: String, requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
         guard operation == "dispatch" else {
             return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
@@ -319,6 +323,20 @@ extension Peer {
             ?? decodeEntity(p.mapValue("reentry_cap_signature")).map { [$0] }
         guard let value = p.mapValue("value") else {
             return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+        }
+        // GUIDE-CONFORMANCE §7a.1b (R-h): an optional per-request deadline for THIS
+        // invocation's outbound reentry EXECUTE, independent of the triple's
+        // all-or-none rule below. `0` or a non-integer is 400 invalid_params; a value
+        // this peer cannot honour is 400 invalid_params too — "It MUST NOT apply a
+        // different value" — so a value above the ceiling is REFUSED, never clamped.
+        // Absent is today's behaviour. Validated before anything is sent: a refused
+        // deadline never dispatches.
+        var deadlineMs: UInt64?
+        if let dv = p.mapValue("deadline_ms") {
+            guard case let .uint(ms) = dv, ms > 0, ms <= Peer.maxDeadlineMs else {
+                return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+            }
+            deadlineMs = ms
         }
         // The triple is ALL-OR-NONE (§7a.1): all three present selects the PRESENTED
         // arm, all three absent selects the AMBIENT arm, and a PARTIAL set is 400
@@ -378,7 +396,14 @@ extension Peer {
         // Originate over the inbound connection (§6.11 reentry). The transport
         // demuxes the EXECUTE_RESPONSE back to us by request_id.
         let outEnvBytes = try Wire.encodeEnvelope(root: outExec, included: execIncluded)
-        let respEnv = try await outbound(outEnvBytes)
+        let respEnv: Envelope
+        do {
+            respEnv = try await outbound(outEnvBytes, deadlineMs)
+        } catch OutboundError.recvTimeout {
+            // §6.11(c) expiry surfaces as `recv_timeout` (§7a.1b), 503 — the deadline
+            // the caller set, not a fault of this peer's.
+            return try errorResponse(requestID: requestID, status: 503, code: "recv_timeout")
+        }
         // Relay the downstream result entity VERBATIM under `result` (no unwrapping).
         let downStatus = respEnv.root.data.uintAt("status") ?? 0
         let downResult = respEnv.root.data.mapValue("result") ?? .null
@@ -463,12 +488,14 @@ extension Peer {
         if let c = cred, let ch = c.contentHash {
             credRevoked = await isRevoked(cap: c, capHash: ch, snapshot: snapshot)
         }
+        let canonicalPeer = await peerCanonicalizer()
         return Capability.checkOutboundSubDispatch(
             localPeerID: localPeerID, targetPeerID: targetPeerID, handlerPattern: relTarget,
             operation: operation, handlerGrant: ownGrant, resource: resource, cred: cred,
             included: snapshot, now: nowMillis(), resolve: resolver,
             granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) },
-            isRevoked: { _ in credRevoked })
+            isRevoked: { _ in credRevoked },
+            canonicalPeer: canonicalPeer)
     }
 
     /// Rebuild a `BuiltEntity` (with wire bytes + content_hash) from an `Entity`

@@ -237,6 +237,42 @@ def matchesScope (localPeer : String) (value : String) (s : Scope) (kind : Scope
     if excludeUnmatchable localPeer s.excl then false   -- 0.8.2.21 — deny
     else covered localPeer localPeer value s.incl && !covered localPeer localPeer value s.excl
 
+-- ── §5.2 resolve_peer_scope (0.8.2.29; R-g of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13) ──
+
+/-- §1.5 FORM canonicalization of a `peers` scope, applied before EVERY `peers` match
+(inbound `checkPermission`, the §1.4 PD-2 gate's grant AND its credential relaxation).
+`peers` is the one id-scope dimension whose values are peer-ids, so it is the one this
+reaches; it is orthogonal to the §5.4 PATH canonicalization the id-scope matcher
+forbids.
+
+`resolve` is `canonical_peer_id`: the canonical spelling of a peer-id, or `none` when
+it cannot be resolved (a SHA-256-form handle whose public key is not on hand, an
+unparseable value, a key type outside the verify table). The shell builds it from the
+store — passed as a parameter so this stays pure, as `.31`'s C27 did for revocation.
+
+FAIL-CLOSED ASYMMETRIC, and the asymmetry is the point:
+* an UNRESOLVABLE INCLUDE is DROPPED — the grant is narrower than its author wrote;
+  nothing left → `none`, and the caller skips the grant;
+* an UNRESOLVABLE EXCLUDE REFUSES THE GRANT (`none`) — reading "cannot tell" as "does
+  not match" carves out nothing and admits the excluded peer.
+`*` passes through on both sides. -/
+def resolvePeerScope (resolve : String → Option String) (s : Scope) : Option Scope :=
+  let incl := s.incl.filterMap (fun p => if p == "*" then some p else resolve p)
+  if incl.isEmpty then none
+  else
+    match s.excl.mapM (fun p => if p == "*" then some p else resolve p) with
+    | some excl => some { incl, excl }
+    | none => none
+
+/-- The `peers` dimension of one grant, resolved: §5.2's default
+`{include: [local_peer_id]}` when absent, then `resolvePeerScope`; `none` (skip the
+grant) on an unresolvable exclude or an include that resolved to nothing. -/
+def peersMatch (resolve : String → Option String) (localPeer targetPeer : String)
+    (s : Scope) : Bool :=
+  match resolvePeerScope resolve s with
+  | some ps => matchesScope localPeer targetPeer ps .id
+  | none => false
+
 -- ── §5.6 attenuation (the T5a surface) ───────────────────────────────────────
 
 /-- §5.6 scope subset under per-side §5.5a granter frames: every child include is
@@ -542,8 +578,8 @@ def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : 
 
 /-- §5.2 dispatch authorization gate. `granterPeer` is the §PR-8 frame for the
 cap's resource patterns; every other dimension stays local. -/
-def checkPermission (localPeer granterPeer : String) (exec token : Entity)
-    (handlerPattern : String) : Verdict :=
+def checkPermission (resolve : String → Option String) (localPeer granterPeer : String)
+    (exec token : Entity) (handlerPattern : String) : Verdict :=
   let operation := (textField exec "operation").getD ""
   let uri := (textField exec "uri").getD ""
   let targetPeer := extractPeer localPeer uri
@@ -551,8 +587,7 @@ def checkPermission (localPeer granterPeer : String) (exec token : Entity)
   let grantOk (g : Grant) : Bool :=
     matchesScope localPeer operation g.operations .id
     && matchesScope localPeer handlerPattern g.handlers .path
-    && (let peers := g.peers.getD { incl := [localPeer], excl := [] }
-        matchesScope localPeer targetPeer peers .id)
+    && peersMatch resolve localPeer targetPeer (g.peers.getD { incl := [localPeer], excl := [] })
     && (match resource with
         | none => true
         | some r => checkResourceScope localPeer granterPeer r g.resources)
@@ -722,7 +757,8 @@ and the handler grant gates unrelaxed — it does not turn the verdict into an e
 
 PURE and TOTAL: every resolution the decision needs has been done by the caller, so
 this is a function of the grant, the request and one already-computed relaxation. -/
-def checkOutboundSubDispatch (localPeer targetPeer handlerPattern operation : String)
+def checkOutboundSubDispatch (resolve : String → Option String)
+    (localPeer targetPeer handlerPattern operation : String)
     (handlerGrant : Entity) (resource : Value) (relaxTo : Option Scope) : Bool :=
   let grantOk (g : Grant) : Bool :=
     matchesScope localPeer handlerPattern g.handlers .path
@@ -731,10 +767,11 @@ def checkOutboundSubDispatch (localPeer targetPeer handlerPattern operation : St
     -- Dimension 4. §5.2's default for an absent `peers` scope is
     -- {include: [local_peer_id]}, so a foreign target fails unless this grant names
     -- it or a target-minted credential relaxes it.
-    && ((let peers := g.peers.getD { incl := [localPeer], excl := [] }
-         matchesScope localPeer targetPeer peers .id)
+    -- Both scopes go through resolve_peer_scope (§5.2, 0.8.2.29) — the grant's AND
+    -- the credential's relaxation: an unresolved relaxation exclude relaxes nothing.
+    && (peersMatch resolve localPeer targetPeer (g.peers.getD { incl := [localPeer], excl := [] })
         || (match relaxTo with
-            | some s => matchesScope localPeer targetPeer s .id
+            | some s => peersMatch resolve localPeer targetPeer s
             | none   => false))
   (grantsOfToken handlerGrant).any grantOk
 end EntityCore.Capability

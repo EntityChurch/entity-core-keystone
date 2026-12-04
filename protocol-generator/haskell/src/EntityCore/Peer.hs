@@ -23,6 +23,8 @@ module EntityCore.Peer
   , dispatch
   , internalErrorResponse
   , outboundDispatch
+  , OutboundResult (..)
+  , maxDeadlineMs
     -- * §6.3 serve bound (0.8.3.2) — exported for the R-c/R-a gate tests
   , serveBound
   ) where
@@ -65,7 +67,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Codec.Varint (varintDecode)
 import EntityCore.ContentHash (contentHash)
-import EntityCore.Identity (Identity (..), ed25519VerifyRaw, identityOfSeed, peerEntityOfPubkey, peerIdOf, peerIdOfPubkey, signEntity, verifySignature)
+import EntityCore.Identity (Identity (..), bindsPeerId, ed25519VerifyRaw, identityOfSeed, peerEntityOfPubkey, peerIdOf, signEntity, verifySignature)
 import EntityCore.Model
 import EntityCore.PeerId (PeerIdParts (..), parsePeerId)
 import EntityCore.SeedPolicy (SeedPolicy (..))
@@ -91,9 +93,20 @@ data Conn = Conn
   { connEstablished :: IORef Bool
   , connIssuedNonce :: IORef (Maybe ByteString)
   , connHelloPeerId :: IORef (Maybe Text)
-  , connOutbound :: IORef (Maybe (Envelope -> IO (Maybe Envelope)))
+  , connOutbound :: IORef (Maybe (Maybe Word64 -> Envelope -> IO OutboundResult))
+    -- ^ the §6.13(b) seam: an optional PER-REQUEST deadline in ms, then the request
   , connOutCounter :: IORef Int
   }
+
+-- | What one outbound EXECUTE through the §6.11 reentry seam came to.
+data OutboundResult
+  = -- | The correlated EXECUTE_RESPONSE.
+    OutReply Envelope
+  | -- | No reentrant connection, or it closed before a reply arrived.
+    OutUnavailable
+  | -- | THIS request's own deadline expired first (§6.11(c), GUIDE-CONFORMANCE
+    -- §7a.1b). The pending entry is gone, so a late reply is dropped.
+    OutTimedOut
 
 newConn :: IO Conn
 newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing <*> newIORef 0
@@ -262,11 +275,12 @@ outboundDispatch ::
   Maybe Entity -> -- capability (Nothing = the §1.4 PD-2 ambient arm)
   [Entity] -> -- granter peers
   [Entity] -> -- capability signatures
-  IO (Maybe Envelope)
-outboundDispatch p conn uri operation params resource mcapability granterPeers capSignatures = do
+  Maybe Word64 -> -- per-request deadline, ms (GUIDE-CONFORMANCE §7a.1b); Nothing = none
+  IO OutboundResult
+outboundDispatch p conn uri operation params resource mcapability granterPeers capSignatures mdeadline = do
   mSend <- readIORef (connOutbound conn)
   case mSend of
-    Nothing -> pure Nothing -- no reentrant connection → seam unavailable
+    Nothing -> pure OutUnavailable -- no reentrant connection → seam unavailable
     Just send -> do
       modifyIORef' (connOutCounter conn) (+ 1)
       n <- readIORef (connOutCounter conn)
@@ -283,7 +297,7 @@ outboundDispatch p conn uri operation params resource mcapability granterPeers c
               ++ [ (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
                  , (entHash execSig, execSig)
                  ]
-      send (Envelope exec included)
+      send mdeadline (Envelope exec included)
 
 -- ── connect handler (§4.1, §4.6) ──────────────────────────────────────────────
 
@@ -408,17 +422,31 @@ connectHandler p conn exec included = do
                            in if not sigOk
                                 then pure (errOc 401 "authentication_failed")
                                 else
-                                  if claimedPeer /= Just (peerIdOfPubkey publicKey)
-                                    then pure (errOc 401 "identity_mismatch")
-                                    else do
+                                  -- §4.6 step 3 (0.8.2.29) tests the BINDING, not the FORM:
+                                  -- derive in the hash_type the presented peer_id declares.
+                                  -- A SHA-256-form id for THIS key binds and is accepted;
+                                  -- only different key material (or an id that does not
+                                  -- parse) is identity_mismatch. The strict-400 arm §4.6
+                                  -- permits is not taken.
+                                  case claimedPeer >>= bindsPeerId publicKey of
+                                   Nothing -> pure (errOc 401 "identity_mismatch")
+                                   Just canonicalPid -> do
                                       helloPid <- readIORef (connHelloPeerId conn)
-                                      if helloPid /= Nothing && helloPid /= claimedPeer
+                                      -- hello vs authenticate, compared CANONICALLY: the
+                                      -- hello id must bind the same key, in whatever form.
+                                      if isJust helloPid && (helloPid >>= bindsPeerId publicKey) /= Just canonicalPid
                                         then pure (errOc 401 "identity_mismatch")
                                         else do
+                                          -- CANONICALIZE ON ACCEPTANCE (§1.5): the stored
+                                          -- remote id is later read as the remote's identity
+                                          -- (dispatch-outbound's PD-2 target fallback), so it
+                                          -- is overwritten with the canonical form here.
+                                          writeIORef (connHelloPeerId conn) (Just canonicalPid)
                                           -- success: mint the §4.4 / §6.9a initial cap from
-                                          -- the declared seed policy (UNION discovery floor).
+                                          -- the declared seed policy (UNION discovery floor),
+                                          -- looked up by the CANONICAL id.
                                           let remotePeer = peerEntityOfPubkey publicKey
-                                          grants <- deriveSeedGrants p remotePeer (fromMaybe "" claimedPeer)
+                                          grants <- deriveSeedGrants p remotePeer canonicalPid
                                           (token, sgn) <- mintToken p (entHash remotePeer) Nothing grants
                                           writeIORef (connEstablished conn) True
                                           let grantResult =
@@ -1068,6 +1096,26 @@ echoHandler _ exec = case entityField exec "params" of
   Just prm -> pure (ok prm)
   Nothing -> pure (errMsg 400 "invalid_params" "echo requires a params entity")
 
+-- | The largest @deadline_ms@ this peer honours: 10 minutes. GUIDE-CONFORMANCE
+-- §7a.1b requires refusing what cannot be honoured, not any particular ceiling —
+-- and a value above it is REFUSED, never clamped: "It MUST NOT apply a different
+-- value".
+maxDeadlineMs :: Word64
+maxDeadlineMs = 10 * 60 * 1000
+
+-- | GUIDE-CONFORMANCE §7a.1b: @deadline_ms@ is optional and independent of the
+-- reentry triple. Absent → no deadline (today's behaviour); @0@ or anything but an
+-- unsigned integer → @400 invalid_params@; above 'maxDeadlineMs' → @400
+-- invalid_params@ (the peer cannot honour it).
+parseDeadlineMs :: Entity -> Either Text (Maybe Word64)
+parseDeadlineMs prm = case field prm "deadline_ms" of
+  Nothing -> Right Nothing
+  Just (VUInt d)
+    | d == 0 -> Left "deadline_ms must be a positive integer"
+    | d > maxDeadlineMs -> Left "deadline_ms exceeds what this peer can honour (600000 ms)"
+    | otherwise -> Right (Just d)
+  Just _ -> Left "deadline_ms must be a positive integer"
+
 -- | dispatch-outbound — originate exactly one outbound EXECUTE via §6.11 reentry
 -- back to the caller, return the downstream response verbatim (generic relay).
 dispatchOutboundHandler ::
@@ -1077,8 +1125,9 @@ dispatchOutboundHandler ::
   Resolver ->
   (ByteString -> Bool) ->   -- revocation membership
   [(ByteString, Entity)] -> -- the parent envelope's `included`
+  Cap.KnownPeers ->         -- §5.2 resolve_peer_scope key set (R-g)
   IO Outcome
-dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = case entityField exec "params" of
+dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded known0 = case entityField exec "params" of
   Nothing -> pure (errMsg 400 "invalid_params" "dispatch-outbound requires a params entity")
   Just prm ->
     let target = fromMaybe "" (textField prm "target")
@@ -1117,6 +1166,9 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
      in case mvalue of
           Nothing -> pure (errMsg 400 "invalid_params" "dispatch-outbound requires value")
           Just value
+            -- §7a.1b (R-h): a malformed or unhonourable deadline_ms is refused before
+            -- anything leaves the peer, whatever the triple says.
+            | Left why <- parseDeadlineMs prm -> pure (errMsg 400 "invalid_params" why)
             | nPresent /= 0 && nPresent /= 3 ->
                 pure (errMsg 400 "invalid_params" "dispatch-outbound reentry authority is all-or-none")
             | otherwise -> do
@@ -1150,6 +1202,8 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                         else []
                     bundle = [(entHash e, e) | e <- credEntities] ++ baseIncluded
                     resolve' h = case lookup h bundle of Just e -> Just e; Nothing -> resolve h
+                    -- R-g: the credential's granters are keys on hand too.
+                    known = [e | e <- credEntities, entType e == "system/peer"] ++ known0
                     -- §1.4: target_peer = extract_peer(uri, local_peer_id). The
                     -- validator sends the absolute form, so the URI names the target.
                     -- Where the uri is PEER-RELATIVE there is no peer in it and the
@@ -1176,7 +1230,7 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                 -- an access is therefore capability_denied, never permission_denied").
                 case () of
                   _
-                    | not (checkOutboundSubDispatch (peerLocal p) targetPeer relTarget operation t revoked resolve' bundle ownGrant resource mcred) ->
+                    | not (checkOutboundSubDispatch (peerLocal p) targetPeer relTarget operation t revoked resolve' bundle ownGrant resource mcred known) ->
                         -- §7a.1a: the surfaced code is the AUTHORIZATION domain's code.
                         -- A generic transport- or gateway-class code would launder an
                         -- authorization verdict into a route fault, and the ambient and
@@ -1184,12 +1238,18 @@ dispatchOutboundHandler p conn exec ownGrant t resolve revoked baseIncluded = ca
                         -- gate decided.
                         pure (errMsg 403 "capability_denied" "outbound sub-dispatch not authorized by the handler grant")
                     | otherwise -> do
-                        menv <- outboundDispatch p conn target operation inner (Just resource) mcred granterPeers capSignatures
-                        case menv of
+                        -- §7a.1b: the deadline is applied to THIS invocation's outbound
+                        -- EXECUTE at the request layer (§6.11(c)) — a timer owned by the
+                        -- call, never a connection-wide one.
+                        let mdeadline = either (const Nothing) id (parseDeadlineMs prm)
+                        res <- outboundDispatch p conn target operation inner (Just resource) mcred granterPeers capSignatures mdeadline
+                        case res of
                           -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
                           -- `§6.11` this message used to carry is encoded and sent.
-                          Nothing -> pure (errMsg 503 "no_outbound_seam" "no live section 6.11 reentry connection")
-                          Just env ->
+                          OutUnavailable -> pure (errMsg 503 "no_outbound_seam" "no live section 6.11 reentry connection")
+                          -- §6.11(c) expiry surfaces as recv_timeout (§7a.1b).
+                          OutTimedOut -> pure (errMsg 503 "recv_timeout" "outbound reentry exceeded deadline_ms")
+                          OutReply env ->
                             let status = fromMaybe 0 (uintField (envRoot env) "status")
                                 resultCbor = fromMaybe (VMap []) (field (envRoot env) "result")
                              in pure (ok (makeEntity "primitive/any" (VMap [(VText "status", VUInt status), (VText "result", resultCbor)])))
@@ -1351,6 +1411,10 @@ dispatch p conn env = do
           else do
             ingestSignatures p env
             (resolve, revoked) <- buildResolver p env
+            -- §5.2 resolve_peer_scope's key set (R-g): the store's peers plus any the
+            -- envelope carries, snapshotted once with the resolver (N8).
+            storedPeers <- Store.peerEntities (peerStore p)
+            let known = [e | (_, e) <- envIncluded env, entType e == "system/peer"] ++ storedPeers
             t <- nowMs
             -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate
             -- used to sit inside the ReqAllow arm, so a pre-establishment EXECUTE naming a
@@ -1383,7 +1447,7 @@ dispatch p conn env = do
                           Nothing -> pure (errOc 403 "capability_denied")
                           Just cap -> do
                             let granterPeer = fromMaybe (peerLocal p) (resolveGranterPeerId resolve cap)
-                            case checkPermission (peerLocal p) granterPeer exec cap pattern of
+                            case checkPermission (peerLocal p) granterPeer exec cap pattern known of
                               Deny -> pure (errOc 403 "capability_denied")
                               -- §6.5 (0.8.3.13): the handler grant is validated AFTER
                               -- check_permission — so a caller check_permission refuses
@@ -1414,7 +1478,7 @@ dispatch p conn env = do
                                 -- parent `included` (the §7a.2a bundle base). All four were
                                 -- computed above, so they are CARRIED rather than recomputed.
                                 "system/validate/dispatch-outbound" ->
-                                  dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
+                                  dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env) known
                                 _ -> entityNativeDispatch p pattern
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)
       pure (Just (Envelope response (ocIncluded outcome)))

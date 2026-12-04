@@ -634,15 +634,23 @@ let () =
   M1_rules.r_d ~check;
   M1_rules.r_e ~check;
   M1_rules.r_b ~check;
+  (* Second tranche: R-g, R-i, R-k, R-l, R-j, R-h (R-f is HELD and not applied). *)
+  M1_rules.r_g ~check;
+  M1_rules.r_i ~check;
+  M1_rules.r_k ~check;
+  M1_rules.r_l ~check;
+  M1_rules.r_j ~check;
+  M1_rules.r_h ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
      were dropped — the examined-zero-things class, which this repo has now hit
      seven times. The floor is raised when checks are added; it is deliberately a
      floor rather than an equality so adding one does not fail the gate.
-     137 = 80 (2026-10-01, before the sweep) + 57 SWEEP-RECIPE-0.8.2.31-to-0.8.3.13
-     checks (test/m1_rules.ml). MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 137 in
+     175 = 80 (2026-10-01, before the sweep) + 95 SWEEP-RECIPE-0.8.2.31-to-0.8.3.13
+     checks (test/m1_rules.ml: 57 for R-a..R-e, 38 for R-g/R-i/R-k/R-l/R-j/R-h).
+     MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
+  let floor = 175 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

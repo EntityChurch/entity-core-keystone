@@ -33,12 +33,24 @@ structure Peer where
   openGrants : Bool
   conformance : Bool
 
+/-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
+per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
+from the connection closing, and it surfaces as a different code. -/
+inductive OutboundResult where
+  | reply (env : Envelope)
+  | closed
+  | timedOut
+
+instance : Nonempty OutboundResult := ⟨.closed⟩
+
 /-- Per-connection state (§4.2). -/
 structure Conn where
   established : IO.Ref Bool
   issuedNonce : IO.Ref (Option ByteArray)
   helloPeerId : IO.Ref (Option String)
-  outbound : IO.Ref (Option (Envelope → IO (Option Envelope)))
+  /-- The §6.11 seam: send one request and await ITS answer, under an optional
+  per-request deadline in milliseconds — owned by the call, never by the connection. -/
+  outbound : IO.Ref (Option (Envelope → Option Nat → IO OutboundResult))
   outCounter : IO.Ref Nat
 
 def Conn.new : IO Conn := do
@@ -331,6 +343,14 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
               else if ← isRevoked peer env cap then pure .authzDeny
               else pure .allow
 
+/-- §1.5 `canonical_peer_id` for `resolve_peer_scope` (§5.2, 0.8.2.29): the public
+keys this peer has on hand are the `system/peer` entities in its content store (the
+local identity among them). A SHA-256-form handle for a peer never contacted stays
+unresolvable. -/
+def peerResolver (peer : Peer) : IO (String → Option String) := do
+  let known ← EntityCore.Store.entitiesOfType peer.store "system/peer"
+  pure (EntityCore.Identity.canonicalPeerIdWith (peer.identity.peerEntity :: known))
+
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
 /-- Send an outbound EXECUTE through the §6.11 reentry seam.
@@ -348,8 +368,8 @@ It still authenticates as this peer — §5.2a's auth class is a separate questi
 whether any capability covers the request. -/
 def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (params : Entity)
     (resource : Option Value) (capability : Option Entity)
-    (granterPeers capabilitySignatures : List Entity) :
-    IO (Option Envelope) := do
+    (granterPeers capabilitySignatures : List Entity) (deadlineMs : Option Nat := none) :
+    IO (Option OutboundResult) := do
   match ← conn.outbound.get with
   | none => pure none
   | some send =>
@@ -365,7 +385,7 @@ def outboundDispatch (peer : Peer) (conn : Conn) (uri operation : String) (param
     let included := credCarried ++
                     [ (peer.identity.identityHash, peer.identity.peerEntity),
                       (execSig.hash, execSig) ]
-    send { root := exec, included }
+    some <$> send { root := exec, included } deadlineMs
 
 -- ── connect handler (§4.1, §4.6) ──────────────────────────────────────────────
 
@@ -475,14 +495,30 @@ def connectHandler (peer : Peer) (conn : Conn) (exec : Entity)
                             | none => false
               | none => false
             if !sigOk then pure (err 401 "authentication_failed")
-            -- step 3: identity binding
-            else if claimedPeer != some (EntityCore.Identity.peerIdOfPubkey publicKey) then
+            -- step 3: identity binding. §4.6 (0.8.2.29): it tests the BINDING, not the
+            -- FORM — derived in the hash_type the presented peer_id DECLARES, so a
+            -- SHA-256-form peer_id for this very key binds, and identity_mismatch is
+            -- kept for different key material (an unparseable peer_id included: that
+            -- is not a form we accept, and the strict `400` path is not taken).
+            else if !((claimedPeer.map (EntityCore.Identity.bindsPeerId · publicKey)).getD false) then
               pure (err 401 "identity_mismatch")
-            else if (← conn.helloPeerId.get).isSome && (← conn.helloPeerId.get) != claimedPeer then
+            else
+            -- CANONICALIZE ON ACCEPTANCE (§1.5): from here on the remote is its
+            -- canonical peer_id, never the presented spelling. The hello's peer_id is
+            -- compared in canonical form too — the key is on hand now, so a SHA-256
+            -- hello for this key resolves; any other key's does not.
+            let canonical := EntityCore.Identity.peerIdOfPubkey publicKey
+            let remotePeer := EntityCore.Identity.peerEntityOfPubkey publicKey
+            let helloOk := match ← conn.helloPeerId.get with
+              | none => true
+              | some h => EntityCore.Identity.canonicalPeerIdWith [remotePeer] h == some canonical
+            if !helloOk then
               pure (err 401 "identity_mismatch")
             else do
-              let remotePeer := EntityCore.Identity.peerEntityOfPubkey publicKey
-              let grants ← deriveSeedGrants peer remotePeer (claimedPeer.getD "")
+              -- The stored remote id is read later as the remote's identity (the PD-2
+              -- target fallback), so it is overwritten with the CANONICAL form.
+              conn.helloPeerId.set (some canonical)
+              let grants ← deriveSeedGrants peer remotePeer canonical
               let (token, sgn) ← mintToken peer remotePeer.hash none grants
               conn.established.set true
               let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
@@ -1167,6 +1203,10 @@ def targetMintedPeersRelaxation (peer : Peer) (env : Envelope) (targetPeer : Str
               | []     => pure none
       | _ => pure none
 
+/-- The largest `deadline_ms` this peer honours: 10 minutes. Above it the invocation
+is refused 400 invalid_params (§7a.1b), never clamped. -/
+def maxDeadlineMs : Nat := 600000
+
 def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
     (_handlerPattern : String) (env : Envelope) (ownGrant : Entity) : IO Outcome := do
   match entityField exec "params" with
@@ -1211,6 +1251,21 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
     let nonEmpty (o : Option (List Entity)) : Bool :=
       match o with | some (_ :: _) => true | _ => false
     let nPresent := ([capability.isSome, nonEmpty granterPeers, nonEmpty capSignatures].filter id).length
+    -- GUIDE-CONFORMANCE §7a.1b: an optional `deadline_ms` (uint), INDEPENDENT of the
+    -- reentry triple's all-or-none rule. Absent → unchanged (no per-request timer).
+    -- `0` or a non-uint → 400 invalid_params. Above what this peer can honour →
+    -- 400 invalid_params too, and NEVER a silently substituted value [MUST]: a clamp
+    -- would apply a deadline the caller did not ask for.
+    let deadline : Except String (Option Nat) := match field p "deadline_ms" with
+      | none => .ok none
+      | some (.uint n) =>
+        if n == 0 then .error "dispatch-outbound deadline_ms must be a positive integer"
+        else if n.toNat > maxDeadlineMs then .error "dispatch-outbound deadline_ms exceeds what this peer can honour"
+        else .ok (some n.toNat)
+      | some _ => .error "dispatch-outbound deadline_ms must be an unsigned integer"
+    match deadline with
+    | .error msg => pure (err 400 "invalid_params" (some msg))
+    | .ok deadlineMs =>
     match field p "value" with
     | none => pure (err 400 "invalid_params" (some "dispatch-outbound requires value"))
     | some value =>
@@ -1258,7 +1313,7 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
         -- than re-read (which is also what .31's C7(b) asked for). A VALID grant that
         -- does not cover the onward dispatch stays capability_denied (R13; §3.3).
         do
-          if !EntityCore.Capability.checkOutboundSubDispatch peer.localPeer targetPeer
+          if !EntityCore.Capability.checkOutboundSubDispatch (← peerResolver peer) peer.localPeer targetPeer
                relTarget operation ownGrant resource relaxTo then
             -- §7a.1a: the surfaced code is the AUTHORIZATION domain's code. A generic
             -- transport- or gateway-class code would launder an authorization verdict
@@ -1268,11 +1323,15 @@ def dispatchOutboundHandler (peer : Peer) (conn : Conn) (exec : Entity)
                    (some "outbound sub-dispatch not authorized by the handler grant"))
           else
             match ← outboundDispatch peer conn target operation inner (some resource)
-                     cred granters capSigs with
+                     cred granters capSigs deadlineMs with
             -- ASCII-ONLY WIRE STRING (see the forbidden_pattern note above): the
             -- `§6.11` this message used to carry is encoded and sent.
-            | none => pure (err 503 "no_outbound_seam" (some "no live section 6.11 reentry connection"))
-            | some renv =>
+            | none | some .closed =>
+                pure (err 503 "no_outbound_seam" (some "no live section 6.11 reentry connection"))
+            -- §7a.1b: expiry of THIS request's deadline surfaces as recv_timeout.
+            | some .timedOut =>
+                pure (err 503 "recv_timeout" (some "dispatch-outbound deadline_ms expired"))
+            | some (.reply renv) =>
                 let status := (uintField renv.root "status").getD 0
                 let resultCbor := (field renv.root "result").getD (.map [])
                 pure (ok (make "primitive/any"
@@ -1380,7 +1439,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
             | none => pure (err 403 "capability_denied")
             | some cap => do
               let granterPeer ← dispatchGranterPeer peer env cap
-              match EntityCore.Capability.checkPermission peer.localPeer granterPeer exec cap (stripLocal peer pattern) with
+              match EntityCore.Capability.checkPermission (← peerResolver peer) peer.localPeer granterPeer exec cap (stripLocal peer pattern) with
               | .deny => pure (err 403 "capability_denied")
               -- §6.5 (0.8.3.13): the handler grant is validated AFTER
               -- check_permission — so a caller check_permission refuses sees one

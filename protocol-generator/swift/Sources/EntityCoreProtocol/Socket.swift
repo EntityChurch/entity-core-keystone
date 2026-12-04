@@ -81,26 +81,46 @@ public final class Socket: @unchecked Sendable {
     }
 
     /// Read one length-prefixed frame (§1.6): 4-byte BE length + payload.
-    func readFrame() -> FrameRead {
+    func readFrame() -> FrameRead { readFrameDeclared().read }
+
+    /// `readFrame` that also reports the DECLARED length (0 where no prefix completed).
+    /// An oversize refusal needs it to resynchronize the stream (R-j, §4.11): the prefix
+    /// completed, so discarding exactly that many bytes lands on the next frame.
+    func readFrameDeclared() -> (read: FrameRead, declared: Int) {
         let (prefix, prefixBytes) = readExact(4)
         guard let prefix else {
             // Nothing read AT A BOUNDARY is an ordinary close; a PARTIAL prefix means the
             // stream died mid-frame and is owed a coded refusal (§4.11).
-            return prefixBytes == 0 ? .closed : .refused(.truncatedFrame)
+            return (prefixBytes == 0 ? .closed : .refused(.truncatedFrame), 0)
         }
         guard let len = try? Wire.frameLength(prefix), len >= 0 else {
-            return .refused(.truncatedFrame)
+            return (.refused(.truncatedFrame), 0)
         }
         // §4.10(a): the bound is checked at the LENGTH PREFIX, before the body is
         // buffered, and since N14 the 413 MUST be emitted rather than merely licensed.
-        guard len < Wire.maxFrame else { return .refused(.frameTooLarge) }
-        if len == 0 { return .frame([]) }
+        guard len < Wire.maxFrame else { return (.refused(.frameTooLarge), len) }
+        if len == 0 { return (.frame([]), 0) }
         let (body, _) = readExact(len)
         // Past the prefix the peer has COMMITTED to a frame, so a body that never
         // arrives is a truncation even when not one byte of it was read. Inferring from
         // "zero bytes" is right for the prefix and wrong here.
-        guard let body else { return .refused(.truncatedFrame) }
-        return .frame(body)
+        guard let body else { return (.refused(.truncatedFrame), len) }
+        return (.frame(body), len)
+    }
+
+    /// Read and DISCARD exactly `n` bytes, streamed through a fixed 64 KiB buffer and
+    /// never buffered whole — §4.10(a)'s allocation bound still binds a body the peer
+    /// has already refused (R-j). `false` on EOF/error before `n` bytes arrived.
+    func discard(_ n: Int) -> Bool {
+        var left = n
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while left > 0 {
+            let want = min(left, buf.count)
+            let r = buf.withUnsafeMutableBytes { ptr -> Int in read(fd, ptr.baseAddress!, want) }
+            if r <= 0 { return false }
+            left -= r
+        }
+        return true
     }
 
     /// Write a complete framed payload (blocking, serialized).

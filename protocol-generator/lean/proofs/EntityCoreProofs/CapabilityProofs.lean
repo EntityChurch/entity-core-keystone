@@ -472,9 +472,10 @@ theorem matchesSeg_refl : ∀ x, matchesSeg x x = true := by
 
 /-- **Deny-by-default.** A token carrying no grants can never authorize a request —
 `checkPermission` returns `.deny`. (No grant ⇒ no `.any` witness ⇒ the else branch.) -/
-theorem checkPermission_no_grants_deny (lp gp : String) (exec token : EntityCore.Model.Entity)
+theorem checkPermission_no_grants_deny (resolve : String → Option String) (lp gp : String)
+    (exec token : EntityCore.Model.Entity)
     (hp : String) (h : grantsOfToken token = []) :
-    checkPermission lp gp exec token hp = .deny := by
+    checkPermission resolve lp gp exec token hp = .deny := by
   unfold checkPermission; rw [h]; rfl
 
 /-- **Excludes cannot be bypassed** (path-scope). If a value falls in a scope's exclude

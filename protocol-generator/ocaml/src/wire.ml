@@ -48,14 +48,38 @@ let read_exact ?(at_boundary = false) (fd : Unix.file_descr) (n : int) : string 
   in
   loop 0
 
-let read_frame (fd : Unix.file_descr) : string =
+(* [read_frame_declared fd] is [read_frame] that answers an oversize prefix as a
+   VALUE carrying the DECLARED length instead of raising [Frame_too_large]: an
+   oversize refusal needs that length to resynchronize the stream (R-j, §4.11
+   0.8.2.29) -- the prefix completed, so discarding exactly that many bytes lands on
+   the next frame. Every other failure raises exactly as [read_frame] does. *)
+let read_frame_declared (fd : Unix.file_descr) : [ `Frame of string | `Oversize of int ] =
   let hdr = read_exact ~at_boundary:true fd 4 in
   let len =
     (Char.code hdr.[0] lsl 24) lor (Char.code hdr.[1] lsl 16)
     lor (Char.code hdr.[2] lsl 8) lor Char.code hdr.[3]
   in
-  if len < 0 || len > max_frame then raise Frame_too_large;
-  read_exact fd len
+  if len < 0 || len > max_frame then `Oversize len
+  else `Frame (read_exact fd len)
+
+let read_frame (fd : Unix.file_descr) : string =
+  match read_frame_declared fd with
+  | `Frame payload -> payload
+  | `Oversize _ -> raise Frame_too_large
+
+(* [discard_exact fd n] STREAMS [n] bytes off [fd] into a fixed 64 KiB buffer and
+   throws them away -- never buffering the declared body, because §4.10(a)'s
+   allocation-safety still binds the frame being refused. A stream that ends first
+   is [Truncated_frame]. *)
+let discard_exact (fd : Unix.file_descr) (n : int) : unit =
+  let buf = Bytes.create 65536 in
+  let rec loop left =
+    if left > 0 then begin
+      let r = Unix.read fd buf 0 (min left (Bytes.length buf)) in
+      if r = 0 then raise Truncated_frame else loop (left - r)
+    end
+  in
+  loop n
 
 let write_frame (fd : Unix.file_descr) (payload : string) : unit =
   let len = String.length payload in

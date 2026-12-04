@@ -13,9 +13,10 @@
 # Raise the floor in the same commit that adds rows.
 #   76  = the suite before the sweep (2026-10-01 baseline).
 #   125 = + R-c 7 · R-a 10 · R-d 15 · R-e 9 · R-b 8.
+#   170 = + R-g 14 · R-i 9 · R-k 3 · R-l 2 · R-h 12 · R-j 5.
 #
 #   usage: sh selftest-floor.sh <selftest command...>
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-125}"
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-170}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

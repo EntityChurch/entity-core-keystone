@@ -45,8 +45,12 @@ run() {
 #   231 = + the seven R-a check_caller_path examples;
 #   247 = + the sixteen R-d dispatch-time grant-validation examples;
 #   254 = + the seven R-e hash-format examples;
-#   260 = + the six R-b peer_id_of examples.
-FLOOR="${HS_TEST_FLOOR:-260}"
+#   260 = + the six R-b peer_id_of examples;
+#   272 = + the twelve R-g resolve_peer_scope examples (PeerScopeSpec);
+#   279 = + the seven R-i binding-not-form examples (BindingSpec);
+#   285 = + the six R-k / R-l tag-depth and 403-before-501 examples (TagAndOrderSpec);
+#   295 = + the ten R-j bounded-close and R-h deadline_ms examples (LiveSpec).
+FLOOR="${HS_TEST_FLOOR:-295}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

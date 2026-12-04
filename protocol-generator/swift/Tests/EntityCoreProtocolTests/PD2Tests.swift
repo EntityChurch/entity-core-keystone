@@ -135,7 +135,8 @@ final class PD2Tests: XCTestCase {
             handlerPattern: "system/validate/echo", operation: operation,
             handlerGrant: narrowGrant.entity, resource: echoResource,
             cred: cred ?? nil, included: inc, now: 0, resolve: resolve,
-            granterPeerID: granterPeerID(inc), isRevoked: { _ in false })
+            granterPeerID: granterPeerID(inc), isRevoked: { _ in false },
+            canonicalPeer: Capability.peerCanonicalizer(peers: []))
     }
 
     func testComposeAllowsWhenTheHandlerGrantCovers() throws {

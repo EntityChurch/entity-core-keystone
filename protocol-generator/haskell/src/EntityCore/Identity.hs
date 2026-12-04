@@ -26,11 +26,14 @@ module EntityCore.Identity
   , peerEntityOfPubkey
   , peerIdOfPubkey
   , peerIdOf
+  , bindsPeerId
   , signEntity
   , verifySignature
   , ed25519VerifyRaw
   ) where
 
+import Crypto.Hash (Digest, SHA256, hash)
+import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
@@ -38,7 +41,7 @@ import qualified Data.Text.Encoding as TE
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.ContentHash (authorContentHash, peerIdentityFloorFormat)
 import EntityCore.Model (Entity (..), bytesField, makeEntity, textField)
-import EntityCore.PeerId (derivePeerId, formatPeerId)
+import EntityCore.PeerId (PeerIdParts (..), derivePeerId, formatPeerId, parsePeerId)
 import qualified EntityCore.Signature as Sig
 
 -- | A peer's local identity. All derived fields are precomputed at construction.
@@ -84,6 +87,29 @@ peerIdOf :: Entity -> Maybe Text
 peerIdOf peer = case (textField peer "key_type", bytesField peer "public_key") of
   (Just "ed25519", Just pk) -> Just (peerIdOfPubkey pk)
   _ -> Nothing
+
+-- | §4.6 step 3 (0.8.2.29): does the presented @peer_id@ BIND this Ed25519
+-- @public_key@? Answers the CANONICAL id when it does.
+--
+-- /"This step tests the BINDING, not the FORM [MUST]. The derivation is run in the
+-- @hash_type@ the presented @peer_id@ declares, not in the canonical one"/ — so a
+-- well-formed SHA-256-form id (@hash_type 0x01@, digest @SHA-256(public_key)@) for
+-- the presented key binds exactly as the identity form (@0x00@, digest = the key)
+-- does, and MUST NOT be refused @401 identity_mismatch@. The responder then
+-- /"canonicalize[s] on acceptance"/ (§1.5), which is why the answer is the
+-- canonical form rather than a 'Bool': every later reader of the remote's identity
+-- sees one spelling.
+--
+-- 'Nothing' — different key material, another key_type, an unknown hash_type, or
+-- an id that does not parse — is the caller's @identity_mismatch@.
+bindsPeerId :: ByteString -> Text -> Maybe Text
+bindsPeerId publicKey presented = case parsePeerId (TE.encodeUtf8 presented) of
+  Right (PeerIdParts 0x01 ht digest)
+    | ht == 0x00, digest == publicKey -> Just canonical
+    | ht == 0x01, digest == BA.convert (hash publicKey :: Digest SHA256) -> Just canonical
+  _ -> Nothing
+  where
+    canonical = peerIdOfPubkey publicKey
 
 -- | Build the local identity from a 32-byte seed. Errors only on a malformed
 -- seed length (caught at host startup, not on the wire).

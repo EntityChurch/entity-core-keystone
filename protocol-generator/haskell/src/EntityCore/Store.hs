@@ -39,6 +39,7 @@ module EntityCore.Store
   , listing
   , snapshotContentFn
   , snapshotTreeMember
+  , peerEntities
   ) where
 
 import Control.Concurrent.STM
@@ -169,6 +170,12 @@ snapshotContentFn :: Store -> IO (ByteString -> Maybe Entity)
 snapshotContentFn st = do
   m <- readTVarIO (stContent st)
   pure (`Map.lookup` m)
+
+-- | Every @system/peer@ in the content store — the public keys this peer has on
+-- hand, for §5.2's @resolve_peer_scope@ (R-g). A scan: the store keeps no type
+-- index, and the consumer is the resolution of a SHA-256-form peer-id.
+peerEntities :: Store -> IO [Entity]
+peerEntities st = filter ((== "system/peer") . entType) . Map.elems <$> readTVarIO (stContent st)
 
 -- | A pure path-membership predicate over a snapshot of the tree (the revocation
 -- check: is @path@ bound?).

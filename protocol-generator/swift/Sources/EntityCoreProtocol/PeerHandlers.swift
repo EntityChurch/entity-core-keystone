@@ -147,8 +147,12 @@ extension Peer {
                   Signing.verify(publicKey: pubkey, message: authEntity.hash, signature: sigBytes) else {
                 return (try? errorResponse(requestID: requestID, status: 401, code: "authentication_failed")) ?? fallbackError()
             }
-            // Step 3: identity binding — peer_id derived from public_key.
-            guard let derived = try? PeerID.fromEd25519(publicKey: pubkey).format(), derived == peerIDClaim else {
+            // Step 3: identity binding — the BINDING, not the FORM (§4.6, 0.8.2.29 — R-i).
+            // The derivation runs in the hash_type the presented peer_id DECLARES, so a
+            // well-formed SHA-256-form id for this key binds; `canonical` is what every
+            // later comparison, lookup and stored id uses ("canonicalize on acceptance").
+            // An unparseable id or different key material stays identity_mismatch.
+            guard let canonical = Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
                 return (try? errorResponse(requestID: requestID, status: 401, code: "identity_mismatch")) ?? fallbackError()
             }
             // Step 3, SECOND HALF: the authenticate's peer_id must also be the one
@@ -160,23 +164,32 @@ extension Peer {
             // connection has been negotiating with, so a caller could greet as one
             // peer and authenticate as another, and every seed-policy lookup after it
             // resolves against the second. `session.remotePeerID` is set by hello.
-            if let greeted = session.remotePeerID, greeted != peerIDClaim {
+            //
+            // COMPARED CANONICALLY (R-i): a hello in one well-formed spelling and an
+            // authenticate in another, for the same key, are one identity. The hello id is
+            // canonicalized by binding it to the SAME presented key — it binds iff it names
+            // this identity in some form.
+            if let greeted = session.remotePeerID,
+               Capability.bindsPeerID(greeted, publicKey: pubkey) != canonical {
                 return (try? errorResponse(requestID: requestID, status: 401, code: "identity_mismatch")) ?? fallbackError()
             }
             // Build the remote's system/peer entity; its hash is the identity hash.
             guard let remotePeer = try? Model.make(type: "system/peer", fields: [
                 ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
             ]) else { return fallbackError() }
+            // Canonicalize on acceptance (§1.5): the session's remote id, the tree path
+            // the remote's system/peer is bound at, and the seed-policy lookup all take
+            // the CANONICAL form, never the presented spelling.
             session.remoteIdentityHash = remotePeer.hash
-            session.remotePeerID = peerIDClaim
+            session.remotePeerID = canonical
             session.remotePeerEntity = remotePeer.entity
             session.established = true
             await store.putEntity(remotePeer.entity)
-            await store.bind(path: "/" + peerIDClaim + "/system/peer/" + Hex.encode(remotePeer.hash), remotePeer.entity)
+            await store.bind(path: "/" + canonical + "/system/peer/" + Hex.encode(remotePeer.hash), remotePeer.entity)
 
             // §4.4 / §6.9a.2: mint the initial capability from the seed policy
             // (UNION discovery floor + matched policy entry per v7.62 §8).
-            return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: peerIDClaim)
+            return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: canonical)
 
         default:
             // §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is

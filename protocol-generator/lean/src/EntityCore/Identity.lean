@@ -59,6 +59,51 @@ def peerIdKeyType (pid : String) : Option Nat := do
       else none
   go 0 0 0 10
 
+/-- Decode a Base58 peer_id into `(key_type, hash_type, digest)` (§1.5 / §7.4). `none`
+when it is not Base58 or either varint does not decode. -/
+def parsePeerId (pid : String) : Option (Nat × Nat × ByteArray) := do
+  let bs ← EntityCore.Base58.base58Decode pid
+  let (kt, n1) ← EntityCore.Codec.Varint.varintDecode bs
+  let rest := bs.extract n1 bs.size
+  let (ht, n2) ← EntityCore.Codec.Varint.varintDecode rest
+  pure (kt, ht, rest.extract n2 rest.size)
+
+/-- The digest of an Ed25519 key under a `hash_type`: identity (`0x00`) is the raw key,
+SHA-256-form (`0x01`) its SHA-256 (§1.5's table). Any other hash_type has none. -/
+def ed25519Digest (hashType : Nat) (publicKey : ByteArray) : Option ByteArray :=
+  match hashType with
+  | 0 => some publicKey
+  | 1 => some (EntityCore.Crypto.sha256 publicKey)
+  | _ => none
+
+/-- §4.6 step 3 (0.8.2.29): does `pid` BIND `publicKey`? The derivation runs in the
+`hash_type` the presented peer_id DECLARES, not the canonical one — "this step tests
+the BINDING, not the FORM": a SHA-256-form peer_id for the right Ed25519 key binds, and
+only different key material fails. Compared by re-deriving the whole string, so a
+peer_id that decodes but is not the derived spelling does not bind. -/
+def bindsPeerId (pid : String) (publicKey : ByteArray) : Bool :=
+  match parsePeerId pid with
+  | some (1, ht, _) =>
+    match ed25519Digest ht publicKey with
+    | some d => EntityCore.PeerId.formatPeerId 1 ht d == pid
+    | none => false
+  | _ => false
+
+/-- §1.5 `canonical_peer_id` over the public keys on hand (`known`, the stored
+`system/peer` entities): identity form (`hash_type 0x00`) is canonical and resolves to
+itself; a SHA-256-form id resolves only when a known key hashes to its digest; anything
+else — unparseable, another key type (the R-b table: Ed25519 only), a SHA-256 handle
+for a peer never contacted — is unresolvable (`none`). -/
+def canonicalPeerIdWith (known : List Entity) (p : String) : Option String :=
+  match parsePeerId p with
+  | some (1, 0, d) => if d.size == 32 then some (peerIdOfPubkey d) else none
+  | some (1, 1, d) =>
+    known.findSome? (fun pe =>
+      match peerIdOf pe, bytesField pe "public_key" with
+      | some id, some pk => if baEq (EntityCore.Crypto.sha256 pk) d then some id else none
+      | _, _ => none)
+  | _ => none
+
 /-- The `system/peer` entity (§3.5, v7.65: NO peer_id in the hashable basis). -/
 def peerEntityOfPubkey (publicKey : ByteArray) : Entity :=
   Model.make "system/peer"

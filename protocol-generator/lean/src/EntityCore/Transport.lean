@@ -19,18 +19,21 @@ import Std.Sync.Mutex
 namespace EntityCore.Transport
 
 open EntityCore.Model
-open EntityCore.Peer (Peer Conn dispatch internalErrorResponse)
+open EntityCore.Peer (Peer Conn dispatch internalErrorResponse OutboundResult)
 
-/-- Per-connection IO state: the fd, a write lock, and the reentry pending-map. -/
+/-- Per-connection IO state: the fd, a write lock, the reentry pending-map, and the
+count of ADMITTED requests still in flight (§4.11's bound on a chosen close, R-j). -/
 structure ConnIO where
   fd : UInt32
   writeMutex : Std.Mutex Unit
-  pending : Std.Mutex (List (String × IO.Promise (Option Envelope)))
+  pending : Std.Mutex (List (String × IO.Promise OutboundResult))
   closed : IO.Ref Bool
+  inflight : Std.Mutex Nat
 
 def ConnIO.new (fd : UInt32) : IO ConnIO := do
   pure { fd, writeMutex := ← Std.Mutex.new (),
-         pending := ← Std.Mutex.new [], closed := ← IO.mkRef false }
+         pending := ← Std.Mutex.new [], closed := ← IO.mkRef false,
+         inflight := ← Std.Mutex.new 0 }
 
 /-- Serialized framed write (responses + outbound requests share the fd). -/
 def writeFramed (cio : ConnIO) (env : Envelope) : IO Unit :=
@@ -41,25 +44,54 @@ def routeResponse (cio : ConnIO) (env : Envelope) : IO Unit := do
   let requestId := (textField env.root "request_id").getD ""
   let pendingList ← cio.pending.atomically get
   match pendingList.find? (·.1 == requestId) with
-  | some (_, p) => p.resolve (some env)
+  | some (_, p) => p.resolve (.reply env)
   | none => pure ()
 
-/-- §6.13(b) outbound primitive: send a request, await its correlated response
-(blocks this dispatch thread; the reader routes the reply). `none` on close. -/
-def outbound (cio : ConnIO) (request : Envelope) : IO (Option Envelope) := do
+/-- ONE request's deadline timer (§6.11(c), GUIDE-CONFORMANCE §7a.1b). It resolves
+THIS call's promise with `timedOut` at `deadline` (epoch ms) unless something resolved
+it first — `IO.Promise.resolve` is first-call-wins (`Init/System/Promise.lean`,
+v4.29.1), so a reply and an expiry race on the promise itself and exactly one of them
+lands. It wakes in short slices and exits as soon as the promise is resolved, so a
+long deadline does not hold a thread past its call. Nothing here touches the socket:
+a connection-wide deadline primitive would race across every concurrent in-flight
+request on the connection, which is what §6.11(c) forbids. -/
+partial def requestTimer (p : IO.Promise OutboundResult) (deadline : Nat) : IO Unit := do
+  if ← p.isResolved then return
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  if now ≥ deadline then p.resolve .timedOut
+  else
+    IO.sleep (UInt32.ofNat (min (deadline - now) 20))
+    requestTimer p deadline
+
+/-- §6.13(b) outbound primitive: send a request, await ITS correlated response
+(blocks this dispatch thread; the reader routes the reply), under an optional
+per-request deadline in ms. The timer is owned by THIS CALL. On any outcome — expiry
+included — the pending entry is removed, so a late reply is dropped by `routeResponse`
+rather than mis-routed. -/
+def outboundWithin (cio : ConnIO) (request : Envelope) (deadlineMs : Option Nat) :
+    IO OutboundResult := do
   let requestId := (textField request.root "request_id").getD ""
   let p ← IO.Promise.new
   cio.pending.atomically (modify (fun l => (requestId, p) :: l))
+  if let some d := deadlineMs then
+    let deadline := (← EntityCore.Net.nowMs ()).toNat + d
+    let _ ← IO.asTask (requestTimer p deadline) .dedicated
   writeFramed cio request
   let res ← IO.wait p.result?
   cio.pending.atomically (modify (fun l => l.filter (·.1 != requestId)))
-  pure (res.getD none)
+  pure (res.getD .closed)
+
+/-- The unbounded form (no per-request deadline): `none` on close. -/
+def outbound (cio : ConnIO) (request : Envelope) : IO (Option Envelope) := do
+  match ← outboundWithin cio request none with
+  | .reply env => pure (some env)
+  | _ => pure none
 
 /-- Wake every pending outbound waiter on connection close. -/
 def closeConn (cio : ConnIO) : IO Unit := do
   cio.closed.set true
   let pendingList ← cio.pending.atomically get
-  for kp in pendingList do kp.2.resolve none
+  for kp in pendingList do kp.2.resolve .closed
 
 /-- Put the coded EXECUTE_RESPONSE §4.11 (0.8.2.25) requires on the wire for a frame
 refused BEFORE it became an admitted request.
@@ -85,13 +117,23 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Unit
   match ← EntityCore.Net.readFrameResult cio.fd with
   | .eof => pure ()   -- connection finished; a refusal of nothing
   | .refused cause =>
-    -- §4.11: the coded frame goes out and THEN the loop ends. The stream is
-    -- desynchronized on both arms — an oversize body was never drained, a truncated
-    -- one never arrived — so closing is the only sound choice once the framing is
-    -- lost, and §4.11 leaves that close to us. It is a choice made AFTER answering,
-    -- never an alternative to answering. No id is recoverable here (the body was
-    -- never read), so this is the best-effort uncorrelated form.
+    -- §4.11: the coded frame goes out and THEN the loop ends. This is the TRUNCATED
+    -- arm — the body never arrived, the sender is gone mid-frame, and nothing can
+    -- resynchronize the stream — the one arm §9.1(f) lets force a close. No id is
+    -- recoverable (the body was never read): the best-effort uncorrelated form.
     refusePreAdmission cio "" cause
+  | .tooLarge declared =>
+    -- §4.11 (0.8.2.29): where the close is a CHOICE it is BOUNDED by what is in
+    -- flight. The length prefix completed, so the stream IS resynchronizable: with
+    -- any admitted request in flight the peer MUST NOT close (§4.9(c) owes each a
+    -- response) — it discards exactly the declared length, streamed in chunks and
+    -- never buffered (§4.10(a)), and continues. On an IDLE connection the close
+    -- stays: a DoS-sized prefix is refused without reading its body (the
+    -- coordinator's option (b), R-j).
+    refusePreAdmission cio "" .frameTooLarge
+    if (← cio.inflight.atomically get) > 0 then
+      if ← EntityCore.Net.discardExact cio.fd declared then readLoop cio onExecute
+      else pure ()
   | .payload payload =>
   match EntityCore.Wire.envelopeOfPayloadE payload with
   | .error cause =>
@@ -121,7 +163,11 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Unit
       -- sustained-load latency runaway (§6.11). The reader itself stays on its own
       -- dedicated thread (blocking recv off the pool) and routes any reentry
       -- response, so a pool worker blocked on an outbound await never deadlocks.
-      let _ ← IO.asTask (onExecute env)
+      -- ADMITTED: counted on the READ LOOP, before the task starts, so a refusal read
+      -- next can never miss it; uncounted only once its response has been written
+      -- (`onExecute` writes it), however it ends.
+      cio.inflight.atomically (modify (· + 1))
+      let _ ← IO.asTask (tryFinally (onExecute env) (cio.inflight.atomically (modify (· - 1))))
       pure ()
     readLoop cio onExecute
 
@@ -129,7 +175,7 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Unit
 def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
   let cio ← ConnIO.new fd
   let conn ← Conn.new
-  conn.outbound.set (some (fun req => outbound cio req))
+  conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
   let onExecute (env : Envelope) : IO Unit := do
     -- Per-request isolation: an exception on one request must not tear the
     -- connection down (§3.3 every EXECUTE gets a response).

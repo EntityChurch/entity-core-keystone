@@ -25,8 +25,24 @@ public actor Connection {
     private let peer: Peer
     private let connID: Int
     private var nextRequestSeq: UInt64 = 0
-    /// request_id → continuation awaiting an EXECUTE_RESPONSE (§6.11 demux).
-    private var pending: [String: CheckedContinuation<Envelope, Error>] = [:]
+    /// One outbound call awaiting its EXECUTE_RESPONSE. `token` is unique per CALL, not
+    /// per request_id: a per-call deadline (R-h) expires the call that armed it and no
+    /// other, even if a later call reuses the request_id.
+    private struct PendingCall {
+        let cont: CheckedContinuation<Envelope, Error>
+        let token: UInt64
+    }
+    /// request_id → the call awaiting an EXECUTE_RESPONSE (§6.11 demux). WHOEVER REMOVES
+    /// AN ENTRY RESUMES IT, and only they do — reply, deadline and teardown all go
+    /// through `removeValue`, on this actor — which is what makes the resume exactly once.
+    private var pending: [String: PendingCall] = [:]
+    private var nextToken: UInt64 = 0
+    /// ADMITTED inbound requests not yet answered (R-j, §4.11 0.8.2.29): "where any
+    /// admitted request is in flight on that connection ... the peer MUST NOT close".
+    /// Incremented on the actor BEFORE the request's task starts, so there is no window
+    /// in which a dispatched request is uncounted; decremented after its response is
+    /// written.
+    private var inflight = 0
     private var readerTask: Task<Void, Never>?
     private var closed = false
     /// Liveness flag readable WITHOUT entering the actor (for the server's churn
@@ -83,8 +99,8 @@ public actor Connection {
             // Blocking read on a DEDICATED OS thread (§7b): a blocking read parked on
             // the small cooperative pool starves accepts/other readers under churn
             // (t2_2 i/o-timeout). A fresh thread per read keeps the pool free.
-            let outcome = await onBlockingThread { [socket] in
-                socket.readFrame()
+            let (outcome, declared) = await onBlockingThread { [socket] in
+                socket.readFrameDeclared()
             }
             let frame: [UInt8]
             switch outcome {
@@ -94,13 +110,24 @@ public actor Connection {
                 await teardown()
                 return
             case .refused(let e):
-                // The stream is desynchronized — an oversize body was never drained, a
-                // truncated one never arrived — so the coded frame goes out and THEN the
-                // loop ends. §4.11 makes the frame mandatory and leaves the close to us;
-                // closing is the only sound choice once the framing is lost, and it is a
-                // choice rather than an alternative to answering.
+                // §4.11 makes the coded frame mandatory on both framing arms.
                 let r = Wire.preAdmissionRefusal(e)
                 await refusePreAdmission(requestID: "", status: r.status, code: r.code)
+                // OVERSIZE (R-j, §4.11 0.8.2.29): the length prefix COMPLETED, so the
+                // stream is resynchronizable — and "where the close is a choice, it is
+                // bounded by what it costs": with an admitted request in flight the peer
+                // MUST NOT close. Discard exactly the declared length, streamed and never
+                // buffered (§4.10(a) still binds), and keep serving. With nothing in
+                // flight the close stays our choice and we take it: an idle connection
+                // announcing a huge body costs one close, not a drain (the coordinator's
+                // option (b)). This closed unconditionally until 2026-10-01.
+                //
+                // The TRUNCATED arm never resynchronizes — the body never arrived — and
+                // always ends the loop.
+                if case .frameTooLarge = e, inflight > 0 {
+                    let drained = await onBlockingThread { [socket] in socket.discard(declared) }
+                    if drained { continue }
+                }
                 await teardown()
                 return
             case .frame(let f):
@@ -139,8 +166,8 @@ public actor Connection {
         if rootType == Wire.responseType {
             // EXECUTE_RESPONSE → demux to the awaiting caller by request_id (N7).
             let reqID = env.root.data.textAt("request_id") ?? ""
-            if let cont = pending.removeValue(forKey: reqID) {
-                cont.resume(returning: env)
+            if let call = pending.removeValue(forKey: reqID) {
+                call.cont.resume(returning: env)
             }
             // (an unmatched response is dropped — no awaiter)
         } else if rootType == Wire.executeType {
@@ -148,12 +175,14 @@ public actor Connection {
             // handler may originate outbound over this same connection (reentry).
             let connID = self.connID
             let outbound = self.makeOutbound()
+            inflight += 1   // R-j: counted before the task exists
             Task { [weak self, peer] in
                 let result = await peer.dispatch(env, connID: connID, outbound: outbound)
                 guard let self else { return }
                 if let bytes = try? Wire.encodeEnvelope(root: result.response, included: result.included) {
                     await self.send(bytes)
                 }
+                await self.requestAnswered()
             }
         } else {
             // §6.5's "Other type?" arm, as rewritten at 0.8.2.25 (N12/N17): "400
@@ -185,38 +214,81 @@ public actor Connection {
     /// await the correlated EXECUTE_RESPONSE (reentry to the caller). The caller's
     /// request_id is taken from the EXECUTE envelope (the handler set it).
     private func makeOutbound() -> OutboundDispatch {
-        return { [weak self] envBytes in
+        return { [weak self] envBytes, deadlineMs in
             guard let self else { throw SocketError.cannotConnect }
-            return try await self.originate(envBytes)
+            return try await self.originate(envBytes, deadlineMs: deadlineMs)
         }
     }
 
+    private func requestAnswered() { inflight -= 1 }
+
+    /// Admitted inbound requests in flight (R-j). Read by tests.
+    var inflightCount: Int { inflight }
+
+    /// Outbound calls awaiting a reply. Read by tests: an expired call MUST leave none.
+    var pendingCount: Int { pending.count }
+
     /// Originate an outbound EXECUTE (handler reentry) and await its response.
-    func originate(_ envBytes: [UInt8]) async throws -> Envelope {
+    ///
+    /// `deadlineMs` (R-h, GUIDE-CONFORMANCE §7a.1b; core §6.11(c)) is a PER-REQUEST
+    /// deadline, enforced HERE at the request layer: a timer owned by THIS CALL that, on
+    /// expiry, removes this call's pending entry and resumes its continuation with
+    /// `OutboundError.recvTimeout`. Never a connection-wide primitive — a socket timeout
+    /// or one shared timer "would race across concurrent in-flight requests on the same
+    /// connection" (§6.11(c)). A late reply then finds no entry and is dropped, never
+    /// mis-routed. `nil` is today's behaviour: wait for a reply or the close.
+    func originate(_ envBytes: [UInt8], deadlineMs: UInt64? = nil) async throws -> Envelope {
         // Decode to recover the request_id used for correlation.
         let env = try Wire.decodeEnvelope(envBytes)
         let reqID = env.root.data.textAt("request_id") ?? freshRequestID()
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
-            if closed { cont.resume(throwing: SocketError.cannotConnect); return }
-            pending[reqID] = cont
-            if !socket.writeFrame(envBytes) {
-                pending.removeValue(forKey: reqID)
-                cont.resume(throwing: SocketError.cannotConnect)
-            }
-        }
+        return try await awaitReply(envBytes, requestID: reqID, deadlineMs: deadlineMs)
     }
 
     /// Send an outbound EXECUTE and await the correlated EXECUTE_RESPONSE. Used by
     /// the client side (handshake + post-handshake requests). N7 demux.
     public func execute(_ envBytes: [UInt8], requestID: String) async throws -> Envelope {
+        try await awaitReply(envBytes, requestID: requestID, deadlineMs: nil)
+    }
+
+    /// The one place a pending call is registered.
+    ///
+    /// THE RACE, AND WHY IT IS A TIMER TASK RATHER THAN A TASK GROUP. The recipe names
+    /// `withThrowingTaskGroup` racing `Task.sleep`; that shape puts the continuation in a
+    /// CHILD task, which registers asynchronously — so a short deadline can fire before
+    /// the entry exists, find nothing to expire, and leave the call waiting forever.
+    /// Here the entry is registered synchronously inside the continuation body, on this
+    /// actor, before the call can suspend, and the timer can only act by hopping onto the
+    /// same actor — so it always finds the entry or finds it already resolved. The timer
+    /// is owned by the call (cancelled when the call returns) and armed with the call's
+    /// token, so it can never expire a different call that reuses the request_id.
+    private func awaitReply(_ envBytes: [UInt8], requestID: String, deadlineMs: UInt64?) async throws -> Envelope {
+        nextToken += 1
+        let token = nextToken
+        var timer: Task<Void, Never>?
+        if let ms = deadlineMs {
+            timer = Task { [weak self] in
+                // `try?`: a cancelled sleep (the reply won) must not expire anything.
+                guard (try? await Task.sleep(nanoseconds: ms &* 1_000_000)) != nil else { return }
+                await self?.expire(requestID, token: token)
+            }
+        }
+        defer { timer?.cancel() }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
             if closed { cont.resume(throwing: SocketError.cannotConnect); return }
-            pending[requestID] = cont
+            pending[requestID] = PendingCall(cont: cont, token: token)
             if !socket.writeFrame(envBytes) {
                 pending.removeValue(forKey: requestID)
                 cont.resume(throwing: SocketError.cannotConnect)
             }
         }
+    }
+
+    /// A call's deadline passed: remove ITS entry (only if it is still this call's) and
+    /// resume it with `recvTimeout`. Removal before resume is the exactly-once guarantee.
+    private func expire(_ requestID: String, token: UInt64) {
+        guard let call = pending[requestID], call.token == token else { return }
+        pending.removeValue(forKey: requestID)
+        call.cont.resume(throwing: OutboundError.recvTimeout)
     }
 
     /// Serialized send of a response frame (no awaiter).
@@ -235,7 +307,7 @@ public actor Connection {
         active.value = false
         // Resolve all in-flight requests with a connection-broken error (§6.11
         // informative teardown contract) so callers aren't left hanging.
-        for (_, cont) in pending { cont.resume(throwing: SocketError.cannotConnect) }
+        for (_, call) in pending { call.cont.resume(throwing: SocketError.cannotConnect) }
         pending.removeAll()
         socket.close()
         await peer.dropSession(connID)
@@ -303,4 +375,11 @@ final class AtomicFlag: @unchecked Sendable {
         get { lock.withLock { flag } }
         set { lock.withLock { flag = newValue } }
     }
+}
+
+/// An outbound call's own failure, as distinct from the connection's (R-h).
+public enum OutboundError: Error, Equatable {
+    /// The per-request `deadline_ms` passed with no reply (§6.11(c)) — surfaced by
+    /// dispatch-outbound as `503 recv_timeout` (GUIDE-CONFORMANCE §7a.1b).
+    case recvTimeout
 }

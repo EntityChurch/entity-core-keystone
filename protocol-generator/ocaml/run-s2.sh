@@ -50,9 +50,10 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 # directly (captured, never piped: `cmd | tee` reports tee's status), then the
 # rendered count is held to this floor. This suite has no skip mechanism -- every
 # `check` runs or the executable dies non-zero -- so there is no SKIP to count.
-#   137 = 80 before the sweep + 57 M1 rule checks (R-c 7, R-a 10, R-d 17, R-e 12, R-b 11;
-#         test/m1_rules.ml). Raise it in the commit that adds checks.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-137}"
+#   175 = 80 before the sweep + 95 M1 rule checks (R-c 7, R-a 10, R-d 17, R-e 12, R-b 11;
+#         R-g 12, R-i 7, R-k 3, R-l 2, R-j 3, R-h 11; test/m1_rules.ml).
+#         Raise it in the commit that adds checks.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-175}"
 
 core() {
   local out

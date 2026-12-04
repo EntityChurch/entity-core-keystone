@@ -34,7 +34,9 @@ final class Session: @unchecked Sendable {
 
 /// The outbound-dispatch closure a handler uses to originate an EXECUTE over the
 /// inbound connection (§6.13b reentry seam). Returns the EXECUTE_RESPONSE entity.
-public typealias OutboundDispatch = @Sendable (_ executeEnvelopeBytes: [UInt8]) async throws -> Envelope
+/// `deadlineMs` is THIS call's per-request deadline (R-h, §6.11(c)); `nil` waits for a
+/// reply or the close. Expiry throws `OutboundError.recvTimeout`.
+public typealias OutboundDispatch = @Sendable (_ executeEnvelopeBytes: [UInt8], _ deadlineMs: UInt64?) async throws -> Envelope
 
 /// The handler execution context (§6.8). Implementation-defined representation;
 /// carries what the spec mandates is available: the EXECUTE, the resolved handler
@@ -367,10 +369,12 @@ public actor Peer {
         let handlerPatternRel = patternRelative(resolved.pattern)
         do {
             let granterFrame = (await granterPeerID(of: cap)) ?? localPeerID
+            let canonicalPeer = await peerCanonicalizer()
             let permitted = Capability.checkPermission(
                 operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
                 resourceTarget: resourceTarget, grants: Capability.grants(of: cap),
-                localPeerID: localPeerID, granterFrame: granterFrame)
+                localPeerID: localPeerID, granterFrame: granterFrame,
+                canonicalPeer: canonicalPeer)
             if !permitted {
                 return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
             }
@@ -644,6 +648,16 @@ public actor Peer {
                 await store.bind(path: path, e)
             }
         }
+    }
+
+    // MARK: - §1.5 peer-id form resolution (R-g)
+
+    /// `resolve_peer_scope`'s resolver (§5.2, 0.8.2.29), snapshotted from the keys on
+    /// hand: every `system/peer` in the store. A SHA-256-form peer-id resolves only
+    /// through one of them. Taken per check, so a peer met after a grant was minted
+    /// resolves from then on.
+    func peerCanonicalizer() async -> Capability.PeerCanonicalizer {
+        Capability.peerCanonicalizer(peers: await store.peerEntities())
     }
 
     // MARK: - granter-frame resolution (§5.5a)

@@ -49,6 +49,10 @@ inductive FrameRead where
   | eof
   /-- A §4.11 refusal: the coded frame goes out and THEN the loop ends. -/
   | refused (cause : EntityCore.Wire.PreAdmission)
+  /-- §4.11 / §4.10(a) OVERSIZE: refused on the DECLARED length, body unread. Its own
+  arm because the length prefix COMPLETED, so — unlike a truncated frame — the stream
+  is resynchronizable by discarding exactly `declared` bytes (R-j, 0.8.2.29). -/
+  | tooLarge (declared : Nat)
 
 /-- Read one framed payload, keeping the three outcomes apart.
 
@@ -62,13 +66,23 @@ def readFrameResult (fd : UInt32) : IO FrameRead := do
   else
     let len := (hdr[0]!.toNat <<< 24) ||| (hdr[1]!.toNat <<< 16)
              ||| (hdr[2]!.toNat <<< 8) ||| hdr[3]!.toNat
-    if len > EntityCore.Wire.maxFrame then pure (.refused .frameTooLarge)
+    if len > EntityCore.Wire.maxFrame then pure (.tooLarge len)
     else
       let payload ← tcpRecvExact fd (UInt32.ofNat len)
       -- A length prefix arrived and the body did not: the sender is gone mid-frame.
       -- §4.11's framing arm — a refusal, not an EOF.
       if payload.size != len then pure (.refused .frameTruncated)
       else pure (.payload payload)
+
+/-- Discard exactly `n` bytes from the stream, in bounded chunks — never buffered
+whole, so §4.10(a)'s allocation safety still binds. `false` when the sender went away
+before `n` bytes arrived. -/
+partial def discardExact (fd : UInt32) (n : Nat) : IO Bool := do
+  if n == 0 then pure true
+  else
+    let chunk := min n 65536
+    let got ← tcpRecvExact fd (UInt32.ofNat chunk)
+    if got.size != chunk then pure false else discardExact fd (n - chunk)
 
 /-- Read one framed payload. `none` means the CONNECTION is finished (EOF, short
 read, or an over-`maxFrame` length prefix per §4.10(a)); it does NOT mean the

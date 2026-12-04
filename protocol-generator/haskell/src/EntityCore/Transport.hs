@@ -36,12 +36,14 @@ module EntityCore.Transport
   , runWithConn
   , ConnIOHandle
   , sendOver
+  , sendOverWithin
+  , pendingCount
   ) where
 
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, finally, try)
 import Control.Monad (forever, void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -50,6 +52,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.IORef (writeIORef)
 import Data.Text (Text)
+import Data.Word (Word64)
 import Network.Socket
 import Network.Socket.ByteString (recv, sendAll)
 import System.Environment (lookupEnv)
@@ -57,7 +60,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 
 import EntityCore.Model (Entity (..), Envelope (..), textField)
-import EntityCore.Peer (Conn (..), Peer, dispatch, internalErrorResponse, newConn)
+import EntityCore.Peer (Conn (..), OutboundResult (..), Peer, dispatch, internalErrorResponse, newConn)
 import EntityCore.Wire (FramingRefusal (..), frameOfEnvelope, envelopeOfFrame, preAdmissionRefusal, salvageRequestId, makeResponse, errorResult, maxFrame, parseFrameLength)
 
 -- | Per-connection IO state.
@@ -66,10 +69,14 @@ data ConnIO = ConnIO
   , ioWriteLock :: MVar ()
   , ioPending :: TVar (Map Text (TVar (Maybe (Maybe Envelope))))
   , ioClosed :: TVar Bool
+  , ioInflight :: TVar Int
+    -- ^ §4.11 (0.8.2.29): ADMITTED inbound requests not yet answered. Incremented
+    -- on the read loop BEFORE the request's thread starts, decremented after its
+    -- response is written — so it bounds the oversize arm's close (R-j).
   }
 
 makeConnIO :: Socket -> IO ConnIO
-makeConnIO sock = ConnIO sock <$> newMVar () <*> newTVarIO Map.empty <*> newTVarIO False
+makeConnIO sock = ConnIO sock <$> newMVar () <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0
 
 -- ── blocking framed read (the IO edge — exceptions live here, not in the codec) ──
 
@@ -99,6 +106,9 @@ data FrameRead
     FrameEof
   | -- | A §4.11 refusal: the coded frame goes out and THEN the loop ends.
     FrameRefused FramingRefusal
+  | -- | §4.10(a) oversize: the DECLARED length, body unread. The prefix completed,
+    -- so the stream is resynchronizable by discarding exactly that many bytes.
+    FrameOversize Int
 
 -- | Read one full frame (§1.6), keeping the three outcomes apart.
 --
@@ -114,7 +124,7 @@ readFrame sock = do
     Just hdr ->
       let len = parseFrameLength hdr
        in if len < 0 || len > maxFrame
-            then pure (FrameRefused FrameTooLarge)
+            then pure (FrameOversize len)
             else do
               mbody <- recvExact sock len
               case mbody of
@@ -122,6 +132,17 @@ readFrame sock = do
                 -- mid-frame. §4.11's framing arm — a refusal, not an EOF.
                 Nothing -> pure (FrameRefused FrameTruncated)
                 Just body -> pure (FrameOk body)
+
+-- | Discard exactly @n@ bytes off the socket, STREAMED in bounded chunks — never
+-- buffered, so §4.10(a)'s allocation-safety still binds on the drain (§4.11 R-j).
+-- 'False' when the sender went away first.
+discardExact :: Socket -> Int -> IO Bool
+discardExact sock = go
+  where
+    go 0 = pure True
+    go n = do
+      chunk <- recv sock (min n 65536)
+      if BS.null chunk then pure False else go (n - BS.length chunk)
 
 -- | Serialized framed write (responses + outbound requests share the socket).
 writeFramed :: ConnIO -> Envelope -> IO ()
@@ -144,22 +165,48 @@ routeResponse cio env = atomically $ do
     Nothing -> pure ()
 
 -- | §6.13(b) outbound primitive: register a reply slot, send the request, then
--- 'retry' until the reader fills the slot (or the connection closes → 'Nothing').
+-- 'retry' until the reader fills the slot (or the connection closes).
 -- The whole await is one composable STM transaction — no condition variable.
-outbound :: ConnIO -> Envelope -> IO (Maybe Envelope)
-outbound cio request = do
+--
+-- THE DEADLINE BELONGS TO THE CALL (§6.11(c), GUIDE-CONFORMANCE §7a.1b; R-h):
+-- "Per-request deadlines MUST be enforced at the request layer, not via
+-- connection-wide deadline primitives … that would race across concurrent
+-- in-flight requests on the same connection." So the timer is a 'registerDelay'
+-- TVar created for THIS request and raced in the SAME transaction ('orElse') as
+-- this request's own reply slot — nothing on the socket, nothing shared with any
+-- other pending request. On expiry the pending entry is removed (as on every
+-- exit), so a late reply finds no slot and is dropped, never mis-routed.
+-- @Nothing@ is no deadline: wait for the reply or the close, as before.
+outboundWithin :: ConnIO -> Maybe Word64 -> Envelope -> IO OutboundResult
+outboundWithin cio mdeadline request = do
   let requestId = fromMaybe "" (textField (envRoot request) "request_id")
   slot <- newTVarIO Nothing
   atomically $ modifyTVar' (ioPending cio) (Map.insert requestId slot)
   writeFramed cio request
-  result <- atomically $ do
-    mres <- readTVar slot
-    closed <- readTVar (ioClosed cio)
-    case mres of
-      Just v -> pure v
-      Nothing -> if closed then pure Nothing else retry
+  expired <- case mdeadline of
+    Nothing -> pure Nothing
+    Just ms -> Just <$> registerDelay (fromIntegral ms * 1000)
+  let awaitReply = do
+        mres <- readTVar slot
+        closed <- readTVar (ioClosed cio)
+        case mres of
+          Just (Just env) -> pure (OutReply env)
+          Just Nothing -> pure OutUnavailable
+          Nothing -> if closed then pure OutUnavailable else retry
+      awaitExpiry = case expired of
+        Nothing -> retry
+        Just t -> readTVar t >>= check >> pure OutTimedOut
+  result <- atomically (awaitReply `orElse` awaitExpiry)
   atomically $ modifyTVar' (ioPending cio) (Map.delete requestId)
   pure result
+
+-- | 'outboundWithin' with no deadline, in the old shape.
+outbound :: ConnIO -> Envelope -> IO (Maybe Envelope)
+outbound cio request = do
+  r <- outboundWithin cio Nothing request
+  pure $ case r of
+    OutReply env -> Just env
+    _ -> Nothing
 
 -- | Wake every pending outbound waiter on connection close.
 closeConnIO :: ConnIO -> IO ()
@@ -197,11 +244,30 @@ readLoop cio onExecute = loop
       case mpayload of
         Left e -> dbg ("readFrame exc: " ++ show e)
         Right FrameEof -> dbg "readFrame EOF"
+        -- §4.11 (0.8.2.29): WHERE THE CLOSE IS A CHOICE IT IS BOUNDED BY WHAT IS IN
+        -- FLIGHT. An oversize frame was consumed whole as far as framing goes — the
+        -- length prefix completed — so the stream is resynchronizable and the close
+        -- is a choice. With ADMITTED requests in flight, §4.9(c) owes each a response
+        -- and §4.10 forbids degrading service to them: answer 413, discard EXACTLY
+        -- the declared length (streamed, never buffered) and continue. Idle, the
+        -- close stays — it keeps a DoS-sized prefix cheap to refuse (coordinator's
+        -- option (b)). Only the TRUNCATED arm below may force a close.
+        Right (FrameOversize declared) -> do
+          let (status, code) = preAdmissionRefusal (Left FrameTooLarge)
+          dbg ("oversize frame: " ++ show declared)
+          refusePreAdmission cio "" status code
+          inflight <- readTVarIO (ioInflight cio)
+          if inflight > 0
+            then do
+              drained <- (try (discardExact (ioSock cio) declared) :: IO (Either SomeException Bool))
+              case drained of
+                Right True -> loop
+                _ -> dbg "oversize drain: sender gone"
+            else pure ()
         Right (FrameRefused fr) -> do
-          -- §4.11: the coded frame goes out and THEN the loop ends. The stream is
-          -- desynchronized on both arms — an oversize body was never drained, a
-          -- truncated one never arrived — so closing is the only sound choice once
-          -- the framing is lost, and §4.11 leaves that close to us. It is a choice
+          -- §4.11: the coded frame goes out and THEN the loop ends. A truncated
+          -- body never arrived — the sender is gone mid-frame and the framing is
+          -- lost — so this is the one arm that may force the close. It is a choice
           -- made AFTER answering, never an alternative to answering. No id is
           -- recoverable here (the body was never read), so this is the best-effort
           -- uncorrelated form.
@@ -234,7 +300,12 @@ readLoop cio onExecute = loop
             Right env -> do
               if entType (envRoot env) == "system/protocol/execute/response"
                 then dbg ("recv RESPONSE rid=" ++ show (textField (envRoot env) "request_id")) >> routeResponse cio env
-                else dbg ("recv EXECUTE rid=" ++ show (textField (envRoot env) "request_id")) >> void (forkIO (onExecute env))
+                else do
+                  dbg ("recv EXECUTE rid=" ++ show (textField (envRoot env) "request_id"))
+                  -- ADMITTED: counted before its thread starts, released after its
+                  -- response is written (or the attempt failed) — R-j's bound.
+                  atomically $ modifyTVar' (ioInflight cio) (+ 1)
+                  void (forkIO (onExecute env `finally` atomically (modifyTVar' (ioInflight cio) (subtract 1))))
               loop
 
 -- | Serve one accepted connection. A fresh per-connection 'Conn' holds the
@@ -244,7 +315,7 @@ serveConnection peer sock = do
   setSocketOption sock NoDelay 1
   cio <- makeConnIO sock
   conn <- newConn
-  writeIORef (connOutbound conn) (Just (outbound cio))
+  writeIORef (connOutbound conn) (Just (outboundWithin cio))
   let onExecute env = do
         -- Per-request isolation: an exception on one adversarial request must NOT
         -- tear down the connection (§3.3 every EXECUTE receives a response).
@@ -284,7 +355,7 @@ runWithConn peer sock = do
   setSocketOption sock NoDelay 1
   cio <- makeConnIO sock
   conn <- newConn
-  writeIORef (connOutbound conn) (Just (outbound cio))
+  writeIORef (connOutbound conn) (Just (outboundWithin cio))
   let onExecute env = do
         resp <- (try (dispatch peer conn env) :: IO (Either SomeException (Maybe Envelope)))
         let out = case resp of Right r -> r; Left _ -> internalErrorResponse env
@@ -302,3 +373,12 @@ newtype ConnIOHandle = ConnIOHandle ConnIO
 -- client to originate requests on the same bidirectional connection.
 sendOver :: ConnIOHandle -> Envelope -> IO (Maybe Envelope)
 sendOver (ConnIOHandle cio) = outbound cio
+
+-- | 'sendOver' with a per-request deadline in ms (§6.11(c)) — the R-h seam.
+sendOverWithin :: ConnIOHandle -> Maybe Word64 -> Envelope -> IO OutboundResult
+sendOverWithin (ConnIOHandle cio) = outboundWithin cio
+
+-- | How many outbound requests are awaiting a reply on this connection. Test
+-- surface: an expired request's entry must be gone (R-h).
+pendingCount :: ConnIOHandle -> IO Int
+pendingCount (ConnIOHandle cio) = Map.size <$> readTVarIO (ioPending cio)

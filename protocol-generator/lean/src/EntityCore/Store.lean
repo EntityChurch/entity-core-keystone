@@ -114,6 +114,12 @@ def getAt (s : Store) (path : String) : IO (Option Entity) := do
   | some h => getByHash s h
   | none => pure none
 
+/-- Every content-store entity of type `typ` (a scan: no type index; the caller is
+§1.5 resolution of a SHA-256-form peer-id, which is rare). -/
+def entitiesOfType (s : Store) (typ : String) : IO (List Entity) :=
+  s.mutex.atomically do
+    pure ((← get).content.toList.filterMap (fun kv => if kv.2.typ == typ then some kv.2 else none))
+
 /-- Snapshot of the full tree (path × hash) for one-level listing (§3.9). -/
 def treeSnapshot (s : Store) : IO (List (String × ByteArray)) :=
   s.mutex.atomically do pure (← get).tree.toList
