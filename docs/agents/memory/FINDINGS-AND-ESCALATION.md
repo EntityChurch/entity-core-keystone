@@ -31,6 +31,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - A RULE WITH TWO INDEPENDENT VARIABLES NEEDS A VECTOR AT THE CORNER — TWO CHECKS THAT EACH COVER ONE AXIS READ AS COVERAGE OF THE SURFACE, AND NEITHER CAN SEE THE INTERSECTION
 - AN AUDIT'S SUMMARY CAN CONTRADICT ITS OWN TABLE, AND THE SUMMARY IS THE PART THAT GETS RELAYED
 - RATIFIED (THIRD OCCURRENCE, THE OLDEST AND THE COSTLIEST) — A VERDICT MEASURED ON ONE ARTIFACT OR ROW WAS CLAIMED FOR THE WHOLE CLASS, AND THE COUNTERPART FOLDED IT: "WE ALREADY DO X" TWICE, AND A RED-TEAM'S "REPLAY — REFUTED" THAT BECAME A FALSE SECURITY CLAIM IN THE CORE
+- A CLOCK RULE REVIEWED AGAINST "STEP" AND "RESTART" STILL MISSES THE CLOCKS THAT STOP, LOOP AND START WRONG — RUN THE WHOLE SCENARIO BATTERY
 
 ---
 
@@ -668,3 +669,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   promised at the third occurrence — a packet sentence saying *already*, *refuted* or *built* with no row
   id or artifact named. It is NOT built yet; until it is, this rule is enforced only by the recipe
   template, and that is the honest state.
+
+- **A CLOCK RULE REVIEWED AGAINST "STEP" AND "RESTART" STILL MISSES THE CLOCKS THAT STOP, LOOP AND START WRONG — RUN THE WHOLE SCENARIO BATTERY.** CANDIDATE (first occurrence, 2026-10-06). Our rev-2 review raised J-5 (restart
+  replay, forward-step freeze); arch's rev 3 answered both with a high-water lease, a bounded step and
+  a re-anchor; three of our passes and arch's comparative audit then read that answer and judged it
+  closed. A fresh pass given an explicit scenario list broke it four new ways: **suspend** (monotonic
+  clocks stop, so `F` lags by the sleep and expiry fails OPEN), **crash loop** (the lease is written
+  `Δ` ahead and adopted at start, so each fast restart pushes `F` up to `Δ` further ahead, never back),
+  **first boot without an RTC** (no lease yet; the later NTP step is refused), and **re-anchor** (records
+  discarded below the old lease, so an admitted request replays). Mechanism: a reviewer checks the
+  scenarios the previous finding named, and a fix shaped to those scenarios passes them. **Enforcement:
+  any clock rule, ours or a counterpart's, is read against all of — forward step at start and while
+  running · backward step across a restart · suspend/resume longer than the step bound · crash loop at
+  restart rate ≫ 1/Δ · first boot with no persisted state and a wrong wall clock · operator re-anchor
+  with records outstanding · a durable record vs the effect it guards across a crash · multi-process.
+  When the M1 freshness clock is built, its seam test drives every row of that list (packet
+  `ROUTING-2026-10-06-c-entity-system-architecture-rev-3-is-the-right-shape-the-suite-has-no-vectors-and-the-clock-breaks-on-suspend-and-restart`
+  L-3…L-7 asks for the same rows in K-21).**

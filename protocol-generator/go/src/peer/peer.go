@@ -564,7 +564,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if granterPeer == "" {
 		granterPeer = p.localPeer
 	}
-	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern) {
+	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern) &&
+		!(p.stripLocal(pattern) == "system/capability" && operation == "revoke" &&
+			granterMayRevoke(p.localPeer, p.store, exec, env.Included)) {
 		return errOutcome(403, "capability_denied", "")
 	}
 	// §6.5 (0.8.3.13): the handler grant is validated AFTER check_permission — so a

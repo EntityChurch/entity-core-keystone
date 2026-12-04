@@ -1142,20 +1142,76 @@ let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.en
         if !ok then Allow else Deny
       end
 
-(* is_revoked (§5.1) — marker check at system/capability/revocations/{hash_hex}.
-   Covers wire-only caps (leaf) and the chain root. *)
+(* The revocation set (§5.1, post-0.8.3.25 rev 3 S-7): one marker per revoked
+   capability, at [revocations/<hex hash>] under this peer. Markers are the SOLE
+   revocation authority -- a capability's own storage path is an index, never read
+   as evidence either way. *)
+let revocation_marker_path ~local_peer (h : string) : string =
+  "/" ^ local_peer ^ "/system/capability/revocations/" ^ Model.hex h
+
+let revocation_marker_exists ~local_peer ~store (h : string) : bool =
+  Store.get_at store ~path:(revocation_marker_path ~local_peer h) <> None
+
+(* [in_revocation_subtree] -- does a canonical path lie in the grow-only set (S-7)?
+   The subtree itself or anything below it; a sibling that merely shares the prefix
+   ([.../revocationsX]) is NOT inside. Only [revoke] writes here. *)
+let in_revocation_subtree ~local_peer (path : string) : bool =
+  let dir = "/" ^ local_peer ^ "/system/capability/revocations" in
+  String.equal path dir || starts_with ~prefix:(dir ^ "/") path
+
+(* is_revoked (§5.1) as post-0.8.3.25 rev 3 S-7 restates it: a chain is revoked if
+   ANY link carries a marker -- not only the presented token and the root, which is
+   all this checked until K-23 measured it red. A link that does not resolve is
+   revoked (fail closed), and so is a cycle. S-9's any_key_revoked is not built
+   here (no key-revocation set in this peer). *)
 let is_revoked ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : bool =
   let resolve_fn = resolve included store in
-  let root_hash =
-    match collect_chain capability ~resolve_fn with
-    | Ok chain -> (List.nth chain (List.length chain - 1)).Model.hash
-    | Error _ -> capability.Model.hash
+  let rec walk visited (current : Model.entity) =
+    if List.mem current.Model.hash visited then true             (* cycle (defensive) *)
+    else if revocation_marker_exists ~local_peer ~store current.Model.hash then true
+    else
+      match Model.bytes_field current "parent" with
+      | None -> false                                            (* root reached, none revoked *)
+      | Some ph -> (
+          match resolve_fn ph with
+          | None -> true                                         (* unresolvable link *)
+          | Some parent -> walk (current.Model.hash :: visited) parent)
   in
-  let check h =
-    Store.get_at store ~path:("/" ^ local_peer ^ "/system/capability/revocations/" ^ Model.hex h) <> None
-  in
-  check capability.Model.hash || check root_hash
+  walk [] capability
+
+(* granter_may_revoke -- §6.2's second authorization on [revoke] (post-0.8.3.25 rev 3
+   S-7 (b)): a caller that is the granter of a link on the target's chain, at or above
+   the target, may revoke it with no capability covering revoke -- it can only shrink
+   authority it conferred. The target is [params.token], resolved from [included] or
+   the store, and its chain must verify to this peer ([verify_capability_chain]; a
+   401-class unresolvable grantee reads as false here). A K-of-N root has no single
+   granter, so its signers are NOT treated as granters: whether one constituent may
+   revoke a group root is unruled. *)
+let granter_may_revoke ~local_peer ~store (exec : Model.entity)
+    (included : (string * Model.entity) list) : bool =
+  let params = try Option.map Model.of_cbor (Model.field exec "params") with _ -> None in
+  match Model.bytes_field exec "author", Option.bind params (fun p -> Model.bytes_field p "token") with
+  | Some author, Some token_h -> (
+      let resolve_fn = resolve included store in
+      match resolve_fn token_h with
+      | None -> false
+      | Some target ->
+          let verified =
+            try verify_capability_chain ~local_peer ~store target included = Allow
+            with Unresolvable_grantee -> false
+          in
+          verified
+          && (match collect_chain target ~resolve_fn with
+              | Error _ -> false
+              | Ok chain ->
+                  List.exists
+                    (fun link ->
+                      match Model.bytes_field link "granter" with
+                      | Some g -> hash_equals g author
+                      | None -> false)              (* a multi-sig granter is a map *)
+                    chain))
+  | _ -> false
 
 (* verify_request (§5.2) returns a 3-way verdict so the dispatcher can map the
    §4.6 / F20 authentication-vs-authorization status boundary:

@@ -412,7 +412,13 @@ public actor Peer {
                 operation: operation, handlerPattern: handlerPatternRel, targetPeer: targetPeer,
                 resourceTarget: resourceTarget, grants: Capability.grants(of: cap),
                 localPeerID: localPeerID, granterFrame: granterFrame)
-            if !permitted {
+            // S-7 (b): a `revoke` check_permission refuses is still allowed when the author
+            // granted a link on the target token's chain and that chain verifies here.
+            var allowed = permitted
+            if !allowed, handlerPatternRel == "system/capability", operation == "revoke" {
+                allowed = await granterMayRevoke(execute: root, included: env.included)
+            }
+            if !allowed {
                 return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
             }
         }
@@ -553,7 +559,7 @@ public actor Peer {
             return .authzDeny(code: "capability_denied")
         }
         // §5.1 is_revoked: a revocation marker at system/capability/revocations/{hash}
-        // for the presented (leaf) cap OR its chain root → 403 capability_denied
+        // on ANY link of the presented cap's chain (S-7) → 403 capability_denied
         // (RULING-CLASS-C: the (403, capability_denied) member, our verifier has no
         // separate is_revoked sentinel string on the core floor).
         if await isRevoked(cap: cap, capHash: capHash, snapshot: snapshot) {
@@ -562,24 +568,89 @@ public actor Peer {
         return .allow
     }
 
-    /// §5.1 revocation marker check: covers the presented (leaf) cap hash and the
-    /// chain-root cap hash (revoking the root cascades to every delegated child).
+    /// §5.1 `is_revoked` as post-0.8.3.25 rev 3 S-7 restates it: a chain is revoked if
+    /// ANY link carries a marker at `system/capability/revocations/{hex}`, not only the
+    /// presented token and the root (which is all this checked until K-23 measured it red
+    /// on the wire). A link that does not resolve is revoked — fail closed; this used to
+    /// `break` out of the walk and answer NOT revoked — and so is a cycle, and so is a walk
+    /// that exhausts the depth guard. Markers are the sole authority: a capability's own
+    /// storage path is never read. Parents resolve from `snapshot` (included + whatever
+    /// the caller pre-fetched), then the content store.
     func isRevoked(cap: Entity, capHash: [UInt8], snapshot: [HashKey: Entity]) async -> Bool {
-        // Walk parent links to the chain root.
-        var rootHash = capHash
-        var cur = cap
+        var current = cap
+        var currentHash = capHash
+        var visited = Set<HashKey>()
+        for _ in 0..<256 {
+            if !visited.insert(HashKey(currentHash)).inserted { return true }   // cycle
+            if await revocationMarkerExists(currentHash) { return true }
+            guard let parent = current.data.bytesAt("parent") else { return false }  // root, none revoked
+            var parentEntity = snapshot[HashKey(parent)]
+            if parentEntity == nil { parentEntity = await store.getByHash(parent) }
+            guard let next = parentEntity else { return true }                 // unresolvable link
+            current = next
+            currentHash = parent
+        }
+        return true  // depth guard exhausted: fail closed
+    }
+
+    /// The S-7 marker path for a token hash under this peer's grow-only revocation set.
+    nonisolated func revocationMarkerPath(_ h: [UInt8]) -> String {
+        "/" + identity.peerID + "/system/capability/revocations/" + Hex.encode(h)
+    }
+
+    func revocationMarkerExists(_ h: [UInt8]) async -> Bool {
+        await store.isBound(path: revocationMarkerPath(h))
+    }
+
+    /// S-7: a canonical path lies in this peer's grow-only revocation set — the subtree
+    /// itself or anything below it, never a sibling that merely shares the prefix
+    /// (`revocationsX`). Only `revoke` writes there.
+    nonisolated func inRevocationSubtree(_ path: String) -> Bool {
+        let root = "/" + identity.peerID + "/system/capability/revocations"
+        return path == root || path.hasPrefix(root + "/")
+    }
+
+    /// §6.2's second authorization on `revoke` (post-0.8.3.25 rev 3 S-7 (b)): the author
+    /// is the `granter` of a link on the target's chain, at or above the target, and the
+    /// target (`params.token`, from `included` or the store) verifies to THIS peer. No
+    /// capability covering `revoke` is needed — a granter can only shrink authority it
+    /// conferred. A K-of-N root's `granter` is a `{signers, threshold}` map, not a hash,
+    /// so `bytesAt("granter")` is nil and its signers are NOT treated as granters here:
+    /// whether one constituent may revoke a group root is unruled.
+    func granterMayRevoke(execute: Entity, included: [HashKey: Entity]) async -> Bool {
+        guard let author = execute.data.bytesAt("author"),
+              let token = params(execute)?.bytesAt("token") else { return false }
+        // Pre-resolve the target's chain (and its granters/grantees) from included + the
+        // store into a sync snapshot, as verifyRequest does for the presented capability.
+        var snapshot = included
+        var targetOpt = snapshot[HashKey(token)]
+        if targetOpt == nil, let stored = await store.getByHash(token) {
+            snapshot[HashKey(token)] = stored
+            targetOpt = stored
+        }
+        guard let target = targetOpt else { return false }
+        var frontier: [[UInt8]] = []
+        func enqueue(_ e: Entity) {
+            for k in ["parent", "granter", "grantee"] { if let h = e.data.bytesAt(k) { frontier.append(h) } }
+        }
+        enqueue(target)
         var guardCount = 0
-        while let parent = cur.data.bytesAt("parent"), guardCount < 256 {
+        while let h = frontier.popLast(), guardCount < 256 {
             guardCount += 1
-            guard let parentEntity = snapshot[HashKey(parent)] else { break }
-            rootHash = parent
-            cur = parentEntity
+            let key = HashKey(h)
+            if snapshot[key] == nil, let stored = await store.getByHash(h) {
+                snapshot[key] = stored
+                enqueue(stored)
+            } else if let e = snapshot[key] {
+                enqueue(e)
+            }
         }
-        for h in [capHash, rootHash] {
-            let path = "/" + localPeerID + "/system/capability/revocations/" + Hex.encode(h)
-            if await store.isBound(path: path) { return true }
-        }
-        return false
+        let resolver: Capability.Resolver = { h in snapshot[HashKey(h)] }
+        let verdict = Capability.verifyChain(
+            target, included: included, localPeerID: localPeerID, now: nowMillis(),
+            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) })
+        guard verdict == .allow, let chain = Capability.collectChain(target, resolve: resolver) else { return false }
+        return chain.contains { link in link.data.bytesAt("granter").map { $0.elementsEqual(author) } ?? false }
     }
 
     /// granter peer_id from a snapshot dict (sync; for the §5.5 closures).

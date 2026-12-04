@@ -623,6 +623,11 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !h.callerPathAllowed(ctx, "put", path) {
 		return errOutcome(403, "capability_denied", path)
 	}
+	// S-7: the revocation set is grow-only and written only by `revoke`, so a tree
+	// put there — bind, overwrite or delete — is refused for every caller.
+	if inRevocationSubtree(p.localPeer, path) {
+		return errOutcome(403, "permission_denied", "tree: the revocation set is written only by revoke")
+	}
 	params, _ := paramsEntity(exec)
 	rawEntity, hasEntity := params.Field("entity")
 	expected, hasExpected := params.Bytes("expected_hash")
@@ -788,11 +793,24 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	case isZeroHash(tokenH):
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
 	default:
-		marker := mustEntity("system/capability/revocation", cbor.NewMap(
+		// S-7: grow-only — a marker already bound is never overwritten.
+		if revocationMarkerExists(p.localPeer, p.store, tokenH) {
+			return okOutcome(EmptyParams())
+		}
+		entries := []cbor.Pair{
 			cbor.Entry("token", cbor.Bytes(tokenH)),
 			cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
-		))
-		p.store.Bind("/"+p.localPeer+"/system/capability/revocations/"+hexOf(tokenH), marker)
+		}
+		if author, ok := exec.Bytes("author"); ok {
+			entries = append(entries, cbor.Entry("revoked_by", cbor.Bytes(author)))
+		}
+		if tok, ok := capResolve(ctx.included, p.store)(tokenH); ok {
+			if exp, ok := tok.Uint("expires_at"); ok {
+				entries = append(entries, cbor.Entry("expires_at", cbor.Uint(exp)))
+			}
+		}
+		marker := mustEntity("system/capability/revocation", cbor.NewMap(entries...))
+		p.store.Bind(revocationMarkerPath(p.localPeer, tokenH), marker)
 		return okOutcome(EmptyParams())
 	}
 }

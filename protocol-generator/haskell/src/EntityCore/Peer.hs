@@ -863,6 +863,11 @@ treePut p ctx = do
           let path = canonicalize (peerLocal p) target
           if not (pathPermitted p ctx "put" path)
             then pure (errMsg 403 "capability_denied" path)
+            -- S-7 (post-0.8.3.25 rev 3): the revocation set is grow-only and written
+            -- only by `revoke`, so a tree put there — bind, overwrite or delete — is
+            -- refused for every caller.
+            else if Cap.inRevocationSubtree (peerLocal p) path
+            then pure (errMsg 403 "permission_denied" "tree: the revocation set is written only by revoke")
             else do
               let params = entityField exec "params"
                   entity = params >>= (`field` "entity")
@@ -1091,8 +1096,8 @@ grantsFieldRefusal params = case params >>= (`field` "grants") of
 reqTtlOf :: Maybe Entity -> Maybe Word64
 reqTtlOf params = params >>= \pe -> uintField pe "ttl_ms"
 
-capabilityHandler :: Peer -> Entity -> Maybe Entity -> IO Outcome
-capabilityHandler p exec callerCap = do
+capabilityHandler :: Peer -> Resolver -> Entity -> Maybe Entity -> IO Outcome
+capabilityHandler p resolve exec callerCap = do
   let op = fromMaybe "" (textField exec "operation")
       params = entityField exec "params"
       author = bytesField exec "author"
@@ -1116,11 +1121,20 @@ capabilityHandler p exec callerCap = do
       Just tokenH | isZeroHash tokenH -> pure (errMsg 400 "unexpected_params" "revoke: zero token")
       Just tokenH -> do
         t <- nowMs
+        -- S-7 (post-0.8.3.25 rev 3): the marker records who revoked and, when the
+        -- revoked token resolves (included ∪ store), its expires_at.
         let marker =
               makeEntity
                 "system/capability/revocation"
-                (VMap [(VText "token", VBytes tokenH), (VText "revoked_at", VUInt t)])
-        Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/revocations/" <> hexOf tokenH) marker
+                ( VMap
+                    ( [(VText "token", VBytes tokenH), (VText "revoked_at", VUInt t)]
+                        ++ [(VText "revoked_by", VBytes a) | Just a <- [author]]
+                        ++ [(VText "expires_at", VUInt ex) | Just ex <- [resolve tokenH >>= (`uintField` "expires_at")]]
+                    )
+                )
+        -- Grow-only: a marker already bound is never overwritten (an atomic
+        -- bind-if-absent, so two concurrent revokes cannot race past the check).
+        _ <- Store.bindIfAbsent (peerStore p) (Cap.revocationMarkerPath (peerLocal p) tokenH) marker
         pure (ok emptyParams)
     "configure" -> case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
@@ -1582,7 +1596,7 @@ buildResolver p env = do
   treeSnapshot <- Store.snapshotTreeMember (peerStore p)
   let included = envIncluded env
       resolve h = case lookup h included of Just e -> Just e; Nothing -> contentSnapshot h
-      revoked h = treeSnapshot ("/" <> peerLocal p <> "/system/capability/revocations/" <> hexOf h)
+      revoked h = treeSnapshot (Cap.revocationMarkerPath (peerLocal p) h)
   pure (resolve, revoked)
 
 dispatch :: Peer -> Conn -> Envelope -> IO (Maybe Envelope)
@@ -1703,8 +1717,15 @@ dispatch p conn env = do
                           Nothing -> pure (errOc 403 "capability_denied")
                           Just cap -> do
                             let granterPeer = fromMaybe (peerLocal p) (resolveGranterPeerId resolve cap)
+                                -- §6.2 / S-7 (b) (post-0.8.3.25 rev 3): a `revoke` the caller
+                                -- holds no capability for is still authorized when the caller
+                                -- granted a link on the target's chain, which verifies here.
+                                granterRevokes =
+                                  stripLocal p pattern == "system/capability"
+                                    && textField exec "operation" == Just "revoke"
+                                    && Cap.granterMayRevoke (peerLocal p) t resolve (envIncluded env) exec
                             case checkPermission (peerLocal p) granterPeer exec cap pattern of
-                              Deny -> pure (errOc 403 "capability_denied")
+                              Deny | not granterRevokes -> pure (errOc 403 "capability_denied")
                               -- §6.5 (0.8.3.13): the handler grant is validated AFTER
                               -- check_permission — so a caller check_permission refuses
                               -- sees one answer whatever the grant's state — and BEFORE
@@ -1712,7 +1733,7 @@ dispatch p conn env = do
                               -- entity-native: "a missing grant is never passed over"
                               -- (§9.1). A request failing both the grant and the body is
                               -- permission_denied, never 501.
-                              Allow -> validateOwnGrant p t pattern >>= \case
+                              _ -> validateOwnGrant p t pattern >>= \case
                                Nothing -> pure (errOc 403 "permission_denied")
                                -- §6.3 needs the OWNING handler's pattern and the
                                -- caller's capability; both were just computed here,
@@ -1724,7 +1745,7 @@ dispatch p conn env = do
                                   -- the dispatch site and carried (0.8.3.2).
                                   bound <- serveBound p pattern
                                   treeHandler p (DispatchCtx exec callerCap pattern bound)
-                                "system/capability" -> capabilityHandler p exec callerCap
+                                "system/capability" -> capabilityHandler p resolve exec callerCap
                                 "system/handler" -> handlersHandler p exec
                                 "system/type" -> typesHandler p exec
                                 "system/validate/echo" -> echoHandler p exec

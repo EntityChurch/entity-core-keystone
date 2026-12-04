@@ -33,6 +33,7 @@ module EntityCore.Store
   , putEntity
   , getByHash
   , bind
+  , bindIfAbsent
   , unbind
   , hashAt
   , getAt
@@ -121,23 +122,40 @@ getByHash st h = Map.lookup h <$> readTVarIO (stContent st)
 -- hash). A bind to a @system/deletion-marker@ fires "modified", NOT "deleted" —
 -- classification keys on a null @new_hash@ only, never on entity type.
 bind :: Store -> Text -> Entity -> IO ()
-bind st path e = do
-  (contentNew, previous, changed) <- atomically $ do
-    cm <- readTVar (stContent st)
-    let !cNew = not (Map.member (entHash e) cm)
-    when cNew $ writeTVar (stContent st) (Map.insert (entHash e) e cm)
+bind st path e = () <$ bindWhen (const True) st path e
+
+-- | 'bind' only when nothing is bound at @path@, decided in the same transaction
+-- as the write; True iff it bound. The grow-only revocation set (post-0.8.3.25
+-- rev 3 S-7) rests on this: a check-then-'bind' in IO would let two concurrent
+-- revokes both see an empty path and the second overwrite the first.
+bindIfAbsent :: Store -> Text -> Entity -> IO Bool
+bindIfAbsent = bindWhen (== Nothing)
+
+bindWhen :: (Maybe ByteString -> Bool) -> Store -> Text -> Entity -> IO Bool
+bindWhen admit st path e = do
+  r <- atomically $ do
     tm <- readTVar (stTree st)
     let !prev = Map.lookup path tm
-        !chg = prev /= Just (entHash e)
-    writeTVar (stTree st) (Map.insert path (entHash e) tm)
-    pure (cNew, prev, chg)
-  when contentNew $ do
-    cs <- readTVarIO (stContentConsumers st)
-    forM_ cs $ \f -> f (ContentStoreEvent (entHash e) e)
-  when changed $ do
-    ts <- readTVarIO (stTreeConsumers st)
-    forM_ ts $ \f ->
-      f (TreeChangeEvent (deriveEventType previous (Just (entHash e))) path (Just (entHash e)) previous)
+    if not (admit prev)
+      then pure Nothing
+      else do
+        cm <- readTVar (stContent st)
+        let !cNew = not (Map.member (entHash e) cm)
+            !chg = prev /= Just (entHash e)
+        when cNew $ writeTVar (stContent st) (Map.insert (entHash e) e cm)
+        writeTVar (stTree st) (Map.insert path (entHash e) tm)
+        pure (Just (cNew, prev, chg))
+  case r of
+    Nothing -> pure False
+    Just (contentNew, previous, changed) -> do
+      when contentNew $ do
+        cs <- readTVarIO (stContentConsumers st)
+        forM_ cs $ \f -> f (ContentStoreEvent (entHash e) e)
+      when changed $ do
+        ts <- readTVarIO (stTreeConsumers st)
+        forM_ ts $ \f ->
+          f (TreeChangeEvent (deriveEventType previous (Just (entHash e))) path (Just (entHash e)) previous)
+      pure True
 
 unbind :: Store -> Text -> IO ()
 unbind st path = do

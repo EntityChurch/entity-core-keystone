@@ -251,6 +251,55 @@ A standalone `ec_entity_original_bytes(bytes_ptr,len, out_ptr,out_len_ptr)` MAY 
 | `ec_abi_version` | `() → const char*` — this ABI spec version (e.g. `"1.0"`). All conforming impls return the same value for a given ABI revision. |
 | `ec_impl_info` | `() → const char*` — implementation provenance string: impl id (`"rust"`/`"c"`), impl version, conformed spec-data version (e.g. `"rust 0.1.0 / ecf-c-abi 1.0 / spec-data v7.56"`). This is how consumers tell which library they linked — not the filename. |
 
+### 4.7 Session — DRAFT, not yet in `entitycore_codec.h` (targets ABI 1.3)
+
+> **Status: DRAFT (2026-10-06).** Tracks the core proposal post-`0.8.3.25` revision 3, S-1 (one hybrid Noise
+> session per connection), which is not folded. Nothing here is exported, and no symbol below enters the header,
+> until **both** implementations carry it and the differential (§10.1) agrees on the suite vectors exchanged with
+> the Go reference. Open points the ruling may move are marked ⚑.
+
+**Why the session is in the codec ABI at all.** §1.3 puts connection management out of scope, and that stays true:
+transport, framing of flights, timeouts and the close protocol remain peer machinery. What moves in is the
+**cryptographic state machine** — the hybrid handshake, the transport record cipher and rekey — because it is the
+same kind of surface as the codec: small, byte-exact, and the place every language must agree to the byte. The
+alternative is 18 C-ABI-consuming languages (COBOL, Forth, two assemblers among them) each writing a Noise state
+machine over primitives. This is additive (minor bump, §9), and it is the first ABI surface that holds state across
+calls; §5 rule 5's *"no state held across calls"* gains its one exception, an opaque handle the caller owns.
+
+**Suite.** Exactly one: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256` — Noise rev 34 `NN` with the HFS `e1`/`ekem1`
+tokens, ML-KEM-768 per FIPS 203. Token processing, pinned here because `noise_hfs.md` (rev 1) does not fix it ⚑:
+`e1` → MixHash(ek) (NN message 1 has no key); `ekem1` → EncryptAndHash(ct), **then** MixKey(ss). `M1` = 1,216 bytes,
+`M2` = 1,152 bytes; any other length is refused. The responder applies FIPS 203 §7.2's encapsulation-key check to
+`e1`. An all-zero X25519 output aborts.
+
+| Symbol | Behavior |
+|---|---|
+| `ec_session_new(role, prologue, prologue_len, out_session)` | Allocate a handshake state for `EC_SESSION_INITIATOR` (1) or `EC_SESSION_RESPONDER` (2) under the one suite, with the caller-built prologue (`"entity-core-session/1" ‖ offer [‖ k]`). Fresh ephemerals from the OS CSPRNG. |
+| `ec_session_free(session)` | Zeroize every key and free. Accepts `NULL`. |
+| `ec_session_write_handshake(session, out, out_cap, out_len)` | Initiator: writes `M1`. Responder (after reading `M1`): writes `M2`. The Noise message only — the 2-byte length and the flight bytes around it are the caller's. |
+| `ec_session_read_handshake(session, in, in_len)` | Responder reads `M1`; initiator reads `M2`. Enforces the lengths, the ek check, the zero-DH abort, and `M2`'s tags. Any failure → `EC_SESSION_FAILED`, after which the handle accepts only `ec_session_free`. |
+| `ec_session_is_established(session)` | `1` once both handshake messages are processed, else `0`. |
+| `ec_session_handshake_hash(session, out32)` | The final `h` — the session's binding, which the identity proofs sign. Public, not secret. |
+| `ec_session_seal(session, type, body, body_len, pad_len, out, out_cap, out_len)` | One transport message: plaintext `body ‖ type ‖ 0x00 × pad_len`, encrypted under the next send nonce; writes `len16be ‖ ciphertext`. `type` ≠ 0; ciphertext ≤ 65,535. After 2¹⁶ messages in a direction the cipher state `Rekey()`s; the nonce continues. |
+| `ec_session_open(session, ct, ct_len, out_type, body, body_cap, body_len)` | Decrypt one ciphertext (without its length prefix) under the next receive nonce; strip trailing zeros; return the type and body. A tag failure, an all-zero plaintext or `ct_len` < 17 → `EC_SESSION_FAILED` (terminal, as above). Types are the caller's to interpret. |
+| `ec_session_rekey(session, direction)` | Force `Rekey()` on `EC_SESSION_SEND` or `EC_SESSION_RECV` now ⚑ (for a signalled rekey, should the ruling add one). |
+| `ec_session_counter(session, direction)` | Messages carried in that direction, so the host can enforce the 2⁶⁴ − 1 bound and its replacement policy. |
+| `ec_offer_encode` / `ec_offer_parse` | The flight-1 offer: `"ECS" 0x01 ‖ n ‖ n × (len ‖ name)`, with the malformed-offer rules (n 1–16, names 1–64 printable ASCII, no duplicates). Parse reports bytes consumed. |
+
+**Test-only.** `ec_session_new_seeded(role, prologue, prologue_len, x25519_ephemeral32, mlkem_seed64,
+encaps_coins32, out_session)` replaces the CSPRNG for known-answer vectors. It is compiled only when the
+implementation is built with `EC_TEST_SEEDS`, and a release artifact MUST NOT export it (checked by the release
+build's symbol list). It exists because the vector exchange needs seeded `M1`/`M2` from two implementations.
+
+**New error code (⚑ §9 makes an error-code change a major bump; this one is additive and is argued as minor):**
+`EC_SESSION_FAILED -10` — the handshake or a transport message failed; the session is dead.
+
+**Conformance (§10) for this section, when it leaves DRAFT.** Both implementations reproduce the seeded vectors
+byte-for-byte (`M1`, `M2`, `h` after each message, both Split keys, transport messages across a forced `Rekey()`),
+the FIPS 203 ML-KEM-768 KATs and the Noise rev 34 vectors for the parts they cover; and they agree with the Go
+reference's independently produced vectors before either side pins them. Implementations: C over libsodium ≥ 1.0.21
+(`crypto_kem_mlkem768_*`, already statically linked), Rust over RustCrypto `ml-kem`.
+
 ---
 
 ## 5. Lifetime + memory rules (the FFI ergonomic discipline)

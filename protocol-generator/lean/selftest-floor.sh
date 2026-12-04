@@ -89,7 +89,11 @@
 #         V1h x2, Q-R R5 x2 (X-7 / X-1); P-5 established unsigned + wrong-key x3 paths
 #         (401 -> 400 invalid_path, X-2); R-h, R-u PD-2, V2e controls (503 no_outbound_seam ->
 #         service_unavailable, X-10). PROOF_FLOOR 44 unchanged (no proof touched).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1026}"
+#   1043 = + 17, post-0.8.3.25 rev 3 S-7 (2026-10-06, `s7Cases`, ported from go): S7a 4
+#         (every-link isRevoked: 2 antecedents + intermediate revoked + parent not) · S7b 1
+#         (unresolvable link = revoked) · S7c 6 (grow-only marker, revoked_by, subtree
+#         predicate incl. the sibling-prefix negative) · S7d 6 (granterMayRevoke table).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1043}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

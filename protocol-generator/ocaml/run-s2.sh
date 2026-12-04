@@ -94,7 +94,9 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         post-0.8.3.24 proposal rev 1; test/m1_post24.ml): X-1 8, X-5 30, X-6 12, X-7 28,
 #         X-2/X-3 13, X-9 21, X-10 5. X-4 none (no initiator). Re-pointed, count unchanged:
 #         R-m, R-u, Q-3, Q-5 (2), Q-8 (3), Q-R R5 (3), V1h -- each asserted superseded text.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-989}"
+#  1013 = 989 + 24 (2026-10-06, post-0.8.3.25 rev 3 S-7; test/m1_s7.ml): S7a 7, S7b 1,
+#         S7c 10, S7d 6 -- every-link revocation, grow-only markers, granter may revoke.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1013}"
 
 core() {
   local out

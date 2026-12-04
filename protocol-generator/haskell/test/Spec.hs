@@ -31,6 +31,7 @@ import qualified PolicyPatternSpec
 import qualified ReconcileSpec
 import qualified Fold24Spec
 import qualified Post24Spec
+import qualified RevocationEveryLinkSpec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -79,3 +80,4 @@ main = hspec $ do
   ReconcileSpec.spec
   Fold24Spec.spec
   Post24Spec.spec
+  RevocationEveryLinkSpec.spec

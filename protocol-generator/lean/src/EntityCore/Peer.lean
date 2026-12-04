@@ -297,17 +297,53 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
         | none => pure false)
       pure (.single isLocal)
 
-/-- §5.1 revocation marker check (leaf + chain root) — store read, the A-LEAN-2
-boundary kept OUT of the pure verdict core. -/
-def isRevoked (peer : Peer) (env : Envelope) (cap : Entity) : IO Bool := do
-  let rootHash ← do
-    match ← collectChain peer env cap with
-    | .ok chain => pure ((chain.getLast? ).map (·.hash) |>.getD cap.hash)
-    | .error _ => pure cap.hash
-  let check (h : ByteArray) : IO Bool := do
-    pure (← EntityCore.Store.getAt peer.store
-      ("/" ++ peer.localPeer ++ "/system/capability/revocations/" ++ hex h)).isSome
-  pure ((← check cap.hash) || (← check rootHash))
+/-- The marker path for a revoked hash: `/{local}/system/capability/revocations/{hex}`. -/
+def revocationMarkerPath (localPeer : String) (h : ByteArray) : String :=
+  "/" ++ localPeer ++ "/system/capability/revocations/" ++ hex h
+
+def revocationMarkerExists (peer : Peer) (h : ByteArray) : IO Bool := do
+  pure (← EntityCore.Store.getAt peer.store (revocationMarkerPath peer.localPeer h)).isSome
+
+/-- Whether a canonical path lies in this peer's grow-only revocation set (S-7): the
+subtree itself or anything below it — NOT a sibling that merely shares the prefix
+(`…/revocationsX`). Only `revoke` writes there. -/
+def inRevocationSubtree (localPeer path : String) : Bool :=
+  let dir := "/" ++ localPeer ++ "/system/capability/revocations"
+  path == dir || path.startsWith (dir ++ "/")
+
+/-- §5.1 `is_revoked` as post-0.8.3.25 rev 3 S-7 restates it: a chain is revoked if ANY
+link carries a marker — not only the presented token and the root, which is all this
+checked until K-23 measured it red. A link that does not resolve is revoked (fail
+closed), and so is a cycle. Markers are the sole authority; a capability's own storage
+path is never read. Store read — the A-LEAN-2 boundary, kept OUT of the pure core.
+
+Termination is by FUEL, not `partial`: `collectChain` admits at most 65 links (depth
+0‥64), so 64 + 1 steps reach any root it accepts, and running out reads as revoked. -/
+def isRevoked (peer : Peer) (env : Envelope) (cap : Entity) : IO Bool :=
+  go (64 + 1) cap []
+where
+  go : Nat → Entity → List ByteArray → IO Bool
+  | 0, _, _ => pure true
+  | fuel + 1, current, visited => do
+    if visited.any (baEq · current.hash) then return true            -- cycle
+    if ← revocationMarkerExists peer current.hash then return true
+    match bytesField current "parent" with
+    | none => pure false                                             -- root reached
+    | some ph => match ← resolveHash peer env ph with
+                 | none => pure true                                 -- unresolvable link
+                 | some parent => go fuel parent (current.hash :: visited)
+
+/-- The §5.5 verdict on a collected chain, rooted at THIS peer: resolve every link
+(granter frame, signature, grantee), build the root authority, sample `now` once, and
+ask the pure `Capability.verifyChain`. -/
+def chainVerdictOf (peer : Peer) (env : Envelope) (chain : List Entity) :
+    IO EntityCore.Capability.ChainVerdict := do
+  let links ← chain.mapM (resolveLink peer env)
+  let auth ← match chain.getLast? with
+    | some root => rootAuthorityOf peer env root
+    | none => pure (.single false)
+  let now ← EntityCore.Net.nowMs ()
+  pure (EntityCore.Capability.verifyChain { links, rootAuthority := auth } peer.localPeer now)
 
 /-- §5.2 request verdict (the §4.6/F20 401-vs-403 split + 400 depth + the §5.5
 401 unresolvable-grantee carve-out). -/
@@ -338,12 +374,7 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
           | .error .tooDeep => pure .chainTooDeep         -- §4.10(b) → 400
           | .error .unreachable => pure .authzDeny        -- broken chain → 403
           | .ok chain =>
-            let links ← chain.mapM (resolveLink peer env)
-            let auth ← match chain.getLast? with
-              | some root => rootAuthorityOf peer env root
-              | none => pure (.single false)
-            let now ← EntityCore.Net.nowMs ()
-            match EntityCore.Capability.verifyChain { links, rootAuthority := auth } peer.localPeer now with
+            match ← chainVerdictOf peer env chain with
             | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
             | .deny => pure .authzDeny
             | .allow =>
@@ -353,6 +384,25 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
               if !granteeOk then pure .authzDeny
               else if ← isRevoked peer env cap then pure .authzDeny
               else pure .allow
+
+/-- §6.2's second authorization on `revoke` (post-0.8.3.25 rev 3 S-7 (b)): a caller
+that is the granter of a link on the target's chain, at or above the target, may revoke
+it with no capability covering `revoke` — it can only shrink authority it conferred.
+The target (`params.token`) resolves from `included` or the store, and its chain must
+verify to this peer. A K-of-N root has no single `granter`, so its signers are NOT
+treated as granters here: whether one constituent may revoke a group root is unruled. -/
+def granterMayRevoke (peer : Peer) (env : Envelope) (exec : Entity) : IO Bool := do
+  let some author := bytesField exec "author" | return false
+  let some tokenH := (entityField exec "params").bind (fun p => bytesField p "token") | return false
+  let some target ← resolveHash peer env tokenH | return false
+  match ← collectChain peer env target with
+  | .error _ => return false
+  | .ok chain =>
+    if (← chainVerdictOf peer env chain) != .allow then return false
+    -- A multi-granter's `granter` is a map, so `bytesField` reads none: never a match.
+    return chain.any (fun link => match bytesField link "granter" with
+      | some g => baEq g author
+      | none => false)
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -882,6 +932,10 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       let path := canonPath peer.localPeer target
       if !(← callerPathAllowed peer ctx "put" path) then
         pure (err 403 "capability_denied" (some path))
+      -- S-7: the revocation set is grow-only and written only by `revoke`, so a tree
+      -- put there — bind, overwrite or delete — is refused for every caller.
+      else if inRevocationSubtree peer.localPeer path then
+        pure (err 403 "permission_denied" (some "tree: the revocation set is written only by revoke"))
       else do
       let params := entityField ctx.exec "params"
       let entity := params.bind (fun p => field p "entity")
@@ -1066,7 +1120,10 @@ def peerPatternRefusal (pp : String) : Option Outcome :=
     some (err 400 "unsupported_key_type" (some s!"peer_pattern: {pp}"))
   else refuse                                                               -- (5)
 
-def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) : IO Outcome := do
+/-- `included` is the request's bundle: `revoke` resolves the revoked token through it
+(then the store) to copy the token's `expires_at` into the marker (S-7). -/
+def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
+    (included : List (ByteArray × Entity) := []) : IO Outcome := do
   let op := (textField exec "operation").getD ""
   let params := entityField exec "params"
   let author := bytesField exec "author"
@@ -1095,11 +1152,18 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) 
      | some tokenH =>
        if isZeroHash tokenH then pure (err 400 "unexpected_params" (some "revoke: zero token"))
        else do
+         -- S-7: grow-only — a marker already bound is never overwritten.
+         if ← revocationMarkerExists peer tokenH then return ok EntityCore.Wire.emptyParams
          let now ← EntityCore.Net.nowMs ()
+         -- The marker records who revoked (`revoked_by`, the EXECUTE's author) and, when
+         -- the token resolves, its `expires_at` (§3.6's revocation type as S-7 amends it).
+         let expiresAt := (← resolveHash peer { root := exec, included } tokenH).bind
+           (fun t => uintField t "expires_at")
          let marker := make "system/capability/revocation"
-           (.map [(.text "token", .bytes tokenH), (.text "revoked_at", .uint now)])
-         EntityCore.Store.bind peer.store
-           ("/" ++ peer.localPeer ++ "/system/capability/revocations/" ++ hex tokenH) marker
+           (Value.map ([(.text "token", .bytes tokenH), (.text "revoked_at", .uint now)]
+                  ++ (match author with | some a => [(.text "revoked_by", .bytes a)] | none => [])
+                  ++ (match expiresAt with | some e => [(.text "expires_at", .uint e)] | none => [])))
+         EntityCore.Store.bind peer.store (revocationMarkerPath peer.localPeer tokenH) marker
          pure (ok EntityCore.Wire.emptyParams))
   | "configure" =>
     (match params.bind (fun p => textField p "peer_pattern") with
@@ -1643,32 +1707,38 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
             | none => pure (err 403 "capability_denied")
             | some cap => do
               let granterPeer ← dispatchGranterPeer peer env cap
-              match EntityCore.Capability.checkPermission peer.localPeer granterPeer exec cap (stripLocal peer pattern) with
-              | .deny => pure (err 403 "capability_denied")
+              -- S-7 (b): when check_permission denies, a `revoke` on system/capability
+              -- is still authorized for a granter of a link on the target's chain.
+              let permitted ← match EntityCore.Capability.checkPermission peer.localPeer granterPeer exec cap (stripLocal peer pattern) with
+                | .allow => pure true
+                | .deny =>
+                  if stripLocal peer pattern == "system/capability" && textField exec "operation" == some "revoke"
+                  then granterMayRevoke peer env exec
+                  else pure false
+              if !permitted then pure (err 403 "capability_denied") else do
               -- §6.5 (0.8.3.13): the handler grant is validated AFTER
               -- check_permission — so a caller check_permission refuses sees one
               -- answer whatever the grant's state — and BEFORE the handler step, for
               -- every handler. A request failing both the grant and the body is
               -- permission_denied, never 501.
-              | .allow => do
-               match ← validateOwnGrant peer pattern with
-               | none => pure (err 403 "permission_denied")
-               -- §6.3 needs the OWNING handler's pattern and the caller's
-               -- capability; both were just computed here, so they are CARRIED
-               -- rather than recomputed (0.8.2.23).
-               | some ownGrant => match stripLocal peer pattern with
-                | "system/tree" =>
-                  treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern }
-                | "system/capability" => capabilityHandler peer exec callerCap
-                | "system/handler" => handlersHandler peer exec
-                | "system/type" => typesHandler peer exec
-                | "system/validate/echo" => echoHandler peer exec
-                -- §1.4 PD-2 needs the OWNING handler's peer-relative pattern (Dimension
-                -- 1 is matched peer-relative) and the parent envelope (the §7a.2a
-                -- bundle base). Both were computed above, so they are CARRIED.
-                | "system/validate/dispatch-outbound" =>
-                    dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env ownGrant
-                | _ => entityNativeDispatch peer pattern
+              match ← validateOwnGrant peer pattern with
+              | none => pure (err 403 "permission_denied")
+              -- §6.3 needs the OWNING handler's pattern and the caller's
+              -- capability; both were just computed here, so they are CARRIED
+              -- rather than recomputed (0.8.2.23).
+              | some ownGrant => match stripLocal peer pattern with
+               | "system/tree" =>
+                 treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern }
+               | "system/capability" => capabilityHandler peer exec callerCap env.included
+               | "system/handler" => handlersHandler peer exec
+               | "system/type" => typesHandler peer exec
+               | "system/validate/echo" => echoHandler peer exec
+               -- §1.4 PD-2 needs the OWNING handler's peer-relative pattern (Dimension
+               -- 1 is matched peer-relative) and the parent envelope (the §7a.2a
+               -- bundle base). Both were computed above, so they are CARRIED.
+               | "system/validate/dispatch-outbound" =>
+                   dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env ownGrant
+               | _ => entityNativeDispatch peer pattern
     let response := EntityCore.Wire.makeResponse requestId outcome.status outcome.result
     pure (some { root := response, included := outcome.included })
 

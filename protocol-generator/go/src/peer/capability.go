@@ -1204,17 +1204,83 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 	return VerdictAllow
 }
 
+// isRevoked is §5.1 is_revoked as post-0.8.3.25 rev 3 S-7 restates it: a chain is
+// revoked if ANY link carries a marker, not only the presented token and the root
+// (which is what this checked until K-23 measured it red). A link that does not
+// resolve is revoked (fail closed), and so is a cycle. Markers are the sole
+// authority — a capability's own storage path is never read.
 func isRevoked(localPeer string, store *Store, capability Entity, included Included) bool {
 	resolve := capResolve(included, store)
-	rootHash := capability.Hash
-	if chain, ok := collectChain(capability, resolve); ok {
-		rootHash = chain[len(chain)-1].Hash
+	visited := map[string]bool{}
+	current := capability
+	for {
+		key := hexOf(current.Hash)
+		if visited[key] {
+			return true
+		}
+		visited[key] = true
+		if revocationMarkerExists(localPeer, store, current.Hash) {
+			return true
+		}
+		ph, ok := current.Bytes("parent")
+		if !ok {
+			return false
+		}
+		parent, ok := resolve(ph)
+		if !ok {
+			return true
+		}
+		current = parent
 	}
-	check := func(h []byte) bool {
-		_, ok := store.GetAt("/" + localPeer + "/system/capability/revocations/" + hexOf(h))
-		return ok
+}
+
+// granterMayRevoke is §6.2's second authorization on `revoke` (post-0.8.3.25 rev 3
+// S-7 (b)): a caller that is the granter of a link on the target's chain, at or above
+// the target, may revoke it with no capability covering revoke — it can only shrink
+// authority it conferred. The chain is shown in `included` and must verify to this
+// peer. A K-of-N root has no single granter, so its signers are NOT treated as
+// granters here: whether one constituent may revoke a group root is unruled.
+func granterMayRevoke(localPeer string, store *Store, exec Entity, included Included) bool {
+	author, ok := exec.Bytes("author")
+	if !ok {
+		return false
 	}
-	return check(capability.Hash) || check(rootHash)
+	params, _ := paramsEntity(exec)
+	tokenH, ok := params.Bytes("token")
+	if !ok {
+		return false
+	}
+	resolve := capResolve(included, store)
+	target, ok := resolve(tokenH)
+	if !ok || verifyCapabilityChain(localPeer, store, target, included) != VerdictAllow {
+		return false
+	}
+	chain, ok := collectChain(target, resolve)
+	if !ok {
+		return false
+	}
+	for _, link := range chain {
+		if g, ok := link.Bytes("granter"); ok && bytesEqual(g, author) {
+			return true
+		}
+	}
+	return false
+}
+
+func revocationMarkerExists(localPeer string, store *Store, h []byte) bool {
+	_, ok := store.GetAt(revocationMarkerPath(localPeer, h))
+	return ok
+}
+
+func revocationMarkerPath(localPeer string, h []byte) string {
+	return "/" + localPeer + "/system/capability/revocations/" + hexOf(h)
+}
+
+// inRevocationSubtree reports whether a canonical path lies under this peer's
+// grow-only revocation set (S-7): only `revoke` writes there.
+func inRevocationSubtree(localPeer, path string) bool {
+	prefix := "/" + localPeer + "/system/capability/revocations/"
+	return path == prefix[:len(prefix)-1] || startsWith(prefix, path)
 }
 
 // ── §5.2 verify-request (3-way verdict + carve-outs) ────────────────────────

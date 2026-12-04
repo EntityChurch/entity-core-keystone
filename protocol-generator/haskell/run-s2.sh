@@ -104,7 +104,10 @@ run() {
 #         IllTypedScopeSpec R1 + PreEstPathSpec (5)/(5′) (401 -> 400 invalid_path),
 #         PolicyPatternSpec (11′), ReconcileSpec R5, Fold24Spec V1h (X-7 order),
 #         GrantDispatchSpec R13 (X-10 spelling).
-FLOOR="${HS_TEST_FLOOR:-535}"
+#   547 = 2026-10-06, post-0.8.3.25 rev 3 S-7 (revocation at every link, grow-only
+#         markers, a granter revokes its own link), +12 RevocationEveryLinkSpec
+#         examples (5 rows, the 6-row granterMayRevoke table, 1 dispatch row).
+FLOOR="${HS_TEST_FLOOR:-547}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

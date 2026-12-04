@@ -3978,6 +3978,119 @@ def xCases : IO (List (String × Bool × Bool)) := do
       x10c == (503, "connection_broken"), true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Post-0.8.3.25 rev 3 S-7 — revocation at every link, markers grow-only, and a granter
+-- may revoke what it granted (K-23). Normative text: S-7 of
+-- PROPOSAL-POST-0.8.3.25-A-CONNECTION-IS-ONE-MUTUALLY-AUTHENTICATED-ENCRYPTED-SESSION-AND-
+-- EVERY-STATUS-IS-DECLARED, read at entity-core-protocol dev @ 03769a2; shape ported from
+-- the go peer (keystone 31484352). The wire arms (intermediate, leaf, marker delete) are the oracle's K-23
+-- checks; these rows hold the arm the oracle does not drive — (b), a granter revoking
+-- its own link with no revoke capability — plus the in-process statement of the rest.
+--
+-- PLANTS (scratch copies under output/scratch/plant-s7-lean/, each must turn rows red):
+--   R1 isRevoked checks only the presented token and the root → S7a
+--   R2 drop the inRevocationSubtree guard in treePut           → NOT caught here: these
+--      rows never drive tree put; the oracle's revocation_marker_delete_refused is that
+--      guard's only test
+--   R3 granterMayRevoke returns false                           → S7d (the three granter rows)
+--   R4 granterMayRevoke matches the grantee as well             → S7d (the grantee rows)
+-- RESULTS (run 2026-10-06, unplanted 1043 · 0 fail): R1 1042 pass · 1 fail (S7a intermediate);
+--   R3 1040 · 3 (the three S7d true rows); R4 1041 · 2 (S7d "Y is l1's grantee", "Z is l2's
+--   grantee" — the "Z on root's chain" row stays green: Z is no grantee there). All three red.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def s7Token (rootPeer : String) (granter grantee : ByteArray) (parent : Option ByteArray) : Entity :=
+  make "system/capability/token" (.map
+    ([ (.text "granter", .bytes granter), (.text "grantee", .bytes grantee),
+       (.text "grants", .array [EntityCore.Peer.grantV ["*"] ["/" ++ rootPeer ++ "/*"] ["*"] (some ["*"])]),
+       (.text "created_at", .uint 1) ]
+     ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])))
+
+/-- local → X (root) → Y (l1) → Z (l2), every link signed by its granter. -/
+structure S7Chain where
+  peer : EntityCore.Peer.Peer
+  root : Entity
+  l1 : Entity
+  l2 : Entity
+  inc : List (ByteArray × Entity)
+
+def newS7 : IO S7Chain := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let root := s7Token peer.localPeer me.identityHash xSelf.identityHash none
+  let l1 := s7Token peer.localPeer xSelf.identityHash ySelf.identityHash (some root.hash)
+  let l2 := s7Token peer.localPeer ySelf.identityHash zSelf.identityHash (some l1.hash)
+  let sign := EntityCore.Identity.signEntity
+  let es := [me.peerEntity, xSelf.peerEntity, ySelf.peerEntity, zSelf.peerEntity, root, l1, l2,
+             sign me root, sign xSelf l1, sign ySelf l2]
+  pure { peer, root, l1, l2, inc := es.map (fun e => (e.hash, e)) }
+
+def S7Chain.env (c : S7Chain) (root : Entity) : Envelope := { root, included := c.inc }
+
+def s7RevokeExec (by_ : EntityCore.Identity.Self) (token : Entity) : Entity :=
+  EntityCore.Wire.makeExecute "s7" "system/capability" "revoke"
+    (make "system/capability/revoke-request" (.map [(.text "token", .bytes token.hash)]))
+    by_.identityHash none
+
+def S7Chain.revoke (c : S7Chain) (by_ : EntityCore.Identity.Self) (token : Entity) : IO Unit := do
+  let _ ← EntityCore.Peer.capabilityHandler c.peer (s7RevokeExec by_ token) none c.inc
+
+def s7Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  -- S7a: a marker on the intermediate link revokes the chain presented below it.
+  let c ← newS7
+  let p := c.peer
+  let verdict ← chainVerdict p (c.env c.l2) c.l2
+  let before ← EntityCore.Peer.isRevoked p (c.env c.l2) c.l2
+  c.revoke p.identity c.l1
+  let after ← EntityCore.Peer.isRevoked p (c.env c.l2) c.l2
+  let parent ← EntityCore.Peer.isRevoked p (c.env c.root) c.root
+  rows := rows ++ [
+    (s!"S7a antecedent: the three-link chain verifies (got {verdict})", verdict == "allow", true),
+    ("S7a antecedent: nothing revoked yet", before, false),
+    ("S7a a marker on the intermediate link l1 revokes the chain presented at l2", after, true),
+    ("S7a revoking l1 does not revoke its parent (the root)", parent, false) ]
+  -- S7b: a link that does not resolve reads as revoked (fail closed).
+  let c ← newS7
+  let thin : Envelope := { root := c.l2, included := [(c.l2.hash, c.l2)] }
+  rows := rows ++ [
+    ("S7b an unresolvable link (l1 nowhere) reads as revoked", (← EntityCore.Peer.isRevoked c.peer thin c.l2), true) ]
+  -- S7c: markers are grow-only; the subtree predicate.
+  let c ← newS7
+  let p := c.peer
+  c.revoke p.identity c.l1
+  let path := EntityCore.Peer.revocationMarkerPath p.localPeer c.l1.hash
+  let first ← EntityCore.Store.hashAt p.store path
+  let byOk := match (← EntityCore.Store.getAt p.store path) with
+    | some m => (bytesField m "revoked_by").map (baEq · p.identity.identityHash) |>.getD false
+    | none => false
+  c.revoke xSelf c.l1
+  let second ← EntityCore.Store.hashAt p.store path
+  let dir := "/" ++ p.localPeer ++ "/system/capability/revocations"
+  rows := rows ++ [
+    ("S7c antecedent: revoke binds a marker", first.isSome, true),
+    ("S7c the marker records revoked_by = the revoking author", byOk, true),
+    ("S7c a second revoke does not overwrite the marker",
+      (match first, second with | some a, some b => baEq a b | _, _ => false), true),
+    ("S7c the marker path is inside the grow-only subtree", EntityCore.Peer.inRevocationSubtree p.localPeer path, true),
+    ("S7c the subtree itself is inside it", EntityCore.Peer.inRevocationSubtree p.localPeer dir, true),
+    ("S7c a sibling that merely shares the prefix (…/revocationsX) is not",
+      EntityCore.Peer.inRevocationSubtree p.localPeer (dir ++ "X"), false) ]
+  -- S7d: S-7 (b), a granter at or above the target may revoke with no capability.
+  let c ← newS7
+  let table : List (String × EntityCore.Identity.Self × Entity × Bool) :=
+    [ ("X granted l1", xSelf, c.l1, true),
+      ("X granted a link above l2", xSelf, c.l2, true),
+      ("Y granted l2", ySelf, c.l2, true),
+      ("Y is l1's grantee, not a granter at or above it", ySelf, c.l1, false),
+      ("Z is l2's grantee and granted nothing", zSelf, c.l2, false),
+      ("Z granted nothing on root's chain", zSelf, c.root, false) ]
+  for (why, by_, tok, want) in table do
+    let exec := s7RevokeExec by_ tok
+    let got ← EntityCore.Peer.granterMayRevoke c.peer (c.env exec) exec
+    rows := rows ++ [(s!"S7d granterMayRevoke -> {want}: {why}", got, want)]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -3998,7 +4111,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

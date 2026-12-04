@@ -690,6 +690,9 @@ let () =
   (* SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1 (2026-10-05): X-1, X-5, X-6, X-7,
      X-10 built; X-2, X-3, X-9 verified. *)
   M1_post24.x25 ~check;
+  (* post-0.8.3.25 rev 3 S-7 (2026-10-06): revocation at every link, grow-only markers,
+     a granter revokes what it granted. *)
+  M1_s7.s7 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -756,8 +759,13 @@ let () =
      X-4 none (no initiator). Re-pointed, count unchanged: R-m's 31-byte hello row, R-u's
      0xFE row, Q-3's is_canonical row, Q-5's two established bad-signature rows, Q-8's
      0xFE / "1"x46 / short rows, Q-R R5's three rows, V1h.
+     1013 = 989 + 24 (2026-10-06, post-0.8.3.25 rev 3 S-7, test/m1_s7.ml): S7a 7 (a marker
+     on any link revokes; revoked_by / expires_at on the marker), S7b 1 (an unresolvable
+     link is revoked), S7c 10 (grow-only: no overwrite by revoke, tree put refused 403
+     permission_denied, subtree predicate incl. a sibling-prefix negative), S7d 6
+     (granter_may_revoke table).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 989 in
+  let floor = 1013 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

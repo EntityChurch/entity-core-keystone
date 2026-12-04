@@ -784,6 +784,11 @@ let tree_handler (t : t) ~(caller_cap : Model.entity option) ~(pattern : string)
         else
           let path = Capability.canonicalize ~local_peer:t.local_peer target in
           if not (path_permitted "put" path) then err 403 "capability_denied" ~message:path
+          (* S-7 (post-0.8.3.25 rev 3): the revocation set is grow-only and written only
+             by [revoke], so a tree put there -- bind, overwrite or delete -- is refused
+             for EVERY caller, after the caller-path check. *)
+          else if Capability.in_revocation_subtree ~local_peer:t.local_peer path then
+            err 403 "permission_denied" ~message:"tree: the revocation set is written only by revoke"
           else
             let params = entity_field exec "params" in
             let entity = Option.bind params (fun p -> Model.field p "entity") in
@@ -966,7 +971,7 @@ let req_grants_of params : (Cbor.t list, outcome) result =
 let req_ttl_of (params : Model.entity option) : int64 option =
   Option.bind params (fun p -> Model.uint_field p "ttl_ms")
 
-let capability_handler (t : t) (exec : Model.entity) ~(caller_cap : Model.entity option) : outcome =
+let capability_handler (t : t) ?(included = []) (exec : Model.entity) ~(caller_cap : Model.entity option) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   let params = entity_field exec "params" in
   let author = Model.bytes_field exec "author" in
@@ -998,12 +1003,25 @@ let capability_handler (t : t) (exec : Model.entity) ~(caller_cap : Model.entity
       match Option.bind params (fun p -> Model.bytes_field p "token") with
       | None -> err 400 "unexpected_params" ~message:"revoke: missing token"
       | Some token_h when is_zero_hash token_h -> err 400 "unexpected_params" ~message:"revoke: zero token"
+      (* S-7 (post-0.8.3.25 rev 3): grow-only -- a marker already bound is never
+         overwritten (a second revoke answers 200 and changes nothing). *)
+      | Some token_h when Capability.revocation_marker_exists ~local_peer:t.local_peer ~store:t.store token_h ->
+          ok Wire.empty_params
       | Some token_h ->
+          (* The marker records who revoked ([revoked_by], the EXECUTE's author) and
+             the revoked capability's [expires_at] when it resolves -- the bound past
+             which the peer itself may later drop the entry (S-7). *)
+          let expires_at =
+            Option.bind (Capability.resolve included t.store token_h) (fun tok -> Model.uint_field tok "expires_at")
+          in
           let marker =
             Model.make ~typ:"system/capability/revocation"
-              (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ])
+              (Cbor.Map
+                 ([ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ]
+                  @ (match author with Some a -> [ (Cbor.Text "revoked_by", Cbor.Bytes a) ] | None -> [])
+                  @ match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> []))
           in
-          Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/revocations/" ^ Model.hex token_h) marker;
+          Store.bind t.store ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer token_h) marker;
           ok Wire.empty_params)
   | "configure" -> (
       let configure_entry pp =
@@ -1667,9 +1685,18 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                         | Some p -> p
                         | None -> t.local_peer
                       in
+                      (* S-7 (b) (post-0.8.3.25 rev 3): when check_permission denies, a
+                         [revoke] on system/capability is still authorized for a caller
+                         that is a granter of a link on the target's chain, which must
+                         verify to this peer (Capability.granter_may_revoke). *)
+                      let granter_revokes () =
+                        String.equal (strip_local t pattern) "system/capability"
+                        && Model.text_field exec "operation" = Some "revoke"
+                        && Capability.granter_may_revoke ~local_peer:t.local_peer ~store:t.store exec env.Model.included
+                      in
                       match Capability.check_permission ~local_peer:t.local_peer ~granter_peer exec cap ~handler_pattern:pattern with
-                      | Capability.Deny -> err 403 "capability_denied"
-                      | Capability.Allow -> (
+                      | Capability.Deny when not (granter_revokes ()) -> err 403 "capability_denied"
+                      | Capability.Deny | Capability.Allow -> (
                           (* §6.5 (0.8.3.13): "The handler grant is validated AFTER
                              check_permission, and before the handler step [MUST]."
                              Order: 404 handler_not_found (resolution) -> 403
@@ -1697,7 +1724,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              is named for the owner because that is what the
                              parameter means. *)
                           | "system/tree" -> tree_handler t ~caller_cap ~pattern exec
-                          | "system/capability" -> capability_handler t exec ~caller_cap
+                          | "system/capability" -> capability_handler t ~included:env.Model.included exec ~caller_cap
                           | "system/handler" -> handlers_handler t exec
                           | "system/type" -> types_handler t exec
                           (* §7a conformance handlers — only resolvable when bootstrapped

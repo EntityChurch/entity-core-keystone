@@ -218,7 +218,8 @@ extension Peer {
         return try okResponse(requestID: requestID, result: grant)
     }
 
-    /// §6.2 revoke: write a revocation marker (and unbind a known storage path).
+    /// §6.2 revoke: write a revocation marker — the sole revocation authority (S-7); a
+    /// capability's storage path is never touched.
     func capabilityRevoke(requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
         guard let p = params(ctx.execute), let token = p.bytesAt("token") else {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
@@ -228,10 +229,20 @@ extension Peer {
         if token.allSatisfy({ $0 == 0 }) {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        let markerPath = "/" + localPeerID + "/system/capability/revocations/" + Hex.encode(token)
-        let marker = try Model.make(type: "system/capability/revocation", fields: [
-            ("token", .bytes(token)), ("revoked_at", .uint(nowMillis())),
-        ])
+        // S-7: the revocation set is grow-only — a marker already bound is never
+        // overwritten (a second revoke is a no-op success, and keeps the first record).
+        let markerPath = revocationMarkerPath(token)
+        if await store.isBound(path: markerPath) {
+            return try okResponse(requestID: requestID, result: try Model.emptyParams())
+        }
+        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
+        // §3.6 (S-7): who revoked, and the revoked token's own `expires_at` (when it
+        // resolves) — the latter is what bounds the marker's eventual removal.
+        if let author = ctx.execute.data.bytesAt("author") { fields.append(("revoked_by", .bytes(author))) }
+        var revokedToken = ctx.included[HashKey(token)]
+        if revokedToken == nil { revokedToken = await store.getByHash(token) }
+        if let exp = revokedToken?.data.uintAt("expires_at") { fields.append(("expires_at", .uint(exp))) }
+        let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
         await store.bind(path: markerPath, marker.entity)
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)

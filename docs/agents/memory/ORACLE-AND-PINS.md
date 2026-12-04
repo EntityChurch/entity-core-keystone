@@ -28,6 +28,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - An anchor is only as good as its INPUT — `check_set_digest` was reading go's test fixtures
 - RATIFIED (third occurrence — and a FOURTH landed 2026-08-21 at `de8f807 → c1b0708`): an upstream that is "all extension work" can still move the core gate through ONE file — attribute new checks BY CATEGORY, never by commit message
 - `-category <name>` OVERRIDES the `--profile core` carve-out — a category driven directly is NOT the same measurement as that category inside a core run
+- NEVER ANCHOR THE `strings | grep` THAT CONFIRMS A CHECK COMPILED IN — Go packs string literals with no separator
 
 ---
 
@@ -494,3 +495,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   every literal of that type in the oracle source (here: decode every 46+-char Base58 literal under
   `cmd/internal/validate/` and check `is_canonical_peer_id`) before predicting movement. The census is the measurement;
   the prediction is only allowed to say where to look.
+
+- **NEVER ANCHOR THE `strings | grep` THAT CONFIRMS A CHECK COMPILED IN — Go packs string literals with no separator.** (2026-10-06.) `strings validate-peer | grep -E '^revocation_leaf_link_denied$'`
+  returned nothing on an oracle that contained all three K-23 checks: Go stores string literals
+  back-to-back in one blob, so `strings` emits them fused to their neighbours and an anchored pattern
+  reads a compiled-in check as absent. `grep -o <name>` (unanchored) found all three. A false
+  "not compiled in" would have sent us to rebuild a correct oracle. **Enforcement: the AGENTS.md
+  recipe is unanchored (`strings … | grep <vector_name>`); keep it so, and use `grep -o` to count.**

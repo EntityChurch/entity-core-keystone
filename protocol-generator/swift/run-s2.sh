@@ -28,6 +28,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 276 -> 280 (2026-10-06): RevocationEveryLinkTests 4 — post-0.8.3.25 rev 3 S-7 (K-23):
+# revocation at every link (unresolvable = revoked), grow-only markers + the revocations/ subtree
+# predicate, and S-7 (b) granterMayRevoke's 6-row table. Plants R1 R3 R4 in its header.
 # RAISED 275 -> 276 (2026-10-05): testClosedSeamSurfacesAsConnectionBroken — §6.12 503
 # connection_broken for a reentry connection closed before the response (was 500 internal_error).
 # RAISED 261 -> 275 (2026-10-05): SWEEP-RECIPE-0.8.3.24-to-proposal-post-24-rev1 (post-0.8.3.24
@@ -94,7 +97,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-276}"
+FLOOR="${SWIFT_TEST_FLOOR:-280}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

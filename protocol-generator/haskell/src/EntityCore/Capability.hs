@@ -53,6 +53,11 @@ module EntityCore.Capability
   , verifyMultiSigRoot
   , verifyCapabilityChain
   , verifyCapabilityChainRootedAt
+    -- * §5.1 / §6.2 revocation (post-0.8.3.25 rev 3 S-7)
+  , isRevoked
+  , granterMayRevoke
+  , revocationMarkerPath
+  , inRevocationSubtree
     -- * §1.4 PD-2 outbound sub-dispatch gate
   , peerRelativeOf
   , grantPathFor
@@ -1153,14 +1158,55 @@ verifyCapabilityChainRootedAt localPeer rootPeer nowMs resolve included capabili
                     then (Deny, True)
                     else if allOk then (Allow, False) else (Deny, False)
 
--- | §5.1 revocation marker check (caller supplies the membership predicate over
--- @system/capability/revocations/{hash_hex}@).
+-- | §5.1 @is_revoked@ as post-0.8.3.25 rev 3 S-7 restates it (caller supplies the
+-- membership predicate over @system/capability/revocations/{hash_hex}@): a chain is
+-- revoked if ANY link carries a marker, not only the presented token and the root
+-- (which is all this checked until K-23 measured it red). A link that does not
+-- resolve is revoked (fail closed), and so is a cycle. Markers are the sole
+-- authority — a capability's own storage path is never read.
 isRevoked :: (ByteString -> Bool) -> Resolver -> Entity -> Bool
-isRevoked revoked resolve capability =
-  let rootHash = case collectChain resolve capability of
-        Right chain -> entHash (last chain)
-        Left _ -> entHash capability
-   in revoked (entHash capability) || revoked rootHash
+isRevoked revoked resolve = go []
+  where
+    go visited current
+      | h `elem` visited = True -- cycle (defensive)
+      | revoked h = True
+      | otherwise = case bytesField current "parent" of
+          Nothing -> False -- root reached, none revoked
+          Just ph -> maybe True (go (h : visited)) (resolve ph) -- unresolvable link
+      where
+        h = entHash current
+
+-- | §6.2's second authorization on @revoke@ (post-0.8.3.25 rev 3 S-7 (b)): the
+-- EXECUTE's author is the @granter@ of a link on the target's chain, at or above
+-- the target (@params.token@, resolved from included ∪ store), and that chain
+-- verifies to this peer. No capability covering revoke is needed — a granter can
+-- only shrink authority it conferred. A K-of-N root has no single granter (its
+-- @granter@ is a map, so 'bytesField' reads nothing): its signers are NOT treated
+-- as granters here, because whether one constituent may revoke a group root is
+-- unruled.
+granterMayRevoke :: Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> Bool
+granterMayRevoke localPeer nowMs resolve included exec =
+  case (bytesField exec "author", entityField exec "params" >>= (`bytesField` "token") >>= resolve) of
+    (Just author, Just target)
+      | (Allow, _) <- verifyCapabilityChain localPeer nowMs resolve included target
+      , Right chain <- collectChain resolve target ->
+          any (\link -> bytesField link "granter" == Just author) chain
+    _ -> False
+
+-- | The marker path of a revoked capability hash (§6.2).
+revocationMarkerPath :: Text -> ByteString -> Text
+revocationMarkerPath localPeer h = revocationsBase localPeer <> "/" <> hexOf h
+
+-- | Whether a canonical path lies in this peer's grow-only revocation set (S-7):
+-- the subtree itself or anything below it, and NOT a sibling that merely shares
+-- the prefix (@…/revocationsX@). Only @revoke@ writes there.
+inRevocationSubtree :: Text -> Text -> Bool
+inRevocationSubtree localPeer path =
+  let base = revocationsBase localPeer
+   in path == base || (base <> "/") `T.isPrefixOf` path
+
+revocationsBase :: Text -> Text
+revocationsBase localPeer = "/" <> localPeer <> "/system/capability/revocations"
 
 -- | §5.2 request verification → 3-way verdict (the §4.6 / F20 status boundary).
 -- @nowMs@ feeds the temporal check; @revoked@ is the revocation-membership
