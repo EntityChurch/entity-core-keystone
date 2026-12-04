@@ -153,6 +153,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- **The five tier-M1 peers could hang up on an honest initiator without answering its `authenticate`.** An
+  initiator may send its next request right behind `authenticate`. When the two arrived in one transport message
+  and together took the connection past the 64 KiB allowed before authentication, the peer ended the connection
+  before reading the `authenticate` at all. The peers now count that allowance only up to the end of the
+  `authenticate`, decide it, and then treat what follows as a request on the established session, or discard it if
+  the `authenticate` was refused. This follows a proposed amendment to the specification
+  (`-42-A`, draft 3) that has not yet been folded. Each peer has tests on all three channel bindings that
+  failed before the fix.
 - **The `typescript` peer exited when a client hung up on it.** A caller that sent a truncated frame and
   reset the connection before reading the refusal made the refusal's write fail, and with no socket error
   listener Node ended the whole process, so every later caller was refused. A failed socket now closes

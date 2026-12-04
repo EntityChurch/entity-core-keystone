@@ -73,6 +73,8 @@ module EntityCore.Transport
   , Admission (..)
   , admission
   , socketStream
+  , FrameRead (..)
+  , readFirstFrame
   ) where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
@@ -133,9 +135,10 @@ import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, execu
 -- ── the byte stream under the session ────────────────────────────────────────
 
 -- | A TCP socket as §4.0's ordered, reliable byte stream. A reset or an EOF reads
--- as the stream ending; a failed write is swallowed (the reader sees the end).
+-- as the stream ending; a failed write is swallowed (the reader sees the end). It
+-- reads exactly what is asked, so it holds nothing.
 socketStream :: Socket -> S.Stream
-socketStream sock = S.Stream rcv snd'
+socketStream sock = S.Stream rcv snd' (pure 0) Nothing
   where
     rcv n = go BS.empty
       where
@@ -236,6 +239,70 @@ readFrameS ch = do
     PlainClosed -> pure FrClosed
     PlainEnded -> pure FrEnded
     PlainBroken -> pure FrBroken
+
+-- | The session's first frame, judged against §4.10(g) as P4 of
+-- PROPOSAL-POST-0.8.3.42-A (DRAFT 3, refined by DRAFT 5) amends it: the bound counts every byte of the
+-- session's input from its first, the binding's exchange included, "and counting
+-- up to the end of the session's first authenticate frame, what follows it being
+-- judged after that authenticate is decided". So what follows the frame — the rest
+-- of the transport message carrying its tail included — is not counted, and stays
+-- unread in the frame stream until the authenticate is decided (§4.2). A frame
+-- whose end lies past the bound reads as the stream's end: no byte.
+--
+-- The exchange was counted, and cut, by the limited stream ('limitStream',
+-- 'Tls.tlsServerCounted'); from here the budget is lifted and only counts, and this
+-- reader judges. PROPOSAL-POST-0.8.3.42-A DRAFT 5 §4.10(g) (K-02b-2) fixes what is
+-- counted: "counting through the transport message that carries the last byte of
+-- the session's first authenticate, less the bytes of later frames that message
+-- carries". So, at the frame's end: everything received — which ends at the end of
+-- the message carrying that end, its framing and tag included (ecs: len16 ‖
+-- AEAD(type ‖ body) ‖ 16-byte tag; tls13: the RECORD, 5-byte header, ciphertext,
+-- inner type and tag, counted at the socket; plain: len16 ‖ type ‖ body) — less
+-- what was received past the frame's end: the frame stream's remainder and what
+-- the stream beneath holds. Reading stops once the input reaches the bound with
+-- the frame still incomplete (its message can only end past it).
+--
+-- Holding (K-02b-3): nothing is received past that message before the frame is
+-- judged and the authenticate decided. ecs and plain read one transport message
+-- at a time, exactly; tls13 takes ONE record at a time ('S.pullUnit'), since a
+-- clear message spans records.
+--
+-- BEFORE (until 2026-12-02, DRAFT 3): the count stopped at the frame's last byte —
+-- ecs's tag was subtracted — so an authenticate whose last byte lay within (g) and
+-- whose message ended past it was answered 200 (oracle row P4-c); and tls13 read
+-- the whole clear message, holding up to ~48 KiB of records past the one carrying
+-- the end before deciding (it also over-counted their 22-byte overheads). Before
+-- that (until the DRAFT 3 build): the limited stream stayed on through the first
+-- frame and cut any raw read that would pass the bound, so an authenticate sharing
+-- a transport message with a large pipelined frame was never read (P4-a / P4-b).
+readFirstFrame :: Channel -> IORef Int -> IO FrameRead
+readFirstFrame ch budget = do
+  left <- readIORef budget
+  let before = preEstablishmentBytes - left -- the exchange's bytes
+  writeIORef budget maxBound
+  let received = (\b -> before + (maxBound - b)) <$> readIORef budget
+      loop = do
+        hdr <- plainPeek ch 4
+        (inBuf, held) <- plainHeld ch
+        spent <- received
+        step (BS.length hdr == 4) (parseFrameLength hdr) inBuf held spent
+      step whole len inBuf held spent
+        | whole && (len < 0 || len > maxFrame) = pure (FrOversize len)
+        | whole && inBuf >= 4 + len = do
+            let counted = spent - (inBuf - (4 + len)) - held
+            if counted > preEstablishmentBytes
+              then dbg ("(g): the first frame ends at byte " ++ show counted ++ ", past the bound") >> pure FrEnded
+              else readFrameS ch -- from the buffer: what follows stays unread
+        | held == 0 && spent >= preEstablishmentBytes =
+            -- incomplete, and every further byte is counted: its end is past (g)
+            dbg "(g): the first frame is not complete at the bound" >> pure FrEnded
+        | otherwise = pullUnit ch (inBuf == 0) >>= maybe loop (pure . frameOfPlain)
+  loop
+  where
+    frameOfPlain r = case r of
+      PlainClosed -> FrClosed
+      PlainEnded -> FrEnded
+      _ -> FrBroken
 
 -- | Discard exactly @n@ bytes of the frame stream, in bounded chunks (§4.10(a):
 -- never buffered whole). 'False' when the session ended first.
@@ -607,7 +674,7 @@ serveConnectionOn serve peer sock = do
     then releasePreAuth peer ticket >> hangUp
     else do
       budget <- newIORef preEstablishmentBytes -- (g)
-      r <- timeout (authDeadlineMs * 1000) (secureResponder serve budget sock >>= either (\e -> dbg e >> pure Nothing) preAuth) -- (f)
+      r <- timeout (authDeadlineMs * 1000) (secureResponder serve budget sock >>= either (\e -> dbg e >> pure Nothing) (preAuth budget)) -- (f)
       releasePreAuth peer ticket
       case r of
         Just (Just (conn, cio, True)) -> do
@@ -625,14 +692,16 @@ serveConnectionOn serve peer sock = do
           hangUp
         _ -> hangUp
   where
-    preAuth (Secured ch chan h bye) = do
+    preAuth budget (Secured ch chan h bye) = do
       conn <- newConn
       cio <- makeConnIO peer conn chan ch sock bye
       writeIORef (connBinding conn) h
       writeIORef (connChannel conn) chan
       first <- responderFirstFrame peer chan h
       _ <- writeEnvelope cio first
-      fr <- readFrameS ch
+      -- (g) to the end of this frame; anything pipelined behind it is judged after
+      -- it is decided (P4, PROPOSAL-POST-0.8.3.42-A DRAFT 3)
+      fr <- readFirstFrame ch budget
       case fr of
         FrOk payload -> case envelopeOfFrame payload of
           Right env
@@ -687,10 +756,21 @@ serveConnectionOn serve peer sock = do
                 dbg ("pre-establishment frame refused, not authenticate: " ++ show e)
                 pure Nothing
         _ -> dbg "no frame after the first frame" >> pure Nothing
+    -- PROPOSAL-POST-0.8.3.42-A DRAFT 5 §4.2 (K-02b-4): "the drain discards what it
+    -- reads and holds none of it, so §4.10(g) does not end it: it ends at the
+    -- initiator's CLOSE, at the transport's end, or at the drain deadline (§4.0)".
+    -- So it drains TRANSPORT MESSAGES, never frames: nothing is assembled, no frame
+    -- length is read, and no per-frame bound ends it. A malformed message ends it
+    -- too (§4.0: the session ends). Bounded by 'drainDeadlineMs' above.
+    -- BEFORE (until 2026-12-02): it read whole frames ('readFrameS'), holding up to
+    -- 'maxFrame' (16 MiB) of each, and a frame header declaring past 'maxFrame'
+    -- ended it, closing the transport with the initiator's input unread.
     discardUntilEnd cio = do
-      fr <- readFrameS (ioChan cio)
-      case fr of
-        FrOk _ -> discardUntilEnd cio
+      let ch = ioChan cio
+      plainDiscard ch
+      m <- recvMsg ch
+      case m of
+        MsgData _ -> discardUntilEnd cio
         _ -> pure ()
 
 -- | Listen on 127.0.0.1:port (0 = auto). Returns the socket + the bound port.

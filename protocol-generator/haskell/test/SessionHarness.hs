@@ -105,7 +105,7 @@ drained p = readTVarIO (pAll p)
 
 -- | A 'Stream' reading from @inp@ and writing to @out@.
 pipePair :: Pipe -> Pipe -> Stream
-pipePair inp out = Stream recv send
+pipePair inp out = Stream recv send (pure 0) Nothing
   where
     recv n = atomically $ do
       b <- readTVar (pBuf inp)

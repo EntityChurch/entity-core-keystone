@@ -188,6 +188,7 @@ type stream = {
   lift : unit -> unit;              (* §4.6 established: a socket-level (g) count is lifted *)
   detach : unit -> unit;            (* the descriptor is about to close: never touch it again *)
   remaining : unit -> int option;   (* a socket-level (g) count: bytes left, None when lifted *)
+  buffered : unit -> int;           (* bytes read and counted below the session, not yet taken *)
 }
 
 let fd_stream (fd : Unix.file_descr) : stream =
@@ -196,7 +197,8 @@ let fd_stream (fd : Unix.file_descr) : stream =
     close_notify = (fun () -> ());
     lift = (fun () -> ());
     detach = (fun () -> ());
-    remaining = (fun () -> None) }
+    remaining = (fun () -> None);
+    buffered = (fun () -> 0) }
 
 type t = {
   fd : Unix.file_descr;
@@ -215,6 +217,8 @@ type t = {
   mutable dead : bool;
   mutable pending : string;         (* DATA bytes received and not yet consumed *)
   mutable pre_auth_left : int option;  (* §4.10(g): bytes still accepted before establishment *)
+  by_record : bool;                 (* tls13: the transport message is the TLS record below §3's *)
+  mutable msg_left : int;           (* ... the body bytes of the §3 DATA message being read, not yet read *)
   fd_closed : bool Atomic.t;        (* the descriptor is closed exactly once *)
 }
 
@@ -225,14 +229,14 @@ let secure t = t.secure
 (* [pre_auth_left]: what the binding's exchange left of the (g) budget ([Some n]), or
    [None] where the count is taken below the session (tls13, at its socket). *)
 let make ?(channel = "ecs") ?(secure = true) ?(min_msg = min_ct) ?(max_body = max_body)
-    ?(suite = Some suite) ?stream ?(pre_auth_left = Some !pre_auth_bytes) ~fd ~noise ~role () =
+    ?(suite = Some suite) ?stream ?(pre_auth_left = Some !pre_auth_bytes) ?(by_record = false) ~fd ~noise ~role () =
   match noise.handshake_hash () with
   | None -> raise (Abort "no handshake hash")
   | Some binding ->
       let stream = match stream with Some s -> s | None -> fd_stream fd in
       { fd; noise; role; binding; channel; secure; min_msg; max_body; suite; stream; write_lock = Mutex.create ();
-        sent_close = false; recv_close = false; dead = false; pending = ""; pre_auth_left;
-        fd_closed = Atomic.make false }
+        sent_close = false; recv_close = false; dead = false; pending = ""; pre_auth_left; by_record;
+        msg_left = 0; fd_closed = Atomic.make false }
 
 (* An established session reads and writes through its [stream]. *)
 let rec stream_read_into t buf off n =
@@ -244,6 +248,18 @@ let rec stream_read_into t buf off n =
     | r -> stream_read_into t buf (off + r) (n - r)
     | exception Unix.Unix_error (Unix.EINTR, _, _) -> stream_read_into t buf off n
     | exception Unix.Unix_error _ -> raise Ended
+
+(* One read of at most [n] bytes: under tls13 one SSL_read, which never goes past the TLS
+   record it is reading (read-ahead is off: OpenSSL reads a record's header, then exactly
+   its body). *)
+let rec stream_read_some t buf off n =
+  if Atomic.get t.fd_closed then raise Ended else
+  match t.stream.read buf off n with
+  | 0 -> raise Ended
+  | r when r < 0 -> t.dead <- true; raise (Abort "pre-establishment byte bound (4.10(g)) at the socket")
+  | r -> r
+  | exception Unix.Unix_error (Unix.EINTR, _, _) -> stream_read_some t buf off n
+  | exception Unix.Unix_error _ -> raise Ended
 
 let stream_read t n =
   let b = Bytes.create n in
@@ -267,6 +283,30 @@ let stream_len16 t = let s = stream_read t 2 in (Char.code s.[0] lsl 8) lor Char
    count is taken (the session's own count for ecs and plain, the socket for tls13);
    [None] once established. *)
 let pre_auth_remaining t = match t.pre_auth_left with Some n -> Some n | None -> t.stream.remaining ()
+
+(* PROPOSAL-POST-0.8.3.42-A DRAFT 3 P4 (§4.2, §4.10(g)): (g) counts "up to the end of the
+   session's first `authenticate` frame, what follows it being judged after that
+   `authenticate` is decided". The count is taken a whole transport message at a time
+   ([recv_message]; tls13: a whole record, at its socket), so when the first frame is
+   complete the count may run past its end by what rode behind it in the same message --
+   bytes received and not yet taken ([pending], and under tls13 what TLS holds decrypted).
+   Those are given back here: true when the first frame's own end lies within the bound.
+   False ends the session with no byte. What was given back is judged after the
+   authenticate: a frame on the established session, or discarded behind a refusal.
+   BEFORE (until 2026-12-02): the message carrying the authenticate's tail was refused
+   whole when it ran past the bound, and the authenticate was never answered.
+   PROPOSAL-POST-0.8.3.42-A DRAFT 5 K-02b-2 (§4.10(g): "through the end of the transport
+   message carrying the first frame's last byte, that message's own framing and tag
+   included, less the bytes of later frames it carries"): what this computes -- the count
+   is through the end of that message (ecs: len16 ‖ AEAD ‖ tag; plain: len16 ‖ type ‖ body;
+   tls13: the TLS RECORD, counted whole at the socket, since [recv_message] never reads past
+   it now), and [pending] + [buffered] are exactly the plaintext behind the frame's last
+   byte in it. Under tls13 that includes the len16 ‖ type of a §3 message beginning in the
+   same record, read as a later frame's bytes. *)
+let first_frame_within_bound t =
+  match pre_auth_remaining t with
+  | None -> true
+  | Some left -> left + String.length t.pending + t.stream.buffered () >= 0
 
 (* The session is established (§4.6): the pre-establishment byte bound is lifted. *)
 let established t = t.pre_auth_left <- None; t.stream.lift ()
@@ -308,17 +348,28 @@ let send_close t =
    malformed (§4.0: an unknown type, a CLOSE with a body, anything after CLOSE in
    that direction; a ciphertext shorter than 17 bytes); the library has ended the
    session. [Ended]: the transport ended. *)
-let recv_message t : [ `Data of string | `Close ] =
+let rec recv_message t : [ `Data of string | `Close ] =
   if t.dead then raise Ended;
   if t.recv_close then (t.dead <- true; raise (Abort "message after CLOSE"));
+  (* §4.10(g): a message is counted whole, and one is refused only when the bound is
+     already spent -- the message carrying the first `authenticate`'s tail may run past it,
+     and what it carries behind that tail is given back once the frame is complete
+     ([first_frame_within_bound], P4). The overshoot is bounded by one message. A message
+     is only begun while the first frame is incomplete, so every byte counted and taken
+     so far is the frame's: spent means its end lies past the bound. *)
+  (match pre_auth_remaining t with
+   | Some left when left + t.stream.buffered () <= 0 ->
+       t.dead <- true; raise (Abort "pre-establishment byte bound (4.10(g))")
+   | _ -> ());
+  if t.by_record then recv_by_record t
+  else begin
   let n = stream_len16 t in
   (match t.pre_auth_left with
-   | Some left ->
-       let left = left - (2 + n) in
-       if left < 0 then (t.dead <- true; raise (Abort "pre-establishment byte bound (4.10(g))"));
-       t.pre_auth_left <- Some left
+   | Some left -> t.pre_auth_left <- Some (left - (2 + n))
    | None -> ());
   if n < t.min_msg then (t.dead <- true; raise (Abort "a transport message shorter than the binding admits"));
+  (* ecs, plain: the transport message is this len16 ‖ message, read whole (ecs opens it only
+     whole) and nothing past it: the stream is the socket, read for exactly these bytes. *)
   let ct = stream_read t n in
   match t.noise.open_ ct with
   | None -> t.dead <- true; raise (Abort "message failed to open or was malformed")
@@ -326,6 +377,50 @@ let recv_message t : [ `Data of string | `Close ] =
   | Some (typ, "") when typ = type_close -> t.recv_close <- true; `Close
   | Some (typ, _) when typ = type_close -> t.dead <- true; raise (Abort "a CLOSE with a body (4.0)")
   | Some _ -> t.dead <- true; raise (Abort "unknown message type")
+  end
+
+(* tls13 (ENTITY-CHANNEL-TLS13.md §3): len16 ‖ type ‖ body inside TLS, where a §3 message may
+   span records and the TRANSPORT message is the record. A DATA message's body is delivered
+   as it is read, a record at a time, so nothing past the record carrying a frame's last
+   byte is read before that frame is taken.
+   PROPOSAL-POST-0.8.3.42-A DRAFT 5 K-02b-3 (§4.2: "until then holds no input past the
+   transport message that carries the `authenticate`'s last byte"; tls13: the record).
+   BEFORE (until 2026-12-02): §3's message was read whole, so the records after the one
+   carrying the authenticate's tail -- up to 64 KiB of what was pipelined behind it -- were
+   read before it was decided, and counted toward (g) with their record overhead. *)
+and recv_by_record t : [ `Data of string | `Close ] =
+  let some () =
+    let k = min t.msg_left 16_384 in
+    let b = Bytes.create k in
+    let r = stream_read_some t b 0 k in
+    t.msg_left <- t.msg_left - r;
+    `Data (Bytes.sub_string b 0 r)
+  in
+  if t.msg_left > 0 then some ()
+  else begin
+    let n = stream_len16 t in
+    if n < t.min_msg then (t.dead <- true; raise (Abort "a transport message shorter than the binding admits"));
+    let typ = Char.code (stream_read t 1).[0] in
+    if typ = type_data then (t.msg_left <- n - 1; if t.msg_left = 0 then `Data "" else some ())
+    else if typ = type_close then
+      if n = 1 then (t.recv_close <- true; `Close) else (t.dead <- true; raise (Abort "a CLOSE with a body (4.0)"))
+    else (t.dead <- true; raise (Abort "unknown message type"))
+  end
+
+(* A refused authenticate's drain (§4.2), after its coded refusal and our CLOSE: every message
+   is read and discarded until the initiator's CLOSE or the transport's end, nothing kept.
+   PROPOSAL-POST-0.8.3.42-A DRAFT 5 K-02b-4 (§4.2: "the drain discards what it reads and
+   holds none of it, so §4.10(g) does not end it: it ends at the initiator's `CLOSE`, at
+   the transport's end, or at the drain deadline (§4.0)"): the (g) count is lifted, and a
+   message at a time, so no frame's size bounds it either (the deadline is the caller's).
+   BEFORE (until 2026-12-02): the drain read frames under the (g) count and ended at it,
+   closing the transport with input unread -- which may destroy the refusal already sent. *)
+let drain t : [ `Close | `Ended of exn ] =
+  t.pending <- "";
+  t.pre_auth_left <- None;
+  (try t.stream.lift () with _ -> ());
+  let rec go () = match recv_message t with `Data _ -> go () | `Close -> `Close in
+  try go () with e -> `Ended e
 
 (* [take t n]: [n] bytes of the DATA stream. A CLOSE arriving while the frame reader
    is MID-FRAME is "not on a frame boundary" and malformed (§4.0); at a boundary it is
@@ -598,6 +693,7 @@ module Tls = struct
   external established : conn -> unit = "ocec_tls_established"
   external detach : conn -> unit = "ocec_tls_detach"
   external budget_left : conn -> int = "ocec_tls_budget_left"
+  external pending : conn -> int = "ocec_tls_pending"
   external read : conn -> Bytes.t -> int -> int -> int = "ocec_tls_read"
   external write : conn -> string -> int -> int -> int = "ocec_tls_write"
   external close_notify : conn -> unit = "ocec_tls_close_notify"
@@ -622,7 +718,8 @@ let tls_stream (c : Tls.conn) : stream =
     close_notify = (fun () -> Tls.close_notify c);
     lift = (fun () -> Tls.established c);
     detach = (fun () -> Tls.detach c);
-    remaining = (fun () -> match Tls.budget_left c with n when n < 0 -> None | n -> Some n) }
+    remaining = (fun () -> match Tls.budget_left c with n when n = min_int -> None | n -> Some n);
+    buffered = (fun () -> Tls.pending c) }
 
 (* The conn of the most recent tls13 session this process opened: a test's evidence. *)
 let tls_last : Tls.conn option ref = ref None
@@ -632,7 +729,8 @@ let tls_session ~fd ~role (c : Tls.conn) : t =
   let _, cipher, _, _, _ = Tls.info c in
   (* §4.10(g) is counted at the socket, under TLS, from the ClientHello's first byte
      (tls_stubs.c [count_cb]); the messages inside TLS are not counted a second time. *)
-  make ~channel:"tls13" ~secure:true ~min_msg:1 ~max_body:framed_max_body ~suite:(Some cipher) ~pre_auth_left:None ~fd
+  make ~channel:"tls13" ~secure:true ~min_msg:1 ~max_body:framed_max_body ~suite:(Some cipher) ~pre_auth_left:None
+    ~by_record:true ~fd
     ~stream:(tls_stream c) ~noise:(framed_messages ~binding:(Tls.exporter c)) ~role ()
 
 let tls_open ~server ?(groups = Tls.hybrid) fd =

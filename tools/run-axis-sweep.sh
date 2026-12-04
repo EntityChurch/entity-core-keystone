@@ -56,6 +56,7 @@
 #   tools/run-axis-sweep.sh origination --tier M1
 #   tools/run-axis-sweep.sh s2 haskell ocaml
 #   tools/run-axis-sweep.sh s3 --gate              # exit 1 on any RED
+#   tools/run-axis-sweep.sh s3 --to-status go haskell   # also write status/S3-REPORT.json (s3-gate)
 #   tools/run-axis-sweep.sh all                    # every axis in the table
 #
 #   Logs land in output/scratch/<axis>-sweep/<peer>.log (gitignored); the summary
@@ -126,6 +127,7 @@ ALL_AXES="s2 s3"
 TIER_SEL=""
 GATE=0
 GATE_MISSING=0
+TO_STATUS=0
 AXIS=""
 NAMED=()
 # 600s, not 1800s. A hang costs the sweep its whole budget and tells you nothing
@@ -209,6 +211,9 @@ while [ "$#" -gt 0 ]; do
     --tier) TIER_SEL="$2"; shift 2 ;;
     --tier=*) TIER_SEL="${1#*=}"; shift ;;
     --gate) GATE=1; shift ;;
+    # --to-status: s3 only. Each peer's result is written to its status/S3-REPORT.json with the
+    # oracle pin and a digest of its tree, which tools/s3-gate.py checks in `make lint` for M1.
+    --to-status) TO_STATUS=1; shift ;;
     --gate-missing) GATE=1; GATE_MISSING=1; shift ;;
     -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -238,6 +243,11 @@ if [ "$AXIS" = "all" ]; then
     echo
   done
   exit "$overall"
+fi
+
+if [ "$TO_STATUS" -eq 1 ] && [ "$AXIS" != "s3" ]; then
+  echo "run-axis-sweep: ERROR --to-status records S3 only (tools/s3-gate.py)" >&2
+  exit 2
 fi
 
 SCRIPT_NAME="$(axis_script "$AXIS")" || {
@@ -334,6 +344,9 @@ for p in "${PEERS[@]}"; do
   timeout "$TIMEOUT" bash "$script" > "$OUT/$p.log" 2>&1
   rc=$?
   secs=$(( $(date +%s) - start ))
+  if [ "$TO_STATUS" -eq 1 ]; then
+    python3 "$REPO_ROOT/tools/s3-gate.py" --record "$p" "$rc" "$secs" "$OUT/$p.log"
+  fi
   if [ "$rc" -eq 0 ]; then
     printf '%-22s %-8s %s\n' "$p" "GREEN" "${secs}s"
     printf '%s\t%s\t%s\n' "$p" "GREEN" "$secs" >> "$SUMMARY"

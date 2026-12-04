@@ -315,6 +315,11 @@ opaque tlsHandshakeRaw (fd role : UInt32) (groups alpn : @& String) (tickets : U
 opaque tlsExporterRaw (t : @& Tls) (label : @& String) (context : @& ByteArray) (useContext : UInt8)
   (len : UInt32) : IO ByteArray
 @[extern "ec_lean_tls_raw_in"] opaque tlsRawIn (t : @& Tls) : IO UInt64
+/-- Of `tlsRawIn`, what has not reached the reader: raw bytes the stack has not pulled, and
+deciphered bytes not yet read (reader thread only). -/
+@[extern "ec_lean_tls_unconsumed"] opaque tlsUnconsumed (t : @& Tls) : IO UInt64
+/-- TEST-ONLY: ciphertext received and not yet opened (the stack's read buffer). -/
+@[extern "ec_lean_tls_held_raw"] opaque tlsHeldRaw (t : @& Tls) : IO UInt64
 /-- Seal, drain and send `b` as one step; `false` when the connection is gone. -/
 @[extern "ec_lean_tls_write"] opaque tlsWrite (t : @& Tls) (b : @& ByteArray) : IO Bool
 /-- Exactly `n` decrypted bytes, or a short read when the stream ended (reader only). -/
@@ -452,6 +457,9 @@ structure SessionIO where
   buf : IO.Ref ByteArray
   /-- Bytes received so far, for §4.10(g) before establishment. -/
   bytesIn : IO.Ref Nat
+  /-- `tls13` only: body bytes of the `DATA` message being read that have not reached `buf`
+  yet — a message begun under `pullMessage`'s hold (K-02b-3), read only as far as needed. -/
+  msgLeft : IO.Ref Nat
 
 /-- Which registered binding the session runs on. -/
 def SessionIO.channel (sio : SessionIO) : EntityCore.Channel.Binding :=
@@ -464,7 +472,8 @@ def SessionIO.ofChan (fd : UInt32) (chan : Chan) (binding : ByteArray) (bytesIn 
     IO SessionIO := do
   pure { fd, chan, binding, writeLock := ← Std.Mutex.new (), cryptoLock := ← Std.Mutex.new (),
          sendClosed := ← IO.mkRef false, recvClosed := ← IO.mkRef false,
-         dead := ← IO.mkRef false, buf := ← IO.mkRef ByteArray.empty, bytesIn }
+         dead := ← IO.mkRef false, buf := ← IO.mkRef ByteArray.empty, bytesIn,
+         msgLeft := ← IO.mkRef 0 }
 
 /-- An `ecs` session over an established Noise handshake. -/
 def SessionIO.new (fd : UInt32) (sess : Session) (bytesIn : IO.Ref Nat) : IO SessionIO := do
@@ -556,8 +565,41 @@ def chanRecv (sio : SessionIO) (n : Nat) : IO ByteArray := do
     pure b
   | _ => recvCounted sio.fd n sio.bytesIn
 
-/-- Read and open one transport message, appending a `DATA` body to `buf`. -/
-def pullMessage (sio : SessionIO) : IO Msg := do
+/-- §4.10(g)'s count at the point the frame stream has been read to: every byte of the
+session's input from its first, less what was received past that point — the frame-stream
+bytes buffered beyond it (`buf`) and, on `tls13`, what the stack holds unread. The
+transport message carrying that point is counted whole but for its frame-stream bytes past
+it (its header and tag are input before the point is reached). Read before establishment,
+at the end of the first `authenticate`: what is pipelined behind it is not counted. -/
+def SessionIO.bytesInToHere (sio : SessionIO) : IO Nat := do
+  let past := (← sio.buf.get).size
+  match sio.chan with
+  | .tls t => pure ((← tlsRawIn t).toNat - (← tlsUnconsumed t).toNat - past)
+  | _ => pure ((← sio.bytesIn.get) - past)
+
+/-- Read and open one transport message, appending a `DATA` body to `buf`.
+
+`want > 0` is the HOLD (PROPOSAL-POST-0.8.3.42-A DRAFT 5, §4.2, K-02b-3): the frame stream
+needs only `want` more bytes. "Until [the `authenticate` is decided the responder] holds no
+input past the transport message that carries the `authenticate`'s last byte, which it reads
+whole, as its binding requires" — and on `tls13` that message is the TLS RECORD, while the
+binding's inner `len16 ‖ type ‖ body` message can span four of them. So under the hold a
+`tls13` `DATA` body is read only as far as `want` (`msgLeft` keeps the rest for later reads),
+and `tlsRecvExact` reads the record carrying the last wanted byte whole and nothing after it.
+`ecs` and `plain` already read one whole message and not a byte past it (exact-size socket
+reads); their message IS the transport message. BEFORE (until 2026-12-02): `tls13` read the
+inner message whole, up to 64 KiB past the `authenticate`'s end, and §4.10(g)'s count
+subtracted what was buffered — reading past the record is holding, whatever is subtracted. -/
+partial def pullMessage (sio : SessionIO) (want : Nat := 0) : IO Msg := do
+  let left ← sio.msgLeft.get
+  if left > 0 then
+    -- the rest of a `tls13` `DATA` message begun under the hold
+    let k := if want == 0 then left else min left want
+    let m ← chanRecv sio k
+    if m.size != k then return .failed
+    sio.msgLeft.set (left - k)
+    sio.buf.modify (· ++ m)
+    return .data
   if ← sio.recvClosed.get then return .failed   -- anything after CLOSE
   let lenB ← chanRecv sio 2
   if lenB.size == 0 then return .eof
@@ -569,6 +611,22 @@ def pullMessage (sio : SessionIO) : IO Msg := do
       let ct ← chanRecv sio len
       if ct.size != len then return .failed
       sio.cryptoLock.atomically (do openMsg s ct)
+    | .tls _ =>
+      if len < 1 then return .failed
+      if want > 0 then
+        -- the hold: the type now, the body only as far as the frame stream needs
+        let ty ← chanRecv sio 1
+        if ty.size != 1 then return .failed
+        if ty[0]! == typeData then
+          sio.msgLeft.set (len - 1)
+          return ← (if len > 1 then pullMessage sio want else pure .data)
+        else if ty[0]! == typeClose && len == 1 then
+          sio.recvClosed.set true
+          return .close
+        else return .failed
+      let m ← chanRecv sio len
+      if m.size != len then return .failed
+      pure m
     | _ =>
       -- `1 ≤ len ≤ 65,535`: a zero length is malformed (TLS13 §3, PLAIN §2)
       if len < 1 then return .failed
@@ -598,14 +656,16 @@ inductive Recv where
   deriving Inhabited
 
 /-- Exactly `n` bytes of the frame stream. `atBoundary` says the read starts a frame,
-so a `CLOSE` with nothing buffered is on a frame boundary. -/
-partial def recvExact (sio : SessionIO) (n : Nat) (atBoundary : Bool) : IO Recv := do
+so a `CLOSE` with nothing buffered is on a frame boundary. `hold`: read no further than
+these `n` bytes need (`pullMessage`'s `want`; K-02b-3). -/
+partial def recvExact (sio : SessionIO) (n : Nat) (atBoundary : Bool) (hold : Bool := false) :
+    IO Recv := do
   let b ← sio.buf.get
   if b.size ≥ n then
     sio.buf.set (b.extract n b.size)
     return .bytes (b.extract 0 n)
-  match ← pullMessage sio with
-  | .data => recvExact sio n atBoundary
+  match ← pullMessage sio (if hold then n - b.size else 0) with
+  | .data => recvExact sio n atBoundary hold
   | .close => if atBoundary && (← sio.buf.get).size == 0 then return .closed else return .failed
   | .eof => if atBoundary && (← sio.buf.get).size == 0 then return .eof else return .eofMidFrame
   | .failed => return .failed
@@ -620,13 +680,18 @@ inductive FrameRead where
   /-- §4.11's framing arm: the transport ended inside a frame (a length prefix that
   never completes, or a body cut short). The coded frame is owed, best effort. -/
   | truncated
-  /-- §4.10(a): refused on the declared length, body unread. -/
+  /-- §4.10(a) (or (g), under `readFrame`'s `bound`): refused on the declared length, body unread. -/
   | tooLarge (declared : Nat)
   /-- The session failed: end it with no byte. -/
   | failed
 
-def readFrame (sio : SessionIO) : IO FrameRead := do
-  match ← recvExact sio 4 true with
+/-- One frame. `bound` is §4.10(g) before establishment: a frame whose declared end would
+carry the session's input past it is `.tooLarge`, its body unread. Under a `bound` the read
+also HOLDS (K-02b-3, `pullMessage`): nothing past the transport message carrying the frame's
+last byte is read until the caller has decided the frame. -/
+def readFrame (sio : SessionIO) (bound : Option Nat := none) : IO FrameRead := do
+  let hold := bound.isSome
+  match ← recvExact sio 4 true hold with
   | .closed => pure .closed
   | .eof => pure .eof
   | .eofMidFrame => pure .truncated
@@ -635,7 +700,9 @@ def readFrame (sio : SessionIO) : IO FrameRead := do
     let len := (hdr[0]!.toNat <<< 24) ||| (hdr[1]!.toNat <<< 16)
              ||| (hdr[2]!.toNat <<< 8) ||| hdr[3]!.toNat
     if len > EntityCore.Wire.maxFrame then return .tooLarge len
-    match ← recvExact sio len false with
+    if let some b := bound then
+      if (← sio.bytesInToHere) + len > b then return .tooLarge len
+    match ← recvExact sio len false hold with
     | .bytes p => pure (.payload p)
     | .failed | .closed => pure .failed
     | _ => pure .truncated

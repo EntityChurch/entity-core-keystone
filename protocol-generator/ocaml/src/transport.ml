@@ -41,6 +41,14 @@ let dial_bound_seconds = ref 10.0
 (* §4.0 Close: a drain MAY be cut off after a declared deadline (RECOMMENDED 30 s). *)
 let drain_seconds = 30.0
 
+(* How a refused authenticate's drain ended ("close": the initiator's CLOSE; "ended: <why>"
+   otherwise): a test's evidence. Nothing in the peer reads it. *)
+let refused_drain_ended : (string -> unit) ref = ref (fun _ -> ())
+
+(* The deadline of a refused authenticate's drain: [drain_seconds], the declared one. A
+   test shortens it; nothing in the peer sets it. *)
+let refused_drain_seconds = ref drain_seconds
+
 (* ── §3.3 at the caller (0.8.3.27): a response is accepted only when signed and named ──
 
    "A caller accepts a response only when [MUST] its wrapper is closed (§3.1), its
@@ -499,12 +507,13 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
   else begin
     let ticket = pre_auth_enter fd in
     let authenticated = Atomic.make false in
-    (* §4.10(f): no verified authenticate within the bound -> the transport ends. *)
+    (* §4.10(f): no verified authenticate within the bound -> the transport ends. A refused
+       authenticate's drain moves the deadline to the drain's own ([refused_then_close]). *)
+    let until = Atomic.make (Unix.gettimeofday () +. !pre_auth_seconds) in
     let _ : Thread.t =
       Thread.create
         (fun () ->
-          let until = Unix.gettimeofday () +. !pre_auth_seconds in
-          while (not (Atomic.get authenticated)) && Unix.gettimeofday () < until do Thread.delay 0.05 done;
+          while (not (Atomic.get authenticated)) && Unix.gettimeofday () < Atomic.get until do Thread.delay 0.05 done;
           (* Under the lock [done_pre_auth] takes before the descriptor can be closed,
              so a reused descriptor number is never shut down. *)
           Mutex.lock pre_auth_lock;
@@ -531,20 +540,29 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
             (* §4.2: before establishment only `authenticate`; anything else ends the
                session with no frame. A refused authenticate is answered, then the
                responder drains and closes: what was pipelined is discarded. *)
+            (* PROPOSAL-POST-0.8.3.42-A DRAFT 5 K-02b-4 (§4.2): the drain "ends at the
+               initiator's `CLOSE`, at the transport's end, or at the drain deadline (§4.0)"
+               -- not at (g) (Session.drain lifts it) and not at (f), which bounds the time
+               to a verified authenticate and has nothing left to bound once the
+               authenticate is decided: the watchdog's deadline becomes the drain's, from
+               the refusal. BEFORE (until 2026-12-02): the drain read frames under the (g)
+               count and ended at it, and (f)'s deadline from accept cut it short. *)
             let refused_then_close () =
+              Atomic.set until (Unix.gettimeofday () +. !refused_drain_seconds);
               (try Session.send_close s with _ -> ());
-              let rec drain () =
-                match Session.read_frame s with
-                | `Frame _ | `Oversize _ -> drain ()
-                | `Close -> ()
-                | exception _ -> ()
-              in
-              drain ();
+              (match Session.drain s with
+               | `Close -> !refused_drain_ended "close"
+               | `Ended e -> !refused_drain_ended ("ended: " ^ Printexc.to_string e));
               ended ()
             in
             match Session.read_frame s with
             | exception e -> debug "before authenticate: %s" (Printexc.to_string e); ended ()
             | `Close | `Oversize _ -> debug "before authenticate: CLOSE or oversize"; ended ()
+            (* §4.10(g) to the end of this frame and no further (P4): what rode behind it
+               in the same message is judged after it is decided. Past the bound: no byte. *)
+            | `Frame _ when not (Session.first_frame_within_bound s) ->
+                debug "before authenticate: the first frame ends past the byte bound (4.10(g))";
+                ended ()
             | `Frame payload -> (
                 match Wire.envelope_of_frame payload with
                 (* -41-B G1 (DRAFT 6): a frame refused before establishment for its nesting

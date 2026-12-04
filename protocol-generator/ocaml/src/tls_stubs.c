@@ -52,6 +52,10 @@ typedef struct {
   long budget;              /* core §4.10(g): socket bytes still accepted before establishment */
   int counting;             /* the budget is live (lifted at establishment; never set by the test kit) */
   int over;                 /* the budget ran out: the transport is over */
+  int deferred;             /* past the responder's handshake: a record is counted whole (P4) */
+  unsigned char rec_hdr[5]; /* the TLS record being read, tracked on the bytes the BIO reads */
+  int rec_have;             /* ... header bytes of it read */
+  long rec_left;            /* ... body bytes of it still to read */
   int detached;             /* the descriptor is being closed: no SSL_* call touches it again */
   char exporter_secret[256];/* the key log's EXPORTER_SECRET (hex), for the from-scratch test */
 } tconn;
@@ -163,18 +167,49 @@ static void init_once(void) { ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL,
  * bounded only by (f)'s deadline and (g) counted the transport messages inside TLS.
  * PLANT P-G13: return [ret] unconditionally here -> "G1 ... a 512-byte budget ends the
  * tls13 handshake" red. */
+/* Follow the record boundaries over [n] bytes read from the socket. */
+static void track_records(tconn *c, const unsigned char *p, size_t n) {
+  while (n > 0) {
+    if (c->rec_left > 0) {
+      size_t k = (size_t)c->rec_left < n ? (size_t)c->rec_left : n;
+      c->rec_left -= (long)k; p += k; n -= k;
+    } else {
+      c->rec_hdr[c->rec_have++] = *p++; n--;
+      if (c->rec_have == 5) { c->rec_left = ((long)c->rec_hdr[3] << 8) | c->rec_hdr[4]; c->rec_have = 0; }
+    }
+  }
+}
+
+/* PROPOSAL-POST-0.8.3.42-A DRAFT 3 P4 (§4.2, §4.10(g)): what is pipelined behind the first
+ * `authenticate` is not counted until it is decided. Past the responder's handshake
+ * ([deferred]) a record is read WHOLE even when it overshoots the budget -- the record
+ * carrying the authenticate's tail also carries what rides behind it; a read is refused only
+ * at a record boundary. The session refuses to BEGIN a read once the count is spent and
+ * decides whether the overshoot lies past the authenticate's end
+ * (Session.first_frame_within_bound: the budget left plus the plaintext not yet taken). The
+ * debt is bounded by one record. BEFORE (until 2026-12-02): every read past the budget
+ * failed, so the record carrying the tail ended the session unanswered.
+ * PROPOSAL-POST-0.8.3.42-A DRAFT 5 K-02b-2/K-02b-3 (§4.2, §4.10(g)): the TLS record is the
+ * transport message, and nothing past the one carrying the authenticate's last byte is
+ * read before it is decided -- the session reads a record at a time (Session's
+ * [recv_by_record]) and read-ahead stays off (OpenSSL's default). PLANT P-D5H:
+ * [~by_record:false] in Session.tls_session turns "D5 H tls13" red.
+ * BEFORE (until 2026-12-02): [grace] let the session finish §3's len16 ‖ message across
+ * records past the budget, reading records past the authenticate's before deciding it. */
 static long count_cb(BIO *b, int oper, const char *argp, size_t len, int argi, long argl, int ret,
                      size_t *processed) {
-  (void)argp; (void)len; (void)argi; (void)argl;
+  (void)len; (void)argi; (void)argl;
   tconn *c = (tconn *)BIO_get_callback_arg(b);
   if (!c || !c->counting) return ret;
+  int mid_record = c->rec_have > 0 || c->rec_left > 0;
   if (oper == BIO_CB_READ) {
-    if (c->budget <= 0) { c->over = 1; BIO_clear_retry_flags(b); return -1; }
+    if (c->budget <= 0 && !(c->deferred && mid_record)) { c->over = 1; BIO_clear_retry_flags(b); return -1; }
     return ret;
   }
   if (oper == (BIO_CB_READ | BIO_CB_RETURN) && ret > 0 && processed) {
     c->budget -= (long)*processed;
-    if (c->budget < 0) { c->over = 1; BIO_clear_retry_flags(b); return -1; }
+    track_records(c, (const unsigned char *)argp, *processed);
+    if (c->budget < 0 && !c->deferred) { c->over = 1; BIO_clear_retry_flags(b); return -1; }
   }
   return ret;
 }
@@ -222,6 +257,7 @@ static tconn *handshake(SSL_CTX *ctx, int server, int fd, const unsigned char *a
     if (SSL_connect(c->ssl) != 1) { *why = c->over ? "handshake ended: the pre-establishment byte bound (4.10(g))" : handshake_error(); goto fail; }
   } else {
     if (SSL_accept(c->ssl) != 1) { *why = c->over ? "handshake ended: the pre-establishment byte bound (4.10(g))" : handshake_error(); goto fail; }
+    c->deferred = c->counting;
   }
   if (verify) {
     const char *g = SSL_get0_group_name(c->ssl);
@@ -376,14 +412,25 @@ value ocec_tls_established(value vc) {
   CAMLreturn(Val_unit);
 }
 
-/* The (g) budget left (bytes), or -1 when it is not counting: a test's evidence. */
+/* The (g) budget left (bytes; negative by at most one record past the responder's
+ * handshake, see [count_cb]), or Min_long when it is not counting. */
 value ocec_tls_budget_left(value vc) {
   CAMLparam1(vc);
   tconn *c = conn_of(vc);
   pthread_mutex_lock(&c->mu);
-  long r = c->counting ? c->budget : -1;
+  long r = c->counting ? c->budget : Min_long;
   pthread_mutex_unlock(&c->mu);
   CAMLreturn(Val_long(r));
+}
+
+/* Plaintext TLS has read and decrypted and the session has not yet taken (SSL_pending). */
+value ocec_tls_pending(value vc) {
+  CAMLparam1(vc);
+  tconn *c = conn_of(vc);
+  pthread_mutex_lock(&c->mu);
+  int r = c->detached ? 0 : SSL_pending(c->ssl);
+  pthread_mutex_unlock(&c->mu);
+  CAMLreturn(Val_int(r));
 }
 
 /* close_notify, once, best-effort (§3: TLS's housekeeping; nothing reads it). */

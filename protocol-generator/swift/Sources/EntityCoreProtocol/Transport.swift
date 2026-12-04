@@ -57,6 +57,9 @@ public actor Connection {
     private var initiatorAuth: (requestID: String, remotePeerID: String, remoteIdentityHash: [UInt8])?
     /// Called once, when the session is established (the server's §4.10(e) bookkeeping).
     private let onEstablished: (@Sendable () -> Void)?
+    /// Called when a refused `authenticate`'s drain begins: the server stops §4.10(f)'s clock,
+    /// since the drain deadline bounds the drain (§4.2, DRAFT 5, K-02b-4).
+    private let onRefused: (@Sendable () -> Void)?
 
     // §3.3, the caller's half (0.8.3.27).
     /// The session's peer as a response is verified under it: its identity hash (the `signer`
@@ -91,12 +94,13 @@ public actor Connection {
     public nonisolated var readerActive: Bool { active.value }
 
     init(channel: SessionChannel, peer: Peer, connID: Int, role: Role,
-         onEstablished: (@Sendable () -> Void)? = nil) {
+         onEstablished: (@Sendable () -> Void)? = nil, onRefused: (@Sendable () -> Void)? = nil) {
         self.channel = channel
         self.peer = peer
         self.connID = connID
         self.role = role
         self.onEstablished = onEstablished
+        self.onRefused = onRefused
     }
 
     /// Start the reader loop. Returns immediately.
@@ -153,6 +157,19 @@ public actor Connection {
 
     private func readLoop() async {
         while !finished {
+            // A refused `authenticate`'s drain (§4.2, PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-4):
+            // "the drain discards what it reads and holds none of it, so §4.10(g) does not end it:
+            // it ends at the initiator's `CLOSE`, at the transport's end, or at the drain deadline
+            // (§4.0)". So it reads transport messages and assembles no frame: nothing is answered
+            // (§4.2: only the session's first `authenticate` is), nothing held, and no frame's
+            // size or bytes can end it. The drain deadline (`beginClose`) ends the transport under
+            // it. BEFORE (until 2026-12-02): the drain read FRAMES, holding each whole, and ended
+            // with input unread at a prefix past §4.10(a) or at a frame that did not decode.
+            if role == .responder && !established && closing {
+                let r = await onBlockingThread { [channel] in channel.drain() }
+                if case .closeReceived = r { await remoteClosed() } else { await finish("the drain ended: \(r)") }
+                return
+            }
             let outcome = await onBlockingThread { [channel] in channel.readFrame() }
             switch outcome {
             case .failed(let e):
@@ -306,6 +323,7 @@ public actor Connection {
     /// closes (§4.2, §4.6): nothing is admitted, so CLOSE goes out now, and every frame after it
     /// is read and discarded until the other end's CLOSE, the transport's end, or the deadline.
     private func refuseAuthenticateAndClose() {
+        onRefused?()
         beginClose()
     }
 
@@ -593,8 +611,15 @@ public actor Server {
     /// Accepted streams whose initiator is not yet authenticated, oldest first (§4.10(e)).
     private var unauthenticated: [(id: Int, socket: Socket)] = []
     private var acceptTask: Task<Void, Never>?
+    /// §4.10(f)'s deadline, the declared `SessionBounds.authenticateDeadlineMs` (a test shortens it).
+    private var authenticateDeadlineMs = SessionBounds.authenticateDeadlineMs
 
     public var port: UInt16 { listener.port }
+
+    #if DEBUG
+    /// TEST HOOK: a shorter §4.10(f) deadline, for a row that must outlive it.
+    func setAuthenticateDeadlineForTesting(_ ms: UInt64) { authenticateDeadlineMs = ms }
+    #endif
 
     public init(peer: Peer, port: UInt16, bindings: Set<ChannelBinding> = [.ecs]) throws {
         self.peer = peer
@@ -639,8 +664,9 @@ public actor Server {
     /// One accepted stream: the key exchange, the responder's first frame, then the session.
     private func serve(_ sock: Socket, id: Int, peer: Peer) async {
         // §4.10(f): accept → verified `authenticate` within the deadline, or close with no byte.
+        let deadlineMs = authenticateDeadlineMs
         let deadline = Task { [weak self] in
-            guard (try? await Task.sleep(nanoseconds: SessionBounds.authenticateDeadlineMs * 1_000_000)) != nil else { return }
+            guard (try? await Task.sleep(nanoseconds: deadlineMs * 1_000_000)) != nil else { return }
             if let self, await self.isUnauthenticated(id) { sock.close() }
         }
         let budget = ByteBudget()
@@ -664,7 +690,14 @@ public actor Server {
         }
         let conn = Connection(channel: channel, peer: peer, connID: id, role: .responder,
                               onEstablished: { [weak self] in
-                                  Task { await self?.authenticated(id); deadline.cancel() } })
+                                  Task { await self?.authenticated(id); deadline.cancel() } },
+                              // §4.10(f) is "time from accept to a verified `authenticate`"; once
+                              // one is refused and answered, the session is in its drain, which
+                              // §4.2 (PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-4) ends only at the
+                              // initiator's CLOSE, the transport's end or the drain deadline. It
+                              // stays an unauthenticated session for (e). BEFORE (until
+                              // 2026-12-02): (f) closed the socket mid-drain, input unread.
+                              onRefused: { deadline.cancel() })
         register(conn)
         await conn.start()
         await conn.wait()

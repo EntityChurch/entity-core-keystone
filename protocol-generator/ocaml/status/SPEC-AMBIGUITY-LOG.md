@@ -477,3 +477,45 @@ Built against `spec-data/v0.8.3.38` and `v0.8.3.39`; measured by the unit suite 
   `Capability.resolve` falls back to `Store.get_by_hash` (the content store) for chain links,
   granters and signatures, which §6.8's *"that the content store holds it admits it for no
   one"* may reach; not analysed in this port.
+
+## 2026-12-02 — core `-42-A` DRAFT 3 P4 (not yet folded): (g) counts to the end of the first `authenticate`
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED` DRAFT 3
+(protocol `dev` @ `de21f4c`), read against `0.8.4`. Measured first with `tools/a42-probe` at oracle `8f2aefec`: every
+`-42-A` §4 row already held here **except P4-a and P4-b with the `authenticate` and the next frame in one transport
+message**, where the session ended before the `authenticate` was answered (the same at all five M1 peers and at go's
+reference). Cohort write-up: `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.4-to-proposal-post-42-A-draft3.md`.
+
+- **Was:** `Session.recv_message` charged each transport message whole and refused one that would overshoot, and
+  `tls_stubs.c` `count_cb` failed any socket read past the bound. **Now:** a message is refused only once the bound is
+  used up (overshoot at most one message), tls13 reads records whole after the handshake (a `grace` window finishes a
+  message the session began), and `Session.first_frame_within_bound` (checked in `transport.ml`) gives back what
+  lies past the first frame's end.
+- **Tests:** `test/m1_p4.ml` — P4-a, P4-b and the control P4-c ×ecs/tls13/plain at a 16 KiB bound, plus the probe's
+  own shape at 64 KiB. Red before: 12 of 2827; plant (frame-end check always true) turns exactly the 6 P4-c rows red.
+  `run-s2.sh` rc 0: ECF 71/71, selftest 2827/2827 (floor 2805 → 2827), type-registry 54/54, session_kat 56/56,
+  crypto-agility 25/25.
+- **Readings taken:** the carrying message's overhead counts whole; buffering is neither acting nor counting; the
+  drain after a refusal stays bounded by (g).
+
+## 2026-12-02 — core `-42-A` DRAFT 5 (not yet folded): what P4 counts, holds and drains (K-02b-2..4)
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 5, over the DRAFT 3 build above. Of the five obligations: K-02b-2 (count) held already; K-02b-3 (hold) built at
+tls13; K-02b-4 (drain) built; no byte on any other pre-establishment exit and only-the-first-`authenticate` held already.
+
+- **K-02b-2 held.** `Session.first_frame_within_bound`: the count runs through the end of the carrying message
+  (ecs `len16 ‖ AEAD ‖ tag`, plain `len16 ‖ type ‖ body`, tls13 the record counted whole at the socket) less
+  `pending` + `SSL_pending`, the plaintext behind the frame's last byte in it. P4-c passes at go's DRAFT 5 oracle.
+- **K-02b-3 built (tls13).** §3's `len16 ‖ type ‖ body` was read whole, and a §3 message spans records, so the records
+  after the one carrying the `authenticate`'s tail were read before it was decided (and counted with their record
+  overhead). Now `Session.recv_by_record` hands a DATA body over a record at a time; `count_cb`'s `grace` is gone. ecs
+  and plain held already (exact-size socket reads of one message). Test `m1_d5` H, exact unread byte counts.
+- **K-02b-4 built.** The drain read frames under the (g) count and ended at it; and the (f) watchdog, started at
+  accept, cut it at 10 s. Now `Session.drain` lifts the count and discards a message at a time, and the watchdog's
+  deadline becomes `drain_seconds` (30 s, §4.0's declared drain deadline) from the refusal. Test `m1_d5` D, DD.
+- **Reading taken (may go back):** "it ends at the initiator's CLOSE, at the transport's end, or at the drain
+  deadline" read as excluding §4.10(f) once the `authenticate` is decided. The other reading keeps (f) running beside
+  the drain deadline. §4.10(e)'s drop-the-oldest still applies to a draining session (it is not established).
+- **Reading taken (small):** under tls13 the `len16 ‖ type` of a §3 message beginning in the record behind the frame's
+  end is given back with the later frames' bytes.

@@ -61,6 +61,11 @@ module EntityCore.Session
   , recvMsg
   , PlainRead (..)
   , readPlain
+  , pullMsg
+  , pullUnit
+  , plainPeek
+  , plainHeld
+  , plainDiscard
   , sendFrameBytes
   , sendCloseMsg
   , closeSent
@@ -278,15 +283,28 @@ unLen16 b = (fromIntegral (BS.index b 0) `shiftL` 8) .|. fromIntegral (BS.index 
 -- ── a byte stream ────────────────────────────────────────────────────────────
 
 -- | An ordered, reliable byte stream (§4.0). 'stRecv' answers exactly @n@ bytes or
--- 'Nothing' when the stream ended first; 'stSend' writes all of its argument.
+-- 'Nothing' when the stream ended first; 'stSend' writes all of its argument;
+-- 'stHeld' is how many bytes it has received from beneath and not yet handed out
+-- (a stream inside TLS holds the rest of a record; a socket holds nothing).
+-- 'stRecvSome', where the stream receives from beneath in UNITS that are
+-- themselves the binding's transport message for §4.10(g) (@tls13@: a TLS record),
+-- answers up to @n@ bytes, at least one: from what it holds, or else by receiving
+-- exactly ONE more unit — never more ('Nothing' when the stream ended first). A
+-- stream that reads exactly what is asked (a socket) has none.
 data Stream = Stream
   { stRecv :: Int -> IO (Maybe ByteString)
   , stSend :: ByteString -> IO ()
+  , stHeld :: IO Int
+  , stRecvSome :: Maybe (Int -> IO (Maybe ByteString))
   }
 
 -- | §4.10(g): a bound on the bytes received before establishment. Past it the
 -- stream reads as ended, so the session closes with no byte. The budget is a
--- shared cell so the owner can lift it (set it to 'maxBound') once established.
+-- shared cell so the owner can lift it (set it to 'maxBound') once established —
+-- or, for the session's first frame, once the binding's exchange is done: P4
+-- (PROPOSAL-POST-0.8.3.42-A DRAFT 3) counts (g) to the END of the first
+-- authenticate frame, which lies inside a transport message, so the frame is
+-- judged by the responder ('EntityCore.Transport'), never by a cut mid-message.
 limitStream :: IORef Int -> Stream -> Stream
 limitStream budget st = st {stRecv = recv}
   where
@@ -474,18 +492,21 @@ data Channel = Channel
   , cStream :: Stream
   , cWrite :: MVar Bool -- ^ True once this side's CLOSE is sent
   , cBuf :: IORef ByteString
+  , cPartial :: IORef Int
+    -- ^ in the clear, the body bytes of the DATA message 'pullUnit' began and has
+    -- not finished taking ('recvMsg' finishes it first); always 0 under @ecs@
   }
 
 -- | An @ecs@ session's channel.
 newChannel :: Sess -> Stream -> IO Channel
-newChannel s st = Channel (CarrierSess s) st <$> newMVar False <*> newIORef BS.empty
+newChannel s st = Channel (CarrierSess s) st <$> newMVar False <*> newIORef BS.empty <*> newIORef 0
 
 -- | A channel over a byte stream already secured beneath it (@tls13@): the
 -- transport messages travel unsealed.
 newClearChannel :: Stream -> IO Channel
 newClearChannel st = do
   rc <- newIORef False
-  Channel (CarrierClear rc) st <$> newMVar False <*> newIORef BS.empty
+  Channel (CarrierClear rc) st <$> newMVar False <*> newIORef BS.empty <*> newIORef 0
 
 -- | The @ecs@ session under a channel, if that is its binding.
 chanSess :: Channel -> Maybe Sess
@@ -540,25 +561,35 @@ recvMsg ch = case cCarrier ch of
                     | t == msgClose -> MsgClose
                   _ -> MsgBroken
   CarrierClear closedIn -> do
-    -- @len16 ‖ type ‖ body@, 1 ≤ len16 ≤ 65,535, and the malformed rules @ecs@
-    -- has: an unknown type, a CLOSE with a body, anything after CLOSE.
-    ml <- stRecv (cStream ch) 2
-    case ml of
-      Nothing -> pure MsgEnded
-      Just lb -> do
-        let l = unLen16 lb
-        if l < 1
-          then pure MsgBroken
-          else do
-            mpt <- stRecv (cStream ch) l
-            after <- readIORef closedIn
-            case mpt of
-              Nothing -> pure MsgEnded
-              Just _ | after -> pure MsgBroken
-              Just pt
-                | BS.head pt == msgData -> pure (MsgData (BS.drop 1 pt))
-                | BS.head pt == msgClose && BS.length pt == 1 -> writeIORef closedIn True >> pure MsgClose
-                | otherwise -> pure MsgBroken
+    left <- readIORef (cPartial ch)
+    if left > 0
+      then do
+        -- the rest of a DATA message 'pullUnit' began
+        mb <- stRecv (cStream ch) left
+        writeIORef (cPartial ch) 0
+        pure (maybe MsgEnded MsgData mb)
+      else clearMsg closedIn
+  where
+    clearMsg rc = do
+      -- @len16 ‖ type ‖ body@, 1 ≤ len16 ≤ 65,535, and the malformed rules @ecs@
+      -- has: an unknown type, a CLOSE with a body, anything after CLOSE.
+      ml <- stRecv (cStream ch) 2
+      case ml of
+        Nothing -> pure MsgEnded
+        Just lb -> do
+          let l = unLen16 lb
+          if l < 1
+            then pure MsgBroken
+            else do
+              mpt <- stRecv (cStream ch) l
+              after <- readIORef rc
+              case mpt of
+                Nothing -> pure MsgEnded
+                Just _ | after -> pure MsgBroken
+                Just pt
+                  | BS.head pt == msgData -> pure (MsgData (BS.drop 1 pt))
+                  | BS.head pt == msgClose && BS.length pt == 1 -> writeIORef rc True >> pure MsgClose
+                  | otherwise -> pure MsgBroken
 
 -- | What a read of the plaintext frame stream produced.
 data PlainRead
@@ -583,15 +614,84 @@ readPlain ch atBoundary n = loop
           let (a, rest) = BS.splitAt n buf
           writeIORef (cBuf ch) rest
           pure (PlainOk a)
-        else do
-          m <- recvMsg ch
-          case m of
-            MsgData body -> modifyIORef' (cBuf ch) (<> body) >> loop
-            MsgClose
-              | atBoundary && BS.null buf -> pure PlainClosed
-              | otherwise -> pure PlainBroken
-            MsgEnded -> pure PlainEnded
-            MsgBroken -> pure PlainBroken
+        else pullMsg ch atBoundary >>= maybe loop pure
+
+-- | Receive ONE transport message into the frame stream: 'Nothing' when it was
+-- DATA (its body appended), else what ended the read, as 'readPlain' answers it.
+pullMsg :: Channel -> Bool -> IO (Maybe PlainRead)
+pullMsg ch atBoundary = do
+  buf <- readIORef (cBuf ch)
+  m <- recvMsg ch
+  case m of
+    MsgData body -> modifyIORef' (cBuf ch) (<> body) >> pure Nothing
+    MsgClose
+      | atBoundary && BS.null buf -> pure (Just PlainClosed)
+      | otherwise -> pure (Just PlainBroken)
+    MsgEnded -> pure (Just PlainEnded)
+    MsgBroken -> pure (Just PlainBroken)
+
+-- | Receive into the frame stream at most ONE unit of the stream beneath — a
+-- TLS record under @tls13@ — where the stream receives in units
+-- ('stRecvSome'); elsewhere one whole transport message, as 'pullMsg'. A DATA
+-- message may span records: its body is taken as its records arrive, and the
+-- rest is left for 'recvMsg' to finish ('cPartial'). 'Nothing' when something
+-- was taken, else what ended the read, as 'pullMsg' answers it.
+--
+-- PROPOSAL-POST-0.8.3.42-A DRAFT 5 §4.2 (K-02b-3): until the session's first
+-- authenticate is decided the responder "holds no input past the transport
+-- message that carries the authenticate's last byte" — under @tls13@ the record.
+-- Reading the whole @len16 ‖ type ‖ body@ message could take records past it.
+-- BEFORE (until 2026-12-02): the first frame was read a whole clear message at a
+-- time, so over @tls13@ up to ~48 KiB of records past the one carrying the
+-- authenticate's end were read and held before it was decided.
+pullUnit :: Channel -> Bool -> IO (Maybe PlainRead)
+pullUnit ch atBoundary = case (cCarrier ch, stRecvSome (cStream ch)) of
+  (CarrierClear rc, Just some) -> do
+    left <- readIORef (cPartial ch)
+    if left > 0
+      then do
+        mb <- some left
+        case mb of
+          Nothing -> pure (Just PlainEnded)
+          Just b -> do
+            modifyIORef' (cBuf ch) (<> b)
+            writeIORef (cPartial ch) (left - BS.length b)
+            pure Nothing
+      else do
+        buf <- readIORef (cBuf ch)
+        -- the message's @len16 ‖ type@, then its body as it arrives
+        ml <- stRecv (cStream ch) 2
+        case ml of
+          Nothing -> pure (Just PlainEnded)
+          Just lb
+            | unLen16 lb < 1 -> pure (Just PlainBroken)
+            | otherwise -> do
+                mt <- stRecv (cStream ch) 1
+                after <- readIORef rc
+                case BS.unpack <$> mt of
+                  Nothing -> pure (Just PlainEnded)
+                  Just _ | after -> pure (Just PlainBroken)
+                  Just [t]
+                    | t == msgData -> writeIORef (cPartial ch) (unLen16 lb - 1) >> pure Nothing
+                    | t == msgClose && unLen16 lb == 1 -> do
+                        writeIORef rc True
+                        pure (Just (if atBoundary && BS.null buf then PlainClosed else PlainBroken))
+                  _ -> pure (Just PlainBroken)
+  _ -> pullMsg ch atBoundary
+
+-- | Up to @n@ bytes of the frame stream already received, NOT consumed.
+plainPeek :: Channel -> Int -> IO ByteString
+plainPeek ch n = BS.take n <$> readIORef (cBuf ch)
+
+-- | What is received and not yet consumed: the frame stream's bytes, and the
+-- bytes the stream beneath holds that no transport message has taken yet.
+plainHeld :: Channel -> IO (Int, Int)
+plainHeld ch = (,) <$> (BS.length <$> readIORef (cBuf ch)) <*> stHeld (cStream ch)
+
+-- | Drop what the frame stream holds received and unconsumed (a refused
+-- authenticate's drain: PROPOSAL-POST-0.8.3.42-A DRAFT 5 §4.2, it holds nothing).
+plainDiscard :: Channel -> IO ()
+plainDiscard ch = writeIORef (cBuf ch) BS.empty
 
 -- | Write one whole frame (its §1.6 header included) as DATA messages, atomically
 -- with respect to every other frame: seal-and-write of each message happens under

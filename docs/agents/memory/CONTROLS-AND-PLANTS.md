@@ -783,3 +783,28 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   fixture had the same flaw. **Every refusing row in a table breaks exactly one rule and sits beside a control that
   breaks none; then plant each rule separately and name the row that goes red.** **Enforcement point:** per peer —
   go `fold_0839_test.go` A-c now has its own 5-minute root and a control (parent-expiry plant red); no cross-peer gate.
+- **A CONTROL THAT CAN ALSO CARRY A FINDING VOIDS THE ROWS IT GUARDS — split the question it answers from the one
+  it might fail (2026-12-02, `tools/a42-probe` C-g).** P4's rows are discriminating only if the input crosses the
+  responder's (g), and nothing on the wire declares (g), so a control asks it: an `authenticate` whose own end is
+  past 64 KiB must go unanswered. Written first as *"no byte"*, it failed at go's reference, which sends a 19-byte
+  message before ending. That is a real 0.8.4 finding (G1-g), and it switched P4 to "non-discriminating" at exactly
+  the peer that fails P4. **Rule: a control asks only what the rows it guards depend on** (here: *was the
+  `authenticate` answered?*, read through the binding), **and any stricter property of the same input is a row of
+  its own, asked on a second dial.** Corollaries met the same day: a peer that resets the connection while the input
+  is still being written has ended the session unanswered — that is an observation for the row, not an instrument
+  error; and a client that reuses a harness identity may be the peer's own key (`NewPeerClient`'s default is the
+  `conformance` keypair every harness installs), so a probe's client takes a fresh key. **Enforcement point:** the
+  probe's own controls (`C-auth`, `C-401`, `C-nc`, `C-1a`, `C-d`, `C-named` gate `controls_hold`; `C-g` gates only
+  the P4 rows' discrimination).
+- **A ROW THAT REACHES A DEFECT IS NOT A ROW THAT DETECTS IT — a cohort that passes while still carrying the defect is
+  the measurement (2026-12-02, `-42-A` DRAFT 5 P4-b / K-02b-4).** DRAFT 5 rules a refused `authenticate`'s drain off
+  (g), and says P4-b's input now outruns (g) by more than one message *"so P4-b reaches it"*. Measured on go's oracle at
+  `7e2b394`: **P4-b passed at go-gen and ocaml, ecs and tls13, while both still ended the drain at (g)** (go-gen's reader
+  limit ≈131 KiB against 194 KiB of input). On loopback the `401` is already in the initiator's buffer when the early close
+  lands, so the defect the row is cited for is invisible to it. Then the peers' own tests found the drain broken at
+  **all five** (sizes caps, frame reads, the (f) timer cutting it) — none of it visible to any row. Same day, haskell's
+  suite: `readFrameW`'s timeout was swallowed as `GotEof`, so a "no byte" assertion passed against a peer that never
+  closes. **Rule: before citing a row as the evidence for a rule, find a seat (or a plant) that breaks the rule and
+  watch the row go red.** A row whose teeth were never shown is a coverage claim, not a check. **Enforcement point:**
+  the plant step of every build (`plant.py` for the contract suite; per-peer plants named in each `-42-A` commit), and
+  a "no byte" assertion is only written as *socket became readable → EOF*, never as *read timed out*.

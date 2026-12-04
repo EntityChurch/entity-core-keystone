@@ -275,7 +275,17 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        Z6's listing window and mode set, G14's dial bound), each planted red.
 #        Re-derived in place, not added: TestDraft2ZeroGrantToken (Z-h: ZERO_HASH
 #        establishes), TestSessFirstFramePreAdmissionRefusal (G1: no byte).
-FLOOR="${GO_TEST_FLOOR:-421}"
+#  426 = PROPOSAL-POST-0.8.3.42-A DRAFT 3 P4 (2026-12-02): + three in p4_pipelined_bound_test.go
+#        (what is pipelined behind an `authenticate` is judged after it; the two pipelined
+#        rows red on the code before, the no-byte control planted red) and + two in
+#        internal/session/input_through_test.go (InputThrough, PipelineSlack).
+#  431 = PROPOSAL-POST-0.8.3.42-A DRAFT 5 (2026-12-02): + four in p4_draft5_test.go (P4-c's
+#        count through the carrying message, K-02b-2; the drain not ended by (g) and bounded
+#        by the drain deadline, not (f), K-02b-4 — each red before, and planted; only the
+#        first authenticate answered, a pin) and + TestP4HoldsNothingPastTheCarryingMessage
+#        (input_through_test.go, K-02b-3, red before). Inverted in place, not added:
+#        TestP4InputThroughCountsToTheDeliveredByte → …CountsToTheMessageEnd.
+FLOOR="${GO_TEST_FLOOR:-431}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

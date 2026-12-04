@@ -609,7 +609,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   report field `check_set_digest`** (`sha256:675233b1…` at go `8f2aefec`) is a third measure. (3) go's per-pass values
   in its packets hash the *declaring source plus its helpers*. And the one we PUBLISH as the anchor is none of the
   three: `core_executed_check_set_digest`, which `tools/check-set-gate.py` computes as sha256 over the sorted
-  `category/name` list of a report's executed checks (`3b589ba1…` at the same oracle). *This entry used to say two.*
+  `category/name` list of a report's executed checks (the then-current `3b589ba1…` at that oracle, 2026-12-01). *This entry used to say two.*
   **The second occurrence, 2026-12-01:** a drafted A-01b-1 packet named the JSON field `675233b1…` as the executed
   set, and the session's report the day before cited the same field for `934d066e`. Caught only because the pin edit
   needed the gate's value and the two did not match. **Mechanism:** one name for four measures, and the JSON field is

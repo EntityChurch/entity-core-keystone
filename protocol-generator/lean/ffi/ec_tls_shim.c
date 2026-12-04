@@ -42,7 +42,9 @@
 
 #define EC_TLS_CLIENT 1
 #define EC_TLS_SERVER 2
-#define RAW_CHUNK 32768
+/* The largest record length OpenSSL accepts on its 5-byte header (SSL3_RT_MAX_ENCRYPTED_LENGTH,
+ * 2^14 + 2048); a longer one is handed over header-only, and OpenSSL refuses it itself. */
+#define MAX_RECORD (16384 + 2048)
 
 typedef struct {
     SSL_CTX *ctx;
@@ -116,6 +118,42 @@ static int send_all(int fd, const uint8_t *p, size_t n) {
         off += (size_t)r;
     }
     return 0;
+}
+
+/* Exactly n bytes from the socket; -1 when the stream ended or failed first. */
+static int recv_full(int fd, uint8_t *p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = recv(fd, p + off, n - off, 0);
+        if (r <= 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+/* ONE TLS record from the socket into rbio, and not a byte past it: its 5-byte header, then
+ * exactly the length the header declares. PROPOSAL-POST-0.8.3.42-A DRAFT 5, §4.2 (K-02b-3):
+ * until the first `authenticate` is decided the responder "holds no input past the transport
+ * message that carries the `authenticate`'s last byte", and on tls13 that message is the TLS
+ * record; a socket read that runs past the record is holding, whatever the count subtracts
+ * afterwards. OpenSSL itself reads one record at a time from rbio (no read-ahead), so a record
+ * pulled here is all it can consume. BEFORE (until 2026-12-02): recv of up to 32 KiB at a time,
+ * the tail of the chunk sitting in rbio past the record. `first_tls`: the server's first byte
+ * must open a handshake record (anything else is not TLS: the session ends with no byte).
+ * 1 = pulled, 0 = the stream ended or failed, -1 = not TLS. */
+static int pull_record(ec_tls *h, int first_tls) {
+    uint8_t rec[5 + MAX_RECORD];
+    if (recv_full(h->fd, rec, 1) != 0) return 0;
+    if (first_tls && rec[0] != 0x16) return -1;
+    if (recv_full(h->fd, rec + 1, 4) != 0) return 0;
+    size_t len = ((size_t)rec[3] << 8) | (size_t)rec[4];
+    if (len > MAX_RECORD) len = 0;                        /* header only: OpenSSL refuses it */
+    else if (len > 0 && recv_full(h->fd, rec + 5, len) != 0) return 0;
+    pthread_mutex_lock(&h->mu);
+    h->raw_in += (uint64_t)(5 + len);
+    int bw = BIO_write(h->rbio, rec, (int)(5 + len));
+    pthread_mutex_unlock(&h->mu);
+    return bw == (int)(5 + len) ? 1 : 0;
 }
 
 /* Take everything OpenSSL queued for the wire (call under `mu`). Returns a malloc'd buffer
@@ -233,8 +271,7 @@ LEAN_EXPORT lean_obj_res ec_lean_tls_handshake(uint32_t fd, uint32_t role, b_lea
     const char *ap = lean_string_cstr(alpn);
     size_t aplen = strlen(ap);
     SSL_SESSION *sess = NULL;
-    uint8_t *raw = (uint8_t *)malloc(RAW_CHUNK);
-    int ok = raw != NULL;
+    int ok = 1;
 
     if (ok) ok = (h->ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method())) != NULL;
     if (ok) ok = SSL_CTX_set_min_proto_version(h->ctx, TLS1_3_VERSION) == 1;
@@ -320,19 +357,18 @@ LEAN_EXPORT lean_obj_res ec_lean_tls_handshake(uint32_t fd, uint32_t role, b_lea
     int first = 1;
     while (ok) {
         int r = SSL_do_handshake(h->ssl);
+        /* §4.10 (g) counts what the handshake consumed, not a recv chunk's tail: application
+         * data pipelined behind the client's Finished waits in rbio, counted when it is read */
+        if (limit && h->raw_in - (uint64_t)BIO_ctrl_pending(h->rbio) > limit) { ok = 0; break; }
         if (flush_locked_then_send(h) != 0) { ok = 0; break; }
         if (r == 1) break;
         int e = SSL_get_error(h->ssl, r);
         if (e != SSL_ERROR_WANT_READ) { ok = 0; break; }
-        ssize_t n = recv(h->fd, raw, RAW_CHUNK, 0);
-        if (n <= 0) { ok = 0; break; }
-        if (server && first && raw[0] != 0x16) { ok = 0; break; }  /* not TLS: no byte */
+        /* one record, never past it (K-02b-3): data the initiator pipelined behind its
+         * Finished stays in the socket until the session reads it */
+        if (pull_record(h, server && first) != 1) { ok = 0; break; }   /* not TLS: no byte */
         first = 0;
-        h->raw_in += (uint64_t)n;
-        if (limit && h->raw_in > limit) { ok = 0; break; }
-        if (BIO_write(h->rbio, raw, (int)n) != (int)n) { ok = 0; break; }
     }
-    free(raw);
     if (sess) SSL_SESSION_free(sess);
     ERR_clear_error();
     if (!ok) { ec_tls_free(h); return lean_io_result_mk_ok(lean_box(0)); }
@@ -432,6 +468,33 @@ LEAN_EXPORT lean_obj_res ec_lean_tls_raw_in(b_lean_obj_arg o, lean_obj_arg w) {
     return lean_io_result_mk_ok(lean_box_uint64(n));
 }
 
+/* tlsUnconsumed : Tls -> IO UInt64 — of raw_in, what has not reached the reader yet: raw
+ * bytes OpenSSL has not pulled (none since DRAFT 5: the socket is read one record at a time and
+ * OpenSSL takes a whole record), decrypted
+ * bytes it holds, and decrypted bytes in pbuf. Reader thread only (pbuf). ENTITY-CORE-
+ * PROTOCOL.md §4.10 (g) counts to the end of the first authenticate, never past it. */
+LEAN_EXPORT lean_obj_res ec_lean_tls_unconsumed(b_lean_obj_arg o, lean_obj_arg w) {
+    (void)w;
+    ec_tls *h = unwrap(o);
+    pthread_mutex_lock(&h->mu);
+    uint64_t n = (uint64_t)BIO_ctrl_pending(h->rbio) + (uint64_t)SSL_pending(h->ssl) + (uint64_t)h->plen;
+    pthread_mutex_unlock(&h->mu);
+    return lean_io_result_mk_ok(lean_box_uint64(n));
+}
+
+/* tlsHeldRaw : Tls -> IO UInt64 — TEST-ONLY: raw bytes received from the socket that the
+ * stack has not yet opened (what sits in rbio). PROPOSAL-POST-0.8.3.42-A DRAFT 5 (K-02b-3):
+ * before the first authenticate is decided this is 0, because nothing is read past the
+ * record carrying its last byte. */
+LEAN_EXPORT lean_obj_res ec_lean_tls_held_raw(b_lean_obj_arg o, lean_obj_arg w) {
+    (void)w;
+    ec_tls *h = unwrap(o);
+    pthread_mutex_lock(&h->mu);
+    uint64_t n = (uint64_t)BIO_ctrl_pending(h->rbio);
+    pthread_mutex_unlock(&h->mu);
+    return lean_io_result_mk_ok(lean_box_uint64(n));
+}
+
 /* ── the application data stream ───────────────────────────────────────────── */
 
 /* tlsWrite : Tls -> bytes -> IO Bool. Sealed, drained and sent as ONE step under `wmu`. */
@@ -486,14 +549,7 @@ static int read_some(ec_tls *h) {
             return 1;
         }
         if (e != SSL_ERROR_WANT_READ) return 0;   /* close_notify, an alert, a failure */
-        uint8_t raw[RAW_CHUNK];
-        ssize_t n = recv(h->fd, raw, sizeof raw, 0);
-        if (n <= 0) return 0;
-        pthread_mutex_lock(&h->mu);
-        h->raw_in += (uint64_t)n;
-        int bw = BIO_write(h->rbio, raw, (int)n);
-        pthread_mutex_unlock(&h->mu);
-        if (bw != (int)n) return 0;
+        if (pull_record(h, 0) != 1) return 0;     /* one record, never past it (K-02b-3) */
     }
 }
 

@@ -12,6 +12,7 @@ module WireHarness
   , mkWConn
   , wSock
   , wBinding
+  , wChan
   , wFirst
   , withListeningPeer
   , withConn
@@ -32,6 +33,7 @@ module WireHarness
   , wireHandshakeAs
   , authFrameAs
   , authFrameAsWith
+  , authFrameOn
   , helloAs
   , peerOwner
   , execFrame
@@ -231,7 +233,12 @@ authFrameAs cl h rid = authFrameAsWith cl h rid []
 -- | 'authFrameAs' with @extra@ members in the authenticate params, which the session
 -- proof then covers (its @declarations@ is their hash).
 authFrameAsWith :: Identity -> BS.ByteString -> Text -> [(Value, Value)] -> BS.ByteString
-authFrameAsWith cl h rid extra =
+authFrameAsWith = authFrameOn "ecs"
+
+-- | 'authFrameAsWith' on the binding named @channel@ (the session proof's
+-- @channel@, §4.6): @ecs@, @tls13@ or @plain@.
+authFrameOn :: Text -> Identity -> BS.ByteString -> Text -> [(Value, Value)] -> BS.ByteString
+authFrameOn channel cl h rid extra =
   let auth =
         makeEntity
           "system/protocol/connect/authenticate"
@@ -248,7 +255,7 @@ authFrameAsWith cl h rid extra =
       proof =
         makeEntity
           "system/protocol/connect/session-proof"
-          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText (idPeerId cl)), (VText "binding", VBytes h), (VText "channel", VText "ecs"), (VText "declarations", VBytes (entHash auth))])
+          (VMap [(VText "role", VText "initiator"), (VText "peer_id", VText (idPeerId cl)), (VText "binding", VBytes h), (VText "channel", VText channel), (VText "declarations", VBytes (entHash auth))])
       sg = signEntity cl proof
       exec = makeConnectExecute rid "authenticate" auth
    in encode (envelopeToCbor (Envelope exec [(idIdentityHash cl, idPeerEntity cl), (entHash proof, proof), (entHash sg, sg)]))

@@ -813,6 +813,12 @@ let () =
   (* 2026-12-01: the release drafts -41-A DRAFT 6, -41-B DRAFT 9, -41-C DRAFT 7, the rows
      the candidate oracle does not drive (test/m1_d41.ml). *)
   M1_d41.d41 ~check;
+  (* PROPOSAL-POST-0.8.3.42-A DRAFT 3 P4 (2026-12-02): what is pipelined behind an
+     authenticate is judged after it, at every binding (test/m1_p4.ml). *)
+  M1_p4.p4 ~check;
+  (* PROPOSAL-POST-0.8.3.42-A DRAFT 5 (2026-12-02): K-02b-3's hold, K-02b-4's drain and
+     §4.2's only-the-first-authenticate, at every binding (test/m1_d5.ml). *)
+  M1_d5.d5 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1049,6 +1055,12 @@ let () =
        two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
        that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
        m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     2857 = 2827 + 30 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 5: K-02b-3's hold,
+     K-02b-4's drain and only the first authenticate answered, at ecs, tls13, plain,
+     test/m1_d5.ml: H 6, D 12, DD 6, F5 6; 10 red before, F5 held already).
+     2827 = 2805 + 22 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 3 P4: what is pipelined
+     behind an authenticate is judged after it, test/m1_p4.ml: P4-a/P4-b 4 and P4-c 2 at each
+     of ecs, tls13, plain, and P4-a/P4-b 4 at ecs under 64 KiB; 12 red on the old count).
      2805 = 2804 + 1 (2026-12-02, 0.8.4 §4.10(i) / -41-B DRAFT 11: a resolver that does not
      answer is inside the dial's one bound, test/m1_d41.ml g14; plant P-G14R red on it).
      2804 = 2802 + 2 (2026-12-01, -41-B G14 DRAFT 10 driven at the transport: the silent and the
@@ -1061,7 +1073,7 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2805 in
+  let floor = 2857 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

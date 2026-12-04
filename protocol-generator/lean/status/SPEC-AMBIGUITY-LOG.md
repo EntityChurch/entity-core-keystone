@@ -501,3 +501,45 @@ Built against `spec-data/v0.8.3.41` (which carries `.40`). **`.40`:** `once` del
 
 ### A-LEAN-41-1 — what a handshake whose replaced-token marker cannot be written leaves behind → **NOTE (built: nothing; the fresh record is unbound)**
 `.41` §4.2: recording the fresh token revokes the earlier ones *"in the same step"*. -K K3 says a failed RECORD write fails the mint and delivers nothing; nothing says what a failed MARKER write does to a record already written. Until 2026-11-29 lean wrote the record, then the marker, and on a failed marker returned `500`/`507` with the fresh record still bound: a recorded, undelivered, live token beside the one it should have replaced, the two-live-tokens state B1 exists to prevent. Reordering (marker first) is worse: a failed record then revokes the remote's working token as a side effect of a refused operation (selftest KD-K4 caught that). **Built:** record, then marker; on a failed marker, unbind the fresh record (dropping a record only narrows) and refuse. KD-B1 rows; PLANT B1-R. **The reading is ours.** A store with transactions does both or neither natively; the text could say which outcome a failure must leave.
+
+## 2026-12-02 — core `-42-A` DRAFT 3 P4 (not yet folded): (g) counts to the end of the first `authenticate`
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED` DRAFT 3
+(protocol `dev` @ `de21f4c`), read against `0.8.4`. Measured first with `tools/a42-probe` at oracle `8f2aefec`: every
+`-42-A` §4 row already held here **except P4-a and P4-b with the `authenticate` and the next frame in one transport
+message**, where the session ended before the `authenticate` was answered (the same at all five M1 peers and at go's
+reference). Cohort write-up: `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.4-to-proposal-post-42-A-draft3.md`.
+
+- **Was:** `preEstablish` compared `bytesIn` after the first frame, and `bytesIn` covers the whole transport message
+  (on tls13 the whole recv chunk) carrying the frame's tail. **Now:** `SessionIO.bytesInToHere` subtracts the
+  frame-stream bytes past the read point and what the TLS stack holds unread (`ec_lean_tls_unconsumed`); `readFrame`
+  takes a `bound` and drops a first frame whose declared end passes it on its 4-byte header. The tls13 handshake check
+  is now `raw_in - BIO_ctrl_pending(rbio) > limit`, so data pipelined behind the client's Finished is not handshake input.
+- **Tests:** `Selftest.lean` `p4Cases`, 16 rows (P4-a, P4-b, control ×ecs/tls13/plain). Red before: 9 fail of 2468.
+  `run-s2.sh` exit 0: vectors 71/71, selftest 2468 · 0 fail (floor 2452 → 2468), proofs 76 graded (none touches this code).
+- **Readings taken:** the carrying message's overhead counts whole, only frame-stream bytes past the end are given
+  back; on tls13 application data arriving with the client's Finished is not the binding's exchange.
+
+## 2026-12-02 — core `-42-A` DRAFT 5 (not yet folded): what (g) counts, what the responder holds, what ends the drain
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 5 (§2's §4.2 bullet and §4.10(g) edit), on the DRAFT 3 build above.
+
+- **K-02b-2 (count): held already.** `SessionIO.bytesInToHere` counts the carrying message whole (ecs: len16, AEAD,
+  tag; tls13: the record's header, inner type and tag) less the plaintext past the frame end. P4-c measured passing by
+  go's DRAFT 5 oracle before this build; the tls13 path's reads changed (below), so it needs re-measuring.
+- **K-02b-3 (hold): fixed on tls13; held on ecs and plain** (exact-size socket reads, one message at a time).
+  **Was:** the TLS shim `recv`'d up to 32 KiB per read (records past the authenticate's sat in `rbio`), and
+  `pullMessage` read the binding's inner `len16 ‖ type ‖ body` message whole (up to 64 KiB, four records) — the count
+  subtracted both. **Now:** `ec_tls_shim.c` `pull_record` reads one record (header, then exactly its length), in the
+  handshake and after it; under `readFrame`'s `bound` `pullMessage` takes a `want` and reads a tls13 `DATA` body only as
+  far as the frame needs (`SessionIO.msgLeft`). Tests: `d5Cases` K-02b-3 rows (plants H1, H2).
+- **K-02b-4 (drain): fixed.** **Was:** frame reads (a frame up to §4.10(a) buffered whole) under the §4.10(f)
+  watchdog, so the authenticate deadline ended the drain. **Now:** `drainUntilClosed` discards whole transport messages
+  without parsing frames; the watchdog is re-armed at the refusal to `drainDeadlineMs` (30 s). Never ended by (g).
+- **Obligations 4 and 5: held already** (every pre-establishment exit is `.dropped` → `closeFd`, no CLOSE, no
+  close_notify; `preEstablish` reads exactly one frame). Tests: `d5Cases` obligation-5 rows.
+- **Readings taken:** (1) tls13's transport message is the TLS record, not the binding's inner message. (2) In the
+  carrying record, lean subtracts every plaintext byte past the frame end, including a later inner message's 3-byte
+  header (or a whole `CLOSE` message), which are not "bytes of later frames"; DRAFT 5 read literally counts them.
+  (3) A refused session keeps its §4.10(e) slot through its drain (now up to 30 s, was up to (f)).

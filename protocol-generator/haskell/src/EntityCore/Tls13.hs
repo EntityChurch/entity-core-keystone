@@ -296,8 +296,23 @@ tlsStream ctx = do
                 case r of
                   Right chunk | not (BS.null chunk) -> writeIORef buf (b <> chunk) >> go
                   _ -> pure Nothing
+      -- up to n bytes: what is held, or else ONE more record ('TLS.recvData'
+      -- answers one record's application data; tls-2.4.3 Core.hs recvData13, read)
+      some n = do
+        b <- readIORef buf
+        if not (BS.null b)
+          then do
+            let (a, rest) = BS.splitAt n b
+            writeIORef buf rest
+            pure (Just a)
+          else do
+            r <- try (TLS.recvData ctx) :: IO (Either SomeException ByteString)
+            case r of
+              Right chunk | not (BS.null chunk) -> writeIORef buf chunk >> some n
+              _ -> pure Nothing
       snd' bs = void (try (TLS.sendData ctx (BL.fromStrict bs)) :: IO (Either SomeException ()))
-  pure (S.Stream rcv snd')
+  -- held: the rest of the last record, received and not yet handed out
+  pure (S.Stream rcv snd' (BS.length <$> readIORef buf) (Just some))
 
 -- | TLS close_notify, sent after this side has sent and received CLOSE. Bounded:
 -- the package's client 'TLS.bye' may wait one RTT for a NewSessionTicket.

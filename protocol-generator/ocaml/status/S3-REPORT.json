@@ -1,0 +1,13 @@
+{
+  "peer": "ocaml",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 31,
+  "oracle_commit": "7e2b3945ccda75ed9327b94a951803bcf862628d",
+  "tree_digest": "6e2be0419f053470bb6f37bea78e9892e0e353c115765a2ab3653f3140d6bf91",
+  "taken_at": "2026-12-02T21:13:58Z",
+  "log_tail": [
+    "selftest: all 2857 uncovered-range checks PASS"
+  ]
+}

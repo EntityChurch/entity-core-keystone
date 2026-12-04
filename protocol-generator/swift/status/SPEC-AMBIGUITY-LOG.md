@@ -518,3 +518,54 @@ DRAFT 5, built ahead of its fold. Tests: `SignatureKeepTests` (11), PT RR3 (inve
 - **Reuse path:** none — every handshake mints fresh (`mintGrant`), so there is no cached token to gate on its record.
 
 **Test-suite consequence (recorded, not a spec question):** 144 pre-existing tests signed local-rooted tokens in-process and presented them. Under K2 each is "a root signed outside any operation of the peer", so the fixtures now record what they sign (`Peer.recordOffProtocolRoots`, through `dispatchRecorded` / `dispatchEstablished` / `PeerBox` for the socket fixtures); the -K rows never take that road.
+
+## 2026-12-02 — core `-42-A` DRAFT 3 P4 (not yet folded): (g) counts to the end of the first `authenticate`
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED` DRAFT 3
+(protocol `dev` @ `de21f4c`), read against `0.8.4`. Measured first with `tools/a42-probe` at oracle `8f2aefec`: every
+`-42-A` §4 row already held here **except P4-a and P4-b with the `authenticate` and the next frame in one transport
+message**, where the session ended before the `authenticate` was answered (the same at all five M1 peers and at go's
+reference). Cohort write-up: `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.4-to-proposal-post-42-A-draft3.md`.
+
+- **Was:** `SessionChannel.readMessage` charged each transport message whole before reading it, and
+  `TLSStream.readExact` charged each raw 16 KiB read. **Now:** a message's length prefix is charged before it is read,
+  its body read uncounted and settled by `judgeFirstFrame`, which charges the message less the content past the first
+  frame's end and then disarms the budget. `TLSStream` reads records whole and keeps a ledger
+  (`inputCount(throughPlain:)`).
+- **Tests:** `PipelinedAuthenticateTests` — `testPAAccepted…`, `testPBRefused…`, controls `testPCAnAuthenticateEnding…`
+  and `testPDAFirstFrameThatIsNot…`, each ×ecs/plain/tls13. Red before: 18 failures. `run-s2.sh` 622 XCTest · 0
+  failures (floor 618); `run-s3.sh` 12/12.
+- **Readings taken:** the carrying message's framing counts whole; **the drain after a refusal is not bounded by (g)**
+  ("nothing past it counts" read literally), only by the drain deadline — go and ocaml read it the other way.
+
+## 2026-12-02 — core `-42-A` DRAFT 5 (not yet folded): what is counted, held and drained
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-…` DRAFT 5, §4.2's bullet and §4.10(g), on top of the DRAFT 3 build above.
+
+- **K-02b-2 (count): held already.** `judgeFirstFrame` counts the carrying message whole (ecs: len16, AEAD, tag; plain:
+  len16, type, body; tls13: the record via `TLSStream.inputCount(throughPlain:)`) less the content past the first
+  frame's end. Go's DRAFT 5 oracle drives P4-c (ecs and tls13) and it passes.
+- **K-02b-3 (hold): fixed on tls13; ecs and plain held.** `ecs`/`plain` read each `len16` message exactly off an
+  unbuffered socket and `readFrame` stops at the message completing the frame. `tls13` read the whole `len16` message,
+  which spans up to five records. Now `SessionChannel.readCountedTLSMessage` reads it a record's plaintext at a time
+  (`TLSStream.readSome`) while counting and leaves the rest of the message on the socket (`dataRemaining`) until the
+  next `readFrame`, after the decision. `HoldAndDrainTests.testH1…`.
+- **K-02b-4 (drain): fixed.** (g) already stopped at the first frame's end, but the drain read FRAMES: it held each one
+  whole, and ended with input unread at a prefix past §4.10(a) and at the first undecodable frame. Also §4.10(f)'s
+  timer closed the socket mid-drain. Now `SessionChannel.drain()` discards transport messages until CLOSE/EOF (the
+  drain deadline ends it from outside), and a refusal cancels (f) (`Connection.onRefused`). `testD1…`, `testD2…`.
+- **Obligation 4 (no byte on other pre-establishment exits): held already.** `testO4…` pins (f), a transport error
+  and a mid-frame end; PC/PD pin (g) and a non-`authenticate` first frame.
+- **Only the first `authenticate` is answered: held already** (two layers); `testO5…` pins it.
+
+**Readings taken (each could go back to arch):**
+1. *"the transport message that carries the `authenticate`'s last byte, which it reads whole, as its binding
+   requires"* — for `tls13` TLS13 §3 calls `len16 ‖ message` the transport message, and it can span records, but the
+   unit the binding reads whole is the TLS record. Read: **the record** (the stricter reading, and the only one under
+   which the bound is one message under every binding, as §1 argues). Under the other reading the DRAFT 3 build held.
+2. **§4.10(f) against the drain.** (f) is *"time from accept to a verified `authenticate`"*, past which the session
+   closes with no byte; DRAFT 5 says the drain ends only at the initiator's CLOSE, the transport's end or the drain
+   deadline. Read: a refused-and-answered `authenticate` stops (f)'s clock. **(e)** still counts a draining session and
+   may drop it as the oldest — a fourth end the list does not name; kept, since a drain otherwise escapes (e).
+3. **A CLOSE received before establishment** is answered with our CLOSE (§4.0 *Close*), a byte. §4.2's *"no byte"*
+   names frames; a CLOSE is a transport message, not a frame. Unchanged.

@@ -483,3 +483,56 @@ first run, before any change, was 964 · 497 P · 335 W · **4 F** · 128 S. The
   the one rule. That is a source read, not a measurement.
 - **-L changed no code here.** `tree:put` binds only the entity its params carry, and this peer has no content-store,
   sync or fetch road that follows a hash. That is a source read.
+
+## 2026-12-02 — core `-42-A` DRAFT 3 P4 (not yet folded): (g) counts to the end of the first `authenticate`
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED` DRAFT 3
+(protocol `dev` @ `de21f4c`), read against `0.8.4`. Measured first with `tools/a42-probe` at oracle `8f2aefec`: every
+`-42-A` §4 row already held here **except P4-a and P4-b with the `authenticate` and the next frame in one transport
+message**, where the session ended before the `authenticate` was answered (the same at all five M1 peers and at go's
+reference). Cohort write-up: `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.4-to-proposal-post-42-A-draft3.md`.
+
+- **Was:** each binding's reader cut reads at 64 KiB (`internal/session`), so the message carrying the `authenticate`'s
+  tail could not be read whole. **Now:** after the exchange, reads may run one transport message past the bound
+  (`PipelineSlack`); `Channel.InputThrough()` counts through the first frame's last byte, and `preEstablishment`
+  (`peer/transport.go`) judges (g) on it before anything acts on the frame. tls13 walks the cleartext record headers.
+- **Tests:** `TestP4PipelinedPastBoundAccepted`, `TestP4PipelinedPastBoundRefused`, `TestP4AuthenticatePastBoundNoByte`
+  (each ×ecs/tls13/plain), `TestP4InputThroughCountsToTheDeliveredByte`, `TestP4ReadsRunOneMessagePastTheBound`. Red
+  before on all three bindings; plants: cut-at-the-bound (pipelined red) and no frame-end check (control red).
+  `run-s2.sh` 426 · 0 failed · 0 skipped (floor 421 → 426); `run-s3.sh` green.
+- **Readings taken:** the count stops at the frame's last body byte (the ecs tag and what follows are not counted;
+  exact on ecs and plain, tls13 can count short by a sender's record padding); the drain after a refusal stays bounded
+  by (g) plus one message; the count applies to whatever the first frame is.
+
+## 2026-12-02 — core `-42-A` DRAFT 5 (not yet folded): what P4 counts, holds and drains
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 5, over the DRAFT 3 build above. go's DRAFT 5 oracle had P4-c failing here on ecs (1616 bytes sent: the 200) and
+tls13; every other `session_layer` row passed.
+
+- **K-02b-2 (count) — fixed.** `InputThrough()` counts through the END of the transport message carrying the delivered
+  byte, less its bytes not yet delivered: ecs `c.r.n − len(rbuf)` (the 16-byte tag counted), plain the same (no
+  trailer), tls13 `lc.n − bufio.Buffered()` — the record's header, inner type, padding and tag counted, its later
+  plaintext not. The DRAFT 3 record ledger (plaintext taken as `len − 17`) is gone; padding is now exact.
+  Test `TestP4cMessageEndPastG` (ecs, tls13; last byte at 65,534, message ending 65,550 / 65,551 → no byte; control
+  64 bytes inside → 200), red before; `TestP4InputThroughCountsToTheMessageEnd` inverted in place.
+- **K-02b-3 (hold) — fixed.** ecs and plain: the `countingReader` reads the socket directly while bounded (a bufio
+  is created only once the bound is lifted); before, a 64 KiB bufio read ahead from the first byte. tls13: `limitConn`
+  caps every bounded read at the current record's end (crypto/tls reads "at least" a record and fills what the socket
+  has), and `TLSConn.Read` delivers a DATA body as its records arrive instead of reading the whole in-TLS message, so a
+  message spanning records pulls in none behind the one carrying the tail. Test
+  `TestP4HoldsNothingPastTheCarryingMessage`, red before on all three bindings.
+- **K-02b-4 (drain) — fixed.** `drainAndClose` stops the (f) timer, sets the read deadline to `DrainDeadline` (30 s),
+  lifts (g) and skips each frame by its declared length (no buffering, no `MaxFrame` cap). Before: ErrBound ended it at
+  (g) + `PipelineSlack` with input unread (a reset), and (f) bounded it. Tests `TestP4DrainIsNotEndedByG`,
+  `TestP4DrainIsBoundedByTheDrainDeadline`, red before, each planted.
+- **No byte on other pre-establishment exits — held.** Every exit before establishment closes the socket only
+  (`closeIO`/`raw.Close`; tls13 sends close_notify only after both CLOSEs). The only CLOSE is the refusal's.
+- **Only the first `authenticate` answered — held.** Pinned by `TestP4OnlyTheFirstAuthenticateIsAnswered`.
+- **Readings taken (routed, not settled here):** (1) tls13: plaintext after the `authenticate`'s last byte in its
+  record that is the NEXT in-TLS message's `len16 ‖ type` header (or a CLOSE) is subtracted with the later frames'
+  bytes. The other reading counts it as framing (≤ 3 bytes). (2) A draining session still counts against §4.10(e), so
+  it can be closed as the oldest unauthenticated session. We read that as "the transport's end". (3) crypto/tls can
+  still send a TLS alert on a malformed record before establishment. That is a binding-layer byte, not a CLOSE or a
+  frame, and it is left alone.
+- `run-s2.sh` 431 · 0 failed · 0 skipped (floor 426 → 431).

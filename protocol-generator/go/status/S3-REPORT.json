@@ -1,0 +1,15 @@
+{
+  "peer": "go",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 31,
+  "oracle_commit": "7e2b3945ccda75ed9327b94a951803bcf862628d",
+  "tree_digest": "6e6ea7be1b4eb432d54d13e5edd8adbf0a43ccc6db3a5bf3144ffcf0272e300e",
+  "taken_at": "2026-12-02T21:13:25Z",
+  "log_tail": [
+    "dial-probe: ok channel=ecs responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes",
+    "dial-probe: ok channel=tls13 responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes",
+    "dial-probe: ok channel=plain responder=2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg status=200 signed=yes"
+  ]
+}

@@ -636,3 +636,54 @@ Built from the spec text, with go's two commits as the reference for what change
 - **-L (`.35`) changed no code here — a source read, not a census.** `tree:put` binds only the entity its params
   carry, and a remote `keep` already answers only for the entity bound at a path the caller may `get` (X-2,
   `remoteKeep`). No other road found that follows a request-named hash.
+
+## 2026-12-02 — core `-42-A` DRAFT 3 P4 (not yet folded): (g) counts to the end of the first `authenticate`
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED` DRAFT 3
+(protocol `dev` @ `de21f4c`), read against `0.8.4`. Measured first with `tools/a42-probe` at oracle `8f2aefec`: every
+`-42-A` §4 row already held here **except P4-a and P4-b with the `authenticate` and the next frame in one transport
+message**, where the session ended before the `authenticate` was answered (the same at all five M1 peers and at go's
+reference). Cohort write-up: `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.4-to-proposal-post-42-A-draft3.md`.
+
+- **Was:** `limitStream` (`Session.hs`) and `Tls.tlsServerCounted` hard-cut any raw read that would pass the bound,
+  through the first frame. **Now:** `readFirstFrame` (`Transport.hs`) lifts the cut after the exchange, keeps counting,
+  and judges (g) when the frame is complete as everything received minus what lies past its end (`Stream`'s new
+  `stHeld`, the TLS record's unread bytes, ecs's 16-byte tag). At most one message is read past the bound.
+- **Tests:** `test/PipelinedAuthSpec.hs` — P4-a, P4-b and the control P4-g, each ×ecs/tls13/plain. Red before
+  (6 failures: P4-a, P4-b ×3); plant (no bound on the first frame) turns P4-g red ×3. `run-s2.sh` 1156 examples ·
+  0 failures · 0 pending (floor 1147).
+- **Readings taken:** ecs counts to the frame's last byte; tls13 counts record overhead at the socket (high by a few
+  dozen bytes, never low); the count applies to whatever the first frame is.
+- **Also fixed here, not P4:** `test/Smoke.hs` (`run-s3.sh`) was 11/24 since `938afd6f`: it renewed and kept
+  presenting authenticate's token, which `.38` -P revokes. It now adopts renew's grant: 25/25.
+
+## 2026-12-02 — core `-42-A` DRAFT 5 (not yet folded): what P4 counts, holds and drains
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 5, §2's §4.2 bullet and §4.10(g) edit, over the DRAFT 3 build above. Go's DRAFT 5 oracle had P4-c failing here
+on `ecs` (the peer answered 200) and passing on `tls13`.
+
+- **K-02b-2 (count) — fixed.** `readFirstFrame` (`Transport.hs`) no longer subtracts ecs's 16-byte tag
+  (`Session.chanTrailer`, removed): (g) counts through the end of the message carrying the frame's last byte, less
+  what lies past the frame end. tls13 already counted that way (the whole record at the socket, less the plaintext past
+  the end), which is why it passed; plain has nothing after the body.
+- **K-02b-3 (hold) — fixed on tls13; ecs and plain held already.** Over tls13 the first frame was read a whole clear
+  `len16 ‖ type ‖ body` message at a time, which spans records, so up to ~48 KiB of records past the one carrying the
+  end were read before deciding. Now `Session.pullUnit` takes ONE record at a time (`Stream.stRecvSome`) and a DATA
+  message may be left part-taken (`cPartial`, finished by `recvMsg`). ecs and plain read exactly one message.
+- **K-02b-4 (drain) — fixed.** The drain after a refused authenticate read whole frames (holding up to 16 MiB each), and
+  a frame header past `maxFrame` ended it, closing with input unread. It now discards transport messages until CLOSE,
+  the end, a malformed message, or `drainDeadlineMs` (30 s). (g) was already lifted for it.
+- **Obligations 4 and 5 — held already.** Every pre-establishment exit except the refusal path is `hangUp` (socket
+  close, no CLOSE); behind any refused authenticate, the receive-boundary ones included, the drain answers nothing.
+- **Tests:** `test/Draft5P4Spec.hs`, 19 examples. Before the fix 7 were red (P4-c ecs ×2, K-02b-3 tls13 ×2, K-02b-4 ×3);
+  plants D5-1/2/3 turn the same 7 red. `run-s2.sh` 1175 · 0 failures · 0 pending (floor 1147).
+- **Readings taken (may go back to arch):** (1) under tls13 "the transport message" is the TLS RECORD, though
+  `ENTITY-CHANNEL-TLS13.md` §3 names `len16 ‖ type ‖ body` as the transport message (it has nothing after its body;
+  P4-c says tls13 is drivable only because the record has). (2) A later clear message's `len16 ‖ type` sitting in that
+  record after the frame end is NOT counted, read as part of "later frames' bytes" — the other reading counts it
+  (3 bytes; P4-c, with nothing pipelined, cannot tell them apart). (3) A TLS alert the stack sends on a record error
+  before establishment is read as the transport ending, not as a byte §4.2 forbids.
+- **Test-harness finding:** `readFrameW`'s timeout is swallowed by the streams' `try @SomeException`, so a read that
+  times out returns `GotEof`; a "no byte" asserted through it alone can pass against a peer that never closes. The new
+  rows check readability of the socket first (`nextAfterQuiet`).

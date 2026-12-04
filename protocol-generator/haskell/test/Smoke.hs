@@ -198,6 +198,14 @@ main = withSocketsDo $ do
   let connectOp rid op params = sendOverT handle (Envelope (makeConnectExecute rid op params) [])
   rRenew <- connectOp "c-renew" "renew" (makeEntity "primitive/any" (VMap []))
   assertEq "connect:renew → 200 (a fresh grant)" 200 (statusOf rRenew) >>= record
+  -- 0.8.3.38 §4.2: a fresh mint at renew revokes the token it replaces, so every later
+  -- step presents the token renew delivered, as the -check client has since 938afd6f.
+  -- BEFORE (until 2026-12-02): the smoke kept authenticate's token, and every
+  -- authority-gated step below answered 403 capability_revoked (11/24 green).
+  adopted <- case rRenew of
+    Just e | Just g <- resultEntityOf e -> captureGrant cl (Just (g, envIncluded e))
+    _ -> pure False
+  assertEq "connect:renew delivered a signed grant, presented from here on" True adopted >>= record
   rPing <- connectOp "c-ping" "ping" (makeEntity "primitive/any" (VMap []))
   assertEq "connect:ping → 501 unsupported_operation" (501, Just "unsupported_operation") (statusOf rPing, codeOf rPing) >>= record
 

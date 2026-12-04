@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -49,9 +48,10 @@ func PlainBinding(ri, rr []byte) []byte {
 
 // PlainConn is an established `plain` channel.
 type PlainConn struct {
-	raw  net.Conn
-	lc   *limitConn
-	r    *bufio.Reader
+	raw net.Conn
+	// r counts §4.10 (g) and, while bounded, reads the socket with no read-ahead
+	// (countingReader, K-02b-3); its n is the input consumed, the exchange included.
+	r    *countingReader
 	role Role
 	h    []byte
 
@@ -67,8 +67,7 @@ var _ Channel = (*PlainConn)(nil)
 
 // InitiatePlain sends the initiator's 36 bytes and reads the responder's 33.
 func InitiatePlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
-	lc := &limitConn{Conn: raw}
-	lc.limit.Store(preLimit)
+	r := newCounting(raw, preLimit)
 	ri := make([]byte, 32)
 	if _, err := rand.Read(ri); err != nil {
 		return nil, ErrFailed
@@ -76,12 +75,11 @@ func InitiatePlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
 	if _, err := raw.Write(append(append([]byte(nil), plainPrefix...), ri...)); err != nil {
 		return nil, ErrFailed
 	}
-	r := bufio.NewReaderSize(lc, 64*1024)
 	resp := make([]byte, 33)
 	if _, err := io.ReadFull(r, resp); err != nil || resp[0] != 0x00 {
 		return nil, ErrFailed
 	}
-	return &PlainConn{raw: raw, lc: lc, r: r, role: Initiator, h: PlainBinding(ri, resp[1:]), frameStart: true}, nil
+	return &PlainConn{raw: raw, r: r, role: Initiator, h: PlainBinding(ri, resp[1:]), frameStart: true}, nil
 }
 
 // AcceptPlain reads the initiator's 36 bytes and answers. A wrong prefix, a version
@@ -90,12 +88,10 @@ func InitiatePlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
 // its first wrong byte rather than held until 36 bytes arrive (K-16: go's
 // session_malformed_flight_closed_no_byte sends a 27-byte HTTP line).
 func AcceptPlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
-	lc := &limitConn{Conn: raw}
-	lc.limit.Store(preLimit)
-	r := bufio.NewReaderSize(lc, 64*1024)
+	r := newCounting(raw, preLimit)
 	first := make([]byte, 36)
 	for i, b := range plainPrefix {
-		got, err := r.ReadByte()
+		got, err := readByte(r)
 		if err != nil || got != b {
 			return nil, ErrFailed
 		}
@@ -111,7 +107,10 @@ func AcceptPlain(raw net.Conn, preLimit int64) (*PlainConn, error) {
 	if _, err := raw.Write(append([]byte{0x00}, rr...)); err != nil {
 		return nil, ErrFailed
 	}
-	return &PlainConn{raw: raw, lc: lc, r: r, role: Responder, h: PlainBinding(first[4:], rr), frameStart: true}, nil
+	if preLimit >= 0 { // the exchange is counted; the first frame is judged at its end (P4)
+		r.limit.Store(preLimit + PipelineSlack)
+	}
+	return &PlainConn{raw: raw, r: r, role: Responder, h: PlainBinding(first[4:], rr), frameStart: true}, nil
 }
 
 // ChannelName is "plain".
@@ -130,7 +129,14 @@ func (c *PlainConn) Role() Role { return c.role }
 func (c *PlainConn) Raw() net.Conn { return c.raw }
 
 // Established lifts the pre-establishment byte bound.
-func (c *PlainConn) Established() { c.lc.limit.Store(-1) }
+func (c *PlainConn) Established() { c.r.limit.Store(-1) }
+
+// InputThrough is §4.10 (g)'s count: the input through the end of the message carrying
+// the last frame-stream byte Read delivered, less that message's body bytes not yet
+// delivered (PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-2). A plain message is
+// len16 ‖ type ‖ body with nothing after the body, so this is the delivered byte's own
+// offset, as it was at DRAFT 3; the reader holds nothing past the message (K-02b-3).
+func (c *PlainConn) InputThrough() int64 { return c.r.n - int64(len(c.rbuf)) }
 
 // Close ends the transport.
 func (c *PlainConn) Close() error { return c.raw.Close() }
@@ -181,14 +187,14 @@ func (c *PlainConn) SentClose() bool {
 
 // ReadMessage reads one transport message, with tls13's rules.
 func (c *PlainConn) ReadMessage() (byte, []byte, error) {
-	first, err := c.r.ReadByte()
+	first, err := readByte(c.r)
 	if err != nil {
 		if errors.Is(err, ErrBound) {
 			return 0, nil, ErrBound
 		}
 		return 0, nil, ErrTruncated
 	}
-	second, err := c.r.ReadByte()
+	second, err := readByte(c.r)
 	if err != nil {
 		return 0, nil, ErrFailed
 	}

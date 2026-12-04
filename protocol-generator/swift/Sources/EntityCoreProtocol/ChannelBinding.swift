@@ -151,11 +151,25 @@ final class TLSStream: ByteStream, @unchecked Sendable {
     private var plain: [UInt8] = []
     private var plainStart = 0
     private var ended = false
-    /// §4.10 (g)'s budget, charged with every TLS byte read off the socket — the handshake's and,
-    /// after it, every record's until establishment disarms it (TLS13 §1: counted from the
-    /// first byte). `overBudget` is set when a charge failed, and the stream then ends.
+    /// §4.10 (g)'s budget, charged with every TLS byte the handshake reads off the socket (TLS13
+    /// §1: counted from the first byte). After the handshake the count is the CHANNEL's to settle:
+    /// it stops at the end of the session's first frame (core §4.2, P4), which only the channel
+    /// can find, so this stream keeps the ledger that maps a plaintext position back to the input
+    /// bytes up to it (`inputCount(throughPlain:)`). `overBudget` is set when the bound is passed
+    /// before that end, and the stream then ends.
     private var budget: ByteBudget?
     private(set) var overBudget = false
+    /// TLS bytes read off the socket (the listener's `prefix` included), and application data
+    /// produced. Records are read WHOLE and fed one at a time, so each byte of plaintext belongs
+    /// to one known record — BEFORE (until 2026-12-02) the socket was read 16 KiB at a time and
+    /// charged per read, so a read carrying an `authenticate`'s tail and the start of what was
+    /// pipelined behind it was charged whole.
+    private var rawIn = 0
+    private var plainIn = 0
+    /// While counting: each record read after the handshake, its input span and the span of
+    /// plaintext it produced.
+    private var counting = false
+    private var records: [(rawStart: Int, rawLen: Int, plainStart: Int, plainEnd: Int)] = []
 
     /// The binding value and what was negotiated, read once after the checks pass.
     private(set) var exporter: [UInt8] = []
@@ -202,20 +216,24 @@ final class TLSStream: ByteStream, @unchecked Sendable {
         guard let t = ec_tls_new(context.raw) else { throw TLSChannelError.setup }
         let s = TLSStream(socket: socket, tls: t)
         s.budget = budget
+        s.rawIn = prefix.count
         prepare?(t)
-        if !prefix.isEmpty {
-            _ = prefix.withUnsafeBufferPointer { ec_tls_feed(t, $0.baseAddress, $0.count) }
-        }
+        var pending = prefix
         while true {
             let r: Int32 = s.engineLock.withLock { let r = ec_tls_handshake(t); s.drainLocked(); return r }
             guard s.flush() else { throw TLSChannelError.transportClosed }
             if r == 1 { break }
             if r < 0 { throw TLSChannelError.handshake(String(cString: ec_tls_last_error(t))) }
-            guard let got = socket.readSome(16 * 1024) else { throw TLSChannelError.transportClosed }
-            guard budget.charge(got.count) else { throw TLSChannelError.boundExceeded }
-            let ok: Int32 = s.engineLock.withLock { got.withUnsafeBufferPointer { ec_tls_feed(t, $0.baseAddress, $0.count) } }
+            // One record, charged as it is read: nothing before the handshake's end is past the
+            // first frame's. The listener's `prefix` begins the first one and is already charged.
+            guard let rec = s.readRecord(pending: pending, charge: budget) else {
+                throw s.overBudget ? TLSChannelError.boundExceeded : TLSChannelError.transportClosed
+            }
+            pending = []
+            let ok: Int32 = s.engineLock.withLock { rec.withUnsafeBufferPointer { ec_tls_feed(t, $0.baseAddress, $0.count) } }
             guard ok == 1 else { throw TLSChannelError.setup }
         }
+        s.counting = budget.isArmed
         // A configured preference is not a verified outcome (TLS13 §2): read what was
         // negotiated and end the connection if it is not what the binding requires.
         let check: Int32 = s.engineLock.withLock { ec_tls_check(t) }
@@ -232,6 +250,9 @@ final class TLSStream: ByteStream, @unchecked Sendable {
         return s
     }
 
+    /// TEST HOOK: TLS bytes read off the socket so far.
+    var rawInForTesting: Int { rawIn }
+
     /// TEST HOOK: this connection's session (`SSL_get1_session`), for a test that offers it again.
     func engineSessionForTesting() -> UnsafeMutableRawPointer? { engineLock.withLock { ec_tls_get1_session(tls) } }
 
@@ -239,35 +260,101 @@ final class TLSStream: ByteStream, @unchecked Sendable {
     var exporterSecretHexForTesting: String { engineLock.withLock { String(cString: ec_tls_exporter_secret_hex(tls)) } }
 
     func readExact(_ n: Int) -> (bytes: [UInt8]?, bytesRead: Int) {
-        var buf = [UInt8](repeating: 0, count: 16 * 1024)
         while plain.count - plainStart < n {
             if ended { return (nil, plain.count - plainStart) }
-            let r: Int = engineLock.withLock {
-                let r = buf.withUnsafeMutableBufferPointer { ec_tls_read(tls, $0.baseAddress, $0.count) }
-                drainLocked()
-                return r
-            }
-            // Post-handshake records OpenSSL answers (a KeyUpdate) are sent before reading on.
-            _ = flush()
-            if r > 0 {
-                if plainStart > 0 && plainStart * 2 >= plain.count { plain.removeFirst(plainStart); plainStart = 0 }
-                plain += buf[0..<r]
-                continue
-            }
-            if r < 0 {
-                // close_notify (-1) or a TLS failure (-2). `close_notify` is TLS's housekeeping;
-                // whether the direction ended or was truncated is decided by CLOSE alone (§3).
-                ended = true
-                continue
-            }
-            guard let got = socket.readSome(16 * 1024) else { ended = true; continue }
-            if let b = budget, !b.charge(got.count) { overBudget = true; ended = true; continue }
-            let ok: Int32 = engineLock.withLock { got.withUnsafeBufferPointer { ec_tls_feed(tls, $0.baseAddress, $0.count) } }
-            if ok != 1 { ended = true }
+            pump()
         }
         let out = Array(plain[plainStart..<(plainStart + n)])
         plainStart += n
         return (out, n)
+    }
+
+    /// At most `max` bytes of application data: what is already decrypted, or else what the NEXT
+    /// record carries — never a second record. `nil` at the stream's end (`overBudget` says
+    /// whether §4.10 (g) ended it). The channel reads the transport message carrying the first
+    /// frame's end this way, so that it can stop at the RECORD carrying that end (core §4.2,
+    /// PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-3).
+    func readSome(_ max: Int) -> [UInt8]? {
+        while plain.count == plainStart {
+            if ended { return nil }
+            pump()
+        }
+        let k = min(max, plain.count - plainStart)
+        let out = Array(plain[plainStart..<(plainStart + k)])
+        plainStart += k
+        return out
+    }
+
+    /// One step of the reader: hand out what OpenSSL has decrypted, or else read ONE record off
+    /// the socket and feed it (or mark the stream ended).
+    private func pump() {
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        let r: Int = engineLock.withLock {
+            let r = buf.withUnsafeMutableBufferPointer { ec_tls_read(tls, $0.baseAddress, $0.count) }
+            drainLocked()
+            return r
+        }
+        // Post-handshake records OpenSSL answers (a KeyUpdate) are sent before reading on.
+        _ = flush()
+        if r > 0 {
+            if plainStart > 0 && plainStart * 2 >= plain.count { plain.removeFirst(plainStart); plainStart = 0 }
+            plain += buf[0..<r]
+            plainIn += r
+            if counting, !records.isEmpty { records[records.count - 1].plainEnd = plainIn }
+            return
+        }
+        if r < 0 {
+            // close_notify (-1) or a TLS failure (-2). `close_notify` is TLS's housekeeping;
+            // whether the direction ended or was truncated is decided by CLOSE alone (§3).
+            ended = true
+            return
+        }
+        // §4.10 (g) before another record is read: the first frame's end lies at or after
+        // the next plaintext byte not yet handed out, so if THAT byte is already past the
+        // bound the end is too. (Not yet received: a record header precedes it.)
+        if counting, let b = budget, b.isArmed {
+            let waiting = plain.count - plainStart
+            let next = waiting > 0 ? inputCount(throughPlain: plainIn - waiting + 1) : rawIn + 6
+            if next > b.limit { overBudget = true; ended = true; return }
+        }
+        let before = rawIn
+        guard let rec = readRecord(pending: [], charge: nil) else { ended = true; return }
+        if counting, budget?.isArmed == true { records.append((before, rec.count, plainIn, plainIn)) }
+        let ok: Int32 = engineLock.withLock { rec.withUnsafeBufferPointer { ec_tls_feed(tls, $0.baseAddress, $0.count) } }
+        if ok != 1 { ended = true }
+    }
+
+    /// One TLS record off the socket, whole: its 5-byte header (`pending` being the part of it
+    /// already read) and the body that header declares. `charge`, when given, is charged before
+    /// each read; `nil` on the transport's end or a failed charge (`overBudget`).
+    private func readRecord(pending: [UInt8], charge: ByteBudget?) -> [UInt8]? {
+        var rec = pending
+        if rec.count < 5 {
+            if let b = charge, !b.charge(5 - rec.count) { overBudget = true; return nil }
+            guard let h = socket.readExact(5 - rec.count).bytes else { return nil }
+            rec += h
+        }
+        let len = (Int(rec[3]) << 8) | Int(rec[4])
+        if let b = charge, !b.charge(len) { overBudget = true; return nil }
+        guard let body = socket.readExact(len).bytes else { return nil }
+        rawIn += rec.count - pending.count + len
+        return rec + body
+    }
+
+    /// §4.10 (g): the input bytes up to plaintext position `p` (the count through its `p`th
+    /// byte) — every byte before the record that carries it, and that record whole but for the
+    /// plaintext after `p`. Only while counting.
+    func inputCount(throughPlain p: Int) -> Int {
+        for r in records.reversed() where r.plainStart < p && p <= r.plainEnd {
+            return r.rawStart + r.rawLen - (r.plainEnd - p)
+        }
+        return rawIn
+    }
+
+    /// The first frame's end is in: nothing after it is counted (core §4.2, P4).
+    func stopCounting() {
+        counting = false
+        records = []
     }
 
     func writeAll(_ bytes: [UInt8]) -> Bool {

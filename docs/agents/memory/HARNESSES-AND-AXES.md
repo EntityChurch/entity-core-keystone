@@ -833,5 +833,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `transport_family`), which revoke the shared client's token for every later category — `policy_dual_form` is
   12/12 PASS alone and 0/12 after a full run at go M1. **When a rule makes a credential single-use or replaceable,
   sweep every client that holds one across the operation that replaces it, including the harnesses.**
-  **Enforcement point:** the channel-interop matrix (`tools/channel-interop/run.sh`) at every re-pin; the census cannot
-  see it (core categories present a token the redials do not replace). `tools/amend-probe` renews and was not swept.
+  **A fourth client was missed, and the enforcement point below could not see it:** haskell's own S3 smoke
+  (`test/Smoke.hs`, `run-s3.sh`) renews at step 1c and kept presenting authenticate's token, so it read **11/24 for
+  five days** after the peer adopted -P (`938afd6f`, which fixed the `-check` client in the same commit). Nothing
+  noticed, because no sign-off runs `run-s3.sh`: the census, the restart probe and interop are the M1 sign-off set, and
+  none of them runs a peer's smoke. Fixed 2026-12-02 (adopts renew's grant; 25/25).
+  **Enforcement point:** the channel-interop matrix (`tools/channel-interop/run.sh`) at every re-pin, **and
+  `tools/s3-gate.py` in `make lint` (2026-12-02; arch `-02-i` §3 put S3 in the sign-off):** every M1 peer carries
+  `status/S3-REPORT.json`, GREEN, written by `tools/run-axis-sweep.sh s3 --to-status <peer>`, at the pinned oracle
+  **and at the peer's current tree** (a digest of its tracked files, `status/` excluded). The tree is the half that
+  matters: haskell's smoke broke on a CODE change with the pin standing still, so a pin-keyed gate (kprobe's shape)
+  would have stayed green all five days. **The digest covers tracked AND untracked-not-ignored files**: keyed on tracked files only, its first day's run recorded four peers before their new tests were committed, and the commit moved the digest with no content change, so the gate failed the commit that landed what it had measured. *(Until 2026-12-02 this point read "the sweep at every sign-off … until it
+  is gated (owed)": prose, which is theater by our own rule.)* The census cannot see this class (core categories
+  present a token the redials do not replace). `tools/amend-probe` renews and was not swept.

@@ -523,7 +523,19 @@
 #         not counted) + Z-i 3 (h'', h'00', a wrong width: 400) + p41Cases 24 (classifier 8,
 #         G7-b/G11-a 3, F9 5, G2/G3 3, Z6 pagination 4, G14 dial bound 1). PLANTED red
 #         together: collection through the store again and `offset` ignored -> 2445 · 2 fail.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2452}"
+#   2468 = 2452 + 16 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 3 P4, `p4Cases`): what is
+#         pipelined behind `authenticate` is judged after it, and §4.10(g) counts to that
+#         frame's end — 1 antecedent + per binding (ecs, tls13, plain) P4-a 200 / P4-a 400
+#         non_canonical_ecf / P4-b 401 / P4-b close / the past-(g) control. RED FIRST on the
+#         unmodified peer: 2459 · 9 fail (the three answer rows on each binding).
+#   2501 = 2468 + 33 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 5, `d5Cases`): per binding
+#         (ecs, tls13, plain) K-02b-3 hold 4 (frame read / no ciphertext past the record /
+#         plaintext held < one message / raw read < one message), K-02b-4 drain 3 (401 + CLOSE /
+#         open past (f), (g) and a declared 2 GiB frame / ends at our CLOSE), obligation 5 4 (a
+#         signature- and a bytes-refused authenticate, a valid one pipelined: refusal, close).
+#         RED FIRST: 2495 · 6 fail (tls13's 3 hold rows; the drain row on all three). PLANTED:
+#         H1 the shim's 32 KiB socket reads -> 2 fail; H2 pullMessage ignoring the hold -> 2 fail.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2501}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

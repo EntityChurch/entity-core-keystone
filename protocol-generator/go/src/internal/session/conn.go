@@ -35,6 +35,18 @@ var (
 	ErrClosedLocally = errors.New("session: CLOSE already sent")
 )
 
+// PipelineSlack is how far past the §4.10 (g) bound a responder's reads may run once the
+// binding's exchange is done: one whole transport message of any registered binding
+// (len16 ‖ 65,535). PROPOSAL-POST-0.8.3.42-A P4: (g) counts the session's input up to
+// the END OF THE FIRST `authenticate` FRAME, and what follows it is judged after that
+// `authenticate` is decided — so the transport message carrying its tail must be read
+// whole even where the bytes behind the tail cross the bound. The bound itself is then
+// judged on the frame (InputThrough, read by the peer when the frame is complete); the
+// slack only keeps the reads finite. BEFORE (until 2026-12-02): the reads were cut AT the
+// bound, so an `authenticate` sharing a DATA message with the start of a frame past (g)
+// was never read and the session ended unanswered.
+const PipelineSlack = 2 + 0xFFFF
+
 // Conn is an established session over a byte stream. One goroutine reads (Read /
 // ReadMessage); any number write — every write is encrypt-and-write under one lock, in
 // nonce order (§6.11 (a′)).
@@ -78,9 +90,35 @@ func (c *Conn) Close() error {
 // no longer counted against the pre-establishment bound.
 func (c *Conn) Established() { c.r.limit.Store(-1) }
 
+// InputThrough is §4.10 (g)'s count at the frame stream's read position: the session's
+// input from its first byte (flights 1–2 included) through the END of the DATA message
+// carrying the last body byte Read has delivered — its len16, its sealed type ‖ body and
+// its 16-byte tag — less the body bytes of that message not yet delivered. At the end of
+// the first frame those are exactly the later frames' bytes the message carries.
+// PROPOSAL-POST-0.8.3.42-A DRAFT 5 (K-02b-2, §4.10(g)): "counting through the transport
+// message that carries the last byte of the session's first `authenticate`, less the
+// bytes of later frames that message carries". c.r.n is that message's end because the
+// bounded reader holds nothing past it (countingReader). The single reading goroutine only.
+// BEFORE (until 2026-12-02, DRAFT 3): it counted to the delivered byte, so the message's
+// tag was not counted and an `authenticate` ending within 16 bytes of (g), in a message
+// ending past it, was answered 200.
+func (c *Conn) InputThrough() int64 { return c.r.n - int64(len(c.rbuf)) }
+
 // countingReader enforces §4.10 (g), bytes received before establishment.
+//
+// While a bound is set it reads the transport DIRECTLY, never through a buffer: every
+// caller asks for exactly the bytes the binding needs next (a flight field, a len16, one
+// message's ciphertext), so the socket is never read past the transport message being
+// read. PROPOSAL-POST-0.8.3.42-A DRAFT 5 (K-02b-3, §4.2): "until then holds no input past
+// the transport message that carries the `authenticate`'s last byte" — a read-ahead
+// buffer that is merely subtracted later is still holding. Once the bound is lifted
+// (established, or a refused `authenticate`'s drain) reads go through a 64 KiB buffer,
+// created then, so it never holds a byte read under the bound.
+// BEFORE (until 2026-12-02): a bufio.Reader sat under the counter from the first byte and
+// read up to 64 KiB ahead of the message the session was opening.
 type countingReader struct {
-	r     io.Reader
+	raw   io.Reader
+	buf   *bufio.Reader // nil until the first unbounded read
 	n     int64
 	limit atomic.Int64 // < 0: unbounded
 }
@@ -96,14 +134,20 @@ func (cr *countingReader) Read(p []byte) (int, error) {
 		if room := lim - cr.n; int64(len(p)) > room {
 			p = p[:room]
 		}
+		n, err := cr.raw.Read(p)
+		cr.n += int64(n)
+		return n, err
 	}
-	n, err := cr.r.Read(p)
+	if cr.buf == nil {
+		cr.buf = bufio.NewReaderSize(cr.raw, 64*1024)
+	}
+	n, err := cr.buf.Read(p)
 	cr.n += int64(n)
 	return n, err
 }
 
 func newCounting(raw net.Conn, limit int64) *countingReader {
-	cr := &countingReader{r: bufio.NewReaderSize(raw, 64*1024)}
+	cr := &countingReader{raw: raw}
 	cr.limit.Store(limit)
 	return cr
 }
@@ -322,6 +366,9 @@ func Accept(raw net.Conn, preLimit int64) (*Conn, error) {
 	if _, err := raw.Write(append(append([]byte{flightContinue}, len16(len(m2))...), m2...)); err != nil {
 		n.Free()
 		return nil, err
+	}
+	if preLimit >= 0 { // the exchange is counted; the first frame is judged at its end (P4)
+		r.limit.Store(preLimit + PipelineSlack)
 	}
 	return &Conn{raw: raw, r: r, noise: n, role: Responder, h: h, suite: names[sel], frameStart: true}, nil
 }

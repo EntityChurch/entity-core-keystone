@@ -1,0 +1,15 @@
+{
+  "peer": "haskell",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 2,
+  "oracle_commit": "7e2b3945ccda75ed9327b94a951803bcf862628d",
+  "tree_digest": "bf7a0ac47c026c808a72916e9f4f5d5ae9780111f54c2bc5e736f2d2caaefec1",
+  "taken_at": "2026-12-02T21:13:27Z",
+  "log_tail": [
+    "Test suite logged to:",
+    "/work/protocol-generator/haskell/./dist-newstyle/build/x86_64-linux/ghc-9.8.4/entity-core-protocol-haskell-0.1.0.0/t/smoke/test/entity-core-protocol-haskell-0.1.0.0-smoke.log",
+    "1 of 1 test suites (1 of 1 test cases) passed."
+  ]
+}

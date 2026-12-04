@@ -57,7 +57,19 @@ final class ByteBudget: @unchecked Sendable {
         }
     }
 
+    /// Set the count to `total` — the `tls13` channel's, which counts the TLS records' bytes up to
+    /// a position in their plaintext rather than by charges; `false` past the limit while armed.
+    func settle(to total: Int) -> Bool {
+        lock.withLock {
+            guard armed else { return true }
+            used = total
+            return used <= limit
+        }
+    }
+
     func disarm() { lock.withLock { armed = false } }
+
+    var isArmed: Bool { lock.withLock { armed } }
 
     /// Bytes charged while armed (read by tests).
     var usedBytes: Int { lock.withLock { used } }
@@ -104,12 +116,39 @@ public final class SessionChannel: @unchecked Sendable {
     let budget: ByteBudget
     /// What `readMessage` charges. §4.10 (g) counts "every byte of the session's input from its
     /// first": for `ecs` and `plain` the transport messages ARE the input, so they are charged
-    /// here; for `tls13` the input is TLS records, which `TLSStream` charges as it reads them off
-    /// the socket — so the plaintext is NOT charged a second time. BEFORE (K-30 reconciliation):
+    /// here; for `tls13` the input is TLS records, which `TLSStream` counts as it reads them off
+    /// the socket (`judgeFirstFrame` settles the budget from its count) — so the plaintext is NOT
+    /// charged a second time. BEFORE (K-30 reconciliation):
     /// `tls13` charged its handshake from the first byte but, after it, only the plaintext,
     /// so every record's header and tag (and any record carrying no application data) went
     /// uncounted until establishment.
     private let readBudget: ByteBudget
+    /// What a transport message's BODY is read under: nothing. Past its length prefix a message
+    /// is read whole (it is bounded at 65,535) and judged against §4.10 (g) after it is opened —
+    /// only then is it known how much of it lies before the first frame's end (P4).
+    private let uncounted = ByteBudget(armed: false)
+
+    // §4.10 (g) after the exchange (PROPOSAL-POST-0.8.3.42-A P4, §4.2): the input is counted "up
+    // to the end of the session's first `authenticate` frame, what follows it being judged after
+    // that `authenticate` is decided". So the count stops at that frame's end, inside the
+    // transport message (or TLS record) that carries it: the content bytes behind it — the
+    // pipelined frames — are not counted, and they are not read as frames until `readFrame` is
+    // called again, which the connection does only once the `authenticate` is decided. BEFORE
+    // (until 2026-12-02): every transport message was charged whole (`tls13`: every raw socket
+    // read), so an `authenticate` whose tail shared a message with the start of a large frame
+    // ended the session unanswered.
+    /// Still counting: the first frame's end not yet read (and the budget still armed — it is
+    /// disarmed at establishment).
+    private var counting: Bool
+    /// The first frame's 4-byte length prefix, as it arrives.
+    private var firstHead: [UInt8] = []
+    /// Frame-stream bytes received (`DATA` bodies), and bytes read off `stream` (transport
+    /// messages, length prefixes included) — both only while counting.
+    private var frameIn = 0
+    private var streamIn = 0
+    /// `tls13` only: the rest of a `DATA` message whose first part was handed out at the first
+    /// frame's end (K-02b-3 below), read — uncounted — on the next `readMessage`.
+    private var dataRemaining = 0
 
     // Write side: one lock, under which each transport message is protected and written.
     private let writeLock = NSLockBox()
@@ -134,6 +173,7 @@ public final class SessionChannel: @unchecked Sendable {
         self.suite = suite
         self.budget = budget
         self.readBudget = stream is TLSStream ? ByteBudget(armed: false) : budget
+        self.counting = budget.isArmed
     }
 
     /// The `tls13` stream ended because its socket input passed §4.10 (g)'s budget.
@@ -380,7 +420,19 @@ public final class SessionChannel: @unchecked Sendable {
     /// `ecs`. Anything malformed — a short length, a failed tag, an unknown type, a `CLOSE`
     /// with a body — fails the session.
     private func readMessage() -> Message {
+        if dataRemaining > 0 {
+            let n = dataRemaining
+            dataRemaining = 0
+            switch SessionChannel.readRaw(stream, n, uncounted) {
+            case .bytes(let b): return .data(b)
+            default: return .failed(.malformedMessage("truncated message"))
+            }
+        }
         if closeSeen { return .failed(.malformedMessage("data after CLOSE")) }
+        // While counting, the length prefix is charged before it is read: the first frame's end
+        // lies past it (a `DATA` type byte and a body byte at least), so a prefix over the bound
+        // puts that end over it too.
+        let start = streamIn
         let lp: [UInt8]
         switch SessionChannel.readRaw(stream, 2, readBudget) {
         case .bytes(let b): lp = b
@@ -392,8 +444,11 @@ public final class SessionChannel: @unchecked Sendable {
         }
         let len = (Int(lp[0]) << 8) | Int(lp[1])
         guard len >= channel.minMessage else { return .failed(.malformedMessage("transport message too short")) }
+        if counting && budget.isArmed, let tls = stream as? TLSStream {
+            return readCountedTLSMessage(tls, start: start, length: len)
+        }
         let ct: [UInt8]
-        switch SessionChannel.readRaw(stream, len, readBudget) {
+        switch SessionChannel.readRaw(stream, len, uncounted) {
         case .bytes(let b): ct = b
         case .ended where streamOverBudget, .truncated where streamOverBudget:
             return .failed(.boundExceeded("pre-establishment bytes"))
@@ -408,6 +463,9 @@ public final class SessionChannel: @unchecked Sendable {
         } else {
             pt = ct
         }
+        if counting && budget.isArmed && !judgeFirstFrame(messageStart: start, length: len, plaintext: pt) {
+            return .failed(.boundExceeded("pre-establishment bytes"))
+        }
         guard let type = pt.first else { return .failed(.malformedMessage("empty plaintext")) }
         switch type {
         case SessionSuite.typeData:
@@ -419,6 +477,90 @@ public final class SessionChannel: @unchecked Sendable {
         default:
             return .failed(.malformedMessage("unknown message type"))
         }
+    }
+
+    // §4.2 (PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-3): "until then [the `authenticate` is
+    // decided] holds no input past the transport message that carries the `authenticate`'s last
+    // byte, which it reads whole, as its binding requires". `ecs` and `plain` read each `len16`
+    // message exactly (`Socket.readExact`, unbuffered) and `readFrame` stops at the message that
+    // completes the frame, so nothing past it is read. `tls13`'s `len16 ‖ message` is NOT what the
+    // binding reads whole: a 65,537-byte message spans five TLS records, and the record is the
+    // unit TLS opens. So while counting, a `tls13` message is read record by record, and once the
+    // first frame's end is in, the rest of the message is left on the socket (`dataRemaining`)
+    // until `readFrame` is called again — after the decision. BEFORE (until 2026-12-02): the
+    // whole `len16` message was read, up to four records past the one carrying the frame's end.
+
+    /// A `tls13` transport message read while counting: its body a record's plaintext at a time
+    /// (`TLSStream.readSome`), stopping at the first frame's end if that falls inside it.
+    private func readCountedTLSMessage(_ tls: TLSStream, start: Int, length len: Int) -> Message {
+        var pt: [UInt8] = []
+        while pt.count < len {
+            guard let chunk = tls.readSome(len - pt.count) else {
+                return .failed(tls.overBudget ? .boundExceeded("pre-establishment bytes") : .malformedMessage("truncated message"))
+            }
+            pt += chunk
+            if pt.first == SessionSuite.typeData && firstFrameEnds(within: pt.dropFirst()) { break }
+        }
+        if !judgeFirstFrame(messageStart: start, length: pt.count, plaintext: pt) {
+            return .failed(.boundExceeded("pre-establishment bytes"))
+        }
+        guard let type = pt.first else { return .failed(.malformedMessage("empty plaintext")) }
+        switch type {
+        case SessionSuite.typeData:
+            dataRemaining = len - pt.count
+            return .data(Array(pt.dropFirst()))
+        case SessionSuite.typeClose:
+            guard pt.count == 1 else { return .failed(.malformedMessage("CLOSE with a body")) }
+            closeSeen = true
+            return .close
+        default:
+            return .failed(.malformedMessage("unknown message type"))
+        }
+    }
+
+    /// Whether the first frame's end lies within `body`, the `DATA` body read so far of a message
+    /// not yet judged (`judgeFirstFrame` has seen every message before it).
+    private func firstFrameEnds(within body: ArraySlice<UInt8>) -> Bool {
+        let head = firstHead + body.prefix(4 - firstHead.count)
+        guard head.count == 4 else { return false }
+        let declared = (Int(head[0]) << 24) | (Int(head[1]) << 16) | (Int(head[2]) << 8) | Int(head[3])
+        return 4 + declared <= frameIn + body.count
+    }
+
+    /// §4.10 (g) for one transport message read while counting (P4): `false` when the input up
+    /// to the first frame's end — or, while that end is not yet in, all of it — is past the
+    /// bound. The message is counted whole (its length prefix, its type byte, its tag) except
+    /// the content behind the first frame's end, which is what is pipelined behind it. When the
+    /// end is in this message, counting stops: nothing after it is counted, before establishment
+    /// or after (establishment disarms the budget in any case).
+    private func judgeFirstFrame(messageStart: Int, length: Int, plaintext pt: [UInt8]) -> Bool {
+        streamIn = messageStart + 2 + length
+        var past = 0   // content bytes in this message behind the first frame's end
+        var reached = false
+        if pt.first == SessionSuite.typeData {
+            let body = pt.count - 1
+            if firstHead.count < 4 { firstHead += pt.dropFirst().prefix(4 - firstHead.count) }
+            frameIn += body
+            if firstHead.count == 4 {
+                let declared = (Int(firstHead[0]) << 24) | (Int(firstHead[1]) << 16) | (Int(firstHead[2]) << 8) | Int(firstHead[3])
+                let end = 4 + declared
+                if end <= frameIn { past = frameIn - end; reached = true }
+            }
+        }
+        let ok: Bool
+        if let tls = stream as? TLSStream {
+            // The input is TLS records: what they carry up to this position in their plaintext.
+            ok = budget.settle(to: tls.inputCount(throughPlain: streamIn - past))
+            if reached { tls.stopCounting() }
+        } else {
+            // The input is these transport messages; the length prefix is already charged.
+            ok = readBudget.charge(length - past)
+        }
+        if reached {
+            counting = false
+            budget.disarm()
+        }
+        return ok
     }
 
     private var buffered: Int { frameBuf.count - streamStart }
@@ -489,6 +631,25 @@ public final class SessionChannel: @unchecked Sendable {
             compact()
         }
         return true
+    }
+
+    /// A refused `authenticate`'s drain (§4.2, PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-4): read
+    /// transport messages and DISCARD them — no frame is assembled, so no frame's declared size
+    /// (§4.10(a)) and no undecodable frame can end it, and nothing is held past the one message
+    /// being opened. §4.10(g) has stopped counting (the first frame's end is in). Returns at the
+    /// other end's `CLOSE` (`.closeReceived`, wherever it falls), the transport's end, or a
+    /// message that fails; the drain deadline is the caller's, and ends the transport under it.
+    func drain() -> ChannelRead {
+        frameBuf = []
+        streamStart = 0
+        while true {
+            switch readMessage() {
+            case .data: continue
+            case .close: return .closeReceived
+            case .ended: return .ended
+            case .failed(let e): return .failed(e)
+            }
+        }
     }
 
     /// End the transport. After sending and receiving `CLOSE`, a `tls13` channel sends

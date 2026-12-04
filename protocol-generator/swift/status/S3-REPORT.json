@@ -1,0 +1,15 @@
+{
+  "peer": "swift",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 3,
+  "oracle_commit": "7e2b3945ccda75ed9327b94a951803bcf862628d",
+  "tree_digest": "09a2386ed2d728d71fed19b5c4df2f752f717385286dbf89def25948e120c97d",
+  "taken_at": "2026-12-02T21:14:01Z",
+  "log_tail": [
+    "  PASS  \u00a74.4 connect:renew \u2192 200",
+    "  PASS  clean teardown",
+    "SMOKE: 12 pass, 0 fail"
+  ]
+}

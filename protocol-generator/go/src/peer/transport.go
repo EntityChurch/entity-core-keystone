@@ -17,6 +17,7 @@ package peer
 import (
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	stdio "io"
@@ -49,6 +50,11 @@ const (
 // (RECOMMENDED 10 s). Past it the session is closed with no byte. A variable only so a
 // test can shorten it; nothing in the peer writes it.
 var AuthenticateDeadline = 10 * time.Second
+
+// drainDeadline is what bounds a refused `authenticate`'s drain (§4.2, §4.0): the
+// declared DrainDeadline. A variable only so a test can shorten it; nothing in the peer
+// writes it.
+var drainDeadline = DrainDeadline
 
 // DialEstablishDeadline is -41-B G14's §4.10 (i), this peer's declared value: the time
 // from starting a dial to a verified `authenticate` response — the TCP connect and the
@@ -88,6 +94,10 @@ type transportIO struct {
 	closing atomic.Bool
 	// peerClosed: the other end's CLOSE arrived (§4.0 (3)).
 	peerClosed atomic.Bool
+	// stopAuthDeadline, at a responder before establishment, stops the §4.10 (f) timer:
+	// a refused `authenticate` has been decided, and its drain is bounded by the drain
+	// deadline instead (drainAndClose). nil elsewhere.
+	stopAuthDeadline func() bool
 }
 
 // pendingCall is one outstanding outbound request: where its response goes, and the
@@ -774,6 +784,7 @@ func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 		return
 	}
 	tio := newTransportIO(sc)
+	tio.stopAuthDeadline = deadline.Stop
 	c := &conn{onSession: true, binding: sc.Binding(), channel: sc.ChannelName(), suite: sc.Suite()}
 	tio.c = c
 	tio.signer = &p.identity
@@ -870,6 +881,21 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		// (g)) ends the session with NO BYTE — no coded refusal, no CLOSE — whatever the
 		// frame: it is judged before its `uri` and `operation` can be read.
 		// BEFORE (until 2026-12-01): 413 payload_too_large, then the drain and CLOSE.
+		return false
+	}
+	// PROPOSAL-POST-0.8.3.42-A P4: (g) is judged HERE, at the end of the first frame —
+	// every byte of input from the first, the binding's exchange included, through the
+	// END of the transport message carrying this frame's last byte (ecs: its tag; tls13:
+	// its record's inner type and tag), less the later frames' bytes it carries (DRAFT 5,
+	// K-02b-2: InputThrough) — and nothing behind it is read past that message, counted
+	// or acted on until it is decided (K-02b-3; PipelineSlack only keeps a long frame's
+	// reads finite). A frame whose count is past (g) ends the session with no byte.
+	// BEFORE (DRAFT 3, until 2026-12-02): counted to the frame's last byte, so P4-c (last
+	// byte at 65,534, message ending at 65,550) was answered 200.
+	// BEFORE (until 2026-12-02): the bound cut the raw reads, so an `authenticate`
+	// sharing a transport message with bytes past (g) was never read, and the session
+	// ended without its answer.
+	if tio.sc.InputThrough() > PreEstablishmentBytes {
 		return false
 	}
 	env, err := EnvelopeOfFrame(payload)
@@ -976,25 +1002,38 @@ func (p *Peer) isConnectURI(uri string) bool {
 }
 
 // drainAndClose follows a refused `authenticate` (§4.2): nothing was admitted, so CLOSE
-// goes at once; EXECUTEs pipelined behind it are read and discarded until the other
-// end's CLOSE, bounded by the (f) deadline that is already running.
+// goes at once; what is pipelined behind it is read and discarded, never admitted, until
+// the other end's CLOSE, the transport's end, or the drain deadline.
+//
+// PROPOSAL-POST-0.8.3.42-A DRAFT 5 (K-02b-4, §4.2): "the drain discards what it reads and
+// holds none of it, so §4.10(g) does not end it: it ends at the initiator's `CLOSE`, at
+// the transport's end, or at the drain deadline (§4.0)". So the (g) bound is lifted
+// (Established lifts it: the session is not established, and nothing read here is ever
+// acted on), the (f) timer is stopped and the drain deadline set in its place, and each
+// frame is skipped by its declared length — never buffered, and no frame-size cap ends
+// the drain. A drain cut off by its deadline ends the transport without a further byte.
+// BEFORE (until 2026-12-02): the drain ran under the counting reader's (g) bound plus
+// PipelineSlack, so ErrBound ended it with input unread (P4-b's refusal could be lost to
+// the reset), it was bounded by the (f) timer already running, and it read each frame
+// whole up to §4.10(a)'s size.
 func (p *Peer) drainAndClose(tio *transportIO) {
+	if tio.stopAuthDeadline != nil {
+		tio.stopAuthDeadline()
+	}
+	_ = tio.sc.Raw().SetReadDeadline(time.Now().Add(drainDeadline))
+	tio.sc.Established()
 	if err := tio.sc.SendClose(); err != nil {
 		return
 	}
 	for {
 		tio.sc.BeginFrame()
-		payload, declared, err := readFrameDeclared(tio.sc)
-		if err == ErrFrameTooLarge {
-			if _, derr := stdio.CopyN(stdio.Discard, tio.sc, int64(declared)); derr == nil {
-				continue
-			}
+		var hdr [4]byte
+		if _, err := stdio.ReadFull(tio.sc, hdr[:]); err != nil {
+			return // the other end's CLOSE, the transport's end, or the deadline
+		}
+		if _, err := stdio.CopyN(stdio.Discard, tio.sc, int64(binary.BigEndian.Uint32(hdr[:]))); err != nil {
 			return
 		}
-		if err != nil {
-			return
-		}
-		_ = payload // discarded, never admitted
 	}
 }
 

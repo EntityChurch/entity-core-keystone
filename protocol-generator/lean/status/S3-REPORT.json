@@ -1,0 +1,15 @@
+{
+  "peer": "lean",
+  "axis": "s3",
+  "result": "GREEN",
+  "rc": 0,
+  "seconds": 43,
+  "oracle_commit": "7e2b3945ccda75ed9327b94a951803bcf862628d",
+  "tree_digest": "112cc716f657e03d7996db493039a2ea828a2708c17c37046acdcf465b0dd971",
+  "taken_at": "2026-12-02T21:14:44Z",
+  "log_tail": [
+    "Build completed successfully (58 jobs).",
+    "verdict-core selftest: 2501 pass \u00b7 0 fail (of 2501)",
+    "selftest-floor: OK \u2014 2501 of 2501 passed, 0 failed (floor 2501)"
+  ]
+}

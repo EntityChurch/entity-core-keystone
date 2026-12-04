@@ -815,6 +815,15 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   candidate before-run's red rows, or a probe row) and cited as such, or labelled *source read, unmeasured*. The
   before-run on a candidate is already the standard step at every re-pin, so the cost is that a packet routing a
   finding states the cohort split only where a row has driven it.
+  **Second occurrence, and arch ruled on it (2026-12-02, K-02b-4).** Our `-02-b` §2 item 4 said the refused
+  `authenticate`'s drain was *"built two ways: swift no, go/ocaml yes"* — from the builders' descriptions, unlabelled.
+  Arch's `-02-i` ruled *"swift is right"*. Building DRAFT 5 showed the drain wrong at **all five**, swift included
+  (frame reads ending at an oversize prefix or an undecodable frame; the (f) timer cutting it). The split described
+  one property (does the drain count toward (g)) and was read as a verdict on the whole drain. No row could have
+  driven it (CONTROLS-AND-PLANTS, *a row that reaches a defect*), which is exactly when the label is owed.
+  Corrected in our `-02-c` §3. The enforcement point above stands and was not applied; **the rule now names the
+  case it missed: where no row drives the property, the packet says "source read, unmeasured" in the same sentence
+  as the split.**
 
 - **A CHECK A READER SKIPS BECAUSE THE WRITER GUARANTEED IT IS A CHECK EVERY READER SILENTLY DEPENDS ON — WHEN A
   FOLD CHANGES WHO WRITES, ASK WHO NEEDS IT LATER, WHO KEEPS IT AND FOR HOW LONG, BEFORE ANY NEW RULE.**

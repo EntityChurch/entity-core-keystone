@@ -657,17 +657,29 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   under the lock the reader takes; never close a number another thread may still read.** Enforcement point:
   `test/m1_recon.ml` D1 (the old number `dup2`'d onto a new socket; the bytes must still be there), plant
   P-DT red. **The other bindings' readers (plain `read(2)` loops) keep a narrow window; not probed elsewhere.**
-- **A BYTE BUDGET CHARGED ON PLAINTEXT IS NOT A BUDGET ON THE INPUT — under `tls13` charge the SOCKET, not
-  the stream.** Found 2026-10-16 in the K-30 reconciliation round on the swift peer. §4.10 (g) counts *"every
-  byte of the session's input from its first, the channel binding's own exchange included"*. Swift's `tls13`
-  responder charged the handshake correctly (the listener's binding-choosing first byte, then every socket
-  read), but after the handshake its frame reader charged only the decrypted transport messages — the same
-  `readRaw(stream, n, budget)` that is exact for `ecs` and `plain`, where the transport messages ARE the
-  socket bytes. Every TLS record's header and tag (22 bytes on a one-frame record, measured), and any record
-  carrying no application data, went uncounted until establishment. Nothing failed: the handshake alone sits
-  far under 64 KiB. **Rule: a bound defined on the input is charged where the input is read — for a binding
-  whose stream is a decryption of the socket, that is the socket read, and the decrypted reader charges
-  nothing.** Enforcement point: `ChannelBindingTests.testT8TheTLSResponderChargesEveryInputByteFromTheFirst`
-  (a relay counts what the responder was sent; the budget must equal it after the handshake and after a
-  frame — red by 1 byte with the first byte uncharged, by 22 with the pre-fix plaintext charging). **The
-  other M1 peers' `tls13` responders were not measured this way** — unknown, not clean.
+- **A BYTE BOUND DEFINED IN FRAME TERMS IS JUDGED WHERE FRAMES ARE, COUNTED TO THE END OF THE UNIT THE BINDING
+  OPENS, AND READ NO FURTHER THAN THAT UNIT — "subtract what you hold" is holding.** §4.10(g) counts *"every byte of
+  the session's input from its first, the channel binding's own exchange included"*; `-42-A` DRAFT 5 adds *"counting
+  through the transport message that carries the last byte of the session's first `authenticate`, less the bytes of
+  later frames that message carries"*, and §4.2: until it is decided the responder *"holds no input past"* that
+  message. **It used to read** (DRAFT 3 build, 2026-12-02 morning): *"let reads run at most one transport message
+  past the bound, and judge (g) on the input through the first frame's last byte."* Both halves moved. **Count:**
+  go-gen and haskell stopped at the frame's last byte and answered P4-c (`authenticate` ending at 65,534, its
+  message's tag ending at 65,550) with `200`; the tag is input the responder had to receive to read the frame.
+  **Hold:** "one message past the bound" let every one of the five hold past the carrying unit at `tls13`: go-gen
+  through `crypto/tls`'s read-ahead and by reading a whole in-TLS message before delivering any of it; haskell, ocaml,
+  swift and lean by reading the inner `len16 ‖ type ‖ body` message whole, which spans up to five records; lean also by
+  `recv`ing 32 KiB and subtracting what sat in OpenSSL's `rbio`. go-gen and plain also had a 64 KiB `bufio` under the
+  counter from byte one. The earlier entry (2026-10-16, swift K-30: *"charged where the input is read — under `tls13`
+  the socket"*) keeps its charging half. **Rule: before the decision, socket reads stop at the end of the unit the
+  binding authenticates (ecs/plain: the transport message; `tls13`: the TLS record — the reading all six seats built,
+  not yet stated by the text, `-02-c` asks), deliver plaintext as each unit arrives, count through that unit's end,
+  and give back only the later frames' bytes in it. A bufio, a TLS library's read-ahead or a whole-inner-message read
+  before the decision is a hold, whatever the count subtracts.** And the drain after a refused `authenticate` is not
+  (g)'s: lift the count, discard by transport message (never by frame: a frame read buffers up to §4.10(a) and ends
+  at an oversize prefix or an undecodable frame), stop (f)'s clock, and bound it by the declared drain deadline — all
+  five got this wrong somewhere, swift included, which our `-02-b` had told arch was right. **Enforcement point:**
+  each M1 peer's DRAFT 5 tests, red before and with named plants (go-gen `p4_draft5_test.go`,
+  `TestP4HoldsNothingPastTheCarryingMessage`; haskell `test/Draft5P4Spec.hs`; ocaml `test/m1_d5.ml`; swift
+  `HoldAndDrainTests.swift`; lean `Selftest.lean` `d5Cases`), and go's oracle P4-c for the count. **The hold and the
+  drain have no wire row that sees them** (CONTROLS-AND-PLANTS, *a row that reaches a defect*).

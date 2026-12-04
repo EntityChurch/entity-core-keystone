@@ -8735,6 +8735,219 @@ def tlsBudgetCases : IO (List (String × Bool × Bool)) := do
     (s!"§4.10(g) tls13 control: a {fFit}-byte authenticate that fits beside the handshake -> answered ({rFit})",
       rFit == "frame", true) ]
 
+-- ── P4 (PROPOSAL-POST-0.8.3.42-A DRAFT 3): what is pipelined behind `authenticate` is
+-- judged after it ─────────────────────────────────────────────────────────────────
+-- §4.2 (new): "the responder decides the first `authenticate` before it acts on, or counts
+-- toward §4.10(g), any byte past it"; §4.10(g) counts "up to the end of the session's first
+-- `authenticate` frame". Driven against the REAL serveConnection on every binding it
+-- serves: an ~2 KiB `authenticate` and, in the SAME write (so in the same transport message
+-- — one `DATA` carries the authenticate and ~63 KiB of what follows), an ~80 KiB
+-- non-canonical frame that carries the session's input past 64 KiB. P4-a: accepted, so
+-- the 200 and then `400 non_canonical_ecf` on the established session. P4-b: refused (no
+-- proof signature), so the 401, then the close, and nothing answers the pipelined frame.
+-- The control: an `authenticate` whose OWN end lies past (g) still ends with no byte.
+-- BEFORE (until 2026-12-02): (g) was read off the raw count after the whole transport
+-- message carrying the authenticate's tail, so P4-a and P4-b ended with no byte (measured
+-- on the wire, ecs). RED FIRST, on the unmodified peer: the three answer rows (P4-a 200,
+-- P4-a 400, P4-b 401) on each of the three bindings, 2459 · 9 fail of 2468; the control and
+-- P4-b's close rows held (no byte either way).
+
+/-- An ~80 KiB `connect:renew` whose one defect is a non-minimal integer (`xint` 5 as
+`18 05`): `400 non_canonical_ecf`, correlated to `rid`. -/
+def p4BigPayload (rid : String) : ByteArray :=
+  let params := make "primitive/any" (.map
+    [ (.text "xbytes", .bytes (ByteArray.mk (Array.replicate 80000 0x5a))), (.text "xint", .uint 5) ])
+  let exec := make "system/protocol/execute" (.map
+    [ (.text "request_id", .text rid), (.text "uri", .text "system/protocol/connect"),
+      (.text "operation", .text "renew"), (.text "params", toCbor params) ])
+  let b := encV (envelopeToCbor { root := exec, included := [] })
+  (spliceReplace b (encV (.text "xint") ++ bytesOf [0x05]) (encV (.text "xint") ++ bytesOf [0x18, 0x05])).getD b
+
+def p4Cases : IO (List (String × Bool × Bool)) := do
+  let big := p4BigPayload "p4-big"
+  let bigFrame := EntityCore.Net.be32 big.size ++ big
+  let frameOf (e : Envelope) :=
+    let p := EntityCore.Wire.payloadOfEnvelope e
+    EntityCore.Net.be32 p.size ++ p
+  let mut rows : List (String × Bool × Bool) := [
+    ("P4 antecedent: the pipelined frame does not decode canonically",
+      (match EntityCore.Wire.envelopeOfPayloadE big with | .ok _ => false | .error _ => true), true) ]
+  for b in [EntityCore.Channel.Binding.ecs, .tls13, .plain] do
+    -- P4-a: accepted
+    let pa ← tCreate (openGrants := false) (conformance := false)
+    let (ca, _) ← peerSessionOn pa b
+    let authA := authEnvFor clientSelf ca.binding (channel := b.name)
+    tRecord authA
+    cRaw ca (frameOf authA ++ bigFrame)
+    let a1 ← within 4000 (cRead ca)
+    let a2 ← within 4000 (cRead ca)
+    cClose ca
+    let rid (o : Option (Option Envelope)) := match o with
+      | some (some e) => (textField e.root "request_id").getD "" | _ => ""
+    let ans (o : Option (Option Envelope)) := frameAnswer (o.getD none)
+    -- P4-b: refused (the proof unsigned)
+    let pb ← tCreate (openGrants := false) (conformance := false)
+    let (cb, _) ← peerSessionOn pb b
+    let authB := authEnvFor clientSelf cb.binding "auth-u" (sign := false) (channel := b.name)
+    tRecord authB
+    cRaw cb (frameOf authB ++ bigFrame)
+    let r1 ← within 4000 (cRead cb)
+    let rEnd ← endWithin cb 4000
+    cClose cb
+    -- control: the authenticate's own end past (g)
+    let pg ← tCreate (openGrants := false) (conformance := false)
+    let (cg, _) ← peerSessionOn pg b
+    let pad := make "primitive/any" (.map [(.text "pad", .bytes (ByteArray.mk (Array.replicate 70000 1)))])
+    cWrite cg (authEnvFor clientSelf cg.binding (extra := [pad]) (channel := b.name))
+    let rg ← endWithin cg 4000
+    cClose cg
+    rows := rows ++ [
+      (s!"P4-a {b.name}: authenticate + an 80 KiB frame pipelined in one message -> the authenticate is answered 200 (got {ans a1} {rid a1})",
+        ans a1 == (200, "") && rid a1 == "auth-1", true),
+      (s!"P4-a {b.name}: ... then the pipelined frame, on the established session -> 400 non_canonical_ecf (got {ans a2} {rid a2})",
+        ans a2 == (400, "non_canonical_ecf") && rid a2 == "p4-big", true),
+      (s!"P4-b {b.name}: a refused authenticate with the same pipelining -> 401 first (got {ans r1})",
+        ans r1 == (401, "authentication_failed"), true),
+      (s!"P4-b {b.name}: ... then the close, the pipelined frame unanswered ({rEnd})",
+        rEnd == "closed" || rEnd == "eof", true),
+      (s!"P4 control {b.name}: an authenticate whose own end lies past (g) -> ended with no byte ({rg})",
+        rg == "eof" || rg == "failed", true) ]
+  pure rows
+
+-- ── -42-A DRAFT 5 (PROPOSAL-POST-0.8.3.42-A DRAFT 5, §4.2): what the responder HOLDS before
+-- it decides, what ENDS a refused `authenticate`'s drain, and that only the FIRST
+-- `authenticate` is answered ─────────────────────────────────────────────────────────────
+-- K-02b-3 (hold): "until then holds no input past the transport message that carries the
+-- `authenticate`'s last byte". Not observable on the wire, so measured inside the responder:
+-- the REAL respondChannel on each binding, an initiator that writes a ~2 KiB first frame and
+-- ~80 KiB behind it in ONE write, the responder's pre-establishment readFrame, then what it
+-- holds. tls13: no ciphertext read past the record carrying the frame's last byte (the
+-- stack's read buffer is empty) and at most that record's own plaintext left over; ecs/plain:
+-- no byte read past the one message carrying it. RED FIRST on tls13 (the shim's 32 KiB socket
+-- reads, and pullMessage reading the 64 KiB inner message whole); ecs/plain held already
+-- (exact-size reads). PLANTS: (H1) the shim reading RAW_CHUNK again -> row "raw" red;
+-- (H2) pullMessage ignoring `want` -> row "plaintext" red.
+-- K-02b-4 (drain): "the drain discards what it reads and holds none of it, so §4.10(g) does
+-- not end it: it ends at the initiator's `CLOSE`, at the transport's end, or at the drain
+-- deadline (§4.0)". Against the REAL serveConnection, the (f) deadline at 1.5 s: a refused
+-- `authenticate`, then, past the (f) deadline, ~240 KiB (well past (g)) and a frame header
+-- declaring 2 GiB: the transport stays open until our CLOSE, then ends. RED FIRST on every
+-- binding: the (f) watchdog ended the drain at 1.5 s.
+-- Obligation 5: a refused `authenticate` (signature, or refused at the receive boundary for
+-- its bytes) with a VALID `authenticate` pipelined behind it in one write: the refusal, then
+-- the close; the second is never answered. Held already.
+
+def d5Frame (p : ByteArray) : ByteArray := EntityCore.Net.be32 p.size ++ p
+
+/-- (first frame's size, frame-stream plaintext held past it, ciphertext held unopened, raw
+bytes read after the binding's exchange) at the responder after its pre-establishment
+readFrame, or `none` when the setup failed. -/
+def d5HoldProbe (b : EntityCore.Channel.Binding) : IO (Option (Nat × Nat × Nat × Nat)) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let rT ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    let cnt ← IO.mkRef 0
+    match ← EntityCore.Transport.respondChannel b s cnt with
+    | none => EntityCore.Net.tcpClose s; pure none
+    | some sio =>
+      let hs ← sio.bytesIn.get
+      IO.sleep 500   -- everything the initiator wrote has arrived at the socket
+      match ← EntityCore.Session.readFrame sio (some EntityCore.Peer.maxPreAuthBytes) with
+      | .payload p =>
+        let held := (← sio.buf.get).size
+        let r ← match sio.chan with
+          | .tls t =>
+            let raw := (← EntityCore.Session.tlsHeldRaw t).toNat
+            let un := (← EntityCore.Session.tlsUnconsumed t).toNat
+            pure (some (p.size, held + (un - raw), raw, (← EntityCore.Session.tlsRawIn t).toNat - hs))
+          | _ => pure (some (p.size, held, 0, (← sio.bytesIn.get) - hs))
+        EntityCore.Net.tcpClose s
+        pure r
+      | _ => EntityCore.Net.tcpClose s; pure none) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  let some cio ← EntityCore.Transport.initiateChannel b c (← IO.mkRef 0) [EntityCore.Session.suiteName]
+    | EntityCore.Net.tcpClose c; pure none
+  let _ ← EntityCore.Session.sendStream cio
+    (d5Frame (ByteArray.mk (Array.replicate 2000 7)) ++ d5Frame (ByteArray.mk (Array.replicate 80000 9)))
+  let r ← within 5000 (IO.wait rT)
+  cClose cio
+  pure (match r with | some (.ok v) => v | _ => none)
+
+def d5Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  for b in [EntityCore.Channel.Binding.ecs, .tls13, .plain] do
+    let h ← d5HoldProbe b
+    let (sz, plain, raw, read) := h.getD (0, 0, 0, 0)
+    -- one transport message: tls13's record carries at most 16,384 plaintext bytes; ecs and
+    -- plain carry at most 65,535 after a 2-byte length
+    let msgMax := if b == .tls13 then 16384 else 65535
+    rows := rows ++ [
+      (s!"K-02b-3 {b.name}: the responder read the first frame ({sz} bytes)", h.isSome && sz == 2000, true),
+      (s!"K-02b-3 {b.name} raw: no ciphertext read past the record carrying its last byte (held unopened: {raw})",
+        h.isSome && raw == 0, true),
+      (s!"K-02b-3 {b.name} plaintext: what it holds past the frame is the rest of that one message (held {plain} < {msgMax})",
+        h.isSome && plain < msgMax, true),
+      (s!"K-02b-3 {b.name}: raw input read after the exchange is the frame's message, never the 80 KiB behind it (read {read})",
+        h.isSome && read < 2000 + 4 + msgMax + 64, true) ]
+  for b in [EntityCore.Channel.Binding.ecs, .tls13, .plain] do
+    -- K-02b-4: the drain outlives (f) and (g), and ends at our CLOSE
+    let p ← tCreate (openGrants := false) (conformance := false)
+    p.limits.authDeadlineMs.set 1500
+    let t0 ← nowN
+    let (c, _) ← peerSessionOn p b
+    let authU := authEnvFor clientSelf c.binding "auth-u" (sign := false) (channel := b.name)
+    tRecord authU
+    cRaw c (d5Frame (EntityCore.Wire.payloadOfEnvelope authU))
+    let r1 ← within 3000 (cRead c)
+    let rClose ← endWithin c 3000
+    let now ← nowN
+    if now < t0 + 2300 then IO.sleep (UInt32.ofNat (t0 + 2300 - now))
+    for _ in [0:3] do
+      let _ ← EntityCore.Session.sendStream c (d5Frame (ByteArray.mk (Array.replicate 80000 3)))
+    let _ ← EntityCore.Session.sendStream c (EntityCore.Net.be32 0x7fffffff ++ ByteArray.mk (Array.replicate 1000 4))
+    let stillOpen ← within 800 (EntityCore.Net.tcpRecvExact c.fd 1)
+    EntityCore.Session.sendClose c
+    let ended ← within 3000 (EntityCore.Net.tcpRecvExact c.fd 65536)
+    cClose c
+    rows := rows ++ [
+      (s!"K-02b-4 {b.name}: a refused authenticate -> 401, then the responder's CLOSE (got {frameAnswer (r1.getD none)}, {rClose})",
+        frameAnswer (r1.getD none) == (401, "authentication_failed") && rClose == "closed", true),
+      (s!"K-02b-4 {b.name}: the drain is not ended by the (f) deadline, (g), or a declared 2 GiB frame: the transport is open until our CLOSE",
+        stillOpen.isNone, true),
+      (s!"K-02b-4 {b.name}: ... and it ends after our CLOSE", ended.isSome, true) ]
+  for b in [EntityCore.Channel.Binding.ecs, .tls13, .plain] do
+    -- obligation 5: only the session's first authenticate is answered
+    for refusedAtBoundary in [false, true] do
+      let p ← tCreate (openGrants := false) (conformance := false)
+      let (c, _) ← peerSessionOn p b
+      let good := authEnvFor clientSelf c.binding "auth-2" (channel := b.name)
+      tRecord good
+      let firstBytes ←
+        if refusedAtBoundary then do
+          -- an `included` entity with a non-minimal integer: refused for its bytes (400)
+          let x := make "primitive/any" (.map [(.text "xint", .uint 5)])
+          let e := authEnvFor clientSelf c.binding "auth-1" (extra := [x]) (channel := b.name)
+          tRecord e
+          let pl := EntityCore.Wire.payloadOfEnvelope e
+          pure ((spliceReplace pl (encV (.text "xint") ++ bytesOf [0x05]) (encV (.text "xint") ++ bytesOf [0x18, 0x05])).getD pl)
+        else do
+          let e := authEnvFor clientSelf c.binding "auth-1" (sign := false) (channel := b.name)
+          tRecord e
+          pure (EntityCore.Wire.payloadOfEnvelope e)
+      cRaw c (d5Frame firstBytes ++ d5Frame (EntityCore.Wire.payloadOfEnvelope good))
+      let r1 ← within 3000 (cRead c)
+      let rEnd ← endWithin c 3000
+      cClose c
+      let want := if refusedAtBoundary then 400 else 401
+      rows := rows ++ [
+        (s!"obligation 5 {b.name}: a refused authenticate ({if refusedAtBoundary then "its bytes" else "its signature"}) with a valid one pipelined -> {want} (got {frameAnswer (r1.getD none)})",
+          (frameAnswer (r1.getD none)).1 == want, true),
+        (s!"obligation 5 {b.name}: ... then the close; the second authenticate is never answered ({rEnd})",
+          rEnd == "closed", true) ]
+  pure rows
+
 -- ── K-31-1: amendment DRAFT 2 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-
 -- ITSELF, sha256 3d213525…). One group per ruling; every row names its ruling id, and each
 -- group's PLANT line is the defect executed against it (K-31-1 report).
@@ -12261,7 +12474,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
     ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do

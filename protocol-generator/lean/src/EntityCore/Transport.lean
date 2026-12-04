@@ -380,11 +380,18 @@ behind it is read before it is decided; a refused `authenticate` discards what w
 pipelined. Any other frame — a response, a root of another type, another operation, a
 frame that does not decode and is not an `authenticate` — ends the session with no frame.
 §4.10(g): a frame that would carry the session past the pre-establishment byte bound
-ends it too. -/
+ends it too — on its declared length, before its body is read, and again on the count at its
+end. That count stops at the end of this frame (P4, PROPOSAL-POST-0.8.3.42-A DRAFT 3): what
+is pipelined behind the first `authenticate` is judged after it, so bytes past its end — the
+rest of the transport message carrying its tail included — are neither counted nor read
+until it is decided; accepted, they are frames on the established session (the bound is
+lifted), refused, they are drained unanswered. BEFORE (until 2026-12-02): (g) was read off
+`bytesIn`, the raw count after the whole transport message carrying the frame's tail, so an
+`authenticate` sharing a message with a large pipelined frame ended the session unanswered. -/
 def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
-  match ← EntityCore.Session.readFrame cio.sio with
+  match ← EntityCore.Session.readFrame cio.sio (some EntityCore.Peer.maxPreAuthBytes) with
   | .payload payload =>
-    if (← cio.sio.bytesIn.get) > EntityCore.Peer.maxPreAuthBytes then return .dropped
+    if (← cio.sio.bytesInToHere) > EntityCore.Peer.maxPreAuthBytes then return .dropped
     match EntityCore.Wire.envelopeOfPayloadE payload with
     | .error cause =>
       -- -41-B G1 (DRAFT 6): a frame refused before establishment for its NESTING DEPTH
@@ -413,27 +420,36 @@ def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
   | .tooLarge _ => return .dropped
   | _ => return .dropped
 
-/-- Read and discard until the other end's `CLOSE` or the transport ends, bounded by
-`deadline` (epoch ms) through the caller's watchdog. -/
+/-- A refused `authenticate`'s drain (§4.2 as PROPOSAL-POST-0.8.3.42-A DRAFT 5 amends it,
+K-02b-4): "the drain discards what it reads and holds none of it, so §4.10(g) does not end
+it: it ends at the initiator's `CLOSE`, at the transport's end, or at the drain deadline
+(§4.0)". So it reads transport messages and throws each away whole — no frame is parsed, so
+no frame's declared size can end it, and nothing is kept past the message being read; the
+drain deadline is the caller's watchdog, re-armed at the refusal (`serveConnection`).
+BEFORE (until 2026-12-02): it read FRAMES (a frame up to §4.10(a)'s bound buffered whole
+before it was dropped) and ran under the §4.10(f) watchdog, so the authenticate deadline,
+not the drain deadline, ended it. -/
 partial def drainUntilClosed (sio : SessionIO) : IO Unit := do
-  match ← EntityCore.Session.readFrame sio with
-  | .payload _ => drainUntilClosed sio
-  | .tooLarge n => if ← EntityCore.Session.discardExact sio n then drainUntilClosed sio
-  | _ => pure ()
+  sio.buf.set ByteArray.empty
+  match ← EntityCore.Session.pullMessage sio with
+  | .data => drainUntilClosed sio
+  | _ => sio.buf.set ByteArray.empty
 
 /-- The §4.10(f) watchdog: if the session is not established by `deadline`, end the
 transport (both directions), which wakes a reader blocked in recv. `finished` guards the
 fd: it is set, under the same lock, before the fd is closed, so a reused fd is never
-touched. -/
+touched. `deadline` is a ref: a refused `authenticate` re-arms it to the drain deadline
+(K-02b-4), since (f) bounds the wait for an `authenticate`, and that one has been decided. -/
 partial def preAuthWatchdog (fd : UInt32) (conn : Conn) (finished : Std.Mutex Bool)
-    (deadline : Nat) : IO Unit := do
+    (deadline : IO.Ref Nat) : IO Unit := do
   if (← conn.established.get) || (← finished.atomically get) then return
   let now := (← EntityCore.Net.nowMs ()).toNat
-  if now ≥ deadline then
+  let d ← deadline.get
+  if now ≥ d then
     finished.atomically do
       if !(← get) && !(← conn.established.get) then EntityCore.Net.tcpShutdown fd 2
   else
-    IO.sleep (UInt32.ofNat (min (deadline - now) 50))
+    IO.sleep (UInt32.ofNat (min (d - now) 50))
     preAuthWatchdog fd conn finished deadline
 
 /-- The responder's half of `binding`'s exchange (§4.0a): the established channel, or
@@ -495,7 +511,7 @@ def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Bi
   let preAuthLeft ← IO.mkRef false
   let leavePreAuth : IO Unit := do
     if !(← preAuthLeft.get) then preAuthLeft.set true; peer.limits.leavePreAuth
-  let deadline := (← EntityCore.Net.nowMs ()).toNat + (← peer.limits.authDeadlineMs.get)
+  let deadline ← IO.mkRef ((← EntityCore.Net.nowMs ()).toNat + (← peer.limits.authDeadlineMs.get))
   let _ ← IO.asTask (preAuthWatchdog fd conn finished deadline) .dedicated
   let count ← IO.mkRef 0
   let res ← try respondChannel binding fd count catch _ => pure none
@@ -517,7 +533,9 @@ def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Bi
     | .refused =>
       -- §4.6: the coded 401/400 went out BEFORE the drain and close. Nothing is
       -- admitted, so our CLOSE follows at once; then read and discard until the other
-      -- end's CLOSE (bounded by the watchdog).
+      -- end's CLOSE, the transport's end, or the DRAIN deadline (§4.0, the watchdog
+      -- re-armed here; K-02b-4) — never (f)'s, and never §4.10(g).
+      deadline.set ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
       EntityCore.Session.sendClose sio
       drainUntilClosed sio
       EntityCore.Session.closeNotify sio

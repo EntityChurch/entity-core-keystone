@@ -42,6 +42,16 @@ type Channel interface {
 	SentClose() bool
 	// Established lifts the §4.10 (g) pre-establishment byte bound.
 	Established()
+	// InputThrough is §4.10 (g)'s count at the frame stream's read position: every byte
+	// of the session's input from its first, the binding's exchange included, through the
+	// END of the transport message (tls13: the TLS record) carrying the last frame-stream
+	// byte Read has delivered, its framing and tag included, less that message's bytes
+	// not yet delivered — at the end of the first frame, the later frames' bytes
+	// (PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-2). A bounded responder reads nothing past
+	// that message (K-02b-3). The responder reads it at the end of its first frame. The
+	// reading goroutine only. BEFORE (until 2026-12-02, DRAFT 3): through the delivered
+	// byte, the message's trailer uncounted.
+	InputThrough() int64
 	// Close ends the transport (and wipes keys). On tls13 it sends close_notify only
 	// when CLOSE has been both sent and received.
 	Close() error
