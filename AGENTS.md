@@ -231,7 +231,7 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3.26` is the newest vendored**, unreleased `dev` text: `.25` (never vendored) plus the fold of the post-`.25` proposal A at revision 15 — the encrypted session. M1 implements `.26`, session included, and is measured at it (session mode); the other 41 catch up to `.26`, not to `.24`. `v0.8.3` is the released `0.8.2.32` text
+spec snapshot — **`v0.8.3.28` is the newest vendored**, unreleased `dev` text: the fold of carried-request DRAFT 8, channel DRAFT 7 and proposal B (`.27`, never vendored) plus a restatement fix that moves no rule; the bindings are now their own documents under its `channels/`. `v0.8.3.26` is the encrypted session. M1 implements `.26` with DRAFT 7 behind one switch and owes `.28`; the other 41 catch up to `.28`, not to `.24`. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
 **`0.8.3.26` on the 5 M1 rows, `0.8.2.31` on 29 and `0.8.2.25` on 12** (`spec_pin` per peer, counts

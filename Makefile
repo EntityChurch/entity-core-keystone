@@ -152,7 +152,7 @@ lint:
 	for m in protocol-generator/shared/spec-data/*/MANIFEST.md; do \
 	  [ -e "$$m" ] || continue; any=1; d=$$(dirname "$$m"); \
 	  sums=$$(awk '{ fn=""; sha=""; \
-	    if (match($$0, /[A-Za-z0-9._-]+\.md/)) fn=substr($$0,RSTART,RLENGTH); \
+	    if (match($$0, /[A-Za-z0-9._\/-]+\.md/)) fn=substr($$0,RSTART,RLENGTH); \
 	    if (match($$0, /[0-9a-f]{64}/))        sha=substr($$0,RSTART,RLENGTH); \
 	    if (fn!="" && sha!="") print sha"  "fn }' "$$m"); \
 	  [ -n "$$sums" ] || { echo "  ERROR: no SHA-256 pins parsed from $$m" >&2; exit 1; }; \
