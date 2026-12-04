@@ -202,9 +202,11 @@ allTypes =
       , ("public_key", fref "primitive/bytes")
       ]
   , def "system/peer-id" `withExtends` "primitive/string"
+    -- post-0.8.3.30 C DRAFT 5 §2 item 7a: `algorithm` is REMOVED from the type
+    -- (a received member is ignored under MUST-ignore). Pinned ahead of the corpus
+    -- in TypeRegistrySpec until the shared vectors move.
   , def "system/signature" `withFields`
-      [ ("algorithm", fref "primitive/string")
-      , ("signature", fref "primitive/bytes")
+      [ ("signature", fref "primitive/bytes")
       , ("signer", fref "system/hash")
       , ("target", fref "system/hash")
       ]

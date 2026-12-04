@@ -296,12 +296,12 @@ let b_rows ~check =
   let ar = Sess.rpc_env c auth in
   check "B1 authenticate's response is signed by the responder and names the authenticate envelope"
     (match ar with Some e -> response_signed p e && named e = Some (Model.envelope_name auth) | None -> false);
-  check "B1 ... its signature names our key type, signer our identity hash"
+  check "B1 ... its signature carries no `algorithm` (C DRAFT 5 item 7a), signer our identity hash"
     (match ar with
      | Some e ->
          List.exists
            (fun (_, (sg : Model.entity)) ->
-             sg.Model.typ = "system/signature" && Model.text_field sg "algorithm" = Some "ed25519"
+             sg.Model.typ = "system/signature" && Model.field sg "algorithm" = None
              && Model.bytes_field sg "signer" = Some p.Peer.identity.Identity.identity_hash
              && Model.bytes_field sg "target" = Some e.Model.root.Model.hash)
            e.Model.included

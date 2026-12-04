@@ -181,8 +181,22 @@ extension Peer {
     /// rewritten. Written: each LINK (`system/capability/token`) into the content store; the
     /// `system/peer` of its granter (each signer, for a K-of-N root) and its grantee into the
     /// content store; each signature over the link BY ITS GRANTER (each signer) at its §3.5
-    /// slot `/{signer peer_id}/system/signature/{hex(link)}`, through `Store.bind`'s S-10 slot
-    /// rule (verify before bind, never displace a verified one). Nothing else.
+    /// invariant pointer `/{signer peer_id}/system/signature/{hex(link)}` (§6.5 *Signature
+    /// storage*). Nothing else.
+    ///
+    /// post-0.8.3.30 C DRAFT 5: this is §6.5's surviving bullet ("a handler that stores
+    /// authority for later persists exactly what verifying it later needs"; item 3a: "the holder
+    /// of a capability keeps its links' signatures while it holds the capability"), and the checks
+    /// are made HERE, before anything is stored. Candidates in `included` are LOCATED by `target`
+    /// (the link) and `signer` (the link's granter, a signer for a K-of-N root) — item 2 — and
+    /// judged by the math alone: the bytes verify over the link's hash under the key of the
+    /// EXPECTED signer (item 2a), whose `system/peer` must hash, as `{public_key, key_type}`, to
+    /// that granter hash (`Store.verifiesOver`; verifier from `key_type`). A pointer that already passes §3.5's read recipe is
+    /// left as it is; one that does not (empty, or holding something that does not verify
+    /// there) takes the verified signature: nothing is permanent at a pointer, and a peer that
+    /// stores a signature there SHOULD store one that verifies there (§3.5 as amended).
+    /// BEFORE: the checks were delegated to `Store.bind`'s S-10 slot rule, and any bound
+    /// pointer was skipped.
     func persistAuthority(_ cap: Entity, view: [HashKey: Entity]) async {
         func resolve(_ h: [UInt8]) async -> Entity? {
             if let e = await store.getByHash(h) { return e }
@@ -203,10 +217,12 @@ extension Peer {
             if let g = link.data.bytesAt("grantee") { await keepPeer(g) }
             for sig in Capability.signaturesTargeting(lh, in: view) {
                 guard let sh = sig.data.bytesAt("signer"), signers.contains(where: { $0.elementsEqual(sh) }),
-                      let sp = await resolve(sh), sp.type == "system/peer", let pid = Capability.peerIDOf(sp) else { continue }
-                let slot = "/" + pid + "/system/signature/" + Hex.encode(lh)
-                if await store.isBound(path: slot) { continue }
-                _ = await store.bind(path: slot, sig, view: view)
+                      let sp = await resolve(sh), sp.type == "system/peer",
+                      let spID = Store.identityHash(of: sp), spID.elementsEqual(sh),
+                      Store.verifiesOver(sig, signer: sp, target: lh),
+                      let pointer = Store.signaturePointer(signer: sp, target: lh) else { continue }
+                if await store.signatureFoundAtPointer(signer: sp, target: lh) { continue }
+                await store.bind(path: pointer, sig)
             }
             guard let ph = link.data.bytesAt("parent") else { return }
             current = await resolve(ph)
@@ -215,8 +231,9 @@ extension Peer {
 
     /// `unregister` (post-0.8.3.25 rev 5, §6.2 / §6.13(a)): unbinds the manifest, the
     /// interface and the grant at `system/capability/grants/{pattern}`. **It removes no
-    /// signature**: a signature is not authority (markers are, S-7) and a verified
-    /// signature binding is never displaced (S-10); an orphaned one is harmless. BEFORE
+    /// signature** (§6.2 as amended by post-0.8.3.30 C DRAFT 2 §2 item 5 — the clause "a
+    /// verified signature binding is never displaced" is struck with the rule it cited): a
+    /// signature is not authority (markers are, S-7); an orphaned one is harmless. BEFORE
     /// (2026-10-08): it unbound `system/signature/{hex(grant)}` for whatever token the
     /// grant path named at the time — a path anyone with a capability on it can rebind
     /// to another token this peer signed, deleting that token's verified signature.

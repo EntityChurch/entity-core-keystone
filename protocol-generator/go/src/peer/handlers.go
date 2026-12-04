@@ -753,34 +753,16 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	// subtrees — is an ordinary authorized write of an entity with no type-specific
 	// meaning. BEFORE: a system/peer/revocation bound there only as its key's verified
 	// statement, and anything else was 403 permission_denied.)
-	// S-10: a signature slot binds only a signature that verifies there (the check is
-	// Store.bindWhen's). The signer it names is resolved from the content store, so the
-	// signer's system/peer, from the request's view, is stored first — exactly the one
-	// entity the statement names; it is what re-verifying the binding needs.
-	if entity.Type == "system/signature" {
-		if sh, ok := entity.Bytes("signer"); ok {
-			if sp, ok := capResolve(ctx.included, p.store)(sh); ok && sp.Type == "system/peer" {
-				p.store.PutEntity(sp)
-			}
-		}
-	}
-	// D-17 (post-0.8.3.29 DRAFT 2, F166): Store.Bind refuses ONLY at a signature slot
-	// /{p}/system/signature/{hex(t)}, and only when the entity is not a system/signature,
-	// its target is not t (compared, signatureVerifiesAtSlot), its signer does not derive
-	// p, it does not verify, or the slot holds a DIFFERENT verifying signature. That is
-	// 400 signature_path_conflict, and nothing is bound at that path or any other — the
-	// signature is never relocated to the slot it does derive (bindCarriedSignatures
-	// below does not run). A put of the same signature already bound binds (prev == next).
-	// Ingestion is unchanged: a carried signature whose slot is taken is skipped, never a
-	// refusal (§3.5 "never displaced"; keystone F167).
-	// BEFORE (2026-10-20): 403 permission_denied — the handler's-own-grant code, for a
-	// fault in the caller's bytes.
-	if !p.store.Bind(path, entity) {
-		return errOutcome(400, "signature_path_conflict", "tree: a signature slot binds only a signature over its target, by its signer, that verifies, and never displaces a verified one (section 3.5, D-17)")
-	}
-	// S-10 rev 9: an operation that binds an entity also binds the verified signatures
-	// its `included` carries OVER THAT ENTITY. The only carried material put persists.
-	p.bindCarriedSignatures(entity, ctx.included)
+	// Proposal C DRAFT 2 (post-0.8.3.30): a put at /{p}/system/signature/{hex(t)} is an
+	// ordinary write under the caller's capability — whatever entity it is, by whoever's
+	// key — and the put stores the entity it names and NOTHING from `included` (§6.5:
+	// the auto-binding bullet is removed; carrying persists nothing, no exception).
+	// BEFORE (0.8.3.26 S-10 … 0.8.3.30 D-17, until 2026-10-25): the store refused a slot
+	// bind that did not verify there or would displace a verified one (400
+	// signature_path_conflict), the signer's system/peer was copied from `included` into
+	// the content store so the slot check could resolve it, and bindCarriedSignatures
+	// bound every verifying signature `included` carried over the put entity.
+	p.store.Bind(path, entity)
 	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
 }
 
@@ -1358,9 +1340,10 @@ func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {
 	// D6 (2026-10-11): the unregister guard on the grow-only subtrees is removed with the
 	// reservation; unregister is authorized by the capability check alone, like register.
 	// Rev 5 (§6.2/§6.13(a)): unregister unbinds the manifest, the interface and the
-	// grant at system/capability/grants/{pattern}, and REMOVES NO SIGNATURE — a
-	// signature is not authority (markers are, S-7) and a verified binding is never
-	// displaced (S-10). BEFORE (until 2026-10-08): it unbound the signature over
+	// grant at system/capability/grants/{pattern}, and "removes no signature"
+	// (proposal C DRAFT 2 §2 item 5; the old justification, "a verified signature
+	// binding is never displaced", is withdrawn with the permanence it cited — a
+	// signature is not authority, markers are, S-7). BEFORE (until 2026-10-08): it unbound the signature over
 	// whatever token grants/{pattern} named at the time, a path anyone holding a
 	// capability on it can rebind — so rebinding it to another token the peer signed,
 	// then unregistering, deleted that token's verified signature.

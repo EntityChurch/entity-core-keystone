@@ -322,3 +322,48 @@ spanning `DATA` bodies) already held (`Session.take` reassembles); `test/m1_post
 proves it. PD-2: this peer originates only over the session it is serving (the §6.11
 reentry seam) and never dials, so there is no refuse-before-connect path to change.
 
+
+## A-OC-013: core proposal C DRAFT 5 (post-0.8.3.30) — readings taken where the text is silent · BUILT, provisional
+
+Built 2026-10-25 against `PROPOSAL-POST-0.8.3.30-C-A-SIGNATURE-MEANS-WHAT-ITS-MATH-SAYS-AND-THE-INVARIANT-POINTER-IS-WHERE-YOU-LOOK`
+(DRAFT 5, §2 and §6); `test/m1_c5.ml`.
+
+| ruling | built as |
+|---|---|
+| item 2 — at a pointer no field is compared | `Capability.signature_found_at` = `Identity.verify_over ~target` on what the pointer holds |
+| item 2 / 2a — in `included`, locate by `target`/`signer`, verify over the asked hash under the expected key | `Capability.verifying_signature` → `Identity.verify_over ~target` |
+| item 3a — `unregister` removes none of the peer's own signatures | unchanged (`Peer.unregister` unbinds manifest, interface, grant only); C5-KEPT |
+| item 7 — strict verification, the exact set | `Sign.verify`: S < L, canonical A and R, A and R not small-order (explicit), then mirage-crypto-ec's cofactorless equation |
+| item 7a — `algorithm` removed | `Identity.sign_entity` emits none; `system/signature` type def drops it (pinned digest `7f2fdbed…`) |
+| item 3c — `system/signature:keep` | `Peer.signature_keep`; bootstrap handler, no scope, no grant |
+
+Readings this peer took where the text does not say:
+
+1. **`keep`'s refusal order.** The text lists the refusals unordered. Built: shape (`400
+   invalid_params`) → identity is the identity `signer` names → key_type verifiable → bytes
+   verify (all `400 signature_unverified`) → held (`404 target_not_held`) — the request-only
+   checks first, the state-reading check last. Keystone has asked arch to rule it.
+2. **An unverifiable key_type at `keep`.** The text answers `400 signature_unverified`; §1.5
+   would make it `400 unsupported_key_type`. Built to the text; keystone has filed the
+   conflict.
+3. **A `signature` member missing `signer`, `target` or `signature` bytes** is read as
+   *"params not decodable as the keep-request shape"* → `400 invalid_params` (the text names
+   only an absent `identity` there).
+4. **`system/signature/keep-request` and `/keep-result` are NOT published as core types.**
+   §2 item 3c defines them in §6.2 but amends neither §9.5's floor nor its count, and this
+   peer publishes exactly the 54 (`test/m1_session.ml` S6). The handler's interface names
+   them as its input/output types. Ask: do they join the §9.5 floor?
+5. **The peer's own handlers keep tree get/put over `/*/system/signature/*`** in their
+   internal grants (`system/capability`, `system/handler` — `authority_to_persist` writes a
+   presented chain's link signatures at their signers' pointers when `register`/`configure`
+   store authority). §2 item 3c: *"A peer SHOULD NOT grant tree write under any
+   `system/signature/` path"*; item 3a: *"the holder of a capability keeps its links'
+   signatures"*. These are the peer's own internal grants, not grants to a caller, and the
+   SHOULD was not acted on. Ask: should a handler that stores authority for later keep link
+   signatures through `keep` (or the peer's own write) instead of a path grant?
+6. **At a pointer, is the entity's `type` a field?** Built: yes, and not compared —
+   `Capability.signature_found_at` and keep's `bind_unless` test read only the `signature` bytes.
+
+**M1 cohort agreement (2026-10-25).** The five M1 peers (go, haskell, ocaml, lean, swift) were built to DRAFT 5 independently and diverged on three readings the text does not settle explicitly; they now agree, each pinned by a unit test in every peer: **(D1)** at an invariant pointer the entity's `type` is a field and is not compared — an entity at `/{B}/system/signature/{hex(H)}` is B's signature over H iff its `signature` bytes verify over H under B's key, whatever its `type` (finding candidates in `included` still filters on type/target/signer); **(D2)** a keep whose `signature` member is not a map, or lacks any of `signer`, `target`, `signature` (bytes), is the input_type's shape failing → `400 invalid_params` (step a), never `signature_unverified`; **(D3)** `system/signature/keep-request` / `keep-result` are NOT published in the peer's type set — the §9.5 floor stays exactly 54 (the proposal does not amend §9.5). These are agreed readings, not text; a ruling from arch supersedes them. Here all three were already so in source (items 3, 4, 6); the pins are
+`test/m1_c5.ml` C5-REPAIR's other-typed-entity rows (D1), C5-SHAPE's signature-lacking rows (D2),
+C5-AUTH's not-published / exactly-54 rows (D3).

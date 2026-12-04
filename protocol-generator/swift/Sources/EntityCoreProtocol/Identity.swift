@@ -53,13 +53,13 @@ public struct Identity: Sendable {
     }
 
     /// Build a `system/signature` entity (§3.5) over `target` by this identity.
-    /// `signer` = this identity's hash (the peer-entity content_hash).
+    /// `signer` = this identity's hash (the peer-entity content_hash). No `algorithm` member:
+    /// post-0.8.3.30 C DRAFT 5 item 7a removes it from `system/signature` (BEFORE: `"ed25519"`).
     public func signatureEntity(target: [UInt8]) throws(CodecError) -> BuiltEntity {
         let sig = try sign(contentHash: target)
         return try Model.make(type: "system/signature", fields: [
             ("target", .bytes(target)),
             ("signer", .bytes(identityHash)),
-            ("algorithm", .text("ed25519")),
             ("signature", .bytes(sig)),
         ])
     }

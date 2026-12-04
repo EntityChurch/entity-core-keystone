@@ -153,7 +153,8 @@ final class GrantDispatchTests: XCTestCase {
                      403, "permission_denied", "B-2: a registered handler's missing grant")
     }
 
-    // A grant left at a no-scope built-in's path by a pre-B-2 run is unbound at boot.
+    // A grant left at a no-scope built-in's path by a pre-B-2 run is unbound at boot (its
+    // signature is not — C DRAFT 5 item 3a).
     // PLANT: skip the stale-grant unbind in installHandler.
     func testB2StaleEmptyGrantIsUnboundAtBoot() async throws {
         let p = try await peer()
@@ -166,8 +167,11 @@ final class GrantDispatchTests: XCTestCase {
         let restored = try await Peer(seed: seed, conformanceHandlers: true, restoring: p.store)
         let g = await restored.store.isBound(path: grantPath("system/validate/echo"))
         XCTAssertFalse(g, "the pre-B-2 empty grant survived the boot")
+        // post-0.8.3.30 C DRAFT 5 item 3a: "A peer keeps the signatures over its own handler grants
+        // … at its own invariant pointers; `unregister` removes none of them" — the boot clean-up
+        // is the same: the stale grant goes, its signature stays. BEFORE: asserted it was unbound.
         let sig = await restored.store.isBound(path: sigPath(stale.hash))
-        XCTAssertFalse(sig, "its signature survived the boot")
+        XCTAssertTrue(sig, "its signature is the peer's own, and stays")
     }
 
     // (1b) THE .31 RECIPE'S R5 RE-POINTED. R5 pinned `403 capability_denied` for an
@@ -295,7 +299,7 @@ final class GrantDispatchTests: XCTestCase {
 
     // (6d) a signature entity that NAMES the grant and the local signer but whose bytes
     // do not verify (go's lesson: without this row, dropping only the verify survives).
-    // PLANT: drop the `verifySignature` call.
+    // PLANT: drop the `verifySignatureBytes` call.
     func testForgedSignatureBytesArePermissionDenied() async throws {
         let p = try await peer()
         let grant = await p.store.getAt(path: grantPath(granted))
@@ -303,51 +307,60 @@ final class GrantDispatchTests: XCTestCase {
         let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(7))]).hash)
         let forged = try Model.make(type: "system/signature", fields: [
             ("target", .bytes(g)), ("signer", .bytes(local.identityHash)),
-            ("algorithm", .text("ed25519")), ("signature", .bytes(try XCTUnwrap(other.data.bytesAt("signature")))),
+            ("signature", .bytes(try XCTUnwrap(other.data.bytesAt("signature")))),
         ])
-        // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
-        // verify at the slot, and the slot holds a verified signature — so the plant goes
-        // through the test seam to keep validateOwnGrant's own clause observable.
-        let refused = await p.store.bind(path: sigPath(g), forged.entity)
-        XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
-        await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), forged.entity)
+        // post-0.8.3.30 C DRAFT 2: no write rule at a signature pointer — the store binds it (a
+        // party granted a write there can replace the signature), and validateOwnGrant's own
+        // read-recipe check is what refuses it, failing closed (§2 item 5a). BEFORE: the store
+        // refused the bind (S-10) and the plant went through a test seam, now deleted.
+        let bound = await p.store.bind(path: sigPath(g), forged.entity)
+        XCTAssertTrue(bound, "no write rule: the store binds whatever is written at the pointer")
         assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6d (bad bytes)")
     }
 
     // (6e) a GENUINE local signature over some OTHER entity, bound at the grant's
-    // signature path. It verifies cryptographically and proves nothing about the grant.
-    // PLANT: drop the target == grant-hash check.
+    // signature path. Its bytes do not verify over the GRANT's hash (C DRAFT 5 item 2: the
+    // math is over the hash asked about, never the entity's own `target`).
+    // PLANT: verify over the entity's `target` field instead of the grant hash.
     func testSignatureOverAnotherEntityIsPermissionDenied() async throws {
         let p = try await peer()
         let grant = await p.store.getAt(path: grantPath(granted))
         let g = try XCTUnwrap(grant?.contentHash)
         let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(8))]).hash)
-        // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
-        // verify at the slot, and the slot holds a verified signature — so the plant goes
-        // through the test seam to keep validateOwnGrant's own clause observable.
-        let refused = await p.store.bind(path: sigPath(g), other.entity)
-        XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
-        await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), other.entity)
+        // post-0.8.3.30 C DRAFT 2: no write rule at a signature pointer — the store binds it (a
+        // party granted a write there can replace the signature), and validateOwnGrant's own
+        // read-recipe check is what refuses it, failing closed (§2 item 5a). BEFORE: the store
+        // refused the bind (S-10) and the plant went through a test seam, now deleted.
+        let bound = await p.store.bind(path: sigPath(g), other.entity)
+        XCTAssertTrue(bound, "no write rule: the store binds whatever is written at the pointer")
         assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6e (target)")
     }
 
-    // (6f) the local key's genuine signature over the grant, but the binding names
-    // ANOTHER identity as signer. PLANT: drop the signer == local check.
-    func testSignatureNamingAnotherSignerIsPermissionDenied() async throws {
+    // (6f) the local key's genuine signature over the grant, but the binding names ANOTHER
+    // identity as signer — a RELABEL. post-0.8.3.30 C DRAFT 5 §2 item 2: "the fields locate; the
+    // math judges. At a pointer no field of the entity is compared" — its bytes verify over the
+    // grant under the local key, so it IS the peer's signature over the grant, and the grant
+    // validates (the request reaches the handler, which answers on its own params). BEFORE
+    // (DRAFT 2): 403 permission_denied, the signer == local comparison (F173's relabel).
+    // Control: junk bytes at the same pointer → 403 permission_denied (row 6d's shape).
+    func testSignatureNamingAnotherSignerIsTheSignersSignature() async throws {
         let p = try await peer()
         let grant = await p.store.getAt(path: grantPath(granted))
         let g = try XCTUnwrap(grant?.contentHash)
         let genuine = try local.signatureEntity(target: g)
         let misnamed = try Model.make(type: "system/signature", fields: [
             ("target", .bytes(g)), ("signer", .bytes(client.identityHash)),
-            ("algorithm", .text("ed25519")), ("signature", .bytes(try XCTUnwrap(genuine.data.bytesAt("signature")))),
+            ("signature", .bytes(try XCTUnwrap(genuine.data.bytesAt("signature")))),
         ])
-        // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
-        // verify at the slot, and the slot holds a verified signature — so the plant goes
-        // through the test seam to keep validateOwnGrant's own clause observable.
-        let refused = await p.store.bind(path: sigPath(g), misnamed.entity)
-        XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
-        await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), misnamed.entity)
-        assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6f (signer)")
+        let bound = await p.store.bind(path: sigPath(g), misnamed.entity)
+        XCTAssertTrue(bound, "no write rule: the store binds whatever is written at the pointer")
+        let (st, code) = try await sendGranted(p)
+        XCTAssertFalse(st == 403 && code == "permission_denied", "row 6f: a relabel is the peer's signature (got \(st.map(String.init) ?? "nil") \(code ?? ""))")
+        let junk = try Model.make(type: "system/signature", fields: [
+            ("target", .bytes(g)), ("signer", .bytes(local.identityHash)),
+            ("signature", .bytes([UInt8](repeating: 0, count: 64))),
+        ])
+        await p.store.bind(path: sigPath(g), junk.entity)
+        assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6f control (junk)")
     }
 }

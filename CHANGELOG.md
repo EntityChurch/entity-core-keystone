@@ -9,6 +9,51 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed in ways that can break an existing caller
 
+- **Tier M1's five peers are built to the fifth draft of the signature amendment:**
+  - **At a signature's storage path, no field of the entity is compared, not even its type.** An entity there counts
+    as B's signature over H exactly when its bytes verify over H under B's key. A signature whose unsigned `signer`
+    or `target` was rewritten is therefore still found. The key is always the one the reader expects, never one the
+    signature names.
+  - **`algorithm` is removed from `system/signature`.** No peer emits it, and a received one is ignored. The type's
+    content hash changes.
+  - **Ed25519 verification is exact on every peer:** it refuses `S ≥ L`, non-canonical `A` or `R`, and small-order
+    `A` or `R`, and uses the cofactorless equation. It refuses nothing else; a mixed-order key that satisfies the
+    equation is accepted. Every peer's own library (Go's standard library, crypton, mirage-crypto-ec, BoringSSL via
+    swift-crypto) accepted small-order or non-canonical points by default, and each now has explicit checks in front
+    of it.
+  - **A new system operation, `system/signature:keep`,** stores a signature at its storage path after verifying it,
+    using the signer's identity carried in the request. It reads nothing else the request carries. It answers `400
+    invalid_params`, `400 signature_unverified` and `404 target_not_held`. The order of those refusals and the code
+    for an unsupported key type are provisional until the amendment rules them.
+  - **Removed exported symbols:** swift `Capability.verifySignature(_:by:)` (replaced by
+    `verifySignatureBytes(_:over:by:)`); lean `EntityCore.Identity.verifySignature` and `isSignatureBy` (replaced by
+    `verifiesOver`).
+- **A new corpus, `protocol-generator/shared/test-vectors/ed25519-strict/`:** 11 known-answer vectors for exact
+  Ed25519 verification, with their generator. `make lint` regenerates the corpus and fails if it differs.
+- **Codec C-ABI §3.7 states the exact strict set**, and the differential drives all 11 vectors against both
+  implementations as hard checks. The Rust implementation accepted small-order and non-canonical points and now
+  refuses them (`ec_impl_info` `rust 0.1.1`). The C implementation already met the set.
+
+- **Tier M1's five peers are built to the next proposed signature amendment** (what a signature means is decided by
+  verifying it, never by where it is stored):
+  - **A write at a signature's storage path is an ordinary write under the caller's capability.** `400
+    signature_path_conflict` is gone, and so is the rule that a verified signature there is never displaced.
+  - **Nothing a request carries in `included` is stored**, including a verifying signature over the entity the
+    request writes.
+  - **The `algorithm` field of a signature is ignored.** The verifier is chosen from the signer's `key_type`, and a
+    signer whose `key_type` has no verifier verifies nothing. Before this, every signer was verified as Ed25519.
+  - **Ed25519 verification refuses `S ≥ L` on every peer.** The haskell peer's library accepted `S + L` for about half
+    of all signatures, and now has a strict check in front of it.
+  - **The seed-policy reader and the peer's own grant check verify target, signer and signature** and fail closed.
+  - **Removed exported symbols that implemented the withdrawn rule:** haskell `bindChecked`, `SlotVerdict`,
+    `signatureSlot`, `signatureSlotVerdict`; swift `Store.bind(path:_:view:)`'s `view:` parameter and
+    `Capability.signatureVerifies`'s `algorithm:` parameter; ocaml `Store.bind_raw`. Two test files go with them.
+- Measured at the current 912-check pin: `912 · 4F` on all five, every failure on a check that asserts a withdrawn rule.
+  At the next oracle (914 checks, not yet the pin): `1F`, on a WebSocket-listener check that the same draft made
+  optional. See `CONFORMANCE-MATRIX.md`.
+- **Codec C-ABI §3.7: `ec_ed25519_verify` MUST refuse `S ≥ L`.** Both implementations already do, and the differential
+  now drives it. It also reports, without failing, that the two implementations disagree on a small-order public key.
+
 - **Tier M1's five peers are built to the next draft of that amendment** (wording only, no ruling reversed):
   - **A dialer accepts the responder's identity only as the identity entity**, the `system/peer` whose content hash is
     derived from its own `{public_key, key_type}`. A responder whose first frame carries its key only in a

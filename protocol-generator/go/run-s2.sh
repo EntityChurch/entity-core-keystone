@@ -230,7 +230,32 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  364 (unchanged, 2026-10-24): + PT CRS12 CRS13 as SUBTESTS of TestPT (checkResourceScope fixed
 #        to the pseudocode: no hoisted grant-exclude test, no empty-targets refusal) — subtests
 #        do not move a top-level floor, so it is NOT raised.
-FLOOR="${GO_TEST_FLOOR:-364}"
+#  363 = proposal C DRAFT 2 (post-0.8.3.30, a signature means what its math says, 2026-10-25):
+#        − six S-10 write-rule / auto-binding tests (s10_verify_before_bind_test.go) and
+#        − TestPost29D17SignaturePathConflict (400 signature_path_conflict leaves §3.3);
+#        + six in peer/c_test.go (no write rule, carrying persists nothing, stored
+#        authority keeps only the link's signers, `algorithm` ignored, strict S < L, the
+#        §3.5 read recipe at the §6.8 / §6.9a readers), each planted red. Inverted in place,
+#        not added: TestRev11PutBinds{SignaturesOverThatEntityOnly → NoCarriedSignature},
+#        TestRb{Ed25519SignerIsBound → Ed25519SignerVerifies},
+#        TestRb{UnsupportedKeyTypeSignerIsNotBound → UnsupportedKeyTypeSignerDoesNotVerify}.
+#  370 = proposal C DRAFT 5 (2026-10-25): + TestStrictNonCanonicalEncodingRefused
+#        (ed25519strict_test.go: the y ≥ p / sign-bit decoder refusals, unobservable
+#        through the corpus alone) and six in peer/c5_test.go — TestCStrictVectors (the
+#        11-vector ed25519-strict corpus through VerifySignature, exact set: small-order and
+#        non-canonical A/R pre-checks added over crypto/ed25519), TestCKeepInstalled,
+#        TestCKeepStoresWhatVerifies, TestCKeepRepairsJunkLeavesGenuine,
+#        TestCKeepDecidedByTheRequest, TestCKeepAuthorizedByTheOperation (system/signature:keep).
+#        Rewritten in place, not added: TestCReadRecipeNotFoundHere →
+#        TestCReadRecipeFieldsLocateMathJudges (item 2: no field compared at a pointer — a
+#        relabel IS the signer's signature). Re-pinned: system/signature's type digest
+#        (`algorithm` removed, item 7a).
+#  372 = M1 DRAFT 5 agreement (2026-10-25): + TestCPointerComparesNoTypeField (decision 1:
+#        no `type` compared at a pointer) and TestCKeepSignatureShapeIsInvalidParams
+#        (decision 2: a shapeless `signature` member is 400 invalid_params).
+#        TestCKeepInstalled inverted in place (decision 3: keep-request / keep-result NOT
+#        published; the published type set is exactly the 54-type floor).
+FLOOR="${GO_TEST_FLOOR:-372}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

@@ -891,7 +891,11 @@ let temporal_now (link : Model.entity) : temporal = temporal_at ~f:(now_ms ()) ~
    was removed with DRAFT 2 F160 item 5.
    PLANTS P-F159R / P-F159L / P-F159M (the request, a chain link, a multi-sig constituent):
    take the first signature by the signer and judge it -> m1_amend2 "D5" / m1_post29 "F159"
-   rows red. *)
+   rows red.
+   Core proposal C DRAFT 5 items 2 / 2a: "In `included`, a reader finds candidates by
+   `target` and `signer` and verifies each the same way, over the hash it is asking about
+   under the key of the signer it is asking about" -- so the math is
+   [Identity.verify_over ~target] (the asked hash) under [signer] (the expected identity). *)
 let verifying_signature ~(target : string) ~(signer_id : string) ~(signer : Model.entity)
     (included : (string * Model.entity) list) : Model.entity option =
   List.find_map
@@ -899,7 +903,7 @@ let verifying_signature ~(target : string) ~(signer_id : string) ~(signer : Mode
       if String.equal e.Model.typ "system/signature"
          && (match Model.bytes_field e "target" with Some t -> hash_equals t target | None -> false)
          && (match Model.bytes_field e "signer" with Some s -> hash_equals s signer_id | None -> false)
-         && Identity.verify_signature e signer
+         && Identity.verify_over ~target e signer
       then Some e
       else None)
     included
@@ -907,6 +911,28 @@ let verifying_signature ~(target : string) ~(signer_id : string) ~(signer : Mode
 let signature_verifies ~(target : string) ~(signer_id : string) ~(signer : Model.entity)
     (included : (string * Model.entity) list) : bool =
   verifying_signature ~target ~signer_id ~signer included <> None
+
+(* §3.5's read recipe (core proposal C DRAFT 5 item 2): "construct path
+   bob_id/system/signature/{hex(H)}, get the entity at the path, and verify its `signature`
+   bytes over H under B's key, dispatched from B's `key_type` (§7.3). The fields locate; the
+   math judges. At a pointer no field of the entity is compared: the path already names B
+   and H, and the bytes verify over H under B's key or they do not. ... If the path is
+   empty, or the bytes do not verify, B's signature was not found there. That is not a
+   finding that B did not sign."
+   So [signature_found_at] is [Identity.verify_over ~target] on whatever the pointer holds:
+   true when its `signature` bytes verify over [target] under [signer] (the identity the
+   caller expects -- C item 2a), whatever its `target`, `signer` (or leftover `algorithm`)
+   fields say. A relabel of B's genuine signature at B's pointer IS B's signature over H.
+   [signer_id] is unused at a pointer (the path named it); it stays in the signature so a
+   caller states whose pointer it is reading. Until DRAFT 5 (DRAFT 2) this also required
+   `target` = H and `signer` = [signer_id], which could only refuse a genuine signature.
+   In `included` the fields DO locate candidates ([verifying_signature]). *)
+let signature_found_at ~store ~(path : string) ~(target : string) ~(signer_id : string)
+    ~(signer : Model.entity) : bool =
+  ignore signer_id;
+  match Store.get_at store ~path with
+  | Some sgn -> Identity.verify_over ~target sgn signer
+  | None -> false
 
 let resolve included store h =
   match List.assoc_opt h (List.map (fun (k, e) -> (k, e)) included) with

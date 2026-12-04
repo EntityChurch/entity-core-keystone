@@ -32,6 +32,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - THE TWO ML-KEM PROVIDERS UNDER THE C-ABI, AS MEASURED — seed formats, the ek check, and where an NNhfs implementation diverges
 - A MEMBER TYPED BY A NAMED `type_ref` IS A BARE RECORD, NEVER AN ENTITY ENVELOPE — and a peer whose client and server share the mistake passes every test it runs against itself
 
+- AN Ed25519 LIBRARY'S `verify` IS NOT RFC 8032 §5.1.7 UNTIL YOU HAVE READ IT — crypton refuses only `S ≥ 2^253` and reduces the rest, so `S + L` verifies on half of all signatures at a peer that was `0F`
+- A STORE-SIDE GUARD HIDES THE READER CHECKS IT MADE UNNECESSARY — delete the guard and every reader of that store is re-audited in the same change, or the deletion opens holes nobody wrote
 ---
 
 - **No platform CBOR lib suffices for canonical ECF** (incl. Rust `ciborium`, .NET
@@ -704,4 +706,35 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement point:** not a check yet. go's row `security.signature_slot_takes_only_the_signers_own_entity`
   drives the third-party half on the wire. The keyholder half has no row by ruling (`[operator]`: the pointer
   holds whichever admissible entity the peer put there). Evidence and runnable source: stewardship spike
-  2026-10-22 *the signature pointer under the math*. M1 owes the predicate when it builds the fold.
+  2026-10-22 *the signature pointer under the math*. *(This entry used to end "M1 owes the predicate when it builds
+  the fold". Superseded 2026-10-25: C DRAFT 2 withdrew the predicate, go retired that row, and M1 never built it.)*
+
+- **AN Ed25519 LIBRARY'S `verify` IS NOT THE PROTOCOL'S RULE UNTIL EACH CASE IS MEASURED** (2026-10-25, F175/F181;
+  rewritten the same day when C DRAFT 3 ruled the exact set). Measured against
+  `protocol-generator/shared/test-vectors/ed25519-strict/` (11 vectors), **five of six libraries are too lenient by
+  default, and only libsodium matches the set**: Go `crypto/ed25519`, crypton 1.1.5, mirage-crypto-ec 2.1,
+  BoringSSL `ED25519_verify` (swift-crypto) and ed25519-dalek 2.2 `verify` each accept small-order `A` and `R`, the
+  identity point as `A` and `R` with `S = 0`, and a non-canonical `A`. crypton additionally accepted `S + L` (it
+  refuses only `S ≥ 2^253`, then reduces mod `L`). dalek's `verify_strict` would not fix it alone, because it does not
+  check canonical encodings. **None of this was visible:** every peer was `912 · 0F`, because the oracle drives only
+  `S + L`. *(This entry used to say "the other four libraries are strict", established by reading each library's
+  source. That was true of `S` and false of points: reading the source answered the question that had been asked.)*
+  **The other direction matters too:** a library that checks prime-order subgroup membership refuses the corpus's
+  `mixed_order_A_k_multiple_of_8`, which the exact set accepts, so "stricter" is also non-conformant.
+  **Enforcement point:** every M1 peer runs the whole corpus through its one verification entry point as a unit test
+  (go★ `TestCStrictVectors`, haskell `SX`, ocaml `C5-STRICT`, lean `PC7`, swift `SignatureKeepTests`), and each pins
+  what its library does *alone*, so a library bump that changes it shows up. The C-ABI differential §5b drives all
+  11 against both codecs as hard checks, and `make lint` regenerates the corpus from its generator. **Not yet gated:**
+  the other 41 peers, and the oracle, which drives only `S + L`.
+
+- **A STORE-SIDE GUARD HIDES THE READER CHECKS IT MADE UNNECESSARY** (2026-10-25, building C DRAFT 2 on M1).
+  While `0.8.3.30`'s write rule kept every signature pointer to *"the signer's signature over this target"*, a
+  reader that checked only the math was correct. ocaml's and lean's seed-policy readers did exactly that, and swift
+  checked no seed signature at all. None of it was observable, so all five peers were `0F`. C deletes the guard, and
+  at that moment each of those readers would have accepted the local key's signature over a different entity. The
+  same shape is F178 at ATTESTATION, and the same reasoning found F180. **The rule:** a change that removes a
+  store-side invariant re-audits every reader of that store in the same change, and lists the readers it found. A
+  reader that is correct only *because of* the guard is the defect the deletion creates. **Enforcement point:** the
+  read-recipe PT rows on all five M1 peers (`RR*`, each with a control, plus the seed-reader rows planted at
+  go★/haskell/ocaml/lean). The general rule has no gate. It is applied by asking *"who reads this?"* before deleting.
+

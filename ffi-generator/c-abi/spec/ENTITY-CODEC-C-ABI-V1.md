@@ -130,6 +130,26 @@ Per RFC 8949 §4.2 Rule 4 + ECF Rule 4a, floats MUST encode to the shortest prec
 
 Map keys MUST be sorted by **encoded length, then bytewise lexicographic** (the CTAP2 canonical rule, RFC 8949 §4.2.1 length-first variant). Conformance pins the `map_keys` category.
 
+### 3.7 Strict Ed25519 verification
+
+`ec_ed25519_verify` implements an **exact** set of refusals, the one core §7.3 rules (post-`0.8.3.30`, C DRAFT 5 item 7; not yet folded). With public key `A`, signature `R ‖ S`, and `k = SHA-512(R ‖ A ‖ M)` reduced modulo `L`, it MUST return `EC_SIGNATURE_INVALID` when, and only when, one of these holds:
+
+1. `S ≥ L`, the group order (RFC 8032 §5.1.7).
+2. The encoding of `A` or of `R` is not canonical: its `y` is not less than `p = 2^255 − 19`, or it encodes `x = 0` with the sign bit set. A 32-byte string that decodes to no curve point at all is refused here too; it is not an encoding of anything.
+3. `A` or `R` is of small order: `[8]P` is the identity.
+4. The cofactorless equation `[S]B = R + [k]A` does not hold.
+
+In every other case it MUST return `EC_OK`. **A verifier that refuses more or fewer is non-conformant**, because the point of an exact set is that two verifiers agree on every byte string. Two consequences follow, and both have caught real libraries:
+
+- **No check may be left to the library's defaults.** A verifier that accepts `S + L`, a small-order `R`, or a non-canonical `A` gives one answer where another verifier gives the other, and anyone can produce those inputs from public bytes. Some Ed25519 libraries reject only `S ≥ 2^253` and reduce `S` modulo `L`; some accept small-order points.
+- **No check may be added.** The equation is the cofactorless one, so a signature that verifies only under the cofactored equation `[8][S]B = [8]R + [8][k]A` is refused. Prime-order subgroup membership is **not** tested: a public key that is a genuine key plus a point of order 8 is canonical and not of small order, and when its equation holds it MUST be accepted.
+
+The rule does not order its checks. Every input it refuses is refused whichever check runs first, so an implementation MAY run them in any order.
+
+**Conformance input.** The known-answer corpus `protocol-generator/shared/test-vectors/ed25519-strict/ed25519-strict-vectors.json` carries one vector per refusal plus accept controls, each with its `expect`. An implementation conforms to this section when `ec_ed25519_verify` returns `EC_OK` on every `accept` vector and `EC_SIGNATURE_INVALID` on every `refuse` vector. The cross-impl differential (§10) drives every vector against both implementations and fails on any verdict that differs from `expect`. The C implementation meets the set with libsodium's `crypto_sign_verify_detached` unchanged; the Rust implementation adds explicit encoding and small-order checks in front of ed25519-dalek's `verify`, which accepts small-order and non-canonical points on its own.
+
+Ed448 is not covered by this section yet.
+
 ---
 
 ## 4. Symbol surface

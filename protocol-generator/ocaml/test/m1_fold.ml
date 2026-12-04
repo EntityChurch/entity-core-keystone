@@ -519,7 +519,24 @@ let l_rows ~check =
     Peer.new_conn ~binding:(unhex "f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6") ~channel:"tls13" ()
   in
   let ff = Peer.first_frame ~timestamp:1760486400000L vp vconn in
-  let payload = Wire.frame_of_envelope ff in
+  (* C DRAFT 5 item 7a (2026-10-25): the vector predates the removal of `algorithm` from
+     system/signature, so its frame's signature carries "algorithm": "ed25519" and this
+     peer's no longer does. The row is re-pointed, count unchanged: this peer's frame with
+     that ONE member restored on the signature must be byte-exact with the vector, so every
+     other byte is still pinned. Drop [with_algorithm] when the vector is regenerated. *)
+  let with_algorithm (env : Model.envelope) =
+    { env with
+      Model.included =
+        List.map
+          (fun (k, (e : Model.entity)) ->
+            match e.Model.typ, e.Model.data with
+            | "system/signature", Cbor.Map kvs ->
+                let e' = Model.make ~typ:e.Model.typ (Cbor.Map (kvs @ [ (Cbor.Text "algorithm", Cbor.Text "ed25519") ])) in
+                (e'.Model.hash, e')
+            | _ -> (k, e))
+          env.Model.included }
+  in
+  let payload = Wire.frame_of_envelope (with_algorithm ff) in
   let n = String.length payload in
   let framed = String.init 4 (fun i -> Char.chr ((n lsr (8 * (3 - i))) land 0xff)) ^ payload in
   (* the vector file, read where the repo is mounted; its absence is a FAILED row, never a skip *)
@@ -531,7 +548,7 @@ let l_rows ~check =
         | exception Not_found -> None)
     | exception _ -> None
   in
-  row ~check "L4 the vector's first frame, rebuilt by this peer's own constructor, byte-exact (SHA-256 of the frame)"
+  row ~check "L4 the vector's first frame, rebuilt by this peer's own constructor (+ the pre-C-DRAFT-5 `algorithm` member), byte-exact (SHA-256 of the frame)"
     (Digestif.SHA256.(to_hex (digest_string framed)))
     (match vector_frame with Some f -> Digestif.SHA256.(to_hex (digest_string f)) | None -> "the vector file is unreadable");
   (* TLS13 §6's refusals against the looser end *)

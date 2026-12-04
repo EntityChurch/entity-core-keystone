@@ -26,7 +26,9 @@ var floorTypeHashes = map[string]string{
 	"system/hash":              "cf4d3c3a47506f1229b640841e259862150eacefd432e6030bf77a4be2e6671f",
 	"system/peer":              "47772b56d50baa96b99e42cec8dc7d63a699f874ff1e710622c948e9ed2ff322",
 	"system/peer-id":           "1f12324501d421abaa53c39786526560b94ecded1c532bdbf42c322a1cc203e0",
-	"system/signature":         "a15f82c83279a6a982d236b4c848f62ba5af6e25f2379fa9b769eafd18047024",
+	// Proposal C DRAFT 5 item 7a: `algorithm` removed. THIS PEER'S RENDER, not a shared
+	// corpus vector (none carries it yet); with `algorithm` it was a15f82c8…7024 (corpus).
+	"system/signature": "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c",
 	// The three connect types are THIS PEER'S OWN RENDER of ENTITY-NATIVE-TYPE-SYSTEM
 	// 4.7 (§9.2, §9.3, the session-proof paragraph; core 0.8.3.26 §3.8), not shared
 	// corpus vectors (none carries them yet); they are diffed against the oracle's at

@@ -378,6 +378,11 @@ lint:
 	@# catches a peer no tranche touched, and it needs a range only the sweep can name.
 	@# Run it when a sweep closes. Regression: `python3 tools/spec-pin-gate.py --self-test`.
 	@python3 tools/spec-pin-gate.py --quiet
+	@echo "lint: the ed25519-strict corpus is what its generator produces (read-only)…"
+	@# The corpus is keystone-authored and rule-derived: its verdicts come from core §7.3's exact set,
+	@# and the generator self-checks each one against a reference verifier of that set. A hand edit to
+	@# the JSON, or a generator change not re-run, fails here.
+	@python3 tools/vectors/ed25519_strict_gen.py --check protocol-generator/shared/test-vectors/ed25519-strict/ed25519-strict-vectors.json
 	@echo "lint: gating the keystone peer contract draft and its committed reports (read-only)…"
 	@# The fourteenth gate. protocol-generator/shared/peer-contract/ is the provisional v2 contract
 	@# (run · embed · extend · certify): requirements.toml is the machine truth and CONTRACT-DRAFT.md

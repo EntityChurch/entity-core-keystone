@@ -122,17 +122,13 @@ func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	if gr, ok := g.Bytes("granter"); !ok || !bytesEqual(gr, local) {
 		return Entity{}, "permission_denied"
 	}
-	sig, ok := p.store.GetAt("/" + p.localPeer + "/system/signature/" + hexOf(g.Hash))
-	if !ok {
-		return Entity{}, "permission_denied"
-	}
-	if tg, ok := sig.Bytes("target"); !ok || !bytesEqual(tg, g.Hash) {
-		return Entity{}, "permission_denied"
-	}
-	if sg, ok := sig.Bytes("signer"); !ok || !bytesEqual(sg, local) {
-		return Entity{}, "permission_denied"
-	}
-	if !VerifySignature(sig, p.identity.PeerEntity()) {
+	// §3.5's read recipe at the local pointer (signatureAtPointer: the bytes there verify
+	// over g's hash under the local key, key_type-dispatched; no field compared, C DRAFT 5
+	// item 2). Not found there is refused: a
+	// party granted a write over system/signature/ can replace the signature, and this
+	// then fails closed; it cannot make a grant verify that the peer did not sign
+	// (proposal C DRAFT 2 §2 item 5a).
+	if _, ok := signatureAtPointer(p.store, p.identity.PeerEntity(), g.Hash); !ok {
 		return Entity{}, "permission_denied"
 	}
 	if p.storedAuthorityVerdict(g) != VerdictAllow {

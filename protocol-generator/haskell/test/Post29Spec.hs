@@ -21,8 +21,10 @@
 --   D-15          canonicalize normalizes first; entity://{p}/x answers as /{p}/x
 --   D-16          pathRulesHold: C0 and DEL refused (400 even where scope denies)
 --   F164          admission does not test the first segment
---   D-17          a tree:put at a signature slot that cannot bind: 400
---                 signature_path_conflict, nothing bound; ingestion unchanged
+--   (D-17's four rows — 400 signature_path_conflict at a signature slot, the held
+--   slot, and D17d's carried-signature ingestion — are RETIRED by post-0.8.3.30 C
+--   DRAFT 2, which deletes the write rule and the auto-binding; PostCSpec has the
+--   rows that replace them.)
 --
 -- PLANTS: each executed against the tree (backup in output/scratch/k33-haskell/);
 -- the results are recorded in the K-33 report and in status/SPEC-AMBIGUITY-LOG.md.
@@ -129,9 +131,6 @@ foreignPid = idPeerId (seedIdentity 0x9b)
 targetE :: Text -> Entity
 targetE tag = makeEntity "test/k33-target" (VMap [(VText "tag", VText tag)])
 
-slotOf :: Identity -> Entity -> Text
-slotOf who t = "/" <> idPeerId who <> "/system/signature/" <> hexOf (entHash t)
-
 putEntity :: H -> [Entity] -> Text -> Entity -> IO (Int, Maybe Text)
 putEntity h extra path e = do
   r <-
@@ -139,9 +138,6 @@ putEntity h extra path e = do
       (makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor e)]))
       (Just (treeGetResource [path] []))
   pure (rStatus r, rCode r)
-
-conflict :: (Int, Maybe Text)
-conflict = (400, Just "signature_path_conflict")
 
 spec :: Spec
 spec = describe "K-33/K-34/K-35: 0.8.3.29 + post-0.8.3.29 DRAFT 2" $ do
@@ -445,51 +441,3 @@ spec = describe "K-33/K-34/K-35: 0.8.3.29 + post-0.8.3.29 DRAFT 2" $ do
       b <- getAs h (grantOf ["system/tree"] ["get"] ["system/type/*"]) ["/not-a-peer-id/x"] []
       c <- getAs h wide ["//x"] []
       [a, b, c] `shouldBe` [(403, Just "capability_denied"), (403, Just "capability_denied"), (400, Just "invalid_path")]
-
-  -- ── D-17 ─────────────────────────────────────────────────────────────────
-  describe "D-17 (DRAFT 2 §3.5): a write at a signature slot that cannot bind there" $ do
-    it "(D17a) a stranger's verifying signature over t at the client's slot -> 400 signature_path_conflict, nothing bound; at the stranger's own slot -> 200" $ do
-      h <- newH False
-      let t = targetE "d17a"
-          s = signEntity stranger t
-      a <- putEntity h [idPeerEntity stranger] (slotOf (hClient h) t) s
-      boundA <- Store.hashAt (peerStore (hPeer h)) (slotOf (hClient h) t)
-      b <- putEntity h [idPeerEntity stranger] (slotOf stranger t) s
-      boundB <- Store.hashAt (peerStore (hPeer h)) (slotOf stranger t)
-      (a, boundA, b, boundB) `shouldBe` (conflict, Nothing, (200, Nothing), Just (entHash s))
-    it "(D17b) a signature over t' at the slot for t -> 400 (the target is COMPARED); a non-signature -> 400; junk -> 400; nothing bound by any" $ do
-      h <- newH False
-      let cl = hClient h
-          t = targetE "d17b"
-          t' = targetE "d17b-prime"
-      a <- putEntity h [] (slotOf cl t) (signEntity cl t')
-      b <- putEntity h [] (slotOf cl t) (targetE "not-a-signature")
-      c <- putEntity h [] (slotOf cl t) (forged 0x07 cl t)
-      bound <- Store.hashAt (peerStore (hPeer h)) (slotOf cl t)
-      boundElsewhere <- Store.hashAt (peerStore (hPeer h)) (slotOf cl t')
-      ([a, b, c], bound, boundElsewhere) `shouldBe` (replicate 3 conflict, Nothing, Nothing)
-    it "(D17c) the slot holding a DIFFERENT verifying signature -> 400; re-putting the SAME one -> 200" $ do
-      h <- newH False
-      let cl = hClient h
-          t = targetE "d17c"
-          g = signEntity cl t
-          g2 = case entData g of
-            VMap kvs -> makeEntity "system/signature" (VMap [kv | kv@(k, _) <- kvs, k /= VText "algorithm"])
-            _ -> g
-      a <- putEntity h [] (slotOf cl t) g
-      b <- putEntity h [] (slotOf cl t) g2
-      c <- putEntity h [] (slotOf cl t) g
-      bound <- Store.hashAt (peerStore (hPeer h)) (slotOf cl t)
-      ([a, b, c], bound) `shouldBe` ([(200, Nothing), conflict, (200, Nothing)], Just (entHash g))
-    it "(D17d) ingestion is NOT changed: a put of t carrying a different verifying signature whose slot holds one -> 200, the slot unchanged" $ do
-      h <- newH False
-      let cl = hClient h
-          t = targetE "d17d"
-          g = signEntity cl t
-          g2 = case entData g of
-            VMap kvs -> makeEntity "system/signature" (VMap [kv | kv@(k, _) <- kvs, k /= VText "algorithm"])
-            _ -> g
-      _ <- putEntity h [] (slotOf cl t) g
-      r <- putEntity h [g2] "app/d17d" t
-      bound <- Store.hashAt (peerStore (hPeer h)) (slotOf cl t)
-      (r, bound) `shouldBe` ((200, Nothing), Just (entHash g))

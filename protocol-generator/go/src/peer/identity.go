@@ -138,7 +138,12 @@ func (id Identity) IdentityHash() []byte { return id.hash }
 
 // SignEntity signs the target entity's content_hash and produces the
 // system/signature entity (§3.5): target = signed entity hash, signer = our
-// identity hash, signature = Ed25519 over the 33-byte content_hash.
+// identity hash, signature = Ed25519 over the 33-byte content_hash (RFC 8032 §5.1.6,
+// deterministic — §7.3 as C DRAFT 5 item 7 requires).
+//
+// Proposal C DRAFT 5 item 7a: `algorithm` is REMOVED from system/signature and is never
+// emitted. BEFORE (until 2026-10-25): every signature this peer made carried
+// `"algorithm": "ed25519"`.
 func (id Identity) SignEntity(target Entity) Entity {
 	priv := id.priv
 	if priv == nil {
@@ -148,20 +153,92 @@ func (id Identity) SignEntity(target Entity) Entity {
 	return mustEntity("system/signature", cbor.NewMap(
 		cbor.Entry("target", cbor.Bytes(target.Hash)),
 		cbor.Entry("signer", cbor.Bytes(id.hash)),
-		cbor.Entry("algorithm", cbor.Text("ed25519")),
 		cbor.Entry("signature", cbor.Bytes(sig)),
 	))
 }
 
 // VerifySignature verifies a system/signature entity against the signer's
-// system/peer entity. Reads public_key from the peer entity; the §5.2
-// signer-hash binding check is the caller's responsibility.
+// system/peer entity: the bytes in `signature` over `target`, under the signer's
+// `public_key`, with the verifier DISPATCHED FROM THE SIGNER'S `key_type` (§7.3). It is
+// used where a candidate was LOCATED by its `target` (signatureVerifies scans `included`
+// by target and signer, §3.5), so `target` is the hash being asked about. A reader that
+// knows the hash it is asking about and did not locate by `target` — the invariant
+// pointer — uses verifySignatureOver instead (C DRAFT 5 item 2: no field compared).
+//
+// Proposal C DRAFT 5:
+//   - item 7a: `algorithm` is removed from system/signature; a received member is decoded
+//     under MUST-ignore and nothing reads it (not here, nor anywhere in this peer).
+//   - item 7: strict verification with the EXACT refusal set — entitycore.VerifyEd25519Strict
+//     (S ≥ L, non-canonical A or R, small-order A or R, the cofactorless equation; nothing
+//     else). Pinned by TestCStrictVectors over the shared ed25519-strict corpus.
+//
+// Ed25519 is the only key_type this peer verifies; any other key_type, absent included,
+// has no verifier here and verifies nothing. (Ed448 is not verified by this peer.)
 func VerifySignature(signature, signerPeer Entity) bool {
-	target, ok1 := signature.Bytes("target")
-	sig, ok2 := signature.Bytes("signature")
-	pub, ok3 := signerPeer.Bytes("public_key")
-	if !ok1 || !ok2 || !ok3 || len(pub) != ed25519.PublicKeySize {
+	target, ok := signature.Bytes("target")
+	if !ok {
 		return false
 	}
-	return ed25519.Verify(ed25519.PublicKey(pub), target, sig)
+	return verifySignatureOver(signature, signerPeer, target)
+}
+
+// verifySignatureOver verifies the `signature` bytes of `signature` over `hash` (the hash
+// the caller is asking about — never a field of the entity) under signerPeer's key,
+// dispatched from signerPeer's key_type (§7.3). Every Ed25519 verification of a
+// protocol-defined signature in this peer reaches entitycore.VerifyEd25519Strict through
+// here.
+func verifySignatureOver(signature, signerPeer Entity, hash []byte) bool {
+	if kt, ok := signerPeer.Text("key_type"); !ok || kt != "ed25519" {
+		return false
+	}
+	sig, ok1 := signature.Bytes("signature")
+	pub, ok2 := signerPeer.Bytes("public_key")
+	if !ok1 || !ok2 || len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	return entitycore.VerifyEd25519Strict(pub, hash, sig)
+}
+
+// signatureAtPointer is §3.5's read recipe (proposal C DRAFT 5 §2 item 2) for "did the
+// peer whose identity is `signer` sign the entity with content hash `target`": get the
+// entity at /{peer_id_of(signer)}/system/signature/{hex(target)} and verify its
+// `signature` bytes over `target` under signer's key, dispatched from signer's key_type.
+// "The fields locate; the math judges. At a pointer no field of the entity is compared":
+// the path already names the signer and the target, so the entity's own `target` and
+// `signer` (outside the signed bytes, rewritable by anyone holding it) are NOT read — a
+// relabel at the pointer is the signer's signature (F173). A false return is "not found
+// here", NEVER "did not sign". EVERY reader of a pointer goes through here and fails
+// closed.
+//
+// BEFORE (C DRAFT 2, 2026-10-25): it also required the entity's `target` == target and
+// its `signer` == signer's identity hash — withdrawn by DRAFT 3 (§4: "they can refuse a
+// genuine signature and cannot refuse a false one").
+func signatureAtPointer(store *Store, signer Entity, target []byte) (Entity, bool) {
+	pid, ok := peerIDOf(signer)
+	if !ok {
+		return Entity{}, false
+	}
+	return verifiedAt(store, signerPointer(pid, target), signer, target)
+}
+
+// signerPointer is the §3.5 invariant pointer /{peer_id}/system/signature/{hex(target)}.
+func signerPointer(peerID string, target []byte) string {
+	return "/" + peerID + "/system/signature/" + hexOf(target)
+}
+
+// verifiedAt reads path and reports whether what is bound there carries `signature` bytes
+// that verify over target under signer's key (item 2: "At a pointer no field of the entity
+// is compared … the bytes verify over H under B's key or they do not"). Its `type` is a
+// field too and is NOT compared (M1 DRAFT 5 decision 1, SPEC-AMBIGUITY-LOG).
+//
+// BEFORE (2026-10-25, DRAFT 5 first build): it also required type == system/signature.
+func verifiedAt(store *Store, path string, signer Entity, target []byte) (Entity, bool) {
+	sig, ok := store.GetAt(path)
+	if !ok {
+		return Entity{}, false
+	}
+	if !verifySignatureOver(sig, signer, target) {
+		return Entity{}, false
+	}
+	return sig, true
 }

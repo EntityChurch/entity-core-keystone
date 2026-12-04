@@ -773,6 +773,14 @@ let () =
      effective_targets and check_resource_scope at v0.8.3.29, one row per arm not
      already covered exactly. test/m1_pt.ml. *)
   M1_pt.pt ~check;
+  (* Core proposal C DRAFT 2 (2026-10-25): no write rule at a signature pointer, carrying
+     persists nothing, the read recipe at every reader, `algorithm` ignored, strict
+     Ed25519. test/m1_c.ml. *)
+  M1_c.c ~check;
+  (* Core proposal C DRAFT 5 (2026-10-25): the exact strict set (the ed25519-strict
+     corpus), system/signature:keep, no field compared at a pointer, `algorithm` removed,
+     unregister keeps the peer's own signatures. test/m1_c5.ml. *)
+  M1_c5.c5 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -964,8 +972,27 @@ let () =
      2136 = 2134 + 2 (2026-10-24, PT follow-up: check_resource_scope's hoisted
        unmatchable-grant-exclude test and empty-targets guard removed, §5.2;
        test/m1_pt.ml): PT CRS12, PT CRS13. Plants P-PT-CRS12, P-PT-CRS13 each red.
+     2287 = 2273 (run-s2.sh's floor; this one was left at 2136) - 50 + 64 (2026-10-25, core
+       proposal C DRAFT 2): RETIRED 50 -- test/m1_s10.ml's S10 store rows and S10w/S10x/S10y
+       (36: verify-before-bind, never displaced, reclaim, the slot predicate, the bind_raw
+       grep, 400 signature_path_conflict, a put's carried signature bound) and
+       test/m1_post29.ml D17 (14); ADDED test/m1_c.ml 64 (C-NOWRITE 17, C-CARRY 9, C-READ 15,
+       C-ALG 16 = 3 variants x 5 + 1, C-STRICT 7). Re-pointed, count unchanged: m1_rev11 D8 (the put
+       binds NO carried signature), m1_rules R-b (b) (ed448 has no verifier, was "is not
+       bound"), S10r (read recipe), m1_rules 6b / m1_amend2 PB (Store.bind, bind_raw gone).
+       Plants P-C1, P-C2, P-C3, P-C7 each turned named rows red.
+     2369 = 2287 + 82 (2026-10-25, core proposal C DRAFT 5; test/m1_c5.ml): C5-STRICT 19 (the
+       11 ed25519-strict vectors through Identity.verify_over + 2 corpus-shape rows + 6
+       encoding rows the corpus does not isolate), C5-KEEP 11, C5-REPAIR 11, C5-REQ 21 (10 rows at a peer that met the
+       signer and one that did not + their equality), C5-AUTH 6, C5-SHAPE 9, C5-KEPT 5.
+       Re-pointed, count unchanged: m1_c C-READ's three relabel rows (now FOUND / valid --
+       no field is compared at a pointer), m1_c C-ALG's third variant (adds `algorithm`;
+       the peer no longer emits it), m1_draft7 B1 (the response signature has no
+       `algorithm`), m1_fold L4 (the tls13 vector frame predates item 7a: compared with the
+       one member restored). Plants P-C5-SMALL, P-C5-CANON, P-C5-ID, P-C5-KEEPALL,
+       P-C5-FIELD, P-C5-HELD each turned named rows red.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2136 in
+  let floor = 2369 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

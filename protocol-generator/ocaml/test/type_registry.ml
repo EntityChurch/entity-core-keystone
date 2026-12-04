@@ -76,7 +76,12 @@ let overrides =
        reproduces f5a4482d... (pre-K-1) and 251c1e50... from their definitions. The
        oracle's render at go's fold cut is NOT yet known: a type_system WARN there means
        the oracle still renders the pre-fold optional shape, and is a finding, not ours. *)
-    ("system/protocol/connect/session-proof", "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd") ]
+    ("system/protocol/connect/session-proof", "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd");
+    (* Core proposal C DRAFT 5 item 7a (2026-10-25): "the `algorithm` field is removed" from
+       system/signature (corpus a15f82c8... -> 7f2fdbed...). Hand method, Python cbor2
+       canonical, outside this codec: the corpus data bytes decoded (reproducing a15f82c8...
+       first), `algorithm` deleted, re-encoded and hashed as {data, type: "system/type"}. *)
+    ("system/signature", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c") ]
 
 let () =
   let diag = Sys.argv.(1) in

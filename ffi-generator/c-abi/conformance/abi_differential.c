@@ -81,6 +81,7 @@ typedef struct {
     fn_envver   envver;
     /* v1.1 Ed448 (sign/verify share the ed25519 shapes) */
     fn_seed2pub ed448_seed2pub;
+    fn_seed2pub ed25519_seed2pub;
     fn_sign     ed448_sign;
     fn_verify   ed448_verify;
 } lib;
@@ -110,6 +111,7 @@ static int load(lib *L, const char *path) {
     SYM(bare,        "ec_encode_bare_value");
     SYM(envver,      "ec_envelope_verify_root_hash");
     SYM(ed448_seed2pub, "ec_ed448_seed_to_pubkey");
+    SYM(ed25519_seed2pub, "ec_ed25519_seed_to_pubkey");
     SYM(ed448_sign,     "ec_ed448_sign");
     SYM(ed448_verify,   "ec_ed448_verify");
 #undef SYM
@@ -151,6 +153,7 @@ static const struct { const char *name; int driven; } SPEC_SYMBOLS[] = {
     { "ec_peerid_parse",                1 },
     { "ec_ed25519_sign",                1 },
     { "ec_ed25519_verify",              1 },
+    { "ec_ed25519_seed_to_pubkey",      1 },
     { "ec_ed448_seed_to_pubkey",        1 },
     { "ec_ed448_sign",                  1 },
     { "ec_ed448_verify",                1 },
@@ -160,7 +163,6 @@ static const struct { const char *name; int driven; } SPEC_SYMBOLS[] = {
      * saying so is the point of this table. */
     { "ec_ed25519_keygen",              0 },
     { "ec_ed448_keygen",                0 },
-    { "ec_ed25519_seed_to_pubkey",      0 },
     { "ec_entity_original_bytes",       0 },
     { "ec_envelope_find_signature_for", 0 },
     { "ec_arena_new",                   0 },
@@ -203,6 +205,23 @@ static void hexcat(char *dst, const uint8_t *b, size_t n) {
     if (n > 64) n = 64;
     for (size_t i = 0; i < n; i++) { dst[2*i]=H[b[i]>>4]; dst[2*i+1]=H[b[i]&0xf]; }
     dst[2*n] = '\0';
+}
+
+/* decode exactly n bytes of lowercase/uppercase hex; 0 on any malformed digit */
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int hex2(const char *s, uint8_t *out, size_t n) {
+    if (strlen(s) != 2 * n) return 0;
+    for (size_t i = 0; i < n; i++) {
+        int h = hexval(s[2*i]), l = hexval(s[2*i+1]);
+        if (h < 0 || l < 0) return 0;
+        out[i] = (uint8_t)(h << 4 | l);
+    }
+    return 1;
 }
 
 /* assert two (rc, buf) results are identical */
@@ -407,6 +426,110 @@ int main(int argc, char **argv) {
         int32_t vb = B.verify(pub, m, ml, sigb);
         if (va == vb) ok("ec_ed25519_verify(mismatched pub) agree (both reject)");
         else bad("ec_ed25519_verify agree", "rc differ");
+    }
+
+    /* 5b. Strict Ed25519 (C-ABI §3.7). The exact set: refuse S >= L; refuse a
+     * non-canonical encoding of A or R; refuse A or R of small order; refuse when
+     * the cofactorless equation fails; accept everything else. First a generated
+     * S + L probe against a genuine control, then every vector of the known-answer
+     * corpus, each a HARD check against its `expect` on BOTH impls -- refusing more
+     * is as non-conformant as refusing less. */
+    {
+        static const uint8_t L[32] = { /* 2^252 + 27742317777372353535851937790883648493, little-endian */
+            0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10 };
+        uint8_t seed[32]; for (int i=0;i<32;i++) seed[i]=(uint8_t)(0x5c ^ i);
+        uint8_t pa[32], pb[32];
+        int32_t qa = A.ed25519_seed2pub(seed, pa), qb = B.ed25519_seed2pub(seed, pb);
+        eq_buf("ec_ed25519_seed_to_pubkey", qa, pa, 32, qb, pb, 32);
+        const uint8_t *m = (const uint8_t*)"strict verification across the ABI";
+        size_t ml = strlen((const char*)m);
+        uint8_t sig[64]; A.sign(seed, m, ml, sig);
+        int32_t ca = A.verify(pa, m, ml, sig), cb = B.verify(pa, m, ml, sig);
+        if (ca == 0 && cb == 0) ok("ec_ed25519_verify control: both accept the genuine signature");
+        else { char d[48]; snprintf(d,sizeof(d),"ra=%d rb=%d",ca,cb); bad("ec_ed25519_verify control", d); }
+        uint8_t spl[64]; memcpy(spl, sig, 64);
+        unsigned carry = 0;
+        for (int i=0;i<32;i++) { unsigned t = spl[32+i] + L[i] + carry; spl[32+i] = (uint8_t)t; carry = t >> 8; }
+        if (carry == 0 && (spl[63] & 0xe0) == 0) {
+            int32_t va = A.verify(pa, m, ml, spl), vb = B.verify(pa, m, ml, spl);
+            if (va != 0 && vb != 0) ok("ec_ed25519_verify(S + L): both refuse (C-ABI 3.7)");
+            else { char d[48]; snprintf(d,sizeof(d),"ra=%d rb=%d",va,vb); bad("ec_ed25519_verify(S + L) must refuse", d); }
+        } else {
+            bad("ec_ed25519_verify(S + L) probe", "S + L overflowed 2^253 for this seed; pick another");
+        }
+        /* The corpus: protocol-generator/shared/test-vectors/ed25519-strict/
+         * ed25519-strict-vectors.json, embedded so this file stays self-contained.
+         * Embedded from sha256 4d675de196ed896191588ede633e726c1e5fdfde8a1cc830b9e6dc1ffd445fed;
+         * re-embed when that file's digest moves. accept = 1 means expect "accept". */
+        static const struct { const char *name, *pk, *msg, *sig, *refusal; int accept; } SV[] = {
+            { "valid", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "d640371b8d29d35c27ed9b0cbb67dd49f04613fb1b351d53912aba3ce8824d7892837e81de1ab61dcdafd8bfe84221df0efccfaa07c60943ff72e21257293801",
+              "-", 1 },
+            { "s_plus_l", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "d640371b8d29d35c27ed9b0cbb67dd49f04613fb1b351d53912aba3ce8824d787f5774def87dc875a34cd062c73c00f40efccfaa07c60943ff72e21257293811",
+              "S_ge_L", 0 },
+            { "small_order_R", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "0100000000000000000000000000000000000000000000000000000000000000568934743ceac4355eeac85f629f8b1519bf88d6a608d40a32df7ef19a962606",
+              "small_order_R", 0 },
+            { "noncanonical_R", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fee67e5cad7a83d04318645acb871f9eebb7f92275031b00f89a5bd49bc0ca00e",
+              "noncanonical_R", 0 },
+            { "noncanonical_R_sign_bit", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "01000000000000000000000000000000000000000000000000000000000000807f50a0884f03525cec232d15c8305c2673d8dfdd7713c6b04d7a53f2fa15330e",
+              "noncanonical_R", 0 },
+            { "small_order_A", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+              "656e746974792d636f726520656432353531392d7374726963742f736d616c6c2d6f726465722d412f30",
+              "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000",
+              "small_order_A", 0 },
+            { "identity_A_and_R_S0", "0100000000000000000000000000000000000000000000000000000000000000",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              "small_order_A", 0 },
+            { "noncanonical_A", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              "noncanonical_A", 0 },
+            { "mixed_order_A_cofactored_only", "b502ff3d92e31d8190b4aa4ea0414005167fad089c4de9dac8a2fc850fed4f58",
+              "656e746974792d636f726520656432353531392d7374726963742f6d697865642d6f726465722d412f30",
+              "7e16ccb1e1fcfa22058326ef45ef1e8d4868dab8d4ccac472d4aea4f8ead5a04c7e044d075fa21f6e6020aa6025679e8cc856d6fd7e7704a3ab0ee7a0637a00b",
+              "equation", 0 },
+            { "mixed_order_A_k_multiple_of_8", "b502ff3d92e31d8190b4aa4ea0414005167fad089c4de9dac8a2fc850fed4f58",
+              "656e746974792d636f726520656432353531392d7374726963742f6d697865642d6f726465722d412f31",
+              "7e16ccb1e1fcfa22058326ef45ef1e8d4868dab8d4ccac472d4aea4f8ead5a049cc4747f6185584e021b04fee443172bb7c5ca64da5db7c49357031b4a0cab00",
+              "-", 1 },
+            { "mixed_order_R", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+              "656e746974792d636f726520656432353531392d737472696374",
+              "29cfe27c5eaaf4bd42bbea0c3b2c41c9d2f6c8a099cdd7beac146b9f7abe5bffe83e9397fbf1121cc93432ce7cb4c7b9b57971c8af6303265c2a0598df83920c",
+              "equation", 0 },
+        };
+        const size_t nsv = sizeof(SV) / sizeof(SV[0]);
+        if (nsv != 11) bad("ed25519-strict corpus", "embedded vector count is not 11");
+        for (size_t i = 0; i < nsv; i++) {
+            uint8_t pk[32], sv[64], msg[128];
+            size_t mlen = strlen(SV[i].msg) / 2;
+            if (mlen > sizeof(msg) || !hex2(SV[i].pk, pk, 32) || !hex2(SV[i].sig, sv, 64)
+                || !hex2(SV[i].msg, msg, mlen)) { bad(SV[i].name, "bad embedded hex"); continue; }
+            int32_t ra = A.verify(pk, msg, mlen, sv), rb = B.verify(pk, msg, mlen, sv);
+            int acc_a = (ra == 0), acc_b = (rb == 0);
+            char what[192];
+            snprintf(what, sizeof(what), "ec_ed25519_verify[ed25519-strict/%s]: both %s (expect %s%s%s)",
+                     SV[i].name, SV[i].accept ? "accept" : "refuse", SV[i].accept ? "accept" : "refuse",
+                     SV[i].accept ? "" : ", ", SV[i].accept ? "" : SV[i].refusal);
+            if (acc_a == SV[i].accept && acc_b == SV[i].accept) ok(what);
+            else {
+                char d[96];
+                snprintf(d, sizeof(d), "expect %s; A %s (rc=%d), B %s (rc=%d)",
+                         SV[i].accept ? "accept" : "refuse", acc_a ? "accepts" : "refuses", ra,
+                         acc_b ? "accepts" : "refuses", rb);
+                bad(what, d);
+            }
+        }
     }
 
     /* 6. ec_decode_entity — N2 tag-reject + N4 original-byte span agreement */

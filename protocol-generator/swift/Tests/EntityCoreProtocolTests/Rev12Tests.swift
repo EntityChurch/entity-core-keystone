@@ -339,7 +339,7 @@ final class Rev12Tests: XCTestCase {
                            targets: ["system/handler/app/c2"], rid: "r12-unreg")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let still = await peer.store.isBound(path: otherSlot)
-        XCTAssertTrue(still, "a verified signature binding is never displaced by unregister")
+        XCTAssertTrue(still, "unregister removes no signature (§6.2 as amended by post-0.8.3.30 C)")
         let gone = await peer.store.isBound(path: p + "system/capability/grants/app/c2")
         XCTAssertFalse(gone, "the grant binding is unbound")
     }

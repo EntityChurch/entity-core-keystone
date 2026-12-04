@@ -92,34 +92,26 @@ public actor Store {
     /// Bind `path → entity` (runs Store then Bind). A tree-change event fires when
     /// the binding at the path changes; no event on a re-bind to the current hash.
     ///
-    /// THE ONE CHOKE POINT for S-10 (post-0.8.3.25 rev 4): every tree write in this
-    /// peer — tree:put (and the signatures it carries over the entity it binds),
-    /// register, bootstrap, revoke — reaches the tree through here, so verify-before-bind
-    /// at a §3.5 invariant-pointer signature slot is enforced once, in the same actor
-    /// step as the write. Answers `false` (nothing bound, nothing stored) when
-    /// `slotRefusal` refuses; tree:put maps that to 400 `signature_path_conflict` (post-0.8.3.29
-    /// DRAFT 2 D-17; was 403 `permission_denied`). Ingestion of a carried signature
-    /// (`bindCarriedSignatures`, `persistAuthority`) treats the same refusal as "not bound" and
-    /// refuses nothing (§3.5 "never displaced"; keystone F167 — DRAFT 2's last D-17 sentence is
-    /// under query, so the skip is what is built).
+    /// No path is special here — `system/signature/` included (post-0.8.3.30 C DRAFT 2 §2
+    /// items 1, 4, 6, 8): "What sits there is governed like any other path: a peer decides
+    /// what its own tree holds, and a write by another party is a write under the capability
+    /// it was granted. … Nothing is permanent at a pointer." A write is authorized BEFORE it
+    /// reaches the store (the caller's capability, or the handler's own grant); the store
+    /// only writes. BEFORE (0.8.3.26 S-10 / 0.8.3.30 D-17): this was the choke point of a
+    /// write rule at a "signature slot" — bind only a signature that verified at the slot,
+    /// never displace a verified one, and tree:put answered a refusal `400
+    /// signature_path_conflict`. The rule, the held slot, the reclaim arm and the code are
+    /// deleted, and so is the `view` parameter that resolved a slot signature's signer
+    /// (and stored that `system/peer` beside it).
     ///
-    /// `view` is the request's view (its `included`), consulted to resolve a slot
-    /// signature's SIGNER when the content store does not hold it. When a signature binds
-    /// on a signer resolved there, that `system/peer` is stored with it — exactly what
-    /// verifying the binding needs (S-10), so the slot's "never displaced" test can run
-    /// on it later. Nothing else from the view is written.
+    /// Answers `false` only for an entity with no content hash (nothing is written).
     ///
     /// No path is reserved here any more (rev-11 M1 round, D6): the grow-only reservation
     /// over revocations/, withdrawals/, peer/revocations/ and peer/successions/ is deleted
     /// — those writes are governed by the ordinary capability check, like every path.
     @discardableResult
-    public func bind(path: String, _ e: Entity, view: [HashKey: Entity] = [:]) -> Bool {
-        if slotRefusal(path: path, e, view: view) { return false }
+    public func bind(path: String, _ e: Entity) -> Bool {
         guard let h = e.contentHash else { return false }
-        if let (_, _) = Store.signatureSlot(path), let signer = e.data.bytesAt("signer"),
-           content[HashKey(signer)] == nil, let sp = view[HashKey(signer)], sp.type == "system/peer" {
-            putEntity(sp)
-        }
         putEntity(e)
         let previous = tree[path]
         let changed = previous.map { !$0.elementsEqual(h) } ?? true
@@ -133,76 +125,49 @@ public actor Store {
         return true
     }
 
-    // MARK: S-10 — a signed statement counts only when its signature does
+    // MARK: §3.5's read recipe — "did B sign H", answered at the invariant pointer
 
-    /// Parse a §3.5 invariant-pointer signature path
-    /// `/{signer_peer_id}/system/signature/{hex(target)}` into the slot's signer
-    /// peer_id and target bytes; `nil` for any other path (including a final segment
-    /// that is not hex, which names no target).
-    nonisolated static func signatureSlot(_ path: String) -> (signer: String, target: [UInt8])? {
-        guard path.hasPrefix("/") else { return nil }
-        let rest = path.dropFirst()
-        guard let slash = rest.firstIndex(of: "/") else { return nil }
-        let signer = String(rest[rest.startIndex..<slash])
-        let rel = rest[rest.index(after: slash)...]
-        let prefix = "system/signature/"
-        guard !signer.isEmpty, rel.hasPrefix(prefix) else { return nil }
-        let hex = rel.dropFirst(prefix.count)
-        guard !hex.isEmpty, hex.count % 2 == 0, !hex.contains("/") else { return nil }
-        var out: [UInt8] = []
-        out.reserveCapacity(hex.count / 2)
-        var i = hex.startIndex
-        while i < hex.endIndex {
-            let j = hex.index(i, offsetBy: 2)
-            guard let b = UInt8(hex[i..<j], radix: 16) else { return nil }
-            out.append(b)
-            i = j
-        }
-        return (signer, out)
+    /// §3.5's invariant pointer for a signature by `signer` over `target`:
+    /// `/{peer_id_of(signer)}/system/signature/{hex(target)}` (§6.5 *Signature storage*:
+    /// `signer_peer_id` derived from the signer's `(public_key, key_type)`, §7.4). `nil` when
+    /// the signer's key_type has no peer_id here — there is no pointer to look at.
+    nonisolated static func signaturePointer(signer: Entity, target: [UInt8]) -> String? {
+        guard let pid = Capability.peerIDOf(signer) else { return nil }
+        return "/" + pid + "/system/signature/" + Hex.encode(target)
     }
 
-    /// Whether `sig` is a `system/signature` over `target` whose `signer` resolves IN
-    /// THIS STORE to a `system/peer` deriving `signerPeerID` (§7.4 peer_id_of, so a
-    /// key_type this peer does not verify has none), whose `algorithm` — when present —
-    /// is that peer's key_type (never an entity type name), and whose signature
-    /// verifies over `target` under that key.
-    func signatureVerifiesAtSlot(_ sig: Entity, signer signerPeerID: String, target: [UInt8],
-                                 view: [HashKey: Entity] = [:]) -> Bool {
-        guard sig.type == "system/signature",
-              let t = sig.data.bytesAt("target"), t.elementsEqual(target),
-              let signerHash = sig.data.bytesAt("signer"),
-              let peer = content[HashKey(signerHash)] ?? view[HashKey(signerHash)], peer.type == "system/peer",
-              let rehash = try? Entity(type: peer.type, data: peer.data).computeContentHash(),
-              rehash.elementsEqual(signerHash),
-              let pid = Capability.peerIDOf(peer), pid == signerPeerID else { return false }
-        if let alg = sig.data.textAt("algorithm"), alg != peer.data.textAt("key_type") { return false }
-        return Capability.verifySignature(sig, by: peer)
+    /// §3.5's READ RECIPE as amended by post-0.8.3.30 C DRAFT 5 §2 item 2: "construct path
+    /// `bob_id/system/signature/{hex(H)}`, get the entity at the path, and verify its `signature`
+    /// bytes over H under B's key, dispatched from B's `key_type` (§7.3). **The fields locate; the
+    /// math judges.** At a pointer no field of the entity is compared … If the path is empty, or
+    /// the bytes do not verify, B's signature was not found there. That is not a finding that B
+    /// did not sign."
+    ///
+    /// `signer` is the EXPECTED signer's `system/peer` (item 2a: the key is the expected
+    /// signer's; nothing is taken from the entity at the pointer but its `signature` bytes).
+    /// BEFORE (DRAFT 2): the entity's `target` had to equal H and its `signer` B's identity hash
+    /// — comparisons against fields a third party controls, which could only refuse a genuine
+    /// signature (F173's relabel). Both are deleted, and so is the `system/signature` type test.
+    func signatureFoundAtPointer(signer: Entity, target: [UInt8]) -> Bool {
+        guard let path = Store.signaturePointer(signer: signer, target: target),
+              let at = getAt(path: path) else { return false }
+        return Store.verifiesOver(at, signer: signer, target: target)
     }
 
-    /// S-10's rule at a signature slot: "A signature is bound at its invariant pointer
-    /// only after it verifies. A slot holding a signature that does not verify is
-    /// reclaimed by one that does; a verified binding is never displaced." `true` =
-    /// refuse. A re-bind of the hash already bound is never refused (a no-op).
-    func slotRefusal(path: String, _ e: Entity, view: [HashKey: Entity] = [:]) -> Bool {
-        guard let (signer, target) = Store.signatureSlot(path) else { return false }
-        let current = tree[path]
-        if let c = current, let h = e.contentHash, c.elementsEqual(h) { return false }
-        guard signatureVerifiesAtSlot(e, signer: signer, target: target, view: view) else { return true }
-        if let c = current, let held = content[HashKey(c)],
-           signatureVerifiesAtSlot(held, signer: signer, target: target) { return true }
-        return false
+    /// The identity hash of a `system/peer`: the hash of `{public_key, key_type}` and nothing
+    /// else (§4.5a item 1a) — computable from the key, so no lookup is needed.
+    nonisolated static func identityHash(of peer: Entity) -> [UInt8]? {
+        guard peer.type == "system/peer", let pk = peer.data.bytesAt("public_key"),
+              let kt = peer.data.textAt("key_type") else { return nil }
+        return try? Model.make(type: "system/peer", fields: [("public_key", .bytes(pk)), ("key_type", .text(kt))]).hash
     }
 
-    /// TEST SEAM, internal (reachable only through `@testable import`, never exported):
-    /// bind WITHOUT the S-10 slot rule, as a store populated before S-10 — or by a
-    /// writer that bypassed it — would hold. It exists so the dispatch-time grant
-    /// validation's own clauses (`Peer.validateOwnGrant`: signer, target, verify) stay
-    /// individually observable now that `bind` refuses every input they refuse.
-    /// Nothing in Sources calls it.
-    func bindBypassingSlotRuleForTesting(path: String, _ e: Entity) {
-        putEntity(e)
-        guard let h = e.contentHash else { return }
-        tree[path] = h
+    /// The math over one candidate (no lookup, no field compared): its `signature` bytes verify
+    /// over `target` — the hash being ASKED ABOUT, never the entity's own `target` field — under
+    /// the expected signer's key, verifier from `key_type`, strict (§7.3).
+    nonisolated static func verifiesOver(_ sig: Entity, signer: Entity, target: [UInt8]) -> Bool {
+        guard let sb = sig.data.bytesAt("signature") else { return false }
+        return Capability.verifySignatureBytes(sb, over: target, by: signer)
     }
 
     /// Bind `path → entity` only if nothing is bound at `path`, and report whether it

@@ -56,6 +56,9 @@ final class TypeRegistryTests: XCTestCase {
     /// THIS PEER'S OWN RENDER of 4.7 (`connectRenders` below), diffed against the oracle's at the
     /// re-pin.
     ///
+    /// `system/signature` drops `algorithm` (post-0.8.3.30 C DRAFT 5 item 7a, 2026-10-25): three
+    /// fields, `signature`, `signer`, `target`. The corpus carries the four-field shape.
+    ///
     /// `system/protocol/execute` and `system/protocol/execute/response` carry the carried-request
     /// proposal's fields (post-0.8.3.26 proposal A, DRAFT 7 — K-29-1): EXECUTE's optional
     /// `expires_at` and `once`, EXECUTE_RESPONSE's optional `request`. Pinned in `carriedRenders`.
@@ -64,6 +67,7 @@ final class TypeRegistryTests: XCTestCase {
         "system/protocol/connect/hello", "system/protocol/connect/authenticate",
         "system/protocol/connect/session-proof",
         "system/protocol/execute", "system/protocol/execute/response",
+        "system/signature",
     ]
 
     /// This peer's render of the two carried-request types (NOT corpus vectors). K-29-1 AL-7:

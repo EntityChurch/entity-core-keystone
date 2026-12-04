@@ -22,8 +22,9 @@
      D16     path_rules_hold: U+0000-U+001F and U+007F refused, at admission (before scope)
              and at a tree write; U+0085 and SPACE admitted and round-trip
      F164    admission does not test the first segment
-     D17     a put at a signature slot that cannot bind there -> 400 signature_path_conflict,
-             binding nothing; the same signature again is not a conflict; ingestion unchanged
+     D17     RETIRED 2026-10-25 (core proposal C DRAFT 2 §6: "every row asserting 400
+             signature_path_conflict, a held pointer, or that a carried signature is bound";
+             the write rule is deleted). Replaced by test/m1_c.ml C-NOWRITE.
      C5      a frame spanning DATA bodies reassembles (§4.0 C-5; already held, proved)
 
    PLANTS (each executed against the worktree and reverted; see the K-33 report):
@@ -516,54 +517,6 @@ let d16 ~check =
     ((not (Capability.path_rules_hold "a\031")) && Capability.path_rules_hold "a "
      && (not (Capability.path_rules_hold "a\127")) && Capability.path_rules_hold "a\xc2\x80")
 
-(* ── D17 ─────────────────────────────────────────────────────────────────── *)
-
-let d17 ~check =
-  let p = Peer.create ~seed:(String.make 32 '\x71') ~open_grants:false ~conformance:true () in
-  let c = Identity.of_seed (String.make 32 '\x72') in
-  let conn = establish p c in
-  let cap, capsig =
-    Peer.mint_token p ~grantee_hash:c.Identity.identity_hash
-      ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "/*/*" ] ] ()
-  in
-  let put ?(extra = []) path e =
-    let exec = M1_s10.tree_put_exec ~audience:p.Peer.local_peer ~by:c ~cap_h:cap.Model.hash path e in
-    let esig = Identity.sign_entity c exec in
-    sc
-      (M1_rev4.status_code
-         (Peer.dispatch p conn
-            { Model.root = exec; included = inc ([ cap; capsig; p.Peer.identity.Identity.peer_entity; c.Identity.peer_entity; esig ] @ extra) }))
-  in
-  let at path = Store.hash_at p.Peer.store ~path in
-  let t = Model.make ~typ:"test/d17" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
-  let t' = Model.make ~typ:"test/d17" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 2L) ]) in
-  let mine = M1_s10.slot c t and theirs = M1_s10.slot p.Peer.identity t in
-  let g = M1_s10.genuine c t in
-  row ~check "D17 a stranger's verifying signature over t at the LOCAL peer's slot -> 400 signature_path_conflict"
-    (put theirs g) "400 signature_path_conflict";
-  check "D17 ... binds nothing at that path, and nothing at the signer's own slot (never relocated)"
-    (at theirs = None && at mine = None);
-  row ~check "D17 ANTECEDENT: the same signature at the stranger's own slot -> 200" (put mine g) "200";
-  check "D17 ... bound there" (at mine = Some g.Model.hash);
-  row ~check "D17 the same signature put again at its own slot -> 200 (a re-bind, not a conflict)" (put mine g) "200";
-  let mine' = M1_s10.slot c t' in
-  row ~check "D17 a signature over t put at the slot for t' -> 400 signature_path_conflict" (put mine' g) "400 signature_path_conflict";
-  check "D17 ... nothing bound at the slot for t'" (at mine' = None);
-  row ~check "D17 a non-signature entity at a signature slot -> 400 signature_path_conflict" (put mine' t) "400 signature_path_conflict";
-  row ~check "D17 a signature that does not verify at its own slot -> 400 signature_path_conflict"
-    (put mine' (M1_s10.junk c t')) "400 signature_path_conflict";
-  let g2 = M1_s10.genuine ~algorithm:None c t in
-  check "D17 the fixture: a second VERIFYING signature over t by c, another content hash" (g2.Model.hash <> g.Model.hash);
-  row ~check "D17 a DIFFERENT verifying signature at a slot already bound -> 400 signature_path_conflict" (put mine g2)
-    "400 signature_path_conflict";
-  check "D17 ... the first binding stands" (at mine = Some g.Model.hash);
-  (* ingestion is NOT changed: a carried signature whose slot holds a different verifying
-     one is simply not bound, and the operation succeeds *)
-  let tp = "/" ^ p.Peer.local_peer ^ "/app/d17" in
-  row ~check "D17 ingestion: a put at app/d17 carrying g2 over t (slot holds g) -> 200, not refused"
-    (put ~extra:[ g2 ] tp t) "200";
-  check "D17 ingestion: ... the slot still holds g" (at mine = Some g.Model.hash)
-
 (* ── C5: a frame spanning DATA bodies ───────────────────────────────────── *)
 
 let c5 ~check =
@@ -598,5 +551,4 @@ let post29 ~check =
   f160_4 ~check;
   d15 ~check;
   d16 ~check;
-  d17 ~check;
   c5 ~check

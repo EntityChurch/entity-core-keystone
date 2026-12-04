@@ -238,18 +238,31 @@ func TestRev11FailedResolutionIsARefusal(t *testing.T) {
 		"X's system/peer omitted: l1's granter does not resolve in this request's view")
 }
 
-func TestRev11PutBindsSignaturesOverThatEntityOnly(t *testing.T) {
+// Inverted in place 2026-10-25 by proposal C DRAFT 2 §2 item 3 (the §6.5 auto-binding
+// bullet is removed; carrying persists nothing, no exception). BEFORE, as
+// TestRev11PutBindsSignaturesOverThatEntityOnly: the verified signature `included`
+// carried over the put entity was bound at its signer's pointer, and only that one.
+// PLANT: re-insert bindCarriedSignatures after tree:put's bind.
+func TestRev11PutBindsNoCarriedSignature(t *testing.T) {
 	c := newS7(t)
 	p := c.f.p
 	wide := r11Cap(t, p, c.f.y, c.inc, s7Grant(p.localPeer))
 	e, f := s10Target("bound"), s10Target("not-bound")
 	inc := r11Copy(c.inc, c.f.x.SignEntity(e), c.f.x.SignEntity(f), s10Junk(c.f.x, e))
 	r4Expect(t, r11Put(p, c.f.y, wide.Hash, "app/e", e, inc), 200, "", "Y puts E carrying X's signatures")
-	if sg, ok := p.store.GetAt(s10Slot(c.f.x.PeerID(), e)); !ok || !VerifySignature(sg, c.f.x.PeerEntity()) {
-		t.Error("the verified signature over the bound entity is bound with it")
+	if _, ok := p.store.GetAt("/" + p.localPeer + "/app/e"); !ok {
+		t.Fatal("antecedent: E is bound")
 	}
-	if _, ok := p.store.GetAt(s10Slot(c.f.x.PeerID(), f)); ok {
-		t.Error("a carried signature over ANOTHER entity was bound")
+	for _, target := range []Entity{e, f} {
+		if _, ok := p.store.GetAt(s10Slot(c.f.x.PeerID(), target)); ok {
+			t.Error("a carried signature was bound at its signer's pointer")
+		}
+	}
+	if _, ok := p.store.GetByHash(c.f.x.SignEntity(e).Hash); ok {
+		t.Error("a carried signature reached the content store")
+	}
+	if _, ok := p.store.GetByHash(c.f.x.PeerEntity().Hash); ok {
+		t.Error("a carried identity reached the content store")
 	}
 }
 

@@ -191,8 +191,8 @@ func coreTypeDefs() []typeDef {
 			f("public_key", fref("primitive/bytes")),
 		),
 		def("system/peer-id").withExtends("primitive/string"),
+		// Proposal C DRAFT 5 item 7a: `algorithm` REMOVED (was a primitive/string field).
 		def("system/signature").withFields(
-			f("algorithm", fref("primitive/string")),
 			f("signature", fref("primitive/bytes")),
 			f("signer", fref("system/hash")),
 			f("target", fref("system/hash")),
@@ -460,7 +460,13 @@ func coreTypeDefs() []typeDef {
 	}
 }
 
-// publishCoreTypes writes the §9.5 floor at /{peer}/system/type/{name}.
+// publishCoreTypes writes the §9.5 floor (exactly 54) at /{peer}/system/type/{name}.
+// The Signature Handler's keep-request / keep-result are NOT published: the proposal does
+// not amend §9.5, and the M1 peers agree not to publish them (DRAFT 5 decision 3,
+// SPEC-AMBIGUITY-LOG). They are named only as keep's input_type / output_type.
+//
+// BEFORE (2026-10-25, DRAFT 5 first build): signatureHandlerTypeDefs() (deleted) published
+// both beside the floor.
 func (p *Peer) publishCoreTypes() {
 	for _, td := range coreTypeDefs() {
 		p.store.Bind("/"+p.localPeer+"/system/type/"+td.name, td.entity())

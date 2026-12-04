@@ -155,6 +155,17 @@ int cc_ed25519_sign(const uint8_t seed[32], const uint8_t *msg, size_t msg_len,
     return ok;
 }
 
+/* Strict Ed25519, the EXACT set of C-ABI §3.7: refuse S >= L, a non-canonical or
+ * small-order A or R, and a failing cofactorless equation; refuse nothing else.
+ * libsodium's crypto_sign_verify_detached (built without ED25519_COMPAT, as the
+ * distro archive is) is that set as it stands: sc25519_is_canonical(S); a
+ * small-order blacklist on R and on A that masks the sign bit, so it also covers
+ * the x = 0 sign-bit encodings and the y = p, p + 1 forms; ge25519_is_canonical(A);
+ * then [S]B - [k]A compared to R BYTEWISE, so any other non-canonical R cannot
+ * match. It does NOT test prime-order-subgroup membership, so a mixed-order A whose
+ * equation holds is accepted, as §3.7 requires. Measured against the 11 vectors of
+ * protocol-generator/shared/test-vectors/ed25519-strict/ (2026-10-25) by
+ * conformance/abi_differential.c §5b; no pre-check is added because none is owed. */
 int cc_ed25519_verify(const uint8_t pub[32], const uint8_t *msg, size_t msg_len,
                       const uint8_t sig[64]) {
     if (!cc_sodium_ready()) return 0;

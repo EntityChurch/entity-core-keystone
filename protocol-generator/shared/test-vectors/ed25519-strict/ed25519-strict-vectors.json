@@ -1,0 +1,136 @@
+{
+  "corpus": "ed25519-strict",
+  "rule": "core \u00a77.3 strict verification, as ruled by post-0.8.3.30 C DRAFT 5 item 7 (not yet folded)",
+  "refusals": [
+    "S_ge_L",
+    "noncanonical_A",
+    "noncanonical_R",
+    "small_order_A",
+    "small_order_R",
+    "equation"
+  ],
+  "note": "refusal names the FIRST failing check in the order S, encodings (A then R), small order (A then R), equation. The rule itself is unordered; every refused vector is refused whichever check runs first. lenient_cofactorless_accepts and cofactored_accepts are diagnostics, not verdicts.",
+  "vectors": [
+    {
+      "name": "valid",
+      "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "d640371b8d29d35c27ed9b0cbb67dd49f04613fb1b351d53912aba3ce8824d7892837e81de1ab61dcdafd8bfe84221df0efccfaa07c60943ff72e21257293801",
+      "expect": "accept",
+      "refusal": null,
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Control: a deterministic RFC 8032 signature."
+    },
+    {
+      "name": "s_plus_l",
+      "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "d640371b8d29d35c27ed9b0cbb67dd49f04613fb1b351d53912aba3ce8824d787f5774def87dc875a34cd062c73c00f40efccfaa07c60943ff72e21257293811",
+      "expect": "refuse",
+      "refusal": "S_ge_L",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "S replaced by S + L (F175): computable by anyone from public bytes."
+    },
+    {
+      "name": "small_order_R",
+      "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "0100000000000000000000000000000000000000000000000000000000000000568934743ceac4355eeac85f629f8b1519bf88d6a608d40a32df7ef19a962606",
+      "expect": "refuse",
+      "refusal": "small_order_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is the identity point (canonical) and S = k*a, so the cofactorless equation holds."
+    },
+    {
+      "name": "noncanonical_R",
+      "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fee67e5cad7a83d04318645acb871f9eebb7f92275031b00f89a5bd49bc0ca00e",
+      "expect": "refuse",
+      "refusal": "noncanonical_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is the identity encoded with y = p + 1. A lenient decoder reduces it and the equation holds."
+    },
+    {
+      "name": "noncanonical_R_sign_bit",
+      "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "01000000000000000000000000000000000000000000000000000000000000807f50a0884f03525cec232d15c8305c2673d8dfdd7713c6b04d7a53f2fa15330e",
+      "expect": "refuse",
+      "refusal": "noncanonical_R",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "Genuine key; R is the identity encoded with x = 0 and the sign bit set."
+    },
+    {
+      "name": "small_order_A",
+      "public_key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "message": "656e746974792d636f726520656432353531392d7374726963742f736d616c6c2d6f726465722d412f30",
+      "signature": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is a point of order 8, R a small-order point and S = 0, chosen so the cofactorless equation holds."
+    },
+    {
+      "name": "identity_A_and_R_S0",
+      "public_key": "0100000000000000000000000000000000000000000000000000000000000000",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "small_order_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "F181: the identity point as A and as R, S = 0. libsodium refuses and ed25519-dalek's verify accepts."
+    },
+    {
+      "name": "noncanonical_A",
+      "public_key": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": "refuse",
+      "refusal": "noncanonical_A",
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A is the identity encoded with y = p + 1; R is the identity and S = 0. A lenient decoder accepts."
+    },
+    {
+      "name": "mixed_order_A_cofactored_only",
+      "public_key": "b502ff3d92e31d8190b4aa4ea0414005167fad089c4de9dac8a2fc850fed4f58",
+      "message": "656e746974792d636f726520656432353531392d7374726963742f6d697865642d6f726465722d412f30",
+      "signature": "7e16ccb1e1fcfa22058326ef45ef1e8d4868dab8d4ccac472d4aea4f8ead5a04c7e044d075fa21f6e6020aa6025679e8cc856d6fd7e7704a3ab0ee7a0637a00b",
+      "expect": "refuse",
+      "refusal": "equation",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": true,
+      "why": "A = genuine key + an order-8 point; verifies under the cofactored equation only."
+    },
+    {
+      "name": "mixed_order_A_k_multiple_of_8",
+      "public_key": "b502ff3d92e31d8190b4aa4ea0414005167fad089c4de9dac8a2fc850fed4f58",
+      "message": "656e746974792d636f726520656432353531392d7374726963742f6d697865642d6f726465722d412f31",
+      "signature": "7e16ccb1e1fcfa22058326ef45ef1e8d4868dab8d4ccac472d4aea4f8ead5a049cc4747f6185584e021b04fee443172bb7c5ca64da5db7c49357031b4a0cab00",
+      "expect": "accept",
+      "refusal": null,
+      "lenient_cofactorless_accepts": true,
+      "cofactored_accepts": true,
+      "why": "A = genuine key + an order-8 point, k = 0 mod 8, so the cofactorless equation holds. A is not small order and is canonical, so the exact set ACCEPTS it. A verifier that also checks prime-order subgroup membership refuses it, and refusing more than the set is non-conformant."
+    },
+    {
+      "name": "mixed_order_R",
+      "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "message": "656e746974792d636f726520656432353531392d737472696374",
+      "signature": "29cfe27c5eaaf4bd42bbea0c3b2c41c9d2f6c8a099cdd7beac146b9f7abe5bffe83e9397fbf1121cc93432ce7cb4c7b9b57971c8af6303265c2a0598df83920c",
+      "expect": "refuse",
+      "refusal": "equation",
+      "lenient_cofactorless_accepts": false,
+      "cofactored_accepts": true,
+      "why": "R = [r]B + an order-8 point; verifies under the cofactored equation only."
+    }
+  ]
+}

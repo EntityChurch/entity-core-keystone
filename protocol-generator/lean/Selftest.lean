@@ -816,12 +816,10 @@ def ownGrantOf (peer : EntityCore.Peer.Peer) (rel : String) : IO Entity := do
 def sigPathOf (peer : EntityCore.Peer.Peer) (h : ByteArray) : String :=
   localAbs peer ("system/signature/" ++ hex h)
 
-/-- Plant `e` at `path` RAW, past the store's S-10 choke point (post-0.8.3.25 rev 4):
-a signature slot holding one that does not verify is state the store no longer
-produces, and the dispatch-time grant validation (§6.8) must still refuse it — a
-binding from before the rule, or one written by anything that is not this store.
-(R-d 6d/6e/6f bound their bad signatures with `Store.bind` until S-10 made that a
-no-op, 2026-10-07.) -/
+/-- Plant `e` at `path` RAW, beside the store's one bind. Since post-0.8.3.30 C (2026-10-25)
+`Store.bind` itself binds anything at a signature pointer (no write rule), so this is now
+equivalent to it; kept because R-d 6d/6e/6f state the state they plant, not the path that
+produced it. The dispatch-time grant validation (§6.8) must refuse such a pointer. -/
 def plantRaw (peer : EntityCore.Peer.Peer) (path : String) (e : Entity) : IO Unit :=
   peer.store.mutex.atomically (modify fun d =>
     { d with content := d.content.insert (hex e.hash) e, tree := d.tree.insert path e.hash })
@@ -900,8 +898,10 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   plantRaw p6e (sigPathOf p6e g6e.hash) otherE
   let r6e ← rdSend p6e openG echo "echo"
   -- (6f) the local key's VALID bytes over the grant, but the `signer` field names
-  -- another identity. Added after plant Rd6f (drop only the signer == local check)
-  -- survived every other row. PLANT Rd6f: drop the signer check.
+  -- another identity. Re-pointed 2026-10-25 (post-0.8.3.30 C DRAFT 5 §2 item 2: at a
+  -- pointer NO field is compared — the bytes verify over the grant under the local key, so
+  -- this IS the peer's signature over its grant, F173). It asserted 403 (DRAFT 2's signer
+  -- comparison). PLANT Rd6f′: re-insert the signer comparison in signatureFoundAt.
   let p6f ← rdPeer
   let g6f ← ownGrantOf p6f echo
   let good := EntityCore.Identity.signEntity p6f.identity g6f
@@ -940,8 +940,8 @@ def rdCases : IO (List (String × Bool × Bool)) := do
       r6d == (403, "permission_denied"), true),
     ("R-d (6e): a valid signature over a DIFFERENT target -> 403 permission_denied",
       r6e == (403, "permission_denied"), true),
-    ("R-d (6f): valid bytes, but the signer field is not the local identity -> 403 permission_denied",
-      r6f == (403, "permission_denied"), true),
+    ("R-d (6f): valid bytes, the signer field relabelled to another identity -> 200 (C DRAFT 5: no field compared at a pointer)",
+      r6f.1 == 200, true),
     ("R-d (7): expression_path names nothing -> 501 unsupported_operation, never 404",
       r7 == (501, "unsupported_operation"), true),
     ("R-d (7b): unsupported expression kind -> 501 unsupported_operation", r7b == (501, "unsupported_operation"), true),
@@ -1111,19 +1111,18 @@ def rbQuorum (peer : EntityCore.Peer.Peer) (keyType : String) : IO String := do
       (peer.identity.identityHash, peer.identity.peerEntity) ] }
   chainVerdict peer env tok
 
-/-- Ingestion binds an `included` signer's signature under its derived peer_id. -/
+/-- §3.5's read recipe finds a signer's signature at the pointer its DERIVED peer_id names.
+Re-pointed 2026-10-25 (post-0.8.3.30 C DRAFT 2): this asked whether tree:put's carried-
+signature bind stored the signature under the derived peer_id, and that bind is deleted
+(carrying persists nothing). The key-type question survives at the READER: the signature is
+stored at the local pointer (the key IS the local key), and `signatureFoundAt` must find it
+for an ed25519 signer and not for the same key under ed448, which has no peer_id. -/
 def rbIngest (peer : EntityCore.Peer.Peer) (keyType : String) : IO Bool := do
   let signer := peerEntityAs peer.identity.publicKey keyType
   let target := make "primitive/any" (.map [(.text "rb", .text keyType)])
   let sig := signAs peer target signer
-  -- the envelope ROOT is a different entity: a signature over the root is the
-  -- ephemeral request signature, which ingestion deliberately skips.
-  let root := make "primitive/any" (.map [(.text "rb-root", .text keyType)])
-  let _ := root
-  -- 2026-10-11 (revision 11, D8): dispatcher-level ingestion is deleted; the one path that
-  -- still binds a carried signature is tree:put's, over the entity it binds.
-  EntityCore.Peer.bindCarriedSignatures peer [(signer.hash, signer), (sig.hash, sig)] target
-  pure (← EntityCore.Store.getAt peer.store (localAbs peer ("system/signature/" ++ hex target.hash))).isSome
+  EntityCore.Store.bind peer.store (localAbs peer ("system/signature/" ++ hex target.hash)) sig
+  EntityCore.Peer.signatureFoundAt peer signer target.hash
 
 def rbCases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -1146,9 +1145,9 @@ def rbCases : IO (List (String × Bool × Bool)) := do
     ("R-b quorum antecedent: a 2-of-2 root with a local ed25519 signer verifies", qOk == "allow", true),
     -- PLANT Rb1; PLANT Rb5: derive from public_key at the quorum (M6) site.
     ("R-b quorum: the local key under ed448 is not a LOCAL signer (M6) -> deny", qBad == "deny", true),
-    ("R-b (b) antecedent: an ed25519 signer's signature is bound under its peer_id", ingOk, true),
-    -- PLANT Rb1; PLANT Rb4: derive from public_key in ingestSignatures.
-    ("R-b (b): an ed448 signer's signature is NOT bound", ingBad, false)
+    ("R-b (b) antecedent: an ed25519 signer's signature is found at the pointer its peer_id names (§3.5 read recipe)", ingOk, true),
+    -- PLANT Rb1; PLANT Rb4: derive from public_key in signatureFoundAt.
+    ("R-b (b): the same key under key_type ed448 has no pointer, and no verifier -> not found", ingBad, false)
   ]
 
 -- ── `peers` fixtures (R-u; R-g and R-T WITHDRAWN at 0.8.3.21) ────────────────
@@ -4599,23 +4598,12 @@ def r4fCases : IO (List (String × Bool × Bool)) := do
   pure rows
 
 -- ════════════════════════════════════════════════════════════════════════════════
--- Post-0.8.3.25 REVISION 4, S-10 (`s10Cases`, 2026-10-07): "A signature is bound at its
--- invariant pointer only after it verifies. A slot holding a signature that does not
--- verify is reclaimed by one that does; a verified binding is never displaced." The ONE
--- choke point is `Store.bindChecked` (every `Store.bind` / `bindIfAbsent` goes through
--- it): envelope ingest, `tree:put` (a refusal there is 403 permission_denied), register's
--- grant signature and the bootstrap. The slot `/{signer}/system/signature/{hex(target)}`
--- names the signer, and the signature's `signer` must resolve to a `system/peer` deriving
--- THAT peer_id (the F-1 shape: a party's signature at another peer's slot is refused).
---   S10s  store level: junk refused, genuine bound, junk does not displace, a planted
---         unverified binding is reclaimed, wrong slot / wrong target / algorithm written
---         as an entity type / not a signature / unresolvable signer refused, the same
---         hash re-bound is a no-op, `bindIfAbsent` asks the same question.
---   S10t  tree:put through dispatch (the oracle's `signature_junk_does_not_suppress_genuine`
---         sequence), at the client's own slot and at the local peer's slot.
---   S10i  envelope ingest: junk not bound, genuine bound, junk does not displace.
---   S10r  register / unregister: register's grant signature is still bound (and verifies);
---         unregister removes the grant signature register created (landed §6.13, Q-33).
+-- S-10 helpers (2026-10-07). `s10Cases` itself is RETIRED (2026-10-25, post-0.8.3.30 C
+-- DRAFT 2, §6 "Retired"): every row asserted a rule C deletes — a signature bound only after
+-- it verifies, a held slot never displaced, a reclaim, tree:put's `400
+-- signature_path_conflict` (D-17), and tree:put binding the signatures `included` carries.
+-- Its replacement is `pcCases` (near the end of this file); its S10r rows (register's grant
+-- signature, `unregister` removes no signature) moved there unchanged in substance.
 -- ════════════════════════════════════════════════════════════════════════════════
 
 /-- A `system/signature` over `target` attributed to `signerHash`, with arbitrary bytes. -/
@@ -4635,151 +4623,15 @@ def s10BoundIs (peer : EntityCore.Peer.Peer) (path : String) (e : Entity) : IO B
   | some h => pure (baEq h e.hash)
   | none => pure false
 
-/-- `tree:put` of `e` at `slot`, by `clientSelf` holding the open-grants scope. -/
-def s10Put (peer : EntityCore.Peer.Peer) (slot : String) (e : Entity) : IO (Nat × String) := do
-  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+/-- `tree:put` of `e` at `slot`, by `clientSelf` holding `grants` (default: the open-grants
+scope), with `extra` carried in `included`. -/
+def s10Put (peer : EntityCore.Peer.Peer) (slot : String) (e : Entity)
+    (grants : List Value := EntityCore.Peer.openGrantsScope) (extra : List Entity := []) : IO (Nat × String) := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
   let exec := tExec "s10" (localAbs peer "system/tree") "put"
     (make "system/tree/put-request" (.map [(.text "entity", toCbor e)]))
     clientSelf.identityHash (some cap.hash) (some (targetsV [slot]))
-  r4Run peer clientSelf exec (r4Pairs [cap, capSig, peer.identity.peerEntity])
-
-def s10Cases : IO (List (String × Bool × Bool)) := do
-  let mut rows : List (String × Bool × Bool) := []
-  -- ── S10s: the choke point, store level ───────────────────────────────────────
-  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let me := peer.identity
-  let t1 := make "test/s10" (.map [(.text "t", .uint 1)])
-  let slot1 := s10SlotOf peer.localPeer t1.hash
-  let junk1 := s10Sig t1.hash me.identityHash s10Zero
-  let good1 := EntityCore.Identity.signEntity me t1
-  EntityCore.Store.bind peer.store slot1 junk1
-  let r1 := (← EntityCore.Store.hashAt peer.store slot1).isNone
-  EntityCore.Store.bind peer.store slot1 good1
-  let r2 ← s10BoundIs peer slot1 good1
-  EntityCore.Store.bind peer.store slot1 junk1
-  let r3 ← s10BoundIs peer slot1 good1
-  let okJ ← EntityCore.Store.bindChecked peer.store slot1 junk1
-  let okG ← EntityCore.Store.bindChecked peer.store slot1 good1
-  rows := rows ++ [
-    ("S10s junk (right signer, zero bytes) at the signer's slot is not bound", r1, true),
-    ("S10s the genuine signature is then bound", r2, true),
-    ("S10s junk again does not displace the verified binding", r3, true),
-    ("S10s bindChecked reports the junk refused", okJ, false),
-    ("S10s bindChecked reports the same verified hash re-bound as admitted (a no-op)", okG, true) ]
-  -- reclaim: a slot already holding an unverified signature (state from before the
-  -- rule) is reclaimed by one that verifies
-  let t2 := make "test/s10" (.map [(.text "t", .uint 2)])
-  let slot2 := s10SlotOf peer.localPeer t2.hash
-  let junk2 := s10Sig t2.hash me.identityHash s10Zero
-  peer.store.mutex.atomically (modify fun d =>
-    { d with content := d.content.insert (hex junk2.hash) junk2, tree := d.tree.insert slot2 junk2.hash })
-  let planted ← s10BoundIs peer slot2 junk2
-  let good2 := EntityCore.Identity.signEntity me t2
-  EntityCore.Store.bind peer.store slot2 good2
-  rows := rows ++ [
-    ("S10s antecedent: an unverified signature planted at a slot is bound", planted, true),
-    ("S10s ... and a verifying signature reclaims the slot", ← s10BoundIs peer slot2 good2, true) ]
-  -- refusals: every reason a signature does not verify FOR THIS SLOT
-  let t3 := make "test/s10" (.map [(.text "t", .uint 3)])
-  let good3 := EntityCore.Identity.signEntity me t3
-  let otherT := make "test/s10" (.map [(.text "t", .uint 33)])
-  let ySlot := s10SlotOf (EntityCore.Identity.peerIdOf ySelf.peerEntity).get! t3.hash
-  EntityCore.Store.putEntity peer.store ySelf.peerEntity
-  let wrongSigner ← EntityCore.Store.bindChecked peer.store ySlot good3
-  let wrongTarget ← EntityCore.Store.bindChecked peer.store (s10SlotOf peer.localPeer otherT.hash) good3
-  let algTyped := s10Sig t3.hash me.identityHash ((bytesField good3 "signature").getD ByteArray.empty) "system/peer"
-  let algBad ← EntityCore.Store.bindChecked peer.store (s10SlotOf peer.localPeer t3.hash) algTyped
-  let notSig := make "primitive/any" (.map [(.text "target", .bytes t3.hash)])
-  let notSigOk ← EntityCore.Store.bindChecked peer.store (s10SlotOf peer.localPeer t3.hash) notSig
-  -- signed by Z's key, attributed to Z, but Z's system/peer is nowhere the store can see
-  let zSig := EntityCore.Identity.signEntity zSelf t3
-  let zPid := (EntityCore.Identity.peerIdOf zSelf.peerEntity).get!
-  let unresolved ← EntityCore.Store.bindChecked peer.store (s10SlotOf zPid t3.hash) zSig
-  let resolvedExtra ← EntityCore.Store.bindChecked peer.store (s10SlotOf zPid t3.hash) zSig [zSelf.peerEntity]
-  let zStored := (← EntityCore.Store.getByHash peer.store zSelf.identityHash).isSome
-  let absentGood ← EntityCore.Store.bindIfAbsent peer.store (s10SlotOf peer.localPeer t3.hash) good3
-  let t4 := make "test/s10" (.map [(.text "t", .uint 4)])
-  let absentJunk ← EntityCore.Store.bindIfAbsent peer.store (s10SlotOf peer.localPeer t4.hash)
-    (s10Sig t4.hash me.identityHash s10Zero)
-  rows := rows ++ [
-    ("S10s F-1 shape: the local peer's signature at Y's slot is refused", wrongSigner, false),
-    ("S10s a signature at the slot of a different target is refused", wrongTarget, false),
-    ("S10s algorithm written as an entity type name (\"system/peer\") is refused", algBad, false),
-    ("S10s an entity that is not a system/signature is refused at a slot", notSigOk, false),
-    ("S10s a signer whose system/peer cannot be resolved is refused", unresolved, false),
-    ("S10s ... resolved from the caller's bundle it binds", resolvedExtra, true),
-    ("S10s ... and the signer it was verified against is stored with it", zStored, true),
-    ("S10s bindIfAbsent binds a verifying signature at an empty slot", absentGood, true),
-    ("S10s bindIfAbsent refuses junk at an empty slot", absentJunk, false) ]
-  -- ── S10t: tree:put through dispatch, the oracle's sequence ──────────────────
-  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let tgt := make "test/k28-target" (.map [(.text "at", .uint 7)])
-  let cPid := (EntityCore.Identity.peerIdOf clientSelf.peerEntity).get!
-  let cSlot := s10SlotOf cPid tgt.hash
-  let cJunk := s10Sig tgt.hash clientSelf.identityHash s10Zero
-  let cGood := EntityCore.Identity.signEntity clientSelf tgt
-  let p1 ← s10Put peer cSlot cJunk
-  let p2 ← s10Put peer cSlot cGood
-  let p3 ← s10Put peer cSlot cJunk
-  rows := rows ++ [
-    (s!"S10t junk at the client's own slot -> 400 signature_path_conflict (D-17; was 403 permission_denied) (got {p1})", r4Is p1 400 "signature_path_conflict", true),
-    (s!"S10t the genuine signature -> 200 (got {p2})", r4Is p2 200 "", true),
-    (s!"S10t junk again -> 400 signature_path_conflict (D-17) (got {p3})", r4Is p3 400 "signature_path_conflict", true),
-    ("S10t ... and the genuine signature is still bound", ← s10BoundIs peer cSlot cGood, true) ]
-  let lSlot := s10SlotOf peer.localPeer tgt.hash
-  let lJunk := s10Sig tgt.hash peer.identity.identityHash s10Zero
-  let lGood := EntityCore.Identity.signEntity peer.identity tgt
-  let q1 ← s10Put peer lSlot lJunk
-  let q2 ← s10Put peer lSlot lGood
-  let q3 ← s10Put peer lSlot lJunk
-  let q4 ← s10Put peer lSlot cGood
-  rows := rows ++ [
-    (s!"S10t junk at the local peer's slot -> 400 signature_path_conflict (D-17) (got {q1})", r4Is q1 400 "signature_path_conflict", true),
-    (s!"S10t the local peer's genuine signature -> 200 (got {q2})", r4Is q2 200 "", true),
-    (s!"S10t junk again -> 400 signature_path_conflict (D-17) (got {q3})", r4Is q3 400 "signature_path_conflict", true),
-    (s!"S10t the CLIENT's genuine signature at the LOCAL slot (F-1) -> 400 signature_path_conflict (D-17) (got {q4})",
-      r4Is q4 400 "signature_path_conflict", true),
-    ("S10t ... and the local signature is still bound", ← s10BoundIs peer lSlot lGood, true) ]
-  -- ── S10i: envelope ingest ────────────────────────────────────────────────────
-  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let root := make "primitive/any" (.map [(.text "s10", .text "root")])
-  let tI := make "test/s10" (.map [(.text "t", .uint 9)])
-  let iSlot := s10SlotOf cPid tI.hash
-  let iJunk := s10Sig tI.hash clientSelf.identityHash s10Zero
-  let iGood := EntityCore.Identity.signEntity clientSelf tI
-  let _ := root
-  let ingest (s : Entity) : IO Unit := EntityCore.Peer.bindCarriedSignatures peer
-    [(clientSelf.identityHash, clientSelf.peerEntity), (s.hash, s)] tI
-  ingest iJunk
-  let i1 := (← EntityCore.Store.hashAt peer.store iSlot).isNone
-  ingest iGood
-  let i2 ← s10BoundIs peer iSlot iGood
-  ingest iJunk
-  let i3 ← s10BoundIs peer iSlot iGood
-  rows := rows ++ [
-    ("S10i tree:put's carried-signature bind: an included junk signature is not bound", i1, true),
-    ("S10i ... the genuine one is then bound", i2, true),
-    ("S10i ... junk again does not displace it", i3, true) ]
-  -- ── S10r: register / unregister ──────────────────────────────────────────────
-  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let st ← registerDemo peer "app/s10"
-  let g ← ownGrantOf peer "app/s10"
-  let gSlot := s10SlotOf peer.localPeer g.hash
-  let gBound := match ← EntityCore.Store.getAt peer.store gSlot with
-    | some s => EntityCore.Identity.verifySignature s peer.identity.peerEntity
-    | none => false
-  let exec := tExec "s10u" (localAbs peer "system/handler") "unregister"
-    EntityCore.Wire.emptyParams peer.identity.identityHash none (some (targetsV ["system/handler/app/s10"]))
-  let u ← EntityCore.Peer.unregister peer exec
-  rows := rows ++ [
-    (s!"S10r register -> 200 (got {st})", st == 200, true),
-    ("S10r register's grant signature is bound at the local slot and verifies", gBound, true),
-    (s!"S10r unregister -> 200 (got {u.status})", u.status == 200, true),
-    -- Re-pointed 2026-10-08 (core post-0.8.3.25 rev 5, S-7 `unregister`): it REMOVES NO
-    -- SIGNATURE. Until then this row asserted the landed §6.13 removal (Q-33).
-    ("S10r unregister keeps the grant signature register created (rev 5: a signature is not authority)",
-      (← EntityCore.Store.hashAt peer.store gSlot).isSome, true) ]
-  pure rows
+  r4Run peer clientSelf exec (r4Pairs ([cap, capSig, peer.identity.peerEntity] ++ extra))
 
 -- ════════════════════════════════════════════════════════════════════════════════
 -- Post-0.8.3.25 REVISIONS 5 + 6 (`r56Cases`, 2026-10-08). Normative text: S-6 (validity
@@ -5352,14 +5204,16 @@ def m11D8 : IO (List (String × Bool × Bool)) := do
     (s!"D8 antecedent: root(local->X) -> l(X->client) with X's system/peer carried -> 200 (got {fWith})", fWith.1 == 200, true),
     (s!"D8 FALLBACK: the same chain NOT carrying X (carried by an EARLIER request) -> 403 capability_denied (got {fWithout})",
       r4Is fWithout 403 "capability_denied", true) ]
-  -- tree:put binds the verified signatures its included carries over THAT entity only
+  -- tree:put persists NOTHING its included carries — not even the verifying signatures over
+  -- the entity it binds (post-0.8.3.30 C DRAFT 2, §2 item 3: §6.5's binding bullet is removed;
+  -- until 2026-10-25 the first two rows below asserted those were bound at their slots)
   let pt ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let U := make "test/m11" (.map [(.text "u", .uint 2)])
   let tp ← r56Put pt "app/m11-t" T [sign clientSelf T, sign xSelf T, sign xSelf U, xSelf.peerEntity]
   rows := rows ++ [
     (s!"D8 tree:put of T carrying signatures over T and over U -> 200 (got {tp})", tp.1 == 200, true),
-    ("D8 ... the client's signature over T is bound at its slot", (← EntityCore.Store.hashAt pt.store (s10SlotOf cPid T.hash)).isSome, true),
-    ("D8 ... X's signature over T is bound at X's slot", (← EntityCore.Store.hashAt pt.store (s10SlotOf xPid T.hash)).isSome, true),
+    ("D8 ... the client's carried signature over T is NOT bound at its pointer (carrying persists nothing, C)", (← EntityCore.Store.hashAt pt.store (s10SlotOf cPid T.hash)).isNone, true),
+    ("D8 ... nor X's over T at X's pointer (C)", (← EntityCore.Store.hashAt pt.store (s10SlotOf xPid T.hash)).isNone, true),
     ("D8 ... X's signature over U (not the bound entity) is not bound", (← EntityCore.Store.hashAt pt.store (s10SlotOf xPid U.hash)).isNone, true),
     ("D8 ... nor stored", (← EntityCore.Store.getByHash pt.store (sign xSelf U).hash).isNone, true) ]
   pure rows
@@ -8515,6 +8369,20 @@ def chCases : IO (List (String × Bool × Bool)) := do
     (hexBytes "f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6") .tls13 1760486400000
   let vPayload := EntityCore.Wire.payloadOfEnvelope vFrame
   let vBytes := EntityCore.Net.be32 vPayload.size ++ vPayload
+  -- C DRAFT 5 §2 item 7a (2026-10-25): `system/signature` lost `algorithm`, and the K-27-3
+  -- vector (minted before it) carries `"algorithm": "ed25519"` on its session-proof signature.
+  -- So this peer's frame is asserted byte-identical to the vector with that ONE member
+  -- restored (every other byte — the proof, the binding, the key, the signature bytes — is
+  -- unchanged), and separately to carry no `algorithm`. The vector is not edited here.
+  let withAlg (e : Entity) : Entity := match e.data with
+    | .map kvs => make e.typ (.map (kvs ++ [(.text "algorithm", .text "ed25519")]))
+    | _ => e
+  let vFrameAlg : Envelope := { vFrame with included := vFrame.included.map (fun kv =>
+    if kv.2.typ == "system/signature" then let e := withAlg kv.2; (e.hash, e) else kv) }
+  let vPayloadAlg := EntityCore.Wire.payloadOfEnvelope vFrameAlg
+  let vBytesAlg := EntityCore.Net.be32 vPayloadAlg.size ++ vPayloadAlg
+  let vNoAlg := vFrame.included.all (fun kv => kv.2.typ != "system/signature" || (field kv.2 "algorithm").isNone)
+    && vFrame.included.any (fun kv => kv.2.typ == "system/signature")
   let vFrameHex := "0000040aa264726f6f74a36464617461a667706565725f6964782e324b4837527675363446337559663571763179475a58457247357765506254513242673232446f5737556555785567736b65775f6d73197530696b65795f74797065738167656432353531396970726f746f636f6c73816f656e746974792d636f72652f312e306974696d657374616d701b00000199e52aa0006c686173685f666f726d617473816c65636676312d7368613235366474797065781d73797374656d2f70726f746f636f6c2f636f6e6e6563742f68656c6c6f6c636f6e74656e745f686173685821009690a00650ae8d6308fff5ff417d57a27865893c21a04379352ef83da8711c6168696e636c75646564a35821001aac11f3961d9302ab0794e95a38723ad1063693c18c6f84f2a4aa79cc1a1b5aa36464617461a4667369676e6572582100734608c7b9720d9c47559baf94dad881f1cf816b36eb65a404587f485682aee666746172676574582100f6a55727db80b826815cee9bc294ae812de6417b13174a5b0b0de67e8673199369616c676f726974686d6765643235353139697369676e6174757265584062474efe77681f1dd6e026349829846900517dd12437eb9b3559e952664b518027172dad17bcf0ce6810425576ac0b7aabd3585222ffe2fa2e1cb29d6a70540964747970657073797374656d2f7369676e61747572656c636f6e74656e745f686173685821001aac11f3961d9302ab0794e95a38723ad1063693c18c6f84f2a4aa79cc1a1b5a582100734608c7b9720d9c47559baf94dad881f1cf816b36eb65a404587f485682aee6a36464617461a2686b65795f7479706567656432353531396a7075626c69635f6b65795820c61ca2791c6dcd63517103d49543bdf13dd77a9414d341163a3b69afb3a7d3d564747970656b73797374656d2f706565726c636f6e74656e745f68617368582100734608c7b9720d9c47559baf94dad881f1cf816b36eb65a404587f485682aee6582100f6a55727db80b826815cee9bc294ae812de6417b13174a5b0b0de67e86731993a36464617461a564726f6c6569726573706f6e6465726762696e64696e675820f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6676368616e6e656c65746c73313367706565725f6964782e324b4837527675363446337559663571763179475a58457247357765506254513242673232446f573755655578556c6465636c61726174696f6e735821009690a00650ae8d6308fff5ff417d57a27865893c21a04379352ef83da8711c616474797065782573797374656d2f70726f746f636f6c2f636f6e6e6563742f73657373696f6e2d70726f6f666c636f6e74656e745f68617368582100f6a55727db80b826815cee9bc294ae812de6417b13174a5b0b0de67e86731993"
   -- no resumption at our responder (§2): it issues no resumable ticket.
   -- PLANT CH-T4: tickets on in tlsProfile.
@@ -8625,8 +8493,10 @@ def chCases : IO (List (String × Bool × Bool)) := do
       hex vExp == "f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6", true),
     (s!"CH tls13 vector: ... and the stock-tls form = the defect it pins, a407ee27… (got {hex vStock})",
       hex vStock == "a407ee27a09cad34e41c5c1c5b6353301a4c3d5ba9ebffddb1d1e3bec54c6baf", true),
-    (s!"CH tls13 vector: this peer's own first frame for the vector's inputs is byte-identical ({vBytes.size} bytes)",
-      hex vBytes == vFrameHex, true),
+    (s!"CH tls13 vector: this peer's own first frame for the vector's inputs, with the pre-C DRAFT 5 `algorithm` member restored on its signature, is byte-identical ({vBytesAlg.size} bytes)",
+      hex vBytesAlg == vFrameHex, true),
+    (s!"CH tls13 vector: ... and the frame this peer sends carries a signature with no `algorithm` member (C DRAFT 5 item 7a; {vBytes.size} bytes)",
+      vNoAlg && hex vBytes != vFrameHex, true),
     ("CH tls13 §2: our responder issues no resumable ticket", ticket.size == 0, true) ]
   let liveRows2 : List (String × Bool × Bool) := [
     ("CH tls13 antecedent: a ticket-issuing test server DOES issue one (the probe can see a ticket)", issued.size > 0, true),
@@ -9295,7 +9165,7 @@ def k32Cases : IO (List (String × Bool × Bool)) := do
 
 -- ════════════════════════════════════════════════════════════════════════════════
 -- K33 — 0.8.3.29 (F156 F157 F159) and post-0.8.3.29 DRAFT 2 (F160 items 1–6, D-15, D-16,
--- F164, D-17). One group per ruling; every refused input beside an admitted one
+-- F164; D-17 RETIRED by post-0.8.3.30 C, its inputs kept as C's no-write-rule rows). One group per ruling; every refused input beside an admitted one
 -- (GUIDE-CONFORMANCE §2.4a, F165); every decoy planted in BOTH orders.
 -- ════════════════════════════════════════════════════════════════════════════════
 
@@ -9334,6 +9204,14 @@ def k33NoAlg (sig : Entity) : Entity :=
   match sig.data with
   | .map kvs => make "system/signature" (.map (kvs.filter (fun kv => match kv.1 with
       | .text "algorithm" => false | _ => true)))
+  | _ => sig
+
+/-- `sig` with a leftover `algorithm` member added (post-0.8.3.30 C DRAFT 5 item 7a: what a
+pre-C peer still emits; received, it is ignored): a DIFFERENT entity that still verifies. -/
+def k33WithAlg (sig : Entity) : Entity :=
+  match sig.data with
+  | .map kvs => make sig.typ (.map (kvs.filter (fun kv => match kv.1 with
+      | .text "algorithm" => false | _ => true) ++ [(.text "algorithm", .text "ed25519")]))
   | _ => sig
 
 /-- Dial `pb` (served with `edit` applied to its first frame) from `pa`; `some d` when the
@@ -9486,9 +9364,11 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
   let dpOk := EntityCore.Capability.dispatchPath lp "system/validate/echo"
   let flex01 := EntityCore.Peer.pathFlexOk c01
   let flex85 := EntityCore.Peer.pathFlexOk c85
-  -- ══ D-17 (DRAFT 2): a write at a signature slot that cannot bind there.
-  -- PLANT K33-D17a: tree:put's refusal back to 403 permission_denied. PLANT K33-D17b: drop
-  -- verifiesAtSlot's target comparison — the t′-at-t's-slot row answers 200.
+  -- ══ D-17 (DRAFT 2) RETIRED 2026-10-25 by post-0.8.3.30 C DRAFT 2 (§2 items 1, 6; §6
+  -- "Retired"): there is no write rule at a signature pointer and no `400
+  -- signature_path_conflict`. The SAME inputs are kept and now assert C's row *No write rule*:
+  -- each is an ordinary write the caller's capability covers -> 200, bound at the path it
+  -- names, never relocated. (The K33-D17a/b plants are retired with the rule.)
   let t := make "test/k33-t" (.map [(.text "t", .uint 1)])
   let t' := make "test/k33-t" (.map [(.text "t", .uint 2)])
   let cPid := clientSelf.peerId
@@ -9515,17 +9395,17 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
   let d17notSig ← putSlot cSlot t "k33-17e"
   let d17genuine ← putSlot cSlot cSig "k33-17f"
   let d17again ← putSlot cSlot cSig "k33-17g"
-  let d17other ← putSlot cSlot (k33NoAlg cSig) "k33-17h"
+  let d17other ← putSlot cSlot (k33WithAlg cSig) "k33-17h"
   let d17stillC ← s10BoundIs peer cSlot cSig
-  -- ingestion unchanged: a carried signature whose slot holds ANOTHER verifying one is skipped,
-  -- and the operation is not refused (§3.5 "never displaced"; keystone F167)
+  -- carrying persists nothing (C §2 item 3): a carried signature is not bound, whatever the
+  -- pointer holds, and the operation is not refused
   let ingE := make "test/k33-ing" (.map [(.text "i", .uint 1)])
   let ingSlot := s10SlotOf cPid ingE.hash
   let ingGood := EntityCore.Identity.signEntity clientSelf ingE
   let ingPre ← putSlot ingSlot ingGood "k33-17i0"
   let ingBase := treeReq "put" [("resource", targetsV ["app/k33-ing"])] "k33-17i"
     (params := some (make "system/tree/put-request" (.map [(.text "entity", toCbor ingE)])))
-  let ingOther := k33NoAlg ingGood
+  let ingOther := k33WithAlg ingGood
   let d17ing ← send { ingBase with included := ingBase.included ++ [(ingOther.hash, ingOther)] }
   let d17ingSlot ← s10BoundIs peer ingSlot ingGood
   -- ══ F159 (0.8.3.29): ANY verifying signature by a link's granter suffices.
@@ -9767,26 +9647,25 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
     (s!"K33 D-16 dispatch_path: a uri with U+0001 -> none (400 invalid_path) ({dp01.isNone}); the plain uri resolves ({dpOk.isSome})",
       dp01.isNone && dpOk.isSome, true),
     (s!"K33 D-16 the tree's storage check: pathFlexOk refuses U+0001 ({flex01}), admits U+0085 ({flex85})", !flex01 && flex85, true),
-    (s!"K33 D-17 a stranger's verifying signature over t at the CLIENT's slot -> 400 signature_path_conflict (got {d17stranger})",
-      d17stranger == (400, "signature_path_conflict"), true),
-    (s!"K33 D-17 ... binds nothing at that slot ({d17strangerC.isNone}) and is NOT relocated to the stranger's ({d17strangerX.isNone})",
-      d17strangerC.isNone && d17strangerX.isNone, true),
-    (s!"K33 D-17 paired: the same signature at the stranger's OWN slot -> 200, bound (got {d17own}, {d17ownBound})",
+    (s!"K33 C (was D-17) a stranger's verifying signature over t at the CLIENT's pointer -> 200 (no write rule) (got {d17stranger})",
+      d17stranger.1 == 200, true),
+    (s!"K33 C ... bound at the path it names ({d17strangerC.isSome}) and NOT relocated to the stranger's pointer ({d17strangerX.isNone})",
+      d17strangerC.isSome && d17strangerX.isNone, true),
+    (s!"K33 C the same signature at the stranger's OWN pointer -> 200, bound (got {d17own}, {d17ownBound})",
       d17own.1 == 200 && d17ownBound, true),
-    (s!"K33 D-17 a signature over t' at the slot for t -> 400 signature_path_conflict (got {d17wrongT})",
-      d17wrongT == (400, "signature_path_conflict"), true),
-    (s!"K33 D-17 ... nothing bound at t's slot ({d17wrongTC.isNone}) nor at t''s ({d17wrongTT'.isNone})",
-      d17wrongTC.isNone && d17wrongTT'.isNone, true),
-    (s!"K33 D-17 a signature that does not verify -> 400 signature_path_conflict (got {d17junk})", d17junk == (400, "signature_path_conflict"), true),
-    (s!"K33 D-17 an entity that is not a signature -> 400 signature_path_conflict (got {d17notSig})", d17notSig == (400, "signature_path_conflict"), true),
-    (s!"K33 D-17 paired: the genuine signature at its own slot -> 200 (got {d17genuine})", d17genuine.1 == 200, true),
-    (s!"K33 D-17 a put of the SAME signature already bound is not a conflict -> 200 (got {d17again})", d17again.1 == 200, true),
-    (s!"K33 D-17 a DIFFERENT verifying signature at a slot holding one -> 400 signature_path_conflict (got {d17other})",
-      d17other == (400, "signature_path_conflict"), true),
-    ("K33 D-17 ... the bound one stays", d17stillC, true),
-    (s!"K33 D-17 ingestion unchanged: antecedent bind (got {ingPre}); a carried signature whose slot holds another verifying one does not refuse the put (got {d17ing})",
+    (s!"K33 C a signature over t' at the pointer for t -> 200 (got {d17wrongT})", d17wrongT.1 == 200, true),
+    (s!"K33 C ... bound at t's pointer, where it named ({d17wrongTC.isSome}), nothing at t''s ({d17wrongTT'.isNone})",
+      d17wrongTC.isSome && d17wrongTT'.isNone, true),
+    (s!"K33 C a signature that does not verify -> 200 (got {d17junk})", d17junk.1 == 200, true),
+    (s!"K33 C an entity that is not a signature -> 200 (got {d17notSig})", d17notSig.1 == 200, true),
+    (s!"K33 C the genuine signature at its own pointer, over whatever it held -> 200 (got {d17genuine})", d17genuine.1 == 200, true),
+    (s!"K33 C a put of the SAME signature again -> 200 (got {d17again})", d17again.1 == 200, true),
+    (s!"K33 C a DIFFERENT verifying signature (a leftover algorithm member added) at a pointer holding one -> 200 (got {d17other})",
+      d17other.1 == 200, true),
+    ("K33 C ... and it REPLACES the one held (nothing is permanent at a pointer)", d17stillC, false),
+    (s!"K33 C carrying persists nothing: antecedent put (got {ingPre}); a carried signature over the put entity does not refuse the put (got {d17ing})",
       ingPre.1 == 200 && d17ing.1 == 200, true),
-    ("K33 D-17 ... and is not bound (never displaced)", d17ingSlot, true),
+    ("K33 C ... and is not bound: the pointer still holds what was put there", d17ingSlot, true),
     (s!"K33 F159 a forged link signature by its granter, sorted FIRST -> 200 (got {f159first})", f159first.1 == 200, true),
     (s!"K33 F159 ... sorted LAST -> 200 (got {f159last})", f159last.1 == 200, true),
     (s!"K33 F159 a forged ROOT signature by its granter, first -> 200 (got {f159rootFirst})", f159rootFirst.1 == 200, true),
@@ -9838,8 +9717,309 @@ def k33Cases : IO (List (String × Bool × Bool)) := do
 
 
 -- ════════════════════════════════════════════════════════════════════════════════
+-- PC — core proposal post-0.8.3.30 C DRAFT 2 (2026-10-25): *a signature means what its math
+-- says, and the invariant pointer is where you look.* `pcCases`, one group per §6 row that is
+-- observable in-process, every refusal beside its admitted control:
+--   PCs  the store: no write rule — anything binds at a pointer, and nothing is permanent.
+--   PCr  §3.5's read recipe (`Peer.signatureFoundAt`): target, signer, math; a failure is
+--        not found; `algorithm` is not read.
+--   PCt  §6 *No write rule*: tree:put at `/{p}/system/signature/{hex(t)}` -> 200 under a
+--        covering capability; 403 under one that does not cover the path.
+--   PCi  §6 *Carrying persists nothing*: N fresh-key signatures carried on a put -> none
+--        stored, no identity; control: the caller's own signature WRITTEN at its pointer is.
+--   PCa  §6 *`algorithm` is ignored*: a capability's carried signature, the request's own
+--        signature and a signed response, `algorithm` rewritten and absent -> verified.
+--   PCv  §6 *Strictness* (§7.3, RFC 8032 §5.1.7): S+L refused at the FFI, on a request
+--        (401) and at the peer's own grant pointer (403); S admitted.
+--   PCg  §6.2/§6.8 item 5a/§6.9a: the peer's own grant and seed-capability signatures are
+--        read by the recipe and fail closed; a party with write at the pointer can replace
+--        the grant's signature, and dispatch then refuses — it cannot make it verify.
+--   PCu  §6.2 `unregister` removes no signature (was S10r).
+-- RETIRED with this group: `s10Cases` (S-10) and the K33 D-17 refusals (their inputs now
+-- assert *No write rule*), and the R-b (b) / M11 D8 binding rows (re-pointed).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- `e` with field `k` set to `v` (`none` drops it): a DIFFERENT entity, same type. -/
+def pcWith (e : Entity) (k : String) (v : Option Value) : Entity :=
+  match e.data with
+  | .map kvs =>
+    make e.typ (.map ((kvs.filter (fun kv => match kv.1 with | .text t => t != k | _ => true))
+      ++ (match v with | some x => [(.text k, x)] | none => [])))
+  | _ => e
+
+/-- The Ed25519 group order L (RFC 8032 §5.1). -/
+def pcL : Nat := 2 ^ 252 + 27742317777372353535851937790883648493
+
+def pcLeNat (b : ByteArray) : Nat := b.data.toList.foldr (fun x acc => acc * 256 + x.toNat) 0
+
+def pcNatLe (n k : Nat) : ByteArray :=
+  ByteArray.mk ((List.range k).map (fun i => UInt8.ofNat ((n / 256 ^ i) % 256))).toArray
+
+/-- A 64-byte Ed25519 signature `R ‖ S` with `S` replaced by `S + L` — what a lenient
+verifier accepts and anyone can compute from public bytes (F175). `S + L < 2^253`, so it
+still fits 32 bytes. -/
+def pcPlusLBytes (sig : ByteArray) : ByteArray :=
+  sig.extract 0 32 ++ pcNatLe (pcLeNat (sig.extract 32 64) + pcL) 32
+
+def pcPlusL (sig : Entity) : Entity :=
+  pcWith sig "signature" (some (.bytes (pcPlusLBytes ((bytesField sig "signature").getD ByteArray.empty))))
+
+/-- A request to local `rel`/`op` by `clientSelf` under a capability the peer minted with
+`grants`, with the carried capability signature and the request's own signature edited. -/
+def pcSend (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : String)
+    (editCapSig : Entity → Entity := id) (editExecSig : Entity → Entity := id) : IO (Nat × String) := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
+  let exec := tExec "pc-1" (localAbs peer rel) op r56Ping clientSelf.identityHash (some cap.hash)
+  let execSig := editExecSig (EntityCore.Identity.signEntity clientSelf exec)
+  let capSig := editCapSig capSig
+  let env : Envelope := { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] }
+  dAns peer (← establishedConnOf env) env
+
+def pcCases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let sign := EntityCore.Identity.signEntity
+  let openG := EntityCore.Peer.openGrantsScope
+  -- ── PCs: the store has no write rule ─────────────────────────────────────────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let t1 := make "test/pc" (.map [(.text "t", .uint 1)])
+  let ptr1 := s10SlotOf peer.localPeer t1.hash
+  let junk1 := s10Sig t1.hash me.identityHash s10Zero
+  let good1 := sign me t1
+  EntityCore.Store.bind peer.store ptr1 junk1
+  let s1 ← s10BoundIs peer ptr1 junk1
+  EntityCore.Store.bind peer.store ptr1 good1
+  let s2 ← s10BoundIs peer ptr1 good1
+  EntityCore.Store.bind peer.store ptr1 junk1
+  let s3 ← s10BoundIs peer ptr1 junk1
+  let s4 ← EntityCore.Store.bindIfAbsent peer.store ptr1 good1
+  rows := rows ++ [
+    ("PCs1 a signature that does not verify binds at its signer's pointer (no write rule)", s1, true),
+    ("PCs2 the genuine signature then binds over it", s2, true),
+    ("PCs3 ... and junk binds over the genuine one: nothing is permanent at a pointer", s3, true),
+    ("PCs4 bindIfAbsent at a live-bound pointer reports false (S-7's never-overwrite, not a signature rule)", s4, false) ]
+  -- ── PCr: §3.5's read recipe ──────────────────────────────────────────────────
+  -- C DRAFT 5 (2026-10-25): §2 item 2, *the fields locate; the math judges* — at a pointer NO
+  -- field is compared, so a relabel of `signer` or `target`, or another type with the same
+  -- data, IS the signer's signature over H (PCr5, PCr6, PCr10 flipped/added). PLANTS: PC5-r1
+  -- re-insert the target comparison in signatureFoundAt (PCr10, PT RR9 red); PC5-r2 re-insert
+  -- the signer comparison (PCr5, PCg3b, R-d 6f, PT RR4 red); PC5-r3 verify over the entity's
+  -- own `target` field instead of H (PCr10, PT RR9 red); PC5-r4 drop the verify (PCr3, PCr4,
+  -- PCr9, PCv3, PCg1, PCg3, PCg5, PT RR3/5/7/8 red).
+  let t2 := make "test/pc" (.map [(.text "t", .uint 2)])
+  let ptr2 := s10SlotOf peer.localPeer t2.hash
+  let good2 := sign me t2
+  let found (e : Entity) : IO Bool := do
+    EntityCore.Store.bind peer.store ptr2 e
+    EntityCore.Peer.signatureFoundAt peer me.peerEntity t2.hash
+  let r0 ← EntityCore.Peer.signatureFoundAt peer me.peerEntity t2.hash
+  let r1 ← found good2
+  let r3 ← found (s10Sig t2.hash me.identityHash s10Zero)
+  let r4 ← found (sign me t1)                                       -- the local key's, over t1
+  let r5 ← found (k33Reattr good2 clientSelf.identityHash)          -- F173: the relabel
+  let r6 ← found (make "primitive/any" good2.data)                  -- not a system/signature
+  let r7 ← found (pcWith good2 "algorithm" (some (.text "system/peer")))
+  let r7b ← found (pcWith good2 "algorithm" (some (.text "ed448")))
+  let r7c ← found (pcWith good2 "algorithm" (some (.uint 7)))
+  let r8 ← found (k33NoAlg good2)
+  let r9 ← found (pcPlusL good2)
+  let r10 ← found (pcWith good2 "target" (some (.bytes t1.hash)))    -- `target` relabelled
+  rows := rows ++ [
+    ("PCr0 an empty pointer -> not found", r0, false),
+    ("PCr1 the genuine signature at the pointer -> found (control)", r1, true),
+    ("PCr3 target and signer right, bytes do not verify -> not found", r3, false),
+    ("PCr4 the signer's genuine signature over ANOTHER target, at t's pointer -> not found (bytes over t1, not H)", r4, false),
+    ("PCr5 F173: the signer's bytes, `signer` relabelled to another identity -> FOUND (no field compared, C DRAFT 5)", r5, true),
+    ("PCr6 an entity that is not a system/signature, same data -> FOUND (the bytes verify over H under B's key; type not compared)", r6, true),
+    ("PCr10 the signer's bytes over H, `target` relabelled to another hash -> FOUND (verified over H, not the field)", r10, true),
+    ("PCr7 F174: `algorithm` rewritten (\"system/peer\", \"ed448\", a uint) -> found",
+      r7 && r7b && r7c, true),
+    ("PCr8 F174: no `algorithm` member (what signEntity emits since C DRAFT 5 item 7a) -> found", r8, true),
+    ("PCr9 F175: S+L at the pointer -> not found", r9, false) ]
+  -- ── PCt: tree:put at a pointer is an ordinary write under the caller's capability ────
+  -- PLANT PC-t: tree:put answers `400 signature_path_conflict` at any path under
+  -- `/system/signature/` (PCt1-PCt4, PCi4, PCg1 red).
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let tgt := make "test/pc-target" (.map [(.text "at", .uint 7)])
+  let cPid := clientSelf.peerId
+  let cPtr := s10SlotOf cPid tgt.hash
+  let lPtr := s10SlotOf peer.localPeer tgt.hash
+  let cJunk := s10Sig tgt.hash clientSelf.identityHash s10Zero
+  let cGood := sign clientSelf tgt
+  let xGood := sign xSelf tgt
+  let p1 ← s10Put peer cPtr cJunk
+  let p1b ← s10BoundIs peer cPtr cJunk
+  let p2 ← s10Put peer cPtr cGood
+  let p2b ← s10BoundIs peer cPtr cGood
+  let p3 ← s10Put peer cPtr xGood
+  let p3b ← s10BoundIs peer cPtr xGood
+  let p3x ← EntityCore.Store.hashAt peer.store (s10SlotOf xSelf.peerId tgt.hash)
+  let p4 ← s10Put peer lPtr cGood
+  let p4b ← s10BoundIs peer lPtr cGood
+  -- a capability that covers app/* only: the pointer is outside it
+  let narrow := [gV ["system/tree"] ["app/*"] ["put"]]
+  let n1 ← s10Put peer (s10SlotOf cPid t1.hash) cGood narrow
+  let n1b ← EntityCore.Store.hashAt peer.store (s10SlotOf cPid t1.hash)
+  let n2 ← s10Put peer "app/pc-n" cGood narrow
+  rows := rows ++ [
+    (s!"PCt1 a junk signature at the caller's pointer, capability covers it -> 200 (got {p1})", p1.1 == 200 && p1b, true),
+    (s!"PCt2 the genuine signature over it -> 200, bound (got {p2})", p2.1 == 200 && p2b, true),
+    (s!"PCt3 a stranger's verifying signature at the caller's pointer -> 200, bound where named (got {p3})", p3.1 == 200 && p3b, true),
+    ("PCt3 ... never relocated to the stranger's pointer", p3x.isNone, true),
+    (s!"PCt4 the caller's signature at the LOCAL peer's pointer, covered -> 200, bound (got {p4})", p4.1 == 200 && p4b, true),
+    (s!"PCt5 a capability that does NOT cover the pointer -> 403 capability_denied (got {n1})",
+      r4Is n1 403 "capability_denied", true),
+    ("PCt5 ... and nothing is bound there", n1b.isNone, true),
+    (s!"PCt5 control: the same capability at a path it covers -> 200 (got {n2})", n2.1 == 200, true) ]
+  -- ── PCi: carrying persists nothing ───────────────────────────────────────────
+  -- PLANT PC-i: re-insert tree:put's carried-signature bind, verify-first (PCi2, PCi3, two
+  -- M11 D8 rows, K33 C's carried row red).
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let T := make "test/pc-carry" (.map [(.text "c", .uint 1)])
+  let fresh := [selfOfByte 0x71, selfOfByte 0x72, selfOfByte 0x73]
+  let carried := fresh.map (fun k => sign k T)
+  let i1 ← s10Put peer "app/pc-carry" T openG (carried ++ fresh.map (·.peerEntity))
+  let i1b ← s10BoundIs peer (localAbs peer "app/pc-carry") T
+  let noSig ← fresh.zip carried |>.allM (fun (k, sg) => do
+    pure ((← EntityCore.Store.getByHash peer.store sg.hash).isNone
+      && (← EntityCore.Store.hashAt peer.store (s10SlotOf k.peerId T.hash)).isNone))
+  let noId ← fresh.allM (fun k => do pure (← EntityCore.Store.getByHash peer.store k.identityHash).isNone)
+  let cSigT := sign clientSelf T
+  let i4 ← s10Put peer (s10SlotOf cPid T.hash) cSigT
+  let i4b ← s10BoundIs peer (s10SlotOf cPid T.hash) cSigT
+  rows := rows ++ [
+    (s!"PCi1 a put carrying 3 verifying signatures over the put entity, each by a fresh key -> 200, the entity bound (got {i1})",
+      i1.1 == 200 && i1b, true),
+    ("PCi2 ... and no carried signature is stored or bound at its pointer", noSig, true),
+    ("PCi3 ... and no carried identity is stored", noId, true),
+    (s!"PCi4 control: the caller's signature WRITTEN at its pointer under a covering capability is stored (got {i4})",
+      i4.1 == 200 && i4b, true) ]
+  -- ── PCa: `algorithm` is ignored ──────────────────────────────────────────────
+  -- PLANT PC-a: verifySignature refuses `algorithm` ≠ "ed25519" or absent (PCr7, PCr8,
+  -- PCa1, PCa2, PCa3, PCa5, PCg4, PT RR6 red).
+  let pa ← rdPeer
+  let echo := "system/validate/echo"
+  let a0 ← pcSend pa openG echo "echo"
+  let a1 ← pcSend pa openG echo "echo" (fun s => pcWith s "algorithm" (some (.text "ed448")))
+  let a1b ← pcSend pa openG echo "echo" (fun s => pcWith s "algorithm" (some (.text "system/peer")))
+  let a2 ← pcSend pa openG echo "echo" k33NoAlg
+  let a3 ← pcSend pa openG echo "echo" id (fun s => pcWith s "algorithm" (some (.text "ed448")))
+  let a3b ← pcSend pa openG echo "echo" id k33NoAlg
+  let aj ← pcSend pa openG echo "echo" (fun s => pcWith s "signature" (some (.bytes s10Zero)))
+  let rspRoot := EntityCore.Wire.makeResponse "pc-r" 200 (make "primitive/any" (.map []))
+  let rSig := sign ySelf rspRoot
+  let respOk (sg : Entity) : Bool :=
+    EntityCore.Transport.signedBy ySelf.peerEntity { root := rspRoot, included := [(sg.hash, sg)] }
+  rows := rows ++ [
+    (s!"PCa0 control: the request as minted -> 200 (got {a0})", a0.1 == 200, true),
+    (s!"PCa1 the capability's carried signature with `algorithm` rewritten (ed448 / system/peer) -> 200 (got {a1}, {a1b})",
+      a1.1 == 200 && a1b.1 == 200, true),
+    (s!"PCa2 ... with `algorithm` absent -> 200 (got {a2})", a2.1 == 200, true),
+    (s!"PCa3 the request's own signature, `algorithm` rewritten / absent -> 200 (got {a3}, {a3b})",
+      a3.1 == 200 && a3b.1 == 200, true),
+    (s!"PCa4 paired: the capability's signature bytes zeroed -> 403 capability_denied (the signature is checked) (got {aj})",
+      r4Is aj 403 "capability_denied", true),
+    ("PCa5 a signed response: as signed, `algorithm` rewritten, absent -> all verify",
+      respOk rSig && respOk (pcWith rSig "algorithm" (some (.text "ed448"))) && respOk (k33NoAlg rSig), true),
+    ("PCa5 paired: the response's signature S+L -> refused", respOk (pcPlusL rSig), false) ]
+  -- ── PCv: strict verification ─────────────────────────────────────────────────
+  -- No plant here: strictness is the linked codec's (ed25519-dalek 2.2.0, no
+  -- legacy_compatibility). Linking a lenient verifier would turn PCv1 and PCv3 red.
+  let msg := t1.hash
+  let sB := EntityCore.Crypto.ed25519Sign me.priv msg
+  let sL := pcPlusLBytes sB
+  let v1 := EntityCore.Crypto.ed25519Verify me.publicKey msg sB
+  let v2 := EntityCore.Crypto.ed25519Verify me.publicKey msg sL
+  let sNat := pcLeNat (sB.extract 32 64)
+  let pv ← rdPeer
+  let v3 ← pcSend pv openG echo "echo" id pcPlusL
+  let v4 ← pcSend pv openG echo "echo"
+  let pv2 ← rdPeer
+  let gE ← ownGrantOf pv2 echo
+  EntityCore.Store.bind pv2.store (sigPathOf pv2 gE.hash) (pcPlusL (sign pv2.identity gE))
+  let v5 ← rdSend pv2 openG echo "echo"
+  rows := rows ++ [
+    ("PCv0 antecedent: S < L, and S + L differs from S only in the scalar half",
+      sNat < pcL && sL.size == 64 && baEq (sL.extract 0 32) (sB.extract 0 32) && !baEq sL sB, true),
+    ("PCv1 the FFI verifier: S verifies, S + L does not (RFC 8032 §5.1.7)", v1 && !v2, true),
+    (s!"PCv2 a request signed with S + L -> 401 authentication_failed (got {v3})", r4Is v3 401 "authentication_failed", true),
+    (s!"PCv2 control: the same request with S -> 200 (got {v4})", v4.1 == 200, true),
+    (s!"PCv3 the peer's own grant signature replaced by its S + L at the pointer -> 403 permission_denied (got {v5})",
+      r4Is v5 403 "permission_denied", true) ]
+  -- ── PCg: the peer's own grant and seed capability (§6.2, §6.8 item 5a, §6.9a) ────
+  -- (DRAFT 2's PLANT PC-g — bytes-only verification at the seed reader — is now the RULE:
+  -- C DRAFT 5 §2 item 2 compares no field at a pointer.)
+  -- Echo's grant is minted HERE with a non-empty, distinctive scope: rdPeer's (and an
+  -- un-scoped register's) grant is `[]` with the local grantee, minted like the tree's own,
+  -- so within one millisecond the two are ONE entity at ONE pointer, and junk there broke
+  -- tree:put too (measured: the put-back answered 403 permission_denied, twice — rdPeer's
+  -- echo, then registerDemo's). A distinct grant is its own entity.
+  let pg ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let (gG, gS) ← EntityCore.Peer.mintToken pg pg.identity.identityHash none
+    [gV ["system/validate/echo"] ["app/pcg-own"] ["echo"]]
+  EntityCore.Store.bind pg.store (grantPathFor pg.localPeer echo) gG
+  EntityCore.Store.bind pg.store (sigPathOf pg gG.hash) gS
+  let gPtr := s10SlotOf pg.localPeer gG.hash
+  let g0 ← rdSend pg openG echo "echo"
+  let g1 ← s10Put pg gPtr (s10Sig gG.hash pg.identity.identityHash s10Zero)
+  let g1d ← rdSend pg openG echo "echo"
+  let g1r ← s10Put pg gPtr (sign pg.identity gG)
+  let g1a ← rdSend pg openG echo "echo"
+  let ps ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let (st, _) ← EntityCore.Peer.mintToken ps clientSelf.identityHash none [r56EchoG]
+  let stPtr := s10SlotOf ps.localPeer st.hash
+  let seed (e : Option Entity) : IO Bool := do
+    match e with
+    | some x => EntityCore.Store.bind ps.store stPtr x
+    | none => EntityCore.Store.unbind ps.store stPtr
+    pure !(← EntityCore.Peer.seedEntryGrants ps st).isEmpty
+  let stGood := sign ps.identity st
+  let q0 ← seed (some stGood)
+  let q1 ← seed none
+  let q2 ← seed (some (sign ps.identity t1))                          -- local key, other target
+  let q3 ← seed (some (k33Reattr stGood clientSelf.identityHash))     -- relabelled signer
+  let q4 ← seed (some (s10Sig st.hash ps.identity.identityHash s10Zero))
+  let q5 ← seed (some (pcWith stGood "algorithm" (some (.text "ed448"))))
+  let q6 ← seed (some (k33NoAlg stGood))
+  let q7 ← seed (some (pcPlusL stGood))
+  rows := rows ++ [
+    (s!"PCg0 antecedent: echo with its own grant signed -> 200 (got {g0})", g0.1 == 200, true),
+    (s!"PCg1 §6.8 5a: a caller with write at the peer's system/signature/ replaces the grant's signature -> 200 (got {g1})",
+      g1.1 == 200, true),
+    (s!"PCg1 ... and dispatch then fails closed -> 403 permission_denied (got {g1d})", r4Is g1d 403 "permission_denied", true),
+    (s!"PCg1 ... it cannot make a grant verify the peer did not sign; the peer's own signature put back -> 200, and dispatch reads it again ({g1r}, {g1a})",
+      g1r.1 == 200 && g1a.1 == 200, true),
+    ("PCg2 §6.9a seed capability: its signature at the local pointer -> grants (control)", q0, true),
+    ("PCg2 ... no signature -> no grants", q1, false),
+    ("PCg3 ... the local key's signature over ANOTHER target at the token's pointer -> no grants (bytes do not verify over the token)", q2, false),
+    ("PCg3b ... the local key's bytes over the token, `signer` relabelled -> grants (C DRAFT 5: no field compared)", q3, true),
+    ("PCg3 ... bytes that do not verify -> no grants", q4, false),
+    ("PCg4 ... `algorithm` rewritten / absent -> grants (ignored)", q5 && q6, true),
+    ("PCg5 ... S + L -> no grants (strict)", q7, false) ]
+  -- ── PCu: register / unregister (was S10r) ────────────────────────────────────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let st ← registerDemo peer "app/pc"
+  let g ← ownGrantOf peer "app/pc"
+  let gSlot := s10SlotOf peer.localPeer g.hash
+  let gBound ← EntityCore.Peer.signatureFoundAt peer peer.identity.peerEntity g.hash
+  let exec := tExec "pcu" (localAbs peer "system/handler") "unregister"
+    EntityCore.Wire.emptyParams peer.identity.identityHash none (some (targetsV ["system/handler/app/pc"]))
+  let u ← EntityCore.Peer.unregister peer exec
+  rows := rows ++ [
+    (s!"PCu register -> 200 (got {st})", st == 200, true),
+    ("PCu register's grant signature is found at the local pointer (§3.5 read recipe)", gBound, true),
+    (s!"PCu unregister -> 200 (got {u.status})", u.status == 200, true),
+    ("PCu unregister removes no signature (§6.2, C §2 item 5)", (← EntityCore.Store.hashAt peer.store gSlot).isSome, true) ]
+  pure rows
+
+-- ════════════════════════════════════════════════════════════════════════════════
 -- PT — pseudocode transcription of §5.2 (pinned v0.8.3.29): `signature_verifies`,
--- `effective_targets`, `check_resource_scope`, one row per arm (2026-10-24). Every refusal
+-- `effective_targets`, `check_resource_scope`, one row per arm (2026-10-24); and §3.5's read
+-- recipe as post-0.8.3.30 C DRAFT 5 §2 item 2 words it (`Identity.verifiesOver`, RR1-RR9,
+-- 2026-10-25: the math alone, no field compared). §6.5's *carrying persists nothing* has no pure arm; it is `pcCases` PCi. Every refusal
 -- row sits beside an admitted control differing only in the arm's input. Arms already
 -- covered EXACTLY by an existing row carry no PT row:
 --   ET1 "effectiveTargets TWO EMPTIES: absent resource is ([], false)" ·
@@ -9877,7 +10057,25 @@ def ptCases : List (String × Bool × Bool) :=
   let crs (r : Value) (incl excl : List String) : Bool :=
     checkResourceScope lq lq r { incl := incl, excl := excl }
   let del := k33Ch 0x7F
+  -- ── §3.5 read recipe at a pointer (post-0.8.3.30 C DRAFT 5 §2 item 2): the math alone ──
+  let rr (sg : Entity) (signer : Entity := ySelf.peerEntity) : Bool :=
+    EntityCore.Identity.verifiesOver sg h signer
+  let yAs448 := make "system/peer" (.map [(.text "public_key", .bytes ySelf.publicKey), (.text "key_type", .text "ed448")])
+  let genuine448 := k33Reattr genuine yAs448.hash
   [
+    ("PT RR1 §3.5 recipe: B's bytes over H, verified under B's key -> found",
+      rr genuine, true),
+    ("PT RR2 recipe: not a system/signature (same data) -> found (C DRAFT 5: no field compared at a pointer)", rr wrongType, true),
+    ("PT RR3 recipe: B's genuine signature over X ≠ H -> not found (the bytes do not verify over H)", rr overX, false),
+    ("PT RR4 recipe: signer names another identity, B's bytes over H -> found (F173: the relabel IS B's signature)", rr otherSigner, true),
+    ("PT RR9 recipe: B's bytes over H, `target` field names X -> found (verified over the asked H, never the field)",
+      rr (pcWith genuine "target" (some (.bytes xE.hash))), true),
+    ("PT RR5 recipe: target and signer right, bytes do not verify -> not found (control RR1)", rr badBytes, false),
+    ("PT RR6 recipe: `algorithm` rewritten or absent is not read -> found (control RR1)",
+      rr (pcWith genuine "algorithm" (some (.text "ed448"))) && rr (k33NoAlg genuine), true),
+    ("PT RR7 recipe: the verifier is dispatched from key_type — B's key under ed448, signer naming it -> not found; under ed25519 -> found",
+      !rr genuine448 yAs448 && rr genuine, true),
+    ("PT RR8 recipe: S+L of B's genuine signature -> not found (strict, §7.3)", rr (pcPlusL genuine), false),
     ("PT SV1 one genuine system/signature over H by the signer -> true", sv [genuine], true),
     ("PT SV2 no system/signature in included (empty; only another type) -> false",
       sv [] || sv [tE], false),
@@ -9925,6 +10123,325 @@ def ptCases : List (String × Bool × Bool) :=
         && crs (targetsV ["app/x"]) ["app/*"] [] && !crs (targetsV ["other/x"]) ["app/*"] [], true)
   ]
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- PC5 — core proposal post-0.8.3.30 C DRAFT 5 (2026-10-25), the deltas from DRAFT 2 that
+-- `pcCases` / `ptCases` (re-pointed in place) do not already drive. `c5Cases`:
+--   PC7  §7.3 strict verification, EXACT set: every vector of the shared corpus
+--        `ed25519-strict` through this peer's ONE verification entry point
+--        (`Identity.verifiesOver` → codec `ec_ed25519_verify`), asserting `expect`.
+--   PC7a `algorithm` is removed from `system/signature`: never emitted, not in the type.
+--   PCk  §6.2 `system/signature:keep` — installed; stores what verifies; repairs junk and
+--        leaves a genuine signature alone; decided by the request (at a peer that has met
+--        the signer and one that has not, same answers); authorized by the operation.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def c5HexNib (c : Char) : Option Nat :=
+  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
+  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10)
+  else none
+
+/-- Lowercase/uppercase hex → bytes (`none` on an odd length or a non-hex digit). -/
+def c5Unhex (s : String) : Option ByteArray :=
+  let rec go : List Char → Option (List UInt8)
+    | a :: b :: rest => do
+      let hi ← c5HexNib a
+      let lo ← c5HexNib b
+      let tl ← go rest
+      pure (UInt8.ofNat (hi * 16 + lo) :: tl)
+    | [] => some []
+    | [_] => none
+  (go s.toList).map (fun l => ByteArray.mk l.toArray)
+
+/-- The shared corpus, read from the tree (its path is public surface of this repo). -/
+def c5CorpusPath : String := "../shared/test-vectors/ed25519-strict/ed25519-strict-vectors.json"
+
+/-- (name, public_key, message, signature, expect-accept) per vector, or why it did not parse. -/
+def c5Vectors : IO (Except String (List (String × ByteArray × ByteArray × ByteArray × Bool))) := do
+  let txt ← match ← (IO.FS.readFile c5CorpusPath).toBaseIO with
+    | .ok t => pure t
+    | .error e => return .error s!"read {c5CorpusPath}: {e}"
+  match Lean.Json.parse txt with
+  | .error e => pure (.error s!"json: {e}")
+  | .ok j =>
+    match j.getObjValAs? (Array Lean.Json) "vectors" with
+    | .error e => pure (.error s!"vectors: {e}")
+    | .ok vs => pure (vs.toList.mapM (fun v => do
+        let name ← v.getObjValAs? String "name"
+        let str (k : String) : Except String ByteArray := do
+          let x ← v.getObjValAs? String k
+          match c5Unhex x with | some b => pure b | none => throw s!"{name}.{k}: not hex"
+        let pk ← str "public_key"
+        let msg ← str "message"
+        let sg ← str "signature"
+        let ex ← v.getObjValAs? String "expect"
+        if ex != "accept" && ex != "refuse" then throw s!"{name}.expect: {ex}"
+        pure (name, pk, msg, sg, ex == "accept")))
+
+/-- A keep request at `peer` by `clientSelf` holding `grants`, params `params`, `extra`
+carried in `included`. Answers (status, code, result entity). -/
+def c5Keep (peer : EntityCore.Peer.Peer) (grants : List Value) (params : Entity)
+    (extra : List Entity := []) (op : String := "keep") : IO (Nat × String × Option Entity) := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none grants
+  let exec := tExec "c5-keep" (localAbs peer "system/signature") op params clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity clientSelf exec
+  let env : Envelope := { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig),
+      (peer.identity.identityHash, peer.identity.peerEntity) ] ++ extra.map (fun e => (e.hash, e)) }
+  match ← EntityCore.Peer.dispatch peer (← establishedConnOf env) env with
+  | none => pure (0, "SILENTLY DROPPED", none)
+  | some r =>
+    let res := (field r.root "result").bind ofCbor
+    pure (((uintField r.root "status").getD 0).toNat,
+          (res.bind (fun e => textField e "code")).getD "", res)
+
+/-- `system/signature/keep-request` params: both members are DATA maps. -/
+def c5KeepReq (sig : Entity) (identity : Option Value) : Entity :=
+  make "system/signature/keep-request" (.map ([(.text "signature", sig.data)]
+    ++ (match identity with | some i => [(.text "identity", i)] | none => [])))
+
+def c5Is (r : Nat × String × Option Entity) (st : Nat) (code : String) : Bool := r.1 == st && r.2.1 == code
+
+def c5Stored (r : Nat × String × Option Entity) : Option Bool :=
+  r.2.2.bind (fun e => match field e "stored" with | some (.bool b) => some b | _ => none)
+
+def c5Path (r : Nat × String × Option Entity) : Option String := r.2.2.bind (fun e => textField e "path")
+
+def c5Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let sign := EntityCore.Identity.signEntity
+  -- ── PC7: the strict set, per vector ──────────────────────────────────────────
+  -- Measured per vector, never assumed: this peer adds no pre-check, so each verdict is the
+  -- linked codec's `ec_ed25519_verify` (C-ABI §3.7). A vector answered wrong is a codec
+  -- that is not (yet) exact — the row names which.
+  match ← c5Vectors with
+  | .error e => rows := rows ++ [(s!"PC7 the ed25519-strict corpus parses ({e})", false, true)]
+  | .ok vs =>
+    let names := vs.map (·.1)
+    rows := rows ++ [(s!"PC7 the ed25519-strict corpus: 11 vectors, distinct names (got {vs.length})",
+      vs.length == 11 && names.eraseDups.length == names.length, true)]
+    for (name, pk, msg, sg, acc) in vs do
+      let signer := make "system/peer" (.map [(.text "public_key", .bytes pk), (.text "key_type", .text "ed25519")])
+      let sigE := make "system/signature" (.map [(.text "signature", .bytes sg)])
+      let got := EntityCore.Identity.verifiesOver sigE msg signer
+      rows := rows ++ [(s!"PC7 strict {name}: expect {if acc then "accept" else "refuse"} (verifiesOver -> {if got then "accept" else "refuse"})",
+        got, acc)]
+  -- ── PC7a: `algorithm` removed ────────────────────────────────────────────────
+  let tA := make "test/c5" (.map [(.text "a", .uint 1)])
+  let sA := sign clientSelf tA
+  let sigFields : List String := match EntityCore.TypeDefs.coreTypes.lookup "system/signature" with
+    | some d => match mapGet d "fields" with
+      | some (.map kvs) => kvs.filterMap (fun (kv : Value × Value) => match kv.1 with | Value.text t => some t | _ => none)
+      | _ => []
+    | none => []
+  rows := rows ++ [
+    ("PC7a signEntity emits no `algorithm` member", (field sA "algorithm").isNone, true),
+    ("PC7a ... and emits exactly {target, signer, signature}",
+      (field sA "target").isSome && (field sA "signer").isSome && (field sA "signature").isSome
+        && (match sA.data with | .map kvs => kvs.length == 3 | _ => false), true),
+    (s!"PC7a the published system/signature type has no `algorithm` field (fields {sigFields})",
+      sigFields.contains "algorithm", false),
+    ("PC7a ... and keeps signature, signer, target",
+      sigFields.contains "signature" && sigFields.contains "signer" && sigFields.contains "target", true) ]
+  -- ── PCk: system/signature:keep ───────────────────────────────────────────────
+  let keepG := [gV ["system/signature"] [] ["keep"]]
+  let K := selfOfByte 0x81
+  let kId : Value := K.peerEntity.data
+  -- installed like the other system handlers; no grant (it declares no scope)
+  let p0 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let iface ← EntityCore.Store.getAt p0.store (localAbs p0 "system/handler/system/signature")
+  let hEnt ← EntityCore.Store.getAt p0.store (localAbs p0 "system/signature")
+  let noGrant ← EntityCore.Store.getAt p0.store (grantPathFor p0.localPeer "system/signature")
+  let keepOp := iface.bind (fun e => (field e "operations").bind (mapGet · "keep"))
+  -- M1 DRAFT 5 decision 3: keep-request / keep-result are NOT published; exactly 54 types.
+  let typePfx := localAbs p0 "system/type/"
+  let krPub ← EntityCore.Store.getAt p0.store (typePfx ++ "system/signature/keep-request")
+  let ksPub ← EntityCore.Store.getAt p0.store (typePfx ++ "system/signature/keep-result")
+  let typeN := ((← EntityCore.Store.treeSnapshot p0.store).filter (·.1.startsWith typePfx)).length
+  rows := rows ++ [
+    ("PCk0 keep-request and keep-result are NOT published (decision 3)", krPub.isNone && ksPub.isNone, true),
+    (s!"PCk0 ... the published type set is exactly the 54-type floor (got {typeN})", typeN == 54, true),
+    ("PCk0 system/handler/system/signature exists, declaring keep: keep-request -> keep-result",
+      (match keepOp with
+       | some o => (match mapGet o "input_type" with | some (.text t) => t == "system/signature/keep-request" | _ => false)
+           && (match mapGet o "output_type" with | some (.text t) => t == "system/signature/keep-result" | _ => false)
+       | none => false), true),
+    ("PCk0 ... a system/handler is bound at system/signature", (hEnt.map (·.typ)) == some "system/handler", true),
+    ("PCk0 ... and it holds no grant (its store at a pointer is the peer's own write, §6.8)", noGrant.isNone, true) ]
+  -- keep stores what verifies (+ controls)
+  let p1 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let T := make "test/c5-keep" (.map [(.text "k", .uint 1)])
+  let T2 := make "test/c5-keep" (.map [(.text "k", .uint 2)])
+  let U := make "test/c5-keep" (.map [(.text "k", .uint 99)])   -- never stored
+  EntityCore.Store.putEntity p1.store T
+  EntityCore.Store.putEntity p1.store T2
+  let ptrT := s10SlotOf K.peerId T.hash
+  let ptrT2 := s10SlotOf K.peerId T2.hash
+  let gT := sign K T
+  let idBefore ← EntityCore.Store.getByHash p1.store K.identityHash
+  let k1 ← c5Keep p1 keepG (c5KeepReq gT (some kId))
+  let k1b ← s10BoundIs p1 ptrT gT
+  let k1f ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T.hash
+  let k1i ← EntityCore.Store.getByHash p1.store K.identityHash
+  let ks ← c5Keep p1 keepG (c5KeepReq (pcPlusL (sign K T2)) (some kId))
+  let ksb ← EntityCore.Store.hashAt p1.store ptrT2
+  let kt ← c5Keep p1 keepG (c5KeepReq (pcWith (sign K U) "target" (some (.bytes T2.hash))) (some kId))
+  let ktb ← EntityCore.Store.hashAt p1.store ptrT2
+  let ku ← c5Keep p1 keepG (c5KeepReq (sign K U) (some kId))
+  let kub ← EntityCore.Store.hashAt p1.store (s10SlotOf K.peerId U.hash)
+  rows := rows ++ [
+    ("PCk1 antecedent: the peer has not met the signer (its identity is not stored)", idBefore.isNone, true),
+    (s!"PCk1 keep of a signature that verifies, over an entity the peer holds -> 200, stored: true (got {k1.1} {k1.2.1})",
+      k1.1 == 200 && c5Stored k1 == some true, true),
+    ("PCk1 ... path is the invariant pointer /{signer_peer_id}/system/signature/{hex(target)}", c5Path k1 == some ptrT, true),
+    ("PCk1 ... a get at the pointer returns it, and the §3.5 recipe finds it", k1b && k1f, true),
+    ("PCk1 ... and the identity is stored", (k1i.map (·.typ)) == some "system/peer", true),
+    (s!"PCk1 control: the same with S + L -> 400 signature_unverified (got {ks.1} {ks.2.1})", c5Is ks 400 "signature_unverified", true),
+    ("PCk1 ... and the pointer is unchanged (empty)", ksb.isNone, true),
+    (s!"PCk1 control: a signature over a target other than the one it names (U's bytes, target T2) -> 400 signature_unverified (got {kt.1} {kt.2.1})",
+      c5Is kt 400 "signature_unverified", true),
+    ("PCk1 ... and the pointer is unchanged (empty)", ktb.isNone, true),
+    (s!"PCk1 control: a genuine signature over an entity the peer does not hold -> 404 target_not_held (got {ku.1} {ku.2.1})",
+      c5Is ku 404 "target_not_held", true),
+    ("PCk1 ... and nothing is stored at its pointer", kub.isNone, true) ]
+  -- keep repairs junk and leaves a genuine signature alone (+ relabel controls)
+  let junk := s10Sig T2.hash K.identityHash s10Zero
+  EntityCore.Store.bind p1.store ptrT2 junk
+  let gT2 := sign K T2
+  let r1 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let r1b ← s10BoundIs p1 ptrT2 gT2
+  let r1f ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T2.hash
+  let r2 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let r2b ← s10BoundIs p1 ptrT2 gT2
+  -- a DIFFERENT entity that verifies (a leftover member) already at the pointer: kept as is
+  let other := pcWith gT2 "algorithm" (some (.text "ed25519"))
+  EntityCore.Store.bind p1.store ptrT2 other
+  let r3 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let r3b ← s10BoundIs p1 ptrT2 other
+  -- M1 DRAFT 5 decision 1: an entity of ANOTHER TYPE whose `signature` bytes verify, at the
+  -- pointer, is K's signature there (its type is a field; no field is compared) — found by
+  -- the read recipe, and left alone by keep. Control: the same type with junk bytes.
+  let otherTyped := make "test/not-a-signature" (.map [(.text "signature", (field gT2 "signature").getD (.bytes s10Zero))])
+  EntityCore.Store.bind p1.store ptrT2 otherTyped
+  let ot1 ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T2.hash
+  let ot2 ← c5Keep p1 keepG (c5KeepReq gT2 (some kId))
+  let ot2b ← s10BoundIs p1 ptrT2 otherTyped
+  EntityCore.Store.bind p1.store ptrT2 (make "test/not-a-signature" (.map [(.text "signature", .bytes s10Zero)]))
+  let ot3 ← EntityCore.Peer.signatureFoundAt p1 K.peerEntity T2.hash
+  EntityCore.Store.bind p1.store ptrT2 other
+  -- relabels: signer rewritten (identity = the one it now names), target rewritten
+  let Z := selfOfByte 0x82
+  let rl1 ← c5Keep p1 keepG (c5KeepReq (pcWith gT "signer" (some (.bytes Z.identityHash))) (some Z.peerEntity.data))
+  let rl1b ← EntityCore.Store.hashAt p1.store (s10SlotOf Z.peerId T.hash)
+  let rl2 ← c5Keep p1 keepG (c5KeepReq (pcWith gT "target" (some (.bytes T2.hash))) (some kId))
+  let rl2b ← s10BoundIs p1 ptrT2 other
+  rows := rows ++ [
+    (s!"PCk2 junk at the pointer, then keep of the genuine signature -> 200, stored: true (got {r1.1} {r1.2.1})",
+      r1.1 == 200 && c5Stored r1 == some true, true),
+    ("PCk2 ... the pointer holds it and verifies", r1b && r1f, true),
+    (s!"PCk2 a verifying signature already there, keep of the same -> 200, stored: false (got {r2.1})",
+      r2.1 == 200 && c5Stored r2 == some false && r2b, true),
+    (s!"PCk2 a DIFFERENT entity that verifies already there -> stored: false, and it stays (got {r3.1})",
+      r3.1 == 200 && c5Stored r3 == some false && r3b, true),
+    ("PCk2 an entity of another type whose bytes verify, at the pointer, is found (decision 1: no type compared)", ot1, true),
+    (s!"PCk2 ... and keep over it -> 200, stored: false, it stays (got {ot2.1})",
+      ot2.1 == 200 && c5Stored ot2 == some false && ot2b, true),
+    ("PCk2 control: the same type with junk bytes at the pointer is not found", !ot3, true),
+    (s!"PCk2 control: a relabel, `signer` rewritten (identity the one it names) -> 400 signature_unverified (got {rl1.1} {rl1.2.1})",
+      c5Is rl1 400 "signature_unverified" && rl1b.isNone, true),
+    (s!"PCk2 control: a relabel, `target` rewritten -> 400 signature_unverified, pointer unchanged (got {rl2.1} {rl2.2.1})",
+      c5Is rl2 400 "signature_unverified" && rl2b, true) ]
+  -- keep is decided by the request, never by what the peer has met: the same set at a peer
+  -- that has the signer's identity stored and one that has not.
+  let decide (met : Bool) : IO (List (String × Bool)) := do
+    let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+    if met then EntityCore.Store.putEntity p.store K.peerEntity
+    let H := make "test/c5-req" (.map [(.text "h", .uint 1)])
+    EntityCore.Store.putEntity p.store H
+    let ptrH := s10SlotOf K.peerId H.hash
+    let gH := sign K H
+    let a ← c5Keep p keepG (c5KeepReq gH none)
+    let aNoKt ← c5Keep p keepG (c5KeepReq gH (some (.map [(.text "public_key", .bytes K.publicKey)])))
+    let aNoPk ← c5Keep p keepG (c5KeepReq gH (some (.map [(.text "key_type", .text "ed25519")])))
+    let aNoSig ← c5Keep p keepG (make "system/signature/keep-request" (.map [(.text "identity", kId)]))
+    let aType ← c5Keep p keepG (make "primitive/any" (c5KeepReq gH (some kId)).data)
+    -- M1 DRAFT 5 decision 2: a signature lacking a member is the input_type's shape failing
+    let aNoSigner ← c5Keep p keepG (c5KeepReq (pcWith gH "signer" none) (some kId))
+    let aNoTarget ← c5Keep p keepG (c5KeepReq (pcWith gH "target" none) (some kId))
+    let aNoBytes ← c5Keep p keepG (c5KeepReq (pcWith gH "signature" none) (some kId))
+    let w ← c5Keep p keepG (c5KeepReq gH (some Z.peerEntity.data))
+    let x ← c5Keep p keepG (c5KeepReq gH (some (.map [(.text "public_key", .bytes K.publicKey),
+      (.text "key_type", .text "ed25519"), (.text "note", .text "extra")])))
+    -- the extra member WITH a signer naming that 3-member map: the hash matches, K's bytes
+    -- verify over H — only "exactly {public_key, key_type}" refuses it
+    let id3 : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text "ed25519"),
+      (.text "note", .text "extra")]
+    let x3 ← c5Keep p keepG (c5KeepReq (pcWith gH "signer" (some (.bytes (make "system/peer" id3).hash))) (some id3))
+    -- an ed448 identity the signature names: a key_type this peer cannot verify
+    let k448 : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text "ed448")]
+    let g448 := pcWith gH "signer" (some (.bytes (make "system/peer" k448).hash))
+    let e448 ← c5Keep p keepG (c5KeepReq g448 (some k448))
+    let ptrAfter ← EntityCore.Store.hashAt p.store ptrH
+    -- the target only in the keep request's own `included`
+    let C := make "test/c5-req" (.map [(.text "h", .uint 2)])
+    let gC := sign K C
+    let c ← c5Keep p keepG (c5KeepReq gC (some kId)) [C, gC, K.peerEntity]
+    let cT ← EntityCore.Store.getByHash p.store C.hash
+    let cS ← EntityCore.Store.getByHash p.store gC.hash
+    let cP ← EntityCore.Store.hashAt p.store (s10SlotOf K.peerId C.hash)
+    EntityCore.Store.putEntity p.store C
+    let c2 ← c5Keep p keepG (c5KeepReq gC (some kId))
+    pure [
+      ("identity absent -> 400 invalid_params", c5Is a 400 "invalid_params"),
+      ("identity without key_type -> 400 invalid_params", c5Is aNoKt 400 "invalid_params"),
+      ("identity without public_key -> 400 invalid_params", c5Is aNoPk 400 "invalid_params"),
+      ("signature absent -> 400 invalid_params", c5Is aNoSig 400 "invalid_params"),
+      ("params not a keep-request -> 400 invalid_params", c5Is aType 400 "invalid_params"),
+      ("signature lacking signer -> 400 invalid_params (decision 2)", c5Is aNoSigner 400 "invalid_params"),
+      ("signature lacking target -> 400 invalid_params (decision 2)", c5Is aNoTarget 400 "invalid_params"),
+      ("signature lacking signature bytes -> 400 invalid_params (decision 2)", c5Is aNoBytes 400 "invalid_params"),
+      ("an identity whose content_hash is not signer -> 400 signature_unverified", c5Is w 400 "signature_unverified"),
+      ("an identity with a member beyond {public_key, key_type} -> 400 signature_unverified", c5Is x 400 "signature_unverified"),
+      ("an identity with a member beyond {public_key, key_type}, the signer naming exactly that map -> 400 signature_unverified",
+        c5Is x3 400 "signature_unverified"),
+      ("an identity of a key_type this peer cannot verify (ed448) -> 400 signature_unverified (PROVISIONAL code)",
+        c5Is e448 400 "signature_unverified"),
+      ("... and after all of those the pointer is unchanged (empty)", ptrAfter.isNone),
+      ("a genuine signature over a target carried only in the keep request's included -> 404 target_not_held",
+        c5Is c 404 "target_not_held"),
+      ("... and afterwards neither the target nor the signature is stored", cT.isNone && cS.isNone && cP.isNone),
+      ("control: the same target stored first, the same keep -> 200, stored: true",
+        c2.1 == 200 && c5Stored c2 == some true) ]
+  let met ← decide true
+  let unmet ← decide false
+  for ((name, a), (_, b)) in met.zip unmet do
+    rows := rows ++ [
+      (s!"PCk3 {name} (at a peer that has met the signer)", a, true),
+      (s!"PCk3 {name} (at a peer that has not)", b, true) ]
+  rows := rows ++ [("PCk3 the two peers ran the same rows", met.length == unmet.length && met.length == 16, true)]
+  -- keep is authorized by the operation
+  let p4 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let H4 := make "test/c5-auth" (.map [(.text "a", .uint 4)])
+  EntityCore.Store.putEntity p4.store H4
+  let g4 := sign K H4
+  let wrongOp ← c5Keep p4 [gV ["system/signature"] [] ["drop"]] (c5KeepReq g4 (some kId))
+  let pathOnly ← c5Keep p4 [gV ["system/tree"] ["/*/system/signature/*"] ["get", "put", "keep"]] (c5KeepReq g4 (some kId))
+  let wrongOpB ← EntityCore.Store.hashAt p4.store (s10SlotOf K.peerId H4.hash)
+  let okOp ← c5Keep p4 keepG (c5KeepReq g4 (some kId))
+  let unimpl ← c5Keep p4 [gV ["system/signature"] [] ["drop"]] (c5KeepReq g4 (some kId)) (op := "drop")
+  rows := rows ++ [
+    (s!"PCk4 a grant naming system/signature and keep, NO grant over any system/signature/ path -> 200 (got {okOp.1} {okOp.2.1})",
+      okOp.1 == 200 && c5Stored okOp == some true, true),
+    (s!"PCk4 control: a grant naming system/signature but not keep -> 403 capability_denied (got {wrongOp.1} {wrongOp.2.1})",
+      c5Is wrongOp 403 "capability_denied", true),
+    (s!"PCk4 control: a path grant over /*/system/signature/* (tree) -> 403 capability_denied (got {pathOnly.1} {pathOnly.2.1})",
+      c5Is pathOnly 403 "capability_denied", true),
+    ("PCk4 ... and neither stored anything", wrongOpB.isNone, true),
+    (s!"PCk4 an operation the handler does not implement, granted -> 501 unsupported_operation (got {unimpl.1} {unimpl.2.1})",
+      c5Is unimpl 501 "unsupported_operation", true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -9944,7 +10461,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ ptCases
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

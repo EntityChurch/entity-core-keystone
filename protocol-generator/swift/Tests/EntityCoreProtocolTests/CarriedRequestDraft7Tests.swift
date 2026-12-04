@@ -311,8 +311,7 @@ final class CarriedRequestDraft7Tests: XCTestCase {
     // MARK: - S, every response signed; named past the boundary
 
     /// `authenticate`'s, `renew`'s, a handler's result and a refusal: each signed by the
-    /// responder (target = the response root's hash, signer = its identity, algorithm =
-    /// ed25519) and carrying `request` = the envelope's name.
+    /// responder (target = the response root's hash, signer = its identity, no `algorithm`) and carrying `request` = the envelope's name.
     func testS1EveryResponseIsSignedAndNamed() async throws {
         let (p, conn, s, auth, authName) = try await established(707)
         defer { s.close() }
@@ -321,7 +320,7 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         let sig = try XCTUnwrap(auth.included.values.first {
             $0.type == "system/signature" && ($0.data.bytesAt("target")?.elementsEqual(auth.root.contentHash ?? []) ?? false) })
         XCTAssertEqual(sig.data.bytesAt("signer"), local.identityHash)
-        XCTAssertEqual(sig.data.textAt("algorithm"), "ed25519")
+        XCTAssertNil(sig.data.mapValue("algorithm"), "C DRAFT 5 item 7a: algorithm is never emitted")
         // renew
         let renew = try Wire.encodeEnvelope(root: try Wire.buildExecute(
             requestID: "s1-renew", uri: "system/protocol/connect", operation: "renew", params: try Model.emptyParams()))
@@ -404,7 +403,7 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         sb[0] ^= 0x01
         let bad = try Model.make(type: "system/signature", fields: [
             ("target", .bytes(exec.hash)), ("signer", .bytes(client.identityHash)),
-            ("algorithm", .text("ed25519")), ("signature", .bytes(sb))])
+            ("signature", .bytes(sb))])
         let rest = auth.included.values.filter { $0.type != "system/signature" }.map { try! Model.make(type: $0.type, data: $0.data) }
         let copy = try Wire.encodeEnvelope(root: exec, included: [bad, client.peerEntity] + rest)
         let real = try Wire.encodeEnvelope(root: exec, included: [good, client.peerEntity] + rest)

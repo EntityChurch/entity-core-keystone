@@ -398,7 +398,45 @@
 #         CRS12, CRS13). Plants: hoisted check back (CRS12 red); empty guard back (CRS13 red).
 #         PROOF_FLOOR 51 unchanged: `checkResourceScope_no_targets_deny` is restated as
 #         `checkResourceScope_no_targets_vacuous` (= true), same count.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2016}"
+#   2044  2026-10-25, core post-0.8.3.30 C DRAFT 2 (a signature means what its math says):
+#         s10Cases RETIRED (-32: S-10's verify-before-bind / never-displaced / reclaim, tree:put's
+#         400 signature_path_conflict, the carried-signature bind; its 4 S10r rows moved to PCu);
+#         `pcCases` added (+52: PCs store, PCr read recipe, PCt no write rule, PCi carrying
+#         persists nothing, PCa algorithm ignored, PCv S+L strict, PCg own grant / seed, PCu);
+#         PT RR1-RR8 (+8, §3.5's recipe on one candidate). Re-pointed in place, not counted: the
+#         13 K33 D-17 rows (same inputs, now 200 / bound where named / not relocated), 2 M11 D8
+#         rows (carried signatures NOT bound), 2 R-b (b) rows (recipe finds / ed448 has no
+#         pointer). Plants run, each red on its named rows: isSignatureBy target / signer /
+#         verify conjunct dropped; algorithm checked; seed reader bytes-only; tree:put 400 at a
+#         pointer; the carried bind re-inserted. PROOF_FLOOR 51 unchanged (no theorem stated
+#         the write rule, never-displaced or the carried bind).
+#   2115  2026-10-25, core post-0.8.3.30 C DRAFT 5 (+71): `c5Cases` (+68: PC7 the shared
+#         ed25519-strict corpus, 1 parse row + 11 vectors through Identity.verifiesOver, the ONE
+#         entry point; PC7a `algorithm` gone from signEntity and the system/signature type, 4;
+#         PCk system/signature:keep — installed 3, stores what verifies 11, repairs junk /
+#         leaves a genuine one 6, decided by the request 13 x 2 peers (met / not met) + 1,
+#         authorized by the operation 5) · PCr10 + PT RR9 (a `target` relabel is found: verified
+#         over the asked H) · CH tls13 vector split in two (the K-27-3 frame carries the
+#         withdrawn `algorithm`: byte-identical with it restored, and ours carries none).
+#         Re-pointed in place, not counted (DRAFT 5 compares no field at a pointer): PCr5 and
+#         PCr6 (relabel / other type -> found), PCg3b (relabelled seed signature -> grants),
+#         R-d 6f (relabelled grant signature -> 200), PT RR2 / RR4 (found); isSignatureBy is
+#         replaced by Identity.verifiesOver. K33 C's "different verifying signature" and its
+#         carried twin now ADD a leftover `algorithm` (dropping it no longer differs).
+#         The PC7 rows measure the CODEC (no peer-side pre-check): red on a codec built before
+#         C-ABI §3.7's exact set — rebuild the seeded test codec (build-seeded-codec.sh).
+#         Plants run, each red on its named rows: the signer comparison re-inserted at
+#         signatureFoundAt (R-d 6f, PCr5, PCg3b); keep's "already verifies" check dropped (PCk2
+#         stored:false x2); keep's exactly-{public_key, key_type} test dropped (PCk3's
+#         signer-names-the-3-member-map rows x2 — the plain extra-member row cannot see it: the
+#         extra member already moves the hash).
+#   2126 = 2115 + 11 (2026-10-25, M1 DRAFT 5 agreement): PCk0 +2 (decision 3: keep-request /
+#         keep-result not published; the published type set is exactly 54), PCk2 +3 (decision 1:
+#         an entity of another type at the pointer whose bytes verify is found and kept;
+#         control junk bytes), PCk3 +6 (decision 2: a signature lacking signer / target /
+#         signature -> 400 invalid_params, at a met and an unmet peer — keepAdmit answered
+#         signature_unverified for all three until this change).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2126}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

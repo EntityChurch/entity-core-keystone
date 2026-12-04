@@ -3,7 +3,8 @@ package peer
 // R-b of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — peer_id_of (§7.4, 0.8.3.1): a
 // system/peer's peer_id is DERIVED from (public_key, key_type) through the table
 // this peer verifies with, and an unsupported key_type has none — a root check
-// denies, a carried signature is not bound.
+// denies, and (proposal C DRAFT 2 §7.3: the verifier is dispatched from key_type) a
+// signature by such a signer verifies nothing.
 //
 // The discriminating fixture carries the LOCAL public key under key_type "ed448":
 // every signature over it still verifies (the key IS the local Ed25519 key), so the
@@ -83,31 +84,28 @@ func TestRbUnsupportedKeyTypeRootDenies(t *testing.T) {
 	}
 }
 
-// (b) a bind's carried signature is bound under its signer's peer_id; antecedent first.
-// (Was envelope ingestion, deleted 2026-10-11; bindCarriedSignatures is the one path left.)
-func rbIngest(t *testing.T, keyType string) bool {
+// (b) the verifier is dispatched from the signer's key_type (§7.3). BEFORE (until
+// 2026-10-25) this asked whether a bind's carried signature was bound under its
+// signer's peer_id (bindCarriedSignatures) — auto-binding is removed by proposal C
+// DRAFT 2 §2 item 3, so it asks the verifier, which is where key_type now decides.
+func rbVerifies(t *testing.T, keyType string) bool {
 	t.Helper()
 	p, seed := rbPeer(t)
 	signer := peerEntityAs(p.identity.PublicKey(), keyType)
 	target := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("rb", cbor.Text(keyType))))
 	sig := signAs(p, seed, target, signer)
-	inc := make(Included)
-	inc.Add(signer)
-	inc.Add(sig)
-	p.bindCarriedSignatures(target, inc)
-	_, bound := p.store.GetAt("/" + p.localPeer + "/system/signature/" + hexOf(target.Hash))
-	return bound
+	return VerifySignature(sig, signer)
 }
 
-func TestRbEd25519SignerIsBound(t *testing.T) {
-	if !rbIngest(t, "ed25519") {
-		t.Fatal("antecedent: an ed25519 signer's signature was not bound under its peer_id")
+func TestRbEd25519SignerVerifies(t *testing.T) {
+	if !rbVerifies(t, "ed25519") {
+		t.Fatal("antecedent: an ed25519 signer's signature did not verify")
 	}
 }
 
-// PLANT: same as (a) — derive from public_key alone.
-func TestRbUnsupportedKeyTypeSignerIsNotBound(t *testing.T) {
-	if rbIngest(t, "ed448") {
-		t.Fatal("an ed448 signer's signature was bound — a signer with no peer_id must not be bound")
+// PLANT: VerifySignature ignores key_type (verifies Ed25519 from public_key alone).
+func TestRbUnsupportedKeyTypeSignerDoesNotVerify(t *testing.T) {
+	if rbVerifies(t, "ed448") {
+		t.Fatal("an ed448 signer's signature verified as Ed25519 — the verifier was not dispatched from key_type")
 	}
 }

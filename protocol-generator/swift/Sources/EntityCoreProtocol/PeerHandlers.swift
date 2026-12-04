@@ -175,10 +175,13 @@ extension Peer {
         ]) else { return fallbackError() }
         // F160 item 2 (post-0.8.3.29 DRAFT 2): `signature_verifies` (§5.2) — any such signature
         // that verifies satisfies the step. The identity is `authenticate`'s own one value; nothing
-        // is selected from `included` (§4.6 is unaffected by item 3).
+        // is selected from `included` (§4.6 is unaffected by item 3). The candidate's `algorithm` is
+        // not tested (post-0.8.3.30 C DRAFT 2 §2 item 7, F174; BEFORE: it had to equal `key_type`).
+        // The verifier is Ed25519 because step 0 admitted no other `key_type` (§7.3: dispatched
+        // from `key_type`, never from `algorithm`).
         let possessed = proofHashes.contains { ph in
             Capability.signatureVerifies(target: ph, signerID: remotePeer.hash, publicKey: pubkey,
-                                         included: env.included, algorithm: keyType)
+                                         included: env.included)
         }
         guard possessed else { return connectRefusal(requestID, 401, "authentication_failed") }
         // §4.6 step 3 — IDENTITY BINDING, derived and compared in the one form.
@@ -306,7 +309,22 @@ extension Peer {
     /// in durable state, is not valid now (S-8), or is revoked (S-7's `is_revoked`, which walks
     /// the parent's own chain). S-15 rule 3 checks the link's validity and revocation; no §5.5
     /// linkage is run across it. An entry the peer wrote itself carries neither field.
+    ///
+    /// §6.9a.1 *Seed-cap signatures*: an entry in the detached-signature shape — a
+    /// `system/capability/token`, which is how this peer materializes its seed policy — is
+    /// authoritative only when "the seed cap's signature at `system/signature/{cap_hash}`"
+    /// verifies, and this reader checks it itself by §3.5's read recipe at the LOCAL pointer
+    /// (target is the entry's hash, signer is the local identity, the math under the local key;
+    /// `algorithm` not read). It FAILS CLOSED: an entry whose signature is not found there still
+    /// matches and grants nothing, as a dead entry does — never a fallback to `default`. A
+    /// `system/capability/policy-entry` is §6.9a.0's tree-as-trust-root shape and has no
+    /// signature to check. (post-0.8.3.30 C DRAFT 2 §2 item 5a: "The same holds for the seed
+    /// capability"; BEFORE: no reader here verified a seed entry's signature at all.)
     func entryIsLive(_ e: Entity) async -> Bool {
+        if e.type == "system/capability/token" {
+            guard let h = e.contentHash,
+                  await store.signatureFoundAtPointer(signer: identity.peerEntity.entity, target: h) else { return false }
+        }
         let now = nowMillis()
         if Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) != .valid { return false }
         guard let ph = e.data.bytesAt("minted_under") else { return true }  // B C-10
@@ -511,26 +529,17 @@ extension Peer {
                     return try errorResponse(requestID: requestID, status: 409, code: "hash_mismatch")
                 }
             }
-            // S-10 (post-0.8.3.25 rev 4) as ruled by post-0.8.3.29 DRAFT 2 D-17 (F166): a put at
-            // `/{p}/system/signature/{hex(t)}` binds only a `system/signature` whose `target` IS
-            // `t` (compared), whose `signer` derives `p` (§7.4) and which verifies — and never
-            // displaces a different verifying one. Otherwise it binds NOTHING, at that path or
-            // any other (never relocated; the carried-signature step below is not reached), and
-            // answers `400 signature_path_conflict` (§3.5): the caller's bytes and the slot
-            // disagree, which depends only on the request and the slot, not on any handler grant.
-            // The same signature already bound is a no-op, not a conflict. Refused in the store's
-            // bind step (the one choke point); the signer resolves through the request's view.
-            // BEFORE: 403 `permission_denied`, §3.3's code for a failed HANDLER grant.
-            guard await store.bind(path: canon, entity, view: ctx.included) else {
-                return try errorResponse(requestID: requestID, status: 400, code: "signature_path_conflict",
-                                         message: "tree: a signature slot binds only a signature that verifies for that signer and target, and never displaces a verified one")
-            }
-            // D8's one exception: the verified signatures `included` carries over THE ENTITY
-            // JUST BOUND are bound at their slots too (each through S-10). Nothing else
-            // carried is written.
-            if let h = entity.contentHash {
-                await bindCarriedSignatures(over: h, included: ctx.included)
-            }
+            // post-0.8.3.30 C DRAFT 2 §2 items 1, 3, 6: a put under `system/signature/` is an
+            // ordinary write, governed by the caller's capability (checked above, before this
+            // point) like any other path — there is no write rule at a signature pointer, no held
+            // pointer, and no `400 signature_path_conflict` (removed from §3.3's code set). And
+            // carrying persists nothing, without exception: the signatures `included` carries
+            // over the entity this put binds were the request's view and are written nowhere.
+            // BEFORE (0.8.3.26 S-10 / 0.8.3.30 D-17): a signature slot bound only a signature
+            // that verified there and never displaced a verified one (else 400
+            // signature_path_conflict), and the put then bound every verified carried signature
+            // over its entity at that signature's slot (`bindCarriedSignatures`, deleted).
+            await store.bind(path: canon, entity)
             // §6.3 put result: the bound entity's hash.
             let result = try Model.make(type: "system/hash", data: .bytes(entity.contentHash ?? []))
             return try okResponse(requestID: requestID, result: result)

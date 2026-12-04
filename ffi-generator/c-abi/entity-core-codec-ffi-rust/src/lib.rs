@@ -140,12 +140,41 @@ pub mod api {
         sk.sign(msg).to_bytes()
     }
 
+    /// Strict Ed25519 verification, the EXACT set of C-ABI §3.7 (core §7.3):
+    /// refuse `S >= L`; refuse an encoding of `A` or `R` that is not canonical
+    /// (`y >= p`, or `x = 0` with the sign bit set) or decodes to no point; refuse
+    /// `A` or `R` of small order (`[8]P` is the identity); refuse when the
+    /// cofactorless `[S]B = R + [k]A` fails. Nothing else is refused — in
+    /// particular there is NO prime-order-subgroup test, so a mixed-order `A`
+    /// whose equation holds is accepted.
+    ///
+    /// ed25519-dalek's `verify` alone accepts small-order and non-canonical `A`
+    /// and `R` (measured against `ed25519-strict`, 2026-10-25), so the encoding
+    /// and small-order checks are explicit here; `verify` then contributes the
+    /// `S < L` check and the cofactorless equation, comparing `R` by its bytes —
+    /// which equals point equality once `R` is known canonical.
     pub fn ed25519_verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+        let mut r = [0u8; 32];
+        r.copy_from_slice(&sig[..32]);
+        if !strict_point_ok(pubkey) || !strict_point_ok(&r) {
+            return false;
+        }
         let vk = match VerifyingKey::from_bytes(pubkey) {
             Ok(k) => k,
             Err(_) => return false,
         };
         vk.verify(msg, &Signature::from_bytes(sig)).is_ok()
+    }
+
+    /// A point encoding passes §3.7 iff it decodes, is canonical, and is not of
+    /// small order. Canonical is tested by re-encoding: the encoder emits only the
+    /// canonical form, so any `y >= p` or `x = 0`-with-sign-bit input differs.
+    fn strict_point_ok(enc: &[u8; 32]) -> bool {
+        use curve25519_dalek::edwards::CompressedEdwardsY;
+        match CompressedEdwardsY(*enc).decompress() {
+            Some(p) => p.compress().to_bytes() == *enc && !p.is_small_order(),
+            None => false,
+        }
     }
 
     /// Decode-entity N2 gate: returns the original bytes on success, errors on
@@ -673,7 +702,7 @@ pub extern "C" fn ec_abi_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn ec_impl_info() -> *const c_char {
-    "rust 0.1.0 / ecf-c-abi 1.1 / spec-data v7.71\0".as_ptr() as *const c_char
+    "rust 0.1.1 / ecf-c-abi 1.1 / spec-data v7.71\0".as_ptr() as *const c_char
 }
 
 // ───────────────────────── Crypto agility (§4.3a, v1.1) ─────────────────────

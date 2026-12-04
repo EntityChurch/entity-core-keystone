@@ -25,7 +25,7 @@ func (e Entity) Sign(seed []byte) ([]byte, error) {
 }
 
 // Verify checks an Ed25519 signature over the entity's canonical-ECF encoding
-// against the given 32-byte public key.
+// against the given 32-byte public key, strictly (§7.3; VerifyEd25519Strict).
 func (e Entity) Verify(pub, sig []byte) (bool, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return false, errors.New("entitycore: ed25519 public key must be 32 bytes")
@@ -34,7 +34,7 @@ func (e Entity) Verify(pub, sig []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return ed25519.Verify(ed25519.PublicKey(pub), msg, sig), nil
+	return VerifyEd25519Strict(pub, msg, sig), nil
 }
 
 // PublicKeyFromSeed derives the Ed25519 public key for a 32-byte seed.

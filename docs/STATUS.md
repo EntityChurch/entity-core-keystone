@@ -695,6 +695,8 @@ evolving as spec amendments run through the generator.
 
 ## Conformance state
 
+> **2026-10-25: tier M1's source is ahead of its pin.** It is built to the fifth draft of the signature amendment. At the current 912-check pin it reads `912 · 5F` on all five rows: four failures assert rules the amendment withdraws, and one compares the `system/signature` type the amendment changes. At the reference implementation's next oracle (`921`, not yet the pin) it reads `0F` on all five. The paragraph below describes the source as it stood on 2026-10-21. See `CONFORMANCE-MATRIX.md`'s ⚠ note.
+
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
 at the current 912-check set `23552437…` (2026-10-21, encrypted-session mode, the session in the core
 profile), **0F on all five** — `458P/338W/0F/116S` on four, `459P/337W/0F/116S` on `lean`; the other 41 at

@@ -110,9 +110,8 @@ let get_by_hash (t : t) (h : string) : Model.entity option =
 
 (* §6.10 Bind step: a tree-change event fires when the binding at the path changes
    (no event on a re-bind to the current hash). [bind] runs Store then Bind. *)
-(* [bind_core] (below) is the one body of every bind: the absence check, the S-10 slot
-   check, the Store step and the Bind step are ONE critical section; events fire
-   outside the lock. *)
+(* [bind_core] (below) is the one body of every bind: the keep check, the Store step
+   and the Bind step are ONE critical section; events fire outside the lock. *)
 (* Caller holds t.mu: the Store step and the Bind step, returning the events to fire. *)
 let bind_locked (t : t) ~(path : string) ~previous (e : Model.entity) =
   let cevs = put_entity_locked t e in
@@ -130,161 +129,48 @@ let fire_bound (t : t) (cevs, tevs) =
   fire_content t cevs;
   List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs
 
-(* ── S-10: verify before bind, at the ONE choke point (post-0.8.3.25 rev 4) ────
+(* ── a signature pointer is an ordinary path (core proposal C DRAFT 2) ──────────
 
-   "A signature is bound at its invariant pointer only after it verifies. A slot
-   holding a signature that does not verify is reclaimed by one that does; a verified
-   binding is never displaced." The invariant pointer is §3.5's
-   /{signer}/system/signature/{hex(target)}, keyed by SIGNER. Every bind in src/ --
-   tree put (the entity's own signatures carried in its `included`, and a signature put
-   directly), register's grant signature, the bootstrap -- goes through [bind_core] below, so the rule holds at every write path
-   and not only where a handler remembers it (go put it at HandlerContext.TreeSet).
+   Core proposal C (post-0.8.3.30) §2 items 1, 6 and 8: "What a signature means is
+   decided by verifying it, never by where it is stored [MUST] (0.8.3.31). ... What sits
+   there is governed like any other path ... Nothing is permanent at a pointer." The
+   S-10 choke point that lived here (verify before bind, a verified binding never
+   displaced, an unverifiable one reclaimed) and D-17's slot predicate behind
+   `400 signature_path_conflict` are DELETED: the store binds what it is handed at any
+   path, /{p}/system/signature/{hex(t)} included. A write by another party is governed
+   by the caller's capability (Peer.tree_handler's caller-path check), and every READER
+   of a pointer applies §3.5's read recipe itself (Capability.signature_found_at): an
+   entity there that fails it is "not found here", never "did not sign".
 
-   Before 2026-10-07 this store bound whatever it was handed: a junk signature put first
-   at a signer's slot (right signer, zero bytes) was bound, the genuine one then
-   overwrote it, and junk put again displaced the genuine one (candidate oracle
-   go@6e786f7, signature_junk_does_not_suppress_genuine: "the junk signature displaced
-   the verified one").
+   [bind_unless ~keep] remains the one conditional bind: `revoke` writes its marker
+   through it. *)
 
-   NOT routed through it: [unbind]. Rev 5 answered Q-33: unregister removes NO
-   signature (peer.ml), so no unbind of a signature slot remains in src/. *)
-type refusal = [ `Unverified | `Slot_taken ]
-
-let unhex (h : string) : string option =
-  let n = String.length h in
-  let v c =
-    match c with
-    | '0' .. '9' -> Some (Char.code c - 48)
-    | 'a' .. 'f' -> Some (Char.code c - 87)
-    | 'A' .. 'F' -> Some (Char.code c - 55)
-    | _ -> None
-  in
-  if n = 0 || n mod 2 <> 0 then None
-  else
-    try
-      Some
-        (String.init (n / 2) (fun i ->
-             match v h.[2 * i], v h.[2 * i + 1] with
-             | Some a, Some b -> Char.chr ((a lsl 4) lor b)
-             | _ -> raise Exit))
-    with Exit -> None
-
-(* [signature_slot path] parses §3.5's invariant pointer into (signer peer_id, target
-   hash bytes). Paths in this store are canonical absolute (§1.4), so the signer is the
-   first segment. Any other path -- including malformed hex -- is not a slot (go's
-   capability.SignatureSlot is the same). *)
-let signature_slot (path : string) : (string * string) option =
-  match String.split_on_char '/' path with
-  | [ ""; signer; "system"; "signature"; hx ] when signer <> "" -> Option.map (fun t -> (signer, t)) (unhex hx)
-  | _ -> None
-
-(* [verifies_at_slot ~lookup e ~signer ~target] is the test a signature passes before it
-   is bound at /{signer}/system/signature/{hex(target)}: [e] is a system/signature whose
-   `target` IS the slot's target; whose `signer` resolves (through [lookup]) to a
-   system/peer whose DERIVED peer_id (§7.4 peer_id_of) IS the slot's {signer} -- the F-1
-   shape, a party's signature at another peer's slot, fails here; whose `algorithm`, when
-   present and non-empty, is that peer's key_type (never an entity type name such as
-   "system/peer"); and whose bytes verify. Returns the signer's system/peer so the caller
-   can hold it beside the binding. *)
-let verifies_at_slot ~(lookup : string -> Model.entity option) (e : Model.entity) ~(signer : string)
-    ~(target : string) : Model.entity option =
-  if not (String.equal e.Model.typ "system/signature") then None
-  else
-    match Model.bytes_field e "target", Model.bytes_field e "signer" with
-    | Some tg, Some sh when String.equal tg target -> (
-        match lookup sh with
-        | Some peer when String.equal peer.Model.typ "system/peer" && String.equal peer.Model.hash sh -> (
-            match Identity.peer_id_of peer with
-            | Some pid when String.equal pid signer ->
-                let alg_ok =
-                  match Model.field e "algorithm" with
-                  | None | Some (Cbor.Text "") -> true
-                  | Some (Cbor.Text a) -> Model.text_field peer "key_type" = Some a
-                  | Some _ -> false
-                in
-                if alg_ok && Identity.verify_signature e peer then Some peer else None
-            | _ -> None)
-        | _ -> None)
-    | _ -> None
-
-(* [bind_core] is the one body of every bind. [?keep] names a current binding that must
-   NOT be replaced (the bind then answers [`Present]): `revoke` keeps an existing
-   marker. [?resolve] lets a caller offer entities the
-   content store does not hold (the envelope's `included`) for signer resolution. The new signature is verified OUTSIDE
-   the lock (it does not depend on what the slot holds); the slot's current binding is
-   read and, when it must be, re-verified INSIDE it, so a racing junk / genuine pair
-   cannot interleave between the check and the write. A verified binding stores its
-   signer's system/peer in the same critical section, so it stays verifiable from the
-   content store alone. *)
-let bind_core (t : t) ?keep ?resolve ~(path : string) (e : Model.entity)
-    : [ `Bound | `Present | `Refused of refusal ] =
-  let verdict =
-    match signature_slot path with
-    | None -> None
-    | Some (signer, target) ->
-        let lookup h =
-          match get_by_hash t h with
-          | Some x -> Some x
-          | None -> Option.bind resolve (fun r -> r h)
-        in
-        Some (signer, target, verifies_at_slot ~lookup e ~signer ~target)
-  in
+(* [bind_core ?keep ~path e]: [`Present] when the current binding satisfies [keep]
+   (then nothing is written); otherwise the Store and Bind steps, one critical section. *)
+let bind_core (t : t) ?keep ~(path : string) (e : Model.entity) : [ `Bound | `Present ] =
   let r =
     with_lock t (fun () ->
       let previous = Hashtbl.find_opt t.tree path in
-      let write extra =
-        let cevs, tevs = bind_locked t ~path ~previous e in
-        `Bound (extra @ cevs, tevs)
-      in
       let kept =
         match keep, previous with
         | Some k, Some h -> ( match Hashtbl.find_opt t.content h with Some cur -> k cur | None -> true)
         | _ -> false
       in
-      if kept then `Present
-      else
-        match verdict with
-        | None -> write []
-        | Some _ when previous = Some e.Model.hash -> write []   (* re-bind of the same hash: no change *)
-        | Some (_, _, None) -> `Refused `Unverified
-        | Some (signer, target, Some peer) ->
-            let previous_verifies =
-              match Option.bind previous (Hashtbl.find_opt t.content) with
-              | Some cur -> verifies_at_slot ~lookup:(Hashtbl.find_opt t.content) cur ~signer ~target <> None
-              | None -> false
-            in
-            if previous_verifies then `Refused `Slot_taken else write (put_entity_locked t peer))
+      if kept then `Present else `Bound (bind_locked t ~path ~previous e))
   in
   match r with
   | `Present -> `Present
-  | `Refused why -> `Refused why
   | `Bound evs -> fire_bound t evs; `Bound
 
-(* [bind_checked] answers why a bind was refused (S-10), for a handler that must answer
-   the caller: tree put maps a refusal to 403 permission_denied. *)
-let bind_checked (t : t) ?resolve ~(path : string) (e : Model.entity) : (unit, refusal) result =
-  match bind_core t ?resolve ~path e with
-  | `Refused why -> Error why
-  | _ -> Ok ()
-
-(* [bind] is [bind_checked] with the refusal dropped -- right for writes whose signature
-   is the local peer's own. *)
-let bind (t : t) ~(path : string) (e : Model.entity) : unit = ignore (bind_checked t ~path e)
+let bind (t : t) ~(path : string) (e : Model.entity) : unit = ignore (bind_core t ~path e)
 
 (* [bind_unless ~keep] binds [path] unless its current entity satisfies [keep] -- one
    critical section. `revoke` writes its marker through it: a repeat revoke never
    overwrites an existing marker (two racing revokes cannot both pass a separate
    exists-check), while a path a covering token unbound, or bound to a deletion
    marker, takes a new one. *)
-let bind_unless (t : t) ~(keep : Model.entity -> bool) ?resolve ~(path : string) (e : Model.entity) : bool =
-  bind_core t ~keep ?resolve ~path e = `Bound
-
-(* [bind_raw] BYPASSES S-10. It exists for one reason: a test staging a slot that holds
-   an unverifiable signature -- a state no checked bind can produce -- to show it is
-   reclaimed, and that dispatch's read-side signature check still refuses it. No file
-   in src/ other than this one may call it (test/m1_s10.ml S10m greps for it). *)
-let bind_raw (t : t) ~(path : string) (e : Model.entity) : unit =
-  fire_bound t (with_lock t (fun () -> bind_locked t ~path ~previous:(Hashtbl.find_opt t.tree path) e))
+let bind_unless (t : t) ~(keep : Model.entity -> bool) ~(path : string) (e : Model.entity) : bool =
+  bind_core t ~keep ~path e = `Bound
 
 let unbind (t : t) ~(path : string) : unit =
   let tevs =

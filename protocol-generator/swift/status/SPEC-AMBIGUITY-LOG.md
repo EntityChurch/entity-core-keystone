@@ -401,3 +401,34 @@ DRAFT 2 (2026-10-19, entity-core-protocol `dev` @ `d21c900`), built ahead of its
    whose slot holds a different verifying one is not bound and refuses nothing
    (`testD17IngestionSkipsAConflictingCarriedSignature`).
 **Escalation:** items 1–3 to arch via the K-33 overseer.
+
+## post-0.8.3.30 C DRAFT 5 (2026-10-25)
+
+`PROPOSAL-POST-0.8.3.30-C-A-SIGNATURE-MEANS-WHAT-ITS-MATH-SAYS-AND-THE-INVARIANT-POINTER-IS-WHERE-YOU-LOOK`
+DRAFT 5, built ahead of its fold. Tests: `SignatureKeepTests` (11), PT RR3 (inverted), RR8, RR9;
+`SignatureMathTests`, `GrantDispatchTests` 6f and B-2 rewritten for item 2 and item 3a.
+
+1. **`keep`'s refusals are unordered in the text.** Built request-only checks first: shape
+   (`400 invalid_params`) → identity exactness and hash (`400 signature_unverified`) → key_type →
+   the math → held (`404 target_not_held`). PROVISIONAL, pending arch's ruling (keystone asked).
+   Observable: a request failing both the math and *held* answers `400` here.
+2. **A key_type the peer cannot verify at `keep`.** The text says `400 signature_unverified`; §1.5
+   reads as requiring `unsupported_key_type`. Built the text's code, marked provisional in source.
+3. **"At a pointer no field of the entity is compared" — is the entity's TYPE a field?** Built:
+   no — `Store.signatureFoundAtPointer` verifies the `signature` member's bytes over H under B's
+   key and tests nothing else, so a non-`system/signature` entity carrying B's bytes over H in a
+   `signature` member is found (only B's key makes those bytes). `included` still LOCATES by
+   `type == system/signature` plus `target` and `signer` (item 2's "finds candidates").
+4. **Item 3a vs a stale grant at boot.** "`unregister` removes none" of the peer's own grant
+   signatures; this peer also unbound a pre-B-2 stale grant's signature at boot. Built item 3a's
+   reading for that path too: the grant goes, its signature stays.
+5. **The `keep` operation spec in the interface entity.** The text gives `input_type` /
+   `output_type`; this peer's interfaces carry an empty operation-spec map for every built-in, and
+   `keep` matches them. The two keep types are not published under `system/type/` (the §9.5 floor
+   is exactly 54); the handler decodes the raw params map.
+6. **A `signature` member that is not a map or lacks `signer` / `target` / `signature`.** Built:
+   step a's shape guard → `400 invalid_params`.
+
+**M1 cohort agreement (2026-10-25).** The five M1 peers (go, haskell, ocaml, lean, swift) were built to DRAFT 5 independently and diverged on three readings the text does not settle explicitly; they now agree, each pinned by a unit test in every peer: **(D1)** at an invariant pointer the entity's `type` is a field and is not compared — an entity at `/{B}/system/signature/{hex(H)}` is B's signature over H iff its `signature` bytes verify over H under B's key, whatever its `type` (finding candidates in `included` still filters on type/target/signer); **(D2)** a keep whose `signature` member is not a map, or lacks any of `signer`, `target`, `signature` (bytes), is the input_type's shape failing → `400 invalid_params` (step a), never `signature_unverified`; **(D3)** `system/signature/keep-request` / `keep-result` are NOT published in the peer's type set — the §9.5 floor stays exactly 54 (the proposal does not amend §9.5). These are agreed readings, not text; a ruling from arch supersedes them. Here all three were already so in source (items 3, 5, 6); the pins are
+`testPointerComparesNoTypeField` (D1), `testKeepShapelessSignatureIsInvalidParams` (D2),
+`testKeepTypesAreNotPublishedAndTheFloorStays54` (D3).

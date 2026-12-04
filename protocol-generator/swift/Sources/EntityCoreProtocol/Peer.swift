@@ -165,6 +165,10 @@ public actor Peer {
             ("system/type", "Type", ["validate"]),
             ("system/capability", "Capability", ["request", "delegate", "revoke", "configure"]),
             ("system/protocol/connect", "Connect", ["authenticate", "renew"]),
+            // post-0.8.3.30 C DRAFT 5 §2 item 3c: registered always; reachable only through a
+            // grant naming `system/signature` and `keep`. Declares no scope (its store at the
+            // pointer is the peer's own write, §6.8), so B-2 gives it no own grant.
+            ("system/signature", "Signature", ["keep"]),
         ]
         for h in bootstrapHandlers {
             try await installHandler(pattern: h.pattern, name: h.name, operations: h.ops)
@@ -222,8 +226,10 @@ public actor Peer {
         if own.isEmpty && reach.isEmpty {
             ownNoScopePatterns.insert(pattern)
             let gp = "/" + p + "/system/capability/grants/" + pattern
-            if let stale = await store.getAt(path: gp) {
-                if let h = stale.contentHash { await store.unbind(path: "/" + p + "/system/signature/" + Hex.encode(h)) }
+            // post-0.8.3.30 C DRAFT 5 item 3a: "A peer keeps the signatures over its own handler
+            // grants … at its own invariant pointers" — the stale grant goes, its signature
+            // stays. BEFORE: its signature was unbound with it.
+            if await store.getAt(path: gp) != nil {
                 await store.unbind(path: gp)
             }
             return
@@ -893,14 +899,14 @@ public actor Peer {
         guard let g = await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)),
               g.type == "system/capability/token", let gh = g.contentHash else { return nil }
         guard let granter = g.data.bytesAt("granter"), granter.elementsEqual(local) else { return nil }
-        guard let sig = await store.getAt(path: "/" + localPeerID + "/system/signature/" + Hex.encode(gh)),
-              sig.type == "system/signature" else { return nil }
-        // The binding must NAME this grant: a genuine local signature over some OTHER
-        // entity, bound at this grant's path, verifies cryptographically and proves
-        // nothing about the grant.
-        guard let target = sig.data.bytesAt("target"), target.elementsEqual(gh) else { return nil }
-        guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(local) else { return nil }
-        guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return nil }
+        // §3.5's read recipe at the local pointer for the grant, made HERE and failing closed
+        // (post-0.8.3.30 C DRAFT 5 §2 items 2 and 5a): the `signature` bytes of the entity there
+        // must verify over THIS GRANT's hash under the local key — no field of the entity is
+        // compared (a genuine local signature over some OTHER entity fails the math over the
+        // grant; a relabel of the genuine one IS the peer's signature). Nothing guards the pointer
+        // itself any more: a party granted a write there can replace the signature, and the
+        // handler then fails closed here; it cannot make a grant verify that the peer did not sign.
+        guard await store.signatureFoundAtPointer(signer: identity.peerEntity.entity, target: gh) else { return nil }
         guard Capability.temporalFieldsRepresentable(g) else { return nil }
         let now = nowMillis()
         if let parentHash = g.data.bytesAt("minted_under") {  // B C-10: S-15 rule 3's link
@@ -1181,6 +1187,7 @@ public actor Peer {
         "system/type": ["validate"],
         "system/validate/echo": ["echo"],
         "system/validate/dispatch-outbound": ["dispatch"],
+        "system/signature": ["keep"],
     ]
 
     static func implementsOperation(pattern: String, operation: String) -> Bool {
@@ -1196,6 +1203,7 @@ public actor Peer {
             case "system/type": return try await typeHandler(operation: operation, requestID: requestID, ctx: ctx)
             case "system/validate/echo": return try await echoHandler(operation: operation, requestID: requestID, ctx: ctx)
             case "system/validate/dispatch-outbound": return try await dispatchOutboundHandler(operation: operation, requestID: requestID, ctx: ctx)
+            case "system/signature": return try await signatureHandler(operation: operation, requestID: requestID, ctx: ctx)
             default:
                 // §6.1 "No runnable body" (0.8.3.6): a handler that resolves but cannot be
                 // executed here — no language-native body bound to it; an
@@ -1274,23 +1282,15 @@ public actor Peer {
         return trimmed
     }
 
-    // MARK: - Carried signatures (D8)
+    // MARK: - Carried signatures
 
-    /// D8's one exception (rev-11 M1 round): an operation that BINDS an entity — tree:put
-    /// — also binds the verified signatures its envelope's `included` carries over THAT
-    /// entity, each at its §3.5 slot `/{signer peer_id}/system/signature/{hex(target)}`.
-    /// Every other carried signature is the request's view only, and is written nowhere.
-    /// Each bind goes through `Store.bind`'s S-10 slot rule (verify before bind, never
-    /// displace a verified one), resolving the signer through the request's view; the
-    /// envelope's OWN signature never targets the bound entity, so it never qualifies.
-    /// A signer whose key_type has no peer_id here (§7.4) is not bound.
-    func bindCarriedSignatures(over target: [UInt8], included: [HashKey: Entity]) async {
-        for sig in Capability.signaturesTargeting(target, in: included) {
-            guard let signerHash = sig.data.bytesAt("signer"), let sp = included[HashKey(signerHash)],
-                  sp.type == "system/peer", let pid = Capability.peerIDOf(sp) else { continue }
-            await store.bind(path: "/" + pid + "/system/signature/" + Hex.encode(target), sig, view: included)
-        }
-    }
+    // post-0.8.3.30 C DRAFT 2 §2 item 3: "an operation that binds an entity binds the verified
+    // signatures `included` carries over it" is REMOVED, and *carrying persists nothing* holds
+    // without exception — a caller with a fresh key per signature would otherwise choose
+    // unbounded storage here. `bindCarriedSignatures` (D8's one exception, rev-11 M1 round) is
+    // deleted with it. A signature persists only as the effect of a party that needs it later
+    // (§6.5 *Who keeps a signature*): this peer's own grant and seed signatures, and what
+    // `persistAuthority` keeps for a stored grant's chain.
 
     // MARK: - granter-frame resolution (§5.5a)
 

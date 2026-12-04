@@ -222,16 +222,14 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- mis-addressed the signature, so the lookup refused before the verify ran.
   -- PLANT D6d: drop the verifySignature call.
   --
-  -- RE-POINTED 2026-10-07 (post-0.8.3.25 rev 4 S-10): the fixture used to bind the
-  -- forged signature OVER the genuine one, and the store now refuses that bind —
-  -- a slot binds only a signature that verifies, and a verified binding is never
-  -- displaced. So the state this row built is unreachable, and the row asserts the
-  -- two halves that replace it: the forged bind does not displace the genuine
-  -- signature (still 200), and into an EMPTY slot it does not bind either (403
-  -- permission_denied, the missing-signature arm). Plant D6d is now caught by
-  -- SignatureSlotSpec's choke-point plant S1, not here: validateOwnGrant's own
-  -- verify is defence in depth behind the store's.
-  it "(6d) a signature naming grant and local signer with BAD BYTES is never bound: 200 over the genuine, 403 permission_denied alone" $ do
+  -- RE-POINTED 2026-10-25 (post-0.8.3.30 C DRAFT 2 §2 items 1, 5a): the store no
+  -- longer refuses anything at a pointer and nothing there is permanent, so the
+  -- forged signature bound OVER the genuine one REPLACES it, and the handler fails
+  -- closed: 403 permission_denied both over the genuine and alone. (From S-10
+  -- until C, "over" answered 200 because the store refused the forged bind; that
+  -- was the never-displaced rule C deletes.) Plant D6d is caught HERE again:
+  -- validateOwnGrant's own read recipe ('signatureAtPointer') is the only check.
+  it "(6d) a signature naming grant and local signer with BAD BYTES at the pointer: 403 permission_denied over the genuine and alone (C: it replaces, the handler fails closed)" $ do
     h <- newH True
     g <- grantAt h "system/tree"
     let other = signEntity (hOwner h) (makeEntity "primitive/any" (VMap [(VText "x", VUInt 7)]))
@@ -245,12 +243,13 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
                 , (VText "signature", maybe (VBytes "") VBytes (bytesField other "signature"))
                 ]
             )
+    pre <- hitTree h
     bindAt h (sigPathOf g) forged
     over <- hitTree h
     unbindAt h (sigPathOf g)
     bindAt h (sigPathOf g) forged
     alone <- hitTree h
-    (over, alone) `shouldBe` ((200, Nothing), (403, Just "permission_denied"))
+    (pre, over, alone) `shouldBe` ((200, Nothing), (403, Just "permission_denied"), (403, Just "permission_denied"))
 
   -- (7) a valid grant whose expression_path names nothing -> 501, never 404.
   -- PLANT D7: restore 404 expression_not_found.

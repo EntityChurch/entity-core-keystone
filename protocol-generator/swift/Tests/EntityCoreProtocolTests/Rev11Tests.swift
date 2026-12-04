@@ -235,9 +235,11 @@ final class Rev11Tests: XCTestCase {
 
     // MARK: - D8: carriage persists nothing; resolution through the view or refusal
 
-    /// tree:put binds the verified signatures carried over THE ENTITY IT BINDS, and no
-    /// other carried signature. BEFORE: §6.5 ingestion bound both.
-    func testD8PutBindsOnlySignaturesOverItsEntity() async throws {
+    /// post-0.8.3.30 C DRAFT 2 §2 item 3: carrying persists nothing, WITHOUT EXCEPTION — a
+    /// tree:put binds none of the signatures it carries, not even those over the entity it
+    /// binds. BEFORE (rev-11 D8 → 2026-10-25): the carried signature over the bound entity was
+    /// bound at its slot (this row asserted it); BEFORE that, §6.5 ingestion bound both.
+    func testD8PutBindsNoCarriedSignature() async throws {
         let peer = try await Peer(seed: localSeed)
         let (wide, winc) = try rootCap(y)
         let e = try Model.make(type: "primitive/any", fields: [("d8", .text("bound"))])
@@ -248,7 +250,11 @@ final class Rev11Tests: XCTestCase {
                                 path: "public/e", entity: e)
         XCTAssertEqual(res.status, 200, "(got \(res.code ?? ""))")
         let onE = await peer.store.isBound(path: "/" + x.peerID + "/system/signature/" + Hex.encode(e.hash))
-        XCTAssertTrue(onE, "the carried signature over the bound entity is bound at its slot")
+        XCTAssertFalse(onE, "C §2 item 3: the carried signature over the bound entity is NOT bound")
+        let eSig = await peer.store.getByHash(try x.signatureEntity(target: e.hash).hash)
+        XCTAssertNil(eSig, "nor stored")
+        let xPeer = await peer.store.getByHash(x.peerEntity.hash)
+        XCTAssertNil(xPeer, "nor is the carried signer's identity")
         let onF = await peer.store.isBound(path: "/" + x.peerID + "/system/signature/" + Hex.encode(f.hash))
         XCTAssertFalse(onF, "a carried signature over another entity is NOT bound")
         let fSig = await peer.store.getByHash(try x.signatureEntity(target: f.hash).hash)

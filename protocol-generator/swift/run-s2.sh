@@ -28,6 +28,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 558 -> 561 (2026-10-25, M1 DRAFT 5 agreement): SignatureKeepTests + three —
+# testKeepTypesAreNotPublishedAndTheFloorStays54 (decision 3), testPointerComparesNoTypeField
+# (decision 1), testKeepShapelessSignatureIsInvalidParams (decision 2).
+# RAISED 530 -> 558 (2026-10-25, post-0.8.3.30 C DRAFT 5): SignatureKeepTests (11 cases — the
+# `system/signature:keep` §6 rows, the ed25519-strict corpus through Signing.verify, the library
+# measured alone, the byte-level pre-checks, algorithm removed) and PT RR8/RR9; the floor had sat at
+# 530 through DRAFT 2's +15, so it is set to the executed count.
 # UNCHANGED at 506 (2026-10-21, post-0.8.3.29 DRAFT 3 F170): three Post29Draft2Tests changed in
 # place — the §4.7 decoy now signs the proof for itself (signer = its own hash), is planted sorted
 # before and after the honest entity (both asserted seen), and the kept entity must be the floor
@@ -327,7 +334,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-530}"
+FLOOR="${SWIFT_TEST_FLOOR:-561}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

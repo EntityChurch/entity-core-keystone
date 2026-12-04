@@ -308,7 +308,23 @@ run() {
 #   1022 = 2026-10-24, + PT CRS12 (empty effective set under a NEVER_MATCH grant exclude -> true)
 #         and CRS13 (empty/absent targets -> true): check_resource_scope no longer hoists the
 #         unmatchable-grant-exclude test or refuses an empty targets list (§5.2 pseudocode).
-FLOOR="${HS_TEST_FLOOR:-1022}"
+#   1023 = 2026-10-25, post-0.8.3.30 C DRAFT 2 (a signature means what its math says), net
+#         +1: SignatureSlotSpec's 13 S-10 rows, Post29Spec's 4 D-17 rows and PeerIdOfSpec (b)
+#         (the tree:put bind route) RETIRED; + 19 PostCSpec (NW 3 no write rule, CP 3
+#         carrying persists nothing, RR 4 the read recipe at every reader, HP 1, AL 3
+#         algorithm ignored, ST 4 strict Ed25519, UN 1). Re-pointed, not added:
+#         GrantDispatchSpec (6d) (a forged signature over the genuine one now REPLACES it:
+#         200 -> 403 permission_denied).
+#   1043 = 2026-10-25, post-0.8.3.30 C DRAFT 5, +20 PostCSpec: SX 13 (the corpus load, the
+#         eleven ed25519-strict vectors through Sig.ed25519Verify, the measured crypton
+#         diagnostic), AL0 1 (algorithm removed), KP 6 (system/signature:keep). Re-pointed,
+#         not added: RR1 / RR3 / RR4 (a relabel at a pointer is now FOUND: no field is
+#         compared); TypeRegistrySpec's system/signature row is pinned AHEAD of the corpus.
+#   1046 = 2026-10-25, M1 DRAFT 5 agreement, +3 PostCSpec: KP6 (decision 1: an entity of
+#         another type at the pointer whose bytes verify is found; keep leaves it), KP7
+#         (decision 2: a signature lacking signer / target / signature -> invalid_params),
+#         KP8 (decision 3: keep-request / keep-result not published; exactly 54 types).
+FLOOR="${HS_TEST_FLOOR:-1046}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

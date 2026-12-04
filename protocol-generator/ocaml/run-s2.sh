@@ -269,7 +269,25 @@ kat() {
 #  2273 = 2271 + 2 (2026-10-24, PT follow-up: check_resource_scope's hoisted unmatchable
 #         grant-exclude test and empty-targets guard removed, §5.2; test/m1_pt.ml): PT CRS12,
 #         PT CRS13. Plants P-PT-CRS12, P-PT-CRS13 each turned its named row red.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2273}"
+#  2287 = 2273 - 50 + 64 (2026-10-25, core proposal C DRAFT 2): retired test/m1_s10.ml's S10
+#         store and S10w/x/y rows (36) and test/m1_post29.ml D17 (14) -- the write rule and the
+#         carried-signature bind C deletes; added test/m1_c.ml (64). See test/selftest.ml.
+#  2369 = 2287 + 82 (2026-10-25, core proposal C DRAFT 5; test/m1_c5.ml): C5-STRICT 19 (the
+#         11 ed25519-strict vectors through Identity.verify_over + 2 corpus-shape rows + 6
+#         encoding rows the corpus does not isolate), C5-KEEP 11, C5-REPAIR 11, C5-REQ 21 (10 rows at a peer that met the
+#         signer and one that did not + their equality), C5-AUTH 6, C5-SHAPE 9, C5-KEPT 5.
+#         Re-pointed, count unchanged: m1_c C-READ's three relabel rows (now FOUND / valid --
+#         no field is compared at a pointer), m1_c C-ALG's third variant (adds `algorithm`;
+#         the peer no longer emits it), m1_draft7 B1 (the response signature has no
+#         `algorithm`), m1_fold L4 (the tls13 vector frame predates item 7a: compared with the
+#         one member restored). Plants P-C5-SMALL, P-C5-CANON, P-C5-ID, P-C5-KEEPALL,
+#         P-C5-FIELD, P-C5-HELD each turned named rows red.
+#  2378 = 2369 + 9 (2026-10-25, M1 DRAFT 5 agreement; test/m1_c5.ml): C5-REPAIR +4 (an
+#         entity of another type at the pointer verifies -- decision 1, no `type` compared),
+#         C5-SHAPE +3 (signature lacking signer / target / signature -> invalid_params --
+#         decision 2), C5-AUTH +2 (keep-request / keep-result not published, the published
+#         type set exactly 54 -- decision 3).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2378}"
 
 core() {
   local out

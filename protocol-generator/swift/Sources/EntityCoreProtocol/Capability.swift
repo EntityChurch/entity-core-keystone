@@ -1326,12 +1326,22 @@ public enum Capability {
         }
     }
 
-    /// Verify a `system/signature` entity against the signer's `system/peer` entity.
-    public static func verifySignature(_ sig: Entity, by peer: Entity) -> Bool {
-        guard let target = sig.data.bytesAt("target"),
-              let signature = sig.data.bytesAt("signature"),
-              let pubkey = peer.data.bytesAt("public_key") else { return false }
-        return Signing.verify(publicKey: pubkey, message: target, signature: signature)
+    /// Verify signature BYTES over `target` under the key of the EXPECTED signer `peer` (its
+    /// `system/peer`), the verifier dispatched from its `key_type` (§7.3). post-0.8.3.30 C DRAFT 5
+    /// §2 items 2 and 2a: "the fields locate; the math judges" and "the key is the expected
+    /// signer's" — so this takes the hash being ASKED ABOUT and the bytes, and reads no field of
+    /// any signature entity (`target`, `signer` and `algorithm` are outside what the bytes
+    /// cover). A `key_type` this peer does not verify (absent included) verifies nothing. Strict
+    /// (§7.3 item 7) through `Signing.verify`.
+    ///
+    /// BEFORE (DRAFT 2): `verifySignature(_ sig: Entity, by peer: Entity)`, which verified over
+    /// the entity's own `target` field — a field a third party controls. Removed.
+    public static func verifySignatureBytes(_ signature: [UInt8], over target: [UInt8], by peer: Entity) -> Bool {
+        guard let pubkey = peer.data.bytesAt("public_key") else { return false }
+        switch keyTypeCode(peer.data.textAt("key_type")) {
+        case 0x01: return Signing.verify(publicKey: pubkey, message: target, signature: signature)
+        default: return false
+        }
     }
 
     /// §5.2 `signature_verifies(target, signer_id, signer, included)` (0.8.3.29 F159; post-0.8.3.29
@@ -1344,8 +1354,15 @@ public enum Capability {
     /// so a check that SELECTED one candidate (by target, by signer, by position) and then judged
     /// it would let anyone who can add to `included` choose what is judged.
     ///
-    /// `algorithm`, when given, is a further condition ON THE SAME CANDIDATE (its `algorithm`
-    /// member must equal it) — the session proof's `key_type` test (§4.6), never a selector.
+    /// post-0.8.3.30 C DRAFT 5 §2 item 2: in `included` "a reader finds candidates by `target` and
+    /// `signer` and verifies each … over the hash it is asking about under the key of the signer it
+    /// is asking about" — which is what this does (the `target`/`signer` equalities LOCATE; the
+    /// bytes are verified over `target`, the asked hash, under `publicKey`, the expected key).
+    ///
+    /// A candidate's `algorithm` member is never read (`algorithm` is removed from
+    /// `system/signature`, DRAFT 5 item 7a; a leftover member is MUST-ignored; F174). BEFORE: an `algorithm:` parameter made it a further condition on the
+    /// candidate, which the session proof (§4.6 step 2) passed as its `key_type` — a third
+    /// party could rewrite the unsigned field and turn a verifying proof into a refusal.
     ///
     /// The sites (F160 sweep, 2026-10-20): the request's own signature (§5.2 step 2,
     /// `Peer.verifyRequestBody`), every single-sig chain link (`verifyChainDetailed`), each
@@ -1355,13 +1372,12 @@ public enum Capability {
     /// and the interop validator both call). This peer has no writer check (§5.5) and no
     /// `authenticate.grant` acceptance check (an offered grant is recorded, never verified here).
     public static func signatureVerifies(target: [UInt8], signerID: [UInt8], publicKey: [UInt8],
-                                         included: [HashKey: Entity], algorithm: String? = nil) -> Bool {
+                                         included: [HashKey: Entity]) -> Bool {
         included.values.contains { e in
             guard e.type == "system/signature",
                   let t = e.data.bytesAt("target"), t.elementsEqual(target),
                   let s = e.data.bytesAt("signer"), s.elementsEqual(signerID),
                   let sb = e.data.bytesAt("signature") else { return false }
-            if let a = algorithm, e.data.textAt("algorithm") != a { return false }
             return Signing.verify(publicKey: publicKey, message: target, signature: sb)
         }
     }

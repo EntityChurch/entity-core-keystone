@@ -6,8 +6,12 @@
 -- check denies, ingestion does not bind.
 --
 -- The discriminating fixture carries a REAL Ed25519 public key under key_type
--- @"ed448"@: every signature over it still verifies (verification reads only the
--- key), so the only thing that can refuse it is the key_type rule. Each of the six
+-- @"ed448"@. Until post-0.8.3.30 C every signature over it still verified
+-- (verification read only the key), so the only thing that could refuse it was the
+-- key_type rule. SINCE C (2026-10-25) 'verifySignature' dispatches the verifier
+-- from the signer's key_type (§7.3) and an ed448-labelled Ed25519 key verifies
+-- nothing, so the rows below whose refusal can also come from a signature check no
+-- longer isolate the peer_id_of plant at their site — they still assert the Deny. Each of the six
 -- call sites has its own row, so a plant that reverts ONE site to the old
 -- key_type-blind derivation is caught by name, not only the helper plant.
 --
@@ -18,7 +22,6 @@ module PeerIdOfSpec (spec) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Word (Word8)
 import Test.Hspec
@@ -33,9 +36,7 @@ import EntityCore.Capability
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..))
 import qualified EntityCore.Signature as Sig
-import qualified EntityCore.Store as Store
 import PeerHarness
 
 identOf :: Word8 -> Identity
@@ -136,22 +137,6 @@ relaxation kt =
       bundle = inc [cred, grantee, idPeerEntity other, signAs other cred (idPeerEntity other)]
    in scIncl <$> targetMintedPeersRelaxation (idPeerId local) (idPeerId other) 0 (const False) (`lookup` bundle) bundle cred
 
--- | (b) the bind route (D8 of the M1 round: dispatcher ingestion is gone; a carried
--- signature is bound only by a tree:put of the entity it signs). A tree:put of the
--- target carrying a signature by the peer's own KEY, attributed to a system/peer
--- under @kt@: is it bound under /{local}/system/signature/{hex target}?
-ingested :: Text -> IO Bool
-ingested kt = do
-  h <- newH False
-  let signer = peerAs (hOwner h) kt
-      target = makeEntity "primitive/any" (VMap [(VText "rb", VText kt)])
-      sgn = signAs (hOwner h) target signer
-  _ <-
-    callAs h (capFor h [grantOf ["system/tree"] ["put"] ["*", "/*/*"]]) [signer, sgn] "system/tree" "put"
-      (makeEntity "primitive/any" (VMap [(VText "entity", entityToCbor target)]))
-      (Just (treeGetResource ["app/rb-" <> kt] []))
-  isJust <$> Store.getAt (peerStore (hPeer h)) (relPath h ("system/signature/" <> hexOf (entHash target)))
-
 spec :: Spec
 spec = describe "R-b: peer_id_of derives through key_type (§7.4, 0.8.3.1)" $ do
   -- PLANT B1 (every row below): make peerIdOf ignore key_type (derive Ed25519 from
@@ -163,11 +148,9 @@ spec = describe "R-b: peer_id_of derives through key_type (§7.4, 0.8.3.1)" $ do
     (rootChain "ed25519", rootChain "ed448", rootChain "")
       `shouldBe` (Allow, Deny, Deny)
 
-  -- (b) the bind route. PLANT B2: bindCarriedSignatures derives from public_key directly.
-  it "(b) the tree:put bind route binds an ed25519 signer's signature, and does NOT bind an ed448 one" $ do
-    ok25519 <- ingested "ed25519"
-    ok448 <- ingested "ed448"
-    (ok25519, ok448) `shouldBe` (True, False)
+  -- (b) the bind route — RETIRED 2026-10-25 by post-0.8.3.30 C DRAFT 2 §2 item 3:
+  -- tree:put no longer binds the signatures it carries (bindCarriedSignatures is
+  -- deleted), so there is no such call site left to plant (PLANT B2 retired).
 
   -- linkGranterPeer (§5.5a per-link frame). PLANT B5: linkGranterPeer derives
   -- from public_key directly.

@@ -73,6 +73,13 @@ func coreBootstrapSpecs() []bootstrapSpec {
 			{"authenticate", "system/protocol/connect/authenticate", "system/capability/grant"},
 			{"renew", "", "system/capability/grant"}},
 			func(p *Peer) handler { return connectHandler{p} }, nil, nil},
+		// The Signature Handler (proposal C DRAFT 5 §2 item 3c). Registered always: it is
+		// reachable only through a grant naming handler system/signature and operation
+		// keep. It declares NO scope — its store at the pointer is the peer's own write
+		// (§6.8), never a path grant — so it receives no own grant (B-2).
+		{"system/signature", "Signature", []opSpec{
+			{"keep", "system/signature/keep-request", "system/signature/keep-result"}},
+			func(p *Peer) handler { return signatureHandler{p} }, nil, nil},
 	}
 }
 

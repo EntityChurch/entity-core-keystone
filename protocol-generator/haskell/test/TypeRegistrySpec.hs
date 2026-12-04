@@ -100,6 +100,10 @@ aheadOfCorpus =
     ( "system/protocol/execute"
     , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921")
     )
+  , -- post-0.8.3.30 C DRAFT 5 §2 item 7a: `algorithm` removed from the type
+    ( "system/signature"
+    , (Just "a15f82c83279a6a982d236b4c848f62ba5af6e25f2379fa9b769eafd18047024", "7f2fdbed6e49e3fc43fa9081f8305fa9245028d769a5fba629b514d9d262001c")
+    )
   , -- spike/plain §3a: + request (system/hash, optional)
     ( "system/protocol/execute/response"
     , (Just "abb33f5811fef22c2e8baeb96108374c2c38ccef80136814cbe5e004071a4eb5", "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02")

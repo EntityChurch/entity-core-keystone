@@ -380,19 +380,17 @@ let r_d ~check =
     | Some b -> String.mapi (fun i c -> if i = 0 then Char.chr (Char.code c lxor 1) else c) b
     | None -> ""
   in
-  (* S-10 (2026-10-07): no checked bind can put an unverifiable signature at a slot any
-     more -- [Store.bind] silently refused this one, and the row went on passing as a
-     copy of 6c (no signature bound). It is staged with the test-only [Store.bind_raw]
-     (a corrupted slot), and the row now asserts the slot really holds it. *)
+  (* The row asserts the pointer really holds the unverifiable signature (S-10 2026-10-07
+     made it stage with a test-only [Store.bind_raw]; core proposal C DRAFT 2 deletes the
+     store's slot check, so an ordinary [Store.bind] stages it and bind_raw is gone). *)
   let bad =
     Model.make ~typ:"system/signature"
       (Cbor.Map
          [ (Cbor.Text "target", Cbor.Bytes g.Model.hash);
            (Cbor.Text "signer", Cbor.Bytes p.Peer.identity.Identity.identity_hash);
-           (Cbor.Text "algorithm", Cbor.Text "ed25519");
            (Cbor.Text "signature", Cbor.Bytes bad_bytes) ])
   in
-  Store.bind_raw p.Peer.store ~path:(sig_path p g) bad;
+  Store.bind p.Peer.store ~path:(sig_path p g) bad;
   check "R-d row 6b fixture: the slot holds the unverifiable signature"
     (Store.hash_at p.Peer.store ~path:(sig_path p g) = Some bad.Model.hash);
   check "R-d row 6b: signature names the grant and the local signer, bytes do not verify -> 403 permission_denied"
@@ -531,7 +529,6 @@ let sign_as (id : Identity.t) (signer_entity : Model.entity) (target : Model.ent
     (Cbor.Map
        [ (Cbor.Text "target", Cbor.Bytes target.Model.hash);
          (Cbor.Text "signer", Cbor.Bytes signer_entity.Model.hash);
-         (Cbor.Text "algorithm", Cbor.Text "ed25519");
          (Cbor.Text "signature", Cbor.Bytes (Sign.sign ~seed:id.Identity.seed target.Model.hash)) ])
 
 let inc l = List.map (fun (e : Model.entity) -> (e.Model.hash, e)) l
@@ -627,22 +624,20 @@ let r_b ~check =
     (frame (peer_entity_as ~key_type:"ed25519" other) = Some other.Identity.peer_id);
   check "R-b an ed448 granter has no dispatch frame (None -> the request is refused, never the local frame)"
     (frame (peer_entity_as ~key_type:"ed448" other) = None);
-  (* (b) a carried signature under ed448 does not bind. Re-pointed 2026-10-11 (D8:
-     envelope ingestion is deleted; the one remaining bind of a carried signature is a
-     put's own entity's, [Peer.bind_carried_signatures]). PLANT B6: derive Ed25519 there. *)
-  let ingest signer_e =
-    let p = Peer.create ~seed ~open_grants:false () in
+  (* (b) a signer under ed448 has no verifier. Re-pointed 2026-10-25 (core proposal C
+     DRAFT 2 item 3 removes the last bind of a carried signature,
+     [Peer.bind_carried_signatures]; item 7 dispatches the verifier from the signer's
+     key_type): the same bytes, by the same key, verify under an ed25519 system/peer and
+     not under one claiming ed448 -- this peer has no ed448 verifier. Count unchanged.
+     PLANT B6: verify as Ed25519 whatever the key_type. *)
+  let verifies signer_e =
     let target = Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "v", Cbor.Text "rb") ]) in
-    let s = sign_as other signer_e target in
-    Peer.bind_carried_signatures p ~included:(inc [ s; signer_e ]) target;
-    Store.get_at p.Peer.store
-      ~path:("/" ^ other.Identity.peer_id ^ "/system/signature/" ^ Model.hex target.Model.hash)
-    <> None
+    Identity.verify_signature (sign_as other signer_e target) signer_e
   in
-  check "R-b ANTECEDENT: an ed25519 signer's signature is bound under its derived peer_id"
-    (ingest (peer_entity_as ~key_type:"ed25519" other));
-  check "R-b a signer under key_type ed448 is NOT bound (a put's carried signature does not bind)"
-    (not (ingest (peer_entity_as ~key_type:"ed448" other)))
+  check "R-b ANTECEDENT: an ed25519 signer's signature verifies (verifier from key_type)"
+    (verifies (peer_entity_as ~key_type:"ed25519" other));
+  check "R-b a signer under key_type ed448 has no verifier here: the same bytes do not verify"
+    (not (verifies (peer_entity_as ~key_type:"ed448" other)))
 
 (* ══ Second tranche: R-g, R-i, R-k, R-l, R-j, R-h ══════════════════════════════
    Same discipline as above: every refusal row has a positive antecedent through the

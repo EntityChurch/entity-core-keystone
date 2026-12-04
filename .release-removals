@@ -155,3 +155,14 @@ protocol-generator/shared/test-vectors/v0.8.0
 # The second copy of the pins is deleted rather than re-synced — two copies of a pin set
 # is the defect, not the fix. Nothing outside the build image read this file.
 containers/dart-toolchain/prefetch
+
+# ── 2026-10-25 — M1 built to post-0.8.3.30 C DRAFT 2: the signature-slot write rule is withdrawn ──
+#
+# These two files tested the 0.8.3.26 "never displaced" bind and the 0.8.3.30 write rule at a
+# signature slot (`400 signature_path_conflict`). C DRAFT 2 deletes both rules from the
+# specification, so the tests assert behaviour a conforming peer must no longer have. Their
+# replacements are new files beside them (haskell `test/PostCSpec.hs`, swift
+# `SignatureMathTests.swift`); the exported symbols removed with the rule are named in
+# CHANGELOG.md's breaking section.
+protocol-generator/haskell/test/SignatureSlotSpec.hs
+protocol-generator/swift/Tests/EntityCoreProtocolTests/SignatureSlotTests.swift

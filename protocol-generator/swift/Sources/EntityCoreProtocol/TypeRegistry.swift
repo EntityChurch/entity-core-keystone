@@ -155,8 +155,9 @@ public enum TypeRegistry {
             ("public_key", ref("primitive/bytes")),
         ]),
         TypeDef(name: "system/peer-id", ext: "primitive/string"),
+        // post-0.8.3.30 C DRAFT 5 item 7a: `algorithm` REMOVED (BEFORE: a fourth field,
+        // `algorithm: primitive/string`). Ahead of the corpus — TypeRegistryTests.aheadOfCorpus.
         TypeDef(name: "system/signature", fields: [
-            ("algorithm", ref("primitive/string")),
             ("signature", ref("primitive/bytes")),
             ("signer", ref("system/hash")),
             ("target", ref("system/hash")),

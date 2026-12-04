@@ -11,7 +11,7 @@
   from the key's size. (§7.4's skeleton once showed the SHA-256 form — the cohort's
   A-OC-007 / A-SW-008 finding; 0.8.3.21's §7.4 derives in `canonical_hash_type`.)
 
-  `verifySignature` is the §5.5 chain-walk crypto boundary: it calls the opaque
+  `verifiesOver` is the §5.5 chain-walk crypto boundary: it calls the opaque
   FFI `ed25519Verify`, so it is part of the unproven shell, not the pure core.
 -/
 import EntityCore.Model
@@ -33,14 +33,14 @@ def peerIdOfPubkey (publicKey : ByteArray) : String :=
 /-- §7.4's `peer_id_of` (0.8.3.1): the peer_id of a resolved `system/peer`, DERIVED
 from `(public_key, key_type)` and never read from a field. `key_type` maps through
 the SAME table this peer verifies signatures with — `"ed25519"` → `0x01` and nothing
-else (Ed25519 is the only algorithm `verifySignature` runs). Any other `key_type`,
+else (Ed25519 is the only algorithm `verifiesOver` runs). Any other `key_type`,
 ABSENT included, has no peer_id: `none`, which every call site treats as
 unresolvable — a root check denies, ingestion does not bind. "A recovery narrower
 than that table does not fail — it binds a signature at a different path."
 
 Until 2026-10-01 every site called `peerIdOfPubkey` on `public_key` and ignored
 `key_type` (R-b of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13). Do not widen this table
-without widening `verifySignature` in the same change. -/
+without widening `verifiesOver` in the same change. -/
 def peerIdOf (peer : Entity) : Option String :=
   match textField peer "key_type", bytesField peer "public_key" with
   | some "ed25519", some pk => some (peerIdOfPubkey pk)
@@ -96,14 +96,27 @@ def peerEntityOfPubkey (publicKey : ByteArray) : Entity :=
   Model.make "system/peer"
     (.map [(.text "public_key", .bytes publicKey), (.text "key_type", .text "ed25519")])
 
-/-- Verify a `system/signature` entity against the signer's `system/peer` entity:
-read the signer's `public_key`, verify the 64-byte `signature` over the 33-byte
-`target` content_hash. The §5.2 signer-hash check is the caller's responsibility.
+/-- **THE ONE VERIFICATION ENTRY POINT** of this peer: did the holder of `signer`'s key sign
+the 33-byte content hash `h`? The verifier is DISPATCHED FROM THE SIGNER'S `key_type` (§7.3)
+— `"ed25519"` is the one this peer runs; any other `key_type`, absent included, verifies
+nothing (this peer verifies no Ed448). It reads the 64-byte `signature` member of `sig` and
+verifies it over `h` — the hash the CALLER is asking about, never `sig`'s own `target` field
+— under the key of `signer`, the identity the caller EXPECTS (post-0.8.3.30 C DRAFT 5 §2
+items 2 and 2a): the EXECUTE's author, a capability's granter, the local peer. Never a key
+the signature entity names or carries. **No field of `sig` is compared** — `target`,
+`signer` and its type are outside the signed bytes, so anyone holding the entity can rewrite
+them; the fields locate (callers find candidates by them), the math judges.
+
+**Strict verification, exact set `[MUST]` (§7.3, C DRAFT 5 §2 item 7; F175, F181).**
+`ed25519Verify` is the codec C-ABI's `ec_ed25519_verify` (`libentitycore_codec`); this peer
+adds NO pre-check of its own — strictness (refuse `S ≥ L`, a non-canonical `A` or `R`, a
+small-order `A` or `R`, a failed cofactorless equation; accept everything else) is the
+codec's contract (C-ABI §3.7). Measured per vector against the shared
+`ed25519-strict` corpus by the selftest's `PC7` rows, not assumed.
 Calls the opaque FFI verifier → this is the trust boundary, never the pure core. -/
-def verifySignature (signature signerPeer : Entity) : Bool :=
-  match bytesField signature "target", bytesField signature "signature",
-        bytesField signerPeer "public_key" with
-  | some target, some sigBytes, some pub => EntityCore.Crypto.ed25519Verify pub target sigBytes
+def verifiesOver (sig : Entity) (h : ByteArray) (signer : Entity) : Bool :=
+  match textField signer "key_type", bytesField sig "signature", bytesField signer "public_key" with
+  | some "ed25519", some sigBytes, some pub => EntityCore.Crypto.ed25519Verify pub h sigBytes
   | _, _, _ => false
 
 /-- The local peer's own identity (a fresh Ed25519 keypair minted at boot). The
@@ -140,13 +153,14 @@ def ofSeed (seed : ByteArray) : Self :=
     peerEntity := pe, identityHash := pe.hash }
 
 /-- Sign an entity the PROTOCOL way: over its 33-byte content_hash (§7.3), and
-build the `system/signature` entity (§3.5). Deterministic Ed25519, so pure. -/
+build the `system/signature` entity (§3.5) — `{target, signer, signature}`. Deterministic
+Ed25519, so pure. **No `algorithm` member** (post-0.8.3.30 C DRAFT 5 §2 item 7a: the field is
+removed from `system/signature`; a received one is ignored under MUST-ignore). -/
 def signEntity (self : Self) (target : Entity) : Entity :=
   let sigBytes := EntityCore.Crypto.ed25519Sign self.priv target.hash
   Model.make "system/signature"
     (.map [(.text "target", .bytes target.hash),
            (.text "signer", .bytes self.identityHash),
-           (.text "algorithm", .text "ed25519"),
            (.text "signature", .bytes sigBytes)])
 
 end EntityCore.Identity

@@ -307,7 +307,7 @@ final class AmendDraft2Tests: XCTestCase {
         func forged(_ exec: BuiltEntity, by signer: Identity, _ fill: UInt8) throws -> BuiltEntity {
             try Model.make(type: "system/signature", fields: [
                 ("target", .bytes(exec.hash)), ("signer", .bytes(signer.identityHash)),
-                ("algorithm", .text("ed25519")), ("signature", .bytes([UInt8](repeating: fill, count: 64)))])
+                ("signature", .bytes([UInt8](repeating: fill, count: 64)))])
         }
         for i in 0..<16 {
             let fill = UInt8(i * 16 + 1)

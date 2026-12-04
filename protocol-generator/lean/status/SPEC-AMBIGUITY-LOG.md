@@ -334,3 +334,86 @@ test and finds nothing (`404 not_found`); a write is storage and is `400 invalid
 candidate's `session_post29_f164_first_segment_not_tested` passes with this and failed without it.
 Wants the text to say whether a handler READ of such a path is `404` or `400`.
 
+
+## post-`0.8.3.30` C DRAFT 2 — *a signature means what its math says*, built 2026-10-25
+
+Built: the store's signature-slot predicate, held slot, reclaim and never-displaced rule are
+deleted (`Store.bindCore`); tree:put's `400 signature_path_conflict` arm and its carried-signature
+bind are deleted (`Peer.treePut`; `bindCarriedSignatures` gone); §3.5's read recipe is one
+predicate (`Identity.isSignatureBy`: target, signer = the signer entity's hash, math) behind one
+pointer reader (`Peer.signatureFoundAt`), used by the §6.8 grant check and — new — the §6.9a seed
+reader, which until now verified bytes only; `persistAuthority` checks target, the link's granter
+and the math before it stores; `verifySignature` dispatches from `key_type` and reads no
+`algorithm`. Gated by `pcCases` and PT RR1–RR8.
+
+### A-LEAN-C-1 — §2 item 3a's "until it replaces or unregisters what they sign" beside item 5's "`unregister` removes no signature" → **NOTE (no degree of freedom here)**
+3a reads as a lower bound on how long the peer keeps its own grant signature, so keeping it after
+`unregister` (item 5) satisfies both. Logged because a reader can take 3a as permission — or an
+instruction — to remove the signature on unregister, which item 5 forbids. This peer removes none.
+
+### A-LEAN-C-2 — two of the peer's own grants can be ONE entity, so a write at one pointer replaces both → **NOTE (fixture-only here)**
+§2 item 5a: a party with write at the peer's `system/signature/` can replace a grant's signature and
+the handler then fails closed. An empty-scope self-grant (`grants: []`, local granter and grantee, no
+`expires_at`/`minted_under`) minted in the same millisecond as the tree's own `[]` grant is the same
+entity, at the same pointer, so replacing one fails both handlers. In this peer it arises only in a
+test fixture (B-2 gives the built-ins that declare no scope no grant; a `register` over the wire
+carries `minted_under`), and was measured there. The text is consistent with it; logged so the
+"no two built-in grants are identical" property is not assumed to hold for internally minted
+grants in general.
+
+### A-LEAN-C-3 — strict verification is the linked codec's, not this peer's code → **NOTE**
+§7.3's strict rule (`S ≥ L` refused) is met by the C-ABI codec this peer links
+(`entity-core-codec-ffi-rust`: `ed25519-dalek` 2.2.0 `VerifyingKey::verify`, without the
+`legacy_compatibility` feature, so the scalar must be canonical). Measured by PCv1 at the FFI and
+PCv2/PCv3/PT RR8 end to end. A peer linking a different codec implementation inherits ITS
+strictness: the C-ABI contract (`ffi-generator/c-abi/spec/ENTITY-CODEC-C-ABI-V1.md`) says nothing
+about it (no "strict", "5.1.7" or `S < L` in `ffi-generator/c-abi/spec/`, grep 2026-10-25), so the
+contract is where a strictness clause would bind every codec implementation — outside this peer,
+and routed to the lead rather than edited here.
+
+
+## post-`0.8.3.30` C DRAFT 5 — *the fields locate, the math judges*, built 2026-10-25
+
+Built: the pointer reader compares no field (`Peer.signatureFoundAt` → `Identity.verifiesOver`,
+the ONE verification entry point: the signer's `key_type` dispatches, the `signature` bytes are
+verified over the hash the caller asks about under the key of the identity the caller expects);
+`included` readers locate by `target` and `signer` and verify the same way (`signatureVerifies`,
+`persistAuthority`); `algorithm` is gone from `signEntity` and from the `system/signature` type;
+`system/signature:keep` is installed at bootstrap (`Peer.signatureHandler`, `keepAdmit`). Gated
+by `c5Cases` (PC7 strict corpus, PC7a, PCk) and the re-pointed PCr / PCg / PT RR / R-d 6f rows.
+A-LEAN-C-3 above is superseded by C-ABI §3.7's exact set: PC7 measures the codec per vector.
+
+### A-LEAN-C5-1 — does "no field of the entity is compared" at a pointer include the entity's TYPE? → **OPEN (built: no)**
+§2 item 2: *"get the entity at the path, and verify its `signature` bytes over H under B's key …
+At a pointer no field of the entity is compared."* The type is not a data field, and the text
+names none to check. Built literally: an entity of any type at B's pointer whose `signature`
+member verifies over H under B's key is found (PCr6, PT RR2). Only B's key makes those bytes,
+so it is B's statement over H either way; but a peer that keeps a `typ == "system/signature"`
+filter at the pointer answers *not found* for it, and the two would split on bytes a third
+party with write at the pointer can place. Wants the text to say whether the type is checked.
+
+### A-LEAN-C5-2 — `keep`'s refusals are unordered → **PROVISIONAL (built: request-only first)**
+§2 item 3c names `400 invalid_params` (implicitly), `400 signature_unverified` and `404
+target_not_held` without ordering them. Built in the order keystone has asked arch to rule:
+shape (`invalid_params`) → identity is the signer's (exactly `{public_key, key_type}` on the raw
+map, content_hash = `signer`) → key_type verifiable → bytes verify → target held. A genuine
+signature over an unheld target with a wrong identity is `400` here; the reverse order gives `404`.
+
+### A-LEAN-C5-3 — `keep`, a key_type the peer cannot verify: `signature_unverified` vs §1.5's `unsupported_key_type` → **PROVISIONAL (built: the text's code)**
+Item 3c says `400 signature_unverified`; §1.5 elsewhere answers an unsupported key type `400
+unsupported_key_type`. Built the text's code (comment in `keepAdmit`); keystone has filed it.
+
+### A-LEAN-C5-4 — `keep`'s params type, and missing members inside `signature` → **NOTE**
+The text gives the params type (`system/signature/keep-request`) but not what a params entity of
+another type, or a `signature` map missing `signer` / `target` / `signature`, is answered. Built:
+a params entity of another type is `400 invalid_params` (it is not the keep-request shape); **a
+`signature` map missing a member is also `400 invalid_params`** (D2 below; `keepAdmit` step a,
+pinned by PCk3's three signature-lacking rows at a met and an unmet peer). *Until 2026-10-25 this
+entry read: "a `signature` map missing a member flows on — no `signer` cannot name the identity,
+no `target` or no bytes cannot verify — so `400 signature_unverified`" — the one M1 peer that
+answered so.* The keep-request / keep-result TYPES are not added to this peer's published §9.5
+floor (still 54; pinned by PCk0). At a pointer the entity's `type` is not compared
+(`signatureFoundAt`, and keep's already-verifies test, read only the `signature` bytes; pinned by
+PCk2's other-typed-entity rows).
+
+**M1 cohort agreement (2026-10-25).** The five M1 peers (go, haskell, ocaml, lean, swift) were built to DRAFT 5 independently and diverged on three readings the text does not settle explicitly; they now agree, each pinned by a unit test in every peer: **(D1)** at an invariant pointer the entity's `type` is a field and is not compared — an entity at `/{B}/system/signature/{hex(H)}` is B's signature over H iff its `signature` bytes verify over H under B's key, whatever its `type` (finding candidates in `included` still filters on type/target/signer); **(D2)** a keep whose `signature` member is not a map, or lacks any of `signer`, `target`, `signature` (bytes), is the input_type's shape failing → `400 invalid_params` (step a), never `signature_unverified`; **(D3)** `system/signature/keep-request` / `keep-result` are NOT published in the peer's type set — the §9.5 floor stays exactly 54 (the proposal does not amend §9.5). These are agreed readings, not text; a ruling from arch supersedes them.

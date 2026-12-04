@@ -94,23 +94,42 @@ let of_seed (seed : string) : t =
     identity_hash = peer_entity.hash }
 
 (* Sign an entity's content_hash; produce the system/signature entity (§3.5):
-   target = signed entity hash, signer = our identity hash. *)
+   target = signed entity hash, signer = our identity hash. No `algorithm` member: core
+   proposal C DRAFT 5 item 7a removes the field from system/signature ("Never emit it");
+   until then this emitted "algorithm": "ed25519". *)
 let sign_entity (t : t) (target : Model.entity) : Model.entity =
   let sig_bytes = Sign.sign ~seed:t.seed target.hash in
   Model.make ~typ:"system/signature"
     (Cbor.Map
        [ (Cbor.Text "target", Cbor.Bytes target.hash);
          (Cbor.Text "signer", Cbor.Bytes t.identity_hash);
-         (Cbor.Text "algorithm", Cbor.Text "ed25519");
          (Cbor.Text "signature", Cbor.Bytes sig_bytes) ])
 
-(* Verify a system/signature entity against the signer's system/peer entity.
-   Reads public_key from the peer entity; the §5.2 signer-hash check is the
-   caller's responsibility. *)
-let verify_signature (signature : Model.entity) (signer_peer : Model.entity) : bool =
-  match Model.bytes_field signature "target",
+(* [verify_over ~target signature signer_peer] is §3.5's test (core proposal C DRAFT 5
+   items 2 / 2a / 7): the `signature` BYTES of [signature] verify over [target] -- the hash
+   the caller is ASKING about, never the entity's own `target` field -- under the key of
+   [signer_peer], the identity the caller EXPECTS (never one the signature names or
+   carries), the verifier dispatched from that identity's `key_type` (§7.3). "The fields
+   locate; the math judges": no field of [signature] is compared here -- not `target`, not
+   `signer`, and not `algorithm`, which the type no longer has and which a received entity
+   that still carries it has ignored under MUST-ignore.
+
+   The verifier table is the one [key_type_code] uses: "ed25519" -> [Sign.verify], strict
+   (RFC 8032 §5.1.7 with exactly C item 7's refusals -- see src/sign.ml). Every other
+   key_type, an absent one included, has no verifier and fails closed. This peer does NOT
+   verify Ed448 (mirage-crypto-ec has none; A-OC-002). Every verification of a signature
+   the protocol defines in this peer reaches the primitive through here. *)
+let verify_over ~(target : string) (signature : Model.entity) (signer_peer : Model.entity) : bool =
+  match Model.text_field signer_peer "key_type",
         Model.bytes_field signature "signature",
         Model.bytes_field signer_peer "public_key" with
-  | Some target, Some sig_bytes, Some pub ->
-      Sign.verify ~pub ~signature:sig_bytes ~msg:target
+  | Some "ed25519", Some sig_bytes, Some pub -> Sign.verify ~pub ~signature:sig_bytes ~msg:target
   | _ -> false
+
+(* [verify_signature signature signer_peer]: [verify_over] at the signature's own `target`
+   field -- for a caller that has already located the candidate by that field (a test, a
+   fixture). A reader asking "did B sign H" calls [verify_over ~target:H]. *)
+let verify_signature (signature : Model.entity) (signer_peer : Model.entity) : bool =
+  match Model.bytes_field signature "target" with
+  | Some target -> verify_over ~target signature signer_peer
+  | None -> false

@@ -32,7 +32,7 @@ final class PeerIDOfTests: XCTestCase {
     func sign(_ key: Identity, _ target: [UInt8], as signer: BuiltEntity) throws -> BuiltEntity {
         try Model.make(type: "system/signature", fields: [
             ("target", .bytes(target)), ("signer", .bytes(signer.hash)),
-            ("algorithm", .text("ed25519")), ("signature", .bytes(try key.sign(contentHash: target))),
+            ("signature", .bytes(try key.sign(contentHash: target))),
         ])
     }
 
@@ -120,25 +120,30 @@ final class PeerIDOfTests: XCTestCase {
         XCTAssertNotEqual(try quorum(peerEntity(local.publicKey, "ed448")), .allow)
     }
 
-    // (b) a carried signature binds under its signer's peer_id; antecedent first.
+    // (b) a signature a handler keeps for later (§6.5's surviving bullet, `persistAuthority`) is
+    // stored under its signer's peer_id; antecedent first. post-0.8.3.30 C DRAFT 2 §2 item 3:
+    // carrying persists nothing, so the one path that stores a received signature is the
+    // handler that stores authority for later. BEFORE (rev-11 D8 → 2026-10-25): driven through
+    // `bindCarriedSignatures` (tree:put's carried-signature binding, deleted).
     func ingest(_ keyType: String, key: Identity) async throws -> Bool {
         let peer = try await Peer(seed: seed)
         let signer = peerEntity(key.publicKey, keyType)
-        let target = try Model.make(type: "primitive/any", fields: [("rb", .text(keyType))])
-        let sig = try sign(key, target.hash, as: signer)
-        // D8 (rev-11 M1 round): the one binding path for a carried signature is a tree:put
-        // binding the entity the signature is over (envelope ingestion is deleted).
-        await peer.bindCarriedSignatures(over: target.hash,
-                                         included: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity])
-        return await peer.store.isBound(path: "/" + key.peerID + "/system/signature/" + Hex.encode(target.hash))
+        let link = try Model.make(type: "system/capability/token", fields: [
+            ("granter", .bytes(signer.hash)), ("grantee", .bytes(local.identityHash)),
+            ("grants", .array([])), ("created_at", .uint(1)),
+        ])
+        let sig = try sign(key, link.hash, as: signer)
+        await peer.persistAuthority(link.entity, view: [HashKey(signer.hash): signer.entity, HashKey(sig.hash): sig.entity])
+        return await peer.store.isBound(path: "/" + key.peerID + "/system/signature/" + Hex.encode(link.hash))
     }
 
-    // PLANT: `bindCarriedSignatures` derives the slot's peer_id from public_key alone.
+    // PLANT: `Store.signaturePointer` derives the pointer's peer_id from public_key alone.
     func testUnsupportedKeyTypeSignerIsNotBound() async throws {
         let bound25519 = try await ingest("ed25519", key: foreign)
-        XCTAssertTrue(bound25519, "ANTECEDENT: an ed25519 signer's signature is bound under its peer_id")
+        XCTAssertTrue(bound25519, "ANTECEDENT: an ed25519 signer's signature is kept under its peer_id")
         let bound448 = try await ingest("ed448", key: foreign)
-        XCTAssertFalse(bound448, "an ed448 signer's signature was bound — ingestion must not bind a signer with no peer_id")
+        XCTAssertFalse(bound448, "an ed448 signer's signature was kept — a signer with no peer_id here has no pointer")
+        XCTAssertNil(Store.signaturePointer(signer: peerEntity(foreign.publicKey, "ed448").entity, target: [0x00, 0x01]))
     }
 
     // §1.4's grantee clause: a target-minted credential relaxes Dimension 4 only when its

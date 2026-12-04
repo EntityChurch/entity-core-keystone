@@ -384,3 +384,47 @@ is `400 signature_path_conflict`). Choices the text did not make:
 6. **C-5.** Both readers (`session.Conn.Read`, `PlainConn.Read`) are frame streams over `DATA`
    bodies and already reassembled; `TestPost29C5FrameSpansDataMessages` pins a frame written as
    3-byte `DATA` messages and an empty one.
+
+## A-GO-013: proposal C DRAFT 5 (post-0.8.3.30, a signature means what its math says) — built, and what the text still leaves
+
+Built from `PROPOSAL-POST-0.8.3.30-C-A-SIGNATURE-MEANS-WHAT-ITS-MATH-SAYS-AND-THE-INVARIANT-POINTER-IS-WHERE-YOU-LOOK`
+(entity-core-protocol `origin/dev`, DRAFT 5) over the DRAFT 2 build.
+
+1. **`keep`'s refusal order is not stated.** §2 item 3c lists `400 invalid_params` (implicitly),
+   `400 signature_unverified` (three causes) and `404 target_not_held` without an order. **Built
+   (PROVISIONAL, keystone has asked arch to rule):** request-only checks first — shape → identity
+   (exact two members on the raw map, then `content_hash == signer`) → key type → strict
+   verification → held → store. A request that fails two of them answers the earlier.
+2. **`keep` with a key type the peer cannot verify.** The text answers `400 signature_unverified`;
+   §1.5 answers an unsupported key type `400 unsupported_key_type`. **Built:** the text's code,
+   marked provisional in `signature_handler.go` (keystone has filed the conflict).
+3. **What `keep` stores when the received signature carries a leftover member** (e.g.
+   `algorithm`). Item 7a decodes it under MUST-ignore; item 3c says "stores the entity". **Built:**
+   the received `system/signature` DATA map is stored verbatim, so a leftover member is kept in the
+   stored entity (its content hash differs from a peer that re-encodes from a struct without it).
+   Nothing reads the member, and both copies verify; a `get` at the pointer returns the bytes
+   received.
+4. **The params entity's `type`.** "Not decodable as the keep-request shape" is judged on the
+   DATA (members and their CBOR kinds); the params entity's declared `type` is not compared with
+   `system/signature/keep-request`, as no other handler in this peer compares it.
+5. **At a pointer, is the entity's own `type` a field?** Item 2 says no field is compared.
+   **Built (D1 below): yes, it is a field, and it is not compared** — `verifiedAt` reads only the
+   `signature` bytes (`TestCPointerComparesNoTypeField`). *Until 2026-10-25 this entry read: "This
+   peer still requires the bound entity to be a `system/signature` … an entity of another type at
+   a pointer is 'not found here'" — the one M1 peer that did.*
+6. **The non-canonical-encoding refusals are not separately observable through a signature.**
+   `x = 0` occurs only at `y = ±1`, both small-order, and a large-order key with a `y + p` encoding
+   cannot sign (its discrete log is unknown); the corpus's `noncanonical_A` / `noncanonical_R`
+   vectors are refused by the small-order rule as well. Both refusals are built and pinned at the
+   decoder (`TestStrictNonCanonicalEncodingRefused`); not a text gap.
+7. **The keep types are outside the §9.5 floor.** The proposal defines
+   `system/signature/keep-request` / `keep-result` in §6.2 and does not amend §9.5. **Built (D3
+   below): not published** — the published type set is exactly the 54 (`TestCKeepInstalled`);
+   keep's interface still names them as input/output types. *Until 2026-10-25 this entry read:
+   "this peer publishes them beside the 54-type floor (not counted in it)" via
+   `signatureHandlerTypeDefs()`, now deleted — the one M1 peer that did.*
+8. **A `signature` member that is not a map or lacks `signer` / `target` / `signature`.** Built
+   (D2 below, unchanged behaviour, now pinned by `TestCKeepSignatureShapeIsInvalidParams`):
+   `400 invalid_params`.
+
+**M1 cohort agreement (2026-10-25).** The five M1 peers (go, haskell, ocaml, lean, swift) were built to DRAFT 5 independently and diverged on three readings the text does not settle explicitly; they now agree, each pinned by a unit test in every peer: **(D1)** at an invariant pointer the entity's `type` is a field and is not compared — an entity at `/{B}/system/signature/{hex(H)}` is B's signature over H iff its `signature` bytes verify over H under B's key, whatever its `type` (finding candidates in `included` still filters on type/target/signer); **(D2)** a keep whose `signature` member is not a map, or lacks any of `signer`, `target`, `signature` (bytes), is the input_type's shape failing → `400 invalid_params` (step a), never `signature_unverified`; **(D3)** `system/signature/keep-request` / `keep-result` are NOT published in the peer's type set — the §9.5 floor stays exactly 54 (the proposal does not amend §9.5). These are agreed readings, not text; a ruling from arch supersedes them.

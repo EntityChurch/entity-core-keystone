@@ -376,7 +376,7 @@ let part_b ~check =
   check "PB ANTECEDENT: system/capability declares a grant scope and holds its grant"
     (Store.get_at p.Peer.store ~path:(gp "system/capability") <> None);
   (* a present grant failing a check: another entity bound at the grant's path *)
-  Store.bind_raw p.Peer.store ~path:(gp "system/capability") (Model.make ~typ:"system/capability/token" (Cbor.Map []));
+  Store.bind p.Peer.store ~path:(gp "system/capability") (Model.make ~typ:"system/capability/token" (Cbor.Map []));
   row ~check "PB a compiled handler with a grant scope whose grant is present and invalid -> 403 permission_denied"
     (at "system/capability" "request") "403 permission_denied";
   Store.unbind p.Peer.store ~path:(gp "system/capability");

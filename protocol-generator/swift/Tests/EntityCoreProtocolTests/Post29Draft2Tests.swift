@@ -12,7 +12,7 @@
 //   D-15          `entity://{p}/x` is `/{p}/x` at admission and at the handler
 //   D-16          path_rules_hold: U+0000–U+001F, U+007F, `//` refused — admission, write, dispatch
 //   F164          admission does not test the first segment
-//   D-17          (SignatureSlotTests: 400 signature_path_conflict, binds nowhere)
+//   D-17          RETIRED by post-0.8.3.30 C DRAFT 2 (no write rule at a pointer; SignatureSlotTests)
 //
 // ORDER. `included` is a Swift Dictionary, whose iteration order is per-process-seeded and
 // differs with the key set. A first-match lookup therefore passes or fails BY ORDER, so every
@@ -49,7 +49,6 @@ final class Post29Draft2Tests: XCTestCase {
     func junkSig(_ target: [UInt8], by signer: Identity) throws -> BuiltEntity {
         try Model.make(type: "system/signature", fields: [
             ("target", .bytes(target)), ("signer", .bytes(signer.identityHash)),
-            ("algorithm", .text("ed25519")),
             ("signature", .bytes((0..<64).map { _ in UInt8.random(in: 0...255) })),
         ])
     }
@@ -284,7 +283,7 @@ final class Post29Draft2Tests: XCTestCase {
     static func sigNaming(_ signerEntity: BuiltEntity, over target: [UInt8], key: Identity) throws -> BuiltEntity {
         try Model.make(type: "system/signature", fields: [
             ("target", .bytes(target)), ("signer", .bytes(signerEntity.hash)),
-            ("algorithm", .text("ed25519")), ("signature", .bytes(try key.sign(contentHash: target))),
+            ("signature", .bytes(try key.sign(contentHash: target))),
         ])
     }
 
@@ -323,7 +322,7 @@ final class Post29Draft2Tests: XCTestCase {
         } else if let (signerEntity, key) = signer {
             inc.append(try Model.make(type: "system/signature", fields: [
                 ("target", .bytes(proof.hash)), ("signer", .bytes(signerEntity.hash)),
-                ("algorithm", .text("ed25519")), ("signature", .bytes(try key.sign(contentHash: proof.hash))),
+                ("signature", .bytes(try key.sign(contentHash: proof.hash))),
             ]))
             if !signerEntity.hash.elementsEqual((peerEntity ?? responder.peerEntity).hash) { inc.append(signerEntity) }
         } else {

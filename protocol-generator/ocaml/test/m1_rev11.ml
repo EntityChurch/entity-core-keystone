@@ -191,7 +191,10 @@ let d8 ~check =
   check "D8 the carried signature is NOT bound at X's slot" (Store.hash_at p.Peer.store ~path:xslot = None);
   check "D8 ... nor in the content store" (Store.get_by_hash p.Peer.store tsig.Model.hash = None);
   check "D8 ... and X's carried system/peer is not in the content store" (Store.get_by_hash p.Peer.store (h x) = None);
-  (* tree:put binds the verified signatures its `included` carries over THAT entity only. *)
+  (* Core proposal C DRAFT 2 item 3 (2026-10-25): tree:put binds NO carried signature, not
+     even a verified one over its own entity -- "carrying persists nothing" holds without
+     exception. Re-pointed from "the put binds the carried, verified signature over E at
+     X's slot" (the removed bullet), count unchanged. *)
   let e = Model.make ~typ:"test/r11-put" (Cbor.Map [ u64 "n" 2L ]) in
   let esig_x = Identity.sign_entity x e in
   let other = Model.make ~typ:"test/r11-target" (Cbor.Map [ u64 "n" 3L ]) in
@@ -199,8 +202,9 @@ let d8 ~check =
   row ~check "D8 ANTECEDENT: C puts E carrying X's signature over E and X's signature over ANOTHER entity -> 200"
     (wire p cc ~by:c ~uri:"system/tree" ~op:"put" ~params:(put_params e) ~target:"app/r11/e" ~cap_h:own.Model.hash
        [ own; owns; l.Identity.peer_entity; esig_x; osig; x.Identity.peer_entity ]) ok200;
-  check "D8 the put binds the carried, verified signature over E at X's slot"
-    (Store.hash_at p.Peer.store ~path:("/" ^ x.Identity.peer_id ^ "/system/signature/" ^ Model.hex e.Model.hash) = Some esig_x.Model.hash);
+  check "D8 the put binds NOT EVEN the carried, verified signature over E at X's slot (C item 3)"
+    (Store.hash_at p.Peer.store ~path:("/" ^ x.Identity.peer_id ^ "/system/signature/" ^ Model.hex e.Model.hash) = None
+     && Store.get_by_hash p.Peer.store esig_x.Model.hash = None);
   check "D8 ... and NOT the one over the other entity"
     (Store.hash_at p.Peer.store ~path:("/" ^ x.Identity.peer_id ^ "/system/signature/" ^ Model.hex other.Model.hash) = None);
   let junk = Model.make ~typ:"system/signature"
@@ -208,14 +212,15 @@ let d8 ~check =
   let e2 = Model.make ~typ:"test/r11-put" (Cbor.Map [ u64 "n" 4L ]) in
   ignore (wire p cc ~by:c ~uri:"system/tree" ~op:"put" ~params:(put_params e2) ~target:"app/r11/e2" ~cap_h:own.Model.hash
             [ own; owns; l.Identity.peer_entity; junk ]);
-  check "D8 a junk signature carried by a put is not bound (verify-before-bind)"
+  check "D8 a junk signature carried by a put is not bound (carrying persists nothing)"
     (Store.hash_at p.Peer.store ~path:("/" ^ c.Identity.peer_id ^ "/system/signature/" ^ Model.hex e2.Model.hash) = None);
   (* THE FALLBACK TEST. A chain whose granter X was carried once must not verify later from
      the store: request 2 omits X's system/peer, and the granter resolves nowhere in its
      view. A reader that finds X in the store (or frames the link at the local peer) would
      serve it. *)
-  (* (A granter other than X: X's system/peer became durable above, legitimately -- the
-     put bound X's signature over E, and S-10 keeps a bound signature's signer beside it.) *)
+  (* (A granter other than X: until core proposal C the put above bound X's signature over E
+     and kept X's system/peer beside it; C persists nothing, but GX keeps the row independent
+     of that history.) *)
   let gx = Identity.of_seed (String.make 32 '\x9f') in
   let root, rs = tok l (h gx) in
   let leaf, ls = tok ~parent:root gx (h c) in

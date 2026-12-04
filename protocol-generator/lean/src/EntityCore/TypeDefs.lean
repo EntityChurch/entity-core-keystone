@@ -23,7 +23,11 @@ revoked_at}` again — the marker's `expires_at` is withdrawn (rev 13 §0.4) —
 the shared corpus's `959ece…`. `system/capability/policy-entry` gains revision 14 S-15's
 optional `expires_at` (`primitive/uint`) and `parent` (`system/hash`) beside landed
 `{peer_pattern, grants, ttl_ms?, notes?}` — THIS PEER'S RENDER of a shape no shared corpus
-carries yet (selftest `r14Cases` pins its hash; the corpus's landed render is `35b8798e…`). -/
+carries yet (selftest `r14Cases` pins its hash; the corpus's landed render is `35b8798e…`).
+
+Post-0.8.3.30 C DRAFT 5 §2 item 7a (2026-10-25): `system/signature` loses its `algorithm`
+field — `{signature, signer, target}`. THIS PEER'S RENDER of a shape the pinned oracle does
+not carry yet, so its type hash moved and the oracle's type check reports it until re-pin. -/
 def coreTypes : List (String × Value) := [
 
   ("primitive/any", .map [(.text "name", .text "primitive/any")]),
@@ -42,7 +46,7 @@ def coreTypes : List (String × Value) := [
   ("system/hash", .map [(.text "name", .text "system/hash"), (.text "fields", .map [(.text "digest", .map [(.text "type_ref", .text "primitive/bytes")]), (.text "format_code", .map [(.text "type_ref", .text "primitive/uint"), (.text "byte_size", .uint 1)])]), (.text "extends", .text "primitive/bytes"), (.text "layout", .array [.text "format_code", .text "digest"])]),
   ("system/peer", .map [(.text "name", .text "system/peer"), (.text "fields", .map [(.text "key_type", .map [(.text "type_ref", .text "primitive/string")]), (.text "peer_id", .map [(.text "type_ref", .text "system/peer-id")]), (.text "public_key", .map [(.text "type_ref", .text "primitive/bytes")])])]),
   ("system/peer-id", .map [(.text "name", .text "system/peer-id"), (.text "extends", .text "primitive/string")]),
-  ("system/signature", .map [(.text "name", .text "system/signature"), (.text "fields", .map [(.text "algorithm", .map [(.text "type_ref", .text "primitive/string")]), (.text "signature", .map [(.text "type_ref", .text "primitive/bytes")]), (.text "signer", .map [(.text "type_ref", .text "system/hash")]), (.text "target", .map [(.text "type_ref", .text "system/hash")])])]),
+  ("system/signature", .map [(.text "name", .text "system/signature"), (.text "fields", .map [(.text "signature", .map [(.text "type_ref", .text "primitive/bytes")]), (.text "signer", .map [(.text "type_ref", .text "system/hash")]), (.text "target", .map [(.text "type_ref", .text "system/hash")])])]),
   -- ENTITY-NATIVE-TYPE-SYSTEM 4.7 (core 0.8.3.26): the connect types — `authenticate`,
   -- `hello` and `session-proof` as declared there. THIS PEER'S RENDER of 4.7; no shared corpus carries these
   -- hashes yet (selftest `s6Cases` pins them), and they are diffed against the oracle's at

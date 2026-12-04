@@ -273,17 +273,19 @@ func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor
 // ── §6.9a seed policy (authenticate-time grant derivation) ──────────────────
 
 // seedEntryGrants returns the raw grants list from a seed-policy entry, handling
-// both §6.9a.0 shapes: a cap token (detached-signature — verify the sig at the
-// §3.5 pointer) or a policy-entry.
+// both §6.9a.0 shapes: a cap token (detached-signature — §3.5's read recipe at the
+// local peer's pointer: the bytes there verify over the token's hash under the local key,
+// no field compared (C DRAFT 5 item 2); signatureAtPointer) or a policy-entry. A token whose signature is not found there
+// grants nothing (fail closed) — the store no longer guarantees what a pointer holds
+// (proposal C DRAFT 2; BEFORE 2026-10-25 this checked the math only, relying on the
+// store's write rule for target and signer).
 func (p *Peer) seedEntryGrants(e Entity) (cbor.Value, bool) {
 	if !p.policyEntryLive(e) {
 		return valList(), true // §6.2 0.8.3.26: a dead entry matches and grants nothing
 	}
 	switch e.Type {
 	case "system/capability/token":
-		sigPath := "/" + p.localPeer + "/system/signature/" + hexOf(e.Hash)
-		sgn, ok := p.store.GetAt(sigPath)
-		if ok && VerifySignature(sgn, p.identity.PeerEntity()) {
+		if _, ok := signatureAtPointer(p.store, p.identity.PeerEntity(), e.Hash); ok {
 			if g, ok := e.Field("grants"); ok && g.Kind == cbor.KindArray {
 				return g, true
 			}
@@ -412,48 +414,21 @@ func (p *Peer) outboundDispatch(c *conn, uri, operation string, params Entity, c
 	return env, ok, false
 }
 
-// ── carried signatures (S-10 rev 9: carrying a thing persists nothing) ─────────
-
-// bindCarriedSignatures is the ONE way a carried signature is persisted: an operation
-// that binds `entity` also binds the verified signatures its request's `included`
-// carries OVER THAT ENTITY, at each signer's §3.5 invariant pointer. The caller's
-// capability for the bind authorizes both. The signer's system/peer (from the request's
-// view) is put in the content store, because Store.bindWhen re-verifies the signature at
-// the slot against it (verify-before-bind, S-10) and a later reader verifies it there.
-// A signer with no peer_id (§7.4), or a signature that does not verify at its slot, is
-// not bound; that is silent — the bind of `entity` stands on its own authority.
+// ── carried signatures: carrying persists nothing (proposal C DRAFT 2 §2 item 3) ──
 //
-// BEFORE (until 2026-10-11): ingestSignatures bound EVERY signature in every inbound
-// envelope's `included` (other than the envelope's own) at its slot, and put its
-// signer's system/peer in the content store, before any handler was selected — a
-// durable write per signature for any authenticated caller, with no token behind it.
-// What `included` carries is now visible through the request's view for that dispatch
-// only (capResolve / signatureVerifies read `included` first).
-func (p *Peer) bindCarriedSignatures(entity Entity, included Included) {
-	for _, e := range included {
-		if e.Type != "system/signature" {
-			continue
-		}
-		target, ok := e.Bytes("target")
-		if !ok || !bytesEqual(target, entity.Hash) {
-			continue
-		}
-		signerH, ok := e.Bytes("signer")
-		if !ok {
-			continue
-		}
-		signerPeer, ok := capResolve(included, p.store)(signerH)
-		if !ok || signerPeer.Type != "system/peer" || !VerifySignature(e, signerPeer) {
-			continue
-		}
-		pid, ok := peerIDOf(signerPeer)
-		if !ok {
-			continue
-		}
-		p.store.PutEntity(signerPeer)
-		p.store.Bind("/"+pid+"/system/signature/"+hexOf(target), e)
-	}
-}
+// An inbound request's `included` is consumed for verification within that request and
+// persists NOTHING — no signature, no identity — with no exception. What it carries is
+// visible through the request's view for that dispatch only (capResolve /
+// signatureVerifies read `included` first). The two §6.5 bullets that remain are a
+// party's own effect: a handler that stores authority for later persists what verifying
+// it needs (chainPersistPlan, below), and a peer keeps what it solicited.
+//
+// BEFORE (0.8.3.26 S-10 rev 9 until 2026-10-25): bindCarriedSignatures — an operation
+// that bound an entity also bound every verifying signature its `included` carried over
+// that entity, at each signer's invariant pointer, and stored the signer's system/peer.
+// Removed rather than made a MAY: the caller picks the entity and, with a fresh key per
+// signature, the number of signatures and identities stored. (BEFORE that, until
+// 2026-10-11: ingestSignatures bound every signature in every inbound envelope.)
 
 // ── built-in writes under the handler's own grant (S-15 B1) ────────────────────
 
@@ -486,8 +461,10 @@ func (p *Peer) ownPutAll(ctx *dispatchCtx, paths []string) bool {
 // handler that stores authority for later persists exactly what verifying it later
 // needs — each link, each link's verified signature, and the system/peer of each
 // granter and grantee — and nothing else from `included`". Links and peers go to the
-// content store (resolved by hash); each verified signature is bound at its signer's
-// §3.5 slot, which Store.bindWhen re-verifies against the signer's stored system/peer.
+// content store (resolved by hash); each signature is stored at its signer's §3.5
+// invariant pointer, and ONLY after this ingestion has checked it itself — target ==
+// the link, signer resolves to a system/peer, the math under that peer's key_type —
+// because the store no longer checks anything at a pointer (proposal C DRAFT 2).
 type chainPlan struct {
 	entities []Entity // links and system/peer entities, content store
 	sigs     []struct {
@@ -509,7 +486,7 @@ func (c chainPlan) apply(p *Peer) {
 		p.store.PutEntity(e)
 	}
 	for _, s := range c.sigs {
-		p.store.Bind(s.path, s.sig) // a slot already holding a verified one keeps it
+		p.store.Bind(s.path, s.sig) // nothing is permanent at a pointer (C §2 item 1)
 	}
 }
 
@@ -541,20 +518,24 @@ func (p *Peer) chainPersistPlan(ctx *dispatchCtx) (chainPlan, bool) {
 		if gh, ok := link.Bytes("grantee"); ok {
 			addPeer(gh)
 		}
-		for _, e := range ctx.included {
-			if e.Type != "system/signature" {
-				continue
-			}
-			target, ok := e.Bytes("target")
-			if !ok || !bytesEqual(target, link.Hash) {
-				continue
-			}
-			signerH, ok := e.Bytes("signer")
-			if !ok {
-				continue
-			}
+		// The link's EXPECTED signers: its granter, or a §3.6 root's listed signers.
+		// Proposal C DRAFT 2: the store checks nothing at a pointer, so this ingestion
+		// checks target, signer and the math itself (signatureVerifies, §5.2) and keeps
+		// one verifying signature per expected signer — never a signature by a party the
+		// link does not name, which would let the caller choose what is stored.
+		var expected [][]byte
+		if gh, ok := link.Bytes("granter"); ok {
+			expected = append(expected, gh)
+		} else if sh, ok := multisigShape(link); ok {
+			expected = append(expected, sh.signers...)
+		}
+		for _, signerH := range expected {
 			signer, ok := resolve(signerH)
-			if !ok || signer.Type != "system/peer" || !VerifySignature(e, signer) {
+			if !ok || signer.Type != "system/peer" {
+				continue
+			}
+			e, ok := signatureVerifies(link.Hash, signerH, signer, ctx.included)
+			if !ok {
 				continue
 			}
 			pid, ok := peerIDOf(signer)

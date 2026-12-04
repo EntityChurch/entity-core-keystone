@@ -136,7 +136,7 @@ test-suite conformance
     HashTypeSpec
     Level2Spec
     OwnSignatureSpec
-    SignatureSlotSpec
+    PostCSpec
     OutRequestIdSpec
     NonCanonicalSpec
     HelloTimestampSpec

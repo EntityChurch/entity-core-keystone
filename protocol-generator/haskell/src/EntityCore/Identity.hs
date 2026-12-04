@@ -30,11 +30,15 @@ module EntityCore.Identity
   , bindsPeerId
   , signEntity
   , verifySignature
+  , verifyOver
+  , signatureAtPointer
   , signatureVerifies
+  , signatureIn
   , ed25519VerifyRaw
   ) where
 
 import Data.ByteString (ByteString)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 
@@ -142,7 +146,9 @@ identityOfSeed seed = do
       }
 
 -- | Sign an entity's content_hash; produce the @system/signature@ entity (§3.5):
--- target = signed entity hash, signer = our identity hash.
+-- target = signed entity hash, signer = our identity hash. No @algorithm@ member:
+-- post-0.8.3.30 C DRAFT 5 §2 item 7a removes the field from @system/signature@
+-- (until DRAFT 3 this emitted @algorithm: "ed25519"@).
 signEntity :: Identity -> Entity -> Entity
 signEntity ident target =
   let !sigBytes = either (const "") id (Sig.ed25519Sign (idSeed ident) (entHash target))
@@ -151,20 +157,49 @@ signEntity ident target =
         ( VMap
             [ (VText "target", VBytes (entHash target))
             , (VText "signer", VBytes (idIdentityHash ident))
-            , (VText "algorithm", VText "ed25519")
             , (VText "signature", VBytes sigBytes)
             ]
         )
 
--- | Verify a @system/signature@ entity against the signer's @system/peer@ entity.
--- Reads public_key from the peer entity; the §5.2 signer-hash check is the
--- caller's responsibility.
+-- | Verify a @system/signature@ entity against the signer's @system/peer@ entity,
+-- over the hash its own @target@ names. Only for a candidate already LOCATED by its
+-- @target@ (and @signer@) — an @included@ scan ('signatureVerifies'); a pointer
+-- read verifies over the hash it asks about ('signatureAtPointer').
 verifySignature :: Entity -> Entity -> Bool
 verifySignature signature signerPeer =
-  case (bytesField signature "target", bytesField signature "signature", bytesField signerPeer "public_key") of
-    (Just target, Just sigBytes, Just pub) ->
-      either (const False) id (Sig.ed25519Verify pub target sigBytes)
+  maybe False (\t -> verifyOver t signature signerPeer) (bytesField signature "target")
+
+-- | Do @signature@'s @signature@ bytes verify over @h@ under @signerPeer@'s key?
+-- No other member of the signature is read.
+--
+-- The verifier is dispatched from the SIGNER's @key_type@ (§7.3) — this peer
+-- verifies @ed25519@ only, so any other key_type, absent included, does not
+-- verify (Ed448 is never verified on the wire; 'Sig.ed448Verify' is the codec
+-- corpus's). The key is the EXPECTED signer's (C DRAFT 5 §2 item 2a): every caller
+-- passes the identity it expects (the EXECUTE's author, a link's granter, the
+-- local peer), never one the signature entity names or carries. @algorithm@ no
+-- longer exists (item 7a) and a leftover member is never read (MUST-ignore).
+-- Ed25519 is verified strictly, with exactly item 7's refusal set
+-- ('Sig.ed25519Verify').
+verifyOver :: ByteString -> Entity -> Entity -> Bool
+verifyOver h signature signerPeer =
+  case (bytesField signature "signature", bytesField signerPeer "public_key", textField signerPeer "key_type") of
+    (Just sigBytes, Just pub, Just "ed25519") ->
+      either (const False) id (Sig.ed25519Verify pub h sigBytes)
     _ -> False
+
+-- | §3.5's READ RECIPE at the invariant pointer @/{B}/system/signature/{hex(H)}@
+-- (post-0.8.3.30 C DRAFT 5 §2 item 2): did B sign H? **The fields locate; the math
+-- judges.** NO field of the found entity is compared — not @target@, not @signer@,
+-- not its type: the path already names B and H, and the entity's @signature@ bytes
+-- verify over @H@ under B's key (@signerPeer@, the expected signer's
+-- @system/peer@) or they do not ('verifyOver'). 'False' — nothing at the path, or
+-- bytes that do not verify — means "B's signature was not found THERE", never "B
+-- did not sign". SUPERSEDED: DRAFT 2 also required @target == H@ and
+-- @signer == hash(B)@, which could only refuse a genuine signature (F173's
+-- relabel) and never admit a false one.
+signatureAtPointer :: ByteString -> Entity -> Maybe Entity -> Bool
+signatureAtPointer h signerPeer = maybe False (\sg -> verifyOver h sg signerPeer)
 
 -- | §5.2 @signature_verifies(target, signer_id, signer, included)@ (0.8.3.29 F159;
 -- post-0.8.3.29 DRAFT 2 F160 item 1, a rule over a CLASS): true when ANY
@@ -181,13 +216,24 @@ verifySignature signature signerPeer =
 -- what is selected. (Superseded: the core helpers @findSignature@, first match by
 -- target, and @findSignatureBySigner@ are removed — DRAFT 2 F160 item 5.)
 signatureVerifies :: ByteString -> ByteString -> Entity -> [(ByteString, Entity)] -> Bool
-signatureVerifies target signerId signer = any (ok . snd)
+signatureVerifies target signerId signer included = isJust (signatureIn target signerId signer included)
+
+-- | The first candidate in @included@ that 'signatureVerifies' accepts: located by
+-- @target == target@ and @signer == signerId@ (C DRAFT 5 §2 item 2: "in
+-- @included@, a reader finds candidates by @target@ and @signer@"), verified over
+-- the hash asked about under the key of the signer asked about ('verifyOver'). Used
+-- where a handler KEEPS what it found (§6.5's remaining bullet) — which one of
+-- several that verify is irrelevant (nothing reads a difference, §2 item 1).
+signatureIn :: ByteString -> ByteString -> Entity -> [(ByteString, Entity)] -> Maybe Entity
+signatureIn target signerId signer included =
+  case [e | (_, e) <- included, located e, verifyOver target e signer] of
+    (e : _) -> Just e
+    [] -> Nothing
   where
-    ok e =
+    located e =
       entType e == "system/signature"
         && bytesField e "target" == Just target
         && bytesField e "signer" == Just signerId
-        && verifySignature e signer
 
 -- | Verify a raw Ed25519 signature over @msg@ under @pubkey@ (the §4.6
 -- proof-of-possession check, where there is no @system/signature@ entity yet).

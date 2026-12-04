@@ -461,6 +461,36 @@ every refused input beside an admitted one, every decoy in both orders; each fix
    holds: `Session.readPlain` reassembles; `SessionSpec` "a frame larger than one message spans DATA
    messages and reassembles".
 
+## A-HS-017: post-0.8.3.30 C DRAFT 5 — built; four readings taken (2026-10-25)
+
+Built: item 2 (no field compared at a pointer), 2a, 3a, 3c (`system/signature:keep`), 7 (the exact
+Ed25519 set; `PostCSpec` SX runs all 11 `ed25519-strict` vectors) and 7a (`algorithm` removed).
+Readings this peer took where the text leaves a degree of freedom:
+
+1. **Item 2 vs item 2a in `included`.** Item 2 says a reader in `included` "finds candidates by
+   `target` and `signer`"; item 2a says a candidate whose bytes verify under the expected key "is that
+   signer's signature whatever its fields say". A relabel carried in `included` (signer field naming
+   someone else, bytes the expected signer's) is found under the first and not under the second.
+   Built the first (as the brief directs): `signatureVerifies` / `signatureIn` locate by both fields,
+   then verify over the asked hash under the expected key. `PostCSpec` RR2c pins it (403).
+2. **"No field is compared" at a pointer — is the entity's TYPE a field?** Built: no. Only the
+   `signature` member is read; a non-`system/signature` entity whose `signature` bytes verify over H
+   under B's key would count (only B's key makes such bytes). Nothing observable turns on it.
+3. **`keep`'s refusal order** — unordered in the text. Built request-only checks first
+   (shape → identity → key_type → bytes → held → pointer), PROVISIONAL pending arch's ruling.
+4. **`keep` on a key_type the peer cannot verify** answers the text's `400 signature_unverified`;
+   §1.5 would make it `unsupported_key_type`. PROVISIONAL (keystone has filed it).
+
+Not built, by reading: the `keep-request` / `keep-result` type definitions are NOT published in the
+type floor (the core floor stays at 54; item 3c's handler is required only of a peer that hosts a
+handler that keeps a signature, so its types are not floor types). The built-in `system/capability`
+and `system/handler` keep their own-grant tree:put over `/*/system/signature/*` for §6.5's
+remaining bullet (persisting a presented chain's signatures); item 3c's SHOULD NOT is about grants
+to *other* parties.
+
+**M1 cohort agreement (2026-10-25).** The five M1 peers (go, haskell, ocaml, lean, swift) were built to DRAFT 5 independently and diverged on three readings the text does not settle explicitly; they now agree, each pinned by a unit test in every peer: **(D1)** at an invariant pointer the entity's `type` is a field and is not compared — an entity at `/{B}/system/signature/{hex(H)}` is B's signature over H iff its `signature` bytes verify over H under B's key, whatever its `type` (finding candidates in `included` still filters on type/target/signer); **(D2)** a keep whose `signature` member is not a map, or lacks any of `signer`, `target`, `signature` (bytes), is the input_type's shape failing → `400 invalid_params` (step a), never `signature_unverified`; **(D3)** `system/signature/keep-request` / `keep-result` are NOT published in the peer's type set — the §9.5 floor stays exactly 54 (the proposal does not amend §9.5). These are agreed readings, not text; a ruling from arch supersedes them. Here all three were already so in source; the pins are PostCSpec KP6 (D1), KP7 (D2:
+`keepRequest` refuses a missing member as `invalid_params`), KP8 (D3).
+
 ## S5 finalization — every item tagged; nothing untagged
 
 S5 publish gate: the ambiguity log is finalized — each item carries an owner + a

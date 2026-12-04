@@ -4,7 +4,7 @@ package peer
 // 1804033a…) — F156, F157, F159 — and post-0.8.3.29 DRAFT 2
 // (PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-
 // SCHEME-IS-NOT-A-SEGMENT, entity-core-protocol dev @ d21c900) — F160 items 1/3/4/6,
-// D-15, D-16, F164, D-17. One test (or group) per ruling; each names its id, and each
+// D-15, D-16, F164 (D-17 retired 2026-10-25 by proposal C DRAFT 2, see below). One test (or group) per ruling; each names its id, and each
 // refused input sits beside an admitted one (GUIDE-CONFORMANCE §2.4a, F165).
 //
 // ORDER. `Included` is a Go map, iterated in a random order on every range, so a check
@@ -24,8 +24,7 @@ package peer
 //   P-D15b   canonicalize does not normalize                             → TestPost29D15…
 //   P-D16    path_rules_hold refuses `//` only (no control characters)   → TestPost29D16…
 //   P-F164   admission calls validAbsolutePath on absolute entries       → TestPost29F164…
-//   P-D17    a refused slot put answers 403 permission_denied again      → TestPost29D17…
-//   P-D17t   signatureVerifiesAtSlot stops comparing the target          → TestPost29D17…
+//   (P-D17 and P-D17t retired with TestPost29D17SignaturePathConflict, 2026-10-25.)
 
 import (
 	"bytes"
@@ -647,82 +646,13 @@ func TestPost29D16ControlCharacters(t *testing.T) {
 	}
 }
 
-// ── D-17 · a put at a signature slot that cannot bind there ─────────────────
+// ── D-17 · RETIRED 2026-10-25 ───────────────────────────────────────────────
 
-// "binds a system/signature at a signature slot /{p}/system/signature/{hex(t)} only when
-// the signature's target is t, its signer derives p (§7.4), and it verifies. Otherwise —
-// a different signer or target, a signature that does not verify, an entity that is not
-// a system/signature, or a slot already holding a different signature that verifies —
-// the operation binds nothing, at that path or any other, and answers 400
-// signature_path_conflict." Each refusal is paired with the admitted put; after each
-// refusal nothing is bound at the named path or at the slot the signature derives.
-// Ingestion is NOT changed (keystone F167): a carried signature whose slot holds a
-// different verifying one is skipped and the operation is served.
-func TestPost29D17SignaturePathConflict(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	L, Y := p.identity, c.f.y
-	capAll := mustEntity("system/capability/token", cbor.NewMap(
-		cbor.Entry("granter", cbor.Bytes(L.IdentityHash())),
-		cbor.Entry("grantee", cbor.Bytes(Y.IdentityHash())),
-		cbor.Entry("grants", valList(cbor.NewMap(
-			cbor.Entry("handlers", scopeCbor([]string{"*"}, nil)),
-			cbor.Entry("operations", scopeCbor([]string{"*"}, nil)),
-			cbor.Entry("resources", scopeCbor([]string{"/*"}, nil)),
-			cbor.Entry("peers", scopeCbor([]string{"*"}, nil)),
-		))),
-	))
-	c.inc.Add(capAll)
-	c.inc.Add(L.SignEntity(capAll))
-	stranger := c.z
-	c.inc.Add(stranger.PeerEntity())
-	t1, t2 := s10Target("d17-t"), s10Target("d17-t-prime")
-	localSlot := s10Slot(L.PeerID(), t1)
-	strangerSlot := s10Slot(stranger.PeerID(), t1)
-	strangerSig := stranger.SignEntity(t1)
-	unbound := func(why string, paths ...string) {
-		t.Helper()
-		for _, path := range paths {
-			if _, ok := p.store.GetAt(path); ok {
-				t.Errorf("D-17 %s: something is bound at %s", why, path)
-			}
-		}
-	}
-	// A stranger's verifying signature over t at the destination's slot → 400, bound
-	// nowhere (never relocated to the stranger's own slot); the same at its own slot → 200.
-	r4Expect(t, s10PutSig(c, capAll, localSlot, strangerSig), 400, "signature_path_conflict", "a stranger's signature at the local slot")
-	unbound("after the stranger's put at the local slot", localSlot, strangerSlot)
-	r4Expect(t, s10PutSig(c, capAll, strangerSlot, strangerSig), 200, "", "the stranger's signature at its own slot")
-	// A signature over t′ at the slot for t → 400 (the target is COMPARED).
-	r4Expect(t, s10PutSig(c, capAll, localSlot, L.SignEntity(t2)), 400, "signature_path_conflict", "a signature over t′ at t's slot")
-	unbound("after the t′ put", localSlot, s10Slot(L.PeerID(), t2))
-	// Not a signature at all → 400.
-	r4Expect(t, s10PutSig(c, capAll, localSlot, t1), 400, "signature_path_conflict", "a non-signature at a slot")
-	// One that does not verify → 400.
-	r4Expect(t, s10PutSig(c, capAll, localSlot, s10Junk(L, t1)), 400, "signature_path_conflict", "a signature that does not verify")
-	unbound("after the refusals", localSlot)
-	// The admitted put, then a DIFFERENT verifying signature (no `algorithm`: another
-	// hash, the same bytes) → 400; the same one again → 200 (not a conflict).
-	genuine := L.SignEntity(t1)
-	r4Expect(t, s10PutSig(c, capAll, localSlot, genuine), 200, "", "the local peer's own signature at its slot")
-	variant := s10Sig(L, L.PeerEntity(), t1, "", nil)
-	if bytes.Equal(variant.Hash, genuine.Hash) || !VerifySignature(variant, L.PeerEntity()) {
-		t.Fatal("fixture: the variant must verify under another content hash")
-	}
-	r4Expect(t, s10PutSig(c, capAll, localSlot, variant), 400, "signature_path_conflict", "a different verifying signature at a held slot")
-	r4Expect(t, s10PutSig(c, capAll, localSlot, genuine), 200, "", "the same signature again")
-	if e, ok := p.store.GetAt(localSlot); !ok || !bytes.Equal(e.Hash, genuine.Hash) {
-		t.Error("D-17: the held signature was displaced")
-	}
-	// Ingestion unchanged: put t1 elsewhere carrying the variant — served, the slot keeps genuine.
-	inc := p29Copy(c.inc, variant)
-	cc := c
-	cc.inc = inc
-	r4Expect(t, s10PutSig(cc, capAll, "app/d17-carried", t1), 200, "", "a put carrying a signature whose slot is held (F167: skipped, never refused)")
-	if e, ok := p.store.GetAt(localSlot); !ok || !bytes.Equal(e.Hash, genuine.Hash) {
-		t.Error("D-17 ingestion: a carried signature displaced the held one")
-	}
-}
+// TestPost29D17SignaturePathConflict is deleted: proposal C DRAFT 2 (post-0.8.3.30)
+// §2 item 6 removes 400 signature_path_conflict from §3.3's code set ("No condition
+// raises it"), and item 1 removes the held slot and the write rule it asserted. Its
+// opposite — any entity at a pointer under a covering capability is stored — is
+// TestCNoWriteRuleAtAPointer (c_test.go).
 
 // ── C-5 · a frame MAY span transport messages ───────────────────────────────
 
