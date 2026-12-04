@@ -1183,7 +1183,7 @@ let r_f ~check =
      = (401, "authentication_failed"));
   check "R-f′ step 1: two session-proofs in included -> 401 authentication_failed"
     (let conn = Peer.new_conn () in
-     let extra = Peer.session_proof ~role:"initiator" ~peer_id:me.Identity.peer_id ~binding:(String.make 32 'y') in
+     let extra = Peer.session_proof ~role:"initiator" ~peer_id:me.Identity.peer_id ~binding:(String.make 32 'y') () in
      Sess.code_of
        (Peer.connect_handler p conn (Sess.connect_exec "authenticate" (Sess.auth_params me))
           ~included:(Sess.proof_inc me ~binding:conn.Peer.binding @ [ (extra.Model.hash, extra) ]))

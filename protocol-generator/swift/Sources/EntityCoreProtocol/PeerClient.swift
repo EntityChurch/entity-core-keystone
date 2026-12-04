@@ -119,6 +119,11 @@ public final class PeerClient: @unchecked Sendable {
         // 5. the proof's role is "responder" and its binding is the initiator's own h.
         guard proof.data.textAt("role") == "responder" else { return "proof role is not responder" }
         guard let b = proof.data.bytesAt("binding"), b.elementsEqual(h) else { return "proof binding is not this session's h" }
+        // 5a. K-1 / K-2: the proof names this binding and covers this hello (absence tolerated).
+        guard let helloHash = try? Entity(type: root.type, data: root.data).computeContentHash(),
+              Peer.proofBindsChannelAndDeclarations(proof.data, declared: helloHash) else {
+            return "proof names another channel or covers other declarations (K-1/K-2)"
+        }
         // 6. the signature's signer is that system/peer's content hash and verifies under its key.
         guard let proofHash = try? Entity(type: proof.type, data: proof.data).computeContentHash(),
               let peerHash = try? Entity(type: peer.type, data: peer.data).computeContentHash() else {
@@ -172,7 +177,8 @@ public final class PeerClient: @unchecked Sendable {
             }
         }
         let params = try Model.make(type: "system/protocol/connect/authenticate", fields: fields)
-        let proof = try Peer.sessionProof(role: "initiator", peerID: identity.peerID, binding: channel.binding)
+        let proof = try Peer.sessionProof(role: "initiator", peerID: identity.peerID, binding: channel.binding,
+                                          declarations: params.hash)
         let sig = try identity.signatureEntity(target: proof.hash)
         let reqID = nextRequestID()
         let exec = try Wire.buildExecute(requestID: reqID, uri: "system/protocol/connect",

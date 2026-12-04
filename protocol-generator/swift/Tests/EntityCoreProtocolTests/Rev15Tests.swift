@@ -386,7 +386,7 @@ final class Rev15Tests: XCTestCase {
         var r = try await register(peer, by: y, cap: t.hash, included: tinc, pattern: "app/r7", scope: [tget], rid: "r15-r7a")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let g = await ownGrant(peer, "app/r7")
-        XCTAssertEqual(g?.data.bytesAt("parent"), t.hash)
+        XCTAssertEqual(g?.data.bytesAt("minted_under"), t.hash)  // B C-10
         XCTAssertNotEqual(g?.data.bytesAt("granter"), t.data.bytesAt("grantee"), "no linkage holds across parent")
         r = try await run(peer, "app/r7", rid: "r15-r7b")
         XCTAssertEqual(r.status, 501, "the grant is valid: no linkage is checked across parent (got \(r.code ?? ""))")

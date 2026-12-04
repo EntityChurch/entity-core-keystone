@@ -284,7 +284,7 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       Just g <- grantAt h "app/b2e"
       field g "grants" `shouldBe` Just (VArray [echoGrant])
       uintField g "expires_at" `shouldBe` Just e
-      bytesField g "parent" `shouldBe` Just (entHash t)
+      bytesField g "minted_under" `shouldBe` Just (entHash t)
 
     it "[RED] under a token with no expires_at: the grant has none, and parent = the token" $ do
       h <- newH True
@@ -292,7 +292,7 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       registerUnder h pair [] "b2n" Nothing `shouldReturn` (200, Nothing)
       Just g <- grantAt h "app/b2n"
       uintField g "expires_at" `shouldBe` Nothing
-      bytesField g "parent" `shouldBe` Just (entHash t)
+      bytesField g "minted_under" `shouldBe` Just (entHash t)
       field g "grants" `shouldBe` Just (VArray [])
 
     it "the peer's own registrations (the built-ins) carry no parent and no expires_at" $ do
@@ -300,7 +300,7 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       gs <- mapM (\(pat, _, _) -> grantAt h pat) (declared h)
       -- B-2: the three no-scope built-ins have no grant at all; the four others
       -- are the peer's own registrations.
-      [(bytesField g "parent", uintField g "expires_at") | Just g <- gs] `shouldBe` replicate 4 (Nothing, Nothing)
+      [(bytesField g "minted_under", uintField g "expires_at") | Just g <- gs] `shouldBe` replicate 4 (Nothing, Nothing)
 
   -- ── B3 ────────────────────────────────────────────────────────────────────
   describe "B3 S-15 at configure: the entry carries the token's expires_at and parent" $ do
@@ -309,11 +309,11 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       now <- nowMsIO
       let e = now + hour
           pair@(t, _) = clientTok h [configureGrant, echoGrant] [(VText "expires_at", VUInt e)]
-          supplied = policyEntry (clientHex h) [echoGrant] [(VText "expires_at", VUInt (e + 99)), (VText "parent", VBytes (BS.cons 0 (BS.replicate 32 7)))]
+          supplied = policyEntry (clientHex h) [echoGrant] [(VText "expires_at", VUInt (e + 99)), (VText "minted_under", VBytes (BS.cons 0 (BS.replicate 32 7)))]
       sc <$> callAs h pair [] "system/capability" "configure" supplied Nothing `shouldReturn` (200, Nothing)
       Just en <- getAt h (relPath h ("system/capability/policy/" <> clientHex h))
       uintField en "expires_at" `shouldBe` Just e
-      bytesField en "parent" `shouldBe` Just (entHash t)
+      bytesField en "minted_under" `shouldBe` Just (entHash t)
 
     it "[RED] under a token with no expires_at: the entry has none (a supplied one is dropped), parent = the token" $ do
       h <- newH False
@@ -322,12 +322,12 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
         `shouldReturn` (200, Nothing)
       Just en <- getAt h (relPath h ("system/capability/policy/" <> clientHex h))
       uintField en "expires_at" `shouldBe` Nothing
-      bytesField en "parent" `shouldBe` Just (entHash t)
+      bytesField en "minted_under" `shouldBe` Just (entHash t)
 
     it "the entry the peer writes itself (default) carries neither" $ do
       h <- newH False
       Just en <- getAt h (relPath h "system/capability/policy/default")
-      (field en "expires_at", field en "parent") `shouldBe` (Nothing, Nothing)
+      (field en "expires_at", field en "minted_under") `shouldBe` (Nothing, Nothing)
 
   -- ── B4 ────────────────────────────────────────────────────────────────────
   describe "B4 the readers check parent (S-7 is_revoked, S-8 validity)" $ do
@@ -363,7 +363,7 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       h <- newH False
       bindAt h ("system/capability/policy/" <> clientHex h) (policyEntry (clientHex h) [echoGrant] [(VText "expires_at", VUInt 2)])
       stc <$> requestMint h [echoGrant] `shouldReturn` (403, Just "scope_exceeds_authority")
-      bindAt h ("system/capability/policy/" <> clientHex h) (policyEntry (clientHex h) [echoGrant] [(VText "parent", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))])
+      bindAt h ("system/capability/policy/" <> clientHex h) (policyEntry (clientHex h) [echoGrant] [(VText "minted_under", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))])
       stc <$> requestMint h [echoGrant] `shouldReturn` (403, Just "scope_exceeds_authority")
       -- admit twin: the same entry with neither field bounds and admits
       bindAt h ("system/capability/policy/" <> clientHex h) (policyEntry (clientHex h) [echoGrant] [])

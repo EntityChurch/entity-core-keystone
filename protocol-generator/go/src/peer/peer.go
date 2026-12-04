@@ -13,13 +13,11 @@ package peer
 
 import (
 	"crypto/rand"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
-	"github.com/entity-core/entity-core-protocol-go/internal/session"
 )
 
 // Peer is a bootstrapped Entity Core peer.
@@ -58,9 +56,7 @@ func (p *Peer) LocalPeer() string { return p.localPeer }
 type conn struct {
 	established bool
 	onSession   bool
-	binding     []byte // the channel's binding value: what every session-proof must bind
-	channel     string // the binding this session runs (K-1): every proof's `channel`
-	suite       string // what the binding negotiated (§3.13 parameters.suite)
+	binding     []byte // the session's h (§4.0): what every session-proof must bind
 	// The authenticated remote (§4.6 / §4.7): its peer-id and its system/peer, whose
 	// content hash is the only `author` this session carries (§4.2a).
 	remotePeerID string
@@ -239,6 +235,19 @@ func (p *Peer) mintToken(granteeHash []byte, grants cbor.Value, parent []byte, e
 // lands in the token. §5.10/§5.2 also require the evaluation timestamp to be
 // sampled once per verdict rather than re-read per term.
 func (p *Peer) mintTokenAt(createdAt uint64, granteeHash []byte, grants cbor.Value, parent []byte, expiresAt *uint64) (token, sig Entity) {
+	return p.mintTokenLinked(createdAt, granteeHash, grants, "parent", parent, expiresAt)
+}
+
+// mintTokenMintedUnder mints a grant at a caller's request (S-15 rules 2–3): its link
+// to the caller's presented token is `minted_under`, never §5.5's `parent` (core
+// post-0.8.3.25 B C-10, ruled). Such a grant is the handler's own dispatch authority
+// and is never presented: verifyCapabilityChainRootedAt refuses any link carrying it.
+func (p *Peer) mintTokenMintedUnder(createdAt uint64, granteeHash []byte, grants cbor.Value, mintedUnder []byte, expiresAt *uint64) (token, sig Entity) {
+	return p.mintTokenLinked(createdAt, granteeHash, grants, "minted_under", mintedUnder, expiresAt)
+}
+
+func (p *Peer) mintTokenLinked(createdAt uint64, granteeHash []byte, grants cbor.Value, linkKey string, link []byte, expiresAt *uint64) (token, sig Entity) {
+	parent := link
 	pairs := []cbor.Pair{
 		cbor.Entry("granter", cbor.Bytes(p.identity.IdentityHash())),
 		cbor.Entry("grantee", cbor.Bytes(granteeHash)),
@@ -249,7 +258,7 @@ func (p *Peer) mintTokenAt(createdAt uint64, granteeHash []byte, grants cbor.Val
 		pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(*expiresAt)))
 	}
 	if parent != nil {
-		pairs = append(pairs, cbor.Entry("parent", cbor.Bytes(parent)))
+		pairs = append(pairs, cbor.Entry(linkKey, cbor.Bytes(parent)))
 	}
 	token = mustEntity("system/capability/token", cbor.NewMap(pairs...))
 	sig = p.identity.SignEntity(token)
@@ -727,33 +736,18 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if (hasAudience && audience != p.localPeer) || (c.onSession && hasAuthor && !hasAudience) {
 		return errOutcome(400, "invalid_request", "audience")
 	}
-	// SPIKE plain (carried-request DRAFT 2 §3, §4.2b; spike file §4): the structural
-	// refusals of `expires_at` and `once`, after the address gate.
-	expiresAt, hasExpiry, once, shapeOK := requestDeadlineFields(exec)
-	if !shapeOK {
-		return errOutcome(400, "invalid_request", "expires_at or once")
-	}
-	if once && !hasAuthor {
-		return errOutcome(400, "invalid_request", "once with no author has no key")
-	}
-	if once && !hasExpiry {
-		return errOutcome(400, "invalid_request", "once requires expires_at")
-	}
-	// A carried request (DRAFT 2 §4.2a): its author is not the session's peer, or it
-	// is any authored request on a session whose binding is not secure. It protects
-	// itself, so it MUST carry its author's deadline.
-	if c.onSession && hasAuthor && !hasExpiry &&
-		(!bytesEqual(author, c.remotePeer.Hash) || !session.Secure(c.channel)) {
-		return errOutcome(400, "invalid_request", "a carried request carries expires_at")
-	}
+	// §4.2a (0.8.3.26): a session carries only frames its authenticated peer authored.
+	// An `author` that is not the session's peer is 401 not_session_author — after the
+	// address gate, before the signature check (§4.7's address table, §6.5).
 	// An EXECUTE with NO `author` is admitted only to system/protocol/connect (handled
 	// above); any other path is 401 authentication_failed — §5.2's signature step is what
 	// an absent author fails (post-0.8.3.25 close-out B, C-14).
-	// BEFORE (2026-10-15, SPIKE plain): an `author` that was not the session's peer was
-	// 401 not_session_author (0.8.3.26 §4.2a). DRAFT 2 deletes it: an authored EXECUTE
-	// is verified on its own author, capability, audience and signature, whoever sent it.
+	// BEFORE (2026-10-13): the absent-author arm also answered not_session_author.
 	if c.onSession && !hasAuthor {
 		return errOutcome(401, "authentication_failed", "")
+	}
+	if c.onSession && !bytesEqual(author, c.remotePeer.Hash) {
+		return errOutcome(401, "not_session_author", "")
 	}
 	// §4.2's third pre-authorization rule, pointed at from §4.7's 0.8.2.5 note: a
 	// non-connect EXECUTE arriving before the handshake completes "carries no
@@ -778,24 +772,15 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// (check_permission, below) passes; a scope failure is capability_denied first.
 	var deferred outcome
 	hasDeferred := false
-	verdict := verifyRequest(p.localPeer, p.store, env)
-	switch verdict {
+	switch verifyRequest(p.localPeer, p.store, env) {
 	case VerdictAuthnFail:
 		return errOutcome(401, "authentication_failed", "")
-	case VerdictUnresolvableGrantee:
-		return errOutcome(401, "unresolvable_grantee", "")
-	}
-	// SPIKE plain [spike choice]: the author's deadline is judged after the signature
-	// (an unauthenticated sender learns nothing of it) and before the capability:
-	// expired at or past expires_at + S.
-	if hasExpiry && nowMillis() >= expiresAt+VALIDITY_SKEW_MS {
-		return errOutcome(403, "request_expired", "")
-	}
-	switch verdict {
 	case VerdictAuthzDeny:
 		return errOutcome(403, "capability_denied", "")
 	case VerdictChainTooDeep:
 		return errOutcome(400, "chain_depth_exceeded", "")
+	case VerdictUnresolvableGrantee:
+		return errOutcome(401, "unresolvable_grantee", "")
 	case VerdictExpired:
 		deferred, hasDeferred = errOutcome(403, "capability_expired", ""), true
 	case VerdictNotYetValid:
@@ -853,12 +838,6 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	ownGrant, code := p.validateOwnGrantCode(pattern)
 	if code != "" {
 		return errOutcome(403, code, "")
-	}
-	// SPIKE plain [spike choice]: this peer does not offer `once` (it declares no
-	// once_max_ms) and refuses it — never executing it as if the field were absent —
-	// after authorization, because a 501 is emitted only after check_permission.
-	if once {
-		return errOutcome(501, "once_unsupported", "")
 	}
 	stripped := p.stripLocal(pattern)
 	if inst, ok := p.handlers[stripped]; ok {
@@ -918,41 +897,4 @@ func joinSlash(segs []string) string {
 		out += s
 	}
 	return out
-}
-
-// requestDeadlineFields reads the EXECUTE's `expires_at` (primitive/uint) and `once`
-// (primitive/bool) (SPIKE plain §4). shapeOK=false: one is present and ill-typed.
-func requestDeadlineFields(exec Entity) (expiresAt uint64, hasExpiry, once, shapeOK bool) {
-	if v, present := exec.Field("expires_at"); present {
-		if v.Kind != cbor.KindUint {
-			return 0, false, false, false
-		}
-		expiresAt, hasExpiry = v.Uint, true
-	}
-	if v, present := exec.Field("once"); present {
-		if v.Kind != cbor.KindBool {
-			return 0, false, false, false
-		}
-		once = v.Bool
-	}
-	return expiresAt, hasExpiry, once, true
-}
-
-// SeedBenchListing binds k small entities under /<peer>/bench/ (SPIKE plain §6.2): the
-// directory a -bench list reads. Bench servers only; a conformance run never seeds.
-func (p *Peer) SeedBenchListing(k int) error {
-	for i := 0; i < k; i++ {
-		e, err := MakeEntity("primitive/any", cbor.NewMap(
-			cbor.Entry("n", cbor.Uint(uint64(i))),
-			cbor.Entry("note", cbor.Text("bench listing entry")),
-		))
-		if err != nil {
-			return err
-		}
-		path := fmt.Sprintf("/%s/bench/item-%05d", p.localPeer, i)
-		if !p.store.Bind(path, e) {
-			return fmt.Errorf("bind %s refused", path)
-		}
-	}
-	return nil
 }

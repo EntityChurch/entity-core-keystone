@@ -102,7 +102,7 @@ module EntityCore.Capability
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -1300,7 +1300,14 @@ verifyChain ctx rootPeer resolve included capability =
                     -- S-13 (rev 3): a restriction this peer cannot read denies — on
                     -- every link, including the presented one, which has no child.
                     caveatsOk = delegationCaveatsReadable current
-                 in (granteeUnres, sigOk && caveatsOk && linkOk)
+                    -- Core post-0.8.3.25 B C-10 (ruled): a presented capability that
+                    -- carries @minted_under@ is refused, 403 capability_denied (§5.2
+                    -- step 3). @minted_under@ marks a grant minted at a caller's
+                    -- request -- the handler's own dispatch authority, its grantee this
+                    -- peer -- which is never presented. Every link: a stored grant
+                    -- reached as an ancestor is presented as much as the leaf.
+                    notMintedUnder = isNothing (field current "minted_under")
+                 in (granteeUnres, sigOk && caveatsOk && linkOk && notMintedUnder)
           results = zipWith step [0 ..] chain
           -- S-8: the one validity predicate on every link, leaf first. CAP-6a: a
           -- present but unrepresentable temporal field is malformed — a Deny.

@@ -99,6 +99,19 @@ retype ty f env =
       root = g (envRoot env)
    in Envelope root [(entHash e', e') | (_, e) <- envIncluded env, let e' = g e]
 
+-- | Replace the first frame's session proof by @f@ of its data, RE-SIGNED by the
+-- responder (the peer under test), so the mutant differs only in what @f@ changed.
+resignProof :: H -> (Value -> Value) -> Envelope -> Envelope
+resignProof h f env =
+  let me = peerIdentity (hPeer h)
+      old = case [e | (_, e) <- envIncluded env, entType e == "system/protocol/connect/session-proof"] of
+        (e : _) -> e
+        [] -> error "resignProof: the frame carries no session proof"
+      proof = makeEntity "system/protocol/connect/session-proof" (f (entData old))
+      sgn = signEntity me proof
+      kept = [(k, e) | (k, e) <- envIncluded env, entType e `notElem` ["system/protocol/connect/session-proof", "system/signature"]]
+   in env {envIncluded = kept ++ [(entHash proof, proof), (entHash sgn, sgn)]}
+
 setK :: Text -> Value -> Value -> Value
 setK k v (VMap kvs) = VMap ([(kk, vv) | (kk, vv) <- kvs, kk /= VText k] ++ [(VText k, v)])
 setK _ _ v = v
@@ -166,6 +179,26 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       env <- firstFrame h h0
       isLeftE (verify h (retype "system/protocol/connect/session-proof" (setK "role" (VText "initiator")) env)) `shouldBe` True
       isLeftE (verifyResponderFrame ChanEcs (BS.replicate 32 0x01) (Just (peerLocal (hPeer h))) env) `shouldBe` True
+    -- K-1 / K-2 (core channel proposal §3, go 03e8b27): the responder's proof names
+    -- its binding and covers the hello it is sent with. A mismatch fails; ABSENCE is
+    -- accepted until the trigger is named (emit first, enforce second). Each mutant
+    -- proof is RE-SIGNED by the responder, so only the field under test differs.
+    it "(K0) the responder's own proof carries channel \"ecs\" and the hello's hash" $ do
+      h <- newH False
+      env <- firstFrame h h0
+      let proof = head' [e | (_, e) <- envIncluded env, entType e == "system/protocol/connect/session-proof"]
+      (field proof "channel", bytesField proof "declarations") `shouldBe` (Just (VText "ecs"), Just (entHash (envRoot env)))
+    it "(K1) a re-signed proof naming another channel -> refused; one naming none -> accepted" $ do
+      h <- newH False
+      env <- firstFrame h h0
+      isLeftE (verify h (resignProof h (setK "channel" (VText "tls13")) env)) `shouldBe` True
+      fmap remotePeerId (verify h (resignProof h (dropK "channel") env)) `shouldBe` Right (peerLocal (hPeer h))
+    it "(K2) a hello altered under its proof -> refused; a proof with no declarations -> accepted" $ do
+      h <- newH False
+      env <- firstFrame h h0
+      let altered = env {envRoot = makeEntity "system/protocol/connect/hello" (setK "timestamp" (VUInt 7) (entData (envRoot env)))}
+      isLeftE (verify h altered) `shouldBe` True
+      fmap remotePeerId (verify h (resignProof h (dropK "declarations") env)) `shouldBe` Right (peerLocal (hPeer h))
     it "(V6) the signature over the proof is absent, or by another key" $ do
       h <- newH False
       env <- firstFrame h h0

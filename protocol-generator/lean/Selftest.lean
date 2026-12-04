@@ -681,13 +681,15 @@ proof present (`sign`) or not; `signer` signs it (default `k`). -/
 def authEnvFor (k : EntityCore.Identity.Self) (h : ByteArray) (rid : String := "auth-1")
     (set : List (String × Value) := []) (drop : List String := [])
     (proofSet : List (String × Value) := []) (sign : Bool := true)
-    (signer : Option EntityCore.Identity.Self := none) (extra : List Entity := []) : Envelope :=
+    (signer : Option EntityCore.Identity.Self := none) (extra : List Entity := [])
+    (covered : Bool := false) : Envelope :=
   let params := make "system/protocol/connect/authenticate" (rfFields
     [ ("peer_id", .text k.peerId), ("public_key", .bytes k.publicKey), ("key_type", .text "ed25519"),
       ("protocols", .array [.text "entity-core/1.0"]), ("timestamp", .uint 1),
       ("hash_formats", .array [.text "ecfv1-sha256"]), ("key_types", .array [.text "ed25519"]) ] set drop)
   let proof := make "system/protocol/connect/session-proof" (rfFields
-    [ ("role", .text "initiator"), ("peer_id", .text k.peerId), ("binding", .bytes h) ] proofSet [])
+    ([ ("role", .text "initiator"), ("peer_id", .text k.peerId), ("binding", .bytes h) ]
+     ++ (if covered then [("channel", .text "ecs"), ("declarations", .bytes params.hash)] else [])) proofSet [])
   let sig := EntityCore.Identity.signEntity (signer.getD k) proof
   let exec := make "system/protocol/execute" (.map
     [ (.text "request_id", .text rid), (.text "uri", .text "system/protocol/connect"),
@@ -1330,6 +1332,13 @@ def rfCases : IO (List (String × Bool × Bool)) := do
     let e := authEnvFor clientSelf testH "rf-1"
     { e with included := e.included.filter (fun kv => kv.2.typ != "system/protocol/connect/session-proof") }
   let b4 ← dAns peer (← sessConn) noProof
+  -- K-1 / K-2 (channel DRAFT 3, step 1): a proof naming another binding, or covering
+  -- other declarations, is a failed proof; one covering its own is admitted; absence is
+  -- still accepted on dev (A-79), which every row above relies on.
+  let k1 ← rfAuth peer (← sessConn) true [] [] [("channel", .text "tls13")]
+  let k2 ← rfAuth peer (← sessConn) true [] []
+    [("declarations", .bytes (make "test/k2-other" (.map [(.text "n", .uint 2)])).hash)]
+  let k3 ← (do let c ← sessConn; dAns peer c (authEnvFor clientSelf (← c.binding.get) "rf-1" (covered := true)))
   let twoProofs : Envelope :=
     let p2 := make "system/protocol/connect/session-proof" (.map
       [ (.text "role", .text "initiator"), (.text "peer_id", .text clientSelf.peerId),
@@ -1382,6 +1391,12 @@ def rfCases : IO (List (String × Bool × Bool)) := do
     ("R-f′ §4.6 (1) proof binding not this session's h -> 401 authentication_failed",
       b3 == (401, "authentication_failed"), true),
     ("R-f′ §4.6 (1) no session-proof -> 401 authentication_failed", b4 == (401, "authentication_failed"), true),
+    (s!"K-1 §4.6 (1) proof names another binding (tls13) -> 401 authentication_failed (got {k1})",
+      k1 == (401, "authentication_failed"), true),
+    (s!"K-2 §4.6 (1) proof covers other declarations -> 401 authentication_failed (got {k2})",
+      k2 == (401, "authentication_failed"), true),
+    (s!"K-1/K-2 admit twin: channel ecs and declarations = the authenticate params' hash -> 200 (got {k3})",
+      k3.1 == 200, true),
     ("R-f′ §4.6 (1) two session-proofs -> 401 authentication_failed (the proof is singular)",
       b5 == (401, "authentication_failed"), true),
     ("R-f′ §4.6 (2) no signature over the proof -> 401 authentication_failed",
@@ -5017,6 +5032,13 @@ def r56B : IO (List (String × Bool × Bool)) := do
   let r5 := root [("created_at", u now), ("expires_at", u (now + hr))]
   let b5 ← useB r5 (link r5 [("created_at", u now), ("expires_at", u (now + hr + 1))])
   let b5e ← useB r5 (link r5 [("created_at", u now), ("expires_at", u (now + hr))])
+  -- B C-10 (ruled): a presented capability carrying `minted_under` on any link -> 403
+  -- capability_denied (§5.2 step 3); the same chain without it is the positive control.
+  let r10 := root [("created_at", u now)]
+  let c10ok ← useB r10 (link r10 [("created_at", u now)])
+  let c10leaf ← useB r10 (link r10 [("created_at", u now), ("minted_under", .bytes r10.hash)])
+  let r10m := root [("created_at", u now), ("minted_under", .bytes r10.hash)]
+  let c10root ← useB r10m (link r10m [("created_at", u now)])
   let r6 := root [("created_at", u now), cav hr]
   let b6 ← useB r6 (link r6 [("created_at", u (now - 2 * hr)), ("expires_at", u (now + 1800000))])
   let b6ok ← useB r6 (link r6 [("created_at", u (now - 600000)), ("expires_at", u (now + 1800000))])
@@ -5034,6 +5056,11 @@ def r56B : IO (List (String × Bool × Bool)) := do
     (s!"B a link whose expires_at is later than its parent's (by 1 ms) -> 403 capability_denied (got {b5})",
       r4Is b5 403 "capability_denied", true),
     (s!"B ... equal to its parent's -> 200 (got {b5e})", b5e.1 == 200, true),
+    (s!"C-10 control: the chain without minted_under -> 200 (got {c10ok})", c10ok.1 == 200, true),
+    (s!"C-10 the leaf carries minted_under -> 403 capability_denied (got {c10leaf})",
+      c10leaf == (403, "capability_denied"), true),
+    (s!"C-10 an ancestor carries minted_under -> 403 capability_denied (got {c10root})",
+      c10root == (403, "capability_denied"), true),
     (s!"B max_delegation_ttl 1 h: child_ttl from created_at (2 h ago) to expires_at (+30 min) = 2.5 h -> 403 (got {b6})",
       r4Is b6 403 "capability_denied", true),
     (s!"B ... created 10 min ago (40 min) -> 200 (got {b6ok})", b6ok.1 == 200, true) ]
@@ -5924,7 +5951,8 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
     ("K-37 ... the grant is exactly that scope",
       (gB.bind (fun g => field g "grants")).any (fun v => baEq (ecf v) (ecf (.array [gV ["system/tree"] ["app/k37b/*"] ["get"]]))), true),
     ("B2 ... its expires_at is the token's", r14ExpIs gB (some (now + hr)), true),
-    ("B2 ... its parent is the token's content hash", r56Bytes gB "parent" tReg.1.hash, true),
+    ("B2 ... its minted_under is the token's content hash (B C-10)", r56Bytes gB "minted_under" tReg.1.hash, true),
+    ("B2 ... and it carries no parent (§5.5's chain link only, B C-10)", (gB.bind (fun g => field g "parent")).isNone, true),
     ("K-37 ... and a tree:get it would sub-dispatch inside that scope is admitted by the grant", subAllowB, true),
     (s!"K-37 register declaring no scope -> 200 (got {k37c})", r4Is k37c 200 "", true),
     ("K-37 ... an EMPTY grant", (gC.bind (fun g => field g "grants")).any (fun v => baEq (ecf v) (ecf (.array []))), true),
@@ -5960,15 +5988,18 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   let pePolH := r12TypeHash "system/capability/policy-entry"
   rows := rows ++ [
     (s!"K-37 admit twin: configure within the token -> 200 (got {c3})", r4Is c3 200 "", true),
-    ("B3 the entry's parent is the caller's token", r56Bytes eA "parent" tCfg.1.hash, true),
+    ("B3 the entry's minted_under is the caller's token (B C-10)", r56Bytes eA "minted_under" tCfg.1.hash, true),
+    ("B3 ... and it carries no parent", (eA.bind (fun e => field e "parent")).isNone, true),
     ("B3 ... and no expires_at (the token has none)", (eA.bind (fun e => field e "expires_at")).isNone, true),
     ("B5 configure persisted the presented token", (← EntityCore.Store.getByHash pc.store tCfg.1.hash).isSome, true),
     ("B5 ... and nothing else carried", (← EntityCore.Store.getByHash pc.store stray.hash).isNone, true),
     -- THIS PEER'S RENDER of revision 14's policy-entry (landed + optional `expires_at` and
-    -- `parent`), NOT a shared corpus vector: no corpus carries the rev-14 shape. The landed
-    -- shape's corpus vector is 35b8798e…; pinned here after the render, as a drift signal.
-    (s!"B3 type-hash vector (this peer's render of rev 14, not a corpus vector): system/capability/policy-entry (got {pePolH})",
-      pePolH == "00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482", true),
+    -- `minted_under`, the field B C-10 renamed from `parent`), NOT a shared corpus vector: no
+    -- corpus carries it. The landed shape's corpus vector is 35b8798e…; the rev-14 render with
+    -- `parent` was 00fd7e1f… (equal to go's then and py's); pinned after the render, as a
+    -- drift signal.
+    (s!"B3 type-hash vector (this peer's render of rev 14 + C-10, not a corpus vector): system/capability/policy-entry (got {pePolH})",
+      pePolH == "0037895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c", true),
     ("B3 ... and it is no longer the landed corpus render 35b8798e…",
       pePolH != "0035b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", true) ]
   -- K-38: a mint under that entry, before and after the token's revocation
@@ -6158,7 +6189,7 @@ def r15R1 : IO (List (String × Bool × Bool)) := do
   EntityCore.Store.bind pc.store (localAbs pc ("system/capability/policy/" ++ hex kP.identityHash))
     (make "system/capability/policy-entry" (.map
       [(.text "peer_pattern", .text (hex kP.identityHash)), (.text "grants", .array [r56EchoG]),
-       (.text "parent", .bytes deadParent.hash)]))
+       (.text "minted_under", .bytes deadParent.hash)]))
   let nX ← r15Req pc kN [r15X]
   let lE ← r15Req pc kL [r56EchoG]
   let lX ← r15Req pc kL [r15X]
@@ -6207,7 +6238,7 @@ def r15R2 : IO (List (String × Bool × Bool)) := do
   -- an unresolvable parent: the peer's own grant re-minted naming a parent nothing holds
   let d ← registerDemo pr "app/r15u"
   let nowhere := (make "test/r15-nowhere" (.map [(.text "n", .uint 1)])).hash
-  let (g, s) := EntityCore.Peer.mintTokenAt pr (← EntityCore.Net.nowMs ()) pr.identity.identityHash (some nowhere) none []
+  let (g, s) := EntityCore.Peer.mintTokenAt pr (← EntityCore.Net.nowMs ()) pr.identity.identityHash none none [] (some nowhere)
   EntityCore.Store.bind pr.store (grantPathFor pr.localPeer "app/r15u") g
   EntityCore.Store.bind pr.store (localAbs pr ("system/signature/" ++ hex g.hash)) s
   let u1 ← r14Call pr "app/r15u"
@@ -6743,7 +6774,13 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
     let sg := EntityCore.Identity.signEntity peer.identity p
     { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
                               ++ [(p.hash, p), (sg.hash, sg)] }
-  let rehello (data : Value) : Envelope := { first with root := make "system/protocol/connect/hello" data }
+  -- A hello rebuilt for a row is sent with a proof that covers it (K-2), so each row below
+  -- still tests its own §4.7 step, not K-2.
+  let rehello (data : Value) : Envelope :=
+    let hl := make "system/protocol/connect/hello" data
+    let (p, sg) := EntityCore.Peer.sessionProof peer "responder" h hl.hash
+    { root := hl, included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
+                              ++ [(p.hash, p), (sg.hash, sg)] }
   let helloData (drop : String) : Value := match first.root.data with
     | .map kvs => .map (kvs.filter (fun kv => match kv.1 with | .text t => t != drop | _ => true))
     | v => v
@@ -6772,6 +6809,20 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
     ("S2 §4.7 (8): hello without protocols -> refused", (chk (rehello (helloData "protocols"))).isSome, true),
     ("S2 §4.7 (8): hello without timestamp -> refused", (chk (rehello (helloData "timestamp"))).isSome, true),
     ("S2 §4.7 (8) antecedent: hello without the optional skew_ms authenticates", (chk (rehello (helloData "skew_ms"))).isNone, true),
+    ("K-1/K-2 first frame: the proof names channel ecs and covers the hello's hash",
+      textField proof "channel" == some "ecs"
+        && (match bytesField proof "declarations" with | some d => baEq d first.root.hash | none => false), true),
+    ("K-2: the hello altered under its proof (skew_ms dropped, proof unchanged) -> refused",
+      (chk { first with root := make "system/protocol/connect/hello" (helloData "skew_ms") }).isSome, true),
+    ("K-1: a proof naming another binding (tls13) -> refused",
+      (chk (let p := make "system/protocol/connect/session-proof" (.map
+              [(.text "role", .text "responder"), (.text "peer_id", .text peer.localPeer),
+               (.text "channel", .text "tls13"), (.text "binding", .bytes h)])
+            let sg := EntityCore.Identity.signEntity peer.identity p
+            { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
+                                      ++ [(p.hash, p), (sg.hash, sg)] })).isSome, true),
+    ("K-1/K-2 absence still accepted (A-79): a proof with neither field authenticates",
+      (chk (reproof "responder" peer.localPeer h)).isNone, true),
     -- §4.7 0.8.3.26 "the included proof" is singular: zero or two-plus fail closed.
     ("S2 §4.7 first frame with NO session-proof -> refused (the initiator ends the session, no frame)",
       (chk { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash) }).isSome, true),
@@ -7106,7 +7157,8 @@ def s5Cases : IO (List (String × Bool × Bool)) := do
 /-- This peer's render of the three 4.7 connect types (pinned; see s6Cases). -/
 def HELLO_HASH : String := "0071cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3"
 def AUTH_HASH : String := "00c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371"
-def PROOF_HASH : String := "00f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79"
+-- K-1/K-2 (channel DRAFT 3): `channel` and `declarations`, both optional (absence accepted, A-79).
+def PROOF_HASH : String := "00251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335"
 
 -- ── S6: connection state and types (§3.13, ENTITY-NATIVE-TYPE-SYSTEM 4.7) ────────
 
@@ -7159,9 +7211,10 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
                  ("system/protocol/connect/authenticate", typeHashOf "system/protocol/connect/authenticate"),
                  ("system/protocol/connect/session-proof", typeHashOf "system/protocol/connect/session-proof")]
   for (n, hsh) in hashes do IO.println s!"TYPEHASH | {n} | {hsh}"
+  let proofTH := typeHashOf "system/protocol/connect/session-proof"
   pure [
     ("S6 the §9.5 floor is 54 types, each published at bootstrap", names.length == 54 && published.length ≥ 54, true),
-    ("S6 session-proof is served: role, peer_id, binding", fieldsOf "system/protocol/connect/session-proof" == ["role", "peer_id", "binding"], true),
+    ("S6 session-proof is served: role, peer_id, channel, declarations, binding (K-1, K-2)", fieldsOf "system/protocol/connect/session-proof" == ["role", "peer_id", "channel", "declarations", "binding"], true),
     ("S6 hello per 4.7: peer_id, protocols, timestamp, hash_formats, key_types, skew_ms — no nonce",
       fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"], true),
     ("S6 authenticate per 4.7: no nonce; protocols, timestamp, grant declared",
@@ -7179,7 +7232,7 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
     -- diffed against the oracle's at the re-pin.
     ("S6 type hash: system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello" == HELLO_HASH, true),
     ("S6 type hash: system/protocol/connect/authenticate", typeHashOf "system/protocol/connect/authenticate" == AUTH_HASH, true),
-    ("S6 type hash: system/protocol/connect/session-proof", typeHashOf "system/protocol/connect/session-proof" == PROOF_HASH, true) ]
+    (s!"S6 type hash: system/protocol/connect/session-proof (got {proofTH})", typeHashOf "system/protocol/connect/session-proof" == PROOF_HASH, true) ]
 
 -- ── §4.10 (e)–(h): the pre-authentication bounds ───────────────────────────────
 
@@ -7255,7 +7308,7 @@ def b2Cases : IO (List (String × Bool × Bool)) := do
   let reg ← r14Register p tReg "app/b2-none" none
   let gReg ← grantAt "app/b2-none"
   let regEmpty := match gReg.bind (field · "grants") with | some (.array []) => true | _ => false
-  let regParent := match gReg.bind (bytesField · "parent") with | some h => baEq h tReg.1.hash | none => false
+  let regParent := match gReg.bind (bytesField · "minted_under") with | some h => baEq h tReg.1.hash | none => false
   -- ... and its grant removed, the absence is NOT accepted: 403, and its bound is a refusal
   unbindOwnGrant p "app/b2-none"
   let rReg ← rdSend p EntityCore.Peer.openGrantsScope "app/b2-none" "run"
@@ -7277,7 +7330,7 @@ def b2Cases : IO (List (String × Bool × Bool)) := do
     ("B-2 it holds no authority of its own: an own write is refused", ownW, false),
     (s!"B-2 a CALLER's register declaring no scope -> 200 (got {reg})", reg.1 == 200, true),
     ("B-2 ... its grant IS written, EMPTY", regEmpty, true),
-    ("B-2 ... carrying `parent` = the presented capability (the revocation link)", regParent, true),
+    ("B-2 ... carrying `minted_under` = the presented capability (the revocation link, B C-10)", regParent, true),
     (s!"B-2 that grant unbound -> 403 permission_denied, the absence is NOT accepted (got {rReg})",
       rReg == (403, "permission_denied"), true),
     ("B-2 ... and its serve bound is a refusal (none), not an empty-or-unbounded stand-in", regBound.isNone, true),

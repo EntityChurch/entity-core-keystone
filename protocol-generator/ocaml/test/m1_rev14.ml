@@ -268,19 +268,19 @@ let b2 ~check =
   let g = grant_entity p "app/b2/in" in
   check "B2 ... the grant is exactly what was asked" (match g with Some g -> Model.field g "grants" = Some (Cbor.Array within) | None -> false);
   check "B2 ... its expires_at is the token's" (Option.bind g (fun g -> Model.uint_field g "expires_at") = Some e);
-  check "B2 ... its parent is the token's content hash" (Option.bind g (fun g -> Model.bytes_field g "parent") = Some tk.Model.hash);
+  check "B2 ... its parent is the token's content hash" (Option.bind g (fun g -> Model.bytes_field g "minted_under") = Some tk.Model.hash);
   let tn, tns = Peer.mint_token p ~grantee_hash:(h c) ~grants:reg_grants () in
   row ~check "B2 register under a token with NO expires_at -> 200" (register p cc ~by:c ~cap:(tn, tns) "app/b2/inf" ~extra:(rs within)) ok200;
   let g = grant_entity p "app/b2/inf" in
   check "B2 ... the grant has no expires_at" (match g with Some g -> Model.field g "expires_at" = None | None -> false);
-  check "B2 ... and its parent is that token" (Option.bind g (fun g -> Model.bytes_field g "parent") = Some tn.Model.hash);
+  check "B2 ... and its parent is that token" (Option.bind g (fun g -> Model.bytes_field g "minted_under") = Some tn.Model.hash);
   row ~check "B2 register beyond the caller's token (tree put) -> 403 scope_exceeds_authority"
     (register p cc ~by:c ~cap:(tk, tks) "app/b2/out" ~extra:(rs [ grant ~handlers:[ "system/tree" ] ~operations:[ "put" ] ~resources:[ "app/b2/*" ] ])) sea;
   check "B2 ... nothing is registered" (at p (abs p "app/b2/out") = None && grant_entity p "app/b2/out" = None);
   check "B2 a handler the PEER registers carries no parent and no expires_at"
     (register_demo p "app/b2/self" [] = 200
      && match grant_entity p "app/b2/self" with
-        | Some g -> Model.field g "parent" = None && Model.field g "expires_at" = None
+        | Some g -> Model.field g "minted_under" = None && Model.field g "expires_at" = None
         | None -> false)
 
 (* ── B3 -- S-15 at configure ──────────────────────────────────────────────────── *)
@@ -299,7 +299,7 @@ let b3 ~check =
      | Some d -> Model.map_get d "type_ref" = Some (Cbor.Text "primitive/uint") && Model.map_get d "optional" = Some (Cbor.Bool true)
      | None -> false);
   check "B3 ... and parent (optional system/hash)"
-    (match field_def "system/capability/policy-entry" "parent" with
+    (match field_def "system/capability/policy-entry" "minted_under" with
      | Some d -> Model.map_get d "type_ref" = Some (Cbor.Text "system/hash") && Model.map_get d "optional" = Some (Cbor.Bool true)
      | None -> false);
   let p = fresh '\xbb' in
@@ -310,30 +310,30 @@ let b3 ~check =
   let x = Identity.of_seed (String.make 32 '\xbd') in
   let gx = [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/x/*" ] ] in
   row ~check "B3 configure within an expiring token, the caller supplying its own expires_at and parent -> 200"
-    (configure p cc ~by:c ~cap:(tk, tks) ~extra:[ u64 "expires_at" 1L; (Cbor.Text "parent", Cbor.Bytes (String.make 33 '\x11')) ] x.Identity.peer_id gx) ok200;
+    (configure p cc ~by:c ~cap:(tk, tks) ~extra:[ u64 "expires_at" 1L; (Cbor.Text "minted_under", Cbor.Bytes (String.make 33 '\x11')) ] x.Identity.peer_id gx) ok200;
   let en = policy_at p x.Identity.peer_id in
   check "B3 ... the stored entry's expires_at is the TOKEN's (the peer sets it)" (Option.bind en (fun e -> Model.uint_field e "expires_at") = Some e);
-  check "B3 ... its parent is the token's content hash" (Option.bind en (fun e -> Model.bytes_field e "parent") = Some tk.Model.hash);
+  check "B3 ... its parent is the token's content hash" (Option.bind en (fun e -> Model.bytes_field e "minted_under") = Some tk.Model.hash);
   check "B3 ... its grants are what was configured" (match en with Some en -> Model.field en "grants" = Some (Cbor.Array gx) | None -> false);
   let tn, tns = Peer.mint_token p ~grantee_hash:(h c) ~grants:cfg_grants () in
   let y = Identity.of_seed (String.make 32 '\xbe') in
   row ~check "B3 configure under a token with no expires_at -> 200" (configure p cc ~by:c ~cap:(tn, tns) y.Identity.peer_id gx) ok200;
   let en = policy_at p y.Identity.peer_id in
   check "B3 ... the entry has no expires_at, and its parent is that token"
-    (match en with Some en -> Model.field en "expires_at" = None && Model.bytes_field en "parent" = Some tn.Model.hash | None -> false);
+    (match en with Some en -> Model.field en "expires_at" = None && Model.bytes_field en "minted_under" = Some tn.Model.hash | None -> false);
   row ~check "B3 configure beyond the caller's token -> 403 scope_exceeds_authority"
     (configure p cc ~by:c ~cap:(tk, tks) "default" [ grant ~handlers:[ "system/tree" ] ~operations:[ "put" ] ~resources:[ "app/*" ] ]) sea;
   (* The peer's own act (no caller): neither field, whatever the input carried. *)
   let z = Identity.of_seed (String.make 32 '\xbf') in
   let exec =
     Wire.make_execute ~request_id:"b3" ~uri:"system/capability" ~operation:"configure"
-      ~params:(entry_with ~extra:[ u64 "expires_at" 5L; (Cbor.Text "parent", Cbor.Bytes (String.make 33 '\x12')) ] z.Identity.peer_id gx)
+      ~params:(entry_with ~extra:[ u64 "expires_at" 5L; (Cbor.Text "minted_under", Cbor.Bytes (String.make 33 '\x12')) ] z.Identity.peer_id gx)
       ~author:(h p.Peer.identity) ()
   in
   check "B3 an entry the PEER writes itself -> 200, carrying neither expires_at nor parent"
     ((Peer.capability_handler p exec ~caller_cap:None).Peer.status = 200
      && match policy_at p z.Identity.peer_id with
-        | Some en -> Model.field en "expires_at" = None && Model.field en "parent" = None
+        | Some en -> Model.field en "expires_at" = None && Model.field en "minted_under" = None
         | None -> false)
 
 (* ── B4 -- the readers check parent ─────────────────────────────────────────── *)
@@ -368,7 +368,7 @@ let b4a ~check =
   row ~check "B4 ANTECEDENT: a handler the peer registered itself (no parent) runs -> 200" (call p cc ~by:c "app/b4/self") ok200;
   (* A grant whose parent resolves nowhere in durable state: S-7 reads it as revoked. *)
   let orphan, _ =
-    Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~parent:(String.make 1 '\x00' ^ String.make 32 '\x5a') ~grants:[] ()
+    Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~minted_under:(String.make 1 '\x00' ^ String.make 32 '\x5a') ~grants:[] ()
   in
   rebind_grant p "app/b4/self" orphan;
   row ~check "B4 a handler grant whose parent does not resolve -> 403 permission_denied" (call p cc ~by:c "app/b4/self") M1_rev11.pd
@@ -463,7 +463,7 @@ let b5 ~check =
   let g = grant_entity p "app/b5/h" in
   check "B5 the handler grant's parent is the leaf, and S-7 resolves it from durable state alone (not revoked)"
     (match g with
-     | Some g -> Model.bytes_field g "parent" = Some leaf.Model.hash && not (Capability.is_revoked ~local_peer:p.Peer.local_peer ~store:p.Peer.store g [])
+     | Some g -> Model.bytes_field g "minted_under" = Some leaf.Model.hash && Peer.minted_under_live p g
      | None -> false);
   row ~check "B5 ANTECEDENT: the handler runs -> 200" (call p cc ~by:c "app/b5/h") ok200;
   row ~check "B5 revoke the ROOT (two links above the grant) -> 200" (revoke p root.Model.hash) ok200;

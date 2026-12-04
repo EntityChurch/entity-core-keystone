@@ -212,3 +212,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   per peer per reading (e.g. go `TestRfExactlyOneSessionProof`, haskell `Rev15Spec`/`SessionPeerSpec` A1–A3, swift
   `SessionAlignTests`), which hold each peer to the reading; the lifecycle paragraph is the process check, read by
   every overseer. There is no gate that detects a NEW split — that remains the report diff.
+
+- **PARALLEL PER-PEER BUILDERS SHARE `/tmp`, AND A FIXED SCRATCH NAME IS A CROSS-PEER WRITE (2026-10-15).** Five
+  builders ran the M1 re-pin at once, one worktree each. The haskell and ocaml builders both saved plant backups
+  as `/tmp/cap.bak` and `/tmp/peer.bak`; haskell's restore wrote OCaml source into two `.hs` files. It was caught
+  because the haskell suite went red, repaired from git, and ocaml's merged commit was re-verified by rebuilding
+  and re-running its suite on `dev` (71/71, 1676/1676). **Mechanism:** a worktree isolates the tree, not the
+  host; every absolute scratch path is shared. **Enforcement point, until it is a tool:** a parallel builder's
+  prompt names its scratch directory **inside its own worktree** (`output/scratch/`), and after a parallel sweep
+  every merged peer's suite is re-run on the merged tree before the census, whatever its builder reported.
+- **A fresh per-peer worktree is missing gitignored build inputs (2026-10-15).** ocaml's `run-s2.sh` needs the
+  codec build at `ffi-generator/c-abi/entity-core-codec-ffi-c/build/`, and swift's needs `.build/` (its
+  dependency checkouts). Both are gitignored, so a `git worktree add` has neither, and the first run fails for a
+  reason that is not the change. Copy them in from the main checkout before the first build.

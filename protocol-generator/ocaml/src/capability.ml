@@ -1209,6 +1209,13 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
   let f = now_ms () in
   match collect_chain capability ~resolve_fn with
   | Error _ -> Chain_denied
+  (* B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
+     `minted_under` is refused 403 capability_denied -- at ANY link of the presented
+     chain, not the leaf alone (a stored grant reached as an ancestor is presented too).
+     `minted_under` marks a grant minted at a caller's request, which is the handler's
+     dispatch authority and never a credential. Without this, the renamed grant would
+     verify as a root token: the rename alone fails open. *)
+  | Ok chain when List.exists (fun c -> Model.field c "minted_under" <> None) chain -> Chain_denied
   | Ok chain ->
       let root = List.nth chain (List.length chain - 1) in
       let root_ok =

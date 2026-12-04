@@ -479,16 +479,39 @@ public actor Peer {
             ("key_types", .array([.text("ed25519")])),
             ("skew_ms", .uint(skewMs)),
         ])
-        let proof = try Peer.sessionProof(role: "responder", peerID: localPeerID, binding: binding)
+        // K-2: the proof covers the declarations it is sent with — the hello's content hash.
+        let proof = try Peer.sessionProof(role: "responder", peerID: localPeerID, binding: binding,
+                                          declarations: hello.hash)
         let sig = try identity.signatureEntity(target: proof.hash)
         return try Wire.encodeEnvelope(root: hello, included: [identity.peerEntity, proof, sig])
     }
 
-    /// A `system/protocol/connect/session-proof` (§3.8, §4.6).
-    static func sessionProof(role: String, peerID: String, binding: [UInt8]) throws(CodecError) -> BuiltEntity {
-        try Model.make(type: "system/protocol/connect/session-proof", fields: [
-            ("role", .text(role)), ("peer_id", .text(peerID)), ("binding", .bytes(binding)),
-        ])
+    /// A `system/protocol/connect/session-proof` (§3.8, §4.6), naming its channel binding
+    /// (K-1, core channel proposal §3: `"ecs"`, the one binding this peer runs) and covering the
+    /// declaration entity it is sent with (K-2: `declarations` = that entity's content hash).
+    static let channelName = "ecs"
+    /// `declarations: nil` builds a proof without the field (tests of the tolerated absence).
+    static func sessionProof(role: String, peerID: String, binding: [UInt8],
+                             declarations: [UInt8]? = nil,
+                             channel: String? = channelName) throws(CodecError) -> BuiltEntity {
+        var fields: [(String, CBORValue)] = [("role", .text(role)), ("peer_id", .text(peerID))]
+        if let c = channel { fields.append(("channel", .text(c))) }
+        if let d = declarations { fields.append(("declarations", .bytes(d))) }
+        fields.append(("binding", .bytes(binding)))
+        return try Model.make(type: "system/protocol/connect/session-proof", fields: fields)
+    }
+
+    /// K-1 and K-2 at a verifier: a proof naming another binding, or covering declarations other
+    /// than `declared`'s, is a failed proof. ABSENCE of either is still accepted: emit first,
+    /// enforce second (channel DRAFT 3 §3, py CH-PY-1), until the cohort's trigger is named (A-79).
+    static func proofBindsChannelAndDeclarations(_ proof: CBORValue, declared: [UInt8]) -> Bool {
+        if let ch = proof.mapValue("channel") {
+            guard ch.textValue == channelName else { return false }
+        }
+        if let d = proof.mapValue("declarations") {
+            guard let b = d.bytesValue, b.elementsEqual(declared) else { return false }
+        }
+        return true
     }
 
     // MARK: - Dispatch chain (§6.5)
@@ -764,7 +787,7 @@ public actor Peer {
         guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return nil }
         guard Capability.temporalFieldsRepresentable(g) else { return nil }
         let now = nowMillis()
-        if let parentHash = g.data.bytesAt("parent") {
+        if let parentHash = g.data.bytesAt("minted_under") {  // B C-10: S-15 rule 3's link
             // The grant's END is its own `expires_at` (= the parent's); its START is carried
             // by the parent link (§5.5's predicate over the parent, below), not by the
             // grant's `created_at`, the registration instant.
@@ -772,7 +795,10 @@ public actor Peer {
                                       f: now) == .valid else { return nil }
             guard let parent = await store.getByHash(parentHash) else { return nil }
             guard Capability.linkValidity(parent, now: now) == .valid else { return nil }
-            if await isRevoked(cap: g, capHash: gh, snapshot: [:]) { return nil }
+            // The grant's own marker, then the link's chain: `minted_under` is not a §5.5
+            // link, so `is_revoked` does not walk across it on its own.
+            if await revocationMarkerExists(gh) { return nil }
+            if await isRevoked(cap: parent, capHash: parentHash, snapshot: [:]) { return nil }
             return g
         }
         if let nb = g.data.uintAt("not_before"), now < nb { return nil }
@@ -901,6 +927,11 @@ public actor Peer {
         let snapshot = await chainSnapshot(of: cap, included: env.included)
         view = snapshot
         let resolver: Capability.Resolver = { h in snapshot[HashKey(h)] }
+        // B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
+        // `minted_under` — at ANY link of the presented chain — is a grant minted at a caller's
+        // request, which is the minting peer's dispatch authority and never presented.
+        if (Capability.collectChain(cap, resolve: resolver) ?? [cap]).contains(where: {
+            $0.data.mapValue("minted_under") != nil }) { return .authzDeny(code: "capability_denied") }
         // §4.10(b) resource bound: a chain exceeding max depth is rejected as 400
         // chain_depth_exceeded (structural excess) BEFORE the per-link authz walk —
         // distinct from 403 capability_denied. Arch v7.75 ruling: 400 lets the caller

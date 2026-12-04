@@ -225,11 +225,11 @@ spec = describe "S2: authenticate on the session — §4.7's refusal order, §4.
     it "peer_id: another peer's" $ bad [("peer_id", VText (idPeerId (seedIdentity 0x63)))]
     -- K-2 (spike, channel DRAFT 3): the proof covers the declarations it is sent with
     it "(K-2) declarations: another authenticate's hash" $ bad [("declarations", VBytes (BS.cons 0x00 (BS.replicate 32 0x6a)))]
-    it "(K-2) declarations: absent" $ do
+    -- absence on ecs is accepted until the fold (foldTrigger; FoldTriggerSpec drives both arms)
+    it "(K-2) declarations: absent -> accepted on ecs until the fold" $ do
       h <- fresh
       let (a, _) = authWith h True [] []
-      run h "authenticate" a (proofFor h [] True) `shouldReturn` (401, Just "authentication_failed")
-      isEstablished h `shouldReturn` False
+      fst <$> run h "authenticate" a (proofFor h [] True) `shouldReturn` 200
     it "no proof at all" $ do
       h <- fresh
       let (a, _) = authWith h True [] []
@@ -262,3 +262,25 @@ spec = describe "S2: authenticate on the session — §4.7's refusal order, §4.
     c <- runAuth h (authWith h True [] [])
     map snd [a, b, c] `shouldNotContain` [Just "invalid_nonce"]
     map snd [a, b, c] `shouldNotContain` [Just "connection_sequence_error"]
+
+  -- K-1 / K-2 (core channel proposal §3, go 03e8b27), §4.6 step 1 at the responder:
+  -- a proof naming another binding, or covering declarations other than the
+  -- authenticate it arrived with, is 401 authentication_failed. ABSENCE is accepted
+  -- until the trigger is named (emit first, enforce second). The proof is signed.
+  describe "K-1/K-2 at step 1" $ do
+    let signedProof h set = proofFor h set True
+        authOnly h = fst (authWith h True [] [])
+    it "(K0) channel \"ecs\" and declarations = the authenticate's hash -> 200" $ do
+      h <- fresh
+      let a = authOnly h
+      runAuth h (a, signedProof h [("channel", VText "ecs"), ("declarations", VBytes (entHash a))]) `shouldReturn` (200, Nothing)
+    it "(K1) channel naming another binding -> 401 authentication_failed" $ do
+      h <- fresh
+      let a = authOnly h
+      runAuth h (a, signedProof h [("channel", VText "tls13"), ("declarations", VBytes (entHash a))]) `shouldReturn` (401, Just "authentication_failed")
+    it "(K2) declarations naming another authenticate -> 401 authentication_failed" $ do
+      h <- fresh
+      let a = authOnly h
+          other = fst (authWith h True [("timestamp", VUInt 2)] [])
+      runAuth h (a, signedProof h [("channel", VText "ecs"), ("declarations", VBytes (entHash other))]) `shouldReturn` (401, Just "authentication_failed")
+

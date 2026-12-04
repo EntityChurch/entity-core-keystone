@@ -230,7 +230,7 @@ let frame_by ?(root = fun r -> r) ?(proof = fun p -> p) ?(peer = fun p -> p) ?(s
             [ (Cbor.Text "peer_id", Cbor.Text id.Identity.peer_id); (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]);
               (Cbor.Text "timestamp", Cbor.Uint (Peer.now_ms ())) ]))
   in
-  let pr = proof (Peer.session_proof ~role:"responder" ~peer_id:id.Identity.peer_id ~binding) in
+  let pr = proof (Peer.session_proof ~role:"responder" ~peer_id:id.Identity.peer_id ~binding ()) in
   let pe = peer id.Identity.peer_entity in
   let sg = Identity.sign_entity (Option.value ~default:id signer) pr in
   let sg =
@@ -257,7 +257,7 @@ let s2 ~check =
   row ~check "S2 initiator check 4: a key_type it cannot verify"
     (v (frame_by ~peer:(fun _ -> peer_entity_as ~key_type:"ed448" who) who ~binding:b)) "end";
   row ~check "S2 initiator check 5: the proof's role is initiator (a reflected proof)"
-    (v (frame_by ~proof:(fun _ -> Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:b) who ~binding:b)) "end";
+    (v (frame_by ~proof:(fun _ -> Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:b ()) who ~binding:b)) "end";
   row ~check "S2 initiator check 5: the proof binds another session's h"
     (v (frame_by who ~binding:(String.make 32 'z'))) "end";
   row ~check "S2 initiator check 6: no signature over the proof" (v (frame_by ~sign:false who ~binding:b)) "end";
@@ -716,7 +716,7 @@ let sa_b2 ~check =
   row ~check "SA B2 ANTECEDENT: a caller registers a no-scope handler" (sc (Sess.code_of o)) "200";
   check "SA B2 ... and its grant IS written, empty, with the caller's token as parent"
     (match Store.get_at r.Peer.store ~path:(abs r "system/capability/grants/app/b2") with
-     | Some g -> Model.field g "grants" = Some (Cbor.Array []) && Model.bytes_field g "parent" = Some rcap.Model.hash
+     | Some g -> Model.field g "grants" = Some (Cbor.Array []) && Model.bytes_field g "minted_under" = Some rcap.Model.hash
      | None -> false);
   check "SA B2 ... and register-result.grant is present" (Model.field o.Peer.result "grant" <> None)
 
@@ -724,7 +724,7 @@ let sa ~check =
   (* A1, in-process *)
   let p = rd_peer () in
   let two_proofs conn =
-    let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') in
+    let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') () in
     Sess.proof_inc who ~binding:conn.Peer.binding @ inc [ stray; Identity.sign_entity who stray ]
   in
   let auth_with conn included =
@@ -745,7 +745,7 @@ let sa ~check =
   let v env = match Peer.verify_first_frame ~expect:who.Identity.peer_id ~binding:b env with Ok _ -> "ok" | Error _ -> "end" in
   let good = frame_by who ~binding:b in
   row ~check "SA A1 initiator ANTECEDENT: one responder proof" (v good) "ok";
-  let stray = Peer.session_proof ~role:"responder" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') in
+  let stray = Peer.session_proof ~role:"responder" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') () in
   row ~check "SA A1 initiator: two responder proofs, one valid -> the session ends"
     (v { good with Model.included = good.Model.included @ inc [ stray; Identity.sign_entity who stray ] }) "end";
   row ~check "SA A1 initiator: zero responder proofs -> the session ends"
@@ -754,7 +754,7 @@ let sa ~check =
   (* A1 + A2 on the wire *)
   let p, port = M1_rx.serve ~conformance:true () in
   let c = Sess.connect ~port ~expect:p.Peer.local_peer in
-  let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') in
+  let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') () in
   let env = { Model.root = Sess.connect_exec "authenticate" (Sess.auth_params who);
               included = Sess.proof_inc who ~binding:(Session.binding c.Sess.s) @ inc [ stray; Identity.sign_entity who stray ] } in
   row ~check "SA A1 wire: two proofs, one valid -> coded" (sc (Sess.rpc c env)) "401 authentication_failed";

@@ -27,7 +27,7 @@ let connect_exec ?(rid = "authenticate") op (params : Model.entity) : Model.enti
    false leaves the signature out. *)
 let proof_inc ?(role = "initiator") ?proof_peer_id ?(sign = true) (who : Identity.t) ~(binding : string) =
   let proof =
-    Peer.session_proof ~role ~peer_id:(Option.value ~default:who.Identity.peer_id proof_peer_id) ~binding
+    Peer.session_proof ~role ~peer_id:(Option.value ~default:who.Identity.peer_id proof_peer_id) ~binding ()
   in
   let sg = Identity.sign_entity who proof in
   [ (who.Identity.identity_hash, who.Identity.peer_entity); (proof.Model.hash, proof) ]

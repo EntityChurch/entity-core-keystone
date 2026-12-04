@@ -1,14 +1,14 @@
 {
   "peer_addr": "127.0.0.1:7777",
   "peer_id": "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg",
-  "timestamp": "2026-10-13T21:55:54Z",
+  "timestamp": "2026-10-15T17:56:50Z",
   "summary": {
-    "total": 856,
-    "passed": 401,
+    "total": 862,
+    "passed": 407,
     "warned": 339,
     "failed": 0,
     "skipped": 116,
-    "elapsed_ms": 4691,
+    "elapsed_ms": 5897,
     "self_checks": 4
   },
   "checks": [
@@ -18,7 +18,7 @@
       "severity": "PASS",
       "message": "TCP connection established",
       "spec_ref": "V7 §8",
-      "elapsed_ms": 0
+      "elapsed_ms": 1
     },
     {
       "category": "connectivity",
@@ -130,7 +130,7 @@
       "severity": "PASS",
       "message": "unknown op on registered handler → 501/unsupported_operation (control get=200/\"\")",
       "spec_ref": "V7 §3.3 / §9.1 (0.8.2.7)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "connectivity",
@@ -2344,7 +2344,7 @@
       "category": "type_system",
       "name": "type_system_protocol_execute_match",
       "severity": "WARN",
-      "message": "hash mismatch with 1 structural difference(s) (open-type-tolerable): [field \"audience\": optional locally, missing remotely (spec: primitive/string?)] (local: ecf-sha256:a31067c4f1d8e1eb443a3a9fcb40a6751658b8628ba3af0e67f75ecee589054e, remote: ecf-sha256:71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77)",
+      "message": "hash mismatch with 1 structural difference(s) (open-type-tolerable): [field \"audience\": optional locally, missing remotely (spec: system/peer-id?)] (local: ecf-sha256:eb373a7ef6a284541713c95c0cf3c5b2ade0a49aaacdc40eb68acb8117501fbd, remote: ecf-sha256:71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77)",
       "spec_ref": "Types §12.3",
       "elapsed_ms": 0
     },
@@ -4288,7 +4288,7 @@
       "category": "handlers",
       "name": "core_register_grant_signature_at_invariant_path",
       "severity": "PASS",
-      "message": "grant signature at system/signature/00b90e98a23e9e0be2503971f5927b49d26d41d28fcb19a1dd1b630fc9a700d7a2 targets grant.content_hash",
+      "message": "grant signature at system/signature/00ba7e859c889f4817d4841b07e136e8988f211fb0e0489a8a2ec192f4c63af766 targets grant.content_hash",
       "spec_ref": "V7 §3.5, v7.74 v0.4 §3.4; PROPOSAL v7.74 §10.1 step 4",
       "elapsed_ms": 0
     },
@@ -4304,7 +4304,7 @@
       "category": "handlers",
       "name": "core_register_unregister_signature_kept",
       "severity": "PASS",
-      "message": "signature at system/signature/00b90e98a23e9e0be2503971f5927b49d26d41d28fcb19a1dd1b630fc9a700d7a2 still bound after unregister",
+      "message": "signature at system/signature/00ba7e859c889f4817d4841b07e136e8988f211fb0e0489a8a2ec192f4c63af766 still bound after unregister",
       "spec_ref": "V7 §6.2/§6.13(a) as amended by core post-0.8.3.25 rev 5 S-7 (K-23; keystone Q-33) — unregister unbinds the manifest, the interface and the grant, and REMOVES NO SIGNATURE: a signature is not authority, and a verified binding is never displaced (S-10). Replaces the v7.74 writer/unregister-symmetry row, which asserted the removal rev 5 withdraws",
       "elapsed_ms": 0
     },
@@ -4352,7 +4352,7 @@
       "category": "capability",
       "name": "request_returns_grant",
       "severity": "PASS",
-      "message": "issued token ecf-sha256:9fc1dc36b6593c2953221022dcb5e6df657a57cfa1c502d12360d89eb67af565",
+      "message": "issued token ecf-sha256:4604fb635801ab464adee902a161825695832b91d8df447e7d3932a963f0c4a8",
       "spec_ref": "V7 §6.2 request → system/capability/grant",
       "elapsed_ms": 0
     },
@@ -4408,7 +4408,7 @@
       "category": "capability",
       "name": "configure_writes_policy_entry",
       "severity": "PASS",
-      "message": "configure wrote policy-entry at system/capability/policy/001f8a53bb2c7e90d4f2e9c246ae9deec51850781c5ffeb6f3fc7c12d0ab7a0a34",
+      "message": "configure wrote policy-entry at system/capability/policy/00a8756f7a1cfd1230026ee17c8e0eae9c79f77b668d0363ac2293f52445be8897",
       "spec_ref": "V7 v7.62 §6.2 §4 + closeout F8 — configure → entry bound at system/capability/policy/{peer_pattern}; fallback segment is literal \"default\" (renamed from \"*\")",
       "elapsed_ms": 0
     },
@@ -4424,7 +4424,7 @@
       "category": "capability",
       "name": "revoke_happy_path_writes_marker",
       "severity": "PASS",
-      "message": "revoke wrote marker at system/capability/revocations/009fc1dc36b6593c2953221022dcb5e6df657a57cfa1c502d12360d89eb67af565 with revoked_at=1791928554995",
+      "message": "revoke wrote marker at system/capability/revocations/004604fb635801ab464adee902a161825695832b91d8df447e7d3932a963f0c4a8 with revoked_at=1792087010566",
       "spec_ref": "V7 v7.62 §5 + §6 — revoke writes marker at system/capability/revocations/{cap_hash_hex} with handler-set revoked_at",
       "elapsed_ms": 0
     },
@@ -4464,7 +4464,7 @@
       "category": "capability",
       "name": "request_mint_temporal_ceiling",
       "severity": "PASS",
-      "message": "over-long request clamped to the caller cap exactly (expires_at=1791932155000) and returned 200 — CAP-5",
+      "message": "over-long request clamped to the caller cap exactly (expires_at=1792090610571) and returned 200 — CAP-5",
       "spec_ref": "V7 §6.2/§5.6 CAP-5 (0.8.1) — request over-long ttl_ms mints a CLAMPED token: 200 AND expires_at == MIN_DEFINED exactly (not a 403, not a `\u003c=` check)",
       "elapsed_ms": 0
     },
@@ -4490,7 +4490,7 @@
       "severity": "PASS",
       "message": "ttl_ms:0 mints an immediately-expired token (created_at, before the caller cap) and an overflowing ttl_ms drops out leaving the caller-cap ceiling — CAP-6; no-ceiling overflow minted NO expiry (term absent, not huge-finite/saturated)",
       "spec_ref": "V7 §5.6 CAP-6 (0.8.1) — ttl_ms:0 = expire immediately (created_at, before caller cap); overflow term drops out (no wrap, no saturate)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "capability",
@@ -5190,6 +5190,22 @@
     },
     {
       "category": "security",
+      "name": "request_audience_other_400",
+      "severity": "PASS",
+      "message": "400/\"invalid_request\"",
+      "spec_ref": "V7 §6.5/§4.2a, core post-0.8.3.25 S-5: a signed request whose audience is another peer → 400 invalid_request, on every channel",
+      "elapsed_ms": 0
+    },
+    {
+      "category": "security",
+      "name": "request_audience_absent_400",
+      "severity": "PASS",
+      "message": "400/\"invalid_request\"",
+      "spec_ref": "V7 §6.5/§4.2a, core post-0.8.3.25 S-5: a signed request with no audience → 400 invalid_request, on every channel",
+      "elapsed_ms": 0
+    },
+    {
+      "category": "security",
       "name": "forged_root_capability",
       "severity": "PASS",
       "message": "correctly rejected with 403 (v7.71 §3.3 authz-class DENY); guarded op is a read, so §2.4a conjuncts 2+3 are vacuous",
@@ -5426,7 +5442,7 @@
       "severity": "PASS",
       "message": "the same chain after revoking its intermediate token (a root-only is_revoked admits it): correctly denied (status 403)",
       "spec_ref": "V7 §5.1/§6.2 (is_revoked, revoke) as amended by core post-0.8.3.25 rev 2 S-7 (K-23) — delegate conn→L0→L1, revoke the INTERMEDIATE L0 at the peer → the same chain MUST be denied (a root-only is_revoked admits it)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "security",
@@ -5434,7 +5450,7 @@
       "severity": "PASS",
       "message": "the same chain after revoking its presented leaf token (a root-only is_revoked admits it): correctly denied (status 403)",
       "spec_ref": "V7 §5.1/§6.2 (is_revoked, revoke) as amended by core post-0.8.3.25 rev 2 S-7 (K-23) — revoke the PRESENTED leaf L1 at the peer → the same chain MUST be denied",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "security",
@@ -5494,6 +5510,14 @@
     },
     {
       "category": "security",
+      "name": "presented_capability_minted_under_403",
+      "severity": "PASS",
+      "message": "presented_capability_minted_under_403: 403/\"capability_denied\"; the same link without it admitted",
+      "spec_ref": "V7 §5.2 step 3 / §5.2a as amended by core post-0.8.3.25 B C-10 (DRAFT 3, ruled): a presented capability that carries minted_under → 403 capability_denied",
+      "elapsed_ms": 0
+    },
+    {
+      "category": "security",
       "name": "restriction_unknown_caveat_denied",
       "severity": "PASS",
       "message": "a link whose delegation_caveats carry a field the verifier does not implement: correctly denied (status 403)",
@@ -5538,7 +5562,7 @@
       "severity": "PASS",
       "message": "none of the floor identity's 3 carried signatures is bound afterwards",
       "spec_ref": "V7 §3.5/§5.1/§6.2/§6.5 as amended by core post-0.8.3.25 rev 9 S-7/S-10 (K-34, carriage persists nothing) — a fresh identity on the floor carries signatures over targets of its choosing in a tree:get's included: none is bound at system/signature/{hex} afterwards",
-      "elapsed_ms": 2
+      "elapsed_ms": 1
     },
     {
       "category": "security",
@@ -5608,7 +5632,7 @@
       "category": "security",
       "name": "s15_register_within_caller_is_that_grant",
       "severity": "PASS",
-      "message": "200, and the grant is exactly the requested scope, expiring with the presented token and naming it as parent",
+      "message": "200, and the grant is exactly the requested scope, expiring with the presented token and naming it as minted_under",
       "spec_ref": "V7 §6.2 register as amended by core post-0.8.3.25 rev 14 S-15 (K-37) — register with a scope the caller holds is 200, and the handler's grant is exactly that scope",
       "elapsed_ms": 1
     },
@@ -5618,7 +5642,7 @@
       "severity": "PASS",
       "message": "200, and the grant is empty",
       "spec_ref": "V7 §6.2 register as amended by core post-0.8.3.25 rev 14 S-15 (K-37) — a caller's handler declaring no scope gets an empty grant",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "security",
@@ -5626,7 +5650,7 @@
       "severity": "PASS",
       "message": "beyond → 403 scope_exceeds_authority; within → 200",
       "spec_ref": "V7 §6.2 configure as amended by core post-0.8.3.25 rev 14 S-15 (K-37) — configure of a policy entry granting what the caller does not hold is 403 scope_exceeds_authority",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "security",
@@ -5850,7 +5874,7 @@
       "severity": "PASS",
       "message": "F63 compose-vs-bypass: out-of-scope sub-dispatch refused (outer 403 capability_denied, relayed) while the in-scope op on the SAME credential succeeded — the narrow handler grant gates operations, the credential relaxes only Dimension 4 (§6.8 E1)",
       "spec_ref": "GUIDE-CONFORMANCE §7a.1 ⛔ + §7a.1a + ENTITY-CORE-PROTOCOL §6.8 (0.8.2.19 E1/F67) — the F63 compose-vs-bypass discriminator: a valid target-minted credential presented to dispatch-outbound (narrow grant = echo only) MUST NOT authorize an OUT-OF-SCOPE sub-dispatch. The credential relaxes Dimension 4 (WHERE); the handler grant still gates operations (WHAT). Paired with an in-scope positive control on the SAME credential so the refusal is attributable to the narrow grant, not a bad credential",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "origination",
@@ -5866,7 +5890,7 @@
       "severity": "PASS",
       "message": "V4a: a credential whose grant carries `constraints: 7` relaxed nothing — refused before reentry (outer=403 \"capability_denied\" inner=0), while the readable control reached the target",
       "spec_ref": "ENTITY-CORE-PROTOCOL §3.6 / §5.2 / §6.8 (0.8.3.24; keystone V2e/V-4) — the same with `constraints: 7` on the credential's grant (keystone measured an M1 peer relaxing Dimension 4 through it)",
-      "elapsed_ms": 0
+      "elapsed_ms": 1
     },
     {
       "category": "origination",
@@ -5880,7 +5904,7 @@
       "category": "concurrency",
       "name": "t1_1_concurrent_demux",
       "severity": "PASS",
-      "message": "N=16 concurrent gets all returned + demuxed correctly; sequential baseline 4.055086ms \u003c 50ms floor, parallel-speedup signal suppressed (peer too fast for noise-free measurement)",
+      "message": "N=16 concurrent gets all returned + demuxed correctly; sequential baseline 4.234906ms \u003c 50ms floor, parallel-speedup signal suppressed (peer too fast for noise-free measurement)",
       "spec_ref": "V7 §6.11(a)(b) — multiplexed reader + per-id demux on one connection",
       "elapsed_ms": 49
     },
@@ -5896,9 +5920,9 @@
       "category": "concurrency",
       "name": "t1_3_no_head_of_line",
       "severity": "PASS",
-      "message": "fast.get latency p50 stable under contention: solo=331.866µs → while-slow=480.207µs (ratio 1.45 ≤ 4.0x)",
+      "message": "fast.get latency p50 stable under contention: solo=629.158µs → while-slow=593.842µs (ratio 0.94 ≤ 4.0x)",
       "spec_ref": "V7 §6.11(a) — fast not gated behind slow on one connection",
-      "elapsed_ms": 57
+      "elapsed_ms": 19
     },
     {
       "category": "concurrency",
@@ -5906,15 +5930,15 @@
       "severity": "PASS",
       "message": "RT-13b Part A: 64 concurrent distinct 16 KB responses over 3 windows all framed cleanly, demuxed by request_id, and were byte-identical — no frame-write splice detected. Best-effort detection; the RT-13b verdict is gated on each peer's Part-B atomicity attestation (keystone §8.4 vacuous-green guard).",
       "spec_ref": "V7 §6.11 a′ / RT-13b Part A — bytes of distinct response frames MUST NOT interleave on one connection under concurrent outbound (best-effort detection; verdict gated on each peer's Part-B attestation)",
-      "elapsed_ms": 96
+      "elapsed_ms": 180
     },
     {
       "category": "concurrency",
       "name": "t2_1_sustained_load",
       "severity": "PASS",
-      "message": "C=16 × K=10000 sustained load: zero drops; p50 stable across windows (first=3.445505ms, last=3.613522ms, ratio 1.05 ≤ 4.0x)",
+      "message": "C=16 × K=10000 sustained load: zero drops; p50 stable across windows (first=3.491802ms, last=3.69695ms, ratio 1.06 ≤ 4.0x)",
       "spec_ref": "V7 §6.11 robustness — no drops, no latency runaway under sustained C×K load",
-      "elapsed_ms": 2268
+      "elapsed_ms": 2246
     },
     {
       "category": "concurrency",
@@ -5922,13 +5946,13 @@
       "severity": "PASS",
       "message": "100 connect → handshake → 1 req → close cycles all succeeded (cycle 100 worked as well as cycle 1 — no observable per-connection resource leak)",
       "spec_ref": "V7 §6.11 robustness — accept loop + per-conn lifecycle across N cycles",
-      "elapsed_ms": 394
+      "elapsed_ms": 379
     },
     {
       "category": "resource_bounds",
       "name": "r1_payload_over_limit",
       "severity": "PASS",
-      "message": "declared_max_payload=16777216 → wrote 16778240-byte length prefix; connection terminated without a 413 frame: read tcp 127.0.0.1:48822-\u003e127.0.0.1:7777: read: connection reset by peer (spec-allowed: 'coded frame OR close'); reconnect + tree.get succeeded (keeps serving)",
+      "message": "declared_max_payload=16777216 → wrote 16778240-byte length prefix; connection terminated without a 413 frame: read tcp 127.0.0.1:50548-\u003e127.0.0.1:7777: read: connection reset by peer (spec-allowed: 'coded frame OR close'); reconnect + tree.get succeeded (keeps serving)",
       "spec_ref": "V7 §4.10(a) (v7.75 §9.1 floor MUST) — oversize inbound → 413 payload_too_large + keeps serving",
       "elapsed_ms": 3
     },
@@ -5938,7 +5962,7 @@
       "severity": "PASS",
       "message": "declared_max_chain_depth=64 → sent 65-deep chain → 400 chain_depth_exceeded; tree.get on the same connection still succeeded (keeps serving)",
       "spec_ref": "V7 §4.10(b) (v7.75 §9.1 floor MUST) — cap chain over max depth → 400 chain_depth_exceeded + keeps serving",
-      "elapsed_ms": 6
+      "elapsed_ms": 5
     },
     {
       "category": "resource_bounds",
@@ -5946,7 +5970,7 @@
       "severity": "WARN",
       "message": "admitted all 256 connections without refusal and kept serving — no self-imposed bound, so admission is delegated externally (systemd / proxy / OS fd limit) or absent; §4.10(c) is a SHOULD, so this is not gated",
       "spec_ref": "V7 §4.10(c) SHOULD (v7.75) — admission bound; clean refusal or external-delegation Warn",
-      "elapsed_ms": 1301
+      "elapsed_ms": 2298
     },
     {
       "category": "resource_effective",
@@ -6072,7 +6096,7 @@
       "category": "universal_address_space",
       "name": "local_peer_relative_equals_absolute",
       "severity": "PASS",
-      "message": "peer-relative \"system/validate/uas/local-relative-1\" ≡ absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-relative-1\" (same entity, hash=ecf-sha256:729a8fed15cf1fe8051caf8ecbd30b790907589f1b692dc52d5099731cf4fb21)",
+      "message": "peer-relative \"system/validate/uas/local-relative-1\" ≡ absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-relative-1\" (same entity, hash=ecf-sha256:b96673bd77a44072a49ed72c5ccd21cc669be595c564a2e0d8fe37c31cc21ed2)",
       "spec_ref": "V7 §1.4 — peer-relative `foo` ≡ absolute `/{localPeerID}/foo` (canonicalization is bidirectional round-trip)",
       "elapsed_ms": 0
     },
@@ -6080,15 +6104,15 @@
       "category": "universal_address_space",
       "name": "local_absolute_equals_peer_relative",
       "severity": "PASS",
-      "message": "absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-absolute-1\" ≡ peer-relative \"system/validate/uas/local-absolute-1\" (same entity, hash=ecf-sha256:21bd1874b3375383cfa86a9f11a119fbe2b26e0f37ff03542f828c2d6631e644)",
+      "message": "absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-absolute-1\" ≡ peer-relative \"system/validate/uas/local-absolute-1\" (same entity, hash=ecf-sha256:2eeceead24473b7043ce052dcfa28e9e216ae5a062f0a510f80dc2a3ac5fd54c)",
       "spec_ref": "V7 §1.4 — absolute `/{localPeerID}/foo` ≡ peer-relative `foo` (inverse round-trip)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "universal_address_space",
       "name": "foreign_namespace_publish_lands_at_absolute_path",
       "severity": "PASS",
-      "message": "foreign \"/1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z/system/validate/uas/probe-1\" binding round-trips (hash=ecf-sha256:18ad5de6405d6d38fbc289f5c8923e025a871771bd29b383502275b6775335a2, 61 bytes)",
+      "message": "foreign \"/1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z/system/validate/uas/probe-1\" binding round-trips (hash=ecf-sha256:da449e48790fe5f0ca366ca7d6396f1bc958047161ea0eefa949be482df4b71e, 61 bytes)",
       "spec_ref": "V7 §1.4 — `tree:put` with Resource.Targets[0]=`/{otherID}/foo` to `entity://localPeer/system/tree` lands a binding at that absolute path (universal address space slot is addressable)",
       "elapsed_ms": 0
     },
@@ -6106,7 +6130,7 @@
       "severity": "PASS",
       "message": "peer-relative \"system/validate/uas/peer-relative-isolation\" canonicalized to local-only (not visible at \"/1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z/system/validate/uas/peer-relative-isolation\")",
       "spec_ref": "V7 §1.4 — peer-relative `foo` ALWAYS canonicalizes to local namespace; tree:get at `/{otherID}/foo` after `tree:put` at `foo` MUST 404 (peer-relative cannot leak to foreign)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "universal_address_space",
@@ -6200,7 +6224,7 @@
       "category": "peer_canonicalization",
       "name": "peer_canon_2_sha256_form_is_not_a_peer_id",
       "severity": "PASS",
-      "message": "0.8.3.21: the SHA-256 form (2KX5aqs8afdpxwTTr7NXngizKFPWvVCjxy9npXLxzVnvJH) of an Ed25519 key is not a peer-id; its canonical form (2KKPbMWGmqY4nz5Rpi6QSVwi8CeiYLi5JrCaoN49XNhBKy) is — one form per key_type",
+      "message": "0.8.3.21: the SHA-256 form (2KPFhKHj5BywfRaDbsqyDv8dG1jNVWfY9sJz3EUMeABmhU) of an Ed25519 key is not a peer-id; its canonical form (2K8fnRPLfkQVR2XJtGdj8xR56ydmHAGS2vqdU7QAq8m6w6) is — one form per key_type",
       "spec_ref": "ENTITY-CORE-PROTOCOL §1.5/§3.6 (0.8.3.21: the SHA-256 form of an Ed25519 key is NOT a peer-id — the former PEER-CANON-2 canonicalize-on-storage vector INVERTED, per the 0.8.3.21 withdrawal of the decode-and-canonicalize carve-out)",
       "elapsed_ms": 0
     },
@@ -6216,7 +6240,7 @@
       "category": "peer_canonicalization",
       "name": "peer_pattern_2_lazy_canon_mint",
       "severity": "PASS",
-      "message": "PEER-PATTERN-2: Base58 peer_pattern (2K9atgvhTY5gFBUeQZheAEk2GhyxN6ynwQGb71F1mL4iMa) accepted in pending-canonicalization state for unknown peer per v7.65 §3.6 rule 3",
+      "message": "PEER-PATTERN-2: Base58 peer_pattern (2KHWF52vdTjr35A9fsNEHZNFN53rA6Xn2zMWWeEapEWvrF) accepted in pending-canonicalization state for unknown peer per v7.65 §3.6 rule 3",
       "spec_ref": "V7 §3.6 (PEER-PATTERN-2: a CANONICAL Base58 peer-id peer_pattern for an unknown peer is accepted at mint; 0.8.3.21 withdrew the v7.65 rule-3 'lazy-canonicalization / pending-canonicalization' framing — one form per key_type, nothing to canonicalize later)",
       "elapsed_ms": 0
     },
@@ -6240,7 +6264,7 @@
       "category": "peer_canonicalization",
       "name": "composition_1_interleaved_chain",
       "severity": "PASS",
-      "message": "COMPOSITION-1: v7.64-shape (hash=00ab761374…) and v7.65-shape (hash=0024da73e7…) entities both valid; envelope interleave validates per v7.65 §2.4",
+      "message": "COMPOSITION-1: v7.64-shape (hash=00fe2851fd…) and v7.65-shape (hash=00cf03ea11…) entities both valid; envelope interleave validates per v7.65 §2.4",
       "spec_ref": "V7 §1.3 v7.65 §2.4 (COMPOSITION-1: cap chain interleaving v7.64-shape and v7.65-shape system/peer entities — both shapes verify against their referenced content_hash)",
       "elapsed_ms": 0
     },
@@ -6490,6 +6514,38 @@
     },
     {
       "category": "session_layer",
+      "name": "session_hello_proof_names_its_channel",
+      "severity": "PASS",
+      "message": "the responder's proof names channel \"ecs\"",
+      "spec_ref": "core channel proposal §3 (K-1, DRAFT 2): the responder's session proof names the binding its value came from — channel = the binding this session runs over",
+      "elapsed_ms": 0
+    },
+    {
+      "category": "session_layer",
+      "name": "session_hello_proof_covers_its_declarations",
+      "severity": "PASS",
+      "message": "the responder's proof covers the hello it is sent with",
+      "spec_ref": "core channel proposal §3 (K-2, DRAFT 3): the responder's session proof carries declarations = the content hash of the hello it is sent with",
+      "elapsed_ms": 0
+    },
+    {
+      "category": "session_layer",
+      "name": "session_authenticate_other_declarations_401",
+      "severity": "PASS",
+      "message": "401/\"authentication_failed\", then the session ended",
+      "spec_ref": "core channel proposal §3 (K-2, DRAFT 3) / §4.6 step 1: an authenticate whose proof's declarations is not the hash of the authenticate it arrived with → 401 authentication_failed",
+      "elapsed_ms": 42
+    },
+    {
+      "category": "session_layer",
+      "name": "session_authenticate_other_channel_401",
+      "severity": "PASS",
+      "message": "401/\"authentication_failed\", then the session ended",
+      "spec_ref": "core channel proposal §3 (K-1, DRAFT 2): an authenticate whose proof names a binding other than the session's → 401 authentication_failed at step 1",
+      "elapsed_ms": 41
+    },
+    {
+      "category": "session_layer",
       "name": "session_authenticate_foreign_binding_401",
       "severity": "PASS",
       "message": "401/\"authentication_failed\", then the session ended",
@@ -6500,9 +6556,9 @@
       "category": "session_layer",
       "name": "session_authenticate_two_proofs_401",
       "severity": "PASS",
-      "message": "401/\"authentication_failed\", then the session ended",
+      "message": "401/\"authentication_failed\" on all 4 attempts, both proof orders, then the session ended",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 B C-5 (ruled 2026-10-13): an authenticate carrying two session-proofs — its own, valid, and another key's, valid for that key — → 401 authentication_failed at step 1: a verifier that picks one has let the sender choose which proof is checked",
-      "elapsed_ms": 41
+      "elapsed_ms": 168
     },
     {
       "category": "session_layer",
@@ -6510,7 +6566,7 @@
       "severity": "PASS",
       "message": "401/\"authentication_failed\", then the session ended",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 — S-2 step 1: a proof with role \"responder\" → 401 authentication_failed",
-      "elapsed_ms": 41
+      "elapsed_ms": 42
     },
     {
       "category": "session_layer",
@@ -6526,7 +6582,7 @@
       "severity": "PASS",
       "message": "401/\"identity_mismatch\", then the session ended",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 — S-2 step 3: a public_key that is not the peer_id's key → 401 identity_mismatch",
-      "elapsed_ms": 41
+      "elapsed_ms": 43
     },
     {
       "category": "session_layer",
@@ -6542,7 +6598,7 @@
       "severity": "PASS",
       "message": "400/\"incompatible_protocol\", then the session ended",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 — S-2 step 0: no common protocol → 400 incompatible_protocol",
-      "elapsed_ms": 42
+      "elapsed_ms": 41
     },
     {
       "category": "session_layer",
@@ -6558,7 +6614,7 @@
       "severity": "PASS",
       "message": "refused, answered once, and the pipelined request was never answered",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 — S-2 (rev 4): a refused authenticate is answered, then the session closes; an EXECUTE pipelined behind it is never answered",
-      "elapsed_ms": 42
+      "elapsed_ms": 41
     },
     {
       "category": "session_layer",
@@ -6574,7 +6630,7 @@
       "severity": "PASS",
       "message": "401/\"not_session_author\"",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 — S-12 (K-22): an EXECUTE whose author is another peer → 401 not_session_author",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "session_layer",
@@ -6582,7 +6638,7 @@
       "severity": "PASS",
       "message": "401/\"authentication_failed\"",
       "spec_ref": "V7 §4.6/§4.7/§6.5 as amended by core post-0.8.3.25 B C-14 (ruled 2026-10-13): an EXECUTE with no author whose target is not system/protocol/connect → 401 authentication_failed — §5.2's signature step is what an absent author fails (was not_session_author under S-12 rev 4)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "session_layer",
@@ -6591,14 +6647,6 @@
       "message": "renew answered 200 with the current grant, carrying its token",
       "spec_ref": "V7 §4.6/§4.7 as amended by core post-0.8.3.25 — S-6 (K-8): connect:renew on an established session returns the current grant, needing neither author nor capability, and carries its token",
       "elapsed_ms": 1
-    },
-    {
-      "category": "session_layer",
-      "name": "session_request_audience_other_400",
-      "severity": "PASS",
-      "message": "400/\"invalid_request\"",
-      "spec_ref": "V7 §6.5/§5.2 as amended by core post-0.8.3.25 — S-5 (K-6): a signed request whose audience is another peer → 400 invalid_request",
-      "elapsed_ms": 0
     },
     {
       "category": "session_layer",
@@ -6877,7 +6925,7 @@
         "probe": {
           "code": "invalid_path",
           "status": 400,
-          "uri": "entity://2KVcFSpM1Ccp3Ejvi3rUjaRLNR9RET7G49vCsy59nWZix9/system/tree"
+          "uri": "entity://2KVHrXDwWs7QjVapBYfJ82LYoPkbwge5ZWnTTqYYoS9XPe/system/tree"
         }
       },
       "elapsed_ms": 0

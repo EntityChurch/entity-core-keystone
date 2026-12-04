@@ -203,6 +203,9 @@ func TestRev14OwnRegistrationGetsNoDefault(t *testing.T) {
 	if v, _ := g.Field("grants"); len(asList(v)) != 0 {
 		t.Errorf("a handler the peer registers itself with no scope got %d grant(s), want none (the default is deleted)", len(asList(v)))
 	}
+	if _, ok := g.Field("minted_under"); ok {
+		t.Error("the peer's own registration carries a minted_under")
+	}
 	if _, ok := g.Field("parent"); ok {
 		t.Error("the peer's own registration carries a parent")
 	}
@@ -252,8 +255,11 @@ func TestRev14RegisterIsAttenuatedFromTheToken(t *testing.T) {
 	if ex, ok := g.Uint("expires_at"); !ok || ex != exp {
 		t.Errorf("grant expires_at %d (present %v), want the token's %d", ex, ok, exp)
 	}
-	if ph, ok := g.Bytes("parent"); !ok || !bytesEqual(ph, wide.Hash) {
-		t.Error("grant parent is not the presented token")
+	if ph, ok := g.Bytes("minted_under"); !ok || !bytesEqual(ph, wide.Hash) {
+		t.Error("grant minted_under is not the presented token (B C-10)")
+	}
+	if _, ok := g.Field("parent"); ok {
+		t.Error("grant carries parent: S-15's link is minted_under (B C-10)")
 	}
 	// A token with no expires_at imposes none.
 	forever := r14Root(t, p, f.y, inc, s7Grant(p.localPeer))
@@ -310,9 +316,9 @@ func TestRev14ConfigureIsAttenuatedFromTheToken(t *testing.T) {
 	put := r11Grant([]string{"system/tree"}, []string{"/" + p.localPeer + "/*"}, []string{"put"})
 	r4Expect(t, r14Configure(p, f.y, cfgOnly.Hash, k.PeerID(), inc, []cbor.Value{put}), 403, "scope_exceeds_authority", "K-37: configure beyond the caller")
 	wide := r14Root(t, p, f.y, inc, s7Grant(p.localPeer), cbor.Entry("expires_at", cbor.Uint(exp)))
-	// The caller's own expires_at / parent are not the caller's to set.
+	// The caller's own expires_at / minted_under are not the caller's to set.
 	r4Expect(t, r14Configure(p, f.y, wide.Hash, k.PeerID(), inc, []cbor.Value{put},
-		cbor.Entry("expires_at", cbor.Uint(exp+999_999)), cbor.Entry("parent", cbor.Bytes(cfgOnly.Hash))), 200, "", "admit: within the caller")
+		cbor.Entry("expires_at", cbor.Uint(exp+999_999)), cbor.Entry("minted_under", cbor.Bytes(cfgOnly.Hash))), 200, "", "admit: within the caller")
 	e, ok := p.store.GetAt("/" + p.localPeer + "/system/capability/policy/" + k.PeerID())
 	if !ok {
 		t.Fatal("no entry")
@@ -320,13 +326,13 @@ func TestRev14ConfigureIsAttenuatedFromTheToken(t *testing.T) {
 	if ex, ok := e.Uint("expires_at"); !ok || ex != exp {
 		t.Errorf("entry expires_at %d (present %v), want the token's %d", ex, ok, exp)
 	}
-	if ph, ok := e.Bytes("parent"); !ok || !bytesEqual(ph, wide.Hash) {
-		t.Error("entry parent is not the presented token")
+	if ph, ok := e.Bytes("minted_under"); !ok || !bytesEqual(ph, wide.Hash) {
+		t.Error("entry minted_under is not the presented token (B C-10)")
 	}
 	// Entries the peer writes itself carry neither.
 	d, _ := p.store.GetAt("/" + p.localPeer + "/system/capability/policy/default")
-	if _, ok := d.Field("parent"); ok {
-		t.Error("the peer's own default entry carries a parent")
+	if _, ok := d.Field("minted_under"); ok {
+		t.Error("the peer's own default entry carries a minted_under")
 	}
 	if _, ok := d.Field("expires_at"); ok {
 		t.Error("the peer's own default entry carries an expires_at")

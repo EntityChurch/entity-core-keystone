@@ -152,7 +152,8 @@ extension Peer {
         ]
         if let cap = presented {
             if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
-            if let h = cap.contentHash { grantFields.append(("parent", .bytes(h))) }
+            // B C-10: S-15 rule 3's link is `minted_under`, never §5.5's `parent`.
+            if let h = cap.contentHash { grantFields.append(("minted_under", .bytes(h))) }
         }
         let grant = try Model.make(type: "system/capability/token", data: .textMap(grantFields))
         await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
@@ -551,19 +552,19 @@ extension Peer {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_expired")
         }
         // S-15 rules 2–3 (rev-14 M1 round, B3): the entry carries the presented capability's
-        // `expires_at` (none if it has none) and its content hash as `parent`, both set HERE —
-        // a caller-supplied `expires_at` or `parent` is dropped, never stored. An entry the
+        // `expires_at` (none if it has none) and its content hash as `minted_under` (B C-10;
+        // was `parent`), both set HERE — a caller-supplied value of either is dropped. An entry the
         // peer writes itself (no caller capability) carries neither.
         var fields: [(String, CBORValue)] = []
         if case let .map(pairs) = p {
             for (k, v) in pairs {
-                guard let key = k.textValue, key != "expires_at", key != "parent" else { continue }
+                guard let key = k.textValue, key != "expires_at", key != "parent", key != "minted_under" else { continue }
                 fields.append((key, v))
             }
         }
         if let cap = ctx.callerCapability {
             if let e = cap.data.uintAt("expires_at") { fields.append(("expires_at", .uint(e))) }
-            if let h = cap.contentHash { fields.append(("parent", .bytes(h))) }
+            if let h = cap.contentHash { fields.append(("minted_under", .bytes(h))) }  // B C-10
         }
         let path = "/" + localPeerID + "/system/capability/policy/" + peerPattern
         guard await ownGrantPermits(ctx, paths: [path]) else {

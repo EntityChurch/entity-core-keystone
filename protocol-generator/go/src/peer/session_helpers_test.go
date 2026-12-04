@@ -65,6 +65,17 @@ func proofIncludedOn(channel string, signer Identity, claimed, role string, h, d
 	return inc
 }
 
+// legacyProof is a 0.8.3.26 proof with neither K-1's `channel` nor K-2's
+// `declarations`: absence is still accepted on dev (A-79), so the helpers that do not
+// hold the authenticate params build this form. TestK1K2* drive the two fields.
+func legacyProof(role, peerID string, h []byte) Entity {
+	return mustEntity("system/protocol/connect/session-proof", cbor.NewMap(
+		cbor.Entry("role", cbor.Text(role)),
+		cbor.Entry("peer_id", cbor.Text(peerID)),
+		cbor.Entry("binding", cbor.Bytes(h)),
+	))
+}
+
 // authenticateOn runs the connect handler's authenticate on c.
 func authenticateOn(p *Peer, c *conn, auth Entity, inc Included) outcome {
 	return connectHandler{p}.handleOp("authenticate", &dispatchCtx{

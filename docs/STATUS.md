@@ -696,8 +696,8 @@ evolving as spec amendments run through the generator.
 ## Conformance state
 
 **46 peers in the tree · 46 measured · 46 at 0-FAIL, at two pins by the tier policy:** tier M1 (5)
-at the current 856-check set `efd636b8…` (2026-10-13, encrypted-session mode, the session in the core
-profile), **0F on all five** — `401P/339W/0F/116S` on four, `402P/338W/0F/116S` on `lean`; the other 41 at
+at the current 862-check set `f216c639…` (2026-10-15, encrypted-session mode, the session in the core
+profile), **0F on all five** — `407P/339W/0F/116S` on four, `408P/338W/0F/116S` on `lean`; the other 41 at
 the retired 778-check set `7aa6f3de…` (2026-09-08), whose modal row is `335P/336W/0F/107S`. The pin is
 a content digest, not a commit; `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set and
 why. Nothing is carried forward from an earlier pin.
@@ -713,6 +713,18 @@ why. Nothing is carried forward from an earlier pin.
 The five rows were re-measured afterwards on 2026-10-05 at the same `798 · 347P/336W/0F/115S`, with no check changing
 verdict. No check in the pinned set drives these rules, so each peer's own unit tests are the evidence for them, and a
 deliberately planted bug turns each test red. The declared spec stayed `0.8.3.24` until the fold; it is now `0.8.3.26`.
+
+**Tier M1 went `856 · 0F` → `862 · 0F` on 2026-10-15, on two more rulings.** A capability field that records
+which grant a handler grant was minted under is renamed `minted_under`, and a capability carrying it is refused
+when presented: such a grant is a peer's own dispatch authority, never a bearer credential. And each side's
+session proof now names the channel binding it was made on and covers the declarations it was sent with, so
+neither can be altered without failing the proof. Measured before the source change, `go` was `862 · 6F` on
+exactly those checks. M1 built both on all five and was re-measured: `862 · 0F`, `407P/339W/0F/116S` on four and
+`408P/338W/0F/116S` on `lean`, executed set `f216c639…`, identical on all five. Against the 856 set: 7 checks
+added (the refusal, the four proof checks, and two audience checks that now apply on every channel) and 1
+removed (the session-only audience check they replace), all PASS. No verdict of a check in both sets moved, and
+`core_gate_fingerprint` did not. A proof that omits either new field is still accepted; when that changes is not
+yet ruled.
 
 **Tier M1 went `828 · 0F` → `856 · 0F` later still on 2026-10-13, on the first rulings that close out the
 session revision.** The oracle now refuses an unauthored request on a session as an authentication failure,
@@ -841,7 +853,7 @@ worse than having none — it minted tokens that outlived their own authority by
 still returned `200`.
 
 **Publication rule is unchanged: "no green report → no publish."** Tier M1's five have a green report
-at the 856-check pin (2026-10-13), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
+at the 862-check pin (2026-10-15), and the other 41 at the then-current 778-check pin (2026-09-08). Per [ADR-0012] they are **cohort-consistent, not independent
 convergence** — they share a generation lineage and, for the FFI-hybrid peers, one codec `.so`.
 
 ## The verification axes

@@ -273,13 +273,14 @@ def ownDeclaresNoScope (pattern : String) : Bool :=
 /-- Mint a root capability token granted by us to `granteeHash`; sign it. -/
 def mintTokenAt (peer : Peer) (createdAt : UInt64) (granteeHash : ByteArray)
     (parent : Option ByteArray) (expiresAt : Option UInt64)
-    (grants : List Value) : Entity × Entity :=
+    (grants : List Value) (mintedUnder : Option ByteArray := none) : Entity × Entity :=
   let data := [(.text "granter", .bytes peer.identity.identityHash),
                (.text "grantee", .bytes granteeHash),
                (.text "grants", .array grants),
                (.text "created_at", .uint createdAt)]
               ++ (match expiresAt with | some e => [(.text "expires_at", .uint e)] | none => [])
               ++ (match parent with | some p => [(.text "parent", .bytes p)] | none => [])
+              ++ (match mintedUnder with | some m => [(.text "minted_under", .bytes m)] | none => [])
   let token := make "system/capability/token" (.map data)
   (token, EntityCore.Identity.signEntity peer.identity token)
 
@@ -546,7 +547,7 @@ def policyEntryLive (peer : Peer) (e : Entity) (now : UInt64) : IO Bool := do
                   EntityCore.Capability.DISCARD_RECORD_R_MS EntityCore.Capability.SKEW_S_MS == .valid
     | none => true
   if !expOk then return false
-  match bytesField e "parent" with
+  match bytesField e "minted_under" with
   | none => pure true
   | some ph => parentValid peer ph now
 
@@ -687,6 +688,11 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
           | .error .tooDeep => pure .chainTooDeep         -- §4.10(b) → 400
           | .error .unreachable => pure .authzDeny        -- broken chain → 403
           | .ok chain =>
+            -- B C-10 (ruled): a presented capability that carries `minted_under` — on any
+            -- link of the presented chain — is refused 403 capability_denied. S-15's
+            -- `minted_under` marks a grant minted at a caller's request (the handler's own
+            -- dispatch authority, grantee = this peer); it is never a bearer credential.
+            if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
             match ← chainOutcomeOf peer env chain with
             | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
             | .deny => pure .authzDeny
@@ -763,20 +769,54 @@ def helloEntity (peer : Peer) (now : UInt64) : Entity :=
            (.text "key_types", .array [.text "ed25519"]),
            (.text "skew_ms", .uint (UInt64.ofNat EntityCore.Capability.SKEW_S_MS))])
 
-/-- This peer's session proof for `role` over binding `h`, and its signature (§4.6). -/
-def sessionProof (peer : Peer) (role : String) (h : ByteArray) : Entity × Entity :=
+/-- The binding this peer's sessions run over. `ecs` is the only one on `dev` (channel
+proposal §4.1); the proof names it (K-1). -/
+def sessionChannel : String := "ecs"
+
+/-- An entity's content hash recomputed at the floor format, as every connect frame is
+authored (§4.5a item 1b) — never the wire-supplied `content_hash` (§4.6 hardening). -/
+def floorHash (e : Entity) : ByteArray := EntityCore.ContentHash.contentHash 0 e.typ e.data
+
+/-- This peer's session proof for `role` over binding `h`, and its signature (§4.6).
+Channel proposal K-1 and K-2 (DRAFT 3): it names the binding its value came from
+(`channel`) and covers the declaration it is sent with (`declarations`, that entity's
+content hash: the `hello` root for the responder, the `authenticate` params for the
+initiator). -/
+def sessionProof (peer : Peer) (role : String) (h : ByteArray) (declarations : ByteArray) :
+    Entity × Entity :=
   let proof := make "system/protocol/connect/session-proof"
     (.map [(.text "role", .text role), (.text "peer_id", .text peer.localPeer),
+           (.text "channel", .text sessionChannel),
+           (.text "declarations", .bytes declarations),
            (.text "binding", .bytes h)])
   (proof, EntityCore.Identity.signEntity peer.identity proof)
+
+/-- K-1 and K-2 at the verifier: a proof that names a binding other than this session's,
+or covers a declaration other than the one it arrived with, is a failed proof. ABSENCE of
+either is still accepted (emit first, enforce second — channel DRAFT 3 §3; the trigger,
+A-79, is not ruled). `none` = holds. -/
+def proofChannelDeclarationsFault (proof declared : Entity) : Option String :=
+  match field proof "channel" with
+  | some (.text c) => if c != sessionChannel then some "proof names another binding" else
+      match field proof "declarations" with
+      | some (.bytes d) => if !baEq d (floorHash declared) then some "proof covers other declarations" else none
+      | some _ => some "proof declarations is not a hash"
+      | none => none
+  | some _ => some "proof channel is not text"
+  | none =>
+      match field proof "declarations" with
+      | some (.bytes d) => if !baEq d (floorHash declared) then some "proof covers other declarations" else none
+      | some _ => some "proof declarations is not a hash"
+      | none => none
 
 /-- The responder's first frame (§4.1, §4.4): root its `hello`; `included` its
 `system/peer`, its `session-proof` (`role: "responder"`, `binding: h`) and the signature.
 It answers no request and receives no response. -/
 def responderFirstFrame (peer : Peer) (h : ByteArray) : IO Envelope := do
   let now ← EntityCore.Net.nowMs ()
-  let (proof, sig) := sessionProof peer "responder" h
-  pure { root := helloEntity peer now,
+  let hello := helloEntity peer now
+  let (proof, sig) := sessionProof peer "responder" h hello.hash
+  pure { root := hello,
          included := [ (peer.identity.identityHash, peer.identity.peerEntity),
                        (proof.hash, proof), (sig.hash, sig) ] }
 
@@ -822,6 +862,8 @@ def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray) : Opt
   match bytesField proof "binding" with
   | some b => if !baEq b h then return some "proof binds another session"
   | none => return some "proof carries no binding"
+  -- (5′) K-1 / K-2: the proof names this binding and covers this hello
+  if let some fault := proofChannelDeclarationsFault proof env.root then return some fault
   -- (6) the signature's signer is that system/peer's hash, and it verifies against its key
   let sigOk := (findSignatures env proof.hash).any (fun s =>
     (match bytesField s "signer" with | some sr => baEq sr sysPeer.hash | none => false)
@@ -854,7 +896,7 @@ def authenticateEnvelope (peer : Peer) (requestId : String) (h : ByteArray)
   let exec := make "system/protocol/execute"
     (.map [(.text "request_id", .text requestId), (.text "uri", .text "system/protocol/connect"),
            (.text "operation", .text "authenticate"), (.text "params", toCbor params)])
-  let (proof, sig) := sessionProof peer "initiator" h
+  let (proof, sig) := sessionProof peer "initiator" h params.hash
   let base : List (ByteArray × Entity) :=
     [ (peer.identity.identityHash, peer.identity.peerEntity), (proof.hash, proof), (sig.hash, sig) ]
   -- `included` is a map: an entity the grant's bundle shares with the proof's (this
@@ -956,6 +998,10 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
     && textField proof "peer_id" == some claimedPeer
     && (match bytesField proof "binding" with | some b => h.size == 32 && baEq b h | none => false)
   if !bindOk then return err 401 "authentication_failed" (some "authenticate: proof does not bind this session")
+  -- K-1 / K-2 (channel DRAFT 3, step 1): the proof names this session's binding and covers
+  -- the `authenticate` it arrived with.
+  if let some fault := proofChannelDeclarationsFault proof auth then
+    return err 401 "authentication_failed" (some s!"authenticate: {fault}")
   -- §4.6 step 2 — proof of possession: a signature over the proof, by the identity
   -- built from {public_key, key_type}, verifying against public_key. Absent and invalid
   -- are one answer.
@@ -1697,14 +1743,14 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
                 -- (no capability) carries neither.
                 let kvs := match p.data with
                   | .map kvs => kvs.filter (fun kv => match kv.1 with
-                      | .text "expires_at" | .text "parent" => false
+                      | .text "expires_at" | .text "parent" | .text "minted_under" => false
                       | _ => true)
                   | _ => []
                 let bound := match callerCap with
                   | none => []
                   | some cap =>
                     (match uintField cap "expires_at" with | some x => [(.text "expires_at", .uint x)] | none => [])
-                    ++ [(.text "parent", .bytes cap.hash)]
+                    ++ [(.text "minted_under", .bytes cap.hash)]
                 let entry := make "system/capability/policy-entry" (.map (kvs ++ bound))
                 -- B5: `parent` must resolve later (an unresolvable parent is revoked, S-7).
                 if let some cap := callerCap then
@@ -1797,11 +1843,13 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
                  ++ (match maxScope with | some s => [(.text "max_scope", s)] | none => [])
                  ++ (match constraintKeys with | some k => [(.text "constraint_keys", k)] | none => [])))
         -- (3, minted first so every write is checked before any is made) the self-issued
-        -- signed grant. Rules 2-3 (rev 14 S-15): its `expires_at` is the presented
-        -- capability's (none if that has none) and its `parent` the capability's content
-        -- hash, both set by the peer; the peer's own registration carries neither.
+        -- signed grant. Rules 2-3 (rev 14 S-15, the field named by B C-10): its `expires_at`
+        -- is the presented capability's (none if that has none) and its `minted_under` the
+        -- capability's content hash, both set by the peer; it carries no `parent` (§5.5's
+        -- chain link only). The peer's own registration carries neither.
         let (token, sgn) := mintTokenAt peer now peer.identity.identityHash
-          (callerCap.map (·.hash)) (callerCap.bind (fun c => uintField c "expires_at")) grantScope
+          none (callerCap.bind (fun c => uintField c "expires_at")) grantScope
+          (callerCap.map (·.hash))
         let typeRels : List String := match field req "types" with
           | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text tn => some ("system/type/" ++ tn) | _ => none)
           | _ => []
@@ -2175,7 +2223,7 @@ def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Exc
         -- validity and revocation through DURABLE state (`parentValid`, no linkage). A failure
         -- is a missing grant (§6.8): 403 permission_denied. A grant the peer made itself
         -- carries no `parent`.
-        let pOk ← match bytesField g "parent" with
+        let pOk ← match bytesField g "minted_under" with
           | some ph => parentValid peer ph now
           | none => pure true
         if !pOk then pure (.error "permission_denied")

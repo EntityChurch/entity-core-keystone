@@ -25,8 +25,8 @@ import (
 	"sort"
 	"strings"
 
-	"entity-core-go/core/ecf"
-	"entity-core-go/core/types"
+	"go.entitychurch.org/entity-core-go/core/ecf"
+	"go.entitychurch.org/entity-core-go/core/types"
 )
 
 // vector is one rendered type. CBOR field order follows the struct (ecf.Encode

@@ -81,7 +81,7 @@ let r1 ~check =
   let te, _ = stale_token p (h c) in
   Store.put_entity p.Peer.store te;
   Store.bind p.Peer.store ~path:(abs p ("system/capability/policy/" ^ Model.hex (h z)))
-    (entry_with ~extra:[ (Cbor.Text "parent", Cbor.Bytes te.Model.hash) ] (Model.hex (h z)) [ gx ]);
+    (entry_with ~extra:[ (Cbor.Text "minted_under", Cbor.Bytes te.Model.hash) ] (Model.hex (h z)) [ gx ]);
   row ~check "R1 an entry whose parent is EXPIRED grants nothing: Z requests gx -> 403 scope_exceeds_authority" (ask p z [ gx ]) sea;
   row ~check "R1 ... and suppresses default: Z requests gy -> 403 scope_exceeds_authority" (ask p z [ gy ]) sea;
   (* The Base58 form is the same matcher's second arm. *)
@@ -150,7 +150,7 @@ let r2 ~check =
   row ~check "R2 ANTECEDENT: register app/r2/pe -> 200" s ok200;
   let te, _ = stale_token p (h c) in
   Store.put_entity p.Peer.store te;
-  let g, _ = Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~parent:te.Model.hash ~grants:[] () in
+  let g, _ = Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~minted_under:te.Model.hash ~grants:[] () in
   rebind_grant p "app/r2/pe" g;
   row ~check "R2 a handler grant whose parent has EXPIRED -> 403 permission_denied" (call p cc ~by:c "app/r2/pe") pd;
   (* Its own expires_at past: registered under an expiring token, then that instant passed. *)
@@ -160,7 +160,7 @@ let r2 ~check =
   row ~check "R2 ANTECEDENT: ... its handler runs -> 200" (call p cc ~by:c "app/r2/ge") ok200;
   let n = now () in
   let g, _ =
-    Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~parent:tk.Model.hash ~created_at:(Int64.sub n 7_200_000L)
+    Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~minted_under:tk.Model.hash ~created_at:(Int64.sub n 7_200_000L)
       ~expires_at:(Int64.sub n 3_600_000L) ~grants:[] ()
   in
   rebind_grant p "app/r2/ge" g;
@@ -168,7 +168,7 @@ let r2 ~check =
   (* Its parent unresolvable. *)
   let s, _ = reg "app/r2/un" in
   row ~check "R2 ANTECEDENT: register app/r2/un -> 200" s ok200;
-  let g, _ = Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~parent:(String.make 1 '\x00' ^ String.make 32 '\x5b') ~grants:[] () in
+  let g, _ = Peer.mint_token p ~grantee_hash:(h p.Peer.identity) ~minted_under:(String.make 1 '\x00' ^ String.make 32 '\x5b') ~grants:[] () in
   rebind_grant p "app/r2/un" g;
   row ~check "R2 a handler grant whose parent does not resolve -> 403 permission_denied" (call p cc ~by:c "app/r2/un") pd;
   check "R2 no handler-grant read in src/peer.ml answers capability_revoked (own_grant_verdict)"
@@ -271,9 +271,9 @@ let r6 ~check =
   let cc = establish p c in
   let tk, tks = Peer.mint_token p ~grantee_hash:(h c) ~grants:reg_grants () in
   row ~check "R6 ANTECEDENT: register under T -> 200" (register p cc ~by:c ~cap:(tk, tks) "app/r6/a") ok200;
-  check "R6 ANTECEDENT: T is durable (persisted as the grant's parent)"
+  check "R6 ANTECEDENT: T is durable (persisted as the grant's minted_under)"
     (Store.get_by_hash p.Peer.store tk.Model.hash <> None
-     && Option.bind (grant_entity p "app/r6/a") (fun g -> Model.bytes_field g "parent") = Some tk.Model.hash);
+     && Option.bind (grant_entity p "app/r6/a") (fun g -> Model.bytes_field g "minted_under") = Some tk.Model.hash);
   row ~check "R6 a request presenting T by hash, T NOT carried in included -> 403 capability_denied"
     (wire p cc ~by:c ~uri:"system/handler" ~op:"register" ~params:(reg_req "app/r6/b") ~target:"system/handler/app/r6/b"
        ~cap_h:tk.Model.hash [ lpe p ]) denied;

@@ -31,15 +31,13 @@ var floorTypeHashes = map[string]string{
 	// 4.7 (§9.2, §9.3, the session-proof paragraph; core 0.8.3.26 §3.8), not shared
 	// corpus vectors (none carries them yet); they are diffed against the oracle's at
 	// the re-pin. Their pre-0.8.3.26 corpus values were 659b8253…46b8 (authenticate)
-	// and 5c107209…0620 (hello). SPIKE tls13, K-1: session-proof + `channel`
-	// (primitive/string, required); at 0.8.3.26, without it, this peer rendered
-	// f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79. SPIKE plain:
-	// session-proof + K-2 `declarations` (system/hash, required; with K-1 alone
-	// 1a0de0f4…1b0); execute + `expires_at`, `once` (both optional; was 71dd3207…da77);
+	// and 5c107209…0620 (hello). session-proof + K-1 `channel` and K-2 `declarations`
+	// (both optional, as go 03e8b27 types them; A-79): was f5a4482d…4e79 before them.
+	// The carry: execute + `expires_at`, `once` (optional; was 71dd3207…da77);
 	// execute/response + `request` (system/hash, optional; was abb33f58…eb5).
 	"system/protocol/connect/authenticate":  "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
 	"system/protocol/connect/hello":         "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
-	"system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
+	"system/protocol/connect/session-proof": "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335",
 	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
 	"system/protocol/execute":               "19c7f122be129e60923149a94465ab4533e8be72d8cb66a38f175850af1a4ed3",
 	"system/protocol/execute/response":      "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",
@@ -55,11 +53,13 @@ var floorTypeHashes = map[string]string{
 	"system/capability/revoke-request":     "fc7e38519508a5545c68ec7d05f7bdfbff25937bd41a8841660a6fb8056d990c",
 	"system/capability/delegate-request":   "4bbde1cc47eeafb1c5dc5c5421d1575da6e4e776ef233505d55cee0a07228ef5",
 	"system/capability/delegation-caveats": "21782403f0fd2200e91f4617b6131dededbb8791e579a271ac16697deb1af00c",
-	// Revision 14 S-15: + `expires_at`, `parent` (optional). THIS PEER'S RENDER of the
-	// revision-14 shape, NOT a shared corpus vector (none carries it). The landed
-	// 0.8.3.25 corpus vector, without them, is 35b8798e…c4e7.
-	"system/capability/policy-entry": "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482",
-	"system/capability/token":        "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b",
+	// Revision 14 S-15: + `expires_at`, `minted_under` (optional; B C-10 renamed
+	// `parent`). THIS PEER'S RENDER, NOT a shared corpus vector (none carries it). With
+	// `parent` (revision 14 to 2026-10-15) the entry was fd7e1f50…0482, and the token
+	// (without `minted_under`) a5e7ebbd…0d6b, the landed corpus vector. The landed
+	// 0.8.3.25 policy-entry corpus vector, without either, is 35b8798e…c4e7.
+	"system/capability/policy-entry": "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c",
+	"system/capability/token":        "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326",
 	// The landed-0.8.3.25 vector again (revision 12 withdrew `audience`; with it, revisions
 	// 6–11, this peer rendered 71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6).
 	"system/capability/multi-granter": "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079",

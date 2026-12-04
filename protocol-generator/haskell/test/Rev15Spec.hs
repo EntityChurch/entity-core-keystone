@@ -100,7 +100,7 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       h <- newH False
       wideDefault h
       bindAt h ("system/capability/policy/" <> clientHex h)
-        (policyEntry (clientHex h) [treeGetGrant] [(VText "parent", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))])
+        (policyEntry (clientHex h) [treeGetGrant] [(VText "minted_under", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))])
       stc <$> requestMint h [echoGrant] `shouldReturn` (403, Just "scope_exceeds_authority")
 
     it "[RED] the handshake: a revoked-parent entry suppresses a wider default; the token is the floor alone" $ do
@@ -131,7 +131,7 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       let (pt, _) = clientTok h [configureGrant, treeGetGrant] []
       Store.putEntity (peerStore (hPeer h)) pt
       bindAt h ("system/capability/policy/" <> clientHex h)
-        (policyEntry (clientHex h) [treeGetGrant] [(VText "parent", VBytes (entHash pt)), (VText "ttl_ms", VUInt hour)])
+        (policyEntry (clientHex h) [treeGetGrant] [(VText "minted_under", VBytes (entHash pt)), (VText "ttl_ms", VUInt hour)])
       revokeTok h pt `shouldReturn` (200, Nothing)
       t <- handshakeTok h (hClient h)
       (hasGrant echoGrant t, hasGrant treeGetGrant t) `shouldBe` (False, False)
@@ -167,7 +167,7 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       h <- newH False
       registerUnder h (clientTok h [registerGrant] []) [] "r2u" Nothing `shouldReturn` (200, Nothing)
       let o = hOwner h
-          g = tok o o Nothing [] [(VText "parent", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))]
+          g = tok o o Nothing [] [(VText "minted_under", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))]
       bindAt h "system/capability/grants/app/r2u" g
       bindAt h ("system/signature/" <> hexOf (entHash g)) (signEntity o g)
       runApp h "r2u" `shouldReturn` (403, Just "permission_denied")
@@ -177,7 +177,7 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       now <- nowMsIO
       let pt = fst (clientTok h [registerGrant] [(VText "expires_at", VUInt (now + hour))])
           o = hOwner h
-          g = tok o o (Just pt) [] []
+          g = tok o o Nothing [] [(VText "minted_under", VBytes (entHash pt))]
       registerUnder h (clientTok h [registerGrant] []) [] "r2p" Nothing `shouldReturn` (200, Nothing)
       -- the grant has no expires_at of its own; only its parent expires
       bindAt h "system/capability/grants/app/r2p" g
@@ -267,7 +267,7 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       let pair@(t, tsig) = clientTok h [registerGrant, echoGrant] []
       registerUnder h pair [] "r6" Nothing `shouldReturn` (200, Nothing)
       Just g <- grantAt h "app/r6"
-      bytesField g "parent" `shouldBe` Just (entHash t)
+      bytesField g "minted_under" `shouldBe` Just (entHash t)
       let cl = hClient h
           exec = makeExecute "r6" (relPath h "system/validate/echo") "echo" ping Nothing (idIdentityHash cl) (Just (entHash t))
           execSig = signEntity cl exec
@@ -294,3 +294,27 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       sc <$> callAs h pair extra "system/capability" "configure" (policyEntry (clientHex h) [echoGrant] []) Nothing
         `shouldReturn` (200, Nothing)
       stc <$> requestMint h [echoGrant] `shouldReturn` (200, Nothing)
+
+  -- ── C-10 (core post-0.8.3.25 B DRAFT 3, ruled; go 03e8b27) ─────────────────
+  -- S-15 rule 3's link is `minted_under`, never §5.5's `parent`, and a presented
+  -- capability that carries it — on ANY link of the chain — is refused 403
+  -- capability_denied at §5.2 step 3. Control: the same chain without it admits.
+  --   PLANT C10: drop the minted_under refusal in verifyChain → (C2) and (C3) go red.
+  describe "C-10 a presented capability carrying minted_under is refused" $ do
+    let echoWith h pair extra = sc <$> callAs h pair extra "system/validate/echo" "echo" ping Nothing
+        under = [(VText "minted_under", VBytes (BS.cons 0 (BS.replicate 32 0x5A)))]
+    it "(C1) control: a token without minted_under -> 200" $ do
+      h <- newH True
+      echoWith h (clientTok h [echoGrant] []) [] `shouldReturn` (200, Nothing)
+    it "(C2) the presented token carries minted_under -> 403 capability_denied" $ do
+      h <- newH True
+      echoWith h (clientTok h [echoGrant] under) [] `shouldReturn` (403, Just "capability_denied")
+    it "(C3) an ANCESTOR link carries minted_under -> 403 capability_denied" $ do
+      h <- newH True
+      let root = tok (hOwner h) x Nothing [echoGrant] under
+          leaf = tok x (hClient h) (Just root) [echoGrant] []
+          extra = [root, signEntity (hOwner h) root, idPeerEntity x]
+          ctlRoot = tok (hOwner h) x Nothing [echoGrant] []
+          ctlLeaf = tok x (hClient h) (Just ctlRoot) [echoGrant] []
+      echoWith h (ctlLeaf, signEntity x ctlLeaf) [ctlRoot, signEntity (hOwner h) ctlRoot, idPeerEntity x] `shouldReturn` (200, Nothing)
+      echoWith h (leaf, signEntity x leaf) extra `shouldReturn` (403, Just "capability_denied")

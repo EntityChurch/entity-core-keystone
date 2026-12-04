@@ -152,6 +152,7 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 	resolve := capResolve(nil, p.store)
 	visited := map[string]bool{}
 	current := e
+	walk := []Entity{e}
 	for {
 		if visited[hexOf(current.Hash)] {
 			return VerdictRevoked
@@ -163,7 +164,13 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 		if v := validityVerdict(current, now); v != VerdictAllow {
 			return v
 		}
-		ph, ok := current.Bytes("parent")
+		// The first hop is S-15's `minted_under` (B C-10; `parent` until 2026-10-15,
+		// still read for a grant stored before the rename); every hop after it is the
+		// presented token's own §5.5 `parent`.
+		ph, ok := current.Bytes("minted_under")
+		if !ok {
+			ph, ok = current.Bytes("parent")
+		}
 		if !ok {
 			break
 		}
@@ -171,10 +178,16 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 		if !ok {
 			return VerdictRevoked
 		}
+		walk = append(walk, parent)
 		current = parent
 	}
-	if isRevoked(p.localPeer, p.store, e, nil) {
-		return VerdictRevoked
+	// S-7 over the same walk. isRevoked follows §5.5 `parent` only, so it is asked of
+	// each entity the walk reached: the stored grant, then the token it was minted under
+	// (whose own chain isRevoked walks).
+	for _, w := range walk {
+		if isRevoked(p.localPeer, p.store, w, nil) {
+			return VerdictRevoked
+		}
 	}
 	return VerdictAllow
 }

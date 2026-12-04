@@ -245,20 +245,26 @@ let seed_entry_grants (t : t) (e : Model.entity) : Cbor.t list =
 
 (* §6.2 "Mints at a caller's request" rule 3 at the reader (0.8.3.26): an entry is LIVE
    when it is valid now by §5.6's predicate (its interval has no start; its end is the
-   expires_at configure set) and, when it carries a `parent`, that link resolves from
-   DURABLE state (configure persisted it), is itself valid now, and §5.1's is_revoked over
-   the entry walks clean. An unresolvable parent is revoked. *)
-let entry_usable (t : t) (e : Model.entity) : bool =
-  Capability.temporal_now e = `Valid
-  &&
-  match Model.bytes_field e "parent" with
+   expires_at configure set) and, when it carries `minted_under` (B C-10: S-15's link,
+   renamed from `parent`, which keeps §5.5's meaning only), that link resolves from
+   DURABLE state (configure persisted it), is itself valid now, and §5.1's is_revoked is
+   clean over the entry AND over the token it names. The rename takes the link out of
+   is_revoked's `parent` walk, so the token is walked explicitly. An unresolvable link is
+   revoked. *)
+let minted_under_live (t : t) (e : Model.entity) : bool =
+  match Model.field e "minted_under" with
   | None -> true
-  | Some ph -> (
-      match Store.get_by_hash t.store ph with
+  | Some (Cbor.Bytes mh) -> (
+      match Store.get_by_hash t.store mh with
       | None -> false
-      | Some parent ->
-          Capability.temporal_now parent = `Valid
-          && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e []))
+      | Some under ->
+          Capability.temporal_now under = `Valid
+          && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e [])
+          && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under []))
+  | Some _ -> false
+
+let entry_usable (t : t) (e : Model.entity) : bool =
+  Capability.temporal_now e = `Valid && minted_under_live t e
 
 (* §6.2's resolution: exact-match-or-default -- hex, then Base58, then `default`. The ONE
    matcher: the handshake (§6.9a) and `capability:request` (§6.2 steps 2-4) both call it.
@@ -333,7 +339,7 @@ let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
    while [Some v] is emitted verbatim — including [v = created_at], which §5.6
    rule 2 requires for [ttl_ms = 0] and which means "already expired at every
    observable instant", not "unbounded". *)
-let mint_token (t : t) ~grantee_hash ?parent ?created_at ?expires_at
+let mint_token (t : t) ~grantee_hash ?parent ?minted_under ?created_at ?expires_at
     ~(grants : Cbor.t list) () : Model.entity * Model.entity =
   let created = match created_at with Some c -> c | None -> now_ms () in
   let data =
@@ -343,6 +349,7 @@ let mint_token (t : t) ~grantee_hash ?parent ?created_at ?expires_at
     :: (Cbor.Text "created_at", Cbor.Uint created)
     :: (match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> [])
     @ (match parent with Some p -> [ (Cbor.Text "parent", Cbor.Bytes p) ] | None -> [])
+    @ (match minted_under with Some m -> [ (Cbor.Text "minted_under", Cbor.Bytes m) ] | None -> [])
   in
   let token = Model.make ~typ:"system/capability/token" (Cbor.Map data) in
   (token, Identity.sign_entity t.identity token)
@@ -451,15 +458,42 @@ let params_of (exec : Model.entity) : Model.entity option =
 let protocol_version = "entity-core/1.0"
 let floor_format = "ecfv1-sha256"
 
-(* §4.6: a session proof, signed by its peer's identity key over its content hash. *)
-let session_proof ~(role : string) ~(peer_id : string) ~(binding : string) : Model.entity =
+(* §4.6: a session proof, signed by its peer's identity key over its content hash.
+   K-1 and K-2 (core channel proposal §3, DRAFT 3; go's oracle at 03e8b27): the proof
+   names the binding its value came from (`channel`) and carries `declarations`, the
+   content hash of the declaration entity it is sent with -- the responder's hello, the
+   initiator's authenticate params -- both under the floor format (§4.5a item 1b). Both
+   are optional ARGUMENTS so a test can still build the pre-K-1 shape: this peer always
+   emits both, and accepts a proof that names neither (A-79 is not ruled: emit first,
+   enforce absence later); a proof naming the WRONG one is refused. *)
+let session_channel = "ecs"
+
+let session_proof ?channel ?declarations ~(role : string) ~(peer_id : string) ~(binding : string) () : Model.entity =
   Model.make ~typ:"system/protocol/connect/session-proof"
     (Cbor.Map
-       [ (Cbor.Text "role", Cbor.Text role); (Cbor.Text "peer_id", Cbor.Text peer_id);
-         (Cbor.Text "binding", Cbor.Bytes binding) ])
+       ([ (Cbor.Text "role", Cbor.Text role); (Cbor.Text "peer_id", Cbor.Text peer_id);
+          (Cbor.Text "binding", Cbor.Bytes binding) ]
+       @ (match channel with Some c -> [ (Cbor.Text "channel", Cbor.Text c) ] | None -> [])
+       @ match declarations with Some d -> [ (Cbor.Text "declarations", Cbor.Bytes d) ] | None -> []))
 
-let proof_bundle (identity : Identity.t) ~role ~binding : (string * Model.entity) list =
-  let proof = session_proof ~role ~peer_id:identity.Identity.peer_id ~binding in
+(* K-1/K-2 at the verifier: a field that is present must name this session's binding and
+   the declaration entity the proof arrived with; an absent one is tolerated (A-79). *)
+let proof_names_its_session (proof : Model.entity) ~(declared : Model.entity) : bool =
+  (match Model.field proof "channel" with
+   | None -> true
+   | Some (Cbor.Text c) -> String.equal c session_channel
+   | Some _ -> false)
+  &&
+  match Model.field proof "declarations" with
+  | None -> true
+  | Some (Cbor.Bytes d) -> String.equal d declared.Model.hash
+  | Some _ -> false
+
+let proof_bundle (identity : Identity.t) ~role ~binding ~(declared : Model.entity) : (string * Model.entity) list =
+  let proof =
+    session_proof ~channel:session_channel ~declarations:declared.Model.hash ~role ~peer_id:identity.Identity.peer_id
+      ~binding ()
+  in
   let sgn = Identity.sign_entity identity proof in
   [ (identity.Identity.identity_hash, identity.Identity.peer_entity); (proof.Model.hash, proof); (sgn.Model.hash, sgn) ]
 
@@ -513,7 +547,8 @@ let hello_entity (t : t) : Model.entity =
          (Cbor.Text "skew_ms", Cbor.Uint Capability.skew_ms) ])
 
 let first_frame (t : t) (conn : conn) : Model.envelope =
-  { Model.root = hello_entity t; included = proof_bundle t.identity ~role:"responder" ~binding:conn.binding }
+  let hello = hello_entity t in
+  { Model.root = hello; included = proof_bundle t.identity ~role:"responder" ~binding:conn.binding ~declared:hello }
 
 (* ── the initiator authenticates the responder (§4.7, 0.8.3.26) ───────────
 
@@ -537,6 +572,7 @@ let verify_first_frame ~(expect : string) ~(binding : string) (env : Model.envel
     req (Model.text_field proof "role" = Some "responder" && Model.bytes_field proof "binding" = Some binding)
       "the proof's role or binding"
   in
+  let* () = req (proof_names_its_session proof ~declared:hello) "the proof's channel or declarations (K-1/K-2)" in
   let* () =
     req
       (match Model.bytes_field peer "public_key" with
@@ -588,7 +624,7 @@ let authenticate_envelope ~(identity : Identity.t) ~(binding : string) ?(request
   let included =
     List.fold_left
       (fun acc (k, e) -> if List.mem_assoc k acc then acc else acc @ [ (k, e) ])
-      [] (proof_bundle identity ~role:"initiator" ~binding @ carried)
+      [] (proof_bundle identity ~role:"initiator" ~binding ~declared:auth @ carried)
   in
   { Model.root = exec; included }
 
@@ -644,7 +680,8 @@ let authenticate (t : t) (conn : conn) (exec : Model.entity) ~(included : (strin
         | Some proof
           when Model.text_field proof "role" = Some "initiator"
                && Model.text_field proof "peer_id" = Some claimed_peer
-               && Model.bytes_field proof "binding" = Some conn.binding ->
+               && Model.bytes_field proof "binding" = Some conn.binding
+               && proof_names_its_session proof ~declared:auth ->
             (* step 2: a signature over the proof by the identity built from
                {public_key, key_type}, verifying against public_key. *)
             if not (proof_signed ~target:proof.Model.hash ~signer:remote_peer.Model.hash ~public_key included) then
@@ -1142,13 +1179,14 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
      4. Validity. §5.6's predicate over the grant (start = not_before if present else
         created_at; end = expires_at): "not_before and expires_at (if present) are within
         range".
-     5. Its parent. §6.2 "Mints at a caller's request" rule 3 (0.8.3.26): a grant minted
-        at a caller's request carries `parent` (the caller's presented capability), and
+     5. Its `minted_under` (B C-10; S-15's link was `parent` until the rename). §6.2 "Mints
+        at a caller's request" rule 3 (0.8.3.26): a grant minted at a caller's request
+        carries the caller's presented capability, and
         "whatever reads it -- dispatch reading a handler's grant -- checks that link's
-        validity and revocation (§5.1, §5.5)": the parent resolves from DURABLE state
-        (register persisted it; an unresolvable link is revoked), the parent is valid now,
-        and §5.1's is_revoked over the grant walks every link above it clean. "parent here
-        is not a §5.5 chain link: no linkage is checked across it."
+        validity and revocation (§5.1, §5.5)": the link resolves from DURABLE state
+        (register persisted it; an unresolvable link is revoked), the token it names is
+        valid now, and §5.1's is_revoked is clean over the grant and over that token
+        ([minted_under_live]). It is not a §5.5 chain link: no linkage is checked across it.
    §6.8: "A grant that fails any check is treated identically to a missing grant:
    dispatch MUST return 403 permission_denied" -- every arm above, 1 to 5, answers that one
    code. There is NO fallback to the caller's capability -- the substitution §6.8 forbids. *)
@@ -1168,16 +1206,7 @@ let own_grant_verdict (t : t) (pattern : string) : (Model.entity, outcome) resul
             && Identity.verify_signature sgn t.identity.peer_entity
         | None -> false
       in
-      let parent_ok () =
-        match Model.bytes_field g "parent" with
-        | None -> true
-        | Some ph -> (
-            match Store.get_by_hash t.store ph with
-            | None -> false
-            | Some parent ->
-                Capability.temporal_now parent = `Valid
-                && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store g []))
-      in
+      let parent_ok () = minted_under_live t g in
       if authority && signature && Capability.temporal_fields_representable g
          && Capability.temporal_now g = `Valid && parent_ok ()
       then Ok g
@@ -1591,13 +1620,14 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                     | None -> (
                         (* Revision 14 S-15 rules 2 and 3: the entry carries the caller's
                            token's expires_at (none if it has none) and the token's content
-                           hash as `parent`, both set HERE -- whatever the caller supplied for
+                           hash as `minted_under` (B C-10; was `parent`), both set HERE -- whatever the caller supplied for
                            either is dropped. An entry the peer writes itself (no caller)
                            carries neither. B5: the token's chain is persisted (S-10) so the
                            reader can resolve `parent` later. *)
                         let path = "/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp in
                         let kept = match p.Model.data with
-                          | Cbor.Map kvs -> List.filter (fun (k, _) -> k <> Cbor.Text "expires_at" && k <> Cbor.Text "parent") kvs
+                          | Cbor.Map kvs ->
+                              List.filter (fun (k, _) -> k <> Cbor.Text "expires_at" && k <> Cbor.Text "parent" && k <> Cbor.Text "minted_under") kvs
                           | _ -> []
                         in
                         let bound =
@@ -1605,7 +1635,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                           | None -> []
                           | Some cap ->
                               (match Model.uint_field cap "expires_at" with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> [])
-                              @ [ (Cbor.Text "parent", Cbor.Bytes cap.Model.hash) ]
+                              @ [ (Cbor.Text "minted_under", Cbor.Bytes cap.Model.hash) ]
                         in
                         let entry = Model.make ~typ:p.Model.typ (Cbor.Map (kept @ bound)) in
                         let persist = match caller_cap with Some cap -> authority_to_persist t ~included cap | None -> ([], []) in
@@ -1746,11 +1776,12 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
           in
           (* (3) the self-issued, signed handler grant. Revision 14 S-15 rules 2 and 3: a
              grant minted because a caller asked carries the caller's token's expires_at
-             (none if it has none) and the token's content hash as `parent`, both set by
-             the peer; the peer's own registrations carry neither. *)
+             (none if it has none) and the token's content hash as `minted_under` (B C-10:
+             the rename, so `parent` keeps §5.5's meaning only), both set by the peer; the
+             peer's own registrations carry neither. *)
           let expires_at = Option.bind caller_cap (fun c -> Model.uint_field c "expires_at") in
-          let parent = Option.map (fun (c : Model.entity) -> c.Model.hash) caller_cap in
-          let token, sgn = mint_token t ~grantee_hash:t.identity.identity_hash ?parent ~created_at:created ?expires_at ~grants:grant_scope () in
+          let minted_under = Option.map (fun (c : Model.entity) -> c.Model.hash) caller_cap in
+          let token, sgn = mint_token t ~grantee_hash:t.identity.identity_hash ?minted_under ~created_at:created ?expires_at ~grants:grant_scope () in
           let types =
             match Model.field req "types" with
             | Some (Cbor.Map kvs) -> List.filter_map (fun (k, v) -> match k with Cbor.Text tn -> Some (tn, v) | _ -> None) kvs

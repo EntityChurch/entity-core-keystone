@@ -35,6 +35,36 @@ never a drop-list.
 
 ---
 
+## 2026-10-15 — known stale; not regenerated
+
+**No artifact changed. This entry records that the corpus is behind the reference registry, by how much,
+and what a reader should do meanwhile.**
+
+Harvested again from the reference registry at the current oracle pin (`check_set_digest`
+`5097abcc…`; the harvester's module path was corrected so it runs), the registry renders **222**
+types against this corpus's **150**:
+
+- **72 types are absent here.** Most are standard-extension vocabularies (`system/registry/*`,
+  `system/relay/*`, `system/network/*`, `system/encryption/*`, `system/discovery/*`), plus
+  `system/connection`, `system/route` and `system/note`.
+- **Seven constraint types were renamed** from `snake_case` to `kebab-case`: `max-count`,
+  `max-length`, `min-count`, `min-length`, `one-of`, `not-one-of` and `type-pattern`.
+- **Two types moved home** (`system/protocol/inbox/delivery` and `…/notification`).
+- **About a dozen shapes moved**, among them `system/capability/token` (an optional `minted_under`)
+  and `system/capability/policy-entry` (`parent` renamed `minted_under`), both from the same ruling.
+- `system/protocol/connect/session-proof` is still not in the harvest at all.
+
+**What a peer does meanwhile.** It renders natively, as before, and pins any type that is ahead
+of this corpus in its own type-registry test, declared as ahead, with the hash it renders. The
+tier-M1 peers render the moved types identically and match the reference registry where it has
+them: `token` `f0f4b7e7…` (four of the five report it) and `policy-entry` `37895a0d…` (all five).
+`session-proof` renders `251c1e50…` on all five, with no reference value to compare. They are
+pinned locally, not here.
+
+**Why it was not regenerated here.** Regenerating moves 72 entries and several dozen hashes that
+every peer's type-registry test diffs against, which is a cohort-wide change in its own right, not
+part of one ruling's re-pin.
+
 ## 2026-09-02 — de-versioned
 
 **No vector value changed and the normative artifact did not move.**

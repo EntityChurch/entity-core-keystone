@@ -216,7 +216,7 @@ final class Rev14Tests: XCTestCase {
             let g = await ownGrant(peer, p)
             XCTAssertNotNil(g, "\(p) has a grant")
             XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0, "\(p): no declared scope is an EMPTY grant")
-            XCTAssertNil(g?.data.mapValue("parent"), "\(p): the peer's own act carries no parent")
+            XCTAssertNil(g?.data.mapValue("minted_under"), "\(p): the peer's own act carries no minted_under (B C-10)")
             XCTAssertNil(g?.data.mapValue("expires_at"), "\(p): and no caller bound")
         }
     }
@@ -316,16 +316,17 @@ final class Rev14Tests: XCTestCase {
         let g = await ownGrant(peer, "app/k37b")
         XCTAssertEqual(try enc(g?.data.mapValue("grants")), try enc(.array([tget])), "exactly that grant")
         XCTAssertEqual(g?.data.uintAt("expires_at"), exp, "expires_at = the token's")
-        XCTAssertEqual(g?.data.bytesAt("parent"), t.hash, "parent = the token")
+        XCTAssertEqual(g?.data.bytesAt("minted_under"), t.hash, "minted_under = the token (B C-10)")
+        XCTAssertNil(g?.data.mapValue("parent"), "and no §5.5 parent (B C-10)")
         let rr = r.result?.mapValue("data")?.mapValue("grant")
-        XCTAssertEqual(rr?.bytesAt("parent"), t.hash, "the register-result's grant is the stored one")
+        XCTAssertEqual(rr?.bytesAt("minted_under"), t.hash, "the register-result's grant is the stored one")
         // A caller-supplied bound is never read: no expires_at on the token → none on the grant.
         let (t2, t2inc) = try rootCap(z, grants: [reg, tget])
         r = try await register(peer, by: z, cap: t2.hash, included: t2inc, pattern: "app/k37c", scope: [tget], rid: "r14-b2c")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let g2 = await ownGrant(peer, "app/k37c")
         XCTAssertNil(g2?.data.mapValue("expires_at"), "a token with no expires_at imposes none")
-        XCTAssertEqual(g2?.data.bytesAt("parent"), t2.hash)
+        XCTAssertEqual(g2?.data.bytesAt("minted_under"), t2.hash)
     }
 
     // MARK: - B3: configure is bounded by the caller's token
@@ -342,12 +343,12 @@ final class Rev14Tests: XCTestCase {
         XCTAssertEqual(r.status, 403, "K-37: configure beyond the caller")
         XCTAssertEqual(r.code, "scope_exceeds_authority")
         r = try await configure(peer, by: y, cap: t.hash, included: tinc, pattern: w.peerID, grants: [tget],
-                                extra: [("expires_at", .uint(exp + 999_999)), ("parent", .bytes(w.identityHash))],
+                                extra: [("expires_at", .uint(exp + 999_999)), ("minted_under", .bytes(w.identityHash))],
                                 rid: "r14-b3b")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let e = await peer.store.getAt(path: policyPath(w.peerID))
         XCTAssertEqual(e?.data.uintAt("expires_at"), exp, "the peer sets expires_at; the caller's is not read")
-        XCTAssertEqual(e?.data.bytesAt("parent"), t.hash, "parent = the caller's token")
+        XCTAssertEqual(e?.data.bytesAt("minted_under"), t.hash, "minted_under = the caller's token (B C-10)")
         // The peer's own entry carries neither.
         let params = try Model.make(type: "system/capability/policy-entry", fields: [
             ("grants", .array([])), ("peer_pattern", .text(z.peerID))])
@@ -359,7 +360,7 @@ final class Rev14Tests: XCTestCase {
         let own = await peer.store.getAt(path: policyPath(z.peerID))
         XCTAssertNotNil(own, "antecedent: the peer's own entry is written")
         XCTAssertNil(own?.data.mapValue("expires_at"))
-        XCTAssertNil(own?.data.mapValue("parent"))
+        XCTAssertNil(own?.data.mapValue("minted_under"))
     }
 
     // MARK: - B4 + K-38: the readers check `parent`

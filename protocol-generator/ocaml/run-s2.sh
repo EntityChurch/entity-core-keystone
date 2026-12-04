@@ -214,7 +214,10 @@ kat() {
 #         empty grant). Re-pointed, count unchanged: A2 and m1_sweep23 R-u (7) to 401
 #         authentication_failed (C-14); S5 to "removed"; S10r, R-d row 5, X3, B1 off
 #         echo's grant (B-2). Red first: "selftest: 7 of 1659 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1659}"
+#  1676 = 1659 + 17 (2026-10-15, M1 re-pin to go 03e8b27: C-10, K-1, K-2;
+#         test/m1_repin.ml). Red first: "selftest: 3 of 1676 FAILED" (forged grants still
+#         spelling S-15's link `parent`).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1676}"
 
 core() {
   local out

@@ -154,23 +154,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        proofs (first_frame_test.go), §4.2a's no-author non-connect EXECUTE → 401
 #        not_session_author after the address gate (session_peer_test.go, inverted from
 #        authentication_failed in place).
-#  288 = SPIKE tls13 (branch spike/tls13 only; 275 at its base — the floor was one
-#        behind): + eight in internal/session/tls13_test.go (the binding: loopback and
-#        exporter, close order, hybrid group only, ALPN, no resumption, close_notify
-#        without CLOSE is truncated, malformed messages, address naming) and five in
-#        peer/channel_binding_test.go (both-binding loopback, K-1 at the responder and
-#        at the initiator, truncation at the peer, one binding per listener).
-#  300 = SPIKE plain (branch spike/plain only): + five in internal/session/plain_test.go
-#        (loopback, binding value and messages; refusals close with no byte; truncation
-#        by CLOSE alone; malformed messages; address naming) and seven in
-#        peer/plain_test.go (three-binding loopback with parameters.channel; K-2 at the
-#        responder; every response signed and naming its request; the caller discards
-#        an unverified response; CLOSE proves not-admitted only on a secure binding;
-#        the carried request, expires_at and once; an ecs listener refuses "ECP").
-#        Inverted in place, not added: TestSessWhatASessionCarries (not_session_author
-#        → 400 carried-without-expiry / 403 the carrier's grant); TestFirstFrameChecks
-#        gains three K-2 rows.
-FLOOR="${GO_TEST_FLOOR:-300}"
+#  279 = re-pin at go 03e8b27: + TestC10PresentedMintedUnderIsRefused, TestK1K2Responder,
+#        TestK1K2Initiator, TestK1K2Emitted (278 before c10; 274 the session floor).
+FLOOR="${GO_TEST_FLOOR:-279}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

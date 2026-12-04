@@ -1291,6 +1291,14 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 	n := len(chain)
 	for i := 0; i < n; i++ {
 		current := chain[i]
+		// Core post-0.8.3.25 B C-10 (ruled): a presented capability that carries
+		// `minted_under` is refused 403 capability_denied (§5.2 step 3). It marks a grant
+		// minted at a caller's request — the handler's own dispatch authority, grantee
+		// this peer — which is never presented. Every link: a stored grant reached as an
+		// ancestor is presented as much as the leaf (go 03e8b27's reading).
+		if _, ok := current.Field("minted_under"); ok {
+			return VerdictAuthzDeny
+		}
 		// signature: signer == granter, verify against granter identity. A §3.6
 		// multi-sig root has no single granter — it is authorized by the quorum
 		// verified above (root-only, so it is chain[n-1]); grantee + temporal

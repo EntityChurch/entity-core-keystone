@@ -233,14 +233,15 @@ allTypes =
       , ("key_types", opt (farray spString))
       , ("skew_ms", opt (fref "primitive/uint"))
       ]
+    -- Core channel proposal §3: K-1 `channel` and K-2 `declarations`, optional while
+    -- their absence is tolerated (emit first, enforce second; go's shape at 03e8b27).
+    -- AHEAD of the shared corpus.
   , def "system/protocol/connect/session-proof" `withFields`
       [ ("role", fref "primitive/string")
       , ("peer_id", fref "system/peer-id")
       , ("binding", fref "primitive/bytes")
-      , ("channel", fref "primitive/string")
-        -- spike K-2 (channel DRAFT 3): the content hash of the declaration entity
-        -- the proof is sent with (the hello root / the authenticate params)
-      , ("declarations", fref "system/hash")
+      , ("channel", opt (fref "primitive/string"))
+      , ("declarations", opt (fref "system/hash"))
       ]
   , def "system/protocol/error" `withFields`
       [ ("code", fref "primitive/string")
@@ -323,16 +324,17 @@ allTypes =
       , ("max_delegation_ttl", opt (fref "primitive/uint"))
       , ("no_delegation", opt (fref "primitive/bool"))
       ]
-    -- Revision 14 S-15: `expires_at` and `parent`, set by configure from the
-    -- presented capability, absent on an entry the peer writes itself. AHEAD of
-    -- the shared corpus; TypeRegistrySpec pins THIS PEER'S RENDER of the revision-14
-    -- shape by hash — it is not a corpus vector.
+    -- Revision 14 S-15: `expires_at` and rule 3's link, set by configure from the
+    -- presented capability, absent on an entry the peer writes itself. The link is
+    -- `minted_under` (core post-0.8.3.25 B C-10; it was `parent`). AHEAD of the
+    -- shared corpus; TypeRegistrySpec pins THIS PEER'S RENDER of the shape by hash —
+    -- it is not a corpus vector.
   , def "system/capability/policy-entry" `withFields`
       [ ("grants", farray spGrantEntry)
       , ("peer_pattern", fref "primitive/string")
       , ("expires_at", opt (fref "primitive/uint"))
+      , ("minted_under", opt (fref "system/hash"))
       , ("notes", opt (fref "primitive/string"))
-      , ("parent", opt (fref "system/hash"))
       , ("ttl_ms", opt (fref "primitive/uint"))
       ]
   , def "system/capability/token" `withFields`
@@ -342,6 +344,9 @@ allTypes =
       , ("grants", farray spGrantEntry)
       , ("delegation_caveats", opt (fref "system/capability/delegation-caveats"))
       , ("expires_at", opt (fref "primitive/uint"))
+        -- core post-0.8.3.25 B C-10: S-15 rule 3's link on a grant minted at a
+        -- caller's request; never a §5.5 chain link (that is `parent`).
+      , ("minted_under", opt (fref "system/hash"))
       , ("not_before", opt (fref "primitive/uint"))
       , ("parent", opt (fref "system/hash"))
       , ("resource_limits", opt (fref "system/resource-limits"))

@@ -225,11 +225,11 @@ func coreTypeDefs() []typeDef {
 			f("role", fref("primitive/string")),
 			f("peer_id", fref("system/peer-id")),
 			f("binding", fref("primitive/bytes")),
-			// K-1 (SPIKE tls13, proposal DRAFT 1 §3): the binding the value came from.
-			f("channel", fref("primitive/string")),
-			// K-2 (SPIKE plain, channel DRAFT 3 §3): the content hash of the declaration
-			// entity the proof is sent with (the hello root; the authenticate params).
-			f("declarations", fref("system/hash")),
+			// K-1 (channel DRAFT 2 §3): the binding the value came from. K-2 (DRAFT 3 §3):
+			// the content hash of the declaration entity the proof is sent with. Optional
+			// while absence is accepted (A-79), as go 03e8b27 types them.
+			f("channel", opt(fref("primitive/string"))),
+			f("declarations", opt(fref("system/hash"))),
 		),
 		def("system/protocol/error").withFields(
 			f("code", fref("primitive/string")),
@@ -312,7 +312,8 @@ func coreTypeDefs() []typeDef {
 			f("max_delegation_ttl", opt(fref("primitive/uint"))),
 			f("no_delegation", opt(fref("primitive/bool"))),
 		),
-		// Revision 14 S-15: + `expires_at` and `parent` (both optional), set by
+		// Revision 14 S-15: + `expires_at` and `minted_under` (B C-10; `parent` until
+		// 2026-10-15) (both optional), set by
 		// `configure` from its caller's presented capability; absent on an entry the peer
 		// writes itself.
 		def("system/capability/policy-entry").withFields(
@@ -320,7 +321,8 @@ func coreTypeDefs() []typeDef {
 			f("peer_pattern", fref("primitive/string")),
 			f("expires_at", opt(fref("primitive/uint"))),
 			f("notes", opt(fref("primitive/string"))),
-			f("parent", opt(fref("system/hash"))),
+			// B C-10 (ruled): S-15 rule 3's link is `minted_under` (was `parent`).
+			f("minted_under", opt(fref("system/hash"))),
 			f("ttl_ms", opt(fref("primitive/uint"))),
 		),
 		def("system/capability/token").withFields(
@@ -332,6 +334,10 @@ func coreTypeDefs() []typeDef {
 			f("expires_at", opt(fref("primitive/uint"))),
 			f("not_before", opt(fref("primitive/uint"))),
 			f("parent", opt(fref("system/hash"))),
+			// B C-10 (ruled): on a grant minted at a caller's request, the caller's token
+			// that authorized it. Not a §5.5 chain link; a presented capability carrying
+			// it is refused 403 capability_denied.
+			f("minted_under", opt(fref("system/hash"))),
 			f("resource_limits", opt(fref("system/resource-limits"))),
 		),
 		// Landed 0.8.3.25 shape. (Revision 12 withdrew the rev-6…rev-11 required

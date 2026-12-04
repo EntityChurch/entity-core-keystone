@@ -187,6 +187,9 @@ public enum TypeRegistry {
         TypeDef(name: "system/protocol/connect/session-proof", fields: [
             ("role", ref("primitive/string")),
             ("peer_id", ref("system/peer-id")),
+            // K-1, K-2 (core channel proposal §3): optional while absence is tolerated (A-79).
+            ("channel", opt(ref("primitive/string"))),
+            ("declarations", opt(ref("system/hash"))),
             ("binding", ref("primitive/bytes")),
         ]),
         TypeDef(name: "system/protocol/error", fields: [
@@ -273,7 +276,7 @@ public enum TypeRegistry {
             ("notes", opt(ref("primitive/string"))),
             ("ttl_ms", opt(ref("primitive/uint"))),
             ("expires_at", opt(ref("primitive/uint"))),
-            ("parent", opt(ref("system/hash"))),
+            ("minted_under", opt(ref("system/hash"))),  // B C-10: was `parent`
         ]),
         TypeDef(name: "system/capability/token", fields: [
             ("created_at", ref("primitive/uint")),
@@ -284,6 +287,7 @@ public enum TypeRegistry {
             ("expires_at", opt(ref("primitive/uint"))),
             ("not_before", opt(ref("primitive/uint"))),
             ("parent", opt(ref("system/hash"))),
+            ("minted_under", opt(ref("system/hash"))),  // B C-10: S-15 rule 3's link
             ("resource_limits", opt(ref("system/resource-limits"))),
         ]),
         // The landed 0.8.3.25 shape (rev-12 M1 round: rev 6's `audience` is withdrawn).

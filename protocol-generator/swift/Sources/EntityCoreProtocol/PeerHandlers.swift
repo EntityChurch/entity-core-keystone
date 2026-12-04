@@ -126,6 +126,9 @@ extension Peer {
         guard proofs.count == 1, let e = proofs.first,
               e.data.textAt("role") == "initiator", e.data.textAt("peer_id") == peerIDClaim,
               let b = e.data.bytesAt("binding"), b.elementsEqual(h),
+              let pt = paramsType(root),
+              let declared = try? Entity(type: pt, data: p).computeContentHash(),
+              Peer.proofBindsChannelAndDeclarations(e.data, declared: declared),
               let ph = try? Entity(type: e.type, data: e.data).computeContentHash() else {
             return connectRefusal(requestID, 401, "authentication_failed")
         }
@@ -271,7 +274,7 @@ extension Peer {
     func entryIsLive(_ e: Entity) async -> Bool {
         let now = nowMillis()
         if Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) != .valid { return false }
-        guard let ph = e.data.bytesAt("parent") else { return true }
+        guard let ph = e.data.bytesAt("minted_under") else { return true }  // B C-10
         guard let parent = await store.getByHash(ph) else { return false }
         if Capability.linkValidity(parent, now: now) != .valid { return false }
         return !(await isRevoked(cap: parent, capHash: ph, snapshot: [:]))

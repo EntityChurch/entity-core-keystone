@@ -210,8 +210,8 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 // under its own session's keys (§4.6), so a session with no binding (an in-process
 // dispatch) has none.
 //
-// K-2 (SPIKE plain §1): its `declarations` is the content hash of the `authenticate`
-// params it arrived with; a mismatch or an absence is a failed proof.
+// K-2: its `declarations` is the content hash of the `authenticate` params it arrived
+// with. A mismatch fails; an absence fails only where enforced() (proofNamesThis).
 func initiatorProof(included Included, claimed, channel string, h, declarations []byte) (Entity, bool) {
 	if len(h) == 0 {
 		return Entity{}, false
@@ -230,12 +230,7 @@ func initiatorProof(included Included, claimed, channel string, h, declarations 
 	role, _ := proof.Text("role")
 	pid, _ := proof.Text("peer_id")
 	b, _ := proof.Bytes("binding")
-	ch, _ := proof.Text("channel")
-	d, dok := proof.Bytes("declarations")
-	if !dok || !bytesEqual(d, declarations) {
-		return Entity{}, false
-	}
-	if role == "initiator" && pid == claimed && bytesEqual(b, h) && ch == channel && channel != "" {
+	if role == "initiator" && pid == claimed && bytesEqual(b, h) && channel != "" && proofNamesThis(proof, channel, declarations) {
 		return proof, true
 	}
 	return Entity{}, false
@@ -1063,7 +1058,7 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	// BEFORE (until 2026-10-12): the caller's params were stored verbatim.
 	var pairs []cbor.Pair
 	for _, kv := range params.Data.Map {
-		if kv.Key.Kind == cbor.KindText && (kv.Key.Text == "expires_at" || kv.Key.Text == "parent") {
+		if kv.Key.Kind == cbor.KindText && (kv.Key.Text == "expires_at" || kv.Key.Text == "parent" || kv.Key.Text == "minted_under") {
 			continue
 		}
 		pairs = append(pairs, kv)
@@ -1077,7 +1072,7 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 			}
 			pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(ex)))
 		}
-		pairs = append(pairs, cbor.Entry("parent", cbor.Bytes(ctx.callerCap.Hash)))
+		pairs = append(pairs, cbor.Entry("minted_under", cbor.Bytes(ctx.callerCap.Hash)))
 	}
 	entry := mustEntity("system/capability/policy-entry", cbor.NewMap(pairs...))
 	path := "/" + p.localPeer + "/system/capability/policy/" + pp
@@ -1177,8 +1172,9 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 
 	// (3a) the self-issued handler grant, minted (not yet bound). Revision 14 S-15
 	// rules 2–3 (B2): a grant minted at a caller's request carries `expires_at` = the
-	// presented capability's (none if it has none) and `parent` = its content hash, set
-	// by the peer. The peer's own registration carries neither.
+	// presented capability's (none if it has none) and `minted_under` = its content hash
+	// (B C-10: the field was `parent` until 2026-10-15), set by the peer. The peer's own
+	// registration carries neither.
 	var parentH []byte
 	var expiry *uint64
 	createdAt := nowMillis()
@@ -1193,7 +1189,7 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 			expiry = &ex
 		}
 	}
-	token, sig := p.mintTokenAt(createdAt, p.identity.IdentityHash(), grantScope, parentH, expiry)
+	token, sig := p.mintTokenMintedUnder(createdAt, p.identity.IdentityHash(), grantScope, parentH, expiry)
 
 	// Every path register binds is checked against the handlers handler's own grant
 	// FIRST, so a refusal writes nothing (B1). The presented chain is persisted with it

@@ -340,4 +340,4 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
       h <- newH True
       registerApp h "b2-reg" [] `shouldReturn` 200
       Just g <- grantEnt h "app/b2-reg"
-      (field g "grants", isJust (bytesField g "parent")) `shouldBe` (Just (VArray []), True)
+      (field g "grants", isJust (bytesField g "minted_under")) `shouldBe` (Just (VArray []), True)

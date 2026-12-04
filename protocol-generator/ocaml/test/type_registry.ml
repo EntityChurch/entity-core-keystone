@@ -45,11 +45,20 @@ let parse_diag (path : string) : (string, string) Hashtbl.t =
    RENDER of 4.7, computed OUTSIDE this codec by the same hand method, which first
    reproduces the corpus digest 5c107209... for the pre-session hello. Diffed against the
    oracle's render at the re-pin. *)
+(* B C-10, K-1, K-2 (2026-10-15, M1 re-pinned to go 03e8b27). policy-entry's S-15 field is
+   `minted_under`, no longer `parent` (fd7e1f50... -> 37895a0d...); system/capability/token
+   gains the optional `minted_under` (corpus a5e7ebbd... -> f0f4b7e7...); session-proof gains
+   the optional `channel` (primitive/string) and `declarations` (system/hash)
+   (f5a4482d... -> 251c1e50...). `channel` and `declarations` are OPTIONAL in the type because
+   absence is still accepted on the wire (A-79 is not ruled); the proposal text writes
+   `channel` without `optional`. Same hand method, outside this codec, which first reproduces
+   the three earlier pins and the corpus token digest from the pre-change definitions. *)
 let overrides =
-  [ ("system/capability/policy-entry", "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482");
+  [ ("system/capability/policy-entry", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c");
+    ("system/capability/token", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326");
     ("system/protocol/connect/hello", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3");
     ("system/protocol/connect/authenticate", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371");
-    ("system/protocol/connect/session-proof", "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79") ]
+    ("system/protocol/connect/session-proof", "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335") ]
 
 let () =
   let diag = Sys.argv.(1) in

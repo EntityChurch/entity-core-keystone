@@ -56,7 +56,7 @@ final class TypeRegistryTests: XCTestCase {
     /// THIS PEER'S OWN RENDER of 4.7 (`connectRenders` below), diffed against the oracle's at the
     /// re-pin.
     static let aheadOfCorpus: Set<String> = [
-        "system/capability/policy-entry",
+        "system/capability/policy-entry", "system/capability/token",
         "system/protocol/connect/hello", "system/protocol/connect/authenticate",
         "system/protocol/connect/session-proof",
     ]
@@ -65,7 +65,7 @@ final class TypeRegistryTests: XCTestCase {
     static let connectRenders: [String: String] = [
         "system/protocol/connect/authenticate": "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
         "system/protocol/connect/hello": "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
-        "system/protocol/connect/session-proof": "f5a4482de080ff6098a06559bd009bb687cd18391dab9c2925951289dfaa4e79",
+        "system/protocol/connect/session-proof": "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335",
     ]
 
     func testCoreTypeFloorRendersByteIdentical() throws {
@@ -103,7 +103,7 @@ final class TypeRegistryTests: XCTestCase {
                        ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"])
         XCTAssertEqual(fields("system/protocol/connect/authenticate"),
                        ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"])
-        XCTAssertEqual(fields("system/protocol/connect/session-proof"), ["role", "peer_id", "binding"])
+        XCTAssertEqual(fields("system/protocol/connect/session-proof"), ["role", "peer_id", "channel", "declarations", "binding"])
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
         for (n, d) in Self.connectRenders {
             XCTAssertEqual(digests[n], d, "\(n): this peer's render moved")
@@ -144,11 +144,23 @@ final class TypeRegistryTests: XCTestCase {
         guard let def = TypeRegistry.allTypes.first(where: { $0.name == "system/capability/policy-entry" }) else {
             return XCTFail("system/capability/policy-entry is not in the core floor")
         }
-        XCTAssertEqual(Set(def.fields.map { $0.0 }), ["peer_pattern", "grants", "notes", "ttl_ms", "expires_at", "parent"])
+        XCTAssertEqual(Set(def.fields.map { $0.0 }), ["peer_pattern", "grants", "notes", "ttl_ms", "expires_at", "minted_under"])
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
         XCTAssertEqual(digests["system/capability/policy-entry"], Self.policyEntryRev14Render)
     }
 
     /// This peer's render of revision 14's `system/capability/policy-entry` (NOT a corpus vector).
-    static let policyEntryRev14Render = "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482"
+    static let policyEntryRev14Render = "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c"  // B C-10: `parent` → `minted_under`
+
+    /// B C-10: `system/capability/token` gains `minted_under` (`system/hash`, optional), S-15
+    /// rule 3's link, beside §5.5's `parent`. AHEAD of the corpus; this peer's render is pinned.
+    func testTokenIsTheC10Shape() throws {
+        guard let def = TypeRegistry.allTypes.first(where: { $0.name == "system/capability/token" }) else {
+            return XCTFail("system/capability/token is not in the core floor")
+        }
+        XCTAssertTrue(def.fields.contains { $0.0 == "minted_under" } && def.fields.contains { $0.0 == "parent" })
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        XCTAssertEqual(digests["system/capability/token"], Self.tokenC10Render)
+    }
+    static let tokenC10Render = "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326"
 }

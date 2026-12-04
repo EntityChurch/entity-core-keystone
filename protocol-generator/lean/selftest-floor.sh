@@ -287,7 +287,17 @@
 #         (1), S2 §4.7). Plants in place (each reddened its rows, then restored): C-14 code
 #         reverted (S4 ×1), dropConnection skipped (S6 C-2 ×3), every absent grant accepted
 #         (B-2 ×1, R-d (4) ×1). PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1537}"
+#   1549 = + 12, C-10 / K-1 / K-2 at go 03e8b27 (B DRAFT 3 C-10 ruled; channel DRAFT 3 K-1,
+#         K-2): r56B C-10 +3 (control 200; minted_under on the leaf, on an ancestor -> 403
+#         capability_denied) · B2/B3 +2 (minted_under, and no parent; rows re-pointed from
+#         `parent`) · R-f′ §4.6 (1) +3 (channel tls13, other declarations -> 401; the covered
+#         twin -> 200) · S2 +4 (the first frame's proof names ecs and covers the hello; hello
+#         altered under its proof, channel tls13 -> refused; absence still accepted, A-79).
+#         `rehello` now re-signs a proof covering the rebuilt hello, so each §4.7 row tests its
+#         own step. S6 PROOF_HASH and B3's policy-entry pin re-rendered. Plants in place (each
+#         reddened its rows, then restored): C-10 refusal removed (C-10 ×2), K check removed at
+#         the responder (K-1, K-2 ×2) and at the initiator (S2 K ×2). PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1549}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

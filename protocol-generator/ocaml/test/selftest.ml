@@ -724,6 +724,7 @@ let () =
      not_registered off a system/handler; no mint at a caller's request stores an empty
      grant; delegate's subset is not proper; a persisted token is never presented. *)
   M1_rev15.rev15 ~check;
+  M1_repin.repin ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
