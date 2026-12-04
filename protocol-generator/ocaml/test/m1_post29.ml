@@ -289,7 +289,7 @@ let f160_1 ~check =
   in
   let real = Identity.sign_entity a tok and fake = forged ~by:third ~claims:a.Identity.peer_entity tok in
   let slots l = snd (Peer.authority_to_persist p ~included:(inc l) tok) in
-  let persisted l = List.map (fun (_, (e : Model.entity)) -> e.Model.hash) (slots l) in
+  let persisted l = List.map (fun ((e : Model.entity), _) -> e.Model.hash) (slots l) in
   let base = [ a.Identity.peer_entity; g.Identity.peer_entity; tok ] in
   check "F160-6 persisted: the forged signature FIRST -> the verifying one is persisted, only it"
     (persisted ([ fake; real ] @ base) = [ real.Model.hash ]);

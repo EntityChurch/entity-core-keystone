@@ -5808,10 +5808,12 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
   rows := rows ++ [
     ("B1 system/tree's OWN grant is EMPTY (its /*/* reach is a serve bound, not an authority)",
       eqG gTree [], true),
-    ("B1 system/capability declares get/put on policy/*, revocations/* and /*/system/signature/*",
-      eqG gCap [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"] ["get", "put"]], true),
-    ("B1 system/handler declares get/put on * and /*/system/signature/*",
-      eqG gHnd [gV ["system/tree"] ["*", "/*/system/signature/*"] ["get", "put"]], true),
+    -- C DRAFT 7 item 3c: no grant over any system/signature/ path, the peer's own handlers
+    -- included; they keep through keep. BEFORE (DRAFT 5): both also held /*/system/signature/*.
+    ("B1 system/capability declares get/put on policy/* and revocations/* (no /*/system/signature/*)",
+      eqG gCap [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*"] ["get", "put"]], true),
+    ("B1 system/handler declares get/put on * (no /*/system/signature/*)",
+      eqG gHnd [gV ["system/tree"] ["*"] ["get", "put"]], true),
     ("B1 system/protocol/connect declares get on policy/* and revocations/*",
       eqG gCon [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*"] ["get"]], true),
     ("B-2 system/type (pure) declares nothing: it receives NO grant (no entity)", gTyp.isNone, true),
@@ -5875,7 +5877,12 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
     ("B5 register persisted the presented token (content store)", (← EntityCore.Store.getByHash pr.store tReg.1.hash).isSome, true),
     ("B5 ... its verified signature at the granter's slot",
       (← EntityCore.Store.hashAt pr.store (s10SlotOf pr.localPeer tReg.1.hash)).any (baEq · tReg.2.hash), true),
-    ("B5 ... the grantee's system/peer", (← EntityCore.Store.getByHash pr.store clientSelf.identityHash).isSome, true),
+    -- Companion item 20 (DRAFT 7): each link's signature is kept WITH ITS GRANTER'S identity
+    -- and keep stores that identity; the leaf grantee, who signs no link, is not stored.
+    -- BEFORE (DRAFT 5): every granter AND grantee system/peer was stored as a separate step.
+    ("B5 ... the leaf grantee's system/peer is NOT stored (it signs no link)",
+      (← EntityCore.Store.getByHash pr.store clientSelf.identityHash).isNone, true),
+    ("B5 ... and the stored token is HELD (retained, C DRAFT 6/7)", (← EntityCore.Store.held pr.store tReg.1.hash), true),
     ("B5 ... and nothing else carried (a stray entity in included is not stored)",
       (← EntityCore.Store.getByHash pr.store stray.hash).isNone, true) ]
   -- K-38: revoke the registrant's token -> the handler's grant reads revoked
@@ -10208,6 +10215,11 @@ def c5Stored (r : Nat × String × Option Entity) : Option Bool :=
 
 def c5Path (r : Nat × String × Option Entity) : Option String := r.2.2.bind (fun e => textField e "path")
 
+/-- Make `e` HELD at `peer` by binding it at a test path: C DRAFT 6's *held* is a binding or a
+declared retention, never content-store presence. BEFORE (DRAFT 5): `putEntity`. -/
+def c5Hold (peer : EntityCore.Peer.Peer) (e : Entity) : IO Unit :=
+  EntityCore.Store.bind peer.store (localAbs peer ("test/held/" ++ hex e.hash)) e
+
 def c5Cases : IO (List (String × Bool × Bool)) := do
   let mut rows : List (String × Bool × Bool) := []
   let sign := EntityCore.Identity.signEntity
@@ -10254,14 +10266,17 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   let hEnt ← EntityCore.Store.getAt p0.store (localAbs p0 "system/signature")
   let noGrant ← EntityCore.Store.getAt p0.store (grantPathFor p0.localPeer "system/signature")
   let keepOp := iface.bind (fun e => (field e "operations").bind (mapGet · "keep"))
-  -- M1 DRAFT 5 decision 3: keep-request / keep-result are NOT published; exactly 54 types.
+  -- C DRAFT 7 item 3c: a peer hosting the handler registers both keep types at system/type/*;
+  -- neither is in the §9.5 floor, so the published set is 54 + 2.
+  -- BEFORE (DRAFT 5 decision 3): not published. PLANT: drop TypeDefs.signatureHandlerTypes.
   let typePfx := localAbs p0 "system/type/"
   let krPub ← EntityCore.Store.getAt p0.store (typePfx ++ "system/signature/keep-request")
   let ksPub ← EntityCore.Store.getAt p0.store (typePfx ++ "system/signature/keep-result")
   let typeN := ((← EntityCore.Store.treeSnapshot p0.store).filter (·.1.startsWith typePfx)).length
   rows := rows ++ [
-    ("PCk0 keep-request and keep-result are NOT published (decision 3)", krPub.isNone && ksPub.isNone, true),
-    (s!"PCk0 ... the published type set is exactly the 54-type floor (got {typeN})", typeN == 54, true),
+    ("PCk0 keep-request and keep-result ARE published (C DRAFT 7 item 3c)", krPub.isSome && ksPub.isSome, true),
+    (s!"PCk0 ... the §9.5 floor stays 54 (got {EntityCore.TypeDefs.coreTypes.length})", EntityCore.TypeDefs.coreTypes.length == 54, true),
+    (s!"PCk0 ... the published type set is the floor plus the 2 keep types (got {typeN})", typeN == 56, true),
     ("PCk0 system/handler/system/signature exists, declaring keep: keep-request -> keep-result",
       (match keepOp with
        | some o => (match mapGet o "input_type" with | some (.text t) => t == "system/signature/keep-request" | _ => false)
@@ -10274,8 +10289,8 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
   let T := make "test/c5-keep" (.map [(.text "k", .uint 1)])
   let T2 := make "test/c5-keep" (.map [(.text "k", .uint 2)])
   let U := make "test/c5-keep" (.map [(.text "k", .uint 99)])   -- never stored
-  EntityCore.Store.putEntity p1.store T
-  EntityCore.Store.putEntity p1.store T2
+  c5Hold p1 T
+  c5Hold p1 T2
   let ptrT := s10SlotOf K.peerId T.hash
   let ptrT2 := s10SlotOf K.peerId T2.hash
   let gT := sign K T
@@ -10358,7 +10373,7 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
     let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
     if met then EntityCore.Store.putEntity p.store K.peerEntity
     let H := make "test/c5-req" (.map [(.text "h", .uint 1)])
-    EntityCore.Store.putEntity p.store H
+    c5Hold p H
     let ptrH := s10SlotOf K.peerId H.hash
     let gH := sign K H
     let a ← c5Keep p keepG (c5KeepReq gH none)
@@ -10382,6 +10397,12 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
     let k448 : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text "ed448")]
     let g448 := pcWith gH "signer" (some (.bytes (make "system/peer" k448).hash))
     let e448 ← c5Keep p keepG (c5KeepReq g448 (some k448))
+    -- C DRAFT 6 item 7: ML-DSA-65 and SLH-DSA are not verifiable here either
+    let ktRow (kt : String) : IO (Nat × String × Option Entity) := do
+      let kv : Value := .map [(.text "public_key", .bytes K.publicKey), (.text "key_type", .text kt)]
+      c5Keep p keepG (c5KeepReq (pcWith gH "signer" (some (.bytes (make "system/peer" kv).hash))) (some kv))
+    let eMl ← ktRow "ml-dsa-65"
+    let eSlh ← ktRow "slh-dsa-sha2-128s"
     let ptrAfter ← EntityCore.Store.hashAt p.store ptrH
     -- the target only in the keep request's own `included`
     let C := make "test/c5-req" (.map [(.text "h", .uint 2)])
@@ -10390,7 +10411,7 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
     let cT ← EntityCore.Store.getByHash p.store C.hash
     let cS ← EntityCore.Store.getByHash p.store gC.hash
     let cP ← EntityCore.Store.hashAt p.store (s10SlotOf K.peerId C.hash)
-    EntityCore.Store.putEntity p.store C
+    c5Hold p C
     let c2 ← c5Keep p keepG (c5KeepReq gC (some kId))
     pure [
       ("identity absent -> 400 invalid_params", c5Is a 400 "invalid_params"),
@@ -10405,13 +10426,16 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
       ("an identity with a member beyond {public_key, key_type} -> 400 signature_unverified", c5Is x 400 "signature_unverified"),
       ("an identity with a member beyond {public_key, key_type}, the signer naming exactly that map -> 400 signature_unverified",
         c5Is x3 400 "signature_unverified"),
-      ("an identity of a key_type this peer cannot verify (ed448) -> 400 signature_unverified (PROVISIONAL code)",
-        c5Is e448 400 "signature_unverified"),
+      -- C DRAFT 6 (§1.5). BEFORE (DRAFT 5): 400 signature_unverified, the text's code then.
+      ("an identity of a key_type this peer cannot verify (ed448) -> 400 unsupported_key_type",
+        c5Is e448 400 "unsupported_key_type"),
+      ("an identity of key_type ml-dsa-65 -> 400 unsupported_key_type", c5Is eMl 400 "unsupported_key_type"),
+      ("an identity of key_type slh-dsa-sha2-128s -> 400 unsupported_key_type", c5Is eSlh 400 "unsupported_key_type"),
       ("... and after all of those the pointer is unchanged (empty)", ptrAfter.isNone),
       ("a genuine signature over a target carried only in the keep request's included -> 404 target_not_held",
         c5Is c 404 "target_not_held"),
       ("... and afterwards neither the target nor the signature is stored", cT.isNone && cS.isNone && cP.isNone),
-      ("control: the same target stored first, the same keep -> 200, stored: true",
+      ("control: the same target bound first, the same keep -> 200, stored: true",
         c2.1 == 200 && c5Stored c2 == some true) ]
   let met ← decide true
   let unmet ← decide false
@@ -10419,11 +10443,11 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
     rows := rows ++ [
       (s!"PCk3 {name} (at a peer that has met the signer)", a, true),
       (s!"PCk3 {name} (at a peer that has not)", b, true) ]
-  rows := rows ++ [("PCk3 the two peers ran the same rows", met.length == unmet.length && met.length == 16, true)]
+  rows := rows ++ [("PCk3 the two peers ran the same rows", met.length == unmet.length && met.length == 18, true)]
   -- keep is authorized by the operation
   let p4 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let H4 := make "test/c5-auth" (.map [(.text "a", .uint 4)])
-  EntityCore.Store.putEntity p4.store H4
+  c5Hold p4 H4
   let g4 := sign K H4
   let wrongOp ← c5Keep p4 [gV ["system/signature"] [] ["drop"]] (c5KeepReq g4 (some kId))
   let pathOnly ← c5Keep p4 [gV ["system/tree"] ["/*/system/signature/*"] ["get", "put", "keep"]] (c5KeepReq g4 (some kId))
@@ -10440,6 +10464,81 @@ def c5Cases : IO (List (String × Bool × Bool)) := do
     ("PCk4 ... and neither stored anything", wrongOpB.isNone, true),
     (s!"PCk4 an operation the handler does not implement, granted -> 501 unsupported_operation (got {unimpl.1} {unimpl.2.1})",
       c5Is unimpl 501 "unsupported_operation", true) ]
+  pure rows
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- C DRAFTs 6 and 7 (2026-10-26, `c67Cases`): *held* is visible retention, and §6.3's
+-- tree:put removal (entity absent or null), refused here since v0.8.0.
+--   PCh  bind T, unbind, keep → 404 target_not_held while T is still in the content store;
+--        control: bound at a second path as well → 200. PLANT: `Store.held` reading the
+--        content store.
+--   TPr  tree:put with `entity` absent and null removes the binding (200 put-result
+--        {removed: true}; the entity stays in the content store; a `deleted` tree event);
+--        an unbound path → 404 not_found (A-K41-1, the reference's reading); CAS still
+--        gates it. PLANT: the v0.8.0 `400 unexpected_params "put: missing entity"`.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def c67Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let keepG := [gV ["system/signature"] [] ["keep"]]
+  let K := selfOfByte 0x83
+  -- ── PCh: held is visible retention ──────────────────────────────────────────────
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let T := make "test/c6-held" (.map [(.text "h", .uint 1)])
+  let gT := EntityCore.Identity.signEntity K T
+  let a := localAbs p ("test/held-a/" ++ hex T.hash)
+  let b := localAbs p ("test/held-b/" ++ hex T.hash)
+  EntityCore.Store.bind p.store a T
+  EntityCore.Store.unbind p.store a
+  let stillThere ← EntityCore.Store.getByHash p.store T.hash
+  let k1 ← c5Keep p keepG (c5KeepReq gT (some K.peerEntity.data))
+  let k1p ← EntityCore.Store.hashAt p.store (s10SlotOf K.peerId T.hash)
+  EntityCore.Store.bind p.store a T
+  EntityCore.Store.bind p.store b T
+  EntityCore.Store.unbind p.store a
+  let k2 ← c5Keep p keepG (c5KeepReq gT (some K.peerEntity.data))
+  rows := rows ++ [
+    ("PCh antecedent: removing T's only binding leaves T in the content store", stillThere.isSome, true),
+    (s!"PCh keep of a genuine signature over T after its only binding was deleted -> 404 target_not_held (got {k1.1} {k1.2.1})",
+      c5Is k1 404 "target_not_held", true),
+    ("PCh ... and nothing is stored at the pointer", k1p.isNone, true),
+    (s!"PCh control: T still bound at a second path -> 200, stored: true (got {k2.1} {k2.2.1})",
+      k2.1 == 200 && c5Stored k2 == some true, true) ]
+  -- ── TPr: tree:put with entity absent / null removes the binding ─────────────────
+  let q ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let R := make "test/c6-remove" (.map [(.text "r", .uint 1)])
+  let rel := "test/remove/" ++ hex R.hash
+  let events ← IO.mkRef ([] : List String)
+  EntityCore.Store.registerTreeConsumer q.store (fun ev =>
+    if ev.path == localAbs q rel then events.modify (· ++ [ev.eventType]) else pure ())
+  for (name, params) in [("absent", make "system/tree/put-request" (.map [])),
+                         ("null", make "system/tree/put-request" (.map [(.text "entity", .null)]))] do
+    EntityCore.Store.bind q.store (localAbs q rel) R
+    events.set []
+    let r ← r56Tree q "put" rel params
+    let removed := r.2.2.any (fun e => e.typ == "system/tree/put-result"
+      && (match field e "removed" with | some (.bool true) => true | _ => false))
+    let gone := (← EntityCore.Store.hashAt q.store (localAbs q rel)).isNone
+    let kept := (← EntityCore.Store.getByHash q.store R.hash).isSome
+    let evs ← events.get
+    let r2 ← r56Tree q "put" rel params
+    let gone2 := (← EntityCore.Store.hashAt q.store (localAbs q rel)).isNone
+    rows := rows ++ [
+      (s!"TPr put with entity {name} at a bound path -> 200 system/tree/put-result {"{"}removed: true{"}"} (got {r.1} {r.2.1})",
+        r.1 == 200 && removed, true),
+      (s!"TPr ... (entity {name}) the binding is gone", gone, true),
+      (s!"TPr ... (entity {name}) the entity remains in the content store", kept, true),
+      (s!"TPr ... (entity {name}) one `deleted` tree event (got {evs})", evs == ["deleted"], true),
+      (s!"TPr put with entity {name} at an unbound path -> 404 not_found (got {r2.1} {r2.2.1})",
+        r2.1 == 404 && r2.2.1 == "not_found" && gone2, true) ]
+  -- CAS still gates a removal: a wrong expected_hash -> 409, the binding stays.
+  EntityCore.Store.bind q.store (localAbs q rel) R
+  let wrong := (make "test/c6-remove" (.map [(.text "r", .uint 2)])).hash
+  let rc ← r56Tree q "put" rel (make "system/tree/put-request" (.map [(.text "expected_hash", .bytes wrong)]))
+  let stays ← s10BoundIs q (localAbs q rel) R
+  rows := rows ++ [
+    (s!"TPr removal with a mismatched expected_hash -> 409 hash_mismatch, the binding stays (got {rc.1} {rc.2.1})",
+      rc.1 == 409 && rc.2.1 == "hash_mismatch" && stays, true) ]
   pure rows
 
 def main : IO Unit := do
@@ -10461,7 +10560,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

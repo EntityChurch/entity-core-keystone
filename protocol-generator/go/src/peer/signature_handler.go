@@ -18,26 +18,30 @@ package peer
 // peer's own write (§6.8 peer-level writes), so the handler declares NO scope, receives
 // no own grant (B-2) and checks no path capability (no ownPut).
 //
-// ADMISSION ORDER — PROVISIONAL. The text does not order the refusals; keystone has asked
-// arch to rule request-only checks first, and this builds that order:
+// ADMISSION ORDER — RULED (C DRAFT 6 item 3c, "It checks in this order, and answers the
+// first that fails"); it is the order this peer built provisionally at DRAFT 5:
 //
 //	a. params not the keep-request shape · `signature` absent / not a map / not the
 //	   system/signature shape · `identity` ABSENT · `identity` missing public_key or
 //	   key_type (or either of the wrong CBOR kind)            → 400 invalid_params
 //	b. `identity` not EXACTLY {public_key, key_type} on the RAW map, or the content_hash of
 //	   {type: system/peer, data: that map} ≠ signer             → 400 signature_unverified
-//	c. key_type the peer cannot verify                         → 400 signature_unverified
-//	   (PROVISIONAL: the text says signature_unverified; keystone has filed that §1.5
-//	   requires unsupported_key_type for an unsupported key type)
+//	c. key_type the peer cannot verify                         → 400 unsupported_key_type
+//	   (C DRAFT 6, §1.5. BEFORE: signature_unverified, DRAFT 5's text. This peer verifies
+//	   Ed25519 only; Ed448, ML-DSA-65 and every Reserved code are not verifiable here.)
 //	d. strict verification of `signature` over `target` under identity's key fails
 //	                                                           → 400 signature_unverified
-//	e. `target` not in this peer's content store              → 404 target_not_held
+//	e. `target` not HELD — bound at a path or retained (Store.Held), never mere
+//	   content-store presence (C DRAFT 6)                      → 404 target_not_held
 //	f. store at /{peer_id_of(identity)}/system/signature/{hex(target)} unless what is there
 //	   already verifies (item 2: no field compared) → stored: false; in both cases
 //	   `identity` goes to the content store.
 //
 // Lifetime: "a kept signature lasts as long as the peer holds its target". This peer has
 // no garbage collection, so nothing it holds is ever collected and there is nothing to do.
+//
+// The peer's own handlers keep through keepVerified too (C DRAFT 7 item 3c: "a handler of
+// the peer's own keeps one through keep as well"); none holds a system/signature/ grant.
 
 import "github.com/entity-core/entity-core-protocol-go/internal/cbor"
 
@@ -119,11 +123,16 @@ func identityExactlyTwo(m cbor.Value) bool {
 }
 
 func (h signatureHandler) keep(ctx *dispatchCtx) outcome {
-	p := h.p
 	kr, ok := decodeKeepRequest(ctx.exec)
 	if !ok {
 		return errOutcome(400, "invalid_params", "keep: params are not a keep-request (signature, identity{public_key, key_type})")
 	}
+	return h.p.keepVerified(kr)
+}
+
+// keepVerified is steps b–f, shared by the keep operation and the peer's own handlers
+// (chainPlan.apply). `kr.identity` is the identity map AS CARRIED (C DRAFT 7).
+func (p *Peer) keepVerified(kr keepRequest) outcome {
 	// b. identity is the identity `signer` names.
 	if !identityExactlyTwo(kr.identity) {
 		return errOutcome(400, "signature_unverified", "keep: identity is not exactly {public_key, key_type}")
@@ -133,18 +142,17 @@ func (h signatureHandler) keep(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "signature_unverified", "keep: identity's content_hash is not signer")
 	}
 	// c. a key_type this peer verifies, and from which it derives a peer_id (§7.4).
-	// PROVISIONAL code: the text's signature_unverified; §1.5 says unsupported_key_type.
 	pid, ok := peerIDOf(identity)
 	if !ok {
-		return errOutcome(400, "signature_unverified", "keep: a key_type this peer cannot verify")
+		return errOutcome(400, "unsupported_key_type", "keep: a key_type this peer cannot verify")
 	}
 	// d. strict verification over `target` under identity's key (§7.3).
 	sig, err := MakeEntity("system/signature", kr.sigData)
 	if err != nil || !verifySignatureOver(sig, identity, kr.target) {
 		return errOutcome(400, "signature_unverified", "keep: the signature does not verify over target under identity's key")
 	}
-	// e. held: in this peer's content store, apart from this request.
-	if _, held := p.store.GetByHash(kr.target); !held {
+	// e. held: bound at a path, or retained — apart from this request.
+	if !p.store.Held(kr.target) {
 		return errOutcome(404, "target_not_held", "keep: "+hexOf(kr.target))
 	}
 	// f. the peer's own write at the invariant pointer.
@@ -159,4 +167,21 @@ func (h signatureHandler) keep(ctx *dispatchCtx) outcome {
 		cbor.Entry("path", cbor.Text(path)),
 		cbor.Entry("stored", cbor.Bool(stored)),
 	)))
+}
+
+// keepRequestOf builds a keepRequest from a signature entity and the identity entity that
+// signed it (the in-process form of a keep-request).
+func keepRequestOf(sig, identity Entity) (keepRequest, bool) {
+	kr := keepRequest{sigData: sig.Data, identity: identity.Data}
+	var ok bool
+	if kr.target, ok = sig.Bytes("target"); !ok {
+		return kr, false
+	}
+	if kr.signer, ok = sig.Bytes("signer"); !ok {
+		return kr, false
+	}
+	if kr.sigBytes, ok = sig.Bytes("signature"); !ok {
+		return kr, false
+	}
+	return kr, identity.Data.Kind == cbor.KindMap
 }

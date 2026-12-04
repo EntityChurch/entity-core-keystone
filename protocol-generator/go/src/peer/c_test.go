@@ -222,7 +222,7 @@ func TestCStoredAuthorityKeepsOnlyExpectedSigners(t *testing.T) {
 	}
 	want := map[string]bool{}
 	for _, s := range plan.sigs {
-		want[s.path+"="+hexOf(s.sig.Hash)] = true
+		want[hexOf(s.identity.Hash)+"="+hexOf(s.sig.Hash)] = true
 	}
 	inc := p29Copy(c.inc)
 	var strangers []Identity
@@ -242,15 +242,22 @@ func TestCStoredAuthorityKeepsOnlyExpectedSigners(t *testing.T) {
 		t.Fatalf("with stranger signatures carried: %d signatures persisted, want 3", len(plan2.sigs))
 	}
 	for _, s := range plan2.sigs {
-		if !want[s.path+"="+hexOf(s.sig.Hash)] {
-			t.Errorf("persisted a signature the chain's signers did not make: %s", s.path)
+		if !want[hexOf(s.identity.Hash)+"="+hexOf(s.sig.Hash)] {
+			t.Errorf("persisted a signature the chain's signers did not make: signer %s", hexOf(s.identity.Hash))
 		}
 	}
-	for _, e := range plan2.entities {
-		for _, id := range strangers {
-			if bytesEqual(e.Hash, id.PeerEntity().Hash) {
-				t.Error("persisted a stranger's identity")
-			}
+	// Item 20 (DRAFT 7): keep stores only the identity of a signature it keeps, so a
+	// carried stranger identity is never stored once the plan is applied.
+	plan2.apply(p)
+	for _, id := range strangers {
+		if _, ok := p.store.GetByHash(id.PeerEntity().Hash); ok {
+			t.Error("persisted a stranger's identity")
+		}
+	}
+	// The links are retained (C DRAFT 6/7's declared retention), so each is held.
+	for _, link := range plan2.links {
+		if !p.store.Held(link.Hash) {
+			t.Errorf("a stored chain link is not held: %s", hexOf(link.Hash))
 		}
 	}
 }

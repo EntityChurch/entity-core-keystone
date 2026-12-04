@@ -255,7 +255,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        (decision 2: a shapeless `signature` member is 400 invalid_params).
 #        TestCKeepInstalled inverted in place (decision 3: keep-request / keep-result NOT
 #        published; the published type set is exactly the 54-type floor).
-FLOOR="${GO_TEST_FLOOR:-372}"
+#  374 = C DRAFTs 6 and 7 (2026-10-26): + TestCKeepHeldIsVisibleRetention (held is a binding
+#        or a declared retention) + TestTreePutWithoutEntityRemovesTheBinding (§6.3 removal,
+#        refused since v0.8.0). Both planted red.
+FLOOR="${GO_TEST_FLOOR:-374}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

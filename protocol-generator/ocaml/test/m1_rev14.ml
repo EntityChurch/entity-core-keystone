@@ -189,8 +189,10 @@ let x3 ~check =
 let tree_scope = [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ] ~resources:[ "/*/*" ] ]
 let cap_scope =
   [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ]
-      ~resources:[ "system/capability/policy/*"; "system/capability/revocations/*"; "/*/system/signature/*" ] ]
-let handler_scope = [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ] ~resources:[ "*"; "/*/system/signature/*" ] ]
+      ~resources:[ "system/capability/policy/*"; "system/capability/revocations/*" ] ]
+(* C DRAFT 7 item 3c: neither holds /*/system/signature/* -- they keep through keep.
+   BEFORE (DRAFT 5): both declared it. *)
+let handler_scope = [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ] ~resources:[ "*" ] ]
 let connect_scope = [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "system/capability/policy/*"; "system/signature/*" ] ]
 
 let b1 ~check =
@@ -458,8 +460,15 @@ let b5 ~check =
   let slot (who : Identity.t) (target : Model.entity) = "/" ^ who.Identity.peer_id ^ "/system/signature/" ^ Model.hex target.Model.hash in
   check "B5 each link's verified signature is bound at its granter's slot"
     (Store.hash_at p.Peer.store ~path:(slot l root) = Some rts.Model.hash && Store.hash_at p.Peer.store ~path:(slot c1 leaf) = Some lfs.Model.hash);
-  check "B5 the system/peer of every granter and grantee is durable"
-    (List.for_all (fun (i : Identity.t) -> held i.Identity.peer_entity.Model.hash) [ l; c1; c ]);
+  (* Companion item 20 (DRAFT 7): each link's signature is kept WITH ITS GRANTER'S identity
+     and keep stores that identity; nothing else carried is stored. So the granters are
+     persisted and the leaf grantee C, who signs no link, is not.
+     BEFORE (DRAFT 5): every granter AND grantee system/peer was stored as a separate step. *)
+  check "B5 the system/peer of every granter is durable"
+    (List.for_all (fun (i : Identity.t) -> held i.Identity.peer_entity.Model.hash) [ l; c1 ]);
+  check "B5 ... and the leaf grantee's (C signs no link) is not stored (item 20)" (not (held c.Identity.peer_entity.Model.hash));
+  check "B5 both links are HELD (retained: the declared effect C DRAFT 6 reads)"
+    (Store.held p.Peer.store root.Model.hash && Store.held p.Peer.store leaf.Model.hash);
   check "B5 nothing else carried is persisted (an unrelated entity and its signature)" (not (held junk.Model.hash || held junk_sig.Model.hash));
   let g = grant_entity p "app/b5/h" in
   check "B5 the handler grant's parent is the leaf, and S-7 resolves it from durable state alone (not revoked)"

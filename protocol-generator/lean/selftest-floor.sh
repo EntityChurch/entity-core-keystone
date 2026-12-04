@@ -436,7 +436,19 @@
 #         control junk bytes), PCk3 +6 (decision 2: a signature lacking signer / target /
 #         signature -> 400 invalid_params, at a met and an unmet peer — keepAdmit answered
 #         signature_unverified for all three until this change).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2126}"
+#   2147 = 2126 + 21 (2026-10-26, C DRAFTs 6 and 7): `c67Cases` +15 (PCh 4: held is a binding
+#         or a declared retention — bind T, unbind, keep -> 404 target_not_held while T is in
+#         the content store, control a second binding -> 200; TPr 11: §6.3 tree:put with entity
+#         absent / null removes the binding -> 200 put-result {removed: true}, entity kept, one
+#         `deleted` event, unbound path -> 404 not_found (A-K41-1), CAS 409 still gates it) ·
+#         PCk0 +1 (keep types PUBLISHED, 56 bound, floor 54 — decision 3 inverted in place) ·
+#         PCk3 +4 (ml-dsa-65, slh-dsa-sha2-128s -> 400 unsupported_key_type, met + unmet; the
+#         ed448 rows re-pinned signature_unverified -> unsupported_key_type, not counted) ·
+#         B5 +1 (the stored token is held/retained; the grantee-peer row inverted: the leaf
+#         grantee is NOT stored). Fixtures that made a keep target "held" by putEntity now bind
+#         it (`c5Hold`). PLANTED red: Store.held reading the content store + removal refusing
+#         400 unexpected_params -> 11 fail (PCh 3, TPr 8). PROOF_FLOOR 51 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2147}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

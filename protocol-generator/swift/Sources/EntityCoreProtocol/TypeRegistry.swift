@@ -13,7 +13,8 @@
 // §9.5 floor. Extension vocabularies (compute/*, content/*, subscription/*, …)
 // are NOT published by a core peer (refined G4 / F17). The oracle's `type_system`
 // category matches the 54 floor as a hard FAIL gate and WARNs (matched-if-present)
-// on the non-floor types it also probes.
+// on the non-floor types it also probes. Beside the floor, the Signature Handler's two op types
+// are published (C DRAFT 7 item 3c; `signatureHandlerTypes`) — the floor stays 54.
 //
 // OMIT-EMPTY semantics: an absent/false/zero field drops its key, so the rendered
 // ECF map is byte-identical to the Go reference encoder. The S2 codec sorts map
@@ -429,9 +430,27 @@ public enum TypeRegistry {
     /// Number of core types published (54).
     public static var coreTypeCount: Int { allTypes.count }
 
-    /// Render every core type entity and publish at /{peer}/system/type/{name}.
+    /// The Signature Handler's op types (C DRAFT 7 item 3c: "A peer that hosts the handler at
+    /// system/signature registers system/signature/keep-request and system/signature/keep-result
+    /// at system/type/*, as §3's handler-op type convention says of every handler it installs.
+    /// Neither is in the §9.5 floor, which does not move.")
+    static let signatureHandlerTypes: [TypeDef] = [
+        TypeDef(name: "system/signature/keep-request", fields: [
+            ("signature", ref("system/signature")),
+            ("identity", ref("system/peer")),
+        ]),
+        TypeDef(name: "system/signature/keep-result", fields: [
+            ("path", ref("primitive/string")),
+            ("stored", ref("primitive/bool")),
+        ]),
+    ]
+
+    /// Render every core type entity and publish at /{peer}/system/type/{name}, and beside the
+    /// floor the Signature Handler's two op types (not floor types: 54 + 2 bound).
+    /// BEFORE (2026-10-25, DRAFT 5 decision 3): the keep types were NOT published — the M1 peers
+    /// agreed not to while the text was silent (A-K40-8). DRAFT 7 rules: publish them.
     public static func publish(into store: Store, localPeerID: String) async throws {
-        for td in allTypes {
+        for td in allTypes + signatureHandlerTypes {
             let e = try td.toEntity()
             await store.bind(path: "/" + localPeerID + "/system/type/" + td.name, e.entity)
         }

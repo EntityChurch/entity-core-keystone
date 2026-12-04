@@ -253,9 +253,11 @@ public actor Peer {
     ///   authorization*). `request` and `delegate` write nothing.
     /// * `system/handler` — `register` / `unregister` write the handler entity at `{pattern}`
     ///   (any pattern outside `system/`, which register refuses), `system/handler/{pattern}`,
-    ///   `system/capability/grants/{pattern}` and `system/signature/{hex(grant)}` (landed §6.2
-    ///   *Handlers handler — write authorization*). This peer installs no `system/type/…`
-    ///   at register, so it declares none.
+    ///   `system/capability/grants/{pattern}` (landed §6.2 *Handlers handler — write
+    ///   authorization*). This peer installs no `system/type/…` at register, so it declares
+    ///   none. The grant's signature is kept through `keep` (C DRAFT 7 item 3c: no grant over
+    ///   any `system/signature/` path, the peer's own handlers included). BEFORE (DRAFT 5):
+    ///   `system/signature/*` was declared here for `system/signature/{hex(grant)}`.
     /// * `system/validate/dispatch-outbound` — the narrow scaffold grant its one sub-dispatch
     ///   spends (GUIDE-CONFORMANCE §7a.1).
     /// * everything else declares NONE — `system/tree` serves callers only (its reach is
@@ -279,7 +281,7 @@ public actor Peer {
             return [put(scope(["system/capability/policy/*", "system/capability/revocations/*"]))]
         case "system/handler":
             return [put(scope(["*"], exclude: ["system/*"])),
-                    put(scope(["system/handler/*", "system/capability/grants/*", "system/signature/*"]))]
+                    put(scope(["system/handler/*", "system/capability/grants/*"]))]
         case "system/validate/dispatch-outbound":
             return [.textMap([
                 ("handlers", .textMap([("include", .array([.text("system/validate/echo")]))])),

@@ -230,8 +230,10 @@ final class Rev14Tests: XCTestCase {
             "system/handler": [
                 .textMap([("handlers", scope(["system/tree"])), ("operations", scope(["put"])),
                           ("resources", scope(["*"], exclude: ["system/*"]))]),
+                // C DRAFT 7 item 3c: no grant over any system/signature/ path — register keeps
+                // its grant's signature through keep. BEFORE (DRAFT 5): + "system/signature/*".
                 grant("system/tree", "put", resources: [
-                    "system/handler/*", "system/capability/grants/*", "system/signature/*"]),
+                    "system/handler/*", "system/capability/grants/*"]),
             ],
         ]
     }
@@ -438,9 +440,18 @@ final class Rev14Tests: XCTestCase {
                    stray, straySig, z.peerEntity]
         var r = try await register(peer, by: y, cap: l1.hash, included: inc, pattern: "app/b5", scope: [tget], rid: "r14-b5a")
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
-        for (name, h) in [("root", root.hash), ("l1", l1.hash), ("x's peer", x.identityHash), ("y's peer", y.identityHash)] {
+        // Companion item 20 (DRAFT 7): each link's signature is kept WITH ITS GRANTER'S identity,
+        // and keep stores that identity; nothing else carried is stored. So the granters (local,
+        // x) are persisted, and the leaf grantee y, who signs no link, is not stored by this.
+        // BEFORE (DRAFT 5): every granter AND grantee `system/peer` was stored as a separate step.
+        for (name, h) in [("root", root.hash), ("l1", l1.hash), ("x's peer", x.identityHash)] {
             let held = await peer.store.getByHash(h)
             XCTAssertNotNil(held, "\(name) is persisted")
+        }
+        // The links are retained (C DRAFT 6/7's declared retention), so each is held.
+        for (name, h) in [("root", root.hash), ("l1", l1.hash)] {
+            let held = await peer.store.held(h)
+            XCTAssertTrue(held, "\(name) is stored but not held (retained)")
         }
         let rootSig = await peer.store.isBound(path: lp + "system/signature/" + Hex.encode(root.hash))
         let l1Sig = await peer.store.isBound(path: "/" + x.peerID + "/system/signature/" + Hex.encode(l1.hash))

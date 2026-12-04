@@ -35,6 +35,7 @@ module EntityCore.TypeDefs
   , funion
   , typeDefData
   , allTypes
+  , signatureHandlerTypes
   ) where
 
 import Data.Text (Text)
@@ -480,8 +481,31 @@ coreTypeCount = length allTypes
 coreTypes :: [(Text, Entity)]
 coreTypes = [ (tdName td, typeDefEntity td) | td <- allTypes ]
 
+-- | The Signature Handler's op types (C DRAFT 7 item 3c: "A peer that hosts the
+-- handler at system/signature registers system/signature/keep-request and
+-- system/signature/keep-result at system/type/*, as §3's handler-op type convention
+-- says of every handler it installs. Neither is in the §9.5 floor, which does not
+-- move.") NOT in 'allTypes': the floor stays 54.
+signatureHandlerTypes :: [TypeDef]
+signatureHandlerTypes =
+  [ def "system/signature/keep-request" `withFields`
+      [ ("signature", fref "system/signature")
+      , ("identity", fref "system/peer")
+      ]
+  , def "system/signature/keep-result" `withFields`
+      [ ("path", fref "primitive/string")
+      , ("stored", fref "primitive/bool")
+      ]
+  ]
+
 -- | Publish every core type at @\/{peer}\/system\/type\/{name}@ (content-addressed
--- in the store too, via 'bind').
+-- in the store too, via 'bind'), and beside the floor the Signature Handler's two op
+-- types (C DRAFT 7 item 3c; 56 bound).
+--
+-- BEFORE (2026-10-25, DRAFT 5 decision 3): the keep types were NOT published — the
+-- M1 peers agreed not to while the text was silent (A-K40-8). DRAFT 7 rules: publish.
 publish :: Store -> Text -> IO ()
 publish store localPeer =
-  mapM_ (\(name, e) -> bind store ("/" <> localPeer <> "/system/type/" <> name) e) coreTypes
+  mapM_
+    (\(name, e) -> bind store ("/" <> localPeer <> "/system/type/" <> name) e)
+    (coreTypes ++ [(tdName td, typeDefEntity td) | td <- signatureHandlerTypes])

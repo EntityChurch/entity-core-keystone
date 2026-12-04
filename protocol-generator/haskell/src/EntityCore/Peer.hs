@@ -1499,10 +1499,18 @@ treePut p ctx = do
                   -- Revision 12 (S-9 withdrawn): a put under system/peer/… is an
                   -- ordinary authorized write of an entity; no type has a special
                   -- meaning there.
+                  -- §6.3: "When `entity` is absent or null: removes the binding at
+                  -- the path. The entity remains in the content store." The result
+                  -- shape and an unbound path are not stated in core; this follows
+                  -- the reference (404 not_found; system/tree/put-result {removed:
+                  -- true}) and is logged (SPEC-AMBIGUITY-LOG, A-K41-1).
+                  -- BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing
+                  -- entity" — every removal refused.
+                  Just VNull -> removeAt path
+                  Nothing -> removeAt path
                   Just raw -> case admitPut raw of
                     Left refusal -> pure refusal
                     Right e -> bindPut path e
-                  Nothing -> pure (errMsg 400 "unexpected_params" "put: missing entity")
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
   where
     -- Post-0.8.3.30 C DRAFT 2 §2 items 1, 3, 6: a put under system/signature/ is an
@@ -1519,6 +1527,12 @@ treePut p ctx = do
     bindPut path e = do
       Store.bind (peerStore p) path e
       pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
+    removeAt path = do
+      removed <- Store.unbindIfBound (peerStore p) path
+      pure $
+        if removed
+          then ok (makeEntity "system/tree/put-result" (VMap [(VText "removed", VBool True)]))
+          else errMsg 404 "not_found" path
 
 treeHandler :: Peer -> DispatchCtx -> IO Outcome
 treeHandler p ctx = case fromMaybe "" (textField (dcExec ctx) "operation") of
@@ -1869,8 +1883,11 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                         [(VText "expires_at", VUInt ex) | Just ex <- [callerCap >>= (`uintField` "expires_at")]]
                           ++ [(VText "minted_under", VBytes (entHash c)) | Just c <- [callerCap]]
                       entry = makeEntity (entType prm) (VMap (kept ++ bound))
-                  plan <- persistPlan p resolve included callerCap
-                  if not (all (ownCovers p ownGrant) (path : map fst (ppSigs plan)))
+                  -- C DRAFT 7 item 3c: the chain's signatures are kept through keep,
+                  -- not written under this handler's grant, so only the entry's own
+                  -- path is checked against it. BEFORE (DRAFT 5): every pointer too.
+                  let plan = persistPlan resolve included callerCap
+                  if not (ownCovers p ownGrant path)
                     then pure (errMsg 403 "capability_denied" "capability handler: own grant does not cover the write")
                     else do
                       persistAuthority p plan
@@ -1888,67 +1905,75 @@ ownCovers p ownGrant path = Cap.checkPathPermission (peerLocal p) "put" path own
 
 -- ── B5: what a handler that stores authority for later persists (S-10) ───────
 
--- | What @register@ / @configure@ persist for the presented capability (S-10:
--- "each link, each link's verified signature, and the system/peer of each granter
--- and grantee — and nothing else from included, decided against durable state").
--- The chain is walked through the request's view (dispatch verified it there);
--- what is written is only what the STORE does not already hold.
+-- | What @register@ / @configure@ persist for the presented capability. Companion
+-- item 20 (DRAFT 7): "A handler that stores a capability to wield or present after
+-- the request stores, as its own effect, every link, and then keeps each link's
+-- signature with its granter's identity (system/signature:keep, which stores the
+-- identity). The links are held for as long as the authority is." So the links go to
+-- the content store and are RETAINED ('Store.retain' — the declared retention C
+-- DRAFT 6's /held/ reads), then each verifying signature is kept through 'keepWith'
+-- with the identity that signed it. No system/peer is stored as a separate step:
+-- keep stores the identity of each signature it keeps, and a carried identity that
+-- signs no link (the leaf grantee) is not stored.
+--
+-- BEFORE (2026-10-25, DRAFT 5): the plan stored every granter and grantee
+-- system/peer the content store lacked, and bound each signature at its pointer
+-- directly, under a @/*/system/signature/*@ grant in the handler's own scope. C
+-- DRAFT 7 item 3c: no grant over any system/signature/ path, the peer's own handlers
+-- included; they keep through keep.
 data PersistPlan = PersistPlan
-  { ppEntities :: [Entity] -- ^ links and system/peer entities the content store lacks
-  , ppSigs :: [(Text, Entity)] -- ^ each link's verified signature, at its §3.5 pointer
+  { ppLinks :: [Entity] -- ^ every link of the presented chain
+  , ppSigs :: [(Entity, Entity)] -- ^ (each link's verified signature, the identity that made it)
   }
 
-persistPlan :: Peer -> Resolver -> [(ByteString, Entity)] -> Maybe Entity -> IO PersistPlan
-persistPlan p resolve included mcap = do
-  stored <- Store.snapshotContentFn (peerStore p)
+persistPlan :: Resolver -> [(ByteString, Entity)] -> Maybe Entity -> PersistPlan
+persistPlan resolve included mcap =
   let links = case mcap of
         Nothing -> []
         Just cap -> either (const [cap]) id (Cap.collectChain resolve cap)
       party l k = [ph | Just ph <- [bytesField l k]]
-      peerHashes = concatMap (\l -> expected l ++ party l "grantee") links
-      peers = [e | h <- peerHashes, Just e <- [resolve h], entType e == "system/peer"]
-      lacking = [e | e <- links ++ peers, isNothing' (stored (entHash e))]
-      -- Post-0.8.3.30 C §2 item 3 (§6.5's remaining bullet, a handler that stores
-      -- authority for later): what is kept is each link's signature by its
-      -- GRANTER, checked before it is stored — LOCATED in included by target (the
-      -- link) and signer (the granter's identity hash), and verified over the link
-      -- under the granter's key (DRAFT 5 items 2, 2a: 'signatureIn'). The store
-      -- checks nothing at a pointer, so this is the only check. One per link (the
-      -- first that verifies: nothing reads a difference between two that both
-      -- verify, C §2 item 1).
-      -- A multi-granter link's expected signers are its @signers@ (each
-      -- constituent's verifying signature is kept at that signer's pointer).
+      -- What is kept is each link's signature by its GRANTER — LOCATED in included
+      -- by target (the link) and signer (the granter's identity hash), and verified
+      -- over the link under the granter's key (DRAFT 5 items 2, 2a: 'signatureIn').
+      -- One per expected signer (the first that verifies). A multi-granter link's
+      -- expected signers are its @signers@.
       expected l = case Cap.multiGranterOfEntity l of
         Just mg -> Cap.mgSigners mg
         Nothing -> party l "granter"
       sigs =
-        [ ("/" <> pid <> "/system/signature/" <> hexOf (entHash l), sg)
+        [ (sg, gp)
         | l <- links
         , gh <- expected l
         , Just gp <- [resolve gh]
-        , Just pid <- [peerIdOf gp]
         , Just sg <- [signatureIn (entHash l) gh gp included]
         ]
-  pure (PersistPlan (dedupe lacking) sigs)
+   in PersistPlan (dedupe links) sigs
   where
-    isNothing' = maybe True (const False)
     dedupe = foldr (\e acc -> if any ((== entHash e) . entHash) acc then acc else e : acc) []
 
--- | Write a 'PersistPlan': the content entities, then each signature 'persistPlan'
--- already verified (target, signer, math) at its §3.5 pointer — an ordinary bind,
--- the handler's own effect (post-0.8.3.30 C DRAFT 2: nothing is permanent at a
--- pointer, and the store no longer verifies).
+-- | Write a 'PersistPlan': store and retain each link, then keep each signature
+-- through 'keepWith' (keep's steps b–f; 'persistPlan' located it, keep re-judges it).
 persistAuthority :: Peer -> PersistPlan -> IO ()
 persistAuthority p plan = do
-  mapM_ (Store.putEntity (peerStore p)) (ppEntities plan)
-  forM_ (ppSigs plan) $ \(path, sg) -> Store.bind (peerStore p) path sg
+  forM_ (ppLinks plan) $ \l -> do
+    Store.putEntity (peerStore p) l
+    Store.retain (peerStore p) (entHash l)
+  forM_ (ppSigs plan) $ \(sg, ident) -> keepEntity p sg ident
 
--- ── signature handler (§6.2, post-0.8.3.30 C DRAFT 5 §2 item 3c) — keep ──────
+-- | The peer's own handlers' keep: a signature entity and the identity entity that
+-- signed it, through keep's steps b–f. A refusal stores nothing and is not reported
+-- (the caller's own operation already succeeded on the authority it verified).
+keepEntity :: Peer -> Entity -> Entity -> IO ()
+keepEntity p sg ident = case keepFields (entData sg) (entData ident) of
+  Left _ -> pure ()
+  Right kr -> () <$ keepWith p kr
+
+-- ── signature handler (§6.2, post-0.8.3.30 C DRAFT 7 §2 item 3c) — keep ──────
 
 -- | @system/signature:keep@: store a signature at its invariant pointer, and store
--- nothing that does not verify. Admission, in THIS order — the text does not order
--- the refusals; keystone has asked arch to rule request-only checks first, and this
--- order is PROVISIONAL until that ruling:
+-- nothing that does not verify. Admission, in THIS order — RULED (C DRAFT 6 item
+-- 3c, "It checks in this order, and answers the first that fails"); it is the order
+-- this peer built provisionally at DRAFT 5:
 --
 --   (a) @params@ is not a @system/signature/keep-request@ whose data is a map with a
 --       @signature@ map (@signer@, @target@, @signature@ bytes) and an @identity@
@@ -1959,15 +1984,15 @@ persistAuthority p plan = do
 --       (ECFv1-SHA-256, §4.5a item 1a) of @system/peer@ over THAT map equals
 --       @signer@ — the raw map, never a decode-and-rebuild that drops a member →
 --       else @400 signature_unverified@;
---   (c) a key_type this peer cannot verify (anything but @ed25519@) →
---       @400 signature_unverified@ — PROVISIONAL: the text's code; keystone has
---       filed that §1.5 asks for @unsupported_key_type@ here;
+--   (c) a key_type this peer cannot verify (anything but @ed25519@: Ed448, ML-DSA-65,
+--       SLH-DSA and every Reserved or unknown code) → @400 unsupported_key_type@
+--       (C DRAFT 6, §1.5). BEFORE (DRAFT 5): @signature_unverified@, the text's code;
 --   (d) the signature bytes do not verify over @target@ under identity's key,
 --       strictly (§7.3, item 7) → @400 signature_unverified@;
---   (e) the peer does not hold @target@ — its content store, apart from this
---       request: keep reads NOTHING from its envelope's @included@, and nothing
---       carried is ever staged into the store (dispatch ingests nothing) →
---       @404 target_not_held@;
+--   (e) the peer does not HOLD @target@ — bound at a path or retained
+--       ('Store.held'), never mere content-store presence (C DRAFT 6), and apart
+--       from this request: keep reads NOTHING from its envelope's @included@ →
+--       @404 target_not_held@. BEFORE (DRAFT 5): content-store presence;
 --   (f) the pointer @/{peer_id_of(identity)}/system/signature/{hex(target)}@: an
 --       entity there whose bytes verify over @target@ under identity's key (no
 --       field compared, item 2) → nothing changes, @stored: false@; otherwise the
@@ -1975,61 +2000,78 @@ persistAuthority p plan = do
 --       stored (as a @system/peer@) in the content store.
 --
 -- The bind is the peer's own write (§6.8), made under keep's contract: no path
--- grant is consulted, and the handler declares no scope (it holds no grant).
--- Authority is on the operation — a caller reaches this only through a grant naming
--- @system/signature@ and @keep@ (the dispatcher's check_permission). Lifetime: a kept
--- signature lasts while its target is held; this peer's store collects nothing, so
--- nothing is owed.
+-- grant is consulted, and the handler declares no scope (it holds no grant). The
+-- peer's own handlers keep through 'keepWith' too (C DRAFT 7 item 3c: "a handler of
+-- the peer's own keeps one through keep as well"); none holds a system/signature/
+-- grant. Lifetime: a kept signature lasts while its target is held; this peer's
+-- store collects nothing, so nothing is owed.
 signatureHandler :: Peer -> Entity -> IO Outcome
 signatureHandler p exec = case keepRequest exec of
   Left why -> pure (errMsg 400 "invalid_params" why)
-  Right (sigKvs, idKvs, signer, target, sigBytes, pub, keyType)
-    | not (isFloorIdentity idKvs signer) -> pure (errMsg 400 "signature_unverified" "identity is not the identity signer names")
-    | keyType /= "ed25519" -> pure (errMsg 400 "signature_unverified" ("key_type this peer cannot verify: " <> keyType))
-    | not (either (const False) id (Sig.ed25519Verify pub target sigBytes)) ->
-        pure (errMsg 400 "signature_unverified" "signature does not verify over target under identity's key")
-    | otherwise -> do
-        held <- isJust <$> Store.getByHash (peerStore p) target
-        if not held
-          then pure (errOc 404 "target_not_held")
-          else do
-            let identityE = makeEntity "system/peer" (VMap idKvs)
-                sigE = makeEntity "system/signature" (VMap sigKvs)
-            case peerIdOf identityE of
-              -- unreachable: (c) admitted ed25519 only, which always derives
-              Nothing -> pure (errMsg 400 "signature_unverified" "identity derives no peer_id")
-              Just pid -> do
-                let path = "/" <> pid <> "/system/signature/" <> hexOf target
-                    -- decided against the pointer in the same transaction as the
-                    -- write: bind only if the binding is still the one judged
-                    attempt = do
-                      cur <- Store.getAt (peerStore p) path
-                      if signatureAtPointer target identityE cur
-                        then pure False
-                        else do
-                          won <- Store.bindWhen (== (entHash <$> cur)) (peerStore p) path sigE
-                          if won then pure True else attempt
-                storedNow <- attempt
-                Store.putEntity (peerStore p) identityE
-                pure
-                  ( ok
-                      ( makeEntity
-                          "system/signature/keep-result"
-                          (VMap [(VText "path", VText path), (VText "stored", VBool storedNow)])
-                      )
-                  )
+  Right kr -> keepWith p kr
 
--- | Step (a): the keep-request's shape. Answers the signature's raw data map, the
--- identity's raw data map, and the members read from them.
-keepRequest :: Entity -> Either Text ([(Value, Value)], [(Value, Value)], ByteString, ByteString, ByteString, ByteString, Text)
+-- | A keep-request's members, as carried: the signature's and identity's raw data
+-- maps and the fields read from them.
+data KeepReq = KeepReq
+  { krSigKvs, krIdKvs :: [(Value, Value)]
+  , krSigner, krTarget, krSigBytes, krPub :: ByteString
+  , krKeyType :: Text
+  }
+
+-- | Steps (b)–(f), shared by the keep operation and the peer's own handlers.
+keepWith :: Peer -> KeepReq -> IO Outcome
+keepWith p kr
+  | not (isFloorIdentity (krIdKvs kr) (krSigner kr)) = pure (errMsg 400 "signature_unverified" "identity is not the identity signer names")
+  | krKeyType kr /= "ed25519" = pure (errMsg 400 "unsupported_key_type" ("key_type this peer cannot verify: " <> krKeyType kr))
+  | not (either (const False) id (Sig.ed25519Verify (krPub kr) (krTarget kr) (krSigBytes kr))) =
+      pure (errMsg 400 "signature_unverified" "signature does not verify over target under identity's key")
+  | otherwise = do
+      isHeld <- Store.held (peerStore p) (krTarget kr)
+      if not isHeld
+        then pure (errOc 404 "target_not_held")
+        else do
+          let target = krTarget kr
+              identityE = makeEntity "system/peer" (VMap (krIdKvs kr))
+              sigE = makeEntity "system/signature" (VMap (krSigKvs kr))
+          case peerIdOf identityE of
+            -- unreachable: (c) admitted ed25519 only, which always derives
+            Nothing -> pure (errMsg 400 "unsupported_key_type" "identity derives no peer_id")
+            Just pid -> do
+              let path = "/" <> pid <> "/system/signature/" <> hexOf target
+                  -- decided against the pointer in the same transaction as the
+                  -- write: bind only if the binding is still the one judged
+                  attempt = do
+                    cur <- Store.getAt (peerStore p) path
+                    if signatureAtPointer target identityE cur
+                      then pure False
+                      else do
+                        won <- Store.bindWhen (== (entHash <$> cur)) (peerStore p) path sigE
+                        if won then pure True else attempt
+              storedNow <- attempt
+              Store.putEntity (peerStore p) identityE
+              pure
+                ( ok
+                    ( makeEntity
+                        "system/signature/keep-result"
+                        (VMap [(VText "path", VText path), (VText "stored", VBool storedNow)])
+                    )
+                )
+
+-- | Step (a): the keep-request's shape.
+keepRequest :: Entity -> Either Text KeepReq
 keepRequest exec = do
   req <- maybe (Left "keep: missing params") Right (entityField exec "params")
   if entType req /= "system/signature/keep-request"
     then Left ("keep expects system/signature/keep-request, got " <> entType req)
     else Right ()
   sigV <- maybe (Left "keep-request: signature absent") Right (mapGet (entData req) "signature")
-  sigKvs <- case sigV of VMap kvs -> Right kvs; _ -> Left "keep-request: signature is not a map"
   idV <- maybe (Left "keep-request: identity absent (required)") Right (mapGet (entData req) "identity")
+  keepFields sigV idV
+
+-- | Step (a)'s member checks over a signature map and an identity map, as carried.
+keepFields :: Value -> Value -> Either Text KeepReq
+keepFields sigV idV = do
+  sigKvs <- case sigV of VMap kvs -> Right kvs; _ -> Left "keep-request: signature is not a map"
   idKvs <- case idV of VMap kvs -> Right kvs; _ -> Left "keep-request: identity is not a map"
   let bytesOf v k = case mapGet v k of Just (VBytes b) -> Right b; _ -> Left ("keep-request: " <> k <> " absent or not bytes")
   signer <- bytesOf sigV "signer"
@@ -2037,7 +2079,7 @@ keepRequest exec = do
   sigBytes <- bytesOf sigV "signature"
   pub <- bytesOf idV "public_key"
   keyType <- case mapGet idV "key_type" of Just (VText t) -> Right t; _ -> Left "keep-request: identity.key_type absent or not text"
-  Right (sigKvs, idKvs, signer, target, sigBytes, pub, keyType)
+  Right (KeepReq sigKvs idKvs signer target sigBytes pub keyType)
 
 -- | Step (b): the raw identity map is exactly @{public_key, key_type}@ and its
 -- floor-format @system/peer@ content hash is @signer@.
@@ -2150,15 +2192,17 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
             let (token, sgn) =
                   mintTokenLinked "minted_under" p t (idIdentityHash (peerIdentity p)) (entHash <$> callerCap)
                     (callerCap >>= (`uintField` "expires_at")) grantScope
+                -- The grant's signature is NOT in this write set: it is kept through
+                -- 'keepEntity' once the grant is bound (C DRAFT 7 item 3c — the peer's
+                -- own handlers keep through keep), and so are the chain's (B5).
                 writes =
                   [ absPath pattern
                   , absPath ("system/capability/grants/" <> pattern)
-                  , absPath ("system/signature/" <> hexOf (entHash token))
                   , absPath interfaceRel
                   ]
                     ++ [absPath ("system/type/" <> tn) | (tn, _) <- typeNames]
-            plan <- persistPlan p resolve included callerCap
-            if not (all (ownCovers p ownGrant) (writes ++ map fst (ppSigs plan)))
+                plan = persistPlan resolve included callerCap
+            if not (all (ownCovers p ownGrant) writes)
               then pure (errMsg 403 "capability_denied" "handlers handler: own grant does not cover the write")
               else do
                 -- B5: what verifying the grant's parent later needs.
@@ -2167,9 +2211,11 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
                 Store.bind (peerStore p) (absPath pattern) handlerE
                 -- (2) associated types at system/type/{type_name}.
                 forM_ typeNames $ \(tn, v) -> Store.bind (peerStore p) (absPath ("system/type/" <> tn)) (makeEntity "system/type" v)
-                -- (3) self-issued signed grant + (4) grant-signature at the §3.5 pointer.
+                -- (3) self-issued signed grant + (4) grant-signature at the §3.5 pointer,
+                -- kept through keep once the grant is bound (so it is held).
+                -- BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant.
                 Store.bind (peerStore p) (absPath ("system/capability/grants/" <> pattern)) token
-                Store.bind (peerStore p) (absPath ("system/signature/" <> hexOf (entHash token))) sgn
+                keepEntity p sgn (idPeerEntity (peerIdentity p))
                 -- (5) interface index.
                 let ifaceE =
                       makeEntity
@@ -2989,11 +3035,13 @@ bootstrapHandlers =
 --     @max_scope@ (revision 14 §5: "a handler that must serve one declares
 --     max_scope"): get/put over every local path, foreign-namespace regions
 --     included.
---   * @system/capability@ writes policy entries and revocation markers, and (B5)
---     the signatures of a configuring caller's chain at their §3.5 pointers.
+--   * @system/capability@ writes policy entries and revocation markers.
 --   * @system/handler@ writes a registration's manifest at its pattern (any local
---     non-@system/@ path), its interface, types, grant and signature, and (B5) the
---     registrant chain's signatures.
+--     non-@system/@ path), its interface, types and grant.
+--   * Neither holds a grant over any @system/signature/@ path (C DRAFT 7 item 3c):
+--     the grant signature and (B5) the presented chain's signatures are KEPT through
+--     keep ('keepEntity'). BEFORE (DRAFT 5): both scopes carried
+--     @/*/system/signature/*@ and bound them directly.
 --   * @system/type@, @system/protocol/connect@ and @system/validate/echo@ do
 --     nothing impure under their own grant and declare none. (connect reads
 --     policy entries and mints inline; those reads are the kernel's, not gated by
@@ -3007,12 +3055,12 @@ bootstrapHandlers =
 builtinScope :: Text -> ([Value], Maybe [Value])
 builtinScope "system/tree" = ([], Just [ownGrantV ["system/tree"] ["get", "put"] ["/*/*"] []])
 builtinScope "system/capability" =
-  ( [ownGrantV ["system/tree"] ["put"] ["system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"] []]
+  ( [ownGrantV ["system/tree"] ["put"] ["system/capability/policy/*", "system/capability/revocations/*"] []]
   , Nothing
   )
 builtinScope "system/handler" =
   ( [ ownGrantV ["system/tree"] ["put"] ["*"] ["system/*"]
-    , ownGrantV ["system/tree"] ["put"] ["system/handler/*", "system/type/*", "system/capability/grants/*", "/*/system/signature/*"] []
+    , ownGrantV ["system/tree"] ["put"] ["system/handler/*", "system/type/*", "system/capability/grants/*"] []
     ]
   , Nothing
   )

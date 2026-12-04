@@ -781,6 +781,9 @@ let () =
      corpus), system/signature:keep, no field compared at a pointer, `algorithm` removed,
      unregister keeps the peer's own signatures. test/m1_c5.ml. *)
   M1_c5.c5 ~check;
+  (* Core proposal C DRAFTs 6 and 7 (2026-10-26): held is a binding or a declared
+     retention, §6.3's tree:put removal, unsupported_key_type at keep. test/m1_c6.ml. *)
+  M1_c6.c6 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -991,8 +994,11 @@ let () =
        `algorithm`), m1_fold L4 (the tls13 vector frame predates item 7a: compared with the
        one member restored). Plants P-C5-SMALL, P-C5-CANON, P-C5-ID, P-C5-KEEPALL,
        P-C5-FIELD, P-C5-HELD each turned named rows red.
+     2408 = 2378 (run-s2.sh's floor; this one was left at 2369: + 9, the M1 DRAFT 5
+       agreement) + 30 (2026-10-26, core proposal C DRAFTs 6 and 7; test/m1_c6.ml 27 --
+       C6-HELD 5, C6-REMOVE 17, C6-KT 5 -- + m1_rev14 B5 2 + m1_c5 C5-AUTH 1). See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2369 in
+  let floor = 2408 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

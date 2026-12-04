@@ -51,6 +51,10 @@ func deriveEventType(previous: [UInt8]?, new: [UInt8]?) -> String {
 public actor Store {
     private var content: [HashKey: Entity] = [:]
     private var tree: [String: [UInt8]] = [:]
+    /// Content hashes held by an effect a specification declares (C DRAFT 6/7 item 3c: "retained
+    /// as an effect a specification declares (an extension's stored authority …)"). Here: the
+    /// links of a chain a built-in handler stores for later (`persistAuthority`).
+    private var retained: Set<HashKey> = []
     // Emit consumers (§6.10 consumer-registration primitive). The hook is LIVE even
     // with zero consumers — events are produced and discarded — so a future
     // extension can register without the peer being rebuilt (§6.13(c) MUST). A
@@ -195,6 +199,22 @@ public actor Store {
             let ev = TreeChangeEvent(eventType: "deleted", path: path, newHash: nil, previousHash: previous)
             for f in treeConsumers { f(ev) }
         }
+    }
+
+    /// Record `h` as held by a declared effect (see `retained`). No release: the only retaining
+    /// effect here is a stored chain, and nothing removes one.
+    public func retain(_ h: [UInt8]) { retained.insert(HashKey(h)) }
+
+    /// C DRAFT 6/7's *held*: `h` is bound at some path in the tree, or retained by a declared
+    /// effect. Content-store presence alone is NOT held — "Content in the content store for no
+    /// declared reason is not held … keep never reads it."
+    ///
+    /// BEFORE (2026-10-25, DRAFT 5): keep read `getByHash`, content-store presence, which DRAFT 6
+    /// removes because collection is implementation-defined (§6.3) and two peers split after a
+    /// delete.
+    public func held(_ h: [UInt8]) -> Bool {
+        if retained.contains(HashKey(h)) { return true }
+        return tree.values.contains { $0.elementsEqual(h) }
     }
 
     public func hashAt(path: String) -> [UInt8]? { tree[path] }

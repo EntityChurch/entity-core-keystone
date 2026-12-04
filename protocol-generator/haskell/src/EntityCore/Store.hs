@@ -36,6 +36,9 @@ module EntityCore.Store
   , bindIfAbsent
   , bindWhen
   , unbind
+  , unbindIfBound
+  , retain
+  , held
   , hashAt
   , getAt
   , listing
@@ -51,6 +54,8 @@ import Data.ByteString (ByteString)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -77,13 +82,17 @@ data TreeChangeEvent = TreeChangeEvent
 data Store = Store
   { stContent :: TVar (Map ByteString Entity) -- ^ content_hash → entity
   , stTree :: TVar (Map Text ByteString) -- ^ path → content_hash
+  , stRetained :: TVar (Set ByteString)
+  -- ^ content hashes held by an effect a specification declares (C DRAFT 6/7 item
+  -- 3c: "retained as an effect a specification declares (an extension's stored
+  -- authority …)"). Here: the links of a chain a built-in handler stores for later.
   , stContentConsumers :: TVar [ContentStoreEvent -> IO ()]
   , stTreeConsumers :: TVar [TreeChangeEvent -> IO ()]
   }
 
 newStore :: IO Store
 newStore =
-  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO []
+  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO [] <*> newTVarIO []
 
 -- | Register an emit consumer (§6.10 consumer-registration primitive). Reachable
 -- any time, incl. post-bootstrap. Delivery is sync-inline (impl-defined §9.4).
@@ -186,6 +195,42 @@ unbind st path = do
     Just _ -> do
       ts <- readTVarIO (stTreeConsumers st)
       forM_ ts $ \f -> f (TreeChangeEvent "deleted" path Nothing previous)
+
+-- | §6.3's removal: unbind @path@ only if something is bound there, decided in the
+-- same transaction as the delete; True iff it unbound (and the "deleted" tree event
+-- fired). The entity stays in the content store.
+unbindIfBound :: Store -> Text -> IO Bool
+unbindIfBound st path = do
+  previous <- atomically $ do
+    tm <- readTVar (stTree st)
+    let !prev = Map.lookup path tm
+    when (prev /= Nothing) $ writeTVar (stTree st) (Map.delete path tm)
+    pure prev
+  case previous of
+    Nothing -> pure False
+    Just _ -> do
+      ts <- readTVarIO (stTreeConsumers st)
+      forM_ ts $ \f -> f (TreeChangeEvent "deleted" path Nothing previous)
+      pure True
+
+-- | Record @h@ as held by a declared effect (see 'stRetained'). No release: the only
+-- retaining effect here is a stored chain, and nothing removes one.
+retain :: Store -> ByteString -> IO ()
+retain st h = atomically (modifyTVar' (stRetained st) (Set.insert h))
+
+-- | C DRAFT 6/7's /held/: @h@ is bound at some path in the tree, or retained by a
+-- declared effect. Content-store presence alone is NOT held — "Content in the
+-- content store for no declared reason is not held … keep never reads it."
+--
+-- BEFORE (2026-10-25, DRAFT 5): keep read 'getByHash', content-store presence, which
+-- DRAFT 6 removes because collection is implementation-defined (§6.3) and two peers
+-- split after a delete.
+held :: Store -> ByteString -> IO Bool
+held st h = atomically $ do
+  r <- readTVar (stRetained st)
+  if Set.member h r
+    then pure True
+    else elem h . Map.elems <$> readTVar (stTree st)
 
 hashAt :: Store -> Text -> IO (Maybe ByteString)
 hashAt st path = Map.lookup path <$> readTVarIO (stTree st)

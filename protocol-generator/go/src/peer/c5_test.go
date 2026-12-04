@@ -120,7 +120,7 @@ func newKeepFix(t *testing.T, met, hold bool) keepFix {
 		p.store.PutEntity(S.PeerEntity())
 	}
 	if hold {
-		p.store.PutEntity(T)
+		holdAt(p, T)
 	}
 	return keepFix{c: c, p: p, keepCap: kc, S: S, T: T}
 }
@@ -178,15 +178,19 @@ func TestCKeepInstalled(t *testing.T) {
 	if in.Text != "system/signature/keep-request" || out.Text != "system/signature/keep-result" {
 		t.Errorf("keep's types: %q → %q", in.Text, out.Text)
 	}
-	// M1 DRAFT 5 decision 3: keep-request / keep-result are NOT published; the §9.5 floor
-	// stays exactly 54 (the proposal does not amend §9.5).
+	// C DRAFT 7 item 3c: a peer hosting the handler registers both keep types at
+	// system/type/*; neither is in the §9.5 floor, so the published set is 54 + 2.
+	// BEFORE (DRAFT 5 decision 3): not published. PLANT: drop signatureHandlerTypeDefs.
 	for _, n := range []string{"system/signature/keep-request", "system/signature/keep-result"} {
-		if _, ok := p.store.GetAt("/" + p.localPeer + "/system/type/" + n); ok {
-			t.Errorf("%s is published (decision 3: not published)", n)
+		if _, ok := p.store.GetAt("/" + p.localPeer + "/system/type/" + n); !ok {
+			t.Errorf("%s is not published (C DRAFT 7 item 3c)", n)
 		}
 	}
-	if n := len(p.store.BoundEntities("/" + p.localPeer + "/system/type/")); n != 54 {
-		t.Errorf("published type set has %d entries, want exactly the §9.5 floor of 54", n)
+	if n := len(coreTypeDefs()); n != 54 {
+		t.Errorf("the §9.5 floor has %d definitions, want 54", n)
+	}
+	if n := len(p.store.BoundEntities("/" + p.localPeer + "/system/type/")); n != 56 {
+		t.Errorf("published type set has %d entries, want the floor of 54 plus the 2 keep types", n)
 	}
 	// No path grant is issued for it: it declares no scope and receives no own grant.
 	if _, ok := p.store.GetAt(grantPathFor(p.localPeer, "system/signature")); ok {
@@ -207,7 +211,7 @@ func TestCKeepStoresWhatVerifies(t *testing.T) {
 	plus := cPlusL(t, genuine)
 	r4Expect(t, k.keep(k.keepCap, keepParams(plus, idData(k.S))), 400, "signature_unverified", "keep of S + L")
 	other := s10Target("c-keep-other")
-	k.p.store.PutEntity(other)
+	holdAt(k.p, other)
 	sb, _ := genuine.Bytes("signature")
 	wrongTarget := mustEntity("system/signature", cbor.NewMap(
 		cbor.Entry("target", cbor.Bytes(other.Hash)),
@@ -299,7 +303,7 @@ func TestCKeepRepairsJunkLeavesGenuine(t *testing.T) {
 	r4Expect(t, k.keep(k.keepCap, keepParams(relabelSigner, idData(X))), 400, "signature_unverified", "a relabel (signer rewritten, identity the one it names)")
 	r4Expect(t, k.keep(k.keepCap, keepParams(relabelSigner, idData(k.S))), 400, "signature_unverified", "a relabel (signer rewritten, identity the real signer)")
 	other := s10Target("c-keep-relabel")
-	k.p.store.PutEntity(other)
+	holdAt(k.p, other)
 	sb, _ := genuine.Bytes("signature")
 	relabelTarget := mustEntity("system/signature", cbor.NewMap(
 		cbor.Entry("target", cbor.Bytes(other.Hash)),
@@ -434,7 +438,17 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 				cbor.Entry("signer", cbor.Bytes(unsupID.Hash)),
 				cbor.Entry("signature", cbor.Bytes(sb)),
 			))
-			r4Expect(t, k.keep(k.keepCap, keepParams(unsupSig, &unsupported)), 400, "signature_unverified", "a key_type the peer cannot verify (PROVISIONAL code)")
+			r4Expect(t, k.keep(k.keepCap, keepParams(unsupSig, &unsupported)), 400, "unsupported_key_type", "a key_type the peer cannot verify (C DRAFT 6, §1.5)")
+			for _, kt := range []string{"ml-dsa-65", "slh-dsa-sha2-128s"} {
+				m := cbor.NewMap(cbor.Entry("public_key", cbor.Bytes(k.S.PublicKey())), cbor.Entry("key_type", cbor.Text(kt)))
+				id := mustEntity("system/peer", m)
+				sg := mustEntity("system/signature", cbor.NewMap(
+					cbor.Entry("target", cbor.Bytes(k.T.Hash)),
+					cbor.Entry("signer", cbor.Bytes(id.Hash)),
+					cbor.Entry("signature", cbor.Bytes(sb)),
+				))
+				r4Expect(t, k.keep(k.keepCap, keepParams(sg, &m)), 400, "unsupported_key_type", "key_type "+kt+" (not verifiable: C DRAFT 6 item 7)")
+			}
 			if _, ok := k.p.store.GetAt(k.ptr()); ok {
 				t.Error("a refused keep wrote the pointer")
 			}
@@ -458,7 +472,7 @@ func TestCKeepDecidedByTheRequest(t *testing.T) {
 				t.Error("the carried signature reached the content store")
 			}
 			// Control: the same target stored first → 200.
-			k.p.store.PutEntity(T2)
+			holdAt(k.p, T2)
 			r4Expect(t, k.keep(k.keepCap, keepParams(sig2, idData(k.S))), 200, "", "control: target stored first")
 			r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 200, "", "control: the genuine keep")
 		})
@@ -492,4 +506,69 @@ func TestCKeepAuthorizedByTheOperation(t *testing.T) {
 	if _, ok := signatureAtPointer(k.p.store, k.S.PeerEntity(), k.T.Hash); !ok {
 		t.Error("keep under the operation grant stored nothing that verifies")
 	}
+}
+
+
+// holdAt binds e at a test path: C DRAFT 6's *held* is a binding or a declared retention,
+// never content-store presence.
+func holdAt(p *Peer, e Entity) {
+	p.store.Bind("/"+p.localPeer+"/test/held/"+hexOf(e.Hash), e)
+}
+
+// C DRAFT 6/7 item 3c and §6 "Held is visible retention": T bound at a path, the binding
+// deleted, then keep of a genuine signature over T → 404 target_not_held, though T is
+// still in the content store (§6.3: removal leaves the entity there). Control: T bound
+// at a second path as well → 200.
+// PLANT: Store.Held reading the content store (GetByHash).
+func TestCKeepHeldIsVisibleRetention(t *testing.T) {
+	k := newKeepFix(t, true, false)
+	p := k.p
+	genuine := k.S.SignEntity(k.T)
+	a := "/" + p.localPeer + "/test/held-a/" + hexOf(k.T.Hash)
+	b := "/" + p.localPeer + "/test/held-b/" + hexOf(k.T.Hash)
+	p.store.Bind(a, k.T)
+	p.store.Unbind(a)
+	if _, ok := p.store.GetByHash(k.T.Hash); !ok {
+		t.Fatal("antecedent: removal left T out of the content store")
+	}
+	r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 404, "target_not_held", "keep after T's only binding was deleted")
+	p.store.Bind(a, k.T)
+	p.store.Bind(b, k.T)
+	p.store.Unbind(a)
+	r4Expect(t, k.keep(k.keepCap, keepParams(genuine, idData(k.S))), 200, "", "control: T still bound at a second path")
+}
+
+// §6.3: "When `entity` is absent or null: removes the binding at the path. The entity
+// remains in the content store." An unbound path → 404 not_found (A-K41-1, the
+// reference's reading). PLANT: the v0.8.0 `400 unexpected_params "put: missing entity"`.
+func TestTreePutWithoutEntityRemovesTheBinding(t *testing.T) {
+	c := newS7(t)
+	p := c.f.p
+	T := s10Target("tree-remove")
+	path := "/" + p.localPeer + "/test/remove/" + hexOf(T.Hash)
+	p.store.Bind(path, T)
+	wide := s10Wide(t, c)
+	for _, name := range []string{"absent", "null"} {
+		pairs := []cbor.Pair{}
+		if name == "null" {
+			pairs = append(pairs, cbor.Entry("entity", cbor.Value{Kind: cbor.KindNull}))
+		}
+		r4Expect(t, s10PutParams(c, wide, path, mustEntity("system/tree/put-request", cbor.NewMap(pairs...))), 200, "", "remove with entity "+name)
+		if _, ok := p.store.GetAt(path); ok {
+			t.Errorf("entity %s: the binding is still there", name)
+		}
+		if _, ok := p.store.GetByHash(T.Hash); !ok {
+			t.Errorf("entity %s: removal took T out of the content store", name)
+		}
+		r4Expect(t, s10PutParams(c, wide, path, mustEntity("system/tree/put-request", cbor.NewMap(pairs...))), 404, "not_found", "remove of an unbound path, entity "+name)
+		p.store.Bind(path, T)
+	}
+}
+
+// s10PutParams is a tree:put with the given params at `rel` by Y, presenting capTok.
+func s10PutParams(c s7Chain, capTok Entity, rel string, params Entity) outcome {
+	p := c.f.p
+	exec := MakeExecute("s10", "/"+p.localPeer+"/system/tree", "put", params,
+		withAuthor(c.f.y.IdentityHash()), withCapability(capTok.Hash), withResource(ResourceTarget(rel)))
+	return r4Run(p, exec, c.inc, c.f.y)
 }

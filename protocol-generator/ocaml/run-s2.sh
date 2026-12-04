@@ -287,7 +287,18 @@ kat() {
 #         C5-SHAPE +3 (signature lacking signer / target / signature -> invalid_params --
 #         decision 2), C5-AUTH +2 (keep-request / keep-result not published, the published
 #         type set exactly 54 -- decision 3).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2378}"
+#  2408 = 2378 + 30 (2026-10-26, core proposal C DRAFTs 6 and 7; test/m1_c6.ml 27): C6-HELD 5
+#         (held is a binding or a declared retention; content-store presence is not),
+#         C6-REMOVE 17 (§6.3 tree:put with entity absent / null removes, refused since v0.8.0;
+#         404 not_found unbound, A-K41-1; CAS and the path check first), C6-KT 5 (ML-DSA-65,
+#         SLH-DSA -> 400 unsupported_key_type). + m1_rev14 B5 2 (granters stored, the leaf
+#         grantee not; links retained), + m1_c5 C5-AUTH 1 (floor stays 54). Re-pointed, count
+#         unchanged: C5-AUTH published rows inverted (decision 3 superseded, 56 bound),
+#         C5-SHAPE ed448 -> unsupported_key_type, B1 scopes (no /*/system/signature/*), B5
+#         every granter (was granter + grantee), the C5 fixtures hold by binding. Plants
+#         P-C6-HELD (Store.held reads the content store), P-C6-RM (removal refused), P-C6-KT,
+#         P-C6-TYPES, P-C6-RETAIN each turned named rows red.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2408}"
 
 core() {
   local out

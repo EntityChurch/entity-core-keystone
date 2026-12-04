@@ -460,15 +460,30 @@ func coreTypeDefs() []typeDef {
 	}
 }
 
-// publishCoreTypes writes the §9.5 floor (exactly 54) at /{peer}/system/type/{name}.
-// The Signature Handler's keep-request / keep-result are NOT published: the proposal does
-// not amend §9.5, and the M1 peers agree not to publish them (DRAFT 5 decision 3,
-// SPEC-AMBIGUITY-LOG). They are named only as keep's input_type / output_type.
+// signatureHandlerTypeDefs are the Signature Handler's op types (C DRAFT 7 item 3c: "A peer
+// that hosts the handler at system/signature registers system/signature/keep-request and
+// system/signature/keep-result at system/type/*, as §3's handler-op type convention says of
+// every handler it installs. Neither is in the §9.5 floor, which does not move.")
+func signatureHandlerTypeDefs() []typeDef {
+	return []typeDef{
+		def("system/signature/keep-request").withFields(
+			f("signature", fref("system/signature")),
+			f("identity", fref("system/peer")),
+		),
+		def("system/signature/keep-result").withFields(
+			f("path", fref("primitive/string")),
+			f("stored", fref("primitive/bool")),
+		),
+	}
+}
+
+// publishCoreTypes writes the §9.5 floor (exactly 54) at /{peer}/system/type/{name}, and
+// beside it the Signature Handler's two op types (C DRAFT 7 item 3c; not floor types).
 //
-// BEFORE (2026-10-25, DRAFT 5 first build): signatureHandlerTypeDefs() (deleted) published
-// both beside the floor.
+// BEFORE (2026-10-25, DRAFT 5 build): the keep types were NOT published — the M1 peers
+// agreed not to while the text was silent (A-K40-8). DRAFT 7 rules: publish them.
 func (p *Peer) publishCoreTypes() {
-	for _, td := range coreTypeDefs() {
+	for _, td := range append(coreTypeDefs(), signatureHandlerTypeDefs()...) {
 		p.store.Bind("/"+p.localPeer+"/system/type/"+td.name, td.entity())
 	}
 }

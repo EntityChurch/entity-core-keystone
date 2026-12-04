@@ -25,14 +25,15 @@
                 keep and no path -> 200; a grant naming another operation, or only a tree
                 path grant over system/signature/, -> 403. The handler is installed like
                 the other system handlers and holds no grant.
-     C5-SHAPE   the remaining admission arms (provisional order, see Peer.signature_keep):
-                a params of another type, an identity missing key_type -> 400
-                invalid_params; a key_type the peer cannot verify -> 400
-                signature_unverified (PROVISIONAL: keystone filed 400 unsupported_key_type);
+     C5-SHAPE   the remaining admission arms (the order C DRAFT 6 rules, see
+                Peer.keep_verified): a params of another type, an identity missing
+                key_type -> 400 invalid_params; a key_type the peer cannot verify -> 400
+                unsupported_key_type (C DRAFT 6; was signature_unverified at DRAFT 5);
                 a leftover `algorithm` member in the kept signature -> ignored, 200.
      M1 DRAFT 5 agreement (decisions 1-3, SPEC-AMBIGUITY-LOG): C5-REPAIR's other-typed
                 entity at the pointer (no `type` compared), C5-SHAPE's signature-lacking-a-
-                member rows (invalid_params), C5-AUTH's not-published / exactly-54 rows.
+                member rows (invalid_params). C5-AUTH's not-published / exactly-54 rows
+                (decision 3) are INVERTED in place by C DRAFT 7: published, 56 bound.
      C5-KEPT    §2 item 3a: the peer keeps its own grant signatures; unregister removes none.
 
    (No write rule, carrying persists nothing and the leftover `algorithm` on a request are
@@ -188,6 +189,12 @@ let relabel_field (k : string) (v : string) (sg : Model.entity) =
 
 let p_of (p, _, _, _, _) = p
 
+(* [hold p e] binds [e] at a test path: C DRAFT 6's *held* is a binding or a declared
+   retention, never content-store presence. BEFORE (DRAFT 5): the fixtures put the target
+   in the content store only ([Store.put_entity]). *)
+let hold (p : Peer.t) (e : Model.entity) =
+  Store.bind p.Peer.store ~path:("/" ^ p.Peer.local_peer ^ "/test/held/" ^ Model.hex e.Model.hash) e
+
 (* ── C5-KEEP ────────────────────────────────────────────────────────────────── *)
 let c5_keep ~check =
   let fx = setup '\xe1' in
@@ -195,7 +202,7 @@ let c5_keep ~check =
   let st = p.Peer.store in
   let s = Identity.of_seed (String.make 32 '\xe3') in
   let t = Model.make ~typ:"test/c5-keep" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
-  Store.put_entity st t;
+  hold p t;
   let g = Identity.sign_entity s t in
   let at path = Store.hash_at st ~path in
   (* control S + L first, so the pointer is provably empty before and after *)
@@ -203,7 +210,7 @@ let c5_keep ~check =
   row ~check "C5-KEEP control: keep of the same signature with S + L" (fst (keep_of fx spl s.Identity.peer_entity)) (400, "signature_unverified");
   check "C5-KEEP control: ... the pointer is unchanged (empty)" (at (ptr s.Identity.peer_id t) = None);
   let t2 = Model.make ~typ:"test/c5-keep" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 2L) ]) in
-  Store.put_entity st t2;
+  hold p t2;
   row ~check "C5-KEEP control: the genuine signature over T with `target` relabelled to T2 (held)"
     (fst (keep_of fx (relabel_field "target" t2.Model.hash g) s.Identity.peer_entity)) (400, "signature_unverified");
   check "C5-KEEP control: ... T2's pointer is unchanged (empty)" (at (ptr s.Identity.peer_id t2) = None);
@@ -226,7 +233,7 @@ let c5_repair ~check =
   let st = p.Peer.store in
   let s = Identity.of_seed (String.make 32 '\xe7') and x = Identity.of_seed (String.make 32 '\xe8') in
   let t = Model.make ~typ:"test/c5-repair" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
-  Store.put_entity st t;
+  hold p t;
   let path = ptr s.Identity.peer_id t in
   let g = Identity.sign_entity s t in
   let verifies () =
@@ -266,7 +273,7 @@ let c5_repair ~check =
   check "C5-REPAIR control: the same type with bytes that do not verify does not" (not (verifies ()));
   (* control: keep OF a relabel -- located by its fields, verified against what they name *)
   let t3 = Model.make ~typ:"test/c5-repair" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 3L) ]) in
-  Store.put_entity st t3;
+  hold p t3;
   let g3 = Identity.sign_entity s t3 in
   row ~check "C5-REPAIR control: keep of a relabel (`signer` -> X, identity X)"
     (fst (keep_of fx (relabel_field "signer" x.Identity.identity_hash g3) x.Identity.peer_entity)) (400, "signature_unverified");
@@ -303,8 +310,8 @@ let c5_req ~check =
     (* target only in the keep request's own included *)
     let a4 = fst (keep_of ~extra:[ t; s.Identity.peer_entity ] fx g s.Identity.peer_entity) in
     let u4 = unchanged () && Store.get_by_hash st t.Model.hash = None && Store.get_by_hash st g.Model.hash = None in
-    (* control: the target stored first, the same keep *)
-    Store.put_entity st t;
+    (* control: the target held (bound) first, the same keep *)
+    hold p t;
     let a5 = fst (keep_of fx g s.Identity.peer_entity) in
     let u5 = Store.hash_at st ~path = Some g.Model.hash in
     (a1, a2, u2, a3, a3b, u3, a4, u4, a5, u5)
@@ -333,7 +340,7 @@ let c5_auth ~check =
   let g = Identity.sign_entity s t in
   let try_with grants seed =
     let fx = setup ~grants seed in
-    Store.put_entity (p_of fx).Peer.store t;
+    hold (p_of fx) t;
     (fst (keep_of fx g s.Identity.peer_entity), fx)
   in
   let a, fx = try_with [ keep_grant ] '\xf3' in
@@ -349,16 +356,19 @@ let c5_auth ~check =
      | None -> false);
   check "C5-AUTH ... holding no grant (no grant over any system/signature/ path is issued for it)"
     (Store.get_at p.Peer.store ~path:(Capability.grant_path_for ~local_peer:lp "system/signature") = None);
-  (* M1 DRAFT 5 decision 3: keep-request / keep-result are NOT published; the published
-     type set is exactly the §9.5 floor of 54. *)
+  (* C DRAFT 7 item 3c: a peer hosting the handler registers both keep types at
+     system/type/*; neither is in the §9.5 floor, so the published set is 54 + 2.
+     BEFORE (DRAFT 5 decision 3): NOT published, the published set exactly 54.
+     PLANT: drop Type_defs.signature_handler_types from Type_defs.publish. *)
   let tp = "/" ^ lp ^ "/system/type/" in
-  check "C5-AUTH keep-request and keep-result are NOT published (decision 3)"
-    (List.for_all (fun n -> Store.get_at p.Peer.store ~path:(tp ^ n) = None)
+  check "C5-AUTH keep-request and keep-result ARE published (C DRAFT 7 item 3c)"
+    (List.for_all (fun n -> match Store.get_at p.Peer.store ~path:(tp ^ n) with Some e -> e.Model.typ = "system/type" | None -> false)
        [ "system/signature/keep-request"; "system/signature/keep-result" ]);
-  check "C5-AUTH ... the published type set is exactly the 54-type floor"
+  check "C5-AUTH ... the §9.5 floor stays 54 definitions" (List.length Type_defs.all = 54);
+  check "C5-AUTH ... the published type set is the floor of 54 plus the 2 keep types"
     (Hashtbl.fold
        (fun path _ n -> if String.length path > String.length tp && String.sub path 0 (String.length tp) = tp then n + 1 else n)
-       p.Peer.store.Store.tree 0 = 54);
+       p.Peer.store.Store.tree 0 = 56);
   let a, _ = try_with [ grant ~handlers:[ "system/signature" ] ~operations:[ "get" ] ~resources:[] ] '\xf5' in
   row ~check "C5-AUTH control: a grant naming system/signature but not keep" a (403, "capability_denied");
   let a, _ =
@@ -373,7 +383,7 @@ let c5_shape ~check =
   let st = p.Peer.store in
   let s = Identity.of_seed (String.make 32 '\xfb') in
   let t = Model.make ~typ:"test/c5-shape" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
-  Store.put_entity st t;
+  hold p t;
   let g = Identity.sign_entity s t in
   row ~check "C5-SHAPE params of another type (primitive/any)"
     (fst (keep_call fx (keep_params ~typ:"primitive/any" ~signature:(Some g.Model.data) ~identity:(Some s.Identity.peer_entity.Model.data) ())))
@@ -400,8 +410,9 @@ let c5_shape ~check =
   (* a key_type the peer cannot verify, identity hashing to `signer` *)
   let ed448 = Model.make ~typ:"system/peer"
       (Cbor.Map [ (Cbor.Text "public_key", Cbor.Bytes (String.make 57 '\x01')); (Cbor.Text "key_type", Cbor.Text "ed448") ]) in
-  row ~check "C5-SHAPE an identity whose key_type this peer cannot verify (ed448; PROVISIONAL code)"
-    (fst (keep_of fx (relabel_field "signer" ed448.Model.hash g) ed448)) (400, "signature_unverified");
+  (* C DRAFT 6 (§1.5): 400 unsupported_key_type. BEFORE (DRAFT 5): signature_unverified. *)
+  row ~check "C5-SHAPE an identity whose key_type this peer cannot verify (ed448)"
+    (fst (keep_of fx (relabel_field "signer" ed448.Model.hash g) ed448)) (400, "unsupported_key_type");
   check "C5-SHAPE ... nothing stored for it" (Store.get_by_hash st ed448.Model.hash = None);
   (* a leftover `algorithm` member is ignored *)
   let ga = M1_c.with_algorithm (Some "ed448") g in

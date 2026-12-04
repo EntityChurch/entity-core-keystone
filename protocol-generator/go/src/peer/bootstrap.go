@@ -265,7 +265,7 @@ func handlersHandlerScope() cbor.Value {
 	return valList(grantSpec{
 		handlers:   []string{"system/tree"},
 		operations: []string{"put"},
-		resources:  []string{"*", "/*/system/signature/*"},
+		resources:  []string{"*"},
 	}.toCbor())
 }
 
@@ -276,7 +276,7 @@ func capabilityHandlerScope() cbor.Value {
 	return valList(grantSpec{
 		handlers:   []string{"system/tree"},
 		operations: []string{"put"},
-		resources:  []string{"system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"},
+		resources:  []string{"system/capability/policy/*", "system/capability/revocations/*"},
 	}.toCbor())
 }
 

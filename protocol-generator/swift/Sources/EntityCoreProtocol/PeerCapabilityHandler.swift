@@ -83,7 +83,7 @@ extension Peer {
             // (rev-14 M1 round): its unbinds are the handlers handler's own writes, checked
             // against its declared scope before any of them — so a `system/…` pattern, which
             // register can never have written, is out of its reach (403 capability_denied).
-            guard await ownGrantPermits(ctx, paths: registrationPaths(pattern: pattern, signature: false)) else {
+            guard await ownGrantPermits(ctx, paths: registrationPaths(pattern: pattern)) else {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
             }
             try await unregisterHandler(pattern: pattern)
@@ -95,15 +95,14 @@ extension Peer {
         }
     }
 
-    /// The canonical paths `register` writes for `pattern` (and `unregister` unbinds — every
-    /// one but the signature, which it never removes). The signature's final segment is the
-    /// grant's hash, not known until the grant is built; any hex under `system/signature/`
-    /// stands for it, since the declared scope covers that subtree as a whole.
-    func registrationPaths(pattern: String, signature: Bool = true) -> [String] {
+    /// The canonical paths `register` writes for `pattern` under its own grant (and `unregister`
+    /// unbinds). The grant's signature is NOT among them: it is kept through `keep` once the grant
+    /// is bound (C DRAFT 7 item 3c — the peer's own handlers keep through keep, and none holds a
+    /// grant over any `system/signature/` path). BEFORE (DRAFT 5): `p + "system/signature/00"`
+    /// stood for the grant-signature pointer, covered by a `system/signature/*` own grant.
+    func registrationPaths(pattern: String) -> [String] {
         let p = "/" + localPeerID + "/"
-        var out = [p + pattern, p + "system/handler/" + pattern, p + "system/capability/grants/" + pattern]
-        if signature { out.append(p + "system/signature/00") }
-        return out
+        return [p + pattern, p + "system/handler/" + pattern, p + "system/capability/grants/" + pattern]
     }
 
     /// The five §6.13a/§6.2 normative writes for `register`. `request` is the
@@ -157,9 +156,11 @@ extension Peer {
         }
         let grant = try Model.make(type: "system/capability/token", data: .textMap(grantFields))
         await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
-        // 4. grant-signature at system/signature/{grant_hash} (§3.5 invariant pointer).
+        // 4. grant-signature at system/signature/{grant_hash} (§3.5 invariant pointer), kept
+        // through `keep` with the peer's own identity now that the grant is bound (held).
+        // BEFORE (DRAFT 5): bound directly at the pointer under the handler's own grant.
         let sig = try identity.signatureEntity(target: grant.hash)
-        await store.bind(path: "/" + p + "/system/signature/" + Hex.encode(grant.hash), sig.entity)
+        await keep(signature: sig.entity, identity: identity.peerEntity.entity)
         // 5. interface at system/handler/{pattern}.
         let iface = try Model.make(type: "system/handler/interface", fields: [
             ("pattern", .text(pattern)), ("name", .text(pattern)),
@@ -169,60 +170,43 @@ extension Peer {
     }
 
     /// Revision 14 S-10, *a handler that stores authority for later* (rev-14 M1 round, B5):
-    /// persist "exactly what verifying it later needs — each link, each link's verified
-    /// signature, and the `system/peer` of each granter and grantee — and nothing else from
-    /// `included`, decided against durable state". `register` and `configure` store a
-    /// `parent` naming the caller's presented capability; S-7's `is_revoked` resolves that
-    /// link and every ancestor later, from the store, and reads one that does not resolve as
-    /// revoked.
+    /// `register` and `configure` store a `parent` naming the caller's presented capability;
+    /// S-7's `is_revoked` resolves that link and every ancestor later, from the store, and reads
+    /// one that does not resolve as revoked.
     ///
-    /// Walked from the presented capability to its root, each entity resolved through the
-    /// request's view (`included`) then the store; what the store already holds is not
-    /// rewritten. Written: each LINK (`system/capability/token`) into the content store; the
-    /// `system/peer` of its granter (each signer, for a K-of-N root) and its grantee into the
-    /// content store; each signature over the link BY ITS GRANTER (each signer) at its §3.5
-    /// invariant pointer `/{signer peer_id}/system/signature/{hex(link)}` (§6.5 *Signature
-    /// storage*). Nothing else.
+    /// Companion item 20 (DRAFT 7): "A handler that stores a capability to wield or present after
+    /// the request stores, as its own effect, every link, and then keeps each link's signature
+    /// with its granter's identity (system/signature:keep, which stores the identity). The links
+    /// are held for as long as the authority is." So, walked from the presented capability to its
+    /// root (each entity resolved through the request's view, `included`, then the store): each
+    /// LINK goes to the content store and is RETAINED (`Store.retain` — the declared retention
+    /// C DRAFT 6's *held* reads); then each candidate signature over it by an EXPECTED signer (its
+    /// granter, each signer for a K-of-N root — never a party the link does not name, which would
+    /// let the caller choose what is stored) is kept through `keep` (steps b–f) with that
+    /// signer's `system/peer`. No `system/peer` is stored as a separate step: keep stores the
+    /// identity of each signature it keeps, and a carried identity that signs no link (the leaf
+    /// grantee's) is not stored.
     ///
-    /// post-0.8.3.30 C DRAFT 5: this is §6.5's surviving bullet ("a handler that stores
-    /// authority for later persists exactly what verifying it later needs"; item 3a: "the holder
-    /// of a capability keeps its links' signatures while it holds the capability"), and the checks
-    /// are made HERE, before anything is stored. Candidates in `included` are LOCATED by `target`
-    /// (the link) and `signer` (the link's granter, a signer for a K-of-N root) — item 2 — and
-    /// judged by the math alone: the bytes verify over the link's hash under the key of the
-    /// EXPECTED signer (item 2a), whose `system/peer` must hash, as `{public_key, key_type}`, to
-    /// that granter hash (`Store.verifiesOver`; verifier from `key_type`). A pointer that already passes §3.5's read recipe is
-    /// left as it is; one that does not (empty, or holding something that does not verify
-    /// there) takes the verified signature: nothing is permanent at a pointer, and a peer that
-    /// stores a signature there SHOULD store one that verifies there (§3.5 as amended).
-    /// BEFORE: the checks were delegated to `Store.bind`'s S-10 slot rule, and any bound
-    /// pointer was skipped.
+    /// BEFORE (2026-10-25, DRAFT 5): every granter AND grantee `system/peer` was stored as a
+    /// separate step, the math was checked here, and each signature was bound at its pointer
+    /// directly — under a `system/signature/*` grant in the handlers handler's own scope. C DRAFT
+    /// 7 item 3c: no grant over any `system/signature/` path, the peer's own handlers included.
     func persistAuthority(_ cap: Entity, view: [HashKey: Entity]) async {
         func resolve(_ h: [UInt8]) async -> Entity? {
             if let e = await store.getByHash(h) { return e }
             return view[HashKey(h)]
-        }
-        func keepPeer(_ h: [UInt8]) async {
-            if await store.getByHash(h) == nil, let e = view[HashKey(h)], e.type == "system/peer" {
-                await store.putEntity(e)
-            }
         }
         var current: Entity? = cap
         var seen = Set<HashKey>()
         for _ in 0..<256 {
             guard let link = current, let lh = link.contentHash, seen.insert(HashKey(lh)).inserted else { return }
             if await store.getByHash(lh) == nil { await store.putEntity(link) }
+            await store.retain(lh)
             let signers = Capability.multiGranter(of: link)?.signers ?? (link.data.bytesAt("granter").map { [$0] } ?? [])
-            for s in signers { await keepPeer(s) }
-            if let g = link.data.bytesAt("grantee") { await keepPeer(g) }
             for sig in Capability.signaturesTargeting(lh, in: view) {
                 guard let sh = sig.data.bytesAt("signer"), signers.contains(where: { $0.elementsEqual(sh) }),
-                      let sp = await resolve(sh), sp.type == "system/peer",
-                      let spID = Store.identityHash(of: sp), spID.elementsEqual(sh),
-                      Store.verifiesOver(sig, signer: sp, target: lh),
-                      let pointer = Store.signaturePointer(signer: sp, target: lh) else { continue }
-                if await store.signatureFoundAtPointer(signer: sp, target: lh) { continue }
-                await store.bind(path: pointer, sig)
+                      let sp = await resolve(sh), sp.type == "system/peer" else { continue }
+                await keep(signature: sig, identity: sp)  // keep judges; a refusal stores nothing
             }
             guard let ph = link.data.bytesAt("parent") else { return }
             current = await resolve(ph)

@@ -159,7 +159,7 @@ architecture, never patched here. They are gitignored local tools, not committed
   **`--profile core` is the gating profile.**
 
 Every published number is **anchored on a content digest with its full breakdown** — the `go` peer
-reads `912 · 0F — 458P/338W/0F/116S @ 23552437…` — never a bare percentage, and never a commit hash ([ADR-0012]
+reads `928 · 0F — 475P/337W/0F/116S @ 3eba062a…` — never a bare percentage, and never a commit hash ([ADR-0012]
 Amendment 1: published commits are authored fresh at the release boundary, so a hash from our
 internal history resolves for no outside reader, while a digest of the oracle's own check set
 survives it — `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set). A skip counts as a failure. A peer measured on a different set of
@@ -234,8 +234,8 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
-912-check set `23552437…`, against the oracle's spec snapshot `v0.8.3.29` plus a proposed amendment to it that M1 also implements (2026-10-21, with the session in the core
-profile; the then-current 911-check set `96437c8d…` held from 2026-10-20, the 905-check set `cfc73bc1…` held from 2026-10-18, the 900-check set `eb9585af…` held earlier that day, the 889-check set `c8214dbe…` held from 2026-10-17, the 881-check set `d2237b05…` held from 2026-10-16, the 862-check set `f216c639…` held from 2026-10-15, the 856-check set `efd636b8…` held from 2026-10-13, the 828-check set `95578d3d…` held earlier that day, and the 798-check set `8c590c56…` against `v0.8.3.23` held from 2026-10-05), and the other
+928-check set `3eba062a…`, against the oracle's spec snapshot `v0.8.3.29` plus proposed amendments to it that M1 also implements (2026-10-26, with the session in the core
+profile; the then-current 912-check set `23552437…` held from 2026-10-21, the 911-check set `96437c8d…` held from 2026-10-20, the 905-check set `cfc73bc1…` held from 2026-10-18, the 900-check set `eb9585af…` held earlier that day, the 889-check set `c8214dbe…` held from 2026-10-17, the 881-check set `d2237b05…` held from 2026-10-16, the 862-check set `f216c639…` held from 2026-10-15, the 856-check set `efd636b8…` held from 2026-10-13, the 828-check set `95578d3d…` held earlier that day, and the 798-check set `8c590c56…` against `v0.8.3.23` held from 2026-10-05), and the other
 41 at the retired 778-check set `7aa6f3de…`, against `v0.8.2.11` (2026-09-08). Every row is a fresh
 measurement at the pin it names, and no row is compared across the two:
 

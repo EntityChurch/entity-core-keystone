@@ -38,6 +38,10 @@ structure TreeChangeEvent where
 structure Data where
   content : Std.HashMap String Entity   -- hex(hash) → entity
   tree : Std.HashMap String ByteArray   -- path → bound hash bytes
+  /-- hex(hash) of content held by an effect a specification declares (C DRAFT 6/7 item 3c:
+  *"retained as an effect a specification declares (an extension's stored authority …)"*).
+  Here: the links of a chain a built-in handler stores for later (`Peer.persistAuthority`). -/
+  retained : Std.HashMap String Unit
   contentConsumers : List (ContentStoreEvent → IO Unit)
   treeConsumers : List (TreeChangeEvent → IO Unit)
 
@@ -47,7 +51,7 @@ structure Store where
 def create : IO Store := do
   let m ← Std.Mutex.new
     { content := (∅ : Std.HashMap String Entity), tree := (∅ : Std.HashMap String ByteArray),
-      contentConsumers := [], treeConsumers := [] }
+      retained := (∅ : Std.HashMap String Unit), contentConsumers := [], treeConsumers := [] }
   pure { mutex := m }
 
 -- ── emit consumer registration (§6.10) — reachable any time, incl. post-bootstrap ──
@@ -161,6 +165,22 @@ def getAt (s : Store) (path : String) : IO (Option Entity) := do
   match ← hashAt s path with
   | some h => getByHash s h
   | none => pure none
+
+/-- Record `h` as held by a declared effect (`Data.retained`). No release: the only retaining
+effect here is a stored chain, and nothing removes one. -/
+def retain (s : Store) (h : ByteArray) : IO Unit :=
+  s.mutex.atomically (modify fun d => { d with retained := d.retained.insert (hex h) () })
+
+/-- C DRAFT 6/7's *held*: `h` is bound at some path in the tree, or retained by a declared
+effect. Content-store presence alone is NOT held — *"Content in the content store for no
+declared reason is not held … `keep` never reads it."*
+BEFORE (2026-10-25, DRAFT 5): `keep` read `getByHash`, content-store presence, which DRAFT 6
+removes because collection is implementation-defined (§6.3) and two peers split after a
+delete. -/
+def held (s : Store) (h : ByteArray) : IO Bool :=
+  s.mutex.atomically do
+    let d ← get
+    pure (d.retained.contains (hex h) || d.tree.fold (fun acc _ v => acc || baEq v h) false)
 
 /-- Every content-store entity of type `typ` (a scan: no type index; the caller is
 §1.5 resolution of a SHA-256-form peer-id, which is rare). -/

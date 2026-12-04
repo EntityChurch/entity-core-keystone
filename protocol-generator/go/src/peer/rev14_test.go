@@ -462,9 +462,18 @@ func TestRev14RegisterPersistsThePresentedChain(t *testing.T) {
 			t.Errorf("the signature over %s is not bound at its granter's slot", hexOf(s.e.Hash)[:12])
 		}
 	}
-	for _, id := range []Identity{p.identity, c.f.x, c.f.y, c.z} {
+	// Companion item 20 (DRAFT 7): each link's signature is kept WITH ITS GRANTER'S
+	// identity, and keep stores that identity; nothing else carried is stored. So the three
+	// granters are persisted and the leaf grantee Z, who signs no link, is not.
+	// BEFORE (DRAFT 5): every granter AND grantee system/peer was stored as a separate step.
+	for _, id := range []Identity{p.identity, c.f.x, c.f.y} {
 		if _, ok := p.store.GetByHash(id.PeerEntity().Hash); !ok {
 			t.Errorf("system/peer %s not persisted", id.PeerID()[:8])
+		}
+	}
+	for _, e := range []Entity{c.root, c.l1, c.l2} {
+		if !p.store.Held(e.Hash) {
+			t.Errorf("link %s is stored but not held (retained)", hexOf(e.Hash)[:12])
 		}
 	}
 	if _, ok := p.store.GetByHash(w.PeerEntity().Hash); ok {

@@ -57,13 +57,17 @@ type t = {
   mu : Mutex.t;                                (* guards `content` and `tree` *)
   content : (string, Model.entity) Hashtbl.t;  (* content_hash bytes → entity *)
   tree : (string, string) Hashtbl.t;           (* path → content_hash bytes *)
+  retained : (string, unit) Hashtbl.t;
+    (* content hashes held by an effect a specification declares (core proposal C DRAFTs
+       6/7 item 3c: "retained as an effect a specification declares (an extension's stored
+       authority ...)"). Here: the links of a chain a built-in handler stores for later. *)
   mutable content_consumers : (content_store_event -> unit) list;
   mutable tree_consumers : (tree_change_event -> unit) list;
 }
 
 let create () : t =
   { mu = Mutex.create (); content = Hashtbl.create 512; tree = Hashtbl.create 512;
-    content_consumers = []; tree_consumers = []; }
+    retained = Hashtbl.create 64; content_consumers = []; tree_consumers = []; }
 
 (* Run [f] under the store lock, releasing it on the exception path too. *)
 let with_lock (t : t) (f : unit -> 'a) : 'a =
@@ -183,6 +187,20 @@ let unbind (t : t) ~(path : string) : unit =
           [ { event_type = "deleted"; path; new_hash = None; previous_hash = previous } ])
   in
   List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs
+
+(* [retain t h] records [h] as held by a declared effect (see [retained]). No release: the
+   only retaining effect here is a stored chain, and nothing removes one. *)
+let retain (t : t) (h : string) : unit = with_lock t (fun () -> Hashtbl.replace t.retained h ())
+
+(* [held t h] is C DRAFTs 6/7's *held*: [h] is bound at some path in the tree, or retained
+   by a declared effect. Content-store presence alone is NOT held -- "Content in the content
+   store for no declared reason is not held ... keep never reads it."
+   BEFORE (DRAFT 5): keep read [get_by_hash], content-store presence, which DRAFT 6 removes
+   because collection is implementation-defined (§6.3) and two peers split after a delete. *)
+let held (t : t) (h : string) : bool =
+  with_lock t (fun () ->
+    Hashtbl.mem t.retained h
+    || (try Hashtbl.iter (fun _ v -> if String.equal v h then raise Exit) t.tree; false with Exit -> true))
 
 let hash_at (t : t) ~(path : string) : string option =
   with_lock t (fun () -> Hashtbl.find_opt t.tree path)

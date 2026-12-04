@@ -324,7 +324,12 @@ run() {
 #         another type at the pointer whose bytes verify is found; keep leaves it), KP7
 #         (decision 2: a signature lacking signer / target / signature -> invalid_params),
 #         KP8 (decision 3: keep-request / keep-result not published; exactly 54 types).
-FLOOR="${HS_TEST_FLOOR:-1046}"
+#   1049 = 2026-10-26, C DRAFTs 6 and 7, +3 PostCSpec: KP9 (an unverifiable key_type ->
+#         400 unsupported_key_type), KP10 (held is a binding or a declared retention),
+#         TR1 (§6.3 tree:put with entity absent / null removes; refused since v0.8.0).
+#         KP10 and TR1 planted red. Inverted in place: KP8 (the keep types ARE published,
+#         56 bound); Rev14Spec B1 scopes and B5 (links retained, granters only).
+FLOOR="${HS_TEST_FLOOR:-1049}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

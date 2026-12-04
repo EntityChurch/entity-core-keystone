@@ -724,3 +724,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `tls.Server(raw, …)` left all 329 go tests green. Reading the code said "counts"; only the plant said "unpinned".
   **When verifying a peer honours a rule, plant its removal before calling it covered.** **Enforcement point:**
   `TestTLS13HandshakeCountsAgainstBudget` (go `internal/session/tls13_test.go`, plant T5).
+- **A MUST violation can live in a WARN that labels itself "harness teardown" (2026-10-26, `tree:put` removal).**
+  Since v0.8.0, §6.3 has said that a `put` with `entity` absent or null removes the binding. All five M1 peers,
+  and by a source grep at least 22 of 46, answered `400 unexpected_params "put: missing entity"`. The oracle
+  saw the refusal on every run, as `tree_operations/cleanup`: WARN *"failed to remove test entity
+  (non-critical) … harness teardown (not a spec vector)"*. It sat among about 337 other WARNs, through roughly
+  forty re-pins of `0F`. The oracle's ten other `client.TreeRemove` call sites discard the status entirely. It
+  surfaced only when go's DRAFT 6 held row needed the removal as SETUP, and failed on *"delete T's binding:
+  400"*. **Two rules.** (1) A failure's step name tells you what it found: a row that fails while building its
+  input has found a defect other than its subject. (2) A WARN that says *non-critical* has still told you
+  something: when a WARN names a core operation failing, check that operation's MUST before accepting the
+  label. **Enforcement point:** `TestTreePutWithoutEntityRemovesTheBinding` (go★, and its equivalent in each M1
+  peer, planted red), and `tree_operations/cleanup` WARN→PASS in the executed-set diff at the 553f837 re-pin.
+  For the other 41 peers, the 41-peer tranche reads `tree_operations/cleanup` per peer. The grep count is a
+  lead only, not a census.

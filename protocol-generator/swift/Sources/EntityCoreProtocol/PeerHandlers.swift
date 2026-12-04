@@ -498,15 +498,21 @@ extension Peer {
             guard let p = params(ctx.execute) else {
                 return try errorResponse(requestID: requestID, status: 400, code: "bad_request")
             }
-            guard let rawEntity = p.mapValue("entity") else {
-                return try errorResponse(requestID: requestID, status: 400, code: "bad_request")
-            }
-            let entity: Entity
-            switch admitPut(rawEntity) {
-            case let .refused(code, message):
-                return try errorResponse(requestID: requestID, status: 400, code: code, message: message)
-            case let .admitted(e):
-                entity = e
+            // §6.3: "When `entity` is absent or null: removes the binding at the path. The entity
+            // remains in the content store." Decided here, admitted after CAS (below).
+            // BEFORE (v0.8.0 → 2026-10-26): an absent `entity` was 400 bad_request and a null
+            // one was refused by admitPut — every removal refused.
+            let rawEntity = p.mapValue("entity")
+            let removing: Bool
+            if let r = rawEntity, r != .null { removing = false } else { removing = true }
+            var admitted: Entity? = nil
+            if !removing, let raw = rawEntity {
+                switch admitPut(raw) {
+                case let .refused(code, message):
+                    return try errorResponse(requestID: requestID, status: 400, code: code, message: message)
+                case let .admitted(e):
+                    admitted = e
+                }
             }
             // §3.9 CAS: expected_hash present → must match current binding (zero =
             // create-only). Mismatch → 409 `hash_mismatch`.
@@ -528,6 +534,17 @@ extension Peer {
                 } else if !(current?.elementsEqual(expected) ?? false) {
                     return try errorResponse(requestID: requestID, status: 409, code: "hash_mismatch")
                 }
+            }
+            // The removal (§6.3). The result shape and an unbound path are not stated in core;
+            // this follows the reference (404 not_found; `system/tree/put-result {removed: true}`)
+            // and is logged (SPEC-AMBIGUITY-LOG, A-K41-1). `unbind` fires the tree "deleted" event.
+            guard let entity = admitted else {
+                guard await store.isBound(path: canon) else {
+                    return try errorResponse(requestID: requestID, status: 404, code: "not_found")
+                }
+                await store.unbind(path: canon)
+                let removed = try Model.make(type: "system/tree/put-result", fields: [("removed", .bool(true))])
+                return try okResponse(requestID: requestID, result: removed)
             }
             // post-0.8.3.30 C DRAFT 2 §2 items 1, 3, 6: a put under `system/signature/` is an
             // ordinary write, governed by the caller's capability (checked above, before this

@@ -102,4 +102,15 @@ def coreTypes : List (String × Value) := [
   ("system/deletion-marker", .map [(.text "name", .text "system/deletion-marker")])
 ]
 
+/-- The Signature Handler's op types (post-0.8.3.30 C DRAFT 7 item 3c: *"A peer that hosts the
+handler at `system/signature` registers `system/signature/keep-request` and
+`system/signature/keep-result` at `system/type/*` … Neither is in the §9.5 floor, which does
+not move."*). Published BESIDE `coreTypes` (56 bound; the floor stays 54).
+BEFORE (2026-10-25, DRAFT 5 decision 3): not published — the M1 peers agreed not to while the
+text was silent (A-K40-8). -/
+def signatureHandlerTypes : List (String × Value) := [
+  ("system/signature/keep-request", .map [(.text "name", .text "system/signature/keep-request"), (.text "fields", .map [(.text "signature", .map [(.text "type_ref", .text "system/signature")]), (.text "identity", .map [(.text "type_ref", .text "system/peer")])])]),
+  ("system/signature/keep-result", .map [(.text "name", .text "system/signature/keep-result"), (.text "fields", .map [(.text "path", .map [(.text "type_ref", .text "primitive/string")]), (.text "stored", .map [(.text "type_ref", .text "primitive/bool")])])])
+]
+
 end EntityCore.TypeDefs

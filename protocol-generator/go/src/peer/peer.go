@@ -457,36 +457,34 @@ func (p *Peer) ownPutAll(ctx *dispatchCtx, paths []string) bool {
 // ── persisting stored authority (S-10, for S-15's `parent`) ───────────────────
 
 // chainPlan is what `register` and `configure` persist so the `parent` they record
-// resolves later (S-7's is_revoked treats an unresolvable parent as revoked). S-10: "a
-// handler that stores authority for later persists exactly what verifying it later
-// needs — each link, each link's verified signature, and the system/peer of each
-// granter and grantee — and nothing else from `included`". Links and peers go to the
-// content store (resolved by hash); each signature is stored at its signer's §3.5
-// invariant pointer, and ONLY after this ingestion has checked it itself — target ==
-// the link, signer resolves to a system/peer, the math under that peer's key_type —
-// because the store no longer checks anything at a pointer (proposal C DRAFT 2).
+// resolves later (S-7's is_revoked treats an unresolvable parent as revoked). Companion
+// item 20 (DRAFT 7): "A handler that stores a capability to wield or present after the
+// request stores, as its own effect, every link, and then keeps each link's signature
+// with its granter's identity (system/signature:keep, which stores the identity). The
+// links are held for as long as the authority is." So: the links go to the content store
+// and are RETAINED (Store.Retain — the declared retention C DRAFT 6's *held* reads), then
+// each verifying signature is kept through keepVerified with the identity that signed it.
+// No system/peer is stored as a separate step: keep stores the identity of each signature
+// it keeps, and a carried identity that signs no link is not stored.
+//
+// BEFORE (2026-10-25, DRAFT 5): the plan stored every granter and grantee system/peer as a
+// separate step and bound each signature at its pointer directly, under a
+// /*/system/signature/* grant in the handler's own scope. C DRAFT 7 item 3c: no grant over
+// any system/signature/ path, the peer's own handlers included; they keep through keep.
 type chainPlan struct {
-	entities []Entity // links and system/peer entities, content store
-	sigs     []struct {
-		path string
-		sig  Entity
-	}
-}
-
-func (c chainPlan) slots() []string {
-	out := make([]string, len(c.sigs))
-	for i, s := range c.sigs {
-		out[i] = s.path
-	}
-	return out
+	links []Entity
+	sigs  []struct{ sig, identity Entity }
 }
 
 func (c chainPlan) apply(p *Peer) {
-	for _, e := range c.entities {
+	for _, e := range c.links {
 		p.store.PutEntity(e)
+		p.store.Retain(e.Hash)
 	}
 	for _, s := range c.sigs {
-		p.store.Bind(s.path, s.sig) // nothing is permanent at a pointer (C §2 item 1)
+		if kr, ok := keepRequestOf(s.sig, s.identity); ok {
+			p.keepVerified(kr) // verified already by chainPersistPlan; keep re-judges it
+		}
 	}
 }
 
@@ -503,26 +501,11 @@ func (p *Peer) chainPersistPlan(ctx *dispatchCtx) (chainPlan, bool) {
 	if !ok {
 		return plan, false
 	}
-	seen := map[string]bool{}
-	addPeer := func(h []byte) {
-		if e, ok := resolve(h); ok && e.Type == "system/peer" && !seen[hexOf(e.Hash)] {
-			seen[hexOf(e.Hash)] = true
-			plan.entities = append(plan.entities, e)
-		}
-	}
 	for _, link := range chain {
-		plan.entities = append(plan.entities, link)
-		if gh, ok := link.Bytes("granter"); ok {
-			addPeer(gh)
-		}
-		if gh, ok := link.Bytes("grantee"); ok {
-			addPeer(gh)
-		}
-		// The link's EXPECTED signers: its granter, or a §3.6 root's listed signers.
-		// Proposal C DRAFT 2: the store checks nothing at a pointer, so this ingestion
-		// checks target, signer and the math itself (signatureVerifies, §5.2) and keeps
-		// one verifying signature per expected signer — never a signature by a party the
-		// link does not name, which would let the caller choose what is stored.
+		plan.links = append(plan.links, link)
+		// The link's EXPECTED signers: its granter, or a §3.6 root's listed signers. One
+		// verifying signature per expected signer — never a signature by a party the link
+		// does not name, which would let the caller choose what is stored.
 		var expected [][]byte
 		if gh, ok := link.Bytes("granter"); ok {
 			expected = append(expected, gh)
@@ -538,15 +521,7 @@ func (p *Peer) chainPersistPlan(ctx *dispatchCtx) (chainPlan, bool) {
 			if !ok {
 				continue
 			}
-			pid, ok := peerIDOf(signer)
-			if !ok {
-				continue
-			}
-			addPeer(signerH) // a K-of-N root's signers are its granters
-			plan.sigs = append(plan.sigs, struct {
-				path string
-				sig  Entity
-			}{"/" + pid + "/system/signature/" + hexOf(link.Hash), e})
+			plan.sigs = append(plan.sigs, struct{ sig, identity Entity }{e, signer})
 		}
 	}
 	return plan, true

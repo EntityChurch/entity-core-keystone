@@ -19,7 +19,18 @@
 //   item 7a                             no `algorithm` emitted; a leftover one is kept as received
 //                                       and ignored
 //
-// Every wire row is driven through `dispatch` on an established connection.
+//   C DRAFT 6/7 (2026-10-26)            held is a binding or a declared retention (bind, unbind,
+//                                       keep → 404 though the target is still in the content
+//                                       store; control bound at a second path → 200); an
+//                                       unverifiable key_type (ml-dsa-65, slh-dsa-sha2-128s, ed448)
+//                                       → 400 unsupported_key_type; keep-request / keep-result
+//                                       published beside the floor of 54; §6.3 tree:put with
+//                                       `entity` absent or null removes the binding (404 not_found
+//                                       on an unbound path).
+//
+// Every wire row is driven through `dispatch` on an established connection. A target is made
+// HELD by binding it at a test path (`hold`) — C DRAFT 6: content-store presence is not held.
+// BEFORE (DRAFT 5): `store.putEntity(t)` made it held.
 
 import XCTest
 import Foundation
@@ -39,6 +50,12 @@ final class SignatureKeepTests: XCTestCase {
 
     func pointer(_ signer: Identity, _ target: [UInt8]) -> String {
         "/" + signer.peerID + "/system/signature/" + Hex.encode(target)
+    }
+
+    /// Bind `e` at a test path: C DRAFT 6's *held* is a binding or a declared retention, never
+    /// content-store presence.
+    func hold(_ peer: Peer, _ e: Entity) async {
+        await peer.store.bind(path: "/" + local.peerID + "/test/held/" + Hex.encode(e.contentHash ?? []), e)
     }
 
     func target(_ tag: String) throws -> BuiltEntity {
@@ -137,17 +154,19 @@ final class SignatureKeepTests: XCTestCase {
 
     // MARK: - M1 DRAFT 5 agreement (SPEC-AMBIGUITY-LOG, DRAFT 5 entry)
 
-    /// Decision 3: keep-request / keep-result are NOT published; the published type set is exactly
-    /// the §9.5 floor of 54 (the proposal does not amend §9.5).
-    func testKeepTypesAreNotPublishedAndTheFloorStays54() async throws {
+    /// C DRAFT 7 item 3c: a peer hosting the handler registers both keep types at system/type/*;
+    /// neither is in the §9.5 floor, so the floor stays 54 and 56 are bound.
+    /// BEFORE (DRAFT 5 decision 3): not published, exactly 54 bound. PLANT: publish `allTypes` only.
+    func testKeepTypesArePublishedBesideTheFloorOf54() async throws {
         let peer = try await Peer(seed: localSeed)
         let pfx = "/" + local.peerID + "/system/type/"
         for n in ["system/signature/keep-request", "system/signature/keep-result"] {
-            let b = await peer.store.isBound(path: pfx + n)
-            XCTAssertFalse(b, "\(n) is published")
+            let e = await peer.store.getAt(path: pfx + n)
+            XCTAssertEqual(e?.type, "system/type", "\(n) is not published (C DRAFT 7 item 3c)")
         }
+        XCTAssertEqual(TypeRegistry.coreTypeCount, 54, "the §9.5 floor does not move")
         let published = await peer.store.allBindings().filter { $0.path.hasPrefix(pfx) }.count
-        XCTAssertEqual(published, 54, "the published type set is exactly the 54-type floor")
+        XCTAssertEqual(published, 56, "the floor of 54 plus the 2 keep types")
     }
 
     /// Decision 1: item 2's "at a pointer no field of the entity is compared" includes its `type`.
@@ -156,7 +175,7 @@ final class SignatureKeepTests: XCTestCase {
     func testPointerComparesNoTypeField() async throws {
         let peer = try await Peer(seed: localSeed)
         let t = try target("other-type")
-        await peer.store.putEntity(t.entity)
+        await hold(peer, t.entity)
         let p = pointer(y, t.hash)
         let other = try Model.make(type: "test/not-a-signature", fields: [("signature", .bytes(try y.sign(contentHash: t.hash)))])
         await peer.store.bind(path: p, other.entity)
@@ -177,7 +196,7 @@ final class SignatureKeepTests: XCTestCase {
     /// signature_unverified — at a peer that has met the signer and one that has not.
     func testKeepShapelessSignatureIsInvalidParams() async throws {
         for (where_, peer) in try await peers() {
-            let t = try target("shapeless"); await peer.store.putEntity(t.entity)
+            let t = try target("shapeless"); await hold(peer, t.entity)
             let full = try sigData(t.hash, by: y)
             guard case let .map(pairs) = full else { return XCTFail("sigData is not a map") }
             var bad: [(String, CBORValue)] = [("not a map", .bytes(t.hash))]
@@ -200,8 +219,8 @@ final class SignatureKeepTests: XCTestCase {
     func testKeepStoresWhatVerifies() async throws {
         for (where_, peer) in try await peers() {
             let t = try target("stores"), u = try target("other")
-            await peer.store.putEntity(t.entity)
-            await peer.store.putEntity(u.entity)
+            await hold(peer, t.entity)
+            await hold(peer, u.entity)
             let p = pointer(y, t.hash)
             // Control: S + L → 400, pointer unchanged.
             let good = try y.sign(contentHash: t.hash)
@@ -245,7 +264,7 @@ final class SignatureKeepTests: XCTestCase {
     func testKeepRepairsJunkAndLeavesAGenuineSignatureAlone() async throws {
         let peer = try await Peer(seed: localSeed)
         let t = try target("repair")
-        await peer.store.putEntity(t.entity)
+        await hold(peer, t.entity)
         let p = pointer(y, t.hash)
         let junk = try Model.make(type: "system/signature", data: try sigData(t.hash, by: y, bytes: [UInt8](repeating: 0, count: 64)))
         await peer.store.bind(path: p, junk.entity)
@@ -270,7 +289,7 @@ final class SignatureKeepTests: XCTestCase {
         r = try await keep(peer, try sigData(t.hash, by: y, names: x.identityHash), identity: peerData(x), rid: "k-rl1")
         XCTAssertEqual(r.status, 400); XCTAssertEqual(r.code, "signature_unverified", "signer relabelled")
         // ...and target rewritten:
-        let u = try target("u"); await peer.store.putEntity(u.entity)
+        let u = try target("u"); await hold(peer, u.entity)
         r = try await keep(peer, try sigData(t.hash, by: y, over: u.hash), identity: peerData(y), rid: "k-rl2")
         XCTAssertEqual(r.status, 400); XCTAssertEqual(r.code, "signature_unverified", "target relabelled")
         do { let h = await peer.store.hashAt(path: p); XCTAssertEqual(h, junk.hash, "nothing written by a refused keep") }
@@ -281,7 +300,7 @@ final class SignatureKeepTests: XCTestCase {
 
     func testKeepAbsentIdentityIsInvalidParams() async throws {
         for (where_, peer) in try await peers() {
-            let t = try target("noid"); await peer.store.putEntity(t.entity)
+            let t = try target("noid"); await hold(peer, t.entity)
             let r = try await keep(peer, try sigData(t.hash, by: y), identity: nil, rid: "k-ni")
             XCTAssertEqual(r.status, 400, where_); XCTAssertEqual(r.code, "invalid_params", where_)
             // The shape faults beside it: identity lacking a member, not a map; signature absent.
@@ -301,7 +320,7 @@ final class SignatureKeepTests: XCTestCase {
 
     func testKeepWrongHashOrExtraMemberIdentityIsSignatureUnverified() async throws {
         for (where_, peer) in try await peers() {
-            let t = try target("wrongid"); await peer.store.putEntity(t.entity)
+            let t = try target("wrongid"); await hold(peer, t.entity)
             let p = pointer(y, t.hash)
             let cases: [(String, CBORValue)] = [
                 ("identity whose hash is not signer", peerData(x)),
@@ -332,7 +351,7 @@ final class SignatureKeepTests: XCTestCase {
             let sHeld = await peer.store.getByHash(sigEntity.hash); XCTAssertNil(sHeld, "\(where_): signature stored")
             let b = await peer.store.isBound(path: pointer(y, t.hash)); XCTAssertFalse(b, where_)
             // Control: the same target stored first, then the same keep → 200.
-            await peer.store.putEntity(t.entity)
+            await hold(peer, t.entity)
             let ok = try await keep(peer, sd, identity: peerData(y), extra: [t, sigEntity, y.peerEntity], rid: "k-oi-ok")
             XCTAssertEqual(ok.status, 200, "\(where_) control (got \(ok.code ?? ""))")
             XCTAssertEqual(stored(ok), true, where_)
@@ -343,7 +362,7 @@ final class SignatureKeepTests: XCTestCase {
 
     func testKeepIsAuthorizedByTheOperation() async throws {
         let peer = try await Peer(seed: localSeed)
-        let t = try target("auth"); await peer.store.putEntity(t.entity)
+        let t = try target("auth"); await hold(peer, t.entity)
         let sd = try sigData(t.hash, by: y)
         // A grant over every signature path by tree:put, and the handler without the operation.
         let noKeep = try cap([grant("system/signature", ["get"]),
@@ -366,7 +385,7 @@ final class SignatureKeepTests: XCTestCase {
         // keep of a signature carrying a leftover algorithm (any value) → verified the same.
         let peer = try await Peer(seed: localSeed)
         for (i, alg) in ["ed25519", "ed448", ""].enumerated() {
-            let t = try target("alg\(i)"); await peer.store.putEntity(t.entity)
+            let t = try target("alg\(i)"); await hold(peer, t.entity)
             let r = try await keep(peer, try sigData(t.hash, by: y, algorithm: alg), identity: peerData(y), rid: "k-al\(i)")
             XCTAssertEqual(r.status, 200, "algorithm \(alg) ignored (got \(r.code ?? ""))")
         }
@@ -446,5 +465,84 @@ final class SignatureKeepTests: XCTestCase {
         XCTAssertFalse(Ed25519Strict.scalarBelowOrder(Ed25519Strict.order), "S = L")
         var lMinus1 = Ed25519Strict.order; lMinus1[0] -= 1
         XCTAssertTrue(Ed25519Strict.scalarBelowOrder(lMinus1), "S = L − 1")
+    }
+
+    // MARK: - C DRAFTs 6 and 7 (2026-10-26)
+
+    /// §6 "Held is visible retention": t bound at a path, the binding removed, then keep of a
+    /// genuine signature over t → 404 target_not_held, though t is still in the content store
+    /// (§6.3: removal leaves the entity there). Control: t bound at a second path → 200.
+    /// PLANT: `Store.held` reading the content store.
+    func testKeepHeldIsVisibleRetention() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let t = try target("held-visible")
+        let a = "/" + local.peerID + "/test/held-a/" + Hex.encode(t.hash)
+        let b = "/" + local.peerID + "/test/held-b/" + Hex.encode(t.hash)
+        await peer.store.bind(path: a, t.entity)
+        await peer.store.unbind(path: a)
+        let inStore = await peer.store.getByHash(t.hash)
+        XCTAssertNotNil(inStore, "ANTECEDENT: removal left t in the content store")
+        let sd = try sigData(t.hash, by: y)
+        var r = try await keep(peer, sd, identity: peerData(y), rid: "k-hv1")
+        XCTAssertEqual(r.status, 404, "keep after t's only binding was removed (got \(r.code ?? ""))")
+        XCTAssertEqual(r.code, "target_not_held")
+        do { let bd = await peer.store.isBound(path: pointer(y, t.hash)); XCTAssertFalse(bd, "nothing stored") }
+        await peer.store.bind(path: a, t.entity)
+        await peer.store.bind(path: b, t.entity)
+        await peer.store.unbind(path: a)
+        r = try await keep(peer, sd, identity: peerData(y), rid: "k-hv2")
+        XCTAssertEqual(r.status, 200, "control: t still bound at a second path (got \(r.code ?? ""))")
+        XCTAssertEqual(stored(r), true)
+    }
+
+    /// C DRAFT 6 (§1.5): an identity whose key_type this peer cannot verify → 400
+    /// unsupported_key_type, after step b (the identity is the signer's) and before the math.
+    /// This peer verifies Ed25519 only. BEFORE (DRAFT 5): 400 signature_unverified.
+    /// PLANT: answer signature_unverified at step c.
+    func testKeepUnverifiableKeyTypeIsUnsupportedKeyType() async throws {
+        for (where_, peer) in try await peers() {
+            let t = try target("kt-\(where_)"); await hold(peer, t.entity)
+            let sb = try y.sign(contentHash: t.hash)
+            for kt in ["ml-dsa-65", "slh-dsa-sha2-128s", "ed448", "x-unknown"] {
+                let id = CBORValue.textMap([("public_key", .bytes(y.publicKey)), ("key_type", .text(kt))])
+                let idHash = try Model.make(type: "system/peer", data: id).hash
+                let sd = CBORValue.textMap([("target", .bytes(t.hash)), ("signer", .bytes(idHash)), ("signature", .bytes(sb))])
+                let r = try await keep(peer, sd, identity: id, rid: "k-kt-\(kt)")
+                XCTAssertEqual(r.status, 400, "\(where_): key_type \(kt)")
+                XCTAssertEqual(r.code, "unsupported_key_type", "\(where_): key_type \(kt)")
+                // Step b still precedes it: the same identity under a signer it does not hash to.
+                let wrong = CBORValue.textMap([("target", .bytes(t.hash)), ("signer", .bytes(y.identityHash)), ("signature", .bytes(sb))])
+                let rb = try await keep(peer, wrong, identity: id, rid: "k-kt-b-\(kt)")
+                XCTAssertEqual(rb.code, "signature_unverified", "\(where_): \(kt) identity not the signer's")
+            }
+            let ok = try await keep(peer, try sigData(t.hash, by: y), identity: peerData(y), rid: "k-kt-ok")
+            XCTAssertEqual(ok.status, 200, "\(where_) control: ed25519 (got \(ok.code ?? ""))")
+        }
+    }
+
+    /// §6.3: "When `entity` is absent or null: removes the binding at the path. The entity remains
+    /// in the content store." 200 `system/tree/put-result {removed: true}`; an unbound path → 404
+    /// not_found (A-K41-1, the reference's reading). PLANT: the pre-2026-10-26 refusal.
+    func testTreePutWithoutEntityRemovesTheBinding() async throws {
+        let peer = try await Peer(seed: localSeed)
+        let t = try target("tree-remove")
+        let path = "/" + local.peerID + "/test/remove/" + Hex.encode(t.hash)
+        await peer.store.bind(path: path, t.entity)
+        let putCap = try cap([grant("system/tree", ["put"], resources: [path])])
+        for (name, data) in [("absent", CBORValue.textMap([])), ("null", .textMap([("entity", .null)]))] {
+            let params = try Model.make(type: "system/tree/put-request", data: data)
+            var r = try await dispatch(peer, uri: "system/tree", op: "put", params: params, cap: putCap,
+                                       targets: [path], rid: "tr-\(name)")
+            XCTAssertEqual(r.status, 200, "remove with entity \(name) (got \(r.code ?? ""))")
+            XCTAssertEqual(r.result?.mapValue("type")?.textValue, "system/tree/put-result", name)
+            XCTAssertEqual(r.result?.mapValue("data")?.mapValue("removed"), .bool(true), name)
+            let b = await peer.store.isBound(path: path); XCTAssertFalse(b, "entity \(name): the binding is still there")
+            let kept = await peer.store.getByHash(t.hash); XCTAssertNotNil(kept, "entity \(name): t left the content store")
+            r = try await dispatch(peer, uri: "system/tree", op: "put", params: params, cap: putCap,
+                                   targets: [path], rid: "tr-\(name)-2")
+            XCTAssertEqual(r.status, 404, "remove of an unbound path, entity \(name)")
+            XCTAssertEqual(r.code, "not_found", name)
+            await peer.store.bind(path: path, t.entity)
+        }
     }
 }

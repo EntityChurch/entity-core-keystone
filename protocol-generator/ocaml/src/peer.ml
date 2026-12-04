@@ -174,14 +174,17 @@ let grant ~handlers ~resources ~operations ?peers () =
                              capability and confers nothing, so the tree holds no
                              whole-store authority in its own name (until 2026-10-12 it
                              declared /*/* as its own grant, which is what S-15 deletes).
-     system/capability       get + put on system/capability/policy/* (configure),
-                             system/capability/revocations/* (revoke's marker) and
-                             /*/system/signature/* (S-10: the signatures configure persists
-                             at each signer's slot).
+     system/capability       get + put on system/capability/policy/* (configure) and
+                             system/capability/revocations/* (revoke's marker).
      system/handler          get + put on * (register writes at ANY non-system {pattern},
-                             its interface, its grant, the grant's signature and its
-                             types; unregister unbinds three of them) and
-                             /*/system/signature/* (S-10 persistence at foreign slots).
+                             its interface, its grant and its types; unregister unbinds
+                             three of them).
+     Neither holds a grant over any system/signature/ path (core proposal C DRAFT 7 item
+     3c: "a handler of the peer's own keeps one through keep as well"): the signatures
+     they store go through [keep_verified]. BEFORE (DRAFT 5): both declared
+     /*/system/signature/* and bound each signature at its pointer directly. Residue:
+     system/handler's `*` (local) still covers system/signature/... in the local
+     namespace; nothing writes there through it.
      system/protocol/connect get on system/capability/policy/* and system/signature/* (the
                              handshake reads the matched entry and a seed token's
                              signature); it writes nothing.
@@ -195,8 +198,8 @@ let tree_get_put resources = [ grant ~handlers:[ "system/tree" ] ~resources ~ope
 let own_grants_for (pattern : string) : Cbor.t list =
   match pattern with
   | "system/capability" ->
-      tree_get_put [ "system/capability/policy/*"; "system/capability/revocations/*"; "/*/system/signature/*" ]
-  | "system/handler" -> tree_get_put [ "*"; "/*/system/signature/*" ]
+      tree_get_put [ "system/capability/policy/*"; "system/capability/revocations/*" ]
+  | "system/handler" -> tree_get_put [ "*" ]
   | "system/protocol/connect" ->
       [ grant ~handlers:[ "system/tree" ] ~resources:[ "system/capability/policy/*"; "system/signature/*" ] ~operations:[ "get" ] () ]
   | "system/validate/dispatch-outbound" ->
@@ -1287,6 +1290,18 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
             if not cas_ok then err 409 "hash_mismatch" ~message:path
             else (
               match entity with
+              (* §6.3: "When `entity` is absent or null: removes the binding at the path. The
+                 entity remains in the content store." The result shape and an unbound path
+                 are not stated in core; built to the reference's reading (404 not_found;
+                 system/tree/put-result {removed: true}) and logged (SPEC-AMBIGUITY-LOG,
+                 A-K41-1). [Store.unbind] fires the tree "deleted" event.
+                 BEFORE (v0.8.0 -> 2026-10-26): 400 unexpected_params "put: missing entity"
+                 -- every removal refused. *)
+              | None | Some Cbor.Null ->
+                  if current = None then err 404 "not_found" ~message:path
+                  else (
+                    Store.unbind t.store ~path;
+                    ok (Model.make ~typ:"system/tree/put-result" (Cbor.Map [ (Cbor.Text "removed", Cbor.Bool true) ])))
               | Some raw -> (
                   match admit_put raw with
                   | Error refusal -> refusal
@@ -1301,8 +1316,7 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
                          non-verifying entity at a signature pointer -> test/m1_c.ml
                          "C-NOWRITE" rows red. *)
                       Store.bind t.store ~path e;
-                      ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash)))
-              | None -> err 400 "unexpected_params" ~message:"put: missing entity")
+                      ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))))
   | other -> err 501 "unsupported_operation" ~message:("tree: " ^ other)
 
 (* ── a handler's OWN grant (§6.8), and what it may reach ───────────────────────
@@ -1387,49 +1401,95 @@ let own_writes (t : t) ~(pattern : string) (paths : string list) : outcome optio
     (fun path -> match own_tree_access t ~pattern ~operation:"put" path with Ok () -> None | Error o -> Some o)
     paths
 
+(* [keep_verified t ~sigm ~idm] is system/signature:keep's steps b-f (core proposal C
+   DRAFT 6/7 item 3c), over a system/signature DATA map [sigm] and the identity map AS
+   CARRIED [idm]. Shared by the keep operation ([signature_keep], after its step a) and the
+   peer's own handlers ([persist_authority], register's grant signature): "a handler of the
+   peer's own keeps one through keep as well" (DRAFT 7). *)
+let keep_verified (t : t) ~(sigm : Cbor.t) ~(idm : Cbor.t) : outcome =
+  let unverified why = err 400 "signature_unverified" ~message:("keep: " ^ why) in
+  match Model.map_get sigm "signer", Model.map_get sigm "target", idm with
+  | Some (Cbor.Bytes signer), Some (Cbor.Bytes target), Cbor.Map id_kvs -> (
+      (* (b) EXACTLY {public_key, key_type}, read off the RAW map -- never a decode that
+         drops a further member and re-hashes -- and the system/peer it makes hashes (ECF,
+         the floor ECFv1-SHA-256, §4.5a item 1a) to `signer`. *)
+      let identity_e = Model.make ~typ:"system/peer" idm in
+      let exactly_two =
+        List.length id_kvs = 2
+        && List.for_all (fun (k, _) -> k = Cbor.Text "public_key" || k = Cbor.Text "key_type") id_kvs
+      in
+      if not (exactly_two && String.equal identity_e.Model.hash signer) then
+        unverified "identity is not the identity signer names"
+      else
+        (* (c) a key_type this peer verifies and derives a peer_id from (§7.4): Ed25519
+           only. Ed448, ML-DSA-65, SLH-DSA and every unknown key_type -> 400
+           unsupported_key_type (C DRAFT 6, §1.5). BEFORE (DRAFT 5): signature_unverified,
+           the DRAFT 5 text. *)
+        match Option.bind (Model.text_field identity_e "key_type") Identity.key_type_code,
+              Identity.peer_id_of identity_e with
+        | Some _, Some signer_peer_id ->
+            let sig_e = Model.make ~typ:"system/signature" sigm in
+            (* (d) strict verification over `target` under identity's key *)
+            if not (Identity.verify_over ~target sig_e identity_e) then
+              unverified "signature does not verify over target under identity's key"
+            (* (e) held: bound at a path or retained ([Store.held]) -- never mere
+               content-store presence, and never this envelope's `included`.
+               BEFORE (DRAFT 5): [Store.get_by_hash], content-store presence. *)
+            else if not (Store.held t.store target) then
+              err 404 "target_not_held" ~message:"keep: target is not held"
+            else
+              (* (f) the pointer; an entity there that verifies (item 2: no field
+                 compared) is left alone -- the test and the write are one store step
+                 ([Store.bind_unless]). *)
+              let path = "/" ^ signer_peer_id ^ "/system/signature/" ^ Model.hex target in
+              let stored =
+                Store.bind_unless t.store ~path sig_e
+                  ~keep:(fun cur -> Identity.verify_over ~target cur identity_e)
+              in
+              Store.put_entity t.store identity_e;
+              ok
+                (Model.make ~typ:"system/signature/keep-result"
+                   (Cbor.Map [ (Cbor.Text "path", Cbor.Text path); (Cbor.Text "stored", Cbor.Bool stored) ]))
+        | _ -> err 400 "unsupported_key_type" ~message:"keep: identity's key_type is one this peer cannot verify")
+  | _ -> err 400 "invalid_params" ~message:"keep: signature lacks signer/target, or identity is not a map"
+
 (* ── S-10: what a handler that stores authority for later persists (revision 14 B5) ──
 
-   S-10: "a handler that stores authority for later persists exactly what verifying it
-   later needs -- each link, each link's verified signature, and the system/peer of each
-   granter and grantee -- and nothing else from `included`, decided against durable
-   state". `register` and `configure` store authority for later: the grant or entry
-   records the caller's presented capability as `parent`, and S-7's walk and S-8's check
-   over it run long after the request's view is gone.
+   `register` and `configure` store authority for later: the grant or entry records the
+   caller's presented capability as `parent`/`minted_under`, and S-7's walk and S-8's check
+   over it run long after the request's view is gone. Companion item 20 (DRAFT 7): "A
+   handler that stores a capability to wield or present after the request stores, as its
+   own effect, every link, and then keeps each link's signature with its granter's identity
+   (system/signature:keep, which stores the identity). The links are held for as long as
+   the authority is."
 
    [authority_to_persist] walks the presented capability's chain through the request's
-   view and answers (content entities, signature slot binds):
-     - each LINK (content store, by hash -- what S-7's walk resolves);
-     - each link's signature by its granter (by each signer, for a K-of-N root), bound at
-       its signer's §3.5 pointer /{peer_id}/system/signature/{hex(link)}, only after THIS
-       function has checked its target, its signer and its math
-       (Capability.verifying_signature) -- since core proposal C DRAFT 2 the store checks
-       nothing, so §6.5's "a handler storing authority for later persists what verifying
-       it needs" checks before it stores. Nothing at a pointer is permanent (C item 1):
-       a different entity there is replaced;
-     - the system/peer of each granter (each signer) and grantee (content store).
-   "Decided against durable state": an entity the content store already holds, or a slot
-   already bound to this signature, is not written again. Nothing else carried -- the
-   EXECUTE's own signature, unrelated entities -- is written. *)
+   view and answers (links, (signature, identity) pairs):
+     - each LINK -- [persist_authority] puts it in the content store and RETAINS it
+       ([Store.retain], the declared retention C DRAFT 6's *held* reads);
+     - for each link, one verifying signature per EXPECTED signer (its granter, or each of
+       a K-of-N root's signers) with that signer's identity as carried -- the signature
+       that SATISFIES the check (Capability.verifying_signature, post-0.8.3.29 DRAFT 2
+       F160 item 6), never a signature by a party the link does not name, which would let
+       the caller choose what is stored. [persist_authority] keeps each through
+       [keep_verified] (steps b-f), which stores the signer's identity.
+   No system/peer is stored as a separate step: a carried identity that signs no link (the
+   leaf grantee) is not stored.
+   BEFORE (DRAFT 5): every granter's and grantee's system/peer was stored as a separate
+   step and each signature bound at its pointer directly, under a /*/system/signature/*
+   grant in the handler's own scope. C DRAFT 7 item 3c: no grant over any
+   system/signature/ path, the peer's own handlers included; they keep through keep. *)
 let authority_to_persist (t : t) ~(included : (string * Model.entity) list) (cap : Model.entity)
-    : Model.entity list * (string * Model.entity) list =
+    : Model.entity list * (Model.entity * Model.entity) list =
   let resolve_fn = Capability.resolve included t.store in
   let chain = match Capability.collect_chain cap ~resolve_fn with Ok c -> c | Error _ -> [ cap ] in
-  let durable (e : Model.entity) = Store.get_by_hash t.store e.Model.hash <> None in
   let peer_of h = match resolve_fn h with Some e when String.equal e.Model.typ "system/peer" -> Some e | _ -> None in
-  let slot_bind (link : Model.entity) signer_h =
+  let to_keep (link : Model.entity) signer_h =
     match peer_of signer_h with
     | None -> None
-    | Some signer -> (
-        (* Post-0.8.3.29 DRAFT 2 F160 item 6: persist the signature that SATISFIES the
-           check (Capability.verifying_signature), never the first one by this signer --
-           which may be a planted one that does not verify. Until DRAFT 2 this took the
-           first signature by the signer from a target-only lookup (now removed). *)
-        match Identity.peer_id_of signer,
-              Capability.verifying_signature ~target:link.Model.hash ~signer_id:signer_h ~signer included with
-        | Some pid, Some sg ->
-            let path = "/" ^ pid ^ "/system/signature/" ^ Model.hex link.Model.hash in
-            if Store.hash_at t.store ~path = Some sg.Model.hash then None else Some (path, sg)
-        | _ -> None)
+    | Some signer ->
+        Option.map (fun sg -> (sg, signer))
+          (Capability.verifying_signature ~target:link.Model.hash ~signer_id:signer_h ~signer included)
   in
   let per_link (link : Model.entity) =
     let signers =
@@ -1439,17 +1499,18 @@ let authority_to_persist (t : t) ~(included : (string * Model.entity) list) (cap
           match Capability.multi_granter_of_entity link with Some mg -> mg.Capability.signers | None -> [])
       | _ -> []
     in
-    let grantee = Option.to_list (Model.bytes_field link "grantee") in
-    let peers = List.filter_map peer_of (signers @ grantee) in
-    (link :: peers, List.filter_map (slot_bind link) signers)
+    List.filter_map (to_keep link) signers
   in
-  let contents, slots = List.split (List.map per_link chain) in
   let uniq l = List.sort_uniq (fun (a : Model.entity) (b : Model.entity) -> compare a.Model.hash b.Model.hash) l in
-  (List.filter (fun e -> not (durable e)) (uniq (List.concat contents)), List.concat slots)
+  (uniq chain, List.concat_map per_link chain)
 
-let persist_authority (t : t) (contents, slots) : unit =
-  List.iter (Store.put_entity t.store) contents;
-  List.iter (fun (path, sg) -> Store.bind t.store ~path sg) slots
+let persist_authority (t : t) (links, sigs) : unit =
+  List.iter (fun (l : Model.entity) -> Store.put_entity t.store l; Store.retain t.store l.Model.hash) links;
+  List.iter
+    (fun ((sg : Model.entity), (id : Model.entity)) ->
+      (* verified already by [authority_to_persist]; keep re-judges it *)
+      ignore (keep_verified t ~sigm:sg.Model.data ~idm:id.Model.data))
+    sigs
 
 (* ── capability handler (§6.2) ────────────────────────────────────────────── *)
 
@@ -1786,7 +1847,7 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                         in
                         let entry = Model.make ~typ:p.Model.typ (Cbor.Map (kept @ bound)) in
                         let persist = match caller_cap with Some cap -> authority_to_persist t ~included cap | None -> ([], []) in
-                        match own_writes t ~pattern:"system/capability" (path :: List.map fst (snd persist)) with
+                        match own_writes t ~pattern:"system/capability" [ path ] with
                         | Some refusal -> refusal
                         | None ->
                             persist_authority t persist;
@@ -1934,14 +1995,14 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
             | Some (Cbor.Map kvs) -> List.filter_map (fun (k, v) -> match k with Cbor.Text tn -> Some (tn, v) | _ -> None) kvs
             | _ -> []
           in
-          (* B5 (S-10): the presented capability's chain, its verified signatures and every
-             granter's and grantee's system/peer, so `parent` resolves when the grant is
-             read later. *)
+          (* B5 (S-10): the presented capability's chain (retained) and each link's verified
+             signature kept with its granter's identity, so `minted_under` resolves when the
+             grant is read later. The grant's own signature is NOT in this write set: it is
+             kept through [keep_verified] once the grant is bound (C DRAFT 7 item 3c). *)
           let persist = match caller_cap with Some cap -> authority_to_persist t ~included cap | None -> ([], []) in
           let paths =
-            [ abs pattern; abs interface_rel; abs ("system/capability/grants/" ^ pattern); abs ("system/signature/" ^ Model.hex token.hash) ]
+            [ abs pattern; abs interface_rel; abs ("system/capability/grants/" ^ pattern) ]
             @ List.map (fun (tn, _) -> abs ("system/type/" ^ tn)) types
-            @ List.map fst (snd persist)
           in
           match own_writes t ~pattern:"system/handler" paths with
           | Some refusal -> refusal
@@ -1950,9 +2011,11 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
           Store.bind t.store ~path:(abs pattern) handler_e;
           (* (2) associated types at system/type/{type_name}. *)
           List.iter (fun (tn, v) -> Store.bind t.store ~path:(abs ("system/type/" ^ tn)) (Model.make ~typ:"system/type" v)) types;
-          (* (3) the grant + (4) its signature at the §3.5 pointer. *)
+          (* (3) the grant + (4) its signature at the §3.5 pointer, kept through keep once
+             the grant is bound (held). BEFORE (DRAFT 5): bound directly at the pointer
+             under the handler's /*/system/signature/* grant. *)
           Store.bind t.store ~path:(abs ("system/capability/grants/" ^ pattern)) token;
-          Store.bind t.store ~path:(abs ("system/signature/" ^ Model.hex token.hash)) sgn;
+          ignore (keep_verified t ~sigm:sgn.Model.data ~idm:t.identity.Identity.peer_entity.Model.data);
           (* (5) handler interface entity (discovery index). *)
           let iface_e =
             Model.make ~typ:"system/handler/interface"
@@ -2016,12 +2079,12 @@ let handlers_handler (t : t) ?caller_cap ?included (exec : Model.entity) : outco
    map>, identity: <system/peer DATA map>} -- both DATA maps, not wrapped entities; the
    result is a system/signature/keep-result {path: text, stored: bool}.
 
-   ADMISSION ORDER IS PROVISIONAL: the text does not order the refusals. Built as
-   keystone asked arch to rule it -- the request-only checks first: (a) shape -> 400
-   invalid_params; (b) identity is the identity `signer` names; (c) key_type verifiable;
-   (d) the bytes verify; then (e) the one check that reads the peer's state, held.
-   [signer_peer_id] needs no refusal of its own: (c) admits only "ed25519", whose peer_id
-   always derives.
+   ADMISSION ORDER -- RULED (C DRAFT 6 item 3c, "It checks in this order, and answers the
+   first that fails"); it is the order this peer built provisionally at DRAFT 5: (a) shape
+   -> 400 invalid_params; (b) identity is the identity `signer` names -> 400
+   signature_unverified; (c) key_type verifiable -> 400 unsupported_key_type; (d) the bytes
+   verify -> 400 signature_unverified; then (e) held -> 404 target_not_held. Steps b-f are
+   [keep_verified], shared with the peer's own handlers ([persist_authority], register).
 
    Authority is on the OPERATION (dispatch's check_permission over handler
    system/signature + operation keep); the pointer write below is the peer's own write
@@ -2032,7 +2095,6 @@ let handlers_handler (t : t) ?caller_cap ?included (exec : Model.entity) : outco
    to do. *)
 let signature_keep (t : t) (exec : Model.entity) : outcome =
   let invalid why = err 400 "invalid_params" ~message:("keep: " ^ why) in
-  let unverified why = err 400 "signature_unverified" ~message:("keep: " ^ why) in
   let bytes_member m k = match Model.map_get m k with Some (Cbor.Bytes b) -> Some b | _ -> None in
   match params_of exec with
   | None -> invalid "params is not an entity"
@@ -2041,52 +2103,13 @@ let signature_keep (t : t) (exec : Model.entity) : outcome =
   | Some params -> (
       match Model.field params "signature", Model.field params "identity" with
       | None, _ | Some _, None -> invalid "signature and identity are required"
-      | Some (Cbor.Map _ as sigm), Some (Cbor.Map id_kvs as idm) -> (
+      | Some (Cbor.Map _ as sigm), Some (Cbor.Map _ as idm) -> (
           (* (a) a system/signature DATA map reads as one: signer, target and signature
              bytes (any further member -- a leftover `algorithm` -- is MUST-ignored);
-             identity carries both public_key and key_type. *)
-          match bytes_member sigm "signer", bytes_member sigm "target", bytes_member sigm "signature" with
-          | Some signer, Some target, Some _ when Model.map_get idm "public_key" <> None
-                                                && Model.map_get idm "key_type" <> None -> (
-              (* (b) EXACTLY {public_key, key_type}, read off the RAW map -- never a decode
-                 that drops a further member and re-hashes -- and the system/peer it makes
-                 hashes (ECF, the floor ECFv1-SHA-256, §4.5a item 1a) to `signer`. *)
-              let identity_e = Model.make ~typ:"system/peer" idm in
-              let exactly_two =
-                List.length id_kvs = 2
-                && List.for_all (fun (k, _) -> k = Cbor.Text "public_key" || k = Cbor.Text "key_type") id_kvs
-              in
-              if not (exactly_two && String.equal identity_e.Model.hash signer) then
-                unverified "identity is not the identity signer names"
-              else
-                (* (c) PROVISIONAL CODE: the text answers 400 signature_unverified for a
-                   key_type this peer cannot verify; keystone has filed that §1.5 requires
-                   400 unsupported_key_type there. Built to the text. *)
-                match Option.bind (Model.text_field identity_e "key_type") Identity.key_type_code,
-                      Identity.peer_id_of identity_e with
-                | Some _, Some signer_peer_id -> (
-                    let sig_e = Model.make ~typ:"system/signature" sigm in
-                    (* (d) strict verification over `target` under identity's key *)
-                    if not (Identity.verify_over ~target sig_e identity_e) then
-                      unverified "signature does not verify over target under identity's key"
-                    (* (e) held: the content store, never this envelope's `included` (which
-                       this handler is not even handed, and which nothing staged). *)
-                    else if Store.get_by_hash t.store target = None then
-                      err 404 "target_not_held" ~message:"keep: target is not held"
-                    else
-                      (* (f) the pointer; an entity there that verifies (item 2: no field
-                         compared) is left alone -- the test and the write are one store
-                         step ([Store.bind_unless]). *)
-                      let path = "/" ^ signer_peer_id ^ "/system/signature/" ^ Model.hex target in
-                      let stored =
-                        Store.bind_unless t.store ~path sig_e
-                          ~keep:(fun cur -> Identity.verify_over ~target cur identity_e)
-                      in
-                      Store.put_entity t.store identity_e;
-                      ok
-                        (Model.make ~typ:"system/signature/keep-result"
-                           (Cbor.Map [ (Cbor.Text "path", Cbor.Text path); (Cbor.Text "stored", Cbor.Bool stored) ])))
-                | _ -> unverified "identity's key_type is one this peer cannot verify")
+             identity carries public_key (bytes) and key_type (text). *)
+          match bytes_member sigm "signer", bytes_member sigm "target", bytes_member sigm "signature",
+                Model.map_get idm "public_key", Model.map_get idm "key_type" with
+          | Some _, Some _, Some _, Some (Cbor.Bytes _), Some (Cbor.Text _) -> keep_verified t ~sigm ~idm
           | _ -> invalid "signature lacks signer/target/signature bytes, or identity lacks public_key/key_type")
       | _ -> invalid "signature and identity must be maps")
 

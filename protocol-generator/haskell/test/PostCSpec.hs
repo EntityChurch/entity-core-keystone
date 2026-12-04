@@ -25,7 +25,11 @@
 --   UN   §2 items 3a/5: unregister removes no signature
 --   KP   §2 item 3c: @system/signature:keep@ — stores what verifies, repairs junk,
 --        is decided by the request (each row at a peer that has met the signer and
---        one that has not), is authorized by the operation
+--        one that has not), is authorized by the operation; DRAFTs 6/7: its types
+--        are published (KP8), an unverifiable key_type is unsupported_key_type
+--        (KP9), held is a binding or a declared retention (KP10)
+--   TR   §6.3: tree:put with entity absent or null removes the binding (refused
+--        from v0.8.0 to 2026-10-26)
 --
 -- RETIRED with this file (C §6 "Retired"): SignatureSlotSpec (S-10's
 -- verify-before-bind / reclaim / never-displaced rows and the slot verdict) and
@@ -237,8 +241,10 @@ keepAs h grants extra prm = do
 keep :: H -> Entity -> Maybe Value -> IO (Int, Maybe Text, Maybe Text, Maybe Bool)
 keep h sg mid = keepAs h keepGrant [] (keepParams sg mid)
 
+-- | Bind @t@ at a test path: C DRAFT 6's /held/ is a binding or a declared
+-- retention, never content-store presence. BEFORE (DRAFT 5): 'Store.putEntity'.
 holdT :: H -> Entity -> IO ()
-holdT h = Store.putEntity (peerStore (hPeer h))
+holdT h t = bindAt h ("test/held/" <> hexOf (entHash t)) t
 
 -- | A fresh peer that has met @who@ (its system/peer in the content store), or not.
 peerMeeting :: Bool -> Identity -> IO H
@@ -248,7 +254,7 @@ peerMeeting met who = do
   pure h
 
 spec :: Spec
-spec = describe "post-0.8.3.30 C DRAFT 5: a signature means what its math says; the pointer is where you look" $ do
+spec = describe "post-0.8.3.30 C DRAFT 7: a signature means what its math says; the pointer is where you look" $ do
   -- ── NW ───────────────────────────────────────────────────────────────────
   describe "NW (§2 items 1, 6): no write rule at a signature pointer" $ do
     -- RED before C: (a)-(d) and (f) answered 400 signature_path_conflict.
@@ -678,12 +684,74 @@ spec = describe "post-0.8.3.30 C DRAFT 5: a signature means what its math says; 
       rs <- mapM (\k -> keep h (setMember k Nothing g) (idMap signer)) ["signer", "target", "signature"]
       pb <- boundAt h ptr
       (rs, pb) `shouldBe` (replicate 3 (400, Just "invalid_params", Nothing, Nothing), Nothing)
-    -- Decision 3: keep-request / keep-result are NOT published; the published type
-    -- set is exactly the §9.5 floor of 54.
-    it "(KP8) decision 3: keep-request and keep-result are not published; the published type set is exactly 54" $ do
+    -- C DRAFT 7 item 3c: a peer hosting the handler registers both keep types at
+    -- system/type/*; neither is in the §9.5 floor, so the published set is 54 + 2.
+    -- BEFORE (DRAFT 5 decision 3): not published, exactly 54. PLANT: publish
+    -- without 'TypeDefs.signatureHandlerTypes'.
+    it "(KP8) C DRAFT 7 item 3c: keep-request and keep-result are published beside the floor; the floor stays 54, 56 bound" $ do
       h <- newH False
       let st = peerStore (hPeer h)
       kr <- Store.getAt st (relPath h "system/type/system/signature/keep-request")
       ks <- Store.getAt st (relPath h "system/type/system/signature/keep-result")
       ts <- Store.bindingsUnder st (relPath h "system/type/")
-      (isNothing kr, isNothing ks, length ts) `shouldBe` (True, True, 54)
+      (isJust kr, isJust ks, length TypeDefs.allTypes, length ts) `shouldBe` (True, True, 54, 56)
+    -- C DRAFT 6 (§1.5): an identity that hashes to signer whose key_type this peer
+    -- cannot verify -> 400 unsupported_key_type, before the bytes and before held.
+    -- This peer advertises key_types ["ed25519"] and verifies Ed25519 only.
+    -- BEFORE (DRAFT 5): signature_unverified.
+    it "(KP9) an unverifiable key_type (ml-dsa-65, slh-dsa-sha2-128s, ed448, an unknown) -> 400 unsupported_key_type, nothing bound; control ed25519 -> 200" $ do
+      h <- newH False
+      holdT h t
+      let kts = ["ml-dsa-65", "slh-dsa-sha2-128s", "ed448", "x-unknown"]
+          withKt kt =
+            let m = VMap [(VText "public_key", VBytes (idPublicKey signer)), (VText "key_type", VText kt)]
+                sg = setMember "signer" (Just (VBytes (entHash (makeEntity "system/peer" m)))) g
+             in (sg, m)
+      rs <- mapM (\kt -> let (sg, m) = withKt kt in keep h sg (Just m)) kts
+      pb <- boundAt h ptr
+      ok' <- keep h g (idMap signer)
+      (rs, pb, ok')
+        `shouldBe` ( replicate 4 (400, Just "unsupported_key_type", Nothing, Nothing)
+                   , Nothing
+                   , (200, Nothing, Just ptr, Just True)
+                   )
+    -- C DRAFT 6/7 §6 "Held is visible retention": T bound at a path, the binding
+    -- deleted, keep of a genuine signature over T -> 404 target_not_held, though T is
+    -- still in the content store (§6.3: removal leaves it there). Control: T bound at
+    -- a second path as well -> 200. PLANT: 'Store.held' reading the content store.
+    it "(KP10) held is visible retention: T bound then unbound -> 404 target_not_held while T is in the content store; control bound at a second path -> 200" $ do
+      h <- newH False
+      let a = "test/held-a/" <> hexOf (entHash t)
+          b = "test/held-b/" <> hexOf (entHash t)
+      bindAt h a t
+      unbindAt h a
+      inStore <- stored h (entHash t)
+      r1 <- keep h g (idMap signer)
+      bindAt h a t
+      bindAt h b t
+      unbindAt h a
+      r2 <- keep h g (idMap signer)
+      (inStore, r1, r2)
+        `shouldBe` (True, (404, Just "target_not_held", Nothing, Nothing), (200, Nothing, Just ptr, Just True))
+
+  -- ── TR ───────────────────────────────────────────────────────────────────
+  -- §6.3: "When `entity` is absent or null: removes the binding at the path. The
+  -- entity remains in the content store." An unbound path -> 404 not_found
+  -- (A-K41-1, the reference's reading). PLANT: the v0.8.0 400 unexpected_params.
+  describe "TR (§6.3): tree:put with entity absent or null removes the binding" $
+    it "(TR1) entity absent and entity null: 200 removed:true, unbound, T still in the content store; again on the unbound path -> 404 not_found" $ do
+      h <- newH False
+      let t = targetE "tr1"
+          rel = "test/remove/" <> hexOf (entHash t)
+          putParams prm = do
+            r <- callAs h (capFor h covering) [] "system/tree" "put" prm (Just (treeGetResource [relPath h rel] []))
+            pure (rStatus r, rCode r, rResult r >>= \e -> if entType e == "system/tree/put-result" then field e "removed" else Nothing)
+          run prm = do
+            bindAt h rel t
+            a <- putParams prm
+            bound <- boundAt h (relPath h rel)
+            inStore <- stored h (entHash t)
+            b <- putParams prm
+            pure (a, bound, inStore, b)
+      rs <- mapM run [makeEntity "primitive/any" (VMap []), makeEntity "primitive/any" (VMap [(VText "entity", VNull)])]
+      rs `shouldBe` replicate 2 ((200, Nothing, Just (VBool True)), Nothing, True, (404, Just "not_found", Nothing))

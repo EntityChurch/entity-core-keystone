@@ -58,6 +58,10 @@ type Store struct {
 	mu      sync.RWMutex
 	content map[string]Entity // hash-hex -> entity
 	tree    map[string]string // path -> hash-hex
+	// retained: content hashes held by an effect a specification declares (C DRAFT 6/7
+	// item 3c: "retained as an effect a specification declares (an extension's stored
+	// authority …)"). Here: the links of a chain a built-in handler stores for later.
+	retained map[string]bool
 
 	treeConsumers    []func(TreeEvent)
 	contentConsumers []func(ContentEvent)
@@ -68,6 +72,7 @@ func NewStore() *Store {
 	return &Store{
 		content: make(map[string]Entity),
 		tree:    make(map[string]string),
+		retained: make(map[string]bool),
 	}
 }
 
@@ -193,6 +198,36 @@ func (s *Store) Unbind(path string) {
 }
 
 // HashAt returns the hex content_hash bound at path, or "".
+// Retain records h as held by a declared effect (see Store.retained). No release: the
+// only retaining effect here is a stored chain, and nothing removes one.
+func (s *Store) Retain(h []byte) {
+	s.mu.Lock()
+	s.retained[hexOf(h)] = true
+	s.mu.Unlock()
+}
+
+// Held is C DRAFT 6/7's *held*: h is bound at some path in the tree, or retained by a
+// declared effect. Content-store presence alone is NOT held — "Content in the content
+// store for no declared reason is not held … keep never reads it."
+//
+// BEFORE (2026-10-25, DRAFT 5): keep read GetByHash, content-store presence, which DRAFT 6
+// removes because collection is implementation-defined (§6.3) and two peers split after a
+// delete.
+func (s *Store) Held(h []byte) bool {
+	k := hexOf(h)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.retained[k] {
+		return true
+	}
+	for _, v := range s.tree {
+		if v == k {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) HashAt(path string) string {
 	s.mu.RLock()
 	h := s.tree[path]

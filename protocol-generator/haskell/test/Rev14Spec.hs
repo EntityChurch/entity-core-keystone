@@ -15,8 +15,10 @@
 --   B4  the readers check @parent@: dispatch of a handler whose grant's parent is
 --       revoked or expired; a mint under an expired / revoked entry (no entry),
 --       capped at the entry's @expires_at@.
---   B5  register / configure persist each link, each link's verified signature and
---       each granter's / grantee's system/peer — and nothing else carried.
+--   B5  register / configure persist each link (retained), keep each link's verified
+--       signature through keep with its granter's identity (C DRAFT 7 item 3c,
+--       companion item 20) — and nothing else carried. BEFORE (DRAFT 5): each
+--       granter's / grantee's system/peer was stored as a separate step.
 --   B7  @revoke@'s resource is the marker path.
 --   B8  §6.3 reads a principal capability's resources in its GRANTER's frame.
 --   B9  @delegate@: @parent.grantee@ is the caller; the child is bounded by the
@@ -198,10 +200,12 @@ rebindOwnGrant h pattern grants = do
 declared :: H -> [(Text, [Value], Maybe [Value])]
 declared _ =
   [ ("system/tree", [], Just [grantOf ["system/tree"] ["get", "put"] ["/*/*"]])
-  , ("system/capability", [grantOf ["system/tree"] ["put"] ["system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"]], Nothing)
+  -- C DRAFT 7 item 3c: no built-in holds a grant over /*/system/signature/* (they
+  -- keep through keep). BEFORE (DRAFT 5): both scopes below carried it.
+  , ("system/capability", [grantOf ["system/tree"] ["put"] ["system/capability/policy/*", "system/capability/revocations/*"]], Nothing)
   , ( "system/handler"
     , [ grantEx ["system/tree"] ["put"] ["*"] ["system/*"]
-      , grantOf ["system/tree"] ["put"] ["system/handler/*", "system/type/*", "system/capability/grants/*", "/*/system/signature/*"]
+      , grantOf ["system/tree"] ["put"] ["system/handler/*", "system/type/*", "system/capability/grants/*"]
       ]
     , Nothing
     )
@@ -390,24 +394,30 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
         persisted h root leaf = do
           let st = peerStore (hPeer h)
           links <- mapM (Store.getByHash st . entHash) [root, leaf]
-          peers <- mapM (Store.getByHash st . idIdentityHash) [hOwner h, x, hClient h]
+          -- Companion item 20 (DRAFT 7): each link's signature is kept WITH ITS
+          -- GRANTER'S identity, and keep stores that identity; so the two granters
+          -- are persisted (the leaf grantee, who signs no link, is not asked for).
+          -- BEFORE (DRAFT 5): every granter AND grantee system/peer was stored.
+          peers <- mapM (Store.getByHash st . idIdentityHash) [hOwner h, x]
+          -- The links are retained (C DRAFT 6/7's declared retention), so held.
+          heldL <- mapM (Store.held st . entHash) [root, leaf]
           sigs <-
             mapM (\(who, t) -> getAt h ("/" <> idPeerId who <> "/system/signature/" <> hexOf (entHash t))) [(hOwner h, root), (x, leaf)]
           strayB <- Store.getByHash st (entHash stray)
           strayP <- Store.getByHash st (idIdentityHash y)
-          pure (map isJust links, map isJust peers, map isJust sigs, isJust strayB || isJust strayP)
-    it "[RED] register under a delegated token: both links, both signatures (bound) and the three peers persist; a stray carried signature does not" $ do
+          pure (map isJust links, map isJust peers, heldL, map isJust sigs, isJust strayB || isJust strayP)
+    it "[RED] register under a delegated token: both links (retained), both signatures (kept) and the two granters persist; a stray carried signature does not" $ do
       h <- newH False
       let (root, leaf, extra) = chain h
       registerUnder h (leaf, signEntity x leaf) (extra ++ [stray, idPeerEntity y]) "b5r" Nothing `shouldReturn` (200, Nothing)
-      persisted h root leaf `shouldReturn` ([True, True], [True, True, True], [True, True], False)
+      persisted h root leaf `shouldReturn` ([True, True], [True, True], [True, True], [True, True], False)
 
     it "[RED] configure under a delegated token persists the same" $ do
       h <- newH False
       let (root, leaf, extra) = chain h
       sc <$> callAs h (leaf, signEntity x leaf) (extra ++ [stray, idPeerEntity y]) "system/capability" "configure" (policyEntry (clientHex h) [] []) Nothing
         `shouldReturn` (200, Nothing)
-      persisted h root leaf `shouldReturn` ([True, True], [True, True, True], [True, True], False)
+      persisted h root leaf `shouldReturn` ([True, True], [True, True], [True, True], [True, True], False)
 
   -- ── B7 ────────────────────────────────────────────────────────────────────
   describe "B7 revoke's resource is the marker path" $ do

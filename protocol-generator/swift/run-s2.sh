@@ -28,6 +28,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 561 -> 564 (2026-10-26, post-0.8.3.30 C DRAFTs 6 and 7): SignatureKeepTests + three —
+# testKeepHeldIsVisibleRetention (held is a binding or a declared retention),
+# testKeepUnverifiableKeyTypeIsUnsupportedKeyType (ml-dsa-65, slh-dsa-sha2-128s, ed448, unknown →
+# 400 unsupported_key_type), testTreePutWithoutEntityRemovesTheBinding (§6.3 removal, refused since
+# v0.8.0). testKeepTypesAreNotPublishedAndTheFloorStays54 inverted in place (A-K40-8: published,
+# 56 bound). Plants (held reads the content store; removal refused; step c answers
+# signature_unverified) reddened exactly those three.
 # RAISED 558 -> 561 (2026-10-25, M1 DRAFT 5 agreement): SignatureKeepTests + three —
 # testKeepTypesAreNotPublishedAndTheFloorStays54 (decision 3), testPointerComparesNoTypeField
 # (decision 1), testKeepShapelessSignatureIsInvalidParams (decision 2).
@@ -334,7 +341,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-561}"
+FLOOR="${SWIFT_TEST_FLOOR:-564}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

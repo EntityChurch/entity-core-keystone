@@ -742,8 +742,18 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !casOK {
 		return errOutcome(409, "hash_mismatch", path)
 	}
-	if !hasEntity {
-		return errOutcome(400, "unexpected_params", "put: missing entity")
+	// §6.3: "When `entity` is absent or null: removes the binding at the path. The entity
+	// remains in the content store." The result shape and an unbound path are not stated in
+	// core; this follows the reference (404 not_found; system/tree/put-result {removed: true})
+	// and is logged (SPEC-AMBIGUITY-LOG, A-K41-1).
+	// BEFORE (v0.8.0 → 2026-10-26): 400 unexpected_params "put: missing entity" — every
+	// removal refused. Nothing measured it until go's DRAFT 6 held row asserted on a delete.
+	if !hasEntity || rawEntity.Kind == cbor.KindNull {
+		if current == "" {
+			return errOutcome(404, "not_found", path)
+		}
+		p.store.Unbind(path)
+		return okOutcome(mustEntity("system/tree/put-result", cbor.NewMap(cbor.Entry("removed", cbor.Bool(true)))))
 	}
 	entity, refusal, admitted := admitPut(rawEntity)
 	if !admitted {
@@ -1133,7 +1143,7 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	entry := mustEntity("system/capability/policy-entry", cbor.NewMap(pairs...))
 	path := "/" + p.localPeer + "/system/capability/policy/" + pp
 	plan, ok := p.chainPersistPlan(ctx)
-	if !ok || !p.ownPut(ctx, path) || !p.ownPutAll(ctx, plan.slots()) {
+	if !ok || !p.ownPut(ctx, path) {
 		return errOutcome(403, "permission_denied", "configure: outside the capability handler's own grant")
 	}
 	plan.apply(p)
@@ -1251,8 +1261,9 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	// FIRST, so a refusal writes nothing (B1). The presented chain is persisted with it
 	// (B5).
 	plan, planOK := p.chainPersistPlan(ctx)
-	writes := []string{abs(pattern), abs(interfaceRel), abs("system/capability/grants/" + pattern),
-		abs("system/signature/" + hexOf(token.Hash))}
+	// The grant's signature is NOT in this write set: it is kept through keepVerified once
+	// the grant is bound (C DRAFT 7 item 3c — the peer's own handlers keep through keep).
+	writes := []string{abs(pattern), abs(interfaceRel), abs("system/capability/grants/" + pattern)}
 	if types, ok := req.Field("types"); ok && types.Kind == cbor.KindMap {
 		for _, kv := range types.Map {
 			if kv.Key.Kind == cbor.KindText {
@@ -1260,7 +1271,7 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 			}
 		}
 	}
-	if !planOK || !p.ownPutAll(ctx, writes) || !p.ownPutAll(ctx, plan.slots()) {
+	if !planOK || !p.ownPutAll(ctx, writes) {
 		return errOutcome(403, "permission_denied", "register: outside the handlers handler's own grant")
 	}
 
@@ -1304,7 +1315,9 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	// names (B5) persisted first, so the grant's parent resolves the moment it binds.
 	plan.apply(p)
 	p.store.Bind(abs("system/capability/grants/"+pattern), token)
-	p.store.Bind(abs("system/signature/"+hexOf(token.Hash)), sig)
+	if kr, ok := keepRequestOf(sig, p.identity.PeerEntity()); ok {
+		p.keepVerified(kr) // BEFORE (DRAFT 5): bound directly at the pointer under the handler's grant
+	}
 
 	// (5) handler interface entity (discovery index).
 	p.store.Bind(abs(interfaceRel), mustEntity("system/handler/interface", cbor.NewMap(
