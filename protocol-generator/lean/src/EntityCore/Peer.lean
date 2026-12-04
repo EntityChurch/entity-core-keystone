@@ -783,6 +783,9 @@ structure DispatchCtx where
   /-- The caller's verified capability; `none` on an internal/bootstrap call. -/
   callerCap : Option Entity
   pattern : String
+  /-- The request's `included` bundle — where a signature's `signer` may be resolved
+  when a `tree:put` binds at a §3.5 signature slot (S-10). Empty on an internal call. -/
+  included : List (ByteArray × Entity) := []
 
 /-- §6.3's `serve_bound` (0.8.3.2): the CEILING of §6.8 row 1 — how far a caller may
 DIRECT this handler. The handler entity's `max_scope` when declared, otherwise the
@@ -1052,8 +1055,15 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       else match entity with
            | some raw => match admitPut raw with
              | .error refusal => pure refusal
-             | .ok e => do EntityCore.Store.bind peer.store path e
-                           pure (ok (make "system/hash" (.bytes e.hash)))
+             -- post-0.8.3.25 rev 4, S-10: at a §3.5 signature slot the store binds only a
+             -- signature that verifies for that slot's signer and target, and never
+             -- displaces a verified one. The refusal is 403 permission_denied (arch).
+             | .ok e => do
+               if ← EntityCore.Store.bindChecked peer.store path e (ctx.included.map (·.2)) then
+                 pure (ok (make "system/hash" (.bytes e.hash)))
+               else
+                 pure (err 403 "permission_denied"
+                   (some "tree: a signature slot binds only a signature that verifies for its signer and target, and never displaces a verified one"))
            | none => pure (err 400 "unexpected_params" (some "put: missing entity"))
   | _ => pure (err 400 "ambiguous_resource" (some "tree: more than one effective target"))
 
@@ -1478,8 +1488,12 @@ def ingestSignatures (peer : Peer) (env : Envelope) : IO Unit := do
             EntityCore.Store.putEntity peer.store signerPeer
             -- §7.4 peer_id_of: a signer whose key_type has no peer_id is NOT bound.
             match bytesField e "target", EntityCore.Identity.peerIdOf signerPeer with
-            | some target, some pid =>
-                EntityCore.Store.bind peer.store ("/" ++ pid ++ "/system/signature/" ++ hex target) e
+            -- S-10 (post-0.8.3.25 rev 4): the bind verifies first (at the store's
+            -- one choke point); a junk signature is skipped, and never displaces a
+            -- verified one.
+            | some target, some pid => do
+                let _ ← EntityCore.Store.bindChecked peer.store
+                  ("/" ++ pid ++ "/system/signature/" ++ hex target) e [signerPeer]
             | _, _ => pure ()
         | none => pure ()
       | none => pure ()
@@ -1899,7 +1913,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               -- rather than recomputed (0.8.2.23).
               | some ownGrant => match stripLocal peer pattern with
                | "system/tree" =>
-                 treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern }
+                 treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern, included := env.included }
                | "system/capability" => capabilityHandler peer exec callerCap env.included caseB
                | "system/handler" => handlersHandler peer exec
                | "system/type" => typesHandler peer exec

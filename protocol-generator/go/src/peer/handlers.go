@@ -653,7 +653,20 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !admitted {
 		return refusal
 	}
-	p.store.Bind(path, entity)
+	// S-10: a signature slot binds only a signature that verifies there (the check is
+	// Store.bindWhen's). The signer it names is resolved from the content store, so the
+	// signer's system/peer carried in this request's `included` is stored first —
+	// exactly the one entity the statement names, as envelope ingest does.
+	if entity.Type == "system/signature" {
+		if sh, ok := entity.Bytes("signer"); ok {
+			if sp, ok := ctx.included.Get(sh); ok && sp.Type == "system/peer" {
+				p.store.PutEntity(sp)
+			}
+		}
+	}
+	if !p.store.Bind(path, entity) {
+		return errOutcome(403, "permission_denied", "tree: a signature slot binds only a signature that verifies there, and never displaces a verified one (S-10)")
+	}
 	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
 }
 

@@ -121,7 +121,12 @@ run() {
 #         pattern under system/capability/{revocations,withdrawals}/ is 403
 #         permission_denied and the marker / withdrawal survives (both red first:
 #         unregister answered 200, unbound the marker, the revoked chain served 200).
-FLOOR="${HS_TEST_FLOOR:-581}"
+#   594 = 2026-10-07, post-0.8.3.25 rev 4 S-10 (verify-before-bind at the store's one
+#         bind, Store.bindWhenQuota), +13 SignatureSlotSpec examples (8 red first:
+#         tree put x6, ingest, Store.bind; 2 guards; 3 pure verdict rows);
+#         re-pointed, not added: GrantDispatchSpec (6d) (its forged-over-genuine
+#         bind is now refused, so it asserts the refusal both ways).
+FLOOR="${HS_TEST_FLOOR:-594}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

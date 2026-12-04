@@ -28,6 +28,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 298 -> 306 (2026-10-07): SignatureSlotTests 8 — post-0.8.3.25 rev 4 S-10, verify-before-bind
+# at the one choke point (Store.bind): junk -> genuine -> junk through tree:put (403 permission_denied)
+# and through envelope ingest, the slot keyed by SIGNER (another signer's slot, the local slot),
+# algorithm = key_type, target mismatch, non-signature at a slot, every local signature binding
+# verifying at its slot (the F-1 gate), and unregister removing only its own grant signature.
+# Red first: 6 of 8, 20 failures. GrantDispatchTests rows 6d/6e/6f now plant via the internal
+# test seam (Store.bind refuses them) and also assert the refusal.
 # RAISED 296 -> 298 (2026-10-07): RevocationRev4Tests +2 — two defects found in go, both present
 # here. testUnregisterCannotUnbindGrowOnly: system/handler unregister refuses a pattern under the
 # grow-only revocations/ or withdrawals/ (403 permission_denied, entry intact; RED: 200 and both
@@ -115,7 +122,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-298}"
+FLOOR="${SWIFT_TEST_FLOOR:-306}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

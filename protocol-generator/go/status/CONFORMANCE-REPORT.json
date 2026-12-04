@@ -1,14 +1,14 @@
 {
   "peer_addr": "127.0.0.1:7778",
   "peer_id": "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg",
-  "timestamp": "2026-10-07T12:29:42Z",
+  "timestamp": "2026-10-07T12:46:45Z",
   "summary": {
     "total": 798,
     "passed": 347,
     "warned": 336,
     "failed": 0,
     "skipped": 115,
-    "elapsed_ms": 2025,
+    "elapsed_ms": 2079,
     "self_checks": 4
   },
   "checks": [
@@ -328,7 +328,7 @@
       "severity": "PASS",
       "message": "undefined op → 403 under a non-covering grant, 501 under the wildcard cap (contrast) — 501 is post-check_permission (CQ-30); scoped control get=200/\"\"",
       "spec_ref": "V7 §6.2 / §6.7 (CQ-30, 0.8.2.30)",
-      "elapsed_ms": 0
+      "elapsed_ms": 1
     },
     {
       "category": "encoding",
@@ -1304,7 +1304,7 @@
       "severity": "WARN",
       "message": "system/compute/group-by-args absent — outside V7 v7.72 §9.5 Core Type Floor — matched-if-present under --profile core, not-a-FAIL-if-absent",
       "spec_ref": "Types §11.2",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "type_system",
@@ -4454,7 +4454,7 @@
       "category": "handlers",
       "name": "core_register_grant_signature_at_invariant_path",
       "severity": "PASS",
-      "message": "grant signature at system/signature/00e8f5f7f4f0d2f69b60a48af7fdb21e65c7526bfa90c83688080f389ab0838797 targets grant.content_hash",
+      "message": "grant signature at system/signature/00ba1a0730cc1e8f72607eab7f3bddd21dd55ffa31a7733516cdb5d78c0db12fce targets grant.content_hash",
       "spec_ref": "V7 §3.5, v7.74 v0.4 §3.4; PROPOSAL v7.74 §10.1 step 4",
       "elapsed_ms": 0
     },
@@ -4470,7 +4470,7 @@
       "category": "handlers",
       "name": "core_register_unregister_signature_removed",
       "severity": "PASS",
-      "message": "signature at system/signature/00e8f5f7f4f0d2f69b60a48af7fdb21e65c7526bfa90c83688080f389ab0838797 removed by unregister",
+      "message": "signature at system/signature/00ba1a0730cc1e8f72607eab7f3bddd21dd55ffa31a7733516cdb5d78c0db12fce removed by unregister",
       "spec_ref": "v7.74 v0.4 §3.4 writer/unregister symmetry; PROPOSAL v7.74 §10.1 unregister teardown",
       "elapsed_ms": 0
     },
@@ -4518,7 +4518,7 @@
       "category": "capability",
       "name": "request_returns_grant",
       "severity": "PASS",
-      "message": "issued token ecf-sha256:827beed98341b23cb8937384466f94c1ecbe086283c7f90e99c32f5c4dee38db",
+      "message": "issued token ecf-sha256:ac7fbf11fe1fd24ee2be9c8958c7b39eb0e7c97e434599b6f0d9bb8cebda4f06",
       "spec_ref": "V7 §6.2 request → system/capability/grant",
       "elapsed_ms": 0
     },
@@ -4574,7 +4574,7 @@
       "category": "capability",
       "name": "configure_writes_policy_entry",
       "severity": "PASS",
-      "message": "configure wrote policy-entry at system/capability/policy/0042fd903a69df7525d4931c397e8e32478e884526429b2f2da004528b835aea3b",
+      "message": "configure wrote policy-entry at system/capability/policy/000937778cb14fa52541a1120ad1b36aee86a7f80f0a7d8bb963ae6fbf92cfea06",
       "spec_ref": "V7 v7.62 §6.2 §4 + closeout F8 — configure → entry bound at system/capability/policy/{peer_pattern}; fallback segment is literal \"default\" (renamed from \"*\")",
       "elapsed_ms": 0
     },
@@ -4590,7 +4590,7 @@
       "category": "capability",
       "name": "revoke_happy_path_writes_marker",
       "severity": "PASS",
-      "message": "revoke wrote marker at system/capability/revocations/00827beed98341b23cb8937384466f94c1ecbe086283c7f90e99c32f5c4dee38db with revoked_at=1791376182508",
+      "message": "revoke wrote marker at system/capability/revocations/00ac7fbf11fe1fd24ee2be9c8958c7b39eb0e7c97e434599b6f0d9bb8cebda4f06 with revoked_at=1791377205408",
       "spec_ref": "V7 v7.62 §5 + §6 — revoke writes marker at system/capability/revocations/{cap_hash_hex} with handler-set revoked_at",
       "elapsed_ms": 0
     },
@@ -4630,7 +4630,7 @@
       "category": "capability",
       "name": "request_mint_temporal_ceiling",
       "severity": "PASS",
-      "message": "over-long request clamped to the caller cap exactly (expires_at=1791379782509) and returned 200 — CAP-5",
+      "message": "over-long request clamped to the caller cap exactly (expires_at=1791380805410) and returned 200 — CAP-5",
       "spec_ref": "V7 §6.2/§5.6 CAP-5 (0.8.1) — request over-long ttl_ms mints a CLAMPED token: 200 AND expires_at == MIN_DEFINED exactly (not a 403, not a `\u003c=` check)",
       "elapsed_ms": 0
     },
@@ -5088,7 +5088,7 @@
       "severity": "PASS",
       "message": "PUT→GET round-trip byte-identical (V7 v7.72 §9.5a CORE-TREE-PUT-1)",
       "spec_ref": "V7 v7.72 §9.5a (CORE-TREE-PUT-1)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "tree_operations",
@@ -5536,7 +5536,7 @@
       "severity": "PASS",
       "message": "admitted caller, unimplemented op: got the same answer (501/\"unsupported_operation\") whether the path exists or not — 501 is emitted before path resolution",
       "spec_ref": "V7 §6.5/§6.2 (0.8.3.17 Level-2 property + 0.8.2.30) — the 501 of the three observable answers: a caller ADMITTED for a handler+op the handler does not implement gets 501, emitted after check_permission and before path resolution, so it is the SAME whether the path exists or not. The permission_denied third answer is not wire-reachable (every handler is seeded a grant, §6.9)",
-      "elapsed_ms": 1
+      "elapsed_ms": 0
     },
     {
       "category": "multisig",
@@ -5680,7 +5680,7 @@
       "severity": "PASS",
       "message": "reference peer 127.0.0.1:7779 ready as B-role (core slice)",
       "spec_ref": "harness precondition (not a spec vector) — the reference peer completed its connectivity checks and is usable as the handshake half",
-      "elapsed_ms": 7
+      "elapsed_ms": 8
     },
     {
       "category": "origination",
@@ -5688,7 +5688,7 @@
       "severity": "PASS",
       "message": "dispatch-outbound reentry round-tripped (validator-as-B served 1 inbound echo on the same connection)",
       "spec_ref": "GUIDE-CONFORMANCE §7a.1 + §7a.2a; PROPOSAL v7.74 §10.2",
-      "elapsed_ms": 0
+      "elapsed_ms": 1
     },
     {
       "category": "origination",
@@ -5718,7 +5718,7 @@
       "category": "concurrency",
       "name": "t1_1_concurrent_demux",
       "severity": "PASS",
-      "message": "N=16 concurrent gets all returned + demuxed correctly; sequential baseline 3.849364ms \u003c 50ms floor, parallel-speedup signal suppressed (peer too fast for noise-free measurement)",
+      "message": "N=16 concurrent gets all returned + demuxed correctly; sequential baseline 3.971903ms \u003c 50ms floor, parallel-speedup signal suppressed (peer too fast for noise-free measurement)",
       "spec_ref": "V7 §6.11(a)(b) — multiplexed reader + per-id demux on one connection",
       "elapsed_ms": 9
     },
@@ -5728,13 +5728,13 @@
       "severity": "PASS",
       "message": "M=8 concurrent reentrant dispatch-outbound calls all round-tripped; validator-as-B served 8 inbound echos (exactly-one per dispatch under concurrency)",
       "spec_ref": "V7 §6.11 + §7a.2a — concurrent reentrant dispatch (--validate-gated)",
-      "elapsed_ms": 1
+      "elapsed_ms": 2
     },
     {
       "category": "concurrency",
       "name": "t1_3_no_head_of_line",
       "severity": "PASS",
-      "message": "fast.get latency p50 stable under contention: solo=227.466µs → while-slow=258.825µs (ratio 1.14 ≤ 4.0x)",
+      "message": "fast.get latency p50 stable under contention: solo=273.839µs → while-slow=279.22µs (ratio 1.02 ≤ 4.0x)",
       "spec_ref": "V7 §6.11(a) — fast not gated behind slow on one connection",
       "elapsed_ms": 11
     },
@@ -5744,15 +5744,15 @@
       "severity": "PASS",
       "message": "RT-13b Part A: 64 concurrent distinct 16 KB responses over 3 windows all framed cleanly, demuxed by request_id, and were byte-identical — no frame-write splice detected. Best-effort detection; the RT-13b verdict is gated on each peer's Part-B atomicity attestation (keystone §8.4 vacuous-green guard).",
       "spec_ref": "V7 §6.11 a′ / RT-13b Part A — bytes of distinct response frames MUST NOT interleave on one connection under concurrent outbound (best-effort detection; verdict gated on each peer's Part-B attestation)",
-      "elapsed_ms": 47
+      "elapsed_ms": 50
     },
     {
       "category": "concurrency",
       "name": "t2_1_sustained_load",
       "severity": "PASS",
-      "message": "C=16 × K=10000 sustained load: zero drops; p50 stable across windows (first=1.209196ms, last=1.170293ms, ratio 0.97 ≤ 4.0x)",
+      "message": "C=16 × K=10000 sustained load: zero drops; p50 stable across windows (first=1.266542ms, last=1.305145ms, ratio 1.03 ≤ 4.0x)",
       "spec_ref": "V7 §6.11 robustness — no drops, no latency runaway under sustained C×K load",
-      "elapsed_ms": 885
+      "elapsed_ms": 873
     },
     {
       "category": "concurrency",
@@ -5760,7 +5760,7 @@
       "severity": "PASS",
       "message": "100 connect → handshake → 1 req → close cycles all succeeded (cycle 100 worked as well as cycle 1 — no observable per-connection resource leak)",
       "spec_ref": "V7 §6.11 robustness — accept loop + per-conn lifecycle across N cycles",
-      "elapsed_ms": 741
+      "elapsed_ms": 789
     },
     {
       "category": "resource_bounds",
@@ -5768,7 +5768,7 @@
       "severity": "PASS",
       "message": "declared_max_payload=16777216 → wrote 16778240-byte length prefix; 413 payload_too_large frame returned (spec-preferred: coded frame + close); reconnect + tree.get succeeded (keeps serving)",
       "spec_ref": "V7 §4.10(a) (v7.75 §9.1 floor MUST) — oversize inbound → 413 payload_too_large + keeps serving",
-      "elapsed_ms": 7
+      "elapsed_ms": 9
     },
     {
       "category": "resource_bounds",
@@ -5776,7 +5776,7 @@
       "severity": "PASS",
       "message": "declared_max_chain_depth=64 → sent 65-deep chain → 400 chain_depth_exceeded; tree.get on the same connection still succeeded (keeps serving)",
       "spec_ref": "V7 §4.10(b) (v7.75 §9.1 floor MUST) — cap chain over max depth → 400 chain_depth_exceeded + keeps serving",
-      "elapsed_ms": 10
+      "elapsed_ms": 13
     },
     {
       "category": "resource_bounds",
@@ -5784,7 +5784,7 @@
       "severity": "WARN",
       "message": "admitted all 256 connections without refusal and kept serving — no self-imposed bound, so admission is delegated externally (systemd / proxy / OS fd limit) or absent; §4.10(c) is a SHOULD, so this is not gated",
       "spec_ref": "V7 §4.10(c) SHOULD (v7.75) — admission bound; clean refusal or external-delegation Warn",
-      "elapsed_ms": 293
+      "elapsed_ms": 302
     },
     {
       "category": "resource_effective",
@@ -5910,7 +5910,7 @@
       "category": "universal_address_space",
       "name": "local_peer_relative_equals_absolute",
       "severity": "PASS",
-      "message": "peer-relative \"system/validate/uas/local-relative-1\" ≡ absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-relative-1\" (same entity, hash=ecf-sha256:581b60e15b23a0fcefb17b489e5a58edfb48a159bc7c2a37bcb013045e299b88)",
+      "message": "peer-relative \"system/validate/uas/local-relative-1\" ≡ absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-relative-1\" (same entity, hash=ecf-sha256:1773a51a9f3b1e5cef824d007e7b6ba96170020d13d414914ce89fe3fbf816b3)",
       "spec_ref": "V7 §1.4 — peer-relative `foo` ≡ absolute `/{localPeerID}/foo` (canonicalization is bidirectional round-trip)",
       "elapsed_ms": 0
     },
@@ -5918,7 +5918,7 @@
       "category": "universal_address_space",
       "name": "local_absolute_equals_peer_relative",
       "severity": "PASS",
-      "message": "absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-absolute-1\" ≡ peer-relative \"system/validate/uas/local-absolute-1\" (same entity, hash=ecf-sha256:798720c4ba193eb3a4610db21d5ad44de9c375200fd399db367b8d56ac51d567)",
+      "message": "absolute \"/2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg/system/validate/uas/local-absolute-1\" ≡ peer-relative \"system/validate/uas/local-absolute-1\" (same entity, hash=ecf-sha256:89c53b1eecff7e4d0d596fed3ceb29e88881fd29718b1a8305169a68e65d730c)",
       "spec_ref": "V7 §1.4 — absolute `/{localPeerID}/foo` ≡ peer-relative `foo` (inverse round-trip)",
       "elapsed_ms": 0
     },
@@ -5926,7 +5926,7 @@
       "category": "universal_address_space",
       "name": "foreign_namespace_publish_lands_at_absolute_path",
       "severity": "PASS",
-      "message": "foreign \"/1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z/system/validate/uas/probe-1\" binding round-trips (hash=ecf-sha256:1e04c0a402060cc022eedeac7128514e94737a292d3e73117f190b8d242aad3e, 61 bytes)",
+      "message": "foreign \"/1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z/system/validate/uas/probe-1\" binding round-trips (hash=ecf-sha256:0f7aedcad915d923e10e33b478659739ae3fc73db324422cc27b8816219ee7e6, 61 bytes)",
       "spec_ref": "V7 §1.4 — `tree:put` with Resource.Targets[0]=`/{otherID}/foo` to `entity://localPeer/system/tree` lands a binding at that absolute path (universal address space slot is addressable)",
       "elapsed_ms": 0
     },
@@ -6038,7 +6038,7 @@
       "category": "peer_canonicalization",
       "name": "peer_canon_2_sha256_form_is_not_a_peer_id",
       "severity": "PASS",
-      "message": "0.8.3.21: the SHA-256 form (2KPhGi8YdnggT1LVMJiv6aH1AKQKCtuE3V7DvYTRnvvC5Y) of an Ed25519 key is not a peer-id; its canonical form (2KKQxEDi8z9pkXiifzA3WHe95ndFL2gmwb6f7ianoQZEnU) is — one form per key_type",
+      "message": "0.8.3.21: the SHA-256 form (2KcVGQnwRqU1xC7mBUw3W25xkibYq6z4wCjPt4nw9c1KoR) of an Ed25519 key is not a peer-id; its canonical form (2K7jFgBc4FctZPtEsw1P9SpkzyKwUt4fet2GW4PX6KGUFT) is — one form per key_type",
       "spec_ref": "ENTITY-CORE-PROTOCOL §1.5/§3.6 (0.8.3.21: the SHA-256 form of an Ed25519 key is NOT a peer-id — the former PEER-CANON-2 canonicalize-on-storage vector INVERTED, per the 0.8.3.21 withdrawal of the decode-and-canonicalize carve-out)",
       "elapsed_ms": 0
     },
@@ -6054,7 +6054,7 @@
       "category": "peer_canonicalization",
       "name": "peer_pattern_2_lazy_canon_mint",
       "severity": "PASS",
-      "message": "PEER-PATTERN-2: Base58 peer_pattern (2KFmg9QuASYVXHYrQfkC1HQfGWRqkf7cadMpnBJCo1seMM) accepted in pending-canonicalization state for unknown peer per v7.65 §3.6 rule 3",
+      "message": "PEER-PATTERN-2: Base58 peer_pattern (2KBAbeKqr4dyF8B4hysBcy6eunrJhXQC4UetgCvR2nBt7X) accepted in pending-canonicalization state for unknown peer per v7.65 §3.6 rule 3",
       "spec_ref": "V7 §3.6 (PEER-PATTERN-2: a CANONICAL Base58 peer-id peer_pattern for an unknown peer is accepted at mint; 0.8.3.21 withdrew the v7.65 rule-3 'lazy-canonicalization / pending-canonicalization' framing — one form per key_type, nothing to canonicalize later)",
       "elapsed_ms": 0
     },
@@ -6078,7 +6078,7 @@
       "category": "peer_canonicalization",
       "name": "composition_1_interleaved_chain",
       "severity": "PASS",
-      "message": "COMPOSITION-1: v7.64-shape (hash=00f7b07909…) and v7.65-shape (hash=00fee5bec9…) entities both valid; envelope interleave validates per v7.65 §2.4",
+      "message": "COMPOSITION-1: v7.64-shape (hash=00b761fabb…) and v7.65-shape (hash=0072c12cc0…) entities both valid; envelope interleave validates per v7.65 §2.4",
       "spec_ref": "V7 §1.3 v7.65 §2.4 (COMPOSITION-1: cap chain interleaving v7.64-shape and v7.65-shape system/peer entities — both shapes verify against their referenced content_hash)",
       "elapsed_ms": 0
     },

@@ -701,7 +701,7 @@ let is_pattern_path (target : string) : bool = String.contains target '*'
    request" is useless advice about an operation this handler does not implement.
    [entity-system-conformance] measured the same defect independently (X9/F52) and
    names [elixir] and [haskell] as carrying the same shape. *)
-let tree_handler (t : t) ~(caller_cap : Model.entity option) ~(pattern : string)
+let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(pattern : string)
     (exec : Model.entity) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   (* §3.3's ladder runs on the EFFECTIVE list (0.8.2.20), never on
@@ -808,9 +808,21 @@ let tree_handler (t : t) ~(caller_cap : Model.entity option) ~(pattern : string)
               | Some raw -> (
                   match admit_put raw with
                   | Error refusal -> refusal
-                  | Ok e ->
-                      Store.bind t.store ~path e;
-                      ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash)))
+                  | Ok e -> (
+                      (* S-10 (post-0.8.3.25 rev 4): a signature slot binds only a
+                         signature that verifies for the slot's signer and target, and a
+                         verified binding is never displaced -- decided at the store's one
+                         choke point, with the envelope's [included] offered for signer
+                         resolution. A refused bind answers 403 permission_denied. *)
+                      let resolve h = List.assoc_opt h included in
+                      match Store.bind_checked t.store ~resolve ~path e with
+                      | Ok () -> ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))
+                      | Error `Unverified ->
+                          err 403 "permission_denied"
+                            ~message:"tree: a signature slot binds only a signature that verifies for its signer and target"
+                      | Error `Slot_taken ->
+                          err 403 "permission_denied"
+                            ~message:"tree: the signature slot already holds a verified signature"))
               | None -> err 400 "unexpected_params" ~message:"put: missing entity")
   | other -> err 501 "unsupported_operation" ~message:("tree: " ^ other)
 
@@ -1055,7 +1067,8 @@ let capability_handler (t : t) ?(included = []) ?(case_b = false) (exec : Model.
                 ~limit:case_b_quota_per_revoker ~path entity
             with
             | `Bound | `Present -> ok Wire.empty_params
-            | `Over_limit -> err 429 "rate_limited" ~message:"revoke: the per-revoker case-(b) quota is exhausted"))
+            | `Over_limit -> err 429 "rate_limited" ~message:"revoke: the per-revoker case-(b) quota is exhausted"
+            | `Refused _ -> err 403 "permission_denied" ~message:"revoke: refused at the store"))
   | "configure" -> (
       let configure_entry pp =
         match params with
@@ -1786,7 +1799,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              distinction is not observable here, but the argument
                              is named for the owner because that is what the
                              parameter means. *)
-                          | "system/tree" -> tree_handler t ~caller_cap ~pattern exec
+                          | "system/tree" -> tree_handler t ~included:env.Model.included ~caller_cap ~pattern exec
                           | "system/capability" -> capability_handler t ~included:env.Model.included ~case_b exec ~caller_cap
                           | "system/handler" -> handlers_handler t exec
                           | "system/type" -> types_handler t exec

@@ -371,6 +371,8 @@ func (p *Peer) ingestSignatures(env Envelope) {
 		p.store.PutEntity(signerPeer)
 		target, tok := e.Bytes("target")
 		// peer_id_of (§7.4): a signer whose key_type has no peer_id is not bound.
+		// S-10: Bind verifies at the slot first and refuses junk, and never displaces
+		// a verified binding — a refused ingest is silent (the request goes on).
 		if pid, pok := peerIDOf(signerPeer); tok && pok {
 			p.store.Bind("/"+pid+"/system/signature/"+hexOf(target), e)
 		}

@@ -14,6 +14,7 @@
   are canonical absolute "/{peer_id}/rest" (§1.4); the peer canonicalizes first.
 -/
 import EntityCore.Model
+import EntityCore.Identity
 import Std.Sync.Mutex
 import Std.Data.HashMap
 
@@ -80,47 +81,128 @@ def getByHash (s : Store) (h : ByteArray) : IO (Option Entity) :=
 
 -- ── entity tree (location index) ─────────────────────────────────────────────
 
-/-- §6.10 Bind step: Store then Bind; fires a tree event when the binding changes. -/
-def bind (s : Store) (path : String) (e : Entity) : IO Unit := do
-  putEntity s e
-  let toFire ← s.mutex.atomically (modifyGet fun d =>
-    let previous := d.tree.get? path
-    let changed := match previous with | none => true | some h => !(baEq h e.hash)
-    let d' := { d with tree := d.tree.insert path e.hash }
-    if changed then
-      let ev : TreeChangeEvent :=
-        { eventType := deriveEventType previous (some e.hash), path,
-          newHash := some e.hash, previousHash := previous }
-      (d.treeConsumers.map (fun f => f ev), d')
-    else ([], d'))
-  for act in toFire do act
+-- ── §3.5 signature slots (post-0.8.3.25 rev 4, S-10) ─────────────────────────
 
-/-- Bind `path → e` only if nothing is bound at `path`, and report whether it bound.
-The absence check, the Store step and the Bind step are ONE `modifyGet` under the store
-mutex, so two concurrent callers cannot both pass the check — the grow-only revocation
-set (S-7) needs exactly that (a separate check-then-`bind` lets two racing revokes each
-overwrite the other's marker). When it binds, the events are `bind`'s: a content event
-when the entity is new, then a `created` tree event. -/
-def bindIfAbsent (s : Store) (path : String) (e : Entity) : IO Bool := do
+/-- A §3.5 invariant-pointer signature slot `/{signer_peer_id}/system/signature/{hex(target)}`
+→ `(signer_peer_id, lowercase hex target)`. Any other path — a deeper one, a non-hex or
+odd-length last segment — is not a slot (go's `capability.SignatureSlot` reading). -/
+def signatureSlot (path : String) : Option (String × String) :=
+  if !path.startsWith "/" then none
+  else match (path.drop 1).toString.splitOn "/" with
+    | [signer, "system", "signature", hx] =>
+        let isHex (c : Char) : Bool :=
+          c.isDigit || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+        if signer != "" && hx != "" && hx.length % 2 == 0 && hx.all isHex
+        then some (signer, hx.toLower) else none
+    | _ => none
+
+/-- S-10's test, for ONE slot: `sig` is a `system/signature` over the slot's target whose
+`signer` resolves (via `lookup`, by content hash) to a `system/peer` DERIVING the slot's
+peer_id (§7.4 `peer_id_of`), whose `algorithm`, when present, is that peer's `key_type`,
+and whose signature verifies against that key. `some signer` when it does. -/
+def verifiesAtSlot (lookup : ByteArray → Option Entity) (sig : Entity)
+    (signerPid hexTarget : String) : Option Entity :=
+  if sig.typ != "system/signature" then none
+  else match bytesField sig "target", bytesField sig "signer" with
+    | some t, some sh =>
+      if hex t != hexTarget then none
+      else match lookup sh with
+        | some sp =>
+          let algOk := match field sig "algorithm" with
+            | none => true
+            | some (.text a) => some a == textField sp "key_type"
+            | some _ => false
+          if sp.typ == "system/peer" && baEq sp.hash sh
+              && EntityCore.Identity.peerIdOf sp == some signerPid && algOk
+              && EntityCore.Identity.verifySignature sig sp
+          then some sp else none
+        | none => none
+    | _, _ => none
+
+/-- The S-10 admission decision, read under the store mutex. `none` = refused;
+`some none` = admitted, not a slot (or the same hash re-bound); `some (some signer)` =
+admitted at a slot, and `signer` (the `system/peer` it verified against) is stored with
+it, so a later write can still see that the bound signature verifies. -/
+def admitAtPath (d : Data) (extra : List Entity) (path : String) (e : Entity) : Option (Option Entity) :=
+  match signatureSlot path with
+  | none => some none
+  | some (pid, hx) =>
+    let lookup (h : ByteArray) : Option Entity :=
+      (d.content.get? (hex h)).orElse (fun _ => extra.find? (fun x => baEq x.hash h))
+    let current := d.tree.get? path
+    match current with
+    | some cur =>
+      if baEq cur e.hash then some none
+      else
+        -- a verified binding is never displaced; an unverified one is reclaimed
+        let curVerifies := match d.content.get? (hex cur) with
+          | some c => (verifiesAtSlot lookup c pid hx).isSome
+          | none => false
+        if curVerifies then none
+        else (verifiesAtSlot lookup e pid hx).map some
+    | none => (verifiesAtSlot lookup e pid hx).map some
+
+/-- THE ONE BIND (§6.10 Store then Bind), and S-10's choke point: every `bind` and
+`bindIfAbsent` passes through here. At a §3.5 signature slot it binds only a signature
+that verifies for that slot's signer and target, reclaims a slot whose bound signature
+does not verify, and never displaces one that does (post-0.8.3.25 rev 4, S-10). `extra`
+is where a signer's `system/peer` may be found besides the content store (the request's
+`included`). `onlyIfAbsent` refuses any bound path (S-7's grow-only marker write).
+The admission check, the Store step and the Bind step are ONE `modifyGet` under the
+mutex, so two racing writers cannot both pass the check. Reports whether it bound.
+Events: a content event per new entity (the bound one, then the signer), then a tree
+event when the binding changed. -/
+def bindCore (s : Store) (path : String) (e : Entity) (extra : List Entity)
+    (onlyIfAbsent : Bool) : IO Bool := do
   let r : Option (List (IO Unit)) ← s.mutex.atomically (modifyGet fun d =>
-    if d.tree.contains path then (none, d)
-    else
-      let key := hex e.hash
-      let newContent := !d.content.contains key
-      let cActs : List (IO Unit) :=
-        if newContent then d.contentConsumers.map (fun f => f { hash := e.hash, entity := e }) else []
-      let ev : TreeChangeEvent :=
-        { eventType := deriveEventType none (some e.hash), path,
-          newHash := some e.hash, previousHash := none }
-      let tActs : List (IO Unit) := d.treeConsumers.map (fun f => f ev)
-      let d' := { d with content := if newContent then d.content.insert key e else d.content,
-                         tree := d.tree.insert path e.hash }
-      (some (cActs ++ tActs), d'))
+    let admitted := if onlyIfAbsent && d.tree.contains path then none
+                    else admitAtPath d extra path e
+    match admitted with
+    | none => (none, d)
+    | some signer? =>
+      let addOne (acc : List (IO Unit) × Std.HashMap String Entity) (x : Entity) :=
+        let key := hex x.hash
+        if acc.2.contains key then acc
+        else (acc.1 ++ d.contentConsumers.map (fun f => f { hash := x.hash, entity := x }),
+              acc.2.insert key x)
+      let (cActs, content) := addOne ([], d.content) e
+      let (cActs, content) := match signer? with
+        | some sp => addOne (cActs, content) sp
+        | none => (cActs, content)
+      let previous := d.tree.get? path
+      let changed := match previous with | none => true | some h => !(baEq h e.hash)
+      let tActs : List (IO Unit) :=
+        if changed then
+          let ev : TreeChangeEvent :=
+            { eventType := deriveEventType previous (some e.hash), path,
+              newHash := some e.hash, previousHash := previous }
+          d.treeConsumers.map (fun f => f ev)
+        else []
+      (some (cActs ++ tActs), { d with content, tree := d.tree.insert path e.hash }))
   match r with
   | none => pure false
   | some acts => do
       for act in acts do act
       pure true
+
+/-- `bind`, reporting whether it bound: `false` only for an S-10 refusal at a signature
+slot. A wire handler answers that refusal (tree:put: 403 `permission_denied`). -/
+def bindChecked (s : Store) (path : String) (e : Entity) (extra : List Entity := []) : IO Bool :=
+  bindCore s path e extra false
+
+/-- §6.10 Bind step: Store then Bind; fires a tree event when the binding changes. An
+internal bind whose S-10 check refuses is a no-op — every internal caller binds a
+signature the local key made at the local slot, and ingest skips a junk one silently. -/
+def bind (s : Store) (path : String) (e : Entity) : IO Unit := do
+  let _ ← bindCore s path e [] false
+
+/-- Bind `path → e` only if nothing is bound at `path`, and report whether it bound.
+The absence check, the Store step and the Bind step are ONE `modifyGet` under the store
+mutex, so two concurrent callers cannot both pass the check — the grow-only revocation
+set (S-7) needs exactly that (a separate check-then-`bind` lets two racing revokes each
+overwrite the other's marker). A signature slot asks S-10's question too. -/
+def bindIfAbsent (s : Store) (path : String) (e : Entity) : IO Bool :=
+  bindCore s path e [] true
 
 def unbind (s : Store) (path : String) : IO Unit := do
   let toFire ← s.mutex.atomically (modifyGet fun d =>

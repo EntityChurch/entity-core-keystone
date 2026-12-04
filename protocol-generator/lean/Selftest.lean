@@ -708,6 +708,16 @@ def ownGrantOf (peer : EntityCore.Peer.Peer) (rel : String) : IO Entity := do
 def sigPathOf (peer : EntityCore.Peer.Peer) (h : ByteArray) : String :=
   localAbs peer ("system/signature/" ++ hex h)
 
+/-- Plant `e` at `path` RAW, past the store's S-10 choke point (post-0.8.3.25 rev 4):
+a signature slot holding one that does not verify is state the store no longer
+produces, and the dispatch-time grant validation (§6.8) must still refuse it — a
+binding from before the rule, or one written by anything that is not this store.
+(R-d 6d/6e/6f bound their bad signatures with `Store.bind` until S-10 made that a
+no-op, 2026-10-07.) -/
+def plantRaw (peer : EntityCore.Peer.Peer) (path : String) (e : Entity) : IO Unit :=
+  peer.store.mutex.atomically (modify fun d =>
+    { d with content := d.content.insert (hex e.hash) e, tree := d.tree.insert path e.hash })
+
 def rdCases : IO (List (String × Bool × Bool)) := do
   let openG := EntityCore.Peer.openGrantsScope
   let floorG := EntityCore.Peer.discoveryFloor
@@ -769,7 +779,7 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   let badSig := make "system/signature" (.map
     [ (.text "target", .bytes g6d.hash), (.text "signer", .bytes p6d.identity.identityHash),
       (.text "algorithm", .text "ed25519"), (.text "signature", .bytes ((bytesField other "signature").getD ByteArray.empty)) ])
-  EntityCore.Store.bind p6d.store (sigPathOf p6d g6d.hash) badSig
+  plantRaw p6d (sigPathOf p6d g6d.hash) badSig
   let r6d ← rdSend p6d openG echo "echo"
   -- (6e) a VALID local signature over a DIFFERENT entity, filed at the grant's
   -- signature path: the bytes verify, against the wrong target.
@@ -777,7 +787,7 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   let p6e ← rdPeer
   let g6e ← ownGrantOf p6e echo
   let otherE := EntityCore.Identity.signEntity p6e.identity (make "primitive/any" (.map [(.text "x", .uint 8)]))
-  EntityCore.Store.bind p6e.store (sigPathOf p6e g6e.hash) otherE
+  plantRaw p6e (sigPathOf p6e g6e.hash) otherE
   let r6e ← rdSend p6e openG echo "echo"
   -- (6f) the local key's VALID bytes over the grant, but the `signer` field names
   -- another identity. Added after plant Rd6f (drop only the signer == local check)
@@ -788,7 +798,7 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   let misSigned := make "system/signature" (.map
     [ (.text "target", .bytes g6f.hash), (.text "signer", .bytes clientSelf.identityHash),
       (.text "algorithm", .text "ed25519"), (.text "signature", .bytes ((bytesField good "signature").getD ByteArray.empty)) ])
-  EntityCore.Store.bind p6f.store (sigPathOf p6f g6f.hash) misSigned
+  plantRaw p6f (sigPathOf p6f g6f.hash) misSigned
   let r6f ← rdSend p6f openG echo "echo"
   -- (7) valid grant, expression_path names nothing. PLANT Rd7: restore 404 expression_not_found.
   let p7 ← rdPeer
@@ -4664,6 +4674,186 @@ def r4fCases : IO (List (String × Bool × Bool)) := do
     (s!"R4a a 67-link target chain -> 400 chain_depth_exceeded (got {a5})", r4Is a5 400 "chain_depth_exceeded", true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Post-0.8.3.25 REVISION 4, S-10 (`s10Cases`, 2026-10-07): "A signature is bound at its
+-- invariant pointer only after it verifies. A slot holding a signature that does not
+-- verify is reclaimed by one that does; a verified binding is never displaced." The ONE
+-- choke point is `Store.bindChecked` (every `Store.bind` / `bindIfAbsent` goes through
+-- it): envelope ingest, `tree:put` (a refusal there is 403 permission_denied), register's
+-- grant signature and the bootstrap. The slot `/{signer}/system/signature/{hex(target)}`
+-- names the signer, and the signature's `signer` must resolve to a `system/peer` deriving
+-- THAT peer_id (the F-1 shape: a party's signature at another peer's slot is refused).
+--   S10s  store level: junk refused, genuine bound, junk does not displace, a planted
+--         unverified binding is reclaimed, wrong slot / wrong target / algorithm written
+--         as an entity type / not a signature / unresolvable signer refused, the same
+--         hash re-bound is a no-op, `bindIfAbsent` asks the same question.
+--   S10t  tree:put through dispatch (the oracle's `signature_junk_does_not_suppress_genuine`
+--         sequence), at the client's own slot and at the local peer's slot.
+--   S10i  envelope ingest: junk not bound, genuine bound, junk does not displace.
+--   S10r  register / unregister: register's grant signature is still bound (and verifies);
+--         unregister removes the grant signature register created (landed §6.13, Q-33).
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- A `system/signature` over `target` attributed to `signerHash`, with arbitrary bytes. -/
+def s10Sig (target signerHash sigBytes : ByteArray) (alg : String := "ed25519") : Entity :=
+  make "system/signature" (.map
+    [ (.text "target", .bytes target), (.text "signer", .bytes signerHash),
+      (.text "algorithm", .text alg), (.text "signature", .bytes sigBytes) ])
+
+def s10Zero : ByteArray := ByteArray.mk (List.replicate 64 (0 : UInt8)).toArray
+
+def s10SlotOf (pid : String) (target : ByteArray) : String :=
+  "/" ++ pid ++ "/system/signature/" ++ hex target
+
+/-- The hash bound at `path`, if any, equals `e`'s. -/
+def s10BoundIs (peer : EntityCore.Peer.Peer) (path : String) (e : Entity) : IO Bool := do
+  match ← EntityCore.Store.hashAt peer.store path with
+  | some h => pure (baEq h e.hash)
+  | none => pure false
+
+/-- `tree:put` of `e` at `slot`, by `clientSelf` holding the open-grants scope. -/
+def s10Put (peer : EntityCore.Peer.Peer) (slot : String) (e : Entity) : IO (Nat × String) := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let exec := EntityCore.Wire.makeExecute "s10" (localAbs peer "system/tree") "put"
+    (make "system/tree/put-request" (.map [(.text "entity", toCbor e)]))
+    clientSelf.identityHash (some cap.hash) (some (targetsV [slot]))
+  r4Run peer clientSelf exec (r4Pairs [cap, capSig, peer.identity.peerEntity])
+
+def s10Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  -- ── S10s: the choke point, store level ───────────────────────────────────────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let t1 := make "test/s10" (.map [(.text "t", .uint 1)])
+  let slot1 := s10SlotOf peer.localPeer t1.hash
+  let junk1 := s10Sig t1.hash me.identityHash s10Zero
+  let good1 := EntityCore.Identity.signEntity me t1
+  EntityCore.Store.bind peer.store slot1 junk1
+  let r1 := (← EntityCore.Store.hashAt peer.store slot1).isNone
+  EntityCore.Store.bind peer.store slot1 good1
+  let r2 ← s10BoundIs peer slot1 good1
+  EntityCore.Store.bind peer.store slot1 junk1
+  let r3 ← s10BoundIs peer slot1 good1
+  let okJ ← EntityCore.Store.bindChecked peer.store slot1 junk1
+  let okG ← EntityCore.Store.bindChecked peer.store slot1 good1
+  rows := rows ++ [
+    ("S10s junk (right signer, zero bytes) at the signer's slot is not bound", r1, true),
+    ("S10s the genuine signature is then bound", r2, true),
+    ("S10s junk again does not displace the verified binding", r3, true),
+    ("S10s bindChecked reports the junk refused", okJ, false),
+    ("S10s bindChecked reports the same verified hash re-bound as admitted (a no-op)", okG, true) ]
+  -- reclaim: a slot already holding an unverified signature (state from before the
+  -- rule) is reclaimed by one that verifies
+  let t2 := make "test/s10" (.map [(.text "t", .uint 2)])
+  let slot2 := s10SlotOf peer.localPeer t2.hash
+  let junk2 := s10Sig t2.hash me.identityHash s10Zero
+  peer.store.mutex.atomically (modify fun d =>
+    { d with content := d.content.insert (hex junk2.hash) junk2, tree := d.tree.insert slot2 junk2.hash })
+  let planted ← s10BoundIs peer slot2 junk2
+  let good2 := EntityCore.Identity.signEntity me t2
+  EntityCore.Store.bind peer.store slot2 good2
+  rows := rows ++ [
+    ("S10s antecedent: an unverified signature planted at a slot is bound", planted, true),
+    ("S10s ... and a verifying signature reclaims the slot", ← s10BoundIs peer slot2 good2, true) ]
+  -- refusals: every reason a signature does not verify FOR THIS SLOT
+  let t3 := make "test/s10" (.map [(.text "t", .uint 3)])
+  let good3 := EntityCore.Identity.signEntity me t3
+  let otherT := make "test/s10" (.map [(.text "t", .uint 33)])
+  let ySlot := s10SlotOf (EntityCore.Identity.peerIdOf ySelf.peerEntity).get! t3.hash
+  EntityCore.Store.putEntity peer.store ySelf.peerEntity
+  let wrongSigner ← EntityCore.Store.bindChecked peer.store ySlot good3
+  let wrongTarget ← EntityCore.Store.bindChecked peer.store (s10SlotOf peer.localPeer otherT.hash) good3
+  let algTyped := s10Sig t3.hash me.identityHash ((bytesField good3 "signature").getD ByteArray.empty) "system/peer"
+  let algBad ← EntityCore.Store.bindChecked peer.store (s10SlotOf peer.localPeer t3.hash) algTyped
+  let notSig := make "primitive/any" (.map [(.text "target", .bytes t3.hash)])
+  let notSigOk ← EntityCore.Store.bindChecked peer.store (s10SlotOf peer.localPeer t3.hash) notSig
+  -- signed by Z's key, attributed to Z, but Z's system/peer is nowhere the store can see
+  let zSig := EntityCore.Identity.signEntity zSelf t3
+  let zPid := (EntityCore.Identity.peerIdOf zSelf.peerEntity).get!
+  let unresolved ← EntityCore.Store.bindChecked peer.store (s10SlotOf zPid t3.hash) zSig
+  let resolvedExtra ← EntityCore.Store.bindChecked peer.store (s10SlotOf zPid t3.hash) zSig [zSelf.peerEntity]
+  let zStored := (← EntityCore.Store.getByHash peer.store zSelf.identityHash).isSome
+  let absentGood ← EntityCore.Store.bindIfAbsent peer.store (s10SlotOf peer.localPeer t3.hash) good3
+  let t4 := make "test/s10" (.map [(.text "t", .uint 4)])
+  let absentJunk ← EntityCore.Store.bindIfAbsent peer.store (s10SlotOf peer.localPeer t4.hash)
+    (s10Sig t4.hash me.identityHash s10Zero)
+  rows := rows ++ [
+    ("S10s F-1 shape: the local peer's signature at Y's slot is refused", wrongSigner, false),
+    ("S10s a signature at the slot of a different target is refused", wrongTarget, false),
+    ("S10s algorithm written as an entity type name (\"system/peer\") is refused", algBad, false),
+    ("S10s an entity that is not a system/signature is refused at a slot", notSigOk, false),
+    ("S10s a signer whose system/peer cannot be resolved is refused", unresolved, false),
+    ("S10s ... resolved from the caller's bundle it binds", resolvedExtra, true),
+    ("S10s ... and the signer it was verified against is stored with it", zStored, true),
+    ("S10s bindIfAbsent binds a verifying signature at an empty slot", absentGood, true),
+    ("S10s bindIfAbsent refuses junk at an empty slot", absentJunk, false) ]
+  -- ── S10t: tree:put through dispatch, the oracle's sequence ──────────────────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let tgt := make "test/k28-target" (.map [(.text "at", .uint 7)])
+  let cPid := (EntityCore.Identity.peerIdOf clientSelf.peerEntity).get!
+  let cSlot := s10SlotOf cPid tgt.hash
+  let cJunk := s10Sig tgt.hash clientSelf.identityHash s10Zero
+  let cGood := EntityCore.Identity.signEntity clientSelf tgt
+  let p1 ← s10Put peer cSlot cJunk
+  let p2 ← s10Put peer cSlot cGood
+  let p3 ← s10Put peer cSlot cJunk
+  rows := rows ++ [
+    (s!"S10t junk at the client's own slot -> 403 permission_denied (got {p1})", r4Is p1 403 "permission_denied", true),
+    (s!"S10t the genuine signature -> 200 (got {p2})", r4Is p2 200 "", true),
+    (s!"S10t junk again -> 403 permission_denied (got {p3})", r4Is p3 403 "permission_denied", true),
+    ("S10t ... and the genuine signature is still bound", ← s10BoundIs peer cSlot cGood, true) ]
+  let lSlot := s10SlotOf peer.localPeer tgt.hash
+  let lJunk := s10Sig tgt.hash peer.identity.identityHash s10Zero
+  let lGood := EntityCore.Identity.signEntity peer.identity tgt
+  let q1 ← s10Put peer lSlot lJunk
+  let q2 ← s10Put peer lSlot lGood
+  let q3 ← s10Put peer lSlot lJunk
+  let q4 ← s10Put peer lSlot cGood
+  rows := rows ++ [
+    (s!"S10t junk at the local peer's slot -> 403 permission_denied (got {q1})", r4Is q1 403 "permission_denied", true),
+    (s!"S10t the local peer's genuine signature -> 200 (got {q2})", r4Is q2 200 "", true),
+    (s!"S10t junk again -> 403 permission_denied (got {q3})", r4Is q3 403 "permission_denied", true),
+    (s!"S10t the CLIENT's genuine signature at the LOCAL slot (F-1) -> 403 permission_denied (got {q4})",
+      r4Is q4 403 "permission_denied", true),
+    ("S10t ... and the local signature is still bound", ← s10BoundIs peer lSlot lGood, true) ]
+  -- ── S10i: envelope ingest ────────────────────────────────────────────────────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let root := make "primitive/any" (.map [(.text "s10", .text "root")])
+  let tI := make "test/s10" (.map [(.text "t", .uint 9)])
+  let iSlot := s10SlotOf cPid tI.hash
+  let iJunk := s10Sig tI.hash clientSelf.identityHash s10Zero
+  let iGood := EntityCore.Identity.signEntity clientSelf tI
+  let ingest (s : Entity) : IO Unit := EntityCore.Peer.ingestSignatures peer
+    { root, included := [(clientSelf.identityHash, clientSelf.peerEntity), (s.hash, s)] }
+  ingest iJunk
+  let i1 := (← EntityCore.Store.hashAt peer.store iSlot).isNone
+  ingest iGood
+  let i2 ← s10BoundIs peer iSlot iGood
+  ingest iJunk
+  let i3 ← s10BoundIs peer iSlot iGood
+  rows := rows ++ [
+    ("S10i ingest: an included junk signature is not bound", i1, true),
+    ("S10i ingest: the genuine one is then bound", i2, true),
+    ("S10i ingest: junk again does not displace it", i3, true) ]
+  -- ── S10r: register / unregister ──────────────────────────────────────────────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let st ← registerDemo peer "app/s10"
+  let g ← ownGrantOf peer "app/s10"
+  let gSlot := s10SlotOf peer.localPeer g.hash
+  let gBound := match ← EntityCore.Store.getAt peer.store gSlot with
+    | some s => EntityCore.Identity.verifySignature s peer.identity.peerEntity
+    | none => false
+  let exec := EntityCore.Wire.makeExecute "s10u" (localAbs peer "system/handler") "unregister"
+    EntityCore.Wire.emptyParams peer.identity.identityHash none (some (targetsV ["system/handler/app/s10"]))
+  let u ← EntityCore.Peer.unregister peer exec
+  rows := rows ++ [
+    (s!"S10r register -> 200 (got {st})", st == 200, true),
+    ("S10r register's grant signature is bound at the local slot and verifies", gBound, true),
+    (s!"S10r unregister -> 200 (got {u.status})", u.status == 200, true),
+    ("S10r unregister removes the grant signature register created (landed §6.13; Q-33)",
+      (← EntityCore.Store.hashAt peer.store gSlot).isNone, true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -4684,7 +4874,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

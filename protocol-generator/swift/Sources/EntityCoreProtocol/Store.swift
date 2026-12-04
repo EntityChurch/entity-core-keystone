@@ -91,9 +91,18 @@ public actor Store {
 
     /// Bind `path → entity` (runs Store then Bind). A tree-change event fires when
     /// the binding at the path changes; no event on a re-bind to the current hash.
-    public func bind(path: String, _ e: Entity) {
+    ///
+    /// THE ONE CHOKE POINT for S-10 (post-0.8.3.25 rev 4): every tree write in this
+    /// peer — envelope ingest, tree:put, register, bootstrap, revoke — reaches the tree
+    /// through here, so verify-before-bind at a §3.5 invariant-pointer signature slot
+    /// is enforced once, in the same actor step as the write. Answers `false` (nothing
+    /// bound, nothing stored) when `slotRefusal` refuses; tree:put maps that to 403
+    /// `permission_denied`.
+    @discardableResult
+    public func bind(path: String, _ e: Entity) -> Bool {
+        if slotRefusal(path: path, e) { return false }
         putEntity(e)
-        guard let h = e.contentHash else { return }
+        guard let h = e.contentHash else { return false }
         let previous = tree[path]
         let changed = previous.map { !$0.elementsEqual(h) } ?? true
         tree[path] = h
@@ -103,6 +112,76 @@ public actor Store {
                 path: path, newHash: h, previousHash: previous)
             for f in treeConsumers { f(ev) }
         }
+        return true
+    }
+
+    // MARK: S-10 — a signed statement counts only when its signature does
+
+    /// Parse a §3.5 invariant-pointer signature path
+    /// `/{signer_peer_id}/system/signature/{hex(target)}` into the slot's signer
+    /// peer_id and target bytes; `nil` for any other path (including a final segment
+    /// that is not hex, which names no target).
+    nonisolated static func signatureSlot(_ path: String) -> (signer: String, target: [UInt8])? {
+        guard path.hasPrefix("/") else { return nil }
+        let rest = path.dropFirst()
+        guard let slash = rest.firstIndex(of: "/") else { return nil }
+        let signer = String(rest[rest.startIndex..<slash])
+        let rel = rest[rest.index(after: slash)...]
+        let prefix = "system/signature/"
+        guard !signer.isEmpty, rel.hasPrefix(prefix) else { return nil }
+        let hex = rel.dropFirst(prefix.count)
+        guard !hex.isEmpty, hex.count % 2 == 0, !hex.contains("/") else { return nil }
+        var out: [UInt8] = []
+        out.reserveCapacity(hex.count / 2)
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let j = hex.index(i, offsetBy: 2)
+            guard let b = UInt8(hex[i..<j], radix: 16) else { return nil }
+            out.append(b)
+            i = j
+        }
+        return (signer, out)
+    }
+
+    /// Whether `sig` is a `system/signature` over `target` whose `signer` resolves IN
+    /// THIS STORE to a `system/peer` deriving `signerPeerID` (§7.4 peer_id_of, so a
+    /// key_type this peer does not verify has none), whose `algorithm` — when present —
+    /// is that peer's key_type (never an entity type name), and whose signature
+    /// verifies over `target` under that key.
+    func signatureVerifiesAtSlot(_ sig: Entity, signer signerPeerID: String, target: [UInt8]) -> Bool {
+        guard sig.type == "system/signature",
+              let t = sig.data.bytesAt("target"), t.elementsEqual(target),
+              let signerHash = sig.data.bytesAt("signer"),
+              let peer = content[HashKey(signerHash)], peer.type == "system/peer",
+              let pid = Capability.peerIDOf(peer), pid == signerPeerID else { return false }
+        if let alg = sig.data.textAt("algorithm"), alg != peer.data.textAt("key_type") { return false }
+        return Capability.verifySignature(sig, by: peer)
+    }
+
+    /// S-10's rule at a signature slot: "A signature is bound at its invariant pointer
+    /// only after it verifies. A slot holding a signature that does not verify is
+    /// reclaimed by one that does; a verified binding is never displaced." `true` =
+    /// refuse. A re-bind of the hash already bound is never refused (a no-op).
+    func slotRefusal(path: String, _ e: Entity) -> Bool {
+        guard let (signer, target) = Store.signatureSlot(path) else { return false }
+        let current = tree[path]
+        if let c = current, let h = e.contentHash, c.elementsEqual(h) { return false }
+        guard signatureVerifiesAtSlot(e, signer: signer, target: target) else { return true }
+        if let c = current, let held = content[HashKey(c)],
+           signatureVerifiesAtSlot(held, signer: signer, target: target) { return true }
+        return false
+    }
+
+    /// TEST SEAM, internal (reachable only through `@testable import`, never exported):
+    /// bind WITHOUT the S-10 slot rule, as a store populated before S-10 — or by a
+    /// writer that bypassed it — would hold. It exists so the dispatch-time grant
+    /// validation's own clauses (`Peer.validateOwnGrant`: signer, target, verify) stay
+    /// individually observable now that `bind` refuses every input they refuse.
+    /// Nothing in Sources calls it.
+    func bindBypassingSlotRuleForTesting(path: String, _ e: Entity) {
+        putEntity(e)
+        guard let h = e.contentHash else { return }
+        tree[path] = h
     }
 
     /// Bind `path → entity` only if nothing is bound at `path`, and report whether it
@@ -113,8 +192,7 @@ public actor Store {
     @discardableResult
     public func bindIfAbsent(path: String, _ e: Entity) -> Bool {
         if tree[path] != nil { return false }
-        bind(path: path, e)
-        return true
+        return bind(path: path, e)
     }
 
     /// The outcome of `bindIfAbsentCounted`.
@@ -135,7 +213,7 @@ public actor Store {
         let key = HashKey(revoker)
         let used = revokerWrites[key] ?? 0
         if used >= limit { return .overQuota }
-        bind(path: path, e)
+        guard bind(path: path, e) else { return .alreadyBound }
         revokerWrites[key] = used + 1
         return .bound
     }

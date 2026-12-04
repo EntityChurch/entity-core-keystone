@@ -460,7 +460,13 @@ extension Peer {
                     return try errorResponse(requestID: requestID, status: 409, code: "hash_mismatch")
                 }
             }
-            await store.bind(path: canon, entity)
+            // S-10 (post-0.8.3.25 rev 4): a signature slot binds only a signature that
+            // verifies there and never displaces a verified one — refused in the store's
+            // bind step itself (the one choke point), answered 403 `permission_denied`.
+            guard await store.bind(path: canon, entity) else {
+                return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
+                                         message: "tree: a signature slot binds only a signature that verifies for that signer and target, and never displaces a verified one")
+            }
             // §6.3 put result: the bound entity's hash.
             let result = try Model.make(type: "system/hash", data: .bytes(entity.contentHash ?? []))
             return try okResponse(requestID: requestID, result: result)

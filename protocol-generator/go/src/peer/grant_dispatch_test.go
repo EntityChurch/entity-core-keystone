@@ -222,7 +222,11 @@ func TestRdForgedSignatureBytesArePermissionDenied(t *testing.T) {
 		cbor.Entry("algorithm", cbor.Text(alg)),
 		cbor.Entry("signature", cbor.Bytes(bad)),
 	))
-	f.p.store.Bind("/"+f.p.localPeer+"/system/signature/"+hexOf(g.Hash), forged)
+	// S-10 (2026-10-07): Store.Bind now refuses a signature that does not verify at
+	// its slot and never displaces the verified one, so this state is unreachable
+	// through any production write path. It is planted RAW, because the row pins
+	// validateOwnGrant's own verify (defence in depth) and not the store's.
+	s10RawBind(f.p.store, "/"+f.p.localPeer+"/system/signature/"+hexOf(g.Hash), forged)
 	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (bad signature bytes)")
 }
 

@@ -86,7 +86,12 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        M6 local-signed), the per-revoker quota (sequential and concurrent), the
 #        withdrawals subtree grow-only via tree put AND handlers/unregister, and the
 #        S-13 constraints half (skip, not deny; constraint_keys carried).
-FLOOR="${GO_TEST_FLOOR:-187}"
+#  194 = post-0.8.3.25 rev 4 S-10 (2026-10-07): + seven in s10_verify_before_bind_test.go —
+#        verify-before-bind at Store.bindWhen (the one choke point): K-28 junk→genuine→junk
+#        through tree:put at the local slot and at the caller's own slot, through envelope
+#        ingest; the F-1 wrong-signer slot; target/signer/algorithm-as-entity-type; never
+#        displaced and junk reclaimed; register/unregister's grant signature (Q-33 pin).
+FLOOR="${GO_TEST_FLOOR:-194}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

@@ -112,7 +112,12 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         M6a-c the landed section 5.5 M6 "local peer in signers AND signed" on the
 #         NORMAL path (a 2-of-3 root signed only by the other two is denied). Red first:
 #         "selftest: 7 of 1100 FAILED".
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1100}"
+#  1156 = 1100 + 56 (2026-10-07, post-0.8.3.25 rev 4 S-10 + core proposal Y-2;
+#         test/m1_s10.ml): verify-before-bind at the store's one choke point (junk ->
+#         genuine -> junk, F-1 wrong slot, ingest, algorithm), one encoding per varint
+#         (hello peer_id key_type 81 00 -> 400 invalid_request); + 1 R-d 6b fixture row.
+#         Red first: "selftest: 29 of 1155 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1156}"
 
 core() {
   local out

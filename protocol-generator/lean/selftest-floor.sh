@@ -121,7 +121,18 @@
 #         are revocable by their granters; unsigned / mis-linked still 403; 67 links still 400).
 #         Red first: 1120 · 15 fail of 1135. PROOF_FLOOR 44 unchanged (the M6 conjunct sits
 #         before the membership one, so `multiSigRootOk_quorum` is untouched).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1135}"
+#   1167 = + 32, post-0.8.3.25 rev 4 S-10 verify-before-bind (2026-10-07, `s10Cases`): the
+#         choke point is `Store.bindCore` (every bind / bindIfAbsent). S10s 16 (store: junk
+#         refused, genuine bound, junk does not displace, an unverified binding reclaimed,
+#         F-1 wrong slot / wrong target / algorithm "system/peer" / not a signature /
+#         unresolvable signer refused, bundle-resolved signer binds and is stored,
+#         bindIfAbsent) · S10t 9 (tree:put via dispatch, junk -> genuine -> junk at the
+#         client's slot and the local slot = 403 permission_denied / 200 / 403, + the
+#         client's signature at the local slot) · S10i 3 (ingest) · S10r 4 (register's grant
+#         signature bound; unregister removes it, landed §6.13 / Q-33). Red first: 1147 ·
+#         20 fail of 1167. Re-pointed, not counted: R-d 6d/6e/6f plant their bad signatures
+#         RAW (`plantRaw`) — `Store.bind` no longer produces that state. PROOF_FLOOR 44.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1167}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

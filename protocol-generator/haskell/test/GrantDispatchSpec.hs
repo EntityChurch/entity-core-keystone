@@ -175,7 +175,17 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
   -- the cryptographic verify) survived every other row: each of them removed or
   -- mis-addressed the signature, so the lookup refused before the verify ran.
   -- PLANT D6d: drop the verifySignature call.
-  it "(6d) a signature naming grant and local signer with BAD BYTES -> 403 permission_denied" $ do
+  --
+  -- RE-POINTED 2026-10-07 (post-0.8.3.25 rev 4 S-10): the fixture used to bind the
+  -- forged signature OVER the genuine one, and the store now refuses that bind —
+  -- a slot binds only a signature that verifies, and a verified binding is never
+  -- displaced. So the state this row built is unreachable, and the row asserts the
+  -- two halves that replace it: the forged bind does not displace the genuine
+  -- signature (still 200), and into an EMPTY slot it does not bind either (403
+  -- permission_denied, the missing-signature arm). Plant D6d is now caught by
+  -- SignatureSlotSpec's choke-point plant S1, not here: validateOwnGrant's own
+  -- verify is defence in depth behind the store's.
+  it "(6d) a signature naming grant and local signer with BAD BYTES is never bound: 200 over the genuine, 403 permission_denied alone" $ do
     h <- newH True
     g <- grantAt h "system/validate/echo"
     let other = signEntity (hOwner h) (makeEntity "primitive/any" (VMap [(VText "x", VUInt 7)]))
@@ -190,7 +200,11 @@ spec = describe "R-d: the handler's own grant is validated at dispatch (§6.5/§
                 ]
             )
     bindAt h (sigPathOf g) forged
-    hit h openGrants "system/validate/echo" "echo" `shouldReturn` (403, Just "permission_denied")
+    over <- hit h openGrants "system/validate/echo" "echo"
+    unbindAt h (sigPathOf g)
+    bindAt h (sigPathOf g) forged
+    alone <- hit h openGrants "system/validate/echo" "echo"
+    (over, alone) `shouldBe` ((200, Nothing), (403, Just "permission_denied"))
 
   -- (7) a valid grant whose expression_path names nothing -> 501, never 404.
   -- PLANT D7: restore 404 expression_not_found.

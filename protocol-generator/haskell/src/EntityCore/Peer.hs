@@ -594,6 +594,9 @@ data DispatchCtx = DispatchCtx
     -- the caller capability. It is a BOUND, never an authority: it is read only as
     -- the ceiling half of 'checkCallerPath'. 'Nothing' (no own grant) denies.
     dcServeBound :: Maybe Entity
+  , -- | The envelope's @included@ — a tree put of a signature resolves its signer
+    -- here when the content store does not hold it yet (S-10's verify-before-bind).
+    dcIncluded :: [(ByteString, Entity)]
   }
 
 -- | §6.3's per-entry listing check for one child segment (0.8.2.21/.22).
@@ -884,9 +887,16 @@ treePut p ctx = do
                 else case entity of
                   Just raw -> case admitPut raw of
                     Left refusal -> pure refusal
-                    Right e -> do
-                      Store.bind (peerStore p) path e
-                      pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
+                    -- S-10 (post-0.8.3.25 rev 4): at a signature slot the bind is
+                    -- refused unless the entity is a signature by the slot's signer,
+                    -- over the slot's target, that verifies — and a verified binding
+                    -- is never displaced. The check is the store's (every bind's);
+                    -- here it is answered: 403 permission_denied.
+                    Right e ->
+                      Store.bindChecked (peerStore p) (`lookup` dcIncluded ctx) path e >>= \case
+                        Left Store.SlotTaken -> pure (errMsg 403 "permission_denied" "tree: the signature slot already holds a verified signature")
+                        Left _ -> pure (errMsg 403 "permission_denied" "tree: a signature slot binds only a signature by its signer over its target that verifies")
+                        Right () -> pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
                   Nothing -> pure (errMsg 400 "unexpected_params" "put: missing entity")
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
 
@@ -1549,6 +1559,8 @@ ingestSignatures p env =
             -- wider than the verification table binds at a path the later lookup
             -- misses.
             case (bytesField e "target", peerIdOf signerPeer) of
+              -- S-10: 'Store.bind' binds only a signature that verifies at this
+              -- slot and never displaces a verified one; a junk one is not bound.
               (Just target, Just pid) ->
                 Store.bind (peerStore p) ("/" <> pid <> "/system/signature/" <> hexOf target) e
               _ -> pure ()
@@ -1810,7 +1822,7 @@ dispatch p conn env = do
                                         -- §6.3 serve_bound, fed from the resolved handler at
                                         -- the dispatch site and carried (0.8.3.2).
                                         bound <- serveBound p pattern
-                                        treeHandler p (DispatchCtx exec callerCap pattern bound)
+                                        treeHandler p (DispatchCtx exec callerCap pattern bound (envIncluded env))
                                       "system/capability" -> capabilityHandler p resolve caseB exec callerCap
                                       "system/handler" -> handlersHandler p exec
                                       "system/type" -> typesHandler p exec

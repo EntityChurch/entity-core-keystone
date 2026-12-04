@@ -11,6 +11,7 @@ import qualified HashFormatSpec
 import qualified HashTypeSpec
 import qualified Level2Spec
 import qualified OwnSignatureSpec
+import qualified SignatureSlotSpec
 import qualified OutRequestIdSpec
 import qualified NonCanonicalSpec
 import qualified MultiSigSpec
@@ -66,6 +67,7 @@ main = hspec $ do
   HashTypeSpec.spec
   Level2Spec.spec
   OwnSignatureSpec.spec
+  SignatureSlotSpec.spec
   OutRequestIdSpec.spec
   NonCanonicalSpec.spec
   HelloTimestampSpec.spec

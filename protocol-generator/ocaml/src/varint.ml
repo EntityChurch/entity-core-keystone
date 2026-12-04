@@ -17,12 +17,27 @@ let encode (n : int) : string =
   go n;
   Buffer.contents buf
 
-(* Decode one varint at [pos]; returns (value, bytes_consumed). *)
+(* Decode one varint at [pos]; returns (value, bytes_consumed).
+
+   ONE ENCODING PER VARINT (core proposal Y-2): a non-minimal encoding -- a final
+   byte 0x00 after a continuation byte, e.g. key_type 0x81 0x00 for 0x01 -- is
+   REFUSED here, so every decode site inherits it: Peer_id.parse (hello /
+   authenticate peer_id, path segments, `peers` values, peer_pattern) and the
+   content_hash format code (Model.of_cbor, Peer.admit_put). Until 2026-10-07 this
+   accepted 81 00 as 1, so a hello whose peer_id carried it was answered 200 where
+   §4.7 pins 400 invalid_request (candidate oracle go@6e786f7,
+   connect_hello_non_minimal_varint_peer_id_invalid_request). A value wider than
+   OCaml's 63-bit int is refused too (it cannot name an allocated code). *)
 let decode (s : string) (pos : int) : int * int =
   let rec go i shift acc =
     if i >= String.length s then failwith "Varint.decode: truncated";
+    if shift >= 56 then failwith "Varint.decode: overflow";
     let b = Char.code s.[i] in
     let acc = acc lor ((b land 0x7f) lsl shift) in
-    if b land 0x80 = 0 then (acc, i - pos + 1) else go (i + 1) (shift + 7) acc
+    if b land 0x80 = 0 then begin
+      if b = 0 && i > pos then failwith "Varint.decode: non-minimal encoding (Y-2)";
+      (acc, i - pos + 1)
+    end
+    else go (i + 1) (shift + 7) acc
   in
   go pos 0 0

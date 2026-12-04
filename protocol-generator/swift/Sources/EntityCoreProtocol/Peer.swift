@@ -849,10 +849,12 @@ public actor Peer {
             await store.putEntity(sp)
             // §7.4 peer_id_of: a signer whose key_type has no peer_id is NOT bound.
             guard let peerID = Capability.peerIDOf(sp) else { continue }
+            // S-10 (post-0.8.3.25 rev 4): no first-come guard here. `Store.bind` binds
+            // only a signature that verifies at its slot, reclaims a slot holding one
+            // that does not, and never displaces a verified one — a first-come check
+            // let a junk signature carried first suppress the genuine one for good.
             let path = "/" + peerID + "/system/signature/" + Hex.encode(target)
-            if await store.hashAt(path: path) == nil {
-                await store.bind(path: path, e)
-            }
+            await store.bind(path: path, e)
         }
     }
 

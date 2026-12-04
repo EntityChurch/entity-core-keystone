@@ -239,7 +239,12 @@ final class GrantDispatchTests: XCTestCase {
             ("target", .bytes(g)), ("signer", .bytes(local.identityHash)),
             ("algorithm", .text("ed25519")), ("signature", .bytes(try XCTUnwrap(other.data.bytesAt("signature")))),
         ])
-        await p.store.bind(path: sigPath(g), forged.entity)
+        // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
+        // verify at the slot, and the slot holds a verified signature — so the plant goes
+        // through the test seam to keep validateOwnGrant's own clause observable.
+        let refused = await p.store.bind(path: sigPath(g), forged.entity)
+        XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
+        await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), forged.entity)
         assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6d (bad bytes)")
     }
 
@@ -251,7 +256,12 @@ final class GrantDispatchTests: XCTestCase {
         let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
         let g = try XCTUnwrap(grant?.contentHash)
         let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(8))]).hash)
-        await p.store.bind(path: sigPath(g), other.entity)
+        // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
+        // verify at the slot, and the slot holds a verified signature — so the plant goes
+        // through the test seam to keep validateOwnGrant's own clause observable.
+        let refused = await p.store.bind(path: sigPath(g), other.entity)
+        XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
+        await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), other.entity)
         assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6e (target)")
     }
 
@@ -266,7 +276,12 @@ final class GrantDispatchTests: XCTestCase {
             ("target", .bytes(g)), ("signer", .bytes(client.identityHash)),
             ("algorithm", .text("ed25519")), ("signature", .bytes(try XCTUnwrap(genuine.data.bytesAt("signature")))),
         ])
-        await p.store.bind(path: sigPath(g), misnamed.entity)
+        // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
+        // verify at the slot, and the slot holds a verified signature — so the plant goes
+        // through the test seam to keep validateOwnGrant's own clause observable.
+        let refused = await p.store.bind(path: sigPath(g), misnamed.entity)
+        XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
+        await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), misnamed.entity)
         assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6f (signer)")
     }
 }

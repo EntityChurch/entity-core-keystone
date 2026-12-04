@@ -26,7 +26,11 @@ package peer
 // core-only peer registers zero consumers, but the seam is exercised on every
 // bind.
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
+)
 
 // TreeEvent is a tree-change event (§6.10).
 type TreeEvent struct {
@@ -121,10 +125,18 @@ func (s *Store) GetByHash(h []byte) (Entity, bool) {
 	return e, ok
 }
 
-// Bind binds path to entity e (putting e in the content store first). Fires
-// tree consumers outside the lock when the binding changes.
-func (s *Store) Bind(path string, e Entity) {
-	s.bindWhen(path, e, false)
+// Bind binds path to entity e (putting e in the content store first) and reports
+// whether it bound. Fires tree consumers outside the lock when the binding changes.
+//
+// S-10 (post-0.8.3.25 rev 4, §3.5 *Signature storage*) IS ENFORCED HERE, because this
+// is the one choke point every bind passes through — envelope ingest, tree:put,
+// register, bootstrap, and anything a host does through Peer.Store(). A path of the
+// invariant-pointer form /{signer}/system/signature/{hex(target)} binds only an entity
+// that verifies AT THAT SLOT (signatureVerifiesAtSlot); a slot holding one that does
+// not verify is reclaimed by one that does; a verified binding is never displaced.
+// A refused bind returns false and writes nothing, not even to the content store.
+func (s *Store) Bind(path string, e Entity) bool {
+	return s.bindWhen(path, e, false)
 }
 
 // BindIfAbsent binds path to e only if nothing is bound there, as one step under
@@ -136,13 +148,25 @@ func (s *Store) BindIfAbsent(path string, e Entity) bool {
 }
 
 func (s *Store) bindWhen(path string, e Entity, onlyIfAbsent bool) bool {
-	s.PutEntity(e)
 	next := hexOf(e.Hash)
+	signerPID, targetHex, isSlot := signatureSlot(path)
+	if isSlot && !signatureVerifiesAtSlot(e, signerPID, targetHex, s.GetByHash) {
+		return false
+	}
+	s.PutEntity(e)
 	s.mu.Lock()
 	prev, had := s.tree[path]
 	if onlyIfAbsent && had {
 		s.mu.Unlock()
 		return false
+	}
+	if isSlot && had && prev != next {
+		// Never displace a verified binding. The check and the write are one step
+		// under the lock; the resolver reads the maps directly (the lock is held).
+		if cur, ok := s.content[prev]; ok && signatureVerifiesAtSlot(cur, signerPID, targetHex, s.getByHashLocked) {
+			s.mu.Unlock()
+			return false
+		}
 	}
 	s.tree[path] = next
 	changed := prev != next
@@ -155,6 +179,69 @@ func (s *Store) bindWhen(path string, e Entity, onlyIfAbsent bool) bool {
 		}
 	}
 	return true
+}
+
+func (s *Store) getByHashLocked(h []byte) (Entity, bool) {
+	e, ok := s.content[hexOf(h)]
+	return e, ok
+}
+
+// signatureSlot parses a §3.5 invariant pointer, /{signer}/system/signature/{hex},
+// into the slot's signer peer-id and target hex. Any other path is not a slot.
+func signatureSlot(path string) (signerPID, targetHex string, ok bool) {
+	if len(path) < 2 || path[0] != '/' {
+		return "", "", false
+	}
+	rest := path[1:]
+	i := indexByte(rest, '/')
+	if i <= 0 {
+		return "", "", false
+	}
+	const mid = "/system/signature/"
+	tail := rest[i:]
+	if len(tail) <= len(mid) || tail[:len(mid)] != mid {
+		return "", "", false
+	}
+	h := tail[len(mid):]
+	if indexByte(h, '/') >= 0 {
+		return "", "", false
+	}
+	return rest[:i], h, true
+}
+
+// signatureVerifiesAtSlot is S-10's test: sig is a system/signature whose target is
+// the slot's target, whose signer resolves (through resolve — the content store) to a
+// system/peer whose peer_id_of is the slot's signer, whose algorithm (when present) is
+// that peer's key_type, and whose bytes verify under that key. The signer comparison
+// is what makes the F-1 class — a party's signature filed at another peer's slot —
+// unbindable.
+func signatureVerifiesAtSlot(sig Entity, signerPID, targetHex string, resolve func([]byte) (Entity, bool)) bool {
+	if sig.Type != "system/signature" {
+		return false
+	}
+	target, ok := sig.Bytes("target")
+	if !ok || hexOf(target) != targetHex {
+		return false
+	}
+	signerH, ok := sig.Bytes("signer")
+	if !ok {
+		return false
+	}
+	signerPeer, ok := resolve(signerH)
+	if !ok || signerPeer.Type != "system/peer" {
+		return false
+	}
+	pid, ok := peerIDOf(signerPeer)
+	if !ok || pid != signerPID {
+		return false
+	}
+	if alg, present := sig.Field("algorithm"); present {
+		kt, _ := signerPeer.Text("key_type")
+		if alg.Kind != cbor.KindText || alg.Text != kt {
+			return false
+		}
+	}
+	return VerifySignature(sig, signerPeer)
 }
 
 // Unbind removes the binding at path. Fires a delete event when one was present.

@@ -386,13 +386,21 @@ let r_d ~check =
     | Some b -> String.mapi (fun i c -> if i = 0 then Char.chr (Char.code c lxor 1) else c) b
     | None -> ""
   in
-  Store.bind p.Peer.store ~path:(sig_path p g)
-    (Model.make ~typ:"system/signature"
-       (Cbor.Map
-          [ (Cbor.Text "target", Cbor.Bytes g.Model.hash);
-            (Cbor.Text "signer", Cbor.Bytes p.Peer.identity.Identity.identity_hash);
-            (Cbor.Text "algorithm", Cbor.Text "ed25519");
-            (Cbor.Text "signature", Cbor.Bytes bad_bytes) ]));
+  (* S-10 (2026-10-07): no checked bind can put an unverifiable signature at a slot any
+     more -- [Store.bind] silently refused this one, and the row went on passing as a
+     copy of 6c (no signature bound). It is staged with the test-only [Store.bind_raw]
+     (a corrupted slot), and the row now asserts the slot really holds it. *)
+  let bad =
+    Model.make ~typ:"system/signature"
+      (Cbor.Map
+         [ (Cbor.Text "target", Cbor.Bytes g.Model.hash);
+           (Cbor.Text "signer", Cbor.Bytes p.Peer.identity.Identity.identity_hash);
+           (Cbor.Text "algorithm", Cbor.Text "ed25519");
+           (Cbor.Text "signature", Cbor.Bytes bad_bytes) ])
+  in
+  Store.bind_raw p.Peer.store ~path:(sig_path p g) bad;
+  check "R-d row 6b fixture: the slot holds the unverifiable signature"
+    (Store.hash_at p.Peer.store ~path:(sig_path p g) = Some bad.Model.hash);
   check "R-d row 6b: signature names the grant and the local signer, bytes do not verify -> 403 permission_denied"
     (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "permission_denied"));
   (* 6c: no signature bound at the pointer. PLANT DS: treat a missing signature as valid. *)

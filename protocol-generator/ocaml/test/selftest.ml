@@ -699,6 +699,9 @@ let () =
      withdrawal and count, the per-revoker quota, grow-only withdrawals, S-13's
      undeclared constraint key skips the entry. *)
   M1_rev4.rev4 ~check;
+  (* post-0.8.3.25 rev 4 S-10 (2026-10-07): verify-before-bind at every signature slot,
+     the F-1 wrong-slot shape; core proposal Y-2: one encoding per varint. *)
+  M1_s10.s10 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -780,8 +783,15 @@ let () =
      carried as the target, multi-granter withdrawal and count, the per-revoker quota,
      grow-only withdrawals/; S-13's undeclared constraint key skips the entry. S7d's six
      rows re-pointed from granter_may_revoke to case_b_decide (count unchanged).
+     1100 = 1090 + 10 (2026-10-07, test/m1_rev4.ml X: unregister into the grow-only sets,
+     M6 on the normal path).
+     1156 = 1100 + 56 (2026-10-07, post-0.8.3.25 rev 4 S-10 + core proposal Y-2,
+     test/m1_s10.ml): S10 store 25, S10 peer 15 (tree put junk/genuine/junk, F-1 wrong
+     slot, ingest, own-signature slots), Y2 15 (one encoding per varint: codec, peer_id,
+     hello, authenticate, content_hash); + 1 R-d 6b fixture row (the corrupted slot is
+     staged with Store.bind_raw and asserted).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1090 in
+  let floor = 1156 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1
