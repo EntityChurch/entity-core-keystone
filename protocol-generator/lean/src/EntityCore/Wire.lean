@@ -202,7 +202,8 @@ and `params = {}` reached the handler (`200`). Now:
   (`system/peer-id`) are text strings — a path is typed by STRING-NESS only (§2.6): typing
   never calls `validate_absolute_path`, so every `invalid_path` arm stays reachable;
 - `author`, `capability` (`system/hash`) are byte strings;
-- `expires_at` is a `primitive/uint`; `once` a `primitive/bool`;
+- `expires_at` is a `primitive/uint`. (`once`, a `primitive/bool` here until 0.8.3.40, is no
+  longer a member: it left the core, so `once: 5` is an unknown member and is ignored);
 - `params` is a `core/entity` **whose `content_hash` binds it** (§1.8; D-2 makes it "MUST at
   member types"): the receive boundary's own entity test `wireEntityE` (a non-empty text
   `type`, a `data`, a byte-string `content_hash` of a form this peer runs, equal to the hash
@@ -235,7 +236,6 @@ def executeFieldsTyped (exec : Entity) : Bool :=
   let isNonEmptyText (v : Value) : Bool := match v with | .text t => !t.isEmpty | _ => false
   let isBytes (v : Value) : Bool := match v with | .bytes _ => true | _ => false
   let isUInt (v : Value) : Bool := match v with | .uint _ => true | _ => false
-  let isBool (v : Value) : Bool := match v with | .bool _ => true | _ => false
   let isTextArray (v : Value) : Bool := match v with | .array xs => xs.all isText | _ => false
   let member (m : Value) (k : String) (ok : Value → Bool) : Bool :=
     match mapGet m k with | none => true | some v => ok v
@@ -263,8 +263,14 @@ def executeFieldsTyped (exec : Entity) : Bool :=
     | _ => false
   ["request_id", "uri", "operation", "audience"].all (is · isText)
     && is "request_id" isNonEmptyText   -- D-11: "any non-empty string"
-    && ["author", "capability"].all (is · isBytes)
-    && is "expires_at" isUInt && is "once" isBool
+    -- -41-B G4 (DRAFT 6): `author` and `capability` are `system/hash`, judged at member
+    -- types by whether they DECODE (§4.11's row: a truncated varint, an empty digest). An
+    -- unrun format decodes and is G4's named 400 later. BEFORE (until 2026-12-01):
+    -- bytes-ness only, so `h'02'` reached the lookup (401 / 403).
+    && ["author", "capability"].all (is · fun v => match v with
+         | .bytes b => classifyHash b != .malformed
+         | _ => false)
+    && is "expires_at" isUInt
     && is "params" isBoundEntity
     && is "resource" isResourceTarget
     && is "bounds" isBounds
@@ -282,7 +288,7 @@ def isConnectionUri (uri : String) : Bool :=
 
 /-- The members that bind a request to an AUTHOR (amendment DRAFT 3, D-13 with D-6): a connect
 EXECUTE carries none of them — a connect operation has no author and no signature, so on one
-they are claims nobody signed. `once` is not here: it stays D-7's. -/
+they are claims nobody signed. -/
 def connectAuthoringMembers : List String := ["author", "capability", "audience", "expires_at"]
 
 /-- **The sender's halves of amendment DRAFT 2, as ONE test at the one send point.**

@@ -179,7 +179,9 @@ let r_u ~check =
      BEFORE: "-> relaxes nothing". *)
   check "R-u PD-2 relaxation: the same credential, peers [X SHA-256] (X recorded) -> -I: still relaxes to the target" (relax shaped);
   (* ── (6) mint ── *)
-  let caller_cap = token_of [ peers_grant [ "*" ] ] in
+  (* Re-pointed 2026-12-01 (-41-C F2): the caller capability names its granter, which
+     configure's policy-path check reads; count unchanged. *)
+  let caller_cap = granted_token_of [ peers_grant [ "*" ] ] in
   let mint_grants peers =
     Cbor.Array
       [ Cbor.Map

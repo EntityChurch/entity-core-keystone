@@ -331,17 +331,20 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
         (case r of OutRefused _ -> True; _ -> False, n) `shouldBe` (True, 0)
 
   -- ── D-7 ──────────────────────────────────────────────────────────────────
-  describe "D-7: once: true on a connect operation is judged at §4.7 step 4" $ do
-    it "(D7a) unimplemented connect op -> 501 unsupported_operation; second authenticate -> 409; renew -> 400 invalid_request" $ do
+  -- 0.8.3.40 (`once` leaves the core): D-7 is withdrawn. `once` is an unknown member,
+  -- ignored (§2.10), so renew carrying it is served and `once: 5` is admitted. BEFORE
+  -- (until 2026-12-01): renew 400 invalid_request; `once: 5` 400 at admission.
+  describe "D-7 (withdrawn at 0.8.3.40): once: true on a connect operation changes nothing" $ do
+    it "(D7a) unimplemented connect op -> 501 unsupported_operation; second authenticate -> 409; renew -> 200" $ do
       h <- newH False
       let o = [(VText "once", VBool True)]
       a <- connectOn h "ping" o
       b <- connectOn h "authenticate" o
       c <- connectOn h "renew" o
-      [a, b, c] `shouldBe` [(501, Just "unsupported_operation"), (409, Just "connection_already_established"), (400, Just "invalid_request")]
-    it "(D7b) once: 5 is member types (step 1a): 400 invalid_request at admission" $
+      (a, b, fst c) `shouldBe` ((501, Just "unsupported_operation"), (409, Just "connection_already_established"), 200)
+    it "(D7b) once: 5 is an unknown member since 0.8.3.40: admitted" $
       admission False False (setMembers (makeConnectExecute "o5" "ping" (makeEntity "primitive/any" (VMap []))) [(VText "once", VUInt 5)])
-        `shouldBe` AdmitRefuse 400 "invalid_request"
+        `shouldBe` Admit
 
   -- ── D-8 ──────────────────────────────────────────────────────────────────
   describe "D-8: a refusal that read no request_id carries \"\"; a sender never writes \"\"" $ do
@@ -426,18 +429,22 @@ spec = describe "K-31-1: amendment DRAFT 2 (the fold corrected where it contradi
       (fst r0, r1) `shouldBe` (200, (403, Just "permission_denied"))
 
   -- ── §3.9 ─────────────────────────────────────────────────────────────────
-  describe "§3.9: a zero authenticate grant.token" $
-    it "(Z) authenticate.grant {token: 33 zero bytes}, nothing included -> 400 invalid_request" $ within $
+  -- ── §3.9 / -41-A Z-h, Z-i ─────────────────────────────────────────────────
+  -- -41-A Z1 gives the zero hash its bytes, and nothing at authenticate resolves
+  -- `token` (§4.4), so a ZERO_HASH token is of its declared type: the session
+  -- establishes and the grant confers nothing (Z-h, CSF-14). A token that does not
+  -- decode is not a system/hash: 400 invalid_request at §4.7 step 4 (Z-i). BEFORE
+  -- (until 2026-12-01): the zero token was 400 here, and the test altered params
+  -- after the proof, so it could not have seen an establishment.
+  describe "§3.9 / -41-A Z-h, Z-i: an authenticate grant.token" $ do
+    let withToken tok w = authFrameAsWith helloIdentity (wBinding w) "z" [(VText "grant", VMap [(VText "token", VBytes tok)])]
+    it "(Z) grant {token: ZERO_HASH}, nothing included -> 200, established (Z-h)" $ within $
       withListeningPeer $ \_ port -> withConn port $ \w -> do
-        let frame = case envelopeOfFrame (authFrameAs helloIdentity (wBinding w) "z") of
-              Right (Envelope root inc) ->
-                -- the grant rides inside the authenticate params, which the proof
-                -- covers; the refusal is structure (step 4), ahead of the proof.
-                let auth = maybe (error "no params") id (entityField root "params")
-                    auth' = setMembers auth [(VText "grant", VMap [(VText "token", VBytes (BS.replicate 33 0))])]
-                 in encode (envelopeToCbor (Envelope (setMembers root [(VText "params", entityToCbor auth')]) inc))
-              Left e -> error (show e)
-        a <- rxSend w frame
+        a <- rxSend w (withToken (BS.cons 0x00 (BS.replicate 32 0)) w)
+        fst (code a) `shouldBe` 200
+    it "(Z-i) grant {token: h''} -> 400 invalid_request (a connect field not of its type)" $ within $
+      withListeningPeer $ \_ port -> withConn port $ \w -> do
+        a <- rxSend w (withToken BS.empty w)
         code a `shouldBe` (400, "invalid_request")
   where
     reqTree h cap capSig = do

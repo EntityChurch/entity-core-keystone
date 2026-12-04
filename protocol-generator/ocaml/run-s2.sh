@@ -338,7 +338,22 @@ kat() {
 #         validity/revocation, revoke-on-replace skipped, its failure swallowed, the nonce
 #         dropped, -M step 2 dropped, parent expiry skipped, ttl skipped at the sender --
 #         each turned named rows red (test/m1_fold39.ml).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2728}"
+#  2730 = 2728 + 2 (2026-12-01, core 0.8.3.40-.41; test/m1_fold39.ml "P B1" 2): a replaced
+#         token's marker that does not land unbinds the fresh issuance record (B1, record and
+#         revocation are one step). Plant P-B1 (drop the unbind) turned exactly those 2 red.
+#         Re-derived, count unchanged: 17 rows asserting withdrawn `once` behaviour (.40) --
+#         m1_draft7 O1 3 / O6 2 / O10, m1_align AL2a / AL2b / AL7 2, m1_fold D1 3 / D2,
+#         m1_amend2 D1 / D7 3 -- each now reads `once` as an unknown member (§2.10).
+#  2804 = 2802 + 2 (2026-12-01, -41-B G14 DRAFT 10: test/m1_d41.ml g14, plant P-G14).
+#  2802 = 2730 + 72 (2026-12-01, -41-A DRAFT 6 / -41-B DRAFT 9 / -41-C DRAFT 7 at
+#         entity-core-protocol 51ce6d6; test/m1_d41.ml 72): the rows go 934d066e does not
+#         drive -- expected_hash's arms, get mode/limit/offset and R28, G9, Z-h/Z-i, G4's
+#         member-types decode test, G7's store-held chain, F2 (configure + revoke paths),
+#         F4, F9's re-read of the kept chain. Seven plants, each red on exactly its rows.
+#         Re-pointed, count unchanged: fixtures that leaned on the store for a chain's
+#         identities (G7), a granter-less caller cap at configure (F2), an unrun-format
+#         "non-matching" expected_hash (Z2), and ZT (Z-h: 200).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2804}"
 
 core() {
   local out

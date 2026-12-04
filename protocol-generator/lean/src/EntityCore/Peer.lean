@@ -411,10 +411,21 @@ def seedEntryGrants (peer : Peer) (e : Entity) : IO (List Value) := do
 
 -- ── resolution (included ∪ store) ─────────────────────────────────────────────
 
-def resolveHash (peer : Peer) (env : Envelope) (h : ByteArray) : IO (Option Entity) := do
+/-- `carried := true` is the REQUEST PATH's resolver (-41-B G7, DRAFT 5): a request's chain —
+its links, the `system/peer` of each granter, signer and grantee, the signatures over its links
+— is read from the request's `included` and from NOWHERE ELSE (§6.5: *"A capability that is not
+carried and is named only by hash is not presented"*; §6.8: *"that the content store holds it
+admits it for no one"*). The default (`included`, then the store) stays for the readers that are
+not a request's chain verification: a mint's frame of an already-verified capability, a stored
+authority read through `durableEnv`, persistence. BEFORE (until 2026-12-01): `verifyRequest`
+collected and walked the chain through the store too, so a caller's unsigned leaf with `parent`
+= any P answered `400 chain_depth_exceeded` exactly when the store held a chain 64 or more deep
+under P (G7-b) — one bit about the store, from a name. -/
+def resolveHash (peer : Peer) (env : Envelope) (h : ByteArray) (carried : Bool := false) :
+    IO (Option Entity) := do
   match includedGet env h with
   | some e => pure (some e)
-  | none => EntityCore.Store.getByHash peer.store h
+  | none => if carried then pure none else EntityCore.Store.getByHash peer.store h
 
 /-- ALL `system/signature` entities in `included` targeting `target`. A LIST, never a pick: it
 locates, it decides nothing — every check that a named signer signed is `signatureVerifies`
@@ -453,11 +464,17 @@ def signatureVerifies (env : Envelope) (target signerId : ByteArray) (signer : E
 -- ── §5.5 resolve layer: build the ResolvedChain for the pure verdict ──────────
 
 inductive ChainErr | unreachable | tooDeep
+  /-- -41-B G4 / -41-C G11: a `parent` under a hash format this peer does not run — `400
+  unsupported_content_hash_format`, named, never looked up or read as a miss. -/
+  | unrun
 
-/-- Collect the authority chain leaf→root (§5.5), resolving parents via store∪
-included; structural only (no sig work). `tooDeep` past 64, `unreachable` on a
-missing parent. -/
-partial def collectChain (peer : Peer) (env : Envelope) (cap : Entity) :
+/-- Collect the authority chain leaf→root (§5.5); structural only (no sig work). Walked
+from the leaf, the FIRST failing link deciding (-41-C G11): past the depth bound `tooDeep`
+(`400 chain_depth_exceeded`, `depth` counting delegations, a root alone being 0); a `parent`
+under a format this peer does not run `unrun` (G4); one that does not decode, has a wrong
+width, is `ZERO_HASH` or does not resolve `unreachable` (`403`). With `carried := true` the
+parents are resolved from the request's `included` alone (G7). -/
+partial def collectChain (peer : Peer) (env : Envelope) (cap : Entity) (carried : Bool := false) :
     IO (Except ChainErr (List Entity)) := do
   let rec go (current : Entity) (depth : Nat) (acc : List Entity) :
       IO (Except ChainErr (List Entity)) := do
@@ -466,25 +483,31 @@ partial def collectChain (peer : Peer) (env : Envelope) (cap : Entity) :
       let acc := current :: acc
       match bytesField current "parent" with
       | none => pure (.ok acc.reverse)
-      | some ph => match ← resolveHash peer env ph with
-                   | some parent => go parent (depth + 1) acc
-                   | none => pure (.error .unreachable)
+      | some ph =>
+        match classifyHash ph with
+        | .unrun => pure (.error .unrun)
+        | .ok => match ← resolveHash peer env ph carried with
+                 | some parent => go parent (depth + 1) acc
+                 | none => pure (.error .unreachable)
+        | _ => pure (.error .unreachable)
   go cap 0 []
 
 /-- §5.5a per-link granter frame: no granter field → local (multisig M3 root);
 single-sig granter resolves to its identity's peer_id; unresolvable / no pubkey
 → none (hard-fail). -/
-def linkGranterPeer (peer : Peer) (env : Envelope) (cap : Entity) : IO (Option String) := do
+def linkGranterPeer (peer : Peer) (env : Envelope) (cap : Entity) (carried : Bool := false) :
+    IO (Option String) := do
   match bytesField cap "granter" with
   | none => pure (some peer.localPeer)
-  | some gh => match ← resolveHash peer env gh with
+  | some gh => match ← resolveHash peer env gh carried with
                | some g => pure (EntityCore.Identity.peerIdOf g)   -- §7.4 peer_id_of
                | none => pure none
 
 /-- Resolve one chain entity into a `Capability.ResolvedLink` (granter frame, sig
 validity over the FFI, grantee resolvability). -/
-def resolveLink (peer : Peer) (env : Envelope) (cap : Entity) : IO EntityCore.Capability.ResolvedLink := do
-  let granterPeer ← linkGranterPeer peer env cap
+def resolveLink (peer : Peer) (env : Envelope) (cap : Entity) (carried : Bool := false) :
+    IO EntityCore.Capability.ResolvedLink := do
+  let granterPeer ← linkGranterPeer peer env cap carried
   -- §5.5 signature, 0.8.3.29 F159: ANY signature over the link by its granter that verifies
   -- against the granter identity suffices (`signatureVerifies`). This took the FIRST signature
   -- over the link (`findSignature`) and then judged its signer and its bytes, so one extra
@@ -492,13 +515,13 @@ def resolveLink (peer : Peer) (env : Envelope) (cap : Entity) : IO EntityCore.Ca
   -- chain (measured: `session_amend_f159_any_link_signature_suffices`, 403).
   let sigValid ← do
     match bytesField cap "granter" with
-    | some gh => match ← resolveHash peer env gh with
+    | some gh => match ← resolveHash peer env gh carried with
                  | some granter => pure (signatureVerifies env cap.hash gh granter)
                  | none => pure false
     | none => pure false
   let granteeResolvable ← do
     match bytesField cap "grantee" with
-    | some gh => pure (← resolveHash peer env gh).isSome
+    | some gh => pure (← resolveHash peer env gh carried).isSome
     | none => pure false
   let isMultiSig := match field cap "granter" with | some (.map _) => true | _ => false
   pure { entity := cap, granterPeer, sigValid, granteeResolvable, isMultiSig }
@@ -515,7 +538,7 @@ evaluates was minted there. The quorum arm is UNCHANGED and still resolves M6
 against the LOCAL peer — §1.4 refuses a multi-signature root in a foreign frame
 outright, and `Capability.verifyChainRootedAt` is where that lands. -/
 def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
-    (rootPeer : String := peer.localPeer) :
+    (rootPeer : String := peer.localPeer) (carried : Bool := false) :
     IO EntityCore.Capability.RootAuthority := do
   match field root "granter" with
   | some (.map _) => do
@@ -533,7 +556,7 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
       -- root verifies — `isLocal` (derived peer_id, §7.4) and `verified` below; the pure
       -- `multiSigRootOk` asks for a signer that is both. No other field of the granter is read.
       let signers ← signersHashes.mapM (fun sh => do
-        let p ← resolveHash peer env sh
+        let p ← resolveHash peer env sh carried
         let isLocal := match p with
           | some pe => EntityCore.Identity.peerIdOf pe == some peer.localPeer   -- §7.4
           | none => false
@@ -552,7 +575,7 @@ def rootAuthorityOf (peer : Peer) (env : Envelope) (root : Entity)
       -- single-sig: existing behavior
       let isLocal ← (do
         match bytesField root "granter" with
-        | some gh => match ← resolveHash peer env gh with
+        | some gh => match ← resolveHash peer env gh carried with
                      | some g => pure (EntityCore.Identity.peerIdOf g == some rootPeer)   -- §7.4
                      | none => pure false
         | none => pure false)
@@ -587,7 +610,8 @@ path is never read. Store read — the A-LEAN-2 boundary, kept OUT of the pure c
 
 Termination is by FUEL, not `partial`: `collectChain` admits at most 65 links (depth
 0‥64), so 64 + 1 steps reach any root it accepts, and running out reads as revoked. -/
-def isRevokedE (peer : Peer) (env : Envelope) (cap : Entity) : IO (Except String Bool) := do
+def isRevokedE (peer : Peer) (env : Envelope) (cap : Entity) (carried : Bool := false) :
+    IO (Except String Bool) := do
   go (64 + 1) cap []
 where
   go : Nat → Entity → List ByteArray → IO (Except String Bool)
@@ -602,7 +626,7 @@ where
     | .ok false => pure ()
     match bytesField current "parent" with
     | none => pure (.ok false)                                       -- root reached
-    | some ph => match ← resolveHash peer env ph with
+    | some ph => match ← resolveHash peer env ph carried with
                  | none => pure (.ok true)                           -- unresolvable link
                  | some parent => go fuel parent (current.hash :: visited)
 
@@ -703,10 +727,26 @@ def parentValid (peer : Peer) (ph : ByteArray) (now : UInt64) : IO Bool := do
   match ← EntityCore.Store.getByHash peer.store ph with
   | none => pure false
   | some p =>
-    if !EntityCore.Capability.temporalFieldsRepresentable p then pure false
-    else match EntityCore.Capability.linkValidity p now with
-    | .valid => pure !(← isRevoked peer durableEnv p)
-    | _ => pure false
+    -- -41-C F9 (DRAFT 3 / DRAFT 5): the chain is the one the minting peer KEPT (`register` /
+    -- `configure` retain every link, `retainAuthority`), and the check re-reads the facts
+    -- about it that can change after the mint: that it is still held (a link no longer held
+    -- → not valid), every link's validity interval, every link's revocation (`isRevoked`)
+    -- and the root's issuance record (§5.5 *Root trust*). Signatures and linkage were
+    -- verified when it was persisted and cannot change. A read failure fails closed.
+    -- BEFORE (until 2026-12-01): only the named link's interval and the chain's markers.
+    match ← collectChain peer durableEnv p with
+    | .error _ => pure false
+    | .ok chain =>
+      let linkOk (l : Entity) : Bool :=
+        EntityCore.Capability.temporalFieldsRepresentable l
+        && (match EntityCore.Capability.linkValidity l now with | .valid => true | _ => false)
+      if !chain.all linkOk then return false
+      if ← isRevoked peer durableEnv p then return false
+      match chain.getLast? with
+      | none => pure false
+      | some root => match ← holdsIssuanceRecord peer root.hash with
+        | .ok true => pure true
+        | _ => pure false
 
 /-- `keep`'s identity, key-type and bytes checks (b–d below), in that order, shared by the
 peer's own keep (`keepCore`) and a remote caller's (`signatureHandler`, 0.8.3.32). Answers the
@@ -940,6 +980,11 @@ inductive ReqVerdict | allow | authnFail | authzDeny | chainTooDeep | unresolvab
   trust (the chain step, `rootTrustRecord`) and answered at once, `capability_revoked` when a
   link carried a marker, else `capability_denied`, ahead of scope and validity. -/
   | noRecord
+  /-- -41-B G4: an address the request path resolves — `author`, `capability`, the leaf
+  `grantee`, a `parent`, a single-sig `granter`, an interior `grantee`, any listed multisig
+  signer — is under a hash format this peer does not run: `400
+  unsupported_content_hash_format`, NAMED by `request`, at the step that resolves it. -/
+  | unsupportedFormat
   deriving BEq
 
 /-- §5.2 step 2, author authentication (signature over the exec) — the 401 class.
@@ -964,11 +1009,11 @@ def authenticateExec (env : Envelope) : Option ByteArray :=
       if signatureVerifies env exec.hash a author then some a else none
 
 /-- The §5.5 verdict with S-6's validity codes, on a collected chain rooted at THIS peer. -/
-def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) :
+def chainOutcomeOf (peer : Peer) (env : Envelope) (chain : List Entity) (carried : Bool := false) :
     IO EntityCore.Capability.ChainOutcome := do
-  let links ← chain.mapM (resolveLink peer env)
+  let links ← chain.mapM (resolveLink peer env · carried)
   let auth ← match chain.getLast? with
-    | some root => rootAuthorityOf peer env root
+    | some root => rootAuthorityOf peer env root (carried := carried)
     | none => pure (.single false)
   let now ← EntityCore.Net.nowMs ()
   pure (EntityCore.Capability.classifyChain { links, rootAuthority := auth } peer.localPeer now)
@@ -1006,62 +1051,105 @@ def issuanceRecordStep (peer : Peer) (chain : List Entity) : IO (Option ReqVerdi
   | .ok true => pure none
   | .ok false => pure (some .noRecord)
 
-/-- The resolve layer: envelope → ResolvedChain → pure `Capability.classifyChain`,
-plus §5.2 author authn (crypto, shell) + revocation (store, shell).
+/-- -41-B G4 at the chain step, over the COLLECTED chain (leaf first): every address inside
+it that the walk resolves — each single-sig `granter`, each INTERIOR `grantee` (the leaf's was
+tested before collection), and EVERY entry of a multi-granter's `signers`, whatever count the
+threshold would reach (DRAFT 7: §5.5's M4 loop and root check stop early, so a test made only
+where a signer happens to be looked up would answer one root two ways by its place in the
+list). A candidate signature's `signer` is only COMPARED (§5.2 `signature_verifies`), never
+resolved, so it is never tested here (G4 arm (d)): refusing it would let anyone who can add to
+`included` deny an honest request. `minted_under` is a presence test, not a resolution. -/
+def chainHasUnrunAddress (chain : List Entity) : Bool :=
+  let unrun (h : ByteArray) : Bool := classifyHash h == .unrun
+  (chain.zipIdx).any (fun (l, i) =>
+    (match field l "granter" with
+     | some (.bytes g) => unrun g
+     | some (.map _) =>
+       match (field l "granter").bind (fun g => mapGet g "signers") with
+       | some (.array xs) => xs.any (fun x => match x with | .bytes b => unrun b | _ => false)
+       | _ => false
+     | _ => false)
+    || (i > 0 && (match bytesField l "grantee" with | some g => unrun g | none => false)))
 
-Revision 11 (B5), the chain step's FIRST test: the leaf link's `grantee` is compared with
-the request's `author` BY HASH before anything is resolved. A well-formed grantee that is
-not the author → 403 `capability_denied` (resolving it would only decide WHICH refusal);
-`401 unresolvable_grantee` is kept for an absent, zero or malformed grantee, or the
-author's own that does not resolve. -/
+/-- §5.2 request verification → the verdict. The order, as 0.8.3.41 states it and -41-B
+G4/G7 and -41-C G10/G11 settle it (the drafts at protocol 51ce6d6):
+
+1. the `author`: under a format this peer does not run → `400
+   unsupported_content_hash_format`, named (G4: §1.2 refuses an address *"at the point anything
+   resolves it"*, never as a miss); not carried, or no signature by it over the root verifies
+   → `401` (any verifying author signature suffices, D-5).
+2. the `capability`: under an unrun format → the named `400`; not carried → `403`.
+3. the leaf's `grantee`, which reads only the leaf, BEFORE anything is resolved (G10, G11):
+   absent, not decoding, or `ZERO_HASH` (recognized by value before any format test, -41-A Z1)
+   → `401 unresolvable_grantee`; under an unrun format → the named `400`; any other not
+   well-formed (a wrong width) → `401`; not the `author` → `403`. (The author it equals was
+   resolved from `included` at step 1, so no lookup follows.)
+4. the chain, collected ONCE over what the request CARRIES (G7, `collectChain (carried :=
+   true)`), the first failing link from the leaf deciding: too deep `400
+   chain_depth_exceeded`; a `parent` under an unrun format the named `400`; one that does not
+   decode or is not carried `403`.
+5. the `minted_under` test over that collection (B C-10).
+6. every address that collection reached, format-tested (G4, `chainHasUnrunAddress`).
+7. every other link test (`chainOutcomeOf`), then validity, revocation (`isRevokedE` walks the
+   same carried links; its marker reads stay store reads) and the issuance record — the last
+   three DECIDED here and ANSWERED by `dispatch` after scope.
+
+BEFORE (until 2026-12-01): the chain was collected and walked through `included` ∪ the
+store (G7's disclosure); the leaf grantee also had to resolve through the store; and an
+address under an unrun format was read as a miss (`401` / `403`) rather than named. -/
 def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
   let exec := env.root
+  let authorH := bytesField exec "author"
+  -- 1. the author's format (G4), then authentication.
+  if let some a := authorH then
+    if classifyHash a == .unrun then return .unsupportedFormat
   match authenticateExec env with
   | none => pure .authnFail
-  | some _ =>
-        let authorH := bytesField exec "author"
-        -- §5.2 step 3: capability / chain — 403 class.
-        match (bytesField exec "capability").bind (includedGet env) with
-        | none => pure .authzDeny
-        | some cap =>
-          -- B5: the leaf grantee against the author, by hash, before any resolution.
-          let leafGrantee := bytesField cap "grantee"
-          match leafGrantee, authorH with
-          | some g, some a =>
-            if !wellFormedHash g then return .unresolvableGrantee
-            if !baEq g a then return .authzDeny
-            if (← resolveHash peer env g).isNone then return .unresolvableGrantee
-          | _, _ => return .unresolvableGrantee
-          match ← collectChain peer env cap with
-          | .error .tooDeep => pure .chainTooDeep         -- §4.10(b) → 400
-          | .error .unreachable => pure .authzDeny        -- broken chain → 403
-          | .ok chain =>
-            -- B C-10 (ruled): a presented capability that carries `minted_under` — on any
-            -- link of the presented chain — is refused 403 capability_denied. S-15's
-            -- `minted_under` marks a grant minted at a caller's request (the handler's own
-            -- dispatch authority, grantee = this peer); it is never a bearer credential.
-            if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
-            -- The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is its own step
-            -- after revocation, below. BEFORE (-K DRAFT 2, 2026-11-19 → 11-27) root trust read it
-            -- here, ahead of the chain walk, scope and validity (`rootTrustRecord`).
-            match ← chainOutcomeOf peer env chain with
-            | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
-            | .deny => pure .authzDeny
-            | o =>
-              -- §5.2: grantee == author (the chain step), then expiry, then revocation.
-              let granteeOk := match bytesField cap "grantee", authorH with
-                | some g, some a => baEq g a | _, _ => false
-              if !granteeOk then pure .authzDeny
-              else if o == .expired then pure .expired
-              else if o == .notYetValid then pure .notYetValid
-              else match ← isRevokedE peer env cap with
-                | .error _ => pure .storageError
-                | .ok true => pure .revoked
-                | .ok false =>
-                  -- §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation.
-                  match ← issuanceRecordStep peer chain with
-                  | some v => pure v
-                  | none => pure .allow
+  | some a =>
+    -- 2. the capability's format (G4), then whether it is carried.
+    let capH := bytesField exec "capability"
+    if let some c := capH then
+      if classifyHash c == .unrun then return .unsupportedFormat
+    match capH.bind (includedGet env) with
+    | none => pure .authzDeny
+    | some cap =>
+      -- 3. the leaf grantee (G10 / G11 / G4), by value and by hash, before any resolution.
+      match bytesField cap "grantee" with
+      | none => return .unresolvableGrantee
+      | some g =>
+        match classifyHash g with
+        | .zero | .malformed | .wrongWidth => return .unresolvableGrantee
+        | .unrun => return .unsupportedFormat
+        | .ok => if !baEq g a then return .authzDeny
+      -- 4. one collection, over what the request carries (G7).
+      match ← collectChain peer env cap (carried := true) with
+      | .error .tooDeep => pure .chainTooDeep         -- §4.10(b) → 400
+      | .error .unrun => pure .unsupportedFormat      -- G4 → 400, named
+      | .error .unreachable => pure .authzDeny        -- broken chain → 403
+      | .ok chain =>
+        -- 5. B C-10 (ruled): a presented capability that carries `minted_under` — on any
+        -- link of the presented chain — is refused 403 capability_denied. S-15's
+        -- `minted_under` marks a grant minted at a caller's request (the handler's own
+        -- dispatch authority, grantee = this peer); it is never a bearer credential.
+        if chain.any (fun l => (bytesField l "minted_under").isSome) then return .authzDeny
+        -- 6. G4: every address inside the collection.
+        if chainHasUnrunAddress chain then return .unsupportedFormat
+        -- 7. The issuance record is NOT read here (0.8.3.34 §5.2 step 4b): it is its own step
+        -- after revocation, below.
+        match ← chainOutcomeOf peer env chain (carried := true) with
+        | .unresolvableGrantee => pure .unresolvableGrantee   -- §5.5 401 carve-out
+        | .deny => pure .authzDeny
+        | o =>
+          if o == .expired then pure .expired
+          else if o == .notYetValid then pure .notYetValid
+          else match ← isRevokedE peer env cap (carried := true) with
+            | .error _ => pure .storageError
+            | .ok true => pure .revoked
+            | .ok false =>
+              -- §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation.
+              match ← issuanceRecordStep peer chain with
+              | some v => pure v
+              | none => pure .allow
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -1362,7 +1450,9 @@ recorded, the token the last handshake delivered to the same remote identity
 at most one live handshake token per remote. Because this one function serves every handshake
 mint, both ends revoke by the one rule. A marker that does not land fails the mint, and the new
 token is not delivered. The whole step runs under `handshakeLive`'s mutex.
-BEFORE (until 2026-11-27): the replaced token stayed live until it expired. -/
+BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
+B1 (0.8.3.41): the revocation is keyed on the RECORD, and record and revocation are one step:
+a marker that does not land unbinds the fresh record (see the step below). -/
 def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : IO Outcome :=
   peer.handshakeLive.atomically do
   let (grants, ttl, entryExp) ← deriveSeedGrantsTtl peer remotePeer remotePeerId
@@ -1374,11 +1464,20 @@ def currentGrant (peer : Peer) (remotePeer : Entity) (remotePeerId : String) : I
   -- response is sent."* A failed record write fails the mint: `500 storage_error` / `507`, no
   -- token delivered. This peer reuses no token (`handshakeMintAt` mints fresh every time), so
   -- §4.2's reuse clause — *"its issuance record is held"* — has no road here.
+  -- B1 (0.8.3.41 §4.2): recording the fresh token revokes, in the same step, every handshake
+  -- token RECORDED for this identity, delivered or not. One step means both or neither: a
+  -- record that fails revokes nothing (the remote keeps its token), and a marker that fails
+  -- UNBINDS the fresh record, so no recorded, undelivered token stays live beside the one it
+  -- should have replaced. Until 2026-11-29 that record was left bound. Dropping a record only
+  -- narrows (the sweep does the same). `handshakeLive` holds every token this step recorded and
+  -- has the store's lifetime (both in memory: after a restart a token has no record, refused).
   if let .error refusal ← recordIssuance peer token then return refusal
   let key := hex remotePeer.hash
   if let some prev := (← get).get? key then
     if !baEq prev.hash token.hash then
-      if let some refusal ← revokeReplacedHandshake peer prev then return refusal
+      if let some refusal ← revokeReplacedHandshake peer prev then
+        let _ ← EntityCore.Store.tryUnbindReport peer.store (issuanceRecordPath peer.localPeer token.hash)
+        return refusal
   modify (·.insert key token)
   let grantResult := make "system/capability/grant" (.map [(.text "token", .bytes token.hash)])
   pure (ok grantResult [ (token.hash, token),
@@ -1422,7 +1521,13 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
     | some v@(.map _) =>
       let g := make "system/capability/grant" v
       match bytesField g "token" with
-      | some t => if wellFormedHash t then pure (some g)
+      -- -41-A Z-h / Z-i (CSF-14): nothing at authenticate resolves `token`, so a
+      -- `system/hash` that decodes is of its declared type, `ZERO_HASH` (Z1) included: it
+      -- establishes, and the grant confers nothing. Only one that does not decode (`h''`,
+      -- Z-i) or has a wrong width under the one format this peer runs is not of its type
+      -- (§4.7 step 4). BEFORE (until 2026-12-01): `wellFormedHash`, which refused the zero
+      -- hash (and every all-zero spelling) 400.
+      | some t => if ![HashClass.malformed, .wrongWidth].contains (classifyHash t) then pure (some g)
                   else return err 400 "invalid_request" (some "authenticate: grant.token is not a system/hash")
       | none => return err 400 "invalid_request" (some "authenticate: grant is not a system/capability/grant record {token}")
     | some _ => return err 400 "invalid_request" (some "authenticate: grant is not a map")
@@ -1492,21 +1597,18 @@ def connectRenew (peer : Peer) (conn : Conn) : IO Outcome := do
 - **D-6 (F137)**: a connect EXECUTE carrying `author` or `capability` → `400 invalid_request`.
   Ignoring them would serve an authored, possibly carried `renew` as the carrier's own
   session operation — the seam collapse §4.2a's partition exists to prevent.
-- **D-7 (F129)**: `once: true` → `400 invalid_request` — a connect operation has no `author`,
-  so §4.2b item 1 already refuses it; this places that refusal in §4.7's order.
 - **D-13 (F155 a, DRAFT 3)**: and `audience` or `expires_at` the same — each of the four
   (`Wire.connectAuthoringMembers`) binds a request to an author, and a connect operation has
   none, so on one they are claims nobody signed. Until DRAFT 3 a `renew` carrying `audience`
   alone was served `200`.
-(`once: 5` is a member-types `400` at step 1a, not here.) Step 4 follows steps 2 and 3, so an
-unimplemented operation is still `501` and a second `authenticate` still `409` whatever these
-members hold. -/
+Step 4 follows steps 2 and 3, so an unimplemented operation is still `501` and a second
+`authenticate` still `409` whatever these members hold.
+0.8.3.40 (`once` leaves the core): §4.7 step 4 no longer refuses `once: true` (D-7 is withdrawn).
+`once` is an unknown member, ignored (§2.10), so a `renew` carrying it is served. -/
 def connectStructureFault (exec : Entity) : Option Outcome :=
   if EntityCore.Wire.connectAuthoringMembers.any (fun k => (field exec k).isSome) then
     some (err 400 "invalid_request"
       (some "connect: a connect EXECUTE carries none of author, capability, audience, expires_at"))
-  else if field exec "once" matches some (.bool true) then
-    some (err 400 "invalid_request" (some "connect: once on a connect operation (no author, no key)"))
   else none
 
 /-- The session's own operations. The transport hands this handler only `authenticate`
@@ -1533,7 +1635,7 @@ def connectHandler (peer : Peer) (conn : Conn) (exec : Entity)
   | none | some "" => pure (err 400 "invalid_request" (some "connect: operation absent or not text"))
   -- §4.7 step 2 (§3.3's 501 row): a well-formed connect operation this peer does not
   -- implement is 501 unsupported_operation IN ANY STATE, before state is consulted and
-  -- before step 4 (so `once: true` on one is still 501, D-7) — `hello` included (it is the
+  -- before step 4 — `hello` included (it is the
   -- responder's declaration, not an operation), and `ping` (no keepalive here).
   | some other => pure (err 501 "unsupported_operation" (some s!"connect: {other}"))
 
@@ -1759,7 +1861,24 @@ def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome 
         let marker := match e with | some x => x.typ == "system/deletion-marker" | none => false
         if !(!hasChildren && marker) then entries1 := entries1 ++ [ent]
     | none => entries1 := entries1 ++ [ent]
-  let entries ← entries1.filterM (fun (seg, _, _) => entryVisible peer ctx path seg)
+  let visible ← entries1.filterM (fun (seg, _, _) => entryVisible peer ctx path seg)
+  -- §6.3 pagination, applied to the FILTERED set (`treeListing` orders it by segment):
+  -- `offset` entries skipped, at most `limit` returned. -41-A Z6: `limit: 0` is a present
+  -- value and returns NO entries; absent is the default (all). Not a `primitive/uint` →
+  -- `400 invalid_params`. `count` stays the in-scope filtered total (listing's own comment).
+  -- BEFORE (until 2026-12-01): neither was read, so `limit: 0` listed everything.
+  let params := entityField ctx.exec "params"
+  let uintParam (k : String) : Except String (Option Nat) :=
+    match params.bind (fun p => field p k) with
+    | none => .ok none
+    | some (.uint n) => .ok (some n.toNat)
+    | some _ => .error k
+  let (limit, offset) ← match uintParam "limit", uintParam "offset" with
+    | .ok l, .ok o => pure (l, o.getD 0)
+    | .error k, _ | _, .error k =>
+      return err 400 "invalid_params" (some s!"get: {k} is not an unsigned integer")
+  let paged := visible.drop offset
+  let entries := match limit with | some l => paged.take l | none => paged
   let entryMap := entries.map (fun (seg, hash, hasChildren) =>
     (Value.text seg,
      toCbor (make "system/tree/listing-entry"
@@ -1768,8 +1887,8 @@ def buildListing (peer : Peer) (ctx : DispatchCtx) (path : String) : IO Outcome 
   pure (ok (make "system/tree/listing"
     (.map [(.text "path", .text path),
            (.text "entries", .map entryMap),
-           (.text "count", .uint (UInt64.ofNat entries.length)),
-           (.text "offset", .uint 0)])))
+           (.text "count", .uint (UInt64.ofNat visible.length)),
+           (.text "offset", .uint (UInt64.ofNat offset))])))
 
 /-- Digest byte length for a `content_hash_format` code per the §1.2 seed table,
 or `none` when this peer cannot VERIFY that code. The total wire length is this
@@ -1904,11 +2023,25 @@ def treeGet (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
         pure (err 403 "capability_denied" (some path))
       else
       -- §3.3's `500` row (-K K8): a failed read is `storage_error`, never `404`.
+      -- §6.3 `mode`: "entity" (default) | "hash". -41-A Z6: a PRESENT value is never the
+      -- absent default, and one outside that set (`""` included, or not text) holds a value
+      -- the field does not define: `400 invalid_params` (§5.2, the handler's to judge).
+      -- Judged after the caller's path check, before the read. (`mode` is ignored on a
+      -- listing, as get-request's comment says.) BEFORE (until 2026-12-01): anything but
+      -- "hash" read as the default.
+      let mode := (entityField ctx.exec "params").bind (fun p => field p "mode")
+      match mode with
+      | some (.text m) =>
+        if m != "entity" && m != "hash" then
+          return err 400 "invalid_params" (some "get: mode is \"entity\" or \"hash\"")
+      | some _ => return err 400 "invalid_params" (some "get: mode is not a text string")
+      | none => pure ()
       match ← EntityCore.Store.tryGetAt peer.store path with
       | .error c => pure (err 500 c (some path))
       | .ok (some e) =>
-        let mode := (entityField ctx.exec "params").bind (fun p => textField p "mode")
-        if mode == some "hash" then pure (ok (make "system/hash" (.bytes e.hash)))
+        -- -41-B R28: a `system/hash` entity whose `data` IS the bound hash, a byte string
+        -- (NTS §4.5), never a map that carries it.
+        if (match mode with | some (.text "hash") => true | _ => false) then pure (ok (make "system/hash" (.bytes e.hash)))
         else pure (ok e)
       | .ok none => pure (err 404 "not_found" (some path))
   | _ => pure (err 400 "ambiguous_resource" (some "tree: more than one effective target"))
@@ -1958,7 +2091,7 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
       else do
       let params := entityField ctx.exec "params"
       let entity := params.bind (fun p => field p "entity")
-      let expected := params.bind (fun p => bytesField p "expected_hash")
+      let expected := params.bind (fun p => field p "expected_hash")
       -- D DRAFT 3 item 2 (post-0.8.3.30): path check (above), then, for a WRITE, `put`
       -- admission (structure, then hash), then the expected_hash precondition, then, for a
       -- removal, the binding test. A submission that is not an entity fails on every retry,
@@ -1970,15 +2103,37 @@ def treePut (peer : Peer) (ctx : DispatchCtx) : IO Outcome := do
         | some raw => (admitPut raw).map some
       if let .error refusal := admitted then return refusal
       let write : Option Entity := match admitted with | .ok w => w | .error _ => none
+      -- -41-A Z2/Z3 (§3.9 as drafted): the key's PRESENCE decides whether the put is
+      -- conditional. Absent: unconditional. `ZERO_HASH` (Z1, by value) or a present null (a
+      -- field whose definition says what null means, §1.3 as amended): CAS-create. Any other
+      -- well-formed `system/hash` under a format this peer runs: replace. One that does not
+      -- decode, has a wrong width, or is not a byte string: `400 invalid_params` (§5.2:
+      -- `params.data` is the handler's to judge); one under a format this peer does not run:
+      -- `400 unsupported_content_hash_format` (§1.2) — malformed wins (§4.11). Judged here,
+      -- after the path check and admission (§6.3's order), before the binding test.
+      -- BEFORE (until 2026-12-01): read with `bytesField`, so a present null (or any
+      -- non-bytes value) was the ABSENT case — an unconditional overwrite, the lost update
+      -- -41-A closes — and `h''` / `h'00'` were read as non-zero hashes (409).
+      let cond : Except Outcome (Option (Option ByteArray)) := match expected with
+        | none => .ok none                                   -- unconditional
+        | some .null => .ok (some none)                      -- CAS-create
+        | some (.bytes h) => match classifyHash h with
+          | .zero => .ok (some none)                         -- CAS-create
+          | .ok => .ok (some (some h))                       -- replace
+          | .unrun => .error (err 400 "unsupported_content_hash_format"
+              (some "put: expected_hash names a format this peer does not run"))
+          | _ => .error (err 400 "invalid_params"
+              (some "put: expected_hash is not a well-formed system/hash"))
+        | some _ => .error (err 400 "invalid_params" (some "put: expected_hash is not a system/hash"))
+      let cond ← match cond with | .ok c => pure c | .error o => return o
       -- -K K8 / §3.3's `500` row: a failed read is `storage_error`, never an absence.
       let current ← match ← EntityCore.Store.tryHashAt peer.store path with
         | .ok c => pure c
         | .error c => return err 500 c (some path)
-      let zero33 := ByteArray.mk (List.replicate 33 (0 : UInt8)).toArray
-      let casOk := match expected with
+      let casOk := match cond with
         | none => true
-        | some h => if baEq h zero33 then current.isNone
-                    else match current with | some c => baEq c h | none => false
+        | some none => current.isNone
+        | some (some h) => match current with | some c => baEq c h | none => false
       if !casOk then pure (err 409 "hash_mismatch" (some path))
       else match write with
            -- §6.3: "When `entity` is absent or null: removes the binding at the path. The
@@ -2358,6 +2513,26 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity)
        -- presented capability in its granter's (`withinCaller`).
        else match params with
             | some p => do
+                -- -41-C F2 (DRAFT 3, a new MUST): `configure` is authorized on the path it
+                -- writes, `system/capability/policy/{peer_pattern}` AS WRITTEN (classification
+                -- above has decided its form), whatever `EXECUTE.resource` carries — the same
+                -- predicate `revoke` runs for its marker (the dispatch check on a probe whose
+                -- one target is that path, the grant read in its granter's frame); DENY is
+                -- `403 capability_denied`. After classification's 400s (the caller's own
+                -- bytes), before `scope_exceeds_authority`. An internal call (no capability) is
+                -- the peer's own configuration. BEFORE (until 2026-12-01): only the operation
+                -- was checked, so a grant meant for one entry wrote any peer's, `default`
+                -- included.
+                let coversEntry := match callerCap with
+                  | none => true
+                  | some cap =>
+                    let probe := make "system/protocol/execute" (.map
+                      [ (.text "operation", .text "configure"), (.text "uri", .text "system/capability"),
+                        (.text "resource", .map [(.text "targets", .array [.text ("system/capability/policy/" ++ pp)])]) ])
+                    EntityCore.Capability.checkPermission peer.localPeer (granterPeer.getD peer.localPeer)
+                      probe cap "system/capability" == .allow
+                if !coversEntry then
+                  return err 403 "capability_denied" (some "configure: the capability does not cover the policy entry it writes")
                 if callerCap.isSome
                     && !withinCaller peer callerCap (← presentedFrame peer exec included callerCap) (reqGrantsOf params) then
                   return err 403 "scope_exceeds_authority" (some "configure: grants exceed the caller's capability")
@@ -2452,6 +2627,14 @@ def register (peer : Peer) (exec : Entity) (callerCap : Option Entity := none)
         pure (err 400 "unexpected_params" (some s!"register expects register-request, got {req.typ}"))
       else do
         let manifest := (field req "manifest").getD (.map [])
+        -- -41-C F4 (§3.12, *Resource carries the install path*): the pattern is the
+        -- resource's (`registerPattern`, effective_targets(...)[0]); a PRESENT
+        -- `manifest.pattern` that differs from it — byte inequality (DRAFT 2), a non-text value
+        -- included — is `400 manifest_pattern_mismatch`, and nothing is installed.
+        -- BEFORE (until 2026-12-01): a differing manifest.pattern was ignored.
+        if let some mp := mapGet manifest "pattern" then
+          if (match mp with | .text t => t != pattern | _ => true) then
+            return err 400 "manifest_pattern_mismatch" (some "register: manifest.pattern differs from the resource's pattern")
         let name := match mapGet manifest "name" with | some (.text s) => s | _ => pattern
         let operations := (mapGet manifest "operations").getD (.map [])
         let expressionPath := match mapGet manifest "expression_path" with | some (.text s) => some s | _ => none
@@ -3126,17 +3309,11 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
     -- decoded envelope). Structure needs no signature to judge.
     if !EntityCore.Wire.executeFieldsTyped exec then
       return respond (err 400 "invalid_request" (some "an EXECUTE field is not of its declared type"))
-    -- `once` reads true only as the boolean `true`; `once: false` asks for nothing.
-    let onceSet := field exec "once" matches some (.bool true)
     let expiresAt := uintField exec "expires_at"
     let outcome ← do
       -- §6.5 (established): the connection path goes to the connection handler, no
       -- authentication required (§4.2).
       if isConnect then
-        -- Amendment DRAFT 2, D-7 (F129): `once: true` on a connect operation is judged at §4.7
-        -- STEP 4, inside the connection handler (`connectHandler`) — after `501` (step 2) and
-        -- the state (step 3). It used to be refused HERE, ahead of both, so an unimplemented
-        -- connect operation with `once: true` was `400`, not `501`.
         connectHandler peer conn exec env.included
       else do
         -- §4.7 / §6.5 — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION, in every state:
@@ -3168,7 +3345,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- §5.2's order (carried-request DRAFT 3+, F110): address gate (above) →
         -- STRUCTURE (400 invalid_request) → signature (401) → the author's deadline
         -- (403 request_expired) → chain/capability (403) → scope → validity/revocation →
-        -- … → the `once` step LAST → the handler.
+        -- … → operation-existence → the handler. (0.8.3.40 removed the `once` step.)
         --
         -- §4.2a (0.8.3.27; §4.7 "Retired (0.8.3.27): not_session_author"): 0.8.3.26's 401 not_session_author is
         -- DELETED. An authored EXECUTE on a session is verified on its own author,
@@ -3177,8 +3354,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- session grant, floor or policy entry is consulted at dispatch; verify_request's
         -- grantee == author refuses a carrier's grant).
         --
-        -- STRUCTURE. `once` with no `author` (it has no key, O-7) or no `expires_at`;
-        -- an UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request (its
+        -- STRUCTURE. An UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request (its
         -- `author` is not the session's peer), and ANY authored request on a session whose
         -- binding is not secure (`plain`, ENTITY-CHANNEL-PLAIN.md §4 rule 5) — one of the
         -- three places the core reads whether a binding is secure (§4.0).
@@ -3189,11 +3365,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
           | some a, some rp => !secure || !baEq a rp.hash
           | some _, none => true
           | none, _ => false
-        if onceSet && authorH.isNone then
-          pure (err 400 "invalid_request" (some "once on an EXECUTE with no author"))
-        else if onceSet && expiresAt.isNone then
-          pure (err 400 "invalid_request" (some "once requires expires_at"))
-        else if unprotected && expiresAt.isNone then
+        if unprotected && expiresAt.isNone then
           pure (err 400 "invalid_request" (some "an unprotected request carries expires_at"))
         else
         -- Close-out B C-14: a non-connect EXECUTE with NO `author` is 401
@@ -3210,6 +3382,12 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- `unresolvable_grantee` as structurally authz surfacing as 401 — part of the
         -- chain step). It used to sit after `unresolvable_grantee`, as both spike peers
         -- placed it.
+        -- -41-B G4: an `author` under a hash format this peer does not run is refused
+        -- NAMED at the signature step, `400 unsupported_content_hash_format`, before it is
+        -- looked up — never read as a miss (`401`). (`verifyRequest` step 1 carries the same
+        -- test for its other callers.) BEFORE (until 2026-12-01): `401` here.
+        else if (authorH.map (fun a => classifyHash a == .unrun)).getD false then
+          pure (err 400 "unsupported_content_hash_format" (some "author: a hash format this peer does not run"))
         else if (authenticateExec env).isNone then pure (err 401 "authentication_failed")
         else do
         let nowE ← EntityCore.Net.nowMs ()
@@ -3241,6 +3419,9 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         | .authzDeny => pure (err 403 "capability_denied")
         | .storageError => pure (err 500 "storage_error")
         | .chainTooDeep => pure (err 400 "chain_depth_exceeded")
+        -- -41-B G4: an address under a format this peer does not run, named (`err` answers
+        -- through the ordinary response path, which carries `request`).
+        | .unsupportedFormat => pure (err 400 "unsupported_content_hash_format")
         | .allow | .expired | .notYetValid | .revoked | .noRecord => do
           -- (The §1.4 address gate that used to sit here has moved ABOVE the verdict —
           -- §4.7 0.8.2.6 orders it before authentication. Reaching this arm at all now
@@ -3302,18 +3483,13 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               -- OPERATION-EXISTENCE, the last refusal §6.5 makes before the handler runs
               -- (§5.2's order, 0.8.3.27): a handler registered here that does not
               -- implement the named operation — a handler with no runnable body included —
-              -- is `501 unsupported_operation`, and it comes BEFORE the `once` step, so a
-              -- `once` request naming an unimplemented operation is answered as one and is
-              -- never recorded (§4.2b item 3). It used to be tested inside each handler,
-              -- AFTER the `once` step, so such a request was `501 once_unsupported`.
+              -- is `501 unsupported_operation`.
+              -- 0.8.3.40: the `once` step that followed this one is gone with `once`; a
+              -- request carrying `once` is served as if the member were absent (§2.10).
               let op := (textField exec "operation").getD ""
               if !(← operationImplemented peer pattern op) then
                 pure (err 501 "unsupported_operation" (some s!"{stripLocal peer pattern}: {op}"))
-              -- THE `once` STEP, last before the handler's body (§4.2b item 3): this peer
-              -- does not offer `once` (it declares no `once_max_ms`), so it refuses it
-              -- `501 once_unsupported` — never executing it as if the field were absent
-              -- (item 2) — and, offering nothing, it records nothing.
-              else if onceSet then pure (err 501 "once_unsupported") else match stripLocal peer pattern with
+              else match stripLocal peer pattern with
                | "system/tree" =>
                  treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern,
                                     granterPeer := some granterPeer }

@@ -20,6 +20,9 @@
 module EntityCore.Capability
   ( Verdict (..)
   , ReqVerdict (..)
+  , HashClass (..)
+  , classifyHash
+  , zeroHash
   , Resolver
   , verifyRequest
   , checkPermission
@@ -115,6 +118,7 @@ module EntityCore.Capability
   , discardRecordR
   ) where
 
+import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -157,6 +161,9 @@ data ReqVerdict
   | ReqChainTooDeep
   | ReqStorageError
     -- ^ a record or marker read failed: @500 storage_error@
+  | ReqUnsupportedFormat
+    -- ^ -41-B G4: an address the request path resolves is under a hash format this
+    -- peer does not run: @400 unsupported_content_hash_format@, named
   deriving (Eq, Show)
 
 -- | A pure entity resolver: included set ∪ content-store snapshot. (N8: the
@@ -1354,23 +1361,10 @@ collectChain resolve = go (0 :: Int) []
                   Just parent -> go (depth + 1) acc' parent
                   Nothing -> Left "ChainUnreachable"
 
--- | §4.10(b) structural-bound pre-check: True if the authority chain rooted at
--- the capability exceeds the max depth (64). Walks parent pointers without
--- verifying signatures — depth is a purely structural property, gated BEFORE the
--- per-link authz walk so an over-deep chain is reported as 400 chain_depth_exceeded
--- (structural excess), distinct from a 403 capability_denied authz failure (arch
--- ruling, v7.75 §4.10(b)). An unreachable parent is NOT a depth problem — it
--- returns False here and is left for 'verifyCapabilityChain' to deny (403).
-chainExceedsDepth :: Resolver -> Entity -> Bool
-chainExceedsDepth resolve = go (0 :: Int)
-  where
-    go depth current
-      | depth > 64 = True
-      | otherwise = case bytesField current "parent" of
-          Nothing -> False -- root reached within bound
-          Just ph -> case resolve ph of
-            Just parent -> go (depth + 1) parent
-            Nothing -> False -- unreachable — not a depth problem
+-- (§4.10(b)'s depth pre-check, 'chainExceedsDepth', walked the request's view,
+-- included ∪ store, ahead of the leaf's grantee. It is gone: depth is now one
+-- outcome of the one collection over what the request carries, 'collectCarried',
+-- after the leaf tests (-41-B G7, -41-C G11).)
 
 -- | §5.5 chain verification, the old pure shape: Allow/Deny, with the §5.5
 -- unresolvable-grantee carve-out signalled by the 'Bool' (True = 401 carve-out).
@@ -1598,68 +1592,152 @@ wellFormedHash h = case BS.uncons h of
   Just (0x01, d) -> BS.length d == 48 && not (BS.all (== 0) h)
   _ -> False
 
--- | §5.2 request verification → the verdict, in post-0.8.3.25 S-5's pinned order:
--- signature (401) → chain (403) → scope (@check_permission@, run by the dispatcher)
--- → validity (403) → revocation of every link (403). An EXPIRED,
--- NOT-YET-VALID or REVOKED capability whose chain holds is 'ReqAllowRevoked'
--- carrying its code (validity first), which the dispatcher answers only after scope —
--- an out-of-scope AND expired (or revoked) capability is @capability_denied@.
+-- | -41-A Z1: @ZERO_HASH@, the 33 bytes @0x00 ‖ 0x00×32@. Recognized by value before
+-- any format test; no other byte string is the zero hash.
+zeroHash :: ByteString
+zeroHash = BS.cons 0x00 (BS.replicate 32 0)
+
+-- | How a @system/hash@ reads at a site that resolves it (§1.2, §4.11, -41-A Z1, -41-B
+-- G4, -41-C G10): the zero hash first, then whether it decodes at all (a format varint
+-- that is not truncated, and a non-empty digest — malformed wins), then whether its
+-- format is one this peer runs, then whether the digest has that format's width.
+data HashClass = HashZero | HashMalformed | HashUnrun | HashWrongWidth | HashOk
+  deriving (Eq, Show)
+
+classifyHash :: ByteString -> HashClass
+classifyHash h
+  | h == zeroHash = HashZero
+  | otherwise = case formatVarint h of
+      Nothing -> HashMalformed
+      Just (_, digest) | BS.null digest -> HashMalformed
+      Just (code, digest) -> case lookup code runFormats of
+        Nothing -> HashUnrun
+        Just width
+          | BS.length digest /= width -> HashWrongWidth
+          | otherwise -> HashOk
+  where
+    -- The formats this peer runs (§1.2's table): SHA-256 and SHA-384.
+    runFormats = [(0 :: Integer, 32), (1, 48)]
+    -- An unsigned LEB128 varint, at most 9 bytes; Nothing when it is truncated.
+    formatVarint bs = go (0 :: Int) 0 bs
+      where
+        go n acc b
+          | n >= 9 = Nothing
+          | otherwise = case BS.uncons b of
+              Nothing -> Nothing
+              Just (x, rest) ->
+                let acc' = acc + toInteger (x .&. 0x7f) * (128 ^ n)
+                 in if x .&. 0x80 == 0 then Just (acc', rest) else go (n + 1) acc' rest
+
+-- | -41-B G7: a request's chain, collected from what the request CARRIES and from
+-- nowhere else (§6.5: "a capability that is not carried and is named only by hash is
+-- not presented"; §6.8: the store "admits it for no one"). Walked from the leaf, the
+-- first failing link deciding (-41-C G11): past the depth bound @400@; a @parent@
+-- under a format this peer does not run @400 unsupported_content_hash_format@ (G4);
+-- one that does not decode, or that the request does not carry, @403@ (unreachable).
+data Collected = CollectOk [Entity] | CollectTooDeep | CollectUnreachable | CollectUnrun
+
+collectCarried :: Resolver -> Entity -> Collected
+collectCarried carried = go (0 :: Int) []
+  where
+    go depth acc current
+      | depth > 64 = CollectTooDeep
+      | otherwise =
+          let acc' = current : acc
+           in case bytesField current "parent" of
+                Nothing -> CollectOk (reverse acc')
+                Just ph -> case classifyHash ph of
+                  HashUnrun -> CollectUnrun
+                  HashOk -> maybe CollectUnreachable (go (depth + 1) acc') (carried ph)
+                  _ -> CollectUnreachable
+
+-- | -41-B G4 at the chain step: every address inside the collected chain that the
+-- walk resolves — each single-sig @granter@, each interior @grantee@ (the leaf's was
+-- tested before collection), and EVERY @signers@ entry of a multi-granter, whatever
+-- count the threshold has reached (DRAFT 7: §5.5's M4 loop stops early, so a test
+-- made only where a signer is looked up would answer one root two ways by its place
+-- in the list). A candidate signature's @signer@ is compared, not resolved, and is
+-- never tested here.
+chainHasUnrunAddress :: [Entity] -> Bool
+chainHasUnrunAddress chain = any linkUnrun (zip [0 :: Int ..] chain)
+  where
+    unrun h = classifyHash h == HashUnrun
+    linkUnrun (i, l) =
+      maybe False unrun (bytesField l "granter")
+        || (i > 0 && maybe False unrun (bytesField l "grantee"))
+        || maybe False (any unrun . mgSigners) (multiGranterOfEntity l)
+
+-- | §5.2 request verification → the verdict. The order, as `0.8.3.41` states it and
+-- -41-B G4/G7 and -41-C G10/G11 settle it:
 --
--- B5 (S-5 rev 8, kept by the revision-11 analysis): at the chain step the LEAF's
--- @grantee@ is matched with the request's @author@ BY HASH before anything is
--- resolved — a well-formed grantee that is not the author is 403
--- @capability_denied@; 401 @unresolvable_grantee@ only for an absent, zero or
--- malformed grantee (or the author's own that does not resolve, which the
--- authentication step above has already refused).
+-- 1. the author: under a format this peer does not run → @400
+--    unsupported_content_hash_format@, named (G4: §1.2 refuses an address "at the point
+--    anything resolves it", never as a miss); not carried, or no signature by it over
+--    the root verifies → 401. ANY verifying signature by the author suffices (D-5).
+-- 2. the capability: under an unrun format → the named 400; not carried → 403.
+-- 3. the leaf's @grantee@, BEFORE anything is resolved (G10, G11): absent, not
+--    decoding or @ZERO_HASH@ → 401 @unresolvable_grantee@; under an unrun format → the
+--    named 400; any other not well-formed (a wrong width) → 401; not the author → 403.
+-- 4. the chain, collected ONCE over what the request carries (G7, 'collectCarried'),
+--    then G11's @minted_under@ test over that collection (403).
+-- 5. every address the collection reached, format-tested (G4, 'chainHasUnrunAddress').
+-- 6. every other link test, then validity, revocation and the issuance record
+--    ('verifyChain', over the same carried resolver), the last three emitted after scope.
 --
--- D2: there is no case (b). A @revoke@ is a request like any other.
-verifyRequest :: VCtx -> Resolver -> Envelope -> ReqVerdict
-verifyRequest ctx resolve env =
+-- BEFORE (until 2026-12-01): the chain was collected through the request's view,
+-- @included@ ∪ the content store, and its depth was tested before the leaf's grantee.
+-- So a caller's unsigned leaf with @parent@ = any P answered @400 chain_depth_exceeded@
+-- exactly when this peer's store held a chain 64 or more deep under P (G7-b), and an
+-- address under an unrun format was read as a miss (401 / 403) rather than named.
+verifyRequest :: VCtx -> Envelope -> ReqVerdict
+verifyRequest ctx env =
   let exec = envRoot env
       included = envIncluded env
-   in -- 2. signature / author — authentication class (→ 401).
-      --
-      -- Amendment DRAFT 2, D-5 (a security ruling; 0.8.3.29 §5.2 step 2): ANY
-      -- signature whose @target@ is the root and whose @signer@ is the @author@ and
-      -- that verifies suffices ('signatureVerifies'); every other signature over
-      -- the root, by anyone, valid or forged, is ignored. Order-independent. Until
-      -- DRAFT 2 the FIRST signature over the root decided, so a third party on a
-      -- @plain@ path denied an honest request (401) by adding any signature over
-      -- its root that sorted ahead of the author's.
-      let authorH = bytesField exec "author"
-       in case authorH >>= \a -> (,) a <$> includedGet env a of
-            Nothing -> ReqAuthnFail
-            Just (aH, author)
-              | not (signatureVerifies (entHash exec) aH author included) -> ReqAuthnFail
-              | otherwise -> -- 3. capability / chain — authorization class (→ 403).
-                        case bytesField exec "capability" >>= includedGet env of
-                          Nothing -> ReqAuthzDeny
-                          Just capability
-                            -- §4.10(b): an over-deep chain is 400 chain_depth_exceeded,
-                            -- before the per-link authz walk.
-                            | chainExceedsDepth resolve capability -> ReqChainTooDeep
-                            -- B5: the leaf grantee, matched by hash BEFORE resolution.
-                            | otherwise -> case bytesField capability "grantee" of
-                                Just g | not (wellFormedHash g) -> ReqUnresolvable
-                                Nothing -> ReqUnresolvable
-                                Just g | Just g /= authorH -> ReqAuthzDeny
-                                Just _ ->
-                                  case verifyChain ctx (vcLocal ctx) resolve included capability of
-                                    ChainUnresolvable -> ReqUnresolvable
-                                    ChainDenied -> ReqAuthzDeny
-                                    -- S-5's one order: chain, scope, validity, revocation.
-                                    -- Validity / revocation are DEFERRED past
-                                    -- check_permission, validity first.
-                                    ChainExpired -> ReqAllowRevoked "capability_expired"
-                                    ChainNotYetValid -> ReqAllowRevoked "capability_not_yet_valid"
-                                    ChainRevoked -> ReqAllowRevoked "capability_revoked"
-                                    ChainOk -> ReqAllow
-                                    -- §5.2 step 4b (0.8.3.34): the record, after
-                                    -- revocation, emitted after scope. BEFORE (-K DRAFT 2,
-                                    -- 2026-11-19 → 11-27): ReqChainRefused, answered at
-                                    -- the chain step.
-                                    ChainNoRecord -> ReqAllowRevoked "capability_denied"
-                                    ChainStorageError -> ReqStorageError
+      carried h = lookup h included
+      authorH = bytesField exec "author"
+   in case authorH of
+        Just a | classifyHash a == HashUnrun -> ReqUnsupportedFormat
+        _ -> case authorH >>= \a -> (,) a <$> includedGet env a of
+          Nothing -> ReqAuthnFail
+          Just (aH, author)
+            | not (signatureVerifies (entHash exec) aH author included) -> ReqAuthnFail
+            | otherwise -> case bytesField exec "capability" of
+                Just c | classifyHash c == HashUnrun -> ReqUnsupportedFormat
+                mc -> case mc >>= carried of
+                  Nothing -> ReqAuthzDeny
+                  Just capability -> case fmap classifyHash (bytesField capability "grantee") of
+                    Nothing -> ReqUnresolvable
+                    Just HashZero -> ReqUnresolvable
+                    Just HashMalformed -> ReqUnresolvable
+                    Just HashUnrun -> ReqUnsupportedFormat
+                    Just HashWrongWidth -> ReqUnresolvable
+                    Just HashOk
+                      | bytesField capability "grantee" /= authorH -> ReqAuthzDeny
+                      | otherwise -> case collectCarried carried capability of
+                          CollectTooDeep -> ReqChainTooDeep
+                          CollectUnrun -> ReqUnsupportedFormat
+                          CollectUnreachable -> ReqAuthzDeny
+                          CollectOk chain
+                            -- -41-C G11: the minted_under test, over the collection,
+                            -- precedes every other link test, G4's address format
+                            -- tests included. (Until 2026-12-01 the format tests ran
+                            -- first, so a chain failing both answered 400, not 403.)
+                            | any (isJust . (`field` "minted_under")) chain -> ReqAuthzDeny
+                            | chainHasUnrunAddress chain -> ReqUnsupportedFormat
+                            | otherwise -> case verifyChain ctx (vcLocal ctx) carried included capability of
+                                ChainUnresolvable -> ReqUnresolvable
+                                ChainDenied -> ReqAuthzDeny
+                                -- S-5's one order: chain, scope, validity, revocation.
+                                -- Validity / revocation are DEFERRED past
+                                -- check_permission, validity first.
+                                ChainExpired -> ReqAllowRevoked "capability_expired"
+                                ChainNotYetValid -> ReqAllowRevoked "capability_not_yet_valid"
+                                ChainRevoked -> ReqAllowRevoked "capability_revoked"
+                                ChainOk -> ReqAllow
+                                -- §5.2 step 4b (0.8.3.34): the record, after
+                                -- revocation, emitted after scope.
+                                ChainNoRecord -> ReqAllowRevoked "capability_denied"
+                                ChainStorageError -> ReqStorageError
 
 -- ── §1.4 PD-2: outbound sub-dispatch authorization ────────────────────────────
 

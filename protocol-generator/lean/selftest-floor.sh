@@ -512,7 +512,18 @@
 #         (+1) keeps the not-yet-valid arm inside the clamped cap. PLANT `chainTtlClampedOk` removed
 #         -> F39-T red, F39-T2 green (2415 · 1 fail). PROOF_FLOOR 66 -> 67
 #         (`checkPermission_no_grants_deny_keys`, formalization -27-a's L3 ask).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2416}"
+#   2420 = 2416 + 4 (2026-11-29, core 0.8.3.40/.41): `once` leaves the core (every once row
+#         flipped in place to "served as if absent", none added) and B1's record and revocation
+#         are one step: KD-K4 (+1, a failed record revokes nothing) and KD-B1 (+3, a failed marker
+#         leaves no fresh record bound). PLANTED red together: the dispatch once step restored
+#         (4 rows), the connect refusal restored (4), the unbind dropped (1) -> 2411 · 9 fail.
+#   2452 = 2447 + 5 (2026-12-01, -41-B G4 member types: author / capability must decode).
+#   2447 = 2420 + 27 (2026-12-01, the release drafts -41-A DRAFT 6 / -41-B DRAFT 9 / -41-C
+#         DRAFT 7 at protocol 51ce6d6): the K31 zero-token row RE-DERIVED to Z-h (establishes,
+#         not counted) + Z-i 3 (h'', h'00', a wrong width: 400) + p41Cases 24 (classifier 8,
+#         G7-b/G11-a 3, F9 5, G2/G3 3, Z6 pagination 4, G14 dial bound 1). PLANTED red
+#         together: collection through the store again and `offset` ignored -> 2445 · 2 fail.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2452}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

@@ -7075,7 +7075,7 @@ def s4Cases : IO (List (String × Bool × Bool)) := do
       let closed ← within 5000 d.close
       pure (true, r1, r2, closed.isSome)
     | some (.error e) =>
-      IO.println s!"S4 DIAL ERROR: {match e with | .connect => "connect" | .handshake => "handshake" | .responder r => "responder: " ++ r | .refused r => "refused " ++ toString (frameAnswer (some r)) | .noAnswer => "no answer" | .grantUnrecorded w => "grant unrecorded: " ++ w}"
+      IO.println s!"S4 DIAL ERROR: {match e with | .connect => "connect" | .handshake => "handshake" | .responder r => "responder: " ++ r | .refused r => "refused " ++ toString (frameAnswer (some r)) | .noAnswer => "no answer" | .grantUnrecorded w => "grant unrecorded: " ++ w | .deadline => "dial deadline"}"
       pure (false, (0, ""), (0, 0), false)
     | _ => pure (false, (0, ""), (0, 0), false)
   let wrongDial ← do
@@ -7215,11 +7215,11 @@ def s5Cases : IO (List (String × Bool × Bool)) := do
       deny == (503, "session_closing"), true) ]
 
 /-- This peer's render of the three 4.7 connect types (pinned; see s6Cases). -/
--- K-29-1 AL-7: both gain `once_max_ms` (primitive/uint, optional); these are the candidate
--- oracle's render at go 8dab8b9 (its type_system_protocol_connect_{hello,authenticate}_match
--- reported them as its local hash while this peer served 71cc75da… / c3b51a03…).
-def HELLO_HASH : String := "0083872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652"
-def AUTH_HASH : String := "005fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398"
+-- RE-PINNED 2026-11-29 (0.8.3.40, ENTITY-NATIVE-TYPE-SYSTEM 4.12 §9.2, §9.3): both lose
+-- `once_max_ms`, and both hashes return to what this peer served before K-29-1 AL-7 added it
+-- (71cc75da… / c3b51a03…). BEFORE (AL-7, go 8dab8b9's render): `0083872d…` / `005fc0a6…`.
+def HELLO_HASH : String := "0071cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3"
+def AUTH_HASH : String := "00c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371"
 -- `channel` and `declarations` REQUIRED, as ENTITY-NATIVE-TYPE-SYSTEM §3.8 declares them
 -- (0.8.3.28). Was `00251c1e50…` while both were optional (channel DRAFT 3, A-79). The go
 -- and ocaml peers pin the same digest (their type_registry tests).
@@ -7280,10 +7280,10 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
   pure [
     ("S6 the §9.5 floor is 54 types, each published at bootstrap", names.length == 54 && published.length ≥ 54, true),
     ("S6 session-proof is served: role, peer_id, channel, declarations, binding (K-1, K-2)", fieldsOf "system/protocol/connect/session-proof" == ["role", "peer_id", "channel", "declarations", "binding"], true),
-    ("S6 hello per 4.7: peer_id, protocols, timestamp, hash_formats, key_types, skew_ms, once_max_ms (AL-7) — no nonce",
-      fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms", "once_max_ms"], true),
-    ("S6 authenticate per 4.7: no nonce; protocols, timestamp, grant, once_max_ms (AL-7) declared",
-      fieldsOf "system/protocol/connect/authenticate" == ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant", "once_max_ms"], true),
+    ("S6 hello per 4.13 §9.2: peer_id, protocols, timestamp, hash_formats, key_types, skew_ms — no nonce, no once_max_ms (0.8.3.40)",
+      fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"], true),
+    ("S6 authenticate per 4.13 §9.3: no nonce, no once_max_ms (0.8.3.40); protocols, timestamp, grant declared",
+      fieldsOf "system/protocol/connect/authenticate" == ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"], true),
     (s!"S6 C-2 never persisted: a booted peer holds no system/connection entry (got {bootConn.length})",
       bootConn.isEmpty, true),
     ("S6 connection state is keyed by session: system/connection/{peer_id}/{session}, active while established",
@@ -7412,8 +7412,9 @@ from the renders; the new values are the candidate oracle's spec-side render as 
 RE-PINNED 2026-11-27 (arch -27-a §3.2, core §3.3): EXECUTE_RESPONSE publishes the optional
 `budget_consumed: primitive/uint`; the new value equals go's render and the candidate oracle's
 render of the spec's block (go 14ac2151). BEFORE (without it):
-`005dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2`. -/
-def K29_EXEC_TYPE_HASH : String := "000168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38"
+`005dc73695f627e973941adcd3dac079ec0892829cd58807a06ff2c529426415c2`.
+RE-PINNED 2026-11-29 (0.8.3.40): EXECUTE loses `once`. BEFORE: `000168a5…`. -/
+def K29_EXEC_TYPE_HASH : String := "00002dedb60f351934055a460a9983f262ab6e53036bd45196b683d4a77775f7a3"
 def K29_RESP_TYPE_HASH : String := "00defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c"
 
 -- ── K-29-1: carried-request DRAFT 7 on `ecs` (post-0.8.3.26 proposal A, §3, §3a, §3.1,
@@ -7606,8 +7607,8 @@ def k29Codec : IO (List (String × Bool × Bool)) := do
     (s!"K29 binding: a mis-keyed included entry -> 400 hash_mismatch (got {bKey})", bKey == (400, "hash_mismatch"), true),
     ("K29 type: EXECUTE declares expires_at, primitive/uint, optional",
       isRefOpt (typeField "system/protocol/execute" "expires_at") "primitive/uint", true),
-    ("K29 type: EXECUTE declares once, primitive/bool, optional",
-      isRefOpt (typeField "system/protocol/execute" "once") "primitive/bool", true),
+    ("K29 type: EXECUTE does not declare once (0.8.3.40: once left the core)",
+      (typeField "system/protocol/execute" "once").isNone, true),
     ("K29 type: EXECUTE declares audience, system/peer-id, optional (0.8.3.26 §3.2; was missing)",
       isRefOpt (typeField "system/protocol/execute" "audience") "system/peer-id", true),
     ("K29 type: EXECUTE_RESPONSE declares request, system/hash, optional",
@@ -7617,7 +7618,9 @@ def k29Codec : IO (List (String × Bool × Bool)) := do
     (s!"K29 type hash pin: system/protocol/execute/response ({typeHashOf "system/protocol/execute/response"})",
       typeHashOf "system/protocol/execute/response" == K29_RESP_TYPE_HASH, true) ]
 
-/-- The in-process dispatch rows: §5.2's new order, the carried request, `once`. -/
+/-- The in-process dispatch rows: §5.2's new order, the carried request, and `once` as an
+unknown member (0.8.3.40: it left the core, so every `once` row is served as if it were absent;
+until 2026-11-29 these rows expected §4.2b's refusals). -/
 def k29Dispatch : IO (List (String × Bool × Bool)) := do
   let peer ← tCreate (openGrants := false) (conformance := true)
   let now := (← EntityCore.Net.nowMs ()).toNat
@@ -7647,8 +7650,7 @@ def k29Dispatch : IO (List (String × Bool × Bool)) := do
   let oNoExp ← send (k29Req peer clientSelf)
   let oFut ← send (k29Req peer clientSelf [("expires_at", fut)])
   let oExp ← send (k29Req peer clientSelf [("expires_at", past)])
-  -- once (we do not offer it). PLANT O1: drop the once step (it then runs: 200).
-  -- PLANT O2: move the once step before check_permission (the out-of-scope row reads 501).
+  -- once: an unknown member (§2.10). PLANT O1: restore the once step (in-scope reads 501).
   let onceIn ← send (k29Req peer clientSelf [("expires_at", fut), ("once", .bool true)])
   let onceCarried ← send (k29Req peer ySelf [("expires_at", fut), ("once", .bool true)])
   let onceOut ← send (k29Req peer clientSelf [("expires_at", fut), ("once", .bool true)] (grants := treeOnly))
@@ -7665,6 +7667,7 @@ def k29Dispatch : IO (List (String × Bool × Bool)) := do
       (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
   -- fields that do not type (structure): PLANT T1: drop executeFieldsTyped.
   let tExp ← send (k29Req peer clientSelf [("expires_at", .text "soon")])
+  -- `once: 1` is not typed: `once` is no longer a member (PLANT T2: type it as a bool again).
   let tOnce ← send (k29Req peer clientSelf [("once", .uint 1)])
   let tOp ← send (k29Req peer clientSelf [("operation", .uint 5)])
   -- K-2 absence at the verifier: a proof with neither `channel` nor `declarations` holds
@@ -7686,16 +7689,16 @@ def k29Dispatch : IO (List (String × Bool × Bool)) := do
     (s!"K29 own session peer: no expires_at -> 200 (protected by the channel) (got {oNoExp})", oNoExp.1 == 200, true),
     (s!"K29 own session peer: a future expires_at -> 200 (got {oFut})", oFut.1 == 200, true),
     (s!"K29 own session peer: past expires_at + S -> 403 request_expired (judged by the same rule) (got {oExp})", oExp == (403, "request_expired"), true),
-    (s!"K29 once: in scope, with expires_at -> 501 once_unsupported (we do not offer it) (got {onceIn})", onceIn == (501, "once_unsupported"), true),
-    (s!"K29 once: a carried request with once -> 501 once_unsupported (got {onceCarried})", onceCarried == (501, "once_unsupported"), true),
-    (s!"K29 once: outside its capability -> 403, never 501 (got {onceOut})", onceOut == (403, "capability_denied"), true),
-    (s!"K29 once: no expires_at -> 400 invalid_request (got {onceNoExp})", onceNoExp == (400, "invalid_request"), true),
-    (s!"K29 once: past expires_at -> 403 request_expired before the once step (got {onceExp})", onceExp == (403, "request_expired"), true),
-    (s!"K29 once: false asks for nothing -> 200 (got {onceFalse})", onceFalse.1 == 200, true),
-    (s!"K29 once: on an EXECUTE with no author -> 400 invalid_request, not 401 (O-7) (got {onceNoAuthor})", onceNoAuthor == (400, "invalid_request"), true),
-    (s!"K29 once: on a session operation (renew, no author) -> 400 invalid_request (got {renewOnce})", renewOnce == (400, "invalid_request"), true),
+    (s!"K29 once: in scope, with expires_at -> 200, an unknown member ignored (got {onceIn})", onceIn.1 == 200, true),
+    (s!"K29 once: a carried request with once -> 200, as without it (got {onceCarried})", onceCarried.1 == 200, true),
+    (s!"K29 once: outside its capability -> 403, as without it (got {onceOut})", onceOut == (403, "capability_denied"), true),
+    (s!"K29 once: own request, no expires_at -> 200, as without it (got {onceNoExp})", onceNoExp.1 == 200, true),
+    (s!"K29 once: past expires_at -> 403 request_expired, as without it (got {onceExp})", onceExp == (403, "request_expired"), true),
+    (s!"K29 once: false -> 200 (got {onceFalse})", onceFalse.1 == 200, true),
+    (s!"K29 once: on an EXECUTE with no author -> 401 authentication_failed, as without it (got {onceNoAuthor})", onceNoAuthor == (401, "authentication_failed"), true),
+    (s!"K29 once: on a session operation (renew, no author) -> 200, served (§4.7 step 4 no longer refuses it) (got {renewOnce})", renewOnce.1 == 200, true),
     (s!"K29 structure: expires_at not a uint -> 400 invalid_request (got {tExp})", tExp == (400, "invalid_request"), true),
-    (s!"K29 structure: once not a bool -> 400 invalid_request (got {tOnce})", tOnce == (400, "invalid_request"), true),
+    (s!"K29 structure: once: 1 is an unknown member, not typed -> 200 (got {tOnce})", tOnce.1 == 200, true),
     (s!"K29 structure: an integer operation -> 400 invalid_request (got {tOp})", tOp == (400, "invalid_request"), true),
     ("FOLD-K §4.6 step 1: a proof with neither channel nor declarations FAILS (absence accepted no more)",
       (EntityCore.Peer.proofChannelDeclarationsFault bareProof (make "x" (.map []))).isSome, true) ]
@@ -7980,8 +7983,9 @@ def alCases : IO (List (String × Bool × Bool)) := do
   let a1Deep ← send xSelf (alDeep peer [("expires_at", fut)])
   let a1ExpDeep ← send xSelf (alDeep peer [("expires_at", past)])
   let a1ExpBadSig ← send clientSelf (alReqG peer clientSelf zeroG [("expires_at", past)] (signer := xSelf))
-  -- ── AL-2, `once` with no author, a session operation included. GREEN on the carry.
-  -- PLANT AL2: drop the connect path's once refusal (renew then runs: 200).
+  -- ── AL-2, `once` on a session operation. 0.8.3.40: `once` left the core and §4.7 step 4 no
+  -- longer refuses it, so a renew carrying it is served (until 2026-11-29: 400 invalid_request).
+  -- PLANT AL2: restore the connect path's once refusal (renew then reads 400).
   let ping1 ← send clientSelf { root := make "system/protocol/execute" (.map [(.text "request_id", .text "al-ping"),
       (.text "uri", .text "system/protocol/connect"), (.text "operation", .text "ping"), (.text "once", .bool true),
       (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
@@ -8070,11 +8074,9 @@ def alCases : IO (List (String × Bool × Bool)) := do
       a1ExpDeep == (403, "request_expired"), true),
     (s!"AL-1 an EXPIRED request with a bad author signature -> 401 authentication_failed (unchanged) (got {a1ExpBadSig})",
       a1ExpBadSig == (401, "authentication_failed"), true),
-    (s!"AL-2 an established session's renew with once: true -> 400 invalid_request, signed and named ({a2.1} {a2.2.1})",
-      (a2.1, a2.2.1) == ir && k29NameIs a2.2.2.1 (envelopeName renew) && a2.2.2.2, true),
-    -- RE-PINNED by amendment DRAFT 2, D-7 (F129): `once: true` on a connect operation is judged
-    -- at §4.7 step 4, after step 2's 501 — an UNIMPLEMENTED connect operation is 501 with it.
-    (s!"AL-2 ... ping (unimplemented) with once: true -> 501 unsupported_operation (D-7: step 2 before step 4) (got {ping1})",
+    (s!"AL-2 an established session's renew with once: true -> 200, signed and named ({a2.1} {a2.2.1})",
+      a2.1 == 200 && k29NameIs a2.2.2.1 (envelopeName renew) && a2.2.2.2, true),
+    (s!"AL-2 ... ping (unimplemented) with once: true -> 501 unsupported_operation, as without it (got {ping1})",
       ping1 == (501, "unsupported_operation"), true),
     (s!"AL-2 ... renew with once: false is read as absent -> 200 (got {renewF})", renewF.1 == 200, true),
     (s!"AL-3 a signed, named response with an extra envelope key, a non-canonical response and one with included: {"{}"} -> NO frame written back: the next frame is the not-CBOR frame's 400 (got {garbage})",
@@ -8094,9 +8096,9 @@ def alCases : IO (List (String × Bool × Bool)) := do
     (s!"AL-6 a mistyped operation whose uri also fails the address gate -> 400 invalid_request, not the gate's code (got {a6Both})",
       a6Both == ir, true),
     (s!"AL-6 an integer audience -> 400 invalid_request (got {a6Aud})", a6Aud == ir, true),
-    ("AL-7 hello declares once_max_ms: primitive/uint, optional (the oracle's render)",
+    ("AL-7 withdrawn at 0.8.3.40: hello's type hash pinned without once_max_ms",
       typeHashOf "system/protocol/connect/hello" == HELLO_HASH, true),
-    ("AL-7 authenticate declares once_max_ms: primitive/uint, optional (the oracle's render)",
+    ("AL-7 withdrawn at 0.8.3.40: authenticate's type hash pinned without once_max_ms",
       typeHashOf "system/protocol/connect/authenticate" == AUTH_HASH, true),
     ("AL-7 execute keeps audience as the oracle renders it (system/peer-id, optional) — hash pinned",
       typeHashOf "system/protocol/execute" == K29_EXEC_TYPE_HASH, true) ]
@@ -8110,9 +8112,10 @@ def foldCases : IO (List (String × Bool × Bool)) := do
   let fut : Value := .uint (UInt64.ofNat (now + 60000))
   let send (k : EntityCore.Identity.Self) (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn k) e
   let ir := (400, "invalid_request")
-  -- ── §2.1 item 2: the `once` step comes AFTER operation-existence (§5.2's order, §4.2b
-  -- item 3). PLANT FOLD-3: put the `once` step back before operationImplemented (the
-  -- K-29-1 place, "once recorded before 501") — the first two rows go red.
+  -- ── `once` is an unknown member (0.8.3.40, §2.10): every row below answers as it would
+  -- without it. Until 2026-11-29 these rows placed §4.2b's `once` step after
+  -- operation-existence. PLANT FOLD-3: restore a `once` step before the handler (501
+  -- once_unsupported) — the implemented row goes red.
   let unimplOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
     (rel := "system/tree") (op := "frobnicate") (rid := "f-once-501"))
   let typeOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
@@ -8125,9 +8128,9 @@ def foldCases : IO (List (String × Bool × Bool)) := do
   -- out of scope AND unimplemented AND once: scope first (§3.3: a 501 only after check_permission)
   let outOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
     (grants := [gV ["system/tree"] ["*"] ["get"]]) (rel := "system/tree") (op := "frobnicate") (rid := "f-out"))
-  -- ── §2.1 item 3: `once: false` IS absent; `once: true` with no author → 400.
-  -- PLANT FOLD-4: read `once` as set whenever the member is PRESENT (any boolean) — rows
-  -- (a)–(c) go red.
+  -- ── `once: false` and `once: true` alike are absent (§2.10).
+  -- PLANT FOLD-4: refuse an EXECUTE with `once` and no author 400 (the withdrawn O-7) — the
+  -- no-author rows go red.
   let naFalse : Envelope := { root := make "system/protocol/execute" (.map [(.text "request_id", .text "f-naf"),
       (.text "uri", .text (localAbs peer "system/validate/echo")), (.text "operation", .text "echo"),
       (.text "once", .bool false), (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
@@ -8184,17 +8187,17 @@ def foldCases : IO (List (String × Bool × Bool)) := do
   let d4b ← cio4.discarded.get
   cClose c4
   pure [
-    (s!"FOLD order: once + an UNIMPLEMENTED operation (tree:frobnicate) -> 501 unsupported_operation, not once_unsupported (got {unimplOnce})",
+    (s!"FOLD once + an UNIMPLEMENTED operation (tree:frobnicate) -> 501 unsupported_operation, as without it (got {unimplOnce})",
       unimplOnce == (501, "unsupported_operation"), true),
     (s!"FOLD order: once + a handler whose body implements nothing (type:validate) -> 501 unsupported_operation (got {typeOnce})",
       typeOnce == (501, "unsupported_operation"), true),
     (s!"FOLD order antecedent: the unimplemented operation without once -> 501 unsupported_operation (got {unimpl})",
       unimpl == (501, "unsupported_operation"), true),
-    (s!"FOLD order antecedent: once + an IMPLEMENTED operation -> 501 once_unsupported (we do not offer once) (got {implOnce})",
-      implOnce == (501, "once_unsupported"), true),
-    (s!"FOLD no record: the same (author, request_id) with a valid operation then runs -> 200, never 409 (got {sameIdRuns})",
+    (s!"FOLD once + an IMPLEMENTED operation -> 200, an unknown member ignored (got {implOnce})",
+      implOnce.1 == 200, true),
+    (s!"FOLD the same (author, request_id) again, without once -> 200, never 409 (got {sameIdRuns})",
       sameIdRuns.1 == 200, true),
-    (s!"FOLD order: once + unimplemented + OUTSIDE its capability -> 403 capability_denied (a 501 only after check_permission) (got {outOnce})",
+    (s!"FOLD once + unimplemented + OUTSIDE its capability -> 403 capability_denied (a 501 only after check_permission) (got {outOnce})",
       outOnce == (403, "capability_denied"), true),
     (s!"FOLD once:false (a) with no author, off the connect path -> 401 authentication_failed, as with no once (got {naFalseAns})",
       naFalseAns == (401, "authentication_failed"), true),
@@ -8202,7 +8205,8 @@ def foldCases : IO (List (String × Bool × Bool)) := do
       falseNoExp.1 == 200, true),
     (s!"FOLD once:false (c) a CARRIED request, no expires_at -> 400 invalid_request (unprotected), as with no once (got {carriedFalseNoExp})",
       carriedFalseNoExp == ir, true),
-    (s!"FOLD once:true with no author, off the connect path -> 400 invalid_request (got {naTrueAns})", naTrueAns == ir, true),
+    (s!"FOLD once:true with no author, off the connect path -> 401 authentication_failed, as with no once (got {naTrueAns})",
+      naTrueAns == (401, "authentication_failed"), true),
     (s!"FOLD F126: deliver_to that is not a system/delivery-spec (text) -> 400 invalid_request (got {dTo})", dTo == ir, true),
     (s!"FOLD F126: deliver_to with no uri -> 400 invalid_request (got {dToNoUri})", dToNoUri == ir, true),
     (s!"FOLD F126 antecedent: a well-formed deliver_to -> 200 (a peer without inbox delivery ignores it) (got {dToOk})", dToOk.1 == 200, true),
@@ -8761,8 +8765,9 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
   let send (k : EntityCore.Identity.Self) (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn k) e
   let narrowTree := [gV ["system/tree"] ["app/*"] ["get"]]
   -- ══ D-1 (F147): member types before establishment, §4.7 step 1a.
-  -- PLANT K31-D1: drop dispatch's pre-establishment `executeFieldsTyped` — the audience and
-  -- once:5 rows answer 200 and ESTABLISH.
+  -- PLANT K31-D1: drop dispatch's pre-establishment `executeFieldsTyped` — the audience row
+  -- answers 200 and ESTABLISHES. (`once: 5` was the second such row until 0.8.3.40; `once` is no
+  -- longer a member, so it is untyped and the authenticate establishes.)
   let (d1Aud, d1AudEst) ← k31Pre peer (k31Root · [("audience", .uint 1)])
   let (d1Once5, d1Once5Est) ← k31Pre peer (k31Root · [("once", .uint 5)])
   let (d1Ok, d1OkEst) ← k31Pre peer id
@@ -8873,9 +8878,10 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
     | some (some e) => textField e.root "request_id"
     | _ => none
   cClose wc; cClose ws
-  -- ══ D-7 (F129): once:true on a connect operation is judged at §4.7 step 4.
-  -- PLANT K31-D7: refuse `once` on the connect path in dispatch again, ahead of the handler —
-  -- the unimplemented row answers 400 and the second-authenticate row 400.
+  -- ══ D-7 (F129) is WITHDRAWN at 0.8.3.40: §4.7 step 4 no longer refuses `once` on a connect
+  -- EXECUTE; it is an unknown member, ignored (§2.10). Steps 2 and 3 still answer first.
+  -- PLANT K31-D7: refuse `once: true` in connectStructureFault again — the renew and
+  -- first-authenticate rows answer 400.
   let (c7, _) ← rfEstablished peer
   let d7Ping ← dAns peer c7 (k31Connect "ping" [("once", .bool true)])
   let d7Hello ← dAns peer c7 (k31Connect "hello" [("once", .bool true)])
@@ -8952,16 +8958,26 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
   let bInvalid ← dAns bp2 (← establishedConn) (k29Req bp2 clientSelf [("resource", targetsV ["app/x"])]
     (rel := "system/tree") (op := "get") (rid := "k31-b2"))
   let bTypeOk ← dAns bp2 (← establishedConn) (k29Req bp2 clientSelf (rel := "system/type") (op := "validate") (rid := "k31-b3"))
-  -- ══ §3.9: a zero `authenticate` grant.token (33 zero bytes, nothing included) → 400.
-  -- PLANT K31-Z: accept any byte string as grant.token (drop the wellFormedHash test).
+  -- ══ -41-A Z-h / Z-i (CSF-14): nothing at authenticate resolves `grant.token`, so a
+  -- `ZERO_HASH` token (33 zero bytes, nothing included) is of its type: it ESTABLISHES and
+  -- confers nothing. A token that does not decode (`h''`, `h'00'`) or has a wrong width
+  -- under the format this peer runs is not of its declared type: 400 invalid_request (§4.7
+  -- step 4). RE-DERIVED 2026-12-01: this row asserted 400 for the zero hash (K31 §3.9).
+  -- PLANT Z-h: keep `wellFormedHash` (the zero row turns red). PLANT Z-i: accept any byte
+  -- string as grant.token (the three malformed rows turn red).
   let zeroTok := ByteArray.mk (Array.replicate 33 (0 : UInt8))
   let (zAns, zEst) ← k31Pre peer (fun _ => authEnvFor clientSelf testH "k31-z"
     (set := [("grant", .map [(.text "token", .bytes zeroTok)])]))
+  let ziTok (t : ByteArray) := k31Pre peer (fun _ => authEnvFor clientSelf testH "k31-zi"
+    (set := [("grant", .map [(.text "token", .bytes t)])]))
+  let (ziEmpty, ziEmptyEst) ← ziTok ByteArray.empty
+  let (ziOne, ziOneEst) ← ziTok (ByteArray.mk #[0x00])
+  let (ziShort, ziShortEst) ← ziTok (ByteArray.mk (Array.replicate 32 (0 : UInt8)))
   pure [
     (s!"K31 D-1 pre-establishment authenticate with audience: 1 -> 400 invalid_request, NOT established (got {d1Aud} est={d1AudEst})",
       d1Aud == ir && !d1AudEst, true),
-    (s!"K31 D-1 pre-establishment authenticate with once: 5 -> 400 invalid_request (step 1a), NOT established (got {d1Once5} est={d1Once5Est})",
-      d1Once5 == ir && !d1Once5Est, true),
+    (s!"K31 D-1 pre-establishment authenticate with once: 5 -> 200, established (0.8.3.40: an unknown member, not typed) (got {d1Once5} est={d1Once5Est})",
+      d1Once5.1 == 200 && d1Once5Est, true),
     (s!"K31 D-1 antecedent: the same authenticate, well-typed -> 200, established (got {d1Ok} est={d1OkEst})",
       d1Ok.1 == 200 && d1OkEst, true),
     (s!"K31 D-1 an operation that is not text is 'anything else' -> the session ends, NO FRAME (got {d1OpNum})", d1OpNum == (0, "NO FRAME"), true),
@@ -9017,15 +9033,15 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
       bareOut && authoredOut, true),
     (s!"K31 D-6 sender at the wire: writeFramed refuses the authored connect EXECUTE ({wAuth}) and writes the bare one ({wBare}); the first frame read is the bare one ({wFirst})",
       !wAuth && wBare && wFirst == some "k31-renew", true),
-    (s!"K31 D-7 once: true on an unimplemented connect operation (ping) -> 501 unsupported_operation (got {d7Ping})",
+    (s!"K31 D-7 withdrawn: once: true on an unimplemented connect operation (ping) -> 501 unsupported_operation (got {d7Ping})",
       d7Ping == (501, "unsupported_operation"), true),
     (s!"K31 D-7 ... on hello -> 501 unsupported_operation (got {d7Hello})", d7Hello == (501, "unsupported_operation"), true),
     (s!"K31 D-7 once: true on a SECOND authenticate -> 409 (got {d7Second})", d7Second == (409, "connection_already_established"), true),
-    (s!"K31 D-7 once: true on renew -> 400 invalid_request (got {d7Renew})", d7Renew == ir, true),
-    (s!"K31 D-7 once: 5 on renew -> 400 invalid_request (member types, step 1a) (got {d7Renew5})", d7Renew5 == ir, true),
-    (s!"K31 D-7 antecedent: once: false on renew is absent -> 200 (got {d7RenewF})", d7RenewF.1 == 200, true),
-    (s!"K31 D-7 once: true on a FIRST authenticate -> 400 invalid_request, NOT established (got {d7First} est={d7FirstEst})",
-      d7First == ir && !d7FirstEst, true),
+    (s!"K31 D-7 withdrawn: once: true on renew -> 200, served (got {d7Renew})", d7Renew.1 == 200, true),
+    (s!"K31 D-7 withdrawn: once: 5 on renew -> 200 (not typed: no longer a member) (got {d7Renew5})", d7Renew5.1 == 200, true),
+    (s!"K31 D-7 withdrawn: once: false on renew -> 200 (got {d7RenewF})", d7RenewF.1 == 200, true),
+    (s!"K31 D-7 withdrawn: once: true on a FIRST authenticate -> 200, established (got {d7First} est={d7FirstEst})",
+      d7First.1 == 200 && d7FirstEst, true),
     (s!"K31 D-8 request_id: 7 + a mis-keyed entry -> 400 hash_mismatch (got {d8Ans})", d8Ans == (400, "hash_mismatch"), true),
     (s!"K31 D-8 ... carrying request_id PRESENT and \"\" (got {d8RidShow})",
       (match d8Rid with | some (.text "") => true | _ => false), true),
@@ -9059,8 +9075,14 @@ def k31Cases : IO (List (String × Bool × Bool)) := do
       bInvalid == (403, "permission_denied"), true),
     (s!"K31 Part B antecedent: system/type (no grant scope, no grant) dispatches -> 501 (it implements no operation), never 403 (got {bTypeOk})",
       bTypeOk == (501, "unsupported_operation"), true),
-    (s!"K31 §3.9 a zero authenticate grant.token (33 zero bytes, nothing included) -> 400 invalid_request, NOT established (got {zAns} est={zEst})",
-      zAns == ir && !zEst, true) ]
+    (s!"-41-A Z-h a ZERO_HASH authenticate grant.token (33 zero bytes, nothing included) -> 200, established (got {zAns} est={zEst})",
+      zAns.1 == 200 && zEst, true),
+    (s!"-41-A Z-i grant.token h'' -> 400 invalid_request, NOT established (got {ziEmpty} est={ziEmptyEst})",
+      ziEmpty == ir && !ziEmptyEst, true),
+    (s!"-41-A Z-i grant.token h'00' (a code, no digest) -> 400 invalid_request, NOT established (got {ziOne} est={ziOneEst})",
+      ziOne == ir && !ziOneEst, true),
+    (s!"-41-A Z-i grant.token 0x00 + 31 zero bytes (wrong width) -> 400 invalid_request, NOT established (got {ziShort} est={ziShortEst})",
+      ziShort == ir && !ziShortEst, true) ]
 
 
 -- ── K-32-1: amendment DRAFT 3 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-
@@ -11458,7 +11480,25 @@ def kdKCases : IO (List (String × Bool × Bool)) := do
     (s!"KD-K4 authenticate whose record write fails -> 500 storage_error (got {oAf.status} {(textField oAf.result "code").getD ""})",
       oAf.status == 500 && textField oAf.result "code" == some "storage_error", true),
     ("KD-K4 ... delivers no token, and the session is NOT established",
-      tAf.isNone && noTokIn oAf.included && !(← cAf.established.get), true) ]
+      tAf.isNone && noTokIn oAf.included && !(← cAf.established.get), true),
+    ("KD-K4 ... and revokes nothing: the token it would have replaced still serves -> 200",
+      (← kdEcho p t tinc).1 == 200, true) ]
+  -- B1 (0.8.3.41 §4.2): the record and the revocation of the token it replaces are ONE step. A
+  -- handshake whose marker write fails delivers nothing and leaves no fresh record bound.
+  -- PLANT B1-R: drop `currentGrant`'s unbind on a failed marker — the record count rises by one.
+  let recCount : IO Nat := do
+    pure ((← EntityCore.Store.treeSnapshot p.store).filter (·.1.startsWith issuedPfx)).length
+  let nBefore ← recCount
+  EntityCore.Store.injectFaults p.store { bindFail := ["/" ++ p.localPeer ++ "/system/capability/revocations/"] }
+  let (oMf, tMf, _) ← kdAuth p
+  EntityCore.Store.injectFaults p.store {}
+  let nAfter ← recCount
+  let eKept ← kdEcho p t tinc
+  rows := rows ++ [
+    (s!"KD-B1 authenticate whose replaced token's marker write fails -> 500 storage_error, no token (got {oMf.status})",
+      oMf.status == 500 && tMf.isNone, true),
+    (s!"KD-B1 ... and its fresh record is unbound: records {nBefore} -> {nAfter}", nAfter == nBefore, true),
+    (s!"KD-B1 ... and the token it would have replaced still serves -> 200 (got {eKept})", eKept.1 == 200, true) ]
   -- §7's "A store failure on either read is 500 storage_error, never an absence".
   EntityCore.Store.injectFaults p.store { readFail := [issuedPfx] }
   let eRf ← kdEcho p t tinc
@@ -12047,6 +12087,161 @@ def f39Cases : IO (List (String × Bool × Bool)) := do
     ("F39-Y system/protocol/error declares no rejected_marker", hasField "system/protocol/error" "rejected_marker", false) ]
   pure rows
 
+-- ── -41: the release drafts at protocol 51ce6d6 (-41-A DRAFT 6, -41-B DRAFT 9, -41-C DRAFT 7) ──
+-- The rows here are the ones NO oracle row drives (or drives only one arm of): the hash
+-- classifier every G4/G9/G10/Z site reads, G7's store-blind collection, G11's leaf-first
+-- order, F9's dispatch-time re-read, G2's echo, G3's repeat, Z6's offset arm and G14's dial
+-- bound. Each names its draft row; the PLANT line is the defect it turns red on.
+
+/-- The `entries` keys of a listing response, in order. -/
+def p41Entries (r : Envelope) : List String :=
+  match (field r.root "result").bind ofCbor |>.bind (fun e => field e "entries") with
+  | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text t => some t | _ => none)
+  | _ => []
+
+set_option maxRecDepth 8000 in
+def p41Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  -- ══ the classifier (-41-A Z1, -41-B G4, -41-C G9/G10). PLANT: drop the ZERO_HASH arm.
+  let cls := classifyHash
+  let z33 := ByteArray.mk (Array.replicate 33 (0 : UInt8))
+  let h02 := ByteArray.mk ((0x02 :: List.replicate 64 (7 : UInt8)).toArray)
+  rows := rows ++ [
+    ("-41 classify: ZERO_HASH (0x00 + 32 zero bytes) is the zero hash", cls z33 == .zero, true),
+    ("-41 classify: h'' does not decode", cls ByteArray.empty == .malformed, true),
+    ("-41 classify: h'00' (a code, no digest) does not decode", cls (ByteArray.mk #[0x00]) == .malformed, true),
+    ("-41 classify: h'02' (a reserved code, no digest) does not decode: malformed wins", cls (ByteArray.mk #[0x02]) == .malformed, true),
+    ("-41 classify: 0x02 + 64 bytes is a format this peer does not run", cls h02 == .unrun, true),
+    ("-41 classify: 0x01 + 48 bytes is a format this peer does not run", cls (k32H1 48 7) == .unrun, true),
+    ("-41 classify: 0x00 + 31 zero bytes is a wrong width, not the zero hash", cls (k32H0 31 0) == .wrongWidth, true),
+    ("-41 classify: 0x00 + 32 non-zero bytes is well-formed", cls (k32H0 32 7) == .ok, true) ]
+  -- ══ -41-B G4: member types judges `author` / `capability` by whether they decode.
+  -- PLANT G4m: type both as bytes only again — the four refusal rows read false.
+  let mt (k : String) (v : ByteArray) : Bool :=
+    EntityCore.Wire.executeFieldsTyped (make "system/protocol/execute" (.map [(.text "request_id", .text "m"),
+      (.text "uri", .text "/x"), (.text "operation", .text "get"), (.text k, .bytes v)]))
+  rows := rows ++ [
+    ("-41 G4m: author h'02' does not decode -> not of its type (400 invalid_request)", mt "author" (ByteArray.mk #[0x02]), false),
+    ("-41 G4m: author h'' does not decode -> not of its type", mt "author" ByteArray.empty, false),
+    ("-41 G4m: capability h'02' does not decode -> not of its type", mt "capability" (ByteArray.mk #[0x02]), false),
+    ("-41 G4m: capability h'' does not decode -> not of its type", mt "capability" ByteArray.empty, false),
+    ("-41 G4m: author 0x02 + 64 bytes decodes (G4's named 400 comes later)", mt "author" h02, true) ]
+  -- ══ G7 / G11-a: a chain of 66 links (65 delegations), held in the STORE and not carried,
+  -- under a leaf granted to the author -> 403 (the verdict does not say the store holds it);
+  -- the same chain CARRIED -> 400 chain_depth_exceeded; a ZERO_HASH leaf grantee over the
+  -- carried deep chain -> 401 (the leaf's tests precede collection). PLANT G7: resolve
+  -- parents through the store again (`carried := false`) — the first row reads 400.
+  let p ← tCreate (openGrants := true) (conformance := true)
+  let me := clientSelf.identityHash
+  let grants := EntityCore.Peer.openGrantsScope
+  let (root, _) := EntityCore.Peer.mintTokenAt p 7 me none none grants
+  let links : List Entity := (List.range 64).foldl (fun acc i =>
+    match acc with
+    | prev :: _ =>
+      let (t, _) := EntityCore.Peer.mintTokenAt p (UInt64.ofNat (100 + i)) me (some prev.hash) none grants
+      t :: acc
+    | [] => acc) [root]
+  let topH := match links with | t :: _ => t.hash | [] => root.hash
+  let (leaf, leafSig) := EntityCore.Peer.mintTokenAt p 999 me (some topH) none grants
+  let (zleaf, zleafSig) := EntityCore.Peer.mintTokenAt p 998 z33 (some topH) none grants
+  for l in links do EntityCore.Store.putEntity p.store l
+  let chainReq (cap capSig : Entity) (carried : Bool) (rid : String) : Envelope :=
+    let exec := tExec rid (localAbs p "system/validate/echo") "echo"
+      (make "primitive/any" (.map [(.text "ping", .uint 1)])) me (some cap.hash)
+    let sg := EntityCore.Identity.signEntity clientSelf exec
+    { root := exec, included := [ (me, clientSelf.peerEntity), (sg.hash, sg), (cap.hash, cap),
+        (capSig.hash, capSig), (p.identity.identityHash, p.identity.peerEntity) ]
+        ++ (if carried then r4Pairs links else []) }
+  let g7Held ← dAns p (← establishedConn) (chainReq leaf leafSig false "p41-g7")
+  let g11Deep ← dAns p (← establishedConn) (chainReq leaf leafSig true "p41-g11a")
+  let g11Zero ← dAns p (← establishedConn) (chainReq zleaf zleafSig true "p41-g11c")
+  rows := rows ++ [
+    (s!"-41-B G7-b a 66-link chain held in the store, NOT carried -> 403 capability_denied, never 400 (got {g7Held})",
+      kdIs g7Held 403 "capability_denied", true),
+    (s!"-41-C G11-a the same chain carried -> 400 chain_depth_exceeded (got {g11Deep})",
+      kdIs g11Deep 400 "chain_depth_exceeded", true),
+    (s!"-41-C G11-a a ZERO_HASH leaf grantee over the carried 66-link chain -> 401 unresolvable_grantee (got {g11Zero})",
+      kdIs g11Zero 401 "unresolvable_grantee", true) ]
+  -- ══ F9 (DRAFT 5): what dispatch re-reads of a `minted_under` chain. `parentValid` is the
+  -- predicate `validateOwnGrantAt` answers `403 permission_denied` on. PLANT F9: read only
+  -- the named link (the record and interior-validity rows turn red).
+  let now ← EntityCore.Net.nowMs ()
+  let hr : UInt64 := 3600 * 1000
+  let (rOk, _) := EntityCore.Peer.mintTokenAt p 11 me none (some (now + hr)) grants
+  EntityCore.Store.putEntity p.store rOk
+  let _ ← EntityCore.Peer.recordIssuance p rOk
+  let (rNoRec, _) := EntityCore.Peer.mintTokenAt p 12 me none (some (now + hr)) grants
+  EntityCore.Store.putEntity p.store rNoRec
+  let (rExp, _) := EntityCore.Peer.mintTokenAt p 13 me none (some (now - hr)) grants
+  let (lUnder, _) := EntityCore.Peer.mintTokenAt p 14 me (some rExp.hash) none grants
+  EntityCore.Store.putEntity p.store rExp
+  EntityCore.Store.putEntity p.store lUnder
+  let _ ← EntityCore.Peer.recordIssuance p rExp
+  let (rRev, _) := EntityCore.Peer.mintTokenAt p 15 me none (some (now + hr)) grants
+  EntityCore.Store.putEntity p.store rRev
+  let _ ← EntityCore.Peer.recordIssuance p rRev
+  EntityCore.Store.bind p.store (EntityCore.Peer.revocationMarkerPath p.localPeer rRev.hash)
+    (make "system/capability/revocation" (.map [(.text "token", .bytes rRev.hash), (.text "revoked_at", .uint now)]))
+  let f9Ok ← EntityCore.Peer.parentValid p rOk.hash now
+  let f9NoRec ← EntityCore.Peer.parentValid p rNoRec.hash now
+  let f9Interior ← EntityCore.Peer.parentValid p lUnder.hash now
+  let f9Rev ← EntityCore.Peer.parentValid p rRev.hash now
+  let f9Gone ← EntityCore.Peer.parentValid p (k32H0 32 0x3c) now
+  rows := rows ++ [
+    ("-41-C F9 control: a held, recorded, unexpired, unrevoked root -> valid", f9Ok, true),
+    ("-41-C F9 the root's issuance record is not held -> not valid (403 permission_denied)", f9NoRec, false),
+    ("-41-C F9 a valid link whose PARENT's interval has ended -> not valid (every link's interval)", f9Interior, false),
+    ("-41-C F9 a revoked link -> not valid", f9Rev, false),
+    ("-41-C F9 a chain no longer held -> not valid", f9Gone, false) ]
+  -- ══ G2 / G3: the response echoes `request_id`; a repeated request is never refused for
+  -- repeating. PLANT G3: refuse a request_id seen before (the second row reads non-200).
+  let rep := k29Req p clientSelf (rid := "r-17")
+  let (s1, _, _, rid1) ← k32Res p (← establishedConn) rep
+  let (s2, _, _, rid2) ← k32Res p (← establishedConn) rep
+  rows := rows ++ [
+    (s!"-41-B G2-a an EXECUTE with request_id \"r-17\" -> its response carries \"r-17\" (got {rid1})", rid1 == some "r-17", true),
+    (s!"-41-B G3-a the same request presented twice -> both execute (got {s1}, {s2})", s1 == 200 && s2 == 200, true),
+    (s!"-41-B G2-a ... and the repeat echoes it too (got {rid2})", rid2 == some "r-17", true) ]
+  -- ══ Z6 / §6.3 pagination: entries in segment order, `offset` skipped, at most `limit`;
+  -- `count` is the in-scope filtered total. PLANT Z6: ignore `offset`.
+  for seg in ["c", "a", "b"] do
+    plantRaw p (localAbs p ("app/p41/" ++ seg)) (make "test/p41" (.map [(.text "s", .text seg)]))
+  let listReq (prm : List (Value × Value)) (rid : String) : Envelope :=
+    k29Req p clientSelf [("resource", targetsV ["app/p41/"]),
+      ("params", toCbor (make "system/tree/get-request" (.map prm)))] (rel := "system/tree") (op := "get") (rid := rid)
+  let page (prm : List (Value × Value)) (rid : String) : IO (List String × Option Nat) := do
+    match ← tDispatch p (← establishedConn) (listReq prm rid) with
+    | none => pure ([], none)
+    | some r => pure (p41Entries r, ((field r.root "result").bind ofCbor).bind (fun e => (uintField e "count").map (·.toNat)))
+  let (all, allN) ← page [] "p41-z6a"
+  let (mid, midN) ← page [(.text "offset", .uint 1), (.text "limit", .uint 1)] "p41-z6b"
+  let (none0, _) ← page [(.text "limit", .uint 0)] "p41-z6c"
+  let badLimit ← dAns p (← establishedConn) (listReq [(.text "limit", .text "2")] "p41-z6d")
+  rows := rows ++ [
+    (s!"-41-A Z6 control: no limit, no offset -> every entry, in segment order (got {all}, count {allN})", all == ["a", "b", "c"] && allN == some 3, true),
+    (s!"-41-A Z6 offset 1, limit 1 -> the second entry only; count stays the filtered total (got {mid}, count {midN})", mid == ["b"] && midN == some 3, true),
+    (s!"-41-A Z6 limit 0 -> no entries (got {none0})", none0.isEmpty, true),
+    (s!"-41-A Z6 a limit that is not a uint -> 400 invalid_params (got {badLimit})", kdIs badLimit 400 "invalid_params", true) ]
+  -- ══ G14: a dial is bounded from its start; a counterpart that accepts and never writes
+  -- fails the dial with `.deadline` within the bound (here 300 ms) plus a margin. PLANT G14:
+  -- wait on the establishment unbounded (the row times out).
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _hold ← IO.asTask (do
+      let s ← EntityCore.Net.tcpAccept lfd
+      IO.sleep 4000
+      try EntityCore.Net.tcpClose s catch _ => pure ()) .dedicated
+  let t0 ← nowN
+  let d ← EntityCore.Transport.dial p port "" (boundMs := 300)
+  let el := (← nowN) - t0
+  try EntityCore.Net.tcpClose lfd catch _ => pure ()
+  let isDeadline := match d with | .error .deadline => true | _ => false
+  rows := rows ++ [
+    (s!"-41-B G14 a silent counterpart -> the dial fails .deadline within its bound (300 ms) + 1.7 s (took {el} ms)",
+      isDeadline && el < 2000, true) ]
+  pure rows
+
+
 def main : IO Unit := do
   let peer ← tCreate (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -12067,7 +12262,7 @@ def main : IO Unit := do
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
     ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
-    ++ (← f38Cases) ++ (← f39Cases)
+    ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

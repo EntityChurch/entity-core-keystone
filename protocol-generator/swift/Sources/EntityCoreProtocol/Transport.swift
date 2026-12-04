@@ -216,8 +216,29 @@ public actor Connection {
             // not bind) is the same: it is discarded and counted, never answered (a response
             // is not a request, and a refusal of it would answer nothing).
             if Wire.salvageRootType(frame) == Wire.responseType {
+                // -41-B G1: at a responder before establishment, a response root ends the
+                // session with no byte, as every frame but `authenticate` does.
+                if !established && role == .responder {
+                    await finish("pre-establishment: a response root")
+                    return
+                }
                 discardedResponses += 1
                 return
+            }
+            // -41-B G1 (DRAFT 5/6): BEFORE ESTABLISHMENT only a frame that is an `authenticate`
+            // BY ITS `uri` AND `operation` (§4.7 step 1a, read liberally out of the refused bytes)
+            // gets §4.7 step 1's coded refusal. Every other refused frame — bytes that do not
+            // decode, a `renew`, anything whose `uri` and `operation` cannot be read — ends the
+            // session with NO BYTE (no CLOSE either: `finish` sends none). And a frame refused
+            // for its nesting depth (§4.10(d)) ends it with no byte WHATEVER the frame: the bound
+            // is judged before its `uri` and `operation` can be read. BEFORE (until 2026-12-01):
+            // every refused frame here was answered with its cause's code, then a CLOSE.
+            if !established {
+                if case .limitExceeded = error { await finish("pre-establishment: past the depth bound"); return }
+                guard Wire.salvageIsAuthenticate(frame) else {
+                    await finish("pre-establishment: a refused frame that is not authenticate")
+                    return
+                }
             }
             // A complete frame the decoder refused. THE CODE IS THE CAUSE'S (§4.11, §5.2a).
             // Refused at the receive boundary, so it names NO `request` (DRAFT 6/7 §3a).

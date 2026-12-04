@@ -80,12 +80,14 @@ spec = describe "S2/S5 live: the responder before and after establishment, and c
       g <- readFrameW 3000000 w
       isEnded g `shouldBe` True
 
-  it "(L6) a first frame that does not decode is answered with its cause's code, then the responder CLOSEs" $
+  -- -41-B G1 (DRAFT 5): before establishment only an authenticate (by its uri and
+  -- operation) is answered; bytes that do not decode are not one, so the session
+  -- ends with no byte. BEFORE (until 2026-12-01): a coded 400, then a CLOSE.
+  it "(L6) a first frame that does not decode ends the session with no byte (G1)" $
     withListeningPeer $ \_ port -> withConn port $ \w -> do
       _ <- sendFrameRaw w (frameOf (BS.pack [0x62, 0x61]))
       first <- readFrameW 3000000 w
-      second <- readFrameW 3000000 w
-      (statusOfGot first, isEnded second) `shouldBe` (Just (400, "invalid_request", ""), True)
+      isEnded first `shouldBe` True
 
   it "(L7) an EXECUTE_RESPONSE answering nothing outstanding is discarded; the session continues" $
     withListeningPeer $ \_ port -> withEstConn port $ \w -> do

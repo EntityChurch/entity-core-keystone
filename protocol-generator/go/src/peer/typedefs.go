@@ -214,9 +214,8 @@ func coreTypeDefs() []typeDef {
 			f("hash_formats", opt(farray(spString))),
 			f("key_types", opt(farray(spString))),
 			f("grant", opt(fref("system/capability/grant"))),
-			// K-29-1 AL-7 (carried-request §4.2b item 7, DRAFT 2 F103): declared in the
-			// type; this peer does not offer `once`, so it never sends a value.
-			f("once_max_ms", opt(fref("primitive/uint"))),
+			// 0.8.3.40 (`once` leaves the core; TYPE-SYSTEM 4.12 §9.2, §9.3): no
+			// `once_max_ms`. It was declared here from K-29-1 AL-7 until 2026-12-01.
 		),
 		def("system/protocol/connect/hello").withFields(
 			f("peer_id", fref("system/peer-id")),
@@ -225,7 +224,7 @@ func coreTypeDefs() []typeDef {
 			f("hash_formats", opt(farray(spString))),
 			f("key_types", opt(farray(spString))),
 			f("skew_ms", opt(fref("primitive/uint"))),
-			f("once_max_ms", opt(fref("primitive/uint"))), // K-29-1 AL-7, as authenticate
+			// 0.8.3.40: `once_max_ms` removed, as on authenticate.
 		),
 		def("system/protocol/connect/session-proof").withFields(
 			f("role", fref("primitive/string")),
@@ -260,10 +259,10 @@ func coreTypeDefs() []typeDef {
 			f("deliver_to", opt(fref("system/delivery-spec"))),
 			f("deliver_token", opt(fref("system/hash"))),
 			f("resource", opt(fref("system/protocol/resource-target"))),
-			// SPIKE plain (carried-request DRAFT 2 §3, §6): the author's signed deadline
-			// and its at-most-once request.
+			// SPIKE plain (carried-request DRAFT 2 §3, §6): the author's signed deadline.
+			// `once` (primitive/bool, optional) was DELETED at 0.8.3.40, when it left the
+			// core, and the EXECUTE type hash moved with it.
 			f("expires_at", opt(fref("primitive/uint"))),
-			f("once", opt(fref("primitive/bool"))),
 		),
 		def("system/protocol/execute/response").withFields(
 			f("request_id", fref("primitive/string")),

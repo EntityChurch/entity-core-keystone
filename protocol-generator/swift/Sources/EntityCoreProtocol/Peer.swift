@@ -753,8 +753,8 @@ public actor Peer {
 
         // The session's own operations (§4.2, §4.2a): system/protocol/connect. §4.7's refusal
         // order runs in the connection handler — 501 for an unimplemented operation (step 2),
-        // the state refusals (step 3), then structure (step 4), where `author`, `capability`
-        // (D-6) and `once: true` (D-7) are refused.
+        // the state refusals (step 3), then structure (step 4), where `author` and `capability`
+        // (D-6) are refused. (D-7's `once: true` refusal was withdrawn at 0.8.3.40.)
         if isConnectPath(uri) {
             return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess)
         }
@@ -786,27 +786,19 @@ public actor Peer {
 
         // STRUCTURE (§5.2's order, 0.8.3.27): after the address gate and before the signature —
         // it needs no signature to judge. `400 invalid_request` for:
-        //   * `once` or `expires_at` present at another type (member types, refused by the
-        //     transport before dispatch; this is the backstop for a direct caller);
-        //   * `once: true` with no `author` (it has no key, §4.2b item 1);
-        //   * `once: true` with no `expires_at` (§4.2b item 1);
+        //   * `expires_at` present at another type (member types, refused by the transport
+        //     before dispatch; this is the backstop for a direct caller);
         //   * an UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request (author ≠
         //     the session's peer) on any binding, and EVERY authored request on a binding that
         //     is not secure (`plain`) — one of the three places the core reads `secure` (§4.0).
-        // (No "past the declared lifetime" arm: this peer offers no `once`, §4.2b item 4.)
-        let onceV = root.data.mapValue("once")
+        // 0.8.3.40 (`once` leaves the core): `once` is an unknown member, ignored (§2.10).
+        // BEFORE (until 2026-12-01): a mistyped `once`, and `once: true` with no `author` or no
+        // `expires_at`, were refused 400 here.
         let expiresV = root.data.mapValue("expires_at")
-        if let o = onceV, Capability.boolValue(o) == nil {
-            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
-        }
         if let e = expiresV, e.uintValue == nil {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
-        let once = onceV.flatMap(Capability.boolValue) == true
         let authorV = root.data.mapValue("author")
-        if once && (authorV == nil || expiresV == nil) {
-            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
-        }
         if let a = authorV?.bytesValue, expiresV == nil,
            !sess.channel.secure || !(sess.remoteIdentityHash.map { a.elementsEqual($0) } ?? false) {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
@@ -841,6 +833,8 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 403, code: code)) ?? fallbackError()
         case .chainTooDeep:
             return (try? errorResponse(requestID: reqID, status: 400, code: "chain_depth_exceeded")) ?? fallbackError()
+        case .unsupportedFormat:
+            return (try? errorResponse(requestID: reqID, status: 400, code: "unsupported_content_hash_format")) ?? fallbackError()
         case .allow:
             break
         }
@@ -952,24 +946,14 @@ public actor Peer {
         let bound: [Capability.GrantEntry]? = grantless
             ? [] : await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
 
-        // OPERATION-EXISTENCE (§6.5, §6.2), the last refusal before the `once` step: the resolved
+        // OPERATION-EXISTENCE (§6.5, §6.2), the last refusal before the handler: the resolved
         // handler does not implement the operation, or has no runnable body → 501
-        // unsupported_operation. Tested HERE, explicitly, rather than left to the handler body's
-        // own default arm, because the `once` step must come after it (§5.2, §4.2b item 3,
-        // 0.8.3.27): a `once` request naming an operation the handler does not implement is
-        // `501 unsupported_operation` and is NOT recorded. (`implementsOperation` is the table;
-        // `ImplementedOperationsTests` holds it to every handler's own switch.)
+        // unsupported_operation. (`implementsOperation` is the table; `ImplementedOperationsTests`
+        // holds it to every handler's own switch.) 0.8.3.40 removed the `once` step that followed
+        // it: a request carrying `once` is served as if it were absent. BEFORE (until
+        // 2026-12-01): `once: true` was 501 once_unsupported here.
         if !Peer.implementsOperation(pattern: handlerPatternRel, operation: operation) {
             return (try? errorResponse(requestID: reqID, status: 501, code: "unsupported_operation")) ?? fallbackError()
-        }
-
-        // THE `once` STEP, LAST before the handler body (§5.2, §4.2b items 2–3, §6.5; 0.8.3.27):
-        // this peer does not offer `once` (it declares no `once_max_ms`), so its `once` step is
-        // one refusal arm — `501 once_unsupported` — and it MUST NOT run the request as if the
-        // field were absent. It keeps no record, so nothing is ever recorded for a request
-        // refused before this step, nor for one refused here.
-        if once {
-            return (try? errorResponse(requestID: reqID, status: 501, code: "once_unsupported")) ?? fallbackError()
         }
 
         // Build context + dispatch to the resolved handler body.
@@ -1020,17 +1004,42 @@ public actor Peer {
             // grant's `created_at`, the registration instant.
             guard Capability.validity(start: g.data.uintAt("not_before"), end: g.data.uintAt("expires_at"),
                                       f: now) == .valid else { return nil }
-            guard let parent = await store.getByHash(parentHash) else { return nil }
-            guard Capability.linkValidity(parent, now: now) == .valid else { return nil }
-            // The grant's own marker, then the link's chain: `minted_under` is not a §5.5
-            // link, so `is_revoked` does not walk across it on its own.
+            // The grant's own marker, then the chain it was minted under: `minted_under` is not a
+            // §5.5 link, so `is_revoked` does not walk across it on its own.
             if await revocationMarkerExists(gh) { return nil }
-            if await isRevoked(cap: parent, capHash: parentHash, snapshot: [:]) { return nil }
+            guard await mintedUnderHolds(parentHash, now: now) else { return nil }
             return g
         }
         if let nb = g.data.uintAt("not_before"), now < nb { return nil }
         if let ea = g.data.uintAt("expires_at"), ea < now { return nil }
         return g
+    }
+
+    /// -41-C F9 (DRAFT 3/5, §6.8 item 5 *Provenance*): the chain a grant (or a policy entry) was
+    /// minted under, as THIS peer persisted it at the mint (`persistAuthority`; -41-B G7: stored
+    /// authority is what the handler kept, not a request), re-read for the facts that can change
+    /// after the mint — that it is still HELD (every link resolves in the store), every link's
+    /// VALIDITY interval, every link's REVOCATION (§5.1 `is_revoked`), and the ROOT's issuance
+    /// record (§5.5 *Root trust*). Signatures and linkage were verified when it was persisted
+    /// and cannot change (every link is named by its content hash). Any failure: the grant
+    /// fails dispatch-time validation, 403 permission_denied. BEFORE (until 2026-12-01): only the
+    /// named link's validity and the chain's markers were read — not the other links' validity,
+    /// nor the root's record.
+    func mintedUnderHolds(_ head: [UInt8], now: UInt64) async -> Bool {
+        guard let first = await store.getByHash(head) else { return false }
+        var current = first
+        var currentHash = head
+        for _ in 0...64 {
+            guard Capability.linkValidity(current, now: now) == .valid else { return false }
+            guard let ph = current.data.bytesAt("parent") else {
+                guard await holdsIssuanceRecord(currentHash) else { return false }
+                return !(await isRevoked(cap: first, capHash: head, snapshot: [:]))
+            }
+            guard let next = await store.getByHash(ph) else { return false }
+            current = next
+            currentHash = ph
+        }
+        return false   // past the depth bound: fail closed
     }
 
     /// Row 2 (§6.8) for a built-in's OWN write: `system/tree:put` on `path` (canonical) under
@@ -1124,6 +1133,11 @@ public actor Peer {
         }
         // 2. signature (authentication-class).
         guard let author = execute.data.bytesAt("author") else { return .authDeny }
+        // -41-B G4 (DRAFT 5–7): `author` is an address. Under a format this peer does not run it
+        // is refused NAMED here, at the signature step that resolves it — never looked up and
+        // never read as a miss (§1.2). (One that does not decode is member types' 400, before
+        // this.) BEFORE (until 2026-12-01): a lookup miss, 401 authentication_failed.
+        if Capability.hashRead(author) == .unrun { return .unsupportedFormat }
         // §5.2 authentication: the author identity MUST travel in `included` (§3.3 —
         // the caller proves who it is on the wire, not by store reference). Absent
         // from included → authentication-class failure (401), not a store fallback.
@@ -1133,15 +1147,15 @@ public actor Peer {
         // over the root in `included`'s (hash-table) order was taken and then required to be the
         // author's and to verify — so one extra signature by anyone answered 401 on some runs.
         // 0.8.3.29 §5.2 step 2: `signature_verifies(execute.content_hash, author, author_entity,
-        // included)` (F159/F160 — the one predicate).
+        // included)` (F159/F160 — the one predicate). A candidate whose `signer` is under an
+        // unrun format is only COMPARED and dropped, never refused (-41-B G4, §1.2 as amended).
         guard Capability.signatureVerifies(target: claimedHash, signerID: author, signer: authorEntity,
                                            included: env.included) else { return .authDeny }
 
         // THE AUTHOR'S DEADLINE (carried-request §3, §5.2's new order): `expires_at` is the
         // author's only once the signature says the author wrote it, so it is judged HERE —
         // immediately after the signature, before the chain/capability — by §5.5's one validity
-        // predicate: expired at or past `expires_at + S`. `403 request_expired`. No ceiling is
-        // set on an `expires_at` without `once` (DRAFT 5).
+        // predicate: expired at or past `expires_at + S`. `403 request_expired`.
         if let ea = execute.data.uintAt("expires_at"), Peer.requestExpired(ea, now: nowMillis()) {
             return .authzDeny(code: "request_expired")
         }
@@ -1149,88 +1163,76 @@ public actor Peer {
         // 3. capability (authorization-class). `revoke` takes this path like every other
         // operation (landed §6.2: no carve-out) — the case-(b) predicate is deleted (D2).
         guard let capHash = execute.data.bytesAt("capability") else { return .authzDeny(code: "capability_denied") }
+        // -41-B G4: `capability` is an address; an unrun format is refused named, not looked up.
+        if Capability.hashRead(capHash) == .unrun { return .unsupportedFormat }
         // The presented capability comes from `included` ONLY (landed §5.8: "the **entire
-        // chain** MUST be in the envelope's `included` map"; rev 14 S-10: resolved through
-        // the request's view, and a failed resolution is a refusal). BEFORE (until
-        // 2026-10-12): `?? store.getByHash(capHash)`. Latent while nothing persisted a
-        // presented token; rev 14's B5 `persistAuthority` (register/configure) stores it,
-        // and the census's security.capability_not_in_included then answered 200.
-        // Durable-state resolution stays only where B4 reads it: a handler grant's or a
-        // policy entry's `parent` (`validateOwnGrant`). StoreHeldCapabilityTests gates this.
+        // chain** MUST be in the envelope's `included` map"; rev 14 S-10). A failed resolution
+        // is a refusal. StoreHeldCapabilityTests gates this.
         guard let cap = env.included(capHash) else { return .authzDeny(code: "capability_denied") }
-        // B5 (post-0.8.3.25 rev 8, kept by revision 11): the LEAF link's `grantee` is
-        // compared with the request's `author` BY HASH, BEFORE ANY RESOLUTION. A
-        // well-formed grantee that is not the author is 403 capability_denied and nothing
-        // is resolved; 401 unresolvable_grantee is for a grantee that is absent, zero or
-        // not a well-formed hash — and for the author's own, if it does not resolve (the
-        // chain walk below, which resolves it from the view). BEFORE (2026-10-11): the
-        // chain walk resolved every grantee first, so a mismatched grantee that happened
-        // not to be carried answered 401 instead of 403.
-        guard let leafGrantee = cap.data.bytesAt("grantee"), Capability.isWellFormedHash(leafGrantee) else {
-            return .unresolvableGrantee
+        // THE LEAF `grantee`'s TESTS, which read only the leaf and run before anything is
+        // resolved (-41-C G10/G11 DRAFT 5, with -41-A Z1 and -41-B G4), in this order:
+        //   absent, does not decode, or ZERO_HASH (recognized by value, before any format test)
+        //     → 401 unresolvable_grantee;
+        //   under a format this peer does not run → 400 unsupported_content_hash_format;
+        //   otherwise not well-formed (a wrong width) → 401 unresolvable_grantee;
+        //   well-formed and ≠ `author` (compared by hash, B5) → 403 capability_denied.
+        // BEFORE (until 2026-12-01): one `isWellFormedHash` test (which also admitted `0x01`)
+        // answered 401 for every one of the first three.
+        guard let leafGrantee = cap.data.bytesAt("grantee") else { return .unresolvableGrantee }
+        switch Capability.hashRead(leafGrantee) {
+        case .malformed, .zero: return .unresolvableGrantee
+        case .unrun: return .unsupportedFormat
+        case .wrongWidth: return .unresolvableGrantee
+        case .ok: break
         }
         guard leafGrantee.elementsEqual(author) else { return .authzDeny(code: "capability_denied") }
-        let snapshot = await chainSnapshot(of: cap, included: env.included)
-        view = snapshot
-        let resolver: Capability.Resolver = { h in snapshot[HashKey(h)] }
+        // COLLECTION, ONCE, over what the request carries (-41-B G7, -41-C G11): too deep →
+        // 400 chain_depth_exceeded; a `parent` under an unrun format → 400; unreachable → 403;
+        // the first failing link from the leaf decides. Every later read of the chain — the
+        // `minted_under` test, the per-link walk, revocation, the root's record — reads THIS
+        // collection and the request's `included`, never the store (§6.5, §6.8).
+        let chain: [Entity]
+        switch Capability.collectCarried(cap, included: env.included) {
+        case .tooDeep: return .chainTooDeep
+        case .unsupportedFormat: return .unsupportedFormat
+        case .unreachable: return .authzDeny(code: "capability_denied")
+        case .chain(let c): chain = c
+        }
+        var carried = env.included
+        carried[HashKey(capHash)] = cap
+        view = carried
+        let resolver: Capability.Resolver = { h in carried[HashKey(h)] }
         // B C-10 (§5.2 step 3, one row in §5.2a): a presented capability that carries
         // `minted_under` — at ANY link of the presented chain — is a grant minted at a caller's
-        // request, which is the minting peer's dispatch authority and never presented.
-        if (Capability.collectChain(cap, resolve: resolver) ?? [cap]).contains(where: {
-            $0.data.mapValue("minted_under") != nil }) { return .authzDeny(code: "capability_denied") }
-        // §4.10(b) resource bound: a chain exceeding max depth is rejected as 400
-        // chain_depth_exceeded (structural excess) BEFORE the per-link authz walk —
-        // distinct from 403 capability_denied. Arch v7.75 ruling: 400 lets the caller
-        // distinguish "shorten your chain" from "you lack the capability".
-        if Capability.chainExceedsDepth(cap, resolve: resolver) { return .chainTooDeep }
-        // A K-of-N root counts the constituent signatures that verify (landed §5.5 M4);
-        // the rev-11 "belongs to an unrevoked key" term is deleted with S-9.
+        // request, which is the minting peer's dispatch authority and never presented. Read over
+        // the one collection (-41-C G11: after collection). BEFORE (until 2026-12-01): before
+        // the depth test, over a snapshot that read the store.
+        if chain.contains(where: { $0.data.mapValue("minted_under") != nil }) {
+            return .authzDeny(code: "capability_denied")
+        }
+        // A K-of-N root counts the constituent signatures that verify (landed §5.5 M4).
         // 0.8.3.34: the issuance record is NOT read at root trust — it is §5.2 step 4b, below.
-        // BEFORE (2026-11-19 → 11-26, -K DRAFT 2 K2): this site read the record and, for a
-        // record-less root, whether any link carried a held marker, and the chain walk answered
-        // `capability_revoked` / `capability_denied` at once, ahead of scope and validity.
+        // -41-B G7: every link, the `system/peer` of each granter, signer and grantee, and every
+        // signature over a link are read from `included` alone (`resolver`, `env.included`): a
+        // signature the store holds (a `keep`) and the request does not carry is not presented.
         let outcome = Capability.verifyChainDetailed(
             cap, included: env.included, localPeerID: localPeerID, now: nowMillis(),
-            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: snapshot) })
+            resolve: resolver, granterPeerID: { [self] c in granterPeerIDFrom(c, snapshot: carried) })
         // The chain's per-link unresolvable-grantee (§5.5, 401) — the leaf's is the
         // author's own, which did not resolve.
         guard outcome.verdict == .allow else { return outcome.verdict }
         deferred.validity = outcome.validity
-        // §5.1 is_revoked (S-7): a marker on ANY link, or a link that does not resolve.
-        deferred.revoked = await isRevoked(cap: cap, capHash: capHash, snapshot: snapshot)
+        // §5.1 is_revoked (S-7): a marker on ANY link of the collection. The marker reads are the
+        // peer's own facts about links the request carried (-41-B G7) and do not move.
+        deferred.revoked = await isRevoked(cap: cap, capHash: capHash, snapshot: carried, storeFallback: false)
         // §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation. Root
         // trust made the root this peer's (a single-sig root it signed, or a K-of-N root it is a
         // signer of), so every root reaching here is one it must hold a record of. (The store's
         // reads cannot fail — in-memory lookups — so this read has no `500` arm.)
-        if let rootHash = (Capability.collectChain(cap, resolve: resolver) ?? [cap]).last?.contentHash {
+        if let rootHash = chain.last?.contentHash {
             deferred.noRecord = !(await holdsIssuanceRecord(rootHash))
         }
         return .allow
-    }
-
-    /// The presented capability's chain, pre-resolved into a sync snapshot — the
-    /// REQUEST'S VIEW: envelope `included` (carries the full chain per §5.8) plus whatever
-    /// the store holds for every parent / granter / grantee / constituent hash the walk
-    /// reaches. Read-only: nothing here is written back (D8).
-    func chainSnapshot(of cap: Entity, included: [HashKey: Entity]) async -> [HashKey: Entity] {
-        var snapshot = included
-        if let h = cap.contentHash, snapshot[HashKey(h)] == nil { snapshot[HashKey(h)] = cap }
-        var frontier: [[UInt8]] = []
-        func enqueue(_ e: Entity) {
-            for k in ["parent", "granter", "grantee"] { if let h = e.data.bytesAt(k) { frontier.append(h) } }
-            if let mg = Capability.multiGranter(of: e) { frontier.append(contentsOf: mg.signers) }
-        }
-        enqueue(cap)
-        var visited = Set<HashKey>()
-        var guardCount = 0
-        while let h = frontier.popLast(), guardCount < 512 {
-            guardCount += 1
-            let key = HashKey(h)
-            if !visited.insert(key).inserted { continue }
-            if snapshot[key] == nil, let stored = await store.getByHash(h) { snapshot[key] = stored }
-            if let e = snapshot[key] { enqueue(e) }
-        }
-        return snapshot
     }
 
     /// §5.1 `is_revoked` as proposal rev 12 S-7 states it: a chain is revoked if ANY
@@ -1241,7 +1243,14 @@ public actor Peer {
     /// checked: there is no `supports_revocation` opt-out, no ancestor short-circuit and
     /// no cache. (Rev-12 M1 round: S-9's `any_key_revoked` term and deny entries are
     /// DELETED — nothing here is decided by whose key a link names.)
-    func isRevoked(cap: Entity, capHash: [UInt8], snapshot: [HashKey: Entity]) async -> Bool {
+    ///
+    /// -41-B G7 (DRAFT 6): `is_revoked` walks the links of the chain it is given. For a REQUEST
+    /// that is the one collection over `included` (`storeFallback: false`: a link not carried
+    /// is not presented, and is revoked — fail closed); for authority a handler STORED
+    /// (`validateOwnGrant`, a policy entry's provenance), what the handler persisted, which the
+    /// store holds (`storeFallback: true`). The marker reads move nowhere.
+    func isRevoked(cap: Entity, capHash: [UInt8], snapshot: [HashKey: Entity],
+                   storeFallback: Bool = true) async -> Bool {
         var current = cap
         var currentHash = capHash
         var visited = Set<HashKey>()
@@ -1250,7 +1259,7 @@ public actor Peer {
             if await revocationMarkerExists(currentHash) { return true }
             guard let parent = current.data.bytesAt("parent") else { return false }  // root, none revoked
             var parentEntity = snapshot[HashKey(parent)]
-            if parentEntity == nil { parentEntity = await store.getByHash(parent) }
+            if parentEntity == nil, storeFallback { parentEntity = await store.getByHash(parent) }
             guard let next = parentEntity else { return true }                 // unresolvable link
             current = next
             currentHash = parent
@@ -1446,6 +1455,13 @@ public actor Peer {
         return granterPeerIDFrom(cap, snapshot: view)
     }
 
+}
+
+/// Monotonic nanoseconds, for deadlines a wall-clock step must not move (§4.10(i)'s dial bound).
+func monotonicNanos() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) * 1_000_000_000 + UInt64(ts.tv_nsec)
 }
 
 /// Wall-clock milliseconds since the Unix epoch (§6.2 timestamp convention).

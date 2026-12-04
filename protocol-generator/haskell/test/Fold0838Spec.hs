@@ -20,7 +20,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Test.Hspec
 
-import EntityCore.Capability (afterPeer, patternsOverlap)
+import EntityCore.Capability (afterPeer, issuedBase, patternsOverlap)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
@@ -220,6 +220,21 @@ spec = describe "core 0.8.3.34–.38 (spec-data v0.8.3.38)" $ do
       env <- handshakeEnv (hPeer h) c2 (hClient h)
       est <- readIORef (connEstablished c2)
       (answer (Just env), tokenOf env, est) `shouldBe` ((500, Just "storage_error"), Nothing, False)
+    -- B1 (0.8.3.41 §4.2): record and revocation are one step, so the failed marker also
+    -- unbinds the fresh token's issuance record: no recorded, undelivered token stays
+    -- live. PLANT (drop the unbind in mintGrantFor): the record count rises by one.
+    it "(P5) B1: the same failure leaves no fresh issuance record bound (record and revocation are one step)" $ do
+      h <- withPolicy
+      c1 <- newConn
+      _ <- handshakeEnv (hPeer h) c1 (hClient h)
+      let records = either (const (-1)) length <$> Store.tryBindingsUnder (peerStore (hPeer h)) (issuedBase (peerLocal (hPeer h)) <> "/")
+      nBefore <- records
+      Store.setFaults (peerStore (hPeer h)) (faultMarkers Store.FaultError)
+      c2 <- newConn
+      env <- handshakeEnv (hPeer h) c2 (hClient h)
+      Store.setFaults (peerStore (hPeer h)) Store.noFaults
+      nAfter <- records
+      (answer (Just env), nBefore >= 1, nAfter) `shouldBe` ((500, Just "storage_error"), True, nBefore)
 
   -- ── .36 §5.2 (-M) ─────────────────────────────────────────────────────────
   -- PLANT M (restore the prefix-only patternsOverlap): M1 goes red.

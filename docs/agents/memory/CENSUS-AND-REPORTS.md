@@ -18,6 +18,7 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - THE COHORT IS THE INSTRUMENT THAT SEPARATES TWO CAUSES ONE PEER CANNOT DISTINGUISH — 404 AND 501 AT THE SAME STEP ARE DIFFERENT DEFECTS, AND ONLY THE SPLIT SAYS SO
 - A SHARED EARLY ANSWER HIDES AN UNKNOWN NUMBER OF CAUSES, AND A `SKIP` COUNTS — not just a FAIL
 - A FAILURE COUNT CANNOT SAY WHETHER ANY PEER HAS THE MECHANISM AT ALL — CROSS-TABULATE AGAINST THE NEIGHBOURING ROW, AND THE EMPTY CELL IS THE FINDING
+- A FILTER ON THE CENSUS'S OUTPUT DROPS THE LINES ITS FRESHNESS GUARDS PRINT, AND THE JSON LEFT ON DISK THEN READS AS THE RUN
 - CLASSIFY A PROBE REPORT BY WHAT IT CONTAINS, NOT BY WHEN IT WAS WRITTEN — AND A ROSTER RUNNER THAT DIES PARTWAY MAY REPORT NOTHING
 - RATIFIED — THE VOID IS THE FINDING, AND ITS CAUSE IS USUALLY NOT IN THE FAMILY'S OWN SUBJECT
 - AN EXCLUSION IS A CLAIM WITH AN EXPIRY DATE — and the one that hides longest is enforced by the tool that would disprove it
@@ -638,3 +639,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   so they rot unseen in both directions. **Before routing an out-of-profile row as a peer defect, run its category
   alone, and read the rule it cites in the current text.** **Enforcement point:** none yet — candidate: the same
   `-only` pass at every re-pin, reported beside the core figure and never inside it (GUIDE-CONFORMANCE §3.6a item 2a).
+
+- **A FILTER ON THE CENSUS'S OUTPUT DROPS THE LINES ITS FRESHNESS GUARDS PRINT, AND THE JSON LEFT ON DISK THEN READS AS THE RUN (2026-12-01).**
+  Measured twice in one session, on `haskell` at the candidate oracle. Each time the run was piped
+  (`… >/dev/null`, then `… | grep "^haskell:"`) and the report was read from
+  `output/scratch/census/haskell.json` afterwards. The first read returned the previous build's
+  `1011 · 529P/336W/18F/128S` byte for byte, `elapsed` included, after a fix that moved 18 rows. The
+  second printed no summary line at all. Re-run unfiltered, the census said
+  `haskell: rc=0 P/W/F/S total=1011/547/336/0/128`. **The census's own guards (`STALE JSON — this run
+  wrote NO report`, `REFUSING TO START`, `NO JSON PRODUCED`) are lines of its stdout.** A filter
+  written to keep the one interesting line removes exactly the lines that say the interesting line
+  is not about this run. A well-formed JSON carries no run identity, so it reads as a result. **Rule:
+  run the census unfiltered and read its `<peer>: rc=… P/W/F/S` line before opening the JSON. If you
+  open the JSON, compare its mtime with the run's start.** Same class as the `:Z` race entry above,
+  arriving through the reader rather than the writer. *Enforcement:* none yet. The candidate is for
+  `run-cohort-census.sh` to stamp each report with a run id and print it on the summary line, so a
+  reader can match the two. **Unproven as a check until that lands.**
+

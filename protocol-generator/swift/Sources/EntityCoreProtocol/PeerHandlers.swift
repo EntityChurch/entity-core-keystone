@@ -45,10 +45,9 @@ extension Peer {
     /// * **D-6** — a connect EXECUTE carrying `author` or `capability` → `400 invalid_request`.
     ///   Ignoring it would serve an authored, possibly carried `renew` as the carrier's own
     ///   session operation (the seam §4.2a's partition exists to prevent).
-    /// * **D-7** — `once: true` on a connect operation → `400 invalid_request`: a connect
-    ///   operation has no `author`, so §4.2b item 1 refuses it, and §4.7 step 4 is where. An
-    ///   unimplemented operation is `501` (step 2) and a second `authenticate` `409` (step 3)
-    ///   first. `once: false` is the same request as no `once`.
+    /// * **D-7** — WITHDRAWN at 0.8.3.40 (`once` leaves the core): `once` is an unknown member
+    ///   and is ignored (§2.10), so a connect operation carrying it is served. BEFORE (until
+    ///   2026-12-01): `once: true` on a connect operation was `400 invalid_request` here.
     ///
     /// BEFORE: `author`/`capability` were ignored on the connect path (`renew` + author → 200),
     /// and `once: true` was refused `400` ahead of the connection handler, so an unimplemented
@@ -62,9 +61,6 @@ extension Peer {
     private func connectStructureRefusal(_ root: Entity, _ requestID: String) -> BuiltEntity? {
         let d = root.data
         if ["author", "capability", "audience", "expires_at"].contains(where: { d.mapValue($0) != nil }) {
-            return connectRefusal(requestID, 400, "invalid_request")
-        }
-        if d.mapValue("once").flatMap(Capability.boolValue) == true {
             return connectRefusal(requestID, 400, "invalid_request")
         }
         return nil
@@ -101,7 +97,7 @@ extension Peer {
         if session.established {
             return connectRefusal(requestID, 409, "connection_already_established")
         }
-        // (4) STRUCTURE, the EXECUTE's own members: no `author`, no `capability`, no `once: true`.
+        // (4) STRUCTURE, the EXECUTE's own members: no `author`, no `capability` (D-6, D-13).
         if let r = connectStructureRefusal(root, requestID) { return r }
         // (4) STRUCTURE — every member §3.8 declares without `optional: true` present and of its
         // declared type, every optional member present only at its type, and a `peer_id` that
@@ -122,11 +118,21 @@ extension Peer {
         }
         // `grant` (optional) is a `system/capability/grant`: `{token: system/hash}`.
         var offeredGrant: [UInt8]?
+        // -41-A Z-h / Z-i (DRAFT 6): §4.7 step 4 asks only that `token` is OF ITS DECLARED TYPE, a
+        // `system/hash` that decodes — nothing at `authenticate` resolves it (§4.4). So
+        // `ZERO_HASH` (and a hash under a format this peer does not run) establishes, the grant
+        // conferring nothing; `h''` (does not decode) or `0x00` at the wrong width is 400
+        // invalid_request. BEFORE (until 2026-12-01): `isWellFormedHash`, which refused every
+        // all-zero value and every format but `0x00`/`0x01`.
         if let g = p.mapValue("grant") {
-            guard case .map = g, let t = g.bytesAt("token"), Capability.isWellFormedHash(t) else {
+            guard case .map = g, let t = g.bytesAt("token") else {
                 return connectRefusal(requestID, 400, "invalid_request")
             }
-            offeredGrant = t
+            switch Capability.hashRead(t) {
+            case .malformed, .wrongWidth: return connectRefusal(requestID, 400, "invalid_request")
+            case .zero, .unrun: break        // well-typed, names nothing this peer can use
+            case .ok: offeredGrant = t
+            }
         }
         // (5) `protocols`: a non-empty set that does not intersect ours.
         if !protos.contains(where: { Self.supportedProtocols.contains($0) }) {
@@ -208,7 +214,7 @@ extension Peer {
         guard session.established, let rh = session.remoteIdentityHash, let rp = session.remotePeerID else {
             return connectRefusal(requestID, 401, "authentication_failed")
         }
-        // §4.7 step 4 (D-6, D-7): `renew` carries no `author`, no `capability`, no `once: true`.
+        // §4.7 step 4 (D-6, D-13): `renew` carries no `author`, no `capability`. (D-7 withdrawn, 0.8.3.40.)
         if let r = connectStructureRefusal(root, requestID) { return r }
         guard admitHandshake() else { return connectRefusal(requestID, 429, "rate_limited") }
         return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: rh, remotePeerID: rp)
@@ -291,6 +297,13 @@ extension Peer {
                     // The previous token is still live and still this remote's; the new one is
                     // delivered to no one.
                     if let cur = handshakeLive[key], cur.hash.elementsEqual(m.token.hash) { handshakeLive[key] = prev }
+                    // B1 (0.8.3.41 §4.2): recording the fresh token and revoking the ones it
+                    // replaces are ONE step, both or neither. A marker that does not land unbinds
+                    // the fresh record, so no recorded, undelivered token stays live beside the one
+                    // it should have replaced. Dropping a record only narrows (the sweep does the
+                    // same), so a failed unbind leaves the refusal standing.
+                    // BEFORE (until 2026-12-01): the fresh record was left bound.
+                    _ = await store.unbind(path: issuanceRecordPath(m.token.hash))
                     throw .markerWriteFailed
                 }
             }
@@ -493,11 +506,27 @@ extension Peer {
             guard pathPermitted("get", canon, ctx) else {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
             }
+            // -41-A Z6 (DRAFT 5): `mode` enumerates its values ("entity", the absent default, and
+            // "hash"); a present value outside that set, `""` included, is a value the field does
+            // not define → 400 invalid_params (§5.2: `params.data` is the handler's), never the
+            // absent default. (A listing ignores `mode`, §6.3.) BEFORE (until 2026-12-01): any mode
+            // but "hash" was read as "entity".
+            let modeV = params(ctx.execute)?.mapValue("mode")
+            var hashMode = false
+            if let m = modeV, m != .null {
+                switch m.textValue {
+                case "entity": hashMode = false
+                case "hash": hashMode = true
+                default:
+                    return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+                }
+            }
             guard let entity = await store.getAt(path: canon) else {
                 return try errorResponse(requestID: requestID, status: 404, code: "not_found")
             }
-            // §6.3 mode=hash → return the bare system/hash, not the entity.
-            if params(ctx.execute)?.textAt("mode") == "hash", let h = entity.contentHash {
+            // §6.3 mode=hash → return the bare system/hash, not the entity: an entity of type
+            // `system/hash` whose `data` is the bound hash, a byte string (-41-B R28).
+            if hashMode, let h = entity.contentHash {
                 let hashEntity = try Model.make(type: "system/hash", data: .bytes(h))
                 return try okResponse(requestID: requestID, result: hashEntity)
             }
@@ -590,10 +619,38 @@ extension Peer {
             // spelling on the `incompatible_key_type` / `invalid_signature` /
             // `unknown_operation` precedent: a plausible name for a code slot that
             // already had one, and clients key error handling off the code.
-            if let expected = p.bytesAt("expected_hash") {
+            //
+            // -41-A Z1–Z3 (DRAFT 6): the KEY'S PRESENCE decides whether the put is conditional.
+            // Absent → unconditional. Present and `ZERO_HASH` (the one spelling, recognized by
+            // value) OR present and null → CAS-create: a present null is never read as absent
+            // (§1.3 as amended). Present and any other well-formed hash → replace-if-equal. Present
+            // and not a well-formed `system/hash` — not a byte string, does not decode, or `0x00`
+            // at the wrong width — → 400 invalid_params (`params.data` is the handler's, §5.2);
+            // under a format this peer does not run → 400 unsupported_content_hash_format, whatever
+            // its length. Judged here: after the path check and admission (§6.3).
+            // BEFORE (until 2026-12-01): read with `bytesAt`, so a null was ABSENT (an unconditional
+            // overwrite: the lost update), and every all-zero byte string of any length or format
+            // (`h''`, `h'00'`, `0x1f ‖ 0×32`) was CAS-create.
+            if let expectedV = p.mapValue("expected_hash") {
                 let current = await store.hashAt(path: canon)
-                let isZero = expected.allSatisfy { $0 == 0 }
-                if isZero {
+                let createOnly: Bool
+                let expected: [UInt8]
+                if case .null = expectedV {
+                    createOnly = true; expected = []
+                } else if let h = expectedV.bytesValue {
+                    switch Capability.hashRead(h) {
+                    case .zero: createOnly = true
+                    case .ok: createOnly = false
+                    case .unrun:
+                        return try errorResponse(requestID: requestID, status: 400, code: "unsupported_content_hash_format")
+                    case .malformed, .wrongWidth:
+                        return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+                    }
+                    expected = h
+                } else {
+                    return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+                }
+                if createOnly {
                     if current != nil {
                         return try errorResponse(requestID: requestID, status: 409, code: "hash_mismatch")
                     }
@@ -681,8 +738,27 @@ extension Peer {
     /// `ctx` is optional because the bootstrap/internal path has no caller to narrow —
     /// "the caller's verified capability" is the filter's subject, and where there is
     /// none there is nothing to filter against.
+    ///
+    /// PAGING (-41-A Z6, DRAFT 5; §3.9 `get-request`): entries are ordered lexicographically by
+    /// path segment (its UTF-8 bytes); `offset` (default 0) skips that many of the FILTERED
+    /// entries and `limit` (absent: no limit) caps what is returned — `limit: 0` is a value and
+    /// returns no entries. `count` stays the filtered total and `offset` the first returned
+    /// entry's. A present `limit` or `offset` that is not a uint (null is absent) is 400
+    /// invalid_params. BEFORE (until 2026-12-01): neither was read, so `limit: 0` returned all.
     func buildListing(requestID: String, path: String, ctx: HandlerContext? = nil) async throws -> BuiltEntity {
+        var limit: UInt64? = nil
+        var offset: UInt64 = 0
+        if let ctx, let p = params(ctx.execute) {
+            for k in ["limit", "offset"] {
+                guard let v = p.mapValue(k), v != .null else { continue }
+                guard let n = v.uintValue else {
+                    return try errorResponse(requestID: requestID, status: 400, code: "invalid_params")
+                }
+                if k == "limit" { limit = n } else { offset = n }
+            }
+        }
         let raw = await store.listing(prefix: path)
+            .sorted { $0.segment.utf8.lexicographicallyPrecedes($1.segment.utf8) }
         let dir = path.hasSuffix("/") ? path : path + "/"
         var entryPairs: [(key: CBORValue, value: CBORValue)] = []
         var count: UInt64 = 0
@@ -701,16 +777,20 @@ extension Peer {
                 if Capability.coveredByCallerExclude(child, execute: ctx.execute, localPeerID: localPeerID) { continue }
                 if !pathPermitted("get", child, ctx) { continue }
             }
+            count += 1
+            // Paging over the filtered, ordered entries: the `count`-th one is index count-1.
+            let index = count - 1
+            if index < offset { continue }
+            if let limit, index - offset >= limit { continue }
             var fields: [(String, CBORValue)] = [("has_children", .bool(e.hasChildren))]
             if let h = e.hash { fields.append(("hash", .bytes(h))) }
             entryPairs.append((.text(e.segment), .textMap(fields)))
-            count += 1
         }
         let listing = try Model.make(type: "system/tree/listing", data: .textMap([
             ("path", .text(path)),
             ("entries", .map(entryPairs)),
             ("count", .uint(count)),
-            ("offset", .uint(0)),
+            ("offset", .uint(offset)),
         ]))
         return try okResponse(requestID: requestID, result: listing)
     }
@@ -818,7 +898,12 @@ extension Peer {
             return .refused(code: "invalid_request",
                             message: "put: entity.content_hash absent or not a byte string")
         }
-        guard let (formatCode, next) = try? Varint.decode(carried, at: 0) else {
+        // -41-C G9 (DRAFT 3): a hash that does not decode — a truncated varint, or a format code
+        // with an EMPTY digest (`h'02'`, the code alone) — is 400 invalid_request WHATEVER its
+        // code: malformed wins, as at the receive boundary (§4.11). BEFORE (until 2026-12-01):
+        // only the varint was tested here, so `h'02'` reached the format test, 400
+        // unsupported_content_hash_format.
+        guard let (formatCode, next) = try? Varint.decode(carried, at: 0), next < carried.count else {
             return .refused(code: "invalid_request",
                             message: "put: entity.content_hash is not a well-formed system/hash")
         }

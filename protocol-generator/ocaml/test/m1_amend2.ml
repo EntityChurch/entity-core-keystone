@@ -98,8 +98,10 @@ let d1 ~check =
   row ~check "D1 ANTECEDENT: a second authenticate -> 409" (sc (d (auth_with []))) "409 connection_already_established";
   row ~check "D1 a second authenticate with a mistyped audience -> member types (step 1a) before state"
     (sc (d (auth_with [ (Cbor.Text "audience", Cbor.Uint 5L) ]))) "400 invalid_request";
-  row ~check "D1 a second authenticate with once: 5 -> member types" (sc (d (auth_with [ (Cbor.Text "once", Cbor.Uint 5L) ])))
-    "400 invalid_request";
+  (* 0.8.3.40: `once` is no longer a member, so `once: 5` is not typed; the state step
+     answers. BEFORE (until 2026-12-01): 400 invalid_request (member types). *)
+  row ~check "D1 a second authenticate with once: 5 -> an unknown member, the state step (0.8.3.40)" (sc (d (auth_with [ (Cbor.Text "once", Cbor.Uint 5L) ])))
+    "409 connection_already_established";
   row ~check "D1 an unimplemented connect operation with a mistyped member -> member types before 501"
     (sc (d (connect ~extra:[ (Cbor.Text "bounds", Cbor.Text "b") ] "ping"))) "400 invalid_request";
   (* before establishment, over the wire *)
@@ -170,7 +172,9 @@ let d2 ~check =
            (m [ ("target", Cbor.Text "system/validate/echo"); ("operation", Cbor.Text "echo"); ("reentry_capability", Cbor.Map []) ]))
       ~author:who.Identity.identity_hash ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
   in
-  let env = { Model.root = exec; included = inc [ cap; capsig; who.Identity.peer_entity; Identity.sign_entity who exec ] } in
+  (* Re-pointed 2026-12-01 (-41-B G7): the chain's granter (this peer's system/peer) is
+     carried -- identities are read from `included` only. Count unchanged. *)
+  let env = { Model.root = exec; included = inc [ cap; capsig; p.Peer.identity.Identity.peer_entity; who.Identity.peer_entity; Identity.sign_entity who exec ] } in
   row ~check "D2 a params.data member read as an entity that is not one -> 400, never 500" (sc (d env)) "400 invalid_request"
 
 (* ── D4 ──────────────────────────────────────────────────────────────────── *)
@@ -290,13 +294,17 @@ let d7 ~check =
       included = Sess.proof_inc ~channel:conn.Peer.channel who ~declared:params ~binding:conn.Peer.binding }
   in
   row ~check "D7 once: true on a second authenticate -> 409" (sc (d a)) "409 connection_already_established";
-  row ~check "D7 once: true on renew -> 400 invalid_request" (sc (d (connect ~extra:once "renew"))) "400 invalid_request";
-  row ~check "D7 once: true + expires_at on renew -> 400 invalid_request" (sc (d (connect ~extra:(once @ exp_in 60_000L) "renew")))
+  (* 0.8.3.40 (`once` leaves the core): D-7 is withdrawn. `once` is an unknown member in
+     every shape (§2.10); §4.7 step 4 no longer refuses it and member types no longer type
+     it. Re-derived, count unchanged. BEFORE (until 2026-12-01): once: true on renew 400,
+     once: 5 on renew 400 and on ping 400 (member types before 501). *)
+  row ~check "D7 once: true on renew -> served (0.8.3.40)" (sc (d (connect ~extra:once "renew"))) "200";
+  row ~check "D7 once: true + expires_at on renew -> expires_at's 400 (D-13)" (sc (d (connect ~extra:(once @ exp_in 60_000L) "renew")))
     "400 invalid_request";
-  row ~check "D7 once: 5 on renew -> member types 400" (sc (d (connect ~extra:[ (Cbor.Text "once", Cbor.Uint 5L) ] "renew")))
-    "400 invalid_request";
-  row ~check "D7 once: 5 on an unimplemented op -> member types (step 1a) before 501"
-    (sc (d (connect ~extra:[ (Cbor.Text "once", Cbor.Uint 5L) ] "ping"))) "400 invalid_request";
+  row ~check "D7 once: 5 on renew -> an unknown member, served (0.8.3.40)" (sc (d (connect ~extra:[ (Cbor.Text "once", Cbor.Uint 5L) ] "renew")))
+    "200";
+  row ~check "D7 once: 5 on an unimplemented op -> operation-existence 501 (0.8.3.40)"
+    (sc (d (connect ~extra:[ (Cbor.Text "once", Cbor.Uint 5L) ] "ping"))) "501 unsupported_operation";
   row ~check "D7 once: false on renew -> absent -> 200" (sc (d (connect ~extra:[ (Cbor.Text "once", Cbor.Bool false) ] "renew"))) "200"
 
 (* ── D8 ──────────────────────────────────────────────────────────────────── *)
@@ -373,7 +381,8 @@ let part_b ~check =
       Wire.make_execute ~request_id:"pb" ~uri ~operation:op ~params:Wire.empty_params ~author:who.Identity.identity_hash
         ~audience:p.Peer.local_peer ~capability:cap.Model.hash ()
     in
-    sc (d { Model.root = exec; included = inc [ cap; capsig; who.Identity.peer_entity; Identity.sign_entity who exec ] })
+    (* Re-pointed 2026-12-01 (-41-B G7): the granter's system/peer is carried. *)
+    sc (d { Model.root = exec; included = inc [ cap; capsig; p.Peer.identity.Identity.peer_entity; who.Identity.peer_entity; Identity.sign_entity who exec ] })
   in
   let gp pat = Capability.grant_path_for ~local_peer:p.Peer.local_peer pat in
   row ~check "PB a compiled handler with an empty grant scope and no grant is dispatched (system/type)"
@@ -398,8 +407,11 @@ let zero_token ~check =
   let params = Sess.auth_params ~set:[ ("grant", grant) ] who in
   let env_inc = Sess.proof_inc ~channel:c.Peer.channel who ~declared:params ~binding:c.Peer.binding in
   let o = Peer.connect_handler p c (Sess.connect_exec "authenticate" params) ~included:env_inc in
-  row ~check "ZT an authenticate whose grant.token is the zero hash (nothing included) -> 400 invalid_request"
-    (sc (Sess.code_of o)) "400 invalid_request"
+  (* Re-derived 2026-12-01 (-41-A Z-h / CSF-14): nothing at authenticate resolves
+     grant.token, so ZERO_HASH is a well-formed system/hash of its type and the session
+     establishes; the grant confers nothing. Count unchanged. BEFORE: 400 invalid_request. *)
+  row ~check "ZT an authenticate whose grant.token is the zero hash (nothing included) establishes (-41-A Z-h)"
+    (sc (Sess.code_of o)) "200"
 
 let amend2 ~check =
   f128 ~check;

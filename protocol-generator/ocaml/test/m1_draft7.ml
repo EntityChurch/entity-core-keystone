@@ -219,20 +219,24 @@ let o_c_rows ~check =
   row ~check "C5 a replayed carried request without once, within its expiry, executes again (Not provided)"
     (let e = echo p ~extra:(exp_in 60_000L) other in sc (d e) ^ "/" ^ sc (d e)) "200/200";
   row ~check "O1 structure: expires_at not a uint" (sc (d (echo p ~extra:[ (Cbor.Text "expires_at", Cbor.Text "x") ] who))) "400 invalid_request";
-  row ~check "O1 structure: once not a bool" (sc (d (echo p ~extra:(exp_in 60_000L @ [ (Cbor.Text "once", Cbor.Uint 1L) ]) who))) "400 invalid_request";
+  (* 0.8.3.40 (`once` leaves the core): `once` is an unknown member, ignored (§2.10), in
+     every shape. Re-derived, count unchanged. BEFORE (until 2026-12-01): `once: 1` and
+     `once` with no expires_at were 400 invalid_request at the structure step, an authorless
+     `once` 400 before the 401, and O6's two 501 once_unsupported. *)
+  row ~check "O1 once: 1 is an unknown member, ignored (0.8.3.40, §2.10)" (sc (d (echo p ~extra:(exp_in 60_000L @ [ (Cbor.Text "once", Cbor.Uint 1L) ]) who))) "200";
   row ~check "O1 structure: an integer operation (before the signature)" (sc (d (echo p ~bad:true ~extra:[ (Cbor.Text "operation", Cbor.Uint 7L) ] who))) "400 invalid_request";
   row ~check "O1 structure: a capability that is not bytes" (sc (d (echo p ~extra:[ (Cbor.Text "capability", Cbor.Text "c") ] who))) "400 invalid_request";
-  row ~check "O1 structure: once with no expires_at" (sc (d (echo p ~extra:once who))) "400 invalid_request";
+  row ~check "O1 once: true with no expires_at on the session peer's own request: ignored (0.8.3.40)" (sc (d (echo p ~extra:once who))) "200";
   row ~check "O1 structure before the signature: a carried request, no expires_at, bad signature"
     (sc (d (echo p ~bad:true other))) "400 invalid_request";
-  row ~check "O1 once on a non-connect EXECUTE with no author: structure before the 401"
+  row ~check "O1 once on a non-connect EXECUTE with no author: ignored, the 401 an absent author takes (0.8.3.40)"
     (sc (d { Model.root =
                 Model.make ~typ:"system/protocol/execute"
                   (Cbor.Map [ (Cbor.Text "request_id", Cbor.Text "na"); (Cbor.Text "uri", Cbor.Text "system/validate/echo");
                               (Cbor.Text "operation", Cbor.Text "echo"); (Cbor.Text "params", Model.to_cbor Wire.empty_params);
                               (Cbor.Text "once", Cbor.Bool true); (Cbor.Text "expires_at", Cbor.Uint (Peer.now_ms ())) ]);
               included = [] }))
-    "400 invalid_request";
+    "401 authentication_failed";
   row ~check "O1 ANTECEDENT: the same with no once is the 401 an absent author takes"
     (sc (d { Model.root =
                Model.make ~typ:"system/protocol/execute"
@@ -254,8 +258,8 @@ let o_c_rows ~check =
     (sc (d (echo p ~extra:[ (Cbor.Text "expires_at", Cbor.Uint (-1L)) ] other))) "200";
   check "O5 the predicate: expired exactly at expires_at + S"
     (Capability.request_expired ~now:(Int64.add 1000L s) 1000L && not (Capability.request_expired ~now:(Int64.add 999L s) 1000L));
-  row ~check "O6 once at a peer that does not offer it" (sc (d (echo p ~extra:(exp_in 60_000L @ once) who))) "501 once_unsupported";
-  row ~check "O6 ... carried, the same" (sc (d (echo p ~extra:(exp_in 60_000L @ once) other))) "501 once_unsupported";
+  row ~check "O6 once: true is served as if absent (0.8.3.40, §2.10)" (sc (d (echo p ~extra:(exp_in 60_000L @ once) who))) "200";
+  row ~check "O6 ... carried, the same" (sc (d (echo p ~extra:(exp_in 60_000L @ once) other))) "200";
   row ~check "O7 a once request OUTSIDE its capability: 403, never 501"
     (sc (d (echo p ~ops:[ "nope" ] ~extra:(exp_in 60_000L @ once) who))) "403 capability_denied";
   row ~check "O7 ANTECEDENT: once: false asks for nothing" (sc (d (echo p ~extra:[ (Cbor.Text "once", Cbor.Bool false) ] who))) "200";
@@ -274,12 +278,13 @@ let o_c_rows ~check =
     "401 authentication_failed";
   (* the type table *)
   let fields name = Option.bind (List.assoc_opt name Type_defs.all) (fun e -> Model.field e "fields") in
-  check "O10 the served EXECUTE type declares expires_at (uint) and once (bool), optional"
+  (* 0.8.3.40: the EXECUTE type no longer declares `once` (TYPE-SYSTEM 4.12). BEFORE (until
+     2026-12-01): "... and once (bool), optional". *)
+  check "O10 the served EXECUTE type declares expires_at (uint), optional, and no once (0.8.3.40)"
     (match fields "system/protocol/execute" with
      | Some f ->
          Option.bind (Model.map_get f "expires_at") (fun m -> Model.map_get m "type_ref") = Some (Cbor.Text "primitive/uint")
-         && Option.bind (Model.map_get f "once") (fun m -> Model.map_get m "type_ref") = Some (Cbor.Text "primitive/bool")
-         && Option.bind (Model.map_get f "once") (fun m -> Model.map_get m "optional") = Some (Cbor.Bool true)
+         && Model.map_get f "once" = None
      | None -> false);
   check "O10 the served EXECUTE_RESPONSE type declares request (system/hash), optional"
     (match fields "system/protocol/execute/response" with

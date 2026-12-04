@@ -10,7 +10,8 @@ package peer
 //   S3v accept every response (responseHolds returns true)     → TestCallerDiscardsUnverifiedResponses
 //   PCL resolveNotAdmitted on plain too                        → TestCloseProvesNotAdmittedOnlyOnASecureBinding
 //   CEX drop the carried-request expiry refusal                → TestCarriedRequestRules
-//   O5  execute a `once` request                               → TestCarriedRequestRules ("once_unsupported")
+//   O5  execute a `once` request — WITHDRAWN at 0.8.3.40: `once` is ignored (§2.10), and
+//       TestCarriedRequestRules asserts it is served
 
 import (
 	"bytes"
@@ -322,8 +323,10 @@ func plainSessionPair(t *testing.T) (session.Channel, session.Channel) {
 // The carried request, `expires_at` and `once` (carried-request DRAFT 2 §4.2a, §4.2b;
 // spike file §4), on ecs and plain: not_session_author is gone; a carried request
 // needs its author's deadline and runs under its own capability only; on plain every
-// authored request is carried; an expired one is 403 request_expired; `once` is
-// refused 501 after authorization, never executed.
+// authored request is carried; an expired one is 403 request_expired. `once` left the
+// core at 0.8.3.40: it is an unknown member, ignored (§2.10) — the request is answered as
+// it would be without it. BEFORE (until 2026-12-01): `once` with no expires_at was 400 and
+// `once` otherwise 501 once_unsupported after authorization.
 func TestCarriedRequestRules(t *testing.T) {
 	tree := func(p *Peer) string { return "/" + p.localPeer + "/system/tree" }
 	target := ResourceTarget("system/handler/system/tree")
@@ -358,12 +361,13 @@ func TestCarriedRequestRules(t *testing.T) {
 			{"own, expires_at ahead", f.me, ExecOptions{ExpiresAt: later}, false, 200, ""},
 			{"own, expired", f.me, ExecOptions{ExpiresAt: past}, false, 403, "request_expired"},
 			{"own, expired, bad signature (401 first)", f.me, ExecOptions{ExpiresAt: past}, true, 401, "authentication_failed"},
-			{"once, no expires_at", f.me, ExecOptions{ExpiresAt: NoExpiry, Once: true}, false, 400, "invalid_request"},
-			{"once (not offered)", f.me, ExecOptions{ExpiresAt: later, Once: true}, false, 501, "once_unsupported"},
+			{"once (ignored), no expires_at: as own, no expires_at", f.me, ExecOptions{ExpiresAt: NoExpiry, Once: true}, false,
+				map[string]uint64{session.ChannelECS: 200, session.ChannelPlain: 400}[ch], map[string]string{session.ChannelPlain: "invalid_request"}[ch]},
+			{"once (ignored)", f.me, ExecOptions{ExpiresAt: later, Once: true}, false, 200, ""},
 			{"carried under B's grant", b, ExecOptions{ExpiresAt: later, Capability: &tokB, CapabilityChain: chainB}, false, 200, ""},
 			{"carried, no expires_at", b, ExecOptions{ExpiresAt: NoExpiry, Capability: &tokB, CapabilityChain: chainB}, false, 400, "invalid_request"},
 			{"carried under the carrier's grant (M-2)", b, ExecOptions{ExpiresAt: later, Capability: &carrierTok, CapabilityChain: carrierChain}, false, 403, "capability_denied"},
-			{"once under the carrier's grant: 403 before 501", b, ExecOptions{ExpiresAt: later, Once: true, Capability: &carrierTok, CapabilityChain: carrierChain}, false, 403, "capability_denied"},
+			{"once (ignored) under the carrier's grant: 403", b, ExecOptions{ExpiresAt: later, Once: true, Capability: &carrierTok, CapabilityChain: carrierChain}, false, 403, "capability_denied"},
 		} {
 			row.o.Resource, row.o.HasResource = target, true
 			env := f.cc.BuildExecute(row.by, tree(f.p), "get", EmptyParams(), row.o)

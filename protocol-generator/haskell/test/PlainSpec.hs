@@ -424,16 +424,19 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
     it "(O4) once AND out of scope -> 403 capability_denied (501 only after authorization)" $ do
       h <- onSession ChanEcs
       reqOn h (hAuthConn h) outOfScope [(VText "once", VBool True), (VText "expires_at", VUInt future)] (hClient h) `shouldReturn` (403, Just "capability_denied")
-    it "(O5) once, in scope -> 501 once_unsupported; never executed as if absent" $ do
+    -- 0.8.3.40: `once` left the core. It is an unknown member and is ignored (§2.10),
+    -- so each row below answers what the same request without it answers. BEFORE
+    -- (until 2026-12-01): 501 once_unsupported (O5), 400 (O6, O7).
+    it "(O5) once, in scope -> 200, served as if absent (0.8.3.40)" $ do
       h <- onSession ChanEcs
-      reqOn h (hAuthConn h) inScope [(VText "once", VBool True), (VText "expires_at", VUInt future)] (hClient h) `shouldReturn` (501, Just "once_unsupported")
-    it "(O6) once with no expires_at -> 400 invalid_request" $ do
+      fst <$> reqOn h (hAuthConn h) inScope [(VText "once", VBool True), (VText "expires_at", VUInt future)] (hClient h) `shouldReturn` 200
+    it "(O6) once with no expires_at -> 200, as (O0) (0.8.3.40)" $ do
       h <- onSession ChanEcs
-      reqOn h (hAuthConn h) inScope [(VText "once", VBool True)] (hClient h) `shouldReturn` (400, Just "invalid_request")
-    it "(O7) once on an EXECUTE with no author -> 400 invalid_request, not 401" $ do
+      fst <$> reqOn h (hAuthConn h) inScope [(VText "once", VBool True)] (hClient h) `shouldReturn` 200
+    it "(O7) once on an EXECUTE with no author -> 401, as with no once (0.8.3.40)" $ do
       h <- onSession ChanEcs
       let exec = withFields (makeExecuteTo' h) [(VText "once", VBool True), (VText "expires_at", VUInt future)]
-      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec []) `shouldReturn` (400, Just "invalid_request")
+      fst . answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope exec []) `shouldReturn` 401
   where
     makeExecuteTo' h =
       makeEntity

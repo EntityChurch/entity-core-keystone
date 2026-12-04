@@ -125,6 +125,10 @@ func connectWith(cc *ClientConnection, op string, extra ...cbor.Pair) Envelope {
 	return NewEnvelope(mustEntity("system/protocol/execute", cbor.NewMap(append(pairs, extra...)...)))
 }
 
+// Re-derived at 0.8.3.40 (`once` leaves the core; §2.10): `once` on a connect operation
+// is an unknown member and is ignored, so `renew` with `once: true` is served and `ping`
+// is 501 for being unimplemented. BEFORE (until 2026-12-01): `renew, once: true` was 400
+// invalid_request (AL-2, then D-7 at §4.7 step 4).
 func TestAL2OnceWithNoAuthor(t *testing.T) {
 	f := newRDOn(t, session.ChannelECS)
 	defer f.done()
@@ -134,9 +138,7 @@ func TestAL2OnceWithNoAuthor(t *testing.T) {
 		status uint64
 		code   string
 	}{
-		{"renew, once: true", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(true))), 400, "invalid_request"},
-		// D-7 (DRAFT 2): `once` on a connect operation is §4.7 step 4, after step 2's 501.
-		// BEFORE (2026-10-18): 400 invalid_request, ahead of every §4.7 step.
+		{"renew, once: true (ignored)", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(true))), 200, ""},
 		{"ping, once: true", connectWith(f.cc, "ping", cbor.Entry("once", cbor.Bool(true))), 501, "unsupported_operation"},
 		{"renew, once: false (read as absent)", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(false))), 200, ""},
 		{"control: renew", connectWith(f.cc, "renew"), 200, ""},
@@ -335,11 +337,31 @@ func TestAL6MistypedExecute(t *testing.T) {
 
 // ── AL-7 · the type drift the oracle reported as WARN ───────────────────────
 
+// 0.8.3.40 (`once` leaves the core; TYPE-SYSTEM 4.12): hello and authenticate lose
+// `once_max_ms` and execute loses `once` — asserted ABSENT below. BEFORE (until
+// 2026-12-01): hello and authenticate each declared `once_max_ms` (primitive/uint, optional).
 func TestAL7DeclaredFields(t *testing.T) {
+	absent := map[string]string{
+		"system/protocol/connect/hello":        "once_max_ms",
+		"system/protocol/connect/authenticate": "once_max_ms",
+		"system/protocol/execute":              "once",
+	}
+	for _, td := range coreTypeDefs() {
+		k, ok := absent[td.name]
+		if !ok {
+			continue
+		}
+		delete(absent, td.name)
+		fields, _ := td.entity().Field("fields")
+		if _, present := MapField(fields, k); present {
+			t.Errorf("0.8.3.40 %s: still declares %q", td.name, k)
+		}
+	}
+	for name := range absent {
+		t.Errorf("0.8.3.40: no type %s", name)
+	}
 	want := map[string][2]string{ // type → {field, type_ref}; each optional
-		"system/protocol/execute":              {"audience", "system/peer-id"},
-		"system/protocol/connect/hello":        {"once_max_ms", "primitive/uint"},
-		"system/protocol/connect/authenticate": {"once_max_ms", "primitive/uint"},
+		"system/protocol/execute": {"audience", "system/peer-id"},
 	}
 	for _, td := range coreTypeDefs() {
 		w, ok := want[td.name]

@@ -267,7 +267,15 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        and reentry_ancestors). Three plants, each red. The floor had stood at 380 since
 #        2026-11-01 while the suite grew to 411, because nothing raised it: 380 -> 415 in
 #        one step, measured, not reconstructed.
-FLOOR="${GO_TEST_FLOOR:-415}"
+#  416 = core 0.8.3.41 (2026-12-01): + TestFold41FailedReplacementMarkerUnbindsTheFreshRecord
+#        (fold_0841_test.go, B1; planted red). Nine `once` tests re-derived from §2.10 in
+#        place (0.8.3.40), none removed.
+#  421 = the release drafts -41-A DRAFT 6, -41-B DRAFT 9, -41-C DRAFT 7 (2026-12-01): + five
+#        in post41_test.go for the rows no oracle check drives (F4, F9's record re-read,
+#        Z6's listing window and mode set, G14's dial bound), each planted red.
+#        Re-derived in place, not added: TestDraft2ZeroGrantToken (Z-h: ZERO_HASH
+#        establishes), TestSessFirstFramePreAdmissionRefusal (G1: no byte).
+FLOOR="${GO_TEST_FLOOR:-421}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

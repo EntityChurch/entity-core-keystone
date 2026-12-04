@@ -387,8 +387,18 @@ def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
     if (← cio.sio.bytesIn.get) > EntityCore.Peer.maxPreAuthBytes then return .dropped
     match EntityCore.Wire.envelopeOfPayloadE payload with
     | .error cause =>
-      -- §4.7 step 1: a pre-admission refusal of an `authenticate` is answered with its
-      -- code; any other undecodable frame is not an authenticate and is dropped.
+      -- -41-B G1 (DRAFT 6): a frame refused before establishment for its NESTING DEPTH
+      -- (§4.10(d)) ends the session with no byte, WHATEVER the frame — the bound is judged
+      -- before its `uri` and `operation` can be read, so a coded answer would depend on how
+      -- far a decoder had got. (Its size, §4.10(a)/(g), is `.tooLarge` and the byte bound
+      -- above: dropped too.) BEFORE (until 2026-12-01): an `authenticate` past the depth
+      -- bound that the salvage pass could still read was answered `400 invalid_request`.
+      if (match EntityCore.Codec.decode payload with
+          | .error e => e.isTooDeep | .ok _ => false) then return .dropped
+      -- §4.7 step 1 / G1 (DRAFT 5): a pre-admission refusal of a frame whose `uri` and
+      -- `operation` say `authenticate` is answered with its code; any other refused frame
+      -- (bytes that do not decode, a root that is not an EXECUTE, another operation) ends
+      -- the session with no byte — no `CLOSE` (`.dropped`).
       if EntityCore.Wire.salvageIsAuthenticate payload then
         refusePreAdmission cio ((EntityCore.Wire.salvageRequestId payload).getD "") cause
         return .refused
@@ -558,7 +568,17 @@ inductive DialError where
   /-- -K K3: this peer's grant for the responder could not be recorded, so it was not minted
   and nothing was sent (the local refusal). -/
   | grantUnrecorded (refusal : String)
+  /-- -41-B G14 (§4.10(i) as drafted): the establishment did not complete within
+  `dialBoundMs`, the declared dial bound. -/
+  | deadline
   deriving Inhabited
+
+/-- -41-B G14 (§4.10(i) as drafted) — THE DECLARED DIAL BOUND: the time from starting a dial
+to a verified `authenticate` response, the transport's connect and the channel binding's
+exchange included, is finite and declared: 10 s (the RECOMMENDED value). Past it the dial
+fails (`DialError.deadline`). This peer has no shared dial — every `dial` call is its own
+establishment, so the dispatch waiting on it is its one caller, and it fails with it. -/
+def dialBoundMs : Nat := 10000
 
 /-- Dial `port` as the INITIATOR, naming the peer it dials (`dialed`, §4.7 "A dial names a
 peer"): the key exchange, the eight checks on the responder's first frame — any failure
@@ -566,16 +586,16 @@ ends the session with no frame — then `authenticate` carrying this peer's gran
 responder (a serving peer that dials sends `grant` with at least its floor, §4.4), and
 `pipelined` frames behind it (§4.1). On the responder's grant the session is
 established; the reader then serves it symmetrically. -/
-def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envelope := [])
-    (offer : List String := [EntityCore.Session.suiteName])
-    (binding : EntityCore.Channel.Binding := .ecs) (host : Option String := none) :
-    IO (Except DialError Dialed) := do
+def dialUnbounded (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envelope)
+    (offer : List String) (binding : EntityCore.Channel.Binding) (host : Option String)
+    (fdRef : IO.Ref (Option UInt32)) : IO (Except DialError Dialed) := do
   -- A dialer speaks only the binding the address names (§4.0a), and never redials over
   -- another: a failed exchange is `.handshake`, and nothing here retries.
   let fd ← match host with
     | some h => EntityCore.Net.tcpConnectHost h port
     | none => EntityCore.Net.tcpConnect port
   if fd == EntityCore.Net.badfd then return .error .connect
+  fdRef.set (some fd)
   let fail (e : DialError) : IO (Except DialError Dialed) := do
     try EntityCore.Net.tcpClose fd catch _ => pure ()
     pure (.error e)
@@ -645,6 +665,43 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
       try EntityCore.Net.tcpClose fd catch _ => pure ()) .dedicated
   pure (.ok { cio, conn, grantResponse := resp, reader, firstFrame := env, authEnvelope := auth,
               responder := respPeer, responderId := dialed })
+
+/-- `dialUnbounded` under the declared dial bound (-41-B G14, §4.10(i) as drafted): the clock
+starts BEFORE the TCP connect and stops at the verified `authenticate` response. Past
+`dialBoundMs` the dial fails with `.deadline`: the transport is shut down (both directions,
+which wakes a reader blocked in the exchange or in `readFrame`), and an establishment that
+completes after the bound is torn down rather than handed to anyone. The first of the two
+(the waiter's expiry, the establishment's end) to claim `state` decides. BEFORE (until
+2026-12-01): nothing bounded the initiator — a counterpart that accepted and never wrote held
+the dial forever. -/
+def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envelope := [])
+    (offer : List String := [EntityCore.Session.suiteName])
+    (binding : EntityCore.Channel.Binding := .ecs) (host : Option String := none)
+    (boundMs : Nat := dialBoundMs) :
+    IO (Except DialError Dialed) := do
+  let started := (← EntityCore.Net.nowMs ()).toNat
+  let fdRef ← IO.mkRef (none : Option UInt32)
+  -- 0 = pending, 1 = the establishment ended first, 2 = the bound expired first.
+  let state ← IO.mkRef (0 : Nat)
+  let shut : IO Unit := do
+    if let some fd ← fdRef.get then try EntityCore.Net.tcpShutdown fd 2 catch _ => pure ()
+  let t ← IO.asTask (do
+      let r ← try dialUnbounded peer port dialed pipelined offer binding host fdRef
+              catch _ => pure (.error .handshake)
+      let first ← state.modifyGet (fun st => if st == 0 then (true, 1) else (false, st))
+      if !first then shut   -- the bound already expired: nobody receives this session
+      pure r) .dedicated
+  repeat
+    if ← IO.hasFinished t then break
+    if (← EntityCore.Net.nowMs ()).toNat ≥ started + boundMs then break
+    IO.sleep 20
+  let expired ← state.modifyGet (fun st => if st == 0 then (true, 2) else (false, st))
+  if expired then
+    shut
+    return .error .deadline
+  match t.get with
+  | .ok r => pure r
+  | .error _ => pure (.error .handshake)
 
 /-- Send one request on a dialed session and await its answer. -/
 def Dialed.request (d : Dialed) (env : Envelope) (deadlineMs : Option Nat := none) :

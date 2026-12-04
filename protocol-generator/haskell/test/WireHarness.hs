@@ -31,6 +31,7 @@ module WireHarness
   , wireHandshake
   , wireHandshakeAs
   , authFrameAs
+  , authFrameAsWith
   , helloAs
   , peerOwner
   , execFrame
@@ -225,17 +226,24 @@ wireHandshakeAs cl w = do
 -- | An authenticate frame by @cl@ on a session whose binding is @h@: the
 -- declarations, the session proof and its signature (§4.6).
 authFrameAs :: Identity -> BS.ByteString -> Text -> BS.ByteString
-authFrameAs cl h rid =
+authFrameAs cl h rid = authFrameAsWith cl h rid []
+
+-- | 'authFrameAs' with @extra@ members in the authenticate params, which the session
+-- proof then covers (its @declarations@ is their hash).
+authFrameAsWith :: Identity -> BS.ByteString -> Text -> [(Value, Value)] -> BS.ByteString
+authFrameAsWith cl h rid extra =
   let auth =
         makeEntity
           "system/protocol/connect/authenticate"
           ( VMap
-              [ (VText "public_key", VBytes (idPublicKey cl))
-              , (VText "key_type", VText "ed25519")
-              , (VText "peer_id", VText (idPeerId cl))
-              , (VText "protocols", VArray [VText "entity-core/1.0"])
-              , (VText "timestamp", VUInt 1700000000000)
-              ]
+              ( [ (VText "public_key", VBytes (idPublicKey cl))
+                , (VText "key_type", VText "ed25519")
+                , (VText "peer_id", VText (idPeerId cl))
+                , (VText "protocols", VArray [VText "entity-core/1.0"])
+                , (VText "timestamp", VUInt 1700000000000)
+                ]
+                  ++ extra
+              )
           )
       proof =
         makeEntity

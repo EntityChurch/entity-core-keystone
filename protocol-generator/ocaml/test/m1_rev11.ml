@@ -371,7 +371,10 @@ let b4 ~check =
   row ~check "B4 ANTECEDENT: O revokes l1 carrying l1 but NOT its parent" (rv l1.Model.hash (peers @ [ l1; s1 ])) ok200;
   check "B4 a target whose chain does not resolve here -> no expires_at (permanent)" (mk l1.Model.hash "expires_at" = None);
   check "B4 ... and it names no revoker either" (match at p (marker_path p l1.Model.hash) with Some m -> no_revoker m | None -> false);
-  row ~check "B4 ANTECEDENT: O revokes a hash that resolves nowhere" (rv (String.make 1 '\x00' ^ String.make 32 '\x4b') []) ok200;
+  (* Re-pointed 2026-12-01 (-41-B G7): the request carries its capability's granter (this
+     peer's system/peer) -- a chain's identities are read from `included` only; the store's
+     copy admits nothing. It was carried nowhere here, and resolved from the store. *)
+  row ~check "B4 ANTECEDENT: O revokes a hash that resolves nowhere" (rv (String.make 1 '\x00' ^ String.make 32 '\x4b') [ l.Identity.peer_entity ]) ok200;
   check "B4 ... a marker with no expires_at" (match at p (marker_path p (String.make 1 '\x00' ^ String.make 32 '\x4b')) with Some m -> Model.field m "expires_at" = None | None -> false);
   check "B4 no marker carries charged_to" (mk l2.Model.hash "charged_to" = None && mk l1.Model.hash "charged_to" = None)
 

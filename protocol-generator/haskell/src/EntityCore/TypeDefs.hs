@@ -229,9 +229,8 @@ allTypes =
       , ("hash_formats", opt (farray spString))
       , ("key_types", opt (farray spString))
       , ("grant", opt (fref "system/capability/grant"))
-        -- K-29-1 AL-7: carried-request §4.2b item 7 (DRAFT 2 F103), declared in
-        -- the type; this peer does not offer `once`, so it never SENDS a value.
-      , ("once_max_ms", opt (fref "primitive/uint"))
+        -- 0.8.3.40 (`once` leaves the core; TYPE-SYSTEM 4.12 §9.2, §9.3): no
+        -- `once_max_ms`, so the type hash returns to its pre-AL-7 value.
       ]
   , def "system/protocol/connect/hello" `withFields`
       [ ("peer_id", fref "system/peer-id")
@@ -240,8 +239,7 @@ allTypes =
       , ("hash_formats", opt (farray spString))
       , ("key_types", opt (farray spString))
       , ("skew_ms", opt (fref "primitive/uint"))
-        -- K-29-1 AL-7: carried-request §4.2b item 7, as on authenticate.
-      , ("once_max_ms", opt (fref "primitive/uint"))
+        -- 0.8.3.40: `once_max_ms` removed, as on authenticate.
       ]
     -- Core channel proposal §3: K-1 `channel` and K-2 `declarations`, optional while
     -- their absence is tolerated (emit first, enforce second; go's shape at 03e8b27).
@@ -276,9 +274,9 @@ allTypes =
         -- is an unknown EXECUTE member and is ignored (MUST-ignore). Nothing in this
         -- peer ever read it.
         -- §3.2 (0.8.3.27; was carried-request DRAFT 2 §3, §4.2b): the author's deadline (ms
-        -- since the epoch) and at-most-once at the author's request
+        -- since the epoch). `once` (primitive/bool, optional) was DELETED at 0.8.3.40,
+        -- when it left the core, and the EXECUTE type hash moved with it.
       , ("expires_at", opt (fref "primitive/uint"))
-      , ("once", opt (fref "primitive/bool"))
         -- K-29-1 AL-7: §3.2's `audience`. The brief named primitive/string; the
         -- oracle's render (go 8dab8b9, the type_system WARN) is system/peer-id,
         -- optional, and the render is followed.

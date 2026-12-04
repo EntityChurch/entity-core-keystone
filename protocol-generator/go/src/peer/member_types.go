@@ -48,17 +48,27 @@ var executeMemberTypes = map[string]func(cbor.Value) bool{
 	"params":     paramsEntityTyped,   // core/entity, its content_hash binding
 	"bounds":     boundsTyped,         // system/bounds
 	"deliver_to": deliverySpecTyped,   // system/delivery-spec
-	"author":     isBytes,             // system/hash
-	"capability": isBytes,             // system/hash
+	"author":     hashDecodes,         // system/hash
+	"capability": hashDecodes,         // system/hash
 	"audience":   isText,              // system/peer-id
 	"expires_at": isUint,              // primitive/uint
-	"once":       isBool,              // primitive/bool
+	// (`once`, typed primitive/bool here until 0.8.3.40, is no longer a member: `once`
+	// left the core, so `once: 5` is an unknown member and is ignored, §2.10.)
 }
 
 func isText(v cbor.Value) bool  { return v.Kind == cbor.KindText }
+
+// hashDecodes is member types' test of a `system/hash` (-41-B G4, §5.2's first step):
+// a byte string that DECODES — a format varint that is not truncated and a non-empty
+// digest — whatever its format code. `h'02'` (a code with no digest) is 400
+// invalid_request here; a hash under a format this peer does not run decodes, and is
+// refused named where it is resolved (verifyRequest). BEFORE (until 2026-12-01): isBytes,
+// so h'02' as `author` read as a miss, 401.
+func hashDecodes(v cbor.Value) bool {
+	return v.Kind == cbor.KindBytes && classifyHash(v.Bytes) != hashMalformed
+}
 func isBytes(v cbor.Value) bool { return v.Kind == cbor.KindBytes }
 func isUint(v cbor.Value) bool  { return v.Kind == cbor.KindUint }
-func isBool(v cbor.Value) bool  { return v.Kind == cbor.KindBool }
 
 // isNonEmptyText is §3.2's `request_id`: "any non-empty string". DRAFT 3 D-11 (F152): a
 // stated minimum is member types — `request_id: ""` is 400 invalid_request here, before

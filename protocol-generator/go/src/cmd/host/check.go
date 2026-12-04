@@ -3,7 +3,8 @@ package main
 // -check: the channel-interop check list, run as a client against a responder over the
 // binding its address names, one line per row. Every row is derived from the vendored
 // ENTITY-CORE-PROTOCOL 0.8.3.28 text (the 0.8.3.27 fold plus a restatement fix that moves
-// no rule) and the three channel documents; the language-neutral list, with each row's
+// no rule) and the three channel documents, rows 7, 8 and 14–17 from 0.8.3.40 (`once`
+// leaves the core) and row 17's adoption from 0.8.3.41 §4.2; the language-neutral list, with each row's
 // request, expectation per binding and section, is
 // protocol-generator/shared/channel-interop/CHECKS.md. Keep the two in step: other peers'
 // hosts port the list from that document, and the harness matches rows BY NAME.
@@ -196,27 +197,21 @@ func runCheck(address string) int {
 	r.row("own_with_expiry", s == 200 && v, fmt.Sprintf("%d %s signed=%v", s, c, v))
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: past})
 	r.row("expired", s == 403 && c == "request_expired" && v, fmt.Sprintf("%d %s", s, c))
+	// once_ignored_no_expiry (CHECKS.md row 7; §2.10, 0.8.3.40): `once` is an unknown
+	// member and is ignored, so the answer is own_no_expiry's.
+	// BEFORE (until 2026-12-01): once_no_expiry, 400 invalid_request on every binding.
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: peer.NoExpiry, Once: true})
-	r.row("once_no_expiry", s == 400 && c == "invalid_request" && v, fmt.Sprintf("%d %s", s, c))
-
-	// once_unsupported (§4.2b items 2, 4, 7): the arm is the hello's. A responder that
-	// declares once_max_ms offers `once`; a 60 s expires_at past its longest lifetime is
-	// 400, and within it the request runs. One that declares none refuses it 501
-	// once_unsupported — `get` is implemented, so the `once` step is reached.
-	onceMax, offers := cc.RemoteOnceMaxMs()
-	onceArm := func(s uint64, c string, v bool) (bool, string) {
-		switch {
-		case offers && onceMax < 60000:
-			return s == 400 && c == "invalid_request" && v, fmt.Sprintf("once_max_ms %d < 60000: want 400 invalid_request", onceMax)
-		case offers:
-			return s == 200 && v, fmt.Sprintf("once_max_ms %d: want 200", onceMax)
-		default:
-			return s == 501 && c == "once_unsupported" && v, "no once_max_ms: want 501 once_unsupported"
-		}
+	if secure {
+		r.row("once_ignored_no_expiry", s == 200 && v, fmt.Sprintf("%s: %d %s (want 200)", ch, s, c))
+	} else {
+		r.row("once_ignored_no_expiry", s == 400 && c == "invalid_request" && v, fmt.Sprintf("%s: %d %s (want 400 invalid_request)", ch, s, c))
 	}
+
+	// once_ignored (row 8; §2.10): served as if `once` were absent — never 501
+	// once_unsupported, a withdrawn code. BEFORE (until 2026-12-01): once_unsupported,
+	// whose answer was read off the responder hello's once_max_ms (CHECKS.md §2.1).
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: later, Once: true})
-	ok, want := onceArm(s, c, v)
-	r.row("once_unsupported", ok, fmt.Sprintf("%d %s (%s)", s, c, want))
+	r.row("once_ignored", s == 200 && v, fmt.Sprintf("%d %s (want 200)", s, c))
 
 	// A second identity B takes its own grant on its own session, and closes.
 	b, _ := freshIdentity()
@@ -272,30 +267,26 @@ func runCheck(address string) int {
 		r.row("expired_before_chain", s == 403 && c == "request_expired" && v, fmt.Sprintf("%d %s (want 403 request_expired)", s, c))
 	}
 
-	// once_unimplemented_operation (§5.2's order; §4.2b item 3): operation-existence comes
-	// before the `once` step, so `once` on an operation the handler does not implement is
-	// 501 unsupported_operation, and it is not recorded.
+	// once_unimplemented_operation (row 14; §6.5 operation-existence, §2.10): `once`
+	// changes nothing, so an operation the handler does not implement is 501
+	// unsupported_operation.
 	onceRID := randomID("once")
 	s, c, v = sendOp(me, "frobnicate", peer.ExecOptions{ExpiresAt: later, Once: true, RequestID: onceRID})
-	// At a peer that offers `once` with a lifetime under 60 s, §5.2's structure step
-	// (before operation-existence) refuses the expires_at first: 400 invalid_request.
-	if offers && onceMax < 60000 {
-		r.row("once_unimplemented_operation", s == 400 && c == "invalid_request" && v, fmt.Sprintf("%d %s (once_max_ms %d < 60000: want 400 invalid_request)", s, c, onceMax))
-	} else {
-		r.row("once_unimplemented_operation", s == 501 && c == "unsupported_operation" && v, fmt.Sprintf("%d %s (want 501 unsupported_operation)", s, c))
-	}
-	// once_unimplemented_no_record: the same (author, request_id) with an implemented
-	// operation gets once_unsupported's answer — never 409 duplicate_request_id.
+	r.row("once_unimplemented_operation", s == 501 && c == "unsupported_operation" && v, fmt.Sprintf("%d %s (want 501 unsupported_operation)", s, c))
+	// once_ignored_same_request_id (row 15; §2.10, §3.3): the same (author, request_id)
+	// with an implemented operation is served — 409 duplicate_request_id is not a core
+	// code since 0.8.3.40. BEFORE (until 2026-12-01): once_unimplemented_no_record.
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: later, Once: true, RequestID: onceRID})
-	ok, want = onceArm(s, c, v)
-	r.row("once_unimplemented_no_record", ok && s != 409, fmt.Sprintf("%d %s (%s; never 409)", s, c, want))
+	r.row("once_ignored_same_request_id", s == 200 && v, fmt.Sprintf("%d %s (want 200; never 409)", s, c))
 
-	// once_false_is_absent (§3.2, §5.2): `once: false` is the same request as no `once`.
+	// once_false_is_absent (row 16; §2.10).
 	s, c, v = send(me, peer.ExecOptions{ExpiresAt: later, Extra: []cbor.Pair{cbor.Entry("once", cbor.Bool(false))}})
 	r.row("once_false_is_absent", s == 200 && v, fmt.Sprintf("%d %s (want 200)", s, c))
 
-	// renew_once_no_author (§5.2 "the structure step covers every EXECUTE, the session's
-	// own connect operations included"; §4.2b item 1; F124): 400 invalid_request.
+	// renew_once_ignored (row 17; §4.7 step 4 no longer refuses `once`, 0.8.3.40; §2.10):
+	// 200, signed and named, and the client adopts the token it delivered, as row 3 —
+	// recording it revoked the one it replaces (§4.2, 0.8.3.41).
+	// BEFORE (until 2026-12-01): renew_once_no_author, 400 invalid_request (D-7).
 	if e, err := peer.MakeEntity("system/protocol/execute", cbor.NewMap(
 		cbor.Entry("request_id", cbor.Text(randomID("renew-once"))),
 		cbor.Entry("uri", cbor.Text("system/protocol/connect")),
@@ -305,12 +296,16 @@ func runCheck(address string) int {
 		env := peer.NewEnvelope(e)
 		if resp, ok, _ := cc.SendWithin(env, 10*time.Second); ok {
 			s, c := statusCode(resp)
-			r.row("renew_once_no_author", s == 400 && c == "invalid_request" && cc.ResponseVerifies(resp, env.Name()), fmt.Sprintf("%d %s (want 400 invalid_request)", s, c))
+			signed := cc.ResponseVerifies(resp, env.Name())
+			r.row("renew_once_ignored", s == 200 && signed, fmt.Sprintf("%d %s (want 200)", s, c))
+			if s == 200 && signed {
+				cc.AdoptDeliveredGrant(resp)
+			}
 		} else {
-			r.row("renew_once_no_author", false, "no verified response")
+			r.row("renew_once_ignored", false, "no verified response")
 		}
 	} else {
-		r.row("renew_once_no_author", false, err.Error())
+		r.row("renew_once_ignored", false, err.Error())
 	}
 
 	// member_types_before_address (§5.2's order; §4.7's address table; F126): a mistyped

@@ -506,3 +506,19 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
       echo `shouldReturn` (403, Just "capability_revoked")
       unbindAt h ("system/capability/revocations/" <> hexOf (entHash t))
       echo `shouldReturn` (200, Nothing)
+
+  -- ── -41-C F4, F2 (no oracle row drives F4; F2-b's revoke half) ───────────────
+  -- PLANT F4 (drop the manifest.pattern guard in registerHandler): (F4a) goes red.
+  describe "-41-C F4: register installs at the resource's pattern; a differing manifest.pattern is refused" $ do
+    let withPattern name mp =
+          makeEntity "system/handler/register-request" $
+            VMap [(VText "manifest", VMap ([(VText "name", VText name), (VText "operations", VMap [(VText "run", VMap [])])] ++ [(VText "pattern", v) | Just v <- [mp]]))]
+        reg h name mp = sc <$> call h [registerGrant] "system/handler" "register" (withPattern name mp) (Just (treeGetResource ["system/handler/app/" <> name] []))
+    it "(F4a) manifest.pattern naming another path -> 400 manifest_pattern_mismatch, nothing installed" $ do
+      h <- newH False
+      reg h "f4a" (Just (VText "system/tree")) `shouldReturn` (400, Just "manifest_pattern_mismatch")
+      getAt h (relPath h "system/handler/app/f4a") >>= (`shouldSatisfy` isNothing)
+    it "(F4b) no manifest.pattern -> installed at the resource's pattern; (F4c) the same bytes -> installed" $ do
+      h <- newH False
+      reg h "f4b" Nothing `shouldReturn` (200, Nothing)
+      reg h "f4c" (Just (VText "app/f4c")) `shouldReturn` (200, Nothing)

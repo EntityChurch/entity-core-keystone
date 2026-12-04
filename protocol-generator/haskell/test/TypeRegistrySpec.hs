@@ -87,16 +87,21 @@ spec = describe "A-HS-009: §9.5 54-type registry render byte-diff" $ do
 -- execute/response loses `durability`. The two digests below are the candidate
 -- oracle's own render (its type_system WARN's "local" hash before this change), so
 -- both are byte-identical to the oracle's again.
+--
+-- 0.8.3.40 (`once` leaves the core, 2026-12-01): authenticate and hello lose
+-- `once_max_ms`, execute loses `once`. The three digests below are the oracle's own
+-- render at go 934d066e (its type_system_*_match "local" hash); AL-7's were
+-- 5fc0a6a1…, 83872d91… and 0168a521….
 aheadOfCorpus :: [(Text, (Maybe Text, Text))]
 aheadOfCorpus =
   [ ( "system/capability/policy-entry"
     , (Just "35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", "37895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c")
     )
   , ( "system/protocol/connect/authenticate"
-    , (Just "659b825342b5068724c02154fc8c1d3fac35bf2e54d9f9fe0061c057197746b8", "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398")
+    , (Just "659b825342b5068724c02154fc8c1d3fac35bf2e54d9f9fe0061c057197746b8", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371")
     )
   , ( "system/protocol/connect/hello"
-    , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652")
+    , (Just "5c107209cf62a6e3368dfd35bffe4a92efeb4c506d3be167ba1ff6a850e20620", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3")
     )
   , -- the carry: session-proof keeps dev's optional channel/declarations (A-79)
     ("system/protocol/connect/session-proof", (Nothing, "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd"))
@@ -105,7 +110,7 @@ aheadOfCorpus =
   , ("system/capability/token", (Just "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b", "a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960"))
   , -- spike/plain (carried-request DRAFT 2): + expires_at, + once
     ( "system/protocol/execute"
-    , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38")
+    , (Just "71dd3207bb7b5506b903d608e6a4ce45ab66778eff623fa1fd07a8edb054da77", "002dedb60f351934055a460a9983f262ab6e53036bd45196b683d4a77775f7a3")
     )
   , -- post-0.8.3.30 C DRAFT 5 §2 item 7a: `algorithm` removed from the type
     ( "system/signature"

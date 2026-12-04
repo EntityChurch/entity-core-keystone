@@ -340,10 +340,25 @@ let minted_under_live (t : t) (e : Model.entity) : bool =
   | Some (Cbor.Bytes mh) -> (
       match Store.get_by_hash t.store mh with
       | None -> false
-      | Some under ->
-          Capability.temporal_now under = `Valid
-          && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e [])
-          && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under []))
+      | Some under -> (
+          (* -41-C F9 (DRAFT 3/5): the chain is the one the minting peer KEPT (register
+             and configure persist every link, [retain_authority]), re-read for the facts
+             that can change after the mint -- that it is still HELD (every link resolves
+             from durable state), every link's VALIDITY interval, every link's
+             REVOCATION, and the root's ISSUANCE RECORD (§5.5 root trust). Signatures and
+             linkage were verified when it was persisted and cannot change. A chain no
+             longer held is not valid. Any failure: 403 permission_denied at dispatch.
+             BEFORE (until 2026-12-01): only the named token's own interval and the
+             revocation walk; an expired ancestor or a dropped root record was not read.
+             PLANTS: P-F9 (per-link validity back to the named token's own interval) and
+             P-F9R (the record read dropped) -> m1_d41's two "F9" refusal rows red. *)
+          match Capability.collect_chain under ~resolve_fn:(Capability.resolve [] t.store) with
+          | Error _ -> false
+          | Ok chain ->
+              List.for_all (fun l -> Capability.temporal_now l = `Valid) chain
+              && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store e [])
+              && not (Capability.is_revoked ~local_peer:t.local_peer ~store:t.store under [])
+              && Capability.holds_root_record ~local_peer:t.local_peer ~store:t.store under []))
   | Some _ -> false
 
 let entry_usable (t : t) (e : Model.entity) : bool =
@@ -723,9 +738,23 @@ let mint_session_grant (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : 
          let is_marker (e : Model.entity) =
            String.equal e.Model.typ "system/capability/revocation" && Model.bytes_field e "token" = Some prev.Model.hash
          in
-         ignore
-           (Store.bind_unless t.store ~keep:is_marker
-              ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer prev.Model.hash) marker)
+         (* B1 (core 0.8.3.41 §4.2): recording the fresh token and revoking the one it
+            replaces are ONE step, both or neither -- the rule is keyed on the RECORD, not
+            on delivery. A marker that does not land unbinds the fresh token's issuance
+            record (bound in [mint_token] above), so no recorded, undelivered token stays
+            live beside the one it should have replaced; then the failure propagates (500 /
+            507) as before. Dropping a record only narrows, so a failed unbind leaves the
+            refusal standing. BEFORE (until 2026-12-01): the fresh record was left bound.
+            PLANT P-B1: drop the unbind -> m1_fold39 "P B1 failed marker: the fresh token's
+            issuance record is unbound" rows red. *)
+         try
+           ignore
+             (Store.bind_unless t.store ~keep:is_marker
+                ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer prev.Model.hash) marker)
+         with e ->
+           (try Store.unbind t.store ~path:(Capability.issuance_record_path ~local_peer:t.local_peer token.Model.hash)
+            with _ -> ());
+           raise e
        end
    | _ -> ());
   Hashtbl.replace t.hs_live key token;
@@ -863,7 +892,16 @@ let authenticate_structure (auth : Model.entity) =
     | None -> true
     | Some (Cbor.Map _ as g) -> (
         match Model.bytes_field (Model.make ~typ:"system/capability/grant" g) "token" with
-        | Some t -> Capability.well_formed_hash t
+        (* -41-A Z-h / CSF-14: nothing at authenticate resolves `token`, so a system/hash
+           that DECODES is of its declared type -- ZERO_HASH (Z1) and a hash naming
+           nothing establish, and the grant confers nothing. Only one that does not
+           decode (`h''`, Z-i) or has a wrong width under a format this peer runs is not
+           of its type, 400 invalid_request (§4.7 step 4). BEFORE (until 2026-12-01):
+           [Capability.well_formed_hash], which refused the zero hash with 400. *)
+        | Some t -> (
+            match Capability.classify_hash t with
+            | Capability.H_malformed | Capability.H_wrong_width -> false
+            | Capability.H_zero | Capability.H_unrun | Capability.H_ok -> true)
         | None -> false)
     | Some _ -> false
   in
@@ -954,7 +992,9 @@ let is_connect_uri (t : t) (uri : string) : bool =
                       has no author, so §4.2b item 1 refuses it): 400 invalid_request.
                       Then the operation's own params (authenticate's §4.7 step 4).
    PLANT P-D6: drop the author/capability arm -> m1_amend2 "D6 renew + author" red.
-   PLANT P-D7: judge `once` ahead of the operation -> "D7 once on an unimplemented" red. *)
+   0.8.3.40 (`once` leaves the core): D-7 is WITHDRAWN. `once` is an unknown member and is
+   ignored (§2.10), so a connect operation carrying `once: true` is served as if it were
+   absent. BEFORE (until 2026-12-01): `once: true` was 400 invalid_request at step 4. *)
 (* Amendment DRAFT 3 D-13 (F155 a): D-6's two become four -- `author`, `capability`,
    `audience` or `expires_at` on a connect EXECUTE is 400 invalid_request at step 4 (each
    binds a request to an author; on a connect operation nobody signed it). Step 4 follows
@@ -965,8 +1005,6 @@ let authoring_members = [ "author"; "capability"; "audience"; "expires_at" ]
 let connect_structure_refusal (exec : Model.entity) : outcome option =
   if List.exists (fun k -> Model.field exec k <> None) authoring_members then
     Some (err 400 "invalid_request" ~message:"connect: a connect EXECUTE carries none of author, capability, audience, expires_at")
-  else if Model.field exec "once" = Some (Cbor.Bool true) then
-    Some (err 400 "invalid_request" ~message:"connect: once on an EXECUTE with no author")
   else None
 
 let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (string * Model.entity) list) : outcome =
@@ -1158,8 +1196,15 @@ let entry_visible (t : t) ~(included : (string * Model.entity) list) ~(caller_ca
    subject, and testing the prefix would deny a listing to a caller whose grant
    covers children but not the node above them, which is the ordinary shape of a
    narrowed grant. *)
+(* §3.9 get-request `limit` / `offset` (primitive/uint, optional), applied to the FILTERED
+   entries in lexicographic segment order (§6.3 *Listing filter*: "first filter ..., then
+   apply offset and limit"). -41-A Z6: `limit: 0` is a value and returns no entries; only an
+   absent (or null, §1.3) limit takes the default, which here is every entry. `count` stays
+   the in-scope filtered total under the prefix (§3.9: "Total entries under prefix (in-scope
+   filtered)"); `offset` echoes the offset applied. BEFORE (until 2026-12-01): neither was
+   read, so `limit: 0` listed everything and `offset` was always 0. *)
 let build_listing (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(pattern : string)
-    ?(exclude = []) ~(path : string) () : outcome =
+    ?(exclude = []) ?limit ?(offset = 0L) ~(path : string) () : outcome =
   let entries = Store.listing t.store ~prefix:path in
   let entries =
     List.filter
@@ -1170,6 +1215,14 @@ let build_listing (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~
   let entries =
     List.filter (fun (seg, _, _) -> entry_visible t ~included ~caller_cap ~pattern ~exclude ~dir:path ~segment:seg) entries
   in
+  let entries = List.sort (fun (a, _, _) (b, _, _) -> String.compare a b) entries in
+  let total = List.length entries in
+  let page =
+    let rec drop n l = if Int64.compare n 0L <= 0 then l else match l with [] -> [] | _ :: tl -> drop (Int64.pred n) tl in
+    let rec take n l = if Int64.compare n 0L <= 0 then [] else match l with [] -> [] | x :: tl -> x :: take (Int64.pred n) tl in
+    let after = if Int64.compare offset 0L < 0 then [] else drop offset entries in
+    match limit with Some n when Int64.compare n 0L >= 0 -> take n after | _ -> after
+  in
   let entry_map =
     List.map
       (fun (seg, hash, has_children) ->
@@ -1179,14 +1232,14 @@ let build_listing (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~
                (Cbor.Map
                   ((Cbor.Text "has_children", Cbor.Bool has_children)
                    :: (match hash with Some h -> [ (Cbor.Text "hash", Cbor.Bytes h) ] | None -> []))))))
-      entries
+      page
   in
   ok (Model.make ~typ:"system/tree/listing"
         (Cbor.Map
            [ (Cbor.Text "path", Cbor.Text path);
              (Cbor.Text "entries", Cbor.Map entry_map);
-             (Cbor.Text "count", Cbor.Uint (Int64.of_int (List.length entries)));
-             (Cbor.Text "offset", Cbor.Uint 0L) ]))
+             (Cbor.Text "count", Cbor.Uint (Int64.of_int total));
+             (Cbor.Text "offset", Cbor.Uint offset) ]))
 
 (* Digest byte length for a content_hash_format code per the §1.2 seed table,
    or None when this peer cannot VERIFY that code. The total wire length is
@@ -1233,6 +1286,12 @@ let admit_put (v : Cbor.t) : (Model.entity, outcome) result =
                   | exception _ ->
                       refuse "invalid_request"
                         "put: entity.content_hash is not a well-formed system/hash"
+                  (* -41-C G9: a code with an EMPTY digest (`h'02'`, the format byte alone)
+                     does not decode, whatever its code: malformed wins, as at the receive
+                     boundary (§4.11). BEFORE (until 2026-12-01): an unrun code alone reached
+                     the format test, 400 unsupported_content_hash_format. *)
+                  | _, n when String.length carried - n = 0 ->
+                      refuse "invalid_request" "put: entity.content_hash has no digest"
                   | code, n -> (
                       match hash_digest_len code with
                       (* §1.2 / §4.7 row 5 — well-formed, but this peer cannot
@@ -1302,6 +1361,15 @@ let is_pattern_path (target : string) : bool = String.contains target '*'
    authority a handler stores for later ([authority_to_persist], which checks target,
    signer and the math before it writes). PLANT P-C3: put back a bind of the put's carried
    signatures -> test/m1_c.ml "C-CARRY" rows red. *)
+(* A get-request's uint params (`limit`, `offset`): absent or null (§1.3) -> None; a uint
+   -> Some; anything else is a value the field does not define -> 400 invalid_params (§5.2:
+   params.data is the handler's to judge; -41-A Z6). *)
+let get_uint_param (exec : Model.entity) (k : string) : (int64 option, outcome) result =
+  match Option.bind (entity_field exec "params") (fun p -> Model.field p k) with
+  | None | Some Cbor.Null -> Ok None
+  | Some (Cbor.Uint n) -> Ok (Some n)
+  | Some _ -> Error (err 400 "invalid_params" ~message:("get: " ^ k ^ " is not an unsigned integer"))
+
 let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(pattern : string)
     (exec : Model.entity) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
@@ -1318,6 +1386,11 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
      context (bootstrap / internal) is the peer-root row and is not filtered. *)
   let path_permitted operation path = caller_path_allowed t ~included ~caller_cap ~pattern ~operation path in
   let exclude = Capability.caller_excludes exec in
+  let listing ~path =
+    match get_uint_param exec "limit", get_uint_param exec "offset" with
+    | Error o, _ | _, Error o -> o
+    | Ok limit, Ok offset -> build_listing t ~included ~caller_cap ~pattern ~exclude ?limit ?offset ~path ()
+  in
   match op with
   | "get" -> (
       if not has_resource then
@@ -1344,7 +1417,7 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
            PLANT P-D10: drop the prefix check -> m1_amend3 "D10" rows red. *)
         let root = "/" ^ t.local_peer ^ "/" in
         if not (path_permitted "get" root) then err 403 "capability_denied" ~message:root
-        else build_listing t ~included ~caller_cap ~pattern ~exclude ~path:root ()
+        else listing ~path:root
       else if eff = [] then
         (* The self-excluded request: [resource] PRESENT, every target carved out by
            the caller's own exclude. Serving it the absent case "answers a request
@@ -1358,19 +1431,30 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
         let target = List.hd eff in
         if not (path_flex_ok ~first_segment:false target) then err 400 "invalid_path" ~message:target
         else if target = "" || target.[String.length target - 1] = '/' then
-          build_listing t ~included ~caller_cap ~pattern ~exclude
-            ~path:(Capability.canonicalize ~local_peer:t.local_peer target) ()
+          listing ~path:(Capability.canonicalize ~local_peer:t.local_peer target)
         else if is_pattern_path target then err 400 "malformed_resource" ~message:target
         else
           let path = Capability.canonicalize ~local_peer:t.local_peer target in
           if not (path_permitted "get" path) then err 403 "capability_denied" ~message:path
           else
-            match Store.get_at t.store ~path with
-            | Some e ->
-                let mode = Option.bind (entity_field exec "params") (fun p -> Model.text_field p "mode") in
-                if mode = Some "hash" then ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))
-                else ok e
-            | None -> err 404 "not_found" ~message:path)
+            (* §3.9 `mode`: "entity" (default) | "hash". -41-A Z6: a value outside that set
+               (`""` included, or not text) is a value the field does not define, 400
+               invalid_params (§5.2: params.data is the handler's to judge) -- never the
+               absent default. Absent or null (§1.3) is the default. Judged before the
+               lookup: it is the caller's own bytes. BEFORE (until 2026-12-01): anything but
+               "hash" read as the default. PLANT P-Z6M: read "" as the default -> m1_d41
+               "Z6 get mode \"\"" red. *)
+            match Option.bind (entity_field exec "params") (fun p -> Model.field p "mode") with
+            | Some m when m <> Cbor.Null && m <> Cbor.Text "entity" && m <> Cbor.Text "hash" ->
+                err 400 "invalid_params" ~message:"get: mode is \"entity\" or \"hash\""
+            | mode -> (
+                match Store.get_at t.store ~path with
+                | Some e ->
+                    (* R28 (-41-B DRAFT 9): the result is a system/hash whose `data` IS the
+                       bound hash, a byte string (NATIVE §4.5), never a map carrying it. *)
+                    if mode = Some (Cbor.Text "hash") then ok (Model.make ~typ:"system/hash" (Cbor.Bytes e.hash))
+                    else ok e
+                | None -> err 404 "not_found" ~message:path))
   | "put" ->
       (* Same ladder as [get], with the two empties COLLAPSED rather than split:
          EXTENSION-TREE §2.2a (v4.11) declares [put] resource-REQUIRED, so §3.3's
@@ -1404,7 +1488,7 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
           else
             let params = entity_field exec "params" in
             let entity = Option.bind params (fun p -> Model.field p "entity") in
-            let expected = Option.bind params (fun p -> Model.bytes_field p "expected_hash") in
+            let expected = Option.bind params (fun p -> Model.field p "expected_hash") in
             (* D DRAFT 3 item 2 (post-0.8.3.30): the path check (above), then, for a write,
                `put` admission (structure, then hash), then the expected_hash precondition,
                then, for a removal, the binding test. A submission that is not an entity
@@ -1422,14 +1506,41 @@ let tree_handler (t : t) ?(included = []) ~(caller_cap : Model.entity option) ~(
             begin match admitted with
             | Error refusal -> refusal
             | Ok admitted ->
-            (* §3.9 CAS: zero-hash = create-only; non-zero must match current binding. *)
+            (* §3.9 CAS as -41-A Z2 / Z3 amend it: the key's PRESENCE decides whether the
+               put is conditional. Absent: unconditional. ZERO_HASH (Z1, by value, before
+               any format test) or a present null (Z3: the field's definition says what
+               null means): CAS-create, 409 at a bound path. Any other well-formed
+               system/hash: replace, 409 unless it is the current binding. Not bytes, not
+               decoding (h'', a truncated varint, an empty digest -- malformed wins) or a
+               wrong width under a format this peer runs: 400 invalid_params; a format
+               this peer does not run: 400 unsupported_content_hash_format. Judged here,
+               after the path check and admission (§6.3).
+               BEFORE (until 2026-12-01): read with bytes_field, so a present null or a
+               non-bytes value was the ABSENT case -- an unconditional overwrite, the lost
+               update -41-A closes -- and h'' / h'00' / an unrun format were compared as
+               hashes (409). PLANT P-Z2: read null as absent -> m1_d41 "Z-c" rows red. *)
+            match
+              (match expected with
+               | None -> Ok `Unconditional
+               | Some Cbor.Null -> Ok `Create
+               | Some (Cbor.Bytes h) -> (
+                   match Capability.classify_hash h with
+                   | Capability.H_zero -> Ok `Create
+                   | Capability.H_ok -> Ok (`Replace h)
+                   | Capability.H_unrun ->
+                       Error (err 400 "unsupported_content_hash_format" ~message:"put: expected_hash names a format this peer does not run")
+                   | Capability.H_malformed | Capability.H_wrong_width ->
+                       Error (err 400 "invalid_params" ~message:"put: expected_hash is not a well-formed system/hash"))
+               | Some _ -> Error (err 400 "invalid_params" ~message:"put: expected_hash is not a system/hash"))
+            with
+            | Error refusal -> refusal
+            | Ok cond ->
             let current = Store.hash_at t.store ~path in
-            let zero33 = String.make 33 '\000' in
             let cas_ok =
-              match expected with
-              | None -> true
-              | Some h when String.equal h zero33 -> current = None
-              | Some h -> current = Some h
+              match cond with
+              | `Unconditional -> true
+              | `Create -> current = None
+              | `Replace h -> current = Some h
             in
             if not cas_ok then err 409 "hash_mismatch" ~message:path
             else (
@@ -1982,6 +2093,17 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                 ignore (Store.bind_unless t.store ~keep:is_marker ~path:mpath marker);
                 ok Wire.empty_params))
   | "configure" -> (
+      let configure_covers pp =
+        match caller_cap with
+        | None -> true
+        | Some cap -> (
+            match Capability.granter_frame ~local_peer:t.local_peer ~resolve_fn:(Capability.resolve included t.store) cap with
+            | None -> false
+            | Some frame ->
+                Capability.check_path_permission_in ~local_peer:t.local_peer ~frame ~operation:"configure"
+                  ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp)
+                  ~token:cap ~handler_pattern:"system/capability")
+      in
       let configure_entry pp =
         match params with
         (* §3.6 rule 1 (0.8.3.21; P-2 of the post-0.8.3.23 proposal): the entry's grants
@@ -1996,6 +2118,18 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity)
                 | None -> (
                     match mint_peers_refusal gs with
                     | Some refusal -> refusal
+                    (* -41-C F2 (DRAFT 3, a NEW MUST): `configure` is authorized on the path
+                       it writes, policy/{peer_pattern} AS WRITTEN once classification
+                       (below, the caller) has decided its form, whatever `resource` names --
+                       by the same predicate `revoke` applies to its marker path
+                       (check_path_permission in the presented capability's granter frame).
+                       After classification's 400s, before scope_exceeds_authority. No caller
+                       (the peer's own act) is not bounded. BEFORE (until 2026-12-01): only
+                       the operation was checked (by the dispatcher, on `resource`), so a
+                       grant for one entry could write any peer's, `default` included.
+                       PLANT P-F2: drop this arm -> m1_d41 "F2" rows red. *)
+                    | None when not (configure_covers pp) ->
+                        err 403 "capability_denied" ~message:"configure: the grant does not cover the policy entry it writes"
                     (* S-15 (revision 11): the entry's grants are a subset of the caller's
                        PRESENTED capability, by request's subset test -- else 403
                        scope_exceeds_authority. Empty grants stay valid (CAP-2). No caller
@@ -2133,6 +2267,17 @@ let register (t : t) ?caller_cap ?(included = []) (exec : Model.entity) : outcom
       | None -> err 400 "unexpected_params" ~message:"register: missing params"
       | Some req when not (String.equal req.typ "system/handler/register-request") ->
           err 400 "unexpected_params" ~message:("register expects register-request, got " ^ req.typ)
+      (* -41-C F4 (§3.12, "Resource carries the install path"): the pattern is the
+         resource's ([register_pattern]); a PRESENT `manifest.pattern` that differs from it
+         by BYTE inequality (DRAFT 2: a descriptive copy compared with the value it copies)
+         is 400 manifest_pattern_mismatch, and nothing is installed. Absent or null (§1.3)
+         is not compared. BEFORE (until 2026-12-01): a differing manifest.pattern was
+         ignored. PLANT P-F4: drop this arm -> m1_d41 "F4" rows red. *)
+      | Some req
+        when (match Option.bind (Model.field req "manifest") (fun m -> Model.map_get m "pattern") with
+              | None | Some Cbor.Null -> false
+              | Some v -> v <> Cbor.Text pattern) ->
+          err 400 "manifest_pattern_mismatch" ~message:"register: manifest.pattern differs from the resource's pattern"
       | Some req ->
           let manifest = match Model.field req "manifest" with Some m -> m | None -> Cbor.Map [] in
           let name = match Model.map_get manifest "name" with Some (Cbor.Text s) -> s | _ -> pattern in
@@ -2740,9 +2885,6 @@ let resource_inadmissible (t : t) (exec : Model.entity) : bool =
   in
   unmatchable "targets" || unmatchable "exclude"
 
-(* `once: true` asks for at-most-once (§4.2b). `once: false` asks for nothing. *)
-let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor.Bool true)
-
 (* Carried-request DRAFT 4+ §3 / §3a (F110, F114, F117): an EXECUTE whose fields do not
    type as an EXECUTE -- a member the type declares, PRESENT with another type (an
    integer `operation`, a text `expires_at`, a non-bool `once` ...). It decoded as an
@@ -2778,9 +2920,11 @@ let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor
    PLANT P-D2: type the structured members as maps only -> m1_amend2 "D2" rows red. *)
 let execute_mistyped (exec : Model.entity) : bool =
   let is_text = function Cbor.Text _ -> true | _ -> false
-  and is_bytes = function Cbor.Bytes _ -> true | _ -> false
-  and is_uint = function Cbor.Uint _ -> true | _ -> false
-  and is_bool = function Cbor.Bool _ -> true | _ -> false in
+  and is_uint = function Cbor.Uint _ -> true | _ -> false in
+  let is_hash = function
+    | Cbor.Bytes h -> Capability.classify_hash h <> Capability.H_malformed
+    | _ -> false
+  in
   let texts = function Cbor.Array l -> List.for_all is_text l | _ -> false in
   (* a record of [spec] = (key, required, test) *)
   let record spec = function
@@ -2811,13 +2955,20 @@ let execute_mistyped (exec : Model.entity) : bool =
   let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
   present_not nonempty_text "request_id"
   || List.exists (present_not is_text) [ "uri"; "operation"; "audience" ]
-  || List.exists (present_not is_bytes) [ "author"; "capability" ]
+  (* -41-B G4 (DRAFT 6): member types judges a system/hash by whether it DECODES (a format
+     varint and a non-empty digest; §4.11's "does not decode" row) -- `h''` or `h'02'` is
+     400 invalid_request here. One under a format this peer does not run DECODES and passes:
+     it is refused named, 400 unsupported_content_hash_format, where it is resolved
+     ([Capability.verify_request]). BEFORE (until 2026-12-01): any byte string passed, and a
+     non-decoding author answered 401 at the signature step. *)
+  || List.exists (present_not is_hash) [ "author"; "capability" ]
   || present_not resource_target "resource"
   || present_not Model.binds_as_entity "params"
   || present_not bounds "bounds"
   || present_not delivery_spec "deliver_to"
   || present_not is_uint "expires_at"
-  || present_not is_bool "once"
+  (* `once` (primitive/bool here until 0.8.3.40) is no longer an EXECUTE member: `once: 5`
+     is an unknown member and is ignored (§2.10). *)
 
 (* The request is the session peer's own (`author` = the identity the session
    authenticated): protected by the channel on a secure binding (§4.2a replaced). *)
@@ -2906,7 +3057,8 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
       else if is_connect_uri t uri then
         (* Amendment DRAFT 2 D-6 / D-7: a connect operation is judged in §4.7's order,
            which is the connect handler's (operation -> state -> structure, where an
-           `author`, a `capability` and `once: true` are refused). Until DRAFT 2 the
+           `author`, a `capability`, `audience` or `expires_at` is refused; `once` left the
+           core at 0.8.3.40). Until DRAFT 2 the
            `once` arms sat here, ahead of operation-existence, and an authored connect
            EXECUTE was served. *)
         connect_handler t conn exec ~included:env.included
@@ -2983,21 +3135,16 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            signature to judge:
              - a member present with another type: judged at the top of this function,
                ahead of the address gate (AL-6);
-             - `once` with no `author` (it has no key) or no `expires_at` (§4.2b item 1);
              - an UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request
                (`author` is not the session's peer), and ANY authored request on a
                session whose binding is not secure (plain). The receiver knows its own
                binding, so this needs no field.
-           This peer does not offer `once`, so it declares no `once_max_ms` and there is
-           no longest-lifetime arm. (Placed AFTER the not-established 401 above: before
+           0.8.3.40 (`once` leaves the core) removed `once`'s two arms here (no `author`,
+           no `expires_at`): `once` is an unknown member, ignored (§2.10). (Placed AFTER the not-established 401 above: before
            the handshake there is no session peer to read `unprotected` against, and
            §4.2's pre-authorization rule refuses every non-connect EXECUTE.)
            PLANT P-PL: drop the [not conn.secure] arm -> "plain: own request, no
            expires_at" rows red. *)
-        else if once_set exec && Model.field exec "author" = None then
-          err 400 "invalid_request" ~message:"once on an EXECUTE with no author"
-        else if once_set exec && Model.field exec "expires_at" = None then
-          err 400 "invalid_request" ~message:"once with no expires_at"
         else if Model.field exec "author" <> None
                 && ((not conn.secure) || not (authored_by_session_peer conn exec))
                 && Model.field exec "expires_at" = None then
@@ -3030,6 +3177,9 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         in
         match Capability.verify_request ~deadline_passed ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"
+        (* -41-B G4: an address under a format this peer does not run, named by `request`
+           (§3.3 names the envelope; the boundary has no reason to withhold it). *)
+        | Capability.Req_unsupported_format -> err 400 "unsupported_content_hash_format"
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
         (* §5.2's order: the author's deadline, immediately after the signature. *)
         | Capability.Req_request_expired -> err 403 "request_expired"
@@ -3075,9 +3225,11 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                          local peer (landed M6: valid only locally); a single-signature granter that does
                          not resolve has NO frame and the request is refused below --
                          never framed at the local peer (D8: until 2026-10-11 it was). *)
+                      (* -41-B G7: through what the request carries; the granter was
+                         already resolved from `included` at the chain step. *)
                       let granter_peer =
                         Capability.granter_frame ~local_peer:t.local_peer
-                          ~resolve_fn:(Capability.resolve env.included t.store) cap
+                          ~resolve_fn:(Capability.resolve_carried env.included) cap
                       in
                       (* S-13 rev 4: the target handler's declared constraint keys, read
                          from its stored system/handler; absent = none (every built-in). *)
@@ -3101,14 +3253,14 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                          any link, or a link that does not resolve, is 403
                          capability_revoked (L-18, S-7). *)
                       | true
-                        when Capability.is_revoked ~local_peer:t.local_peer ~store:t.store cap
+                        when Capability.is_revoked ~carried:true ~local_peer:t.local_peer ~store:t.store cap
                                env.Model.included ->
                           err 403 "capability_revoked"
                       (* §5.2 step 4b (core 0.8.3.34): the issuance record of the root, its
                          own step after revocation -- a root this peer signed whose record it
                          does not hold is 403 capability_denied. A failed read raises (500). *)
                       | true
-                        when not (Capability.holds_root_record ~local_peer:t.local_peer ~store:t.store cap
+                        when not (Capability.holds_root_record ~carried:true ~local_peer:t.local_peer ~store:t.store cap
                                     env.Model.included) ->
                           err 403 "capability_denied" ~message:"no issuance record of the root (section 5.2 step 4b)"
                       | true -> (
@@ -3132,20 +3284,11 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                           in
                           match own_grant with
                           | Error refusal -> refusal
-                          (* §5.2's order (0.8.3.27): operation-existence, the last refusal
-                             §6.5 makes before the handler runs, THEN the `once` step, last
-                             of all (§4.2b item 3): a `once` request naming an operation the
-                             handler does not implement is 501 unsupported_operation and is
-                             not recorded. This peer does not offer `once` (§4.2b item 2), so
-                             its `once` step is one refusal arm and records nothing; what
-                             the placement decides here is the CODE. Until the fold the
-                             `once` refusal ran before the handler's own operation test, so
-                             once + an unimplemented operation answered once_unsupported.
-                             PLANT P-ON: drop the operation test -> "once + an unimplemented
-                             operation" rows red. *)
-                          | Ok _ when once_set exec && not (operation_implemented t pattern exec) ->
-                              err 501 "unsupported_operation" ~message:"operation not implemented"
-                          | Ok _ when once_set exec -> err 501 "once_unsupported" ~message:"this peer does not offer once"
+                          (* 0.8.3.40 (`once` leaves the core): §5.2's `once` step, which
+                             followed operation-existence here (501 once_unsupported), is
+                             removed. A request carrying `once` is served as if it were
+                             absent (§2.10). BEFORE (until 2026-12-01): `once: true` was 501
+                             once_unsupported, after a 501 unsupported_operation arm. *)
                           | Ok own_grant ->
                           match strip_local t pattern with
                           (* §6.3 needs the caller's capability and the OWNING

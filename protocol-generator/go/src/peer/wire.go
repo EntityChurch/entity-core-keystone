@@ -229,7 +229,8 @@ func withAudience(peerID string) execOpt { return func(o *execOpts) { o.audience
 // withExpiresAt is the author's signed deadline (SPIKE plain §4; carried-request DRAFT 2).
 func withExpiresAt(ms uint64) execOpt { return func(o *execOpts) { o.expiresAt = &ms } }
 
-// withOnce asks for at-most-once at the audience (carried-request DRAFT 2 §4.2b).
+// withOnce writes `once: true`. Since 0.8.3.40 it is not a core member (an unknown one,
+// ignored, §2.10); the option stays so a test can send one.
 func withOnce() execOpt { return func(o *execOpts) { o.once = true } }
 
 // withExtra appends members to the EXECUTE's data before it is hashed (and signed).

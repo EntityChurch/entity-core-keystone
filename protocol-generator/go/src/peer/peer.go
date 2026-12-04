@@ -32,9 +32,8 @@ type Peer struct {
 	handlers map[string]handler // pattern -> handler instance
 
 	// handlerOps is each compiled handler's operation set, from the manifest it is
-	// bootstrapped with (bootstrapSpec.ops): §6.5's operation-existence test, which
-	// precedes the `once` step (§4.2b item 3, core 0.8.3.27), reads it without running
-	// the handler's body. A pattern with no entry (a test's own handler) is tested by
+	// bootstrapped with (bootstrapSpec.ops): §6.5's operation-existence test, the last
+	// refusal before the handler, reads it without running the handler's body. A pattern with no entry (a test's own handler) is tested by
 	// its body alone.
 	handlerOps map[string]map[string]bool
 
@@ -622,9 +621,9 @@ func (p *Peer) stripLocal(pattern string) string {
 // its expression_path. The minimal compute/literal shape is supported; richer
 // bodies -> 501.
 //
-// once: the request carries `once: true`. Its step comes after "no runnable body"
-// (operation-existence, §5.2's order, core 0.8.3.27) and before the body is evaluated.
-func (p *Peer) entityNativeDispatch(handlerPath string, once bool) outcome {
+// (0.8.3.40: the `once` parameter and its 501 once_unsupported arm are gone — `once`
+// left the core, and a request carrying it is served as if it were absent.)
+func (p *Peer) entityNativeDispatch(handlerPath string) outcome {
 	he, ok := p.store.GetAt(handlerPath)
 	if !ok {
 		return errOutcome(404, "handler_not_found", handlerPath)
@@ -645,9 +644,6 @@ func (p *Peer) entityNativeDispatch(handlerPath string, once bool) outcome {
 		return errOutcome(501, "unsupported_operation", "expression_path names nothing: "+abs)
 	}
 	if expr.Type == "compute/literal" {
-		if once {
-			return errOutcome(501, "once_unsupported", "")
-		}
 		if value, ok := expr.Field("value"); ok {
 			return okOutcome(mustEntity("compute/result", cbor.NewMap(
 				cbor.Entry("value", value),
@@ -706,13 +702,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// self-revocation, nothing is retained, and no session is ended by one.)
 
 	if p.isConnectURI(uri) {
-		// D-7 (DRAFT 2): `once: true` on a connect operation is judged at §4.7 step 4,
-		// in the connect handler (connectStructure) — so an unimplemented connect
-		// operation carrying it is 501 (step 2) and a second `authenticate` 409 (step 3).
-		// §6.5's `once` arm under the connect branch is deleted; the branch cites §4.7.
-		// BEFORE (2026-10-18; AL-2, 2026-10-16): `once: true` with no author was refused
-		// 400 here, ahead of every §4.7 step. (On any other path the same refusal is the
-		// structure step, AFTER the address gate, below.)
+		// (0.8.3.40: no `once` refusal on a connect operation at any step — D-7's
+		// §4.7 step 4 refusal is withdrawn; `once` is an unknown member, §2.10.)
 		h := p.handlers["system/protocol/connect"]
 		return h.handleOp(operation, &dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
@@ -766,17 +757,12 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if (hasAudience && audience != p.localPeer) || (c.onSession && hasAuthor && !hasAudience) {
 		return errOutcome(400, "invalid_request", "audience")
 	}
-	// §5.2's structure step (core 0.8.3.27; §4.2a, §4.2b item 1): the structural
-	// refusals of `expires_at` and `once`, after the address gate.
-	expiresAt, hasExpiry, once, shapeOK := requestDeadlineFields(exec)
+	// §5.2's structure step (core 0.8.3.27; §4.2a): the structural refusal of a
+	// mistyped `expires_at`, after the address gate. (0.8.3.40 removed `once`'s three:
+	// a mistyped `once`, and `once` with no author or no expires_at.)
+	expiresAt, hasExpiry, shapeOK := requestDeadlineFields(exec)
 	if !shapeOK {
-		return errOutcome(400, "invalid_request", "expires_at or once")
-	}
-	if once && !hasAuthor {
-		return errOutcome(400, "invalid_request", "once with no author has no key")
-	}
-	if once && !hasExpiry {
-		return errOutcome(400, "invalid_request", "once requires expires_at")
+		return errOutcome(400, "invalid_request", "expires_at")
 	}
 	// An UNPROTECTED request (§4.2a, core 0.8.3.27): a carried one — its author is not
 	// the session's peer — or any authored request on a session whose binding is not
@@ -822,6 +808,11 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if verdict == VerdictAuthnFail {
 		return errOutcome(401, "authentication_failed", "")
 	}
+	// -41-B G4: an `author` under a format this peer does not run is refused named at
+	// the signature step, so before the deadline.
+	if verdict == VerdictAuthorUnsupportedFormat {
+		return errOutcome(400, "unsupported_content_hash_format", "author")
+	}
 	// K-29-1 AL-1 (carried-request §3: "signature (401) → the author's deadline → chain
 	// linkage, signatures, attenuation and caveats"): the author's deadline is judged
 	// immediately after the request's own signature (an unauthenticated sender learns
@@ -839,6 +830,10 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(403, "capability_denied", "")
 	case VerdictChainTooDeep:
 		return errOutcome(400, "chain_depth_exceeded", "")
+	case VerdictUnsupportedFormat:
+		// -41-B G4: an address the chain step resolves, under a format this peer does
+		// not run — named, never looked up or read as a miss.
+		return errOutcome(400, "unsupported_content_hash_format", "")
 	case VerdictExpired:
 		deferred, hasDeferred = errOutcome(403, "capability_expired", ""), true
 	case VerdictNotYetValid:
@@ -859,8 +854,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	path := addrPath
 	// F128 / CORE-TREE-PATH-FLEX-1 (DRAFT 2): §5.2's order tail is "→ resource admission
 	// (400 invalid_path, §5.4) → handler resolution (404) → scope (403 capability_denied)
-	// → validity → revocation → the handler's grant → operation-existence → the `once`
-	// step → the handler". §6.5's "Admit resource targets": canonicalize each entry of
+	// → validity → revocation → the handler's grant → operation-existence → the
+	// handler" (0.8.3.40 removed the `once` step that sat before the handler). §6.5's "Admit resource targets": canonicalize each entry of
 	// execute.resource.targets; any yielding NEVER_MATCH → 400 invalid_path — whatever
 	// the caller holds and whether or not a handler exists, because an inadmissible
 	// target is a fault in the caller's own bytes. (Member types has already typed every
@@ -915,24 +910,16 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if code != "" {
 		return errOutcome(403, code, "")
 	}
-	// §5.2's order (core 0.8.3.27): "… → every other refusal §6.5 makes before the
-	// handler runs, operation-existence (`501 unsupported_operation`, a handler with no
-	// runnable body included) the last of them → the `once` step, last → the handler."
-	// This peer does not offer `once` (its hello and authenticate declare no
-	// once_max_ms, §4.2b item 7), so its `once` step is one arm: `once: true` → 501
-	// once_unsupported (§4.2b item 2), never executed as if the field were absent. It
-	// keeps no record, so a `once` request to an operation the handler does not
-	// implement is 501 unsupported_operation and leaves nothing behind.
-	// BEFORE (2026-10-16, DRAFT 7): once_unsupported answered ahead of
-	// operation-existence, so `once` on an unimplemented operation read 501
-	// once_unsupported.
+	// §5.2's order: "… → every other refusal §6.5 makes before the handler runs,
+	// operation-existence (`501 unsupported_operation`, a handler with no runnable body
+	// included) the last of them → the handler." 0.8.3.40 removed the `once` step that
+	// followed operation-existence: a request carrying `once` is served as if it were
+	// absent (§2.10). BEFORE (0.8.3.27 until 2026-12-01): `once: true` → 501
+	// once_unsupported here.
 	stripped := p.stripLocal(pattern)
 	if inst, ok := p.handlers[stripped]; ok {
 		if ops, known := p.handlerOps[stripped]; known && !ops[operation] {
 			return op501(operation)
-		}
-		if once {
-			return errOutcome(501, "once_unsupported", "")
 		}
 		return inst.handleOp(operation, &dispatchCtx{
 			exec: exec, conn: c, included: env.Included,
@@ -940,7 +927,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 			pattern: pattern, ownGrant: ownGrant,
 		})
 	}
-	return p.entityNativeDispatch(pattern, once)
+	return p.entityNativeDispatch(pattern)
 }
 
 // ── small numeric helper ────────────────────────────────────────────────────
@@ -1032,32 +1019,17 @@ func resourceTargetsAdmissible(localPeer string, exec Entity) bool {
 	return true
 }
 
-// onceRequested: the EXECUTE carries `once: true` (`once: false` is the same request as
-// no `once`, §3.2). A mistyped `once` is member types' (§4.7 step 1a), not this one's.
-// BEFORE (2026-10-18): onceWithoutAuthor (AL-2), which the connect branch of runChain and
-// preEstablishment consulted ahead of §4.7's steps; D-7 moves the refusal to step 4,
-// where an `author` is itself refused (D-6).
-func onceRequested(exec Entity) bool {
-	v, ok := exec.Field("once")
-	return ok && v.Kind == cbor.KindBool && v.Bool
-}
-
-// requestDeadlineFields reads the EXECUTE's `expires_at` (primitive/uint) and `once`
-// (primitive/bool) (SPIKE plain §4). shapeOK=false: one is present and ill-typed.
-func requestDeadlineFields(exec Entity) (expiresAt uint64, hasExpiry, once, shapeOK bool) {
+// requestDeadlineFields reads the EXECUTE's `expires_at` (primitive/uint) (SPIKE plain
+// §4). shapeOK=false: it is present and ill-typed. (`once` was read here too until
+// 0.8.3.40, when it left the core; onceRequested went with it.)
+func requestDeadlineFields(exec Entity) (expiresAt uint64, hasExpiry, shapeOK bool) {
 	if v, present := exec.Field("expires_at"); present {
 		if v.Kind != cbor.KindUint {
-			return 0, false, false, false
+			return 0, false, false
 		}
 		expiresAt, hasExpiry = v.Uint, true
 	}
-	if v, present := exec.Field("once"); present {
-		if v.Kind != cbor.KindBool {
-			return 0, false, false, false
-		}
-		once = v.Bool
-	}
-	return expiresAt, hasExpiry, once, true
+	return expiresAt, hasExpiry, true
 }
 
 // SeedBenchListing binds k small entities under /<peer>/bench/ (SPIKE plain §6.2): the

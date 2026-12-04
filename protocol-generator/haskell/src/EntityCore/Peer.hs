@@ -41,6 +41,7 @@ module EntityCore.Peer
   , DialTarget (..)
   , recordConnection
   , isAuthenticate
+  , isConnectUri
     -- * §4.10 (e)–(h) admission
   , Admission
   , admitHandshake
@@ -82,6 +83,7 @@ import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
+import Data.List (genericDrop, genericTake, sortOn)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -855,8 +857,15 @@ connectHandler p conn exec included = do
           -- implementations MUST NOT wrap a named-type value as an entity envelope). An
           -- envelope has no `token` member, so it is not of its declared type (§4.7 step 4).
           mgrant = case field auth "grant" of
+            -- -41-A Z-h / CSF-14: nothing at authenticate resolves `token`, so a
+            -- `system/hash` that decodes is of its type, and `ZERO_HASH` (Z1) or a
+            -- hash naming nothing establishes; the grant then confers nothing. Only one
+            -- that does not decode (`h''`, Z-i) or has a wrong width under a format this
+            -- peer runs is not of its declared type. BEFORE (until 2026-12-01):
+            -- 'Cap.wellFormedHash', which refused the zero hash with 400.
             Just v@(VMap _) | Just t <- bytesField (makeEntity "system/capability/grant" v) "token"
-                            , Cap.wellFormedHash t -> Just (makeEntity "system/capability/grant" v)
+                            , Cap.classifyHash t `notElem` [Cap.HashMalformed, Cap.HashWrongWidth]
+                            -> Just (makeEntity "system/capability/grant" v)
             _ -> Nothing
       -- (4) STRUCTURE — §3.8's declaration is the membership: every member not
       -- declared optional present and of its type, every optional one of its type
@@ -938,10 +947,10 @@ connectHandler p conn exec included = do
 --   @renew@ as the carrier's own session operation (the seam collapse §4.2a's
 --   partition exists to prevent); verifying them breaks pre-establishment
 --   @authenticate@.
--- * __D-7__ (F129): @once: true@ — a connect operation has no @author@, so §4.2b
---   item 1 refuses it — is refused HERE, in §4.7's order: an unimplemented connect
---   operation is 501 first (step 2), a second @authenticate@ 409 (step 3), and
---   @renew@ 400 (this step). (@once: 5@ is member types, step 1a.)
+--
+-- 0.8.3.40 (@once@ leaves the core): D-7's refusal of @once: true@ here is
+-- withdrawn. @once@ is an unknown member and is ignored (§2.10), so a @renew@
+-- carrying it is served. BEFORE (until 2026-12-01): @once: true@ was 400 at this step.
 connectStructureRefusal :: Entity -> Maybe Outcome
 connectStructureRefusal exec
   -- Amendment DRAFT 3, D-13 (F155 a), with D-6: each of the four binds a request
@@ -950,8 +959,6 @@ connectStructureRefusal exec
   -- expires_at on renew was ignored (200).
   | any (\k -> isJust (field exec k)) ["author", "capability", "audience", "expires_at"] =
       Just (errMsg 400 "invalid_request" "connect: a connect EXECUTE carries none of author, capability, audience and expires_at (section 4.2a)")
-  | field exec "once" == Just (VBool True) =
-      Just (errMsg 400 "invalid_request" "connect: once on an EXECUTE with no author (section 4.2b item 1)")
   | otherwise = Nothing
 
 -- | The grant this peer delivers to an identity (§4.4: floor ∪ its policy entry for
@@ -970,6 +977,8 @@ connectStructureRefusal exec
 -- rule. A marker that does not land fails the mint (§5.1: 500 storage_error, 507
 -- storage_full), and the new token is not delivered.
 -- BEFORE (until 2026-11-27): the replaced token stayed live until it expired.
+-- B1 (0.8.3.41): the revocation is keyed on the RECORD, and record and revocation are one
+-- step: a marker that does not land unbinds the fresh record (below).
 mintGrantFor :: Peer -> Entity -> Text -> IO (Either Outcome (Entity, Entity))
 mintGrantFor p remotePeer remotePid = modifyMVar (peerHandshakeLive p) $ \live -> do
   t <- nowMs
@@ -979,7 +988,17 @@ mintGrantFor p remotePeer remotePid = modifyMVar (peerHandshakeLive p) $ \live -
   let key = entHash remotePeer
   replaced <- case (recorded, Map.lookup key live) of
     (Left o, _) -> pure (Left o)
-    (Right (), Just prev) | entHash prev /= entHash token -> revokeReplaced t prev
+    (Right (), Just prev) | entHash prev /= entHash token -> revokeReplaced t prev >>= \case
+      -- B1 (0.8.3.41 §4.2): recording the fresh token and revoking the one it replaces
+      -- are ONE step, both or neither. A marker that does not land unbinds the fresh
+      -- record, so no recorded, undelivered token stays live beside the one it should
+      -- have replaced. Dropping a record only narrows (the sweep does the same), so a
+      -- failed unbind leaves the refusal standing. BEFORE (until 2026-12-01): the fresh
+      -- record was left bound.
+      Left o -> do
+        _ <- Store.tryUnbindIfBound (peerStore p) (Cap.issuedRecordPath (peerLocal p) (entHash token))
+        pure (Left o)
+      Right () -> pure (Right ())
     (Right (), _) -> pure (Right ())
   pure $ case replaced of
     Left o -> (live, Left o)
@@ -1140,9 +1159,10 @@ verifyResponderFrame chan binding dialed env = do
       optArr k = maybe True (const (textArr k)) (field root k)
   req "hello protocols absent or not a text array" (textArr "protocols")
   req "hello timestamp absent or not a uint" (isJust (uintField root "timestamp"))
-  -- (once_max_ms joined the optional members at 0.8.3.27, §3.8 / §4.2b item 7)
+  -- 0.8.3.40: `once_max_ms` is no longer a hello member (`once` left the core), so it
+  -- is an unknown member and is not typed here. It was, from 0.8.3.27 until 2026-12-01.
   let optUInt k = maybe True (\case VUInt _ -> True; _ -> False) (field root k)
-  req "hello optional member not of its type" (optArr "hash_formats" && optArr "key_types" && optUInt "skew_ms" && optUInt "once_max_ms")
+  req "hello optional member not of its type" (optArr "hash_formats" && optArr "key_types" && optUInt "skew_ms")
   Right (Remote ppid (entHash peer) peer)
 
 -- | The initiator's @authenticate@ (§4.6): no @author@, no @capability@; params
@@ -1383,7 +1403,22 @@ buildListing p ctx path =
     Right entries0 -> buildListingFrom p ctx path entries0
 
 buildListingFrom :: Peer -> DispatchCtx -> Text -> [(Text, Maybe ByteString, Bool)] -> IO Outcome
-buildListingFrom p ctx path entries0 = do
+buildListingFrom p ctx path entries0 =
+  -- §6.3 `limit` / `offset` (primitive/uint, optional): entries ordered by segment,
+  -- `offset` skipped, at most `limit` returned. -41-A Z6: `limit: 0` is a value and
+  -- returns no entries; absent is the default (all). Not a uint → 400 invalid_params.
+  -- BEFORE (until 2026-12-01): both were never read, so `limit: 0` listed everything.
+  let prm = entityField (dcExec ctx) "params"
+      uintParam k = case prm >>= (`field` k) of
+        Nothing -> Right Nothing
+        Just (VUInt n) -> Right (Just n)
+        Just _ -> Left k
+   in case (,) <$> uintParam "limit" <*> uintParam "offset" of
+        Left k -> pure (errMsg 400 "invalid_params" ("get: " <> k <> " is not an unsigned integer"))
+        Right (mLimit, mOffset) -> buildPage p ctx path entries0 mLimit (fromMaybe 0 mOffset)
+
+buildPage :: Peer -> DispatchCtx -> Text -> [(Text, Maybe ByteString, Bool)] -> Maybe Word64 -> Word64 -> IO Outcome
+buildPage p ctx path entries0 mLimit offset = do
   entries1 <-
     filterM
       ( \(_, mh, hasChildren) -> case mh of
@@ -1391,7 +1426,9 @@ buildListingFrom p ctx path entries0 = do
           _ -> pure True
       )
       entries0
-  let entries = filter (\(seg, _, _) -> entryVisible p ctx path seg) entries1
+  let visible = sortOn (\(seg, _, _) -> seg) (filter (\(seg, _, _) -> entryVisible p ctx path seg) entries1)
+      paged = genericDrop offset visible
+      entries = maybe paged (`genericTake` paged) mLimit
       entryMap =
         map
           ( \(seg, mh, hasChildren) ->
@@ -1415,8 +1452,11 @@ buildListingFrom p ctx path entries0 = do
           ( VMap
               [ (VText "path", VText path)
               , (VText "entries", VMap entryMap)
-              , (VText "count", VUInt (fromIntegral (length entries)))
-              , (VText "offset", VUInt 0)
+              -- §3.9 `count`: "Total entries under prefix (in-scope filtered)" — the visible
+      -- total, not the page. (Until 2026-12-01, the first day this peer paged, it
+      -- was the page size.)
+      , (VText "count", VUInt (fromIntegral (length visible)))
+              , (VText "offset", VUInt offset)
               ]
           )
       )
@@ -1424,6 +1464,9 @@ buildListingFrom p ctx path entries0 = do
 filterM :: Monad m => (a -> m Bool) -> [a] -> m [a]
 filterM _ [] = pure []
 filterM f (x : xs) = do b <- f x; rest <- filterM f xs; pure (if b then x : rest else rest)
+
+-- | -41-A Z2: what a present @expected_hash@ asks of a put.
+data PutCondition = Unconditional | CreateOnly | Replace ByteString
 
 -- | §6.3's @put@ admission ladder (normative, 0.8.2.11).
 --
@@ -1462,6 +1505,11 @@ admitPut v = do
     Just (VBytes b) -> Right b
     _ -> refuse "invalid_request" "put: entity.content_hash absent or not a byte string"
   (code, rest) <- case varintDecode carried of
+    -- -41-C G9: a hash that does not decode (a truncated varint, or the format byte
+    -- alone with no digest, `h'02'` included) is malformed whatever its code, and
+    -- malformed wins over the format test. BEFORE (until 2026-12-01): `h'02'`
+    -- reached the format test and answered unsupported_content_hash_format.
+    Right (_, r) | BS.null r -> refuse "invalid_request" "put: entity.content_hash has no digest"
     Right r -> Right r
     Left _ -> refuse "invalid_request" "put: entity.content_hash is not a well-formed system/hash"
   digestLen <- case hashDigestLen code of
@@ -1581,14 +1629,23 @@ treeGet p ctx = do
           if not (pathPermitted p ctx "get" path)
             then pure (errMsg 403 "capability_denied" path)
             else do
-              me <- Store.getAt (peerStore p) path
-              case me of
-                Just e ->
-                  let mode = entityField (dcExec ctx) "params" >>= (`textField` "mode")
-                   in if mode == Just "hash"
-                        then pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
-                        else pure (ok e)
-                Nothing -> pure (errMsg 404 "not_found" path)
+              -- §6.3 `mode`: "entity" (default) | "hash". -41-A Z6: a present value
+              -- is never the absent default, and one outside that set (`""`
+              -- included, or not text) is `400 invalid_params` (§5.2: params.data is
+              -- the handler's to judge). BEFORE (until 2026-12-01): anything but
+              -- "hash" read as the default.
+              case entityField (dcExec ctx) "params" >>= (`field` "mode") of
+                Just m | m `notElem` [VText "entity", VText "hash"] ->
+                  pure (errMsg 400 "invalid_params" "get: mode is \"entity\" or \"hash\"")
+                mode -> do
+                  me <- Store.getAt (peerStore p) path
+                  case me of
+                    Just e
+                      -- R28 (-41-B DRAFT 9): a `system/hash` whose data IS the
+                      -- byte string, never a map carrying it.
+                      | mode == Just (VText "hash") -> pure (ok (makeEntity "system/hash" (VBytes (entHash e))))
+                      | otherwise -> pure (ok e)
+                    Nothing -> pure (errMsg 404 "not_found" path)
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
 
 -- | §6.8 ROW 1 at a tree access: §6.3's @check_caller_path@ (0.8.3.1; ceiling
@@ -1636,7 +1693,7 @@ treePut p ctx = do
             -- round the revocation and withdrawal sets refused every caller 403.)
             else do
               let params = entityField exec "params"
-                  expected = params >>= (`bytesField` "expected_hash")
+                  expected = params >>= (`field` "expected_hash")
                   -- §6.3: "When `entity` is absent or null: removes the binding at
                   -- the path." Nothing = a removal; Just raw = a write.
                   write = case params >>= (`field` "entity") of
@@ -1652,13 +1709,14 @@ treePut p ctx = do
               -- so a tampered entity with a stale expected_hash answered 409 (F200).
               case traverse admitPut write of
                 Left refusal -> pure refusal
-                Right admitted -> do
+                Right admitted -> case expectedCondition expected of
+                 Left refusal -> pure refusal
+                 Right cond -> do
                   current <- Store.hashAt (peerStore p) path
-                  let zero33 = BS.replicate 33 0
-                      casOk = case expected of
-                        Nothing -> True
-                        Just h | h == zero33 -> current == Nothing
-                        Just h -> current == Just h
+                  let casOk = case cond of
+                        Unconditional -> True
+                        CreateOnly -> current == Nothing
+                        Replace h -> current == Just h
                   if not casOk
                     then pure (errMsg 409 "hash_mismatch" path)
                     else case admitted of
@@ -1675,6 +1733,25 @@ treePut p ctx = do
                       Just e -> bindPut path e
     _ -> pure (errMsg 400 "ambiguous_resource" "tree: more than one effective target")
   where
+    -- -41-A Z2 (§3.9 as amended): the key's PRESENCE decides whether the put is
+    -- conditional. Absent: unconditional. `ZERO_HASH` (Z1, by value) or null (Z3: a
+    -- field whose definition says what null means): CAS-create. Any other value that
+    -- decodes as a well-formed `system/hash`: replace. One that does not decode, has
+    -- a wrong width, or is not bytes: `400 invalid_params`; one under a format this
+    -- peer does not run: `400 unsupported_content_hash_format` (malformed wins).
+    -- Judged after the path check and admission, before the binding test.
+    -- BEFORE (until 2026-12-01): read with bytesField, so a present null or a
+    -- non-bytes value was the ABSENT case, an unconditional overwrite (the lost
+    -- update -41-A closes), and h'' / h'00' were read as non-zero hashes (409).
+    expectedCondition = \case
+      Nothing -> Right Unconditional
+      Just VNull -> Right CreateOnly
+      Just (VBytes h) -> case Cap.classifyHash h of
+        Cap.HashZero -> Right CreateOnly
+        Cap.HashOk -> Right (Replace h)
+        Cap.HashUnrun -> Left (errMsg 400 "unsupported_content_hash_format" "put: expected_hash names a format this peer does not run")
+        _ -> Left (errMsg 400 "invalid_params" "put: expected_hash is not a well-formed system/hash")
+      Just _ -> Left (errMsg 400 "invalid_params" "put: expected_hash is not a system/hash")
     -- Post-0.8.3.30 C DRAFT 2 §2 items 1, 3, 6: a put under system/signature/ is an
     -- ORDINARY write, governed by the caller's capability (checked above) like any
     -- other path — "a peer decides what its own tree holds, and a write by another
@@ -2087,7 +2164,8 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                   Left Store.FaultFull -> pure (errMsg 507 "storage_full" "revoke: the marker could not be written")
                   Left Store.FaultError -> pure (errMsg 500 "storage_error" "revoke: the marker could not be written")
                   Right _ -> pure (ok emptyParams)
-    "configure" -> case params >>= (`textField` "peer_pattern") of
+    "configure" -> let coversPolicyEntry pp = maybe False (\c -> Cap.checkPathPermissionIn (peerLocal p) frame "configure" ("/" <> peerLocal p <> "/system/capability/policy/" <> pp) c "system/capability") callerCap
+     in case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
       Just pp -> case policyPatternRefusal pp of
               Just o -> pure o
@@ -2105,6 +2183,14 @@ capabilityHandler p resolve frame ownGrant exec included callerCap = do
                   -- covered by anything (landed CAP-2: the withdrawal form).
                   -- Each side in its own frame (§5.5a surface 4, 0.8.3.32): the entry
                   -- in this peer's, the presented capability in its granter's.
+                  -- -41-C F2 (DRAFT 3, a new MUST): `configure` is authorized on the
+                  -- path it writes, policy/{peer_pattern} AS WRITTEN once
+                  -- classification has decided its form, whatever `resource` names:
+                  -- the predicate `revoke` uses for its marker. After classification's
+                  -- 400s (the caller's own bytes), before scope_exceeds_authority.
+                  -- BEFORE (until 2026-12-01): only the operation was checked, so a
+                  -- grant for one entry could write any peer's, `default` included.
+                  | not (coversPolicyEntry pp) -> pure (errMsg 403 "capability_denied" "configure: the capability does not cover the policy entry it writes")
                   | not (coveredByCaller p (boundFrameOf p resolve callerCap) callerCap (reqGrantsOf params)) -> pure (errOc 403 "scope_exceeds_authority")
                 Just prm -> do
                  t <- nowMs
@@ -2505,6 +2591,13 @@ registerHandler p resolve ownGrant included callerCap exec = case registerPatter
     Just req
       | entType req /= "system/handler/register-request" ->
           pure (errMsg 400 "unexpected_params" ("register expects register-request, got " <> entType req))
+      -- -41-C F4 (§3.12, *Resource carries the install path*): the pattern is the
+      -- resource's, and a PRESENT `manifest.pattern` that differs from it, by byte
+      -- inequality (DRAFT 2), is `400 manifest_pattern_mismatch`, nothing installed.
+      -- BEFORE (until 2026-12-01): a differing manifest.pattern was ignored.
+      | Just mp <- field req "manifest" >>= (`mapGet` "pattern")
+      , mp /= VText pattern ->
+          pure (errMsg 400 "manifest_pattern_mismatch" "register: manifest.pattern differs from the resource's pattern")
       | otherwise -> do
           let manifest = fromMaybe (VMap []) (field req "manifest")
               name = case mapGet manifest "name" of Just (VText s) -> s; _ -> pattern
@@ -3038,8 +3131,8 @@ serveBound p pattern = do
 -- @permission_denied@. "@parent@ here is not a §5.5 chain link: no linkage is
 -- checked across it" — the grant's granter is the local peer and its parent's
 -- grantee is the caller.
-validateOwnGrant :: Peer -> Word64 -> Resolver -> (ByteString -> Bool) -> Text -> IO (Either Text Entity)
-validateOwnGrant p now resolve revoked pattern = do
+validateOwnGrant :: Peer -> Word64 -> (ByteString -> Bool) -> Text -> IO (Either Text Entity)
+validateOwnGrant p now revoked pattern = do
   let local = idIdentityHash (peerIdentity p)
   mg <- Store.getAt (peerStore p) (grantPathFor (peerLocal p) pattern)
   case mg of
@@ -3056,14 +3149,26 @@ validateOwnGrant p now resolve revoked pattern = do
           -- this peer did not sign.
           let sigOk = signatureAtPointer (entHash g) (idPeerEntity (peerIdentity p)) msig
               valid e = Cap.validityAt now e == Cap.Valid
-              -- rule 3: minted_under (B C-10) resolves, is valid now, and is_revoked
-              -- holds over neither the grant nor that token's chain. An unresolvable
-              -- one fails.
+          -- -41-C F9 (§6.8 item 5, DRAFT 5): provenance. A grant carrying minted_under
+          -- is checked against the chain the minting peer KEPT (-41-B G7: stored
+          -- authority is verified from what was persisted, never from a request's
+          -- included): still held, every link valid now and unrevoked, and the root's
+          -- issuance record present. Its signatures were verified when persisted.
+          -- BEFORE (until 2026-12-01): only the minted_under token's own validity, and
+          -- resolved through the request's view (included ∪ store), with no record read.
+          stored <- Store.snapshotContentFn (peerStore p)
+          treeRead <- Store.snapshotTreeRead (peerStore p)
+          let recordHeld h = either (const False) (== Just h) (treeRead (Cap.issuedRecordPath (peerLocal p) h))
               parentOk = case bytesField g "minted_under" of
                 Nothing -> True
-                Just ph -> case resolve ph of
+                Just ph -> case stored ph >>= either (const Nothing) Just . Cap.collectChain stored of
                   Nothing -> False
-                  Just par -> valid par && not (Cap.isRevoked revoked resolve g) && not (Cap.isRevoked revoked resolve par)
+                  Just chain@(token : _) ->
+                    all valid chain
+                      && not (Cap.isRevoked revoked stored g)
+                      && not (Cap.isRevoked revoked stored token)
+                      && recordHeld (entHash (foldl (\_ l -> l) token chain))
+                  Just [] -> False
           pure $
             if sigOk && valid g && parentOk
               then Right g
@@ -3078,9 +3183,8 @@ validateOwnGrant p now resolve revoked pattern = do
 -- an explicit clock — B4's rows drive the expiry arm through it.
 ownGrantVerdict :: Peer -> Word64 -> Text -> IO (Either Text Entity)
 ownGrantVerdict p now pattern = do
-  resolve <- Store.snapshotContentFn (peerStore p)
   tree <- Store.snapshotTreeMember (peerStore p)
-  validateOwnGrant p now resolve (tree . Cap.revocationMarkerPath (peerLocal p)) pattern
+  validateOwnGrant p now (tree . Cap.revocationMarkerPath (peerLocal p)) pattern
 
 -- ── dispatch chain (§6.5) ──────────────────────────────────────────────────────
 
@@ -3208,17 +3312,14 @@ dispatch p conn env = do
                 author = bytesField exec "author"
             mremote <- readIORef (connRemote conn)
             chanK <- readIORef (connChannel conn)
-            -- §3.2, §4.2a, §4.2b (0.8.3.27): `expires_at` and `once`.
-            -- A request is CARRIED when its author is not the session's peer, or
+            -- §3.2, §4.2a: `expires_at`. (`once` left the core at 0.8.3.40: it is an
+            -- unknown member, ignored, §2.10.) A request is CARRIED when its author is not the session's peer, or
             -- when it is authored at all on a binding that is not secure (`plain`):
             -- the channel cannot protect it, so it protects itself.
-            let onceF = field exec "once"
-                onceSet = onceF == Just (VBool True)
-                expF = field exec "expires_at"
+            let expF = field exec "expires_at"
                 expAt = uintField exec "expires_at"
                 carried = isJust author && (author /= (remoteIdentity <$> mremote) || not (chanSecure chanK))
                 expired = maybe False (\e -> t >= e + Cap.skewS) expAt
-                isBoolV v = case v of VBool _ -> True; _ -> False
             if isNothing mAddrPath
               then pure (errMsg 400 "invalid_path" uri)
               else if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
@@ -3231,15 +3332,11 @@ dispatch p conn env = do
               -- session be valid at any peer (the fail-closed reading).
               else if (isJust author || isJust (field exec "audience")) && textField exec "audience" /= Just (peerLocal p)
               then pure (errMsg 400 "invalid_request" "audience is not this peer")
-              -- Spike §4 step 1, the structural refusals: a mistyped `once` or
-              -- `expires_at`; `once` with no author (it has no key, O-7) or no
-              -- expiry; a carried request with no expiry.
-              else if maybe False (not . isBoolV) onceF || (isJust expF && isNothing expAt)
-              then pure (errMsg 400 "invalid_request" "once / expires_at of the wrong type")
-              else if onceSet && isNothing author
-              then pure (errMsg 400 "invalid_request" "once on an EXECUTE with no author")
-              else if onceSet && isNothing expAt
-              then pure (errMsg 400 "invalid_request" "once with no expires_at")
+              -- Spike §4 step 1, the structural refusals: a mistyped `expires_at`; a
+              -- carried request with no expiry. (0.8.3.40 removed `once`'s three: a
+              -- mistyped `once`, and `once` with no author or no expiry.)
+              else if isJust expF && isNothing expAt
+              then pure (errMsg 400 "invalid_request" "expires_at of the wrong type")
               else if carried && isNothing expAt
               then pure (errMsg 400 "invalid_request" "a carried request carries expires_at")
               -- A non-connect EXECUTE with NO `author` is 401 authentication_failed
@@ -3341,20 +3438,14 @@ dispatch p conn env = do
                                     -- entity-native: "a missing grant is never passed over"
                                     -- (§9.1). A request failing both the grant and the body is
                                     -- permission_denied, never 501.
-                                    _ -> validateOwnGrant p t resolve revoked pattern >>= \case
+                                    _ -> validateOwnGrant p t revoked pattern >>= \case
                                      Left code -> pure (errOc 403 code)
                                      Right ownGrant -> operationRefusal p pattern exec >>= \case
                                       -- §5.2's order: operation-existence, the last
-                                      -- refusal before the `once` step (0.8.3.27).
+                                      -- refusal before the handler. (0.8.3.40 removed
+                                      -- the `once` step that followed it: a request
+                                      -- carrying `once` is served as if it were absent.)
                                       Just refusal -> pure refusal
-                                      -- §4.2b item 3, the `once` step, LAST before the
-                                      -- body: this peer does not offer `once` (it
-                                      -- declares no once_max_ms), so item 2 refuses
-                                      -- it, and nothing is recorded. After
-                                      -- operation-existence since the fold: a `once`
-                                      -- request naming an operation the handler does
-                                      -- not implement is 501 unsupported_operation.
-                                      Nothing | onceSet -> pure (errOc 501 "once_unsupported")
                                       Nothing -> case stripLocal p pattern of
                                       -- §6.3 needs the OWNING handler's pattern and the
                                       -- caller's capability; both were just computed here,
@@ -3378,7 +3469,11 @@ dispatch p conn env = do
                                        "system/validate/dispatch-outbound" ->
                                          dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
                                        _ -> entityNativeDispatch p pattern
-                case verifyRequest ctx resolve env of
+                -- -41-B G7: the chain is verified from what the request carries;
+                -- 'verifyRequest' reads no store for it (its markers and records excepted).
+                case verifyRequest ctx env of
+                  -- -41-B G4: an address under a format this peer does not run, named.
+                  ReqUnsupportedFormat -> pure (errOc 400 "unsupported_content_hash_format")
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
                   -- Spike §4 step 3: the author's deadline, after the signature
                   -- and before the capability check (§5.5's predicate: expired at

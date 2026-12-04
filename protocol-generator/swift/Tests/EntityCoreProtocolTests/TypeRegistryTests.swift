@@ -116,8 +116,11 @@ final class TypeRegistryTests: XCTestCase {
     /// ignored (MUST-ignore). Both digests below are the candidate oracle's renders (its
     /// type_system_protocol_execute{,_response}_match `local:` digests, which WARNed on the extra
     /// field). BEFORE: 43e08459… and 10774ace….
+    ///
+    /// 0.8.3.40 (`once` leaves the core): EXECUTE loses `once`; the digest is the oracle's own
+    /// render at go 934d066e (type_system_protocol_execute_match). BEFORE: 0168a521….
     static let carriedRenders: [String: String] = [
-        "system/protocol/execute": "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
+        "system/protocol/execute": "002dedb60f351934055a460a9983f262ab6e53036bd45196b683d4a77775f7a3",
         // arch -27-a §3.2 (2026-11-27): + `budget_consumed` (primitive/uint, optional, core §3.3),
         // the oracle's render of the spec's block; without it, 5dc73695…15c2.
         "system/protocol/execute/response": "defe1d0dc4513a61c6d23e8a42bdcfb73cadda556a4613d10adac1f864fd7a3c",
@@ -130,7 +133,8 @@ final class TypeRegistryTests: XCTestCase {
                 Dictionary(uniqueKeysWithValues: $0.fields.map { ($0.0, $0.1.optional) }) }
         }
         let x = try XCTUnwrap(fields("system/protocol/execute"))
-        XCTAssertEqual(x["expires_at"], true); XCTAssertEqual(x["once"], true)
+        XCTAssertEqual(x["expires_at"], true)
+        XCTAssertNil(x["once"], "0.8.3.40: `once` is not an EXECUTE member")
         XCTAssertEqual(x["audience"], true, "K-29-1 AL-7: audience declared, optional")
         XCTAssertEqual(try XCTUnwrap(fields("system/protocol/execute/response"))["request"], true)
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
@@ -145,9 +149,12 @@ final class TypeRegistryTests: XCTestCase {
     /// (go 8dab8b9). BEFORE: c3b51a03… / 71cc75da…, each a census WARN. K-30 reconciliation
     /// (R-1): session-proof's `channel` and `declarations` REQUIRED, as §3.8 declares and go's
     /// type_registry_test.go pins (was 251c1e50…4335, both optional).
+    /// 0.8.3.40 (`once` leaves the core): `hello` and `authenticate` lose `once_max_ms`, and both
+    /// digests return to their pre-AL-7 values, each the oracle's own render at go 934d066e.
+    /// BEFORE (AL-7 until 2026-12-01): 5fc0a6a1… / 83872d91….
     static let connectRenders: [String: String] = [
-        "system/protocol/connect/authenticate": "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
-        "system/protocol/connect/hello": "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
+        "system/protocol/connect/authenticate": "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
+        "system/protocol/connect/hello": "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
         "system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
     ]
 
@@ -183,9 +190,9 @@ final class TypeRegistryTests: XCTestCase {
             TypeRegistry.allTypes.first(where: { $0.name == n }).map { Set($0.fields.map { $0.0 }) }
         }
         XCTAssertEqual(fields("system/protocol/connect/hello"),
-                       ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms", "once_max_ms"])
+                       ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"])
         XCTAssertEqual(fields("system/protocol/connect/authenticate"),
-                       ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant", "once_max_ms"])
+                       ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"])
         XCTAssertEqual(fields("system/protocol/connect/session-proof"), ["role", "peer_id", "channel", "declarations", "binding"])
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
         for (n, d) in Self.connectRenders {

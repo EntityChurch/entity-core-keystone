@@ -1032,6 +1032,17 @@ let resolve included store h =
   | Some e -> Some e
   | None -> Store.get_by_hash store h
 
+(* -41-B G7 (DRAFT 5/6): a REQUEST's chain -- its links, the system/peer of every granter,
+   signer and grantee, and the signatures over its links -- is read from what the request
+   CARRIES and from nowhere else. §6.5: "A capability that is not carried and is named only
+   by hash is not presented"; §6.8: that the content store holds it "admits it for no one".
+   [resolve] (included, then the store) stays for authority this peer persisted and
+   re-checks on its own behalf (§6.8 row 2), which hands the verifier what it persisted. *)
+let resolve_carried (included : (string * Model.entity) list) (h : string) : Model.entity option =
+  List.find_map (fun (k, e) -> if String.equal k h then Some e else None) included
+
+let resolver ~carried included store = if carried then resolve_carried included else resolve included store
+
 (* link_granter_peer (§5.5a) — the per-link canonicalization frame for a chain
    link's resource patterns is its granter's peer_id.
      - single-sig granter (a system/hash) → derive peer_id from the resolved
@@ -1272,27 +1283,11 @@ let collect_chain (cap : Model.entity) ~resolve_fn : (Model.entity list, string)
   in
   go cap 0 []
 
-(* §4.10(b) structural-bound pre-check: true if the authority chain rooted at
-   [capability] exceeds the max depth (64). Walks parent pointers without verifying
-   signatures — depth is a purely structural property, gated BEFORE the per-link
-   authz walk so an over-deep chain is reported as 400 chain_depth_exceeded
-   (structural excess), distinct from a 403 capability_denied authz failure (arch
-   ruling, v7.75 §4.10(b)). An unreachable parent is NOT a depth problem — it
-   returns false here and is left for [verify_capability_chain] to deny (403). *)
-let chain_exceeds_depth ~store (capability : Model.entity)
-    (included : (string * Model.entity) list) : bool =
-  let resolve_fn = resolve included store in
-  let rec go current depth =
-    if depth > 64 then true
-    else
-      match Model.bytes_field current "parent" with
-      | None -> false                          (* root reached within bound *)
-      | Some ph ->
-          (match resolve_fn ph with
-           | Some parent -> go parent (depth + 1)
-           | None -> false)                    (* unreachable — not a depth problem *)
-  in
-  go capability 0
+(* (§4.10(b)'s depth pre-check, [chain_exceeds_depth], walked the request's view --
+   included, then the store -- AHEAD of the leaf's grantee. It is gone: depth is one outcome
+   of [collect_carried], the one collection over what the request carries, after the leaf
+   tests (-41-B G7, -41-C G11). It disclosed whether the store held a chain 64 or more deep
+   under any hash a caller named (G7-b).) *)
 
 (* ── §3.6 M3 multi-signature granter ───────────────────────────────────────
    The capability `granter` field is a union (§3.6): a single system/hash
@@ -1449,6 +1444,30 @@ let well_formed_hash (h : string) : bool =
       | Some d -> String.length h = n + d && not (String.for_all (fun c -> c = '\000') h)
       | None -> false)
 
+(* -41-A Z1: ZERO_HASH, the 33 bytes 0x00 || 0x00x32. Recognized BY VALUE, before any
+   format test; no other byte string is the zero hash. *)
+let zero_hash = String.make 33 '\000'
+
+(* How a system/hash reads at a site that resolves or judges it (§1.2, §4.11; -41-A Z1,
+   -41-B G4, -41-C G9/G10), in this order: the zero hash first (by value); then whether it
+   DECODES at all -- a format varint that is not truncated or non-minimal, and a non-empty
+   digest (malformed wins, §4.11); then whether its format is one this peer RUNS (0x00
+   only, as [Model.hash_form] at the receive boundary); then whether the digest has that
+   format's width. *)
+type hash_class = H_zero | H_malformed | H_unrun | H_wrong_width | H_ok
+
+let classify_hash (h : string) : hash_class =
+  if String.equal h zero_hash then H_zero
+  else
+    match Varint.decode h 0 with
+    | exception _ -> H_malformed
+    | _, n when String.length h - n = 0 -> H_malformed
+    | code, _ when code <> 0 -> H_unrun
+    | _, n when String.length h - n <> 32 -> H_wrong_width
+    | _ -> H_ok
+
+let unrun_format (h : string) : bool = classify_hash h = H_unrun
+
 (* verify_capability_chain (§5.5). Single-sig root roots at the local peer; a
    §3.6 M3 multi-sig root (root-only) passes k-of-n quorum via
    [verify_multisig_root]. Raises Unresolvable_grantee for the §5.5 401 carve-out.
@@ -1462,7 +1481,7 @@ let well_formed_hash (h : string) : bool =
    A MULTI-SIGNATURE ROOT IS ONLY EVER VALID LOCALLY (§1.4, 0.8.2.19; landed M6: the
    local peer is a signer and has signed). When
    [root_peer <> local_peer] the quorum arm is REFUSED outright. *)
-let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
+let chain_verdict ?root_peer ?(carried = false) ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : chain_verdict =
   let root_peer = Option.value ~default:local_peer root_peer in
   (* A foreign root is reached only from §1.4's sender ([target_minted_presented]): there
@@ -1472,7 +1491,7 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
      authority); the one clock read that returned a structural deny was §5.7's `now + S`
      bound on child_ttl. *)
   let as_sender = not (String.equal root_peer local_peer) in
-  let resolve_fn = resolve included store in
+  let resolve_fn = resolver ~carried included store in
   let f = now_ms () in
   match collect_chain capability ~resolve_fn with
   | Error _ -> Chain_denied
@@ -1580,9 +1599,9 @@ let chain_verdict ?root_peer ~local_peer ~store (capability : Model.entity)
    PLANT (measured 2026-11-27): ask it ahead of the validity and revocation arms at the
    dispatcher -> 7 red (m1_fold39 K4b "EXPIRED root, unrecorded" and "revoked, in scope,
    unrecorded"; m1_k2's K-REV-DROP x3 and K-READ marker x2). *)
-let holds_root_record ~local_peer ~store (capability : Model.entity)
+let holds_root_record ?(carried = false) ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : bool =
-  match collect_chain capability ~resolve_fn:(resolve included store) with
+  match collect_chain capability ~resolve_fn:(resolver ~carried included store) with
   | Ok chain -> holds_issuance_record ~local_peer ~store (List.nth chain (List.length chain - 1)).Model.hash
   | Error _ -> false
 
@@ -1595,9 +1614,13 @@ let verify_capability_chain ?root_peer ~local_peer ~store (capability : Model.en
    (fail closed), and so is a cycle. Markers are the only revocation authority: no key
    state is read (S-9 is withdrawn), and there is no ancestor short-circuit or cache --
    every link is checked on every call. *)
-let is_revoked ~local_peer ~store (capability : Model.entity)
+(* -41-B G7 (DRAFT 6): for a REQUEST ([~carried:true]) it walks the links the request
+   carries -- verify_request's one collection; its marker reads ([revocation_marker_exists],
+   the peer's own facts about the chain) do not move. For authority a handler stored, what
+   was persisted ([~carried:false], the default). *)
+let is_revoked ?(carried = false) ~local_peer ~store (capability : Model.entity)
     (included : (string * Model.entity) list) : bool =
-  let resolve_fn = resolve included store in
+  let resolve_fn = resolver ~carried included store in
   let rec walk visited (current : Model.entity) =
     if List.mem current.Model.hash visited then true             (* cycle (defensive) *)
     else if revocation_marker_exists ~local_peer ~store current.Model.hash then true
@@ -1631,6 +1654,9 @@ let is_revoked ~local_peer ~store (capability : Model.entity)
 type req_verdict =
   | Req_allow | Req_authn_fail | Req_authz_deny | Req_chain_too_deep | Req_expired | Req_not_yet_valid
   | Req_request_expired
+  (* -41-B G4: an address the request path resolves is under a hash format this peer does
+     not run: 400 unsupported_content_hash_format, named. *)
+  | Req_unsupported_format
   (* BEFORE (2026-11-19 -> 11-27): [Req_revoked], -K DRAFT 2's chain-step
      capability_revoked. Gone with [Chain_revoked] (0.8.3.34 §5.2 step 4b). *)
 
@@ -1642,39 +1668,114 @@ let request_expired ~(now : int64) (expires_at : int64) : bool =
   if Int64.unsigned_compare expires_at (Int64.sub max_u skew_ms) > 0 then false
   else Int64.unsigned_compare now (Int64.add expires_at skew_ms) >= 0
 
+(* -41-B G7 / -41-C G11: a request's chain collected ONCE, from the leaf, over what the
+   request CARRIES ([resolve_carried]), the first failing link from the leaf deciding: past
+   the depth bound (a root alone is depth 0; more than 64 delegations) [`Too_deep] (400
+   chain_depth_exceeded); a `parent` under a format this peer does not run [`Unrun] (G4, 400
+   unsupported_content_hash_format); one that does not decode, has a wrong width, is
+   ZERO_HASH, or is not carried [`Unreachable] (403 capability_denied). *)
+let collect_carried (cap : Model.entity) (included : (string * Model.entity) list) =
+  let rec go current depth acc =
+    if depth > 64 then `Too_deep
+    else
+      let acc = current :: acc in
+      match Model.bytes_field current "parent" with
+      | None -> (
+          match Model.field current "parent" with
+          | None | Some Cbor.Null -> `Ok (List.rev acc)
+          | Some _ -> `Unreachable)
+      | Some ph -> (
+          match classify_hash ph with
+          | H_unrun -> `Unrun
+          | H_ok -> (
+              match resolve_carried included ph with
+              | Some parent -> go parent (depth + 1) acc
+              | None -> `Unreachable)
+          | H_zero | H_malformed | H_wrong_width -> `Unreachable)
+  in
+  go cap 0 []
+
+(* -41-B G4 at the chain step: every ADDRESS inside the collected chain that the walk
+   resolves (§1.2's definition: a hash a protocol algorithm resolves) -- each single-sig
+   `granter`, each interior `grantee` (the leaf's was tested before collection), and EVERY
+   entry of a multi-granter's `signers`, whatever count the threshold has reached (DRAFT 7:
+   §5.5's M4 loop stops early, so a test made only where a signer is looked up would answer
+   one root two ways by its place in the list). A candidate signature's `signer` is only
+   compared, never resolved, and is never tested here (§1.2 as G4 amends it). *)
+let chain_has_unrun_address (chain : Model.entity list) : bool =
+  List.exists Fun.id
+    (List.mapi
+       (fun i (l : Model.entity) ->
+         (match Model.bytes_field l "granter" with Some g -> unrun_format g | None -> false)
+         || (i > 0 && match Model.bytes_field l "grantee" with Some g -> unrun_format g | None -> false)
+         || match multi_granter_of_entity l with Some mg -> List.exists unrun_format mg.signers | None -> false)
+       chain)
+
+(* §5.2 verify_request, in the order -41-B G4 / G7 and -41-C G10 / G11 settle:
+     1. the author: under a format this peer does not run -> 400
+        unsupported_content_hash_format, named (G4: §1.2 refuses an address "at the point
+        anything resolves it", never as a miss); not carried, or no signature by it over
+        the root verifies -> 401 (D-5: ANY verifying signature by the author suffices).
+     2. the author's deadline (403 request_expired), right after the signature.
+     3. the capability: under an unrun format -> the named 400; not carried -> 403.
+     4. the leaf's `grantee`, BEFORE anything is resolved (G10, G11): absent, not decoding,
+        or ZERO_HASH (recognized by value before any format test, -41-A Z1) -> 401
+        unresolvable_grantee; under an unrun format -> the named 400; any other not
+        well-formed (a wrong width) -> 401; not the author -> 403 capability_denied.
+     5. the chain, collected ONCE over what the request carries ([collect_carried]):
+        too deep 400 chain_depth_exceeded, a parent under an unrun format the named 400,
+        unreachable 403.
+     6. every address the collection reached, format-tested ([chain_has_unrun_address]),
+        before any threshold count.
+     7. every other link test ([chain_verdict ~carried:true]); validity, revocation and the
+        issuance record are emitted after scope by the dispatcher, over the same carried
+        links (markers and records are still read from the store).
+   BEFORE (until 2026-12-01): the chain was collected through included + the content store,
+   and its depth was tested BEFORE the leaf's grantee -- so a caller's unsigned leaf with
+   `parent` = any P answered 400 chain_depth_exceeded exactly when this peer's store held a
+   chain 64 or more deep under P (G7-b), a leaf with no grantee in a too-deep chain answered
+   400 (G11 picks 401), and an address under an unrun format was read as a miss (401 / 403)
+   rather than named. PLANT P-G7 (the store-walked depth probe put back ahead of
+   [collect_carried]) -> test/m1_d41.ml "G7 ... held" red; the G11 order and G4's
+   every-signer arm are the candidate oracle's rows (the chain_collection_order and
+   chain_multisig_listed_signer checks). *)
 let verify_request ?(deadline_passed = false) ~local_peer ~store (env : Model.envelope) : req_verdict =
   let exec = env.root in
   let included = env.included in
   let author_h = Model.bytes_field exec "author" in
+  match author_h with
+  | Some a when unrun_format a -> Req_unsupported_format
+  | _ -> (
   match author_h, Option.bind author_h (fun a -> Model.included_get env a) with
   | None, _ | _, None -> Req_authn_fail
   | Some author_hash, Some author ->
-            if not (signature_verifies ~target:exec.hash ~signer_id:author_hash ~signer:author included) then Req_authn_fail
-            else if deadline_passed then Req_request_expired
-            else
-              match Option.bind (Model.bytes_field exec "capability")
-                      (fun c -> Model.included_get env c) with
-              | None -> Req_authz_deny
-              | Some capability ->
-                  if chain_exceeds_depth ~store capability included then Req_chain_too_deep
-                  else
-                    (* B5 (rev 8, kept by revision 11): the LEAF's grantee is compared with
-                       the author BY HASH before anything is resolved. A well-formed grantee
-                       that is not the author is 403 capability_denied, with no resolution
-                       attempted; an absent, zero or malformed one is 401
-                       unresolvable_grantee. (A multi-granter root's grantee is a plain hash
-                       too.) Resolution-first made the code depend on whether some other
-                       party's identity happened to be carried. *)
-                    match Model.bytes_field capability "grantee", author_h with
-                    | Some g, _ when not (well_formed_hash g) -> raise Unresolvable_grantee
-                    | None, _ -> raise Unresolvable_grantee
-                    | Some g, Some a when not (hash_equals g a) -> Req_authz_deny
-                    | _ -> (
-                        match chain_verdict ~local_peer ~store capability included with
-                        | Chain_denied -> Req_authz_deny
-                        | Chain_expired -> Req_expired
-                        | Chain_not_yet_valid -> Req_not_yet_valid
-                        | Chain_ok -> Req_allow)
+      if not (signature_verifies ~target:exec.hash ~signer_id:author_hash ~signer:author included) then Req_authn_fail
+      else if deadline_passed then Req_request_expired
+      else
+        let cap_h = Model.bytes_field exec "capability" in
+        match cap_h with
+        | Some c when unrun_format c -> Req_unsupported_format
+        | _ -> (
+        match Option.bind cap_h (fun c -> Model.included_get env c) with
+        | None -> Req_authz_deny
+        | Some capability -> (
+            match Option.map classify_hash (Model.bytes_field capability "grantee") with
+            | None | Some (H_zero | H_malformed | H_wrong_width) -> raise Unresolvable_grantee
+            | Some H_unrun -> Req_unsupported_format
+            | Some H_ok when not (Option.equal hash_equals (Model.bytes_field capability "grantee") author_h) ->
+                Req_authz_deny
+            | Some H_ok -> (
+                match collect_carried capability included with
+                | `Too_deep -> Req_chain_too_deep
+                | `Unrun -> Req_unsupported_format
+                | `Unreachable -> Req_authz_deny
+                | `Ok chain when chain_has_unrun_address chain -> Req_unsupported_format
+                | `Ok _ -> (
+                    match chain_verdict ~carried:true ~local_peer ~store capability included with
+                    | Chain_denied -> Req_authz_deny
+                    | Chain_expired -> Req_expired
+                    | Chain_not_yet_valid -> Req_not_yet_valid
+                    | Chain_ok -> Req_allow)))))
 
 (* ── §1.4 PD-2: outbound sub-dispatch authorization ───────────────────────── *)
 

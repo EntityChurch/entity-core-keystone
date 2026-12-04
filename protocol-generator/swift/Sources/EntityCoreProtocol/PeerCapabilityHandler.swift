@@ -21,6 +21,16 @@ extension Peer {
             case let .pattern(pt): pattern = pt
             case let .refused(status, code): return try errorResponse(requestID: requestID, status: status, code: code)
             }
+            // -41-C F4 (DRAFT 2/3): the pattern is the RESOURCE's (above); `manifest.pattern` is an
+            // optional descriptive copy of it (§3.7, §3.12 "MUST match"). Present and differing
+            // from the derived pattern BY BYTES → 400 manifest_pattern_mismatch, nothing installed.
+            // BEFORE (until 2026-12-01): the field was never compared (and never stored), so a
+            // manifest naming another pattern installed silently at the resource's.
+            if let mp = manifestData(params(ctx.execute))?.mapValue("pattern"), mp != .null {
+                guard let s = mp.textValue, Array(s.utf8) == Array(pattern.utf8) else {
+                    return try errorResponse(requestID: requestID, status: 400, code: "manifest_pattern_mismatch")
+                }
+            }
             // §6.2: user-installed handlers MUST NOT register at system/* paths.
             if isReservedSystemPattern(pattern) {
                 // ASCII-ONLY IN A WIRE-VISIBLE STRING (AGENTS.md, ratified on two
@@ -281,15 +291,21 @@ extension Peer {
         return e <= createdAt
     }
 
-    /// The grant scope a register request DECLARES: `requested_scope` (on the request or
-    /// its manifest), else the manifest's `internal_scope`; `nil` = declares none.
+    /// The grant scope a register request DECLARES: `requested_scope` READ FROM THE REQUEST
+    /// (§3.12: a member of `register-request`), else the manifest's `internal_scope`; `nil` =
+    /// declares none. -41-C F3 (DRAFT 3): never from the manifest, which has no such member.
+    /// BEFORE (until 2026-12-01): a `manifest.requested_scope` was read when the request had none.
     func declaredGrantScope(_ request: CBORValue?) -> [CBORValue]? {
+        if let rs = request?.mapValue("requested_scope")?.arrayValue { return rs }
+        return manifestData(request)?.mapValue("internal_scope")?.arrayValue
+    }
+
+    /// The register request's manifest as a plain map: `manifest` arrives as a map, or as an
+    /// entity wrapper `{type, data}` whose `data` is the map.
+    func manifestData(_ request: CBORValue?) -> CBORValue? {
         var manifest = request?.mapValue("manifest")
         if let m = manifest, m.mapValue("type")?.textValue != nil, let d = m.mapValue("data") { manifest = d }
-        if let rs = request?.mapValue("requested_scope")?.arrayValue ?? manifest?.mapValue("requested_scope")?.arrayValue {
-            return rs
-        }
-        return manifest?.mapValue("internal_scope")?.arrayValue
+        return manifest
     }
 
     /// The grant a CALLER's register mints (S-15): what it declares, else empty.
@@ -653,6 +669,23 @@ extension Peer {
         // Each side in its own frame (§5.5a surface 4, 0.8.3.32) — the consequence is largest
         // here: an entry admitted wider than the presented capability mints at every later
         // handshake and renew.
+        //
+        // -41-C F2 (DRAFT 3, a new MUST): `configure` is authorized ON THE PATH IT WRITES,
+        // P = `system/capability/policy/{params.peer_pattern}` as written (classification has
+        // decided its form above), whatever `EXECUTE.resource` carries — by the same path
+        // predicate `revoke` applies to its marker. DENY → 403 capability_denied, after
+        // classification's (and the entry's other) 400s and before scope_exceeds_authority. The
+        // dispatcher's check still ran; this one is not replaced by it, and the write stays under
+        // the handler's own grant. BEFORE (until 2026-12-01): only the dispatcher's check, on
+        // `resource`, so a caller authorized for one entry could write any peer's.
+        let path = "/" + localPeerID + "/system/capability/policy/" + peerPattern
+        if let cap = ctx.callerCapability {
+            guard Capability.checkPathPermission(operation: "configure", path: path, handlerPattern: "system/capability",
+                                                 grants: Capability.authorityGrants(cap), localPeerID: localPeerID,
+                                                 resourceFrame: ctx.callerFrame ?? localPeerID) else {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+            }
+        }
         let callerGrants = ctx.callerCapability.map(Capability.grants(of:)) ?? []
         if !scopeWithinCaller(g, callerGrants, presentedFrame: await presentedFrame(ctx)) {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
@@ -677,7 +710,6 @@ extension Peer {
             if let e = cap.data.uintAt("expires_at") { fields.append(("expires_at", .uint(e))) }
             if let h = cap.contentHash { fields.append(("minted_under", .bytes(h))) }  // B C-10
         }
-        let path = "/" + localPeerID + "/system/capability/policy/" + peerPattern
         guard await ownGrantPermits(ctx, paths: [path]) else {
             return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
         }

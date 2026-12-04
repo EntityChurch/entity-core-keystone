@@ -28,6 +28,16 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 612 -> 617 (2026-12-01, the release drafts -41-A DRAFT 6, -41-B DRAFT 9, -41-C DRAFT 7):
+# Release41Tests, 5 cases — the rows no oracle check drives: -C F9 (the minting chain's root record
+# re-read at dispatch), F4 (manifest_pattern_mismatch), F3 (requested_scope from the request), -B G3 (a
+# repeat is served) and G14 (the dial bound). Changed in place: AmendDraft2Tests.testZero… (Z-h/Z-i),
+# BoundedCloseTests (the 16 MiB bound is the largest ADMITTED payload).
+# RAISED 611 -> 612 (2026-12-01, core 0.8.3.40–.41): Fold0838Tests.testFold41…, 1 case — B1, a failed
+# replacement marker unbinds the fresh issuance record (plant P5 in the file header). Re-derived in
+# place, from §2.10 (`once` leaves the core): AlignK29Tests.testAL2…, AlignK30Tests.testF1…/testF2…,
+# AmendDraft2Tests.testD7…, CarriedRequestDraft7Tests.testS2…/testO1…/testO2…, and the three type
+# renders in TypeRegistryTests (authenticate c3b51a03…, hello 71cc75da…, execute 002dedb6…).
 # RAISED 598 -> 611 (2026-11-27, core 0.8.3.34–.39 + arch -27-a's four type rows): Fold0838Tests, 8
 # cases — the record is §5.2 step 4b after scope/validity/revocation, `nonce` on every runtime mint, a
 # failed marker is 500, -M's patterns_overlap, -P's revoke-on-replace and its failed marker; Fold0839Tests,
@@ -358,6 +368,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # PeerScopeTests 12 (R-g), BindingTests 7 (R-i), TagAndOrderTests 5 (R-k 3, R-l 2),
 # BoundedCloseTests 2 (R-j), DeadlineTests 8 (R-h). As above, no oracle check gates any of
 # them; each names the plant that reddens it.
+# RAISED 617 -> 618 (2026-12-01): Release41Tests.testG14TheConnectSpendsTheSameBound, -41-B G14
+# DRAFT 10's one bound over the connect and the exchange. Plant: the watchdog given a full bound
+# of its own after the connect -> 1.80 s against a 1 s bound, red.
 # RAISED 130 -> 131 (2026-10-01): HashFormatTests.testRootWithWrongDigestIsHashMismatch, the row the
 # coordinator added when a plant on admitReceived's digest comparison survived.
 # RAISED 80 -> 130 (2026-10-01) with the 0.8.3.13 sweep's first five rules, 50 cases:
@@ -370,7 +383,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-611}"
+FLOOR="${SWIFT_TEST_FLOOR:-618}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

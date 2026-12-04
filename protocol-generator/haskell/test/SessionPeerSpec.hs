@@ -220,7 +220,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
     -- Since the fold the proof covers the hello (declarations), so a hello altered
     -- under an unchanged proof fails on K-2 whatever its members are — which masks
     -- the member checks above. These rows RE-SIGN the proof over the altered hello,
-    -- so only the member check can refuse. PLANT: drop once_max_ms from (8)'s
+    -- so only the member check can refuse. PLANT: drop skew_ms from (8)'s
     -- optional members -> (V9).
     it "(V8′) the same, with the proof re-signed over the altered hello: still refused by (8)" $ do
       h <- newH False
@@ -230,7 +230,10 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
              in resignProof h (setK "declarations" (VBytes (entHash hello))) e {envRoot = hello}
       isLeftE (verify h (alter id env)) `shouldBe` False
       map (\k -> isLeftE (verify h (alter (dropK k) env))) ["protocols", "timestamp"] `shouldBe` [True, True]
-    it "(V9) an optional member present with another type — once_max_ms (0.8.3.27) or skew_ms — is refused (8)" $ do
+    -- 0.8.3.40: `once_max_ms` is no longer a hello member, so it is unknown and
+    -- ignored whatever its type. BEFORE (until 2026-12-01): a text `once_max_ms` was
+    -- refused at (8).
+    it "(V9) an optional member present with another type (skew_ms) is refused (8); once_max_ms, unknown since 0.8.3.40, is not" $ do
       h <- newH False
       env <- firstFrame h h0
       let alter f e =
@@ -239,7 +242,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       ( isLeftE (verify h (alter (setK "once_max_ms" (VText "60000")) env))
         , isLeftE (verify h (alter (setK "skew_ms" (VText "1")) env))
         , isLeftE (verify h (alter (setK "once_max_ms" (VUInt 60000)) env)) )
-        `shouldBe` (True, True, False)
+        `shouldBe` (False, True, False)
 
   describe "§4.4 the initiator's authenticate, accepted by a responder" $ do
     it "(I1) A's initiatorAuthenticate on B's session -> 200; B's session peer is A; A's grant is held" $ do

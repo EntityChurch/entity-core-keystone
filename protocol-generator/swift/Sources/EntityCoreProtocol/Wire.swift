@@ -53,7 +53,15 @@ public enum Wire {
     /// `preAdmissionRefusal`'s 413 arm as well as by the read. The VALUE is unchanged —
     /// the sweep names it, it does not re-tune it. §1.6's 16 MiB figure is informative
     /// and a SHOULD; §4.10(a) requires only that the maximum be finite.
-    public static let maxFrame = 64 * 1024 * 1024
+    ///
+    /// 2026-12-01: the RECOMMENDED value, 16 MiB (§1.6, §4.10's table), and it is the LARGEST
+    /// ADMITTED payload M — the CBOR payload the length prefix counts — so a prefix of M + 1 is
+    /// refused (`len <= maxFrame` at the read). This peer has no wire declaration of M (-38-C is
+    /// unfolded), so a check set can only probe the recommended value; at 64 MiB, refused from
+    /// exactly 64 MiB, a 16 MiB + 1 prefix was a frame within bound and the peer correctly waited
+    /// for its body, which the probe read as no answer (go 934d066e r1_payload_over_limit). The
+    /// rest of the cohort (rust, haskell, lean) sits at 16 MiB. BEFORE: 64 MiB, `len < maxFrame`.
+    public static let maxFrame = 16 * 1024 * 1024
 
     /// Frame an envelope's CBOR bytes: 4-byte big-endian length || bytes.
     public static func frame(_ envelopeBytes: [UInt8]) -> [UInt8] {
@@ -139,6 +147,16 @@ public enum Wire {
     /// The root's `type` of a frame the strict decoder rejected, read liberally (as
     /// `salvageRequestID` reads the id) — so a caller can DISCARD a response that fails the
     /// receive boundary instead of answering it. Nothing else is read out of the frame.
+    /// -41-B G1: is a frame the strict decoder REFUSED an `authenticate` by its `uri` and
+    /// `operation` (§4.7 step 1a), read liberally as `salvageRequestID` reads its id? Before
+    /// establishment only such a frame gets a coded refusal. Nothing else is read out of it.
+    public static func salvageIsAuthenticate(_ bytes: [UInt8]) -> Bool {
+        guard let v = try? CBOR.decodeAllowingTags(bytes),
+              let data = v.mapValue("root")?.mapValue("data"),
+              let uri = data.textAt("uri"), let op = data.textAt("operation") else { return false }
+        return Peer.isConnectURI(uri) && op == "authenticate"
+    }
+
     public static func salvageRootType(_ bytes: [UInt8]) -> String? {
         guard let v = try? CBOR.decodeAllowingTags(bytes) else { return nil }
         return v.mapValue("root")?.mapValue("type")?.textValue
@@ -329,16 +347,23 @@ public enum Wire {
         // "any non-empty string" (§3.2), so `""` is mistyped here, ahead of signature and
         // authority. (`""` is the value D-8 reserves for a refusal that read none.)
         if d.mapValue("request_id")?.textValue == "" { return true }
-        // system/hash: a byte string.
+        // system/hash: a byte string that DECODES (-41-B G4 DRAFT 6, §5.2's first step: member
+        // types judges a `system/hash` by whether it decodes — malformed wins). One that decodes
+        // under a format this peer does not run passes here, and is the signature or chain
+        // step's named 400 (G4). BEFORE (until 2026-12-01): bytes only, so `author: h'02'` was a
+        // lookup miss, 401.
         for k in ["author", "capability"] {
-            if let v = d.mapValue(k), v.bytesValue == nil { return true }
+            if let v = d.mapValue(k) {
+                guard let h = v.bytesValue, Capability.hashRead(h) != .malformed else { return true }
+            }
         }
         if let v = d.mapValue("params"), !isBoundCoreEntity(v) { return true }
         if let v = d.mapValue("resource"), !isResourceTarget(v) { return true }
         if let v = d.mapValue("bounds"), !isBounds(v) { return true }
         if let v = d.mapValue("deliver_to"), !isDeliverySpec(v) { return true }
         if let v = d.mapValue("expires_at"), v.uintValue == nil { return true }
-        if let v = d.mapValue("once"), Capability.boolValue(v) == nil { return true }
+        // (`once`, typed primitive/bool here until 0.8.3.40, is no longer a member: `once: 5` is
+        // an unknown member and is ignored, §2.10.)
         return false
     }
 
@@ -548,8 +573,8 @@ public enum Wire {
             // Carried-request §3 / §6: the author's deadline.
             if let e = expiresAt { fields.append(("expires_at", .uint(e))) }
         }
-        // At-most-once (never sent by this peer, which offers no `once`; tests drive the
-        // refusals with it). `once` on a connect operation is D-7's, judged at §4.7 step 4.
+        // `once` left the core at 0.8.3.40: it is an UNKNOWN member, written only by tests that
+        // show a receiver ignores it (§2.10). This peer never sends it.
         if let o = once { fields.append(("once", .bool(o))) }
         return try Model.make(type: executeType, data: orderedExecuteData(fields))
     }

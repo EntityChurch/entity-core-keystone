@@ -144,20 +144,20 @@ func TestSessPipelinedBehindAuthenticateIsServed(t *testing.T) {
 	}
 }
 
-// A first frame refused before admission is answered with its coded frame (§4.11:
-// the responder's first frame has been sent), then the session is drained and closed.
+// -41-B G1: before establishment only an `authenticate` — a frame whose `uri` and
+// `operation` say so — refused at the boundary is answered with its coded frame (§4.11),
+// then drained and CLOSEd. A frame whose `uri` and `operation` cannot be read (bytes that
+// do not decode) ends the session with NO BYTE, not even a CLOSE.
+// BEFORE (until 2026-12-01): the undecodable frame was answered 400 invalid_request and
+// CLOSEd.
 func TestSessFirstFramePreAdmissionRefusal(t *testing.T) {
 	p, ln := sessPeer(t, 0xD6)
 	w := rawSession(t, ln.Addr().String(), p.LocalPeer())
 	defer w.Close()
 	junk := []byte{0xff}
 	w.Write(append(lenPrefix(junk), junk...))
-	a, err := readFrameOn(t, w)
-	if err != nil || a.status != 400 || a.code != "invalid_request" {
-		t.Fatalf("undecodable first frame: %s (%v), want 400 invalid_request", a, err)
-	}
-	if _, err := readFrameOn(t, w); err != session.ErrPeerClosed {
-		t.Errorf("after the refusal: %v, want CLOSE", err)
+	if a, err := readFrameOn(t, w); err == nil || err == session.ErrPeerClosed {
+		t.Fatalf("undecodable first frame: %s (%v), want the session ended with no byte", a, err)
 	}
 }
 

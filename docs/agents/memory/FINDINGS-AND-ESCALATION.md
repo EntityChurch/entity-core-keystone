@@ -348,6 +348,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
     inside the very block that implements the rule**, the layer table, and a second occurrence on
     `G4`'s own cited line. The proposal's whole argument is that *the block is what gets implemented
     and the prose beside it is not* — and the sweep took the prose.
+  - **"NO CHECK DRIVES ROW X" SEARCHED BY ROW ID IS A SEARCH OF THE CHECK SET'S NAMING, NOT ITS
+    BEHAVIOUR.** Ours (2026-12-01, A-01b-1). We told go its oracle had no check for G2-b, G3-a and F9-a;
+    each was driven under a name older than the row (`session_amend_d8_refusal_reads_no_request_id`,
+    `session_carried_request_replay_executes_again`, `s15_register_token_revoked_handler_refused`), and go
+    corrected us in its `-01-c`. The search was a grep of `spec_ref` for the draft's id, and a check written
+    before the row existed cannot cite it. **Enforcement: before a "no check" claim, search by the row's
+    INPUT and EXPECTED ANSWER (the request shape, the code) as well as by its id**; the A-01b-1 per-row table
+    lists, for every row, the check that drives it or the reason none does.
   **The common enforcement, and it is one line rather than three: publish the SURFACE a count ranges
   over, never the count alone** — *"N sites, in documents X/Y/Z, classified as raises"*. That is the
   `abi_differential` *"71/71 over 19 of 27 symbols"* rule generalized off harnesses and onto prose,
@@ -837,3 +845,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   a measurement or it is not made: diff the render's hash against the spec block's, not the field list against
   memory.** **Enforcement point:** each M1 peer's type-registry test now pins the spec-block render of the four ruled
   types; the oracle's `type_system_*_match` against the spec's blocks.
+
+- **AN INDEPENDENT READING IS INDEPENDENT ONLY IF IT IS COMMITTED BEFORE THE ANSWER IS OPENED, AND ONLY AS FAR AS WHAT
+  WAS SEEN FIRST — A RELAYED SUMMARY OF A SEAT'S STATE IS ALREADY ITS ANSWER.** CANDIDATE (2026-11-30, arch `-30-e`,
+  K1–K7). Arch asked for a reading of seven points from `0.8.3.41` *before* its drafts. The operator's one-paragraph relay
+  of arch's state, which was in the session before any file was opened, already gave arch's conclusion on K1 and K6, the
+  direction of K4 and K2's reading count. **Procedure:** (1) write the answers from the pinned text, each with its
+  sentence; (2) list per item what was seen first, the relay included; (3) **commit and push that file before opening the
+  drafts or the reviews** (`8fda8699` → reply `-30-a`), so the order is a git fact and not a claim; (4) compare in a
+  separate document and leave the first unedited. **Payoff measured the same day:** the blind pass found a `.41` reading
+  of G4 that neither arch nor go listed (`verify_request`'s PRECONDITION and §6.5's diagram both say *"every hash"*).
+  That is the ratified *sweep must run over both moods* rule above, now at a fourth occurrence: the pseudocode comment
+  and the diagram again carried what the amended sentence no longer said. **Also:** two seats, conformance (CSF-49) and
+  go (T1), each asserted that §7.3 does not pin Ed448, and the paragraph does. A negative about the text is still a
+  negative: open the paragraph. **Enforcement:** none yet. The procedure lives here until a second blind round shows
+  whether it generalizes.

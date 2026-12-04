@@ -11,12 +11,15 @@
 //   D-4   receive-boundary causes cause-major, independent of `included`'s key order.
 //   D-5   any verifying signature by `author` over the root suffices; order-independent.
 //   D-6   a connect EXECUTE carrying `author`/`capability` → 400 at §4.7 step 4; the sender half.
-//   D-7   `once: true` on a connect operation at §4.7 step 4: 501 / 409 / 400.
+//   D-7   `once: true` on a connect operation at §4.7 step 4: 501 / 409 / 400. RE-DERIVED at
+//         0.8.3.40 (`once` leaves the core, §2.10): 501 / 409 / 200, and `once: 5` is 501.
 //   D-8   a refusal that read no `request_id` carries ""; the sender never writes "".
 //   D-9   core member types judges only §3.2's members (`deliver_token` → 401 on a bad signature).
 //   F135  zero-hash leaf grantee → 401 unresolvable_grantee.
 //   Part B  the grant-scope condition without truthiness; absent / present-invalid grant → 403.
-//   §3.9  a zero `authenticate` `grant.token` → 400 invalid_request.
+//   §3.9  a zero `authenticate` `grant.token` → 400 invalid_request. RE-DERIVED at -41-A DRAFT 6
+//         (Z-h / Z-i): `ZERO_HASH` is a well-typed `system/hash` nothing at authenticate resolves,
+//         so it ESTABLISHES (200); `h''` and `0x00` at the wrong width do not decode as one: 400.
 
 import XCTest
 import Foundation
@@ -396,7 +399,11 @@ final class AmendDraft2Tests: XCTestCase {
 
     // MARK: - D-7
 
-    /// D-7: `once: true` on a connect operation is judged at §4.7 step 4.
+    /// D-7: `once: true` on a connect operation is judged at §4.7 step 4. 0.8.3.40 withdrew the
+    /// refusal: `once` is an unknown member, ignored (§2.10), so step 2's 501 and step 3's 409 are
+    /// unchanged, `renew` + `once: true` is served, and `once: 5` is not mistyped (it is no
+    /// member) — an unimplemented operation carrying it is step 2's 501. BEFORE (until
+    /// 2026-12-01): renew + once → 400 invalid_request; once: 5 → 400 (step 1a).
     func testD7OnceOnConnectIsJudgedAtStep4() async throws {
         let p = try await Peer(seed: localSeed)
         try await established(p, 1, as: client)
@@ -407,11 +414,11 @@ final class AmendDraft2Tests: XCTestCase {
         assertAnswer(st(await p.dispatchRecorded(try rawAuthenticate(client, binding: h, once), connID: 1, outbound: nil)),
                      409, "connection_already_established", "a second authenticate + once (was 400)")
         assertAnswer(st(await p.dispatchRecorded(try connect("d7-c", "renew", once), connID: 1, outbound: nil)),
-                     400, "invalid_request", "renew + once")
+                     200, nil, "renew + once: once is ignored (0.8.3.40)")
         assertAnswer(st(await p.dispatchRecorded(try connect("d7-d", "renew", [("once", .bool(false))]), connID: 1, outbound: nil)),
                      200, nil, "renew + once: false is renew")
         assertAnswer(st(await p.dispatchRecorded(try connect("d7-e", "frob", [("once", .uint(5))]), connID: 1, outbound: nil)),
-                     400, "invalid_request", "once: 5 is step 1a's, before 501")
+                     501, "unsupported_operation", "once: 5 is no member since 0.8.3.40: step 2's 501")
     }
 
     // MARK: - D-8
@@ -538,12 +545,20 @@ final class AmendDraft2Tests: XCTestCase {
 
     // MARK: - §3.9
 
-    /// A zero `authenticate` `grant.token` (33 zero bytes, nothing included) → 400 invalid_request.
+    /// -41-A Z-h / Z-i (DRAFT 6), §4.7 step 4: `grant.token` is judged by its declared type only —
+    /// nothing at `authenticate` resolves it (§4.4). `ZERO_HASH` (33 zero bytes, nothing included)
+    /// establishes, and the grant confers nothing; `h''` → 400 invalid_request; `0x00` with a
+    /// 31-byte digest → 400 invalid_request. BEFORE (until 2026-12-01): `ZERO_HASH` → 400.
     func testZeroAuthenticateGrantTokenIs400() async throws {
         let p = try await Peer(seed: localSeed)
-        let zero = try authenticateParams(client, extra: [("grant", .textMap([("token", .bytes([UInt8](repeating: 0, count: 33)))]))])
+        let zero = try authenticateParams(client, extra: [("grant", .textMap([("token", .bytes(Capability.zeroHash))]))])
         let r = try await p.authenticateSession(1, as: client, params: zero)
-        assertAnswer(st(r), 400, "invalid_request", "zero grant.token")
+        assertAnswer(st(r), 200, nil, "Z-h: a ZERO_HASH grant.token establishes")
+        for (n, (what, bad)) in [("Z-i: h''", [UInt8]()), ("0x00 at 32 bytes", [UInt8](repeating: 0, count: 32))].enumerated() {
+            let params = try authenticateParams(client, extra: [("grant", .textMap([("token", .bytes(bad))]))])
+            let r = try await p.authenticateSession(10 + n, as: client, params: params)
+            assertAnswer(st(r), 400, "invalid_request", what)
+        }
         let ok = try await p.authenticateSession(2, as: client)
         assertAnswer(st(ok), 200, nil, "antecedent")
     }

@@ -60,7 +60,8 @@ def grantOf (resp : Envelope) : Option (Entity × List Entity) := do
 
 /-- A signed EXECUTE authored by `by_` for `audience`: `system/tree:<op>` on `target`,
 under `cap`, with `expires_at` and `once` as given (`none` = the member is absent;
-`some false` writes `once: false`). -/
+`some false` writes `once: false`). Since 0.8.3.40 `once` is an unknown member a responder
+ignores; the rows send it to check exactly that. -/
 def buildExec (by_ : EntityCore.Identity.Self) (audience : String) (rid : String)
     (expiresAt : Option Nat) (once : Option Bool) (cap : Option (Entity × List Entity)) (target : String)
     (op : String := "get") : Envelope :=
@@ -133,7 +134,8 @@ def dialAs (addr : String) (self : EntityCore.Identity.Self) :
       | .responder why => s!"handshake: responder's first frame: {why}"
       | .refused _ => "handshake: authenticate refused"
       | .noAnswer => "handshake: no verified authenticate response"
-      | .grantUnrecorded why => s!"dial: this peer's grant could not be recorded ({why})")
+      | .grantUnrecorded why => s!"dial: this peer's grant could not be recorded ({why})"
+      | .deadline => "dial: the declared dial bound (10 s) passed before a verified authenticate response")
 
 def freshSelf : IO EntityCore.Identity.Self := do
   pure (EntityCore.Identity.ofSeed (← IO.getRandomBytes 32))
@@ -204,22 +206,18 @@ def runCheck (addr : String) : IO UInt32 := do
   -- expired (§3.2, §5.2): past expires_at + S → 403 request_expired, after the signature.
   let (s, c, v) ← send me (some past) false myGrant
   t.row "expired" (s == 403 && c == "request_expired" && v) s!"{s} {c}"
-  -- once_no_expiry (§4.2b item 1): once without expires_at → 400 invalid_request.
+  -- 0.8.3.40: `once` left the core. On every row below that carries it, it is an unknown
+  -- member and is ignored (§2.10); CHECKS.md §4. BEFORE (until 2026-11-29): rows 7, 8, 15, 17
+  -- expected §4.2b's refusals and the once arm read off the responder's hello.
+  -- once_ignored_no_expiry (§2.10; §4.2a): row 4's request with `once: true` → row 4's answer.
   let (s, c, v) ← send me none true myGrant
-  t.row "once_no_expiry" (s == 400 && c == "invalid_request" && v) s!"{s} {c}"
-  -- once_unsupported (§4.2b items 2, 4, 7): the arm is the responder's hello. No
-  -- once_max_ms → 501 once_unsupported, never executed; declared and < 60 s → 400 (past
-  -- its longest lifetime); declared and ≥ 60 s → 200, executed once.
-  -- (CHECKS.md §2.1, the once arm: rows 8 and 15.)
-  let onceArm (s : Nat) (c : String) (v : Bool) : Bool × String :=
-    match uintField d.firstFrame.root "once_max_ms" with
-    | some mx =>
-      if mx.toNat < 60000 then (s == 400 && c == "invalid_request" && v, s!"once_max_ms {mx} < 60000: want 400 invalid_request")
-      else (s == 200 && v, s!"once_max_ms {mx}: want 200, executed once")
-    | none => (s == 501 && c == "once_unsupported" && v, "no once_max_ms: want 501 once_unsupported")
+  if secure then
+    t.row "once_ignored_no_expiry" (s == 200 && v) s!"{ch}: {s} {c} (want 200, as own_no_expiry)"
+  else
+    t.row "once_ignored_no_expiry" (s == 400 && c == "invalid_request" && v) s!"{ch}: {s} {c} (want 400 invalid_request, as own_no_expiry)"
+  -- once_ignored (§2.10): `once: true` with a deadline is served → 200.
   let (s, c, v) ← send me (some later) true myGrant
-  let (ok, want) := onceArm s c v
-  t.row "once_unsupported" ok s!"{s} {c} ({want})"
+  t.row "once_ignored" (s == 200 && v) s!"{s} {c} (want 200; 501 once_unsupported is withdrawn)"
   -- A second identity B takes its own grant on its own session, and closes it.
   let bSelf ← freshSelf
   match ← dialAs addr bSelf with
@@ -260,26 +258,25 @@ def runCheck (addr : String) : IO UInt32 := do
     -- expires_at is 403 request_expired.
     let (s, c, v) ← send bSelf (some past) false myGrant
     t.row "expired_before_chain" (s == 403 && c == "request_expired" && v) s!"{s} {c} (want 403 request_expired)"
-  -- once_unimplemented_operation (§5.2's order: operation-existence, then the `once` step;
-  -- §4.2b item 3; §6.5): `once` on an operation the tree handler does not implement is
-  -- 501 unsupported_operation, and it is NOT recorded.
+  -- once_unimplemented_operation (§6.5's operation-existence; §2.10): `once` changes nothing,
+  -- so an operation the tree handler does not implement is 501 unsupported_operation.
   let onceRid ← EntityCore.Peer.freshRequestId
   let (s, c, v) ← sendAs me (some later) (some true) myGrant onceRid "frobnicate"
   t.row "once_unimplemented_operation" (s == 501 && c == "unsupported_operation" && v) s!"{s} {c} (want 501 unsupported_operation)"
-  -- once_unimplemented_no_record (§5.2: "… is 501 unsupported_operation and is not
-  -- recorded"; §4.2b item 3): the same author and request_id on an implemented operation
-  -- gets the once arm, never 409 duplicate_request_id.
+  -- once_ignored_same_request_id (§2.10; §3.3): the same author and request_id on an
+  -- implemented operation is served, and never 409 duplicate_request_id (no longer a core code).
   let (s, c, v) ← sendAs me (some later) (some true) myGrant onceRid
-  let (ok, want) := onceArm s c v
-  t.row "once_unimplemented_no_record" (ok && s != 409) s!"{s} {c} ({want}; never 409)"
-  -- once_false_is_absent (§3.2; §5.2: `once: false` is the same request as no `once`).
+  t.row "once_ignored_same_request_id" (s == 200 && v) s!"{s} {c} (want 200; never 409)"
+  -- once_false_is_absent (§2.10).
   let (s, c, v) ← sendAs me (some later) (some false) myGrant (← EntityCore.Peer.freshRequestId)
   t.row "once_false_is_absent" (s == 200 && v) s!"{s} {c} (want 200)"
-  -- renew_once_no_author (§5.2: the structure step covers every EXECUTE, the session's own
-  -- connect operations included; §4.2b item 1; §6.5): 400 invalid_request.
+  -- renew_once_ignored (§4.7 step 4 no longer refuses `once`; §2.10): the renew is served,
+  -- signed and named. It mints, so it revokes the token row 3 delivered (§4.2, 0.8.3.41); no
+  -- later row here presents the session grant (18–19 are unsigned, 20–21 renew for
+  -- themselves, 22–24 dial sessions of their own), so nothing is adopted from it.
   let renewOnce := connectEnvelope "renew" (← EntityCore.Peer.freshRequestId) [(.text "once", .bool true)]
   let (s, c, v) ← sendOn d renewOnce
-  t.row "renew_once_no_author" (s == 400 && c == "invalid_request" && v) s!"{s} {c} (want 400 invalid_request)"
+  t.row "renew_once_ignored" (s == 200 && v) s!"{s} {c} (want 200)"
   -- member_types_before_address (§5.2's order: member types before the address; §4.7's
   -- address table; F126): an unsigned EXECUTE whose path fails validate_absolute_path and
   -- whose `audience` is the integer 1 is 400 invalid_request. address_gate_invalid_path is

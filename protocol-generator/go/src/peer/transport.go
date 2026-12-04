@@ -50,6 +50,18 @@ const (
 // test can shorten it; nothing in the peer writes it.
 var AuthenticateDeadline = 10 * time.Second
 
+// DialEstablishDeadline is -41-B G14's §4.10 (i), this peer's declared value: the time
+// from starting a dial to a verified `authenticate` response — the TCP connect and the
+// channel binding's exchange included — is finite (RECOMMENDED 10 s). Past it the dial
+// fails. This peer has no dispatch that dials (no EXTENSION-NETWORK; §7a's
+// dispatch-outbound answers on the inbound connection), so no dial is shared and no
+// dispatch waits on one: every dial here has exactly one waiter, its caller, which the
+// failure reaches. A variable only so a test can shorten it.
+// BEFORE (until 2026-12-01): the TCP connect had no bound, and the deadline covered the
+// binding's exchange and the responder's first frame only — it was cleared before
+// `authenticate` was sent, so a counterpart that never answered it hung the dial.
+var DialEstablishDeadline = 10 * time.Second
+
 // ── per-session IO ─────────────────────────────────────────────────────────
 
 type transportIO struct {
@@ -854,18 +866,31 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	tio.sc.BeginFrame()
 	payload, _, err := readFrameDeclared(tio.sc)
 	if err != nil {
-		if err == ErrFrameTooLarge {
-			tio.refusePreAdmission("", nil, 413, "payload_too_large")
-			p.drainAndClose(tio)
-		}
+		// -41-B G1 (DRAFT 6): a frame refused before establishment for its SIZE (§4.10(a),
+		// (g)) ends the session with NO BYTE — no coded refusal, no CLOSE — whatever the
+		// frame: it is judged before its `uri` and `operation` can be read.
+		// BEFORE (until 2026-12-01): 413 payload_too_large, then the drain and CLOSE.
 		return false
 	}
 	env, err := EnvelopeOfFrame(payload)
 	if err != nil {
+		// -41-B G1: so does one refused for its NESTING DEPTH (§4.10(d)).
+		// BEFORE (until 2026-12-01): 400 invalid_request, then the drain and CLOSE.
+		if errors.Is(err, cbor.ErrTooDeep) {
+			return false
+		}
 		if rootReadsAsResponse(payload) {
 			// AL-3: a response failing the boundary is discarded and counted; before
 			// establishment it is "anything else" (§4.2), which ends the session, no frame.
 			DiscardedResponses.Add(1)
+			return false
+		}
+		// -41-B G1 (DRAFT 5): what is answered before establishment is exactly an
+		// `authenticate` — a frame whose `uri` and `operation` say so (§4.7 step 1a).
+		// Every other refused frame (bytes that do not decode, a root that is not an
+		// EXECUTE, any other operation with the same defect) ends the session with no
+		// byte. BEFORE (until 2026-12-01): every boundary refusal was coded and CLOSEd.
+		if !p.salvageIsAuthenticate(payload) {
 			return false
 		}
 		status, code := preAdmissionRefusal(err)
@@ -879,8 +904,8 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	// "anything else" and ends the session, no frame (§4.2). Every other member is judged
 	// by member types (§4.7 step 1a), and an `authenticate` refused there is refused as
 	// §4.7 refuses an `authenticate`: 400 invalid_request, then the drain and CLOSE.
-	// `once: true` and an `author`/`capability` are §4.7 step 4's (D-6, D-7), in the
-	// connect handler.
+	// An `author`/`capability` is §4.7 step 4's (D-6), in the connect handler. (`once`
+	// is not refused anywhere since 0.8.3.40: D-7 is withdrawn.)
 	// BEFORE (2026-10-18): nothing typed an `authenticate` (`audience: 1` established the
 	// session), and AL-2's `once` refusal ran here ahead of the handler.
 	exec := env.Root
@@ -904,6 +929,38 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		return false
 	}
 	return true
+}
+
+// salvageIsAuthenticate reads, from a frame the strict boundary refused, only whether its
+// root is an EXECUTE whose `uri` (text) names this peer's connect handler and whose
+// `operation` (text) is "authenticate" (-41-B G1). Nothing else is read out of it.
+func (p *Peer) salvageIsAuthenticate(payload []byte) bool {
+	v, err := cbor.DecodeSalvage(payload)
+	if err != nil {
+		return false
+	}
+	v = untag(v)
+	if v.Kind != cbor.KindMap {
+		return false
+	}
+	rootV, ok := MapField(v, "root")
+	if rootV = untag(rootV); !ok || rootV.Kind != cbor.KindMap {
+		return false
+	}
+	if t, ok := MapField(rootV, "type"); !ok || untag(t).Kind != cbor.KindText || untag(t).Text != "system/protocol/execute" {
+		return false
+	}
+	dataV, ok := MapField(rootV, "data")
+	if dataV = untag(dataV); !ok || dataV.Kind != cbor.KindMap {
+		return false
+	}
+	uriV, ok := MapField(dataV, "uri")
+	if uriV = untag(uriV); !ok || uriV.Kind != cbor.KindText || !p.isConnectURI(uriV.Text) {
+		return false
+	}
+	opV, ok := MapField(dataV, "operation")
+	opV = untag(opV)
+	return ok && opV.Kind == cbor.KindText && opV.Text == "authenticate"
 }
 
 // isConnectURI reports whether uri addresses this peer's connect handler in any of
@@ -956,6 +1013,8 @@ type ClientConnection struct {
 	serve      *Peer // nil: serves nothing (an EXECUTE from the responder is refused 404)
 	io         *transportIO
 	c          *conn
+	// establishBy is -41-B G14's deadline: the dial's start + DialEstablishDeadline.
+	establishBy time.Time
 
 	// populated by Handshake (§4.4):
 	remotePeerID string
@@ -971,9 +1030,8 @@ type ClientConnection struct {
 	capSignature Entity
 }
 
-// RemoteOnceMaxMs is the responder hello's once_max_ms, if it declared one: a responder
-// that declares it offers `once` (carried-request §6); one that does not refuses it 501.
-func (cc *ClientConnection) RemoteOnceMaxMs() (uint64, bool) { return cc.remoteHello.Uint("once_max_ms") }
+// (RemoteOnceMaxMs, which read the responder hello's once_max_ms, went with `once` at
+// 0.8.3.40: once_max_ms is no longer a hello member.)
 
 // RemotePeerID returns the authenticated responder's peer_id.
 func (cc *ClientConnection) RemotePeerID() string { return cc.remotePeerID }
@@ -1054,11 +1112,12 @@ func DialProbe(address string) (*ClientConnection, error) {
 }
 
 func dialChannel(channel, hostport, peerID string) (*ClientConnection, error) {
-	c, err := net.Dial("tcp", hostport)
+	by := time.Now().Add(DialEstablishDeadline) // G14: bounded from the start of the dial
+	c, err := net.DialTimeout("tcp", hostport, DialEstablishDeadline)
 	if err != nil {
 		return nil, err
 	}
-	return &ClientConnection{raw: c, channel: channel, expectPeer: peerID}, nil
+	return &ClientConnection{raw: c, channel: channel, expectPeer: peerID, establishBy: by}, nil
 }
 
 // Dial is the peer's own dial: its session serves the responder's EXECUTEs through
@@ -1153,7 +1212,15 @@ func requireOK(env Envelope, step string) error {
 // responder's first frame (any failure ends the session with no frame), then
 // `authenticate` (§4.6) and the §4.4 grant in its response.
 func (cc *ClientConnection) Handshake(local Identity) error {
-	_ = cc.raw.SetDeadline(time.Now().Add(AuthenticateDeadline))
+	// -41-B G14: one deadline from the dial's start to the verified `authenticate`
+	// response; it stays set while the authenticate exchange runs, so a counterpart that
+	// accepts and never answers fails the dial (the read loop's read times out and the
+	// pending authenticate fails with it). Cleared only once established.
+	by := cc.establishBy
+	if by.IsZero() {
+		by = time.Now().Add(DialEstablishDeadline)
+	}
+	_ = cc.raw.SetDeadline(by)
 	var sc session.Channel
 	var err error
 	switch cc.channel {
@@ -1195,7 +1262,6 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 			cc.responderProof = e
 		}
 	}
-	_ = cc.raw.SetDeadline(time.Time{})
 
 	tio := newTransportIO(sc)
 	cc.io = tio
@@ -1262,6 +1328,7 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	if code != "" {
 		return &HandshakeError{Step: "authenticate", Code: code}
 	}
+	_ = cc.raw.SetDeadline(time.Time{}) // G14: established; the bound is lifted
 	sc.Established()
 	c.established = true
 	cc.remotePeerID = cc.expectPeer
@@ -1543,6 +1610,8 @@ type ExecOptions struct {
 	// ExpiresAt: 0 → Execute's default (a deadline only on a binding that is not
 	// secure); NoExpiry → none, whatever the binding; otherwise the value.
 	ExpiresAt uint64
+	// Once writes `once: true` — an unknown member since 0.8.3.40 (§2.10), kept so a
+	// check can send one and see it ignored.
 	Once      bool
 	RequestID string
 	// Capability, CapabilityChain: present a capability other than the session grant

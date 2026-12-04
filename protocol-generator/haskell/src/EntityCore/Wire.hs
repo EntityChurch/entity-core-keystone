@@ -15,6 +15,7 @@ module EntityCore.Wire
   , parseFrameLength
   , envelopeOfFrame
   , salvageRequestId
+  , salvageUriOperation
   , salvageIsResponse
   , executeMistyped
   , senderRefusal
@@ -75,13 +76,19 @@ executeMistyped e =
            -- before signature and authority (and "" is D-8's value for a refusal
            -- that read none, so it keeps its single meaning).
            || not (present isNonEmptyText "request_id")
-           || any (not . present isBytes) ["author", "capability"]
+           -- -41-B G4 (DRAFT 6): `author` and `capability` are `system/hash`, judged at
+           -- member types by whether they DECODE (§4.11's row: a truncated varint, an
+           -- empty digest); a format the peer does not run decodes and is G4's named
+           -- 400 later. BEFORE (until 2026-12-01): bytes-ness only, so `h'02'` reached
+           -- the lookup and answered 401 / 403.
+           || any (not . present isDecodingHash) ["author", "capability"]
            || not (present isBindingEntity "params")
            || not (present isResourceTarget "resource")
            || not (present isBounds "bounds")
            || not (present isDeliverySpec "deliver_to")
            || not (present isUInt "expires_at")
-           || not (present isBool "once")
+           -- (`once`, typed primitive/bool here until 0.8.3.40, is no longer a member:
+           -- `once: 5` is an unknown member and is ignored.)
        )
   where
     present ok k = maybe True ok (field e k)
@@ -89,11 +96,24 @@ executeMistyped e =
 -- | The declared-type tests 'executeMistyped' applies (§3.2 and the types it
 -- names). @opt k ok m@: member @k@ of map @m@ absent, or of its type; @req@: present
 -- and of its type.
-isText, isBytes, isUInt, isBool, isPathList :: Value -> Bool
+-- | A @system/hash@ that decodes: an unsigned LEB128 format varint that is not
+-- truncated (at most 9 bytes), followed by a non-empty digest.
+isDecodingHash :: Value -> Bool
+isDecodingHash (VBytes b) = go (0 :: Int) b
+  where
+    go n x
+      | n >= 9 = False
+      | otherwise = case BS.uncons x of
+          Nothing -> False
+          Just (c, rest)
+            | c .&. 0x80 == 0 -> not (BS.null rest)
+            | otherwise -> go (n + 1) rest
+isDecodingHash _ = False
+
+isText, isBytes, isUInt, isPathList :: Value -> Bool
 isText v = case v of VText _ -> True; _ -> False
 isBytes v = case v of VBytes _ -> True; _ -> False
 isUInt v = case v of VUInt _ -> True; _ -> False
-isBool v = case v of VBool _ -> True; _ -> False
 -- | @array_of: system/tree/path@ — a list of strings. String-ness only: the path's
 -- form is the address gate's and admission's (@invalid_path@), never member types'.
 isPathList v = case v of VArray xs -> all isText xs; _ -> False
@@ -189,6 +209,22 @@ salvageRequestId payload = case decodeSalvage payload of
     rid <- mapGet dat "request_id"
     case rid of
       VText t -> Just t
+      _ -> Nothing
+
+-- | -41-B G1: the @uri@ and @operation@ of a frame the strict decoder REFUSED, read
+-- liberally as 'salvageRequestId' reads its id. Before establishment only a frame that
+-- is an @authenticate@ BY THESE TWO (§4.7 step 1a) gets a coded refusal; every other
+-- refused frame ends the session with no byte. Nothing else is read out of it.
+salvageUriOperation :: ByteString -> Maybe (Text, Text)
+salvageUriOperation payload = case decodeSalvage payload of
+  Left _ -> Nothing
+  Right v -> do
+    root <- mapGet v "root"
+    dat <- mapGet root "data"
+    uri <- mapGet dat "uri"
+    op <- mapGet dat "operation"
+    case (uri, op) of
+      (VText u, VText o) -> Just (u, o)
       _ -> Nothing
 
 -- | K-29-1 AL-3: does a frame the strict decoder REFUSED read, liberally, as a

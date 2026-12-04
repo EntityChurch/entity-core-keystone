@@ -231,6 +231,7 @@ let p_replace ~check =
   (* a failed replacement marker fails the mint *)
   List.iter
     (fun (e, want, what) ->
+      let issued_before = M1_k2.issued_count p in
       fail_at p [ `Bind ] "/system/capability/revocations/" e;
       let conn3 = Peer.new_conn () in
       let params = Sess.auth_params y in
@@ -245,7 +246,12 @@ let p_replace ~check =
         ((match r with
           | Some env -> not (List.exists (fun (_, (e : Model.entity)) -> e.Model.typ = "system/capability/token") env.Model.included)
           | None -> false)
-         && not conn3.Peer.established))
+         && not conn3.Peer.established);
+      (* B1 (core 0.8.3.41 §4.2): record and revocation are one step. The fresh token was
+         recorded before its replacement marker failed; it must not stay recorded (live and
+         undelivered). Plant P-B1 (drop the unbind) turns exactly these two rows red. *)
+      rowb ~check ("P B1 failed marker: the fresh token's issuance record is unbound (" ^ what ^ ")")
+        (M1_k2.issued_count p = issued_before))
     [ (Store.Storage_error "injected", storage_error, "storage_error"); (Store.Storage_full "injected", (507, "storage_full"), "storage_full") ];
   rowb ~check "P failed marker: the token it would have replaced is still unrevoked" (not (marked p (fst ty)))
 

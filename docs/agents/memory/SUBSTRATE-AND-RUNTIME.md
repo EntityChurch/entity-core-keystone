@@ -621,6 +621,20 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   and the knob that looks like the refusal may be the abort path.** Enforcement point: `Selftest.lean`
   `chCases` — "a PSK offered at our responder -> a full handshake" and "early data offered at our responder
   -> refused" (both red under the abort configuration, measured).
+- **AN ESTABLISHMENT BOUND IS ONE ABSOLUTE DEADLINE STARTED BEFORE THE FIRST BLOCKING STEP — a timeout per step,
+  per read, or armed after the connect is a bound on something else.** Three shapes in the M1 cohort against
+  §4.10(i) (`-41-B` G14): **haskell** ran the TCP connect outside its `timeout` (go `-30-i`, fixed 11-30);
+  **swift** (2026-12-01) gave the connect a full bound and then armed the watchdog with another, so up to 2× the
+  declared value; **ocaml** (2026-12-01) held the exchange with `SO_RCVTIMEO`/`SO_SNDTIMEO` set once to the time
+  left, which bound each syscall, so a counterpart trickling one byte per window held the dial indefinitely. go
+  (`SetDeadline`, absolute), haskell after its fix (`timeout` over the whole `establish`) and lean (a watchdog from
+  before the connect) were right. **Why the oracle cannot see it:** G14-a's counterpart accepts at once and never
+  writes, so the connect is instant and the first read already times out. **And it reaches no M1 peer anyway**: it
+  drives `maintain-peer`, which none hosts, so G14 at a core-only peer is measured only by its own tests.
+  **Enforcement points:** swift `Release41Tests.testG14TheDialIsBounded` + `testG14TheConnectSpendsTheSameBound`
+  (slow connect injected into `bounded`); ocaml `test/m1_d41.ml` `g14` (silent + trickling counterpart, plant
+  P-G14). ⬜ **Owed:** the trickle and slow-connect rows at go, haskell and lean, and the oracle arm asked as
+  K-01a-1. Third shape, so this is past the candidate rung; it is not claimed as a discipline until those land.
 - **CLOSING A DESCRIPTOR ANOTHER THREAD IS READING HANDS ITS NUMBER TO THE NEXT SOCKET — and a TLS reader
   retrying `SSL_read` will then read THAT socket.** Found 2026-10-16 porting the channel-interop rows 22-24
   (a session of their own each) to the ocaml host. `Session.close_transport` shuts down and closes the fd from

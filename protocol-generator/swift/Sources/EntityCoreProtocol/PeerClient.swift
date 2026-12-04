@@ -40,11 +40,75 @@ public final class PeerClient: @unchecked Sendable {
     ///
     /// `binding` is the registered binding the ADDRESS names (§4.0a): nothing is negotiated, and
     /// a dial that fails is never redialed over another binding (PLAIN §4 rule 2).
+    ///
+    /// -41-B G14 (§4.10(i), DRAFT 10): the establishment is BOUNDED from its start to a verified
+    /// `authenticate` response — the TCP connect and the binding's exchange included — by the
+    /// declared `dialBoundMs` (10 s, the RECOMMENDED value). Past it the dial fails, and so does
+    /// everything waiting on it: this peer shares no dial between callers, so each establishment
+    /// has exactly one waiter, the caller of `connect`, and it tries one address under one
+    /// binding, so there is no profile walk to bound. BEFORE (until 2026-12-01): nothing bounded
+    /// the initiator — a counterpart that accepted and never wrote held the dial forever.
     public static func connect(to port: UInt16, host: String = "127.0.0.1", binding: ChannelBinding = .ecs,
                                expecting peerID: String, identity: Identity,
-                               servePeer: Peer? = nil) async throws -> PeerClient {
-        let channel = try await openChannel(host: host, port: port, binding: binding)
-        return try await establish(channel: channel, expecting: peerID, identity: identity, servePeer: servePeer)
+                               servePeer: Peer? = nil, boundMs: UInt64 = dialBoundMs) async throws -> PeerClient {
+        try await bounded(boundMs) { socket in
+            let channel = try await openChannel(socket: socket, binding: binding)
+            return try await establish(channel: channel, expecting: peerID, identity: identity, servePeer: servePeer)
+        } connect: { leftMs in
+            try Listener.tcpConnect(host: host, port: port, timeoutMs: leftMs)
+        }
+    }
+
+    /// §4.10(i)'s declared dial bound: from starting a dial to a verified `authenticate` response.
+    public static let dialBoundMs: UInt64 = 10_000
+
+    /// Run one establishment under the dial bound. The clock starts BEFORE the TCP connect: the
+    /// connect is given what is left of the bound (`connect`'s argument, in ms), and the watchdog
+    /// then sleeps only what the connect left. A watchdog ends the stream at the deadline
+    /// (`shutdownBoth`), which fails every blocked read and the pending `authenticate`; the
+    /// caller then sees `dialDeadline`. A dial that finishes first disarms it under one lock, so
+    /// the watchdog never touches a session that was established. BEFORE (until 2026-12-01, found
+    /// reading the cohort against DRAFT 10): the connect ran first with its own full bound and the
+    /// watchdog was armed after it with another, so a slow connect and a silent counterpart held
+    /// the dial for up to twice `boundMs`.
+    static func bounded(_ boundMs: UInt64, _ body: (Socket) async throws -> PeerClient,
+                        connect: (Int32) throws -> Socket) async throws -> PeerClient {
+        let deadline = monotonicNanos() + boundMs * 1_000_000
+        func leftNs() -> UInt64 {
+            let now = monotonicNanos()
+            return now < deadline ? deadline - now : 0
+        }
+        let state = DialState()
+        let socket = try connect(Int32(clamping: max(1, leftNs() / 1_000_000)))
+        let remaining = leftNs()
+        guard remaining > 0 else {
+            socket.close()
+            throw HandshakeError.dialDeadline(boundMs)
+        }
+        let watchdog = Task.detached {
+            try? await Task.sleep(nanoseconds: remaining)
+            if state.fire() { socket.shutdownBoth() }
+        }
+        defer { watchdog.cancel() }
+        do {
+            let client = try await body(socket)
+            if state.finish() { return client }
+            await client.connection.abort()
+            throw HandshakeError.dialDeadline(boundMs)
+        } catch {
+            if state.fired { throw HandshakeError.dialDeadline(boundMs) }
+            throw error
+        }
+    }
+
+    /// The dial's one race: the deadline or the establishment, whichever claims it first.
+    final class DialState: @unchecked Sendable {
+        private let lock = NSLockBox()
+        private var done = false
+        private var didFire = false
+        func fire() -> Bool { lock.withLock { if done { return false }; done = true; didFire = true; return true } }
+        func finish() -> Bool { lock.withLock { if done { return false }; done = true; return true } }
+        var fired: Bool { lock.withLock { didFire } }
     }
 
     /// A DISCOVERY dial (§4.7 *A dial names a peer*): authenticates *a* key, not one the caller
@@ -53,21 +117,24 @@ public final class PeerClient: @unchecked Sendable {
     /// The responder's proof `peer_id` becomes the dialed peer, and every §4.7 check then runs
     /// against it unchanged.
     public static func discover(host: String, port: UInt16, binding: ChannelBinding,
-                                identity: Identity) async throws -> PeerClient {
-        let channel = try await openChannel(host: host, port: port, binding: binding)
-        let first = await onBlockingThread { channel.readFrame() }
-        guard case let .frame(bytes) = first, let env = try? Wire.decodeEnvelope(bytes),
-              let proof = env.included.values.first(where: { $0.type == "system/protocol/connect/session-proof" }),
-              let pid = proof.data.textAt("peer_id") else {
-            channel.close()
-            throw HandshakeError.responderRejected("no first frame with a session proof")
+                                identity: Identity, boundMs: UInt64 = dialBoundMs) async throws -> PeerClient {
+        try await bounded(boundMs) { socket in
+            let channel = try await openChannel(socket: socket, binding: binding)
+            let first = await onBlockingThread { channel.readFrame() }
+            guard case let .frame(bytes) = first, let env = try? Wire.decodeEnvelope(bytes),
+                  let proof = env.included.values.first(where: { $0.type == "system/protocol/connect/session-proof" }),
+                  let pid = proof.data.textAt("peer_id") else {
+                channel.close()
+                throw HandshakeError.responderRejected("no first frame with a session proof")
+            }
+            return try await establish(channel: channel, firstFrame: env, expecting: pid, identity: identity, servePeer: nil)
+        } connect: { leftMs in
+            try Listener.tcpConnect(host: host, port: port, timeoutMs: leftMs)
         }
-        return try await establish(channel: channel, firstFrame: env, expecting: pid, identity: identity, servePeer: nil)
     }
 
-    /// The TCP stream and the binding's exchange over it.
-    static func openChannel(host: String, port: UInt16, binding: ChannelBinding) async throws -> SessionChannel {
-        let socket = try Listener.tcpConnect(host: host, port: port)
+    /// The binding's exchange over a connected TCP stream.
+    static func openChannel(socket: Socket, binding: ChannelBinding) async throws -> SessionChannel {
         do {
             return try await onBlockingThread { () -> Result<SessionChannel, Error> in
                 Result { try SessionChannel.initiate(socket, binding: binding) }
@@ -362,4 +429,6 @@ public final class PeerClient: @unchecked Sendable {
 public enum HandshakeError: Error, Equatable {
     case responderRejected(String)
     case authenticateRefused(UInt64, String)
+    /// §4.10(i): the dial did not reach a verified `authenticate` response within its bound (ms).
+    case dialDeadline(UInt64)
 }

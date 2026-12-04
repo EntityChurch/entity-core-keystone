@@ -39,6 +39,16 @@ let held_parent (p : Peer.t) (cap : Model.entity) =
          (Cbor.Text "grants", Option.value ~default:(Cbor.Array []) (Model.field cap "grants")) ])
 
 let seed = String.make 32 '\x2a'
+
+(* -41-C F2 (2026-12-01): `configure` is authorized on policy/{peer_pattern} in the
+   presented capability's GRANTER frame, so an in-process configure fixture's caller
+   capability names its granter -- the [seed] peer, whose system/peer the store holds. A
+   granter-less [token_of] has no frame and is refused, as on the wire. *)
+let granted_token_of grants =
+  Model.make ~typ:"system/capability/token"
+    (Cbor.Map
+       [ (Cbor.Text "granter", Cbor.Bytes (Identity.of_seed seed).Identity.identity_hash);
+         (Cbor.Text "grants", Cbor.Array grants) ])
 let abs (p : Peer.t) rel = "/" ^ p.Peer.local_peer ^ "/" ^ rel
 
 (* Unbind every policy entry (the self-owner token at the local hex path and `default`

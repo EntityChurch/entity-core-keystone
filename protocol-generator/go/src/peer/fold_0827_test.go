@@ -169,12 +169,13 @@ func TestFoldProofFieldsOnEveryBinding(t *testing.T) {
 	}
 }
 
-// §5.2's order "… operation-existence (`501 unsupported_operation`, …) the last of them
-// → the `once` step, last"; §4.2b item 3; §5.2 "a `once` request naming an operation the
-// handler does not implement is `501 unsupported_operation` and is not recorded". This
-// peer does not offer `once`: on an implemented operation `once` is 501 once_unsupported;
-// on an unimplemented one it is 501 unsupported_operation; and the same (author,
-// request_id) then runs without `once` (nothing was recorded).
+// Re-derived at 0.8.3.40 (`once` leaves the core; §2.10): `once` is an unknown member and
+// is ignored, so §5.2's order ends at operation-existence → the handler. On an
+// unimplemented operation `once` is 501 unsupported_operation (operation-existence); on an
+// implemented one it is served, 200; and the same (author, request_id) runs again —
+// nothing is recorded, and a repeat is never refused for repeating.
+// BEFORE (0.8.3.27 until 2026-12-01): `once` on an implemented operation was 501
+// once_unsupported (the `once` step, last before the handler).
 func TestFoldOnceAfterOperationExistence(t *testing.T) {
 	for _, ch := range []string{session.ChannelECS, session.ChannelPlain} {
 		f := newRDOn(t, ch, WithOpenGrants())
@@ -197,7 +198,8 @@ func TestFoldOnceAfterOperationExistence(t *testing.T) {
 			code          string
 		}{
 			{"once on an unimplemented operation", "frobnicate", "once-x", true, 501, "unsupported_operation"},
-			{"once on an implemented operation", "get", "once-g", true, 501, "once_unsupported"},
+			{"once on an implemented operation: served as if absent", "get", "once-g", true, 200, ""},
+			{"the same (author, request_id) again, once: served", "get", "once-g", true, 200, ""},
 			{"the same (author, request_id) as the first, valid operation, no once: runs", "get", "once-x", false, 200, ""},
 			{"control: unimplemented operation, no once", "frobnicate", "plain-x", false, 501, "unsupported_operation"},
 		} {
@@ -209,10 +211,11 @@ func TestFoldOnceAfterOperationExistence(t *testing.T) {
 	}
 }
 
-// The same order at an entity-native handler: "operation-existence (`501
-// unsupported_operation`, a handler with no runnable body included) the last of them →
-// the `once` step". A bodiless handler with `once` is 501 unsupported_operation; a
-// runnable one is 501 once_unsupported, and 200 without `once`.
+// The same order at an entity-native handler: operation-existence (`501
+// unsupported_operation`, a handler with no runnable body included) is the last refusal.
+// A bodiless handler with `once` is 501 unsupported_operation; a runnable one is served
+// with or without `once` (0.8.3.40, §2.10). BEFORE (until 2026-12-01): a runnable one with
+// `once` was 501 once_unsupported.
 func TestFoldOnceEntityNative(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
@@ -226,7 +229,7 @@ func TestFoldOnceEntityNative(t *testing.T) {
 		code      string
 	}{
 		{"no runnable body, once", "app/fo-nobody", true, 501, "unsupported_operation"},
-		{"a runnable body, once", "app/fo-lit", true, 501, "once_unsupported"},
+		{"a runnable body, once (ignored)", "app/fo-lit", true, 200, ""},
 		{"control: a runnable body, no once", "app/fo-lit", false, 200, ""},
 	} {
 		env := f.cc.BuildExecute(f.me, "/"+f.p.localPeer+"/"+row.rel, "run",
@@ -292,10 +295,13 @@ func withExecField(t *testing.T, author Identity, env Envelope, extra cbor.Pair)
 	return out
 }
 
-// §5.2's order: member types → address gate → structure (`once: true` with no author is
-// structure) on a non-connect path; §6.5 puts the connect path's `once` refusal right
-// after member types. So an invalid path carrying `once: true` and no author is 400
-// invalid_path, a valid foreign-free path 400 invalid_request, and renew 400.
+// Re-derived at 0.8.3.40: §5.2's structure step no longer refuses `once` (it is an unknown
+// member, §2.10), and §4.7 step 4 no longer refuses it on a connect operation. So an
+// invalid path carrying `once: true` and no author is still 400 invalid_path (the
+// address gate), a local path is what an unauthored non-connect EXECUTE always is — 401
+// authentication_failed, the signature step — and renew is served, 200.
+// BEFORE (until 2026-12-01): the local path was 400 invalid_request (structure: `once`
+// with no author) and renew 400 invalid_request (D-7).
 func TestFoldOnceNoAuthorAfterTheAddress(t *testing.T) {
 	f := newRDOn(t, session.ChannelECS)
 	defer f.done()
@@ -312,8 +318,8 @@ func TestFoldOnceNoAuthorAfterTheAddress(t *testing.T) {
 		code   string
 	}{
 		{"invalid path, once, no author", mk("/foo/system/tree"), 400, "invalid_path"},
-		{"local path, once, no author", mk("/" + f.p.localPeer + "/system/tree"), 400, "invalid_request"},
-		{"renew, once, no author", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(true))), 400, "invalid_request"},
+		{"local path, once, no author", mk("/" + f.p.localPeer + "/system/tree"), 401, "authentication_failed"},
+		{"renew, once, no author", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(true))), 200, ""},
 	} {
 		r, ok, _ := f.cc.SendWithin(row.env, 5*time.Second)
 		if !ok {

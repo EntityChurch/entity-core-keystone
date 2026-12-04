@@ -113,6 +113,13 @@ public final class Socket: @unchecked Sendable {
             if !closed { closed = true; shutdown(fd, Int32(SHUT_RDWR)); Glibc.close(fd) }
         }
     }
+
+    /// End the stream in both directions WITHOUT releasing the descriptor (so no other socket
+    /// can reuse the number under a blocked reader): every blocked read and write on it returns.
+    /// The dial bound (§4.10(i)) uses it to end an establishment that ran out of time.
+    func shutdownBoth() {
+        lock.withLock { if !closed { _ = shutdown(fd, Int32(SHUT_RDWR)) } }
+    }
 }
 
 /// A TCP listener.
@@ -159,7 +166,10 @@ public final class Listener: @unchecked Sendable {
 
     /// Open a TCP stream (blocking connect) to an IPv4 literal (`localhost` reads as
     /// 127.0.0.1). The stream carries nothing until the binding's exchange runs over it.
-    static func tcpConnect(host: String = "127.0.0.1", port: UInt16) throws -> Socket {
+    ///
+    /// -41-B G14 (§4.10(i)): `timeoutMs` bounds the connect itself — a non-blocking connect
+    /// awaited with `poll`, then the socket returned to blocking mode. `nil` blocks as before.
+    static func tcpConnect(host: String = "127.0.0.1", port: UInt16, timeoutMs: Int32? = nil) throws -> Socket {
         let h = host == "localhost" ? "127.0.0.1" : host
         var a = in_addr()
         guard inet_pton(AF_INET, h, &a) == 1 else { throw SocketError.cannotConnect }
@@ -169,12 +179,24 @@ public final class Listener: @unchecked Sendable {
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_addr = a
         addr.sin_port = port.bigEndian
+        let flags = fcntl(s, F_GETFL, 0)
+        if timeoutMs != nil { _ = fcntl(s, F_SETFL, flags | O_NONBLOCK) }
         let r = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard r == 0 else { Glibc.close(s); throw SocketError.cannotConnect }
+        if r != 0 {
+            guard let t = timeoutMs, errno == EINPROGRESS else { Glibc.close(s); throw SocketError.cannotConnect }
+            var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+            guard poll(&pfd, 1, t) == 1 else { Glibc.close(s); throw SocketError.cannotConnect }
+            var err: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0, err == 0 else {
+                Glibc.close(s); throw SocketError.cannotConnect
+            }
+        }
+        if timeoutMs != nil { _ = fcntl(s, F_SETFL, flags) }
         return Socket(fd: s)
     }
 }

@@ -93,8 +93,11 @@ let al2_al6 ~check =
   let d ?(c = conn) env = match Peer.dispatch p c env with Some r -> Sess.answer_of r | None -> (-1, "NONE") in
   row ~check "AL2b ANTECEDENT: renew on an established session" (sc (d (renew []))) "200";
   row ~check "AL2b ANTECEDENT: renew with once: false (read as absent)" (sc (d (renew [ (Cbor.Text "once", Cbor.Bool false) ]))) "200";
-  row ~check "AL2b renew carrying once: true (no author)" (sc (d (renew once))) "400 invalid_request";
-  row ~check "AL2b renew carrying once: true and expires_at (still no author)"
+  (* 0.8.3.40 (`once` leaves the core): §4.7 step 4 no longer refuses `once: true`; it is an
+     unknown member, ignored (§2.10). Re-derived, count unchanged. BEFORE (until
+     2026-12-01): "AL2b renew carrying once: true (no author)" -> 400 invalid_request. *)
+  row ~check "AL2b renew carrying once: true (no author): ignored, served (0.8.3.40)" (sc (d (renew once))) "200";
+  row ~check "AL2b renew carrying once: true and expires_at: expires_at's refusal (D-13), once changes nothing"
     (sc (d (renew (once @ exp_in 60_000L)))) "400 invalid_request";
   (* Re-pointed by amendment DRAFT 2 D-7 (count unchanged): `once: true` on a connect
      operation is judged at §4.7 step 4, after operation-existence (step 2), so an
@@ -130,8 +133,9 @@ let al_wire ~check =
   in
   let rn = renew ~rid:"rw" once in
   let r = Sess.rpc_env c rn in
-  row ~check "AL2a wire: an established session's renew carrying once: true"
-    (match r with Some e -> sc (Sess.answer_of e) | None -> "NO FRAME") "400 invalid_request";
+  (* 0.8.3.40: served (was 400 invalid_request until 2026-12-01). *)
+  row ~check "AL2a wire: an established session's renew carrying once: true is served (0.8.3.40)"
+    (match r with Some e -> sc (Sess.answer_of e) | None -> "NO FRAME") "200";
   check "AL2a ... signed and named" (signed_named rn r);
   let mt = echo p ~rid:"mw" ~extra:[ (Cbor.Text "uri", Cbor.Text "/foo/app/x"); (Cbor.Text "operation", Cbor.Uint 7L) ] who in
   let r = Sess.rpc_env c mt in
@@ -270,10 +274,12 @@ let al7 ~check =
   in
   check "AL7 execute declares audience: system/peer-id, optional (the oracle's render)"
     (decl "system/protocol/execute" "audience" = (Some (Cbor.Text "system/peer-id"), Some (Cbor.Bool true)));
-  check "AL7 hello declares once_max_ms: primitive/uint, optional"
-    (decl "system/protocol/connect/hello" "once_max_ms" = (Some (Cbor.Text "primitive/uint"), Some (Cbor.Bool true)));
-  check "AL7 authenticate declares once_max_ms: primitive/uint, optional"
-    (decl "system/protocol/connect/authenticate" "once_max_ms" = (Some (Cbor.Text "primitive/uint"), Some (Cbor.Bool true)));
+  (* 0.8.3.40 (TYPE-SYSTEM 4.12 §9.2, §9.3): hello and authenticate no longer declare
+     `once_max_ms`. BEFORE (until 2026-12-01): each declared it primitive/uint, optional. *)
+  check "AL7 hello declares no once_max_ms (0.8.3.40)"
+    (decl "system/protocol/connect/hello" "once_max_ms" = (None, None));
+  check "AL7 authenticate declares no once_max_ms (0.8.3.40)"
+    (decl "system/protocol/connect/authenticate" "once_max_ms" = (None, None));
   let p = rd_peer () in
   check "AL7 ... and the hello this peer SENDS carries no once_max_ms (once is not offered)"
     (Model.field (Peer.hello_entity p) "once_max_ms" = None)

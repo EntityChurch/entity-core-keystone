@@ -109,7 +109,7 @@ let c6_remove ~check =
   (* controls: CAS and the caller-path check come before the removal *)
   Store.bind st ~path t;
   row ~check "C6-REMOVE control: removal with a non-matching expected_hash"
-    (fst (put_req p c conn (cap, capsig) path [ ("expected_hash", Cbor.Bytes (String.make 33 '\x01')) ])) (409, "hash_mismatch");
+    (fst (put_req p c conn (cap, capsig) path [ ("expected_hash", Cbor.Bytes ("\x00" ^ String.make 32 '\x01')) (* -41-A Z2: re-pointed to a well-formed 0x00 hash; 33 x 0x01 is an unrun format *) ])) (409, "hash_mismatch");
   check "C6-REMOVE control: ... the binding stays" (Store.hash_at st ~path = Some t.Model.hash);
   row ~check "C6-REMOVE control: removal with the matching expected_hash"
     (fst (put_req p c conn (cap, capsig) path [ ("expected_hash", Cbor.Bytes t.Model.hash) ])) (200, "");

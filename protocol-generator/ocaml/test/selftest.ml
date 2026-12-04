@@ -810,6 +810,9 @@ let () =
   (* core 0.8.3.34-.39 (2026-11-27): -K step 4b, nonce, a failed marker, -M, -P, -37-A at
      the sender and reentry_ancestors (test/m1_fold39.ml). *)
   M1_fold39.fold39 ~check;
+  (* 2026-12-01: the release drafts -41-A DRAFT 6, -41-B DRAFT 9, -41-C DRAFT 7, the rows
+     the candidate oracle does not drive (test/m1_d41.ml). *)
+  M1_d41.d41 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1041,8 +1044,22 @@ let () =
        in that file). Re-pointed, count unchanged: m1_k2 CHAIN's two record rows (step 4b is not
        a chain step), m1_session S3's bare "nonce" residue needle (the token carries one).
        See run-s2.sh.
+     2730 = 2728 + 2 (2026-12-01, core 0.8.3.40-.41): + m1_fold39 "P B1" 2 (a failed
+       replacement marker unbinds the fresh issuance record; plant P-B1 turned exactly those
+       two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
+       that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
+       m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     2804 = 2802 + 2 (2026-12-01, -41-B G14 DRAFT 10 driven at the transport: the silent and the
+     dripping counterpart, test/m1_d41.ml g14; plant P-G14 in its header).
+     2802 = 2730 + 72 (2026-12-01, the release drafts -41-A DRAFT 6, -41-B DRAFT 9, -41-C
+       DRAFT 7; test/m1_d41.ml 72): Z 23, Z6/R28 13, G9 2, ZH 4, G4M 5, G7 3, F2 7, F4 6, F9 6
+       -- the rows the candidate oracle does not drive. Re-pointed, count unchanged: 13
+       fixtures that leaned on the store for a chain's identities (G7: B4, D2, PB), on a
+       granter-less caller capability at configure (F2: R-u (6), Q-2), on a 33 x 0x01
+       "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
+       ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2728 in
+  let floor = 2804 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

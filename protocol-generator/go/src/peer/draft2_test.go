@@ -211,7 +211,9 @@ func TestDraft2D1AuthenticateMemberTypes(t *testing.T) {
 		extra  []cbor.Pair
 	}{
 		{"audience: 1", nil, []cbor.Pair{cbor.Entry("audience", cbor.Uint(1))}},
-		{"once: 5", nil, []cbor.Pair{cbor.Entry("once", cbor.Uint(5))}},
+		// 0.8.3.40: `once: 5` left this table (an unknown member, ignored — asserted to
+		// establish below); `deliver_to: 5` keeps a second member-types row in its place.
+		{"deliver_to: 5", nil, []cbor.Pair{cbor.Entry("deliver_to", cbor.Uint(5))}},
 		{"params = {}", &emptyMapV, nil},
 		{"resource: {targets: 5}", nil, []cbor.Pair{cbor.Entry("resource", cbor.NewMap(cbor.Entry("targets", cbor.Uint(5))))}},
 	} {
@@ -222,6 +224,17 @@ func TestDraft2D1AuthenticateMemberTypes(t *testing.T) {
 		}
 		if a, err := readFrameOn(t, w); err != session.ErrPeerClosed {
 			t.Errorf("D-1 %s: after the refusal %s (%v), want the responder's CLOSE (session refused)", row.what, a, err)
+		}
+		w.Close()
+	}
+	// 0.8.3.40 (`once` left the core): `once: 5` on a pre-establishment authenticate is
+	// an unknown member, not a mistyped one, so the authenticate establishes (§2.10).
+	// BEFORE (until 2026-12-01): a row of the refusal table above.
+	{
+		w := rawSession(t, ln.Addr().String(), p.LocalPeer())
+		a := rxSend(t, w, rawAuthenticate(t, w, me, nil, cbor.Entry("once", cbor.Uint(5))))
+		if !a.got || a.status != 200 || a.rid != "d1" {
+			t.Errorf("D-1 pre-establishment authenticate, once: 5 (unknown since 0.8.3.40): %s, want 200 rid=d1", a)
 		}
 		w.Close()
 	}
@@ -525,9 +538,12 @@ func TestDraft2D6SenderWritesNoAuthor(t *testing.T) {
 
 // ── D-7 · `once: true` on a connect operation ───────────────────────────────
 
-// D-7: judged at §4.7 step 4 — an unimplemented connect operation is 501, a second
-// `authenticate` 409, `renew` 400; `once: 5` is member types' 400 (step 1a); `once:
-// false` is no `once`.
+// D-7 WITHDRAWN at 0.8.3.40 (`once` leaves the core), re-derived from §2.10: `once` of
+// any value is an unknown member on a connect EXECUTE and is ignored. An unimplemented
+// connect operation is still 501 and a second `authenticate` still 409 — for being what
+// they are, not for `once` — and `renew` and a first `authenticate` carrying it are
+// served. BEFORE (DRAFT 2 until 2026-12-01): `renew` + `once: true` 400 at §4.7 step 4,
+// `once: 5` 400 at member types, a first `authenticate` + `once: true` 400 not established.
 func TestDraft2D7OnceOnConnect(t *testing.T) {
 	f := newRDOn(t, session.ChannelECS)
 	defer f.done()
@@ -539,8 +555,8 @@ func TestDraft2D7OnceOnConnect(t *testing.T) {
 		code   string
 	}{
 		{"ping + once: true", connectWith(f.cc, "ping", onceT), 501, "unsupported_operation"},
-		{"renew + once: true", connectWith(f.cc, "renew", onceT), 400, "invalid_request"},
-		{"renew + once: 5", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Uint(5))), 400, "invalid_request"},
+		{"renew + once: true", connectWith(f.cc, "renew", onceT), 200, ""},
+		{"renew + once: 5", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Uint(5))), 200, ""},
 		{"renew + once: false", connectWith(f.cc, "renew", cbor.Entry("once", cbor.Bool(false))), 200, ""},
 	} {
 		s, c := sendStatus(t, f, row.env, row.what)
@@ -552,13 +568,13 @@ func TestDraft2D7OnceOnConnect(t *testing.T) {
 	a, inc := r.authWith(true, nil)
 	out := connectHandler{r.p}.handleOp("authenticate", &dispatchCtx{exec: MakeExecute("x", "system/protocol/connect", "authenticate", a, withOnce()), conn: r.c, included: inc})
 	wantRow(t, "D-7 second authenticate + once: true", out.status, ocCode(out), 409, "connection_already_established")
-	// First authenticate + once: true → 400, not established.
+	// First authenticate + once: true → 200, established (`once` ignored).
 	g := newRF(t)
 	a, inc = g.authWith(true, nil)
 	out = connectHandler{g.p}.handleOp("authenticate", &dispatchCtx{exec: MakeExecute("x", "system/protocol/connect", "authenticate", a, withOnce()), conn: g.c, included: inc})
-	wantRow(t, "D-7 first authenticate + once: true", out.status, ocCode(out), 400, "invalid_request")
-	if g.c.established {
-		t.Error("D-7 first authenticate + once: true: the session was established")
+	wantRow(t, "D-7 first authenticate + once: true", out.status, ocCode(out), 200, "")
+	if !g.c.established {
+		t.Error("D-7 first authenticate + once: true: the session was not established")
 	}
 }
 
@@ -716,14 +732,26 @@ func TestDraft2PartBCompiledHandlerGrant(t *testing.T) {
 
 // ── Zero `authenticate` grant.token (§3.9) ──────────────────────────────────
 
-// `grant: {token: 33 zero bytes}`, nothing included → 400 invalid_request (§3.9: the
-// zero value is never a valid content hash). Keystone's own defect.
+// Re-derived at -41-A Z-h / Z-i (CSF-14, decided once Z1 gives the zero hash its bytes):
+// `grant: {token: ZERO_HASH}` establishes — nothing at authenticate resolves `token`
+// (§4.4), so a well-formed hash naming nothing confers nothing and is refused nowhere.
+// `token: h''`, or a zero run that is not ZERO_HASH (0x00 ‖ 0x00×31: a wrong width), is
+// not of its declared type: §4.7 step 4's 400 invalid_request.
+// BEFORE (2026-10-18 until 2026-12-01): ZERO_HASH was 400 invalid_request, read off §3.9.
 func TestDraft2ZeroGrantToken(t *testing.T) {
 	f := newRF(t)
 	s, c := f.auth(map[string]cbor.Value{"grant": cbor.NewMap(cbor.Entry("token", cbor.Bytes(make([]byte, 33))))})
-	f.want("zero grant.token", s, c, 400, "invalid_request")
-	if f.c.established {
-		t.Error("zero grant.token: the session was established")
+	f.want("ZERO_HASH grant.token", s, c, 200, "")
+	if !f.c.established {
+		t.Error("ZERO_HASH grant.token: the session was not established")
+	}
+	for what, tok := range map[string][]byte{"h''": {}, "0x00 ‖ 0x00×31": make([]byte, 32)} {
+		h := newRF(t)
+		s, c := h.auth(map[string]cbor.Value{"grant": cbor.NewMap(cbor.Entry("token", cbor.Bytes(tok)))})
+		h.want("grant.token "+what, s, c, 400, "invalid_request")
+		if h.c.established {
+			t.Errorf("grant.token %s: the session was established", what)
+		}
 	}
 	g := newRF(t)
 	tok := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("k31", cbor.Uint(2))))

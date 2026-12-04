@@ -7,6 +7,8 @@
 //        chain refusal (`unresolvable_grantee` is §3.3's authz carve-out, part of the chain step).
 //   AL-2 `once: true` with no `author` → 400 invalid_request, including on a session's own
 //        `renew` — signed and named. `once: false` is read as absent.
+//        RE-DERIVED at 0.8.3.40 (`once` leaves the core, §2.10; §4.7 step 4 no longer refuses
+//        it): `renew` carrying `once: true` is served, 200, signed and named.
 //   AL-3 a frame whose root reads (liberally) as an EXECUTE_RESPONSE and which fails the receive
 //        boundary is discarded and counted, and NO frame is written back.
 //   AL-4 a response is matched only to the outstanding call with its `request_id` AND its name.
@@ -164,8 +166,10 @@ final class AlignK29Tests: XCTestCase {
 
     // MARK: - AL-2, `once` with no author
 
-    /// On the wire, on an established session: `renew` carrying `once: true` (with and without
-    /// `expires_at`) → 400 invalid_request, signed and named; `once: false` is absent → 200.
+    /// On the wire, on an established session: `renew` carrying `once: true` → 200, signed and
+    /// named (0.8.3.40: an unknown member, ignored; the sender drops `expires_at` on a connect
+    /// EXECUTE, D-13, so both rows send `once` alone); `once: false` is absent → 200.
+    /// BEFORE (until 2026-12-01): `once: true` → 400 invalid_request (D-7).
     func testAL2OnceWithNoAuthorOnRenew() async throws {
         let (conn, s) = try await established(811)
         defer { s.close() }
@@ -174,7 +178,7 @@ final class AlignK29Tests: XCTestCase {
                 requestID: "al2-\(ea == nil ? "a" : "b")", uri: "system/protocol/connect", operation: "renew",
                 params: try Model.emptyParams(), expiresAt: ea, once: true))
             let a = try await ask(s, bytes, what)
-            XCTAssertEqual(status(a), 400, what); XCTAssertEqual(code(a), "invalid_request", what)
+            XCTAssertEqual(status(a), 200, "\(what) (\(code(a) ?? ""))")
             XCTAssertTrue(signed(a, by: local), "\(what): signed")
             XCTAssertEqual(named(a), try Wire.decodeEnvelope(bytes).name, "\(what): named")
         }

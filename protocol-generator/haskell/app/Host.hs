@@ -407,13 +407,11 @@ checkMode addr = do
           let future = [(VText "expires_at", VUInt (t + 60000))]
               -- CHECKS.md §1.3: past = now - 360 s, beyond any skew a responder declares
               past = [(VText "expires_at", VUInt (t - 360000))]
+              -- 0.8.3.40: `once` left the core; every row that carries it expects the
+              -- answer of the same request without it (CHECKS.md rows 7, 8, 14–17).
+              -- BEFORE (until 2026-12-01): §4.2b's refusals, the once arm read off the
+              -- responder's hello (once_max_ms).
               onceT = [(VText "once", VBool True)]
-              -- §4.2b items 2, 4, 7 (CHECKS.md §2.1): the responder's hello decides.
-              onceMax = uintField (dHello d) "once_max_ms"
-              onceWant = case onceMax of
-                Just m | m < 60000 -> (== (400, Just "invalid_request"))
-                Just _ -> ((== 200) . fst)
-                Nothing -> (== (501, Just "once_unsupported"))
           case credOf identA dR of
             Nothing -> forM_ (credRows) (\n -> report False n "authenticate delivered no usable grant")
             Just credA -> do
@@ -428,10 +426,13 @@ checkMode addr = do
               rid' "chk-own-exp" >>= \rid -> exchange (authoredGet aud credA credA rid future) >>= expect "own_with_expiry" ((== 200) . fst)
               -- 6 expired (§3.2, §5.2: the author's deadline)
               rid' "chk-expired" >>= \rid -> exchange (authoredGet aud credA credA rid past) >>= expect "expired" (== (403, Just "request_expired"))
-              -- 7 once_no_expiry (§4.2b item 1)
-              rid' "chk-once-noexp" >>= \rid -> exchange (authoredGet aud credA credA rid onceT) >>= expect "once_no_expiry" (== (400, Just "invalid_request"))
-              -- 8 once_unsupported (§4.2b items 2, 4, 7; the arm is the hello's)
-              rid' "chk-once" >>= \rid -> exchange (authoredGet aud credA credA rid (onceT ++ future)) >>= expect "once_unsupported" onceWant
+              -- 7 once_ignored_no_expiry (§2.10; §4.2a, as row 4)
+              r7 <- rid' "chk-once-noexp" >>= \rid -> exchange (authoredGet aud credA credA rid onceT)
+              if plain
+                then expect "once_ignored_no_expiry" (== (400, Just "invalid_request")) r7
+                else expect "once_ignored_no_expiry" ((== 200) . fst) r7
+              -- 8 once_ignored (§2.10: an unknown member; never 501 once_unsupported)
+              rid' "chk-once" >>= \rid -> exchange (authoredGet aud credA credA rid (onceT ++ future)) >>= expect "once_ignored" ((== 200) . fst)
               -- a second identity B: its own session, its own grant, closed
               (identB, db) <- dialFresh
               case db >>= \dB -> maybe (Left "B received no grant") (\c -> Right (dB, c)) (credOf identB dB) of
@@ -464,26 +465,20 @@ checkMode addr = do
                   -- after the signature, before every chain refusal; row 11 is its
                   -- control)
                   rid' "chk-exp-chain" >>= \rid -> exchange (authoredGet aud credB credA rid past) >>= expect "expired_before_chain" (== (403, Just "request_expired"))
-              -- 14 once_unimplemented_operation (§5.2's order: operation-existence, then
-              -- the `once` step; §4.2b item 3). The STRUCTURE step precedes both, and
-              -- it holds "at a peer that offers once, an expires_at past its declared
-              -- lifetime" (§5.2; §4.2b item 4): so at a responder whose once_max_ms is
-              -- under 60 000 this request is 400 invalid_request, and 501
-              -- unsupported_operation everywhere else. CHECKS.md gives the 501 alone.
+              -- 14 once_unimplemented_operation (§6.5 operation-existence; §2.10: `once`
+              -- changes nothing)
               onceRid <- rid' "chk-once-unimpl"
-              let onceStructural = maybe False (< 60000) onceMax
-              r14 <- exchange (authoredOp "frobnicate" aud credA credA onceRid (onceT ++ future))
-              if onceStructural
-                then expect "once_unimplemented_operation" (== (400, Just "invalid_request")) r14
-                else expect "once_unimplemented_operation" (== (501, Just "unsupported_operation")) r14
-              -- 15 once_unimplemented_no_record (§5.2: "is 501 unsupported_operation
-              -- and is not recorded"): the same author and request_id, `get`
-              exchange (authoredGet aud credA credA onceRid (onceT ++ future)) >>= expect "once_unimplemented_no_record" (\sc -> onceWant sc && fst sc /= 409)
+              exchange (authoredOp "frobnicate" aud credA credA onceRid (onceT ++ future)) >>= expect "once_unimplemented_operation" (== (501, Just "unsupported_operation"))
+              -- 15 once_ignored_same_request_id (§2.10; §3.3: 409 duplicate_request_id is
+              -- not a core code since 0.8.3.40): the same author and request_id, `get`
+              exchange (authoredGet aud credA credA onceRid (onceT ++ future)) >>= expect "once_ignored_same_request_id" (\sc -> fst sc == 200)
               -- 16 once_false_is_absent (§3.2; §5.2)
               rid' "chk-once-false" >>= \rid -> exchange (authoredGet aud credA credA rid (future ++ [(VText "once", VBool False)])) >>= expect "once_false_is_absent" ((== 200) . fst)
-          -- 17 renew_once_no_author (§5.2: the structure step covers every EXECUTE,
-          -- connect included; §4.2b item 1; §6.5)
-          freshRid "chk-renew-once" >>= \rid -> exchange (renewEnv rid [(VText "once", VBool True)]) >>= expect "renew_once_no_author" (== (400, Just "invalid_request"))
+          -- 17 renew_once_ignored (§4.7 step 4 no longer refuses `once`, 0.8.3.40; §2.10).
+          -- It mints, so it revokes the token row 3 delivered (§4.2, 0.8.3.41); no later
+          -- row here presents the session grant (18–19 are unsigned, 20–21 renew for
+          -- themselves, 22–24 dial sessions of their own), so nothing is adopted from it.
+          freshRid "chk-renew-once" >>= \rid -> exchange (renewEnv rid [(VText "once", VBool True)]) >>= expect "renew_once_ignored" ((== 200) . fst)
           -- 18 member_types_before_address / 19 address_gate_invalid_path (§5.2's
           -- order; §4.7's address table): `/foo/...` fails validate_absolute_path (its
           -- first segment is no peer-id); a mistyped audience is judged first.
@@ -577,8 +572,8 @@ checkMode addr = do
 -- | The rows that need the session's grant (4-16), printed FAIL when it is missing.
 credRows :: [String]
 credRows =
-  [ "own_no_expiry", "own_with_expiry", "expired", "once_no_expiry", "once_unsupported"
+  [ "own_no_expiry", "own_with_expiry", "expired", "once_ignored_no_expiry", "once_ignored"
   , "carried_runs", "carried_no_expiry", "carried_carrier_grant", "two_authors_one_request_id"
-  , "expired_before_chain", "once_unimplemented_operation", "once_unimplemented_no_record"
+  , "expired_before_chain", "once_unimplemented_operation", "once_ignored_same_request_id"
   , "once_false_is_absent"
   ]

@@ -45,8 +45,11 @@ var floorTypeHashes = map[string]string{
 	// and c3b51a03…4371).
 	// The fold (core 0.8.3.27 §3.8, ENTITY-NATIVE-TYPE-SYSTEM 4.8): session-proof's
 	// `channel` and `declarations` REQUIRED (was 251c1e50…4335, both optional).
-	"system/protocol/connect/authenticate":  "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
-	"system/protocol/connect/hello":         "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
+	// 0.8.3.40 (`once` leaves the core, TYPE-SYSTEM 4.12): hello and authenticate lose
+	// `once_max_ms` and return to their pre-AL-7 values, each equal to the oracle's render
+	// at go 934d066e (with it they were 5fc0a6a1…7398 and 83872d91…0652).
+	"system/protocol/connect/authenticate":  "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371",
+	"system/protocol/connect/hello":         "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3",
 	"system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
 	// Core §3.3's `{code, message?}`, equal to the oracle's render of the spec's block (go
 	// 14ac2151); with EXTENSION-CONTINUATION's `rejected_marker` it was 5b20c13a…9e5e (corpus).
@@ -55,7 +58,9 @@ var floorTypeHashes = map[string]string{
 	// `durability` removed from execute and its response. THIS PEER'S RENDER, confirmed by the
 	// oracle's type_system_protocol_execute{,_response}_match; with the fields they were
 	// 43e08459…3921 and 10774ace…3d02.
-	"system/protocol/execute": "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38",
+	// 0.8.3.40: `once` removed, equal to the oracle's render at go 934d066e (with it,
+	// 0168a521…ca38).
+	"system/protocol/execute": "002dedb60f351934055a460a9983f262ab6e53036bd45196b683d4a77775f7a3",
 	// arch -27-a §3.2's three ruled core rows (2026-11-27), each equal to the oracle's render of
 	// the spec's block (go 14ac2151's type_system_*_match "local" hash):
 	// + `budget_consumed` (primitive/uint, optional, core §3.3); without it, 5dc73695…15c2.

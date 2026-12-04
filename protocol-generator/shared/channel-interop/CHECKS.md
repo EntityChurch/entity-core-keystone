@@ -7,7 +7,7 @@ every binding is measured with one list. The driver is `tools/channel-interop/`;
 port of this list; **this document is the list**, and a host whose rows disagree with it is the
 thing to fix.
 
-**What it is derived from.** Row 3's adoption rule is `0.8.3.38` §4.2 (`v0.8.3.39/`); the rest is `ENTITY-CORE-PROTOCOL` `0.8.3.28` as vendored in
+**What it is derived from.** Rows 7, 8, 14–17 are `0.8.3.40`'s (`once` leaves the core) and row 3's adoption rule is `0.8.3.41` §4.2, both read in `v0.8.3.41/`; the rest is `ENTITY-CORE-PROTOCOL` `0.8.3.28` as vendored in
 `protocol-generator/shared/spec-data/v0.8.3.28/` (the `0.8.3.27` fold plus a restatement fix that
 changes no rule) and the three binding documents beside it, `channels/ENTITY-CHANNEL-{ECS,TLS13,PLAIN}.md`.
 Every expectation below cites the section it is read from. Nothing here is read from any
@@ -82,7 +82,7 @@ check: done N pass, M fail
 ## 2. The rows
 
 Expected answers are `status code`. **Where the column for a binding is blank it is the same as
-`ecs`.** "once arm" is §2.1's.
+`ecs`.**
 
 | # | row | the request | `ecs` | `tls13` | `plain` | section |
 |---|---|---|---|---|---|---|
@@ -92,17 +92,17 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 | 4 | `own_no_expiry` | *get*, no `expires_at` | `200` | `200` | `400 invalid_request` | §4.2a (an own request on a secure binding needs none; every authored request on `plain` is unprotected) |
 | 5 | `own_with_expiry` | *get*, `expires_at` = later | `200` | | | §4.2a; §3.2 |
 | 6 | `expired` | *get*, `expires_at` = past | `403 request_expired` | | | §3.2; §5.2 (the author's deadline) |
-| 7 | `once_no_expiry` | *get*, `once: true`, no `expires_at` | `400 invalid_request` | | | §4.2b item 1; §5.2 (structure) |
-| 8 | `once_unsupported` | *get*, `once: true`, `expires_at` = later | once arm | | | §4.2b items 2, 4, 7; §5.2 (the `once` step) |
+| 7 | `once_ignored_no_expiry` | *get*, `once: true`, no `expires_at` | `200` | `200` | `400 invalid_request` | §2.10 (`once` is an unknown member, ignored, since `0.8.3.40`); §4.2a (as row 4) |
+| 8 | `once_ignored` | *get*, `once: true`, `expires_at` = later | `200` | | | §2.10 (`0.8.3.40`: an unknown member; never `501 once_unsupported`, a withdrawn code) |
 | 9 | `carried_runs` | *get* authored by *B* under *B*'s own grant, carried on the client's session, `expires_at` = later | `200` | | | §4.2a |
 | 10 | `carried_no_expiry` | as 9, no `expires_at` | `400 invalid_request` | | | §4.2a (a carried request is unprotected); §5.2 (structure) |
 | 11 | `carried_carrier_grant` | as 9, under the **client's** grant | `403 capability_denied` | | | §4.2a (a carried request runs under its own capability only); §5.2 (the leaf grantee is not the author) |
 | 12 | `two_authors_one_request_id` | the client's *get* and *B*'s carried *get*, concurrently, one `request_id` | both `200`, each named for its own envelope | | | §3.3 (*Correlation*); §6.11 (b) |
 | 13 | `expired_before_chain` | as 11, `expires_at` = past | `403 request_expired` | | | §5.2's order: the deadline before every chain refusal (row 11 is its control) |
-| 14 | `once_unimplemented_operation` | `system/tree:frobnicate`, `once: true`, `expires_at` = later, `request_id` = R | `501 unsupported_operation`; **at a peer that offers `once` with `once_max_ms` < 60 000, `400 invalid_request`** (§5.2's structure step comes first) | | | §5.2's order (structure; operation-existence, then the `once` step); §4.2b items 3–4; §6.5 |
-| 15 | `once_unimplemented_no_record` | *get*, `once: true`, `expires_at` = later, the same author and `request_id` R as 14 | once arm, and never `409 duplicate_request_id` | | | §5.2 (*"… is `501 unsupported_operation` and is not recorded"*); §4.2b item 3 |
-| 16 | `once_false_is_absent` | *get*, `expires_at` = later, `once: false` | `200` | | | §3.2; §5.2 (*`once: false` is the same request as no `once`*) |
-| 17 | `renew_once_no_author` | `connect:renew` with `once: true` (no author) | `400 invalid_request` | | | §5.2 (the structure step covers every EXECUTE, `connect` included); §4.2b item 1; §6.5 |
+| 14 | `once_unimplemented_operation` | `system/tree:frobnicate`, `once: true`, `expires_at` = later, `request_id` = R | `501 unsupported_operation` | | | §6.5 (operation-existence); §2.10 (`once` changes nothing) |
+| 15 | `once_ignored_same_request_id` | *get*, `once: true`, `expires_at` = later, the same author and `request_id` R as 14 | `200`, and never `409 duplicate_request_id` | | | §2.10; §3.3 (`409 duplicate_request_id` is not a core code since `0.8.3.40`) |
+| 16 | `once_false_is_absent` | *get*, `expires_at` = later, `once: false` | `200` | | | §2.10 |
+| 17 | `renew_once_ignored` | `connect:renew` with `once: true` (no author) | `200`, signed and named; **the client then presents the token this renew delivered, in every later row** | | | §4.7 step 4 (`0.8.3.40`: no longer refuses `once`); §2.10; §4.2 (`0.8.3.41`: the fresh token's record revokes the one it replaces) |
 | 18 | `member_types_before_address` | unsigned EXECUTE, `uri` = `/foo/system/tree` (fails `validate_absolute_path`), `operation` `get`, `audience` = the integer `1` | `400 invalid_request` | | | §5.2's order (member types before the address); §4.7's address table |
 | 19 | `address_gate_invalid_path` | as 18 with `audience` = the responder's peer id (well-typed) | `400 invalid_path` | | | §4.7's address table; §6.5 (row 18's control) |
 | 20 | `response_not_answered` | an `EXECUTE_RESPONSE`, signed by the client over its root, answering a `request_id` the responder never sent; then `renew`, whose token the client then presents (row 3) | no frame back within 1.5 s; `renew` `200` | | | §3.3 (*A response is never answered*); §4.11; §6.5 |
@@ -111,15 +111,11 @@ Expected answers are `status code`. **Where the column for a binding is blank it
 | 23 | `included_unsupported_format` | as 22, the extra entry keyed under format code `0x7f` (32 zero bytes after it) | `400 unsupported_content_hash_format`, signed, no `request` | | | §4.11's table; §1.2 |
 | 24 | `included_empty` | *get*, `expires_at` = later, written with `included: {}` | `400 invalid_request`, signed, no `request` | | | §3.1 (an `included` with no entries is not the closed wrapper); §4.11 |
 
-### 2.1 The once arm (rows 8 and 15)
+### 2.1 Retired: the once arm
 
-The responder's `hello` decides it (§4.2b item 7: `once_max_ms` present means `once` is offered):
-
-| responder's `hello` | expected |
-|---|---|
-| no `once_max_ms` | `501 once_unsupported` (§4.2b item 2) |
-| `once_max_ms` < 60 000 | `400 invalid_request` — `later` is past its longest lifetime (§4.2b item 4; §5.2 structure) |
-| `once_max_ms` ≥ 60 000 | `200` — and for row 15, still `200`: row 14 left no record |
+Until `0.8.3.40` rows 8 and 15 read their answer off the responder's `hello` (`once_max_ms` present
+meant `once` was offered). `once` has left the core, so there is no arm: every responder serves a
+request carrying it as if the member were absent.
 
 ### 2.2 How rows 20–24 are read
 
@@ -154,3 +150,15 @@ The spike's host carried rows 1–12. At the fold:
   host acting as a server here sends no request, so the client cannot observe it. *The response's
   signature is the one over its root* (F127) is a caller-side rule — the client's own acceptance
   test — and is checked by each peer's unit tests, not by a server's answer.
+
+## 4. Changes at `0.8.3.40` and `0.8.3.41`
+
+- **`once` leaves the core (`0.8.3.40`).** Rows 7, 8, 14–17 are re-derived from §2.10: `once` is an
+  unknown member and is ignored. **Renamed, because the expectation flipped:** `once_no_expiry` →
+  `once_ignored_no_expiry` (was `400`; now row 4's answer), `once_unsupported` → `once_ignored`
+  (was the once arm; now `200`), `once_unimplemented_no_record` → `once_ignored_same_request_id`
+  (now `200`, never `409`), `renew_once_no_author` → `renew_once_ignored` (was `400`; §4.7 step 4
+  no longer refuses it, so `200`). **Same name, same answer:** `once_unimplemented_operation`
+  (`501`, §6.5) and `once_false_is_absent` (`200`). §2.1's once arm is retired.
+- **Row 17 now mints.** A served `renew` delivers a fresh token, and recording it revokes the one it
+  replaces (§4.2, `0.8.3.41`), so a client adopts row 17's token exactly as it adopts row 3's.

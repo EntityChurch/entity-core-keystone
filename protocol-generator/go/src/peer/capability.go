@@ -60,6 +60,14 @@ const (
 	// inside root trust (the chain step) and answered at once, capability_revoked when a
 	// link carried a marker, else capability_denied, ahead of scope and validity.
 	VerdictNoIssuanceRecord
+	// VerdictUnsupportedFormat — -41-B G4: an address the chain step resolves (the
+	// capability, the leaf grantee, a parent, a granter, an interior grantee, a listed
+	// multi-granter signer) is under a hash format this peer does not run (-> 400
+	// unsupported_content_hash_format, named). At the chain step: after the deadline.
+	VerdictUnsupportedFormat
+	// VerdictAuthorUnsupportedFormat — -41-B G4 at the signature step: the `author` is
+	// under a format this peer does not run (-> the same 400, before the deadline).
+	VerdictAuthorUnsupportedFormat
 )
 
 // ── S-8: one validity predicate, on the verifier's clock ─────────────────────
@@ -1212,32 +1220,131 @@ func collectChain(cap Entity, resolve resolveFn) ([]Entity, bool) {
 	}
 }
 
-// chainExceedsDepth is the §4.10(b) structural-bound pre-check: true if the
-// authority chain rooted at capability exceeds MaxChainDepth. Walks parent
-// pointers WITHOUT verifying signatures — depth is a purely structural property,
-// gated BEFORE the per-link authz walk so over-depth -> 400 chain_depth_exceeded
-// (structural excess), distinct from a 403 capability_denied authz failure (arch
-// ruling, v7.75 §4.10(b)). An UNREACHABLE parent is NOT a depth problem — it
-// returns false here and is left for the chain walk to deny (403).
-func chainExceedsDepth(store *Store, capability Entity, included Included) bool {
-	resolve := capResolve(included, store)
-	current := capability
-	depth := 0
-	for {
-		if depth > MaxChainDepth {
-			return true
-		}
-		ph, ok := current.Bytes("parent")
-		if !ok {
-			return false // root reached within bound
-		}
-		parent, ok := resolve(ph)
-		if !ok {
-			return false // unreachable — not a depth problem
-		}
-		current = parent
-		depth++
+// (chainExceedsDepth, §4.10(b)'s depth pre-check, walked the request's view —
+// `included` ∪ the content store — ahead of the leaf's grantee. It is gone (-41-B G7,
+// -41-C G11): depth is one outcome of the ONE collection over what the request carries,
+// collectCarriedChain, after the leaf's tests. BEFORE (until 2026-12-01): a caller's
+// leaf naming any parent P answered 400 chain_depth_exceeded exactly when this peer's
+// STORE held a chain 64 or more deep under P, and 403 otherwise — one bit about the
+// store, from a name (G7-b).)
+
+// ── -41-A Z1 / -41-B G4 / -41-C G9–G11: how a hash reads at an address site ──
+
+// hashClass is what a `system/hash` at a site that resolves it is.
+type hashClass int
+
+const (
+	hashOK         hashClass = iota
+	hashMalformed            // does not decode: empty, a truncated varint, an empty digest — whatever its code
+	hashUnrun                // decodes, under a format this peer does not run
+	hashWrongWidth           // under a format this peer runs, a digest of the wrong length
+)
+
+// runsHashFormat: the formats this peer RUNS, the ones it can name content under on the
+// wire. 0x00 alone — the receive boundary (hashForm) admits content under no other code
+// (0x01 included: it answers 400 unsupported_content_hash_format there), so an address
+// under any other code can never name something this peer holds.
+func runsHashFormat(code uint64) bool { return code == entitycore.FormatECFv1SHA256 }
+
+// classifyHash orders the tests as §4.11 and -41-C G9 do: malformed wins over the
+// format, and the format precedes the width. (ZERO_HASH is a SITE's test, made before
+// this one where the site names it: -41-A Z1.)
+func classifyHash(h []byte) hashClass {
+	code, n, err := entitycore.DecodeHashFormat(h)
+	if err != nil || n >= len(h) {
+		return hashMalformed
 	}
+	if !runsHashFormat(code) {
+		return hashUnrun
+	}
+	if dl, _ := entitycore.HashDigestLen(code); len(h) != n+dl {
+		return hashWrongWidth
+	}
+	return hashOK
+}
+
+// isZeroHashValue is -41-A Z1's ZERO_HASH: exactly the 33 bytes 0x00 ‖ 0x00×32. No other
+// byte string is the zero hash — not h'', not h'00', not 0x00 ‖ 0x00×31, not an all-zero
+// digest under another code. (isZeroHash, any run of zero bytes, stays only where a
+// site's own rule predates Z1 and Z4 moves no rule there: delegate's parent, revoke's
+// token.)
+func isZeroHashValue(h []byte) bool { return len(h) == 33 && isZeroHash(h) }
+
+// carriedResolve resolves from what the request CARRIES and from nowhere else (-41-B
+// G7: §6.5 "a capability that is not carried and is named only by hash is not
+// presented"; §6.8 "that the content store holds it admits it for no one").
+func carriedResolve(included Included) resolveFn {
+	return func(h []byte) (Entity, bool) { return included.Get(h) }
+}
+
+// collectCarriedChain is -41-B G7 / -41-C G11's one collection: from the leaf, over the
+// request's `included` only, the first failing link from the leaf deciding — a `parent`
+// that does not decode is unreachable (403); one under a format this peer does not run
+// is 400 unsupported_content_hash_format (G4); past the depth bound (a root alone is
+// depth 0; more than MaxChainDepth delegations) 400 chain_depth_exceeded; one the
+// request does not carry is unreachable (403), whatever the store holds.
+func collectCarriedChain(capability Entity, included Included) ([]Entity, Verdict) {
+	chain := []Entity{capability}
+	current := capability
+	for depth := 1; ; depth++ {
+		pv, present := current.Field("parent")
+		if !present {
+			return chain, VerdictAllow
+		}
+		if pv.Kind != cbor.KindBytes {
+			return nil, VerdictAuthzDeny
+		}
+		switch classifyHash(pv.Bytes) {
+		case hashUnrun:
+			return nil, VerdictUnsupportedFormat
+		case hashMalformed, hashWrongWidth:
+			return nil, VerdictAuthzDeny
+		}
+		if depth > MaxChainDepth {
+			return nil, VerdictChainTooDeep
+		}
+		parent, ok := included.Get(pv.Bytes)
+		if !ok {
+			return nil, VerdictAuthzDeny
+		}
+		chain = append(chain, parent)
+		current = parent
+	}
+}
+
+// chainHasUnrunAddress is -41-B G4 at the chain step: every address inside the
+// collection that the walk resolves — each single-sig `granter`, each interior
+// `grantee` (the leaf's was tested before collection), and EVERY entry of a
+// multi-granter's `signers`, whatever count the threshold has reached (DRAFT 7: §5.5's
+// M4 loop stops at threshold, so a test made only where a signer is looked up would
+// answer one root two ways by the order of its list). A candidate signature's `signer`
+// is only compared, never resolved, so it is not tested here (signatureVerifies ignores
+// a candidate that does not match).
+func chainHasUnrunAddress(chain []Entity) bool {
+	unrun := func(v cbor.Value) bool { return v.Kind == cbor.KindBytes && classifyHash(v.Bytes) == hashUnrun }
+	for i, link := range chain {
+		g, _ := link.Field("granter")
+		switch g.Kind {
+		case cbor.KindBytes:
+			if unrun(g) {
+				return true
+			}
+		case cbor.KindMap:
+			if sv, ok := MapField(g, "signers"); ok && sv.Kind == cbor.KindArray {
+				for _, s := range sv.Array {
+					if unrun(s) {
+						return true
+					}
+				}
+			}
+		}
+		if i > 0 {
+			if ge, ok := link.Field("grantee"); ok && unrun(ge) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isMultisig reports whether cap carries a §3.6 K-of-N quorum granter (a
@@ -1435,6 +1542,14 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 	if !ok {
 		return VerdictAuthzDeny
 	}
+	return verifyCollectedChain(localPeer, rootPeer, chain, resolve, included)
+}
+
+// verifyCollectedChain is §5.5's per-link verification over a chain already collected
+// (ordered leaf..root), resolving identities through resolve. The request path passes
+// carriedResolve — what the request carries and nothing else (-41-B G7) — and the chain
+// collectCarriedChain collected; §1.4's sender and the fixture paths pass their own.
+func verifyCollectedChain(localPeer, rootPeer string, chain []Entity, resolve resolveFn, included Included) Verdict {
 	root := chain[len(chain)-1]
 	if isMultisig(root) {
 		if rootPeer != localPeer {
@@ -1609,6 +1724,26 @@ func revocationMarkerPath(localPeer string, h []byte) string {
 // granter-identity check"). The S-7 case-(b) route, which decided a revoke carrying its
 // own target by a "by signature and root" predicate and needed no capability, is
 // DELETED (2026-10-11, keystone's revision-11 analysis §2).
+//
+// -41-B G4 / G7 and -41-C G10 / G11 (2026-12-01) settle the rest of the order:
+//  1. the author: under a format this peer does not run → 400
+//     unsupported_content_hash_format, named (§1.2 refuses an address "at the point
+//     anything resolves it", never as a miss); not carried, or no verifying signature
+//     by it over the root → 401.
+//  2. the capability: under an unrun format → the named 400; not carried → 403.
+//  3. the leaf's grantee, BEFORE anything is resolved: absent, not decoding or
+//     ZERO_HASH → 401 unresolvable_grantee; under an unrun format → the named 400; a
+//     wrong width → 401; not the author → 403.
+//  4. the chain, collected ONCE over what the request carries (collectCarriedChain).
+//  5. the minted_under test, over that collection.
+//  6. every address the collection reached, format-tested (chainHasUnrunAddress).
+//  7. every other link test (verifyCollectedChain, over carriedResolve), then validity,
+//     revocation (markers, on the collection) and the root's issuance record — the
+//     last three emitted after scope.
+//
+// BEFORE (until 2026-12-01): the chain was resolved through included ∪ the store, its
+// depth tested before the leaf's grantee, and an address under an unrun format read as
+// a miss (401 / 403), never named.
 func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	exec := env.Root
 	included := env.Included
@@ -1617,6 +1752,9 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	authorH, ok := exec.Bytes("author")
 	if !ok {
 		return VerdictAuthnFail
+	}
+	if classifyHash(authorH) == hashUnrun {
+		return VerdictAuthorUnsupportedFormat
 	}
 	author, ok := included.Get(authorH)
 	if !ok {
@@ -1629,6 +1767,9 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	if !ok {
 		return VerdictAuthzDeny
 	}
+	if classifyHash(capH) == hashUnrun {
+		return VerdictUnsupportedFormat
+	}
 	cap, ok := included.Get(capH)
 	if !ok {
 		return VerdictAuthzDeny
@@ -1640,21 +1781,38 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	// BEFORE (until 2026-10-11): the chain walk resolved every link's grantee first, so a
 	// token naming a stranger who is not in `included` answered 401 unresolvable_grantee
 	// to its non-holder, and the author comparison ran only after the walk.
+	// -41-C G10 / G11 (with -41-A Z1 and -41-B G4): the leaf's grantee tests, in order.
 	leafGrantee, ok := cap.Bytes("grantee")
-	if !ok || !wellFormedHash(leafGrantee) || isZeroHash(leafGrantee) {
+	if !ok || classifyHash(leafGrantee) == hashMalformed || isZeroHashValue(leafGrantee) {
+		return VerdictUnresolvableGrantee
+	}
+	switch classifyHash(leafGrantee) {
+	case hashUnrun:
+		return VerdictUnsupportedFormat
+	case hashWrongWidth:
 		return VerdictUnresolvableGrantee
 	}
 	if !bytesEqual(leafGrantee, authorH) {
 		return VerdictAuthzDeny
 	}
-	// §4.10(b): structural over-depth -> 400 chain_depth_exceeded, BEFORE the
-	// per-link authz walk.
-	if chainExceedsDepth(store, cap, included) {
-		return VerdictChainTooDeep
+	// -41-B G7: the chain is collected ONCE, over what the request carries.
+	chain, v := collectCarriedChain(cap, included)
+	if v != VerdictAllow {
+		return v
+	}
+	// §5.2 step 3's minted_under test (C-10), over that collection, before every other
+	// link test (-41-C G11's order).
+	for _, link := range chain {
+		if _, ok := link.Field("minted_under"); ok {
+			return VerdictAuthzDeny
+		}
+	}
+	if chainHasUnrunAddress(chain) {
+		return VerdictUnsupportedFormat
 	}
 	// S-5's pinned order: chain, scope, validity (403) → revocation of every link (403). Scope is check_permission, which the dispatcher runs on every deferred
 	// verdict below before answering it.
-	switch v := verifyCapabilityChain(localPeer, store, cap, included); v {
+	switch v := verifyCollectedChain(localPeer, localPeer, chain, carriedResolve(included), included); v {
 	case VerdictAuthzDeny:
 		return VerdictAuthzDeny
 	case VerdictUnresolvableGrantee:
@@ -1663,16 +1821,18 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 		if v != VerdictAllow {
 			return v // capability_expired / capability_not_yet_valid
 		}
-		if isRevoked(localPeer, store, cap, included) {
-			return VerdictRevoked // L-18: capability_revoked (was capability_denied)
+		// §5.1 is_revoked over the one collection (-41-B G7): a marker on any link. The
+		// markers are this peer's own facts and are still read from its tree.
+		for _, link := range chain {
+			if revocationMarkerExists(localPeer, store, link.Hash) {
+				return VerdictRevoked // L-18: capability_revoked (was capability_denied)
+			}
 		}
 		// §5.2 step 4b (0.8.3.34): the issuance record of the root, after revocation.
 		// Step 3's root trust made the root this peer's (a single-sig root it signed, or
 		// a quorum root it co-signed), so every root reaching here is one it must hold.
-		if chain, ok := collectChain(cap, capResolve(included, store)); ok {
-			if root := chain[len(chain)-1]; !holdsIssuanceRecord(localPeer, store, root.Hash) {
-				return VerdictNoIssuanceRecord
-			}
+		if root := chain[len(chain)-1]; !holdsIssuanceRecord(localPeer, store, root.Hash) {
+			return VerdictNoIssuanceRecord
 		}
 		return VerdictAllow
 	default:

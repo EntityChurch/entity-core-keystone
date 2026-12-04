@@ -461,7 +461,7 @@ public final class SessionChannel: @unchecked Sendable {
         if let r = fill(4) { return r }
         let prefix = take(4)
         let len = (Int(prefix[0]) << 24) | (Int(prefix[1]) << 16) | (Int(prefix[2]) << 8) | Int(prefix[3])
-        guard len < Wire.maxFrame else { return .refused(.frameTooLarge, declared: len) }
+        guard len <= Wire.maxFrame else { return .refused(.frameTooLarge, declared: len) }
         if let r = fill(len) {
             if case .closeReceived = r { return .failed(.malformedMessage("CLOSE not on a frame boundary")) }
             // The prefix is consumed, so an end here is mid-frame even with nothing buffered.

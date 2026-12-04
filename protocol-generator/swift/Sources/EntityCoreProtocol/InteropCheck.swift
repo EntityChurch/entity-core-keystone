@@ -1,6 +1,7 @@
 // InteropCheck.swift — the host's `-check ADDR` client: the 24 rows of the channel-interop list
 // (protocol-generator/shared/channel-interop/CHECKS.md §2), by the same row names every host
-// prints, each expectation RE-DERIVED from the vendored 0.8.3.28 text rather than copied:
+// prints, each expectation RE-DERIVED from the vendored 0.8.3.28 text rather than copied (rows 7,
+// 8, 14–17 from 0.8.3.40's §2.10, `once` leaves the core: an unknown member, ignored):
 //
 //   k1k2_responder_proof          §4.6/§4.7: the responder's proof names the dialed binding
 //                                 (`channel`) and covers its hello (`declarations`)
@@ -13,9 +14,9 @@
 //                                 invalid_request
 //   own_with_expiry               200, signed and named
 //   expired                       §3.2/§5.2: 403 request_expired
-//   once_no_expiry                §4.2b item 1: 400 invalid_request
-//   once_unsupported              §4.2b items 2/4/7, by the responder's `once_max_ms`: absent →
-//                                 501 once_unsupported; < 60 000 → 400; otherwise 200
+//   once_ignored_no_expiry        §2.10 + §4.2a: as own_no_expiry (200 secure, 400 on plain)
+//   once_ignored                  §2.10: `once: true`, `expires_at` later → 200 (never the
+//                                 withdrawn 501 once_unsupported)
 //   carried_runs                  §4.2a: B's request, under B's own grant, carried on A's
 //                                 session → 200, signed and named
 //   carried_no_expiry             §4.2a: carried = unprotected → 400 invalid_request
@@ -26,18 +27,13 @@
 //                                 `request_id`, one session → each 200, each named its own
 //   expired_before_chain          §5.2's order: as carried_carrier_grant, `expires_at` past →
 //                                 403 request_expired (the deadline before every chain refusal)
-//   once_unimplemented_operation  §5.2's order, §4.2b item 3: `frobnicate` + once → 501
-//                                 unsupported_operation (operation-existence before the `once`
-//                                 step). READING (reported against CHECKS.md, which lists 501
-//                                 unconditionally): at a responder whose `once_max_ms` < 60 000
-//                                 the STRUCTURE step (§5.2: "at a peer that offers `once`, an
-//                                 `expires_at` past its declared lifetime") comes first → 400
-//                                 invalid_request. No responder in the cohort declares that arm.
-//   once_unimplemented_no_record  §5.2 ("… is not recorded"): the same author and request_id
-//                                 with `get` → the once arm, never 409 duplicate_request_id
-//   once_false_is_absent          §3.2, §5.2: `once: false` is the same request as no `once` → 200
-//   renew_once_no_author          §5.2's structure step covers `connect`; §4.2b item 1 → 400
-//                                 invalid_request, signed and named
+//   once_unimplemented_operation  §6.5: `frobnicate` + once → 501 unsupported_operation (`once`
+//                                 changes nothing, §2.10)
+//   once_ignored_same_request_id  §2.10, §3.3: the same author and request_id with `get` → 200,
+//                                 never 409 duplicate_request_id (not a core code since 0.8.3.40)
+//   once_false_is_absent          §2.10: `once: false` → 200
+//   renew_once_ignored            §4.7 step 4 (0.8.3.40 no longer refuses `once`) → 200, signed
+//                                 and named
 //   member_types_before_address   §5.2's order: a mistyped `audience` (uint) on a path failing
 //                                 validate_absolute_path → 400 invalid_request
 //   address_gate_invalid_path     its control, well-typed → 400 invalid_path (§4.7, §6.5)
@@ -281,24 +277,19 @@ public enum InteropCheck {
         t.row("own_with_expiry", a.map { $0.status == 200 && $0.verified } ?? false, describe(a))
         a = await ctx.get(by: me, cap: mine, expiresAt: past)
         t.row("expired", a.map { $0.status == 403 && $0.code == "request_expired" && $0.verified } ?? false, describe(a))
+        // 0.8.3.40: `once` is an unknown member and is ignored (§2.10), so rows 7 and 8 answer
+        // as rows 4 and 5. BEFORE (until 2026-12-01): `once_no_expiry` (400) and
+        // `once_unsupported` (the once arm, read off the responder's `once_max_ms`).
         a = await ctx.get(by: me, cap: mine, expiresAt: nil, once: true)
-        t.row("once_no_expiry", a.map { $0.status == 400 && $0.code == "invalid_request" && $0.verified } ?? false, describe(a))
-
-        // §2.1's once arm, decided by the responder's hello (§4.2b item 7).
-        let onceMax = client.remoteHello.uintAt("once_max_ms")
-        func onceArm(_ a: Answer?) -> (Bool, String) {
-            if let max = onceMax, max < 60_000 {
-                return (a.map { $0.status == 400 && $0.code == "invalid_request" && $0.verified } ?? false,
-                        "\(describe(a)) (once_max_ms \(max) < 60000: want 400 invalid_request)")
-            } else if let max = onceMax {
-                return (a.map { $0.status == 200 && $0.verified } ?? false, "\(describe(a)) (once_max_ms \(max): want 200)")
-            }
-            return (a.map { $0.status == 501 && $0.code == "once_unsupported" && $0.verified } ?? false,
-                    "\(describe(a)) (no once_max_ms: want 501 once_unsupported)")
+        if secure {
+            t.row("once_ignored_no_expiry", a.map { $0.status == 200 && $0.verified } ?? false,
+                  "\(binding.rawValue): \(describe(a)) (want 200)")
+        } else {
+            t.row("once_ignored_no_expiry", a.map { $0.status == 400 && $0.code == "invalid_request" && $0.verified } ?? false,
+                  "\(binding.rawValue): \(describe(a)) (want 400 invalid_request)")
         }
         a = await ctx.get(by: me, cap: mine, expiresAt: later, once: true)
-        var (ok, detail) = onceArm(a)
-        t.row("once_unsupported", ok, detail)
+        t.row("once_ignored", a.map { $0.status == 200 && $0.verified } ?? false, "\(describe(a)) (want 200)")
 
         // A second identity B takes its own grant on its own session, and closes.
         let carriedRows = ["carried_runs", "carried_no_expiry", "carried_carrier_grant", "two_authors_one_request_id",
@@ -339,32 +330,27 @@ public enum InteropCheck {
                   "\(describe(a)) (want 403 request_expired)")
         }
 
-        // once_unimplemented_operation (§5.2's order; §4.2b item 3): operation-existence comes
-        // before the `once` step — but the STRUCTURE step (an `expires_at` past a declared
-        // `once_max_ms`) comes before both.
+        // once_unimplemented_operation (§6.5; §2.10: `once` changes nothing): operation-existence.
         let onceRID = "once-" + Wire.freshRequestID()
         a = await ctx.get(by: me, cap: mine, expiresAt: later, once: true, op: "frobnicate", requestID: onceRID)
-        if let max = onceMax, max < 60_000 {
-            t.row("once_unimplemented_operation", a.map { $0.status == 400 && $0.code == "invalid_request" && $0.verified } ?? false,
-                  "\(describe(a)) (once_max_ms \(max) < 60000: the structure step first, want 400 invalid_request)")
-        } else {
-            t.row("once_unimplemented_operation", a.map { $0.status == 501 && $0.code == "unsupported_operation" && $0.verified } ?? false,
-                  "\(describe(a)) (want 501 unsupported_operation)")
-        }
-        // once_unimplemented_no_record: the same (author, request_id) with an implemented
-        // operation gets the once arm — never 409 duplicate_request_id.
+        t.row("once_unimplemented_operation", a.map { $0.status == 501 && $0.code == "unsupported_operation" && $0.verified } ?? false,
+              "\(describe(a)) (want 501 unsupported_operation)")
+        // once_ignored_same_request_id: the same (author, request_id) with an implemented
+        // operation is served — never 409 duplicate_request_id (not a core code since 0.8.3.40).
         a = await ctx.get(by: me, cap: mine, expiresAt: later, once: true, requestID: onceRID)
-        (ok, detail) = onceArm(a)
-        t.row("once_unimplemented_no_record", ok && a?.status != 409, "\(detail); never 409")
+        t.row("once_ignored_same_request_id", (a.map { $0.status == 200 && $0.verified } ?? false) && a?.status != 409,
+              "\(describe(a)) (want 200; never 409)")
 
-        // once_false_is_absent (§3.2, §5.2).
+        // once_false_is_absent (§2.10).
         a = await ctx.get(by: me, cap: mine, expiresAt: later, once: false)
         t.row("once_false_is_absent", a.map { $0.status == 200 && $0.verified } ?? false, "\(describe(a)) (want 200)")
 
-        // renew_once_no_author (§5.2's structure step covers every EXECUTE; §4.2b item 1).
+        // renew_once_ignored (§4.7 step 4 no longer refuses `once`, 0.8.3.40; §2.10). Its token
+        // replaces the wielded one (§4.2), but no later row presents `mine`: rows 18–19 are
+        // unsigned, 20–21 renew again, 22–24 run on sessions of their own.
         a = await renew(once: true)
-        t.row("renew_once_no_author", a.map { $0.status == 400 && $0.code == "invalid_request" && $0.verified } ?? false,
-              "\(describe(a)) (want 400 invalid_request)")
+        t.row("renew_once_ignored", a.map { $0.status == 200 && $0.verified } ?? false,
+              "\(describe(a)) (want 200)")
 
         // member_types_before_address / address_gate_invalid_path (§5.2's order; §4.7's table).
         for (name, want, audience) in [("member_types_before_address", "invalid_request", CBORValue.uint(1)),

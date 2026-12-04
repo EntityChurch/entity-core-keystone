@@ -79,11 +79,16 @@ let d_rows ~check =
   let conn = Sess.establish p who in
   let d ?(c = conn) env = match Peer.dispatch p c env with Some r -> Sess.answer_of r | None -> (-1, "NONE") in
   let live = exp_in 60_000L in
-  (* the `once` step after operation-existence, per built-in handler *)
+  (* 0.8.3.40 (`once` leaves the core): there is no `once` step. A request carrying
+     `once: true` is answered exactly as the same request without it (§2.10). Re-derived,
+     count unchanged. BEFORE (until 2026-12-01): "D1 ANTECEDENT: <uri>:<impl> with once ->
+     the once step" -> 501 once_unsupported. *)
   List.iter
     (fun (uri, impl, unimpl) ->
-      row ~check (Printf.sprintf "D1 ANTECEDENT: %s:%s with once -> the once step" uri impl)
-        (sc (d (req p ~uri ~op:impl ~extra:(live @ once) who))) "501 once_unsupported";
+      let without = sc (d (req p ~uri ~op:impl ~extra:live who)) in
+      row ~check (Printf.sprintf "D1 %s:%s with once is answered as without it (%s), never once_unsupported" uri impl without)
+        (sc (d (req p ~uri ~op:impl ~extra:(live @ once) who)))
+        (if without = "501 once_unsupported" then "(impossible)" else without);
       row ~check (Printf.sprintf "D1 once + an unimplemented operation %s:%s is operation-existence's 501" uri unimpl)
         (sc (d (req p ~uri ~op:unimpl ~extra:(live @ once) who))) "501 unsupported_operation";
       row ~check (Printf.sprintf "D1 CONTROL: %s:%s without once" uri unimpl)
@@ -101,10 +106,11 @@ let d_rows ~check =
   row ~check "D1 once on the connect path: an unimplemented operation -> operation-existence"
     (sc (d (connect_req ~extra:([ (Cbor.Text "author", Cbor.Bytes who.Identity.identity_hash) ] @ live @ once) "ping")))
     "501 unsupported_operation";
-  (* once: false is absent; once: true with no author is 400, on every EXECUTE *)
+  (* once: false is absent (and since 0.8.3.40 `once` is an unknown member in every shape) *)
   let nonce_false = [ (Cbor.Text "once", Cbor.Bool false) ] in
   row ~check "D2 once:false on renew is the same request as renew" (sc (d (connect_req ~extra:nonce_false "renew"))) "200";
-  row ~check "D2 once:true on renew (no author) -> structure" (sc (d (connect_req ~extra:(live @ once) "renew")))
+  (* 0.8.3.40: the 400 is expires_at's (D-13), not once's -- `once` is ignored. *)
+  row ~check "D2 once:true + expires_at on renew -> expires_at's structure refusal (D-13)" (sc (d (connect_req ~extra:(live @ once) "renew")))
     "400 invalid_request";
   row ~check "D2 a carried request with once:false and no expires_at is refused as one with no once"
     (sc (d (echo p ~extra:nonce_false other))) "400 invalid_request";

@@ -162,7 +162,8 @@ let put ~check =
   let t2 = Model.make ~typ:"test/k13-put" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 2L) ]) in
   let path = "/" ^ p.Peer.local_peer ^ "/test/k13/" ^ Model.hex t.Model.hash in
   let zero = Cbor.Bytes (String.make 33 '\000') in
-  let other = Cbor.Bytes (String.make 33 '\x01') in
+  (* Re-pointed 2026-12-01 (-41-A Z2): a well-formed 0x00 hash naming nothing. It was 33 x 0x01 -- format code 1 (not run here) -- which Z2 makes 400 unsupported_content_hash_format, not the 409 the row is about. *)
+  let other = Cbor.Bytes ("\x00" ^ String.make 32 '\x01') in
   let full = (cap, capsig) in
   let narrow =
     Peer.mint_token p ~grantee_hash:c.Identity.identity_hash

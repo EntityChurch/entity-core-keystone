@@ -28,6 +28,16 @@ let max_pre_auth_sessions = ref 256
 (* §4.10(f): time from accept to a verified authenticate (RECOMMENDED 10 s). *)
 let pre_auth_seconds = ref 10.0
 
+(* §4.10(i) (-41-B G14, DRAFT 10): the DIALER's establishment bound -- from starting a dial
+   to a verified authenticate response, every transport profile it tries (this peer tries
+   one), the transport's connect and the channel binding's exchange included (RECOMMENDED
+   10 s). Past it the dial fails. Declared here beside (f).
+   This peer shares no dial between dispatches (every [dial] is its own), so the failure
+   reaches the one caller waiting on it. BEFORE (until 2026-12-01): only the authenticate
+   response was bounded; the TCP connect, the key exchange and the responder's first frame
+   could wait for ever. *)
+let dial_bound_seconds = ref 10.0
+
 (* §4.0 Close: a drain MAY be cut off after a declared deadline (RECOMMENDED 30 s). *)
 let drain_seconds = 30.0
 
@@ -537,6 +547,18 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
             | `Close | `Oversize _ -> debug "before authenticate: CLOSE or oversize"; ended ()
             | `Frame payload -> (
                 match Wire.envelope_of_frame payload with
+                (* -41-B G1 (DRAFT 6): a frame refused before establishment for its nesting
+                   depth (§4.10(d)) ends the session with no byte, WHATEVER the frame -- the
+                   bound is judged before its uri and operation can be read, so a coded
+                   answer would depend on how far a decoder had got. (Size, §4.10(a)/(g), is
+                   the `Oversize arm above and the session's byte bound: no byte either.)
+                   BEFORE (until 2026-12-01) the same answer was reached only because the
+                   salvage walk ([Cbor.decode_liberal]) is bounded too and so never read an
+                   `authenticate` out of such a frame; this arm states the rule instead of
+                   leaning on that. No behaviour moved. *)
+                | exception Cbor.Too_deep ->
+                    debug "before authenticate: frame past the nesting bound";
+                    ended ()
                 | exception e ->
                     debug "before authenticate: frame did not decode: %s" (Printexc.to_string e);
                     if salvaged_authenticate peer payload then begin
@@ -590,6 +612,54 @@ let accept_loop ?(binding = Session.Ecs) (peer : Peer.t) (sock : Unix.file_descr
 
 (* ── the initiator ──────────────────────────────────────────────────────── *)
 
+(* §4.10(i): a connect that cannot outlive [until] -- non-blocking, waited on with select,
+   its outcome read from SO_ERROR. What follows it (the key exchange and the first frame) is
+   held to the same deadline by [arm_bound]. *)
+let bounded_connect (fd : Unix.file_descr) (addr : Unix.sockaddr) ~(until : float) : unit =
+  let left () = until -. Unix.gettimeofday () in
+  Unix.set_nonblock fd;
+  (match Unix.connect fd addr with
+   | () -> ()
+   | exception Unix.Unix_error ((Unix.EINPROGRESS | Unix.EWOULDBLOCK | Unix.EAGAIN), _, _) ->
+       let rec wait () =
+         let l = left () in
+         if l <= 0.0 then failwith "dial: the establishment bound (4.10(i)) passed during connect"
+         else
+           match Unix.select [] [ fd ] [] l with
+           | _, [], _ -> wait ()
+           | _ -> (
+               match Unix.getsockopt_error fd with
+               | None -> ()
+               | Some err -> raise (Unix.Unix_error (err, "connect", "")))
+           | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait ()
+       in
+       wait ());
+  Unix.clear_nonblock fd
+
+(* §4.10(i) over the key exchange and the first frame: ONE deadline, kept by a watchdog that
+   shuts the stream down at [until], which ends every blocked read and write. The returned
+   [stop] disarms it and says whether it fired; after [stop] the watchdog never touches [fd],
+   so the caller may close it. BEFORE (until 2026-12-01, found reading the cohort against
+   -41-B DRAFT 10): SO_RCVTIMEO/SO_SNDTIMEO set once to the time left. Those bound each
+   syscall, not the exchange, so a counterpart writing one byte inside every window held the
+   dial far past [until]. *)
+let arm_bound (fd : Unix.file_descr) ~(until : float) : unit -> bool =
+  let m = Mutex.create () in
+  let state = ref `Armed in
+  let locked f = Mutex.lock m; Fun.protect ~finally:(fun () -> Mutex.unlock m) f in
+  let rec watch () =
+    let l = until -. Unix.gettimeofday () in
+    let go_on =
+      locked (fun () ->
+          if !state <> `Armed then false
+          else if l <= 0.0 then (state := `Fired; (try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ()); false)
+          else true)
+    in
+    if go_on then (Thread.delay (Float.min l 0.02); watch ())
+  in
+  let _ : Thread.t = Thread.create watch () in
+  fun () -> locked (fun () -> if !state = `Armed then state := `Disarmed; !state = `Fired)
+
 (* A dial names a peer (§4.7): [expect] is the peer_id the caller chose. Runs the key
    exchange, authenticates the responder from its first frame (any failure ends the
    session with no frame), and returns the session with the responder's first frame. *)
@@ -602,17 +672,20 @@ let rec open_session ?(binding = Session.Ecs) ~(port : int) ?(host = Unix.inet_a
 (* [expect] None is a PROBE dial (the host's -check client): it names no peer, so the
    peer it authenticates is the one the responder's proof names, held to every other
    §4.7 check. The peer itself only ever dials a named peer. *)
-and open_session_as ~binding ~(port : int) ~host ~(expect : string option) ()
+and open_session_as ?until ~binding ~(port : int) ~host ~(expect : string option) ()
     : (Session.t * Model.envelope * Model.entity, string) result =
+  let until = match until with Some u -> u | None -> Unix.gettimeofday () +. !dial_bound_seconds in
   let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  match Unix.connect fd (Unix.ADDR_INET (host, port)) with
+  match bounded_connect fd (Unix.ADDR_INET (host, port)) ~until with
   | exception e -> (try Unix.close fd with _ -> ()); Error (Printexc.to_string e)
   | () -> (
+      let stop = arm_bound fd ~until in
+      let past = "dial: the establishment bound (4.10(i)) passed" in
       match Session.initiate_on binding fd with
-      | exception Session.Abort why -> (try Unix.close fd with _ -> ()); Error ("session: " ^ why)
-      | exception e -> (try Unix.close fd with _ -> ()); Error ("session: " ^ Printexc.to_string e)
+      | exception Session.Abort why -> let fired = stop () in (try Unix.close fd with _ -> ()); Error (if fired then past else "session: " ^ why)
+      | exception e -> let fired = stop () in (try Unix.close fd with _ -> ()); Error (if fired then past else "session: " ^ Printexc.to_string e)
       | s -> (
-          let fail why = Session.close_transport s; Error why in
+          let fail why = let fired = stop () in Session.close_transport s; Error (if fired then past else why) in
           match Session.read_frame s with
           | exception _ -> fail "no first frame"
           | `Close | `Oversize _ -> fail "no first frame"
@@ -630,7 +703,11 @@ and open_session_as ~binding ~(port : int) ~host ~(expect : string option) ()
                   in
                   match Peer.verify_first_frame ~channel:(Session.channel s) ~expect ~binding:(Session.binding s) env with
                   | Error why -> fail ("first frame: " ^ why)
-                  | Ok responder -> Ok (s, env, responder)))))
+                  | Ok responder ->
+                      (* the watchdog leaves the socket; the authenticate wait is bounded by
+                         [dial] on the remaining time, and an established session reads
+                         without one. A watchdog that fired first has already ended it. *)
+                      if stop () then fail past else Ok (s, env, responder)))))
 
 type link = {
   io : io;
@@ -646,7 +723,9 @@ type link = {
    floor), minted by default under the same rule as a handshake. *)
 let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.inet_addr_loopback) ?expect () :
     (link, string) result =
-  match open_session_as ~binding ~port ~host ~expect () with
+  (* §4.10(i): one deadline from the start of the dial to the verified response. *)
+  let until = Unix.gettimeofday () +. !dial_bound_seconds in
+  match open_session_as ~until ~binding ~port ~host ~expect () with
   | Error e -> Error e
   | Ok (s, first_frame, responder) -> (
       let expect = Option.value ~default:"" (Identity.peer_id_of responder) in
@@ -700,9 +779,10 @@ let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.in
               Peer.record_connection peer conn ~session:(session_id conn) ~address:(string_of_int port) ~status:"closed")
           ()
       in
-      (* Bounded like the responder's pre-authentication wait (§4.10(f)): an authenticate
-         answered by nothing the caller can accept (unsigned, unnamed) never ends a wait. *)
-      match request ~deadline_s:!pre_auth_seconds io auth with
+      (* §4.10(i): what is left of the dial's one bound. An authenticate answered by nothing
+         the caller can accept (unsigned, unnamed) never ends a wait. BEFORE (until
+         2026-12-01): a fresh [pre_auth_seconds] here, after an unbounded connect. *)
+      match request ~deadline_s:(max 0.001 (until -. Unix.gettimeofday ())) io auth with
       | `Reply resp when Model.uint_field resp.Model.root "status" = Some 200L ->
           (match Model.field resp.Model.root "result" with
            | Some r -> conn.Peer.remote_grant <- Some (Model.of_cbor r, resp.Model.included)
@@ -717,4 +797,5 @@ let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.in
             | None -> ""
           in
           Error ("authenticate refused: " ^ code)
-      | `Closed | `Not_admitted | `Timeout -> Error "authenticate: the session ended")
+      | `Timeout -> (try Session.close_transport s with _ -> ()); Error "dial: the establishment bound (4.10(i)) passed"
+      | `Closed | `Not_admitted -> Error "authenticate: the session ended")

@@ -588,3 +588,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   before and after, 0 checks moved), so the selftest row is the only gate: lean F39-T/F39-T2, with a
   plant that removes the clamp. **Enforcement point:** that row at lean only. The other four M1 peers have
   not been read for this input, and that read is owed with the 0.8.3.40 catch-up.
+
+- **A REVOCATION THE TEXT PUTS "IN THE SAME STEP" AS A RECORD IS UNDONE BY COMPENSATION, NEVER BY REORDERING.**
+  ⬜ candidate (2026-11-29, lean, `.41` B1, `A-LEAN-41-1`). Recording a fresh handshake token revokes the one it
+  replaces. Lean wrote the record, then the marker. On a failed marker it refused the mint but left the fresh record
+  bound: a recorded, undelivered, unexpired token beside the one B1 says must be the only live one. **Reordering to
+  marker-first was the obvious fix and was wrong.** A failed record then revoked the remote's working token as a
+  side effect of a refused operation, and `KD-K4` went red on it. **Mechanism:** a store with no transactions makes
+  "one step" two writes, and each order fails open on a different write. **Fix:** keep the order whose first write
+  is the safe one to leave alone (the record only narrows), and on the second write's failure undo the first (unbind
+  it). **Enforcement point:** lean's `KD-B1` rows with PLANT B1-R. The other four M1 peers have the same two writes
+  and are unread for this; check each at its catch-up, and do not copy lean's order without its unbind.

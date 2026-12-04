@@ -18,6 +18,9 @@ public enum Verdict: Sendable, Equatable {
     case authzDeny(code: String)        // 403 <code>
     case unresolvableGrantee            // 401 unresolvable_grantee
     case chainTooDeep                   // 400 chain_depth_exceeded (§4.10b)
+    /// -41-B G4 (DRAFT 7): an ADDRESS (§1.2: a hash a protocol algorithm resolves) under a
+    /// format this peer does not run, refused named at the step that resolves it.
+    case unsupportedFormat              // 400 unsupported_content_hash_format
 
     public var capabilityDenied: Verdict { .authzDeny(code: "capability_denied") }
 }
@@ -966,6 +969,8 @@ public enum Capability {
     public enum RootOutcome: Sendable, Equatable {
         /// Fails M3 / M6 / M4 on its own signatures — 403 `capability_denied`.
         case invalid
+        /// -41-B G4: a listed signer (or the grantee) under a format this peer does not run.
+        case unsupportedFormat
         case valid
     }
 
@@ -987,8 +992,15 @@ public enum Capability {
     ) -> RootOutcome {
         guard multiSigStructure(cap, granter: mg) else { return .invalid }
         if !temporalFieldsRepresentable(cap) { return .invalid }   // CAP-6a
+        if let g = cap.data.bytesAt("grantee"), hashRead(g) == .unrun { return .unsupportedFormat }
         guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return .invalid }
         guard let target = cap.contentHash else { return .invalid }
+        // -41-B G4 (DRAFT 7): EVERY listed signer is tested before the count, whatever count the
+        // threshold reaches — the loop below stops at nothing, but a test made only where a
+        // signer is looked up would answer one root two ways by the order of its list. A signer
+        // under a format this peer does not run is refused named, even when the others meet
+        // the threshold. BEFORE (until 2026-12-01): an unrun signer was a lookup miss, skipped.
+        if mg.signers.contains(where: { hashRead($0) == .unrun }) { return .unsupportedFormat }
         var verified: [[UInt8]] = []
         var seen = Set<HashKey>()
         for signerHash in mg.signers where seen.insert(HashKey(signerHash)).inserted {
@@ -1030,24 +1042,45 @@ public enum Capability {
         return chain
     }
 
-    /// §4.10(b) structural-bound pre-check: true if the authority chain rooted at
-    /// `cap` exceeds `maxDepth` links. Walks parent pointers without verifying
-    /// signatures — depth is a purely structural property, gated BEFORE the per-link
-    /// authz walk so an over-deep chain is reported as 400 chain_depth_exceeded
-    /// (structural excess), distinct from a 403 capability_denied authz failure (arch
-    /// ruling, v7.75 §4.10(b)). An unreachable parent is NOT a depth problem — it
-    /// returns false here and is left for `verifyChain` to deny (403).
-    public static func chainExceedsDepth(_ cap: Entity, resolve: Resolver, maxDepth: Int = 64) -> Bool {
-        var current: Entity? = cap
+    /// What collecting a request's chain found (-41-B G7, -41-C G11).
+    public enum Collection: Sendable {
+        case chain([Entity])
+        /// `ChainTooDeep` — 400 chain_depth_exceeded (§4.10(b)).
+        case tooDeep
+        /// `ChainUnreachable` — the chain step's linkage refusal, 403 capability_denied: a `parent`
+        /// the request does not carry, or one that does not decode.
+        case unreachable
+        /// A `parent` under a format this peer does not run — 400 unsupported_content_hash_format.
+        case unsupportedFormat
+    }
+
+    /// -41-B G7 (DRAFT 5/6) and -41-C G11 (DRAFT 5): a request's chain is collected ONCE, from
+    /// the leaf, over what the request CARRIES (`included`) and from nowhere else — "a capability
+    /// that is not carried and is named only by hash is not presented" (§6.5), and "that the
+    /// content store holds it admits it for no one" (§6.8). The first failing link from the leaf
+    /// decides: past the depth bound (`depth` counts delegations, a root alone being 0) →
+    /// `.tooDeep`; a `parent` under an unrun format → `.unsupportedFormat` (G4: an address, never
+    /// read as a miss); one that does not decode, or is not carried → `.unreachable`.
+    /// BEFORE (until 2026-12-01): `chainExceedsDepth` / `collectChain` walked a snapshot of
+    /// `included` ∪ the content store, so a leaf naming any held P answered 400 when the store
+    /// held a chain 64 deep under P and 403 otherwise — one bit about the store, from a name.
+    public static func collectCarried(_ cap: Entity, included: [HashKey: Entity], maxDepth: Int = 64) -> Collection {
+        var chain: [Entity] = [cap]
+        var current = cap
         var depth = 0
-        while let c = current {
-            if depth > maxDepth { return true }
-            guard let parentHash = c.data.bytesAt("parent") else { return false } // root within bound
-            current = resolve(parentHash)
-            if current == nil { return false }                                     // unreachable — not depth
+        while let parentHash = current.data.bytesAt("parent") {
             depth += 1
+            if depth > maxDepth { return .tooDeep }
+            switch hashRead(parentHash) {
+            case .unrun: return .unsupportedFormat
+            case .malformed, .zero, .wrongWidth: return .unreachable
+            case .ok: break
+            }
+            guard let next = included[HashKey(parentHash)] else { return .unreachable }
+            chain.append(next)
+            current = next
         }
-        return false
+        return .chain(chain)
     }
 
     /// What `verifyChainDetailed` found. `verdict` is the STRUCTURAL answer (signatures,
@@ -1099,8 +1132,25 @@ public enum Capability {
         discardRecord: UInt64 = R_DISCARD_RECORD_MS
     ) -> ChainOutcome {
         let deny = ChainOutcome(verdict: .authzDeny(code: "capability_denied"), validity: .valid)
+        let unrun = ChainOutcome(verdict: .unsupportedFormat, validity: .valid)
         let rootPeer = rootPeerID ?? localPeerID
         guard let chain = collectChain(cap, resolve: resolve) else { return deny }
+        // -41-B G4 (DRAFT 5–7): EVERY ADDRESS INSIDE THE CHAIN — each single-sig `granter`, each
+        // `grantee`, and every listed signer of a multi-granter — under a format this peer does
+        // not run is refused NAMED at the chain step, before anything in the chain is looked up,
+        // COMPARED (a parent's `grantee` with its child's `granter`) or used for a frame (§5.5a
+        // reads a link's granter). A test made where each happens to be read would answer by
+        // the position of the defect: the leaf's attenuation reads its parent's granter, and
+        // its linkage compares its parent's grantee, before the parent's own turn.
+        // BEFORE (until 2026-12-01): an unrun address was a lookup miss or a mismatch, 403.
+        for link in chain {
+            if let mg = multiGranter(of: link) {
+                if mg.signers.contains(where: { hashRead($0) == .unrun }) { return unrun }
+            } else if let g = link.data.bytesAt("granter"), hashRead(g) == .unrun {
+                return unrun
+            }
+            if let g = link.data.bytesAt("grantee"), hashRead(g) == .unrun { return unrun }
+        }
         var validity = Validity.valid
         func note(_ link: Entity) {
             if validity == .valid { validity = linkValidity(link, now: now, r: discardRecord) }
@@ -1116,6 +1166,7 @@ public enum Capability {
             switch evaluateMultiSigRoot(root, granter: mg, included: included, localPeerID: localPeerID,
                                         resolve: resolve) {
             case .invalid: return deny
+            case .unsupportedFormat: return unrun
             case .valid: break
             }
         } else {
@@ -1367,6 +1418,25 @@ public enum Capability {
         guard let ca = link.data.uintAt("created_at") else { return false }
         let (fs, of) = f.addingReportingOverflow(s)
         return !of && ca > fs
+    }
+
+    /// -41-A Z1 (DRAFT 6, §1.2): `ZERO_HASH` is the 33 bytes `0x00 ‖ 0x00×32`, recognized BY VALUE
+    /// wherever the text names it, before any format test. No other byte string is the zero hash.
+    public static let zeroHash: [UInt8] = [0x00] + [UInt8](repeating: 0, count: 32)
+
+    /// How a `system/hash` value reads at a site that judges it (-41-A Z1/Z2, -41-B G4, -41-C
+    /// G9–G11), in the one order every such site applies — `ZERO_HASH` by value first, then
+    /// malformed wins over the format (§4.11): `.malformed` does not decode (empty, a truncated or
+    /// non-minimal varint, a code with an empty digest); `.unrun` decodes under a code this peer
+    /// does not run (it runs `0x00` only — `Wire.hashForm`, `supportedHashFormats`), whatever its
+    /// length; `.wrongWidth` is `0x00` at a length other than 33; `.ok` a well-formed `0x00` hash.
+    public enum HashRead: Sendable, Equatable { case ok, zero, malformed, unrun, wrongWidth }
+
+    public static func hashRead(_ h: [UInt8]) -> HashRead {
+        if h == zeroHash { return .zero }
+        guard let (code, next) = try? Varint.decode(h, at: 0), next < h.count else { return .malformed }
+        guard code == 0x00 else { return .unrun }
+        return h.count == 33 ? .ok : .wrongWidth
     }
 
     /// A grantee/author field that is a WELL-FORMED, non-zero `system/hash`: a varint

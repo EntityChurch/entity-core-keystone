@@ -283,7 +283,10 @@ let q1 ~check =
    as ill-typed (the null row goes 400). *)
 let q2 ~check =
   let x = Identity.of_seed (String.make 32 '\xe3') in
-  let caller_cap = token_of [ peers_grant ~operations:[ "get"; "put" ] [ "*" ] ] in
+  (* Re-pointed 2026-12-01 (-41-C F2): configure is authorized on policy/default, so the
+     caller capability names its granter and covers `configure`; count unchanged. The
+     request / delegate rows read it as before (`configure` is outside their grants). *)
+  let caller_cap = granted_token_of [ peers_grant ~operations:[ "get"; "put"; "configure" ] [ "*" ] ] in
   let base =
     [ ("handlers", scope [ "system/tree" ]); ("operations", scope [ "get" ]); ("resources", scope [ "app/*" ]);
       ("peers", scope [ "*" ]) ]

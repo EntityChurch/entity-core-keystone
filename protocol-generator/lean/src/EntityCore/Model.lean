@@ -167,6 +167,34 @@ def wireHashForm (h : ByteArray) : Except EnvelopeRefusal Unit :=
     else if h.size != n + 32 then .error .malformed
     else .ok ()
 
+/-- -41-A Z1 (§1.2 as drafted): `ZERO_HASH`, the 33 bytes `0x00 ‖ 0x00×32`. It is never a
+content hash, and it is recognized BY VALUE, before any test of the format code. No other
+byte string is the zero hash (`h''`, `h'00'`, a shorter or longer run of zeros, an all-zero
+digest under another code are each judged as any other `system/hash` at their site). -/
+def zeroHash : ByteArray := ByteArray.mk (Array.replicate 33 0)
+
+/-- How a `system/hash` reads at a site that RESOLVES or CONDITIONS on it (-41-A Z1/Z2,
+-41-B G4, -41-C G9/G10/G11), in the one order those drafts share:
+1. `zero` — it is `ZERO_HASH` (Z1: by value, before the format test);
+2. `malformed` — it does not decode: a truncated or non-minimal varint, or a code with an
+   EMPTY digest (`h'02'`). Malformed wins over the format test (§4.11, G9);
+3. `unrun` — it decodes under a format code this peer does not run (anything but `0x00`,
+   SHA-256, the only one computed here), whatever its length (§1.2);
+4. `wrongWidth` — `0x00` with a digest that is not 32 bytes;
+5. `ok` — a well-formed hash under a format this peer runs. -/
+inductive HashClass | zero | malformed | unrun | wrongWidth | ok
+  deriving BEq, Repr, Inhabited
+
+def classifyHash (h : ByteArray) : HashClass :=
+  if baEq h zeroHash then .zero
+  else match EntityCore.Codec.Varint.varintDecode h with
+  | none => .malformed
+  | some (code, n) =>
+    if h.size ≤ n then .malformed
+    else if code != 0x00 then .unrun
+    else if h.size != n + 32 then .wrongWidth
+    else .ok
+
 /-- The text keys of a wire map, in order; `none` when any key is not a TEXT string
 (keys are matched on their encoded bytes: a byte string or an integer spelling `root`
 is not `root`). -/

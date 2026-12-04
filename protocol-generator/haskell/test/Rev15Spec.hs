@@ -34,7 +34,7 @@ import EntityCore.Identity (Identity (..), signEntity)
 import EntityCore.Model
 import EntityCore.Peer (Peer (..), ownGrantVerdict)
 import qualified EntityCore.Store as Store
-import EntityCore.Wire (makeExecute)
+import EntityCore.Wire (executeMistyped, makeExecute)
 import PeerHarness
 import Rev14Spec
   ( callBy
@@ -183,9 +183,36 @@ spec = describe "0.8.3.26: mints at a caller's request, and what reads them" $ d
       bindAt h "system/capability/grants/app/r2p" g
       bindAt h ("system/signature/" <> hexOf (entHash g)) (signEntity o g)
       Store.putEntity (peerStore (hPeer h)) pt
+      -- -41-C F9 re-reads the root's issuance record; a minted pt has one (-K K3), so
+      -- the fixture writes it as the mint would, and the expiry is what this isolates.
+      bindAt h ("system/capability/issued/" <> hexOf (entHash pt)) pt
       let code = either Just (const Nothing)
       (code <$> ownGrantVerdict (hPeer h) now "app/r2p") `shouldReturn` Nothing
       (code <$> ownGrantVerdict (hPeer h) (now + hour + Cap.skewS) "app/r2p") `shouldReturn` Just "permission_denied"
+
+    -- -41-C F9 (§6.8 item 5): the root's issuance record is re-read at dispatch.
+    -- PLANT (drop recordHeld from validateOwnGrant's parentOk): (F9r) goes red.
+    it "(F9r) -41-C F9: a handler grant whose minted_under root has no issuance record -> permission_denied" $ do
+      h <- newH False
+      now <- nowMsIO
+      let pt = fst (clientTok h [registerGrant] [(VText "expires_at", VUInt (now + hour))])
+          o = hOwner h
+          g = tok o o Nothing [] [(VText "minted_under", VBytes (entHash pt))]
+      registerUnder h (clientTok h [registerGrant] []) [] "f9r" Nothing `shouldReturn` (200, Nothing)
+      bindAt h "system/capability/grants/app/f9r" g
+      bindAt h ("system/signature/" <> hexOf (entHash g)) (signEntity o g)
+      Store.putEntity (peerStore (hPeer h)) pt
+      let code = either Just (const Nothing)
+      (code <$> ownGrantVerdict (hPeer h) now "app/f9r") `shouldReturn` Just "permission_denied"
+      bindAt h ("system/capability/issued/" <> hexOf (entHash pt)) pt
+      (code <$> ownGrantVerdict (hPeer h) now "app/f9r") `shouldReturn` Nothing
+
+  -- -41-B G4: an `author` or `capability` that does not decode is member types' 400.
+  describe "-41-B G4: member types judges a system/hash by whether it decodes" $
+    it "(G4m) author or capability h'02' or h'' -> mistyped; 0x02 at its 65-byte width decodes" $ do
+      let ex k v = makeEntity "system/protocol/execute" (VMap [(VText "request_id", VText "m"), (VText "uri", VText "/x"), (VText "operation", VText "get"), (VText k, VBytes v)])
+      [executeMistyped (ex k v) | k <- ["author", "capability"], v <- [BS.singleton 2, BS.empty, BS.cons 2 (BS.replicate 64 1)]]
+        `shouldBe` [True, True, False, True, True, False]
 
   -- ── R3 ────────────────────────────────────────────────────────────────────
   describe "R3 unregister at a path holding no system/handler is 404 not_registered, nothing unbound" $ do

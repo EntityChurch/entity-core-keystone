@@ -95,6 +95,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 
+import EntityCore.Codec.Error (CodecError (TooDeep))
 import EntityCore.Model (Entity (..), Envelope (..), entityOfCbor, envelopeName, field, textField, uintField)
 import EntityCore.Peer
   ( ChannelKind (..)
@@ -109,6 +110,7 @@ import EntityCore.Peer
   , drainDeadlineMs
   , initiatorAuthenticate
   , isAuthenticate
+  , isConnectUri
   , internalErrorResponse
   , newConn
   , nextSessionId
@@ -125,7 +127,7 @@ import EntityCore.Peer
 import EntityCore.Session hiding (Stream (..))
 import qualified EntityCore.Session as S
 import qualified EntityCore.Tls13 as Tls
-import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, senderRefusal, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId)
+import EntityCore.Wire (FramingRefusal (..), envelopeOfFrame, errorResult, executeMistyped, senderRefusal, frameHeader, frameOfEnvelope, makeResponse, maxFrame, parseFrameLength, preAdmissionRefusal, salvageIsResponse, salvageRequestId, salvageUriOperation)
 
 -- ── the byte stream under the session ────────────────────────────────────────
 
@@ -658,13 +660,31 @@ serveConnectionOn serve peer sock = do
                 -- frame but authenticate here, the session ends with no frame.
                 discardResponse cio ("pre-establishment response failed the receive boundary: " ++ show e)
                 pure Nothing
-          Left e -> do
-            dbg ("pre-establishment frame refused: " ++ show e)
-            -- In authenticate's place and refused before admission: the
-            -- cause's code (§4.11 reaches authenticate), then drain and close.
-            let (status, code) = preAdmissionRefusal (Right e)
-            refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
-            pure (Just (conn, cio, False))
+          -- -41-B G1 (DRAFT 6): a frame refused before establishment for its nesting
+          -- depth (§4.10(d)) ends the session with no byte, WHATEVER the frame: the
+          -- bound is judged before its uri and operation can be read, so a coded
+          -- answer would depend on how far the decoder had got.
+          Left e@(TooDeep _) -> do
+            dbg ("pre-establishment frame past the depth bound: " ++ show e)
+            pure Nothing
+          Left e
+            | Just (uri, "authenticate") <- salvageUriOperation payload
+            , isConnectUri peer uri -> do
+                dbg ("pre-establishment authenticate refused: " ++ show e)
+                -- An authenticate (by its uri and operation, §4.7 step 1a) refused
+                -- before admission: the cause's code (§4.11 reaches authenticate),
+                -- then drain and close.
+                let (status, code) = preAdmissionRefusal (Right e)
+                refusePreAdmission cio Nothing (fromMaybe "" (salvageRequestId payload)) status code
+                pure (Just (conn, cio, False))
+            | otherwise -> do
+                -- -41-B G1 (DRAFT 5): every other frame refused before establishment
+                -- (bytes that do not decode, a root that is not an EXECUTE, a renew,
+                -- anything whose uri and operation cannot be read) ends the session
+                -- with no byte. BEFORE (until 2026-12-01): every refused frame here
+                -- was answered with the cause's code, authenticate or not.
+                dbg ("pre-establishment frame refused, not authenticate: " ++ show e)
+                pure Nothing
         _ -> dbg "no frame after the first frame" >> pure Nothing
     discardUntilEnd cio = do
       fr <- readFrameS (ioChan cio)
@@ -752,16 +772,24 @@ dialSessionVia b peer host port target = do
   addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just (show port))
   sock <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
   let hangUp = void (try (close sock) :: IO (Either SomeException ()))
-  c <- try (connect sock (addrAddress addr)) :: IO (Either SomeException ())
-  case c of
-    Left e -> hangUp >> pure (Left ("connect: " ++ show e))
-    Right () -> do
-      setSocketOption sock NoDelay 1
-      r <- timeout (authDeadlineMs * 1000) (secureInitiator b sock >>= either (pure . Left) (initiate sock))
-      case r of
-        Just (Right d) -> pure (Right d)
-        Just (Left e) -> hangUp >> pure (Left e)
-        Nothing -> hangUp >> pure (Left "dial: deadline")
+      -- -41-B G14 (§4.10(i), DRAFT 7): the dial is bounded from its START to a verified
+      -- authenticate response, the transport's connect and the binding's exchange
+      -- included, at the declared 10 s ('authDeadlineMs'). Past it the dial fails.
+      -- BEFORE (until 2026-12-01): the TCP connect ran outside the bound, so a
+      -- counterpart that never completed the connect held the dial for the OS's own
+      -- connect timeout.
+      establish = do
+        c <- try (connect sock (addrAddress addr)) :: IO (Either SomeException ())
+        case c of
+          Left e -> pure (Left ("connect: " ++ show e))
+          Right () -> do
+            setSocketOption sock NoDelay 1
+            secureInitiator b sock >>= either (pure . Left) (initiate sock)
+  r <- timeout (authDeadlineMs * 1000) establish
+  case r of
+    Just (Right d) -> pure (Right d)
+    Just (Left e) -> hangUp >> pure (Left e)
+    Nothing -> hangUp >> pure (Left "dial: deadline")
   where
     initiate sock (Secured ch chan h bye) = do
       fr <- readFrameS ch

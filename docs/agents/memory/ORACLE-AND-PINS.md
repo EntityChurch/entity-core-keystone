@@ -603,11 +603,30 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   against a candidate sets `REF_DIR=output/s4-oracles-cand-<sha>` (added to `run.py` the same day). The retired entries have none yet; a
   candidate check is that every executed digest named in a RE-PIN note appears as current or `retired_*`.
 
-- **Two different digests both go by the name `check_set_digest`, so compare by method, never by name.** ⬜ candidate
-  (2026-11-26). Ours (`tools/oracle-bootstrap.sh`, `tools/oracle-pin.env`) hashes the sorted *declared check names*.
-  go's per-pass value in its packets (`9b30640a…`, `85be6631…`, `d9282123…`) hashes the *declaring source plus its
-  helpers*. At go `ab384aaa` ours read `8fa302e6…` while go published other values for the same tree, and both were
-  correct. A reader who matches go's number against our pin concludes "different oracle" or "same oracle", and both
-  conclusions are unfounded. **Mechanism:** one name for two measures. Neither is wrong, so nothing errors.
-  **Enforcement point:** none yet. Candidate: `oracle-bootstrap.sh` labels its output `keystone_check_set_digest
-  (declared names)` and refuses a pin value it cannot recompute from a tree.
+- **THREE different digests go by the name `check_set_digest`, so compare by method, never by name.** ⬜ candidate,
+  second occurrence (2026-11-26; 2026-12-01). (1) Ours in `tools/oracle-bootstrap.sh` / `PROVENANCE.txt` /
+  `oracle-pin.env`'s `check_set_digest` hashes the sorted *declared check names*. (2) **`validate-peer`'s own JSON
+  report field `check_set_digest`** (`sha256:675233b1…` at go `8f2aefec`) is a third measure. (3) go's per-pass values
+  in its packets hash the *declaring source plus its helpers*. And the one we PUBLISH as the anchor is none of the
+  three: `core_executed_check_set_digest`, which `tools/check-set-gate.py` computes as sha256 over the sorted
+  `category/name` list of a report's executed checks (`3b589ba1…` at the same oracle). *This entry used to say two.*
+  **The second occurrence, 2026-12-01:** a drafted A-01b-1 packet named the JSON field `675233b1…` as the executed
+  set, and the session's report the day before cited the same field for `934d066e`. Caught only because the pin edit
+  needed the gate's value and the two did not match. **Mechanism:** one name for four measures, and the JSON field is
+  the one in front of you when you read a report. **Enforcement point:** none yet. Owed: `check-set-gate.py` prints
+  the executed digest per report, and a packet cites the executed set only from that output, never from a report
+  field.
+
+- **One peer can be built ahead of a repo-wide oracle pin, but only if it is measured on BOTH sides of the step.**
+  ⬜ candidate (2026-11-29, lean to `.41` alone). The pin is one value for the whole cohort, and every gate assumes
+  the cohort moves together. Moving it for one peer turns the other M1 rows stale and lint red. Leaving the peer's
+  committed report alone would publish a `0F` its source no longer earns: lean at the old pin read `967 · 5F`, all
+  five checks of a withdrawn rule. **What worked:** build the candidate with `ORACLE_OUT=output/s4-oracles-cand`, and
+  run `run-cohort-census.sh --to-status <peer>` at the pin, so the tracked report stays a pin measurement and its FAILs
+  are named in the matrix. Run `run-s4.sh` against the candidate into a separate `status/CONFORMANCE-REPORT-FORWARD-<ref>.json`
+  (no gate globs it), and record the forward digest in `oracle-pin.env` as `forward_…_<peer>`. **Two gate quirks:**
+  `check-set-gate` reads its digest by `startswith("core_executed_check_set_digest")`, so the forward key must not
+  start that way. `coherence-gate` reads any "`<N> checks`" in a paragraph that names a digest as a claim about the
+  pin. **Enforcement point:** pin-gate already refuses a published digest that is absent from `oracle-pin.env`, so a
+  forward number cannot be published without its anchor. Nothing yet retires the `forward_` line when the cohort
+  re-pins, so retire it by hand in that commit.

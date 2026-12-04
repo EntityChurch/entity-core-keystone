@@ -157,7 +157,8 @@ let put ~check =
   let tampered =
     Cbor.Map [ (Cbor.Text "type", Cbor.Text t2.Model.typ); (Cbor.Text "data", t2.Model.data); (Cbor.Text "content_hash", Cbor.Bytes t.Model.hash) ]
   in
-  let stale = Cbor.Bytes (String.make 33 '\x01') in
+  (* Re-pointed 2026-12-01 (-41-A Z2): a well-formed 0x00 hash naming nothing. It was 33 x 0x01 -- format code 1 (not run here) -- which Z2 makes 400 unsupported_content_hash_format, not the 409 the row is about. *)
+  let stale = Cbor.Bytes ("\x00" ^ String.make 32 '\x01') in
   Store.bind p.Peer.store ~path t;
   row ~check "KC15 PUT admission: writable, P bound, tampered entity, stale expected_hash"
     (M1_k13.tree_req p c conn (cap, capsig) "put" path [ ("entity", tampered); ("expected_hash", stale) ]) (400, "hash_mismatch");

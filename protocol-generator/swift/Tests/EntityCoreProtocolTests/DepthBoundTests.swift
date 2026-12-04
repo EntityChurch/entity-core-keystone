@@ -203,7 +203,7 @@ final class DepthBoundTests: XCTestCase {
         XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
     }
 
-    // PLANTS N1, N2. A ~16 MiB nest — admitted by the 64 MiB frame limit — reaches every walk.
+    // PLANTS N1, N2. A ~16 MiB nest — admitted by the 16 MiB frame limit (512 bytes under it) — reaches every walk.
     func testQ7SixteenMiBNestIsRefusedAndThePeerSurvives() async throws {
         var failures: [String] = []
         try await withServer { port, pid in

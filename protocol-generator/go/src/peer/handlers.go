@@ -23,9 +23,9 @@ func op501(op string) outcome { return errOutcome(501, "unsupported_operation", 
 //	     connect operation is the session's own; an authored (possibly carried) `renew`
 //	     served as the carrier's own operation is the seam collapse §4.2a's partition
 //	     exists to prevent, and verifying it would break pre-establishment `authenticate`.
-//	D-7  `once: true` → 400 invalid_request: a connect operation has no `author`, so
-//	     §4.2b item 1 refuses every `once: true` on one, placed in §4.7's order — after
-//	     step 2 (501) and step 3 (409).
+//	D-7  WITHDRAWN at 0.8.3.40 (`once` left the core): `once: true` on a connect
+//	     EXECUTE is an unknown member and is ignored (§2.10), so a `renew` carrying it
+//	     is served. BEFORE (until 2026-12-01): 400 invalid_request at this step.
 //
 //	D-13 (DRAFT 3, F155 a) `audience` or `expires_at` likewise → 400 invalid_request:
 //	     each of the four binds a request to an author, and a connect operation has no
@@ -39,9 +39,6 @@ func connectStructure(exec Entity) (outcome, bool) {
 		if _, ok := exec.Field(k); ok {
 			return errOutcome(400, "invalid_request", "a connect operation carries no "+k), false
 		}
-	}
-	if onceRequested(exec) {
-		return errOutcome(400, "invalid_request", "once on a connect operation (no author: no key)"), false
 	}
 	return outcome{}, true
 }
@@ -181,10 +178,14 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 			return errOutcome(400, "invalid_request", "grant")
 		}
 		tok, ok := MapField(gv, "token")
-		// §3.9: the zero value is "never a valid content hash", so a grant naming it is
-		// not of its declared type (system/hash) — 400 invalid_request, nothing included.
-		// BEFORE (2026-10-18): 33 zero bytes passed wellFormedHash and established.
-		if !ok || tok.Kind != cbor.KindBytes || !wellFormedHash(tok.Bytes) || isZeroHash(tok.Bytes) {
+		// -41-A Z-h / Z-i: a `token` not of its declared type (system/hash) — absent, not
+		// bytes, or not well-formed (h'', a wrong width) — is §4.7 step 4's 400
+		// invalid_request. ZERO_HASH is a system/hash (-41-A Z1) and nothing at
+		// `authenticate` resolves `token` (§4.4), so it names nothing, confers nothing and
+		// is refused nowhere: the session establishes.
+		// BEFORE (2026-10-18 until 2026-12-01): ZERO_HASH (and any run of zero bytes) was
+		// 400 invalid_request, read off §3.9's "never a valid content hash".
+		if !ok || tok.Kind != cbor.KindBytes || (!wellFormedHash(tok.Bytes) && !isZeroHashValue(tok.Bytes)) {
 			return errOutcome(400, "invalid_request", "grant")
 		}
 		g, err := MakeEntity("system/capability/grant", gv)
@@ -347,6 +348,10 @@ func (h connectHandler) renew(ctx *dispatchCtx) outcome {
 // Since 0.8.3.34 every token carries a fresh `nonce`, so the created_at step-back below
 // can no longer find a byte-identical revoked mint; it is kept as a no-op guard.
 // BEFORE (until 2026-11-26): the replaced token stayed live until it expired.
+// B1 (0.8.3.41 §4.2): the revocation is keyed on the RECORD — "every handshake token it
+// has recorded for that identity", delivered or not — and record and revocation are one
+// step: handshakeLive is set at the record, and a marker that does not land unbinds the
+// fresh record (below).
 func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entity, Entity, error) {
 	p.handshakeMu.Lock()
 	defer p.handshakeMu.Unlock()
@@ -366,6 +371,13 @@ func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entit
 				cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
 			))
 			if err := p.store.BindChecked(revocationMarkerPath(p.localPeer, prev.Hash), marker); err != nil {
+				// B1 (0.8.3.41 §4.2): recording the fresh token and revoking the ones it
+				// replaces are ONE step, both or neither. The marker did not land, so the
+				// fresh record is unbound: no recorded, undelivered token stays live beside
+				// the one it should have replaced (the revocation is keyed on the record,
+				// not on delivery). Dropping a record only narrows, and this store's unbind
+				// cannot fail. BEFORE (until 2026-12-01): the fresh record was left bound.
+				p.store.Unbind(issuedPath(p.localPeer, token.Hash))
 				return Entity{}, Entity{}, err
 			}
 		}
@@ -496,7 +508,35 @@ func (h treeHandler) isDeletionMarker(hexHash string) bool {
 // subject, and testing the prefix would deny a listing to a caller whose grant
 // covers children but not the node above them, which is the ordinary shape of a
 // narrowed grant.
+//
+// §6.3 `limit` / `offset` (system/tree/get-request, primitive/uint, optional): the
+// visible entries, ordered lexicographically by segment, `offset` skipped and at most
+// `limit` returned; `count` stays the total the filter admits (system/tree/listing).
+// -41-A Z6: `limit: 0` is a present value and returns no entries — never the absent
+// field's default; a null is absent (§1.3, Z3); any other type is 400 invalid_params
+// (§5.2: params.data is the handler's to judge). BEFORE (until 2026-12-01): neither was
+// read, so `limit: 0` listed everything and `offset` was always 0.
 func (h treeHandler) buildListing(ctx *dispatchCtx, path string) outcome {
+	var limit, offset uint64
+	hasLimit := false
+	if ctx != nil {
+		if params, ok := paramsEntity(ctx.exec); ok {
+			for _, k := range []string{"limit", "offset"} {
+				v, present := params.Field(k)
+				if !present || v.Kind == cbor.KindNull {
+					continue
+				}
+				if v.Kind != cbor.KindUint {
+					return errOutcome(400, "invalid_params", "get: "+k+" is a primitive/uint")
+				}
+				if k == "limit" {
+					limit, hasLimit = v.Uint, true
+				} else {
+					offset = v.Uint
+				}
+			}
+		}
+	}
 	rows := h.p.store.Listing(path)
 	entries := make([]cbor.Pair, 0, len(rows))
 	count := 0
@@ -517,17 +557,23 @@ func (h treeHandler) buildListing(ctx *dispatchCtx, path string) outcome {
 		} else {
 			data = cbor.NewMap(cbor.Entry("has_children", cbor.Bool(row.HasChildren)))
 		}
+		// The rows arrive sorted by segment (sortRows); the window is over the
+		// visible ones.
+		idx := uint64(count)
+		count++
+		if idx < offset || (hasLimit && idx-offset >= limit) {
+			continue
+		}
 		entries = append(entries, cbor.Pair{
 			Key: cbor.Text(row.Segment),
 			Val: mustEntity("system/tree/listing-entry", data).ToCbor(),
 		})
-		count++
 	}
 	return okOutcome(mustEntity("system/tree/listing", cbor.NewMap(
 		cbor.Entry("path", cbor.Text(path)),
 		cbor.Entry("entries", cbor.NewMap(entries...)),
 		cbor.Entry("count", cbor.Uint(uint64(count))),
-		cbor.Entry("offset", cbor.Uint(0)),
+		cbor.Entry("offset", cbor.Uint(offset)),
 	)))
 }
 
@@ -661,16 +707,30 @@ func (h treeHandler) get(ctx *dispatchCtx) outcome {
 		if !h.callerPathAllowed(ctx, "get", path) {
 			return errOutcome(403, "capability_denied", path)
 		}
+		// §6.3 `mode`: "entity" (default) | "hash". -41-A Z6: a field whose definition
+		// enumerates its values, given a value outside that set — the empty string
+		// included — holds a value the field does not define: 400 invalid_params (§5.2,
+		// the handler's to judge), never the absent default. Null is absent (§1.3, Z3).
+		// Judged before the read, as a fault in the caller's own bytes. BEFORE (until
+		// 2026-12-01): any mode but "hash" — "" included — read as "entity".
+		mode := "entity"
+		if params, ok := paramsEntity(exec); ok {
+			if v, present := params.Field("mode"); present && v.Kind != cbor.KindNull {
+				if v.Kind != cbor.KindText || (v.Text != "entity" && v.Text != "hash") {
+					return errOutcome(400, "invalid_params", "get: mode is \"entity\" or \"hash\"")
+				}
+				mode = v.Text
+			}
+		}
 		e, ok := p.store.GetAt(path)
 		if !ok {
 			return errOutcome(404, "not_found", path)
 		}
-		var mode string
-		if params, ok := paramsEntity(exec); ok {
-			mode, _ = params.Text("mode")
-		}
 		if mode == "hash" {
-			return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(e.Hash)))))
+			// -41-B R28: the result is an entity of type system/hash whose `data` IS the
+			// bound hash, a byte string (ENTITY-NATIVE-TYPE-SYSTEM §4.5), never a map that
+			// carries it. BEFORE (until 2026-12-01): data {hash: h}.
+			return okOutcome(mustEntity("system/hash", cbor.Bytes(e.Hash)))
 		}
 		return okOutcome(e)
 	}
@@ -719,7 +779,11 @@ func admitPut(v cbor.Value) (Entity, outcome, bool) {
 		return bad("invalid_request", "put: entity.content_hash absent or not a byte string")
 	}
 	code, n, err := entitycore.DecodeHashFormat(chV.Bytes)
-	if err != nil {
+	// -41-C G9: a system/hash that does not decode — a truncated varint, or an EMPTY
+	// digest (`h'02'`, the format byte alone) — is 400 invalid_request whatever its
+	// format code: malformed wins, as at the receive boundary (§4.11). BEFORE (until
+	// 2026-12-01): `h'02'` decoded its varint and answered unsupported_content_hash_format.
+	if err != nil || n >= len(chV.Bytes) {
 		return bad("invalid_request", "put: entity.content_hash is not a well-formed system/hash")
 	}
 	digestLen, supported := entitycore.HashDigestLen(code)
@@ -783,7 +847,7 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	// a restriction no token could lift.
 	params, _ := paramsEntity(exec)
 	rawEntity, hasEntity := params.Field("entity")
-	expected, hasExpected := params.Bytes("expected_hash")
+	expectedV, hasExpected := params.Field("expected_hash")
 	removal := !hasEntity || rawEntity.Kind == cbor.KindNull
 	// D DRAFT 3 item 2 (post-0.8.3.30): path check (above), then, for a write, `put`
 	// admission, then the expected_hash precondition, then, for a removal, the binding
@@ -799,19 +863,44 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 			return refusal
 		}
 	}
+	// -41-A Z2 / Z3 (§3.9): a PRESENT expected_hash is always a condition, judged here,
+	// after the path check and admission.
+	//  - absent: unconditional.
+	//  - ZERO_HASH (exactly 0x00 ‖ 0x00×32, recognized by value before any format test)
+	//    or NULL (never read as absent here: the field's definition says what null
+	//    means): CAS-create — 409 hash_mismatch if a binding exists.
+	//  - not a system/hash that decodes, or a wrong width under a format this peer
+	//    runs (h'', h'00', 0x00 ‖ 0x00×31, a non-bytes value): 400 invalid_params.
+	//  - under a format this peer does not run, whatever its length: 400
+	//    unsupported_content_hash_format. Malformed wins.
+	//  - otherwise: replace, 409 unless the binding has exactly this hash.
+	// BEFORE (until 2026-12-01): read with params.Bytes, so a null was an UNCONDITIONAL
+	// overwrite (the lost update -41-A closes), and every other value was compared as a
+	// hash — h'' or h'00' at a bound path answered 409, an unrun format 409.
 	current := p.store.HashAt(path)
-
-	casOK := true
 	if hasExpected {
-		zero33 := make([]byte, 33)
-		if bytesEqual(expected, zero33) {
-			casOK = current == ""
-		} else {
-			casOK = current != "" && current == hexOf(expected)
+		create := false
+		switch {
+		case expectedV.Kind == cbor.KindNull:
+			create = true
+		case expectedV.Kind != cbor.KindBytes:
+			return errOutcome(400, "invalid_params", "put: expected_hash is not a system/hash")
+		case isZeroHashValue(expectedV.Bytes):
+			create = true
+		default:
+			switch classifyHash(expectedV.Bytes) {
+			case hashMalformed, hashWrongWidth:
+				return errOutcome(400, "invalid_params", "put: expected_hash is not a well-formed system/hash")
+			case hashUnrun:
+				return errOutcome(400, "unsupported_content_hash_format", "put: expected_hash")
+			}
 		}
-	}
-	if !casOK {
-		return errOutcome(409, "hash_mismatch", path)
+		if create && current != "" {
+			return errOutcome(409, "hash_mismatch", path)
+		}
+		if !create && (current == "" || current != hexOf(expectedV.Bytes)) {
+			return errOutcome(409, "hash_mismatch", path)
+		}
 	}
 	// §6.3: "When `entity` is absent or null: removes the binding at the path. The entity
 	// remains in the content store." The result shape and an unbound path are not stated in
@@ -1224,6 +1313,28 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 		}
 		return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
 	}
+	// -41-C F2 (a new MUST): `configure` is authorized on the path it writes,
+	// P = system/capability/policy/{params.peer_pattern} AS WRITTEN (classification has
+	// decided its form; configure never rewrites one form into another), by the same
+	// path predicate revoke runs for its marker (check_grant_covers: one grant of the
+	// presented capability covers the handler, the operation and P, its resources read in
+	// the capability's granter frame), whatever EXECUTE.resource carries. DENY is 403
+	// capability_denied. Order: classification's 400s above, then this, then the mint
+	// rules below (readability, then 403 scope_exceeds_authority). The dispatcher's check
+	// still ran; this one is not replaced by it. The write stays under the handler's own
+	// grant. A configure the peer makes itself (no caller capability) is its own act.
+	// BEFORE (until 2026-12-01): only the dispatcher's check on EXECUTE.resource ran, so
+	// a caller authorized for policy/{X} wrote the entry at any Y.
+	policyRel := "system/capability/policy/" + pp
+	if ctx.hasCap {
+		frame, ok := linkGranterPeer(capResolve(ctx.included, p.store), p.localPeer, ctx.callerCap)
+		probe := MakeExecute("configure", "/"+p.localPeer+"/system/capability", "configure", EmptyParams(),
+			withResource(ResourceTarget(policyRel)))
+		if !ok || frame == "" ||
+			!checkPermission(p.localPeer, frame, probe, ctx.callerCap, "/"+p.localPeer+"/system/capability", nil) {
+			return errOutcome(403, "capability_denied", "configure: the capability does not cover "+policyRel)
+		}
+	}
 	// §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
 	// policy carries only peer-ids — `*`, or the one form §1.5 admits.
 	g := reqGrants(params) // required: absent or non-array is 400 (Q-R R3)
@@ -1346,6 +1457,16 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	interfaceRel := "system/handler/" + pattern
 
 	manifest, _ := req.Field("manifest")
+	// -41-C F4 (§3.12): the pattern is the resource's (registerPattern, above); the
+	// manifest's `pattern` is optional and descriptive. A present one that differs BY
+	// BYTES from the derived pattern is 400 manifest_pattern_mismatch, and nothing is
+	// installed (null is absent, §1.3). BEFORE (until 2026-12-01): the manifest's
+	// `pattern` was never read, so a mismatching one installed at the resource's path.
+	if mp, ok := MapField(manifest, "pattern"); ok && mp.Kind != cbor.KindNull {
+		if mp.Kind != cbor.KindText || mp.Text != pattern {
+			return errOutcome(400, "manifest_pattern_mismatch", "register: manifest.pattern is not the resource's pattern "+pattern)
+		}
+	}
 	name := pattern
 	if n, ok := MapField(manifest, "name"); ok && n.Kind == cbor.KindText {
 		name = n.Text

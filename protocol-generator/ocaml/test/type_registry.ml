@@ -63,6 +63,10 @@ let parse_diag (path : string) : (string, string) Hashtbl.t =
    optional; 71cc75da... -> 83872d91..., c3b51a03... -> 5fc0a6a1...). These three digests
    are the ORACLE'S render (validate-peer at go 8dab8b9, the `local:` hash its
    type_system_*_match WARN printed against our previous render), not a hand computation. *)
+(* 0.8.3.40 (`once` leaves the core, 2026-12-01; TYPE-SYSTEM 4.12 §9.2, §9.3): authenticate
+   and hello lose `once_max_ms`, execute loses `once` (5fc0a6a1... -> c3b51a03...,
+   83872d91... -> 71cc75da..., 0168a521... -> 002dedb6...). Each is the oracle's own render at
+   go 934d066e (its type_system_*_match "local" hash). *)
 let overrides =
   (* EXTENSION-DURABILITY retired (2026-11-19; deprecated and archived by architecture
      2026-11-17): execute loses `durability_request` (43e08459... -> 0168a521...) and
@@ -70,7 +74,7 @@ let overrides =
      codec from the edited definitions, and equal to the `local:` digests the candidate
      oracle (go 77673ac) printed in its type_system_protocol_execute{,_response}_match WARN
      against the previous render. *)
-  [ ("system/protocol/execute", "0168a52106aca6a91a0e118b045e11d3f2a3a7b3e9488ae40ceb45ccdfb9ca38");
+  [ ("system/protocol/execute", "002dedb60f351934055a460a9983f262ab6e53036bd45196b683d4a77775f7a3");
     (* arch -27-a §3.2 (2026-11-27, core §3.3): + `budget_consumed` (primitive/uint,
        optional). Equal to go's render, which is the oracle's render of the spec's block
        (go 14ac2151's type_system_*_match "local" hash); without it, 5dc73695...15c2. *)
@@ -88,8 +92,8 @@ let overrides =
     ("system/peer", "fea300f94cf967a54bbabec15a7c3484c2de197f4df7944acb1494c729a4c553");
     ("system/delivery-spec", "dd6866ff29054b5cb22e4f39e705f6a60d0a4002cc0c379373659b2a99714e1e");
     ("system/protocol/error", "9d4fd215bfd959da470a072326125e9ce90211a39ecaf4c0adfdf63349c1d5a7");
-    ("system/protocol/connect/hello", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652");
-    ("system/protocol/connect/authenticate", "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398");
+    ("system/protocol/connect/hello", "71cc75da358929728f72d1dd1b36e5e330e63075e23e853bf15034efcb7979f3");
+    ("system/protocol/connect/authenticate", "c3b51a031e0221a47f27c2152021b67f89a86f8a44cd8f030d413e9f35094371");
     (* The fold (0.8.3.28 §3.8) declares `channel` and `declarations` WITHOUT optional:
        absence is refused on the wire now, so the type says so (251c1e50... ->
        2a6b5a26...). Hand method, Python cbor2 canonical, outside this codec, which first

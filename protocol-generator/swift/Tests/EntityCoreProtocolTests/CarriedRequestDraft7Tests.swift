@@ -9,6 +9,8 @@
 //   S  every response signed and, past the receive boundary, named (§3a).
 //   O  §5.2's new order: structure (400) → signature (401) → the author's deadline (403
 //      request_expired) → capability (403) → … → `once` last (501 once_unsupported).
+//      RE-DERIVED at 0.8.3.40 (`once` leaves the core, §2.10): there is no `once` step and no
+//      `once` structure refusal; a request carrying `once` is served as if it were absent.
 //   C  the carried request (§4.2a replaced): verified on its own, under its own capability.
 //   K  the caller and F113's fold trigger (emit first, enforce second).
 //   E  the encoder writes `{root}` when `included` is empty (F122).
@@ -357,13 +359,15 @@ final class CarriedRequestDraft7Tests: XCTestCase {
 
     /// Refusals made past the receive boundary but before admission carry `request`: an
     /// integer `operation` (F114/F117), a mistyped `expires_at`, and `503 session_closing`.
+    /// 0.8.3.40: an integer `once` is no longer mistyped — `once` is no member, so it is ignored
+    /// and the probe meets the refusal it meets without it (401, no `author`), still named.
+    /// BEFORE (until 2026-12-01): an integer `once` was a member-types 400.
     func testS2PastTheBoundaryIsNamed() async throws {
         let (_, conn, s, _, _) = try await established(708)
         defer { s.close() }
         let r = try ev(try probeRoot("s2"))
         for (what, k, v) in [("integer operation", "operation", CBORValue.uint(7)),
-                             ("text expires_at", "expires_at", .text("soon")),
-                             ("integer once", "once", .uint(1))] {
+                             ("text expires_at", "expires_at", .text("soon"))] {
             guard let data = r.mapValue("data") else { return XCTFail("data") }
             let root = try Model.make(type: Wire.executeType, data: plus(minus(data, k), .text(k), v))
             let bytes = try Wire.encodeEnvelope(root: root)
@@ -372,6 +376,13 @@ final class CarriedRequestDraft7Tests: XCTestCase {
             XCTAssertEqual(named(a), try Wire.decodeEnvelope(bytes).name, "\(what): named")
             XCTAssertTrue(signed(a, by: local), what)
         }
+        guard let data = r.mapValue("data") else { return XCTFail("data") }
+        let onceRoot = try Model.make(type: Wire.executeType, data: plus(minus(data, "once"), .text("once"), .uint(1)))
+        let onceBytes = try Wire.encodeEnvelope(root: onceRoot)
+        let o = try await ask(s, onceBytes, "integer once")
+        XCTAssertEqual(status(o), 401, "integer once is ignored (0.8.3.40): the unauthored probe's own 401")
+        XCTAssertEqual(code(o), "authentication_failed")
+        XCTAssertEqual(named(o), try Wire.decodeEnvelope(onceBytes).name, "integer once: named")
         await conn.abort()
     }
 
@@ -455,6 +466,9 @@ final class CarriedRequestDraft7Tests: XCTestCase {
     /// signature → 401; an expired, validly signed request outside its capability → 403
     /// request_expired; a `once` request outside its capability → 403, never 501; `once`
     /// within it → 501 once_unsupported; structure (once with no expires_at) → 400 before all.
+    /// 0.8.3.40 (§2.10): `once` within the capability is served (200); `once` with no
+    /// `expires_at` is not structure, so a bad signature is the signature step's 401.
+    /// BEFORE (until 2026-12-01): 501 once_unsupported and 400 invalid_request.
     func testO1TheOrder() async throws {
         let p = try await Peer(seed: localSeed)
         let (cap, ci) = try token(to: client)
@@ -476,22 +490,29 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         r = try await dispatchRow(p, author: client, cap: narrow, capIncluded: ni, expiresAt: later, once: true)
         XCTAssertEqual(r.0, 403, "once outside the capability is 403, never 501"); XCTAssertEqual(r.1, "capability_denied")
         r = try await dispatchRow(p, author: client, cap: cap, capIncluded: ci, expiresAt: later, once: true)
-        XCTAssertEqual(r.0, 501); XCTAssertEqual(r.1, "once_unsupported")
+        XCTAssertEqual(r.0, 200, "once is an unknown member, ignored (\(r.1 ?? ""))")
         r = try await dispatchRow(p, author: client, cap: cap, capIncluded: ci, once: true, badSignature: true)
-        XCTAssertEqual(r.0, 400, "once with no expires_at: structure, before the signature"); XCTAssertEqual(r.1, "invalid_request")
+        XCTAssertEqual(r.0, 401, "once with no expires_at is no structure refusal: the signature")
+        XCTAssertEqual(r.1, "authentication_failed")
         r = try await dispatchRow(p, author: client, cap: cap, capIncluded: ci, once: false)
         XCTAssertEqual(r.0, 200, "once: false is no request for at-most-once")
     }
 
     /// `once` with no author (non-connect and connect), and on a session operation.
+    /// RE-DERIVED at 0.8.3.40 (§2.10): `once` is ignored, so an unauthored non-connect EXECUTE
+    /// is the signature step's 401 (§5.2), and `renew` is served (§4.7 step 4 no longer refuses
+    /// `once`). BEFORE (until 2026-12-01): both 400 invalid_request.
     func testO2OnceWithNoAuthorHasNoKey() async throws {
         let p = try await Peer(seed: localSeed, conformanceHandlers: true)
-        for (uri, op) in [("system/validate/echo", "echo"), ("system/protocol/connect", "renew")] {
+        for (uri, op, want, code) in [("system/validate/echo", "echo", UInt64(401), Optional("authentication_failed")),
+                                      ("system/protocol/connect", "renew", 200, nil)] {
             let exec = try Wire.buildExecute(requestID: "o2", uri: uri, operation: op, params: try Model.emptyParams(),
                                              expiresAt: now() + 60_000, once: true)
             let r = try await p.dispatchEstablished(try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: exec)), as: client)
-            XCTAssertEqual(r.response.entity.data.uintAt("status"), 400, uri)
-            XCTAssertEqual(r.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), "invalid_request", uri)
+            XCTAssertEqual(r.response.entity.data.uintAt("status"), want, uri)
+            if let code {
+                XCTAssertEqual(r.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), code, uri)
+            }
         }
     }
 

@@ -328,22 +328,20 @@ module Check = struct
                 (* expired: §3.2 / §5.2 step 2b, past expires_at + S *)
                 let s, c, v = ask ~by:me ~expires_at:past () in
                 row "expired" (s = 403 && c = "request_expired" && v) (Printf.sprintf "%d %s" s c);
-                (* once_no_expiry: §4.2b item 1, the structure step *)
+                (* 0.8.3.40 (`once` leaves the core): rows 7, 8, 14-17 are re-derived from
+                   §2.10 -- `once` is an unknown member and is ignored (CHECKS.md §4). The
+                   once arm (§2.1, read off the responder's hello `once_max_ms`) is retired.
+                   BEFORE (until 2026-12-01): once_no_expiry (400), once_unsupported (the once
+                   arm), once_unimplemented_no_record (the once arm), renew_once_no_author (400). *)
+                (* once_ignored_no_expiry: §2.10; §4.2a (row 4's answer) *)
                 let s, c, v = ask ~by:me ~once:true () in
-                row "once_no_expiry" (s = 400 && c = "invalid_request" && v) (Printf.sprintf "%d %s" s c);
-                (* The once arm (CHECKS.md §2.1): the responder's hello decides it (§4.2b
-                   item 7: once_max_ms present means `once` is offered). *)
-                let once_arm (s, c, v) =
-                  match Model.uint_field hello "once_max_ms" with
-                  | Some max when max < 60_000L ->
-                      (s = 400 && c = "invalid_request" && v, Printf.sprintf "once_max_ms %Ld < 60000: want 400 invalid_request" max)
-                  | Some max -> (s = 200 && v, Printf.sprintf "once_max_ms %Ld: want 200, executed once" max)
-                  | None -> (s = 501 && c = "once_unsupported" && v, "no once_max_ms: want 501 once_unsupported")
-                in
-                (* once_unsupported: §4.2b items 2, 4, 7; §5.2's `once` step *)
+                if secure then row "once_ignored_no_expiry" (s = 200 && v) (Printf.sprintf "%s: %d %s (want 200)" ch s c)
+                else
+                  row "once_ignored_no_expiry" (s = 400 && c = "invalid_request" && v)
+                    (Printf.sprintf "%s: %d %s (want 400 invalid_request)" ch s c);
+                (* once_ignored: §2.10, never 501 once_unsupported (a withdrawn code) *)
                 let s, c, v = ask ~by:me ~expires_at:later ~once:true () in
-                let ok, want = once_arm (s, c, v) in
-                row "once_unsupported" ok (Printf.sprintf "%d %s (%s)" s c want);
+                row "once_ignored" (s = 200 && v) (Printf.sprintf "%d %s (want 200)" s c);
                 (* B: a second identity takes its own grant on its own session, and closes *)
                 let b_peer = Peer.create ~seed:(Session.urandom 32) ~open_grants:false () in
                 let b = b_peer.Peer.identity in
@@ -390,24 +388,23 @@ module Check = struct
                          let s, c, v = ask ~cap:!my_cap_ref ~by:b ~expires_at:past () in
                          row "expired_before_chain" (s = 403 && c = "request_expired" && v)
                            (Printf.sprintf "%d %s (want 403 request_expired)" s c)));
-                (* once_unimplemented_operation (§5.2's order: operation-existence, then
-                   the `once` step; §4.2b item 3; §6.5): 501 unsupported_operation, and
-                   (§5.2) "is not recorded". *)
+                (* once_unimplemented_operation (§6.5 operation-existence; §2.10: `once`
+                   changes nothing): 501 unsupported_operation. *)
                 let once_rid = Peer.random_request_id () in
                 let s, c, v = ask ~by:me ~operation:"frobnicate" ~request_id:once_rid ~expires_at:later ~once:true () in
                 row "once_unimplemented_operation" (s = 501 && c = "unsupported_operation" && v)
                   (Printf.sprintf "%d %s (want 501 unsupported_operation)" s c);
-                (* once_unimplemented_no_record: the same author and request_id, an
-                   implemented operation -> the once arm, never 409 duplicate_request_id *)
+                (* once_ignored_same_request_id: the same author and request_id, an
+                   implemented operation -> 200, never 409 duplicate_request_id (§2.10; §3.3:
+                   not a core code since 0.8.3.40) *)
                 let s, c, v = ask ~by:me ~request_id:once_rid ~expires_at:later ~once:true () in
-                let ok, want = once_arm (s, c, v) in
-                row "once_unimplemented_no_record" (ok && s <> 409) (Printf.sprintf "%d %s (%s; never 409)" s c want);
-                (* once_false_is_absent (§3.2; §5.2: `once: false` is the same request as
-                   no `once`, never refused for it) *)
+                row "once_ignored_same_request_id" (s = 200 && v) (Printf.sprintf "%d %s (want 200; never 409)" s c);
+                (* once_false_is_absent (§2.10) *)
                 let s, c, v = ask ~by:me ~expires_at:later ~extra:[ (Cbor.Text "once", Cbor.Bool false) ] () in
                 row "once_false_is_absent" (s = 200 && v) (Printf.sprintf "%d %s (want 200)" s c);
-                (* renew_once_no_author (§5.2: the structure step covers every EXECUTE,
-                   connect included; `once: true` with no author -> 400 invalid_request) *)
+                (* renew_once_ignored (§4.7 step 4, 0.8.3.40: no longer refuses `once`;
+                   §2.10): 200, signed and named -- and the token it delivered is presented in
+                   every later row (§4.2, 0.8.3.41: its record revokes the one it replaces). *)
                 let env =
                   unsigned_exec
                     [ (Cbor.Text "uri", Cbor.Text "system/protocol/connect"); (Cbor.Text "operation", Cbor.Text "renew");
@@ -416,9 +413,11 @@ module Check = struct
                 (match send env with
                  | Some r ->
                      let s, c = status_code r in
-                     row "renew_once_no_author" (s = 400 && c = "invalid_request" && verifies ~responder env r)
-                       (Printf.sprintf "%d %s (want 400 invalid_request)" s c)
-                 | None -> row "renew_once_no_author" false "no verified response");
+                     let ok = s = 200 && verifies ~responder env r in
+                     adopt env r;
+                     (match grant_of link with Some c -> my_cap_ref := c | None -> ());
+                     row "renew_once_ignored" ok (Printf.sprintf "%d %s (want 200)" s c)
+                 | None -> row "renew_once_ignored" false "no verified response");
                 (* member_types_before_address / address_gate_invalid_path (§5.2's order:
                    member types, then the address gate; §4.7's address table; §6.5):
                    /foo/system/tree fails validate_absolute_path; with a mistyped

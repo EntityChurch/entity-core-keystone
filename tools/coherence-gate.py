@@ -112,8 +112,10 @@ ORACLE_COMMIT = re.compile(r"entity-core-go\s*@\s*[0-9a-f]{7,40}")
 # carry a trailing qualifier after the bold — `**Go** (clean-room)`, `**Node-RED**‡` — so the
 # tail up to the next pipe is consumed and discarded rather than required to be empty.
 ROW = re.compile(r"^\|\s*\*\*([^*]+)\*\*[^|]*\|")
-# `755 · 0F` headline inside a row. The count may itself be bolded (`755 · **0F**`).
-HEADLINE = re.compile(r"(\d{3})\s*·\s*\**(\d+)F")
+# `755 · 0F` headline inside a row. The count may itself be bolded (`755 · **0F**`). Three OR FOUR
+# digits: the set passed 999 at the 2026-12-01 re-pin (1015), and `\d{3}` read `1015 · 0F` as `15`
+# here and stopped matching `1015-check` in CHECKSET_TOTAL at all -- the second a silent blind spot.
+HEADLINE = re.compile(r"(?<!\d)(\d{3,4})\s*·\s*\**(\d+)F")
 # Bare section ref: §N or §Na, NOT followed by a digit, '.' or '('.
 SECREF = re.compile(r"§(\d+)([a-z])?(?![0-9.(])")
 # `## 1a. ...` / `## 3. ...`
@@ -304,14 +306,14 @@ SECREF_FILES = ("CONFORMANCE-MATRIX.md", "README.md", "docs/STATUS.md")
 # broken rather than weak.
 PIN_PHRASE = re.compile(
     r"(the pin\b|Oracle pin|oracle pin:|pinned as\b|pinned set\b|pinned snapshot\b"
-    r"|pinned \d{3}-check|\d{3}-check pin\b|fresh measurement at\b"
+    r"|pinned \d{3,4}-check|\b\d{3,4}-check pin\b|fresh measurement at\b"
     r"|required to execute\b|at one pin\b|at \*\*one\*\* pin\b)",
     re.I,
 )
 # `7aa6f3de…`, `7aa6f3de...`, or the full 64-hex value.
 DIGEST_TOK = re.compile(r"\b([0-9a-f]{8})(?:[0-9a-f]{56}\b|…|\.\.\.)")
 # `778-check`, `(778 checks)`, `the 778 checks`
-CHECKSET_TOTAL = re.compile(r"\b(\d{3})[- ]check(?:s)?\b")
+CHECKSET_TOTAL = re.compile(r"\b(\d{3,4})[- ]check(?:s)?\b")
 
 
 def pin_facts():

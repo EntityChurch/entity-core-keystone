@@ -185,5 +185,18 @@ func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 			return VerdictRevoked
 		}
 	}
+	// -41-C F9 (DRAFT 5): the facts about the minted-under chain that can change after
+	// the mint are re-read — still held (resolve, above), every link's revocation and
+	// validity (above), and the ROOT's issuance record (§5.5 *Root trust*). A walk that
+	// left the stored authority (it carries `minted_under`) ends at the presented chain's
+	// root, which this peer signed and must still hold the record of. Signatures and
+	// linkage were verified when the chain was persisted and cannot change.
+	// BEFORE (until 2026-12-01): the record was not re-read, so a root whose record the
+	// peer dropped kept a registered handler dispatching.
+	if len(walk) > 1 {
+		if root := walk[len(walk)-1]; !holdsIssuanceRecord(p.localPeer, p.store, root.Hash) {
+			return VerdictNoIssuanceRecord
+		}
+	}
 	return VerdictAllow
 }

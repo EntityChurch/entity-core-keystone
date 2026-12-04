@@ -21,7 +21,7 @@ final class BoundedCloseTests: XCTestCase {
     /// Write an oversize frame's prefix and (optionally) its whole declared body into the
     /// session's frame stream, as DATA messages, on a blocking thread.
     func sendOversize(_ s: SessionChannel, withBody: Bool) async throws {
-        let n = Wire.maxFrame   // the smallest refused length: the bound is `len < maxFrame`
+        let n = Wire.maxFrame + 1   // the smallest refused length: the bound is `len <= maxFrame`
         let prefix: [UInt8] = [UInt8(n >> 24 & 0xff), UInt8(n >> 16 & 0xff), UInt8(n >> 8 & 0xff), UInt8(n & 0xff)]
         let ok = try await bounded(60, "write the oversize frame") {
             await onBlockingThread {

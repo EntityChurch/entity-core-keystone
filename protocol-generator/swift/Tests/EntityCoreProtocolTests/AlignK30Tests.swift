@@ -6,6 +6,11 @@
 //      `once` request naming an operation the handler does not implement is
 //      `501 unsupported_operation` (never `once_unsupported`), and permission still first.
 //   F2 §3.2 / §5.2: `once: false` is the same request as no `once`, never refused for it.
+//   (F1 and F2 RE-DERIVED at 0.8.3.40, `once` leaves the core: `once` is an unknown member and
+//   is ignored, §2.10 — F1 keeps operation-existence's 501 and permission's 403, and an
+//   implemented operation carrying `once: true` is SERVED (was 501 once_unsupported); F2's
+//   `once: true` with no `expires_at` is the own request it would be without it, 200 on `ecs`
+//   (was 400 invalid_request, structure).)
 //   F3 §4.2a, §4.0's first place: on a binding that is NOT secure every authored request is
 //      unprotected — no `expires_at` → 400 invalid_request; on `ecs` the own request needs none.
 //   F4 §1.8 item 1 / §5.2a / §9.1: every `included` key is bound at the boundary, referenced or
@@ -94,10 +99,11 @@ final class AlignK30Tests: XCTestCase {
                                                  expiresAt: later, once: true), connID: 1, outbound: nil))
         XCTAssertEqual(r.0, 501)
         XCTAssertEqual(r.1, "unsupported_operation", "the once step comes after operation-existence (§5.2, §4.2b item 3)")
-        // An implemented operation reaches the once step: this peer offers no `once`.
+        // 0.8.3.40: an implemented operation carrying `once: true` is served as if it were
+        // absent (§2.10). BEFORE (until 2026-12-01): 501 once_unsupported.
         r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: wide, inc: wi, operation: "get",
                                                  expiresAt: later, once: true), connID: 1, outbound: nil))
-        XCTAssertEqual(r.0, 501); XCTAssertEqual(r.1, "once_unsupported")
+        XCTAssertEqual(r.0, 200, "once is an unknown member, ignored (\(r.1 ?? ""))")
         // Permission before both: `frob` outside the grant is 403, implemented or not.
         r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: narrow, inc: ni, operation: "frob",
                                                  expiresAt: later, once: true), connID: 1, outbound: nil))
@@ -116,8 +122,10 @@ final class AlignK30Tests: XCTestCase {
         r = st(await p.dispatchRecorded(try treeEnvelope(author: other, cap: oc, inc: oi, expiresAt: now() + 60_000, once: false),
                                 connID: 2, outbound: nil))
         XCTAssertEqual(r.0, 200, "carried, once: false (\(r.1 ?? ""))")
+        // 0.8.3.40: `once: true` with no `expires_at` is no longer structure — an own request on
+        // `ecs` needs no expiry, and `once` is ignored. BEFORE (until 2026-12-01): 400.
         r = st(await p.dispatchRecorded(try treeEnvelope(author: client, cap: cap, inc: ci, once: true), connID: 2, outbound: nil))
-        XCTAssertEqual(r.0, 400, "antecedent: once: true with no expires_at is structure"); XCTAssertEqual(r.1, "invalid_request")
+        XCTAssertEqual(r.0, 200, "own, no expires_at, once: true (\(r.1 ?? ""))")
     }
 
     // MARK: - F3

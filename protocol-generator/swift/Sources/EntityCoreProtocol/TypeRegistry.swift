@@ -179,10 +179,8 @@ public enum TypeRegistry {
             ("hash_formats", opt(arrayOf(spString))),
             ("key_types", opt(arrayOf(spString))),
             ("grant", opt(ref("system/capability/grant"))),
-            // Carried-request §4.2b item 7 (DRAFT 2 F103; K-29-1 AL-7): the at-most-once window
-            // a seat offers. Declared in the type; this peer does not offer `once`, so it never
-            // sends a value.
-            ("once_max_ms", opt(ref("primitive/uint"))),
+            // 0.8.3.40 (`once` leaves the core; TYPE-SYSTEM 4.12 §9.2, §9.3): no `once_max_ms`.
+            // It was declared here from K-29-1 AL-7 until 2026-12-01.
         ]),
         TypeDef(name: "system/protocol/connect/hello", fields: [
             ("peer_id", ref("system/peer-id")),
@@ -191,8 +189,7 @@ public enum TypeRegistry {
             ("hash_formats", opt(arrayOf(spString))),
             ("key_types", opt(arrayOf(spString))),
             ("skew_ms", opt(ref("primitive/uint"))),
-            // Carried-request §4.2b item 7 (K-29-1 AL-7), as on `authenticate`. Never sent.
-            ("once_max_ms", opt(ref("primitive/uint"))),
+            // 0.8.3.40: `once_max_ms` removed, as on `authenticate`.
         ]),
         TypeDef(name: "system/protocol/connect/session-proof", fields: [
             ("role", ref("primitive/string")),
@@ -226,9 +223,9 @@ public enum TypeRegistry {
             ("deliver_token", opt(ref("system/hash"))),
             ("resource", opt(ref("system/protocol/resource-target"))),
             // Carried-request §3, §6 (post-0.8.3.26 proposal A, DRAFT 7): the author's signed
-            // deadline (ms since the epoch) and its at-most-once request.
+            // deadline (ms since the epoch). `once` (primitive/bool, optional) was DELETED at
+            // 0.8.3.40, when it left the core, and the EXECUTE type hash moved with it.
             ("expires_at", opt(ref("primitive/uint"))),
-            ("once", opt(ref("primitive/bool"))),
             // §3.2 (0.8.3.26): the peer the request is for — REQUIRED with `author`, judged at the
             // address gate, and until K-29-1 AL-7 absent from the served declaration. The type is
             // the candidate oracle's render (`system/peer-id`, optional), not the brief's

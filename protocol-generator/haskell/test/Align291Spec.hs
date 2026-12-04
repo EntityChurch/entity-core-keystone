@@ -263,11 +263,10 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
       let (cap, capSig) = unresolvableCap h
       reqWith h cap [capSig] [(VText "expires_at", VUInt past)] (seedIdentity 0x98) `shouldReturn` (401, Just "authentication_failed")
 
-  describe "AL-2: once with no author is 400 invalid_request, connect operations included" $
-    -- Re-pointed by amendment DRAFT 2 D-7: `once: true` on a connect operation is
-    -- judged at §4.7 step 4, so the UNIMPLEMENTED `ping` is 501 (step 2) first; it
-    -- was 400 here until DRAFT 2.
-    it "(A2) an established session's renew carrying once: true -> 400 invalid_request, signed and named (ping, unimplemented: 501 — D-7); once: false is absent -> 200" $ within $ do
+  describe "AL-2 (withdrawn at 0.8.3.40): once is an unknown member, connect operations included" $
+    -- 0.8.3.40: `once` left the core, so a renew carrying `once: true` is served (§2.10).
+    -- BEFORE (until 2026-12-01): 400 invalid_request (AL-2, then D-7 at §4.7 step 4).
+    it "(A2) an established session's renew carrying once: true -> 200, signed and named; ping, unimplemented: 501; once: false -> 200" $ within $ do
       server <- peerOf 0xa4
       client <- peerOf 0xa5
       withListener server $ \port -> do
@@ -287,7 +286,7 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
                   pure (answer (Just e))
                 other -> expectationFailure ("want a reply, got " ++ label other) >> pure (-1, Nothing)
         fst <$> ask (renew "a2-false" [(VText "once", VBool False)]) `shouldReturn` 200
-        ask (renew "a2-true" [(VText "once", VBool True)]) `shouldReturn` (400, Just "invalid_request")
+        fst <$> ask (renew "a2-true" [(VText "once", VBool True)]) `shouldReturn` 200
         refused <- sendOverWithin (dHandle d) (Just 3000) (renew "a2-true-exp" [(VText "once", VBool True), (VText "expires_at", VUInt future)])
         (case refused of OutRefused _ -> True; _ -> False) `shouldBe` True
         ask ping `shouldReturn` (501, Just "unsupported_operation")
@@ -382,9 +381,10 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
     it "(D1a) once: true on an operation the tree handler does not implement -> 501 unsupported_operation, not once_unsupported" $ do
       h <- newH False
       onceOn h "frobnicate" [(VText "once", VBool True), (VText "expires_at", VUInt future)] `shouldReturn` (501, Just "unsupported_operation")
-    it "(D1b) once: true on an operation it implements -> 501 once_unsupported (this peer offers no once)" $ do
+    -- 0.8.3.40: the `once` step is gone; BEFORE (until 2026-12-01): 501 once_unsupported.
+    it "(D1b) once: true on an operation it implements -> 200, served as if absent (0.8.3.40)" $ do
       h <- newH False
-      onceOn h "get" [(VText "once", VBool True), (VText "expires_at", VUInt future)] `shouldReturn` (501, Just "once_unsupported")
+      fst <$> onceOn h "get" [(VText "once", VBool True), (VText "expires_at", VUInt future)] `shouldReturn` 200
     it "(D1c) the antecedents: without once, frobnicate is 501 unsupported_operation and get is 200" $ do
       h <- newH False
       onceOn h "frobnicate" [] `shouldReturn` (501, Just "unsupported_operation")
@@ -395,13 +395,15 @@ spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. F
       h <- newH False
       let (cap, capSig) = capFor h [treeGet]
       fst <$> reqWith h cap [capSig] [(VText "once", VBool False)] (hClient h) `shouldReturn` 200
-    it "(D2b) a tree get with NO author and once: true -> 400 invalid_request (structure), not 401" $ do
+    -- 0.8.3.40: `once` no longer needs an author; with none the request is 401, as
+    -- without `once`. BEFORE (until 2026-12-01): 400 invalid_request at structure.
+    it "(D2b) a tree get with NO author and once: true -> 401, as with no once (0.8.3.40)" $ do
       h <- newH False
       let exec = withFields (makeExecute "d2b" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) Nothing (BS.cons 0x00 (BS.replicate 32 0)) Nothing) []
           noAuthor = makeEntity (entType exec) (case entData exec of
             VMap kvs -> VMap ([kv | kv@(k, _) <- kvs, k /= VText "author", k /= VText "capability"] ++ [(VText "once", VBool True), (VText "expires_at", VUInt future)])
             v -> v)
-      answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope noAuthor []) `shouldReturn` (400, Just "invalid_request")
+      fst . answer <$> dispatchRecorded (hPeer h) (hAuthConn h) (Envelope noAuthor []) `shouldReturn` 401
 
   describe "FD-3 (§5.2 member types, F126): every declared member of an EXECUTE, and only those" $ do
     let exec extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d3"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ extra))
