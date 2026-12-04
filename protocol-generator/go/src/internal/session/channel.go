@@ -5,10 +5,9 @@ import (
 	"strings"
 )
 
-// The secure channel as a contract with registered bindings (SPIKE, post-0.8.3.26
-// proposal "the session is a core contract and the secure channel under it is a
-// binding", DRAFT 1 §3–§4; spike file SPIKE-2026-10-13-tls13-binding-what-the-spike-
-// builds). Layers A and S (the session proof, authenticate, the frame stream, close)
+// The channel as a contract with registered bindings (core §4.0, the contract; §4.0a,
+// the registry; core 0.8.3.27): ecs (ENTITY-CHANNEL-ECS), tls13 (ENTITY-CHANNEL-TLS13)
+// and plain (ENTITY-CHANNEL-PLAIN). Layers A and S (the session proof, authenticate, the frame stream, close)
 // read a Channel and nothing else: the binding value, the frame stream in DATA bodies,
 // and CLOSE. Which binding a connection runs is named by the address, never by bytes.
 
@@ -53,8 +52,10 @@ func (c *Conn) ChannelName() string { return ChannelECS }
 
 var _ Channel = (*Conn)(nil)
 
-// ParseAddress splits a dial address into the binding it names and host:port (spike
-// §4): "tls13://host:port" → tls13; "plain://host:port" → plain (SPIKE plain §2);
+// ParseAddress splits a dial address into the binding it names and host:port. Core
+// §4.0a: "a textual form a tool accepts, such as `tls13://host:port`, is that tool's
+// convention and not the protocol's" — this is ours: "tls13://host:port" → tls13;
+// "plain://host:port" → plain;
 // "ecs://host:port" or a bare "host:port" → ecs. Any other scheme is refused, never
 // defaulted, and a dial that fails on one binding is never retried on another.
 func ParseAddress(addr string) (channel, hostport string, ok bool) {

@@ -207,7 +207,11 @@ let s10_peer ~check =
             && Identity.verify_signature sgn p.Peer.identity.Identity.peer_entity
         | _ -> false)
   in
-  check "S10r bootstrap: system/tree's grant signature is the local peer's, at the local slot" (own_sig_ok "system/tree");
+  (* Re-pointed at the post-merge review (2026-10-16): this row read system/tree's grant
+     signature, and the tree is minted no grant at 0.8.3.27 (§6.2 B-2: max_scope does not
+     count). system/capability keeps a grant, so its signature carries the same row. *)
+  check "S10r bootstrap: system/capability's grant signature is the local peer's, at the local slot"
+    (own_sig_ok "system/capability");
   (* echo declares nothing and holds no grant (close-out B B-2); dispatch-outbound does. *)
   check "S10r bootstrap (--validate): system/validate/dispatch-outbound's grant signature likewise"
     (own_sig_ok "system/validate/dispatch-outbound");

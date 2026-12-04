@@ -682,3 +682,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `0x00 0xff…` (33 B) vs `0x00 0x00…` (49 B). **For an ordering or canonicalisation KAT, choose inputs on which the
   plausible wrong implementations DISAGREE with the right one, and prove it by planting each.** **Enforcement
   point:** plant P4 (Go, `go-plants.py`) and P2 (Haskell) on `spike/plain`.
+- **A new check that covers a whole object masks every older row that mutates that object (2026-10-16, the fold).**
+  Once K-2 made the responder's proof cover its hello (`declarations`), haskell's `SessionPeerSpec` (V8) — "a hello
+  lacking `protocols` or `timestamp` is refused" — alters the hello under the unchanged proof, so K-2 refuses it
+  before check (8) is reached: the row asks K-2, not (8) (read from the code, not planted). **When a covering check lands,
+  re-derive every row that alters the covered object so that it re-signs the cover over the altered bytes**, then
+  plant the narrower check. **Enforcement point:** (V8′)/(V9), and plant FD-8 (drop `once_max_ms` from (8)'s
+  optional members → (V9) red) in the post-fold plant set.

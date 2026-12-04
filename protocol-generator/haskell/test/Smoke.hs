@@ -382,7 +382,7 @@ main = withSocketsDo $ do
   let sExec = makeExecuteTo (Just (idPeerId serverIdent)) ridS "system/tree" "get" getParams (Just typeRes) (idIdentityHash stranger) Nothing
       sSig = signEntity stranger sExec
   rS <- sendOverT handle (Envelope sExec [(idIdentityHash stranger, idPeerEntity stranger), (entHash sSig, sSig)])
-  -- spike (carried-request DRAFT 2): not_session_author is deleted; a carried
+  -- §4.2a / §4.7's retirement note (0.8.3.27): not_session_author is retired; a carried
   -- request with no expires_at is 400 invalid_request
   assertEq "author ≠ the session's peer, no expires_at → 400 invalid_request (carried)" (400, Just "invalid_request") (statusOf rS, codeOf rS) >>= record
   -- the audience is in the signed request (§3.2): another peer's → 400

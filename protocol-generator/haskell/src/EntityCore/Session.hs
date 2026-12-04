@@ -1,10 +1,12 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The session layer (§4.0, core 0.8.3.26): every connection begins with a key
--- exchange and nothing crosses it in the clear. (Spike/plain: channel DRAFT 3 §4.4
--- registers @plain@, which carries the same transport messages in the clear; its
--- exchange is at the end of this module, and it is only ever chosen by address.)
+-- | The channel bindings' exchanges and the transport messages: the @ecs@ binding
+-- (@ENTITY-CHANNEL-ECS.md@ 1.0, the floor; core §4.0a registers it), whose key
+-- exchange is the bulk of this module, and the @plain@ binding's opening
+-- (@ENTITY-CHANNEL-PLAIN.md@ §2), which carries the same transport messages
+-- (core §4.0) in the clear and is only ever chosen by address. Until the
+-- 0.8.3.27 fold the ecs exchange was core 0.8.3.26 §4.0 itself.
 --
 -- The suite is @Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256@. Its primitives and
 -- the Noise state machine are the codec C-ABI's session
@@ -16,7 +18,7 @@
 -- frame stream carried in @DATA@ bodies).
 --
 -- Every function that can see a malformed byte answers a failure and SENDS
--- NOTHING: §4.0 "every malformed message ends the session with no byte". The
+-- NOTHING: core §4.0 "ends the session with no byte sent". The
 -- caller closes the transport.
 module EntityCore.Session
   ( -- * the C-ABI binding
@@ -123,7 +125,7 @@ data Ops = Ops
   , opOpen :: Ptr CSession -> Ptr Word8 -> CSize -> Ptr Word8 -> Ptr Word8 -> CSize -> Ptr CSize -> IO CInt
   }
 
--- | Fresh X25519 and ML-KEM-768 key pairs on every 'sessNew' (§4.0: "every
+-- | Fresh X25519 and ML-KEM-768 key pairs on every 'sessNew' (ECS §2: "every
 -- handshake generates fresh X25519 and ML-KEM key pairs, never cached or reused").
 releaseOps :: Ops
 releaseOps = Ops c_new c_free c_write c_read c_hash c_seal c_open
@@ -223,7 +225,7 @@ createWith cap f = do
   (n, a) <- withForeignPtr fp f
   pure (BS.copy (BSI.fromForeignPtr fp 0 n), a)
 
--- ── constants (§4.0) ─────────────────────────────────────────────────────────
+-- ── constants (ENTITY-CHANNEL-ECS.md §2, §3) ──────────────────────────────────
 
 -- | The one suite every peer MUST offer and support; the protocol name is these
 -- 44 ASCII bytes.
@@ -250,7 +252,7 @@ prologuePrefix = "entity-core-session/1"
 -- ── the offer ────────────────────────────────────────────────────────────────
 
 -- | @"ECS" 0x01 ‖ n ‖ n × (len ‖ name)@. The names are this peer's own
--- configuration, never input; 'Nothing' for an offer §4.0 calls malformed.
+-- configuration, never input; 'Nothing' for an offer ECS §2 calls malformed.
 encodeOffer :: [ByteString] -> Maybe ByteString
 encodeOffer names
   | null names || length names > 16 = Nothing
@@ -295,7 +297,7 @@ limitStream budget st = st {stRecv = recv}
 recvByte :: Stream -> IO (Maybe Word8)
 recvByte st = fmap BS.head <$> stRecv st 1
 
--- ── flights (§4.0) ───────────────────────────────────────────────────────────
+-- ── flights (ENTITY-CHANNEL-ECS.md §2) ────────────────────────────────────────
 
 -- | The initiator's side. Sends @offer ‖ len16(M1) ‖ M1@ under @names !! 0@, then
 -- takes flight 2: @0x00 ‖ len16(M2) ‖ M2@ completes; a retry @k@ is honoured ONCE,

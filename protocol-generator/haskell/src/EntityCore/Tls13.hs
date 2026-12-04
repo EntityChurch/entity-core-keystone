@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The @tls13@ channel binding (spike: post-0.8.3.26 proposal §4.2, as fixed by
--- the 2026-10-13 tls13 spike note in the stewardship log).
+-- | The @tls13@ channel binding: @ENTITY-CHANNEL-TLS13.md@ 1.0, registered in core
+-- §4.0a (0.8.3.27). It began as the 2026-10-13 tls13 spike.
 --
 -- TLS 1.3 from the @tls@ package, configured to the spike's table and nothing else:
 --
@@ -16,8 +16,9 @@
 --   ever an input to identity, which comes from layer A alone;
 -- * ALPN @entity-core/1@, required at both ends;
 -- * the binding value is the RFC 9266 exporter: label @EXPORTER-Channel-Binding@,
---   empty context, 32 bytes — as the package computes it, which is NOT RFC
---   8446 §7.5 (see 'exporterBinding': haskell ↔ haskell only).
+--   empty context, 32 bytes, computed by RFC 8446 §7.5 — which stock @tls@ 2.4.3
+--   does NOT do; this peer builds against the package with the F104 local patch
+--   (see 'exporterBinding').
 --
 -- What this module returns is a TLS 'TLS.Context' that has passed every check, and
 -- its binding. The transport messages (@len16 ‖ type ‖ body@) travel inside it;
@@ -37,6 +38,7 @@ module EntityCore.Tls13
   , TLS.Context
   , tlsServer
   , tlsServerWith
+  , tlsServerCounted
   , tlsClient
   , exporterBinding
     -- * the byte stream inside TLS
@@ -60,6 +62,8 @@ import Data.Hourglass (Date (..), DateTime (..), Month (..), TimeOfDay (..))
 import Data.IORef
 import Data.X509
 import Network.Socket (Socket)
+import qualified Network.Socket as NS
+import qualified Network.Socket.ByteString as NSB
 import qualified Network.TLS as TLS
 import System.Timeout (timeout)
 
@@ -155,8 +159,10 @@ tlsServer :: TlsOpts -> ServerCred -> Socket -> IO (Either String (TLS.Context, 
 tlsServer = tlsServerWith def
 
 -- | 'tlsServer' under the given 'TLS.DebugParams' — a fixed 'TLS.debugSeed' and a
--- key logger, for the exporter vector only. The peer itself passes 'def'.
-tlsServerWith :: TLS.DebugParams -> TlsOpts -> ServerCred -> Socket -> IO (Either String (TLS.Context, ByteString))
+-- key logger, for the exporter vector only — over any 'TLS.HasBackend' (the
+-- vector's replay test drives it over an in-memory one). The peer itself passes
+-- 'def' and a socket.
+tlsServerWith :: TLS.HasBackend b => TLS.DebugParams -> TlsOpts -> ServerCred -> b -> IO (Either String (TLS.Context, ByteString))
 tlsServerWith dbg o (ServerCred cred) sock = do
   let params =
         (TLS.defaultParamsServer :: TLS.ServerParams)
@@ -181,6 +187,33 @@ tlsServerWith dbg o (ServerCred cred) sock = do
       selectAlpn ours offered = pure (if ours `elem` offered then ours else "")
   ctx <- TLS.contextNew sock params
   handshakeAndCheck ctx
+
+-- | The responder's end over @sock@ with every byte READ FROM THE SOCKET counted
+-- against @budget@ — core §4.10 (g) (0.8.3.27): "bytes received before
+-- establishment, counting every byte of the session's input from its first, the
+-- channel binding's own exchange included", and @ENTITY-CHANNEL-TLS13.md@ §1: "One
+-- full TLS 1.3 handshake, counted from its first byte against §4.10 (g)". The
+-- records carrying the first frames are counted here too, as ciphertext, so the
+-- stream inside TLS is not counted again. Past the budget the backend reads
+-- nothing and the handshake (or the stream) ends. Until the post-fold review the
+-- handshake was bounded only by the (f) deadline and (g) counted the inner stream.
+tlsServerCounted :: TlsOpts -> ServerCred -> IORef Int -> Socket -> IO (Either String (TLS.Context, ByteString))
+tlsServerCounted o cred budget sock = tlsServerWith def o cred backend
+  where
+    backend =
+      TLS.Backend
+        { TLS.backendFlush = pure ()
+        , TLS.backendClose = NS.close sock
+        , TLS.backendSend = NSB.sendAll sock
+        , TLS.backendRecv = \n -> do
+            left <- atomicModifyIORef' budget (\b -> (b - n, b - n))
+            if left < 0 then pure BS.empty else recvAll n BS.empty
+        }
+    recvAll n acc
+      | BS.length acc >= n = pure acc
+      | otherwise = do
+          chunk <- NSB.recv sock (min 65536 (n - BS.length acc))
+          if BS.null chunk then pure acc else recvAll n (acc <> chunk)
 
 -- | The initiator's end: a TLS 1.3 client over a connected socket. No SNI, no
 -- client certificate, and any server certificate is accepted (identity is layer
@@ -226,18 +259,18 @@ handshakeAndCheck ctx = do
               _ -> Left "tls: no exporter"
 
 -- | The binding: RFC 9266's tls-exporter — TLS-Exporter("EXPORTER-Channel-Binding",
--- empty context, 32) — as far as the @tls@ package can give it.
+-- empty context, 32) — @ENTITY-CHANNEL-TLS13.md@'s binding value.
 --
--- ⚠ IT IS NOT RFC 8446 §7.5 IN @tls@ 2.4.3 (and unchanged in 2.4.11). The
--- package's @exporter@ (Network/TLS/Context.hs) derives the per-label secret as
--- @deriveSecret h secret label (TranscriptHash "")@, i.e. HKDF-Expand-Label with
--- an EMPTY context, where §7.5's @Derive-Secret(Secret, label, "")@ hashes the
--- empty message list: the context must be @Hash("")@. Measured 2026-10-13 against
--- Go 1.25 crypto/tls on the same connection: the two values differ in both
--- directions, and agree in both once that one argument is @TranscriptHash (hash h
--- "")@. The package exposes no exporter master secret, so the correct value cannot
--- be computed here. Consequence: @tls13@ haskell ↔ haskell is self-consistent;
--- haskell ↔ any conforming stack fails the session proof's @binding@ check.
+-- ⚠ STOCK @tls@ 2.4.3 GETS IT WRONG (F104; unchanged in 2.4.11): its @exporter@
+-- (Network/TLS/Context.hs) derives the per-label secret as @deriveSecret h secret
+-- label (TranscriptHash "")@, HKDF-Expand-Label with an EMPTY context, where RFC 8446
+-- §7.5's @Derive-Secret(Secret, label, "")@ hashes the empty message list, so the
+-- context must be @Hash("")@. Against Go crypto/tls the stock value fails the session
+-- proof's @binding@ check in both directions (measured 2026-10-13). This peer is
+-- built against the package with the one-argument local patch
+-- (containers/ghc-toolchain/patches/tls-2.4.3-f104-exporter-hash-empty.patch, listed
+-- in cabal.project), and the conformance suite's ExporterVectorSpec pins the value
+-- against the cross-stack vector: on stock 2.4.3 that test is red.
 exporterBinding :: TLS.Context -> IO (Maybe ByteString)
 exporterBinding = TLS.getTLSExporter
 

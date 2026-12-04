@@ -214,6 +214,7 @@ type execOpts struct {
 	hasRes     bool
 	expiresAt  *uint64
 	once       bool
+	extra      []cbor.Pair
 }
 
 // execOpt configures an EXECUTE.
@@ -230,6 +231,9 @@ func withExpiresAt(ms uint64) execOpt { return func(o *execOpts) { o.expiresAt =
 
 // withOnce asks for at-most-once at the audience (carried-request DRAFT 2 §4.2b).
 func withOnce() execOpt { return func(o *execOpts) { o.once = true } }
+
+// withExtra appends members to the EXECUTE's data before it is hashed (and signed).
+func withExtra(ps []cbor.Pair) execOpt { return func(o *execOpts) { o.extra = ps } }
 
 func withResource(r cbor.Value) execOpt {
 	return func(o *execOpts) { o.resource = r; o.hasRes = true }
@@ -266,6 +270,7 @@ func MakeExecute(requestID, uri, operation string, params Entity, opts ...execOp
 	if o.once {
 		pairs = append(pairs, cbor.Entry("once", cbor.Bool(true)))
 	}
+	pairs = append(pairs, o.extra...)
 	return mustEntity("system/protocol/execute", cbor.NewMap(pairs...))
 }
 

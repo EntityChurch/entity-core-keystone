@@ -1,0 +1,34 @@
+LOCAL PATCH of Hackage `tls` 2.4.3 for F104 -- carried in the main-line haskell build.
+
+  package   tls 2.4.3, the Hackage tarball, sha256
+            a2dd0f85131af99d2b7def0c7128699092dc04fe67926ffb8fc52c62c1a9c551
+            (verified by containers/ghc-toolchain/Containerfile before this applies;
+            the index carries no revision of tls-2.4.3, so the tarball's tls.cabal
+            is the one the freeze was resolved against)
+  defect    the TLS exporter (Network.TLS.Context, getTLSExporter) derives the
+            per-label secret as Derive-Secret(exporter_master_secret, label, "")
+            with an EMPTY HKDF context; RFC 8446 section 7.5 requires that context
+            to be Hash(""), the transcript hash of the empty message list. Every
+            RFC 9266 tls-exporter value the stock package returns is therefore
+            wrong, and a conforming stack (Go crypto/tls) refuses the haskell
+            peer's tls13 session proof on its binding.
+  fix       one argument: TranscriptHash "" -> TranscriptHash (hash h "").
+  pinned by the haskell conformance suite's ExporterVectorSpec, which replays
+            tools/spike/tls13-vector/tls13-exporter-vector.json through this
+            package; stock 2.4.3 turns it red.
+  scope     keystone's haskell peer only. Not filed upstream (operator decision,
+            2026-10-16). Unchanged in tls 2.4.11 as read 2026-10-13.
+
+Applied inside the unpacked tls-2.4.3/ directory with -p1.
+
+--- a/Network/TLS/Context.hs	2026-10-15 16:25:27.340190953 -0500
++++ b/Network/TLS/Context.hs	2026-10-15 16:25:27.344860387 -0500
+@@ -290,7 +290,7 @@
+     return $ case (msecret, mcipher) of
+         (Just secret, Just cipher) ->
+             let h = cipherHash cipher
+-                secret' = deriveSecret h secret label $ TranscriptHash ""
++                secret' = deriveSecret h secret label $ TranscriptHash (hash h "")
+                 label' = "exporter"
+                 value' = hash h context
+                 key = hkdfExpandLabel h secret' label' value' outlen

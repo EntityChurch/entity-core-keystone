@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0   /* not on every platform; SIGPIPE is then the platform default */
@@ -76,6 +77,30 @@ LEAN_EXPORT lean_obj_res ec_tcp_connect(uint16_t port, lean_obj_arg w) {
         return lean_io_result_mk_ok(lean_box_uint32(BADFD));
     }
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+/* tcpConnectHost : @& String -> UInt16 -> IO UInt32 — a dial to a named host (the -check
+ * client's `h:p`), first address that connects. */
+LEAN_EXPORT lean_obj_res ec_tcp_connect_host(b_lean_obj_arg host, uint16_t port, lean_obj_arg w) {
+    (void)w;
+    char ps[8];
+    snprintf(ps, sizeof ps, "%u", (unsigned)port);
+    struct addrinfo hints, *res = NULL, *ai;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(lean_string_cstr(host), ps, &hints, &res) != 0)
+        return lean_io_result_mk_ok(lean_box_uint32(BADFD));
+    int fd = -1;
+    for (ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return lean_io_result_mk_ok(lean_box_uint32(fd < 0 ? BADFD : (uint32_t)fd));
 }
 
 /* tcpSend : UInt32 -> @& ByteArray -> IO Unit  (sends all bytes) */

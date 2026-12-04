@@ -13,7 +13,9 @@ namespace EntityCore.Net
 @[extern "ec_tcp_bound_port"]  opaque tcpBoundPort (lfd : UInt32) : IO UInt16
 @[extern "ec_tcp_accept"]      opaque tcpAccept (lfd : UInt32) : IO UInt32
 @[extern "ec_tcp_connect"]     opaque tcpConnect (port : UInt16) : IO UInt32
-@[extern "ec_tcp_send"]        opaque tcpSendRaw (fd : UInt32) (data : @& ByteArray) : IO Unit
+/-- Dial `host:port` (any address family `getaddrinfo` returns). -/
+@[extern "ec_tcp_connect_host"] opaque tcpConnectHost (host : @& String) (port : UInt16) : IO UInt32
+@[extern "ec_tcp_send"]       opaque tcpSendRaw (fd : UInt32) (data : @& ByteArray) : IO Unit
 @[extern "ec_tcp_recv_exact"]  opaque tcpRecvExact (fd : UInt32) (n : UInt32) : IO ByteArray
 @[extern "ec_tcp_close"]       opaque tcpClose (fd : UInt32) : IO Unit
 /-- End one or both directions (0 read, 1 write, 2 both) without releasing the fd. -/

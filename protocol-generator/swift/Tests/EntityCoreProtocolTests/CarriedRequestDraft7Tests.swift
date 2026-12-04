@@ -523,10 +523,9 @@ final class CarriedRequestDraft7Tests: XCTestCase {
     /// fixture's `client`). The remote answers with `respond(reentryEnvelope)`; the result is
     /// what dispatch-outbound relays: 200 when the caller ACCEPTED the answer, 503 recv_timeout
     /// when it discarded it and waited to the deadline.
-    func callerRow(enforce: Bool = false, _ respond: (ReentryFixture, Envelope) throws -> [UInt8]) async throws
+    func callerRow(_ respond: (ReentryFixture, Envelope) throws -> [UInt8]) async throws
         -> (UInt64?, String?, Int) {
         let f = try await ReentryFixture()
-        await f.conn.setEnforceSignedResponses(enforce)
         try await f.send(try f.requestDispatchOutbound("k-\(UUID().uuidString.prefix(8))", deadlineMs: .uint(400)), "dispatch")
         let read = try await readEnv(f.remote, "reentry")
         let reentry = try XCTUnwrap(read)
@@ -552,14 +551,17 @@ final class CarriedRequestDraft7Tests: XCTestCase {
         return try Wire.encodeEnvelope(root: sealed)
     }
 
-    /// PLANTED TRIGGER, OFF arm: an unsigned, unnamed `ecs` response is heard (matched by
-    /// request_id), and an `ecs` session proof without `channel`/`declarations` is accepted
-    /// (K-1/K-2's emit-first, A-79). PLANT P10 (enforce unconditionally) turns this red.
-    func testK1TriggerOffHearsAnUnbuiltSeat() async throws {
-        XCTAssertFalse(Connection.enforceSignedResponsesDefault, "dev's default is OFF until the fold")
+    /// THE FOLD (0.8.3.27; K-30 §2.1 item 1): §3a, K-1 and K-2 always on, the switch and its
+    /// off arm deleted. An unsigned, unnamed response is DISCARDED (the call waits to its
+    /// deadline, counted); a session proof without `channel` and `declarations` is REFUSED in
+    /// both directions — `401 authentication_failed` at the responder, a first-frame defect at
+    /// the initiator. BEFORE: this was the trigger's OFF arm (testK1TriggerOffHearsAnUnbuiltSeat),
+    /// which heard the response and accepted both proofs; plants FT1–FT3 retired with it, and
+    /// K-30's S1/S2 (a stale off arm restored) redden this row.
+    func testK1TheFoldDiscardsTheUnsignedAndRefusesTheBareProof() async throws {
         let r = try await callerRow { _, re in try self.answer(re, request: nil, signer: nil) }
-        XCTAssertEqual(r.0, 200, "an unsigned unnamed response is heard while the trigger is off")
-        XCTAssertEqual(r.2, 0)
+        XCTAssertEqual(r.0, 503, "an unsigned unnamed response is discarded"); XCTAssertEqual(r.1, "recv_timeout")
+        XCTAssertEqual(r.2, 1, "and counted")
         // The proof without channel/declarations, both directions.
         let p = try await Peer(seed: localSeed)
         let h = (0..<32).map { _ in UInt8.random(in: 0...255) }
@@ -569,22 +571,25 @@ final class CarriedRequestDraft7Tests: XCTestCase {
                                       params: try authenticateParams(client))
         let env = try Wire.encodeEnvelope(root: x, included: [client.peerEntity, proof, try client.signatureEntity(target: proof.hash)])
         let a = await p.dispatch(try Wire.decodeEnvelope(env), connID: 31, outbound: nil)
-        XCTAssertEqual(a.response.entity.data.uintAt("status"), 200, "a proof without channel/declarations is accepted")
+        XCTAssertEqual(a.response.entity.data.uintAt("status"), 401, "a proof without channel/declarations is refused")
+        XCTAssertEqual(a.response.entity.data.mapValue("result")?.mapValue("data")?.textAt("code"), "authentication_failed")
         let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
             ("peer_id", .text(local.peerID)), ("protocols", .array([.text("entity-core/1.0")])),
             ("timestamp", .uint(now()))])
         let rp = try Peer.sessionProof(role: "responder", peerID: local.peerID, binding: h, declarations: nil, channel: nil)
         let first = try Wire.decodeEnvelope(try Wire.encodeEnvelope(root: hello, included: [
             local.peerEntity, rp, try local.signatureEntity(target: rp.hash)]))
-        XCTAssertNil(PeerClient.firstFrameDefect(first, expecting: local.peerID, binding: h))
+        XCTAssertNotNil(PeerClient.firstFrameDefect(first, expecting: local.peerID, binding: h),
+                        "the initiator refuses a responder proof without channel/declarations")
     }
 
-    /// ON arm: the same unsigned response is discarded (the call waits to its deadline and
-    /// dispatch-outbound answers 503 recv_timeout); a signed, named one is accepted.
-    func testK2TriggerOnDiscardsTheUnsigned() async throws {
-        let r = try await callerRow(enforce: true) { _, re in try self.answer(re, request: nil, signer: nil) }
+    /// The fold's positive half: a signed, named response is accepted; the unsigned one is not.
+    /// (BEFORE: the trigger's ON arm, `testK2TriggerOnDiscardsTheUnsigned`, which set the
+    /// switch this row no longer has.)
+    func testK2SignedAndNamedIsAccepted() async throws {
+        let r = try await callerRow { _, re in try self.answer(re, request: nil, signer: nil) }
         XCTAssertEqual(r.0, 503); XCTAssertEqual(r.1, "recv_timeout"); XCTAssertEqual(r.2, 1)
-        let good = try await callerRow(enforce: true) { f, re in try self.answer(re, request: re.name, signer: f.client) }
+        let good = try await callerRow { f, re in try self.answer(re, request: re.name, signer: f.client) }
         XCTAssertEqual(good.0, 200, "a signed, named response is accepted"); XCTAssertEqual(good.2, 0)
     }
 

@@ -913,9 +913,15 @@ let rh_request rid =
 
 (* An io over one end of a socketpair with its read loop running; [remote] plays the
    other end: it is handed each request_id it receives and the fd to answer on. *)
+(* Since the fold (§3.3 on every binding) the other end SIGNS and NAMES its answer, as
+   [rh_signer]; the caller verifies it under that peer's key. Until then [answer] wrote an
+   unsigned response, which the caller now discards. *)
+let rh_signer = lazy (Peer.create ~seed:(String.make 32 '\x5d') ~open_grants:false ())
+
 let rh_pipe remote =
   let a, b = Sess.pair () in
   let io = Transport.make_io a in
+  io.Transport.remote_of <- (fun () -> Some (Lazy.force rh_signer).Peer.identity.Identity.peer_entity);
   let _ : Thread.t = Thread.create (fun () -> ignore (Transport.read_loop io ~on_execute:(fun _ -> ()))) () in
   let _ : Thread.t =
     Thread.create
@@ -926,7 +932,7 @@ let rh_pipe remote =
           | `Close | `Oversize _ -> ()
           | `Frame payload ->
               (match Wire.envelope_of_frame payload with
-               | env -> remote (Option.value ~default:"" (Model.text_field env.Model.root "request_id")) b
+               | env -> remote (Option.value ~default:"" (Model.text_field env.Model.root "request_id")) (b, env)
                | exception _ -> ());
               go ()
         in
@@ -936,10 +942,11 @@ let rh_pipe remote =
   let close () = Transport.close_io io; Session.close_transport a; Session.close_transport b in
   (io, close)
 
-let answer (b : Session.t) rid =
+let answer ((b : Session.t), (req : Model.envelope)) rid =
   Session.write_frame b
     (Wire.frame_of_envelope
-       { Model.root = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params; included = [] })
+       (Peer.sign_response (Lazy.force rh_signer) ~request:(Model.envelope_name req)
+          { Model.root = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params; included = [] }))
 
 let pending_count (io : Transport.io) =
   Mutex.lock io.Transport.pending_mutex;
@@ -1101,13 +1108,14 @@ let r_f ~check =
     Sess.code_of (Sess.authenticate ?set ?drop ?role ?proof_peer_id ?sign ?binding p conn me)
   in
   let raw ?(conn = Peer.new_conn ()) ?op () =
+    let params = Sess.auth_params me in
     let exec =
       Model.make ~typ:"system/protocol/execute"
         (Cbor.Map
            ((match op with Some o -> [ (Cbor.Text "operation", o) ] | None -> [])
-            @ [ (Cbor.Text "params", Model.to_cbor (Sess.auth_params me)) ]))
+            @ [ (Cbor.Text "params", Model.to_cbor params) ]))
     in
-    Sess.code_of (Peer.connect_handler p conn exec ~included:(Sess.proof_inc me ~binding:conn.Peer.binding))
+    Sess.code_of (Peer.connect_handler p conn exec ~included:(Sess.proof_inc me ~declared:params ~binding:conn.Peer.binding))
   in
   let established () = let c = Peer.new_conn () in (auth ~conn:c () = (200, ""), c) in
   (* Step 2, in every state, including a ping (no keepalive here; NETWORK 1.14) and the
@@ -1184,9 +1192,10 @@ let r_f ~check =
   check "R-f′ step 1: two session-proofs in included -> 401 authentication_failed"
     (let conn = Peer.new_conn () in
      let extra = Peer.session_proof ~role:"initiator" ~peer_id:me.Identity.peer_id ~binding:(String.make 32 'y') () in
+     let params = Sess.auth_params me in
      Sess.code_of
-       (Peer.connect_handler p conn (Sess.connect_exec "authenticate" (Sess.auth_params me))
-          ~included:(Sess.proof_inc me ~binding:conn.Peer.binding @ [ (extra.Model.hash, extra) ]))
+       (Peer.connect_handler p conn (Sess.connect_exec "authenticate" params)
+          ~included:(Sess.proof_inc me ~declared:params ~binding:conn.Peer.binding @ [ (extra.Model.hash, extra) ]))
      = (401, "authentication_failed"));
   check "R-f′ step 2: an unsigned proof -> 401 authentication_failed"
     (auth ~sign:false () = (401, "authentication_failed"));

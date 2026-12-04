@@ -10,7 +10,8 @@ import (
 	"sync/atomic"
 )
 
-// The flights and the transport of §4.0 (0.8.3.26) over a reliable ordered byte stream.
+// The `ecs` binding over a reliable ordered byte stream: its flights (ENTITY-CHANNEL-ECS
+// §2) and its transport messages (§3), under core §4.0's channel contract.
 
 // PrologueLabel begins every prologue: P = "entity-core-session/1" ‖ offer (‖ k).
 const PrologueLabel = "entity-core-session/1"
@@ -54,7 +55,7 @@ type Conn struct {
 	recvClosed bool
 }
 
-// Binding is the session's h, the only channel-binding value (§4.0 *Keys*).
+// Binding is the session's h, the only channel-binding value (ENTITY-CHANNEL-ECS §2 *Keys*).
 func (c *Conn) Binding() []byte { return append([]byte(nil), c.h...) }
 
 // Role is this end's handshake role.
@@ -133,7 +134,7 @@ func prologue(offer []byte, k int) []byte {
 	return p
 }
 
-// Initiate runs the initiator's half of §4.0 on raw: flight 1 with an offer of this
+// Initiate runs the initiator's half of ENTITY-CHANNEL-ECS §2 on raw: flight 1 with an offer of this
 // peer's one suite, then flight 2. It aborts — returning an error, having sent nothing
 // further — on any failure in M2, a second retry, a k it did not offer, 0xFF, or any
 // other byte; it never narrows or reorders its offer. preLimit bounds the bytes it
@@ -252,7 +253,7 @@ func readOffer(r io.Reader) ([]byte, []string, error) {
 	return offer, names, nil
 }
 
-// Accept runs the responder's half of §4.0 on raw. Every malformed flight 1 — wrong
+// Accept runs the responder's half of ENTITY-CHANNEL-ECS §2 on raw. Every malformed flight 1 — wrong
 // prefix, n outside 1–16, a bad name, a duplicate, a truncated offer, an M1 of the
 // wrong length under a supported offer[0] — is closed with no byte (the caller closes).
 // Under an unsupported offer[0] it skips M1 by its len16 and answers a retry under the

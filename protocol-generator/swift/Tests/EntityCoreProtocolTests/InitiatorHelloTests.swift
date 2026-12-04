@@ -65,8 +65,9 @@ final class InitiatorHelloTests: XCTestCase {
 
     static func firstFrame(_ s: Spec, binding h: [UInt8], responder responderID: Identity) throws -> [UInt8] {
         let root = try Model.make(type: s.rootType, fields: s.hello)
+        // §4.7 (0.8.3.27): the proof names the dialed binding and covers this hello.
         let proof = try Peer.sessionProof(role: s.proofRole, peerID: s.proofPeerID ?? responderID.peerID,
-                                          binding: s.proofBinding ?? h)
+                                          binding: s.proofBinding ?? h, declarations: root.hash)
         let signer = s.signer ?? responderID
         let pe = (s.peerEntityOf ?? responderID).peerEntity
         var inc: [BuiltEntity] = [pe, proof, try signer.signatureEntity(target: proof.hash)]

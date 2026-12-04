@@ -28,10 +28,25 @@ FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9
 # gmp-devel for zarith bignums, plus opam's own build helpers. libsodium-devel is
 # pulled for parity with base (not used by the native crypto path; mirage-crypto
 # is pure-OCaml-over-fiat-C, no libsodium).
-RUN dnf install -y \
+#
+# OpenSSL is load-bearing since the `tls13` channel binding (ENTITY-CHANNEL-TLS13.md,
+# 2026-10-16): the peer's src/tls_stubs.c links libssl for TLS 1.3 restricted to
+# X25519MLKEM768 and the RFC 9266 exporter. The pure-OCaml `tls` (2.1.3 in this opam
+# index) offers no ML-KEM hybrid group (its `group` type: FFDHE*, X25519, P256/384/521),
+# so it cannot meet §2. The libs + devel pair is pinned from Koji, version-locked
+# together, with the SHA-256s already recorded for the same NVR by ada-toolchain (same
+# base digest). Until 2026-10-16 openssl-devel rode the rolling repo, unused.
+COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
+RUN chmod +x /usr/local/bin/koji-fetch.sh \
+    && koji-fetch.sh openssl 3.5.7 2.fc43 \
+        openssl-libs:c242a93862aa74da99f41a26af044114acf78af38fe4a95270674cd9ddb0f0ce \
+        openssl-devel:083c53c466b91514ec0300a5a6f1e7f477a5a412f011136f84dfc41c849ebd70 \
+    && dnf install -y \
+        /tmp/rpms/*.rpm \
         opam gcc make m4 patch unzip bzip2 tar xz diffutils findutils which \
-        gmp-devel pkgconfig libffi-devel openssl-devel \
+        gmp-devel pkgconfig libffi-devel \
         git curl ca-certificates rsync \
+    && rm -rf /tmp/rpms \
     && dnf clean all
 
 # Pinned compiler switch. OCaml 5.2.1 (2024-11) — well over the S11 30-day floor,

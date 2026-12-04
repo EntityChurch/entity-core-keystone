@@ -15,13 +15,23 @@
                            convention the Go entity-peer --name + peer-manager use).
                            Without --name a fresh per-boot keypair is minted.
 
-  Every accepted connection is an encrypted session (core 0.8.3.26 §4.0): the key
-  exchange, then the responder's first frame, then `authenticate`. There is no plaintext
-  mode and no flag selecting one.
+    -channel B             the channel binding the listener serves (core 0.8.3.28 §4.0a):
+                           `ecs` (default — the floor), `tls13`, or `plain`. A listener
+                           serves ONE binding. `plain` is the operator's opt-in
+                           (ENTITY-CHANNEL-PLAIN.md §4 rule 3) and is never a default.
+    -check ADDR            one-shot CLIENT: the interop check list against ADDR, over the
+                           binding the address names — `tls13://h:p`, `plain://h:p`,
+                           `ecs://h:p` or a bare `h:p` (= ecs). One `check: PASS|FAIL <row>`
+                           line per row, then `check: done N pass, M fail`; exit 0 only if
+                           every row passes (EntityCore.Check).
 
-  A single `LISTENING …` line on stdout signals readiness (run-s4 greps it).
+  Flags take one dash or two (`-port`, `--port`). Every accepted connection runs the
+  binding's exchange, then the responder's first frame, then `authenticate`.
+
+  A single `LISTENING <port>` line on stdout signals readiness (run-s4 greps it); the
+  peer's id and settings go to stderr.
 -/
-import EntityCore.Transport
+import EntityCore.Check
 
 /-- Decode standard-alphabet base64, ignoring whitespace, padding, and any other
 non-alphabet characters (mirrors the cohort's `b64_decode`). Accumulates sextets
@@ -72,31 +82,57 @@ def loadSeedFromName (name : String) : IO ByteArray := do
         IO.Process.exit 2
       pure seed
 
-partial def parseArgs (args : List String) (port : Nat) (og v : Bool)
-    (seed : Option ByteArray) : IO (Nat × Bool × Bool × Option ByteArray) := do
+structure Opts where
+  port : Nat := 7777
+  openGrants : Bool := false
+  validate : Bool := false
+  seed : Option ByteArray := none
+  channel : EntityCore.Channel.Binding := .ecs
+  check : Option String := none
+
+def usage : String :=
+  "usage: host [--port N] [--name NAME] [--debug-open-grants] [--validate] [-channel ecs|tls13|plain]\n" ++
+  "       host -check ADDR    (ADDR: tls13://h:p | plain://h:p | ecs://h:p | h:p)"
+
+/-- `-x` and `--x` are one flag. -/
+def flagName (a : String) : String :=
+  if a.startsWith "--" then (a.drop 2).toString else if a.startsWith "-" then (a.drop 1).toString else a
+
+partial def parseArgs (args : List String) (o : Opts) : IO Opts := do
   match args with
-  | [] => pure (port, og, v, seed)
-  | "--port" :: n :: rest => parseArgs rest (n.toNat?.getD 7777) og v seed
-  | "--name" :: n :: rest => do
-      let s ← loadSeedFromName n
-      parseArgs rest port og v (some s)
-  | "--debug-open-grants" :: rest => do
-      IO.eprintln "warning: --debug-open-grants is DEPRECATED (v7.74 §6.9a) — selects the degenerate `default -> *` seed policy."
-      parseArgs rest port true v seed
-  | "--validate" :: rest => parseArgs rest port og true seed
-  | "-h" :: _ => do IO.println "usage: host [--port N] [--name NAME] [--debug-open-grants] [--validate]"; pure (port, og, v, seed)
-  | "--help" :: _ => do IO.println "usage: host [--port N] [--name NAME] [--debug-open-grants] [--validate]"; pure (port, og, v, seed)
-  | arg :: rest => do
-      IO.eprintln s!"warning: ignoring unknown argument '{arg}'"; parseArgs rest port og v seed
+  | [] => pure o
+  | a :: rest =>
+    match flagName a, rest with
+    | "port", n :: r => parseArgs r { o with port := n.toNat?.getD 7777 }
+    | "name", n :: r => do
+        let s ← loadSeedFromName n
+        parseArgs r { o with seed := some s }
+    | "debug-open-grants", r => do
+        IO.eprintln "warning: --debug-open-grants is DEPRECATED (v7.74 §6.9a) — selects the degenerate `default -> *` seed policy."
+        parseArgs r { o with openGrants := true }
+    | "validate", r => parseArgs r { o with validate := true }
+    | "channel", c :: r =>
+      match EntityCore.Channel.Binding.ofName? c with
+      | some b => parseArgs r { o with channel := b }
+      | none => do
+        IO.eprintln "host: -channel must be ecs, tls13 or plain"
+        IO.Process.exit 2
+    | "check", addr :: r => parseArgs r { o with check := some addr }
+    | "h", _ | "help", _ => do IO.println usage; IO.Process.exit 0
+    | _, r => do
+      IO.eprintln s!"warning: ignoring unknown argument '{a}'"; parseArgs r o
 
 def main (args : List String) : IO UInt32 := do
-  let (port, openGrants, validate, seed) ← parseArgs args 7777 false false none
-  let peer ← EntityCore.Peer.create openGrants validate seed
-  let lfd ← EntityCore.Net.tcpListen (UInt16.ofNat port)
+  let o ← parseArgs args {}
+  if let some addr := o.check then
+    return ← EntityCore.Check.runCheck addr
+  let peer ← EntityCore.Peer.create o.openGrants o.validate o.seed
+  let lfd ← EntityCore.Net.tcpListen (UInt16.ofNat o.port)
   if lfd == EntityCore.Net.badfd then
     IO.eprintln "error: listen failed"; return 1
   let bound ← EntityCore.Net.tcpBoundPort lfd
-  IO.println s!"LISTENING 127.0.0.1:{bound} peer_id={peer.localPeer} open_grants={openGrants} validate={validate}"
+  IO.println s!"LISTENING {bound}"
   (← IO.getStdout).flush
-  EntityCore.Transport.acceptLoop peer lfd
+  IO.eprintln s!"host: peer {peer.localPeer} on 127.0.0.1:{bound} ({o.channel.name}) open_grants={o.openGrants} validate={o.validate}"
+  EntityCore.Transport.acceptLoop peer lfd o.channel
   return 0

@@ -57,6 +57,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   instrument that proceeds against a dead port converts an environment problem into a
   peer-shaped number, and `connection refused` is indistinguishable from a peer that cannot
   serve. `turbowarp` is deliberately untouched — two loops, no `/tmp/host.out`, a different shape.
+  **The same wait passes too EARLY when the file it polls outlives a run (2026-10-16, K-30 interop).** A
+  go↔swift `-check` matrix polled `grep -q LISTENING "$log"` with `"$log"` on a bind-mounted directory: the
+  previous run's log already held `LISTENING`, the background `>"$log"` truncation races the poll, and the
+  client dialled a port not yet listening — `setup … cannotConnect` on 5 of 18 swift pairs, 0 of 110 in a fresh
+  `/tmp`. Read first as a peer race; the error type said otherwise (raw `SocketError`, not an ended session).
+  **Enforcement:** `rm -f "$log"` before the launch. The committed harnesses log under the container's `/tmp`,
+  which a fresh container makes safe — a copy that logs to the tree inherits this.
 
 - **THE PEER'S DYING WORDS MAY NOT BE ON STDERR — CHECK WHICH STREAM THE RUNTIME USES BEFORE
   TRUSTING A CAPTURE THAT PRINTS NOTHING.** Candidate (`io`, 2026-09-07; the cohort-wide

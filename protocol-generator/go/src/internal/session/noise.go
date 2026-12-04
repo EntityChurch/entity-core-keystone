@@ -1,6 +1,8 @@
-// Package session is the session layer of ENTITY-CORE-PROTOCOL §4.0 (0.8.3.26): the
-// key exchange under Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256 and the transport
-// messages that follow it.
+// Package session is the channel layer under ENTITY-CORE-PROTOCOL §4.0 (the channel
+// contract) and §4.0a (the registry, core 0.8.3.27). This file is the `ecs` binding
+// (ENTITY-CHANNEL-ECS 1.0): the key exchange under
+// Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256 (§2) and the transport messages that
+// follow it (§3). tls13.go is ENTITY-CHANNEL-TLS13 1.0, plain.go ENTITY-CHANNEL-PLAIN 1.0.
 //
 // The cryptography is the codec C-ABI's session surface (entitycore_session_draft.h,
 // ENTITY-CODEC-C-ABI-V1.md §4.7), compiled in place from the C implementation over
@@ -26,7 +28,7 @@ import (
 	"unsafe"
 )
 
-// Role is the handshake role (§4.0).
+// Role is the handshake role (ENTITY-CHANNEL-ECS §2).
 type Role int32
 
 const (
@@ -34,13 +36,13 @@ const (
 	Responder Role = C.EC_SESSION_RESPONDER
 )
 
-// Transport message types (§4.0): plaintext = type ‖ body.
+// Transport message types (core §4.0 *Transport messages*): plaintext = type ‖ body.
 const (
 	TypeData  byte = C.EC_SESSION_DATA
 	TypeClose byte = C.EC_SESSION_CLOSE
 )
 
-// Suite and the fixed lengths of §4.0.
+// Suite and the fixed lengths of ENTITY-CHANNEL-ECS §2 (*The suite*, *Lengths*).
 const (
 	Suite   = C.EC_SESSION_SUITE
 	M1Len   = C.EC_SESSION_M1_LEN // 32 + 1,184
@@ -93,7 +95,7 @@ func wrap(s *C.ec_session_t) *Noise {
 	return n
 }
 
-// NewNoise starts a handshake in role with prologue P (§4.0: "entity-core-session/1" ‖
+// NewNoise starts a handshake in role with prologue P (ENTITY-CHANNEL-ECS §2: "entity-core-session/1" ‖
 // offer, then ‖ k after a retry). Ephemerals are fresh from the OS CSPRNG on every call.
 func NewNoise(role Role, prologue []byte) (*Noise, error) {
 	var s *C.ec_session_t
@@ -147,7 +149,8 @@ func (n *Noise) Established() bool {
 	return n.live() && C.ec_session_is_established(n.s) == 1
 }
 
-// HandshakeHash is the running h; once established it is the session's binding (§4.0).
+// HandshakeHash is the running h; once established it is the session's binding value
+// (ENTITY-CHANNEL-ECS §2 *Keys*; core §4.0 C-0, C-3).
 func (n *Noise) HandshakeHash() ([]byte, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -161,7 +164,7 @@ func (n *Noise) HandshakeHash() ([]byte, error) {
 	return out, nil
 }
 
-// Seal encrypts one transport message: the result is len16 ‖ ciphertext (§4.0).
+// Seal encrypts one transport message: the result is len16 ‖ ciphertext (ENTITY-CHANNEL-ECS §3).
 // Sealing at nonce 2⁶⁴ − 1 fails and kills the session.
 func (n *Noise) Seal(typ byte, body []byte) ([]byte, error) {
 	n.mu.Lock()
@@ -212,7 +215,7 @@ func (n *Noise) Counter(send bool) uint64 {
 	return uint64(C.ec_session_counter(n.s, d))
 }
 
-// EncodeOffer is flight 1's offer: "ECS" 0x01 ‖ n ‖ n × (len ‖ name) (§4.0).
+// EncodeOffer is flight 1's offer: "ECS" 0x01 ‖ n ‖ n × (len ‖ name) (ENTITY-CHANNEL-ECS §2).
 func EncodeOffer(names []string) ([]byte, error) {
 	if len(names) == 0 {
 		return nil, errBadArg
@@ -241,7 +244,7 @@ func EncodeOffer(names []string) ([]byte, error) {
 	return out[:l], nil
 }
 
-// ParseOffer validates a complete offer by §4.0's malformed-flight rules (prefix, n in
+// ParseOffer validates a complete offer by ENTITY-CHANNEL-ECS §2's malformed-flight rules (prefix, n in
 // 1–16, names of 1–64 bytes in 0x21–0x7E, no duplicate) and returns its names.
 func ParseOffer(b []byte) ([]string, error) {
 	var n, consumed C.size_t

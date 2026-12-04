@@ -49,9 +49,8 @@ let parse_diag (path : string) : (string, string) Hashtbl.t =
    `minted_under`, no longer `parent` (fd7e1f50... -> 37895a0d...); system/capability/token
    gains the optional `minted_under` (corpus a5e7ebbd... -> f0f4b7e7...); session-proof gains
    the optional `channel` (primitive/string) and `declarations` (system/hash)
-   (f5a4482d... -> 251c1e50...). `channel` and `declarations` are OPTIONAL in the type because
-   absence is still accepted on the wire (A-79 is not ruled); the proposal text writes
-   `channel` without `optional`. Same hand method, outside this codec, which first reproduces
+   (f5a4482d... -> 251c1e50...). `channel` and `declarations` were OPTIONAL in the type
+   while absence was accepted on the wire (A-79); REQUIRED since the fold (below). Same hand method, outside this codec, which first reproduces
    the three earlier pins and the corpus token digest from the pre-change definitions. *)
 (* K-29-1 (2026-10-16, M1 to carried-request DRAFT 7, §3 / §6 / §3a): system/protocol/execute
    gains the optional `expires_at` (primitive/uint) and `once` (primitive/bool)
@@ -71,7 +70,13 @@ let overrides =
     ("system/capability/token", "f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326");
     ("system/protocol/connect/hello", "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652");
     ("system/protocol/connect/authenticate", "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398");
-    ("system/protocol/connect/session-proof", "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335") ]
+    (* The fold (0.8.3.28 §3.8) declares `channel` and `declarations` WITHOUT optional:
+       absence is refused on the wire now, so the type says so (251c1e50... ->
+       2a6b5a26...). Hand method, Python cbor2 canonical, outside this codec, which first
+       reproduces f5a4482d... (pre-K-1) and 251c1e50... from their definitions. The
+       oracle's render at go's fold cut is NOT yet known: a type_system WARN there means
+       the oracle still renders the pre-fold optional shape, and is a finding, not ours. *)
+    ("system/protocol/connect/session-proof", "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd") ]
 
 let () =
   let diag = Sys.argv.(1) in

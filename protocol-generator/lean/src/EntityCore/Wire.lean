@@ -178,7 +178,7 @@ def errorResult (code : String) (message : Option String := none) : Entity :=
 /-- Empty-params shape (§3.2): primitive/any whose data is the canonical empty map. -/
 def emptyParams : Entity := make "primitive/any" (.map [])
 
-/-- EXECUTE_RESPONSE builder (§3.3). `request` (carried-request DRAFT 6/7 §3a) is the
+/-- EXECUTE_RESPONSE builder (§3.3). `request` (§3.3, folded from carried-request DRAFT 6/7 §3a) is the
 NAME of the envelope answered (`envelopeName`); absent on every refusal made at or before
 the receive boundary, which names nothing. -/
 def makeResponse (requestId : String) (status : Nat) (result : Entity)
@@ -189,11 +189,19 @@ def makeResponse (requestId : String) (status : Nat) (result : Entity)
             (.text "result", toCbor result)]
            ++ (match request with | some r => [(.text "request", .bytes r)] | none => [])))
 
-/-- Carried-request §3 / §3a (F110, F114; DRAFT 6/7): every EXECUTE field this peer reads,
-WHERE PRESENT, has its declared type — `request_id`, `uri`, `operation`, `audience` text;
-`author`, `capability`, `deliver_token` byte strings; `expires_at` an unsigned integer;
-`once` a boolean. Absence is not judged here (dispatch refuses what an absence breaks).
-A root that fails it passed the receive boundary, so its `400 invalid_request` is named. -/
+/-- §5.2's first step, **member types** (0.8.3.27; §3.2's declaration, §4.7's table): every
+member §3.2 declares on an EXECUTE, WHERE PRESENT, has its declared type — `request_id`,
+`uri`, `operation`, `audience` text; `author`, `capability` byte strings (`system/hash`);
+`expires_at` an unsigned integer; `once` a boolean; `params` an entity, and `resource`,
+`bounds`, `deliver_to` maps, `deliver_to` a `system/delivery-spec` (a text `uri`, and an
+`operation` that is text where present). Absence is not judged here (dispatch refuses
+what an absence breaks). A root that fails it passed the receive boundary, so its
+`400 invalid_request` is named.
+
+F126 (ruled at the fold): the check covers `uri`, `operation`, `audience` and `deliver_to`.
+`deliver_token` is NOT a member of EXECUTE (it is EXTENSION-SUBSCRIPTION's), so it is an
+open-type field this check does not judge (§2.10). It was typed here from the K-29-1 carry
+until the fold said otherwise. -/
 def executeFieldsTyped (exec : Entity) : Bool :=
   let is (k : String) (ok : Value → Bool) : Bool :=
     match field exec k with | none => true | some v => ok v
@@ -201,9 +209,17 @@ def executeFieldsTyped (exec : Entity) : Bool :=
   let isBytes (v : Value) : Bool := match v with | .bytes _ => true | _ => false
   let isUInt (v : Value) : Bool := match v with | .uint _ => true | _ => false
   let isBool (v : Value) : Bool := match v with | .bool _ => true | _ => false
+  let isMap (v : Value) : Bool := match v with | .map _ => true | _ => false
+  let isDelivery (v : Value) : Bool :=
+    match v with
+    | .map _ => (match mapGet v "uri" with | some (.text _) => true | _ => false)
+                && (match mapGet v "operation" with | none | some (.text _) => true | _ => false)
+    | _ => false
   ["request_id", "uri", "operation", "audience"].all (is · isText)
-    && ["author", "capability", "deliver_token"].all (is · isBytes)
+    && ["author", "capability"].all (is · isBytes)
     && is "expires_at" isUInt && is "once" isBool
+    && ["params", "resource", "bounds"].all (is · isMap)
+    && is "deliver_to" isDelivery
 
 /-- EXECUTE builder (§3.2) — the §6.13(b) handler outbound seam.
 

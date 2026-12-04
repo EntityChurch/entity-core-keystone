@@ -30,7 +30,7 @@ func onBlockingThread<T: Sendable>(_ work: @escaping @Sendable () -> T) async ->
 }
 
 /// A connected TCP socket: raw blocking byte I/O and nothing else. Frames never touch it
-/// directly — every frame crosses inside a session (`SessionChannel`, §4.0 0.8.3.26).
+/// directly — every frame crosses inside a channel (`SessionChannel`, core §4.0/§4.0a 0.8.3.27).
 public final class Socket: @unchecked Sendable {
     let fd: Int32
     private var closed = false
@@ -64,6 +64,15 @@ public final class Socket: @unchecked Sendable {
             got += r
         }
         return (buf, got)
+    }
+
+    /// Read whatever is available, up to `max` bytes (blocking until at least one). `nil` on
+    /// EOF/error. The `tls13` stream feeds its TLS engine with this.
+    func readSome(_ max: Int) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: max)
+        let r = buf.withUnsafeMutableBytes { ptr -> Int in read(fd, ptr.baseAddress!, max) }
+        guard r > 0 else { return nil }
+        return Array(buf[0..<r])
     }
 
     /// Write every byte (blocking). Callers serialize: the session's write lock (§6.11 (a′))
@@ -148,14 +157,17 @@ public final class Listener: @unchecked Sendable {
 
     public func close() { shutdown(fd, Int32(SHUT_RDWR)); Glibc.close(fd) }
 
-    /// Open a loopback TCP stream (blocking connect). The stream carries nothing until the
-    /// session's key exchange runs over it (`SessionChannel.initiate`).
-    static func tcpConnect(port: UInt16) throws -> Socket {
+    /// Open a TCP stream (blocking connect) to an IPv4 literal (`localhost` reads as
+    /// 127.0.0.1). The stream carries nothing until the binding's exchange runs over it.
+    static func tcpConnect(host: String = "127.0.0.1", port: UInt16) throws -> Socket {
+        let h = host == "localhost" ? "127.0.0.1" : host
+        var a = in_addr()
+        guard inet_pton(AF_INET, h, &a) == 1 else { throw SocketError.cannotConnect }
         let s = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
         guard s >= 0 else { throw SocketError.cannotCreate }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr = a
         addr.sin_port = port.bigEndian
         let r = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {

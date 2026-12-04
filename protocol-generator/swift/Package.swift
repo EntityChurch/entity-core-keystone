@@ -32,10 +32,19 @@ let package = Package(
             name: "CSessionKEM",
             path: "Sources/CSessionKEM"
         ),
+        // The `tls13` channel binding (ENTITY-CHANNEL-TLS13.md): the SYSTEM OpenSSL 3.5
+        // (openssl-devel pinned from Koji in containers/swift-toolchain), through memory BIOs.
+        // swift-crypto's BoringSSL is libcrypto only — no libssl — so it cannot run TLS.
+        .target(
+            name: "CTLS13",
+            path: "Sources/CTLS13",
+            linkerSettings: [.linkedLibrary("ssl"), .linkedLibrary("crypto")]
+        ),
         .target(
             name: "EntityCoreProtocol",
             dependencies: [
                 "CSessionKEM",
+                "CTLS13",
                 .product(name: "Crypto", package: "swift-crypto"),
             ]
         ),
@@ -58,7 +67,7 @@ let package = Package(
             // Crypto directly: OneFormTests builds the SHA-256-form spelling of an
             // Ed25519 peer-id BY HAND, because the peer itself no longer constructs one
             // (§1.5 one form per key_type, 0.8.3.21).
-            dependencies: ["EntityCoreProtocol", "CSessionKEMSeeds", .product(name: "Crypto", package: "swift-crypto")],
+            dependencies: ["EntityCoreProtocol", "CSessionKEMSeeds", "CTLS13", .product(name: "Crypto", package: "swift-crypto")],
             // The normative ECF conformance corpus lives outside the package tree
             // (shared across all peers); it is loaded by absolute path at test time,
             // so no bundled resource here.

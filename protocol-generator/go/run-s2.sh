@@ -189,7 +189,21 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        legacy arm's signature is over the root, AL-6 audience/deliver_token typed before
 #        the address gate, AL-7 audience and once_max_ms declared. Re-pinned in place, not
 #        added: three digests in type_registry_test.go (execute, hello, authenticate).
-FLOOR="${GO_TEST_FLOOR:-321}"
+#  327 = the fold (core 0.8.3.27, built at the vendored 0.8.3.28; arch ROUTING-2026-10-16-d
+#        §2.1): − TestFoldTriggerResponse, TestFoldTriggerProof (the switch is gone, and
+#        FT1–FT3 with it) and − TestAL5LegacyArmSignatureOverTheRoot (the legacy arm is
+#        gone); + nine in peer/fold_0827_test.go (responses held on every binding, proof
+#        fields on every binding, `once` after operation-existence — compiled and
+#        entity-native —, `once: false` ≡ absent, `once` with no author after the address,
+#        the unreferenced mis-keyed entry, the response's signature over its root, a
+#        response to nothing counted). Inverted in place, not added: the K1K2 absence rows,
+#        TestK2ResponderRefusesOtherDeclarations' absent row, TestK1ResponderRefuses…'s
+#        no-channel row, AL-6's deliver_token row (+ deliver_to, resource, bounds rows), and
+#        one digest in type_registry_test.go (session-proof's two fields required).
+#  329 = the fold's post-merge review (arch -16-d §2.3): + TestFoldSecondAnswerIsDiscarded
+#        (fold_0827_test.go: §3.3 "has not had answered") and
+#        + TestFoldAcceptedMalformedResponseIsProtocolError (deadline_test.go: §6.12).
+FLOOR="${GO_TEST_FLOOR:-329}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

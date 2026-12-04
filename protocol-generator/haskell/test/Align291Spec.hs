@@ -11,20 +11,45 @@
 --        is discarded and counted, and NO frame is written back.
 --   AL-4 a response is matched only when its @request_id@ AND its @request@ are the
 --        outstanding call's.
---   AL-5 the fold trigger's legacy arm: "carries a signature" means one whose
---        @target@ is the response root's hash.
+--   AL-5 a response's signature is the one whose @target@ is the response root
+--        (F127, §3.3; the legacy arm this row first pinned is gone with the switch).
 --   AL-6 a mistyped EXECUTE is 400 invalid_request after 503 session_closing and
 --        before the address gate.
 --   (AL-7 is TypeRegistrySpec's three pinned digests, now the oracle's render.)
+--
+-- The fold (0.8.3.27, built to 0.8.3.28; arch's §2.1 delta from DRAFT 7):
+--   FD-1 §4.2b item 3 / §5.2's order: the `once` step comes AFTER operation-existence
+--        — a `once` request naming an operation the handler does not implement is
+--        501 unsupported_operation (this peer offers no `once`, so nothing is ever
+--        recorded; once_unsupported only for an operation that exists).
+--   FD-2 §3.2, §4.2b item 1: `once: false` is the same request as no `once`; `once:
+--        true` with no `author` is 400 invalid_request, before the signature step.
+--   FD-3 §5.2's member types (F126): `deliver_to`, `resource`, `bounds` and `params`
+--        are judged with the rest; `deliver_token` is not an EXECUTE member, never
+--        judged.
+--   FD-4 §1.8 item 1 (mechanism (b) withdrawn): an UNREFERENCED mis-keyed `included`
+--        entry is 400 hash_mismatch with no `request`, ending nothing at the caller.
+--   FD-5 ECF 1.15 §4.5: a varint of more than nine bytes is malformed.
+--   FD-7 §4.10 (g) / ENTITY-CHANNEL-TLS13.md §1: the tls13 handshake's own bytes
+--        count against the pre-establishment budget (found in the post-fold review).
+--   (§3a/K-1/K-2 on every binding, no switch: PlainSpec's T1-T5, K2-R, K2-I, and
+--    ConnectOrderSpec (12). F127 is AL-5 above.)
 --
 -- PLANTS (each executed in a scratch copy, each must redden the rows named):
 --   AL-1 judge the deadline after the chain step again           → (A1a) (A1b)
 --   AL-2 drop the connect-arm once/author check                  → (A2)
 --   AL-3 answer a boundary-failing response with §4.11's 400     → (A3)
 --   AL-4 match by name alone                                     → (A4)
---   AL-5 'bareResponse' counts ANY signature in included          → (A5a)
+--   AL-5 'responseSignedBy' accepts a signature over ANY entity    → (A5a) (A5c)
 --   AL-6 judge the mistyped root before session_closing          → (A6a)
 --   AL-6 run the address gate ahead of the mistyped check        → (A6b)
+--   FD-1 the `once` step back ahead of 'operationRefusal'          → (D1a)
+--   FD-2 read `once: false` as `once`                             → (D2a)
+--   FD-3 drop the struct members from 'executeMistyped'           → (D3a)
+--   FD-3 judge `deliver_token` as bytes again                     → (D3b)
+--   FD-4 skip the key binding for an entry the request does not reference → (D4a)
+--   FD-5 drop the nine-byte bound in 'varintDecode'               → (D5a)
+--   FD-7 stop counting in 'tlsServerCounted''s backend             → (D7a)
 module Align291Spec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -46,7 +71,9 @@ import EntityCore.Peer
 import EntityCore.SeedPolicy (SeedPolicy (..))
 import EntityCore.Session (Channel, PlainRead (..), newChannel, newClearChannel, plainResponder, readPlain, releaseOps, responderHandshake, sendFrameBytes)
 import EntityCore.Transport
-import EntityCore.Wire (envelopeOfFrame, frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength)
+import EntityCore.Codec.Varint (varintDecode)
+import qualified EntityCore.Tls13 as Tls
+import EntityCore.Wire (envelopeOfFrame, executeMistyped, frameHeader, frameOfEnvelope, makeConnectExecute, makeExecute, makeResponse, parseFrameLength, preAdmissionRefusal)
 import PeerHarness (H (..), capFor, grantOf, newH, relPath, seedIdentity)
 
 -- ── helpers ──────────────────────────────────────────────────────────────────
@@ -170,6 +197,16 @@ reqWith h cap chain extra signer = do
       inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sig, sig), (entHash cap, cap), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))] ++ [(entHash e, e) | e <- chain]
   answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
 
+-- | 'reqWith' naming the operation.
+reqOp :: H -> Text -> Entity -> [Entity] -> [(Value, Value)] -> Identity -> IO (Int, Maybe Text)
+reqOp h op cap chain extra signer = do
+  let cl = hClient h
+      res = VMap [(VText "targets", VArray [VText "system/type/primitive/any"])]
+      exec = withFields (makeExecute "fd1" (relPath h "system/tree") op (makeEntity "primitive/any" (VMap [])) (Just res) (idIdentityHash cl) (Just (entHash cap))) extra
+      sig = signEntity signer exec
+      inc = [(idIdentityHash cl, idPeerEntity cl), (entHash sig, sig), (entHash cap, cap), (idIdentityHash (hOwner h), idPeerEntity (hOwner h))] ++ [(entHash e, e) | e <- chain]
+  answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec inc)
+
 treeGet :: Value
 treeGet = grantOf ["system/tree"] ["get"] ["system/type/*"]
 
@@ -209,7 +246,7 @@ deepChain h =
    in (last toks, rootSig : init toks)
 
 spec :: Spec
-spec = describe "K-29-1 alignment: one reading per split (AL-1 .. AL-6)" $ do
+spec = describe "K-29-1 alignment and the 0.8.3.27 fold (AL-1 .. AL-6, FD-1 .. FD-5)" $ do
   describe "AL-1: 403 request_expired is judged right after the request's own signature" $ do
     it "(A1a) expired, the capability's grantee does not resolve -> 403 request_expired (unexpired: 401 unresolvable_grantee)" $ do
       h <- newH False
@@ -275,28 +312,32 @@ spec = describe "K-29-1 alignment: one reading per split (AL-1 .. AL-6)" $ do
         writeEnv ch e >> pure ()
       (take 5 (label r), n) `shouldBe` ("reply", 0)
 
-  describe "AL-5: the legacy arm's \"carries a signature\" is one over the response root" $ do
-    it "(A5a) ecs, trigger off: no request, included holds a signature over some OTHER entity -> heard by request_id" $ within $ do
-      (r, _, ()) <- outcomeWith ChanEcs $ \p ch req -> do
+  describe "AL-5 (F127, §3.3): the response's signature is the one over the response root" $ do
+    it "(A5a) named, validly signed by the responder over a grant token only, none over the root -> discarded, timed out" $ within $ do
+      (r, n, ()) <- outcomeWith ChanEcs $ \p ch req -> do
         let other = makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (BS.cons 0x00 (BS.replicate 32 0x5a)))])
             s = signEntity (peerIdentity p) other
             Envelope root _ = respTo (ridOf req)
-        writeEnv ch (Envelope root [(entHash other, other), (entHash s, s)]) >> pure ()
-      take 5 (label r) `shouldBe` "reply"
-    it "(A5b) ecs, trigger off: no request, a signature over the ROOT -> held to both, discarded" $ within $ do
+            named = withFields root [(VText "request", VBytes (envelopeName req))]
+        writeEnv ch (Envelope named [(entHash other, other), (entHash s, s)]) >> pure ()
+      (label r, n >= 1) `shouldBe` ("timed out", True)
+    it "(A5b) no request, a signature over the ROOT -> discarded (a response with no request ends nothing)" $ within $ do
       (r, n, ()) <- outcomeWith ChanEcs $ \p ch req -> do
         let Envelope root _ = respTo (ridOf req)
             s = signEntity (peerIdentity p) root
         writeEnv ch (Envelope root [(entHash s, s)]) >> pure ()
       (label r, n >= 1) `shouldBe` ("timed out", True)
-    it "(A5c) the arm, by target: legacyArm off/ecs on the other-target response is True, on the root-signed one False" $ do
-      let Envelope root _ = respTo "x"
+    it "(A5c) the caller's test, in process: another entity's signature -> Left; the root's -> Right its request" $ do
+      let ident = seedIdentity 0x44
+          Envelope root0 _ = respTo "x"
+          name = BS.cons 0x00 (BS.replicate 32 0x33)
+          root = withFields root0 [(VText "request", VBytes name)]
           other = makeEntity "primitive/any" (VMap [(VText "k", VUInt 1)])
-          sOther = signEntity (seedIdentity 0x44) other
-          sRoot = signEntity (seedIdentity 0x44) root
-      ( legacyArm False ChanEcs (Envelope root [(entHash other, other), (entHash sOther, sOther)])
-        , legacyArm False ChanEcs (Envelope root [(entHash sRoot, sRoot)]) )
-        `shouldBe` (True, False)
+          sOther = signEntity ident other
+          sRoot = signEntity ident root
+      a <- responseAcceptable (idPeerEntity ident) (Envelope root [(entHash other, other), (entHash sOther, sOther)])
+      b <- responseAcceptable (idPeerEntity ident) (Envelope root [(entHash sRoot, sRoot)])
+      (either (const "rejected") (const "accepted") a, b) `shouldBe` ("rejected" :: String, Right name)
 
   describe "AL-6: a mistyped EXECUTE, after session_closing and before the address gate" $ do
     let mistyped uri =
@@ -323,3 +364,96 @@ spec = describe "K-29-1 alignment: one reading per split (AL-1 .. AL-6)" $ do
                 other -> expectationFailure ("want a reply, got " ++ label other) >> pure (-1, Nothing)
         ask typed `shouldReturn` (400, Just "invalid_path")
         ask bad `shouldReturn` (400, Just "invalid_request")
+
+  -- ── the fold (0.8.3.27) ────────────────────────────────────────────────────
+  describe "FD-1 (§4.2b item 3, §5.2): the once step comes after operation-existence" $ do
+    let both = grantOf ["system/tree"] ["get", "frobnicate"] ["system/type/*"]
+        onceOn h op extra = do
+          let (cap, capSig) = capFor h [both]
+          reqOp h op cap [capSig] extra (hClient h)
+    it "(D1a) once: true on an operation the tree handler does not implement -> 501 unsupported_operation, not once_unsupported" $ do
+      h <- newH False
+      onceOn h "frobnicate" [(VText "once", VBool True), (VText "expires_at", VUInt future)] `shouldReturn` (501, Just "unsupported_operation")
+    it "(D1b) once: true on an operation it implements -> 501 once_unsupported (this peer offers no once)" $ do
+      h <- newH False
+      onceOn h "get" [(VText "once", VBool True), (VText "expires_at", VUInt future)] `shouldReturn` (501, Just "once_unsupported")
+    it "(D1c) the antecedents: without once, frobnicate is 501 unsupported_operation and get is 200" $ do
+      h <- newH False
+      onceOn h "frobnicate" [] `shouldReturn` (501, Just "unsupported_operation")
+      fst <$> onceOn h "get" [] `shouldReturn` 200
+
+  describe "FD-2 (§3.2, §4.2b item 1): once: false is absent; once: true needs an author" $ do
+    it "(D2a) an authored tree get with once: false -> 200, as with no once" $ do
+      h <- newH False
+      let (cap, capSig) = capFor h [treeGet]
+      fst <$> reqWith h cap [capSig] [(VText "once", VBool False)] (hClient h) `shouldReturn` 200
+    it "(D2b) a tree get with NO author and once: true -> 400 invalid_request (structure), not 401" $ do
+      h <- newH False
+      let exec = withFields (makeExecute "d2b" (relPath h "system/tree") "get" (makeEntity "primitive/any" (VMap [])) Nothing (BS.cons 0x00 (BS.replicate 32 0)) Nothing) []
+          noAuthor = makeEntity (entType exec) (case entData exec of
+            VMap kvs -> VMap ([kv | kv@(k, _) <- kvs, k /= VText "author", k /= VText "capability"] ++ [(VText "once", VBool True), (VText "expires_at", VUInt future)])
+            v -> v)
+      answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope noAuthor []) `shouldReturn` (400, Just "invalid_request")
+
+  describe "FD-3 (§5.2 member types, F126): every declared member of an EXECUTE, and only those" $ do
+    let exec extra = makeEntity "system/protocol/execute" (VMap ([(VText "request_id", VText "d3"), (VText "uri", VText "/x"), (VText "operation", VText "get")] ++ extra))
+    it "(D3a) deliver_to, resource, bounds or params of the wrong type -> mistyped (400 invalid_request at admission)" $
+      [ admission False False (exec [(VText k, VText "not a map")]) | k <- ["deliver_to", "resource", "bounds", "params"] ]
+        `shouldBe` replicate 4 (AdmitRefuse 400 "invalid_request")
+    it "(D3b) deliver_token is not an EXECUTE member (it is SUBSCRIPTION's): any value is ignored, admitted" $
+      [executeMistyped (exec [(VText "deliver_token", VText "text")]), executeMistyped (exec [(VText "deliver_to", VMap [(VText "uri", VText "/x")])])]
+        `shouldBe` [False, False]
+
+  describe "FD-4 (§1.8 item 1, §3.3): every included key is bound, referenced or not" $ do
+    it "(D4a) a renew carrying one UNREFERENCED mis-keyed entry -> refused at the boundary with no request: the wait is not ended (timed out), a discard is counted" $ within $ do
+      server <- peerOf 0xa8
+      client <- peerOf 0xa9
+      withListener server $ \port -> do
+        Right d <- dialSessionVia BindEcs client "127.0.0.1" port (DialPeer (peerLocal server))
+        let stray = makeEntity "primitive/any" (VMap [(VText "x", VUInt 1)])
+            renew rid inc = Envelope (makeConnectExecute rid "renew" (makeEntity "primitive/any" (VMap []))) inc
+        ok <- sendOverWithin (dHandle d) (Just 3000) (renew "d4-ok" [(entHash stray, stray)])
+        fmap (fst . answer . Just) (case ok of OutReply e -> Just e; _ -> Nothing) `shouldBe` Just 200
+        r <- sendOverWithin (dHandle d) (Just 1500) (renew "d4-bad" [(BS.cons 0x00 (BS.replicate 32 0xab), stray)])
+        n <- discardCount (dHandle d)
+        (label r, n >= 1) `shouldBe` ("timed out", True)
+    it "(D4b) the code the boundary assigns that frame: 400 hash_mismatch" $ do
+      let stray = makeEntity "primitive/any" (VMap [(VText "x", VUInt 1)])
+          env = Envelope (makeConnectExecute "d4" "renew" (makeEntity "primitive/any" (VMap []))) [(BS.cons 0x00 (BS.replicate 32 0xab), stray)]
+      either (preAdmissionRefusal . Right) (const (0, "decoded")) (envelopeOfFrame (encode (envelopeToCbor env)))
+        `shouldBe` (400, "hash_mismatch")
+
+  describe "FD-5 (ECF 1.15 §4.5): a varint is at most nine bytes" $ do
+    it "(D5a) ten bytes -> malformed; nine bytes -> decodes" $
+      ( either (const "refused") (const "decoded") (varintDecode (BS.replicate 9 0x81 <> BS.pack [0x01]))
+      , either (const "refused") (const "decoded") (varintDecode (BS.replicate 8 0x81 <> BS.pack [0x01])) )
+        `shouldBe` ("refused" :: String, "decoded" :: String)
+    it "(D5b) a root content_hash whose format varint is ten bytes -> 400 invalid_request (does not decode), not unsupported_content_hash_format" $ do
+      let root = makeEntity "primitive/any" (VMap [])
+          long = BS.replicate 9 0x81 <> BS.pack [0x01] <> BS.drop 1 (entHash root)
+          payload = encode (VMap [(VText "root", VMap [(VText "type", VText "primitive/any"), (VText "data", VMap []), (VText "content_hash", VBytes long)])])
+      either (preAdmissionRefusal . Right) (const (0, "decoded")) (envelopeOfFrame payload)
+        `shouldBe` (400, "invalid_request")
+
+  describe "FD-7 (§4.10 (g), ENTITY-CHANNEL-TLS13.md §1): the TLS handshake counts against the pre-establishment budget" $ do
+    let handshakeUnder budgetBytes = bracket (listenOn 0) (\(ls, _) -> close ls) $ \(ls, port) -> do
+          cred <- Tls.newServerCred
+          out <- newEmptyMVar
+          _ <- forkIO $ do
+            (sock, _) <- accept ls
+            budget <- newIORef budgetBytes
+            r <- Tls.tlsServerCounted Tls.defaultTlsOpts cred budget sock
+            putMVar out (either (const False) (const True) r)
+            close sock
+          addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just "127.0.0.1") (Just (show port))
+          c <- socket (addrFamily addr) Stream defaultProtocol
+          connect c (addrAddress addr)
+          _ <- forkIO (Tls.tlsClient Tls.defaultTlsOpts c >> pure ())
+          r <- timeout (10 * 1000000) (takeMVar out)
+          close c
+          pure r
+    it "(D7a) a budget smaller than the ClientHello -> the responder's handshake fails; the 64 KiB default -> it completes" $ within $ do
+      small <- handshakeUnder 512
+      full <- handshakeUnder preEstablishmentBytes
+      (small, full) `shouldBe` (Just False, Just True)
+

@@ -3,6 +3,27 @@
 All notable changes to this peer. Spec-version tracked literally per keystone lifecycle
 (S5 §Version-pin). Format loosely follows Keep a Changelog.
 
+## [Unreleased]
+
+### Changed — core 0.8.3.27 (the fold), built to the 0.8.3.28 text
+- Every response is signed over its root and names its request, and a caller discards anything
+  else, on every binding; a session proof without `channel` and `declarations` is refused in both
+  directions. The pre-fold compatibility switch is gone.
+- `once` is judged after operation-existence (an unimplemented operation is `501
+  unsupported_operation`, never `once_unsupported`); `deliver_to` is type-checked with the other
+  EXECUTE members; two authors using one `request_id` on one session are told apart by `request`.
+- `system/connection.parameters.channel` is written on every session record.
+
+### Added — the `tls13` and `plain` channel bindings
+- `plain` (`ENTITY-CHANNEL-PLAIN.md` 1.0) — served only when the operator enables it; over it every
+  authored request must carry `expires_at`, and a received `CLOSE` proves nothing.
+- `tls13` (`ENTITY-CHANNEL-TLS13.md` 1.0) — TLS 1.3 with `X25519MLKEM768` only, verified after the
+  handshake; ALPN `entity-core/1`; no resumption, no early data; the RFC 9266 exporter as the binding
+  value. **This adds a system dependency: OpenSSL 3.5** (`libssl`/`libcrypto`, pinned in the
+  container), because swift-crypto's vendored BoringSSL carries no TLS.
+- Host: `-channel ecs|tls13|plain` (a comma list serves several on one port), `LISTENING <port>`,
+  and `-check ADDR`, the interop client.
+
 ## [0.1.0-pre]
 
 **Tracks V7 ENTITY-CORE-PROTOCOL-V7 spec-data v7.74** (register / handler outbound-closure /

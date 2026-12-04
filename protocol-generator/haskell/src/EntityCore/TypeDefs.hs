@@ -264,7 +264,7 @@ allTypes =
       , ("deliver_to", opt (fref "system/delivery-spec"))
       , ("deliver_token", opt (fref "system/hash"))
       , ("durability_request", opt (fref "system/durability-request"))
-        -- spike (carried-request DRAFT 2 §3, §4.2b): the author's deadline (ms
+        -- §3.2 (0.8.3.27; was carried-request DRAFT 2 §3, §4.2b): the author's deadline (ms
         -- since the epoch) and at-most-once at the author's request
       , ("expires_at", opt (fref "primitive/uint"))
       , ("once", opt (fref "primitive/bool"))
@@ -279,7 +279,7 @@ allTypes =
       , ("result", fref "core/entity")
       , ("status", fref "primitive/uint")
       , ("durability", opt (fref "system/durability-result"))
-        -- spike §3a (carried-request DRAFT 2): the content hash of the EXECUTE
+        -- §3.3 (0.8.3.27; was carried-request DRAFT 2 §3a): the content hash of the EXECUTE
         -- answered. Optional in the TYPE because §4.11's uncorrelated refusal has
         -- none; the rule requires it on every other response.
       , ("request", opt (fref "system/hash"))

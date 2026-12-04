@@ -39,37 +39,63 @@ the first frame — `hello`, `system/peer`, the session proof over the exporter 
    the ML-KEM seed shift by a byte on half the runs (measured: 160 vs 161 bytes drawn). The reader
    here answers one-byte reads with `0x00` and does not advance; no other client draw is one byte.
 2. **A seed is not portable; the draws are.** The responder's seed means something only to
-   crypton's ChaCha DRG. So the vector records what each draw PRODUCED — the initiator's client
-   random, session id, X25519 scalar and ML-KEM-768 seed; the responder's key share and ML-KEM
-   ciphertext as they crossed the wire — plus the hybrid shared secret, both key logs, the
-   transcript hash at server `Finished`, and every record. *That* is what "fixed handshake
-   secrets" can mean for a stack that can only be seeded. Note also that Go's ClientHello
+   crypton's ChaCha DRG, and `ENTITY-CHANNEL-TLS13.md` §6 says the fixed inputs are *"what each
+   random draw produced, never a seed."* So patch 02 also key-logs **every block the responder's
+   DRG produces** (`ENTITY_VECTOR_DRAW`, drained in `usingState`), and the publishable form gives
+   both ends' randomness only as draws. On this handshake the responder draws four 32-byte values,
+   in order: its own resumption-state session id (reaches no vector byte; no NewSessionTicket is
+   sent), the X25519 scalar, ML-KEM-768 Encaps' `m`, and the server random. The ServerHello's
+   `legacy_session_id` is the initiator's echoed, not a draw. Adding the draw log changed no byte:
+   re-run on 2026-10-16, `assemble.py` (default form) reproduces `tls13-exporter-vector.json`
+   byte for byte. Note also that Go's ClientHello
    cipher-suite ORDER depends on whether the host has AES hardware
    (`hasAESGCMHardwareSupport`), so a Go initiator reproduces these ClientHello bytes only on such a
    host.
 
+## What `verify.py` recomputes from the draws alone (stdlib, pure Python)
+
+- each end's X25519 public share from its scalar (RFC 7748);
+- the initiator's ML-KEM-768 encapsulation key from its 64-byte seed (FIPS 203 KeyGen, `d` half);
+- the responder's ML-KEM-768 ciphertext and shared secret from `m` and that encapsulation key
+  (FIPS 203 Encaps), and the hybrid shared secret from both sides;
+- the client random, session id and server random at their places in the hello records;
+- then, as before, the key schedule, the exporter, the negative row and the first frame.
+
+It does not re-derive the Ed25519 certificate or the first frame's signatures from their seeds,
+and it does not decrypt the encrypted records (the key log is checked against the key schedule
+instead).
+
 ## Files
 
-- `tls-patches/01-f104-exporter-hash-empty.patch` — the one-argument fix (patched build only).
+- `containers/ghc-toolchain/patches/tls-2.4.3-f104-exporter-hash-empty.patch` (formerly
+  `tls-patches/01`) — the one-argument fix. Since 2026-10-16 the main-line ghc image carries it;
+  these spike scripts apply the same file.
 - `tls-patches/02-vector-keylog-instrumentation.patch` — **log-only**: three extra key-log lines
-  (`ENTITY_VECTOR_MASTER_SECRET`, `ENTITY_VECTOR_TRANSCRIPT_HASH_CH_SF`, `EXPORTER_SECRET`); it
-  changes no computed value. Both builds carry it.
+  (`ENTITY_VECTOR_MASTER_SECRET`, `ENTITY_VECTOR_TRANSCRIPT_HASH_CH_SF`, `EXPORTER_SECRET`) and
+  one `ENTITY_VECTOR_DRAW` line per random draw (`StateRNG` records what its ChaChaDRG
+  produced); it changes no computed value. Both builds carry it.
 - `build-hs.sh` (in the ghc image, offline, from the image's own Hackage tarball) → the two
   responder binaries; the initiator is `protocol-generator/go/src/cmd/tls13vector`.
 - `run.sh` → `run-{patched,stock}-N.txt`; `assemble.py` → `tls13-exporter-vector.json` (refuses if
-  runs disagree beyond the coin); `verify.py` checks that file from scratch.
+  runs disagree beyond the coin); `assemble.py --publishable` →
+  `tls13-exporter-vectors.publishable.json` (inputs as draws only; the seeds sit in a
+  non-normative `provenance_internal` block); `verify.py` checks either file from scratch.
+- `../plain-vector/` — the `plain` binding-value vector (`ENTITY-CHANNEL-PLAIN.md` §2: the spec's
+  known answer plus one random row), with a `verify.py` that computes each row two ways.
 
 ```sh
 CAPS="--memory=4g --memory-swap=4g --pids-limit=2048 --cpus=4"
-podman run --rm $CAPS --network=none --security-opt label=disable -v $PWD:/work:Z -v /tmp/vec-out:/out:Z \
+podman run --rm $CAPS --network=none --security-opt label=disable -v $PWD:/work:Z -v $PWD/output/vec-out:/out:Z \
   -w /work/protocol-generator/go/src entity-core-keystone/go:latest \
   bash -lc 'CGO_ENABLED=1 GOWORK=off go build -o /out/tls13vector ./cmd/tls13vector'
-podman run --rm $CAPS --network=none --security-opt label=disable -v $PWD:/work:Z -v /tmp/vec-out:/out:Z \
+podman run --rm $CAPS --network=none --security-opt label=disable -v $PWD:/work:Z -v $PWD/output/vec-out:/out:Z \
   localhost/entity-core-keystone/ghc-toolchain:spike-tls13 sh /work/tools/spike/tls13-vector/build-hs.sh
-podman run --rm $CAPS --network=none --security-opt label=disable -v $PWD:/work:Z -v /tmp/vec-out:/out:Z \
+podman run --rm $CAPS --network=none --security-opt label=disable -v $PWD:/work:Z -v $PWD/output/vec-out:/out:Z \
   localhost/entity-core-keystone/ghc-toolchain:spike-tls13 sh /work/tools/spike/tls13-vector/run.sh
-python3 tools/spike/tls13-vector/assemble.py /tmp/vec-out > tools/spike/tls13-vector/tls13-exporter-vector.json
+python3 tools/spike/tls13-vector/assemble.py output/vec-out > tools/spike/tls13-vector/tls13-exporter-vector.json
+python3 tools/spike/tls13-vector/assemble.py --publishable output/vec-out > tools/spike/tls13-vector/tls13-exporter-vectors.publishable.json
 python3 tools/spike/tls13-vector/verify.py tools/spike/tls13-vector/tls13-exporter-vector.json
+python3 tools/spike/tls13-vector/verify.py tools/spike/tls13-vector/tls13-exporter-vectors.publishable.json
 ```
 
 The peer hooks this needed are small and default-off: `responderFirstFrameAt` /

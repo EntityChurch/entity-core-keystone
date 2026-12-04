@@ -1,4 +1,5 @@
-// NoiseSession.swift — the session layer's cryptography (§4.0 0.8.3.26): the one registered
+// NoiseSession.swift — the `ecs` binding's cryptography (ENTITY-CHANNEL-ECS.md §2–§3, registered
+// in core §4.0a 0.8.3.27; formerly core §4.0 0.8.3.26): the one registered
 // suite `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`, i.e. Noise (revision 34) `NN` with the
 // KEM tokens `e1` / `ekem1`:
 //

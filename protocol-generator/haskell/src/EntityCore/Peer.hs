@@ -19,16 +19,13 @@ module EntityCore.Peer
   ( Peer (..)
   , Conn (..)
   , Remote (..)
-    -- * the session (§4.0–§4.7, 0.8.3.26)
+    -- * the channel and the session (§4.0, §4.0a and the binding documents; §4.1–§4.7)
   , ChannelKind (..)
   , channelName
   , chanSecure
-  , foldTrigger
-  , enforced
-  , enforcedWith
-  , proofNamesThisChannelWith
-  , proofCoversDeclarationsWith
-    -- * §3a every response signed (spike: carried-request DRAFT 2)
+  , proofNamesThisChannel
+  , proofCoversDeclarations
+    -- * §3.3 every response signed and naming its request (0.8.3.27)
   , signResponsesRef
   , verifyResponsesRef
   , signResponseEnv
@@ -217,7 +214,7 @@ channelName ChanEcs = "ecs"
 channelName ChanTls13 = "tls13"
 channelName ChanPlain = "plain"
 
--- | Is the binding a SECURE one (channel DRAFT 3 §3: C-1 to C-4 as well as C-0 and
+-- | Is the binding a SECURE one (core §4.0 / §4.0a, 0.8.3.27: C-1 to C-4 as well as C-0 and
 -- C-5)? The core reads this in exactly three places: whether an authored request
 -- on its author's session needs @expires_at@ (carried-request §4.2a), what a
 -- received @CLOSE@ proves, and P-2/P-3/P-5.
@@ -225,7 +222,7 @@ chanSecure :: ChannelKind -> Bool
 chanSecure ChanPlain = False
 chanSecure _ = True
 
--- ── §3a (spike: carried-request DRAFT 2) ─────────────────────────────────────
+-- ── §3.3 every response signed (0.8.3.27; was carried-request DRAFT 2 §3a) ──
 
 -- | Bench toggles only (spike §3): @-sign-responses=false@ / @-verify-responses=false@.
 -- Never off in a conformance run.
@@ -243,7 +240,7 @@ withFields e extra = case entData e of
   VMap kvs -> makeEntity (entType e) (VMap (kvs ++ extra))
   _ -> e
 
--- | §3a: every EXECUTE_RESPONSE carries @request@ (carried-request DRAFT 6/7: the
+-- | §3.3 (0.8.3.27): every EXECUTE_RESPONSE carries @request@ (the
 -- NAME of the envelope it answers, 'envelopeName'; absent on every refusal at or
 -- before the receive boundary, which names nothing) and is signed by its responder:
 -- a @system/signature@ over the response root's content hash, in @included@.
@@ -256,7 +253,7 @@ signResponseEnv p mreq (Envelope root inc) = do
       then let sgn = signEntity (peerIdentity p) root' in Envelope root' (inc ++ [(entHash sgn, sgn)])
       else Envelope root' inc
 
--- | §3a, the caller's test: the response names a request (@request@ present —
+-- | §3.3, the caller's test: the response names a request (@request@ present —
 -- the caller then matches it against what it has outstanding) and carries a
 -- signature over its root by @responder@ that verifies. 'Left' says why it is
 -- discarded.
@@ -269,7 +266,7 @@ responseAcceptable responder env = do
       | signed -> Right h
       | otherwise -> Left "no valid responder signature"
 
--- | §3a's signature half alone: a @system/signature@ over the response root's
+-- | §3.3's signature half alone: a @system/signature@ over the response root's
 -- content hash by @responder@, in @included@, that verifies ('True' with caller
 -- verification off).
 responseSignedBy :: Entity -> Envelope -> IO Bool
@@ -593,7 +590,7 @@ outboundDispatch ::
   Maybe Word64 -> -- per-request deadline, ms (GUIDE-CONFORMANCE §7a.1b); Nothing = none
   IO OutboundResult
 -- | A fresh outbound request_id: 16 random bytes, hex. A resend is a new request
--- (F108, carried-request DRAFT 4 §4.2a), so an id never repeats. It was a counter on
+-- (§4.2a, 0.8.3.27; F108, first as carried-request DRAFT 4), so an id never repeats. It was a counter on
 -- this connection (made atomic after a cross-talk race, 2026-10-01), and a counter
 -- that restarts with each connection gives a resend after a reconnect its first
 -- send's id — over a binding that adds no default expires_at, its first send's bytes,
@@ -611,7 +608,7 @@ outboundDispatch p conn uri operation params resource mcapability granterPeers c
       -- §3.2: the audience is the session's peer — the one this request is for.
       chanK <- readIORef (connChannel conn)
       t <- nowMs
-      -- Spike (carried-request DRAFT 2 §3): on a binding that is not secure every
+      -- §4.2a (0.8.3.27): on a binding that is not secure every
       -- authored request is carried, so it carries its author's expiry.
       let exec0 = makeExecuteTo (remotePeerId <$> mremote) requestId uri operation params resource (idIdentityHash (peerIdentity p)) (entHash <$> mcapability)
           exec = if chanSecure chanK then exec0 else withFields exec0 [(VText "expires_at", VUInt (t + 60000))]
@@ -817,44 +814,23 @@ sessionProof p role chan declarations binding =
           )
    in (proof, signEntity (peerIdentity p) proof)
 
--- | The fold trigger (F113; channel DRAFT 4 §3/§10, carried-request §3a: emit first,
--- enforce second; go A-79). OFF on dev until the fold: over a SECURE binding a proof
--- without K-1 @channel@ / K-2 @declarations@ is accepted, and a response with neither
--- a signature nor @request@ is heard by its request_id. A field that IS present is
--- held to its rule always; over @plain@ everything is enforced from the first build.
-foldTrigger :: Bool
-foldTrigger = False
-
--- | Absence is a failure on this binding.
-enforced :: ChannelKind -> Bool
-enforced = enforcedWith foldTrigger
-
--- | 'enforced' with the trigger given (tests drive both arms).
-enforcedWith :: Bool -> ChannelKind -> Bool
-enforcedWith trig chan = trig || not (chanSecure chan)
-
--- | K-1 at a verifier: a proof naming a binding other than the one this session runs
--- is a failed proof; its absence fails only where 'enforced'.
+-- | §4.6 step 1 / §4.7 (0.8.3.27): a proof's @channel@ names the binding this
+-- session runs on (§4.0a). Absent, of another type, or another name: a failed
+-- proof, on EVERY binding. (Until the fold this peer held absence to the rule on
+-- @plain@ only, behind a switch that was OFF — 'foldTrigger', removed at 0.8.3.27.)
 proofNamesThisChannel :: ChannelKind -> Entity -> Bool
-proofNamesThisChannel = proofNamesThisChannelWith foldTrigger
-
-proofNamesThisChannelWith :: Bool -> ChannelKind -> Entity -> Bool
-proofNamesThisChannelWith trig chan pr = case field pr "channel" of
-  Nothing -> not (enforcedWith trig chan)
+proofNamesThisChannel chan pr = case field pr "channel" of
   Just (VText c) -> c == channelName chan
-  Just _ -> False
+  _ -> False
 
--- | K-2 at a verifier: a proof whose @declarations@ is not the content hash of the
--- declaration it arrived with (recomputed from its @{type, data}@, §4.6 Hardening)
--- is a failed proof. Absence fails only where 'enforced', as for K-1.
+-- | §4.6 step 1 / §4.7 (0.8.3.27): a proof's @declarations@ is the content hash of
+-- the declaration it arrived with (the responder's hello, the initiator's
+-- authenticate params), recomputed from its @{type, data}@ (§4.6 Hardening).
+-- Absent, mistyped or another hash: a failed proof, on every binding.
 proofCoversDeclarations :: ChannelKind -> Entity -> Entity -> Bool
-proofCoversDeclarations = proofCoversDeclarationsWith foldTrigger
-
-proofCoversDeclarationsWith :: Bool -> ChannelKind -> Entity -> Entity -> Bool
-proofCoversDeclarationsWith trig chan pr decl = case field pr "declarations" of
-  Nothing -> not (enforcedWith trig chan)
+proofCoversDeclarations _ pr decl = case field pr "declarations" of
   Just (VBytes d) -> d == entHash (makeEntity (entType decl) (entData decl))
-  Just _ -> False
+  _ -> False
 
 -- | The responder's first frame (§4.1, §4.4): root its @hello@ (§3.8, with
 -- @skew_ms@, §5.5), @included@ its @system/peer@, its session proof (role
@@ -918,8 +894,8 @@ verifyResponderFrame chan binding dialed env = do
   -- the binding this session runs
   req "proof role is not responder" (textField proof "role" == Just "responder")
   req "proof binding is not this session's h" (bytesField proof "binding" == Just binding)
-  -- K-1 / K-2 (channel proposal §3): the proof names this binding and covers the
-  -- hello it arrived with; absence fails only where 'enforced' (the fold trigger)
+  -- §4.7 (0.8.3.27): the proof names the binding dialed (channel) and covers the
+  -- hello it arrived with (declarations); either absent fails, on every binding
   req "proof names another channel" (proofNamesThisChannel chan proof)
   req "proof does not cover the hello's declarations" (proofCoversDeclarations chan proof root)
   -- (6) a signature by that system/peer over the proof, verifying against its key
@@ -940,7 +916,9 @@ verifyResponderFrame chan binding dialed env = do
       optArr k = maybe True (const (textArr k)) (field root k)
   req "hello protocols absent or not a text array" (textArr "protocols")
   req "hello timestamp absent or not a uint" (isJust (uintField root "timestamp"))
-  req "hello optional member not of its type" (optArr "hash_formats" && optArr "key_types" && maybe True (\case VUInt _ -> True; _ -> False) (field root "skew_ms"))
+  -- (once_max_ms joined the optional members at 0.8.3.27, §3.8 / §4.2b item 7)
+  let optUInt k = maybe True (\case VUInt _ -> True; _ -> False) (field root k)
+  req "hello optional member not of its type" (optArr "hash_formats" && optArr "key_types" && optUInt "skew_ms" && optUInt "once_max_ms")
   Right (Remote ppid (entHash peer) peer)
 
 -- | The initiator's @authenticate@ (§4.6): no @author@, no @capability@; params
@@ -1004,6 +982,7 @@ recordConnection p conn session address active = do
             _ -> pure ()
         else do
           t <- nowMs
+          chan <- readIORef (connChannel conn)
           Store.bind (peerStore p) path $
             makeEntity
               "system/connection"
@@ -1015,10 +994,19 @@ recordConnection p conn session address active = do
                   , (VText "established_at", VUInt t)
                   , ( VText "parameters"
                     , VMap
-                        [ (VText "protocol_version", VText "entity-core/1.0")
-                        , (VText "hash_format", VText "ecfv1-sha256")
-                        , (VText "suite", VText "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256")
-                        ]
+                        ( [ (VText "protocol_version", VText "entity-core/1.0")
+                          , (VText "hash_format", VText "ecfv1-sha256")
+                          -- §3.13 (0.8.3.27): "parameters.channel is required on every
+                          -- record of a session, ecs included" — it was not written
+                          -- until the post-fold review, and @suite@ named the ecs
+                          -- suite on every binding.
+                          , (VText "channel", VText (channelName chan))
+                          ]
+                            -- "suite — the binding's own suite or cipher suite": the
+                            -- ecs suite; plain has none, and the tls13 cipher suite is
+                            -- not carried to this record, so it is not claimed
+                            ++ [(VText "suite", VText "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256") | chan == ChanEcs]
+                        )
                     )
                   ]
               )
@@ -2007,36 +1995,72 @@ handlersHandler p resolve ownGrant included callerCap exec = case fromMaybe "" (
 -- @compute/literal@ shape returns a @compute/result@ (the §10.1 round-trip);
 -- richer bodies → 501. See A-HS-010.
 entityNativeDispatch :: Peer -> Text -> IO Outcome
-entityNativeDispatch p handlerPath = do
+entityNativeDispatch p handlerPath =
+  entityNativeBody p handlerPath >>= \case
+    Left refusal -> pure refusal
+    Right expr -> case field expr "value" of
+      Just value ->
+        pure
+          ( ok
+              ( makeEntity
+                  "compute/result"
+                  (VMap [(VText "value", value), (VText "expression", VBytes (entHash expr))])
+              )
+          )
+      Nothing -> pure (errMsg 400 "unexpected_params" "compute/literal missing value")
+
+-- | The runnable body of an entity-native handler — its @compute/literal@ — or the
+-- refusal that says it has none. §6.1 (0.8.3.6) "No runnable body [MUST]": a
+-- handler that resolves but cannot be executed here — no body bound and no
+-- expression_path; an expression_path that names no entity; an expression of a
+-- kind this peer cannot evaluate — answers 501 unsupported_operation, after
+-- check_permission and the grant validation, and "It is never 404
+-- handler_not_found". These were three private spellings (501 no_handler_body, 404
+-- expression_not_found, 501 unsupported_expression) until 2026-10-01. It is §5.2's
+-- operation-existence step, so it is judged BEFORE the @once@ step
+-- ('operationRefusal', 0.8.3.27).
+entityNativeBody :: Peer -> Text -> IO (Either Outcome Entity)
+entityNativeBody p handlerPath = do
   mhe <- Store.getAt (peerStore p) handlerPath
   case mhe of
-    Nothing -> pure (errMsg 404 "handler_not_found" handlerPath)
-    -- §6.1 (0.8.3.6) "No runnable body [MUST]": a handler that resolves but cannot
-    -- be executed here — no body bound and no expression_path; an expression_path
-    -- that names no entity; an expression of a kind this peer cannot evaluate —
-    -- answers 501 unsupported_operation, after check_permission and the grant
-    -- validation, and "It is never 404 handler_not_found". These were three
-    -- private spellings (501 no_handler_body, 404 expression_not_found, 501
-    -- unsupported_expression) until 2026-10-01.
+    Nothing -> pure (Left (errMsg 404 "handler_not_found" handlerPath))
     Just he -> case textField he "expression_path" of
-      Nothing -> pure (errMsg 501 "unsupported_operation" ("no runnable body: " <> handlerPath))
+      Nothing -> pure (Left (errMsg 501 "unsupported_operation" ("no runnable body: " <> handlerPath)))
       Just exprPath -> do
         let absP = canonicalize (peerLocal p) exprPath
         mexpr <- Store.getAt (peerStore p) absP
-        case mexpr of
-          Nothing -> pure (errMsg 501 "unsupported_operation" ("expression_path names nothing: " <> absP))
+        pure $ case mexpr of
+          Nothing -> Left (errMsg 501 "unsupported_operation" ("expression_path names nothing: " <> absP))
           Just expr
-            | entType expr == "compute/literal" -> case field expr "value" of
-                Just value ->
-                  pure
-                    ( ok
-                        ( makeEntity
-                            "compute/result"
-                            (VMap [(VText "value", value), (VText "expression", VBytes (entHash expr))])
-                        )
-                    )
-                Nothing -> pure (errMsg 400 "unexpected_params" "compute/literal missing value")
-            | otherwise -> pure (errMsg 501 "unsupported_operation" ("unsupported expression kind: " <> entType expr))
+            | entType expr == "compute/literal" -> Right expr
+            | otherwise -> Left (errMsg 501 "unsupported_operation" ("unsupported expression kind: " <> entType expr))
+
+-- | §5.2's operation-existence step (0.8.3.27: the last refusal before the @once@
+-- step): the refusal the resolved handler makes because it does not implement the
+-- named operation, or has no runnable body — 'Nothing' when the operation exists
+-- and the handler's body would run. It reads the same operation tables each
+-- built-in's body dispatches on, so the body's own 501 arm is the same answer and
+-- is no longer reachable from 'dispatch'.
+--
+-- WHY IT IS ITS OWN STEP: §4.2b item 3 places @once@ "after operation-existence
+-- (501 unsupported_operation) and the last before the handler's body", so that a
+-- @once@ request to an operation the handler does not implement is refused for
+-- THAT and never recorded. Folded into each body, it ran after the @once@ step.
+operationRefusal :: Peer -> Text -> Entity -> IO (Maybe Outcome)
+operationRefusal p pattern exec =
+  let op = fromMaybe "" (textField exec "operation")
+      unsupported what = pure (Just (errMsg 501 "unsupported_operation" (what <> ": " <> op)))
+      implements what ops = if op `elem` ops then pure Nothing else unsupported what
+   in case stripLocal p pattern of
+        "system/tree" -> implements "tree" ["get", "put"]
+        "system/capability" -> implements "capability" ["request", "revoke", "configure", "delegate"]
+        "system/handler" -> implements "handler" ["register", "unregister"]
+        -- the types handler declares validate and implements no operation
+        "system/type" -> unsupported "type"
+        -- §7a scaffolding: echo and dispatch-outbound take any operation name
+        "system/validate/echo" -> pure Nothing
+        "system/validate/dispatch-outbound" -> pure Nothing
+        _ -> either Just (const Nothing) <$> entityNativeBody p pattern
 
 typesHandler :: Peer -> Entity -> IO Outcome
 typesHandler _ exec =
@@ -2458,7 +2482,7 @@ dispatch p conn env = do
                 author = bytesField exec "author"
             mremote <- readIORef (connRemote conn)
             chanK <- readIORef (connChannel conn)
-            -- Spike (carried-request DRAFT 2 §3, §4.2b): `expires_at` and `once`.
+            -- §3.2, §4.2a, §4.2b (0.8.3.27): `expires_at` and `once`.
             -- A request is CARRIED when its author is not the session's peer, or
             -- when it is authored at all on a binding that is not secure (`plain`):
             -- the channel cannot protect it, so it protects itself.
@@ -2492,14 +2516,15 @@ dispatch p conn env = do
               then pure (errMsg 400 "invalid_request" "once with no expires_at")
               else if carried && isNothing expAt
               then pure (errMsg 400 "invalid_request" "a carried request carries expires_at")
-              -- Close-out B, C-14: a non-connect EXECUTE with NO `author` is
-              -- 401 authentication_failed — §5.2's signature step is what an
-              -- absent author fails (this arm is never connect). Superseded: it
-              -- was not_session_author under §4.2a's reading until C-14.
+              -- A non-connect EXECUTE with NO `author` is 401 authentication_failed
+              -- at §5.2's signature step — §4.7's retirement note for
+              -- not_session_author (0.8.3.27: "an EXECUTE with no author outside the
+              -- connect path is 401 authentication_failed at the signature step").
               else if isNothing author
               then pure (errOc 401 "authentication_failed")
-              -- Spike (carried-request DRAFT 2 §3): 0.8.3.26 §4.2a's 401
-              -- not_session_author is DELETED. An authored EXECUTE is verified on
+              -- §4.2a (0.8.3.27): a session carries requests its peer did not
+              -- author; 401 not_session_author is retired (§4.7's retirement
+              -- note), and an authored EXECUTE is verified on
               -- its own author, capability, audience and signature, whoever sent it,
               -- and runs under its own capability only (verify_request's
               -- grantee == author already refuses a carrier's grant).
@@ -2569,33 +2594,40 @@ dispatch p conn env = do
                                     -- permission_denied, never 501.
                                     _ -> validateOwnGrant p t resolve revoked pattern >>= \case
                                      Left code -> pure (errOc 403 code)
-                                     -- Spike §4 step 5: this peer does not offer
-                                     -- `once` (§4.2b item 2), so it refuses it — after
-                                     -- authorization, since 0.8.3.26 emits a 501
-                                     -- only after check_permission.
-                                     Right _ | onceSet -> pure (errOc 501 "once_unsupported")
-                                     Right ownGrant -> case stripLocal p pattern of
-                                     -- §6.3 needs the OWNING handler's pattern and the
-                                     -- caller's capability; both were just computed here,
-                                     -- so they are CARRIED rather than recomputed
-                                     -- (0.8.2.23). So is the validated own grant.
-                                      "system/tree" -> do
-                                        -- §6.3 serve_bound, fed from the resolved handler at
-                                        -- the dispatch site and carried (0.8.3.2).
-                                        bound <- serveBound p pattern
-                                        treeHandler p (DispatchCtx exec callerCap pattern bound (envIncluded env) principalFrame)
-                                      "system/capability" -> capabilityHandler p resolve principalFrame ownGrant exec (envIncluded env) callerCap
-                                      "system/handler" -> handlersHandler p resolve ownGrant (envIncluded env) callerCap exec
-                                      "system/type" -> typesHandler p exec
-                                      "system/validate/echo" -> echoHandler p exec
-                                      -- §1.4 PD-2 needs the OWNING handler's pattern (Dimension 1
-                                      -- is matched peer-relative), the resolver + revocation
-                                      -- predicate (to verify a presented credential) and the
-                                      -- parent `included` (the §7a.2a bundle base). All four were
-                                      -- computed above, so they are CARRIED rather than recomputed.
-                                      "system/validate/dispatch-outbound" ->
-                                        dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
-                                      _ -> entityNativeDispatch p pattern
+                                     Right ownGrant -> operationRefusal p pattern exec >>= \case
+                                      -- §5.2's order: operation-existence, the last
+                                      -- refusal before the `once` step (0.8.3.27).
+                                      Just refusal -> pure refusal
+                                      -- §4.2b item 3, the `once` step, LAST before the
+                                      -- body: this peer does not offer `once` (it
+                                      -- declares no once_max_ms), so item 2 refuses
+                                      -- it, and nothing is recorded. After
+                                      -- operation-existence since the fold: a `once`
+                                      -- request naming an operation the handler does
+                                      -- not implement is 501 unsupported_operation.
+                                      Nothing | onceSet -> pure (errOc 501 "once_unsupported")
+                                      Nothing -> case stripLocal p pattern of
+                                      -- §6.3 needs the OWNING handler's pattern and the
+                                      -- caller's capability; both were just computed here,
+                                      -- so they are CARRIED rather than recomputed
+                                      -- (0.8.2.23). So is the validated own grant.
+                                       "system/tree" -> do
+                                         -- §6.3 serve_bound, fed from the resolved handler at
+                                         -- the dispatch site and carried (0.8.3.2).
+                                         bound <- serveBound p pattern
+                                         treeHandler p (DispatchCtx exec callerCap pattern bound (envIncluded env) principalFrame)
+                                       "system/capability" -> capabilityHandler p resolve principalFrame ownGrant exec (envIncluded env) callerCap
+                                       "system/handler" -> handlersHandler p resolve ownGrant (envIncluded env) callerCap exec
+                                       "system/type" -> typesHandler p exec
+                                       "system/validate/echo" -> echoHandler p exec
+                                       -- §1.4 PD-2 needs the OWNING handler's pattern (Dimension 1
+                                       -- is matched peer-relative), the resolver + revocation
+                                       -- predicate (to verify a presented credential) and the
+                                       -- parent `included` (the §7a.2a bundle base). All four were
+                                       -- computed above, so they are CARRIED rather than recomputed.
+                                       "system/validate/dispatch-outbound" ->
+                                         dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
+                                       _ -> entityNativeDispatch p pattern
                 case verifyRequest ctx resolve env of
                   ReqAuthnFail -> pure (errOc 401 "authentication_failed")
                   -- Spike §4 step 3: the author's deadline, after the signature

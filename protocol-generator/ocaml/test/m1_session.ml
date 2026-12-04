@@ -53,12 +53,17 @@ let s0 ~check =
   Store.bind p.Peer.store ~path:tree_at
     (Model.make ~typ:"system/handler"
        (Cbor.Map [ (Cbor.Text "interface", Cbor.Text "system/handler/system/tree"); (Cbor.Text "internal_scope", Cbor.Array []) ]));
-  check "S0 serve_bound of a handler declaring nothing is the EMPTY own grant, not absent"
-    (Capability.serve_bound ~local_peer:p.Peer.local_peer ~store:p.Peer.store "system/tree" = Some []);
+  (* Post-merge review (2026-10-16), §6.2 / §6.8 item 1 at 0.8.3.27: the tree's grant scope
+     is empty, so it is minted NO grant (its max_scope "does not count"). Until then it held
+     an empty grant and these rows read "serve_bound ... is the EMPTY own grant" and, with
+     the grant unbound, "403 permission_denied". A compiled handler whose grant is absent
+     is dispatched with no authority of its own -- never permission_denied -- and with no
+     max_scope its serve bound admits nothing. *)
+  check "S0 serve_bound of the tree declaring nothing (no max_scope, and no grant: B-2) is absent"
+    (Capability.serve_bound ~local_peer:p.Peer.local_peer ~store:p.Peer.store "system/tree" = None);
   row ~check "S0 a handler declaring nothing, a caller whose token covers the target" (get ()) "403 capability_denied";
-  Store.unbind p.Peer.store ~path:(abs p "system/capability/grants/system/tree");
-  check "S0 serve_bound with no own grant at all is absent" (Capability.serve_bound ~local_peer:p.Peer.local_peer ~store:p.Peer.store "system/tree" = None);
-  row ~check "S0 ... and with no own grant at all (the handler grant check answers first)" (get ()) "403 permission_denied"
+  row ~check "S0 ... a compiled own handler with no grant is never 403 permission_denied (§6.8 item 1)"
+    (get ()) "403 capability_denied"
 
 (* ── S1: the session layer ──────────────────────────────────────────────── *)
 
@@ -230,7 +235,12 @@ let frame_by ?(root = fun r -> r) ?(proof = fun p -> p) ?(peer = fun p -> p) ?(s
             [ (Cbor.Text "peer_id", Cbor.Text id.Identity.peer_id); (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]);
               (Cbor.Text "timestamp", Cbor.Uint (Peer.now_ms ())) ]))
   in
-  let pr = proof (Peer.session_proof ~role:"responder" ~peer_id:id.Identity.peer_id ~binding ()) in
+  (* K-1/K-2 (always on since the fold): the proof names ecs and covers its hello *)
+  let pr =
+    proof
+      (Peer.session_proof ~channel:"ecs" ~declarations:hello.Model.hash ~role:"responder" ~peer_id:id.Identity.peer_id
+         ~binding ())
+  in
   let pe = peer id.Identity.peer_entity in
   let sg = Identity.sign_entity (Option.value ~default:id signer) pr in
   let sg =
@@ -319,8 +329,10 @@ let s2 ~check =
     let sg = if bad then sign_as other by.Identity.peer_entity exec else Identity.sign_entity by exec in
     { Model.root = exec; included = inc [ cap; capsig; p.Peer.identity.Identity.peer_entity; by.Identity.peer_entity; sg ] }
   in
-  let auth_env ?set c = { Model.root = Sess.connect_exec "authenticate" (Sess.auth_params ?set who);
-                          included = Sess.proof_inc who ~binding:(Session.binding c.Sess.s) } in
+  let auth_env ?set c =
+    let params = Sess.auth_params ?set who in
+    { Model.root = Sess.connect_exec "authenticate" params;
+      included = Sess.proof_inc who ~declared:params ~binding:(Session.binding c.Sess.s) } in
   let c = Sess.connect ~port ~expect:p.Peer.local_peer in
   Sess.send c (auth_env c);
   Sess.send c (echo_by ~rid:"piped" who);
@@ -340,8 +352,9 @@ let s2 ~check =
   check "S2 ... and what was pipelined behind it is discarded, never answered" (a2 = `Close);
   Sess.close c;
   let c = Sess.connect ~port ~expect:p.Peer.local_peer in
-  let bad = { Model.root = Sess.connect_exec "authenticate" (Sess.auth_params who);
-              included = Sess.proof_inc who ~binding:(String.make 32 'q') } in
+  let bad_params = Sess.auth_params who in
+  let bad = { Model.root = Sess.connect_exec "authenticate" bad_params;
+              included = Sess.proof_inc who ~declared:bad_params ~binding:(String.make 32 'q') } in
   row ~check "S2 an authenticate whose proof binds another session -> coded before the close"
     (sc (Sess.rpc c bad)) "401 authentication_failed";
   check "S2 ... then CLOSE" (Sess.next c = `Close);
@@ -363,10 +376,10 @@ let s2 ~check =
   (* The initiator's `grant` is recorded (§4.4: both ends grant by one rule). *)
   let conn = Peer.new_conn () in
   let g, carried = Peer.mint_session_grant p ~remote_peer:who.Identity.peer_entity ~remote_peer_id:who.Identity.peer_id in
+  let gparams = Sess.auth_params ~set:[ ("grant", Model.to_cbor g) ] who in
   let o =
-    Peer.connect_handler p conn
-      (Sess.connect_exec "authenticate" (Sess.auth_params ~set:[ ("grant", Model.to_cbor g) ] who))
-      ~included:(Sess.proof_inc who ~binding:conn.Peer.binding @ carried)
+    Peer.connect_handler p conn (Sess.connect_exec "authenticate" gparams)
+      ~included:(Sess.proof_inc who ~declared:gparams ~binding:conn.Peer.binding @ carried)
   in
   check "S2 an authenticate carrying `grant` establishes and the grant is kept for the session"
     (o.Peer.status = 200 && match conn.Peer.remote_grant with Some (e, _) -> e.Model.hash = g.Model.hash | None -> false);
@@ -659,7 +672,11 @@ let sa_b2 ~check =
   check "SA B2 ... nor does system/validate/echo (--validate)" (grant_at "system/validate/echo" = None);
   check "SA B2 ANTECEDENT: a built-in that declares a scope keeps its grant"
     (grant_at "system/capability" <> None && grant_at "system/validate/dispatch-outbound" <> None);
-  check "SA B2 ... and system/tree, which declares a max_scope, keeps its (empty) grant" (grant_at "system/tree" <> None);
+  (* Until the post-merge review: "... and system/tree, which declares a max_scope, keeps
+     its (empty) grant". §6.2 at 0.8.3.27: max_scope does not count toward the grant scope,
+     so writes 3 and 4 (the grant and its signature) do not occur for the tree either. *)
+  check "SA B2 ... nor does system/tree: its max_scope is a serve bound, not a grant scope (0.8.3.27)"
+    (grant_at "system/tree" = None);
   (* The absence admits nothing: a sub-dispatch under its own authority is refused. *)
   let tree_put pat = match Peer.own_tree_access p ~pattern:pat ~operation:"put" (abs p "app/b2/x") with
     | Ok () -> "200" | Error o -> sc (Sess.code_of o) in
@@ -727,22 +744,26 @@ let sa_b2 ~check =
 let sa ~check =
   (* A1, in-process *)
   let p = rd_peer () in
-  let two_proofs conn =
-    let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') () in
-    Sess.proof_inc who ~binding:conn.Peer.binding @ inc [ stray; Identity.sign_entity who stray ]
-  in
+  (* [included] is built from the params the authenticate carries (the proof covers them) *)
   let auth_with conn included =
-    sc (Sess.code_of (Peer.connect_handler p conn (Sess.connect_exec "authenticate" (Sess.auth_params who)) ~included))
+    let params = Sess.auth_params who in
+    sc (Sess.code_of (Peer.connect_handler p conn (Sess.connect_exec "authenticate" params) ~included:(included params)))
+  in
+  let two_proofs conn params =
+    let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') () in
+    Sess.proof_inc who ~declared:params ~binding:conn.Peer.binding @ inc [ stray; Identity.sign_entity who stray ]
   in
   let conn = Peer.new_conn () in
-  row ~check "SA A1 ANTECEDENT: one valid session proof establishes" (auth_with conn (Sess.proof_inc who ~binding:conn.Peer.binding)) "200";
+  row ~check "SA A1 ANTECEDENT: one valid session proof establishes"
+    (auth_with conn (fun params -> Sess.proof_inc who ~declared:params ~binding:conn.Peer.binding)) "200";
   let conn = Peer.new_conn () in
   row ~check "SA A1 two session proofs, one valid" (auth_with conn (two_proofs conn)) "401 authentication_failed";
   check "SA A1 ... and the session is not established" (not conn.Peer.established);
   let conn = Peer.new_conn () in
   row ~check "SA A1 zero session proofs"
-    (auth_with conn (List.filter (fun (_, (e : Model.entity)) -> e.Model.typ <> "system/protocol/connect/session-proof")
-                       (Sess.proof_inc who ~binding:conn.Peer.binding)))
+    (auth_with conn (fun params ->
+         List.filter (fun (_, (e : Model.entity)) -> e.Model.typ <> "system/protocol/connect/session-proof")
+           (Sess.proof_inc who ~declared:params ~binding:conn.Peer.binding)))
     "401 authentication_failed";
   (* A1, the initiator's view of the responder's first frame *)
   let b = String.make 32 'h' in
@@ -759,8 +780,9 @@ let sa ~check =
   let p, port = M1_rx.serve ~conformance:true () in
   let c = Sess.connect ~port ~expect:p.Peer.local_peer in
   let stray = Peer.session_proof ~role:"initiator" ~peer_id:who.Identity.peer_id ~binding:(String.make 32 's') () in
-  let env = { Model.root = Sess.connect_exec "authenticate" (Sess.auth_params who);
-              included = Sess.proof_inc who ~binding:(Session.binding c.Sess.s) @ inc [ stray; Identity.sign_entity who stray ] } in
+  let wparams = Sess.auth_params who in
+  let env = { Model.root = Sess.connect_exec "authenticate" wparams;
+              included = Sess.proof_inc who ~declared:wparams ~binding:(Session.binding c.Sess.s) @ inc [ stray; Identity.sign_entity who stray ] } in
   row ~check "SA A1 wire: two proofs, one valid -> coded" (sc (Sess.rpc c env)) "401 authentication_failed";
   check "SA A1 wire: ... then CLOSE" (Sess.next c = `Close);
   Sess.close c;

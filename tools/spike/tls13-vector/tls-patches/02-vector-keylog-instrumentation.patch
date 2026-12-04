@@ -1,5 +1,50 @@
---- a/Network/TLS/Handshake/Key.hs	2026-10-15 16:25:27.340609103 -0500
-+++ b/Network/TLS/Handshake/Key.hs	2026-10-15 16:25:27.358300534 -0500
+--- a/Network/TLS/Context/Internal.hs	2026-10-16 15:22:21.313348320 -0500
++++ b/Network/TLS/Context/Internal.hs	2026-10-16 15:22:31.852120205 -0500
+@@ -106,6 +106,7 @@
+ import Network.TLS.Parameters
+ import Network.TLS.Record
+ import Network.TLS.Record.State
++import Network.TLS.RNG (takeDraws)
+ import Network.TLS.State
+ import Network.TLS.Struct
+ import Network.TLS.Struct13
+@@ -377,10 +378,16 @@
+         Right r -> return r
+ 
+ usingState :: Context -> TLSSt a -> IO (Either TLSError a)
+-usingState ctx f =
+-    modifyMVar (ctxTLSState ctx) $ \st ->
+-        let (a, newst) = runTLSState f st
+-         in newst `seq` return (newst, a)
++usingState ctx f = do
++    -- ENTITY-CORE KEYSTONE tls13 VECTOR INSTRUMENTATION (log-only): every random
++    -- draw this state step made is key-logged, in order, as ENTITY_VECTOR_DRAW.
++    (a, draws) <- modifyMVar (ctxTLSState ctx) $ \st ->
++        let (a, newst0) = runTLSState f st
++            (draws, rng') = takeDraws (stRandomGen newst0)
++            newst = newst0{stRandomGen = rng'}
++         in newst `seq` return (newst, (a, draws))
++    mapM_ (\d -> debugKeyLogger (ctxDebug ctx) ("ENTITY_VECTOR_DRAW - " ++ (init . drop 1 . showBytesHex) d)) draws
++    return a
+ 
+ usingState_ :: Context -> TLSSt a -> IO a
+ usingState_ ctx f = failOnEitherError $ usingState ctx f
+--- a/Network/TLS/Handshake/Common13.hs	2026-10-16 15:22:21.313805834 -0500
++++ b/Network/TLS/Handshake/Common13.hs	2026-10-16 15:22:21.322780537 -0500
+@@ -532,6 +532,11 @@
+         serverApplicationSecret0 = deriveSecret usedHash applicationSecret "s ap traffic" hChSf
+         exporterSecret = deriveSecret usedHash applicationSecret "exp master" hChSf
+     usingState_ ctx $ setTLS13ExporterSecret exporterSecret
++    -- ENTITY-CORE KEYSTONE tls13 VECTOR INSTRUMENTATION (log-only)
++    let TranscriptHash thChSf = hChSf
++    logKey ctx (VectorLog ("ENTITY_VECTOR_MASTER_SECRET", applicationSecret))
++    logKey ctx (VectorLog ("ENTITY_VECTOR_TRANSCRIPT_HASH_CH_SF", convert thChSf))
++    logKey ctx (VectorLog ("EXPORTER_SECRET", exporterSecret))
+     let sts0 =
+             ServerTrafficSecret serverApplicationSecret0
+                 :: ServerTrafficSecret ApplicationSecret
+--- a/Network/TLS/Handshake/Key.hs	2026-10-16 15:22:21.313805834 -0500
++++ b/Network/TLS/Handshake/Key.hs	2026-10-16 15:22:21.322753435 -0500
 @@ -17,6 +17,7 @@
      getLocalPublicKey,
      satisfiesEcPredicate,
@@ -22,17 +67,41 @@
  -- NSS Key Log Format
  -- See https://developer.mozilla.org/en-US/docs/Mozilla/Projects/NSS/Key_Log_Format
  logKey :: LogLabel a => Context -> a -> IO ()
---- a/Network/TLS/Handshake/Common13.hs	2026-10-15 16:25:27.340583876 -0500
-+++ b/Network/TLS/Handshake/Common13.hs	2026-10-15 16:25:35.889243074 -0500
-@@ -532,6 +532,11 @@
-         serverApplicationSecret0 = deriveSecret usedHash applicationSecret "s ap traffic" hChSf
-         exporterSecret = deriveSecret usedHash applicationSecret "exp master" hChSf
-     usingState_ ctx $ setTLS13ExporterSecret exporterSecret
-+    -- ENTITY-CORE KEYSTONE tls13 VECTOR INSTRUMENTATION (log-only)
-+    let TranscriptHash thChSf = hChSf
-+    logKey ctx (VectorLog ("ENTITY_VECTOR_MASTER_SECRET", applicationSecret))
-+    logKey ctx (VectorLog ("ENTITY_VECTOR_TRANSCRIPT_HASH_CH_SF", convert thChSf))
-+    logKey ctx (VectorLog ("EXPORTER_SECRET", exporterSecret))
-     let sts0 =
-             ServerTrafficSecret serverApplicationSecret0
-                 :: ServerTrafficSecret ApplicationSecret
+--- a/Network/TLS/RNG.hs	2026-10-16 15:22:21.314417660 -0500
++++ b/Network/TLS/RNG.hs	2026-10-16 15:22:31.852048479 -0500
+@@ -10,12 +10,27 @@
+     newStateRNG,
+     MonadRandom,
+     getRandomBytes,
++    takeDraws,
+ ) where
+ 
+ import Crypto.Random
++import Data.ByteArray (convert)
++import Data.ByteString (ByteString)
+ 
+-newtype StateRNG = StateRNG ChaChaDRG
+-    deriving (DRG)
++-- ENTITY-CORE KEYSTONE tls13 VECTOR INSTRUMENTATION (log-only; changes no computed
++-- value): the same ChaChaDRG, plus a record of every block of bytes it produced
++-- (newest first), drained and key-logged by usingState.
++data StateRNG = StateRNG ChaChaDRG [ByteString]
++
++instance DRG StateRNG where
++    randomBytesGenerate n (StateRNG g ds) =
++        let (bs, g') = randomBytesGenerate n g
++         in (bs, StateRNG g' (convert bs : ds))
++
++-- | The draws recorded since the last call, oldest first, and the generator
++-- with its record emptied.
++takeDraws :: StateRNG -> ([ByteString], StateRNG)
++takeDraws (StateRNG g ds) = (reverse ds, StateRNG g [])
+ 
+ instance Show StateRNG where
+     show _ = "rng[..]"
+@@ -27,4 +42,4 @@
+ withTLSRNG rng f = withDRG rng f
+ 
+ newStateRNG :: Seed -> StateRNG
+-newStateRNG seed = StateRNG $ drgNewSeed seed
++newStateRNG seed = StateRNG (drgNewSeed seed) []

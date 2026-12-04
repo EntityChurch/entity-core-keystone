@@ -72,7 +72,7 @@ let auth ?(extra = []) (p : Peer.t) (who : Identity.t) =
   let env =
     Peer.dispatch p conn
       { Model.root = Sess.connect_exec "authenticate" a;
-        included = Sess.proof_inc who ~binding:conn.Peer.binding @ inc extra }
+        included = Sess.proof_inc who ~declared:a ~binding:conn.Peer.binding @ inc extra }
   in
   let token =
     match env with

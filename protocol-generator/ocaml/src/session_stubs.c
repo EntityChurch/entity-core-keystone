@@ -1,7 +1,8 @@
 /* OCaml bindings to the codec C-ABI's session surface (ENTITY-CODEC-C-ABI-V1.md §4.7;
  * prototypes: ffi-generator/c-abi/spec/entitycore_session_draft.h), linked from
- * libentitycore_codec. The session layer of core §4.0 (offer, flights, transport
- * framing, refusals) is in session.ml; this file only carries the Noise
+ * libentitycore_codec. The ecs binding (ENTITY-CHANNEL-ECS.md §2-§3: offer, flights,
+ * transport framing, refusals; core 0.8.3.26 §4.0 until the fold) is in session.ml;
+ * this file only carries the Noise
  * NNhfs_25519+MLKEM768 state machine across.
  *
  * The release library exports no seeded constructor, so nothing here can take a

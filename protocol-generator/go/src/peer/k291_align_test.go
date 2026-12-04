@@ -9,7 +9,7 @@ package peer
 // its plant (applied to the peer source, run, and restored, 2026-10-16):
 //   AL1deep    chain_depth_exceeded judged before the deadline       → AL-1 "expired, chain over-deep"
 //   AL4        routeResponse tries every pending call, any request_id → AL-4 "a different request_id …"
-//   AL5        signedAtAll counts any system/signature, any target    → AL-5 "signature over another entity …"
+//   (AL5 retired with the legacy arm at the fold: fold_0827_test.go F8 holds its rule)
 //   AL6closing the 503 session_closing step removed                  → AL-6 "closing session, mistyped operation"
 //   AL6op      executeFieldsTyped not consulted in readLoop          → AL-6 "mistyped operation, uri failing …"
 
@@ -259,44 +259,11 @@ func TestAL4RoutedByRequestIDAndRequest(t *testing.T) {
 	}
 }
 
-// ── AL-5 · "carries a signature" in the fold trigger's legacy arm ───────────
-
-func TestAL5LegacyArmSignatureOverTheRoot(t *testing.T) {
-	withTrigger(t, false)
-	other := mustEntity("primitive/any", cbor.NewMap(cbor.Entry("token", cbor.Uint(7))))
-	for _, row := range []struct {
-		what   string
-		answer func(id string) Envelope
-		accept bool
-	}{
-		{"signature over another entity, no request: heard by request_id", func(id string) Envelope {
-			return NewEnvelope(MakeResponse(id, 200, EmptyParams()), other, rhRemote.SignEntity(other))
-		}, true},
-		{"control: signature over the root, no request: held to both", func(id string) Envelope {
-			root := MakeResponse(id, 200, EmptyParams())
-			return NewEnvelope(root, rhRemote.SignEntity(root))
-		}, false},
-	} {
-		tio, remote := triggerPipe(t, session.ChannelECS)
-		go func() {
-			payload, err := ReadFrame(remote)
-			if err != nil {
-				return
-			}
-			req, _ := EnvelopeOfFrame(payload)
-			id, _ := req.Root.Text("request_id")
-			b, _ := FrameOfEnvelope(row.answer(id))
-			_ = WriteFrame(remote, b)
-		}()
-		_, ok, timedOut := tio.outboundWithin(rhRequest("al5"), 400*time.Millisecond)
-		if row.accept && (!ok || timedOut) {
-			t.Errorf("AL-5 %s: not heard", row.what)
-		}
-		if !row.accept && !timedOut {
-			t.Errorf("AL-5 %s: heard, want discarded", row.what)
-		}
-	}
-}
+// ── AL-5 · retired at the fold ──────────────────────────────────────────────
+// AL-5 measured "carries a signature" in the fold trigger's legacy arm, which the fold
+// removed (core 0.8.3.27, §3.3). Its rule — the response's signature is the one over its
+// root — is F127's, and TestFoldResponseSignatureIsOverItsRoot (fold_0827_test.go) holds
+// it on the one arm left.
 
 // ── AL-6 · the mistyped EXECUTE ─────────────────────────────────────────────
 
@@ -342,7 +309,13 @@ func TestAL6MistypedExecute(t *testing.T) {
 	}{
 		{"mistyped operation, uri failing the address gate", base(cbor.Uint(5)), 400, "invalid_request"},
 		{"mistyped audience, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("audience", cbor.Uint(1))), 400, "invalid_request"},
-		{"mistyped deliver_token, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("deliver_token", cbor.Text("x"))), 400, "invalid_request"},
+		// F126 at the fold: the member-types step covers what §3.2 declares, deliver_to
+		// included; deliver_token is EXTENSION-SUBSCRIPTION's, open content on an
+		// EXECUTE, so the address gate answers. BEFORE (2026-10-16): deliver_token → 400.
+		{"mistyped deliver_to, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("deliver_to", cbor.Text("x"))), 400, "invalid_request"},
+		{"mistyped resource, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("resource", cbor.Text("x"))), 400, "invalid_request"},
+		{"mistyped bounds, uri failing the address gate", base(cbor.Text("get"), cbor.Entry("bounds", cbor.Uint(3))), 400, "invalid_request"},
+		{"a deliver_token (not §3.2's) is not typed: the address gate answers", base(cbor.Text("get"), cbor.Entry("deliver_token", cbor.Text("x"))), 400, "invalid_path"},
 		{"control: well-typed, uri failing the address gate", base(cbor.Text("get")), 400, "invalid_path"},
 	} {
 		r, ok, timedOut := f.cc.SendWithin(row.env, 5*time.Second)

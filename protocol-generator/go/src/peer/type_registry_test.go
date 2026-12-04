@@ -38,9 +38,11 @@ var floorTypeHashes = map[string]string{
 	// K-29-1 AL-7: execute + `audience` (system/peer-id, optional; was 19c7f122…4ed3);
 	// hello and authenticate + `once_max_ms` (primitive/uint, optional; were 71cc75da…79f3
 	// and c3b51a03…4371).
+	// The fold (core 0.8.3.27 §3.8, ENTITY-NATIVE-TYPE-SYSTEM 4.8): session-proof's
+	// `channel` and `declarations` REQUIRED (was 251c1e50…4335, both optional).
 	"system/protocol/connect/authenticate":  "5fc0a6a1c209ef2ba8bfd0f02834e239d98fbdc3fc4b21c64566909dcfe07398",
 	"system/protocol/connect/hello":         "83872d91fc4cee8881a7bb2178213203e71e308f93af3512f5bc8e736d620652",
-	"system/protocol/connect/session-proof": "251c1e50ccbda894ac3b04cea09390c6f1feff90c0383bf41dc4e3b214594335",
+	"system/protocol/connect/session-proof": "2a6b5a26086c55074ee63727b1232a29305f4e728ae5afa816223a33ebf922cd",
 	"system/protocol/error":                 "5b20c13af577efe9205164e980858fee27f15a5884f15d1b6bb68b02f3179e5e",
 	"system/protocol/execute":               "43e084598b0a05f355b9c3edb6379c38ecd2c098218b09249674d42f32543921",
 	"system/protocol/execute/response":      "10774acea7b3ebfe17766bcbb8b30f3e2ddfdec3a617f5bff964cebc2f2b3d02",

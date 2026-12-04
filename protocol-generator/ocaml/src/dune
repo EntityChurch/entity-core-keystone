@@ -8,6 +8,7 @@
  (libraries digestif mirage-crypto-ec mirage-crypto-rng unix threads.posix)
  (foreign_stubs
   (language c)
-  (names session_stubs)
+  (names session_stubs tls_stubs)
   (extra_deps session_stubs.inc))
- (c_library_flags (-lentitycore_codec)))
+ ; tls13 (ENTITY-CHANNEL-TLS13.md): src/tls_stubs.c over the system OpenSSL 3.5.
+ (c_library_flags (-lentitycore_codec -lssl -lcrypto)))

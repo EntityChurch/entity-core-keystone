@@ -31,6 +31,13 @@ type Peer struct {
 
 	handlers map[string]handler // pattern -> handler instance
 
+	// handlerOps is each compiled handler's operation set, from the manifest it is
+	// bootstrapped with (bootstrapSpec.ops): §6.5's operation-existence test, which
+	// precedes the `once` step (§4.2b item 3, core 0.8.3.27), reads it without running
+	// the handler's body. A pattern with no entry (a test's own handler) is tested by
+	// its body alone.
+	handlerOps map[string]map[string]bool
+
 	// noGrant names the compiled handlers the peer installed itself that declare no
 	// scope (close-out B, B-2): they receive NO grant, and dispatch reads the absence
 	// as admitting nothing. Written at bootstrap only; every other pattern's missing
@@ -605,7 +612,10 @@ func (p *Peer) stripLocal(pattern string) string {
 // A dynamically-registered handler has no in-process body; evaluate the body at
 // its expression_path. The minimal compute/literal shape is supported; richer
 // bodies -> 501.
-func (p *Peer) entityNativeDispatch(handlerPath string) outcome {
+//
+// once: the request carries `once: true`. Its step comes after "no runnable body"
+// (operation-existence, §5.2's order, core 0.8.3.27) and before the body is evaluated.
+func (p *Peer) entityNativeDispatch(handlerPath string, once bool) outcome {
 	he, ok := p.store.GetAt(handlerPath)
 	if !ok {
 		return errOutcome(404, "handler_not_found", handlerPath)
@@ -626,6 +636,9 @@ func (p *Peer) entityNativeDispatch(handlerPath string) outcome {
 		return errOutcome(501, "unsupported_operation", "expression_path names nothing: "+abs)
 	}
 	if expr.Type == "compute/literal" {
+		if once {
+			return errOutcome(501, "once_unsupported", "")
+		}
 		if value, ok := expr.Field("value"); ok {
 			return okOutcome(mustEntity("compute/result", cbor.NewMap(
 				cbor.Entry("value", value),
@@ -680,15 +693,19 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// (Revision 12 withdrew S-9: no envelope's `included` is read for a key's
 	// self-revocation, nothing is retained, and no session is ended by one.)
 
-	// K-29-1 AL-2 (carried-request §3's structure step: "`once` with no `expires_at` or
-	// no `author`"): `once: true` with no `author` is 400 invalid_request on ANY
-	// EXECUTE, the session's own connect operations (renew, ping) included — it has no
-	// key to be at-most-once under. `once: false` reads as absent.
-	// BEFORE (2026-10-16): the connect handler was reached first and ignored `once`.
-	if onceWithoutAuthor(exec) {
-		return errOutcome(400, "invalid_request", "once with no author has no key")
-	}
 	if p.isConnectURI(uri) {
+		// §6.5 (core 0.8.3.27) "URI = system/protocol/connect? · `once: true` (no
+		// author: no key) → 400 invalid_request (§4.2b)"; §5.2 "The structure step
+		// covers every EXECUTE, the session's own `connect` operations included".
+		// `once: false` is the same request as no `once` (§3.2) and is never refused.
+		// On any other path the same refusal is the structure step, AFTER the address
+		// gate (below).
+		// BEFORE (2026-10-16, AL-2): this ran ahead of the address gate on every path,
+		// so an invalid path carrying `once: true` and no author answered 400
+		// invalid_request where §5.2's order answers 400 invalid_path.
+		if onceWithoutAuthor(exec) {
+			return errOutcome(400, "invalid_request", "once with no author has no key")
+		}
 		h := p.handlers["system/protocol/connect"]
 		return h.handleOp(operation, &dispatchCtx{exec: exec, conn: c, included: env.Included})
 	}
@@ -742,7 +759,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if (hasAudience && audience != p.localPeer) || (c.onSession && hasAuthor && !hasAudience) {
 		return errOutcome(400, "invalid_request", "audience")
 	}
-	// SPIKE plain (carried-request DRAFT 2 §3, §4.2b; spike file §4): the structural
+	// §5.2's structure step (core 0.8.3.27; §4.2a, §4.2b item 1): the structural
 	// refusals of `expires_at` and `once`, after the address gate.
 	expiresAt, hasExpiry, once, shapeOK := requestDeadlineFields(exec)
 	if !shapeOK {
@@ -754,9 +771,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if once && !hasExpiry {
 		return errOutcome(400, "invalid_request", "once requires expires_at")
 	}
-	// A carried request (DRAFT 2 §4.2a): its author is not the session's peer, or it
-	// is any authored request on a session whose binding is not secure. It protects
-	// itself, so it MUST carry its author's deadline.
+	// An UNPROTECTED request (§4.2a, core 0.8.3.27): a carried one — its author is not
+	// the session's peer — or any authored request on a session whose binding is not
+	// secure. It protects itself, so it MUST carry its author's deadline.
 	if c.onSession && hasAuthor && !hasExpiry &&
 		(!bytesEqual(author, c.remotePeer.Hash) || !session.Secure(c.channel)) {
 		return errOutcome(400, "invalid_request", "a carried request carries expires_at")
@@ -765,7 +782,8 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// above); any other path is 401 authentication_failed — §5.2's signature step is what
 	// an absent author fails (post-0.8.3.25 close-out B, C-14).
 	// BEFORE (2026-10-15, SPIKE plain): an `author` that was not the session's peer was
-	// 401 not_session_author (0.8.3.26 §4.2a). DRAFT 2 deletes it: an authored EXECUTE
+	// 401 not_session_author (0.8.3.26 §4.2a), retired at 0.8.3.27 (§4.7's *Retired
+	// (0.8.3.27): `not_session_author`* note): an authored EXECUTE
 	// is verified on its own author, capability, audience and signature, whoever sent it.
 	if c.onSession && !hasAuthor {
 		return errOutcome(401, "authentication_failed", "")
@@ -872,21 +890,32 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if code != "" {
 		return errOutcome(403, code, "")
 	}
-	// SPIKE plain [spike choice]: this peer does not offer `once` (it declares no
-	// once_max_ms) and refuses it — never executing it as if the field were absent —
-	// after authorization, because a 501 is emitted only after check_permission.
-	if once {
-		return errOutcome(501, "once_unsupported", "")
-	}
+	// §5.2's order (core 0.8.3.27): "… → every other refusal §6.5 makes before the
+	// handler runs, operation-existence (`501 unsupported_operation`, a handler with no
+	// runnable body included) the last of them → the `once` step, last → the handler."
+	// This peer does not offer `once` (its hello and authenticate declare no
+	// once_max_ms, §4.2b item 7), so its `once` step is one arm: `once: true` → 501
+	// once_unsupported (§4.2b item 2), never executed as if the field were absent. It
+	// keeps no record, so a `once` request to an operation the handler does not
+	// implement is 501 unsupported_operation and leaves nothing behind.
+	// BEFORE (2026-10-16, DRAFT 7): once_unsupported answered ahead of
+	// operation-existence, so `once` on an unimplemented operation read 501
+	// once_unsupported.
 	stripped := p.stripLocal(pattern)
 	if inst, ok := p.handlers[stripped]; ok {
+		if ops, known := p.handlerOps[stripped]; known && !ops[operation] {
+			return op501(operation)
+		}
+		if once {
+			return errOutcome(501, "once_unsupported", "")
+		}
 		return inst.handleOp(operation, &dispatchCtx{
 			exec: exec, conn: c, included: env.Included,
 			callerCap: callerCap, hasCap: true,
 			pattern: pattern, ownGrant: ownGrant,
 		})
 	}
-	return p.entityNativeDispatch(pattern)
+	return p.entityNativeDispatch(pattern, once)
 }
 
 // ── small numeric helper ────────────────────────────────────────────────────

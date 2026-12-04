@@ -10,8 +10,10 @@
 //   AL-3 a frame whose root reads (liberally) as an EXECUTE_RESPONSE and which fails the receive
 //        boundary is discarded and counted, and NO frame is written back.
 //   AL-4 a response is matched only to the outstanding call with its `request_id` AND its name.
-//   AL-5 the fold trigger's legacy arm: "carries a signature" = a `system/signature` whose
-//        `target` is the response root's hash. A signature over anything else does not count.
+//   AL-5 (F127, ruled at the fold) a response's signature is the one whose `target` is the
+//        response root. A signature over anything else (a grant token's) decides nothing: a
+//        response carrying only such a signature is discarded, named or not. (Before the fold
+//        this row read the trigger's legacy arm, which the fold deleted.)
 //   AL-6 a mistyped EXECUTE → 400 invalid_request, signed and named, AFTER 503 session_closing
 //        and BEFORE the address gate.
 //   AL-7 served types: TypeRegistryTests (execute's `audience`, hello/authenticate's
@@ -26,8 +28,8 @@
 //   Q3 a boundary-failing response refused (400) like a request → testAL3BoundaryFailingResponseIsDiscarded
 //   Q4 a named, signed response routed by its NAME when its request_id matches nothing
 //                                                             → testAL4RoutedByRequestIDAndName
-//   Q5 any `system/signature` in `included` counts as "carries a signature"
-//                                                             → testAL5OnlyARootSignatureCounts
+//   Q5 any `system/signature` in `included` by the session's peer is taken as the response's
+//      (re-planted at the fold as K-30 plant S5)              → testAL5OnlyARootSignatureCounts
 //   Q6a the mistyped test before the closing test            → testAL6MistypedOnAClosingSession
 //   Q6b the mistyped test after the address gate (transport's check removed)
 //                                                             → testAL6MistypedBeforeTheAddressGate
@@ -268,23 +270,32 @@ final class AlignK29Tests: XCTestCase {
         XCTAssertEqual(ok.0, 200); XCTAssertEqual(ok.2, 0)
     }
 
-    /// Trigger OFF (dev's default): a response with no `request` whose `included` holds a
-    /// signature over some OTHER entity (by the session's peer, and by a stranger) is heard —
-    /// matched by request_id — as a not-yet-§3a seat's `authenticate` answer is.
+    /// §3.3 (0.8.3.27, F127): "the signature is one whose `target` is the response's root; any
+    /// other signature in `included`, such as one on a grant token the response carries, is not
+    /// the response's and decides nothing here." A response NAMED right (and unnamed), whose
+    /// only signature by the session's peer is over another entity → discarded, the call waits
+    /// to its deadline. The same response with a root signature added → accepted.
     func testAL5OnlyARootSignatureCounts() async throws {
-        XCTAssertFalse(Connection.enforceSignedResponsesDefault)
-        let stranger = try Identity(seed: Array(repeating: 0xBF, count: 32))
         let other = try Model.make(type: "primitive/any", fields: [("grant-token-stand-in", .uint(1))])
-        for (what, signer) in [("by the session's peer", Optional<Identity>.none), ("by a stranger", stranger)] {
+        for (what, nameIt) in [("named", true), ("unnamed", false)] {
             let r = try await caller { f, re in
-                let s = signer ?? f.client
-                let root = try Wire.buildResponse(requestID: re.root.data.textAt("request_id") ?? "", status: 200,
+                var root = try Wire.buildResponse(requestID: re.root.data.textAt("request_id") ?? "", status: 200,
                                                   result: try Model.emptyParams())
-                return try Wire.encodeEnvelope(root: root, included: [try s.signatureEntity(target: other.hash), s.peerEntity])
+                if nameIt, case let .map(p) = root.data {
+                    root = try Model.make(type: root.type, data: .map(p + [(key: .text("request"), value: .bytes(re.name))]))
+                }
+                return try Wire.encodeEnvelope(root: root, included: [try f.client.signatureEntity(target: other.hash)])
             }
-            XCTAssertEqual(r.0, 200, "\(what): a signature not over the root is not 'carries a signature'")
-            XCTAssertEqual(r.2, 0, what)
+            XCTAssertEqual(r.0, 503, "\(what): a signature over another entity is not the response's")
+            XCTAssertEqual(r.1, "recv_timeout", what); XCTAssertEqual(r.2, 1, "\(what): discarded and counted")
         }
+        let ok = try await caller { f, re in
+            let root = try Wire.buildResponse(requestID: re.root.data.textAt("request_id") ?? "", status: 200,
+                                              result: try Model.emptyParams())
+            return try Wire.sealResponse(root: root, included: [try f.client.signatureEntity(target: other.hash)],
+                                         request: re.name, signer: f.client)
+        }
+        XCTAssertEqual(ok.0, 200, "the root signature decides; the other one is carried and ignored"); XCTAssertEqual(ok.2, 0)
     }
 
     // MARK: - AL-6, the mistyped EXECUTE

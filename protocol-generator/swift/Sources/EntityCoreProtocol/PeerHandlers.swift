@@ -115,12 +115,13 @@ extension Peer {
         if !kts.contains("ed25519") {
             return connectRefusal(requestID, 400, "unsupported_key_type")
         }
-        // §4.6 step 1 — SESSION BINDING: an included proof whose role is "initiator", whose
-        // peer_id is `authenticate.peer_id` and whose binding is this end's own `h`. Each hash
-        // is recomputed from `{type, data}`, never read off the wire (§4.6 Hardening).
-        // "The included proof" (§4.6 step 1, §4.7 0.8.3.26) is read as EXACTLY ONE: zero or two-plus
-        // `session-proof` entities in `included` fail closed, 401 authentication_failed — a second
-        // proof is never skipped over to find a valid one.
+        // §4.6 step 1 — SESSION BINDING (0.8.3.27): EXACTLY ONE included proof whose role is
+        // "initiator", whose peer_id is `authenticate.peer_id`, whose binding is this end's own
+        // binding value, whose `channel` names the binding this session runs and whose
+        // `declarations` is the content hash of the `authenticate` it arrived with. A proof with
+        // no `channel` or no `declarations` fails this step on every binding. Zero or two-plus
+        // proofs fail closed (a verifier that picks one has let the sender choose). Each hash is
+        // recomputed from `{type, data}`, never read off the wire (§4.6 Hardening).
         guard let h = session.binding else { return connectRefusal(requestID, 401, "authentication_failed") }
         let proofs = env.included.values.filter { $0.type == "system/protocol/connect/session-proof" }
         guard proofs.count == 1, let e = proofs.first,
@@ -128,7 +129,7 @@ extension Peer {
               let b = e.data.bytesAt("binding"), b.elementsEqual(h),
               let pt = paramsType(root),
               let declared = try? Entity(type: pt, data: p).computeContentHash(),
-              Peer.proofBindsChannelAndDeclarations(e.data, declared: declared),
+              Peer.proofBindsChannelAndDeclarations(e.data, declared: declared, channel: session.channel),
               let ph = try? Entity(type: e.type, data: e.data).computeContentHash() else {
             return connectRefusal(requestID, 401, "authentication_failed")
         }

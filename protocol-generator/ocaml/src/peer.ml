@@ -8,11 +8,19 @@
    a function from inbound envelope to outbound response envelope). *)
 
 (* Per-session state (§4.2: session state is per-session). [binding] is the session's
-   final handshake hash h (§4.0 Keys); the remote fields are the peer the session
+   binding value (core §4.0 C-0; per binding: ECS §2 "Keys" h, TLS13 §4 the exporter,
+   PLAIN §2 SHA-256 of the openings); the remote fields are the peer the session
    authenticated (§4.6 at the responder, §4.7 at the initiator). *)
 type conn = {
   mutable established : bool;
   binding : string;
+  (* The channel binding the session runs on (core §4.0a): its registered name, which
+     each session proof names (§4.6) and system/connection.parameters.channel records
+     (§3.13); whether it is secure, which decides what a session carries (§4.2a); and the
+     binding's own suite, where it has one. *)
+  channel : string;
+  secure : bool;
+  suite : string option;
   mutable remote_peer_id : string option;
   mutable remote_peer : Model.entity option;     (* its system/peer: content_hash = identity *)
   (* The capability the other end granted us (§4.4 "Both ends grant by one rule"): the
@@ -59,9 +67,14 @@ type t = {
 
 (* An in-process session has no key exchange; its binding is a fixed test value. The
    transport always constructs a session's conn with the real h. *)
-let new_conn ?(binding = String.make 32 '\000') () =
-  { established = false; binding; remote_peer_id = None; remote_peer = None; remote_grant = None;
-    outbound = None; outbound_within = None; ended = false }
+let new_conn ?(binding = String.make 32 '\000') ?(channel = "ecs") ?(secure = true) ?(suite = Some Session.suite) () =
+  { established = false; binding; channel; secure; suite; remote_peer_id = None; remote_peer = None;
+    remote_grant = None; outbound = None; outbound_within = None; ended = false }
+
+(* The conn of a live session: its binding value, name, security and suite. *)
+let conn_of_session (s : Session.t) =
+  new_conn ~binding:(Session.binding s) ~channel:(Session.channel s) ~secure:(Session.secure s)
+    ~suite:s.Session.suite ()
 
 let remote_hash (conn : conn) = Option.map (fun (e : Model.entity) -> e.Model.hash) conn.remote_peer
 
@@ -231,7 +244,14 @@ let conformance_handlers =
   [ ("system/validate/echo", "validate-echo", [ ("echo", (None, None)) ]);
     ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [ ("dispatch", (None, None)) ]) ]
 
-let declares_no_scope (pattern : string) : bool = own_grants_for pattern = [] && max_scope_for pattern = None
+(* §6.2 (0.8.3.27): "A compiled handler the peer installs itself with an empty grant scope
+   receives no grant, so writes 3 and 4 do not occur for it [MUST] ... Its grant scope is
+   requested_scope and internal_scope; max_scope does not count, because it is the serve
+   bound and confers nothing (§6.8)." Post-merge review (2026-10-16): until then this also
+   required no max_scope, so system/tree (an empty internal_scope and a whole-store
+   max_scope) was minted an empty grant and its signature. Its serve bound is still its
+   max_scope ([serve_bound]). *)
+let declares_no_scope (pattern : string) : bool = own_grants_for pattern = []
 
 let strip_local (t : t) (pattern : string) : string =
   let prefix = "/" ^ t.local_peer ^ "/" in
@@ -497,16 +517,14 @@ let params_of (exec : Model.entity) : Model.entity option =
 let protocol_version = "entity-core/1.0"
 let floor_format = "ecfv1-sha256"
 
-(* §4.6: a session proof, signed by its peer's identity key over its content hash.
-   K-1 and K-2 (core channel proposal §3, DRAFT 3; go's oracle at 03e8b27): the proof
-   names the binding its value came from (`channel`) and carries `declarations`, the
-   content hash of the declaration entity it is sent with -- the responder's hello, the
-   initiator's authenticate params -- both under the floor format (§4.5a item 1b). Both
-   are optional ARGUMENTS so a test can still build the pre-K-1 shape: this peer always
-   emits both, and accepts a proof that names neither (A-79 is not ruled: emit first,
-   enforce absence later); a proof naming the WRONG one is refused. *)
-let session_channel = "ecs"
-
+(* §4.6 (0.8.3.27): a session proof, signed by its peer's identity key over its content
+   hash. It names the binding its value came from (`channel`, §4.0a) and carries
+   `declarations`, the content hash of the declaration entity it is sent with -- the
+   responder's hello, the initiator's authenticate params -- both under the floor format
+   (§4.5a item 1b). Both are optional ARGUMENTS only so a test can build a bad proof:
+   this peer always emits both, and REFUSES a proof that lacks either or names the wrong
+   one, on every binding. (Until the fold, 0.8.3.26 + DRAFT 7 behind one switch, an
+   ABSENT field was accepted: A-79, emit first, enforce later.) *)
 let session_proof ?channel ?declarations ~(role : string) ~(peer_id : string) ~(binding : string) () : Model.entity =
   Model.make ~typ:"system/protocol/connect/session-proof"
     (Cbor.Map
@@ -515,23 +533,21 @@ let session_proof ?channel ?declarations ~(role : string) ~(peer_id : string) ~(
        @ (match channel with Some c -> [ (Cbor.Text "channel", Cbor.Text c) ] | None -> [])
        @ match declarations with Some d -> [ (Cbor.Text "declarations", Cbor.Bytes d) ] | None -> []))
 
-(* K-1/K-2 at the verifier: a field that is present must name this session's binding and
-   the declaration entity the proof arrived with; an absent one is tolerated (A-79). *)
-let proof_names_its_session (proof : Model.entity) ~(declared : Model.entity) : bool =
+(* K-1/K-2 at the verifier (§4.6 step 1, §4.7): `channel` names THIS session's binding
+   and `declarations` the declaration entity the proof arrived with. Both are required.
+   PLANT P-K1: accept an absent field again -> "K-1/K-2 absence is refused" rows red. *)
+let proof_names_its_session (proof : Model.entity) ~(channel : string) ~(declared : Model.entity) : bool =
   (match Model.field proof "channel" with
-   | None -> true
-   | Some (Cbor.Text c) -> String.equal c session_channel
-   | Some _ -> false)
+   | Some (Cbor.Text c) -> String.equal c channel
+   | _ -> false)
   &&
   match Model.field proof "declarations" with
-  | None -> true
   | Some (Cbor.Bytes d) -> String.equal d declared.Model.hash
-  | Some _ -> false
+  | _ -> false
 
-let proof_bundle (identity : Identity.t) ~role ~binding ~(declared : Model.entity) : (string * Model.entity) list =
+let proof_bundle (identity : Identity.t) ~channel ~role ~binding ~(declared : Model.entity) : (string * Model.entity) list =
   let proof =
-    session_proof ~channel:session_channel ~declarations:declared.Model.hash ~role ~peer_id:identity.Identity.peer_id
-      ~binding ()
+    session_proof ~channel ~declarations:declared.Model.hash ~role ~peer_id:identity.Identity.peer_id ~binding ()
   in
   let sgn = Identity.sign_entity identity proof in
   [ (identity.Identity.identity_hash, identity.Identity.peer_entity); (proof.Model.hash, proof); (sgn.Model.hash, sgn) ]
@@ -575,19 +591,21 @@ let mint_session_grant (t : t) ~(remote_peer : Model.entity) ~(remote_peer_id : 
    Not an EXECUTE and not a response: its root is the responder's `hello`, and its
    `included` carries its system/peer, its session-proof (role "responder", binding h)
    and the signature over the proof. Authored under the floor format (§4.5a 1b). *)
-let hello_entity (t : t) : Model.entity =
+(* [timestamp] is given only by a known-answer test (the tls13 vector's fixed hello). *)
+let hello_entity ?timestamp (t : t) : Model.entity =
   Model.make ~typ:"system/protocol/connect/hello"
     (Cbor.Map
        [ (Cbor.Text "peer_id", Cbor.Text t.local_peer);
          (Cbor.Text "protocols", Cbor.Array [ Cbor.Text protocol_version ]);
-         (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
+         (Cbor.Text "timestamp", Cbor.Uint (match timestamp with Some ts -> ts | None -> now_ms ()));
          (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text floor_format ]);
          (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]);
          (Cbor.Text "skew_ms", Cbor.Uint Capability.skew_ms) ])
 
-let first_frame (t : t) (conn : conn) : Model.envelope =
-  let hello = hello_entity t in
-  { Model.root = hello; included = proof_bundle t.identity ~role:"responder" ~binding:conn.binding ~declared:hello }
+let first_frame ?timestamp (t : t) (conn : conn) : Model.envelope =
+  let hello = hello_entity ?timestamp t in
+  { Model.root = hello;
+    included = proof_bundle t.identity ~channel:conn.channel ~role:"responder" ~binding:conn.binding ~declared:hello }
 
 (* ── the initiator authenticates the responder (§4.7, 0.8.3.26) ───────────
 
@@ -595,7 +613,7 @@ let first_frame (t : t) (conn : conn) : Model.envelope =
    session with no frame. [expect] is the peer the initiator dialed: there is no
    discovery dial here, so a dial always names a peer. Answers the responder's
    system/peer. *)
-let verify_first_frame ~(expect : string) ~(binding : string) (env : Model.envelope) : (Model.entity, string) result =
+let verify_first_frame ?(channel = "ecs") ~(expect : string) ~(binding : string) (env : Model.envelope) : (Model.entity, string) result =
   let hello = env.Model.root in
   let ( let* ) = Result.bind in
   let req b why = if b then Ok () else Error why in
@@ -611,7 +629,7 @@ let verify_first_frame ~(expect : string) ~(binding : string) (env : Model.envel
     req (Model.text_field proof "role" = Some "responder" && Model.bytes_field proof "binding" = Some binding)
       "the proof's role or binding"
   in
-  let* () = req (proof_names_its_session proof ~declared:hello) "the proof's channel or declarations (K-1/K-2)" in
+  let* () = req (proof_names_its_session proof ~channel ~declared:hello) "the proof's channel or declarations (K-1/K-2)" in
   let* () =
     req
       (match Model.bytes_field peer "public_key" with
@@ -638,7 +656,7 @@ let verify_first_frame ~(expect : string) ~(binding : string) (env : Model.envel
    authenticate entity; `included` its system/peer, its session-proof (role
    "initiator", binding h) and the signature, plus [grant]'s carried entities. *)
 (* F108: [request_id] defaults to the one random allocator, never a constant. *)
-let authenticate_envelope ~(identity : Identity.t) ~(binding : string) ?(request_id = random_request_id ())
+let authenticate_envelope ?(channel = "ecs") ~(identity : Identity.t) ~(binding : string) ?(request_id = random_request_id ())
     ?(grant : (Model.entity * (string * Model.entity) list) option) () : Model.envelope =
   let auth =
     Model.make ~typ:"system/protocol/connect/authenticate"
@@ -664,7 +682,7 @@ let authenticate_envelope ~(identity : Identity.t) ~(binding : string) ?(request
   let included =
     List.fold_left
       (fun acc (k, e) -> if List.mem_assoc k acc then acc else acc @ [ (k, e) ])
-      [] (proof_bundle identity ~role:"initiator" ~binding ~declared:auth @ carried)
+      [] (proof_bundle identity ~channel ~role:"initiator" ~binding ~declared:auth @ carried)
   in
   { Model.root = exec; included }
 
@@ -721,7 +739,7 @@ let authenticate (t : t) (conn : conn) (exec : Model.entity) ~(included : (strin
           when Model.text_field proof "role" = Some "initiator"
                && Model.text_field proof "peer_id" = Some claimed_peer
                && Model.bytes_field proof "binding" = Some conn.binding
-               && proof_names_its_session proof ~declared:auth ->
+               && proof_names_its_session proof ~channel:conn.channel ~declared:auth ->
             (* step 2: a signature over the proof by the identity built from
                {public_key, key_type}, verifying against public_key. *)
             if not (proof_signed ~target:proof.Model.hash ~signer:remote_peer.Model.hash ~public_key included) then
@@ -806,10 +824,15 @@ let record_connection (t : t) (conn : conn) ~(session : string) ~(address : stri
                      (Cbor.Text "status", Cbor.Text status);
                      (Cbor.Text "established_at", Cbor.Uint established_at);
                      (Cbor.Text "parameters",
+                      (* §3.13 (0.8.3.27): `channel` is required on every record of a
+                         session; `suite` is the binding's own suite or cipher suite (none
+                         for plain). Until the post-merge review this record carried no
+                         `channel` and always wrote the ecs suite. *)
                       Cbor.Map
-                        [ (Cbor.Text "protocol_version", Cbor.Text protocol_version);
-                          (Cbor.Text "hash_format", Cbor.Text floor_format);
-                          (Cbor.Text "suite", Cbor.Text Session.suite) ]) ])
+                        ([ (Cbor.Text "protocol_version", Cbor.Text protocol_version);
+                           (Cbor.Text "hash_format", Cbor.Text floor_format);
+                           (Cbor.Text "channel", Cbor.Text conn.channel) ]
+                        @ match conn.suite with Some s -> [ (Cbor.Text "suite", Cbor.Text s) ] | None -> [])) ])
             in
             Store.bind t.store ~path e
           end)
@@ -866,9 +889,10 @@ let caller_path_allowed (t : t) ?(included = []) ~(caller_cap : Model.entity opt
     ~(operation : string) (path : string) : bool =
   match caller_cap with
   | None -> true
-  (* B-2: an own no-scope handler's serve bound is EMPTY -- it admits nothing. Its
-     absent grant is never read as "no ceiling". *)
-  | Some _ when own_no_scope t pattern -> false
+  (* B-2 / §6.8 item 1 (0.8.3.27): an own handler with no grant serves up to its max_scope
+     when declared (the tree), and otherwise its serve bound admits NOTHING. Its absent
+     grant is never read as "no ceiling". *)
+  | Some _ when own_no_scope t pattern && max_scope_for (strip_local t pattern) = None -> false
   | Some cap -> (
       match Capability.serve_bound ~local_peer:t.local_peer ~store:t.store pattern,
             Capability.granter_frame ~local_peer:t.local_peer ~resolve_fn:(Capability.resolve included t.store) cap with
@@ -2115,12 +2139,28 @@ let dispatch_outbound_handler (t : t) (conn : conn) (exec : Model.entity)
                 | `Closed -> err 503 "connection_broken" ~message:"the reentry connection closed before the response"
                 (* §6.11(c) expiry surfaces as recv_timeout (§7a.1b). *)
                 | `Timeout -> err 503 "recv_timeout" ~message:"outbound reentry exceeded deadline_ms"
-                | `Reply env ->
+                | `Reply env -> (
+                    (* §6.12 protocol_error (502): a response ACCEPTED by §3.3's tests and
+                       malformed -- a required §3.3 member absent or mistyped, or an error
+                       status whose result carries no text `code`. Post-merge review
+                       (2026-10-16): until then such a response was passed through. *)
+                    let malformed =
+                      match Model.uint_field env.Model.root "status", Model.field env.Model.root "result",
+                            Model.text_field env.Model.root "request_id" with
+                      | Some st, Some r, Some _ ->
+                          st >= 400L
+                          && (match Model.of_cbor r with
+                              | e -> Model.text_field e "code" = None
+                              | exception _ -> true)
+                      | _ -> true
+                    in
+                    if malformed then err 502 "protocol_error" ~message:"the reentry response is malformed (section 6.12)"
+                    else
                     let status = Option.value ~default:0L (Model.uint_field env.Model.root "status") in
                     let result_cbor = Option.value ~default:(Cbor.Map []) (Model.field env.Model.root "result") in
                     ok
                       (Model.make ~typ:"primitive/any"
-                         (Cbor.Map [ (Cbor.Text "status", Cbor.Uint status); (Cbor.Text "result", result_cbor) ]))))
+                         (Cbor.Map [ (Cbor.Text "status", Cbor.Uint status); (Cbor.Text "result", result_cbor) ])))))
 
 (* ── dispatch chain (§6.5) ────────────────────────────────────────────────── *)
 
@@ -2144,14 +2184,25 @@ let once_set (exec : Model.entity) : bool = Model.field exec "once" = Some (Cbor
    it breaks, as before. (Until K-29-1 an integer `operation` reached verify_request
    and answered 401 -- go's oracle at 8dab8b9,
    session_preadmission_refusal_names_only_an_established_envelope.) *)
+(* §5.2's member-types step (0.8.3.27) covers EVERY member §3.2 declares, "`uri`,
+   `operation`, `audience` and `deliver_to` included". Shallow: the CBOR major type of
+   each declared type -- text (primitive/string, path, peer-id), bytes (system/hash),
+   uint, bool, and a map for the structured members (resource-target, core/entity,
+   system/bounds, system/delivery-spec); what is inside a structured member is judged
+   where it is used. A field §3.2 does not declare is open (§2.10) and never judged here.
+   Post-merge review (2026-10-16): until then this typed `deliver_token` (a SUBSCRIPTION
+   field, not an EXECUTE's -- F126's note) and did not type `deliver_to`, `resource`,
+   `bounds` or `params`. *)
 let execute_mistyped (exec : Model.entity) : bool =
   let present_not ok k = match Model.field exec k with None -> false | Some v -> not (ok v) in
   let is_text = function Cbor.Text _ -> true | _ -> false
   and is_bytes = function Cbor.Bytes _ -> true | _ -> false
   and is_uint = function Cbor.Uint _ -> true | _ -> false
-  and is_bool = function Cbor.Bool _ -> true | _ -> false in
+  and is_bool = function Cbor.Bool _ -> true | _ -> false
+  and is_map = function Cbor.Map _ -> true | _ -> false in
   List.exists (present_not is_text) [ "request_id"; "uri"; "operation"; "audience" ]
-  || List.exists (present_not is_bytes) [ "author"; "capability"; "deliver_token" ]
+  || List.exists (present_not is_bytes) [ "author"; "capability" ]
+  || List.exists (present_not is_map) [ "resource"; "params"; "bounds"; "deliver_to" ]
   || present_not is_uint "expires_at"
   || present_not is_bool "once"
 
@@ -2161,6 +2212,33 @@ let authored_by_session_peer (conn : conn) (exec : Model.entity) : bool =
   match Model.field exec "author", remote_hash conn with
   | Some (Cbor.Bytes a), Some r -> String.equal a r
   | _ -> false
+
+(* Operation-existence (§6.5, §3.3's 501 row) for the handler at [pattern], judged
+   WITHOUT running it: the `once` step comes after it (§5.2), so it must be decidable
+   before the body. The sets are the operation arms of each built-in handler above
+   ([tree_handler], [capability_handler], [handlers_handler]; [types_handler] implements
+   none); echo and dispatch-outbound serve any operation name; a registered handler
+   implements its operations only if it has a runnable body ([entity_native_dispatch]).
+   A new arm in a handler must be added here too: test/m1_fold.ml's O rows drive one
+   implemented and one unimplemented operation per built-in. *)
+let operation_implemented (t : t) (pattern : string) (exec : Model.entity) : bool =
+  let op = Option.value ~default:"" (Model.text_field exec "operation") in
+  match strip_local t pattern with
+  | "system/tree" -> List.mem op [ "get"; "put" ]
+  | "system/capability" -> List.mem op [ "request"; "delegate"; "revoke"; "configure" ]
+  | "system/handler" -> List.mem op [ "register"; "unregister" ]
+  | "system/type" -> false
+  | "system/validate/echo" | "system/validate/dispatch-outbound" -> true
+  | _ -> (
+      match Store.get_at t.store ~path:pattern with
+      | None -> false
+      | Some he -> (
+          match Model.text_field he "expression_path" with
+          | None -> false
+          | Some ep -> (
+              match Store.get_at t.store ~path:(Capability.canonicalize ~local_peer:t.local_peer ep) with
+              | Some expr -> String.equal expr.Model.typ "compute/literal"
+              | None -> false)))
 
 (* [dispatch] runs the §6.5 dispatch chain. The [option] is kept for the caller's
    write decision and is now always [Some]: every inbound root reaching here is
@@ -2219,6 +2297,12 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
           err 400 "invalid_request" ~message:"once on an EXECUTE with no author"
         else if once_set exec && Model.field exec "expires_at" = None then
           err 400 "invalid_request" ~message:"once with no expires_at"
+        (* An authored `once` on the connect path (no real caller sends one): the `once`
+           step after operation-existence, as on every other path. *)
+        else if once_set exec then
+          (match Model.text_field exec "operation" with
+           | Some ("authenticate" | "renew") -> err 501 "once_unsupported" ~message:"this peer does not offer once"
+           | _ -> err 501 "unsupported_operation" ~message:"connect: operation not implemented")
         else connect_handler t conn exec ~included:env.included
       end
       else begin
@@ -2285,31 +2369,37 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            reach [dispatch]. PLANT R8p (drop this arm) -> the R8 rows. *)
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
-        (* Carried-request DRAFT 7 §3, §5.2's order: STRUCTURE, before the signature
-           (F110). It needs no signature to judge:
+        (* §5.2's order (0.8.3.27): STRUCTURE, before the signature. It needs no
+           signature to judge:
              - a member present with another type: judged at the top of this function,
                ahead of the address gate (AL-6);
-             - `once` with no `author` (it has no key, O-7) or no `expires_at` (§4.2b 1);
-             - an UNPROTECTED request with no `expires_at` (§4.2a replaced). On `ecs`,
-               the only binding this peer runs, unprotected = `author` is not the
-               session's peer: a CARRIED request.
+             - `once` with no `author` (it has no key) or no `expires_at` (§4.2b item 1);
+             - an UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request
+               (`author` is not the session's peer), and ANY authored request on a
+               session whose binding is not secure (plain). The receiver knows its own
+               binding, so this needs no field.
            This peer does not offer `once`, so it declares no `once_max_ms` and there is
            no longest-lifetime arm. (Placed AFTER the not-established 401 above: before
            the handshake there is no session peer to read `unprotected` against, and
-           §4.2's pre-authorization rule refuses every non-connect EXECUTE.) *)
+           §4.2's pre-authorization rule refuses every non-connect EXECUTE.)
+           PLANT P-PL: drop the [not conn.secure] arm -> "plain: own request, no
+           expires_at" rows red. *)
         else if once_set exec && Model.field exec "author" = None then
           err 400 "invalid_request" ~message:"once on an EXECUTE with no author"
         else if once_set exec && Model.field exec "expires_at" = None then
           err 400 "invalid_request" ~message:"once with no expires_at"
-        else if Model.field exec "author" <> None && not (authored_by_session_peer conn exec)
+        else if Model.field exec "author" <> None
+                && ((not conn.secure) || not (authored_by_session_peer conn exec))
                 && Model.field exec "expires_at" = None then
-          err 400 "invalid_request" ~message:"an unprotected (carried) request carries expires_at"
+          err 400 "invalid_request" ~message:"an unprotected request (carried, or on a binding that is not secure) carries expires_at"
         (* A non-connect EXECUTE with NO `author` is 401 authentication_failed: §5.2's
            signature step is what an absent author fails (close-out B C-14). The
            connect path never reaches here.
 
-           DELETED (carried-request DRAFT 7, §4.2a replaced): 0.8.3.26's 401
-           not_session_author. An authored EXECUTE on a session is verified on its own
+           DELETED: 0.8.3.26's 401 not_session_author, RETIRED at the fold (core §4.7
+           "Retired (0.8.3.27): not_session_author"; MUST NOT be emitted; an EXECUTE with
+           no author outside the connect path is the 401 above, at the signature step,
+           §5.2a). An authored EXECUTE on a session is verified on its own
            author, capability, audience and signature, whoever sent it, and a CARRIED
            one runs under its OWN `capability` and nothing else: the caller's capability
            below is the request's `capability` resolved in its own `included`, and
@@ -2411,11 +2501,19 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                           in
                           match own_grant with
                           | Error refusal -> refusal
-                          (* §5.2's order, the `once` step LAST, after every refusal that
-                             could stop the handler (§4.2b item 2): this peer does not offer
-                             `once`, so it refuses it -- never runs it as if absent. After
-                             check_permission and the handler grant, so every 501 follows
-                             check_permission (0.8.3.26 §3.3). *)
+                          (* §5.2's order (0.8.3.27): operation-existence, the last refusal
+                             §6.5 makes before the handler runs, THEN the `once` step, last
+                             of all (§4.2b item 3): a `once` request naming an operation the
+                             handler does not implement is 501 unsupported_operation and is
+                             not recorded. This peer does not offer `once` (§4.2b item 2), so
+                             its `once` step is one refusal arm and records nothing; what
+                             the placement decides here is the CODE. Until the fold the
+                             `once` refusal ran before the handler's own operation test, so
+                             once + an unimplemented operation answered once_unsupported.
+                             PLANT P-ON: drop the operation test -> "once + an unimplemented
+                             operation" rows red. *)
+                          | Ok _ when once_set exec && not (operation_implemented t pattern exec) ->
+                              err 501 "unsupported_operation" ~message:"operation not implemented"
                           | Ok _ when once_set exec -> err 501 "once_unsupported" ~message:"this peer does not offer once"
                           | Ok own_grant ->
                           match strip_local t pattern with

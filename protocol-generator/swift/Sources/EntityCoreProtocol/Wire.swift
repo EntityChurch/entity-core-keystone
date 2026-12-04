@@ -262,23 +262,37 @@ public enum Wire {
         return (try? CBOR.encode(arr)) ?? []
     }
 
-    /// Carried-request §3 / §3a (F110, F114, F117): an EXECUTE root whose fields do not type
-    /// — a member this peer reads, present with another type. Structure is the order's first
-    /// step after the address gate; such an envelope has passed the receive boundary, so its
-    /// refusal (400 `invalid_request`) NAMES it. An ABSENT member is not judged here: dispatch
-    /// refuses what its absence breaks.
+    /// §5.2's first step, MEMBER TYPES (0.8.3.27; F126): a member of the EXECUTE's `data`
+    /// (§3.2) present without its declared type, `uri`, `operation`, `audience` and `deliver_to`
+    /// included. After `503 session_closing` and before the address gate; the envelope has
+    /// passed the receive boundary, so its refusal (400 `invalid_request`) NAMES it. An ABSENT
+    /// member is not judged here: dispatch refuses what its absence breaks. Members §3.2 does
+    /// not declare are open content (§2.10) and never judged — there is no `deliver_token` on
+    /// an EXECUTE; that field is SUBSCRIPTION's. BEFORE (DRAFT 7): `deliver_token` was typed
+    /// here as bytes and `deliver_to` not at all.
     public static func executeMistyped(_ root: Entity) -> Bool {
         guard root.type == executeType else { return false }
         let d = root.data
         guard case .map = d else { return true }
+        // primitive/string, system/tree/path, system/peer-id: text.
         for k in ["request_id", "uri", "operation", "audience"] {
             if let v = d.mapValue(k), v.textValue == nil { return true }
         }
-        for k in ["author", "capability", "deliver_token"] {
+        // system/hash: a byte string.
+        for k in ["author", "capability"] {
             if let v = d.mapValue(k), v.bytesValue == nil { return true }
+        }
+        // Struct-typed members (core/entity, resource-target, bounds, delivery-spec): a map.
+        for k in ["params", "resource", "bounds", "deliver_to"] {
+            if let v = d.mapValue(k), !isMap(v) { return true }
         }
         if let v = d.mapValue("expires_at"), v.uintValue == nil { return true }
         if let v = d.mapValue("once"), Capability.boolValue(v) == nil { return true }
+        return false
+    }
+
+    private static func isMap(_ v: CBORValue) -> Bool {
+        if case .map = v { return true }
         return false
     }
 
@@ -334,18 +348,6 @@ public enum Wire {
                   let signer = s.data.bytesAt("signer"), signer.elementsEqual(signerHash),
                   let sb = s.data.bytesAt("signature") else { return false }
             return Signing.verify(publicKey: publicKey, message: rh, signature: sb)
-        }
-    }
-
-    /// Does `env` carry ANY `system/signature` over its root (by anyone)? Emit-first's
-    /// discriminator (F113): a response carrying a root signature or `request` is held to §3a
-    /// in full; one carrying neither is a seat that has not built §3a. A signature in
-    /// `included` over something else (an `authenticate` grant's token) is not a signature
-    /// over the response.
-    public static func carriesRootSignature(_ env: Envelope) -> Bool {
-        guard let rh = env.root.contentHash else { return false }
-        return env.included.values.contains { s in
-            s.type == "system/signature" && (s.data.bytesAt("target")?.elementsEqual(rh) ?? false)
         }
     }
 

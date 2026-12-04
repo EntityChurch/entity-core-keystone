@@ -40,19 +40,27 @@ import EntityCore.Codec.Error (CodecError (..))
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model
 
--- | Carried-request DRAFT 4 §3 / §3a (F110, F114, F117): an EXECUTE root that
--- decoded as an entity but whose fields do not type as an EXECUTE — a member the
--- type declares, present with another type. Structure is the order's first step
--- after the address gate (400, before the signature's 401). Such an envelope has
--- passed the receive boundary (every hash binds, the wrapper is closed), so its
--- signed 400 names it as @request@ (carried-request DRAFT 6/7 §3a, 'envelopeName')
--- and carries its @request_id@. An ABSENT member is not judged here; dispatch
--- refuses what its absence breaks, as before.
+-- | §5.2's MEMBER-TYPES step (0.8.3.27, F126): an EXECUTE root that decoded as an
+-- entity but a member of whose @data@ does not have the type §3.2 declares for it —
+-- @uri@, @operation@, @audience@ and @deliver_to@ included. It is the first step of
+-- the order: after the receive boundary and @503 session_closing@, before the
+-- address gate, because "the address gate cannot gate a @uri@ that is not text".
+-- Such an envelope has passed the receive boundary (every hash binds, the wrapper
+-- is closed), so its signed @400 invalid_request@ names it as @request@ (§3.3) and
+-- carries its @request_id@. An ABSENT member is not judged here; the step that
+-- needs it refuses its absence. A member §3.2 does not declare is not judged at all
+-- (open types, §2.10: there is no @deliver_token@ on an EXECUTE — that is
+-- SUBSCRIPTION's; this peer judged it as bytes until the fold).
+--
+-- The struct-typed members (@params@ a @core/entity@, @resource@, @bounds@,
+-- @deliver_to@) are judged as maps here; what is inside them is the step that reads
+-- them (the resource-target scope, the handler's params).
 executeMistyped :: Entity -> Bool
 executeMistyped e =
   entType e == "system/protocol/execute"
     && ( any (not . present isText) ["request_id", "uri", "operation", "audience"]
-           || any (not . present isBytes) ["author", "capability", "deliver_token"]
+           || any (not . present isBytes) ["author", "capability"]
+           || any (not . present isMap) ["params", "resource", "bounds", "deliver_to"]
            || not (present isUInt "expires_at")
            || not (present isBool "once")
        )
@@ -62,6 +70,7 @@ executeMistyped e =
     isBytes v = case v of VBytes _ -> True; _ -> False
     isUInt v = case v of VUInt _ -> True; _ -> False
     isBool v = case v of VBool _ -> True; _ -> False
+    isMap v = case v of VMap _ -> True; _ -> False
 
 -- | §1.6 SHOULD bound — 16 MiB.
 maxFrame :: Int

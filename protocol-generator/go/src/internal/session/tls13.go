@@ -17,8 +17,8 @@ import (
 	"time"
 )
 
-// The `tls13` channel binding (SPIKE; proposal DRAFT 1 §4.2, fixed by the spike file
-// §2–§3): TLS 1.3 only, X25519MLKEM768 only, no early data, no resumption, ALPN
+// The `tls13` channel binding (ENTITY-CHANNEL-TLS13 1.0 §2–§4; registered by core
+// §4.0a, 0.8.3.27): TLS 1.3 only, X25519MLKEM768 only, no early data, no resumption, ALPN
 // "entity-core/1" required, a fresh self-signed server certificate that is never an
 // input to identity, no client certificate, and the RFC 9266 exporter as the binding
 // value. Inside TLS the application data carries the SAME transport messages `ecs`
@@ -43,7 +43,7 @@ const (
 var ErrNotHybrid = errors.New("session: tls13 group is not X25519MLKEM768")
 
 // NewTLS13Certificate is a fresh self-signed ECDSA P-256 certificate (any subject).
-// Nobody verifies it: identity is layer A's (proposal §4.2).
+// Nobody verifies it: "The certificate is never read for identity" (ENTITY-CHANNEL-TLS13 §2).
 func NewTLS13Certificate() (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

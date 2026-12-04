@@ -134,7 +134,7 @@ func TestK1ResponderRefusesAChannelMismatch(t *testing.T) {
 		for _, row := range []struct {
 			proofChannel string
 			status       uint64
-		}{{ch, 200}, {otherChannel(ch), 401}, {"", 200}} { // absence: accepted on a secure binding until the fold (FoldTrigger)
+		}{{ch, 200}, {otherChannel(ch), 401}, {"", 401}} { // absence fails on every binding (§4.6 step 1, core 0.8.3.27; 200 under FoldTrigger OFF)
 			w := rawSessionOn(t, ch, ln.Addr().String(), p.LocalPeer())
 			auth := authEntity(authFields(me))
 			exec := MakeExecute("auth", "system/protocol/connect", "authenticate", auth)
@@ -170,7 +170,7 @@ func TestK1InitiatorRefusesAChannelMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ch := range bothChannels {
-		for _, bad := range []string{otherChannel(ch)} { // absence is TestFoldTriggerProof
+		for _, bad := range []string{otherChannel(ch)} { // absence is TestFoldProofFieldsOnEveryBinding
 			p, err := NewPeer(fixedSeed(0x66))
 			if err != nil {
 				t.Fatal(err)

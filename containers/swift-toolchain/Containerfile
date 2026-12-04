@@ -50,7 +50,24 @@ FROM registry.fedoraproject.org/fedora@sha256:6e1245e9a4a72ec879b9d681ebb464a6e9
 # Swift's Linux Foundation links libcurl/libxml2/libuuid; the toolchain's own
 # clang/lld drive linking but need the C/C++ runtime + binutils present; sqlite is
 # used by SwiftPM. gnupg2 verifies the tarball signature; tar/gzip unpack it.
-RUN dnf install -y \
+#
+# OPENSSL 3.5.8, PINNED FROM KOJI (2026-10-16) — the `tls13` channel binding
+# (ENTITY-CHANNEL-TLS13.md) links the system libssl through a C module (Sources/CTLS13).
+# swift-crypto vendors BoringSSL's libcrypto only — no libssl, so no TLS — and
+# swift-nio-ssl is not in the offline dependency set, so the system OpenSSL is the
+# stack. 3.5 is the first OpenSSL line with X25519MLKEM768 in its default provider,
+# SSL_get0_group_name for the post-handshake group check, and RFC 9266's exporter via
+# SSL_export_keying_material. openssl-devel was already arriving UNPINNED (libcurl-devel
+# pulls it); now it is the exact NVR the binding was built and proven on. Closure: both
+# requires `openssl-libs(x86-64) = 1:3.5.8-1.fc43`, nothing else version-locked.
+# SHA-256s recorded at fetch time from kojipkgs (Koji's raw archive is unsigned).
+COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
+RUN chmod +x /usr/local/bin/koji-fetch.sh \
+    && koji-fetch.sh openssl 3.5.8 1.fc43 \
+        openssl-libs:14be0ce872e1508a65306764a085b1ae5fb5518b2a2b77fc2b1781a75475523e \
+        openssl-devel:b11e5459547160e11aa25681af9a921deb878384b0c36eff254155779e7317dd \
+    && dnf install -y \
+        /tmp/rpms/*.rpm \
         curl ca-certificates gnupg2 tar gzip \
         git findutils which \
         glibc-langpack-en \
@@ -61,7 +78,9 @@ RUN dnf install -y \
         zlib-devel \
         gcc gcc-c++ binutils \
         python3 \
-    && dnf clean all
+    && rm -rf /tmp/rpms \
+    && dnf clean all \
+    && rpm -q openssl-libs-3.5.8-1.fc43 openssl-devel-3.5.8-1.fc43
 
 # ── Pinned Swift release ─────────────────────────────────────────────────────
 # 6.2-RELEASE, x86_64, fedora39 build. Pin exact version, sha256, and verify the
@@ -81,7 +100,14 @@ ARG SWIFT_SHA256="4bcec3ee16406e0a764a158595572d857ed0ca0143d4ac3ce7f874d1a55345
 # nothing asserting what it was. `tools/containers-gate.py` scored it as verified because
 # its unit is the LOGICAL LINE and this RUN also contains `sha256sum -c` and
 # `gpg --verify` — so one verified download launders every other download beside it.
-ARG SWIFT_KEYS_SHA256="07c0c26f4a96a2eafbeebcfbd1c128a1c4dcf840f9e71f0886ff291921f4ad8f"
+# ⛔ RE-PINNED 2026-10-16: the cold build failed closed here — upstream re-published the
+# keyring (now 23,666 B, 14 key blocks over 9 distinct fingerprints, served as plain ASCII
+# rather than gzip; the extra blocks are re-exports of keys already present, the 5.x/6.x
+# release keys and Automatic Signing Key #4). The OLD pin was 07c0c26f…f4ad8f (21,975 B,
+# 10 keys); the old file is not recoverable here, so "superset" is NOT proven. What still
+# binds the toolchain is unchanged: SWIFT_SHA256 above pins the tarball itself, and the
+# signature must still verify under a key in this file.
+ARG SWIFT_KEYS_SHA256="67abcc2cff49a9dd4536b12bc4a7c2b82c434ddaa42b90516c9734f4dd5481af"
 
 RUN set -eux; \
     base="https://download.swift.org/swift-6.2-release/${SWIFT_PLATFORM}/${SWIFT_TAG}"; \

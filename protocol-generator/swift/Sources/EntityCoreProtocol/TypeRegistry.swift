@@ -193,7 +193,11 @@ public enum TypeRegistry {
         TypeDef(name: "system/protocol/connect/session-proof", fields: [
             ("role", ref("primitive/string")),
             ("peer_id", ref("system/peer-id")),
-            // K-1, K-2 (core channel proposal §3): optional while absence is tolerated (A-79).
+            // §3.8 (0.8.3.27) declares `channel` and `declarations` WITHOUT `optional: true`, and
+            // every verifier here refuses a proof lacking either (§4.6 step 1, §4.7). The SERVED
+            // render stays the pinned oracle render (optional) until go's G-H cut renders the
+            // folded §3.8 — a served type is the oracle's shape (AGENTS.md), and re-pinning it
+            // ahead of that render would only move a census WARN. K-30 review item R-3.
             ("channel", opt(ref("primitive/string"))),
             ("declarations", opt(ref("system/hash"))),
             ("binding", ref("primitive/bytes")),

@@ -64,6 +64,22 @@ RUN dnf install -y \
         python3 \
     && dnf clean all
 
+# ── OpenSSL 3.5 headers for the `tls13` channel binding (ENTITY-CHANNEL-TLS13.md) ─────
+# The peer's TLS 1.3 stack is the system OpenSSL, reached through ffi/ec_tls_shim.c: the
+# hybrid group X25519MLKEM768 needs OpenSSL >= 3.5, which is what Fedora 43 ships. Pinned
+# from Koji with its version-locked closure (openssl-devel requires
+# `openssl-libs(x86-64) = 1:3.5.7-2.fc43`), so the headers and the library they describe
+# are one build; sha256 recorded at fetch time (2026-10-16).
+COPY containers/koji-fetch.sh /usr/local/bin/koji-fetch.sh
+RUN chmod +x /usr/local/bin/koji-fetch.sh \
+    && koji-fetch.sh openssl 3.5.7 2.fc43 \
+        openssl-devel:083c53c466b91514ec0300a5a6f1e7f477a5a412f011136f84dfc41c849ebd70 \
+        openssl-libs:c242a93862aa74da99f41a26af044114acf78af38fe4a95270674cd9ddb0f0ce \
+    && dnf install -y /tmp/rpms/*.rpm \
+    && rm -rf /tmp/rpms \
+    && dnf clean all \
+    && rpm -q openssl-devel openssl-libs
+
 # ── Pinned elan install (S11: exact release asset + sha256, fail-closed) ────────
 ARG ELAN_VERSION=v4.2.3
 ARG ELAN_SHA256=df0b2b3a439961ffcbb3985214365ffe40f49bc871df04dff268c7d8e21ca8b2

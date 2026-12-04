@@ -108,6 +108,14 @@ func opSpecCbor(in, out string) cbor.Value {
 // a bootstrap grant.
 func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 	local := p.localPeer
+	if p.handlerOps == nil {
+		p.handlerOps = map[string]map[string]bool{}
+	}
+	ops := map[string]bool{}
+	for _, o := range spec.ops {
+		ops[o.op] = true
+	}
+	p.handlerOps[spec.pattern] = ops
 	opPairs := make([]cbor.Pair, len(spec.ops))
 	for i, o := range spec.ops {
 		opPairs[i] = cbor.Pair{Key: cbor.Text(o.op), Val: opSpecCbor(o.inputType, o.outputType)}

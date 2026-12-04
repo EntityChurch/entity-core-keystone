@@ -1,13 +1,14 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Transport (L4) — TCP, the §4.0 session over it, and the per-session serve loop
+-- | Transport (L4) — TCP, the channel (§4.0) and its bindings (§4.0a) over it, and the per-session serve loop
 -- on GHC green threads ('forkIO') + STM (§1.6 framing, §4.8 inbound concurrency,
 -- §6.11 reentry).
 --
--- Every connection is the session (core 0.8.3.26 §4.0). Spike/plain (channel
--- DRAFT 3 §4.4): a @plain@ listener (@-channel plain@, the operator's opt-in) and a
--- @plain://@ dialer carry the same session with no channel protection. The §1.6 frame stream travels in the
+-- Every connection runs over a registered channel binding named by its address
+-- (core §4.0a; 0.8.3.27): @ecs@ (ENTITY-CHANNEL-ECS.md, the floor), @tls13@
+-- (ENTITY-CHANNEL-TLS13.md) or @plain@ (ENTITY-CHANNEL-PLAIN.md — a listener only
+-- by the operator's opt-in, @-channel plain@, and a @plain://@ dialer). The §1.6 frame stream travels in the
 -- session's @DATA@ messages; the reader reassembles frames across messages and a
 -- frame is written as consecutive messages under the one write lock, each
 -- encrypted and written in nonce order (§6.11 (a′)).
@@ -18,7 +19,7 @@
 -- (§4.1: the session is symmetric — either end sends EXECUTEs). An
 -- EXECUTE_RESPONSE is routed to the awaiting outbound caller by @request_id@
 -- through an STM-'TVar' pending map (§6.11 (b)); one that answers nothing
--- outstanding on this session is discarded (§4.2a). An admitted EXECUTE runs on its
+-- outstanding on this session is discarded and counted (§3.3). An admitted EXECUTE runs on its
 -- OWN green thread (§4.8), so a handler that originates an outbound EXECUTE and
 -- awaits its response does not block the reader.
 --
@@ -32,10 +33,10 @@
 -- outstanding requests fail @connection_broken@ (§6.12). The drain is cut off at
 -- 'drainDeadlineMs'.
 --
--- == Bindings (spike: post-0.8.3.26 proposal §4)
+-- == Bindings (core §4.0a and the three binding documents, 0.8.3.27)
 --
 -- Layer S (the transport messages, close) and layer A (the first frame,
--- @authenticate@) run unchanged over either binding. @ecs@ is §4.0's session over
+-- @authenticate@) run unchanged over every binding. @ecs@ is ENTITY-CHANNEL-ECS.md over
 -- TCP. @tls13@ is TLS 1.3 over TCP ('EntityCore.Tls13') with the same transport
 -- messages carried in the clear inside it; its binding is the exporter, and after
 -- both CLOSEs each end sends TLS close_notify. A dial names its binding by the
@@ -66,8 +67,6 @@ module EntityCore.Transport
   , Admission (..)
   , admission
   , socketStream
-  , legacyArm
-  , bareResponse
   ) where
 
 import Control.Concurrent (forkIO)
@@ -91,7 +90,6 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 
-import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model (Entity (..), Envelope (..), entityOfCbor, envelopeName, field, textField, uintField)
 import EntityCore.Peer
   ( ChannelKind (..)
@@ -104,8 +102,6 @@ import EntityCore.Peer
   , authDeadlineMs
   , dispatch
   , drainDeadlineMs
-  , enforcedWith
-  , foldTrigger
   , initiatorAuthenticate
   , isAuthenticate
   , internalErrorResponse
@@ -152,10 +148,10 @@ data ConnIO = ConnIO
   { ioPeer :: Peer
   , ioConn :: Conn
     -- ^ the session's state: its peer's identity is what a response is verified
-    -- under (§3a)
+    -- under (§3.3)
   , ioKind :: ChannelKind
     -- ^ the binding: on one that is not secure a received CLOSE proves only the
-    -- end of the direction (channel DRAFT 3 §3)
+    -- end of the direction (§4.0 Close (3), 0.8.3.27)
   , ioChan :: Channel
   , ioSock :: Socket
   , ioBye :: IO ()
@@ -163,14 +159,10 @@ data ConnIO = ConnIO
     -- close_notify; @ecs@: nothing)
   , ioPending :: TVar (Map ByteString (Text, TVar (Maybe Reply)))
     -- ^ keyed by the outstanding request's NAME ('envelopeName', carried-request
-    -- DRAFT 6/7 §3a: a response is accepted only by @request@, so two authors'
+    -- §3.3: a response is accepted only by @request@, so two authors'
     -- equal @request_id@s are told apart, and nothing matches by @request_id@
-    -- alone), with its @request_id@: K-29-1 AL-4, §3a "a caller routes a response
+    -- alone), with its @request_id@: K-29-1 AL-4, §3.3 "a caller routes a response
     -- by @request_id@ … and verifies @request@" — BOTH must equal
-  , ioPendingIds :: TVar (Map Text ByteString)
-    -- ^ request_id → name of each outstanding request: ONLY for the fold trigger's
-    -- legacy arm (a bare response from a seat without §3a, heard on a secure binding
-    -- until the fold; 'enforced')
   , ioEnded :: TVar Bool
     -- ^ the transport is gone
   , ioInflight :: TVar Int
@@ -180,13 +172,13 @@ data ConnIO = ConnIO
   , ioPeerClosed :: TVar Bool
     -- ^ the other end's CLOSE was received
   , ioDiscards :: TVar Int
-    -- ^ received responses DISCARDED (§3a's caller test, AL-4's routing, AL-3's
+    -- ^ received responses DISCARDED (§3.3's caller test, AL-4's routing, AL-3's
     -- receive boundary): each answered nothing and wrote nothing back
   }
 
 makeConnIO :: Peer -> Conn -> ChannelKind -> Channel -> Socket -> IO () -> IO ConnIO
 makeConnIO peer conn kind ch sock bye =
-  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False <*> newTVarIO 0
+  ConnIO peer conn kind ch sock bye <$> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO 0 <*> newTVarIO False <*> newTVarIO False <*> newTVarIO 0
 
 {-# NOINLINE dbgEnabled #-}
 dbgEnabled :: Bool
@@ -245,34 +237,29 @@ discardPlain ch = go
 
 -- ── §6.11 demux ──────────────────────────────────────────────────────────────
 
--- | Route an inbound EXECUTE_RESPONSE to its awaiting caller (§3a, spike): it is
--- accepted only if it is signed by the session's peer and its @request@ names a
--- request outstanding here. Anything else is DISCARDED and the request stays
--- outstanding until its deadline: a forged response must not end a wait it could
--- not answer.
+-- | Route an inbound EXECUTE_RESPONSE to its awaiting caller (§3.3, §6.11 (b);
+-- 0.8.3.27): it is accepted only if its wrapper is closed (the receive boundary,
+-- already passed), it carries a signature whose @target@ is ITS ROOT by the
+-- session's peer, and its @request@ names an envelope this caller sent and has not
+-- had answered, under the request_id it was routed by. Anything else — an unsigned
+-- response, one with no @request@, one whose only signature is a grant token's — is
+-- DISCARDED and counted, nothing is written back, and the request stays
+-- outstanding until its deadline (§6.12 @recv_timeout@): a forged response must not
+-- end a wait it could not answer. On every binding: until the fold a bare response
+-- was heard by its request_id over a secure binding (the switch 'foldTrigger', OFF;
+-- removed at 0.8.3.27).
 routeResponse :: ConnIO -> Envelope -> IO ()
 routeResponse cio env = do
   mremote <- readIORef (connRemote (ioConn cio))
-  legacy <-
-    if legacyArm foldTrigger (ioKind cio) env
-      then do
-        -- Emit first, enforce second ('foldTrigger'): a response with neither a
-        -- signature nor @request@, from a seat that has not built §3a, is heard by
-        -- its request_id on a secure binding until the fold. One carrying either is
-        -- held to both, below.
-        ids <- readTVarIO (ioPendingIds cio)
-        pure (textField (envRoot env) "request_id" >>= (`Map.lookup` ids))
-      else pure Nothing
-  verdict <- case (legacy, mremote) of
-    (Just h, _) -> pure (Right h)
-    (Nothing, Nothing) -> pure (Left "no authenticated session peer")
-    (Nothing, Just remote) -> responseAcceptable (remotePeerEntity remote) env
+  verdict <- case mremote of
+    Nothing -> pure (Left "no authenticated session peer")
+    Just remote -> responseAcceptable (remotePeerEntity remote) env
   let rid = textField (envRoot env) "request_id"
   case verdict of
-    -- §3a: only for an envelope this caller sent AND has not had answered — the
+    -- §3.3: only for an envelope this caller sent AND has not had answered — the
     -- first accepted answer fills the slot; a second naming it is discarded.
     -- K-29-1 AL-4: and only when the response's request_id is the outstanding
-    -- call's (§3a: "routes a response by request_id … and verifies request").
+    -- call's (§3.3: "routes a response by request_id … and verifies request").
     Right h -> do
       filled <- atomically $ do
         m <- readTVar (ioPending cio)
@@ -282,34 +269,17 @@ routeResponse cio env = do
           _ -> pure False
       unless filled (discardResponse cio "names no outstanding call with this request_id, or already answered")
     Left why ->
-      -- Carried-request DRAFT 6 §3a: a response with no @request@ ends nothing,
-      -- signed or not, refusal or not (the DRAFT 3/4 request_id-only match is
-      -- withdrawn: a request_id is bound to nothing the responder judged). It is
-      -- information only, and discarded.
+      -- §3.3: a response with no @request@ ends nothing, signed or not, refusal or
+      -- not ("no response is matched by request_id alone"). It is information only,
+      -- and discarded.
       discardResponse cio why
 
--- | Discard a received response and count it. Nothing is written back.
+-- | Discard a received response and count it (§3.3: "A caller SHOULD count the
+-- responses it discards"). Nothing is written back.
 discardResponse :: ConnIO -> String -> IO ()
 discardResponse cio why = do
   atomically (modifyTVar' (ioDiscards cio) (+ 1))
   dbg ("response discarded: " ++ why)
-
--- | The fold trigger's legacy arm: a bare response, on a binding where absence is
--- not enforced, is heard by its request_id (emit first, enforce second).
-legacyArm :: Bool -> ChannelKind -> Envelope -> Bool
-legacyArm trig k env = bareResponse env && not (enforcedWith trig k)
-
--- | Neither a @request@ nor any @system/signature@ over the root: what a seat that
--- has not built §3a writes.
-bareResponse :: Envelope -> Bool
-bareResponse env =
-  field (envRoot env) "request" == Nothing
-    && not
-      (any (\(_, e) -> entType e == "system/signature" && bytesFieldT e "target" == Just (entHash (envRoot env))) (envIncluded env))
-  where
-    bytesFieldT e k = case field e k of
-      Just (VBytes b) -> Just b
-      _ -> Nothing
 
 -- | Resolve every outstanding request with @r@ (the other end's CLOSE: not
 -- admitted; the transport's end: broken).
@@ -330,9 +300,7 @@ outboundWithin cio mdeadline request = do
       let requestHash = envelopeName request
       slot <- newTVarIO Nothing
       let rid = fromMaybe "" (textField (envRoot request) "request_id")
-      atomically $ do
-        modifyTVar' (ioPending cio) (Map.insert requestHash (rid, slot))
-        modifyTVar' (ioPendingIds cio) (Map.insert rid requestHash)
+      atomically $ modifyTVar' (ioPending cio) (Map.insert requestHash (rid, slot))
       sent <- writeEnvelope cio request
       result <-
         if not sent
@@ -353,9 +321,7 @@ outboundWithin cio mdeadline request = do
                   Nothing -> retry
                   Just t -> readTVar t >>= check >> pure OutTimedOut
             atomically (awaitReply `orElse` awaitExpiry)
-      atomically $ do
-        modifyTVar' (ioPending cio) (Map.delete requestHash)
-        modifyTVar' (ioPendingIds cio) (Map.update (\h -> if h == requestHash then Nothing else Just h) rid)
+      atomically $ modifyTVar' (ioPending cio) (Map.delete requestHash)
       pure result
 
 -- | The transport is gone: wake every waiter.
@@ -365,9 +331,9 @@ markEnded cio = atomically $ do
   resolveAll cio RBroken
 
 -- | §4.11: the coded EXECUTE_RESPONSE for a frame refused before admission. An
--- empty @request_id@ is the best-effort uncorrelated form. Signed (§3a). @mreq@ is
+-- empty @request_id@ is the best-effort uncorrelated form. Signed (§3.3). @mreq@ is
 -- the envelope's name when the envelope passed the receive boundary, and 'Nothing'
--- for every refusal at or before it (carried-request DRAFT 6/7 §3a: such a refusal
+-- for every refusal at or before it (§3.3, §4.11, 0.8.3.27: such a refusal
 -- names no @request@ and ends nothing; it may carry a request_id it read).
 refusePreAdmission :: ConnIO -> Maybe ByteString -> Text -> Int -> Text -> IO ()
 refusePreAdmission cio mreq requestId status code = do
@@ -479,7 +445,7 @@ data Admission = AdmitDiscard | AdmitRefuse Int Text | Admit
 -- | The admission decision, given this side's CLOSE sent and this side closing.
 -- After this side's CLOSE an EXECUTE is discarded; a closing side refuses it 503
 -- session_closing; then a root whose fields do not type as an EXECUTE is 400
--- invalid_request (carried-request §3 / §3a, F110; DRAFT 6/7: structure before the
+-- invalid_request (§5.2 member types / §3.3, F110; DRAFT 6/7: structure before the
 -- signature, named by its envelope). K-29-1 AL-6: the mistyped refusal is judged
 -- AFTER session_closing (it had been ahead of it) and BEFORE the address gate,
 -- which runs in dispatch.
@@ -527,10 +493,11 @@ data Serve = ServeEcs | ServeTls13 Tls.TlsOpts Tls.ServerCred | ServePlain
 -- | The binding a dial uses (and, for @tls13@, what its TLS end offers).
 data Binding = BindEcs | BindTls13 Tls.TlsOpts | BindPlain
 
--- | The responder's channel: §4.0's key exchange, or the TLS 1.3 server
--- handshake and its checks. The (g) byte bound covers what is read inside it
--- before establishment (for @tls13@, the frame stream; the TLS handshake itself
--- is bounded by the (f) deadline).
+-- | The responder's channel: the binding's exchange (@ENTITY-CHANNEL-ECS.md@ §2,
+-- @ENTITY-CHANNEL-PLAIN.md@ §2, or the TLS 1.3 server handshake and its checks,
+-- @ENTITY-CHANNEL-TLS13.md@ §2). The (g) byte bound counts every byte of the
+-- session's input from its first, the binding's own exchange included (§4.10 (g),
+-- 0.8.3.27) — for @tls13@ at the socket, under TLS ('Tls.tlsServerCounted').
 secureResponder :: Serve -> IORef Int -> Socket -> IO (Either String Secured)
 secureResponder serve budget sock = case serve of
   ServeEcs -> do
@@ -553,13 +520,13 @@ secureResponder serve budget sock = case serve of
       Right (Left e) -> pure (Left e)
       Left e -> pure (Left ("plain exception: " ++ show e))
   ServeTls13 o cred -> do
-    r <- try (Tls.tlsServer o cred sock) :: IO (Either SomeException (Either String (Tls.Context, ByteString)))
+    r <- try (Tls.tlsServerCounted o cred budget sock) :: IO (Either SomeException (Either String (Tls.Context, ByteString)))
     secureTls r
   where
     secureTls r = case r of
       Right (Right (ctx, h)) -> do
-        st <- limitStream budget <$> Tls.tlsStream ctx
-        ch <- newClearChannel st
+        -- counted at the socket already, under TLS
+        ch <- newClearChannel =<< Tls.tlsStream ctx
         pure (Right (Secured ch ChanTls13 h (Tls.tlsBye ctx)))
       Right (Left e) -> pure (Left e)
       Left e -> pure (Left ("tls exception: " ++ show e))
@@ -647,13 +614,19 @@ serveConnectionOn serve peer sock = do
           Right env
             | isAuthenticate peer (envRoot env) && executeMistyped (envRoot env) -> do
                 -- authenticate's place, its fields mistyped: refused before
-                -- admission, named by its envelope (DRAFT 6/7 §3a), then drain and close
+                -- admission, named by its envelope (§3.3), then drain and close
                 refusePreAdmission cio (Just (envelopeName env)) (fromMaybe "" (textField (envRoot env) "request_id")) 400 "invalid_request"
                 pure (Just (conn, cio, False))
             | isAuthenticate peer (envRoot env) -> do
                 executeWith peer conn cio env
                 est <- readIORef (connEstablished conn)
                 pure (Just (conn, cio, est))
+            -- §3.3 (0.8.3.27): a response is never answered — in authenticate's
+            -- place it answers nothing outstanding, so it is discarded AND counted;
+            -- like any frame but authenticate here, the session ends with no frame.
+            | entType (envRoot env) == "system/protocol/execute/response" -> do
+                discardResponse cio "pre-establishment response: answers nothing outstanding"
+                pure Nothing
             | otherwise -> do
                 dbg ("pre-establishment frame is not authenticate: " ++ show (envRoot env))
                 pure Nothing -- §4.2: anything else, no frame
@@ -711,7 +684,7 @@ data Dialed = Dialed
   , dGrant :: Maybe (Entity, [(ByteString, Entity)])
     -- ^ the responder's grant: the authenticate response's @result@ and @included@
   , dAuthResponse :: Envelope
-    -- ^ the accepted authenticate response (§3a: signed, naming the request)
+    -- ^ the accepted authenticate response (§3.3: signed, naming the request)
   , dAuthRequest :: ByteString
     -- ^ the name ('envelopeName') of the authenticate envelope it answered
   , dHello :: Entity

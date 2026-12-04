@@ -8,7 +8,22 @@
 -- index-state below — every package in it uploaded >= 30 days before the resolve
 -- (index-state 2026-09-12, resolved 2026-10-13) — frozen by the freeze file.
 
+-- `tls` is a LOCAL package: Hackage tls 2.4.3 with the F104 patch
+-- (containers/ghc-toolchain/patches/tls-2.4.3-f104-exporter-hash-empty.patch),
+-- unpacked, digest-verified and patched by the ghc-toolchain image. Stock 2.4.3
+-- computes the RFC 9266 exporter wrong (RFC 8446 §7.5's Hash("") context), so a
+-- stock build is not a tls13 stack. Listing the tree here, not as an optional
+-- package, is deliberate: outside the image the project fails to resolve rather
+-- than build silently against stock tls. test/ExporterVectorSpec.hs pins it.
 packages: .
+          /opt/vendor/tls-2.4.3-f104
+
+-- tls is a dependency carried as source, not a package of ours: never its own
+-- test suite or benchmarks (their closure — async, hspec-discover, … — is not in
+-- the image, and `--enable-tests` would otherwise reach them).
+package tls
+  tests: False
+  benchmarks: False
 
 -- Pin the Hackage index; the EXACT closure is frozen by the `constraints` below +
 -- the committed cabal.project.freeze (the authoritative S11 lockfile).

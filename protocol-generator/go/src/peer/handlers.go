@@ -210,8 +210,9 @@ func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 // under its own session's keys (§4.6), so a session with no binding (an in-process
 // dispatch) has none.
 //
-// K-2: its `declarations` is the content hash of the `authenticate` params it arrived
-// with. A mismatch fails; an absence fails only where enforced() (proofNamesThis).
+// Its `declarations` is the content hash of the `authenticate` params it arrived with.
+// A mismatch fails, and so does an absence of either field, on every binding (§4.6
+// step 1, core 0.8.3.27; proofNamesThis).
 func initiatorProof(included Included, claimed, channel string, h, declarations []byte) (Entity, bool) {
 	if len(h) == 0 {
 		return Entity{}, false
@@ -1479,10 +1480,16 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		}
 		return errOutcome(503, "connection_broken", "the section 6.11 reentry connection closed before the response")
 	}
-	status, _ := env.Root.Uint("status")
+	// §6.12 (core 0.8.3.27): a response "received, accepted by §3.3's tests, and
+	// malformed" — a required field (§3.3: request_id, status, result) missing, or an
+	// error status with no `code` — is 502 protocol_error. One that FAILS §3.3's tests
+	// never reaches here: the transport discarded it and the deadline runs on.
+	// BEFORE (2026-10-16): a missing status read as 0 and a missing result as {}.
+	status, hasStatus := env.Root.Uint("status")
 	resultCbor, hasResult := env.Root.Field("result")
-	if !hasResult {
-		resultCbor = emptyMap()
+	_, hasID := env.Root.Text("request_id")
+	if !hasStatus || !hasResult || !hasID || (status >= 400 && !resultHasCode(resultCbor)) {
+		return errOutcome(502, "protocol_error", "the reentry response is malformed")
 	}
 	return okOutcome(mustEntity("primitive/any", cbor.NewMap(
 		cbor.Entry("status", cbor.Uint(status)),
@@ -1491,6 +1498,17 @@ func (h dispatchOutboundHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 }
 
 // ── small helpers ───────────────────────────────────────────────────────────
+
+// resultHasCode: an error response's `result` is a system/protocol/error entity
+// carrying a text `code` (§3.3).
+func resultHasCode(result cbor.Value) bool {
+	data, ok := MapField(result, "data")
+	if !ok {
+		return false
+	}
+	c, ok := MapField(data, "code")
+	return ok && c.Kind == cbor.KindText && c.Text != ""
+}
 
 func contains(ss []string, want string) bool {
 	for _, s := range ss {

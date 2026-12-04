@@ -5,7 +5,9 @@
    link is 403 capability_denied (§5.2 step 3).
    K-1 / K-2 (core channel proposal §3, DRAFT 3): the session proof names its binding
    (`channel`) and covers the declaration entity it is sent with (`declarations`). A
-   mismatch is a failed proof; an ABSENT field is still accepted (A-79 not ruled).
+   mismatch is a failed proof; since the fold (0.8.3.27 §4.6) so is an ABSENT field (until
+   then absence was accepted: A-79, emit first, enforce later).
+     P-K1 accept an absent field again                          -> "K-1/K-2 absence is refused" rows
 
    PLANTS (each must redden a named row):
      C10  drop the minted_under arm from Capability.chain_verdict -> "C-10 leaf", "C-10 ancestor"
@@ -82,7 +84,15 @@ let k12 ~check =
     (authenticate p who ~channel:"tls13" ~declarations:`Own ()) "401 authentication_failed";
   row ~check "K-2 responder refuses a proof covering other declarations"
     (authenticate p who ~channel:"ecs" ~declarations:`Other ()) "401 authentication_failed";
-  row ~check "K-1/K-2 absence is accepted (A-79 not ruled)" (authenticate p who ~declarations:`Absent ()) "200";
+  (* Until the fold: "K-1/K-2 absence is accepted (A-79 not ruled) -> 200". The fold
+     (§4.6, 0.8.3.27) refuses a proof without `channel` and `declarations`, on every
+     binding, so the row is re-pointed and split by field. *)
+  row ~check "K-1/K-2 absence is refused (the fold): no channel" (authenticate p who ~declarations:`Own ())
+    "401 authentication_failed";
+  row ~check "K-1/K-2 absence is refused (the fold): no declarations"
+    (authenticate p who ~channel:"ecs" ~declarations:`Absent ()) "401 authentication_failed";
+  row ~check "K-1/K-2 absence is refused (the fold): neither" (authenticate p who ~declarations:`Absent ())
+    "401 authentication_failed";
   let b = String.make 32 'k' in
   let v env = match Peer.verify_first_frame ~expect:who.Identity.peer_id ~binding:b env with Ok _ -> "ok" | Error _ -> "end" in
   row ~check "K-1/K-2 initiator ANTECEDENT: a first frame naming ecs and covering its hello"
@@ -91,8 +101,12 @@ let k12 ~check =
     (v (first_frame who ~binding:b ~channel:"tls13" ~declarations:`Own ())) "end";
   row ~check "K-2 initiator ends on a proof covering other declarations"
     (v (first_frame who ~binding:b ~channel:"ecs" ~declarations:`Other ())) "end";
-  row ~check "K-1/K-2 initiator accepts absence (A-79 not ruled)"
-    (v (first_frame who ~binding:b ~declarations:`Absent ())) "ok";
+  row ~check "K-1/K-2 initiator ends on absence (the fold): no channel"
+    (v (first_frame who ~binding:b ~declarations:`Own ())) "end";
+  row ~check "K-1/K-2 initiator ends on absence (the fold): no declarations"
+    (v (first_frame who ~binding:b ~channel:"ecs" ~declarations:`Absent ())) "end";
+  row ~check "K-1/K-2 initiator ends on absence (the fold): neither"
+    (v (first_frame who ~binding:b ~declarations:`Absent ())) "end";
   (* The peer's own authenticate envelope emits both, and its own responder accepts it. *)
   let env = Peer.authenticate_envelope ~identity:who ~binding:"x" () in
   check "K-1/K-2 the peer's own authenticate proof names ecs and covers its params"

@@ -173,6 +173,14 @@ type rhSeam struct {
 	gotD      time.Duration
 	usedPlain bool
 	expire    bool
+	reply     *Entity // the response root the seam returns; nil = a well-formed 200
+}
+
+func (s *rhSeam) answer() Envelope {
+	if s.reply != nil {
+		return NewEnvelope(*s.reply)
+	}
+	return NewEnvelope(MakeResponse("x", 200, mustEntity("primitive/any", emptyMap())))
 }
 
 func rhHandlerCall(t *testing.T, deadline *cbor.Value, seam *rhSeam) outcome {
@@ -198,14 +206,14 @@ func rhHandlerCall(t *testing.T, deadline *cbor.Value, seam *rhSeam) outcome {
 	c := &conn{
 		outbound: func(Envelope) (Envelope, bool) {
 			seam.usedPlain = true
-			return NewEnvelope(MakeResponse("x", 200, mustEntity("primitive/any", emptyMap()))), true
+			return seam.answer(), true
 		},
 		outboundWithin: func(_ Envelope, d time.Duration) (Envelope, bool, bool) {
 			seam.gotD = d
 			if seam.expire {
 				return Envelope{}, false, true
 			}
-			return NewEnvelope(MakeResponse("x", 200, mustEntity("primitive/any", emptyMap()))), true, false
+			return seam.answer(), true, false
 		},
 	}
 	return dispatchOutboundHandler{p}.handleOp("dispatch",
@@ -257,5 +265,33 @@ func TestRhExpirySurfacesAsRecvTimeout(t *testing.T) {
 	code, _ := out.result.Text("code")
 	if out.status != 503 || code != "recv_timeout" {
 		t.Fatalf("expired deadline answered %d %q, want 503 recv_timeout", out.status, code)
+	}
+}
+
+// §6.12 protocol_error (core 0.8.3.27): a response the transport accepted (§3.3's tests
+// passed) that is malformed — a required §3.3 field missing, or an error status with no
+// `code` — surfaces as 502 protocol_error; a well-formed error is passed through.
+// PLANT P12: drop the malformed-response test in dispatchOutboundHandler.
+func TestFoldAcceptedMalformedResponseIsProtocolError(t *testing.T) {
+	m := func(pairs ...cbor.Pair) *Entity { e := mustEntity("system/protocol/execute/response", cbor.NewMap(pairs...)); return &e }
+	errRes := ErrorResult("capability_denied", "").ToCbor()
+	noCode := mustEntity("system/protocol/error", cbor.NewMap(cbor.Entry("message", cbor.Text("x")))).ToCbor()
+	for _, row := range []struct {
+		what   string
+		reply  *Entity
+		status uint64
+	}{
+		{"no status", m(cbor.Entry("request_id", cbor.Text("x")), cbor.Entry("result", EmptyParams().ToCbor())), 502},
+		{"no result", m(cbor.Entry("request_id", cbor.Text("x")), cbor.Entry("status", cbor.Uint(200))), 502},
+		{"an error status with no code", m(cbor.Entry("request_id", cbor.Text("x")), cbor.Entry("status", cbor.Uint(403)), cbor.Entry("result", noCode)), 502},
+		{"control: a well-formed error", m(cbor.Entry("request_id", cbor.Text("x")), cbor.Entry("status", cbor.Uint(403)), cbor.Entry("result", errRes)), 200},
+		{"control: a well-formed 200", nil, 200},
+	} {
+		seam := rhSeam{reply: row.reply}
+		out := rhHandlerCall(t, nil, &seam)
+		code, _ := out.result.Text("code")
+		if out.status != row.status || (row.status == 502 && code != "protocol_error") {
+			t.Errorf("%s: %d %q, want %d", row.what, out.status, code, row.status)
+		}
 	}
 }

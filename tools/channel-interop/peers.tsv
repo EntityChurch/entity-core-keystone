@@ -1,0 +1,16 @@
+# tools/channel-interop/peers.tsv — one row per peer host the interop driver can run.
+# Columns are TAB-separated:
+#   peer    the peer's name (protocol-generator/<peer>/)
+#   image   its toolchain image; TODO = not wired yet (the row is listed, never run by default;
+#           naming it in PEERS= makes every pair it is in a FAIL, never a skip)
+#   build   shell run in the image with the tree at /work (read-only), a build cache at /build
+#           and the output directory at /out; it MUST leave the host executable at /out/host
+#   server  the server argv; {HOST} is the host binary, {PORT} and {CHANNEL} are filled in
+#   client  the client argv; {ADDR} is the dial address (ecs://h:p, tls13://h:p, plain://h:p)
+# The host contract both argv follow is protocol-generator/shared/channel-interop/CHECKS.md §1.
+peer	image	build	server	client
+go	localhost/entity-core-keystone/go:latest	cd /work/protocol-generator/go/src && GOCACHE=/build/gocache GOPATH=/build/gopath CGO_ENABLED=1 GOWORK=off GOFLAGS=-buildvcs=false go build -o /out/host ./cmd/host	{HOST} --port {PORT} --debug-open-grants -channel {CHANNEL}	{HOST} -check {ADDR}
+haskell	localhost/entity-core-keystone/ghc-toolchain:latest	cd /work/protocol-generator/haskell && cabal build --offline --builddir=/build/dist exe:host && cp "$(cabal list-bin --offline --builddir=/build/dist exe:host)" /out/host	{HOST} --port {PORT} --debug-open-grants -channel {CHANNEL}	{HOST} -check {ADDR}
+lean	TODO	TODO: the lean builder adds this row (image, build, argv)	{HOST} --port {PORT} --debug-open-grants -channel {CHANNEL}	{HOST} -check {ADDR}
+ocaml	TODO	TODO: the ocaml builder adds this row (image, build, argv)	{HOST} --port {PORT} --debug-open-grants -channel {CHANNEL}	{HOST} -check {ADDR}
+swift	TODO	TODO: the swift builder adds this row (image, build, argv)	{HOST} --port {PORT} --debug-open-grants -channel {CHANNEL}	{HOST} -check {ADDR}

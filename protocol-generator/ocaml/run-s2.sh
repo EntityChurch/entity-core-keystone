@@ -228,7 +228,14 @@ kat() {
 #         EXECUTE before the address gate, after 503), AL-7 4 (audience, once_max_ms).
 #         Red first on the DRAFT 7 source: 17 rows (AL-2, -3, -5, -6, -7); AL-1, AL-4 and
 #         AL-6a green from the start, each planted red (the K-29-1 alignment report).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1837}"
+#  1944 = 1837 - 2 + 4 + 105 (2026-10-16, K-30-1, the fold 0.8.3.27 / vendored 0.8.3.28,
+#         and the plain + tls13 bindings): T9's two ON-arm rows retired, K-1/K-2's two
+#         absence rows re-pointed and split (2 -> 6), test/m1_fold.ml 105. Plants P-SW,
+#         P-ON, P-K1, P-PL, P-CL, P-GR, P-EX (the K-30-1 report).
+#  1958 = 1944 + 14 (2026-10-16, the fold's post-merge review: member types over every
+#         declared member, §6.12 protocol_error, PLAIN §7's replayed proof, TLS13 §3's
+#         close_notify; B-2's tree holds no grant). Plants P-MT, P-PE, P-CN, P-B2.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1958}"
 
 core() {
   local out

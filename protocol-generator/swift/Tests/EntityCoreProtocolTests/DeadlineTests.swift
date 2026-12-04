@@ -29,7 +29,7 @@ final class DeadlineTests: XCTestCase {
             let (a, b) = try await sessionPair()
             conn = Connection(channel: a, peer: peer, connID: 800, role: .responder)
             raw = b
-            await conn.markEstablishedForTesting()
+            await conn.markEstablishedForTesting(remote: testRemote)
             await conn.start()
             let raw = self.raw
             Thread.detachNewThread {
@@ -38,7 +38,7 @@ final class DeadlineTests: XCTestCase {
                     guard let env = try? Wire.decodeEnvelope(bytes), env.root.type == Wire.executeType else { continue }
                     let id = env.root.data.textAt("request_id") ?? ""
                     let i = n; n += 1
-                    guard let ms = delay(id, i), let resp = try? responseBytes(id) else { continue }
+                    guard let ms = delay(id, i), let resp = try? responseBytes(id, name: env.name) else { continue }
                     Thread.detachNewThread { usleep(ms * 1000); _ = raw.writeFrame(resp) }
                 }
             }

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SUPERSEDED: tools/channel-interop/ (N peers, each in its own image, every binding; the rows are
+# protocol-generator/shared/channel-interop/CHECKS.md). Kept as the spike record it was measured with.
 # plain-check-interop.sh — SPIKE (branch spike/plain only). Runs the spike file's -check list (§5.2) for every
 # server/client pair of the keystone go and haskell hosts over ecs, plain and tls13, on one loopback.
 # Run INSIDE the spike ghc image, with both hosts staged beforehand:

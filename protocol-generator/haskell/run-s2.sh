@@ -268,7 +268,20 @@ run() {
 #         signature target), AL-6 2 (A6a closing before mistyped; A6b mistyped before the address
 #         gate). AL-7 re-pointed, not added: TypeRegistrySpec's execute / hello / authenticate pins
 #         are now the oracle's render digests.
-FLOOR="${HS_TEST_FLOOR:-890}"
+#   904 = the 0.8.3.27 fold, built to 0.8.3.28 (arch §2.1 items 1-7), net +14: ExporterVectorSpec
+#         4 (F104: V0 the vector's digest, V1 the exporter replayed through the patched tls,
+#         V2 the replayed handshake byte for byte, V3 32 bytes); Align291Spec FD-1..FD-5 11 (D1a-c
+#         once after operation-existence, D2a-b once:false / no author, D3a-b member types incl.
+#         deliver_to / not deliver_token, D4a-b the unreferenced mis-keyed entry, D5a-b the
+#         nine-byte varint); PlainSpec T1-T5 (the switch, 5) REPLACED by T1 ecs/plain, T3, T5 (4)
+#         on every binding. AL-5's three rows re-aimed at F127 in place; the absence rows
+#         (ConnectOrderSpec K-2, PlainSpec K2-R / K2-I, SessionPeerSpec K1 / K2) now refuse.
+#   906 = the post-fold review's two build fixes, +2: SessionPeerSpec (C3) system/connection's
+#         parameters.channel on every record; Align291Spec FD-7 (D7a) the tls13 handshake's own
+#         bytes count against §4.10 (g).
+#   908 = + SessionPeerSpec (V8′) and (V9): the hello's member checks with the proof RE-SIGNED over
+#         the altered hello (since K-2 the unchanged proof masked them), and once_max_ms typed.
+FLOOR="${HS_TEST_FLOOR:-908}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

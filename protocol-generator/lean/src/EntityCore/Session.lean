@@ -1,19 +1,29 @@
 /-
-  The session layer (core 0.8.3.26 §4.0): every connection begins with a key exchange
-  and nothing crosses it in the clear. There is no plaintext mode.
+  The session layer's channels (core 0.8.3.28 §4.0, §4.0a): every connection runs over one
+  registered binding, named by the address — `ecs` (`channels/ENTITY-CHANNEL-ECS.md`, the
+  floor), `tls13` (`ENTITY-CHANNEL-TLS13.md`) or `plain` (`ENTITY-CHANNEL-PLAIN.md`). Each
+  gives the session a fresh binding value (C-0) and whole transport messages (C-5); the
+  secure two add C-1 to C-4.
 
-  Suite: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`, provided by the codec C-ABI's
+  `ecs`: `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`, provided by the codec C-ABI's
   session surface (`libentitycore_codec`, `entitycore_session_draft.h`) through
-  `ffi/ec_session_shim.c`. This module owns what the C-ABI leaves to the peer: the
-  offer and the flights around `M1`/`M2`, the transport-message framing
-  (`len16 ‖ ciphertext`, plaintext `type ‖ body`), the frame stream carried in `DATA`,
-  and the rule that every malformed input ends the session with no byte sent.
+  `ffi/ec_session_shim.c`. This module owns what the C-ABI leaves to the peer: the offer
+  and the flights around `M1`/`M2`, and `len16 ‖ ciphertext` framing.
+  `tls13`: TLS 1.3 by the system OpenSSL through `ffi/ec_tls_shim.c`; the binding's rules
+  are judged here (`tlsVerdict`) from the facts the stack reports.
+  `plain`: two 32-byte random openings and `len16 ‖ type ‖ body`, unprotected.
 
-  Pure parts (the offer codec, the flight-2 classification, the nonce guard) are total
-  functions the selftest drives directly; the IO parts are the socket shell.
+  Above the channel everything is one code path: the transport messages (`type ‖ body`),
+  the frame stream carried in `DATA`, and the rule that every malformed input ends the
+  session with no byte sent.
+
+  Pure parts (the offer codec, the flight-2 classification, the nonce guard, the `tls13`
+  verdict) are total functions the selftest drives directly; the IO parts are the socket
+  shell.
 -/
 import EntityCore.Wire
 import EntityCore.Net
+import EntityCore.Channel
 import Std.Sync.Mutex
 
 namespace EntityCore.Session
@@ -50,9 +60,9 @@ opaque openMsg (s : @& Session) (ct : @& ByteArray) : IO ByteArray
 @[extern "ec_lean_session_counter"]
 opaque counter (s : @& Session) (dir : UInt32) : IO UInt64
 
--- ── constants (§4.0) ──────────────────────────────────────────────────────────
+-- ── `ecs` constants (ENTITY-CHANNEL-ECS.md §1–§3) ─────────────────────────────
 
-/-- The one registered suite, which every peer MUST offer and support (§4.0). -/
+/-- The one registered suite, which every peer MUST offer and support (ENTITY-CHANNEL-ECS.md §2). -/
 def suiteName : String := "Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256"
 def m1Len : Nat := 1216
 def m2Len : Nat := 1152
@@ -63,18 +73,18 @@ def maxDataBody : Nat := maxCt - 17
 def typeData : UInt8 := 0x01
 def typeClose : UInt8 := 0x02
 
-/-- `"ECS" 0x01` — this protocol and session-layer version (§4.0). -/
+/-- `"ECS" 0x01` — this protocol and session-layer version (ENTITY-CHANNEL-ECS.md §2). -/
 def offerMagic : ByteArray := ByteArray.mk #[0x45, 0x43, 0x53, 0x01]
-/-- `"entity-core-session/1"`, the prologue's fixed prefix (§4.0). -/
+/-- `"entity-core-session/1"`, the prologue's fixed prefix (ENTITY-CHANNEL-ECS.md §2). -/
 def prologuePrefix : ByteArray := "entity-core-session/1".toUTF8
 
 def be16 (n : Nat) : ByteArray :=
   ByteArray.mk #[UInt8.ofNat (n >>> 8 &&& 0xff), UInt8.ofNat (n &&& 0xff)]
 def readBe16 (b : ByteArray) : Nat := (b[0]!.toNat <<< 8) ||| b[1]!.toNat
 
--- ── the offer (§4.0 flight 1) — pure ─────────────────────────────────────────
+-- ── the offer (ENTITY-CHANNEL-ECS.md §2, flight 1) — pure ─────────────────────
 
-/-- A suite-name byte is `0x21`–`0x7E` (§4.0). -/
+/-- A suite-name byte is `0x21`–`0x7E` (ENTITY-CHANNEL-ECS.md §2). -/
 def nameByteOk (c : UInt8) : Bool := c ≥ 0x21 && c ≤ 0x7E
 
 def nameOk (n : ByteArray) : Bool :=
@@ -99,13 +109,13 @@ def offerEncode (names : List String) : Option ByteArray := Id.run do
 inductive OfferParse where
   /-- A well-formed offer: its names, and the bytes it occupied. -/
   | ok (names : List ByteArray) (consumed : Nat)
-  /-- A rule is broken: the flight is closed with no byte (§4.0). -/
+  /-- A rule is broken: the flight is closed with no byte (ENTITY-CHANNEL-ECS.md §2). -/
   | malformed
   /-- Well-formed so far and cut short: a truncated offer, also closed with no byte. -/
   | truncated
   deriving Inhabited
 
-/-- §4.0's malformed-flight-1 rules over the offer: wrong prefix, `n` outside 1–16, a
+/-- ENTITY-CHANNEL-ECS.md §2's malformed-flight-1 rules over the offer: wrong prefix, `n` outside 1–16, a
 name of length 0 or over 64 or with a byte outside `0x21`–`0x7E`, a duplicate name,
 a truncated offer. -/
 def offerParse (b : ByteArray) : OfferParse := Id.run do
@@ -134,19 +144,19 @@ def offerParse (b : ByteArray) : OfferParse := Id.run do
   return .ok names pos
 
 /-- The handshake prologue `P = "entity-core-session/1" ‖ offer` (as sent), and after a
-retry `P ‖ k` (§4.0). -/
+retry `P ‖ k` (ENTITY-CHANNEL-ECS.md §2). -/
 def prologue (offer : ByteArray) (retry : Option UInt8 := none) : ByteArray :=
   match retry with
   | none => prologuePrefix ++ offer
   | some k => (prologuePrefix ++ offer).push k
 
-/-- The responder's choice of suite: "the first offered suite it supports" (§4.0).
+/-- The responder's choice of suite: "the first offered suite it supports" (ENTITY-CHANNEL-ECS.md §2).
 `some 0` continues; `some k` (1–15) is a retry; `none` is `0xFF`. -/
 def responderChoice (names : List ByteArray) : Option Nat :=
   let ours := suiteName.toUTF8
   (names.zipIdx.find? (fun (n, _) => n.data == ours.data)).map (·.2)
 
-/-- What the initiator does with flight 2's first byte (§4.0). It aborts on a second
+/-- What the initiator does with flight 2's first byte (ENTITY-CHANNEL-ECS.md §2). It aborts on a second
 retry, a `k` it did not offer (or offered and does not support), `0xFF`, and any other
 byte; it never narrows or reorders its offer. -/
 inductive Flight2 where
@@ -164,7 +174,7 @@ def initiatorOnFirstByte (offer : List String) (retried : Bool) (b : UInt8) : Fl
       | none => .abort
   else .abort
 
-/-- Sealing at nonce 2⁶⁴ − 1 fails (§4.0), so a peer closes before a nonce reaches it:
+/-- Sealing at nonce 2⁶⁴ − 1 fails (ENTITY-CHANNEL-ECS.md §3), so a peer closes before a nonce reaches it:
 a `DATA` is sealed only below 2⁶⁴ − 2, which leaves the last usable nonce for `CLOSE`. -/
 def nonceAllows (next : UInt64) (isClose : Bool) : Bool :=
   if isClose then next < 0xFFFFFFFFFFFFFFFF else next < 0xFFFFFFFFFFFFFFFE
@@ -178,13 +188,13 @@ def recvCounted (fd : UInt32) (n : Nat) (count : IO.Ref Nat) : IO ByteArray := d
   count.modify (· + b.size)
   pure b
 
-/-- The responder's half of the key exchange (§4.0), up to and including flight 2's
+/-- The responder's half of the key exchange (ENTITY-CHANNEL-ECS.md §2), up to and including flight 2's
 `0x00 ‖ len16(M2) ‖ M2`. `none` means the session is over and nothing more may be
 sent: a malformed flight 1 (closed with no byte), a failed `M1`, or a `0xFF` already
 sent. The caller closes the socket. -/
 def responderHandshake (fd : UInt32) (count : IO.Ref Nat) : IO (Option Session) := do
   -- flight 1's offer, read field by field so a malformed one is refused at its byte;
-  -- a stream that is not this protocol is refused at its first byte (§4.0)
+  -- a stream that is not this protocol is refused at its first byte (ENTITY-CHANNEL-ECS.md §2)
   let mut offer := ByteArray.empty
   for i in [0:4] do
     let c ← recvCounted fd 1 count
@@ -244,7 +254,7 @@ def responderHandshake (fd : UInt32) (count : IO.Ref Nat) : IO (Option Session) 
       EntityCore.Net.tcpSendRaw fd ((ByteArray.mk #[0x00] ++ be16 m2Len) ++ m2)
       pure (some s)
 
-/-- The initiator's half (§4.0): sends `offer ‖ len16(M1) ‖ M1` with fresh ephemerals,
+/-- The initiator's half (ENTITY-CHANNEL-ECS.md §2): sends `offer ‖ len16(M1) ‖ M1` with fresh ephemerals,
 processes all of `M2`, and aborts on any failure, a second retry, a `k` it did not offer,
 `0xFF` or any other byte. `none` = aborted; the caller closes the socket. -/
 def initiatorHandshake (fd : UInt32) (offerNames : List String := [suiteName]) :
@@ -278,15 +288,159 @@ def initiatorHandshake (fd : UInt32) (offerNames : List String := [suiteName]) :
       return some s
   return none
 
+-- ── `tls13` (ENTITY-CHANNEL-TLS13.md): the system OpenSSL through ffi/ec_tls_shim.c ──────
+
+opaque TlsPointed : NonemptyType
+/-- One TLS 1.3 connection (`SSL *` over memory BIOs), freed by its finalizer. -/
+def Tls : Type := TlsPointed.type
+instance : Nonempty Tls := TlsPointed.property
+
+def tlsRoleClient : UInt32 := 1
+def tlsRoleServer : UInt32 := 2
+
+/-- The handshake, with every knob explicit (the C file says what each is). The peer only
+ever passes `tlsProfile`; the selftest passes others to play a non-conformant other end. -/
+@[extern "ec_lean_tls_handshake"]
+opaque tlsHandshakeRaw (fd role : UInt32) (groups alpn : @& String) (tickets : UInt8)
+  (earlyMax : UInt32) (session early : @& ByteArray) (limit : UInt64) (certName : @& String)
+  (keylog : UInt8) : IO (Option Tls)
+@[extern "ec_lean_tls_version"] opaque tlsVersion (t : @& Tls) : IO String
+@[extern "ec_lean_tls_group"] opaque tlsGroupName (t : @& Tls) : IO String
+@[extern "ec_lean_tls_alpn"] opaque tlsAlpnSelected (t : @& Tls) : IO String
+@[extern "ec_lean_tls_cipher"] opaque tlsCipher (t : @& Tls) : IO String
+@[extern "ec_lean_tls_resumed"] opaque tlsResumed (t : @& Tls) : IO Bool
+@[extern "ec_lean_tls_early_accepted"] opaque tlsEarlyAccepted (t : @& Tls) : IO Bool
+/-- RFC 8446 §7.5 through the stack (`SSL_export_keying_material`). -/
+@[extern "ec_lean_tls_exporter"]
+opaque tlsExporterRaw (t : @& Tls) (label : @& String) (context : @& ByteArray) (useContext : UInt8)
+  (len : UInt32) : IO ByteArray
+@[extern "ec_lean_tls_raw_in"] opaque tlsRawIn (t : @& Tls) : IO UInt64
+/-- Seal, drain and send `b` as one step; `false` when the connection is gone. -/
+@[extern "ec_lean_tls_write"] opaque tlsWrite (t : @& Tls) (b : @& ByteArray) : IO Bool
+/-- Exactly `n` decrypted bytes, or a short read when the stream ended (reader only). -/
+@[extern "ec_lean_tls_recv_exact"] opaque tlsRecvExact (t : @& Tls) (n : UInt32) : IO ByteArray
+/-- `close_notify` (sent only after `CLOSE` has been sent and received, §3). -/
+@[extern "ec_lean_tls_shutdown"] opaque tlsShutdown (t : @& Tls) : IO Unit
+/-- TEST-ONLY: the session this end holds, DER, if a resumable ticket arrived; else empty. -/
+@[extern "ec_lean_tls_session_der"] opaque tlsSessionDer (t : @& Tls) : IO ByteArray
+/-- TEST-ONLY: the NSS key-log lines captured on a `keylog` handshake. -/
+@[extern "ec_lean_tls_keylog"] opaque tlsKeylog (t : @& Tls) : IO String
+/-- TEST-ONLY: RFC 8446 §7.5 from scratch (HKDF over the exporter secret), independent of
+the stack's TLS code; `hashEmpty := 0` reproduces F104's defect. -/
+@[extern "ec_lean_tls_exporter_from_secret"]
+opaque tlsExporterFromSecret (secret : @& ByteArray) (digest label : @& String)
+  (context : @& ByteArray) (hashEmpty : UInt8) (len : UInt32) : ByteArray
+
+/-- A handshake's knobs. -/
+structure TlsProfile where
+  groups : String
+  alpn : String
+  tickets : Bool := false
+  earlyMax : UInt32 := 0
+  session : ByteArray := ByteArray.empty
+  early : ByteArray := ByteArray.empty
+  certName : String := "entity-core"
+  keylog : Bool := false
+
+/-- The one profile the peer runs (§2): the hybrid group and nothing else, ALPN
+`entity-core/1`, no ticket issued, no early data accepted, no session offered. -/
+def tlsProfile : TlsProfile :=
+  { groups := EntityCore.Channel.tlsGroup, alpn := EntityCore.Channel.tlsAlpn }
+
+/-- What one end reads after the handshake, whatever its stack let through. -/
+structure TlsFacts where
+  version : String
+  group : String
+  alpn : String
+  resumed : Bool
+  earlyAccepted : Bool
+  deriving Repr
+
+def tlsFacts (t : Tls) : IO TlsFacts := do
+  pure { version := ← tlsVersion t, group := ← tlsGroupName t, alpn := ← tlsAlpnSelected t,
+         resumed := ← tlsResumed t, earlyAccepted := ← tlsEarlyAccepted t }
+
+/-- ENTITY-CHANNEL-TLS13.md §2, judged on the OUTCOME (a configured preference is not a
+verified outcome): TLS 1.3; the negotiated group is `X25519MLKEM768`; ALPN `entity-core/1`
+was agreed (absent or different ends the connection); the handshake was not resumed; no
+early data was accepted. `none` = the channel may carry the session. -/
+def tlsVerdict (f : TlsFacts) : Option String :=
+  if f.version != "TLSv1.3" then some s!"not TLS 1.3 ({f.version})"
+  else if f.group != EntityCore.Channel.tlsGroup then some s!"negotiated group is not X25519MLKEM768 ({f.group})"
+  else if f.alpn != EntityCore.Channel.tlsAlpn then some s!"ALPN is not entity-core/1 ({f.alpn})"
+  else if f.resumed then some "a resumed handshake"
+  else if f.earlyAccepted then some "early data was accepted"
+  else none
+
+/-- The binding value (§4): the RFC 9266 exporter — label `EXPORTER-Channel-Binding`, empty
+context, 32 bytes — and nothing else. -/
+def tlsBindingValue (t : Tls) : IO ByteArray :=
+  tlsExporterRaw t EntityCore.Channel.tlsExporterLabel ByteArray.empty 0 32
+
+/-- One end of a `tls13` handshake under `p`, then §2's checks and §4's value. `none` =
+the connection ends (the caller closes the socket: no `close_notify`, nothing more).
+`limit` is §4.10 (g)'s bound on raw bytes received before establishment. -/
+def tlsEstablishWith (fd : UInt32) (role : UInt32) (p : TlsProfile) (limit : Nat) :
+    IO (Option (Tls × ByteArray)) := do
+  let some t ← tlsHandshakeRaw fd role p.groups p.alpn (if p.tickets then 1 else 0) p.earlyMax
+      p.session p.early (UInt64.ofNat limit) p.certName (if p.keylog then 1 else 0)
+    | return none
+  if (tlsVerdict (← tlsFacts t)).isSome then return none
+  let h ← tlsBindingValue t
+  if h.size != 32 then return none
+  return some (t, h)
+
+def tlsEstablish (fd : UInt32) (role : UInt32) (limit : Nat) : IO (Option (Tls × ByteArray)) :=
+  tlsEstablishWith fd role tlsProfile limit
+
+-- ── `plain` (ENTITY-CHANNEL-PLAIN.md §2) ────────────────────────────────────────────────
+
+/-- The responder's opening: the initiator's `"ECP" 0x01 ‖ r_i`, each byte checked as it
+arrives (a byte that fits no binding this listener serves closes with no byte), then
+`0x00 ‖ r_r`. `some h` = established with binding value `h`. A listener that has not
+enabled `plain` never calls this: its own binding's parser refuses `"ECP"` at byte 3. -/
+def plainResponder (fd : UInt32) (count : IO.Ref Nat) : IO (Option ByteArray) := do
+  for i in [0:4] do
+    let c ← recvCounted fd 1 count
+    if c.size != 1 || c[0]! != EntityCore.Channel.plainMagic[i]! then return none
+  let ri ← recvCounted fd 32 count
+  if ri.size != 32 then return none
+  let rr ← IO.getRandomBytes 32
+  EntityCore.Net.tcpSendRaw fd (ByteArray.mk #[0x00] ++ rr)
+  return some (EntityCore.Channel.plainBinding ri rr)
+
+/-- The initiator's opening: `"ECP" 0x01 ‖ r_i`, then the responder's `0x00 ‖ r_r`; any
+other first byte, or a short read, aborts. -/
+def plainInitiator (fd : UInt32) : IO (Option ByteArray) := do
+  let ri ← IO.getRandomBytes 32
+  EntityCore.Net.tcpSendRaw fd (EntityCore.Channel.plainMagic ++ ri)
+  let b ← EntityCore.Net.tcpRecvExact fd 1
+  if b.size != 1 || b[0]! != 0x00 then return none
+  let rr ← EntityCore.Net.tcpRecvExact fd 32
+  if rr.size != 32 then return none
+  return some (EntityCore.Channel.plainBinding ri rr)
+
 -- ── transport messages and the frame stream (§4.0, §1.6) ──────────────────────
 
-/-- One session's transport state. Writes are serialized by `writeLock` — encrypt and
-write are one step under one lock, in nonce order (§6.11 (a′)); `cryptoLock` serializes
-the two directions' calls into the shared C handle and is held only for one seal or
-one open. `buf` is the decrypted frame stream not yet consumed (reader only). -/
+/-- The channel under a session: what protects and delimits each transport message. -/
+inductive Chan where
+  /-- `ecs`: `len16 ‖ ChaCha20-Poly1305(type ‖ body)` under the Noise session. -/
+  | ecs (s : Session)
+  /-- `tls13`: `len16 ‖ type ‖ body` in the TLS application data stream. -/
+  | tls (t : Tls)
+  /-- `plain`: `len16 ‖ type ‖ body` on the byte stream, unprotected. -/
+  | plain
+
+/-- One session's transport state. Writes are serialized by `writeLock` — protect and
+write are one step under one lock, in stream order (§6.11 (a′)); `cryptoLock` serializes
+the two directions' calls into the shared `ecs` C handle and is held only for one seal or
+one open (`tls13` serializes inside its own shim). `buf` is the frame stream received and
+not yet consumed (reader only). -/
 structure SessionIO where
   fd : UInt32
-  sess : Session
+  chan : Chan
+  /-- The binding value (C-0): `h` on `ecs`, the exporter on `tls13`, SHA-256 of the two
+  openings on `plain`. -/
   binding : ByteArray
   writeLock : Std.Mutex Unit
   cryptoLock : Std.Mutex Unit
@@ -296,41 +450,67 @@ structure SessionIO where
   nothing more is sent on it. -/
   dead : IO.Ref Bool
   buf : IO.Ref ByteArray
-  /-- Ciphertext bytes received so far, for §4.10(g) before establishment. -/
+  /-- Bytes received so far, for §4.10(g) before establishment. -/
   bytesIn : IO.Ref Nat
 
-def SessionIO.new (fd : UInt32) (sess : Session) (bytesIn : IO.Ref Nat) : IO SessionIO := do
-  pure { fd, sess, binding := ← handshakeHash sess,
-         writeLock := ← Std.Mutex.new (), cryptoLock := ← Std.Mutex.new (),
+/-- Which registered binding the session runs on. -/
+def SessionIO.channel (sio : SessionIO) : EntityCore.Channel.Binding :=
+  match sio.chan with
+  | .ecs _ => .ecs
+  | .tls _ => .tls13
+  | .plain => .plain
+
+def SessionIO.ofChan (fd : UInt32) (chan : Chan) (binding : ByteArray) (bytesIn : IO.Ref Nat) :
+    IO SessionIO := do
+  pure { fd, chan, binding, writeLock := ← Std.Mutex.new (), cryptoLock := ← Std.Mutex.new (),
          sendClosed := ← IO.mkRef false, recvClosed := ← IO.mkRef false,
          dead := ← IO.mkRef false, buf := ← IO.mkRef ByteArray.empty, bytesIn }
 
-/-- Seal one message (no lock taken here but the crypto one): `none` when the nonce
-guard refuses or the library does. -/
-def sealOne (sio : SessionIO) (ty : UInt8) (body : ByteArray) : IO (Option ByteArray) := do
-  let next ← sio.cryptoLock.atomically (do counter sio.sess 1)
-  if !nonceAllows next (ty == typeClose) then return none
-  let t ← sio.cryptoLock.atomically (do sealMsg sio.sess ty body)
-  if t.size == 0 then return none
-  pure (some t)
+/-- An `ecs` session over an established Noise handshake. -/
+def SessionIO.new (fd : UInt32) (sess : Session) (bytesIn : IO.Ref Nat) : IO SessionIO := do
+  SessionIO.ofChan fd (.ecs sess) (← handshakeHash sess) bytesIn
 
-/-- Send frame-stream bytes as `DATA` messages (each body ≤ 65,518 bytes), as ONE
-locked step so two frames never interleave (§6.11 (a′)). `false` when nothing may be
-sent: our `CLOSE` is out, the session is dead, or a seal failed (which kills it). -/
+/-- The Noise session of an `ecs` channel (tests). -/
+def SessionIO.noise? (sio : SessionIO) : Option Session :=
+  match sio.chan with | .ecs s => some s | _ => none
+
+/-- Protect one message (no lock taken here but the crypto one): `none` when the nonce
+guard refuses or the library does (`ecs`). On `tls13` and `plain` the message is
+`len16 ‖ type ‖ body`, and TLS (or nothing) protects it on the write. -/
+def sealOne (sio : SessionIO) (ty : UInt8) (body : ByteArray) : IO (Option ByteArray) := do
+  match sio.chan with
+  | .ecs s =>
+    let next ← sio.cryptoLock.atomically (do counter s 1)
+    if !nonceAllows next (ty == typeClose) then return none
+    let t ← sio.cryptoLock.atomically (do sealMsg s ty body)
+    if t.size == 0 then return none
+    pure (some t)
+  | _ => pure (some ((be16 (1 + body.size) ++ ByteArray.mk #[ty]) ++ body))
+
+/-- Put protected messages on the wire (under `writeLock`). `false` when it could not. -/
+def wireOut (sio : SessionIO) (bytes : ByteArray) : IO Bool := do
+  match sio.chan with
+  | .tls t => tlsWrite t bytes
+  | _ => EntityCore.Net.tcpSendRaw sio.fd bytes; pure true
+
+/-- Send frame-stream bytes as `DATA` messages (each body at most the binding's largest),
+as ONE locked step so two frames never interleave (§6.11 (a′)). `false` when nothing may
+be sent: our `CLOSE` is out, the session is dead, or a seal failed (which kills it). -/
 def sendStream (sio : SessionIO) (bytes : ByteArray) : IO Bool :=
   sio.writeLock.atomically do
     if (← sio.sendClosed.get) || (← sio.dead.get) then return false
+    let maxBody := sio.channel.maxDataBody
     let mut out := ByteArray.empty
     let mut off := 0
     let mut first := true
     while first || off < bytes.size do
       first := false
-      let n := min maxDataBody (bytes.size - off)
+      let n := min maxBody (bytes.size - off)
       match ← sealOne sio typeData (bytes.extract off (off + n)) with
       | none => sio.dead.set true; return false
       | some t => out := out ++ t
       off := off + n
-    EntityCore.Net.tcpSendRaw sio.fd out
+    if !(← wireOut sio out) then sio.dead.set true; return false
     return true
 
 /-- Send one §1.6 frame (`4-byte length ‖ CBOR`) carrying `env`. -/
@@ -345,8 +525,15 @@ def sendClose (sio : SessionIO) : IO Unit :=
     match ← sealOne sio typeClose ByteArray.empty with
     | none => sio.dead.set true
     | some t =>
-      EntityCore.Net.tcpSendRaw sio.fd t
-      sio.sendClosed.set true
+      if ← wireOut sio t then sio.sendClosed.set true else sio.dead.set true
+
+/-- Before the transport is released: on `tls13`, `close_notify` once `CLOSE` has been
+sent AND received (ENTITY-CHANNEL-TLS13.md §3) — TLS's own housekeeping, which nothing in
+the session reads. Otherwise nothing. -/
+def closeNotify (sio : SessionIO) : IO Unit := do
+  match sio.chan with
+  | .tls t => if (← sio.sendClosed.get) && (← sio.recvClosed.get) then tlsShutdown t
+  | _ => pure ()
 
 /-- What one transport message was. -/
 inductive Msg where
@@ -360,17 +547,34 @@ inductive Msg where
   | failed
   deriving BEq, Repr
 
+/-- Read the next `n` bytes of the channel's own stream (beneath the messages). -/
+def chanRecv (sio : SessionIO) (n : Nat) : IO ByteArray := do
+  match sio.chan with
+  | .tls t =>
+    let b ← tlsRecvExact t (UInt32.ofNat n)
+    sio.bytesIn.set (← tlsRawIn t).toNat
+    pure b
+  | _ => recvCounted sio.fd n sio.bytesIn
+
 /-- Read and open one transport message, appending a `DATA` body to `buf`. -/
 def pullMessage (sio : SessionIO) : IO Msg := do
   if ← sio.recvClosed.get then return .failed   -- anything after CLOSE
-  let lenB ← recvCounted sio.fd 2 sio.bytesIn
+  let lenB ← chanRecv sio 2
   if lenB.size == 0 then return .eof
   if lenB.size != 2 then return .failed
   let len := readBe16 lenB
-  if len < minCt then return .failed
-  let ct ← recvCounted sio.fd len sio.bytesIn
-  if ct.size != len then return .failed
-  let pt ← sio.cryptoLock.atomically (do openMsg sio.sess ct)
+  let pt ← match sio.chan with
+    | .ecs s =>
+      if len < minCt then return .failed
+      let ct ← chanRecv sio len
+      if ct.size != len then return .failed
+      sio.cryptoLock.atomically (do openMsg s ct)
+    | _ =>
+      -- `1 ≤ len ≤ 65,535`: a zero length is malformed (TLS13 §3, PLAIN §2)
+      if len < 1 then return .failed
+      let m ← chanRecv sio len
+      if m.size != len then return .failed
+      pure m
   if pt.size == 0 then return .failed
   if pt[0]! == typeData then
     sio.buf.modify (· ++ pt.extract 1 pt.size)

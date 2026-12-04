@@ -19,8 +19,8 @@
 --   --validate             conformance build (GUIDE-CONFORMANCE §7a): register the
 --                          system/validate/* test-handlers. OFF by default.
 --   -channel ecs|tls13|plain  (spike) the one binding the listener serves; default
---                          ecs. `plain` is the operator's opt-in (channel DRAFT 3 §4.4).
---   -sign-responses=false  (spike, BENCH ONLY) send responses unsigned (§3a off).
+--                          ecs. `plain` is the operator's opt-in (ENTITY-CHANNEL-PLAIN.md §4 rule 3).
+--   -sign-responses=false  (spike, BENCH ONLY) send responses unsigned (§3.3 off).
 --   -verify-responses=false (spike, BENCH ONLY) accept responses unverified.
 --   -check ADDRESS         (spike §5.2) the layer A/S and draft rows, one line each.
 --   -dial-probe ADDRESS    (spike) a one-shot client instead of a listener: dial
@@ -211,7 +211,7 @@ dialProbe addr = do
           Right d -> do
             chan <- readIORef (connChannel (dConn d))
             -- K-1 and K-2 were checked on the responder's proof by the dial itself
-            -- (verifyResponderFrame); §3a on the renew response here, explicitly.
+            -- (verifyResponderFrame); §3.3 on the renew response here, explicitly.
             let renew = makeConnectExecute "probe-renew" "renew" (makeEntity "primitive/any" (VMap []))
             resp <- sendOver (dHandle d) (Envelope renew [])
             signedOk <- case resp of
@@ -223,7 +223,7 @@ dialProbe addr = do
             pure $ case resp >>= \env -> uintField (envRoot env) "status" of
               Nothing -> Left "connect:renew: no response"
               Just st
-                | not signedOk -> Left "connect:renew: the response is not signed by the responder or does not name the request (§3a)"
+                | not signedOk -> Left "connect:renew: the response is not signed by the responder or does not name the request (§3.3)"
                 | not clean -> Left "close: the session ended without CLOSE both ways"
                 | otherwise ->
                     Right
@@ -235,7 +235,7 @@ dialProbe addr = do
                           ++ " signed=yes"
                       )
 
--- ── -check (spike §5.2) ──────────────────────────────────────────────────────
+-- ── -check (spike §5.2; rows re-derived from core 0.8.3.28) ───────────────────
 
 -- | A session's credential: the identity, its granted token, the token's
 -- signature and the granter (the responder).
@@ -350,14 +350,19 @@ checkMode addr = do
             Just credA -> do
               t <- nowMsH
               let future = [(VText "expires_at", VUInt (t + 60000))]
-                  -- 10 × S − 60 s, with S taken as 300 s (the largest skew_ms this
-                  -- check assumes; the hello's own skew_ms is not surfaced here)
+                  -- 10 × S + 60 s in the past, with S taken as 300 s (the largest
+                  -- skew_ms this check assumes; the hello's own skew_ms is not read here)
                   past = [(VText "expires_at", VUInt (t - 3060000))]
                   onceT = [(VText "once", VBool True)]
+              -- 0.8.3.28 §4.2a: on a secure binding a request whose author is the
+              -- session's peer is protected by the channel and needs no expires_at —
+              -- §9.1: "a request on its author's own session over a secure binding
+              -- with no expires_at → it executes" (this row read "not 400" until the
+              -- fold); over plain every authored request is unprotected → 400.
               r1 <- exchange (authoredGet aud credA credA "chk-own-noexp" [])
               if plain
                 then expect "own_no_expiry" (== (400, Just "invalid_request")) r1
-                else expect "own_no_expiry" ((/= 400) . fst) r1
+                else expect "own_no_expiry" ((== 200) . fst) r1
               exchange (authoredGet aud credA credA "chk-own-exp" future) >>= expect "own_with_expiry" ((== 200) . fst)
               exchange (authoredGet aud credA credA "chk-expired" past) >>= expect "expired" (== (403, Just "request_expired"))
               exchange (authoredGet aud credA credA "chk-once-noexp" onceT) >>= expect "once_no_expiry" (== (400, Just "invalid_request"))
@@ -377,7 +382,12 @@ checkMode addr = do
                   _ <- closeSessionClean (dHandle dB)
                   exchange (authoredGet aud credB credB "chk-carried" future) >>= expect "carried_runs" ((== 200) . fst)
                   exchange (authoredGet aud credB credB "chk-carried-noexp" []) >>= expect "carried_no_expiry" (== (400, Just "invalid_request"))
-                  exchange (authoredGet aud credB credA "chk-carried-carrier" future) >>= expect "carried_carrier_grant" (\(st, _) -> st == 403)
+                  -- §4.2a: a carried request runs under its own capability only; the
+                  -- carrier's token names A as grantee, and §5.2's chain step compares
+                  -- the leaf's grantee with the author first: "a well-formed grantee
+                  -- that is not the author is 403 capability_denied" (this row
+                  -- accepted any 403 until the fold).
+                  exchange (authoredGet aud credB credA "chk-carried-carrier" future) >>= expect "carried_carrier_grant" (== (403, Just "capability_denied"))
                   -- both outstanding at once under one request_id
                   let envA = authoredGet aud credA credA "chk-dup" future
                       envB = authoredGet aud credB credB "chk-dup" future

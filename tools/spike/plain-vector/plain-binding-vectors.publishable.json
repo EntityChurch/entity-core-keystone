@@ -1,0 +1,30 @@
+{
+  "vector": "entity-core plain channel binding: the binding value for fixed openings",
+  "spec": {
+    "binding_value": "ENTITY-CHANNEL-PLAIN.md \u00a72: binding value = SHA-256(\"entity-core-plain/1\" || r_i || r_r); initiator opening \"ECP\" 0x01 || r_i, responder opening 0x00 || r_r; r_i and r_r are 32 random bytes each",
+    "protocol_text": "0.8.3.28"
+  },
+  "status": "draft vector; every binding value computed two ways (Python hashlib, and a from-scratch FIPS 180-4 SHA-256 in verify.py beside this file)",
+  "prefix_utf8": "entity-core-plain/1",
+  "prefix_hex": "656e746974792d636f72652d706c61696e2f31",
+  "vectors": [
+    {
+      "id": "spec-known-answer",
+      "r_i_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "r_r_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "initiator_opening_hex": "454350010000000000000000000000000000000000000000000000000000000000000000",
+      "responder_opening_hex": "000101010101010101010101010101010101010101010101010101010101010101",
+      "binding_value_hex": "917fd699dcdbc1a6859d60c57d76af31237ff191ecf8a9603929992367b323b5",
+      "note": "the known-answer vector of ENTITY-CHANNEL-PLAIN.md \u00a72"
+    },
+    {
+      "id": "random-1",
+      "r_i_hex": "a8f557b28adc1c8df13fb93e36a8d3d983e541898640dc0c3cc32043ce65cae6",
+      "r_r_hex": "06c81171f8a0e88dcb56f69145eca82a41dc86c6502c59f6a346464b673c08c4",
+      "initiator_opening_hex": "45435001a8f557b28adc1c8df13fb93e36a8d3d983e541898640dc0c3cc32043ce65cae6",
+      "responder_opening_hex": "0006c81171f8a0e88dcb56f69145eca82a41dc86c6502c59f6a346464b673c08c4",
+      "binding_value_hex": "7fef9bdacb30182e635e961c0d83954f2311257090e8805059d53ce3ad63dabc",
+      "note": "r_i and r_r drawn once from an operating-system CSPRNG and fixed here as bytes"
+    }
+  ]
+}

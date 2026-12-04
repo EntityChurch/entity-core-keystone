@@ -198,10 +198,11 @@ let b1 ~check =
   List.iter
     (fun (pat, want) ->
       check (Printf.sprintf "B1 %s's own grant is exactly its declared scope" pat)
-        (* B-2: a built-in declaring nothing -- no internal_scope and no max_scope, i.e.
-           system/type and echo -- holds NO grant, never an empty one. system/tree keeps its
-           empty grant: it declares a max_scope. *)
-        (let no_scope = List.mem pat [ "system/type"; "system/validate/echo" ] in
+        (* B-2 (0.8.3.27 §6.2): a built-in whose GRANT scope is empty holds NO grant,
+           never an empty one -- system/type, echo, and system/tree, whose max_scope is its
+           serve bound and "does not count". Until the post-merge review (2026-10-16)
+           system/tree kept an empty grant because it declares a max_scope. *)
+        (let no_scope = List.mem pat [ "system/tree"; "system/type"; "system/validate/echo" ] in
          match grants_at p pat with Some g -> (not no_scope) && same g want | None -> no_scope);
       check (Printf.sprintf "B1 %s's system/handler entity declares it as internal_scope" pat)
         (match Option.bind (at p (abs p pat)) (fun e -> Model.field e "internal_scope") with

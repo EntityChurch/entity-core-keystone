@@ -40,13 +40,16 @@ varintEncode n0
 
 -- | Decode a multicodec-style LEB128 varint from the front of a strict
 -- 'BS.ByteString'. Returns the decoded value and the remaining bytes, or a
--- 'CodecError' on truncation. Rejects a non-minimal trailing zero
--- continuation group (a @0x80@ final-group would be non-canonical).
+-- 'CodecError' on truncation. The encoding is MINIMAL (ECF 1.15 §4.5, the format
+-- code paragraph; core 0.8.3.28): it rejects a varint of more than one byte whose final
+-- byte is @0x00@ (a non-minimal trailing group), and one of MORE THAN NINE BYTES —
+-- the latter was accepted until the fold's restatement fix named the bound.
 varintDecode :: BS.ByteString -> Either CodecError (Integer, BS.ByteString)
 varintDecode = go 0 0
   where
     go :: Int -> Integer -> BS.ByteString -> Either CodecError (Integer, BS.ByteString)
     go !shift !acc bs = case BS.uncons bs of
+      _ | shift >= 63 -> Left (NonCanonicalEcf "varint: more than nine bytes")
       Nothing -> Left (Truncated "varint: ran out of bytes")
       Just (b, rest) ->
         let !acc' = acc .|. (fromIntegral (b .&. 0x7f) `shiftL` shift)

@@ -316,7 +316,22 @@
 #         field-list rows and HELLO_HASH/AUTH_HASH re-pointed, not counted. Red on the carry
 #         and fixed: AL-1, AL-3, AL-7. Green from start, each planted red: AL1-D, AL2, AL4,
 #         AL5, AL6-C, AL6-A.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1680}"
+#   1755 = + 75, the FOLD (core 0.8.3.27/.28, K-30-1) and the two new bindings (2026-10-16):
+#         the switch is gone — k29Caller's OFF-arm row now reads "discarded" and its two ON
+#         rows are deleted (one arm left: −2); AL-5 re-read under F127 plus one row (a NAMED
+#         response whose only signature is over a grant token is discarded: +1); §4.7's
+#         A-79 acceptance row became an antecedent and three absence rows refuse (+3);
+#         `foldCases` 20 (the `once` step after operation-existence, once:false = absent,
+#         F126's deliver_to / not-deliver_token / params / resource types, the unreferenced
+#         mis-keyed entry, a response never answered); `chCases` 53 (`plain` 20: the KAT,
+#         a served session, every authored request unprotected, the record's channel, the
+#         openings at the wrong listener, C-0 replay, framing, 65,534-byte bodies, CLOSE =
+#         outcome unknown, an altered response; `tls13` 33: the §2 verdict on facts 8, live
+#         group/ALPN/resumption/early-data/certificate refusals, the exporter against RFC
+#         8446 §7.5 from scratch and against the K-27-3 vector, the vector's first frame
+#         byte-exact, a served tls13 session). Re-pointed, not counted: authEnvFor's proof
+#         is covered by default; R-h's and Q-R R8's test ends sign and name their answers.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1755}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

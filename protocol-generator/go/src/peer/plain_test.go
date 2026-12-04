@@ -69,13 +69,8 @@ func TestPlainSessionLoopback(t *testing.T) {
 
 // K-2 at the responder, every binding: a proof whose declarations is not the hash of
 // the authenticate it arrived with — or that has none — is 401 authentication_failed.
-// absentStatus: a K-1/K-2 field's absence fails only where enforced() (FoldTrigger).
-func absentStatus(ch string) uint64 {
-	if enforced(ch) {
-		return 401
-	}
-	return 200
-}
+// An absent `declarations` fails on every binding (§4.6 step 1, core 0.8.3.27).
+// BEFORE (2026-10-16): absentStatus read FoldTrigger, and absence passed over ecs/tls13.
 
 func TestK2ResponderRefusesOtherDeclarations(t *testing.T) {
 	for _, ch := range threeChannels {
@@ -95,7 +90,7 @@ func TestK2ResponderRefusesOtherDeclarations(t *testing.T) {
 		}{
 			{"control: the authenticate's own hash", func(a Entity) []byte { return a.Hash }, 200},
 			{"another authenticate's hash", func(a Entity) []byte { return authEntity(authFields(me), "key_types").Hash }, 401},
-			{"absent", func(a Entity) []byte { return nil }, absentStatus(ch)},
+			{"absent", func(a Entity) []byte { return nil }, 401},
 		} {
 			w := rawSessionOn(t, ch, ln.Addr().String(), p.LocalPeer())
 			auth := authEntity(authFields(me))

@@ -620,11 +620,24 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   claims; a binding value is only known correct against a second implementation.** **Enforcement:**
   `tools/spike/tls13-interop.sh` (cross-library pairs, both directions); before any peer's `tls13` is called
   done, run it against the go peer. **`tls13` left the spike branch on 2026-10-16 (K-29-1) and the instrument
-  caught it again:** `dev`'s haskell builds STOCK `tls` 2.4.3 (the patch lives only in the spike's
-  `tools/spike/build-hosts.sh`), and `tools/spike/plain-check-interop.sh` on the main-line hosts is 10 of 12 —
-  both cross-library `tls13` pairs fail on the proof's binding, every `ecs` and `plain` pair passes. It fails
-  closed (no session), so it is an interop gap, not a hole. Candidate for a gate: that driver over the main-line
-  hosts, in the M1 re-pin checklist.
+  caught it again:** `dev`'s haskell then built STOCK `tls` 2.4.3 and main-line interop was 10 of 12 (both
+  cross-library `tls13` pairs failed closed on the proof's binding). **Closed the same day by the operator's
+  decision to CARRY the fix, not file it upstream:** `containers/ghc-toolchain/` fetches the Hackage tarball,
+  verifies its sha256 (`a2dd0f85…c551`), applies `patches/tls-2.4.3-f104-exporter-hash-empty.patch` and keeps the
+  pristine tarball beside the patched tree; the peer's `cabal.project` lists `/opt/vendor/tls-2.4.3-f104` as a
+  LOCAL package (not optional — outside the image it fails to resolve instead of building stock). Main-line
+  interop, `plain-check-interop.sh`, is 12 of 12; the same host on stock `tls` is 2 of 4 on `tls13`. **Enforcement:**
+  `test/ExporterVectorSpec.hs` replays `tools/spike/tls13-vector/tls13-exporter-vector.json`'s initiator records through the
+  package (in-memory backend, the vector's `debugSeed`) and pins the exporter; built against stock 2.4.3 its V1
+  row is red with the stock value `a407ee27…`. **A stack upgrade must re-run it** — the patch is pinned to 2.4.3's
+  `Context.hs` and the image build fails closed (two greps) if it stops applying.
+  **Third stack, 2026-10-16 (K-30): system OpenSSL 3.5.7/3.5.8 under lean, ocaml and swift.** Each one's exporter
+  equals RFC 8446 §7.5 *with* `Hash("")` (recomputed from its own key log; the shared vector's `f0add952…`
+  reproduced from its exporter secret), and each ↔ go `tls13` passes both directions. **The plant shows the shape
+  exactly:** a wrong exporter context planted in swift (and in ocaml) left the same-stack pair green and failed both
+  ↔go pairs at setup on the proof's binding. A same-stack pair is not evidence about the exporter; only the
+  cross-stack pair is — and three of our five peers share one stack, so a defect in OpenSSL's exporter would show
+  only on their pairs with go and haskell.
 - **A new check on the CALLER's side locks out every counterpart that has not built the sender's side yet
   (2026-10-15, F113).** The `plain` spike made both M1 spike peers discard unsigned responses (§3a). Against go's
   oracle at `03e8b27` both went from 3 F to 9 F: the six were reentry rows, where the peer dials out and the

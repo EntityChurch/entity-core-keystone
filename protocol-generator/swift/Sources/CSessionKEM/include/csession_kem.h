@@ -1,5 +1,5 @@
 /*
- * csession_kem.h — ML-KEM-768 (FIPS 203) for the session layer (§4.0 0.8.3.26), bound to the
+ * csession_kem.h — ML-KEM-768 (FIPS 203) for the `ecs` binding (ENTITY-CHANNEL-ECS.md §2), bound to the
  * BoringSSL that swift-crypto 3.14.0 already links into this peer (`CCryptoBoringSSL`, every
  * symbol carrying the `CCryptoBoringSSL_` prefix). swift-crypto 3.14.0 exposes no Swift API
  * for ML-KEM, and its `CCryptoBoringSSL` module is not a product, so the three public BoringSSL

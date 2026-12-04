@@ -8,7 +8,8 @@
      AL-2  `once` with no `author` -> 400 invalid_request on the connect path too
      AL-3  a response failing the receive boundary: discarded, counted, NO frame back
      AL-4  a response is routed by request_id AND its `request` name
-     AL-5  the legacy arm's "carries a signature" = a signature targeting the root
+     AL-5  a response's signature is the one targeting its root (F127; until the fold
+           this was the switch's legacy-arm test, and the arm is gone)
      AL-6  a mistyped EXECUTE: after 503 session_closing, before the address gate
      AL-7  the served execute / hello / authenticate types carry audience / once_max_ms *)
 
@@ -181,7 +182,6 @@ let probe (answer : Model.envelope -> string) =
 
 let al_caller ~check =
   let responder = Identity.of_seed (String.make 32 '\x6f') in
-  Transport.enforce_signed_responses := false;
   let resp ?rid (q : Model.envelope) =
     let rid = match rid with Some r -> r | None -> Option.value ~default:"" (Model.text_field q.Model.root "request_id") in
     Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params
@@ -234,14 +234,21 @@ let al_caller ~check =
     let target = Model.make ~typ:"test/grant-token" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 1L) ]) in
     { Model.root = resp q; included = inc [ target; Identity.sign_entity responder target ] }
   in
-  row ~check "AL5a trigger OFF: no request, a signature targeting ANOTHER entity -> heard"
-    (fst (probe (fun q -> fr (other_sig q)))) "accepted";
-  row ~check "AL5b ANTECEDENT: no request, a signature targeting the ROOT -> held to both, discarded"
+  (* AL-5 after the fold (F127, §3.3: "The signature is one whose `target` is the
+     response's root"). AL5a read "trigger OFF: ... heard" and AL5c "trigger ON:
+     discarded"; with the switch gone both arms are one, and AL5d is the F127 row proper:
+     a NAMED response whose only signature by the responder is over another entity. *)
+  row ~check "AL5a no request, a signature targeting ANOTHER entity -> discarded"
+    (fst (probe (fun q -> fr (other_sig q)))) "timed out";
+  row ~check "AL5b no request, a signature targeting the ROOT -> discarded"
     (fst (probe (fun q -> fr (signed_named ~name:false q)))) "timed out";
-  Transport.enforce_signed_responses := true;
-  let on = fst (probe (fun q -> fr (other_sig q))) in
-  Transport.enforce_signed_responses := false;
-  row ~check "AL5c trigger ON: the same response is discarded" on "timed out"
+  let named_other_sig (q : Model.envelope) =
+    let root = with_fields (resp q) [ (Cbor.Text "request", Cbor.Bytes (Model.envelope_name q)) ] in
+    let target = Model.make ~typ:"test/grant-token" (Cbor.Map [ (Cbor.Text "n", Cbor.Uint 2L) ]) in
+    { Model.root; included = inc [ target; Identity.sign_entity responder target ] }
+  in
+  row ~check "AL5d F127: named, signed by the responder only over a grant token -> discarded"
+    (fst (probe (fun q -> fr (named_other_sig q)))) "timed out"
 
 (* ── AL-7 ──────────────────────────────────────────────────────────────────── *)
 

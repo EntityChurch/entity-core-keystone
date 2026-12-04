@@ -24,10 +24,14 @@ let connect_exec ?(rid = "authenticate") op (params : Model.entity) : Model.enti
          ("params", Model.to_cbor params) ])
 
 (* The proof bundle [who] signs over [binding] (role "initiator" unless [role]); [sign]
-   false leaves the signature out. *)
-let proof_inc ?(role = "initiator") ?proof_peer_id ?(sign = true) (who : Identity.t) ~(binding : string) =
+   false leaves the signature out. Since the fold (K-1/K-2 always on) a proof names its
+   binding ([channel], "ecs" unless given) and covers [declared], the declaration entity
+   it travels with (the authenticate params; the hello for a responder). *)
+let proof_inc ?(role = "initiator") ?proof_peer_id ?(sign = true) ?(channel = "ecs") (who : Identity.t)
+    ~(declared : Model.entity) ~(binding : string) =
   let proof =
-    Peer.session_proof ~role ~peer_id:(Option.value ~default:who.Identity.peer_id proof_peer_id) ~binding ()
+    Peer.session_proof ~channel ~declarations:declared.Model.hash ~role
+      ~peer_id:(Option.value ~default:who.Identity.peer_id proof_peer_id) ~binding ()
   in
   let sg = Identity.sign_entity who proof in
   [ (who.Identity.identity_hash, who.Identity.peer_entity); (proof.Model.hash, proof) ]
@@ -36,9 +40,9 @@ let proof_inc ?(role = "initiator") ?proof_peer_id ?(sign = true) (who : Identit
 (* An in-process authenticate on [conn]: the outcome. *)
 let authenticate ?set ?drop ?role ?proof_peer_id ?sign ?binding (p : Peer.t) (conn : Peer.conn) (who : Identity.t) =
   let binding = Option.value ~default:conn.Peer.binding binding in
-  Peer.connect_handler p conn
-    (connect_exec "authenticate" (auth_params ?set ?drop who))
-    ~included:(proof_inc ?role ?proof_peer_id ?sign who ~binding)
+  let params = auth_params ?set ?drop who in
+  Peer.connect_handler p conn (connect_exec "authenticate" params)
+    ~included:(proof_inc ?role ?proof_peer_id ?sign ~channel:conn.Peer.channel who ~declared:params ~binding)
 
 let code_of (o : Peer.outcome) =
   (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
@@ -69,12 +73,14 @@ type client = { s : Session.t; first : Model.envelope }
 
 (* A session to the peer at [port], its first frame authenticated (§4.7); NOT yet
    authenticated ourselves. *)
-let connect ~(port : int) ~(expect : string) : client =
-  match Transport.open_session ~port ~expect () with
+let connect_on ~(binding : Session.binding) ~(port : int) ~(expect : string) : client =
+  match Transport.open_session ~binding ~port ~expect () with
   | Ok (s, first, _) ->
       Unix.setsockopt_float s.Session.fd Unix.SO_RCVTIMEO 5.0;
       { s; first }
   | Error e -> failwith ("Sess.connect: " ^ e)
+
+let connect ~port ~expect = connect_on ~binding:Session.Ecs ~port ~expect
 
 let send_payload (c : client) (payload : string) = Session.write_frame c.s payload
 let send (c : client) (env : Model.envelope) = send_payload c (Wire.frame_of_envelope env)
@@ -111,23 +117,24 @@ let rpc_env (c : client) (env : Model.envelope) =
 
 (* Authenticate as [who] on the client's session: (status, code) and the response. *)
 let authenticate_wire ?set ?drop ?(rid = "authenticate") (c : client) (who : Identity.t) =
+  let params = auth_params ?set ?drop who in
   let env =
-    { Model.root = connect_exec ~rid "authenticate" (auth_params ?set ?drop who);
-      included = proof_inc who ~binding:(Session.binding c.s) }
+    { Model.root = connect_exec ~rid "authenticate" params;
+      included = proof_inc ~channel:(Session.channel c.s) who ~declared:params ~binding:(Session.binding c.s) }
   in
   match rpc_env c env with Some e -> (answer_of e, Some e) | None -> ((-1, "NO FRAME"), None)
 
 (* A session to [port] authenticated as [who]. *)
-let connect_as ~port ~expect (who : Identity.t) : client =
-  let c = connect ~port ~expect in
+let connect_as ?(binding = Session.Ecs) ~port ~expect (who : Identity.t) : client =
+  let c = connect_on ~binding ~port ~expect in
   match authenticate_wire c who with
   | (200, _), _ -> c
   | (st, code), _ -> failwith (Printf.sprintf "Sess.connect_as: authenticate %d %s" st code)
 
 let close (c : client) = Session.close_transport c.s
 
-let serve ?(seed = String.make 32 '\xc0') ?(open_grants = false) ?(conformance = false) () =
+let serve ?(seed = String.make 32 '\xc0') ?(open_grants = false) ?(conformance = false) ?(binding = Session.Ecs) () =
   let p = Peer.create ~seed ~open_grants ~conformance () in
   let sock, port = Transport.listen ~port:0 in
-  let _ : Thread.t = Thread.create (fun () -> Transport.accept_loop p sock) () in
+  let _ : Thread.t = Thread.create (fun () -> Transport.accept_loop ~binding p sock) () in
   (p, port)

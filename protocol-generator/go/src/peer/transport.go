@@ -1,11 +1,11 @@
 package peer
 
 // transport.go — the session transport (§4.0, §4.1, §4.2, §4.8, §4.10 (e)–(h), §4.11,
-// §6.11, §6.12; core 0.8.3.26). Every connection begins with a secure channel
-// (internal/session) and nothing crosses it in the clear: there is no plaintext mode.
-// SPIKE (tls13): the channel is a binding — `ecs` (§4.0's exchange) or `tls13` — named
-// by the dial address and by the listener's configuration, never by bytes; everything
-// below reads a session.Channel and nothing of either binding's internals.
+// §6.11, §6.12; core 0.8.3.27). Every connection runs over a channel provided by a
+// registered binding (§4.0a): `ecs` (ENTITY-CHANNEL-ECS), `tls13` (ENTITY-CHANNEL-TLS13)
+// or `plain` (ENTITY-CHANNEL-PLAIN, not secure: the operator's opt-in, never a default) —
+// named by the dial address and by the listener's configuration, never by bytes;
+// everything below reads a session.Channel and nothing of any binding's internals.
 //
 // CONCURRENCY MODEL (profile [concurrency].style = goroutines): one reader goroutine per
 // session demultiplexes inbound frames by root type (§4.1 symmetry). An EXECUTE_RESPONSE
@@ -83,6 +83,9 @@ type transportIO struct {
 type pendingCall struct {
 	ch  chan Envelope
 	req []byte
+	// answered: this call has accepted its answer; any later one is not "an envelope
+	// the caller sent and has not had answered" (§3.3) and is discarded.
+	answered *atomic.Bool
 }
 
 // SignResponses and VerifyResponses are the §3a bench toggles (SPIKE plain §3). Both
@@ -163,19 +166,6 @@ func (io *transportIO) signedBySessionPeer(env Envelope) bool {
 	return ok && VerifySignature(sig, io.c.remotePeer)
 }
 
-// signedAtAll: the response's included carries any system/signature targeting its root.
-func (io *transportIO) signedAtAll(env Envelope) bool {
-	for _, e := range env.Included {
-		if e.Type != "system/signature" {
-			continue
-		}
-		if t, ok := e.Bytes("target"); ok && bytesEqual(t, env.Root.Hash) {
-			return true
-		}
-	}
-	return false
-}
-
 // DiscardedResponses counts responses a caller discarded under §3a (tests, -check).
 var DiscardedResponses atomic.Int64
 
@@ -216,39 +206,26 @@ func (io *transportIO) writeFramed(env Envelope) error {
 	return io.sc.WriteData(frame)
 }
 
-// routeResponse delivers an EXECUTE_RESPONSE to its awaiting caller. One that answers
-// nothing outstanding on this session is discarded (§4.2a).
-//
-// SPIKE plain (§3a): it must also verify — signed by the session's peer and naming the
-// request it is routed to — or it is discarded silently and the request waits on.
+// routeResponse delivers an EXECUTE_RESPONSE to its awaiting caller (§3.3, §6.11 (b);
+// core 0.8.3.27). It is routed by request_id and accepted only by §3.3's tests: signed
+// by the session's peer with a signature whose `target` is the response's root, and a
+// `request` naming an envelope this end sent on this session and has not had answered.
+// Anything else — a response to nothing outstanding included — is discarded and
+// counted (§3.3 "A caller SHOULD count the responses it discards"), nothing is written
+// back (§3.3 "A response is never answered"), and the request it claims stays
+// outstanding. This holds on every binding.
+// BEFORE (2026-10-16, FoldTrigger OFF): over a secure binding a response with neither a
+// signature nor `request` was heard by its request_id alone; and one answering nothing
+// outstanding was dropped without being counted.
 func (io *transportIO) routeResponse(env Envelope) {
 	requestID, _ := env.Root.Text("request_id")
 	io.pendingMu.Lock()
 	calls := append([]pendingCall(nil), io.pending[requestID]...)
 	io.pendingMu.Unlock()
-	if len(calls) == 0 {
-		return
-	}
-	// Carried-request DRAFT 6 §3a: a response with no `request` ends nothing, signed or
-	// not, refusal or not — no response is matched by request_id alone (DRAFT 4's
-	// id-only arm is withdrawn). It is counted and the call waits on.
-	_, named := env.Root.Field("request")
-	if !named && !io.signedAtAll(env) && !enforced(io.sc.ChannelName()) {
-		// Emit first, enforce second (FoldTrigger): a response with neither a signature
-		// nor `request`, from a seat that has not built §3a, is heard by its request_id
-		// on a secure binding until the fold. One carrying either is held to both.
-		select {
-		case calls[0].ch <- env:
-		default:
-		}
-		return
-	}
-	if !named {
-		DiscardedResponses.Add(1)
-		return
-	}
 	for _, pc := range calls {
-		if io.responseHolds(env, pc.req) {
+		// A call already answered is not "an envelope the caller sent and has not had
+		// answered" (§3.3): a second answer to it is discarded.
+		if io.responseHolds(env, pc.req) && pc.answered.CompareAndSwap(false, true) {
 			select {
 			case pc.ch <- env:
 			default:
@@ -281,7 +258,7 @@ func (io *transportIO) outboundWithin(req Envelope, d time.Duration) (Envelope, 
 		io.pendingMu.Unlock()
 		return Envelope{}, false, false
 	}
-	io.pending[requestID] = append(io.pending[requestID], pendingCall{ch: ch, req: req.Name()})
+	io.pending[requestID] = append(io.pending[requestID], pendingCall{ch: ch, req: req.Name(), answered: new(atomic.Bool)})
 	io.pendingMu.Unlock()
 	defer func() {
 		io.pendingMu.Lock()
@@ -393,20 +370,29 @@ func rootReadsAsResponse(payload []byte) bool {
 	return ok && typ.Kind == cbor.KindText && typ.Text == "system/protocol/execute/response"
 }
 
-// executeFieldsTyped reports whether every EXECUTE field the dispatch reads, where
-// present, has its declared type. Absence is the dispatch's to judge (a missing `uri`
-// is §6.5's invalid_path, not a decode failure).
+// executeFieldsTyped is §5.2's member-types step (core 0.8.3.27): every member §3.2
+// declares for system/protocol/execute, where present, has its declared type — "`uri`,
+// `operation`, `audience` and `deliver_to` included". A field §3.2 does not declare is
+// open content (§2.10) and is not judged here. Absence is the dispatch's to judge (a
+// missing `uri` is §6.5's invalid_path, not a type failure).
+// BEFORE (2026-10-16, AL-6): `deliver_token` was typed, a field §3.2 does not declare
+// (it is EXTENSION-SUBSCRIPTION's), and `deliver_to`, `resource` and `bounds` were not.
 func executeFieldsTyped(exec Entity) bool {
 	kinds := map[string][]cbor.Kind{
-		"request_id":    {cbor.KindText},
-		"uri":           {cbor.KindText},
-		"operation":     {cbor.KindText},
-		"audience":      {cbor.KindText}, // K-29-1 AL-6
-		"author":        {cbor.KindBytes},
-		"capability":    {cbor.KindBytes},
-		"deliver_token": {cbor.KindBytes}, // K-29-1 AL-6
-		"expires_at":    {cbor.KindUint},
-		"once":          {cbor.KindBool},
+		"request_id": {cbor.KindText},  // primitive/string
+		"uri":        {cbor.KindText},  // system/tree/path
+		"operation":  {cbor.KindText},  // primitive/string
+		"resource":   {cbor.KindMap},   // system/protocol/resource-target
+		// `params` is NOT typed here: core §3.2 declares it `core/entity` and
+		// ENTITY-NATIVE-TYPE-SYSTEM 4.8 §9.5 `primitive/any`, so the text does not say
+		// which kind a member-types refusal would judge (the post-merge review lists it).
+		"bounds":     {cbor.KindMap},   // system/bounds
+		"deliver_to": {cbor.KindMap},   // system/delivery-spec
+		"author":     {cbor.KindBytes}, // system/hash
+		"capability": {cbor.KindBytes}, // system/hash
+		"audience":   {cbor.KindText},  // system/peer-id
+		"expires_at": {cbor.KindUint},  // primitive/uint
+		"once":       {cbor.KindBool},  // primitive/bool
 	}
 	for k, want := range kinds {
 		v, ok := exec.Field(k)
@@ -775,7 +761,7 @@ func (l *Listener) acceptLoop() {
 	}
 }
 
-// serveSession is the responder: §4.0's exchange, the first frame (§4.1, §4.4), the
+// serveSession is the responder: the binding's exchange (§4.0a), the first frame (§4.1, §4.4), the
 // pre-establishment phase (§4.2), then the established session.
 func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 	if !p.takeHandshake() { // (h)
@@ -874,38 +860,19 @@ func sessionProof(channel, role, peerID string, h, declarations []byte) Entity {
 	))
 }
 
-// FoldTrigger is the one switch that turns "emit first" into "enforce" on a secure
-// binding (channel DRAFT 4 §3/§10 and carried-request §3a, F113; go A-79). OFF on dev
-// until the fold: over ecs and tls13 a proof without `channel`/`declarations` is
-// accepted, and a response with neither a signature nor `request` is heard by its
-// request_id. A field that IS present is held to its rule always, and over `plain`
-// (not a secure binding) everything is enforced from the first build.
-var FoldTrigger = false
-
-// enforced: absence is a failure on this binding.
-func enforced(channel string) bool { return FoldTrigger || !session.Secure(channel) }
-
-// proofNamesThis is K-1 and K-2 at a verifier: a proof that carries `channel` must
-// name the binding this session runs, and one that carries `declarations` must name
-// the declaration entity it arrived with. Absence fails only where enforced().
+// proofNamesThis is §4.6 step 1's `channel` and `declarations` at the responder, and
+// §4.7's at the initiator (core 0.8.3.27): the proof names the binding this session
+// runs on (§4.0a) and the content hash of the declaration it arrived with. A proof with
+// no `channel` or no `declarations` fails, on every binding.
+// BEFORE (2026-10-16): FoldTrigger, OFF, accepted their absence over ecs and tls13 (go
+// A-79's "emit first, enforce second"); the fold was that switch's one event.
 func proofNamesThis(proof Entity, channel string, declared []byte) bool {
 	ch, ok := proof.Field("channel")
-	if ok {
-		if ch.Kind != cbor.KindText || ch.Text != channel {
-			return false
-		}
-	} else if enforced(channel) {
+	if !ok || ch.Kind != cbor.KindText || ch.Text != channel {
 		return false
 	}
 	d, ok := proof.Field("declarations")
-	if ok {
-		if d.Kind != cbor.KindBytes || !bytesEqual(d.Bytes, declared) {
-			return false
-		}
-	} else if enforced(channel) {
-		return false
-	}
-	return true
+	return ok && d.Kind == cbor.KindBytes && bytesEqual(d.Bytes, declared)
 }
 
 // preEstablishment is §4.2's first rule at the responder: accept only `authenticate`
@@ -1204,7 +1171,7 @@ func requireOK(env Envelope, step string) error {
 	return &HandshakeError{Step: step, Status: status, Code: code}
 }
 
-// Handshake runs the initiator: §4.0's exchange, §4.7's authentication of the
+// Handshake runs the initiator: the binding's exchange (§4.0a), §4.7's authentication of the
 // responder's first frame (any failure ends the session with no frame), then
 // `authenticate` (§4.6) and the §4.4 grant in its response.
 func (cc *ClientConnection) Handshake(local Identity) error {
@@ -1463,6 +1430,13 @@ func responseResult(env Envelope) (Entity, bool) {
 	return e, true
 }
 
+// ResponseSignedByPeer reports whether a response carries a signature whose target is
+// its root, by this session's peer, that verifies (§3.3) — whether or not it names a
+// request. For a refusal that carries no `request` (the receive boundary, §4.11).
+func (cc *ClientConnection) ResponseSignedByPeer(env Envelope) bool {
+	return cc.io.signedBySessionPeer(env)
+}
+
 // ResponseStatus returns the status of an EXECUTE_RESPONSE envelope.
 func ResponseStatus(env Envelope) uint64 {
 	s, _ := env.Root.Uint("status")
@@ -1506,6 +1480,10 @@ type ExecOptions struct {
 	// (a carried request under its author's own grant). Nil → the session grant.
 	Capability      *Entity
 	CapabilityChain []Entity
+	// Extra: members appended to the EXECUTE's data before it is signed — a check's
+	// way to send what this peer never writes on its own (`once: false`, §3.2). A key
+	// BuildExecute also writes makes the entity unencodable.
+	Extra []cbor.Pair
 }
 
 // NoExpiry asks BuildExecute for a request with no `expires_at`.
@@ -1535,6 +1513,9 @@ func (cc *ClientConnection) BuildExecute(local Identity, uri, operation string, 
 	}
 	if o.Once {
 		opts = append(opts, withOnce())
+	}
+	if len(o.Extra) > 0 {
+		opts = append(opts, withExtra(o.Extra))
 	}
 	rid := o.RequestID
 	if rid == "" {

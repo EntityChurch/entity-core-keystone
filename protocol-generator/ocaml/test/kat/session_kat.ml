@@ -151,7 +151,7 @@ let () =
   (* transport: each row through the peer's own [Session] framing at both ends *)
   let session_on noise role =
     let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-    (Session.make ~fd:a ~noise ~role, b)
+    (Session.make ~fd:a ~noise ~role (), b)
   in
   let si, si_far = session_on (noise_of i) Session.Initiator in
   let sr, sr_far = session_on (noise_of r) Session.Responder in

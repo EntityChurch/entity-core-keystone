@@ -31,27 +31,17 @@ let pre_auth_seconds = ref 10.0
 (* §4.0 Close: a drain MAY be cut off after a declared deadline (RECOMMENDED 30 s). *)
 let drain_seconds = 30.0
 
-(* ── §3a at the caller: emit first, enforce second (carried-request DRAFT 3 F113,
-   DRAFT 7 §3a) ─────────────────────────────────────────────────────────────
+(* ── §3.3 at the caller (0.8.3.27): a response is accepted only when signed and named ──
 
-   THE FOLD TRIGGER. [enforce_signed_responses] is the ONE switch, and it is OFF on
-   `dev`: on `ecs` (a secure binding) a caller hears an unsigned response until the fold
-   that lands §3a, since the channel protects it and the seats that have not built §3a
-   are still conformant to the landed text.
-     OFF: a response carrying NEITHER a signature NOR `request` is heard, matched by
-          `request_id` as before §3a. A response carrying a signature OR `request` is
-          held to BOTH, always: a signature by the session's peer verifying under its
-          identity key, and `request` naming an envelope this caller sent on this
-          session (routed by request_id, then checked by name) and has not had
-          answered. Failing -> discarded, counted, and the request waits on to its
-          deadline. A signed response with no `request` ends nothing (§12d, go's
-          reading confirmed).
-     ON:  every response must be signed and named; anything else is discarded.
-   PLANT (the planted trigger test): make the check unconditional (the spike's
-   behaviour) -> test/m1_draft7.ml's "D7 OFF arm" rows go red. *)
-let enforce_signed_responses = ref false
+   "A caller accepts a response only when [MUST] its wrapper is closed (§3.1), its
+   signature verifies under the identity key of the peer the request was sent to, and
+   its `request` names an envelope the caller sent and has not had answered" -- on EVERY
+   binding. Anything else is discarded and counted, and the request it claims to answer
+   stays outstanding until its deadline. (Until the fold this was behind one switch,
+   OFF: an unsigned, unnamed response was heard on `ecs`, matched by request_id. The
+   switch and its off arm are removed, not left defaulted on.) *)
 
-(* §3a: "A caller SHOULD count the responses it discards." *)
+(* §3.3: "A caller SHOULD count the responses it discards." *)
 let discarded_responses = Atomic.make 0
 
 type pending_call = {
@@ -104,19 +94,6 @@ let respond (io : io) ?request (env : Model.envelope) : unit =
   let env = match io.signer with Some p -> Peer.sign_response p ?request env | None -> env in
   write_framed io env
 
-(* Does [env] carry a signature over its ROOT? K-29-1 alignment AL-5: the legacy arm's
-   "carries a signature" is a system/signature in `included` whose `target` is the
-   response root's content hash. A signature over anything else (authenticate's grant
-   token, a capability link) does not count, so a not-yet-§3a seat's authenticate
-   response is still heard with the trigger OFF. (Until the alignment ANY
-   system/signature counted.) PLANT P-AL5: any system/signature again -> AL5a red. *)
-let carries_signature (env : Model.envelope) : bool =
-  let root_hash = env.Model.root.Model.hash in
-  List.exists
-    (fun (_, (e : Model.entity)) ->
-      String.equal e.Model.typ "system/signature" && Model.bytes_field e "target" = Some root_hash)
-    env.Model.included
-
 (* K-29-1 alignment AL-3: does a frame the receive boundary refused read as a RESPONSE?
    It decodes as CBOR (liberally: non-canonical members read through) and the `type` of
    its root map's `root` entity is the text system/protocol/execute/response. Such a
@@ -132,23 +109,20 @@ let refused_frame_is_response (payload : string) : bool =
       | None -> false
       | exception _ -> false)
 
-(* Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11(b), §3a).
-   Answers whether it was ACCEPTED; anything not accepted is discarded and counted, and
-   the request it claims to answer stays outstanding. A response whose wrapper is not
-   closed never gets here: [Wire.envelope_of_frame] refuses it at the boundary. *)
+(* Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11(b), §3.3):
+   by request_id, then accepted only by its `request` and its signature -- the one whose
+   `target` is the response root ([Peer.response_signed_by]; F127: a grant token's
+   signature decides nothing). Answers whether it was ACCEPTED; anything not accepted is
+   discarded and counted, and the request it claims to answer stays outstanding. A
+   response whose wrapper is not closed never gets here: [Wire.envelope_of_frame]
+   refuses it at the boundary and [read_loop] discards it.
+   PLANT P-SW: hear an unsigned, unnamed response by request_id again (the off arm) ->
+   "T1 an unsigned, unnamed response is discarded" red. *)
 let route_response (io : io) (env : Model.envelope) : bool =
   let root = env.Model.root in
   let request_id = Option.value ~default:"" (Model.text_field root "request_id") in
   let fill (pc : pending_call) = pc.slot := Some env; Condition.broadcast pc.cond; true in
   let accepted =
-    if Model.field root "request" = None && not (carries_signature env) then
-      (* neither signature nor name: a seat that has not built §3a *)
-      (not !enforce_signed_responses)
-      && locked io (fun () ->
-             match List.find_opt (fun pc -> String.equal pc.rid request_id && !(pc.slot) = None) io.pending with
-             | Some pc -> fill pc
-             | None -> false)
-    else
       match Model.bytes_field root "request", io.remote_of () with
       | Some name, Some responder when Peer.response_signed_by ~responder env ->
           locked io (fun () ->
@@ -169,7 +143,14 @@ let route_response (io : io) (env : Model.envelope) : bool =
 
 type reply = [ `Reply of Model.envelope | `Closed | `Not_admitted | `Timeout ]
 
-let ended_outcome io : reply = if io.peer_closed then `Not_admitted else `Closed
+(* §4.0 Close (3) (0.8.3.27): what a received CLOSE proves depends on the binding. Over
+   a secure one the other end sent it, so each request outstanding at it was NOT
+   ADMITTED. Over one that is not secure (plain) anyone on the path can write a CLOSE:
+   it ends the direction and proves nothing more, so outstanding requests have an
+   UNKNOWN outcome, as after connection_broken ([`Closed]).
+   PLANT P-CL: [`Not_admitted] on every binding -> "plain: a CLOSE proves nothing" red. *)
+let ended_outcome io : reply =
+  if io.peer_closed && Session.secure io.session then `Not_admitted else `Closed
 
 (* Send a request on the session and await its correlated response. With [deadline_s]
    the deadline belongs to THIS call (a timer thread on a private pipe, §6.11(c)),
@@ -473,8 +454,10 @@ let wire_seam (io : io) (conn : Peer.conn) =
                        | `Not_admitted -> `Closed
                        | (`Reply _ | `Closed | `Timeout) as r -> r)
 
-(* Serve one accepted connection as the responder. *)
-let serve_connection (peer : Peer.t) ?(address = "") (fd : Unix.file_descr) : unit =
+(* Serve one accepted connection as the responder, over the ONE binding this listener
+   serves (core §4.0a: named by the address; a listener serving plain is the operator's
+   opt-in, ENTITY-CHANNEL-PLAIN.md §4 rule 3). *)
+let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (fd : Unix.file_descr) : unit =
   if not (Peer.admit peer.Peer.handshakes) then (try Unix.close fd with _ -> ())   (* §4.10(h) *)
   else begin
     let ticket = pre_auth_enter fd in
@@ -498,11 +481,11 @@ let serve_connection (peer : Peer.t) ?(address = "") (fd : Unix.file_descr) : un
       Mutex.unlock pre_auth_lock;
       pre_auth_leave ticket
     in
-    match Session.respond fd with
+    match Session.respond_on binding fd with
     | exception e -> debug "handshake ended: %s" (Printexc.to_string e); done_pre_auth (); (try Unix.close fd with _ -> ())
     | s -> (
         let io = make_io ~peer s in
-        let conn = Peer.new_conn ~binding:(Session.binding s) () in
+        let conn = Peer.conn_of_session s in
         wire_seam io conn;
         let ended () = done_pre_auth (); close_io io; Session.close_transport s in
         match write_framed io (Peer.first_frame peer conn) with
@@ -567,12 +550,12 @@ let string_of_sockaddr = function
   | Unix.ADDR_INET (a, p) -> Unix.string_of_inet_addr a ^ ":" ^ string_of_int p
   | Unix.ADDR_UNIX s -> s
 
-let accept_loop (peer : Peer.t) (sock : Unix.file_descr) : unit =
+let accept_loop ?(binding = Session.Ecs) (peer : Peer.t) (sock : Unix.file_descr) : unit =
   let rec loop () =
     match (try Some (Unix.accept sock) with _ -> None) with
     | Some (fd, addr) ->
         let address = string_of_sockaddr addr in
-        let _ : Thread.t = Thread.create (fun () -> serve_connection peer ~address fd) () in
+        let _ : Thread.t = Thread.create (fun () -> serve_connection peer ~binding ~address fd) () in
         loop ()
     | None -> ()
   in
@@ -583,13 +566,22 @@ let accept_loop (peer : Peer.t) (sock : Unix.file_descr) : unit =
 (* A dial names a peer (§4.7): [expect] is the peer_id the caller chose. Runs the key
    exchange, authenticates the responder from its first frame (any failure ends the
    session with no frame), and returns the session with the responder's first frame. *)
-let open_session ~(port : int) ?(host = Unix.inet_addr_loopback) ~(expect : string) ()
+(* [binding] is the one the address names (§4.0a); there is no fallback to another, and
+   a failed dial is never redialed over plain (ENTITY-CHANNEL-PLAIN.md §4 rule 2). *)
+let rec open_session ?(binding = Session.Ecs) ~(port : int) ?(host = Unix.inet_addr_loopback) ~(expect : string) ()
+    : (Session.t * Model.envelope * Model.entity, string) result =
+  open_session_as ~binding ~port ~host ~expect:(Some expect) ()
+
+(* [expect] None is a PROBE dial (the host's -check client): it names no peer, so the
+   peer it authenticates is the one the responder's proof names, held to every other
+   §4.7 check. The peer itself only ever dials a named peer. *)
+and open_session_as ~binding ~(port : int) ~host ~(expect : string option) ()
     : (Session.t * Model.envelope * Model.entity, string) result =
   let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   match Unix.connect fd (Unix.ADDR_INET (host, port)) with
   | exception e -> (try Unix.close fd with _ -> ()); Error (Printexc.to_string e)
   | () -> (
-      match Session.initiate fd with
+      match Session.initiate_on binding fd with
       | exception Session.Abort why -> (try Unix.close fd with _ -> ()); Error ("session: " ^ why)
       | exception e -> (try Unix.close fd with _ -> ()); Error ("session: " ^ Printexc.to_string e)
       | s -> (
@@ -601,22 +593,38 @@ let open_session ~(port : int) ?(host = Unix.inet_addr_loopback) ~(expect : stri
               match Wire.envelope_of_frame payload with
               | exception _ -> fail "first frame did not decode"
               | env -> (
-                  match Peer.verify_first_frame ~expect ~binding:(Session.binding s) env with
+                  let expect =
+                    match expect with
+                    | Some e -> e
+                    | None -> (
+                        match Peer.the_proof env.Model.included with
+                        | Some pr -> Option.value ~default:"" (Model.text_field pr "peer_id")
+                        | None -> "")
+                  in
+                  match Peer.verify_first_frame ~channel:(Session.channel s) ~expect ~binding:(Session.binding s) env with
                   | Error why -> fail ("first frame: " ^ why)
                   | Ok responder -> Ok (s, env, responder)))))
 
-type link = { io : io; conn : Peer.conn; first_frame : Model.envelope; auth_response : Model.envelope }
+type link = {
+  io : io;
+  conn : Peer.conn;
+  first_frame : Model.envelope;
+  auth_request : Model.envelope;   (* the authenticate this end wrote: its name is what the response names *)
+  auth_response : Model.envelope;
+}
 
 (* Dial [expect] at [port] as [peer], authenticate, and serve the session (either end
    may send an EXECUTE once established). [grant]: the capability this peer grants the
    responder in `authenticate` (§4.4: a serving peer that dials sends at least its
    floor), minted by default under the same rule as a handshake. *)
-let dial (peer : Peer.t) ~(port : int) ?host ~(expect : string) () : (link, string) result =
-  match open_session ~port ?host ~expect () with
+let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.inet_addr_loopback) ?expect () :
+    (link, string) result =
+  match open_session_as ~binding ~port ~host ~expect () with
   | Error e -> Error e
   | Ok (s, first_frame, responder) -> (
+      let expect = Option.value ~default:"" (Identity.peer_id_of responder) in
       let io = make_io ~peer s in
-      let conn = Peer.new_conn ~binding:(Session.binding s) () in
+      let conn = Peer.conn_of_session s in
       conn.Peer.remote_peer_id <- Some expect;
       conn.Peer.remote_peer <- Some responder;
       wire_seam io conn;
@@ -624,7 +632,8 @@ let dial (peer : Peer.t) ~(port : int) ?host ~(expect : string) () : (link, stri
       (* F108: the authenticate's request_id comes from the one random allocator too. *)
       let auth_rid = Peer.random_request_id () in
       let auth =
-        Peer.authenticate_envelope ~identity:peer.Peer.identity ~binding:(Session.binding s) ~request_id:auth_rid ~grant ()
+        Peer.authenticate_envelope ~channel:(Session.channel s) ~identity:peer.Peer.identity ~binding:(Session.binding s)
+          ~request_id:auth_rid ~grant ()
       in
       (* Before the authenticate response only responses are expected; an EXECUTE from
          the responder before it has established the session ends it. *)
@@ -657,14 +666,16 @@ let dial (peer : Peer.t) ~(port : int) ?host ~(expect : string) () : (link, stri
               Peer.record_connection peer conn ~session:(session_id conn) ~address:(string_of_int port) ~status:"closed")
           ()
       in
-      match request io auth with
+      (* Bounded like the responder's pre-authentication wait (§4.10(f)): an authenticate
+         answered by nothing the caller can accept (unsigned, unnamed) never ends a wait. *)
+      match request ~deadline_s:!pre_auth_seconds io auth with
       | `Reply resp when Model.uint_field resp.Model.root "status" = Some 200L ->
           (match Model.field resp.Model.root "result" with
            | Some r -> conn.Peer.remote_grant <- Some (Model.of_cbor r, resp.Model.included)
            | None -> ());
           Peer.record_connection peer conn ~session:(session_id conn) ~address:(string_of_int port) ~status:"active";
           live_add io conn;
-          Ok { io; conn; first_frame; auth_response = resp }
+          Ok { io; conn; first_frame; auth_request = auth; auth_response = resp }
       | `Reply resp ->
           let code =
             match Model.field resp.Model.root "result" with

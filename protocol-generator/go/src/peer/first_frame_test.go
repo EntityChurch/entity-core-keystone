@@ -128,7 +128,7 @@ func TestFirstFrameChecks(t *testing.T) {
 			return e
 		}, ""},
 		// K-2 (SPIKE plain §1): the proof covers the hello it arrived with.
-		// (5) a proof WITHOUT declarations is accepted on ecs until the fold: TestFoldTriggerProof.
+		// (5) a proof WITHOUT channel or declarations fails on every binding: TestFoldProofFieldsOnEveryBinding.
 		{"(5) K-2 proof covers another hello", func() Envelope {
 			return firstFrameWith(p, h, nil, set("declarations", cbor.Bytes(randomBytes(33))))
 		}, ""},

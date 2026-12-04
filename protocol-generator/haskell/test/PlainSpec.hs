@@ -229,8 +229,8 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                 -- the genuine proof and its signature out, the bare proof and its signature in
                 noDecl = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e /= "system/protocol/connect/session-proof", bytesField e "target" `notElem` proofHashes] ++ [(entHash bare, bare), (entHash bareSig, bareSig)]}
             run altered `shouldReturn` (401, Just "authentication_failed")
-            -- absence fails only where enforced (the fold trigger; plain always)
-            fst <$> run noDecl `shouldReturn` (if enforced chan then 401 else 200)
+            -- 0.8.3.27 §4.6 step 1: a proof with no declarations fails, on every binding
+            fst <$> run noDecl `shouldReturn` 401
             fst <$> run env `shouldReturn` 200
           it ("(K2-I " ++ show chan ++ ") the initiator: a hello altered under its proof, or a proof with no declarations, fails §4.7") $ do
             h <- newH False
@@ -245,7 +245,7 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
                 noDecl = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e == "system/peer"] ++ [(entHash bare, bare), (entHash bareSig, bareSig)]}
                 verdict = either Left (const (Right ())) . verifyResponderFrame chan testBinding (Just pid)
             verdict altered `shouldSatisfy` either (const True) (const False)
-            verdict noDecl `shouldSatisfy` either (const (enforced chan)) (const (not (enforced chan)))
+            verdict noDecl `shouldSatisfy` either (const True) (const False)
             verdict env `shouldBe` Right ()
       )
       [ChanEcs, ChanTls13, ChanPlain]
@@ -301,33 +301,32 @@ spec = describe "spike plain: K-2, the plain binding, §3a, CLOSE, carried reque
         writeEnv ch genuine >> pure ()
       take 5 (label r) `shouldBe` "reply"
 
-  -- The fold trigger (F113; channel DRAFT 4 §3/§10, carried-request §3a: emit first,
-  -- enforce second). OFF on dev: over a secure binding a BARE response (neither a
-  -- signature nor @request@) is heard by its request_id, and a proof without K-1/K-2
-  -- is accepted; over plain both are refused; with the trigger ON, refused everywhere.
-  -- PLANTS: FT1 'enforcedWith' always True -> (T1), (T5 off); FT2 it ignores the
-  -- trigger -> (T4), (T5 on); FT3 it treats plain as secure -> (T2), (T5 plain).
-  describe "the fold trigger (F113): emit first, enforce second" $ do
+  -- The fold (0.8.3.27): §3.3 (every response signed and naming its request), K-1
+  -- and K-2 hold on EVERY binding, and there is no switch. These rows replace the
+  -- fold trigger's T1–T5, which drove the switch both ways while it was OFF on dev
+  -- (a bare response heard by its request_id, and a proof without channel /
+  -- declarations accepted, over a secure binding). The plants FT1–FT3 named the
+  -- switch and retire with it.
+  -- PLANTS: FA1 re-open the legacy arm (a bare response heard by its request_id on a
+  -- secure binding) -> (T1 ecs); FA2 'proofNamesThisChannel' accepts an absent
+  -- channel on a secure binding -> (T5); FA3 'proofCoversDeclarations' accepts absent
+  -- declarations on a secure binding -> (T5), (K2-R ecs/tls13), (K2-I ecs/tls13).
+  describe "the fold (0.8.3.27): one rule on every binding, no switch" $ do
     let bare req = forged req Nothing []
-    it "(T1) ecs, trigger off: a bare response is heard by its request_id" $ within $ do
-      r <- outcomeWith ChanEcs (\_ ch req -> writeEnv ch (bare req) >> pure ())
-      take 5 (label r) `shouldBe` "reply"
-    it "(T2) plain: a bare response is discarded" $ within $ do
-      r <- outcomeWith ChanPlain (\_ ch req -> writeEnv ch (bare req) >> pure ())
-      label r `shouldBe` "timed out"
-    it "(T3) ecs, trigger off: a named unsigned response is held to both, discarded" $ within $ do
+    mapM_
+      ( \chan -> it ("(T1 " ++ show chan ++ ") a bare response (no signature, no request) is discarded, and the request times out") $ within $ do
+          r <- outcomeWith chan (\_ ch req -> writeEnv ch (bare req) >> pure ())
+          label r `shouldBe` "timed out"
+      )
+      [ChanEcs, ChanPlain]
+    it "(T3) ecs: a named unsigned response is discarded" $ within $ do
       r <- outcomeWith ChanEcs (\_ ch req -> writeEnv ch (forged req (Just (envelopeName req)) []) >> pure ())
       label r `shouldBe` "timed out"
-    it "(T4) the routing decision, by trigger and binding" $ do
-      let e = bare (Envelope (makeConnectExecute "t4" "renew" (makeEntity "primitive/any" (VMap []))) [])
-      [legacyArm t k e | t <- [False, True], k <- [ChanEcs, ChanTls13, ChanPlain]]
-        `shouldBe` [True, True, False, False, False, False]
-    it "(T5) a proof without channel/declarations, by trigger and binding" $ do
+    it "(T5) a proof without channel and declarations fails both checks, on every binding" $ do
       let pr = makeEntity "system/protocol/connect/session-proof" (VMap [(VText "role", VText "initiator")])
           decl = makeEntity "primitive/any" (VMap [])
-      [ (proofNamesThisChannelWith t k pr, proofCoversDeclarationsWith t k pr decl)
-        | t <- [False, True], k <- [ChanEcs, ChanTls13, ChanPlain] ]
-        `shouldBe` [(True, True), (True, True), (False, False), (False, False), (False, False), (False, False)]
+      [ (proofNamesThisChannel k pr, proofCoversDeclarations k pr decl) | k <- [ChanEcs, ChanTls13, ChanPlain] ]
+        `shouldBe` replicate 3 (False, False)
 
   describe "carried-request DRAFT 6/7 §3a: a root that does not type as an EXECUTE, and the caller's name test" $ do
     mapM_

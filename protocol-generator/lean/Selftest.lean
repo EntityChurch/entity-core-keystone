@@ -684,14 +684,14 @@ def authEnvFor (k : EntityCore.Identity.Self) (h : ByteArray) (rid : String := "
     (set : List (String × Value) := []) (drop : List String := [])
     (proofSet : List (String × Value) := []) (sign : Bool := true)
     (signer : Option EntityCore.Identity.Self := none) (extra : List Entity := [])
-    (covered : Bool := false) : Envelope :=
+    (covered : Bool := true) (channel : String := "ecs") : Envelope :=
   let params := make "system/protocol/connect/authenticate" (rfFields
     [ ("peer_id", .text k.peerId), ("public_key", .bytes k.publicKey), ("key_type", .text "ed25519"),
       ("protocols", .array [.text "entity-core/1.0"]), ("timestamp", .uint 1),
       ("hash_formats", .array [.text "ecfv1-sha256"]), ("key_types", .array [.text "ed25519"]) ] set drop)
   let proof := make "system/protocol/connect/session-proof" (rfFields
     ([ ("role", .text "initiator"), ("peer_id", .text k.peerId), ("binding", .bytes h) ]
-     ++ (if covered then [("channel", .text "ecs"), ("declarations", .bytes params.hash)] else [])) proofSet [])
+     ++ (if covered then [("channel", .text channel), ("declarations", .bytes params.hash)] else [])) proofSet [])
   let sig := EntityCore.Identity.signEntity (signer.getD k) proof
   let exec := make "system/protocol/execute" (.map
     [ (.text "request_id", .text rid), (.text "uri", .text "system/protocol/connect"),
@@ -1334,9 +1334,10 @@ def rfCases : IO (List (String × Bool × Bool)) := do
     let e := authEnvFor clientSelf testH "rf-1"
     { e with included := e.included.filter (fun kv => kv.2.typ != "system/protocol/connect/session-proof") }
   let b4 ← dAns peer (← sessConn) noProof
-  -- K-1 / K-2 (channel DRAFT 3, step 1): a proof naming another binding, or covering
-  -- other declarations, is a failed proof; one covering its own is admitted; absence is
-  -- still accepted on dev (A-79), which every row above relies on.
+  -- §4.6 step 1 (0.8.3.27): a proof naming another binding, or covering other
+  -- declarations, is a failed proof; one covering its own is admitted. Every row above now
+  -- sends a covered proof (`authEnvFor`'s `covered` defaults on since the fold); absence is
+  -- refused, rowed in FOLD-K below.
   let k1 ← rfAuth peer (← sessConn) true [] [] [("channel", .text "tls13")]
   let k2 ← rfAuth peer (← sessConn) true [] []
     [("declarations", .bytes (make "test/k2-other" (.map [(.text "n", .uint 2)])).hash)]
@@ -1685,7 +1686,8 @@ def isReply : Option EntityCore.Peer.OutboundResult → Bool
 
 def rhTransport : IO (List (String × Bool × Bool)) := do
   let (s, c) ← loopPair
-  let cio ← EntityCore.Transport.ConnIO.new s
+  -- the test end plays the session's peer `ySelf`, and signs and names what it answers (§3.3)
+  let cio ← EntityCore.Transport.ConnIO.new s none (some (← IO.mkRef (some ySelf.peerEntity)))
   let _ ← IO.asTask (EntityCore.Transport.readLoop cio (fun _ => pure ())) .dedicated
   -- (1) the anti-vacuity control: a never-answering target, deadline 300 ms.
   -- PLANT H1: ignore the deadline (the call then hangs — bounded at 3 s).
@@ -1700,10 +1702,14 @@ def rhTransport : IO (List (String × Bool × Bool)) := do
   let t2 ← nowN
   let ta ← IO.asTask (within 4000 (EntityCore.Transport.outboundWithin cio (mkReq "hA") (some 300))) .dedicated
   let tb ← IO.asTask (within 4000 (EntityCore.Transport.outboundWithin cio (mkReq "hB") (some 1500))) .dedicated
-  let _ ← within 2000 (do let _ ← cRead c; let _ ← cRead c; pure ())
+  -- three frames: (1)'s never-answered h1 is still first in the stream, then hA and hB
+  let got ← within 2000 (do let a ← cRead c; let b ← cRead c; let d ← cRead c; pure [a, b, d])
+  let reqB := ((got.getD []).filterMap id).find? (fun e => textField e.root "request_id" == some "hB")
   let el ← nowN
   if el < t2 + 600 then IO.sleep (UInt32.ofNat (t2 + 600 - el))
-  cWrite c (mkResp "hB")
+  match reqB with
+  | some rq => cWrite c (EntityCore.Transport.sealResponse (some ySelf) (some (envelopeName rq)) (mkResp "hB"))
+  | none => pure ()
   let ra := match ← IO.wait ta with | .ok r => r | .error _ => none
   let ea := (← nowN) - t2
   let rb := match ← IO.wait tb with | .ok r => r | .error _ => none
@@ -3656,7 +3662,10 @@ def qrWire : IO (List (String × Bool × Bool)) := do
         let orid := (textField oenv.root "request_id").getD ""
         -- re-enter before answering: a signed echo of our own on the same connection.
         let re ← rxSendRead c3 (← ruFrame ps ("/" ++ ps.localPeer ++ "/" ++ echo))
-        let resp := encV (envelopeToCbor (mkResp orid))
+        -- §3.3 (folded): the answer is signed over its root by the peer asked (this client)
+        -- and names the envelope it answers, or the caller discards it.
+        let resp := encV (envelopeToCbor
+          (EntityCore.Transport.sealResponse (some clientSelf) (some (envelopeName oenv)) (mkResp orid)))
         cRaw c3 (EntityCore.Net.be32 resp.size ++ resp)
         let fin ← match ← within 3000 (cRead c3) with
           | some (some fenv) => pure (some (((uintField fenv.root "status").getD 0).toNat,
@@ -6699,7 +6708,7 @@ def s1Transport : IO (List (String × Bool × Bool)) := do
   let short ← within 3000 (EntityCore.Session.readFrame s3)
   cClose c3; cClose s3
   let (s4, c4) ← loopPair
-  let sealed ← EntityCore.Session.sealMsg c4.sess 1 frame
+  let sealed ← (match c4.chan with | .ecs ss => EntityCore.Session.sealMsg ss 1 frame | _ => pure ByteArray.empty)
   EntityCore.Net.tcpSendRaw c4.fd (sealed.set! 5 (sealed[5]! ^^^ 0x40))
   let flipped ← within 3000 (EntityCore.Session.readFrame s4)
   cClose c4; cClose s4
@@ -6713,8 +6722,8 @@ def s1Transport : IO (List (String × Bool × Bool)) := do
   cWrite c6 env
   cWrite c6 env
   cWrite s6 env
-  let nC ← EntityCore.Session.counter c6.sess 1
-  let nS ← EntityCore.Session.counter s6.sess 1
+  let nC ← (match c6.chan with | .ecs ss => EntityCore.Session.counter ss 1 | _ => pure 0)
+  let nS ← (match s6.chan with | .ecs ss => EntityCore.Session.counter ss 1 | _ => pure 0)
   cClose c6; cClose s6
   let isF (o : Option EntityCore.Session.FrameRead) := match o with | some .failed => true | _ => false
   pure [
@@ -6772,7 +6781,8 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
     { first with included := first.included.map (fun kv => if baEq kv.1 old.hash then (new.hash, new) else kv) }
   let reproof (role : String) (pid : String) (b : ByteArray) : Envelope :=
     let p := make "system/protocol/connect/session-proof" (.map
-      [(.text "role", .text role), (.text "peer_id", .text pid), (.text "binding", .bytes b)])
+      [(.text "role", .text role), (.text "peer_id", .text pid), (.text "binding", .bytes b),
+       (.text "channel", .text "ecs"), (.text "declarations", .bytes first.root.hash)])
     let sg := EntityCore.Identity.signEntity peer.identity p
     { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
                               ++ [(p.hash, p), (sg.hash, sg)] }
@@ -6823,8 +6833,31 @@ def s2Cases : IO (List (String × Bool × Bool)) := do
             let sg := EntityCore.Identity.signEntity peer.identity p
             { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
                                       ++ [(p.hash, p), (sg.hash, sg)] })).isSome, true),
-    ("K-1/K-2 absence still accepted (A-79): a proof with neither field authenticates",
+    ("FOLD-K §4.7 antecedent: a re-made proof WITH channel ecs and the hello's declarations authenticates",
       (chk (reproof "responder" peer.localPeer h)).isNone, true),
+    -- PLANT FOLD-2 (the stale K-1/K-2 arm): accept a proof whose `channel` or
+    -- `declarations` is absent (proofChannelDeclarationsFault's old `none => none` arms),
+    -- and these three rows go red.
+    ("FOLD-K §4.7: a proof with NEITHER channel nor declarations -> refused (the fold retired A-79's acceptance)",
+      (chk (let p := make "system/protocol/connect/session-proof" (.map
+              [(.text "role", .text "responder"), (.text "peer_id", .text peer.localPeer), (.text "binding", .bytes h)])
+            let sg := EntityCore.Identity.signEntity peer.identity p
+            { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
+                                      ++ [(p.hash, p), (sg.hash, sg)] })).isSome, true),
+    ("FOLD-K §4.7: a proof with channel and NO declarations -> refused",
+      (chk (let p := make "system/protocol/connect/session-proof" (.map
+              [(.text "role", .text "responder"), (.text "peer_id", .text peer.localPeer), (.text "binding", .bytes h),
+               (.text "channel", .text "ecs")])
+            let sg := EntityCore.Identity.signEntity peer.identity p
+            { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
+                                      ++ [(p.hash, p), (sg.hash, sg)] })).isSome, true),
+    ("FOLD-K §4.7: a proof with declarations and NO channel -> refused",
+      (chk (let p := make "system/protocol/connect/session-proof" (.map
+              [(.text "role", .text "responder"), (.text "peer_id", .text peer.localPeer), (.text "binding", .bytes h),
+               (.text "declarations", .bytes first.root.hash)])
+            let sg := EntityCore.Identity.signEntity peer.identity p
+            { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash && !baEq kv.1 sig.hash)
+                                      ++ [(p.hash, p), (sg.hash, sg)] })).isSome, true),
     -- §4.7 0.8.3.26 "the included proof" is singular: zero or two-plus fail closed.
     ("S2 §4.7 first frame with NO session-proof -> refused (the initiator ends the session, no frame)",
       (chk { first with included := first.included.filter (fun kv => !baEq kv.1 proof.hash) }).isSome, true),
@@ -7632,8 +7665,8 @@ def k29Dispatch : IO (List (String × Bool × Bool)) := do
     (s!"K29 structure: expires_at not a uint -> 400 invalid_request (got {tExp})", tExp == (400, "invalid_request"), true),
     (s!"K29 structure: once not a bool -> 400 invalid_request (got {tOnce})", tOnce == (400, "invalid_request"), true),
     (s!"K29 structure: an integer operation -> 400 invalid_request (got {tOp})", tOp == (400, "invalid_request"), true),
-    ("K29 emit first: an ecs proof with neither channel nor declarations is still accepted (A-79)",
-      (EntityCore.Peer.proofChannelDeclarationsFault bareProof (make "x" (.map []))).isNone, true) ]
+    ("FOLD-K §4.6 step 1: a proof with neither channel nor declarations FAILS (absence accepted no more)",
+      (EntityCore.Peer.proofChannelDeclarationsFault bareProof (make "x" (.map []))).isSome, true) ]
 
 /-- Read one frame and say (status, code, named-as, signed-by-peer). -/
 def k29Ans (peer : EntityCore.Peer.Peer) (e : Option Envelope) : Nat × String × Option ByteArray × Bool :=
@@ -7794,16 +7827,17 @@ def k29Call (cio : EntityCore.Transport.ConnIO) (c : SessionIO) (rid : String)
   | some (.ok (.reply _)) => pure true
   | _ => pure false
 
-/-- The caller (§3a, F113's switch): what this peer HEARS. The test end plays the session's
-peer, `ySelf`. -/
+/-- The caller (§3.3, folded at 0.8.3.27 — there is no switch any more): what this peer
+HEARS. The test end plays the session's peer, `ySelf`. -/
 def k29Caller : IO (List (String × Bool × Bool)) := do
   let (s, c) ← loopPair
   let remote ← IO.mkRef (some ySelf.peerEntity)
-  let cio ← EntityCore.Transport.ConnIO.new s none (some remote) (enforce := false)
+  let cio ← EntityCore.Transport.ConnIO.new s none (some remote)
   let _ ← IO.asTask (EntityCore.Transport.readLoop cio (fun _ => pure ())) .dedicated
   let nm := envelopeName
-  -- PLANT P1 (the planted trigger test): make the §3a check unconditional — the spike's
-  -- behaviour — and this OFF-arm row goes red.
+  -- PLANT FOLD-1 (a stale switch arm): restore "a response with neither a signature over its
+  -- root nor `request` is heard by request_id" in responseVerdict, and this row goes red.
+  -- (It replaces K-29-1's P1, which planted the opposite: the switch ON while dev ran OFF.)
   let offUnsigned ← k29Call cio c "k29-u" (fun r => [k29Resp r none none])
   let offGood ← k29Call cio c "k29-g" (fun r => [k29Resp r (some ySelf) (some (nm r))])
   -- PLANT P2: accept a signed response whatever it names (match by request_id only).
@@ -7825,16 +7859,9 @@ def k29Caller : IO (List (String × Bool × Bool)) := do
   IO.sleep 200
   let d1 ← cio.discarded.get
   cClose c
-  -- ON
-  let (s2, c2) ← loopPair
-  let cio2 ← EntityCore.Transport.ConnIO.new s2 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := true)
-  let _ ← IO.asTask (EntityCore.Transport.readLoop cio2 (fun _ => pure ())) .dedicated
-  let onUnsigned ← k29Call cio2 c2 "k29-on-u" (fun r => [k29Resp r none none])
-  let onGood ← k29Call cio2 c2 "k29-on-g" (fun r => [k29Resp r (some ySelf) (some (nm r))])
-  cClose c2
   -- a response whose wrapper is open never reaches routing
   let (s3, c3) ← loopPair
-  let cio3 ← EntityCore.Transport.ConnIO.new s3 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := false)
+  let cio3 ← EntityCore.Transport.ConnIO.new s3 none (some (← IO.mkRef (some ySelf.peerEntity)))
   let _ ← IO.asTask (EntityCore.Transport.readLoop cio3 (fun _ => pure ())) .dedicated
   let t3 ← IO.asTask (EntityCore.Transport.outboundWithin cio3 (mkReq "k29-open") (some 400)) .dedicated
   let r3 ← within 2000 (cRead c3)
@@ -7856,19 +7883,17 @@ def k29Caller : IO (List (String × Bool × Bool)) := do
   let fA ← EntityCore.Peer.freshRequestId
   let fB ← EntityCore.Peer.freshRequestId
   pure [
-    ("K29 F113 OFF (dev): an unsigned, unnamed ecs response is still heard by request_id", offUnsigned, true),
-    ("K29 OFF: signed by the session's peer and naming the envelope written -> heard", offGood, true),
-    ("K29 OFF: a signed response whose request names another envelope -> discarded (the call times out)", offWrongReq, false),
-    ("K29 OFF: a signed response naming the ROOT's hash, not the envelope -> discarded", offRootName, false),
-    ("K29 OFF: a named response signed by ANOTHER key -> discarded", offBadKey, false),
-    ("K29 OFF: a named response whose signature claims the peer but does not verify -> discarded", offForged, false),
-    ("K29 OFF: named but unsigned -> held to both, discarded", offNamedUnsigned, false),
-    ("K29 OFF: a signed refusal with no request ends nothing -> discarded (no id-only match)", offSignedNoName, false),
-    ("K29 OFF: a valid answer is heard once ...", offTwice, true),
+    ("FOLD §3.3: an unsigned, unnamed response -> discarded (the fold removed the arm that heard it by request_id)", offUnsigned, false),
+    ("K29 §3.3: signed by the session's peer and naming the envelope written -> heard", offGood, true),
+    ("K29 §3.3: a signed response whose request names another envelope -> discarded (the call times out)", offWrongReq, false),
+    ("K29 §3.3: a signed response naming the ROOT's hash, not the envelope -> discarded", offRootName, false),
+    ("K29 §3.3: a named response signed by ANOTHER key -> discarded", offBadKey, false),
+    ("K29 §3.3: a named response whose signature claims the peer but does not verify -> discarded", offForged, false),
+    ("K29 §3.3: named but unsigned -> discarded", offNamedUnsigned, false),
+    ("K29 §3.3: a signed refusal with no request ends nothing -> discarded (no id-only match)", offSignedNoName, false),
+    ("K29 §3.3: a valid answer is heard once ...", offTwice, true),
     (s!"K29 ... and a second answer naming the answered call is discarded and every discard is counted ({d0} -> {d1})",
-      d0 ≥ 6 && d1 == d0 + 1, true),
-    ("K29 F113 ON: an unsigned, unnamed response -> discarded", onUnsigned, false),
-    ("K29 ON: signed and named -> heard", onGood, true),
+      d0 ≥ 7 && d1 == d0 + 1, true),
     ("K29 F121 caller: a response with an extra wrapper key never reaches routing (the call times out)", openHeard, false),
     (s!"K29 F108: a resend on a NEW connection gets a new request_id ({idA} vs {idB})", idA != idB, true),
     ("K29 F108: ... and on the same connection too", idA != idA2, true),
@@ -7941,7 +7966,7 @@ def alCases : IO (List (String × Bool × Bool)) := do
   -- ── AL-3, a response that fails the receive boundary: RED on the carry (answered with a
   -- coded 400), FIXED: discarded and counted, no frame written back.
   let (s3, c3) ← loopPair
-  let cio3 ← EntityCore.Transport.ConnIO.new s3 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := false)
+  let cio3 ← EntityCore.Transport.ConnIO.new s3 none (some (← IO.mkRef (some ySelf.peerEntity)))
   let _ ← IO.asTask (EntityCore.Transport.readLoop cio3 (fun _ => pure ())) .dedicated
   let d3a ← cio3.discarded.get
   let t3 ← IO.asTask (EntityCore.Transport.outboundWithin cio3 (mkReq "al3-open") (some 600)) .dedicated
@@ -7970,17 +7995,23 @@ def alCases : IO (List (String × Bool × Bool)) := do
   cClose c3
   -- ── AL-4 / AL-5, caller routing and the legacy arm. GREEN on the carry.
   let (s4, c4) ← loopPair
-  let cio4 ← EntityCore.Transport.ConnIO.new s4 none (some (← IO.mkRef (some ySelf.peerEntity))) (enforce := false)
+  let cio4 ← EntityCore.Transport.ConnIO.new s4 none (some (← IO.mkRef (some ySelf.peerEntity)))
   let _ ← IO.asTask (EntityCore.Transport.readLoop cio4 (fun _ => pure ())) .dedicated
   -- PLANT AL4: route a named response by its name alone (request_id not compared).
   let a4 ← k29Call cio4 c4 "al4" (fun r => [EntityCore.Transport.sealResponse (some ySelf) (some (envelopeName r))
       { root := EntityCore.Wire.makeResponse "al4-some-other-id" 200 (make "primitive/any" (.map [])), included := [] }])
   let a4ok ← k29Call cio4 c4 "al4-ok" (fun r => [k29Resp r (some ySelf) (some (envelopeName r))])
-  -- PLANT AL5: count ANY system/signature in `included` as "carries a signature".
+  -- F127 (folded §3.3): THE response's signature is the one whose `target` is its root; a
+  -- signature over anything else — a grant token the response carries — decides nothing.
+  -- PLANT AL5 (now F127): accept a signature by the session's peer whatever its target, and
+  -- the NAMED response below, whose only signature is over another entity, is heard.
   let otherE := make "system/capability/grant" (.map [(.text "token", .bytes zeroG)])
   let sgOther := EntityCore.Identity.signEntity ySelf otherE
   let a5 ← k29Call cio4 c4 "al5" (fun r =>
     let base := k29Resp r none none
+    [{ base with included := [(sgOther.hash, sgOther), (otherE.hash, otherE)] }])
+  let a5named ← k29Call cio4 c4 "al5-named" (fun r =>
+    let base := k29Resp r none (some (envelopeName r))
     [{ base with included := [(sgOther.hash, sgOther), (otherE.hash, otherE)] }])
   -- the same response whose signature DOES target its root, unnamed: held to both, discarded
   let a5root ← k29Call cio4 c4 "al5-root" (fun r => [k29Resp r (some ySelf) none])
@@ -8019,8 +8050,9 @@ def alCases : IO (List (String × Bool × Bool)) := do
       otherOpen == some ("al3-o", 400), true),
     ("AL-4 a signed response naming the outstanding envelope with a DIFFERENT request_id -> discarded, the call times out", a4, false),
     ("AL-4 antecedent: the same response with the call's request_id -> heard", a4ok, true),
-    ("AL-5 trigger OFF: no request, included holds a signature over ANOTHER entity -> heard by request_id", a5, true),
-    ("AL-5 antecedent: no request, a signature over the ROOT -> held to both, discarded", a5root, false),
+    ("AL-5 (folded): no request, included holds a signature over ANOTHER entity only -> discarded", a5, false),
+    ("F127: NAMED, but its only signature is over ANOTHER entity (a grant token) -> discarded: that signature decides nothing", a5named, false),
+    ("AL-5 antecedent: no request, a signature over the ROOT -> discarded (a no-name response ends nothing)", a5root, false),
     (s!"AL-6 on a closing session a mistyped EXECUTE -> 503 session_closing (got {a6Closing})", a6Closing == (503, "session_closing"), true),
     (s!"AL-6 antecedent: a well-typed EXECUTE whose uri fails the address gate -> the gate's code (got {a6Addr})",
       a6Addr.1 == 400 && a6Addr != ir, true),
@@ -8034,13 +8066,526 @@ def alCases : IO (List (String × Bool × Bool)) := do
     ("AL-7 execute keeps audience as the oracle renders it (system/peer-id, optional) — hash pinned",
       typeHashOf "system/protocol/execute" == K29_EXEC_TYPE_HASH, true) ]
 
+-- ── FOLD (core 0.8.3.27/.28): the switch is on, and the delta from DRAFT 7 (arch -16-d §2.1) ──
+-- Each row names its rule; the PLANT lines are the defects executed against them.
+
+def foldCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let fut : Value := .uint (UInt64.ofNat (now + 60000))
+  let send (k : EntityCore.Identity.Self) (e : Envelope) : IO (Nat × String) := do dAns peer (← establishedConn k) e
+  let ir := (400, "invalid_request")
+  -- ── §2.1 item 2: the `once` step comes AFTER operation-existence (§5.2's order, §4.2b
+  -- item 3). PLANT FOLD-3: put the `once` step back before operationImplemented (the
+  -- K-29-1 place, "once recorded before 501") — the first two rows go red.
+  let unimplOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
+    (rel := "system/tree") (op := "frobnicate") (rid := "f-once-501"))
+  let typeOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
+    (rel := "system/type") (op := "validate") (rid := "f-once-type"))
+  let unimpl ← send clientSelf (k29Req peer clientSelf [("expires_at", fut)]
+    (rel := "system/tree") (op := "frobnicate") (rid := "f-501"))
+  let implOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
+    (rel := "system/validate/echo") (op := "echo") (rid := "f-once-501"))
+  let sameIdRuns ← send clientSelf (k29Req peer clientSelf [("expires_at", fut)] (rid := "f-once-501"))
+  -- out of scope AND unimplemented AND once: scope first (§3.3: a 501 only after check_permission)
+  let outOnce ← send clientSelf (k29Req peer clientSelf [("once", .bool true), ("expires_at", fut)]
+    (grants := [gV ["system/tree"] ["*"] ["get"]]) (rel := "system/tree") (op := "frobnicate") (rid := "f-out"))
+  -- ── §2.1 item 3: `once: false` IS absent; `once: true` with no author → 400.
+  -- PLANT FOLD-4: read `once` as set whenever the member is PRESENT (any boolean) — rows
+  -- (a)–(c) go red.
+  let naFalse : Envelope := { root := make "system/protocol/execute" (.map [(.text "request_id", .text "f-naf"),
+      (.text "uri", .text (localAbs peer "system/validate/echo")), (.text "operation", .text "echo"),
+      (.text "once", .bool false), (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  let naFalseAns ← send clientSelf naFalse
+  let falseNoExp ← send clientSelf (k29Req peer clientSelf [("once", .bool false)] (rid := "f-fne"))
+  let carriedFalseNoExp ← send ySelf (k29Req peer clientSelf [("once", .bool false)] (rid := "f-cfne"))
+  let naTrue : Envelope := { root := make "system/protocol/execute" (.map [(.text "request_id", .text "f-nat"),
+      (.text "uri", .text (localAbs peer "system/validate/echo")), (.text "operation", .text "echo"),
+      (.text "once", .bool true), (.text "expires_at", fut), (.text "params", toCbor (make "primitive/any" (.map [])))]), included := [] }
+  let naTrueAns ← send clientSelf naTrue
+  -- ── F126 member types: `deliver_to` is typed, `deliver_token` is not an EXECUTE member.
+  -- PLANT FOLD-5: restore `deliver_token` to executeFieldsTyped (the K-29-1 carry's AL-6) —
+  -- the deliver_token row goes red; drop `deliver_to` from it — the deliver_to rows go red.
+  let dTo ← send clientSelf (k29Req peer clientSelf [("deliver_to", .text "/x/inbox")] (rid := "f-dto"))
+  let dToNoUri ← send clientSelf (k29Req peer clientSelf [("deliver_to", .map [(.text "operation", .text "x")])] (rid := "f-dtonu"))
+  let dToOk ← send clientSelf (k29Req peer clientSelf
+    [("deliver_to", .map [(.text "uri", .text "/x/inbox"), (.text "operation", .text "deliver")])] (rid := "f-dtook"))
+  let dTok ← send clientSelf (k29Req peer clientSelf [("deliver_token", .text "not-a-hash")] (rid := "f-dtok"))
+  let pBad ← send clientSelf (k29Req peer clientSelf [("params", .uint 7)] (rid := "f-pbad"))
+  let rBad ← send clientSelf (k29Req peer clientSelf [("resource", .text "/x")] (rid := "f-rbad"))
+  -- ── §2.1 item 6: every `included` key bound at the boundary, referenced or NOT.
+  -- PLANT FOLD-6: bind only the keys something references (mechanism (b)) — the first row
+  -- answers 200, named.
+  let c ← estSession peer
+  let R := k29Req peer clientSelf (rid := "f-mk")
+  let stray := make "test/unreferenced" (.map [(.text "n", .uint 1)])
+  let wrongKey := (make "test/elsewhere" (.map [(.text "n", .uint 2)])).hash
+  k29WriteV c (k29EnvV (toCbor R.root) (some (k29IncV R ++ [(.bytes wrongKey, toCbor stray)])))
+  let mk := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  let R2 := { R with root := k29With R.root [("request_id", .text "f-mk-ok")] }
+  let R2s : Envelope :=
+    let sg := EntityCore.Identity.signEntity clientSelf R2.root
+    { root := R2.root, included := (R.included.filter (fun kv => kv.2.typ != "system/signature"
+        || !(match bytesField kv.2 "target" with | some t => baEq t R.root.hash | none => false)))
+        ++ [(sg.hash, sg), (stray.hash, stray)] }
+  cWrite c R2s
+  let mkOk := k29Ans peer ((← within 3000 (cRead c)).getD none)
+  cClose c
+  -- ── §2.1 item 4: a response is never answered — one that DECODES, passes the boundary
+  -- and fails §3.3's tests (unsigned, naming nothing outstanding) is discarded and counted,
+  -- and nothing is written back. PLANT FOLD-7: answer it as a request (§4.11's coded 400).
+  let (s4, c4) ← loopPair
+  let cio4 ← EntityCore.Transport.ConnIO.new s4 none (some (← IO.mkRef (some ySelf.peerEntity)))
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio4 (fun _ => pure ())) .dedicated
+  let d4a ← cio4.discarded.get
+  cWrite c4 (mkResp "f-stray-resp")
+  cWrite c4 (k29Resp (mkReq "f-nobody") (some ySelf) (some (envelopeName (mkReq "f-nobody"))))
+  -- the probe: a root of a third type carrying a request_id — its coded 400 names that id,
+  -- so a refusal written back to either response (which can carry no such id) is told apart
+  -- (an open wrapper, so it is refused at the boundary with its salvaged id, as AL-3's is)
+  k29WriteV c4 (k29EnvV (toCbor (make "test/other" (.map [(.text "request_id", .text "f-probe")]))) none [(.text "extra", .uint 1)])
+  let probe ← readIdStatus c4 2000
+  IO.sleep 100
+  let d4b ← cio4.discarded.get
+  cClose c4
+  pure [
+    (s!"FOLD order: once + an UNIMPLEMENTED operation (tree:frobnicate) -> 501 unsupported_operation, not once_unsupported (got {unimplOnce})",
+      unimplOnce == (501, "unsupported_operation"), true),
+    (s!"FOLD order: once + a handler whose body implements nothing (type:validate) -> 501 unsupported_operation (got {typeOnce})",
+      typeOnce == (501, "unsupported_operation"), true),
+    (s!"FOLD order antecedent: the unimplemented operation without once -> 501 unsupported_operation (got {unimpl})",
+      unimpl == (501, "unsupported_operation"), true),
+    (s!"FOLD order antecedent: once + an IMPLEMENTED operation -> 501 once_unsupported (we do not offer once) (got {implOnce})",
+      implOnce == (501, "once_unsupported"), true),
+    (s!"FOLD no record: the same (author, request_id) with a valid operation then runs -> 200, never 409 (got {sameIdRuns})",
+      sameIdRuns.1 == 200, true),
+    (s!"FOLD order: once + unimplemented + OUTSIDE its capability -> 403 capability_denied (a 501 only after check_permission) (got {outOnce})",
+      outOnce == (403, "capability_denied"), true),
+    (s!"FOLD once:false (a) with no author, off the connect path -> 401 authentication_failed, as with no once (got {naFalseAns})",
+      naFalseAns == (401, "authentication_failed"), true),
+    (s!"FOLD once:false (b) the session peer's own request, no expires_at -> 200, as with no once (got {falseNoExp})",
+      falseNoExp.1 == 200, true),
+    (s!"FOLD once:false (c) a CARRIED request, no expires_at -> 400 invalid_request (unprotected), as with no once (got {carriedFalseNoExp})",
+      carriedFalseNoExp == ir, true),
+    (s!"FOLD once:true with no author, off the connect path -> 400 invalid_request (got {naTrueAns})", naTrueAns == ir, true),
+    (s!"FOLD F126: deliver_to that is not a system/delivery-spec (text) -> 400 invalid_request (got {dTo})", dTo == ir, true),
+    (s!"FOLD F126: deliver_to with no uri -> 400 invalid_request (got {dToNoUri})", dToNoUri == ir, true),
+    (s!"FOLD F126 antecedent: a well-formed deliver_to -> 200 (a peer without inbox delivery ignores it) (got {dToOk})", dToOk.1 == 200, true),
+    (s!"FOLD F126: deliver_token is not an EXECUTE member -> not typed, 200 (got {dTok})", dTok.1 == 200, true),
+    (s!"FOLD member types: params not an entity -> 400 invalid_request (got {pBad})", pBad == ir, true),
+    (s!"FOLD member types: resource not a resource-target -> 400 invalid_request (got {rBad})", rBad == ir, true),
+    (s!"FOLD SA-PY-95: an UNREFERENCED mis-keyed included entry -> 400 hash_mismatch, signed, NO request (got {mk.1} {mk.2.1})",
+      (mk.1, mk.2.1) == (400, "hash_mismatch") && mk.2.2.1.isNone && mk.2.2.2, true),
+    (s!"FOLD SA-PY-95 antecedent: the same unreferenced entry correctly keyed -> 200, named (got {mkOk.1} {mkOk.2.1})",
+      mkOk.1 == 200 && k29NameIs mkOk.2.2.1 (envelopeName R2s), true),
+    (s!"FOLD a response is never answered: an unsigned response, and a signed one naming nothing outstanding -> no frame back; the next frame is the probe's 400 (got {probe})",
+      probe == some ("f-probe", 400), true),
+    (s!"FOLD ... and both are counted ({d4a} -> {d4b})", d4b == d4a + 2, true) ]
+
 def k29Cases : IO (List (String × Bool × Bool)) := do
-  pure ((← k29Codec) ++ (← k29Dispatch) ++ (← k29Wire) ++ (← k29Caller) ++ (← alCases))
+  pure ((← k29Codec) ++ (← k29Dispatch) ++ (← k29Wire) ++ (← k29Caller) ++ (← alCases) ++ (← foldCases))
 
 def sessCases : IO (List (String × Bool × Bool)) := do
   pure ((← s0Cases) ++ (← kvCases) ++ (← s1Cases) ++ (← s1Transport) ++ (← s1Wire) ++ (← s2Cases) ++ (← s2Renew)
     ++ (← s4Cases) ++ (← s5Cases) ++ (← s6Cases) ++ (← boundsCases))
 
+
+-- ── CH: the channel bindings (core 0.8.3.28 §4.0, §4.0a; channels/ENTITY-CHANNEL-*.md) ──────
+-- `plain` and `tls13` beside `ecs`. Each row names the binding document's rule.
+
+def hexBytes (s : String) : ByteArray := Id.run do
+  let nib (c : Char) : UInt8 :=
+    if c ≥ '0' && c ≤ '9' then UInt8.ofNat (c.toNat - 48)
+    else if c ≥ 'a' && c ≤ 'f' then UInt8.ofNat (c.toNat - 87)
+    else UInt8.ofNat (c.toNat - 55)
+  let cs := s.toList.toArray
+  let mut out := ByteArray.empty
+  for i in [0:cs.size / 2] do
+    out := out.push ((nib cs[2*i]! <<< 4) ||| nib cs[2*i+1]!)
+  return out
+
+/-- Dial `peer`, served by the REAL `serveConnection` over `b`: the binding's exchange, then
+the responder's first frame. -/
+def peerSessionOn (peer : EntityCore.Peer.Peer) (b : EntityCore.Channel.Binding) :
+    IO (SessionIO × Option Envelope) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection peer s b) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  let some sio ← EntityCore.Transport.initiateChannel b c (← IO.mkRef 0) [EntityCore.Session.suiteName]
+    | throw (IO.userError s!"peerSessionOn: the {b.name} exchange failed")
+  let first ← within 3000 (cRead sio)
+  pure (sio, first.getD none)
+
+/-- What a raw client that writes `opening` to a listener serving `b` gets back within
+`ms`: the bytes that came back before the stream ended ("" = closed with no byte). -/
+def rawOpening (peer : EntityCore.Peer.Peer) (b : EntityCore.Channel.Binding) (opening : ByteArray)
+    (ms : Nat := 2000) (want : Nat := 4096) : IO (Option ByteArray) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection peer s b) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  EntityCore.Net.tcpSendRaw c opening
+  -- 4096 bytes or the end of the stream, whichever first: a closed stream returns short
+  let got ← within ms (EntityCore.Net.tcpRecvExact c (UInt32.ofNat want))
+  EntityCore.Net.tcpClose c
+  pure got
+
+/-- A `plain` loopback pair (responder, initiator), each half run by `Session`. -/
+def plainPair : IO (SessionIO × SessionIO) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let ct ← IO.asTask (do
+    let c ← EntityCore.Net.tcpConnect port
+    let h ← EntityCore.Session.plainInitiator c
+    pure (c, h)) .dedicated
+  let s ← EntityCore.Net.tcpAccept lfd
+  EntityCore.Net.tcpClose lfd
+  let cnt ← IO.mkRef 0
+  let rh ← EntityCore.Session.plainResponder s cnt
+  let (c, ch) ← IO.ofExcept (← IO.wait ct)
+  match rh, ch with
+  | some r, some i => pure (← SessionIO.ofChan s .plain r cnt, ← SessionIO.ofChan c .plain i (← IO.mkRef 0))
+  | _, _ => throw (IO.userError "plain loopback opening failed")
+
+/-- One TLS 1.3 handshake on loopback: the server end and the client end each under its
+profile; `check` runs §2's verdict and §4's value (`tlsEstablishWith`), otherwise the end is
+a raw test end (binding value still read). Each result: the connection and its binding
+value, or `none`. -/
+def tlsPair (srv cli : EntityCore.Session.TlsProfile) (srvCheck cliCheck : Bool := true) :
+    IO (Option (EntityCore.Session.Tls × ByteArray) × Option (EntityCore.Session.Tls × ByteArray) × UInt32 × UInt32) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let endOf (fd : UInt32) (role : UInt32) (p : EntityCore.Session.TlsProfile) (check : Bool) :
+      IO (Option (EntityCore.Session.Tls × ByteArray)) := do
+    if check then EntityCore.Session.tlsEstablishWith fd role p 65536
+    else
+      match ← EntityCore.Session.tlsHandshakeRaw fd role p.groups p.alpn (if p.tickets then 1 else 0)
+          p.earlyMax p.session p.early 65536 p.certName (if p.keylog then 1 else 0) with
+      | some t => pure (some (t, ← EntityCore.Session.tlsBindingValue t))
+      | none => pure none
+  let st ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    let r ← endOf s EntityCore.Session.tlsRoleServer srv srvCheck
+    -- a failed end closes its socket at once, as the peer does, so the other end's
+    -- handshake ends instead of waiting
+    if r.isNone then EntityCore.Net.tcpShutdown s 2
+    pure (r, s)) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  let cr ← endOf c EntityCore.Session.tlsRoleClient cli cliCheck
+  if cr.isNone then EntityCore.Net.tcpShutdown c 2
+  let (sr, s) ← match ← within 5000 (IO.wait st) with
+    | some (.ok x) => pure x
+    | _ => pure (none, 0)
+  pure (sr, cr, s, c)
+
+def tlsCloseFds (s c : UInt32) : IO Unit := do
+  EntityCore.Net.tcpClose s
+  EntityCore.Net.tcpClose c
+
+/-- The digest the exporter's HKDF runs under, from the negotiated cipher suite. -/
+def suiteDigest (cipher : String) : String :=
+  if cipher.endsWith "SHA384" then "SHA384" else "SHA256"
+
+/-- The EXPORTER_SECRET line of a key log. -/
+def exporterSecretOf (keylog : String) : Option ByteArray :=
+  (keylog.splitOn "\n").findSome? (fun l =>
+    match l.splitOn " " with
+    | ["EXPORTER_SECRET", _, sec] => some (hexBytes sec)
+    | _ => none)
+
+set_option maxRecDepth 8192 in
+def chCases : IO (List (String × Bool × Bool)) := do
+  let open_ ← EntityCore.Peer.create (openGrants := true) (conformance := true)
+  -- ════ plain ════
+  -- PLANT CH-P1: a wrong label in Channel.plainBinding ("entity-core-plain/2").
+  let kat := EntityCore.Channel.plainBinding (ByteArray.mk (Array.replicate 32 0x00)) (ByteArray.mk (Array.replicate 32 0x01))
+  let katHex := "917fd699dcdbc1a6859d60c57d76af31237ff191ecf8a9603929992367b323b5"
+  -- a whole plain session, served by serveConnection and dialed by initiateChannel
+  let (pc, pfirst) ← peerSessionOn open_ .plain
+  let pFrame := pfirst.getD default
+  let pChk := EntityCore.Peer.checkResponderFrame pFrame open_.localPeer pc.binding .plain
+  let pChkEcs := EntityCore.Peer.checkResponderFrame pFrame open_.localPeer pc.binding .ecs
+  cWrite pc (authEnvFor clientSelf pc.binding (channel := "plain"))
+  let pAuth := frameAnswer ((← within 3000 (cRead pc)).getD none)
+  -- §4.2a / PLAIN §4 rule 5: over plain EVERY authored request is unprotected.
+  -- PLANT CH-P2: read `secure` as true for every binding in dispatch — the own-no-expiry row goes red.
+  cWrite pc (echoEnv open_ clientSelf "p-noexp")
+  let pNoExp := frameAnswer ((← within 3000 (cRead pc)).getD none)
+  let fut : Value := .uint (UInt64.ofNat ((← EntityCore.Net.nowMs ()).toNat + 60000))
+  let withExp := k29Req open_ clientSelf [("expires_at", fut)] (rid := "p-exp")
+  cWrite pc withExp
+  let pExp := frameAnswer ((← within 3000 (cRead pc)).getD none)
+  -- an ecs-proof `authenticate` on a plain session is a failed proof (§4.6 step 1, channel)
+  let (pc2, _) ← peerSessionOn open_ .plain
+  cWrite pc2 (authEnvFor clientSelf pc2.binding)
+  let pAuthEcs := frameAnswer ((← within 3000 (cRead pc2)).getD none)
+  cClose pc; cClose pc2
+  -- the connection record (§3.13 parameters.channel, PLAIN §4 rule 4)
+  let (pc3, _) ← peerSessionOn open_ .plain
+  let _ ← cAuth pc3 clientSelf
+  IO.sleep 100
+  let conns ← EntityCore.Store.entitiesOfType open_.store "system/connection"
+  cClose pc3
+  -- openings at the wrong listener (§4.0a: close at the first byte that fits no binding served)
+  let ecp := EntityCore.Channel.plainMagic ++ ByteArray.mk (Array.replicate 32 0x07)
+  let atEcs ← rawOpening open_ .ecs ecp
+  let ecsOffer := (EntityCore.Session.offerEncode [EntityCore.Session.suiteName]).getD ByteArray.empty
+  let atPlainEcs ← rawOpening open_ .plain ecsOffer
+  let atPlainHttp ← rawOpening open_ .plain "GET / HTTP/1.1\r\n\r\n".toUTF8
+  let atPlainOk ← rawOpening open_ .plain ecp 2000 33
+  let noByte (r : Option ByteArray) : Bool := match r with | some b => b.size == 0 | none => false
+  -- the responder's opening is 0x00 ‖ r_r, and the binding value is SHA-256(label ‖ r_i ‖ r_r)
+  let okOpening := match atPlainOk with | some b => b.size ≥ 33 && b[0]! == 0x00 | none => false
+  -- C-0: a proof replayed from an EARLIER plain connection fails the initiator's check
+  let (pc4, f4) ← peerSessionOn open_ .plain
+  let (pc5, _) ← peerSessionOn open_ .plain
+  let replay := EntityCore.Peer.checkResponderFrame (f4.getD default) open_.localPeer pc5.binding .plain
+  cClose pc4; cClose pc5
+  -- the message framing: a zero length, an unknown type, a CLOSE with a body -> no channel left
+  let (ps1, pi1) ← plainPair
+  EntityCore.Net.tcpSendRaw pi1.fd (ByteArray.mk #[0x00, 0x00])
+  let zeroLen ← endWithin ps1 2000
+  cClose ps1; cClose pi1
+  let (ps2, pi2) ← plainPair
+  EntityCore.Net.tcpSendRaw pi2.fd (ByteArray.mk #[0x00, 0x02, 0x07, 0x00])
+  let unkType ← endWithin ps2 2000
+  cClose ps2; cClose pi2
+  let (ps3, pi3) ← plainPair
+  EntityCore.Net.tcpSendRaw pi3.fd (ByteArray.mk #[0x00, 0x02, 0x02, 0x00])
+  let closeBody ← endWithin ps3 2000
+  cClose ps3; cClose pi3
+  -- DATA bodies are at most 65,534 bytes (PLAIN §1): a 70,000-byte stream leaves as 65,534 + rest
+  let (ps4, pi4) ← plainPair
+  let _ ← EntityCore.Session.sendStream pi4 (ByteArray.mk (Array.replicate 70000 0x41))
+  let hdr ← EntityCore.Net.tcpRecvExact ps4.fd 3
+  cClose ps4; cClose pi4
+  let firstLen := if hdr.size == 3 then EntityCore.Session.readBe16 hdr else 0
+  -- PLAIN §4 / core §4.0 Close (3): a CLOSE over plain proves only the end of the direction —
+  -- the outstanding request ends outcome-UNKNOWN (connection_broken), never `not admitted`.
+  -- PLANT CH-P3: treat every binding as secure in runEstablished's peerClosed arm.
+  let (ps5, pi5) ← plainPair
+  let cio5 ← EntityCore.Transport.ConnIO.new ps5
+  let run5 ← IO.asTask (EntityCore.Transport.runEstablished open_ (← EntityCore.Peer.Conn.new .plain) cio5 0) .dedicated
+  let out5 ← IO.asTask (EntityCore.Transport.outboundWithin cio5 (mkReq "pc-1") none) .dedicated
+  let _ ← within 3000 (cRead pi5)
+  EntityCore.Session.sendClose pi5
+  let outR5 ← within 3000 (IO.wait out5)
+  let _ ← endWithin pi5 3000
+  let _ ← within 3000 (IO.wait run5)
+  cClose pi5
+  let isClosedR (o : Option (Except IO.Error EntityCore.Peer.OutboundResult)) :=
+    match o with | some (.ok .closed) => true | _ => false
+  -- a response altered in transit (its result changed under the signature) -> discarded
+  let (ps6, pi6) ← plainPair
+  let cio6 ← EntityCore.Transport.ConnIO.new ps6 none (some (← IO.mkRef (some ySelf.peerEntity)))
+  let _ ← IO.asTask (EntityCore.Transport.readLoop cio6 (fun _ => pure ())) .dedicated
+  let altered ← k29Call cio6 pi6 "pc-alt" (fun r =>
+    let good := k29Resp r (some ySelf) (some (envelopeName r))
+    let bad := make good.root.typ (match good.root.data with
+      | .map kvs => .map (kvs.map (fun kv => match kv.1 with
+          | .text "status" => (kv.1, .uint 403) | _ => kv))
+      | v => v)
+    [{ root := bad, included := good.included }])
+  let intact ← k29Call cio6 pi6 "pc-ok" (fun r => [k29Resp r (some ySelf) (some (envelopeName r))])
+  cClose pi6
+  -- ════ tls13 ════
+  let prof := EntityCore.Session.tlsProfile
+  -- the verdict on facts (§2), pure. PLANT CH-T1: drop the group test from tlsVerdict.
+  let good : EntityCore.Session.TlsFacts :=
+    { version := "TLSv1.3", group := "X25519MLKEM768", alpn := "entity-core/1", resumed := false, earlyAccepted := false }
+  let v (f : EntityCore.Session.TlsFacts) := (EntityCore.Session.tlsVerdict f).isSome
+  -- live: our server and our client agree on one exporter value
+  let (sr, cr, s1, c1) ← tlsPair prof prof
+  let agree := match sr, cr with
+    | some (_, hs), some (_, hc) => hs.size == 32 && baEq hs hc
+    | _, _ => false
+  let liveFacts ← match cr with
+    | some (t, _) => pure (some (← EntityCore.Session.tlsFacts t))
+    | none => pure none
+  tlsCloseFds s1 c1
+  -- a responder offering only a classical group: no common group, no channel
+  let (_, crC, s2, c2) ← tlsPair { prof with groups := "X25519" } prof (srvCheck := false)
+  tlsCloseFds s2 c2
+  -- a responder that COMPLETES with a classical group (the initiator's stack would allow it):
+  -- §2's post-handshake check ends the connection. PLANT CH-T1 turns this row red too.
+  let (srX, crX, s3, c3) ← tlsPair { prof with groups := "X25519" } { prof with groups := "X25519MLKEM768:X25519" }
+    (srvCheck := false)
+  tlsCloseFds s3 c3
+  -- ... and the same at OUR responder: a client whose stack offers both; ours accepts only the hybrid
+  let (srH, _, s3b, c3b) ← tlsPair prof { prof with groups := "X25519:X25519MLKEM768" } (cliCheck := false)
+  let srHGroup ← match srH with | some (t, _) => EntityCore.Session.tlsGroupName t | none => pure ""
+  tlsCloseFds s3b c3b
+  -- ALPN absent / different (§2). PLANT CH-T2: drop the ALPN test from tlsVerdict.
+  let (srNoAlpn, _, s4, c4) ← tlsPair prof { prof with alpn := "" } (cliCheck := false)
+  tlsCloseFds s4 c4
+  let (srOther, crOther, s5, c5) ← tlsPair prof { prof with alpn := "other/1" } (cliCheck := false)
+  tlsCloseFds s5 c5
+  let (_, crNoSel, s6, c6) ← tlsPair { prof with alpn := "" } prof (srvCheck := false)
+  tlsCloseFds s6 c6
+  -- the exporter (§4): our binding value equals RFC 8446 §7.5 computed from scratch over the
+  -- connection's own exporter secret, INCLUDING Hash("") — and the F104 form differs.
+  -- PLANT CH-T3: a wrong exporter context in tlsBindingValue (context "x", useContext 1).
+  let (srK, crK, s7, c7) ← tlsPair prof { prof with keylog := true } (cliCheck := false)
+  let (kOk, kF104) ← match srK, crK with
+    | some (_, hs), some (tc, _) =>
+      let kl ← EntityCore.Session.tlsKeylog tc
+      let dg := suiteDigest (← EntityCore.Session.tlsCipher tc)
+      match exporterSecretOf kl with
+      | some sec =>
+        let mine := EntityCore.Session.tlsExporterFromSecret sec dg EntityCore.Channel.tlsExporterLabel ByteArray.empty 1 32
+        let f104 := EntityCore.Session.tlsExporterFromSecret sec dg EntityCore.Channel.tlsExporterLabel ByteArray.empty 0 32
+        pure (baEq mine hs, baEq f104 hs)
+      | none => pure (false, true)
+    | _, _ => pure (false, true)
+  tlsCloseFds s7 c7
+  -- the K-27-3 vector (tools/spike/tls13-vector, Go crypto/tls = patched Haskell tls): the
+  -- from-scratch rule over ITS exporter secret gives its value, and the stock-tls form gives
+  -- the defect it pins.
+  let vSecret := hexBytes "feb72dfeb79848eab903db92d3ad721e4a2f01e21ec643943625b0531f9aa014df6d0aef3d030981609d115276f7efbb"
+  let vExp := EntityCore.Session.tlsExporterFromSecret vSecret "SHA384" EntityCore.Channel.tlsExporterLabel ByteArray.empty 1 32
+  let vStock := EntityCore.Session.tlsExporterFromSecret vSecret "SHA384" EntityCore.Channel.tlsExporterLabel ByteArray.empty 0 32
+  -- ... and its signed first frame, byte-exact, from this peer's own constructor
+  let vPeer ← EntityCore.Peer.create false false
+    (some (hexBytes "f22e52224dc077607b2c9b33f9589773380c92aaff2c8396b8e13ab393485f60"))
+  let vFrame := EntityCore.Peer.responderFirstFrameAt vPeer
+    (hexBytes "f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6") .tls13 1760486400000
+  let vPayload := EntityCore.Wire.payloadOfEnvelope vFrame
+  let vBytes := EntityCore.Net.be32 vPayload.size ++ vPayload
+  let vFrameHex := "0000040aa264726f6f74a36464617461a667706565725f6964782e324b4837527675363446337559663571763179475a58457247357765506254513242673232446f5737556555785567736b65775f6d73197530696b65795f74797065738167656432353531396970726f746f636f6c73816f656e746974792d636f72652f312e306974696d657374616d701b00000199e52aa0006c686173685f666f726d617473816c65636676312d7368613235366474797065781d73797374656d2f70726f746f636f6c2f636f6e6e6563742f68656c6c6f6c636f6e74656e745f686173685821009690a00650ae8d6308fff5ff417d57a27865893c21a04379352ef83da8711c6168696e636c75646564a35821001aac11f3961d9302ab0794e95a38723ad1063693c18c6f84f2a4aa79cc1a1b5aa36464617461a4667369676e6572582100734608c7b9720d9c47559baf94dad881f1cf816b36eb65a404587f485682aee666746172676574582100f6a55727db80b826815cee9bc294ae812de6417b13174a5b0b0de67e8673199369616c676f726974686d6765643235353139697369676e6174757265584062474efe77681f1dd6e026349829846900517dd12437eb9b3559e952664b518027172dad17bcf0ce6810425576ac0b7aabd3585222ffe2fa2e1cb29d6a70540964747970657073797374656d2f7369676e61747572656c636f6e74656e745f686173685821001aac11f3961d9302ab0794e95a38723ad1063693c18c6f84f2a4aa79cc1a1b5a582100734608c7b9720d9c47559baf94dad881f1cf816b36eb65a404587f485682aee6a36464617461a2686b65795f7479706567656432353531396a7075626c69635f6b65795820c61ca2791c6dcd63517103d49543bdf13dd77a9414d341163a3b69afb3a7d3d564747970656b73797374656d2f706565726c636f6e74656e745f68617368582100734608c7b9720d9c47559baf94dad881f1cf816b36eb65a404587f485682aee6582100f6a55727db80b826815cee9bc294ae812de6417b13174a5b0b0de67e86731993a36464617461a564726f6c6569726573706f6e6465726762696e64696e675820f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6676368616e6e656c65746c73313367706565725f6964782e324b4837527675363446337559663571763179475a58457247357765506254513242673232446f573755655578556c6465636c61726174696f6e735821009690a00650ae8d6308fff5ff417d57a27865893c21a04379352ef83da8711c616474797065782573797374656d2f70726f746f636f6c2f636f6e6e6563742f73657373696f6e2d70726f6f666c636f6e74656e745f68617368582100f6a55727db80b826815cee9bc294ae812de6417b13174a5b0b0de67e86731993"
+  -- no resumption at our responder (§2): it issues no resumable ticket.
+  -- PLANT CH-T4: tickets on in tlsProfile.
+  let (srT, crT, s8, c8) ← tlsPair prof prof (cliCheck := false)
+  let ticket ← match srT, crT with
+    | some (ts, _), some (tc, _) =>
+      let _ ← EntityCore.Session.tlsWrite ts (ByteArray.mk #[0x00, 0x01, 0x02])
+      let _ ← EntityCore.Session.tlsRecvExact tc 3
+      EntityCore.Session.tlsSessionDer tc
+    | _, _ => pure ByteArray.empty
+  tlsCloseFds s8 c8
+  -- a PSK offered (a ticket another server issued, with early data) -> a full handshake, and
+  -- the early data refused
+  let tick := { prof with tickets := true, earlyMax := 16384 }
+  let (srI, crI, s9, c9) ← tlsPair tick prof (srvCheck := false) (cliCheck := false)
+  let issued ← match srI, crI with
+    | some (ts, _), some (tc, _) =>
+      let _ ← EntityCore.Session.tlsWrite ts (ByteArray.mk #[0x00, 0x01, 0x02])
+      let _ ← EntityCore.Session.tlsRecvExact tc 3
+      EntityCore.Session.tlsSessionDer tc
+    | _, _ => pure ByteArray.empty
+  tlsCloseFds s9 c9
+  let (srP, crP, s10, c10) ← tlsPair prof { prof with session := issued, early := "early".toUTF8 } (cliCheck := false)
+  let (pskEst, pskResumed, earlyRefused) ← match srP, crP with
+    | some (ts, _), some (tc, _) =>
+      pure (true, (← EntityCore.Session.tlsResumed ts) || (← EntityCore.Session.tlsResumed tc),
+            !(← EntityCore.Session.tlsEarlyAccepted ts) && !(← EntityCore.Session.tlsEarlyAccepted tc))
+    | _, _ => pure (false, true, false)
+  tlsCloseFds s10 c10
+  -- our initiator keeps no ticket: two connections to a ticket-issuing server, neither resumed
+  let (srA, _, s11, c11) ← tlsPair tick prof (srvCheck := false)
+  tlsCloseFds s11 c11
+  let (srB, crB, s12, c12) ← tlsPair tick prof (srvCheck := false)
+  let secondResumed ← match srB with | some (t, _) => EntityCore.Session.tlsResumed t | none => pure true
+  tlsCloseFds s12 c12
+  -- the certificate is never read for identity: a server certificate naming something else
+  let (_, crCert, s13, c13) ← tlsPair { prof with certName := "not-the-peer.example" } prof (srvCheck := false)
+  tlsCloseFds s13 c13
+  -- a first byte that is not a TLS handshake record at a tls13 listener -> closed, no byte
+  let atTlsEcs ← rawOpening open_ .tls13 ecsOffer
+  -- a whole tls13 session, served by serveConnection: proof names tls13, authenticate 200
+  let (tc0, tfirst) ← peerSessionOn open_ .tls13
+  let tChk := EntityCore.Peer.checkResponderFrame (tfirst.getD default) open_.localPeer tc0.binding .tls13
+  cWrite tc0 (authEnvFor clientSelf tc0.binding (channel := "tls13"))
+  let tAuth := frameAnswer ((← within 3000 (cRead tc0)).getD none)
+  cWrite tc0 (echoEnv open_ clientSelf "t-noexp")
+  let tNoExp := frameAnswer ((← within 3000 (cRead tc0)).getD none)
+  -- a 70,000-byte frame (two DATA messages) crosses whole
+  let big := make "primitive/any" (.map [(.text "blob", .bytes (ByteArray.mk (Array.replicate 70000 0x5a)))])
+  cWrite tc0 (k29Req open_ clientSelf [("params", toCbor big)] (rid := "t-big"))
+  let tBig := frameAnswer ((← within 5000 (cRead tc0)).getD none)
+  EntityCore.Session.sendClose tc0
+  let tEnd ← endWithin tc0 3000
+  cClose tc0
+  let plainRows : List (String × Bool × Bool) := [
+    (s!"CH plain §2 known-answer: SHA-256(\"entity-core-plain/1\" ‖ 00×32 ‖ 01×32) = 917fd699… (got {hex kat})", hex kat == katHex, true),
+    (s!"CH plain: a session served over plain — the first frame passes §4.7 with channel plain ({pChk})", pChk.isNone, true),
+    ("CH plain: ... the same frame checked as if dialed over ecs -> refused (the proof names its binding)", pChkEcs.isSome, true),
+    (s!"CH plain: authenticate with a plain proof -> 200 (got {pAuth})", pAuth.1 == 200, true),
+    (s!"CH plain §4 rule 5 / core §4.2a: the session peer's OWN request without expires_at -> 400 invalid_request (got {pNoExp})",
+      pNoExp == (400, "invalid_request"), true),
+    (s!"CH plain antecedent: the same with expires_at -> 200 (got {pExp})", pExp.1 == 200, true),
+    (s!"CH plain §4.6 step 1: an authenticate whose proof names ecs on a plain session -> 401 authentication_failed (got {pAuthEcs})",
+      pAuthEcs == (401, "authentication_failed"), true),
+    (s!"CH plain §4 rule 4 / §3.13: the connection record carries parameters.channel = plain ({conns.length} record(s))",
+      conns.any (fun e => match field e "parameters" with
+          | some pv => (match mapGet pv "channel" with | some (.text "plain") => true | _ => false)
+          | none => false), true),
+    ("CH core §4.0a: \"ECP\" at an ecs listener -> closed with no byte", noByte atEcs, true),
+    ("CH plain §2: an ecs offer at a plain listener -> closed with no byte (\"ECS\"/\"ECP\" differ at the third byte)", noByte atPlainEcs, true),
+    ("CH plain §7: an HTTP request line at a plain listener -> closed with no byte", noByte atPlainHttp, true),
+    ("CH plain §2 antecedent: \"ECP\" 0x01 ‖ r_i at a plain listener -> 0x00 ‖ r_r", okOpening, true),
+    (s!"CH plain §3 / C-0: a responder proof replayed from an EARLIER plain connection -> the initiator's check fails ({replay})",
+      replay == some "proof binds another session", true),
+    (s!"CH plain §2: a zero-length transport message -> the session fails ({zeroLen})", zeroLen == "failed", true),
+    (s!"CH plain §2: an unknown message type -> the session fails ({unkType})", unkType == "failed", true),
+    (s!"CH plain §2: a CLOSE with a body -> the session fails ({closeBody})", closeBody == "failed", true),
+    (s!"CH plain §1: a 70,000-byte stream leaves as a 65,534-byte DATA body first (len16 {firstLen} = 1 + 65,534)",
+      firstLen == 65535, true),
+    ("CH plain §5 / core §4.0 (3): our request outstanding at a CLOSE over plain -> outcome unknown (connection_broken), never not-admitted",
+      isClosedR outR5, true),
+    ("CH plain §7: a response altered in transit -> discarded (the call times out)", altered, false),
+    ("CH plain antecedent: the intact response -> heard", intact, true) ]
+  let verdictRows : List (String × Bool × Bool) := [
+    ("CH tls13 §2 verdict: TLS 1.3, X25519MLKEM768, ALPN entity-core/1, full handshake -> the channel may carry the session", v good, false),
+    ("CH tls13 §2 verdict: negotiated group X25519 (classical) -> refused", v { good with group := "X25519" }, true),
+    ("CH tls13 §2 verdict: negotiated group secp256r1 -> refused", v { good with group := "secp256r1" }, true),
+    ("CH tls13 §2 verdict: ALPN absent -> refused", v { good with alpn := "" }, true),
+    ("CH tls13 §2 verdict: ALPN different (h2) -> refused", v { good with alpn := "h2" }, true),
+    ("CH tls13 §2 verdict: a resumed handshake -> refused", v { good with resumed := true }, true),
+    ("CH tls13 §2 verdict: early data accepted -> refused", v { good with earlyAccepted := true }, true),
+    ("CH tls13 §2 verdict: TLS 1.2 -> refused", v { good with version := "TLSv1.2" }, true) ]
+  let liveRows : List (String × Bool × Bool) := [
+    ("CH tls13 live: our responder and our initiator complete, and both hold one 32-byte exporter value", agree, true),
+    (s!"CH tls13 live: the negotiated facts are TLS 1.3 / X25519MLKEM768 / entity-core/1, not resumed ({repr liveFacts})",
+      (match liveFacts with | some f => (EntityCore.Session.tlsVerdict f).isNone | none => false), true),
+    ("CH tls13 §2: a responder offering only a classical group -> our initiator gets no channel", crC.isNone, true),
+    ("CH tls13 §2/§6: a responder that COMPLETES with a classical group -> our initiator ends the connection",
+      srX.isSome && crX.isNone, true),
+    (s!"CH tls13 §2: a client offering X25519 first -> our responder negotiates X25519MLKEM768 ({srHGroup})",
+      srHGroup == "X25519MLKEM768", true),
+    ("CH tls13 §2/§6: ALPN absent at our responder -> no channel", srNoAlpn.isNone, true),
+    ("CH tls13 §2/§6: ALPN different at our responder -> no channel (the handshake fails)", srOther.isNone && crOther.isNone, true),
+    ("CH tls13 §2: a responder that selects no ALPN -> our initiator gets no channel", crNoSel.isNone, true),
+    ("CH tls13 §4: our binding value = RFC 8446 §7.5 from scratch over the connection's exporter secret, with Hash(\"\")", kOk, true),
+    ("CH tls13 §4 / F104: ... and the form with \"\" in place of Hash(\"\") is NOT our value", kF104, false),
+    (s!"CH tls13 vector: the from-scratch rule over the vector's exporter secret = its value f0add952… (got {hex vExp})",
+      hex vExp == "f0add952476adce55a21f10798a927fafe80e44be7f14f6f1be3b0ed1d02b3c6", true),
+    (s!"CH tls13 vector: ... and the stock-tls form = the defect it pins, a407ee27… (got {hex vStock})",
+      hex vStock == "a407ee27a09cad34e41c5c1c5b6353301a4c3d5ba9ebffddb1d1e3bec54c6baf", true),
+    (s!"CH tls13 vector: this peer's own first frame for the vector's inputs is byte-identical ({vBytes.size} bytes)",
+      hex vBytes == vFrameHex, true),
+    ("CH tls13 §2: our responder issues no resumable ticket", ticket.size == 0, true) ]
+  let liveRows2 : List (String × Bool × Bool) := [
+    ("CH tls13 antecedent: a ticket-issuing test server DOES issue one (the probe can see a ticket)", issued.size > 0, true),
+    ("CH tls13 §2/§6: a PSK offered at our responder -> a full handshake, never a resumed one", pskEst && !pskResumed, true),
+    ("CH tls13 §2/§6: early data offered at our responder -> refused", earlyRefused, true),
+    ("CH tls13 §2: our initiator keeps no ticket — a second connection to a ticket-issuing server is a full handshake",
+      srA.isSome && srB.isSome && crB.isSome && !secondResumed, true),
+    ("CH tls13 §2/§6: a server certificate naming another identity -> the channel completes; the proof decides", crCert.isSome, true),
+    ("CH core §4.0a: a non-TLS first byte at a tls13 listener -> closed with no byte", noByte atTlsEcs, true),
+    (s!"CH tls13: a session served over tls13 — the first frame passes §4.7 with channel tls13 ({tChk})", tChk.isNone, true),
+    (s!"CH tls13: authenticate with a tls13 proof -> 200 (got {tAuth})", tAuth.1 == 200, true),
+    (s!"CH tls13 (secure): the session peer's own request without expires_at -> 200 (got {tNoExp})", tNoExp.1 == 200, true),
+    (s!"CH tls13: a 70,000-byte frame crosses whole -> 200 (got {tBig})", tBig.1 == 200, true),
+    (s!"CH tls13 §3: CLOSE both ways ends the session ({tEnd})", tEnd == "closed", true) ]
+  pure (plainRows ++ verdictRows ++ liveRows ++ liveRows2)
 
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
@@ -8061,7 +8606,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

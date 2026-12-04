@@ -1,5 +1,18 @@
-(* The session layer (core §4.0, 0.8.3.26): every connection begins with a key
-   exchange and nothing crosses it in the clear. There is no plaintext mode.
+(* The session layer (core §4.0, §4.0a, 0.8.3.28): every connection runs over a
+   channel provided by one REGISTERED binding, named by the address and never
+   negotiated. This module implements all three bindings §4.0a registers:
+
+     ecs    ENTITY-CHANNEL-ECS.md    (the floor; [initiate] / [respond], below)
+     tls13  ENTITY-CHANNEL-TLS13.md  ([initiate_tls] / [respond_tls]; tls_stubs.c)
+     plain  ENTITY-CHANNEL-PLAIN.md  ([initiate_plain] / [respond_plain])
+
+   Every binding hands the session the same thing: a binding value (C-0), whole
+   transport messages (C-5), its name (each session proof names it, §4.6) and whether it
+   is secure (the core reads that in exactly three places, §4.0). Above [t] nothing
+   knows which binding it runs on except through [channel] and [secure].
+
+   The ecs binding (ENTITY-CHANNEL-ECS.md §2-§3; until the fold these bytes were core
+   0.8.3.26 §4.0, and they are unchanged):
 
      initiator flight 1:  offer ‖ len16(M1) ‖ M1
      responder flight 2:  0x00 ‖ len16(M2) ‖ M2 ‖ T…   continue under offer[0]
@@ -60,7 +73,7 @@ end
 let role_code = function Initiator -> 1 | Responder -> 2
 
 (* The release constructor: fresh X25519 and ML-KEM ephemerals from the library's
-   CSPRNG on every call (§4.0 "Ephemerals are single-use"). *)
+   CSPRNG on every call (ENTITY-CHANNEL-ECS.md §2 "Ephemerals are single-use"). *)
 let release : factory =
  fun role prologue ->
   let h = Ffi.create (role_code role) prologue in
@@ -146,11 +159,31 @@ let read_len16 fd = let s = read_raw fd 2 in (Char.code s.[0] lsl 8) lor Char.co
 
 (* ── a live session ────────────────────────────────────────────────────── *)
 
+(* The byte stream a session reads and writes once its channel is established: the
+   socket itself (ecs, plain), or TLS's application data stream (tls13). [read] answers
+   0 at the end of the stream. *)
+type stream = {
+  read : Bytes.t -> int -> int -> int;
+  write : string -> int -> int -> int;
+  close_notify : unit -> unit;
+}
+
+let fd_stream (fd : Unix.file_descr) : stream =
+  { read = (fun b o n -> Unix.read fd b o n);
+    write = (fun s o n -> Unix.write_substring fd s o n);
+    close_notify = (fun () -> ()) }
+
 type t = {
   fd : Unix.file_descr;
-  noise : noise;
+  noise : noise;                    (* the binding's message protection: seal / open one T *)
   role : role;
-  binding : string;                 (* the final handshake hash h (§4.0 Keys) *)
+  binding : string;                 (* the binding value (C-0): ecs h, tls13 the exporter, plain SHA-256(..) *)
+  channel : string;                 (* the binding's registered name (§4.0a) *)
+  secure : bool;                    (* §4.0a's "secure" column *)
+  min_msg : int;                    (* the shortest protected message the binding admits *)
+  max_body : int;                   (* the binding's largest DATA body *)
+  suite : string option;            (* system/connection.parameters.suite, where the binding has one *)
+  stream : stream;
   write_lock : Mutex.t;             (* encrypt-and-write is one step, in message-counter order (§6.11 (a′)) *)
   mutable sent_close : bool;
   mutable recv_close : bool;
@@ -161,16 +194,48 @@ type t = {
 }
 
 let binding t = t.binding
+let channel t = t.channel
+let secure t = t.secure
 
 (* §4.10(g) RECOMMENDED 64 KiB received before establishment. *)
 let pre_auth_bytes = 64 * 1024
 
-let make ~fd ~noise ~role =
+let make ?(channel = "ecs") ?(secure = true) ?(min_msg = min_ct) ?(max_body = max_body)
+    ?(suite = Some suite) ?stream ~fd ~noise ~role () =
   match noise.handshake_hash () with
   | None -> raise (Abort "no handshake hash")
   | Some binding ->
-      { fd; noise; role; binding; write_lock = Mutex.create (); sent_close = false; recv_close = false;
-        dead = false; pending = ""; pre_auth_left = Some pre_auth_bytes; fd_closed = Atomic.make false }
+      let stream = match stream with Some s -> s | None -> fd_stream fd in
+      { fd; noise; role; binding; channel; secure; min_msg; max_body; suite; stream; write_lock = Mutex.create ();
+        sent_close = false; recv_close = false; dead = false; pending = ""; pre_auth_left = Some pre_auth_bytes;
+        fd_closed = Atomic.make false }
+
+(* An established session reads and writes through its [stream]. *)
+let rec stream_read_into t buf off n =
+  if n > 0 then
+    match t.stream.read buf off n with
+    | 0 -> raise Ended
+    | r -> stream_read_into t buf (off + r) (n - r)
+    | exception Unix.Unix_error (Unix.EINTR, _, _) -> stream_read_into t buf off n
+    | exception Unix.Unix_error _ -> raise Ended
+
+let stream_read t n =
+  let b = Bytes.create n in
+  stream_read_into t b 0 n;
+  Bytes.unsafe_to_string b
+
+let stream_write t (s : string) =
+  no_sigpipe ();
+  let rec go off =
+    if off < String.length s then
+      match t.stream.write s off (String.length s - off) with
+      | w when w < 0 -> raise Ended
+      | w -> go (off + w)
+      | exception Unix.Unix_error (Unix.EINTR, _, _) -> go off
+  in
+  go 0
+
+let stream_len16 t = let s = stream_read t 2 in (Char.code s.[0] lsl 8) lor Char.code s.[1]
 
 (* The session is established (§4.6): the pre-establishment byte bound is lifted. *)
 let established t = t.pre_auth_left <- None
@@ -183,7 +248,7 @@ let send_message_locked t typ body =
   match t.noise.seal typ body with
   | None -> t.dead <- true; raise Ended   (* includes a counter at 2^64 - 1: the session closes first *)
   | Some msg ->
-      (try write_raw t.fd msg with _ -> t.dead <- true; raise Ended);
+      (try stream_write t msg with _ -> t.dead <- true; raise Ended);
       if typ = type_close then t.sent_close <- true
 
 (* One §1.6 frame's bytes, as as many DATA messages as it needs, under ONE hold of the
@@ -196,7 +261,7 @@ let send_data t (bytes : string) =
       else
         let rec go off =
           if off < n then begin
-            let k = min max_body (n - off) in
+            let k = min t.max_body (n - off) in
             send_message_locked t type_data (String.sub bytes off k);
             go (off + k)
           end
@@ -215,19 +280,20 @@ let send_close t =
 let recv_message t : [ `Data of string | `Close ] =
   if t.dead then raise Ended;
   if t.recv_close then (t.dead <- true; raise (Abort "message after CLOSE"));
-  let n = read_len16 t.fd in
+  let n = stream_len16 t in
   (match t.pre_auth_left with
    | Some left ->
        let left = left - (2 + n) in
        if left < 0 then (t.dead <- true; raise (Abort "pre-establishment byte bound (4.10(g))"));
        t.pre_auth_left <- Some left
    | None -> ());
-  if n < min_ct then (t.dead <- true; raise (Abort "ciphertext shorter than 17 bytes"));
-  let ct = read_raw t.fd n in
+  if n < t.min_msg then (t.dead <- true; raise (Abort "a transport message shorter than the binding admits"));
+  let ct = stream_read t n in
   match t.noise.open_ ct with
   | None -> t.dead <- true; raise (Abort "message failed to open or was malformed")
   | Some (typ, body) when typ = type_data -> `Data body
-  | Some (typ, _) when typ = type_close -> t.recv_close <- true; `Close
+  | Some (typ, "") when typ = type_close -> t.recv_close <- true; `Close
+  | Some (typ, _) when typ = type_close -> t.dead <- true; raise (Abort "a CLOSE with a body (4.0)")
   | Some _ -> t.dead <- true; raise (Abort "unknown message type")
 
 (* [take t n]: [n] bytes of the DATA stream. A CLOSE arriving while the frame reader
@@ -299,6 +365,10 @@ let write_frame t (payload : string) =
 let close_transport t =
   t.dead <- true;
   if Atomic.compare_and_set t.fd_closed false true then begin
+    (* tls13 §3: "After sending and receiving CLOSE, a peer sends close_notify" -- and only
+       then: a session that ended any other way (an abort, a truncation) ends with no
+       byte sent (core §4.0). Post-merge review: it was sent on every end. *)
+    if t.sent_close && t.recv_close then (try t.stream.close_notify () with _ -> ());
     (try Unix.shutdown t.fd Unix.SHUTDOWN_ALL with _ -> ());
     (try Unix.close t.fd with _ -> ())
   end
@@ -356,7 +426,7 @@ let respond ?(factory = release) (fd : Unix.file_descr) : t =
     match noise.write_handshake () with
     | None -> noise.free (); raise (Abort "M2 not produced")
     | Some m2 ->
-        let s = make ~fd ~noise ~role:Responder in
+        let s = make ~fd ~noise ~role:Responder () in
         (try write_raw fd ("\x00" ^ len16 (String.length m2) ^ m2) with _ -> raise Ended);
         s
   in
@@ -399,7 +469,7 @@ let initiate ?(factory = release) ?(names = [ suite ]) (fd : Unix.file_descr) : 
     if l <> m2_len then (noise.free (); raise (Abort "M2 of the wrong length"));
     let m2 = read_raw fd l in
     if not (noise.read_handshake m2) then (noise.free (); raise (Abort "M2 refused"));
-    make ~fd ~noise ~role:Initiator
+    make ~fd ~noise ~role:Initiator ()
   in
   let noise, m1 = start ~prologue:(prologue offer) in
   (try write_raw fd (offer ^ len16 (String.length m1) ^ m1) with _ -> noise.free (); raise Ended);
@@ -416,3 +486,132 @@ let initiate ?(factory = release) ?(names = [ suite ]) (fd : Unix.file_descr) : 
     end
     else raise (Abort (Printf.sprintf "responder answered 0x%02x" b))
   end
+
+(* ── binding-neutral pieces ───────────────────────────────────────────────── *)
+
+let urandom (n : int) : string =
+  let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> read_raw fd n)
+
+(* plain §2 and tls13 §3: T = len16 ‖ message, message = type ‖ body, 1 ≤ len ≤ 65,535.
+   Nothing protects it (plain) or TLS does (tls13); either way the session sees whole
+   messages. [binding] is the value both proofs sign. *)
+let framed_messages ~(binding : string) : noise =
+  { write_handshake = (fun () -> None);
+    read_handshake = (fun _ -> false);
+    handshake_hash = (fun () -> Some binding);
+    seal = (fun typ body -> Some (len16 (1 + String.length body) ^ String.make 1 (Char.chr typ) ^ body));
+    open_ = (fun m -> if String.length m < 1 then None else Some (Char.code m.[0], String.sub m 1 (String.length m - 1)));
+    counter = (fun _ -> 0L);
+    free = (fun () -> ()) }
+
+(* plain §1 / tls13 §1: largest DATA body 65,534 bytes. *)
+let framed_max_body = 65534
+
+(* ── plain (ENTITY-CHANNEL-PLAIN.md) ───────────────────────────────────────
+
+     initiator:  "ECP" 0x01 ‖ r_i          r_i = 32 random bytes
+     responder:  0x00 ‖ r_r                r_r = 32 random bytes
+     binding value = SHA-256("entity-core-plain/1" ‖ r_i ‖ r_r)
+
+   NOT secure (§1): C-0 and C-5 only. It is spoken only to an address that names it and
+   accepted only by a responder whose operator enabled it (§4 rules 1-3); this module
+   never chooses it, and nothing here redials. *)
+let plain_magic = "ECP\x01"
+let plain_label = "entity-core-plain/1"
+
+let plain_binding ~(r_i : string) ~(r_r : string) = Hash.sha256 (plain_label ^ r_i ^ r_r)
+
+let plain_session ~fd ~role ~binding =
+  make ~channel:"plain" ~secure:false ~min_msg:1 ~max_body:framed_max_body ~suite:None ~fd
+    ~noise:(framed_messages ~binding) ~role ()
+
+(* The responder checks each byte of the opening as it arrives and closes at the first
+   that fits no binding it serves (§2, core §4.0a), with no byte sent. *)
+let respond_plain (fd : Unix.file_descr) : t =
+  String.iter (fun c -> if (read_raw fd 1).[0] <> c then raise (Abort "not a plain opening")) plain_magic;
+  let r_i = read_raw fd 32 in
+  let r_r = urandom 32 in
+  (try write_raw fd ("\x00" ^ r_r) with _ -> raise Ended);
+  plain_session ~fd ~role:Responder ~binding:(plain_binding ~r_i ~r_r)
+
+(* A responder that does not accept plain closes with no byte: [Ended] here. *)
+let initiate_plain (fd : Unix.file_descr) : t =
+  let r_i = urandom 32 in
+  (try write_raw fd (plain_magic ^ r_i) with _ -> raise Ended);
+  if (read_raw fd 1).[0] <> '\x00' then raise (Abort "the responder's plain opening is not 0x00");
+  let r_r = read_raw fd 32 in
+  plain_session ~fd ~role:Initiator ~binding:(plain_binding ~r_i ~r_r)
+
+(* ── tls13 (ENTITY-CHANNEL-TLS13.md) ───────────────────────────────────────
+
+   TLS 1.3 over OpenSSL (tls_stubs.c): X25519MLKEM768 only, the negotiated group checked
+   after the handshake, no early data, no resumption, ALPN entity-core/1 at both ends,
+   the certificate never read. The binding value is the RFC 9266 exporter (§4). Each
+   transport message rides the TLS application data stream as len16 ‖ message (§3). *)
+module Tls = struct
+  type conn
+  external open_ : bool -> Unix.file_descr -> string -> conn = "ocec_tls_open"
+  external read : conn -> Bytes.t -> int -> int -> int = "ocec_tls_read"
+  external write : conn -> string -> int -> int -> int = "ocec_tls_write"
+  external close_notify : conn -> unit = "ocec_tls_close_notify"
+  external exporter : conn -> string = "ocec_tls_exporter"
+  (* group, cipher suite, ALPN, the key log's EXPORTER_SECRET (hex), resumed *)
+  external info : conn -> string * string * string * string * bool = "ocec_tls_info"
+
+  (* The test kit's looser end (never the peer's): server?, fd, groups, alpn ("" none),
+     tickets, early data, a session to resume. *)
+  type session
+  external adv : bool -> Unix.file_descr -> string -> string -> bool -> string -> session option -> conn
+    = "ocec_tls_adv_bc" "ocec_tls_adv"
+  external adv_session : conn -> session option = "ocec_tls_adv_session"
+  external adv_early_status : conn -> int = "ocec_tls_adv_early_status"
+
+  let hybrid = "X25519MLKEM768"
+end
+
+let tls_stream (c : Tls.conn) : stream =
+  { read = (fun b o n -> Tls.read c b o n);
+    write = (fun s o n -> Tls.write c s o n);
+    close_notify = (fun () -> Tls.close_notify c) }
+
+(* The conn of the most recent tls13 session this process opened: a test's evidence. *)
+let tls_last : Tls.conn option ref = ref None
+
+let tls_session ~fd ~role (c : Tls.conn) : t =
+  tls_last := Some c;
+  let _, cipher, _, _, _ = Tls.info c in
+  make ~channel:"tls13" ~secure:true ~min_msg:1 ~max_body:framed_max_body ~suite:(Some cipher) ~fd
+    ~stream:(tls_stream c) ~noise:(framed_messages ~binding:(Tls.exporter c)) ~role ()
+
+let tls_open ~server ?(groups = Tls.hybrid) fd =
+  match Tls.open_ server fd groups with
+  | c -> c
+  | exception Failure why -> raise (Abort ("tls13: " ^ why))
+
+(* A responder serving only tls13 closes at a first byte that is not a TLS handshake
+   record (0x16), before any TLS processing (core §4.0a). *)
+let respond_tls ?groups (fd : Unix.file_descr) : t =
+  let b = Bytes.create 1 in
+  (match Unix.recv fd b 0 1 [ Unix.MSG_PEEK ] with
+   | 1 when Bytes.get b 0 = '\x16' -> ()
+   | _ -> raise (Abort "not a TLS opening")
+   | exception Unix.Unix_error _ -> raise Ended);
+  tls_session ~fd ~role:Responder (tls_open ~server:true ?groups fd)
+
+let initiate_tls ?groups (fd : Unix.file_descr) : t = tls_session ~fd ~role:Initiator (tls_open ~server:false ?groups fd)
+
+(* ── a binding by name (core §4.0a: named by the address, never negotiated) ── *)
+
+type binding = Ecs | Tls13 | Plain
+
+let binding_name = function Ecs -> "ecs" | Tls13 -> "tls13" | Plain -> "plain"
+
+let binding_of_name = function
+  | "ecs" -> Some Ecs
+  | "tls13" -> Some Tls13
+  | "plain" -> Some Plain
+  | _ -> None
+
+let respond_on (b : binding) fd = match b with Ecs -> respond fd | Tls13 -> respond_tls fd | Plain -> respond_plain fd
+let initiate_on (b : binding) fd = match b with Ecs -> initiate fd | Tls13 -> initiate_tls fd | Plain -> initiate_plain fd

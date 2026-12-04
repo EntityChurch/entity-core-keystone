@@ -38,6 +38,10 @@ final class Session: @unchecked Sendable {
     var remoteGrantIncluded: [HashKey: Entity] = [:]
     /// The transport's remote address (`host:port`; empty where the transport has none).
     var address = ""
+    /// The registered binding the session runs (§4.0a), and its own suite or cipher suite
+    /// (§3.13 `parameters.suite`; `nil` for `plain`, which has none).
+    var channel: ChannelBinding = .ecs
+    var suite: String? = SessionSuite.name
     /// §3.13: the session's `system/connection` entry once established, and when it was.
     var connectionPath: String?
     var establishedAt: UInt64 = 0
@@ -382,11 +386,15 @@ public actor Peer {
                   ("address", .text(s.address)),
                   ("status", .text(status)),
                   ("established_at", .uint(s.establishedAt)),
+                  // §3.13 (0.8.3.27): `parameters.channel` is REQUIRED on every record of a
+                  // session, `ecs` included — a default would make "ran on ecs" and "the field
+                  // was not written" one observable. `suite` is the binding's own suite or
+                  // cipher suite, absent for `plain`, which has none.
                   ("parameters", .textMap([
                       ("protocol_version", .text("entity-core/1.0")),
                       ("hash_format", .text("ecfv1-sha256")),
-                      ("suite", .text(SessionSuite.name)),
-                  ])),
+                      ("channel", .text(s.channel.rawValue)),
+                  ] + (s.suite.map { [("suite", CBORValue.text($0))] } ?? []))),
               ]) else { return }
         await store.bind(path: path, e.entity)
     }
@@ -419,15 +427,21 @@ public actor Peer {
         await recordEnded(s)
     }
 
-    /// A key exchange completed on session `id` with binding `h` (§4.0), over a transport whose
-    /// remote is `address`.
-    func openSession(_ id: Int, binding: [UInt8], role: Connection.Role, address: String = "") {
+    /// A channel was established on session `id` with binding value `binding` (§4.0 C-0), over
+    /// the registered binding `channel` (§4.0a) and a transport whose remote is `address`.
+    func openSession(_ id: Int, binding: [UInt8], role: Connection.Role, address: String = "",
+                     channel: ChannelBinding = .ecs, suite: String? = SessionSuite.name) {
         let s = Session()
         s.binding = binding
         s.role = role
         s.address = address
+        s.channel = channel
+        s.suite = suite
         sessions[id] = s
     }
+
+    /// The registered binding session `id` runs (`ecs` for a session no channel opened).
+    func sessionChannel(_ id: Int) -> ChannelBinding { sessions[id]?.channel ?? .ecs }
 
     func isEstablished(_ id: Int) -> Bool { sessions[id]?.established ?? false }
 
@@ -490,9 +504,10 @@ public actor Peer {
     nonisolated var skewMs: UInt64 { Capability.SKEW_S_MS }
 
     /// The responder's first frame (§4.1, §4.4): root its `hello` (§3.8), `included` its
-    /// `system/peer`, its `session-proof` (`role: "responder"`, `binding: h`) and the signature
-    /// over that proof — all under ECFv1-SHA-256 (§4.5a items 1a, 1b).
-    func responderFirstFrame(binding: [UInt8]) throws -> [UInt8] {
+    /// `system/peer`, its `session-proof` (`role: "responder"`, `binding`, `channel`,
+    /// `declarations`) and the signature over that proof — all under ECFv1-SHA-256 (§4.5a items
+    /// 1a, 1b).
+    func responderFirstFrame(binding: [UInt8], channel: ChannelBinding = .ecs) throws -> [UInt8] {
         let hello = try Model.make(type: "system/protocol/connect/hello", fields: [
             ("peer_id", .text(localPeerID)),
             ("protocols", .array([.text("entity-core/1.0")])),
@@ -501,21 +516,21 @@ public actor Peer {
             ("key_types", .array([.text("ed25519")])),
             ("skew_ms", .uint(skewMs)),
         ])
-        // K-2: the proof covers the declarations it is sent with — the hello's content hash.
+        // §4.6 (0.8.3.27): the proof names the binding it ran on and covers the declarations it
+        // is sent with — the hello's content hash.
         let proof = try Peer.sessionProof(role: "responder", peerID: localPeerID, binding: binding,
-                                          declarations: hello.hash)
+                                          declarations: hello.hash, channel: channel.rawValue)
         let sig = try identity.signatureEntity(target: proof.hash)
         return try Wire.encodeEnvelope(root: hello, included: [identity.peerEntity, proof, sig])
     }
 
-    /// A `system/protocol/connect/session-proof` (§3.8, §4.6), naming its channel binding
-    /// (K-1, core channel proposal §3: `"ecs"`, the one binding this peer runs) and covering the
-    /// declaration entity it is sent with (K-2: `declarations` = that entity's content hash).
-    static let channelName = "ecs"
-    /// `declarations: nil` builds a proof without the field (tests of the tolerated absence).
+    /// A `system/protocol/connect/session-proof` (§3.8, §4.6 0.8.3.27), naming the registered
+    /// binding the session runs (`channel`, §4.0a) and covering the declaration entity it is sent
+    /// with (`declarations` = that entity's content hash). Both are REQUIRED at the fold; `nil`
+    /// builds a proof without the field, which every verifier here refuses (tests only).
     static func sessionProof(role: String, peerID: String, binding: [UInt8],
                              declarations: [UInt8]? = nil,
-                             channel: String? = channelName) throws(CodecError) -> BuiltEntity {
+                             channel: String? = ChannelBinding.ecs.rawValue) throws(CodecError) -> BuiltEntity {
         var fields: [(String, CBORValue)] = [("role", .text(role)), ("peer_id", .text(peerID))]
         if let c = channel { fields.append(("channel", .text(c))) }
         if let d = declarations { fields.append(("declarations", .bytes(d))) }
@@ -523,16 +538,15 @@ public actor Peer {
         return try Model.make(type: "system/protocol/connect/session-proof", fields: fields)
     }
 
-    /// K-1 and K-2 at a verifier: a proof naming another binding, or covering declarations other
-    /// than `declared`'s, is a failed proof. ABSENCE of either is still accepted: emit first,
-    /// enforce second (channel DRAFT 3 §3, py CH-PY-1), until the cohort's trigger is named (A-79).
-    static func proofBindsChannelAndDeclarations(_ proof: CBORValue, declared: [UInt8]) -> Bool {
-        if let ch = proof.mapValue("channel") {
-            guard ch.textValue == channelName else { return false }
-        }
-        if let d = proof.mapValue("declarations") {
-            guard let b = d.bytesValue, b.elementsEqual(declared) else { return false }
-        }
+    /// §4.6 step 1 / §4.7 (0.8.3.27) at a verifier: the proof's `channel` names the binding this
+    /// session runs (`channel`), and its `declarations` is the content hash of the declaration it
+    /// arrived with (`declared`). **A proof with no `channel` or no `declarations` fails, on
+    /// every binding** — the fold ended the tolerated absence (K-1/K-2's emit-first arm, A-79,
+    /// is deleted with the switch).
+    static func proofBindsChannelAndDeclarations(_ proof: CBORValue, declared: [UInt8],
+                                                 channel: ChannelBinding) -> Bool {
+        guard let ch = proof.mapValue("channel")?.textValue, ch == channel.rawValue else { return false }
+        guard let b = proof.mapValue("declarations")?.bytesValue, b.elementsEqual(declared) else { return false }
         return true
     }
 
@@ -607,10 +621,10 @@ public actor Peer {
         // and no capability. §4.7's refusal order runs in the connection handler — 501 for an
         // unimplemented operation (step 2) before the state refusals (step 3).
         if isConnectPath(uri) {
-            // §4.2b item 1 (carried-request DRAFT 2, keystone O-7): `once` on an EXECUTE with no
-            // `author` has no key — 400 invalid_request. The session's own operations carry no
-            // author, so `once` on one is that refusal (fail-closed reading; the text names no
-            // connect-path exception).
+            // §4.2b item 1, §5.2 *The structure step covers every EXECUTE* (0.8.3.27): `once:
+            // true` with no `author` has no key — 400 invalid_request — on the session's own
+            // `connect` operations too (`renew`, `ping`), before the connection handler (§6.5).
+            // `once: false` is the same request as no `once`.
             if root.data.mapValue("once").flatMap(Capability.boolValue) == true {
                 return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
             }
@@ -643,15 +657,16 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
 
-        // STRUCTURE (carried-request §3, §5.2's new order, F110): after the address gate and
-        // before the signature — it needs no signature to judge. `400 invalid_request` for:
-        //   * `once` or `expires_at` present at another type (the transport refuses a mistyped
-        //     EXECUTE before dispatch; this is the backstop for a direct caller);
-        //   * `once` on an EXECUTE with no `author` (it has no key, §4.2b item 1, O-7);
-        //   * `once` with no `expires_at` (§4.2b item 1);
-        //   * an UNPROTECTED request with no `expires_at` (§4.2a replaced). On this peer's one
-        //     binding (`ecs`, secure) unprotected = authored by someone other than the
-        //     session's peer — a CARRIED request.
+        // STRUCTURE (§5.2's order, 0.8.3.27): after the address gate and before the signature —
+        // it needs no signature to judge. `400 invalid_request` for:
+        //   * `once` or `expires_at` present at another type (member types, refused by the
+        //     transport before dispatch; this is the backstop for a direct caller);
+        //   * `once: true` with no `author` (it has no key, §4.2b item 1);
+        //   * `once: true` with no `expires_at` (§4.2b item 1);
+        //   * an UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request (author ≠
+        //     the session's peer) on any binding, and EVERY authored request on a binding that
+        //     is not secure (`plain`) — one of the three places the core reads `secure` (§4.0).
+        // (No "past the declared lifetime" arm: this peer offers no `once`, §4.2b item 4.)
         let onceV = root.data.mapValue("once")
         let expiresV = root.data.mapValue("expires_at")
         if let o = onceV, Capability.boolValue(o) == nil {
@@ -666,16 +681,16 @@ public actor Peer {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
         if let a = authorV?.bytesValue, expiresV == nil,
-           !(sess.remoteIdentityHash.map { a.elementsEqual($0) } ?? false) {
+           !sess.channel.secure || !(sess.remoteIdentityHash.map { a.elementsEqual($0) } ?? false) {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }
 
-        // C-14 (PROPOSAL-POST-0.8.3.25-B, close-out B): a non-connect EXECUTE with NO `author`
-        // is 401 `authentication_failed` — §5.2's signature step is what an absent author fails.
+        // A non-connect EXECUTE with NO `author` is 401 `authentication_failed` — §5.2's
+        // signature step is what an absent author fails (§4.7's retirement note, 0.8.3.27).
         //
-        // §4.2a REPLACED (carried-request DRAFT 2–7): `401 not_session_author` is DELETED. An
-        // authored EXECUTE on a session is verified on its own author, capability, audience
-        // and signature (§5.2), whoever sent it. A CARRIED request (author ≠ the session's
+        // §4.2a (0.8.3.27): `401 not_session_author` is RETIRED (§4.7: "Implementations MUST NOT
+        // emit it"). An authored EXECUTE on a session is verified on its own author, capability,
+        // audience and signature (§5.2), whoever sent it. A CARRIED request (author ≠ the session's
         // peer) runs under its OWN `capability` and nothing else: this peer resolves authority
         // from the presented capability alone (`included`, §5.8), never from the session's
         // grant, the floor or the policy entry for the session's peer, and the leaf grantee
@@ -801,11 +816,22 @@ public actor Peer {
         let bound: [Capability.GrantEntry]? = grantless
             ? [] : await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
 
-        // THE `once` STEP, LAST (carried-request §3's order, §4.2b item 2): this peer does not
-        // offer `once` (it declares no `once_max_ms`), so it refuses it — `501 once_unsupported`
-        // — and MUST NOT run it as if the field were absent. After every refusal that could stop
-        // the handler, `check_permission` and the own-grant validation included (0.8.3.26 §3.3:
-        // every 501 only after check_permission).
+        // OPERATION-EXISTENCE (§6.5, §6.2), the last refusal before the `once` step: the resolved
+        // handler does not implement the operation, or has no runnable body → 501
+        // unsupported_operation. Tested HERE, explicitly, rather than left to the handler body's
+        // own default arm, because the `once` step must come after it (§5.2, §4.2b item 3,
+        // 0.8.3.27): a `once` request naming an operation the handler does not implement is
+        // `501 unsupported_operation` and is NOT recorded. (`implementsOperation` is the table;
+        // `ImplementedOperationsTests` holds it to every handler's own switch.)
+        if !Peer.implementsOperation(pattern: handlerPatternRel, operation: operation) {
+            return (try? errorResponse(requestID: reqID, status: 501, code: "unsupported_operation")) ?? fallbackError()
+        }
+
+        // THE `once` STEP, LAST before the handler body (§5.2, §4.2b items 2–3, §6.5; 0.8.3.27):
+        // this peer does not offer `once` (it declares no `once_max_ms`), so its `once` step is
+        // one refusal arm — `501 once_unsupported` — and it MUST NOT run the request as if the
+        // field were absent. It keeps no record, so nothing is ever recorded for a request
+        // refused before this step, nor for one refused here.
         if once {
             return (try? errorResponse(requestID: reqID, status: 501, code: "once_unsupported")) ?? fallbackError()
         }
@@ -1114,6 +1140,22 @@ public actor Peer {
     }
 
     // MARK: - Handler bodies
+
+    /// Operation-existence (§6.2, §6.5): the operations each built-in handler's body implements.
+    /// A pattern with no entry has no runnable body here (§6.1: no language-native body bound,
+    /// or an `expression_path` this peer cannot evaluate) and implements nothing.
+    static let implementedOperations: [String: Set<String>] = [
+        "system/tree": ["get", "put"],
+        "system/handler": ["register", "unregister"],
+        "system/capability": ["request", "delegate", "revoke", "configure"],
+        "system/type": ["validate"],
+        "system/validate/echo": ["echo"],
+        "system/validate/dispatch-outbound": ["dispatch"],
+    ]
+
+    static func implementsOperation(pattern: String, operation: String) -> Bool {
+        implementedOperations[pattern]?.contains(operation) ?? false
+    }
 
     func invokeHandler(pattern: String, operation: String, requestID: String, ctx: HandlerContext) async -> BuiltEntity {
         do {

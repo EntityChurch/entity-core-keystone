@@ -205,7 +205,7 @@ def wireEntityE (v : Value) : Except EnvelopeRefusal Entity := do
   let e := make typ d
   if baEq h e.hash then .ok e else .error .hashMismatch
 
-/-- The receive boundary's envelope parse (§3.1; carried-request DRAFT 7 §3.1, §3a, §6.3
+/-- The receive boundary's envelope parse (§3.1, §3.3, §6.3 `put` step 1, §1.8 item 1 — folded at 0.8.3.27 from carried-request DRAFT 7 §3.1, §3a, §6.3
 `put` step 1). Every refusal here is made before admission, and its response names NO
 `request`: each is something anyone on the path can make from an honest request. In
 order (tools/spike/k29/DESIGN.md steps 2–5):
@@ -262,7 +262,7 @@ def ecfKeyLt (a b : ByteArray) : Bool :=
       if ea[i]! != eb[i]! then return ea[i]! < eb[i]!
     return false
 
-/-- Carried-request DRAFT 6/7 §3a: the envelope's NAME, carried as `request` by every
+/-- §3.3 (ENTITY-CBOR-ENCODING §5.3; folded from carried-request DRAFT 6/7 §3a): the envelope's NAME, carried as `request` by every
 response to it that has one, and matched by the caller.
 
     name = 0x00 ‖ SHA-256( ECF( [ root.content_hash, k_1, …, k_n ] ) )

@@ -12,7 +12,12 @@ let fails = ref 0
    what one that examined all of them prints, so the count is asserted against a
    floor at the end — the rule this repo has now earned seven times. *)
 let ran = ref 0
-let check name cond = incr ran; if not cond then (incr fails; Printf.printf "FAIL %s\n" name)
+(* SELFTEST_TRACE=1 prints every check as it completes, flushed, so a hang is locatable. *)
+let trace = Sys.getenv_opt "SELFTEST_TRACE" = Some "1"
+let check name cond =
+  incr ran;
+  if trace then Printf.printf "ran %s\n%!" name;
+  if not cond then (incr fails; Printf.printf "FAIL %s\n%!" name)
 
 let hex s = String.concat "" (List.map (Printf.sprintf "%02x") (List.of_seq (Seq.map Char.code (String.to_seq s))))
 let unhex h =
@@ -154,6 +159,11 @@ let () =
      response → outbound unblocks) — the machinery the handler-facing closure rides. *)
   let a, b = Sess.pair () in
   let io = Transport.make_io a in
+  (* Since the fold (§3.3 on every binding) the remote signs and names its response, and
+     the caller verifies it under the session peer's key; an unsigned one is discarded
+     and this check used to hang on it. *)
+  let remote_peer = Peer.create ~seed:(String.make 32 '\x5e') ~open_grants:false () in
+  io.Transport.remote_of <- (fun () -> Some remote_peer.Peer.identity.Identity.peer_entity);
   let _reader : Thread.t = Thread.create (fun () -> ignore (Transport.read_loop io ~on_execute:(fun _ -> ()))) () in
   let _remote : Thread.t =
     Thread.create
@@ -163,7 +173,8 @@ let () =
             let env = Wire.envelope_of_frame payload in
             let rid = Option.value ~default:"" (Model.text_field env.Model.root "request_id") in
             let resp = Wire.make_response ~request_id:rid ~status:200 ~result:Wire.empty_params in
-            Session.write_frame b (Wire.frame_of_envelope { Model.root = resp; included = [] })
+            let signed = Peer.sign_response remote_peer ~request:(Model.envelope_name env) { Model.root = resp; included = [] } in
+            Session.write_frame b (Wire.frame_of_envelope signed)
         | _ -> ())
       ()
   in
@@ -738,6 +749,11 @@ let () =
   (* K-29-1 alignment (2026-10-16): one reading per split for the M1 cohort, AL-1..AL-7.
      test/m1_align.ml. *)
   M1_align.align ~check;
+  (* K-30-1 (2026-10-16): the fold (0.8.3.27, vendored v0.8.3.28) and the three channel
+     bindings: the switch removed, the once step after operation-existence, K-1/K-2 on
+     every binding, plain and tls13 built and refused where their documents refuse.
+     test/m1_fold.ml. *)
+  M1_fold.fold ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -903,8 +919,20 @@ let () =
      expires_at); the mid-frame EOF row -> Truncated.
      1837 = 1798 + 39 (2026-10-16, K-29-1 alignment AL-1..AL-7, test/m1_align.ml). Red
      first on the DRAFT 7 source: 17 rows. See run-s2.sh.
+     1944 = 1837 - 2 + 4 + 105 (2026-10-16, K-30-1, the fold): the two T9 "ON arm" rows
+     RETIRED (T1 is that row now, the switch is gone); AL5a/AL5c re-pointed and AL5c
+     replaced by AL5d (F127), count unchanged; K-1/K-2's two "absence is accepted" rows
+     re-pointed and split by field, 2 -> 6; test/m1_fold.ml 105 (delta, plain, tls13,
+     the wire on all three bindings). Re-pointed, count unchanged: T0, T1, and every
+     helper that wrote an unsigned answer or an unscoped proof (F2, R-h, Sess.proof_inc).
+     1958 = 1944 + 14 (2026-10-16, the post-merge review of the fold): member types over
+       every declared member (D2b 7), §6.12 protocol_error (D7 4), PLAIN §7's replayed
+       proof (P3 2), TLS13 §3's close_notify only after both CLOSEs (L3 2); and B-2's tree
+       (no grant: max_scope does not count) -- S0's two old rows re-pointed into one (-1),
+       SA B2, B1 and S10r re-pointed, count unchanged. Each planted red (P-MT, P-PE, P-CN,
+       P-B2).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1837 in
+  let floor = 1958 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

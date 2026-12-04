@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 )
 
-// The `plain` channel binding (SPIKE plain, channel proposal DRAFT 3 §4.4; spike file
-// SPIKE-2026-10-15-plain-and-signed-responses-what-the-spike-builds §2). It provides C-0
+// The `plain` channel binding (ENTITY-CHANNEL-PLAIN 1.0 §2–§4; registered by core
+// §4.0a, 0.8.3.27). It provides C-0
 // (a fresh binding value) and C-5 (whole transport messages) and nothing else: no
 // confidentiality, no integrity, no exclusive binding value. It is never a default and
 // never a fallback; a listener serves it only when its operator names it.
@@ -34,7 +34,7 @@ const MaxPlainBody = 65534
 var plainPrefix = []byte{'E', 'C', 'P', 0x01}
 
 // Secure reports whether a registered binding is a secure binding (C-1 to C-4). The
-// core reads it in exactly three places (channel DRAFT 3 §3): whether an authored
+// core reads it in exactly three places (core §4.0, 0.8.3.27): whether an authored
 // request needs its own `expires_at`, what CLOSE proves, and P-2/P-3/P-5.
 func Secure(channel string) bool { return channel == ChannelECS || channel == ChannelTLS13 }
 

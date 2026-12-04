@@ -65,7 +65,7 @@ extern_lib libecsocketshim pkg := do
   let o ← ec_socket_shim.o.fetch
   buildStaticLib (pkg.staticLibDir / name) #[o]
 
--- The session shim (core 0.8.3.26 §4.0): the codec C-ABI's Noise session behind a
+-- The session shim (the `ecs` binding, ENTITY-CHANNEL-ECS.md; core 0.8.3.28 §4.0a): the codec C-ABI's Noise session behind a
 -- Lean external object. Its test-only symbols are weak references (see the file).
 target ec_session_shim.o pkg : FilePath := do
   let oFile := pkg.buildDir / "ec_session_shim.o"
@@ -76,6 +76,24 @@ target ec_session_shim.o pkg : FilePath := do
 extern_lib libecsessionshim pkg := do
   let name := nameToStaticLib "ecsessionshim"
   let o ← ec_session_shim.o.fetch
+  buildStaticLib (pkg.staticLibDir / name) #[o]
+
+-- The `tls13` channel binding's stack (ENTITY-CHANNEL-TLS13.md): the system OpenSSL 3.5
+-- (X25519MLKEM768) over memory BIOs. Headers from the image's pinned openssl-devel; the
+-- executables link /usr/lib64/libssl.so.3 and libcrypto.so.3 BY PATH: a `-L/usr/lib64` would put
+-- the system glibc ahead of the Lean sysroot's and break the link (`__libc_csu_init`). The two
+-- libraries need glibc symbols newer than the sysroot's link-time stubs (`pthread_create@GLIBC_2.34`,
+-- `__isoc23_strtol@GLIBC_2.38`), so the link allows them unresolved: at run time the executable
+-- loads the image's own glibc (2.42), which provides them.
+target ec_tls_shim.o pkg : FilePath := do
+  let oFile := pkg.buildDir / "ec_tls_shim.o"
+  let srcJob ← inputTextFile <| pkg.dir / "ffi" / "ec_tls_shim.c"
+  let leanDir := (← getLeanIncludeDir).toString
+  buildO oFile srcJob #["-I", leanDir, "-fPIC"] #[] "cc"
+
+extern_lib libectlsshim pkg := do
+  let name := nameToStaticLib "ectlsshim"
+  let o ← ec_tls_shim.o.fetch
   buildStaticLib (pkg.staticLibDir / name) #[o]
 
 @[default_target]
@@ -92,17 +110,17 @@ lean_lib EntityCoreProofs where
 @[default_target]
 lean_exe conformance where
   root := `Conformance
-  moreLinkArgs := #["-L/codec", "-lentitycore_codec"]
+  moreLinkArgs := #["-L/codec", "-lentitycore_codec", "/usr/lib64/libssl.so.3", "/usr/lib64/libcrypto.so.3", "-Wl,--allow-shlib-undefined"]
 
 -- S3 pure verdict-core faithfulness selftest (§5.4 matcher + §5.6 attenuation).
 -- Links the codec .so because Model.make computes content_hashes over the FFI.
 @[default_target]
 lean_exe selftest where
   root := `Selftest
-  moreLinkArgs := #["-L/codec", "-lentitycore_codec"]
+  moreLinkArgs := #["-L/codec", "-lentitycore_codec", "/usr/lib64/libssl.so.3", "/usr/lib64/libcrypto.so.3", "-Wl,--allow-shlib-undefined"]
 
 -- S3 peer host — the runnable validate-peer target (Transport + Peer + crypto).
 @[default_target]
 lean_exe host where
   root := `Host
-  moreLinkArgs := #["-L/codec", "-lentitycore_codec"]
+  moreLinkArgs := #["-L/codec", "-lentitycore_codec", "/usr/lib64/libssl.so.3", "/usr/lib64/libcrypto.so.3", "-Wl,--allow-shlib-undefined"]

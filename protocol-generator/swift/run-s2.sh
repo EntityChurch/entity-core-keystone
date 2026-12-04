@@ -28,6 +28,20 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 443 -> 466 (2026-10-16, K-30-1: the fold, core 0.8.3.27 built to 0.8.3.28, and the
+# `tls13` and `plain` bindings). +9 AlignK30Tests (F1 the `once` step after operation-existence:
+# `frob`+once -> 501 unsupported_operation, never once_unsupported, permission still first; F2
+# once:false is absent; F3 every authored request on `plain` is unprotected; F4 an UNREFERENCED
+# mis-keyed `included` entry -> 400 hash_mismatch, signed, no `request`; F5 member types type
+# `deliver_to`, never `deliver_token`; F6 parameters.channel on every session record, suite per
+# binding; F7 a CLOSE over plain proves nothing (connection_broken), over ecs not-admitted; F8 a
+# response altered over plain is discarded; F9 the operation-existence table is the handlers'
+# own). +14 ChannelBindingTests (PLAIN P1-P6, TLS13 T1-T7 incl. §6's refusals and the exporter
+# against the shared vector and the stack's own key log; B1 the 12 interop check rows against
+# this host on all three bindings). Changed in place, the switch flipped: CarriedRequestDraft7's
+# K1/K2 (the trigger's off/on arms -> the fold's discard and the bare-proof refusal), AlignK29's
+# AL-5 (F127: only a root signature counts, now a discard row), every test response signed and
+# named (LoopbackSupport.responseBytes), the authenticate helper sends channel+declarations.
 # RAISED 436 -> 443 (2026-10-16, K-29-1 alignment round — one cohort reading per split point):
 # +7 AlignK29Tests: testAL1DeadlineBeforeTheChainStep (403 request_expired before 401
 # unresolvable_grantee x2 and 400 chain_depth_exceeded; a bad signature still 401),
@@ -264,7 +278,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-443}"
+FLOOR="${SWIFT_TEST_FLOOR:-466}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

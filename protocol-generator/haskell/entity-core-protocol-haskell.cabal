@@ -170,6 +170,7 @@ test-suite conformance
     PlainSpec
     Draft7Spec
     Align291Spec
+    ExporterVectorSpec
   -- TEST ONLY: the session with EC_TEST_SEEDS, every name renamed ec_* -> ects_*,
   -- for the known-answer replay. Never linked into the library or the host.
   c-sources:        test/cbits/ec_session_seeded.c
@@ -188,6 +189,7 @@ test-suite conformance
     , time
     , stm
     , tls
+    , data-default
     , entity-core-protocol-haskell
     , hspec      >=2.11 && <2.12
     , QuickCheck >=2.14 && <2.16

@@ -17,42 +17,84 @@ public final class PeerClient: @unchecked Sendable {
     let channel: SessionChannel
     /// The peer this client dialed — the authenticated responder.
     public let remotePeerID: String
-    /// The responder's `hello` (§3.8) from its first frame.
+    /// The responder's `hello` (§3.8) from its first frame, its content hash, and the
+    /// responder's session proof (§4.6) — what §4.7 checked.
     public let remoteHello: CBORValue
+    public private(set) var remoteHelloHash: [UInt8] = []
+    public private(set) var remoteProof: Entity?
+    /// The registered binding this session runs (§4.0a).
+    public var channelBinding: ChannelBinding { channel.channel }
     /// The initial capability token hash delivered at authenticate (§4.4).
     public private(set) var capabilityHash: [UInt8]?
     /// The full included set from the authenticate response (token, granter, sig).
     public private(set) var capabilityIncluded: [HashKey: Entity] = [:]
+    /// The `authenticate` exchange as it crossed: the response this client accepted, and the
+    /// name of the envelope it sent (§3.3) — what the interop check re-verifies.
+    public private(set) var authenticateResponse: Envelope?
+    public private(set) var authenticateRequestName: [UInt8]?
 
     /// Dial `port`, expecting `peerID`, and establish the session. `servePeer` (optional) makes
     /// this initiator ALSO serve the EXECUTEs the responder sends on the session, and sends the
     /// responder a `grant` (§4.4: "a serving peer that dials sends `grant` with at least its
     /// floor"). Without it the client serves nothing and grants nothing.
-    public static func connect(to port: UInt16, expecting peerID: String, identity: Identity,
+    ///
+    /// `binding` is the registered binding the ADDRESS names (§4.0a): nothing is negotiated, and
+    /// a dial that fails is never redialed over another binding (PLAIN §4 rule 2).
+    public static func connect(to port: UInt16, host: String = "127.0.0.1", binding: ChannelBinding = .ecs,
+                               expecting peerID: String, identity: Identity,
                                servePeer: Peer? = nil) async throws -> PeerClient {
-        let socket = try Listener.tcpConnect(port: port)
-        let channel: SessionChannel
+        let channel = try await openChannel(host: host, port: port, binding: binding)
+        return try await establish(channel: channel, expecting: peerID, identity: identity, servePeer: servePeer)
+    }
+
+    /// A DISCOVERY dial (§4.7 *A dial names a peer*): authenticates *a* key, not one the caller
+    /// chose. Never made implicitly — only a caller that has accepted trust on first use asks
+    /// for it (the interop host's `-check`, which dials an address and learns who is there).
+    /// The responder's proof `peer_id` becomes the dialed peer, and every §4.7 check then runs
+    /// against it unchanged.
+    public static func discover(host: String, port: UInt16, binding: ChannelBinding,
+                                identity: Identity) async throws -> PeerClient {
+        let channel = try await openChannel(host: host, port: port, binding: binding)
+        let first = await onBlockingThread { channel.readFrame() }
+        guard case let .frame(bytes) = first, let env = try? Wire.decodeEnvelope(bytes),
+              let proof = env.included.values.first(where: { $0.type == "system/protocol/connect/session-proof" }),
+              let pid = proof.data.textAt("peer_id") else {
+            channel.close()
+            throw HandshakeError.responderRejected("no first frame with a session proof")
+        }
+        return try await establish(channel: channel, firstFrame: env, expecting: pid, identity: identity, servePeer: nil)
+    }
+
+    /// The TCP stream and the binding's exchange over it.
+    static func openChannel(host: String, port: UInt16, binding: ChannelBinding) async throws -> SessionChannel {
+        let socket = try Listener.tcpConnect(host: host, port: port)
         do {
-            channel = try await onBlockingThread { () -> Result<SessionChannel, Error> in
-                Result { try SessionChannel.initiate(socket) }
+            return try await onBlockingThread { () -> Result<SessionChannel, Error> in
+                Result { try SessionChannel.initiate(socket, binding: binding) }
             }.get()
         } catch {
             socket.close()
             throw error
         }
-        return try await establish(channel: channel, expecting: peerID, identity: identity, servePeer: servePeer)
     }
 
     /// The initiator's half of §4.1 on a channel whose key exchange is complete: read the
     /// responder's first frame, authenticate it (§4.7), then send `authenticate` (§4.6).
-    static func establish(channel: SessionChannel, expecting peerID: String, identity: Identity,
-                          servePeer: Peer?) async throws -> PeerClient {
-        let first = await onBlockingThread { channel.readFrame() }
-        guard case let .frame(bytes) = first, let env = try? Wire.decodeEnvelope(bytes) else {
-            channel.close()
-            throw HandshakeError.responderRejected("no first frame")
+    static func establish(channel: SessionChannel, firstFrame: Envelope? = nil, expecting peerID: String,
+                          identity: Identity, servePeer: Peer?) async throws -> PeerClient {
+        let env: Envelope
+        if let f = firstFrame {
+            env = f
+        } else {
+            let first = await onBlockingThread { channel.readFrame() }
+            guard case let .frame(bytes) = first, let e = try? Wire.decodeEnvelope(bytes) else {
+                channel.close()
+                throw HandshakeError.responderRejected("no first frame")
+            }
+            env = e
         }
-        if let defect = PeerClient.firstFrameDefect(env, expecting: peerID, binding: channel.binding) {
+        if let defect = PeerClient.firstFrameDefect(env, expecting: peerID, binding: channel.binding,
+                                                    channel: channel.channel) {
             // Any failure ends the session with no frame: the initiator answers no request.
             channel.close()
             throw HandshakeError.responderRejected(defect)
@@ -65,16 +107,23 @@ public final class PeerClient: @unchecked Sendable {
         if let sp = servePeer { backingPeer = sp } else { backingPeer = try await Peer(seed: identity.seed) }
         let connID = await backingPeer.allocateInitiatorConnID()
         await backingPeer.openSession(connID, binding: channel.binding, role: .initiator,
-                                      address: channel.socket.peerAddress())
+                                      address: channel.socket.peerAddress(),
+                                      channel: channel.channel, suite: channel.suite)
         let conn = Connection(channel: channel, peer: backingPeer, connID: connID, role: .initiator)
         let client = PeerClient(identity: identity, connection: conn, channel: channel,
                                 remotePeerID: peerID, remoteHello: env.root.data)
+        client.remoteHelloHash = env.root.contentHash ?? []
+        client.remoteProof = env.included.values.first { $0.type == "system/protocol/connect/session-proof" }
         await conn.start()
         do {
             try await client.authenticate(remoteIdentityHash: remotePeer.contentHash ?? [],
                                           grantFrom: servePeer)
         } catch {
+            let why = await conn.endReason
             await conn.abort()
+            if let e = error as? SocketError, e == .cannotConnect, !why.isEmpty {
+                throw HandshakeError.responderRejected("authenticate: the session ended (\(why))")
+            }
             throw error
         }
         return client
@@ -101,8 +150,9 @@ public final class PeerClient: @unchecked Sendable {
     }
 
     /// §4.7's eight checks on the responder's first frame, in order. `nil` = authenticated;
-    /// otherwise the first failure, named.
-    static func firstFrameDefect(_ env: Envelope, expecting dialed: String, binding h: [UInt8]) -> String? {
+    /// otherwise the first failure, named. `channel` is the binding the initiator DIALED.
+    static func firstFrameDefect(_ env: Envelope, expecting dialed: String, binding h: [UInt8],
+                                 channel: ChannelBinding = .ecs) -> String? {
         let root = env.root
         // 1. the root is a `hello`.
         guard root.type == "system/protocol/connect/hello" else { return "root is not a hello" }
@@ -119,10 +169,11 @@ public final class PeerClient: @unchecked Sendable {
         // 5. the proof's role is "responder" and its binding is the initiator's own h.
         guard proof.data.textAt("role") == "responder" else { return "proof role is not responder" }
         guard let b = proof.data.bytesAt("binding"), b.elementsEqual(h) else { return "proof binding is not this session's h" }
-        // 5a. K-1 / K-2: the proof names this binding and covers this hello (absence tolerated).
+        // 5a. (0.8.3.27) the proof's `channel` names the binding the initiator dialed and its
+        //     `declarations` is this hello's content hash. Absent is a failure, on every binding.
         guard let helloHash = try? Entity(type: root.type, data: root.data).computeContentHash(),
-              Peer.proofBindsChannelAndDeclarations(proof.data, declared: helloHash) else {
-            return "proof names another channel or covers other declarations (K-1/K-2)"
+              Peer.proofBindsChannelAndDeclarations(proof.data, declared: helloHash, channel: channel) else {
+            return "proof does not name the dialed binding or cover this hello (§4.7)"
         }
         // 6. the signature's signer is that system/peer's content hash and verifies under its key.
         guard let proofHash = try? Entity(type: proof.type, data: proof.data).computeContentHash(),
@@ -178,7 +229,7 @@ public final class PeerClient: @unchecked Sendable {
         }
         let params = try Model.make(type: "system/protocol/connect/authenticate", fields: fields)
         let proof = try Peer.sessionProof(role: "initiator", peerID: identity.peerID, binding: channel.binding,
-                                          declarations: params.hash)
+                                          declarations: params.hash, channel: channel.channel.rawValue)
         let sig = try identity.signatureEntity(target: proof.hash)
         let reqID = nextRequestID()
         let exec = try Wire.buildExecute(requestID: reqID, uri: "system/protocol/connect",
@@ -187,6 +238,8 @@ public final class PeerClient: @unchecked Sendable {
         await connection.expectAuthenticate(requestID: reqID, remotePeerID: remotePeerID,
                                             remoteIdentityHash: remoteIdentityHash)
         let resp = try await connection.execute(env, requestID: reqID)
+        authenticateResponse = resp
+        authenticateRequestName = (try? Wire.decodeEnvelope(env))?.name
         guard resp.root.data.uintAt("status") == 200 else {
             let code = resp.root.data.mapValue("result")?.mapValue("data")?.textAt("code") ?? "?"
             throw HandshakeError.authenticateRefused(resp.root.data.uintAt("status") ?? 0, code)
@@ -232,9 +285,10 @@ public final class PeerClient: @unchecked Sendable {
         return try await connection.execute(env, requestID: reqID)
     }
 
-    /// Send pre-encoded envelope bytes on the session and await the response to `requestID`.
-    public func send(_ envBytes: [UInt8], requestID: String) async throws -> Envelope {
-        try await connection.execute(envBytes, requestID: requestID)
+    /// Send pre-encoded envelope bytes on the session and await the response to `requestID`,
+    /// within `deadlineMs` when given (§6.11 (c); `OutboundError.recvTimeout` past it).
+    public func send(_ envBytes: [UInt8], requestID: String, deadlineMs: UInt64? = nil) async throws -> Envelope {
+        try await connection.execute(envBytes, requestID: requestID, deadlineMs: deadlineMs)
     }
 
     /// Close the session (§4.0 *Close*): stop admitting, CLOSE once nothing admitted is

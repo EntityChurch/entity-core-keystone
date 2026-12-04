@@ -225,11 +225,13 @@ spec = describe "S2: authenticate on the session — §4.7's refusal order, §4.
     it "peer_id: another peer's" $ bad [("peer_id", VText (idPeerId (seedIdentity 0x63)))]
     -- K-2 (spike, channel DRAFT 3): the proof covers the declarations it is sent with
     it "(K-2) declarations: another authenticate's hash" $ bad [("declarations", VBytes (BS.cons 0x00 (BS.replicate 32 0x6a)))]
-    -- absence on ecs is accepted until the fold (foldTrigger; FoldTriggerSpec drives both arms)
-    it "(K-2) declarations: absent -> accepted on ecs until the fold" $ do
+    -- 0.8.3.27 §4.6 step 1: "A proof with no channel or no declarations fails this
+    -- step, on every binding" (accepted on ecs until the fold, behind the switch)
+    it "(K-2) declarations: absent -> 401 on ecs (the fold)" $ do
       h <- fresh
       let (a, _) = authWith h True [] []
-      fst <$> run h "authenticate" a (proofFor h [] True) `shouldReturn` 200
+      run h "authenticate" a (proofFor h [] True) `shouldReturn` (401, Just "authentication_failed")
+      isEstablished h `shouldReturn` False
     it "no proof at all" $ do
       h <- fresh
       let (a, _) = authWith h True [] []

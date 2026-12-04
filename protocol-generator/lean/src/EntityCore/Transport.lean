@@ -1,6 +1,6 @@
 /-
-  Transport (L4) — a TCP listener and dialer whose every connection is a session
-  (core 0.8.3.26 §4.0; `Session`), the per-session serve loop (§1.6 frames inside
+  Transport (L4) — a TCP listener and dialer whose every connection is a session over one
+  registered channel binding (core 0.8.3.28 §4.0, §4.0a; `Session`), the per-session serve loop (§1.6 frames inside
   `DATA`, §4.8 inbound concurrency, §6.11 reentry), and the two-direction close.
 
   Concurrency model (the §7b OS-thread posture): one reader runs per session on a
@@ -26,18 +26,7 @@ open EntityCore.Peer (Peer Conn dispatch internalErrorResponse OutboundResult)
 waits for what it admitted to be answered before it sends `CLOSE` regardless. -/
 def drainDeadlineMs : Nat := 30000
 
-/-- **The fold trigger for §3a at the caller (carried-request DRAFT 3 F113, "emit first,
-enforce second"), default OFF on `dev`.** This peer SIGNS every response and sets
-`request` from the first build; what the switch governs is what a caller HEARS.
-- OFF: on `ecs` (secure), a response carrying NEITHER a signature over its root NOR
-  `request` is still heard, matched by `request_id` (a seat that has not built §3a stays
-  audible). A response carrying either is held to BOTH, always.
-- ON: every response must be signed by the session's peer and named; anything else is
-  discarded.
-The one switch; `ConnIO.new` copies it into each session. -/
-def enforceSignedResponses : Bool := false
-
-/-- One outstanding outbound call (§6.11 (b), §3a): its `request_id`, the NAME of the
+/-- One outstanding outbound call (§6.11 (b), §3.3): its `request_id`, the NAME of the
 envelope it wrote (`envelopeName`), and where its answer goes. -/
 abbrev PendingCall := String × ByteArray × IO.Promise OutboundResult
 
@@ -46,11 +35,10 @@ ADMITTED requests still unanswered (§4.0 Close, §4.11's bound on a chosen clos
 `closeSent` is read and written only under `inflight`'s lock, so admission and our
 `CLOSE` are ordered: nothing is admitted after the `CLOSE` decision.
 
-§3a: `signer` is this end's identity, which signs every response it writes; `remote` is
+§3.3: `signer` is this end's identity, which signs every response it writes; `remote` is
 the session's authenticated peer (the same ref as the `Conn`'s), whose identity key every
-response it sends us must verify under; `enforce` is `enforceSignedResponses`;
-`discarded` counts the responses the caller discarded (§3a: "A caller SHOULD count the
-responses it discards"). -/
+response it sends us must verify under; `discarded` counts the responses the caller
+discarded (§3.3: "A caller SHOULD count the responses it discards"). -/
 structure ConnIO where
   sio : SessionIO
   pending : Std.Mutex (List PendingCall)
@@ -58,15 +46,13 @@ structure ConnIO where
   closeSent : IO.Ref Bool
   signer : Option EntityCore.Identity.Self
   remote : IO.Ref (Option Entity)
-  enforce : Bool
   discarded : IO.Ref Nat
 
 def ConnIO.new (sio : SessionIO) (signer : Option EntityCore.Identity.Self := none)
-    (remote : Option (IO.Ref (Option Entity)) := none)
-    (enforce : Bool := enforceSignedResponses) : IO ConnIO := do
+    (remote : Option (IO.Ref (Option Entity)) := none) : IO ConnIO := do
   let r ← match remote with | some r => pure r | none => IO.mkRef none
   pure { sio, pending := ← Std.Mutex.new [], inflight := ← Std.Mutex.new 0,
-         closeSent := ← IO.mkRef false, signer, remote := r, enforce,
+         closeSent := ← IO.mkRef false, signer, remote := r,
          discarded := ← IO.mkRef 0 }
 
 /-- One frame, sealed and written as one step (§6.11 (a′)). `false` when the session
@@ -74,7 +60,7 @@ can carry nothing more from us. -/
 def writeFramed (cio : ConnIO) (env : Envelope) : IO Bool :=
   EntityCore.Session.sendFrame cio.sio env
 
-/-- §3a at the responder: the response names the envelope it answers (`request`, the
+/-- §3.3 at the responder (every binding, 0.8.3.27): the response names the envelope it answers (`request`, the
 envelope's name; `none` for every refusal at or before the receive boundary, which names
 nothing) and carries the responder's `system/signature` over its root in `included`. -/
 def sealResponse (signer : Option EntityCore.Identity.Self) (request : Option ByteArray)
@@ -90,62 +76,52 @@ def sealResponse (signer : Option EntityCore.Identity.Self) (request : Option By
     { root, included := env.included ++ [(sg.hash, sg)] }
   | none => { root, included := env.included }
 
-/-- Seal (§3a) and write one EXECUTE_RESPONSE. -/
+/-- Seal (§3.3) and write one EXECUTE_RESPONSE. -/
 def writeResponse (cio : ConnIO) (request : Option ByteArray) (env : Envelope) : IO Bool :=
   writeFramed cio (sealResponse cio.signer request env)
 
-/-- Does `env` carry a `system/signature` over its root (whoever signed it)? -/
-def carriesRootSignature (env : Envelope) : Bool :=
-  env.included.any (fun kv => kv.2.typ == "system/signature"
-    && (match bytesField kv.2 "target" with | some t => baEq t env.root.hash | none => false))
-
-/-- §3a's signature half: a `system/signature` over the response root's content hash, by
-`responder`, verifying under its identity key. -/
+/-- §3.3's signature half (F127): THE response's signature is one whose `target` is the
+response root's content hash, by `responder`, verifying under its identity key. Any other
+signature in `included` — one on a grant token the response carries — is not the
+response's and decides nothing. -/
 def signedBy (responder : Entity) (env : Envelope) : Bool :=
   env.included.any (fun kv => kv.2.typ == "system/signature"
     && (match bytesField kv.2 "target" with | some t => baEq t env.root.hash | none => false)
     && (match bytesField kv.2 "signer" with | some s => baEq s responder.hash | none => false)
     && EntityCore.Identity.verifySignature kv.2 responder)
 
-/-- How a caller treats one received EXECUTE_RESPONSE (§3a; F113's switch). -/
+/-- How a caller treats one received EXECUTE_RESPONSE (§3.3). -/
 inductive ResponseVerdict where
   /-- Signed by the session's peer and named: route by `request_id`, then require the
   outstanding call there to have written the envelope `request` names. -/
   | named (requestId : String) (request : ByteArray)
-  /-- The OFF arm only: neither signed nor named, heard by `request_id` as before §3a. -/
-  | unsigned (requestId : String)
   /-- Discarded (and counted): the call it claims stays outstanding to its deadline. -/
   | discard (why : String)
   deriving Inhabited
 
-/-- §3a at the caller. `remote` is the peer the request was sent to (the session's peer);
-`enforce` is the fold trigger. A response that carries a signature over its root OR
-`request` is held to BOTH, on either setting: its signature by `remote` verifies, and
-`request` is a byte string (matched against what is outstanding by `routeResponse`). A
-response with neither is heard by `request_id` only while `enforce` is off. -/
-def responseVerdict (remote : Option Entity) (enforce : Bool) (env : Envelope) : ResponseVerdict :=
+/-- §3.3 at the caller, on every binding (0.8.3.27 — the fold switched it on, and there is
+no other arm): a response is accepted only when its signature over its ROOT verifies under
+the identity key of `remote`, the peer the request was sent to, and it carries `request`
+(matched against what is outstanding by `routeResponse`). An unsigned response, and one
+with no `request`, is discarded. (Its wrapper was judged closed at the receive boundary.) -/
+def responseVerdict (remote : Option Entity) (env : Envelope) : ResponseVerdict :=
   let rid := (textField env.root "request_id").getD ""
-  let named := (field env.root "request").isSome
-  if carriesRootSignature env || named then
-    match remote with
-    | none => .discard "no session peer to verify the signature under"
-    | some rp =>
-      if !signedBy rp env then .discard "no valid signature by the session's peer"
-      else match bytesField env.root "request" with
-        | some h => .named rid h
-        | none => .discard "signed, but names no request (a no-name refusal ends nothing)"
-  else if enforce then .discard "neither signed nor named"
-  else .unsigned rid
+  match remote with
+  | none => .discard "no session peer to verify the signature under"
+  | some rp =>
+    if !signedBy rp env then .discard "no valid signature over the root by the session's peer"
+    else match bytesField env.root "request" with
+      | some h => .named rid h
+      | none => .discard "signed, but names no request (a no-name refusal ends nothing)"
 
-/-- Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11 (b), §3a). A
+/-- Route an inbound EXECUTE_RESPONSE to its awaiting outbound caller (§6.11 (b), §3.3). A
 response the verdict discards, or that answers nothing outstanding and unanswered on this
 session, is discarded and counted; the call it claims waits on to its deadline. -/
 def routeResponse (cio : ConnIO) (env : Envelope) : IO Unit := do
   let pendingList ← cio.pending.atomically get
   let target : Option (IO.Promise OutboundResult) :=
-    match responseVerdict (← cio.remote.get) cio.enforce env with
+    match responseVerdict (← cio.remote.get) env with
     | .named rid h => (pendingList.find? (fun pc => pc.1 == rid && baEq pc.2.1 h)).map (·.2.2)
-    | .unsigned rid => (pendingList.find? (·.1 == rid)).map (·.2.2)
     | .discard _ => none
   match target with
   | some p =>
@@ -171,7 +147,7 @@ removed, so a late reply is discarded by `routeResponse`. -/
 def outboundWithin (cio : ConnIO) (request : Envelope) (deadlineMs : Option Nat) :
     IO OutboundResult := do
   let requestId := (textField request.root "request_id").getD ""
-  -- §3a: registered under the NAME of the envelope it writes, which its answer names.
+  -- §3.3: registered under the NAME of the envelope it writes, which its answer names.
   let name := envelopeName request
   let p ← IO.Promise.new
   cio.pending.atomically (modify (fun l => (requestId, name, p) :: l))
@@ -198,7 +174,7 @@ def failPending (cio : ConnIO) (r : OutboundResult) : IO Unit := do
 
 /-- §4.11: a coded EXECUTE_RESPONSE for a frame refused before it became an admitted
 request — correlated where the id is recoverable, otherwise the best-effort
-uncorrelated frame. Signed (§3a) and NAMED NOTHING: every refusal at or before the
+uncorrelated frame. Signed (§3.3, §4.11) and NAMED NOTHING: every refusal at or before the
 receive boundary carries no `request` (it MAY carry a salvaged `request_id`), and ends
 nothing at the caller. -/
 def refusePreAdmission (cio : ConnIO) (requestId : String)
@@ -271,7 +247,7 @@ partial def readLoop (cio : ConnIO) (onExecute : Envelope → IO Unit) : IO Loop
   | .error cause =>
     -- K-29-1 AL-3: a rejected frame whose root reads as an EXECUTE_RESPONSE is a
     -- RESPONSE that failed the receive boundary — discarded and counted, NO frame
-    -- written back (§3.1; a refusal of a response answers nothing). The call it claims
+    -- written back (§3.3 "A response is never answered", §4.11; folded 0.8.3.27). The call it claims
     -- stays outstanding to its deadline.
     -- Otherwise a rejected frame is owed a STATUS (§4.11), coded by its CAUSE. Either
     -- way the loop keeps serving: the length prefix completed, so the stream is
@@ -299,7 +275,7 @@ isolation — an exception on one request must not tear the session down. -/
 def answerExecute (peer : Peer) (conn : Conn) (cio : ConnIO) (env : Envelope) : IO Unit := do
   let resp ← try dispatch peer conn env catch _ => pure (internalErrorResponse env)
   match resp with
-  -- §3a: `env` passed the whole receive boundary (it decoded), so every response to it —
+  -- §3.3: `env` passed the whole receive boundary (it decoded), so every response to it —
   -- a result, a refusal, `503 session_closing`, a third root type's 400 — is NAMED.
   | some r => let _ ← writeResponse cio (some (envelopeName env)) r
   | none => pure ()
@@ -313,17 +289,26 @@ store is in-memory, so it holds no `system/connection` entry at boot). -/
 def connectionPath (peer : Peer) (remotePeerId : String) (h : ByteArray) : String :=
   "/" ++ peer.localPeer ++ "/system/connection/" ++ remotePeerId ++ "/" ++ hex (h.extract 0 8)
 
-def recordConnection (peer : Peer) (conn : Conn) (fd : UInt32) (establishedAt : UInt64) : IO Unit := do
+def recordConnection (peer : Peer) (conn : Conn) (fd : UInt32) (chan : EntityCore.Session.Chan)
+    (establishedAt : UInt64) : IO Unit := do
   let some rid ← conn.remotePeerId.get | return
   let h ← conn.binding.get
   let address ← EntityCore.Net.tcpPeerAddr fd
+  -- §3.13 (0.8.3.27): `parameters.channel` is required on every record of a session, `ecs`
+  -- included; `suite` is the binding's own suite (`ecs`) or cipher suite (`tls13`), and
+  -- `plain` has none.
+  let channel ← conn.channel.get
+  let suite : List (EntityCore.Value × EntityCore.Value) ← match chan with
+    | .ecs _ => pure [(.text "suite", .text EntityCore.Session.suiteName)]
+    | .tls t => pure [(.text "suite", .text (← EntityCore.Session.tlsCipher t))]
+    | .plain => pure []
   let e := make "system/connection"
     (.map [(.text "peer_id", .text rid), (.text "transport", .text "tcp"),
            (.text "address", .text address), (.text "status", .text "active"),
            (.text "established_at", .uint establishedAt),
-           (.text "parameters", .map [(.text "protocol_version", .text "entity-core/1.0"),
-                                      (.text "hash_format", .text "ecfv1-sha256"),
-                                      (.text "suite", .text EntityCore.Session.suiteName)])])
+           (.text "parameters", .map ([(.text "protocol_version", .text "entity-core/1.0"),
+                                       (.text "hash_format", .text "ecfv1-sha256"),
+                                       (.text "channel", .text channel.name)] ++ suite))])
   let path := connectionPath peer rid h
   try EntityCore.Store.bind peer.store path e catch _ => pure ()
 
@@ -335,7 +320,7 @@ def dropConnection (peer : Peer) (conn : Conn) : IO Unit := do
 
 /-- Run an established session to its end and close it (§4.0 Close (3)–(4)). -/
 def runEstablished (peer : Peer) (conn : Conn) (cio : ConnIO) (establishedAt : UInt64) : IO Unit := do
-  recordConnection peer conn cio.sio.fd establishedAt
+  recordConnection peer conn cio.sio.fd cio.sio.chan establishedAt
   -- C-2: removed at close OR failure, so an exception out of the loop drops it too.
   try
     let how ← readLoop cio (answerExecute peer conn cio)
@@ -349,7 +334,11 @@ def runEstablished (peer : Peer) (conn : Conn) (cio : ConnIO) (establishedAt : U
       -- here, it refused those admitted requests (the oracle's
       -- session_close_answers_admitted_then_closes, 2026-10-13). Nothing is read after
       -- their CLOSE, so there is no later EXECUTE for the flag to refuse.
-      failPending cio .notAdmitted
+      -- §4.0 Close (3) (0.8.3.27): what a received CLOSE proves depends on the binding.
+      -- Over a secure one it was sent by the other end, so what we had outstanding was NOT
+      -- ADMITTED; over `plain` anyone on the path can write a CLOSE, so it proves nothing
+      -- more and those requests' outcome is UNKNOWN, as after connection_broken.
+      failPending cio (if cio.sio.channel.secure then .notAdmitted else .closed)
       closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
     | .weClose =>
       conn.closing.set true
@@ -392,7 +381,7 @@ def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
       match ← dispatch peer conn env with
       | none => return .dropped
       | some r =>
-        -- §3a: `authenticate`'s response, accepted or refused, is signed and named.
+        -- §3.3: `authenticate`'s response, accepted or refused, is signed and named.
         let _ ← writeResponse cio (some (envelopeName env)) r
         if ← conn.established.get then return .established else return .refused
   | .tooLarge _ => return .dropped
@@ -421,11 +410,50 @@ partial def preAuthWatchdog (fd : UInt32) (conn : Conn) (finished : Std.Mutex Bo
     IO.sleep (UInt32.ofNat (min (deadline - now) 50))
     preAuthWatchdog fd conn finished deadline
 
-/-- Serve one accepted connection as the RESPONDER (§4.0, §4.1): admit it under the
-§4.10 pre-authentication bounds, run the key exchange, send the first frame, accept
-`authenticate`, then serve the established session. Every refusal before the first
-frame is a close with no byte. -/
-def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
+/-- The responder's half of `binding`'s exchange (§4.0a): the established channel, or
+`none` (the session ends with no byte the binding does not itself send). -/
+def respondChannel (binding : EntityCore.Channel.Binding) (fd : UInt32) (count : IO.Ref Nat) :
+    IO (Option SessionIO) := do
+  match binding with
+  | .ecs =>
+    match ← EntityCore.Session.responderHandshake fd count with
+    | some s => pure (some (← SessionIO.new fd s count))
+    | none => pure none
+  | .plain =>
+    match ← EntityCore.Session.plainResponder fd count with
+    | some h => pure (some (← SessionIO.ofChan fd .plain h count))
+    | none => pure none
+  | .tls13 =>
+    match ← EntityCore.Session.tlsEstablish fd EntityCore.Session.tlsRoleServer EntityCore.Peer.maxPreAuthBytes with
+    | some (t, h) =>
+      count.set (← EntityCore.Session.tlsRawIn t).toNat
+      pure (some (← SessionIO.ofChan fd (.tls t) h count))
+    | none => pure none
+
+/-- The initiator's half of `binding`'s exchange. -/
+def initiateChannel (binding : EntityCore.Channel.Binding) (fd : UInt32) (count : IO.Ref Nat)
+    (offer : List String) : IO (Option SessionIO) := do
+  match binding with
+  | .ecs =>
+    match ← EntityCore.Session.initiatorHandshake fd offer with
+    | some s => pure (some (← SessionIO.new fd s count))
+    | none => pure none
+  | .plain =>
+    match ← EntityCore.Session.plainInitiator fd with
+    | some h => pure (some (← SessionIO.ofChan fd .plain h count))
+    | none => pure none
+  | .tls13 =>
+    match ← EntityCore.Session.tlsEstablish fd EntityCore.Session.tlsRoleClient EntityCore.Peer.maxPreAuthBytes with
+    | some (t, h) => pure (some (← SessionIO.ofChan fd (.tls t) h count))
+    | none => pure none
+
+/-- Serve one accepted connection as the RESPONDER (§4.0, §4.1) over the binding this
+listener serves (an address serves the binding it names, §4.0a): admit it under the §4.10
+pre-authentication bounds, run the binding's exchange, send the first frame, accept
+`authenticate`, then serve the established session. Every refusal before the first frame
+is a close with no byte. -/
+def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Binding := .ecs) :
+    IO Unit := do
   let finished ← Std.Mutex.new false
   let closeFd : IO Unit := do
     finished.atomically (set true)
@@ -433,28 +461,28 @@ def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
   -- §4.10(h) handshakes begun per second, then (e) not-yet-authenticated sessions.
   if !(← peer.limits.takeHandshake (← EntityCore.Net.nowMs ())) then closeFd; return
   if !(← peer.limits.enterPreAuth) then closeFd; return
-  let conn ← Conn.new
+  let conn ← Conn.new binding
   let preAuthLeft ← IO.mkRef false
   let leavePreAuth : IO Unit := do
     if !(← preAuthLeft.get) then preAuthLeft.set true; peer.limits.leavePreAuth
   let deadline := (← EntityCore.Net.nowMs ()).toNat + (← peer.limits.authDeadlineMs.get)
   let _ ← IO.asTask (preAuthWatchdog fd conn finished deadline) .dedicated
   let count ← IO.mkRef 0
-  let res ← try EntityCore.Session.responderHandshake fd count catch _ => pure none
+  let res ← try respondChannel binding fd count catch _ => pure none
   match res with
   | none => leavePreAuth; closeFd
-  | some s =>
-    let sio ← SessionIO.new fd s count
+  | some sio =>
     conn.binding.set sio.binding
     let cio ← ConnIO.new sio (some peer.identity) (some conn.remotePeer)
     conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
-    let first ← EntityCore.Peer.responderFirstFrame peer sio.binding
+    let first ← EntityCore.Peer.responderFirstFrame peer sio.binding binding
     if !(← writeFramed cio first) then leavePreAuth; closeFd; return
     let pre ← try preEstablish peer conn cio catch _ => pure .dropped
     match pre with
     | .established =>
       leavePreAuth
       runEstablished peer conn cio (← EntityCore.Net.nowMs ())
+      EntityCore.Session.closeNotify sio
       closeFd
     | .refused =>
       -- §4.6: the coded 401/400 went out BEFORE the drain and close. Nothing is
@@ -462,17 +490,21 @@ def serveConnection (peer : Peer) (fd : UInt32) : IO Unit := do
       -- end's CLOSE (bounded by the watchdog).
       EntityCore.Session.sendClose sio
       drainUntilClosed sio
+      EntityCore.Session.closeNotify sio
       leavePreAuth
       closeFd
     | .dropped => leavePreAuth; closeFd
 
-/-- Accept connections forever, each served on its own dedicated thread. -/
-partial def acceptLoop (peer : Peer) (lfd : UInt32) : IO Unit := do
+/-- Accept connections forever, each served on its own dedicated thread, over the one
+binding this listener serves (`binding`; a listener is not required to serve several,
+§4.0a, and this one does not). -/
+partial def acceptLoop (peer : Peer) (lfd : UInt32) (binding : EntityCore.Channel.Binding := .ecs) :
+    IO Unit := do
   let cfd ← EntityCore.Net.tcpAccept lfd
   if cfd == EntityCore.Net.badfd then pure ()
   else
-    let _ ← IO.asTask (serveConnection peer cfd) .dedicated
-    acceptLoop peer lfd
+    let _ ← IO.asTask (serveConnection peer cfd binding) .dedicated
+    acceptLoop peer lfd binding
 
 -- ── the initiator (§4.0, §4.1, §4.7) ────────────────────────────────────────
 
@@ -483,6 +515,14 @@ structure Dialed where
   conn : Conn
   grantResponse : Envelope
   reader : Task (Except IO.Error Unit)
+  /-- The responder's first frame, as checked (§4.7). -/
+  firstFrame : Envelope
+  /-- The `authenticate` envelope this end wrote. -/
+  authEnvelope : Envelope
+  /-- The responder's identity (the peer every response must be signed by). -/
+  responder : Entity
+  /-- The peer it authenticated as (the dialed one, or on a discovery dial the one accepted). -/
+  responderId : String
 
 /-- Why a dial ended without a session. -/
 inductive DialError where
@@ -504,16 +544,21 @@ responder (a serving peer that dials sends `grant` with at least its floor, §4.
 `pipelined` frames behind it (§4.1). On the responder's grant the session is
 established; the reader then serves it symmetrically. -/
 def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envelope := [])
-    (offer : List String := [EntityCore.Session.suiteName]) : IO (Except DialError Dialed) := do
-  let fd ← EntityCore.Net.tcpConnect port
+    (offer : List String := [EntityCore.Session.suiteName])
+    (binding : EntityCore.Channel.Binding := .ecs) (host : Option String := none) :
+    IO (Except DialError Dialed) := do
+  -- A dialer speaks only the binding the address names (§4.0a), and never redials over
+  -- another: a failed exchange is `.handshake`, and nothing here retries.
+  let fd ← match host with
+    | some h => EntityCore.Net.tcpConnectHost h port
+    | none => EntityCore.Net.tcpConnect port
   if fd == EntityCore.Net.badfd then return .error .connect
   let fail (e : DialError) : IO (Except DialError Dialed) := do
     try EntityCore.Net.tcpClose fd catch _ => pure ()
     pure (.error e)
-  let some s ← EntityCore.Session.initiatorHandshake fd offer | fail .handshake
   let count ← IO.mkRef 0
-  let sio ← SessionIO.new fd s count
-  let conn ← Conn.new
+  let some sio ← (try initiateChannel binding fd count offer catch _ => pure none) | fail .handshake
+  let conn ← Conn.new binding
   conn.binding.set sio.binding
   let cio ← ConnIO.new sio (some peer.identity) (some conn.remotePeer)
   -- the responder's first frame, read under the same pre-establishment byte bound
@@ -524,7 +569,12 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
       | .ok e => pure e
       | .error _ => return ← fail (.responder "first frame does not decode")
     | _ => return ← fail (.responder "no first frame")
-  if let some why := EntityCore.Peer.checkResponderFrame env dialed sio.binding then
+  -- A discovery dial (`dialed` empty, §4.7 "A dial names a peer") authenticates the key
+  -- the responder presents and accepts its `peer_id` (trust on first use): only a tool
+  -- whose caller asked for it makes one (the host's `-check`), never the peer itself.
+  let dialed := if !dialed.isEmpty then dialed else
+    ((EntityCore.Peer.theSessionProof env).bind (fun pr => textField pr "peer_id")).getD ""
+  if let some why := EntityCore.Peer.checkResponderFrame env dialed sio.binding binding then
     return ← fail (.responder why)
   let some respPeer := (EntityCore.Peer.includedOfType env "system/peer").find?
       (fun p => EntityCore.Identity.peerIdOf p == some dialed)
@@ -534,7 +584,7 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
   -- F108: `authenticate`'s request_id is minted like every other (16 random bytes, hex).
   let authRid ← EntityCore.Peer.freshRequestId
   let auth ← EntityCore.Peer.authenticateEnvelope peer authRid sio.binding
-               (some (g.result, g.included.map (·.2)))
+               (some (g.result, g.included.map (·.2))) binding
   if !(← writeFramed cio auth) then return ← fail .noAnswer
   for p in pipelined do let _ ← writeFramed cio p
   -- before establishment the initiator expects the authenticate response and nothing else
@@ -544,13 +594,11 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
       | .error _ => return ← fail .noAnswer
     | _ => return ← fail .noAnswer
   if resp.root.typ != "system/protocol/execute/response" then return ← fail .noAnswer
-  -- §3a at the caller, on `authenticate`'s answer: the responder (already authenticated
+  -- §3.3 at the caller, on `authenticate`'s answer: the responder (already authenticated
   -- by §4.7's checks) is the peer it must be signed by, and it must name the envelope
-  -- this end wrote. With the fold trigger off, an answer carrying neither is heard by
-  -- request_id. A discarded answer ends the dial: nothing else may arrive before it.
-  let heard := match responseVerdict (some respPeer) cio.enforce resp with
+  -- this end wrote. A discarded answer ends the dial: nothing else may arrive before it.
+  let heard := match responseVerdict (some respPeer) resp with
     | .named rid h => rid == authRid && baEq h (envelopeName auth)
-    | .unsigned rid => rid == authRid
     | .discard _ => false
   if !heard then
     cio.discarded.modify (· + 1)
@@ -563,8 +611,10 @@ def dial (peer : Peer) (port : UInt16) (dialed : String) (pipelined : List Envel
   let establishedAt ← EntityCore.Net.nowMs ()
   let reader ← IO.asTask (do
       runEstablished peer conn cio establishedAt
+      EntityCore.Session.closeNotify sio
       try EntityCore.Net.tcpClose fd catch _ => pure ()) .dedicated
-  pure (.ok { cio, conn, grantResponse := resp, reader })
+  pure (.ok { cio, conn, grantResponse := resp, reader, firstFrame := env, authEnvelope := auth,
+              responder := respPeer, responderId := dialed })
 
 /-- Send one request on a dialed session and await its answer. -/
 def Dialed.request (d : Dialed) (env : Envelope) (deadlineMs : Option Nat := none) :

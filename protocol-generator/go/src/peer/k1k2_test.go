@@ -3,7 +3,9 @@ package peer
 // K-1 and K-2 (channel DRAFT 3 §3; go oracle 03e8b27): the session proof names the
 // binding its value came from (`channel`) and covers the declaration entity it is sent
 // with (`declarations`). Both are emitted by both ends; a MISMATCH is a failed proof at
-// either end. ABSENCE is still accepted on dev (A-79 not ruled): the legacy rows below.
+// either end, and so is an ABSENCE, on every binding (§4.6 step 1 and §4.7, core
+// 0.8.3.27). BEFORE (2026-10-16): absence was accepted on dev (A-79, FoldTrigger OFF);
+// the two absence rows below are inverted in place.
 //
 // PLANTS (each must redden a named test):
 //   KR drop proofNamesThis at the responder (handlers.go)   → TestK1K2Responder
@@ -41,7 +43,7 @@ func TestK1K2Responder(t *testing.T) {
 		status uint64
 	}{
 		{"both fields, naming this session", &ecs, func(a Entity) []byte { return a.Hash }, 200},
-		{"neither field (absence accepted on dev)", nil, func(Entity) []byte { return nil }, 200},
+		{"neither field (fails at the fold)", nil, func(Entity) []byte { return nil }, 401},
 		{"another binding", &tls, func(a Entity) []byte { return a.Hash }, 401},
 		{"other declarations", &ecs, func(Entity) []byte { return other.Hash }, 401},
 	} {
@@ -79,8 +81,8 @@ func TestK1K2Initiator(t *testing.T) {
 	set := func(k string, v cbor.Value) func(map[string]cbor.Value) {
 		return func(m map[string]cbor.Value) { m[k] = v }
 	}
-	if _, why := authenticateResponder(firstFrameWith(p, h, nil, func(m map[string]cbor.Value) { delete(m, "channel"); delete(m, "declarations") }), p.localPeer, "ecs", h); why != "" {
-		t.Errorf("a proof with neither field (absence accepted on dev): %s", why)
+	if _, why := authenticateResponder(firstFrameWith(p, h, nil, func(m map[string]cbor.Value) { delete(m, "channel"); delete(m, "declarations") }), p.localPeer, "ecs", h); why == "" {
+		t.Errorf("a proof with neither field: the initiator accepted the first frame (it fails at the fold)")
 	}
 	for _, row := range []struct {
 		what string

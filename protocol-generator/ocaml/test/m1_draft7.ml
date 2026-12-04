@@ -13,7 +13,8 @@
          ... -> `once` last (501 once_unsupported)
      C   the carried request (§4.2a replaced): verified on its own, runs under its own
          capability only
-     T   the caller and the fold trigger (F113): enforce_signed_responses OFF / ON
+     T   the caller (§3.3 at 0.8.3.27): only a signed, named response is accepted.
+         (Until the fold: the trigger F113, enforce_signed_responses OFF / ON; removed.)
      F   F108: every request_id allocator mints 16 random bytes, hex
      A   (a2): the transport ending mid-frame -> best-effort 400, signed, no `request`
 
@@ -22,7 +23,8 @@
      P-H  [Model.hash_form] accepts any format code          -> H width rows red
      P-N  the name sorts keys bytewise on CONTENT           -> N2 red
      P-E  the encoder writes `included: {}` again            -> E1 red
-     P-T  the caller's §3a check unconditional (the spike)    -> T "OFF arm" rows red
+     P-T  RETIRED at the fold (it planted "the check unconditional", which is now the
+          code); its successor is P-SW in test/m1_fold.ml (the off arm restored -> T1 red)
      P-O  the deadline judged on verify_request's RESULT      -> O3 red
      P-1  `once` refused before check_permission              -> O7 red
      P-F  request_ids from a per-connection counter           -> F1/F2 red
@@ -255,10 +257,16 @@ let o_c_rows ~check =
   row ~check "O8 an expired once request: request_expired before the once step"
     (sc (d (echo p ~extra:(exp_in (Int64.neg (Int64.add s 5_000L)) @ once) who))) "403 request_expired";
   check "O9 hello declares no once_max_ms (once is not offered)" (Model.field (Peer.hello_entity p) "once_max_ms" = None);
-  (* K-1/K-2 absence, OFF arm: an ecs session proof without channel/declarations is accepted *)
+  (* K-1/K-2 absence. Until the fold: "T0 OFF arm: an ecs session proof with neither
+     channel nor declarations is accepted -> 200". The fold refuses it on every binding. *)
   let conn2 = Peer.new_conn () in
-  row ~check "T0 OFF arm: an ecs session proof with neither channel nor declarations is accepted"
-    (sc (Sess.code_of (Sess.authenticate p conn2 other))) "200";
+  let params = Sess.auth_params other in
+  let bare = Peer.session_proof ~role:"initiator" ~peer_id:other.Identity.peer_id ~binding:conn2.Peer.binding () in
+  row ~check "T0 an ecs session proof with neither channel nor declarations is refused (the fold)"
+    (sc (Sess.code_of
+           (Peer.connect_handler p conn2 (Sess.connect_exec "authenticate" params)
+              ~included:(inc [ other.Identity.peer_entity; bare; Identity.sign_entity other bare ]))))
+    "401 authentication_failed";
   (* the type table *)
   let fields name = Option.bind (List.assoc_opt name Type_defs.all) (fun e -> Model.field e "fields") in
   check "O10 the served EXECUTE type declares expires_at (uint) and once (bool), optional"
@@ -282,8 +290,9 @@ let b_rows ~check =
   let p, port = Sess.serve ~seed:(String.make 32 '\x7e') ~conformance:true () in
   let who = Identity.of_seed (String.make 32 '\x7b') in
   let c = Sess.connect ~port ~expect:p.Peer.local_peer in
-  let auth = { Model.root = Sess.connect_exec ~rid:"a1" "authenticate" (Sess.auth_params who);
-               included = Sess.proof_inc who ~binding:(Session.binding c.Sess.s) } in
+  let params = Sess.auth_params who in
+  let auth = { Model.root = Sess.connect_exec ~rid:"a1" "authenticate" params;
+               included = Sess.proof_inc who ~declared:params ~binding:(Session.binding c.Sess.s) } in
   let ar = Sess.rpc_env c auth in
   check "B1 authenticate's response is signed by the responder and names the authenticate envelope"
     (match ar with Some e -> response_signed p e && named e = Some (Model.envelope_name auth) | None -> false);
@@ -411,8 +420,7 @@ let b_rows ~check =
 
 let t_rows ~check =
   let responder = Identity.of_seed (String.make 32 '\x6f') in
-  let probe ?(enforce = false) (answer : Model.envelope -> string) =
-    Transport.enforce_signed_responses := enforce;
+  let probe (answer : Model.envelope -> string) =
     let i, r = Sess.pair () in
     let io = Transport.make_io i in
     io.Transport.remote_of <- (fun () -> Some responder.Identity.peer_entity);
@@ -427,7 +435,6 @@ let t_rows ~check =
     in
     let req = echo (rd_peer ()) ~rid:(Peer.random_request_id ()) responder in
     let out = Transport.request ~deadline_s:0.6 io req in
-    Transport.enforce_signed_responses := false;
     Session.close_transport i; Session.close_transport r;
     match out with `Reply _ -> "accepted" | `Timeout -> "discarded" | `Closed -> "closed" | `Not_admitted -> "not admitted"
   in
@@ -446,8 +453,10 @@ let t_rows ~check =
     { Model.root; included = inc [ sg ] }
   in
   let fr env = Wire.frame_of_envelope env in
-  row ~check "T1 OFF arm: an unsigned, unnamed ecs response is heard (matched by request_id)"
-    (probe (fun q -> fr (resp q))) "accepted";
+  (* T1 was "OFF arm: an unsigned, unnamed ecs response is heard" until the fold removed
+     the switch (0.8.3.27 §3.3: discarded on every binding). Re-pointed, not deleted. *)
+  row ~check "T1 an unsigned, unnamed ecs response is discarded (the fold: no off arm)"
+    (probe (fun q -> fr (resp q))) "discarded";
   row ~check "T2 a signed response naming the envelope we sent is accepted"
     (probe (fun q -> fr (sign_named ~name:(Model.envelope_name q) q))) "accepted";
   row ~check "T3 a signed response with a WRONG request is discarded"
@@ -469,9 +478,7 @@ let t_rows ~check =
          | Cbor.Map kvs -> Cbor.encode (Cbor.Map (kvs @ [ (Cbor.Text "x", Cbor.Uint 1L) ]))
          | _ -> ""))
     "discarded";
-  row ~check "T9 ON arm: an unsigned, unnamed response is discarded" (probe ~enforce:true (fun q -> fr (resp q))) "discarded";
-  row ~check "T9 ON arm ANTECEDENT: signed and named is accepted"
-    (probe ~enforce:true (fun q -> fr (sign_named ~name:(Model.envelope_name q) q))) "accepted";
+  (* T9 (the ON arm) is T1 now that the switch is gone: retired, not duplicated. *)
   let before = Atomic.get Transport.discarded_responses in
   ignore (probe (fun q -> fr (sign_named q)));
   check "T10 a discarded response is counted" (Atomic.get Transport.discarded_responses > before)

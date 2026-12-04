@@ -3,7 +3,7 @@
 # cells (k16-cell.sh) and plain-check-interop.sh stage, inside the spike ghc image, offline:
 #   go-host               protocol-generator/go ./cmd/host (CGO, the codec C-ABI's session.c)
 #   haskell-host-patched  protocol-generator/haskell exe:host against tls 2.4.3 + the F104
-#                         one-argument exporter fix (tls13-vector/tls-patches/01) ONLY — the
+#                         one-argument exporter fix (containers/ghc-toolchain/patches/) ONLY — the
 #                         stack the tls13 vector names; stock 2.4.3 is not a tls13 stack (§9)
 # The go-host build needs the go image; run the two halves in their own images:
 #   podman run --rm $PODMAN_RUN_CAPS --network=none -v <worktree>:/work:Z -v <out>:/out:Z \
@@ -23,7 +23,7 @@ haskell)
   sha256sum "$TAR"
   T=/tmp/tls-patched
   rm -rf "$T"; mkdir -p "$T"; tar xzf "$TAR" -C "$T"
-  (cd "$T/tls-2.4.3" && git apply -p1 "$V/tls-patches/01-f104-exporter-hash-empty.patch")
+  (cd "$T/tls-2.4.3" && git apply -p1 /work/containers/ghc-toolchain/patches/tls-2.4.3-f104-exporter-hash-empty.patch)
   P=/tmp/hosts.project
   { echo "packages: $H $T/tls-2.4.3"
     sed -n '/^index-state/,$p' "$H/cabal.project"; } > "$P"

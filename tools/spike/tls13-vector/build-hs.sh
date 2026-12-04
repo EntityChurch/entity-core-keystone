@@ -15,7 +15,7 @@ for variant in patched stock; do
   T=/tmp/tls-$variant
   rm -rf "$T"; mkdir -p "$T"; tar xzf "$TAR" -C "$T"
   (cd "$T/tls-2.4.3"
-   if [ "$variant" = patched ]; then git apply -p1 "$V/tls-patches/01-f104-exporter-hash-empty.patch"; fi
+   if [ "$variant" = patched ]; then git apply -p1 /work/containers/ghc-toolchain/patches/tls-2.4.3-f104-exporter-hash-empty.patch; fi
    git apply -p1 "$V/tls-patches/02-vector-keylog-instrumentation.patch")
   P=/tmp/vec-$variant.project
   { echo "packages: $H $T/tls-2.4.3"

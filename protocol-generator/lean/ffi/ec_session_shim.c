@@ -1,4 +1,4 @@
-/* entity-core-protocol-lean — session FFI shim (core 0.8.3.26 §4.0).
+/* entity-core-protocol-lean — session FFI shim (the `ecs` binding, ENTITY-CHANNEL-ECS.md; core 0.8.3.28 §4.0a).
  *
  * Bridges Lean to the codec C-ABI's session surface (ffi-generator/c-abi/spec/
  * entitycore_session_draft.h): Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256, the

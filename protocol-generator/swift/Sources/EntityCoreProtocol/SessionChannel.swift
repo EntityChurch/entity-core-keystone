@@ -1,11 +1,16 @@
-// SessionChannel.swift — the session layer on the wire (§4.0 0.8.3.26): the two flights of the
-// key exchange, the transport messages `len16 ‖ ciphertext` that carry the §1.6 frame stream, and
-// `CLOSE`. Every connection begins with the key exchange and nothing crosses it in the clear: this
-// is the only way a frame reaches or leaves the peer. There is no plaintext mode.
+// SessionChannel.swift — the channel on the wire (§4.0, §4.0a 0.8.3.27): each registered
+// binding's exchange (ENTITY-CHANNEL-ECS.md §2, -TLS13.md §2, -PLAIN.md §2), the transport
+// messages that carry the §1.6 frame stream, and `CLOSE`. Every connection begins with the
+// exchange of the binding its address names; this is the only way a frame reaches or leaves the
+// peer. Each binding protects and delimits a transport message its own way:
+//
+//   ecs    len16 ‖ ChaCha20-Poly1305(message)   on the socket          (ECS §3)
+//   tls13  len16 ‖ message                      in TLS application data (TLS13 §3)
+//   plain  len16 ‖ message                      on the socket          (PLAIN §2)
 //
 // Every method here BLOCKS (raw socket I/O); callers run them on a dedicated thread
 // (`onBlockingThread`). The read side is single-reader; the write side is serialized by one lock
-// under which each message is encrypted and written, in nonce order (§6.11 (a′)).
+// under which each message is protected and written, in order (§6.11 (a′)).
 
 #if canImport(Glibc)
 import Glibc
@@ -25,8 +30,9 @@ public enum SessionBounds {
     public static let maxHandshakesPerSecond = 1000
     /// §4.0 *Close*: a drain is cut off after this deadline: 30 s (RECOMMENDED).
     public static let drainDeadlineMs: UInt64 = 30_000
-    /// The largest `DATA` body one transport message carries: 65,535 − type byte − tag.
-    static let maxDataBody = SessionSuite.maxCiphertext - 1 - 16
+    /// `ecs`'s largest `DATA` body (ECS §1): 65,535 − the type byte − the tag. Each binding
+    /// declares its own (`ChannelBinding.maxDataBody`).
+    static let maxDataBody = ChannelBinding.ecs.maxDataBody
 }
 
 /// A byte budget for everything read before establishment (§4.10 (g)). Exceeding it ends the
@@ -74,30 +80,46 @@ enum ChannelRead: Sendable {
     case refused(CodecError, declared: Int)
 }
 
-/// One established session over one byte stream: the transport ciphers, the binding `h`, and
-/// the frame stream reassembled from `DATA` bodies.
+/// One established channel over one byte stream: the binding it runs, its binding value, its
+/// protection (the `ecs` ciphers, or none where the stream itself is TLS or nothing protects),
+/// and the frame stream reassembled from `DATA` bodies.
 public final class SessionChannel: @unchecked Sendable {
+    /// The TCP socket beneath the binding.
     let socket: Socket
-    /// The session's binding — the final handshake hash `h` (§4.0 *Keys*).
+    /// What transport messages are read from and written to: the socket for `ecs` and
+    /// `plain`, the TLS application-data stream for `tls13`.
+    let stream: ByteStream
+    /// The registered binding this channel runs (§4.0a).
+    public let channel: ChannelBinding
+    /// The binding value (§4.0 C-0): `h` for `ecs`, the RFC 9266 exporter for `tls13`,
+    /// SHA-256 over both openings for `plain`. Each session proof signs it.
     public let binding: [UInt8]
+    /// `system/connection.parameters.suite` (§3.13): the binding's own suite or cipher suite.
+    /// `nil` for `plain`, which has none.
+    public let suite: String?
     let budget: ByteBudget
 
-    // Write side: one lock, under which each transport message is sealed and written.
+    // Write side: one lock, under which each transport message is protected and written.
     private let writeLock = NSLockBox()
-    private var sendCipher: NoiseCipher
+    private var sendCipher: NoiseCipher?
     private var closeSent = false
 
     // Read side: touched only by the single reader.
-    private var recvCipher: NoiseCipher
-    private var stream: [UInt8] = []
+    private var recvCipher: NoiseCipher?
+    private var frameBuf: [UInt8] = []
     private var streamStart = 0
     private var closeSeen = false
 
-    init(socket: Socket, send: NoiseCipher, recv: NoiseCipher, binding: [UInt8], budget: ByteBudget) {
+    init(socket: Socket, stream: ByteStream? = nil, channel: ChannelBinding = .ecs,
+         send: NoiseCipher?, recv: NoiseCipher?, binding: [UInt8], suite: String? = SessionSuite.name,
+         budget: ByteBudget) {
         self.socket = socket
+        self.stream = stream ?? socket
+        self.channel = channel
         self.sendCipher = send
         self.recvCipher = recv
         self.binding = binding
+        self.suite = suite
         self.budget = budget
     }
 
@@ -106,7 +128,7 @@ public final class SessionChannel: @unchecked Sendable {
     /// Exactly `n` raw bytes. `.ended` on EOF before any byte, `.truncated` on EOF after some.
     enum Raw { case bytes([UInt8]); case ended; case truncated; case overBudget }
 
-    static func readRaw(_ socket: Socket, _ n: Int, _ budget: ByteBudget) -> Raw {
+    static func readRaw(_ socket: ByteStream, _ n: Int, _ budget: ByteBudget) -> Raw {
         if n == 0 { return .bytes([]) }
         guard budget.charge(n) else { return .overBudget }
         let (b, got) = socket.readExact(n)
@@ -116,7 +138,7 @@ public final class SessionChannel: @unchecked Sendable {
 
     static func len16(_ n: Int) -> [UInt8] { [UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF)] }
 
-    // MARK: - the key exchange (§4.0 *The flights*)
+    // MARK: - ecs: the key exchange (ENTITY-CHANNEL-ECS.md §2)
 
     /// The INITIATOR's side. Offers the one suite (never narrowed, never reordered), sends
     /// `offer ‖ len16(M1) ‖ M1`, and aborts on anything but `0x00 ‖ len16(M2) ‖ M2` with an `M2`
@@ -136,25 +158,57 @@ public final class SessionChannel: @unchecked Sendable {
         guard case let .bytes(m2) = readRaw(socket, mlen, budget) else { throw SessionError.transportClosed }
         try hs.readM2(m2)
         let (send, recv, h) = hs.split()
-        return SessionChannel(socket: socket, send: send, recv: recv, binding: h, budget: budget)
+        return SessionChannel(socket: socket, channel: .ecs, send: send, recv: recv, binding: h, budget: budget)
     }
 
-    /// The RESPONDER's side. `nil` = the session ended with no byte owed (a malformed flight 1,
-    /// a stream that is not this protocol — refused at its first byte —, a wrong-length `M1`
-    /// under a supported suite, a failed encapsulation-key check, an exhausted budget) or with
-    /// `0xFF` already written (no offered suite is supported). On success flight 2's
-    /// `0x00 ‖ len16(M2) ‖ M2` has been written; the caller sends the first frame next.
-    static func respond(_ socket: Socket, budget: ByteBudget, entropy: SessionEntropy = .system) -> SessionChannel? {
+    /// The initiator's side of the binding `binding` names (§4.0a: the address names it; nothing
+    /// is negotiated, and a failure is never redialed over another binding — PLAIN §4 rule 2).
+    static func initiate(_ socket: Socket, binding: ChannelBinding) throws -> SessionChannel {
+        switch binding {
+        case .ecs: return try initiate(socket)
+        case .plain: return try initiatePlain(socket)
+        case .tls13: return try initiateTLS(socket)
+        }
+    }
+
+    /// The RESPONDER's side, for a listener that serves `serving` (§4.0a: a listener MAY serve
+    /// several bindings on one port). It tells them apart by their first bytes — `0x16` is TLS,
+    /// and `"ECS"` / `"ECP"` differ at the third — checking each byte as it arrives and closing
+    /// at the FIRST that fits no binding it serves, without waiting for a whole opening (§4.0a,
+    /// PLAIN §2). `plain` is served only if the operator enabled it (PLAIN §4 rule 3).
+    ///
+    /// `nil` = the session ended with no byte owed (a malformed opening, a stream that is not a
+    /// served protocol, a failed exchange, an exhausted budget) or with `0xFF` already written
+    /// (`ecs`: no offered suite is supported). On success the binding's own reply has been
+    /// written; the caller sends the first frame next.
+    static func respond(_ socket: Socket, budget: ByteBudget, serving: Set<ChannelBinding> = [.ecs],
+                        tls: TLSContext? = nil, entropy: SessionEntropy = .system) -> SessionChannel? {
         func byte() -> UInt8? {
             guard case let .bytes(b) = readRaw(socket, 1, budget) else { return nil }
             return b[0]
         }
-        // "ECS" 0x01, byte by byte: a stream that is not this protocol is refused at its first byte.
-        var offer: [UInt8] = []
-        for want in SessionSuite.offerMagic {
-            guard let b = byte(), b == want else { return nil }
-            offer.append(b)
+        guard let b0 = byte() else { return nil }
+        if b0 == 0x16 {
+            guard serving.contains(.tls13), let ctx = tls else { return nil }
+            return respondTLS(socket, context: ctx, prefix: [b0], budget: budget)
         }
+        guard b0 == 0x45, serving.contains(.ecs) || serving.contains(.plain) else { return nil }
+        guard let b1 = byte(), b1 == 0x43 else { return nil }
+        guard let b2 = byte() else { return nil }
+        if b2 == 0x53, serving.contains(.ecs) { return respondECS(socket, budget: budget, entropy: entropy) }
+        if b2 == 0x50, serving.contains(.plain) { return respondPlain(socket, budget: budget) }
+        return nil
+    }
+
+    /// `ecs`'s responder after `"ECS"`: the version byte, the offer, `M1`, and flight 2.
+    static func respondECS(_ socket: Socket, budget: ByteBudget, entropy: SessionEntropy) -> SessionChannel? {
+        func byte() -> UInt8? {
+            guard case let .bytes(b) = readRaw(socket, 1, budget) else { return nil }
+            return b[0]
+        }
+        // "ECS" 0x01: the version byte is never negotiated.
+        guard let v = byte(), v == SessionSuite.offerMagic[3] else { return nil }
+        var offer: [UInt8] = SessionSuite.offerMagic
         guard let n = byte(), n >= 1, n <= 16 else { return nil }
         offer.append(n)
         var names: [[UInt8]] = []
@@ -187,7 +241,7 @@ public final class SessionChannel: @unchecked Sendable {
                 return nil
             }
             let (send, recv, h) = hs.split()
-            return SessionChannel(socket: socket, send: send, recv: recv, binding: h, budget: budget)
+            return SessionChannel(socket: socket, channel: .ecs, send: send, recv: recv, binding: h, budget: budget)
         }
 
         if chosen == 0 {
@@ -208,24 +262,80 @@ public final class SessionChannel: @unchecked Sendable {
         return complete(prologue: SessionSuite.prologue(offer: offer, retry: kb), m1: m1)
     }
 
+    // MARK: - plain (ENTITY-CHANNEL-PLAIN.md §2)
+
+    /// The INITIATOR's side of `plain`: `"ECP" 0x01 ‖ r_i`, then `0x00 ‖ r_r`; anything else
+    /// (a responder that does not accept `plain` closes with no byte) ends the dial. The
+    /// binding value is SHA-256("entity-core-plain/1" ‖ r_i ‖ r_r).
+    static func initiatePlain(_ socket: Socket, ri: [UInt8] = PlainChannel.random32()) throws -> SessionChannel {
+        guard socket.writeAll(PlainChannel.magic + ri) else { throw SessionError.transportClosed }
+        let budget = ByteBudget(armed: false)
+        guard case let .bytes(first) = readRaw(socket, 1, budget) else { throw SessionError.refusedByResponder }
+        guard first[0] == 0x00 else { throw SessionError.refusedByResponder }
+        guard case let .bytes(rr) = readRaw(socket, 32, budget) else { throw SessionError.transportClosed }
+        return SessionChannel(socket: socket, channel: .plain, send: nil, recv: nil,
+                              binding: PlainChannel.bindingValue(ri: ri, rr: rr), suite: nil, budget: budget)
+    }
+
+    /// `plain`'s responder after `"ECP"`: the version byte and `r_i`, then `0x00 ‖ r_r`. The
+    /// channel is established when the opening is sent.
+    static func respondPlain(_ socket: Socket, budget: ByteBudget,
+                             rr: [UInt8] = PlainChannel.random32()) -> SessionChannel? {
+        guard case let .bytes(v) = readRaw(socket, 1, budget), v[0] == PlainChannel.magic[3] else { return nil }
+        guard case let .bytes(ri) = readRaw(socket, 32, budget) else { return nil }
+        guard socket.writeAll([0x00] + rr) else { return nil }
+        return SessionChannel(socket: socket, channel: .plain, send: nil, recv: nil,
+                              binding: PlainChannel.bindingValue(ri: ri, rr: rr), suite: nil, budget: budget)
+    }
+
+    // MARK: - tls13 (ENTITY-CHANNEL-TLS13.md §2–§4)
+
+    /// The INITIATOR's side of `tls13`: a full TLS 1.3 handshake under the binding's client
+    /// configuration, TLS13 §2's checks on what was negotiated, and the exporter as the binding
+    /// value. Any failure ends the connection.
+    static func initiateTLS(_ socket: Socket, context: TLSContext? = nil) throws -> SessionChannel {
+        guard let ctx = context ?? TLSContext.client else { throw TLSChannelError.setup }
+        let budget = ByteBudget(armed: false)
+        let t = try TLSStream.handshake(socket, context: ctx, budget: budget)
+        return SessionChannel(socket: socket, stream: t, channel: .tls13, send: nil, recv: nil,
+                              binding: t.exporter, suite: t.cipherName, budget: budget)
+    }
+
+    /// `tls13`'s responder, `prefix` being the bytes the listener read to choose it.
+    static func respondTLS(_ socket: Socket, context: TLSContext, prefix: [UInt8], budget: ByteBudget) -> SessionChannel? {
+        guard let t = try? TLSStream.handshake(socket, context: context, prefix: prefix, budget: budget) else { return nil }
+        return SessionChannel(socket: socket, stream: t, channel: .tls13, send: nil, recv: nil,
+                              binding: t.exporter, suite: t.cipherName, budget: budget)
+    }
+
     // MARK: - transport: write side (§4.0, §6.11 (a′))
 
-    /// Seal and write one transport message. Caller holds `writeLock`.
+    /// Protect and write one transport message. Caller holds `writeLock`. `ecs` seals it;
+    /// `tls13` and `plain` carry it as it is (TLS protects it, or nothing does).
     private func writeMessageLocked(_ type: UInt8, _ body: ArraySlice<UInt8>) -> Bool {
-        guard let ct = try? sendCipher.encrypt(ad: [], [type] + body) else { return false }
-        return socket.writeAll(SessionChannel.len16(ct.count) + ct)
+        let message = [type] + body
+        let wire: [UInt8]
+        if sendCipher != nil {
+            guard let ct = try? sendCipher!.encrypt(ad: [], message) else { return false }
+            wire = ct
+        } else {
+            wire = message
+        }
+        return stream.writeAll(SessionChannel.len16(wire.count) + wire)
     }
 
     /// Write one §1.6 frame as `DATA` messages, atomically with respect to every other frame:
-    /// the whole frame is encrypted and written under the one lock, in nonce order.
-    /// `false` once `CLOSE` was sent in this direction, or on a dead transport.
+    /// the whole frame is protected and written under the one lock, in order. Split to the
+    /// binding's largest `DATA` body (§4.0 C-5). `false` once `CLOSE` was sent in this
+    /// direction, or on a dead transport.
     func writeFrame(_ envelopeBytes: [UInt8]) -> Bool {
         let framed = Wire.frame(envelopeBytes)
+        let maxBody = channel.maxDataBody
         return writeLock.withLock {
             guard !closeSent else { return false }
             var i = 0
             while i < framed.count {
-                let end = min(i + SessionBounds.maxDataBody, framed.count)
+                let end = min(i + maxBody, framed.count)
                 guard writeMessageLocked(SessionSuite.typeData, framed[i..<end]) else { return false }
                 i = end
             }
@@ -249,29 +359,34 @@ public final class SessionChannel: @unchecked Sendable {
 
     private enum Message { case data([UInt8]); case close; case ended; case failed(SessionError) }
 
-    /// One transport message: `len16 ‖ ciphertext`, 17 ≤ length ≤ 65,535, empty AD, the
-    /// per-direction nonce. Anything malformed — a short length, a failed tag, an unknown type,
-    /// a `CLOSE` with a body — fails the session.
+    /// One transport message: `len16 ‖ X`, `X` at least the binding's minimum (17 for `ecs`'s
+    /// ciphertext, 1 otherwise) and at most 65,535, opened under the per-direction nonce for
+    /// `ecs`. Anything malformed — a short length, a failed tag, an unknown type, a `CLOSE`
+    /// with a body — fails the session.
     private func readMessage() -> Message {
         if closeSeen { return .failed(.malformedMessage("data after CLOSE")) }
         let lp: [UInt8]
-        switch SessionChannel.readRaw(socket, 2, budget) {
+        switch SessionChannel.readRaw(stream, 2, budget) {
         case .bytes(let b): lp = b
         case .ended: return .ended
         case .truncated: return .failed(.malformedMessage("truncated length"))
         case .overBudget: return .failed(.boundExceeded("pre-establishment bytes"))
         }
         let len = (Int(lp[0]) << 8) | Int(lp[1])
-        guard len >= SessionSuite.minCiphertext else { return .failed(.malformedMessage("ciphertext shorter than 17")) }
+        guard len >= channel.minMessage else { return .failed(.malformedMessage("transport message too short")) }
         let ct: [UInt8]
-        switch SessionChannel.readRaw(socket, len, budget) {
+        switch SessionChannel.readRaw(stream, len, budget) {
         case .bytes(let b): ct = b
         case .ended, .truncated: return .failed(.malformedMessage("truncated message"))
         case .overBudget: return .failed(.boundExceeded("pre-establishment bytes"))
         }
         let pt: [UInt8]
-        do { pt = try recvCipher.decrypt(ad: [], ct) } catch let e as SessionError { return .failed(e) } catch {
-            return .failed(.decryptFailed)
+        if recvCipher != nil {
+            do { pt = try recvCipher!.decrypt(ad: [], ct) } catch let e as SessionError { return .failed(e) } catch {
+                return .failed(.decryptFailed)
+            }
+        } else {
+            pt = ct
         }
         guard let type = pt.first else { return .failed(.malformedMessage("empty plaintext")) }
         switch type {
@@ -286,11 +401,11 @@ public final class SessionChannel: @unchecked Sendable {
         }
     }
 
-    private var buffered: Int { stream.count - streamStart }
+    private var buffered: Int { frameBuf.count - streamStart }
 
     private func compact() {
-        if streamStart > 0 && streamStart * 2 >= stream.count {
-            stream.removeFirst(streamStart)
+        if streamStart > 0 && streamStart * 2 >= frameBuf.count {
+            frameBuf.removeFirst(streamStart)
             streamStart = 0
         }
     }
@@ -301,7 +416,7 @@ public final class SessionChannel: @unchecked Sendable {
         while buffered < n {
             switch readMessage() {
             case .data(let body):
-                stream += body
+                frameBuf += body
             case .close:
                 return buffered == 0 ? .closeReceived : .failed(.malformedMessage("CLOSE not on a frame boundary"))
             case .ended:
@@ -314,7 +429,7 @@ public final class SessionChannel: @unchecked Sendable {
     }
 
     private func take(_ n: Int) -> [UInt8] {
-        let out = Array(stream[streamStart..<(streamStart + n)])
+        let out = Array(frameBuf[streamStart..<(streamStart + n)])
         streamStart += n
         compact()
         return out
@@ -344,7 +459,7 @@ public final class SessionChannel: @unchecked Sendable {
         while left > 0 {
             if buffered == 0 {
                 switch readMessage() {
-                case .data(let body): stream += body
+                case .data(let body): frameBuf += body
                 default: return false
                 }
             }
@@ -356,18 +471,24 @@ public final class SessionChannel: @unchecked Sendable {
         return true
     }
 
-    /// End the transport (no byte).
-    func close() { socket.close() }
+    /// End the transport. After sending and receiving `CLOSE`, a `tls13` channel sends
+    /// `close_notify` first (TLS13 §3); otherwise no byte follows.
+    func close() {
+        if hasSentClose && closeSeen { stream.finishGracefully() }
+        stream.close()
+    }
 
     #if DEBUG
-    /// Test-only: the nonce each direction will use next.
-    var sendNonceForTesting: UInt64 { writeLock.withLock { sendCipher.n } }
-    func setSendNonceForTesting(_ v: UInt64) { writeLock.withLock { sendCipher.setNonceForTesting(v) } }
+    /// Test-only: the nonce each direction will use next (`ecs` only; 0 elsewhere).
+    var sendNonceForTesting: UInt64 { writeLock.withLock { sendCipher?.n ?? 0 } }
+    func setSendNonceForTesting(_ v: UInt64) { writeLock.withLock { sendCipher?.setNonceForTesting(v) } }
     /// Test-only: write raw bytes beneath the session (a tamper, a malformed message).
     func writeRawForTesting(_ b: [UInt8]) -> Bool { writeLock.withLock { socket.writeAll(b) } }
+    /// Test-only: write raw bytes on the message stream (inside TLS for `tls13`).
+    func writeStreamForTesting(_ b: [UInt8]) -> Bool { writeLock.withLock { stream.writeAll(b) } }
     /// Test-only: the other end's CLOSE has been read.
     var sawCloseForTesting: Bool { closeSeen }
-    /// Test-only: seal an arbitrary transport message (an unknown type, a CLOSE with a body).
+    /// Test-only: protect an arbitrary transport message (an unknown type, a CLOSE with a body).
     func writeMessageForTesting(type: UInt8, body: [UInt8]) -> Bool {
         writeLock.withLock { writeMessageLocked(type, body[...]) }
     }

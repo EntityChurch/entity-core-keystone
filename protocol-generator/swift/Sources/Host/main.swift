@@ -15,8 +15,20 @@
 //                          removed v7.75; routed through the real §6.9a mechanism)
 //   --validate             register the §7a system/validate/* conformance handlers
 //                          (off by default — dispatch-outbound is a standing dialer)
+//   -channel B / --channel B
+//                          the channel binding(s) the listener serves (core §4.0a):
+//                          ecs (default) | tls13 | plain, or a comma list (one listener
+//                          tells them apart by their first bytes). `plain` is served only
+//                          when named here — the operator's opt-in, never a default.
+//   -check ADDR / --check ADDR
+//                          one-shot CLIENT (the interop harness's contract): dial ADDR under
+//                          the binding it names (tls13://h:p, plain://h:p, ecs://h:p or a bare
+//                          h:p), run the twelve check rows (InteropCheck.swift), print
+//                          `check: PASS|FAIL <row> …` per row and `check: done N pass, M fail`;
+//                          exit 0 only if every row passed.
 //
-// Loopback (127.0.0.1) only; one `LISTENING …` line on stdout once bound.
+// Loopback (127.0.0.1) only; one `LISTENING <port>` line on stdout once bound (the peer id and
+// the bindings go to stderr).
 
 import EntityCoreProtocol
 import Foundation
@@ -59,6 +71,7 @@ struct HostMain {
         var openGrants = false
         var validate = false
         var seed = randomSeed()
+        var bindings: Set<ChannelBinding> = [.ecs]
 
         var args = Array(CommandLine.arguments.dropFirst())
         var i = 0
@@ -75,10 +88,26 @@ struct HostMain {
                 FileHandle.standardError.write(Data("warning: --debug-open-grants is DEPRECATED (v7.74), removed v7.75; prefer --seed-policy with a wide-open default entry\n".utf8))
             case "--validate":
                 validate = true
+            case "-channel", "--channel":
+                i += 1
+                guard i < args.count else { exit(2) }
+                var set: Set<ChannelBinding> = []
+                for name in args[i].split(separator: ",") {
+                    guard let b = ChannelBinding(rawValue: String(name)) else {
+                        FileHandle.standardError.write(Data("error: -channel must be ecs, tls13 or plain\n".utf8))
+                        exit(2)
+                    }
+                    set.insert(b)
+                }
+                bindings = set
+            case "-check", "--check":
+                i += 1
+                guard i < args.count else { exit(2) }
+                exit(await InteropCheck.run(address: args[i]))
             case "--seed-policy", "--owner-identity":
                 i += 1  // consume the value (S4: parse the file)
             case "-h", "--help":
-                print("usage: entity-peer-swift [--port N] [--name NAME] [--seed-policy F] [--owner-identity ID] [--debug-open-grants] [--validate]")
+                print("usage: entity-peer-swift [--port N] [--name NAME] [--seed-policy F] [--owner-identity ID] [--debug-open-grants] [--validate] [-channel ecs|tls13|plain[,…]]\n       entity-peer-swift -check ADDR")
                 return
             default:
                 FileHandle.standardError.write(Data("error: unknown argument '\(args[i])'\n".utf8))
@@ -90,14 +119,15 @@ struct HostMain {
         let policy: SeedPolicy = openGrants ? .debugOpen() : .standard()
         do {
             let peer = try await Peer(seed: seed, seedPolicy: policy, conformanceHandlers: validate)
-            let server = try await Server(peer: peer, port: port)
+            let server = try await Server(peer: peer, port: port, bindings: bindings)
             await server.start()
             let bound = await server.port
             let pid = await peer.localPeerID
             // Write the readiness line via FileHandle so it is unbuffered (a run
             // script waits on it); Swift 6 forbids touching the global `stdout`.
-            let line = "LISTENING 127.0.0.1:\(bound) peer_id=\(pid) open_grants=\(openGrants) validate=\(validate)\n"
-            FileHandle.standardOutput.write(Data(line.utf8))
+            FileHandle.standardOutput.write(Data("LISTENING \(bound)\n".utf8))
+            let names = bindings.map(\.rawValue).sorted().joined(separator: ",")
+            FileHandle.standardError.write(Data("host: peer \(pid) on 127.0.0.1:\(bound) (\(names)) open_grants=\(openGrants) validate=\(validate)\n".utf8))
             // Block forever (the oracle drives the wire; killed externally).
             try await Task.sleep(nanoseconds: .max)
             _ = server

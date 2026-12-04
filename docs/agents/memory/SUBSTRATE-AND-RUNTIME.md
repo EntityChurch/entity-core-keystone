@@ -36,6 +36,8 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 - Oz: a non-ASCII byte baked into a compiled string constant can crash the peer at runtime, not at compile time
 - RATIFIED (second occurrence, different shape — promoted off the candidate ladder): a non-ASCII byte in a WIRE-VISIBLE string can crash a peer's own encode path, independent of language/substrate
 - WHETHER A PEER SURVIVES A CLIENT THAT HANGS UP IS DECIDED BY ITS RUNTIME'S SIGPIPE DISPOSITION — and a test harness that ignores SIGPIPE for itself hides the crash from the suite
+- A TOOLCHAIN THAT LINKS AGAINST ITS OWN SYSROOT CANNOT TAKE `-L/usr/lib64` — link a system library BY PATH
+- ONE TLS OBJECT SHARED BY A READER THREAD AND WRITER THREADS: drive it through MEMORY BIOS, and `recv_max_early_data = 0` ABORTS where it should REFUSE
 
 ---
 
@@ -572,3 +574,30 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   moves the cliff, it does not remove it.** Enforcement point: each M1 peer's Q-7 unit gate drives the `MaxFrame`-sized
   nest and a follow-up request (recipe `SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1.md` Q-7); the check set's C-1 is
   the cohort-wide gate, owed by go. **The other 41 peers were not probed** — unknown, not clean.
+
+- **A TOOLCHAIN THAT LINKS AGAINST ITS OWN SYSROOT CANNOT TAKE `-L/usr/lib64` — link a system library BY
+  PATH.** Found 2026-10-16 adding OpenSSL to the lean peer (`tls13`). Lean's `leanc`/`clang` links with
+  `--sysroot` at the toolchain's own old glibc; `-L/usr/lib64 -lssl` put the image's `libc.so` linker script
+  ahead of the sysroot's and the link died at `__libc_csu_init` in `Scrt1.o` — which reads as a broken
+  toolchain, not a flag. Linking `/usr/lib64/libssl.so.3` by path then failed on `pthread_create@GLIBC_2.34`,
+  because the sysroot's link-time glibc predates the symbols the system library needs; the executable loads the
+  image's own glibc at run time, so `-Wl,--allow-shlib-undefined` is correct there (the codec `.so` never hit it
+  only because it needs nothing that new). **Rule: on a toolchain with its own sysroot, a system library is
+  linked by path, and a link-time version gap is the sysroot's, not the library's.** Enforcement point: the
+  build itself (`protocol-generator/lean/lakefile.lean` carries the why beside the flags); the selftest's
+  `CH tls13` rows exercise the linked stack.
+- **ONE TLS OBJECT SHARED BY A READER THREAD AND WRITER THREADS: drive it through MEMORY BIOS, and
+  `recv_max_early_data = 0` ABORTS where it should REFUSE.** Found 2026-10-16 building `tls13` on OpenSSL 3.5
+  for the lean peer. An `SSL *` must not be used by two threads at once, and a session's reader blocks in
+  `recv` while handlers write; with the socket as the BIO the reader would hold the object across a blocking
+  read. `ffi/ec_tls_shim.c` reads and writes the socket itself and hands OpenSSL bytes through memory BIOs:
+  every SSL call under one mutex, no blocking socket call under it, writers serialized by a second lock held
+  across seal → drain → send (§6.11 (a′)), and the reader only *try*-locks the writer lock to flush a record
+  OpenSSL produced while reading — so two peers writing to each other cannot deadlock. Separately: setting
+  `SSL_CTX_set_recv_max_early_data(ctx, 0)` to "refuse early data" makes the server ABORT the connection when a
+  client sends rejected early data, because that limit is also how many rejected early-data bytes it will
+  SKIP; refusing is `max_early_data = 0` with the receive limit left at its default, after which the client
+  gets a full handshake. **Rule: "refuse X" in a binding document is satisfied by the stack's REJECT path,
+  and the knob that looks like the refusal may be the abort path.** Enforcement point: `Selftest.lean`
+  `chCases` — "a PSK offered at our responder -> a full handshake" and "early data offered at our responder
+  -> refused" (both red under the abort configuration, measured).

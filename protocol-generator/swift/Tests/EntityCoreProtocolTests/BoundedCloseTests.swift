@@ -60,7 +60,7 @@ final class BoundedCloseTests: XCTestCase {
         XCTAssertEqual(refusal?.code, "payload_too_large")
 
         // Answer the held reentry; the in-flight request must now complete.
-        try await f.send(try responseBytes(reentryID), "answer the reentry")
+        try await f.send(try responseBytes(reentryID, name: reentry?.name, signer: f.client), "answer the reentry")
         let resp = try await readRemote(f.remote, within: 10, "the in-flight request's response")
         XCTAssertEqual(resp?.requestID, "rj-1", "the in-flight request lost its response — the oversize refusal closed the connection")
         XCTAssertEqual(resp?.status, 200, "\(resp?.code ?? "")")

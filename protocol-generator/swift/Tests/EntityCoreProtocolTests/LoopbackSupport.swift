@@ -51,12 +51,14 @@ func socketPair() -> (Socket, Socket) {
     return (Socket(fd: fds[0]), Socket(fd: fds[1]))
 }
 
-/// The remote's view of one frame, decoded.
+/// The remote's view of one frame, decoded. `name` is the envelope's §3.3 name, which a
+/// response to it must carry as `request`.
 struct RemoteFrame: Sendable {
     let type: String
     let requestID: String
     let status: UInt64?
     let code: String?
+    var name: [UInt8] = []
 }
 
 /// Read one frame from the remote end of a session, bounded. `nil` is the session ending
@@ -69,14 +71,24 @@ func readRemote(_ s: SessionChannel, within seconds: Double, _ what: String) asy
         return RemoteFrame(type: env.root.type,
                            requestID: env.root.data.textAt("request_id") ?? "",
                            status: env.root.data.uintAt("status"),
-                           code: env.root.data.mapValue("result")?.mapValue("data")?.textAt("code"))
+                           code: env.root.data.mapValue("result")?.mapValue("data")?.textAt("code"),
+                           name: env.name)
     }
 }
 
-/// An EXECUTE_RESPONSE for `requestID`, encoded.
-func responseBytes(_ requestID: String, status: UInt64 = 200) throws -> [UInt8] {
-    try Wire.encodeEnvelope(root: try Wire.buildResponse(requestID: requestID, status: status,
-                                                          result: try Model.emptyParams()))
+/// The identity a `markEstablishedForTesting(remote:)` session's far end answers as.
+let testRemote = try! Identity(seed: Array(repeating: UInt8(0xEE), count: 32))
+
+/// An EXECUTE_RESPONSE for `requestID`, encoded — SIGNED over its root by `signer` and NAMING
+/// the envelope it answers (§3.3, 0.8.3.27: a caller discards anything else, on every
+/// binding). `name` defaults to the name of `bareExecute(requestID)`, the request most rows
+/// answer. `signer: nil` writes the unsigned, unnamed response the fold made a discard.
+func responseBytes(_ requestID: String, status: UInt64 = 200, name: [UInt8]? = nil,
+                   signer: Identity? = testRemote) throws -> [UInt8] {
+    let root = try Wire.buildResponse(requestID: requestID, status: status, result: try Model.emptyParams())
+    guard let signer else { return try Wire.encodeEnvelope(root: root) }
+    let n = try name ?? Wire.decodeEnvelope(try bareExecute(requestID)).name
+    return try Wire.sealResponse(root: root, included: [], request: n, signer: signer)
 }
 
 /// A bare EXECUTE (no author) — enough for `Connection.originate` to correlate, and
@@ -215,9 +227,15 @@ func authenticateParams(_ id: Identity, extra: [(String, CBORValue)] = [],
 func authenticateEnvelope(_ id: Identity, binding: [UInt8], requestID: String = "raw-auth",
                           params: BuiltEntity? = nil, role: String = "initiator", proofPeerID: String? = nil,
                           signer: Identity? = nil, includeSignature: Bool = true,
-                          includeProof: Bool = true, extra: [BuiltEntity] = []) throws -> [UInt8] {
+                          includeProof: Bool = true, extra: [BuiltEntity] = [],
+                          proofChannel: String? = ChannelBinding.ecs.rawValue,
+                          proofDeclarations: [UInt8]? = nil, omitDeclarations: Bool = false) throws -> [UInt8] {
     let p = try params ?? authenticateParams(id)
-    let proof = try Peer.sessionProof(role: role, peerID: proofPeerID ?? id.peerID, binding: binding)
+    // §4.6 (0.8.3.27): the proof names the binding and covers these params (their hash) unless
+    // a row varies either; both are required, so a row omitting one is a refusal row.
+    let proof = try Peer.sessionProof(role: role, peerID: proofPeerID ?? id.peerID, binding: binding,
+                                      declarations: omitDeclarations ? nil : (proofDeclarations ?? p.hash),
+                                      channel: proofChannel)
     var inc: [BuiltEntity] = [id.peerEntity]
     if includeProof { inc.append(proof) }
     if includeSignature { inc.append(try (signer ?? id).signatureEntity(target: proof.hash)) }

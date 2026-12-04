@@ -190,7 +190,7 @@ envelopeToCbor env =
             : [(VText "included", VMap inc) | not (null inc)]
         )
 
--- | The receive boundary's envelope parse (§3.1; carried-request DRAFT 7 §3.1, §3a,
+-- | The receive boundary's envelope parse (§3.1, §3.3, §4.11; 0.8.3.27 — was carried-request DRAFT 7 §3.1, §3a,
 -- §6.3 @put@ step 1). Every failure here is refused before admission and the
 -- refusal names NO @request@: each is something anyone on the path can make from an
 -- honest request. In order:
@@ -281,7 +281,7 @@ hashForm h = case varintDecode h of
     | BS.length digest /= 32 -> Left (Unsupported "hash: wrong length for ecfv1-sha256")
     | otherwise -> Right ()
 
--- | Carried-request DRAFT 6/7 §3a: the envelope's NAME, carried as @request@ by a
+-- | §3.3 (0.8.3.27): the envelope's NAME, carried as @request@ by a
 -- response to it and matched by the caller.
 --
 -- @0x00 ‖ SHA-256(ECF([root.content_hash, k_1 … k_n]))@: an ECF array of the

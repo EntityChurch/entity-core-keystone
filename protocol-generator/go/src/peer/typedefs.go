@@ -229,11 +229,13 @@ func coreTypeDefs() []typeDef {
 			f("role", fref("primitive/string")),
 			f("peer_id", fref("system/peer-id")),
 			f("binding", fref("primitive/bytes")),
-			// K-1 (channel DRAFT 2 §3): the binding the value came from. K-2 (DRAFT 3 §3):
-			// the content hash of the declaration entity the proof is sent with. Optional
-			// while absence is accepted (A-79), as go 03e8b27 types them.
-			f("channel", opt(fref("primitive/string"))),
-			f("declarations", opt(fref("system/hash"))),
+			// `channel`: the binding the value came from (§4.0a); `declarations`: the
+			// content hash of the declaration the proof is sent with (§4.6). REQUIRED at
+			// the fold (core 0.8.3.27 §3.8; ENTITY-NATIVE-TYPE-SYSTEM 4.8 types both without
+			// `optional`). BEFORE (2026-10-16): optional while absence was accepted (A-79),
+			// as go 03e8b27 typed them.
+			f("channel", fref("primitive/string")),
+			f("declarations", fref("system/hash")),
 		),
 		def("system/protocol/error").withFields(
 			f("code", fref("primitive/string")),

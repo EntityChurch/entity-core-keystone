@@ -251,7 +251,7 @@ final class SessionConnectTests: XCTestCase {
         let x = try await readRemote(f.remote, within: 10, "the responder's EXECUTE")
         XCTAssertEqual(x?.type, Wire.executeType)
         XCTAssertEqual(x?.requestID, "sym-1")
-        try await f.send(try responseBytes("sym-1", status: 200), "answer it")
+        try await f.send(try responseBytes("sym-1", status: 200, signer: f.client), "answer it")
         let r = try await reply
         XCTAssertEqual(r.root.data.uintAt("status"), 200)
     }
@@ -270,8 +270,10 @@ final class SessionConnectTests: XCTestCase {
             let p = try await Peer(seed: Array(repeating: 0xE6, count: 32))
             _ = ch.writeFrame(try await p.responderFirstFrame(binding: ch.binding))
             guard case let .frame(ab) = try await readFrameBounded(ch, "read") else { return [] }
-            let rid = try Wire.decodeEnvelope(ab).root.data.textAt("request_id") ?? ""
-            _ = ch.writeFrame(try responseBytes(rid, status: 200))
+            let aenv = try Wire.decodeEnvelope(ab)
+            let rid = aenv.root.data.textAt("request_id") ?? ""
+            _ = ch.writeFrame(try responseBytes(rid, status: 200, name: aenv.name,
+                                                signer: try Identity(seed: Array(repeating: 0xE6, count: 32))))
             // An EXECUTE with no author (§5.2a's 401), then one authored by another identity
             // with no `expires_at` (carried, unprotected: 400 invalid_request — K-29-1; BEFORE:
             // §4.2a's 401 not_session_author).
@@ -318,7 +320,7 @@ final class SessionConnectTests: XCTestCase {
         XCTAssertEqual(late?.requestID, "cl-late")
         XCTAssertEqual(late?.status, 503); XCTAssertEqual(late?.code, "session_closing")
         XCTAssertFalse(f.remote.sawCloseForTesting, "CLOSE was sent with an admitted request unanswered")
-        try await f.send(try responseBytes(reentryID), "answer the reentry")
+        try await f.send(try responseBytes(reentryID, name: reentry?.name, signer: f.client), "answer the reentry")
         let resp = try await readRemote(f.remote, within: 10, "the admitted request's response")
         XCTAssertEqual(resp?.requestID, "cl-1", "the admitted request lost its response")
         let end = try await readRemote(f.remote, within: 10, "the CLOSE")
@@ -378,7 +380,7 @@ final class SessionConnectTests: XCTestCase {
             var seen = 0
             while seen < n, case let .frame(b) = remote.readFrame() {
                 guard let env = try? Wire.decodeEnvelope(b) else { continue }
-                _ = remote.writeFrame((try? responseBytes(env.root.data.textAt("request_id") ?? "")) ?? [])
+                _ = remote.writeFrame((try? responseBytes(env.root.data.textAt("request_id") ?? "", name: env.name, signer: f.client)) ?? [])
                 seen += 1
             }
             return seen

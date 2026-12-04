@@ -215,3 +215,41 @@ from an earlier oracle. NOT a conformance blocker.
 10. **A retry.** This peer offers one suite, so any retry byte names a `k` it did not offer
     and aborts; the "second retry" rule is unreachable from this initiator.
 11. **Session lifetime.** The RECOMMENDED replacement within 24 hours is not implemented.
+
+## A-GO-009: the fold (core 0.8.3.27, read at 0.8.3.28) — where the folded text does not decide
+
+**Date:** 2026-10-16 · **Spec:** `spec-data/v0.8.3.28` · **Status:** decided locally; each is an
+amendment candidate for the folded proposal (arch -16-d §2.3), not a reopening
+
+1. **The member-types step and `params`.** §5.2 refuses "a member of the EXECUTE's `data` that
+   does not have its declared type"; §3.2 declares `params` `core/entity`, and
+   ENTITY-NATIVE-TYPE-SYSTEM 4.8 §9.5 declares it `primitive/any` (and `result`, §9.5's
+   response, `primitive/any` against §3.3's `core/entity`). **Choice:** `params` is not typed
+   at that step; `uri`, `operation`, `request_id`, `resource`, `bounds`, `deliver_to`, `author`,
+   `capability`, `audience`, `expires_at` and `once` are.
+2. **A zero leaf grantee.** §5.2: "a well-formed `grantee` that is not the author is 403
+   `capability_denied`; `401 unresolvable_grantee` remains for one absent, malformed, or the
+   author's and unresolvable". §3.6's token type and §5.5's chain pseudo-code: "zero-hash and
+   other unresolvable hashes rejected … with status 401 `unresolvable_grantee`". The zero hash
+   (`0x00` ‖ 32 zero bytes) is well-formed by §1.2's width rule. **Choice (unchanged):** 401
+   `unresolvable_grantee`, §3.6/§5.5's reading.
+3. **No handler, and scope.** §5.2's order puts scope (`check_permission`) before "every other
+   refusal §6.5 makes before the handler runs", which includes 404 `handler_not_found`; §6.5's
+   chain resolves the handler (404) before `check_permission`, which needs the handler's
+   pattern. **Choice (unchanged):** §6.5's chain — validity and revocation of the chain, then 404,
+   then scope.
+4. **Two signatures over one root.** §3.3 "the signature is one whose `target` is the response's
+   root"; §5.2's `find_signature` returns the first match. Neither says what a response (or a
+   request) carrying two signatures by the expected signer over its root, one not verifying, is.
+   §4.6 answers the same question for session proofs ("exactly one"). **Choice (unchanged):** the
+   first match found by target and signer decides (Go map order: not deterministic for that
+   input). Over `plain` anyone on the path can add such an entry to a response's `included`,
+   which no signature covers — an availability effect, not an authenticity one.
+5. **A `connect` EXECUTE that carries `author`.** §4.2a: an EXECUTE on a session "either targets
+   `system/protocol/connect` with no `author` …, or carries `author`, `capability`, `audience`
+   and a signature". No disposition is given for the third case. **Choice (unchanged):** the
+   connect handler serves it and ignores `author`.
+6. **`once` sent to a peer that has not declared it** (§4.2b item 7, an author's MUST). The
+   peer's `ExecOptions.Once` is not gated on the remote's `once_max_ms`; its only callers are
+   checks that probe item 2's refusal on purpose. Not a text gap: recorded so the library surface
+   is not read as enforcing item 7.

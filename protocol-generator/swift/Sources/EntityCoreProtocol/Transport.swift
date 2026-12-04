@@ -3,15 +3,18 @@
 // (§4.2a, §6.11 (b)), establishment (§4.1/§4.2), symmetry (either end sends an EXECUTE once
 // established, §4.1) and close in both directions (§4.0 *Close*).
 //
-// Every connection is a session (§4.0 0.8.3.26): the `Server` runs the responder's key exchange
-// on each accepted stream and sends its first frame; `PeerClient` runs the initiator's. A
-// `Connection` only ever reads and writes frames through its `SessionChannel`.
+// Every connection runs over a channel (§4.0, §4.0a 0.8.3.27): the `Server` runs the
+// responder's side of the binding the opening names (of those its operator enabled) on each
+// accepted stream and sends its first frame; `PeerClient` runs the initiator's side of the
+// binding the address names. A `Connection` only ever reads and writes frames through its
+// `SessionChannel`, and reads which binding it runs in §4.0's three places only.
 //
 // CONCURRENCY MODEL. Each session is a `Connection` actor owning the pending-response table
 // (request_id → continuation) and the admission state. A single reader does BLOCKING reads on a
 // dedicated thread:
-//   - EXECUTE_RESPONSE → resume the awaiting call by request_id (§6.11(b)); one answering
-//     nothing outstanding on this session is discarded (§4.2a).
+//   - EXECUTE_RESPONSE → routed by request_id (§6.11(b)) and accepted only by §3.3's tests
+//     (signed over its root by the session's peer, `request` naming an outstanding envelope);
+//     anything else is discarded and counted, never answered (§3.3, 0.8.3.27).
 //   - EXECUTE → admitted and dispatched CONCURRENTLY on a child Task (§4.8). A handler may
 //     originate back over THIS session (§6.13b reentry) and await the correlated reply.
 // Writes go through the channel's one lock (§6.11 (a′)). Deadlines are per request (§6.11(c)).
@@ -36,9 +39,12 @@ public actor Connection {
         let token: UInt64
         let name: [UInt8]?
     }
-    /// request_id → the call awaiting an EXECUTE_RESPONSE on THIS session (§4.2a: request_id is
-    /// per session). WHOEVER REMOVES AN ENTRY RESUMES IT, and only they do.
-    private var pending: [String: PendingCall] = [:]
+    /// request_id → the calls awaiting an EXECUTE_RESPONSE on THIS session. A LIST, because two
+    /// authors on one session may choose the same `request_id` and `request` tells them apart
+    /// (§3.2 *Scope*, §3.3 *Correlation*, 0.8.3.27): a response is routed by `request_id` and
+    /// accepted by the call whose envelope its `request` names. WHOEVER REMOVES A CALL RESUMES
+    /// IT, and only they do.
+    private var pending: [String: [PendingCall]] = [:]
     private var nextToken: UInt64 = 0
     /// ADMITTED inbound requests not yet answered (§4.9(c), §4.11, §4.0 *Close* (2)).
     private var inflight = 0
@@ -52,21 +58,16 @@ public actor Connection {
     /// Called once, when the session is established (the server's §4.10(e) bookkeeping).
     private let onEstablished: (@Sendable () -> Void)?
 
-    // §3a, the caller's half (carried-request DRAFT 2–7).
+    // §3.3, the caller's half (0.8.3.27).
     /// The session's peer as a response is verified under it: its identity hash (the `signer`
     /// a response's signature must name) and its Ed25519 key. Set by the initiator before its
     /// `authenticate` goes out, and by the responder at establishment.
     private var remoteKey: (identityHash: [UInt8], publicKey: [UInt8])?
-    /// THE FOLD TRIGGER (F113, *emit first, enforce second*). `false` (the default on `dev`):
-    /// on this secure binding (`ecs`) a response carrying NEITHER a signature over its root NOR
-    /// `request` — a seat that has not built §3a — is still heard, matched by `request_id` as
-    /// before. A response carrying either is held to BOTH, always. `true` (the fold): every
-    /// response must be signed by the session's peer and named, or it is discarded.
-    static let enforceSignedResponsesDefault = false
-    private var enforceSignedResponses = Connection.enforceSignedResponsesDefault
-    /// Responses discarded by §3a (unsigned under enforcement, a bad signature, a `request`
-    /// naming nothing outstanding, a wrapper that is not closed). §3a: "A caller SHOULD count
-    /// the responses it discards."
+    /// Responses discarded by §3.3 (unsigned, a bad signature, no `request`, a `request` naming
+    /// nothing outstanding, a wrapper that is not closed, a frame failing the receive boundary).
+    /// §3.3: "A caller SHOULD count the responses it discards." (The fold trigger F113 that let
+    /// an unsigned, unnamed response through on `dev` is DELETED with its off arm: the fold is
+    /// the one event for §3a, K-1 and K-2.)
     private(set) var discardedResponses = 0
 
     // §4.0 *Close — both directions*.
@@ -122,10 +123,6 @@ public actor Connection {
         if let pk = Peer.ed25519Key(ofPeerID: remotePeerID) { remoteKey = (remoteIdentityHash, pk) }
     }
 
-    /// Set the fold trigger on this session (tests; the default is
-    /// `enforceSignedResponsesDefault`).
-    func setEnforceSignedResponses(_ on: Bool) { enforceSignedResponses = on }
-
     /// Seal one EXECUTE_RESPONSE (§3a): `request` = the envelope's name, or `nil` for a refusal
     /// at or before the receive boundary; signed by this peer. EVERY response this session
     /// writes is built here.
@@ -151,15 +148,15 @@ public actor Connection {
         while !finished {
             let outcome = await onBlockingThread { [channel] in channel.readFrame() }
             switch outcome {
-            case .failed:
+            case .failed(let e):
                 // §4.0: a message that fails to decrypt or is malformed ends the session with
                 // no byte sent. So does an exceeded pre-establishment bound (§4.10 (e)–(h)).
-                await finish()
+                await finish("the channel failed: \(e)")
                 return
             case .ended:
                 // The transport ended without CLOSE: truncated (§4.0 (4)); outstanding
                 // requests fail as connection_broken (§6.12).
-                await finish()
+                await finish("the transport ended without CLOSE")
                 return
             case .endedMidFrame:
                 // 0.8.3.26 CORE-PREADMISSION-REFUSAL-1 (a2), keystone's reading (routed, ruled
@@ -247,10 +244,10 @@ public actor Connection {
         let root = env.root
         switch role {
         case .initiator:
-            guard root.type == Wire.responseType else { await finish(); return }
+            guard root.type == Wire.responseType else { await finish("pre-establishment: a frame that is not a response"); return }
             await routeResponse(env)
         case .responder:
-            guard root.type == Wire.executeType else { await finish(); return }
+            guard root.type == Wire.executeType else { await finish("pre-establishment: a frame that is not an EXECUTE"); return }
             // `authenticate`'s place, its fields mistyped: refused before admission, named by
             // its envelope (it passed the receive boundary — DRAFT 6/7 §3a), then drain and close.
             if Peer.isAuthenticate(env), Wire.executeMistyped(root) {
@@ -263,7 +260,7 @@ public actor Connection {
             // once it is decided, so it is either served on the established session or
             // discarded, never admitted, behind a refusal.
             let result = await peer.dispatch(env, connID: connID, outbound: makeOutbound())
-            if result.endSession { await finish(); return }
+            if result.endSession { await finish("pre-establishment: not authenticate"); return }
             if let bytes = seal(result.response, included: result.included, request: env.name) {
                 await send(bytes)
             }
@@ -346,32 +343,33 @@ public actor Connection {
                 markEstablished()
             }
         }
-        if let call = pending.removeValue(forKey: reqID) {
+        if let call = takeCall(reqID, named: env.root.data.bytesAt("request")) {
             call.cont.resume(returning: env)
         }
     }
 
-    /// §3a, the caller's test, with F113's fold trigger:
-    ///
-    /// * a response carrying NEITHER a signature over its root NOR `request` is a seat that has
-    ///   not built §3a: heard (routed by `request_id`, as before) while the trigger is off,
-    ///   discarded once it is on;
-    /// * a response carrying EITHER is held to BOTH, always: a `system/signature` over its root
-    ///   by the session's peer that verifies under its identity key, AND a `request` naming the
-    ///   envelope this caller wrote under that `request_id` and has not had answered (an
-    ///   answered call has left `pending`, so a second answer names nothing outstanding).
-    ///
-    /// A signed response with no `request` is a no-name refusal: information only, ending
-    /// nothing (DRAFT 6; go's reading of DRAFT 6's emit-first row, confirmed at DRAFT 7).
+    /// The outstanding call under `requestID` whose envelope `name` names, removed.
+    private func takeCall(_ requestID: String, named name: [UInt8]?) -> PendingCall? {
+        guard let name, var calls = pending[requestID],
+              let i = calls.firstIndex(where: { $0.name.map { $0.elementsEqual(name) } ?? false }) else { return nil }
+        let call = calls.remove(at: i)
+        pending[requestID] = calls.isEmpty ? nil : calls
+        return call
+    }
+
+    /// §3.3, the caller's test (0.8.3.27), on every binding: accepted only when its signature —
+    /// one whose `target` is the RESPONSE ROOT (F127; any other signature in `included`, a grant
+    /// token's, decides nothing) — verifies under the identity key of the session's peer, AND its
+    /// `request` names an envelope this caller wrote under that `request_id` and has not had
+    /// answered (an answered call has left `pending`, so a second answer names nothing
+    /// outstanding). The wrapper's closure was decided at decode. Anything else is discarded:
+    /// an unsigned response and one with no `request` included. A signed refusal with no
+    /// `request` is information only and ends nothing.
     func acceptsResponse(_ env: Envelope, requestID: String) -> Bool {
-        let requestField = env.root.data.mapValue("request")
-        if requestField == nil && !Wire.carriesRootSignature(env) {
-            return !enforceSignedResponses
-        }
-        guard let named = requestField?.bytesValue, let key = remoteKey,
+        guard let named = env.root.data.bytesAt("request"), let key = remoteKey,
               Wire.responseSigned(env, signerHash: key.identityHash, publicKey: key.publicKey),
-              let call = pending[requestID], let sent = call.name else { return false }
-        return sent.elementsEqual(named)
+              let calls = pending[requestID] else { return false }
+        return calls.contains { $0.name.map { $0.elementsEqual(named) } ?? false }
     }
 
     /// The §6.13b outbound-dispatch seam: send an EXECUTE over THIS session and await the
@@ -392,7 +390,7 @@ public actor Connection {
     var inflightCount: Int { inflight }
 
     /// Outbound calls awaiting a reply. Read by tests.
-    var pendingCount: Int { pending.count }
+    var pendingCount: Int { pending.values.reduce(0) { $0 + $1.count } }
 
     /// Originate an outbound EXECUTE (handler reentry, or the initiator's own requests) and
     /// await its response. `deadlineMs` is a PER-REQUEST deadline (§6.11(c)).
@@ -402,10 +400,11 @@ public actor Connection {
         return try await awaitReply(envBytes, requestID: reqID, name: env.name, deadlineMs: deadlineMs)
     }
 
-    /// Send an outbound EXECUTE and await the correlated EXECUTE_RESPONSE.
-    public func execute(_ envBytes: [UInt8], requestID: String) async throws -> Envelope {
+    /// Send an outbound EXECUTE and await the correlated EXECUTE_RESPONSE, within `deadlineMs`
+    /// when given.
+    public func execute(_ envBytes: [UInt8], requestID: String, deadlineMs: UInt64? = nil) async throws -> Envelope {
         try await awaitReply(envBytes, requestID: requestID,
-                             name: (try? Wire.decodeEnvelope(envBytes))?.name, deadlineMs: nil)
+                             name: (try? Wire.decodeEnvelope(envBytes))?.name, deadlineMs: deadlineMs)
     }
 
     /// The one place a pending call is registered (registered synchronously on this actor
@@ -427,10 +426,11 @@ public actor Connection {
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
             if finished || closeReceived { cont.resume(throwing: SocketError.cannotConnect); return }
             if closing { cont.resume(throwing: OutboundError.sessionClosing); return }
-            pending[requestID] = PendingCall(cont: cont, token: token, name: name)
+            pending[requestID, default: []].append(PendingCall(cont: cont, token: token, name: name))
             if !channel.writeFrame(envBytes) {
-                pending.removeValue(forKey: requestID)
-                cont.resume(throwing: SocketError.cannotConnect)
+                if let call = removeCall(requestID, token: token) {
+                    call.cont.resume(throwing: SocketError.cannotConnect)
+                }
             }
         }
     }
@@ -442,9 +442,16 @@ public actor Connection {
     }
 
     private func expire(_ requestID: String, token: UInt64) {
-        guard let call = pending[requestID], call.token == token else { return }
-        pending.removeValue(forKey: requestID)
+        guard let call = removeCall(requestID, token: token) else { return }
         call.cont.resume(throwing: OutboundError.recvTimeout)
+    }
+
+    /// The call `token` under `requestID`, removed (`nil` if it already left).
+    private func removeCall(_ requestID: String, token: UInt64) -> PendingCall? {
+        guard var calls = pending[requestID], let i = calls.firstIndex(where: { $0.token == token }) else { return nil }
+        let call = calls.remove(at: i)
+        pending[requestID] = calls.isEmpty ? nil : calls
+        return call
     }
 
     /// Serialized send of one frame (no awaiter). Encrypt-and-write under the channel's lock.
@@ -475,11 +482,20 @@ public actor Connection {
         if closeReceived { Task { await self.finish() } }
     }
 
-    /// (3) The other end's CLOSE: each of our outstanding requests on this session was NOT
-    /// admitted. Answer what we admitted, then send our own CLOSE; the transport then ends.
+    /// (3) The other end's CLOSE. WHAT IT PROVES DEPENDS ON THE BINDING (0.8.3.27, one of §4.0's
+    /// three places): over a secure binding it was sent by the other end (C-2), so each of our
+    /// outstanding requests was NOT admitted; over `plain` anyone on the path can write one, so
+    /// it ends the direction and proves nothing more — outstanding requests have an UNKNOWN
+    /// outcome, as after `connection_broken` (PLAIN §5). On either, answer what we admitted,
+    /// then send our own CLOSE; the transport then ends.
     private func remoteClosed() async {
         closeReceived = true
-        for (_, call) in pending { call.cont.resume(throwing: OutboundError.notAdmitted) }
+        let secure = channel.channel.secure
+        for (_, calls) in pending {
+            for call in calls {
+                call.cont.resume(throwing: secure ? OutboundError.notAdmitted : SocketError.cannotConnect)
+            }
+        }
         pending.removeAll()
         if closeSent { await finish(); return }
         if !closing {
@@ -494,12 +510,16 @@ public actor Connection {
 
     /// End the transport. Every call still outstanding fails as `connection_broken` (§6.12,
     /// §6.11's teardown contract): the session ended before its response.
-    func finish() async {
+    /// Why the session ended (diagnostics only): the first reason `finish` was given.
+    public private(set) var endReason = ""
+
+    func finish(_ reason: String = "ended locally") async {
         if finished { return }
         finished = true
+        endReason = reason
         active.value = false
         drainTimer?.cancel()
-        for (_, call) in pending { call.cont.resume(throwing: SocketError.cannotConnect) }
+        for (_, calls) in pending { for call in calls { call.cont.resume(throwing: SocketError.cannotConnect) } }
         pending.removeAll()
         channel.close()
         await peer.dropSession(connID)
@@ -507,8 +527,12 @@ public actor Connection {
 
     #if DEBUG
     /// Test-only: treat the session as established without running `authenticate` (a
-    /// transport-level row whose subject is not establishment).
-    func markEstablishedForTesting() { markEstablished() }
+    /// transport-level row whose subject is not establishment). `remote` is the identity its
+    /// responses are verified under (§3.3); nil leaves none, so every response is discarded.
+    func markEstablishedForTesting(remote: Identity? = nil) {
+        if let r = remote { remoteKey = (r.identityHash, r.publicKey) }
+        markEstablished()
+    }
     #endif
 
     /// Close the session gracefully (§4.0 *Close*): stop admitting, send CLOSE once nothing
@@ -519,11 +543,15 @@ public actor Connection {
     public func abort() async { await finish() }
 }
 
-/// The server: accept loop; each accepted stream runs the responder's key exchange, then gets
-/// its own `Connection`.
+/// The server: accept loop; each accepted stream runs the responder's side of the binding its
+/// opening names — among `bindings`, the set the operator enabled (§4.0a; `plain` only by
+/// configuration, PLAIN §4 rule 3) — then gets its own `Connection`.
 public actor Server {
     let listener: Listener
     let peer: Peer
+    /// The bindings this listener serves, and the TLS context when `tls13` is among them.
+    public nonisolated let bindings: Set<ChannelBinding>
+    let tls: TLSContext?
     private var nextConnID = 0
     private var connections: [Connection] = []
     /// Accepted streams whose initiator is not yet authenticated, oldest first (§4.10(e)).
@@ -532,9 +560,11 @@ public actor Server {
 
     public var port: UInt16 { listener.port }
 
-    public init(peer: Peer, port: UInt16) throws {
+    public init(peer: Peer, port: UInt16, bindings: Set<ChannelBinding> = [.ecs]) throws {
         self.peer = peer
         self.listener = try Listener(port: port)
+        self.bindings = bindings
+        self.tls = bindings.contains(.tls13) ? try TLSContext.make(server: true) : nil
     }
 
     public func start() {
@@ -578,15 +608,17 @@ public actor Server {
             if let self, await self.isUnauthenticated(id) { sock.close() }
         }
         let budget = ByteBudget()
-        guard let channel = await onBlockingThread({ SessionChannel.respond(sock, budget: budget) }) else {
+        let (serving, tls) = (bindings, self.tls)
+        guard let channel = await onBlockingThread({ SessionChannel.respond(sock, budget: budget, serving: serving, tls: tls) }) else {
             sock.close()
             authenticated(id)
             deadline.cancel()
             return
         }
-        await peer.openSession(id, binding: channel.binding, role: .responder, address: sock.peerAddress())
-        // §4.1: immediately after M2, the responder's first frame.
-        guard let first = try? await peer.responderFirstFrame(binding: channel.binding),
+        await peer.openSession(id, binding: channel.binding, role: .responder, address: sock.peerAddress(),
+                               channel: channel.channel, suite: channel.suite)
+        // §4.1: as soon as the channel is established, the responder's first frame.
+        guard let first = try? await peer.responderFirstFrame(binding: channel.binding, channel: channel.channel),
               channel.writeFrame(first) else {
             channel.close()
             authenticated(id)

@@ -18,6 +18,7 @@ import EntityCore.Identity
 import EntityCore.Store
 import EntityCore.Wire
 import EntityCore.Net
+import EntityCore.Channel
 import EntityCore.TypeDefs
 import Std.Sync.Mutex
 import Std.Data.HashMap
@@ -110,12 +111,17 @@ structure Conn where
   per-request deadline in milliseconds — owned by the call, never by the connection. -/
   outbound : IO.Ref (Option (Envelope → Option Nat → IO OutboundResult))
   outCounter : IO.Ref Nat
+  /-- The registered binding this session runs on (§4.0a): what each session proof names
+  (§4.6), whether an authored request is unprotected (§4.2a), and what a received `CLOSE`
+  proves (§4.0). Set by the transport when the channel is established. -/
+  channel : IO.Ref EntityCore.Channel.Binding
 
-def Conn.new : IO Conn := do
+def Conn.new (channel : EntityCore.Channel.Binding := .ecs) : IO Conn := do
   pure { established := ← IO.mkRef false, binding := ← IO.mkRef ByteArray.empty,
          remotePeer := ← IO.mkRef none, remotePeerId := ← IO.mkRef none,
          remoteGrant := ← IO.mkRef none, closing := ← IO.mkRef false,
-         outbound := ← IO.mkRef none, outCounter := ← IO.mkRef 0 }
+         outbound := ← IO.mkRef none, outCounter := ← IO.mkRef 0,
+         channel := ← IO.mkRef channel }
 
 /-- A fresh request_id: 16 random bytes, lowercase hex (F108, carried-request §4.2a: a
 resend is a new request, so an id never repeats). EVERY allocator in this peer takes it —
@@ -773,56 +779,54 @@ def helloEntity (peer : Peer) (now : UInt64) : Entity :=
            (.text "key_types", .array [.text "ed25519"]),
            (.text "skew_ms", .uint (UInt64.ofNat EntityCore.Capability.SKEW_S_MS))])
 
-/-- The binding this peer's sessions run over. `ecs` is the only one on `dev` (channel
-proposal §4.1); the proof names it (K-1). -/
-def sessionChannel : String := "ecs"
-
 /-- An entity's content hash recomputed at the floor format, as every connect frame is
 authored (§4.5a item 1b) — never the wire-supplied `content_hash` (§4.6 hardening). -/
 def floorHash (e : Entity) : ByteArray := EntityCore.ContentHash.contentHash 0 e.typ e.data
 
-/-- This peer's session proof for `role` over binding `h`, and its signature (§4.6).
-Channel proposal K-1 and K-2 (DRAFT 3): it names the binding its value came from
-(`channel`) and covers the declaration it is sent with (`declarations`, that entity's
-content hash: the `hello` root for the responder, the `authenticate` params for the
-initiator). -/
-def sessionProof (peer : Peer) (role : String) (h : ByteArray) (declarations : ByteArray) :
-    Entity × Entity :=
+/-- This peer's session proof for `role` over binding value `h`, and its signature (§4.6,
+0.8.3.27): it names the binding the session runs on (`channel`, §4.0a's registered name)
+and covers the declaration it is sent with (`declarations`, that entity's content hash: the
+`hello` root for the responder, the `authenticate` params for the initiator). -/
+def sessionProof (peer : Peer) (role : String) (h : ByteArray) (declarations : ByteArray)
+    (channel : EntityCore.Channel.Binding := .ecs) : Entity × Entity :=
   let proof := make "system/protocol/connect/session-proof"
     (.map [(.text "role", .text role), (.text "peer_id", .text peer.localPeer),
-           (.text "channel", .text sessionChannel),
+           (.text "channel", .text channel.name),
            (.text "declarations", .bytes declarations),
            (.text "binding", .bytes h)])
   (proof, EntityCore.Identity.signEntity peer.identity proof)
 
-/-- K-1 and K-2 at the verifier: a proof that names a binding other than this session's,
-or covers a declaration other than the one it arrived with, is a failed proof. ABSENCE of
-either is still accepted (emit first, enforce second — channel DRAFT 3 §3; the trigger,
-A-79, is not ruled). `none` = holds. -/
-def proofChannelDeclarationsFault (proof declared : Entity) : Option String :=
+/-- §4.6 step 1's `channel` and `declarations` (and §4.7's same check at the initiator),
+on every binding (0.8.3.27): the proof's `channel` names the binding this session runs on,
+and its `declarations` is the content hash of the declaration it arrived with. **A proof
+with no `channel` or no `declarations` fails** — the fold retired the arm that accepted
+their absence. `none` = holds. -/
+def proofChannelDeclarationsFault (proof declared : Entity)
+    (channel : EntityCore.Channel.Binding := .ecs) : Option String :=
   match field proof "channel" with
-  | some (.text c) => if c != sessionChannel then some "proof names another binding" else
-      match field proof "declarations" with
-      | some (.bytes d) => if !baEq d (floorHash declared) then some "proof covers other declarations" else none
-      | some _ => some "proof declarations is not a hash"
-      | none => none
+  | none => some "proof carries no channel"
+  | some (.text c) =>
+    if c != channel.name then some "proof names another binding" else
+    match field proof "declarations" with
+    | none => some "proof carries no declarations"
+    | some (.bytes d) => if !baEq d (floorHash declared) then some "proof covers other declarations" else none
+    | some _ => some "proof declarations is not a hash"
   | some _ => some "proof channel is not text"
-  | none =>
-      match field proof "declarations" with
-      | some (.bytes d) => if !baEq d (floorHash declared) then some "proof covers other declarations" else none
-      | some _ => some "proof declarations is not a hash"
-      | none => none
 
-/-- The responder's first frame (§4.1, §4.4): root its `hello`; `included` its
-`system/peer`, its `session-proof` (`role: "responder"`, `binding: h`) and the signature.
-It answers no request and receives no response. -/
-def responderFirstFrame (peer : Peer) (h : ByteArray) : IO Envelope := do
-  let now ← EntityCore.Net.nowMs ()
+/-- The responder's first frame (§4.1, §4.4) at `now`: root its `hello`; `included` its
+`system/peer`, its `session-proof` (`role: "responder"`, `binding: h`, `channel`) and the
+signature. It answers no request and receives no response. -/
+def responderFirstFrameAt (peer : Peer) (h : ByteArray) (channel : EntityCore.Channel.Binding)
+    (now : UInt64) : Envelope :=
   let hello := helloEntity peer now
-  let (proof, sig) := sessionProof peer "responder" h hello.hash
-  pure { root := hello,
-         included := [ (peer.identity.identityHash, peer.identity.peerEntity),
-                       (proof.hash, proof), (sig.hash, sig) ] }
+  let (proof, sig) := sessionProof peer "responder" h hello.hash channel
+  { root := hello,
+    included := [ (peer.identity.identityHash, peer.identity.peerEntity),
+                  (proof.hash, proof), (sig.hash, sig) ] }
+
+def responderFirstFrame (peer : Peer) (h : ByteArray) (channel : EntityCore.Channel.Binding := .ecs) :
+    IO Envelope := do
+  pure (responderFirstFrameAt peer h channel (← EntityCore.Net.nowMs ()))
 
 /-- The included entities of one type. -/
 def includedOfType (env : Envelope) (typ : String) : List Entity :=
@@ -849,7 +853,8 @@ def helloWellFormed (hello : Entity) : Bool :=
 (§4.7, 0.8.3.26): the eight checks on the responder's first frame, in order. `none` =
 authenticated; `some reason` = end the session with no frame. `dialed` is the peer the
 dial named, `h` the initiator's own binding. -/
-def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray) : Option String := Id.run do
+def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray)
+    (channel : EntityCore.Channel.Binding := .ecs) : Option String := Id.run do
   -- (1) the root is a hello
   if env.root.typ != "system/protocol/connect/hello" then return some "root is not a hello"
   let some proof := theSessionProof env | return some "no single session-proof"
@@ -866,8 +871,9 @@ def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray) : Opt
   match bytesField proof "binding" with
   | some b => if !baEq b h then return some "proof binds another session"
   | none => return some "proof carries no binding"
-  -- (5′) K-1 / K-2: the proof names this binding and covers this hello
-  if let some fault := proofChannelDeclarationsFault proof env.root then return some fault
+  -- (5′) its `channel` names the binding the initiator dialed, and its `declarations` is
+  -- the content hash of the `hello` it arrived with (0.8.3.27)
+  if let some fault := proofChannelDeclarationsFault proof env.root channel then return some fault
   -- (6) the signature's signer is that system/peer's hash, and it verifies against its key
   let sigOk := (findSignatures env proof.hash).any (fun s =>
     (match bytesField s "signer" with | some sr => baEq sr sysPeer.hash | none => false)
@@ -886,7 +892,8 @@ def checkResponderFrame (env : Envelope) (dialed : String) (h : ByteArray) : Opt
 given, is this peer's capability for the responder (§4.4) and its bundle rides in
 `included`. -/
 def authenticateEnvelope (peer : Peer) (requestId : String) (h : ByteArray)
-    (grant : Option (Entity × List Entity) := none) : IO Envelope := do
+    (grant : Option (Entity × List Entity) := none) (channel : EntityCore.Channel.Binding := .ecs) :
+    IO Envelope := do
   let now ← EntityCore.Net.nowMs ()
   let params := make "system/protocol/connect/authenticate"
     (.map ([(.text "peer_id", .text peer.localPeer),
@@ -900,7 +907,7 @@ def authenticateEnvelope (peer : Peer) (requestId : String) (h : ByteArray)
   let exec := make "system/protocol/execute"
     (.map [(.text "request_id", .text requestId), (.text "uri", .text "system/protocol/connect"),
            (.text "operation", .text "authenticate"), (.text "params", toCbor params)])
-  let (proof, sig) := sessionProof peer "initiator" h params.hash
+  let (proof, sig) := sessionProof peer "initiator" h params.hash channel
   let base : List (ByteArray × Entity) :=
     [ (peer.identity.identityHash, peer.identity.peerEntity), (proof.hash, proof), (sig.hash, sig) ]
   -- `included` is a map: an entity the grant's bundle shares with the proof's (this
@@ -1002,9 +1009,9 @@ def connectAuthenticate (peer : Peer) (conn : Conn) (exec : Entity)
     && textField proof "peer_id" == some claimedPeer
     && (match bytesField proof "binding" with | some b => h.size == 32 && baEq b h | none => false)
   if !bindOk then return err 401 "authentication_failed" (some "authenticate: proof does not bind this session")
-  -- K-1 / K-2 (channel DRAFT 3, step 1): the proof names this session's binding and covers
-  -- the `authenticate` it arrived with.
-  if let some fault := proofChannelDeclarationsFault proof auth then
+  -- §4.6 step 1 (0.8.3.27): the proof's `channel` names the binding this session runs on and
+  -- its `declarations` is the content hash of the `authenticate` it arrived with.
+  if let some fault := proofChannelDeclarationsFault proof auth (← conn.channel.get) then
     return err 401 "authentication_failed" (some s!"authenticate: {fault}")
   -- §4.6 step 2 — proof of possession: a signature over the proof, by the identity
   -- built from {public_key, key_type}, verifying against public_key. Absent and invalid
@@ -2248,6 +2255,29 @@ def handlerConstraintKeys (peer : Peer) (pattern : String) : IO (List String) :=
   | some (.array xs) => pure (xs.filterMap (fun x => match x with | .text t => some t | _ => none))
   | _ => pure []
 
+/-- §6.5's operation-existence test, as its own step (§5.2's order, 0.8.3.27): does the
+handler at `pattern` implement `op`? The built-ins answer from what their bodies serve
+(`treeHandler`, `capabilityHandler`, `handlersHandler`; `typesHandler` implements none);
+the §7a conformance handlers serve any operation; a domain handler implements its
+operations only if it resolves to a runnable body (§6.1 — the `entityNativeDispatch`
+conditions: an `expression_path` naming a `compute/literal`). -/
+def operationImplemented (peer : Peer) (pattern : String) (op : String) : IO Bool := do
+  match stripLocal peer pattern with
+  | "system/tree" => pure (op == "get" || op == "put")
+  | "system/capability" => pure (["request", "revoke", "configure", "delegate"].contains op)
+  | "system/handler" => pure (op == "register" || op == "unregister")
+  | "system/type" => pure false
+  | "system/validate/echo" | "system/validate/dispatch-outbound" => pure true
+  | _ =>
+    match ← EntityCore.Store.getAt peer.store pattern with
+    | none => pure true   -- nothing bound: the body's own 404 answers it, unchanged
+    | some he => match textField he "expression_path" with
+      | none => pure false
+      | some exprPath =>
+        match ← EntityCore.Store.getAt peer.store (canonPath peer.localPeer exprPath) with
+        | some expr => pure (expr.typ == "compute/literal")
+        | none => pure false
+
 def internalErrorResponse (env : Envelope) : Option Envelope :=
   let requestId := (textField env.root "request_id").getD ""
   some { root := EntityCore.Wire.makeResponse requestId 500 (EntityCore.Wire.errorResult "internal_error"),
@@ -2301,7 +2331,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
     -- refused `503 session_closing` (not admitted; the caller MAY send it elsewhere).
     if ← conn.closing.get then
       return respond (err 503 "session_closing")
-    -- Carried-request §3 / §3a (F110, F114): an EXECUTE whose fields do not type passed
+    -- §5.2's member-types step (0.8.3.27; F110, F114, F126): an EXECUTE whose fields do not type passed
     -- the receive boundary, so its 400 is NAMED (the transport names every response to a
     -- decoded envelope). Structure needs no signature to judge.
     if !EntityCore.Wire.executeFieldsTyped exec then
@@ -2349,7 +2379,7 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- (403 request_expired) → chain/capability (403) → scope → validity/revocation →
         -- … → the `once` step LAST → the handler.
         --
-        -- §4.2a REPLACED (carried-request DRAFT 2+): 0.8.3.26's 401 not_session_author is
+        -- §4.2a (0.8.3.27; §4.7 "Retired (0.8.3.27): not_session_author"): 0.8.3.26's 401 not_session_author is
         -- DELETED. An authored EXECUTE on a session is verified on its own author,
         -- capability, audience and signature, whoever sent it, and runs under its OWN
         -- `capability` only — this peer never resolves authority through the session (no
@@ -2357,12 +2387,15 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- grantee == author refuses a carrier's grant).
         --
         -- STRUCTURE. `once` with no `author` (it has no key, O-7) or no `expires_at`;
-        -- an UNPROTECTED request with no `expires_at`. Unprotected (on `ecs`, the only
-        -- binding here, which is secure): `author` is not the session's peer.
+        -- an UNPROTECTED request with no `expires_at` (§4.2a): a CARRIED request (its
+        -- `author` is not the session's peer), and ANY authored request on a session whose
+        -- binding is not secure (`plain`, ENTITY-CHANNEL-PLAIN.md §4 rule 5) — one of the
+        -- three places the core reads whether a binding is secure (§4.0).
         let authorH := bytesField exec "author"
         let sessionPeer ← conn.remotePeer.get
+        let secure := (← conn.channel.get).secure
         let unprotected := match authorH, sessionPeer with
-          | some a, some rp => !baEq a rp.hash
+          | some a, some rp => !secure || !baEq a rp.hash
           | some _, none => true
           | none, _ => false
         if onceSet && authorH.isNone then
@@ -2453,14 +2486,25 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
               -- permission_denied, never 501.
               match ← validateOwnGrant peer pattern with
               | .error code => pure (err 403 code)
-              -- THE `once` STEP, LAST before the handler (§4.2b item 2, F110): this peer
-              -- does not offer `once` (it declares no `once_max_ms`), so it refuses it —
-              -- never executing it as if the field were absent — and only after every
-              -- refusal that could stop the handler (a 501 only after check_permission).
               -- §6.3 needs the OWNING handler's pattern and the caller's
               -- capability; both were just computed here, so they are CARRIED
               -- rather than recomputed (0.8.2.23). The granter frame too (rev 14 §5).
-              | .ok ownGrant => if onceSet then pure (err 501 "once_unsupported") else match stripLocal peer pattern with
+              | .ok ownGrant => do
+              -- OPERATION-EXISTENCE, the last refusal §6.5 makes before the handler runs
+              -- (§5.2's order, 0.8.3.27): a handler registered here that does not
+              -- implement the named operation — a handler with no runnable body included —
+              -- is `501 unsupported_operation`, and it comes BEFORE the `once` step, so a
+              -- `once` request naming an unimplemented operation is answered as one and is
+              -- never recorded (§4.2b item 3). It used to be tested inside each handler,
+              -- AFTER the `once` step, so such a request was `501 once_unsupported`.
+              let op := (textField exec "operation").getD ""
+              if !(← operationImplemented peer pattern op) then
+                pure (err 501 "unsupported_operation" (some s!"{stripLocal peer pattern}: {op}"))
+              -- THE `once` STEP, last before the handler's body (§4.2b item 3): this peer
+              -- does not offer `once` (it declares no `once_max_ms`), so it refuses it
+              -- `501 once_unsupported` — never executing it as if the field were absent
+              -- (item 2) — and, offering nothing, it records nothing.
+              else if onceSet then pure (err 501 "once_unsupported") else match stripLocal peer pattern with
                | "system/tree" =>
                  treeHandler peer { exec, callerCap, pattern := stripLocal peer pattern, included := env.included,
                                     granterPeer := some granterPeer }

@@ -132,6 +132,34 @@ RUN chmod +x /usr/local/bin/koji-fetch.sh \
     && rm -rf /tmp/rpms \
     && dnf clean all
 
+# ── tls 2.4.3 + the F104 LOCAL PATCH (the exporter's Hash("") context) ───────
+# Stock `tls` 2.4.3 computes the RFC 9266 exporter with an EMPTY Derive-Secret
+# context where RFC 8446 §7.5 requires Hash(""), so a haskell peer's tls13 binding
+# value disagrees with every conforming stack (F104; docs/agents/memory/
+# WIRE-AND-CODEC.md). The operator's decision (2026-10-16): carry the one-argument
+# fix in the main-line build. The peer's cabal.project lists the patched tree below
+# as a LOCAL package, so `tls` is never resolved from Hackage and cannot silently
+# fall back to the stock one: without this directory the project does not build.
+#
+# The tarball is the Hackage release, verified against the sha256 recorded when the
+# closure was first frozen (the same bytes the cabal store held), and kept beside
+# the patched tree so a test plant can rebuild against STOCK tls offline. The index
+# carries no revision of tls-2.4.3, so the tarball's own tls.cabal is the one the
+# freeze was resolved against and the freeze stays exact.
+ARG TLS_VERSION=2.4.3
+ARG TLS_SHA256="a2dd0f85131af99d2b7def0c7128699092dc04fe67926ffb8fc52c62c1a9c551"
+COPY containers/ghc-toolchain/patches/tls-2.4.3-f104-exporter-hash-empty.patch /opt/vendor/
+RUN set -eux; \
+    cd /opt/vendor; \
+    curl -fsSLo "tls-${TLS_VERSION}.tar.gz" "https://hackage.haskell.org/package/tls-${TLS_VERSION}/tls-${TLS_VERSION}.tar.gz"; \
+    echo "${TLS_SHA256}  tls-${TLS_VERSION}.tar.gz" | sha256sum -c -; \
+    mkdir "tls-${TLS_VERSION}-f104"; \
+    tar -xzf "tls-${TLS_VERSION}.tar.gz" --strip-components=1 -C "tls-${TLS_VERSION}-f104"; \
+    cd "tls-${TLS_VERSION}-f104"; \
+    git apply -p1 --verbose /opt/vendor/tls-2.4.3-f104-exporter-hash-empty.patch; \
+    grep -q 'deriveSecret h secret label \$ TranscriptHash (hash h "")' Network/TLS/Context.hs; \
+    ! grep -q 'deriveSecret h secret label \$ TranscriptHash ""' Network/TLS/Context.hs
+
 # ── Vendored Hackage closure, DERIVED FROM THE PEER'S OWN LOCKFILE ────────────
 # The header above says "the one-time Hackage/cabal dependency resolve ... needs
 # network at BUILD time". It described an intention: no such step existed, and
