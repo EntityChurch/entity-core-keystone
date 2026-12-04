@@ -66,7 +66,7 @@ codec floor, and boot with `--seed` → `LISTENING`.)
 
 ```
 ./run-s2.sh                 # codec corpus 71/71 + crypto accept-path + uint64 boundary
-./run-s3.sh                 # foundation self-test 23/23 + the §1.4 PD-2 gate test 58/58 + loopback smoke 6/6
+./run-s3.sh                 # foundation self-test 23/23 + the §1.4 PD-2 gate test 62/62 + loopback smoke 6/6
 ./run-s3.sh pd2             # §1.4's PD-2 outbound sub-dispatch gate alone (wire-invisible rule)
 ./run-s4.sh                 # validate-peer --profile core (778 · 0F @ check set 7aa6f3de…)
 # origination-core (§6.11 reentry vs the Go `entity-peer` reference) now runs INSIDE run-s4.sh:

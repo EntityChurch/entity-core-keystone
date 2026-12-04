@@ -96,7 +96,7 @@ podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   protocol-generator/forth/run-s2.sh
 
 # S3 — peer machinery: foundation self-test 23/23 + the §1.4 PD-2 outbound-sub-dispatch gate
-#      test 58/58 (`make pd2`, the only thing that measures a wire-invisible rule) + the two-peer
+#      test 62/62 (`make pd2`, the only thing that measures a wire-invisible rule) + the two-peer
 #      loopback smoke 6/6
 podman run $PODMAN_RUN_CAPS --rm --network=none -v "$PWD":/work:Z -w /work \
   entity-core-keystone/forth-toolchain:latest \

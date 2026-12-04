@@ -16,8 +16,8 @@
 `./run-s3.sh selftest`, `./run-s3.sh smoke`.
 
 > **Current (2026-10-25), superseding the counts above:** `make s3` is now selftest **23/23** +
-> the §1.4 PD-2 gate test **58/58** (`test/pd2.fs`, `./run-s3.sh pd2`; exits non-zero on a
-> failing case and on fewer than 58 cases) + smoke **6/6**; S2's corpus is **71/71**. The PD-2
+> the §1.4 PD-2 gate test **62/62** (`test/pd2.fs`, `./run-s3.sh pd2`; exits non-zero on a
+> failing case and on fewer than 62 cases) + smoke **6/6**; S2's corpus is **71/71**. The PD-2
 > test is the only measurement of a wire-invisible rule, and each of its gate dimensions,
 > relaxation clauses, the quorum and chain-root guards, the own-identity bundle member and the
 > floor itself was confirmed by planting the defect and watching the named case go red.

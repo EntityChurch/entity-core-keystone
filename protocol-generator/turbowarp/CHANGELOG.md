@@ -17,6 +17,17 @@ Versions track peer maturity, not the spec (spec surface: entity-core v0.8.0 / V
   for the same input; the block path now does too. A 58th PD-2 case (`params` with no `target`)
   was red before the fix and is green after it; the floor is 58. The census does not reach this
   path, and its numbers did not move.
+- **The R7 root check was only half measured — four third-party-mint cases added, floor 58 →
+  62.** Planting, in the inherited `verifyCapabilityChain`, a foreign-frame root check that
+  refuses only a LOCAL granter (instead of requiring the TARGET) left all 58 cases green: every
+  fixture was target-, self- or quorum-minted, and the self-minted C4 row catches only the
+  cruder "accept any foreign root" plant. New: a credential minted by a third peer, granted to
+  us, no `peers` scope — it verifies in its minter's frame and relaxes D4 for its minter
+  (antecedents), and is refused in the target's frame and relaxes nothing for the target, `403`
+  with no outbound call (rules). Under both plants the rule rows turn red and the antecedents
+  stay green. The relaxation-scope plants (the credential's own `peers` ignored, either side of
+  the gate) were already caught by the C16 D4 row and the wrong-`peers` end-to-end row. Tests
+  only; the inherited engine source was restored byte-for-byte and `dist` rebuilt from it.
 - **Kept, decided:** the sweep's `EC_DEBUG_OPEN_GRANTS` hunk (default on). The measured
   configuration stays byte-identical and `ec-peer-node.js` already carries the same switch, so
   dropping it would make the two harnesses differ for no gain.

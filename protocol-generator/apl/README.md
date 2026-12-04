@@ -104,7 +104,7 @@ artifact is the native-function C++ shim, built against apl's **retained source-
 ```
 make shim          # build libentitycore_codec (CMake) + compile src/ext/ec_native.cc -> ec_native.so
 make test          # S2 codec gate: pinned corpus 71/71 + unit suite (ALL PASS)
-make s3            # S3 peer gate: offline self-test 97/97 (floor 97) + two-peer loopback smoke 5/5
+make s3            # S3 peer gate: offline self-test 101/101 (floor 101) + two-peer loopback smoke 5/5
 make dist          # source tarball -> dist/entity-core-protocol-apl-0.1.0-pre.tar.gz
 ```
 

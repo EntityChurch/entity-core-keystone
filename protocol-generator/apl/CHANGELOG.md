@@ -67,6 +67,19 @@ run of this peer on GNU APL 2.0 (the toolchain image was forced off 1.9 when GNU
   value row and both D2 bypass rows; and dropping a test function trips the check-count floor.
 - `Makefile`'s default `APL_ROOT` now names `/opt/apl-2.0` (the image's `ENV` already did).
 
+### The R7 root-granter comparison was unmeasured — a third-party-mint case added (2026-10-25)
+
+Neutering the root-granter == target comparison in `VerifyChainRootedAt`'s foreign frame
+(`rootOk` forced true whenever the root frame is not local) reddened **nothing**: every
+fixture was target-, self- or quorum-minted, so no row ever presented a chain minted by a
+third peer. Added to `TestTargetMintedRelaxation`: a credential minted by C, granted to us,
+no `peers` scope — antecedents (it verifies rooted at C, and relaxes Dimension 4 for target
+C) and rules (rooted at target B it is refused, and presented for B it relaxes nothing).
+Under the plant the two rule rows turn red and both antecedents stay green. Self-test floor
+97 → 101; `SELFTEST: PASS (101/101)`. The relaxation-scope plant (ignore the credential's own
+present `peers`) was already caught — helper-side by the EXPLICIT-scope row, gate-side by
+the D4 BYPASS row. Tests only; no peer behaviour changed.
+
 ## [0.1.0-pre] — 2026-07-12
 
 First pre-release. **Tracks ENTITY-CORE-PROTOCOL v0.8.0 (V8)** (core wire byte-unchanged

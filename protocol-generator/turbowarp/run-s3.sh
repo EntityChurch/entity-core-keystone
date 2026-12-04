@@ -40,7 +40,7 @@ REPO_ROOT="$(cd "$PEER/../.." && pwd)"
 
 # The floor is the case count `src/test/pd2.test.mjs` reports when every case is present.
 # Raise it when cases are added; a DROP is the signal it exists for.
-PD2_FLOOR="${PD2_FLOOR:-58}"
+PD2_FLOOR="${PD2_FLOOR:-62}"
 
 echo "=============================================================="
 echo " S3 peer-machinery gate — entity-core-protocol-turbowarp"

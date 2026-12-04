@@ -482,6 +482,19 @@ nPass←0 ⋄ nFail←0
  fake←MintCred(b)(a)('system/validate/echo')('system/handler/system/validate/echo')('echo')(cid)
  r←CapTargetMintedRelaxation aid bid fake((fake)(IdPeerEntity a)(IdPeerEntity b)(b IdSign fake))
  'R9: an EXPLICIT peers scope is the relaxation, not the target'Check(1⊃r)∧(CapMatchesIdScope cid(2⊃r))∧(~CapMatchesIdScope bid(2⊃r))
+ ⍝ R7 — A THIRD-PARTY MINT. Every fixture above is target-, self- or quorum-minted, so
+ ⍝ neutering the root-granter == target comparison in VerifyChainRootedAt's FOREIGN frame
+ ⍝ reddened NOTHING. A credential minted by C (neither local nor target), granted to us, with
+ ⍝ NO `peers` scope, must relax nothing for target B. The antecedent is the SAME credential
+ ⍝ rooted at its real minter: it verifies and relaxes, so the refusal is the root check
+ ⍝ deciding and not "refuses everything". Plant: make `rootOk←rootPeer≡PeerIdOfPubkey pk`
+ ⍝ true whenever rootPeer≢local — the two rule rows turn red, the antecedents stay green.
+ fake←MintCred(c)(a)('system/validate/echo')('system/handler/system/validate/echo')('echo')('')
+ inc←(fake)(IdPeerEntity a)(IdPeerEntity c)(c IdSign fake)
+ 'R7 third-party ANTECEDENT: a C-minted chain verifies when rooted at C'Check CV_ALLOW=1⊃VerifyChainRootedAt aid cid fake inc
+ 'R7 third-party ANTECEDENT: ... and relaxes Dimension 4 for target C'Check 1⊃CapTargetMintedRelaxation aid cid fake inc
+ 'R7 third-party: the SAME C-minted chain rooted at target B is refused'Check CV_AUTHZ_DENY=1⊃VerifyChainRootedAt aid bid fake inc
+ 'R7 third-party: ... and presented for target B it relaxes NOTHING'Check~1⊃CapTargetMintedRelaxation aid bid fake inc
 ∇
 
 ⍝ R14 — the scaffold handler's own grant is NARROW, and every other handler's is EMPTY.
@@ -624,7 +637,7 @@ nPass←0 ⋄ nFail←0
  ⍝ DROPPED test function leaves the marker printed and stops measuring its rule. The floor is
  ⍝ the `swift` mechanism (SWIFT_TEST_FLOOR 69 → 76) in the one place this peer can assert it.
  ⍝ Raise it with the count when tests are added; it must never be lowered to make a run green.
- floor←97
+ floor←101
  →((nPass+nFail)≥floor)/counted
  ⎕←'SELFTEST: FAIL — check count ',(⍕nPass+nFail),' is BELOW the floor ',⍕floor
  →0

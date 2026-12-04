@@ -16,7 +16,8 @@
 \   R5  the own-grant fail-closed branch, driven by UNBINDING the grant
 \   R6  the credential resolves out of the merged bundle; dropping its signature breaks it;
 \       and bundle-build itself supplies OUR identity (C20), driven with an empty `included`
-\   R7  both arms of the parameterized root (refusal AND acceptance)
+\   R7  both arms of the parameterized root (refusal AND acceptance), and a THIRD-PARTY mint
+\       (verifies rooted at its minter C; rooted at / presented for target B it is refused)
 \   R8  three cases: quorum verifies locally · refused in the target frame · single-sig relaxes
 \   R9  the relaxation, with a clause-1 fixture that is SELF-minted (a foreign one proves it),
 \       and clause 3 (revocation): bound -> refused, unbound -> relaxes again
@@ -125,6 +126,7 @@ create tb2 256 allot
 2variable credElse  2variable credElse-sig   \ minted by B for SOMEONE ELSE
 2variable credSelf  2variable credSelf-sig   \ SELF-minted by A for A (clause 1's fixture)
 2variable credBadSig                          \ credB's hash signed by C — does not verify
+2variable credThird 2variable credThird-sig  \ minted by C (a THIRD peer) for A, no `peers`
 2variable msTok     2variable msSigA  2variable msSigB   \ a K-of-2 quorum root
 
 : t-setup ( -- )
@@ -160,6 +162,8 @@ create tb2 256 allot
   credSelf 2@ drop ent-hash id-sign store-dup credSelf-sig 2!
   sdC 32 id-init
   credB 2@ drop ent-hash id-sign store-dup credBadSig 2!
+  hashA @ hashA-len @  STAR STAR STAR 0 0 g4  tok-of  store-dup credThird 2!
+  credThird 2@ drop ent-hash id-sign store-dup credThird-sig 2!
   sdA 32 id-init ;
 
 \ ms-granter ( -- a u )  a §3.6 multi-granter map {signers:[A,B], threshold:2}.
@@ -347,6 +351,26 @@ create tb2 256 allot
     VERDICT-ALLOW <>
     s" R7: that same target-minted root is refused in the LOCAL frame (verify-chain intact)" check ;
 
+\ ══ R7 — a THIRD-PARTY mint ══
+\ Every fixture above is target-, self- or quorum-minted, so neutering the root-granter == root
+\ peer comparison in verify-root-ok's FOREIGN frame (`pa pu ra ru span-eq` made true whenever
+\ ra/ru is not local) reddened NOTHING. credThird is minted by C — neither local nor target —
+\ for us, with no `peers` scope. The antecedents root the SAME credential at its real minter: it
+\ verifies and relaxes, so the refusal for target B is the root check deciding, not "refuses
+\ everything". Under that plant the two rule rows turn red and both antecedents stay green.
+: t-third-party ( -- )
+  credThird credThird-sig set1
+  credThird 2@ drop incB-addr incB-len incB-n id-peerid pidC 2@ verify-chain-rooted-at
+    VERDICT-ALLOW =
+    s" R7 third-party ANTECEDENT: a C-minted chain verifies when rooted at C" check
+  credThird 2@ drop incB-addr incB-len incB-n id-peerid pidC 2@ target-minted-relaxation nip
+    s" R7 third-party ANTECEDENT: ... and relaxes Dimension 4 for target C" check
+  credThird 2@ drop incB-addr incB-len incB-n id-peerid pidB 2@ verify-chain-rooted-at
+    VERDICT-ALLOW <>
+    s" R7 third-party ⭐: the SAME C-minted chain rooted at target B is refused" check
+  credThird credThird-sig relax-of nip 0=
+    s" R7 third-party ⭐: ... and presented for target B it relaxes NOTHING" check ;
+
 \ ══ R6 — the merged bundle ══
 : t-bundle ( -- )
   credB credB-sig set1
@@ -502,14 +526,14 @@ create rvhex 160 allot
 \ pass == total and exits 0 — the shape recorded on smalltalk, whose make targets each printed
 \ their own verdict while nothing read it. `swift` took the floor route and `prolog` the
 \ exit-code route; this takes both, because there is no wire-observable surface to fall back on.
-58 constant PD2-FLOOR
+62 constant PD2-FLOOR
 
 : run-pd2 ( -- )
   0 pass ! 0 total !
   t-install
   t-setup  mint-fixtures  mint-quorum
   t-peer-relative  t-carriers  t-arms  t-target-peer
-  t-quorum  t-bundle  t-relaxation  t-gate  t-ambient-exec  t-handler
+  t-quorum  t-third-party  t-bundle  t-relaxation  t-gate  t-ambient-exec  t-handler
   cr ." PD2 " pass @ 0 .r ." /" total @ 0 .r cr
   total @ PD2-FLOOR < if
     ." PD2 FLOOR NOT MET: expected at least " PD2-FLOOR 0 .r ."  cases, ran " total @ 0 .r cr

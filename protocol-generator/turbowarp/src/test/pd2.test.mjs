@@ -394,6 +394,26 @@ check('(e) the DEFAULT argument still means "rooted at local" (no existing call 
   const b = new Envelope(anyEntity(), [selfCred.token.entity, local.peerEntity, selfCred.signature]);
   return eq(ChainVerifier.verifyCapabilityChain(selfCred.token, b, local.peerId, NOW), true, "default root frame");
 });
+// (f) A THIRD-PARTY MINT. Every fixture above is target-, self- or quorum-minted, so a
+// foreign-frame root check that merely refuses a LOCAL granter (rather than requiring the
+// TARGET) left all 58 cases green — the self-minted C4 row below catches "accept any
+// foreign root" but not that shape. A credential minted by `other` (neither local nor
+// target), granted to us, no `peers` scope: the antecedent roots it at its real minter and
+// it verifies, so the refusal in the target's frame is the root check deciding.
+const thirdCred = mintRoot(other, local.identityHash);
+const thirdBundle = new Envelope(anyEntity(), [
+  thirdCred.token.entity,
+  other.peerEntity,
+  local.peerEntity,
+  target.peerEntity,
+  thirdCred.signature,
+]);
+check("(f) antecedent — a THIRD-PARTY-minted root verifies in its minter's own frame", () =>
+  eq(ChainVerifier.verifyCapabilityChain(thirdCred.token, thirdBundle, local.peerId, NOW, other.peerId), true,
+    "minter-frame third-party"));
+check("(f) the SAME third-party-minted root is REFUSED in the TARGET's frame  [R7: root granter must BE the target]", () =>
+  eq(ChainVerifier.verifyCapabilityChain(thirdCred.token, thirdBundle, local.peerId, NOW, target.peerId), false,
+    "target-frame third-party"));
 
 // ====================================================================================
 // R10 — the four-dimension gate, ONE BYPASS ROW PER DIMENSION
@@ -597,6 +617,34 @@ async function runHandlerCases() {
     const r = await handler.handle(ctx);
     if (statusOf(r) !== 403) return "expected 403, got " + statusOf(r) + " " + codeOf(r);
     return eq(codeOf(r), "capability_denied", "code");
+  });
+
+  // ---- R7 — a THIRD-PARTY mint relaxes nothing for the target -------------------------
+  // The C4 row above catches a foreign frame that accepts ANY root, because a self-minted
+  // root is not the target either. It does not catch a check that refuses only a LOCAL
+  // granter: that plant left every case green. The input that does is a credential minted
+  // by a third peer. Antecedent first, through the SAME handler: with the connection's
+  // remote = the minter, the credential relaxes D4 and the request is allowed — so the
+  // 403 for target B is the root check deciding, not "refuses everything".
+  await checkAsync("R7 antecedent — a THIRD-PARTY-minted credential relaxes D4 for its OWN minter -> 200", async () => {
+    const { token, signature } = mintRoot(other, local.identityHash);
+    const { ctx } = makeCtx({
+      remotePeerId: other.peerId,
+      triple: pluralTriple(token.entity, [other.peerEntity], [signature]),
+    });
+    const r = await handler.handle(ctx);
+    return eq(statusOf(r), 200, "status (" + codeOf(r) + ")");
+  });
+  await checkAsync("R7 — the SAME third-party-minted credential presented for target B relaxes NOTHING -> 403", async () => {
+    const { token, signature } = mintRoot(other, local.identityHash);
+    const { ctx, outbound } = makeCtx({
+      remotePeerId: target.peerId,
+      triple: pluralTriple(token.entity, [other.peerEntity], [signature]),
+    });
+    const r = await handler.handle(ctx);
+    if (statusOf(r) !== 403) return "expected 403, got " + statusOf(r) + " " + codeOf(r);
+    if (codeOf(r) !== "capability_denied") return "expected capability_denied, got " + codeOf(r);
+    return eq(outbound.calls.length, 0, "outbound calls on refusal");
   });
 
   // ---- R9 clause 4 — the leaf grantee must be THIS peer -------------------------------
