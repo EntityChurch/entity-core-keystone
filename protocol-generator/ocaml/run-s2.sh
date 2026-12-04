@@ -102,7 +102,17 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #  1026 = 1023 + 3 (2026-10-06, S-7 grow-only under concurrency; test/m1_s7.ml S7e):
 #         Store.bind_if_absent -- binds an empty path, false on a bound one, first binding
 #         survives. revoke writes its marker through it (one lock; go b0554cae).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1026}"
+#  1090 = 1026 + 64 (2026-10-07, post-0.8.3.25 rev 4; test/m1_rev4.ml): B 16 (case (b)
+#         carried as the target; the rev 3 fallback removed), W/G/N 23 (withdrawal,
+#         grow-only withdrawals/, the count), Q 12 (per-revoker quota incl. a race),
+#         C 13 (S-13: an undeclared constraint key skips the entry). S7d re-pointed.
+#  1100 = 1090 + 10 (2026-10-07; test/m1_rev4.ml X): two defects found in go, both
+#         present here. X1-X3 system/handler unregister refuses a pattern under the
+#         grow-only revocations/ or withdrawals/ (403 permission_denied, entry intact);
+#         M6a-c the landed section 5.5 M6 "local peer in signers AND signed" on the
+#         NORMAL path (a 2-of-3 root signed only by the other two is denied). Red first:
+#         "selftest: 7 of 1100 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1100}"
 
 core() {
   local out

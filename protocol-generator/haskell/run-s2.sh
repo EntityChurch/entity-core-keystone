@@ -110,7 +110,18 @@ run() {
 #   557 = 2026-10-06, post-0.8.3.25 rev 3 S-13 (delegation_caveats fail closed: an
 #         unknown, ill-typed or non-map caveat denies, on every link), +10
 #         RestrictionFailClosedSpec examples (5 antecedents, 5 deny rows).
-FLOOR="${HS_TEST_FLOOR:-557}"
+#   579 = 2026-10-07, post-0.8.3.25 rev 4 (S-7 case (b) carried as the target,
+#         multi-granter withdrawals and the unwithdrawn count, M6 local-signed, the
+#         per-revoker quota, grow-only withdrawals; S-13 undeclared constraint keys
+#         skip the entry), +22 RevocationRev4Spec examples (16 red first, 6 guards);
+#         re-pointed, not added: RevocationEveryLinkSpec's granterMayRevoke table ->
+#         caseBRevoke and its dispatch row (the granter presents the target);
+#         ConstraintAttenuationSpec's mint caller gains a dispatch-only entry.
+#   581 = 2026-10-07, + RevocationRev4Spec (8): system/handler unregister naming a
+#         pattern under system/capability/{revocations,withdrawals}/ is 403
+#         permission_denied and the marker / withdrawal survives (both red first:
+#         unregister answered 200, unbound the marker, the revoked chain served 200).
+FLOOR="${HS_TEST_FLOOR:-581}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

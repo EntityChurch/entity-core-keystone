@@ -13,6 +13,7 @@ package peer
 
 import (
 	"crypto/rand"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,11 @@ type Peer struct {
 	conformance bool // --validate: §7a system/validate/* handlers
 
 	handlers map[string]handler // pattern -> handler instance
+
+	// S-7 rev 4 per-revoker quota: case-(b) markers + withdrawals written, by author
+	// hex. caseBMu also makes check-quota-then-bind one step (see capability revoke).
+	caseBMu    sync.Mutex
+	caseBCount map[string]int
 }
 
 // Identity returns the peer's identity.
@@ -90,6 +96,9 @@ type dispatchCtx struct {
 	included  Included
 	callerCap Entity
 	hasCap    bool
+	// caseB: verify_request decided this revoke by S-7 rev 4's case-(b) predicate
+	// (its capability IS its target); no caller capability was checked.
+	caseB bool
 
 	// ownGrant is the handler's OWN grant as dispatch VALIDATED it (§6.8, R-d). A
 	// handler reads it from here rather than re-resolving the store, so the grant it
@@ -383,6 +392,31 @@ func (p *Peer) resolveHandler(path string) (pattern string, ok bool) {
 	return "", false
 }
 
+// declaredConstraintKeys is the target handler's `constraint_keys` (S-13 rev 4): read
+// from its stored system/handler entity, where register carries it from the manifest.
+// A built-in (in-process) handler declares none, whatever its stored entity says.
+// Absent, ill-typed or non-text entries declare nothing.
+func (p *Peer) declaredConstraintKeys(pattern string) []string {
+	if _, builtin := p.handlers[p.stripLocal(pattern)]; builtin {
+		return nil
+	}
+	he, ok := p.store.GetAt(pattern)
+	if !ok {
+		return nil
+	}
+	v, ok := he.Field("constraint_keys")
+	if !ok || v.Kind != cbor.KindArray {
+		return nil
+	}
+	var out []string
+	for _, e := range v.Array {
+		if e.Kind == cbor.KindText {
+			out = append(out, e.Text)
+		}
+	}
+	return out
+}
+
 // stripLocal strips the /{local}/ prefix from a resolved pattern.
 func (p *Peer) stripLocal(pattern string) string {
 	prefix := "/" + p.localPeer + "/"
@@ -528,7 +562,16 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(401, "authentication_failed", "")
 	}
 
-	switch verifyRequest(p.localPeer, p.store, env) {
+	// S-7 rev 4: a revoke carrying its own target as `capability` is case (b) — the
+	// chain step asks granterMayRevoke instead of the ordinary verification, and no
+	// check_permission follows (case (b) needs no capability). The handler is
+	// resolved here only to recognise it; its 404 still answers below, after the
+	// verdict, as before.
+	caseB := false
+	if pat, ok := p.resolveHandler(addrPath); ok {
+		caseB = isCaseBRevoke(exec, p.stripLocal(pat))
+	}
+	switch verifyRequest(p.localPeer, p.store, env, caseB) {
 	case VerdictAuthnFail:
 		return errOutcome(401, "authentication_failed", "")
 	case VerdictAuthzDeny:
@@ -555,19 +598,23 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 		return errOutcome(404, "handler_not_found", path)
 	}
 	capH, _ := exec.Bytes("capability")
-	callerCap, capOK := env.Included.Get(capH)
-	if !capOK {
-		return errOutcome(403, "capability_denied", "")
-	}
-	resolve := capResolve(env.Included, p.store)
-	granterPeer := resolveGranterPeerID(resolve, callerCap)
-	if granterPeer == "" {
-		granterPeer = p.localPeer
-	}
-	if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern) &&
-		!(p.stripLocal(pattern) == "system/capability" && operation == "revoke" &&
-			granterMayRevoke(p.localPeer, p.store, exec, env.Included)) {
-		return errOutcome(403, "capability_denied", "")
+	var callerCap Entity
+	if !caseB {
+		var capOK bool
+		callerCap, capOK = env.Included.Get(capH)
+		if !capOK {
+			return errOutcome(403, "capability_denied", "")
+		}
+		resolve := capResolve(env.Included, p.store)
+		granterPeer := resolveGranterPeerID(resolve, callerCap)
+		if granterPeer == "" {
+			granterPeer = p.localPeer
+		}
+		// S-7 rev 4: the rev-3 fallback ("check_permission denied → try case (b)") is
+		// gone; a revoke carrying a capability that is not its target is case (a) only.
+		if !checkPermission(p.localPeer, granterPeer, exec, callerCap, pattern, p.declaredConstraintKeys(pattern)) {
+			return errOutcome(403, "capability_denied", "")
+		}
 	}
 	// §6.5 (0.8.3.13): the handler grant is validated AFTER check_permission — so a
 	// caller check_permission refuses sees one answer whatever the grant's state —
@@ -582,7 +629,7 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	if inst, ok := p.handlers[stripped]; ok {
 		return inst.handleOp(operation, &dispatchCtx{
 			exec: exec, conn: c, included: env.Included,
-			callerCap: callerCap, hasCap: true,
+			callerCap: callerCap, hasCap: !caseB, caseB: caseB,
 			pattern: pattern, ownGrant: ownGrant,
 		})
 	}

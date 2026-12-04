@@ -103,7 +103,25 @@
 #         b0554cae): Store.bindIfAbsent binds an empty path, reports false on a bound one, and
 #         the first binding survives; revoke writes its marker through it (one modifyGet).
 #         PROOF_FLOOR 44 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1056}"
+#   1108 = + 52, post-0.8.3.25 REVISION 4 on S-7 and S-13 (2026-10-07, `r4Cases`): R4b 14
+#         (case (b) carried as the target: granter / upstream granter / grantee refused /
+#         expired target / revoked chain / rev 3 fallback gone / case (a) / unsigned link /
+#         foreign root, a link under a group root, + marker rows) · R4w 10 (multi-granter withdrawal, non-signer,
+#         unsigned signer, constituent not a granter below the root) · R4n 6 (unwithdrawn
+#         count) · R4q 8 (per-revoker quota 1024 incl. 10 concurrent at 1020) · R4g 4 ·
+#         R4c 10 (S-13 constraints: skip the entry). Red first: 1079 · 29 fail against
+#         the rev 3 tree. Re-pointed, not counted: CA's dispatch antecedent gains a plain
+#         sibling entry (echo declares no constraint key). PROOF_FLOOR 44 unchanged.
+#   1135 = + 27, the rev 4 follow-up (2026-10-07, `r4fCases`, ported from go/haskell): R4m 10
+#         (landed §5.5 M6 "in signers AND has signed": pure row, resolve layer, case (a) and
+#         case (b) over dispatch, and a WITHDRAWN local signature still "has signed") · R4u 8
+#         (handlers/unregister cannot unbind revocations/ or withdrawals/: 403 permission_denied,
+#         entry still bound, l2 still revoked, + an ordinary unregister control) · R4a 9 (case (b)
+#         is by signature + linkage + root only: a widening link and a past-no_delegation link
+#         are revocable by their granters; unsigned / mis-linked still 403; 67 links still 400).
+#         Red first: 1120 · 15 fail of 1135. PROOF_FLOOR 44 unchanged (the M6 conjunct sits
+#         before the membership one, so `multiSigRootOk_quorum` is untouched).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1135}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

@@ -145,15 +145,19 @@ let s7c ~check =
     (put (Capability.revocation_marker_path ~local_peer:lp c.l2.Model.hash) = (403, "permission_denied"));
   check "S7c the marker is unchanged after the refused put" (Store.hash_at c.p.Peer.store ~path = before)
 
-(* ── S7d -- S-7 (b): a granter at or above the target may revoke it ─────────── *)
+(* ── S7d -- S-7 (b): a granter at or above the target may revoke it ───────────
+   Re-pointed 2026-10-07 (rev 4, count unchanged): rev 3's [granter_may_revoke] is
+   replaced by [case_b_decide], the predicate verify_request runs when the revoke's
+   `capability` IS the target; the six rows keep their verdicts (marker or deny). *)
 let s7d ~check =
   let c = new_chain () in
   let lp = c.p.Peer.local_peer in
   List.iter
     (fun (by, by_n, (token : Model.entity), tok_n, want, why) ->
       rowb ~check
-        (Printf.sprintf "S7d granter_may_revoke(%s, %s): %s" by_n tok_n why)
-        (Capability.granter_may_revoke ~local_peer:lp ~store:c.p.Peer.store (revoke_exec by token.Model.hash) c.inc)
+        (Printf.sprintf "S7d case_b_decide(%s, %s): %s" by_n tok_n why)
+        (Capability.case_b_decide ~local_peer:lp ~store:c.p.Peer.store (revoke_exec by token.Model.hash) c.inc
+         = Capability.Case_b_marker)
         want)
     [ (c.x, "X", c.l1, "l1", true, "X granted l1");
       (c.x, "X", c.l2, "l2", true, "X granted a link above l2");

@@ -375,6 +375,18 @@ public enum Capability {
                 && extrasWellTyped
         }
 
+        /// Post-0.8.3.25 rev 4 S-13: `constraints` is a restriction-bearing container, so
+        /// every key in it restricts, and an entry carrying a key the TARGET handler does
+        /// not declare (its `constraint_keys`) is unreadable FOR THAT HANDLER — skipped, as
+        /// an entry failing `wellFormed` is skipped; it takes nothing from its siblings. A
+        /// non-text key is never declared. Built-in handlers declare none.
+        public func constraintKeysDeclared(by declared: Set<String>) -> Bool {
+            for (k, _) in constraints {
+                guard case .text(let key) = k, declared.contains(key) else { return false }
+            }
+            return true
+        }
+
         public static func from(_ v: CBORValue) -> GrantEntry {
             // A present `null` is read as absent (§5.5a's `or {}`; cohort rule 2026-10-02).
             let absentIfNull: (CBORValue?) -> CBORValue? = { if case .null? = $0 { return nil }; return $0 }
@@ -416,10 +428,13 @@ public enum Capability {
     public static func checkPermission(
         operation: String, handlerPattern: String, targetPeer: String,
         resourceTarget: ResourceTarget?, grants: [GrantEntry],
-        localPeerID: String, granterFrame: String
+        localPeerID: String, granterFrame: String, declaredConstraintKeys: Set<String> = []
     ) -> Bool {
         for g in grants {
             if !g.wellFormed { continue }   // ill-typed in any dimension: satisfies nothing
+            // S-13 (rev 4): a `constraints` key the target handler does not declare makes
+            // this entry unreadable for it — skip it and try the next, never deny outright.
+            if !g.constraintKeysDeclared(by: declaredConstraintKeys) { continue }
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
             // §5.2 (0.8.3.21): peers_scope_readable, then is_canonical_peer_id(target),
@@ -600,6 +615,11 @@ public enum Capability {
         let canonicalPath = canonicalize(path, frame: localPeerID)
         for g in grants {
             if !g.wellFormed { continue }   // ill-typed in any dimension: satisfies nothing
+            // S-13 (rev 4): every path check on this peer is made by a BUILT-IN handler
+            // (the tree, the capability handler — there is no entity-native evaluator),
+            // and a built-in declares no constraint keys, so an entry carrying any
+            // constraint key is unreadable here and skipped.
+            if !g.constraintKeysDeclared(by: []) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
             if !matchesScope(canonicalPath, g.resources, frame: localPeerID, kind: .path) { continue }
@@ -758,9 +778,19 @@ public enum Capability {
     /// structure, not on its signatures. Every failure path returns false → the
     /// dispatcher maps it to 403 capability_denied (never a throw, never a hang).
     /// `signerPeerID` derives a resolved signer entity's peer_id (§1.5).
+    ///
+    /// `withdrawn(signer)` (post-0.8.3.25 rev 4 S-7): a constituent that withdrew its
+    /// signature (a binding at `withdrawals/{hex(root)}/{hex(signer)}`) does not count
+    /// toward `threshold`. A revoked constituent key will not count either — S-9, not
+    /// built on this peer yet.
+    ///
+    /// `signatureAndRootOnly` is S-7 case (b)'s predicate on a group root: M3 structure,
+    /// the local peer in `signers` AND among the verifying signers, `threshold` met by
+    /// verifying signatures — no temporal check, no grantee resolution, no withdrawals.
     public static func verifyMultiSigRoot(
         _ cap: Entity, granter mg: MultiSigGranter, included: [HashKey: Entity],
-        localPeerID: String, now: UInt64, resolve: Resolver, signerPeerID: (Entity) -> String?
+        localPeerID: String, now: UInt64, resolve: Resolver, signerPeerID: (Entity) -> String?,
+        withdrawn: ([UInt8]) -> Bool = { _ in false }, signatureAndRootOnly: Bool = false
     ) -> Bool {
         // §3.6 M3 structure — root-only; a real quorum (n ≥ 2); a usable threshold
         // (2 ≤ threshold ≤ n, so neither degenerate-single nor unsatisfiable);
@@ -779,10 +809,12 @@ public enum Capability {
         if !localInSigners { return false }
 
         // Temporal validity + grantee resolution (as for any root).
-        if !temporalFieldsRepresentable(cap) { return false }   // CAP-6a
-        if let nb = cap.data.uintAt("not_before"), now < nb { return false }
-        if let ea = cap.data.uintAt("expires_at"), ea < now { return false }
-        guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return false }
+        if !signatureAndRootOnly {
+            if !temporalFieldsRepresentable(cap) { return false }   // CAP-6a
+            if let nb = cap.data.uintAt("not_before"), now < nb { return false }
+            if let ea = cap.data.uintAt("expires_at"), ea < now { return false }
+            guard let granteeHash = cap.data.bytesAt("grantee"), resolve(granteeHash) != nil else { return false }
+        }
 
         // §5.5 M4 k-of-n: count DISTINCT quorum members that produced a valid
         // signature over the cap's content hash; a duplicate signature from the same
@@ -796,9 +828,64 @@ public enum Capability {
             let signed = sigs.contains { sig in
                 (sig.data.bytesAt("signer")?.elementsEqual(signerHash) ?? false) && verifySignature(sig, by: signerPeer)
             }
-            if signed { validSigners.insert(HashKey(signerHash)) }
+            // S-7 rev 4: one count — a withdrawn signature does not count (case (b)'s
+            // own predicate reads no withdrawals).
+            if signed && (signatureAndRootOnly || !withdrawn(signerHash)) { validSigners.insert(HashKey(signerHash)) }
         }
+        // §5.5 M6 (landed): the local peer is in `signers` AND HAS SIGNED — on every
+        // path, not only case (b). Until 2026-10-07 the normal path checked membership
+        // only, so a root the local peer never signed verified on two other
+        // constituents' signatures. "Has signed" reads the signature, not the count: a
+        // local withdrawal removes the local signature from the threshold count (above),
+        // as for any constituent, and is not an M6 failure by itself (as go).
+        let localSigned = mg.signers.contains { sh in
+            guard let s = resolve(sh), signerPeerID(s) == localPeerID else { return false }
+            return sigs.contains { sig in
+                (sig.data.bytesAt("signer")?.elementsEqual(sh) ?? false) && verifySignature(sig, by: s)
+            }
+        }
+        if !localSigned { return false }
         return UInt64(validSigners.count) >= mg.threshold
+    }
+
+    /// Post-0.8.3.25 rev 4 S-7 case (b): the target's chain verifies to this peer **by
+    /// signature and root only**. Per link: the granter resolves, a signature by that
+    /// granter over the link's hash is in `included` and verifies, and the link's
+    /// granter is its parent's grantee (what makes it one chain). The root: a single
+    /// granter whose peer_id is local, or a K-of-N root passing `verifyMultiSigRoot` in
+    /// its `signatureAndRootOnly` mode. NOT checked, deliberately: expiry / not_before
+    /// (revoking a dead link is harmless), revocation and withdrawals (a marker is never
+    /// overwritten), grantee resolution, attenuation, delegation caveats.
+    public static func verifyChainSignatureAndRoot(
+        _ cap: Entity, included: [HashKey: Entity], localPeerID: String,
+        resolve: Resolver, granterPeerID: (Entity) -> String?
+    ) -> Bool {
+        guard let chain = collectChain(cap, resolve: resolve), let root = chain.last else { return false }
+        if let mg = multiGranter(of: root) {
+            guard verifyMultiSigRoot(root, granter: mg, included: included, localPeerID: localPeerID, now: 0,
+                                     resolve: resolve, signerPeerID: peerIDOf, signatureAndRootOnly: true)
+            else { return false }
+        } else {
+            guard let rootGranter = root.data.bytesAt("granter"), resolve(rootGranter) != nil,
+                  granterPeerID(root) == localPeerID else { return false }
+        }
+        for i in 0..<chain.count {
+            let current = chain[i]
+            if isMultiSig(current) {
+                if i == chain.count - 1 { continue }    // verified above
+                return false                            // multi-sig is root-only (M3)
+            }
+            guard let granterHash = current.data.bytesAt("granter"),
+                  let sig = Wire.findSignature(target: current.contentHash ?? [], in: included),
+                  let granter = resolve(granterHash),
+                  let sigSigner = sig.data.bytesAt("signer"), sigSigner.elementsEqual(granterHash),
+                  verifySignature(sig, by: granter) else { return false }
+            if i < chain.count - 1 {
+                guard let parentGrantee = chain[i + 1].data.bytesAt("grantee"),
+                      parentGrantee.elementsEqual(granterHash) else { return false }
+            }
+        }
+        return true
     }
 
     // MARK: §5.5 chain walk
@@ -866,7 +953,8 @@ public enum Capability {
     /// meaning in a foreign frame even on its own terms.
     public static func verifyChain(
         _ cap: Entity, included: [HashKey: Entity], localPeerID: String, now: UInt64,
-        resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil
+        resolve: Resolver, granterPeerID: (Entity) -> String?, rootPeerID: String? = nil,
+        withdrawn: ([UInt8]) -> Bool = { _ in false }
     ) -> Verdict {
         let rootPeer = rootPeerID ?? localPeerID
         guard let chain = collectChain(cap, resolve: resolve) else { return .authzDeny(code: "capability_denied") }
@@ -881,7 +969,7 @@ public enum Capability {
             guard rootPeer == localPeerID,
                   verifyMultiSigRoot(root, granter: mg, included: included,
                                      localPeerID: localPeerID, now: now, resolve: resolve,
-                                     signerPeerID: peerIDOf) else {
+                                     signerPeerID: peerIDOf, withdrawn: withdrawn) else {
                 return .authzDeny(code: "capability_denied")
             }
         } else {

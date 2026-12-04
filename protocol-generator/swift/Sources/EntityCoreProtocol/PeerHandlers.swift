@@ -418,10 +418,11 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
             }
             // S-7: the revocation set is grow-only and written only by `revoke`, so a tree
-            // put there — bind, overwrite or delete — is refused for every caller.
-            if inRevocationSubtree(canon) {
+            // put there — bind, overwrite or delete — is refused for every caller. Rev 4:
+            // the withdrawal set (`system/capability/withdrawals/`) likewise.
+            if inGrowOnlySubtree(canon) {
                 return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
-                                         message: "tree: the revocation set is written only by revoke")
+                                         message: "tree: the revocation and withdrawal sets are written only by revoke")
             }
             // params is a system/tree/put-request: the entity to bind lives at
             // params.data.entity (§6.3); expected_hash drives §3.9 CAS.

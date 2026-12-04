@@ -59,11 +59,12 @@ type t = {
   tree : (string, string) Hashtbl.t;           (* path → content_hash bytes *)
   mutable content_consumers : (content_store_event -> unit) list;
   mutable tree_consumers : (tree_change_event -> unit) list;
+  counters : (string, int) Hashtbl.t;          (* [bind_if_absent_counted]'s quotas; guarded by `mu` *)
 }
 
 let create () : t =
   { mu = Mutex.create (); content = Hashtbl.create 512; tree = Hashtbl.create 512;
-    content_consumers = []; tree_consumers = [] }
+    content_consumers = []; tree_consumers = []; counters = Hashtbl.create 16 }
 
 (* Run [f] under the store lock, releasing it on the exception path too. *)
 let with_lock (t : t) (f : unit -> 'a) : 'a =
@@ -113,6 +114,23 @@ let get_by_hash (t : t) (h : string) : Model.entity option =
 (* [bind_when ~only_if_absent] is the one body of [bind] and [bind_if_absent]: the
    absence check, the Store step and the Bind step are ONE critical section. Returns
    whether it bound; events fire outside the lock exactly as [bind]'s do. *)
+(* Caller holds t.mu: the Store step and the Bind step, returning the events to fire. *)
+let bind_locked (t : t) ~(path : string) ~previous (e : Model.entity) =
+  let cevs = put_entity_locked t e in
+  let changed =
+    match previous with None -> true | Some h -> not (String.equal h e.hash) in
+  Hashtbl.replace t.tree path e.hash;
+  let tevs =
+    if changed then
+      [ { event_type = derive_event_type previous (Some e.hash);
+          path; new_hash = Some e.hash; previous_hash = previous } ]
+    else [] in
+  (cevs, tevs)
+
+let fire_bound (t : t) (cevs, tevs) =
+  fire_content t cevs;
+  List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs
+
 let bind_when (t : t) ~(only_if_absent : bool) ~(path : string) (e : Model.entity) : bool =
   (* Store step and Bind step are ONE critical section: a concurrent reader must not be
      able to see the path bound to an entity the content store does not hold yet. *)
@@ -120,25 +138,36 @@ let bind_when (t : t) ~(only_if_absent : bool) ~(path : string) (e : Model.entit
     with_lock t (fun () ->
       let previous = Hashtbl.find_opt t.tree path in
       if only_if_absent && previous <> None then None
-      else begin
-        let cevs = put_entity_locked t e in
-        let changed =
-          match previous with None -> true | Some h -> not (String.equal h e.hash) in
-        Hashtbl.replace t.tree path e.hash;
-        let tevs =
-          if changed then
-            [ { event_type = derive_event_type previous (Some e.hash);
-                path; new_hash = Some e.hash; previous_hash = previous } ]
-          else [] in
-        Some (cevs, tevs)
-      end)
+      else Some (bind_locked t ~path ~previous e))
   in
   match r with
   | None -> false
-  | Some (cevs, tevs) ->
-      fire_content t cevs;
-      List.iter (fun ev -> List.iter (fun f -> f ev) t.tree_consumers) tevs;
-      true
+  | Some evs -> fire_bound t evs; true
+
+(* [bind_if_absent_counted] is [bind_if_absent] charged to a named counter with a
+   ceiling -- the absence check, the quota check, the bind and the increment are ONE
+   critical section, so N racing writers cannot together exceed [limit] (post-0.8.3.25
+   rev 4 S-7: the per-revoker quota on case-(b) markers and withdrawals). A path already
+   bound answers [`Present] and charges nothing. The counter lives with the tree it
+   guards; this store is in-memory, so both start empty together. *)
+let bind_if_absent_counted (t : t) ~(counter : string) ~(limit : int) ~(path : string) (e : Model.entity)
+    : [ `Bound | `Present | `Over_limit ] =
+  let r =
+    with_lock t (fun () ->
+      let previous = Hashtbl.find_opt t.tree path in
+      if previous <> None then `Present
+      else
+        let n = Option.value ~default:0 (Hashtbl.find_opt t.counters counter) in
+        if n >= limit then `Over_limit
+        else begin
+          Hashtbl.replace t.counters counter (n + 1);
+          `Bound (bind_locked t ~path ~previous e)
+        end)
+  in
+  match r with
+  | `Present -> `Present
+  | `Over_limit -> `Over_limit
+  | `Bound evs -> fire_bound t evs; `Bound
 
 let bind (t : t) ~(path : string) (e : Model.entity) : unit =
   ignore (bind_when t ~only_if_absent:false ~path e)

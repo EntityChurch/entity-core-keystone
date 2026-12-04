@@ -23,6 +23,8 @@ module EntityCore.Capability
   , Resolver
   , verifyRequest
   , checkPermission
+  , checkPermissionDeclaring
+  , constraintsDeclared
     -- * §1.5 one form per key_type (0.8.3.21) — the @peers@ dimension and paths
   , isCanonicalPeerIdT
   , peersScopeReadable
@@ -52,12 +54,20 @@ module EntityCore.Capability
   , isMultiSig
   , verifyMultiSigRoot
   , verifyCapabilityChain
+  , verifyCapabilityChainW
   , verifyCapabilityChainRootedAt
-    -- * §5.1 / §6.2 revocation (post-0.8.3.25 rev 3 S-7)
+    -- * §5.1 / §6.2 revocation (post-0.8.3.25 rev 3 S-7; rev 4 case (b), withdrawals)
   , isRevoked
-  , granterMayRevoke
+  , Withdrawn
+  , noWithdrawals
+  , CaseB (..)
+  , caseBRevoke
+  , isCaseBShaped
   , revocationMarkerPath
+  , withdrawalPath
   , inRevocationSubtree
+  , inWithdrawalSubtree
+  , inGrowOnlySubtree
     -- * §1.4 PD-2 outbound sub-dispatch gate
   , peerRelativeOf
   , grantPathFor
@@ -103,7 +113,11 @@ data Verdict = Allow | Deny
 -- | The §5.2 request verdict: a 3-way split so the dispatcher maps the §4.6 / F20
 -- authentication-vs-authorization status boundary (authn → 401, authz → 403,
 -- plus the §5.5 unresolvable-grantee 401 carve-out).
-data ReqVerdict = ReqAllow | ReqAuthnFail | ReqAuthzDeny | ReqUnresolvable | ReqChainTooDeep
+--
+-- 'ReqAllowCaseB' is post-0.8.3.25 rev 4 S-7's case (b): a @revoke@ whose
+-- @capability@ IS its target, authorized by the case-(b) predicate ('caseBRevoke')
+-- rather than by a capability — the dispatcher skips @check_permission@ for it.
+data ReqVerdict = ReqAllow | ReqAllowCaseB CaseB | ReqAuthnFail | ReqAuthzDeny | ReqUnresolvable | ReqChainTooDeep
   deriving (Eq, Show)
 
 -- | A pure entity resolver: included set ∪ content-store snapshot. (N8: the
@@ -555,13 +569,35 @@ validateAbsolutePath path =
 -- is the §PR-8 frame for the cap's grant resource patterns; every other dimension
 -- (operation, handler, target-peer scope) stays on the local frame.
 checkPermission :: Text -> Text -> Entity -> Entity -> Text -> Verdict
-checkPermission localPeer granterPeer exec token handlerPattern =
+checkPermission = checkPermissionDeclaring []
+
+-- | Post-0.8.3.25 rev 4 S-13, the @constraints@ half: may this grant entry be READ
+-- at a handler that declares (enforces) exactly @declared@? Every key inside
+-- @constraints@ is a restriction (the rule is keyed on the container, never on the
+-- field), so an entry carrying a key the target handler does not declare is
+-- UNREADABLE there — skipped, as an entry failing 'grantReadable' is (0.8.3.24), and
+-- another entry may still authorize. Absent, null and an empty map read as no
+-- restriction; a non-map is already unreadable by 'grantReadable'.
+constraintsDeclared :: [Text] -> Grant -> Bool
+constraintsDeclared declared g = case grConstraints g of
+  Just (VMap kvs) -> all known kvs
+  _ -> True
+  where
+    known (VText k, _) = k `elem` declared
+    known _ = False
+
+-- | 'checkPermission' at a target handler that declares @declared@ constraint keys
+-- (§3.6 @system/handler.constraint_keys@, rev 4; built-in handlers declare none,
+-- which is what 'checkPermission' passes).
+checkPermissionDeclaring :: [Text] -> Text -> Text -> Entity -> Entity -> Text -> Verdict
+checkPermissionDeclaring declared localPeer granterPeer exec token handlerPattern =
   let operation = fromMaybe "" (textField exec "operation")
       uri = fromMaybe "" (textField exec "uri")
       targetPeer = extractPeer localPeer uri
       resource = field exec "resource"
       grantOk g =
         grWellTyped g -- R2: an ill-typed scope in any dimension satisfies nothing
+          && constraintsDeclared declared g -- S-13 rev 4: skip, not deny
           && matchesScope localPeer operation (grOperations g) IdScope
           && matchesScope localPeer handlerPattern (grHandlers g) PathScope
           -- 0.8.3.21: peers_scope_readable, is_canonical_peer_id(target), then the
@@ -660,6 +696,9 @@ checkPathPermission localPeer operation path token handlerPattern =
   let cp = canonicalize localPeer path
       grantOk g =
         grWellTyped g -- R2: an ill-typed scope in any dimension satisfies nothing
+          -- S-13 rev 4: at L2 the target handler is the tree handler, which is
+          -- built in and declares no constraint keys, so any key skips the entry.
+          && constraintsDeclared [] g
           && matchesScope localPeer handlerPattern (grHandlers g) PathScope
           && matchesScope localPeer operation (grOperations g) IdScope
           && matchesScope localPeer cp (grResources g) PathScope
@@ -818,60 +857,93 @@ signaturesTargeting target included =
   , case bytesField e "target" of Just t -> t == target; Nothing -> False
   ]
 
--- | Verify a multi-signature ROOT capability (§3.6 M3 / §5.5 M4·M6). Returns True
--- (ALLOW) only if the quorum is well-formed AND a threshold of DISTINCT signers
--- signed the cap's content hash. Structural validation (M3) precedes signature
--- counting (§3.6 precedence 25): a malformed quorum is denied on its structure, not
--- on its signatures. Every path returns a 'Bool' → the dispatcher maps False to 403
--- @capability_denied@ (never a throw, never a diverge).
-verifyMultiSigRoot :: Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> MultiGranter -> Bool
-verifyMultiSigRoot localPeer nowMs resolve included cap mg =
+-- | Withdrawal membership (post-0.8.3.25 rev 4 S-7): @withdrawn root signer@ is
+-- True when @system/capability/withdrawals/{hex(root)}/{hex(signer)}@ is bound —
+-- the constituent @signer@ has withdrawn its signature from the K-of-N @root@.
+type Withdrawn = ByteString -> ByteString -> Bool
+
+-- | No withdrawals. Correct only where no multi-signature root can verify (a
+-- foreign frame refuses the quorum arm outright) or in a test that says so.
+noWithdrawals :: Withdrawn
+noWithdrawals _ _ = False
+
+-- | §3.6 M3 structure of a multi-signature root — root-only; a real quorum
+-- (n ≥ 2); a usable threshold (2 ≤ threshold ≤ n); distinct signers.
+multiSigStructureOk :: Entity -> MultiGranter -> Bool
+multiSigStructureOk cap mg =
   let signers = mgSigners mg
       n = length signers
       threshold = mgThreshold mg
-      peerIdOfSigner h = resolve h >>= peerIdOf -- §7.4 peer_id_of
-      -- §3.6 M3 structure — root-only; a real quorum (n ≥ 2); a usable threshold
-      -- (2 ≤ threshold ≤ n); distinct signers.
-      structureOk =
-        bytesField cap "parent" == Nothing
-          && n >= 2
-          && threshold >= 2
-          && threshold <= fromIntegral n
-          && not (hasDuplicateSigners signers)
-      -- §5.5 M6 root-at-local — the local peer MUST be a quorum member.
-      localInSigners = any (\s -> peerIdOfSigner s == Just localPeer) signers
+   in bytesField cap "parent" == Nothing
+        && n >= 2
+        && threshold >= 2
+        && threshold <= fromIntegral n
+        && not (hasDuplicateSigners signers)
+
+-- | §5.5 M4: the DISTINCT constituent signers holding a verifying signature over
+-- the cap's content hash. A duplicate signature from one signer counts once (we
+-- fold over the distinct signer list).
+verifiedSigners :: Resolver -> [(ByteString, Entity)] -> Entity -> MultiGranter -> [ByteString]
+verifiedSigners resolve included cap mg =
+  let sigs = signaturesTargeting (entHash cap) included
+   in foldl
+        ( \acc s ->
+            if s `elem` acc
+              then acc
+              else case resolve s of
+                Nothing -> acc
+                Just signerPeer ->
+                  let signed =
+                        any
+                          ( \sgn ->
+                              (case bytesField sgn "signer" of Just sg -> sg == s; Nothing -> False)
+                                && verifySignature sgn signerPeer
+                          )
+                          sigs
+                   in if signed then acc ++ [s] else acc
+        )
+        []
+        (mgSigners mg)
+
+-- | A multi-signature root "by signature and root" (rev 4 S-7, the case-(b)
+-- predicate): M3 structure, the LOCAL peer is a signer AND its signature verifies
+-- (§5.5 M6 as landed: "in the signer set AND have signed"), and @threshold@
+-- verifying signatures. Not expiry, not grantee resolution, not revocation, not
+-- withdrawals.
+multiSigRootBySignature :: Text -> Resolver -> [(ByteString, Entity)] -> Entity -> MultiGranter -> Bool
+multiSigRootBySignature localPeer resolve included cap mg =
+  let valid = verifiedSigners resolve included cap mg
+      localSigned = any (\s -> (resolve s >>= peerIdOf) == Just localPeer) valid
+   in multiSigStructureOk cap mg
+        && localSigned
+        && fromIntegral (length valid) >= mgThreshold mg
+
+-- | Verify a multi-signature ROOT capability (§3.6 M3 / §5.5 M4·M6). Returns True
+-- (ALLOW) only if the quorum is well-formed, the local peer is a signer that SIGNED
+-- (M6 — until rev 4 this checked membership only, so a root the local peer never
+-- signed verified whenever two others had), and at least @threshold@ DISTINCT
+-- signers signed the cap's content hash and have NOT withdrawn (post-0.8.3.25 rev 4
+-- S-7: "a multi-granter root is valid while at least threshold of its constituent
+-- signatures verify, belong to keys that are not revoked (S-9), and have not been
+-- withdrawn"). Structural validation (M3) precedes signature counting (§3.6
+-- precedence 25). Every path returns a 'Bool' → the dispatcher maps False to 403
+-- @capability_denied@.
+verifyMultiSigRoot :: Withdrawn -> Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> MultiGranter -> Bool
+verifyMultiSigRoot withdrawn localPeer nowMs resolve included cap mg =
+  let valid = verifiedSigners resolve included cap mg
+      -- §5.5 M6 root-at-local — the local peer is a quorum member AND signed.
+      localSigned = any (\s -> (resolve s >>= peerIdOf) == Just localPeer) valid
       -- temporal validity + grantee resolution (as for any root).
       temporalOk =
         temporalFieldsRepresentable cap   -- CAP-6a: see the chain-walk note below
           && (case uintField cap "not_before" of Just nb -> nowMs >= nb; Nothing -> True)
           && (case uintField cap "expires_at" of Just ex -> ex >= nowMs; Nothing -> True)
       granteeOk = case bytesField cap "grantee" of Just gh -> resolve gh /= Nothing; Nothing -> False
-      -- §5.5 M4 k-of-n — count DISTINCT signers with a valid signature over the
-      -- cap's content hash; ≥ threshold ⇒ quorum. A duplicate signature from the
-      -- same signer does NOT inflate the count (we fold over the distinct signer
-      -- list, recording each signer at most once).
-      sigs = signaturesTargeting (entHash cap) included
-      validSigners =
-        foldl
-          ( \acc s ->
-              if s `elem` acc
-                then acc
-                else case resolve s of
-                  Nothing -> acc
-                  Just signerPeer ->
-                    let signed =
-                          any
-                            ( \sgn ->
-                                (case bytesField sgn "signer" of Just sg -> sg == s; Nothing -> False)
-                                  && verifySignature sgn signerPeer
-                            )
-                            sigs
-                     in if signed then s : acc else acc
-          )
-          []
-          signers
-      quorumOk = fromIntegral (length validSigners) >= threshold
-   in structureOk && localInSigners && temporalOk && granteeOk && quorumOk
+      -- The rev-4 count: verified AND unwithdrawn. (S-9 is not built on this peer
+      -- yet: a constituent whose KEY is revoked will also not count, S-9.)
+      live = filter (not . withdrawn (entHash cap)) valid
+      quorumOk = fromIntegral (length live) >= mgThreshold mg
+   in multiSigStructureOk cap mg && localSigned && temporalOk && granteeOk && quorumOk
 
 -- ── §5.5 / §5.6 chain verification + attenuation ───────────────────────────────
 
@@ -1085,8 +1157,15 @@ chainExceedsDepth resolve = go (0 :: Int)
 -- The root must be LOCALLY rooted: a single-signature root whose @granter@
 -- resolves to this peer, or a §3.6 quorum root this peer is a validated member of.
 verifyCapabilityChain :: Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> (Verdict, Bool)
-verifyCapabilityChain localPeer =
-  verifyCapabilityChainRootedAt localPeer localPeer
+verifyCapabilityChain = verifyCapabilityChainW noWithdrawals
+
+-- | 'verifyCapabilityChain' counting a multi-signature root's WITHDRAWN signatures
+-- out (post-0.8.3.25 rev 4 S-7). The dispatch path ('verifyRequest') uses this
+-- one; 'verifyCapabilityChain' is it with no withdrawals, for callers that hold no
+-- tree state (unit tests).
+verifyCapabilityChainW :: Withdrawn -> Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> (Verdict, Bool)
+verifyCapabilityChainW withdrawn localPeer =
+  verifyCapabilityChainRootedAtW withdrawn localPeer localPeer
 
 -- | 'verifyCapabilityChain' with the expected ROOT granter named separately from
 -- the verifying peer.
@@ -1108,7 +1187,13 @@ verifyCapabilityChain localPeer =
 -- its own terms.
 verifyCapabilityChainRootedAt ::
   Text -> Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> (Verdict, Bool)
-verifyCapabilityChainRootedAt localPeer rootPeer nowMs resolve included capability =
+-- With no withdrawals: its one production caller (the PD-2 relaxation) is always
+-- in a FOREIGN frame, where the quorum arm is refused before any count.
+verifyCapabilityChainRootedAt = verifyCapabilityChainRootedAtW noWithdrawals
+
+verifyCapabilityChainRootedAtW ::
+  Withdrawn -> Text -> Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> (Verdict, Bool)
+verifyCapabilityChainRootedAtW withdrawn localPeer rootPeer nowMs resolve included capability =
   case collectChain resolve capability of
     Left _ -> (Deny, False)
     Right chain ->
@@ -1121,7 +1206,7 @@ verifyCapabilityChainRootedAt localPeer rootPeer nowMs resolve included capabili
             -- verify.
             Just mg
               | rootPeer /= localPeer -> False
-              | otherwise -> verifyMultiSigRoot localPeer nowMs resolve included root mg
+              | otherwise -> verifyMultiSigRoot withdrawn localPeer nowMs resolve included root mg
             Nothing -> case bytesField root "granter" of
               -- §7.4 peer_id_of: a root whose system/peer has no peer_id (an
               -- unsupported key_type) is unresolvable, and a root check denies.
@@ -1201,43 +1286,136 @@ isRevoked revoked resolve = go []
       where
         h = entHash current
 
--- | §6.2's second authorization on @revoke@ (post-0.8.3.25 rev 3 S-7 (b)): the
--- EXECUTE's author is the @granter@ of a link on the target's chain, at or above
--- the target (@params.token@, resolved from included ∪ store), and that chain
--- verifies to this peer. No capability covering revoke is needed — a granter can
--- only shrink authority it conferred. A K-of-N root has no single granter (its
--- @granter@ is a map, so 'bytesField' reads nothing): its signers are NOT treated
--- as granters here, because whether one constituent may revoke a group root is
--- unruled.
-granterMayRevoke :: Text -> Word64 -> Resolver -> [(ByteString, Entity)] -> Entity -> Bool
-granterMayRevoke localPeer nowMs resolve included exec =
-  case (bytesField exec "author", entityField exec "params" >>= (`bytesField` "token") >>= resolve) of
-    (Just author, Just target)
-      | (Allow, _) <- verifyCapabilityChain localPeer nowMs resolve included target
-      , Right chain <- collectChain resolve target ->
-          any (\link -> bytesField link "granter" == Just author) chain
-    _ -> False
+-- | What a case-(b) @revoke@ writes (post-0.8.3.25 rev 4 S-7).
+data CaseB
+  = -- | the author is the @granter@ of a single-signature link at or above the
+    -- target: a revocation marker
+    CaseBMarker
+  | -- | the target is a multi-granter root and the author a constituent that signed
+    -- it: a withdrawal of the author's own signature
+    CaseBWithdrawal
+  deriving (Eq, Show)
+
+-- | Is this EXECUTE shaped as a case-(b) revoke? Rev 4: "In a case-(b) revoke
+-- [@capability@] is the target — the link being revoked." So: operation @revoke@ at
+-- the capability handler (the caller passes whether the canonical address is
+-- @system/capability@), and @capability@ byte-equal to @params.token@. Anything
+-- else — including a revoke presenting the caller's own capability — is case (a).
+isCaseBShaped :: Bool -> Entity -> Bool
+isCaseBShaped atCapabilityHandler exec =
+  atCapabilityHandler
+    && textField exec "operation" == Just "revoke"
+    && case (bytesField exec "capability", entityField exec "params" >>= (`bytesField` "token")) of
+      (Just c, Just t) -> c == t
+      _ -> False
+
+-- | The case-(b) predicate (post-0.8.3.25 rev 4 S-7, "How case (b) is carried"),
+-- checked INSTEAD of capability verification for a case-(b)-shaped revoke:
+--
+--   1. the target's chain verifies to this peer BY SIGNATURE AND ROOT
+--      ('chainBySignatureAndRoot') — NOT expiry (revoking a dead link is harmless)
+--      and NOT revocation (the marker is never overwritten);
+--   2. the request's @author@ is a granter at or above the target. For a
+--      single-signature link that is its @granter@ bytes; a multi-granter ROOT has
+--      no single granter — when the target IS such a root, a constituent that is in
+--      @signers@ and signed it may withdraw its own signature ('CaseBWithdrawal').
+--
+-- OUR READING (reported upstream): a constituent of a multi-granter root is a
+-- granter ONLY for withdrawing its own signature from that root, never "a granter
+-- of a link above" a descendant of it — so a constituent's case-(b) revoke of a
+-- link below a group root is refused. 'Nothing' is 403 @capability_denied@.
+caseBRevoke :: Text -> Resolver -> [(ByteString, Entity)] -> ByteString -> Entity -> Maybe CaseB
+caseBRevoke localPeer resolve included author target =
+  case collectChain resolve target of
+    Left _ -> Nothing
+    Right chain
+      | not (chainBySignatureAndRoot localPeer resolve included chain) -> Nothing
+      | Just mg <- multiGranterOfEntity target ->
+          -- (the chain check made this the root, structurally sound and verified)
+          if author `elem` verifiedSigners resolve included target mg
+            then Just CaseBWithdrawal
+            else Nothing
+      | any (\link -> bytesField link "granter" == Just author) chain -> Just CaseBMarker
+      | otherwise -> Nothing
+
+-- | A collected chain verifies to this peer "by signature and root" (rev 4 S-7):
+-- multi-signature only at the root; the root is this peer's (a single-signature
+-- root whose granter's peer_id is local, or 'multiSigRootBySignature'); every
+-- single-signature link carries its granter's verifying signature; and each link's
+-- granter is its parent's grantee (without that, the signed tokens are not a chain).
+-- Nothing temporal, no grantee resolution, no attenuation, no caveats, no
+-- revocation, no withdrawals.
+chainBySignatureAndRoot :: Text -> Resolver -> [(ByteString, Entity)] -> [Entity] -> Bool
+chainBySignatureAndRoot _ _ _ [] = False
+chainBySignatureAndRoot localPeer resolve included chain =
+  let root = last chain
+      n = length chain
+      rootOk = case multiGranterOfEntity root of
+        Just mg -> multiSigRootBySignature localPeer resolve included root mg
+        Nothing -> case bytesField root "granter" of
+          Just gh -> (resolve gh >>= peerIdOf) == Just localPeer
+          Nothing -> False
+      linkOk i current
+        | isMultiSig current = i == n - 1 -- M3: root-only, verified in rootOk
+        | otherwise =
+            let sigOk = case bytesField current "granter" of
+                  Just gh -> case (findSignature (entHash current) included, resolve gh) of
+                    (Just sgn, Just granter) ->
+                      bytesField sgn "signer" == Just gh && verifySignature sgn granter
+                    _ -> False
+                  Nothing -> False
+                continuity
+                  | i < n - 1 = case (bytesField (chain !! (i + 1)) "grantee", bytesField current "granter") of
+                      (Just pg, Just cg) -> pg == cg
+                      _ -> False
+                  | otherwise = True
+             in sigOk && continuity
+   in rootOk && and (zipWith linkOk [0 ..] chain)
 
 -- | The marker path of a revoked capability hash (§6.2).
 revocationMarkerPath :: Text -> ByteString -> Text
 revocationMarkerPath localPeer h = revocationsBase localPeer <> "/" <> hexOf h
 
+-- | Where constituent @signer@'s withdrawal from multi-granter @root@ lives (rev 4
+-- S-7): @system/capability/withdrawals/{hex(root)}/{hex(signer's system/peer)}@.
+withdrawalPath :: Text -> ByteString -> ByteString -> Text
+withdrawalPath localPeer root signer = withdrawalsBase localPeer <> "/" <> hexOf root <> "/" <> hexOf signer
+
 -- | Whether a canonical path lies in this peer's grow-only revocation set (S-7):
 -- the subtree itself or anything below it, and NOT a sibling that merely shares
 -- the prefix (@…/revocationsX@). Only @revoke@ writes there.
 inRevocationSubtree :: Text -> Text -> Bool
-inRevocationSubtree localPeer path =
-  let base = revocationsBase localPeer
-   in path == base || (base <> "/") `T.isPrefixOf` path
+inRevocationSubtree localPeer = inSubtree (revocationsBase localPeer)
+
+-- | The same for the withdrawal set (rev 4: "it covers
+-- @system/capability/withdrawals/@").
+inWithdrawalSubtree :: Text -> Text -> Bool
+inWithdrawalSubtree localPeer = inSubtree (withdrawalsBase localPeer)
+
+-- | Either grow-only set — what every write path other than @revoke@ refuses.
+inGrowOnlySubtree :: Text -> Text -> Bool
+inGrowOnlySubtree localPeer path = inRevocationSubtree localPeer path || inWithdrawalSubtree localPeer path
+
+inSubtree :: Text -> Text -> Bool
+inSubtree base path = path == base || (base <> "/") `T.isPrefixOf` path
 
 revocationsBase :: Text -> Text
 revocationsBase localPeer = "/" <> localPeer <> "/system/capability/revocations"
 
+withdrawalsBase :: Text -> Text
+withdrawalsBase localPeer = "/" <> localPeer <> "/system/capability/withdrawals"
+
 -- | §5.2 request verification → 3-way verdict (the §4.6 / F20 status boundary).
 -- @nowMs@ feeds the temporal check; @revoked@ is the revocation-membership
 -- predicate (a pure snapshot of the revocations subtree).
-verifyRequest :: Text -> Word64 -> (ByteString -> Bool) -> Resolver -> Envelope -> ReqVerdict
-verifyRequest localPeer nowMs revoked resolve env =
+--
+-- @atCapabilityHandler@ says the canonical address is this peer's
+-- @system/capability@; with it, a revoke whose @capability@ is its own target is
+-- decided by the case-(b) predicate in the chain step (post-0.8.3.25 rev 4 S-7) —
+-- after the same authentication and the same depth bound. @withdrawn@ feeds the
+-- multi-signature root count.
+verifyRequest :: Text -> Word64 -> (ByteString -> Bool) -> Withdrawn -> Bool -> Resolver -> Envelope -> ReqVerdict
+verifyRequest localPeer nowMs revoked withdrawn atCapabilityHandler resolve env =
   let exec = envRoot env
       included = envIncluded env
    in -- 2. signature / author — authentication class (→ 401).
@@ -1263,8 +1441,15 @@ verifyRequest localPeer nowMs revoked resolve env =
                             -- Arch v7.75 ruling: 400 lets the caller distinguish "shorten
                             -- your chain" from "you lack the capability".
                             | chainExceedsDepth resolve capability -> ReqChainTooDeep
+                            -- S-7 rev 4 case (b): the capability IS the target. Not
+                            -- expiry, not revocation, not grantee == author; any
+                            -- failure is 403 capability_denied.
+                            | isCaseBShaped atCapabilityHandler exec ->
+                                case authorH >>= \a -> caseBRevoke localPeer resolve included a capability of
+                                  Just k -> ReqAllowCaseB k
+                                  Nothing -> ReqAuthzDeny
                             | otherwise ->
-                            case verifyCapabilityChain localPeer nowMs resolve included capability of
+                            case verifyCapabilityChainW withdrawn localPeer nowMs resolve included capability of
                               (_, True) -> ReqUnresolvable
                               (Deny, _) -> ReqAuthzDeny
                               (Allow, _) ->

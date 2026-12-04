@@ -623,10 +623,11 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	if !h.callerPathAllowed(ctx, "put", path) {
 		return errOutcome(403, "capability_denied", path)
 	}
-	// S-7: the revocation set is grow-only and written only by `revoke`, so a tree
-	// put there — bind, overwrite or delete — is refused for every caller.
-	if inRevocationSubtree(p.localPeer, path) {
-		return errOutcome(403, "permission_denied", "tree: the revocation set is written only by revoke")
+	// S-7: the revocation set (rev 3) and the withdrawal set (rev 4) are grow-only and
+	// written only by `revoke`, so a tree put there — bind, overwrite or delete — is
+	// refused for every caller.
+	if inGrowOnlySubtree(p.localPeer, path) {
+		return errOutcome(403, "permission_denied", "tree: the revocation and withdrawal sets are written only by revoke")
 	}
 	params, _ := paramsEntity(exec)
 	rawEntity, hasEntity := params.Field("entity")
@@ -792,6 +793,8 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "unexpected_params", "revoke: missing token")
 	case isZeroHash(tokenH):
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
+	case ctx.caseB:
+		return h.revokeCaseB(ctx, tokenH)
 	default:
 		entries := []cbor.Pair{
 			cbor.Entry("token", cbor.Bytes(tokenH)),
@@ -811,6 +814,64 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 		p.store.BindIfAbsent(revocationMarkerPath(p.localPeer, tokenH), marker)
 		return okOutcome(EmptyParams())
 	}
+}
+
+// revokeCaseB writes what an S-7 rev 4 case-(b) revoke writes, verify_request having
+// decided it by granterMayRevoke: a WITHDRAWAL when the target is a multi-granter root
+// (the author withdraws its own signature; no marker), otherwise a marker exactly as
+// case (a) writes it (revoked_by = author, expires_at copied from the target).
+//
+// Both count against CASE_B_QUOTA_PER_REVOKER, per author. The existence test, the
+// quota test, the bind and the count are one step under caseBMu, so concurrent
+// revokes by one author cannot overshoot the quota; an entry already bound is a
+// 200 no-op that writes and counts nothing (grow-only: never overwritten).
+func (h capabilityHandler) revokeCaseB(ctx *dispatchCtx, tokenH []byte) outcome {
+	p, exec := h.p, ctx.exec
+	author, ok := exec.Bytes("author")
+	if !ok {
+		return errOutcome(403, "capability_denied", "")
+	}
+	now := nowMillis()
+	target, resolved := capResolve(ctx.included, p.store)(tokenH)
+	var path string
+	var record Entity
+	if resolved && isMultisig(target) {
+		path = withdrawalPath(p.localPeer, tokenH, author)
+		record = mustEntity("system/capability/withdrawal", cbor.NewMap(
+			cbor.Entry("token", cbor.Bytes(tokenH)),
+			cbor.Entry("signer", cbor.Bytes(author)),
+			cbor.Entry("revoked_at", cbor.Uint(now)),
+		))
+	} else {
+		entries := []cbor.Pair{
+			cbor.Entry("token", cbor.Bytes(tokenH)),
+			cbor.Entry("revoked_at", cbor.Uint(now)),
+			cbor.Entry("revoked_by", cbor.Bytes(author)),
+		}
+		if resolved {
+			if exp, ok := target.Uint("expires_at"); ok {
+				entries = append(entries, cbor.Entry("expires_at", cbor.Uint(exp)))
+			}
+		}
+		path = revocationMarkerPath(p.localPeer, tokenH)
+		record = mustEntity("system/capability/revocation", cbor.NewMap(entries...))
+	}
+	key := hexOf(author)
+	p.caseBMu.Lock()
+	defer p.caseBMu.Unlock()
+	if p.store.HashAt(path) != "" {
+		return okOutcome(EmptyParams())
+	}
+	if p.caseBCount[key] >= CASE_B_QUOTA_PER_REVOKER {
+		return errOutcome(429, "rate_limited", "revoke: case-(b) quota for this revoker exhausted")
+	}
+	if p.store.BindIfAbsent(path, record) {
+		if p.caseBCount == nil {
+			p.caseBCount = map[string]int{}
+		}
+		p.caseBCount[key]++
+	}
+	return okOutcome(EmptyParams())
 }
 
 func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
@@ -952,6 +1013,12 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	if hasMax && maxScope.Kind == cbor.KindArray {
 		handlerPairs = append(handlerPairs, cbor.Entry("max_scope", maxScope))
 	}
+	// constraint_keys (S-13 rev 4): the constraint keys the handler enforces, carried
+	// from the manifest onto the stored system/handler where the dispatcher reads them
+	// (declaredConstraintKeys). Absent = none.
+	if ck, ok := MapField(manifest, "constraint_keys"); ok && ck.Kind == cbor.KindArray {
+		handlerPairs = append(handlerPairs, cbor.Entry("constraint_keys", ck))
+	}
 	p.store.Bind(abs(pattern), mustEntity("system/handler", cbor.NewMap(handlerPairs...)))
 
 	// (2) associated types at system/type/{type_name}.
@@ -995,6 +1062,13 @@ func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {
 		return bad
 	}
 	abs := func(rel string) string { return "/" + p.localPeer + "/" + rel }
+	// S-7 rev 4: the grow-only reservation binds every write path, not one handler.
+	// unregister unbinds abs(pattern) and abs("system/handler/"+pattern) with no
+	// reserved-path test, so before 2026-10-07 unregistering
+	// `system/capability/revocations/<hex>` DELETED a revocation marker (F-1 class).
+	if inGrowOnlySubtree(p.localPeer, abs(pattern)) || inGrowOnlySubtree(p.localPeer, abs("system/handler/"+pattern)) {
+		return errOutcome(403, "permission_denied", "unregister: the revocation and withdrawal sets are written only by revoke")
+	}
 	if g, ok := p.store.GetAt(abs("system/capability/grants/" + pattern)); ok {
 		p.store.Unbind(abs("system/signature/" + hexOf(g.Hash)))
 		p.store.Unbind(abs("system/capability/grants/" + pattern))

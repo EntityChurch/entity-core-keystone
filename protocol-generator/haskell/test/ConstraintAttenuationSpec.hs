@@ -94,7 +94,15 @@ mint :: Text -> Value -> Value -> IO (Int, Maybe Text)
 mint op parentG childG = do
   h0 <- newH False
   let h = h0 {hClient = hOwner h0}
-      (cap, capSig) = capFor h [parentG]
+      -- Post-0.8.3.25 rev 4 S-13 (2026-10-07): a constraints key the TARGET handler
+      -- does not declare makes that entry unreadable THERE. The target here is
+      -- system/capability, built in, declaring none, so a parent entry carrying a
+      -- constraint key can no longer authorize the dispatch itself; a second,
+      -- dispatch-only entry does that, so the request still reaches the mint bound
+      -- this file measures. It is narrower than every child row (handlers
+      -- [system/capability] vs the child's [*]), so it cannot bound a child — the
+      -- constraint arm is still decided against parentG alone.
+      (cap, capSig) = capFor h ([parentG] ++ [dispatchOnly | undeclaredConstraint parentG])
       params = case op of
         "request" -> makeEntity "system/capability/request" (VMap [(VText "grants", VArray [childG])])
         _ -> makeEntity "system/capability/delegate-request" (VMap [(VText "parent", VBytes (entHash cap)), (VText "grants", VArray [childG])])
@@ -112,6 +120,16 @@ mint op parentG childG = do
       let st = maybe (-1) fromIntegral (uintField (envRoot env) "status")
           res = field (envRoot env) "result" >>= either (const Nothing) Just . entityOfCbor
        in (st, if st == 200 then Nothing else res >>= (`textField` "code"))
+
+-- | Does a grant carry a constraint key (a non-empty constraints map)? Rev 4 S-13.
+undeclaredConstraint :: Value -> Bool
+undeclaredConstraint g = case mapGet g "constraints" of
+  Just (VMap (_ : _)) -> True
+  _ -> False
+
+-- | Covers the mint dispatch only (rev 4 S-13; see 'mint').
+dispatchOnly :: Value
+dispatchOnly = grantOf ["system/capability"] ["request", "delegate"] ["*", "/*/*"]
 
 -- | (row name, parent grant, child grant, expected: True = accepted).
 type Row = (String, Value, Value, Bool)

@@ -547,11 +547,16 @@ structure ResolvedLink where
 
 /-- A shell-resolved multi-sig signer (§3.6). `key` = hex of the signer identity
 hash (M3 distinctness); `isLocal` = peerId == localPeer (M6); `signed` = a valid
-signature from this signer over the cap content hash exists (M4). -/
+signature from this signer over the cap content hash exists and is not withdrawn
+(M4's count, S-7 rev 4). `verified` = that signature verifies, withdrawn or not —
+§5.5 M6's "MUST have signed" (a withdrawal only takes a signature out of the count;
+go and haskell read it the same way). Defaults to `signed` for a fixture that models
+no withdrawal; the shell sets both. -/
 structure ResolvedSigner where
   key : String
   isLocal : Bool
   signed : Bool
+  verified : Bool := signed
   deriving Inhabited
 
 /-- Resolved root authority: single-sig (granter derives local peer) or §3.6 M3
@@ -574,14 +579,20 @@ def noDupKeys : List ResolvedSigner → Bool
   | s :: rest => !(rest.any (fun t => t.key == s.key)) && noDupKeys rest
 
 /-- §3.6 M3 / §5.5 M4·M6 multi-sig root gate (PURE). M3 structure (root-only,
-n≥2, 2≤threshold≤n, distinct signers) precedes the M4 quorum count; M6 = the
-local peer is a signer. The M4 count is over DISTINCT signers (the list is
-distinct by M3), so a duplicate signature can't inflate the quorum. -/
+n≥2, 2≤threshold≤n, distinct signers) precedes the M4 quorum count; M6 = "the
+local peer MUST be in the cap's `signers` set AND MUST have signed" — the second
+half was not checked until 2026-10-07 (a 2-of-3 listing the local peer and signed
+by the other two verified). The M4 count is over DISTINCT signers (the list is
+distinct by M3), so a duplicate signature can't inflate the quorum.
+
+The M6 signed conjunct sits BEFORE the membership one on purpose: `&&` nests left,
+and `multiSigRootOk_quorum` reads the last two conjuncts positionally. -/
 def multiSigRootOk (signers : List ResolvedSigner) (threshold : Nat) (parentNull : Bool) : Bool :=
   parentNull
   && (2 ≤ signers.length)
   && (2 ≤ threshold) && (threshold ≤ signers.length)
   && noDupKeys signers
+  && signers.any (fun s => s.isLocal && s.verified)
   && signers.any (fun s => s.isLocal)
   && (threshold ≤ (signers.filter (fun s => s.signed)).length)
 
@@ -700,6 +711,37 @@ def verifyChain (rc : ResolvedChain) (localPeer : String) (now : UInt64) : Chain
   if !rootAuthorityOk rc.rootAuthority then .deny
   else walk localPeer now 0 rc.links
 
+/-- Post-0.8.3.25 rev 4 S-7, §6.2 case (b): the TARGET of a granter's revoke is checked
+"by signature and root" — and by nothing else. Per link: its signature verifies, and its
+`granter` is its parent's `grantee` (the linkage that makes it one chain). NOT read:
+expiry / `not_before` (revoking a dead link is harmless; the marker is never
+overwritten), revocation, attenuation, §5.7 delegation caveats, S-13 caveat readability
+and CAP-6a representability — all of those decide whether a chain may be USED, and a
+granter withdrawing what it granted is not a use. Aligned 2026-10-07 with the other four
+M1 peers (go, haskell, ocaml, swift), which check exactly signature, linkage and root;
+this walk had kept attenuation, caveats and representability, so a granter could not
+revoke a link that widened its parent. Grantee resolvability is NOT required: the
+grantee is not a party to its granter's revoke. A separate function rather than a flag
+on `walk`, which is a T5a proof surface. -/
+def linkedToParent (child parent : ResolvedLink) : Bool :=
+  match bytesField parent.entity "grantee", bytesField child.entity "granter" with
+  | some pg, some cg => baEq pg cg
+  | _, _ => false
+
+def walkForRevoke : List ResolvedLink → Bool
+  | []            => true
+  | link :: rest =>
+      (match rest with
+       | []          => link.isMultiSig || link.sigValid
+       | parent :: _ => !link.isMultiSig && link.sigValid && linkedToParent link parent)
+      && walkForRevoke rest
+
+/-- Case (b)'s chain predicate: the root authority holds (single: the root granter is
+this peer; multi: M3 + M6 + the M4 count — the shell resolves that count WITHOUT
+withdrawals for this call) and `walkForRevoke` passes. -/
+def verifyChainForRevoke (rc : ResolvedChain) (_localPeer : String) : Bool :=
+  rootAuthorityOk rc.rootAuthority && walkForRevoke rc.links
+
 /-- Is the resolved root a §3.6 multi-signature quorum? -/
 def rootIsMultiSig : RootAuthority → Bool
   | .multi _ _ _ => true
@@ -808,16 +850,31 @@ def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : 
     else if !coveredGrant s.incl ct then false
     else !coveredGrant s.excl ct)
 
+/-- Post-0.8.3.25 rev 4 S-13, the `constraints` half: every key of a grant entry's
+`constraints` map is one the TARGET handler declares (`constraint_keys`, §3.6
+`system/handler` as rev 4 amends it). `constraints` is a restriction-bearing container,
+so an undeclared key makes the entry UNREADABLE for that handler — it is skipped, exactly
+as an entry failing `grant_readable` is, and its siblings still count (a grant is a
+union). A non-text key is never declared. An ill-typed `constraints` (`none`) is
+`grant_readable`'s to refuse, not this predicate's. Built-in handlers declare none. -/
+def constraintsDeclared (declared : List String) (g : Grant) : Bool :=
+  match g.constraints with
+  | none => true
+  | some kvs => kvs.all (fun kv =>
+      declared.any (fun k => (EntityCore.Codec.encode (.text k)).data.toList == kv.1))
+
 /-- §5.2 dispatch authorization gate. `granterPeer` is the §PR-8 frame for the
-cap's resource patterns; every other dimension stays local. -/
+cap's resource patterns; every other dimension stays local. `declaredKeys` is the
+target handler's `constraint_keys` (S-13 rev 4; none for a built-in). -/
 def checkPermission (localPeer granterPeer : String)
-    (exec token : Entity) (handlerPattern : String) : Verdict :=
+    (exec token : Entity) (handlerPattern : String) (declaredKeys : List String := []) : Verdict :=
   let operation := (textField exec "operation").getD ""
   let uri := (textField exec "uri").getD ""
   let targetPeer := extractPeer localPeer uri
   let resource := field exec "resource"
   let grantOk (g : Grant) : Bool :=
     g.wellTyped
+    && constraintsDeclared declaredKeys g
     && matchesScope localPeer operation g.operations .id
     && matchesScope localPeer handlerPattern g.handlers .path
     && peersMatch localPeer targetPeer (g.peers.getD { incl := [localPeer], excl := [] })
@@ -906,10 +963,13 @@ against anything. -/
 A non-capability entity carrying a covering `grants` array is not authority — the type is
 the test, the field alone is not (found on haskell; go and lean had the same gap). -/
 def checkPathPermission (localPeer operation path : String) (token : Entity)
-    (handlerPattern : String) : Bool :=
+    (handlerPattern : String) (declaredKeys : List String := []) : Bool :=
   token.typ == "system/capability/token" &&
   (grantsOfToken token).any (fun g =>
     g.wellTyped   -- §5.2 `grant_readable`, the same predicate dispatch calls (0.8.3.24, V-3)
+    -- S-13 rev 4: the target handler here is the tree handler (built-in, declares no
+    -- constraint key), so an entry carrying any `constraints` key is skipped.
+    && constraintsDeclared declaredKeys g
     && matchesScope localPeer handlerPattern g.handlers .path
     && matchesScope localPeer operation g.operations .id
     && matchesScope localPeer path g.resources .path)

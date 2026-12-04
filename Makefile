@@ -251,6 +251,9 @@ lint:
 	@#   the tracked, signed-off report it was meant to be diagnosed against.
 	@# Regression suite: `python3 tools/harness-gate.py --self-test`.
 	@python3 tools/harness-gate.py --quiet
+	@# zlabel-gate: a `podman run` mounting `:Z` without `--security-opt label=disable` races every other
+	@# container on the tree (bit us 2026-10-01 and 2026-10-07). A ratchet: the count only goes down.
+	@python3 tools/zlabel-gate.py --quiet
 	@echo "lint: gating the B-role reference peer in every harness (read-only)…"
 	@# The ninth gate. `--profile core` WITH -reference-peer executes the pinned set
 	@# (tools/oracle-pin.env `core_executed_check_set_digest` — name it, never restate
@@ -301,6 +304,7 @@ lint:
 	@# Each failure NAMES its gate (2026-10-06): until then a failing self-test ended `make lint`
 	@# with a bare `Error 1` and nothing said which of the eight it was.
 	@python3 tools/harness-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: harness-gate — re-run: python3 tools/harness-gate.py --self-test" >&2; exit 1; }
+	@python3 tools/zlabel-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: zlabel-gate — re-run: python3 tools/zlabel-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/coherence-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: coherence-gate — re-run: python3 tools/coherence-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/kind-c-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: kind-c-gate — re-run: python3 tools/kind-c-gate.py --self-test" >&2; exit 1; }
 	@python3 tools/skip-provenance-gate.py --self-test >/dev/null 2>&1 || { echo "lint: SELF-TEST FAILED: skip-provenance-gate — re-run: python3 tools/skip-provenance-gate.py --self-test" >&2; exit 1; }

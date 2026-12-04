@@ -71,7 +71,7 @@ func reconDrive(f rgFixture, dim string, bad *cbor.Value) reconSites {
 	exec := MakeExecute("r2", "/"+local+"/app/x", "get", mustEntity("primitive/any", emptyMap()),
 		withResource(ResourceTarget("app/x")))
 	var r reconSites
-	r.checkPermission = checkPermission(local, local, exec, tok, "/"+local+"/system/tree")
+	r.checkPermission = checkPermission(local, local, exec, tok, "/"+local+"/system/tree", nil)
 	r.pd2 = checkOutboundSubDispatch(local, f.x.PeerID(), "system/validate/echo", "echo",
 		f.p.store, tok, ResourceTarget("app/x"), Entity{}, false, make(Included))
 	r.pathPermission = checkPathPermission(local, "get", "app/x", tok, "/"+local+"/system/tree")

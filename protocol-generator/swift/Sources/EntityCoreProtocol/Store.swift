@@ -117,6 +117,29 @@ public actor Store {
         return true
     }
 
+    /// The outcome of `bindIfAbsentCounted`.
+    public enum CountedBind: Sendable, Equatable { case bound, alreadyBound, overQuota }
+
+    /// Writes counted per revoker (post-0.8.3.25 rev 4 S-7: case-(b) markers and
+    /// withdrawals share one per-revoker quota).
+    private var revokerWrites: [HashKey: Int] = [:]
+
+    /// `bindIfAbsent` charged against a per-`revoker` quota of `limit` writes: a bound
+    /// path is `.alreadyBound` (nothing written, nothing charged); a revoker that has
+    /// already written `limit` entries is `.overQuota` (nothing written); otherwise the
+    /// entry binds and the revoker is charged one. The bound-check, the quota check, the
+    /// bind and the charge are ONE actor step with no suspension point, so concurrent
+    /// revokes can neither overwrite each other nor exceed the quota by any race width.
+    public func bindIfAbsentCounted(path: String, _ e: Entity, revoker: [UInt8], limit: Int) -> CountedBind {
+        if tree[path] != nil { return .alreadyBound }
+        let key = HashKey(revoker)
+        let used = revokerWrites[key] ?? 0
+        if used >= limit { return .overQuota }
+        bind(path: path, e)
+        revokerWrites[key] = used + 1
+        return .bound
+    }
+
     /// Operational unbind (§6.10 deleted). Fires a "deleted" tree-change event.
     public func unbind(path: String) {
         let previous = tree[path]

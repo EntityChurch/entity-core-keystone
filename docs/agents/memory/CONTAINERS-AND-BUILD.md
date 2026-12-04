@@ -11,7 +11,6 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 ## Entries
 
 - AN EXACT PIN ON A LIBRARY SAYS NOTHING ABOUT ITS MACRO SIBLING, AND A LOCKFILE A COMMENT CLAIMS IS NOT A LOCKFILE
-- `:Z` RELABELS THE WHOLE REPO, SO TWO CONCURRENT CONTAINERS MOUNTING IT WITH `:Z` BREAK EACH OTHER MID-RUN — a build that fails with "permission denied" on a file it just wrote is a neighbour's relabel, not the build
 - A PINNED PACKAGE'S FILES CAN BE TAKEN OVER BY AN UNPINNED SIBLING THE RESOLVER IS FREE TO UPGRADE — a third rot mechanism, and the pin group was "complete" by the audit's definition
 - ONE PARSER DEFECT MADE BOTH PIN AUDITS LIE, IN OPPOSITE DIRECTIONS, AND THE FALSE-GREEN HALF IS THE ONE THAT MATTERED
 - THE PIN CLOSURE IS A FIXPOINT AND ONE PASS IS NOT THE ANSWER — each newly pinned package brings its own version-locked requires into scope (18 → 2 → 1 → 0)
@@ -450,18 +449,4 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the IMAGE BUILD — which is the right place to find out. The second copy of the pins is deleted
   rather than re-synced. **Generalize: any image that vendors a dependency closure must derive it
   from the tree's own lockfile, not from a hand-maintained restatement of the top-level pins.**
-
-- **`:Z` RELABELS THE WHOLE REPO, SO TWO CONCURRENT CONTAINERS MOUNTING IT WITH `:Z` BREAK EACH OTHER
-  MID-RUN — a build that fails with "permission denied" on a file it just wrote is a neighbour's
-  relabel, not the build.** Found 2026-10-01 running four M1 port workers in parallel. `lean`'s
-  `run-s2.sh` failed in its proof step with SELinux "permission denied", and the files carried another
-  container's private MCS label (`c1022,c1023`). `:Z` gives a mount a **private** label, so the second
-  container to mount the same tree takes it away from the first. **The fix is
-  `--security-opt label=disable` on the run, which go's harnesses already had.** The 0.8.3.13 sweep
-  added it to the six real M1 invocations still missing it (`go/run-s3`, `lean/run-s{2,3,4}`,
-  `ocaml/run-s{2,3}`), and the haskell worker added it to its own `run-s{2,3}`. **117 harness scripts
-  across the cohort still mount `:Z` without it.** That is harmless one-at-a-time, which is how the
-  census runs (*one census at a time*), and it fails the moment anything runs beside it — a parallel
-  sweep, an image build, a second agent. **Promotion available, not taken:** a `harness-gate`
-  invariant that every non-comment `podman run` mounting `:Z` also carries `label=disable`.
 

@@ -521,10 +521,37 @@ func grantReadable(g grantRec) bool {
 	return g.peers == nil || peersScopeReadable(*g.peers)
 }
 
+// constraintsDeclared (S-13 rev 4): every key of g's `constraints` (a map — grant_readable
+// ran first) is one the target handler declares in `constraint_keys`. `constraints` is
+// a restriction-bearing container, so a key the handler does not enforce makes the
+// whole entry unreadable for that handler. A non-text key is never declared.
+func constraintsDeclared(g grantRec, declared []string) bool {
+	for _, kv := range g.constraints.Map {
+		if kv.Key.Kind != cbor.KindText {
+			return false
+		}
+		found := false
+		for _, d := range declared {
+			if d == kv.Key.Text {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 // checkPermission gates the wire request at the dispatch authorization boundary
 // (§3.2.3). granterPeer is the §PR-8 canonicalization frame for the cap's grant
 // resource patterns; every other dimension stays on the local frame.
-func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string) bool {
+//
+// declaredKeys is the TARGET handler's `constraint_keys` (S-13 rev 4): a grant entry
+// carrying a `constraints` key outside it is unreadable FOR THIS HANDLER and is
+// skipped — another entry may still authorize. nil = the handler declares none.
+func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, handlerPattern string, declaredKeys []string) bool {
 	operation, _ := exec.Text("operation")
 	uri, _ := exec.Text("uri")
 	targetPeer := extractPeer(localPeer, uri)
@@ -538,6 +565,12 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 		// read. Readability is checked per grant UP FRONT (recipe Q-R R6: the prose
 		// over the pseudocode, for all five peers).
 		if !grantReadable(g) {
+			continue
+		}
+		// S-13 (post-0.8.3.25 rev 4): skip, not deny. BEFORE (until 2026-10-07):
+		// constraint keys were never read here, so an entry restricted by a key the
+		// handler does not enforce authorized as if unrestricted.
+		if !constraintsDeclared(g, declaredKeys) {
 			continue
 		}
 		if !matchesScope(localPeer, operation, g.operations, kindID) {
@@ -1037,7 +1070,16 @@ func isMultisig(cap Entity) bool {
 // structure (root-only, N>=2, 2<=threshold<=N, distinct signers), §5.5 M6 (the
 // local peer is one of the signers), §5.5 M4 (at least threshold DISTINCT
 // signers each carry a valid signature over the root content hash).
-func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included Included) bool {
+//
+// withdrawn (post-0.8.3.25 rev 4, S-7 "A multi-granter root"): a constituent
+// signature that has been WITHDRAWN does not count toward threshold. nil = withdrawals
+// are not consulted (the case-(b) "by signature and root" predicate). A revoked
+// constituent KEY will not count either once S-9 lands on M1 (not built yet).
+//
+// M6 is the landed text (§5.5 root trust): the local peer is in `signers` AND HAS
+// SIGNED. BEFORE (until 2026-10-07): only membership was checked, so a root the
+// local peer never signed verified on two other constituents' signatures.
+func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included Included, withdrawn func(signer []byte) bool) bool {
 	gv, ok := root.Field("granter")
 	if !ok || gv.Kind != cbor.KindMap {
 		return false
@@ -1073,25 +1115,31 @@ func multisigRootOK(localPeer string, resolve resolveFn, root Entity, included I
 			}
 		}
 	}
-	// M6: the local peer MUST be a quorum member.
-	localIn := false
+	// M6: the local peer MUST be a quorum member AND have signed.
+	localSigned := false
 	for _, sh := range signers {
 		if s, ok := resolve(sh); ok {
 			if pid, ok := peerIDOf(s); ok && pid == localPeer {
-				localIn = true
+				if sgn, ok := findSignatureBy(root.Hash, sh, included); ok && VerifySignature(sgn, s) {
+					localSigned = true
+				}
 				break
 			}
 		}
 	}
-	if !localIn {
+	if !localSigned {
 		return false
 	}
-	// M4: count DISTINCT signers with a valid signature over the root content hash.
-	// (signers are already distinct by M3, so each contributes at most once.)
+	// M4: count DISTINCT signers with a valid, unwithdrawn signature over the root
+	// content hash. (signers are already distinct by M3, so each contributes at most
+	// once.)
 	valid := uint64(0)
 	for _, sh := range signers {
 		s, ok := resolve(sh)
 		if !ok {
+			continue
+		}
+		if withdrawn != nil && withdrawn(sh) {
 			continue
 		}
 		if sgn, ok := findSignatureBy(root.Hash, sh, included); ok && VerifySignature(sgn, s) {
@@ -1158,7 +1206,8 @@ func verifyCapabilityChainRootedAt(localPeer, rootPeer string, store *Store, cap
 			return VerdictAuthzDeny
 		}
 		// §3.6 / §5.5 K-of-N quorum root (M3/M4/M6). No single granter.
-		if !multisigRootOK(localPeer, resolve, root, included) {
+		withdrawn := func(signer []byte) bool { return withdrawalExists(localPeer, store, root.Hash, signer) }
+		if !multisigRootOK(localPeer, resolve, root, included, withdrawn) {
 			return VerdictAuthzDeny
 		}
 	} else {
@@ -1276,12 +1325,46 @@ func isRevoked(localPeer string, store *Store, capability Entity, included Inclu
 	}
 }
 
-// granterMayRevoke is §6.2's second authorization on `revoke` (post-0.8.3.25 rev 3
-// S-7 (b)): a caller that is the granter of a link on the target's chain, at or above
-// the target, may revoke it with no capability covering revoke — it can only shrink
-// authority it conferred. The chain is shown in `included` and must verify to this
-// peer. A K-of-N root has no single granter, so its signers are NOT treated as
-// granters here: whether one constituent may revoke a group root is unruled.
+// CASE_B_QUOTA_PER_REVOKER is S-7 rev 4's declared per-revoker quota (post-0.8.3.25
+// proposal, "How case (b) is carried"): case-(b) markers AND withdrawals, counted per
+// author across both kinds; past it a case-(b) revoke is 429 rate_limited and writes
+// nothing. One holder of a delegable capability can mint links offline without limit,
+// and every marker it writes is otherwise permanent.
+const CASE_B_QUOTA_PER_REVOKER = 1024
+
+// isCaseBRevoke: a `revoke` at the capability handler whose `capability` IS the
+// revoke target (params.token). S-7 rev 4: that request is decided by the case-(b)
+// predicate (granterMayRevoke) INSTEAD of normal capability verification, and a
+// revoke presenting any other capability is case (a).
+func isCaseBRevoke(exec Entity, handlerRel string) bool {
+	if op, _ := exec.Text("operation"); op != "revoke" || handlerRel != "system/capability" {
+		return false
+	}
+	capH, ok := exec.Bytes("capability")
+	if !ok {
+		return false
+	}
+	params, _ := paramsEntity(exec)
+	tokenH, ok := params.Bytes("token")
+	return ok && bytesEqual(capH, tokenH)
+}
+
+// granterMayRevoke is S-7 rev 4's case-(b) predicate (§6.2 "Who may revoke" (b)): the
+// target's chain verifies to this peer BY SIGNATURE AND ROOT ONLY — no expiry, no
+// revocation, no withdrawals (revoking a dead link is harmless; a marker is never
+// overwritten) — and the request's author is the `granter` of a SINGLE-granter link at
+// or above the target.
+//
+// A multi-granter root target: the author must be in `signers` AND carry a verifying
+// signature on the root; that revoke is a WITHDRAWAL of the author's own signature.
+// OUR READING (routed upstream): a constituent is a granter only for withdrawing its
+// own signature from that root — it is NOT "a granter of a link above" any descendant
+// of a group root, so its case-(b) revoke of a link below one is refused.
+//
+// BEFORE (rev 3, until 2026-10-07): this ran as a FALLBACK after check_permission
+// denied a request carrying some other capability that had passed verify_request; a
+// request carrying the target itself was verified as an ordinary capability (so its
+// grantee was the only one who could present it) and the granter could not.
 func granterMayRevoke(localPeer string, store *Store, exec Entity, included Included) bool {
 	author, ok := exec.Bytes("author")
 	if !ok {
@@ -1294,8 +1377,11 @@ func granterMayRevoke(localPeer string, store *Store, exec Entity, included Incl
 	}
 	resolve := capResolve(included, store)
 	target, ok := resolve(tokenH)
-	if !ok || verifyCapabilityChain(localPeer, store, target, included) != VerdictAllow {
+	if !ok || !chainVerifiesBySignatureAndRoot(localPeer, store, target, included) {
 		return false
+	}
+	if isMultisig(target) {
+		return constituentSigned(resolve, target, author, included)
 	}
 	chain, ok := collectChain(target, resolve)
 	if !ok {
@@ -1309,6 +1395,82 @@ func granterMayRevoke(localPeer string, store *Store, exec Entity, included Incl
 	return false
 }
 
+// constituentSigned: signer is in root's `signers` and has a verifying signature on it.
+func constituentSigned(resolve resolveFn, root Entity, signer []byte, included Included) bool {
+	gv, _ := root.Field("granter")
+	sv, ok := MapField(gv, "signers")
+	if !ok || sv.Kind != cbor.KindArray {
+		return false
+	}
+	for _, e := range sv.Array {
+		if e.Kind != cbor.KindBytes || !bytesEqual(e.Bytes, signer) {
+			continue
+		}
+		s, ok := resolve(signer)
+		if !ok {
+			return false
+		}
+		sgn, ok := findSignatureBy(root.Hash, signer, included)
+		return ok && VerifySignature(sgn, s)
+	}
+	return false
+}
+
+// chainVerifiesBySignatureAndRoot is the structural half of verifyCapabilityChain that
+// case (b) asks (S-7 rev 4): every link's signature verifies against its granter, the
+// links chain (parent.grantee == child.granter), and the root is this peer's — a
+// single granter whose peer_id is local, or a multi-granter root passing M3/M4/M6 with
+// withdrawals NOT consulted. Not asked: temporal validity, revocation, attenuation,
+// caveats, grantee resolution.
+func chainVerifiesBySignatureAndRoot(localPeer string, store *Store, cap Entity, included Included) bool {
+	resolve := capResolve(included, store)
+	chain, ok := collectChain(cap, resolve)
+	if !ok {
+		return false
+	}
+	root := chain[len(chain)-1]
+	if isMultisig(root) {
+		if !multisigRootOK(localPeer, resolve, root, included, nil) {
+			return false
+		}
+	} else {
+		gh, ok := root.Bytes("granter")
+		if !ok {
+			return false
+		}
+		g, ok := resolve(gh)
+		if !ok {
+			return false
+		}
+		if pid, ok := peerIDOf(g); !ok || pid != localPeer {
+			return false
+		}
+	}
+	for i, current := range chain {
+		if gh, ok := current.Bytes("granter"); ok {
+			sgn, sok := findSignature(current.Hash, included)
+			granter, gok := resolve(gh)
+			if !sok || !gok {
+				return false
+			}
+			signer, sigok := sgn.Bytes("signer")
+			if !sigok || !bytesEqual(signer, gh) || !VerifySignature(sgn, granter) {
+				return false
+			}
+		} else if !isMultisig(current) || i != len(chain)-1 {
+			return false // a multi-granter is root-only (M3)
+		}
+		if i < len(chain)-1 {
+			pg, pok := chain[i+1].Bytes("grantee")
+			cg, cok := current.Bytes("granter")
+			if !pok || !cok || !bytesEqual(pg, cg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func revocationMarkerExists(localPeer string, store *Store, h []byte) bool {
 	_, ok := store.GetAt(revocationMarkerPath(localPeer, h))
 	return ok
@@ -1318,17 +1480,44 @@ func revocationMarkerPath(localPeer string, h []byte) string {
 	return "/" + localPeer + "/system/capability/revocations/" + hexOf(h)
 }
 
-// inRevocationSubtree reports whether a canonical path lies under this peer's
-// grow-only revocation set (S-7): only `revoke` writes there.
-func inRevocationSubtree(localPeer, path string) bool {
-	prefix := "/" + localPeer + "/system/capability/revocations/"
-	return path == prefix[:len(prefix)-1] || startsWith(prefix, path)
+// withdrawalPath is S-7 rev 4's withdrawal of signer's signature from a multi-granter
+// root: system/capability/withdrawals/{hex(root)}/{hex(signer's system/peer)}, the
+// same hex convention as revocationMarkerPath.
+func withdrawalPath(localPeer string, root, signer []byte) string {
+	return "/" + localPeer + "/system/capability/withdrawals/" + hexOf(root) + "/" + hexOf(signer)
 }
+
+func withdrawalExists(localPeer string, store *Store, root, signer []byte) bool {
+	_, ok := store.GetAt(withdrawalPath(localPeer, root, signer))
+	return ok
+}
+
+// inGrowOnlySubtree reports whether a canonical path lies under one of this peer's
+// grow-only sets (S-7): the revocation markers (rev 3) and the multi-granter
+// withdrawals (rev 4). Only `revoke` writes there; every other write path refuses.
+// Segment-bounded: `…/withdrawalsX` is not inside.
+func inGrowOnlySubtree(localPeer, path string) bool {
+	for _, sub := range []string{"revocations", "withdrawals"} {
+		prefix := "/" + localPeer + "/system/capability/" + sub + "/"
+		if path == prefix[:len(prefix)-1] || startsWith(prefix, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// inRevocationSubtree is inGrowOnlySubtree (kept for the rev-3 tests).
+func inRevocationSubtree(localPeer, path string) bool { return inGrowOnlySubtree(localPeer, path) }
 
 // ── §5.2 verify-request (3-way verdict + carve-outs) ────────────────────────
 
 // verifyRequest returns the §5.2 verdict over the request envelope.
-func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
+//
+// caseB (S-7 rev 4): the request is a revoke carrying its target as `capability`
+// (isCaseBRevoke); the chain step is then granterMayRevoke instead of the ordinary
+// chain verification, and every failure of it is 403 capability_denied. The
+// target is resolved from included or the content store, as the chain is.
+func verifyRequest(localPeer string, store *Store, env Envelope, caseB bool) Verdict {
 	exec := env.Root
 	included := env.Included
 	sgn, ok := findSignature(exec.Hash, included)
@@ -1352,6 +1541,17 @@ func verifyRequest(localPeer string, store *Store, env Envelope) Verdict {
 	}
 	capH, ok := exec.Bytes("capability")
 	if !ok {
+		return VerdictAuthzDeny
+	}
+	if caseB {
+		// §4.10(b)'s structural bound still answers first (400 chain_depth_exceeded):
+		// it is a property of the chain, not of the predicate run over it.
+		if t, ok := capResolve(included, store)(capH); ok && chainExceedsDepth(store, t, included) {
+			return VerdictChainTooDeep
+		}
+		if granterMayRevoke(localPeer, store, exec, included) {
+			return VerdictAllow
+		}
 		return VerdictAuthzDeny
 	}
 	cap, ok := included.Get(capH)
@@ -1501,6 +1701,11 @@ func checkPathPermission(localPeer, operation, path string, token Entity, handle
 		// BEFORE (until 2026-10-05): no readability test here, so a grant with an
 		// unreadable `peers` or a non-map `constraints` made a path listable.
 		if !grantReadable(g) {
+			continue
+		}
+		// S-13 rev 4: at L2 the target handler is the tree handler, a built-in that
+		// declares no constraint keys — an entry carrying any is unreadable here.
+		if !constraintsDeclared(g, nil) {
 			continue
 		}
 		if !matchesScope(localPeer, handlerPattern, g.handlers, kindPath) {

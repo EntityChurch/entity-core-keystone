@@ -47,7 +47,7 @@ import EntityCore.Capability
   , Verdict (..)
   , canonicalize
   , checkCallerPath
-  , checkPermission
+  , checkPermissionDeclaring
   , coveredByCallerExclude
   , defaultSelfGrant
   , serveBoundOf
@@ -866,8 +866,9 @@ treePut p ctx = do
             -- S-7 (post-0.8.3.25 rev 3): the revocation set is grow-only and written
             -- only by `revoke`, so a tree put there — bind, overwrite or delete — is
             -- refused for every caller.
-            else if Cap.inRevocationSubtree (peerLocal p) path
-            then pure (errMsg 403 "permission_denied" "tree: the revocation set is written only by revoke")
+            -- Rev 4: the reservation also covers system/capability/withdrawals/.
+            else if Cap.inGrowOnlySubtree (peerLocal p) path
+            then pure (errMsg 403 "permission_denied" "tree: the revocation and withdrawal sets are written only by revoke")
             else do
               let params = entityField exec "params"
                   entity = params >>= (`field` "entity")
@@ -1096,8 +1097,17 @@ grantsFieldRefusal params = case params >>= (`field` "grants") of
 reqTtlOf :: Maybe Entity -> Maybe Word64
 reqTtlOf params = params >>= \pe -> uintField pe "ttl_ms"
 
-capabilityHandler :: Peer -> Resolver -> Entity -> Maybe Entity -> IO Outcome
-capabilityHandler p resolve exec callerCap = do
+-- | Post-0.8.3.25 rev 4 S-7: "Case-(b) markers count against a declared
+-- per-revoker quota (past it, 429 rate_limited)" — one holder of a delegable
+-- capability can mint links offline without limit, and every marker it writes is
+-- permanent. Counted per author (its system/peer hash), across markers AND
+-- withdrawals, atomically with the write ('Store.bindIfAbsentQuota'). Case (a)
+-- writes are not counted: they are authorized by a capability this peer issued.
+caseBQuotaPerRevoker :: Int
+caseBQuotaPerRevoker = 1024
+
+capabilityHandler :: Peer -> Resolver -> Maybe Cap.CaseB -> Entity -> Maybe Entity -> IO Outcome
+capabilityHandler p resolve caseB exec callerCap = do
   let op = fromMaybe "" (textField exec "operation")
       params = entityField exec "params"
       author = bytesField exec "author"
@@ -1132,10 +1142,30 @@ capabilityHandler p resolve exec callerCap = do
                         ++ [(VText "expires_at", VUInt ex) | Just ex <- [resolve tokenH >>= (`uintField` "expires_at")]]
                     )
                 )
-        -- Grow-only: a marker already bound is never overwritten (an atomic
-        -- bind-if-absent, so two concurrent revokes cannot race past the check).
-        _ <- Store.bindIfAbsent (peerStore p) (Cap.revocationMarkerPath (peerLocal p) tokenH) marker
-        pure (ok emptyParams)
+            withdrawal a =
+              makeEntity
+                "system/capability/withdrawal"
+                (VMap [(VText "token", VBytes tokenH), (VText "signer", VBytes a), (VText "revoked_at", VUInt t)])
+            -- Case (b) (rev 4): counted against the author's quota, in the same
+            -- transaction as the bind-if-absent. An already-bound path writes and
+            -- counts nothing and answers 200, as case (a) does.
+            counted a path e =
+              Store.bindIfAbsentQuota (peerStore p) a caseBQuotaPerRevoker path e >>= \case
+                Store.QOverQuota -> pure (errMsg 429 "rate_limited" "revoke: per-revoker case-(b) quota reached")
+                _ -> pure (ok emptyParams)
+        case (caseB, author) of
+          -- A constituent withdraws its own signature from a multi-granter root:
+          -- a withdrawal, never a revocation marker.
+          (Just Cap.CaseBWithdrawal, Just a) ->
+            counted a (Cap.withdrawalPath (peerLocal p) tokenH a) (withdrawal a)
+          (Just Cap.CaseBMarker, Just a) ->
+            counted a (Cap.revocationMarkerPath (peerLocal p) tokenH) marker
+          (Just _, Nothing) -> pure (errOc 403 "capability_denied") -- unreachable: verified author
+          -- Case (a). Grow-only: a marker already bound is never overwritten (an
+          -- atomic bind-if-absent, so two concurrent revokes cannot race past it).
+          (Nothing, _) -> do
+            _ <- Store.bindIfAbsent (peerStore p) (Cap.revocationMarkerPath (peerLocal p) tokenH) marker
+            pure (ok emptyParams)
     "configure" -> case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
       Just pp -> case policyPatternRefusal pp of
@@ -1201,6 +1231,11 @@ registerHandler p exec = case registerPattern exec of
               maxScope = case mapGet manifest "max_scope" of
                 Just ms@(VArray _) -> Just ms
                 _ -> Nothing
+              -- S-13 rev 4: the constraint keys the handler enforces travel from the
+              -- manifest onto the stored system/handler, where dispatch reads them.
+              constraintKeys = case mapGet manifest "constraint_keys" of
+                Just ks@(VArray _) -> Just ks
+                _ -> Nothing
               -- §6.13 `grant_scope = requested_scope or internal_scope or <default>`:
               -- ABSENT falls through, an explicit `[]` is kept ("MAY be empty — a
               -- valid scoping"). The final arm is §6.8's pinned default self-grant
@@ -1219,6 +1254,7 @@ registerHandler p exec = case registerPattern exec of
                           : maybe [] (\pp -> [(VText "expression_path", VText pp)]) exprPath
                           ++ maybe [] (\s -> [(VText "internal_scope", s)]) internalScope
                           ++ maybe [] (\ms -> [(VText "max_scope", ms)]) maxScope
+                          ++ maybe [] (\ks -> [(VText "constraint_keys", ks)]) constraintKeys
                       )
                   )
           -- (1) manifest at the pattern path.
@@ -1246,13 +1282,26 @@ registerHandler p exec = case registerPattern exec of
                   (VMap [(VText "pattern", VText pattern), (VText "grant", entData token)])
           pure (ok result)
 
+-- | A peer-relative path made absolute under the local peer.
+absPathOf :: Peer -> Text -> Text
+absPathOf p rel = "/" <> peerLocal p <> "/" <> rel
+
 -- | unregister (§6.2): reverse all five writes; grant-signature removed alongside
 -- the grant (writer symmetry). Installed types left in place (A-OC-009).
 unregisterHandler :: Peer -> Entity -> IO Outcome
 unregisterHandler p exec = case registerPattern exec of
   Left e -> pure e
+  Right pattern
+    -- S-7 (rev 3/4): the revocation and withdrawal sets are grow-only and written
+    -- only by revoke. unregister unbinds paths DERIVED from the caller's pattern, so
+    -- a pattern landing under system/capability/{revocations,withdrawals}/ would
+    -- delete a marker and revive the revoked chain. The same guard tree put uses,
+    -- applied to every path this handler unbinds that the pattern positions.
+    | any (Cap.inGrowOnlySubtree (peerLocal p) . absPathOf p)
+        [pattern, "system/handler/" <> pattern, "system/capability/grants/" <> pattern] ->
+        pure (errMsg 403 "permission_denied" "handler: the revocation and withdrawal sets are written only by revoke")
   Right pattern -> do
-    let absPath rel = "/" <> peerLocal p <> "/" <> rel
+    let absPath = absPathOf p
     mg <- Store.getAt (peerStore p) (absPath ("system/capability/grants/" <> pattern))
     case mg of
       Just g -> do
@@ -1522,6 +1571,18 @@ resolveHandler p path = do
               _ -> tryLen (i - 1)
   tryLen n
 
+-- | Post-0.8.3.25 rev 4 S-13: the constraint keys the handler at @pattern@ declares
+-- (enforces) — @constraint_keys@ on its stored @system/handler@ entity, absent =
+-- none. Built-in handlers are installed without it and so declare none. Read from
+-- the entity, NOT from the type registry (whose typedefs are a drift target pinned
+-- to the oracle and do not carry the field yet). A non-text member declares nothing.
+handlerConstraintKeys :: Peer -> Text -> IO [Text]
+handlerConstraintKeys p pattern = do
+  mh <- Store.getAt (peerStore p) ("/" <> peerLocal p <> "/" <> stripLocal p pattern)
+  pure $ case mh of
+    Just h | entType h == "system/handler", Just (VArray ks) <- field h "constraint_keys" -> [k | VText k <- ks]
+    _ -> []
+
 stripLocal :: Peer -> Text -> Text
 stripLocal p pattern =
   let prefix = "/" <> peerLocal p <> "/"
@@ -1590,14 +1651,15 @@ internalErrorResponse env =
 -- | A pure snapshot resolver over included ∪ content store (N8). Build it once per
 -- dispatch (after signature ingestion) so the capability verdict is a pure
 -- function of a fixed chain state.
-buildResolver :: Peer -> Envelope -> IO (ByteString -> Maybe Entity, ByteString -> Bool)
+buildResolver :: Peer -> Envelope -> IO (ByteString -> Maybe Entity, ByteString -> Bool, Cap.Withdrawn)
 buildResolver p env = do
   contentSnapshot <- Store.snapshotContentFn (peerStore p)
   treeSnapshot <- Store.snapshotTreeMember (peerStore p)
   let included = envIncluded env
       resolve h = case lookup h included of Just e -> Just e; Nothing -> contentSnapshot h
       revoked h = treeSnapshot (Cap.revocationMarkerPath (peerLocal p) h)
-  pure (resolve, revoked)
+      withdrawn root signer = treeSnapshot (Cap.withdrawalPath (peerLocal p) root signer)
+  pure (resolve, revoked, withdrawn)
 
 dispatch :: Peer -> Conn -> Envelope -> IO (Maybe Envelope)
 dispatch p conn env = do
@@ -1640,7 +1702,7 @@ dispatch p conn env = do
           then connectHandler p conn exec (envIncluded env)
           else do
             ingestSignatures p env
-            (resolve, revoked) <- buildResolver p env
+            (resolve, revoked, withdrawn) <- buildResolver p env
             t <- nowMs
             -- §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate
             -- used to sit inside the ReqAllow arm, so a pre-establishment EXECUTE naming a
@@ -1688,75 +1750,86 @@ dispatch p conn env = do
               -- alone and SERVED (200, or 404 on an unregistered path).
               else if not established
               then pure (errOc 401 "authentication_failed")
-              else case verifyRequest (peerLocal p) t revoked resolve env of
-              ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
-              ReqAuthnFail -> pure (errOc 401 "authentication_failed")
-              ReqAuthzDeny -> pure (errOc 403 "capability_denied")
-              ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
-              ReqAllow -> do
-                -- (The §1.4 address gate that used to sit here has moved ABOVE the
-                -- verdict — §4.7 0.8.2.6 orders it before authentication, and since
-                -- post-0.8.3.24 rev 1 X-2 invalid_path is there too, in every state.
-                -- Reaching this arm at all means the path is local and valid; the
-                -- re-test below is the consume-the-error belt, unreachable.)
-                let path = addrPath
-                -- §1.4 dispatch_path: validate_absolute_path(canonical) MUST be
-                -- consumed — an error is 400 invalid_path (0.8.2.20). Every arm: no
-                -- peer-id first segment (a NEVER_MATCH path, `/foo/...`), and the
-                -- 0.8.3.21 non-canonical peer-id segment (R-u). Until this sweep the
-                -- path went straight to handler resolution and answered 404.
-                if not (Cap.validateAbsolutePath path)
-                  then pure (errMsg 400 "invalid_path" uri)
-                  else do
-                    mres <- resolveHandler p path
-                    case mres of
-                      Nothing -> pure (errMsg 404 "handler_not_found" path)
-                      Just (pattern, _suffix) -> do
-                        let callerCap = bytesField exec "capability" >>= includedGet env
-                        case callerCap of
-                          Nothing -> pure (errOc 403 "capability_denied")
-                          Just cap -> do
-                            let granterPeer = fromMaybe (peerLocal p) (resolveGranterPeerId resolve cap)
-                                -- §6.2 / S-7 (b) (post-0.8.3.25 rev 3): a `revoke` the caller
-                                -- holds no capability for is still authorized when the caller
-                                -- granted a link on the target's chain, which verifies here.
-                                granterRevokes =
-                                  stripLocal p pattern == "system/capability"
-                                    && textField exec "operation" == Just "revoke"
-                                    && Cap.granterMayRevoke (peerLocal p) t resolve (envIncluded env) exec
-                            case checkPermission (peerLocal p) granterPeer exec cap pattern of
-                              Deny | not granterRevokes -> pure (errOc 403 "capability_denied")
-                              -- §6.5 (0.8.3.13): the handler grant is validated AFTER
-                              -- check_permission — so a caller check_permission refuses
-                              -- sees one answer whatever the grant's state — and BEFORE
-                              -- the handler step, for EVERY handler, language-native or
-                              -- entity-native: "a missing grant is never passed over"
-                              -- (§9.1). A request failing both the grant and the body is
-                              -- permission_denied, never 501.
-                              _ -> validateOwnGrant p t pattern >>= \case
-                               Nothing -> pure (errOc 403 "permission_denied")
-                               -- §6.3 needs the OWNING handler's pattern and the
-                               -- caller's capability; both were just computed here,
-                               -- so they are CARRIED rather than recomputed
-                               -- (0.8.2.23). So is the validated own grant.
-                               Just ownGrant -> case stripLocal p pattern of
-                                "system/tree" -> do
-                                  -- §6.3 serve_bound, fed from the resolved handler at
-                                  -- the dispatch site and carried (0.8.3.2).
-                                  bound <- serveBound p pattern
-                                  treeHandler p (DispatchCtx exec callerCap pattern bound)
-                                "system/capability" -> capabilityHandler p resolve exec callerCap
-                                "system/handler" -> handlersHandler p exec
-                                "system/type" -> typesHandler p exec
-                                "system/validate/echo" -> echoHandler p exec
-                                -- §1.4 PD-2 needs the OWNING handler's pattern (Dimension 1
-                                -- is matched peer-relative), the resolver + revocation
-                                -- predicate (to verify a presented credential) and the
-                                -- parent `included` (the §7a.2a bundle base). All four were
-                                -- computed above, so they are CARRIED rather than recomputed.
-                                "system/validate/dispatch-outbound" ->
-                                  dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
-                                _ -> entityNativeDispatch p pattern
+              else do
+                -- Rev 4 S-7: a revoke at system/capability whose capability IS its
+                -- target is case (b), decided in verify_request's chain step.
+                let atCapability = addrPath == "/" <> peerLocal p <> "/system/capability"
+                    authorized caseB = do
+                      -- (The §1.4 address gate that used to sit here has moved ABOVE the
+                      -- verdict — §4.7 0.8.2.6 orders it before authentication, and since
+                      -- post-0.8.3.24 rev 1 X-2 invalid_path is there too, in every state.
+                      -- Reaching this arm at all means the path is local and valid; the
+                      -- re-test below is the consume-the-error belt, unreachable.)
+                      let path = addrPath
+                      -- §1.4 dispatch_path: validate_absolute_path(canonical) MUST be
+                      -- consumed — an error is 400 invalid_path (0.8.2.20). Every arm: no
+                      -- peer-id first segment (a NEVER_MATCH path, `/foo/...`), and the
+                      -- 0.8.3.21 non-canonical peer-id segment (R-u). Until this sweep the
+                      -- path went straight to handler resolution and answered 404.
+                      if not (Cap.validateAbsolutePath path)
+                        then pure (errMsg 400 "invalid_path" uri)
+                        else do
+                          mres <- resolveHandler p path
+                          case mres of
+                            Nothing -> pure (errMsg 404 "handler_not_found" path)
+                            Just (pattern, _suffix) -> do
+                              let callerCap = bytesField exec "capability" >>= includedGet env
+                              case callerCap of
+                                Nothing -> pure (errOc 403 "capability_denied")
+                                Just cap -> do
+                                  let granterPeer = fromMaybe (peerLocal p) (resolveGranterPeerId resolve cap)
+                                  -- S-13 rev 4: the TARGET handler's declared constraint keys;
+                                  -- a grant entry carrying any other key is skipped.
+                                  declared <- handlerConstraintKeys p pattern
+                                  -- Rev 4 S-7 case (b) was authorized by its own predicate in
+                                  -- verify_request and needs no capability: check_permission
+                                  -- is not consulted for it. (The rev-3 fall-back — case (b)
+                                  -- after a Deny of the caller's OWN capability — is gone: a
+                                  -- revoke presenting a non-target capability is case (a).)
+                                  let verdict = case caseB of
+                                        Just _ | stripLocal p pattern == "system/capability" -> Allow
+                                        Just _ -> Deny -- belt: case (b) is only ever a revoke at system/capability
+                                        Nothing -> checkPermissionDeclaring declared (peerLocal p) granterPeer exec cap pattern
+                                  case verdict of
+                                    Deny -> pure (errOc 403 "capability_denied")
+                                    -- §6.5 (0.8.3.13): the handler grant is validated AFTER
+                                    -- check_permission — so a caller check_permission refuses
+                                    -- sees one answer whatever the grant's state — and BEFORE
+                                    -- the handler step, for EVERY handler, language-native or
+                                    -- entity-native: "a missing grant is never passed over"
+                                    -- (§9.1). A request failing both the grant and the body is
+                                    -- permission_denied, never 501.
+                                    _ -> validateOwnGrant p t pattern >>= \case
+                                     Nothing -> pure (errOc 403 "permission_denied")
+                                     -- §6.3 needs the OWNING handler's pattern and the
+                                     -- caller's capability; both were just computed here,
+                                     -- so they are CARRIED rather than recomputed
+                                     -- (0.8.2.23). So is the validated own grant.
+                                     Just ownGrant -> case stripLocal p pattern of
+                                      "system/tree" -> do
+                                        -- §6.3 serve_bound, fed from the resolved handler at
+                                        -- the dispatch site and carried (0.8.3.2).
+                                        bound <- serveBound p pattern
+                                        treeHandler p (DispatchCtx exec callerCap pattern bound)
+                                      "system/capability" -> capabilityHandler p resolve caseB exec callerCap
+                                      "system/handler" -> handlersHandler p exec
+                                      "system/type" -> typesHandler p exec
+                                      "system/validate/echo" -> echoHandler p exec
+                                      -- §1.4 PD-2 needs the OWNING handler's pattern (Dimension 1
+                                      -- is matched peer-relative), the resolver + revocation
+                                      -- predicate (to verify a presented credential) and the
+                                      -- parent `included` (the §7a.2a bundle base). All four were
+                                      -- computed above, so they are CARRIED rather than recomputed.
+                                      "system/validate/dispatch-outbound" ->
+                                        dispatchOutboundHandler p conn exec ownGrant t resolve revoked (envIncluded env)
+                                      _ -> entityNativeDispatch p pattern
+                case verifyRequest (peerLocal p) t revoked withdrawn atCapability resolve env of
+                  ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")
+                  ReqAuthnFail -> pure (errOc 401 "authentication_failed")
+                  ReqAuthzDeny -> pure (errOc 403 "capability_denied")
+                  ReqChainTooDeep -> pure (errOc 400 "chain_depth_exceeded")
+                  ReqAllow -> authorized Nothing
+                  ReqAllowCaseB k -> authorized (Just k)
       let response = makeResponse requestId (ocStatus outcome) (ocResult outcome)
       pure (Just (Envelope response (ocIncluded outcome)))
 

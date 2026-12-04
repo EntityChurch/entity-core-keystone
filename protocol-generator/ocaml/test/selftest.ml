@@ -695,6 +695,10 @@ let () =
   M1_s7.s7 ~check;
   (* post-0.8.3.25 rev 3 S-13 (2026-10-06): delegation_caveats fail closed, on every link. *)
   M1_s13.s13 ~check;
+  (* post-0.8.3.25 rev 4 (2026-10-07): case (b) carried as the target, multi-granter
+     withdrawal and count, the per-revoker quota, grow-only withdrawals, S-13's
+     undeclared constraint key skips the entry. *)
+  M1_rev4.rev4 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -772,8 +776,12 @@ let () =
      1026 = 1023 + 3 (2026-10-06, S-7 grow-only under concurrency, test/m1_s7.ml S7e):
      Store.bind_if_absent binds an empty path, reports false on a bound one, and the
      first binding survives -- revoke writes its marker through it (go b0554cae).
+     1090 = 1026 + 64 (2026-10-07, post-0.8.3.25 rev 4, test/m1_rev4.ml): S-7 case (b)
+     carried as the target, multi-granter withdrawal and count, the per-revoker quota,
+     grow-only withdrawals/; S-13's undeclared constraint key skips the entry. S7d's six
+     rows re-pointed from granter_may_revoke to case_b_decide (count unchanged).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1026 in
+  let floor = 1090 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

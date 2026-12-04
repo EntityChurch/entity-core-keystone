@@ -34,6 +34,8 @@ module EntityCore.Store
   , getByHash
   , bind
   , bindIfAbsent
+  , QuotaBind (..)
+  , bindIfAbsentQuota
   , unbind
   , hashAt
   , getAt
@@ -76,11 +78,14 @@ data Store = Store
   , stTree :: TVar (Map Text ByteString) -- ^ path → content_hash
   , stContentConsumers :: TVar [ContentStoreEvent -> IO ()]
   , stTreeConsumers :: TVar [TreeChangeEvent -> IO ()]
+  , stQuota :: TVar (Map ByteString Int)
+    -- ^ per-key write counts for 'bindIfAbsentQuota' (the S-7 rev 4 per-revoker
+    -- quota). In memory, as the store itself is.
   }
 
 newStore :: IO Store
 newStore =
-  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO []
+  Store <$> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTVarIO [] <*> newTVarIO Map.empty
 
 -- | Register an emit consumer (§6.10 consumer-registration primitive). Reachable
 -- any time, incl. post-bootstrap. Delivery is sync-inline (impl-defined §9.4).
@@ -132,22 +137,46 @@ bindIfAbsent :: Store -> Text -> Entity -> IO Bool
 bindIfAbsent = bindWhen (== Nothing)
 
 bindWhen :: (Maybe ByteString -> Bool) -> Store -> Text -> Entity -> IO Bool
-bindWhen admit st path e = do
+bindWhen admit st path e = (== QBound) <$> bindWhenQuota admit Nothing st path e
+
+-- | What 'bindIfAbsentQuota' did.
+data QuotaBind = QBound | QAlreadyBound | QOverQuota
+  deriving (Eq, Show)
+
+-- | 'bindIfAbsent' that also counts against @key@'s quota of @limit@ writes, in ONE
+-- transaction: a bound path is 'QAlreadyBound' (nothing written, nothing counted);
+-- otherwise a key already at @limit@ is 'QOverQuota' (nothing written); otherwise
+-- the bind happens and the count goes up. No check-then-act window, so concurrent
+-- writers cannot overshoot the limit at all (post-0.8.3.25 rev 4 S-7's per-revoker
+-- quota rests on this).
+bindIfAbsentQuota :: Store -> ByteString -> Int -> Text -> Entity -> IO QuotaBind
+bindIfAbsentQuota st key limit = bindWhenQuota (== Nothing) (Just (key, limit)) st
+
+bindWhenQuota :: (Maybe ByteString -> Bool) -> Maybe (ByteString, Int) -> Store -> Text -> Entity -> IO QuotaBind
+bindWhenQuota admit quota st path e = do
   r <- atomically $ do
     tm <- readTVar (stTree st)
     let !prev = Map.lookup path tm
+    -- The quota map is read only by a quota'd bind, so ordinary binds never
+    -- conflict with it.
+    overQuota <- case quota of
+      Just (k, limit) -> (>= limit) . Map.findWithDefault 0 k <$> readTVar (stQuota st)
+      Nothing -> pure False
     if not (admit prev)
-      then pure Nothing
+      then pure (Left QAlreadyBound)
+      else if overQuota
+      then pure (Left QOverQuota)
       else do
+        forM_ quota $ \(k, _) -> modifyTVar' (stQuota st) (Map.insertWith (+) k 1)
         cm <- readTVar (stContent st)
         let !cNew = not (Map.member (entHash e) cm)
             !chg = prev /= Just (entHash e)
         when cNew $ writeTVar (stContent st) (Map.insert (entHash e) e cm)
         writeTVar (stTree st) (Map.insert path (entHash e) tm)
-        pure (Just (cNew, prev, chg))
+        pure (Right (cNew, prev, chg))
   case r of
-    Nothing -> pure False
-    Just (contentNew, previous, changed) -> do
+    Left q -> pure q
+    Right (contentNew, previous, changed) -> do
       when contentNew $ do
         cs <- readTVarIO (stContentConsumers st)
         forM_ cs $ \f -> f (ContentStoreEvent (entHash e) e)
@@ -155,7 +184,7 @@ bindWhen admit st path e = do
         ts <- readTVarIO (stTreeConsumers st)
         forM_ ts $ \f ->
           f (TreeChangeEvent (deriveEventType previous (Just (entHash e))) path (Just (entHash e)) previous)
-      pure True
+      pure QBound
 
 unbind :: Store -> Text -> IO ()
 unbind st path = do

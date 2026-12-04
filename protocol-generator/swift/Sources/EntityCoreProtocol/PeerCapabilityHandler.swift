@@ -44,6 +44,18 @@ extension Peer {
                 return try errorResponse(requestID: requestID, status: 400, code: "ambiguous_resource")
             }
             let pattern = patternFromHandlerResource(first)
+            // S-7 rev 4: "the reservation binds every write path", not one handler.
+            // unregister unbinds paths derived from the pattern, so a pattern naming a
+            // revocation marker or a withdrawal DELETED it and revived a revoked chain
+            // (found 2026-10-07; same shape as go). Same predicate as the tree put guard.
+            let p = identity.peerID
+            let unbound = ["/" + p + "/" + pattern,
+                           "/" + p + "/system/capability/grants/" + pattern,
+                           "/" + p + "/system/handler/" + pattern]
+            if unbound.contains(where: inGrowOnlySubtree) {
+                return try errorResponse(requestID: requestID, status: 403, code: "permission_denied",
+                    message: "unregister: the revocation and withdrawal sets are written only by revoke")
+            }
             try await unregisterHandler(pattern: pattern)
             let ok = try Model.emptyParams()
             return try okResponse(requestID: requestID, result: ok)
@@ -233,16 +245,43 @@ extension Peer {
         // overwritten (a second revoke is a no-op success, and keeps the first record).
         // The check and the write are ONE actor step (`bindIfAbsent`): a separate
         // isBound-then-bind lets two racing revokes both pass the check.
+        let author = ctx.execute.data.bytesAt("author")
+        var revokedToken = ctx.included[HashKey(token)]
+        if revokedToken == nil { revokedToken = await store.getByHash(token) }
+        // Post-0.8.3.25 rev 4 S-7: a revoke whose `capability` IS the target is case (b),
+        // already decided by `verifyRequest`'s case-(b) predicate (the dispatcher ran no
+        // check_permission for it). Its writes count against the per-revoker quota.
+        let caseB = isCaseBRevoke(ctx.execute)
+        if caseB, let author, let target = revokedToken, Capability.isMultiSig(target) {
+            // A constituent's case-(b) revoke of a K-of-N root WITHDRAWS its own signature
+            // (`caseBPermits` admitted it only as a signer with a verifying signature) —
+            // a withdrawal, never a revocation marker.
+            let record = try Model.make(type: "system/capability/withdrawal", data: .textMap([
+                ("token", .bytes(token)), ("signer", .bytes(author)), ("revoked_at", .uint(nowMillis())),
+            ]))
+            let outcome = await store.bindIfAbsentCounted(path: withdrawalPath(token, signer: author), record.entity,
+                                                          revoker: author, limit: caseBQuotaPerRevoker)
+            if outcome == .overQuota {
+                return try errorResponse(requestID: requestID, status: 429, code: "rate_limited")
+            }
+            return try okResponse(requestID: requestID, result: try Model.emptyParams())
+        }
         let markerPath = revocationMarkerPath(token)
         var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
         // §3.6 (S-7): who revoked, and the revoked token's own `expires_at` (when it
         // resolves) — the latter is what bounds the marker's eventual removal.
-        if let author = ctx.execute.data.bytesAt("author") { fields.append(("revoked_by", .bytes(author))) }
-        var revokedToken = ctx.included[HashKey(token)]
-        if revokedToken == nil { revokedToken = await store.getByHash(token) }
+        if let author { fields.append(("revoked_by", .bytes(author))) }
         if let exp = revokedToken?.data.uintAt("expires_at") { fields.append(("expires_at", .uint(exp))) }
         let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
-        _ = await store.bindIfAbsent(path: markerPath, marker.entity)
+        if caseB, let author {
+            let outcome = await store.bindIfAbsentCounted(path: markerPath, marker.entity,
+                                                          revoker: author, limit: caseBQuotaPerRevoker)
+            if outcome == .overQuota {
+                return try errorResponse(requestID: requestID, status: 429, code: "rate_limited")
+            }
+        } else {
+            _ = await store.bindIfAbsent(path: markerPath, marker.entity)
+        }
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)
     }

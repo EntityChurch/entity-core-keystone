@@ -10,6 +10,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- **A RESERVATION ENFORCED AT ONE HANDLER IS A RESERVATION OF THAT HANDLER — enumerate every writer of the path,
+  and every conjunct of the rule.** 2026-10-07, building rev 4 on M1. The revocation set was "grow-only" on all five
+  because `tree:put` refused writes under it; `system/handler` `unregister` unbinds paths derived from the caller's
+  pattern and deleted a marker with `200`, reviving the revoked chain — on all five. The wire check (K-23
+  marker-delete) also deleted through `tree`, so peer and check shared the one path, and `0F` was silent. Same session,
+  same shape in a predicate: landed §5.5 M6 is *"in `signers` AND has signed"*; all five checked membership only, and
+  the pin drives only *not listed*. **Mechanism:** a rule stated about a path (or a conjunction) is implemented at the
+  first writer (or conjunct) a test reaches, and the test is written from the same reading. **Enforcement:** each M1
+  peer now has a dispatch-path row deleting a marker through `unregister` and a *listed, unsigned* M6 row (commits
+  `00ba7386`…`9041169e`); the wire vectors are asked of go (`-07-a` §4.2a). **When you build a reservation, grep for
+  every `unbind`/`delete`/`bind` reachable from a handler — not just the tree's — and give each its row.**
+
 - A LANGUAGE'S "absent" AND "present but wrong type" COLLAPSE IN THE OBVIOUS ACCESSOR — and on a temporal field that is a fail-OPEN
 - §5.5a's per-link granter frames scope the RESOURCE dimension ONLY — applying them to handlers/operations/peers is invisible until a DELEGATED cap arrives
 - A WRONG DENIAL CAN STAND IN FOR A MISSING CHECK, AND FIXING THE DENIAL IS THE ONLY THING THAT EXPOSES IT — so a fix that makes a peer's FAIL COUNT GO UP is a finding, not a regression

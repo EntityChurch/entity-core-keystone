@@ -28,6 +28,17 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 296 -> 298 (2026-10-07): RevocationRev4Tests +2 — two defects found in go, both present
+# here. testUnregisterCannotUnbindGrowOnly: system/handler unregister refuses a pattern under the
+# grow-only revocations/ or withdrawals/ (403 permission_denied, entry intact; RED: 200 and both
+# entries unbound). testM6LocalInSignersButUnsignedIsDenied: landed section 5.5 M6 "local peer in
+# signers AND signed" on the NORMAL path (RED: a 2-of-3 root signed only by the other two read 404).
+# RAISED 283 -> 296 (2026-10-07): RevocationRev4Tests 13 — post-0.8.3.25 REVISION 4 on M1: S-7 case
+# (b) carried as the target (decided in verify_request by signature and root + author-as-granter,
+# no expiry, no revocation; the rev-3 fallback after a check_permission deny removed), K-of-N
+# withdrawal + the unwithdrawn-signature count, the per-revoker quota (1024, 429 rate_limited;
+# end-to-end at the real constant, plus a store-level concurrency row), grow-only withdrawals/,
+# and S-13's constraints half (an undeclared key skips the entry). Red first: 29 failures.
 # RAISED 282 -> 283 (2026-10-06): RevocationEveryLinkTests +1, testS7BindIfAbsentKeepsTheFirstBinding —
 # S-7 grow-only under concurrency: revoke binds its marker via Store.bindIfAbsent (one actor step,
 # ported from go b0554cae); a second call on a bound path reports false and the first binding survives.
@@ -104,7 +115,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-283}"
+FLOOR="${SWIFT_TEST_FLOOR:-298}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

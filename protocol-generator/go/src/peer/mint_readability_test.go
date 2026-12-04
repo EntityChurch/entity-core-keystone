@@ -214,7 +214,7 @@ func TestQ1ScopeReadability(t *testing.T) {
 	}
 	permits := func(target string, g cbor.Value) bool {
 		exec := MakeExecute("q1", "/"+target+"/app/x", "get", mustEntity("primitive/any", emptyMap()))
-		return checkPermission(L, L, exec, tok(g), "/"+L+"/system/tree")
+		return checkPermission(L, L, exec, tok(g), "/"+L+"/system/tree", nil)
 	}
 	// ABSENT peers takes its default {include:[local]}: local admitted, foreign not.
 	if !permits(L, star("", nil)) || permits(X, star("", nil)) {

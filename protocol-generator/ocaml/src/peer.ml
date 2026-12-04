@@ -971,7 +971,14 @@ let req_grants_of params : (Cbor.t list, outcome) result =
 let req_ttl_of (params : Model.entity option) : int64 option =
   Option.bind params (fun p -> Model.uint_field p "ttl_ms")
 
-let capability_handler (t : t) ?(included = []) (exec : Model.entity) ~(caller_cap : Model.entity option) : outcome =
+(* CASE_B_QUOTA_PER_REVOKER (post-0.8.3.25 rev 4, S-7 "How case (b) is carried"):
+   "Case-(b) markers count against a declared per-revoker quota (past it, 429
+   rate_limited)" -- one holder of a delegable capability can mint links offline
+   without limit, and every marker it writes is permanent. Withdrawals count in the
+   same per-author total. *)
+let case_b_quota_per_revoker = 1024
+
+let capability_handler (t : t) ?(included = []) ?(case_b = false) (exec : Model.entity) ~(caller_cap : Model.entity option) : outcome =
   let op = Option.value ~default:"" (Model.text_field exec "operation") in
   let params = entity_field exec "params" in
   let author = Model.bytes_field exec "author" in
@@ -1007,22 +1014,48 @@ let capability_handler (t : t) ?(included = []) (exec : Model.entity) ~(caller_c
          overwritten (a second revoke answers 200 and changes nothing). The check and
          the write are ONE store step ([Store.bind_if_absent]): a separate
          exists-then-bind lets two racing revokes both pass the check. *)
-      | Some token_h ->
-          (* The marker records who revoked ([revoked_by], the EXECUTE's author) and
-             the revoked capability's [expires_at] when it resolves -- the bound past
-             which the peer itself may later drop the entry (S-7). *)
-          let expires_at =
-            Option.bind (Capability.resolve included t.store token_h) (fun tok -> Model.uint_field tok "expires_at")
+      | Some token_h -> (
+          let target = Capability.resolve included t.store token_h in
+          (* S-7 rev 4: a case-(b) revoke of a multi-granter root (the dispatcher has
+             already decided the author is a signer that signed it) is a WITHDRAWAL of
+             the author's own signature, never a marker on the root. *)
+          let withdraw = case_b && (match target with Some tok -> Capability.is_multisig tok | None -> false) in
+          let path, entity =
+            if withdraw then
+              let signer = Option.value ~default:"" author in
+              ( Capability.withdrawal_path ~local_peer:t.local_peer ~root:token_h ~signer,
+                Model.make ~typ:"system/capability/withdrawal"
+                  (Cbor.Map
+                     [ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "signer", Cbor.Bytes signer);
+                       (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ]) )
+            else
+              (* The marker records who revoked ([revoked_by], the EXECUTE's author) and
+                 the revoked capability's [expires_at] when it resolves -- the bound past
+                 which the peer itself may later drop the entry (S-7). *)
+              let expires_at = Option.bind target (fun tok -> Model.uint_field tok "expires_at") in
+              ( Capability.revocation_marker_path ~local_peer:t.local_peer token_h,
+                Model.make ~typ:"system/capability/revocation"
+                  (Cbor.Map
+                     ([ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ]
+                      @ (match author with Some a -> [ (Cbor.Text "revoked_by", Cbor.Bytes a) ] | None -> [])
+                      @ match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> [])) )
           in
-          let marker =
-            Model.make ~typ:"system/capability/revocation"
-              (Cbor.Map
-                 ([ (Cbor.Text "token", Cbor.Bytes token_h); (Cbor.Text "revoked_at", Cbor.Uint (now_ms ())) ]
-                  @ (match author with Some a -> [ (Cbor.Text "revoked_by", Cbor.Bytes a) ] | None -> [])
-                  @ match expires_at with Some e -> [ (Cbor.Text "expires_at", Cbor.Uint e) ] | None -> []))
-          in
-          ignore (Store.bind_if_absent t.store ~path:(Capability.revocation_marker_path ~local_peer:t.local_peer token_h) marker);
-          ok Wire.empty_params)
+          if not case_b then begin
+            ignore (Store.bind_if_absent t.store ~path entity);
+            ok Wire.empty_params
+          end
+          else
+            (* S-7 rev 4: case-(b) markers AND withdrawals are charged to ONE per-author
+               quota; the presence check, the quota check, the bind and the increment
+               are one store critical section, so racing revokes cannot overshoot it. A
+               target already marked / withdrawn answers 200 and charges nothing. *)
+            match
+              Store.bind_if_absent_counted t.store
+                ~counter:("case-b-revoker:" ^ Option.value ~default:"" author)
+                ~limit:case_b_quota_per_revoker ~path entity
+            with
+            | `Bound | `Present -> ok Wire.empty_params
+            | `Over_limit -> err 429 "rate_limited" ~message:"revoke: the per-revoker case-(b) quota is exhausted"))
   | "configure" -> (
       let configure_entry pp =
         match params with
@@ -1145,7 +1178,13 @@ let register (t : t) (exec : Model.entity) : outcome =
                      survive onto the handler entity or serve_bound cannot see it. It
                      was declared in the type floor and carried nowhere until
                      2026-10-01. *)
-                  @ (match max_scope with Some m -> [ (Cbor.Text "max_scope", m) ] | None -> [])))
+                  @ (match max_scope with Some m -> [ (Cbor.Text "max_scope", m) ] | None -> [])
+                  (* constraint_keys (S-13 rev 4): the constraint keys the handler
+                     enforces, read by the dispatcher from THIS entity. Carried as
+                     declared; the dispatcher reads only its text members. *)
+                  @ (match Model.map_get manifest "constraint_keys" with
+                     | Some (Cbor.Array _ as k) -> [ (Cbor.Text "constraint_keys", k) ]
+                     | _ -> [])))
           in
           Store.bind t.store ~path:(abs pattern) handler_e;
           (* (2) associated types at system/type/{type_name}. *)
@@ -1178,6 +1217,15 @@ let register (t : t) (exec : Model.entity) : outcome =
 let unregister (t : t) (exec : Model.entity) : outcome =
   match register_pattern exec with
   | Error e -> e
+  | Ok pattern when
+      (let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
+       List.exists (Capability.in_revocation_subtree ~local_peer:t.local_peer)
+         [ abs pattern; abs ("system/capability/grants/" ^ pattern); abs ("system/handler/" ^ pattern) ]) ->
+      (* S-7 rev 4: "the reservation binds every write path", not one handler. unregister
+         unbinds paths derived from the pattern, so before 2026-10-07 a pattern naming a
+         revocation marker or a withdrawal DELETED it and revived a revoked chain (same
+         shape as go). Same predicate as the tree put guard (revocations/ + withdrawals/). *)
+      err 403 "permission_denied" ~message:"unregister: the revocation and withdrawal sets are written only by revoke"
   | Ok pattern ->
       let abs rel = "/" ^ t.local_peer ^ "/" ^ rel in
       (match Store.get_at t.store ~path:(abs ("system/capability/grants/" ^ pattern)) with
@@ -1657,7 +1705,18 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
         else
-        match Capability.verify_request ~local_peer:t.local_peer ~store:t.store env with
+        (* S-7 case (b), carried as the target (post-0.8.3.25 rev 4): a revoke at
+           system/capability whose `capability` IS [params.token] is decided by the
+           case-(b) predicate inside verify_request's chain step, and check_permission
+           is not asked -- there is no covering capability in that request to ask about. *)
+        let case_b =
+          Model.text_field exec "operation" = Some "revoke"
+          && Capability.revoke_target_is_capability exec
+          && (match resolve_handler t addr_path with
+              | Some (pat, _) -> String.equal (strip_local t pat) "system/capability"
+              | None -> false)
+        in
+        match Capability.verify_request ~case_b ~local_peer:t.local_peer ~store:t.store env with
         | exception Capability.Unresolvable_grantee -> err 401 "unresolvable_grantee"
         | Capability.Req_authn_fail -> err 401 "authentication_failed"
         | Capability.Req_authz_deny -> err 403 "capability_denied"
@@ -1685,18 +1744,22 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                         | Some p -> p
                         | None -> t.local_peer
                       in
-                      (* S-7 (b) (post-0.8.3.25 rev 3): when check_permission denies, a
-                         [revoke] on system/capability is still authorized for a caller
-                         that is a granter of a link on the target's chain, which must
-                         verify to this peer (Capability.granter_may_revoke). *)
-                      let granter_revokes () =
-                        String.equal (strip_local t pattern) "system/capability"
-                        && Model.text_field exec "operation" = Some "revoke"
-                        && Capability.granter_may_revoke ~local_peer:t.local_peer ~store:t.store exec env.Model.included
+                      (* S-13 rev 4: the target handler's declared constraint keys, read
+                         from its stored system/handler; absent = none (every built-in). *)
+                      let constraint_keys =
+                        match Option.bind (Store.get_at t.store ~path:pattern) (fun he -> Model.field he "constraint_keys") with
+                        | Some (Cbor.Array l) -> List.filter_map (function Cbor.Text k -> Some k | _ -> None) l
+                        | _ -> []
                       in
-                      match Capability.check_permission ~local_peer:t.local_peer ~granter_peer exec cap ~handler_pattern:pattern with
-                      | Capability.Deny when not (granter_revokes ()) -> err 403 "capability_denied"
-                      | Capability.Deny | Capability.Allow -> (
+                      let permitted =
+                        case_b
+                        || Capability.check_permission ~constraint_keys ~local_peer:t.local_peer ~granter_peer exec cap
+                             ~handler_pattern:pattern
+                           = Capability.Allow
+                      in
+                      match permitted with
+                      | false -> err 403 "capability_denied"
+                      | true -> (
                           (* §6.5 (0.8.3.13): "The handler grant is validated AFTER
                              check_permission, and before the handler step [MUST]."
                              Order: 404 handler_not_found (resolution) -> 403
@@ -1724,7 +1787,7 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              is named for the owner because that is what the
                              parameter means. *)
                           | "system/tree" -> tree_handler t ~caller_cap ~pattern exec
-                          | "system/capability" -> capability_handler t ~included:env.Model.included exec ~caller_cap
+                          | "system/capability" -> capability_handler t ~included:env.Model.included ~case_b exec ~caller_cap
                           | "system/handler" -> handlers_handler t exec
                           | "system/type" -> types_handler t exec
                           (* §7a conformance handlers — only resolvable when bootstrapped

@@ -77,7 +77,7 @@ good()  { printf '  ok: %s\n' "$1"; }
 cd "$ROOT" || exit 2
 
 stage 1 "build both impls"
-podman run $CAPS --rm --network=none -v "$ROOT":/work:Z -w /work "$CIMG" bash -c '
+podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z -w /work "$CIMG" bash -c '
   cmake -S /work/ffi-generator/c-abi/entity-core-codec-ffi-c -B /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build \
         -DCMAKE_BUILD_TYPE=Release >/dev/null 2>&1
   cmake --build /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build -j4 >/dev/null 2>&1
@@ -87,7 +87,7 @@ podman run $CAPS --rm --network=none -v "$ROOT":/work:Z -w /work "$CIMG" bash -c
 # The Rust impl has no vendored crate closure, so this needs the network. Say so
 # rather than failing silently on an air-gapped host: a stage that cannot run is
 # reported, never skipped quietly.
-if podman run $CAPS --rm -v "$ROOT":/work:Z -v kc-cargo:/cargo "$RIMG" \
+if podman run $CAPS --security-opt label=disable --rm -v "$ROOT":/work:Z -v kc-cargo:/cargo "$RIMG" \
      sh -c "cd /work/ffi-generator/c-abi/entity-core-codec-ffi-rust && cargo build --release --locked" >/dev/null 2>&1; then
   good "Rust .so built"
 else
@@ -95,7 +95,7 @@ else
 fi
 
 stage 2 "C regression_test (floor: $FLOOR_REGRESSION)"
-OUT=$(podman run $CAPS --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
+OUT=$(podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
         /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build/regression_test 2>&1)
 N=$(printf '%s\n' "$OUT" | grep -cE '^\s*(ok|PASS)')
 printf '  tests observed: %s\n' "$N"
@@ -104,7 +104,7 @@ printf '  tests observed: %s\n' "$N"
 printf '%s\n' "$OUT" | grep -qiE '\bFAIL\b' && bad "regression_test reported a FAIL"
 
 stage 3 "C conformance_harness vs the vendored ECF corpus (floor: $FLOOR_CORPUS)"
-OUT=$(podman run $CAPS --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
+OUT=$(podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
         /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build/conformance_harness "$CORPUS" 2>&1)
 # Parse the harness's OWN count off its `# RESULT: PASS (71/71)` line rather
 # than counting output lines. The first cut here counted lines matching
@@ -121,7 +121,7 @@ printf '%s\n' "$OUT" | grep -q '^# RESULT: PASS' && good "corpus PASS" \
   || bad "corpus did not report PASS"
 
 stage 4 "abi_differential C<->Rust + export parity (floor: $FLOOR_DIFFERENTIAL probes)"
-OUT=$(podman run $CAPS --rm --network=none -v "$ROOT":/work:Z -w /work/ffi-generator/c-abi/conformance "$CIMG" \
+OUT=$(podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z -w /work/ffi-generator/c-abi/conformance "$CIMG" \
         bash -c 'gcc -std=c11 -O2 -Wall -Wextra -o /tmp/diff abi_differential.c -ldl && \
           /tmp/diff /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build/libentitycore_codec.so \
                     /work/ffi-generator/c-abi/entity-core-codec-ffi-rust/target/release/libentitycore_codec.so' 2>&1)
@@ -141,7 +141,7 @@ printf '  failure-set divergences (spec 4.1b, migration steps 3-4 open): %s\n' "
 printf '%s\n' "$OUT" | grep '^  DIVERGE ' | sed 's/^/  /'
 
 stage 5 "LEAK GATE — ASan/LSan over the exported ABI (valid + malformed input)"
-OUT=$(podman run $CAPS --rm --network=none -v "$ROOT":/work:Z -w /work/ffi-generator/c-abi/conformance "$CIMG" bash -c '
+OUT=$(podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z -w /work/ffi-generator/c-abi/conformance "$CIMG" bash -c '
   set -e
   cmake -S /work/ffi-generator/c-abi/entity-core-codec-ffi-c -B /tmp/asan -DCMAKE_BUILD_TYPE=Debug \
     -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g -O1" \
@@ -168,10 +168,10 @@ stage 6 "session vectors, §4.7 DRAFT — each impl vs conformance/session-vecto
 # it red. It is still a MUTUAL check until the Go reference's vectors agree (§4.7).
 VEC="$ROOT/output/scratch/session-vectors"
 mkdir -p "$VEC"
-podman run $CAPS --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
+podman run $CAPS --security-opt label=disable --rm --network=none -v "$ROOT":/work:Z "$CIMG" \
   /work/ffi-generator/c-abi/entity-core-codec-ffi-c/build/session_test /work/output/scratch/session-vectors/gate-c.json \
   >/dev/null 2>&1 || bad "C session_test did not pass"
-podman run $CAPS --rm -v "$ROOT":/work:Z -v kc-cargo:/cargo "$RIMG" \
+podman run $CAPS --security-opt label=disable --rm -v "$ROOT":/work:Z -v kc-cargo:/cargo "$RIMG" \
   sh -c "cd /work/ffi-generator/c-abi/entity-core-codec-ffi-rust && cargo test --release --locked --features test-seeds --test session" \
   >/dev/null 2>&1 || bad "Rust session tests did not pass (needs the network for the crate closure, as stage 1)"
 for impl in gate-c rust; do

@@ -10,6 +10,17 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
 
 ## Entries
 
+- **A PROPOSAL RULE THAT CONTRADICTS A PINNED CHECK IS HELD, NOT BUILT RED AND NOT BUILT HALF — and the hold clears
+  by a re-pin, never by a waiver.** 2026-10-07, three at once building core rev 4 on M1: a group root's required
+  `audience` (the pin's `valid_2of3_peer_signed_accepted` sends a root without one and expects `200`); S-6's
+  `capability_expired` (the pin's `authz_expired_1` FAILs that exact code); S-8's skew `S` (pinned vectors expire 1 ms
+  back, which a skew-honouring peer correctly admits). **Building to the text turns the pin red; building "check it
+  when present" is the defect the rule closes.** So: build everything in the unit that does not contradict a pinned
+  check, list the held rows by check name in the tracker and the packet, and clear them together when the oracle
+  author's validator carries the new reading and M1 is re-pinned to it. **Find these before building:** for each new
+  MUST, grep the pinned oracle's source (`git grep <code-or-field> <pin> -- cmd/internal/validate`) for a check that
+  asserts the old behaviour — a source read before a build is cheaper than a red census after it.
+
 - RATIFIED, FIFTH OCCURRENCE — PLAN AROUND IT: `core_gate_fingerprint` DOES NOT MOVE WHEN THE CORE GATE GAINS CHECKS, AND "the spec delta is minor" IS A JUDGEMENT ABOUT TEXT WHEN THE QUESTION IS ABOUT THE WIRE
 - A score is only a score if every peer was measured on the same checks — and that is now ENFORCED, not assumed
 - RATIFIED (third occurrence of the stale-input class, and the first where the stale artifact was the COMMITTED one): a gate that only reads gitignored scratch says nothing about what a CLONE shows

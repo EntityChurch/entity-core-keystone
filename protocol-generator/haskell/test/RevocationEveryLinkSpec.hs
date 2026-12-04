@@ -25,6 +25,7 @@
 --      (it never drives tree put); this one drives it through 'dispatch', so here
 --      it is caught in-process as well as by the oracle's
 --      revocation_marker_delete_refused
+--   (R3/R4 named 'granterMayRevoke', replaced at rev 4 by 'caseBRevoke'; same table)
 --   R3 'granterMayRevoke' returns False → 4 failures: the table's three True rows
 --      and "a granter revokes its own link through dispatch …"
 --   R4 'granterMayRevoke' matches the grantee as well → 2 failures: the table's
@@ -32,12 +33,13 @@
 module RevocationEveryLinkSpec (spec) where
 
 import qualified Data.ByteString as BS
+import Data.Maybe (isJust)
 import Data.Word (Word8)
 import Test.Hspec
 
 import EntityCore.Capability
   ( Verdict (..)
-  , granterMayRevoke
+  , caseBRevoke
   , inRevocationSubtree
   , isRevoked
   , revocationMarkerPath
@@ -48,7 +50,6 @@ import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
 import EntityCore.Peer (Peer (..))
 import qualified EntityCore.Store as Store
-import EntityCore.Wire (makeExecute)
 import PeerHarness
 
 identOf :: Word8 -> Identity
@@ -101,10 +102,6 @@ resolveIn inc h = lookup h inc
 -- | A revocation-membership predicate over a set of marked hashes.
 markedAt :: [Entity] -> BS.ByteString -> Bool
 markedAt es h = h `elem` map entHash es
-
-revokeExec :: Identity -> Entity -> Entity
-revokeExec by token =
-  makeExecute "s7" "system/capability" "revoke" (revokeParams token) Nothing (idIdentityHash by) Nothing
 
 revokeParams :: Entity -> Entity
 revokeParams token = makeEntity "system/capability/revoke-request" (VMap [(VText "token", VBytes (entHash token))])
@@ -162,11 +159,14 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
     r' <- putAt "system/capability/revocationsX"
     rStatus r' `shouldBe` 200
 
-  describe "granterMayRevoke (S-7 (b))" $
+  -- Re-pointed at rev 4 (2026-10-07): 'granterMayRevoke' (which read the target from
+  -- an EXECUTE carrying its own capability) is replaced by 'caseBRevoke', the
+  -- predicate verify_request applies when the capability IS the target. Same table.
+  describe "caseBRevoke (S-7 (b), rev 4: the author is a granter at or above the target)" $
     mapM_
       ( \(by, tok, want, why) ->
           it why $
-            granterMayRevoke (idPeerId local) 0 (resolveIn bundle) bundle (revokeExec by tok) `shouldBe` want
+            isJust (caseBRevoke (idPeerId local) (resolveIn bundle) bundle (idIdentityHash by) tok) `shouldBe` want
       )
       [ (x, l1, True, "X granted l1")
       , (x, l2, True, "X granted a link above l2")
@@ -176,6 +176,9 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
       , (z, root, False, "Z granted nothing on root's chain")
       ]
 
+  -- Re-pointed at rev 4: the granter now presents the TARGET as the capability (case
+  -- (b) is carried as the target). Presenting its own root capability instead is
+  -- case (a) and 403 — RevocationRev4Spec holds that row.
   it "a granter revokes its own link through dispatch with no revoke capability; a non-granter is 403" $ do
     h <- newH False
     let cl = hClient h
@@ -199,9 +202,9 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
               ]
           )
         extra = [link, signEntity cl link, unrelated, signEntity (hOwner h) unrelated, idPeerEntity w]
-    r <- callAs h rootCap extra "system/capability" "revoke" (revokeParams link) Nothing
+    r <- callAs h (link, signEntity cl link) (extra ++ [rootTok, snd rootCap]) "system/capability" "revoke" (revokeParams link) Nothing
     rStatus r `shouldBe` 200
     Store.getAt (peerStore (hPeer h)) (revocationMarkerPath (peerLocal (hPeer h)) (entHash link))
       >>= (`shouldSatisfy` maybe False (const True))
-    r' <- callAs h rootCap extra "system/capability" "revoke" (revokeParams unrelated) Nothing
+    r' <- callAs h (unrelated, signEntity (hOwner h) unrelated) extra "system/capability" "revoke" (revokeParams unrelated) Nothing
     (rStatus r', rCode r') `shouldBe` (403, Just "capability_denied")

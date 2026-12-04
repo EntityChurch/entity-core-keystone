@@ -80,7 +80,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        not added: TestRmWrongDigestLengthIs{Structure→StepSeven},
 #        TestReconWireUnauthenticatedInvalidPath{Keeps401→Is400}, Q-5's established
 #        bad-signature rows, Q-8/R-5/V1h policy rows, Q-3's 0xFE row.
-FLOOR="${GO_TEST_FLOOR:-174}"
+#  187 = post-0.8.3.25 proposal rev 4 (2026-10-07): the rev-3 S-7/S-13 tests (179 at
+#        that tip — the floor was not raised with them) + eight in s7_rev4_test.go:
+#        case (b) carried as the target, multi-granter withdrawal and count (+ landed
+#        M6 local-signed), the per-revoker quota (sequential and concurrent), the
+#        withdrawals subtree grow-only via tree put AND handlers/unregister, and the
+#        S-13 constraints half (skip, not deny; constraint_keys carried).
+FLOOR="${GO_TEST_FLOOR:-187}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

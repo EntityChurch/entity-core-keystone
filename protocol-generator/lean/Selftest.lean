@@ -2299,12 +2299,12 @@ def rzaChain (child parent : Value) : ChainVerdict :=
 
 /-- A wire two-link chain: the peer grants `clientSelf` `parentG` (the root), and
 `clientSelf` re-delegates `childG` to itself (the leaf) and presents the leaf. -/
-def rzaSend (peer : EntityCore.Peer.Peer) (parentG childG : Value) (rel op : String) :
-    IO (Nat × String) := do
-  let (root, rootSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none [parentG]
+def rzaSend (peer : EntityCore.Peer.Peer) (parentG childG : Value) (rel op : String)
+    (siblings : List Value := []) : IO (Nat × String) := do
+  let (root, rootSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none ([parentG] ++ siblings)
   let leaf := make "system/capability/token" (.map
     [ (.text "granter", .bytes clientSelf.identityHash), (.text "grantee", .bytes clientSelf.identityHash),
-      (.text "grants", .array [childG]), (.text "created_at", .uint 1),
+      (.text "grants", .array ([childG] ++ siblings)), (.text "created_at", .uint 1),
       (.text "parent", .bytes root.hash) ])
   let leafSig := EntityCore.Identity.signEntity clientSelf leaf
   let exec := EntityCore.Wire.makeExecute "rza-1" (localAbs peer rel) op
@@ -2458,7 +2458,12 @@ def caCases : IO (List (String × Bool × Bool)) := do
     match rzGrant "none" .null res with
     | .map kvs => .map (kvs ++ extra.map (fun (k, v) => (.text k, v)))
     | v => v
-  let okC ← rzaSend p (wG [("constraints", c1)]) (wG [("constraints", c1)]) echo "echo"
+  -- Re-pointed for post-0.8.3.25 rev 4 S-13 (2026-10-07, not counted): echo is built-in
+  -- and declares no constraint key, so the constrained entry is now SKIPPED at dispatch.
+  -- A plain sibling entry on both links carries the 200; the chain must still accept the
+  -- byte-equal constrained entry (every child entry is attenuation-checked), which is
+  -- what this antecedent asserts. (It answered 200 off the constrained entry alone.)
+  let okC ← rzaSend p (wG [("constraints", c1)]) (wG [("constraints", c1)]) echo "echo" [wG []]
   let dropC ← rzaSend p (wG [("constraints", c1)]) (wG []) echo "echo"
   let addA ← rzaSend p (wG []) (wG [("allowances", a1)]) echo "echo"
   rows := rows ++ [
@@ -4175,6 +4180,490 @@ def s13Cases : IO (List (String × Bool × Bool)) := do
     rows := rows ++ [(s!"S13 -> {want}: {why}", got == want, true)]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Post-0.8.3.25 REVISION 4, the moves under S-7 and S-13 already built at rev 3 (`r4Cases`).
+-- Normative text: S-7 ("Who may revoke", "How case (b) is carried (rev 4)", "A
+-- multi-granter root (rev 4)", "The revocation set is grow-only") and S-13 ("Revision 4
+-- makes this decidable") of PROPOSAL-POST-0.8.3.25-A-CONNECTION-IS-ONE-MUTUALLY-
+-- AUTHENTICATED-ENCRYPTED-SESSION-AND-EVERY-STATUS-IS-DECLARED.
+--   R4b  case (b) is carried as the TARGET: `capability == params.token` is decided by
+--        signature + root + author-granted-at-or-above, never expiry or revocation; the
+--        rev 3 fallback (own non-covering cap, then case (b) after Deny) is gone.
+--   R4w  a constituent of a multi-granter root withdraws its own signature (a withdrawal,
+--        not a marker). Our reading: a constituent is NOT a granter above the root's
+--        descendants.
+--   R4n  a multi-granter root counts only unwithdrawn verifying signatures.
+--   R4q  case-(b) markers + withdrawals share a per-revoker quota (1024) -> 429 rate_limited.
+--   R4g  the tree refuses a put under system/capability/withdrawals/ (403 permission_denied).
+--   R4c  S-13: a `constraints` key the target handler does not declare skips that entry.
+-- Every row drives the real `dispatch` (or treeHandler / the chain resolve layer), so it
+-- compiles against the rev 3 tree. RED (these rows against the rev 3 src, 2026-10-07):
+-- 1079 pass · 29 fail of 1108 — every R4b/R4w/R4q row that expects a case-(b) 200 got
+-- 403 (verify_request's grantee == author), Z-as-grantee and the rev 3 carriage got 200,
+-- the R4n deny rows got allow, R4g's two withdrawals puts got 200, R4c's lone/undeclared
+-- rows got 200/501 and constraint_keys was not carried. The 23 that passed are the
+-- antecedents and the 403 guard rows that the rev 3 tree already refused.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+def aSelf : EntityCore.Identity.Self := selfOfByte 0x66
+def bSelf : EntityCore.Identity.Self := selfOfByte 0x67
+def cSelf : EntityCore.Identity.Self := selfOfByte 0x68
+def qSelf : EntityCore.Identity.Self := selfOfByte 0x69
+
+def r4Pairs (es : List Entity) : List (ByteArray × Entity) := es.map (fun e => (e.hash, e))
+
+/-- A `revoke` of `target` at this peer, authored and signed by `by_`, presenting
+`presented` as the EXECUTE's `capability`, with `inc` as the bundle. (status, code). -/
+def r4Revoke (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (presented target : ByteArray)
+    (inc : List (ByteArray × Entity)) (rid : String := "r4") : IO (Nat × String) := do
+  let exec := EntityCore.Wire.makeExecute rid (localAbs peer "system/capability") "revoke"
+    (make "system/capability/revoke-request" (.map [(.text "token", .bytes target)]))
+    by_.identityHash (some presented)
+  let execSig := EntityCore.Identity.signEntity by_ exec
+  let env : Envelope := { root := exec, included :=
+    inc ++ [(by_.identityHash, by_.peerEntity), (execSig.hash, execSig)] }
+  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  | none => pure (0, "SILENTLY DROPPED")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+def r4Withdrawal (peer : EntityCore.Peer.Peer) (root signer : ByteArray) : String :=
+  "/" ++ peer.localPeer ++ "/system/capability/withdrawals/" ++ hex root ++ "/" ++ hex signer
+
+def r4Marker (peer : EntityCore.Peer.Peer) (h : ByteArray) : IO (Option Entity) :=
+  EntityCore.Store.getAt peer.store (EntityCore.Peer.revocationMarkerPath peer.localPeer h)
+
+/-- A K-of-N root: `signers` (identity hashes), `threshold`, granted to `grantee`. -/
+def r4MultiRoot (rootPeer : String) (signers : List ByteArray) (threshold : Nat) (grantee : ByteArray) (tag : Nat := 0) : Entity :=
+  make "system/capability/token" (.map
+    [ (.text "granter", .map [(.text "signers", .array (signers.map Value.bytes)), (.text "threshold", .uint threshold.toUInt64)]),
+      (.text "grantee", .bytes grantee),
+      (.text "grants", .array [EntityCore.Peer.grantV ["*"] ["/" ++ rootPeer ++ "/*"] ["*"] (some ["*"])]),
+      (.text "created_at", .uint (1 + tag.toUInt64)) ])
+
+def r4Link (rootPeer : String) (granter grantee parent : ByteArray) (createdAt : Nat) (expiresAt : Option Nat := none) : Entity :=
+  make "system/capability/token" (.map
+    ([ (.text "granter", .bytes granter), (.text "grantee", .bytes grantee),
+       (.text "grants", .array [EntityCore.Peer.grantV ["*"] ["/" ++ rootPeer ++ "/*"] ["*"] (some ["*"])]),
+       (.text "created_at", .uint createdAt.toUInt64), (.text "parent", .bytes parent) ]
+     ++ (match expiresAt with | some e => [(.text "expires_at", .uint e.toUInt64)] | none => [])))
+
+def r4Is (got : Nat × String) (s : Nat) (c : String) : Bool := got.1 == s && got.2 == c
+
+def r4Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let sign := EntityCore.Identity.signEntity
+  -- ── R4b: case (b) carried as the target ─────────────────────────────────────
+  -- local → X (root) → Y (l1) → Z (l2), as S-7's rows.
+  let c ← newS7
+  let p := c.peer
+  let a1 ← r4Revoke p ySelf c.l2.hash c.l2.hash c.inc
+  let m1 ← r4Marker p c.l2.hash
+  let by1 := (m1.bind (fun m => bytesField m "revoked_by")).map (baEq · ySelf.identityHash) |>.getD false
+  rows := rows ++ [
+    (s!"R4b Y revokes l2 (it granted l2) presenting l2 itself -> 200 (got {a1})", r4Is a1 200 "", true),
+    ("R4b the marker is written and records revoked_by = Y", m1.isSome && by1, true) ]
+  let c ← newS7
+  let a2 ← r4Revoke c.peer xSelf c.l2.hash c.l2.hash c.inc
+  rows := rows ++ [
+    (s!"R4b X revokes l2 (it granted l1, upstream) presenting l2 -> 200 (got {a2})", r4Is a2 200 "", true) ]
+  let c ← newS7
+  let a3 ← r4Revoke c.peer zSelf c.l2.hash c.l2.hash c.inc
+  rows := rows ++ [
+    (s!"R4b Z (l2's grantee, granted nothing) presenting l2 as the target -> 403 capability_denied (got {a3})",
+      r4Is a3 403 "capability_denied", true),
+    ("R4b ... and nothing is written", (← r4Marker c.peer c.l2.hash).isNone, true) ]
+  -- an expired target: revoking a dead link is harmless, expiry is not checked
+  let c ← newS7
+  let l2x := r4Link c.peer.localPeer ySelf.identityHash zSelf.identityHash c.l1.hash 1 (some 2)
+  let inc := c.inc ++ r4Pairs [l2x, sign ySelf l2x]
+  let a4 ← r4Revoke c.peer ySelf l2x.hash l2x.hash inc
+  let ex := ((← r4Marker c.peer l2x.hash).bind (fun m => uintField m "expires_at")) == some 2
+  rows := rows ++ [
+    (s!"R4b an EXPIRED target (expires_at 2) is still revocable by its granter -> 200 (got {a4})", r4Is a4 200 "", true),
+    ("R4b the marker copies the target's expires_at", ex, true) ]
+  -- an already-revoked chain: revocation is not checked on the target's chain
+  let c ← newS7
+  let _ ← EntityCore.Store.bindIfAbsent c.peer.store (EntityCore.Peer.revocationMarkerPath c.peer.localPeer c.l1.hash)
+    (make "system/capability/revocation" (.map [(.text "token", .bytes c.l1.hash), (.text "revoked_at", .uint 1)]))
+  let a5 ← r4Revoke c.peer ySelf c.l2.hash c.l2.hash c.inc
+  rows := rows ++ [
+    (s!"R4b l1 already revoked: Y still revokes l2 presenting l2 -> 200 (got {a5})", r4Is a5 200 "", true) ]
+  -- the rev 3 carriage: Y presents its OWN non-covering capability -> case (a) -> 403
+  let c ← newS7
+  let yTok := make "system/capability/token" (.map
+    [ (.text "granter", .bytes c.peer.identity.identityHash), (.text "grantee", .bytes ySelf.identityHash),
+      (.text "grants", .array [gV ["system/tree"] ["*"] ["get"]]), (.text "created_at", .uint 1) ])
+  let inc := c.inc ++ r4Pairs [yTok, sign c.peer.identity yTok]
+  let a6 ← r4Revoke c.peer ySelf yTok.hash c.l2.hash inc
+  rows := rows ++ [
+    (s!"R4b rev 3 carriage removed: Y presents its own cap (not covering revoke), target l2 -> 403 (got {a6})",
+      r4Is a6 403 "capability_denied", true),
+    ("R4b ... and nothing is written", (← r4Marker c.peer c.l2.hash).isNone, true) ]
+  -- case (a) unchanged: X presents ITS OWN root (covers revoke), target l2 -> 200
+  let c ← newS7
+  let a7 ← r4Revoke c.peer xSelf c.root.hash c.l2.hash c.inc
+  rows := rows ++ [
+    (s!"R4b antecedent: case (a), X presents its covering root cap, target l2 -> 200 (got {a7})", r4Is a7 200 "", true) ]
+  -- the target's chain must verify by signature: l1's signature missing -> 403
+  let c ← newS7
+  let l1Sig := sign xSelf c.l1
+  let thin := c.inc.filter (fun kv => !baEq kv.1 l1Sig.hash)
+  let a8 ← r4Revoke c.peer ySelf c.l2.hash c.l2.hash thin
+  rows := rows ++ [
+    (s!"R4b the target's chain must verify: l1 unsigned -> 403 (got {a8})", r4Is a8 403 "capability_denied", true) ]
+  -- ... and by root: a chain rooted at X, not at this peer -> 403
+  let c ← newS7
+  let fRoot := s7Token c.peer.localPeer xSelf.identityHash ySelf.identityHash none
+  let inc := c.inc ++ r4Pairs [fRoot, sign xSelf fRoot]
+  let a9 ← r4Revoke c.peer xSelf fRoot.hash fRoot.hash inc
+  rows := rows ++ [
+    (s!"R4b the target's chain must root at this peer: X's own root -> 403 (got {a9})", r4Is a9 403 "capability_denied", true) ]
+  -- ── R4w / R4n: a multi-granter root ─────────────────────────────────────────
+  -- R: signers [local, A, B], threshold 2, all three signed, granted to Y; L: Y → Z under R.
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let R := r4MultiRoot peer.localPeer [me.identityHash, aSelf.identityHash, bSelf.identityHash] 2 ySelf.identityHash
+  let L := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash R.hash 3
+  let base := r4Pairs [me.peerEntity, aSelf.peerEntity, bSelf.peerEntity, cSelf.peerEntity,
+                       ySelf.peerEntity, zSelf.peerEntity, R, sign me R, sign aSelf R, sign bSelf R, L, sign ySelf L]
+  let envR : Envelope := { root := R, included := base }
+  let envL : Envelope := { root := L, included := base }
+  let v0 ← chainVerdict peer envR R
+  rows := rows ++ [(s!"R4n antecedent: the 2-of-3 root verifies (got {v0})", v0 == "allow", true)]
+  let w1 ← r4Revoke peer aSelf R.hash R.hash base
+  let wA ← EntityCore.Store.getAt peer.store (r4Withdrawal peer R.hash aSelf.identityHash)
+  let wAok := match wA with
+    | some w => (bytesField w "token").map (baEq · R.hash) == some true
+                && (bytesField w "signer").map (baEq · aSelf.identityHash) == some true
+                && (uintField w "revoked_at").isSome
+    | none => false
+  rows := rows ++ [
+    (s!"R4w constituent A revokes the root presenting it -> 200 (got {w1})", r4Is w1 200 "", true),
+    ("R4w a withdrawal {token, signer, revoked_at} is bound at withdrawals/{root}/{A}", wAok, true),
+    ("R4w no revocation marker is written for the root", (← r4Marker peer R.hash).isNone, true) ]
+  let v1 ← chainVerdict peer envR R
+  rows := rows ++ [(s!"R4n one of three withdrawn: 2 live >= threshold 2, still allow (got {v1})", v1 == "allow", true)]
+  let w2 ← r4Revoke peer cSelf R.hash R.hash base
+  rows := rows ++ [
+    (s!"R4w C (not a signer) -> 403 (got {w2})", r4Is w2 403 "capability_denied", true),
+    ("R4w ... and nothing is written for C",
+      (← EntityCore.Store.getAt peer.store (r4Withdrawal peer R.hash cSelf.identityHash)).isNone, true) ]
+  let w3 ← r4Revoke peer aSelf L.hash L.hash base
+  rows := rows ++ [
+    (s!"R4w (our reading) constituent A is NOT a granter above L, a link below the root -> 403 (got {w3})",
+      r4Is w3 403 "capability_denied", true),
+    ("R4w ... and L carries no marker", (← r4Marker peer L.hash).isNone, true) ]
+  let w4 ← r4Revoke peer bSelf R.hash R.hash base
+  let v2 ← chainVerdict peer envR R
+  let vL ← chainVerdict peer envL L
+  rows := rows ++ [
+    (s!"R4w B withdraws too -> 200 (got {w4})", r4Is w4 200 "", true),
+    (s!"R4n two of three withdrawn: 1 live < threshold 2, the root denies (got {v2})", v2 == "deny", true),
+    (s!"R4n ... and so does L, the link below it (got {vL})", vL == "deny", true) ]
+  let w5 ← r4Revoke peer me R.hash R.hash base
+  rows := rows ++ [
+    (s!"R4w withdrawals are not consulted by case (b): the local signer still withdraws from the dead root -> 200 (got {w5})",
+      r4Is w5 200 "", true) ]
+  let w6 ← r4Revoke peer ySelf L.hash L.hash base
+  rows := rows ++ [
+    (s!"R4b Y (L's single granter) revokes L under the group root -> 200 (got {w6})", r4Is w6 200 "", true) ]
+  -- a constituent that did NOT sign: R2 signed by local and A only
+  let R2 := r4MultiRoot peer.localPeer [me.identityHash, aSelf.identityHash, bSelf.identityHash] 2 ySelf.identityHash 1
+  let inc2 := r4Pairs [me.peerEntity, aSelf.peerEntity, bSelf.peerEntity, ySelf.peerEntity, R2, sign me R2, sign aSelf R2]
+  let w7 ← r4Revoke peer bSelf R2.hash R2.hash inc2
+  rows := rows ++ [
+    (s!"R4w B is a signer but did not sign R2 -> 403 (got {w7})", r4Is w7 403 "capability_denied", true) ]
+  -- exactly threshold signed: one withdrawal kills it
+  let envR2 : Envelope := { root := R2, included := inc2 }
+  let v3 ← chainVerdict peer envR2 R2
+  let _ ← EntityCore.Store.bindIfAbsent peer.store (r4Withdrawal peer R2.hash aSelf.identityHash)
+    (make "primitive/any" (.map [(.text "w", .uint 1)]))
+  let v4 ← chainVerdict peer envR2 R2
+  rows := rows ++ [
+    (s!"R4n antecedent: R2 signed by exactly threshold (local, A) verifies (got {v3})", v3 == "allow", true),
+    (s!"R4n R2: A's withdrawal leaves 1 < 2, deny (got {v4})", v4 == "deny", true) ]
+  -- ── R4q: the per-revoker quota (1024), markers and withdrawals together ──────
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let qRoot := s7Token peer.localPeer me.identityHash qSelf.identityHash none
+  let qBase := r4Pairs [me.peerEntity, qSelf.peerEntity, zSelf.peerEntity, qRoot, sign me qRoot]
+  let mkL (i : Nat) : Entity := r4Link peer.localPeer qSelf.identityHash zSelf.identityHash qRoot.hash (10 + i)
+  let mut seqOk := 0
+  for i in [0:1020] do
+    let l := mkL i
+    let r ← r4Revoke peer qSelf l.hash l.hash (qBase ++ r4Pairs [l, sign qSelf l]) s!"q{i}"
+    if r4Is r 200 "" then seqOk := seqOk + 1
+  rows := rows ++ [(s!"R4q 1020 case-(b) revokes by Q -> 200 each (got {seqOk})", seqOk == 1020, true)]
+  -- 10 concurrent, 4 below the cap: exactly 4 are admitted
+  let tasks ← (List.range 10).mapM (fun j => do
+    let l := mkL (2000 + j)
+    IO.asTask (r4Revoke peer qSelf l.hash l.hash (qBase ++ r4Pairs [l, sign qSelf l]) s!"qc{j}") .dedicated)
+  let mut okN := 0
+  let mut rlN := 0
+  for t in tasks do
+    match ← IO.wait t with
+    | .ok r => if r4Is r 200 "" then okN := okN + 1 else if r4Is r 429 "rate_limited" then rlN := rlN + 1
+    | .error _ => pure ()
+  rows := rows ++ [
+    (s!"R4q 10 concurrent revokes at 1020/1024: exactly 4 admitted, 6 -> 429 rate_limited (got {okN} / {rlN})",
+      okN == 4 && rlN == 6, true) ]
+  let lOver := mkL 5000
+  let rOver ← r4Revoke peer qSelf lOver.hash lOver.hash (qBase ++ r4Pairs [lOver, sign qSelf lOver])
+  rows := rows ++ [
+    (s!"R4q Q's 1025th case-(b) marker -> 429 rate_limited (got {rOver})", r4Is rOver 429 "rate_limited", true),
+    ("R4q ... and nothing is written", (← r4Marker peer lOver.hash).isNone, true) ]
+  -- a withdrawal counts against the same quota
+  let Rq := r4MultiRoot peer.localPeer [me.identityHash, qSelf.identityHash] 2 ySelf.identityHash
+  let incq := r4Pairs [me.peerEntity, qSelf.peerEntity, ySelf.peerEntity, Rq, sign me Rq, sign qSelf Rq]
+  let rW ← r4Revoke peer qSelf Rq.hash Rq.hash incq
+  rows := rows ++ [
+    (s!"R4q Q's withdrawal over quota -> 429 rate_limited (got {rW})", r4Is rW 429 "rate_limited", true),
+    ("R4q ... and no withdrawal is written",
+      (← EntityCore.Store.getAt peer.store (r4Withdrawal peer Rq.hash qSelf.identityHash)).isNone, true) ]
+  -- per revoker: another author is unaffected; and case (a) is not counted
+  let yRoot := s7Token peer.localPeer me.identityHash ySelf.identityHash none
+  let yL := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash yRoot.hash 7
+  let incy := r4Pairs [me.peerEntity, ySelf.peerEntity, zSelf.peerEntity, yRoot, sign me yRoot, yL, sign ySelf yL]
+  let rY ← r4Revoke peer ySelf yL.hash yL.hash incy
+  let lA := mkL 6000
+  let rA ← r4Revoke peer qSelf qRoot.hash lA.hash (qBase ++ r4Pairs [lA, sign qSelf lA])
+  rows := rows ++ [
+    (s!"R4q the quota is per revoker: Y's case-(b) revoke -> 200 (got {rY})", r4Is rY 200 "", true),
+    (s!"R4q case (a) is not counted: Q presents its covering cap, over quota -> 200 (got {rA})", r4Is rA 200 "", true) ]
+  -- ── R4g: the withdrawals subtree is grow-only for the tree handler ───────────
+  let f ← newRA ["get", "put"] ["*"]
+  let g1 := outcomeAnswer (← f.put "system/capability/withdrawals/aa/bb")
+  let g2 := outcomeAnswer (← f.put "system/capability/withdrawals")
+  let g3 := outcomeAnswer (← f.put "system/capability/withdrawalsX/aa")
+  let g4 := outcomeAnswer (← f.put "system/capability/revocations/aa")
+  rows := rows ++ [
+    (s!"R4g tree put under withdrawals/ -> 403 permission_denied (got {g1})", g1 == (403, "permission_denied"), true),
+    (s!"R4g tree put AT withdrawals -> 403 permission_denied (got {g2})", g2 == (403, "permission_denied"), true),
+    (s!"R4g a sibling sharing the prefix (withdrawalsX) is not reserved -> 200 (got {g3})", g3.1 == 200, true),
+    (s!"R4g control: revocations/ still refused (got {g4})", g4 == (403, "permission_denied"), true) ]
+  -- ── R4c: S-13, an undeclared `constraints` key skips that entry ─────────────
+  let pd ← rdPeer
+  let echoG := gV ["system/validate/echo"] ["*"] ["echo"]
+  let withC (g : Value) (k : String) : Value := match g with
+    | .map kvs => .map (kvs ++ [(.text "constraints", .map [(.text k, .text "eu")])])
+    | v => v
+  let c1 ← rdSend pd [withC echoG "region"] "system/validate/echo" "echo"
+  let c2 ← rdSend pd [withC echoG "region", echoG] "system/validate/echo" "echo"
+  let c3 ← rdSend pd [echoG] "system/validate/echo" "echo"
+  rows := rows ++ [
+    (s!"R4c antecedent: a plain echo entry -> 200 (got {c3})", c3.1 == 200, true),
+    (s!"R4c a lone entry with an undeclared constraint at a built-in handler -> 403 capability_denied (got {c1})",
+      c1 == (403, "capability_denied"), true),
+    (s!"R4c the unreadable entry is skipped and its plain sibling authorizes -> 200 (got {c2})", c2.1 == 200, true) ]
+  -- a registered handler that declares `region`
+  let rp ← rdPeer
+  let st ← registerDemo rp "app/geo" [(.text "constraint_keys", .array [.text "region"])]
+  let stored ← EntityCore.Store.getAt rp.store (localAbs rp "app/geo")
+  let carried := match stored.bind (fun h => field h "constraint_keys") with
+    | some (.array [.text "region"]) => true | _ => false
+  let appG := gV ["app/geo"] ["*"] ["run"]
+  let d1 ← rdSend rp [withC appG "region"] "app/geo" "run"
+  let d2 ← rdSend rp [withC appG "color"] "app/geo" "run"
+  let d3 ← rdSend rp [appG] "app/geo" "run"
+  rows := rows ++ [
+    (s!"R4c antecedent: register succeeds (got {st})", st == 200, true),
+    ("R4c the stored system/handler carries constraint_keys from the manifest", carried, true),
+    (s!"R4c antecedent: a plain entry passes check_permission (501: no body) (got {d3})", d3 == (501, "unsupported_operation"), true),
+    (s!"R4c a DECLARED key passes check_permission (501: no body) (got {d1})", d1 == (501, "unsupported_operation"), true),
+    (s!"R4c an UNDECLARED key at the same handler -> 403 capability_denied (got {d2})", d2 == (403, "capability_denied"), true) ]
+  -- check_path_permission: the tree handler declares none
+  let fc : RaFix := { peer := (← newRA ["get"] ["*"]).peer,
+                      cap := tokenWith [withC (gV ["system/tree"] ["*"] ["get"]) "region"] }
+  let t1 := outcomeAnswer (← fc.get "app/a/x")
+  let fp ← newRA ["get"] ["*"]
+  let t2 := outcomeAnswer (← fp.get "app/a/x")
+  rows := rows ++ [
+    (s!"R4c antecedent: tree get with a plain entry -> 200 (got {t2})", t2.1 == 200, true),
+    (s!"R4c check_path_permission: a constrained entry at the tree (declares none) -> 403 (got {t1})", t1.1 == 403, true) ]
+  pure rows
+
+-- ════════════════════════════════════════════════════════════════════════════════
+-- Post-0.8.3.25 REVISION 4, follow-up (`r4fCases`, 2026-10-07): three gaps the go and
+-- haskell ports found and closed, ported here.
+--   R4m  landed §5.5 M6 root trust: "the local peer MUST be in the cap's `signers` set
+--        AND MUST have signed". `multiSigRootOk` checked membership only. "Has signed"
+--        is the signature VERIFYING — a withdrawal only takes it out of the M4 count.
+--   R4u  `system/handler` unregister unbinds `/{local}/{pattern}`: a crafted pattern
+--        under revocations/ or withdrawals/ deleted a marker and revived a revoked
+--        chain. The reservation binds every write path -> 403 permission_denied.
+--   R4a  case (b)'s chain predicate is "by signature and root" only — per-link
+--        signature, parent.grantee == child.granter, the root — as the other four M1
+--        peers: NOT attenuation, §5.7 caveats or CAP-6a representability. §4.10(b)'s
+--        depth refusal stays 400.
+-- RED (these rows against the tree before the fix, 2026-10-07): 1120 pass · 15 fail of
+-- 1135 — R4m: the pure row and the resolve layer allowed, Y's case (a) and A's case (b)
+-- withdrawal got 200 and wrote; R4u: both unregisters got 200 and unbound the marker and
+-- the withdrawal, so l2 read unrevoked; R4a: the widening and past-no_delegation targets
+-- got 403. The 12 that passed are antecedents, controls, the withdrawn-local reading and
+-- the signature / linkage / depth guards.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- Dispatch `exec`, authored and signed by `by_`, with `inc` as the bundle. (status, code). -/
+def r4Run (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (exec : Entity)
+    (inc : List (ByteArray × Entity)) : IO (Nat × String) := do
+  let execSig := EntityCore.Identity.signEntity by_ exec
+  let env : Envelope := { root := exec, included :=
+    inc ++ [(by_.identityHash, by_.peerEntity), (execSig.hash, execSig)] }
+  match ← EntityCore.Peer.dispatch peer (← establishedConn) env with
+  | none => pure (0, "SILENTLY DROPPED")
+  | some r => pure (((uintField r.root "status").getD 0).toNat,
+                    ((field r.root "result").bind ofCbor |>.bind (fun e => textField e "code")).getD "")
+
+def r4fCases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let sign := EntityCore.Identity.signEntity
+  -- ── R4m: M6, the local peer is in signers AND has signed ─────────────────────
+  rows := rows ++ [
+    ("R4m pure: local in signers but unsigned, the other two signed 2-of-3 -> Deny (M6)",
+      verifyChain (msChain (.multi [{key:="a",isLocal:=true,signed:=false}, sB,
+        {key:="d",isLocal:=false,signed:=true}] 2 true)) "alice" 0 == .allow, false) ]
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let signers := [me.identityHash, aSelf.identityHash, bSelf.identityHash]
+  -- Rm: 2-of-3 listing the local peer, signed by A and B only; Ro: signed by local + A.
+  let Rm := r4MultiRoot peer.localPeer signers 2 ySelf.identityHash 7
+  let Ro := r4MultiRoot peer.localPeer signers 2 ySelf.identityHash 8
+  let Lm := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash Rm.hash 9
+  let Lo := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash Ro.hash 9
+  let ids := r4Pairs [me.peerEntity, aSelf.peerEntity, bSelf.peerEntity, ySelf.peerEntity, zSelf.peerEntity]
+  let incM := ids ++ r4Pairs [Rm, sign aSelf Rm, sign bSelf Rm, Lm, sign ySelf Lm]
+  let incO := ids ++ r4Pairs [Ro, sign me Ro, sign aSelf Ro, Lo, sign ySelf Lo]
+  let vM ← chainVerdict peer { root := Rm, included := incM } Rm
+  let vO ← chainVerdict peer { root := Ro, included := incO } Ro
+  rows := rows ++ [
+    (s!"R4m antecedent: 2-of-3 signed by local + A verifies (got {vO})", vO == "allow", true),
+    (s!"R4m 2-of-3 listing local, signed by A + B only -> deny (got {vM})", vM == "deny", true) ]
+  -- through dispatch, the normal path (case (a)): Y presents the root to revoke Lm/Lo
+  let mO ← r4Revoke peer ySelf Ro.hash Lo.hash incO
+  let mM ← r4Revoke peer ySelf Rm.hash Lm.hash incM
+  rows := rows ++ [
+    (s!"R4m antecedent: Y presents the local-signed root (case (a)) -> 200 (got {mO})", r4Is mO 200 "", true),
+    (s!"R4m Y presents the root the local peer did NOT sign (case (a)) -> 403 capability_denied (got {mM})",
+      r4Is mM 403 "capability_denied", true),
+    ("R4m ... and Lm carries no marker", (← r4Marker peer Lm.hash).isNone, true) ]
+  -- case (b) asks the same root trust: A cannot withdraw from a root the local peer did not sign
+  let wM ← r4Revoke peer aSelf Rm.hash Rm.hash incM
+  rows := rows ++ [
+    (s!"R4m case (b): A withdraws from the root the local peer did not sign -> 403 capability_denied (got {wM})",
+      r4Is wM 403 "capability_denied", true),
+    ("R4m ... and no withdrawal is written",
+      (← EntityCore.Store.getAt peer.store (r4Withdrawal peer Rm.hash aSelf.identityHash)).isNone, true) ]
+  -- a withdrawn local signature still "has signed" (M6); it only leaves the M4 count
+  let Rw := r4MultiRoot peer.localPeer signers 2 ySelf.identityHash 10
+  let Lw := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash Rw.hash 9
+  let incW := ids ++ r4Pairs [Rw, sign me Rw, sign aSelf Rw, sign bSelf Rw, Lw, sign ySelf Lw]
+  let _ ← EntityCore.Store.bindIfAbsent peer.store (r4Withdrawal peer Rw.hash me.identityHash)
+    (make "primitive/any" (.map [(.text "w", .uint 1)]))
+  let vW ← chainVerdict peer { root := Rw, included := incW } Rw
+  rows := rows ++ [
+    (s!"R4m the local signature withdrawn, A + B live: M6 holds (it signed), 2 >= 2 -> allow (got {vW})",
+      vW == "allow", true) ]
+  -- ── R4u: unregister cannot unbind a grow-only path ───────────────────────────
+  let c ← newS7
+  let p := c.peer
+  let wide := s7Token p.localPeer p.identity.identityHash ySelf.identityHash none
+  let inc := c.inc ++ r4Pairs [wide, sign p.identity wide]
+  let u0 ← r4Revoke p xSelf c.l1.hash c.l1.hash inc
+  let Rg := r4MultiRoot p.localPeer [p.identity.identityHash, xSelf.identityHash, ySelf.identityHash] 2 zSelf.identityHash
+  let inc := inc ++ r4Pairs [Rg, sign p.identity Rg, sign xSelf Rg, sign ySelf Rg]
+  let u1 ← r4Revoke p xSelf Rg.hash Rg.hash inc
+  rows := rows ++ [
+    (s!"R4u antecedent: X revokes l1 -> 200 (got {u0})", r4Is u0 200 "", true),
+    (s!"R4u antecedent: X withdraws from a group root -> 200 (got {u1})", r4Is u1 200 "", true) ]
+  let markerRel := "system/capability/revocations/" ++ hex c.l1.hash
+  let wRel := "system/capability/withdrawals/" ++ hex Rg.hash ++ "/" ++ hex xSelf.identityHash
+  for rel in [markerRel, wRel] do
+    let exec := EntityCore.Wire.makeExecute "r4u" (localAbs p "system/handler") "unregister"
+      EntityCore.Wire.emptyParams ySelf.identityHash (some wide.hash) (some (targetsV ["system/handler/" ++ rel]))
+    let u ← r4Run p ySelf exec inc
+    let still := (← EntityCore.Store.getAt p.store (localAbs p rel)).isSome
+    rows := rows ++ [
+      (s!"R4u unregister at {rel.take 36}... -> 403 permission_denied (got {u})", r4Is u 403 "permission_denied", true),
+      (s!"R4u ... and the grow-only entry is still bound", still, true) ]
+  let l2Rev ← EntityCore.Peer.isRevoked p (c.env c.l2) c.l2
+  rows := rows ++ [("R4u ... and l2 stays revoked", l2Rev, true)]
+  -- control: an ordinary pattern still unregisters
+  let _ ← registerDemo p "app/r4u"
+  let execOk := EntityCore.Wire.makeExecute "r4u" (localAbs p "system/handler") "unregister"
+    EntityCore.Wire.emptyParams ySelf.identityHash (some wide.hash) (some (targetsV ["system/handler/app/r4u"]))
+  let uOk ← r4Run p ySelf execOk inc
+  rows := rows ++ [
+    (s!"R4u control: unregister app/r4u -> 200 (got {uOk})", r4Is uOk 200 "", true),
+    ("R4u control: ... and it is unbound", (← EntityCore.Store.getAt p.store (localAbs p "app/r4u")).isNone, true) ]
+  -- ── R4a: case (b) is by signature and root only ──────────────────────────────
+  -- local → X (root, *) → Y (l1, narrow: tree get app/*) → Z (l2, WIDENS to *): l2 fails
+  -- attenuation, so the chain does not verify for USE, but X and Y still granted it.
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me := peer.identity
+  let root := s7Token peer.localPeer me.identityHash xSelf.identityHash none
+  let narrow := make "system/capability/token" (.map
+    [ (.text "granter", .bytes xSelf.identityHash), (.text "grantee", .bytes ySelf.identityHash),
+      (.text "grants", .array [gV ["system/tree"] ["app/*"] ["get"]]), (.text "created_at", .uint 2),
+      (.text "parent", .bytes root.hash) ])
+  let widened := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash narrow.hash 3
+  let incA := r4Pairs [me.peerEntity, xSelf.peerEntity, ySelf.peerEntity, zSelf.peerEntity,
+                       root, sign me root, narrow, sign xSelf narrow, widened, sign ySelf widened]
+  let vA ← chainVerdict peer { root := widened, included := incA } widened
+  rows := rows ++ [(s!"R4a antecedent: the widening chain does not verify for use (got {vA})", vA == "deny", true)]
+  let a1 ← r4Revoke peer xSelf widened.hash widened.hash incA
+  let mA ← r4Marker peer widened.hash
+  let byX := (mA.bind (fun m => bytesField m "revoked_by")).map (baEq · xSelf.identityHash) |>.getD false
+  rows := rows ++ [
+    (s!"R4a X (upstream granter) revokes a target whose link widens its parent -> 200 (got {a1})", r4Is a1 200 "", true),
+    ("R4a ... the marker is written, revoked_by = X", mA.isSome && byX, true) ]
+  -- §5.7 caveats: l1 says no_delegation, Y delegated anyway; Y may still revoke it
+  let nd := make "system/capability/token" (.map
+    [ (.text "granter", .bytes xSelf.identityHash), (.text "grantee", .bytes ySelf.identityHash),
+      (.text "grants", .array [EntityCore.Peer.grantV ["*"] ["/" ++ peer.localPeer ++ "/*"] ["*"] (some ["*"])]),
+      (.text "created_at", .uint 4), (.text "parent", .bytes root.hash),
+      (.text "delegation_caveats", .map [(.text "no_delegation", .bool true)]) ])
+  let below := r4Link peer.localPeer ySelf.identityHash zSelf.identityHash nd.hash 5
+  let incN := incA ++ r4Pairs [nd, sign xSelf nd, below, sign ySelf below]
+  let vN ← chainVerdict peer { root := below, included := incN } below
+  let a2 ← r4Revoke peer ySelf below.hash below.hash incN
+  rows := rows ++ [
+    (s!"R4a antecedent: a delegation past no_delegation does not verify for use (got {vN})", vN == "deny", true),
+    (s!"R4a Y revokes the link it delegated past its parent's no_delegation -> 200 (got {a2})", r4Is a2 200 "", true),
+    ("R4a ... the marker is written", (← r4Marker peer below.hash).isSome, true) ]
+  -- still by signature: the widening link's signature missing -> 403
+  let peer2 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let me2 := peer2.identity
+  let root2 := s7Token peer2.localPeer me2.identityHash xSelf.identityHash none
+  let n2 := make "system/capability/token" (.map
+    [ (.text "granter", .bytes xSelf.identityHash), (.text "grantee", .bytes ySelf.identityHash),
+      (.text "grants", .array [gV ["system/tree"] ["app/*"] ["get"]]), (.text "created_at", .uint 2),
+      (.text "parent", .bytes root2.hash) ])
+  let w2 := r4Link peer2.localPeer ySelf.identityHash zSelf.identityHash n2.hash 3
+  let inc2 := r4Pairs [me2.peerEntity, xSelf.peerEntity, ySelf.peerEntity, zSelf.peerEntity,
+                       root2, sign me2 root2, n2, sign xSelf n2, w2]
+  let a3 ← r4Revoke peer2 xSelf w2.hash w2.hash inc2
+  -- ... and by linkage: a link whose granter is not its parent's grantee -> 403
+  let bad := r4Link peer2.localPeer zSelf.identityHash ySelf.identityHash n2.hash 6
+  let incB := inc2 ++ r4Pairs [bad, sign zSelf bad]
+  let a4 ← r4Revoke peer2 xSelf bad.hash bad.hash incB
+  rows := rows ++ [
+    (s!"R4a still by signature: the target unsigned -> 403 capability_denied (got {a3})",
+      r4Is a3 403 "capability_denied", true),
+    (s!"R4a still by linkage: the target's granter is not its parent's grantee -> 403 capability_denied (got {a4})",
+      r4Is a4 403 "capability_denied", true) ]
+  -- §4.10(b): an over-deep target chain keeps the 400
+  let mut prev := root2
+  let mut incD := r4Pairs [me2.peerEntity, xSelf.peerEntity, root2, sign me2 root2]
+  for i in [0:66] do
+    let l := r4Link peer2.localPeer xSelf.identityHash xSelf.identityHash prev.hash (100 + i)
+    incD := incD ++ r4Pairs [l, sign xSelf l]
+    prev := l
+  let a5 ← r4Revoke peer2 xSelf prev.hash prev.hash incD
+  rows := rows ++ [
+    (s!"R4a a 67-link target chain -> 400 chain_depth_exceeded (got {a5})", r4Is a5 400 "chain_depth_exceeded", true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -4195,7 +4684,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

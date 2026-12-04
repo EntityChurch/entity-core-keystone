@@ -73,7 +73,7 @@ func peersToken(incl []string, excl []string) Entity {
 // check_permission for an EXECUTE addressed at `target`'s namespace, spelled as given.
 func (f rgFixture) permits(target string, tok Entity) bool {
 	exec := MakeExecute("ru", "/"+target+"/app/x", "get", mustEntity("primitive/any", emptyMap()))
-	return checkPermission(f.p.localPeer, f.p.localPeer, exec, tok, "/"+f.p.localPeer+"/system/tree")
+	return checkPermission(f.p.localPeer, f.p.localPeer, exec, tok, "/"+f.p.localPeer+"/system/tree", nil)
 }
 
 // The PD-2 gate's Dimension 4 for a dispatch at `target` under the handler grant's

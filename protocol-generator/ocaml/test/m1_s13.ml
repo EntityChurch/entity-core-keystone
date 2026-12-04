@@ -3,7 +3,8 @@
    same ten rows (5 antecedents Allow, 5 Deny). Landed §5.7 said unknown caveat fields
    are "not enforced by peers that do not understand them"; S-13 replaces that: a link
    carrying a delegation_caveats field this peer does not implement is denied. The
-   constraints half (a constraint key the handler does not declare) is held (L-17).
+   constraints half (a constraint key the handler does not declare) landed with rev 4
+   as SKIP-the-entry, not deny: test/m1_rev4.ml section C.
 
    The rule is read per LINK, not per parent->child step: the landed walk consults a
    parent's caveats only when it has a child, so an unknown caveat on the presented
