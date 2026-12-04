@@ -225,7 +225,15 @@ run() {
 #         non-connect EXECUTE, 401 not_session_author after the address gate (N1-N3);
 #         §3.13 closed entries bounded at closedConnectionsMax = 64 (C2). Re-pointed,
 #         not added: (C1) a closed session's entry is UPDATED to "closed", not removed.
-FLOOR="${HS_TEST_FLOOR:-775}"
+#   780 = 2026-10-13, post-0.8.3.25 close-out B (C-2, C-5, C-14, B-2), +5 GrantDispatchSpec
+#         B-2 rows (B2a-B2e: a no-scope built-in has no grant; its absence is
+#         accepted only for a compiled no-scope handler and admits nothing; a
+#         register-minted grant is always written). Re-pointed, not added:
+#         SessionPeerSpec (C1) the entry is REMOVED at close, (C2) the 64-closed
+#         bound row replaced by "none at boot" (C-2), (N1) 401 not_session_author
+#         -> 401 authentication_failed (C-14); GrantDispatchSpec's echo grant rows
+#         and Rev14Spec B1/B2/B4 onto the tree (echo no longer has a grant).
+FLOOR="${HS_TEST_FLOOR:-780}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

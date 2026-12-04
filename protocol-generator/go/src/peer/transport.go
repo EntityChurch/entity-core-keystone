@@ -37,8 +37,6 @@ const (
 	// ends the transport WITHOUT CLOSE, so the other end reads it as truncated
 	// (connection_broken, outcome unknown) rather than as "not admitted".
 	DrainDeadline = 30 * time.Second
-	// §3.13 records of closed sessions kept, newest first (§4.9 (b): bounded).
-	MaxClosedSessionRecords = 64
 )
 
 // AuthenticateDeadline is §4.10 (f): time from accept to a verified `authenticate`
@@ -316,15 +314,14 @@ func executeServer(p *Peer, c *conn, tio *transportIO) func(Envelope) {
 // ── peer-level session bookkeeping ─────────────────────────────────────────
 
 // netState holds what the peer's sessions share: the §4.10 (e) and (h) bounds, the
-// §3.13 records, and the live sessions a shutdown closes.
+// §3.13 session counter, and the live sessions a shutdown closes.
 type netState struct {
-	mu        sync.Mutex
-	unauth    []net.Conn // (e) oldest first
-	bucket    float64    // (h) token bucket
-	bucketAt  time.Time
-	sessionN  atomic.Uint64
-	closedRec []string // §3.13 paths of closed-session records, oldest first
-	live      map[*transportIO]struct{}
+	mu       sync.Mutex
+	unauth   []net.Conn // (e) oldest first
+	bucket   float64    // (h) token bucket
+	bucketAt time.Time
+	sessionN atomic.Uint64
+	live     map[*transportIO]struct{}
 }
 
 func (p *Peer) sessions() *netState {
@@ -434,26 +431,17 @@ func (p *Peer) connectionEntity(c *conn, remoteAddr, status string) Entity {
 	))
 }
 
-// closeSessionRecord updates the record on close (§3.13) and keeps at most
-// MaxClosedSessionRecords of them: older ones are unbound and forgotten (§4.9 (b)).
-func (p *Peer) closeSessionRecord(c *conn, path, remoteAddr string) {
-	prev := p.store.HashAt(path)
-	p.store.Bind(path, p.connectionEntity(c, remoteAddr, "closed"))
-	p.store.forget(prev)
-	n := p.sessions()
-	n.mu.Lock()
-	n.closedRec = append(n.closedRec, path)
-	var drop []string
-	if len(n.closedRec) > MaxClosedSessionRecords {
-		drop = append(drop, n.closedRec[:len(n.closedRec)-MaxClosedSessionRecords]...)
-		n.closedRec = n.closedRec[len(n.closedRec)-MaxClosedSessionRecords:]
-	}
-	n.mu.Unlock()
-	for _, d := range drop {
-		h := p.store.HashAt(d)
-		p.store.Unbind(d)
-		p.store.forget(h)
-	}
+// removeSessionRecord unbinds the session's §3.13 record when the session ends, by
+// close or by failure: the entity lives exactly as long as its session and no closed
+// entry is kept (post-0.8.3.25 close-out B, C-2 — a stranger's handshake causes no
+// state that outlives it). The store is in-memory only, so a peer holds no
+// system/connection entry at boot by construction.
+// BEFORE (2026-10-13): the record was rebound with status "closed" and the newest 64
+// closed records were kept.
+func (p *Peer) removeSessionRecord(path string) {
+	h := p.store.HashAt(path)
+	p.store.Unbind(path)
+	p.store.forget(h)
 }
 
 // ── server ──────────────────────────────────────────────────────────────────
@@ -542,7 +530,7 @@ func (p *Peer) serveSession(raw net.Conn) {
 	tio.readLoop(executeServer(p, c, tio))
 	p.trackLive(tio, false)
 	tio.closeIO()
-	p.closeSessionRecord(c, recPath, addr)
+	p.removeSessionRecord(recPath)
 }
 
 // responderFirstFrame is §4.4's first frame: root the responder's `hello` (with

@@ -528,8 +528,10 @@ let s456 ~check =
                   match Transport.request ~deadline_s:2. link.Transport.io (echo_to ~src:a ~dst:b "late") with
                   | `Not_admitted | `Closed -> true
                   | _ -> false));
-           check "S5 both ends record the session closed"
-             (wait_until ~secs:5. (fun () -> conn_state a b.Peer.local_peer link.Transport.conn = Some "closed" && conn_state b a.Peer.local_peer bconn = Some "closed")))
+           (* close-out B C-2: the entry lives as long as the session -- removed, not
+              updated to `closed`. *)
+           check "S5 both ends remove the session's connection entry"
+             (wait_until ~secs:5. (fun () -> conn_state a b.Peer.local_peer link.Transport.conn = None && conn_state b a.Peer.local_peer bconn = None)))
 
 (* A served session over a pair whose handler for "slow" blocks until released. *)
 let slow_server () =
@@ -632,10 +634,91 @@ let s6 ~check =
      A1  exactly one session proof (§4.6 step 1, §4.7 "the included proof"): zero or
          two-plus -> 401 authentication_failed on `authenticate`; the initiator ends
          the session on such a first frame.
-     A2  §4.2a 0.8.3.26 governs: an established-session EXECUTE to a non-connect path
-         with no `author` is 401 not_session_author, after the address gate.
-     A3  §3.13 0.8.3.26: system/connection/{peer_id}/{session} written `active` on
-         establishment, updated to `closed` (not deleted); closed entries bounded. *)
+     A2  close-out B C-14: an established-session EXECUTE to a non-connect path with
+         no `author` is 401 authentication_failed (§5.2's signature step is what an
+         absent author fails), after the address gate; a present foreign `author` stays
+         401 not_session_author (S4).
+     A3  close-out B C-2: system/connection/{peer_id}/{session} lives exactly as long
+         as its session -- written on establishment, REMOVED at close or failure, no
+         closed entry kept, none at boot.
+     B2  close-out B B-2: a handler this peer installs itself that declares no scope
+         holds no grant, and the absence admits nothing; a caller's register always
+         writes its grant. *)
+
+(* ── B2: close-out B B-2 ─────────────────────────────────────────────────── *)
+
+let sa_b2 ~check =
+  let p = rd_peer () in
+  let grant_at pat = Store.get_at p.Peer.store ~path:(abs p ("system/capability/grants/" ^ pat)) in
+  (* PLANT: mint every built-in's grant again -> these two rows. *)
+  check "SA B2 the own no-scope built-in system/type holds NO grant entity" (grant_at "system/type" = None);
+  check "SA B2 ... nor does system/validate/echo (--validate)" (grant_at "system/validate/echo" = None);
+  check "SA B2 ANTECEDENT: a built-in that declares a scope keeps its grant"
+    (grant_at "system/capability" <> None && grant_at "system/validate/dispatch-outbound" <> None);
+  check "SA B2 ... and system/tree, which declares a max_scope, keeps its (empty) grant" (grant_at "system/tree" <> None);
+  (* The absence admits nothing: a sub-dispatch under its own authority is refused. *)
+  let tree_put pat = match Peer.own_tree_access p ~pattern:pat ~operation:"put" (abs p "app/b2/x") with
+    | Ok () -> "200" | Error o -> sc (Sess.code_of o) in
+  row ~check "SA B2 own no-scope handler's sub-dispatch is refused" (tree_put "system/type") "403 capability_denied";
+  (* A grant planted at its path is never consulted: the handler is compiled no-scope.
+     PLANT: read the store for an own no-scope handler -> this row. *)
+  let wide, wsig = Peer.mint_token p ~grantee_hash:p.Peer.identity.Identity.identity_hash
+      ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ] () in
+  Store.bind p.Peer.store ~path:(abs p "system/capability/grants/system/type") wide;
+  Store.bind p.Peer.store ~path:(abs p ("system/signature/" ^ Model.hex wide.Model.hash)) wsig;
+  row ~check "SA B2 ... a wide grant planted at its path admits nothing" (tree_put "system/type") "403 capability_denied";
+  Store.unbind p.Peer.store ~path:(abs p "system/capability/grants/system/type");
+  (* Its serve bound is EMPTY, never "no ceiling". PLANT: answer true for an absent grant. *)
+  let cap, _ = Peer.mint_token p ~grantee_hash:caller.Identity.identity_hash
+      ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ] () in
+  check "SA B2 own no-scope handler's serve bound admits nothing"
+    (not (Peer.caller_path_allowed p ~caller_cap:(Some cap) ~pattern:(abs p "system/type") ~operation:"get" (abs p "app/b2/x")));
+  (* Dispatch accepts the absence only for an own no-scope handler: any other missing
+     grant is 403 permission_denied. *)
+  Store.unbind p.Peer.store ~path:(abs p "system/capability/grants/system/capability");
+  check "SA B2 any other missing grant is still 403 permission_denied"
+    (match Peer.own_grant_verdict p "system/capability" with Error o -> sc (Sess.code_of o) = "403 permission_denied" | Ok _ -> false);
+  (* Over the session: echo (own, no scope, no grant) still serves its caller. *)
+  let q, port = M1_rx.serve ~conformance:true () in
+  let echo_exec () =
+    let cap, capsig =
+      Peer.mint_token q ~grantee_hash:who.Identity.identity_hash ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ] ()
+    in
+    let exec =
+      Model.make ~typ:"system/protocol/execute"
+        (Cbor.Map
+           [ (Cbor.Text "request_id", Cbor.Text "b2"); (Cbor.Text "uri", Cbor.Text "system/validate/echo");
+             (Cbor.Text "operation", Cbor.Text "echo");
+             (Cbor.Text "params", Model.to_cbor (Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "v", Cbor.Uint 1L) ])));
+             (Cbor.Text "audience", Cbor.Text q.Peer.local_peer); (Cbor.Text "capability", Cbor.Bytes cap.Model.hash);
+             (Cbor.Text "author", Cbor.Bytes who.Identity.identity_hash) ])
+    in
+    { Model.root = exec;
+      included = inc [ cap; capsig; q.Peer.identity.Identity.peer_entity; who.Identity.peer_entity; Identity.sign_entity who exec ] }
+  in
+  let c = M1_rx.dial ~who port in
+  row ~check "SA B2 wire: an own no-scope handler with no grant is dispatched" (sc (Sess.rpc c (echo_exec ()))) "200";
+  Sess.close c;
+  (* A grant minted at a CALLER's register request is always written, even empty: its
+     `parent` is the revocation link. *)
+  let r = rd_peer () in
+  let rcap, rsig = Peer.mint_token r ~grantee_hash:caller.Identity.identity_hash
+      ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*" ] ] () in
+  let req = Model.make ~typ:"system/handler/register-request"
+      (Cbor.Map [ (Cbor.Text "manifest", Cbor.Map [ (Cbor.Text "name", Cbor.Text "b2"); (Cbor.Text "operations", Cbor.Map []) ]) ]) in
+  let exec = Model.make ~typ:"system/protocol/execute"
+      (Cbor.Map
+         [ (Cbor.Text "operation", Cbor.Text "register");
+           (Cbor.Text "resource", Cbor.Map [ (Cbor.Text "targets", text_arr [ "system/handler/app/b2" ]) ]);
+           (Cbor.Text "params", Model.to_cbor req) ]) in
+  let o = Peer.handlers_handler r ~caller_cap:rcap
+      ~included:(inc [ rcap; rsig; r.Peer.identity.Identity.peer_entity; caller.Identity.peer_entity ]) exec in
+  row ~check "SA B2 ANTECEDENT: a caller registers a no-scope handler" (sc (Sess.code_of o)) "200";
+  check "SA B2 ... and its grant IS written, empty, with the caller's token as parent"
+    (match Store.get_at r.Peer.store ~path:(abs r "system/capability/grants/app/b2") with
+     | Some g -> Model.field g "grants" = Some (Cbor.Array []) && Model.bytes_field g "parent" = Some rcap.Model.hash
+     | None -> false);
+  check "SA B2 ... and register-result.grant is present" (Model.field o.Peer.result "grant" <> None)
 
 let sa ~check =
   (* A1, in-process *)
@@ -693,7 +776,7 @@ let sa ~check =
   in
   let c = M1_rx.dial ~who port in
   row ~check "SA A2 ANTECEDENT: author = the session's peer proceeds" (sc (Sess.rpc c (echo who))) "200";
-  row ~check "SA A2 no author, own namespace" (sc (Sess.rpc c (echo ~author:false who))) "401 not_session_author";
+  row ~check "SA A2 no author, own namespace" (sc (Sess.rpc c (echo ~author:false who))) "401 authentication_failed";
   row ~check "SA A2 no author, a foreign namespace: the address answers first"
     (sc (Sess.rpc c (echo ~author:false ~uri:("/" ^ other.Identity.peer_id ^ "/app/x") who))) "400 invalid_request";
   row ~check "SA A2 no author, an invalid path: the address answers first"
@@ -711,21 +794,42 @@ let sa ~check =
   check "SA A3 ... typed system/connection"
     (match Store.get_at q.Peer.store ~path:(at "sa-0") with Some e -> e.Model.typ = "system/connection" | None -> false);
   Peer.record_connection q conn ~session:"sa-0" ~address:"x" ~status:"closed";
-  row ~check "SA A3 after close the same path reads closed (updated, not deleted)" (Option.value ~default:"absent" (status "sa-0")) "closed";
-  Peer.record_connection q conn ~session:"sa-live" ~address:"x" ~status:"active";
-  let churn = Peer.max_closed_connections + 36 in
-  for k = 1 to churn do
+  row ~check "SA A3 after close the entry is REMOVED, not updated" (Option.value ~default:"absent" (status "sa-0")) "absent";
+  (* PLANT: drop [ended] -> a late active write after the close resurrects the entry. *)
+  Peer.record_connection q conn ~session:"sa-0" ~address:"x" ~status:"active";
+  row ~check "SA A3 ... a late active write after the close does not resurrect it"
+    (Option.value ~default:"absent" (status "sa-0")) "absent";
+  let live = establish q who in
+  Peer.record_connection q live ~session:"sa-live" ~address:"x" ~status:"active";
+  for k = 1 to 100 do
+    let c = establish q who in
     let sid = Printf.sprintf "sa-%d" k in
-    Peer.record_connection q conn ~session:sid ~address:"x" ~status:"active";
-    Peer.record_connection q conn ~session:sid ~address:"x" ~status:"closed"
+    Peer.record_connection q c ~session:sid ~address:"x" ~status:"active";
+    Peer.record_connection q c ~session:sid ~address:"x" ~status:"failed"
   done;
   let entries = Store.listing q.Peer.store ~prefix:("/" ^ q.Peer.local_peer ^ "/system/connection/" ^ who.Identity.peer_id ^ "/") in
-  let closed = List.filter (fun (sid, _, _) -> status sid = Some "closed") entries in
-  check (Printf.sprintf "SA A3 under churn the closed entries are bounded at %d" Peer.max_closed_connections)
-    (List.length closed = Peer.max_closed_connections);
-  check "SA A3 ... the newest closed entry is kept" (status (Printf.sprintf "sa-%d" churn) = Some "closed");
-  check "SA A3 ... the oldest closed entries are the ones dropped" (status "sa-0" = None && status "sa-1" = None);
-  check "SA A3 ... an active entry is never dropped by the bound" (status "sa-live" = Some "active")
+  check "SA A3 under churn no closed or failed entry is kept: only the live session's"
+    (List.map (fun (sid, _, _) -> sid) (List.filter (fun (_, h, _) -> h <> None) entries) = [ "sa-live" ]);
+  check "SA A3 ... the live session's entry is still active" (status "sa-live" = Some "active");
+  (* None at boot: a fresh peer holds no system/connection entry. *)
+  let fresh = rd_peer () in
+  check "SA A3 a peer holds no system/connection entry at boot"
+    (List.for_all (fun (_, h, _) -> h = None)
+       (Store.listing fresh.Peer.store ~prefix:("/" ^ fresh.Peer.local_peer ^ "/system/connection/"))
+     && Store.listing fresh.Peer.store ~prefix:("/" ^ fresh.Peer.local_peer ^ "/system/connection/") = []);
+  (* A3 on the wire: the responder's entry for a dialed session is present while it is
+     live and gone once it closes. *)
+  let p, port = M1_rx.serve ~conformance:true () in
+  let prefix = "/" ^ p.Peer.local_peer ^ "/system/connection/" ^ who.Identity.peer_id ^ "/" in
+  let bound () = List.filter (fun (_, h, _) -> h <> None) (Store.listing p.Peer.store ~prefix) in
+  let rec wait_until f n = if f () || n = 0 then () else (Thread.delay 0.02; wait_until f (n - 1)) in
+  let c = M1_rx.dial ~who port in
+  wait_until (fun () -> bound () <> []) 100;
+  check "SA A3 wire: the live session has its entry at the responder" (List.length (bound ()) = 1);
+  Sess.close c;
+  wait_until (fun () -> bound () = []) 100;
+  check "SA A3 wire: ... and it is removed once the session closes" (bound () = []);
+  sa_b2 ~check
 
 let run ~check =
   s0 ~check;

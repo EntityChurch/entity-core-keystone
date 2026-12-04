@@ -212,9 +212,10 @@ func TestSessWhatASessionCarries(t *testing.T) {
 		{"author not the session's peer, foreign namespace", other, "/" + other.PeerID() + "/system/tree", full(other, L), false, 400, "invalid_request"},
 		{"author not the session's peer, audience another peer", other, tree, full(other, other.PeerID()), false, 400, "invalid_request"},
 		{"own author, bad signature", f.me, tree, full(f.me, L), true, 401, "authentication_failed"},
-		// §4.2a (0.8.3.26): no `author` and not system/protocol/connect → not_session_author,
-		// after the address gate; with `author` = the session's peer it proceeds (the control).
-		{"no author (non-connect), own namespace", f.me, tree, []execOpt{withCapability(cc.capability.Hash)}, false, 401, "not_session_author"},
+		// §4.2a / §5.2 (close-out B, C-14): no `author` and not system/protocol/connect →
+		// 401 authentication_failed, after the address gate; with `author` = the session's
+		// peer it proceeds (the control).
+		{"no author (non-connect), own namespace", f.me, tree, []execOpt{withCapability(cc.capability.Hash)}, false, 401, "authentication_failed"},
 		{"no author (non-connect), foreign namespace", f.me, "/" + other.PeerID() + "/system/tree", []execOpt{withCapability(cc.capability.Hash)}, false, 400, "invalid_request"},
 		{"no author (non-connect), invalid path", f.me, "/foo/system/tree", []execOpt{withCapability(cc.capability.Hash)}, false, 400, "invalid_path"},
 	} {
@@ -337,12 +338,17 @@ func TestSessTruncatedIsConnectionBroken(t *testing.T) {
 	close(slow.release)
 }
 
-// §3.13: system/connection/{peer_id}/{session}, active on establishment, closed on
-// close, and at most MaxClosedSessionRecords closed records kept.
+// §3.13 (close-out B, C-2): system/connection/{peer_id}/{session} lives exactly as long
+// as its session — present ("active") while live, absent after close, none kept, and
+// none held by a freshly booted peer.
 func TestSessConnectionRecords(t *testing.T) {
 	p, ln := sessPeer(t, 0xDC)
 	me, _ := MakeIdentity(fixedSeed(0xDD))
-	prefix := "/" + p.LocalPeer() + "/system/connection/" + me.PeerID() + "/"
+	all := "/" + p.LocalPeer() + "/system/connection/"
+	prefix := all + me.PeerID() + "/"
+	if n := len(p.store.BoundEntities(all)); n != 0 {
+		t.Fatalf("a freshly booted peer holds %d system/connection entries, want 0", n)
+	}
 	cc, err := Dial("127.0.0.1", ln.Port(), p.LocalPeer())
 	if err != nil {
 		t.Fatal(err)
@@ -350,11 +356,8 @@ func TestSessConnectionRecords(t *testing.T) {
 	if err := cc.Handshake(me); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, func() bool { return len(p.store.BoundEntities(prefix)) == 1 }, "the live session's record")
 	recs := p.store.BoundEntities(prefix)
-	if len(recs) != 1 {
-		t.Fatalf("%d records under %s, want 1", len(recs), prefix)
-	}
 	if s, _ := recs[0].Text("status"); s != "active" {
 		t.Errorf("status %q, want active", s)
 	}
@@ -363,13 +366,9 @@ func TestSessConnectionRecords(t *testing.T) {
 		t.Errorf("parameters.suite %q", suite.Text)
 	}
 	cc.Close()
-	waitFor(t, func() bool {
-		r := p.store.BoundEntities(prefix)
-		s, _ := r[0].Text("status")
-		return len(r) == 1 && s == "closed"
-	}, "the record to read closed")
+	waitFor(t, func() bool { return len(p.store.BoundEntities(all)) == 0 }, "the record removed at close")
 	var wg sync.WaitGroup
-	for i := 0; i < MaxClosedSessionRecords+6; i++ {
+	for i := 0; i < 8; i++ {
 		c2, _ := Dial("127.0.0.1", ln.Port(), p.LocalPeer())
 		if err := c2.Handshake(me); err != nil {
 			t.Fatal(err)
@@ -378,7 +377,15 @@ func TestSessConnectionRecords(t *testing.T) {
 		go func() { defer wg.Done(); c2.Close() }()
 	}
 	wg.Wait()
-	waitFor(t, func() bool { return len(p.store.BoundEntities(prefix)) == MaxClosedSessionRecords }, "closed records bounded")
+	waitFor(t, func() bool { return len(p.store.BoundEntities(all)) == 0 }, "no closed records kept")
+	// Failure: the transport drops with no close — the record goes all the same.
+	c3, _ := Dial("127.0.0.1", ln.Port(), p.LocalPeer())
+	if err := c3.Handshake(me); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return len(p.store.BoundEntities(prefix)) == 1 }, "the third session's record")
+	_ = c3.raw.Close()
+	waitFor(t, func() bool { return len(p.store.BoundEntities(all)) == 0 }, "the record removed at failure")
 }
 
 func waitFor(t *testing.T, cond func() bool, what string) {

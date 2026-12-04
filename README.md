@@ -159,7 +159,7 @@ architecture, never patched here. They are gitignored local tools, not committed
   **`--profile core` is the gating profile.**
 
 Every published number is **anchored on a content digest with its full breakdown** — the `go` peer
-reads `828 · 0F — 372P/339W/0F/117S @ 95578d3d…` — never a bare percentage, and never a commit hash ([ADR-0012]
+reads `856 · 0F — 401P/339W/0F/116S @ efd636b8…` — never a bare percentage, and never a commit hash ([ADR-0012]
 Amendment 1: published commits are authored fresh at the release boundary, so a hash from our
 internal history resolves for no outside reader, while a digest of the oracle's own check set
 survives it — `CONFORMANCE-MATRIX.md` §"The pin" carries the full anchor set). A skip counts as a failure. A peer measured on a different set of
@@ -234,8 +234,8 @@ target, not a normative pin, and says so in its own changelog.
 ## Conformance state, honestly
 
 The cohort is measured at **two** pins, by the tier policy: tier M1 (5 peers) at the current
-828-check set `95578d3d…`, against the oracle's spec snapshot `v0.8.3.26` (2026-10-13; the then-current
-798-check set `8c590c56…` against `v0.8.3.23` held from 2026-10-05), and the other
+856-check set `efd636b8…`, against the oracle's spec snapshot `v0.8.3.26` (2026-10-13, with the session in the core
+profile; the then-current 828-check set `95578d3d…` held earlier that day, and the 798-check set `8c590c56…` against `v0.8.3.23` held from 2026-10-05), and the other
 41 at the retired 778-check set `7aa6f3de…`, against `v0.8.2.11` (2026-09-08). Every row is a fresh
 measurement at the pin it names, and no row is compared across the two:
 
@@ -247,7 +247,7 @@ measurement at the pin it names, and no row is compared across the two:
 > design, and a conformance number is only ever a claim about the second one.
 
 - **46 of 46 peers pass `--profile core` 0-FAIL, at two pins.** Tier M1 is built to spec 0.8.3.26,
-  where every connection is an encrypted session, and is measured in session mode at the 828-check
+  where every connection is an encrypted session, and is measured in session mode at the 856-check
   set (2026-10-13): **0F on all five**. M2 (8/8), M3 (13/13), probes 18/18 and exploratory 2/2 are
   0-FAIL at the retired 778-check set (2026-09-08) and still speak the pre-session protocol, so they
   cannot connect to a 0.8.3.26 peer (`CONFORMANCE-MATRIX.md` footnote ¹⁵). Every peer in

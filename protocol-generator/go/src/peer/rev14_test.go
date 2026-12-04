@@ -157,8 +157,6 @@ func TestRev14BuiltinsDeclareTheirScope(t *testing.T) {
 	}
 	want := map[string]cbor.Value{
 		"system/tree":                       valList(),
-		"system/protocol/connect":           valList(),
-		"system/validate/echo":              valList(),
 		"system/handler":                    handlersHandlerScope(),
 		"system/capability":                 capabilityHandlerScope(),
 		"system/validate/dispatch-outbound": dispatchOutboundScope(),
@@ -174,6 +172,12 @@ func TestRev14BuiltinsDeclareTheirScope(t *testing.T) {
 					t.Errorf("%s: a /*/* own grant — the deleted default self-grant", pattern)
 				}
 			}
+		}
+	}
+	// B-2 (close-out B): the built-ins that declare no scope at all receive NO grant.
+	for _, pattern := range []string{"system/protocol/connect", "system/validate/echo"} {
+		if _, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern)); ok {
+			t.Errorf("%s: declares no scope and still holds a grant", pattern)
 		}
 	}
 	// The tree serves callers: it declares a serve bound (max_scope), not a grant.
@@ -277,7 +281,14 @@ func TestRev14ScopelessHandlerSubDispatchIsDenied(t *testing.T) {
 	if get("app/bare") {
 		t.Error("a caller's scopeless handler may sub-dispatch tree:get")
 	}
-	if get("system/validate/echo") {
+	// B-2: the peer's own scopeless built-in has no grant; dispatch hands it the
+	// admitted absence, which must admit nothing.
+	echoOwn, code := p.validateOwnGrantCode("system/validate/echo")
+	if code != "" {
+		t.Fatalf("echo's admitted absence answered %q", code)
+	}
+	if checkOutboundSubDispatch(p.localPeer, p.localPeer, "system/tree", "get", p.store,
+		echoOwn, ResourceTarget("app/x"), Entity{}, false, nil) {
 		t.Error("the peer's own scopeless built-in (echo) may sub-dispatch tree:get")
 	}
 	// Admit twin: the one built-in that declares an onward scope may use exactly it.

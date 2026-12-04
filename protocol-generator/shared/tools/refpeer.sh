@@ -50,6 +50,18 @@ if [ "$(dirname "$REFPEER")" != "$_ORACLE_DIR" ]; then
   echo "refpeer: WARNING mixed oracle — validator from $_ORACLE_DIR, reference peer from $(dirname "$REFPEER")" >&2
 fi
 REFPEER_FLAG=""
+# The transport flag follows the BINARY, not a fixed spelling (go 566da02, 2026-10-13): go
+# removed -session and made the session the default, with -temporary-plaintext the only way to
+# plaintext. An oracle that knows -temporary-plaintext gets no flag for a session run and that
+# flag for a plaintext run; an older oracle keeps -session / nothing. A wrong spelling stops the
+# run with an unknown-flag error, which at least is loud.
+_transport_flag() {  # $1 = binary
+  if grep -aq -- "temporary-plaintext" "$1" 2>/dev/null; then
+    [ "${SESSION:-0}" = 1 ] || printf '%s' "-temporary-plaintext"
+  else
+    [ "${SESSION:-0}" = 1 ] && printf '%s' "-session"
+  fi
+}
 REFPEER_LOG="${REFPEER_LOG:-/tmp/ref.err}"
 
 # Loopback is private to this container (--network=none), so PORT+1 cannot collide
@@ -68,8 +80,7 @@ refpeer_start() {
     exit 3
   fi
   echo "refpeer: starting $REFPEER" >&2
-  _REF_SESSION=""
-  [ "${SESSION:-0}" = 1 ] && _REF_SESSION="-session"
+  _REF_SESSION="$(_transport_flag "$REFPEER")"
   "$REFPEER" -addr "127.0.0.1:$RPORT" -open-access $_REF_SESSION >/tmp/ref.out 2>"$REFPEER_LOG" &
   REF_PID=$!
 }
@@ -92,7 +103,8 @@ refpeer_wait() {
   while [ "$r" -lt 100 ]; do
     if grep -q "Ready to accept connections" "$REFPEER_LOG" 2>/dev/null; then
       REFPEER_FLAG="-reference-peer 127.0.0.1:$RPORT"
-      [ "${SESSION:-0}" = 1 ] && REFPEER_FLAG="$REFPEER_FLAG -session"
+      _VP_T="$(_transport_flag "${ORACLE:-$_ORACLE_DIR/validate-peer}")"
+      [ -n "$_VP_T" ] && REFPEER_FLAG="$REFPEER_FLAG $_VP_T"
       return 0
     fi
     if ! kill -0 "$REF_PID" 2>/dev/null; then

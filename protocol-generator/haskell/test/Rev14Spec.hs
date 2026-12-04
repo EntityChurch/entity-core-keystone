@@ -46,7 +46,7 @@ import qualified EntityCore.Capability as Cap
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (Peer (..), newConn)
+import EntityCore.Peer (Peer (..), newConn, ownGrantVerdict)
 import qualified EntityCore.Store as Store
 import EntityCore.Wire (makeExecute)
 import PeerHarness
@@ -230,16 +230,22 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
 
   -- ── B1 ────────────────────────────────────────────────────────────────────
   describe "B1 every built-in declares its scope; there is no default self-grant" $ do
-    it "[RED] each built-in's stored own grant is exactly its declaration (the tree's is EMPTY, its reach is max_scope)" $ do
+    -- Close-out B, B-2: a built-in declaring NO scope (no internal_scope, no
+    -- max_scope) has NO grant — not an empty one. The tree declares max_scope, so
+    -- it keeps its (empty) grant.
+    it "[RED] each built-in's stored own grant is exactly its declaration (the tree's is EMPTY, its reach is max_scope; a no-scope built-in has none)" $ do
       h <- newH True
       got <- mapM (\(pat, _, _) -> (,) pat . grantsOf <$> grantAt h pat) (declared h)
-      got `shouldBe` [(pat, Just (VArray g)) | (pat, g, _) <- declared h]
+      got `shouldBe` [(pat, if null g && null ms then Nothing else Just (VArray g)) | (pat, g, ms) <- declared h]
       maxScopes <- mapM (\(pat, _, _) -> (,) pat . (>>= (`field` "max_scope")) <$> getAt h (relPath h pat)) (declared h)
       maxScopes `shouldBe` [(pat, VArray <$> ms) | (pat, _, ms) <- declared h]
 
-    it "[RED] a built-in declaring nothing (system/type) has an EMPTY grant: a tree get under it is refused on every path" $ do
+    -- RE-POINTED (close-out B, B-2): it had an EMPTY grant; it now has NONE, and
+    -- dispatch reads the absence as the stand-in that admits nothing.
+    it "[RED] a built-in declaring nothing (system/type) has NO grant, and its absence admits nothing: a tree get under it is refused on every path" $ do
       h <- newH False
-      Just g <- grantAt h "system/type"
+      grantAt h "system/type" >>= (`shouldSatisfy` isNothing)
+      Right g <- ownGrantVerdict (hPeer h) 1 "system/type"
       field g "grants" `shouldBe` Just (VArray [])
       [Cap.checkPathPermission (peerLocal (hPeer h)) "get" (relPath h p) g "system/tree" | p <- ["system/type/x", "app/a", "system/tree"]]
         `shouldBe` [False, False, False]
@@ -292,7 +298,9 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
     it "the peer's own registrations (the built-ins) carry no parent and no expires_at" $ do
       h <- newH True
       gs <- mapM (\(pat, _, _) -> grantAt h pat) (declared h)
-      [(bytesField g "parent", uintField g "expires_at") | Just g <- gs] `shouldBe` replicate (length (declared h)) (Nothing, Nothing)
+      -- B-2: the three no-scope built-ins have no grant at all; the four others
+      -- are the peer's own registrations.
+      [(bytesField g "parent", uintField g "expires_at") | Just g <- gs] `shouldBe` replicate 4 (Nothing, Nothing)
 
   -- ── B3 ────────────────────────────────────────────────────────────────────
   describe "B3 S-15 at configure: the entry carries the token's expires_at and parent" $ do
@@ -326,10 +334,13 @@ spec = describe "revisions 13 + 14: a token grants what it grants" $ do
     -- The two handler-grant rows that stood here (revoked parent -> capability_revoked,
     -- expired -> capability_expired) are superseded by landed 0.8.3.26 §6.8 (every
     -- failing check is 403 permission_denied) and moved to Rev15Spec R2.
+    -- RE-POINTED (close-out B, B-2): echo declares no scope and has no grant to
+    -- unbind; the tree is a peer-registered built-in that has one.
     it "a peer-registered grant failing presence / signature stays permission_denied (landed section 6.8)" $ do
       h <- newH True
-      unbindAt h "system/capability/grants/system/validate/echo"
-      sc <$> call h [echoGrant] "system/validate/echo" "echo" ping Nothing `shouldReturn` (403, Just "permission_denied")
+      unbindAt h "system/capability/grants/system/tree"
+      sc <$> call h [grantOf ["system/tree"] ["get"] ["*", "/*/*"]] "system/tree" "get" (makeEntity "primitive/any" (VMap [])) (Just (treeGetResource ["system/handler/system/tree"] []))
+        `shouldReturn` (403, Just "permission_denied")
 
     it "[RED] configure an entry under a token, revoke the token: request under that entry mints nothing from it" $ do
       h <- newH False

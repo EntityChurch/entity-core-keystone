@@ -206,7 +206,15 @@ kat() {
 #         bounded at the newest 64). Red first: "selftest: 3 of 1645 FAILED".
 #         Re-pointed, count unchanged: m1_sweep23 R-u (7)'s wire antecedent (an authorless
 #         EXECUTE on an established session) to 401 not_session_author.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1645}"
+#  1659 = 1645 + 14 (2026-10-13, close-out B C-2/C-14/B-2; test/m1_session.ml SA):
+#         A3 7 -> 9 (C-2: the connection entry is REMOVED at close or failure, never
+#         resurrected by a late write, none kept under churn, none at boot; on the wire
+#         present while live and gone after close); B2 12 (an own no-scope built-in holds
+#         no grant and its absence admits nothing; a caller's register still writes its
+#         empty grant). Re-pointed, count unchanged: A2 and m1_sweep23 R-u (7) to 401
+#         authentication_failed (C-14); S5 to "removed"; S10r, R-d row 5, X3, B1 off
+#         echo's grant (B-2). Red first: "selftest: 7 of 1659 FAILED".
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1659}"
 
 core() {
   local out

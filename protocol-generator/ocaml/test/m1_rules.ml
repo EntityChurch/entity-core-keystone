@@ -341,9 +341,11 @@ let r_d ~check =
     (drive p ~handlers:cover ~ops "app/rd/nobody" "compute" = (403, "permission_denied"));
   (* Row 5: a LANGUAGE-NATIVE handler with its grant unbound. PLANT D5: exempt native
      handlers (validate only on the entity-native arm). *)
-  unbind_grant p "system/validate/echo";
-  check "R-d row 5: native handler (system/validate/echo), grant unbound -> 403 permission_denied"
-    (drive p ~handlers:[ "system/validate/echo" ] ~ops:[ "echo" ] "system/validate/echo" "echo"
+  (* echo declares no scope and holds no grant by design (close-out B B-2), so the native
+     handler whose grant is unbound here is dispatch-outbound, which declares one. *)
+  unbind_grant p "system/validate/dispatch-outbound";
+  check "R-d row 5: native handler (system/validate/dispatch-outbound), grant unbound -> 403 permission_denied"
+    (drive p ~handlers:[ "system/validate/dispatch-outbound" ] ~ops:[ "dispatch" ] "system/validate/dispatch-outbound" "dispatch"
      = (403, "permission_denied"));
   (* Row 6, four ways the grant is present and still invalid. Each starts from the
      handler's real grant re-minted, so the ONLY variable is the defect named. *)

@@ -30,6 +30,12 @@ type Peer struct {
 
 	handlers map[string]handler // pattern -> handler instance
 
+	// noGrant names the compiled handlers the peer installed itself that declare no
+	// scope (close-out B, B-2): they receive NO grant, and dispatch reads the absence
+	// as admitting nothing. Written at bootstrap only; every other pattern's missing
+	// grant stays a refusal.
+	noGrant map[string]bool
+
 	netOnce sync.Once
 	netSt   *netState // the sessions' shared bounds and records (transport.go)
 }
@@ -721,9 +727,13 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// An `author` that is not the session's peer is 401 not_session_author — after the
 	// address gate, before the signature check (§4.7's address table, §6.5).
 	// An EXECUTE with NO `author` is admitted only to system/protocol/connect (handled
-	// above); any other path is 401 not_session_author too (§4.2a 0.8.3.26 governs where
-	// §6.5's tree names only the author-present arm).
-	if c.onSession && (!hasAuthor || !bytesEqual(author, c.remotePeer.Hash)) {
+	// above); any other path is 401 authentication_failed — §5.2's signature step is what
+	// an absent author fails (post-0.8.3.25 close-out B, C-14).
+	// BEFORE (2026-10-13): the absent-author arm also answered not_session_author.
+	if c.onSession && !hasAuthor {
+		return errOutcome(401, "authentication_failed", "")
+	}
+	if c.onSession && !bytesEqual(author, c.remotePeer.Hash) {
 		return errOutcome(401, "not_session_author", "")
 	}
 	// §4.2's third pre-authorization rule, pointed at from §4.7's 0.8.2.5 note: a

@@ -193,53 +193,60 @@ def answerExecute (peer : Peer) (conn : Conn) (cio : ConnIO) (env : Envelope) : 
 
 /-- §3.13 (0.8.3.26): connection state is keyed by session —
 `system/connection/{peer_id}/{session}`, `{session}` this peer's local identifier for
-the session (the first 8 bytes of its binding, hex). Written at establishment and
-updated to `closed` on close or failure; the newest `maxClosedConnections` closed entries
-are kept. -/
+the session (the first 8 bytes of its binding, hex). Close-out B C-2 (post-0.8.3.25 B,
+DRAFT 2): the entry lives exactly as long as its session — written at establishment,
+REMOVED at close or failure, no closed entries kept, and never persisted (this peer's
+store is in-memory, so it holds no `system/connection` entry at boot). -/
 def connectionPath (peer : Peer) (remotePeerId : String) (h : ByteArray) : String :=
   "/" ++ peer.localPeer ++ "/system/connection/" ++ remotePeerId ++ "/" ++ hex (h.extract 0 8)
 
-def recordConnection (peer : Peer) (conn : Conn) (fd : UInt32) (status : String)
-    (establishedAt : UInt64) : IO Unit := do
+def recordConnection (peer : Peer) (conn : Conn) (fd : UInt32) (establishedAt : UInt64) : IO Unit := do
   let some rid ← conn.remotePeerId.get | return
   let h ← conn.binding.get
   let address ← EntityCore.Net.tcpPeerAddr fd
   let e := make "system/connection"
     (.map [(.text "peer_id", .text rid), (.text "transport", .text "tcp"),
-           (.text "address", .text address), (.text "status", .text status),
+           (.text "address", .text address), (.text "status", .text "active"),
            (.text "established_at", .uint establishedAt),
            (.text "parameters", .map [(.text "protocol_version", .text "entity-core/1.0"),
                                       (.text "hash_format", .text "ecfv1-sha256"),
                                       (.text "suite", .text EntityCore.Session.suiteName)])])
   let path := connectionPath peer rid h
   try EntityCore.Store.bind peer.store path e catch _ => pure ()
-  -- §3.13 0.8.3.26: updated (not deleted) on close; the closed entries are bounded.
-  if status == "closed" then EntityCore.Peer.retainClosedConnection peer path
+
+/-- C-2: the session ended (close or failure) — its `system/connection` entry goes with it. -/
+def dropConnection (peer : Peer) (conn : Conn) : IO Unit := do
+  let some rid ← conn.remotePeerId.get | return
+  let h ← conn.binding.get
+  try EntityCore.Store.unbind peer.store (connectionPath peer rid h) catch _ => pure ()
 
 /-- Run an established session to its end and close it (§4.0 Close (3)–(4)). -/
 def runEstablished (peer : Peer) (conn : Conn) (cio : ConnIO) (establishedAt : UInt64) : IO Unit := do
-  recordConnection peer conn cio.sio.fd "active" establishedAt
-  let how ← readLoop cio (answerExecute peer conn cio)
-  match how with
-  | .peerClosed =>
-    -- (3): our outstanding requests were not admitted; answer what we admitted, then
-    -- our own CLOSE. The transport ends after both CLOSEs.
-    -- `conn.closing` is NOT set here: it means "THIS end intends to close" (§4.0 (1)) and
-    -- dispatch refuses on it with 503 session_closing. Every EXECUTE the reader read
-    -- before their CLOSE was admitted, and its dispatch task may not have run yet — set
-    -- here, it refused those admitted requests (the oracle's
-    -- session_close_answers_admitted_then_closes, 2026-10-13). Nothing is read after
-    -- their CLOSE, so there is no later EXECUTE for the flag to refuse.
-    failPending cio .notAdmitted
-    closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
-  | .weClose =>
-    conn.closing.set true
-    closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
-    failPending cio .closed
-  | .truncated | .failed =>
-    -- (4): truncated — outstanding requests fail as connection_broken, outcome unknown.
-    failPending cio .closed
-  recordConnection peer conn cio.sio.fd "closed" establishedAt
+  recordConnection peer conn cio.sio.fd establishedAt
+  -- C-2: removed at close OR failure, so an exception out of the loop drops it too.
+  try
+    let how ← readLoop cio (answerExecute peer conn cio)
+    match how with
+    | .peerClosed =>
+      -- (3): our outstanding requests were not admitted; answer what we admitted, then
+      -- our own CLOSE. The transport ends after both CLOSEs.
+      -- `conn.closing` is NOT set here: it means "THIS end intends to close" (§4.0 (1)) and
+      -- dispatch refuses on it with 503 session_closing. Every EXECUTE the reader read
+      -- before their CLOSE was admitted, and its dispatch task may not have run yet — set
+      -- here, it refused those admitted requests (the oracle's
+      -- session_close_answers_admitted_then_closes, 2026-10-13). Nothing is read after
+      -- their CLOSE, so there is no later EXECUTE for the flag to refuse.
+      failPending cio .notAdmitted
+      closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+    | .weClose =>
+      conn.closing.set true
+      closeWhenDrained cio ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+      failPending cio .closed
+    | .truncated | .failed =>
+      -- (4): truncated — outstanding requests fail as connection_broken, outcome unknown.
+      failPending cio .closed
+  finally
+    dropConnection peer conn
 
 /-- How the pre-establishment phase ended at the responder (§4.2). -/
 inductive PreEnd where

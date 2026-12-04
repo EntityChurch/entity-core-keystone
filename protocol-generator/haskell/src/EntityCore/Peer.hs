@@ -34,7 +34,6 @@ module EntityCore.Peer
   , registerPreAuth
   , releasePreAuth
   , nextSessionId
-  , closedConnectionsMax
   , preAuthMax
   , handshakesPerSecond
   , authDeadlineMs
@@ -54,6 +53,8 @@ module EntityCore.Peer
   , handshakeMint
   , ownGrantVerdict
   , builtinScope
+  , admitsNothing
+  , ownNoScopeHandler
   ) where
 
 import Control.Concurrent.STM
@@ -123,8 +124,6 @@ data Admission = Admission
     -- ^ (e): sessions whose initiator is not yet authenticated, oldest first, each
     -- with the action that drops it
   , admSeq :: TVar Int
-  , admClosed :: TVar [Text]
-    -- ^ §3.13: the closed @system/connection@ paths, oldest-closed first
   }
 
 -- | (e) concurrent sessions whose initiator is not yet authenticated.
@@ -143,18 +142,12 @@ authDeadlineMs = 10000
 preEstablishmentBytes :: Int
 preEstablishmentBytes = 65536
 
--- | §3.13 (0.8.3.26): how many CLOSED @system/connection@ entries are kept; past
--- it the oldest-closed is removed, so connection churn does not grow the tree
--- without bound (§4.9(b)).
-closedConnectionsMax :: Int
-closedConnectionsMax = 64
-
 -- | §4.0 Close: the declared drain deadline (the RECOMMENDED 30 s).
 drainDeadlineMs :: Int
 drainDeadlineMs = 30000
 
 newAdmission :: IO Admission
-newAdmission = Admission <$> newTVarIO (0, 0) <*> newTVarIO Map.empty <*> newTVarIO 0 <*> newTVarIO []
+newAdmission = Admission <$> newTVarIO (0, 0) <*> newTVarIO Map.empty <*> newTVarIO 0
 
 -- | (h): take one handshake from this second's budget; 'False' past it. Both a key
 -- exchange and @connect:renew@ count.
@@ -824,13 +817,14 @@ initiatorAuthenticate p binding remote requestId = do
         ]
     )
 
--- | §3.13 (0.8.3.26): connection state is keyed by session —
--- @system/connection/{peer_id}/{session}@ — "written through the emit pathway on
--- session establishment. Updated on close or failure." Establishment binds it
--- with @status: "active"@; close or failure rebinds the same path with
--- @status: "closed"@. Closed entries are bounded ('closedConnectionsMax', the
--- oldest-closed removed first) so connection churn does not grow the tree
--- without bound (§4.9(b)).
+-- | §3.13 (0.8.3.26) as ruled by post-0.8.3.25 close-out B, C-2: connection
+-- state is keyed by session — @system/connection/{peer_id}/{session}@ — and
+-- "the entity lives as long as its session. It is written at establishment and
+-- removed at close or failure, and it is never persisted: a peer holds no
+-- @system/connection@ entry at boot. No closed entries are kept."
+-- Establishment binds it with @status: "active"@; close or failure UNBINDS it.
+-- (Superseded: until C-2 close rebound it @status: "closed"@ and the newest 64
+-- closed entries were kept — a durable write a stranger's handshake caused.)
 recordConnection :: Peer -> Conn -> Text -> Text -> Bool -> IO ()
 recordConnection p conn session address active = do
   mremote <- readIORef (connRemote conn)
@@ -842,15 +836,7 @@ recordConnection p conn session address active = do
         then do
           prior <- Store.getAt (peerStore p) path
           case prior of
-            Just e | entType e == "system/connection" -> do
-              Store.bind (peerStore p) path (makeEntity (entType e) (setStatus (entData e)))
-              evicted <- atomically $ do
-                q <- readTVar (admClosed (peerAdmission p))
-                let q' = filter (/= path) q ++ [path]
-                    (old, kept) = splitAt (length q' - closedConnectionsMax) q'
-                writeTVar (admClosed (peerAdmission p)) kept
-                pure old
-              mapM_ (Store.unbind (peerStore p)) evicted
+            Just e | entType e == "system/connection" -> Store.unbind (peerStore p) path
             _ -> pure ()
         else do
           t <- nowMs
@@ -872,9 +858,6 @@ recordConnection p conn session address active = do
                     )
                   ]
               )
-  where
-    setStatus (VMap kvs) = VMap [(k, if k == VText "status" then VText "closed" else v) | (k, v) <- kvs]
-    setStatus v = v
 
 -- | §4.7 step 4's "a @peer_id@ that does not decode": exactly §7.4's
 -- @decode_peer_id@ — not Base58, a malformed varint, or an empty digest. It does NOT
@@ -2181,6 +2164,10 @@ validateOwnGrant p now resolve revoked pattern = do
             if sigOk && valid g && parentOk
               then Right g
               else Left "permission_denied"
+    -- B-2: the ONE accepted absence — a compiled built-in that declares no scope
+    -- received no grant, and reads as admitting nothing ('admitsNothing'). Any
+    -- other missing grant is still 403 permission_denied.
+    Nothing | ownNoScopeHandler p (stripLocal p pattern) -> pure (Right admitsNothing)
     _ -> pure (Left "permission_denied")
 
 -- | 'validateOwnGrant' against durable state (the store and the marker set), at
@@ -2307,13 +2294,16 @@ dispatch p conn env = do
               -- session be valid at any peer (the fail-closed reading).
               else if (isJust author || isJust (field exec "audience")) && textField exec "audience" /= Just (peerLocal p)
               then pure (errMsg 400 "invalid_request" "audience is not this peer")
-              -- §4.2a 0.8.3.26 [MUST]: an EXECUTE on a session "has no `author` and
-              -- targets `system/protocol/connect`, or has `author` equal to the
-              -- session's peer. Otherwise it is 401 not_session_author, after the
-              -- address gate and before the signature check." This arm is never
-              -- connect, so an absent `author` is refused here too (§6.5's tree
-              -- names only the author-present arm; §4.2a governs).
-              else if isNothing author || author /= (remoteIdentity <$> mremote)
+              -- Close-out B, C-14: a non-connect EXECUTE with NO `author` is
+              -- 401 authentication_failed — §5.2's signature step is what an
+              -- absent author fails (this arm is never connect). Superseded: it
+              -- was not_session_author under §4.2a's reading until C-14.
+              else if isNothing author
+              then pure (errOc 401 "authentication_failed")
+              -- §4.2a 0.8.3.26 [MUST]: an `author` present but not the session's
+              -- peer is 401 not_session_author, after the address gate and before
+              -- the signature check.
+              else if author /= (remoteIdentity <$> mremote)
               then pure (errOc 401 "not_session_author")
               else do
                 let ctx =
@@ -2550,9 +2540,46 @@ installBootstrapHandler p (pattern, name, ops) = do
   --
   -- The SIGNATURE is bound too (R-d, 0.8.3.13): §6.8's dispatch-time validation
   -- verifies the grant against the local key.
-  (token, sgn) <- mintToken p (idIdentityHash (peerIdentity p)) Nothing internal
-  Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/grants/" <> pattern) token
-  Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/signature/" <> hexOf (entHash token)) sgn
+  --
+  -- Close-out B, B-2: "a handler that declares no scope receives no grant" — a
+  -- built-in declaring neither internal_scope nor max_scope gets NO token and no
+  -- signature ('declaresNoScope'); dispatch reads the absence as admitting
+  -- nothing ('validateOwnGrant'). Superseded: until B-2 every such built-in got a
+  -- byte-identical empty grant.
+  when (not (declaresNoScope pattern)) $ do
+    (token, sgn) <- mintToken p (idIdentityHash (peerIdentity p)) Nothing internal
+    Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/grants/" <> pattern) token
+    Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/signature/" <> hexOf (entHash token)) sgn
+
+-- | B-2: a built-in that declares no scope — no internal_scope and no (or an
+-- empty) max_scope. Such a handler receives no grant.
+declaresNoScope :: Text -> Bool
+declaresNoScope pattern = case builtinScope pattern of
+  (internal, ms) -> null internal && maybe True null ms
+
+-- | The §7a conformance handlers, installed only under @--validate@.
+conformanceHandlers :: [(Text, Text, [(Text, (Maybe Text, Maybe Text))])]
+conformanceHandlers =
+  [ ("system/validate/echo", "validate-echo", [("echo", (Nothing, Nothing))])
+  , ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [("dispatch", (Nothing, Nothing))])
+  ]
+
+-- | B-2: is @pattern@ (peer-relative) a handler THIS PEER compiled in and
+-- installed itself that declares no scope? Only such a handler's missing grant
+-- is accepted at dispatch; a registered handler's grant is always written (its
+-- @parent@ is the revocation link), so its absence stays a refusal.
+ownNoScopeHandler :: Peer -> Text -> Bool
+ownNoScopeHandler p pattern =
+  pattern `elem` [pat | (pat, _, _) <- bootstrapHandlers ++ (if peerConformance p then conformanceHandlers else [])]
+    && declaresNoScope pattern
+
+-- | B-2: what an own no-scope handler's ABSENT grant reads as — a token granting
+-- nothing. It is never written and never signed: an in-memory stand-in whose
+-- empty @grants@ admits nothing at every consumer (no sub-dispatch passes
+-- 'checkOutboundSubDispatch', no entry supplies a serve bound). An absent grant
+-- is NEVER "no ceiling".
+admitsNothing :: Entity
+admitsNothing = makeEntity "system/capability/token" (VMap [(VText "grants", VArray [])])
 
 -- | Build a peer from a 32-byte seed + seed policy. Materializes the §6.9 core
 -- handlers, the §9.5 type floor (seam), and the §6.9a Peer Authority Bootstrap
@@ -2586,10 +2613,9 @@ createPeer seed seedPolicy conformance = do
           (VMap [(VText "peer_pattern", VText "default"), (VText "grants", VArray defaultGrants)])
   Store.bind store (policyBase <> "default") defaultEntry
   -- §7a conformance handlers — only under --validate (off by default → 404).
-  when conformance $
-    mapM_
-      (installBootstrapHandler p)
-      [ ("system/validate/echo", "validate-echo", [("echo", (Nothing, Nothing))])
-      , ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [("dispatch", (Nothing, Nothing))])
-      ]
+  when conformance $ mapM_ (installBootstrapHandler p) conformanceHandlers
+  -- Close-out B, C-2 / B-2 boot sweeps: a peer holds no `system/connection` entry
+  -- at boot, and no pre-B-2 empty own-handler grant. This peer's store is
+  -- in-memory only ('Store.newStore' above — nothing is loaded from a previous
+  -- run), so both hold by construction and there is nothing to unbind.
   pure p

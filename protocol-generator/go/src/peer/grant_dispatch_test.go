@@ -73,6 +73,11 @@ func (f rdFixture) want(rel, op string, status uint64, code string, why string) 
 	}
 }
 
+// rdGranted is the compiled handler the grant rows exercise. It must DECLARE a scope:
+// since close-out B's B-2 a no-scope handler the peer installs itself (system/validate/
+// echo, system/protocol/connect) has no grant at all, so it cannot carry these rows.
+const rdGranted = "system/validate/dispatch-outbound"
+
 func (f rdFixture) unbindGrant(rel string) {
 	f.p.store.Unbind(grantPathFor(f.p.localPeer, rel))
 }
@@ -112,8 +117,8 @@ func TestRdAntecedentValidGrantServes(t *testing.T) {
 func TestRdMissingGrantOnNativeHandlerIsPermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	f.unbindGrant("system/validate/echo")
-	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 1/5")
+	f.unbindGrant(rdGranted)
+	f.want(rdGranted, "dispatch", 403, "permission_denied", "row 1/5")
 }
 
 // (2) a valid grant, a caller check_permission refuses → capability_denied. Pairs
@@ -130,8 +135,8 @@ func TestRdUncoveredCallerIsCapabilityDenied(t *testing.T) {
 func TestRdUncoveredCallerBeatsMissingGrant(t *testing.T) {
 	f := newRD(t)
 	defer f.done()
-	f.unbindGrant("system/validate/echo")
-	f.want("system/validate/echo", "echo", 403, "capability_denied", "row 3")
+	f.unbindGrant(rdGranted)
+	f.want(rdGranted, "dispatch", 403, "capability_denied", "row 3")
 }
 
 // (4) covered caller, no grant AND no body → permission_denied, never 501.
@@ -158,9 +163,9 @@ func TestRdNoBodyIsUnsupportedOperation(t *testing.T) {
 func TestRdUnsignedGrantIsPermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, "system/validate/echo"))
+	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, rdGranted))
 	f.p.store.Unbind("/" + f.p.localPeer + "/system/signature/" + hexOf(g.Hash))
-	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (signature)")
+	f.want(rdGranted, "dispatch", 403, "permission_denied", "row 6 (signature)")
 }
 
 // (6b) a grant signed by the local key for a grant with a DIFFERENT granter.
@@ -168,7 +173,7 @@ func TestRdUnsignedGrantIsPermissionDenied(t *testing.T) {
 func TestRdForeignGranterIsPermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, "system/validate/echo"))
+	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, rdGranted))
 	grants, _ := g.Field("grants")
 	forged := mustEntity("system/capability/token", cbor.NewMap(
 		cbor.Entry("granter", cbor.Bytes(f.me.IdentityHash())),
@@ -176,10 +181,10 @@ func TestRdForeignGranterIsPermissionDenied(t *testing.T) {
 		cbor.Entry("grants", grants),
 		cbor.Entry("created_at", cbor.Uint(nowMillis())),
 	))
-	f.p.store.Bind(grantPathFor(f.p.localPeer, "system/validate/echo"), forged)
+	f.p.store.Bind(grantPathFor(f.p.localPeer, rdGranted), forged)
 	// Sign the forged grant with the LOCAL key, so only the granter field is wrong.
 	f.p.store.Bind("/"+f.p.localPeer+"/system/signature/"+hexOf(forged.Hash), f.p.identity.SignEntity(forged))
-	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (granter)")
+	f.want(rdGranted, "dispatch", 403, "permission_denied", "row 6 (granter)")
 }
 
 // (6c) an expired grant, correctly signed. PLANT: drop the expires_at check.
@@ -189,13 +194,13 @@ func TestRdForeignGranterIsPermissionDenied(t *testing.T) {
 func TestRdExpiredGrantIsPermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, "system/validate/echo"))
+	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, rdGranted))
 	grants, _ := g.Field("grants")
 	past := uint64(1)
 	tok, sig := f.p.mintToken(f.p.identity.IdentityHash(), grants, nil, &past)
-	f.p.store.Bind(grantPathFor(f.p.localPeer, "system/validate/echo"), tok)
+	f.p.store.Bind(grantPathFor(f.p.localPeer, rdGranted), tok)
 	f.p.store.Bind("/"+f.p.localPeer+"/system/signature/"+hexOf(tok.Hash), sig)
-	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (expired)")
+	f.want(rdGranted, "dispatch", 403, "permission_denied", "row 6 (expired)")
 }
 
 // (7) a valid grant whose expression_path names nothing → 501, never 404.
@@ -215,7 +220,7 @@ func TestRdDanglingExpressionPathIsUnsupportedOperation(t *testing.T) {
 func TestRdForgedSignatureBytesArePermissionDenied(t *testing.T) {
 	f := newRD(t, WithOpenGrants())
 	defer f.done()
-	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, "system/validate/echo"))
+	g, _ := f.p.store.GetAt(grantPathFor(f.p.localPeer, rdGranted))
 	other := f.p.identity.SignEntity(mustEntity("primitive/any", cbor.NewMap(cbor.Entry("x", cbor.Uint(7)))))
 	bad, _ := other.Bytes("signature")
 	alg, _ := other.Text("algorithm")
@@ -230,7 +235,7 @@ func TestRdForgedSignatureBytesArePermissionDenied(t *testing.T) {
 	// through any production write path. It is planted RAW, because the row pins
 	// validateOwnGrant's own verify (defence in depth) and not the store's.
 	s10RawBind(f.p.store, "/"+f.p.localPeer+"/system/signature/"+hexOf(g.Hash), forged)
-	f.want("system/validate/echo", "echo", 403, "permission_denied", "row 6 (bad signature bytes)")
+	f.want(rdGranted, "dispatch", 403, "permission_denied", "row 6 (bad signature bytes)")
 }
 
 // R-l′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): a caller check_permission REFUSES, at a
@@ -243,4 +248,56 @@ func TestRlPrimeUncoveredCallerAtBodilessHandlerIsCapabilityDenied(t *testing.T)
 	defer f.done()
 	f.entityNative("rd-nobody", "")
 	f.want("app/rd-nobody", "run", 403, "capability_denied", "row R-l′")
+}
+
+// B-2 (post-0.8.3.25 close-out B): a handler the peer installs itself that declares no
+// scope receives NO grant — no grant entity and no signature — and dispatch reads the
+// absence as admitting nothing: it still SERVES (the absence is not a refusal for this
+// compiled handler), its serve bound is empty and a sub-dispatch under it is refused.
+// PLANT: mint the empty grant again; or read the absent grant as "no ceiling".
+func TestB2OwnNoScopeHandlerHasNoGrant(t *testing.T) {
+	f := newRD(t, WithOpenGrants())
+	defer f.done()
+	for _, rel := range []string{"system/validate/echo", "system/protocol/connect"} {
+		if g, ok := f.p.store.GetAt(grantPathFor(f.p.localPeer, rel)); ok {
+			t.Errorf("%s: an own no-scope handler holds a grant entity %s", rel, hexOf(g.Hash))
+		}
+		if !f.p.noGrant[rel] {
+			t.Errorf("%s: not recorded as a no-scope handler", rel)
+		}
+	}
+	// Declared-scope handlers keep theirs (system/tree declares max_scope).
+	for _, rel := range []string{"system/tree", "system/handler", "system/capability", rdGranted} {
+		if _, ok := f.p.store.GetAt(grantPathFor(f.p.localPeer, rel)); !ok {
+			t.Errorf("%s: a handler that declares a scope lost its grant", rel)
+		}
+	}
+	// The absence is admitted for the compiled no-scope handler: echo serves.
+	f.want("system/validate/echo", "echo", 200, "", "B-2: echo with no grant")
+	// …and it admits nothing: no serve bound, no own put, no sub-dispatch.
+	own, code := f.p.validateOwnGrantCode("/" + f.p.localPeer + "/system/validate/echo")
+	if code != "" {
+		t.Fatalf("B-2: the admitted absence answered %q", code)
+	}
+	if _, ok := f.p.serveBound("system/validate/echo"); ok {
+		t.Error("B-2: an absent grant produced a serve bound (read as no ceiling)")
+	}
+	ctx := &dispatchCtx{hasCap: true, ownGrant: own}
+	if f.p.ownPut(ctx, "/"+f.p.localPeer+"/app/x") {
+		t.Error("B-2: an absent grant authorized an own put")
+	}
+	if checkOutboundSubDispatch(f.p.localPeer, f.p.localPeer, "system/validate/echo", "echo",
+		f.p.store, own, cbor.Value{}, Entity{}, false, nil) {
+		t.Error("B-2: an absent grant authorized a sub-dispatch")
+	}
+	owner, ok := f.p.store.GetAt("/" + f.p.localPeer + "/system/capability/policy/" + hexOf(f.p.identity.IdentityHash()))
+	if !ok {
+		t.Fatal("precondition: no self-owner capability")
+	}
+	if checkCallerPath(f.p.localPeer, "get", "/"+f.p.localPeer+"/app/x", owner, cbor.Value{}, "system/tree") {
+		t.Error("B-2: an empty serve bound admitted a caller path")
+	}
+	// Any OTHER missing grant is still 403 permission_denied.
+	f.unbindGrant(rdGranted)
+	f.want(rdGranted, "dispatch", 403, "permission_denied", "B-2: another handler's missing grant")
 }

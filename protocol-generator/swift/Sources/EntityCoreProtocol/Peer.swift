@@ -41,7 +41,7 @@ final class Session: @unchecked Sendable {
     /// §3.13: the session's `system/connection` entry once established, and when it was.
     var connectionPath: String?
     var establishedAt: UInt64 = 0
-    /// The session ended (close or failure) — its entry is `closed`.
+    /// The session ended (close or failure) — its entry is unbound (C-2).
     var ended = false
 }
 
@@ -66,8 +66,9 @@ public final class HandlerContext: @unchecked Sendable {
     public let callerCapability: Entity?
     /// The handler's OWN grant as dispatch VALIDATED it (§6.8, 0.8.3.13 — R-d): a
     /// handler reads `ctx.handler_grant` from here rather than re-resolving the store,
-    /// so the grant it spends is the one that was validated. `nil` only on an internal
-    /// context that never went through dispatch.
+    /// so the grant it spends is the one that was validated. `nil` on an internal
+    /// context that never went through dispatch, or for a compiled no-scope handler that
+    /// holds no grant (B-2) — either way it authorizes NOTHING.
     public let handlerGrant: Entity?
     /// §6.3 `serve_bound` (0.8.3.2) for the executing handler — row 1's CEILING, read by
     /// handler code as `ctx.serve_bound` beside `handler_grant` and `caller_capability`
@@ -143,6 +144,9 @@ public actor Peer {
 
     private func bootstrap() async throws {
         let p = identity.peerID
+        // C-2: a peer holds no `system/connection` entry at boot — a restored store's entries
+        // describe sessions a crash ended with no close.
+        await sweepConnectionEntries()
         // §6.9 step 2/3: publish core types at system/type/* (the §9.5 floor, 54).
         try await TypeRegistry.publish(into: store, localPeerID: p)
         // Bind our own system/peer entity (identity surface).
@@ -203,6 +207,23 @@ public actor Peer {
         // and a handler with no valid grant does not run; an EMPTY grant is valid).
         // BEFORE (rev-12 tree): every built-in but dispatch-outbound took 0.8.2.3's default
         // self-grant `{*, *, /*/*}` — revision 14 S-15 deletes it.
+        //
+        // B-2 (PROPOSAL-POST-0.8.3.25-B, close-out B): a handler the peer installs itself that
+        // declares NO scope (no `internal_scope`, no `max_scope`, or both empty) receives NO
+        // grant — nothing is minted or written. BEFORE: each such built-in got a
+        // byte-identical empty grant, so one revocation marker named all of them. Dispatch
+        // admits the absence for exactly these patterns (`isOwnNoScopeHandler`) and reads it
+        // as admitting nothing. A grant from a previous run (a restored store) is unbound.
+        let reach = Peer.builtinMaxScope(for: pattern) ?? []
+        if own.isEmpty && reach.isEmpty {
+            ownNoScopePatterns.insert(pattern)
+            let gp = "/" + p + "/system/capability/grants/" + pattern
+            if let stale = await store.getAt(path: gp) {
+                if let h = stale.contentHash { await store.unbind(path: "/" + p + "/system/signature/" + Hex.encode(h)) }
+                await store.unbind(path: gp)
+            }
+            return
+        }
         let grant = try selfGrant(grants: own)
         await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
         // 4. grant-signature at system/signature/{grant_hash} (§3.5 / §6.2 convergence).
@@ -313,25 +334,44 @@ public actor Peer {
         }
     }
 
+    /// B-2: the patterns of the handlers this peer installed itself that declare no scope, and
+    /// so hold no grant (`installHandler`).
+    private var ownNoScopePatterns: Set<String> = []
+
+    /// B-2: the one case where a missing own grant is NOT `403 permission_denied` — a handler
+    /// this peer compiled in and installed itself, whose entity declares no scope, with NOTHING
+    /// bound at its grant path. Any other absence (a registered handler, a declared scope, a
+    /// grant that is present but invalid) stays a refusal.
+    func isOwnNoScopeHandler(pattern: String) async -> Bool {
+        guard ownNoScopePatterns.contains(pattern) else { return false }
+        guard await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)) == nil,
+              let h = await store.getAt(path: "/" + localPeerID + "/" + pattern), h.type == "system/handler" else { return false }
+        for key in ["internal_scope", "requested_scope", "max_scope"] {
+            // Present and not an empty array (a non-array value included) declares a scope.
+            if let v = h.data.mapValue(key), v.arrayValue?.isEmpty != true { return false }
+        }
+        return true
+    }
+
     // MARK: - Session lifecycle
 
-    /// §3.13 connection state: how many `closed` `system/connection` entries are kept (the
-    /// newest); past it the oldest closed entry is unbound. An `active` entry is never evicted.
-    public static let maxClosedConnections = 64
-    /// Paths of the `closed` entries, oldest first.
-    private var closedConnections: [String] = []
-
-    /// §3.13 0.8.3.26: on establishment write `system/connection/{peer_id}/{session}` through the
-    /// emit pathway (`Store.bind`), `status: "active"`. `{session}` is this peer's local
-    /// identifier for the session: the hex of its binding `h` (§4.0), unique per session.
+    /// §3.13 + C-2 (PROPOSAL-POST-0.8.3.25-B, close-out B): `system/connection/{peer_id}/{session}`
+    /// lives exactly as long as its session — written at establishment, UNBOUND at close or
+    /// failure, never persisted, and no closed entry is kept. BEFORE: 0.8.3.26's text updated
+    /// the entry to `status: "closed"` and kept the newest 64 closed entries
+    /// (`maxClosedConnections`, deleted). The live count is bounded by §4.10 (e)'s session bounds.
+    ///
+    /// On establishment write the entry through the emit pathway (`Store.bind`),
+    /// `status: "active"`. `{session}` is this peer's local identifier for the session: the hex
+    /// of its binding `h` (§4.0), unique per session.
     func recordEstablished(_ s: Session) async {
         guard s.connectionPath == nil, let rp = s.remotePeerID, let h = s.binding else { return }
         let path = "/" + localPeerID + "/system/connection/" + rp + "/" + Hex.encode(h)
         s.connectionPath = path
         s.establishedAt = nowMillis()
         await writeConnection(s, status: "active")
-        // A close that ran while the write was in flight wins (§3.13 "updated on close").
-        if s.ended { await writeConnection(s, status: "closed") }
+        // A close that ran while the write was in flight wins: the entry goes with its session.
+        if s.ended { await store.unbind(path: path) }
     }
 
     private func writeConnection(_ s: Session, status: String) async {
@@ -351,16 +391,20 @@ public actor Peer {
         await store.bind(path: path, e.entity)
     }
 
-    /// §3.13 0.8.3.26: on close or failure the entry is UPDATED to `status: "closed"` (not
-    /// unbound); the closed entries are bounded at `maxClosedConnections`, the oldest evicted.
+    /// C-2: on close or failure the session's entry is REMOVED (unbound) — nothing outlives it.
     private func recordEnded(_ s: Session) async {
         guard !s.ended else { return }
         s.ended = true
         guard let path = s.connectionPath else { return }
-        await writeConnection(s, status: "closed")
-        closedConnections.append(path)
-        while closedConnections.count > Peer.maxClosedConnections {
-            await store.unbind(path: closedConnections.removeFirst())
+        await store.unbind(path: path)
+    }
+
+    /// C-2 "a peer holds no `system/connection` entry at boot": a crash is a failure no close
+    /// ran for, so a restored store is swept of every entry before the peer serves.
+    private func sweepConnectionEntries() async {
+        let prefix = "/" + localPeerID + "/system/connection/"
+        for b in await store.allBindings() where b.path.hasPrefix(prefix) {
+            await store.unbind(path: b.path)
         }
     }
 
@@ -550,9 +594,16 @@ public actor Peer {
         // §4.2a 0.8.3.26 [MUST]: an EXECUTE on a session has no `author` and targets
         // system/protocol/connect, or has `author` equal to the session's peer; otherwise 401
         // not_session_author — after the address gate, before the signature check (§4.7's
-        // address table). §4.2a governs the no-author arm too (§6.5's tree names only the
-        // author-present arm): a non-connect EXECUTE with no `author` is not_session_author.
-        guard let author = root.data.mapValue("author"), let mine = sess.remoteIdentityHash,
+        // address table).
+        // C-14 (PROPOSAL-POST-0.8.3.25-B, close-out B): a non-connect EXECUTE with NO `author`
+        // is 401 `authentication_failed`, not `not_session_author` — §5.2's signature step is
+        // what an absent author fails. BEFORE: §4.2a's no-author arm answered
+        // not_session_author. An author that is present and is not the session's peer stays
+        // not_session_author.
+        guard let author = root.data.mapValue("author") else {
+            return (try? errorResponse(requestID: reqID, status: 401, code: "authentication_failed")) ?? fallbackError()
+        }
+        guard let mine = sess.remoteIdentityHash,
               case let .bytes(a) = author, a.elementsEqual(mine) else {
             return (try? errorResponse(requestID: reqID, status: 401, code: "not_session_author")) ?? fallbackError()
         }
@@ -656,14 +707,20 @@ public actor Peer {
         // A grant minted at a caller's request is read with its `parent` link's validity and
         // revocation (§6.2 0.8.3.26, *Mints at a caller's request* rule 3); that link failing
         // is a check the grant fails, so it too is `permission_denied` (§6.8 0.8.3.26).
-        guard let ownGrant = await validateOwnGrant(pattern: handlerPatternRel) else {
+        // B-2: a compiled no-scope handler the peer installed holds NO grant; that absence is
+        // accepted for it alone and admits NOTHING — an EMPTY serve bound (never nil-as-
+        // unbounded) and `handlerGrant: nil`, which every sub-dispatch and own write refuses.
+        let ownGrant = await validateOwnGrant(pattern: handlerPatternRel)
+        let grantless = ownGrant == nil ? await isOwnNoScopeHandler(pattern: handlerPatternRel) : false
+        if ownGrant == nil && !grantless {
             return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
         }
 
         // §6.3 serve_bound (0.8.3.2), carried in the context beside the caller's
         // capability: row 1's ceiling for every caller-serving path check the handler
         // makes. The own-grant fallback is the grant just VALIDATED.
-        let bound = await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
+        let bound: [Capability.GrantEntry]? = grantless
+            ? [] : await serveBound(pattern: resolved.pattern, handlerGrant: ownGrant)
 
         // Build context + dispatch to the resolved handler body.
         let ctx = HandlerContext(

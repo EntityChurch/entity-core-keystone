@@ -791,7 +791,15 @@ def rdSendParams (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : S
 def rdSend (peer : EntityCore.Peer.Peer) (grants : List Value) (rel op : String) : IO (Nat × String) :=
   rdSendParams peer grants rel op (make "primitive/any" (.map [(.text "ping", .uint 1)]))
 
-def rdPeer : IO EntityCore.Peer.Peer := EntityCore.Peer.create (openGrants := false) (conformance := true)
+/-- A `--validate` peer whose echo handler holds a signed EMPTY own grant — the pre-B-2
+bootstrap shape. Since B-2 echo (declaring no scope) receives none; the R-d rows below test
+dispatch's validation of a grant that IS PRESENT, which still applies to it. -/
+def rdPeer : IO EntityCore.Peer.Peer := do
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let (tok, sgn) ← EntityCore.Peer.mintToken p p.identity.identityHash none []
+  EntityCore.Store.bind p.store (grantPathFor p.localPeer "system/validate/echo") tok
+  EntityCore.Store.bind p.store (localAbs p ("system/signature/" ++ hex tok.hash)) sgn
+  pure p
 
 def unbindOwnGrant (peer : EntityCore.Peer.Peer) (rel : String) : IO Unit :=
   EntityCore.Store.unbind peer.store (grantPathFor peer.localPeer rel)
@@ -819,18 +827,20 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   -- (A) antecedent. TRAP PLANT Rd0: unbind the bootstrap grant signature again.
   let pA ← rdPeer
   let rA ← rdSend pA openG echo "echo"
-  -- (1)/(5) language-native handler, grant absent, caller covered.
+  -- (1)/(5) language-native handler that DECLARES a scope, grant absent, caller covered
+  -- (B-2: echo declares none, so its absence is accepted — the dispatch-outbound twin).
   -- PLANT Rd1: skip validateOwnGrant / exempt language-native handlers.
+  let dout := "system/validate/dispatch-outbound"
   let p1 ← rdPeer
-  unbindOwnGrant p1 echo
-  let r1 ← rdSend p1 openG echo "echo"
+  unbindOwnGrant p1 dout
+  let r1 ← rdSend p1 openG dout "dispatch"
   -- (2) valid grant, caller NOT covered (discovery floor) — pairs with (1).
   let p2 ← rdPeer
   let r2 ← rdSend p2 floorG echo "echo"
   -- (3) caller not covered AND grant missing. PLANT Rd3: validate before check_permission.
   let p3 ← rdPeer
-  unbindOwnGrant p3 echo
-  let r3 ← rdSend p3 floorG echo "echo"
+  unbindOwnGrant p3 dout
+  let r3 ← rdSend p3 floorG dout "dispatch"
   -- (4) covered caller, no grant AND no body. PLANT Rd4: dispatch entity-native
   -- (test the body) before validating the grant.
   let p4 ← rdPeer
@@ -911,7 +921,7 @@ def rdCases : IO (List (String × Bool × Bool)) := do
   let rA2 ← rdSend pA2 openG "app/rd-lit" "run"
   pure [
     ("R-d (A): valid grant, body, covered caller -> 200", rA.1 == 200, true),
-    ("R-d (1)/(5): language-native handler with NO grant -> 403 permission_denied", r1 == (403, "permission_denied"), true),
+    ("R-d (1)/(5): language-native handler declaring a scope, with NO grant -> 403 permission_denied", r1 == (403, "permission_denied"), true),
     ("R-d (2): valid grant, uncovered caller -> 403 capability_denied", r2 == (403, "capability_denied"), true),
     ("R-d (3): uncovered caller AND missing grant -> 403 capability_denied (validation runs after)",
       r3 == (403, "capability_denied"), true),
@@ -5790,7 +5800,7 @@ def r14ExpiryCases : IO (List (String × Bool × Bool)) := do
   let liveLater ← match eC with
     | some e => EntityCore.Peer.policyEntryLive pe e later
     | none => pure true
-  let isPD (r : Except String Entity) : Bool := match r with | .error c => c == "permission_denied" | .ok _ => false
+  let isPD (r : Except String (Option Entity)) : Bool := match r with | .error c => c == "permission_denied" | .ok _ => false
   pure [
     (s!"K-38 antecedent: register and configure under a token about to expire -> 200 (got {k38c} / {k38d})",
       r4Is k38c 200 "" && r4Is k38d 200 "", true),
@@ -5863,8 +5873,8 @@ def r14Cases : IO (List (String × Bool × Bool)) := do
       eqG gHnd [gV ["system/tree"] ["*", "/*/system/signature/*"] ["get", "put"]], true),
     ("B1 system/protocol/connect declares get on policy/* and revocations/*",
       eqG gCon [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*"] ["get"]], true),
-    ("B1 system/type (pure) declares nothing: an EMPTY grant", eqG gTyp [], true),
-    ("B1 system/validate/echo (pure) declares nothing: an EMPTY grant", eqG gEcho [], true),
+    ("B-2 system/type (pure) declares nothing: it receives NO grant (no entity)", gTyp.isNone, true),
+    ("B-2 system/validate/echo (pure) declares nothing: it receives NO grant (no entity)", gEcho.isNone, true),
     (s!"X3 the peer's OWN registration declaring no scope -> 200 and an EMPTY grant, not the default (got {sIn})",
       sIn == 200 && eqG gIn [], true) ]
   -- B1's enforcement point: a built-in's own write is held to its own grant.
@@ -6982,7 +6992,7 @@ def s4Cases : IO (List (String × Bool × Bool)) := do
     ("S4 audience another peer -> 400 invalid_request (§3.2)", audOther == (400, "invalid_request"), true),
     ("S4 an authored EXECUTE without audience -> 400 invalid_request (required with author)",
       audAbsent == (400, "invalid_request"), true),
-    ("S4 §4.2a no author, own namespace (not connect) -> 401 not_session_author", naOwn == (401, "not_session_author"), true),
+    ("S4 C-14 no author, own namespace (not connect) -> 401 authentication_failed (was not_session_author)", naOwn == (401, "authentication_failed"), true),
     ("S4 §4.2a ... after the address gate: no author AND a foreign namespace -> 400 invalid_request",
       naForeign == (400, "invalid_request"), true),
     ("S4 §4.2a ... after the address gate: no author AND an invalid path -> 400 invalid_path",
@@ -7115,6 +7125,9 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
       | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text t => some t | _ => none)
       | _ => []
     | none => []
+  -- C-2: never persisted — a booted peer holds no system/connection entry
+  let bootConn := (← EntityCore.Store.treeSnapshot peer.store).filter
+    (·.1.startsWith ("/" ++ peer.localPeer ++ "/system/connection/"))
   let c ← estSession peer
   IO.sleep 100
   let snap ← EntityCore.Store.treeSnapshot peer.store
@@ -7131,21 +7144,17 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
   IO.sleep 200
   let closed ← statusOf
   let snapAfter ← EntityCore.Store.treeSnapshot peer.store
-  let samePath := match entries.head? with
-    | some (p, _) => snapAfter.any (·.1 == p)
+  let pathGone := match entries.head? with
+    | some (p, _) => !snapAfter.any (·.1 == p)
     | none => false
-  -- §3.13 0.8.3.26 (SHOULD): churn past the bound — 70 more closed entries, as
-  -- recordConnection retains them; the newest maxClosedConnections stay, the oldest go.
-  let churnPfx := "/" ++ peer.localPeer ++ "/system/connection/" ++ ySelf.peerId ++ "/"
-  for i in [0:70] do
-    let path := churnPfx ++ toString i
-    EntityCore.Store.bind peer.store path (make "system/connection" (.map
-      [(.text "peer_id", .text ySelf.peerId), (.text "status", .text "closed")]))
-    EntityCore.Peer.retainClosedConnection peer path
-  let snap2 ← EntityCore.Store.treeSnapshot peer.store
-  let allConn := snap2.filter (·.1.startsWith ("/" ++ peer.localPeer ++ "/system/connection/"))
-  let keptChurn := snap2.filter (·.1.startsWith churnPfx)
-  let has (i : Nat) := keptChurn.any (·.1 == churnPfx ++ toString i)
+  let allConnAfter := snapAfter.filter (·.1.startsWith ("/" ++ peer.localPeer ++ "/system/connection/"))
+  -- C-2: a session that ends by FAILURE (the transport drops, no CLOSE) is removed too
+  let c2 ← estSession peer
+  IO.sleep 100
+  let liveN := ((← EntityCore.Store.treeSnapshot peer.store).filter (·.1.startsWith connPfx)).length
+  cClose c2
+  IO.sleep 300
+  let failN := ((← EntityCore.Store.treeSnapshot peer.store).filter (·.1.startsWith connPfx)).length
   let hashes := [("system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello"),
                  ("system/protocol/connect/authenticate", typeHashOf "system/protocol/connect/authenticate"),
                  ("system/protocol/connect/session-proof", typeHashOf "system/protocol/connect/session-proof")]
@@ -7157,13 +7166,15 @@ def s6Cases : IO (List (String × Bool × Bool)) := do
       fieldsOf "system/protocol/connect/hello" == ["peer_id", "protocols", "timestamp", "hash_formats", "key_types", "skew_ms"], true),
     ("S6 authenticate per 4.7: no nonce; protocols, timestamp, grant declared",
       fieldsOf "system/protocol/connect/authenticate" == ["peer_id", "public_key", "key_type", "protocols", "timestamp", "hash_formats", "key_types", "grant"], true),
+    (s!"S6 C-2 never persisted: a booted peer holds no system/connection entry (got {bootConn.length})",
+      bootConn.isEmpty, true),
     ("S6 connection state is keyed by session: system/connection/{peer_id}/{session}, active while established",
       entries.length == 1 && active == some "active", true),
-    ("S6 ... and updated on close", closed == some "closed", true),
-    ("S6 ... updated in place: the same path, now closed, not deleted", samePath, true),
-    (s!"S6 closed entries are bounded under churn: {EntityCore.Peer.maxClosedConnections} kept of 71 (got {allConn.length})",
-      allConn.length == EntityCore.Peer.maxClosedConnections, true),
-    ("S6 ... the newest are kept and the oldest evicted", has 69 && has 6 && !has 5 && !has 0, true),
+    ("S6 C-2 ... REMOVED at close: no entry at that path", closed.isNone && pathGone, true),
+    (s!"S6 C-2 ... no closed entry is kept: no system/connection entry at all (got {allConnAfter.length})",
+      allConnAfter.isEmpty, true),
+    (s!"S6 C-2 ... removed at failure too: live {liveN}, after the transport dropped {failN}",
+      liveN == 1 && failN == 0, true),
     -- THIS PEER'S RENDER of 4.7's three connect types (no shared corpus carries them yet);
     -- diffed against the oracle's at the re-pin.
     ("S6 type hash: system/protocol/connect/hello", typeHashOf "system/protocol/connect/hello" == HELLO_HASH, true),
@@ -7213,6 +7224,65 @@ def boundsCases : IO (List (String × Bool × Bool)) := do
     (s!"§4.10(g): more than 64 KiB before establishment -> ended with no frame ({rg})", rg == "eof", true),
     ("§4.10(e): an established or ended session leaves the pre-authentication count", n == 0, true) ]
 
+-- ── B-2 (close-out B, post-0.8.3.25 B DRAFT 2): no-scope built-ins receive NO grant ──
+-- A handler the peer installs itself that declares no scope receives no grant; dispatch
+-- accepts that absence ONLY for such a compiled handler and reads it as admitting NOTHING.
+-- A grant minted at a caller's `register` is always written (its `parent` is the
+-- revocation link), and any other absence stays 403 permission_denied — never "no ceiling".
+def b2Cases : IO (List (String × Bool × Bool)) := do
+  let echo := "system/validate/echo"
+  let p ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let grantAt (pat : String) : IO (Option Entity) := EntityCore.Store.getAt p.store (grantPathFor p.localPeer pat)
+  let gEcho ← grantAt echo
+  let gType ← grantAt "system/type"
+  let mut scopedHeld := true
+  for pat in ["system/tree", "system/capability", "system/handler", "system/protocol/connect",
+              "system/validate/dispatch-outbound"] do
+    if (← grantAt pat).isNone then scopedHeld := false
+  let rEcho ← rdSend p EntityCore.Peer.openGrantsScope echo "echo"
+  let rType ← rdSend p EntityCore.Peer.openGrantsScope "system/type" "validate"
+  let v ← EntityCore.Peer.validateOwnGrant p echo
+  let bound ← EntityCore.Peer.serveBound p echo
+  let wide := tokenWith [gV ["*"] ["*"] ["get", "put"]]
+  let exec := make "system/protocol/execute"
+    (.map [(.text "operation", .text "get"), (.text "uri", .text "system/tree"), (.text "resource", targetsV ["app/b2/x"])])
+  let viaEcho ← EntityCore.Peer.callerPathAllowed p { exec, callerCap := some wide, pattern := echo }
+    "get" (localAbs p "app/b2/x")
+  let ownW ← EntityCore.Peer.ownWriteOk p echo (localAbs p "app/b2/x")
+  -- a CALLER's register declaring no scope: the grant is written anyway, carrying `parent`
+  let regG := [gV ["system/handler"] ["*"] ["register"], gV ["system/tree"] ["app/*"] ["get"]]
+  let tReg ← r14Tok p clientSelf regG
+  let reg ← r14Register p tReg "app/b2-none" none
+  let gReg ← grantAt "app/b2-none"
+  let regEmpty := match gReg.bind (field · "grants") with | some (.array []) => true | _ => false
+  let regParent := match gReg.bind (bytesField · "parent") with | some h => baEq h tReg.1.hash | none => false
+  -- ... and its grant removed, the absence is NOT accepted: 403, and its bound is a refusal
+  unbindOwnGrant p "app/b2-none"
+  let rReg ← rdSend p EntityCore.Peer.openGrantsScope "app/b2-none" "run"
+  let regBound ← EntityCore.Peer.serveBound p "app/b2-none"
+  let viaReg ← EntityCore.Peer.callerPathAllowed p { exec, callerCap := some wide, pattern := "app/b2-none" }
+    "get" (localAbs p "app/b2/x")
+  pure [
+    ("B-2 a built-in declaring no scope (system/validate/echo) receives NO grant entity", gEcho.isNone, true),
+    ("B-2 ... nor system/type", gType.isNone, true),
+    ("B-2 antecedent: every built-in that declares a scope still holds its grant", scopedHeld, true),
+    (s!"B-2 the absence is accepted for the compiled no-scope handler: echo -> 200 (got {rEcho})", rEcho.1 == 200, true),
+    (s!"B-2 ... and system/type passes the grant step to its body: 501, not 403 (got {rType})",
+      rType == (501, "unsupported_operation"), true),
+    ("B-2 dispatch reads it as no grant (.ok none), never a minted stand-in",
+      (match v with | .ok none => true | _ => false), true),
+    ("B-2 its serve bound is EMPTY, never absent and never \"no ceiling\"",
+      (match bound with | some [] => true | _ => false), true),
+    ("B-2 a covering caller directs it nowhere: check_caller_path refused", viaEcho, false),
+    ("B-2 it holds no authority of its own: an own write is refused", ownW, false),
+    (s!"B-2 a CALLER's register declaring no scope -> 200 (got {reg})", reg.1 == 200, true),
+    ("B-2 ... its grant IS written, EMPTY", regEmpty, true),
+    ("B-2 ... carrying `parent` = the presented capability (the revocation link)", regParent, true),
+    (s!"B-2 that grant unbound -> 403 permission_denied, the absence is NOT accepted (got {rReg})",
+      rReg == (403, "permission_denied"), true),
+    ("B-2 ... and its serve bound is a refusal (none), not an empty-or-unbounded stand-in", regBound.isNone, true),
+    ("B-2 ... a covering caller directs it nowhere", viaReg, false) ]
+
 def sessCases : IO (List (String × Bool × Bool)) := do
   pure ((← s0Cases) ++ (← kvCases) ++ (← s1Cases) ++ (← s1Transport) ++ (← s1Wire) ++ (← s2Cases) ++ (← s2Renew)
     ++ (← s4Cases) ++ (← s5Cases) ++ (← s6Cases) ++ (← boundsCases))
@@ -7237,7 +7307,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← sessCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

@@ -3,18 +3,20 @@
 //   A1 exactly one session proof (§4.6 step 1, §4.7 "the included proof"): zero or two-plus
 //      `session-proof` entities in `authenticate`'s `included` → 401 authentication_failed; in the
 //      responder's first frame → the initiator ends the session with no frame.
-//   A2 §4.2a governs a non-connect EXECUTE with no `author` on an established session: 401
-//      not_session_author, after the address gate (400 first).
-//   A3 §3.13 connection state: `system/connection/{peer_id}/{session}` written `active` on
-//      establishment, updated to `closed` on close or failure, closed entries bounded
-//      (`Peer.maxClosedConnections`, the newest kept).
+//   A2 a non-connect EXECUTE with no `author` on an established session: 401
+//      authentication_failed (C-14, close-out B; BEFORE: §4.2a's not_session_author), after the
+//      address gate (400 first).
+//   A3 §3.13 + C-2 (close-out B): `system/connection/{peer_id}/{session}` lives exactly as long
+//      as its session — written `active` on establishment, UNBOUND on close or failure, no
+//      closed entry kept, none held at boot. (BEFORE: updated to `closed`, the newest 64 kept.)
 //
 // PLANTS (each must redden a named test):
 //   L1 count only the proofs that match (skip the rest)     → testA1TwoProofsOneValidIs401
-//   L2 drop the no-author arm of §4.2a                       → testA2NoAuthorOwnNamespaceIsNotSessionAuthor
+//   L2 answer the no-author arm not_session_author          → testA2NoAuthorOwnNamespaceIsAuthenticationFailed
 //   L3 run the no-author arm before the address gate         → testA2NoAuthorForeignNamespaceIsAddressFirst
-//   L4 unbind the entry at close instead of updating it     → testA3CloseUpdatesTheSameEntryToClosed
-//   L5 never evict a closed entry                            → testA3ClosedEntriesAreBoundedUnderChurn
+//   L4 update the entry to `closed` instead of unbinding it  → testA3CloseRemovesTheEntry
+//   L5 keep closed entries                                   → testA3NoClosedEntryIsKeptUnderChurn
+//   L6 skip the boot sweep                                   → testA3NoConnectionEntryAtBoot
 
 import XCTest
 import Foundation
@@ -97,14 +99,15 @@ final class SessionAlignTests: XCTestCase {
             params: try Model.make(type: "system/tree/get-request", fields: []))))
     }
 
-    /// PLANT L2. No `author`, own namespace, established session: 401 not_session_author (§4.2a).
-    func testA2NoAuthorOwnNamespaceIsNotSessionAuthor() async throws {
+    /// PLANT L2. No `author`, own namespace, established session: 401 authentication_failed
+    /// (C-14, close-out B — BEFORE: §4.2a's not_session_author).
+    func testA2NoAuthorOwnNamespaceIsAuthenticationFailed() async throws {
         let p = try await Peer(seed: localSeed)
         _ = try await p.authenticateSession(20, as: client)
         let (st, code) = status(await p.dispatch(try bare("/" + local.peerID + "/system/tree"), connID: 20, outbound: nil))
-        XCTAssertEqual(st, 401); XCTAssertEqual(code, "not_session_author")
+        XCTAssertEqual(st, 401); XCTAssertEqual(code, "authentication_failed")
         let (st2, code2) = status(await p.dispatch(try bare("system/tree"), connID: 20, outbound: nil))
-        XCTAssertEqual(st2, 401); XCTAssertEqual(code2, "not_session_author", "the relative form")
+        XCTAssertEqual(st2, 401); XCTAssertEqual(code2, "authentication_failed", "the relative form")
     }
 
     /// PLANT L3. No `author`, foreign namespace: the address gate answers first — 400
@@ -176,9 +179,9 @@ final class SessionAlignTests: XCTestCase {
         await server.stop()
     }
 
-    /// PLANT L4. After close (here: the transport ends), the SAME path is updated to `closed`;
-    /// nothing is unbound.
-    func testA3CloseUpdatesTheSameEntryToClosed() async throws {
+    /// PLANT L4. After close (here: the transport ends), the session's entry is REMOVED — the
+    /// path is unbound, not updated to `closed` (C-2).
+    func testA3CloseRemovesTheEntry() async throws {
         let p = try await Peer(seed: localSeed)
         let server = try Server(peer: p, port: 0)
         await server.start()
@@ -187,38 +190,50 @@ final class SessionAlignTests: XCTestCase {
         let pid = local.peerID
         let c = try await bounded(10, "dial") { try await PeerClient.connect(to: port, expecting: pid, identity: me) }
         let before = await connectionEntries(p, remote: client.peerID)
-        XCTAssertEqual(before.map { $0.entity.data.textAt("status") }, ["active"])
+        XCTAssertEqual(before.map { $0.entity.data.textAt("status") }, ["active"], "no entry while the session is live")
         let path = try XCTUnwrap(before.first?.path)
         await c.connection.abort()
-        var after: Entity?
+        var bound = true
         for _ in 0..<200 {
-            after = await p.store.getAt(path: path)
-            if after?.data.textAt("status") == "closed" { break }
+            bound = await p.store.isBound(path: path)
+            if !bound { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertEqual(after?.data.textAt("status"), "closed", "the entry was not updated to closed (or was unbound)")
-        XCTAssertEqual(after?.data.uintAt("established_at"), before.first?.entity.data.uintAt("established_at"))
+        XCTAssertFalse(bound, "the entry outlived its session")
+        let left = await connectionEntries(p, remote: client.peerID)
+        XCTAssertTrue(left.isEmpty, "a closed entry was kept")
         await server.stop()
     }
 
-    /// PLANT L5. Under churn the closed entries stay within `Peer.maxClosedConnections` (64), the
-    /// newest kept; a live session's `active` entry is never evicted.
-    func testA3ClosedEntriesAreBoundedUnderChurn() async throws {
-        XCTAssertEqual(Peer.maxClosedConnections, 64)
+    /// PLANT L5. Under churn no closed entry is kept; a live session's entry stays.
+    func testA3NoClosedEntryIsKeptUnderChurn() async throws {
         let p = try await Peer(seed: localSeed)
         _ = try await p.authenticateSession(1000, as: client)          // stays live
-        var newest = ""
-        for i in 0..<(Peer.maxClosedConnections + 40) {
-            let before = Set(await connectionEntries(p, remote: client.peerID).map { $0.path })
+        let live = await connectionEntries(p, remote: client.peerID).map { $0.path }
+        XCTAssertEqual(live.count, 1)
+        for i in 0..<20 {
             _ = try await p.authenticateSession(2000 + i, as: client)
-            newest = await connectionEntries(p, remote: client.peerID).map { $0.path }.first { !before.contains($0) } ?? ""
+            let n = await connectionEntries(p, remote: client.peerID).count
+            XCTAssertEqual(n, 2, "the session's entry was not written while it was live")
             await p.dropSession(2000 + i)
         }
         let es = await connectionEntries(p, remote: client.peerID)
-        let closed = es.filter { $0.entity.data.textAt("status") == "closed" }
-        let active = es.filter { $0.entity.data.textAt("status") == "active" }
-        XCTAssertEqual(closed.count, Peer.maxClosedConnections, "the closed entries are not bounded at the declared bound")
-        XCTAssertEqual(active.count, 1, "the live session's entry was evicted")
-        XCTAssertTrue(closed.contains { $0.path == newest }, "the newest closed entry was evicted")
+        XCTAssertEqual(es.map { $0.path }, live, "a closed entry was kept, or the live one was removed")
+        XCTAssertEqual(es.first?.entity.data.textAt("status"), "active")
+        await p.dropSession(1000)
+        let none = await connectionEntries(p, remote: client.peerID)
+        XCTAssertTrue(none.isEmpty)
+    }
+
+    /// PLANT L6. A peer holds no `system/connection` entry at boot: a store restored with live
+    /// entries (a crash — a failure no close ran for) is swept before the peer serves.
+    func testA3NoConnectionEntryAtBoot() async throws {
+        let p = try await Peer(seed: localSeed)
+        _ = try await p.authenticateSession(40, as: client)
+        let held = await connectionEntries(p, remote: client.peerID)
+        XCTAssertEqual(held.count, 1, "antecedent: a live entry before the crash")
+        let restored = try await Peer(seed: localSeed, restoring: p.store)
+        let after = await connectionEntries(restored, remote: client.peerID)
+        XCTAssertTrue(after.isEmpty, "a system/connection entry survived the restart")
     }
 }

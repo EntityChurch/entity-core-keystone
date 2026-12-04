@@ -126,15 +126,25 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 	// `system/capability/grants/{pattern}` and a handler with no valid grant does
 	// not run — so this bind is not optional bookkeeping.
 	//
-	// A handler that declares NO scope gets an EMPTY grant (revision 14 S-15: the
-	// default self-grant is deleted for every handler, built-ins included; each declares
-	// what it needs below). BEFORE (2026-10-01 until 2026-10-12): §6.8's pinned default
-	// self-grant (0.8.2.3, the whole local store), adopted because under 0.8.3.2 the
-	// grant IS the serve bound of every handler that declares no max_scope, so `[]` on
-	// system/tree refused every row-1 tree access. system/tree now declares max_scope.
+	// EXCEPT (post-0.8.3.25 close-out B, B-2): a handler the peer installs itself that
+	// declares NO scope — no own grant scope and no max_scope, or all of them empty —
+	// receives NO grant. Dispatch admits that absence for this compiled handler only and
+	// reads it as admitting nothing (empty serve bound, sub-dispatch refused); see
+	// validateOwnGrantCode. The grant path is unbound so no earlier empty grant survives.
+	// BEFORE (2026-10-12 until 2026-10-13): such a handler got an EMPTY grant, byte-
+	// identical across handlers, so one revocation marker named all of them. Before
+	// that (from 2026-10-01): §6.8's pinned default self-grant (the whole local store).
 	grants := valList()
 	if spec.ownGrants != nil {
 		grants = spec.ownGrants(p)
+	}
+	if declaresNoScope(grants, spec) {
+		if p.noGrant == nil {
+			p.noGrant = map[string]bool{}
+		}
+		p.noGrant[spec.pattern] = true
+		p.store.Unbind("/" + local + "/system/capability/grants/" + spec.pattern)
+		return
 	}
 	// The SIGNATURE is bound too (R-d, 0.8.3.13): §6.8's dispatch-time validation
 	// verifies the grant against the local key, and this discarded it (`token, _`)
@@ -143,6 +153,15 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 	token, sig := p.mintToken(p.identity.IdentityHash(), grants, nil, nil)
 	p.store.Bind("/"+local+"/system/capability/grants/"+spec.pattern, token)
 	p.store.Bind("/"+local+"/system/signature/"+hexOf(token.Hash), sig)
+}
+
+// declaresNoScope reports whether a compiled handler declares no scope at all (B-2): its
+// own grant scope is empty and it declares no max_scope, or an empty one.
+func declaresNoScope(grants cbor.Value, spec bootstrapSpec) bool {
+	if len(asList(grants)) != 0 {
+		return false
+	}
+	return spec.maxScope == nil || len(asList(spec.maxScope())) == 0
 }
 
 // NewPeer constructs + bootstraps a peer from a 32-byte Ed25519 seed.

@@ -722,3 +722,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   **Enforcement (none yet — candidate):** a whole-proposal pass against landed text before any build round
   — every `[MUST]` the proposal touches, by `grep` of its section in landed text, listed as kept, edited or
   deleted; and every withdrawal traced as a value through the landed path it leaves (A1), not argued.
+
+- A "NEW COST" IS A DIFF, AND A SIMPLIFICATION THAT DELETES STATE MOVES A PROPERTY RATHER THAN REMOVING IT —
+  **candidate, 2026-10-13** (the 0.8.3.26 session design review,
+  `research/stewardship/SESSION-2026-10-13-design-review-of-the-0-8-3-26-session-what-it-costs-and-what-it-moved-out-of-core.md`).
+  Two halves, one mechanism: each judged a rule by the text in front of it instead of against what it replaced.
+  **(1)** A reader reported the session's 64 KiB AEAD message as *"the hard RAM cost"* for embedded peers. The old
+  §1.6 already had receivers hold a whole frame, with a 16 MiB suggested TCP default. What was actually new was
+  narrower: a receiver can no longer choose a unit below 64 KiB. **(2)** The relay, inbox and one-author-per-session
+  "creep" into core read as four separate couplings. They are one decision, revision 13's *"the core records no
+  requests"*, traced forward: the session becomes the only replay defence → one author per session → RELAY must
+  author an INBOX delivery → a destination without INBOX receives nothing relayed. The property did not go away; it
+  moved out of core. **Do:** state every cost claim as old-text vs new-text with both quoted. When a revision deletes
+  a record or a state, trace which property that state carried and where it lives afterwards, before reviewing the
+  symptoms one by one. **Enforcement: none yet — candidate.** The review's §2 table (before | now, per row) is the
+  shape to reuse.

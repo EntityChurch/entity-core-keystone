@@ -28,6 +28,9 @@ type conn = {
   mutable outbound_within :
     (Model.envelope -> float -> [ `Reply of Model.envelope | `Closed | `Timeout ]) option;
   out_counter : int Atomic.t;               (* session-scoped outbound request_id counter *)
+  (* Close-out B C-2: set once the session closed or failed and its system/connection
+     entry was unbound, so a late `active` write cannot resurrect it. *)
+  mutable ended : bool;
 }
 
 (* §4.10(h): handshakes begun per second, a finite declared bound. [renew] counts
@@ -52,14 +55,14 @@ type t = {
   open_grants : bool;      (* --debug-open-grants: mint a wide admin cap (§ test harness) *)
   conformance : bool;      (* --validate: register the system/validate/* conformance handlers (§7a) *)
   handshakes : limiter;    (* §4.10(h) *)
-  closed_log : string Queue.t * Mutex.t;  (* §3.13: closed connection paths, oldest first *)
+  conn_lock : Mutex.t;     (* §3.13 / C-2: serializes a session's connection-entry write and unbind *)
 }
 
 (* An in-process session has no key exchange; its binding is a fixed test value. The
    transport always constructs a session's conn with the real h. *)
 let new_conn ?(binding = String.make 32 '\000') () =
   { established = false; binding; remote_peer_id = None; remote_peer = None; remote_grant = None;
-    outbound = None; outbound_within = None; out_counter = Atomic.make 0 }
+    outbound = None; outbound_within = None; out_counter = Atomic.make 0; ended = false }
 
 let remote_hash (conn : conn) = Option.map (fun (e : Model.entity) -> e.Model.hash) conn.remote_peer
 
@@ -131,7 +134,7 @@ let grant ~handlers ~resources ~operations ?peers () =
      system/protocol/connect get on system/capability/policy/* and system/signature/* (the
                              handshake reads the matched entry and a seed token's
                              signature); it writes nothing.
-     system/type, system/validate/echo -- nothing impure: none.
+     system/type, system/validate/echo -- nothing impure: none, and (B-2) no grant at all.
      system/validate/dispatch-outbound -- its NARROW sub-dispatch grant (GUIDE-CONFORMANCE
                              section 7a.1), unchanged.
    Only the WRITES are routed through [own_tree_access]; the reads named above are
@@ -156,6 +159,54 @@ let own_grants_for (pattern : string) : Cbor.t list =
    its system/handler entity. Only the tree declares one. *)
 let max_scope_for (pattern : string) : Cbor.t list option =
   match pattern with "system/tree" -> Some (tree_get_put [ "/*/*" ]) | _ -> None
+
+(* Close-out B B-2: "a handler that declares no scope receives no grant." The handlers
+   THIS PEER INSTALLS ITSELF -- the compiled built-ins, and the two §7a conformance
+   handlers under --validate -- whose declared internal_scope is empty and which declare
+   no max_scope are minted nothing and hold no system/capability/grants/{pattern} entry
+   (until 2026-10-13 each held a byte-identical empty grant, so one revocation marker
+   named all of them). Today: system/type, and system/validate/echo under --validate.
+   Decided from what is COMPILED, never from the store: a missing grant at any other
+   pattern -- including a handler registered at a caller's request, whose grant is always
+   written because its `parent` is the revocation link -- stays 403 permission_denied.
+   The absence ADMITS NOTHING: an empty serve bound, and every sub-dispatch under its own
+   authority refused ([own_tree_access]). It is never read as "no ceiling". *)
+let bootstrap_handlers =
+  [ ("system/tree", "Tree", [ ("get", (None, None)); ("put", (None, None)) ]);
+    ("system/handler", "Handlers",
+     [ ("register", (Some "system/handler/register-request", Some "system/handler/register-result"));
+       ("unregister", (Some "system/handler/unregister-request", None)) ]);
+    ("system/type", "Types",
+     [ ("validate", (Some "system/type/validate-request", Some "system/type/validate-result")) ]);
+    ("system/capability", "Capability",
+     [ ("request", (Some "system/capability/request", Some "system/capability/grant"));
+       ("revoke", (Some "system/capability/revoke-request", None));
+       ("configure", (Some "system/capability/policy-entry", None));
+       ("delegate", (Some "system/capability/delegate-request", Some "system/capability/grant")) ]);
+    ("system/protocol/connect", "Connect",
+     [ ("authenticate", (Some "system/protocol/connect/authenticate", Some "system/capability/grant"));
+       ("renew", (None, Some "system/capability/grant")) ]) ]
+
+(* The two §7a conformance handlers, installed only under --validate. *)
+let conformance_handlers =
+  [ ("system/validate/echo", "validate-echo", [ ("echo", (None, None)) ]);
+    ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [ ("dispatch", (None, None)) ]) ]
+
+let declares_no_scope (pattern : string) : bool = own_grants_for pattern = [] && max_scope_for pattern = None
+
+let strip_local (t : t) (pattern : string) : string =
+  let prefix = "/" ^ t.local_peer ^ "/" in
+  if Capability.starts_with ~prefix pattern then
+    String.sub pattern (String.length prefix) (String.length pattern - String.length prefix)
+  else pattern
+
+(* [own_no_scope t pattern]: [pattern] (peer-relative or absolute) is a handler this peer installs
+   itself, compiled, that declares no scope -- the one case whose absent grant dispatch
+   accepts, read as admitting nothing. *)
+let own_no_scope (t : t) (pattern : string) : bool =
+  let pattern = strip_local t pattern in
+  let installed l = List.exists (fun (p, _, _) -> String.equal p pattern) l in
+  declares_no_scope pattern && (installed bootstrap_handlers || (t.conformance && installed conformance_handlers))
 
 (* ── §6.9a seed policy ─────────────────────────────────────────────────────
 
@@ -642,59 +693,49 @@ let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (st
       | _ -> err 401 "authentication_failed" ~message:"renew: the session is not established")
   | Some other -> err 501 "unsupported_operation" ~message:("connect: " ^ other)
 
-(* §3.13 (0.8.3.26): connection state is keyed by session --
-   system/connection/{peer_id}/{session}, written on establishment and updated on
-   close or failure -- updated to `closed`, not deleted. [session] is this peer's local
-   identifier for the session. §3.13 sets no retention, so closed entries are BOUNDED:
-   the newest [max_closed_connections] are kept and the oldest closed entry is unbound
-   past it. An `active` entry is never dropped by the bound. *)
-let max_closed_connections = 64
-
+(* §3.13 as close-out B C-2 rules it: system/connection/{peer_id}/{session} lives
+   EXACTLY as long as its session. It is written on establishment and REMOVED (unbound)
+   at close or failure; no closed entry is kept, so the count is bounded by §4.10 (e)'s
+   session bounds and nothing a stranger's handshake causes outlives the handshake.
+   [session] is this peer's local identifier for the session. Never persisted: the store
+   is in-memory only, so a peer holds no system/connection entry at boot -- [create]
+   builds a fresh store and writes none. (Until 2026-10-13 a closed entry was updated to
+   `closed` and the newest 64 were kept.) [status] is "active" (write) or anything else
+   (close or failure: unbind). Once a session has ended, a late "active" write -- the
+   dialer's, racing its reader's close -- is dropped, so the entry cannot outlive it. *)
 let record_connection (t : t) (conn : conn) ~(session : string) ~(address : string) ~(status : string) : unit =
   match conn.remote_peer_id with
   | None -> ()
   | Some pid ->
       let path = "/" ^ t.local_peer ^ "/system/connection/" ^ pid ^ "/" ^ session in
-      let established_at =
-        match Option.bind (Store.get_at t.store ~path) (fun e -> Model.uint_field e "established_at") with
-        | Some at -> at
-        | None -> now_ms ()
-      in
-      let e =
-        Model.make ~typ:"system/connection"
-          (Cbor.Map
-             [ (Cbor.Text "peer_id", Cbor.Text pid);
-               (Cbor.Text "transport", Cbor.Text "tcp");
-               (Cbor.Text "address", Cbor.Text address);
-               (Cbor.Text "status", Cbor.Text status);
-               (Cbor.Text "established_at", Cbor.Uint established_at);
-               (Cbor.Text "parameters",
-                Cbor.Map
-                  [ (Cbor.Text "protocol_version", Cbor.Text protocol_version);
-                    (Cbor.Text "hash_format", Cbor.Text floor_format);
-                    (Cbor.Text "suite", Cbor.Text Session.suite) ]) ])
-      in
-      Store.bind t.store ~path e;
-      if String.equal status "closed" then begin
-        let q, mu = t.closed_log in
-        Mutex.lock mu;
-        let drop =
-          Fun.protect ~finally:(fun () -> Mutex.unlock mu) (fun () ->
-              let q' = Queue.create () in
-              Queue.iter (fun p -> if not (String.equal p path) then Queue.push p q') q;
-              Queue.clear q;
-              Queue.transfer q' q;
-              Queue.push path q;
-              let rec pop acc = if Queue.length q > max_closed_connections then pop (Queue.pop q :: acc) else acc in
-              pop [])
-        in
-        List.iter
-          (fun old ->
-            match Option.bind (Store.get_at t.store ~path:old) (fun e -> Model.text_field e "status") with
-            | Some "closed" -> Store.unbind t.store ~path:old
-            | _ -> ())
-          drop
-      end
+      Mutex.lock t.conn_lock;
+      Fun.protect ~finally:(fun () -> Mutex.unlock t.conn_lock) (fun () ->
+          if not (String.equal status "active") then begin
+            conn.ended <- true;
+            Store.unbind t.store ~path
+          end
+          else if not conn.ended then begin
+            let established_at =
+              match Option.bind (Store.get_at t.store ~path) (fun e -> Model.uint_field e "established_at") with
+              | Some at -> at
+              | None -> now_ms ()
+            in
+            let e =
+              Model.make ~typ:"system/connection"
+                (Cbor.Map
+                   [ (Cbor.Text "peer_id", Cbor.Text pid);
+                     (Cbor.Text "transport", Cbor.Text "tcp");
+                     (Cbor.Text "address", Cbor.Text address);
+                     (Cbor.Text "status", Cbor.Text status);
+                     (Cbor.Text "established_at", Cbor.Uint established_at);
+                     (Cbor.Text "parameters",
+                      Cbor.Map
+                        [ (Cbor.Text "protocol_version", Cbor.Text protocol_version);
+                          (Cbor.Text "hash_format", Cbor.Text floor_format);
+                          (Cbor.Text "suite", Cbor.Text Session.suite) ]) ])
+            in
+            Store.bind t.store ~path e
+          end)
 
 (* ── tree handler (§6.3) ──────────────────────────────────────────────────── *)
 
@@ -748,6 +789,9 @@ let caller_path_allowed (t : t) ?(included = []) ~(caller_cap : Model.entity opt
     ~(operation : string) (path : string) : bool =
   match caller_cap with
   | None -> true
+  (* B-2: an own no-scope handler's serve bound is EMPTY -- it admits nothing. Its
+     absent grant is never read as "no ceiling". *)
+  | Some _ when own_no_scope t pattern -> false
   | Some cap -> (
       match Capability.serve_bound ~local_peer:t.local_peer ~store:t.store pattern,
             Capability.granter_frame ~local_peer:t.local_peer ~resolve_fn:(Capability.resolve included t.store) cap with
@@ -1152,6 +1196,12 @@ let validate_own_grant (t : t) (pattern : string) : Model.entity option =
    evaluator that sub-dispatches (compute/literal only), so for those it is the seam K-37's
    row is asked of in-process. [path] is absolute. *)
 let own_tree_access (t : t) ~(pattern : string) ~(operation : string) (path : string) : (unit, outcome) result =
+  (* B-2: an own no-scope handler holds no grant, and its absence admits nothing -- the
+     sub-dispatch is refused as an empty grant's coverage check refuses it, and a grant
+     planted at its path is never consulted. *)
+  if own_no_scope t pattern then
+    Error (err 403 "capability_denied" ~message:("handler " ^ pattern ^ " declares no scope and holds no grant: tree:" ^ operation ^ " " ^ path))
+  else
   match own_grant_verdict t pattern with
   | Error o -> Error o
   | Ok g ->
@@ -1819,12 +1869,6 @@ let resolve_handler (t : t) (path : string) : (string * string) option =
   in
   try_len n
 
-let strip_local (t : t) (pattern : string) : string =
-  let prefix = "/" ^ t.local_peer ^ "/" in
-  if Capability.starts_with ~prefix pattern then
-    String.sub pattern (String.length prefix) (String.length pattern - String.length prefix)
-  else pattern
-
 (* ── §7a conformance test-handlers (the system/validate namespace) ────────────
    NOT core protocol — conformance scaffolding (GUIDE-CONFORMANCE §7a), present only
    under the [conformance] opt-in (--validate), off by default. They give a black-box
@@ -2122,12 +2166,15 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            reach [dispatch]. PLANT R8p (drop this arm) -> the R8 rows. *)
         else if not conn.established then
           err 401 "authentication_failed" ~message:"connection not established (section 4.2)"
-        (* §4.2a 0.8.3.26 [MUST]: "An EXECUTE on a session has no `author` and targets
-           system/protocol/connect, or has `author` equal to the session's peer.
-           Otherwise it is 401 not_session_author, after the address gate and before
-           the signature check." The connect path never reaches here, so an absent
-           author is refused too; §6.5's tree names only the present-and-foreign arm,
-           and §4.2a governs. *)
+        (* §4.2a 0.8.3.26 [MUST], as close-out B C-14 splits it: "An EXECUTE on a session
+           has no `author` and targets system/protocol/connect, or has `author` equal to
+           the session's peer." An `author` that is PRESENT and not the session's peer is
+           401 not_session_author, after the address gate and before the signature
+           check. A non-connect EXECUTE with NO `author` is 401 authentication_failed:
+           §5.2's signature step is what an absent author fails (until 2026-10-13 it was
+           not_session_author too). The connect path never reaches here. *)
+        else if Model.field exec "author" = None then
+          err 401 "authentication_failed" ~message:"no author on a non-connect EXECUTE"
         else if (match Model.field exec "author" with
                  | Some (Cbor.Bytes a) -> remote_hash conn <> Some a
                  | Some _ | None -> true) then
@@ -2207,7 +2254,16 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              language-native or entity-native: a missing grant is never
                              passed over." The pre-auth connect route above has no
                              check_permission and no grant step (§6.5's chart). *)
-                          match own_grant_verdict t (strip_local t pattern) with
+                          (* Close-out B B-2: a handler this peer installs itself
+                             that declares no scope holds NO grant, and only for it
+                             is the absence accepted -- read as admitting nothing
+                             ([own_no_scope]). Any other missing grant is 403
+                             permission_denied. *)
+                          let own_grant =
+                            if own_no_scope t (strip_local t pattern) then Ok None
+                            else Result.map Option.some (own_grant_verdict t (strip_local t pattern))
+                          in
+                          match own_grant with
                           | Error refusal -> refusal
                           | Ok own_grant ->
                           match strip_local t pattern with
@@ -2234,10 +2290,11 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
                              carried from the step above, never re-read) and the parent
                              [included] (the §7a.2a bundle base). Both were computed
                              above, so they are CARRIED rather than recomputed. *)
-                          | "system/validate/dispatch-outbound" ->
-                              dispatch_outbound_handler t conn exec
-                                ~own_grant
-                                ~included:env.Model.included
+                          | "system/validate/dispatch-outbound" -> (
+                              match own_grant with
+                              | Some own_grant ->
+                                  dispatch_outbound_handler t conn exec ~own_grant ~included:env.Model.included
+                              | None -> err 403 "permission_denied" ~message:"handler grant missing")
                           (* A dynamically-registered handler (§6.13(a)): no in-process
                              body — dispatch its entity-native body at [pattern]. *)
                           | _ -> entity_native_dispatch t pattern))))
@@ -2256,22 +2313,6 @@ let op_spec input output =
   let f k v = match v with Some s -> [ (Cbor.Text k, Cbor.Text s) ] | None -> [] in
   Cbor.Map (f "input_type" input @ f "output_type" output)
 
-let bootstrap_handlers =
-  [ ("system/tree", "Tree", [ ("get", (None, None)); ("put", (None, None)) ]);
-    ("system/handler", "Handlers",
-     [ ("register", (Some "system/handler/register-request", Some "system/handler/register-result"));
-       ("unregister", (Some "system/handler/unregister-request", None)) ]);
-    ("system/type", "Types",
-     [ ("validate", (Some "system/type/validate-request", Some "system/type/validate-result")) ]);
-    ("system/capability", "Capability",
-     [ ("request", (Some "system/capability/request", Some "system/capability/grant"));
-       ("revoke", (Some "system/capability/revoke-request", None));
-       ("configure", (Some "system/capability/policy-entry", None));
-       ("delegate", (Some "system/capability/delegate-request", Some "system/capability/grant")) ]);
-    ("system/protocol/connect", "Connect",
-     [ ("authenticate", (Some "system/protocol/connect/authenticate", Some "system/capability/grant"));
-       ("renew", (None, Some "system/capability/grant")) ]) ]
-
 let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t =
   let identity = Identity.of_seed seed in
   let store = Store.create () in
@@ -2279,7 +2320,7 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
   let t =
     { identity; store; local_peer; open_grants; conformance;
       handshakes = { lock = Mutex.create (); window = 0.; count = 0; per_second = handshakes_per_second };
-      closed_log = (Queue.create (), Mutex.create ()) }
+      conn_lock = Mutex.create () }
   in
   (* local identity entity is in the store (root-granter resolution) *)
   Store.put_entity store identity.peer_entity;
@@ -2313,9 +2354,12 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
          bound at the §3.5 pointer beside the grant. It was minted and DISCARDED
          ([let token, _]) until 2026-10-01; with validation in place that would
          answer 403 permission_denied to every request to every bootstrap handler. *)
-      let token, sgn = mint_token t ~grantee_hash:identity.identity_hash ~grants:(own_grants_for pattern) () in
-      Store.bind store ~path:("/" ^ local_peer ^ "/system/capability/grants/" ^ pattern) token;
-      Store.bind store ~path:("/" ^ local_peer ^ "/system/signature/" ^ Model.hex token.hash) sgn)
+      (* B-2: a built-in that declares no scope is minted nothing ([declares_no_scope]). *)
+      if not (declares_no_scope pattern) then begin
+        let token, sgn = mint_token t ~grantee_hash:identity.identity_hash ~grants:(own_grants_for pattern) () in
+        Store.bind store ~path:("/" ^ local_peer ^ "/system/capability/grants/" ^ pattern) token;
+        Store.bind store ~path:("/" ^ local_peer ^ "/system/signature/" ^ Model.hex token.hash) sgn
+      end)
     bootstrap_handlers;
   (* §6.9a Peer Authority Bootstrap (L0 write-set): the self-owner capability (a root
      cap, full scope over /{peer_id}/*, grantee = own identity, §6.9a.0 detached-sig
@@ -2359,18 +2403,20 @@ let create ~(seed : string) ~(open_grants : bool) ?(conformance = false) () : t 
         Store.bind store ~path:("/" ^ local_peer ^ "/system/handler/" ^ pattern) interface_e;
         (* §6.8: the grant MUST exist at system/capability/grants/{pattern} and a
            handler with no valid grant does not run — so this bind is the ceiling row 1
-           intersects against, not bookkeeping. echo declares nothing and holds [] (it
-           took the deleted default self-grant 2026-10-01 to 2026-10-12). dispatch-outbound
+           intersects against, not bookkeeping. echo declares nothing and (B-2, 2026-10-13) holds NO grant (it
+           took the deleted default self-grant 2026-10-01 to 2026-10-12, then []). dispatch-outbound
            declares a NARROW one, because it dispatches onward: with a
            wide grant, consulting it and skipping it give the same answer on every
            input, so the confused-deputy discriminator cannot fire and a bypass reads as
            conformant (GUIDE-CONFORMANCE §7a.1 makes the narrowness a scaffold-contract
            requirement). *)
-        let token, sgn = mint_token t ~grantee_hash:identity.identity_hash ~grants:(own_grants_for pattern) () in
-        Store.bind store ~path:("/" ^ local_peer ^ "/system/capability/grants/" ^ pattern) token;
-        (* §6.8 step 3: the signature is validated at dispatch -- bound, not discarded. *)
-        Store.bind store ~path:("/" ^ local_peer ^ "/system/signature/" ^ Model.hex token.hash) sgn)
-      [ ("system/validate/echo", "validate-echo", [ ("echo", (None, None)) ]);
-        ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [ ("dispatch", (None, None)) ]) ];
+        (* B-2: echo declares nothing and is minted nothing ([declares_no_scope]). *)
+        if not (declares_no_scope pattern) then begin
+          let token, sgn = mint_token t ~grantee_hash:identity.identity_hash ~grants:(own_grants_for pattern) () in
+          Store.bind store ~path:("/" ^ local_peer ^ "/system/capability/grants/" ^ pattern) token;
+          (* §6.8 step 3: the signature is validated at dispatch -- bound, not discarded. *)
+          Store.bind store ~path:("/" ^ local_peer ^ "/system/signature/" ^ Model.hex token.hash) sgn
+        end)
+      conformance_handlers;
 
   t

@@ -276,7 +276,18 @@
 #         initiated first -> 503 session_closing. RED first: 1521 · 1 fail of 1522 (all three
 #         answered 503 session_closing: runEstablished set conn.closing at the peer's CLOSE).
 #         PROOF_FLOOR 48 unchanged.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1522}"
+#   1537 = + 15, close-out B (post-0.8.3.25 B DRAFT 2: C-14, C-2, B-2): S4 C-14 (no `author`
+#         at a non-connect path -> 401 authentication_failed, row re-pointed) · S6 C-2 (net
+#         0: the closed-entry bound rows are replaced — none at boot, removed at close, none
+#         kept, removed at failure) · B-2 +15 (a no-scope built-in has no grant entity, its
+#         absence accepted and read as admitting nothing; a caller-registered no-scope
+#         handler's grant is written with `parent`, and its absence stays 403). R-d (1)/(3)
+#         re-pointed at dispatch-outbound (echo now holds no grant; rdPeer seeds one so the
+#         validation rows test a PRESENT grant). C-5 was already held both sides (R-f′ §4.6
+#         (1), S2 §4.7). Plants in place (each reddened its rows, then restored): C-14 code
+#         reverted (S4 ×1), dropConnection skipped (S6 C-2 ×3), every absent grant accepted
+#         (B-2 ×1, R-d (4) ×1). PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1537}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

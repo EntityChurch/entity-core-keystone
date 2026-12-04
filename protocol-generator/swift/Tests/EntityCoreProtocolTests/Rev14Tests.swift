@@ -202,10 +202,17 @@ final class Rev14Tests: XCTestCase {
 
     /// BEFORE: the peer's own registration with no declared scope, and every built-in that
     /// declared none, took the 0.8.2.3 default `{*, *, /*/*}`.
+    /// B-2 (close-out B): a compiled built-in that declares NO scope at all (`system/type`,
+    /// `system/protocol/connect`, `system/validate/echo`) now receives no grant; one that
+    /// declares only `max_scope` (`system/tree`) and a registration keep an EMPTY grant.
     func testX3NoDeclaredScopeIsAnEmptyGrant() async throws {
         let peer = try await Peer(seed: localSeed, conformanceHandlers: true)
         try await peer.registerHandler(pattern: "app/own")
-        for p in ["app/own", "system/tree", "system/type", "system/protocol/connect", "system/validate/echo"] {
+        for p in ["system/type", "system/protocol/connect", "system/validate/echo"] {
+            let g = await ownGrant(peer, p)
+            XCTAssertNil(g, "\(p): a compiled no-scope handler holds no grant (B-2)")
+        }
+        for p in ["app/own", "system/tree"] {
             let g = await ownGrant(peer, p)
             XCTAssertNotNil(g, "\(p) has a grant")
             XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0, "\(p): no declared scope is an EMPTY grant")
@@ -480,9 +487,12 @@ final class Rev14Tests: XCTestCase {
             grant("system/tree", "get", resources: ["system/handler/*"])]).entity
         let ok = try await gate(covering)
         XCTAssertEqual(ok.0, 503, "antecedent: a covering own grant passes the gate (then the seam is closed)")
+        // B-2: `system/type` holds NO grant; its absence reaches the gate as `nil` and is
+        // refused the same way — never read as "no ceiling".
         for p in ["app/b6", "system/type"] {
             let g = await ownGrant(peer, p)
-            XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0, "\(p) declares no scope")
+            if p == "system/type" { XCTAssertNil(g, "system/type holds no grant (B-2)") }
+            else { XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0, "\(p) declares no scope") }
             let d = try await gate(g)
             XCTAssertEqual(d.0, 403, "\(p): an empty grant's tree:get")
             XCTAssertEqual(d.1, "capability_denied")

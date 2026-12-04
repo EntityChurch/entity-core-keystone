@@ -40,8 +40,6 @@ structure Limits where
   preAuth : Std.Mutex Nat
   /-- (f): the deadline in ms from accept to a verified `authenticate` (declared 10 s). -/
   authDeadlineMs : IO.Ref Nat
-  /-- §3.13: the closed `system/connection` paths kept, oldest first. -/
-  closedConns : Std.Mutex (Array String)
 
 def maxPreAuthSessions : Nat := 128
 def preAuthDeadlineMs : Nat := 10000
@@ -50,7 +48,7 @@ def maxHandshakesPerSecond : Nat := 500
 
 def Limits.new : IO Limits := do
   pure { hsWindow := ← Std.Mutex.new (0, 0), preAuth := ← Std.Mutex.new 0,
-         authDeadlineMs := ← IO.mkRef preAuthDeadlineMs, closedConns := ← Std.Mutex.new #[] }
+         authDeadlineMs := ← IO.mkRef preAuthDeadlineMs }
 
 /-- Take one handshake from §4.10(h)'s per-second budget; `false` past it. -/
 def Limits.takeHandshake (l : Limits) (now : UInt64) : IO Bool :=
@@ -78,21 +76,6 @@ structure Peer where
   openGrants : Bool
   conformance : Bool
   limits : Limits
-
-/-- §3.13 0.8.3.26: connection state is updated, not deleted, on close; the closed
-entries this peer keeps are bounded — the newest 64, oldest evicted first. -/
-def maxClosedConnections : Nat := 64
-
-/-- Note `path` as a closed `system/connection` entry and unbind the oldest closed ones
-past `maxClosedConnections` (§3.13 0.8.3.26). -/
-def retainClosedConnection (peer : Peer) (path : String) : IO Unit := do
-  let evicted ← peer.limits.closedConns.atomically (modifyGet fun q =>
-    let q := (q.filter (· != path)).push path
-    if q.size > maxClosedConnections then
-      let k := q.size - maxClosedConnections
-      ((q.extract 0 k).toList, q.extract k q.size)
-    else ([], q))
-  for p in evicted do EntityCore.Store.unbind peer.store p
 
 /-- How ONE outbound request on the §6.11 seam ended. `timedOut` is its OWN
 per-request deadline expiring (§6.11(c), GUIDE-CONFORMANCE §7a.1b) — a different fact
@@ -203,6 +186,87 @@ def treeScope (ops incl : List String) (excl : List String := []) : Value :=
   .map [(.text "handlers", scopeV ["system/tree"] []),
         (.text "resources", scopeV incl excl),
         (.text "operations", scopeV ops [])]
+
+/-- A built-in handler's OWN grant (§6.8) — the authority it spends on its own impure
+operations, as distinct from any capability a caller presents. Post-0.8.3.25 rev 14 S-15:
+"Every handler, the peer's built-ins included, receives exactly the scope it declares"; a
+handler declaring none is pure-functional and its serve bound admits nothing. So each
+built-in declares exactly what it touches, and `ownWriteOk` holds the capability and
+handlers handlers' tree WRITES to it:
+
+* `system/tree` — impure on nobody's behalf but its caller's: its OWN grant is `[]`
+  (rev 14 S-15 deletes whole-store authority in its own name). Its reach over the whole
+  local store, foreign-namespace regions included, is its `max_scope` (`maxScopeFor`) —
+  landed §6.8 row 1's SERVE BOUND, a ceiling on what a caller may direct, never an
+  authority.
+* `system/capability` — `configure` writes `system/capability/policy/…`, `revoke`
+  `system/capability/revocations/…`, and B5's persistence the verified signature of each
+  link at its signer's slot (`/{signer}/system/signature/…`); `request` reads policy and
+  revocations.
+* `system/handler` — `register` writes the pattern path, `system/handler/…`, `system/type/…`,
+  `system/capability/grants/…` and signatures (B5's at a foreign signer's slot too);
+  `unregister` unbinds at ANY pattern the caller names, `system/*` included (landed §6.13(a)
+  reserves `system/*` for `register` only), so its reach is the whole local namespace.
+* `system/protocol/connect` — the handshake mint READS `system/capability/policy/…` and
+  `system/capability/revocations/…` (declared; reads are not gated in this peer).
+* `system/type`, `system/validate/echo` — pure: none.
+* `system/validate/dispatch-outbound` — NARROW BY DESIGN (GUIDE-CONFORMANCE §7a.1): with a
+  wide grant, consulting it and skipping it give the same answer and the confused-deputy
+  discriminator cannot fire. -/
+def ownGrantsFor (pattern : String) : List Value :=
+  match pattern with
+  | "system/capability" =>
+    [ treeScope ["get", "put"]
+        ["system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"] ]
+  | "system/handler" => [ treeScope ["get", "put"] ["*", "/*/system/signature/*"] ]
+  | "system/protocol/connect" =>
+    [ treeScope ["get"] ["system/capability/policy/*", "system/capability/revocations/*"] ]
+  | "system/validate/dispatch-outbound" =>
+    [ .map [ (.text "handlers", .map [(.text "include", .array [.text "system/validate/echo"])]),
+             (.text "operations", .map [(.text "include", .array [.text "echo"])]),
+             (.text "resources", .map [(.text "include", .array [.text "system/handler/system/validate/echo"])]) ] ]
+  | _ => []
+
+/-- A built-in handler's declared `max_scope` (§6.3 `serve_bound`, landed §6.8 row 1) —
+carried on its `system/handler` entity, where `serveBound` reads it. Only the tree declares
+one: `{system/tree, get put, /*/*}`, the go/haskell/swift shape. Every other built-in's
+serve bound is its own grant. -/
+def maxScopeFor (pattern : String) : Option (List Value) :=
+  match pattern with
+  | "system/tree" => some [ treeScope ["get", "put"] ["/*/*"] ]
+  | _ => none
+
+/-- (pattern, name, [(op, (input?, output?))]). -/
+def bootstrapHandlers : List (String × String × List (String × Option String × Option String)) :=
+  [ ("system/tree", "Tree", [("get", none, none), ("put", none, none)]),
+    ("system/handler", "Handlers",
+     [("register", some "system/handler/register-request", some "system/handler/register-result"),
+      ("unregister", some "system/handler/unregister-request", none)]),
+    ("system/type", "Types",
+     [("validate", some "system/type/validate-request", some "system/type/validate-result")]),
+    ("system/capability", "Capability",
+     [("request", some "system/capability/request", some "system/capability/grant"),
+      ("revoke", some "system/capability/revoke-request", none),
+      ("configure", some "system/capability/policy-entry", none),
+      ("delegate", some "system/capability/delegate-request", some "system/capability/grant")]),
+    ("system/protocol/connect", "Connect", [("authenticate", none, none), ("renew", none, none)]) ]
+
+/-- The §7a conformance handlers, installed ONLY under `--validate`. -/
+def conformanceHandlers : List (String × String × List (String × Option String × Option String)) :=
+  [ ("system/validate/echo", "validate-echo", [("echo", none, none)]),
+    ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [("dispatch", none, none)]) ]
+
+/-- Close-out B B-2 (post-0.8.3.25 B, DRAFT 2): a handler THE PEER INSTALLS ITSELF that
+declares no scope — its own grant scope (`ownGrantsFor`, the built-in's `internal_scope`)
+empty AND no `max_scope` — "receives no grant": none is minted or written. The absence is
+accepted ONLY for such a compiled handler (its pattern is one this peer installs, and
+`system/*` is reserved from `register`), and is read as admitting NOTHING: an EMPTY serve
+bound (`serveBound`), no own write (`ownWriteOk`), no sub-dispatch. Every other missing
+grant — a `register`ed handler's above all, whose grant is ALWAYS written because its
+`parent` is the revocation link — is still 403 permission_denied (§6.8). -/
+def ownDeclaresNoScope (pattern : String) : Bool :=
+  (bootstrapHandlers ++ conformanceHandlers).any (·.1 == pattern)
+    && (ownGrantsFor pattern).isEmpty && (maxScopeFor pattern).isNone
 
 -- ── token minting (§6.9 / §6.2) ───────────────────────────────────────────────
 
@@ -1041,7 +1105,9 @@ def serveBound (peer : Peer) (pattern : String) : IO (Option (List Value)) := do
     | some g => match field g "grants" with
                 | some (.array l) => pure (some l)
                 | _ => pure none
-    | none => pure none
+    -- B-2: a compiled no-scope handler's absent grant is the EMPTY bound — admits nothing.
+    -- Any other absence stays `none` (a refusal). Neither is ever "no ceiling".
+    | none => pure (if ownDeclaresNoScope rel then some [] else none)
 
 /-- §6.8 ROW 1 at a tree access: `check_caller_path` (§6.3, 0.8.3.1/.2) against the
 verified caller capability AND this handler's serve bound (R-a of
@@ -2086,9 +2152,11 @@ carries `parent`, and dispatch reading the grant checks that link's validity and
 (§6.2 0.8.3.26 *Mints at a caller's request* rule 3, `parentValid`); a grant whose `parent`
 fails is a grant that fails a check, so it too answers 403 `permission_denied` (§6.8). The
 `Except` carries the code. -/
-def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Except String Entity) := do
+def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Except String (Option Entity)) := do
   match ← EntityCore.Store.getAt peer.store (EntityCore.Capability.grantPathFor peer.localPeer pattern) with
-  | none => pure (.error "permission_denied")
+  -- B-2: absence is accepted ONLY for a compiled no-scope handler (`.ok none`: no grant, it
+  -- admits nothing); every other missing grant is 403 permission_denied (§6.8).
+  | none => pure (if ownDeclaresNoScope (stripLocal peer pattern) then .ok none else .error "permission_denied")
   | some g =>
     let localId := peer.identity.identityHash
     let granterOk := g.typ == "system/capability/token"
@@ -2111,10 +2179,10 @@ def validateOwnGrantAt (peer : Peer) (pattern : String) (now : UInt64) : IO (Exc
           | some ph => parentValid peer ph now
           | none => pure true
         if !pOk then pure (.error "permission_denied")
-        else if EntityCore.Capability.temporalOk g now then pure (.ok g) else pure (.error "permission_denied")
+        else if EntityCore.Capability.temporalOk g now then pure (.ok (some g)) else pure (.error "permission_denied")
 
 /-- `validateOwnGrantAt` at this peer's clock. -/
-def validateOwnGrant (peer : Peer) (pattern : String) : IO (Except String Entity) := do
+def validateOwnGrant (peer : Peer) (pattern : String) : IO (Except String (Option Entity)) := do
   validateOwnGrantAt peer pattern (← EntityCore.Net.nowMs ())
 
 -- ── dispatch chain (§6.5) ─────────────────────────────────────────────────────
@@ -2215,16 +2283,20 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- §4.2a 0.8.3.26: an EXECUTE on a session has no `author` and targets
         -- system/protocol/connect, or has `author` equal to the session's peer; otherwise
         -- 401 not_session_author, after the address gate and before the signature check
-        -- (§5.2). The connect path was answered above, so here no `author` is refused too.
-        let sessionPeerOk ← match bytesField exec "author", field exec "author" with
-          | _, none => pure false
+        -- (§5.2). The connect path was answered above.
+        -- Close-out B C-14 (post-0.8.3.25 B, DRAFT 2): a non-connect EXECUTE with NO
+        -- `author` is 401 authentication_failed, not not_session_author — §5.2's
+        -- signature step is what an absent author fails. A present author that is not
+        -- the session's peer stays not_session_author.
+        let sessionRefusal : Option String ← match bytesField exec "author", field exec "author" with
+          | _, none => pure (some "authentication_failed")
           | some a, _ => do
             match ← conn.remotePeer.get with
-            | some rp => pure (baEq a rp.hash)
-            | none => pure false
-          | none, some _ => pure false
-        if !sessionPeerOk then
-          pure (err 401 "not_session_author")
+            | some rp => pure (if baEq a rp.hash then none else some "not_session_author")
+            | none => pure (some "not_session_author")
+          | none, some _ => pure (some "not_session_author")
+        if let some code := sessionRefusal then
+          pure (err 401 code)
         else
         -- Every request, `revoke` included, is verified the one way (landed §6.2: no
         -- carve-out, no granter-identity check; case (b) is deleted, revision 11 round).
@@ -2298,7 +2370,11 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
                -- 1 is matched peer-relative) and the parent envelope (the §7a.2a
                -- bundle base). Both were computed above, so they are CARRIED.
                | "system/validate/dispatch-outbound" =>
-                   dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env ownGrant
+                   -- It declares a scope, so it always holds a grant; with none (B-2's
+                   -- absence) it sub-dispatches nothing.
+                   match ownGrant with
+                   | some g => dispatchOutboundHandler peer conn exec (stripLocal peer pattern) env g
+                   | none => pure (err 403 "permission_denied")
                | _ => entityNativeDispatch peer pattern
     pure (respond outcome)
 
@@ -2307,70 +2383,6 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
 def opSpec (input output : Option String) : Value :=
   .map ((match input with | some s => [(.text "input_type", .text s)] | none => [])
         ++ (match output with | some s => [(.text "output_type", .text s)] | none => []))
-
-/-- (pattern, name, [(op, (input?, output?))]). -/
-def bootstrapHandlers : List (String × String × List (String × Option String × Option String)) :=
-  [ ("system/tree", "Tree", [("get", none, none), ("put", none, none)]),
-    ("system/handler", "Handlers",
-     [("register", some "system/handler/register-request", some "system/handler/register-result"),
-      ("unregister", some "system/handler/unregister-request", none)]),
-    ("system/type", "Types",
-     [("validate", some "system/type/validate-request", some "system/type/validate-result")]),
-    ("system/capability", "Capability",
-     [("request", some "system/capability/request", some "system/capability/grant"),
-      ("revoke", some "system/capability/revoke-request", none),
-      ("configure", some "system/capability/policy-entry", none),
-      ("delegate", some "system/capability/delegate-request", some "system/capability/grant")]),
-    ("system/protocol/connect", "Connect", [("authenticate", none, none), ("renew", none, none)]) ]
-
-/-- A built-in handler's OWN grant (§6.8) — the authority it spends on its own impure
-operations, as distinct from any capability a caller presents. Post-0.8.3.25 rev 14 S-15:
-"Every handler, the peer's built-ins included, receives exactly the scope it declares"; a
-handler declaring none is pure-functional and its serve bound admits nothing. So each
-built-in declares exactly what it touches, and `ownWriteOk` holds the capability and
-handlers handlers' tree WRITES to it:
-
-* `system/tree` — impure on nobody's behalf but its caller's: its OWN grant is `[]`
-  (rev 14 S-15 deletes whole-store authority in its own name). Its reach over the whole
-  local store, foreign-namespace regions included, is its `max_scope` (`maxScopeFor`) —
-  landed §6.8 row 1's SERVE BOUND, a ceiling on what a caller may direct, never an
-  authority.
-* `system/capability` — `configure` writes `system/capability/policy/…`, `revoke`
-  `system/capability/revocations/…`, and B5's persistence the verified signature of each
-  link at its signer's slot (`/{signer}/system/signature/…`); `request` reads policy and
-  revocations.
-* `system/handler` — `register` writes the pattern path, `system/handler/…`, `system/type/…`,
-  `system/capability/grants/…` and signatures (B5's at a foreign signer's slot too);
-  `unregister` unbinds at ANY pattern the caller names, `system/*` included (landed §6.13(a)
-  reserves `system/*` for `register` only), so its reach is the whole local namespace.
-* `system/protocol/connect` — the handshake mint READS `system/capability/policy/…` and
-  `system/capability/revocations/…` (declared; reads are not gated in this peer).
-* `system/type`, `system/validate/echo` — pure: none.
-* `system/validate/dispatch-outbound` — NARROW BY DESIGN (GUIDE-CONFORMANCE §7a.1): with a
-  wide grant, consulting it and skipping it give the same answer and the confused-deputy
-  discriminator cannot fire. -/
-def ownGrantsFor (pattern : String) : List Value :=
-  match pattern with
-  | "system/capability" =>
-    [ treeScope ["get", "put"]
-        ["system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"] ]
-  | "system/handler" => [ treeScope ["get", "put"] ["*", "/*/system/signature/*"] ]
-  | "system/protocol/connect" =>
-    [ treeScope ["get"] ["system/capability/policy/*", "system/capability/revocations/*"] ]
-  | "system/validate/dispatch-outbound" =>
-    [ .map [ (.text "handlers", .map [(.text "include", .array [.text "system/validate/echo"])]),
-             (.text "operations", .map [(.text "include", .array [.text "echo"])]),
-             (.text "resources", .map [(.text "include", .array [.text "system/handler/system/validate/echo"])]) ] ]
-  | _ => []
-
-/-- A built-in handler's declared `max_scope` (§6.3 `serve_bound`, landed §6.8 row 1) —
-carried on its `system/handler` entity, where `serveBound` reads it. Only the tree declares
-one: `{system/tree, get put, /*/*}`, the go/haskell/swift shape. Every other built-in's
-serve bound is its own grant. -/
-def maxScopeFor (pattern : String) : Option (List Value) :=
-  match pattern with
-  | "system/tree" => some [ treeScope ["get", "put"] ["/*/*"] ]
-  | _ => none
 
 /-- Bootstrap one handler's tree entities (manifest at pattern, interface at index,
 own grant) — shared by the core handlers and the §7a conformance handlers. -/
@@ -2388,6 +2400,9 @@ def bootstrapHandler (peer : Peer)
   -- verifies the grant against the local key, and this discarded it (`let (token, _)`)
   -- until 2026-10-01 — harmless while nothing validated, and the moment dispatch did,
   -- every bootstrap handler would answer 403 permission_denied.
+  -- B-2: a built-in that declares no scope receives NO grant — nothing minted, nothing written.
+  -- (The store is in-memory, so no pre-B-2 empty grant from an earlier run can be at boot.)
+  if ownDeclaresNoScope pattern then return
   let (token, sgn) ← mintToken peer peer.identity.identityHash none (ownGrantsFor pattern)
   EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/capability/grants/" ++ pattern) token
   EntityCore.Store.bind peer.store ("/" ++ peer.localPeer ++ "/system/signature/" ++ hex token.hash) sgn
@@ -2419,9 +2434,7 @@ def create (openGrants : Bool) (conformance : Bool) (seed : Option ByteArray := 
   EntityCore.Store.bind store (policyBase ++ "default") defaultEntry
   -- §7a conformance handlers — bootstrap ONLY under --validate
   if conformance then
-    for entry in [ ("system/validate/echo", "validate-echo", [("echo", none, none)]),
-                   ("system/validate/dispatch-outbound", "validate-dispatch-outbound", [("dispatch", none, none)]) ] do
-      bootstrapHandler peer entry
+    for entry in conformanceHandlers do bootstrapHandler peer entry
   pure peer
 
 end EntityCore.Peer

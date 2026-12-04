@@ -248,9 +248,10 @@ let r_u_wire ~check =
   check "Q-5 pre-establishment wire: uri under the responder's SHA-256 form -> 400 invalid_path"
     (ask ("/" ^ sha256_form p.Peer.identity ^ "/system/tree") = (400, "invalid_path"));
   (* [M1_rx.dial] establishes the session, and this EXECUTE has no `author`: past the
-     address gate §4.2a 0.8.3.26 answers 401 not_session_author. *)
-  check "R-u (7) wire ANTECEDENT: the canonical uri passes the address gate -> 401 not_session_author"
-    (ask ("/" ^ p.Peer.local_peer ^ "/system/tree") = (401, "not_session_author"));
+     address gate close-out B C-14 answers 401 authentication_failed (an absent author
+     fails §5.2's signature step; not_session_author is a PRESENT foreign author). *)
+  check "R-u (7) wire ANTECEDENT: the canonical uri passes the address gate -> 401 authentication_failed"
+    (ask ("/" ^ p.Peer.local_peer ^ "/system/tree") = (401, "authentication_failed"));
   check "Q-5 pre-establishment wire: uri /foo/system/tree -> 400 invalid_path"
     (ask "/foo/system/tree" = (400, "invalid_path"));
   check "Q-5 pre-establishment wire: uri ./x -> 400 invalid_path"

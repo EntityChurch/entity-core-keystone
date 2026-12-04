@@ -285,6 +285,14 @@ func TestRev11RegisterIsBoundedByTheCaller(t *testing.T) {
 	if g := grantsAt("bare"); len(g) != 0 {
 		t.Errorf("a caller-registered handler with no scope got %d grant(s), want none", len(g))
 	}
+	// B-2 (close-out B): the no-own-grant rule is for handlers the PEER installs; a grant
+	// minted at a caller's register is ALWAYS written, empty or not — its `parent` is the
+	// revocation link.
+	if g, ok := p.store.GetAt(grantPathFor(p.localPeer, "app/bare")); !ok {
+		t.Error("B-2: a caller-registered no-scope handler has no grant entity")
+	} else if ph, ok := g.Bytes("parent"); !ok || !bytesEqual(ph, regOnly.Hash) {
+		t.Error("B-2: the registered empty grant's parent is not the caller's capability")
+	}
 	// A scope beyond the caller's token.
 	over := valList(r11Grant([]string{"app/over"}, []string{"/" + p.localPeer + "/app/*"}, []string{"*"}))
 	r4Expect(t, reg(regOnly, "over", &over), 403, "scope_exceeds_authority", "requested_scope beyond the caller's token")

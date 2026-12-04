@@ -878,8 +878,12 @@ let () =
      A1 9 (exactly one session proof, both ends), A2 5 (no author off the connect path
      is 401 not_session_author, §4.2a), A3 7 (§3.13 active -> closed, bounded at 64).
      Red first: "selftest: 3 of 1645 FAILED".
+     1659 = 1645 + 14 (2026-10-13, close-out B C-2/C-14/B-2; test/m1_session.ml SA):
+     A3 7 -> 9 (the connection entry is removed at close, none at boot), B2 12 (an own
+     no-scope handler holds no grant and admits nothing). A2 re-pointed to 401
+     authentication_failed (C-14). Red first: "selftest: 7 of 1659 FAILED".
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1645 in
+  let floor = 1659 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

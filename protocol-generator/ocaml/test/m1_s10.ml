@@ -208,7 +208,9 @@ let s10_peer ~check =
         | _ -> false)
   in
   check "S10r bootstrap: system/tree's grant signature is the local peer's, at the local slot" (own_sig_ok "system/tree");
-  check "S10r bootstrap (--validate): system/validate/echo's grant signature likewise" (own_sig_ok "system/validate/echo");
+  (* echo declares nothing and holds no grant (close-out B B-2); dispatch-outbound does. *)
+  check "S10r bootstrap (--validate): system/validate/dispatch-outbound's grant signature likewise"
+    (own_sig_ok "system/validate/dispatch-outbound");
   let owner_slot = "/" ^ lp ^ "/system/signature/" ^ Model.hex
                      (Option.get (Store.get_at p.Peer.store ~path:("/" ^ lp ^ "/system/capability/policy/" ^ Model.hex p.Peer.identity.Identity.identity_hash))).Model.hash in
   check "S10r bootstrap: the owner capability's self-signature is bound at the local slot"

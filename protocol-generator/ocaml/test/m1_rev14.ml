@@ -170,7 +170,9 @@ let x3 ~check =
   check "X3 ... an explicit internal_scope is kept"
     (register_demo p "app/x3/int" [ (Cbor.Text "internal_scope", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/x3/*" ] ]) ] = 200
      && grants_at p "app/x3/int" = Some [ grant ~handlers:[ "system/tree" ] ~operations:[ "get" ] ~resources:[ "app/x3/*" ] ]);
-  check "X3 system/validate/echo (declares nothing) holds an EMPTY grant" (grants_at p "system/validate/echo" = Some []);
+  (* close-out B B-2 (2026-10-13): a handler the peer installs itself that declares no
+     scope receives NO grant -- until then it held an empty one. *)
+  check "X3 system/validate/echo (declares nothing) holds NO grant" (grants_at p "system/validate/echo" = None);
   check "X3 no bootstrap grant carries a whole-store /*/* resource outside system/tree"
     (List.for_all
        (fun pat ->
@@ -180,7 +182,8 @@ let x3 ~check =
                (fun g -> not (List.mem "/*/*" (Capability.parse_grant g).Capability.resources.Capability.incl))
                gs
          | None -> false)
-       [ "system/capability"; "system/handler"; "system/type"; "system/protocol/connect"; "system/validate/echo" ])
+       (* system/type and echo declare nothing and hold no grant (B-2). *)
+       [ "system/capability"; "system/handler"; "system/protocol/connect" ])
 
 (* ── B1 -- every built-in declares its scope, and its writes are held to it ───── *)
 let tree_scope = [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ] ~resources:[ "/*/*" ] ]
@@ -195,7 +198,11 @@ let b1 ~check =
   List.iter
     (fun (pat, want) ->
       check (Printf.sprintf "B1 %s's own grant is exactly its declared scope" pat)
-        (match grants_at p pat with Some g -> same g want | None -> false);
+        (* B-2: a built-in declaring nothing -- no internal_scope and no max_scope, i.e.
+           system/type and echo -- holds NO grant, never an empty one. system/tree keeps its
+           empty grant: it declares a max_scope. *)
+        (let no_scope = List.mem pat [ "system/type"; "system/validate/echo" ] in
+         match grants_at p pat with Some g -> (not no_scope) && same g want | None -> no_scope);
       check (Printf.sprintf "B1 %s's system/handler entity declares it as internal_scope" pat)
         (match Option.bind (at p (abs p pat)) (fun e -> Model.field e "internal_scope") with
          | Some (Cbor.Array l) -> same l want

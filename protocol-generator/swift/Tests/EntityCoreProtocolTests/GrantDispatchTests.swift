@@ -59,6 +59,11 @@ final class GrantDispatchTests: XCTestCase {
     }
 
     func echoCap() throws -> BuiltEntity { try cap(["system/validate/echo"], ["echo"]) }
+    /// B-2: `system/validate/echo` declares no scope and so holds NO grant; the rows that
+    /// tamper with a grant's signature use a native handler that declares one.
+    let granted = "system/validate/dispatch-outbound"
+    func grantedCap() throws -> BuiltEntity { try cap([granted], ["dispatch"]) }
+    func sendGranted(_ p: Peer) async throws -> (UInt64?, String?) { try await send(p, granted, "dispatch", try grantedCap()) }
     func grantPath(_ rel: String) -> String { Capability.grantPath(localPeerID: local.peerID, pattern: rel) }
     func sigPath(_ hash: [UInt8]) -> String { "/" + local.peerID + "/system/signature/" + Hex.encode(hash) }
 
@@ -97,12 +102,72 @@ final class GrantDispatchTests: XCTestCase {
         XCTAssertEqual(r.0, 200, "antecedent: \(r.1 ?? "")")
     }
 
-    // (1)/(5) a LANGUAGE-NATIVE handler whose grant is absent, caller covered.
-    // PLANTS: skip the validation; or exempt language-native (`system/*`) handlers.
+    // (1)/(5) a LANGUAGE-NATIVE handler that DECLARES a scope (`system/tree`: `max_scope`)
+    // whose grant is absent, caller covered. B-2 re-pointed this row off `system/validate/echo`,
+    // which declares none and now legitimately holds no grant.
+    // PLANTS: skip the validation; or exempt language-native (`system/*`) handlers; or widen
+    // B-2's admission to every built-in.
     func testMissingGrantOnNativeHandlerIsPermissionDenied() async throws {
         let p = try await peer()
-        await unbindGrant(p, "system/validate/echo")
-        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 1/5")
+        await unbindGrant(p, "system/tree")
+        assertAnswer(try await send(p, "system/tree", "get", try cap(["system/tree"], ["get"])), 403, "permission_denied", "row 1/5")
+    }
+
+    // MARK: - B-2 (PROPOSAL-POST-0.8.3.25-B, close-out B): no scope, no grant
+
+    // A compiled built-in that declares no scope holds NO grant (nothing minted, no signature)
+    // and is still served; dispatch admits the absence for it alone.
+    // PLANT: mint the empty grant again; or refuse the absence for compiled no-scope handlers.
+    func testB2OwnNoScopeHandlerHoldsNoGrantAndServes() async throws {
+        let p = try await peer()
+        for rel in ["system/validate/echo", "system/type", "system/protocol/connect"] {
+            let bound = await p.store.isBound(path: grantPath(rel))
+            XCTAssertFalse(bound, "\(rel): a no-scope built-in was given a grant")
+            let admitted = await p.isOwnNoScopeHandler(pattern: rel)
+            XCTAssertTrue(admitted, "\(rel)")
+        }
+        // Built-ins that declare a scope (internal or max) are never admitted grantless.
+        for rel in ["system/tree", "system/handler", "system/capability", granted] {
+            let bound = await p.store.isBound(path: grantPath(rel))
+            XCTAssertTrue(bound, "\(rel) declares a scope and holds a grant")
+            let admitted = await p.isOwnNoScopeHandler(pattern: rel)
+            XCTAssertFalse(admitted, "\(rel)")
+        }
+        let r = try await send(p, "system/validate/echo", "echo", try echoCap())
+        XCTAssertEqual(r.0, 200, "the grantless no-scope built-in was refused: \(r.1 ?? "")")
+    }
+
+    // A handler registered with no scope still holds a grant (its mint is always written), and
+    // its absence is NOT admitted: 403 permission_denied.
+    // PLANT: extend B-2's admission (or its no-mint) to registered handlers.
+    func testB2RegisteredNoScopeHandlerStillHasAGrant() async throws {
+        let p = try await peer()
+        try await registerNoBody(p, "app/b2-reg")
+        let g = await p.store.getAt(path: grantPath("app/b2-reg"))
+        XCTAssertNotNil(g, "a registered no-scope handler was given no grant")
+        XCTAssertEqual(g?.data.arrayAt("grants")?.count, 0)
+        let admitted = await p.isOwnNoScopeHandler(pattern: "app/b2-reg")
+        XCTAssertFalse(admitted)
+        await unbindGrant(p, "app/b2-reg")
+        assertAnswer(try await send(p, "app/b2-reg", "run", try cap(["app/b2-reg"], ["run"])),
+                     403, "permission_denied", "B-2: a registered handler's missing grant")
+    }
+
+    // A grant left at a no-scope built-in's path by a pre-B-2 run is unbound at boot.
+    // PLANT: skip the stale-grant unbind in installHandler.
+    func testB2StaleEmptyGrantIsUnboundAtBoot() async throws {
+        let p = try await peer()
+        let stale = try Model.make(type: "system/capability/token", data: .textMap([
+            ("grants", .array([])), ("granter", .bytes(local.identityHash)),
+            ("grantee", .bytes(local.identityHash)), ("created_at", .uint(now())),
+        ]))
+        await p.store.bind(path: grantPath("system/validate/echo"), stale.entity)
+        await p.store.bind(path: sigPath(stale.hash), try local.signatureEntity(target: stale.hash).entity)
+        let restored = try await Peer(seed: seed, conformanceHandlers: true, restoring: p.store)
+        let g = await restored.store.isBound(path: grantPath("system/validate/echo"))
+        XCTAssertFalse(g, "the pre-B-2 empty grant survived the boot")
+        let sig = await restored.store.isBound(path: sigPath(stale.hash))
+        XCTAssertFalse(sig, "its signature survived the boot")
     }
 
     // (1b) THE .31 RECIPE'S R5 RE-POINTED. R5 pinned `403 capability_denied` for an
@@ -180,10 +245,10 @@ final class GrantDispatchTests: XCTestCase {
     // PLANT: drop the signature lookup/checks from validateOwnGrant.
     func testUnsignedGrantIsPermissionDenied() async throws {
         let p = try await peer()
-        let g = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let g = await p.store.getAt(path: grantPath(granted))
         let gh = try XCTUnwrap(g?.contentHash)
         await p.store.unbind(path: sigPath(gh))
-        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6a (no signature)")
+        assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6a (no signature)")
     }
 
     // (6b) a grant whose `granter` is another identity, signed with the LOCAL key, so only
@@ -233,7 +298,7 @@ final class GrantDispatchTests: XCTestCase {
     // PLANT: drop the `verifySignature` call.
     func testForgedSignatureBytesArePermissionDenied() async throws {
         let p = try await peer()
-        let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let grant = await p.store.getAt(path: grantPath(granted))
         let g = try XCTUnwrap(grant?.contentHash)
         let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(7))]).hash)
         let forged = try Model.make(type: "system/signature", fields: [
@@ -246,7 +311,7 @@ final class GrantDispatchTests: XCTestCase {
         let refused = await p.store.bind(path: sigPath(g), forged.entity)
         XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
         await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), forged.entity)
-        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6d (bad bytes)")
+        assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6d (bad bytes)")
     }
 
     // (6e) a GENUINE local signature over some OTHER entity, bound at the grant's
@@ -254,7 +319,7 @@ final class GrantDispatchTests: XCTestCase {
     // PLANT: drop the target == grant-hash check.
     func testSignatureOverAnotherEntityIsPermissionDenied() async throws {
         let p = try await peer()
-        let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let grant = await p.store.getAt(path: grantPath(granted))
         let g = try XCTUnwrap(grant?.contentHash)
         let other = try local.signatureEntity(target: try Model.make(type: "primitive/any", fields: [("x", .uint(8))]).hash)
         // S-10 (post-0.8.3.25 rev 4): the store refuses this bind outright — it does not
@@ -263,14 +328,14 @@ final class GrantDispatchTests: XCTestCase {
         let refused = await p.store.bind(path: sigPath(g), other.entity)
         XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
         await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), other.entity)
-        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6e (target)")
+        assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6e (target)")
     }
 
     // (6f) the local key's genuine signature over the grant, but the binding names
     // ANOTHER identity as signer. PLANT: drop the signer == local check.
     func testSignatureNamingAnotherSignerIsPermissionDenied() async throws {
         let p = try await peer()
-        let grant = await p.store.getAt(path: grantPath("system/validate/echo"))
+        let grant = await p.store.getAt(path: grantPath(granted))
         let g = try XCTUnwrap(grant?.contentHash)
         let genuine = try local.signatureEntity(target: g)
         let misnamed = try Model.make(type: "system/signature", fields: [
@@ -283,6 +348,6 @@ final class GrantDispatchTests: XCTestCase {
         let refused = await p.store.bind(path: sigPath(g), misnamed.entity)
         XCTAssertFalse(refused, "S-10: the grant's verified signature is never displaced")
         await p.store.bindBypassingSlotRuleForTesting(path: sigPath(g), misnamed.entity)
-        assertAnswer(try await send(p, "system/validate/echo", "echo", try echoCap()), 403, "permission_denied", "row 6f (signer)")
+        assertAnswer(try await sendGranted(p), 403, "permission_denied", "row 6f (signer)")
     }
 }

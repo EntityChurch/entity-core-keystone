@@ -100,9 +100,22 @@ func (p *Peer) validateOwnGrant(pattern string) (Entity, bool) {
 // parent walk is validity and is_revoked ONLY: §5.5 chain linkage is NOT run across
 // `parent` ("not a §5.5 chain link") — the grant's granter is the local peer and its
 // parent's grantee is the registrant.
+//
+// The ONE admitted absence (close-out B, B-2): a compiled handler the peer installed
+// itself declaring no scope has no grant by design. Its absence answers the ZERO
+// entity, which is no capability — check_path_permission and the outbound sub-dispatch
+// gate deny on it and serveBound finds no ceiling, so it admits nothing. Any other
+// missing grant is 403 permission_denied.
 func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	g, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern))
-	if !ok || g.Type != "system/capability/token" {
+	if !ok {
+		rel := p.stripLocal(pattern)
+		if _, compiled := p.handlers[rel]; compiled && p.noGrant[rel] {
+			return Entity{}, ""
+		}
+		return Entity{}, "permission_denied"
+	}
+	if g.Type != "system/capability/token" {
 		return Entity{}, "permission_denied"
 	}
 	local := p.identity.IdentityHash()

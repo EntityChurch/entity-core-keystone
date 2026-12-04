@@ -13,9 +13,11 @@
 --     §4.10(h); a dead matched policy entry grants nothing beyond the floor and its
 --     ttl_ms still applies.
 --   * §4.10(e) — past the bound the OLDEST unauthenticated session is dropped.
---   * §3.13 — connection state keyed by session; closed, not deleted, and bounded.
---   * the M1 cohort readings: exactly one session proof (§4.6/§4.7), §4.2a governs
---     an unauthored non-connect EXECUTE.
+--   * §3.13 / close-out B C-2 — connection state keyed by session; it lives as
+--     long as its session (removed at close), no closed history, none at boot.
+--   * the M1 cohort readings: exactly one session proof (§4.6/§4.7, close-out B
+--     C-5, both sides); close-out B C-14: an unauthored non-connect EXECUTE is
+--     401 authentication_failed.
 --
 -- PLANTS (each must redden a named example):
 --   A1 drop the not_session_author check            → "(A1)"
@@ -24,12 +26,14 @@
 --   V* skip any one of §4.7's checks                → the matching "(V…)" row
 --   accept an authenticate carrying two proofs       → "(P2)"
 --   let an unauthored non-connect EXECUTE through    → "(N1)"
---   delete the connection entry on close             → "(C1)"
+--   keep the connection entry after close            → "(C1)"
+--   persist / pre-seed a connection entry at boot     → "(C2)"
 module SessionPeerSpec (spec) where
 
 import Control.Monad (replicateM)
 import qualified Data.ByteString as BS
 import Data.IORef
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import Test.Hspec
 
@@ -251,7 +255,7 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
   describe "§3.13 connection state is keyed by session" $ do
     let path h s = relPath h ("system/connection/" <> idPeerId (hClient h) <> "/" <> s)
         statusAt h s = (>>= (`textField` "status")) <$> Store.getAt (peerStore (hPeer h)) (path h s)
-    it "(C1) system/connection/{peer_id}/{session} is written on establishment (active) and UPDATED to closed on close, not deleted" $ do
+    it "(C1) system/connection/{peer_id}/{session} is written on establishment (active) and REMOVED on close; no closed history" $ do
       h <- newH False
       _ <- handshakeEnv (hPeer h) (hConn h) (hClient h)
       sids <- replicateM 2 (nextSessionId (hPeer h))
@@ -260,20 +264,16 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
       map (fmap entType) ents `shouldBe` replicate 2 (Just "system/connection")
       mapM (statusAt h) sids `shouldReturn` replicate 2 (Just "active")
       recordConnection (hPeer h) (hConn h) (head' sids) "" False
-      statusAt h (head' sids) `shouldReturn` Just "closed"
+      Store.getAt (peerStore (hPeer h)) (path h (head' sids)) >>= (`shouldSatisfy` isNothing)
       statusAt h (last sids) `shouldReturn` Just "active"
-    it "(C2) closed entries stay bounded under churn: the newest closedConnectionsMax are kept, an active one is untouched" $ do
-      h <- newH False
-      _ <- handshakeEnv (hPeer h) (hConn h) (hClient h)
-      live <- nextSessionId (hPeer h)
-      recordConnection (hPeer h) (hConn h) live "127.0.0.1:1" True
-      sids <- replicateM (closedConnectionsMax + 10) (nextSessionId (hPeer h))
-      mapM_ (\s -> recordConnection (hPeer h) (hConn h) s "127.0.0.1:1" True >> recordConnection (hPeer h) (hConn h) s "" False) sids
-      sts <- mapM (statusAt h) sids
-      length [() | Just "closed" <- sts] `shouldBe` closedConnectionsMax
-      take 10 sts `shouldBe` replicate 10 Nothing
-      drop 10 sts `shouldBe` replicate closedConnectionsMax (Just "closed")
-      statusAt h live `shouldReturn` Just "active"
+      -- churn leaves nothing behind but the live entry
+      more <- replicateM 20 (nextSessionId (hPeer h))
+      mapM_ (\s -> recordConnection (hPeer h) (hConn h) s "127.0.0.1:1" True >> recordConnection (hPeer h) (hConn h) s "" False) more
+      conns <- Store.bindingsUnder (peerStore (hPeer h)) (relPath h "system/connection/")
+      map fst conns `shouldBe` [path h (last sids)]
+    it "(C2) a freshly booted peer holds no system/connection entry" $ do
+      h <- newH True
+      Store.bindingsUnder (peerStore (hPeer h)) (relPath h "system/connection/") >>= (`shouldBe` [])
 
   describe "M1 cohort alignment (0.8.3.26)" $ do
     let authOn a b binding = do
@@ -319,15 +319,15 @@ spec = describe "S2/S4/S6: the session's peer, audience, the responder's frame, 
           none = env {envIncluded = [(k, e) | (k, e) <- envIncluded env, entType e /= "system/protocol/connect/session-proof"]}
           isLeftE = either (const True) (const False)
       map (isLeftE . verifyResponderFrame testBinding (Just (peerLocal (hPeer h)))) [two, none] `shouldBe` [True, True]
-    -- §4.2a 0.8.3.26 governs a non-connect EXECUTE with no author: 401
-    -- not_session_author, after the address gate.
+    -- Close-out B, C-14: a non-connect EXECUTE with no author is 401
+    -- authentication_failed (§5.2's signature step), after the address gate.
     let unauthored h uri = do
           let exec0 = makeExecuteTo (Just (peerLocal (hPeer h))) "na" uri "echo" ping Nothing (idIdentityHash (hClient h)) Nothing
               exec = makeEntity (entType exec0) (dropK "author" (entData exec0))
           answer <$> dispatch (hPeer h) (hAuthConn h) (Envelope exec [])
-    it "(N1) no author, own namespace -> 401 not_session_author" $ do
+    it "(N1) no author, own namespace -> 401 authentication_failed (C-14)" $ do
       h <- newH True
-      unauthored h (relPath h "system/validate/echo") `shouldReturn` (401, Just "not_session_author")
+      unauthored h (relPath h "system/validate/echo") `shouldReturn` (401, Just "authentication_failed")
     it "(N2) no author, foreign namespace -> 400 invalid_request (the address first)" $ do
       h <- newH True
       unauthored h ("/" <> idPeerId stranger <> "/system/validate/echo") `shouldReturn` (400, Just "invalid_request")
