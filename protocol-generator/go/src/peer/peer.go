@@ -489,8 +489,19 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// Guarded on the FULL validate_absolute_path so an INVALID path keeps its own
 	// disposition (400 invalid_path, below, after the verdict) rather than being
 	// silently re-coded here — an invalid path names no peer, foreign or local.
-	if path, _ := canonicalize(p.localPeer, normalizeURI(uri)); validAbsolutePath(path) &&
-		extractPeer(p.localPeer, path) != p.localPeer {
+	//
+	// AN INVALID PATH BEFORE ESTABLISHMENT (the post-0.8.3.23 proposal's P-5, accepted
+	// by the operator 2026-10-03): §4.7's address table gains the row "pre-establishment
+	// EXECUTE whose path fails validate_absolute_path → 400 invalid_path", ordered
+	// before the foreign-namespace row, for §4.7's own reason — no authentication state
+	// makes the retry a 401 names succeed. On an ESTABLISHED connection nothing moves:
+	// verify_request first (its 401 is about this frame's signature, which a retry can
+	// fix), then invalid_path below. BEFORE: pre-establishment `/foo/system/tree` → 401.
+	addrPath, _ := canonicalize(p.localPeer, normalizeURI(uri))
+	if !c.established && !validAbsolutePath(addrPath) {
+		return errOutcome(400, "invalid_path", uri)
+	}
+	if validAbsolutePath(addrPath) && extractPeer(p.localPeer, addrPath) != p.localPeer {
 		return errOutcome(400, "invalid_request", "not local peer")
 	}
 
@@ -512,7 +523,9 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// — a first segment that is not a peer_id — read as LOCAL and answered 404
 	// handler_not_found. A non-canonical first segment is invalid_path, not the
 	// foreign-namespace invalid_request above, which it skips.
-	path, _ := canonicalize(p.localPeer, normalizeURI(uri))
+	// §6.5's chain gains the same arm (P-5): after "Canonicalize URI path", before the
+	// local-peer test (which is the foreign gate above, by §4.7's ordering).
+	path := addrPath
 	if !validAbsolutePath(path) {
 		return errOutcome(400, "invalid_path", uri)
 	}

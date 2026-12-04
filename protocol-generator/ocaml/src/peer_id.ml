@@ -34,6 +34,24 @@ let canonical_hash_type (key_type : int) : int option =
   | 0x02 | 0x03 -> Some 0x01    (* Ed448, ML-DSA-65: SHA-256 form *)
   | _ -> None
 
+(* [declared_hash_type key_type] is §1.5's CANONICAL-FORM TABLE, whole: every code it
+   lists, the Reserved 0x04-0x0A included ("fixed in advance for reserved ones so that
+   allocation needs no second decision") and the experimental-test 0xFE. [None]: the
+   key_type has NO declared form (0x00, 0x0B-0xFD, 0xFF, anything wider).
+
+   This is the post-0.8.3.23 proposal's has_declared_form / canonical_hash_type pair
+   for §5.4's path guard (P-3), and it is DELIBERATELY a different function from
+   [canonical_hash_type] above: "allocated" (what [is_canonical] asks -- is this value
+   a peer-id at a peer_id field, a `peers` value, mint) excludes Reserved codes and
+   0xFE, which is the conformant refusal arm (§1.5); "declared" (what a PATH asks --
+   is this a second spelling of a key whose form is known) includes them. The path
+   guard must never call [is_canonical]. *)
+let declared_hash_type (key_type : int) : int option =
+  match key_type with
+  | 0x01 | 0x04 | 0x09 | 0x0A -> Some 0x00                       (* identity-multihash *)
+  | 0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x08 | 0xFE -> Some 0x01  (* SHA-256 form *)
+  | _ -> None
+
 (* [is_canonical p] is §5.2's is_canonical_peer_id (0.8.3.21): [p] decodes, its
    key_type is allocated, and its hash_type is that key_type's canonical one. One
    form per key_type (§1.5): a value that decodes in any other form -- the SHA-256

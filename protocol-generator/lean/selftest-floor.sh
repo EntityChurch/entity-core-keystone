@@ -42,7 +42,18 @@
 #         "SHOULD treat as equivalent to absent"; any other non-map still fails. 3 rows
 #         (both-null accept · parent-null/child-none accept · parent c1/child-null refuse)
 #         x (chain walk, request mint, delegate mint).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-549}"
+#   725 = + 176, the post-0.8.3.23 proposal, draft rev 1 (2026-10-03,
+#         SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1): Q-7 18 (12 codec depth rows +
+#         6 wire rows incl. the 1 000 000-deep frame that aborted the unchanged host) ·
+#         Q-3 39 (declared-form path guard: 5 predicate rows + 11 segments x
+#         validate_absolute_path/pathFlexOk + 11 wire + 1 antecedent) · Q-2 44 (3 ops x 13
+#         readability/null/key-type rows + 2 subset controls + 3 real-dispatch rows) + P-1
+#         re-confirm 5 · Q-5 20 (pre-est / established over a socket) · Q-6 36 (18 wire +
+#         18 codec) · Q-8 14 (configure peer_pattern). Q-4 not built (no initiator).
+#         Re-pinned, not counted: CA 4 mint rows (403 -> 400, P-2), RZ R1 3 unsigned
+#         pre-est rows (401 -> 400 invalid_path, P-5), the R-x invalid-UTF-8 wire + codec
+#         rows (invalid_request -> non_canonical_ecf, P-6).
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-725}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

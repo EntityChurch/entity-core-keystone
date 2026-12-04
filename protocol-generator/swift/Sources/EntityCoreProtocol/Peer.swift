@@ -302,12 +302,25 @@ public actor Peer {
         // A path that fails it names NO peer — not `foo` in `/foo/…`, not the `neverMatch`
         // a `./…`, `../…` or `*/…` uri canonicalizes to, not a first segment that decodes as
         // a peer-id in a form §1.5 does not admit (0.8.3.21) — so it is not a foreign
-        // namespace either: it skips this gate and is refused 400 invalid_path below,
-        // AFTER the verdict (M1 cohort reconciliation, 2026-10-02: an unauthenticated
-        // request keeps its 401). Until then only the form arm ran here, and `extract_peer`
+        // namespace either: it skips this gate and is refused 400 invalid_path — before
+        // the verdict on a connection not yet established (P-5, just below), after it on an
+        // established one (an unauthenticated request there keeps its 401). Until the M1
+        // reconciliation (2026-10-02) only the form arm ran here, and `extract_peer`
         // reads a non-peer-id first segment as the LOCAL peer, so `/foo/system/tree` and
         // `./system/tree` walked on to resolution and answered 404 handler_not_found.
         let pathValid = Capability.validateAbsolutePath(canonURI)
+        // §4.7's address table, PRE-ESTABLISHMENT row (post-0.8.3.23 proposal P-5, draft
+        // rev 1; operator accepted 2026-10-03): a non-connect EXECUTE before the handshake
+        // completes whose canonicalized path fails validate_absolute_path is 400
+        // invalid_path, BEFORE authentication and before the foreign-namespace row —
+        // "a 401 directs the caller to authenticate and retry, and for [this] address that
+        // retry cannot succeed at any authentication state". Until this sweep it took the
+        // 401 (the M1 cohort reconciliation's chosen answer, now withdrawn by P-5). On an
+        // ESTABLISHED connection nothing changes: verify_request first (a 401 there is
+        // about this frame's signature, which a retry can fix), then invalid_path below.
+        if !sess.established && !pathValid {
+            return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_path")) ?? fallbackError()
+        }
         if pathValid && targetPeer != localPeerID {
             return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
         }

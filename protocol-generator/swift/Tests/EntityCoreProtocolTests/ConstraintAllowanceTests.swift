@@ -89,8 +89,13 @@ final class ConstraintAllowanceTests: XCTestCase {
         let r = try await p.capabilityHandler(operation: "request", requestID: "ca-mint", ctx: ctx).entity.data
         let st = r.uintAt("status")
         if st == 200 { return true }
-        XCTAssertEqual(st, 403, "mint refusal status")
-        XCTAssertEqual(r.mapValue("result")?.mapValue("data")?.textAt("code"), "scope_exceeds_authority", "mint refusal code")
+        // A REQUESTED grant whose constraints/allowances is a present non-null non-map is
+        // unreadable at mint: 400 invalid_request BEFORE the subset bound (post-0.8.3.23
+        // P-2, MintReadabilityTests). A non-map on the CALLER's side is the bound's: 403.
+        let childUnreadable = !Capability.GrantEntry.from(childGrant).extrasWellTyped
+        XCTAssertEqual(st, childUnreadable ? 400 : 403, "mint refusal status")
+        XCTAssertEqual(r.mapValue("result")?.mapValue("data")?.textAt("code"),
+                       childUnreadable ? "invalid_request" : "scope_exceeds_authority", "mint refusal code")
         return false
     }
 

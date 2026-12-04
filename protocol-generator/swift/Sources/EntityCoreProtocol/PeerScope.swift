@@ -43,6 +43,45 @@ extension Capability {
         return matchesScope(targetPeer, scope, frame: localPeerID, kind: .id)
     }
 
+    /// §3.6 rule 1 at mint, READABILITY FIRST (post-0.8.3.23 proposal P-2, draft rev 1):
+    /// `configure`, `request` and `delegate` refuse a requested grant any of whose
+    /// dimensions is unreadable (§5.2 `scope_readable` — not a map · `include` not an
+    /// array · `exclude` present, non-null, not an array · a non-text element · a `peers`
+    /// element neither `*` nor a DECODING peer-id), or whose `constraints`/`allowances` is
+    /// present, not null and not a map: 400 `invalid_request`. Asked of EVERY requested
+    /// grant before anything else, and before the subset bound, so that `403
+    /// scope_exceeds_authority` is only ever real excess. An ABSENT dimension takes its
+    /// default and is readable by construction; a requested grant that is not a map at
+    /// all is unreadable in every dimension. A `peers` element that DECODES in a form §1.5
+    /// does not admit is NOT this function's: `mintPeersRefusal` answers it
+    /// `unsupported_key_type`, after this.
+    ///
+    /// BEFORE (driven 2026-10-03, `MintReadabilityTests`): an ill-typed `operations`,
+    /// `handlers` or `resources`, or a non-map `constraints`/`allowances`, at `request`
+    /// failed the subset bound and answered `403 scope_exceeds_authority`; at `configure`
+    /// (which runs no subset bound) it was STORED, 200.
+    static func mintReadabilityRefusal(_ grants: [CBORValue]) -> (status: UInt64, code: String)? {
+        for g in grants {
+            guard case .map = g else { return (400, "invalid_request") }
+            for dim in ["handlers", "operations", "resources", "peers"] {
+                guard let v = g.mapValue(dim) else { continue }      // absent: the default
+                let scope = Scope.from(v)
+                guard scope.wellFormed else { return (400, "invalid_request") }
+                if dim == "peers" {
+                    for p in scope.include + scope.exclude where p != "*" && (try? PeerID.parse(p)) == nil {
+                        return (400, "invalid_request")
+                    }
+                }
+            }
+            for k in ["constraints", "allowances"] {
+                guard let v = g.mapValue(k) else { continue }
+                if case .null = v { continue }                        // a present null is absent
+                guard v.mapPairs != nil else { return (400, "invalid_request") }
+            }
+        }
+        return nil
+    }
+
     /// §3.6 rule 1 at mint (`configure`, `request`, `delegate`): a `peers` value that is
     /// neither `*` nor a peer-id is refused — 400 `invalid_request` when it does not
     /// decode as a peer-id (or is not a text string at all), 400 `unsupported_key_type`
@@ -63,6 +102,21 @@ extension Capability {
             }
         }
         return nil
+    }
+
+    /// §6.2 `configure`'s Base58 `peer_pattern` (post-0.8.3.23 proposal P-8): admitted only
+    /// when it is a peer-id — Base58, `is_peer_id`'s ≥ 46 floor, and
+    /// `is_canonical_peer_id`. A value that decodes (§7.4) in any other form is 400
+    /// `unsupported_key_type`; one that is not Base58, or does not decode, is 400
+    /// `invalid_request` (none of §6.2's three forms). `nil`: admitted. The caller has
+    /// already admitted `default` and the 66-hex form.
+    static func policyPeerPatternRefusal(_ pattern: String) -> (status: UInt64, code: String)? {
+        guard !pattern.isEmpty, pattern.utf8.allSatisfy({ Base58.alphabetContains($0) }),
+              (try? PeerID.parse(pattern)) != nil else {
+            return (400, "invalid_request")
+        }
+        if isPeerID(pattern) && isCanonicalPeerID(pattern) { return nil }
+        return (400, "unsupported_key_type")
     }
 
     /// §4.6 step 3, identity binding: `presented` is the peer-id derived from `publicKey`

@@ -937,10 +937,84 @@ mintPeersRefusal grants =
         | otherwise -> Just (errMsg 400 "invalid_request" ("peers: " <> t))
       _ -> Just (errMsg 400 "invalid_request" "peers: not a text value")
 
--- | The one mint path of @request@ and @delegate@. §3.6 rule 1's @peers@ refusal
--- sits FIRST, before the subset check: a minted capability carries only peer-ids.
+-- | Post-0.8.3.23 proposal P-2, §3.6 rule 1 as drafted: @configure@, @request@ and
+-- @delegate@ refuse a requested grant any of whose dimensions is unreadable (§5.2
+-- @scope_readable@: not a map · @include@ not an array · @exclude@ present, non-null,
+-- not an array · a non-text element · a @peers@ element neither @*@ nor a DECODING
+-- peer-id), or whose @constraints@ / @allowances@ is present, not @null@ and not a
+-- map: @400 invalid_request@, BEFORE the subset bound — so @403
+-- scope_exceeds_authority@ is only ever real excess. An ABSENT dimension is readable
+-- (it takes its default). A @peers@ element that decodes but is not canonical is not
+-- this refusal: it is 'mintPeersRefusal''s @400 unsupported_key_type@, checked
+-- after this one. Until this sweep an ill-typed @operations@, a non-map
+-- @constraints@ and the like answered 403 — they failed the subset bound.
+mintReadabilityRefusal :: [Value] -> Maybe Outcome
+mintReadabilityRefusal grants =
+  listToMaybe
+    [ errMsg 400 "invalid_request" why
+    | g <- grants
+    , Just why <- [grantUnreadable g]
+    ]
+  where
+    grantUnreadable g =
+      listToMaybe
+        ( [ d <> ": unreadable scope"
+          | d <- ["handlers", "resources", "operations", "peers"]
+          , Just v <- [mapGet g d]
+          , not (Cap.scopeWellTyped v && (d /= "peers" || peersDecode v))
+          ]
+            ++ [ k <> ": present, not null and not a map"
+               | k <- ["constraints", "allowances"]
+               , Just v <- [mapGet g k]
+               , case v of VMap _ -> False; VNull -> False; _ -> True
+               ]
+        )
+    peersDecode v = all elemOk (texts "include" ++ texts "exclude")
+      where
+        texts k = case mapGet v k of Just (VArray l) -> [t | VText t <- l]; _ -> []
+        elemOk t = t == "*" || either (const False) (const True) (parsePeerId (TE.encodeUtf8 t))
+
+-- | §6.2's @{peer_pattern}@ at @configure@, as the post-0.8.3.23 proposal's P-8
+-- pins it: exactly one of the three forms — @default@; the hex form (the lowercase
+-- hex of a content_hash, a format-code byte plus that format's digest: 66 chars for
+-- ECFv1-SHA-256, 98 for ECFv1-SHA-384, the two formats this peer computes); or a
+-- Base58 peer-id. A Base58 value that DECODES (§7.4) but is not
+-- @is_canonical_peer_id@ — the SHA-256 form of an Ed25519 key, go's 0x00-keyed
+-- fixture — is @400 unsupported_key_type@ (§1.5's one-form rule at this position);
+-- anything that is none of the three — a partial prefix, a @/@, the empty string,
+-- Base58 that does not decode — is @400 invalid_request@. @invalid_peer_pattern@ is
+-- defined in no spec and is never emitted. Until this sweep a decoding non-canonical
+-- Base58 value was STORED (a policy that can never match: lookup keys on the
+-- canonical remote id) and the rest answered @invalid_peer_pattern@.
+policyPatternRefusal :: Text -> Maybe Outcome
+policyPatternRefusal pp
+  | pp == "default" = Nothing
+  | isHexForm = Nothing
+  | otherwise = case parsePeerId (TE.encodeUtf8 pp) of
+      Right _
+        | Cap.isCanonicalPeerIdT pp -> Nothing
+        | otherwise -> Just (errMsg 400 "unsupported_key_type" ("peer_pattern: " <> pp))
+      Left _ -> Just (errMsg 400 "invalid_request" ("peer_pattern is none of default / hex / a Base58 peer-id: " <> pp))
+  where
+    isHexDigit c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    isHexForm =
+      T.all isHexDigit pp
+        && even (T.length pp)
+        && T.length pp >= 2
+        && case readHexByte (T.take 2 pp) of
+          Just fc -> hashDigestLen fc == Just ((T.length pp - 2) `div` 2)
+          Nothing -> False
+    readHexByte t = case T.unpack t of
+      [a, b] -> Just (toInteger (16 * hexVal a + hexVal b))
+      _ -> Nothing
+    hexVal c = if c <= '9' then fromEnum c - fromEnum '0' else fromEnum c - fromEnum 'a' + 10
+
+-- | The one mint path of @request@ and @delegate@. P-2's readability refusal, then
+-- §3.6 rule 1's @peers@ refusal, sit FIRST, before the subset check: a minted
+-- capability carries only readable scopes and peer-ids.
 mintBounded :: Peer -> Maybe Entity -> [Value] -> Maybe Word64 -> ByteString -> Maybe ByteString -> IO Outcome
 mintBounded _ _ reqGrants _ _ _
+  | Just o <- mintReadabilityRefusal reqGrants = pure o
   | Just o <- mintPeersRefusal reqGrants = pure o
 mintBounded p callerCap reqGrants reqTtlMs granteeHash parent = do
   let bounded = case callerCap of
@@ -1022,15 +1096,14 @@ capabilityHandler p exec callerCap = do
         pure (ok emptyParams)
     "configure" -> case params >>= (`textField` "peer_pattern") of
       Nothing -> pure (errMsg 400 "unexpected_params" "configure: missing peer_pattern")
-      Just pp ->
-        let isHex = T.length pp == 66 && T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) pp
-         in if not (pp == "default" || isHex || isPeerId pp)
-              then pure (errMsg 400 "invalid_peer_pattern" pp)
-              else case params of
+      Just pp -> case policyPatternRefusal pp of
+              Just o -> pure o
+              Nothing -> case params of
                 -- §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and
                 -- stored policy carries only peer-ids — `*`, or the one form §1.5
                 -- admits.
                 Just _
+                  | Just o <- mintReadabilityRefusal (reqGrantsOf params) -> pure o
                   | Just o <- mintPeersRefusal (reqGrantsOf params) -> pure o
                 Just prm -> do
                   Store.bind (peerStore p) ("/" <> peerLocal p <> "/system/capability/policy/" <> pp) prm
@@ -1532,8 +1605,21 @@ dispatch p conn env = do
             -- A first segment that DECODES as a peer-id in a form §1.5 does not admit
             -- names no peer (0.8.3.21): it is validate_absolute_path's invalid_path
             -- below, not this foreign-namespace refusal, which it skips.
+            --
+            -- Post-0.8.3.23 proposal P-5 (operator-accepted 2026-10-03): BEFORE
+            -- ESTABLISHMENT the address table gains a row ahead of the foreign-namespace
+            -- one — a path that fails validate_absolute_path is 400 invalid_path,
+            -- evaluated before authentication, by §4.7's own argument (a 401 names a
+            -- retry that cannot succeed at any authentication state). On an
+            -- ESTABLISHED connection nothing moves: verify_request first (a 401 there
+            -- is about this frame's signature, which a retry can fix), then the
+            -- ReqAllow arm's invalid_path below. Until this sweep the pre-establishment
+            -- invalid path answered 401 like the established one.
             let addrPath = canonicalize (peerLocal p) (normalizeUri uri)
-            if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
+            established <- readIORef (connEstablished conn)
+            if not established && not (Cap.validateAbsolutePath addrPath)
+              then pure (errMsg 400 "invalid_path" uri)
+              else if not (Cap.nonCanonicalPeerSegment addrPath) && extractPeer (peerLocal p) addrPath /= peerLocal p
               then pure (errMsg 400 "invalid_request" "not local peer")
               else case verifyRequest (peerLocal p) t revoked resolve env of
               ReqUnresolvable -> pure (errOc 401 "unresolvable_grantee")

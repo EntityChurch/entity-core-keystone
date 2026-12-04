@@ -939,15 +939,51 @@ def mintPeersRefusal (grants : List Value) : Option Outcome :=
         | _ => some (err 400 "invalid_request" (some "peers: not a text value")))
       -- A side present and NOT an array (cohort reconciliation R3, 2026-10-02): it was
       -- accepted, and the minted grant then read unreadable at every dispatch.
+      | some .null => if side == "exclude" then none
+                      else some (err 400 "invalid_request" (some s!"peers.{side}: not an array"))
       | some _ => some (err 400 "invalid_request" (some s!"peers.{side}: not an array"))
       | none => none)
     -- `peers` present and not a map: no side of it can be read (R3's neighbour).
     | some _ => some (err 400 "invalid_request" (some "peers: not a map")))
 
+/-- P-2 of the post-0.8.3.23 proposal (rev 1), §3.6 rule 1 as drafted: `configure`,
+`request` and `delegate` refuse a requested grant ANY of whose dimensions is unreadable
+(§5.2 `scope_readable` — not a map · `include` not an array · `exclude` present, not
+null, not an array · a non-text element · a `peers` element neither `*` nor a DECODING
+peer-id), or whose `constraints`/`allowances` is present, not null and not a map:
+`400 invalid_request`, BEFORE the subset bound, so `403 scope_exceeds_authority` is only
+real excess. A `peers` element that decodes but is not canonical is NOT this refusal; it
+is `mintPeersRefusal`'s `400 unsupported_key_type`, asked next. An ABSENT dimension takes
+its default and is readable. `none` = nothing to refuse. -/
+def mintReadabilityRefusal (grants : List Value) : Option Outcome :=
+  grants.findSome? (fun g =>
+    let dimBad := ["handlers", "resources", "operations", "peers"].findSome? (fun d =>
+      match mapGet g d with
+      | none => none
+      | some sv =>
+        if !EntityCore.Capability.scopeReadable sv then some d
+        else if d == "peers" then
+          let elems : List Value := (match mapGet sv "include" with | some (.array xs) => xs | _ => [])
+            ++ (match mapGet sv "exclude" with | some (.array xs) => xs | _ => [])
+          if elems.all (fun e => match e with
+              | .text "*" => true
+              | .text t => (EntityCore.PeerId.parsePeerId t).isSome
+              | _ => false) then none else some d
+        else none)
+    match dimBad with
+    | some d => some (err 400 "invalid_request" (some s!"grant: {d} scope is unreadable"))
+    | none => ["constraints", "allowances"].findSome? (fun k =>
+        match mapGet g k with
+        | none => none
+        | some .null => none
+        | some (.map _) => none
+        | some _ => some (err 400 "invalid_request" (some s!"grant: {k} is not a map"))))
+
 /-- The one mint path of `request` and `delegate`. §3.6 rule 1's `peers` refusal sits
 here, BEFORE the subset check: a minted capability carries only peer-ids (0.8.3.21). -/
 def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Value)
     (reqTtlMs : Option UInt64) (granteeHash : ByteArray) (parent : Option ByteArray) : IO Outcome := do
+  if let some refusal := mintReadabilityRefusal reqGrants then return refusal
   if let some refusal := mintPeersRefusal reqGrants then return refusal
   let bounded := match callerCap with
     | none => false
@@ -977,6 +1013,25 @@ def mintBounded (peer : Peer) (callerCap : Option Entity) (reqGrants : List Valu
     let (token, sgn) := mintTokenAt peer createdAt granteeHash parent expiresAt reqGrants
     pure (ok (make "system/capability/grant" (.map [(.text "token", .bytes token.hash)]))
              [(token.hash, token), (peer.identity.identityHash, peer.identity.peerEntity), (sgn.hash, sgn)])
+
+/-- P-8 of the post-0.8.3.23 proposal (rev 1): `configure`'s `peer_pattern` is EXACTLY one
+of §6.2's three forms — `default`, the hex form (the lowercase hex of a `system/peer`
+content_hash; 66 chars, the one format this peer computes), or a Base58 peer-id. A Base58
+value that DECODES (§7.4) but is not `is_canonical_peer_id` is `400 unsupported_key_type`
+(§1.5's position list gains the policy `peer_pattern`); anything that is none of the
+three — a partial prefix (`00abc*`), a `/`, the empty string, Base58 that does not
+decode — is `400 invalid_request`. `invalid_peer_pattern` is defined in no spec and is
+never emitted (it was, and a decoding SHA-256-form pattern was STORED, until 2026-10-03:
+an entry lookup — keyed on the canonical remote id — could never match). `none` = ok. -/
+def peerPatternRefusal (pp : String) : Option Outcome :=
+  let isHex := pp.length == 66 && pp.toList.all (fun c => (c ≥ '0' && c ≤ '9') || (c ≥ 'a' && c ≤ 'f'))
+  if pp == "default" || isHex then none
+  else if (EntityCore.PeerId.parsePeerId pp).isSome then
+    if EntityCore.Capability.isPeerId pp && EntityCore.PeerId.isCanonicalPeerId pp then none
+    else if EntityCore.PeerId.isCanonicalPeerId pp then
+      some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
+    else some (err 400 "unsupported_key_type" (some s!"peer_pattern: {pp}"))
+  else some (err 400 "invalid_request" (some s!"peer_pattern: not one of the three forms: {pp}"))
 
 def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) : IO Outcome := do
   let op := (textField exec "operation").getD ""
@@ -1013,11 +1068,10 @@ def capabilityHandler (peer : Peer) (exec : Entity) (callerCap : Option Entity) 
     (match params.bind (fun p => textField p "peer_pattern") with
      | none => pure (err 400 "unexpected_params" (some "configure: missing peer_pattern"))
      | some pp =>
-       let isHex := pp.length == 66 && pp.toList.all (fun c => (c ≥ '0' && c ≤ '9') || (c ≥ 'a' && c ≤ 'f'))
-       if !(pp == "default" || isHex || EntityCore.Capability.isPeerId pp) then
-         pure (err 400 "invalid_peer_pattern" (some pp))
+       if let some refusal := peerPatternRefusal pp then pure refusal
        -- §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
        -- policy carries only peer-ids — `*`, or the one form §1.5 admits.
+       else if let some refusal := mintReadabilityRefusal (reqGrantsOf params) then pure refusal
        else if let some refusal := mintPeersRefusal (reqGrantsOf params) then pure refusal
        else match params with
             | some p => do
@@ -1483,6 +1537,17 @@ def dispatch (peer : Peer) (conn : Conn) (env : Envelope) : IO (Option Envelope)
         -- a path that names no peer — not a foreign namespace — so it skips this gate
         -- and is answered 400 invalid_path AFTER the verdict, below.
         let addr := EntityCore.Capability.dispatchPath peer.localPeer uri
+        -- P-5 of the post-0.8.3.23 proposal (rev 1; operator-accepted 2026-10-03): §4.7's
+        -- address-before-authentication table gains a row — a PRE-ESTABLISHMENT EXECUTE
+        -- whose canonicalized path fails `validate_absolute_path` is `400 invalid_path`,
+        -- ordered before the foreign-namespace row. A 401 would name a remedy (authenticate
+        -- and retry) that cannot succeed at any authentication state. On an ESTABLISHED
+        -- connection nothing changes: verify_request first (a 401 there is about this
+        -- frame's signature, which a retry can fix), then invalid_path below. This answered
+        -- 401 (unsigned) / 400 invalid_path after the verdict (signed) until 2026-10-03.
+        if addr.isNone && !(← conn.established.get) then
+          pure (err 400 "invalid_path" (some uri))
+        else
         if (match addr with
             | some a => EntityCore.Capability.extractPeer peer.localPeer a != peer.localPeer
             | none => false) then

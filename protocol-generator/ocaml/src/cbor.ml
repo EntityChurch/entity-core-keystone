@@ -30,8 +30,9 @@ type t =
    different codes (§4.7, §4.11; ENTITY-CBOR-ENCODING §9.2): "the frame obligation
    belongs to the class; the CODE belongs to the cause [MUST]".
 
-   [Decode_error] is bytes that do NOT decode as CBOR -- truncation, a reserved
-   additional-info value, a misplaced break, invalid UTF-8, trailing bytes -- input
+   [Decode_error] is bytes that are not WELL-FORMED CBOR (RFC 8949 §3) -- truncation,
+   a reserved additional-info value, a misplaced break, a two-byte simple below 32,
+   trailing bytes -- input
    that never becomes an Envelope at all. §4.11's framing arm answers those [400
    invalid_request].
 
@@ -41,12 +42,43 @@ type t =
    it"). The tag member keeps its own exception for the callers that pin it;
    [Non_canonical] carries the name of every other member (a non-minimal head, an
    indefinite length, keys out of order, a duplicate key, a non-shortest float or
-   NaN, a simple value ECF has no value for). Until R-x (0.8.3.23 sweep) this
+   NaN, a simple value ECF has no value for, invalid UTF-8 in a text string -- the
+   last since P-6 of the post-0.8.3.23 proposal). Until R-x (0.8.3.23 sweep) this
    decoder treated the tag as the ONLY member and answered the rest
    invalid_request -- or, for key order, duplicates and floats, admitted them. *)
 exception Decode_error of string
 exception Tag_rejected
 exception Non_canonical of string
+
+(* [max_nesting_depth] -- the RECEIVED-NESTING-DEPTH BOUND (post-0.8.3.23 proposal
+   rev 1, P-7: §4.10(d) "a finite, declared bound ... enforced at or before EVERY walk
+   of the received bytes, including the canonical-form check, so that no walk's cost or
+   stack depth is chosen by the sender"; default 64, ECF §10.2's figure).
+
+   COUNTING: each array, map and tag HEAD is one level; the frame's outermost item is
+   depth 1; a scalar adds no level. So [81]x64 [00] is depth 64 (admitted) and
+   [81]x65 [00] is depth 65 (refused). The same counting as go's fxamacker
+   MaxNestedLevels.
+
+   ENFORCED IN [walk], which is the ONLY walk of received bytes in this peer: it is
+   the decoder AND the canonical-form check (the re-encode compare runs on the value
+   the walk returned, so it is bounded by it), and [decode_liberal] -- the salvage
+   walk of a frame being refused -- is the same function. The check runs on ENTERING
+   a level, before the recursion, so no recursion deeper than the bound ever starts.
+
+   PROBE, unchanged peer (2026-10-03): a 20 000-deep frame answered 400
+   invalid_request uncorrelated and the peer kept serving (the walk recursed 20 000
+   deep -- OCaml 5's growable fiber stack absorbed it); a 16 MiB nest (16 777 215
+   levels) raised Stack_overflow after ~33 s of CPU in EACH of two walks (decode,
+   then salvage) and a ~1 GiB stack, and was answered 400 invalid_request -- no
+   crash, but the sender chose the cost. *)
+let max_nesting_depth = 64
+
+(* [Too_deep] -- a received frame nested past [max_nesting_depth]. The frame may well
+   be well-formed; the responder cannot act on it as a request: 400 invalid_request,
+   pre-admission (§4.11). Its own exception so it can never be mistaken for a member
+   of the non-canonical class (a tag at depth 65 is THIS, not non_canonical_ecf). *)
+exception Too_deep
 
 (* ── half-precision (float16) helpers ─────────────────────────────────────── *)
 
@@ -194,26 +226,30 @@ type nc_member = [ `Tag | `Member of string ]
    (an item, a length or a string that runs past the end), a reserved additional
    info 28-30, a break outside an indefinite item, an indefinite head on an integer
    or tag, a chunk of another type inside an indefinite string, a two-byte simple
-   value below 32, invalid UTF-8 in a text string, trailing bytes -- and §4.11
-   answers them 400 invalid_request. Every member of the non-canonical class is
+   value below 32, trailing bytes -- and §4.11 answers them 400 invalid_request.
+   (P-6 of the post-0.8.3.23 proposal rev 1 pins the line at RFC 8949 §3
+   WELL-FORMEDNESS; invalid UTF-8 moved to the other side, see [utf8].) A frame
+   nested past [max_nesting_depth] raises [Too_deep] (P-7), also invalid_request. Every member of the non-canonical class is
    READ, not refused, and recorded: a tag (major 6, 55799 included -- its inner item
    is what the walk returns), a non-minimal integer or length argument, an indefinite
    length, map keys out of length-then-lex order, a duplicate key, a float that is
    not the shortest form of its value or a NaN other than F9 7E00, and a simple value
-   ECF has no value for (undefined, an unassigned simple). Reading them is what puts
+   ECF has no value for (undefined, an unassigned simple), invalid UTF-8 in a text
+   string (P-6). Reading them is what puts
    well-formedness FIRST: a frame that is both tagged and truncated is the framing
    arm, because "your bytes are truncated" is not "re-encode".
 
-   Invalid UTF-8 is classed as does-not-decode (RFC 8949 §5.3.1 makes it invalid
-   CBOR; ECF §9.2 lists UTF-8 validation as its own item). That is an UNSURE call --
-   §4.7/§4.11 name only un-parseable, truncated and never-completing frames -- taken
-   to match the go vanguard so the cohort answers one way. [undefined] and the
-   unassigned simples are well-formed CBOR with no ECF value: non-canonical.
+   Invalid UTF-8 WAS classed as does-not-decode here (an UNSURE call matching the go
+   vanguard); P-6 moves it to non-canonical with duplicate keys, the other RFC 8949
+   validity (not well-formedness) failure. [undefined] and the unassigned simples are
+   well-formed CBOR with no ECF value: non-canonical.
 
    The value returned for an unassignable simple is a placeholder ([Null]); a walk
    that met a member is never admitted, so the placeholder is never read as data. *)
 let walk (s : string) : t * nc_member option =
   let pos = ref 0 in
+  (* P-7: one more level is entered -- refused BEFORE recursing into it. *)
+  let deeper d = if d >= max_nesting_depth then raise Too_deep else d + 1 in
   let n = String.length s in
   let first : nc_member option ref = ref None in
   let note m = if !first = None then first := Some m in
@@ -241,9 +277,17 @@ let walk (s : string) : t * nc_member option =
     if Int64.unsigned_compare v (Int64.of_int (n - !pos)) > 0 then raise (Decode_error "truncated");
     Int64.to_int v
   in
-  let utf8 str = if not (String.is_valid_utf_8 str) then raise (Decode_error "invalid UTF-8 in a text string") in
+  (* P-6 (post-0.8.3.23 proposal rev 1): invalid UTF-8 in a text string is WELL-FORMED
+     CBOR (RFC 8949 §3 -- the head and the length frame it; §5.3.1 makes it INVALID,
+     which is a different property), so it is a member of the non-canonical class:
+     noted and read through, 400 non_canonical_ecf, correlated. It was Decode_error
+     (400 invalid_request) until P-6 -- the go vanguard's call, logged UNSURE. The test
+     is one [String.is_valid_utf_8] over the string the walk already took, in the
+     same pass: no second pass is needed to tell it from a malformed frame.
+     PLANT E1 (raise Decode_error again) -> the Q-6 invalid-UTF-8 rows. *)
+  let utf8 str = if not (String.is_valid_utf_8 str) then note (`Member "invalid UTF-8 in a text string") in
   let at_break () = !pos < n && s.[!pos] = '\xff' in
-  let rec item () =
+  let rec item d =
     let start = !pos in
     let ib = u8 () in
     let major = ib lsr 5 and ai = ib land 0x1f in
@@ -271,25 +315,27 @@ let walk (s : string) : t * nc_member option =
     | 2 -> Bytes (take (count (read_arg ai)))
     | 3 -> let str = take (count (read_arg ai)) in utf8 str; Text str
     | 4 ->
+        let d = deeper d in
         let items =
           if ai = 31 then begin
             note (`Member "indefinite length");
-            let rec loop acc = if at_break () then (incr pos; List.rev acc) else loop (item () :: acc) in
+            let rec loop acc = if at_break () then (incr pos; List.rev acc) else loop (item d :: acc) in
             loop []
           end
           else
             let len = count (read_arg ai) in
-            let rec loop i acc = if i = 0 then List.rev acc else loop (i - 1) (item () :: acc) in
+            let rec loop i acc = if i = 0 then List.rev acc else loop (i - 1) (item d :: acc) in
             loop len []
         in
         Array items
     | 5 ->
         (* Rule 2 / Rule 5: each key's ENCODED bytes, as they sit on the wire, strictly
            above the previous key's -- equal is a duplicate. *)
+        let d = deeper d in
         let prev = ref None in
         let entry () =
           let k0 = !pos in
-          let k = item () in
+          let k = item d in
           let kb = String.sub s k0 (!pos - k0) in
           (match !prev with
            | Some p ->
@@ -298,7 +344,7 @@ let walk (s : string) : t * nc_member option =
                else if c > 0 then note (`Member "map keys out of order")
            | None -> ());
           prev := Some kb;
-          let v = item () in
+          let v = item d in
           (k, v)
         in
         let pairs =
@@ -317,8 +363,9 @@ let walk (s : string) : t * nc_member option =
         (* §6.3: any tag, any position, 55799 included. Read its argument (Rule 1
            applies to it too) and return the item it wraps. *)
         ignore (read_arg ai);
+        let d = deeper d in
         note `Tag;
-        item ()
+        item d
     | _ -> (
         (* major 7 *)
         let float x =
@@ -344,7 +391,7 @@ let walk (s : string) : t * nc_member option =
         | a when a < 20 -> note (`Member "unassigned simple value"); Null
         | _ -> raise (Decode_error "reserved additional information (28-30)"))
   in
-  let v = item () in
+  let v = item 0 in
   if !pos <> n then raise (Decode_error "trailing bytes after top-level item");
   (v, !first)
 

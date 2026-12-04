@@ -101,6 +101,8 @@ def parsePeersScope (v : Value) : Scope :=
   let side (k : String) : List String := match mapGet v k with
     | none => []
     | some (.array xs) => xs.map (fun x => match x with | .text s => s | _ => "")
+    -- a PRESENT CBOR null exclude is absent (P-1, post-0.8.3.23: `scope.exclude or []`)
+    | some .null => if k == "exclude" then [] else [""]
     | some _ => [""]
   { incl := side "include", excl := side "exclude" }
 
@@ -111,14 +113,26 @@ side as `[]`, so on its own an `exclude: [7]` or `exclude: "x"` carved out NOTHI
 reading for `peers` alone (`peers_scope_readable`); this peer extends it to all four
 dimensions — the cohort decision, reported upstream as a spec gap. -/
 def scopeWellTyped (v : Value) : Bool :=
+  -- = P-1's `scope_readable` (post-0.8.3.23 proposal, rev 1), minus its `peers` element
+  -- test, which `peersScopeReadable` carries: a map · `include` PRESENT and an array ·
+  -- `exclude` absent, null, or an array · every element text. Until 2026-10-03 an
+  -- ABSENT include read as `[]` (readable, matches nothing) and a null exclude read as
+  -- ill-typed — both fail-closed, both now the proposal's reading.
   match v with
   | .map _ =>
-    let side (k : String) : Bool := match mapGet v k with
-      | none => true
-      | some (.array xs) => xs.all (fun x => match x with | .text _ => true | _ => false)
+    let texts (xs : List Value) : Bool := xs.all (fun x => match x with | .text _ => true | _ => false)
+    let inclOk := match mapGet v "include" with
+      | some (.array xs) => texts xs
+      | _ => false
+    let exclOk := match mapGet v "exclude" with
+      | none | some .null => true
+      | some (.array xs) => texts xs
       | some _ => false
-    side "include" && side "exclude"
+    inclOk && exclOk
   | _ => false
+
+/-- P-1's `scope_readable`, the name the proposal uses (`scopeWellTyped` is the same). -/
+def scopeReadable (v : Value) : Bool := scopeWellTyped v
 
 /-- Every scope a grant carries, in any of the four dimensions, is well-typed. -/
 def grantWellTyped (v : Value) : Bool :=
@@ -631,16 +645,17 @@ def firstSegment (uri : String) : String :=
 def isPeerId (seg : String) : Bool :=
   seg.length ≥ 46 && seg.all base58Char
 
-/-- `validate_absolute_path`'s 0.8.3.21 arm (§5.4): an absolute path whose first segment
-is a peer-id (`is_peer_id`) that DECODES in a form §1.5 does not admit names no peer, and
-the path is invalid (`400 invalid_path` at every call site). This is the arm the text
+/-- `validate_absolute_path`'s 0.8.3.21 arm (§5.4), narrowed by P-3 of the post-0.8.3.23
+proposal: an absolute path whose first segment is a peer-id (`is_peer_id`) that DECODES
+with a key_type that HAS A DECLARED FORM (§1.5's canonical-form table, Reserved codes
+included) and another hash_type names no peer, and the path is invalid (`400 invalid_path` at every call site). This is the arm the text
 reaches only AFTER `is_peer_id` passes, so it is guarded by `isPeerId` here. Used by
 `pathFlexOk` (resource targets); inbound dispatch runs the whole function,
 `validateAbsolutePath` (R1, 2026-10-02), so no `isPeerId` guard differs there. -/
 def nonCanonicalPeerSegment (path : String) : Bool :=
   path.startsWith "/" &&
   (let seg := firstSegment path
-   isPeerId seg && (EntityCore.PeerId.parsePeerId seg).isSome && !EntityCore.PeerId.isCanonicalPeerId seg)
+   isPeerId seg && EntityCore.PeerId.nonDeclaredFormSegment seg)
 
 /-- §5.4 `canonicalize` over a STRING, total: the reserved relative forms (`./`, `../`)
 and the bare peer wildcard (`*/`) yield `NEVER_MATCH` (`/never-match`); an absolute
@@ -652,13 +667,15 @@ def canonicalizePath (localPeer path : String) : String :=
 
 /-- §5.4 `validate_absolute_path`, EVERY arm: absolute; the first segment (of
 `split(path[1:], "/")`, so `//x` has an EMPTY first segment) `is_peer_id`; and a first
-segment that decodes as a peer-id is in the one form §1.5 admits. `NEVER_MATCH` fails by
+segment that decodes as a peer-id whose key_type has a declared form is in that form (P-3;
+a key_type with no declared form passes on `is_peer_id` alone). `NEVER_MATCH` fails by
 construction (`never-match` is not a peer-id). `true` = ok. -/
 def validateAbsolutePath (path : String) : Bool :=
   path.startsWith "/" &&
   (let seg := (((path.drop 1).toString.splitOn "/").head?).getD ""
    isPeerId seg
-   && !((EntityCore.PeerId.parsePeerId seg).isSome && !EntityCore.PeerId.isCanonicalPeerId seg))
+   -- P-3 (post-0.8.3.23 proposal): the DECLARED form, never `isCanonicalPeerId`.
+   && !EntityCore.PeerId.nonDeclaredFormSegment seg)
 
 /-- §1.4 `dispatch_path`: normalize, canonicalize, validate. `none` = `400 invalid_path`. -/
 def dispatchPath (localPeer uri : String) : Option String :=

@@ -13,6 +13,24 @@
 
 public enum CBOR {
 
+    /// §4.10(d) (post-0.8.3.23 proposal P-7, draft rev 1): THE received-nesting-depth
+    /// bound, declared once. Every walk of RECEIVED bytes — pass 1 (`Liberal`, the
+    /// well-formedness walk that also serves `Wire.salvageRequestID`) and pass 2 (the
+    /// strict `Decoder`) — enforces it before it recurses, so no walk's recursion depth
+    /// or cost is chosen by the sender; pass 3 (re-encode and compare) walks only a
+    /// value pass 2 already bounded. Counted as the proposal counts it: each ARRAY, MAP
+    /// and TAG head is one level, the frame's outermost item is depth 1, a scalar adds
+    /// nothing. A frame over it is `.limitExceeded` → 400 `invalid_request`, a
+    /// pre-admission refusal (§4.11) — uncorrelated, because the request_id cannot be
+    /// recovered without walking past the bound.
+    ///
+    /// Until this sweep the two walks counted EVERY item, the outermost at 0, against
+    /// `> 64`: a frame of 65 nested containers was admitted when its innermost was empty
+    /// and refused when it held a scalar (driven on the unchanged peer, 2026-10-03). The
+    /// 20 000-deep and ~16 MiB nests were already refused 400 `invalid_request` with the
+    /// connection kept — the bound existed, at the wrong place by one.
+    public static let maxReceivedDepth = 64
+
     // MARK: - Encode (canonical ECF)
 
     /// Canonically encode a value to ECF bytes. Deterministic per §9.1:
@@ -175,11 +193,11 @@ public enum CBOR {
     /// Decode a single complete top-level ECF data item. It answers in TWO CLASSES,
     /// because §4.7 / §4.11 give them two codes and two remedies (R-x, 0.8.2.27/.23):
     ///
-    /// * bytes that do NOT decode as CBOR — truncated, a reserved additional-info value,
-    ///   a misplaced break, an indefinite head on a type that has none, a mismatched
-    ///   chunk, a two-byte simple value below 32, invalid UTF-8, trailing bytes — throw
-    ///   `.truncated` / `.malformed` / `.invalidUTF8` / `.trailingBytes` (→ 400
-    ///   `invalid_request`, the framing arm);
+    /// * bytes that are NOT WELL-FORMED CBOR (RFC 8949 §3) — truncated (after a tag head
+    ///   included), a reserved additional-info value 28–30, a misplaced break, an
+    ///   indefinite head on a type that has none, a mismatched chunk, a two-byte simple
+    ///   value below 32, trailing bytes — throw `.truncated` / `.malformed` /
+    ///   `.trailingBytes` (→ 400 `invalid_request`, the framing arm);
     /// * bytes that DO decode and are not canonical ECF throw a member of the
     ///   NON-CANONICAL CLASS — `.tagRejected`, `.duplicateKey` or `.nonCanonicalECF` (→
     ///   400 `non_canonical_ecf`), wherever the defect sits: `data` at any depth, the
@@ -189,7 +207,11 @@ public enum CBOR {
     /// frame that is both truncated and non-canonical is the framing arm. Pass 2, the
     /// strict decoder, names the member it meets first; anything it refuses in input pass
     /// 1 accepted is non-canonical by construction (an `undefined`, an unassigned simple
-    /// value — well-formed CBOR with no ECF value — included). Pass 3 is ECF §10.3's own
+    /// value — well-formed CBOR with no ECF value — included, and INVALID UTF-8 in a text
+    /// string: post-0.8.3.23 proposal P-6 puts the line at RFC 8949 WELL-FORMEDNESS, and
+    /// invalid UTF-8 is a validity failure of well-formed CBOR, so it is non_canonical_ecf
+    /// and correlated; until this sweep pass 1 refused it as `invalid_request`, go's call).
+    /// Pass 3 is ECF §10.3's own
     /// detection rule, re-encode and COMPARE (§9.2, §5.4(a)): the only thing that sees
     /// keys out of Rule 2 order, a float wider than Rule 4 allows, and a NaN that is not
     /// Rule 4a's F9 7E00. Until the 0.8.3.23 sweep those three were ADMITTED (200 on the
@@ -231,10 +253,19 @@ public enum CBOR {
     }
 
     /// RFC 8949 well-formedness (§3, Appendix C) and nothing stricter. What it refuses is
-    /// what does not decode. INVALID UTF-8 IS CLASSED HERE, deliberately (go's call, kept
-    /// for the cohort): RFC 8949 §5.3.1 calls a decoder that accepts it invalid, ECF §9.2
-    /// lists "Validate UTF-8" as its own decoder MUST, and there is no canonical
-    /// re-encoding to send the caller to.
+    /// what does not decode.
+    ///
+    /// INVALID UTF-8 IS NOT REFUSED HERE (post-0.8.3.23 proposal P-6, rev 1). It was, until
+    /// this sweep (go's call, kept for the cohort). RFC 8949 §5.3.1 makes it a VALIDITY
+    /// failure of a well-formed item, and P-6 draws the `invalid_request` /
+    /// `non_canonical_ecf` line at well-formedness, so the strict pass refuses it
+    /// (`.invalidUTF8` → `.nonCanonicalECF`) and the answer is correlated. Telling the two
+    /// apart costs this decoder NOTHING extra: the string's declared length has already
+    /// been checked against the bytes remaining (truncation is decided) before its bytes
+    /// are looked at, so "not valid UTF-8" is a local predicate over bytes in hand, not a
+    /// second pass. A text string that is not valid UTF-8 is returned as `.bytes` — so a
+    /// salvaged `request_id` is never a lossy re-spelling of the frame's; such a frame is
+    /// answered uncorrelated.
     struct Liberal {
         let bytes: [UInt8]
         var offset: Int = 0
@@ -263,12 +294,17 @@ public enum CBOR {
             return false
         }
 
+        /// `depth` is the number of containers (array, map, tag) ENCLOSING this item.
         mutating func item(depth: Int) throws(CodecError) -> CBORValue {
-            if depth > Decoder.maxDepth { throw CodecError.limitExceeded("nesting depth") }
             guard offset < bytes.count else { throw CodecError.truncated }
             let ib = bytes[offset]
             offset += 1
             let major = ib >> 5, ai = ib & 0x1f
+            // §4.10(d): a container head is one level; checked BEFORE its contents are
+            // walked, so the recursion below never goes past the bound.
+            if major >= 4 && major <= 6 && depth + 1 > CBOR.maxReceivedDepth {
+                throw CodecError.limitExceeded("nesting depth")
+            }
             if ai >= 28 && ai <= 30 { throw CodecError.malformed("reserved additional info \(ai)") }
             switch major {
             case 0, 1:
@@ -284,15 +320,12 @@ public enum CBOR {
                         if cb >> 5 != major || cb & 0x1f == 31 || (cb & 0x1f >= 28) {
                             throw CodecError.malformed("indefinite string chunk of the wrong type")
                         }
-                        let chunk = try take(try arg(cb & 0x1f))
-                        if major == 3 && !CBOR.validUTF8(chunk) { throw CodecError.invalidUTF8 }
-                        raw += chunk
+                        raw += try take(try arg(cb & 0x1f))
                     }
                 } else {
                     raw = try take(try arg(ai))
                 }
-                if major == 2 { return .bytes(raw) }
-                guard CBOR.validUTF8(raw) else { throw CodecError.invalidUTF8 }
+                if major == 2 || !CBOR.validUTF8(raw) { return .bytes(raw) }   // validity is pass 2's
                 return .text(String(decoding: raw, as: UTF8.self))
             case 4, 5:
                 let indefinite = ai == 31
@@ -348,7 +381,6 @@ public enum CBOR {
     struct Decoder {
         let bytes: [UInt8]
         var offset: Int = 0
-        static let maxDepth = 64   // §10.2 DoS bound
 
         mutating func readByte() throws(CodecError) -> UInt8 {
             guard offset < bytes.count else { throw CodecError.truncated }
@@ -398,11 +430,14 @@ public enum CBOR {
             }
         }
 
+        /// `depth` is the number of containers ENCLOSING this item (§4.10(d), as `Liberal`).
         mutating func decodeItem(depth: Int) throws(CodecError) -> CBORValue {
-            if depth > Decoder.maxDepth { throw CodecError.limitExceeded("nesting depth") }
             let ib = try readByte()
             let major = ib >> 5
             let ai = ib & 0x1f
+            if major >= 4 && major <= 6 && depth + 1 > CBOR.maxReceivedDepth {
+                throw CodecError.limitExceeded("nesting depth")
+            }
 
             switch major {
             case 0: // unsigned int

@@ -401,6 +401,15 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	if !ok {
 		return &HandshakeError{Step: "hello", Code: "bad_response"}
 	}
+	// The post-0.8.3.23 proposal's P-4 (§4.7 step 4, appended): "Both legs of hello
+	// are hello entities and §3.8 binds each. An initiator that receives a hello
+	// response failing §3.8's declarations MUST treat the handshake as failed and
+	// close. No coded frame is owed: it is answering no request." BEFORE (2026-10-03):
+	// this initiator read only `peer_id` and `nonce` and went on to authenticate.
+	if field, ok := helloMeetsDeclarations(remoteHello); !ok {
+		cc.Close()
+		return &HandshakeError{Step: "hello", Code: "response_hello_fails_declarations: " + field}
+	}
 	cc.remotePeerID, _ = remoteHello.Text("peer_id")
 	remoteNonce, _ := remoteHello.Bytes("nonce")
 
@@ -443,6 +452,41 @@ func (cc *ClientConnection) Handshake(local Identity) error {
 	cc.granterPeer = granterPeer
 	cc.capSignature = capSig
 	return nil
+}
+
+// helloMeetsDeclarations is §3.8's hello declaration applied to a RECEIVED response
+// hello — the same membership the responder's step 4 enforces on a request hello: the
+// entity type; `peer_id` a text that decodes; `nonce` bytes; `protocols` a non-empty
+// text array; `timestamp` a primitive/uint (required, value never refused); and each
+// optional list (`hash_formats`, `key_types`, `compression`, `encryption`) a text
+// array where present. It returns the first field that fails.
+func helloMeetsDeclarations(h Entity) (string, bool) {
+	if h.Type != "system/protocol/connect/hello" {
+		return "type", false
+	}
+	if pid, ok := h.Text("peer_id"); !ok {
+		return "peer_id", false
+	} else if _, ok := peerIDDecodes(pid); !ok {
+		return "peer_id", false
+	}
+	if _, ok := h.Bytes("nonce"); !ok {
+		return "nonce", false
+	}
+	if present, typed := isTextArray(h, "protocols"); !present || !typed {
+		return "protocols", false
+	}
+	if v, _ := h.Field("protocols"); len(asList(v)) == 0 {
+		return "protocols", false
+	}
+	if _, ok := h.Uint("timestamp"); !ok {
+		return "timestamp", false
+	}
+	for _, k := range []string{"hash_formats", "key_types", "compression", "encryption"} {
+		if _, typed := isTextArray(h, k); !typed {
+			return k, false
+		}
+	}
+	return "", true
 }
 
 func responseResult(env Envelope) (Entity, bool) {

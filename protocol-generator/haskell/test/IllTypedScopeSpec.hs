@@ -4,8 +4,11 @@
 -- 2026-10-02).
 --
 -- R1 — §1.4 dispatch_path's whole @validate_absolute_path@ runs AFTER
--- @verify_request@ (§6.5's order): an UNAUTHENTICATED @/foo/system/tree@ keeps its
--- authentication refusal; the authenticated one is @400 invalid_path@.
+-- @verify_request@ (§6.5's order) ON AN ESTABLISHED CONNECTION: an UNAUTHENTICATED
+-- @/foo/system/tree@ keeps its authentication refusal; the authenticated one is
+-- @400 invalid_path@. AMENDED 2026-10-03 by the post-0.8.3.23 proposal's P-5: before
+-- establishment the invalid path answers first, @400 invalid_path@, signed or not
+-- (the full P-5 table is PreEstPathSpec, over the wire).
 --
 -- R2 — an ILL-TYPED received scope fails CLOSED in every dimension. A grant whose
 -- scope in ANY of handlers / operations / resources / peers carries a non-text
@@ -34,6 +37,7 @@
 module IllTypedScopeSpec (spec) where
 
 import qualified Data.ByteString as BS
+import Data.IORef (writeIORef)
 import Data.Text (Text)
 import Test.Hspec
 
@@ -41,7 +45,7 @@ import EntityCore.Capability (Scope (..), Verdict (..), checkOutboundSubDispatch
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Identity (Identity (..), identityOfSeed, signEntity)
 import EntityCore.Model
-import EntityCore.Peer (dispatch)
+import EntityCore.Peer (Conn (..), dispatch)
 import EntityCore.Wire (makeExecute)
 import PeerHarness
 
@@ -190,12 +194,16 @@ mintRaw op peersV = do
 spec :: Spec
 spec = describe "0.8.3.23 cohort reconciliation (R1, R2, R3)" $ do
   describe "R1 dispatch_path validate_absolute_path is after verify_request (§6.5)" $
-    it "R1 /foo/system/tree: unauthenticated -> 401 authentication_failed; authenticated -> 400 invalid_path" $ do
+    it "R1 /foo/system/tree: established, unauthenticated -> 401 authentication_failed; authenticated -> 400 invalid_path; pre-establishment both -> 400 invalid_path (P-5)" $ do
       h <- newH False
       let q = makeEntity "primitive/any" (VMap [])
+      preUn <- callRaw h False [wideStar] "/foo/system/tree" "get" q
+      preAu <- callRaw h True [wideStar] "/foo/system/tree" "get" q
+      writeIORef (connEstablished (hConn h)) True
       un <- callRaw h False [wideStar] "/foo/system/tree" "get" q
       au <- callRaw h True [wideStar] "/foo/system/tree" "get" q
-      (un, au) `shouldBe` ((401, Just "authentication_failed"), (400, Just "invalid_path"))
+      (preUn, preAu, un, au)
+        `shouldBe` ((400, Just "invalid_path"), (400, Just "invalid_path"), (401, Just "authentication_failed"), (400, Just "invalid_path"))
 
   describe "R2 an ill-typed received scope satisfies no dispatch, every dimension" $ do
     site "check_permission" localBase permitsWith

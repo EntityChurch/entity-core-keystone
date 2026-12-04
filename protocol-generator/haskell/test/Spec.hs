@@ -22,6 +22,12 @@ import qualified TrancheASpec
 import qualified IllTypedScopeSpec
 import qualified AttenuationTypedSpec
 import qualified ConstraintAttenuationSpec
+import qualified DepthBoundSpec
+import qualified DeclaredFormSpec
+import qualified MintReadableSpec
+import qualified PreEstPathSpec
+import qualified WellFormedSpec
+import qualified PolicyPatternSpec
 import qualified BindingSpec
 import qualified TagAndOrderSpec
 import qualified LiveSpec
@@ -61,3 +67,9 @@ main = hspec $ do
   IllTypedScopeSpec.spec
   AttenuationTypedSpec.spec
   ConstraintAttenuationSpec.spec
+  DepthBoundSpec.spec
+  DeclaredFormSpec.spec
+  MintReadableSpec.spec
+  PreEstPathSpec.spec
+  WellFormedSpec.spec
+  PolicyPatternSpec.spec

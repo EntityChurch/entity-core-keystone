@@ -44,6 +44,44 @@ def canonicalHashType : Nat → Option Nat
   | 0x03 => some 0x01   -- ML-DSA-65: SHA-256-form
   | _ => none
 
+/-- §1.5's canonical-form table AS DECLARED — every code it lists, Reserved ones
+included (*"fixed in advance for reserved ones so that allocation needs no second
+decision"*): `0x01`–`0x0A` and `0xFE`. This is the PATH GUARD's table (post-0.8.3.23
+proposal P-3: `has_declared_form` / `canonical_hash_type`), and it is deliberately NOT
+`canonicalHashType` above, which is the ALLOCATED cut that `isCanonicalPeerId` asks
+(arch: unchanged; `0xFE` excluded there is the conformant refusal arm). Knowing a form
+is a fact about the protocol version implemented, not about which algorithms this
+peer can verify. `none` = no declared form (`0x00`, `0x0B`–`0xFD`, `0xFF`, …). -/
+def declaredCanonicalHashType : Nat → Option Nat
+  | 0x01 => some 0x00   -- Ed25519
+  | 0x02 => some 0x01   -- Ed448
+  | 0x03 => some 0x01   -- ML-DSA-65
+  | 0x04 => some 0x00   -- SLH-DSA-SHA2-128s (Reserved)
+  | 0x05 => some 0x01   -- ML-DSA-44 (Reserved)
+  | 0x06 => some 0x01   -- ML-DSA-87 (Reserved)
+  | 0x07 => some 0x01   -- FALCON-512 (Reserved)
+  | 0x08 => some 0x01   -- SLH-DSA-SHA2-192s (Reserved)
+  | 0x09 => some 0x00   -- secp256k1 (Reserved)
+  | 0x0A => some 0x00   -- P-256 (Reserved)
+  | 0xFE => some 0x01   -- experimental-test
+  | _ => none
+
+/-- P-3 `has_declared_form(kt)`. -/
+def hasDeclaredForm (kt : Nat) : Bool := (declaredCanonicalHashType kt).isSome
+
+/-- P-3's arm of §5.4 `validate_absolute_path`, on a first segment: it DECODES (§7.4),
+its key_type HAS A DECLARED FORM, and it carries any other hash_type → names no peer.
+A key_type with no declared form is left to `is_peer_id` (§1.4's universal address space
+addresses identities this peer cannot verify; §1.5's agility path). Does NOT call
+`isCanonicalPeerId` — the two predicates answer different questions. -/
+def nonDeclaredFormSegment (seg : String) : Bool :=
+  match parsePeerId seg with
+  | some (kt, ht, _) =>
+    match declaredCanonicalHashType kt with
+    | some c => ht != c
+    | none => false
+  | none => false
+
 /-- §5.2 `is_canonical_peer_id` (0.8.3.21): `p` decodes, its `key_type` is allocated,
 and its `hash_type` is that key type's canonical one. ONE FORM PER `key_type` (§1.5): a
 value that decodes in any other form — the SHA-256 form of an Ed25519 key, say — is not

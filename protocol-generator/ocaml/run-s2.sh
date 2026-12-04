@@ -76,7 +76,10 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #   536 = 482 + 54 (2026-10-02, spec 0.8.3.23 §5.5a grant_subset): R-CA -- constraint
 #         retention / allowance containment, byte-equal, non-map refused; 18 rows (7
 #         accept, 11 refuse) x 3 sites (chain walk, mint via request, mint via delegate).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-536}"
+#   677 = 536 + 141 (2026-10-03, SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1, the
+#         post-0.8.3.23 proposal draft rev 1; test/m1_post23.ml): Q-7 22, Q-3 15, Q-1 12,
+#         Q-2 47, Q-5 8, Q-6 25, Q-8 12. Q-4 none (no initiator in this peer).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-677}"
 
 core() {
   local out

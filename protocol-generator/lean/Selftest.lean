@@ -1786,11 +1786,13 @@ def rxCases : List (String × String × Option ByteArray × String × String) :=
     ("non-canonical NaN", "data (xnan f9 7e00 -> f9 7e01)",
       spliceReplace (frame "rx-nan-d") xnan (encV (.text "xnan") ++ bytesOf [0xf9, 0x7e, 0x01]), nce, "rx-nan-d"),
     -- UNSURE members (the text names neither; classified as go did — see the recipe).
-    ("invalid UTF-8 (unsure: does not decode)", "data (protocols[0])",
-      spliceReplace (frame "rx-utf-d") proto ((proto.extract 0 (proto.size - 1)).push 0xff), "invalid_request", ""),
-    ("undefined f7 (unsure: non-canonical)", "data (xint -> f7)",
+    -- RE-PINNED by P-6 (post-0.8.3.23 proposal, 2026-10-03): invalid UTF-8 is well-formed
+    -- CBOR (a validity failure) → non_canonical_ecf, correlated. Was invalid_request.
+    ("invalid UTF-8 (P-6: well-formed, not ECF)", "data (protocols[0])",
+      spliceReplace (frame "rx-utf-d") proto ((proto.extract 0 (proto.size - 1)).push 0xff), nce, "rx-utf-d"),
+    ("undefined f7 (P-6: not ECF)", "data (xint -> f7)",
       spliceReplace (frame "rx-und-d") xint (encV (.text "xint") ++ bytesOf [0xf7]), nce, "rx-und-d"),
-    ("simple(16) f0 (unsure: non-canonical)", "data (xint -> f0)",
+    ("simple(16) f0 (P-6: unassigned simple, not ECF)", "data (xint -> f0)",
       spliceReplace (frame "rx-smp-d") xint (encV (.text "xint") ++ bytesOf [0xf0]), nce, "rx-smp-d") ]
 
 /-- Write `payload` as one frame and read one response back, bounded:
@@ -1829,10 +1831,12 @@ def rxCodecRows : List (String × Bool × Bool) :=
       ("tag 55799 around a uint", [0xd9, 0xd9, 0xf7, 0x01]),
       ("float 1.0 as fa", [0xfa, 0x3f, 0x80, 0, 0]), ("NaN payload f9 7e01", [0xf9, 0x7e, 0x01]),
       ("negative NaN f9 fe00", [0xf9, 0xfe, 0x00]), ("unassigned simple value f0 (simple 16)", [0xf0]),
-      ("undefined f7", [0xf7]), ("two-byte simple f8 20", [0xf8, 0x20]) ]
+      ("undefined f7", [0xf7]), ("two-byte simple f8 20", [0xf8, 0x20]),
+      -- P-6 (2026-10-03): moved from does-not-decode.
+      ("invalid UTF-8 (P-6)", [0x61, 0xff]) ]
   let dnd : List (String × List UInt8) :=
     [ ("truncated text", [0x62, 0x61]), ("reserved additional info 0x1c", [0x1c]),
-      ("lone break ff", [0xff]), ("simple value < 32 in f8", [0xf8, 0x10]), ("invalid UTF-8", [0x61, 0xff]),
+      ("lone break ff", [0xff]), ("simple value < 32 in f8", [0xf8, 0x10]),
       ("trailing bytes", [0x01, 0x01]), ("indefinite text with a byte-string chunk", [0x7f, 0x41, 0x61, 0xff]),
       ("tag then truncation", [0xc0, 0x62, 0x61]), ("indefinite uint 1f", [0x1f]),
       ("non-minimal integer, then the array is truncated", [0x82, 0x18, 0x05]) ]
@@ -2140,10 +2144,13 @@ def rzCases : IO (List (String × Bool × Bool)) := do
     let r ← rxSendRead c (← ruFrame pw uri)
     rows := rows ++ [(s!"RZ R1 wire: signed, covered EXECUTE at {w} -> 400 invalid_path",
       (match r with | some (400, "invalid_path", _) => true | _ => false), true)]
+  -- RE-PINNED by P-5 (post-0.8.3.23 proposal, operator-accepted 2026-10-03): this
+  -- connection is PRE-ESTABLISHMENT, so an invalid path is 400 invalid_path BEFORE
+  -- authentication (it was 401 authentication_failed). The established arm is P-5's rows.
   for (w, uri) in [("/foo/…", "/foo/" ++ echo), ("./…", "./" ++ echo), ("/system/…", "/" ++ echo)] do
     let r ← rxSendRead c (← rzFrameUnsigned pw uri)
-    rows := rows ++ [(s!"RZ R1 wire: UNSIGNED EXECUTE at {w} keeps the auth refusal -> 401 authentication_failed",
-      (match r with | some (401, "authentication_failed", _) => true | _ => false), true)]
+    rows := rows ++ [(s!"RZ R1 wire (P-5 re-pin): UNSIGNED pre-establishment EXECUTE at {w} -> 400 invalid_path",
+      (match r with | some (400, "invalid_path", _) => true | _ => false), true)]
   for (w, uri) in [("peer-relative", echo), ("absolute", "/" ++ pw.localPeer ++ "/" ++ echo),
                    ("entity://", "entity://" ++ pw.localPeer ++ "/" ++ echo)] do
     let r ← rxSendRead c (← ruFrame pw uri)
@@ -2371,12 +2378,17 @@ def caCases : IO (List (String × Bool × Bool)) := do
   for (w, parent, child, acc) in table do
     let rq ← caMint pm "request" parent child
     let dg ← caMint pm "delegate" parent child
+    -- P-2 (post-0.8.3.23 proposal, 2026-10-03): a REQUESTED (child) grant whose
+    -- constraints/allowances is present, not null and not a map is malformed — 400
+    -- invalid_request BEFORE the subset bound. Re-pinned from 403 scope_exceeds_authority.
+    let childIll := w.startsWith "child " && (w.splitOn "not a map").length > 1
+    let want : String := if acc then "200" else if childIll then "400 invalid_request" else "403 scope_exceeds_authority"
     let mintOk (r : Nat × String) : Bool :=
-      if acc then r.1 == 200 else r == (403, "scope_exceeds_authority")
+      if acc then r.1 == 200 else if childIll then r == (400, "invalid_request") else r == (403, "scope_exceeds_authority")
     rows := rows ++ [
       (s!"CA chain: {w} -> {if acc then "allow" else "deny"}", rzaChain child parent == .allow, acc),
-      (s!"CA request: {w} -> {if acc then "200" else "403 scope_exceeds_authority"}", mintOk rq, true),
-      (s!"CA delegate: {w} -> {if acc then "200" else "403 scope_exceeds_authority"}", mintOk dg, true) ]
+      (s!"CA request: {w} -> {want}", mintOk rq, true),
+      (s!"CA delegate: {w} -> {want}", mintOk dg, true) ]
   -- Through the REAL inbound dispatch (two-link chain, leaf presented).
   let p ← rdPeer
   let echo := "system/validate/echo"
@@ -2586,6 +2598,478 @@ def trancheA : List (String × Bool × Bool) :=
       let one := if oneArm == "" then "" else s!" (ONE ARM: {oneArm})"
       (s!"Tranche A {id} [{arm}] operand {operand} value {value}: {why}{one}", got, want))) ++ acc) []
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- The post-0.8.3.23 proposal, draft revision 1 (2026-10-03) —
+-- SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1. Rows are prefixed by the item id.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+-- ── Q-7 (P-7): a received-nesting-depth bound, enforced at or before every walk ──
+-- PLANTS (each must redden the named rows):
+--   N1 no bound (both walks unbounded)            → the wire depth rows (65, 20 000, 1 000 000)
+--   N2 bound in the STRICT pass only, not in the well-formedness / salvage walk
+--                                                 → the pass-1 + salvage codec rows; the wire rows
+--                                                   go correlated (or the 1 000 000 row crashes)
+--   N3 bound 4                                    → the positive controls
+
+/-- `k` nested single-element arrays around `0`. -/
+def q7Nest (k : Nat) : Value := (List.range k).foldl (fun v _ => .array [v]) (.uint 0)
+
+/-- The raw `0x81`×k `0x00` frame. -/
+def q7Raw (k : Nat) : ByteArray := (ByteArray.mk (Array.replicate k 0x81)).push 0x00
+
+/-- A valid pre-auth `hello` whose params carry an unknown (MUST-ignore) field nested
+`k` deep. The frame's depth is 5 + k: envelope → root → root.data → params → params.data,
+then the k arrays (the `0` leaf is no level). -/
+def q7Hello (rid : String) (k : Nat) : ByteArray :=
+  let params := make "system/protocol/connect/hello" (.map
+    [ (.text "peer_id", .text rxSelf.peerId),
+      (.text "nonce", .bytes (ByteArray.mk (Array.replicate 32 0x5a))),
+      (.text "protocols", .array [.text "entity-core/1.0"]),
+      (.text "timestamp", .uint 1700000000000),
+      (.text "xdeep", q7Nest k) ])
+  encV (envelopeToCbor { root := EntityCore.Wire.makeExecute rid "system/protocol/connect" "hello"
+                                   params rxSelf.identityHash none, included := [] })
+
+def q7CodecRows : List (String × Bool × Bool) :=
+  let B := EntityCore.Codec.maxNestingDepth
+  let deep := q7Raw 20000
+  let tooDeep (r : Except EntityCore.CodecError Value) : Bool :=
+    match r with | .error e => e.isTooDeep | .ok _ => false
+  let mapNest (k : Nat) : ByteArray :=
+    (List.range k).foldl (fun acc _ => acc ++ bytesOf [0xa1, 0x61, 0x61]) ByteArray.empty |>.push 0x00
+  let tagAt (k : Nat) : ByteArray := (ByteArray.mk (Array.replicate k 0x81)) ++ bytesOf [0xc0, 0x00]
+  [ ("P-7 codec: the bound is ONE declared constant, 64", B == 64, true),
+    ("P-7 codec (positive control): 0x81 x 64 then 0x00 (depth = bound) decodes",
+      (match EntityCore.Codec.decode (q7Raw B) with | .ok _ => true | .error _ => false), true),
+    ("P-7 codec: 0x81 x 65 then 0x00 (bound + 1) -> the depth refusal",
+      tooDeep (EntityCore.Codec.decode (q7Raw (B + 1))), true),
+    ("P-7 codec (positive control): 64 nested one-entry maps decode",
+      (match EntityCore.Codec.decode (mapNest B) with | .ok _ => true | .error _ => false), true),
+    ("P-7 codec: 65 nested one-entry maps -> the depth refusal", tooDeep (EntityCore.Codec.decode (mapNest (B + 1))), true),
+    ("P-7 codec: a tag head is a level — a tag at depth 64 passes the well-formedness walk",
+      (match EntityCore.Codec.wellFormed (tagAt (B - 1)) with | .ok _ => true | .error _ => false), true),
+    ("P-7 codec: a tag head is a level — a tag at depth 65 is refused by the well-formedness walk",
+      tooDeep (EntityCore.Codec.wellFormed (tagAt B)), true),
+    ("P-7 codec: 20 000 deep -> decode refuses on depth (not non-canonical)",
+      tooDeep (EntityCore.Codec.decode deep), true),
+    ("P-7 codec: the WELL-FORMEDNESS walk (pass 1) refuses 20 000 deep itself",
+      tooDeep (EntityCore.Codec.wellFormed deep), true),
+    ("P-7 codec: the SALVAGE walk refuses 20 000 deep itself (no request_id walk past the bound)",
+      tooDeep (EntityCore.Codec.decodeSalvage deep), true),
+    ("P-7 codec: the STRICT walk refuses 20 000 deep itself",
+      (match EntityCore.Codec.decodeItem deep 0 with | .error e => e.isTooDeep | .ok _ => false), true),
+    ("P-7 codec: the depth refusal is not the non-canonical class (-> invalid_request)",
+      (match EntityCore.Codec.decode deep with | .error e => !e.isNonCanonical | .ok _ => false), true) ]
+
+def q7Wire : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let B := EntityCore.Codec.maxNestingDepth
+  -- (label, frame, expected: none = admitted 200 correlated, some code = 400 code UNCORRELATED)
+  let rowsIn : List (String × ByteArray × Option String × String) :=
+    [ ("a canonical hello (depth 6) — positive control", rxHello "q7-ok", none, "q7-ok"),
+      (s!"a hello whose frame depth is exactly the bound ({B}) — positive control", q7Hello "q7-at" (B - 5), none, "q7-at"),
+      (s!"a hello at depth bound + 1 ({B + 1})", q7Hello "q7-over" (B - 4), some "invalid_request", "q7-over"),
+      ("0x81 x 20 000 then 0x00", q7Raw 20000, some "invalid_request", ""),
+      ("a hello whose params nest 20 000 deep (request_id sorts AFTER params)", q7Hello "q7-deep" 20000, some "invalid_request", "q7-deep"),
+      ("0x81 x 1 000 000 then 0x00 (aborted the UNCHANGED host: stack overflow, exit 134)",
+        q7Raw 1000000, some "invalid_request", "") ]
+  let mut rows : List (String × Bool × Bool) := []
+  for (label, frame, want, rid) in rowsIn do
+    let (s, c) ← loopPair
+    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s) .dedicated
+    let ans ← rxSendRead c frame
+    let ok1 := match ans, want with
+      | some (200, _, r), none => r == rid
+      -- the id sits past the bound in every refused frame here, so the refusal is UNCORRELATED
+      | some (400, cd, r), some w => cd == w && r == ""
+      | _, _ => false
+    let mut ok2 := true
+    let mut after := "-"
+    if want.isSome then
+      let b ← rxSendRead c (rxHello "q7-after")
+      after := rxShow b
+      ok2 := match b with | some (200, _, "q7-after") => true | _ => false
+    EntityCore.Net.tcpClose c
+    -- C-1: the PEER (not only the connection) still serves: a fresh connection's hello.
+    let (s2, c2) ← loopPair
+    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s2) .dedicated
+    let fresh ← rxSendRead c2 (rxHello "q7-fresh")
+    EntityCore.Net.tcpClose c2
+    let ok3 := match fresh with | some (200, _, "q7-fresh") => true | _ => false
+    IO.println s!"P7 | {label} | {rxShow ans} | after: {after} | fresh: {rxShow fresh}"
+    let wantS := match want with | none => s!"200 rid={rid}" | some w => s!"400 {w} uncorrelated"
+    rows := rows ++ [(s!"P-7 wire: {label} -> {wantS}, then the same connection AND a new one serve", ok1 && ok2 && ok3, true)]
+  pure rows
+
+-- ── Q-3 (P-3): §5.4's guard reads the DECLARED form ───────────────────────────────
+-- `validate_absolute_path`'s `.21` arm fires only when the first segment decodes AND its
+-- key_type has a DECLARED form (§1.5's canonical-form table: 0x01–0x0A, 0xFE) AND its
+-- hash_type is not that form. `is_canonical_peer_id` is unchanged. PLANTS:
+--   Q3a the literal guard (!isCanonicalPeerId)  → (a), (d), (e-pass)
+--   Q3b no guard                                 → (b), (c)
+--   Q3c declared set = allocated only (0x01–0x03) → (c), (e-refuse)
+
+/-- go's synthetic foreign peer-id: key_type 0x00, hash_type 0x38. -/
+def q3Fixture : String := "1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z"
+
+def q3Pid (kt ht : Nat) : String := EntityCore.PeerId.formatPeerId kt ht (ByteArray.mk (Array.replicate 32 0x11))
+
+/-- (label, first segment, validate_absolute_path expected). -/
+def q3Segs : List (String × String × Bool) :=
+  [ ("(a) go's fixture 0x00/0x38 (no declared form)", q3Fixture, true),
+    ("(b) Ed25519 SHA-256 form 0x01/0x01", shaForm xSelf, false),
+    ("(c) 0x04 Reserved (declared identity) with hash_type 0x01", q3Pid 0x04 0x01, false),
+    ("(c') 0x09 Reserved (declared identity) with hash_type 0x01", q3Pid 0x09 0x01, false),
+    ("(c'') 0x05 Reserved (declared SHA-256) with hash_type 0x00", q3Pid 0x05 0x00, false),
+    ("(d) 0x0B (no declared form) with hash_type 0x00", q3Pid 0x0B 0x00, true),
+    ("(d') 0x0B with hash_type 0x01", q3Pid 0x0B 0x01, true),
+    ("(d'') 0x0B with hash_type 0x38", q3Pid 0x0B 0x38, true),
+    ("(e-refuse) 0xFE with hash_type 0x00", q3Pid 0xFE 0x00, false),
+    ("(e-pass) 0xFE with hash_type 0x01 (its declared form)", q3Pid 0xFE 0x01, true),
+    ("(f) canonical Ed25519 (control)", xSelf.peerId, true) ]
+
+def q3Cases : IO (List (String × Bool × Bool)) := do
+  let fix := EntityCore.PeerId.parsePeerId q3Fixture
+  let lenOk := q3Segs.all (fun (_, seg, _) => EntityCore.Capability.isPeerId seg)
+  let mut rows : List (String × Bool × Bool) :=
+    [ ("P-3 antecedent: go's fixture decodes as key_type 0x00, hash_type 0x38",
+        (match fix with | some (0, 0x38, _) => true | _ => false), true),
+      ("P-3 antecedent: every segment in the table passes is_peer_id (Base58, >= 46)", lenOk, true),
+      ("P-3: has_declared_form is exactly 0x01-0x0A and 0xFE",
+        ((List.range 256).filter EntityCore.PeerId.hasDeclaredForm) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFE], true),
+      ("P-3: is_canonical_peer_id is UNCHANGED — 0xFE/0x01 is still not a peer-id there",
+        EntityCore.PeerId.isCanonicalPeerId (q3Pid 0xFE 0x01), false),
+      ("P-3: is_canonical_peer_id is UNCHANGED — go's fixture is not a peer-id there",
+        EntityCore.PeerId.isCanonicalPeerId q3Fixture, false) ]
+  for (w, seg, want) in q3Segs do
+    rows := rows ++ [
+      (s!"P-3 validate_absolute_path {w} -> {if want then "passes" else "fails"}",
+        validateAbsolutePath ("/" ++ seg ++ "/system/tree"), want),
+      (s!"P-3 resource target (pathFlexOk) {w} -> {if want then "passes" else "invalid_path"}",
+        EntityCore.Peer.pathFlexOk ("/" ++ seg ++ "/app/x"), want) ]
+  -- over a socket: a signed, covered EXECUTE at /{seg}/system/validate/echo. A passing
+  -- segment that is not this peer is the foreign-namespace answer (400 invalid_request),
+  -- a failing one 400 invalid_path.
+  let pw ← rdPeer
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  for (w, seg, want) in q3Segs do
+    let r ← rxSendRead c (← ruFrame pw ("/" ++ seg ++ "/system/validate/echo"))
+    let ok := match r with
+      | some (400, cd, _) => cd == (if want then "invalid_request" else "invalid_path")
+      | _ => false
+    rows := rows ++ [(s!"P-3 wire: signed EXECUTE rooted at {w} -> 400 {if want then "invalid_request (foreign namespace)" else "invalid_path"}", ok, true)]
+  let r ← rxSendRead c (← ruFrame pw ("/" ++ pw.localPeer ++ "/system/validate/echo"))
+  rows := rows ++ [("P-3 wire antecedent: the same request rooted at the local peer -> 200",
+    (match r with | some (200, _, _) => true | _ => false), true)]
+  EntityCore.Net.tcpClose c
+  pure rows
+
+-- ── Q-1 re-confirm (P-1, already built) + Q-2 (P-2): the mint code ───────────────
+-- P-1: one readability predicate (`scope_readable`) at every matcher; a present null
+-- `exclude` / `constraints` / `allowances` is ABSENT; a PRESENT non-map dimension is
+-- unreadable and never takes the absent default. P-2: configure / request / delegate
+-- refuse an unreadable requested grant 400 invalid_request BEFORE the subset bound.
+-- PLANTS:
+--   M1 readability after the subset bound   → the request/delegate ill-typed rows go 403
+--   M2 readability skipped for `operations` → its rows go 403 (request/delegate) / 200 (configure)
+--   M3 null read as ill-typed               → the `constraints: null` rows go 400
+
+/-- A well-typed base grant inside the `peersTok ["*"] []` caller, with `kv` overriding
+or adding top-level members. -/
+def q2Grant (kv : List (String × Value)) : Value :=
+  let base : List (String × Value) :=
+    [("handlers", scopeV ["system/tree"] []), ("operations", scopeV ["get"] []), ("resources", scopeV ["app/*"] [])]
+  .map (((base.filter (fun b => !(kv.any (·.1 == b.1)))) ++ kv).map (fun (k, v) => (.text k, v)))
+
+def q2Ill : List (String × List (String × Value)) :=
+  [ ("non-map operations", [("operations", .text "get")]),
+    ("operations.exclude \"delete\" (not an array)",
+      [("operations", .map [(.text "include", .array [.text "*"]), (.text "exclude", .text "delete")])]),
+    ("operations.include [7]", [("operations", .map [(.text "include", .array [.uint 7])])]),
+    ("operations without include", [("operations", .map [(.text "exclude", .array [.text "delete"])])]),
+    ("non-map handlers", [("handlers", .uint 7)]),
+    ("non-map resources", [("resources", .array [.text "app/*"])]),
+    ("non-map peers", [("peers", .text "*")]),
+    ("peers.include [\"foo/*\"]", [("peers", scopeV ["foo/*"] [])]),
+    ("non-map constraints", [("constraints", .array [])]),
+    ("non-map allowances", [("allowances", .text "x")]) ]
+
+def q2Cases : IO (List (String × Bool × Bool)) := do
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mut rows : List (String × Bool × Bool) := []
+  for op in ["configure", "request", "delegate"] do
+    for (w, kv) in q2Ill do
+      let r ← ruMint pm op [q2Grant kv]
+      rows := rows ++ [(s!"P-2 {op}: {w} -> 400 invalid_request (got {r.1} {r.2})", r == (400, "invalid_request"), true)]
+    let rn ← ruMint pm op [q2Grant [("constraints", .null), ("allowances", .null)]]
+    let rx ← ruMint pm op [q2Grant [("operations", .map [(.text "include", .array [.text "get"]), (.text "exclude", .null)])]]
+    let rs ← ruMint pm op [q2Grant [("peers", scopeV [shaForm xSelf] [])]]
+    rows := rows ++ [
+      (s!"P-2 {op}: constraints null + allowances null are ABSENT -> admitted 200 (got {rn.1} {rn.2})", rn.1 == 200, true),
+      (s!"P-2 {op}: operations.exclude null is ABSENT -> admitted 200 (got {rx.1} {rx.2})", rx.1 == 200, true),
+      (s!"P-2 {op}: SHA-256-form peers -> 400 unsupported_key_type (got {rs.1} {rs.2})", rs == (400, "unsupported_key_type"), true) ]
+    if op != "configure" then
+      let re ← ruMint pm op [q2Grant [("resources", scopeV ["/*/*"] [])]]
+      rows := rows ++ [(s!"P-2 {op} control: a WELL-TYPED grant exceeding the caller -> 403 scope_exceeds_authority (got {re.1} {re.2})",
+        re == (403, "scope_exceeds_authority"), true)]
+  -- through the REAL dispatch (signed EXECUTE, a capability the peer minted): request.
+  let pL ← rdPeer
+  let callerG : List Value := [.map [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*"] []),
+                                      (.text "operations", scopeV ["*"] []) ]]
+  let reqP (g : Value) : Entity := make "system/capability/request" (.map [(.text "grants", .array [g])])
+  let d1 ← rdSendParams pL callerG "system/capability" "request" (reqP (q2Grant [("operations", .text "get")]))
+  let d2 ← rdSendParams pL callerG "system/capability" "request" (reqP (q2Grant [("resources", scopeV ["/*/*"] [])]))
+  let d3 ← rdSendParams pL callerG "system/capability" "request" (reqP (q2Grant [("constraints", .null)]))
+  rows := rows ++ [
+    (s!"P-2 dispatch: request, non-map operations -> 400 invalid_request (got {d1.1} {d1.2})", d1 == (400, "invalid_request"), true),
+    (s!"P-2 dispatch control: request, well-typed excess -> 403 scope_exceeds_authority (got {d2.1} {d2.2})", d2 == (403, "scope_exceeds_authority"), true),
+    (s!"P-2 dispatch: request, constraints null -> 200 (got {d3.1} {d3.2})", d3.1 == 200, true) ]
+  -- P-1 re-confirm at the three dispatch sites (check_permission, PD-2, check_path_permission).
+  let nullEx := rzSites (rzTok (rzGrant "operations" (.map [(.text "include", .array [.text "*"]), (.text "exclude", .null)])))
+  let noIncl := rzSites (rzTok (rzGrant "operations" (.map [(.text "exclude", .array [.text "delete"])])))
+  let peersAbsent := rzSites (rzTok (rzGrant "none" .null))
+  let peersNonMap := rzSites (rzTok (rzGrant "peers" (.uint 7)))
+  let peersNull := rzSites (rzTok (rzGrant "peers" .null))
+  rows := rows ++ [
+    ("P-1 re-confirm: operations.exclude null is ABSENT -> allow at all three sites", nullEx == (true, true, true), true),
+    ("P-1 re-confirm: operations without include is UNREADABLE -> deny at all three sites", noIncl == (false, false, false), true),
+    ("P-1 re-confirm: peers ABSENT takes the default {include:[local]} -> allow (local target)", peersAbsent.1 && peersAbsent.2.1, true),
+    ("P-1 re-confirm: peers PRESENT non-map (7) does NOT take the default -> deny", peersNonMap.1 || peersNonMap.2.1, false),
+    ("P-1 re-confirm: peers PRESENT null is a non-map dimension, not absent -> deny", peersNull.1 || peersNull.2.1, false) ]
+  pure rows
+
+-- ── Q-5 (P-5): an invalid path before establishment is 400 invalid_path ──────────
+-- Over a socket served by the real `Transport.serveConnection`. Pre-establishment: a
+-- fresh connection. Established: a hello + signed authenticate on the SAME socket first.
+-- PLANTS:
+--   P5a the invalid-path test below the verdict on pre-est → the unsigned pre-est rows go 401
+--   P5b the pre-est arm also applied established           → the established bad-signature rows go 400
+
+/-- `ruFrame` signed by the WRONG key (xSelf), author still clientSelf: verify_request
+refuses it 401. -/
+def q5FrameBadSig (peer : EntityCore.Peer.Peer) (uri : String) : IO ByteArray := do
+  let (cap, capSig) ← EntityCore.Peer.mintToken peer clientSelf.identityHash none EntityCore.Peer.openGrantsScope
+  let exec := EntityCore.Wire.makeExecute "q5-bad" uri "echo"
+    (make "primitive/any" (.map [(.text "ping", .uint 1)])) clientSelf.identityHash (some cap.hash)
+  let execSig := EntityCore.Identity.signEntity xSelf exec
+  pure (encV (envelopeToCbor { root := exec, included :=
+    [ (clientSelf.identityHash, clientSelf.peerEntity), (execSig.hash, execSig),
+      (cap.hash, cap), (capSig.hash, capSig), (peer.identity.identityHash, peer.identity.peerEntity) ] }))
+
+/-- hello + signed authenticate as `clientSelf` over the socket `c`: (hello status,
+authenticate status). -/
+def q5Establish (c : UInt32) : IO (Nat × Nat) := do
+  let hello := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-h" "system/protocol/connect" "hello"
+                                       (rfHelloP) clientSelf.identityHash none, included := [] })
+  EntityCore.Net.tcpSendRaw c (EntityCore.Net.be32 hello.size ++ hello)
+  match ← within 3000 (EntityCore.Net.readFrame c) with
+  | some (some env) =>
+    let hs := ((uintField env.root "status").getD 0).toNat
+    let nonce := ((field env.root "result").bind ofCbor |>.bind (fun e => bytesField e "nonce")).getD ByteArray.empty
+    let auth := make "system/protocol/connect/authenticate" (.map
+      [ (.text "peer_id", .text clientSelf.peerId), (.text "public_key", .bytes clientSelf.publicKey),
+        (.text "key_type", .text "ed25519"), (.text "nonce", .bytes nonce) ])
+    let sig := EntityCore.Identity.signEntity clientSelf auth
+    let frame := encV (envelopeToCbor { root := EntityCore.Wire.makeExecute "q5-a" "system/protocol/connect" "authenticate"
+                                          auth clientSelf.identityHash none,
+                                        included := [(sig.hash, sig), (clientSelf.identityHash, clientSelf.peerEntity)] })
+    match ← rxSendRead c frame with
+    | some (st, _, _) => pure (hs, st)
+    | none => pure (hs, 0)
+  | _ => pure (0, 0)
+
+def q5Cases : IO (List (String × Bool × Bool)) := do
+  let pw ← rdPeer
+  let echo := "system/validate/echo"
+  let invalid : List (String × String) :=
+    [ ("/foo/system/tree", "/foo/system/tree"),
+      ("an Ed25519 SHA-256-form first segment", "/" ++ shaForm pw.identity ++ "/system/tree"),
+      ("./…", "./" ++ echo) ]
+  let mut rows : List (String × Bool × Bool) := []
+  -- pre-establishment
+  let (s, c) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s) .dedicated
+  for (w, uri) in invalid do
+    let u ← rxSendRead c (← rzFrameUnsigned pw uri)
+    let g ← rxSendRead c (← ruFrame pw uri)
+    rows := rows ++ [
+      (s!"P-5 pre-est: UNSIGNED EXECUTE at {w} -> 400 invalid_path ({rxShow u})",
+        (match u with | some (400, "invalid_path", _) => true | _ => false), true),
+      (s!"P-5 pre-est: signed EXECUTE at {w} -> 400 invalid_path ({rxShow g})",
+        (match g with | some (400, "invalid_path", _) => true | _ => false), true) ]
+  let own ← rxSendRead c (← rzFrameUnsigned pw ("/" ++ pw.localPeer ++ "/" ++ echo))
+  let fo ← rxSendRead c (← rzFrameUnsigned pw ("/" ++ zSelf.peerId ++ "/" ++ echo))
+  let foFix ← rxSendRead c (← rzFrameUnsigned pw ("/" ++ q3Fixture ++ "/" ++ echo))
+  rows := rows ++ [
+    (s!"P-5 pre-est: UNSIGNED EXECUTE at the own namespace -> 401 authentication_failed ({rxShow own})",
+      (match own with | some (401, "authentication_failed", _) => true | _ => false), true),
+    (s!"P-5 pre-est: UNSIGNED EXECUTE at a canonical foreign namespace -> 400 invalid_request ({rxShow fo})",
+      (match fo with | some (400, "invalid_request", _) => true | _ => false), true),
+    (s!"P-5 pre-est: UNSIGNED EXECUTE at go's 0x00/0x38 fixture (addressable, P-3) -> 400 invalid_request ({rxShow foFix})",
+      (match foFix with | some (400, "invalid_request", _) => true | _ => false), true) ]
+  EntityCore.Net.tcpClose c
+  -- established
+  let (s2, c2) ← loopPair
+  let _ ← IO.asTask (EntityCore.Transport.serveConnection pw s2) .dedicated
+  let (hs, as) ← q5Establish c2
+  rows := rows ++ [("P-5 antecedent: hello 200 then signed authenticate 200 on the socket (established)", hs == 200 && as == 200, true)]
+  for (w, uri) in invalid do
+    let u ← rxSendRead c2 (← rzFrameUnsigned pw uri)
+    let b ← rxSendRead c2 (← q5FrameBadSig pw uri)
+    let g ← rxSendRead c2 (← ruFrame pw uri)
+    rows := rows ++ [
+      (s!"P-5 established: UNSIGNED EXECUTE at {w} -> 401 authentication_failed ({rxShow u})",
+        (match u with | some (401, "authentication_failed", _) => true | _ => false), true),
+      (s!"P-5 established: WRONG-KEY signature at {w} -> 401 ({rxShow b})",
+        (match b with | some (401, _, _) => true | _ => false), true),
+      (s!"P-5 established: valid signed EXECUTE at {w} -> 400 invalid_path ({rxShow g})",
+        (match g with | some (400, "invalid_path", _) => true | _ => false), true) ]
+  let ok ← rxSendRead c2 (← ruFrame pw ("/" ++ pw.localPeer ++ "/" ++ echo))
+  rows := rows ++ [(s!"P-5 established antecedent: valid signed EXECUTE at the own namespace -> 200 ({rxShow ok})",
+    (match ok with | some (200, _, _) => true | _ => false), true)]
+  EntityCore.Net.tcpClose c2
+  pure rows
+
+-- ── Q-6 (P-6): the invalid_request / non_canonical_ecf line is RFC 8949 well-formedness ──
+-- One frame per member the proposal lists that R-x did not already drive, written raw to
+-- a socket served by the real `Transport.serveConnection`, each asserting its code; every
+-- non_canonical_ecf row asserts the frame's request_id; the same connection then serves
+-- a canonical hello. (R-x already drives: truncated, AI 0x1c, every tag position,
+-- indefinite ×3, non-minimal ×4, keys out of order ×3, duplicate ×2, non-shortest float,
+-- non-canonical NaN, invalid UTF-8 — re-pinned —, f7 undefined, f0.)
+-- PLANTS:
+--   E1 invalid UTF-8 → invalid_request (pass 1 refuses it again) → the UTF-8 rows
+--   E2 `undefined` admitted by the strict pass                   → "the STRICT pass names undefined"
+--   E3 a two-byte simple below 32 → non_canonical_ecf            → the f8 00 / f8 1f rows
+
+/-- `hay` cut right after the first occurrence of `needle`, with `tail` appended. -/
+def cutAfter (hay needle tail : ByteArray) : Option ByteArray := Id.run do
+  if needle.size == 0 || needle.size > hay.size then return none
+  for i in [0 : hay.size - needle.size + 1] do
+    if baEq (hay.extract i (i + needle.size)) needle then
+      return some (hay.extract 0 (i + needle.size) ++ tail)
+  return none
+
+def q6Cases : List (String × String × Option ByteArray × String × String) :=
+  let xint := encV (.text "xint") ++ bytesOf [0x05]
+  let key := encV (.text "xint")
+  let proto := encV (.text "entity-core/1.0")
+  let atX (r : String) (b : List UInt8) := spliceReplace (rxHello r) xint (key ++ bytesOf b)
+  let ir := "invalid_request"
+  let nce := "non_canonical_ecf"
+  [ ("truncated after a tag head", "data (xint -> c0, then the frame ends)", cutAfter (rxHello "q6-tt") key (bytesOf [0xc0]), ir, ""),
+    ("truncated after a tag head", "whole frame (a lone c0)", some (bytesOf [0xc0]), ir, ""),
+    ("additional-information 29 (0x1d)", "data (xint -> 1d)", atX "q6-ai29" [0x1d], ir, ""),
+    ("additional-information 30 (0x1e)", "data (xint -> 1e)", atX "q6-ai30" [0x1e], ir, ""),
+    ("additional-information 28 on a map head (0xbc)", "data (xint -> bc)", atX "q6-ai28m" [0xbc], ir, ""),
+    ("two-byte simple below 32: f8 00", "data (xint -> f8 00)", atX "q6-s00" [0xf8, 0x00], ir, ""),
+    ("two-byte simple below 32: f8 1f", "data (xint -> f8 1f)", atX "q6-s1f" [0xf8, 0x1f], ir, ""),
+    ("a stray break ff", "data (xint -> ff)", atX "q6-brk" [0xff], ir, ""),
+    ("a stray break ff", "whole frame (ff)", some (bytesOf [0xff]), ir, ""),
+    ("unassigned simple e0 (simple 0)", "data (xint -> e0)", atX "q6-e0" [0xe0], nce, "q6-e0"),
+    ("unassigned simple f3 (simple 19)", "data (xint -> f3)", atX "q6-f3" [0xf3], nce, "q6-f3"),
+    ("unassigned two-byte simple f8 20", "data (xint -> f8 20)", atX "q6-f820" [0xf8, 0x20], nce, "q6-f820"),
+    ("unassigned two-byte simple f8 ff", "data (xint -> f8 ff)", atX "q6-f8ff" [0xf8, 0xff], nce, "q6-f8ff"),
+    ("undefined f7", "envelope (request_id's neighbour: operation -> f7)",
+      spliceReplace (rxHello "q6-und-e") (encV (.text "operation") ++ encV (.text "hello")) (encV (.text "operation") ++ bytesOf [0xf7]), nce, "q6-und-e"),
+    ("invalid UTF-8", "data (a lone continuation byte 80 in protocols[0])",
+      spliceReplace (rxHello "q6-utf-c") proto ((proto.extract 0 (proto.size - 1)).push 0x80), nce, "q6-utf-c"),
+    ("invalid UTF-8", "data (overlong NUL c0 80 in protocols[0])",
+      spliceReplace (rxHello "q6-utf-o") proto (((proto.extract 0 (proto.size - 2)).push 0xc0).push 0x80), nce, "q6-utf-o"),
+    ("invalid UTF-8", "data (a surrogate ed a0 80, as a 3-byte text xint)",
+      atX "q6-utf-s" [0x63, 0xed, 0xa0, 0x80], nce, "q6-utf-s"),
+    ("invalid UTF-8", "envelope (root.type's last byte -> ff)",
+      spliceReplace (rxHello "q6-utf-w") (encV (.text "system/protocol/execute"))
+        (((encV (.text "system/protocol/execute")).extract 0 ((encV (.text "system/protocol/execute")).size - 1)).push 0xff), nce, "q6-utf-w") ]
+
+def q6Wire : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mut rows : List (String × Bool × Bool) := []
+  for (member, pos, frame?, code, rid) in q6Cases do
+    let (s, c) ← loopPair
+    let _ ← IO.asTask (EntityCore.Transport.serveConnection peer s) .dedicated
+    let ans ← match frame? with
+      | some f => rxSendRead c f
+      | none => pure none
+    let ok1 := match ans with
+      | some (st, cd, r) => st == 400 && cd == code && (rid == "" || r == rid)
+      | none => false
+    let b ← rxSendRead c (rxHello "q6-after")
+    let ok2 := match b with | some (200, _, "q6-after") => true | _ => false
+    EntityCore.Net.tcpClose c
+    IO.println s!"P6 | {member} | {pos} | {rxShow ans} | after: {rxShow b}"
+    let want := s!"400 {code}" ++ (if rid == "" then "" else s!" rid={rid}")
+    rows := rows ++ [(s!"P-6 wire: {member} @ {pos} -> {want}, then the stream serves", ok1 && ok2, true)]
+  pure rows
+
+def q6CodecRows : List (String × Bool × Bool) :=
+  let cls (b : List UInt8) : String := match EntityCore.Codec.decode (bytesOf b) with
+    | .ok _ => "accepted"
+    | .error e => if e.isNonCanonical then "non-canonical" else "does-not-decode"
+  let strictNames (b : List UInt8) (pfx : String) : Bool := match EntityCore.Codec.decode (bytesOf b) with
+    | .error e => e.message.startsWith pfx
+    | .ok _ => false
+  let nc : List (String × List UInt8) :=
+    [ ("unassigned simple e0", [0xe0]), ("unassigned simple f3", [0xf3]), ("two-byte simple f8 ff", [0xf8, 0xff]),
+      ("invalid UTF-8: lone continuation 61 80", [0x61, 0x80]), ("invalid UTF-8: overlong 62 c0 80", [0x62, 0xc0, 0x80]),
+      ("invalid UTF-8: surrogate 63 ed a0 80", [0x63, 0xed, 0xa0, 0x80]),
+      ("invalid UTF-8 as a map KEY a1 61 ff 01", [0xa1, 0x61, 0xff, 0x01]),
+      ("invalid UTF-8 inside an indefinite text 7f 61 ff ff", [0x7f, 0x61, 0xff, 0xff]) ]
+  let dnd : List (String × List UInt8) :=
+    [ ("two-byte simple f8 00", [0xf8, 0x00]), ("two-byte simple f8 1f", [0xf8, 0x1f]),
+      ("AI 29 1d", [0x1d]), ("AI 30 on a text head 7e", [0x7e]), ("lone tag head c0", [0xc0]),
+      ("tag head then truncated text d8 20 62 61", [0xd8, 0x20, 0x62, 0x61]),
+      ("invalid UTF-8 but TRUNCATED 63 ff 61", [0x63, 0xff, 0x61]) ]
+  nc.map (fun (w, b) => (s!"P-6 codec: {w} -> non-canonical (well-formed, not ECF)", cls b == "non-canonical", true))
+  ++ dnd.map (fun (w, b) => (s!"P-6 codec: {w} -> does not decode (not well-formed)", cls b == "does-not-decode", true))
+  ++ [ ("P-6 codec: the STRICT pass names undefined (not only the compare)", strictNames [0xf7] "undefined", true),
+       ("P-6 codec: the STRICT pass names invalid UTF-8 (not only the compare)", strictNames [0x61, 0xff] "text: invalid UTF-8", true),
+       ("P-6 codec: the salvage walk reads an invalid-UTF-8 text as BYTES (never a mangled request_id)",
+         (match EntityCore.Codec.decodeSalvage (bytesOf [0x61, 0xff]) with | .ok (.bytes _) => true | _ => false), true) ]
+
+-- ── Q-8 (P-8): the policy path's Base58 form is a peer-id ─────────────────────────
+-- `configure` through the real capability handler (caller `peersTok ["*"] []`), the
+-- entry's grants well-typed, only `peer_pattern` varied. PLANTS:
+--   P8a accept a decoding non-canonical form → the SHA-256-form / fixture rows go 200
+--   P8b the old code (`invalid_peer_pattern`, decoding Base58 accepted) → every refusal row
+
+def q8Configure (peer : EntityCore.Peer.Peer) (pp : String) : IO (Nat × String) := do
+  let params := make "system/capability/policy-entry"
+    (.map [(.text "peer_pattern", .text pp), (.text "grants", .array [q2Grant []])])
+  let exec := EntityCore.Wire.makeExecute "q8" "system/capability" "configure" params peer.identity.identityHash none
+  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some (peersTok ["*"] []))))
+
+def q8Cases : IO (List (String × Bool × Bool)) := do
+  let pm ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let noDecode := EntityCore.Base58.base58Encode (ByteArray.mk (Array.replicate 34 0x80))
+  let table : List (String × String × Nat × String) :=
+    [ ("canonical Ed25519", xSelf.peerId, 200, ""),
+      ("Ed25519 SHA-256 form", shaForm xSelf, 400, "unsupported_key_type"),
+      ("go's 0x00/0x38 fixture (decodes, not a peer-id)", q3Fixture, 400, "unsupported_key_type"),
+      ("0xFE/0x01 (declared form, not allocated here)", q3Pid 0xFE 0x01, 400, "unsupported_key_type"),
+      ("00abc* (partial prefix)", "00abc*", 400, "invalid_request"),
+      ("a/b (a slash)", "a/b", 400, "invalid_request"),
+      ("\"\" (empty)", "", 400, "invalid_request"),
+      ("Base58 that does not decode (unterminated key_type varint)", noDecode, 400, "invalid_request"),
+      ("a scope-shaped /{peer}/x", "/" ++ xSelf.peerId ++ "/x", 400, "invalid_request"),
+      ("default", "default", 200, ""),
+      ("the hex form", hex clientSelf.identityHash, 200, "") ]
+  let mut rows : List (String × Bool × Bool) :=
+    [ ("P-8 antecedent: the non-decoding Base58 input is Base58 and >= 46 chars and does not decode",
+        EntityCore.Capability.isPeerId noDecode && (EntityCore.PeerId.parsePeerId noDecode).isNone, true) ]
+  let mut codes : List String := []
+  for (w, pp, st, cd) in table do
+    let r ← q8Configure pm pp
+    codes := codes ++ [r.2]
+    let ok := if st == 200 then r.1 == 200 else r == (st, cd)
+    rows := rows ++ [(s!"P-8 configure peer_pattern {w} -> {st} {cd} (got {r.1} {r.2})", ok, true)]
+  let stored ← EntityCore.Store.getAt pm.store ("/" ++ pm.localPeer ++ "/system/capability/policy/" ++ shaForm xSelf)
+  rows := rows ++ [
+    ("P-8: invalid_peer_pattern (defined in no spec) is never emitted", codes.contains "invalid_peer_pattern", false),
+    ("P-8: the refused SHA-256-form entry was NOT stored", stored.isSome, false) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -2605,6 +3089,7 @@ def main : IO Unit := do
   let ro ← roCases
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ ro ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
+    ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

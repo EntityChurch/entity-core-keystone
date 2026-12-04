@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"unicode/utf8"
 
 	"github.com/entity-core/entity-core-protocol-go/internal/cbor"
 )
@@ -178,6 +179,12 @@ func salvageRequestID(payload []byte) (string, bool) {
 	}
 	ridV, ok := MapField(dataV, "request_id")
 	if ridV = untag(ridV); !ok || ridV.Kind != cbor.KindText {
+		return "", false
+	}
+	// The well-formedness pass reads invalid UTF-8 (P-6), so an id that is ITSELF
+	// invalid UTF-8 is not echoed: our response would carry a text string no ECF
+	// decoder accepts. That refusal goes uncorrelated (§4.11's best-effort frame).
+	if !utf8.ValidString(ridV.Text) {
 		return "", false
 	}
 	return ridV.Text, true

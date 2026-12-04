@@ -656,6 +656,15 @@ let () =
   M1_sweep23.r_x_codec ~check;
   M1_rx.r_x_wire ~check;
   M1_sweep23.tranche_a ~check;
+  (* SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1 (2026-10-03): the post-0.8.3.23
+     proposal, draft rev 1 -- Q-7, Q-3, Q-1 (re-confirmed), Q-2, Q-5, Q-6, Q-8. *)
+  M1_post23.q7 ~check;
+  M1_post23.q3 ~check;
+  M1_post23.q1 ~check;
+  M1_post23.q2 ~check;
+  M1_post23.q5 ~check;
+  M1_post23.q6 ~check;
+  M1_post23.q8 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -680,8 +689,18 @@ let () =
      536 = 482 + 54 (2026-10-02, spec 0.8.3.23 §5.5a grant_subset, test/m1_sweep23.ml
      r_ca): R-CA constraint/allowance attenuation, 18 rows (7 accept, 11 refuse) x 3 sites
      (chain walk, mint via request, mint via delegate).
+     677 = 536 + 141 (2026-10-03, SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1, the
+     post-0.8.3.23 proposal draft rev 1, test/m1_post23.ml): Q-7 22 (depth bound 64:
+     11 codec + 11 wire incl. the 20 000-deep and 16 MiB frames and survival), Q-3 15
+     (declared-form path guard), Q-1 12 (P-1 re-confirmed: absent/non-map/null
+     readings, chain parent link), Q-2 47 (mint readability at configure / request /
+     delegate), Q-5 8 (pre-establishment invalid_path; established order), Q-6 25
+     (RFC 8949 well-formedness line, over the wire), Q-8 12 (policy peer_pattern forms).
+     Q-4 adds none: this peer has no initiator. Amended in place, count unchanged:
+     r_x_codec's and r_x_wire's invalid-UTF-8 rows (P-6), r_u_wire's three
+     unauthenticated invalid-path rows (P-5), r_ca's mint refusal code (P-2).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 536 in
+  let floor = 677 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

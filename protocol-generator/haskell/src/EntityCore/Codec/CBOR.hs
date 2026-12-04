@@ -31,7 +31,9 @@ module EntityCore.Codec.CBOR
   ( encode
   , decode
   , decodeSalvage
+  , decodeStrictWalk
   , encodeKey
+  , maxReceivedDepth
   ) where
 
 import Control.Monad (when)
@@ -110,11 +112,13 @@ buildMap kvs =
 -- in TWO CLASSES, because §4.7 / §4.11 give them two codes and two remedies
 -- (R-x of SWEEP-RECIPE-0.8.3.20-to-0.8.3.23):
 --
---   * bytes that do NOT decode as CBOR — truncated, a reserved additional-info
+--   * bytes that are not WELL-FORMED CBOR — truncated, a reserved additional-info
 --     value, a misplaced break, a wrong-type chunk, a two-byte simple value below
---     32, invalid UTF-8 in a text string, trailing bytes after the item — answer
---     'Truncated' / 'Malformed' / 'TrailingBytes' (→ 400 invalid_request);
---   * bytes that DO decode and are not canonical ECF answer 'NonCanonicalEcf',
+--     32, trailing bytes after the item — answer 'Truncated' / 'Malformed' /
+--     'TrailingBytes' (→ 400 invalid_request); so does nesting past the declared
+--     bound, 'TooDeep' (P-7);
+--   * bytes that ARE well-formed and are not canonical ECF — invalid UTF-8 in a
+--     text string included (P-6) — answer 'NonCanonicalEcf',
 --     'TagRejected' or 'DuplicateKey' — the non-canonical CLASS (→ 400
 --     non_canonical_ecf), whatever the member and wherever it sits.
 --
@@ -127,18 +131,21 @@ buildMap kvs =
 -- Rule 4a's F9 7E00. Until this sweep every member but the tag answered
 -- invalid_request, and a NaN payload (F9 7E01) was ADMITTED.
 --
--- INVALID UTF-8 IS CLASSED AS "DOES NOT DECODE", as the go vanguard did: RFC 8949
--- §3.1 makes a text string's content UTF-8, and ECF §9.2 lists "Validate UTF-8" as
--- its own decoder MUST beside item 1's canonical refusal. A WELL-FORMED simple value
--- ECF has no value for (undefined, an unassigned simple) decodes as CBOR, so it is
--- non-canonical. Both are the recipe's ⚠ unsure items, classified the cohort's way.
+-- THE LINE IS RFC 8949 §3 WELL-FORMEDNESS (post-0.8.3.23 proposal P-6, 2026-10-03).
+-- Not well-formed — truncated (after a tag head too), additional-info 28–30, a
+-- two-byte simple value below 32, a stray break — is invalid_request. Well-formed
+-- and not ECF is non_canonical_ecf, and that now INCLUDES invalid UTF-8 in a text
+-- string (an RFC 8949 VALIDITY failure, not a well-formedness one: the string's
+-- extent is fixed by its head before its content is read) beside duplicate keys,
+-- undefined (F7) and every unassigned simple value. Until P-6 this peer classed
+-- invalid UTF-8 as "does not decode" (the go vanguard's .23 reading).
 decode :: BS.ByteString -> Either CodecError Value
 decode bs = do
-  (_, !rest) <- liberalItem bs
+  (_, !rest) <- liberalItem 0 bs
   if BS.null rest
     then Right ()
     else Left (TrailingBytes ("decode: " ++ show (BS.length rest) ++ " trailing byte(s)"))
-  (!v, _) <- either (Left . asNonCanonical) Right (decodeItem bs)
+  (!v, _) <- either (Left . asNonCanonical) Right (decodeItem 0 bs)
   if encode v == bs
     then Right v
     else Left (NonCanonicalEcf "bytes differ from their canonical re-encoding (ECF §10.3)")
@@ -148,6 +155,7 @@ decode bs = do
 -- where it has one (diagnostics); anything else is re-labelled, never re-classed.
 asNonCanonical :: CodecError -> CodecError
 asNonCanonical e = case e of
+  TooDeep _ -> e -- the depth bound is not a canonical-form member (P-7)
   NonCanonicalEcf _ -> e
   TagRejected _ -> e
   DuplicateKey _ -> e
@@ -168,7 +176,39 @@ asNonCanonical e = case e of
 -- about everything else, so a frame whose request_id was itself non-minimal or
 -- indefinite answered uncorrelated.)
 decodeSalvage :: BS.ByteString -> Either CodecError Value
-decodeSalvage bs = fst <$> liberalItem bs
+decodeSalvage bs = fst <$> liberalItem 0 bs
+
+-- | The STRICT walk alone ('decodeItem' from depth 0), with no well-formedness pass
+-- before it and no compare after it. TEST SURFACE ONLY: it exists so the unit gate
+-- can show that this walk enforces 'maxReceivedDepth' by itself, not merely because
+-- the pass before it already refused (P-7 plant N2). Never an ingestion path.
+decodeStrictWalk :: BS.ByteString -> Either CodecError Value
+decodeStrictWalk bs = fst <$> decodeItem 0 bs
+
+-- ── the received-nesting-depth bound (P-7 of the post-0.8.3.23 proposal) ─────
+
+-- | The DECLARED bound on the nesting depth of a received frame (proposal P-7,
+-- §4.10(d) as drafted; ECF §10.2's 64). Every array, map and tag head counts one
+-- level and the frame's outermost item is depth 1, so 64 nested arrays around a
+-- scalar are admitted and 65 are not. It is enforced INSIDE every walk of received
+-- bytes — the well-formedness pass ('liberalItem', which is also the salvage walk)
+-- and the strict pass ('decodeItem') — so no walk's recursion depth is chosen by
+-- the sender. The re-encode-and-compare and every later walk run over a 'Value'
+-- one of those two already bounded.
+--
+-- Before this bound the unchanged peer answered a 16 MiB, 16 777 211-deep nest
+-- @400 invalid_request@ and survived, but only after ~8 s and a 3.1 GiB resident
+-- peak under a 4 GiB container cap: the sender chose the cost.
+maxReceivedDepth :: Int
+maxReceivedDepth = 64
+
+-- | Open one more level (an array, map or tag head) at depth @d@ (the levels already
+-- open around it). Refused past 'maxReceivedDepth', before anything inside is read.
+openLevel :: Int -> Either CodecError Int
+openLevel d
+  | d + 1 > maxReceivedDepth =
+      Left (TooDeep ("nesting deeper than " ++ show maxReceivedDepth ++ " levels (P-7)"))
+  | otherwise = Right (d + 1)
 
 -- ── the well-formedness pass ─────────────────────────────────────────────────
 
@@ -178,8 +218,8 @@ decodeSalvage bs = fst <$> liberalItem bs
 -- not decode: truncation, additional-info 28–30, a break outside an indefinite
 -- item, an indefinite head on a major type that has none, a chunk of the wrong type
 -- inside an indefinite string, a two-byte simple value below 32, invalid UTF-8.
-liberalItem :: BS.ByteString -> Either CodecError (Value, BS.ByteString)
-liberalItem bs = case BS.uncons bs of
+liberalItem :: Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+liberalItem d bs = case BS.uncons bs of
   Nothing -> Left (Truncated "decode: empty input")
   Just (!ib, !rest) ->
     let !major = ib `shiftR` 5
@@ -192,29 +232,37 @@ liberalItem bs = case BS.uncons bs of
             2 -> do (!b, !r) <- liberalString 2 ai rest; Right (VBytes b, r)
             3 -> do
               (!b, !r) <- liberalString 3 ai rest
+              -- P-6: invalid UTF-8 is WELL-FORMED (the extent came from the head),
+              -- so this pass reads it — as the raw bytes, so a salvaged request_id
+              -- that is not valid text is never offered for correlation — and the
+              -- strict pass refuses it, non_canonical_ecf.
               case TE.decodeUtf8' b of
-                Left _ -> Left (Malformed "text: invalid UTF-8")
+                Left _ -> Right (VBytes b, r)
                 Right !t -> Right (VText t, r)
             4 -> do
-              (!xs, !r) <- liberalCollect ai rest liberalItem
+              !d' <- openLevel d
+              (!xs, !r) <- liberalCollect ai rest (liberalItem d')
               Right (VArray xs, r)
             5 -> do
-              (!kvs, !r) <- liberalCollect ai rest liberalPair
+              !d' <- openLevel d
+              (!kvs, !r) <- liberalCollect ai rest (liberalPair d')
               Right (VMap kvs, r)
             6 -> do
               -- Looked THROUGH, never kept: the tag is reported by the strict pass.
+              -- Its head still counts one level (P-7).
+              !d' <- openLevel d
               (_, !r) <- definite ai rest
-              liberalItem r
+              liberalItem d' r
             _ -> liberalSimple ai rest
   where
     definite ai r
       | ai == 31 = Left (Malformed "indefinite-length head on a type that has none")
       | otherwise = liberalArg ai r
 
-liberalPair :: BS.ByteString -> Either CodecError ((Value, Value), BS.ByteString)
-liberalPair r = do
-  (!k, !r1) <- liberalItem r
-  (!v, !r2) <- liberalItem r1
+liberalPair :: Int -> BS.ByteString -> Either CodecError ((Value, Value), BS.ByteString)
+liberalPair d r = do
+  (!k, !r1) <- liberalItem d r
+  (!v, !r2) <- liberalItem d r1
   Right ((k, v), r2)
 
 -- | A container's elements: @ai@ 31 reads to the break, anything else reads the
@@ -258,10 +306,11 @@ liberalString major ai rest0
         | otherwise -> do
             (!n, !r1) <- liberalArg (cb .&. 0x1f) r'
             (!c, !r2) <- liberalTake n r1
-            -- RFC 8949 §3.2.3: each text chunk is itself a valid text string.
-            case (major, TE.decodeUtf8' c) of
-              (3, Left _) -> Left (Malformed "text chunk: invalid UTF-8")
-              _ -> chunks (c : acc) r2
+            -- RFC 8949 §3.2.3's "each chunk is a valid text string" is VALIDITY, not
+            -- well-formedness (P-6): an invalid chunk is read here, and the frame is
+            -- refused non_canonical_ecf by the strict pass (an indefinite length is
+            -- itself a member of that class).
+            chunks (c : acc) r2
 
 liberalTake :: Word64 -> BS.ByteString -> Either CodecError (BS.ByteString, BS.ByteString)
 liberalTake n r
@@ -299,8 +348,8 @@ liberalSimple ai rest = case ai of
 
 -- | Decode one item, returning it and the remaining bytes. Cursor is a strict
 -- slice; each step is bang-bound.
-decodeItem :: BS.ByteString -> Either CodecError (Value, BS.ByteString)
-decodeItem bs = case BS.uncons bs of
+decodeItem :: Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+decodeItem d bs = case BS.uncons bs of
   Nothing -> Left (Truncated "decode: empty input")
   Just (!ib, !rest) ->
     let !major = ib `shiftR` 5
@@ -319,15 +368,17 @@ decodeItem bs = case BS.uncons bs of
               Left _ -> Left (NonCanonicalEcf "text: invalid UTF-8")
               Right !t -> Right (VText t, r')
           4 -> do
+            !d' <- openLevel d
             (!len, !r) <- readArg ai rest
-            decodeArray (fromIntegral len) r
+            decodeArray d' (fromIntegral len) r
           5 -> do
+            !d' <- openLevel d
             (!len, !r) <- readArg ai rest
-            decodeMap (fromIntegral len) r
+            decodeMap d' (fromIntegral len) r
           -- §6.3 / N2 (ECF 1.10): a major-type-6 item ANYWHERE in the frame —
           -- data, envelope, entity wrapper, or wrapping the whole frame — is
           -- rejected. Not interpreted, not stripped, not preserved.
-          6 -> Left (TagRejected ("tag major-type-6 (ai=" ++ show ai ++ ") on the wire"))
+          6 -> openLevel d >> Left (TagRejected ("tag major-type-6 (ai=" ++ show ai ++ ") on the wire"))
           7 -> decodeSimpleOrFloat ai rest
           _ -> Left (NonCanonicalEcf "decode: impossible major type")
 
@@ -367,25 +418,25 @@ takeN n bs
   | BS.length bs < n = Left (Truncated ("need " ++ show n ++ " bytes, have " ++ show (BS.length bs)))
   | otherwise = Right (BS.splitAt n bs)
 
-decodeArray :: Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
-decodeArray = go []
+decodeArray :: Int -> Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+decodeArray d = go []
   where
     go acc 0 r = Right (VArray (reverse acc), r)
     go acc k r = do
-      (!v, !r') <- decodeItem r
+      (!v, !r') <- decodeItem d r
       go (v : acc) (k - 1) r'
 
 -- | Decode a map of @n@ entries, enforcing canonical key order
 -- (length-then-lex over encoded key bytes) AND duplicate-key rejection (N3
 -- neighborhood). The previous key's encoded bytes thread through so each new
 -- key is checked to be strictly greater.
-decodeMap :: Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
-decodeMap total = go [] Nothing total
+decodeMap :: Int -> Int -> BS.ByteString -> Either CodecError (Value, BS.ByteString)
+decodeMap d total = go [] Nothing total
   where
     go acc _ 0 r = Right (VMap (reverse acc), r)
     go acc prevKey k r = do
-      (!key, !r1) <- decodeItem r
-      (!val, !r2) <- decodeItem r1
+      (!key, !r1) <- decodeItem d r
+      (!val, !r2) <- decodeItem d r1
       let !kb = encode key
       case prevKey of
         Nothing -> pure ()

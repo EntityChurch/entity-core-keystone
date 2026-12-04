@@ -72,16 +72,27 @@ func textArray(v cbor.Value) ([]string, bool) {
 	return out, true
 }
 
+// parseScope reads a PRESENT dimension through §5.2's scope_readable as the
+// post-0.8.3.23 proposal (P-1) states it: not a map · `include` not an array
+// (absent included) · `exclude` present, not null and not an array · a non-text
+// element — each makes the scope unreadable (illTyped), and an unreadable scope
+// satisfies nothing at every matcher and fails scope_subset on either side. A
+// `null` exclude is absent. (The `peers` element test — "*" or a canonical peer-id —
+// is peersScopeReadable's, applied where `peers` is matched.)
+//
+// BEFORE (2026-10-03): a non-map dimension and a map with no `include` read as an
+// EMPTY readable scope — fail-closed at dispatch (it covers nothing), but a CHILD in
+// scope_subset passed it vacuously, so `request`/`delegate` MINTED a grant whose
+// `operations` was `7` (200); and `exclude: null` read as ill-typed (over-denial).
 func parseScope(v cbor.Value) scope {
 	if v.Kind != cbor.KindMap {
-		return scope{}
+		return scope{illTyped: true}
 	}
 	var s scope
-	if inclV, ok := MapField(v, "include"); ok {
-		incl, typed := textArray(inclV)
-		s.incl, s.illTyped = incl, s.illTyped || !typed
-	}
-	if exclV, ok := MapField(v, "exclude"); ok {
+	inclV, ok := MapField(v, "include")
+	incl, typed := textArray(inclV)
+	s.incl, s.illTyped = incl, !ok || !typed
+	if exclV, ok := MapField(v, "exclude"); ok && exclV.Kind != cbor.KindNull {
 		excl, typed := textArray(exclV)
 		s.excl, s.illTyped = excl, s.illTyped || !typed
 	}
@@ -111,13 +122,23 @@ func grantMapField(v cbor.Value, key string) cbor.Value {
 }
 
 func parseGrant(v cbor.Value) grantRec {
+	// A PRESENT dimension is read through scope_readable; an ABSENT one (handlers,
+	// resources, operations are required by the grant type and have no default) is
+	// the empty readable scope, which covers nothing — unchanged.
 	sc := func(k string) scope {
-		f, _ := MapField(v, k)
+		f, ok := MapField(v, k)
+		if !ok {
+			return scope{}
+		}
 		return parseScope(f)
 	}
 	g := grantRec{handlers: sc("handlers"), resources: sc("resources"), operations: sc("operations"),
 		constraints: grantMapField(v, "constraints"), allowances: grantMapField(v, "allowances")}
-	if pv, ok := MapField(v, "peers"); ok {
+	// `peers` is OPTIONAL in the grant type, so a present null is absent (§1 —
+	// "SHOULD treat as equivalent to absent") and takes §3.6's default, exactly as
+	// grant_subset's `x or {}` reads constraints/allowances (P-1). Any other present
+	// non-map is unreadable and does NOT take the default.
+	if pv, ok := MapField(v, "peers"); ok && pv.Kind != cbor.KindNull {
 		ps := parseScope(pv)
 		g.peers = &ps
 	}
@@ -335,24 +356,34 @@ func isPeerID(seg string) bool {
 	return true
 }
 
-// nonCanonicalPeerSegment is validate_absolute_path's 0.8.3.21 arm (§5.4): an
-// absolute path whose first segment DECODES as a peer-id in a form §1.5 does not
-// admit names no peer, and the path is invalid — 400 invalid_path at every call
-// site. A first segment that does not decode at all keeps its existing disposition.
+// nonCanonicalPeerSegment is validate_absolute_path's 0.8.3.21 arm (§5.4) as the
+// post-0.8.3.23 proposal's P-3 narrows it: an absolute path whose first segment
+// DECODES (§7.4), whose key_type HAS A DECLARED canonical form (§1.5's table: 0x01–0x0A
+// and 0xFE), and whose hash_type is not that form, names no peer — 400 invalid_path at
+// every call site. A key_type with NO declared form (0x00, 0x0B–0xFD, …) is left to
+// is_peer_id: the universal address space addresses identities this peer cannot
+// verify (§1.4), and refusing them is an agility regression.
+//
+// BEFORE (0.8.3.21–.23, the literal guard): `!isCanonicalPeerID(seg)` — every decoding
+// segment outside ALLOCATED-and-canonical was refused, so the check set's foreign
+// fixture `1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z` (0x00/0x38), any 0x0B…
+// segment and the canonical 0xFE form answered 400 invalid_path. This predicate must
+// NOT call isCanonicalPeerID (the two questions differ; recipe Q-3).
 func nonCanonicalPeerSegment(path string) bool {
 	if !startsWith("/", path) {
 		return false
 	}
-	seg := firstSegment(path)
-	if _, err := entitycore.ParsePeerID(seg); err != nil {
+	id, err := entitycore.ParsePeerID(firstSegment(path))
+	if err != nil {
 		return false
 	}
-	return !isCanonicalPeerID(seg)
+	h, declared := entitycore.DeclaredHashType(id.KeyType)
+	return declared && id.HashType != h
 }
 
 // validAbsolutePath is §5.4's validate_absolute_path in full: absolute, a first
-// segment that is_peer_id, and (0.8.3.21) not a peer-id in a form §1.5 does not
-// admit. NEVER_MATCH fails it by construction ("never-match" is not a peer_id).
+// segment that is_peer_id, and (0.8.3.21, narrowed by P-3) not a second spelling of a
+// key_type whose canonical form §1.5 declares. NEVER_MATCH fails it by construction ("never-match" is not a peer_id).
 func validAbsolutePath(path string) bool {
 	if !startsWith("/", path) {
 		return false
@@ -463,6 +494,14 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 	resource, hasResource := exec.Field("resource")
 
 	for _, g := range grantsOfToken(token) {
+		// §3.6 rule 2 as the post-0.8.3.23 proposal widens it (P-1): "a grant whose
+		// scope in ANY dimension is unreadable satisfies no dispatch" — including the
+		// `resources` dimension of a request that carries no `resource`, which the
+		// pseudocode's matches_scope placement would never read (finding, recipe Q-1;
+		// we take the rule-2 prose, the fail-closed side).
+		if g.resources.illTyped {
+			continue
+		}
 		if !matchesScope(localPeer, operation, g.operations, kindID) {
 			continue
 		}

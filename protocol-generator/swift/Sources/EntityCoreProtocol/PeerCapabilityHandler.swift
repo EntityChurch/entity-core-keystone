@@ -154,9 +154,11 @@ extension Peer {
         guard let p = params(ctx.execute), let requested = p.arrayAt("grants") else {
             return try errorResponse(requestID: requestID, status: 400, code: "bad_request")
         }
-        // §3.6 rule 1 (0.8.3.21): a minted capability carries only peer-ids — a `peers`
-        // value that is neither `*` nor a peer-id is refused before the subset check.
-        if let r = Capability.mintPeersRefusal(requested) {
+        // §3.6 rule 1 (post-0.8.3.23 P-2): an unreadable requested grant is 400
+        // invalid_request, BEFORE the subset bound — 403 is reserved for real excess.
+        // Then (0.8.3.21) a minted capability carries only peer-ids — a `peers` value
+        // that decodes in a form §1.5 does not admit is 400 unsupported_key_type.
+        if let r = Capability.mintReadabilityRefusal(requested) ?? Capability.mintPeersRefusal(requested) {
             return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         guard let callerCap = ctx.callerCapability else {
@@ -243,13 +245,28 @@ extension Peer {
         let isFullHex = peerPattern.utf8.count == 66 && peerPattern.utf8.allSatisfy {
             ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66)
         }
-        guard peerPattern == "default" || isFullHex || Capability.isPeerID(peerPattern) else {
-            return try errorResponse(requestID: requestID, status: 400, code: "invalid_peer_pattern")
+        // §6.2's three forms, refused by name (post-0.8.3.23 proposal P-8, draft rev 1):
+        // the Base58 form IS a peer-id, so a value that DECODES (§7.4) and is not
+        // `is_canonical_peer_id` — the SHA-256 spelling of an Ed25519 key, go's `0x00`
+        // fixture — is 400 `unsupported_key_type` (§1.5's position list gains this one);
+        // anything that is none of the three forms — a partial prefix (`00abc*`), a `/`,
+        // the empty string, Base58 that does not decode — is 400 `invalid_request`.
+        // `invalid_peer_pattern` is defined in no spec and is never emitted. Until this
+        // sweep a decoding non-canonical value was STORED (200) — a policy that can never
+        // match, because lookup keys on the canonical remote id — and the rest answered
+        // `invalid_peer_pattern`.
+        if peerPattern != "default" && !isFullHex {
+            if let r = Capability.policyPeerPatternRefusal(peerPattern) {
+                return try errorResponse(requestID: requestID, status: r.status, code: r.code)
+            }
         }
         // §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored policy
         // carries only peer-ids — `*`, or the one form §1.5 admits. (A `grants` that is
         // present and not an array mints nothing to refuse here; it is not a peers value.)
-        if let g = p.arrayAt("grants"), let r = Capability.mintPeersRefusal(g) {
+        // Readability first (post-0.8.3.23 P-2): configure runs no subset bound, so before
+        // this an ill-typed grant was STORED as policy (200).
+        if let g = p.arrayAt("grants"),
+           let r = Capability.mintReadabilityRefusal(g) ?? Capability.mintPeersRefusal(g) {
             return try errorResponse(requestID: requestID, status: r.status, code: r.code)
         }
         let entity = Entity(type: "system/capability/policy-entry", data: p,

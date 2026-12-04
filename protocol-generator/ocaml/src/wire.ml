@@ -149,6 +149,9 @@ let pre_admission_refusal (e : exn) : int * string =
   (* §1.2 (0.8.3.8/.12): a format code in an address this peer does not support. *)
   | Model.Unsupported_hash_format _ -> (400, "unsupported_content_hash_format")
   | Cbor.Tag_rejected | Cbor.Non_canonical _ -> (400, "non_canonical_ecf")
+  (* P-7 (post-0.8.3.23 proposal rev 1, §4.10(d)): nested past [Cbor.max_nesting_depth].
+     Named, not left to the default arm, so a refactor of the default cannot move it. *)
+  | Cbor.Too_deep -> (400, "invalid_request")
   | _ -> (400, "invalid_request")
 
 (* [is_framing_refusal exn] reports whether a [read_frame] failure is a REFUSAL
@@ -171,7 +174,17 @@ let is_framing_refusal (e : exn) : bool =
    id is available"). Until R-x it looked through tags only, so a tag wrapping the
    whole frame or a non-minimal request_id answered uncorrelated. Returns [None]
    when the bytes do not decode at all; the caller then emits the UNCORRELATED
-   best-effort frame §4.11 prescribes, NOT silence. *)
+   best-effort frame §4.11 prescribes, NOT silence.
+
+   P-7: the salvage walk is a walk of the received bytes too, so it is BOUNDED -- it is
+   [Cbor.walk], and a frame nested past [Cbor.max_nesting_depth] raises [Too_deep]
+   here as well: the id is "recoverable without walking past the bound" only if the
+   walk reaches it, and a bounded walk that stops early recovers nothing, so such a
+   frame is answered uncorrelated. PLANT N2' (salvage walks unbounded) -> the Q-7
+   "bound+1 ... uncorrelated" row.
+
+   P-6: a request_id that is not valid UTF-8 is NOT recovered -- echoing it would put
+   invalid UTF-8 into our own response, which is then not ECF. *)
 let salvage_request_id (payload : string) : string option =
   match Cbor.decode_liberal payload with
   | exception _ -> None
@@ -181,7 +194,7 @@ let salvage_request_id (payload : string) : string option =
           match Model.map_get r "data" with
           | Some d -> (
               match Model.map_get d "request_id" with
-              | Some (Cbor.Text rid) -> Some rid
+              | Some (Cbor.Text rid) when String.is_valid_utf_8 rid -> Some rid
               | _ -> None)
           | None -> None)
       | None -> None)

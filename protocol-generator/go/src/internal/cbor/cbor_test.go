@@ -150,3 +150,68 @@ func TestFloatRoundTripShortest(t *testing.T) {
 		t.Fatalf("NaN: got %x want f97e00", got)
 	}
 }
+
+// TestMaxDepthBoundsEveryWalk — Q-7 (post-0.8.3.23 proposal P-7): MaxDepth binds
+// EVERY walk of received bytes, each on its own, so no walk's recursion depth is the
+// sender's choice: the well-formedness pass (Decode's first pass, and DecodeSalvage —
+// the request_id salvage walk, which runs on a frame Decode already refused) and the
+// strict pass (DecodeFirst). Arrays, maps and tags each count one level; a scalar
+// counts none. PLANT N2 (the salvage walk unbounded) and the strict-only removal.
+func TestMaxDepthBoundsEveryWalk(t *testing.T) {
+	// The declared value is P-7's recommended default, pinned literally: a bound off
+	// by a lot (PLANT N3) must not pass by moving the rows with it.
+	if MaxDepth != 64 {
+		t.Errorf("MaxDepth = %d, want the declared default 64", MaxDepth)
+	}
+	nest := func(head byte, n int, leaf ...byte) []byte {
+		return append(bytes.Repeat([]byte{head}, n), leaf...)
+	}
+	// a map nest: {"": {"": … 0}}
+	mapNest := func(n int) []byte {
+		var b []byte
+		for i := 0; i < n; i++ {
+			b = append(b, 0xa1, 0x60)
+		}
+		return append(b, 0x00)
+	}
+	walks := []struct {
+		name string
+		f    func([]byte) error
+	}{
+		{"Decode", func(b []byte) error { _, err := Decode(b); return err }},
+		{"DecodeSalvage", func(b []byte) error { _, err := DecodeSalvage(b); return err }},
+		{"DecodeFirst", func(b []byte) error { _, _, err := DecodeFirst(b); return err }},
+	}
+	for _, w := range walks {
+		for _, c := range []struct {
+			what string
+			b    []byte
+			deep bool
+		}{
+			{"arrays ×64", nest(0x81, MaxDepth, 0x00), false},
+			{"arrays ×65", nest(0x81, MaxDepth+1, 0x00), true},
+			{"maps ×64", mapNest(MaxDepth), false},
+			{"maps ×65", mapNest(MaxDepth + 1), true},
+			{"arrays ×20000", nest(0x81, 20000, 0x00), true},
+		} {
+			err := w.f(c.b)
+			if c.deep && !errors.Is(err, ErrTooDeep) {
+				t.Errorf("%s(%s): %v, want ErrTooDeep", w.name, c.what, err)
+			}
+			if !c.deep && err != nil {
+				t.Errorf("%s(%s): %v, want admitted", w.name, c.what, err)
+			}
+		}
+	}
+	// A tag head is a level (the two passes that read tags): 64 arrays + a tag.
+	for _, w := range walks[:2] {
+		if err := w.f(nest(0x81, MaxDepth, 0xc0, 0x00)); !errors.Is(err, ErrTooDeep) {
+			t.Errorf("%s(arrays ×64 + tag): %v, want ErrTooDeep", w.name, err)
+		}
+	}
+	// Decode's refusal is the framing class (400 invalid_request), never the
+	// non-canonical class: the bytes are well-formed, the responder declines to walk them.
+	if err := func() error { _, err := Decode(nest(0x81, MaxDepth+1, 0x00)); return err }(); errors.Is(err, ErrNonCanonical) {
+		t.Errorf("Decode(arrays ×65) is in the non-canonical class: %v", err)
+	}
+}

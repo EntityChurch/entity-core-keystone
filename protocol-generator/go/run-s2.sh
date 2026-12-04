@@ -51,7 +51,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #  128 = + two §5.5a constraint/allowance attenuation tests (grant_attenuation_test.go,
 #        2026-10-02): grant_subset's constraint-retention and allowance-containment
 #        loops and the non-map refusal, on chain verification and the request/delegate mint.
-FLOOR="${GO_TEST_FLOOR:-128}"
+#  143 = post-0.8.3.23 proposal rev 1 (SWEEP-RECIPE-0.8.3.23-to-proposal-post-23-rev1,
+#        2026-10-03): + six Q-7 received-depth tests (received_depth_test.go,
+#        cbor_test.go TestMaxDepthBoundsEveryWalk), + two Q-3 declared-form path-guard
+#        tests (path_guard_declared_test.go), + two Q-1/Q-2 mint-readability tests
+#        (mint_readability_test.go), + one Q-5 pre-establishment invalid_path test
+#        (preest_invalid_path_test.go), + two Q-6 well-formedness-line tests
+#        (wellformed_line_test.go), + one Q-8 policy peer_pattern test
+#        (policy_pattern_test.go), + one Q-4 initiator response-hello test
+#        (initiator_hello_test.go).
+FLOOR="${GO_TEST_FLOOR:-143}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

@@ -67,7 +67,8 @@ inductive PreAdmission where
   /-- §4.11's non-canonical row (§1.11, ECF §9.2; 0.8.2.27, every position 0.8.3.23):
   bytes that DECODE as CBOR and are not canonical ECF — a tag anywhere in the frame, a
   non-minimal head, an indefinite length, keys out of order, a duplicate key, a
-  non-shortest float. Was `tagRejected` and reached by a tag only; every other member
+  non-shortest float, `undefined` / an unassigned simple value, and (P-6, 2026-10-03)
+  invalid UTF-8 in a text string. Was `tagRejected` and reached by a tag only; every other member
   answered `invalid_request` until 2026-10-02. -/
   | nonCanonical
   /-- §1.8 / §5.2a resolution integrity — a hash claim that does not bind. -/

@@ -194,8 +194,10 @@ final class NonCanonicalECFTests: XCTestCase {
         // UNSURE members (the text names neither; go's classification, kept for the cohort).
         var bad = proto
         bad[bad.count - 1] = 0xff
-        add("invalid UTF-8 (unsure: does not decode)", "data (protocols[0])", "",
-            splice(try hello("rx-utf-d"), proto, bad), "invalid_request")
+        // Post-0.8.3.23 proposal P-6: invalid UTF-8 is a VALIDITY failure of well-formed
+        // CBOR → non_canonical_ecf, correlated (was invalid_request, go's call). WellFormednessLineTests.
+        add("invalid UTF-8 (P-6: well-formed, not ECF)", "data (protocols[0])", "rx-utf-d",
+            splice(try hello("rx-utf-d"), proto, bad), "non_canonical_ecf")
         add("undefined f7 (unsure: non-canonical)", "data (xint -> f7)", "rx-und-d",
             splice(try hello("rx-und-d"), xint, enc(.text("xint")) + [0xf7]), "non_canonical_ecf")
         add("simple(16) f0 (unsure: non-canonical)", "data (xint -> f0)", "rx-smp-d",
@@ -276,7 +278,7 @@ final class NonCanonicalECFTests: XCTestCase {
             ("reserved additional info 0x1c", [0x1c], false),
             ("lone break 0xff", [0xff], false),
             ("simple value < 32 in f8", [0xf8, 0x10], false),
-            ("invalid UTF-8", [0x61, 0xff], false),
+            ("invalid UTF-8 (P-6: well-formed, not ECF)", [0x61, 0xff], true),
             ("trailing bytes", [0x01, 0x01], false),
             ("indefinite text with a byte-string chunk", [0x7f, 0x41, 0x61, 0xff], false),
             ("indefinite uint 1f", [0x1f], false),

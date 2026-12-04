@@ -146,6 +146,9 @@ preAdmissionRefusal (Right e) = case e of
   TagRejected _ -> (400, "non_canonical_ecf")
   NonCanonicalEcf _ -> (400, "non_canonical_ecf")
   DuplicateKey _ -> (400, "non_canonical_ecf")
+  -- Proposal P-7 (post-0.8.3.23, §4.10(d) as drafted): nesting past the declared
+  -- bound is invalid_request — named here, not left to the default arm.
+  TooDeep _ -> (400, "invalid_request")
   -- Does not decode (Truncated, Malformed, TrailingBytes), or decodes into no
   -- Envelope: §4.11's framing arm.
   _ -> (400, "invalid_request")

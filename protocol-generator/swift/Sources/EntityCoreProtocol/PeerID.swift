@@ -59,6 +59,29 @@ public struct PeerID: Sendable, Equatable {
         }
     }
 
+    /// §1.5's canonical-form TABLE, whole — every code it DECLARES a form for: the
+    /// allocated ones and the Reserved `0x04`–`0x0A`, whose form is "fixed in advance for
+    /// reserved ones so that allocation needs no second decision", and the experimental
+    /// `0xFE`. `nil`: the table declares no form for this key_type (`0x00`, `0x0B`–`0xFD`,
+    /// `0xFF`, anything wider). A fact about the protocol version this peer implements,
+    /// NOT about which algorithms it can verify (post-0.8.3.23 proposal P-3, rev 1).
+    ///
+    /// Read by §5.4's path guard ONLY (`Capability.nonCanonicalPeerSegment`). It is a
+    /// different question from `canonicalHashType` (what this peer counts as a peer-id at
+    /// a `peer_id` field, a `peers` value, mint) and the two MUST stay separate functions:
+    /// the path guard asks whether a segment is a second spelling of a key whose form is
+    /// known, which is decidable for every declared code and for no other.
+    public static func declaredCanonicalHashType(_ keyType: UInt64) -> UInt64? {
+        switch keyType {
+        case 0x01, 0x04, 0x09, 0x0A: return 0x00                       // identity-multihash
+        case 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0xFE: return 0x01     // SHA-256 form
+        default: return nil
+        }
+    }
+
+    /// `has_declared_form(key_type)` (P-3): §1.5's canonical-form table lists it.
+    public static func hasDeclaredForm(_ keyType: UInt64) -> Bool { declaredCanonicalHashType(keyType) != nil }
+
     /// §5.2 `is_canonical_peer_id` (0.8.3.21): `s` decodes, its key_type is allocated,
     /// and its hash_type is that key_type's canonical one. One form per key_type (§1.5):
     /// a value that decodes in any other form — the SHA-256 form of an Ed25519 key — is

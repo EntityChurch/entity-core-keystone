@@ -69,9 +69,22 @@ public final class PeerClient: @unchecked Sendable {
             requestID: helloReqID, uri: "system/protocol/connect", operation: "hello", params: helloParams)
         let helloEnv = try Wire.encodeEnvelope(root: helloExec)
         let helloResp = try await connection.execute(helloEnv, requestID: helloReqID)
-        let helloResult = helloResp.root.data.mapValue("result")?.mapValue("data")
-        guard let nonce = helloResult?.bytesAt("nonce") else { throw SocketError.cannotConnect }
-        remotePeerID = helloResult?.textAt("peer_id") ?? ""
+        // §4.7 step 4, the INITIATOR's half (post-0.8.3.23 proposal P-4, draft rev 1): both
+        // legs of `hello` are `hello` entities and §3.8 binds each. A response hello that
+        // fails §3.8's declarations — `timestamp` absent is the driven case — means the
+        // handshake has FAILED: close, send no coded frame (it answers no request), and
+        // surface the failure to the caller of the dial. Until this sweep the initiator read
+        // `nonce` and `peer_id` and nothing else, so a responder omitting `timestamp` was
+        // authenticated against — two permissive peers agreeing on a defect (rust §1.1).
+        let helloResult = helloResp.root.data.mapValue("result") ?? .null
+        let defect = helloResp.root.data.uintAt("status") == 200
+            ? PeerClient.helloResponseDefect(helloResult) : "hello response status is not 200"
+        guard defect == nil, let helloData = helloResult.mapValue("data"),
+              let nonce = helloData.bytesAt("nonce") else {
+            await connection.close()
+            throw HandshakeError.helloResponseRejected(defect ?? "hello response carries no nonce")
+        }
+        remotePeerID = helloData.textAt("peer_id") ?? ""
 
         // Leg 2: authenticate. Build the authenticate entity, sign it, include the
         // peer + signature (§4.6).
@@ -125,4 +138,34 @@ public final class PeerClient: @unchecked Sendable {
     }
 
     public func close() async { await connection.close() }
+
+    /// §3.8's `system/protocol/connect/hello` declarations, asked of the RESPONSE leg (P-4):
+    /// the result is a `hello` entity whose data carries `peer_id` (text that decodes,
+    /// §7.4), `nonce` (bytes), `protocols` (a non-empty text array) and `timestamp`
+    /// (`primitive/uint` — REQUIRED, its value never judged), and whose optional lists
+    /// (`hash_formats`, `key_types`, `compression`, `encryption`) are absent or text
+    /// arrays. The same membership the responder's step 4 holds a request hello to.
+    /// `nil`: conforms; otherwise the first defect, named.
+    static func helloResponseDefect(_ result: CBORValue) -> String? {
+        guard result.textAt("type") == "system/protocol/connect/hello" else { return "result is not a hello entity" }
+        guard let d = result.mapValue("data"), case .map = d else { return "hello data is not a map" }
+        guard let pid = d.textAt("peer_id"), (try? PeerID.parse(pid)) != nil else { return "peer_id absent or does not decode" }
+        guard d.bytesAt("nonce") != nil else { return "nonce absent or not bytes" }
+        guard let protos = d.arrayAt("protocols"), !protos.isEmpty, protos.allSatisfy({ $0.textValue != nil }) else {
+            return "protocols absent, empty or not a text array"
+        }
+        guard d.uintAt("timestamp") != nil else { return "timestamp absent or not a uint" }
+        for k in ["hash_formats", "key_types", "compression", "encryption"] {
+            if let v = d.mapValue(k), !(v.arrayValue?.allSatisfy({ $0.textValue != nil }) ?? false) {
+                return "\(k) present and not a text array"
+            }
+        }
+        return nil
+    }
+}
+
+/// An initiator-side handshake failure (P-4): the dial is surfaced as failed and the
+/// connection is closed with no coded frame.
+public enum HandshakeError: Error, Equatable {
+    case helloResponseRejected(String)
 }

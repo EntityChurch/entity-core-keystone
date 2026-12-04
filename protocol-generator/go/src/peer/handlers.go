@@ -692,6 +692,9 @@ func reqGrants(params Entity) cbor.Value {
 // minted capability carries only peer-ids (0.8.3.21).
 func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte) outcome {
 	p := h.p
+	if refusal, refused := mintReadabilityRefusal(reqGrantsV); refused {
+		return refusal // P-2: before the subset bound
+	}
 	if refusal, refused := mintPeersRefusal(reqGrantsV); refused {
 		return refusal
 	}
@@ -800,13 +803,34 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(400, "unexpected_params", "configure: missing peer_pattern")
 	}
+	// §6.2's three forms, with the refusal codes the post-0.8.3.23 proposal's P-8
+	// names: `default`; the hex form; a Base58 peer-id — which §1.5's one-form rule
+	// reaches here too, so a Base58 value that DECODES and is not is_canonical_peer_id
+	// is 400 unsupported_key_type (it could never match: the seed lookup keys on the
+	// canonical remote id). Anything that is none of the three (a partial prefix, a
+	// `/`, the empty string, Base58 that does not decode) is 400 invalid_request.
+	// BEFORE (2026-10-03): the decoding non-canonical forms (Ed25519 SHA-256 form, go's
+	// 0x00-keyed fixture) were STORED 200, and the rest answered 400
+	// invalid_peer_pattern — a code no specification defines.
 	isHex := len(pp) == 66 && allHexLower(pp)
-	if pp != "default" && !isHex && !isPeerID(pp) {
-		return errOutcome(400, "invalid_peer_pattern", pp)
+	switch {
+	case pp == "default" || isHex:
+	case isBase58(pp):
+		if _, err := entitycore.ParsePeerID(pp); err != nil {
+			return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
+		}
+		if !isCanonicalPeerID(pp) {
+			return errOutcome(400, "unsupported_key_type", "configure: peer_pattern")
+		}
+	default:
+		return errOutcome(400, "invalid_request", "configure: peer_pattern is none of §6.2's forms")
 	}
 	// §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and stored
 	// policy carries only peer-ids — `*`, or the one form §1.5 admits.
 	if g, ok := params.Field("grants"); ok {
+		if refusal, refused := mintReadabilityRefusal(g); refused {
+			return refusal // P-2
+		}
 		if refusal, refused := mintPeersRefusal(g); refused {
 			return refusal
 		}
@@ -1153,6 +1177,19 @@ func contains(ss []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// isBase58 reports a non-empty string drawn only from the Base58 alphabet.
+func isBase58(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !inBase58Alphabet(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func allHexLower(s string) bool {

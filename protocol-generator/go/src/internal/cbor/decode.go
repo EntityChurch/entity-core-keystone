@@ -23,6 +23,9 @@ var (
 	ErrTrailing = errors.New("cbor: trailing bytes after item")
 	// ErrReserved signals a reserved/unsupported simple value.
 	ErrReserved = errors.New("cbor: reserved or unsupported simple value")
+	// ErrUndefined signals `undefined` (0xF7): well-formed CBOR, and not an ECF value
+	// (post-0.8.3.23 proposal P-6: "encoders MUST NOT emit it; decoders refuse it").
+	ErrUndefined = errors.New("cbor: undefined (0xf7) is not an ECF value")
 	// ErrNonCanonical is the CLASS, not a cause: bytes that DO decode as CBOR and
 	// are not canonical ECF (§1.11, §4.7, ENTITY-CBOR-ENCODING §9.2) — a tag, a
 	// non-minimal integer or length, an indefinite length, keys out of order, a
@@ -38,7 +41,28 @@ var (
 	errIllFormed = errors.New("cbor: not well-formed")
 	// errNotReencoded is the catch-all member found by re-encode-and-compare.
 	errNotReencoded = errors.New("cbor: bytes differ from their canonical re-encoding")
+	// ErrTooDeep signals a received item nested past MaxDepth (core §4.10(d), the
+	// post-0.8.3.23 proposal's P-7). The bytes may be perfectly well-formed; the
+	// responder declines to walk them. → 400 invalid_request, pre-admission.
+	ErrTooDeep = errors.New("cbor: nesting depth exceeds the received-depth bound")
 )
+
+// MaxDepth is THE declared bound on the nesting depth of a received item (core
+// §4.10(d) as proposed post-0.8.3.23, P-7: "a finite, declared bound … enforced at
+// or before EVERY walk of the received bytes"; ECF §10.2's 64). Each array, map and
+// tag HEAD is one level and the outermost item is depth 1; a scalar adds no level,
+// so `0x81`×64 `0x00` is depth 64 (admitted) and `0x81`×65 `0x00` is depth 65.
+//
+// It is declared ONCE, here, and every walk of received bytes counts against it:
+// the well-formedness pass (liberalItem — which is also DecodeSalvage, the request_id
+// salvage walk), the strict pass (decodeItem — also DecodeFirst). The re-encode
+// pass and every later reader walk a Value the two passes already bounded.
+//
+// BEFORE (2026-10-03 probe, unchanged peer): the 20 000-deep frame answered
+// 400 invalid_request and the peer survived — Go grows goroutine stacks — but a
+// 16 777 215-deep frame (16 MiB, under MaxFrame) blew liberalItem's 1 GB stack
+// limit: `fatal error: stack overflow`, the PROCESS died, pre-authentication.
+const MaxDepth = 64
 
 // nonCanonicalError carries the member that made a decodable frame non-canonical.
 type nonCanonicalError struct{ cause error }
@@ -52,16 +76,28 @@ func (e nonCanonicalError) Is(target error) bool { return target == ErrNonCanoni
 // the well-formedness pass (any well-formed CBOR, for Decode's partition and for
 // DecodeSalvage).
 type decoder struct {
-	b   []byte
-	pos int
+	b     []byte
+	pos   int
+	depth int // container heads open on the current path (MaxDepth bounds it)
+}
+
+// enter opens one nesting level (an array, map or tag head) and refuses the item
+// that would exceed MaxDepth BEFORE walking any of its content.
+func (d *decoder) enter() error {
+	d.depth++
+	if d.depth > MaxDepth {
+		return ErrTooDeep
+	}
+	return nil
 }
 
 // Decode parses exactly one canonical-ECF data item from b. It answers in two
 // classes, because §4.7 / §4.11 give them two codes and two remedies:
 //
-//   - bytes that do NOT decode as CBOR — truncated, a reserved additional-info
-//     value, a misplaced break, invalid UTF-8 in a text string, trailing bytes
-//     after the item — return their own error (→ 400 invalid_request);
+//   - bytes that are NOT WELL-FORMED (RFC 8949 §3) — truncated (including after a
+//     tag head), a reserved additional-info value 28–30, a two-byte simple value
+//     below 32, a misplaced break — or that nest past MaxDepth, or that leave
+//     trailing bytes after the item, return their own error (→ 400 invalid_request);
 //   - bytes that DO decode and are not canonical ECF return an error that
 //     errors.Is(err, ErrNonCanonical) (→ 400 non_canonical_ecf).
 //
@@ -172,6 +208,10 @@ func (d *decoder) decodeItem() (Value, error) {
 		}
 		return Value{Kind: KindText, Text: string(raw)}, nil
 	case mtArray:
+		if err := d.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { d.depth-- }()
 		n, err := d.readLen(ai)
 		if err != nil {
 			return Value{}, err
@@ -186,6 +226,10 @@ func (d *decoder) decodeItem() (Value, error) {
 		}
 		return Value{Kind: KindArray, Array: arr}, nil
 	case mtMap:
+		if err := d.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { d.depth-- }()
 		n, err := d.readLen(ai)
 		if err != nil {
 			return Value{}, err
@@ -312,8 +356,8 @@ func (d *decoder) decodeSimple(ai byte) (Value, error) {
 	case 22:
 		return Value{Kind: KindNull}, nil
 	case 23:
-		// undefined — SHOULD NOT appear in ECF (§3.5).
-		return Value{}, ErrReserved
+		// undefined — not an ECF value (P-6); well-formed, so non_canonical_ecf.
+		return Value{}, ErrUndefined
 	case 25:
 		raw, err := d.readN(2)
 		if err != nil {
@@ -387,13 +431,16 @@ func halfToFloat64(h uint16) float64 {
 // refuses is what does not decode: truncation, additional-info 28–30, a break
 // outside an indefinite item, an indefinite head on a major type that has none, a
 // chunk of the wrong type inside an indefinite string, a two-byte simple value
-// below 32, and invalid UTF-8 in a text string.
+// below 32.
 //
-// INVALID UTF-8 IS CLASSED AS "DOES NOT DECODE", deliberately: RFC 8949 §3.1 makes
-// a text string's content UTF-8 and §5.3.1 calls a decoder that accepts otherwise
-// invalid, and ENTITY-CBOR-ENCODING §9.2 lists "Validate UTF-8" as a decoder MUST
-// separate from item 1's canonical refusal. There is no canonical re-encoding to
-// send the caller to, so "re-encode" is not its remedy.
+// INVALID UTF-8 IS READ HERE (post-0.8.3.23 proposal P-6, recipe Q-6). The line
+// between the two codes is RFC 8949 §3 WELL-FORMEDNESS, and invalid UTF-8 in a text
+// string is a §5.3.1 VALIDITY failure of a well-formed item: its extent is fixed by
+// its head, so the walk continues past it, the request_id stays salvageable, and the
+// strict pass refuses it as a non-ECF member (→ 400 non_canonical_ecf, correlated).
+// Telling it from a malformed frame costs nothing — no second pass: utf8.Valid runs
+// on bytes the head has already delimited. BEFORE (0.8.3.23 sweep): this pass
+// refused it, so it answered 400 invalid_request, uncorrelated.
 func (d *decoder) liberalItem() (Value, error) {
 	if d.pos >= len(d.b) {
 		return Value{}, ErrTruncated
@@ -443,9 +490,6 @@ func (d *decoder) liberalItem() (Value, error) {
 				if err != nil {
 					return Value{}, err
 				}
-				if mt == mtText && !utf8.Valid(chunk) {
-					return Value{}, ErrInvalidUTF8
-				}
 				raw = append(raw, chunk...)
 			}
 		} else {
@@ -458,13 +502,14 @@ func (d *decoder) liberalItem() (Value, error) {
 			}
 		}
 		if mt == mtText {
-			if !utf8.Valid(raw) {
-				return Value{}, ErrInvalidUTF8
-			}
-			return Value{Kind: KindText, Text: string(raw)}, nil
+			return Value{Kind: KindText, Text: string(raw)}, nil // validity is the strict pass's
 		}
 		return Value{Kind: KindBytes, Bytes: append([]byte(nil), raw...)}, nil
 	case mtArray, mtMap:
+		if err := d.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { d.depth-- }()
 		var n uint64
 		indef := ai == 31
 		if !indef {
@@ -507,6 +552,10 @@ func (d *decoder) liberalItem() (Value, error) {
 		if ai == 31 {
 			return Value{}, errIllFormed
 		}
+		if err := d.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { d.depth-- }()
 		tagNum, err := d.liberalArg(ai)
 		if err != nil {
 			return Value{}, err

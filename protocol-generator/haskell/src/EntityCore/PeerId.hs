@@ -25,6 +25,8 @@ module EntityCore.PeerId
   , canonicalHashType
   , allocatedKeyType
   , isCanonicalPeerId
+  , declaredCanonicalHashType
+  , hasDeclaredForm
   ) where
 
 import Crypto.Hash (Digest, SHA256, hash)
@@ -79,6 +81,34 @@ isCanonicalPeerId :: BS.ByteString -> Bool
 isCanonicalPeerId p = case parsePeerId p of
   Right (PeerIdParts kt ht _) -> allocatedKeyType kt && ht == canonicalHashType kt
   Left _ -> False
+
+-- | §1.5's CANONICAL-FORM TABLE, read whole (post-0.8.3.23 proposal P-3): the
+-- declared canonical @hash_type@ of every code the table lists — allocated AND
+-- reserved, whose form is "fixed in advance so that allocation needs no second
+-- decision" — and 'Nothing' for a code it does not list (@0x00@, @0x0B@–@0xFD@,
+-- @0xFF@ and beyond). This is NOT 'allocatedKeyType': knowing a code's form is a
+-- fact about the protocol version this peer implements, not about which algorithms
+-- it can sign or verify. Read only by @validate_absolute_path@'s guard
+-- ('EntityCore.Capability.nonCanonicalPeerSegment'); 'isCanonicalPeerId' keeps the
+-- allocated cut.
+declaredCanonicalHashType :: Integer -> Maybe Integer
+declaredCanonicalHashType kt = case kt of
+  0x01 -> Just 0x00 -- Ed25519, identity-multihash
+  0x02 -> Just 0x01 -- Ed448
+  0x03 -> Just 0x01 -- ML-DSA-65
+  0x04 -> Just 0x00 -- SLH-DSA-SHA2-128s (Reserved), identity-multihash
+  0x05 -> Just 0x01 -- ML-DSA-44 (Reserved)
+  0x06 -> Just 0x01 -- ML-DSA-87 (Reserved)
+  0x07 -> Just 0x01 -- FALCON-512 (Reserved)
+  0x08 -> Just 0x01 -- SLH-DSA-SHA2-192s (Reserved)
+  0x09 -> Just 0x00 -- secp256k1 (Reserved), identity-multihash
+  0x0A -> Just 0x00 -- P-256 (Reserved), identity-multihash
+  0xFE -> Just 0x01 -- experimental-test
+  _ -> Nothing
+
+-- | P-3's @has_declared_form(key_type)@: the code is in §1.5's canonical-form table.
+hasDeclaredForm :: Integer -> Bool
+hasDeclaredForm = maybe False (const True) . declaredCanonicalHashType
 
 -- | The canonical @hash_type@ for a @key_type@ (§1.5): Ed25519 → 0x00
 -- identity-multihash; everything else → 0x01 SHA-256-form.

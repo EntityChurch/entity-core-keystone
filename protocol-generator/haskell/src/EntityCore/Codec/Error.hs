@@ -28,9 +28,10 @@ data CodecError
     Truncated !String
   | -- | Bytes that are not WELL-FORMED CBOR at all (RFC 8949 §3, Appendix C): a
     -- reserved additional-info value, a misplaced break, an indefinite head on a
-    -- type that has none, a wrong-type chunk, a two-byte simple value below 32,
-    -- invalid UTF-8 in a text string. "Does not decode" — 400 invalid_request,
-    -- never the non-canonical class (§4.7, §4.11; R-x, 0.8.3.23 sweep).
+    -- type that has none, a wrong-type chunk, a two-byte simple value below 32.
+    -- "Does not decode" — 400 invalid_request, never the non-canonical class (§4.7,
+    -- §4.11; R-x, 0.8.3.23 sweep). Invalid UTF-8 in a text string LEFT this class
+    -- with the post-0.8.3.23 proposal's P-6: it is well-formed, so non_canonical_ecf.
     Malformed !String
   | -- | A CBOR major-type-6 (tag) item was found in a @data@ region (N2).
     TagRejected !String
@@ -48,6 +49,11 @@ data CodecError
     HashMismatch !String
   | -- | Two equal keys in a map (canonical maps forbid duplicates).
     DuplicateKey !String
+  | -- | The received frame nests deeper than the declared bound
+    -- ('EntityCore.Codec.CBOR.maxReceivedDepth'). Proposal P-7 (post-0.8.3.23):
+    -- well-formed, but the responder cannot act on it — @400 invalid_request@, a
+    -- pre-admission refusal (§4.11). NOT a member of the non-canonical class.
+    TooDeep !String
   | -- | Trailing bytes after a complete top-level item.
     TrailingBytes !String
   | -- | A reserved / unrecognised CBOR additional-information value, or an

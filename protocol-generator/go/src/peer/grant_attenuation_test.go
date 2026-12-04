@@ -91,30 +91,31 @@ func TestGrantSubsetConstraintsAllowances(t *testing.T) {
 		what          string
 		parent, child side
 		want          bool
+		childNonMap   bool
 	}
 	rows := []row{
 		// Escalations.
-		{"child drops a parent constraint", side{c: kv(a1)}, side{}, false},
-		{"child drops one of two parent constraints", side{c: kv(a1, d1)}, side{c: kv(a1)}, false},
-		{"child changes a constraint value", side{c: kv(a1)}, side{c: kv(a2)}, false},
-		{"child adds an allowance", side{}, side{a: kv(b1)}, false},
-		{"child adds an allowance beyond the parent's", side{a: kv(b1)}, side{a: kv(b1, d1)}, false},
-		{"child changes an allowance value", side{a: kv(b1)}, side{a: kv(b2)}, false},
+		{"child drops a parent constraint", side{c: kv(a1)}, side{}, false, false},
+		{"child drops one of two parent constraints", side{c: kv(a1, d1)}, side{c: kv(a1)}, false, false},
+		{"child changes a constraint value", side{c: kv(a1)}, side{c: kv(a2)}, false, false},
+		{"child adds an allowance", side{}, side{a: kv(b1)}, false, false},
+		{"child adds an allowance beyond the parent's", side{a: kv(b1)}, side{a: kv(b1, d1)}, false, false},
+		{"child changes an allowance value", side{a: kv(b1)}, side{a: kv(b2)}, false, false},
 		// Antecedents.
-		{"child carries the parent's constraints byte-equal", side{c: kv(a1)}, side{c: kv(a1)}, true},
-		{"child adds a constraint (narrows)", side{c: kv(a1)}, side{c: kv(a1, d1)}, true},
-		{"child carries a subset of the parent's allowances", side{a: kv(b1, d1)}, side{a: kv(b1)}, true},
-		{"child drops every allowance", side{a: kv(b1)}, side{}, true},
-		{"none on either side", side{}, side{}, true},
-		{"empty maps on both sides", side{c: kv(), a: kv()}, side{c: kv(), a: kv()}, true},
-		{"null on both sides reads as absent", side{c: vp(cbor.Null()), a: vp(cbor.Null())}, side{c: vp(cbor.Null()), a: vp(cbor.Null())}, true},
+		{"child carries the parent's constraints byte-equal", side{c: kv(a1)}, side{c: kv(a1)}, true, false},
+		{"child adds a constraint (narrows)", side{c: kv(a1)}, side{c: kv(a1, d1)}, true, false},
+		{"child carries a subset of the parent's allowances", side{a: kv(b1, d1)}, side{a: kv(b1)}, true, false},
+		{"child drops every allowance", side{a: kv(b1)}, side{}, true, false},
+		{"none on either side", side{}, side{}, true, false},
+		{"empty maps on both sides", side{c: kv(), a: kv()}, side{c: kv(), a: kv()}, true, false},
+		{"null on both sides reads as absent", side{c: vp(cbor.Null()), a: vp(cbor.Null())}, side{c: vp(cbor.Null()), a: vp(cbor.Null())}, true, false},
 	}
 	for _, nm := range notMaps {
 		rows = append(rows,
-			row{"non-map parent constraints (" + nm.what + ")", side{c: vp(nm.v)}, side{}, false},
-			row{"non-map child constraints (" + nm.what + ")", side{}, side{c: vp(nm.v)}, false},
-			row{"non-map parent allowances (" + nm.what + ")", side{a: vp(nm.v)}, side{}, false},
-			row{"non-map child allowances (" + nm.what + ")", side{}, side{a: vp(nm.v)}, false},
+			row{"non-map parent constraints (" + nm.what + ")", side{c: vp(nm.v)}, side{}, false, false},
+			row{"non-map child constraints (" + nm.what + ")", side{}, side{c: vp(nm.v)}, false, true},
+			row{"non-map parent allowances (" + nm.what + ")", side{a: vp(nm.v)}, side{}, false, false},
+			row{"non-map child allowances (" + nm.what + ")", side{}, side{a: vp(nm.v)}, false, true},
 		)
 	}
 	for _, r := range rows {
@@ -130,7 +131,11 @@ func TestGrantSubsetConstraintsAllowances(t *testing.T) {
 		switch {
 		case r.want && s != 200:
 			t.Errorf("%s: mint %d %q, want 200", r.what, s, code)
-		case !r.want && (s != 403 || code != "scope_exceeds_authority"):
+		case !r.want && r.childNonMap && (s != 400 || code != "invalid_request"):
+			// post-0.8.3.23 P-2 (recipe Q-2): an unreadable REQUESTED grant is
+			// malformed, refused before the subset bound.
+			t.Errorf("%s: mint %d %q, want 400 invalid_request", r.what, s, code)
+		case !r.want && !r.childNonMap && (s != 403 || code != "scope_exceeds_authority"):
 			t.Errorf("%s: mint %d %q, want 403 scope_exceeds_authority", r.what, s, code)
 		}
 	}

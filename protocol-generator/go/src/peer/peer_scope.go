@@ -56,6 +56,43 @@ func peersMatch(localPeer, targetPeer string, s scope) bool {
 	return matchesScope(localPeer, targetPeer, s, kindID)
 }
 
+// mintReadabilityRefusal is §3.6 rule 1 at mint as the post-0.8.3.23 proposal's P-2
+// states it: `configure`, `request` and `delegate` refuse a requested grant any of
+// whose dimensions is unreadable (§5.2 scope_readable — parseScope's illTyped), or
+// whose `constraints`/`allowances` is present, not null and not a map: 400
+// invalid_request. It runs BEFORE the subset bound, so 403 scope_exceeds_authority
+// is only real excess (§4.7's remedy rule: the caller's fix is a well-typed grant,
+// not more authority). A `peers` element that is not "*" and not a peer-id is
+// mintPeersRefusal's (invalid_request, or unsupported_key_type when it decodes).
+//
+// BEFORE (2026-10-03, driven): an ill-typed `operations`/`handlers`/`resources`,
+// or a non-map `constraints`/`allowances`, answered 403 scope_exceeds_authority at
+// request/delegate (it failed the subset bound) and was STORED 200 at configure; a
+// non-map `peers` minted 200 everywhere.
+func mintReadabilityRefusal(grants cbor.Value) (outcome, bool) {
+	bad := func(why string) (outcome, bool) { return errOutcome(400, "invalid_request", why), true }
+	for _, g := range asList(grants) {
+		if g.Kind != cbor.KindMap {
+			return bad("grant is not a map")
+		}
+		for _, dim := range []string{"handlers", "resources", "operations", "peers"} {
+			f, ok := MapField(g, dim)
+			if !ok || (dim == "peers" && f.Kind == cbor.KindNull) {
+				continue // absent (an optional null is absent, §1)
+			}
+			if parseScope(f).illTyped {
+				return bad(dim + ": unreadable scope")
+			}
+		}
+		for _, k := range []string{"constraints", "allowances"} {
+			if f, ok := MapField(g, k); ok && f.Kind != cbor.KindNull && f.Kind != cbor.KindMap {
+				return bad(k + ": not a map")
+			}
+		}
+	}
+	return outcome{}, false
+}
+
 // mintPeersRefusal is §3.6 rule 1 at mint (`configure`, `request`, `delegate`): a
 // `peers` value that is neither `*` nor a peer-id is refused — 400 invalid_request
 // when it does not decode as a peer-id (or is not a text string at all), 400

@@ -7,7 +7,9 @@
 //
 // Each case maps to a protocol-status code at the module boundary (peer layer):
 //   .nonCanonicalECF / .tagRejected / .duplicateKey (decodes, not canonical) → 400 non_canonical_ecf
-//   .truncated / .malformed / .invalidUTF8 / .trailingBytes (does not decode) → 400 invalid_request
+//   .truncated / .malformed / .trailingBytes (not well-formed)                → 400 invalid_request
+//   .invalidUTF8 is a validity failure of WELL-FORMED CBOR: `CBOR.decode` rewraps it as
+//   .nonCanonicalECF (post-0.8.3.23 proposal P-6); thrown bare it would map to invalid_request
 //   .unsupportedHashFormat                                              → 400 unsupported_content_hash_format
 //   .unsupportedKeyType                                                 → 400 unsupported_key_type
 // (status mapping lives in the peer layer at S3; the codec only names the condition.)

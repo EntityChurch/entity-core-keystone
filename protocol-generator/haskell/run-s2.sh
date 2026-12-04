@@ -68,7 +68,14 @@ run() {
 #         + 4 child-ill-typed per dimension, 1 array-exclude antecedent, 2 mint).
 #   399 = + the ten §5.5a constraint/allowance attenuation examples
 #         (ConstraintAttenuationSpec: 5 row groups × {chain walk, mint bound}).
-FLOOR="${HS_TEST_FLOOR:-399}"
+#   462 = 2026-10-03, the post-0.8.3.23 proposal rev 1 (SWEEP-RECIPE-0.8.3.23-to-
+#         proposal-post-23-rev1), Q-7 Q-3 Q-2 Q-5 Q-6 Q-8 (Q-4 not built: no
+#         initiator), net +63: DepthBoundSpec 5 (Q-7), DeclaredFormSpec 19 (Q-3),
+#         MintReadableSpec 4 (Q-2 + the P-1 re-confirmation), PreEstPathSpec 9 (Q-5),
+#         WellFormedSpec 24 (Q-6), PolicyPatternSpec 2 (Q-8); amended in place:
+#         IllTypedScopeSpec R1 (P-5), AttenuationTypedSpec + ConstraintAttenuationSpec
+#         mint rows (P-2), NonCanonicalSpec invalid-UTF-8 rows (P-6).
+FLOOR="${HS_TEST_FLOOR:-462}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

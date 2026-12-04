@@ -839,12 +839,59 @@ let mint_peers_refusal (grants : Cbor.t list) : outcome option =
       | Some sc -> ( match side sc "include" with Some o -> Some o | None -> side sc "exclude"))
     grants
 
+(* [mint_readability_refusal grants] is §3.6 rule 1 as the post-0.8.3.23 proposal rev
+   1 (P-2) widens it: `configure`, `request` and `delegate` refuse a requested grant
+   any of whose dimensions is unreadable (§5.2 scope_readable -- not a map, include
+   not an array, exclude present/non-null/non-array, a non-text element, a `peers`
+   element neither "*" nor a DECODING peer-id), or whose `constraints` / `allowances`
+   is present, not null and not a map: 400 invalid_request, BEFORE the subset bound,
+   so 403 scope_exceeds_authority is only ever real excess. A `peers` element that
+   decodes in a form §1.5 does not admit passes here and is [mint_peers_refusal]'s
+   400 unsupported_key_type. A grant entry that is not a map at all is unreadable in
+   every dimension and refused the same way (the text names dimensions only; see the
+   recipe's ocaml SITES).
+   UNTIL P-2 an ill-typed operations / handlers / resources or a non-map constraints
+   answered 403 scope_exceeds_authority (it failed the subset bound), and a `peers`
+   that was not a map MINTED 200 (it satisfied nothing afterwards).
+   PLANTS: M1 run it after the subset bound; M2 skip one dimension; M3 read a null
+   constraints as ill-typed. *)
+let mint_readability_refusal (grants : Cbor.t list) : outcome option =
+  let decodes v = match Peer_id.parse v with exception _ -> false | _ -> true in
+  let dims = [ ("handlers", false); ("operations", false); ("resources", false); ("peers", true) ] in
+  List.find_map
+    (fun g ->
+      match g with
+      | Cbor.Map _ -> (
+          let bad_dim =
+            List.find_opt
+              (fun (d, is_peers) ->
+                match Model.map_get g d with
+                | None -> false
+                | Some sc ->
+                    not (if is_peers then Capability.scope_readable ~peer_value_ok:decodes sc else Capability.scope_readable sc))
+              dims
+          in
+          match bad_dim with
+          | Some (d, _) -> Some (err 400 "invalid_request" ~message:("grant." ^ d ^ ": unreadable scope"))
+          | None ->
+              List.find_map
+                (fun k ->
+                  match Model.map_get g k with
+                  | None | Some Cbor.Null | Some (Cbor.Map _) -> None
+                  | Some _ -> Some (err 400 "invalid_request" ~message:("grant." ^ k ^ ": not a map")))
+                [ "constraints"; "allowances" ])
+      | _ -> Some (err 400 "invalid_request" ~message:"grant: not a map"))
+    grants
+
 (* mint a token for [grantee_hash], bounded as a subset of the caller's
    authenticated cap (§6.2 subset-validation), returning the grant result. It is the
    one mint path of `request` and `delegate`, so §3.6 rule 1's `peers` refusal sits
    here, BEFORE the subset check: a minted capability carries only peer-ids. *)
 let mint_bounded (t : t) ~(caller_cap : Model.entity option) ~(req_grants : Cbor.t list)
     ?(req_ttl_ms : int64 option) ~(grantee_hash : string) ?parent () : outcome =
+  match mint_readability_refusal req_grants with
+  | Some refusal -> refusal
+  | None ->
   match mint_peers_refusal req_grants with
   | Some refusal -> refusal
   | None ->
@@ -939,6 +986,19 @@ let capability_handler (t : t) (exec : Model.entity) ~(caller_cap : Model.entity
           Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/revocations/" ^ Model.hex token_h) marker;
           ok Wire.empty_params)
   | "configure" -> (
+      let configure_entry pp =
+        match params with
+        (* §3.6 rule 1 (0.8.3.21; P-2 of the post-0.8.3.23 proposal): the entry's grants
+           are stored policy -- readable in every dimension, and carrying only peer-ids. *)
+        | Some p when mint_readability_refusal (req_grants_of (Some p)) <> None ->
+            Option.get (mint_readability_refusal (req_grants_of (Some p)))
+        | Some p when mint_peers_refusal (req_grants_of (Some p)) <> None ->
+            Option.get (mint_peers_refusal (req_grants_of (Some p)))
+        | Some p ->
+            Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp) p;
+            ok Wire.empty_params
+        | None -> err 400 "unexpected_params"
+      in
       (* peer_pattern MUST be either a full hex hash (66 hex chars incl. format
          byte) or the literal "default"; partial prefixes are rejected (§6.2/F8). *)
       match Option.bind params (fun p -> Model.text_field p "peer_pattern") with
@@ -946,23 +1006,24 @@ let capability_handler (t : t) (exec : Model.entity) ~(caller_cap : Model.entity
       | Some pp ->
           let is_hex = String.length pp = 66 && String.for_all (fun c ->
             (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) pp in
-          (* A full Base58 peer_id is accepted as the pattern; partial prefixes are
-             rejected. UNSURE, left as the go vanguard left it: a SHA-256-form
-             string still passes here -- it is not a `peers` value and §1.5 names no
-             code for it -- and it can no longer match anything, because the seed
-             lookup keys on the presented remote id, which is canonical. *)
-          if not (String.equal pp "default" || is_hex || Capability.is_peer_id pp) then
-            err 400 "invalid_peer_pattern" ~message:pp
-          else (
-            match params with
-            (* §3.6 rule 1 (0.8.3.21): the entry's grants are stored policy, and
-               stored policy carries only peer-ids. *)
-            | Some p when mint_peers_refusal (req_grants_of (Some p)) <> None ->
-                Option.get (mint_peers_refusal (req_grants_of (Some p)))
-            | Some p ->
-                Store.bind t.store ~path:("/" ^ t.local_peer ^ "/system/capability/policy/" ^ pp) p;
-                ok Wire.empty_params
-            | None -> err 400 "unexpected_params"))
+          (* §6.2's three forms, and nothing else (post-0.8.3.23 proposal rev 1, P-8):
+             `default`, the hex form, or a Base58 PEER-ID. The Base58 form is a peer-id
+             position (§1.5's "refuse one wherever a peer-id is presented"): a value
+             that is peer-id-shaped (§5.4 is_peer_id: Base58, >= 46) and decodes
+             (§7.4) but is not is_canonical_peer_id -> 400 unsupported_key_type; any
+             value that is none of the three forms -- a partial prefix, a `/`, the
+             empty string, Base58 that does not decode -> 400 invalid_request.
+             UNTIL P-8 a SHA-256-form string was ACCEPTED (a policy entry that could
+             never match, because the lookup keys on the canonical remote id) and a
+             non-form answered `invalid_peer_pattern`, a code defined in no spec.
+             PLANTS: P8a accept a decoding non-canonical form; P8b the old code. *)
+          let shaped = Capability.is_peer_id pp in
+          let decodes = match Peer_id.parse pp with exception _ -> false | _ -> true in
+          if String.equal pp "default" || is_hex || (shaped && Capability.is_canonical_peer_id pp) then
+            configure_entry pp
+          else if shaped && decodes then
+            err 400 "unsupported_key_type" ~message:("peer_pattern: " ^ pp)
+          else err 400 "invalid_request" ~message:("peer_pattern is none of section 6.2's three forms: " ^ pp))
   | other -> err 501 "unsupported_operation" ~message:("capability: " ^ other)
 
 (* ── handlers handler (§6.2 / §6.13(a)) — register/unregister ──────────────── *)
@@ -1505,7 +1566,21 @@ let dispatch (t : t) (conn : conn) (env : Model.envelope) : Model.envelope optio
            that validates (a malformed path is not a foreign namespace). PLANT R1 (the
            refusal moved back above verify_request) -> the "R1 unauthenticated" rows. *)
         let path_valid = Capability.validate_absolute_path addr_path in
-        if path_valid && not (String.equal (Capability.extract_peer ~local_peer:t.local_peer addr_path) t.local_peer) then
+        (* P-5 (post-0.8.3.23 proposal rev 1; operator-accepted 2026-10-03): ADDRESS
+           BEFORE AUTHENTICATION COVERS AN INVALID PATH. On a connection that is NOT
+           established, a path failing validate_absolute_path is 400 invalid_path,
+           evaluated before authentication and before the foreign-namespace row --
+           §4.7's own argument: a 401 names a remedy (authenticate, retry) that cannot
+           succeed at any authentication state for this address. On an ESTABLISHED
+           connection nothing moves: verify_request first (a 401 there is about this
+           frame's signature, which a retry can fix), then the invalid_path arm below.
+           This replaces the cohort-reconciliation order (R1, 2026-10-02), under which
+           an unauthenticated invalid path answered 401.
+           PLANTS: P5a the pre-establishment arm below the verdict (row 1 -> 401); P5b
+           the arm applied established too (the bad-signature row -> 400). *)
+        if (not conn.established) && not path_valid then
+          err 400 "invalid_path" ~message:"dispatch path fails validate_absolute_path (pre-establishment)"
+        else if path_valid && not (String.equal (Capability.extract_peer ~local_peer:t.local_peer addr_path) t.local_peer) then
           err 400 "invalid_request" ~message:"not local peer"
         else
         match Capability.verify_request ~local_peer:t.local_peer ~store:t.store env with

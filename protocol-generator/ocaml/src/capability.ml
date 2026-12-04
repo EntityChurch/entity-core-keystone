@@ -54,6 +54,9 @@ let parse_peers_scope (c : Cbor.t) : scope =
     match Model.map_get c key with
     | None -> []
     | Some (Cbor.Array l) -> List.map (function Cbor.Text s -> s | _ -> unreadable_peer) l
+    (* P-1: a present `null` exclude is absent. (A null include never gets here:
+       [grant_well_formed] has already dropped the grant.) *)
+    | Some Cbor.Null -> []
     | Some _ -> [ unreadable_peer ]
   in
   { incl = side "include"; excl = side "exclude" }
@@ -79,21 +82,45 @@ let parse_grant (c : Cbor.t) : grant =
    check_path_permission) and the attenuation/mint subset checks go through -- dropping
    a grant only ever narrows what a token confers. A signed grant is not repaired.
    PLANT WF (return [List.map parse_grant l] unfiltered) -> the "R2 ..." rows. *)
-let grant_well_formed (c : Cbor.t) : bool =
-  let side_ok sc key =
-    match Model.map_get sc key with
-    | None -> true
-    | Some (Cbor.Array l) -> List.for_all (function Cbor.Text _ -> true | _ -> false) l
-    | Some _ -> false
+(* [scope_readable ~peer_value_ok sc] is the post-0.8.3.23 proposal's (rev 1, P-1)
+   dimension-general §5.2 predicate, as written:
+     not a map                                   -> unreadable
+     `include` not an array (absent included)    -> unreadable
+     `exclude` present, not null, not an array   -> unreadable
+     an include/exclude element not a text string -> unreadable
+     [peer_value_ok] false for a `peers` element other than "*" -> unreadable
+   [peer_value_ok] is [fun _ -> true] for handlers / operations / resources. At
+   dispatch the `peers` elements' canonicity is [peers_scope_readable]'s step (below,
+   unchanged); at MINT (P-2) the caller passes "decodes as a peer-id", because a
+   value that decodes in a form §1.5 does not admit is 400 unsupported_key_type there,
+   not invalid_request.
+
+   TWO READINGS MOVED WITH IT (P-1 re-confirmation, 2026-10-03): an `exclude: null`
+   was UNREADABLE here (fail-closed over-refusal; the proposal reads it as absent), and
+   a scope map with NO `include` was READABLE as an empty include (it granted nothing
+   at dispatch, but passed scope_subset as a child). Both now follow the text. *)
+let scope_readable ?(peer_value_ok : (string -> bool) option) (sc : Cbor.t) : bool =
+  let elems_ok l =
+    List.for_all
+      (function
+        | Cbor.Text p -> ( match peer_value_ok with None -> true | Some ok -> String.equal p "*" || ok p)
+        | _ -> false)
+      l
   in
+  match sc with
+  | Cbor.Map _ ->
+      (match Model.map_get sc "include" with Some (Cbor.Array l) -> elems_ok l | _ -> false)
+      && (match Model.map_get sc "exclude" with
+          | None | Some Cbor.Null -> true
+          | Some (Cbor.Array l) -> elems_ok l
+          | Some _ -> false)
+  | _ -> false
+
+let grant_well_formed (c : Cbor.t) : bool =
   match c with
   | Cbor.Map _ ->
       List.for_all
-        (fun dim ->
-          match Model.map_get c dim with
-          | None -> true
-          | Some (Cbor.Map _ as sc) -> side_ok sc "include" && side_ok sc "exclude"
-          | Some _ -> false)
+        (fun dim -> match Model.map_get c dim with None -> true | Some sc -> scope_readable sc)
         [ "handlers"; "operations"; "resources"; "peers" ]
   | _ -> false
 
@@ -378,17 +405,30 @@ let peers_match ~local_peer (target_peer : string) (s : scope) : bool =
   && is_canonical_peer_id target_peer
   && matches_scope ~local_peer ~kind:Id_scope target_peer s
 
-(* §5.4 validate_absolute_path's 0.8.3.21 arm: an absolute path whose first segment
-   DECODES as a peer-id in a form §1.5 does not admit names no peer -- "400
-   invalid_path" at every call site. A first segment that does not decode at all is
-   the [is_peer_id] arm's question, not this one's. *)
+(* §5.4 validate_absolute_path's 0.8.3.21 arm, NARROWED by the post-0.8.3.23 proposal
+   rev 1 (P-3): an absolute path whose first segment DECODES (§7.4) as (kt, ht, _)
+   names no peer -- "400 invalid_path" at every call site -- only when kt HAS A
+   DECLARED canonical form (§1.5's canonical-form table: 0x01-0x0A and 0xFE, Reserved
+   included) and ht is not that form. A key_type with no declared form (0x00,
+   0x0B-0xFD, ...) is left to [is_peer_id]: the universal address space addresses
+   identities this peer cannot verify (§1.4), and §1.5's agility path requires it.
+
+   UNTIL P-3 this was the LITERAL guard -- [not (is_canonical_peer_id seg)] -- which
+   refused every path rooted at a key_type this peer does not allocate, go's fixture
+   1HtVq...oooo2z (0x00/0x38) included. It deliberately does NOT call
+   [is_canonical_peer_id]: that predicate's "allocated" excludes Reserved codes and
+   0xFE and stays as it is (the refusal arm at a peer_id field, a `peers` value, mint).
+   PLANTS: Q3a the literal guard back; Q3b no guard; Q3c declared = allocated only. *)
 let non_canonical_peer_segment (path : string) : bool =
   starts_with ~prefix:"/" path
   &&
   let seg = first_segment path in
   match Peer_id.parse seg with
   | exception _ -> false
-  | _ -> not (is_canonical_peer_id seg)
+  | { Peer_id.key_type; hash_type; _ } -> (
+      match Peer_id.declared_hash_type key_type with
+      | Some declared -> hash_type <> declared
+      | None -> false)
 
 (* §5.4 validate_absolute_path, whole: absolute, a peer-id-shaped first segment, and
    not a non-canonical spelling of one. NEVER_MATCH fails by construction. *)

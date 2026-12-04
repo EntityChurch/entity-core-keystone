@@ -83,6 +83,27 @@ func CanonicalHashType(keyType uint64) (uint64, bool) {
 	return 0, false
 }
 
+// DeclaredHashType is §1.5's canonical-form table AS DECLARED — has_declared_form
+// and canonical_hash_type of the post-0.8.3.23 proposal's P-3 — for every code the
+// table of the implemented protocol version (0.8.3.23) lists: 0x01–0x0A and 0xFE,
+// Reserved codes included, because their form is "fixed in advance … so that
+// allocation needs no second decision". ok == false: no declared form.
+//
+// It is NOT CanonicalHashType. That one answers "is this a peer-id this peer
+// recognizes" (allocated = 0x01/0x02/0x03; is_canonical_peer_id). This one answers
+// "is this a second spelling of a key whose spelling is known" — the only question
+// §5.4's path guard may ask, since a path is an address, not an authentication, and
+// an older peer must still address a future algorithm's namespace (§1.4, §1.5).
+func DeclaredHashType(keyType uint64) (uint64, bool) {
+	switch keyType {
+	case 0x01, 0x04, 0x09, 0x0A: // Ed25519, SLH-DSA-SHA2-128s, secp256k1, P-256
+		return HashTypeIdentity, true
+	case 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0xFE: // Ed448, ML-DSA-65/44/87, FALCON-512, SLH-DSA-SHA2-192s, experimental-test
+		return HashTypeSHA256, true
+	}
+	return 0, false
+}
+
 // IsCanonicalPeerID is §5.2's is_canonical_peer_id (0.8.3.21): s decodes, its
 // key_type is allocated, and its hash_type is the canonical one for that key_type.
 // One form per key_type (§1.5): a value that decodes in any other form — the

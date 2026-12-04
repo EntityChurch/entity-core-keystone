@@ -162,8 +162,10 @@ rxCases =
   , sp "non-canonical NaN" "data (xnan f9 7e00 -> f9 7e01)" "rx-nan-d" (BS.pack [0xf9, 0x7e, 0x00]) (BS.pack [0xf9, 0x7e, 0x01]) nce
   , sp "non-canonical NaN" "data (xnan f9 7e00 -> f9 fe00, sign bit)" "rx-nan-s" (BS.pack [0xf9, 0x7e, 0x00]) (BS.pack [0xf9, 0xfe, 0x00]) nce
   , -- UNSURE members (the text names neither; classified as go did — see the recipe).
-    -- Invalid UTF-8 does not decode (RFC 8949 §5.3.1; ECF §9.2 item 5 is its own MUST).
-    RxCase "invalid UTF-8 (unsure: does not decode)" "data (protocols[0])" (let b = rxHello "rx-utf-d" in splice b proto (BS.init proto <> BS.singleton 0xff)) inv ""
+    -- Invalid UTF-8 in a text string: WELL-FORMED, so non_canonical_ecf, correlated
+    -- (post-0.8.3.23 proposal P-6, 2026-10-03; this row answered invalid_request,
+    -- uncorrelated, at the .23 sweep — the go vanguard's reading, now inverted).
+    sp "invalid UTF-8 (P-6: well-formed, not ECF)" "data (protocols[0])" "rx-utf-d" proto (BS.init proto <> BS.singleton 0xff) nce
   , -- A well-formed simple value ECF has no value for decodes as CBOR: non-canonical.
     sp "undefined f7 (unsure: non-canonical)" "data (xint -> f7)" "rx-und-d" xint (enc (VText "xint") <> BS.singleton 0xf7) nce
   , sp "simple(16) f0 (unsure: non-canonical)" "data (xint -> f0)" "rx-smp-d" xint (enc (VText "xint") <> BS.singleton 0xf0) nce
@@ -282,7 +284,7 @@ spec = describe "R-x: every non-canonical ECF frame is 400 non_canonical_ecf (§
           , ("reserved additional info 0x1c", [0x1c], "invalid_request")
           , ("lone break 0xff", [0xff], "invalid_request")
           , ("simple value < 32 in f8", [0xf8, 0x10], "invalid_request")
-          , ("invalid UTF-8", [0x61, 0xff], "invalid_request")
+          , ("invalid UTF-8 (P-6)", [0x61, 0xff], "non_canonical_ecf")
           , ("trailing bytes", [0x01, 0x01], "invalid_request")
           , ("indefinite text with a byte-string chunk", [0x7f, 0x41, 0x61, 0xff], "invalid_request")
           , ("indefinite uint 1f", [0x1f], "invalid_request")

@@ -6,8 +6,10 @@
 -- An ILL-TYPED scope on EITHER side of a delegation link fails §5.6's subset
 -- test, so the chain is invalid and the request is denied at verification
 -- (verifyCapabilityChain -> Deny -> 403). The same test bounds mint
--- (request / delegate): a requested grant with an ill-typed scope is not a subset
--- of anything -> 403 scope_exceeds_authority.
+-- (request / delegate): a requested grant with an ill-typed scope was not a subset
+-- of anything -> 403 scope_exceeds_authority — until the post-0.8.3.23 proposal's
+-- P-2 (2026-10-03) moved it to 400 invalid_request, BEFORE the bound (MintReadableSpec
+-- carries the full P-2 table; the row below is amended in place).
 --
 -- BEFORE this change 'grantSubset' read both sides through the lossy 'textList',
 -- so a PARENT link with @operations {include:["*"], exclude:"delete"}@ LOST its
@@ -148,10 +150,10 @@ spec = describe "0.8.3.23 cohort reconciliation — an ill-typed scope on either
       )
         `shouldBe` (Deny, Allow, Allow)
   describe "AT mint: a requested grant with an ill-typed scope is not bounded" $ do
-    it "AT request / delegate: operations / handlers / resources exclude:\"zz\" -> 403 scope_exceeds_authority" $ do
+    it "AT request / delegate: operations / handlers / resources exclude:\"zz\" -> 400 invalid_request (P-2; was 403)" $ do
       let bad d = VMap [(VText "include", texts (baseOf d)), (VText "exclude", VText "zz")]
       got <- sequence [(,,) op d <$> mintRaw op (grantWith d (bad d)) | op <- ["request", "delegate"], d <- ["handlers", "operations", "resources"]]
-      [(op, d, r) | (op, d, r) <- got, r /= (403, Just "scope_exceeds_authority")] `shouldBe` []
+      [(op, d, r) | (op, d, r) <- got, r /= (400, Just "invalid_request")] `shouldBe` []
     it "AT mint antecedent: the same grant well-typed mints at request / delegate -> 200" $ do
       got <- mapM (\op -> (,) op <$> mintRaw op (grantWith "operations" (wellTyped "operations"))) ["request", "delegate"]
       got `shouldBe` [(op, (200, Nothing)) | op <- ["request", "delegate"]]

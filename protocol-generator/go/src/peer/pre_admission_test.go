@@ -72,7 +72,8 @@ func TestPreAdmissionRefusalCodeIsTheCauses(t *testing.T) {
 		{"keys out of order", mustDecodeErr(t, []byte{0xa2, 0x62, 'b', 'b', 0x01, 0x61, 'a', 0x02}), 400, "non_canonical_ecf"},
 		{"non-shortest float", mustDecodeErr(t, []byte{0xfa, 0x3f, 0x80, 0, 0}), 400, "non_canonical_ecf"},
 		{"truncated CBOR (decoder)", mustDecodeErr(t, []byte{0x62, 'a'}), 400, "invalid_request"},
-		{"invalid UTF-8 (decoder)", mustDecodeErr(t, []byte{0x61, 0xff}), 400, "invalid_request"},
+		{"invalid UTF-8 (decoder; well-formed, not ECF — post-0.8.3.23 P-6)", mustDecodeErr(t, []byte{0x61, 0xff}), 400, "non_canonical_ecf"},
+		{"two-byte simple below 32 (decoder; not well-formed)", mustDecodeErr(t, []byte{0xf8, 0x10}), 400, "invalid_request"},
 		// §4.7 / §4.11 framing arm: bytes that never become an Envelope.
 		{"truncated frame", ErrTruncatedFrame, 400, "invalid_request"},
 		{"un-parseable CBOR", cbor.ErrTruncated, 400, "invalid_request"},

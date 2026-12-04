@@ -41,6 +41,7 @@ module EntityCore.Capability
   , resolveGranterPeerId
   , grantsOfToken
   , parseGrant
+  , scopeWellTyped
   , grantSubset
   , Grant (..)
   , Scope (..)
@@ -150,11 +151,23 @@ parseGrant c =
 -- relaxation, check_path_permission). The text states this only for @peers@ (§3.6
 -- rule 2, @peers_scope_readable@); the other three dimensions are a cohort
 -- fail-closed extension, reported upstream as a spec gap.
+--
+-- Post-0.8.3.23 proposal P-1/P-2: this is @scope_readable@ minus its @peers@ clause
+-- (which 'peersScopeReadable' carries at dispatch and the mint refusal at mint),
+-- read exactly: a map, whose @include@ IS an array (an ABSENT include is
+-- unreadable), and whose @exclude@ is absent, @null@ (read as @[]@: "scope.exclude or
+-- []"), or an array; every element text. Until this sweep an absent include read as
+-- well-typed (it then granted nothing) and a @null@ exclude as ill-typed (the grant
+-- satisfied nothing) — both fail-closed, neither the proposal's reading.
 scopeWellTyped :: Value -> Bool
-scopeWellTyped c@(VMap _) = all side ["include", "exclude"]
+scopeWellTyped c@(VMap _) = incl && excl
   where
-    side k = case mapGet c k of
+    incl = case mapGet c "include" of
+      Just (VArray l) -> all isText l
+      _ -> False
+    excl = case mapGet c "exclude" of
       Nothing -> True
+      Just VNull -> True
       Just (VArray l) -> all isText l
       Just _ -> False
     isText (VText _) = True
@@ -173,6 +186,7 @@ parsePeersScope c = Scope (side "include") (side "exclude")
   where
     side k = case mapGet c k of
       Nothing -> []
+      Just VNull | k == "exclude" -> [] -- P-1: a null exclude is "scope.exclude or []"
       Just (VArray l) -> map (\v -> case v of VText t -> t; _ -> "") l
       Just _ -> [""]
 
@@ -444,15 +458,26 @@ peersMatch localPeer targetPeer s =
     && isCanonicalPeerIdT targetPeer
     && matchesScope localPeer targetPeer s IdScope
 
--- | @validate_absolute_path@'s 0.8.3.21 arm (§5.4): an absolute path whose first
--- segment DECODES as a peer-id in a form §1.5 does not admit names no peer. A first
--- segment that does not decode at all is the other arms' business.
+-- | @validate_absolute_path@'s 0.8.3.21 arm (§5.4), as the post-0.8.3.23 proposal's
+-- P-3 narrows it: an absolute path whose first segment DECODES (§7.4) as
+-- @(key_type, hash_type, _)@, where @key_type@ has a DECLARED canonical form (§1.5's
+-- canonical-form table, reserved codes included) and @hash_type@ is not that form,
+-- names no peer. A key_type with NO declared form is left to 'isPeerId' — the
+-- universal address space addresses identities this peer cannot verify (§1.4), and
+-- §1.5's agility path requires it. A segment that does not decode at all is the
+-- other arms' business.
+--
+-- DELIBERATELY NOT 'isCanonicalPeerIdT': that predicate's ALLOCATED cut (0x01–0x03)
+-- answers whether a value IS a peer-id (a peer_id field, a @peers@ value, mint);
+-- this guard answers whether a path is ADDRESSABLE. Until P-3 this called it, so the
+-- check set's synthetic foreign id (key_type 0x00, hash_type 0x38) and every path
+-- rooted at an unlisted or experimental key_type answered 400 invalid_path.
 nonCanonicalPeerSegment :: Text -> Bool
 nonCanonicalPeerSegment path =
   "/" `T.isPrefixOf` path
-    && let seg = firstSegment path
-        in either (const False) (const True) (PeerId.parsePeerId (TE.encodeUtf8 seg))
-             && not (isCanonicalPeerIdT seg)
+    && case PeerId.parsePeerId (TE.encodeUtf8 (firstSegment path)) of
+      Right (PeerId.PeerIdParts kt ht _) -> maybe False (/= ht) (PeerId.declaredCanonicalHashType kt)
+      Left _ -> False
 
 -- | §5.4's @validate_absolute_path@, whole: absolute, a first segment that
 -- 'isPeerId', and — 0.8.3.21 — not a peer-id in a non-canonical form. 'False' is

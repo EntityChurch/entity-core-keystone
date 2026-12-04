@@ -165,10 +165,12 @@ let cases () : case list =
     c "non-shortest float" "data (1.5 as fb)" "rx-flt-d"
       (splice (b "rx-flt-d") "\xf9\x3e\x00" "\xfb\x3f\xf8\x00\x00\x00\x00\x00\x00") "non_canonical_ecf";
     c "non-canonical NaN" "data (f9 7e00 -> f9 7e01)" "rx-nan-d" (splice (b "rx-nan-d") "\xf9\x7e\x00" "\xf9\x7e\x01") "non_canonical_ecf";
-    (* UNSURE members (the text names neither); classified as the go vanguard did. *)
+    (* AMENDED by P-6 (post-0.8.3.23 proposal rev 1, 2026-10-03): invalid UTF-8 was
+       "unsure: does not decode" -> invalid_request, uncorrelated (the go vanguard's
+       call). RFC 8949 well-formedness puts it on the non-canonical side, correlated. *)
     (let p = b "rx-utf-d" in
      let bad = String.sub proto 0 (String.length proto - 1) ^ "\xff" in
-     c "invalid UTF-8 (unsure: does not decode)" "data (protocols[0])" "" (splice p proto bad) "invalid_request");
+     c "invalid UTF-8 (P-6: non-canonical)" "data (protocols[0])" "rx-utf-d" (splice p proto bad) "non_canonical_ecf");
     c "undefined f7 (unsure: non-canonical)" "data (xint -> f7)" "rx-und-d"
       (splice (b "rx-und-d") xint (enc (Cbor.Text "xint") ^ "\xf7")) "non_canonical_ecf";
     c "simple(16) f0 (unsure: non-canonical)" "data (xint -> f0)" "rx-smp-d"

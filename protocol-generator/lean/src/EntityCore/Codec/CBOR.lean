@@ -109,6 +109,23 @@ end
 /-- The public canonical encoder. -/
 def encode (v : Value) : ByteArray := buildValue v
 
+-- ── The received-nesting-depth bound (P-7 of the post-0.8.3.23 proposal) ─────
+
+/-- THE bound on the nesting depth of a received frame (proposal P-7, §4.10(d) as
+drafted; ECF §10.2's "64 levels"). Declared ONCE, here, and read by EVERY walk of
+received bytes — the well-formedness pass (`liberalItem`, which is also the salvage
+walk) and the strict pass (`decodeItem`); the re-encode compare and every later walk
+read a `Value` those two already bounded. Each array, map and tag head is one level and
+the frame's outermost item is depth 1, so `0x81`×64 `0x00` is admitted and `0x81`×65
+`0x00` is refused `400 invalid_request` (a pre-admission refusal, §4.11).
+
+WHY A MUST AND NOT A DECODER NICETY (probe, 2026-10-03, the UNCHANGED peer): both
+walks recursed once per level with the depth chosen by the sender, and a 1 000 001-byte
+frame (`0x81`×1 000 000 `0x00`) aborted the whole HOST process — "Stack overflow
+detected", exit 134 — before authentication, on a fresh connection. A 20 000-deep frame
+survived; that is a property of the default thread stack, not a bound. -/
+def maxNestingDepth : Nat := 64
+
 -- ── Decode (partial; canonical-form-enforcing; recursive tag rejection) ──────
 
 /-- Read `n` big-endian bytes as a `UInt64` (n ≤ 8). -/
@@ -147,7 +164,7 @@ mutual
   (a non-minimal head, an indefinite length, a tag, keys out of order or duplicated, a
   non-shortest float, a simple value ECF has no value for). Run by `decode` only AFTER
   the well-formedness pass, so an error here is always the non-canonical class. -/
-  partial def decodeItem (bs : ByteArray) (pos : Nat) : Except CodecError (Value × Nat) :=
+  partial def decodeItem (bs : ByteArray) (pos : Nat) (depth : Nat := 0) : Except CodecError (Value × Nat) :=
     if pos < bs.size then
       let ib := bs[pos]!
       let major := (ib >>> 5).toNat
@@ -168,34 +185,36 @@ mutual
             | some s => pure (.text s, p + k)
             | none => .error (.badUtf8 "text: invalid UTF-8")
           else .error (.truncated "text string payload")
-      | 4 => do let (len, p) ← readArg ai bs (pos + 1); decodeArray bs p len.toNat []
-      | 5 => do let (len, p) ← readArg ai bs (pos + 1); decodeMap bs p len.toNat [] none
+      | 4 => if depth + 1 > maxNestingDepth then .error (.tooDeep s!"nesting deeper than {maxNestingDepth}")
+             else do let (len, p) ← readArg ai bs (pos + 1); decodeArray bs p len.toNat [] (depth + 1)
+      | 5 => if depth + 1 > maxNestingDepth then .error (.tooDeep s!"nesting deeper than {maxNestingDepth}")
+             else do let (len, p) ← readArg ai bs (pos + 1); decodeMap bs p len.toNat [] none (depth + 1)
       | 6 => .error (.tagRejected s!"major-type-6 tag (ai={ai.toNat}) in the frame (§6.3, 0.8.3.23)")
       | 7 => decodeSimple ai bs (pos + 1)
       | _ => .error (.nonCanonical "impossible major type")
     else .error (.truncated "decode: unexpected end of input")
 
-  partial def decodeArray (bs : ByteArray) (pos count : Nat) (acc : List Value)
+  partial def decodeArray (bs : ByteArray) (pos count : Nat) (acc : List Value) (depth : Nat)
       : Except CodecError (Value × Nat) :=
     match count with
     | 0 => pure (.array acc.reverse, pos)
     | k + 1 => do
-        let (v, p) ← decodeItem bs pos
-        decodeArray bs p k (v :: acc)
+        let (v, p) ← decodeItem bs pos depth
+        decodeArray bs p k (v :: acc) depth
 
   partial def decodeMap (bs : ByteArray) (pos count : Nat) (acc : List (Value × Value))
-      (prevKey : Option ByteArray) : Except CodecError (Value × Nat) :=
+      (prevKey : Option ByteArray) (depth : Nat) : Except CodecError (Value × Nat) :=
     match count with
     | 0 => pure (.map acc.reverse, pos)
     | k + 1 => do
-        let (key, p1) ← decodeItem bs pos
-        let (val, p2) ← decodeItem bs p1
+        let (key, p1) ← decodeItem bs pos depth
+        let (val, p2) ← decodeItem bs p1 depth
         let kb := buildValue key
         match prevKey with
-        | none => decodeMap bs p2 k ((key, val) :: acc) (some kb)
+        | none => decodeMap bs p2 k ((key, val) :: acc) (some kb) depth
         | some pb =>
             match keyCmp pb kb with
-            | .lt => decodeMap bs p2 k ((key, val) :: acc) (some kb)
+            | .lt => decodeMap bs p2 k ((key, val) :: acc) (some kb) depth
             | .eq => .error (.duplicateKey "map: duplicate key")
             | .gt => .error (.nonCanonical "map: keys not in canonical order")
 
@@ -256,18 +275,27 @@ def liberalBytes (bs : ByteArray) (pos k : Nat) : Except CodecError (ByteArray �
   if pos + k ≤ bs.size then .ok (bs.extract pos (pos + k), pos + k)
   else .error (.truncated "string payload")
 
-def liberalUtf8 (b : ByteArray) : Except CodecError String :=
+/-- A text string's payload, LIBERALLY (P-6 of the post-0.8.3.23 proposal, rev 1): invalid
+UTF-8 is an RFC 8949 VALIDITY failure, not a well-formedness one — the item's head and
+length were read and its payload is all there — so pass 1 does not refuse it; the strict
+pass does, and it is the `non_canonical_ecf` class. Pass 1 returns such a payload as a
+BYTE string, so the salvage never correlates by a `request_id` it could only mangle. -/
+def liberalText (b : ByteArray) : Value :=
   match String.fromUTF8? b with
-  | some s => .ok s
-  | none => .error (.badUtf8 "text: invalid UTF-8")
+  | some s => .text s
+  | none => .bytes b
 
 mutual
   /-- One item, well-formedness only. -/
-  partial def liberalItem (bs : ByteArray) (pos : Nat) : Except CodecError (Value × Nat) := do
+  partial def liberalItem (bs : ByteArray) (pos : Nat) (depth : Nat := 0) : Except CodecError (Value × Nat) := do
     if pos ≥ bs.size then throw (.truncated "decode: unexpected end of input")
     let ib := bs[pos]!
     let major := (ib >>> 5).toNat
     let ai := ib &&& 0x1F
+    -- P-7: an array, map or tag head is one level, refused BEFORE its argument is read
+    -- or anything under it is walked.
+    if (major == 4 || major == 5 || major == 6) && depth + 1 > maxNestingDepth then
+      throw (.tooDeep s!"nesting deeper than {maxNestingDepth}")
     if major == 7 then liberalSimple ai bs (pos + 1)
     else
       let (arg, p) ← readArgLiberal ai bs (pos + 1)
@@ -278,17 +306,18 @@ mutual
       | 2, none => do let (b, q) ← liberalChunks 2 bs p ByteArray.empty; pure (.bytes b, q)
       | 3, some a => do
           let (b, q) ← liberalBytes bs p a.toNat
-          pure (.text (← liberalUtf8 b), q)
+          pure (liberalText b, q)
       | 3, none => do
           let (b, q) ← liberalChunks 3 bs p ByteArray.empty
-          pure (.text (← liberalUtf8 b), q)
-      | 4, n => liberalArray bs p (n.map (·.toNat)) []
-      | 5, n => liberalMap bs p (n.map (·.toNat)) []
-      | 6, some _ => liberalItem bs p          -- read THROUGH the tag; the tag is discarded
+          pure (liberalText b, q)
+      | 4, n => liberalArray bs p (n.map (·.toNat)) [] (depth + 1)
+      | 5, n => liberalMap bs p (n.map (·.toNat)) [] (depth + 1)
+      | 6, some _ => liberalItem bs p (depth + 1)  -- read THROUGH the tag; the tag is discarded
       | _, _ => throw (.malformed "indefinite length on a major type that has none")
 
-  /-- The chunks of an indefinite string: each a DEFINITE string of the same major type
-  (and, for text, valid UTF-8 on its own), up to the break. -/
+  /-- The chunks of an indefinite string: each a DEFINITE string of the same major type,
+  up to the break. (A text chunk's UTF-8 is validity, not well-formedness — P-6; the
+  indefinite length is non-ECF anyway, so such a frame is `non_canonical_ecf`.) -/
   partial def liberalChunks (major : Nat) (bs : ByteArray) (pos : Nat) (acc : ByteArray)
       : Except CodecError (ByteArray × Nat) := do
     if pos ≥ bs.size then throw (.truncated "indefinite string: no break")
@@ -299,36 +328,35 @@ mutual
     | (none, _) => throw (.malformed "indefinite string: nested indefinite chunk")
     | (some k, p) =>
       let (b, q) ← liberalBytes bs p k.toNat
-      if major == 3 then let _ ← liberalUtf8 b
       liberalChunks major bs q (acc ++ b)
 
   partial def liberalArray (bs : ByteArray) (pos : Nat) (count : Option Nat) (acc : List Value)
-      : Except CodecError (Value × Nat) := do
+      (depth : Nat) : Except CodecError (Value × Nat) := do
     match count with
     | some 0 => pure (.array acc.reverse, pos)
     | none =>
       if pos < bs.size && bs[pos]! == 0xFF then pure (.array acc.reverse, pos + 1)
       else
-        let (v, p) ← liberalItem bs pos
-        liberalArray bs p none (v :: acc)
+        let (v, p) ← liberalItem bs pos depth
+        liberalArray bs p none (v :: acc) depth
     | some (k + 1) =>
-        let (v, p) ← liberalItem bs pos
-        liberalArray bs p (some k) (v :: acc)
+        let (v, p) ← liberalItem bs pos depth
+        liberalArray bs p (some k) (v :: acc) depth
 
   partial def liberalMap (bs : ByteArray) (pos : Nat) (count : Option Nat) (acc : List (Value × Value))
-      : Except CodecError (Value × Nat) := do
+      (depth : Nat) : Except CodecError (Value × Nat) := do
     match count with
     | some 0 => pure (.map acc.reverse, pos)
     | none =>
       if pos < bs.size && bs[pos]! == 0xFF then pure (.map acc.reverse, pos + 1)
       else
-        let (key, p1) ← liberalItem bs pos
-        let (val, p2) ← liberalItem bs p1
-        liberalMap bs p2 none ((key, val) :: acc)
+        let (key, p1) ← liberalItem bs pos depth
+        let (val, p2) ← liberalItem bs p1 depth
+        liberalMap bs p2 none ((key, val) :: acc) depth
     | some (k + 1) =>
-        let (key, p1) ← liberalItem bs pos
-        let (val, p2) ← liberalItem bs p1
-        liberalMap bs p2 (some k) ((key, val) :: acc)
+        let (key, p1) ← liberalItem bs pos depth
+        let (val, p2) ← liberalItem bs p1 depth
+        liberalMap bs p2 (some k) ((key, val) :: acc) depth
 
   /-- Major type 7. Every simple value is well-formed CBOR except a two-byte one below
   32 (RFC 8949 §3.3); ECF gives no value to `undefined` or an unassigned simple, so
@@ -392,7 +420,7 @@ def decode (bs : ByteArray) : Except CodecError Value :=
   | .error e => .error e
   | .ok _ =>
     match decodeItem bs 0 with
-    | .error e => .error (if e.isNonCanonical then e else .nonCanonical e.message)
+    | .error e => .error (if e.isNonCanonical || e.isTooDeep then e else .nonCanonical e.message)
     | .ok (v, p) =>
         if p != bs.size then .error (.nonCanonical "strict pass did not consume the item")
         else if (encode v).data == bs.data then .ok v

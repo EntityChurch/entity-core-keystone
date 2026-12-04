@@ -202,17 +202,18 @@ func rxCases(t *testing.T) []rxCase {
 	b = rxHello(t, "rx-nan-d")
 	add("non-canonical NaN", "data (xnan f9 7e00 → f9 7e01)", "rx-nan-d", splice(t, b, []byte{0xf9, 0x7e, 0x00}, []byte{0xf9, 0x7e, 0x01}), "non_canonical_ecf")
 
-	// UNSURE members (the text names neither; classified by it — see the report).
-	// Invalid UTF-8 does not decode (RFC 8949 §5.3.1; ECF §9.2 item 5 is its own MUST).
+	// Members the 0.8.3.23 text left unsure, now placed by the post-0.8.3.23 P-6 line.
+	// Invalid UTF-8 is well-formed and not ECF (post-0.8.3.23 proposal P-6, recipe Q-6;
+	// it was this file's unsure invalid_request until then): non_canonical_ecf, correlated.
 	b = rxHello(t, "rx-utf-d")
 	bad := append([]byte(nil), proto...)
 	bad[len(bad)-1] = 0xff
-	add("invalid UTF-8 (unsure: does not decode)", "data (protocols[0])", "", splice(t, b, proto, bad), "invalid_request")
+	add("invalid UTF-8 (P-6: well-formed, not ECF)", "data (protocols[0])", "rx-utf-d", splice(t, b, proto, bad), "non_canonical_ecf")
 	// A well-formed simple value ECF has no value for decodes as CBOR: non-canonical.
 	b = rxHello(t, "rx-und-d")
-	add("undefined f7 (unsure: non-canonical)", "data (xint → f7)", "rx-und-d", splice(t, b, xint, append(enc(cbor.Text("xint")), 0xf7)), "non_canonical_ecf")
+	add("undefined f7 (P-6: non-canonical)", "data (xint → f7)", "rx-und-d", splice(t, b, xint, append(enc(cbor.Text("xint")), 0xf7)), "non_canonical_ecf")
 	b = rxHello(t, "rx-smp-d")
-	add("simple(16) f0 (unsure: non-canonical)", "data (xint → f0)", "rx-smp-d", splice(t, b, xint, append(enc(cbor.Text("xint")), 0xf0)), "non_canonical_ecf")
+	add("simple(16) f0 (P-6: non-canonical)", "data (xint → f0)", "rx-smp-d", splice(t, b, xint, append(enc(cbor.Text("xint")), 0xf0)), "non_canonical_ecf")
 	return cs
 }
 
@@ -327,7 +328,7 @@ func TestRxDecoderClassifies(t *testing.T) {
 		{"reserved additional info 0x1c", []byte{0x1c}, false},
 		{"lone break 0xff", []byte{0xff}, false},
 		{"simple value < 32 in f8", []byte{0xf8, 0x10}, false},
-		{"invalid UTF-8", []byte{0x61, 0xff}, false},
+		{"invalid UTF-8 (P-6: non-canonical)", []byte{0x61, 0xff}, true},
 		{"trailing bytes", []byte{0x01, 0x01}, false},
 		{"indefinite text with a byte-string chunk", []byte{0x7f, 0x41, 'a', 0xff}, false},
 		{"tag then truncation", []byte{0xc0, 0x62, 'a'}, false},

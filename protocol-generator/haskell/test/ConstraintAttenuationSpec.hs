@@ -181,6 +181,21 @@ chainVerdict ok = if ok then Allow else Deny
 mintVerdict :: Bool -> (Int, Maybe Text)
 mintVerdict ok = if ok then (200, Nothing) else (403, Just "scope_exceeds_authority")
 
+-- | Post-0.8.3.23 proposal P-2 (2026-10-03): at mint, a REQUESTED grant whose
+-- @constraints@ / @allowances@ is present, not null and not a map is @400
+-- invalid_request@ BEFORE the subset bound — it used to answer 403 by failing it.
+-- A non-map on the CALLER's (parent) side is still the bound's 403.
+mintExpect :: Value -> Bool -> (Int, Maybe Text)
+mintExpect child ok
+  | any unreadable ["constraints", "allowances"] = (400, Just "invalid_request")
+  | otherwise = mintVerdict ok
+  where
+    unreadable k = case mapGet child k of
+      Nothing -> False
+      Just VNull -> False
+      Just (VMap _) -> False
+      Just _ -> True
+
 spec :: Spec
 spec = describe "§5.5a grant_subset — constraint / allowance attenuation (0.8.3.23)" $ do
   describe "CA chain walk (verifyCapabilityChain)" $
@@ -195,6 +210,6 @@ spec = describe "§5.5a grant_subset — constraint / allowance attenuation (0.8
       ( \(g, rows) ->
           it ("CA mint " <> g <> " rows") $ do
             got <- sequence [(,,) op n <$> mint op p c | op <- ["request", "delegate"], (n, p, c, _) <- rows]
-            got `shouldBe` [(op, n, mintVerdict ok) | op <- ["request", "delegate"], (n, _, _, ok) <- rows]
+            got `shouldBe` [(op, n, mintExpect c ok) | op <- ["request", "delegate"], (n, _, c, ok) <- rows]
       )
       groups

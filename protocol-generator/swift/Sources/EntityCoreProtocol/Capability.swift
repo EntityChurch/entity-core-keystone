@@ -165,15 +165,29 @@ public enum Capability {
         return isPeerID(String(first)) && !nonCanonicalPeerSegment(path)
     }
 
-    /// `validate_absolute_path`'s 0.8.3.21 arm (§5.4): an absolute path whose first
-    /// segment DECODES as a peer-id in a form §1.5 does not admit names no peer, and the
-    /// path is invalid — 400 `invalid_path` at every call site (`pathFlexOK`, dispatch).
-    /// A first segment that does not decode at all keeps its existing disposition.
+    /// `validate_absolute_path`'s 0.8.3.21 arm (§5.4), READ AS THE DECLARED FORM
+    /// (post-0.8.3.23 proposal P-3, rev 1): the path is invalid — 400 `invalid_path` at
+    /// every call site (`pathFlexOK`, dispatch) — only when the first segment decodes
+    /// (§7.4) AND its key_type has a DECLARED canonical form (§1.5's table: `0x01`–`0x0A`,
+    /// `0xFE`) AND it carries any other hash_type. That is a second spelling of a key
+    /// whose form is known. A key_type with no declared form is left to `is_peer_id`
+    /// (Base58, ≥ 46): the universal address space addresses identities this peer cannot
+    /// verify (§1.4), and refusing them would make an older peer refuse every path rooted
+    /// at a future algorithm's peer-ids (§1.5 agility).
+    ///
+    /// THIS DOES NOT CALL `isCanonicalPeerID`, on purpose. Until this sweep it did (the
+    /// LITERAL guard, `!is_canonical_peer_id`), so the check set's synthetic foreign id
+    /// `1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z` (`0x00`/`0x38`) and any `0x0B`+ or
+    /// `0xFE`/`0x01` first segment answered 400 invalid_path instead of the foreign
+    /// namespace's 400 invalid_request. `is_canonical_peer_id` is unchanged (allocated =
+    /// `0x01`/`0x02`/`0x03`); it answers a different, stricter question.
     static func nonCanonicalPeerSegment(_ path: String) -> Bool {
         guard path.hasPrefix("/") else { return false }
         let first = String(path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).first ?? "")
-        guard (try? PeerID.parse(first)) != nil else { return false }
-        return !isCanonicalPeerID(first)
+        guard let id = try? PeerID.parse(first), let declared = PeerID.declaredCanonicalHashType(id.keyType) else {
+            return false
+        }
+        return id.hashType != declared
     }
 
     // MARK: §5.2 matches_scope (typed by scope kind — 0.8.1, F40)
@@ -191,18 +205,29 @@ public enum Capability {
             self.include = include; self.exclude = exclude; self.wellFormed = wellFormed
         }
         /// Read a scope off a CBORValue map `{include:[...], exclude?:[...]}`.
+        ///
+        /// `wellFormed` is the proposal's `scope_readable` (post-0.8.3.23 P-1/P-2, rev 1)
+        /// minus its `peers` arm (`peersScopeReadable` adds that): the scope is a map, its
+        /// `include` IS an array (an absent `include` is unreadable — the pseudocode's
+        /// "scope.include is not an array"), its `exclude` is absent, a present `null`, or
+        /// an array, and every element of both is a text string. An ABSENT dimension
+        /// (`v == nil`) is not this function's question — the caller supplies its default.
+        /// Until this sweep a present `exclude: null` read as unreadable and an absent
+        /// `include` as an empty one (both measured 2026-10-03; neither fails open — an
+        /// empty include grants nothing).
         public static func from(_ v: CBORValue?) -> Scope {
             guard let v else { return Scope(include: []) }
             guard case .map = v else { return Scope(include: [], wellFormed: false) }
             var ok = true
-            func texts(_ key: String) -> [String] {
-                guard let raw = v.mapValue(key) else { return [] }
+            func texts(_ key: String, required: Bool) -> [String] {
+                guard let raw = v.mapValue(key) else { if required { ok = false }; return [] }
+                if !required, case .null = raw { return [] }
                 guard let arr = raw.arrayValue else { ok = false; return [] }
                 let t = arr.compactMap { $0.textValue }
                 if t.count != arr.count { ok = false }
                 return t
             }
-            let inc = texts("include"), exc = texts("exclude")
+            let inc = texts("include", required: true), exc = texts("exclude", required: false)
             return Scope(include: inc, exclude: exc, wellFormed: ok)
         }
     }

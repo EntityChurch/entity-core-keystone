@@ -249,14 +249,17 @@ let r_u_wire ~check =
     (try Unix.close fd with _ -> ());
     (a.M1_rx.status, a.M1_rx.acode)
   in
-  check "R1 unauthenticated wire: uri under the responder's SHA-256 form -> 401 authentication_failed"
-    (ask ("/" ^ sha256_form p.Peer.identity ^ "/system/tree") = (401, "authentication_failed"));
+  (* AMENDED by P-5 (post-0.8.3.23 proposal rev 1, operator-accepted 2026-10-03): the
+     three invalid-path rows below asserted 401 (R1's order); PRE-ESTABLISHMENT they are
+     now 400 invalid_path, evaluated before authentication. PLANT P5a -> these three. *)
+  check "Q-5 pre-establishment wire: uri under the responder's SHA-256 form -> 400 invalid_path"
+    (ask ("/" ^ sha256_form p.Peer.identity ^ "/system/tree") = (400, "invalid_path"));
   check "R-u (7) wire ANTECEDENT: the canonical uri reaches authentication -> 401 authentication_failed"
     (ask ("/" ^ p.Peer.local_peer ^ "/system/tree") = (401, "authentication_failed"));
-  check "R1 unauthenticated wire: uri /foo/system/tree -> 401 authentication_failed (as at HEAD)"
-    (ask "/foo/system/tree" = (401, "authentication_failed"));
-  check "R1 unauthenticated wire: uri ./x -> 401 authentication_failed (as at HEAD)"
-    (ask "./x" = (401, "authentication_failed"));
+  check "Q-5 pre-establishment wire: uri /foo/system/tree -> 400 invalid_path"
+    (ask "/foo/system/tree" = (400, "invalid_path"));
+  check "Q-5 pre-establishment wire: uri ./x -> 400 invalid_path"
+    (ask "./x" = (400, "invalid_path"));
   (* The foreign-namespace gate still precedes authentication (§4.7) on a VALID path. *)
   check "R1 unauthenticated wire: uri under a FOREIGN canonical peer -> 400 invalid_request (§4.7, before auth)"
     (ask ("/" ^ (Identity.of_seed (String.make 32 '\x86')).Identity.peer_id ^ "/system/tree") = (400, "invalid_request"))
@@ -487,11 +490,14 @@ let r_x_codec ~check =
       ("unassigned simple value f0", "\xf0", `Nc);
       ("undefined f7", "\xf7", `Nc);
       ("two-byte simple 32 f8 20", "\xf8\x20", `Nc);
+      (* AMENDED by P-6 (post-0.8.3.23 proposal rev 1, 2026-10-03): was `Bad ("unsure, as
+         go"); RFC 8949 well-formedness puts invalid UTF-8 on the non-canonical side. *)
+      ("invalid UTF-8 (P-6: well-formed, not ECF)", "\x61\xff", `Nc);
       ("truncated text", "\x62a", `Bad);
       ("reserved additional info 0x1c", "\x1c", `Bad);
       ("lone break ff", "\xff", `Bad);
       ("simple value < 32 in f8", "\xf8\x10", `Bad);
-      ("invalid UTF-8 (unsure, as go)", "\x61\xff", `Bad);
+
       ("trailing bytes", "\x01\x01", `Bad);
       ("indefinite text with a byte-string chunk", "\x7f\x41a\xff", `Bad);
       ("tag then truncation", "\xc0\x62a", `Bad);
@@ -691,6 +697,7 @@ let tranche_a ~check =
      CA2 drop the allowance loop             -> "added" and "changed" allowance rows
      CA3 read a non-map as {} (not false)    -> the four "non-map" rows *)
 let r_ca ~check =
+  let unexpected = ref false in
   let m l = Cbor.Map (List.map (fun (k, v) -> (Cbor.Text k, v)) l) in
   let grant_with ?c ?a () =
     Cbor.Map
@@ -734,9 +741,19 @@ let r_ca ~check =
     let o = Peer.capability_handler p exec ~caller_cap:(Some caller_cap) in
     if o.Peer.status = 200 then true
     else (
-      (* a refusal must be THIS refusal, not some other one *)
-      if not (o.Peer.status = 403 && Model.text_field o.Peer.result "code" = Some "scope_exceeds_authority") then
+      (* a refusal must be THIS refusal, not some other one. AMENDED by P-2
+         (post-0.8.3.23 proposal rev 1, 2026-10-03): a REQUESTED grant whose
+         constraints / allowances is present, not null and not a map is 400
+         invalid_request before the subset bound; only real excess is 403. *)
+      let child_ill_typed =
+        List.exists
+          (fun k -> match Model.map_get child_g k with None | Some Cbor.Null | Some (Cbor.Map _) -> false | Some _ -> true)
+          [ "constraints"; "allowances" ]
+      in
+      let want = if child_ill_typed then (400, "invalid_request") else (403, "scope_exceeds_authority") in
+      if not ((o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code")) = want) then (
         Printf.printf "R-CA %s: unexpected refusal %d\n" op o.Peer.status;
+        unexpected := true);
       false)
   in
   let sites = [ ("chain", at_chain); ("request", at_mint "request"); ("delegate", at_mint "delegate") ] in
@@ -775,5 +792,11 @@ let r_ca ~check =
   in
   List.iter
     (fun (name, cg, pg, want) ->
-      List.iter (fun (sn, f) -> check (Printf.sprintf "R-CA %s [%s]" name sn) (f cg pg = want)) sites)
+      List.iter
+        (fun (sn, f) ->
+          unexpected := false;
+          let got = f cg pg in
+          (* a refusal with the wrong code is a red row, not a printed line *)
+          check (Printf.sprintf "R-CA %s [%s]" name sn) (got = want && not !unexpected))
+        sites)
     rows
