@@ -54,8 +54,10 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         R-g 12, R-i 7, R-k 3, R-l 2, R-j 3, R-h 11; test/m1_rules.ml).
 #   176 = + R-S1 (2026-10-01, SWEEP-RECIPE-0.8.3.13-to-0.8.3.19): a write to a hung-up
 #         client must not SIGPIPE the host. Runs under SIG_DFL; its plant kills the run.
-#         Raise it in the commit that adds checks.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-176}"
+#   190 = + R-T 14 (2026-10-01, spec 0.8.3.20, register F91): the target peer is
+#         form-canonicalized before the `peers` match; 7 cases, each at check_permission
+#         AND the PD-2 gate. Raise it in the commit that adds checks.
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-190}"
 
 core() {
   local out

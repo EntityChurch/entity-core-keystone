@@ -3,7 +3,8 @@
 //
 //   * `resolve_peer_scope` (§5.2, 0.8.2.29 — R-g): the `peers` dimension of EVERY
 //     grant match — `check_permission` and the PD-2 gate's Dimension 4, on the
-//     handler's grant AND on a credential's relaxation;
+//     handler's grant AND on a credential's relaxation — and, since 0.8.3.20 (R-T),
+//     the TARGET peer those matches compare, through the same `canonical_peer_id`;
 //   * §4.6 step 3 (0.8.2.29 — R-i): authenticate tests the BINDING of the presented
 //     peer_id to the presented key, not its FORM.
 //
@@ -16,19 +17,28 @@ import Crypto
 
 extension Capability {
 
-    /// Answers the CANONICAL peer-id for a `peers` scope value, or `nil` when it cannot
-    /// be resolved. Built once per check from the keys on hand (`Peer.peerCanonicalizer`)
-    /// and passed into the pure matchers — the matchers stay synchronous and the store
-    /// is never re-entered mid-check.
-    public typealias PeerCanonicalizer = @Sendable (String) -> String?
+    /// Answers the CANONICAL peer-id for one `peers` operand, or `nil` when it cannot be
+    /// resolved. The second argument is `scope_values` — the raw include + exclude of the
+    /// scope under evaluation. Built once per check from the keys on hand
+    /// (`Peer.peerCanonicalizer`) and passed into the pure matchers — the matchers stay
+    /// synchronous and the store is never re-entered mid-check.
+    public typealias PeerCanonicalizer = @Sendable (String, [String]) -> String?
 
-    /// §1.5 canonical_peer_id. Identity form is canonical and resolves to itself (re-
-    /// formatted, so a non-minimal varint spelling is not a second identity). A
-    /// SHA-256-form id resolves ONLY when one of `peers` — the `system/peer` entities on
-    /// hand — carries an Ed25519 key that hashes to its digest. Anything else —
-    /// unparseable, a key_type outside R-b's table, a SHA-256 handle for a peer never
-    /// contacted — is unresolvable: `nil`.
-    public static func canonicalPeerID(_ p: String, peers: [Entity]) -> String? {
+    /// §5.2 `canonical_peer_id` (0.8.3.20): §1.5 FORM canonicalization of ONE peer-id,
+    /// used for BOTH operands of the `peers` match. Identity form is canonical and
+    /// resolves to itself (re-formatted, so a non-minimal varint spelling is not a second
+    /// identity). A SHA-256-form id resolves only when its public key is ON HAND, which
+    /// is exactly two cases:
+    ///
+    /// * (a) RECORDED — one of `peers`, the `system/peer` entities in the store, carries
+    ///   an Ed25519 key that hashes to its digest;
+    /// * (b) EMBEDDED — an identity-form value in `scopeValues` (`*` skipped) carries a
+    ///   key that hashes to it. No stored state, and not §1.5's prohibited correlation:
+    ///   the SHA-256 form is a function of the value.
+    ///
+    /// Anything else — unparseable, a key_type outside R-b's table, a SHA-256 handle for
+    /// a key on hand in neither way — is unresolvable: `nil`.
+    public static func canonicalPeerID(_ p: String, peers: [Entity], scopeValues: [String] = []) -> String? {
         guard let id = try? PeerID.parse(p), id.keyType == 0x01 else { return nil }
         switch id.hashType {
         case 0x00:
@@ -36,9 +46,16 @@ extension Capability {
             return try? PeerID.fromEd25519(publicKey: id.digest).format()
         case 0x01:
             guard id.digest.count == 32 else { return nil }
-            for pe in peers where keyTypeCode(pe.data.textAt("key_type")) == 0x01 {
+            for pe in peers where keyTypeCode(pe.data.textAt("key_type")) == 0x01 {   // (a)
                 guard let pk = pe.data.bytesAt("public_key") else { continue }
                 if Array(SHA256.hash(data: pk)).elementsEqual(id.digest) { return peerIDOf(pe) }
+            }
+            for q in scopeValues where q != "*" {                                       // (b)
+                guard let qid = try? PeerID.parse(q), qid.keyType == id.keyType,
+                      qid.hashType == 0x00, qid.digest.count == 32 else { continue }
+                if Array(SHA256.hash(data: qid.digest)).elementsEqual(id.digest) {
+                    return try? PeerID.fromEd25519(publicKey: qid.digest).format()
+                }
             }
             return nil
         default:
@@ -48,8 +65,12 @@ extension Capability {
 
     /// A canonicalizer over a fixed set of `system/peer` entities.
     public static func peerCanonicalizer(peers: [Entity]) -> PeerCanonicalizer {
-        { p in canonicalPeerID(p, peers: peers) }
+        { p, values in canonicalPeerID(p, peers: peers, scopeValues: values) }
     }
+
+    /// `scope_values` of a raw `peers` scope: its include + exclude, the values whose
+    /// embedded keys are on hand for `canonical_peer_id` (§5.2, 0.8.3.20).
+    static func scopeValues(_ s: Scope) -> [String] { s.include + s.exclude }
 
     /// §5.2 `resolve_peer_scope` (0.8.2.29), applied before every `peers` match.
     /// FAIL-CLOSED ASYMMETRIC, and the asymmetry is the rule:
@@ -66,27 +87,35 @@ extension Capability {
     /// grant naming a peer in SHA-256 form never matched it and — the fail-open half — a
     /// SHA-256-form exclude never excluded anyone. `PeerScopeTests` is the gate.
     public static func resolvePeerScope(_ s: Scope, canonical: PeerCanonicalizer) -> Scope? {
+        let values = scopeValues(s)
         var inc: [String] = []
         for p in s.include {
             if p == "*" { inc.append(p); continue }
-            if let c = canonical(p) { inc.append(c) }
+            if let c = canonical(p, values) { inc.append(c) }
         }
         guard !inc.isEmpty else { return nil }
         var exc: [String] = []
         for p in s.exclude {
             if p == "*" { exc.append(p); continue }
-            guard let c = canonical(p) else { return nil }
+            guard let c = canonical(p, values) else { return nil }
             exc.append(c)
         }
         return Scope(include: inc, exclude: exc)
     }
 
-    /// The `peers` match, resolved: `resolve_peer_scope`, then the literal id-scope
-    /// match. The ONE spelling every `peers` matcher on this peer goes through.
+    /// The `peers` match, resolved: `resolve_peer_scope` on the grant's scope, then
+    /// `canonical_peer_id` on the TARGET against the same raw scope values (0.8.3.20,
+    /// R-T), then the literal id-scope match. A null scope or a target that cannot be
+    /// canonicalized does not satisfy the grant (§3.6 rule 4's third fail-closed arm).
+    /// Until 2026-10-01 the target was matched raw, so `{include: ["*"], exclude: [Y]}`
+    /// admitted a dispatch addressed to Y's SHA-256 form (register F91).
+    /// The ONE spelling every `peers` matcher on this peer goes through, so no call site
+    /// can canonicalize one operand only. `TargetCanonicalTests` is the gate.
     static func peersMatch(_ targetPeer: String, _ scope: Scope, localPeerID: String,
                            canonical: PeerCanonicalizer) -> Bool {
         guard let resolved = resolvePeerScope(scope, canonical: canonical) else { return false }
-        return matchesScope(targetPeer, resolved, frame: localPeerID, kind: .id)
+        guard let t = canonical(targetPeer, scopeValues(scope)) else { return false }
+        return matchesScope(t, resolved, frame: localPeerID, kind: .id)
     }
 
     /// §4.6 step 3 (0.8.2.29): "This step tests the BINDING, not the FORM `[MUST]`."

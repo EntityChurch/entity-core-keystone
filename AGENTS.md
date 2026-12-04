@@ -231,8 +231,8 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3.19` is the newest vendored**, unreleased `dev` text the M1 catch-up targets;
-`.14`–`.18` fold our review of `.10`–`.13`, and `.19` changes no M1 peer. `v0.8.3` is the released `0.8.2.32` text
+spec snapshot — **`v0.8.3.20` is the newest vendored**, unreleased `dev` text the M1 catch-up targets;
+`.14`–`.18` fold our review of `.10`–`.13`, `.19` changes no M1 peer, and `.20` folds our `F91` (every M1 peer owes it). `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
 **`0.8.2.31` on 34 rows and `0.8.2.25` on 12** (`spec_pin` per peer, counts gated by

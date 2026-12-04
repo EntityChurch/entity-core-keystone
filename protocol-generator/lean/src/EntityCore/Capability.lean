@@ -239,16 +239,27 @@ def matchesScope (localPeer : String) (value : String) (s : Scope) (kind : Scope
 
 -- ── §5.2 resolve_peer_scope (0.8.2.29; R-g of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13) ──
 
+/-- §5.2 `canonical_peer_id(p, local_peer_id, scope_values)` as the pure core sees it:
+scope values, then the peer-id; `none` = unresolvable. The shell supplies
+`Identity.canonicalPeerId` over the store (`Peer.peerResolver`). -/
+abbrev PeerCanon := List String → String → Option String
+
+/-- The include + exclude of a RAW `peers` scope: the values whose embedded keys are on
+hand for `canonical_peer_id` (§5.2, 0.8.3.20). -/
+def scopeValues (s : Scope) : List String := s.incl ++ s.excl
+
 /-- §1.5 FORM canonicalization of a `peers` scope, applied before EVERY `peers` match
 (inbound `checkPermission`, the §1.4 PD-2 gate's grant AND its credential relaxation).
 `peers` is the one id-scope dimension whose values are peer-ids, so it is the one this
 reaches; it is orthogonal to the §5.4 PATH canonicalization the id-scope matcher
 forbids.
 
-`resolve` is `canonical_peer_id`: the canonical spelling of a peer-id, or `none` when
-it cannot be resolved (a SHA-256-form handle whose public key is not on hand, an
-unparseable value, a key type outside the verify table). The shell builds it from the
-store — passed as a parameter so this stays pure, as `.31`'s C27 did for revocation.
+`resolve` is §5.2's `canonical_peer_id` (`Identity.canonicalPeerId`, 0.8.3.20): given
+the scope values, the canonical spelling of a peer-id, or `none` when it cannot be
+resolved (a SHA-256-form handle whose public key is not on hand — neither recorded nor
+embedded in an identity-form value of this scope — an unparseable value, a key type
+outside the verify table). The shell builds it from the store — passed as a parameter
+so this stays pure, as `.31`'s C27 did for revocation.
 
 FAIL-CLOSED ASYMMETRIC, and the asymmetry is the point:
 * an UNRESOLVABLE INCLUDE is DROPPED — the grant is narrower than its author wrote;
@@ -256,22 +267,28 @@ FAIL-CLOSED ASYMMETRIC, and the asymmetry is the point:
 * an UNRESOLVABLE EXCLUDE REFUSES THE GRANT (`none`) — reading "cannot tell" as "does
   not match" carves out nothing and admits the excluded peer.
 `*` passes through on both sides. -/
-def resolvePeerScope (resolve : String → Option String) (s : Scope) : Option Scope :=
-  let incl := s.incl.filterMap (fun p => if p == "*" then some p else resolve p)
+def resolvePeerScope (resolve : PeerCanon) (s : Scope) : Option Scope :=
+  let values := scopeValues s
+  let incl := s.incl.filterMap (fun p => if p == "*" then some p else resolve values p)
   if incl.isEmpty then none
   else
-    match s.excl.mapM (fun p => if p == "*" then some p else resolve p) with
+    match s.excl.mapM (fun p => if p == "*" then some p else resolve values p) with
     | some excl => some { incl, excl }
     | none => none
 
-/-- The `peers` dimension of one grant, resolved: §5.2's default
-`{include: [local_peer_id]}` when absent, then `resolvePeerScope`; `none` (skip the
-grant) on an unresolvable exclude or an include that resolved to nothing. -/
-def peersMatch (resolve : String → Option String) (localPeer targetPeer : String)
+/-- Dimension 4 of one grant at EVERY call site (§5.2 `check_permission`, the §1.4 PD-2
+gate's grant AND its credential relaxation): `s` is the RAW scope (the caller supplies
+§5.2's `{include: [local_peer_id]}` default), resolved by `resolvePeerScope`; then the
+TARGET is canonicalized by the same function against the same raw values (0.8.3.20).
+A null scope OR a target that cannot be canonicalized does not satisfy the grant (§3.6
+rule 4's third fail-closed arm). Matched raw, an exclude of Y missed Y's SHA-256 form
+and admitted it (register F91). One function, so no call site can canonicalize one
+operand only. -/
+def peersMatch (resolve : PeerCanon) (localPeer targetPeer : String)
     (s : Scope) : Bool :=
-  match resolvePeerScope resolve s with
-  | some ps => matchesScope localPeer targetPeer ps .id
-  | none => false
+  match resolvePeerScope resolve s, resolve (scopeValues s) targetPeer with
+  | some ps, some t => matchesScope localPeer t ps .id
+  | _, _ => false
 
 -- ── §5.6 attenuation (the T5a surface) ───────────────────────────────────────
 
@@ -578,7 +595,7 @@ def checkResourceScope (localPeer granterPeer : String) (resource : Value) (s : 
 
 /-- §5.2 dispatch authorization gate. `granterPeer` is the §PR-8 frame for the
 cap's resource patterns; every other dimension stays local. -/
-def checkPermission (resolve : String → Option String) (localPeer granterPeer : String)
+def checkPermission (resolve : PeerCanon) (localPeer granterPeer : String)
     (exec token : Entity) (handlerPattern : String) : Verdict :=
   let operation := (textField exec "operation").getD ""
   let uri := (textField exec "uri").getD ""
@@ -757,7 +774,7 @@ and the handler grant gates unrelaxed — it does not turn the verdict into an e
 
 PURE and TOTAL: every resolution the decision needs has been done by the caller, so
 this is a function of the grant, the request and one already-computed relaxation. -/
-def checkOutboundSubDispatch (resolve : String → Option String)
+def checkOutboundSubDispatch (resolve : PeerCanon)
     (localPeer targetPeer handlerPattern operation : String)
     (handlerGrant : Entity) (resource : Value) (relaxTo : Option Scope) : Bool :=
   let grantOk (g : Grant) : Bool :=

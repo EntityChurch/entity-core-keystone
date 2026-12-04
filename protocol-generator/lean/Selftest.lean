@@ -167,15 +167,15 @@ def msCases : List (String × Bool × Bool) := [
 
   -- ── §1.4 PD-2: one gate and one exemption (§6.8 confused-deputy) ───────────
   ("PD-2 COMPOSE: credential + a handler grant that covers -> allow",
-    checkOutboundSubDispatch some "alice" "bob" "system/validate/echo" "echo"
+    checkOutboundSubDispatch (fun _ => some) "alice" "bob" "system/validate/echo" "echo"
       pd2HandlerGrant pd2Resource (some { incl := ["bob"], excl := [] }), true),
   -- The ONLY input that separates the two readings: both obvious vectors agree under
   -- either one (sources agree -> allow, no source -> refuse).
   ("PD-2 BYPASS: the SAME relaxation, an op the grant does NOT cover -> refuse",
-    checkOutboundSubDispatch some "alice" "bob" "system/validate/echo" "put"
+    checkOutboundSubDispatch (fun _ => some) "alice" "bob" "system/validate/echo" "put"
       pd2HandlerGrant pd2Resource (some { incl := ["bob"], excl := [] }), false),
   ("PD-2 AMBIENT: no relaxation, foreign target, grant names no peers -> refuse",
-    checkOutboundSubDispatch some "alice" "bob" "system/validate/echo" "echo"
+    checkOutboundSubDispatch (fun _ => some) "alice" "bob" "system/validate/echo" "echo"
       pd2HandlerGrant pd2Resource none, false),
 
   -- §1.4's three spellings onto the one form a grant can match.
@@ -1105,6 +1105,63 @@ def rgCases : IO (List (String × Bool × Bool)) := do
     ("R-g inbound dispatch antecedent: peers [unresolvable Y sha] -> 403", i7n == (403, "capability_denied"), true)
   ]
 
+-- ── R-T: the TARGET is form-canonicalized before the `peers` match (0.8.3.20, F91) ──
+-- §5.2 `canonical_peer_id` on the other operand, at BOTH sites: check_permission and
+-- the §1.4 PD-2 gate (the pure gate the dispatch-outbound shell calls, through the same
+-- store-backed resolver). Matched raw, an exclude of Y missed Y's SHA-256 form. Case 6
+-- is the ONLY row that sees the scope-embedded arm (b): with the fail-closed arm in
+-- place, cases 1-5 answer the same whether (b) exists or not.
+
+def xSelf : EntityCore.Identity.Self := selfOfByte 0x65
+def wSelf : EntityCore.Identity.Self := selfOfByte 0x66
+
+/-- The §1.4 PD-2 gate, ambient arm (no relaxation), its handler grant's `peers` =
+`incl`/`excl`, the sub-dispatch aimed at `target`. -/
+def rtPd2 (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : IO Bool := do
+  let g := match EntityCore.Peer.ownGrantsFor "system/validate/dispatch-outbound" with
+    | [.map kvs] => .map (kvs ++ [(.text "peers", scopeV incl excl)])
+    | _ => .null
+  let tk := make "system/capability/token" (.map [(.text "grants", .array [g])])
+  pure (checkOutboundSubDispatch (← EntityCore.Peer.peerResolver peer) peer.localPeer target
+          "system/validate/echo" "echo" tk pd2Resource none)
+
+/-- One R-T case at both sites: (check_permission, PD-2). -/
+def rtBoth (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) :
+    IO (Bool × Bool) :=
+  return (← rgPerm peer target incl excl, ← rtPd2 peer target incl excl)
+
+def rtCases : IO (List (String × Bool × Bool)) := do
+  let pNone ← rgPeer []
+  let pY ← rgPeer [ySelf]
+  let pW ← rgPeer [wSelf]
+  let exY := [ySelf.peerId]
+  let t1 ← rtBoth pNone (shaForm ySelf) ["*"] exY
+  let t2 ← rtBoth pY (shaForm ySelf) ["*"] exY
+  let t3 ← rtBoth pNone ySelf.peerId ["*"] exY
+  let t4 ← rtBoth pNone zSelf.peerId ["*"] exY
+  let t5 ← rtBoth pNone (shaForm wSelf) ["*"] []
+  let t5a ← rtBoth pW (shaForm wSelf) ["*"] []
+  let t6 ← rtBoth pNone (shaForm xSelf) [xSelf.peerId] []
+  pure [
+    -- PLANT T1: match the target raw. PLANT T3 (unresolvable target matched raw): 5.
+    ("R-T (1) check_permission: exclude [Y id], target Y sha, Y NOT recorded -> deny", t1.1, false),
+    ("R-T (1) PD-2: exclude [Y id], target Y sha, Y NOT recorded -> deny", t1.2, false),
+    ("R-T (2) check_permission: exclude [Y id], target Y sha, Y recorded -> deny", t2.1, false),
+    ("R-T (2) PD-2: exclude [Y id], target Y sha, Y recorded -> deny", t2.2, false),
+    ("R-T (3) check_permission: exclude [Y id], target Y id -> deny", t3.1, false),
+    ("R-T (3) PD-2: exclude [Y id], target Y id -> deny", t3.2, false),
+    -- PLANT T4: the peers match always false.
+    ("R-T (4) control check_permission: exclude [Y id], target Z id -> allow", t4.1, true),
+    ("R-T (4) control PD-2: exclude [Y id], target Z id -> allow", t4.2, true),
+    ("R-T (5) check_permission: include [*], target sha of an UNRECORDED key -> deny", t5.1, false),
+    ("R-T (5) PD-2: include [*], target sha of an UNRECORDED key -> deny", t5.2, false),
+    ("R-T (5) antecedent check_permission: the same handle, key recorded -> allow", t5a.1, true),
+    ("R-T (5) antecedent PD-2: the same handle, key recorded -> allow", t5a.2, true),
+    -- PLANT T2: delete the scope-embedded (b) arm of canonical_peer_id.
+    ("R-T (6) check_permission: include [X id], target X sha, X NOT recorded -> allow", t6.1, true),
+    ("R-T (6) PD-2: include [X id], target X sha, X NOT recorded -> allow", t6.2, true)
+  ]
+
 -- ── R-i: §4.6 step 3 tests the BINDING, not the FORM (0.8.2.29) ──────────────
 -- Driven in-process through the real connect handler so the STORED remote id is
 -- asserted (the drivable half of "canonicalize on acceptance").
@@ -1442,12 +1499,13 @@ def main : IO Unit := do
   let re ← reCases
   let rb ← rbCases
   let rg ← rgCases
+  let rt ← rtCases
   let ri ← riCases
   let rl ← rlCases
   let rht ← rhTransport
   let rhh ← rhHandler
   let rj ← rjCases
-  let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj
+  let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ rt ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

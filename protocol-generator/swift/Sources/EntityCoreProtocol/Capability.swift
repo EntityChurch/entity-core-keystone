@@ -276,7 +276,8 @@ public enum Capability {
             if !matchesScope(operation, g.operations, frame: localPeerID, kind: .id) { continue }
             if !matchesScope(handlerPattern, g.handlers, frame: localPeerID, kind: .path) { continue }
             // §5.2 resolve_peer_scope (0.8.2.29, R-g) before the literal match; an
-            // unresolvable exclude skips this grant (another may still authorize).
+            // unresolvable exclude skips this grant (another may still authorize). The
+            // target is canonicalized too (0.8.3.20, R-T); an unresolvable one skips it.
             let peersScope = g.peers ?? Scope(include: [localPeerID])
             if !peersMatch(targetPeer, peersScope, localPeerID: localPeerID, canonical: canonicalPeer) { continue }
             if let rt = resourceTarget {
@@ -1061,7 +1062,8 @@ public enum Capability {
             //
             // R-g (§5.2, 0.8.2.29): BOTH `peers` matchers here resolve first — the
             // grant's own scope and the credential's relaxation alike. A relaxation
-            // whose exclude cannot be resolved relaxes nothing.
+            // whose exclude cannot be resolved relaxes nothing. R-T (0.8.3.20): both
+            // canonicalize the TARGET as well, inside `peersMatch`.
             let peers = g.peers ?? Scope(include: [localPeerID])
             if peersMatch(targetPeerID, peers, localPeerID: localPeerID, canonical: canonicalPeer) { return true }
             if let r = relaxTo, peersMatch(targetPeerID, r, localPeerID: localPeerID, canonical: canonicalPeer) { return true }

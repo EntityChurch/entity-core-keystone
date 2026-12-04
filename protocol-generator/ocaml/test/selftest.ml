@@ -642,6 +642,7 @@ let () =
   M1_rules.r_j ~check;
   M1_rules.r_h ~check;
   M1_rules.r_s1 ~check;
+  M1_rules.r_t ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -650,8 +651,10 @@ let () =
      floor rather than an equality so adding one does not fail the gate.
      175 = 80 (2026-10-01, before the sweep) + 95 SWEEP-RECIPE-0.8.2.31-to-0.8.3.13
      checks (test/m1_rules.ml: 57 for R-a..R-e, 38 for R-g/R-i/R-k/R-l/R-j/R-h).
+     176 = + R-S1; 190 = + 14 R-T (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19: 7 cases, each at
+     check_permission AND the PD-2 gate).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 175 in
+  let floor = 190 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

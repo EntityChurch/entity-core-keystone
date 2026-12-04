@@ -394,13 +394,10 @@ func checkPermission(localPeer, granterPeer string, exec Entity, token Entity, h
 		if g.peers != nil {
 			peers = *g.peers
 		}
-		// R-g: §5.2 resolve_peer_scope before the literal match; a null scope
-		// skips this grant (another may still authorize).
-		peers, ok := resolvePeerScope(peers, store)
-		if !ok {
-			continue
-		}
-		if !matchesScope(localPeer, targetPeer, peers, kindID) {
+		// R-g / R-T: §5.2 resolve_peer_scope, then the target canonicalized
+		// against the same scope (0.8.3.20); a null scope or an unresolvable
+		// target skips this grant (another may still authorize).
+		if !peersMatch(localPeer, targetPeer, peers, store) {
 			continue
 		}
 		if hasResource && resource.Kind == cbor.KindMap {
@@ -1235,15 +1232,14 @@ func checkOutboundSubDispatch(
 		if g.peers != nil {
 			peers = *g.peers
 		}
-		// R-g: every `peers` matcher resolves first — the grant's own scope and the
-		// credential's relaxation alike. A null relaxation relaxes nothing.
-		if rp, ok := resolvePeerScope(peers, store); ok && matchesScope(localPeer, targetPeer, rp, kindID) {
+		// R-g / R-T: every `peers` matcher resolves the scope AND canonicalizes the
+		// target (0.8.3.20) — the grant's own scope and the credential's relaxation
+		// alike. A null relaxation relaxes nothing.
+		if peersMatch(localPeer, targetPeer, peers, store) {
 			return true
 		}
-		if relaxTo != nil {
-			if rr, ok := resolvePeerScope(*relaxTo, store); ok && matchesScope(localPeer, targetPeer, rr, kindID) {
-				return true
-			}
+		if relaxTo != nil && peersMatch(localPeer, targetPeer, *relaxTo, store) {
+			return true
 		}
 	}
 	return false

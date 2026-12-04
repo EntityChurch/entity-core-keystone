@@ -375,33 +375,55 @@ resolveGranterPeerId resolve cap =
 -- hashes to.
 type KnownPeers = [Entity]
 
--- | §5.2's @canonical_peer_id@: §1.5 FORM canonicalization of ONE peer-id value.
+-- | §5.2's @canonical_peer_id@ (0.8.3.20): §1.5 FORM canonicalization of ONE
+-- peer-id value, and the ONLY one — used for BOTH operands of the @peers@ match
+-- (§3.6 rule 4), so no call site can canonicalize one operand only.
 --
 -- Identity form (@hash_type 0x00@) IS the Ed25519 canonical form and resolves to
--- itself, re-encoded. A SHA-256-form id (@hash_type 0x01@) resolves only when a
--- known @system/peer@'s key hashes to its digest — and then to that peer's
--- DERIVED id (§7.4 @peer_id_of@, so the same key_type table that verifies). Any
--- other value — unparseable, another key_type (this peer verifies Ed25519 only,
--- R-b's table), a wildcard pattern, a SHA-256 handle for a peer never contacted —
--- is UNRESOLVABLE: 'Nothing'. The caller decides what that means, by POSITION.
-canonicalPeerId :: KnownPeers -> Text -> Maybe Text
-canonicalPeerId known p = case PeerId.parsePeerId (TE.encodeUtf8 p) of
+-- itself, re-encoded. A SHA-256-form id (@hash_type 0x01@) resolves only when its
+-- public key is ON HAND, which is exactly two cases:
+--
+--   (a) RECORDED — a known @system/peer@ whose key hashes to the digest; the
+--       answer is that peer's DERIVED id (§7.4 @peer_id_of@, the table that
+--       verifies);
+--   (b) EMBEDDED in @scopeValues@ — the raw include + exclude of the scope under
+--       evaluation: an identity-form value whose key hashes to the digest. It needs
+--       no stored state and is not §1.5's prohibited correlation, because the
+--       SHA-256 form is a function of the value.
+--
+-- Any other value — unparseable, another key_type (this peer verifies Ed25519 only,
+-- R-b's table), a wildcard pattern, a SHA-256 handle with no key on hand — is
+-- UNRESOLVABLE: 'Nothing'. The caller decides what that means, by POSITION.
+canonicalPeerId :: KnownPeers -> [Text] -> Text -> Maybe Text
+canonicalPeerId known scopeValues p = case PeerId.parsePeerId (TE.encodeUtf8 p) of
   Right (PeerId.PeerIdParts 0x01 0x00 d)
     | BS.length d == 32 -> Just (peerIdOfPubkey d)
   Right (PeerId.PeerIdParts 0x01 0x01 d)
     | BS.length d == 32 ->
-        listToMaybe
-          [ pid
+        listToMaybe $
+          [ pid -- (a) recorded
           | pe <- known
           , entType pe == "system/peer"
           , Just pk <- [bytesField pe "public_key"]
           , sha256Of pk == d
           , Just pid <- [peerIdOf pe]
           ]
+            ++ [ peerIdOfPubkey qd -- (b) embedded in the scope under evaluation
+               | q <- scopeValues
+               , q /= "*"
+               , Right (PeerId.PeerIdParts 0x01 0x00 qd) <- [PeerId.parsePeerId (TE.encodeUtf8 q)]
+               , BS.length qd == 32
+               , sha256Of qd == d
+               ]
   _ -> Nothing
   where
     sha256Of :: ByteString -> ByteString
     sha256Of b = BA.convert (hash b :: Digest SHA256)
+
+-- | The include + exclude of a RAW @peers@ scope: the values whose embedded keys
+-- are on hand for 'canonicalPeerId' (§5.2, 0.8.3.20).
+scopeValuesOf :: Scope -> [Text]
+scopeValuesOf (Scope incl excl) = incl ++ excl
 
 -- | §5.2's @resolve_peer_scope@ (0.8.2.29), applied before EVERY @peers@ match.
 -- FAIL-CLOSED ASYMMETRIC, and the asymmetry is the rule:
@@ -415,24 +437,26 @@ canonicalPeerId known p = case PeerId.parsePeerId (TE.encodeUtf8 p) of
 -- @*@ passes through on both sides. Keeping an unresolvable include VERBATIM is
 -- not equivalent to dropping it: it still matches a target spelled the same way.
 resolvePeerScope :: KnownPeers -> Scope -> Maybe Scope
-resolvePeerScope known (Scope incl excl) =
-  let inclOut = mapMaybe (\p -> if p == "*" then Just p else canonicalPeerId known p) incl
+resolvePeerScope known s@(Scope incl excl) =
+  let canon p = if p == "*" then Just p else canonicalPeerId known (scopeValuesOf s) p
+      inclOut = mapMaybe canon incl
    in if null inclOut
         then Nothing
-        else Scope inclOut <$> traverse (\p -> if p == "*" then Just p else canonicalPeerId known p) excl
+        else Scope inclOut <$> traverse canon excl
 
--- | The @peers@ dimension (Dimension 4): resolve the scope, then the literal
--- id-scope match. The TARGET is form-canonicalized too ("§1.5 FORM
--- canonicalization applies to BOTH operands") when it resolves; an unresolvable
--- target is compared as spelled, which can only meet a resolved pattern if it is
--- already canonical.
+-- | The @peers@ dimension (Dimension 4) at EVERY call site — §5.2
+-- @check_permission@, the §1.4 PD-2 gate and its relaxation: resolve the RAW
+-- scope, canonicalize the TARGET against the same raw values, then the literal
+-- id-scope match. A null scope or a target that cannot be canonicalized does not
+-- satisfy the grant (§3.6 rule 4's third fail-closed arm, 0.8.3.20). Matched raw,
+-- an exclude of Y missed Y's SHA-256 form and admitted it (register F91); this
+-- peer used to canonicalize the target from recorded keys only and match it
+-- as spelled when that failed — a second canonicalizer, now gone.
 peersCover :: Text -> KnownPeers -> Text -> Scope -> Bool
-peersCover localPeer known targetPeer s = case resolvePeerScope known s of
-  Nothing -> False
-  Just rs -> matchesScope localPeer (canonicalTarget known targetPeer) rs IdScope
-
-canonicalTarget :: KnownPeers -> Text -> Text
-canonicalTarget known t = fromMaybe t (canonicalPeerId known t)
+peersCover localPeer known targetPeer raw = fromMaybe False $ do
+  rs <- resolvePeerScope known raw
+  t <- canonicalPeerId known (scopeValuesOf raw) targetPeer
+  pure (matchesScope localPeer t rs IdScope)
 
 -- | Gate the wire request at the dispatch authorization boundary. @granterPeer@
 -- is the §PR-8 frame for the cap's grant resource patterns; every other dimension
@@ -447,7 +471,8 @@ checkPermission localPeer granterPeer exec token handlerPattern known =
       grantOk g =
         matchesScope localPeer operation (grOperations g) IdScope
           && matchesScope localPeer handlerPattern (grHandlers g) PathScope
-          -- 0.8.2.29: resolve_peer_scope, then match; a null scope skips the grant.
+          -- 0.8.2.29 / 0.8.3.20: resolve_peer_scope AND canonical_peer_id on the
+          -- target, then match; a null scope or target skips the grant.
           && peersCover localPeer known targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
           && case resource of
             Nothing -> True
@@ -1164,12 +1189,13 @@ checkOutboundSubDispatch ::
   Maybe Entity ->     -- presented reentry credential, or Nothing for the ambient arm
   KnownPeers ->       -- §5.2 resolve_peer_scope key set (R-g)
   Bool
-checkOutboundSubDispatch localPeer targetPeer0 handlerPattern operation nowMs revoked resolve included handlerGrant resource mcred known =
+checkOutboundSubDispatch localPeer targetPeer handlerPattern operation nowMs revoked resolve included handlerGrant resource mcred known =
   any grantOk (grantsOfToken handlerGrant)
   where
-    -- §1.5 form: the target is canonical where it resolves, so the relaxation's
-    -- root-at-target test and every Dimension-4 match see one spelling.
-    targetPeer = canonicalTarget known targetPeer0
+    -- The target goes in AS SPELLED (R-T, 0.8.3.20): every Dimension-4 match
+    -- canonicalizes it inside 'peersCover', against that scope's own values. The
+    -- relaxation's root-at-target test compares it to a DERIVED id, so a
+    -- non-canonical spelling relaxes nothing — fail-closed, as go does.
     -- Computed FIRST and consulted LAST, so no credential can stand in for 1-3.
     relaxTo = mcred >>= targetMintedPeersRelaxation localPeer targetPeer nowMs revoked resolve included
     grantOk g =
@@ -1180,8 +1206,9 @@ checkOutboundSubDispatch localPeer targetPeer0 handlerPattern operation nowMs re
         -- {include: [local_peer_id]}, so a foreign target fails unless this grant
         -- names it or a target-minted credential relaxes it.
         --
-        -- R-g (0.8.2.29): EVERY `peers` matcher resolves first — the grant's own
-        -- scope AND the credential's relaxation. A null relaxation relaxes nothing.
+        -- R-g / R-T: EVERY `peers` matcher resolves the scope AND canonicalizes the
+        -- target (0.8.3.20) — the grant's own scope AND the credential's
+        -- relaxation alike. A null relaxation relaxes nothing.
         && ( peersCover localPeer known targetPeer (fromMaybe (Scope [localPeer] []) (grPeers g))
                || maybe False (peersCover localPeer known targetPeer) relaxTo
            )

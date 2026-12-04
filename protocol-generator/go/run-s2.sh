@@ -28,7 +28,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #   75 = + five R-k/R-l regression pins (tag_and_order_test.go).
 #   77 = + two R-j bounded-close tests (bounded_close_test.go).
 #   83 = + six R-h deadline_ms tests (deadline_test.go).
-FLOOR="${GO_TEST_FLOOR:-83}"
+#   90 = + seven R-T target-canonicalization tests (target_canonical_test.go, 0.8.3.20).
+FLOOR="${GO_TEST_FLOOR:-90}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

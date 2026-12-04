@@ -343,13 +343,14 @@ def verifyRequest (peer : Peer) (env : Envelope) : IO ReqVerdict := do
               else if ← isRevoked peer env cap then pure .authzDeny
               else pure .allow
 
-/-- §1.5 `canonical_peer_id` for `resolve_peer_scope` (§5.2, 0.8.2.29): the public
-keys this peer has on hand are the `system/peer` entities in its content store (the
-local identity among them). A SHA-256-form handle for a peer never contacted stays
-unresolvable. -/
-def peerResolver (peer : Peer) : IO (String → Option String) := do
+/-- §5.2 `canonical_peer_id` for every `peers` match (0.8.2.29; target too at 0.8.3.20):
+arm (a)'s RECORDED keys are the `system/peer` entities in this peer's content store
+(`create` stores the local identity's at boot, so the local key IS recorded); arm (b)
+takes the scope values the caller passes. A SHA-256-form handle for a peer never
+contacted and named by no identity-form scope value stays unresolvable. -/
+def peerResolver (peer : Peer) : IO EntityCore.Capability.PeerCanon := do
   let known ← EntityCore.Store.entitiesOfType peer.store "system/peer"
-  pure (EntityCore.Identity.canonicalPeerIdWith (peer.identity.peerEntity :: known))
+  pure (EntityCore.Identity.canonicalPeerId known)
 
 -- ── §6.13(b) handler-facing outbound dispatch ─────────────────────────────────
 
@@ -511,7 +512,7 @@ def connectHandler (peer : Peer) (conn : Conn) (exec : Entity)
             let remotePeer := EntityCore.Identity.peerEntityOfPubkey publicKey
             let helloOk := match ← conn.helloPeerId.get with
               | none => true
-              | some h => EntityCore.Identity.canonicalPeerIdWith [remotePeer] h == some canonical
+              | some h => EntityCore.Identity.canonicalPeerId [remotePeer] [] h == some canonical
             if !helloOk then
               pure (err 401 "identity_mismatch")
             else do

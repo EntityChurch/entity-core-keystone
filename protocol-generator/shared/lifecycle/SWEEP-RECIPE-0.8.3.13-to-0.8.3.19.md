@@ -3,7 +3,7 @@
 **Scope:** tier M1 (`go haskell lean ocaml swift`), after `SWEEP-RECIPE-0.8.2.31-to-0.8.3.13.md` (R-a…R-l, R-W)
 is landed on all five. The other 41 peers are parked by operator direction; this file does not reach them.
 
-**Text:** `spec-data/v0.8.3.19/` (core `f6831281…`). The `.13 → .19` diff of the core text is 27 `diff` hunks, header included (measured). All of it
+**Text:** `spec-data/v0.8.3.20/` (core `e6be9a2f…`); `.20` changes only what R-T implements, so every other row reads identically against `v0.8.3.19/` (core `f6831281…`). The `.13 → .19` diff of the core text is 27 `diff` hunks, header included (measured). All of it
 was read for this file, not summarized from the fold packets. **Oracle:** candidate `output/s4-oracles-cand2/`,
 built from go `0492b99` (`core_gate_fingerprint` `8261a033…`, `check_set_digest` `448ed03a…`, 796 checks).
 
@@ -23,8 +23,8 @@ drafted by a subagent and turned out to be a map, not a verified source.
    too. The pinned census answers *did anything regress*. A unit test with a plant answers *did the rule land*.
    Expected candidate movers are named per rule.
 3. **Two items are NOT spec rules and are not keystone semantics.** They are defects found by stress tests on
-   2026-10-01 (R-S1 and R-T below). R-T has a spec finding routed alongside it (arch tracker N-2). Implement the
-   part the text already mandates and nothing further.
+   2026-10-01 (R-S1 and R-T below). R-S1 is landed. R-T's spec finding (N-2, register `F91`) was folded as
+   `.20` the same day, so R-T is now a spec rule like the rest.
 
 ## The rules
 
@@ -100,18 +100,45 @@ ONE R-d row only): return `501` for a bodiless dynamic handler with a **valid ow
 **Row:** a caller that `check_permission` refuses → a registered handler with a valid grant and no body →
 **`403 capability_denied`**, never `501`. Add this row on every peer. Its absence is how the plant survived.
 
-### R-T — the target peer is form-canonicalized before the `peers` match (§1.5 MUST; finding N-2)
+### R-T — the target peer is form-canonicalized before the `peers` match (`.20`; register `F91`)
 
-**What is mandated, and so is done here:** §1.5's *"Before any tree-lookup, cap-state operation, or stored-policy
-entry, the impl MUST canonicalize"*, and §5.2's *"§1.5 FORM canonicalization applies to BOTH operands"*.
-Canonicalize `target_peer` with `canonical_peer_id` before `matches_scope` in `check_permission` AND the PD-2
-gate. **"Public key on hand" includes the key that an identity-form entry of the grant being evaluated
-embeds.** An identity-form id IS its key, so a SHA-256-form target is decidable against every identity-form
-entry with no stored `system/peer`.
+**All of it is text now.** `.20` folds our N-2 as written (arch `ROUTING-2026-10-01-g-…`, protocol `68e206c`).
+Implement §5.2's `canonical_peer_id(p, local_peer_id, scope_values)` exactly as defined:
 
-**What is NOT mandated, and is NOT done here:** what an unresolvable target does when an exclude entry might
-name it. After the step above that case cannot arise for an identity-form exclude; an unresolvable SHA-256-form
-exclude already nulls the grant. The residual case is routed as N-2. Do not invent an answer.
+1. `p` does not decode, or its `key_type` is unallocated → null.
+2. `hash_type` is the canonical one for its `key_type` → `p`.
+3. Identity form (`0x00`) → derived canonical id.
+4. SHA-256 form → resolve from a **recorded** key, else from any identity-form value `q` in `scope_values`
+   (skip `*`) whose SHA-256 form equals `p`; else null.
+
+Then, in `check_permission` **and** the PD-2 gate (and `check_grant_covers`, which no M1 peer has):
+`raw = grant.peers or {include:[local_peer_id]}`; `t = canonical_peer_id(target_peer, local_peer_id,
+raw.include + raw.exclude)`; **`t` null → the grant does not satisfy (`continue`)**; else match `t`.
+`resolve_peer_scope` passes the same `scope_values` to the same function. **One function, every call site** —
+a peer with two canonicalizers has the haskell column below.
+
+**Do NOT treat the local peer's own key as on hand unless the peer actually records it.** The text says
+*recorded*, and go stores no `system/peer` for itself, so a SHA-256-form target naming THIS peer under a grant
+with no identity-form entry for it is unresolvable, and the grant does not satisfy. That is the literal and
+fail-closed reading. Widening it would be an allow-direction choice the text does not make (noted to arch as a
+review point, not routed).
+
+**The five cases (`PROPOSAL-THE-PEERS-MATCH-CANONICALIZES-ONE-OPERAND-AND-THE-COMMENT-ABOVE-IT-SAYS-BOTH` §3)**,
+grant `{include:["*"], exclude:[Y identity]}`, each at `check_permission` and at the PD-2 gate:
+(1) target Y SHA-256, Y not recorded → DENY · (2) the same, Y recorded → DENY · (3) target Y identity → DENY ·
+(4) **positive control**, target Z ≠ Y canonical → ALLOW · (5) grant `{include:["*"]}`, target a SHA-256 handle for
+an unrecorded key → DENY. **Plus case 6 (ours, found by plant on go):** grant `{include:[X identity]}`, target X
+in SHA-256 form, X **not** recorded → **ALLOW**. It is the ONLY row that sees the scope-embedded arm: with the
+fail-closed arm in place, cases 1–5 answer the same whether that arm exists or not.
+**PLANTS:** T1 match the target raw (1, 2, 5 go ALLOW); T2 drop the scope-embedded arm (**6** goes DENY; 1 does
+NOT see it); T3 match the raw target when unresolvable (5 goes ALLOW); T4 deny everything (4 and 6 go DENY).
+No oracle vector exists for any case at either oracle.
+
+**SITES — go (vanguard, landed 2026-10-01):** `canonicalPeerID(p, store, scopeValues)` and the one matcher
+`peersMatch` in `src/peer/peer_scope.go`; `resolvePeerScope` passes the raw scope's values. `peersMatch` is called
+from `checkPermission` and twice in `checkOutboundSubDispatch` (the grant's `peers` and the credential's
+relaxation). Tests: `src/peer/target_canonical_test.go` (7). Pinned 0 of 778 moved; cand3 `797 · 2F`, both
+R-f′.
 
 **DRIVEN 2026-10-01**, grant `{include:["*"], exclude:[Y identity]}`, target Y in SHA-256 form:
 
@@ -123,8 +150,7 @@ exclude already nulls the grant. The residual case is routed as N-2. Do not inve
 | swift `checkPermission` / PD-2 gate (port) | ALLOW / ALLOW | ALLOW / ALLOW |
 | haskell `checkPermission` / PD-2 gate (port, canonicalizes the target from the STORE only) | DENY / DENY | ALLOW / ALLOW |
 
-Identity-form target → DENY everywhere. **EVIDENCE:** both columns → DENY. PLANT: drop the target
-canonicalization; drop the grant-embedded keys (the right column goes back to ALLOW).
+Identity-form target → DENY everywhere (case 3, which is why nothing saw it). **EVIDENCE:** the five cases above, with their plants.
 
 ### R-S1 — a peer survives a client that hangs up (not a spec rule; a crash)
 

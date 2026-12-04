@@ -617,3 +617,21 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   verification step of every sweep includes plants chosen by someone other than the porter, at least one per rule
   aimed at the variant the recipe's EVIDENCE does not list (recipe `SWEEP-RECIPE-0.8.3.13-to-0.8.3.19.md` R-l′,
   R-h′).
+
+- **A FAIL-CLOSED ARM HIDES THE AVAILABILITY ARM BESIDE IT FROM EVERY DENY ROW — only an ALLOW row can see it** 2026-10-01, R-T on go:
+  `0.8.3.20`'s `canonical_peer_id` resolves a SHA-256-form target from a key embedded in the grant's own
+  identity-form entries, and a target it cannot resolve does not satisfy the grant. The proposal's five cases are
+  four DENY rows plus a positive control on a canonical target. **Plant T2 (delete the embedded-key arm) survived
+  all five**: without the arm the target is unresolvable and is denied by the fail-closed arm instead — same answer,
+  different reason. The arm only ever turns a deny into an allow, so the row that sees it is an ALLOW: include
+  `[X identity]`, target X in SHA-256 form, X not recorded (`TestRtSha256TargetResolvesFromTheScopesOwnIdentityEntry`,
+  "case 6"). **General shape: when a rule adds a fail-closed default, every arm that resolves an input BEFORE it
+  is availability-only, and a deny-only case set certifies none of them.** Enforcement point: recipe R-T lists
+  case 6 and plant T2 against it, for every M1 peer.
+- **I RE-BUILT THE VACUOUS COMPARATOR `tools/sweep-verify.py` EXISTS TO REPLACE** 2026-10-01: verifying R-S1 and
+  R-T, an inline script diffed census reports per check on `c.get('status')`. The field is `severity`; every
+  check read `None`, and three peers printed *"moved=0 of 778"*, the same string a real zero prints. Re-run on
+  `severity`, the zeros held. That was luck, not verification. `sweep-verify.py`'s docstring records this exact
+  failure in `sevdiff.py` and asserts a non-zero denominator for that reason. **The tool existed and the habit
+  routed around it.** Enforcement point: certify a sweep's "moved N" only with `tools/sweep-verify.py`
+  (`--pinned <peer>`, `--candidate <json>`), never with an inline diff.

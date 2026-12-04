@@ -89,19 +89,36 @@ def bindsPeerId (pid : String) (publicKey : ByteArray) : Bool :=
     | none => false
   | _ => false
 
-/-- §1.5 `canonical_peer_id` over the public keys on hand (`known`, the stored
-`system/peer` entities): identity form (`hash_type 0x00`) is canonical and resolves to
-itself; a SHA-256-form id resolves only when a known key hashes to its digest; anything
-else — unparseable, another key type (the R-b table: Ed25519 only), a SHA-256 handle
-for a peer never contacted — is unresolvable (`none`). -/
-def canonicalPeerIdWith (known : List Entity) (p : String) : Option String :=
+/-- §5.2 `canonical_peer_id(p, local_peer_id, scope_values)` (0.8.3.20): the §1.5 FORM
+canonicalization of ONE peer-id value, used for BOTH operands of the `peers` match
+(§3.6 rule 4) and for the handshake's stored-id check. THE one canonicalizer — every
+`peers` call site reaches it through `Peer.peerResolver`.
+
+Identity form (`hash_type 0x00`) is canonical and resolves to itself. A SHA-256-form
+id resolves only when its public key is ON HAND, which is exactly two cases:
+* (a) RECORDED — a `system/peer` in `known` (the store) whose key hashes to the digest;
+* (b) EMBEDDED — an identity-form value in `scopeValues` (the raw include + exclude of
+  the scope under evaluation; `*` skipped) whose key hashes to it. Needs no stored
+  state and is not §1.5's prohibited correlation: the SHA-256 form is a function of
+  the value.
+Anything else — unparseable, another key type (the R-b table: Ed25519 only), a SHA-256
+handle with no key on hand — is unresolvable (`none`). -/
+def canonicalPeerId (known : List Entity) (scopeValues : List String) (p : String) :
+    Option String :=
   match parsePeerId p with
   | some (1, 0, d) => if d.size == 32 then some (peerIdOfPubkey d) else none
   | some (1, 1, d) =>
-    known.findSome? (fun pe =>
+    let recorded := known.findSome? (fun pe =>   -- (a)
       match peerIdOf pe, bytesField pe "public_key" with
       | some id, some pk => if baEq (EntityCore.Crypto.sha256 pk) d then some id else none
       | _, _ => none)
+    recorded <|> scopeValues.findSome? (fun q =>   -- (b)
+      if q == "*" then none
+      else match parsePeerId q with
+        | some (1, 0, qd) =>
+          if qd.size == 32 && baEq (EntityCore.Crypto.sha256 qd) d then some (peerIdOfPubkey qd)
+          else none
+        | _ => none)
   | _ => none
 
 /-- The `system/peer` entity (§3.5, v7.65: NO peer_id in the hashable basis). -/

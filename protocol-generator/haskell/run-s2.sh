@@ -50,7 +50,8 @@ run() {
 #   279 = + the seven R-i binding-not-form examples (BindingSpec);
 #   285 = + the six R-k / R-l tag-depth and 403-before-501 examples (TagAndOrderSpec);
 #   295 = + the ten R-j bounded-close and R-h deadline_ms examples (LiveSpec).
-FLOOR="${HS_TEST_FLOOR:-295}"
+#   309 = + the fourteen R-T target canonical_peer_id examples (PeerScopeSpec).
+FLOOR="${HS_TEST_FLOOR:-309}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

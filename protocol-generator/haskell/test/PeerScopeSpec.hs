@@ -110,8 +110,52 @@ outbound known target own mcred inc =
     (idPeerId local) (idPeerId target) "system/validate/echo" "echo" 0 (const False)
     (`lookup` inc) inc own echoResource mcred known
 
+-- | The PD-2 gate dispatching @echo@ to a target SPELLED exactly as given, under a
+-- handler grant whose @peers@ is @{include, exclude}@; ambient arm.
+outboundAt :: KnownPeers -> Text -> [Text] -> [Text] -> Bool
+outboundAt known target incl excl =
+  checkOutboundSubDispatch
+    (idPeerId local) target "system/validate/echo" "echo" 0 (const False)
+    (const Nothing) [] (ownGrant [scopeV incl excl]) echoResource Nothing known
+
+-- | R-T of SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 — §5.2 @canonical_peer_id@ on the
+-- TARGET operand of the @peers@ match (0.8.3.20, register F91). The proposal's
+-- five cases plus case 6, each at check_permission AND at the §1.4 PD-2 gate. No
+-- oracle check asks any of them; these rows are the gate.
+--
+-- PLANTS: T1 match the target raw → 1, 2, 5 go ALLOW; T2 drop the scope-embedded
+-- arm of canonicalPeerId → 6 goes DENY (only an ALLOW row can see that arm: the
+-- fail-closed arm denies an unresolvable target anyway); T3 match the raw target
+-- when it is unresolvable → 5 goes ALLOW; T4 the peers match always False → 4, 6.
+rtSpec :: Spec
+rtSpec = describe "R-T: canonical_peer_id on the target of the `peers` match (§5.2, 0.8.3.20)" $ do
+  let both name known target incl excl expected = do
+        it (name <> " — check_permission") $
+          allowsAt known target (peersToken incl excl) `shouldBe` expected
+        it (name <> " — PD-2 gate") $
+          outboundAt known target incl excl `shouldBe` expected
+      exY = (["*"], [idPeerId y])
+      w = ident 0x85 -- a key this peer never recorded
+  both "(1) target Y in SHA-256 form, Y NOT recorded, exclude Y -> DENY"
+    [] (sha256Form y) (fst exY) (snd exY) False
+  both "(2) target Y in SHA-256 form, Y recorded, exclude Y -> DENY"
+    [idPeerEntity y] (sha256Form y) (fst exY) (snd exY) False
+  both "(3) target Y in identity form, exclude Y -> DENY"
+    [] (idPeerId y) (fst exY) (snd exY) False
+  both "(4) positive control: target Z /= Y, canonical, exclude Y -> ALLOW"
+    [] (idPeerId x) (fst exY) (snd exY) True
+  both "(5) include *, target a SHA-256 handle of an UNRECORDED key -> DENY"
+    [] (sha256Form w) ["*"] [] False
+  both "(5') antecedent: the same handle with its key recorded -> ALLOW"
+    [idPeerEntity w] (sha256Form w) ["*"] [] True
+  both "(6) include X identity, target X in SHA-256 form, X NOT recorded -> ALLOW"
+    [] (sha256Form x) [idPeerId x] [] True
+
 spec :: Spec
-spec = describe "R-g: resolve_peer_scope — §1.5 form canonicalization of `peers` (§5.2, 0.8.2.29)" $ do
+spec = rtSpec >> rgSpec
+
+rgSpec :: Spec
+rgSpec = describe "R-g: resolve_peer_scope — §1.5 form canonicalization of `peers` (§5.2, 0.8.2.29)" $ do
   it "regression: an identity-form include of X matches target X" $
     allows [] x (peersToken [idPeerId x] []) `shouldBe` True
 

@@ -1134,3 +1134,68 @@ let r_s1 ~check =
   Unix.close a;
   check "R-S1 a write to a hung-up client is EPIPE and the host survives"
     (first || second)
+
+(* SWEEP-RECIPE-0.8.3.13-to-0.8.3.19 R-T -- §5.2 canonical_peer_id on the TARGET operand
+   of the `peers` match (0.8.3.20, register F91). Every case is asserted at BOTH sites,
+   check_permission and the §1.4 PD-2 gate, as separate rows so a plant names its site.
+   No oracle check asks any of them; these rows are the gate.
+   PLANTS:
+     T1 match the target raw in [peers_match]           -> cases 1, 2, 5, 6
+     T2 delete canonical_peer_id's scope-embedded arm    -> case 6 (case 1 does NOT see
+        it: the fail-closed arm denies an unresolvable target anyway)
+     T3 match the raw target when it is unresolvable     -> case 5
+     T4 make [peers_match] always false                  -> case 4, case 5's antecedent, 6 *)
+let r_t ~check =
+  let x = Identity.of_seed (String.make 32 '\x91') and y = Identity.of_seed (String.make 32 '\x92') in
+  let fresh () = Peer.create ~seed ~open_grants:false () in
+  let stored (p : Peer.t) (id : Identity.t) = Store.put_entity p.Peer.store id.Identity.peer_entity; p in
+  let permits (p : Peer.t) target ?excl incl =
+    let exec =
+      Wire.make_execute ~request_id:"rt" ~uri:("/" ^ target ^ "/app/x") ~operation:"get"
+        ~params:Wire.empty_params ~author:caller.Identity.identity_hash ()
+    in
+    Capability.check_permission ~local_peer:p.Peer.local_peer ~granter_peer:p.Peer.local_peer
+      ~store:p.Peer.store exec (token_of [ peers_grant ?excl incl ]) ~handler_pattern:(abs p "system/tree")
+    = Capability.Allow
+  in
+  let gate_admits (p : Peer.t) target ?excl incl =
+    let echo = "system/handler/system/validate/echo" in
+    Capability.check_outbound_sub_dispatch ~local_peer:p.Peer.local_peer ~target_peer:target
+      ~handler_pattern:"system/validate/echo" ~operation:"echo" ~store:p.Peer.store
+      ~handler_grant:
+        (token_of
+           [ peers_grant ~handlers:[ "system/validate/echo" ] ~operations:[ "echo" ] ~resources:[ echo ]
+               ?excl incl ])
+      ~resource:(Cbor.Map [ (Cbor.Text "targets", text_arr [ echo ]) ])
+      ~cred:None []
+  in
+  let both what p target ?excl incl ~want =
+    check ("R-T " ^ what ^ " [check_permission]") (permits p target ?excl incl = want);
+    check ("R-T " ^ what ^ " [PD-2 gate]") (gate_admits p target ?excl incl = want)
+  in
+  let yi = y.Identity.peer_id and ys = sha256_form y in
+  (* Case 1 -- the discriminating vector: Y's key NOT recorded; the identity-form
+     exclude embeds it. PLANT T1. *)
+  both "case 1: include *, exclude Y; target Y SHA-256, Y not recorded -> deny"
+    (fresh ()) ys ~excl:[ yi ] [ "*" ] ~want:false;
+  (* Case 2 -- the same, Y recorded. PLANT T1. *)
+  both "case 2: include *, exclude Y; target Y SHA-256, Y recorded -> deny"
+    (stored (fresh ()) y) ys ~excl:[ yi ] [ "*" ] ~want:false;
+  (* Case 3 -- control: Y in identity form. *)
+  both "case 3: include *, exclude Y; target Y identity -> deny"
+    (fresh ()) yi ~excl:[ yi ] [ "*" ] ~want:false;
+  (* Case 4 -- positive control: Z != Y in canonical form, so the denials above are not
+     a grant that admits nothing. PLANT T4. *)
+  both "case 4: include *, exclude Y; target Z canonical -> allow"
+    (fresh ()) x.Identity.peer_id ~excl:[ yi ] [ "*" ] ~want:true;
+  (* Case 5 -- an unresolvable target does not satisfy even `*`. PLANT T3. *)
+  both "case 5: include *; target an UNRECORDED key's SHA-256 handle -> deny"
+    (fresh ()) (sha256_form x) [ "*" ] ~want:false;
+  (* ...and its antecedent: the SAME handle with the key recorded resolves, so case 5
+     denies for the reason it names, not because a SHA-256 target never matches. *)
+  both "case 5 ANTECEDENT: include *; the same handle, key recorded -> allow"
+    (stored (fresh ()) x) (sha256_form x) [ "*" ] ~want:true;
+  (* Case 6 -- the ONLY row that sees the scope-embedded arm: every DENY above denies
+     with or without it. PLANT T2. *)
+  both "case 6: include [X identity]; target X SHA-256, X not recorded -> allow"
+    (fresh ()) (sha256_form x) [ x.Identity.peer_id ] ~want:true
