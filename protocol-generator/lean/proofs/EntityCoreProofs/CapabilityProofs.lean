@@ -346,64 +346,54 @@ theorem grantsCovered_trans (hid : IdPatternTrans) (lp fA fB fC : String)
     (fun x y z hxy hyz => grantSubset_trans hid lp fA fB fC x y z hxy hyz)
     h1 h2
 
-/-- S-8's `expires_at` rule composes ONLY THROUGH A MIDDLE LINK THAT HAS ONE. Since
-2026-10-08 (post-0.8.3.25 rev 5) an absent `expires_at` is "not a later value": a child
-with none is accepted under a finite parent. So `A.exp = 100, B.exp = ∅, C.exp = 50`
-passes both edges and `A.exp ≤ C.exp` fails — the expiry half of T5a is no longer an
-unconditional transitivity, and this theorem states the exact condition under which it
-still is. The chain is nevertheless bounded by every ancestor's expiry, by a different
-route: `walk` checks `temporalOk` on EVERY link (`walk_allow_link_facts`), so a leaf is
-dead whenever any ancestor is — which is the text's own justification ("the link is dead
-when its parent is, because every link is checked"). -/
+/-- §5.6's `expires_at` rule composes along a chain UNCONDITIONALLY (landed §5.6's
+nil-vs-finite rule, restored by post-0.8.3.25 rev 14 S-8, 2026-10-12): if `A ≤ B` and
+`B ≤ C` in the "absent is infinite" order then `A ≤ C`. A finite `C` forces a finite `B`
+(else `B ≤ C` fails), which forces a finite `A`. Under revision 5's relaxation this held
+only through a middle link carrying an `expires_at`, and carried that as a hypothesis. -/
 theorem expiryNotLater_trans (A B C : EntityCore.Model.Entity)
-    (hB : EntityCore.Model.uintField B "expires_at" = none →
-      EntityCore.Model.uintField A "expires_at" = none ∨ EntityCore.Model.uintField C "expires_at" = none)
     (h1 : expiryNotLater A B = true) (h2 : expiryNotLater B C = true) :
     expiryNotLater A C = true := by
   unfold expiryNotLater at h1 h2 ⊢
   cases hc : EntityCore.Model.uintField C "expires_at" with
   | none => rfl
   | some ce =>
-    cases ha : EntityCore.Model.uintField A "expires_at" with
-    | none => rfl
-    | some ae =>
-      cases hb : EntityCore.Model.uintField B "expires_at" with
-      | none =>
-        rcases hB hb with h | h
-        · rw [ha] at h; exact absurd h (by simp)
-        · rw [hc] at h; exact absurd h (by simp)
-      | some be =>
+    cases hb : EntityCore.Model.uintField B "expires_at" with
+    | none => rw [hc, hb] at h2; exact absurd h2 (by simp)
+    | some be =>
+      cases ha : EntityCore.Model.uintField A "expires_at" with
+      | none => rw [hb, ha] at h1; exact absurd h1 (by simp)
+      | some ae =>
         rw [ha, hb] at h1; rw [hb, hc] at h2
         simp only [decide_eq_true_eq] at h1 h2 ⊢
         exact UInt64.le_trans h1 h2
 
-/-- §5.6 + S-8 attenuation composes along a delegation chain under `expiryNotLater_trans`'s
-condition on the middle link. Grant coverage composes unconditionally (`grantsCovered_trans`);
-the expiry half needs the middle link to carry an `expires_at` whenever both ends do (see
-`expiryNotLater_trans` for why, and for what bounds the chain without it). -/
+/-- §5.6 attenuation composes along a delegation chain, both halves unconditionally:
+grant coverage by `grantsCovered_trans`, expiry by `expiryNotLater_trans`. -/
 theorem isAttenuated_trans (hid : IdPatternTrans) (lp fA fB fC : String)
     (A B C : EntityCore.Model.Entity)
-    (hB : EntityCore.Model.uintField B "expires_at" = none →
-      EntityCore.Model.uintField A "expires_at" = none ∨ EntityCore.Model.uintField C "expires_at" = none)
     (h1 : isAttenuated lp fA fB A B = true) (h2 : isAttenuated lp fB fC B C = true) :
     isAttenuated lp fA fC A C = true := by
   unfold isAttenuated at h1 h2 ⊢
   simp only [Bool.and_eq_true] at h1 h2 ⊢
   exact ⟨grantsCovered_trans hid lp fA fB fC A B C h1.1 h2.1,
-         expiryNotLater_trans A B C hB h1.2 h2.2⟩
+         expiryNotLater_trans A B C h1.2 h2.2⟩
 
-/-- The relaxation is real, not an artefact of the statement: a child with NO `expires_at`
-under a parent that has one passes S-8's expiry half (rev 5). -/
-theorem expiryNotLater_absent_child (child parent : EntityCore.Model.Entity)
+/-- The refusal is real, not an artefact of the statement: a child with NO `expires_at`
+under a parent that has one FAILS §5.6's expiry half (landed nil-vs-finite rule; replaces
+revision 5's `expiryNotLater_absent_child`, which proved the withdrawn acceptance). -/
+theorem expiryNotLater_absent_child_finite_parent (child parent : EntityCore.Model.Entity)
+    (pe : UInt64)
+    (hp : EntityCore.Model.uintField parent "expires_at" = some pe)
     (hc : EntityCore.Model.uintField child "expires_at" = none) :
-    expiryNotLater child parent = true := by
-  unfold expiryNotLater; rw [hc]; split <;> simp_all
+    expiryNotLater child parent = false := by
+  unfold expiryNotLater; rw [hp, hc]
 
 #print axioms grantSubset_trans
 #print axioms grantsCovered_trans
 #print axioms expiryNotLater_trans
 #print axioms isAttenuated_trans
-#print axioms expiryNotLater_absent_child
+#print axioms expiryNotLater_absent_child_finite_parent
 
 -- ── T4: verdict factoring & time-stability ───────────────────────────────────
 
@@ -698,12 +688,11 @@ extracts each edge's `isAttenuated`, whose grant half `grantsCovered_trans` fold
 Combined with `verifyChain`'s root-granter-local check, this is the closed statement of
 "a requester only ever wields authority the local peer actually delegated."
 
-THE CONCLUSION NARROWED FROM `isAttenuated` TO `grantsCovered` ON 2026-10-08, and that is
-S-8 (post-0.8.3.25 rev 5), not a weakening of the check: an absent `expires_at` under a
-finite parent is now accepted, so the expiry half does not fold leaf-to-root
-(`expiryNotLater_trans` states when it does). Time is bounded instead per link —
-`walk_allow_link_facts` gives `temporalOk` on EVERY link of an allowed chain, so the leaf
-is valid only while every ancestor is.
+THE CONCLUSION IS `grantsCovered`, NOT `isAttenuated` (narrowed 2026-10-08 under rev 5's
+S-8 relaxation). Since 2026-10-12 (rev 14: landed §5.6's nil-vs-finite rule restored) the
+expiry half composes again (`expiryNotLater_trans`, now unconditional), so this could be
+widened back; it is left at grants, its statement unchanged. Time is ALSO bounded per link —
+`walk_allow_link_facts` gives `temporalOk` on EVERY link of an allowed chain.
 
 THE THREE NEW HYPOTHESES ARE THE F50/RULE-F BOUNDARY REACHING THE CAPSTONE, and each
 is only used where it is needed. `IdPatternTrans` and `IdPatternRefl` are the two

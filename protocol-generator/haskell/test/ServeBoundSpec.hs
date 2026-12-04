@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | R-c of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — the serve bound (§6.3
--- @serve_bound@, 0.8.3.2) and the default self-grant it falls back to (§6.8,
--- 0.8.2.3).
+-- @serve_bound@, 0.8.3.2). The default self-grant it fell back to (§6.8, 0.8.2.3)
+-- is deleted by revision 14 S-15.
 --
 -- No oracle check sees any of this: the pinned oracle implements no 0.8.3.x rule.
 -- These tests are the gate. Each names the PLANT that must turn it red.
@@ -17,7 +17,7 @@ module ServeBoundSpec (spec) where
 import Data.Text (Text)
 import Test.Hspec
 
-import EntityCore.Capability (defaultSelfGrant, grantPathFor)
+import EntityCore.Capability (grantPathFor)
 import EntityCore.Codec.Value (Value (..))
 import EntityCore.Model
 import EntityCore.Peer (Peer (..), serveBound)
@@ -36,28 +36,20 @@ boundGrants :: Maybe Entity -> Maybe Value
 boundGrants mb = mb >>= (`field` "grants")
 
 spec :: Spec
-spec = describe "R-c: serve_bound (§6.3, 0.8.3.2) and the default self-grant (§6.8, 0.8.2.3)" $ do
-  -- PLANT: `ownGrantsFor _ = []` again in Peer.hs.
-  it "the bootstrap system/tree own grant IS §6.8's default self-grant, not []" $ do
+spec = describe "R-c: serve_bound (§6.3, 0.8.3.2); no default self-grant (revision 14 S-15)" $ do
+  -- Revision 14 S-15 (2026-10-12): the default self-grant is DELETED for every
+  -- handler. Its two rows ("the bootstrap system/tree own grant IS the default",
+  -- "the default's shape") were deleted with it; the built-ins' declarations are
+  -- pinned in Rev14Spec B1. The tree's serve bound is now its declared max_scope.
+  -- PLANT: give system/tree an own grant again, or drop its max_scope.
+  it "system/tree's own grant is EMPTY and its serve bound is its declared max_scope" $ do
     h <- newH False
-    ownGrants h "system/tree" `shouldReturn` Just (VArray defaultSelfGrant)
+    ownGrants h "system/tree" `shouldReturn` Just (VArray [])
+    boundGrants <$> serveBound (hPeer h) "system/tree" `shouldReturn` Just (VArray [grantOf ["system/tree"] ["get", "put"] ["/*/*"]])
 
-  -- The default is pinned, so its shape is too: peers OMITTED (local only), not "*".
-  -- PLANT: add `(VText "peers", {include: ["*"]})` to defaultSelfGrant.
-  it "the default self-grant's shape: handlers *, operations *, resources /*/*, peers OMITTED" $
-    defaultSelfGrant
-      `shouldBe` [ VMap
-                     [ (VText "handlers", VMap [(VText "include", VArray [VText "*"])])
-                     , (VText "operations", VMap [(VText "include", VArray [VText "*"])])
-                     , (VText "resources", VMap [(VText "include", VArray [VText "/*/*"])])
-                     ]
-                 ]
-
-  -- B1 of the M1 round (post-0.8.3.25 S-15, rev 11): a handler a CALLER registers
-  -- with no scope gets an EMPTY grant; §6.8's default self-grant is for the
-  -- handlers the peer registers itself (the bootstrap rows above). This row asserted
-  -- the default until 2026-10-11 (RED against the rev-6 build once re-pointed).
-  -- PLANT: make register's final grantScope arm `defaultSelfGrant` again.
+  -- Revision 14 S-15: a handler declaring no scope gets an EMPTY grant (there is
+  -- no default for any handler). This row asserted the default until 2026-10-11.
+  -- PLANT: make register's final grantScope arm a wildcard again.
   it "a caller's register with neither requested_scope nor internal_scope takes an EMPTY grant, not the default [RED M1]" $ do
     h <- newH False
     registerApp h "rc-default" [] `shouldReturn` 200
@@ -95,7 +87,10 @@ spec = describe "R-c: serve_bound (§6.3, 0.8.3.2) and the default self-grant (�
 
   -- §6.8: "never absent". No own grant is no bound — a refusal, never "unbounded".
   -- PLANT: return a wildcard bound when the own grant is missing.
-  it "a handler with no own grant has NO bound (never unbounded)" $ do
+  -- Re-pointed 2026-10-12 from system/tree, which now declares max_scope (its
+  -- bound no longer falls back to its grant).
+  it "a handler with no own grant and no max_scope has NO bound (never unbounded)" $ do
     h <- newH False
-    unbindAt h "system/capability/grants/system/tree"
-    boundGrants <$> serveBound (hPeer h) "system/tree" `shouldReturn` Nothing
+    registerApp h "rc-nogrant" [] `shouldReturn` 200
+    unbindAt h "system/capability/grants/app/rc-nogrant"
+    boundGrants <$> serveBound (hPeer h) "app/rc-nogrant" `shouldReturn` Nothing

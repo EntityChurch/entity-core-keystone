@@ -613,15 +613,13 @@ let effective_targets ~local_peer (exec : Model.entity) : string list * bool =
    at §6.5 step 3, before any handler runs), and §6.3's signature names only
    handlers, operations and resources.
 
-   THE FRAME IS [local_peer], NOT THE GRANTER, AND THAT IS THE SPEC'S OWN SIGNATURE
-   RATHER THAN A CHOICE. §6.3's block reads
-   [matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)] --
-   there is no granter parameter to pass. §5.5a governs chain ATTENUATION, where
-   the subject is a pattern being compared against a parent's pattern; this call
-   site compares a CONCRETE LOCAL PATH the handler is about to touch. The first
-   [go] cut threaded the per-link granter frame in by analogy with §5.5a and was
-   wrong; the sibling [python] peer had it right and said so at the definition,
-   which is what caught it.
+   THE FRAME (superseded 2026-10-12 by revision 14 section 5, F93). This used to read the
+   grant's resources in [local_peer] for every authority, citing section 6.3's block
+   [matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)], and to
+   call the granter frame a mistaken analogy with section 5.5a. Revision 14 rules the
+   other way for a PRINCIPAL's capability: section 5.5a's "on every surface a target path
+   is matched" reaches here, so [check_path_permission_in] takes the granter's frame; the
+   serve bound and a handler's own grant keep the local one ([check_path_permission]).
 
    There is no caller-exclude set at this call site: the subject is a single
    concrete path, and the caller's exclusions have already been applied in deriving
@@ -634,7 +632,14 @@ let effective_targets ~local_peer (exec : Model.entity) : string list * bool =
    should -- coverage over an empty include list is false. And a MALFORMED path
    canonicalizes to [never_match], which matches no grant (§5.4), so it falls
    through to DENY rather than being matched against anything. *)
-let check_path_permission ~local_peer ~(operation : string) ~(path : string)
+(* REVISION 14 section 5 (F93): for a PRINCIPAL's capability, [grant.resources] is matched
+   in the frame of the capability's GRANTER ([~frame]); the path stays canonicalized
+   against [local_peer]. The serve bound and a handler's own grant, granted by the local
+   peer, keep the local frame -- [check_path_permission] below. A foreign-granted relative
+   pattern (`app/*`, the granter's app) read in the local frame made a listing show a
+   local entry the dispatch check refuses. Handlers stay on the local frame: a handler
+   pattern carries no peer segment (section 1.4 PD-2). *)
+let check_path_permission_in ~local_peer ~(frame : string) ~(operation : string) ~(path : string)
     ~(token : Model.entity) ~(handler_pattern : string) : bool =
   (* §6.3 (0.8.3.17): an authority that is null or not decodable as a capability
      DENIES. A non-capability entity carrying a covering [grants] array is not
@@ -649,8 +654,12 @@ let check_path_permission ~local_peer ~(operation : string) ~(path : string)
       constraints_declared ~constraint_keys:[] g
       && matches_scope ~local_peer ~kind:Path_scope handler_pattern g.handlers
       && matches_scope ~local_peer ~kind:Id_scope operation g.operations
-      && matches_scope ~local_peer ~kind:Path_scope cp g.resources)
+      && matches_scope ~local_peer:frame ~kind:Path_scope cp g.resources)
     (grants_of_token token)
+
+let check_path_permission ~local_peer ~(operation : string) ~(path : string)
+    ~(token : Model.entity) ~(handler_pattern : string) : bool =
+  check_path_permission_in ~local_peer ~frame:local_peer ~operation ~path ~token ~handler_pattern
 
 (* ── §6.3 serve_bound and check_caller_path (0.8.3.1 / 0.8.3.2) ──────────────── *)
 
@@ -708,9 +717,9 @@ let serve_bound ~(local_peer : string) ~store (pattern : string) : Cbor.t list o
    set alone is not row 1: on the principal's capability alone it omits the ceiling,
    and on the handler's grant alone it is the substitution §6.8 forbids."
    [check_path_permission] itself stays single-authority. *)
-let check_caller_path ~local_peer ~(operation : string) ~(path : string)
+let check_caller_path ~local_peer ~(principal_frame : string) ~(operation : string) ~(path : string)
     ~(principal : Model.entity) ~(ceiling : Cbor.t list) ~(handler_pattern : string) : bool =
-  check_path_permission ~local_peer ~operation ~path ~token:principal ~handler_pattern
+  check_path_permission_in ~local_peer ~frame:principal_frame ~operation ~path ~token:principal ~handler_pattern
   && (let bound =
         Model.make ~typ:"system/capability/token" (Cbor.Map [ (Cbor.Text "grants", Cbor.Array ceiling) ])
       in
@@ -939,15 +948,16 @@ let is_attenuated ~local_peer ~child_peer ~parent_peer (child : Model.entity) (p
   && List.for_all
     (fun c -> List.exists (fun p -> grant_subset ~local_peer ~child_peer ~parent_peer c p) pg)
     cg
-  (* S-8 (rev 5, section 5.7): a link's expires_at no later than its parent's,
-     compared exactly. "Outside that caveat, a link with no expires_at under a parent
-     that has one is accepted": an absent field is not a later value, and the link
-     dies with its parent because every link is checked. No other window comparison
-     is made -- not created_at, not not_before ("the comparison with the parent's
-     created_at is not made"). *)
+  (* Landed section 5.6 step 2, with S-8's section 5.7 edit (revision 14): a link's
+     expires_at no later than its parent's, compared exactly, AND the nil-vs-finite rule:
+     a child with no expires_at under a parent that has one is infinite, exceeds any
+     finite parent, and is refused ("Landed section 5.6's nil-vs-finite rule stands
+     unchanged"). Revision 12 had accepted it; revision 14 removes that arm. No other
+     window comparison is made -- not created_at, not not_before. *)
   && (match Model.uint_field parent "expires_at", Model.uint_field child "expires_at" with
       | Some pe, Some ce -> Int64.unsigned_compare ce pe <= 0
-      | _ -> true)
+      | Some _, None -> false
+      | None, _ -> true)
 
 (* S-8 (rev 5, section 5.7): "a link is refused when its created_at is later than
    F + S". Asked of DELEGATED links (the section 5.7 rule); a root's future created_at
@@ -1320,17 +1330,6 @@ let is_revoked ~local_peer ~store (capability : Model.entity)
           | Some parent -> walk (current.Model.hash :: visited) parent)
   in
   walk [] capability
-
-(* [chain_earliest_expiry] -- B4 (S-7, restated by revision 11): a marker's
-   expires_at is the earliest expires_at on the target's chain WHEN THAT CHAIN RESOLVES
-   HERE (through the request's view, to its root); otherwise it is absent and the marker
-   is permanent. Until 2026-10-11 a chain that stopped resolving part-way answered the
-   minimum over the links it had walked -- a lifetime for a record whose chain was never
-   seen whole. *)
-let chain_earliest_expiry ~resolve_fn (target : Model.entity) : int64 option =
-  match collect_chain target ~resolve_fn with
-  | Error _ -> None
-  | Ok chain -> min_defined (List.map (fun l -> Model.uint_field l "expires_at") chain)
 
 (* verify_request (§5.2) returns the verdict the dispatcher maps:
      - authentication-class failures -> 401;

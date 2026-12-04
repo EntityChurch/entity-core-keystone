@@ -1,7 +1,8 @@
 package peer
 
 // R-c of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 — the serve bound (§6.3 serve_bound,
-// 0.8.3.2) and the default self-grant it falls back to (§6.8, 0.8.2.3).
+// 0.8.3.2). (The default self-grant it fell back to, §6.8 0.8.2.3, is deleted by
+// revision 14 S-15.)
 //
 // No oracle check sees any of this: the oracle at 6da96a7 implements no 0.8.3.x
 // rule. These tests are the gate. Each names the PLANT that must turn it red.
@@ -46,56 +47,12 @@ func registerDemo(t *testing.T, p *Peer, pattern string, extra ...cbor.Pair) {
 	}
 }
 
-// PLANT: bind `cbor.Value{Kind: cbor.KindArray}` again in bootstrapHandlerEntities.
-func TestRcBootstrapTreeTakesTheDefaultSelfGrant(t *testing.T) {
-	p, err := NewPeer(make([]byte, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := encodeOrFail(t, grantsAt(t, p, "system/tree")), encodeOrFail(t, defaultSelfGrant()); !bytes.Equal(got, want) {
-		t.Fatalf("system/tree own grant is not §6.8's default self-grant — an empty grant is the serve bound " +
-			"of every handler without max_scope, and refuses every row-1 tree access")
-	}
-}
+// (DELETED 2026-10-12 with the default self-grant, revision 14 S-15:
+// TestRcBootstrapTreeTakesTheDefaultSelfGrant, TestRcDefaultSelfGrantShape,
+// TestRcRegisterWithNoScopeTakesTheDefault. Their inverses are rev14_test.go's
+// TestRev14BuiltinsDeclareTheirScope and TestRev14OwnRegistrationGetsNoDefault.)
 
-// The default is pinned, so its shape is too: peers OMITTED (local only), not "*".
-// PLANT: add `peers: []string{"*"}` to defaultSelfGrant.
-func TestRcDefaultSelfGrantShape(t *testing.T) {
-	recs := grantsOfToken(mustEntity("system/capability/token", cbor.NewMap(cbor.Entry("grants", defaultSelfGrant()))))
-	if len(recs) != 1 {
-		t.Fatalf("want 1 grant entry, got %d", len(recs))
-	}
-	g, err := cbor.Encode(defaultSelfGrant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(g, []byte("peers")) {
-		t.Fatalf("default self-grant names `peers`; §6.8 pins it OMITTED so it defaults to the local peer")
-	}
-	for name, s := range map[string][]string{"handlers": recs[0].handlers.incl, "operations": recs[0].operations.incl, "resources": recs[0].resources.incl} {
-		want := "*"
-		if name == "resources" {
-			want = "/*/*"
-		}
-		if len(s) != 1 || s[0] != want {
-			t.Errorf("%s = %v, want [%q]", name, s, want)
-		}
-	}
-}
-
-// PLANT: initialize grantScope to `cbor.Value{Kind: cbor.KindArray}` in register.
-func TestRcRegisterWithNoScopeTakesTheDefault(t *testing.T) {
-	p, err := NewPeer(make([]byte, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	registerDemo(t, p, "app/rc-default")
-	if got, want := encodeOrFail(t, grantsAt(t, p, "app/rc-default")), encodeOrFail(t, defaultSelfGrant()); !bytes.Equal(got, want) {
-		t.Fatalf("a handler registered with neither requested_scope nor internal_scope did not get the default self-grant")
-	}
-}
-
-// Antecedent of the test above: an EXPLICIT empty scope is kept ("MAY be empty").
+// An EXPLICIT empty scope is kept ("MAY be empty").
 // PLANT: treat an empty internal_scope as absent.
 func TestRcRegisterWithExplicitEmptyScopeKeepsIt(t *testing.T) {
 	p, err := NewPeer(make([]byte, 32))
@@ -153,8 +110,11 @@ func TestRcServeBoundAbsentGrantIsNotUnbounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.store.Unbind(grantPathFor(p.localPeer, "system/tree"))
-	if _, ok := p.serveBound("system/tree"); ok {
+	// (system/tree declares max_scope since revision 14, so the subject is a handler
+	// with no declared bound.)
+	registerDemo(t, p, "app/rc-nogrant", cbor.Entry("internal_scope", cbor.Value{Kind: cbor.KindArray}))
+	p.store.Unbind(grantPathFor(p.localPeer, "app/rc-nogrant"))
+	if _, ok := p.serveBound("app/rc-nogrant"); ok {
 		t.Fatal("serveBound answered a bound for a handler with no own grant")
 	}
 }

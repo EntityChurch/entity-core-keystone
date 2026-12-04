@@ -290,7 +290,11 @@ extension Peer {
             ("grantee", .bytes(remoteIdentityHash)),
             ("created_at", .uint(createdAt)),
         ]
-        if let ttl = entry?.data.uintAt("ttl_ms"), let exp = Capability.addTTL(createdAt, ttl) {
+        // The entry's `ttl_ms` (B2, rev 11) and, for an entry `configure` wrote at a caller's
+        // request, the entry's own `expires_at` (revision 14 S-15: "its token's `expires_at`
+        // is no later than the entry's") — the earlier of the two.
+        if let exp = Capability.minDefined([Capability.addTTL(createdAt, entry?.data.uintAt("ttl_ms")),
+                                            entry?.data.uintAt("expires_at")]) {
             fields.append(("expires_at", .uint(exp)))
         }
         // Mint a token granted TO the remote identity, rooted at our authority.
@@ -313,12 +317,32 @@ extension Peer {
     /// v7.64 dual-form lookup): exact by identity-hash hex, then by Base58 peer-id, then
     /// `default`. `nil` = none (the floor only). Also `request`'s step 2 (F1); there a
     /// caller whose peer-id is not derivable here (`nil`) matches by hex, then `default`.
+    ///
+    /// Revision 14 S-15 (rev-14 M1 round, B4b): "a mint under an entry (`request`, the
+    /// handshake, `renew`) refuses an expired or revoked entry as no entry". An entry that is
+    /// not LIVE (`entryIsLive`) is read as if it were not written — the lookup goes on to the
+    /// next key, as for any absent entry. ⚠ The text does not say whether a dead exact entry
+    /// still suppresses the `default` fallback; "as no entry" is read literally (it does not).
     func matchedPolicyEntry(identityHashHex: String, peerID: String?) async -> Entity? {
         let prefix = "/" + localPeerID + "/system/capability/policy/"
         for key in [identityHashHex, peerID, "default"].compactMap({ $0 }) {
-            if let e = await store.getAt(path: prefix + key) { return e }
+            if let e = await store.getAt(path: prefix + key), await entryIsLive(e) { return e }
         }
         return nil
+    }
+
+    /// An entry is live unless its own `expires_at` has passed (S-8's predicate, no start),
+    /// or its `parent` — the token of the caller whose `configure` wrote it — does not resolve
+    /// in durable state, is not valid now (S-8), or is revoked (S-7's `is_revoked`, which walks
+    /// the parent's own chain). S-15 rule 3 checks the link's validity and revocation; no §5.5
+    /// linkage is run across it. An entry the peer wrote itself carries neither field.
+    func entryIsLive(_ e: Entity) async -> Bool {
+        let now = nowMillis()
+        if Capability.validity(start: nil, end: e.data.uintAt("expires_at"), f: now) != .valid { return false }
+        guard let ph = e.data.bytesAt("parent") else { return true }
+        guard let parent = await store.getByHash(ph) else { return false }
+        if Capability.linkValidity(parent, now: now) != .valid { return false }
+        return !(await isRevoked(cap: parent, capHash: ph, snapshot: [:]))
     }
 
     // MARK: - Tree handler (§6.3)

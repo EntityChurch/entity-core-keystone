@@ -201,7 +201,28 @@
 #         counted: R4b's and M's marker rows (no revoked_by), B4's (a marker is bound),
 #         and the r4MultiRoot / rbQuorum / r56Multi fixtures lose `audience`.
 #         PROOF_FLOOR 48 unchanged (no proof touched).
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-1242}"
+#   1303 = 1242 - 8 + 69, REVISIONS 13 + 14 of the core proposal (2026-10-12,
+#         output/scratch/rev14-m1-brief.md). DELETED with the mechanisms they tested: R-c's
+#         three default-self-grant rows (the default is gone), r56B's two acceptance rows (a
+#         link with no expires_at under a finite parent; landed §5.6 refuses it), r56M's and
+#         m11B4's marker-expires_at rows, r12 X3's rev-12 revocation render (7eabc485…).
+#         ADDED `r14Cases` 69: X1 4 · X2 3 · B1/X3 11 (declared built-in scopes + the own-write
+#         gate) · K-37/B2/B5 13 · K-38 register 2 · configure K-37/B3/B5 7 (incl. this peer's
+#         policy-entry render fd7e1f50… and its not-the-corpus row) · K-38 configure 4 · B3/B4
+#         expiry 4 · K-38/B4 expired tokens 3 · B7 4 · B8 5 · B9 5 · C 3. RED first: 1264 pass
+#         · 38 fail of 1302 against the rev-12 tree (the render row was then split in two).
+#         Re-pointed, not counted: ruMint / caMint / qrMintRaw's delegate arm presents a parent
+#         the local peer holds (B9: parent.grantee == caller). PROOF_FLOOR 48 unchanged
+#         (`expiryNotLater_trans` / `isAttenuated_trans` lose their middle-link hypothesis;
+#         `expiryNotLater_absent_child` replaced by `expiryNotLater_absent_child_finite_parent`).
+#   1308 = + 5 `r14TreeCases` (2026-10-12, rev 14 S-15 B1 for the tree): system/tree's own
+#         grant is EMPTY; its /*/* get/put moves to its handler entity's max_scope, the §6.8
+#         row-1 serve bound (go/haskell/swift shape). Rows: an own-grant check of a tree
+#         write is refused · max_scope declared · serveBound = it · caller put 200 · caller
+#         get 200. r14's B1 tree row re-pointed (expects []), R-c's Rc7 row re-pointed to
+#         system/capability (the tree's bound no longer falls to its own grant); not counted.
+#         RED first: 1305 pass · 3 fail of 1308. PROOF_FLOOR 48 unchanged.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-1308}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

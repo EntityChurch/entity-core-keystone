@@ -312,13 +312,13 @@ let q2 ~check =
       | "request" -> Model.make ~typ:"system/capability/request" (Cbor.Map [ (Cbor.Text "grants", Cbor.Array grants) ])
       | _ ->
           Model.make ~typ:"system/capability/delegate-request"
-            (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes caller_cap.Model.hash); (Cbor.Text "grants", Cbor.Array grants) ])
+            (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes (held_parent p caller_cap).Model.hash); (Cbor.Text "grants", Cbor.Array grants) ])
     in
     let exec =
       Wire.make_execute ~request_id:"q2" ~uri:"system/capability" ~operation:op ~params
         ~author:p.Peer.identity.Identity.identity_hash ()
     in
-    code_of (Peer.capability_handler p exec ~caller_cap:(Some caller_cap))
+    code_of (Peer.capability_handler p ~included:(inc [ held_parent p caller_cap ]) exec ~caller_cap:(Some caller_cap))
   in
   let m l = Cbor.Map (List.map (fun (k, v) -> (Cbor.Text k, v)) l) in
   let ill =

@@ -61,16 +61,15 @@ spec = describe "A-HS-009: §9.5 53-type registry render byte-diff" $ do
 -- corpus's digest, ours). The corpus at @shared/test-vectors/type-registry/@ is not
 -- this peer's to edit; when it moves, the entry goes.
 --
--- Revision 12 (2026-10-11): @system/capability/multi-granter@ is BACK on the corpus
--- (landed 0.8.3.25, @3b9cd006…@) — the rev-6 @audience@ is withdrawn, so its row is
--- the ordinary byte-identical one again. @system/capability/revocation@ gains S-7's
--- optional @expires_at@ (@revoked_by@ is withdrawn and was never rendered here).
--- The second digest below is THIS PEER'S RENDER of the revision-12 shape, not a
--- shared corpus vector.
+-- Revision 14 (2026-10-12): @system/capability/revocation@ is BACK on the corpus
+-- (@959ece55…@) — revision 13 §0.4 withdrew the marker's @expires_at@, so its row is
+-- the ordinary byte-identical one again. @system/capability/policy-entry@ gains
+-- S-15's optional @expires_at@ and @parent@. The second digest below is THIS PEER'S
+-- RENDER of the revision-14 shape, not a shared corpus vector.
 aheadOfCorpus :: [(Text, (Text, Text))]
 aheadOfCorpus =
-  [ ( "system/capability/revocation"
-    , ("959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584", "7eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b")
+  [ ( "system/capability/policy-entry"
+    , ("35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482")
     )
   ]
 

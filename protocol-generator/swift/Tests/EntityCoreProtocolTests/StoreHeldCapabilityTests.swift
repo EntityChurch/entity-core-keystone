@@ -12,8 +12,15 @@
 // The two INCLUDED cases are the antecedent: they pin that the fixture capability is
 // valid (in-scope read allowed) and genuinely narrow (out-of-scope read refused), so a
 // verdict on the STORE-HELD route is attributable to the route and nothing else.
-// The store-held in-scope case pins that the store route is accepted at all — without
-// it, a 403 on the out-of-scope store case could be verifyRequest refusing the route.
+// REVISED 2026-10-12 (rev-14 M1 round): THERE IS NO STORE ROUTE. Landed §5.8 — "the
+// **entire chain** MUST be in the envelope's `included` map" — and rev 14 S-10 ("every
+// consumer resolves a request's entities through the request's view ... a resolution that
+// fails there is a refusal, never a fallback"). This file used to pin that a store-held
+// capability presented by hash was ACCEPTED in scope; that was the fail-open itself. It was
+// unreachable on the wire only while nothing persisted a presented capability: rev 14's B5
+// `persistAuthority` writes the token presented to register/configure into the content
+// store, and the census's `security.capability_not_in_included` (which re-presents the
+// session token by hash) then answered 200. Both store cases below are now 403.
 
 import XCTest
 import Foundation
@@ -95,14 +102,32 @@ final class StoreHeldCapabilityTests: XCTestCase {
         XCTAssertEqual(status, 403, "fixture capability is not narrow — the store case below would prove nothing")
     }
 
-    // --- the route: a store-held capability is accepted at all ----------------------
+    // --- §5.8 / S-10: a capability absent from `included` is refused, store or no store
 
-    func testStoreHeldNarrowCapReadsInScope() async throws {
+    /// BEFORE (until 2026-10-12) this was `testStoreHeldNarrowCapReadsInScope` and asserted
+    /// NOT 403 — the store route accepted. The census's capability_not_in_included shape.
+    func testStoreHeldCapNotInIncludedIsRefusedInScope() async throws {
         let f = try await fixture()
         await storeCap(f)
         let (status, code) = try await get(f, path: "public/x", includeCap: false)
-        XCTAssertNotEqual(status, 401, "the store route is refused at authentication: \(code ?? "")")
-        XCTAssertNotEqual(status, 403, "the store route is refused at authorization: \(code ?? "")")
+        XCTAssertEqual(status, 403,
+                       "§5.8/S-10: a capability absent from `included` resolved from the store — answered \(status.map(String.init) ?? "nil") \(code ?? "")")
+    }
+
+    /// The census case exactly: the store holds the token because B5's `persistAuthority`
+    /// wrote it (as `register`/`configure` do for the token presented to them), and the
+    /// same token is then presented by hash only. Persisting authority for a handler's
+    /// grant must not make that token presentable without carriage.
+    func testPersistedAuthorityIsNotAPresentedCapability() async throws {
+        let f = try await fixture()
+        var view: [HashKey: Entity] = [:]
+        for b in [f.cap, f.capSig, f.localPeer, client.peerEntity] { view[HashKey(b.hash)] = b.entity }
+        await f.peer.persistAuthority(f.cap.entity, view: view)
+        let persisted = await f.peer.store.getByHash(f.cap.hash)
+        XCTAssertNotNil(persisted, "antecedent: persistAuthority did not store the link")
+        let (status, code) = try await get(f, path: "public/x", includeCap: false)
+        XCTAssertEqual(status, 403,
+                       "a persisted link was accepted as the presented capability — answered \(status.map(String.init) ?? "nil") \(code ?? "")")
     }
 
     // --- S-1: the same capability, by the store route, may not exceed its scope ----

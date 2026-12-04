@@ -47,31 +47,37 @@ type bootstrapSpec struct {
 	// must be NARROW wherever the handler dispatches onward, or compose and
 	// bypass agree on every input and nothing can discriminate between them.
 	ownGrants func(*Peer) cbor.Value
+
+	// maxScope is the handler's declared SERVE BOUND (§6.3 max_scope), bound onto its
+	// handler entity. nil = none: the serve bound is then the own grant.
+	maxScope func() cbor.Value
 }
 
 func coreBootstrapSpecs() []bootstrapSpec {
 	return []bootstrapSpec{
 		{"system/tree", "Tree", []opSpec{{"get", "", ""}, {"put", "", ""}},
-			func(p *Peer) handler { return treeHandler{p} }, nil},
+			func(p *Peer) handler { return treeHandler{p} }, nil, treeMaxScope},
 		{"system/handler", "Handlers", []opSpec{
 			{"register", "system/handler/register-request", "system/handler/register-result"},
 			{"unregister", "system/handler/unregister-request", ""}},
-			func(p *Peer) handler { return handlersHandler{p} }, nil},
+			func(p *Peer) handler { return handlersHandler{p} },
+			func(*Peer) cbor.Value { return handlersHandlerScope() }, nil},
 		{"system/capability", "Capability", []opSpec{
 			{"request", "system/capability/request", "system/capability/grant"},
 			{"revoke", "system/capability/revoke-request", ""},
 			{"configure", "system/capability/policy-entry", ""},
 			{"delegate", "system/capability/delegate-request", "system/capability/grant"}},
-			func(p *Peer) handler { return capabilityHandler{p} }, nil},
+			func(p *Peer) handler { return capabilityHandler{p} },
+			func(*Peer) cbor.Value { return capabilityHandlerScope() }, nil},
 		{"system/protocol/connect", "Connect", []opSpec{{"hello", "", ""}, {"authenticate", "", ""}},
-			func(p *Peer) handler { return connectHandler{p} }, nil},
+			func(p *Peer) handler { return connectHandler{p} }, nil, nil},
 	}
 }
 
 func conformanceBootstrapSpecs() []bootstrapSpec {
 	return []bootstrapSpec{
 		{"system/validate/echo", "validate-echo", []opSpec{{"echo", "", ""}},
-			func(p *Peer) handler { return echoHandler{p} }, nil},
+			func(p *Peer) handler { return echoHandler{p} }, nil, nil},
 		{"system/validate/dispatch-outbound", "validate-dispatch-outbound", []opSpec{{"dispatch", "", ""}},
 			func(p *Peer) handler { return dispatchOutboundHandler{p} },
 			// NARROW BY DESIGN, and the narrowness is what makes the §6.8
@@ -80,13 +86,7 @@ func conformanceBootstrapSpecs() []bootstrapSpec {
 			// NOTHING else: with a wide grant, consulting it and skipping it give
 			// the same answer on every input, so the confused-deputy
 			// discriminator cannot fire and a bypass reads as conformant.
-			func(p *Peer) cbor.Value {
-				return valList(grantSpec{
-					handlers:   []string{"system/validate/echo"},
-					operations: []string{"echo"},
-					resources:  []string{"system/handler/system/validate/echo"},
-				}.toCbor())
-			}},
+			func(*Peer) cbor.Value { return dispatchOutboundScope() }, nil},
 	}
 }
 
@@ -110,9 +110,11 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 	for i, o := range spec.ops {
 		opPairs[i] = cbor.Pair{Key: cbor.Text(o.op), Val: opSpecCbor(o.inputType, o.outputType)}
 	}
-	p.store.Bind("/"+local+"/"+spec.pattern, mustEntity("system/handler", cbor.NewMap(
-		cbor.Entry("interface", cbor.Text("system/handler/"+spec.pattern)),
-	)))
+	hpairs := []cbor.Pair{cbor.Entry("interface", cbor.Text("system/handler/"+spec.pattern))}
+	if spec.maxScope != nil {
+		hpairs = append(hpairs, cbor.Entry("max_scope", spec.maxScope()))
+	}
+	p.store.Bind("/"+local+"/"+spec.pattern, mustEntity("system/handler", cbor.NewMap(hpairs...)))
 	p.store.Bind("/"+local+"/system/handler/"+spec.pattern, mustEntity("system/handler/interface", cbor.NewMap(
 		cbor.Entry("pattern", cbor.Text(spec.pattern)),
 		cbor.Entry("name", cbor.Text(spec.name)),
@@ -122,14 +124,13 @@ func (p *Peer) bootstrapHandlerEntities(spec bootstrapSpec) {
 	// `system/capability/grants/{pattern}` and a handler with no valid grant does
 	// not run — so this bind is not optional bookkeeping.
 	//
-	// A handler that declares NO scope takes §6.8's pinned DEFAULT SELF-GRANT
-	// (0.8.2.3), never `[]`. This bound `[]` until 2026-10-01, on the reasoning that
-	// an empty grant suits a handler that never dispatches onward. That was harmless
-	// while nothing read the grant as a ceiling, and wrong by the text throughout:
-	// "an implementation that reads `[]` literally produces handlers that cannot
-	// function". Under 0.8.3.2 the grant IS the serve bound of every handler that
-	// declares no max_scope, so `[]` on system/tree refuses every row-1 tree access.
-	grants := defaultSelfGrant()
+	// A handler that declares NO scope gets an EMPTY grant (revision 14 S-15: the
+	// default self-grant is deleted for every handler, built-ins included; each declares
+	// what it needs below). BEFORE (2026-10-01 until 2026-10-12): §6.8's pinned default
+	// self-grant (0.8.2.3, the whole local store), adopted because under 0.8.3.2 the
+	// grant IS the serve bound of every handler that declares no max_scope, so `[]` on
+	// system/tree refused every row-1 tree access. system/tree now declares max_scope.
+	grants := valList()
 	if spec.ownGrants != nil {
 		grants = spec.ownGrants(p)
 	}
@@ -200,4 +201,54 @@ func NewPeer(seed []byte, opts ...Option) (*Peer, error) {
 	}
 
 	return p, nil
+}
+
+// ── declared scopes (S-15, revision 14: no default self-grant) ───────────────
+//
+// Every built-in receives exactly the scope it declares. A built-in's own writes are
+// expressed as `system/tree:put` on the paths it writes (that is what binding a path
+// is), and ownPut checks each against the handler's own grant before the bind.
+
+// treeMaxScope is system/tree's SERVE BOUND (§6.3 max_scope): the tree serves every
+// caller-directed path of the local store, and the caller's capability narrows it.
+// The tree writes nothing under its own grant, so its own grant is empty.
+func treeMaxScope() cbor.Value {
+	return valList(grantSpec{
+		handlers:   []string{"system/tree"},
+		operations: []string{"get", "put"},
+		resources:  []string{"*", "/*/*"},
+	}.toCbor())
+}
+
+// handlersHandlerScope: register writes the handler entity at its pattern (any local
+// path outside system/*, so `*`), the interface, the grant, the grant's signature, the
+// associated types, and — B5 — the presented chain's link signatures at each granter's
+// §3.5 slot, which may be a foreign namespace region of the local store.
+// unregister unbinds the first three.
+func handlersHandlerScope() cbor.Value {
+	return valList(grantSpec{
+		handlers:   []string{"system/tree"},
+		operations: []string{"put"},
+		resources:  []string{"*", "/*/system/signature/*"},
+	}.toCbor())
+}
+
+// capabilityHandlerScope: configure writes policy entries, revoke writes markers, and
+// both persist the presented chain's link signatures (B5). request and delegate write
+// nothing.
+func capabilityHandlerScope() cbor.Value {
+	return valList(grantSpec{
+		handlers:   []string{"system/tree"},
+		operations: []string{"put"},
+		resources:  []string{"system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"},
+	}.toCbor())
+}
+
+// dispatchOutboundScope: GUIDE-CONFORMANCE §7a.1's narrow onward scope.
+func dispatchOutboundScope() cbor.Value {
+	return valList(grantSpec{
+		handlers:   []string{"system/validate/echo"},
+		operations: []string{"echo"},
+		resources:  []string{"system/handler/system/validate/echo"},
+	}.toCbor())
 }

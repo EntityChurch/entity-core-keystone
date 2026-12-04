@@ -147,7 +147,20 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #         B3 14 + D5 4 + D6 6 + D7 2, m1_fix11 F2 9) -- named, not lost. + 46 new rows
 #         (X1 20, X2 5, X3 7, X4 3, C1 2, C2 4, C3 3, C4 2).
 #         Red first: 38 FAIL rows of 1310 executed (the revision-11 src).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1310}"
+#  1417 = 1310 - 12 + 119 (2026-10-12, M1 to proposal revisions 13 + 14; test/m1_rev14.ml).
+#         The floor would have DROPPED by 12 rows that asserted DELETED mechanisms -- the
+#         marker's expires_at (m1_s7 S7a 1, m1_rev56 M1/M2 2, m1_rev11 B4 1, m1_rev12 X2 3),
+#         revision 12's S-8 acceptance arm (m1_rev56 L4 1), the default self-grant (m1_rules
+#         R-c RC1-RC3 3, m1_rev11 B1 1). + 119 new rows (X1-X3, B1-B9, the confirms).
+#         Re-pointed, count unchanged: R-d 6e (S-8's capability_expired), R-a's caller
+#         capability (names its granter), every in-process delegate fixture (a held
+#         parent), m1_rev12 C4 (refused, nothing minted).
+#         Red first: "selftest: 61 of 1429 FAILED" (the revision-12 src, own_tree_access and
+#         the section-6.3 frame stubbed to their pre-change answers).
+#  1423 = 1417 + 6 (2026-10-12, revision 14 B1: system/tree's own grant is [] and its /*/*
+#         get+put is its max_scope = serve bound; test/m1_rev14.ml B1). Red first:
+#         "selftest: 5 of 1423 FAILED" (the tree declaring /*/* as its own grant).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-1423}"
 
 core() {
   local out

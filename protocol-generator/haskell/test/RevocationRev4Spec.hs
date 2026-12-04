@@ -24,7 +24,7 @@
 module RevocationRev4Spec (spec) where
 
 import qualified Data.ByteString as BS
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Word (Word64, Word8)
 import Test.Hspec
@@ -254,11 +254,15 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves i
       checkPathPermission lp "get" path (tokOf (withConstraints treeG undeclared)) "system/tree" `shouldBe` False
       checkPathPermission lp "get" path (tokOf (withConstraints treeG (VMap []))) "system/tree" `shouldBe` True
 
-  describe "(8) system/handler unregister is authorized like register (D6: nothing reserved)" $
-    -- RED against the rev-6 build (403 permission_denied, the marker kept). A token
-    -- that covers the unbind un-revokes: that is what the token grants, and landed
-    -- §6.2 forbids a mechanism that would stop it.
-    it "[RED] unregister naming a revocation marker, covered: 200, the marker unbound, the chain served again" $ do
+  describe "(8) system/handler unregister writes under the handlers handler's OWN grant (revision 14 S-15, B1)" $
+    -- Re-pointed 2026-10-12. Until revision 14 the handlers handler held the
+    -- default self-grant (/*/*), so a caller covering the unbind un-revoked through
+    -- unregister (200, the marker unbound). Now the handler holds exactly what it
+    -- declares — the paths a registration writes, nothing under
+    -- system/capability/revocations/ — so the unbind is refused 403
+    -- capability_denied and the marker survives. The caller's own capability is not
+    -- what refuses it (it covers the unbind); the handler's grant is.
+    it "unregister naming a revocation marker, covered by the caller: 403 capability_denied (the handler's own grant), the marker kept" $ do
       h <- newH True
       let c = chainFor h []
           bundle = cBundle c ++ peers [hClient h]
@@ -272,6 +276,6 @@ spec = describe "S-7 / S-13 revision 4 (post-0.8.3.25), as the M1 round leaves i
       sc <$> call h [unregCap] "system/handler" "unregister"
         (makeEntity "system/handler/unregister-request" (VMap []))
         (Just (treeGetResource ["system/handler/" <> rel] []))
-        `shouldReturn` (200, Nothing)
-      getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isNothing)
-      echoBy w (cLink c) bundle `shouldReturn` (200, Nothing)
+        `shouldReturn` (403, Just "capability_denied")
+      getAt h (markerPath h (cLink c)) >>= (`shouldSatisfy` isJust)
+      echoBy w (cLink c) bundle `shouldReturn` (403, Just "capability_revoked")

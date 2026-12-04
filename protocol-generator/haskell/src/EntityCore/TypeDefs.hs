@@ -278,14 +278,12 @@ allTypes =
       [ ("grants", farray spGrantEntry)
       , ("ttl_ms", opt (fref "primitive/uint"))
       ]
-    -- Revision 12 S-7: the marker gains an optional `expires_at` (the earliest
-    -- on the target's chain when it resolves here). AHEAD of the shared corpus;
-    -- TypeRegistrySpec pins this peer's render by hash.
+    -- Landed shape (revision 13 §0.4 withdrew the marker's `expires_at`): the
+    -- corpus vector again.
   , def "system/capability/revocation" `withFields`
       [ ("token", fref "system/hash")
       , ("revoked_at", fref "primitive/uint")
       , ("reason", opt (fref "primitive/string"))
-      , ("expires_at", opt (fref "primitive/uint"))
       ]
   , def "system/capability/revoke-request" `withFields`
       [ ("token", fref "system/hash")
@@ -301,10 +299,16 @@ allTypes =
       , ("max_delegation_ttl", opt (fref "primitive/uint"))
       , ("no_delegation", opt (fref "primitive/bool"))
       ]
+    -- Revision 14 S-15: `expires_at` and `parent`, set by configure from the
+    -- presented capability, absent on an entry the peer writes itself. AHEAD of
+    -- the shared corpus; TypeRegistrySpec pins THIS PEER'S RENDER of the revision-14
+    -- shape by hash — it is not a corpus vector.
   , def "system/capability/policy-entry" `withFields`
       [ ("grants", farray spGrantEntry)
       , ("peer_pattern", fref "primitive/string")
+      , ("expires_at", opt (fref "primitive/uint"))
       , ("notes", opt (fref "primitive/string"))
+      , ("parent", opt (fref "system/hash"))
       , ("ttl_ms", opt (fref "primitive/uint"))
       ]
   , def "system/capability/token" `withFields`

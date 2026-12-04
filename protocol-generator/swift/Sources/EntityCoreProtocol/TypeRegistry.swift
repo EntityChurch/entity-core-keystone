@@ -232,14 +232,12 @@ public enum TypeRegistry {
             ("grants", arrayOf(spGrantEntry)),
             ("ttl_ms", opt(ref("primitive/uint"))),
         ]),
-        // Proposal rev 12 S-7 adds the optional `expires_at` (the earliest on the revoked
-        // chain when it resolves here). AHEAD of the harvested corpus, which carries the
-        // landed 0.8.3.25 shape; this peer's render is pinned in TypeRegistryTests.
+        // The LANDED 0.8.3.25 shape, byte-identical to the corpus (rev-14 M1 round, X1:
+        // revision 13 §0.4 withdraws rev 12 S-7's optional `expires_at`).
         TypeDef(name: "system/capability/revocation", fields: [
             ("token", ref("system/hash")),
             ("revoked_at", ref("primitive/uint")),
             ("reason", opt(ref("primitive/string"))),
-            ("expires_at", opt(ref("primitive/uint"))),
         ]),
         TypeDef(name: "system/capability/revoke-request", fields: [
             ("token", ref("system/hash")),
@@ -255,11 +253,17 @@ public enum TypeRegistry {
             ("max_delegation_ttl", opt(ref("primitive/uint"))),
             ("no_delegation", opt(ref("primitive/bool"))),
         ]),
+        // Revision 14 S-15 adds `expires_at` (timestamp, optional) and `parent` (`system/hash`,
+        // optional), set by `configure` from the caller's presented capability and absent on
+        // an entry the peer writes itself. AHEAD of the harvested corpus, which carries the
+        // landed 0.8.3.25 shape; this peer's render is pinned in TypeRegistryTests.
         TypeDef(name: "system/capability/policy-entry", fields: [
             ("grants", arrayOf(spGrantEntry)),
             ("peer_pattern", ref("primitive/string")),
             ("notes", opt(ref("primitive/string"))),
             ("ttl_ms", opt(ref("primitive/uint"))),
+            ("expires_at", opt(ref("primitive/uint"))),
+            ("parent", opt(ref("system/hash"))),
         ]),
         TypeDef(name: "system/capability/token", fields: [
             ("created_at", ref("primitive/uint")),

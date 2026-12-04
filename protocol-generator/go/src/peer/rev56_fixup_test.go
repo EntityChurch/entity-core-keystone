@@ -8,9 +8,9 @@ package peer
 //      is later than F + S (403 capability_not_yet_valid since 2026-10-11, G-2), or its
 //      expires_at later than its parent's; under a
 //      max_delegation_ttl caveat a link with no expires_at is refused and child_ttl is
-//      measured from min(created_at, F + S); outside that caveat a link with no
-//      expires_at under a parent that has one is ACCEPTED; the parent's created_at is
-//      not compared.
+//      measured from min(created_at, F + S); the parent's created_at is not compared.
+//      (Revision 12's "outside that caveat a link with no expires_at under a parent that
+//      has one is ACCEPTED" is withdrawn by revision 14: landed §5.6 refuses it.)
 //   D  go's authz.authz_expired_1 reproduced: an expired child of the connection grant,
 //      created before its parent — capability_expired in the local frame; a relative
 //      `*` granted by the connection is out of scope (§5.5a) and answers denied first.
@@ -45,18 +45,9 @@ func ttlCaveat(ms uint64) cbor.Pair {
 	return cbor.Entry("delegation_caveats", cbor.NewMap(cbor.Entry("max_delegation_ttl", cbor.Uint(ms))))
 }
 
-func TestRev56DelegationNoExpiryUnderFiniteParentAccepted(t *testing.T) {
-	f := newRG(t)
-	now := nowMillis()
-	r56Served(t, r56Chain(t, f, []cbor.Pair{at("expires_at", now+3_600_000)}, []cbor.Pair{at("created_at", now)}),
-		"rev 5: a link with no expires_at under a parent that has one (no max_delegation_ttl caveat)")
-	// The link is dead when its parent is: every link is checked.
-	r4Expect(t, r56Chain(t, f, []cbor.Pair{at("expires_at", now-120_000)}, []cbor.Pair{at("created_at", now-600_000)}),
-		403, "capability_expired", "no expires_at under an EXPIRED parent")
-	// expires_at later than the parent's is still refused (two fields, compared exactly).
-	r4Expect(t, r56Chain(t, f, []cbor.Pair{at("expires_at", now+3_600_000)}, []cbor.Pair{at("expires_at", now+3_600_001)}),
-		403, "capability_denied", "a child expires_at one ms after its parent's")
-}
+// (TestRev56DelegationNoExpiryUnderFiniteParentAccepted DELETED 2026-10-12: revision 14
+// withdraws revision 12's acceptance arm and landed §5.6's nil-vs-finite rule stands —
+// TestRev14NoExpiryLinkUnderFiniteParentIsRefused is its inverse.)
 
 func TestRev56DelegationNoExpiryUnderTTLCaveatRefused(t *testing.T) {
 	f := newRG(t)

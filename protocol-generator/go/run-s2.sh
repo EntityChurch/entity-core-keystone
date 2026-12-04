@@ -120,7 +120,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        absence pins, C1 revoke's capability_denied, C3 ttl_ms 0 expired, C4 delegate's
 #        unresolved parent). TestRev11MarkerRevokedByAndResolvedExpiry renamed
 #        TestRev11MarkerResolvedExpiry.
-FLOOR="${GO_TEST_FLOOR:-219}"
+#  231 = proposal revisions 13 + 14 (2026-10-12): − seven tests of what they withdraw
+#        (the marker's expires_at: TestRev56MarkerEarliestExpiry, TestRev11Marker-
+#        ResolvedExpiry; rev 12's S-8 acceptance arm: TestRev56DelegationNoExpiryUnder-
+#        FiniteParentAccepted; the default self-grant: TestRcBootstrapTreeTakesThe-
+#        DefaultSelfGrant, TestRcDefaultSelfGrantShape, TestRcRegisterWithNoScopeTakes-
+#        TheDefault; the delegate unresolved-parent mint: TestRev12DelegateUnresolved-
+#        ParentIsNoFailOpen); + nineteen in rev14_test.go (X1–X3, B1–B9, K-37/K-38 with
+#        admit twins, the raw-write confirm). Inverted in place, not added:
+#        TestRdExpiredGrantIs{PermissionDenied → CapabilityExpired}.
+FLOOR="${GO_TEST_FLOOR:-231}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=0 keeps the build hermetic.

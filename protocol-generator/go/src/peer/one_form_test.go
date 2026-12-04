@@ -255,6 +255,7 @@ func mintGrants(peers ...string) cbor.Value {
 func (f rgFixture) mint(t *testing.T, op string, grants cbor.Value) (uint64, string) {
 	t.Helper()
 	h := capabilityHandler{f.p}
+	inc := make(Included)
 	var params Entity
 	switch op {
 	case "configure":
@@ -263,13 +264,21 @@ func (f rgFixture) mint(t *testing.T, op string, grants cbor.Value) (uint64, str
 	case "request":
 		params = mustEntity("system/capability/request", cbor.NewMap(cbor.Entry("grants", grants)))
 	case "delegate":
-		parent := peersToken([]string{"*"}, nil)
+		// Landed §6.2 (rev-14 B9): the caller holds the parent directly, and it resolves
+		// through the request's view.
+		g, _ := peersToken([]string{"*"}, nil).Field("grants")
+		parent := mustEntity("system/capability/token", cbor.NewMap(
+			cbor.Entry("granter", cbor.Bytes(f.p.identity.IdentityHash())),
+			cbor.Entry("grantee", cbor.Bytes(f.p.identity.IdentityHash())),
+			cbor.Entry("grants", g)))
+		inc.Add(parent)
 		params = mustEntity("system/capability/delegate-request", cbor.NewMap(
 			cbor.Entry("parent", cbor.Bytes(parent.Hash)), cbor.Entry("grants", grants)))
 	}
 	exec := MakeExecute("ru", "system/capability", op, params, withAuthor(f.p.identity.IdentityHash()))
 	noPolicyCeiling(f.p)
-	out := h.handleOp(op, &dispatchCtx{exec: exec, callerCap: peersToken([]string{"*"}, nil), hasCap: true, included: make(Included)})
+	own, _ := f.p.validateOwnGrant("system/capability") // configure writes under it (rev-14 B1)
+	out := h.handleOp(op, &dispatchCtx{exec: exec, callerCap: peersToken([]string{"*"}, nil), hasCap: true, included: inc, ownGrant: own})
 	code := ""
 	if out.status != 200 {
 		code, _ = out.result.Text("code")

@@ -718,25 +718,9 @@ public enum Capability {
 
     // MARK: §6.3 serve_bound and check_caller_path (0.8.3.1 / 0.8.3.2)
 
-    /// §6.8's pinned DEFAULT SELF-GRANT (normative since 0.8.2.3) for a handler that
-    /// declares neither `requested_scope` nor `internal_scope`:
-    ///
-    ///     [ { handlers: {include: ["*"]}, operations: {include: ["*"]},
-    ///         resources: {include: ["/*/*"]} } ]   ; peers OMITTED -> local only
-    ///
-    /// `resources` spans every namespace of the LOCAL store; `peers` is what keeps it
-    /// local, and it is deliberately ABSENT (§3.6 default), never `["*"]` — §6.8 names
-    /// that as "the one direction that must not be widened". This peer bound `[]`
-    /// until 2026-10-01, which "produces handlers that cannot function" once anything
-    /// reads the grant: under 0.8.3.2 it is the serve bound of every handler that
-    /// declares no `max_scope`, so `[]` on `system/tree` refuses every row-1 access.
-    public static var defaultSelfGrant: [CBORValue] {
-        [.textMap([
-            ("handlers", .textMap([("include", .array([.text("*")]))])),
-            ("operations", .textMap([("include", .array([.text("*")]))])),
-            ("resources", .textMap([("include", .array([.text("/*/*")]))])),
-        ])]
-    }
+    // (Rev-14 M1 round, X3: §6.8's DEFAULT SELF-GRANT `{*, *, /*/*}` is DELETED with its
+    // tests — revision 14 S-15: "`grant_scope = requested_scope or internal_scope or []`";
+    // every handler, the built-ins included, receives exactly the scope it declares.)
 
     /// §6.3 `serve_bound(handler, handler_grant)` (0.8.3.2): §6.8 ROW 1's CEILING —
     /// how far a caller may DIRECT this handler. The handler entity's `max_scope` when
@@ -1085,15 +1069,15 @@ public enum Capability {
         for cg in childGrants {
             if !grantCoveredBy(cg, parentGrants, childFrame: childFrame, parentFrame: parentFrame, localPeerID: localPeerID) { return false }
         }
-        // S-8 (post-0.8.3.25 rev 5, §5.7): a link whose `expires_at` is later than its
-        // parent's is refused — compared exactly, two fields, no clock. A link with NO
-        // `expires_at` under a parent that has one is ACCEPTED outside a
-        // `max_delegation_ttl` caveat (rev 5): an absent field is not a later value, and
-        // the link dies with its parent because every link is checked. BEFORE
-        // (2026-10-08): the landed nil-vs-finite rule refused it as an escalation. The
-        // parent's `created_at` is not compared (rev 5).
-        if let pe = parent.data.uintAt("expires_at"), let ce = child.data.uintAt("expires_at"), ce > pe {
-            return false
+        // §5.6 / S-8 (§5.7): a link whose `expires_at` is later than its parent's is refused
+        // — compared exactly, two fields, no clock — and so is a link with NO `expires_at`
+        // under a parent that has one: landed §5.6's nil-vs-finite rule ("the child is treated
+        // as infinite … `is_attenuated` MUST return `false`"), which revision 14 S-8 states
+        // stands unchanged. The chain walk answers it 403 capability_denied. BEFORE (rev-12
+        // tree, revision 5's arm): an absent child expiry under a finite parent was ACCEPTED.
+        // The parent's `created_at` is not compared (rev 5).
+        if let pe = parent.data.uintAt("expires_at") {
+            guard let ce = child.data.uintAt("expires_at"), ce <= pe else { return false }
         }
         return true
     }

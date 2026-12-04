@@ -147,7 +147,12 @@ func TestGrantSubsetConstraintsAllowances(t *testing.T) {
 func TestGrantSubsetConstraintsAllowancesDelegate(t *testing.T) {
 	f := newRG(t)
 	X := f.x.PeerID()
-	parent := caToken(caGrant("*", kv(cbor.Entry("max_rate", cbor.Uint(1))), nil))
+	// Landed §6.2 (rev-14 B9): the parent is held by the caller (grantee = local) and
+	// bounds the child; it resolves from the store.
+	parent := mustEntity("system/capability/token", cbor.NewMap(
+		cbor.Entry("granter", cbor.Bytes(f.p.identity.IdentityHash())),
+		cbor.Entry("grantee", cbor.Bytes(f.p.identity.IdentityHash())),
+		cbor.Entry("grants", valList(caGrant("*", kv(cbor.Entry("max_rate", cbor.Uint(1))), nil)))))
 	f.p.store.PutEntity(parent)
 	drive := func(child cbor.Value) (uint64, string) {
 		params := mustEntity("system/capability/delegate", cbor.NewMap(

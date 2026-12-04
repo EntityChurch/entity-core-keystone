@@ -311,19 +311,9 @@ final class Rev56Tests: XCTestCase {
         XCTAssertEqual(r.result?.mapValue("data")?.bytesAt("token"), c.l2.hash)
     }
 
-    /// The marker's `expires_at` is the EARLIEST on the target's chain when that chain
-    /// resolves here; no `revoked_by` (rev 12); no `charged_to` (D1).
-    func testMarkerExpiresAtIsEarliestOnTheChain() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let e2 = now + 3_600_000, e1 = now + 1_800_000
-        let c = try chain(rootExp: e2, l1Exp: e1)
-        let r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: c.all)
-        XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
-        let m = await peer.store.getAt(path: markerPath(c.l2.hash))
-        XCTAssertEqual(m?.data.uintAt("expires_at"), e1, "the earliest expires_at on the chain (l2 has none)")
-        XCTAssertNil(m?.data.mapValue("revoked_by"), "rev 12: no revoked_by")
-        XCTAssertNil(m?.data.mapValue("charged_to"), "D1: no marker carries charged_to")
-    }
+    // (4. the marker's earliest `expires_at`: DELETED in the rev-14 M1 round with the code it
+    // tested — revision 13 §0.4 withdraws it. Rev12Tests.testX2MarkerIsTheLandedShape asserts
+    // the landed marker.)
 
     // (5. S-9 and 6. the multi-granter `audience`: DELETED in the rev-12 M1 round with the
     // code they tested — proposal revision 12 withdraws both. Rev12Tests holds what replaces
@@ -354,17 +344,9 @@ final class Rev56Tests: XCTestCase {
         XCTAssertNotEqual(r.status, 403, "within S it is accepted (got \(r.code ?? ""))")
     }
 
-    /// "Outside that caveat, a link with no `expires_at` under a parent that has one is
-    /// accepted (rev 5)"; a later `expires_at` than the parent's is still refused.
-    func testS8NilChildExpiryUnderFiniteParentIsAccepted() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let parent = try token(local, y, parent: nil, expiresAt: now + 3_600_000)
-        var r = try await get2(peer, parent, try token(y, z, parent: parent.hash), rid: "r56-nf1")
-        XCTAssertNotEqual(r.status, 403, "rev 5: an absent expires_at is not a later value (got \(r.code ?? ""))")
-        r = try await get2(peer, parent, try token(y, z, parent: parent.hash, expiresAt: now + 7_200_000), rid: "r56-nf2")
-        XCTAssertEqual(r.status, 403, "expires_at later than the parent's is refused")
-        XCTAssertEqual(r.code, "capability_denied")
-    }
+    // (testS8NilChildExpiryUnderFiniteParentIsAccepted: DELETED in the rev-14 M1 round with the
+    // acceptance arm it tested — landed 5.6's nil-vs-finite rule stands, revision 14 S-8.
+    // Rev14Tests.testX2NoExpiryUnderAFiniteParentIsRefused asserts the refusal.)
 
     /// "The comparison with the parent's `created_at` is not made."
     func testS8ChildCreatedBeforeParentIsNotRefused() async throws {

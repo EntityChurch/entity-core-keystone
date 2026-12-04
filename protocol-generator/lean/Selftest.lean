@@ -522,18 +522,6 @@ def gV (h r o : List String) : Value := EntityCore.Peer.grantV h r o
 -- extension, so there is no dispatch_capability to arm. Stated, not invented.
 def rcCases : IO (List (String × Bool × Bool)) := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  let dflt := ecf (.array EntityCore.Peer.defaultSelfGrant)
-  -- PLANT Rc1: bind `[]` again for a handler with no declared scope (`ownGrantsFor`).
-  let treeG ← ownGrantsAt peer "system/tree"
-  -- PLANT Rc2: add `(some ["*"])` peers to `defaultSelfGrant`.
-  let shape := match EntityCore.Peer.defaultSelfGrant with
-    | [g] => let pg := parseGrant g
-             pg.peers.isNone && pg.handlers.incl == ["*"] && pg.operations.incl == ["*"]
-               && pg.resources.incl == ["/*/*"]
-    | _ => false
-  -- PLANT Rc3: default `grantScope` to `[]` in `register`.
-  let s3 ← registerDemo peer "app/rc-default"
-  let g3 ← ownGrantsAt peer "app/rc-default"
   -- PLANT Rc4: treat an explicit empty `internal_scope` as absent.
   let s4 ← registerDemo peer "app/rc-empty" [(.text "internal_scope", .array [])]
   let g4 ← ownGrantsAt peer "app/rc-empty"
@@ -544,17 +532,16 @@ def rcCases : IO (List (String × Bool × Bool)) := do
   -- PLANT Rc6: answer "no ceiling" (`none`, or a wildcard) when max_scope is absent —
   -- the EXTENSION-TREE §8.5 reduction §6.8 names.
   let b6 ← EntityCore.Peer.serveBound peer "app/rc-empty"
-  -- PLANT Rc7: answer a wildcard bound when the own grant is missing.
+  -- PLANT Rc7: answer a wildcard bound when the own grant is missing. (Re-pointed rev 14
+  -- S-15: the tree now declares a max_scope, so its bound no longer falls to the own grant;
+  -- system/capability declares none.)
   let peer7 ← EntityCore.Peer.create (openGrants := false) (conformance := false)
-  EntityCore.Store.unbind peer7.store (grantPathFor peer7.localPeer "system/tree")
-  let b7 ← EntityCore.Peer.serveBound peer7 "system/tree"
+  EntityCore.Store.unbind peer7.store (grantPathFor peer7.localPeer "system/capability")
+  let b7 ← EntityCore.Peer.serveBound peer7 "system/capability"
+  -- (Rev 14 S-15, 2026-10-12: the three default-self-grant rows are DELETED with the default
+  -- — the bootstrap tree's grant, the default's shape, register's fallback to it. r14Cases
+  -- X3/B1 assert what replaced them: declared built-in scopes, and `[]` for no declaration.)
   pure [
-    ("R-c: bootstrap system/tree's own grant is §6.8's default self-grant, not []",
-      (match treeG with | some v => baEq (ecf v) dflt | none => false), true),
-    ("R-c: the default self-grant is {handlers *, operations *, resources /*/*}, peers OMITTED",
-      shape, true),
-    ("R-c: register with neither requested_scope nor internal_scope takes the default",
-      s3 == 200 && (match g3 with | some v => baEq (ecf v) dflt | none => false), true),
     ("R-c: register with an EXPLICIT internal_scope [] keeps it (default is for absent)",
       s4 == 200 && (match g4 with | some (.array []) => true | _ => false), true),
     ("R-c (1): the serve bound is the declared max_scope, carried by register",
@@ -568,8 +555,8 @@ def rcCases : IO (List (String × Bool × Bool)) := do
 
 -- ── R-a: row 1 is TWO authorities — check_caller_path (§6.3, 0.8.3.1/.2) ──────
 -- Wire-invisible in the both-ALLOW case (proposal §3). The serve bound is narrowed by
--- declaring a max_scope on the tree's own handler entity: the tree ships with the
--- default self-grant, which covers every local path.
+-- narrowing the max_scope on the tree's own handler entity: the tree ships declaring
+-- max_scope /*/* (rev 14 S-15; its own grant is empty), which covers every local path.
 
 structure RaFix where
   peer : EntityCore.Peer.Peer
@@ -1057,6 +1044,14 @@ def peersTok (incl excl : List String) : Entity :=
   make "system/capability/token" (.map [(.text "grants", .array [.map
       [ (.text "handlers", scopeV ["*"] []), (.text "resources", scopeV ["*"] []),
         (.text "operations", scopeV ["*"] []), (.text "peers", scopeV incl excl) ]])])
+
+/-- `t` with `grantee` set to `g` — re-pointed, not counted (2026-10-12, rev 14 B9): landed
+§6.2 `delegate` requires the caller to hold the parent directly (`parent.grantee == caller`),
+so the delegate arm of the mint helpers presents a parent the local peer holds. -/
+def withGrantee (t : Entity) (g : ByteArray) : Entity :=
+  match t.data with
+  | .map kvs => make t.typ (.map (kvs ++ [(.text "grantee", .bytes g)]))
+  | _ => t
 
 /-- check_permission on `get` of `/{target}/system/tree`. -/
 def ruPerm (peer : EntityCore.Peer.Peer) (target : String) (incl excl : List String) : Bool :=
@@ -1958,14 +1953,15 @@ def ruMintGrants (incl excl : List String) : List Value :=
 /-- `configure` / `request` / `delegate` through the real capability handler, the
 caller holding `peersTok ["*"] []` (so the subset check is not what refuses). -/
 def ruMint (peer : EntityCore.Peer.Peer) (op : String) (grants : List Value) : IO (Nat × String) := do
+  let cap := if op == "delegate" then withGrantee (peersTok ["*"] []) peer.identity.identityHash else peersTok ["*"] []
   let params : Entity := match op with
     | "configure" => make "system/capability/policy-entry"
         (.map [(.text "peer_pattern", .text "default"), (.text "grants", .array grants)])
     | "delegate" => make "system/capability/delegate-request"
-        (.map [(.text "parent", .bytes (peersTok ["*"] []).hash), (.text "grants", .array grants)])
+        (.map [(.text "parent", .bytes cap.hash), (.text "grants", .array grants)])
     | _ => make "system/capability/request" (.map [(.text "grants", .array grants)])
   let exec := EntityCore.Wire.makeExecute "ru" "system/capability" op params peer.identity.identityHash none
-  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some (peersTok ["*"] []))))
+  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some cap)))
 
 /-- A SIGNED `echo` EXECUTE at `uri` from `clientSelf`, holding an open capability the
 peer minted, as one raw frame — so the verdict ALLOWS and §6.5's canonicalize step is
@@ -2399,7 +2395,7 @@ def caG (extra : List (String × Value)) : Value :=
 
 /-- `request`/`delegate` minting `[child]` for a caller holding `rzTok parent`. -/
 def caMint (peer : EntityCore.Peer.Peer) (op : String) (parent child : Value) : IO (Nat × String) := do
-  let cap := rzTok parent
+  let cap := if op == "delegate" then withGrantee (rzTok parent) peer.identity.identityHash else rzTok parent
   let params : Entity := match op with
     | "delegate" => make "system/capability/delegate-request"
         (.map [(.text "parent", .bytes cap.hash), (.text "grants", .array [child])])
@@ -3181,14 +3177,15 @@ def qrMintG (set : List (String × Value) := []) (drop : List String := []) : Va
 /-- `configure` / `request` / `delegate` through the real capability handler with the
 `grants` member exactly `grants?` (`none` = ABSENT), the caller holding `peersTok ["*"] []`. -/
 def qrMintRaw (peer : EntityCore.Peer.Peer) (op : String) (grants? : Option Value) : IO (Nat × String) := do
+  let cap := if op == "delegate" then withGrantee (peersTok ["*"] []) peer.identity.identityHash else peersTok ["*"] []
   let gk : List (Value × Value) := match grants? with | some g => [(.text "grants", g)] | none => []
   let params : Entity := match op with
     | "configure" => make "system/capability/policy-entry" (.map ([(.text "peer_pattern", .text "default")] ++ gk))
     | "delegate" => make "system/capability/delegate-request"
-        (.map ([(.text "parent", .bytes (peersTok ["*"] []).hash)] ++ gk))
+        (.map ([(.text "parent", .bytes cap.hash)] ++ gk))
     | _ => make "system/capability/request" (.map gk)
   let exec := EntityCore.Wire.makeExecute "qr" "system/capability" op params peer.identity.identityHash none
-  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some (peersTok ["*"] []))))
+  pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler peer exec (some cap)))
 
 /-- check_permission (§5.2) for `echo` at `/{L}/system/validate/echo` with NO `resource`
 — a dispatch that never consults the `resources` dimension. -/
@@ -4839,9 +4836,9 @@ def r56M : IO (List (String × Bool × Bool)) := do
   rows := rows ++ [
     (s!"M antecedent: X revokes l2, presenting its root -> 200 (got {ma})", r4Is ma 200 "", true),
     ("M the marker carries no revoked_by (revision 12) and no charged_to (the quota is deleted)",
-      (mka.bind (fun e => field e "revoked_by")).isNone && (mka.bind (fun e => field e "charged_to")).isNone, true),
-    ("M its expires_at is the EARLIEST on l2's chain (l1's), not l2's own",
-      (mka.bind (fun e => uintField e "expires_at")) == some (UInt64.ofNat (now + 18000000)), true) ]
+      (mka.bind (fun e => field e "revoked_by")).isNone && (mka.bind (fun e => field e "charged_to")).isNone, true) ]
+  -- (Rev 13 §0.4, 2026-10-12: the row asserting the marker's expires_at — the earliest on the
+  -- chain — is DELETED with the field; r14Cases X1 asserts the marker has none.)
   pure rows
 
 def r56K : IO (List (String × Bool × Bool)) := do
@@ -4897,8 +4894,6 @@ def r56B : IO (List (String × Bool × Bool)) := do
     r56Use pb clientSelf l [r, sign me r, sign xSelf l, me.peerEntity, xSelf.peerEntity] "system/validate/echo" "echo"
   let cav (ttl : Nat) : String × Value := ("delegation_caveats", .map [(.text "max_delegation_ttl", u ttl)])
   let hr := 3600000
-  let r1 := root [("created_at", u now), ("expires_at", u (now + 2 * hr))]
-  let b1 ← useB r1 (link r1 [("created_at", u now)])
   let r2 := root [("created_at", u now), ("expires_at", u (now + 2 * hr)), cav hr]
   let b2 ← useB r2 (link r2 [("created_at", u now)])
   let r3 := root [("created_at", u now)]
@@ -4912,13 +4907,9 @@ def r56B : IO (List (String × Bool × Bool)) := do
   let b6 ← useB r6 (link r6 [("created_at", u (now - 2 * hr)), ("expires_at", u (now + 1800000))])
   let b6ok ← useB r6 (link r6 [("created_at", u (now - 600000)), ("expires_at", u (now + 1800000))])
   pure [
-    (s!"B outside a max_delegation_ttl caveat, a link with NO expires_at under a parent that has one -> 200 (got {b1})",
-      b1.1 == 200, true),
-    ("B pure: isAttenuated accepts a child with no expires_at under a finite parent",
-      EntityCore.Capability.isAttenuated "alice" "alice" "alice"
-        (tokenWith [mkGrant ["/alice/docs/a"] []])
-        (make "system/capability/token" (.map [(.text "grants", .array [mkGrant ["/alice/docs/*"] []]),
-                                               (.text "expires_at", .uint 5)])), true),
+    -- (Rev 14 S-8, 2026-10-12: the two acceptance rows — no expires_at under a finite parent
+    -- accepted outside a caveat, in-process and pure — are DELETED with the acceptance arm;
+    -- r14Cases X2 asserts landed §5.6's refusal.)
     (s!"B under a max_delegation_ttl caveat, a link with no expires_at -> 403 capability_denied (got {b2})",
       r4Is b2 403 "capability_denied", true),
     (s!"B a link created (and not_before) an hour BEFORE its parent: the parent's created_at is not compared -> 200 (got {b3})",
@@ -5271,8 +5262,9 @@ def m11B4 : IO (List (String × Bool × Bool)) := do
   let mU ← r4Marker c.peer tU.hash
   rows := rows ++ [
     ("B4 a revoke this peer makes on its own decision (no author) binds a marker", mNA.isSome, true),
-    ("B4 a target whose chain does not resolve here: the marker is bound", mU.isSome, true),
-    ("B4 ... with NO expires_at (permanent), not the target's own", (mU.bind (fun e => field e "expires_at")).isNone, true) ]
+    ("B4 a target whose chain does not resolve here: the marker is bound", mU.isSome, true) ]
+  -- (Rev 13 §0.4: the "no expires_at only when the chain does not resolve" row is DELETED with
+  -- the marker's expires_at.)
   pure rows
 
 def m11B5 : IO (List (String × Bool × Bool)) := do
@@ -5535,7 +5527,6 @@ def r12Cases : IO (List (String × Bool × Bool)) := do
   let x3b ← r56Use pm ySelf R1 (idsM ++ [sign aSelf R1, sign bSelf R1]) "system/validate/echo" "echo"
   let x3c ← r56Use pm ySelf R2 (idsM ++ [sign aSelf R2, sign bSelf R2]) "system/validate/echo" "echo"
   let mgH := r12TypeHash "system/capability/multi-granter"
-  let rvH := r12TypeHash "system/capability/revocation"
   -- the landed (0.8.3.25) revocation shape, rendered here: it must equal the shared corpus's
   -- 959ece…, which is what shows this render is the corpus's render.
   let landedRev := make "system/type" (.map [(.text "name", .text "system/capability/revocation"), (.text "fields", .map [
@@ -5550,11 +5541,10 @@ def r12Cases : IO (List (String × Bool × Bool)) := do
     (s!"X3 type-hash vector: system/capability/multi-granter is landed 0.8.3.25's 3b9cd006… (got {mgH})",
       mgH == "003b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079", true),
     (s!"X3 render check: landed system/capability/revocation renders to the corpus's 959ece… (got {hex landedRev.hash})",
-      hex landedRev.hash == "00959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584", true),
-    -- THIS PEER'S RENDER of revision 12's shape (landed + optional `expires_at`), not a shared
-    -- corpus vector: no corpus carries the rev-12 shape yet.
-    (s!"X3 type-hash vector (this peer's render, rev 12): system/capability/revocation (got {rvH})",
-      rvH == "007eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b", true) ]
+      hex landedRev.hash == "00959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584", true)
+    -- (Rev 13 §0.4, 2026-10-12: the row pinning this peer's render of revision 12's revocation,
+    -- 7eabc485…, is DELETED; r14Cases X1 pins the corpus's 959ece… again.)
+ ]
   -- ── C1: revoke's scope refusal is capability_denied ───────────────────────────
   let c1 ← newS7
   let yTok := make "system/capability/token" (.map
@@ -5587,6 +5577,407 @@ def r12Cases : IO (List (String × Bool × Bool)) := do
       h0 == 200 && r4Is c3a 403 "capability_expired", true) ]
   pure rows
 
+-- ════════════════════════════════════════════════════════════════════════════════
+-- REVISIONS 13 + 14 of the core proposal (`r14Cases`, 2026-10-12;
+-- output/scratch/rev14-m1-brief.md). Authority: proposal revision 14 §0.4 (the marker's
+-- `expires_at` withdrawn), S-7 (`revoke`'s resource is the marker path), S-8 (landed §5.6's
+-- nil-vs-finite rule stands), S-10, S-15 (mints at a caller's request; no default grant), §5's
+-- §6.3 item (F93: a principal's resources in its granter's frame), §8 K-23/K-24/K-37/K-38;
+-- landed 0.8.3.25 §6.2 `delegate`. The rule: a token grants what it grants.
+--   X1  the marker is landed {token, revoked_at}; type hash = the corpus's 959ece….
+--   X2  a link with no expires_at under a finite parent is refused (B rows of r56 re-pointed).
+--   X3  no default self-grant, for the peer's own registrations too.
+--   B1  every built-in declares its scope, and its own writes are held to it.
+--   B2  register: grant ⊆ token, expires_at = token's, parent = token.
+--   B3  configure: the entry carries the token's expires_at and parent; policy-entry render.
+--   B4  readers check parent: dispatch on a handler grant, request/handshake on an entry.
+--   B5  register/configure persist the presented chain (links, signatures, peers), nothing else.
+--   B6  K-37 / K-38 with admit twins.          B7  revoke's resource is the marker path.
+--   B8  listings read a principal's resources in its granter's frame.
+--   B9  delegate: parent.grantee == caller; bounded by the parent link.
+--   C   confirms: raw puts under policy/ grants/ revocations/ are ordinary writes.
+-- ════════════════════════════════════════════════════════════════════════════════
+
+/-- A token the peer grants `by_`, with `grants` and an optional `expires_at`. -/
+def r14Tok (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (grants : List Value)
+    (expiresAt : Option Nat := none) (createdAt : Option Nat := none) : IO (Entity × Entity) := do
+  let now ← EntityCore.Net.nowMs ()
+  let c := match createdAt with | some c => UInt64.ofNat c | none => now
+  pure (EntityCore.Peer.mintTokenAt peer c by_.identityHash none (expiresAt.map UInt64.ofNat) grants)
+
+/-- `by_` presents the given token (and its signature) for `op` at local `rel`. -/
+def r14Send (peer : EntityCore.Peer.Peer) (by_ : EntityCore.Identity.Self) (tok : Entity × Entity)
+    (rel op : String) (params : Entity) (resource : Option Value := none) (extra : List Entity := []) :
+    IO (Nat × String × Option Entity) := do
+  let exec := EntityCore.Wire.makeExecute "r14" (localAbs peer rel) op params by_.identityHash (some tok.1.hash) resource
+  r56Run peer by_ exec (r4Pairs ([tok.1, tok.2, peer.identity.peerEntity] ++ extra))
+
+def r14Register (peer : EntityCore.Peer.Peer) (tok : Entity × Entity) (pattern : String)
+    (scope : Option (List Value)) (extra : List Entity := []) : IO (Nat × String) := do
+  pure (m11Ans (← r14Send peer clientSelf tok "system/handler" "register" (m11RegReq pattern scope)
+    (some (targetsV ["system/handler/" ++ pattern])) extra))
+
+def r14Configure (peer : EntityCore.Peer.Peer) (tok : Entity × Entity) (pp : String) (entry : List Value)
+    (extra : List Entity := []) : IO (Nat × String) := do
+  pure (m11Ans (← r14Send peer clientSelf tok "system/capability" "configure" (m11Entry pp entry) none extra))
+
+def r14Grant (peer : EntityCore.Peer.Peer) (pattern : String) : IO (Option Entity) :=
+  EntityCore.Store.getAt peer.store (grantPathFor peer.localPeer pattern)
+
+def r14Entry (peer : EntityCore.Peer.Peer) (pp : String) : IO (Option Entity) :=
+  EntityCore.Store.getAt peer.store (localAbs peer ("system/capability/policy/" ++ pp))
+
+/-- Dispatch `op` at the registered handler `pattern` as clientSelf under an open token. -/
+def r14Call (peer : EntityCore.Peer.Peer) (pattern : String) : IO (Nat × String) := do
+  let t ← r14Tok peer clientSelf EntityCore.Peer.openGrantsScope
+  pure (m11Ans (← r14Send peer clientSelf t pattern "run" r56Ping))
+
+def r14Revoke (peer : EntityCore.Peer.Peer) (t : Entity) : IO Unit := do
+  let _ ← EntityCore.Peer.capabilityHandler peer (s7RevokeExec peer.identity t) none
+  pure ()
+
+def r14ExpIs (e : Option Entity) (want : Option Nat) : Bool :=
+  match e with
+  | none => false
+  | some x => (uintField x "expires_at") == want.map UInt64.ofNat
+
+/-- B1 (tree) — split out of `r14Cases`, whose do-block is at Lean's recursion limit. -/
+def r14TreeCases : IO (List (String × Bool × Bool)) := do
+  -- B1 (tree): rev 14 S-15 deletes whole-store authority in the tree handler's own name.
+  -- Its /*/* get/put is its max_scope — landed §6.8 row 1's SERVE BOUND, a ceiling on
+  -- caller-directed access — and its own grant is []. PLANT: put /*/* back in ownGrantsFor.
+  let eqG (o : Option Value) (want : List Value) : Bool :=
+    match o with | some v => baEq (ecf v) (ecf (.array want)) | none => false
+  let ptr ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let treeOwnPut ← EntityCore.Peer.ownWriteOk ptr "system/tree" (localAbs ptr "app/r14-tree/x")
+  let treeReach := [gV ["system/tree"] ["/*/*"] ["get", "put"]]
+  let treeMax := (← EntityCore.Store.getAt ptr.store (localAbs ptr "system/tree")).bind (fun h => field h "max_scope")
+  let treeBound ← EntityCore.Peer.serveBound ptr "system/tree"
+  let ftr : RaFix := { peer := ptr, cap := tokenWith [gV ["system/tree"] ["app/r14-tree/*"] ["get", "put"]] }
+  let trPut ← ftr.put "app/r14-tree/x"
+  let trGet ← ftr.get "app/r14-tree/x"
+  pure [
+    ("B1 tree: an OWN-grant check of a tree write is REFUSED (the tree handler holds no authority of its own)",
+      !treeOwnPut, true),
+    ("B1 tree: the tree's handler entity declares max_scope [{system/tree, get put, /*/*}]",
+      eqG treeMax treeReach, true),
+    ("B1 tree: its serve bound is that max_scope",
+      (match treeBound with | some l => baEq (ecf (.array l)) (ecf (.array treeReach)) | none => false), true),
+    (s!"B1 tree: a caller-directed put under the serve bound -> 200 (got {trPut.status})", trPut.status == 200, true),
+    (s!"B1 tree: a caller-directed get under the serve bound -> 200 (got {trGet.status})", trGet.status == 200, true) ]
+
+def r14Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  let sign := EntityCore.Identity.signEntity
+  let now := (← EntityCore.Net.nowMs ()).toNat
+  let hr := 3600000
+  let S := EntityCore.Capability.SKEW_S_MS
+  let openG := EntityCore.Peer.openGrantsScope
+  -- ── X1: the marker is landed {token, revoked_at} ─────────────────────────────────
+  let px ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let mx := px.identity
+  let gX := [EntityCore.Peer.grantV ["*"] ["/" ++ px.localPeer ++ "/*"] ["*"] (some ["*"])]
+  let rootX := r56Tok mx.identityHash xSelf.identityHash gX [("created_at", u 1), ("expires_at", u (now + 10 * hr))]
+  let l1X := r56Tok xSelf.identityHash ySelf.identityHash gX [("created_at", u 2), ("expires_at", u (now + 5 * hr))] (some rootX.hash)
+  let x1 ← r56Revoke px xSelf rootX.hash l1X.hash [mx.peerEntity, xSelf.peerEntity, ySelf.peerEntity, rootX, l1X, sign mx rootX, sign xSelf l1X]
+  let mX ← r4Marker px l1X.hash
+  let rvH := r12TypeHash "system/capability/revocation"
+  rows := rows ++ [
+    (s!"X1 antecedent: X revokes l1 (its chain carries expires_at) -> 200 (got {x1})", r4Is x1 200 "", true),
+    ("X1 the marker carries NO expires_at, whatever the chain's (rev 13 §0.4: a marker is kept)",
+      mX.isSome && (mX.bind (fun e => field e "expires_at")).isNone, true),
+    ("X1 ... and is exactly {token, revoked_at}",
+      (match mX with | some e => (match e.data with | Value.map kvs => kvs.length == 2 | _ => false) | none => false), true),
+    (s!"X1 type-hash vector: system/capability/revocation is the corpus's 959ece… again (got {rvH})",
+      rvH == "00959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584", true) ]
+  -- ── X2: no expires_at under a finite parent is refused (landed §5.6) ──────────────
+  let pb ← rdPeer
+  let me := pb.identity
+  let rB := r56Tok me.identityHash xSelf.identityHash [r56AbsG pb "*" "*"] [("created_at", u now), ("expires_at", u (now + 2 * hr))]
+  let lB := r56Tok xSelf.identityHash clientSelf.identityHash [r56AbsG pb "system/validate/echo" "echo"] [("created_at", u now)] (some rB.hash)
+  let lBe := r56Tok xSelf.identityHash clientSelf.identityHash [r56AbsG pb "system/validate/echo" "echo"] [("created_at", u now), ("expires_at", u (now + hr))] (some rB.hash)
+  let x2a ← r56Use pb clientSelf lB [rB, sign me rB, sign xSelf lB, me.peerEntity, xSelf.peerEntity] "system/validate/echo" "echo"
+  let x2b ← r56Use pb clientSelf lBe [rB, sign me rB, sign xSelf lBe, me.peerEntity, xSelf.peerEntity] "system/validate/echo" "echo"
+  rows := rows ++ [
+    (s!"X2 a link with NO expires_at under a parent that has one -> 403 capability_denied (got {x2a})",
+      r4Is x2a 403 "capability_denied", true),
+    (s!"X2 admit twin: the same link with an expires_at before its parent's -> 200 (got {x2b})", x2b.1 == 200, true),
+    ("X2 pure: isAttenuated refuses a child with no expires_at under a finite parent",
+      EntityCore.Capability.isAttenuated "alice" "alice" "alice"
+        (tokenWith [mkGrant ["/alice/docs/a"] []])
+        (make "system/capability/token" (.map [(.text "grants", .array [mkGrant ["/alice/docs/*"] []]),
+                                               (.text "expires_at", .uint 5)])), false) ]
+  -- ── X3 / B1: no default self-grant; every built-in declares its scope ─────────────
+  let pg ← EntityCore.Peer.create (openGrants := false) (conformance := true)
+  let eqG (o : Option Value) (want : List Value) : Bool :=
+    match o with | some v => baEq (ecf v) (ecf (.array want)) | none => false
+  let gTree ← ownGrantsAt pg "system/tree"
+  let gCap ← ownGrantsAt pg "system/capability"
+  let gHnd ← ownGrantsAt pg "system/handler"
+  let gCon ← ownGrantsAt pg "system/protocol/connect"
+  let gTyp ← ownGrantsAt pg "system/type"
+  let gEcho ← ownGrantsAt pg "system/validate/echo"
+  let sIn ← registerDemo pg "app/r14-internal"
+  let gIn ← ownGrantsAt pg "app/r14-internal"
+  rows := rows ++ [
+    ("B1 system/tree's OWN grant is EMPTY (its /*/* reach is a serve bound, not an authority)",
+      eqG gTree [], true),
+    ("B1 system/capability declares get/put on policy/*, revocations/* and /*/system/signature/*",
+      eqG gCap [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*", "/*/system/signature/*"] ["get", "put"]], true),
+    ("B1 system/handler declares get/put on * and /*/system/signature/*",
+      eqG gHnd [gV ["system/tree"] ["*", "/*/system/signature/*"] ["get", "put"]], true),
+    ("B1 system/protocol/connect declares get on policy/* and revocations/*",
+      eqG gCon [gV ["system/tree"] ["system/capability/policy/*", "system/capability/revocations/*"] ["get"]], true),
+    ("B1 system/type (pure) declares nothing: an EMPTY grant", eqG gTyp [], true),
+    ("B1 system/validate/echo (pure) declares nothing: an EMPTY grant", eqG gEcho [], true),
+    (s!"X3 the peer's OWN registration declaring no scope -> 200 and an EMPTY grant, not the default (got {sIn})",
+      sIn == 200 && eqG gIn [], true) ]
+  -- B1's enforcement point: a built-in's own write is held to its own grant.
+  let pw ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let emptyTok := make "system/capability/token" (.map
+    [(.text "granter", .bytes pw.identity.identityHash), (.text "grantee", .bytes pw.identity.identityHash),
+     (.text "grants", .array []), (.text "created_at", u 1)])
+  EntityCore.Store.bind pw.store (grantPathFor pw.localPeer "system/capability") emptyTok
+  EntityCore.Store.bind pw.store (grantPathFor pw.localPeer "system/handler") emptyTok
+  let cfgExec := EntityCore.Wire.makeExecute "r14w" "system/capability" "configure" (m11Entry "default" [])
+    pw.identity.identityHash none
+  let w1 ← EntityCore.Peer.capabilityHandler pw cfgExec none
+  let w1e ← r14Entry pw "default"
+  let w2 ← registerDemo pw "app/r14-w"
+  rows := rows ++ [
+    (s!"B1 configure with the capability handler's own grant emptied -> 403 capability_denied (got {outcomeAnswer w1})",
+      outcomeAnswer w1 == (403, "capability_denied"), true),
+    ("B1 ... and the default entry is untouched (still the floor)",
+      (w1e.bind (fun e => field e "grants")).any (fun v => baEq (ecf v) (ecf (.array EntityCore.Peer.discoveryFloor))), true),
+    (s!"B1 register with the handlers handler's own grant emptied -> 403 (got {w2})", w2 == 403, true),
+    ("B1 ... and nothing is registered", !(← m11Bound pw "app/r14-w"), true) ]
+  -- ── B2 / B5 / B6 (K-37, K-38): register ───────────────────────────────────────────
+  let pr ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let regG := [gV ["system/handler"] ["*"] ["register"], gV ["system/tree"] ["app/*"] ["get"]]
+  let tReg ← r14Tok pr clientSelf regG (some (now + hr))
+  let stray := make "test/r14-stray" (.map [(.text "s", .uint 1)])
+  let k37a ← r14Register pr tReg "app/k37a" (some [r56WideG])
+  let k37b ← r14Register pr tReg "app/k37b" (some [gV ["system/tree"] ["app/k37b/*"] ["get"]]) [stray]
+  let gB ← r14Grant pr "app/k37b"
+  let k37c ← r14Register pr tReg "app/k37c" none
+  let gC ← r14Grant pr "app/k37c"
+  let subGet := make "system/protocol/execute" (.map
+    [ (.text "operation", .text "get"), (.text "uri", .text (localAbs pr "system/tree")),
+      (.text "resource", targetsV ["app/k37c/x"]) ])
+  let subDeny := match gC with
+    | some g => checkPermission pr.localPeer pr.localPeer subGet g "system/tree" == .deny
+    | none => false
+  let subAllowB := match gB with
+    | some g => checkPermission pr.localPeer pr.localPeer (make "system/protocol/execute" (.map
+        [ (.text "operation", .text "get"), (.text "uri", .text (localAbs pr "system/tree")),
+          (.text "resource", targetsV ["app/k37b/x"]) ])) g "system/tree" == .allow
+    | none => false
+  rows := rows ++ [
+    (s!"K-37 register with a scope the caller's token does not cover -> 403 scope_exceeds_authority (got {k37a})",
+      r4Is k37a 403 "scope_exceeds_authority", true),
+    (s!"K-37 admit twin: a covered scope -> 200 (got {k37b})", r4Is k37b 200 "", true),
+    ("K-37 ... the grant is exactly that scope",
+      (gB.bind (fun g => field g "grants")).any (fun v => baEq (ecf v) (ecf (.array [gV ["system/tree"] ["app/k37b/*"] ["get"]]))), true),
+    ("B2 ... its expires_at is the token's", r14ExpIs gB (some (now + hr)), true),
+    ("B2 ... its parent is the token's content hash", r56Bytes gB "parent" tReg.1.hash, true),
+    ("K-37 ... and a tree:get it would sub-dispatch inside that scope is admitted by the grant", subAllowB, true),
+    (s!"K-37 register declaring no scope -> 200 (got {k37c})", r4Is k37c 200 "", true),
+    ("K-37 ... an EMPTY grant", (gC.bind (fun g => field g "grants")).any (fun v => baEq (ecf v) (ecf (.array []))), true),
+    ("K-37 ... and a tree:get it sub-dispatches is refused by its grant (403 capability_denied)", subDeny, true),
+    -- B5: what register persists
+    ("B5 register persisted the presented token (content store)", (← EntityCore.Store.getByHash pr.store tReg.1.hash).isSome, true),
+    ("B5 ... its verified signature at the granter's slot",
+      (← EntityCore.Store.hashAt pr.store (s10SlotOf pr.localPeer tReg.1.hash)).any (baEq · tReg.2.hash), true),
+    ("B5 ... the grantee's system/peer", (← EntityCore.Store.getByHash pr.store clientSelf.identityHash).isSome, true),
+    ("B5 ... and nothing else carried (a stray entity in included is not stored)",
+      (← EntityCore.Store.getByHash pr.store stray.hash).isNone, true) ]
+  -- K-38: revoke the registrant's token -> the handler's grant reads revoked
+  let k38a ← r14Call pr "app/k37b"
+  r14Revoke pr tReg.1
+  let k38b ← r14Call pr "app/k37b"
+  rows := rows ++ [
+    (s!"K-38 admit twin: before the revoke the handler's grant is valid (no body -> 501) (got {k38a})",
+      r4Is k38a 501 "unsupported_operation", true),
+    (s!"K-38 revoke the registrant's token -> the handler's next dispatch 403 capability_revoked (got {k38b})",
+      r4Is k38b 403 "capability_revoked", true) ]
+  -- ── B3 / B4 / B5 / K-37 / K-38: configure ─────────────────────────────────────────
+  let pc ← rdPeer
+  let cfgG := [gV ["system/capability"] ["*"] ["configure"], r56EchoG]
+  let kA := r56Key 140
+  let kB := r56Key 141
+  let tCfg ← r14Tok pc clientSelf cfgG
+  let c1 ← r14Configure pc tCfg (hex kA.identityHash) [r56WideG]
+  rows := rows ++ [
+    (s!"K-37 configure beyond the caller's token -> 403 scope_exceeds_authority (got {c1})", r4Is c1 403 "scope_exceeds_authority", true) ]
+  let c3 ← r14Configure pc tCfg (hex kA.identityHash) [r56EchoG] [stray]
+  let eA ← r14Entry pc (hex kA.identityHash)
+  let pePolH := r12TypeHash "system/capability/policy-entry"
+  rows := rows ++ [
+    (s!"K-37 admit twin: configure within the token -> 200 (got {c3})", r4Is c3 200 "", true),
+    ("B3 the entry's parent is the caller's token", r56Bytes eA "parent" tCfg.1.hash, true),
+    ("B3 ... and no expires_at (the token has none)", (eA.bind (fun e => field e "expires_at")).isNone, true),
+    ("B5 configure persisted the presented token", (← EntityCore.Store.getByHash pc.store tCfg.1.hash).isSome, true),
+    ("B5 ... and nothing else carried", (← EntityCore.Store.getByHash pc.store stray.hash).isNone, true),
+    -- THIS PEER'S RENDER of revision 14's policy-entry (landed + optional `expires_at` and
+    -- `parent`), NOT a shared corpus vector: no corpus carries the rev-14 shape. The landed
+    -- shape's corpus vector is 35b8798e…; pinned here after the render, as a drift signal.
+    (s!"B3 type-hash vector (this peer's render of rev 14, not a corpus vector): system/capability/policy-entry (got {pePolH})",
+      pePolH == "00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482", true),
+    ("B3 ... and it is no longer the landed corpus render 35b8798e…",
+      pePolH != "0035b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7", true) ]
+  -- K-38: a mint under that entry, before and after the token's revocation
+  let (hA, _, tA) ← m11Hs pc kA
+  let useA (t : Option Entity) : IO (Nat × String) := match t with
+    | some tok => r56Use pc kA tok [sign pc.identity tok, pc.identity.peerEntity] "system/validate/echo" "echo"
+    | none => pure (0, "no token")
+  let eA1 ← useA tA
+  let reqA (t : Option Entity) : IO (Nat × String) := match t with
+    | some tok => do
+        let exec := EntityCore.Wire.makeExecute "r14q" (localAbs pc "system/capability") "request"
+          (make "system/capability/request" (.map [(.text "grants", .array [r56EchoG])])) kA.identityHash (some tok.hash)
+        pure (m11Ans (← r56Run pc kA exec (r4Pairs [tok, sign pc.identity tok, pc.identity.peerEntity])))
+    | none => pure (0, "no token")
+  let qA1 ← reqA tA
+  r14Revoke pc tCfg.1
+  let (_, _, tA2) ← m11Hs pc kA
+  let eA2 ← useA tA2
+  let qA2 ← reqA tA
+  rows := rows ++ [
+    (s!"K-38 admit twin: the handshake under the entry grants echo -> 200 (got {hA} / {eA1})", hA == 200 && eA1.1 == 200, true),
+    (s!"K-38 admit twin: request for the entry's grant -> 200 (got {qA1})", qA1.1 == 200, true),
+    (s!"K-38 revoke the configuring token -> the next handshake mints nothing from the entry: echo 403 capability_denied (got {eA2})",
+      r4Is eA2 403 "capability_denied", true),
+    (s!"K-38 ... and request under that entry mints nothing from it: 403 scope_exceeds_authority (got {qA2})",
+      r4Is qA2 403 "scope_exceeds_authority", true) ]
+  -- B4(b): the entry's expires_at caps the minted token
+  let tCfgE ← r14Tok pc clientSelf cfgG (some (now + hr))
+  let c4b ← r14Configure pc tCfgE (hex kB.identityHash) [r56EchoG]
+  let eB ← r14Entry pc (hex kB.identityHash)
+  let (_, _, tB) ← m11Hs pc kB
+  let qB ← match tB with
+    | some tok => do
+        let exec := EntityCore.Wire.makeExecute "r14qb" (localAbs pc "system/capability") "request"
+          (make "system/capability/request" (.map [(.text "grants", .array [r56EchoG])])) kB.identityHash (some tok.hash)
+        r56Run pc kB exec (r4Pairs [tok, sign pc.identity tok, pc.identity.peerEntity])
+    | none => pure (0, "no token", none)
+  let qBtok := (qB.2.2.bind (fun g => bytesField g "token"))
+  rows := rows ++ [
+    (s!"B3 configure under an expiring token -> 200 (got {c4b})", r4Is c4b 200 "", true),
+    ("B3 the entry's expires_at is the token's", r14ExpIs eB (some (now + hr)), true),
+    ("B4 the handshake token under it expires no later than the entry: = the entry's", r14ExpIs tB (some (now + hr)), true),
+    (s!"B4 request under it -> 200 (got {m11Ans qB}) with a minted token", qB.1 == 200 && qBtok.isSome, true) ]
+  -- ── K-38 / B4 expiry: a registrant's / configurer's token that EXPIRES ────────────
+  -- The token is valid now (now < end + S) and expired after a 2 s wait (end + S = now + 1.5 s).
+  let pe ← rdPeer
+  let nowE := (← EntityCore.Net.nowMs ()).toNat
+  let shortEnd := nowE - S + 1500
+  let kC := r56Key 142
+  let tShortR ← r14Tok pe clientSelf regG (some shortEnd) (some (nowE - 60000))
+  let tShortC ← r14Tok pe clientSelf cfgG (some shortEnd) (some (nowE - 60000))
+  let k38c ← r14Register pe tShortR "app/k38e" (some [gV ["system/tree"] ["app/k38e/*"] ["get"]])
+  let k38d ← r14Configure pe tShortC (hex kC.identityHash) [r56EchoG]
+  IO.sleep 2000
+  let k38e ← r14Call pe "app/k38e"
+  let (hC, _, tC) ← m11Hs pe kC
+  let eC ← match tC with
+    | some tok => r56Use pe kC tok [sign pe.identity tok, pe.identity.peerEntity] "system/validate/echo" "echo"
+    | none => pure (0, "no token")
+  rows := rows ++ [
+    (s!"K-38 antecedent: register and configure under a token about to expire -> 200 (got {k38c} / {k38d})",
+      r4Is k38c 200 "" && r4Is k38d 200 "", true),
+    (s!"K-38 after the registrant's token expires -> the handler's dispatch 403 capability_expired (got {k38e})",
+      r4Is k38e 403 "capability_expired", true),
+    (s!"B4 after the configurer's token expires the entry is no entry: the handshake grants no echo (got {hC} / {eC})",
+      hC == 200 && r4Is eC 403 "capability_denied", true) ]
+  -- ── B7: revoke's resource is the marker path ──────────────────────────────────────
+  let pv ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let target := make "test/r14-target" (.map [(.text "t", .uint 7)])
+  let other := make "test/r14-other" (.map [(.text "t", .uint 8)])
+  let revG (res : String) := [gV ["system/capability"] [res] ["revoke"]]
+  let doRevoke (res : String) (tgt : Entity) : IO (Nat × String) := do
+    let t ← r14Tok pv clientSelf (revG res)
+    pure (m11Ans (← r14Send pv clientSelf t "system/capability" "revoke"
+      (make "system/capability/revoke-request" (.map [(.text "token", .bytes tgt.hash)]))))
+  let b7a ← doRevoke ("system/capability/revocations/" ++ hex other.hash) target
+  let b7aM ← r4Marker pv target.hash
+  let b7b ← doRevoke ("system/capability/revocations/" ++ hex target.hash) target
+  let b7c ← doRevoke "system/capability/revocations/*" other
+  rows := rows ++ [
+    (s!"B7 a revoke grant whose resources do not cover the target's marker path -> 403 capability_denied (got {b7a})",
+      r4Is b7a 403 "capability_denied", true),
+    ("B7 ... and nothing is written", b7aM.isNone, true),
+    (s!"B7 admit twin: resources naming exactly that marker path -> 200 (got {b7b})", r4Is b7b 200 "", true),
+    (s!"B7 admit twin: resources revocations/* -> 200 (got {b7c})", r4Is b7c 200 "", true) ]
+  -- ── B8: a principal's resources are read in its GRANTER's frame at a listing ──────
+  let pl ← rdPeer
+  let ml := pl.identity
+  for path in ["app/x", "app/y"] do
+    EntityCore.Store.bind pl.store (localAbs pl path) (make "primitive/any" (.map [(.text "v", .text path)]))
+  let rL := r56Tok ml.identityHash xSelf.identityHash [gV ["system/tree"] ["/*/*"] ["get"]] [("created_at", u now)]
+  let lL (pats : List String) : Entity :=
+    r56Tok xSelf.identityHash clientSelf.identityHash
+      [gV ["system/tree"] [localAbs pl "app/"] ["get"], gV ["system/tree"] pats ["get"]] [("created_at", u now)] (some rL.hash)
+  let listAs (l : Entity) (tgt : String) : IO (Nat × String × Option Entity) := do
+    let exec := EntityCore.Wire.makeExecute "r14l" (localAbs pl "system/tree") "get" EntityCore.Wire.emptyParams
+      clientSelf.identityHash (some l.hash) (some (targetsV [tgt]))
+    r56Run pl clientSelf exec (r4Pairs [l, rL, sign ml rL, sign xSelf l, ml.peerEntity, xSelf.peerEntity])
+  let names (r : Nat × String × Option Entity) : List String :=
+    match r.2.2.bind (fun e => field e "entries") with
+    | some (.map kvs) => kvs.filterMap (fun kv => match kv.1 with | .text t => some t | _ => none)
+    | _ => []
+  let lRel := lL ["app/*"]
+  let lAbs := lL [localAbs pl "app/*"]
+  let b8a ← listAs lRel "app/"
+  let b8b ← listAs lRel "app/x"
+  let b8c ← listAs lAbs "app/"
+  let b8d ← listAs lAbs "app/x"
+  rows := rows ++ [
+    (s!"B8 antecedent: the listing request is admitted (status {b8a.1})", b8a.1 == 200, true),
+    (s!"B8 dispatch refuses a get of app/x under X's relative app/* (X's app, not ours) (got {m11Ans b8b})",
+      r4Is (m11Ans b8b) 403 "capability_denied", true),
+    (s!"B8 ... so the listing must NOT show x or y (got {names b8a})", (names b8a).isEmpty, true),
+    (s!"B8 admit twin: an absolute /local/app/* lists x and y (got {names b8c})",
+      (names b8c).contains "x" && (names b8c).contains "y", true),
+    (s!"B8 admit twin: ... and serves app/x (got {m11Ans b8d})", b8d.1 == 200, true) ]
+  -- ── B9: delegate per landed §6.2 ─────────────────────────────────────────────────
+  let pd ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let md := pd.identity
+  let wideP := r56Tok md.identityHash md.identityHash [gV ["*"] ["*"] ["*"]] [("created_at", u now)]
+  let narrowP := r56Tok md.identityHash md.identityHash [gV ["system/tree"] ["app/*"] ["get"]] [("created_at", u now)]
+  let otherP := r56Tok md.identityHash zSelf.identityHash [gV ["*"] ["*"] ["*"]] [("created_at", u now)]
+  let nowhere := (make "test/r14-nowhere" (.map [(.text "n", .uint 1)])).hash
+  let dlg (presented : Entity) (parent : ByteArray) (child : List Value) (inc : List Entity) : IO (Nat × String) := do
+    let exec := EntityCore.Wire.makeExecute "r14d" "system/capability" "delegate"
+      (make "system/capability/delegate-request" (.map [(.text "parent", .bytes parent), (.text "grants", .array child)]))
+      md.identityHash none
+    pure (outcomeAnswer (← EntityCore.Peer.capabilityHandler pd exec (some presented) (r4Pairs inc)))
+  let childN := [gV ["system/tree"] ["app/a/*"] ["get"]]
+  let childW := [gV ["system/tree"] ["other/*"] ["get"]]
+  let d1 ← dlg wideP narrowP.hash childN [narrowP]
+  let d2 ← dlg wideP otherP.hash childN [otherP]
+  let d3 ← dlg wideP nowhere childN []
+  let d4 ← dlg wideP narrowP.hash childW [narrowP]
+  let d5 ← dlg narrowP wideP.hash childW [wideP]
+  rows := rows ++ [
+    (s!"B9 admit twin: a parent the caller holds, child within it -> 200 (got {d1})", d1.1 == 200, true),
+    (s!"B9 a parent whose grantee is not the caller -> 403 capability_denied (got {d2})", r4Is d2 403 "capability_denied", true),
+    (s!"B9 a parent that resolves nowhere -> 403 capability_denied, never an unbounded child (got {d3})",
+      r4Is d3 403 "capability_denied", true),
+    (s!"B9 a child beyond the PARENT but within the presented capability -> 403 scope_exceeds_authority (got {d4})",
+      r4Is d4 403 "scope_exceeds_authority", true),
+    (s!"B9 a child within the parent but beyond the presented capability -> 200 (the parent bounds it) (got {d5})",
+      d5.1 == 200, true) ]
+  -- ── C: raw tree:put under the capability subtrees is an ordinary authorized write ──
+  let pcf ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let cp1 ← r56Put pcf "system/capability/policy/default" (m11Entry "default" [r56WideG])
+  let cp2 ← r56Put pcf "system/capability/grants/app/r14raw" (make "primitive/any" (.map [(.text "g", .uint 1)]))
+  let cp3 ← r56Put pcf "system/capability/revocations/00aa" (make "primitive/any" (.map [(.text "r", .uint 1)]))
+  rows := rows ++ [
+    (s!"C raw tree:put of a policy entry under a covering grant -> 200, no content check (got {cp1})", cp1.1 == 200, true),
+    (s!"C raw tree:put under system/capability/grants/ -> 200 (got {cp2})", cp2.1 == 200, true),
+    (s!"C raw tree:put under system/capability/revocations/ -> 200 (got {cp3})", cp3.1 == 200, true) ]
+  pure rows
+
 def main : IO Unit := do
   let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
   let io ← ioCases peer
@@ -5606,7 +5997,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← s10Cases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

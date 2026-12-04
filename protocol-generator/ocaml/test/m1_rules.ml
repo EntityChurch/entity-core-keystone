@@ -20,6 +20,19 @@ let grant ~handlers ~operations ~resources =
 let token_of grants =
   Model.make ~typ:"system/capability/token" (Cbor.Map [ (Cbor.Text "grants", Cbor.Array grants) ])
 
+(* RE-POINT 2026-10-12 (proposal revision 14 B9, landed section 6.2 delegate): the handler
+   "validates ... that the caller holds the parent directly (parent.grantee == caller's
+   authenticated identity)", so a delegate fixture's parent must RESOLVE and name the
+   caller -- the local peer, delegate being same-peer-only. Every in-process delegate
+   fixture used its bare caller capability (no grantee, carried nowhere) as the parent;
+   this is that capability's grants as a link held by the local peer, carried in
+   `included`. *)
+let held_parent (p : Peer.t) (cap : Model.entity) =
+  Model.make ~typ:"system/capability/token"
+    (Cbor.Map
+       [ (Cbor.Text "grantee", Cbor.Bytes p.Peer.identity.Identity.identity_hash);
+         (Cbor.Text "grants", Option.value ~default:(Cbor.Array []) (Model.field cap "grants")) ])
+
 let seed = String.make 32 '\x2a'
 let abs (p : Peer.t) rel = "/" ^ p.Peer.local_peer ^ "/" ^ rel
 
@@ -58,29 +71,12 @@ let register_demo (p : Peer.t) pattern extra =
 let r_c ~check =
   let p = Peer.create ~seed ~open_grants:false () in
   let enc l = Cbor.encode (Cbor.Array l) in
-  (* PLANT RC1: bind [] again for the bootstrap handlers in Peer.create. *)
-  check "R-c bootstrap system/tree own grant IS the default self-grant"
-    (match grants_at p "system/tree" with
-     | Some l -> String.equal (enc l) (enc (Peer.default_self_grant ()))
-     | None -> false);
-  (* The default is pinned, so its shape is too: peers OMITTED (local only), not "*".
-     PLANT RC2: add ~peers:["*"] in Peer.default_self_grant. *)
-  check "R-c default self-grant shape: handlers *, operations *, resources /*/*, peers OMITTED"
-    (match Peer.default_self_grant () with
-     | [ g ] ->
-         let pg = Capability.parse_grant g in
-         pg.Capability.peers = None
-         && pg.Capability.handlers.Capability.incl = [ "*" ]
-         && pg.Capability.operations.Capability.incl = [ "*" ]
-         && pg.Capability.resources.Capability.incl = [ "/*/*" ]
-     | _ -> false);
-  (* PLANT RC3: make register's final arm [| _ -> []]. *)
-  check "R-c register with neither requested_scope nor internal_scope takes the default"
-    (register_demo p "app/rc-default" [] = 200
-     && (match grants_at p "app/rc-default" with
-         | Some l -> String.equal (enc l) (enc (Peer.default_self_grant ()))
-         | None -> false));
-  (* Antecedent of the row above: an EXPLICIT [] is kept ("MAY be empty").
+  (* DELETED 2026-10-12 (proposal revision 14 S-15: the default self-grant is gone): RC1
+     "bootstrap system/tree own grant IS the default self-grant", RC2 its pinned shape,
+     RC3 "register with neither requested_scope nor internal_scope takes the default".
+     test/m1_rev14.ml X3 / B1 assert the replacements: an EMPTY grant, and each built-in's
+     declared scope. *)
+  (* An EXPLICIT [] is kept ("MAY be empty").
      PLANT RC4: treat an empty internal_scope as absent. *)
   check "R-c register with an explicit internal_scope [] keeps it"
     (register_demo p "app/rc-empty" [ (Cbor.Text "internal_scope", Cbor.Array []) ] = 200
@@ -114,8 +110,8 @@ let r_c ~check =
 type ra = { rp : Peer.t; cap : Model.entity }
 
 (* Entities at app/{a,c}/{x,y}; a caller capability covering [caller_res] for tree
-   get+put. The tree ships with the default self-grant, which covers every local
-   path, so the serve bound is narrowed by declaring max_scope on its handler entity. *)
+   get+put. The tree's own grant is empty (revision 14 S-15) and it declares max_scope
+   /*/*; these rows narrow that serve bound by re-declaring max_scope on its handler entity. *)
 let new_ra caller_res =
   let rp = Peer.create ~seed ~open_grants:false () in
   List.iter
@@ -123,7 +119,15 @@ let new_ra caller_res =
       Store.bind rp.Peer.store ~path:(abs rp path)
         (Model.make ~typ:"primitive/any" (Cbor.Map [ (Cbor.Text "v", Cbor.Text path) ])))
     [ "app/a/x"; "app/a/y"; "app/c/x"; "app/c/y" ];
-  { rp; cap = token_of [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ] ~resources:caller_res ] }
+  (* Re-pointed 2026-10-12 (revision 14 section 5): section 6.3 reads a principal's resources
+     in its GRANTER's frame, so the caller capability names one -- the local peer, the frame
+     these rows always assumed. A capability with no granter has no frame and is refused. *)
+  { rp;
+    cap =
+      Model.make ~typ:"system/capability/token"
+        (Cbor.Map
+           [ (Cbor.Text "granter", Cbor.Bytes rp.Peer.identity.Identity.identity_hash);
+             (Cbor.Text "grants", Cbor.Array [ grant ~handlers:[ "system/tree" ] ~operations:[ "get"; "put" ] ~resources:caller_res ]) ]) }
 
 let declare_tree_reach f resources =
   Store.bind f.rp.Peer.store ~path:(abs f.rp "system/tree")
@@ -376,8 +380,10 @@ let r_d ~check =
     p
   in
   let local_grant (p : Peer.t) ?created_at ?expires_at () =
+    (* re-pointed 2026-10-12: the handler's real grant is now [] (revision 14 S-15: a
+       handler the peer registers with no scope holds an empty grant). *)
     fst (Peer.mint_token p ~grantee_hash:p.Peer.identity.Identity.identity_hash ?created_at ?expires_at
-           ~grants:(Peer.default_self_grant ()) ())
+           ~grants:[] ())
   in
   (* 6a ANTECEDENT for the re-mint fixture: a freshly minted, locally signed grant
      validates -- so 6b..6e refuse for their defect, not for the re-mint. *)
@@ -429,17 +435,19 @@ let r_d ~check =
       (Cbor.Map
          [ (Cbor.Text "granter", Cbor.Bytes other.Identity.identity_hash);
            (Cbor.Text "grantee", Cbor.Bytes p.Peer.identity.Identity.identity_hash);
-           (Cbor.Text "grants", Cbor.Array (Peer.default_self_grant ()));
+           (Cbor.Text "grants", Cbor.Array []);
            (Cbor.Text "created_at", Cbor.Uint 0L) ])
   in
   rebind_grant p "app/rd/ok" foreign;   (* signed by the LOCAL key: only authority fails *)
   check "R-d row 6d: granter is not the local peer -> 403 permission_denied"
     (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "permission_denied"));
-  (* 6e: expired. PLANT DX: drop the temporal check. *)
+  (* 6e: expired. PLANT DX: drop the temporal check. RE-POINTED 2026-10-12: the handler
+     grant's validity is S-8's one predicate with S-8's code (proposal revision 14, K-38),
+     no longer landed section 6.8's permission_denied -- see Peer.own_grant_verdict. *)
   let p = fresh () in
   rebind_grant p "app/rd/ok" (local_grant p ~created_at:1L ~expires_at:2L ());
-  check "R-d row 6e: grant expired -> 403 permission_denied"
-    (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "permission_denied"))
+  check "R-d row 6e: grant expired -> 403 capability_expired"
+    (drive p ~handlers:cover ~ops "app/rd/ok" "compute" = (403, "capability_expired"))
 
 (* ── R-e — a Reserved / unsupported code IN AN ADDRESS is refused as a code (§1.2,
       0.8.3.8/.12); an offer list just does not intersect ─────────────────────── *)

@@ -268,13 +268,11 @@ func coreTypeDefs() []typeDef {
 			f("grants", farray(spGrantEntry)),
 			f("ttl_ms", opt(fref("primitive/uint"))),
 		),
-		// Revision 12 S-7: + `expires_at` (optional) — the earliest expires_at on the
-		// target's chain when that chain resolves here; absent otherwise. (No
-		// `revoked_by`: revision 12 withdraws it.)
+		// The landed 0.8.3.25 shape again (revision 13 §0.4 withdraws revision 12's
+		// `expires_at`: a marker is kept).
 		def("system/capability/revocation").withFields(
 			f("token", fref("system/hash")),
 			f("revoked_at", fref("primitive/uint")),
-			f("expires_at", opt(fref("primitive/uint"))),
 			f("reason", opt(fref("primitive/string"))),
 		),
 		def("system/capability/revoke-request").withFields(
@@ -291,10 +289,15 @@ func coreTypeDefs() []typeDef {
 			f("max_delegation_ttl", opt(fref("primitive/uint"))),
 			f("no_delegation", opt(fref("primitive/bool"))),
 		),
+		// Revision 14 S-15: + `expires_at` and `parent` (both optional), set by
+		// `configure` from its caller's presented capability; absent on an entry the peer
+		// writes itself.
 		def("system/capability/policy-entry").withFields(
 			f("grants", farray(spGrantEntry)),
 			f("peer_pattern", fref("primitive/string")),
+			f("expires_at", opt(fref("primitive/uint"))),
 			f("notes", opt(fref("primitive/string"))),
+			f("parent", opt(fref("system/hash"))),
 			f("ttl_ms", opt(fref("primitive/uint"))),
 		),
 		def("system/capability/token").withFields(

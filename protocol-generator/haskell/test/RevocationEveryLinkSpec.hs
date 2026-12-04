@@ -114,7 +114,8 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
     -- A resolver that answers every parent with l1 itself: l1 → l1 is a cycle.
     isRevoked (markedAt []) (const (Just l1)) l1 `shouldBe` True
 
-  it "revoke binds a marker carrying expires_at and NO revoked_by (rev 12 X2), and never overwrites one" $ do
+  -- Re-pointed 2026-10-12 (revision 13 §0.4): the marker carries no expires_at.
+  it "revoke binds a landed marker (no expires_at, no revoked_by), and never overwrites one" $ do
     h <- newH False
     let store = peerStore (hPeer h)
         revokeCap = grantOf ["system/capability"] ["revoke"] ["*", "/*/*"]
@@ -125,7 +126,7 @@ spec = describe "S-7: revocation at every link, grow-only markers, a granter rev
     rStatus r `shouldBe` 200
     Just marker <- Store.getAt store path
     field marker "revoked_by" `shouldBe` Nothing
-    uintField marker "expires_at" `shouldBe` Just 4242
+    uintField marker "expires_at" `shouldBe` Nothing
     -- D1: no charged_to on any marker.
     field marker "charged_to" `shouldBe` Nothing
     -- A second revoke of an already-marked token: 200, the marker unchanged.

@@ -504,24 +504,24 @@ def grantsCovered (localPeer childFrame parentFrame : String) (child parent : En
   let pg := grantsOfToken parent
   cg.all (fun c => pg.any (fun p => grantSubset localPeer childFrame parentFrame c p))
 
-/-- S-8 (post-0.8.3.25 rev 5, §5.7): a link is refused when its `expires_at` is later than
-its parent's — "compared exactly — two fields, no clock". **An absent field is not a later
-value**: a link with no `expires_at` under a parent that has one is accepted (rev 5; the
-link is dead when its parent is, because every link is checked — `temporalOk` in `walk`).
-Until 2026-10-08 a finite parent refused an absent child here; that refusal now lives ONLY
-under a `max_delegation_ttl` caveat (`checkDelegationCaveats`). No other field of the
-parent is compared: in particular not its `created_at` ("it reads two issuers' clocks and
-adds no bound the future-dating rule does not"). -/
+/-- §5.6's expiry half (landed; post-0.8.3.25 rev 14 S-8 keeps it): a link is refused when
+its `expires_at` is later than its parent's ("two fields, compared exactly"), AND — landed
+§5.6's nil-vs-finite rule — a link with NO `expires_at` under a parent that has one is
+refused: the absent child is infinite, which exceeds any finite parent. An absent parent
+bounds nothing. No other field of the parent is compared (not its `created_at`).
+
+Revision 5 relaxed the absent-child arm to "accepted"; revision 12 kept that; revision 14
+removes it ("Landed §5.6's nil-vs-finite rule stands unchanged"), so the acceptance arm and
+its tests are deleted (2026-10-12). -/
 def expiryNotLater (child parent : Entity) : Bool :=
   match uintField parent "expires_at", uintField child "expires_at" with
   | some pe, some ce => ce ≤ pe
-  | _,       _       => true
+  | some _,  none    => false
+  | none,    _       => true
 
 /-- §5.6 attenuation: every child grant is covered by some parent grant, and the
-child's `expires_at` is not later than the parent's (S-8: absent on either side is not
-later). Because an absent child expiry no longer inherits the parent's here, the EXPIRY
-half no longer composes across a link that has none — the chain's effective expiry is
-the per-link `temporalOk` on every link, not this relation (see the proofs). -/
+child's `expires_at` is not later than the parent's (an absent child under a finite parent
+IS later — landed §5.6). Both halves compose along a chain (see the proofs). -/
 def isAttenuated (localPeer childFrame parentFrame : String) (child parent : Entity) : Bool :=
   grantsCovered localPeer childFrame parentFrame child parent
   && expiryNotLater child parent
@@ -1035,12 +1035,12 @@ construction at this point (§1.4's inbound rule refuses a foreign namespace at 
 step 3, before any handler runs), and §6.3's signature names only `handlers`,
 `operations` and `resources`.
 
-THE FRAME IS `local_peer_id`, NOT THE GRANTER, AND THAT IS THE SPEC'S OWN SIGNATURE
-RATHER THAN A CHOICE. §6.3's block reads `matches_scope(canonical_path,
-grant.resources, "path-scope", local_peer_id)` — there is no granter parameter to
-pass. §5.5a governs chain ATTENUATION, where the subject is a pattern compared
-against a parent's pattern; this call site compares a CONCRETE local path the
-handler is about to touch.
+THE TARGET PATH IS IN THE LOCAL FRAME; A PRINCIPAL'S `grant.resources` ARE IN ITS
+GRANTER'S (post-0.8.3.25 rev 14 §5, F93 — superseding the reading this note used to give,
+that §6.3's signature passes `local_peer_id` for both). §5.5a canonicalizes a capability's
+resource patterns against its granter on every surface a target path is matched; the serve
+bound and a handler's own grant are granted by the local peer and keep the local frame
+(`resourceFrame = none`).
 
 There is no caller-exclude set here: the subject is a single concrete path and the
 caller's exclusions were already applied in DERIVING it, so every grant exclude
@@ -1056,7 +1056,16 @@ against anything. -/
 A non-capability entity carrying a covering `grants` array is not authority — the type is
 the test, the field alone is not (found on haskell; go and lean had the same gap). -/
 def checkPathPermission (localPeer operation path : String) (token : Entity)
-    (handlerPattern : String) (declaredKeys : List String := []) : Bool :=
+    (handlerPattern : String) (declaredKeys : List String := [])
+    (resourceFrame : Option String := none) : Bool :=
+  -- Post-0.8.3.25 rev 14 §5 (F93): for a PRINCIPAL's capability `grant.resources`
+  -- canonicalize against that capability's GRANTER `peer_id` (§5.5a), exactly as
+  -- `checkResourceScope` does at dispatch; the target `path` stays in the local frame.
+  -- `none` is the local frame — the serve bound and a handler's own grant, which the
+  -- local peer granted. Until 2026-10-12 every caller passed the local frame, so a
+  -- foreign-granted relative pattern (`app/*`, the granter's `app`) was read as the
+  -- LOCAL peer's and a listing showed entries the dispatch check refuses.
+  let rf := resourceFrame.getD localPeer
   token.typ == "system/capability/token" &&
   (grantsOfToken token).any (fun g =>
     g.wellTyped   -- §5.2 `grant_readable`, the same predicate dispatch calls (0.8.3.24, V-3)
@@ -1065,7 +1074,9 @@ def checkPathPermission (localPeer operation path : String) (token : Entity)
     && constraintsDeclared declaredKeys g
     && matchesScope localPeer handlerPattern g.handlers .path
     && matchesScope localPeer operation g.operations .id
-    && matchesScope localPeer path g.resources .path)
+    && (!excludeUnmatchable rf g.resources.excl
+        && covered localPeer rf path g.resources.incl
+        && !covered localPeer rf path g.resources.excl))
 
 /-- §6.3's `check_caller_path` (0.8.3.1; ceiling 0.8.3.2): §6.8 ROW 1, an access that
 serves a caller's request. TWO authorities, ONE frame — `check_path_permission` on the
@@ -1078,8 +1089,8 @@ substitution §6.8 forbids.
 The ceiling is wrapped as a token-shaped entity only so `checkPathPermission` can read
 it; it is never signed, never stored, and confers nothing (its hash is empty). -/
 def checkCallerPath (localPeer operation path : String) (principal : Entity)
-    (ceiling : List Value) (handlerPattern : String) : Bool :=
-  checkPathPermission localPeer operation path principal handlerPattern
+    (ceiling : List Value) (handlerPattern : String) (principalFrame : Option String := none) : Bool :=
+  checkPathPermission localPeer operation path principal handlerPattern [] principalFrame
   && checkPathPermission localPeer operation path
        { typ := "system/capability/token", data := .map [(.text "grants", .array ceiling)],
          hash := ByteArray.empty } handlerPattern

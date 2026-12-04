@@ -9,16 +9,17 @@
      X1  S-9 (peer-key revocation) is WITHDRAWN: a carried or bound self-revocation, a
          deny entry, a live session -- none of them refuses anything any more; a
          tree:put under system/peer/ is an ordinary authorized write.
-     X2  the marker's revoker field is WITHDRAWN; its optional expires_at stays, and the
-         type registry carries it (this peer's render, test/type_registry.ml).
+     X2  the marker's revoker field is WITHDRAWN. (Its optional expires_at, kept here at
+         revision 12, is withdrawn by revision 13 -- test/m1_rev14.ml X1.)
      X3  the multi-granter addressee is WITHDRAWN: the landed shape {signers, threshold},
          accepted where the local peer is a signer and its signature verifies (M6).
      X4  no revocation opt-out, no ancestor short-circuit, no cache (asserted by grep).
      C1  revoke's scope refusal is 403 capability_denied, never scope_exceeds_authority.
      C2  unregister removes no signature (test/m1_rev56.ml U1-U2; one row here on the wire).
      C3  a handshake token minted under ttl_ms 0 is EXPIRED (S-8's empty interval).
-     C4  the delegate lead: a parent that resolves nowhere drops the parent-expiry term
-         at the mint, and the minted link is refused by every verifier (no fail-open).
+     C4  the delegate lead: a parent that resolves nowhere. Traced here at revision 12
+         (minted, unusable); refused since revision 14 B9 (landed section 6.2: the
+         caller must hold the parent).
 
    RED first: every X row and C3 were run against the revision-11 tree before any source
    changed (see run-s2.sh's floor note). *)
@@ -99,26 +100,14 @@ let x1 ~check =
   row ~check "X1 a 2-of-3 root signed by exactly L and A, A's self-revocation carried -> 200"
     (wire p (establish p gg) ~by:gg ~cap_h:r.Model.hash (peers @ (r :: rsigs) @ [ arv; arvs ])) ok200
 
-(* ── X2 -- the marker names no revoker; its expires_at stays ──────────────────── *)
+(* ── X2 -- the marker names no revoker (its expires_at is gone too, rev 13) ──────── *)
 let x2 ~check =
   check "X2 no src/ file mentions \"revoked_by\"" (M1_rev11.src_mentions "revoked_by" = []);
-  let fields_of name =
-    match List.assoc_opt name Type_defs_data.core_types with
-    | Some d -> ( match Model.map_get d "fields" with Some (Cbor.Map kvs) -> List.map fst kvs | _ -> [])
-    | None -> []
-  in
-  let rf = fields_of "system/capability/revocation" in
-  check "X2 the registry's system/capability/revocation is {token, reason?, expires_at?, revoked_at} -- no revoker"
-    (List.sort compare rf = List.sort compare [ Cbor.Text "token"; Cbor.Text "reason"; Cbor.Text "expires_at"; Cbor.Text "revoked_at" ]);
-  check "X2 ... its expires_at is an OPTIONAL primitive/uint"
-    (match List.assoc_opt "system/capability/revocation" Type_defs_data.core_types with
-     | Some d -> (
-         match Option.bind (Model.map_get d "fields") (fun f -> Model.map_get f "expires_at") with
-         | Some e -> Model.map_get e "type_ref" = Some (Cbor.Text "primitive/uint") && Model.map_get e "optional" = Some (Cbor.Bool true)
-         | None -> false)
-     | None -> false);
-  (* On the wire: a revoke by a covering token writes a marker with the chain's earliest
-     expires_at and nothing naming the caller. *)
+  (* DELETED 2026-10-12 (revision 13 section 0.4 withdrew the marker's expires_at): the two
+     registry rows asserting {token, reason?, expires_at?, revoked_at} and its optional
+     expires_at, and the wire row "the marker carries T's expires_at". test/m1_rev14.ml X1
+     asserts the landed {token, reason?, revoked_at} and a marker with no expires_at.
+     Kept: a revoke by a covering token, whose marker names nobody. *)
   let p = Peer.create ~seed:(String.make 32 '\x7b') ~open_grants:false ~conformance:true () in
   let l = p.Peer.identity in
   let x = Identity.of_seed (String.make 32 '\x7c') and o = Identity.of_seed (String.make 32 '\x7d') in
@@ -126,11 +115,7 @@ let x2 ~check =
   let t, ts = M1_rev11.tok ~extra:[ u64 "created_at" (Peer.now_ms ()); u64 "expires_at" e1 ] l (h x) in
   let cov, covs = Peer.mint_token p ~grantee_hash:(h o) ~grants:[ grant ~handlers:[ "system/capability" ] ~operations:[ "revoke" ] ~resources:[ "*" ] ] () in
   row ~check "X2 ANTECEDENT: O (revoke token) revokes T"
-    (send p (establish p o) ~by:o ~cap_h:cov.Model.hash ~token_h:t.Model.hash [ cov; covs; t; ts; l.Identity.peer_entity; x.Identity.peer_entity ]) ok200;
-  check "X2 the marker carries T's expires_at and names no revoker"
-    (match at p (marker_path p t.Model.hash) with
-     | Some m -> no_revoker m && Model.uint_field m "expires_at" = Some e1
-     | None -> false)
+    (send p (establish p o) ~by:o ~cap_h:cov.Model.hash ~token_h:t.Model.hash [ cov; covs; t; ts; l.Identity.peer_entity; x.Identity.peer_entity ]) ok200
 
 (* ── X3 -- the landed multi-granter ──────────────────────────────────────────── *)
 let x3 ~check =
@@ -257,17 +242,14 @@ let c4 ~check =
       (Wire.make_execute ~request_id:"c4" ~uri:"system/capability" ~operation:"delegate" ~params ~author:(h l) ())
       ~caller_cap:(Some own)
   in
-  (* TRACE (not a fix): the same-peer delegate mints with no parent-expiry term when the
-     parent resolves nowhere. The link it mints is unusable everywhere: the chain walk
-     cannot reach a root and is_revoked reads the unresolvable link as revoked. *)
-  check "C4 TRACE: delegate under a parent that resolves nowhere mints (200)" (o.Peer.status = 200);
-  let child = Option.bind (Model.bytes_field o.Peer.result "token") (fun th -> List.assoc_opt th o.Peer.included) in
-  check "C4 ... and every verifier refuses the minted link (chain walk DENY, is_revoked true)"
-    (match child with
-     | Some c ->
-         Capability.verify_capability_chain ~local_peer:lp ~store:p.Peer.store c o.Peer.included = Capability.Deny
-         && Capability.is_revoked ~local_peer:lp ~store:p.Peer.store c o.Peer.included
-     | None -> false)
+  (* RE-POINTED 2026-10-12 (revision 14 B9, landed section 6.2): this was a TRACE -- the
+     same-peer delegate minted, with no parent-expiry term, under a parent that resolved
+     nowhere. Delegate now requires the caller to hold the parent directly
+     (parent.grantee == caller), which a parent that resolves nowhere cannot show. *)
+  ignore lp;
+  check "C4 delegate under a parent that resolves nowhere -> 403 capability_denied"
+    (o.Peer.status = 403 && Model.text_field o.Peer.result "code" = Some "capability_denied");
+  check "C4 ... and nothing is minted (no token in the response)" (o.Peer.included = [])
 
 let rev12 ~check =
   List.iter (fun (n, f) -> M1_rev11.guard ~check n f)

@@ -179,39 +179,6 @@ func TestRev56RevokedIsCapabilityRevoked(t *testing.T) {
 
 // ── items 3 and 4 ───────────────────────────────────────────────────────────
 
-// Item 4: a marker's expires_at is the earliest on the target's chain. (None carries
-// charged_to — there is no case (b) — and, revision 12, none carries revoked_by.)
-func TestRev56MarkerEarliestExpiry(t *testing.T) {
-	f := newRG(t)
-	p := f.p
-	L := p.identity
-	z, _ := MakeIdentity(fixedSeed(0x83))
-	w := s7Grant(L.PeerID())
-	now := nowMillis()
-	root := r56Token(t, L, f.x, L.PeerID(), nil, w, cbor.Entry("expires_at", cbor.Uint(now+5_000_000)))
-	l1 := r56Token(t, f.x, f.y, L.PeerID(), root.Hash, w, cbor.Entry("expires_at", cbor.Uint(now+1_000_000)))
-	l2 := r56Token(t, f.y, z, L.PeerID(), l1.Hash, w, cbor.Entry("expires_at", cbor.Uint(now+3_000_000)))
-	inc := make(Included)
-	for _, e := range []Entity{L.PeerEntity(), f.x.PeerEntity(), f.y.PeerEntity(), z.PeerEntity(), root, l1, l2,
-		L.SignEntity(root), f.x.SignEntity(l1), f.y.SignEntity(l2)} {
-		inc.Add(e)
-	}
-	// L's owner capability covers revoke; it revokes l2.
-	owner, _ := p.store.GetAt("/" + p.localPeer + "/system/capability/policy/" + hexOf(L.IdentityHash()))
-	inc.Add(owner)
-	inc.Add(L.SignEntity(owner))
-	r4Expect(t, r4Dispatch(p, L, owner.Hash, l2.Hash, inc), 200, "", "revoke of l2 by the owner")
-	m, ok := p.store.GetAt(revocationMarkerPath(p.localPeer, l2.Hash))
-	if !ok {
-		t.Fatal("no marker")
-	}
-	if ex, _ := m.Uint("expires_at"); ex != now+1_000_000 {
-		t.Errorf("marker expires_at = %d, want the chain's earliest %d (l1's), not l2's own", ex, now+1_000_000)
-	}
-	if _, ok := m.Field("revoked_by"); ok {
-		t.Error("revision 12: no marker carries revoked_by")
-	}
-	if _, ok := m.Field("charged_to"); ok {
-		t.Error("no marker carries charged_to")
-	}
-}
+// (TestRev56MarkerEarliestExpiry DELETED 2026-10-12: revision 13 §0.4 withdraws the
+// marker's expires_at — a marker is kept. Its inverse is rev14_test.go's
+// TestRev14MarkerHasNoExpiry.)

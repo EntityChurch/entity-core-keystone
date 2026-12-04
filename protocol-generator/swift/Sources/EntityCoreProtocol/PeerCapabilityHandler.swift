@@ -38,8 +38,17 @@ extension Peer {
             if !scopeWithinCaller(callerRegisteredGrantScope(params(ctx.execute)), callerGrants) {
                 return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
             }
-            // The five §6.13a writes (manifest, types, grant, grant-sig, interface).
-            let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute), byCaller: true)
+            // B1 (rev-14 M1 round): every write register makes is a `system/tree:put` under
+            // the handlers handler's OWN grant — checked before any of them. A valid grant
+            // that does not cover one is 403 capability_denied, and nothing is written.
+            guard await ownGrantPermits(ctx, paths: registrationPaths(pattern: pattern)) else {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+            }
+            // The five §6.13a writes (manifest, types, grant, grant-sig, interface), the grant
+            // attenuated from the caller's presented capability (S-15 rules 2–3), and what
+            // verifying that capability later needs persisted (S-10, B5).
+            let grant = try await registerHandler(pattern: pattern, request: params(ctx.execute),
+                                                  presented: ctx.callerCapability, view: ctx.included)
             // register-result (§3.12): `{pattern, grant}`, the grant the handler now holds,
             // inline. BEFORE (2026-10-11): `{pattern, registered: true}` — `grant` is
             // required and `registered` is no field of the type; go's K-37 row
@@ -55,7 +64,13 @@ extension Peer {
             }
             let pattern = patternFromHandlerResource(first)
             // D6 (rev-11 M1 round): the grow-only guard that stood here is deleted with the
-            // reservation — unregister is authorized by the ordinary capability check.
+            // reservation — unregister is authorized by the ordinary capability check. B1
+            // (rev-14 M1 round): its unbinds are the handlers handler's own writes, checked
+            // against its declared scope before any of them — so a `system/…` pattern, which
+            // register can never have written, is out of its reach (403 capability_denied).
+            guard await ownGrantPermits(ctx, paths: registrationPaths(pattern: pattern, signature: false)) else {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+            }
             try await unregisterHandler(pattern: pattern)
             let ok = try Model.emptyParams()
             return try okResponse(requestID: requestID, result: ok)
@@ -65,14 +80,33 @@ extension Peer {
         }
     }
 
+    /// The canonical paths `register` writes for `pattern` (and `unregister` unbinds — every
+    /// one but the signature, which it never removes). The signature's final segment is the
+    /// grant's hash, not known until the grant is built; any hex under `system/signature/`
+    /// stands for it, since the declared scope covers that subtree as a whole.
+    func registrationPaths(pattern: String, signature: Bool = true) -> [String] {
+        let p = "/" + localPeerID + "/"
+        var out = [p + pattern, p + "system/handler/" + pattern, p + "system/capability/grants/" + pattern]
+        if signature { out.append(p + "system/signature/00") }
+        return out
+    }
+
     /// The five §6.13a/§6.2 normative writes for `register`. `request` is the
     /// `system/handler/register-request` data (`manifest`, `requested_scope`, ...);
     /// `nil` is a register with no request body, which declares nothing.
-    /// `byCaller`: the registration is at a CALLER's request (S-15) — a handler that
-    /// declares no scope then gets an EMPTY grant; the §6.8 default self-grant is only for
-    /// handlers the peer registers itself (`byCaller: false`).
+    ///
+    /// `grant_scope = requested_scope or internal_scope or []` (revision 14 S-15) — for every
+    /// handler, the peer's own included. BEFORE (rev-12 tree): a handler the PEER registered
+    /// with no declared scope took 0.8.2.3's default self-grant `{*, *, /*/*}`.
+    ///
+    /// `presented`: the caller's presented capability, when the registration is at a
+    /// caller's request (S-15). The grant then carries `expires_at` = the presented
+    /// capability's (none if it has none) and `parent` = its content hash, both set here and
+    /// never read from the request; and the presented chain is persisted (`persistAuthority`).
+    /// `nil` is the peer's own act: no `parent`, no caller bound.
     @discardableResult
-    func registerHandler(pattern: String, request: CBORValue? = nil, byCaller: Bool = false) async throws -> BuiltEntity {
+    func registerHandler(pattern: String, request: CBORValue? = nil, presented: Entity? = nil,
+                         view: [HashKey: Entity] = [:]) async throws -> BuiltEntity {
         let p = identity.peerID
         // The manifest arrives as a plain map (§3.12 `manifest: system/handler/manifest`);
         // a materialized `{type, data}` wrapper is tolerated and unwrapped.
@@ -88,22 +122,24 @@ extension Peer {
             if let v = manifest?.mapValue(key) { handlerFields.append((key, v)) }
         }
         let handlerEntity = try Model.make(type: "system/handler", fields: handlerFields)
+        // S-10 (B5): what verifying `parent` later needs, before the grant that names it.
+        if let cap = presented { await persistAuthority(cap, view: view) }
         await store.bind(path: "/" + p + "/" + pattern, handlerEntity.entity)
         // 2. (types installed per register-request.types — none in the minimal core path.)
-        // 3. grant at system/capability/grants/{pattern}. §6.13:
-        //      grant_scope = requested_scope or internal_scope or <default self-grant>
-        // An ABSENT scope falls through; an explicit `[]` is KEPT ("MAY be empty — a
-        // valid scoping indicating the handler has no impure authority"). The last arm is
-        // §6.8's pinned default (0.8.2.3), not `[]` — this bound `[]` unconditionally
-        // until 2026-10-01. `requested_scope` is read off the request (§3.12's type) or
-        // the manifest (§6.13's pseudocode spells it there).
-        let grantScope = declaredGrantScope(request) ?? (byCaller ? [] : Capability.defaultSelfGrant)
-        let grant = try Model.make(type: "system/capability/token", data: .textMap([
+        // 3. grant at system/capability/grants/{pattern}. An ABSENT scope falls through; an
+        // explicit `[]` is KEPT ("MAY be empty").
+        let grantScope = declaredGrantScope(request) ?? []
+        var grantFields: [(String, CBORValue)] = [
             ("grants", .array(grantScope)),
             ("granter", .bytes(identity.identityHash)),
             ("grantee", .bytes(identity.identityHash)),
             ("created_at", .uint(nowMillis())),
-        ]))
+        ]
+        if let cap = presented {
+            if let e = cap.data.uintAt("expires_at") { grantFields.append(("expires_at", .uint(e))) }
+            if let h = cap.contentHash { grantFields.append(("parent", .bytes(h))) }
+        }
+        let grant = try Model.make(type: "system/capability/token", data: .textMap(grantFields))
         await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
         // 4. grant-signature at system/signature/{grant_hash} (§3.5 invariant pointer).
         let sig = try identity.signatureEntity(target: grant.hash)
@@ -114,6 +150,51 @@ extension Peer {
         ])
         await store.bind(path: "/" + p + "/system/handler/" + pattern, iface.entity)
         return grant
+    }
+
+    /// Revision 14 S-10, *a handler that stores authority for later* (rev-14 M1 round, B5):
+    /// persist "exactly what verifying it later needs — each link, each link's verified
+    /// signature, and the `system/peer` of each granter and grantee — and nothing else from
+    /// `included`, decided against durable state". `register` and `configure` store a
+    /// `parent` naming the caller's presented capability; S-7's `is_revoked` resolves that
+    /// link and every ancestor later, from the store, and reads one that does not resolve as
+    /// revoked.
+    ///
+    /// Walked from the presented capability to its root, each entity resolved through the
+    /// request's view (`included`) then the store; what the store already holds is not
+    /// rewritten. Written: each LINK (`system/capability/token`) into the content store; the
+    /// `system/peer` of its granter (each signer, for a K-of-N root) and its grantee into the
+    /// content store; each signature over the link BY ITS GRANTER (each signer) at its §3.5
+    /// slot `/{signer peer_id}/system/signature/{hex(link)}`, through `Store.bind`'s S-10 slot
+    /// rule (verify before bind, never displace a verified one). Nothing else.
+    func persistAuthority(_ cap: Entity, view: [HashKey: Entity]) async {
+        func resolve(_ h: [UInt8]) async -> Entity? {
+            if let e = await store.getByHash(h) { return e }
+            return view[HashKey(h)]
+        }
+        func keepPeer(_ h: [UInt8]) async {
+            if await store.getByHash(h) == nil, let e = view[HashKey(h)], e.type == "system/peer" {
+                await store.putEntity(e)
+            }
+        }
+        var current: Entity? = cap
+        var seen = Set<HashKey>()
+        for _ in 0..<256 {
+            guard let link = current, let lh = link.contentHash, seen.insert(HashKey(lh)).inserted else { return }
+            if await store.getByHash(lh) == nil { await store.putEntity(link) }
+            let signers = Capability.multiGranter(of: link)?.signers ?? (link.data.bytesAt("granter").map { [$0] } ?? [])
+            for s in signers { await keepPeer(s) }
+            if let g = link.data.bytesAt("grantee") { await keepPeer(g) }
+            for sig in Capability.signaturesTargeting(lh, in: view) {
+                guard let sh = sig.data.bytesAt("signer"), signers.contains(where: { $0.elementsEqual(sh) }),
+                      let sp = await resolve(sh), sp.type == "system/peer", let pid = Capability.peerIDOf(sp) else { continue }
+                let slot = "/" + pid + "/system/signature/" + Hex.encode(lh)
+                if await store.isBound(path: slot) { continue }
+                _ = await store.bind(path: slot, sig, view: view)
+            }
+            guard let ph = link.data.bytesAt("parent") else { return }
+            current = await resolve(ph)
+        }
     }
 
     /// `unregister` (post-0.8.3.25 rev 5, §6.2 / §6.13(a)): unbinds the manifest, the
@@ -175,8 +256,7 @@ extension Peer {
         case "request":
             return try await capabilityRequest(requestID: requestID, ctx: ctx)
         case "delegate":
-            // Delegate v1 is same-peer self-attenuation only; a remote caller → 501.
-            return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
+            return try await capabilityDelegate(requestID: requestID, ctx: ctx)
         case "revoke":
             return try await capabilityRevoke(requestID: requestID, ctx: ctx)
         case "configure":
@@ -263,6 +343,7 @@ extension Peer {
         let expiresAt = Capability.minDefined([
             callerCap.data.uintAt("expires_at"),               // absolute
             Capability.addTTL(createdAt, entry?.data.uintAt("ttl_ms")),  // the entry's (F1)
+            entry?.data.uintAt("expires_at"),                  // the entry's own (S-15, B4b)
             Capability.addTTL(createdAt, p.uintAt("ttl_ms")),  // duration -> absolute
         ])
         var tokenFields: [(String, CBORValue)] = [
@@ -282,20 +363,20 @@ extension Peer {
     /// §6.2 revoke: write a revocation marker — the sole revocation authority (S-7); a
     /// capability's storage path is never touched.
     ///
-    /// AUTHORIZATION is dispatch's ordinary check and nothing else (landed §6.2: a
-    /// capability covering `system/capability:revoke` on the target, "no carve-out, no
-    /// granter-identity check"). DELETED (rev-11 M1 round, D1/D2/D3): case (b), the
-    /// withdrawal record, `charged_to` and the 429 quota arm.
+    /// AUTHORIZATION (landed §6.2: a capability covering `system/capability:revoke` on the
+    /// target, "no carve-out, no granter-identity check"): dispatch's ordinary check, then —
+    /// revision 13/14 S-7, "`revoke`'s resource is the marker it writes" (rev-14 M1 round, B7)
+    /// — the caller's capability must cover `revoke` on
+    /// `system/capability/revocations/{hex(target)}`, its resources read in its granter's
+    /// frame (§5.5a), else 403 `capability_denied`, the dispatch check's code. A context with
+    /// no caller capability is the peer's own decision (§6.8's peer-root row).
     ///
-    /// THE MARKER (rev 12 S-7): `token`, `revoked_at`, and `expires_at` — the EARLIEST on
-    /// the target's chain when that chain resolves here (through the request's view), else
-    /// absent: permanent. A marker already bound is never overwritten (a repeat revoke is
-    /// idempotent). (Rev-12 M1 round: `revoked_by` is WITHDRAWN by revision 12 and no
-    /// longer written.)
-    ///
-    /// A caller whose presented capability does not cover `system/capability:revoke` is
-    /// refused by dispatch's check_permission, 403 `capability_denied` (rev 12 S-7); this
-    /// handler has no `scope_exceeds_authority` arm, which is the code for a MINT only.
+    /// THE MARKER (rev 13 §0.4, X1): the landed `{token, reason?, revoked_at}`. "A marker is
+    /// a write `revoke`'s authority caused, and it is kept, as landed." BEFORE (rev-12 tree):
+    /// it also carried the earliest `expires_at` on the target's chain (rev 12 S-7), written
+    /// by `earliestExpiry`, which is deleted with it. A marker already bound is never
+    /// overwritten (a repeat revoke is idempotent). The write is the capability handler's own
+    /// (`ownGrantPermits`, B1).
     ///
     /// THE RESPONSE IS THE EMPTY PARAMS ENTITY (`primitive/any`), as before: no
     /// `revoke-result`, no `404`.
@@ -308,33 +389,105 @@ extension Peer {
         if token.allSatisfy({ $0 == 0 }) {
             return try errorResponse(requestID: requestID, status: 400, code: "unexpected_params")
         }
-        var revokedToken = ctx.included[HashKey(token)]
-        if revokedToken == nil { revokedToken = await store.getByHash(token) }
-        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
-        if let target = revokedToken, let exp = await earliestExpiry(onChainOf: target, included: ctx.included) {
-            fields.append(("expires_at", .uint(exp)))
+        let path = revocationMarkerPath(token)
+        if let cap = ctx.callerCapability {
+            guard Capability.checkPathPermission(operation: "revoke", path: path, handlerPattern: "system/capability",
+                                                 grants: Capability.authorityGrants(cap), localPeerID: localPeerID,
+                                                 resourceFrame: ctx.callerFrame ?? localPeerID) else {
+                return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+            }
         }
+        guard await ownGrantPermits(ctx, paths: [path]) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
+        var fields: [(String, CBORValue)] = [("token", .bytes(token)), ("revoked_at", .uint(nowMillis()))]
+        if let r = p.textAt("reason") { fields.append(("reason", .text(r))) }
         let marker = try Model.make(type: "system/capability/revocation", data: .textMap(fields))
         // Never overwrites: one actor step (`bindIfAbsent`).
-        _ = await store.bindIfAbsent(path: revocationMarkerPath(token), marker.entity)
+        _ = await store.bindIfAbsent(path: path, marker.entity)
         return try okResponse(requestID: requestID, result: try Model.emptyParams())
     }
 
-    /// The earliest `expires_at` over `target` and its ancestors, resolved through the
-    /// request's view (`included`, then the store) — `nil` when no link has one OR when
-    /// the chain does not resolve to its root here (B4: then the marker is permanent).
-    func earliestExpiry(onChainOf target: Entity, included: [HashKey: Entity]) async -> UInt64? {
-        var current = target
-        var out: UInt64?
-        for _ in 0..<256 {
-            if let e = current.data.uintAt("expires_at") { out = min(out ?? e, e) }
-            guard let parent = current.data.bytesAt("parent") else { return out }   // root reached
-            var next = included[HashKey(parent)]
-            if next == nil { next = await store.getByHash(parent) }
-            guard let n = next else { return nil }                                  // does not resolve here
-            current = n
+    /// §6.2 `delegate` (landed 0.8.3.25; rev-14 M1 round, B9). Delegate v1 is same-peer
+    /// self-attenuation: "the handler validates that the caller is the local peer (else
+    /// returns `501 unsupported_operation`), that the caller holds the parent directly
+    /// (`parent.grantee == caller's authenticated identity`), and that grants are a proper
+    /// subset of parent's; mints a self-attenuated child token signed with the local peer's
+    /// keypair … and returns it" — inline, like `request`, writing nothing (§6.2
+    /// *Self-namespace authorization*).
+    ///
+    /// The child's bound is the PARENT LINK, not the presented capability (which authorized
+    /// calling `delegate` at all). Codes, in order:
+    /// * caller not the local peer → 501 `unsupported_operation` (the sentence above);
+    /// * `grants` absent, not an array, or unreadable → 400 `invalid_request`; a `peers`
+    ///   form §1.5 does not admit → 400 `unsupported_key_type` (landed §3.6 rule 1, "At mint —
+    ///   `configure`, `request` and `delegate` MUST refuse …"); `parent` absent → 400
+    ///   `invalid_request`;
+    /// * `parent` not resolvable (request's view, then the store), or its `grantee` is not the
+    ///   caller → 403 `capability_denied` (⚠ the text names no code; §3.3's default
+    ///   authorization code, the one for "grantee ≠ EXECUTE author");
+    /// * a child grant the parent's do not cover → 403 `scope_exceeds_authority` (§3.3: "the
+    ///   capability handler['s] … subset-validation", the code for a mint exceeding its bound).
+    /// "Proper subset" is read as §5.6's subset (`is_attenuated`'s `grant_subset`), the
+    /// relation the delegate-request type names ("MUST be subset of parent's via
+    /// matches_scope"); a child equal to its parent is accepted. ⚠ Reported, not decided.
+    /// The child's resources are compared in the frames §5.5a gives each link: the child's
+    /// granter is this peer, the parent's its own granter.
+    ///
+    /// `expires_at` = MIN_DEFINED(parent's, created_at + `ttl_ms`) (§5.6; "MUST NOT exceed
+    /// parent's remaining TTL" — clamped, as `request` clamps, never refused).
+    func capabilityDelegate(requestID: String, ctx: HandlerContext) async throws -> BuiltEntity {
+        guard let caller = ctx.callerIdentityHash, caller.elementsEqual(identity.identityHash) else {
+            return try errorResponse(requestID: requestID, status: 501, code: "unsupported_operation")
         }
-        return nil
+        guard let p = params(ctx.execute), let requested = p.arrayAt("grants") else {
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_request")
+        }
+        if let r = Capability.mintReadabilityRefusal(requested) ?? Capability.mintPeersRefusal(requested) {
+            return try errorResponse(requestID: requestID, status: r.status, code: r.code)
+        }
+        guard let parentHash = p.bytesAt("parent") else {
+            return try errorResponse(requestID: requestID, status: 400, code: "invalid_request")
+        }
+        var parentOpt = ctx.included[HashKey(parentHash)]
+        if parentOpt == nil { parentOpt = await store.getByHash(parentHash) }
+        guard let parent = parentOpt, parent.type == "system/capability/token",
+              let pg = parent.data.bytesAt("grantee"), pg.elementsEqual(caller) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
+        let parentFrame: String?
+        if Capability.isMultiSig(parent) { parentFrame = localPeerID } else {
+            var view = ctx.included
+            if let gh = parent.data.bytesAt("granter"), view[HashKey(gh)] == nil, let gp = await store.getByHash(gh) {
+                view[HashKey(gh)] = gp
+            }
+            parentFrame = granterPeerIDFrom(parent, snapshot: view)
+        }
+        guard let pf = parentFrame else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
+        let parentGrants = Capability.grants(of: parent)
+        for g in requested where !Capability.grantCoveredBy(Capability.GrantEntry.from(g), parentGrants,
+                                                             childFrame: localPeerID, parentFrame: pf,
+                                                             localPeerID: localPeerID) {
+            return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
+        }
+        let createdAt = nowMillis()
+        var fields: [(String, CBORValue)] = [
+            ("grants", .array(requested)),
+            ("granter", .bytes(identity.identityHash)),
+            ("grantee", .bytes(caller)),
+            ("parent", .bytes(parentHash)),
+            ("created_at", .uint(createdAt)),
+        ]
+        if let e = Capability.minDefined([parent.data.uintAt("expires_at"), Capability.addTTL(createdAt, p.uintAt("ttl_ms"))]) {
+            fields.append(("expires_at", .uint(e)))
+        }
+        let token = try Model.make(type: "system/capability/token", data: .textMap(fields))
+        let tokenSig = try identity.signatureEntity(target: token.hash)
+        let grant = try Model.make(type: "system/capability/grant", fields: [("token", .bytes(token.hash))])
+        pendingIncluded = [token, identity.peerEntity, tokenSig]
+        return try okResponse(requestID: requestID, result: grant)
     }
 
     /// §6.2 configure: write a policy entry at system/capability/policy/{peer_pattern}.
@@ -371,9 +524,29 @@ extension Peer {
         if !scopeWithinCaller(g, callerGrants) {
             return try errorResponse(requestID: requestID, status: 403, code: "scope_exceeds_authority")
         }
-        let entity = Entity(type: "system/capability/policy-entry", data: p,
-                            contentHash: try? ContentHash.contentHash(type: "system/capability/policy-entry", data: p))
-        await store.bind(path: "/" + localPeerID + "/system/capability/policy/" + peerPattern, entity)
+        // S-15 rules 2–3 (rev-14 M1 round, B3): the entry carries the presented capability's
+        // `expires_at` (none if it has none) and its content hash as `parent`, both set HERE —
+        // a caller-supplied `expires_at` or `parent` is dropped, never stored. An entry the
+        // peer writes itself (no caller capability) carries neither.
+        var fields: [(String, CBORValue)] = []
+        if case let .map(pairs) = p {
+            for (k, v) in pairs {
+                guard let key = k.textValue, key != "expires_at", key != "parent" else { continue }
+                fields.append((key, v))
+            }
+        }
+        if let cap = ctx.callerCapability {
+            if let e = cap.data.uintAt("expires_at") { fields.append(("expires_at", .uint(e))) }
+            if let h = cap.contentHash { fields.append(("parent", .bytes(h))) }
+        }
+        let path = "/" + localPeerID + "/system/capability/policy/" + peerPattern
+        guard await ownGrantPermits(ctx, paths: [path]) else {
+            return try errorResponse(requestID: requestID, status: 403, code: "capability_denied")
+        }
+        // S-10 (B5): what verifying `parent` later needs.
+        if let cap = ctx.callerCapability { await persistAuthority(cap, view: ctx.included) }
+        let entry = try Model.make(type: "system/capability/policy-entry", data: .textMap(fields))
+        await store.bind(path: path, entry.entity)
         let ok = try Model.emptyParams()
         return try okResponse(requestID: requestID, result: ok)
     }

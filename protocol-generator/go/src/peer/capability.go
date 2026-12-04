@@ -818,15 +818,18 @@ func isAttenuated(localPeer, childPeer, parentPeer string, child, parent Entity)
 			return false
 		}
 	}
-	// S-8 (post-0.8.3.25 rev 5, §5.7): a link's expires_at later than its parent's is
-	// refused — two fields, compared exactly, no clock. A link with NO expires_at under a
-	// parent that has one is accepted outside a max_delegation_ttl caveat (that caveat
-	// refuses it, checkDelegationCaveats): an absent field is not a later value, and the
-	// link is dead when its parent is, because every link is checked.
-	// BEFORE (until the rev-5 fix-up, 2026-10-08): `parent finite, child absent` was
-	// refused here as an attenuation failure (capability_denied).
+	// Landed §5.6's nil-vs-finite rule stands (revision 14 withdraws revision 12's
+	// acceptance arm): a link whose expires_at is later than its parent's is refused —
+	// two fields, compared exactly, no clock — and a link with NO expires_at under a
+	// parent that has one is refused as infinite ("is_attenuated MUST return false").
+	// The refusal is the chain walk's: 403 capability_denied.
+	// BEFORE (rev-5 fix-up 2026-10-08 until 2026-10-12): the no-expiry child was
+	// accepted outside a max_delegation_ttl caveat.
 	pe, pok := parent.Uint("expires_at")
 	ce, cok := child.Uint("expires_at")
+	if pok && !cok {
+		return false
+	}
 	if pok && cok {
 		return ce <= pe
 	}
@@ -915,33 +918,11 @@ func callerCapExpiry(ctx *dispatchCtx) (uint64, bool) {
 	return ctx.callerCap.Uint("expires_at")
 }
 
-// parentExpiry is the absolute parent.expires_at term (§5.6), for the delegate
-// path. `request` mints a ROOT token (parent nil) and contributes no term here —
-// which is exactly why the caller-cap term above has to carry the ceiling.
-func (p *Peer) parentExpiry(ctx *dispatchCtx, parent []byte) (uint64, bool) {
-	if parent == nil {
-		return 0, false
-	}
-	tok, ok := p.resolveToken(ctx, parent)
-	if !ok {
-		return 0, false
-	}
-	return tok.Uint("expires_at")
-}
-
-// resolveToken finds a token entity by content hash, preferring the frame's own
-// included set and falling back to the local store.
-func (p *Peer) resolveToken(ctx *dispatchCtx, hash []byte) (Entity, bool) {
-	if ctx != nil {
-		if e, ok := ctx.included.Get(hash); ok {
-			return e, true
-		}
-	}
-	if e, ok := p.store.GetAt("/" + p.localPeer + "/system/capability/tokens/" + hexOf(hash)); ok {
-		return e, true
-	}
-	return Entity{}, false
-}
+// (parentExpiry and resolveToken are DELETED, 2026-10-12. parentExpiry dropped the
+// parent's expiry term when the delegate parent did not resolve at mint — not a
+// fail-open, since the chain is verified at every use, but a mint under authority the
+// peer could not see. Landed §6.2 `delegate` now resolves the parent through the
+// request's view and refuses one it cannot read; its expiry is read there.)
 
 // ── §6.2 CAP-6a: unrepresentable temporal fields on INGEST ──────────────────
 
@@ -1518,8 +1499,10 @@ func wellFormedHash(h []byte) bool {
 	return ok && len(h) == n+digestLen
 }
 
-// nowMillis returns the current Unix time in milliseconds.
-func nowMillis() uint64 { return uint64(time.Now().UnixMilli()) }
+// nowMillis returns the current Unix time in milliseconds. It is a variable so a unit
+// test can move the verifier's clock past an expiry instead of sleeping through S
+// (rev-14 K-38's expired-registrant arm); nothing outside a _test.go file assigns it.
+var nowMillis = func() uint64 { return uint64(time.Now().UnixMilli()) }
 
 // ── §5.2 effective targets and §6.3 check_path_permission ───────────────────
 
@@ -1602,15 +1585,15 @@ func effectiveTargets(localPeer string, exec Entity) ([]string, bool) {
 // at §6.5 step 3, before any handler runs), and §6.3's signature names only
 // handlers, operations and resources.
 //
-// THE FRAME IS `local_peer_id`, NOT THE GRANTER, AND THAT IS THE SPEC'S OWN
-// SIGNATURE RATHER THAN A CHOICE. §6.3's block reads
-// `matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)`
-// — there is no granter parameter to pass. The first cut of this function
-// threaded the per-link granter frame in by analogy with §5.5a and was wrong:
-// §5.5a governs chain ATTENUATION, where the subject is a pattern being
-// compared against a parent's pattern; this call site compares a CONCRETE local
-// path the handler is about to touch. The sibling `python` peer had it right
-// and said so at the definition, which is what caught it.
+// THE FRAME FOR grant.resources IS THE PRINCIPAL CAPABILITY'S GRANTER (revision 14
+// §5, F93; checkPathPermissionIn). This comment used to say the frame is
+// `local_peer_id` "and that is the spec's own signature rather than a choice" — §6.3's
+// block did read `matches_scope(canonical_path, grant.resources, "path-scope",
+// local_peer_id)`, and it disagreed with §5.5a, which canonicalizes a capability's
+// patterns against its granter on every surface a target path is matched. Revision 14
+// settles it for §5.5a. The PATH (the concrete local subject) is still canonicalized
+// against local_peer_id; only the grant's patterns move. This wrapper is the local
+// frame, for the serve bound and the handler's own grant.
 //
 // There is no caller-exclude set at this call site: the subject is a single
 // concrete path, and the caller's exclusions have already been applied in
@@ -1622,6 +1605,18 @@ func effectiveTargets(localPeer string, exec Entity) ([]string, bool) {
 // no tree paths) and DENIES every path here, which is what that note says it
 // should — `covered` over an empty include list is false.
 func checkPathPermission(localPeer, operation, path string, token Entity, handlerPattern string) bool {
+	return checkPathPermissionIn(localPeer, localPeer, operation, path, token, handlerPattern)
+}
+
+// checkPathPermissionIn is check_path_permission with the frame for grant.resources
+// named (revision 14 §5, F93, reading landed §5.5a): for a PRINCIPAL's capability the
+// patterns canonicalize against the capability's granter peer_id; the target path stays
+// canonicalized against local_peer_id. The serve bound and ctx.handler_grant are
+// granted by the local peer and are read with grantFrame == localPeer.
+// BEFORE (until 2026-10-12): local_peer_id for every authority, so a foreign-granted
+// relative pattern (`app/*`, the granter's app) listed a local entry the dispatch check
+// — which reads the granter's frame — refused to read.
+func checkPathPermissionIn(localPeer, grantFrame, operation, path string, token Entity, handlerPattern string) bool {
 	// §6.3 (0.8.3.17): an authority that is null or not decodable as a capability
 	// DENIES. A non-capability entity that happens to carry a covering `grants` array
 	// is not authority. The type is the test; the field alone is not.
@@ -1650,7 +1645,7 @@ func checkPathPermission(localPeer, operation, path string, token Entity, handle
 		if !matchesScope(localPeer, operation, g.operations, kindID) {
 			continue
 		}
-		if !matchesScope(localPeer, cp, g.resources, kindPath) {
+		if !matchesScope(grantFrame, cp, g.resources, kindPath) {
 			continue
 		}
 		return true

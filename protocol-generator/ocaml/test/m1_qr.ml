@@ -159,12 +159,12 @@ let delegate_inproc grants_field =
   let p = Peer.create ~seed ~open_grants:false () in
   let caller_cap = token_of mint_caller_grants in
   let g = match grants_field with Some v -> [ ("grants", v) ] | None -> [] in
-  let params = Model.make ~typ:"system/capability/delegate-request" (m (("parent", Cbor.Bytes caller_cap.Model.hash) :: g)) in
+  let params = Model.make ~typ:"system/capability/delegate-request" (m (("parent", Cbor.Bytes (held_parent p caller_cap).Model.hash) :: g)) in
   let exec =
     Wire.make_execute ~request_id:"qr" ~uri:"system/capability" ~operation:"delegate" ~params
       ~author:p.Peer.identity.Identity.identity_hash ()
   in
-  let o = Peer.capability_handler p exec ~caller_cap:(Some caller_cap) in
+  let o = Peer.capability_handler p ~included:(inc [ held_parent p caller_cap ]) exec ~caller_cap:(Some caller_cap) in
   (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
 
 let ops_at p port = [ ("request", fun gf -> mint_wire p port "request" gf); ("configure", fun gf -> mint_wire p port "configure" gf);

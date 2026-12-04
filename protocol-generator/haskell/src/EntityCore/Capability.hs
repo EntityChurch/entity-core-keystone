@@ -34,11 +34,12 @@ module EntityCore.Capability
     -- * §5.2 effective targets + §6.3 handler-level path check
   , effectiveTargets
   , checkPathPermission
-    -- * §6.8 default self-grant + §6.3 serve bound (0.8.2.3 / 0.8.3.2)
-  , defaultSelfGrant
+  , checkPathPermissionIn
+    -- * §6.3 serve bound (0.8.3.2); there is no default self-grant (S-15, rev 14)
   , serveBoundOf
     -- * §6.3 check_caller_path — §6.8 row 1 (0.8.3.1 / 0.8.3.2)
   , checkCallerPath
+  , checkCallerPathIn
   , coveredByCallerExclude
   , resolveGranterPeerId
   , linkGranterPeer
@@ -64,7 +65,7 @@ module EntityCore.Capability
   , pureCtx
     -- * §5.1 / §6.2 revocation (post-0.8.3.25 S-7: every link)
   , isRevoked
-  , chainExpiryOf
+  , collectChain
   , revocationMarkerPath
     -- * §5.5 PR-3 as revision 11 keeps it: the leaf grantee matched first
   , wellFormedHash
@@ -694,12 +695,13 @@ effectiveTargets localPeer exec =
 -- §6.5 step 3, before any handler runs), and §6.3's signature names only
 -- @handlers@, @operations@ and @resources@.
 --
--- THE FRAME IS @local_peer_id@, NOT THE GRANTER, AND THAT IS THE SPEC'S OWN
--- SIGNATURE RATHER THAN A CHOICE. §6.3's block reads
--- @matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)@ —
--- there is no granter parameter to pass. §5.5a governs chain ATTENUATION, where
--- the subject is a pattern compared against a parent's pattern; this call site
--- compares a CONCRETE local path the handler is about to touch.
+-- THE FRAME. Landed §6.3's block reads
+-- @matches_scope(canonical_path, grant.resources, "path-scope", local_peer_id)@,
+-- and this peer called that the spec's own signature until revision 14 §5 (F93)
+-- corrected it: for a principal's capability @grant.resources@ canonicalize against
+-- the capability's GRANTER (§5.5a), and only the local peer's own authorities (the
+-- serve bound, a handler's grant) keep the local frame. 'checkPathPermission' is
+-- the local-frame form; 'checkPathPermissionIn' takes the frame.
 --
 -- There is no caller-exclude set at this call site: the subject is a single
 -- concrete path, and the caller's exclusions have already been applied in deriving
@@ -715,7 +717,17 @@ effectiveTargets localPeer exec =
 -- (§5.4) — so a malformed path falls through to DENY rather than being matched
 -- against anything.
 checkPathPermission :: Text -> Text -> Text -> Entity -> Text -> Bool
-checkPathPermission localPeer operation path token handlerPattern =
+checkPathPermission localPeer = checkPathPermissionIn localPeer localPeer
+
+-- | 'checkPathPermission' with the frame @grant.resources@ canonicalize against
+-- (revision 14 §5, F93): for a PRINCIPAL's capability that is its granter's
+-- @peer_id@ (§5.5a), so a foreign-granted relative pattern (@app/*@, the
+-- granter's @app@) is never read as the local peer's. The target path stays
+-- canonicalized against @local_peer_id@; @handlers@ and @operations@ are not
+-- framed. The serve bound and a handler's own grant are granted by the local peer
+-- and pass @frame = local_peer_id@ ('checkPathPermission').
+checkPathPermissionIn :: Text -> Text -> Text -> Text -> Entity -> Text -> Bool
+checkPathPermissionIn localPeer frame operation path token handlerPattern =
   let cp = canonicalize localPeer path
       grantOk g =
         grWellTyped g -- R2: an ill-typed scope in any dimension satisfies nothing
@@ -724,44 +736,20 @@ checkPathPermission localPeer operation path token handlerPattern =
           && constraintsDeclared [] g
           && matchesScope localPeer handlerPattern (grHandlers g) PathScope
           && matchesScope localPeer operation (grOperations g) IdScope
-          && matchesScope localPeer cp (grResources g) PathScope
+          && matchesScope frame cp (grResources g) PathScope
    in -- R-n (0.8.3.17): "if authority is null or not decodable as a capability:
       -- return DENY". A null authority carries no grants; an entity that is not a
       -- capability token DENIES even if it carries a `grants` array (until
       -- 2026-10-01 'grantsOfToken' read any entity's `grants`, type unchecked).
       entType token == "system/capability/token" && any grantOk (grantsOfToken token)
 
--- ── §6.8 default self-grant + §6.3 serve bound ────────────────────────────────
-
--- | §6.8's pinned DEFAULT SELF-GRANT (normative since ENTITY-CORE-PROTOCOL
--- 0.8.2.3), the grant a handler takes when its manifest declares neither
--- @requested_scope@ nor @internal_scope@:
+-- ── §6.3 serve bound ──────────────────────────────────────────────────────────
 --
--- @
--- grant_scope = manifest.data.requested_scope
---            or manifest.data.internal_scope
---            or [ { handlers:   {include: ["*"]}
---                 , operations: {include: ["*"]}
---                 , resources:  {include: ["/*/*"]}
---                 ; peers: OMITTED — defaults to {include: [local_peer_id]} (§3.6)
---                 } ]
--- @
---
--- /"…an implementation that reads @[]@ literally produces handlers that cannot
--- function."/ @resources@ spans every namespace of the LOCAL store; @peers@ is what
--- keeps it local, and it is deliberately ABSENT (§3.6 default), not @["*"]@. This
--- peer bound @[]@ for every bootstrap handler and defaulted @register@ to @[]@
--- until 2026-10-01 — harmless while nothing read the grant as a ceiling, and wrong
--- by the text throughout. Under 0.8.3.2 the own grant IS the serve bound of every
--- handler without @max_scope@, so @[]@ on @system/tree@ refuses every row-1 access.
-defaultSelfGrant :: [Value]
-defaultSelfGrant =
-  [ VMap
-      [ (VText "handlers", VMap [(VText "include", VArray [VText "*"])])
-      , (VText "operations", VMap [(VText "include", VArray [VText "*"])])
-      , (VText "resources", VMap [(VText "include", VArray [VText "/*/*"])])
-      ]
-  ]
+-- There is NO default self-grant (post-0.8.3.25 revision 14 S-15): §6.8's pinned
+-- @/*/*@ default for a handler declaring neither @requested_scope@ nor
+-- @internal_scope@ is deleted, and @grant_scope = requested_scope or internal_scope
+-- or []@. Every handler, the built-ins included, gets exactly what it declares; a
+-- handler that must serve a caller-directed path declares @max_scope@.
 
 -- | §6.3's @serve_bound@ (0.8.3.2): §6.8 row 1's CEILING — how far a caller may
 -- DIRECT this handler.
@@ -806,8 +794,13 @@ serveBoundOf mhandler mgrant = case mhandler >>= (`field` "max_scope") of
 -- The ceiling is 'serveBoundOf''s answer; 'Nothing' (the handler has no own grant)
 -- is DENY, never "unbounded" — §6.8: the bound is "never absent".
 checkCallerPath :: Text -> Text -> Text -> Entity -> Maybe Entity -> Text -> Bool
-checkCallerPath localPeer operation path principal mceiling handlerPattern =
-  checkPathPermission localPeer operation path principal handlerPattern
+checkCallerPath localPeer = checkCallerPathIn localPeer localPeer
+
+-- | 'checkCallerPath' with the principal's frame (its granter's @peer_id@,
+-- revision 14 §5); the ceiling keeps the local frame.
+checkCallerPathIn :: Text -> Text -> Text -> Text -> Entity -> Maybe Entity -> Text -> Bool
+checkCallerPathIn localPeer principalFrame operation path principal mceiling handlerPattern =
+  checkPathPermissionIn localPeer principalFrame operation path principal handlerPattern
     && case mceiling of
       Just bound -> checkPathPermission localPeer operation path bound handlerPattern
       Nothing -> False
@@ -1102,13 +1095,14 @@ isAttenuated localPeer childPeer parentPeer child parent =
       -- refused that parent outright.) Both readability tests are 'grantSubset''s
       -- own guards — one layer, so a plant there is observable.
       scopeOk = all (\c -> any (\p -> grantSubset localPeer childPeer parentPeer c p) pg) cg
-      -- Post-0.8.3.25 S-8 rev 5: a child's expires_at later than its parent's is
-      -- refused (two fields, compared exactly). "Outside [the max_delegation_ttl]
-      -- caveat, a link with no expires_at under a parent that has one is accepted:
-      -- an absent field is not a later value, and the link is dead when its parent
-      -- is, because every link is checked." Until rev 5 that pair was refused here.
+      -- Landed §5.6's nil-vs-finite rule (revision 14 S-8: "Landed §5.6's
+      -- nil-vs-finite rule stands unchanged: a link with no expires_at under a
+      -- parent that has one is refused, as one expiring after its parent is"):
+      -- is_attenuated is false, so the chain step denies (403 capability_denied).
+      -- Revision 5 had accepted the (finite, absent) pair here; revision 14 removed
+      -- that acceptance arm and so did this round.
       ttlOk = case (uintField parent "expires_at", uintField child "expires_at") of
-        (Just _, Nothing) -> True
+        (Just _, Nothing) -> False
         (Just pe, Just ce) -> ce <= pe
         (Nothing, _) -> True
    in scopeOk && ttlOk
@@ -1358,20 +1352,6 @@ isRevoked revoked resolve = go []
           Just ph -> maybe True (go (h : visited)) (resolve ph) -- unresolvable link
       where
         h = entHash current
-
--- | The earliest @expires_at@ on whatever of a token's chain resolves here — a
--- marker's @expires_at@ (S-7 rev 5, B4 of the M1 round): absent when nothing on the
--- resolved chain has one, or when the target does not resolve at all (permanent).
-chainExpiryOf :: Resolver -> Entity -> Maybe Word64
-chainExpiryOf resolve = go (0 :: Int) []
-  where
-    go d acc cur
-      | d > 64 = minDefined acc
-      | otherwise =
-          let acc' = uintField cur "expires_at" : acc
-           in case bytesField cur "parent" >>= resolve of
-                Just p -> go (d + 1) acc' p
-                Nothing -> minDefined acc'
 
 -- | The marker path of a revoked capability hash (§6.2).
 revocationMarkerPath :: Text -> ByteString -> Text

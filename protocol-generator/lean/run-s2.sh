@@ -88,6 +88,10 @@ echo "── proofs (EntityCoreProofs: build + axiom grading) ──"
 # `expiryNotLater_absent_child`; `isAttenuated_trans` carries that condition and the
 # capstone `allowed_chain_leaf_atten_root` now concludes `grantsCovered` (time is bounded
 # per link by `walk_allow_link_facts`).
+# 48 → 48 on 2026-10-12: post-0.8.3.25 rev 14 restores landed §5.6's nil-vs-finite rule, so
+# `expiryNotLater_trans` and `isAttenuated_trans` hold unconditionally again (their
+# middle-link hypothesis is dropped) and `expiryNotLater_absent_child` (the withdrawn
+# acceptance) is replaced by `expiryNotLater_absent_child_finite_parent` (the refusal).
 PROOF_FLOOR="${PROOF_FLOOR:-}"; [ -n "$PROOF_FLOOR" ] || PROOF_FLOOR=48
 proof_log=$(mktemp)
 lake build EntityCoreProofs >"$proof_log" 2>&1 || {

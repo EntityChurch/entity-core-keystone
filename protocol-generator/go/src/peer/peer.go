@@ -265,6 +265,14 @@ func (p *Peer) matchedPolicyEntry(remotePeer Entity, remotePeerID string) (Entit
 			continue // an unresolved peer-id form: that key does not exist
 		}
 		if e, ok := p.store.GetAt(base + key); ok {
+			// Revision 14 S-15 (B4): "a mint under an entry refuses an expired or
+			// revoked entry as no entry" — read as removal (CAP-3): resolution falls
+			// through to the next form, then `default`, then none. The entry's own
+			// interval and its `parent` walk (validity, is_revoked) decide it. Only a
+			// policy-entry carries either; a token-shaped seed entry is unaffected.
+			if e.Type == "system/capability/policy-entry" && p.storedAuthorityVerdict(e) != VerdictAllow {
+				continue
+			}
 			return e, true
 		}
 	}
@@ -384,6 +392,122 @@ func (p *Peer) bindCarriedSignatures(entity Entity, included Included) {
 		p.store.PutEntity(signerPeer)
 		p.store.Bind("/"+pid+"/system/signature/"+hexOf(target), e)
 	}
+}
+
+// ── built-in writes under the handler's own grant (S-15 B1) ────────────────────
+
+// ownPut is a built-in handler's write under its OWN grant (landed §6.2 "under its own
+// grant"; revision 14 S-15: a handler receives exactly the scope it declares). Binding a
+// path is a `system/tree:put` on it, so the check is check_path_permission on the
+// handler grant dispatch validated, in the local frame. A context with no caller
+// capability is the peer's own in-process act (bootstrap, a test driving a handler
+// directly) and is not a dispatch; it is not checked.
+func (p *Peer) ownPut(ctx *dispatchCtx, path string) bool {
+	if ctx == nil || !ctx.hasCap {
+		return true
+	}
+	return checkPathPermission(p.localPeer, "put", path, ctx.ownGrant, "system/tree")
+}
+
+func (p *Peer) ownPutAll(ctx *dispatchCtx, paths []string) bool {
+	for _, path := range paths {
+		if !p.ownPut(ctx, path) {
+			return false
+		}
+	}
+	return true
+}
+
+// ── persisting stored authority (S-10, for S-15's `parent`) ───────────────────
+
+// chainPlan is what `register` and `configure` persist so the `parent` they record
+// resolves later (S-7's is_revoked treats an unresolvable parent as revoked). S-10: "a
+// handler that stores authority for later persists exactly what verifying it later
+// needs — each link, each link's verified signature, and the system/peer of each
+// granter and grantee — and nothing else from `included`". Links and peers go to the
+// content store (resolved by hash); each verified signature is bound at its signer's
+// §3.5 slot, which Store.bindWhen re-verifies against the signer's stored system/peer.
+type chainPlan struct {
+	entities []Entity // links and system/peer entities, content store
+	sigs     []struct {
+		path string
+		sig  Entity
+	}
+}
+
+func (c chainPlan) slots() []string {
+	out := make([]string, len(c.sigs))
+	for i, s := range c.sigs {
+		out[i] = s.path
+	}
+	return out
+}
+
+func (c chainPlan) apply(p *Peer) {
+	for _, e := range c.entities {
+		p.store.PutEntity(e)
+	}
+	for _, s := range c.sigs {
+		p.store.Bind(s.path, s.sig) // a slot already holding a verified one keeps it
+	}
+}
+
+// chainPersistPlan collects the presented capability's chain through the request's view.
+// ok == false: a chain that does not collect (it verified at dispatch, so this is not
+// expected). No caller capability: nothing to persist.
+func (p *Peer) chainPersistPlan(ctx *dispatchCtx) (chainPlan, bool) {
+	var plan chainPlan
+	if ctx == nil || !ctx.hasCap {
+		return plan, true
+	}
+	resolve := capResolve(ctx.included, p.store)
+	chain, ok := collectChain(ctx.callerCap, resolve)
+	if !ok {
+		return plan, false
+	}
+	seen := map[string]bool{}
+	addPeer := func(h []byte) {
+		if e, ok := resolve(h); ok && e.Type == "system/peer" && !seen[hexOf(e.Hash)] {
+			seen[hexOf(e.Hash)] = true
+			plan.entities = append(plan.entities, e)
+		}
+	}
+	for _, link := range chain {
+		plan.entities = append(plan.entities, link)
+		if gh, ok := link.Bytes("granter"); ok {
+			addPeer(gh)
+		}
+		if gh, ok := link.Bytes("grantee"); ok {
+			addPeer(gh)
+		}
+		for _, e := range ctx.included {
+			if e.Type != "system/signature" {
+				continue
+			}
+			target, ok := e.Bytes("target")
+			if !ok || !bytesEqual(target, link.Hash) {
+				continue
+			}
+			signerH, ok := e.Bytes("signer")
+			if !ok {
+				continue
+			}
+			signer, ok := resolve(signerH)
+			if !ok || signer.Type != "system/peer" || !VerifySignature(e, signer) {
+				continue
+			}
+			pid, ok := peerIDOf(signer)
+			if !ok {
+				continue
+			}
+			addPeer(signerH) // a K-of-N root's signers are its granters
+			plan.sigs = append(plan.sigs, struct {
+				path string
+				sig  Entity
+			}{"/" + pid + "/system/signature/" + hexOf(link.Hash), e})
+		}
+	}
+	return plan, true
 }
 
 // ── handler resolution (§6.6) — backward tree-walk ──────────────────────────
@@ -641,9 +765,11 @@ func (p *Peer) runChain(c *conn, env Envelope, exec Entity, uri string) outcome 
 	// and BEFORE the handler step, for every handler: "a missing grant is never
 	// passed over" (§9.1). A request failing both the grant and the body is
 	// permission_denied, never 501.
-	ownGrant, ok := p.validateOwnGrant(pattern)
-	if !ok {
-		return errOutcome(403, "permission_denied", "")
+	// Revision 14 S-15 rule 3 (K-38): a grant minted at a caller's request is read with
+	// its `parent` — expired → capability_expired, revoked → capability_revoked.
+	ownGrant, code := p.validateOwnGrantCode(pattern)
+	if code != "" {
+		return errOutcome(403, code, "")
 	}
 	stripped := p.stripLocal(pattern)
 	if inst, ok := p.handlers[stripped]; ok {

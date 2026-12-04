@@ -284,10 +284,11 @@ let b1 ~check =
   row ~check "B1 register: internal_scope beyond the caller's capability -> 403 scope_exceeds_authority"
     (register ~manifest:[ (Cbor.Text "internal_scope", Cbor.Array wide) ] "app/b1/int" []) sea;
   let op_cap, op_caps = Peer.mint_token p ~grantee_hash:(h c) ~grants:[ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "*"; "/*/*" ] ] () in
-  row ~check "B1 register: an operator token (`*`) covers the default-shaped scope -> 200"
-    (register ~cap:(op_cap, op_caps) "app/b1/op" (rs (Peer.default_self_grant ()))) ok200;
-  check "B1 ANTECEDENT: a handler the PEER registers itself (no caller) still takes the default self-grant"
-    (register_demo p "app/b1/self" [] = 200 && grants_at p "app/b1/self" = Some (Peer.default_self_grant ()));
+  row ~check "B1 register: an operator token (`*`) covers a whole-store scope -> 200"
+    (register ~cap:(op_cap, op_caps) "app/b1/op" (rs [ grant ~handlers:[ "*" ] ~operations:[ "*" ] ~resources:[ "/*/*" ] ])) ok200;
+  (* DELETED 2026-10-12: "a handler the PEER registers itself still takes the default
+     self-grant" -- revision 14 S-15 deletes the default for every handler
+     (test/m1_rev14.ml X3 asserts the empty grant). *)
   (* configure *)
   let cfg_cap, cfg_caps =
     Peer.mint_token p ~grantee_hash:(h c)
@@ -364,7 +365,8 @@ let b4 ~check =
   let mk th key = Option.bind (at p (marker_path p th)) (fun e -> Model.field e key) in
   row ~check "B4 ANTECEDENT: O (revoke token) revokes l2, the whole chain carried" (rv l2.Model.hash (peers @ [ root; rs; l1; s1; l2; s2 ])) ok200;
   check "B4 the marker names no revoker (rev 12 X2)" (match at p (marker_path p l2.Model.hash) with Some m -> no_revoker m | None -> false);
-  check "B4 its expires_at is the EARLIEST on the chain (the root's e1)" (mk l2.Model.hash "expires_at" = Some (Cbor.Uint e1));
+  (* DELETED 2026-10-12 (revision 13 section 0.4): "its expires_at is the EARLIEST on the
+     chain" -- the marker carries no expires_at (test/m1_rev14.ml X1). *)
   row ~check "B4 ANTECEDENT: O revokes l1 carrying l1 but NOT its parent" (rv l1.Model.hash (peers @ [ l1; s1 ])) ok200;
   check "B4 a target whose chain does not resolve here -> no expires_at (permanent)" (mk l1.Model.hash "expires_at" = None);
   check "B4 ... and it names no revoker either" (match at p (marker_path p l1.Model.hash) with Some m -> no_revoker m | None -> false);

@@ -549,3 +549,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   what the row *needs* (its probe's preconditions, not its verdict) and find each need in the landed text before
   touching a peer; a peer-specific `F` is where to look for a peer bug. Routed as go G-A11. **Enforcement point:
   none yet — a candidate**; the census tooling reports counts, not cross-peer identity of failure sets.
+
+- **A NEW WRITE PATH WAKES DEAD READS — a check that passes on its own and fails in the full census is reading
+  state an earlier check left behind** (2026-10-12). After revision 14's S-15, `register`/`configure` persist the
+  caller's token chain (S-10). swift had always resolved a *presented* capability from `included` **else the store**
+  (landed §5.8 forbids the fallback), but nothing had ever put a caller's token in the store, so the fallback was dead
+  code and every census was green. Once built, an earlier census check presented the session token to `register`,
+  and `security.capability_not_in_included` (a request naming the token by hash, not carrying it) went **200**. With
+  `-category security` alone it passed: the token had not been persisted yet. **Mechanism:** a read path's danger is
+  bounded by what the writes put where it reads; adding a write re-opens every read of that location, and the
+  census's check order is the only thing that composes them. **Do:** when a change adds a durable write, grep every
+  read of that store for a fallback (`included(h) ?? store.get(h)`), and judge a census result from the FULL run —
+  never re-run the one category to "confirm" a red, since that run cannot see the state. **Enforcement point:**
+  swift's `testPersistedAuthorityIsNotAPresentedCapability` (persist, then present by hash → 403); the same row
+  was asked of go (`ROUTING-2026-10-12-b-entity-core-go-revision-14-is-built-on-m1-the-transport-vectors-match-yours-on-every-field-and-two-findings-in-s-15` §2).
+  The other four M1 peers pass the full census, which is evidence, not a unit row — **a candidate** until each has it.

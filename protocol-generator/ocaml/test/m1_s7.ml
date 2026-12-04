@@ -74,22 +74,16 @@ let s7a ~check =
   rowb ~check "S7a revoking l1 does not revoke its parent (root)" (revoked c c.root) false;
   (* Additions over go's test: the marker's fields. Re-pointed 2026-10-11 (revision 12
      X2): the marker names no revoker -- the field is withdrawn; only expires_at stays. *)
-  check "S7a the marker carries no revoker field (rev 12 X2: token, revoked_at, expires_at? only)"
+  (* Re-pointed 2026-10-12 (revision 13 section 0.4): the marker is the landed
+     {token, reason?, revoked_at} -- no revoker, and no expires_at. The row asserting the
+     marker copied the revoked token's expires_at is DELETED with the field
+     (test/m1_rev14.ml X1). *)
+  check "S7a the marker is the landed shape (token, revoked_at, reason? only)"
     (match marker c c.l1.Model.hash with
      | Some m -> (match m.Model.data with
-                  | Cbor.Map kvs -> List.for_all (fun (k, _) -> List.mem k [ Cbor.Text "token"; Cbor.Text "revoked_at"; Cbor.Text "expires_at"; Cbor.Text "reason" ]) kvs
+                  | Cbor.Map kvs -> List.for_all (fun (k, _) -> List.mem k [ Cbor.Text "token"; Cbor.Text "revoked_at"; Cbor.Text "reason" ]) kvs
                   | _ -> false)
      | None -> false);
-  let exp_tok =
-    Model.make ~typ:"system/capability/token"
-      (Cbor.Map
-         [ (Cbor.Text "granter", Cbor.Bytes c.p.Peer.identity.Identity.identity_hash);
-           (Cbor.Text "grantee", Cbor.Bytes c.x.Identity.identity_hash);
-           (Cbor.Text "grants", Cbor.Array all_grants); (Cbor.Text "expires_at", Cbor.Uint 4102444800000L) ])
-  in
-  ignore (revoke ~included:(inc [ exp_tok ]) c c.p.Peer.identity exp_tok.Model.hash);
-  check "S7a the marker copies the revoked token's expires_at when it resolves"
-    (Option.bind (marker c exp_tok.Model.hash) (fun m -> Model.uint_field m "expires_at") = Some 4102444800000L);
   let ghost = String.make 1 '\x00' ^ String.make 32 '\x5e' in
   ignore (revoke ~included:[] c c.p.Peer.identity ghost);
   check "S7a a token that resolves nowhere: marker bound, no expires_at"

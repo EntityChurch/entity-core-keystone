@@ -42,13 +42,13 @@ final class TypeRegistryTests: XCTestCase {
     }
 
     /// DECLARED DIVERGENCES from the harvested drift target, each AHEAD of it on purpose.
-    /// `system/capability/revocation` carries proposal rev 12 S-7's optional `expires_at`
-    /// (rev-12 M1 round, 2026-10-11); the corpus carries the landed 0.8.3.25 shape. The row
-    /// asserts the digest still DIFFERS, so the day the corpus is re-harvested with it this
-    /// test goes red and the entry must be removed. (`system/capability/multi-granter` left
-    /// this set in the same round: rev 6's `audience` is withdrawn and the type is the
-    /// landed shape again, byte-identical to the corpus.)
-    static let aheadOfCorpus: Set<String> = ["system/capability/revocation"]
+    /// `system/capability/policy-entry` carries proposal rev 14 S-15's optional `expires_at`
+    /// and `parent` (rev-14 M1 round, 2026-10-12); the corpus carries the landed 0.8.3.25
+    /// shape. The row asserts the digest still DIFFERS, so the day the corpus is re-harvested
+    /// with it this test goes red and the entry must be removed. (`system/capability/revocation`
+    /// left this set in the same round: rev 13 withdraws rev 12's marker `expires_at`, and the
+    /// type is the landed shape again, byte-identical to the corpus.)
+    static let aheadOfCorpus: Set<String> = ["system/capability/policy-entry"]
 
     func testCoreTypeFloorRendersByteIdentical() throws {
         let want = try loadWant()
@@ -87,18 +87,33 @@ final class TypeRegistryTests: XCTestCase {
                        "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079")
     }
 
-    /// Rev 12 S-7 (X2): the revocation marker is `{token, revoked_at, reason?, expires_at?}`
-    /// — no `revoked_by`. The digest pinned here is THIS PEER'S RENDER of the rev-12 shape,
-    /// not a shared corpus vector (the corpus still carries the landed shape).
-    func testRevocationIsTheRev12Shape() throws {
+    /// Rev 13 §0.4 (rev-14 M1 round, X1): the revocation marker is the LANDED
+    /// `{token, reason?, revoked_at}` and its digest is the corpus vector again.
+    /// BEFORE (rev-12 tree): rev 12's optional `expires_at`, digest `7eabc485…`.
+    func testRevocationIsTheLandedShape() throws {
         guard let def = TypeRegistry.allTypes.first(where: { $0.name == "system/capability/revocation" }) else {
             return XCTFail("system/capability/revocation is not in the core floor")
         }
-        XCTAssertEqual(def.fields.map { $0.0 }, ["token", "revoked_at", "reason", "expires_at"])
+        XCTAssertEqual(Set(def.fields.map { $0.0 }), ["token", "revoked_at", "reason"])
         let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
-        XCTAssertEqual(digests["system/capability/revocation"], Self.revocationRev12Render)
+        XCTAssertEqual(digests["system/capability/revocation"],
+                       "959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584")
+        XCTAssertEqual(digests["system/capability/revocation"], try loadWant()["system/capability/revocation"],
+                       "and it is the corpus vector")
     }
 
-    /// This peer's render of rev 12's `system/capability/revocation` (NOT a corpus vector).
-    static let revocationRev12Render = "7eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b"
+    /// Rev 14 S-15 (B3): `system/capability/policy-entry` gains `expires_at` (timestamp,
+    /// optional) and `parent` (`system/hash`, optional). The digest pinned here is THIS PEER'S
+    /// RENDER of revision 14's shape, NOT a corpus vector (the corpus carries the landed shape).
+    func testPolicyEntryIsTheRev14Shape() throws {
+        guard let def = TypeRegistry.allTypes.first(where: { $0.name == "system/capability/policy-entry" }) else {
+            return XCTFail("system/capability/policy-entry is not in the core floor")
+        }
+        XCTAssertEqual(Set(def.fields.map { $0.0 }), ["peer_pattern", "grants", "notes", "ttl_ms", "expires_at", "parent"])
+        let digests = Dictionary(uniqueKeysWithValues: try TypeRegistry.renderedDigests().map { ($0.0, Hex.encode($0.1)) })
+        XCTAssertEqual(digests["system/capability/policy-entry"], Self.policyEntryRev14Render)
+    }
+
+    /// This peer's render of revision 14's `system/capability/policy-entry` (NOT a corpus vector).
+    static let policyEntryRev14Render = "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482"
 }

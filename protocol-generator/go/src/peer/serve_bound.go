@@ -2,21 +2,10 @@ package peer
 
 import "github.com/entity-core/entity-core-protocol-go/internal/cbor"
 
-// defaultSelfGrant is §6.8's pinned default for a handler that declares neither
-// `requested_scope` nor `internal_scope` (ENTITY-CORE-PROTOCOL 0.8.2.3):
-//
-//	[ { handlers: {include: ["*"]}, operations: {include: ["*"]},
-//	    resources: {include: ["/*/*"]} } ]   ; peers OMITTED -> local peer only
-//
-// `resources` spans every namespace of the LOCAL store; `peers` is what keeps it
-// local, and it is deliberately absent (§3.6 default), not `["*"]`.
-func defaultSelfGrant() cbor.Value {
-	return valList(grantSpec{
-		handlers:   []string{"*"},
-		operations: []string{"*"},
-		resources:  []string{"/*/*"},
-	}.toCbor())
-}
+// (defaultSelfGrant — §6.8's pinned default for a handler declaring neither
+// `requested_scope` nor `internal_scope`, the whole local store — is DELETED, revision 14
+// S-15: `grant_scope = requested_scope or internal_scope or []`, for every handler, the
+// peer's built-ins included. A built-in declares its scope in bootstrap.go.)
 
 // serveBound is §6.3's serve_bound (0.8.3.2): the ceiling of row 1 — how far a
 // caller may DIRECT this handler. The handler entity's `max_scope` when declared,
@@ -54,7 +43,14 @@ func (p *Peer) serveBound(pattern string) (cbor.Value, bool) {
 // call on either set alone is not row 1": on the caller alone it omits the ceiling,
 // on the handler's grant alone it is the substitution §6.8 forbids.
 func checkCallerPath(localPeer, operation, path string, principal Entity, ceiling cbor.Value, handlerPattern string) bool {
-	if !checkPathPermission(localPeer, operation, path, principal, handlerPattern) {
+	return checkCallerPathIn(localPeer, localPeer, operation, path, principal, ceiling, handlerPattern)
+}
+
+// checkCallerPathIn is checkCallerPath with the PRINCIPAL's frame named (revision 14 §5,
+// F93): the principal's grant.resources canonicalize against its capability's granter
+// peer_id; the serve bound, granted by the local peer, keeps the local frame.
+func checkCallerPathIn(localPeer, principalFrame, operation, path string, principal Entity, ceiling cbor.Value, handlerPattern string) bool {
+	if !checkPathPermissionIn(localPeer, principalFrame, operation, path, principal, handlerPattern) {
 		return false
 	}
 	bound := mustEntity("system/capability/token", cbor.NewMap(cbor.Entry("grants", ceiling)))
@@ -89,42 +85,93 @@ func coveredByCallerExclude(localPeer, path string, excl []string) bool {
 // validateOwnGrant is §6.8's dispatch-time handler-grant validation (0.8.3.13
 // order: AFTER check_permission, BEFORE the handler step, language-native or
 // entity-native alike): presence · authority (granter == local identity) ·
-// signature (verifies against the local key) · temporal validity. Any failure is
-// treated as a missing grant — 403 permission_denied, never a fallback to the
-// caller's capability. ok == false is that refusal.
+// signature (verifies against the local key) · temporal validity · and (revision 14
+// S-15 rule 3) the validity and revocation of its `parent`. ok == false is a refusal.
 func (p *Peer) validateOwnGrant(pattern string) (Entity, bool) {
+	g, code := p.validateOwnGrantCode(pattern)
+	return g, code == ""
+}
+
+// validateOwnGrantCode answers the refusal code ("" = valid). A grant that is absent,
+// not the local peer's, or not signed by it is a missing grant — 403 permission_denied,
+// never a fallback to the caller's capability. A grant that is well-formed but out of
+// its validity interval, or whose parent walk is out of its interval, answers S-8's
+// code; one whose parent walk meets a marker or an unresolvable link answers S-7's
+// capability_revoked (K-38). The parent walk is is_revoked's and S-8's ONLY: §5.5
+// chain linkage is NOT run across `parent` — the grant's granter is the local peer
+// and its parent's grantee is the registrant, so linkage would always fail.
+// BEFORE (until 2026-10-12): every failure was permission_denied, and `parent` was
+// never read (no handler grant carried one).
+func (p *Peer) validateOwnGrantCode(pattern string) (Entity, string) {
 	g, ok := p.store.GetAt(grantPathFor(p.localPeer, pattern))
 	if !ok || g.Type != "system/capability/token" {
-		return Entity{}, false
+		return Entity{}, "permission_denied"
 	}
 	local := p.identity.IdentityHash()
 	if gr, ok := g.Bytes("granter"); !ok || !bytesEqual(gr, local) {
-		return Entity{}, false
+		return Entity{}, "permission_denied"
 	}
 	sig, ok := p.store.GetAt("/" + p.localPeer + "/system/signature/" + hexOf(g.Hash))
 	if !ok {
-		return Entity{}, false
+		return Entity{}, "permission_denied"
 	}
 	if tg, ok := sig.Bytes("target"); !ok || !bytesEqual(tg, g.Hash) {
-		return Entity{}, false
+		return Entity{}, "permission_denied"
 	}
 	if sg, ok := sig.Bytes("signer"); !ok || !bytesEqual(sg, local) {
-		return Entity{}, false
+		return Entity{}, "permission_denied"
 	}
 	if !VerifySignature(sig, p.identity.PeerEntity()) {
-		return Entity{}, false
+		return Entity{}, "permission_denied"
 	}
-	// CAP-6a first: a present-but-unrepresentable temporal field is malformed, and
-	// Uint() cannot tell it from absent (the chain verifier's own ordering).
-	if !temporalFieldsRepresentable(g) {
-		return Entity{}, false
+	switch p.storedAuthorityVerdict(g) {
+	case VerdictAllow:
+		return g, ""
+	case VerdictExpired:
+		return Entity{}, "capability_expired"
+	case VerdictNotYetValid:
+		return Entity{}, "capability_not_yet_valid"
+	case VerdictRevoked:
+		return Entity{}, "capability_revoked"
+	default:
+		return Entity{}, "permission_denied"
 	}
+}
+
+// storedAuthorityVerdict is S-15 rule 3's reader check over a piece of stored authority
+// the peer minted at a caller's request — a handler grant or a policy entry: S-8's
+// validity of it and of every link up its `parent` walk, then S-7's is_revoked over
+// the same walk. It resolves from DURABLE state only (B5 persisted the chain at mint);
+// an unresolvable parent is revoked. CAP-6a: an unrepresentable temporal field is
+// malformed (VerdictAuthzDeny). No signature and no §5.5 linkage is asked here.
+func (p *Peer) storedAuthorityVerdict(e Entity) Verdict {
 	now := nowMillis()
-	if nb, ok := g.Uint("not_before"); ok && now < nb {
-		return Entity{}, false
+	resolve := capResolve(nil, p.store)
+	visited := map[string]bool{}
+	current := e
+	for {
+		if visited[hexOf(current.Hash)] {
+			return VerdictRevoked
+		}
+		visited[hexOf(current.Hash)] = true
+		if !temporalFieldsRepresentable(current) {
+			return VerdictAuthzDeny
+		}
+		if v := validityVerdict(current, now); v != VerdictAllow {
+			return v
+		}
+		ph, ok := current.Bytes("parent")
+		if !ok {
+			break
+		}
+		parent, ok := resolve(ph)
+		if !ok {
+			return VerdictRevoked
+		}
+		current = parent
 	}
-	if ex, ok := g.Uint("expires_at"); ok && ex < now {
-		return Entity{}, false
+	if isRevoked(p.localPeer, p.store, e, nil) {
+		return VerdictRevoked
 	}
-	return g, true
+	return VerdictAllow
 }

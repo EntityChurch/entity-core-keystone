@@ -234,15 +234,20 @@ final class Rev11Tests: XCTestCase {
                           entity: v, rid: "r11-put3")
         XCTAssertEqual(r.status, 403, "a token NOT covering the path is refused by the ordinary check")
         XCTAssertEqual(r.code, "capability_denied")
-        // A marker `revoke` wrote is unbound by an unregister the caller's token covers.
+        // Rev-14 M1 round (B1): `unregister` naming a marker path is no longer a way to unbind
+        // it. The caller's token covers the call, but the unbinds are the handlers handler's
+        // OWN writes and its declared scope does not reach `system/…` outside its own
+        // subtrees — 403 capability_denied, the marker kept. BEFORE (rev-12 tree): 200 and the
+        // marker unbound, under the default self-grant `{*, *, /*/*}`.
         let c = try chain()
         r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: c.all)
         XCTAssertEqual(r.status, 200)
         let rel = String(markerPath(c.l2.hash).dropFirst(local.peerID.count + 2))
         r = try await unregister(peer, by: y, cap: wide.hash, included: winc, pattern: rel)
-        XCTAssertEqual(r.status, 200, "unregister is authorized by the ordinary check (got \(r.code ?? ""))")
+        XCTAssertEqual(r.status, 403, "the handlers handler's own grant does not reach a marker")
+        XCTAssertEqual(r.code, "capability_denied")
         let still = await peer.store.isBound(path: markerPath(c.l2.hash))
-        XCTAssertFalse(still, "what the token grants: the marker is unbound")
+        XCTAssertTrue(still, "the marker is kept")
     }
 
     // MARK: - D8: carriage persists nothing; resolution through the view or refusal
@@ -440,34 +445,8 @@ final class Rev11Tests: XCTestCase {
     // (B3, S-9 retention: DELETED in the rev-12 M1 round with S-9 — proposal revision 12
     // §0.4. Rev12Tests X1 asserts the opposite of every row that stood here.)
 
-    // MARK: - B4: expires_at only when the chain resolves (rev 12: no revoked_by)
-
-    /// BEFORE: the marker took l2's `expires_at` though l1 was neither carried nor stored.
-    /// (Rev-12 M1 round: the `revoked_by` half of this row is reversed — no marker carries
-    /// it, revision 12 withdraws the field.)
-    func testB4MarkerPermanentWhenTheChainDoesNotResolve() async throws {
-        let peer = try await Peer(seed: localSeed)
-        let c = try chain(l2Exp: now + 600_000)
-        let partial = c.all.filter { $0.hash != c.l1.hash }
-        var r = try await revoke(peer, by: x, target: c.l2.hash, presenting: c.root.hash, included: partial)
-        XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
-        let m = await peer.store.getAt(path: markerPath(c.l2.hash))
-        XCTAssertNil(m?.data.mapValue("revoked_by"), "rev 12: no revoked_by")
-        XCTAssertNil(m?.data.mapValue("expires_at"), "the chain does not resolve here: no expires_at, permanent")
-        r = try await revoke(peer, by: x, target: [0x00] + [UInt8](repeating: 0x42, count: 32),
-                             presenting: c.root.hash, included: c.all, rid: "r11-rv2")
-        XCTAssertEqual(r.status, 200, "a hash that resolves to nothing: a permanent marker, no 404")
-        // This peer's own decision (no author): no revoked_by either.
-        let params = try Model.make(type: "system/capability/revoke-request", fields: [("token", .bytes(c.l1.hash))])
-        let exec = try Wire.buildExecute(requestID: "own", uri: "system/capability", operation: "revoke", params: params)
-        let ctx = HandlerContext(execute: exec.entity, included: [:], pattern: "system/capability", suffix: "",
-                                 resourceTarget: nil, callerIdentityHash: nil, callerCapability: nil,
-                                 serveBound: nil, outbound: nil)
-        _ = try await peer.capabilityHandler(operation: "revoke", requestID: "own", ctx: ctx)
-        let own = await peer.store.getAt(path: markerPath(c.l1.hash))
-        XCTAssertNotNil(own, "own decision: the marker is bound")
-        XCTAssertNil(own?.data.mapValue("revoked_by"), "rev 12: no revoked_by")
-    }
+    // (B4, the marker's `expires_at` only when the chain resolves: DELETED in the rev-14 M1
+    // round with the field — revision 13 §0.4 withdraws the marker's `expires_at`.)
 
     // MARK: - B5: the leaf grantee is matched before it is resolved
 

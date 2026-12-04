@@ -162,7 +162,7 @@ final class CallerPathTests: XCTestCase {
                                      serveBound: bound, outbound: nil)
             return try await f.peer.treeHandler(operation: "get", requestID: "ra-nobound", ctx: ctx).entity.data.uintAt("status")
         }
-        let withBound = try await run(Capability.defaultSelfGrant.map { Capability.GrantEntry.from($0) })
+        let withBound = try await run((Peer.builtinMaxScope(for: "system/tree") ?? []).map { Capability.GrantEntry.from($0) })
         XCTAssertEqual(withBound, 200, "ANTECEDENT: the same context with a bound serves")
         let without = try await run(nil)
         XCTAssertEqual(without, 403, "no serve bound must refuse, never serve unbounded")

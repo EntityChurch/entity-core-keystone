@@ -716,6 +716,12 @@ let () =
      multi-granter addressee withdrawn and asserted gone; revoke's refusal code, unregister,
      the ttl_ms-0 handshake token, and the delegate lead confirmed. *)
   M1_rev12.rev12 ~check;
+  (* M1 to proposal revisions 13 + 14 (2026-10-12): the marker's expires_at, revision 12's
+     S-8 acceptance arm and the default self-grant deleted; S-15 at register and configure
+     with parent, the readers checking it, the persistence it needs, every built-in's
+     declared scope, revoke's marker-path resource, the granter frame at section 6.3, and
+     landed delegate. *)
+  M1_rev14.rev14 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -845,8 +851,16 @@ let () =
      group_root, m1_rules R-b, m1_rev56 G1/G6).
      Red first: 38 FAIL rows of 1310 executed (the revision-11 tree; C1-C4 and one X1
      row already held there).
+     1417 = 1310 - 12 + 119 (2026-10-12, M1 to proposal revisions 13 + 14). DELETED with
+     what they asserted: the marker's expires_at (m1_s7 1, m1_rev56 2, m1_rev11 1, m1_rev12
+     3), revision 12's S-8 acceptance arm (m1_rev56 L4), the default self-grant (m1_rules
+     R-c 3, m1_rev11 B1 1). ADDED: test/m1_rev14.ml 119. Re-pointed, count unchanged:
+     R-d 6e, R-a's caller capability, the in-process delegate fixtures, m1_rev12 C4.
+     Red first: "selftest: 61 of 1429 FAILED".
+     1423 = 1417 + 6 (2026-10-12, revision 14 B1: system/tree's own grant is [], its /*/*
+     get+put is its max_scope = serve bound). Red first: "selftest: 5 of 1423 FAILED".
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 1310 in
+  let floor = 1423 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

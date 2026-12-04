@@ -158,9 +158,10 @@ let m ~check =
   row ~check "M1 X (revoke token) revokes l1 (expires e2) under the root (expires e1 < e2)"
     (send p cx ~by:x ~cap_h:cov.Model.hash ~token_h:l1.Model.hash (cov :: covs :: base)) ok200;
   let mk th k = Option.bind (at p (marker_path p th)) (fun e -> Model.field e k) in
-  check "M1 the marker's expires_at is the EARLIEST on the chain (e1, the root's)" (mk l1.Model.hash "expires_at" = Some (Cbor.Uint e1));
+  (* DELETED 2026-10-12 (revision 13 section 0.4 withdrew the marker's expires_at): "M1 the
+     marker's expires_at is the EARLIEST on the chain" and "M2 a target with no expires_at
+     ... takes the chain's earliest". test/m1_rev14.ml X1 asserts the marker carries none. *)
   row ~check "M2 X revokes l2 (no expires_at) under l1 and the root" (send p cx ~by:x ~cap_h:cov.Model.hash ~token_h:l2.Model.hash (cov :: covs :: base)) ok200;
-  check "M2 a target with no expires_at under a chain that has one takes the chain's earliest" (mk l2.Model.hash "expires_at" = Some (Cbor.Uint e1));
   let free, frees = tok ~extra:[ u64 "created_at" (Int64.add n 5L) ] l (h z) in
   case_a_revoke p ~included:[ free; frees ] free;
   check "M4 a marker carries no charged_to" (at p (marker_path p free.Model.hash) <> None && mk free.Model.hash "charged_to" = None);
@@ -232,8 +233,9 @@ let ll ~check =
   row ~check "L3 child not_before earlier than its parent's not_before (no window comparison) -> 200"
     (chain [ u64 "created_at" (Int64.sub n (Int64.mul 2L hr)); u64 "not_before" (Int64.sub n mn); u64 "expires_at" (Int64.add n hr) ]
        [ u64 "created_at" (Int64.sub n hr); u64 "not_before" (Int64.sub n hr); u64 "expires_at" (Int64.add n (Int64.mul 30L mn)) ]) ok200;
-  row ~check "L4 child with NO expires_at under a parent that has one, no caveat -> 200 (rev 5)"
-    (chain pr [ u64 "created_at" n ]) ok200;
+  (* L4 DELETED 2026-10-12: "child with NO expires_at under a parent that has one -> 200"
+     was revision 12's S-8 acceptance arm; revision 14 restores landed section 5.6's
+     nil-vs-finite refusal (test/m1_rev14.ml X2). *)
   row ~check "L5 child expires_at 1 ms later than its parent's -> 403 capability_denied"
     (chain pr [ u64 "created_at" n; u64 "expires_at" (Int64.add (Int64.add n hr) 1L) ]) denied;
   row ~check "L5b child expires_at EQUAL to its parent's -> 200"

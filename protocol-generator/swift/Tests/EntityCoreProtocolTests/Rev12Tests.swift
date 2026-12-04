@@ -9,8 +9,8 @@
 //       carried, or bound by an ordinary tree:put — has no effect on authenticate, on a
 //       request its key authors, on a chain naming the key, on a K-of-N count, or on a
 //       live session; and a tree:put under `system/peer/…` is an ordinary write.
-//   X2  the `system/capability/revocation` marker carries no `revoked_by`; it keeps S-7's
-//       optional `expires_at`.
+//   X2  the `system/capability/revocation` marker carries no `revoked_by` (and, since the
+//       rev-14 M1 round, rev 13 §0.4: no `expires_at` either — the landed shape).
 //   X3  the multi-granter has no `audience`: landed §5.5 M6 accepts a K-of-N root iff the
 //       local peer is listed in `signers` AND its signature is among the verified ones.
 //   C1  `revoke` by a holder whose token does not cover `system/capability:revoke` is
@@ -267,10 +267,14 @@ final class Rev12Tests: XCTestCase {
         XCTAssertTrue(served(g.status), "nor W's request (got \(g.code ?? ""))")
     }
 
-    // MARK: - X2: no `revoked_by`; `expires_at` kept
+    // MARK: - X2: no `revoked_by` (and, since rev 13, no `expires_at`)
 
-    /// BEFORE: every marker carried `revoked_by` (the caller's hash, or this peer's).
-    func testX2MarkerHasNoRevokedByAndKeepsExpiresAt() async throws {
+    /// BEFORE (rev-11 tree): every marker carried `revoked_by` (the caller's hash, or this
+    /// peer's). Rev 13 §0.4 (rev-14 M1 round, X1): the marker is the LANDED `{token, reason?,
+    /// revoked_at}` again — "a marker is a write `revoke`'s authority caused, and it is kept,
+    /// as landed". BEFORE (rev-12 tree): it also carried the earliest `expires_at` on the
+    /// target's chain (this row asserted it as `testX2MarkerHasNoRevokedByAndKeepsExpiresAt`).
+    func testX2MarkerIsTheLandedShape() async throws {
         let peer = try await Peer(seed: localSeed)
         let e2 = now + 3_600_000, e1 = now + 1_800_000
         let c = try chain(rootExp: e2, l1Exp: e1)
@@ -278,8 +282,9 @@ final class Rev12Tests: XCTestCase {
         XCTAssertEqual(r.status, 200, "(got \(r.code ?? ""))")
         let m = await peer.store.getAt(path: markerPath(c.l2.hash))
         XCTAssertNil(m?.data.mapValue("revoked_by"), "rev 12: the marker carries no revoked_by")
-        XCTAssertEqual(m?.data.uintAt("expires_at"), e1, "S-7: the earliest expires_at on the chain")
+        XCTAssertNil(m?.data.mapValue("expires_at"), "rev 13: the marker carries no expires_at")
         XCTAssertEqual(m?.data.bytesAt("token"), c.l2.hash)
+        XCTAssertNotNil(m?.data.uintAt("revoked_at"))
         // This peer's own decision (no author).
         let params = try Model.make(type: "system/capability/revoke-request", fields: [("token", .bytes(c.l1.hash))])
         let exec = try Wire.buildExecute(requestID: "own", uri: "system/capability", operation: "revoke", params: params)

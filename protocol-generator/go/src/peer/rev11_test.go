@@ -314,16 +314,9 @@ func TestRev11RegisterIsBoundedByTheCaller(t *testing.T) {
 	op := r11Cap(t, p, c.f.y, c.inc, grantsCbor(openGrantsScope()...).Array...)
 	anyScope := valList(r11Grant([]string{"*"}, []string{"*", "/*/*"}, []string{"*"}))
 	r4Expect(t, reg(op, "op", &anyScope), 200, "", "an operator token covering *")
-	// The peer's own registration (no caller) keeps the default self-grant.
-	man := mustEntity("system/handler/register-request", cbor.NewMap(cbor.Entry("manifest", cbor.NewMap(
-		cbor.Entry("name", cbor.Text("own")), cbor.Entry("operations", cbor.NewMap(cbor.Entry("run", emptyMap())))))))
-	own := MakeExecute("r11", "/"+p.localPeer+"/system/handler", "register", man, withResource(ResourceTarget("system/handler/app/own")))
-	if o := (handlersHandler{p}).register(&dispatchCtx{exec: own}); o.status != 200 {
-		t.Fatalf("the peer's own register: %d", o.status)
-	}
-	if g := grantsAt("own"); len(g) == 0 {
-		t.Error("a handler the peer registers itself keeps the default self-grant")
-	}
+	// (The arm "the peer's own registration keeps the default self-grant" is DELETED
+	// 2026-10-12: revision 14 S-15 deletes the default for every handler —
+	// TestRev14OwnRegistrationGetsNoDefault.)
 }
 
 func TestRev11ConfigureIsBoundedByTheCaller(t *testing.T) {
@@ -422,31 +415,8 @@ func TestRev11HandshakeNeverReturnsARevokedToken(t *testing.T) {
 
 // ── B4 · the marker ─────────────────────────────────────────────────────────
 
-// (Revision 12 withdrew revoked_by — TestRev12MarkerHasNoRevokedBy; this test was
-// TestRev11MarkerRevokedByAndResolvedExpiry.)
-func TestRev11MarkerResolvedExpiry(t *testing.T) {
-	c := newS7(t)
-	p := c.f.p
-	L := p.identity
-	// expires_at only when the WHOLE chain resolves here.
-	now := nowMillis()
-	w := s7Grant(L.PeerID())
-	parent := r56Token(t, L, c.f.x, L.PeerID(), nil, w, cbor.Entry("expires_at", cbor.Uint(now+1_000_000)))
-	child := r56Token(t, c.f.x, c.f.y, L.PeerID(), parent.Hash, w, cbor.Entry("expires_at", cbor.Uint(now+5_000_000)))
-	wide := r11Cap(t, p, c.f.y, c.inc, w)
-	thin := r11Copy(c.inc, child) // the parent is not carried and not stored
-	r4Expect(t, r4Dispatch(p, c.f.y, wide.Hash, child.Hash, thin), 200, "", "revoke a token whose parent does not resolve")
-	if ex, ok := m11Field(p, child.Hash, "expires_at"); ok {
-		t.Errorf("an unresolved chain: marker expires_at %d, want absent (permanent)", ex.Uint)
-	}
-	full := r11Copy(c.inc, child, parent)
-	child2 := r56Token(t, c.f.x, c.f.y, L.PeerID(), parent.Hash, w, cbor.Entry("expires_at", cbor.Uint(now+4_000_000)))
-	full.Add(child2)
-	r4Expect(t, r4Dispatch(p, c.f.y, wide.Hash, child2.Hash, full), 200, "", "revoke a token whose chain resolves")
-	if ex, ok := m11Field(p, child2.Hash, "expires_at"); !ok || ex.Uint != now+1_000_000 {
-		t.Errorf("a resolved chain: marker expires_at %d, want the earliest %d", ex.Uint, now+1_000_000)
-	}
-}
+// (TestRev11MarkerResolvedExpiry DELETED 2026-10-12 with the marker's expires_at,
+// revision 13 §0.4; see TestRev14MarkerHasNoExpiry.)
 
 // ── B5 · the leaf grantee first ─────────────────────────────────────────────
 

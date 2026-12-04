@@ -38,15 +38,17 @@ var floorTypeHashes = map[string]string{
 	"system/capability/id-scope":           "bd127df1776263903dacb7cc4abafccfc534890fe2dfef4e6ca538aed0605430",
 	"system/capability/path-scope":         "c0a10ccd0ce83fc26042fccd1f8323cc1235a36630b3a5dd8827233717f5705d",
 	"system/capability/request":            "ed632487bd13c3bd7d4fa1aab52c45c9392efc81784769f51d92d793d2eec8bc",
-	// Revision 12 S-7: + `expires_at` (optional). THIS PEER'S RENDER of the rev-12 shape,
-	// not a shared corpus vector (none carries it yet). The landed-0.8.3.25 vector, without
-	// expires_at, was 959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584.
-	"system/capability/revocation":         "7eabc4850332617303e3bf0bd2bc53d2b0d58474502d40465c571b14d357cf5b",
+	// The CORPUS vector again (type-registry-vectors.diag): revision 13 withdrew the
+	// marker's `expires_at` (with it, revision 12, this peer rendered 7eabc485…cf5b).
+	"system/capability/revocation":         "959ece5551c92f303fda84e8cf9025030eb0f9229e5f107e9d350fa898945584",
 	"system/capability/revoke-request":     "fc7e38519508a5545c68ec7d05f7bdfbff25937bd41a8841660a6fb8056d990c",
 	"system/capability/delegate-request":   "4bbde1cc47eeafb1c5dc5c5421d1575da6e4e776ef233505d55cee0a07228ef5",
 	"system/capability/delegation-caveats": "21782403f0fd2200e91f4617b6131dededbb8791e579a271ac16697deb1af00c",
-	"system/capability/policy-entry":       "35b8798e8a3812ffb4da1c18e3d03efec618243304400008778ba4bd213bc4e7",
-	"system/capability/token":              "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b",
+	// Revision 14 S-15: + `expires_at`, `parent` (optional). THIS PEER'S RENDER of the
+	// revision-14 shape, NOT a shared corpus vector (none carries it). The landed
+	// 0.8.3.25 corpus vector, without them, is 35b8798e…c4e7.
+	"system/capability/policy-entry": "fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482",
+	"system/capability/token":        "a5e7ebbd1d0064c309e54dc3b1cf8b65100ca0ce1635713702f1cb079d140d6b",
 	// The landed-0.8.3.25 vector again (revision 12 withdrew `audience`; with it, revisions
 	// 6–11, this peer rendered 71a893c9a1a72e6af0279dcbca60f0d4a392f136ad87f12ecb6adead23a77ac6).
 	"system/capability/multi-granter": "3b9cd006790e7ed5d8188c4382855e7e02712c7354afcc7da84f1a90c8304079",

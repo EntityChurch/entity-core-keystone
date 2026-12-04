@@ -8,8 +8,7 @@
 --       capability_not_yet_valid, capability_revoked — on one predicate with skew S;
 --       chain, scope and expiry BEFORE revocation.
 --   (2) rev 5: unregister removes no signature.
---   (4) the marker: the earliest expires_at on the chain; no revoked_by (rev 12);
---       no charged_to.
+--   (4) (deleted 2026-10-12: the marker's expires_at is withdrawn, revision 13).
 --   (5) revision 12: S-9 (peer-key revocation) is WITHDRAWN — a key has no
 --       revocation state; a put under system/peer/… is an ordinary write.
 --   (6) revision 12: the rev-6 multi-granter audience is WITHDRAWN — landed §5.5
@@ -150,9 +149,6 @@ sc r = (rStatus r, rCode r)
 
 local :: H -> Text
 local h = peerLocal (hPeer h)
-
-markerPath :: H -> Entity -> Text
-markerPath h t = "/" <> local h <> "/system/capability/revocations/" <> hexOf (entHash t)
 
 peerRevPath :: H -> Identity -> Text
 peerRevPath h key = "/" <> local h <> "/system/peer/revocations/" <> hexOf (idIdentityHash key)
@@ -299,13 +295,17 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: vali
           use t = sc <$> callAs h (t, signEntity (hOwner h) t) [] "system/validate/echo" "echo" ping Nothing
       use (mk (now - 10000)) `shouldReturn` (200, Nothing)
       use (mk (now - 60000)) `shouldReturn` (403, Just "capability_expired")
-      let c = chainWith h w v [] [(VText "expires_at", VUInt 5)] []
+      -- (X2, 2026-10-12: the leaf carries the expiry too — a leaf with none under an
+      -- expiring link is now refused at attenuation, landed §5.6.)
+      let c = chainWith h w v [] [(VText "expires_at", VUInt 5)] [(VText "expires_at", VUInt 5)]
       echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (403, Just "capability_expired")
 
-    it "[RED] S-8 rev 5: a link with NO expires_at under a parent that has one is accepted (dead when its parent is)" $ do
+    -- Re-pointed 2026-10-12 (revision 14 S-8, X2): landed §5.6's nil-vs-finite
+    -- rule stands, so revision 5's acceptance arm is gone. Was 200.
+    it "landed section 5.6: a link with NO expires_at under a parent that has one is refused (403 capability_denied)" $ do
       h <- newH True
       let c = chainWith h w v [] [(VText "expires_at", VUInt 9000000000000)] []
-      echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
+      echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (403, Just "capability_denied")
 
     it "the one predicate (K-24): F = end+S-1 valid, F = end+S expired, F = start-S-1 not yet valid, an empty interval never valid" $ do
       let s = Cap.skewS
@@ -339,7 +339,7 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: vali
 
     it "order: expiry before revocation — an expired AND revoked capability answers capability_expired" $ do
       h <- newH True
-      let c = chainWith h w v [] [(VText "expires_at", VUInt 5)] []
+      let c = chainWith h w v [] [(VText "expires_at", VUInt 5)] [(VText "expires_at", VUInt 5)] -- X2: leaf bounded too
       sc <$> revokeA h (cLink c) (cBundle c) `shouldReturn` (200, Nothing)
       echoBy h v (cLink2 c) (cBundle c) `shouldReturn` (403, Just "capability_expired")
 
@@ -390,31 +390,10 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: vali
       getAt h ownerSig >>= (`shouldSatisfy` isJust)
 
   -- ── (4) ───────────────────────────────────────────────────────────────────
-  describe "(4) the marker (B4)" $ do
-    it "[RED R12] expires_at is the EARLIEST on the target's chain (resolved through the request's view); no revoked_by; no charged_to" $ do
-      h <- newH True
-      let c = chainWith h w v [(VText "expires_at", VUInt 9500000000000)] [(VText "expires_at", VUInt 9000000000000)] []
-      sc <$> revokeA h (cLink2 c) (cBundle c) `shouldReturn` (200, Nothing)
-      Just m <- getAt h (markerPath h (cLink2 c))
-      uintField m "expires_at" `shouldBe` Just 9000000000000
-      field m "charged_to" `shouldBe` Nothing
-      field m "revoked_by" `shouldBe` Nothing
-
-    it "a marker carries no expires_at when no link has one" $ do
-      h <- newH True
-      let target = tok (hOwner h) w Nothing [echoGrant] []
-      sc <$> revokeA h target [target] `shouldReturn` (200, Nothing)
-      Just m <- getAt h (markerPath h target)
-      field m "charged_to" `shouldBe` Nothing
-      uintField m "expires_at" `shouldBe` Nothing
-
-    it "a target that does not resolve here: the marker has no expires_at (permanent), even though the token carries one" $ do
-      h <- newH True
-      let target = tok (hOwner h) w Nothing [echoGrant] [(VText "expires_at", VUInt 9000000000000)]
-      sc <$> revokeA h target [] `shouldReturn` (200, Nothing)
-      Just m <- getAt h (markerPath h target)
-      uintField m "expires_at" `shouldBe` Nothing
-      field m "revoked_by" `shouldBe` Nothing
+  -- Revision 13 §0.4 withdrew the marker's expires_at: (4)'s three rows (the
+  -- earliest expires_at on the chain, none when no link has one, none for an
+  -- unresolved target) were DELETED 2026-10-12 with the writer; the landed marker
+  -- is pinned in Rev14Spec X1 and RevocationEveryLinkSpec.
 
   -- ── (5) ───────────────────────────────────────────────────────────────────
   describe "(5) revision 12: S-9 withdrawn — a key has no revocation state here" $ do
@@ -545,11 +524,13 @@ spec = describe "post-0.8.3.25 revisions 5 + 6, as revision 12 leaves them: vali
           mk e = tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt 1), (VText "expires_at", VUInt e)]
       run h root (mk (pe + 1)) `shouldReturn` (403, Just "capability_denied")
       run h root (mk pe) `shouldReturn` (200, Nothing)
-    it "outside a max_delegation_ttl caveat, a link with no expires_at under a parent that has one is admitted" $ do
+    -- Re-pointed 2026-10-12 (X2): was "outside a max_delegation_ttl caveat ... is
+    -- admitted" (200). Landed §5.6 refuses it, caveat or none.
+    it "outside a max_delegation_ttl caveat, a link with no expires_at under a parent that has one is refused" $ do
       h <- newH True
       now <- nowMsIO
       let root = rootAt h 1 [(VText "expires_at", VUInt (now + 3600000))]
-      run h root (tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt 1)]) `shouldReturn` (200, Nothing)
+      run h root (tok (cl h) w (Just root) [echoGrant] [(VText "created_at", VUInt 1)]) `shouldReturn` (403, Just "capability_denied")
     it "[RED] under max_delegation_ttl: no expires_at is refused; child_ttl is measured from min(created_at, F + S) (an absent created_at from F + S)" $ do
       h <- newH True
       now <- nowMsIO

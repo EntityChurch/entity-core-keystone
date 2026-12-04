@@ -302,7 +302,9 @@ func (p *Peer) mintHandshakeToken(remotePeer Entity, remotePeerID string) (Entit
 	for i := 0; ; i++ {
 		var expiresAt *uint64
 		if matched && entry.Type == "system/capability/policy-entry" {
-			if ex, ok := durationTerm(createdAt, entry, "ttl_ms"); ok {
+			// MIN_DEFINED(created_at + ttl_ms, the entry's own expires_at) — revision 14
+			// S-15: a token minted under an entry is no later than the entry.
+			if ex, ok := minDefinedExpiry(term(durationTerm(createdAt, entry, "ttl_ms")), term(entry.Uint("expires_at"))); ok {
 				expiresAt = &ex
 			}
 		}
@@ -475,7 +477,14 @@ func (h treeHandler) callerPathAllowed(ctx *dispatchCtx, operation, path string)
 	if !ok {
 		return false
 	}
-	return checkCallerPath(h.p.localPeer, operation, path, ctx.callerCap, bound, ctx.pattern)
+	// Revision 14 §5 (F93): the caller's grant.resources read in its granter's frame,
+	// resolved through the request's view; a granter that does not resolve refuses
+	// (S-10: never a fallback to the local frame).
+	frame, ok := linkGranterPeer(capResolve(ctx.included, h.p.store), h.p.localPeer, ctx.callerCap)
+	if !ok || frame == "" {
+		return false
+	}
+	return checkCallerPathIn(h.p.localPeer, frame, operation, path, ctx.callerCap, bound, ctx.pattern)
 }
 
 // isPatternPath reports whether a resource target is a §5.4 PATTERN rather than
@@ -712,27 +721,6 @@ func (h treeHandler) put(ctx *dispatchCtx) outcome {
 	return okOutcome(mustEntity("system/hash", cbor.NewMap(cbor.Entry("hash", cbor.Bytes(entity.Hash)))))
 }
 
-// chainEarliestExpiry is the marker's `expires_at` (S-7, kept by revision 12): the
-// EARLIEST expires_at on the target's chain — the chain dies when its first link does —
-// WHEN THE WHOLE CHAIN RESOLVES HERE (the request's view: `included`, then the store).
-// A chain that does not resolve to its root gives no term: the marker is then permanent.
-// BEFORE (until 2026-10-11): the minimum over whichever links happened to resolve, so a
-// chain missing an ancestor yielded a bound from a partial chain.
-func chainEarliestExpiry(resolve resolveFn, target Entity) (uint64, bool) {
-	chain, ok := collectChain(target, resolve)
-	if !ok {
-		return 0, false
-	}
-	var min uint64
-	found := false
-	for _, l := range chain {
-		if ex, ok := l.Uint("expires_at"); ok && (!found || ex < min) {
-			min, found = ex, true
-		}
-	}
-	return min, found
-}
-
 // ── capability handler (§6.2) ───────────────────────────────────────────────
 
 type capabilityHandler struct{ p *Peer }
@@ -810,7 +798,18 @@ type policyCeiling struct {
 	entry  Entity
 }
 
-func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte, ceiling *policyCeiling) outcome {
+// mintBound is what a mint's grants must be a subset of: for `request`, the caller's
+// presented capability (§6.2 step 3); for `delegate`, the PARENT LINK (landed §6.2:
+// "grants are a proper subset of parent's"), whose own expiry is a term too.
+type mintBound struct {
+	within     func(cbor.Value) bool
+	parentTerm struct {
+		v  uint64
+		ok bool
+	}
+}
+
+func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, granteeHash, parent []byte, ceiling *policyCeiling, bound mintBound) outcome {
 	p := h.p
 	if refusal, refused := mintReadabilityRefusal(reqGrantsV); refused {
 		return refusal // P-2: before the subset bound
@@ -818,7 +817,7 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	if refusal, refused := mintPeersRefusal(reqGrantsV); refused {
 		return refusal
 	}
-	if !ctx.hasCap || !grantsWithinCapability(p.localPeer, reqGrantsV, ctx.callerCap) {
+	if !ctx.hasCap || !bound.within(reqGrantsV) {
 		return errOutcome(403, "scope_exceeds_authority", "")
 	}
 	// The matched entry's grants are the second upper bound. An EMPTY entry is the
@@ -841,10 +840,17 @@ func (h capabilityHandler) mintBounded(ctx *dispatchCtx, reqGrantsV cbor.Value, 
 	if ceiling != nil && ceiling.entry.Type == "system/capability/policy-entry" {
 		policyTTL = term(durationTerm(createdAt, ceiling.entry, "ttl_ms")) // duration -> absolute
 	}
+	// Revision 14 S-15 (B4): a token minted under a policy entry is no later than the
+	// entry's own expires_at (set by `configure` from its caller's token).
+	entryExpiry := term(0, false)
+	if ceiling != nil && ceiling.entry.Type == "system/capability/policy-entry" {
+		entryExpiry = term(ceiling.entry.Uint("expires_at"))
+	}
 	expiresAt, hasExpiry := minDefinedExpiry(
-		term(p.parentExpiry(ctx, parent)),               // absolute
-		term(callerCapExpiry(ctx)),                      // absolute
-		policyTTL,                                       // created_at + policy_entry.ttl_ms
+		bound.parentTerm,           // absolute (delegate)
+		term(callerCapExpiry(ctx)), // absolute
+		policyTTL,                  // created_at + policy_entry.ttl_ms
+		entryExpiry,                // absolute
 		term(durationTerm(createdAt, params, "ttl_ms")), // duration -> absolute
 	)
 	var expiryPtr *uint64
@@ -867,7 +873,8 @@ func (h capabilityHandler) request(ctx *dispatchCtx) outcome {
 	if !ok {
 		return errOutcome(403, "capability_denied", "")
 	}
-	return h.mintBounded(ctx, reqGrants(params), author, nil, h.p.requestCeiling(ctx, author))
+	within := func(g cbor.Value) bool { return grantsWithinCapability(h.p.localPeer, g, ctx.callerCap) }
+	return h.mintBounded(ctx, reqGrants(params), author, nil, h.p.requestCeiling(ctx, author), mintBound{within: within})
 }
 
 // requestCeiling resolves the caller's matched policy entry with the SAME function the
@@ -910,29 +917,67 @@ func (h capabilityHandler) delegate(ctx *dispatchCtx) outcome {
 		return errOutcome(400, "unexpected_params", "delegate: zero parent")
 	case !bytesEqual(author, p.identity.IdentityHash()):
 		return errOutcome(501, "unsupported_operation", "delegate: same-peer-only in v1")
-	default:
-		return h.mintBounded(ctx, reqGrants(params), author, ph, nil)
 	}
+	// Landed §6.2 `delegate`: "the caller holds the parent directly (`parent.grantee ==
+	// caller's authenticated identity`), and ... grants are a proper subset of parent's".
+	// The parent resolves through the request's view (S-10); one that does not resolve,
+	// or is not a token, or whose granter frame does not resolve, cannot be held — 403
+	// capability_denied, as is a parent whose grantee is not the caller (by hash). The
+	// child's grants are bounded by the PARENT LINK's grants in the parent's granter
+	// frame (§5.5a), never by the caller's presented capability; excess is 403
+	// scope_exceeds_authority (the mint-excess code, after the 400 readability arms).
+	// BEFORE (until 2026-10-12): parent.grantee was never compared, the child was bounded
+	// by the presented capability, and a parent that did not resolve was minted under
+	// with no parent expiry term (parentExpiry, deleted).
+	resolve := capResolve(ctx.included, p.store)
+	parent, ok := resolve(ph)
+	if !ok || parent.Type != "system/capability/token" {
+		return errOutcome(403, "capability_denied", "delegate: the parent does not resolve")
+	}
+	if pg, ok := parent.Bytes("grantee"); !ok || !bytesEqual(pg, author) {
+		return errOutcome(403, "capability_denied", "delegate: the caller does not hold the parent")
+	}
+	parentFrame, ok := linkGranterPeer(resolve, p.localPeer, parent)
+	if !ok || parentFrame == "" {
+		return errOutcome(403, "capability_denied", "delegate: the parent's granter does not resolve")
+	}
+	pgrants := grantsOfToken(parent)
+	b := mintBound{within: func(g cbor.Value) bool {
+		for _, cg := range asList(g) {
+			c := parseGrant(cg)
+			hit := false
+			for _, pgr := range pgrants {
+				if grantSubset(p.localPeer, p.localPeer, parentFrame, c, pgr) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				return false
+			}
+		}
+		return true
+	}}
+	b.parentTerm = term(parent.Uint("expires_at"))
+	return h.mintBounded(ctx, reqGrants(params), author, ph, nil, b)
 }
 
 // revoke is landed §6.2 *Authorization on `revoke`*: the caller's presented capability
 // covers `system/capability:revoke` (the ordinary check, run by dispatch before this) —
-// "no carve-out, no granter-identity check". It writes one marker at
-// system/capability/revocations/{hex(target)} and answers 200 as it always has; a marker
-// already bound is never overwritten (a repeat revoke is idempotent).
+// "no carve-out, no granter-identity check" — and (revisions 13/14 S-7) its RESOURCE is
+// the marker it writes: one grant of the caller's capability must cover the handler,
+// the operation AND `system/capability/revocations/{hex(target)}`, its resources read in
+// the capability's granter frame, else 403 capability_denied. It writes one marker
+// there under the capability handler's own grant and answers 200; a marker already
+// bound is never overwritten (a repeat revoke is idempotent).
 //
-// The marker carries (revision 12, S-7): `token`; `revoked_at`, handler-set; and
-// `expires_at`, the earliest on the target's chain when that chain resolves here (the
-// request's view, then the store), else absent (permanent). A caller who lacks revoke
-// authority is refused by dispatch's check_permission, 403 capability_denied — never
-// scope_exceeds_authority, which is a mint's code (S-15).
-// BEFORE (revision 11, until 2026-10-11): the marker also carried `revoked_by`, the
-// revoking caller's system/peer hash; revision 12 withdraws it.
-//
-// BEFORE (until 2026-10-11): a revoke whose `capability` was its own target and whose
-// author was a granter at or above it was S-7 case (b) — authorized by NO capability —
-// and wrote a marker charged to a quota, or, for a multi-granter root, a withdrawal.
-// revokeCaseB, the quota and the withdrawal are deleted.
+// The marker is the landed shape (revision 13 §0.4: "a marker is a write revoke's
+// authority caused, and it is kept, as landed"): `token` and `revoked_at`, handler-set.
+// BEFORE (revision 12, until 2026-10-12): the marker also carried `expires_at`, the
+// earliest expiry on the target's chain (chainEarliestExpiry, deleted) — discarding a
+// marker at that instant revives the chain if the clock is set back.
+// BEFORE (until 2026-10-12): any grant covering system/capability:revoke revoked any
+// token; `resources` was not consulted unless the EXECUTE carried a resource.
 func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	p, exec := h.p, ctx.exec
 	params, _ := paramsEntity(exec)
@@ -943,18 +988,25 @@ func (h capabilityHandler) revoke(ctx *dispatchCtx) outcome {
 	case isZeroHash(tokenH):
 		return errOutcome(400, "unexpected_params", "revoke: zero token")
 	}
-	entries := []cbor.Pair{
-		cbor.Entry("token", cbor.Bytes(tokenH)),
-		cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
-	}
-	resolve := capResolve(ctx.included, p.store)
-	if tok, ok := resolve(tokenH); ok {
-		if exp, ok := chainEarliestExpiry(resolve, tok); ok {
-			entries = append(entries, cbor.Entry("expires_at", cbor.Uint(exp)))
+	markerRel := "system/capability/revocations/" + hexOf(tokenH)
+	if ctx.hasCap {
+		frame, ok := linkGranterPeer(capResolve(ctx.included, p.store), p.localPeer, ctx.callerCap)
+		probe := MakeExecute("revoke", "/"+p.localPeer+"/system/capability", "revoke", EmptyParams(),
+			withResource(ResourceTarget(markerRel)))
+		if !ok || frame == "" ||
+			!checkPermission(p.localPeer, frame, probe, ctx.callerCap, "/"+p.localPeer+"/system/capability", nil) {
+			return errOutcome(403, "capability_denied", "revoke: the capability does not cover "+markerRel)
 		}
 	}
-	marker := mustEntity("system/capability/revocation", cbor.NewMap(entries...))
-	p.store.BindIfAbsent(revocationMarkerPath(p.localPeer, tokenH), marker)
+	path := revocationMarkerPath(p.localPeer, tokenH)
+	if !p.ownPut(ctx, path) {
+		return errOutcome(403, "permission_denied", "revoke: outside the capability handler's own grant")
+	}
+	marker := mustEntity("system/capability/revocation", cbor.NewMap(
+		cbor.Entry("token", cbor.Bytes(tokenH)),
+		cbor.Entry("revoked_at", cbor.Uint(nowMillis())),
+	))
+	p.store.BindIfAbsent(path, marker)
 	return okOutcome(EmptyParams())
 }
 
@@ -1010,7 +1062,32 @@ func (h capabilityHandler) configure(ctx *dispatchCtx) outcome {
 	if ctx.hasCap && !grantsWithinCapability(p.localPeer, g, ctx.callerCap) {
 		return errOutcome(403, "scope_exceeds_authority", "configure: the entry grants more than the caller's capability covers")
 	}
-	p.store.Bind("/"+p.localPeer+"/system/capability/policy/"+pp, params)
+	// Revision 14 S-15 rules 2–3 (B3): the entry carries `expires_at` = the presented
+	// capability's (none if it has none) and `parent` = its content hash, both set by
+	// the peer — a caller-supplied value of either is discarded. An entry the peer
+	// writes itself (no caller) carries neither.
+	// BEFORE (until 2026-10-12): the caller's params were stored verbatim.
+	var pairs []cbor.Pair
+	for _, kv := range params.Data.Map {
+		if kv.Key.Kind == cbor.KindText && (kv.Key.Text == "expires_at" || kv.Key.Text == "parent") {
+			continue
+		}
+		pairs = append(pairs, kv)
+	}
+	if ctx.hasCap {
+		if ex, ok := ctx.callerCap.Uint("expires_at"); ok {
+			pairs = append(pairs, cbor.Entry("expires_at", cbor.Uint(ex)))
+		}
+		pairs = append(pairs, cbor.Entry("parent", cbor.Bytes(ctx.callerCap.Hash)))
+	}
+	entry := mustEntity("system/capability/policy-entry", cbor.NewMap(pairs...))
+	path := "/" + p.localPeer + "/system/capability/policy/" + pp
+	plan, ok := p.chainPersistPlan(ctx)
+	if !ok || !p.ownPut(ctx, path) || !p.ownPutAll(ctx, plan.slots()) {
+		return errOutcome(403, "permission_denied", "configure: outside the capability handler's own grant")
+	}
+	plan.apply(p)
+	p.store.Bind(path, entry)
 	return okOutcome(EmptyParams())
 }
 
@@ -1081,20 +1158,15 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 
 	maxScope, hasMax := MapField(manifest, "max_scope")
 
-	// §6.13 `grant_scope = requested_scope or internal_scope or <default>`: absent
-	// falls through, an explicit `[]` is kept ("MAY be empty — a valid scoping").
-	// The final arm is §6.8's pinned default self-grant (0.8.2.3) ONLY for a handler the
-	// peer registers itself (no caller capability). S-15 (revision 11): a handler a
-	// CALLER registers with no scope gets an EMPTY grant, and whatever it does get is
-	// ⊆ the caller's presented capability (the `request` subset test), else 403
-	// scope_exceeds_authority, before anything is written.
-	// BEFORE (until 2026-10-11): any registrant's scope-less handler received the
-	// default self-grant (the whole local store), and a requested_scope was bounded
-	// only by the peer root, which covers everything.
-	grantScope := defaultSelfGrant()
-	if ctx.hasCap {
-		grantScope = valList()
-	}
+	// §6.13 `grant_scope = requested_scope or internal_scope or []` (revision 14 S-15:
+	// no default self-grant, for any registrant, the peer included): absent falls
+	// through, an explicit `[]` is kept ("MAY be empty — a valid scoping"). Whatever a
+	// CALLER's handler gets is ⊆ the caller's presented capability (the `request`
+	// subset test), else 403 scope_exceeds_authority, before anything is written.
+	// BEFORE (rev 11 until 2026-10-12): a handler the peer registered itself with no
+	// scope received the default self-grant (the whole local store); before rev 11,
+	// every registrant's did.
+	grantScope := valList()
 	if rs, ok := req.Field("requested_scope"); ok && rs.Kind == cbor.KindArray {
 		grantScope = rs
 	} else if hasInternal && internalScope.Kind == cbor.KindArray {
@@ -1102,6 +1174,37 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 	}
 	if ctx.hasCap && !grantsWithinCapability(p.localPeer, grantScope, ctx.callerCap) {
 		return errOutcome(403, "scope_exceeds_authority", "register: the handler's grant exceeds the caller's capability")
+	}
+
+	// (3a) the self-issued handler grant, minted (not yet bound). Revision 14 S-15
+	// rules 2–3 (B2): a grant minted at a caller's request carries `expires_at` = the
+	// presented capability's (none if it has none) and `parent` = its content hash, set
+	// by the peer. The peer's own registration carries neither.
+	var parentH []byte
+	var expiry *uint64
+	if ctx.hasCap {
+		parentH = ctx.callerCap.Hash
+		if ex, ok := ctx.callerCap.Uint("expires_at"); ok {
+			expiry = &ex
+		}
+	}
+	token, sig := p.mintToken(p.identity.IdentityHash(), grantScope, parentH, expiry)
+
+	// Every path register binds is checked against the handlers handler's own grant
+	// FIRST, so a refusal writes nothing (B1). The presented chain is persisted with it
+	// (B5).
+	plan, planOK := p.chainPersistPlan(ctx)
+	writes := []string{abs(pattern), abs(interfaceRel), abs("system/capability/grants/" + pattern),
+		abs("system/signature/" + hexOf(token.Hash))}
+	if types, ok := req.Field("types"); ok && types.Kind == cbor.KindMap {
+		for _, kv := range types.Map {
+			if kv.Key.Kind == cbor.KindText {
+				writes = append(writes, abs("system/type/"+kv.Key.Text))
+			}
+		}
+	}
+	if !planOK || !p.ownPutAll(ctx, writes) || !p.ownPutAll(ctx, plan.slots()) {
+		return errOutcome(403, "permission_denied", "register: outside the handlers handler's own grant")
 	}
 
 	// (1) handler manifest at the pattern path.
@@ -1140,8 +1243,9 @@ func (h handlersHandler) register(ctx *dispatchCtx) outcome {
 		}
 	}
 
-	// (3) self-issued signed handler grant + (4) grant-signature at §3.5.
-	token, sig := p.mintToken(p.identity.IdentityHash(), grantScope, nil, nil)
+	// (3) the handler grant + (4) its signature at §3.5, with the chain its `parent`
+	// names (B5) persisted first, so the grant's parent resolves the moment it binds.
+	plan.apply(p)
 	p.store.Bind(abs("system/capability/grants/"+pattern), token)
 	p.store.Bind(abs("system/signature/"+hexOf(token.Hash)), sig)
 
@@ -1167,6 +1271,9 @@ func (h handlersHandler) unregister(ctx *dispatchCtx) outcome {
 		return bad
 	}
 	abs := func(rel string) string { return "/" + p.localPeer + "/" + rel }
+	if !p.ownPutAll(ctx, []string{abs("system/capability/grants/" + pattern), abs(pattern), abs("system/handler/" + pattern)}) {
+		return errOutcome(403, "permission_denied", "unregister: outside the handlers handler's own grant")
+	}
 	// D6 (2026-10-11): the unregister guard on the grow-only subtrees is removed with the
 	// reservation; unregister is authorized by the capability check alone, like register.
 	// Rev 5 (§6.2/§6.13(a)): unregister unbinds the manifest, the interface and the

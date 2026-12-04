@@ -212,13 +212,13 @@ let r_u ~check =
       | "request" -> Model.make ~typ:"system/capability/request" (Cbor.Map [ (Cbor.Text "grants", mint_grants peers) ])
       | _ ->
           Model.make ~typ:"system/capability/delegate-request"
-            (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes caller_cap.Model.hash); (Cbor.Text "grants", mint_grants peers) ])
+            (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes (held_parent p caller_cap).Model.hash); (Cbor.Text "grants", mint_grants peers) ])
     in
     let exec =
       Wire.make_execute ~request_id:"ru" ~uri:"system/capability" ~operation:op ~params
         ~author:p.Peer.identity.Identity.identity_hash ()
     in
-    let o = Peer.capability_handler p exec ~caller_cap:(Some caller_cap) in
+    let o = Peer.capability_handler p ~included:(inc [ held_parent p caller_cap ]) exec ~caller_cap:(Some caller_cap) in
     (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
   in
   List.iter
@@ -386,13 +386,13 @@ let r_recon ~check =
       | "request" -> Model.make ~typ:"system/capability/request" (Cbor.Map [ (Cbor.Text "grants", grants) ])
       | _ ->
           Model.make ~typ:"system/capability/delegate-request"
-            (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes caller_cap.Model.hash); (Cbor.Text "grants", grants) ])
+            (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes (held_parent p caller_cap).Model.hash); (Cbor.Text "grants", grants) ])
     in
     let exec =
       Wire.make_execute ~request_id:"r3" ~uri:"system/capability" ~operation:op ~params
         ~author:p.Peer.identity.Identity.identity_hash ()
     in
-    let o = Peer.capability_handler p exec ~caller_cap:(Some caller_cap) in
+    let o = Peer.capability_handler p ~included:(inc [ held_parent p caller_cap ]) exec ~caller_cap:(Some caller_cap) in
     (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
   in
   List.iter
@@ -754,13 +754,13 @@ let r_ca ~check =
       if op = "request" then Model.make ~typ:"system/capability/request" (Cbor.Map [ (Cbor.Text "grants", grants) ])
       else
         Model.make ~typ:"system/capability/delegate-request"
-          (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes caller_cap.Model.hash); (Cbor.Text "grants", grants) ])
+          (Cbor.Map [ (Cbor.Text "parent", Cbor.Bytes (held_parent p caller_cap).Model.hash); (Cbor.Text "grants", grants) ])
     in
     let exec =
       Wire.make_execute ~request_id:"ca" ~uri:"system/capability" ~operation:op ~params
         ~author:p.Peer.identity.Identity.identity_hash ()
     in
-    let o = Peer.capability_handler p exec ~caller_cap:(Some caller_cap) in
+    let o = Peer.capability_handler p ~included:(inc [ held_parent p caller_cap ]) exec ~caller_cap:(Some caller_cap) in
     if o.Peer.status = 200 then true
     else (
       (* a refusal must be THIS refusal, not some other one. AMENDED by P-2

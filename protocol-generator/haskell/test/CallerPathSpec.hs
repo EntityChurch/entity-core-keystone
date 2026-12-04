@@ -9,7 +9,8 @@
 -- 0.8.3.x rule: these tests are the gate. Each names the PLANT that turns it red.
 -- Every row is driven through the peer's real 'dispatch'. The serve bound is
 -- narrowed by binding a @max_scope@ onto the tree's own handler entity — the tree
--- ships with the default self-grant, which covers every local path.
+-- ships declaring a @max_scope@ over every local path (revision 14 S-15: its own
+-- grant is empty; there is no default self-grant).
 module CallerPathSpec (spec) where
 
 import Data.List (sort)

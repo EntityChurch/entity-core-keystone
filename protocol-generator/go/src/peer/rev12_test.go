@@ -7,7 +7,8 @@ package peer
 //       no peer_revoked, no any_key_revoked, no retention, no session ended on a key's
 //       revocation. A `tree:put` under system/peer/… is an ordinary authorized write.
 //       A multi-granter root's count is the constituent signatures that verify (§5.5 M4).
-//   X2  `revoked_by` on the system/capability/revocation marker (expires_at is kept).
+//   X2  `revoked_by` on the system/capability/revocation marker (expires_at was kept by
+//       revision 12 and withdrawn by revision 13).
 //   X3  the multi-granter `audience`: landed §5.5 M6 stands — the root is accepted at a
 //       peer listed in `signers` whose signature is among the verified ones.
 //
@@ -17,8 +18,8 @@ package peer
 //       scope_exceeds_authority (S-15's code for a mint).
 //   C3  a handshake mint under an entry with ttl_ms 0 is an empty interval: the token
 //       is 403 capability_expired (S-8).
-//   C4  delegate: a parent that does not resolve at mint gives no parent expiry term,
-//       and that is NOT a fail-open — the chain is verified at every use.
+//   C4  (deleted 2026-10-12: revision 14 / landed §6.2 — delegate refuses a parent it
+//       cannot resolve; see rev14_test.go.)
 //
 // The rule that governs every row: a token grants what it grants; nothing is decided by
 // who a party is. Every X row was run RED against the rev-11 fix-up tree (go f5a9db38)
@@ -255,36 +256,7 @@ func TestRev12HandshakeTTLZeroTokenIsExpired(t *testing.T) {
 
 // ── C4 · delegate with a parent that does not resolve ───────────────────────
 
-// The lead: parentExpiry drops the parent term when the parent does not resolve at mint.
-// It is not a fail-open: verify_capability_chain resolves every link at every use, so
-// the child is refused while its parent is missing and is bounded by the parent (and
-// S-8's every-link validity) once it is present.
-func TestRev12DelegateUnresolvedParentIsNoFailOpen(t *testing.T) {
-	f := newRG(t)
-	p := f.p
-	L := p.identity
-	noPolicyCeiling(p)
-	now := nowMillis()
-	parent := r56Token(t, L, L, L.PeerID(), nil, s7Grant(L.PeerID()), cbor.Entry("expires_at", cbor.Uint(now-120_000)))
-	caller := r56Token(t, L, L, L.PeerID(), nil, s7Grant(L.PeerID()))
-	params := mustEntity("system/capability/delegate-request", cbor.NewMap(
-		cbor.Entry("parent", cbor.Bytes(parent.Hash)), cbor.Entry("grants", valList(s7Grant(L.PeerID())))))
-	exec := MakeExecute("r12", "system/capability", "delegate", params, withAuthor(L.IdentityHash()))
-	o := capabilityHandler{p}.handleOp("delegate", &dispatchCtx{exec: exec, callerCap: caller, hasCap: true, included: make(Included)})
-	child, ok := r11Token(o)
-	if o.status != 200 || !ok {
-		t.Fatalf("antecedent: delegate mints: %d %q", o.status, ocCode(o))
-	}
-	if _, ok := child.Uint("expires_at"); ok {
-		t.Fatal("antecedent: the unresolved parent contributed an expiry term")
-	}
-	inc := make(Included)
-	for _, e := range o.included {
-		inc.Add(e)
-	}
-	inc.Add(L.PeerEntity())
-	r4Expect(t, r56Get(p, L, child.Hash, inc), 403, "capability_denied", "the child, its parent unresolvable at use")
-	inc.Add(parent)
-	inc.Add(L.SignEntity(parent))
-	r4Expect(t, r56Get(p, L, child.Hash, inc), 403, "capability_expired", "the child, its expired parent carried")
-}
+// (TestRev12DelegateUnresolvedParentIsNoFailOpen DELETED 2026-10-12: landed §6.2
+// `delegate` resolves the parent and checks parent.grantee == caller, so a parent that
+// does not resolve is refused 403 capability_denied at mint; parentExpiry is deleted.
+// See TestRev14DelegateHoldsTheParentAndIsBoundedByIt.)

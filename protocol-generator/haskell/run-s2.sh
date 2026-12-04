@@ -189,7 +189,19 @@ run() {
 #         root fixture drops the audience (MultiSigSpec, PD2Spec, PeerIdOfSpec,
 #         RevocationRev4Spec); TypeRegistrySpec's multi-granter back on the corpus,
 #         the revocation marker's render pinned ahead of it.
-FLOOR="${HS_TEST_FLOOR:-645}"
+#   672 = 2026-10-12, proposal revisions 13 + 14 (the authority items: X1 X2 X3
+#         deleted, B1-B9 built), net +27. A removal deletes its tests: Rev56Spec (4)'s
+#         three marker-expires_at rows (X1) and ServeBoundSpec's two default-self-
+#         grant rows (X3) DELETED; ADDED Rev14Spec 31 (X1 1, B1 5, B2 3, B3 3, B4 7,
+#         B5 2, B7 2, B8 2, B9 4, confirms 2) and ServeBoundSpec 1 (the tree's empty
+#         grant + declared max_scope). Re-pointed, not added: Rev56Spec's two
+#         absent-under-finite rows 200 -> 403 capability_denied (X2) and two expiry
+#         fixtures (leaf bounded too); RevocationEveryLinkSpec's marker (no
+#         expires_at); RevocationRev4Spec (8) unregister of a marker 200 -> 403
+#         capability_denied (B1: the handlers handler's own grant); ServeBoundSpec's
+#         no-grant row onto a registered handler; TypeRegistrySpec's ahead-of-corpus
+#         entry revocation -> policy-entry.
+FLOOR="${HS_TEST_FLOOR:-672}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

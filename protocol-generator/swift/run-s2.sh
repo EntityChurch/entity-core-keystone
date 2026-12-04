@@ -28,6 +28,25 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 346 -> 347 (2026-10-12, capability_not_in_included regression): the presented
+# capability is read from `included` only (landed 5.8, rev 14 S-10). StoreHeldCapabilityTests:
+# testStoreHeldNarrowCapReadsInScope (asserted the store route ACCEPTED) is flipped in place to
+# testStoreHeldCapNotInIncludedIsRefusedInScope (403); +1 testPersistedAuthorityIsNotAPresentedCapability.
+# Both red first (404 — authorized, reached the handler) against the rev-14 HEAD.
+# RAISED 336 -> 346 (2026-10-12, the rev-14 M1 round: core proposal revisions 13 and 14 —
+# S-15 returns, the default self-grant is deleted, landed 5.6's nil-vs-finite rule stands).
+# -6 DELETED with the code they tested: Rev56Tests 2 (testMarkerExpiresAtIsEarliestOnTheChain,
+# testS8NilChildExpiryUnderFiniteParentIsAccepted), Rev11Tests 1
+# (testB4MarkerPermanentWhenTheChainDoesNotResolve), ServeBoundTests 3
+# (testBootstrapTreeTakesTheDefaultSelfGrant, testDefaultSelfGrantShape,
+# testRegisterWithNoScopeTakesTheDefault). +16: Rev14Tests 15 (X2, X3, B1 x2, B2, B3, B4 x3, B5,
+# B6, B7, B8, B9, the raw-write confirm) and TypeRegistryTests +1 (policy-entry's rev-14 render).
+# Red first against HEAD 9a04c6a6: 17 tests red (13 Rev14, Rev12 X2 changed in place, 3
+# TypeRegistry); B8 and the raw-write confirm green from the start (confirmations). Changed in
+# place: Rev12 X2 (the marker is the landed shape), TypeRegistry's revocation row (the corpus
+# vector), Rev11 D6's unregister row (403: the handlers handler's declared scope does not reach
+# a marker), ServeBound's no-own-grant row (system/type: the tree now declares max_scope),
+# CallerPath's bound fixture (the tree's max_scope).
 # LOWERED 339 -> 336 (2026-10-11, the rev-12 M1 round: proposal revision 12 withdraws S-9,
 # `revoked_by` and the multi-granter `audience`). -12 DELETED with the code they tested:
 # Rev56Tests 8 (testS9RevocationNotSignedByTheKeyIsIgnored, testS9DurableAuthorityBindsTheRevocation,
@@ -185,7 +204,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-336}"
+FLOOR="${SWIFT_TEST_FLOOR:-347}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

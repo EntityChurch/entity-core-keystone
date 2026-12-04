@@ -1,6 +1,6 @@
 // ServeBoundTests.swift — R-c of SWEEP-RECIPE-0.8.2.31-to-0.8.3.13: the serve bound
-// (§6.3 `serve_bound`, 0.8.3.2) and the default self-grant it falls back to (§6.8,
-// normative since 0.8.2.3).
+// (§6.3 `serve_bound`, 0.8.3.2). (Its default-self-grant rows are deleted with the default,
+// rev-14 M1 round: revision 14 S-15.)
 //
 // No oracle check sees any of this — the pinned and candidate oracles implement no
 // 0.8.3.x rule — so these tests are the gate. Each names the PLANT that turns it red;
@@ -42,37 +42,13 @@ final class ServeBoundTests: XCTestCase {
         try await peer.registerHandler(pattern: pattern, request: .textMap(req))
     }
 
-    // PLANT: `Peer.ownGrants(for:)` returns `[]` again for the non-outbound handlers.
-    func testBootstrapTreeTakesTheDefaultSelfGrant() async throws {
-        let peer = try await Peer(seed: seed)
-        let got = try await ownGrants(peer, "system/tree")
-        XCTAssertEqual(try enc(got), try enc(.array(Capability.defaultSelfGrant)),
-                       "system/tree's own grant is not §6.8's default self-grant — it is the serve bound of a handler with no max_scope")
-    }
+    // (testBootstrapTreeTakesTheDefaultSelfGrant, testDefaultSelfGrantShape and
+    // testRegisterWithNoScopeTakesTheDefault: DELETED in the rev-14 M1 round with §6.8's
+    // default self-grant — revision 14 S-15: `grant_scope = requested_scope or internal_scope
+    // or []`. Rev14Tests.testX3NoDeclaredScopeIsAnEmptyGrant asserts the empty grant, and
+    // testB1BuiltinsDeclareTheirScope the built-ins' declarations.)
 
-    // The default is PINNED, so its shape is too: peers OMITTED (local only), never "*".
-    // PLANT: add `("peers", ...["*"])` to `Capability.defaultSelfGrant`.
-    func testDefaultSelfGrantShape() throws {
-        let entries = Capability.defaultSelfGrant
-        XCTAssertEqual(entries.count, 1)
-        let g = try XCTUnwrap(entries.first)
-        XCTAssertNil(g.mapValue("peers"), "default self-grant names `peers`; §6.8 pins it OMITTED")
-        let e = Capability.GrantEntry.from(g)
-        XCTAssertEqual(e.handlers.include, ["*"])
-        XCTAssertEqual(e.operations.include, ["*"])
-        XCTAssertEqual(e.resources.include, ["/*/*"])
-    }
-
-    // PLANT: initialise register's grant scope to `[]` instead of the default.
-    func testRegisterWithNoScopeTakesTheDefault() async throws {
-        let peer = try await Peer(seed: seed)
-        try await register(peer, "app/rc-default")
-        let got = try await ownGrants(peer, "app/rc-default")
-        XCTAssertEqual(try enc(got), try enc(.array(Capability.defaultSelfGrant)),
-                       "a handler declaring neither requested_scope nor internal_scope did not get the default")
-    }
-
-    // Antecedent of the test above: an EXPLICIT empty scope is kept ("MAY be empty").
+    // An EXPLICIT empty scope is kept ("MAY be empty").
     // PLANT: treat an empty internal_scope as absent.
     func testRegisterWithExplicitEmptyScopeKeepsIt() async throws {
         let peer = try await Peer(seed: seed)
@@ -123,7 +99,9 @@ final class ServeBoundTests: XCTestCase {
     // PLANT: return the default self-grant (or any wildcard) when the grant is nil.
     func testServeBoundWithNoOwnGrantIsNoBound() async throws {
         let peer = try await Peer(seed: seed)
-        let b = await peer.serveBound(pattern: "system/tree", handlerGrant: nil)
+        // `system/type`, not `system/tree`: since the rev-14 M1 round (B1) the tree DECLARES
+        // its reach (`max_scope`), so it has a bound with or without an own grant.
+        let b = await peer.serveBound(pattern: "system/type", handlerGrant: nil)
         XCTAssertNil(b, "serveBound answered a bound for a handler with no own grant")
     }
 

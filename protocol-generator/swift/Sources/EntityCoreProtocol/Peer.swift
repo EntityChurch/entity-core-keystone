@@ -158,8 +158,15 @@ public actor Peer {
     /// pointer). The five §6.2 writes (types are published separately at bootstrap).
     private func installHandler(pattern: String, name: String, operations: [String] = []) async throws {
         let p = identity.peerID
-        // 1. manifest at the pattern path — type system/handler (dispatch target).
-        let manifest = try Model.make(type: "system/handler", fields: [("interface", .text("system/handler/" + pattern))])
+        // 1. manifest at the pattern path — type system/handler (dispatch target). It carries
+        // the built-in's DECLARATION (rev-14 M1 round, B1): `internal_scope` when the handler
+        // does anything on its own behalf, `max_scope` when it serves callers beyond that.
+        // Absent stays absent: a built-in that declares nothing is the pure handler.
+        var fields: [(String, CBORValue)] = [("interface", .text("system/handler/" + pattern))]
+        let own = Peer.ownGrants(for: pattern)
+        if !own.isEmpty { fields.append(("internal_scope", .array(own))) }
+        if let reach = Peer.builtinMaxScope(for: pattern) { fields.append(("max_scope", .array(reach))) }
+        let manifest = try Model.make(type: "system/handler", fields: fields)
         await store.bind(path: "/" + p + "/" + pattern, manifest.entity)
         // 5. interface entity at system/handler/{pattern} (discovery index). The
         // `operations` map is the §6.2 operation set: key = op name, value = an
@@ -171,39 +178,78 @@ public actor Peer {
             ("operations", .map(opPairs)),
         ])
         await store.bind(path: "/" + p + "/system/handler/" + pattern, iface.entity)
-        // 3. handler grant (self-issued: granter = grantee = local identity).
-        //
-        // §6.8: the grant MUST exist at `system/capability/grants/{pattern}` and a
-        // handler with no valid grant does not run — so this bind is the ceiling row 1
-        // intersects against, not bookkeeping. A handler declaring no scope takes
-        // §6.8's DEFAULT SELF-GRANT (0.8.2.3; this bound `[]` until 2026-10-01), and
-        // `dispatch-outbound` gets a NARROW one: with a
-        // wide grant, consulting it and skipping it give the same answer on every
-        // input, so the confused-deputy discriminator cannot fire and a bypass reads as
-        // conformant (GUIDE-CONFORMANCE §7a.1 makes the narrowness a scaffold-contract
-        // requirement).
-        let grant = try selfGrant(grants: Peer.ownGrants(for: pattern))
+        // 3. handler grant (self-issued: granter = grantee = local identity), exactly the
+        // declared scope (§6.8: the grant MUST exist at `system/capability/grants/{pattern}`
+        // and a handler with no valid grant does not run; an EMPTY grant is valid).
+        // BEFORE (rev-12 tree): every built-in but dispatch-outbound took 0.8.2.3's default
+        // self-grant `{*, *, /*/*}` — revision 14 S-15 deletes it.
+        let grant = try selfGrant(grants: own)
         await store.bind(path: "/" + p + "/system/capability/grants/" + pattern, grant.entity)
         // 4. grant-signature at system/signature/{grant_hash} (§3.5 / §6.2 convergence).
         let sig = try identity.signatureEntity(target: grant.hash)
         await store.bind(path: "/" + p + "/system/signature/" + Hex.encode(grant.hash), sig.entity)
     }
 
-    /// A handler's OWN grant (§6.8) — the authority it spends when it dispatches
-    /// onward, as distinct from any capability a caller presents. Narrow for
-    /// `dispatch-outbound`; every other bootstrap handler declares no scope and so takes
-    /// §6.8's pinned DEFAULT SELF-GRANT (0.8.2.3), never `[]` — see
-    /// `Capability.defaultSelfGrant`. With no `max_scope` declared, this grant is also
-    /// the handler's serve bound (row 1's ceiling, 0.8.3.2), and `[]` there refused
-    /// every row-1 access. No `max_scope` is declared for the tree: with the default
-    /// grant its bound is `/*/*`, and EXTENSION-TREE §8.5 notes a wildcard own grant
-    /// "pays no practical cost for the second check".
+    /// A built-in's OWN grant (§6.8) — its declared `internal_scope`, the authority it spends
+    /// on its own behalf (row 2), and nothing else (rev-14 M1 round, B1; revision 14 S-15: "every
+    /// handler, the peer's built-ins included, receives exactly the scope it declares").
+    ///
+    /// Every write a built-in makes reaches the tree as a `system/tree:put` under this grant
+    /// (`ownGrantPermits`), so each declaration is exactly the paths its operations write:
+    ///
+    /// * `system/capability` — `configure` writes `system/capability/policy/{peer_pattern}`,
+    ///   `revoke` writes `system/capability/revocations/{hex}` (landed §6.2 *Self-namespace
+    ///   authorization*). `request` and `delegate` write nothing.
+    /// * `system/handler` — `register` / `unregister` write the handler entity at `{pattern}`
+    ///   (any pattern outside `system/`, which register refuses), `system/handler/{pattern}`,
+    ///   `system/capability/grants/{pattern}` and `system/signature/{hex(grant)}` (landed §6.2
+    ///   *Handlers handler — write authorization*). This peer installs no `system/type/…`
+    ///   at register, so it declares none.
+    /// * `system/validate/dispatch-outbound` — the narrow scaffold grant its one sub-dispatch
+    ///   spends (GUIDE-CONFORMANCE §7a.1).
+    /// * everything else declares NONE — `system/tree` serves callers only (its reach is
+    ///   `max_scope`), `system/type` and `system/validate/echo` are pure, and
+    ///   `system/protocol/connect` writes nothing (rev 9 F3).
+    ///
+    /// Reads are not gated by the own grant on this peer (a built-in reads the store
+    /// directly), so no `get` is declared — see the round's report.
     static func ownGrants(for pattern: String) -> [CBORValue] {
-        guard pattern == "system/validate/dispatch-outbound" else { return Capability.defaultSelfGrant }
+        func scope(_ v: [String], exclude: [String] = []) -> CBORValue {
+            var r: [(String, CBORValue)] = [("include", .array(v.map { .text($0) }))]
+            if !exclude.isEmpty { r.append(("exclude", .array(exclude.map { .text($0) }))) }
+            return .textMap(r)
+        }
+        func put(_ resources: CBORValue) -> CBORValue {
+            .textMap([("handlers", scope(["system/tree"])), ("operations", scope(["put"])),
+                      ("resources", resources)])
+        }
+        switch pattern {
+        case "system/capability":
+            return [put(scope(["system/capability/policy/*", "system/capability/revocations/*"]))]
+        case "system/handler":
+            return [put(scope(["*"], exclude: ["system/*"])),
+                    put(scope(["system/handler/*", "system/capability/grants/*", "system/signature/*"]))]
+        case "system/validate/dispatch-outbound":
+            return [.textMap([
+                ("handlers", .textMap([("include", .array([.text("system/validate/echo")]))])),
+                ("operations", .textMap([("include", .array([.text("echo")]))])),
+                ("resources", .textMap([("include", .array([.text("system/handler/system/validate/echo")]))])),
+            ])]
+        default:
+            return []
+        }
+    }
+
+    /// A built-in's declared REACH (§6.3 `max_scope`): how far a caller may direct it, which
+    /// confers nothing. Only `system/tree` serves caller-directed paths, and it serves the
+    /// whole local store (every namespace held here, follow-mirrors included); the caller's
+    /// capability is the principal of every such access (§6.8 row 1).
+    static func builtinMaxScope(for pattern: String) -> [CBORValue]? {
+        guard pattern == "system/tree" else { return nil }
         return [.textMap([
-            ("handlers", .textMap([("include", .array([.text("system/validate/echo")]))])),
-            ("operations", .textMap([("include", .array([.text("echo")]))])),
-            ("resources", .textMap([("include", .array([.text("system/handler/system/validate/echo")]))])),
+            ("handlers", .textMap([("include", .array([.text("system/tree")]))])),
+            ("operations", .textMap([("include", .array([.text("get"), .text("put")]))])),
+            ("resources", .textMap([("include", .array([.text("/*/*")]))])),
         ])]
     }
 
@@ -423,18 +469,14 @@ public actor Peer {
         // check_permission (§5.2) — handler + operation + peer + resource. The
         // handler pattern is the relative form ("system/tree") used in grants.
         //
-        // THE CAPABILITY CHECKED HERE IS THE ONE verifyRequest RESOLVED, BY EITHER ROUTE.
-        // verifyRequest takes the presented capability from `included` or, failing that,
-        // from the store. This line used to read `included` only and run the check
-        // `if let cap`, so a store-resolved capability passed the chain walk, SKIPPED
-        // check_permission, and reached the handler as `callerCapability == nil` — which
-        // `pathPermitted` reads as the peer-root row. Driven 2026-10-01: a `public/*`
-        // read capability, presented by hash with its signature, read `private/secret`
-        // (200). StoreHeldCapabilityTests is the gate; fail closed if nothing resolves.
+        // THE CAPABILITY CHECKED HERE IS THE ONE verifyRequest RESOLVED — from `included`,
+        // the only route (§5.8 / S-10; the store route was removed 2026-10-12). History: on
+        // 2026-10-01 this line read `included` and ran the check `if let cap`, while
+        // verifyRequest also accepted a store-held token, so that token SKIPPED
+        // check_permission (a `public/*` capability read `private/secret`, 200). Fail closed
+        // if nothing resolves. StoreHeldCapabilityTests is the gate.
         let capHash = root.data.bytesAt("capability") ?? []
-        var resolvedCap = env.included(capHash)
-        if resolvedCap == nil, !capHash.isEmpty { resolvedCap = await store.getByHash(capHash) }
-        guard let cap = resolvedCap else {
+        guard let cap = env.included(capHash) else {
             return (try? errorResponse(requestID: reqID, status: 403, code: "capability_denied")) ?? fallbackError()
         }
         let caller: Entity? = cap
@@ -483,8 +525,16 @@ public actor Peer {
         // `permission_denied`, never 501. This peer did no validation at all until
         // 2026-10-01; the grant's signature was already bound by `installHandler` and
         // `registerHandler`, so landing it refused nothing that was valid.
-        guard let ownGrant = await validateOwnGrant(pattern: handlerPatternRel) else {
+        let ownGrant: Entity
+        switch await checkOwnGrant(pattern: handlerPatternRel) {
+        case .valid(let g): ownGrant = g
+        case .invalid:
             return (try? errorResponse(requestID: reqID, status: 403, code: "permission_denied")) ?? fallbackError()
+        case .refused(let code):
+            // S-15 rule 3: a grant minted at a caller's request is read with its `parent`
+            // link's validity and revocation (S-8 / S-7) — 403 capability_expired /
+            // capability_not_yet_valid / capability_revoked (K-38).
+            return (try? errorResponse(requestID: reqID, status: 403, code: code)) ?? fallbackError()
         }
 
         // §6.3 serve_bound (0.8.3.2), carried in the context beside the caller's
@@ -509,23 +559,77 @@ public actor Peer {
     /// validity (CAP-6a representability first, then `not_before` / `expires_at`).
     /// "A grant that fails any check is treated identically to a missing grant" — `nil`.
     func validateOwnGrant(pattern: String) async -> Entity? {
+        if case .valid(let g) = await checkOwnGrant(pattern: pattern) { return g }
+        return nil
+    }
+
+    /// The outcome of reading a handler's own grant at dispatch.
+    enum OwnGrantCheck {
+        case valid(Entity)
+        /// §6.8's "treated identically to a missing grant" — 403 permission_denied.
+        case invalid
+        /// S-15 rule 3 on a grant that carries `parent` — the S-8 / S-7 code.
+        case refused(String)
+    }
+
+    /// §6.8's checks (above), then — for a grant minted at a CALLER's request, the one that
+    /// carries `parent` (revision 14 S-15 rule 3) — "checks that link's validity and
+    /// revocation (S-7, S-8)": S-8's predicate over the grant and its parent link (403
+    /// `capability_expired` / `capability_not_yet_valid`), then S-7's `is_revoked` over the
+    /// grant, which walks `parent` through DURABLE state (B5 persisted it) and reads an
+    /// unresolvable link as revoked (403 `capability_revoked`). NO §5.5 chain linkage is run
+    /// across `parent`: the grant's granter is this peer and the parent's grantee is the
+    /// registrant, so linkage would always fail (rule 3 names validity and revocation only).
+    /// A grant with no `parent` — the peer's own — is judged by §6.8 alone, as landed:
+    /// its own time fields failing is `permission_denied`.
+    func checkOwnGrant(pattern: String) async -> OwnGrantCheck {
         let local = identity.identityHash
         guard let g = await store.getAt(path: Capability.grantPath(localPeerID: localPeerID, pattern: pattern)),
-              g.type == "system/capability/token", let gh = g.contentHash else { return nil }
-        guard let granter = g.data.bytesAt("granter"), granter.elementsEqual(local) else { return nil }
+              g.type == "system/capability/token", let gh = g.contentHash else { return .invalid }
+        guard let granter = g.data.bytesAt("granter"), granter.elementsEqual(local) else { return .invalid }
         guard let sig = await store.getAt(path: "/" + localPeerID + "/system/signature/" + Hex.encode(gh)),
-              sig.type == "system/signature" else { return nil }
+              sig.type == "system/signature" else { return .invalid }
         // The binding must NAME this grant: a genuine local signature over some OTHER
         // entity, bound at this grant's path, verifies cryptographically and proves
         // nothing about the grant.
-        guard let target = sig.data.bytesAt("target"), target.elementsEqual(gh) else { return nil }
-        guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(local) else { return nil }
-        guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return nil }
-        guard Capability.temporalFieldsRepresentable(g) else { return nil }
+        guard let target = sig.data.bytesAt("target"), target.elementsEqual(gh) else { return .invalid }
+        guard let signer = sig.data.bytesAt("signer"), signer.elementsEqual(local) else { return .invalid }
+        guard Capability.verifySignature(sig, by: identity.peerEntity.entity) else { return .invalid }
+        guard Capability.temporalFieldsRepresentable(g) else { return .invalid }
         let now = nowMillis()
-        if let nb = g.data.uintAt("not_before"), now < nb { return nil }
-        if let ea = g.data.uintAt("expires_at"), ea < now { return nil }
-        return g
+        if let parentHash = g.data.bytesAt("parent") {
+            // The grant's END is its own `expires_at` (= the parent's); its START is not its
+            // `created_at`, which is the registration instant and may lie after an `expires_at`
+            // a caller's token reached only within the skew S. The parent link carries the
+            // interval (S-8 over the parent, below). ⚠ The text does not say which start a
+            // minted grant's interval takes; reading `created_at` made such a grant an empty
+            // interval — expired at birth — which no sentence asks for.
+            if let code = Capability.validity(start: g.data.uintAt("not_before"), end: g.data.uintAt("expires_at"),
+                                              f: now).code { return .refused(code) }
+            guard let parent = await store.getByHash(parentHash) else { return .refused("capability_revoked") }
+            if let code = Capability.linkValidity(parent, now: now).code { return .refused(code) }
+            if await isRevoked(cap: g, capHash: gh, snapshot: [:]) { return .refused("capability_revoked") }
+            return .valid(g)
+        }
+        if let nb = g.data.uintAt("not_before"), now < nb { return .invalid }
+        if let ea = g.data.uintAt("expires_at"), ea < now { return .invalid }
+        return .valid(g)
+    }
+
+    /// Row 2 (§6.8) for a built-in's OWN write: `system/tree:put` on `path` (canonical) under
+    /// the executing handler's own grant (rev-14 M1 round, B1) — the grant dispatch validated,
+    /// or, for an internal context that never passed dispatch, the stored grant validated
+    /// here. A valid grant that does not cover the write is 403 `capability_denied` (landed
+    /// §3.3: a coverage check ran); no valid grant fails closed.
+    func ownGrantPermits(_ ctx: HandlerContext, paths: [String]) async -> Bool {
+        var grant = ctx.handlerGrant
+        if grant == nil { grant = await validateOwnGrant(pattern: ctx.pattern) }
+        guard let g = grant else { return false }
+        let gs = Capability.authorityGrants(g)
+        return paths.allSatisfy {
+            Capability.checkPathPermission(operation: "put", path: $0, handlerPattern: "system/tree",
+                                           grants: gs, localPeerID: localPeerID)
+        }
     }
 
     /// §6.3 `serve_bound` for the handler at `pattern`, given its own grant.
@@ -609,9 +713,15 @@ public actor Peer {
         // 3. capability (authorization-class). `revoke` takes this path like every other
         // operation (landed §6.2: no carve-out) — the case-(b) predicate is deleted (D2).
         guard let capHash = execute.data.bytesAt("capability") else { return .authzDeny(code: "capability_denied") }
-        let capOpt: Entity?
-        if let inc = env.included(capHash) { capOpt = inc } else { capOpt = await store.getByHash(capHash) }
-        guard let cap = capOpt else { return .authzDeny(code: "capability_denied") }
+        // The presented capability comes from `included` ONLY (landed §5.8: "the **entire
+        // chain** MUST be in the envelope's `included` map"; rev 14 S-10: resolved through
+        // the request's view, and a failed resolution is a refusal). BEFORE (until
+        // 2026-10-12): `?? store.getByHash(capHash)`. Latent while nothing persisted a
+        // presented token; rev 14's B5 `persistAuthority` (register/configure) stores it,
+        // and the census's security.capability_not_in_included then answered 200.
+        // Durable-state resolution stays only where B4 reads it: a handler grant's or a
+        // policy entry's `parent` (`checkOwnGrant`). StoreHeldCapabilityTests gates this.
+        guard let cap = env.included(capHash) else { return .authzDeny(code: "capability_denied") }
         // B5 (post-0.8.3.25 rev 8, kept by revision 11): the LEAF link's `grantee` is
         // compared with the request's `author` BY HASH, BEFORE ANY RESOLUTION. A
         // well-formed grantee that is not the author is 403 capability_denied and nothing
