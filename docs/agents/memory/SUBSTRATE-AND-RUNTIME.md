@@ -683,3 +683,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   `TestP4HoldsNothingPastTheCarryingMessage`; haskell `test/Draft5P4Spec.hs`; ocaml `test/m1_d5.ml`; swift
   `HoldAndDrainTests.swift`; lean `Selftest.lean` `d5Cases`), and go's oracle P4-c for the count. **The hold and the
   drain have no wire row that sees them** (CONTROLS-AND-PLANTS, *a row that reaches a defect*).
+  **DRAFT 6 (2026-12-02) moved two more, again at several seats.** *(f) is met at the DECISION, not at the drain or at
+  establishment:* go-gen, ocaml and lean stopped (f) when the drain began or establishment was recorded, so an answer
+  decided inside (f) and still being written when (f) expired was cut with no byte (the `401` + `CLOSE` lost, or a
+  `200`). Fix shape at all three: one atomic *decided* state the timer and the decision race for, set before the answer
+  is written. *`CLOSE`-first means written before the drain reads:* haskell left it to a forked thread and lost it to a
+  queued initiator `CLOSE` (CONTROLS-AND-PLANTS). Also: haskell released (e)'s ticket at the decision, so a draining
+  refused session escaped (e); go-gen's drain still skipped frames by declared length. **Enforcement point:** each M1
+  peer's DRAFT 6 tests (go-gen `p4_draft6_test.go`; haskell `test/Draft6Spec.hs`; lean `Selftest.lean` `d6Cases`; ocaml
+  `test/m1_d6.ml`; swift `Draft6Tests.swift`), each red before or under a named plant; none of it has a wire row.

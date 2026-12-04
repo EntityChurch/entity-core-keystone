@@ -44,9 +44,9 @@ the §9.5 54-type registry, and the CORE-TREE get/put/CAS/delete surface.
   replay the known-answer corpus from the responder's side. The seeded constructor exists
   only in the test build (`-tags ecseeds`); `run-s2.sh` checks the peer binary has none of it.
   Declared bounds (§4.10 (e)–(h)): 256 unauthenticated sessions (the oldest is dropped),
-  10 s to a verified `authenticate`, 64 KiB before establishment, 1,000 handshakes/s
-  (`connect:renew` included, 429 `rate_limited` past it); drain deadline 30 s; `skew_ms`
-  30,000.
+  10 s to the decision on the first `authenticate`, 64 KiB before establishment, 1,000
+  handshakes/s (`connect:renew` included, 429 `rate_limited` past it); drain deadline 30 s
+  (it also bounds a refused `authenticate`'s drain); `skew_ms` 30,000.
 
 - **Codec:** hand-rolled canonical CBOR (`internal/cbor`) — shortest-float minimization
   (f16 ⊂ f32 ⊂ f64, narrowest bit-exact round-trip), length-then-lex map-key sort on

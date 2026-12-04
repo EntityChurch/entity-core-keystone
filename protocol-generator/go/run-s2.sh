@@ -285,7 +285,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 #        first authenticate answered, a pin) and + TestP4HoldsNothingPastTheCarryingMessage
 #        (input_through_test.go, K-02b-3, red before). Inverted in place, not added:
 #        TestP4InputThroughCountsToTheDeliveredByte → …CountsToTheMessageEnd.
-FLOOR="${GO_TEST_FLOOR:-431}"
+#  437 = PROPOSAL-POST-0.8.3.42-A DRAFT 6 (2026-12-02): + six in p4_draft6_test.go (the unit's
+#        later bytes given back, the drain's ends (i)/(iii)/(v), (f) met at the decision, P7-a).
+FLOOR="${GO_TEST_FLOOR:-437}"
 
 # GOWORK=off: cmd/ is its own module with a local replace; without this the
 # workspace forces -mod=mod errors. CGO_ENABLED=1: the session's cryptography is the

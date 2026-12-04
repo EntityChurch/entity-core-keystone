@@ -25,7 +25,9 @@ let debug fmt = Printf.ksprintf (fun s -> if debug_on then prerr_endline ("peer:
    bound is reached the OLDEST is dropped (the text's SHOULD). *)
 let max_pre_auth_sessions = ref 256
 
-(* §4.10(f): time from accept to a verified authenticate (RECOMMENDED 10 s). *)
+(* §4.10(f): time from accept to the responder's decision on the session's first
+   authenticate (RECOMMENDED 10 s; -42-A DRAFT 6 wording -- until 2026-12-02 "to a verified
+   authenticate"). *)
 let pre_auth_seconds = ref 10.0
 
 (* §4.10(i) (-41-B G14, DRAFT 10): the DIALER's establishment bound -- from starting a dial
@@ -48,6 +50,10 @@ let refused_drain_ended : (string -> unit) ref = ref (fun _ -> ())
 (* The deadline of a refused authenticate's drain: [drain_seconds], the declared one. A
    test shortens it; nothing in the peer sets it. *)
 let refused_drain_seconds = ref drain_seconds
+
+(* Run at the responder's decision on the session's first authenticate, before its answer
+   is written: a test's seam (a slow answer). Nothing in the peer sets it. *)
+let after_decision : (unit -> unit) ref = ref (fun () -> ())
 
 (* ── §3.3 at the caller (0.8.3.27): a response is accepted only when signed and named ──
 
@@ -507,8 +513,9 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
   else begin
     let ticket = pre_auth_enter fd in
     let authenticated = Atomic.make false in
-    (* §4.10(f): no verified authenticate within the bound -> the transport ends. A refused
-       authenticate's drain moves the deadline to the drain's own ([refused_then_close]). *)
+    (* §4.10(f): no decision on the first authenticate within the bound -> the transport ends.
+       The decision moves the deadline ([decided]): to none once accepted, to the drain's own
+       once refused ([refused_then_close]). *)
     let until = Atomic.make (Unix.gettimeofday () +. !pre_auth_seconds) in
     let _ : Thread.t =
       Thread.create
@@ -547,6 +554,27 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
                authenticate is decided: the watchdog's deadline becomes the drain's, from
                the refusal. BEFORE (until 2026-12-02): the drain read frames under the (g)
                count and ended at it, and (f)'s deadline from accept cut it short. *)
+            (* PROPOSAL-POST-0.8.3.42-A DRAFT 6 K-02c-2 (§4.2: the refused `authenticate` "is
+               answered with §4.7's coded refusal, and the responder then closes as §4.0 closes
+               a session: it sends `CLOSE`, then drains"): held -- the coded refusal, then our
+               CLOSE, then [Session.drain], for every refusal, the receive boundary's
+               ([salvaged_authenticate]) included. The drain still counts toward §4.10(e): the
+               ticket leaves the queue only in [ended], after the drain, so an (e) drop shuts
+               it (K-02c-3 (v)). PLANTS P-D6CF (no CLOSE) and P-D6E (leave (e) at the refusal):
+               test/m1_d6.ml. The declared drain deadline is [drain_seconds], 30 s. *)
+            (* PROPOSAL-POST-0.8.3.42-A DRAFT 6 (§4.10(f): "time from accept to the responder's
+               decision on the session's first `authenticate`"; §4.2: "§4.10(f) was met when the
+               `authenticate` was decided"): the watchdog stops being (f) AT the decision, before
+               the answer is written -- accepted: nothing pre-establishment bounds the session
+               any more; refused: the drain deadline does, from here and again from the drain's
+               start. PLANT P-D6F: drop the [Atomic.set] -> "D6 F4" red at every binding.
+               BEFORE (until 2026-12-02): (f) ran on until the refusal's drain began, or the
+               acceptance was recorded, so an answer slow to be written after the decision was
+               cut by (f) with no byte sent. *)
+            let decided ~accepted =
+              Atomic.set until (if accepted then infinity else Unix.gettimeofday () +. !refused_drain_seconds);
+              !after_decision ()
+            in
             let refused_then_close () =
               Atomic.set until (Unix.gettimeofday () +. !refused_drain_seconds);
               (try Session.send_close s with _ -> ());
@@ -557,6 +585,9 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
             in
             match Session.read_frame s with
             | exception e -> debug "before authenticate: %s" (Printexc.to_string e); ended ()
+            (* PROPOSAL-POST-0.8.3.42-A DRAFT 6 P7-a (§4.2: "a `CLOSE` received before the
+               `authenticate`, ends the session with no byte (§4.0)"): held -- no CLOSE in reply.
+               PLANT P-D6P7 (reply CLOSE): test/m1_d6.ml "D6 P7" red. *)
             | `Close | `Oversize _ -> debug "before authenticate: CLOSE or oversize"; ended ()
             (* §4.10(g) to the end of this frame and no further (P4): what rode behind it
                in the same message is judged after it is decided. Past the bound: no byte. *)
@@ -580,6 +611,7 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
                 | exception e ->
                     debug "before authenticate: frame did not decode: %s" (Printexc.to_string e);
                     if salvaged_authenticate peer payload then begin
+                      decided ~accepted:false;
                       let status, code = Wire.pre_admission_refusal e in
                       let request_id = Option.value ~default:"" (Wire.salvage_request_id payload) in
                       refuse_pre_admission io ~request_id ~status ~code;
@@ -593,6 +625,7 @@ let serve_connection (peer : Peer.t) ?(binding = Session.Ecs) ?(address = "") (f
                     ended ()
                 | env ->
                     let resp = try Peer.dispatch peer conn env with _ -> Peer.internal_error_response env in
+                    decided ~accepted:conn.Peer.established;
                     (match resp with
                      | Some r -> (try respond io ~request:(Model.envelope_name env) r with _ -> ())
                      | None -> ());

@@ -162,6 +162,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   re-run (see the pin commit). **Run any container-measuring harness (census, k-probe,
   channel-interop, cold build) with nothing else on the host, and publish the alone-run figure.**
   Enforcement is procedural; there is no shared lock yet.
+  **Second occurrence (2026-12-02, evening):** a channel-interop pass with other SESSIONS' containers on the host (rust
+  and browser-rust peers, not ours) read **60/75**, all 15 *"server never printed LISTENING"* across four different
+  servers; the same builds alone, `NOBUILD=1`, 75/75. Same shape, different neighbour: a seat cannot stop another
+  session's work (and process killing is blocked fleet-wide), so the procedure is *re-run alone and publish that*, with
+  the shared-host figure disclosed beside it, as the matrix's ¹⁵ now does.
 
 - **A blanket `**/bin/` gitignore rule with a per-peer allowlist silently swallows a new
   peer's entrypoint if nobody adds its exception.** Found 2026-08-17 (W-REGISTER-GUARD

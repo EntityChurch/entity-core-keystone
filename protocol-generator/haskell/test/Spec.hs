@@ -69,6 +69,7 @@ import qualified Fold0838Spec
 import qualified Fold0839Spec
 import qualified PipelinedAuthSpec
 import qualified Draft5P4Spec
+import qualified Draft6Spec
 import qualified TypeRegistrySpec
 
 main :: IO ()
@@ -141,3 +142,4 @@ main = hspec $ do
   Fold0839Spec.spec
   PipelinedAuthSpec.spec
   Draft5P4Spec.spec
+  Draft6Spec.spec

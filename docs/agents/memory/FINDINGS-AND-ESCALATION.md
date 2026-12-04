@@ -824,6 +824,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   Corrected in our `-02-c` §3. The enforcement point above stands and was not applied; **the rule now names the
   case it missed: where no row drives the property, the packet says "source read, unmeasured" in the same sentence
   as the split.**
+  **Third occurrence, a new shape: an omitted seat read as the other half (2026-12-02, K-02c-2).** Our `-02-c` wrote
+  *"go, haskell, ocaml and lean give them back; the other reading counts them"*; swift's builder had not reported, and
+  arch ruled *"swift changes"*. swift had built the give-back all along (a test pins it at exactly 65,536). Corrected
+  in ours `ROUTING-2026-12-02-d-entity-system-architecture-entity-core-go-a-02j-2-draft-6-signed-off-at-five-peers-1028-0f-x5-all-five-sent-close-one-by-a-race-no-row-drives` §3. **Now a gate:** `tools/who-moves-gate.py` (in `make lint`) fails any sent packet whose paragraph,
+  list item or table row names four of the five M1 seats and gives the rest a verdict (*the other*, *the rest*,
+  *the remaining*). Measured over every packet we have sent: it fires once, on this sentence. **What stays prose:** the
+  source-read label above, which no grep can check.
 
 - **A CHECK A READER SKIPS BECAUSE THE WRITER GUARANTEED IT IS A CHECK EVERY READER SILENTLY DEPENDS ON — WHEN A
   FOLD CHANGES WHO WRITES, ASK WHO NEEDS IT LATER, WHO KEEPS IT AND FOR HOW LONG, BEFORE ANY NEW RULE.**

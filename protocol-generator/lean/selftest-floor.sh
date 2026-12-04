@@ -535,7 +535,15 @@
 #         signature- and a bytes-refused authenticate, a valid one pipelined: refusal, close).
 #         RED FIRST: 2495 · 6 fail (tls13's 3 hold rows; the drain row on all three). PLANTED:
 #         H1 the shim's 32 KiB socket reads -> 2 fail; H2 pullMessage ignoring the hold -> 2 fail.
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-2501}"
+#   2523 = 2501 + 22 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6, `d6Cases`): K-02c-1/-2 tls13
+#         count at the tight boundary 4 (antecedent / count 65536 with the later message's
+#         len16 ‖ type given back / preEstablish answers / one byte more is not); K-02c-3 drain
+#         ends 6 (ecs and tls13 protection failure, tls13 and plain unknown type and CLOSE with a
+#         body) + its §4.10(e) slot 3; (f) met at the decision 3; P7-a 6 (a CLOSE after / before
+#         the first frame is read, per binding). RED FIRST: the (f) rows, 3 fail (plant F = the
+#         re-arm after the write). PLANTED: C1 later framing counted -> 2; C2 raw drain to the
+#         transport's end -> 12; C3 (e) slot left before the drain -> 3.
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-2523}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 # Every FAIL line, ANCHORED OR NOT (2026-10-11): stderr's FAIL lines interleave with stdout,

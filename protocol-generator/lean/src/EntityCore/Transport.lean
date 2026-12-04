@@ -387,8 +387,18 @@ rest of the transport message carrying its tail included — are neither counted
 until it is decided; accepted, they are frames on the established session (the bound is
 lifted), refused, they are drained unanswered. BEFORE (until 2026-12-02): (g) was read off
 `bytesIn`, the raw count after the whole transport message carrying the frame's tail, so an
-`authenticate` sharing a message with a large pipelined frame ended the session unanswered. -/
-def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
+`authenticate` sharing a message with a large pipelined frame ended the session unanswered.
+
+`decided` runs AT THE DECISION to refuse, before the refusal is written
+(PROPOSAL-POST-0.8.3.42-A DRAFT 6, §4.10(f), K-02c-3): (f) is now "time from accept to the
+responder's decision on the session's first `authenticate`", so once it is decided (f) has done
+its work and must end nothing — not the answer, not the `CLOSE`, not the drain. The caller
+re-arms its watchdog to the drain deadline there. An accepted one needs nothing: `dispatch`
+sets `conn.established`, which stops the watchdog. BEFORE (until 2026-12-02): the watchdog
+was re-armed only after the refusal had been written, so a (f) expiry between the decision
+and the end of that write shut the transport under it. -/
+def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) (decided : IO Unit := pure ()) :
+    IO PreEnd := do
   match ← EntityCore.Session.readFrame cio.sio (some EntityCore.Peer.maxPreAuthBytes) with
   | .payload payload =>
     if (← cio.sio.bytesInToHere) > EntityCore.Peer.maxPreAuthBytes then return .dropped
@@ -407,6 +417,7 @@ def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
       -- (bytes that do not decode, a root that is not an EXECUTE, another operation) ends
       -- the session with no byte — no `CLOSE` (`.dropped`).
       if EntityCore.Wire.salvageIsAuthenticate payload then
+        decided
         refusePreAdmission cio ((EntityCore.Wire.salvageRequestId payload).getD "") cause
         return .refused
       else return .dropped
@@ -414,21 +425,29 @@ def preEstablish (peer : Peer) (conn : Conn) (cio : ConnIO) : IO PreEnd := do
       match ← dispatch peer conn env with
       | none => return .dropped
       | some r =>
+        let established ← conn.established.get
+        if !established then decided
         -- §3.3: `authenticate`'s response, accepted or refused, is signed and named.
         let _ ← writeResponse cio (some (envelopeName env)) r
-        if ← conn.established.get then return .established else return .refused
+        if established then return .established else return .refused
   | .tooLarge _ => return .dropped
   | _ => return .dropped
 
-/-- A refused `authenticate`'s drain (§4.2 as PROPOSAL-POST-0.8.3.42-A DRAFT 5 amends it,
-K-02b-4): "the drain discards what it reads and holds none of it, so §4.10(g) does not end
-it: it ends at the initiator's `CLOSE`, at the transport's end, or at the drain deadline
-(§4.0)". So it reads transport messages and throws each away whole — no frame is parsed, so
-no frame's declared size can end it, and nothing is kept past the message being read; the
-drain deadline is the caller's watchdog, re-armed at the refusal (`serveConnection`).
-BEFORE (until 2026-12-02): it read FRAMES (a frame up to §4.10(a)'s bound buffered whole
-before it was dropped) and ran under the §4.10(f) watchdog, so the authenticate deadline,
-not the drain deadline, ended it. -/
+/-- A refused `authenticate`'s drain (§4.2 as PROPOSAL-POST-0.8.3.42-A DRAFT 6 amends it,
+K-02c-3): after its `CLOSE` the responder "drains, discarding each transport message as it
+reads it and assembling no frame. The drain holds nothing, so §4.10(g) does not end it, and
+§4.10(f) was met when the `authenticate` was decided; it ends at the initiator's `CLOSE`, at
+the transport's end, at a message §4.0 ends a session on, at the drain deadline (§4.0), or
+when §4.10(e) drops the session, and at nothing else." So it reads transport messages and
+throws each away whole — no frame is parsed, so no frame's declared size can end it. Its ends,
+the closed list: `pullMessage`'s `.close` (the initiator's `CLOSE`: it returns AT it, never runs
+on to the deadline), `.eof` (the transport's end), `.failed` (a message that fails the
+binding's protection, an unknown type, a `CLOSE` with a body, anything after `CLOSE`), and the
+caller's watchdog at `drainDeadlineMs` (30 s, re-armed at the decision; a watchdog shutdown
+surfaces here as `.eof`/`.failed`). §4.10(e) here REFUSES new sessions at its cap and evicts
+none, so it never drops a draining one; the draining session keeps its (e) slot until the
+drain ends (`serveConnection` calls `leavePreAuth` after it). BEFORE (until 2026-12-02, DRAFT 5):
+the same code; DRAFT 6 closed the list it implements. -/
 partial def drainUntilClosed (sio : SessionIO) : IO Unit := do
   sio.buf.set ByteArray.empty
   match ← EntityCore.Session.pullMessage sio with
@@ -498,7 +517,11 @@ def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Bi
     -- A TEST SEAM, `id` everywhere but the selftest: an edit of this end's first frame
     -- before it is written (post-0.8.3.29 DRAFT 2 F160 items 3/6 are driven by a responder
     -- whose first frame carries a decoy `system/peer`; no production caller passes one).
-    (firstFrameEdit : Envelope → Envelope := id) :
+    (firstFrameEdit : Envelope → Envelope := id)
+    -- A TEST SEAM, `pure ()` everywhere but the selftest: run after the decision to refuse
+    -- the first `authenticate` and before the refusal is written (-42-A DRAFT 6, K-02c-3: it
+    -- stands in for a slow write, to show (f) no longer ends anything once decided).
+    (afterDecision : IO Unit := pure ()) :
     IO Unit := do
   let finished ← Std.Mutex.new false
   let closeFd : IO Unit := do
@@ -523,7 +546,12 @@ def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Bi
     conn.outbound.set (some (fun req deadlineMs => outboundWithin cio req deadlineMs))
     let first := firstFrameEdit (← EntityCore.Peer.responderFirstFrame peer sio.binding binding)
     if !(← writeFramed cio first) then leavePreAuth; closeFd; return
-    let pre ← try preEstablish peer conn cio catch _ => pure .dropped
+    -- (f) is met at the decision (-42-A DRAFT 6, K-02c-3): a refusal re-arms the watchdog to
+    -- the DRAIN deadline there, before it is written.
+    let decided : IO Unit := do
+      deadline.set ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+      afterDecision
+    let pre ← try preEstablish peer conn cio decided catch _ => pure .dropped
     match pre with
     | .established =>
       leavePreAuth
@@ -531,11 +559,11 @@ def serveConnection (peer : Peer) (fd : UInt32) (binding : EntityCore.Channel.Bi
       EntityCore.Session.closeNotify sio
       closeFd
     | .refused =>
-      -- §4.6: the coded 401/400 went out BEFORE the drain and close. Nothing is
-      -- admitted, so our CLOSE follows at once; then read and discard until the other
-      -- end's CLOSE, the transport's end, or the DRAIN deadline (§4.0, the watchdog
-      -- re-armed here; K-02b-4) — never (f)'s, and never §4.10(g).
-      deadline.set ((← EntityCore.Net.nowMs ()).toNat + drainDeadlineMs)
+      -- §4.2 (-42-A DRAFT 6): the coded 401/400 went out first; then the responder "closes
+      -- as §4.0 closes a session: it sends `CLOSE`, then drains" — nothing is admitted, so
+      -- our CLOSE follows at once. The drain ends only on `drainUntilClosed`'s closed list
+      -- (the DRAIN deadline is the watchdog, re-armed at the decision by `decided`) — never
+      -- (f), never §4.10(g). BEFORE (until 2026-12-02): the re-arm sat here, after the write.
       EntityCore.Session.sendClose sio
       drainUntilClosed sio
       EntityCore.Session.closeNotify sio

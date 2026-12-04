@@ -527,6 +527,11 @@ public final class SessionChannel: @unchecked Sendable {
         return 4 + declared <= frameIn + body.count
     }
 
+    /// DRAFT 6 (K-02c-2): "counting through the last byte of the session's first `authenticate`
+    /// and the protection that follows it in the unit its binding reads whole, and none of the
+    /// bytes that unit carries after it" — tls13: `inputCount(throughPlain:)` takes the carrying
+    /// record whole less its plaintext after the frame's end, so a later message's `len16 ‖ type`
+    /// or a whole `CLOSE` in that record is given back (held since DRAFT 3; `Draft6Tests.testK1…`).
     /// §4.10 (g) for one transport message read while counting (P4): `false` when the input up
     /// to the first frame's end — or, while that end is not yet in, all of it — is past the
     /// bound. The message is counted whole (its length prefix, its type byte, its tag) except
@@ -639,6 +644,8 @@ public final class SessionChannel: @unchecked Sendable {
     /// being opened. §4.10(g) has stopped counting (the first frame's end is in). Returns at the
     /// other end's `CLOSE` (`.closeReceived`, wherever it falls), the transport's end, or a
     /// message that fails; the drain deadline is the caller's, and ends the transport under it.
+    /// DRAFT 6 (K-02c-3) names those three, the deadline and §4.10(e)'s eviction (which shuts the
+    /// socket under this read) as the whole list; `Draft6Tests.testD3…` pins the end AT the CLOSE.
     func drain() -> ChannelRead {
         frameBuf = []
         streamStart = 0

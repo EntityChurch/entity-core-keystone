@@ -344,6 +344,10 @@ kat() {
 #         Re-derived, count unchanged: 17 rows asserting withdrawn `once` behaviour (.40) --
 #         m1_draft7 O1 3 / O6 2 / O10, m1_align AL2a / AL2b / AL7 2, m1_fold D1 3 / D2,
 #         m1_amend2 D1 / D7 3 -- each now reads `once` as an unknown member (§2.10).
+#  2918 = 2857 + 61 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6: K-02c-1's count by the unit
+#         a binding reads whole, (f) met at the decision, the drain's closed list of ends,
+#         P7-a, at ecs, tls13 and plain; test/m1_d6.ml). 6 red before (F4 x3 bindings x2);
+#         the rest held, each turned red by its plant (P-D6* in m1_d6.ml's header).
 #  2857 = 2827 + 30 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 5 K-02b-3 hold, K-02b-4
 #         drain and §4.2's only-the-first-authenticate, at ecs, tls13 and plain; test/m1_d5.ml
 #         H 6, D 12, DD 6, F5 6). 10 red before (H tls13, D 2 x3, DD x3; F5 held already);
@@ -361,7 +365,7 @@ kat() {
 #         Re-pointed, count unchanged: fixtures that leaned on the store for a chain's
 #         identities (G7), a granter-less caller cap at configure (F2), an unrun-format
 #         "non-matching" expected_hash (Z2), and ZT (Z-h: 200).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2857}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2918}"
 
 core() {
   local out

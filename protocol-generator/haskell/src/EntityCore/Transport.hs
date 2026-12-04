@@ -659,9 +659,10 @@ serveConnection = serveConnectionOn ServeEcs
 -- | Serve one accepted connection as the responder (§4.0, §4.1, §4.2). Within the
 -- (f) deadline: the channel, the first frame, and an @authenticate@. A session
 -- that fails before its first frame, or whose first frame from the initiator is
--- anything but @authenticate@, ends with no byte. A refused @authenticate@ is
--- answered, then the session drains and closes, discarding what was pipelined
--- behind it.
+-- anything but @authenticate@, ends with no byte (a CLOSE received before the
+-- authenticate included: PROPOSAL-POST-0.8.3.42-A DRAFT 6 P7). A refused
+-- @authenticate@ is answered, then this side's CLOSE is sent, then the session
+-- drains, discarding what was pipelined behind it (DRAFT 6 §4.2).
 serveConnectionOn :: Serve -> Peer -> Socket -> IO ()
 serveConnectionOn serve peer sock = do
   setSocketOption sock NoDelay 1
@@ -674,23 +675,43 @@ serveConnectionOn serve peer sock = do
     then releasePreAuth peer ticket >> hangUp
     else do
       budget <- newIORef preEstablishmentBytes -- (g)
+      -- PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.10(f) (K-02c-3): "time from accept to
+      -- the responder's decision on the session's first authenticate" — so the
+      -- timeout ends here, at the decision, and nothing after it (the drain
+      -- included) runs under it.
       r <- timeout (authDeadlineMs * 1000) (secureResponder serve budget sock >>= either (\e -> dbg e >> pure Nothing) (preAuth budget)) -- (f)
-      releasePreAuth peer ticket
       case r of
         Just (Just (conn, cio, True)) -> do
+          releasePreAuth peer ticket
           writeIORef budget maxBound
           session <- nextSessionId peer
           writeIORef (connOutbound conn) (Just (outboundWithin cio))
           recordConnection peer conn session (T.pack address) True
           runEstablished peer conn cio `finally` recordConnection peer conn session "" False
         Just (Just (_, cio, False)) -> do
-          -- refused authenticate: answered already; drain and close
+          -- refused authenticate: answered already. PROPOSAL-POST-0.8.3.42-A DRAFT 6
+          -- §4.2 (K-02c-6): the responder "then closes as §4.0 closes a session: it
+          -- sends CLOSE, then drains". The CLOSE is written HERE, before the first
+          -- byte of the drain is read; 'beginClose' only marks the session closing
+          -- (its own send is then a no-op, 'sendCloseMsg' sends once).
+          -- BEFORE (until 2026-12-02): the CLOSE was left to 'beginClose''s forked
+          -- thread while the drain began at once, so an initiator CLOSE already
+          -- waiting behind the authenticate ended the drain and the transport before
+          -- that thread ran: 401, then a bare transport end (20/20 on every binding,
+          -- Draft6Spec "(O2)").
           writeIORef budget maxBound
+          sendCloseMsg (ioChan cio)
           beginClose cio
+          -- §4.10(e) (K-02c-3 (v)): "a draining refused session still counts toward
+          -- (e)" — its ticket is held through the drain, and (e) dropping it (the
+          -- ticket's action closes the socket) ends the drain.
+          -- BEFORE (until 2026-12-02): the ticket was released at the decision, so a
+          -- draining session escaped (e) for up to the 30 s drain deadline.
           _ <- timeout (drainDeadlineMs * 1000) (discardUntilEnd cio)
+          releasePreAuth peer ticket
           markEnded cio
           hangUp
-        _ -> hangUp
+        _ -> releasePreAuth peer ticket >> hangUp
   where
     preAuth budget (Secured ch chan h bye) = do
       conn <- newConn
@@ -762,6 +783,15 @@ serveConnectionOn serve peer sock = do
     -- So it drains TRANSPORT MESSAGES, never frames: nothing is assembled, no frame
     -- length is read, and no per-frame bound ends it. A malformed message ends it
     -- too (§4.0: the session ends). Bounded by 'drainDeadlineMs' above.
+    -- PROPOSAL-POST-0.8.3.42-A DRAFT 6 §4.2 (K-02c-3) closes the list: it "ends at
+    -- the initiator's CLOSE (MsgClose), at the transport's end (MsgEnded), at a
+    -- message §4.0 ends a session on (MsgBroken: fails the protection, an unknown
+    -- type, a CLOSE with a body, anything after CLOSE), at the drain deadline
+    -- ('drainDeadlineMs'), or when §4.10(e) drops the session (its ticket is held
+    -- through the drain; the drop closes the socket, read here as MsgEnded), and at
+    -- nothing else" — not (g) (the budget is lifted), not (f) (met at the decision,
+    -- the drain runs outside its timeout), not a frame size. Each transport message
+    -- is discarded as it is read, and no frame is assembled.
     -- BEFORE (until 2026-12-02): it read whole frames ('readFrameS'), holding up to
     -- 'maxFrame' (16 MiB) of each, and a frame header declaring past 'maxFrame'
     -- ended it, closing the transport with the initiator's input unread.

@@ -17,7 +17,8 @@ package peer
 //   D1 count to the delivered byte again (DRAFT 3's InputThrough) → TestP4cMessageEndPastG
 //   D2 drain under the (g) bound again (drop the Established() in drainAndClose)
 //        → TestP4DrainIsNotEndedByG
-//   D3 leave the (f) timer running through the drain (drop stopAuthDeadline)
+//   D3 leave the (f) timer running through the drain (tio.decide never stops it; at
+//      DRAFT 5 this was the stopAuthDeadline call in drainAndClose)
 //        → TestP4DrainIsBoundedByTheDrainDeadline
 
 import (

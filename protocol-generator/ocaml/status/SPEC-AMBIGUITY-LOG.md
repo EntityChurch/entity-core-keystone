@@ -519,3 +519,26 @@ tls13; K-02b-4 (drain) built; no byte on any other pre-establishment exit and on
   the drain deadline. §4.10(e)'s drop-the-oldest still applies to a draining session (it is not established).
 - **Reading taken (small):** under tls13 the `len16 ‖ type` of a §3 message beginning in the record behind the frame's
   end is given back with the later frames' bytes.
+
+## 2026-12-02 — core `-42-A` DRAFT 6 (not yet folded): the unit a binding reads whole, CLOSE-first, the drain's closed list, (f) at the decision, P7 (K-02c-1..6)
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 6, over the DRAFT 5 build above. Wire before the change, at go's DRAFT 6 oracle: ecs 92/92, tls13 89/89 (P4-a,
+P4-b with the responder's CLOSE, P4-c, P7-a all PASS). One obligation built; the rest held and are now proved.
+
+- **(f) met at the decision — built.** The (f) watchdog ran on until the refusal's drain began (or the acceptance was
+  recorded), so an answer slow to be written after the decision was cut with no byte. Now `Transport.serve_connection`'s
+  `decided` moves the watchdog's deadline at the decision, before the answer is written: none once accepted, the drain
+  deadline (30 s) once refused. Test `m1_d6` F4, red ×6 before (plant P-D6F).
+- **K-02c-1 count — held.** tls13 counts the record whole at the socket and gives back `SSL_pending` (a later message's
+  `len16 ‖ type`, or a whole CLOSE, in the same record); ecs/plain count the message whole and give back `pending`.
+  Test `m1_d6` G: a unit ending exactly at the bound once those bytes are given back is within, one byte more is not.
+- **CLOSE-first, drain's ends (i)-(v), P7-a — held.** This peer already sent its CLOSE after every refusal (DRAFT 3
+  onward), drained a transport message at a time assembling no frame, and stayed in (e)'s queue while draining.
+  Tests `m1_d6` X, M, E, P7, R, each red under a named plant.
+- **Reading taken (may go back):** *"at the drain deadline (§4.0)"* does not say when that deadline starts. Read as: a
+  bound on the whole close, set at the decision (so it also bounds writing the refusal and the CLOSE) and restarted
+  when the drain itself begins. The other reading starts it only at the drain, leaving the refusal's write bounded by
+  nothing once (f) is met.
+- **Observed, not a spec reading:** under ecs, an initiator built on the C-ABI cannot send an unknown type or a CLOSE
+  with a body (`ec_session_seal` seals neither), so (iii) is driven there only by a message that fails its tag.

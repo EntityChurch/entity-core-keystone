@@ -536,3 +536,31 @@ tls13; every other `session_layer` row passed.
   still send a TLS alert on a malformed record before establishment. That is a binding-layer byte, not a CLOSE or a
   frame, and it is left alone.
 - `run-s2.sh` 431 · 0 failed · 0 skipped (floor 426 → 431).
+
+## 2026-12-02 — core `-42-A` DRAFT 6 (not yet folded): the unit read whole, CLOSE-first, the drain's ends, (f) at the decision, P7
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 6, over the DRAFT 5 build above. go's DRAFT 6 oracle passed every row here before the change (ecs 92/92,
+tls13 89/89, P4-b and P7-a included); what moved is wire-invisible. Tests in `src/peer/p4_draft6_test.go`, plants E1–E6.
+
+- **K-02c-1/K-02c-2 (count through the unit; its later bytes given back) — held.** DRAFT 5 had already taken DRAFT 6's
+  reading (log above, reading (1)). Pinned by `TestD6CountGivesBackWhatTheUnitCarriesAfter`: a unit ending past (g)
+  whose bytes after the `authenticate` (ecs/plain: a later frame's 1000 bytes in the same body; tls13: a later
+  message's `len16 ‖ type` and body, or a whole CLOSE, in the same record) bring the count back within it → 200.
+- **The refusal closes CLOSE-first — held** (`drainAndClose` sent CLOSE before draining since DRAFT 3).
+- **The drain (K-02c-3) — changed.** It now discards one transport message's body per Read with `BeginFrame` before
+  each, parsing no frame length; before, it skipped frames by their declared 4-byte length, so a CLOSE arriving inside
+  a declared frame was read as malformed (§4.0) — it still ended the drain at once, but tls13 then sent no
+  close_notify. `TestD6DrainEndsAtTheInitiatorsClose` (red before on tls13; plant E2, a drain ignoring CLOSE, reddens
+  every binding). (iii) `TestD6DrainEndsAtAMessageThatEndsASession` and (v) `TestD6DrainEndsWhenEvicted` held, pinned.
+  Declared drain deadline: `DrainDeadline` 30 s, from the start of the drain.
+- **(f) met at the decision — fixed.** The (f) timer and the decision now race for one state (`serveSession`,
+  `tio.decide`); before, the timer closed any session not yet ESTABLISHED, so a decision taken inside (f) whose answer
+  was still being written lost it (200 or 401+CLOSE). `TestD6FIsMetAtTheDecision`, red before on all six rows.
+- **P7-a — held.** A CLOSE before the `authenticate` returns ErrPeerClosed from the first-frame read and nothing is
+  written. Pinned by `TestD6P7aCloseBeforeTheAuthenticateNoByte` (plant E6, reply CLOSE, reddens it).
+- **Readings taken (routed, not settled here):** (1) a CLOSE the drain reads where a frame was "in progress" is the
+  initiator's CLOSE (i), not a CLOSE off a frame boundary (iii): the drain assembles no frame, so it has no boundary.
+  Both end the drain at once. (2) "A CLOSE before the responder's first frame": this responder writes its first frame
+  before it reads any input, so such a CLOSE is received after it. The first frame is still sent, and then nothing.
+- `run-s2.sh` 437 · 0 failed · 0 skipped (floor 431 → 437).

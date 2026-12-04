@@ -808,3 +808,10 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   watch the row go red.** A row whose teeth were never shown is a coverage claim, not a check. **Enforcement point:**
   the plant step of every build (`plant.py` for the contract suite; per-peer plants named in each `-42-A` commit), and
   a "no byte" assertion is only written as *socket became readable → EOF*, never as *read timed out*.
+  **Then (2026-12-02, DRAFT 6), both halves at once.** *Teeth shown:* go gave P4-b a clean-end-after-our-`CLOSE` arm at
+  `4d8a5999`; a plant in OUR go peer (the drain returning right after its `CLOSE`) failed **P4-b alone**, so the row now
+  detects what it only reached. *A new reach-not-detect:* haskell's `CLOSE` after a refusal was written by a forked
+  thread while the drain started at once; with the initiator's `CLOSE` already queued, `401` then a bare transport end,
+  20/20 in its own test, and it passed every one of go's refusal rows, because **each row sends its `CLOSE` only after
+  reading the responder's**. A row that waits for the answer before sending its next input cannot see a race on that
+  input. Asked of go as K-02d-3 (ours `-02-d` §5). The rule above holds; this is its second instance in one day.

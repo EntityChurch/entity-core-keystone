@@ -302,7 +302,16 @@ let pre_auth_remaining t = match t.pre_auth_left with Some n -> Some n | None ->
    tls13: the TLS RECORD, counted whole at the socket, since [recv_message] never reads past
    it now), and [pending] + [buffered] are exactly the plaintext behind the frame's last
    byte in it. Under tls13 that includes the len16 ‖ type of a §3 message beginning in the
-   same record, read as a later frame's bytes. *)
+   same record, read as a later frame's bytes.
+   PROPOSAL-POST-0.8.3.42-A DRAFT 6 K-02c-1 (§4.10(g): "counting through the last byte of the
+   session's first `authenticate` and the protection that follows it in the unit its binding
+   reads whole (§4.0), and none of the bytes that unit carries after it"; the bindings' "Read
+   whole" rows: ecs the transport message, its len16 and tag the protection; tls13 the TLS
+   record, its header, inner content type, padding and tag; plain the transport message, no
+   protection): held as DRAFT 5 built it -- the unit is counted whole at the read, and what it
+   carries after the frame (a later message's len16 ‖ type or a whole CLOSE, tls13's
+   [buffered]; a later frame's bytes, [pending]) is given back. No behaviour moved.
+   test/m1_d6.ml "D6 G"; PLANTS P-D6G (drop [buffered]) and P-D6G2 (protection uncounted). *)
 let first_frame_within_bound t =
   match pre_auth_remaining t with
   | None -> true
@@ -414,7 +423,16 @@ and recv_by_record t : [ `Data of string | `Close ] =
    the transport's end, or at the drain deadline (§4.0)"): the (g) count is lifted, and a
    message at a time, so no frame's size bounds it either (the deadline is the caller's).
    BEFORE (until 2026-12-02): the drain read frames under the (g) count and ended at it,
-   closing the transport with input unread -- which may destroy the refusal already sent. *)
+   closing the transport with input unread -- which may destroy the refusal already sent.
+   PROPOSAL-POST-0.8.3.42-A DRAFT 6 K-02c-3 (§4.2: "discarding each transport message as it
+   reads it and assembling no frame ... it ends at the initiator's `CLOSE`, at the transport's
+   end, at a message §4.0 ends a session on, at the drain deadline (§4.0), or when §4.10(e)
+   drops the session, and at nothing else"): held as DRAFT 5 built it. [recv_message] returns
+   at the initiator's CLOSE (i), raises [Ended] at the transport's end and at an (e) drop's
+   shutdown (ii, v), and [Abort] on what §4.0 ends a session on -- a message failing the
+   binding's protection, an unknown type, a CLOSE with a body (iii); the deadline is the
+   caller's watchdog (iv). No frame is assembled, so no frame's size or decoding ends it.
+   test/m1_d6.ml "D6 X", "D6 M", "D6 E", "D6 R"; PLANTS P-D6C, P-D6X, P-D6M. *)
 let drain t : [ `Close | `Ended of exn ] =
   t.pending <- "";
   t.pre_auth_left <- None;

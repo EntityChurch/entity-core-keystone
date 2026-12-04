@@ -165,6 +165,12 @@ public actor Connection {
             // size or bytes can end it. The drain deadline (`beginClose`) ends the transport under
             // it. BEFORE (until 2026-12-02): the drain read FRAMES, holding each whole, and ended
             // with input unread at a prefix past §4.10(a) or at a frame that did not decode.
+            // DRAFT 6 (K-02c-3) closes the list: the responder's CLOSE goes first (`beginClose`,
+            // §4.0 *Close* (2)), and the drain ends at the initiator's CLOSE, the transport's end,
+            // a message §4.0 ends a session on (`.failed`), the drain deadline
+            // (`SessionBounds.drainDeadlineMs`, 30 s), or §4.10(e)'s eviction (a draining session
+            // stays in `Server.unauthenticated`), "and at nothing else" — not (g) (stopped at the
+            // first frame's end), not (f) (`onRefused`: met at the decision), not a frame size.
             if role == .responder && !established && closing {
                 let r = await onBlockingThread { [channel] in channel.drain() }
                 if case .closeReceived = r { await remoteClosed() } else { await finish("the drain ended: \(r)") }
@@ -195,6 +201,17 @@ public actor Connection {
                 await finish()
                 return
             case .closeReceived:
+                // §4.2 (PROPOSAL-POST-0.8.3.42-A DRAFT 6, P7): "Every other frame before
+                // establishment, and a `CLOSE` received before the `authenticate`, ends the session
+                // with no byte (§4.0)" — and §4.0's *no byte* is "no transport message is sent,
+                // neither a `CLOSE` nor a frame". A responder before establishment reaches here
+                // only before the `authenticate` is decided (a refused one's drain reads the CLOSE
+                // in `channel.drain()` above), so the transport ends, unanswered. BEFORE (until
+                // 2026-12-02): `remoteClosed` answered it with our CLOSE, per §4.0 *Close* (3).
+                if role == .responder && !established {
+                    await finish("pre-establishment: a CLOSE before the authenticate")
+                    return
+                }
                 await remoteClosed()
                 return
             case .refused(let e, let declared):
@@ -319,9 +336,10 @@ public actor Connection {
         }
     }
 
-    /// A refused `authenticate` is answered (already written), then the responder drains and
-    /// closes (§4.2, §4.6): nothing is admitted, so CLOSE goes out now, and every frame after it
-    /// is read and discarded until the other end's CLOSE, the transport's end, or the deadline.
+    /// A refused `authenticate` is answered (already written), then the responder closes as §4.0
+    /// closes a session (§4.2, PROPOSAL-POST-0.8.3.42-A DRAFT 6): nothing is admitted, so CLOSE
+    /// goes out now, then the drain (`readLoop`) discards every transport message until one of
+    /// its five ends. §4.10(f) was met at this decision, so its clock stops here.
     private func refuseAuthenticateAndClose() {
         onRefused?()
         beginClose()
@@ -691,7 +709,9 @@ public actor Server {
         let conn = Connection(channel: channel, peer: peer, connID: id, role: .responder,
                               onEstablished: { [weak self] in
                                   Task { await self?.authenticated(id); deadline.cancel() } },
-                              // §4.10(f) is "time from accept to a verified `authenticate`"; once
+                              // §4.10(f) (DRAFT 6) is "time from accept to the responder's decision
+                              // on the session's first `authenticate`"; it is met when the accepted
+                              // one establishes (above) or the refused one is answered (here). Once
                               // one is refused and answered, the session is in its drain, which
                               // §4.2 (PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-4) ends only at the
                               // initiator's CLOSE, the transport's end or the drain deadline. It

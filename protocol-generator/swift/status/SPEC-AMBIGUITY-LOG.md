@@ -569,3 +569,33 @@ reference). Cohort write-up: `protocol-generator/shared/lifecycle/SWEEP-RECIPE-0
    may drop it as the oldest — a fourth end the list does not name; kept, since a drain otherwise escapes (e).
 3. **A CLOSE received before establishment** is answered with our CLOSE (§4.0 *Close*), a byte. §4.2's *"no byte"*
    names frames; a CLOSE is a transport message, not a frame. Unchanged.
+
+## 2026-12-02 — core `-42-A` DRAFT 6 (not yet folded): the unit read whole, the refusal's close, P7
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-…` DRAFT 6 (§4.0's *read whole* and *no byte*, §4.2's bullet, §4.10(f)/(g),
+the three binding rows), on top of the DRAFT 5 build above. `Draft6Tests` (4 cases; plants in its header).
+
+- **K-02c-1/-2 (count + hold): held already.** The `-02-c` packet reported swift as counting a later message's
+  `len16 ‖ type` (or a whole `CLOSE`) carried in the authenticate's `tls13` record. Traced: it does not.
+  `judgeFirstFrame` settles (g) to `TLSStream.inputCount(throughPlain:)` at the frame's end, which is the carrying
+  record whole LESS every plaintext byte it carries after that end — a later message's framing included, since the
+  record is decrypted whole before the count is taken. `testK1A…` lays the records so the count through the frame's
+  end and the record's protection is exactly 65,536: green before any change, both arms; red under the plant that
+  counts the record whole. `testK1B…` (one byte more → refused) is its control. Our DRAFT 5 entry's *"the carrying
+  message's framing counts whole"* meant the message carrying the frame's end (its own `len16`, type, tag), not a
+  later one's — the packet's attribution came from that wording, not from the code.
+- **Refusal closes CLOSE-first: held already.** Every refusal path runs `refuseAuthenticateAndClose` →
+  `beginClose` → `maybeSendClose` (nothing is in flight before establishment). `testD3…` (all three bindings),
+  `HoldAndDrainTests.testD1…`/`testO5…`; go's DRAFT 6 P4-b and P6-a passed before this change.
+- **The drain (K-02c-3): held already.** Ends: the initiator's CLOSE (`testD3…`: within 5 s of it, the deadline
+  being 30 s; red under the plant that steps over the CLOSE), the transport's end, a failing message, the drain
+  deadline (`SessionBounds.drainDeadlineMs` = 30 s, `beginClose`), and (e) — a draining session stays in
+  `Server.unauthenticated`, and eviction shuts the socket under the drain's read (source read; no row).
+- **(f) met at the decision: held** (DRAFT 5's `onRefused`; `testD2…`).
+- **P7-a: fixed.** A `CLOSE` read before the `authenticate` was answered with our `CLOSE` (`remoteClosed`), which the
+  DRAFT 5 entry above recorded as a reading (*"§4.2's no byte names frames; a CLOSE is a transport message"*).
+  DRAFT 6 rules it: no byte, and *no byte* is no transport message. `Connection.readLoop`'s `.closeReceived` now
+  ends a responder's pre-establishment session with `finish` (no CLOSE). `testP7a…`, all bindings, both before and
+  after the first frame was read: red before, green after. Go's DRAFT 6 oracle saw the old CLOSE as 19 bytes (ecs)
+  and 3 (tls13).
+- **Other pre-establishment exits: no byte, unchanged** (`testO4…`, PC/PD, DepthBoundTests).

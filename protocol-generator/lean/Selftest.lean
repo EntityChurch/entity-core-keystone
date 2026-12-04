@@ -8948,6 +8948,206 @@ def d5Cases : IO (List (String × Bool × Bool)) := do
           rEnd == "closed", true) ]
   pure rows
 
+-- ── -42-A DRAFT 6 (PROPOSAL-POST-0.8.3.42-A DRAFT 6, §4.0, §4.2, §4.10(f)/(g)): the unit
+-- (g) counts through, the drain's closed list, (f) met at the decision, and P7 ────────────
+-- K-02c-1/K-02c-2 (count): (g) counts "through the last byte of the session's first
+-- `authenticate` and the protection that follows it in the unit its binding reads whole
+-- (§4.0), and none of the bytes that unit carries after it" — on tls13 the unit is the TLS
+-- RECORD, and a later transport message's `len16 ‖ type` (and its body) in that record is
+-- given back. Driven at the tight boundary, inside the responder (the REAL respondChannel and
+-- preEstablish): the initiator writes, in one TLS write, an `authenticate` alone in its DATA
+-- message and a second DATA message behind it, sized so the count through the record carrying
+-- the authenticate's end is EXACTLY 65,536 — counting the later message's 3-byte header would
+-- make it 65,539. Answered; one byte larger (65,537: the record's inner type and tag after the
+-- authenticate count) is not. Held already (DRAFT 5 built it, `SessionIO.bytesInToHere`).
+-- PLANT C1: `tlsUnconsumed - 3` in bytesInToHere (a later message's framing counted, the shape
+-- arch reported at another peer) -> the count and "answered" rows red.
+-- K-02c-3 (the drain's closed list): besides our CLOSE (d5Cases), it ends promptly — well
+-- inside the 30 s drain deadline — at a message §4.0 ends a session on: an unknown type, a
+-- CLOSE with a body (tls13, plain), a message failing the binding's protection (ecs, tls13;
+-- plain has none);
+-- and a draining session keeps its §4.10(e) slot until the drain ends. PLANT C2: a drain that
+-- reads raw stream bytes to the transport's end (go's DRAFT 5 drain) -> d5Cases' "ends after
+-- our CLOSE" and every (iii) row red.
+-- K-02c-3 ((f) at the decision): `serveConnection`'s `afterDecision` seam holds the refusal
+-- 2 s after the decision with (f) at 1.5 s: the 401 and the CLOSE still arrive. RED before the
+-- fix (the watchdog was re-armed after the write: the transport ended with no byte).
+-- P7-a: a CLOSE received before the `authenticate` ends the session with no byte — never a
+-- CLOSE in reply — on every binding (the oracle drives ecs and tls13; plain only here).
+
+/-- The responder's half for the K-02c-2 probe on tls13, over the REAL respondChannel: `hs` is
+published as soon as the binding's exchange ends; then either `readFrame` under (g) and the
+count there (`decide = false`), or the REAL `preEstablish` (`decide = true`). -/
+def d6CountServer (p : EntityCore.Peer.Peer) (lfd : UInt32) (hsRef : IO.Ref (Option Nat))
+    (decide : Bool) : IO (Nat × String) := do
+  let s ← EntityCore.Net.tcpAccept lfd
+  EntityCore.Net.tcpClose lfd
+  let cnt ← IO.mkRef 0
+  match ← EntityCore.Transport.respondChannel .tls13 s cnt with
+  | none => EntityCore.Net.tcpClose s; pure (0, "no channel")
+  | some sio =>
+    hsRef.set (some (← cnt.get))
+    if decide then
+      let conn ← EntityCore.Peer.Conn.new .tls13
+      conn.binding.set sio.binding
+      let cio ← EntityCore.Transport.ConnIO.new sio (some p.identity) (some conn.remotePeer)
+      let r ← EntityCore.Transport.preEstablish p conn cio
+      EntityCore.Net.tcpClose s
+      pure (0, match r with
+        | .established => "answered (established)" | .refused => "refused" | .dropped => "dropped")
+    else
+      let r ← EntityCore.Session.readFrame sio (some EntityCore.Peer.maxPreAuthBytes)
+      let n ← sio.bytesInToHere
+      EntityCore.Net.tcpClose s
+      pure (n, match r with | .payload _ => "payload" | .tooLarge _ => "tooLarge" | _ => "other")
+
+/-- One K-02c-2 run: the count the authenticate's end is sized to (`65536 + delta`), what the
+responder did, and (frame size, plaintext offset of its last byte, bytes carried after it in its
+record) for the antecedent. -/
+def d6CountProbe (decide : Bool) (delta : Nat) : IO (Option ((Nat × String) × Nat × Nat × Nat)) := do
+  let p ← tCreate (openGrants := false) (conformance := false)
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let hsRef ← IO.mkRef (none : Option Nat)
+  let rT ← IO.asTask (d6CountServer p lfd hsRef decide) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  let some cio ← EntityCore.Transport.initiateChannel .tls13 c (← IO.mkRef 0) [EntityCore.Session.suiteName]
+    | EntityCore.Net.tcpClose c; pure none
+  let mut hs := 0
+  for _ in [0:150] do
+    match ← hsRef.get with
+    | some h => hs := h; break
+    | none => IO.sleep 20
+  let .tls t := cio.chan | EntityCore.Net.tcpClose c; pure none
+  if hs == 0 then EntityCore.Net.tcpClose c; return none
+  -- the count at the authenticate's last byte: hs + its plaintext offset `pEnd` (its DATA
+  -- message's len16 and type included) + 22 bytes of protection per record through the one
+  -- carrying it (header 5, inner type 1, tag 16; 16,384 plaintext bytes a record). Four records.
+  let pEnd := 65536 + delta - hs - 4 * 22
+  let env := paddedAuthOn cio (pEnd - 3)
+  tRecord env
+  let fr := d5Frame (EntityCore.Wire.payloadOfEnvelope env)
+  let later := d5Frame (ByteArray.mk (Array.replicate 200 9))
+  let msg (b : ByteArray) := (EntityCore.Session.be16 (1 + b.size) ++ ByteArray.mk #[EntityCore.Session.typeData]) ++ b
+  let _ ← EntityCore.Session.tlsWrite t (msg fr ++ msg later)
+  let r ← within 5000 (IO.wait rT)
+  EntityCore.Net.tcpClose c
+  let after := min (4 * 16384) (pEnd + 3 + later.size) - pEnd
+  match r with
+  | some (.ok v) => pure (some (v, fr.size, pEnd, after))
+  | _ => pure none
+
+/-- `peerSessionOn` with `serveConnection`'s `afterDecision` seam, and without reading the
+first frame when `readFirst` is false. -/
+def d6SessionOn (peer : EntityCore.Peer.Peer) (b : EntityCore.Channel.Binding)
+    (afterDecision : IO Unit := pure ()) (readFirst : Bool := true) :
+    IO (SessionIO × Option Envelope) := do
+  let lfd ← EntityCore.Net.tcpListen 0
+  let port ← EntityCore.Net.tcpBoundPort lfd
+  let _ ← IO.asTask (do
+    let s ← EntityCore.Net.tcpAccept lfd
+    EntityCore.Net.tcpClose lfd
+    EntityCore.Transport.serveConnection peer s b (afterDecision := afterDecision)) .dedicated
+  let c ← EntityCore.Net.tcpConnect port
+  let some sio ← EntityCore.Transport.initiateChannel b c (← IO.mkRef 0) [EntityCore.Session.suiteName]
+    | throw (IO.userError s!"d6SessionOn: the {b.name} exchange failed")
+  if !readFirst then return (sio, none)
+  let first ← within 3000 (cRead sio)
+  pure (sio, first.getD none)
+
+def d6Cases : IO (List (String × Bool × Bool)) := do
+  let mut rows : List (String × Bool × Bool) := []
+  -- ── K-02c-1/K-02c-2: the count, tls13, at the tight boundary
+  let a ← d6CountProbe false 0
+  let b ← d6CountProbe true 0
+  let c ← d6CountProbe true 1
+  let ((aN, aR), fSz, pEnd, after) := a.getD ((0, "none"), 0, 0, 0)
+  rows := rows ++ [
+    (s!"K-02c-2 tls13 antecedent: the authenticate ({fSz} bytes) ends at plaintext {pEnd}, in record 4, and its record carries {after} bytes of a later DATA message after it",
+      a.isSome && pEnd > 3 * 16384 && pEnd + 3 ≤ 4 * 16384 && after ≥ 3, true),
+    (s!"K-02c-2 tls13: the count at its end is the record's protection included and the later message's len16 ‖ type ‖ body given back: 65536 (got {aN}, {aR})",
+      aN == 65536 && aR == "payload", true),
+    (s!"K-02c-2 tls13: ... so preEstablish answers it (counting the later header would be 65539 > 65536) ({(b.map (·.1.2)).getD "none"})",
+      (b.map (·.1.2)) == some "answered (established)", true),
+    (s!"K-02c-1 tls13 control: one byte larger, the record's inner type and tag after it carry the count to 65537 -> no answer ({(c.map (·.1.2)).getD "none"})",
+      (c.map (·.1.2)) == some "dropped", true) ]
+  -- ── K-02c-3: the drain ends at a message §4.0 ends a session on, promptly
+  let sealRaw (cl : SessionIO) (ty : UInt8) (body : ByteArray) : IO Unit := do
+    match ← EntityCore.Session.sealOne cl ty body with
+    | some m => let _ ← EntityCore.Session.wireOut cl m
+    | none => pure ()
+  let refusedThen (b : EntityCore.Channel.Binding) (bad : SessionIO → IO Unit) :
+      IO ((Nat × String) × String × Option ByteArray × Nat × Nat) := do
+    let p ← tCreate (openGrants := false) (conformance := false)
+    let (cl, _) ← peerSessionOn p b
+    let authU := authEnvFor clientSelf cl.binding "auth-u" (sign := false) (channel := b.name)
+    tRecord authU
+    cRaw cl (d5Frame (EntityCore.Wire.payloadOfEnvelope authU))
+    let r1 ← within 3000 (cRead cl)
+    let rClose ← endWithin cl 3000
+    let during ← p.limits.preAuth.atomically get
+    bad cl
+    let ended ← within 3000 (EntityCore.Net.tcpRecvExact cl.fd 65536)
+    IO.sleep 100
+    let afterN ← p.limits.preAuth.atomically get
+    cClose cl
+    pure (frameAnswer (r1.getD none), rClose, ended, during, afterN)
+  -- (ecs's codec will not seal an unknown type or a CLOSE with a body — `ec_session_seal`
+  -- refuses both — so on ecs those two are not drivable from here; an opened ecs message
+  -- reaches the same `pullMessage` type arms tls13 and plain take.)
+  -- The last member: whether this row also reads the §4.10(e) slot.
+  let cases : List (EntityCore.Channel.Binding × String × (SessionIO → IO Unit) × Bool) := [
+    (.ecs, "a message that fails its protection", (fun cl =>
+      EntityCore.Net.tcpSendRaw cl.fd (EntityCore.Session.be16 40 ++ ByteArray.mk (Array.replicate 40 0x33))), true),
+    (.tls13, "a record that fails its protection", (fun cl =>
+      EntityCore.Net.tcpSendRaw cl.fd (ByteArray.mk #[0x17, 0x03, 0x03, 0x00, 0x28] ++ ByteArray.mk (Array.replicate 40 0x33))), true),
+    (.tls13, "an unknown message type", (fun cl => sealRaw cl 0x07 (ByteArray.mk #[1, 2])), false),
+    (.plain, "an unknown message type", (fun cl => sealRaw cl 0x07 (ByteArray.mk #[1, 2])), true),
+    (.tls13, "a CLOSE with a body", (fun cl => sealRaw cl EntityCore.Session.typeClose (ByteArray.mk #[0])), false),
+    (.plain, "a CLOSE with a body", (fun cl => sealRaw cl EntityCore.Session.typeClose (ByteArray.mk #[0])), false) ]
+  for (b, what, bad, slot) in cases do
+    let ((st, _), rClose, ended, during, afterN) ← refusedThen b bad
+    rows := rows ++ [
+      (s!"K-02c-3 {b.name}: refused (got {st}, {rClose}); then {what} ends the drain at once, not at the 30 s deadline",
+        st == 401 && rClose == "closed" && ended.isSome, true) ]
+    if slot then
+      rows := rows ++ [
+        (s!"K-02c-3 {b.name}: the draining refused session counts toward §4.10(e) (slots held during the drain: {during}, after: {afterN})",
+          during == 1 && afterN == 0, true) ]
+  -- ── K-02c-3: (f) is met at the decision
+  for b in [EntityCore.Channel.Binding.ecs, .tls13, .plain] do
+    let p ← tCreate (openGrants := false) (conformance := false)
+    p.limits.authDeadlineMs.set 1500
+    let (cl, _) ← d6SessionOn p b (afterDecision := IO.sleep 2000)
+    let authU := authEnvFor clientSelf cl.binding "auth-u" (sign := false) (channel := b.name)
+    tRecord authU
+    cRaw cl (d5Frame (EntityCore.Wire.payloadOfEnvelope authU))
+    let r1 ← within 5000 (cRead cl)
+    let rClose ← endWithin cl 3000
+    cClose cl
+    rows := rows ++ [
+      (s!"K-02c-3 {b.name}: (f) expires after the decision and before the refusal is written: the 401 and the CLOSE still go out (got {frameAnswer (r1.getD none)}, {rClose})",
+        frameAnswer (r1.getD none) == (401, "authentication_failed") && rClose == "closed", true) ]
+  -- ── P7-a: a CLOSE before the authenticate ends the session with no byte
+  for b in [EntityCore.Channel.Binding.ecs, .tls13, .plain] do
+    let p ← tCreate (openGrants := false) (conformance := false)
+    let (cl, first) ← peerSessionOn p b
+    EntityCore.Session.sendClose cl
+    let r ← endWithin cl 3000
+    cClose cl
+    let p2 ← tCreate (openGrants := false) (conformance := false)
+    let (c2, _) ← d6SessionOn p2 b (readFirst := false)
+    EntityCore.Session.sendClose c2
+    let f2 ← within 3000 (cRead c2)
+    let r2 ← endWithin c2 3000
+    cClose c2
+    rows := rows ++ [
+      (s!"P7-a {b.name}: after the responder's first frame, a CLOSE and nothing else -> the transport ends with no byte, never a CLOSE in reply ({first.isSome}, {r})",
+        first.isSome && r == "eof", true),
+      (s!"P7-a {b.name}: a CLOSE written before the first frame was read -> only the first frame (written before anything is read), then no byte ({(f2.getD none).isSome}, {r2})",
+        (f2.getD none).isSome && r2 == "eof", true) ]
+  pure rows
+
 -- ── K-31-1: amendment DRAFT 2 (PROPOSAL-POST-0.8.3.28-THE-FOLD-IS-CORRECTED-WHERE-IT-CONTRADICTS-
 -- ITSELF, sha256 3d213525…). One group per ruling; every row names its ruling id, and each
 -- group's PLANT line is the defect executed against it (K-31-1 report).
@@ -12474,7 +12674,7 @@ def main : IO Unit := do
   let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
     ++ rm ++ rn ++ (← outIdCases) ++ (← rxWire) ++ rxCodecRows ++ (← ruCases) ++ (← rzCases) ++ (← rzaCases) ++ (← caCases) ++ (← rvCases) ++ trancheA
     ++ q7CodecRows ++ (← q7Wire) ++ (← q3Cases) ++ (← q2Cases) ++ (← q5Cases) ++ (← q6Wire) ++ q6CodecRows ++ (← q8Cases)
-    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
+    ++ (← qrCases) ++ (← qrWire) ++ (← v24Cases) ++ (← xCases) ++ (← s7Cases) ++ (← s13Cases) ++ (← r4Cases) ++ (← r4fCases) ++ (← r56Cases) ++ (← m11Cases) ++ (← r12Cases) ++ (← r14Cases) ++ (← r14TreeCases) ++ (← r14ExpiryCases) ++ (← r15Cases) ++ (← b2Cases) ++ (← sessCases) ++ (← k29Cases) ++ (← chCases) ++ (← pe612Cases) ++ (← tlsBudgetCases) ++ (← p4Cases) ++ (← d5Cases) ++ (← d6Cases) ++ (← k31Cases) ++ (← k31F128Exp) ++ (← k32Cases) ++ (← k33Cases) ++ (← pcCases) ++ ptCases ++ (← c5Cases) ++ (← c67Cases) ++ (← d2Cases) ++ (← kc15Cases) ++ (← x2Cases) ++ (← x12Cases) ++ (← kdCases)
     ++ (← f38Cases) ++ (← f39Cases) ++ (← p41Cases)
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do

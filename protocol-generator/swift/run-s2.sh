@@ -28,6 +28,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 627 -> 631 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6): Draft6Tests, 4 cases — K1a/K1b
+# (K-02c-2: a later message's len16 ‖ type, or a whole CLOSE, in the tls13 record carrying the first
+# frame's end is given back; control one byte past), P7a (a CLOSE before the authenticate ends the
+# session with no byte, every binding), D3 (K-02c-3 (i): the drain ends AT the initiator's CLOSE).
 # RAISED 618 -> 627 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 5, K-02b-3/-4): HoldAndDrainTests, 5
 # cases — H1 the hold (tls13: the record carrying the first frame's end, nothing past it), D1/D2 the
 # drain (not ended by (g), a size cap, an undecodable frame or §4.10(f)), O4 no byte on the other
@@ -387,7 +391,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-627}"
+FLOOR="${SWIFT_TEST_FLOOR:-631}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

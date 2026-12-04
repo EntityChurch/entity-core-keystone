@@ -687,3 +687,27 @@ on `ecs` (the peer answered 200) and passing on `tls13`.
 - **Test-harness finding:** `readFrameW`'s timeout is swallowed by the streams' `try @SomeException`, so a read that
   times out returns `GotEof`; a "no byte" asserted through it alone can pass against a peer that never closes. The new
   rows check readability of the socket first (`nextAfterQuiet`).
+
+## 2026-12-02 — core `-42-A` DRAFT 6 (not yet folded): the unit read whole, CLOSE-first, the drain's ends, P7
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 6 (§2's §4.0 edits, §4.2 bullet, §4.10(f)/(g), §2a), over the DRAFT 5 build above. Go's DRAFT 6 oracle was
+already 92/92 `ecs` and 89/89 `tls13` here before any change: every fix below is wire-invisible to it.
+
+- **K-02c-1/K-02c-2 (count, hold) — held already.** DRAFT 5's reading (2) above is DRAFT 6's text: under tls13 the
+  unit is the record, and a later message's `len16 ‖ type`, or a whole CLOSE, in it is given back (`readFirstFrame`
+  subtracts `stHeld`). Now tested: P+95 = 65,536 with a later header in the record → read.
+- **Obligation 2 (CLOSE-first) — fixed.** The CLOSE was left to `beginClose`'s forked thread while the drain began at
+  once; with the initiator's CLOSE already waiting behind the authenticate, the drain and the transport ended before
+  that thread ran: 401, then a bare end, 20/20 on every binding. `serveConnectionOn` now writes CLOSE before the drain
+  reads. (The oracle's P4-b / P1-e send their CLOSE only after reading ours, so they never saw it.)
+- **K-02c-3 (the drain's ends) — (v) fixed; (i)–(iv) held.** The (e) ticket was released at the decision, so a
+  draining session did not count toward (e) and (e) could not drop it; it is now held through the drain. Drain
+  deadline `Peer.drainDeadlineMs` = 30 s.
+- **Obligation 4 ((f) met at the decision) — held.** The (f) `timeout` wraps the exchange through the decision only.
+- **P7-a — held.** A CLOSE before the authenticate reads as `FrClosed` → `hangUp`, no byte.
+- **Tests:** `test/Draft6Spec.hs`, 25 examples; red before the fix: O2 ×3, K-02c-3 (v) ×3. Plants D6-1, D6-3, D6-4,
+  D6-6, D6-7 each turn their named rows red.
+- **Reading taken (may go back to arch):** P7's *"a CLOSE before the responder's first frame likewise"*: this
+  responder writes its first frame (`hello`) without reading, so a CLOSE the initiator sent before reading it is
+  read only after the hello is out; the hello is read as sent unasked, not as an answer, and nothing follows it.

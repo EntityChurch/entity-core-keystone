@@ -543,3 +543,27 @@ DRAFT 5 (§2's §4.2 bullet and §4.10(g) edit), on the DRAFT 3 build above.
   carrying record, lean subtracts every plaintext byte past the frame end, including a later inner message's 3-byte
   header (or a whole `CLOSE` message), which are not "bytes of later frames"; DRAFT 5 read literally counts them.
   (3) A refused session keeps its §4.10(e) slot through its drain (now up to 30 s, was up to (f)).
+
+## 2026-12-02 — core `-42-A` DRAFT 6 (not yet folded): the unit read whole, the drain's closed list, (f) at the decision, P7
+
+**Built to** `PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`
+DRAFT 6 (§2's §4.0, §4.2, §4.10(f)/(g) edits; §2a's three binding rows), on the DRAFT 5 build above.
+
+- **K-02c-1/K-02c-2 (count through the unit read whole): held already.** `SessionIO.bytesInToHere` on tls13 is
+  `raw_in − unconsumed − buf`: the record carrying the authenticate's end counts whole (header, inner type, tag) and
+  every plaintext byte after the end — a later inner message's `len16 ‖ type`, its body, a whole `CLOSE` — is given
+  back. DRAFT 5 reading (2) above is what DRAFT 6 now says. ecs and plain: the unit is the transport message, which
+  carries no later message. Test: `d6Cases` K-02c-2 rows, at the exact boundary (65,536 answered; 65,537 not).
+- **The refusal closes CLOSE-first: held already** (`serveConnection` `.refused`: refusal, `sendClose`, drain, since
+  before DRAFT 5; `d5Cases` K-02b-4 row 1 asserts the CLOSE).
+- **K-02c-3 (the drain's closed list): held already.** `drainUntilClosed` ends at `.close`, `.eof`, `.failed` and the
+  watchdog's drain deadline (30 s). §4.10(e) here refuses new sessions at its cap and evicts none, so (e) never drops a
+  draining session; the draining session holds its slot until the drain ends.
+- **(f) at the decision: fixed.** **Was:** the watchdog was re-armed to the drain deadline after the refusal was
+  written, so an (f) expiry between the decision and the end of that write ended the session with no byte. **Now:**
+  `preEstablish`'s `decided` re-arms it at the decision, before the write.
+- **P7-a: held already** (a `CLOSE` before the authenticate is `.closed` → `.dropped` → no byte).
+- **Readings taken:** (1) A `CLOSE` the initiator writes before it has read the responder's first frame still sees that
+  first frame: the responder writes it before reading anything, so it is not an answer to the `CLOSE`. (2) On ecs the
+  codec will not seal an unknown type or a `CLOSE` with a body, so those drain ends are driven on tls13 and plain only;
+  on ecs an opened message reaches the same `pullMessage` type arms (`.failed`), which are not driven separately there.

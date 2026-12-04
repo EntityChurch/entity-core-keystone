@@ -17,7 +17,6 @@ package peer
 import (
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	stdio "io"
@@ -46,15 +45,22 @@ const (
 	DrainDeadline = 30 * time.Second
 )
 
-// AuthenticateDeadline is §4.10 (f): time from accept to a verified `authenticate`
-// (RECOMMENDED 10 s). Past it the session is closed with no byte. A variable only so a
-// test can shorten it; nothing in the peer writes it.
+// AuthenticateDeadline is §4.10 (f): time from accept to the responder's decision on the
+// session's first `authenticate` (RECOMMENDED 10 s; PROPOSAL-POST-0.8.3.42-A DRAFT 6).
+// Past it, with no decision taken, the session is closed with no byte; once decided it
+// ends nothing (serveSession). BEFORE (until 2026-12-02): "to a verified `authenticate`".
+// A variable only so a test can shorten it; nothing in the peer writes it.
 var AuthenticateDeadline = 10 * time.Second
 
 // drainDeadline is what bounds a refused `authenticate`'s drain (§4.2, §4.0): the
 // declared DrainDeadline. A variable only so a test can shorten it; nothing in the peer
 // writes it.
 var drainDeadline = DrainDeadline
+
+// afterAuthenticateDecided, when set, runs at the responder between its decision on the
+// session's first `authenticate` and the answer's write. A test seam only (it lets a test
+// hold the decided-but-unanswered window open past §4.10(f)); nothing in the peer sets it.
+var afterAuthenticateDecided func()
 
 // DialEstablishDeadline is -41-B G14's §4.10 (i), this peer's declared value: the time
 // from starting a dial to a verified `authenticate` response — the TCP connect and the
@@ -94,10 +100,11 @@ type transportIO struct {
 	closing atomic.Bool
 	// peerClosed: the other end's CLOSE arrived (§4.0 (3)).
 	peerClosed atomic.Bool
-	// stopAuthDeadline, at a responder before establishment, stops the §4.10 (f) timer:
-	// a refused `authenticate` has been decided, and its drain is bounded by the drain
-	// deadline instead (drainAndClose). nil elsewhere.
-	stopAuthDeadline func() bool
+	// decide, at a responder before establishment, records the decision on the session's
+	// first `authenticate` — accepted or refused — and so discharges §4.10 (f): it reports
+	// false when (f) expired first (the transport is then already ended, with no byte),
+	// and once it has reported true the (f) timer ends nothing. nil elsewhere.
+	decide func() bool
 }
 
 // pendingCall is one outstanding outbound request: where its response goes, and the
@@ -760,9 +767,19 @@ func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 		return
 	}
 	p.admitUnauthenticated(raw) // (e)
-	var established atomic.Bool
+	// (f) is "time from accept to the responder's decision on the session's first
+	// `authenticate`" (PROPOSAL-POST-0.8.3.42-A DRAFT 6, §4.10(f); K-02c-3): the timer and
+	// the decision race for one state, and whichever takes it first wins — an (f) that
+	// expires ends the session with no byte; a decision taken first is answered, and the
+	// timer ends nothing after it, neither the answer's write nor a refusal's drain nor
+	// the accepted session.
+	// BEFORE (until 2026-12-02): the timer closed any session not yet ESTABLISHED, so a
+	// decision taken inside (f) whose answer was still being written when (f) expired
+	// lost its answer (accepted: the 200; refused: the coded refusal and its CLOSE).
+	const fAwaiting, fDecided, fExpired = 0, 1, 2
+	var fState atomic.Int32
 	deadline := time.AfterFunc(AuthenticateDeadline, func() { // (f)
-		if !established.Load() {
+		if fState.CompareAndSwap(fAwaiting, fExpired) {
 			_ = raw.Close()
 		}
 	})
@@ -784,7 +801,10 @@ func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 		return
 	}
 	tio := newTransportIO(sc)
-	tio.stopAuthDeadline = deadline.Stop
+	tio.decide = func() bool {
+		deadline.Stop()
+		return fState.CompareAndSwap(fAwaiting, fDecided)
+	}
 	c := &conn{onSession: true, binding: sc.Binding(), channel: sc.ChannelName(), suite: sc.Suite()}
 	tio.c = c
 	tio.signer = &p.identity
@@ -800,8 +820,6 @@ func (p *Peer) serveSession(raw net.Conn, l *Listener) {
 		tio.closeIO()
 		return
 	}
-	established.Store(true)
-	deadline.Stop()
 	sc.Established()
 	p.leaveUnauthenticated(raw)
 
@@ -869,10 +887,11 @@ func proofNamesThis(proof Entity, channel string, declared []byte) bool {
 
 // preEstablishment is §4.2's first rule at the responder: accept only `authenticate`
 // (and, after it is accepted, what is pipelined behind it — readLoop serves those).
-// Anything else ends the session with no frame. A frame refused before admission is
-// answered (§4.11 "and to `authenticate` …": the first frame has been sent) and the
-// session drains and closes; so does a refused `authenticate`, whose coded response is
-// written BEFORE the drain (§4.6). Returns true when the session is established.
+// Every other frame, and a CLOSE received before the `authenticate` (P7: Read returns
+// ErrPeerClosed and nothing is written), ends the session with no byte — no transport
+// message (§4.0, DRAFT 6). The `authenticate` refused — by the handler or at the receive
+// boundary — is answered, then closed CLOSE-first (drainAndClose). The decision, either
+// way, discharges §4.10(f) (tio.decide). Returns true when the session is established.
 func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 	tio.sc.BeginFrame()
 	payload, _, err := readFrameDeclared(tio.sc)
@@ -920,6 +939,12 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 			return false
 		}
 		status, code := preAdmissionRefusal(err)
+		if !tio.decide() {
+			return false // (f) expired before the decision: no byte
+		}
+		if afterAuthenticateDecided != nil {
+			afterAuthenticateDecided()
+		}
 		reqID, _ := salvageRequestID(payload)
 		tio.refusePreAdmission(reqID, nil, status, code)
 		p.drainAndClose(tio)
@@ -945,6 +970,12 @@ func (p *Peer) preEstablishment(tio *transportIO, c *conn) bool {
 		oc = errOutcome(400, "invalid_request", "member types")
 	} else {
 		oc = connectHandler{p}.authenticate(&dispatchCtx{exec: exec, conn: c, included: env.Included})
+	}
+	if !tio.decide() {
+		return false // (f) expired before the decision: no byte
+	}
+	if afterAuthenticateDecided != nil {
+		afterAuthenticateDecided()
 	}
 	requestID, _ := exec.Text("request_id")
 	if err := tio.writeResponse(NewEnvelope(MakeResponse(requestID, oc.status, oc.result), oc.included...), env.Name()); err != nil {
@@ -1001,38 +1032,42 @@ func (p *Peer) isConnectURI(uri string) bool {
 	return ok && c == "/"+p.localPeer+"/system/protocol/connect"
 }
 
-// drainAndClose follows a refused `authenticate` (§4.2): nothing was admitted, so CLOSE
-// goes at once; what is pipelined behind it is read and discarded, never admitted, until
-// the other end's CLOSE, the transport's end, or the drain deadline.
+// drainAndClose follows a refused `authenticate` (§4.2): nothing was admitted, so the
+// responder closes as §4.0 *Close* (2) closes a session — CLOSE first, then the drain.
 //
-// PROPOSAL-POST-0.8.3.42-A DRAFT 5 (K-02b-4, §4.2): "the drain discards what it reads and
-// holds none of it, so §4.10(g) does not end it: it ends at the initiator's `CLOSE`, at
-// the transport's end, or at the drain deadline (§4.0)". So the (g) bound is lifted
-// (Established lifts it: the session is not established, and nothing read here is ever
-// acted on), the (f) timer is stopped and the drain deadline set in its place, and each
-// frame is skipped by its declared length — never buffered, and no frame-size cap ends
-// the drain. A drain cut off by its deadline ends the transport without a further byte.
-// BEFORE (until 2026-12-02): the drain ran under the counting reader's (g) bound plus
-// PipelineSlack, so ErrBound ended it with input unread (P4-b's refusal could be lost to
-// the reset), it was bounded by the (f) timer already running, and it read each frame
-// whole up to §4.10(a)'s size.
+// PROPOSAL-POST-0.8.3.42-A DRAFT 6 (§4.2; K-02c-3): "it sends `CLOSE`, then drains,
+// discarding each transport message as it reads it and assembling no frame. The drain
+// holds nothing, so §4.10(g) does not end it, and §4.10(f) was met when the
+// `authenticate` was decided; it ends at the initiator's `CLOSE`, at the transport's
+// end, at a message §4.0 ends a session on, at the drain deadline (§4.0), or when
+// §4.10(e) drops the session, and at nothing else." So: (g) is lifted (Established lifts
+// it: the session is not established, and nothing read here is ever acted on); (f) was
+// already discharged by tio.decide at the decision; the read deadline is the declared
+// DrainDeadline (iv); and each Read takes at most the rest of ONE transport message's
+// body (tls13: of one record) and discards it. BeginFrame before every Read means no
+// frame boundary is ever assumed, so a CLOSE is the initiator's CLOSE wherever it falls
+// (ErrPeerClosed, (i)), a malformed message — failed protection, an unknown type, a CLOSE
+// with a body — is ErrFailed (iii), the transport's end is ErrTruncated (ii), and an
+// eviction under (e) closes the socket under the read (v; the session stays on the
+// unauthenticated list until serveSession returns). No frame length is read, so neither
+// an oversize nor an undecodable frame ends it. After any end the transport is closed by
+// the caller; at (i) nothing the initiator sent is left unread.
+// BEFORE (until 2026-12-02, DRAFT 5): it skipped frames by their declared 4-byte length,
+// so a CLOSE that arrived inside a declared frame was read as a malformed message (a
+// CLOSE "not on a frame boundary") rather than as the initiator's CLOSE — it still ended
+// the drain, but on tls13 without the close_notify that follows two crossed CLOSEs; and
+// it stopped the (f) timer here, after the refusal had been written, not at the decision.
 func (p *Peer) drainAndClose(tio *transportIO) {
-	if tio.stopAuthDeadline != nil {
-		tio.stopAuthDeadline()
-	}
 	_ = tio.sc.Raw().SetReadDeadline(time.Now().Add(drainDeadline))
 	tio.sc.Established()
 	if err := tio.sc.SendClose(); err != nil {
 		return
 	}
+	var discard [16 * 1024]byte
 	for {
 		tio.sc.BeginFrame()
-		var hdr [4]byte
-		if _, err := stdio.ReadFull(tio.sc, hdr[:]); err != nil {
-			return // the other end's CLOSE, the transport's end, or the deadline
-		}
-		if _, err := stdio.CopyN(stdio.Discard, tio.sc, int64(binary.BigEndian.Uint32(hdr[:]))); err != nil {
-			return
+		if _, err := tio.sc.Read(discard[:]); err != nil {
+			return // (i) ErrPeerClosed · (ii) ErrTruncated · (iii) ErrFailed · (iv) deadline · (v) evicted
 		}
 	}
 }

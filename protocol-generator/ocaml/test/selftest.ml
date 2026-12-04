@@ -819,6 +819,10 @@ let () =
   (* PROPOSAL-POST-0.8.3.42-A DRAFT 5 (2026-12-02): K-02b-3's hold, K-02b-4's drain and
      §4.2's only-the-first-authenticate, at every binding (test/m1_d5.ml). *)
   M1_d5.d5 ~check;
+  (* PROPOSAL-POST-0.8.3.42-A DRAFT 6 (2026-12-02): K-02c-1's count by the unit a binding
+     reads whole, (f) met at the decision, the drain's closed list of ends, P7-a, at every
+     binding (test/m1_d6.ml). *)
+  M1_d6.d6 ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -1055,6 +1059,10 @@ let () =
        two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
        that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
        m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     2918 = 2857 + 61 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 6: K-02c-1's count by the
+     unit a binding reads whole, (f) met at the decision, the drain's closed list of ends and
+     P7-a, at ecs, tls13, plain, test/m1_d6.ml: G 16, F4 6, X 12, M 12, E 6, P7 3, R 6 (the
+     antecedents included); 6 red before (F4), the rest held, each proved by a plant).
      2857 = 2827 + 30 (2026-12-02, PROPOSAL-POST-0.8.3.42-A DRAFT 5: K-02b-3's hold,
      K-02b-4's drain and only the first authenticate answered, at ecs, tls13, plain,
      test/m1_d5.ml: H 6, D 12, DD 6, F5 6; 10 red before, F5 held already).
@@ -1073,7 +1081,7 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2857 in
+  let floor = 2918 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

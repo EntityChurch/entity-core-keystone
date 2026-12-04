@@ -630,3 +630,14 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   pin. **Enforcement point:** pin-gate already refuses a published digest that is absent from `oracle-pin.env`, so a
   forward number cannot be published without its anchor. Nothing yet retires the `forward_` line when the cohort
   re-pins, so retire it by hand in that commit.
+
+- **A RE-PIN IS TWO EDITS TO `tools/oracle-pin.env`, AND THE SECOND ONE'S ABSENCE PRINTS AS "INCOMPLETE MEASUREMENT".**
+  (2026-12-02, the DRAFT 6 re-pin to `4d8a5999`.) `REPIN=1 tools/oracle-bootstrap.sh` installs the binaries and moves
+  NOTHING in the pin file; the census then exits 3 (*"the installed oracle is not the pinned oracle"*) until `ref`,
+  `commit` and `check_set_digest` are edited. After the census, the check-set gate fails all five with *"NOT scored on the
+  reference check set … INCOMPLETE MEASUREMENT"*, which reads like a starved run and is only the pin's
+  `core_executed_check_set_digest` still naming the old set. **Tell them apart before editing:** every report carries
+  the SAME new digest, `grep budget_exhausted` finds nothing, and a by-name diff against the committed reports shows
+  exactly the added rows (here: +`session_42a_p7a_preauth_close_no_byte`, nothing removed). Then write the new digest
+  and retire the old one. **Candidate check (not built):** the gate could print *"pin lags: all N report <digest>, none
+  starved"* instead of the starved-run message when that holds.
