@@ -51,8 +51,10 @@ REF = {'peer': 'ref', 'image': GO_IMAGE, 'build': '',
 
 def host_dir(p, run_caps, logdir):
     if p['peer'] == 'ref':
-        d = os.path.join(ROOT, 'output', 's4-oracles')
-        return d, '' if os.access(os.path.join(d, 'entity-peer'), os.X_OK) else 'no output/s4-oracles/entity-peer'
+        # REF_DIR selects a candidate's build (e.g. output/s4-oracles-cand-<sha>); the default is the
+        # PIN, so before a re-pin the ref column answers to the previous cut.
+        d = os.path.join(ROOT, os.environ.get('REF_DIR', os.path.join('output', 's4-oracles')))
+        return d, '' if os.access(os.path.join(d, 'entity-peer'), os.X_OK) else 'no %s/entity-peer' % os.path.relpath(d, ROOT)
     # The interop driver's hosts are reused ONLY on request: they are whatever tree they
     # were built from, and a stale host measures an older peer (2026-10-17: they predated
     # 2e617d3d's authenticate.grant fix).
@@ -160,7 +162,18 @@ def main():
     print('\n' + 'row'.ljust(w) + ''.join(n.ljust(26) for n in PEERS))
     for row in order:
         print(row.ljust(w) + ''.join(results[n].get(row, ('(not run)', ''))[0][:25].ljust(26) for n in PEERS))
-    print('\namend-probe: matrix and per-row details in %s' % os.path.relpath(logdir, ROOT))
+    # Every row where the seats disagree, printed and written whether or not it is the row
+    # under study. At 2026-10-17 a `targets: []` split sat in the matrix unreported because the
+    # matrix was read for the rows of interest; this list is what a report must account for.
+    split = [row for row in order if row != 'setup_session_grant' and len(PEERS) > 1 and
+             len({results[n].get(row, ('(not run)', ''))[0] for n in PEERS}) > 1]
+    with open(os.path.join(logdir, 'splits.tsv'), 'w') as f:
+        f.write('row\t' + '\t'.join(PEERS) + '\n')
+        for row in split:
+            f.write(row + '\t' + '\t'.join(results[n].get(row, ('(not run)', ''))[0] for n in PEERS) + '\n')
+    print('\namend-probe: %d of %d rows split across %s (splits.tsv): %s' %
+          (len(split), len(order), ' '.join(PEERS), ' '.join(split) if split else 'none'))
+    print('amend-probe: matrix and per-row details in %s' % os.path.relpath(logdir, ROOT))
     sys.exit(0 if all(not v for v in notes.values()) else 1)
 
 

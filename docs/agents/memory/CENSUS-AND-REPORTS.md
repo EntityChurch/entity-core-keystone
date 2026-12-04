@@ -588,3 +588,11 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   the profile nor the summary.* **Read a row's verdict from the JSON `severity`, and read the stream for what the
   JSON omits** (starved categories, `NEVER RAN`). Reproduction: `tools/spike/k29/gf4-cell.sh` on `spike/plain`;
   reported in our `-16-b` §7. **Enforcement point:** none at ours; the fix is go's reporter.
+
+- **A PROBE MATRIX READ FOR THE ROWS UNDER STUDY HIDES THE SPLIT IN THE ROW BESIDE IT (2026-10-18).** The
+  2026-10-17 `amend-probe` run held `s_narrow_targets_empty_array` at `400 path_required` on swift and `403` on the
+  other five seats. The report read the matrix for the Part B–D rows and swift's own defect, and never mentioned it.
+  It surfaced a day later only because the re-measure was diffed mechanically, every row where the seats disagree,
+  and it is now F152. **Enforcement point:** `tools/amend-probe/run.py` writes `splits.tsv` and prints every
+  disagreeing row at the end of a run. A report accounts for each of them: a ruling, an implemented-set
+  difference, or a finding. Replayed on the 2026-10-17 matrix, it lists the row.

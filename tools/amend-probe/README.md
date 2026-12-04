@@ -38,10 +38,12 @@ PEERS="ocaml" REPEAT=16 ONLY='^d[45]_' tools/amend-probe/run.py
   `output/channel-interop/bin/<peer>/host` instead — only when you know it is current: the
   first draft reused them by default and they predated the `authenticate.grant` fix.
 - **`ref`** is entity-core-go's reference peer, `output/s4-oracles/entity-peer` (the pinned
-  oracle build; `PROVENANCE.txt` says which commit), started as `refpeer.sh` starts it
+  oracle build; `PROVENANCE.txt` says which commit; `REF_DIR=output/s4-oracles-cand-<sha>` selects a
+  candidate instead — read the column against the cut you mean), started as `refpeer.sh` starts it
   (`-open-access`) plus `-accept-plain`, which is off by default there.
 - **Output.** Everything goes under `output/amend-probe/runs/<stamp>/`: `matrix.tsv`,
-  `<peer>.probe.log` (the per-row detail) and `<peer>.srv.log`.
+  `splits.tsv` (every row where the seats disagree — a report accounts for each one, not only the
+  rows it set out to read), `<peer>.probe.log` (the per-row detail) and `<peer>.srv.log`.
 - **One run at a time, and never alongside a census.** Ports, the host budget and podman are
   shared.
 

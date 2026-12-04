@@ -558,3 +558,12 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   fold, list each category the fold made normative and check its profile placement before trusting a core census;
   run misplaced ones by name under `full` and record them beside the row (matrix footnote ¹⁵ does). **Enforcement
   point: none yet** — routed to go (our `ROUTING-2026-10-13-a-…` §3 item 5) so the placement is fixed at the source.
+
+- **READ A PROBE'S `ref` COLUMN ONLY AFTER THE RE-PIN, AND RETIRE THE OLD DIGESTS AT EVERY RE-PIN (2026-10-18).**
+  `tools/amend-probe/` starts go's reference peer from `output/s4-oracles/`, the PINNED build. An early run before
+  the `ac298cd` re-pin compared M1 against the previous cut, so D-9's `deliver_token` row and the authored `d7` rows
+  read as splits that the new cut does not have. Separately, the `8dab8b9` and `0d18c3b` re-pins recorded their RE-PIN
+  notes but no `retired_*` entries in `tools/oracle-pin.env`. Both were added at the `ac298cd` re-pin, by hand.
+  **Enforcement point:** the order in the K-31-1 commit — install the pin, then run the probe; a `ref` read
+  against a candidate sets `REF_DIR=output/s4-oracles-cand-<sha>` (added to `run.py` the same day). The retired entries have none yet; a
+  candidate check is that every executed digest named in a RE-PIN note appears as current or `retired_*`.

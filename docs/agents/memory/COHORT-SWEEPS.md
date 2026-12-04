@@ -260,3 +260,16 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   reported green. **Rule: every builder brief names the commit its base must contain, and the builder proves it before
   its first edit.** Enforcement point: the brief (prose, not yet a check); a candidate check is a pre-merge
   `git merge-base --is-ancestor <brief-sha> <branch>` in whatever merges builder branches.
+
+- **A BUILDER'S AMBIGUITY LOG CAN SHELVE A RULED ITEM, AND A BUILDER'S GREEN ON THE ORACLE'S ROWS SAYS NOTHING
+  ABOUT AN INPUT THOSE ROWS DO NOT DRIVE (2026-10-18, K-31-1).** Five builders built amendment DRAFT 2, and all five
+  reported every one of go's eleven `session_amend_*` rows PASS. Two were still wrong on F128's order: an expired
+  capability at a path with no handler answered `403 capability_expired`, where the ruling's order puts `404` first.
+  lean's builder logged it as an open ambiguity (A-LEAN-K31-2, *"please decide it there"*) although the ruling it
+  was building states the order verbatim. go★'s builder never noticed. go's `f128` row has no expired-cap arm, so
+  the oracle could not see it; only `tools/amend-probe/`'s `f128_expired_cap_no_handler` row, run on the merged
+  tree, caught both. **Mechanism:** a builder measures against the instrument in its brief, and "the text does not
+  say" is cheaper to write than a re-read of the ruling. **Enforcement point (prose, until it is a check):** the
+  overseer reads every new `SPEC-AMBIGUITY-LOG.md` entry against the ruling text before merging, and when a pass
+  condition names an instrument (here the probe), that instrument runs on the merged tree before the packet,
+  whatever each builder's own measurement said.
