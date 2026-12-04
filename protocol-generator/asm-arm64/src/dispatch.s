@@ -12,6 +12,13 @@
 	.extern w_u8, w_map, w_arr, w_uint, w_txt, w_bstr, w_raw, w_cstr
 	.extern ec_ed25519_verify, ec_ed25519_sign, ec_peerid_format
 	.extern g_peerid, g_peerid_len, g_pubkey, g_seed, g_opengrants
+	// Exported for tools/pd2-test.c (the local PD-2 suite, R16), which drives the gate, the
+	// chain walk and serve_dispatch_outbound in-process against a captured write_all. Exporting
+	// changes no behaviour of the peer: these are the same .bss/.text symbols, made linkable.
+	.globl b_req, g_identity_hash, g_relaxp, g_haverelax, g_rid_ptr, g_rid_len
+	.globl b_hello_peer, g_hello_peer_len, pending_n
+	.globl store_get, store_put, record_hello_peer, seed_dispatch_entities
+	.globl serve_dispatch_outbound, peer_bootstrap, pd_gr_tab, pd_sig_tab
 	.section .rodata
 k_root:   .asciz "root"
 k_data:   .asciz "data"
@@ -239,6 +246,34 @@ ec_unsupported_chf:   .asciz "unsupported_content_hash_format"
 	.lcomm g_pgee,     48             // child link's granter hash, carried across one hop
 	.lcomm g_now,      8              // §5.5 `t` — sampled ONCE per verdict, never per link
 	.lcomm g_link_ch,  64             // recomputed content hash of the link under test
+	.lcomm g_rootpid_ptr, 8           // R7: the peer_id the chain ROOT must resolve to
+	.lcomm g_rootpid_len, 8
+	// ---- §1.4 PD-2 gate on the outbound sub-dispatch seam (0.8.2.31 sweep) ----
+	// Every buffer gets its OWN slot: a flat-memory layout where a length or an entity overlaps
+	// a hash reads as a peer refusal, not as a crash (the wasm-wat fixture defect, 2026-10-25).
+	.lcomm b_prel,      1024          // R3  peer-relative target path
+	.lcomm g_rell,      8
+	.lcomm b_gpath,     1024          // R4  the handler's own grant store key
+	.lcomm g_gpl,       8
+	.lcomm b_resk,      1088          // R10 Dimension 3's resource target system/handler/{rel}
+	.lcomm g_resl,      8
+	.lcomm b_tpeer,     128           // R11 target_peer
+	.lcomm g_tpeer_len, 8
+	.lcomm pd_gr_tab,   128           // R1  reentry_granters        8 × {entity ptr, ch ptr}
+	.lcomm pd_sig_tab,  128           // R1  reentry_cap_signatures  8 × {entity ptr, ch ptr}
+	.equ   PD_TAB_CAP,  8
+	.lcomm g_relaxp,    8             // R9  the `peers` scope Dimension 4 relaxes to; 0 = the target
+	.lcomm g_haverelax, 8             // R9  did the credential verify (separate from the scope)
+	.lcomm g_gate_args, 96            // R10 the gate predicate's argument block (see its header)
+	.lcomm g_dop_ptr,   8             // the operation actually relayed (C31)
+	.lcomm g_dop_len,   8
+	.lcomm g_hascred,   8             // R2  1 = the PRESENTED arm, 0 = the AMBIENT arm
+	.lcomm g_capch,     8             // the presented credential's content hash
+	.lcomm g_rcap_ent,  8             // the presented credential entity
+	.lcomm g_ngr,       8
+	.lcomm g_nsig,      8
+	.equ   BUNDLE_CAP,  1048576
+	.lcomm b_bundle,    1048576       // R6  the merged in-band `included` bundle (BOUNDED)
 	// ---- §6.2 CAP-5 / §5.6 MIN_DEFINED mint ceiling ----
 	.lcomm g_caller_td,  8            // the caller capability's token data (the bounding term)
 	.lcomm g_params_data, 8           // request params.data (carries ttl_ms)
@@ -1202,6 +1237,8 @@ k_target:  .asciz "target"
 k_reentry_capability: .asciz "reentry_capability"
 k_reentry_granter: .asciz "reentry_granter"
 k_reentry_cap_signature: .asciz "reentry_cap_signature"
+k_reentry_granters: .asciz "reentry_granters"
+k_reentry_cap_signatures: .asciz "reentry_cap_signatures"
 va_authenticate: .asciz "authenticate"
 ka_params: .asciz "params"
 ka_included: .asciz "included"
@@ -1353,13 +1390,13 @@ ka_ttl_ms:   .asciz "ttl_ms"
 	.lcomm esig_bytes,   64
 	.lcomm b_esig,       512
 	.lcomm esig_ch,      64
-	.lcomm do_incl_tab,  512
+	.lcomm do_incl_tab,  1024          // 2 + 1 + PD_TAB_CAP + PD_TAB_CAP entries × 40 B (19 < w_map's 24)
 	.lcomm g_rcap_hash,  8
 	.lcomm b_do_inner,   2048
 	.lcomm do_inner_ch,  64
 	.lcomm b_do_data,    4096
 	.lcomm do_data_ch,   64
-	.lcomm b_do_env,     8192
+	.lcomm b_do_env,     2097152       // bounded by BUNDLE_CAP: a credential that fit the bundle fits here
 	.lcomm g_root_ptr,   8
 	.lcomm g_dtarget_ptr, 8
 	.lcomm g_dtarget_len, 8
@@ -4537,6 +4574,18 @@ seed_dispatch_entities:
 	adr_l x2, va_dispatch
 	adr_l x3, s_iface_dout
 	bl   seed_vh
+	// R14 / §6.8 — each installed handler's OWN grant, bound beside it. EMPTY for echo, which
+	// never dispatches onward; NARROW for dispatch-outbound (see mint_own_grant). Runs per
+	// connection, after host.s has derived the identity — recipe C32's ordering, which the R5
+	// granter check in serve_dispatch_outbound makes observable.
+	adr_l x0, s_pat_echo
+	mov  x1, #20
+	mov  x2, #0
+	bl   mint_own_grant
+	adr_l x0, s_pat_dout
+	mov  x1, #33
+	mov  x2, #1
+	bl   mint_own_grant
 	ldp  x29, x30, [sp], #16
 	ret
 
@@ -4687,59 +4736,1514 @@ fill_incl:
 	ldp  x29, x30, [sp], #48
 	ret
 
-// serve_dispatch_outbound(x0 = exec) — §7a.2a: originate a reentry echo EXECUTE to the target
-// peer (the validator, same socket) using the handed-in reentry_capability, and record the
-// pending dispatch so its response is emitted when the echo reply arrives (handle_dispatch_response).
-	.type serve_dispatch_outbound, %function
-serve_dispatch_outbound:
+// =====================================================================================
+// ═══════════════ §1.4's PD-2 gate on the outbound sub-dispatch seam (0.8.2.31) ═══════════════
+//
+// ONE ARC, NOT TEN FUNCTIONS. Everything from here to serve_dispatch_outbound is one mechanism:
+// §1.4's requirement that `check_permission` run with ALL FOUR dimensions BEFORE a locally-
+// originated sub-dispatch leaves the peer, plus the two things that make it non-vacuous (§6.8's
+// narrow scaffold grant, minted by mint_own_grant) and drivable (§7a.1's plural carriers, read
+// by ent_list_field). Ported from the verified wasm-wat reference (src/dispatch.wat), with the
+// recipe's FIELD CORRECTIONS C1–C36 applied
+// (protocol-generator/shared/lifecycle/SWEEP-RECIPE-0.8.2.25-to-31.md).
+//
+// ⛔ THE DEFECT IT CLOSES IS WIRE-INVISIBLE AND THE ORACLE DOES NOT SEE IT. §6.8 says so in
+// terms: "the defect is wire-invisible, because both readings produce a well-formed response and
+// differ only in which authority was consulted." The oracle's dispatch_outbound_reentry check
+// going green is NOT evidence for any of this. tools/pd2-test.c is.
+// =====================================================================================
+
+// w_map_n(x1 = n) — a map head for ANY n < 65536 (w_map is the n < 24 form only). Leaf.
+	.type w_map_n, %function
+w_map_n:
+	cmp  x1, #24
+	b.hs 1f
+	mov  w9, #0xa0
+	orr  w9, w9, w1
+	strb w9, [x24], #1
+	ret
+1:	cmp  x1, #256
+	b.hs 2f
+	mov  w9, #0xb8
+	strb w9, [x24], #1
+	strb w1, [x24], #1
+	ret
+2:	mov  w9, #0xb9
+	strb w9, [x24], #1
+	lsr  w10, w1, #8
+	strb w10, [x24], #1
+	strb w1, [x24], #1
+	ret
+
+// -------------------------------------------------------------------------------------
+// R3 / §1.4 [MUST] (0.8.2.18) — peer_relative_of(x0 = uri, x1 = len, x2 = out) -> x0 = len.
+// The PEER-RELATIVE path of a target uri. §1.4 admits three spellings of one address —
+// `system/tree`, `/{peer}/system/tree`, `entity://{peer}/system/tree` — and Dimension 1's
+// handler pattern MUST be the peer-relative one, because a grant names HANDLERS and a handler
+// pattern never carries a peer segment. "Leaving the substitute to the implementation is a
+// silent-ALLOW divergence: one that is too permissive passes every probe."
+//
+// The order is recipe C18's: normalize the scheme → test the leading slash → test the first
+// segment → drop the slash. ⚠ AND THE TWO BRANCHES ARE NOT THE SAME CONDITIONAL (C18c): on
+// `entity://X/p` the authority is stripped UNCONDITIONALLY — it is the authority by URI
+// grammar, not a segment that happens to look like a peer-id — while on `/X/p` the first
+// segment comes off ONLY IF it is peer-id-shaped. An unconditional strip of the absolute form
+// turns `/system/tree` into `tree` and makes every self-minted grant unusable while the
+// handshake stays green (the smalltalk/forth defect). This function HAS an early return for
+// an already-relative input, so the "system/protocol/connect" test is inert against an
+// unconditional strip (C1) — tools/pd2-test.c drives all three spellings (C18's test set).
+//
+// A uri longer than 1000 bytes answers the EMPTY path, which matches no grant: fail closed
+// rather than overrun the 1 KiB caller buffers, on a value the caller controls.
+	.globl peer_relative_of
+	.type peer_relative_of, %function
+// x19 = cursor, x20 = remaining, x21 = out, x22 = segment length.
+peer_relative_of:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	cmp  x20, #1000
+	b.hi .Lpr_empty
+	cmp  x20, #9
+	b.lo .Lpr_abs
+	mov  x0, x19
+	adr_l x1, s_entity_scheme
+	mov  x2, #9
+	bl   memeq
+	cbz  x0, .Lpr_abs
+	add  x19, x19, #9
+	sub  x20, x20, #9
+	mov  x22, #0
+.Lpr_auth:
+	cmp  x22, x20
+	b.hs .Lpr_empty                  // authority with no path → no handler named
+	ldrb w9, [x19, x22]
+	cmp  w9, #0x2f
+	b.eq .Lpr_auth_done
+	add  x22, x22, #1
+	b    .Lpr_auth
+.Lpr_auth_done:
+	add  x22, x22, #1                // the authority AND its closing slash
+	add  x19, x19, x22
+	sub  x20, x20, x22
+	b    .Lpr_copy
+.Lpr_abs:
+	cbz  x20, .Lpr_empty
+	ldrb w9, [x19]
+	cmp  w9, #0x2f
+	b.ne .Lpr_copy                   // already peer-relative → itself (THE early return)
+	add  x19, x19, #1                // drop the leading slash
+	sub  x20, x20, #1
+	mov  x22, #0
+.Lpr_seg:
+	cmp  x22, x20
+	b.hs .Lpr_seg_done
+	ldrb w9, [x19, x22]
+	cmp  w9, #0x2f
+	b.eq .Lpr_seg_done
+	add  x22, x22, #1
+	b    .Lpr_seg
+.Lpr_seg_done:
+	// THE CONDITIONAL STRIP.
+	mov  x0, x19
+	mov  x1, x22
+	bl   is_peer_id
+	cbz  x0, .Lpr_copy
+	cmp  x22, x20
+	b.hs .Lpr_empty                  // "/{peer}" alone
+	add  x22, x22, #1
+	add  x19, x19, x22
+	sub  x20, x20, x22
+.Lpr_copy:
+	mov  x0, x21
+	mov  x1, x19
+	mov  x2, x20
+	bl   mcpy
+	mov  x0, x20
+	b    .Lpr_ret
+.Lpr_empty:
+	mov  x0, #0
+.Lpr_ret:
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// -------------------------------------------------------------------------------------
+// R4 / §6.8 — grant_path_for(x0 = pattern, x1 = len, x2 = out) -> x0 = key length | 0.
+// The store key of a handler's OWN grant. Tolerant of the pattern arriving ABSOLUTE
+// ("/{local}/P", what a §6.6 tree walk answers, because store keys are absolute) or
+// PEER-RELATIVE ("P", what R3 answers): a leading "/{local}/" is stripped first.
+//
+// ⚠ THE TOLERANCE IS THE POINT AND A GREP CANNOT SEE IT: concatenating the wrong spelling
+// yields a DOUBLED PEER SEGMENT whose lookup misses, fails closed as "no handler grant", and is
+// indistinguishable at the wire from a genuine authority refusal.
+//
+// The key is built in THIS PEER'S OWN STORE SPELLING (recipe C29), which here is ABSOLUTE:
+// reg_store canonicalizes every write through canon_path to "/{local}/{relative}", and
+// mint_own_grant binds the grant through reg_store at "system/capability/grants/{pattern}". So
+// the literal "/{local}/system/capability/grants/{pattern}" the recipe's SITE names IS this
+// peer's spelling — the opposite of wasm-wat's, whose store keys are peer-relative.
+	.globl grant_path_for
+	.type grant_path_for, %function
+// x19 = pattern, x20 = len, x21 = out, x22 = local peer_id length.
+grant_path_for:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	adr_l x9, g_peerid_len
+	ldr  x22, [x9]
+	add  x9, x22, #2
+	cmp  x20, x9
+	b.lo .Lgp_build
+	ldrb w9, [x19]
+	cmp  w9, #0x2f
+	b.ne .Lgp_build
+	add  x0, x19, #1
+	adr_l x1, g_peerid
+	mov  x2, x22
+	bl   memeq
+	cbz  x0, .Lgp_build
+	add  x9, x19, x22
+	ldrb w9, [x9, #1]
+	cmp  w9, #0x2f
+	b.ne .Lgp_build
+	add  x9, x22, #2
+	add  x19, x19, x9
+	sub  x20, x20, x9
+.Lgp_build:
+	cmp  x20, #800
+	b.hi .Lgp_none
+	mov  x0, x21
+	mov  w9, #0x2f
+	strb w9, [x0], #1
+	adr_l x1, g_peerid
+	mov  x2, x22
+	bl   mcpy
+	mov  w9, #0x2f
+	strb w9, [x0], #1
+	adr_l x1, p_cap_grants
+	mov  x2, #25
+	bl   mcpy
+	mov  x1, x19
+	mov  x2, x20
+	bl   mcpy
+	sub  x0, x0, x21
+	b    .Lgp_ret
+.Lgp_none:
+	mov  x0, #0
+.Lgp_ret:
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// -------------------------------------------------------------------------------------
+// R11 / §1.4 — extract_peer_of(x0 = uri, x1 = len, x2 = out (128), x3 = &len).
+// target_peer = extract_peer(uri, local_peer_id): on the SCHEMED spelling, the authority;
+// on the absolute spelling, the first segment when it is peer-id-shaped; otherwise the LOCAL
+// peer. Separate from derive_handler, which answers the same question for `data.uri` and also
+// sets the inbound handler globals; this one is a PARAMS field and must not disturb those.
+//
+// An authority that is EMPTY or longer than 128 bytes answers the EMPTY peer, never the local
+// one: it is not this peer, and answering "local" would let Dimension 4 pass vacuously on the
+// default {include:[local]}. The connection-remote fallback is applied by the CALLER, because
+// the gate predicate has no business knowing about connections.
+	.globl extract_peer_of
+	.type extract_peer_of, %function
+// x19 = cursor, x20 = remaining, x21 = out, x22 = &len, x23 = segment length.
+extract_peer_of:
+	stp  x29, x30, [sp, #-64]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	str  x23, [sp, #48]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	mov  x22, x3
+	cmp  x20, #9
+	b.lo .Lep_abs
+	mov  x0, x19
+	adr_l x1, s_entity_scheme
+	mov  x2, #9
+	bl   memeq
+	cbz  x0, .Lep_abs
+	add  x19, x19, #9
+	sub  x20, x20, #9
+	bl   .Lep_seglen
+	cbz  x23, .Lep_empty
+	cmp  x23, #128
+	b.hi .Lep_empty
+	b    .Lep_copy
+.Lep_abs:
+	cbz  x20, .Lep_local
+	ldrb w9, [x19]
+	cmp  w9, #0x2f
+	b.ne .Lep_local
+	add  x19, x19, #1
+	sub  x20, x20, #1
+	bl   .Lep_seglen
+	cmp  x23, #128
+	b.hi .Lep_local
+	mov  x0, x19
+	mov  x1, x23
+	bl   is_peer_id
+	cbz  x0, .Lep_local
+.Lep_copy:
+	mov  x0, x21
+	mov  x1, x19
+	mov  x2, x23
+	bl   mcpy
+	str  x23, [x22]
+	b    .Lep_ret
+.Lep_empty:
+	str  xzr, [x22]
+	b    .Lep_ret
+.Lep_local:
+	mov  x0, x21
+	adr_l x1, g_peerid
+	adr_l x9, g_peerid_len
+	ldr  x2, [x9]
+	bl   mcpy
+	adr_l x9, g_peerid_len
+	ldr  x9, [x9]
+	str  x9, [x22]
+.Lep_ret:
+	ldr  x23, [sp, #48]
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #64
+	ret
+// local leaf: x23 = length of the segment at x19 (up to '/' or x20). Clobbers x9.
+.Lep_seglen:
+	mov  x23, #0
+1:	cmp  x23, x20
+	b.hs 2f
+	ldrb w9, [x19, x23]
+	cmp  w9, #0x2f
+	b.eq 2f
+	add  x23, x23, #1
+	b    1b
+2:	ret
+
+// -------------------------------------------------------------------------------------
+// ent_ch(x0 = value) -> x0 = its 33-byte content_hash ptr | 0.
+// Does this value DECODE as a nested entity {data, type, content_hash: bstr(33)}? The
+// decodability test R1 needs, and the only one this substrate can ask: there is no typed
+// decoder to fail, only a shape to check. (The binding of that hash to the bytes is checked
+// later, at the single read site — included_key_binds — so a wrong hash is a MISS there.)
+	.globl ent_ch
+	.type ent_ch, %function
+ent_ch:
+	stp  x29, x30, [sp, #-32]!
+	mov  x29, sp
+	str  x19, [sp, #16]
+	mov  x19, x0
+	bl   read_head
+	cmp  x1, #5
+	b.ne .Lec_no
+	mov  x0, x19
+	adr_l x1, k_data
+	mov  x2, #4
+	bl   map_find
+	cbz  x0, .Lec_no
+	mov  x0, x19
+	adr_l x1, k_type
+	mov  x2, #4
+	bl   map_find
+	cbz  x0, .Lec_no
+	mov  x0, x19
+	adr_l x1, k_chash
+	mov  x2, #12
+	bl   map_find
+	cbz  x0, .Lec_no
+	bl   read_head                   // x0 = payload, x1 = major, x2 = len
+	cmp  x1, #2
+	b.ne .Lec_no
+	cmp  x2, #33
+	b.ne .Lec_no
+	b    .Lec_ret
+.Lec_no:
+	mov  x0, #0
+.Lec_ret:
+	ldr  x19, [sp, #16]
+	ldp  x29, x30, [sp], #32
+	ret
+
+// -------------------------------------------------------------------------------------
+// R1 / GUIDE-CONFORMANCE §7a.1 (0.8.2.19) — ent_list_field(x0 = params.data, x1 = PLURAL key,
+//   x2 = its len, x3 = SINGULAR key, x4 = its len, x5 = table (16 B/slot {entity, ch}),
+//   x6 = capacity) -> x0 = count; 0 means ABSENT.
+//
+// The PLURAL key is read first; where it is absent the SINGULAR spelling is accepted as a LIST
+// OF ONE. The plural exists because §1.4's multi-signature-root rule cannot be driven with a
+// single-credential carrier: "a K-of-N root is a GROUP's authority: its co-signers authorized
+// it too" — driving that input needs two granter identities and two signatures.
+//
+// ⛔ THE SINGULAR FALLBACK IS TRANSITIONAL AND ITS EXIT CONDITION IS NAMED — against BOTH
+// oracles (recipe C24): the PINNED oracle (78db4a9, executed set 7aa6f3de…) sends the SINGULAR
+// carriers; entity-core-go HEAD sends the PLURAL ones. A plural-only peer reads the triple as
+// absent at the pin, takes the ambient arm and refuses (measured on the go vanguard: 2 of 778
+// severities PASS → FAIL). Remove the fallback when tools/oracle-pin.env's `ref` names an
+// oracle whose dispatch-outbound probe sends the plural carriers, AND NOT BEFORE.
+//
+// An array whose members do not ALL decode is ABSENT, never a silently shorter list: a short
+// list would let a caller drop the one link the chain needs and have the peer answer on the
+// remainder. THREE independent branches reach that answer — not an array · empty · a member
+// that does not decode (plus over capacity) — and one malformed shape drives one of them, so
+// tools/pd2-test.c has a row per branch, and the "never shorter" row is ONE GOOD MEMBER PLUS
+// ONE BAD ONE (recipe C6: a one-member malformed array cannot tell the readings apart).
+	.globl ent_list_field
+	.type ent_list_field, %function
+// x19 = pd, x20 = singular key / index, x21 = singular len, x22 = table, x23 = cap,
+// x25 = element cursor, x26 = count.
+ent_list_field:
 	stp  x29, x30, [sp, #-80]!
 	mov  x29, sp
 	stp  x19, x20, [sp, #16]
 	stp  x21, x22, [sp, #32]
-	stp  x23, x24, [sp, #48]         // save x24 (global cursor)
-	mov  x19, x0                     // exec (was r12)
-	// pd = exec.params.data → x20 (was r13)
-	adr_l x1, k_params
-	mov  x2, #6
+	stp  x23, x25, [sp, #48]
+	str  x26, [sp, #64]
+	mov  x19, x0
+	mov  x20, x3
+	mov  x21, x4
+	mov  x22, x5
+	mov  x23, x6
+	// x1/x2 already = the plural key
 	bl   map_find
-	cbz  x0, .Lsdo_ret
+	cbnz x0, .Lelf_plural
+	// TRANSITIONAL singular fallback — a list of one.
+	mov  x0, x19
+	mov  x1, x20
+	mov  x2, x21
+	bl   map_find
+	cbz  x0, .Lelf_zero
+	mov  x25, x0
+	bl   ent_ch
+	cbz  x0, .Lelf_zero
+	str  x25, [x22]
+	str  x0, [x22, #8]
+	mov  x0, #1
+	b    .Lelf_ret
+.Lelf_plural:
+	bl   read_head                   // x0 = first element, x1 = major, x2 = count
+	cmp  x1, #4
+	b.ne .Lelf_zero                   // branch 1: not an array
+	cbz  x2, .Lelf_zero               // branch 2: EMPTY → absent
+	cmp  x2, x23
+	b.hi .Lelf_zero                   // over capacity → absent, never truncated
+	mov  x26, x2
+	mov  x25, x0
+	mov  x20, #0
+.Lelf_loop:
+	cmp  x20, x26
+	b.hs .Lelf_done
+	mov  x0, x25
+	bl   ent_ch
+	cbz  x0, .Lelf_zero               // branch 3: a member that does not decode
+	add  x9, x22, x20, lsl #4
+	str  x25, [x9]
+	str  x0, [x9, #8]
+	mov  x0, x25
+	bl   skip_value
+	mov  x25, x0
+	add  x20, x20, #1
+	b    .Lelf_loop
+.Lelf_done:
+	mov  x0, x26
+	b    .Lelf_ret
+.Lelf_zero:
+	mov  x0, #0
+.Lelf_ret:
+	ldr  x26, [sp, #64]
+	ldp  x23, x25, [sp, #48]
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #80
+	ret
+
+// -------------------------------------------------------------------------------------
+// R6 / GUIDE-CONFORMANCE §7a.2a — merge_bundle(x0 = envelope `included` | 0, x1 = credential
+//   entity, x2 = its content hash, x3 = granter count, x4 = signature count) -> x0 = bundle | 0.
+// Granters and signatures are read from pd_gr_tab / pd_sig_tab.
+//
+// The credential, its granters and its signatures arrive NESTED IN PARAMS (ratified shape (a),
+// in-band), not in envelope.included. §5.5's walk resolves links out of `included` BY HASH and
+// §5.8 has the authority chain travelling there, so a verifier handed the bare envelope cannot
+// resolve a link and EVERY credential reads as invalid. ⚠ A GREP CANNOT TELL YOU THIS IS RIGHT
+// AND THE WIRE CANNOT EITHER: the validator also carries the credential in the parent envelope,
+// so a mis-keyed bundle still passes the wire probe, working off a copy nobody put there (the
+// python vanguard). The only sound check is tools/pd2-test.c's: the credential resolves out of
+// the bundle, AND dropping its signature makes the chain unverifiable.
+//
+// KEY DISCIPLINE (recipe C8): this peer is §1.8 mechanism (b) — included_find_by_key RECOMPUTES
+// content_hash(type, data) at the single read site and answers a MISS on a mis-keyed entry —
+// so a wire-claimed hash that does not bind cannot smuggle an entity in under someone else's
+// address. The merge half still matters and is what is tested.
+//
+// ⛔ THE LOCAL PEER'S OWN IDENTITY IS A BUNDLE MEMBER (recipe C20). §5.5's per-link grantee
+// check needs the leaf grantee — US — to resolve to a system/peer, and a credential minted FOR
+// us names us. This peer's resolver reads `included` only and never stores its own identity,
+// so without this entry it would fail closed on every legitimate reentry credential, a symptom
+// indistinguishable from a genuine refusal. Added to the BUNDLE, never to the store: the store
+// route would also let an inbound cap rooted at us verify with its granter absent from
+// `included`, a loosening nobody asked for.
+//
+// Not canonically ordered and MAY carry a duplicate key (the credential appears in both the
+// envelope and params). Neither matters: it is never hashed or emitted, and every reader over
+// it scans linearly.
+//
+// ⚠ BOUNDED, because every byte of the envelope half is CALLER-CONTROLLED. The size is measured
+// before a byte is written and an over-size bundle answers 0, which the caller turns into a 403.
+// Fail-closed is the correct direction: the alternative is authorizing against a truncated one.
+	.globl merge_bundle
+	.type merge_bundle, %function
+// x19 = included | 0, x20 = cred, x21 = cred ch, x22 = ngr, x23 = nsig, x25 = need,
+// x26 = envelope pair count, x27 = index, x28 = scratch. x24 = the writer cursor (saved).
+merge_bundle:
+	stp  x29, x30, [sp, #-96]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	stp  x23, x24, [sp, #48]
+	stp  x25, x26, [sp, #64]
+	stp  x27, x28, [sp, #80]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	mov  x22, x3
+	mov  x23, x4
+	mov  x25, #0
+	mov  x26, #0
+	cbz  x19, .Lmb_cred
+	mov  x0, x19
+	bl   read_head
+	cmp  x1, #5
+	b.eq 1f
+	mov  x19, #0                     // not a map: contributes nothing
+	b    .Lmb_cred
+1:	mov  x26, x2
+	mov  x0, x19
+	bl   skip_value
+	sub  x25, x0, x19
+.Lmb_cred:
+	mov  x0, x20
+	bl   skip_value
+	sub  x9, x0, x20
+	add  x25, x25, x9
+	add  x25, x25, #34
+	mov  x27, #0
+.Lmb_m_gr:
+	cmp  x27, x22
+	b.hs 2f
+	adr_l x9, pd_gr_tab
+	add  x9, x9, x27, lsl #4
+	ldr  x28, [x9]
+	mov  x0, x28
+	bl   skip_value
+	sub  x9, x0, x28
+	add  x25, x25, x9
+	add  x25, x25, #34
+	add  x27, x27, #1
+	b    .Lmb_m_gr
+2:	mov  x27, #0
+.Lmb_m_sig:
+	cmp  x27, x23
+	b.hs 3f
+	adr_l x9, pd_sig_tab
+	add  x9, x9, x27, lsl #4
+	ldr  x28, [x9]
+	mov  x0, x28
+	bl   skip_value
+	sub  x9, x0, x28
+	add  x25, x25, x9
+	add  x25, x25, #34
+	add  x27, x27, #1
+	b    .Lmb_m_sig
+3:	// our own system/peer entry + every map head this writes
+	adr_l x9, g_peerdata_len
+	ldr  x9, [x9]
+	add  x25, x25, x9
+	add  x25, x25, #256
+	mov  x9, #BUNDLE_CAP
+	cmp  x25, x9
+	b.hi .Lmb_none
+	add  x9, x26, x22
+	add  x9, x9, x23
+	add  x9, x9, #2                  // + the credential + our own peer
+	mov  x10, #65535
+	cmp  x9, x10
+	b.hi .Lmb_none
+	// ---- write ----
+	adr_l x24, b_bundle
+	mov  x1, x9
+	bl   w_map_n
+	cbz  x19, .Lmb_w_cred
+	mov  x0, x19
+	bl   read_head                   // x0 = first pair
+	mov  x28, x0
+	mov  x0, x19
+	bl   skip_value                  // x0 = end of the map
+	sub  x2, x0, x28
+	mov  x1, x28
+	bl   w_raw                       // every envelope pair, verbatim
+.Lmb_w_cred:
+	mov  x1, x21
+	mov  x2, #33
+	bl   w_bstr
+	mov  x0, x20
+	bl   skip_value
+	sub  x2, x0, x20
+	mov  x1, x20
+	bl   w_raw
+	mov  x27, #0
+.Lmb_w_gr:
+	cmp  x27, x22
+	b.hs 4f
+	adr_l x9, pd_gr_tab
+	add  x9, x9, x27, lsl #4
+	ldr  x28, [x9]
+	ldr  x1, [x9, #8]
+	mov  x2, #33
+	bl   w_bstr
+	mov  x0, x28
+	bl   skip_value
+	sub  x2, x0, x28
+	mov  x1, x28
+	bl   w_raw
+	add  x27, x27, #1
+	b    .Lmb_w_gr
+4:	mov  x27, #0
+.Lmb_w_sig:
+	cmp  x27, x23
+	b.hs 5f
+	adr_l x9, pd_sig_tab
+	add  x9, x9, x27, lsl #4
+	ldr  x28, [x9]
+	ldr  x1, [x9, #8]
+	mov  x2, #33
+	bl   w_bstr
+	mov  x0, x28
+	bl   skip_value
+	sub  x2, x0, x28
+	mov  x1, x28
+	bl   w_raw
+	add  x27, x27, #1
+	b    .Lmb_w_sig
+5:	// C20 — our own identity
+	adr_l x1, g_identity_hash
+	mov  x2, #33
+	bl   w_bstr
+	adr_l x0, ta_peer
+	adr_l x1, b_peerdata
+	adr_l x9, g_peerdata_len
+	ldr  x2, [x9]
+	adr_l x3, g_identity_hash
+	bl   w_entity
+	adr_l x0, b_bundle
+	b    .Lmb_ret
+.Lmb_none:
+	mov  x0, #0
+.Lmb_ret:
+	ldp  x27, x28, [sp, #80]
+	ldp  x25, x26, [sp, #64]
+	ldp  x23, x24, [sp, #48]
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #96
+	ret
+
+// -------------------------------------------------------------------------------------
+// R9 / §1.4 — target_minted_relax(x0 = bundle, x1 = credential hash, x2 = target_peer,
+//   x3 = its length) -> x0 = 1 when EVERY clause holds (g_relaxp = the relaxation), else 0.
+// "What `peers` scope does this credential relax Dimension 4 to, if any."
+//
+// FAILING A CLAUSE RELAXES NOTHING. It is NOT an error and it does NOT refuse the dispatch —
+// §1.4: "a credential failing any of these is not presented authority, and the sub-dispatch is
+// decided on the handler's grant alone, unrelaxed." The walk's 401 carve-out is a RETURN VALUE
+// here and is read as "relaxes nothing" (recipe C15 / F89): it cannot leak out as a response.
+//
+// THE BOOLEAN AND THE SCOPE ARE SEPARATE ON PURPOSE. 0 is a legitimate scope RESULT — "relaxes
+// to the granter", the ordinary reentry shape "you may dispatch back to me" — so a lone pointer
+// return would collapse it into "relaxes nothing", the conflation that REFUSES A VALID REENTRY.
+//
+// The clauses:
+//   1  target_peer != local_peer. ⚠ UNOBSERVABLE WITH A FOREIGN-MINTED FIXTURE (recipe C4): at
+//      target == local the root frame is local too, so root trust already refuses a foreign
+//      chain. The discriminating fixture is a SELF-minted credential whose chain VERIFIES in the
+//      local frame (C26b) — tools/pd2-test.c pairs the two rows.
+//   2  the chain verifies END TO END IN THE TARGET'S FRAME (R7), which also means its root is
+//      not a multi-signature one (R8).
+//   3  not revoked — DISCHARGED INSIDE clause 2: the walk checks revocation per link, the leaf
+//      included (recipe C27), so it is not re-checked at a second, unplantable site.
+//   4  the LEAF's `grantee` is the LOCAL peer — passing our identity hash as the walk's leaf
+//      grantee asserts exactly that, and the walk also requires it to resolve to a system/peer.
+//   5  at least one grant entry, or there is nothing to relax TO.
+// The relaxation VALUE is the first entry's `peers` scope, or ABSENT → the granter, i.e. the
+// target: evaluated in the dispatcher's frame instead, "the arm REFUSES EVERY CREDENTIAL IT
+// EXISTS TO ACCEPT", a target-minted grant ordinarily carrying no `peers` at all.
+//
+// ⚠ ONE [MUST] IS DELIBERATELY ABSENT (recipe C5): §1.4 also requires a relaxing credential to
+// "authorize the request on its own four dimensions [MUST]". NO peer in the cohort implements
+// it; adding it unilaterally would partition the cohort. Registered upstream as F86 (open).
+	.globl target_minted_relax
+	.type target_minted_relax, %function
+// x19 = bundle, x20 = cred hash, x21 = tp, x22 = tpl.
+target_minted_relax:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	mov  x22, x3
+	adr_l x9, g_relaxp
+	str  xzr, [x9]
+	// 1 — nothing to relax when the target IS us.
+	adr_l x9, g_peerid_len
+	ldr  x9, [x9]
+	cmp  x22, x9
+	b.ne .Ltm_c2
+	mov  x0, x21
+	adr_l x1, g_peerid
+	mov  x2, x9
+	bl   memeq
+	cbnz x0, .Ltm_no
+.Ltm_c2:
+	// 2 + 3 + 4 — one walk, in the TARGET's frame, leaf granted to US.
+	mov  x0, x20
+	adr_l x1, g_identity_hash
+	mov  x2, x19
+	mov  x3, x21
+	mov  x4, x22
+	bl   verify_cap_rooted_at
+	cbnz x0, .Ltm_no                 // 403 OR 401: either way, relaxes nothing
+	// 5 — at least one grant entry
+	mov  x0, x19
+	mov  x1, x20
+	bl   included_find_by_key
+	cbz  x0, .Ltm_no
 	adr_l x1, k_data
 	mov  x2, #4
 	bl   map_find
-	cbz  x0, .Lsdo_ret
+	cbz  x0, .Ltm_no
+	adr_l x1, ka_grants
+	mov  x2, #6
+	bl   map_find
+	cbz  x0, .Ltm_no
+	bl   read_head                   // x0 = first entry, x1 = major, x2 = count
+	cmp  x1, #4
+	b.ne .Ltm_no
+	cbz  x2, .Ltm_no
+	adr_l x1, ka_peers
+	mov  x2, #5
+	bl   map_find                    // the relaxation scope, or 0 = ABSENT = the target
+	adr_l x9, g_relaxp
+	str  x0, [x9]
+	mov  x0, #1
+	b    .Ltm_ret
+.Ltm_no:
+	mov  x0, #0
+.Ltm_ret:
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// -------------------------------------------------------------------------------------
+// id_scope_ok(x0 = {include, exclude} scope map, x1 = id, x2 = len) -> x0 = 1|0.
+// §3.6 ID-kind: `include` must contain the id or a bare "*", and `exclude` must not. An
+// absent `include` grants nothing.
+	.type id_scope_ok, %function
+// x19 = scope, x20 = id, x21 = len.
+id_scope_ok:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	str  x21, [sp, #32]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	mov  x0, x19
+	adr_l x1, ka_include
+	mov  x2, #7
+	bl   map_find
+	cbz  x0, .Lis_no
+	mov  x1, x20
+	mov  x2, x21
+	bl   array_contains_star
+	cbz  x0, .Lis_no
+	mov  x0, x19
+	adr_l x1, ka_exclude
+	mov  x2, #7
+	bl   map_find
+	cbz  x0, .Lis_yes
+	mov  x1, x20
+	mov  x2, x21
+	bl   array_contains_star
+	cbnz x0, .Lis_no
+.Lis_yes:
+	mov  x0, #1
+	b    .Lis_ret
+.Lis_no:
+	mov  x0, #0
+.Lis_ret:
+	ldr  x21, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// peers_dim_ok(x0 = grant entry, x1 = target_peer, x2 = len) -> x0 = 1|0.
+// Dimension 4 on a HANDLER grant. An ABSENT `peers` scope (or one with no `include`, which is
+// how grants_permit reads it on the inbound path) defaults to {include:[local_peer_id]} and IS
+// STILL CHECKED: §1.4 forbids concluding from the inbound path's invariant that the dimension
+// is inert, because skipping it "authorizes a foreign namespace under a grant nobody scoped for
+// one."
+	.type peers_dim_ok, %function
+// x19 = grant, x20 = tp, x21 = tpl, x22 = peers scope.
+peers_dim_ok:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	mov  x0, x19
+	adr_l x1, ka_peers
+	mov  x2, #5
+	bl   map_find
+	cbz  x0, .Lpd_default
+	mov  x22, x0
+	adr_l x1, ka_include
+	mov  x2, #7
+	bl   map_find
+	cbz  x0, .Lpd_default
+	mov  x0, x22
+	mov  x1, x20
+	mov  x2, x21
+	bl   id_scope_ok
+	b    .Lpd_ret
+.Lpd_default:
+	adr_l x9, g_peerid_len
+	ldr  x9, [x9]
+	cmp  x21, x9
+	b.ne .Lpd_no
+	mov  x0, x20
+	adr_l x1, g_peerid
+	mov  x2, x9
+	bl   memeq
+	b    .Lpd_ret
+.Lpd_no:
+	mov  x0, #0
+.Lpd_ret:
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// path_dim_ok(x0 = grant entry, x1 = dimension key, x2 = key len, x3 = subject, x4 = len)
+//   -> x0 = 1|0. A PATH-kind dimension (`handlers` or `resources`), both frames LOCAL — the
+// grant is one WE issued, and the subject is a path into our own namespace. An unmatchable
+// exclude (§5.4's sentinel) excludes everything; otherwise include must cover the subject and
+// exclude must not.
+	.type path_dim_ok, %function
+// x19 = grant → scope, x20 = subject, x21 = len, x22 = exclude | 0.
+path_dim_ok:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	mov  x20, x3
+	mov  x21, x4
+	bl   map_find                    // x0 = grant, x1/x2 = the dimension key
+	cbz  x0, .Lpdo_no
+	mov  x19, x0
+	adr_l x1, ka_exclude
+	mov  x2, #7
+	bl   map_find
+	mov  x22, x0
+	cbz  x22, 1f
+	adr_l x1, g_peerid
+	adr_l x9, g_peerid_len
+	ldr  x2, [x9]
+	bl   excl_unmatchable
+	cbnz x0, .Lpdo_no
+1:	mov  x0, x19
+	adr_l x1, ka_include
+	mov  x2, #7
+	bl   map_find
+	cbz  x0, .Lpdo_no
+	mov  x1, x20
+	mov  x2, x21
+	bl   patterns_cover_local
+	cbz  x0, .Lpdo_no
+	cbz  x22, .Lpdo_yes
+	mov  x0, x22
+	mov  x1, x20
+	mov  x2, x21
+	bl   patterns_cover_local
+	cbnz x0, .Lpdo_no
+.Lpdo_yes:
+	mov  x0, #1
+	b    .Lpdo_ret
+.Lpdo_no:
+	mov  x0, #0
+.Lpdo_ret:
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// -------------------------------------------------------------------------------------
+// R10 / §1.4 "The enforcement point" [MUST] (0.8.2.17, corrected 0.8.2.19) —
+// check_outbound_sub_dispatch(x0 = argument block) -> x0 = 1 ALLOW | 0 REFUSE.
+// `check_permission` with ALL FOUR DIMENSIONS, on the EXECUTING HANDLER'S OWN GRANT (§6.8), in
+// the LOCAL frame, before the sub-dispatch leaves the peer. A PURE predicate (recipe C12, the
+// SITE's shape): the store reads, the clock and the revocation read belong to the caller. The
+// argument block (eleven values do not fit AAPCS64's eight argument registers):
+//   [0]  handler grant token data     [8]  handler pattern (peer-relative, R3)  [16] its len
+//   [24] operation relayed            [32] its len
+//   [40] resource target              [48] its len    (system/handler/{rel})
+//   [56] target_peer                  [64] its len
+//   [72] haverelax (R9 verified?)     [80] relaxation scope | 0 = the target
+//
+// ONE GATE AND ONE EXEMPTION. The handler's grant is the gate on all four dimensions; a valid
+// capability minted BY THE TARGET relaxes Dimension 4 and ONLY Dimension 4. "The target answers
+// WHERE; the handler's grant still answers WHAT." The relaxation is consulted at step 4, only
+// after 1–3 have passed, so no credential can stand in for Dimensions 1–3.
+//
+// §3.6's NORMATIVE dimension→matcher mapping (recipe C23): `handlers` and `resources` are
+// PATH-scope, `operations` and `peers` ID-scope. ⚠ This peer's INBOUND grants_permit matches
+// `handlers.include` with the literal-or-"*" ID matcher — a divergence logged in
+// status/SPEC-AMBIGUITY-LOG.md and deliberately NOT fixed inside this sweep; the two readings
+// agree on every well-formed grant the oracle drives.
+//
+// ⭐ THE DISCRIMINATING VECTOR: "a VALID CREDENTIAL presented to a handler whose own grant does
+// not cover the request → MUST refuse." And one BYPASS row is not enough — tools/pd2-test.c
+// drives one PER DIMENSION with the pattern and the resource decoupled (recipe C2/C16), each
+// paired with an antecedent through the same call (C26).
+	.globl check_outbound_sub_dispatch
+	.type check_outbound_sub_dispatch, %function
+// x19 = args, x20 = grant cursor, x21 = remaining grants.
+check_outbound_sub_dispatch:
+	stp  x29, x30, [sp, #-48]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	str  x21, [sp, #32]
+	mov  x19, x0
+	ldr  x0, [x19]
+	cbz  x0, .Lcos_no
+	adr_l x1, ka_grants
+	mov  x2, #6
+	bl   map_find
+	cbz  x0, .Lcos_no
+	bl   read_head
+	cmp  x1, #4
+	b.ne .Lcos_no
+	mov  x20, x0
+	mov  x21, x2
+.Lcos_loop:
+	cbz  x21, .Lcos_no
+	// Dimension 1 — `handlers` against the PEER-RELATIVE target pattern, PATH-kind.
+	mov  x0, x20
+	adr_l x1, ka_handlers
+	mov  x2, #8
+	ldr  x3, [x19, #8]
+	ldr  x4, [x19, #16]
+	bl   path_dim_ok
+	cbz  x0, .Lcos_next
+	// Dimension 2 — `operations` against the operation relayed, ID-kind. No sentinel test:
+	// §5.2 forbids putting an operation name through the §5.4 path transforms.
+	mov  x0, x20
+	adr_l x1, ka_operations
+	mov  x2, #10
+	bl   map_find
+	cbz  x0, .Lcos_next
+	ldr  x1, [x19, #24]
+	ldr  x2, [x19, #32]
+	bl   id_scope_ok
+	cbz  x0, .Lcos_next
+	// Dimension 3 — `resources` against system/handler/{rel}, PATH-kind, both frames LOCAL.
+	mov  x0, x20
+	adr_l x1, ka_resources
+	mov  x2, #9
+	ldr  x3, [x19, #40]
+	ldr  x4, [x19, #48]
+	bl   path_dim_ok
+	cbz  x0, .Lcos_next
+	// Dimension 4 — `peers` against target_peer; ABSENT defaults to {include:[local]}, checked.
+	mov  x0, x20
+	ldr  x1, [x19, #56]
+	ldr  x2, [x19, #64]
+	bl   peers_dim_ok
+	cbnz x0, .Lcos_yes
+	// ...or the target-minted relaxation covers it. CONSULTED HERE AND ONLY HERE.
+	ldr  x9, [x19, #72]
+	cbz  x9, .Lcos_next
+	ldr  x0, [x19, #80]
+	cbz  x0, .Lcos_yes                // ABSENT `peers` on the credential → its granter → the target
+	ldr  x1, [x19, #56]
+	ldr  x2, [x19, #64]
+	bl   id_scope_ok                 // C16: a relaxation naming a DIFFERENT peer relaxes nothing here
+	cbnz x0, .Lcos_yes
+.Lcos_next:
+	mov  x0, x20
+	bl   skip_value
+	mov  x20, x0
+	sub  x21, x21, #1
+	b    .Lcos_loop
+.Lcos_yes:
+	mov  x0, #1
+	b    .Lcos_ret
+.Lcos_no:
+	mov  x0, #0
+.Lcos_ret:
+	ldr  x21, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// -------------------------------------------------------------------------------------
+// R14 / §6.8 (0.8.2.24) + GUIDE-CONFORMANCE §7a.1's scaffold contract —
+// mint_own_grant(x0 = pattern cstr, x1 = its len, x2 = narrow?).
+// Mints and binds a handler's OWN grant at system/capability/grants/{pattern} (plus its §3.5
+// signature at the invariant pointer system/signature/{hex(hash)}, the same pair serve_register
+// writes, so anything walking this grant AS A CHAIN resolves its root signature).
+//
+// ⛔ THIS IS A CREATE, NOT A NARROW (recipe C19): before this sweep NO handler on this peer had
+// a grant entity at all — system/capability/grants/{pattern} was written only by serve_register.
+// R5 without this answers 403 on every dispatch.
+//
+// `narrow` selects between the two shapes, so this reads as a TABLE rather than as a special
+// case: EMPTY grants for a handler that never dispatches onward, and for
+// system/validate/dispatch-outbound the NARROW grant:
+//     handlers   = { include: ["system/validate/echo"] }
+//     resources  = { include: ["system/handler/system/validate/echo"] }
+//     operations = { include: ["echo"] }
+//     ⭐ peers    = ABSENT — THE LOAD-BEARING LINE (recipe C28): it is what makes Dimension 4
+//                  default to {include:[local]} and be checked, which is what makes a
+//                  target-minted credential the ONLY way a foreign target passes. Write
+//                  {include:["*"]} here and every gate row still passes with the dimension
+//                  silently unmeasured.
+// ⚠ AN EMPTY GRANT AND A WIDE GRANT FAIL IN OPPOSITE DIRECTIONS AND BOTH LOOK FINE. Empty → the
+// gate refuses the legitimate probe (loud). WIDE → the gate accepts everything and the BYPASS
+// test CANNOT FIRE, because consulting the grant and skipping it give the same answer. The
+// second is the one that ships; the narrowness is a MEASUREMENT property.
+//
+// ⚠ ORDERING (recipe C32): the grant names granter/grantee = g_identity_hash and is signed with
+// g_seed. It is minted from seed_dispatch_entities, which conn_serve calls per connection —
+// AFTER host.s main has derived the identity (ec_ed25519_seed_to_pubkey → ec_peerid_format →
+// peer_bootstrap) and before LISTENING. A grant minted before that would be granted by all
+// zeroes and signed by an unkeyed seed; serve_dispatch_outbound's R5 granter check is what makes
+// that ordering hazard OBSERVABLE rather than silently gating like the real grant.
+	.globl mint_own_grant
+	.type mint_own_grant, %function
+// x19 = pattern, x20 = len, x21 = narrow, x22 = entity length. x24 = cursor (saved).
+mint_own_grant:
+	stp  x29, x30, [sp, #-64]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	str  x24, [sp, #48]
+	mov  x19, x0
+	mov  x20, x1
+	mov  x21, x2
+	bl   now_ms
+	adr_l x9, g_created
+	str  x0, [x9]
+	// token data {grants, grantee, granter, created_at} — canonical key order, the shape
+	// serve_register's WRITE 3 uses.
+	adr_l x24, b_htok_data
+	mov  x1, #4
+	bl   w_map
+	adr_l x0, ka_grants
+	bl   w_cstr
+	cbz  x21, .Lmo_empty
+	mov  x1, #1
+	bl   w_arr
+	mov  x1, #3
+	bl   w_map
+	// canonical key order inside the entry: handlers(8) < resources(9) < operations(10)
+	adr_l x0, ka_handlers
+	bl   w_cstr
+	mov  x1, #1
+	bl   w_map
+	adr_l x0, ka_include
+	bl   w_cstr
+	mov  x1, #1
+	bl   w_arr
+	adr_l x0, s_pat_echo
+	bl   w_cstr
+	adr_l x0, ka_resources
+	bl   w_cstr
+	mov  x1, #1
+	bl   w_map
+	adr_l x0, ka_include
+	bl   w_cstr
+	mov  x1, #1
+	bl   w_arr
+	adr_l x0, s_iface_echo
+	bl   w_cstr
+	adr_l x0, ka_operations
+	bl   w_cstr
+	mov  x1, #1
+	bl   w_map
+	adr_l x0, ka_include
+	bl   w_cstr
+	mov  x1, #1
+	bl   w_arr
+	adr_l x0, va_echo
+	bl   w_cstr
+	b    .Lmo_tail
+.Lmo_empty:
+	mov  x1, #0
+	bl   w_arr
+.Lmo_tail:
+	adr_l x0, ka_grantee
+	bl   w_cstr
+	adr_l x1, g_identity_hash
+	mov  x2, #33
+	bl   w_bstr
+	adr_l x0, ka_granter
+	bl   w_cstr
+	adr_l x1, g_identity_hash
+	mov  x2, #33
+	bl   w_bstr
+	adr_l x0, ka_created
+	bl   w_cstr
+	adr_l x9, g_created
+	ldr  x1, [x9]
+	bl   w_uint
+	adr_l x9, b_htok_data
+	sub  x3, x24, x9
+	adr_l x9, g_htoklen
+	str  x3, [x9]
+	adr_l x0, ta_token
+	mov  x1, #23
+	adr_l x2, b_htok_data
+	adr_l x9, g_htoklen
+	ldr  x3, [x9]
+	adr_l x4, htok_ch
+	bl   mk_entity
+	mov  x22, x0
+	adr_l x0, p_cap_grants
+	mov  x1, #25
+	mov  x2, x19
+	mov  x3, x20
+	bl   pcat                        // x0 = b_hpath, x2 = len
+	mov  x1, x2
+	adr_l x2, b_ent_scratch
+	mov  x3, x22
+	bl   reg_store
+	// the grant's own signature
+	adr_l x0, g_seed
+	adr_l x1, htok_ch
+	mov  x2, #33
+	adr_l x3, htok_sig
+	bl   ec_ed25519_sign
+	adr_l x24, b_hsig_data
+	mov  x1, #4
+	bl   w_map
+	adr_l x0, ka_signer
+	bl   w_cstr
+	adr_l x1, g_identity_hash
+	mov  x2, #33
+	bl   w_bstr
+	adr_l x0, ka_target
+	bl   w_cstr
+	adr_l x1, htok_ch
+	mov  x2, #33
+	bl   w_bstr
+	adr_l x0, ka_algo
+	bl   w_cstr
+	adr_l x0, v_ed25519
+	bl   w_cstr
+	adr_l x0, ka_sig
+	bl   w_cstr
+	adr_l x1, htok_sig
+	mov  x2, #64
+	bl   w_bstr
+	adr_l x9, b_hsig_data
+	sub  x3, x24, x9
+	adr_l x9, g_tmplen
+	str  x3, [x9]
+	adr_l x0, ta_sig
+	mov  x1, #16
+	adr_l x2, b_hsig_data
+	adr_l x9, g_tmplen
+	ldr  x3, [x9]
+	adr_l x4, hsig_ch
+	bl   mk_entity
+	mov  x22, x0
+	adr_l x0, htok_ch
+	adr_l x1, b_hex
+	bl   hexenc
+	adr_l x0, p_sig_slash
+	mov  x1, #17
+	adr_l x2, b_hex
+	mov  x3, #66
+	bl   pcat
+	mov  x1, x2
+	adr_l x2, b_ent_scratch
+	mov  x3, x22
+	bl   reg_store
+	ldr  x24, [sp, #48]
+	ldp  x21, x22, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #64
+	ret
+
+// fill_incl_ent(x0 = 40-byte emit_sorted_included entry, x1 = nested entity, x2 = its content
+// hash, x3 = type cstr) — the same entry layout fill_incl builds from a parent[key], built from
+// an entity pointer the R1 tables already hold.
+	.type fill_incl_ent, %function
+// x19 = entry, x20 = entity.
+fill_incl_ent:
+	stp  x29, x30, [sp, #-32]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	mov  x19, x0
+	mov  x20, x1
+	str  x2, [x19]
+	str  x2, [x19, #32]
+	str  x3, [x19, #8]
+	mov  x0, x20
+	adr_l x1, k_data
+	mov  x2, #4
+	bl   map_find
+	str  x0, [x19, #16]
+	cbz  x0, 1f
+	bl   skip_value
+	ldr  x9, [x19, #16]
+	sub  x0, x0, x9
+1:	str  x0, [x19, #24]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #32
+	ret
+
+// serve_dispatch_outbound(x0 = exec) — §7a.2a: originate a reentry echo EXECUTE to the target
+// peer (the validator, same socket) and record the pending dispatch so its response is emitted
+// when the echo reply arrives (handle_dispatch_response).
+//
+// Since the 0.8.2.31 sweep the EXECUTE leaves ONLY after §1.4's PD-2 gate allows it. In order:
+//   params read · R1 carriers · R2 all-or-none · R3 peer-relative target · R11 target_peer ·
+//   R4/R5 the handler's OWN grant (absent, or not granted by us → refuse) · R6 the merged
+//   bundle · R9 the relaxation · R10 the four-dimension gate · R13 403 capability_denied ·
+//   R12 no `capability` field on the ambient arm.
+	.type serve_dispatch_outbound, %function
+// x19 = exec, x20 = params.data, x21 = handler grant token data / table base, x22 = scratch,
+// x25 = credential hash | 0, x26 = credential entity | 0, x27 = granter count, x28 = sig count.
+serve_dispatch_outbound:
+	stp  x29, x30, [sp, #-96]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	stp  x23, x24, [sp, #48]         // save x24 (global cursor)
+	stp  x25, x26, [sp, #64]
+	stp  x27, x28, [sp, #80]
+	mov  x19, x0                     // exec
+	// ---- params.data. A dispatch-outbound with no params is a malformed REQUEST, answered
+	//      400 invalid_params — it used to return here having sent NOTHING, a §4.9(c) silent
+	//      drop billed to the caller's deadline. Same for a missing/non-text `target` (recipe
+	//      C13: the spec assigns it no code; this peer previously answered nothing at all).
+	adr_l x1, k_params
+	mov  x2, #6
+	bl   map_find
+	cbz  x0, .Lsdo_400
+	adr_l x1, k_data
+	mov  x2, #4
+	bl   map_find
+	cbz  x0, .Lsdo_400
 	mov  x20, x0                     // pd
-	// target text
+	// target (text, bounded — it is copied into fixed 1 KiB buffers below)
 	adr_l x1, k_target
 	mov  x2, #6
 	bl   map_find
-	cbz  x0, .Lsdo_ret
-	bl   get_text                    // x0=ptr, x2=len
+	cbz  x0, .Lsdo_400
+	bl   read_head                   // x0 = bytes, x1 = major, x2 = len
+	cmp  x1, #3
+	b.ne .Lsdo_400
+	cmp  x2, #1000
+	b.hi .Lsdo_400
 	adr_l x9, g_dtarget_ptr
 	str  x0, [x9]
 	adr_l x9, g_dtarget_len
 	str  x2, [x9]
-	// rcap_hash = reentry_capability.content_hash
+	// value — R2: `value` missing is its OWN 400 invalid_params, separate from the credential
+	// ladder. Bounded: it becomes the echo params entity in the 2 KiB b_eparams.
+	mov  x0, x20
+	adr_l x1, k_value
+	mov  x2, #5
+	bl   map_find
+	cbz  x0, .Lsdo_400
+	mov  x21, x0
+	bl   skip_value
+	sub  x2, x0, x21
+	cmp  x2, #1024
+	b.hi .Lsdo_400
+	adr_l x9, g_dvalue_ptr
+	str  x21, [x9]
+	adr_l x9, g_dvalue_len
+	str  x2, [x9]
+	// the operation to relay (recipe C31). Defaults to `echo` — the scaffold's own downstream
+	// op — but an explicit params.operation is honoured, BECAUSE THE GATE MUST AUTHORIZE WHAT
+	// ACTUALLY LEAVES: hardcoding `echo` while gating on it makes Dimension 2 undrivable from
+	// the wire, so the operation-shaped BYPASS row could never be sent.
+	adr_l x9, va_echo
+	adr_l x10, g_dop_ptr
+	str  x9, [x10]
+	mov  x9, #4
+	adr_l x10, g_dop_len
+	str  x9, [x10]
+	mov  x0, x20
+	adr_l x1, k_op
+	mov  x2, #9
+	bl   map_find
+	cbz  x0, .Lsdo_r1
+	bl   read_head
+	cmp  x1, #3
+	b.ne .Lsdo_400
+	cmp  x2, #64
+	b.hi .Lsdo_400
+	adr_l x9, g_dop_ptr
+	str  x0, [x9]
+	adr_l x9, g_dop_len
+	str  x2, [x9]
+.Lsdo_r1:
+	// ---- R1: the three in-band authority carriers, PLURAL first, singular as a list of one --
+	mov  x25, #0
 	mov  x0, x20
 	adr_l x1, k_reentry_capability
 	mov  x2, #18
 	bl   map_find
-	cbz  x0, .Lsdo_ret
-	adr_l x1, k_chash
-	mov  x2, #12
-	bl   map_find
-	cbz  x0, .Lsdo_ret
-	bl   get_text
-	adr_l x9, g_rcap_hash
-	str  x0, [x9]
-	// ---- echo params entity {data:<value map>, type:primitive/any, content_hash} ----
+	mov  x26, x0
+	cbz  x26, 1f
+	bl   ent_ch
+	mov  x25, x0
+	cbnz x25, 1f
+	mov  x26, #0                     // does not decode as a nested entity → ABSENT
+1:	mov  x0, x20
+	adr_l x1, k_reentry_granters
+	mov  x2, #16
+	adr_l x3, k_reentry_granter
+	mov  x4, #15
+	adr_l x5, pd_gr_tab
+	mov  x6, #PD_TAB_CAP
+	bl   ent_list_field
+	mov  x27, x0
 	mov  x0, x20
-	adr_l x1, k_value
-	mov  x2, #5
-	bl   find_raw                    // x0=value map ptr, x2=len
-	adr_l x9, g_dvalue_ptr
+	adr_l x1, k_reentry_cap_signatures
+	mov  x2, #22
+	adr_l x3, k_reentry_cap_signature
+	mov  x4, #21
+	adr_l x5, pd_sig_tab
+	mov  x6, #PD_TAB_CAP
+	bl   ent_list_field
+	mov  x28, x0
+	// ---- R2: the credential triple is ALL-OR-NONE. 3 → PRESENTED, 0 → AMBIENT, 1 or 2 →
+	// 400 invalid_params. A partial credential is MALFORMED, NOT AMBIENT: reading it as ambient
+	// would silently downgrade a caller's intent. An EMPTY array counts as absent (R1).
+	// ⚠ Nothing in the pinned 778-check set drives this input; tools/pd2-test.c does.
+	mov  x9, #0
+	cbz  x26, 2f
+	add  x9, x9, #1
+2:	cbz  x27, 3f
+	add  x9, x9, #1
+3:	cbz  x28, 4f
+	add  x9, x9, #1
+4:	mov  x10, #0
+	cbz  x9, 5f
+	cmp  x9, #3
+	b.ne .Lsdo_400
+	mov  x10, #1
+5:	adr_l x11, g_hascred
+	str  x10, [x11]
+	adr_l x11, g_capch
+	str  x25, [x11]
+	adr_l x11, g_rcap_ent
+	str  x26, [x11]
+	adr_l x11, g_ngr
+	str  x27, [x11]
+	adr_l x11, g_nsig
+	str  x28, [x11]
+	// ---- R3: Dimension 1's pattern AND the resource target both derive from the PEER-RELATIVE
+	// target. The validator sends the SCHEMED absolute form; a handler pattern never carries a
+	// peer segment.
+	adr_l x9, g_dtarget_ptr
+	ldr  x0, [x9]
+	adr_l x9, g_dtarget_len
+	ldr  x1, [x9]
+	adr_l x2, b_prel
+	bl   peer_relative_of
+	adr_l x9, g_rell
 	str  x0, [x9]
-	adr_l x9, g_dvalue_len
-	str  x2, [x9]
+	adr_l x0, b_resk
+	adr_l x1, p_hnd_slash
+	mov  x2, #15
+	bl   mcpy
+	adr_l x1, b_prel
+	adr_l x9, g_rell
+	ldr  x2, [x9]
+	bl   mcpy
+	adr_l x9, b_resk
+	sub  x9, x0, x9
+	adr_l x10, g_resl
+	str  x9, [x10]
+	// ---- R11: target_peer = extract_peer(uri, local_peer_id), with the CONNECTION'S REMOTE as
+	// the fallback. Where the uri names no peer the naive derivation answers the LOCAL peer and
+	// Dimension 4 passes VACUOUSLY on the default {include:[local]} — "the exemption would then
+	// never be exercised and a bypass would read as a compose." The §6.11 seam's actual
+	// destination is the peer this connection greeted us with (record_hello_peer's latch).
+	// Derived HERE and passed in: the gate predicate has no business knowing about connections.
+	adr_l x9, g_dtarget_ptr
+	ldr  x0, [x9]
+	adr_l x9, g_dtarget_len
+	ldr  x1, [x9]
+	adr_l x2, b_tpeer
+	adr_l x3, g_tpeer_len
+	bl   extract_peer_of
+	adr_l x9, g_tpeer_len
+	ldr  x9, [x9]
+	adr_l x10, g_peerid_len
+	ldr  x10, [x10]
+	cmp  x9, x10
+	b.ne .Lsdo_r5
+	adr_l x0, b_tpeer
+	adr_l x1, g_peerid
+	mov  x2, x9
+	bl   memeq
+	cbz  x0, .Lsdo_r5
+	adr_l x9, g_hello_peer_len
+	ldr  x22, [x9]
+	cbz  x22, .Lsdo_r5
+	adr_l x0, b_tpeer
+	adr_l x1, b_hello_peer
+	mov  x2, x22
+	bl   mcpy
+	adr_l x9, g_tpeer_len
+	str  x22, [x9]
+.Lsdo_r5:
+	// ---- R4 + R5: the EXECUTING handler's OWN grant, and ABSENT → REFUSE. §6.8 [MUST]: "Row 1's
+	// ceiling is the executing handler's OWN GRANT, and it is never absent [MUST]… treats a
+	// missing or invalid one as permission_denied, and FORBIDS FALLING BACK TO THE CALLER'S
+	// CAPABILITY. A handler with no valid grant does not run." This peer's dispatch layer never
+	// resolves a handler's own grant (recipe C7b), so a store read is the sole option here.
+	adr_l x0, s_pat_dout
+	mov  x1, #33
+	adr_l x2, b_gpath
+	bl   grant_path_for
+	cbz  x0, .Lsdo_403
+	adr_l x9, g_gpl
+	str  x0, [x9]
+	mov  x3, x0
+	adr_l x1, b_gpath
+	bl   store_get                   // x0 = the grant entity blob | 0
+	cbz  x0, .Lsdo_403
+	adr_l x1, k_data
+	mov  x2, #4
+	bl   map_find
+	cbz  x0, .Lsdo_403
+	mov  x21, x0                     // gtd — the handler grant's token data
+	// ...and NOT GRANTED BY US → REFUSE. A handler's own grant is one WE minted, so its granter
+	// is our identity hash; anything else at this path is not our grant (§6.8 "missing OR
+	// INVALID"). This is what makes recipe C32 OBSERVABLE: without it a grant minted before the
+	// identity exists (granted by all zeroes) gates exactly like the real one — measured on
+	// wasm-wat, where that plant left the full census byte-identical. It checks the granter, not
+	// the grant's signature (recipe C7a: no peer verifies that, and neither does this one).
+	mov  x0, x21
+	adr_l x1, ka_granter
+	mov  x2, #7
+	bl   map_find
+	cbz  x0, .Lsdo_403
+	bl   read_head
+	cmp  x1, #2
+	b.ne .Lsdo_403
+	cmp  x2, #33
+	b.ne .Lsdo_403
+	adr_l x1, g_identity_hash
+	mov  x2, #33
+	bl   memeq
+	cbz  x0, .Lsdo_403
+	// ---- R6 + R9: the merged in-band bundle, and the relaxation over it. COMPUTED FIRST,
+	// CONSULTED LAST (inside the gate, at Dimension 4 and nowhere else). Reset here too, because
+	// on the AMBIENT arm the relaxation never runs and the gate must not be handed a previous
+	// request's scope. The bundle is built ONLY on the presented arm.
+	adr_l x9, g_relaxp
+	str  xzr, [x9]
+	adr_l x9, g_haverelax
+	str  xzr, [x9]
+	adr_l x9, g_hascred
+	ldr  x9, [x9]
+	cbz  x9, .Lsdo_gate
+	adr_l x0, b_req
+	adr_l x1, ka_included
+	mov  x2, #8
+	bl   map_find                    // the envelope's `included`, or 0
+	mov  x1, x26
+	mov  x2, x25
+	mov  x3, x27
+	mov  x4, x28
+	bl   merge_bundle
+	// an over-size bundle is a REFUSAL, never a truncation: authorizing against a bundle that
+	// did not fit would be deciding on links nobody supplied.
+	cbz  x0, .Lsdo_403
+	mov  x1, x25
+	adr_l x2, b_tpeer
+	adr_l x9, g_tpeer_len
+	ldr  x3, [x9]
+	bl   target_minted_relax
+	adr_l x9, g_haverelax
+	str  x0, [x9]
+.Lsdo_gate:
+	// ---- R10 + R13: the four-dimension gate, BEFORE the sub-dispatch leaves the peer. R13 — the
+	// refusal is an AUTHORIZATION verdict and surfaces as 403 capability_denied, never a
+	// transport- or gateway-class code: a 503/502 would launder the verdict into a route fault.
+	// (This peer has no `no_outbound_seam` code at all — recipe C30: the seam is the inbound
+	// connection itself and is live by construction.)
+	adr_l x0, g_gate_args
+	str  x21, [x0]
+	adr_l x9, b_prel
+	str  x9, [x0, #8]
+	adr_l x9, g_rell
+	ldr  x9, [x9]
+	str  x9, [x0, #16]
+	adr_l x9, g_dop_ptr
+	ldr  x9, [x9]
+	str  x9, [x0, #24]
+	adr_l x9, g_dop_len
+	ldr  x9, [x9]
+	str  x9, [x0, #32]
+	adr_l x9, b_resk
+	str  x9, [x0, #40]
+	adr_l x9, g_resl
+	ldr  x9, [x9]
+	str  x9, [x0, #48]
+	adr_l x9, b_tpeer
+	str  x9, [x0, #56]
+	adr_l x9, g_tpeer_len
+	ldr  x9, [x9]
+	str  x9, [x0, #64]
+	adr_l x9, g_haverelax
+	ldr  x9, [x9]
+	str  x9, [x0, #72]
+	adr_l x9, g_relaxp
+	ldr  x9, [x9]
+	str  x9, [x0, #80]
+	bl   check_outbound_sub_dispatch
+	cbz  x0, .Lsdo_403
+	// ==== the gate ALLOWED: author and emit the outbound EXECUTE ====
+	// ---- echo params entity {data:<value map>, type:primitive/any, content_hash} ----
 	adr_l x0, t_prim_any
 	mov  x1, #13
 	adr_l x9, g_dvalue_ptr
@@ -4761,11 +6265,19 @@ serve_dispatch_outbound:
 	sub  x2, x24, x9
 	adr_l x9, g_eplen
 	str  x2, [x9]                    // echo params entity len
-	// ---- EXECUTE data {uri, author, params, operation, capability, request_id} ----
+	// ---- EXECUTE data {uri, author, params, operation, [capability,] request_id} ----
+	// R12 — ON THE AMBIENT ARM THE EXECUTE CARRIES NO `capability` FIELD AT ALL, and AN EMPTY
+	// HASH WILL NOT DO: §5.2 makes a present field resolving to nothing an UNRESOLVABLE
+	// capability (401 unresolvable_grantee), a different verdict from an absent one. Dropping
+	// the pair keeps the canonical key order — uri < author < params < operation < capability
+	// < request_id.
 	bl   gen_erid
 	adr_l x23, b_edata               // cursor tracker (was r15)
 	mov  x24, x23
-	mov  x1, #6
+	mov  x1, #5
+	adr_l x9, g_hascred
+	ldr  x9, [x9]
+	add  x1, x1, x9                  // 6 on the presented arm, 5 on the ambient one
 	bl   w_map
 	adr_l x0, k_uri
 	bl   w_cstr
@@ -4787,14 +6299,20 @@ serve_dispatch_outbound:
 	bl   w_raw
 	adr_l x0, k_op
 	bl   w_cstr
-	adr_l x0, va_echo
-	bl   w_cstr
+	adr_l x9, g_dop_ptr
+	ldr  x1, [x9]
+	adr_l x9, g_dop_len
+	ldr  x2, [x9]
+	bl   w_txt
+	adr_l x9, g_hascred
+	ldr  x9, [x9]
+	cbz  x9, .Lsdo_nocap
 	adr_l x0, k_capability
 	bl   w_cstr
-	adr_l x9, g_rcap_hash
-	ldr  x1, [x9]
+	mov  x1, x25
 	mov  x2, #33
 	bl   w_bstr
+.Lsdo_nocap:
 	adr_l x0, k_rid
 	bl   w_cstr
 	adr_l x1, b_erid
@@ -4850,7 +6368,8 @@ serve_dispatch_outbound:
 	mov  x3, x22
 	adr_l x4, esig_ch
 	bl   ec_content_hash
-	// ---- included table: 5 entries ----
+	// ---- included table: our peer + our PoP signature always; the credential bundle only on
+	// the PRESENTED arm ----
 	adr_l x21, do_incl_tab           // table base (was rbx)
 	// entry 0: our peer
 	adr_l x9, g_identity_hash
@@ -4874,27 +6393,55 @@ serve_dispatch_outbound:
 	str  x22, [x21, #64]
 	adr_l x9, esig_ch
 	str  x9, [x21, #72]
-	// entry 2: reentry_capability
+	mov  x22, #2                     // entry count
+	adr_l x9, g_hascred
+	ldr  x9, [x9]
+	cbz  x9, .Lsdo_incl_done
+	// the credential
 	add  x0, x21, #80
-	mov  x1, x20
-	adr_l x2, k_reentry_capability
-	mov  x3, #18
-	adr_l x4, ta_token
-	bl   fill_incl
-	// entry 3: reentry_granter (granter peer)
-	add  x0, x21, #120
-	mov  x1, x20
-	adr_l x2, k_reentry_granter
-	mov  x3, #15
-	adr_l x4, ta_peer
-	bl   fill_incl
-	// entry 4: reentry_cap_signature
-	add  x0, x21, #160
-	mov  x1, x20
-	adr_l x2, k_reentry_cap_signature
-	mov  x3, #21
-	adr_l x4, ta_sig
-	bl   fill_incl
+	mov  x1, x26
+	mov  x2, x25
+	adr_l x3, ta_token
+	bl   fill_incl_ent
+	mov  x22, #3
+	// its granters
+	mov  x23, #0
+.Lsdo_incl_gr:
+	cmp  x23, x27
+	b.hs .Lsdo_incl_gr_done
+	adr_l x9, pd_gr_tab
+	add  x9, x9, x23, lsl #4
+	mov  x10, #40
+	mul  x0, x22, x10
+	add  x0, x21, x0
+	ldr  x1, [x9]
+	ldr  x2, [x9, #8]
+	adr_l x3, ta_peer
+	bl   fill_incl_ent
+	add  x22, x22, #1
+	add  x23, x23, #1
+	b    .Lsdo_incl_gr
+.Lsdo_incl_gr_done:
+	// its signatures
+	mov  x23, #0
+.Lsdo_incl_sig:
+	cmp  x23, x28
+	b.hs .Lsdo_incl_done
+	adr_l x9, pd_sig_tab
+	add  x9, x9, x23, lsl #4
+	mov  x10, #40
+	mul  x0, x22, x10
+	add  x0, x21, x0
+	ldr  x1, [x9]
+	ldr  x2, [x9, #8]
+	adr_l x3, ta_sig
+	bl   fill_incl_ent
+	add  x22, x22, #1
+	add  x23, x23, #1
+	b    .Lsdo_incl_sig
+.Lsdo_incl_done:
+	adr_l x9, g_tmplen
+	str  x22, [x9]                   // included count (x22 is reused for the envelope length)
 	// ---- envelope {root:<EXECUTE entity>, included} ----
 	adr_l x23, b_do_env              // cursor tracker (was r15)
 	mov  x24, x23
@@ -4910,7 +6457,8 @@ serve_dispatch_outbound:
 	bl   w_entity
 	adr_l x0, ka_included
 	bl   w_cstr
-	mov  w0, #5
+	adr_l x9, g_tmplen
+	ldr  x0, [x9]
 	adr_l x1, do_incl_tab
 	bl   emit_sorted_included
 	// ---- frame + send to the validator (as B) on this connection ----
@@ -4961,11 +6509,23 @@ serve_dispatch_outbound:
 	ldr  x10, [x9]
 	add  x10, x10, #1
 	str  x10, [x9]
+	b    .Lsdo_ret
+.Lsdo_400:
+	mov  x0, #400
+	adr_l x1, ec_invalid_params
+	bl   send_error
+	b    .Lsdo_ret
+.Lsdo_403:
+	mov  x0, #403
+	adr_l x1, ec_cap_denied
+	bl   send_error
 .Lsdo_ret:
+	ldp  x27, x28, [sp, #80]
+	ldp  x25, x26, [sp, #64]
 	ldp  x23, x24, [sp, #48]
 	ldp  x21, x22, [sp, #32]
 	ldp  x19, x20, [sp, #16]
-	ldp  x29, x30, [sp], #80
+	ldp  x29, x30, [sp], #96
 	ret
 
 // handle_dispatch_response(x0 = response root.data map = {result, status, request_id}) —
@@ -7316,31 +8876,26 @@ link_temporal_ok:
 
 // =====================================================================
 // verify_get_cap(x0 = exec data map) -> x0 = 0 authorized, 1 rejected (403/401 sent).
-// §5.2 capability-class + §5.5 delegation-chain verification.
+// §5.2 capability-class + §5.5 delegation-chain verification, on the INBOUND path.
 //
-// Walks capability → parent → … → root, validating EVERY link: content-hash integrity,
-// revocation, grantee resolution, temporal validity (CAP-6a representability first), and the
-// granter's signature. For every non-root link it additionally checks the parent linkage
-// (parent.grantee == child.granter), §5.6 attenuation under §5.5a per-link granter frames,
-// and the parent's delegation caveats. The ROOT's granter must be this peer — that check has
-// not gone away, it has moved to the END of the walk where it belongs instead of standing in
-// for the walk. A fail-closed root-trust gate answers about ten reject-direction chain
-// vectors correctly for a reason unrelated to what they test, and refuses CAP-5/CAP-6/CAP-6a
-// two gates before the mint they are named after.
+// A thin wrapper since the 0.8.2.31 sweep (R7): it reads `capability`, `author` and the
+// envelope's `included`, and hands them to verify_cap_rooted_at below with the LOCAL peer as
+// the expected root frame. Every existing call site keeps meaning "rooted at local" with no
+// edit, which is the property R7's "parameterize; do not fork" exists to keep. The 403 / 401
+// verdict is turned into a response HERE and nowhere else: the walk itself never writes to
+// the wire, which is what lets the reentry relaxation (target_minted_relax) call the same walk
+// and read a failure as "relaxes nothing" instead of as an error (recipe C15 / F89 — the
+// carve-out's 401 must not leak out of the relaxation).
+	.globl verify_get_cap
 	.type verify_get_cap, %function
-// x19=included, x20=author, x21=cur hash, x22=depth, x23=child token data (ctd),
-// x25=this link's token data (td), x26=this link's granter, x27=scratch. x24 is the
-// global writer cursor and is never touched here.
+// x19 = exec, x20 = capability hash, x21 = author.
 verify_get_cap:
-	stp  x29, x30, [sp, #-96]!
+	stp  x29, x30, [sp, #-48]!
 	mov  x29, sp
 	stp  x19, x20, [sp, #16]
-	stp  x21, x22, [sp, #32]
-	stp  x23, x25, [sp, #48]
-	stp  x26, x27, [sp, #64]
-	str  x28, [sp, #80]
-	mov  x28, x0                     // exec data map
-	// capability present?
+	str  x21, [sp, #32]
+	mov  x19, x0
+	mov  x0, x19
 	adr_l x1, k_capability
 	mov  x2, #10
 	bl   map_find
@@ -7348,22 +8903,107 @@ verify_get_cap:
 	bl   get_text                    // x0 = cap_hash ptr, x2 = len
 	cmp  x2, #33
 	b.ne .Lvgc_403
-	mov  x21, x0                     // cur = the presented capability hash
-	// author (verify_get_auth already ensured present)
-	mov  x0, x28
+	mov  x20, x0
+	mov  x0, x19
 	adr_l x1, k_author
 	mov  x2, #6
 	bl   map_find
 	cbz  x0, .Lvgc_403
 	bl   get_text
-	mov  x20, x0                     // author ptr
-	// included
+	mov  x21, x0                     // author ptr
 	adr_l x0, b_req
 	adr_l x1, ka_included
 	mov  x2, #8
 	bl   map_find
 	cbz  x0, .Lvgc_403
-	mov  x19, x0                     // included
+	mov  x2, x0                      // included
+	mov  x0, x20
+	mov  x1, x21
+	adr_l x3, g_peerid
+	adr_l x9, g_peerid_len
+	ldr  x4, [x9]
+	bl   verify_cap_rooted_at
+	cbz  x0, .Lvgc_ret               // authorized (x0 = 0)
+	cmp  x0, #401
+	b.eq .Lvgc_401
+.Lvgc_403:
+	mov  x0, #403
+	adr_l x1, ec_cap_denied
+	bl   send_error
+	mov  x0, #1
+	b    .Lvgc_ret
+.Lvgc_401:
+	mov  x0, #401
+	adr_l x1, ec_unresolvable_grantee
+	bl   send_error
+	mov  x0, #1
+.Lvgc_ret:
+	ldr  x21, [sp, #32]
+	ldp  x19, x20, [sp, #16]
+	ldp  x29, x30, [sp], #48
+	ret
+
+// =====================================================================
+// verify_cap_rooted_at(x0 = leaf capability hash (33), x1 = identity hash the LEAF's
+//   `grantee` must equal, x2 = `included` map to resolve links out of, x3 = peer_id the
+//   ROOT's granter must resolve to, x4 = its length) -> x0 = 0 ALLOW | 403 | 401.
+//
+// R7 / §1.4 [MUST] (0.8.2.18) — THE SAME WALK, PARAMETERIZED BY THE EXPECTED ROOT FRAME.
+// verify_get_cap above is the unchanged caller: leaf grantee = the request AUTHOR, root
+// granter = the LOCAL peer, `included` = the envelope's. The reentry relaxation (R9,
+// target_minted_relax) is the second caller: leaf grantee = US, root granter = the TARGET,
+// `included` = the merged in-band bundle. §1.4 requires a presented credential to be
+// "evaluated end to end in the granter's — the target's — frame", and §5.5's root-trust rule
+// as written ("the single-sig root's granter must be the local peer") rejects every
+// target-minted root outright. PARAMETERIZED, NOT FORKED: a second copy of a chain walk is a
+// second copy that drifts. Ported from the verified wasm-wat walk ($verify_cap_rooted_at).
+//
+// It NEVER writes a response. The verdict is a return value; the caller decides whether it
+// is a refusal (inbound) or "relaxes nothing" (the relaxation).
+//
+// Walks capability → parent → … → root, validating EVERY link: content-hash integrity,
+// revocation, grantee resolution, temporal validity (CAP-6a representability first), and the
+// granter's signature. For every non-root link it additionally checks the parent linkage
+// (parent.grantee == child.granter), §5.6 attenuation under §5.5a per-link granter frames,
+// and the parent's delegation caveats. The ROOT's granter must be the root frame's peer —
+// that check has not gone away, it has moved to the END of the walk where it belongs instead
+// of standing in for the walk. A fail-closed root-trust gate answers about ten reject-direction
+// chain vectors correctly for a reason unrelated to what they test, and refuses
+// CAP-5/CAP-6/CAP-6a two gates before the mint they are named after.
+	.globl verify_cap_rooted_at
+	.type verify_cap_rooted_at, %function
+// x19=included, x20=leaf grantee (ap), x21=cur hash, x22=depth, x23=child token data (ctd),
+// x25=this link's token data (td), x26=this link's granter, x27=scratch, x28=ROOTLOCAL.
+// x24 is the global writer cursor and is never touched here.
+verify_cap_rooted_at:
+	stp  x29, x30, [sp, #-96]!
+	mov  x29, sp
+	stp  x19, x20, [sp, #16]
+	stp  x21, x22, [sp, #32]
+	stp  x23, x25, [sp, #48]
+	stp  x26, x27, [sp, #64]
+	str  x28, [sp, #80]
+	mov  x21, x0                     // cur = the presented capability hash
+	mov  x20, x1                     // the identity the LEAF must be granted to
+	mov  x19, x2                     // included
+	adr_l x9, g_rootpid_ptr
+	str  x3, [x9]
+	adr_l x9, g_rootpid_len
+	str  x4, [x9]
+	// Is the expected root frame OUR frame? The one bit every repurposed-parameter hazard below
+	// turns on, computed ONCE and named, because "changing what a shared parameter MEANS
+	// re-scopes every check that reads it, and those readers are listed nowhere."
+	mov  x28, #0
+	adr_l x9, g_peerid_len
+	ldr  x9, [x9]
+	cmp  x4, x9
+	b.ne .Lvr_rl_done
+	mov  x0, x3
+	adr_l x1, g_peerid
+	mov  x2, x9
+	bl   memeq
+	mov  x28, x0
+.Lvr_rl_done:
 	mov  x22, #0                     // depth
 	mov  x23, #0                     // child token data (none yet)
 	// §5.5 v7.76: `t` is sampled ONCE per verdict and never re-sampled per link — otherwise
@@ -7372,15 +9012,15 @@ verify_get_cap:
 	adr_l x9, g_now
 	str  x0, [x9]
 // ---------------------------------------------------------------- the walk
-.Lvgc_walk:
+.Lvr_walk:
 	mov  x0, x19
 	mov  x1, x21
 	bl   included_find_by_key
-	cbz  x0, .Lvgc_403               // capability_not_in_included
+	cbz  x0, .Lvr_403                // capability_not_in_included
 	adr_l x1, k_data
 	mov  x2, #4
 	bl   map_find
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	mov  x25, x0                     // td — this link's token data map
 	// integrity: the link's data must hash to the hash we followed to reach it. A token whose
 	// bytes were altered after signing no longer hashes to its key → 403.
@@ -7395,63 +9035,66 @@ verify_get_cap:
 	mov  x1, x21
 	mov  x2, #33
 	bl   memeq
-	cbz  x0, .Lvgc_403               // recomputed hash ≠ the key we followed → substituted
+	cbz  x0, .Lvr_403                // recomputed hash ≠ the key we followed → substituted
 	// §6.9a — revocation is PER LINK: revoking an intermediate kills everything under it.
+	// (R9 clause 3 is DISCHARGED HERE for the relaxation — recipe C27 — and is deliberately
+	// not re-checked at a second site whose removal would redden nothing.)
 	mov  x0, x21
 	bl   is_revoked
-	cbnz x0, .Lvgc_403
+	cbnz x0, .Lvr_403
 	// grantee present, 33 bytes, and resolving to a present system/peer — per link, not just
 	// at the leaf. An unresolvable grantee is the §5.2 / PR-3 single-401 carve-out, NOT 403.
 	mov  x0, x25
 	adr_l x1, ka_grantee
 	mov  x2, #7
 	bl   map_find
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	bl   get_text
 	cmp  x2, #33
-	b.ne .Lvgc_403
+	b.ne .Lvr_403
 	mov  x26, x0                     // grantee ptr (x26 becomes the granter below)
 	mov  x0, x19
 	mov  x1, x26
 	bl   included_find_by_key
-	cbz  x0, .Lvgc_grantee_401
+	cbz  x0, .Lvr_401
 	adr_l x1, k_type
 	mov  x2, #4
 	bl   map_find
-	cbz  x0, .Lvgc_grantee_401
+	cbz  x0, .Lvr_401
 	bl   get_text
 	cmp  x2, #11
-	b.ne .Lvgc_grantee_401
+	b.ne .Lvr_401
 	adr_l x1, ta_peer
 	mov  x2, #11
 	bl   memeq
-	cbz  x0, .Lvgc_grantee_401
-	// linkage: the LEAF is granted to the request author; every parent is granted to the
-	// granter of the link below it (g_pgee carries that hash across the hop).
+	cbz  x0, .Lvr_401
+	// linkage: the LEAF is granted to the identity the caller named (the request author on
+	// the inbound path, US on the relaxation path); every parent is granted to the granter of
+	// the link below it (g_pgee carries that hash across the hop).
 	mov  x0, x26
-	cbz  x22, .Lvgc_link_leaf
+	cbz  x22, .Lvr_link_leaf
 	adr_l x1, g_pgee
-	b    .Lvgc_link_cmp
-.Lvgc_link_leaf:
-	mov  x1, x20                     // author
-.Lvgc_link_cmp:
+	b    .Lvr_link_cmp
+.Lvr_link_leaf:
+	mov  x1, x20                     // the leaf grantee the caller named
+.Lvr_link_cmp:
 	mov  x2, #33
 	bl   memeq
-	cbz  x0, .Lvgc_403               // grantee_author_mismatch / broken chain linkage
+	cbz  x0, .Lvr_403                // grantee_author_mismatch / broken chain linkage
 	// temporal validity of THIS link (CAP-6a representability first)
 	mov  x0, x25
 	bl   link_temporal_ok
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	// granter
 	mov  x0, x25
 	adr_l x1, ka_granter
 	mov  x2, #7
 	bl   map_find
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	mov  x26, x0                     // granter value ptr
 	bl   read_head                   // x1 = major type
 	cmp  x1, #5
-	b.ne .Lvgc_single_granter
+	b.ne .Lvr_single_granter
 	// §3.6 K-of-N multi-granter. M3 structural validity runs BEFORE any signature check, so a
 	// violation surfaces as 403 capability_denied rather than as a signature failure.
 	// Multi-sig is ROOT-ONLY: a multi-granter link carrying a parent is structurally invalid.
@@ -7459,82 +9102,97 @@ verify_get_cap:
 	adr_l x1, ka_parent
 	mov  x2, #6
 	bl   map_find
-	cbz  x0, .Lvgc_ms_root
+	cbz  x0, .Lvr_ms_root
 	ldrb w9, [x0]                    // CBOR null is "no parent"
 	cmp  w9, #0xf6
-	b.ne .Lvgc_403
-.Lvgc_ms_root:
+	b.ne .Lvr_403
+.Lvr_ms_root:
 	// A quorum root has no single granter peer_id, so §5.5a has no frame to canonicalize its
 	// resource patterns against. Rather than invent one, a K-of-N root is accepted only when
 	// it is the capability actually PRESENTED (depth 0), where no attenuation comparison is
 	// needed. A chain whose ROOT is K-of-N is refused, and that limit is written here rather
 	// than left to be discovered.
-	cbnz x22, .Lvgc_403
+	cbnz x22, .Lvr_403
+	// R8 / §1.4 [MUST] (0.8.2.19) — A MULTI-SIGNATURE ROOT NEVER RELAXES DIMENSION 4. In a
+	// FOREIGN root frame the quorum arm is refused OUTRIGHT, before the quorum validation runs.
+	// "Minted by the target" means the target SOLELY minted it — a single-signature root whose
+	// `granter` resolves to the target. A K-of-N root is a GROUP's authority: its co-signers
+	// authorized it too, so it is not the target's sole decision.
+	//
+	// ⛔ A COMPOSITION BUG, NOT A CODING ERROR, and it is this walk's own parameter that opens
+	// it: verify_multisig_granter's M6 accepts a root when "the frame peer is among the signers
+	// AND has signed" — correct for its original purpose, a peer verifying its OWN group root in
+	// the LOCAL frame. R7 repurposes the frame, so a K-of-2 credential merely INCLUDING the
+	// target would otherwise pass and relax Dimension 4. ⚠ The discriminating input is a
+	// CO-SIGNED root (local AND target both signing, recipe C3), and the guard is verified by
+	// PLANTING IT AWAY: tools/pd2-test.c's "r8.quorum_verifies_in_local_frame" must stay green
+	// while "r8.quorum_refused_in_target_frame" goes red.
+	cbz  x28, .Lvr_403
 	mov  x0, x26
 	mov  x1, x21
 	mov  x2, x19
 	bl   verify_multisig_granter
-	cbnz x0, .Lvgc_403
-	b    .Lvgc_ok                    // quorum met — the chain terminates here
-.Lvgc_single_granter:
+	cbnz x0, .Lvr_403
+	b    .Lvr_ok                     // quorum met — the chain terminates here
+.Lvr_single_granter:
 	mov  x0, x26
 	bl   get_text
 	cmp  x2, #33
-	b.ne .Lvgc_403
+	b.ne .Lvr_403
 	mov  x26, x0                     // granter hash
 	// signature over THIS link, by THIS link's granter
 	mov  x0, x19
 	mov  x1, x26
 	bl   included_find_by_key
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	adr_l x1, k_data
 	mov  x2, #4
 	bl   map_find
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	adr_l x1, ka_pubkey
 	mov  x2, #10
 	bl   map_find
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	bl   get_text
 	mov  x27, x0                     // granter pubkey (survives find_req_sig)
 	mov  x0, x19
 	mov  x1, x26
 	mov  x2, x21
 	bl   find_req_sig                // x0 = 64-byte sig ptr | 0
-	cbz  x0, .Lvgc_403               // unsigned / forged
+	cbz  x0, .Lvr_403                // unsigned / forged
 	mov  x3, x0
 	mov  x0, x27
 	mov  x1, x21
 	mov  x2, #33
 	bl   ec_ed25519_verify
-	cbnz w0, .Lvgc_403
+	cbnz w0, .Lvr_403
 	// this link's §5.5a frame = its granter's peer_id
 	mov  x0, x19
 	mov  x1, x26
 	adr_l x2, g_pfr
 	adr_l x3, g_pfrlen
 	bl   peerid_of
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	// attenuation + caveats against the child we arrived from
-	cbz  x22, .Lvgc_rootcheck
+	cbz  x22, .Lvr_rootcheck
 	mov  x0, x23                     // ctd
 	mov  x1, x25
 	bl   is_attenuated
-	cbz  x0, .Lvgc_403
+	cbz  x0, .Lvr_403
 	mov  x0, x25
 	mov  x1, x23
 	sub  x2, x22, #1
 	bl   caveats_ok
-	cbz  x0, .Lvgc_403
-.Lvgc_rootcheck:
+	cbz  x0, .Lvr_403
+.Lvr_rootcheck:
 	mov  x0, x25
 	adr_l x1, ka_parent
 	mov  x2, #6
 	bl   map_find
-	cbz  x0, .Lvgc_root
+	cbz  x0, .Lvr_root
 	ldrb w9, [x0]                    // an explicit null parent is a root
 	cmp  w9, #0xf6
-	b.eq .Lvgc_root
+	b.eq .Lvr_root
 	mov  x27, x0                     // parent hash value ptr
 	// carry the child state across the hop: its data, its granter, and its frame
 	mov  x23, x25                    // ctd = this link
@@ -7553,38 +9211,60 @@ verify_get_cap:
 	mov  x0, x27
 	bl   get_text
 	cmp  x2, #33
-	b.ne .Lvgc_403
+	b.ne .Lvr_403
 	mov  x21, x0                     // cur = parent
 	add  x22, x22, #1
 	// §5.5 collect_authority_chain bounds depth at 64. chain_depth_check already answers 400
 	// chain_depth_exceeded ahead of this walk, so this is the belt to that braces — it exists
 	// so the loop cannot run unbounded if the walk is ever reached by another path.
 	cmp  x22, #64
-	b.hi .Lvgc_403
-	b    .Lvgc_walk
-.Lvgc_root:
-	// §5.5 root trust: the chain must terminate at a capability THIS peer granted. The check
-	// has not gone away — it is here, at the end of the walk, instead of standing in for it.
+	b.hi .Lvr_403
+	b    .Lvr_walk
+.Lvr_root:
+	// R7 — §5.5 ROOT TRUST, IN THE FRAME THIS WALK WAS ASKED FOR. The chain must terminate at
+	// a capability THE ROOT FRAME'S PEER granted: the local peer on the inbound path, the
+	// TARGET on the reentry path.
+	//
+	// In the LOCAL frame the original identity-hash compare is kept: it is the exact test that
+	// frame has on hand, and keeping it is what makes the parameterization unable to widen the
+	// default path. ⚠ It is a BELT, not a measured check: peer_id and identity_hash are in
+	// bijection over an ed25519 key (peer_bootstrap: identity_hash = content_hash of the
+	// {key_type, public_key} map), so deleting it reddens nothing by construction — the same
+	// result wasm-wat recorded when it planted the same line.
+	cbz  x28, .Lvr_root_pid
 	mov  x0, x26
 	adr_l x1, g_identity_hash
 	mov  x2, #33
 	bl   memeq
-	cbz  x0, .Lvgc_403
-.Lvgc_ok:
+	cbz  x0, .Lvr_403
+.Lvr_root_pid:
+	// The MEASURED check: peer_id(root granter) == the expected root frame. peerid_of wrote it
+	// to g_pfr above. ⚠ The tell for getting this wrong (§1.4): "an implementation that passes
+	// its own peer id on this path has an arm that LOOKS IMPLEMENTED AND DENIES EVERYTHING" —
+	// so tools/pd2-test.c drives both arms, and case "r7.third_party_root_refused_in_target_frame"
+	// (a chain minted by a THIRD peer, granted to us, walked in the target's frame) is the one
+	// that reddens when this compare is planted away.
+	adr_l x9, g_pfrlen
+	ldr  x9, [x9]
+	adr_l x10, g_rootpid_len
+	ldr  x10, [x10]
+	cmp  x9, x10
+	b.ne .Lvr_403
+	adr_l x0, g_pfr
+	adr_l x1, g_rootpid_ptr
+	ldr  x1, [x1]
+	mov  x2, x9
+	bl   memeq
+	cbz  x0, .Lvr_403
+.Lvr_ok:
 	mov  x0, #0                      // authorized
-	b    .Lvgc_ret
-.Lvgc_403:
+	b    .Lvr_ret
+.Lvr_403:
 	mov  x0, #403
-	adr_l x1, ec_cap_denied
-	bl   send_error
-	mov  x0, #1
-	b    .Lvgc_ret
-.Lvgc_grantee_401:
+	b    .Lvr_ret
+.Lvr_401:
 	mov  x0, #401
-	adr_l x1, ec_unresolvable_grantee
-	bl   send_error
-	mov  x0, #1
-.Lvgc_ret:
+.Lvr_ret:
 	ldr  x28, [sp, #80]
 	ldp  x26, x27, [sp, #64]
 	ldp  x23, x25, [sp, #48]

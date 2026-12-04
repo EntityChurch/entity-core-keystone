@@ -26,6 +26,11 @@ and, if normative, a `HANDOFF-TO-ARCH-*.md`. Severity: `decision` (recorded, non
 | A-ASM-016 | info | L2 | f16 **subnormal input** decode is a documented reject-gap (no corpus vector) |
 | A-ASM-017 | info | L2 | Full 71-vector ECF corpus green on native asm codec (crypto-only FFI, symbol-verified) |
 | A-ASM-018 | info | L2 | Corpus `signature` vectors sign the entity's **ECF bytes**, NOT its content_hash (cf. §7.3) |
+| A-ASM-019 | decision | sweep .25→.31 | `dispatch-outbound` was UNAUTHORIZED and silently dropped malformed params before the sweep; both closed (auth + cap ladder, 400 `invalid_params`) |
+| A-ASM-020 | decision | sweep .25→.31 | R3: a schemed target's AUTHORITY is stripped unconditionally (recipe C18(c)); `wasm-wat` normalizes the scheme first and applies the peer-id test to it — a cohort divergence on a non-peer-id authority |
+| A-ASM-021 | info | sweep .25→.31 | Inbound `grants_permit` matches the `handlers` include with the ID matcher while the new outbound gate uses §3.6's PATH matcher (recipe C23) — logged, not fixed in the sweep |
+| A-ASM-022 | decision | sweep .25→.31 | §1.4's "a relaxing credential must authorize the request on its own four dimensions" is NOT implemented, with the cohort (F86, recipe C5) |
+| A-ASM-023 | decision | sweep .25→.31 | Fixed-scratch bounds on the outbound seam: target ≤ 512 B, value ≤ 12 KiB (→ 400), merged bundle ≤ 1 MiB, relayed credential ≤ 96 KiB (→ 403) |
 
 ---
 
@@ -313,3 +318,52 @@ unsorted data `{z:1,a:2}` additionally confirms the key-sort must reach the sign
 native sorted `ec_encode_ecf` matches; the FFI encoder fed unsorted data did not). Worth a
 one-line spec note distinguishing the two signature constructions; flagged for arch review, not
 a defect. Non-blocking.
+
+## A-ASM-019 — `dispatch-outbound` was unauthorized; now it is not (decision, sweep 0.8.2.25 → .31)
+
+**Before.** `serve_dispatch_outbound` ran no §5.2 ladder at all — no `verify_get_auth`, no
+`verify_get_cap` — and on any missing field (`params`, `params.data`, `target`,
+`reentry_capability`) fell off the end **answering nothing**, which §4.9(c) forbids. Nothing in
+the check set executed at the pinned oracle (`78db4a9`, set digest `7aa6f3de…`) reached either: its one probe on this seam is a well-formed,
+authenticated positive.
+**After.** The handler runs the same ladder `serve_register` runs (depth → 401 auth → 403
+capability), then the §1.4 PD-2 gate. A missing `params.data`, `target` (no code is ruled for
+it — recipe C13 — so the general malformed-params code is used) or `value`, or a partial
+credential triple (R2), answers `400 invalid_params`. Census at that pinned oracle: no
+severity moved against the tracked baseline.
+
+## A-ASM-020 — R3/R11: the schemed authority is stripped unconditionally (decision)
+
+`peer_relative_of` and `extract_peer_of` treat `entity://X/p`'s `X` as the authority by URI
+grammar and strip / return it **without** a peer-id test, and apply the peer-id test only to an
+absolute `/X/p`'s first segment — recipe C18(c). `wasm-wat`'s port (the cohort's flat-memory
+reference) normalizes `entity://X` to `/X` first and then applies the peer-id test to `X`, so
+the two disagree on a schemed target whose authority is not peer-id-shaped (`entity://host/p`
+→ `p` here, `host/p` there). No probe drives that input; the recipe's corrected reading is
+followed. Pinned by `tools/pd2-test.c` `r3_schemed_non_peer_id_authority_is_stripped`.
+
+## A-ASM-021 — inbound `handlers` dimension uses the ID matcher (info, logged not fixed)
+
+§3.6 fixes `handlers` + `resources` as PATH-scope and `operations` + `peers` as ID-scope, supplied
+by the call site `[MUST]`. The new outbound gate (`check_outbound_sub_dispatch`) uses the path
+matcher for `handlers`. The inbound `grants_permit` matches the `handlers` **include** with
+`array_contains_star` (literal or `*`, the ID matcher) — and its **exclude** with the path
+matcher. The two readings agree on every well-formed grant the oracle drives (`0F`), which is
+why nothing reports it — recipe C23's `apl` shape. Not changed inside the sweep.
+
+## A-ASM-022 — F86: a relaxing credential's own four dimensions are not checked (decision)
+
+§1.4 also requires a credential that relaxes Dimension 4 to "authorize the request on its own
+four dimensions". No peer in the cohort implements it; adding it on one peer would partition
+the cohort. Registered upstream as F86 (recipe C5); `target_minted_relax` says so at its site.
+
+## A-ASM-023 — bounds on the outbound seam's fixed scratch (decision)
+
+This peer has no allocator: every outbound-seam buffer is fixed `.bss`. Rather than let a
+caller-controlled length walk into a neighbour, each is measured before it is written: target
+> 512 B or value > 12 KiB → `400 invalid_params`; a merged `included` bundle > 1 MiB, or a
+credential bundle > 96 KiB to relay, → `403 capability_denied` (refused, never truncated —
+authorizing against a bundle that did not fit would be deciding on links nobody supplied). The
+pending-reentry table's request_id slot is 32 B; a longer id is clamped rather than overflowing
+into the next slot (before the sweep it overflowed).
+

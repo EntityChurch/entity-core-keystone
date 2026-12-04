@@ -16,6 +16,8 @@
 #                    peers-scope gate below is measuring nothing.
 #   peers-scope-test the §5.2 `peers` grant dimension, which the conformance oracle has
 #                    ZERO vectors for (shared/findings/peers-grant-dimension-oracle-gap.md).
+#   pd2-test         §1.4's outbound sub-dispatch gate (0.8.2.31 sweep, recipe R16) — rc AND a
+#                    case-count floor; see the block below.
 #
 # Invoke from the HOST, like every sibling:
 #   ./run-s2.sh
@@ -62,9 +64,39 @@ run_gate() {
 run_gate ffi-smoke
 run_gate peers-scope-test
 
+# ── pd2-test — §1.4's outbound sub-dispatch gate (the 0.8.2.31 sweep; recipe R16) ──
+# THIS IS THE ONLY THING THAT MEASURES THE RULE. §6.8 calls the defect wire-invisible and the
+# pinned 778-check set has one positive probe on the seam, so deleting this step turns no census
+# number red — it silently stops measuring a security rule.
+#
+# BOTH MECHANISMS, because each catches what the other cannot (recipe C10): the EXIT CODE catches
+# a case that BREAKS; the FLOOR catches a case that is DELETED (nothing goes red, the suite still
+# exits 0). The rc is read DIRECTLY, never through a pipe (C33 — /bin/sh has no pipefail and a
+# `| tee | grep` reports the grep's status), and the count is read back from a FILE.
+#
+# This peer has no run-s3.sh (recipe C17), so the suite rides the S2 harness; the S2 and PD-2
+# verdicts stay separately readable because each gate prints its own rc line.
+PD2_FLOOR=88
+PD2_OUT="${TMPDIR:-/tmp}/riscv64-pd2-test.out"
+echo "── pd2-test ──"
+set +e
+make pd2-test >"$PD2_OUT" 2>&1
+pd2_rc=$?
+set -e
+cat "$PD2_OUT"
+pd2_cases="$(sed -n 's/^pd2-test: CASES \([0-9][0-9]*\) .*/\1/p' "$PD2_OUT")"
+echo "    pd2-test: rc=${pd2_rc} cases=${pd2_cases:-none} floor=${PD2_FLOOR}"
+[ "$pd2_rc" -ne 0 ] && rc_all=1
+if [ -z "$pd2_cases" ] || [ "$pd2_cases" -lt "$PD2_FLOOR" ]; then
+  echo "    pd2-test: FLOOR VIOLATION — ${pd2_cases:-no} cases counted, floor is ${PD2_FLOOR}."
+  echo "    A case was DELETED (or the suite never reached its summary line)."
+  rc_all=1
+fi
+echo
+
 echo "=============================================================="
 if [ "$rc_all" -eq 0 ]; then
-  echo " S2 GATE: GREEN (FFI codec seam KAT + peers scope)"
+  echo " S2 GATE: GREEN (FFI codec seam KAT + peers scope + PD-2 ${pd2_cases}/${PD2_FLOOR})"
   exit 0
 fi
 echo " S2 GATE: RED (see the per-gate rc above)"

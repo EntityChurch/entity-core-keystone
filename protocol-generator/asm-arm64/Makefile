@@ -83,6 +83,17 @@ peers-scope-test: $(OBJ)/dispatch.o $(OBJ)/cbor.o | $(BIN)
 	$(CC) $(LDFLAGS) -O0 -o $(BIN)/peers-scope-test tools/peers-scope-test.c $(OBJ)/dispatch.o $(OBJ)/cbor.o
 	QEMU_LD_PREFIX=$(SYSROOT) $(QEMU) $(BIN)/peers-scope-test
 
+# -- pd2-test (§1.4 PD-2 gate on the outbound sub-dispatch seam — the 0.8.2.31 sweep, R16) -------
+# THE ONLY THING THAT MEASURES THE RULE: the defect it guards is wire-invisible (§6.8), so no
+# census number moves if this is deleted. Drives dispatch.o + cbor.o in-process under qemu against
+# the REAL cross-built codec (hashes, Ed25519, peer ids) — capability chains need real signatures.
+# Exits non-zero on any failed case and prints `pd2-test: CASES <n>`; run-s2.sh holds that count
+# to a floor (recipe C10: an exit code catches a BROKEN case, only a floor catches a DELETED one).
+.PHONY: pd2-test
+pd2-test: $(OBJ)/dispatch.o $(OBJ)/cbor.o codec | $(BIN)
+	$(CC) $(LDFLAGS) -O0 -I$(INC_DIR) -o $(BIN)/pd2-test tools/pd2-test.c $(OBJ)/dispatch.o $(OBJ)/cbor.o $(CODEC_LDFLAGS)
+	QEMU_LD_PREFIX=$(SYSROOT) LD_LIBRARY_PATH=$(CODEC_DIR) $(QEMU) $(BIN)/pd2-test
+
 .PHONY: clean
 clean:
 	rm -rf $(OBJ) $(BIN)

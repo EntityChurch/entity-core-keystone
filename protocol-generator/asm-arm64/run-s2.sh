@@ -62,9 +62,42 @@ run_gate() {
 run_gate ffi-smoke
 run_gate peers-scope-test
 
+# pd2-test — §1.4's PD-2 gate on the outbound sub-dispatch seam (the 0.8.2.25 → 0.8.2.31 sweep,
+# recipe R16). THIS IS THE ONLY THING THAT MEASURES THE RULE: the defect it guards is
+# wire-invisible (§6.8), and the pinned 778-check set declares one positive check on the seam, so
+# deleting this step turns no census number red — it silently stops measuring a security rule.
+# It rides the S2 harness because this peer has NO run-s3.sh (recipe C17); the authorities stay
+# separately readable — this step's own rc/count line is printed apart from the codec gates.
+#
+# It carries BOTH of R16's mechanisms (recipe C10). The exit code catches a case that BREAKS;
+# this floor catches a case that is DELETED, which leaves the binary exiting 0 with nothing red.
+# The binary prints `pd2-test: CASES <n>`; the floor lives HERE, not in tools/pd2-test.c whose
+# cases it counts (C33), so deleting a case and its floor is two files, not one. The output goes
+# to a FILE and the rc is read directly — never through a pipe, which would report the reader's
+# status rather than make's (C33).
+# PD2_FLOOR = the real case count present (77, 2026-10-25). Raise it when a case is added; never
+# lower it to make a run green.
+PD2_FLOOR=77
+pd2_log="$(mktemp)"
+echo "── pd2-test ──"
+set +e
+make pd2-test >"$pd2_log" 2>&1
+pd2_rc=$?
+set -e
+cat "$pd2_log"
+pd2_n="$(sed -n 's/^pd2-test: CASES \([0-9][0-9]*\)$/\1/p' "$pd2_log" | tail -n 1)"
+rm -f "$pd2_log"
+echo "    pd2-test: rc=${pd2_rc} cases=${pd2_n:-none} floor=${PD2_FLOOR}"
+[ "$pd2_rc" -ne 0 ] && rc_all=1
+if [ -z "$pd2_n" ] || [ "$pd2_n" -lt "$PD2_FLOOR" ]; then
+  echo "    pd2-test: BELOW FLOOR (${pd2_n:-no CASES line} < ${PD2_FLOOR}) — a case was dropped"
+  rc_all=1
+fi
+echo
+
 echo "=============================================================="
 if [ "$rc_all" -eq 0 ]; then
-  echo " S2 GATE: GREEN (FFI codec seam KAT + peers scope)"
+  echo " S2 GATE: GREEN (FFI codec seam KAT + peers scope + PD-2 ${pd2_n}/${PD2_FLOOR})"
   exit 0
 fi
 echo " S2 GATE: RED (see the per-gate rc above)"

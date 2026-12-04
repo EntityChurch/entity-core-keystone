@@ -57,18 +57,38 @@ $(OBJ)/%.o: $(SRC)/%.s | $(OBJ)
 # -- codec (cross-build the riscv64 .so) --------------------------------------
 .PHONY: codec
 codec: $(CODEC_DIR)/libentitycore_codec.so
+# ⚠ THE SESSION LAYER IS NOT LINKED HERE, AND THAT IS A SYSROOT FACT (measured 2026-10-25).
+# The codec's CMake `entitycore_codec` target links session.c (ABI §4.7, DRAFT), which needs
+# libsodium's ML-KEM-768 (`crypto_kem_mlkem768_*`, libsodium >= 1.0.21). The Debian trixie
+# riscv64 sysroot carries libsodium 1.0.18 (A-RISCV-003), so since session.c landed the
+# stock target has FAILED TO COMPILE in every fresh tree (`#error "unexpected ML-KEM-768
+# sizes"`) -- a peer that could only be built where a pre-session .so happened to survive
+# from an earlier build. This peer calls NO ec_session_* entry point (it is not an M1
+# row), so the rule builds the codec's OWN core_obj + ed448_obj object libraries from the
+# same CMake project (same sources, same flags) and links the shared object from those plus
+# the sysroot's static libsodium, under the codec's own export.map -- the CMake link line
+# minus $<TARGET_OBJECTS:session_obj>. Nothing in ffi-generator/ is edited. Exit
+# condition: a riscv64 sysroot with libsodium >= 1.0.21, then return to `--target
+# entitycore_codec`.
 $(CODEC_DIR)/libentitycore_codec.so: $(CODEC_DEPS)
 	cmake -S $(CODEC_SRC) -B $(CODEC_DIR) \
 	  -DCMAKE_TOOLCHAIN_FILE=$(CODEC_SRC)/riscv64-cross-toolchain.cmake \
 	  -DCMAKE_BUILD_TYPE=Release
-	cmake --build $(CODEC_DIR) --target entitycore_codec -j4
+	cmake --build $(CODEC_DIR) --target core_obj ed448_obj -j4
+	$(CC) $(LDFLAGS) -shared -o $@ \
+	  $$(find $(CODEC_DIR)/CMakeFiles/core_obj.dir $(CODEC_DIR)/CMakeFiles/ed448_obj.dir -name '*.o' | sort) \
+	  $(SYSROOT)/usr/lib/riscv64-linux-gnu/libsodium.a \
+	  -Wl,--version-script=$(CODEC_SRC)/export.map -Wl,--exclude-libs,ALL
 
 # -- ffi-smoke (de-risk) ------------------------------------------------------
 .PHONY: ffi-smoke
 ffi-smoke: $(BIN)/ffi-smoke codec
 	@QEMU_LD_PREFIX=$(SYSROOT) LD_LIBRARY_PATH=$(CODEC_DIR) $(QEMU) $(BIN)/ffi-smoke
 
-$(BIN)/ffi-smoke: $(OBJ)/ffi_smoke.o | $(BIN)
+# `codec` is a PREREQUISITE of the link, not a sibling of it in `ffi-smoke`'s list: listed
+# after bin/ffi-smoke there, a fresh tree linked before the .so existed (`cannot find
+# -lentitycore_codec`) and the S2 gate went red on ordering, not on the seam.
+$(BIN)/ffi-smoke: $(OBJ)/ffi_smoke.o codec | $(BIN)
 	$(CC) $(LDFLAGS) -o $@ $< $(CODEC_LDFLAGS)
 
 # -- host (live peer) ---------------------------------------------------------
@@ -101,6 +121,22 @@ CROSS_INC := -I$(SYSROOT)/usr/include/riscv64-linux-gnu
 peers-scope-test: $(OBJ)/dispatch.o $(OBJ)/cbor.o | $(BIN)
 	$(CC) $(LDFLAGS) $(CROSS_INC) -O0 -o $(BIN)/peers-scope-test tools/peers-scope-test.c $(OBJ)/dispatch.o $(OBJ)/cbor.o
 	QEMU_LD_PREFIX=$(SYSROOT) $(QEMU) $(BIN)/peers-scope-test
+
+# -- pd2-test (§1.4 PD-2: the outbound sub-dispatch gate; recipe R16) ------------------------
+# THE ONLY THING THAT MEASURES THE RULE: §6.8 calls the defect wire-invisible, and the pinned
+# check set has one positive probe on this seam. Links the peer's own dispatch.o/cbor.o/
+# typestore.o UNMODIFIED against the REAL riscv64 codec (the chain walk is content hashes and
+# Ed25519 all the way down — it cannot be exercised against stubs) plus tools/pd2-support.s in
+# place of host.s, whose `main` would collide. Exit code AND case count are both read by
+# run-s2.sh (recipe C10); this target only builds and runs it.
+$(OBJ)/pd2-support.o: tools/pd2-support.s $(SRC)/macros.s | $(OBJ)
+	$(AS) $(ASFLAGS) -o $@ $<
+
+.PHONY: pd2-test
+pd2-test: $(OBJ)/dispatch.o $(OBJ)/cbor.o $(OBJ)/typestore.o $(OBJ)/pd2-support.o codec | $(BIN)
+	$(CC) $(LDFLAGS) $(CROSS_INC) -O0 -o $(BIN)/pd2-test tools/pd2-test.c \
+	  $(OBJ)/dispatch.o $(OBJ)/cbor.o $(OBJ)/typestore.o $(OBJ)/pd2-support.o $(CODEC_LDFLAGS)
+	QEMU_LD_PREFIX=$(SYSROOT) LD_LIBRARY_PATH=$(CODEC_DIR) $(QEMU) $(BIN)/pd2-test
 
 .PHONY: clean
 clean:

@@ -234,7 +234,7 @@ Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>
 spec snapshot — **`v0.8.3.29` is the newest vendored**, unreleased `dev` text: the fold of the amendment that corrects `.28` where it contradicts itself (Parts B–D, D-1–D-14) plus F159. `v0.8.3.28` is the fold of carried-request DRAFT 8, channel DRAFT 7 and proposal B (`.27`, never vendored); the bindings are their own documents under its `channels/`. `v0.8.3.26` is the encrypted session. M1 is built AND pinned to `.29` plus post-`.29` DRAFT 3 (3 bindings, 75/75 interop pairs); the other 41 catch up. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
-**`0.8.3.29` on the 5 M1 rows, `0.8.2.31` on 36 and `0.8.2.25` on 5** (`spec_pin` per peer, counts
+**`0.8.3.29` on the 5 M1 rows, `0.8.2.31` on 39 and `0.8.2.25` on 2** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on the 41 non-M1 rows (M1 has all six) and NONE is gated by the retired 778-check set

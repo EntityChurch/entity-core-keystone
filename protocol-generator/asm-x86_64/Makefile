@@ -112,6 +112,16 @@ peers-scope-test: $(OBJ)/dispatch.o $(OBJ)/cbor.o | $(BIN)
 	$(CC) $(LDFLAGS) -O0 -o $(BIN)/peers-scope-test tools/peers-scope-test.c $(OBJ)/dispatch.o $(OBJ)/cbor.o
 	$(BIN)/peers-scope-test
 
+# -- pd2-test (§1.4 PD-2 gate on the outbound sub-dispatch seam, sweep 0.8.2.25 -> .31) -----
+# The ONLY measurement of a wire-invisible rule (§6.8). Links the asm under test as-is plus the
+# native codec and the C-ABI .so, mints real signed fixtures, and drives the helpers, the chain
+# walk, the gate and serve_dispatch_outbound end to end on a captured fake connection.
+# run-s2.sh reads its exit code AND its CASES floor (recipe C10/C21/C33).
+.PHONY: pd2-test
+pd2-test: $(OBJ)/dispatch.o $(OBJ)/cbor.o $(OBJ)/codec.o $(OBJ)/typestore.o | codec $(BIN)
+	$(CC) $(LDFLAGS) -O0 -o $(BIN)/pd2-test tools/pd2-test.c $(OBJ)/dispatch.o $(OBJ)/cbor.o $(OBJ)/codec.o $(OBJ)/typestore.o $(CODEC_LDFLAGS)
+	LD_LIBRARY_PATH=$(CODEC_DIR) $(BIN)/pd2-test
+
 .PHONY: clean
 clean:
 	rm -rf $(OBJ) $(BIN)
