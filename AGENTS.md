@@ -229,10 +229,10 @@ Per-language layout under `protocol-generator/<lang>/`: `src/` (generated source
 `run-s4.sh`.
 
 Shared, language-agnostic — `protocol-generator/shared/`: `spec-data/<version>/` (pinned
-spec snapshot — **`v0.8.3.41` is the newest vendored** (unreleased `dev`; 2026-11-29: `-39-B`'s B1/B3/B4, one live handshake token keyed on the record; all five M1 rows are built to it). `v0.8.3.40` is a removal: `once` leaves the core, with nothing added. Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is pinned to `.41` plus the release drafts `-41-A` DRAFT 6, `-41-B` DRAFT 9 (and DRAFT 10's G14), `-41-C` DRAFT 7, at go `8f2aefec` (2026-12-01): 1015 · 0F ×5. The other 41 catch up. `v0.8.3` is the released `0.8.2.32` text
+spec snapshot — **`v0.8.4` is the newest vendored** (the release cut, 2026-12-02: the `0.8.3.42` text, which folded the three release drafts, under the release number; `dev`, untagged). Each snapshot's `MANIFEST.md` says what it folds and what it obliges. M1 is built to `0.8.4` (the one move past the drafts: name resolution inside §4.10(i)'s dial bound, haskell and ocaml changed) and pinned at go `8f2aefec` (2026-12-02): 1015 · 0F ×5. The other 41 catch up. `v0.8.3` is the released `0.8.2.32` text
 (the component is stripped at a cut), so a `0.8.2.NN` pin is NOT behind it by arithmetic; `.31 →
 0.8.3` is 26 authority pointers adding no obligation. What the cohort IMPLEMENTS is
-**`0.8.3.41` on the 5 M1 rows and `0.8.2.31` on the 41 others** (`spec_pin` per peer, counts
+**`0.8.4` on the 5 M1 rows and `0.8.2.31` on the 41 others** (`spec_pin` per peer, counts
 gated by `tools/spec-pin-gate.py`, which reports the 41 behind with a count rather than failing). ⚠ **A
 `.31` pin means SWEPT to `.31`, NOT that every `.31` rule is implemented — six behaviour items are
 outstanding on the 41 non-M1 rows (M1 has all six) and NONE is gated by the retired 778-check set

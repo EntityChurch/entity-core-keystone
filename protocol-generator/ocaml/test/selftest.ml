@@ -1049,6 +1049,8 @@ let () =
        two red). Re-derived from §2.10, count unchanged (`once` left the core at .40): 17 rows
        that asserted withdrawn `once` behaviour, in m1_draft7 O1/O6/O10, m1_align AL2a/AL2b/AL7,
        m1_fold D1/D2, m1_amend2 D1/D7. See run-s2.sh.
+     2805 = 2804 + 1 (2026-12-02, 0.8.4 §4.10(i) / -41-B DRAFT 11: a resolver that does not
+     answer is inside the dial's one bound, test/m1_d41.ml g14; plant P-G14R red on it).
      2804 = 2802 + 2 (2026-12-01, -41-B G14 DRAFT 10 driven at the transport: the silent and the
      dripping counterpart, test/m1_d41.ml g14; plant P-G14 in its header).
      2802 = 2730 + 72 (2026-12-01, the release drafts -41-A DRAFT 6, -41-B DRAFT 9, -41-C
@@ -1059,7 +1061,7 @@ let () =
        "non-matching" expected_hash that is an unrun format (Z2: C6, PUT, PUT-H, KC15), and
        ZT re-derived to Z-h (200). Plants in m1_d41's header. See run-s2.sh.
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 2804 in
+  let floor = 2805 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1

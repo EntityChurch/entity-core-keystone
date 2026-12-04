@@ -344,6 +344,8 @@ kat() {
 #         Re-derived, count unchanged: 17 rows asserting withdrawn `once` behaviour (.40) --
 #         m1_draft7 O1 3 / O6 2 / O10, m1_align AL2a / AL2b / AL7 2, m1_fold D1 3 / D2,
 #         m1_amend2 D1 / D7 3 -- each now reads `once` as an unknown member (§2.10).
+#  2805 = 2804 + 1 (2026-12-02, 0.8.4 §4.10(i) / -41-B DRAFT 11: resolving the name is
+#         inside the dial's bound; test/m1_d41.ml g14, plant P-G14R).
 #  2804 = 2802 + 2 (2026-12-01, -41-B G14 DRAFT 10: test/m1_d41.ml g14, plant P-G14).
 #  2802 = 2730 + 72 (2026-12-01, -41-A DRAFT 6 / -41-B DRAFT 9 / -41-C DRAFT 7 at
 #         entity-core-protocol 51ce6d6; test/m1_d41.ml 72): the rows go 934d066e does not
@@ -353,7 +355,7 @@ kat() {
 #         Re-pointed, count unchanged: fixtures that leaned on the store for a chain's
 #         identities (G7), a granter-less caller cap at configure (F2), an unrun-format
 #         "non-matching" expected_hash (Z2), and ZT (Z-h: 200).
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2804}"
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-2805}"
 
 core() {
   local out

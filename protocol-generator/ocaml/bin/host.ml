@@ -150,7 +150,9 @@ module Check = struct
     if !fail > 0 then 1 else 0
 
   (* ADDR: tls13://h:p | plain://h:p | ecs://h:p | h:p *)
-  let parse_address (a : string) : (Session.binding * Unix.inet_addr * int, string) result =
+  (* The host is returned as written: [Transport.dial ~name] resolves it inside the dial's
+     bound (0.8.4 §4.10(i)). *)
+  let parse_address (a : string) : (Session.binding * string * int, string) result =
     let binding, rest =
       match String.index_opt a ':' with
       | Some i when i + 2 < String.length a && String.sub a i 3 = "://" -> (
@@ -164,13 +166,7 @@ module Check = struct
         let h = String.sub rest 0 i and p = String.sub rest (i + 1) (String.length rest - i - 1) in
         match int_of_string_opt p with
         | None -> Error ("bad port " ^ p)
-        | Some port -> (
-            match Unix.inet_addr_of_string h with
-            | addr -> Ok (b, addr, port)
-            | exception _ -> (
-                match Unix.gethostbyname h with
-                | { Unix.h_addr_list; _ } when Array.length h_addr_list > 0 -> Ok (b, h_addr_list.(0), port)
-                | _ | (exception Not_found) -> Error ("cannot resolve " ^ h))))
+        | Some port -> Ok (b, h, port))
     | Ok _, None -> Error "no port"
 
   let status_code (env : Model.envelope) =
@@ -257,7 +253,7 @@ module Check = struct
         install_tap ();
         let me_peer = Peer.create ~seed:(Session.urandom 32) ~open_grants:false () in
         let me = me_peer.Peer.identity in
-        match Transport.dial ~binding me_peer ~port ~host () with
+        match Transport.dial ~binding me_peer ~port ~name:host () with
         | Error e -> fatal ("dial: " ^ e)
         | Ok link -> (
             let ch = Session.binding_name binding in
@@ -345,7 +341,7 @@ module Check = struct
                 (* B: a second identity takes its own grant on its own session, and closes *)
                 let b_peer = Peer.create ~seed:(Session.urandom 32) ~open_grants:false () in
                 let b = b_peer.Peer.identity in
-                (match Transport.dial ~binding b_peer ~port ~host ~expect:responder_id () with
+                (match Transport.dial ~binding b_peer ~port ~name:host ~expect:responder_id () with
                  | Error e ->
                      List.iter (fun n -> row n false ("B's own session: " ^ e))
                        [ "carried_runs"; "carried_no_expiry"; "carried_carrier_grant"; "two_authors_one_request_id";
@@ -472,7 +468,7 @@ module Check = struct
                    `request`, read off the tap. Each on a session of its own: with
                    nothing admitted in flight the responder MAY close after it. *)
                 let boundary name edit want =
-                  match Transport.dial ~binding me_peer ~port ~host ~expect:responder_id () with
+                  match Transport.dial ~binding me_peer ~port ~name:host ~expect:responder_id () with
                   | Error e -> row name false ("own session: " ^ e)
                   | Ok l -> (
                       Fun.protect ~finally:(fun () -> Session.close_transport l.Transport.io.Transport.session) @@ fun () ->

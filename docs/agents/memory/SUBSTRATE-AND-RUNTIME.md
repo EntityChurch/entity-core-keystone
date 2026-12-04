@@ -633,8 +633,18 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   drives `maintain-peer`, which none hosts, so G14 at a core-only peer is measured only by its own tests.
   **Enforcement points:** swift `Release41Tests.testG14TheDialIsBounded` + `testG14TheConnectSpendsTheSameBound`
   (slow connect injected into `bounded`); ocaml `test/m1_d41.ml` `g14` (silent + trickling counterpart, plant
-  P-G14). ⬜ **Owed:** the trickle and slow-connect rows at go, haskell and lean, and the oracle arm asked as
-  K-01a-1. Third shape, so this is past the candidate rung; it is not claimed as a discipline until those land.
+  P-G14). **Fourth shape (2026-12-02, 0.8.4 / DRAFT 11 puts name resolution inside the bound):** haskell
+  (`getAddrInfo` before its `timeout`) and ocaml's host tool (`gethostbyname` at address-parse time) resolved
+  BEFORE the clock. **The mechanism that makes the fix non-obvious:** a lookup is a blocking foreign call, and no
+  in-thread timeout interrupts one. GHC's `timeout` throws an async exception, which waits for a foreign call to
+  return; OCaml has no timed wait on a blocking `getaddrinfo`. Both now resolve on a thread of their own and the
+  dialer waits on THAT, interruptibly (haskell `takeMVar` under `timeout`; ocaml `Transport.resolve ~until`).
+  Moving the call inside the bound is not enough. lean was right by construction (the whole dial runs in a task,
+  and the caller polls its own deadline); go's `net.DialTimeout` covers the lookup; swift dials literals only.
+  Enforcement: haskell `DialBoundSpec` (stub resolver stalls 15 s → 10.0 s; plant 25 s), ocaml `m1_d41` `g14`
+  third arm (plant P-G14R). ⬜ **Owed:** the trickle and slow-connect rows at go, haskell and lean, and the oracle
+  arm asked as K-01a-1. Four shapes, so this is past the candidate rung; it is not claimed as a discipline until
+  those land.
 - **CLOSING A DESCRIPTOR ANOTHER THREAD IS READING HANDS ITS NUMBER TO THE NEXT SOCKET — and a TLS reader
   retrying `SSL_read` will then read THAT socket.** Found 2026-10-16 porting the channel-interop rows 22-24
   (a session of their own each) to the ocaml host. `Session.close_transport` shuts down and closes the fd from

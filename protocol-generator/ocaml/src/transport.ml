@@ -660,6 +660,46 @@ let arm_bound (fd : Unix.file_descr) ~(until : float) : unit -> bool =
   let _ : Thread.t = Thread.create watch () in
   fun () -> locked (fun () -> if !state = `Armed then state := `Disarmed; !state = `Fired)
 
+(* How a dial turns a host name into an address (IPv4: the dial's socket is PF_INET). A seam
+   for the test of §4.10(i)'s bound over resolution; nothing in the peer sets it. *)
+let resolver : (string -> Unix.inet_addr option) ref =
+  ref (fun h ->
+      match Unix.getaddrinfo h "" [ Unix.AI_FAMILY Unix.PF_INET; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ] with
+      | { Unix.ai_addr = Unix.ADDR_INET (a, _); _ } :: _ -> Some a
+      | _ -> None)
+
+(* 0.8.4 §4.10(i) (-41-B DRAFT 11): resolving the counterpart's address is inside the dial's
+   one bound. A literal needs no lookup. A name is looked up on its own thread and waited on
+   until [until]; past it the dial fails as any other establishment past its bound, and the
+   lookup is left to finish on its own. BEFORE (until 2026-12-02): the host tool resolved
+   with [gethostbyname] while parsing the address, before the clock started, so a resolver
+   that never answered held the dial for as long as it stayed silent. *)
+let resolve ~(until : float) (h : string) : (Unix.inet_addr, string) result =
+  match Unix.inet_addr_of_string h with
+  | a -> Ok a
+  | exception _ ->
+      let m = Mutex.create () in
+      let out = ref None in
+      let _ : Thread.t =
+        Thread.create
+          (fun () ->
+            let r = try !resolver h with _ -> None in
+            Mutex.lock m; out := Some r; Mutex.unlock m)
+          ()
+      in
+      let rec wait () =
+        Mutex.lock m;
+        let v = !out in
+        Mutex.unlock m;
+        match v with
+        | Some (Some a) -> Ok a
+        | Some None -> Error ("cannot resolve " ^ h)
+        | None ->
+            if Unix.gettimeofday () >= until then Error "dial: the establishment bound (4.10(i)) passed"
+            else (Thread.delay 0.01; wait ())
+      in
+      wait ()
+
 (* A dial names a peer (§4.7): [expect] is the peer_id the caller chose. Runs the key
    exchange, authenticates the responder from its first frame (any failure ends the
    session with no frame), and returns the session with the responder's first frame. *)
@@ -721,10 +761,14 @@ type link = {
    may send an EXECUTE once established). [grant]: the capability this peer grants the
    responder in `authenticate` (§4.4: a serving peer that dials sends at least its
    floor), minted by default under the same rule as a handshake. *)
-let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.inet_addr_loopback) ?expect () :
+let dial ?(binding = Session.Ecs) (peer : Peer.t) ~(port : int) ?(host = Unix.inet_addr_loopback) ?name ?expect () :
     (link, string) result =
-  (* §4.10(i): one deadline from the start of the dial to the verified response. *)
+  (* §4.10(i): one deadline from the start of the dial to the verified response; a [name]
+     is resolved under it. *)
   let until = Unix.gettimeofday () +. !dial_bound_seconds in
+  match match name with None -> Ok host | Some n -> resolve ~until n with
+  | Error e -> Error e
+  | Ok host ->
   match open_session_as ~until ~binding ~port ~host ~expect () with
   | Error e -> Error e
   | Ok (s, first_frame, responder) -> (

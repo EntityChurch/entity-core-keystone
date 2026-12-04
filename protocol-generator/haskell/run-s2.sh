@@ -360,7 +360,11 @@ run() {
 #         nonce makes a same-millisecond mint a different root); TypeRegistrySpec pins
 #         system/peer, protocol/error and delivery-spec AHEAD of the corpus and moves
 #         token and execute/response. Ten plants, each red on its named rows.
-FLOOR="${HS_TEST_FLOOR:-1140}"
+#   1147 = 2026-12-02, core 0.8.4 §4.10(i) (-41-B DRAFT 11): resolving the counterpart's
+#         address is inside the dial's one bound, +1 DialBoundSpec (a resolver that does not
+#         answer; red at 25 s with the lookup put back ahead of the clock). The floor also
+#         takes up the six examples added since 1140 without a raise.
+FLOOR="${HS_TEST_FLOOR:-1147}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

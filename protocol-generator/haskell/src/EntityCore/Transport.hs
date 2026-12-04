@@ -54,6 +54,7 @@ module EntityCore.Transport
   , dialSessionVia
   , parseDialAddress
   , dialAddress
+  , dialResolver
   , Dialed (..)
   , ConnIOHandle
   , sendOver
@@ -74,9 +75,9 @@ module EntityCore.Transport
   , socketStream
   ) where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, finally, try)
+import Control.Exception (SomeException, finally, mask_, try)
 import Control.Monad (forever, unless, void, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -766,25 +767,49 @@ dialAddress peer addr target = case parseDialAddress addr of
   Left e -> pure (Left e)
   Right (b, host, port) -> dialSessionVia b peer host port target
 
+-- | How a dial turns a host into addresses. A seam for the test of §4.10(i)'s bound over
+-- resolution; nothing in the peer sets it.
+{-# NOINLINE dialResolver #-}
+dialResolver :: IORef (String -> Int -> IO [AddrInfo])
+dialResolver = unsafePerformIO . newIORef $ \host port ->
+  getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just (show port))
+
 -- | 'dialSession' over the binding @b@.
 dialSessionVia :: Binding -> Peer -> String -> Int -> DialTarget -> IO (Either String Dialed)
 dialSessionVia b peer host port target = do
-  addr : _ <- getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just (show port))
-  sock <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
-  let hangUp = void (try (close sock) :: IO (Either SomeException ()))
+  resolve <- readIORef dialResolver
+  sockRef <- newIORef Nothing
+  let hangUp = readIORef sockRef >>= maybe (pure ()) (\s -> void (try (close s) :: IO (Either SomeException ())))
       -- -41-B G14 (§4.10(i), DRAFT 7): the dial is bounded from its START to a verified
       -- authenticate response, the transport's connect and the binding's exchange
       -- included, at the declared 10 s ('authDeadlineMs'). Past it the dial fails.
       -- BEFORE (until 2026-12-01): the TCP connect ran outside the bound, so a
       -- counterpart that never completed the connect held the dial for the OS's own
       -- connect timeout.
+      -- 0.8.4 §4.10(i) (-41-B DRAFT 11): resolving the counterpart's address is inside
+      -- the bound too. The lookup runs on its own thread and the dial waits on it in
+      -- 'takeMVar', which 'timeout' interrupts: 'getAddrInfo' is a foreign call, and an
+      -- exception thrown at a thread inside one waits for the call to return.
+      -- BEFORE (until 2026-12-02): 'getAddrInfo' ran before the clock started, so a
+      -- resolver that never answered held the dial for as long as it kept silent.
       establish = do
-        c <- try (connect sock (addrAddress addr)) :: IO (Either SomeException ())
-        case c of
-          Left e -> pure (Left ("connect: " ++ show e))
-          Right () -> do
-            setSocketOption sock NoDelay 1
-            secureInitiator b sock >>= either (pure . Left) (initiate sock)
+        mv <- newEmptyMVar
+        _ <- forkIO (try (resolve host port) >>= putMVar mv)
+        ra <- takeMVar mv
+        case ra :: Either SomeException [AddrInfo] of
+          Left e -> pure (Left ("resolve: " ++ show e))
+          Right [] -> pure (Left ("resolve: no address for " ++ host))
+          Right (addr : _) -> do
+            sock <- mask_ $ do
+              s <- socket (addrFamily addr) (addrSocketType addr) (addrProtocol addr)
+              writeIORef sockRef (Just s)
+              pure s
+            c <- try (connect sock (addrAddress addr)) :: IO (Either SomeException ())
+            case c of
+              Left e -> pure (Left ("connect: " ++ show e))
+              Right () -> do
+                setSocketOption sock NoDelay 1
+                secureInitiator b sock >>= either (pure . Left) (initiate sock)
   r <- timeout (authDeadlineMs * 1000) establish
   case r of
     Just (Right d) -> pure (Right d)

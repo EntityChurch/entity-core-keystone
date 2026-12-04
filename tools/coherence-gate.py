@@ -106,6 +106,9 @@ PWFS = re.compile(r"(\d{3})P/(\d{2,3})W/(\d+)F/(\d{3})S")
 BANNER = re.compile(
     r"(\d+)\s*total\s*·\s*(\d+)\s*pass\s*·\s*(\d+)\s*warn\s*·\s*(\d+)\s*FAIL\s*·\s*(\d+)\s*skip"
 )
+# The banner's spec snapshot and executed-set digest, as status-banner.py writes them.
+BANNER_SNAPSHOT = re.compile(r"spec snapshot `(v[^`]+)`")
+BANNER_DIGEST = re.compile(r"executed check set `([0-9a-f]{8,64})")
 # `oracle entity-core-go @ <sha>` — a commit anchor in a file that publishes.
 ORACLE_COMMIT = re.compile(r"entity-core-go\s*@\s*[0-9a-f]{7,40}")
 # A §1 row: bolded display name in the first cell, a P/W/F/S somewhere in it. The cell may
@@ -220,10 +223,21 @@ def check_rows(reports, matrix_text):
     return errors, n
 
 
+def current_snapshot():
+    """(current executed digest8, current spec_snapshot token) from tools/oracle-pin.env."""
+    env = (REPO / "tools" / "oracle-pin.env").read_text(encoding="utf-8")
+    d = re.search(r"^core_executed_check_set_digest\s*=\s*([0-9a-f]{64})", env, re.M)
+    sn = re.search(r"^spec_snapshot\s*=\s*(\S+)", env, re.M)
+    if not d or not sn:
+        raise SystemExit("coherence-gate: oracle-pin.env lacks core_executed_check_set_digest or spec_snapshot")
+    return d.group(1)[:8], sn.group(1)
+
+
 def check_banners(reports):
     """Check 2 — each peer's committed prose banner against its own JSON."""
     errors = []
     n = 0
+    cur8, cur_snapshot = current_snapshot()
     for peer, actual in reports.items():
         md = REPO / "protocol-generator" / peer / "status" / "CONFORMANCE-REPORT.md"
         if not md.is_file():
@@ -250,6 +264,19 @@ def check_banners(reports):
                 f"protocol-generator/{peer}/status/CONFORMANCE-REPORT.md: banner cites an "
                 "oracle COMMIT; a published number must anchor on the content digest "
                 f"([ADR-0012] Am. 1) — regenerate with tools/status-banner.py {peer}"
+            )
+        # A banner at the CURRENT executed set must name the CURRENT spec snapshot. The
+        # numbers check below cannot see a pin move that leaves the figure unchanged: on
+        # 2026-12-02 M1 moved v0.8.3.41 -> v0.8.4 at an identical 1015 · 0F, the census
+        # rewrote the JSON, and all five banners kept naming v0.8.3.41 with lint green.
+        # A banner at a retired set keeps the snapshot it was measured against.
+        snap = BANNER_SNAPSHOT.search(head)
+        dig = BANNER_DIGEST.search(head)
+        if snap and dig and dig.group(1)[:8] == cur8 and snap.group(1) != cur_snapshot:
+            errors.append(
+                f"protocol-generator/{peer}/status/CONFORMANCE-REPORT.md: banner names spec "
+                f"snapshot `{snap.group(1)}` at the current executed set, but oracle-pin.env's "
+                f"spec_snapshot is `{cur_snapshot}` (regenerate with tools/status-banner.py {peer})"
             )
         n += 1
         total, p, w, f, s = (int(x) for x in m.groups())
@@ -655,6 +682,27 @@ def self_test():
         )
     finally:
         bmd.write_text(borig, encoding="utf-8")
+
+    # 4d. a banner at the current executed set naming a spec snapshot the pin has left.
+    # Derived from oracle-pin.env, never hardcoded. Planted in the real file (the check reads
+    # from disk), restored in `finally`.
+    _cur8, _cur_snap = current_snapshot()
+    borig = bmd.read_text(encoding="utf-8")
+    if f"spec snapshot `{_cur_snap}`" in borig and _cur8 in borig:
+        try:
+            bmd.write_text(
+                borig.replace(f"spec snapshot `{_cur_snap}`", "spec snapshot `v0.0.0.1`", 1),
+                encoding="utf-8",
+            )
+            expect(
+                "planted: banner names a spec snapshot the pin has left",
+                len([e for e in check_banners(reports)[0] if "names spec snapshot" in e]),
+                1,
+            )
+        finally:
+            bmd.write_text(borig, encoding="utf-8")
+    else:
+        expect("plant 4d has a current-set banner to plant in", 0, 1)
 
     # 5. dated `>` note blocks must NOT be gated — they are a build log
     bad = matrix_text + "\n> historical: 595P/54W/0F/106S at the retired pin\n"

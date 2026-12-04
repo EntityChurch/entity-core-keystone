@@ -50,6 +50,7 @@ import qualified ServeBoundSpec
 import qualified SelftestSpec
 import qualified SessionSpec
 import qualified SessionPeerSpec
+import qualified DialBoundSpec
 import qualified LiveSessionSpec
 import qualified Tls13Spec
 import qualified PlainSpec
@@ -119,6 +120,7 @@ main = hspec $ do
   Rev15Spec.spec
   SessionSpec.spec
   SessionPeerSpec.spec
+  DialBoundSpec.spec
   LiveSessionSpec.spec
   Tls13Spec.spec
   PlainSpec.spec

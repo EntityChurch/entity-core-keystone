@@ -155,6 +155,13 @@ the enforcement point. Moved verbatim out of `AGENTS.md`; the dated session diar
   <img> …` — **and pass `KEEP=1`, because the default PRUNES every image it just built.** A
   monolithic run on a constrained host also competes with the census for the same cores, and the
   repo's own rule is one census at a time: a starved peer reads as a peer defect.
+  **It is not only the census.** 2026-12-02: `tools/channel-interop/run.sh` started alongside a
+  `make lint` read **71/75**. The four FAILs were `server never printed LISTENING`: lean and swift
+  servers that logged their `host:` line and did not reach `LISTENING` within `LISTEN_WAIT` (60 s).
+  Neither server had changed. Re-run alone, the same 25 `ecs` pairs passed 25/25, and so did a full
+  re-run (see the pin commit). **Run any container-measuring harness (census, k-probe,
+  channel-interop, cold build) with nothing else on the host, and publish the alone-run figure.**
+  Enforcement is procedural; there is no shared lock yet.
 
 - **A blanket `**/bin/` gitignore rule with a per-peer allowlist silently swallows a new
   peer's entrypoint if nobody adds its exception.** Found 2026-08-17 (W-REGISTER-GUARD

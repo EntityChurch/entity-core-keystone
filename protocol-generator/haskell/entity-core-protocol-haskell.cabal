@@ -166,6 +166,7 @@ test-suite conformance
     SessionSpec
     SessionHarness
     SessionPeerSpec
+    DialBoundSpec
     LiveSessionSpec
     Tls13Spec
     PlainSpec

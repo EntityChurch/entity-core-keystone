@@ -32,6 +32,9 @@
    G14 is DRIVEN at the transport since 2026-12-01 ([g14]): a silent counterpart, and one
    that drips its key exchange a byte at a time. The second was the defect: the bound was a
    per-read socket timeout, so the drip held the dial ~3.6 s past a 0.6 s bound.
+   0.8.4 (-41-B DRAFT 11, 2026-12-02): resolving the name is inside the bound. The host tool
+   resolved with gethostbyname while parsing the address, before the clock; [g14]'s third arm
+   stubs a resolver that stalls 3 s (plant P-G14R: resolve before [until] is taken).
 
    PLANTS (2026-12-01; each in a scratch edit of src/, the rows it turned red, restored):
      P-Z2   a present null expected_hash read as absent            -> the 2 "Z-c ... bound" rows
@@ -367,7 +370,22 @@ let g14 ~check =
   let r, took = dial port in
   Thread.join drip;
   Unix.close lfd;
-  check "G14 a counterpart that drips its key exchange: the dial fails at its ONE bound" (r = past && took < 1.5)
+  check "G14 a counterpart that drips its key exchange: the dial fails at its ONE bound" (r = past && took < 1.5);
+  (* 0.8.4 §4.10(i) (DRAFT 11): resolving the name is inside the same bound. The stub stalls
+     3 s, then answers with a listener that never writes: resolved outside the clock that is
+     3 s + 0.6 s, inside it 0.6 s. *)
+  let lfd, port = listen_local () in
+  let saved_resolver = !Transport.resolver in
+  Transport.resolver := (fun _ -> Thread.delay 3.0; Some Unix.inet_addr_loopback);
+  let me = Peer.create ~seed:(Session.urandom 32) ~open_grants:false () in
+  let t0 = Unix.gettimeofday () in
+  let r =
+    Fun.protect ~finally:(fun () -> Transport.resolver := saved_resolver) @@ fun () ->
+    match Transport.dial me ~port ~name:"stalls.invalid" ~expect:"nobody" () with Ok _ -> Error "established" | Error e -> Error e
+  in
+  let took = Unix.gettimeofday () -. t0 in
+  Unix.close lfd;
+  check "G14 a resolver that does not answer: the dial fails at its ONE bound (0.8.4, DRAFT 11)" (r = past && took < 1.5)
 
 let d41 ~check =
   z ~check;
