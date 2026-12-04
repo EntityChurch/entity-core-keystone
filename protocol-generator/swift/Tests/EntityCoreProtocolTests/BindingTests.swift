@@ -93,13 +93,15 @@ final class BindingTests: XCTestCase {
         }
     }
 
-    // A peer_id that does not PARSE stays identity_mismatch — this peer does not take
-    // §4.6's strict `400 invalid_request` path, and a parse failure is not a "form".
-    // PLANT I6: answer an unparseable peer_id 400 invalid_request.
-    func testUnparseablePeerIDStaysIdentityMismatch() async throws {
+    // A peer_id that does not PARSE is STRUCTURE, §4.7 step 4 (R-f′, 0.8.3.14):
+    // `400 invalid_request`, ahead of every §4.6 step. A parse failure is not a "form"
+    // and not a mismatch. (Until R-f′ this row pinned 401 identity_mismatch; §4.7 now
+    // lists "a `peer_id` that does not decode as a peer-id" among the structure members.)
+    // PLANT I6: let an unparseable peer_id reach step 3 (401 identity_mismatch).
+    func testUnparseablePeerIDIsStructure() async throws {
         let o = try await handshake(signer: me, helloID: me.peerID, authID: "0OIl-not-base58")
-        XCTAssertEqual(o.status, 401)
-        XCTAssertEqual(o.code, "identity_mismatch")
+        XCTAssertEqual(o.status, 400)
+        XCTAssertEqual(o.code, "invalid_request")
     }
 
     // (3) hello canonical, authenticate SHA-256 form, same key → one identity; and the

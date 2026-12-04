@@ -279,31 +279,14 @@ public actor Peer {
         let sess = session(connID)
 
         // Connection pre-authorization (§4.2): system/protocol/connect is the sole
-        // pre-authorized path; no author/capability required.
-        if isConnectPath(uri) && !sess.established {
+        // pre-authorized path, in ANY connection state; no author/capability required.
+        // Every connect EXECUTE goes to the connect handler, established or not: §4.7's
+        // refusal order (R-f′) puts the unimplemented-operation 501 (step 2) BEFORE
+        // the state refusals (step 3), so the established-state answers — 409 for a
+        // second hello, 401 invalid_nonce for a replayed authenticate (RT-6) — are
+        // the handler's step 3, not a dispatcher pre-emption that would shadow step 2.
+        if isConnectPath(uri) {
             return await handleConnect(root: root, env: env, operation: operation, requestID: reqID, session: sess)
-        }
-        if isConnectPath(uri) && sess.established {
-            // RT-6 (§4.6, 0.8.1): a replayed authenticate re-presents the consumed
-            // single-use nonce. The anti-replay property is the MUST and the
-            // mechanism (established-state tracking) is impl-defined, but the
-            // STATUS is pinned to 401 invalid_nonce — a 409 state-conflict
-            // under-signals the replay. A replayed hello on an already-established
-            // connection is a genuinely different condition and keeps 409.
-            if operation == "authenticate" {
-                return (try? errorResponse(requestID: reqID, status: 401, code: "invalid_nonce")) ?? fallbackError()
-            }
-            // §4.7 row 10 (0.8.2.4) is scoped "in ANY state", and this arm is the
-            // established state — so an UNKNOWN connect operation must not be
-            // absorbed by the state-conflict answer below it. The table separates
-            // the two precisely because they select different remedies: 409
-            // connection_already_established tells a caller its ORDERING is wrong,
-            // which is useless advice about an operation that "exists in no state".
-            // Only the operations this handler implements can be out of order.
-            if operation != "hello" {
-                return (try? errorResponse(requestID: reqID, status: 400, code: "invalid_request")) ?? fallbackError()
-            }
-            return (try? errorResponse(requestID: reqID, status: 409, code: "connection_already_established")) ?? fallbackError()
         }
 
         // §4.7 (0.8.2.6) — THE ADDRESS IS EVALUATED BEFORE AUTHENTICATION. This gate used

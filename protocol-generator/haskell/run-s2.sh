@@ -51,7 +51,8 @@ run() {
 #   285 = + the six R-k / R-l tag-depth and 403-before-501 examples (TagAndOrderSpec);
 #   295 = + the ten R-j bounded-close and R-h deadline_ms examples (LiveSpec).
 #   309 = + the fourteen R-T target canonical_peer_id examples (PeerScopeSpec).
-FLOOR="${HS_TEST_FLOOR:-309}"
+#   321 = + the twelve R-f′ §4.7 total-refusal-order examples (ConnectOrderSpec).
+FLOOR="${HS_TEST_FLOOR:-321}"
 
 case "${1:-test}" in
   build) run 'cabal build --offline -f dev' ;;

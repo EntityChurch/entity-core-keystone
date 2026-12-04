@@ -1229,11 +1229,165 @@ def riCases : IO (List (String × Bool × Bool)) := do
       a4.1 == 200, true),
     -- PLANT I5: drop the hello-vs-authenticate comparison.
     ("R-i: a hello naming ANOTHER identity -> 401 identity_mismatch", a5 == (401, "identity_mismatch"), true),
-    ("R-i: an unparseable peer_id stays 401 identity_mismatch", a6 == (401, "identity_mismatch"), true),
+    -- R-f′ (§4.7 step 4, 0.8.3.14): a peer_id that does not decode is STRUCTURE, so
+    -- this row, which pinned 401 identity_mismatch before the refusal order was
+    -- total, now pins 400 invalid_request.
+    ("R-i/R-f′: an unparseable authenticate peer_id -> 400 invalid_request (step 4)",
+      a6 == (400, "invalid_request"), true),
     -- PLANT I6: hand the PRESENTED peer_id to the seed-policy lookup.
     ("R-i: seed policy is looked up under the canonical id after a SHA-256-form authenticate",
       a7.1 == 200 && n7 == 1, true)
   ]
+
+-- ── R-f′: §4.7's total refusal order (0.8.3.5, total at 0.8.3.14) ────────────
+-- One single-failure input per step, one double failure per adjacent pair (the FIRST
+-- step answers), and the consumed-nonce sequence (§4.6 Hardening). Driven in-process
+-- through the real connect handler. The candidate oracle asks only the two
+-- unknown-operation rows; the rest is here. Mirrors go's connect_order_test.go.
+-- PLANTS (each must redden the named rows):
+--   F1 unknown connect op back to 400 invalid_request   → "R-f′ (2)"
+--   F2 hello: structure before state                    → "R-f′ (3+4)"
+--   F3 hello: hash_formats before protocols (swap 5/6)  → "R-f′ (5+6)"
+--   F4 hello: key types before hash_formats (swap 6/7)  → "R-f′ (6+7)"
+--   F5 hello: protocols before structure (swap 4/5)     → "R-f′ (4+5)"
+--   F6 a refused authenticate leaves the nonce live     → "R-f′ consumed"
+--   F7 authenticate: structure before state             → "R-f′ authenticate (3)"
+
+/-- `base` with `set` overriding fields and `drop` removing them. -/
+def rfFields (base set : List (String × Value)) (drop : List String) : Value :=
+  let keep := base.filter (fun kv => !(drop.contains kv.1) && !(set.any (·.1 == kv.1)))
+  .map ((keep ++ set).map (fun kv => (.text kv.1, kv.2)))
+
+/-- A valid hello from `clientSelf`, with overrides. -/
+def rfHelloP (set : List (String × Value) := []) (drop : List String := []) : Entity :=
+  make "system/protocol/connect/hello" (rfFields
+    [ ("peer_id", .text clientSelf.peerId), ("nonce", .bytes (reHash 7 31)),
+      ("protocols", .array [.text "entity-core/1.0"]), ("timestamp", .uint 1),
+      ("hash_formats", .array [.text "ecfv1-sha256"]), ("key_types", .array [.text "ed25519"]) ]
+    set drop)
+
+/-- Run connect `op` (`none` = the operation field absent) on `conn`. -/
+def rfRun (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (op : Option String)
+    (params : Entity) (included : List (ByteArray × Entity) := []) : IO (Nat × String) := do
+  let exec := match op with
+    | some o => EntityCore.Wire.makeExecute "rf-1" "system/protocol/connect" o params clientSelf.identityHash none
+    | none => make "system/protocol/execute" (.map
+        [ (.text "request_id", .text "rf-1"), (.text "uri", .text "system/protocol/connect"),
+          (.text "params", toCbor params), (.text "author", .bytes clientSelf.identityHash) ])
+  pure (outcomeAnswer (← EntityCore.Peer.connectHandler peer conn exec included))
+
+/-- A valid authenticate against `conn`'s live nonce (or `nonce`), signed or not. -/
+def rfAuth (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn) (sign : Bool)
+    (set : List (String × Value) := []) (drop : List String := []) : IO (Nat × String) := do
+  let live := (← conn.issuedNonce.get).getD ByteArray.empty
+  let auth := make "system/protocol/connect/authenticate" (rfFields
+    [ ("peer_id", .text clientSelf.peerId), ("public_key", .bytes clientSelf.publicKey),
+      ("key_type", .text "ed25519"), ("nonce", .bytes live) ] set drop)
+  let sig := EntityCore.Identity.signEntity clientSelf auth
+  rfRun peer conn (some "authenticate") auth
+    ((if sign then [(sig.hash, sig)] else []) ++ [(clientSelf.identityHash, clientSelf.peerEntity)])
+
+def rfHelloOn (peer : EntityCore.Peer.Peer) (conn : EntityCore.Peer.Conn)
+    (set : List (String × Value) := []) (drop : List String := []) : IO (Nat × String) :=
+  rfRun peer conn (some "hello") (rfHelloP set drop)
+
+/-- A fresh connection, a hello on it, and the hello's answer. -/
+def rfHalfOpen (peer : EntityCore.Peer.Peer) : IO (EntityCore.Peer.Conn × (Nat × String)) := do
+  let c ← EntityCore.Peer.Conn.new
+  let h ← rfHelloOn peer c
+  pure (c, h)
+
+def rfFresh (peer : EntityCore.Peer.Peer) (set : List (String × Value) := [])
+    (drop : List String := []) : IO (Nat × String) := do
+  rfHelloOn peer (← EntityCore.Peer.Conn.new) set drop
+
+def rfCases : IO (List (String × Bool × Bool)) := do
+  let peer ← EntityCore.Peer.create (openGrants := false) (conformance := false)
+  let strs (xs : List String) : Value := .array (xs.map (.text ·))
+  -- antecedent: a well-formed hello then a signed authenticate establish.
+  let (cE, hE) ← rfHalfOpen peer
+  let aE ← rfAuth peer cE true
+  -- (2) unknown op in every state.
+  let u1 ← rfRun peer (← EntityCore.Peer.Conn.new) (some "frobnicate") (rfHelloP)
+  let (cH, _) ← rfHalfOpen peer
+  let u2 ← rfRun peer cH (some "ping") (rfHelloP)
+  let u3 ← rfRun peer cE (some "frobnicate") (rfHelloP)
+  -- (4) absent operation name.
+  let u4 ← rfRun peer (← EntityCore.Peer.Conn.new) none (rfHelloP)
+  -- (3+4) state before structure.
+  let s1 ← rfHelloOn peer cH [] ["protocols"]
+  let s2 ← rfHelloOn peer cE [] ["protocols"]
+  -- (4) hello structure singles.
+  let structIn : List (String × List (String × Value) × List String) :=
+    [ ("protocols absent", [], ["protocols"]),
+      ("protocols empty", [("protocols", strs [])], []),
+      ("protocols not an array", [("protocols", .text "entity-core/1.0")], []),
+      ("hash_formats not a text array", [("hash_formats", .array [.uint 1])], []),
+      ("key_types not a text array", [("key_types", .text "ed25519")], []),
+      ("peer_id absent", [], ["peer_id"]),
+      ("nonce absent", [], ["nonce"]),
+      ("peer_id undecodable", [("peer_id", .text "0OIl")], []) ]
+  let mut structRows : List (String × Bool × Bool) := []
+  for (name, set, drop) in structIn do
+    let r ← rfFresh peer set drop
+    structRows := structRows ++ [(s!"R-f′ (4) hello {name} -> 400 invalid_request", r == (400, "invalid_request"), true)]
+  -- (7) a peer_id that DECODES under an unallocated key type is not structure.
+  let unalloc := EntityCore.PeerId.formatPeerId 0x7f 0x00 (ByteArray.mk (Array.replicate 32 0))
+  let k7 ← rfFresh peer [("peer_id", .text unalloc)]
+  -- (5) (6) (7) singles.
+  let n5 ← rfFresh peer [("protocols", strs ["entity-core/9"])]
+  let n6 ← rfFresh peer [("hash_formats", strs ["x"])]
+  let n7 ← rfFresh peer [("key_types", strs ["x"])]
+  -- doubles.
+  let d45 ← rfFresh peer [("protocols", strs ["entity-core/9"])] ["peer_id"]
+  let d56 ← rfFresh peer [("protocols", strs ["entity-core/9"]), ("hash_formats", strs ["x"])]
+  let d67 ← rfFresh peer [("hash_formats", strs ["x"]), ("key_types", strs ["x"])]
+  -- authenticate: state precedes structure and §4.6 step 0.
+  let a3 ← rfAuth peer (← EntityCore.Peer.Conn.new) true [("key_type", .text "x")] ["public_key"]
+  -- authenticate structure, unsigned (an absent field AND a bad signature → 400).
+  let mut authRows : List (String × Bool × Bool) := []
+  for f in ["nonce", "peer_id", "public_key", "key_type"] do
+    let (c, _) ← rfHalfOpen peer
+    let r ← rfAuth peer c false [] [f]
+    authRows := authRows ++ [(s!"R-f′ (4) authenticate {f} absent, unsigned -> 400 invalid_request",
+      r == (400, "invalid_request"), true)]
+  -- consumed nonce: refused at §4.6 step 2, then the right nonce, then a hello.
+  let (cN, _) ← rfHalfOpen peer
+  let n0 := (← cN.issuedNonce.get).getD ByteArray.empty
+  let c1 ← rfAuth peer cN false
+  let c2 ← rfAuth peer cN true [("nonce", .bytes n0)]
+  let c3 ← rfHelloOn peer cN
+  pure ([
+    ("R-f′ antecedent: well-formed hello 200, signed authenticate 200", hE.1 == 200 && aE.1 == 200, true),
+    ("R-f′ (2) unknown connect op on a fresh connection -> 501 unsupported_operation",
+      u1 == (501, "unsupported_operation"), true),
+    ("R-f′ (2) ping on a half-open connection -> 501 unsupported_operation",
+      u2 == (501, "unsupported_operation"), true),
+    ("R-f′ (2) unknown connect op on an established connection -> 501 unsupported_operation",
+      u3 == (501, "unsupported_operation"), true),
+    ("R-f′ (4) operation name absent -> 400 invalid_request", u4 == (400, "invalid_request"), true),
+    ("R-f′ (3+4) second hello on half-open, protocols absent -> 409 connection_sequence_error",
+      s1 == (409, "connection_sequence_error"), true),
+    ("R-f′ (3+4) second hello on established, protocols absent -> 409 connection_already_established",
+      s2 == (409, "connection_already_established"), true) ] ++ structRows ++ [
+    ("R-f′ (7) peer_id decoding to unallocated key type 0x7f -> 400 unsupported_key_type",
+      k7 == (400, "unsupported_key_type"), true),
+    ("R-f′ (5) protocols disjoint -> 400 incompatible_protocol", n5 == (400, "incompatible_protocol"), true),
+    ("R-f′ (6) hash_formats disjoint -> 400 incompatible_hash_format", n6 == (400, "incompatible_hash_format"), true),
+    ("R-f′ (7) key_types excludes ed25519 -> 400 unsupported_key_type", n7 == (400, "unsupported_key_type"), true),
+    ("R-f′ (4+5) peer_id absent AND protocols disjoint -> 400 invalid_request", d45 == (400, "invalid_request"), true),
+    ("R-f′ (5+6) protocols AND hash_formats disjoint -> 400 incompatible_protocol",
+      d56 == (400, "incompatible_protocol"), true),
+    ("R-f′ (6+7) hash_formats disjoint AND key_types excludes ours -> 400 incompatible_hash_format",
+      d67 == (400, "incompatible_hash_format"), true),
+    ("R-f′ authenticate (3) pre-hello, bad key_type AND public_key absent -> 401 invalid_nonce",
+      a3 == (401, "invalid_nonce"), true) ] ++ authRows ++ [
+    ("R-f′ consumed: unsigned authenticate -> 401 authentication_failed",
+      c1 == (401, "authentication_failed"), true),
+    ("R-f′ consumed: then a signed authenticate echoing the same nonce -> 401 invalid_nonce",
+      c2 == (401, "invalid_nonce"), true),
+    ("R-f′ consumed: then a hello -> 409 connection_sequence_error",
+      c3 == (409, "connection_sequence_error"), true) ])
 
 -- ── R-k: tag policy at ANY nesting depth, tag 55799 a member (§4.7, 0.8.2.29) ──
 -- Audit-only for this peer: one recursive decoder rejects major type 6 for every tag
@@ -1505,7 +1659,8 @@ def main : IO Unit := do
   let rht ← rhTransport
   let rhh ← rhHandler
   let rj ← rjCases
-  let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ rt ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj
+  let rf ← rfCases
+  let io := io ++ rc ++ ra ++ rd ++ re ++ rb ++ rg ++ rt ++ ri ++ rkCases ++ rl ++ rht ++ rhh ++ rj ++ rf
   let mut fails := 0
   for (name, got, expect) in cases ++ msCases ++ scopeCases ++ io do
     if got != expect then

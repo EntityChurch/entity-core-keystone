@@ -28,6 +28,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$REPO_ROOT/tools/podman-caps.sh"
 
+# RAISED 173 -> 185 (2026-10-01): ConnectOrderTests (R-f′, §4.7's total refusal order, 0.8.3.14) — 12 cases,
+# one per step, one per adjacent double failure, and the consumed-nonce sequence; plants F1–F7 in its header.
 # RAISED 166 -> 173 (2026-10-01): TargetCanonicalTests (R-T, 0.8.3.20, register F91) — the target peer is
 # form-canonicalized before the `peers` match; five proposal cases + case 5's antecedent + case 6, each at both sites.
 # RAISED 165 -> 166 (2026-10-01): HangupTests (R-S1 of the 0.8.3.13-to-0.8.3.19 recipe) — a write to
@@ -48,7 +50,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # (Tests/EntityCoreProtocolTests/ScopeAlgebraTests.swift, 34 cases). A floor left at
 # the old number would pass a tree that silently dropped the whole new file, which is
 # the one thing this line exists to catch.
-FLOOR="${SWIFT_TEST_FLOOR:-173}"
+FLOOR="${SWIFT_TEST_FLOOR:-185}"
 
 # No pipe: `cmd | tee` reports the EXIT STATUS OF TEE, which is how a failing gate
 # reads as green (written down twice in AGENTS.md, re-created twice anyway).

@@ -1,5 +1,6 @@
 (* SWEEP-RECIPE-0.8.2.31-to-0.8.3.13 (tier M1) — the local gate for R-c, R-a, R-d,
-   R-e, R-b, R-g, R-i, R-k, R-l, R-j and R-h on this peer (R-f is HELD).
+   R-e, R-b, R-g, R-i, R-k, R-l, R-j and R-h on this peer (R-f is HELD;
+   R-f′, its successor in SWEEP-RECIPE-0.8.3.13-to-0.8.3.19, is [r_f] at the end of this file).
 
    NO ORACLE CHECK SEES ANY OF THIS: the pinned oracle implements no 0.8.3.x rule.
    These checks are the gate. Every refusal row has a POSITIVE ANTECEDENT through the
@@ -462,16 +463,21 @@ let r_e ~check =
     let o = Peer.connect_handler p (Peer.new_conn ()) exec ~included:[] in
     (o.Peer.status, Option.value ~default:"" (Model.text_field o.Peer.result "code"))
   in
+  (* Every hello here carries a `nonce` (and the first a `peer_id`): §4.7 step 4
+     (R-f′, 0.8.3.14) makes both STRUCTURE, so a hello without them is 400
+     invalid_request before any negotiated field is read. *)
   let protos = (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]) in
+  let nonce = (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x05')) in
+  let own_pid = (Cbor.Text "peer_id", Cbor.Text (Identity.of_seed (String.make 32 '\x06')).Identity.peer_id) in
   (* An offer list naming a reserved algorithm does not intersect; it is not refused.
      PLANT E4: refuse a hello whose hash_formats names any unknown identifier. *)
   check "R-e regression: hello offering ecfv1-sha512 + ecfv1-sha256 is accepted"
-    (fst (hello [ protos; (Cbor.Text "hash_formats", text_arr [ "ecfv1-sha512"; "ecfv1-sha256" ]) ]) = 200);
+    (fst (hello [ protos; nonce; own_pid; (Cbor.Text "hash_formats", text_arr [ "ecfv1-sha512"; "ecfv1-sha256" ]) ]) = 200);
   (* A Reserved key type IN AN ADDRESS (a peer_id) is refused with the table's code.
      PLANT E5: answer any other code for a non-0x01 hello peer_id. *)
   let reserved_pid = Peer_id.format { Peer_id.key_type = 0x04; hash_type = 0x00; digest = String.make 32 '\x01' } in
   check "R-e regression: hello peer_id under Reserved key type 0x04 -> 400 unsupported_key_type"
-    (hello [ protos; (Cbor.Text "peer_id", Cbor.Text reserved_pid) ] = (400, "unsupported_key_type"))
+    (hello [ protos; nonce; (Cbor.Text "peer_id", Cbor.Text reserved_pid) ] = (400, "unsupported_key_type"))
   (* NOT written, on purpose (proposal §5 case 3): no row requires an Allocated 0x03
      to be refused or accepted. *)
 
@@ -742,11 +748,16 @@ let handshake_as (signer : Identity.t) ?hello_id auth_id =
     Model.make ~typ:"system/protocol/execute"
       (Cbor.Map [ (Cbor.Text "operation", Cbor.Text op); (Cbor.Text "params", Model.to_cbor params) ])
   in
+  (* A hello's `peer_id` and `nonce` are STRUCTURE since R-f′ (§4.7 step 4, 0.8.3.14):
+     a hello naming no peer_id is now 400 at hello. Absent [hello_id] defaults to the
+     signer's canonical id. *)
+  let hello_id = Option.value ~default:signer.Identity.peer_id hello_id in
   let hello =
     Model.make ~typ:"system/protocol/connect/hello"
       (Cbor.Map
-         ((Cbor.Text "protocols", text_arr [ "entity-core/1.0" ])
-          :: (match hello_id with Some h -> [ (Cbor.Text "peer_id", Cbor.Text h) ] | None -> [])))
+         [ (Cbor.Text "protocols", text_arr [ "entity-core/1.0" ]);
+           (Cbor.Text "nonce", Cbor.Bytes (String.make 32 '\x07'));
+           (Cbor.Text "peer_id", Cbor.Text hello_id) ])
   in
   let h = Peer.connect_handler p conn (exec "hello" hello) ~included:[] in
   if h.Peer.status <> 200 then (h.Peer.status, "hello-refused", conn.Peer.hello_peer_id)
@@ -772,8 +783,12 @@ let r_i ~check =
      pre-fix code). PLANT I2: do not canonicalize on acceptance (keep the presented id). *)
   check "R-i a SHA-256-form peer_id for the presented key binds, and the stored remote id is CANONICAL"
     (handshake_as me ~hello_id:s s = (200, "", Some me.Identity.peer_id));
-  check "R-i hello with no peer_id: the stored remote id is still the canonical form"
-    (handshake_as me s = (200, "", Some me.Identity.peer_id));
+  (* Was "hello with no peer_id": since R-f′ a hello without a peer_id is 400 at
+     step 4, so the row now presents the SHA-256 form at hello and the canonical one at
+     authenticate -- the stored id is still canonical, and the hello/authenticate
+     comparison runs in the reverse direction from (3). *)
+  check "R-i hello SHA-256 form, authenticate canonical: the stored remote id is the canonical form"
+    (handshake_as me ~hello_id:s me.Identity.peer_id = (200, "", Some me.Identity.peer_id));
   (* (2) the attack row. PLANT I3: test only the key_type (accept any Ed25519-typed id). *)
   check "R-i a peer_id for ANOTHER key (identity form) -> 401 identity_mismatch"
     (let st, c, _ = handshake_as me other.Identity.peer_id in (st, c) = (401, "identity_mismatch"));
@@ -786,10 +801,11 @@ let r_i ~check =
   check "R-i hello naming ANOTHER key, authenticate own -> 401 identity_mismatch"
     (let st, c, _ = handshake_as me ~hello_id:other.Identity.peer_id me.Identity.peer_id in
      (st, c) = (401, "identity_mismatch"));
-  (* A parse failure stays identity_mismatch (the strict-400 path is not taken).
-     PLANT I6: answer 400 invalid_request for an unparseable peer_id. *)
-  check "R-i an unparseable authenticate peer_id -> 401 identity_mismatch (unchanged)"
-    (let st, c, _ = handshake_as me "0OIl-not-base58" in (st, c) = (401, "identity_mismatch"))
+  (* An undecodable peer_id is STRUCTURE (§4.7 step 4, R-f′ 0.8.3.14): 400
+     invalid_request, ahead of §4.6 step 3. Until R-f′ this row pinned 401
+     identity_mismatch. PLANT I6 (now): answer 401 identity_mismatch for it. *)
+  check "R-i an unparseable authenticate peer_id -> 400 invalid_request (R-f′ step 4)"
+    (let st, c, _ = handshake_as me "0OIl-not-base58" in (st, c) = (400, "invalid_request"))
 
 (* ── R-k — tag policy at ANY nesting depth, tag 55799 a member (§4.7 0.8.2.29;
       ENTITY-CBOR-ENCODING §6.3) — a regression pin: conformant by source read ── *)
@@ -1199,3 +1215,159 @@ let r_t ~check =
      with or without it. PLANT T2. *)
   both "case 6: include [X identity]; target X SHA-256, X not recorded -> allow"
     (fresh ()) (sha256_form x) [ x.Identity.peer_id ] ~want:true
+
+(* ── R-f′ — §4.7's TOTAL refusal order (0.8.3.5, total at 0.8.3.14) and §4.6
+      Hardening's nonce consumption (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) ──────────
+   One single-failure input per step, one double failure per adjacent pair (the FIRST
+   step answers), and the consumed-nonce sequence. Driven through the connect handler
+   in-process; mirrors go's connect_order_test.go scenario for scenario. Every row
+   that needs a hello or a handshake first folds that ANTECEDENT into its condition.
+   PLANTS (each planted in a scratch copy and seen to redden the named rows):
+     F1 unknown connect op back to 400 invalid_request   -> "unknown op ... 501" (3)
+     F2 hello: structure before state                    -> "state before structure" (2)
+     F3 hello: hash_formats before protocols (swap 5/6)  -> "5+6"
+     F4 hello: key types before hash_formats (swap 6/7)  -> "6+7"
+     F5 hello: protocols before structure (swap 4/5)     -> "4+5"
+     F6 a refused authenticate leaves the nonce live     -> "consumed nonce" rows
+     F7 authenticate: structure before state             -> "authenticate pre-hello" *)
+
+let rf_unallocated_pid =
+  Peer_id.format { Peer_id.key_type = 0x7f; hash_type = 0x00; digest = String.make 32 '\000' }
+
+let r_f ~check =
+  let me = Identity.of_seed (String.make 32 '\xa1') in
+  let fresh () = (Peer.create ~seed:(String.make 32 '\xa0') ~open_grants:false (), Peer.new_conn ()) in
+  let replace fields set drop =
+    let fields = List.filter (fun (k, _) -> not (List.mem k drop) && not (List.mem_assoc k set)) fields in
+    List.map (fun (k, v) -> (Cbor.Text k, v)) (fields @ set)
+  in
+  (* A valid hello with [set] overriding fields and [drop] removing them. *)
+  let hello_with ?(set = []) ?(drop = []) () =
+    Model.make ~typ:"system/protocol/connect/hello"
+      (Cbor.Map
+         (replace
+            [ ("peer_id", Cbor.Text me.Identity.peer_id);
+              ("nonce", Cbor.Bytes (Peer.random_bytes 32));
+              ("protocols", text_arr [ "entity-core/1.0" ]);
+              ("timestamp", Cbor.Uint (Peer.now_ms ()));
+              ("hash_formats", text_arr [ "ecfv1-sha256" ]);
+              ("key_types", text_arr [ "ed25519" ]) ]
+            set drop))
+  in
+  (* A valid authenticate against the connection's live nonce, signed or not. *)
+  let auth_with (conn : Peer.conn) ~sign ?(set = []) ?(drop = []) () =
+    let a =
+      Model.make ~typ:"system/protocol/connect/authenticate"
+        (Cbor.Map
+           (replace
+              [ ("peer_id", Cbor.Text me.Identity.peer_id);
+                ("public_key", Cbor.Bytes me.Identity.public_key);
+                ("key_type", Cbor.Text "ed25519");
+                ("nonce", Cbor.Bytes (Option.value ~default:"" conn.Peer.issued_nonce)) ]
+              set drop))
+    in
+    (a, inc ((if sign then [ Identity.sign_entity me a ] else []) @ [ me.Identity.peer_entity ]))
+  in
+  let run ?op ?(included = []) (p, conn) (params : Model.entity) =
+    let exec =
+      Model.make ~typ:"system/protocol/execute"
+        (Cbor.Map
+           ((match op with Some o -> [ (Cbor.Text "operation", o) ] | None -> [])
+            @ [ (Cbor.Text "params", Model.to_cbor params) ]))
+    in
+    let o = Peer.connect_handler p conn exec ~included in
+    (o.Peer.status, if o.Peer.status = 200 then "" else Option.value ~default:"" (Model.text_field o.Peer.result "code"))
+  in
+  let op s = Cbor.Text s in
+  let hello f = run ~op:(op "hello") f (hello_with ()) = (200, "") in
+  let establish ((_, conn) as f) =
+    hello f
+    && (let a, included = auth_with conn ~sign:true () in
+        run ~op:(op "authenticate") ~included f a = (200, ""))
+  in
+  (* Step 2, in every state, including a ping (no keepalive here; NETWORK 1.14). PLANT F1. *)
+  check "R-f′ unknown op on a fresh connection -> 501 unsupported_operation"
+    (run ~op:(op "frobnicate") (fresh ()) (hello_with ()) = (501, "unsupported_operation"));
+  check "R-f′ unknown op `ping` on a half-open connection -> 501 unsupported_operation"
+    (let f = fresh () in hello f && run ~op:(op "ping") f (hello_with ()) = (501, "unsupported_operation"));
+  check "R-f′ unknown op on an established connection -> 501 unsupported_operation"
+    (let f = fresh () in establish f && run ~op:(op "frobnicate") f (hello_with ()) = (501, "unsupported_operation"));
+  (* Step 4 for an absent / non-text operation name -- not step 2. *)
+  check "R-f′ operation absent -> 400 invalid_request"
+    (run (fresh ()) (hello_with ()) = (400, "invalid_request"));
+  check "R-f′ operation not a text string -> 400 invalid_request"
+    (run ~op:(Cbor.Uint 7L) (fresh ()) (hello_with ()) = (400, "invalid_request"));
+  (* Step 3: both 409s, and parameters are not evaluated (3+4). PLANT F2. *)
+  check "R-f′ state before structure: second hello, half-open, protocols absent -> 409 connection_sequence_error"
+    (let f = fresh () in
+     hello f && run ~op:(op "hello") f (hello_with ~drop:[ "protocols" ] ()) = (409, "connection_sequence_error"));
+  check "R-f′ state before structure: hello on established, protocols absent -> 409 connection_already_established"
+    (let f = fresh () in
+     establish f && run ~op:(op "hello") f (hello_with ~drop:[ "protocols" ] ()) = (409, "connection_already_established"));
+  (* Step 4 single failures. *)
+  List.iter
+    (fun (what, set, drop) ->
+      check ("R-f′ hello structure: " ^ what ^ " -> 400 invalid_request")
+        (run ~op:(op "hello") (fresh ()) (hello_with ~set ~drop ()) = (400, "invalid_request")))
+    [ ("protocols absent", [], [ "protocols" ]);
+      ("protocols empty", [ ("protocols", text_arr []) ], []);
+      ("protocols not an array", [ ("protocols", Cbor.Text "entity-core/1.0") ], []);
+      ("peer_id absent", [], [ "peer_id" ]);
+      ("nonce absent", [], [ "nonce" ]);
+      ("peer_id undecodable", [ ("peer_id", Cbor.Text "0OIl") ], []) ];
+  (* A peer_id that DECODES and names an unallocated key type is step 7, not 4. *)
+  check "R-f′ hello peer_id naming an unallocated key type -> 400 unsupported_key_type (step 7, not structure)"
+    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("peer_id", Cbor.Text rf_unallocated_pid) ] ())
+     = (400, "unsupported_key_type"));
+  (* Steps 5, 6, 7 single failures. *)
+  check "R-f′ hello protocols disjoint -> 400 incompatible_protocol"
+    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] ())
+     = (400, "incompatible_protocol"));
+  check "R-f′ hello hash_formats disjoint -> 400 incompatible_hash_format"
+    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]) ] ())
+     = (400, "incompatible_hash_format"));
+  check "R-f′ hello key_types excludes ours -> 400 unsupported_key_type"
+    (run ~op:(op "hello") (fresh ()) (hello_with ~set:[ ("key_types", text_arr [ "x" ]) ] ())
+     = (400, "unsupported_key_type"));
+  (* Adjacent doubles: the FIRST step answers. PLANTS F5, F3, F4. *)
+  check "R-f′ 4+5: peer_id absent AND protocols disjoint -> 400 invalid_request"
+    (run ~op:(op "hello") (fresh ())
+       (hello_with ~set:[ ("protocols", text_arr [ "entity-core/9" ]) ] ~drop:[ "peer_id" ] ())
+     = (400, "invalid_request"));
+  check "R-f′ 5+6: protocols AND hash_formats disjoint -> 400 incompatible_protocol"
+    (run ~op:(op "hello") (fresh ())
+       (hello_with ~set:[ ("protocols", text_arr [ "entity-core/9" ]); ("hash_formats", text_arr [ "x" ]) ] ())
+     = (400, "incompatible_protocol"));
+  check "R-f′ 6+7: hash_formats disjoint AND key_types excludes ours -> 400 incompatible_hash_format"
+    (run ~op:(op "hello") (fresh ())
+       (hello_with ~set:[ ("hash_formats", text_arr [ "x" ]); ("key_types", text_arr [ "x" ]) ] ())
+     = (400, "incompatible_hash_format"));
+  (* authenticate: state precedes step 4 and §4.6 step 0. PLANT F7. *)
+  check "R-f′ authenticate pre-hello, public_key absent AND key_type unsupported -> 401 invalid_nonce"
+    (let ((_, conn) as f) = fresh () in
+     let a, included = auth_with conn ~sign:true ~set:[ ("key_type", Cbor.Text "x") ] ~drop:[ "public_key" ] () in
+     run ~op:(op "authenticate") ~included f a = (401, "invalid_nonce"));
+  (* authenticate step 4: an absent field AND a missing signature is 400, not 401. *)
+  List.iter
+    (fun field ->
+      check ("R-f′ authenticate " ^ field ^ " absent, unsigned -> 400 invalid_request")
+        (let ((_, conn) as f) = fresh () in
+         hello f
+         && (let a, included = auth_with conn ~sign:false ~drop:[ field ] () in
+             run ~op:(op "authenticate") ~included f a = (400, "invalid_request"))))
+    [ "nonce"; "peer_id"; "public_key"; "key_type" ];
+  (* §4.6 Hardening (0.8.3.14): a refused authenticate CONSUMES the nonce. Refused at
+     step 2, then the right nonce is invalid_nonce, then a hello is out of order. PLANT F6. *)
+  let ((_, conn) as f) = fresh () in
+  let antecedent = hello f in
+  let issued = conn.Peer.issued_nonce in
+  let a, included = auth_with conn ~sign:false () in
+  check "R-f′ consumed nonce: an unsigned authenticate -> 401 authentication_failed"
+    (antecedent && run ~op:(op "authenticate") ~included f a = (401, "authentication_failed"));
+  check "R-f′ consumed nonce: a correctly-signed authenticate echoing the SAME nonce -> 401 invalid_nonce"
+    (let a2, included =
+       auth_with conn ~sign:true ~set:[ ("nonce", Cbor.Bytes (Option.value ~default:"" issued)) ] ()
+     in
+     issued <> None && run ~op:(op "authenticate") ~included f a2 = (401, "invalid_nonce"));
+  check "R-f′ consumed nonce: a hello afterwards -> 409 connection_sequence_error"
+    (run ~op:(op "hello") f (hello_with ()) = (409, "connection_sequence_error"))

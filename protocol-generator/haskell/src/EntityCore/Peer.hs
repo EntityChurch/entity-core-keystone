@@ -33,7 +33,7 @@ import Control.Monad (forM_, guard, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -93,6 +93,9 @@ data Conn = Conn
   { connEstablished :: IORef Bool
   , connIssuedNonce :: IORef (Maybe ByteString)
   , connHelloPeerId :: IORef (Maybe Text)
+  , connHelloDone :: IORef Bool
+    -- ^ a hello was answered on this connection (§4.7 step 3: a second one is out
+    -- of order, even after a refused authenticate consumed the nonce)
   , connOutbound :: IORef (Maybe (Maybe Word64 -> Envelope -> IO OutboundResult))
     -- ^ the §6.13(b) seam: an optional PER-REQUEST deadline in ms, then the request
   , connOutCounter :: IORef Int
@@ -109,7 +112,7 @@ data OutboundResult
     OutTimedOut
 
 newConn :: IO Conn
-newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing <*> newIORef 0
+newConn = Conn <$> newIORef False <*> newIORef Nothing <*> newIORef Nothing <*> newIORef False <*> newIORef Nothing <*> newIORef 0
 
 -- | A handler outcome: status, result entity, any protocol entities to bundle.
 data Outcome = Outcome
@@ -303,78 +306,45 @@ outboundDispatch p conn uri operation params resource mcapability granterPeers c
 
 connectHandler :: Peer -> Conn -> Entity -> [(ByteString, Entity)] -> IO Outcome
 connectHandler p conn exec included = do
-  let op = fromMaybe "" (textField exec "operation")
   established <- readIORef (connEstablished conn)
-  case op of
-    "hello"
-      | established -> pure (errOc 409 "connection_already_established")
-      | otherwise -> do
-          -- §4.7 out-of-order row + the 0.8.2.8 half-open note: a second hello on
-          -- a HALF-OPEN connection (hello done, authenticate not yet) is an
-          -- operation we implement arriving in a state that forbids it — the same
-          -- class as connection_already_established above, taking the same 409.
-          -- A half-open connection is NOT established, so the guard above cannot
-          -- reach it; §4.7 names this gap explicitly because two adjacent rules
-          -- each look like they cover it and neither does. We re-issued a nonce
-          -- and answered 200.
-          alreadyGreeted <- readIORef (connIssuedNonce conn)
-          let params = entityField exec "params"
-              strArray key = case params >>= (`field` key) of
-                Just (VArray l) -> Just (mapMaybe (\case VText s -> Just s; _ -> Nothing) l)
-                _ -> Nothing
-              hashOk = maybe True (elem "ecfv1-sha256") (strArray "hash_formats")
-              keyOk = maybe True (elem "ed25519") (strArray "key_types")
-              initiatorPid = params >>= (`textField` "peer_id")
-              -- §4.5 mutual verifiability, the direction that is NOT the array.
-              -- key_types is an ACCEPT-SET; the initiator's OWN key_type is not in
-              -- it — it rides in its peer_id — so a hello may advertise a perfectly
-              -- good accept-set and still name an identity we cannot verify.
-              -- Checking only the array leaves that MUST unenforced at hello, which
-              -- is where §4.5 wants it (the "symmetric earliest-reject guarantee").
-              -- An UNPARSEABLE peer_id is deliberately left alone: that is a
-              -- malformed field, not a key_type we lack, and authenticate refuses it.
-              initiatorKeyOk = case initiatorPid of
-                Nothing -> True
-                Just pid -> case parsePeerId (TE.encodeUtf8 pid) of
-                  Right parts -> pidKeyType parts == 0x01
-                  Left _ -> True
-              -- §4.5 `protocols` — the one negotiated field Required with NO
-              -- default, so there is no floor to fall back to, and its two failure
-              -- modes carry different codes on purpose:
-              --   absent or empty     -> 400 invalid_request       (a malformed hello)
-              --   non-empty, disjoint -> 400 incompatible_protocol (we compared)
-              -- "a caller that named no version cannot be told the comparison
-              -- failed" — the remedies differ (send the field vs change the
-              -- version) and §4.7 exists so the code selects the remedy. The
-              -- vocabulary is §8.4's identifiers, today the single entity-core/1.0.
-              protos = strArray "protocols"
-              -- The refusal ladder as DATA rather than as nesting: first Just wins.
-              -- ORDER IS OBSERVABLE AND §4.5 FIXES NONE, so it is stated here in one
-              -- place instead of being implied by indentation. `protocols` is LAST,
-              -- matching the reference peer, which refuses key_types first. Checking
-              -- protocols first is equally spec-legal and makes AGILITY-UNKNOWN-1
-              -- answer incompatible_protocol, because that probe's own hello carries
-              -- protocols ["entity-core/v7"] — a spec-line name, not a §8.4
-              -- identifier. Matching the reference's precedence is the interoperable
-              -- choice; the probe's identifier is routed as F56.
-              refusal =
-                listToMaybe $
-                  catMaybes
-                    [ errOc 409 "connection_sequence_error" <$ guard (isJust alreadyGreeted)
-                    , errOc 400 "incompatible_hash_format" <$ guard (not hashOk)
-                    , errOc 400 "unsupported_key_type" <$ guard (not keyOk)
-                    , errOc 400 "unsupported_key_type" <$ guard (not initiatorKeyOk)
-                    , errMsg 400 "invalid_request" "hello: protocols absent or empty"
-                        <$ guard (maybe True null protos)
-                    , errOc 400 "incompatible_protocol"
-                        <$ guard (notElem "entity-core/1.0" (fromMaybe [] protos))
-                    ]
-          case refusal of
-            Just o -> pure o
-            Nothing -> do
-                  writeIORef (connHelloPeerId conn) initiatorPid
+  case field exec "operation" of
+    Just (VText "hello") -> helloOp established
+    Just (VText "authenticate") -> authenticateOp established
+    -- §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation this
+    -- peer does not implement is 501 unsupported_operation IN ANY STATE, before
+    -- state is consulted. It exists in no state, so it is not out of order, and it
+    -- is not malformed, so 400 named a remedy it does not have. That includes
+    -- `ping`: this peer implements no keepalive, and a 501 to a ping is an answer
+    -- (NETWORK 1.14, register F90). Until 0.8.3.10 this arm was 400 invalid_request.
+    Just (VText other)
+      | not (T.null other) -> pure (errMsg 501 "unsupported_operation" ("connect: " <> other))
+    -- §4.7 step 4: an operation name absent or not a text string is STRUCTURE. It
+    -- cannot be step 2 — there is no well-formed name to be unimplemented.
+    _ -> pure (errMsg 400 "invalid_request" "connect: operation absent or not text")
+  where
+    -- hello runs §4.7's refusal order (0.8.3.5, total at 0.8.3.14): step 1 is the
+    -- pre-admission layer's and step 2 is above; here 3 state → 4 structure →
+    -- 5 protocols → 6 hash_formats → 7 key types. An input failing several rows is
+    -- answered by the FIRST.
+    helloOp established
+      -- (3) STATE. Parameters are not evaluated: no value of them makes a second
+      -- hello runnable. Established → already_established; not established but a
+      -- hello was already answered (half-open, OR the nonce consumed by a refused
+      -- authenticate) → sequence_error. Both 409.
+      | established = pure (errOc 409 "connection_already_established")
+      | otherwise = do
+          greeted <- readIORef (connHelloDone conn)
+          if greeted
+            then pure (errOc 409 "connection_sequence_error")
+            else case entityField exec "params" of
+              Nothing -> pure (errMsg 400 "invalid_request" "hello: params absent")
+              Just params -> case helloRefusal params of
+                Just o -> pure o
+                Nothing -> do
+                  writeIORef (connHelloPeerId conn) (textField params "peer_id")
                   nonce <- randomBytes 32
                   writeIORef (connIssuedNonce conn) (Just nonce)
+                  writeIORef (connHelloDone conn) True
                   t <- nowMs
                   let hello =
                         makeEntity
@@ -389,96 +359,136 @@ connectHandler p conn exec included = do
                               ]
                           )
                   pure (ok hello)
-    "authenticate"
-      -- RT-6 (§4.6, 0.8.1): a replayed authenticate re-presents the consumed
-      -- single-use nonce. The anti-replay property is the MUST and the mechanism
-      -- (established-state tracking) is impl-defined, but the STATUS is pinned to
-      -- 401 invalid_nonce — a 409 state-conflict under-signals the replay.
-      | established -> pure (errOc 401 "invalid_nonce")
-      | otherwise -> do
-          mIssued <- readIORef (connIssuedNonce conn)
-          case mIssued of
-            Nothing -> pure (errOc 401 "invalid_nonce") -- authenticate before hello
-            Just issued -> case entityField exec "params" of
-              Nothing -> pure (errOc 401 "authentication_failed")
-              Just auth
-                -- §4.6 hardening: reject an unsupported key_type (field, non-32-byte
-                -- pubkey, or claimed peer_id's leading key_type byte).
-                | badKeyType auth -> pure (errOc 400 "unsupported_key_type")
-                | otherwise -> do
-                    let pub = bytesField auth "public_key"
-                        echoed = bytesField auth "nonce"
-                        claimedPeer = textField auth "peer_id"
-                    if echoed /= Just issued
-                      then pure (errOc 401 "invalid_nonce")
-                      else case pub of
-                        Nothing -> pure (errOc 401 "authentication_failed")
-                        Just publicKey ->
-                          let sigOk = case findSignature (entHash auth) included of
-                                Just sgn -> case bytesField sgn "signature" of
-                                  Just sb -> either (const False) id (verifyPoP publicKey (entHash auth) sb)
-                                  Nothing -> False
-                                Nothing -> False
-                           in if not sigOk
-                                then pure (errOc 401 "authentication_failed")
-                                else
-                                  -- §4.6 step 3 (0.8.2.29) tests the BINDING, not the FORM:
-                                  -- derive in the hash_type the presented peer_id declares.
-                                  -- A SHA-256-form id for THIS key binds and is accepted;
-                                  -- only different key material (or an id that does not
-                                  -- parse) is identity_mismatch. The strict-400 arm §4.6
-                                  -- permits is not taken.
-                                  case claimedPeer >>= bindsPeerId publicKey of
-                                   Nothing -> pure (errOc 401 "identity_mismatch")
-                                   Just canonicalPid -> do
-                                      helloPid <- readIORef (connHelloPeerId conn)
-                                      -- hello vs authenticate, compared CANONICALLY: the
-                                      -- hello id must bind the same key, in whatever form.
-                                      if isJust helloPid && (helloPid >>= bindsPeerId publicKey) /= Just canonicalPid
-                                        then pure (errOc 401 "identity_mismatch")
-                                        else do
-                                          -- CANONICALIZE ON ACCEPTANCE (§1.5): the stored
-                                          -- remote id is later read as the remote's identity
-                                          -- (dispatch-outbound's PD-2 target fallback), so it
-                                          -- is overwritten with the canonical form here.
-                                          writeIORef (connHelloPeerId conn) (Just canonicalPid)
-                                          -- success: mint the §4.4 / §6.9a initial cap from
-                                          -- the declared seed policy (UNION discovery floor),
-                                          -- looked up by the CANONICAL id.
-                                          let remotePeer = peerEntityOfPubkey publicKey
-                                          grants <- deriveSeedGrants p remotePeer canonicalPid
-                                          (token, sgn) <- mintToken p (entHash remotePeer) Nothing grants
-                                          writeIORef (connEstablished conn) True
-                                          let grantResult =
-                                                makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
-                                          pure $
-                                            okI
-                                              [ (entHash token, token)
-                                              , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
-                                              , (entHash sgn, sgn)
-                                              ]
-                                              grantResult
-    -- §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is
-    -- 400 invalid_request, not the 501 every other handler answers. The table
-    -- separates a STATE conflict from an UNKNOWN operation because they select
-    -- different remedies — "an unknown connect operation is not out of order at
-    -- all; it exists in no state", so reporting connection_sequence_error would
-    -- point the caller at its ORDERING when the defect is its OPERATION NAME.
-    -- Row 10 is scoped "in any state", so this arm covers pre-handshake AND
-    -- established; the genuine sequence cases are refused above, with 409.
-    --
-    -- SCOPED TO THIS HANDLER DELIBERATELY. The generic registered-handler rule
-    -- (§3.3's 501 row, §6.2 — unknown op on a registered handler -> 501
-    -- unsupported_operation) is a different contract and is separately gated;
-    -- moving the shared 501 would trade one green check for another.
-    other -> pure (errMsg 400 "invalid_request" ("connect: unknown operation " <> other))
-  where
-    badKeyType auth =
-      (textField auth "key_type" /= Nothing && textField auth "key_type" /= Just "ed25519")
-        || maybe False (\pk -> BS.length pk /= 32) (bytesField auth "public_key")
-        || case textField auth "peer_id" of
-          Just pid -> case Cap.parsePeerIdKt pid of Just kt -> kt /= 0x01; Nothing -> False
+
+    -- Steps 4..7 as DATA rather than as nesting: the first Just wins, so the order
+    -- is stated in one place instead of being implied by indentation.
+    helloRefusal params =
+      let arr key = case field params key of
+            Nothing -> ArrAbsent
+            Just (VArray l) | Just ts <- traverse asText l -> ArrOk ts
+            _ -> ArrBad
+          asText = \case VText s -> Just s; _ -> Nothing
+          protos = arr "protocols"
+          hashFormats = arr "hash_formats"
+          keyTypes = arr "key_types"
+          pid = textField params "peer_id"
+          parsed = pid >>= either (const Nothing) Just . parsePeerId . TE.encodeUtf8
+          lacks v = \case ArrOk l -> v `notElem` l; _ -> False
+          invalid what = errMsg 400 "invalid_request" ("hello: " <> what)
+       in listToMaybe . catMaybes $
+            -- (4) STRUCTURE — 400 invalid_request. `protocols` absent, empty or not
+            -- a text array; a negotiated list present but not a text array;
+            -- `peer_id` or `nonce` absent; a `peer_id` that does not decode as a
+            -- peer-id. A peer_id that decodes and names an unallocated key type is
+            -- NOT structure: it is step 7. This peer authors and accepts only the
+            -- floor format, so a supported non-floor hello cannot arise (§4.5a).
+            [ invalid "protocols absent, empty or not a text array"
+                <$ guard (case protos of ArrOk (_ : _) -> False; _ -> True)
+            , invalid "hash_formats not a text array" <$ guard (case hashFormats of ArrBad -> True; _ -> False)
+            , invalid "key_types not a text array" <$ guard (case keyTypes of ArrBad -> True; _ -> False)
+            , invalid "peer_id absent" <$ guard (pid == Nothing)
+            , invalid "nonce absent" <$ guard (bytesField params "nonce" == Nothing)
+            , invalid "peer_id does not decode" <$ guard (parsed == Nothing)
+            , -- (5) `protocols` — §8.4's identifiers; every other hello field is
+              -- defined by the protocol version, so it is evaluated only once a
+              -- version is shared.
+              errOc 400 "incompatible_protocol" <$ guard (lacks "entity-core/1.0" protos)
+            , -- (6) `hash_formats` — absent defaults to the floor (§4.5).
+              errOc 400 "incompatible_hash_format" <$ guard (lacks "ecfv1-sha256" hashFormats)
+            , -- (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
+              -- verifiability — the initiator's own key type rides in its peer_id,
+              -- not in the accept-set), and the key_types accept-set itself.
+              errOc 400 "unsupported_key_type" <$ guard (fmap pidKeyType parsed /= Just 0x01)
+            , errOc 400 "unsupported_key_type" <$ guard (lacks "ed25519" keyTypes)
+            ]
+
+    -- authenticate runs §4.7 steps 3 and 4, then §4.6's proof-of-possession steps
+    -- 0–3 in §4.6's order (0.8.3.14).
+    authenticateOp established = do
+      mIssued <- readIORef (connIssuedNonce conn)
+      case mIssued of
+        -- (3) STATE: authenticate's state is its nonce. Established (RT-6: a
+        -- replay re-presents the consumed nonce), pre-hello, or the nonce already
+        -- consumed → 401 invalid_nonce, before §4.6 step 0, whatever the params.
+        _ | established -> pure (errOc 401 "invalid_nonce")
+        Nothing -> pure (errOc 401 "invalid_nonce")
+        Just issued -> do
+          -- Every admitted authenticate holding a live nonce CONSUMES it, accepted
+          -- or refused at any later step (§4.6 Hardening, 0.8.3.14): one proof
+          -- attempt per issued challenge. A connection whose nonce is consumed
+          -- without establishing is dead to the handshake.
+          writeIORef (connIssuedNonce conn) Nothing
+          case authStructure of
+            Left o -> pure o
+            Right (claimed, echoed, publicKey, kt, parts)
+              -- §4.6 step 0: key-type support, before identity binding. A
+              -- non-32-byte key is the Hardening block's one rejection path for a
+              -- malformed key.
+              | kt /= "ed25519" || BS.length publicKey /= 32 || pidKeyType parts /= 0x01 ->
+                  pure (errOc 400 "unsupported_key_type")
+              -- §4.6 step 1: nonce-echo (the mismatch arm; no-live-nonce was state).
+              | echoed /= issued -> pure (errOc 401 "invalid_nonce")
+              -- §4.6 step 2: proof of possession.
+              | not (sigOk publicKey) -> pure (errOc 401 "authentication_failed")
+              | otherwise -> bindAndAccept claimed publicKey
+
+    -- (4) STRUCTURE — every declared field of the authenticate entity present and
+    -- of its type, and a peer_id that decodes.
+    authStructure = do
+      let invalid what = errMsg 400 "invalid_request" ("authenticate: " <> what)
+          need what = maybe (Left (invalid (what <> " absent"))) Right
+      auth <- need "params" (entityField exec "params")
+      claimed <- need "peer_id" (textField auth "peer_id")
+      echoed <- need "nonce" (bytesField auth "nonce")
+      publicKey <- need "public_key" (bytesField auth "public_key")
+      kt <- need "key_type" (textField auth "key_type")
+      parts <- either (const (Left (invalid "peer_id does not decode"))) Right (parsePeerId (TE.encodeUtf8 claimed))
+      Right (claimed, echoed, publicKey, kt, parts)
+
+    sigOk publicKey = case entityField exec "params" of
+      Nothing -> False
+      Just auth -> case findSignature (entHash auth) included of
+        Just sgn -> case bytesField sgn "signature" of
+          Just sb -> either (const False) id (verifyPoP publicKey (entHash auth) sb)
           Nothing -> False
+        Nothing -> False
+
+    -- §4.6 step 3 (0.8.2.29) tests the BINDING, not the FORM: derive in the
+    -- hash_type the presented peer_id declares. A SHA-256-form id for THIS key
+    -- binds and is accepted; only different key material is identity_mismatch.
+    -- The strict-400 arm §4.6 permits is not taken.
+    bindAndAccept claimed publicKey = case bindsPeerId publicKey claimed of
+      Nothing -> pure (errOc 401 "identity_mismatch")
+      Just canonicalPid -> do
+        helloPid <- readIORef (connHelloPeerId conn)
+        -- hello vs authenticate, compared CANONICALLY: the hello id must bind the
+        -- same key, in whatever form.
+        if isJust helloPid && (helloPid >>= bindsPeerId publicKey) /= Just canonicalPid
+          then pure (errOc 401 "identity_mismatch")
+          else do
+            -- CANONICALIZE ON ACCEPTANCE (§1.5): the stored remote id is later read
+            -- as the remote's identity (dispatch-outbound's PD-2 target fallback),
+            -- so it is overwritten with the canonical form here.
+            writeIORef (connHelloPeerId conn) (Just canonicalPid)
+            -- success: mint the §4.4 / §6.9a initial cap from the declared seed
+            -- policy (UNION discovery floor), looked up by the CANONICAL id.
+            let remotePeer = peerEntityOfPubkey publicKey
+            grants <- deriveSeedGrants p remotePeer canonicalPid
+            (token, sgn) <- mintToken p (entHash remotePeer) Nothing grants
+            writeIORef (connEstablished conn) True
+            let grantResult =
+                  makeEntity "system/capability/grant" (VMap [(VText "token", VBytes (entHash token))])
+            pure $
+              okI
+                [ (entHash token, token)
+                , (idIdentityHash (peerIdentity p), idPeerEntity (peerIdentity p))
+                , (entHash sgn, sgn)
+                ]
+                grantResult
+
+-- | A negotiated hello list: absent, present and a text array, or present and
+-- not of its declared type (§4.7 step 4).
+data HelloArr = ArrAbsent | ArrBad | ArrOk [Text]
 
 -- proof-of-possession verifies a raw Ed25519 signature over the message
 verifyPoP :: ByteString -> ByteString -> ByteString -> Either String Bool

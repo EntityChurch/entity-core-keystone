@@ -41,7 +41,8 @@ func (p *Peer) LocalPeer() string { return p.localPeer }
 // conn is per-connection state (§4.2).
 type conn struct {
 	established bool
-	issuedNonce []byte // nonce we issued in our hello response
+	issuedNonce []byte // the LIVE nonce we issued in our hello response; nil once consumed
+	helloDone   bool   // a hello was answered on this connection (§4.7 step 3: a second one is out of order)
 	helloPeerID string // initiator's claimed peer_id from hello
 	outbound    outboundFn
 	// outboundWithin is the same seam with a per-request deadline (R-h). nil on a

@@ -25,20 +25,18 @@ func (h connectHandler) handleOp(op string, ctx *dispatchCtx) outcome {
 		return h.hello(ctx)
 	case "authenticate":
 		return h.authenticate(ctx)
+	case "":
+		// §4.7 step 4: an operation name absent or not a text string is STRUCTURE.
+		// It cannot be step 2 — there is no well-formed name to be unimplemented.
+		return errOutcome(400, "invalid_request", "operation")
 	default:
-		// §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is
-		// 400 invalid_request, not the 501 every other handler answers. The table
-		// separates a STATE conflict from an UNKNOWN operation because they select
-		// different remedies — "an unknown connect operation is not out of order at
-		// all; it exists in no state". Row 10 is scoped "in any state", so this arm
-		// covers pre-handshake AND established; the sequence cases are refused
-		// earlier, in hello/authenticate, with 409.
-		//
-		// Scoped to this handler deliberately: the generic registered-handler rule
-		// (unknown op on a registered handler -> 501 unsupported_operation) is a
-		// different contract and is separately gated. Moving op501 itself would
-		// trade one green check for another.
-		return errOutcome(400, "invalid_request", op)
+		// §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation
+		// this peer does not implement is 501 unsupported_operation IN ANY STATE,
+		// before state is consulted. It exists in no state, so it is not out of
+		// order, and it is not malformed, so 400 named a remedy it does not have.
+		// That includes `ping`: this peer implements no keepalive, and a 501 to a
+		// ping is an answer, not a miss (NETWORK 1.14, register F90).
+		return op501(op)
 	}
 }
 
@@ -56,81 +54,92 @@ func strArray(exec Entity, key string) ([]string, bool) {
 	return textElems(v), true
 }
 
+// isTextArray reports whether params[key] is present AND an array of text — the
+// declared type of every negotiated hello list (§4.7 step 4: "not of its declared
+// type" is structure).
+func isTextArray(params Entity, key string) (present, ok bool) {
+	v, has := params.Field(key)
+	if !has {
+		return false, true
+	}
+	if v.Kind != cbor.KindArray {
+		return true, false
+	}
+	for _, e := range asList(v) {
+		if e.Kind != cbor.KindText {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// hello runs §4.7's refusal order (0.8.3.5, total at 0.8.3.14): step 1 is the
+// pre-admission layer's and step 2 is handleOp's; here, 3 state → 4 structure →
+// 5 protocols → 6 hash_formats → 7 key types. An input failing several rows is
+// answered by the FIRST.
 func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	p, c, exec := h.p, ctx.conn, ctx.exec
+	// (3) STATE. Parameters are not evaluated: no value of them makes a second
+	// hello runnable. Established → already_established; not established but a
+	// hello was already answered (half-open, or the nonce consumed by a refused
+	// authenticate) → sequence_error. Both 409.
 	if c.established {
 		return errOutcome(409, "connection_already_established", "")
 	}
-	// §4.7 out-of-order row: a second hello on a HALF-OPEN connection (hello done,
-	// authenticate not yet) is an operation we implement arriving in a state that
-	// forbids it — the same class as connection_already_established above, and it
-	// takes the same 409. A half-open connection is NOT established, so the row
-	// above cannot reach it; §4.7's 0.8.2.8 note names this gap explicitly because
-	// two adjacent rules each look like they cover it and neither does.
-	if c.issuedNonce != nil {
+	if c.helloDone {
 		return errOutcome(409, "connection_sequence_error", "")
 	}
-	// §4.5 negotiation: reject disjoint hash_formats / key_types up front.
+	// (4) STRUCTURE — 400 invalid_request. `protocols` absent, empty or not a
+	// text array; `peer_id` or `nonce` absent; a `peer_id` that does not decode
+	// as a peer-id. A peer_id that decodes and names an unallocated key type is
+	// NOT structure: it is step 7. This peer authors and accepts only the floor
+	// format, so a supported non-floor hello cannot arise here (§4.5a).
+	params, ok := paramsEntity(exec)
+	if !ok {
+		return errOutcome(400, "invalid_request", "params")
+	}
+	present, typed := isTextArray(params, "protocols")
+	protos, _ := strArray(exec, "protocols")
+	if !present || !typed || len(protos) == 0 {
+		return errOutcome(400, "invalid_request", "protocols")
+	}
+	for _, k := range []string{"hash_formats", "key_types"} {
+		if _, typed := isTextArray(params, k); !typed {
+			return errOutcome(400, "invalid_request", k)
+		}
+	}
+	initiatorPeer, ok := params.Text("peer_id")
+	if !ok {
+		return errOutcome(400, "invalid_request", "peer_id")
+	}
+	if _, ok := params.Bytes("nonce"); !ok {
+		return errOutcome(400, "invalid_request", "nonce")
+	}
+	parsed, err := entitycore.ParsePeerID(initiatorPeer)
+	if err != nil {
+		return errOutcome(400, "invalid_request", "peer_id")
+	}
+	// (5) `protocols` — §8.4's identifiers; every other hello field is defined by
+	// the protocol version, so it is evaluated only once a version is shared.
+	if !contains(protos, "entity-core/1.0") {
+		return errOutcome(400, "incompatible_protocol", "")
+	}
+	// (6) `hash_formats` — absent defaults to the floor (§4.5).
 	if f, ok := strArray(exec, "hash_formats"); ok && !contains(f, "ecfv1-sha256") {
 		return errOutcome(400, "incompatible_hash_format", "")
+	}
+	// (7) key types: the key type the hello's peer_id encodes, and the key_types
+	// accept-set (§4.5 mutual verifiability — our own key type must be in it).
+	if parsed.KeyType != entitycore.KeyTypeEd25519 {
+		return errOutcome(400, "unsupported_key_type", "")
 	}
 	if k, ok := strArray(exec, "key_types"); ok && !contains(k, "ed25519") {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
-	var initiatorPeer string
-	if params, ok := paramsEntity(exec); ok {
-		initiatorPeer, _ = params.Text("peer_id")
-	}
-	// §4.5 mutual verifiability, responder side. key_types is an ACCEPT-SET, not a
-	// value to collapse: "each peer's own identity key_type MUST appear in the other
-	// peer's advertised key_types set … the responder MUST reject with 400
-	// unsupported_key_type". The initiator's OWN key_type is not in the key_types
-	// array at all — it rides in its peer_id — so a hello may advertise a perfectly
-	// good accept-set and still name an identity we cannot verify. Checking only the
-	// array leaves this MUST unenforced at hello, which is where §4.5 wants it (the
-	// "symmetric earliest-reject guarantee"); authenticate would catch it one leg
-	// later, which is conformant but is the non-canonical reject point.
-	//
-	// An UNPARSEABLE peer_id is deliberately left alone: it is not a key_type we
-	// cannot verify, it is a malformed field, and authenticate already refuses it.
-	if initiatorPeer != "" {
-		if parsed, err := entitycore.ParsePeerID(initiatorPeer); err == nil &&
-			parsed.KeyType != entitycore.KeyTypeEd25519 {
-			return errOutcome(400, "unsupported_key_type", "")
-		}
-	}
-	// §4.5 `protocols`. It is the one negotiated field that is Required with NO
-	// default, so there is no floor to fall back to, and its two failure modes
-	// carry different codes on purpose (§4.5 table row / §4.7 row 1):
-	//
-	//   absent or empty     -> 400 invalid_request        (a malformed hello)
-	//   non-empty, disjoint -> 400 incompatible_protocol  (we compared, share nothing)
-	//
-	// "a caller that named no version cannot be told the comparison failed" — the
-	// remedies differ (send the field vs change the version) and §4.7 exists so the
-	// code selects the remedy. The vocabulary is §8.4's protocol version
-	// identifiers, today the single value entity-core/1.0 — NOT this document's
-	// section numbering, which §4.5 names as the plausible wrong value.
-	//
-	// ORDERED LAST AMONG THE NEGOTIATED FIELDS, DELIBERATELY. §4.5 states no
-	// precedence between the three, so a hello that is disjoint in more than one
-	// dimension may be refused on any of them — but the choice is observable, and
-	// the reference peer refuses key_types first. Checking protocols first is
-	// equally spec-legal and makes AGILITY-UNKNOWN-1 answer incompatible_protocol,
-	// because that probe's own hello carries protocols ["entity-core/v7"] — a
-	// spec-line name, not a §8.4 identifier. Matching the reference's precedence is
-	// the interoperable choice; the probe's identifier is routed separately, since
-	// it makes that check's result depend on an unruled precedence.
-	protos, hasProtos := strArray(exec, "protocols")
-	if !hasProtos || len(protos) == 0 {
-		return errOutcome(400, "invalid_request", "protocols")
-	}
-	if !contains(protos, "entity-core/1.0") {
-		return errOutcome(400, "incompatible_protocol", "")
-	}
 	nonce := randomBytes(32)
 	c.helloPeerID = initiatorPeer
 	c.issuedNonce = nonce
+	c.helloDone = true
 	return okOutcome(mustEntity("system/protocol/connect/hello", cbor.NewMap(
 		cbor.Entry("peer_id", cbor.Text(p.localPeer)),
 		cbor.Entry("nonce", cbor.Bytes(nonce)),
@@ -141,58 +150,69 @@ func (h connectHandler) hello(ctx *dispatchCtx) outcome {
 	)))
 }
 
+// authenticate runs §4.7 steps 3 and 4, then §4.6's proof-of-possession steps
+// 0–3 in §4.6's order (0.8.3.14).
 func (h connectHandler) authenticate(ctx *dispatchCtx) outcome {
 	p, c, exec := h.p, ctx.conn, ctx.exec
-	if c.established {
-		// RT-6 (§4.6, 0.8.1): a replayed authenticate re-presents the consumed
-		// single-use nonce. The anti-replay property is the MUST and the mechanism
-		// (established-state tracking) is impl-defined, but the STATUS is pinned to
-		// 401 invalid_nonce — a 409 state-conflict under-signals the replay.
+	// (3) STATE: authenticate's state is its nonce. Established (a replay), pre-
+	// hello, or the nonce already consumed → 401 invalid_nonce, before §4.6 step 0,
+	// whatever the params carry.
+	if c.established || c.issuedNonce == nil {
 		return errOutcome(401, "invalid_nonce", "")
 	}
-	if c.issuedNonce == nil {
-		return errOutcome(401, "invalid_nonce", "") // authenticate before hello
-	}
+	// Every admitted authenticate holding a live nonce CONSUMES it, accepted or
+	// refused at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt per
+	// issued challenge. A connection whose nonce is consumed without establishing
+	// is dead to the handshake.
+	issued := c.issuedNonce
+	c.issuedNonce = nil
+	// (4) STRUCTURE — every declared field of the authenticate entity present
+	// and of its type; a peer_id that does not decode.
 	auth, ok := paramsEntity(exec)
 	if !ok {
-		return errOutcome(401, "authentication_failed", "")
+		return errOutcome(400, "invalid_request", "params")
 	}
-	// §4.6 hardening: reject an unsupported key_type, a non-32-byte public_key,
-	// or a non-0x01 peer_id.
-	if kt, ok := auth.Text("key_type"); ok && kt != "ed25519" {
+	claimed, ok := auth.Text("peer_id")
+	if !ok {
+		return errOutcome(400, "invalid_request", "peer_id")
+	}
+	echoed, ok := auth.Bytes("nonce")
+	if !ok {
+		return errOutcome(400, "invalid_request", "nonce")
+	}
+	pub, ok := auth.Bytes("public_key")
+	if !ok {
+		return errOutcome(400, "invalid_request", "public_key")
+	}
+	kt, ok := auth.Text("key_type")
+	if !ok {
+		return errOutcome(400, "invalid_request", "key_type")
+	}
+	parsed, err := entitycore.ParsePeerID(claimed)
+	if err != nil {
+		return errOutcome(400, "invalid_request", "peer_id")
+	}
+	// §4.6 step 0: key-type support, before identity binding. A non-32-byte key
+	// is the Hardening block's one rejection path for a malformed key.
+	if kt != "ed25519" || len(pub) != ed25519.PublicKeySize || parsed.KeyType != entitycore.KeyTypeEd25519 {
 		return errOutcome(400, "unsupported_key_type", "")
 	}
-	if pub, ok := auth.Bytes("public_key"); ok && len(pub) != 32 {
-		return errOutcome(400, "unsupported_key_type", "")
-	}
-	if pid, ok := auth.Text("peer_id"); ok {
-		if parsed, err := entitycore.ParsePeerID(pid); err == nil && parsed.KeyType != entitycore.KeyTypeEd25519 {
-			return errOutcome(400, "unsupported_key_type", "")
-		}
-	}
-	pub, hasPub := auth.Bytes("public_key")
-	echoed, _ := auth.Bytes("nonce")
-	claimed, _ := auth.Text("peer_id")
-
-	// step 1: nonce-echo
-	if !bytesEqual(echoed, c.issuedNonce) {
+	// §4.6 step 1: nonce-echo (the mismatch arm; the no-live-nonce arm was state).
+	if !bytesEqual(echoed, issued) {
 		return errOutcome(401, "invalid_nonce", "")
 	}
-	if !hasPub {
-		return errOutcome(401, "authentication_failed", "")
-	}
-	// step 2: proof of possession
+	// §4.6 step 2: proof of possession.
 	sgn, sgnOK := findSignature(auth.Hash, ctx.included)
 	sigOK := false
 	if sgnOK {
-		if sb, ok := sgn.Bytes("signature"); ok && len(pub) == ed25519.PublicKeySize {
+		if sb, ok := sgn.Bytes("signature"); ok {
 			sigOK = ed25519.Verify(ed25519.PublicKey(pub), auth.Hash, sb)
 		}
 	}
 	if !sigOK {
 		return errOutcome(401, "authentication_failed", "")
 	}
-	// step 3: identity binding — the BINDING, not the FORM (R-i, 0.8.2.29). The
+	// §4.6 step 3: identity binding — the BINDING, not the FORM (R-i, 0.8.2.29). The
 	// canonical form is what every later comparison and lookup uses.
 	canonical, binds := bindsPeerID(claimed, pub)
 	if !binds {

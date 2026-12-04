@@ -5,7 +5,8 @@ is landed on all five. The other 41 peers are parked by operator direction; this
 
 **Text:** `spec-data/v0.8.3.20/` (core `e6be9a2f…`); `.20` changes only what R-T implements, so every other row reads identically against `v0.8.3.19/` (core `f6831281…`). The `.13 → .19` diff of the core text is 27 `diff` hunks, header included (measured). All of it
 was read for this file, not summarized from the fold packets. **Oracle:** candidate `output/s4-oracles-cand2/`,
-built from go `0492b99` (`core_gate_fingerprint` `8261a033…`, `check_set_digest` `448ed03a…`, 796 checks).
+built from go `0492b99` (`core_gate_fingerprint` `8261a033…`, `check_set_digest` `448ed03a…`, 796 checks), **superseded by
+`output/s4-oracles-cand3/`, go `765b37a` (`check_set_digest` `7eeafd21…`, 797 checks: + `level2_unimplemented_op_no_existence_leak`)**.
 
 **Written 2026-10-01 by the coordinator from the spec text.** Per-peer SITES are NOT mapped here. The go vanguard
 records each site it finds in this file before the other four start. The previous recipe's site map was
@@ -54,6 +55,13 @@ authenticate with an absent `nonce` AND a bad signature → 400). An `authentica
 a second `authenticate` with the right nonce → `401 invalid_nonce`, then a `hello` → `409
 connection_sequence_error`. **PLANTS:** swap each adjacent pair; restore `400` for the unknown op; let a refused
 `authenticate` leave the nonce live.
+
+**SITES — go (vanguard, 2026-10-01):** `connectHandler.handleOp` (step 2: unknown op → `op501`; absent op name →
+400), `hello` (3 → 4 → 5 → 6 → 7), `authenticate` (3, consume the live nonce, 4, then §4.6 steps 0–3) in
+`src/peer/handlers.go`; `conn.helloDone` in `peer.go` (a hello was answered: a second one is out of order even after
+the nonce is consumed). **Step 4 reads the TYPE DEFINITION's required fields**, not only §4.7's examples:
+`authenticate` with `public_key` or `key_type` absent is now `400 invalid_request` (was 401 / ignored). Tests:
+`src/peer/connect_order_test.go` (12); plants F1–F7 named in its header, all caught.
 
 **CANDIDATE MOVERS:** `connect_unknown_operation`, `connect_unknown_operation_established` go FAIL → PASS. Those
 are the only two FAILs every M1 peer shows at cand2 (`344P/336W/2F/114S`, measured 2026-10-01).
@@ -140,6 +148,21 @@ from `checkPermission` and twice in `checkOutboundSubDispatch` (the grant's `pee
 relaxation). Tests: `src/peer/target_canonical_test.go` (7). Pinned 0 of 778 moved; cand3 `797 · 2F`, both
 R-f′.
 
+**SITES — the other four (ported 2026-10-01; plants T1–T4 run by the porter and every suite re-run by the
+coordinator):** haskell `canonicalPeerId`/`scopeValuesOf`/`peersCover` in `src/EntityCore/Capability.hs`, and
+`canonicalTarget` (its second, store-only canonicalizer) DELETED; lean `canonicalPeerId` in `Identity.lean`,
+`peersMatch` in `Capability.lean`, `peerResolver` in `Peer.lean`; ocaml `canonical_peer_id`/`scope_values`/
+`peers_match` in `src/capability.ml`; swift `canonicalPeerID(_:peers:scopeValues:)`/`peersMatch` in
+`PeerScope.swift`. **T1 also reddens case 6 on every peer** (a raw SHA-256 target cannot meet an identity-form
+include) — expected, not listed above.
+
+⚠ **The cohort is NOT uniform on one input, and the text does not decide it:** a SHA-256-form target naming
+THIS peer under a grant with no identity-form entry for it. haskell, lean, ocaml and swift store their own
+`system/peer` at start-up, so arm (a) resolves it; go stores none and denies. haskell's "recorded" is also wider
+than rule 1's *"at handshake"*: its known set includes `system/peer` entities from the envelope's `included` and a
+credential's granters. Neither can forge a resolution (the digest is SHA-256 of the key), and both are routed
+to arch as questions, not decided here.
+
 **DRIVEN 2026-10-01**, grant `{include:["*"], exclude:[Y identity]}`, target Y in SHA-256 form:
 
 | | Y stored | Y not stored |
@@ -182,6 +205,11 @@ records SITES here.
 
 ## Done means
 
-Pinned: 0 moved of 778. Candidate: **796 · 0F** on all five, with the two R-f′ movers named. Every rule's
+Pinned: 0 moved of 778 **for every rule except R-f′**. Candidate (cand3, go `765b37a`, `check_set_digest`
+`7eeafd21…`): **797 · 0F** on all five. ⚠ **R-f′ MOVES THREE PINNED CHECKS, BY DESIGN** (measured on go
+2026-10-01): `connect_unknown_operation{,_established}` (the pinned oracle still asserts the pre-`.10` `400`) and
+`agility_unknown_1` (its pinned probe offers `entity-core/v7`, which `.14`'s order refuses at step 5 before the
+key-type step). All three PASS at cand3. So a peer with R-f′ reads `778 · 3F` at the old pin, and that is the
+re-pin's cost, not a regression. **Until the re-pin lands, no M1 row may be published as `0F` at the old pin.** Every rule's
 plants run and caught. Then `tools/oracle-pin.env` re-pins to the candidate. That is the existing tier policy:
 M1 gates the re-pin, and lower tiers lag at the old pin and say so.

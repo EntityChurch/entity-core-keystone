@@ -12,201 +12,201 @@ extension Peer {
 
     // MARK: - Connection handler (§4.1/§4.4/§4.6)
 
+    /// §4.7's refusal order (0.8.3.5, total at 0.8.3.14 — R-f′). Step 1 (pre-admission)
+    /// belongs to the transport; step 2 is this switch; `connectHello` and
+    /// `connectAuthenticate` run 3 → 4 → (5 → 6 → 7 | §4.6 steps 0–3). An input failing
+    /// several rows is answered by the FIRST. Reached in EVERY connection state:
+    /// the established state is step 3's business, not the dispatcher's.
     func handleConnect(root: Entity, env: Envelope, operation: String, requestID: String, session: Session) async -> BuiltEntity {
         switch operation {
         case "hello":
-            // §4.7 out-of-order row + the 0.8.2.8 half-open note: a second hello on a
-            // HALF-OPEN connection (hello done, authenticate not yet) is an operation
-            // we implement arriving in a state that forbids it — the same class as
-            // connection_already_established, and it takes the same 409. A half-open
-            // connection is NOT established, so the already-established guard cannot
-            // reach it; §4.7 names this gap explicitly because two adjacent rules each
-            // look like they cover it and neither does.
-            if session.issuedNonce != nil {
-                return (try? errorResponse(requestID: requestID, status: 409, code: "connection_sequence_error")) ?? fallbackError()
-            }
-            // §4.5 negotiation: a hello advertising hash_formats / key_types with no
-            // overlap with our accept-set MUST be rejected up front (NEGOTIATE-*-1 b).
-            if let p = params(root) {
-                if let fmts = p.arrayAt("hash_formats")?.compactMap({ $0.textValue }),
-                   !fmts.contains("ecfv1-sha256") {
-                    return (try? errorResponse(requestID: requestID, status: 400, code: "incompatible_hash_format")) ?? fallbackError()
-                }
-                if let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }),
-                   !kts.contains("ed25519") {
-                    return (try? errorResponse(requestID: requestID, status: 400, code: "unsupported_key_type")) ?? fallbackError()
-                }
-                // §4.5 mutual verifiability, the direction that is NOT the array.
-                // key_types is an ACCEPT-SET; the initiator's OWN key_type is not in
-                // it — it rides in its peer_id — so a hello may advertise a perfectly
-                // good accept-set and still name an identity we cannot verify.
-                // We already reject this at `authenticate` (three surfaces, below),
-                // which §4.5 calls conformant but non-canonical; hello is the
-                // canonical earliest reject point and the "symmetric earliest-reject
-                // guarantee" is stated there. An UNPARSEABLE peer_id stays untouched:
-                // that is a malformed field, not a key_type we lack.
-                if let claimed = p.textAt("peer_id"),
-                   let kt = try? PeerID.parse(claimed).keyType, kt != 0x01 {
-                    return (try? errorResponse(requestID: requestID, status: 400, code: "unsupported_key_type")) ?? fallbackError()
-                }
-                // §4.5 `protocols` — the one negotiated field Required with NO
-                // default, so there is no floor to fall back to, and its two failure
-                // modes carry different codes on purpose (§4.5 table row / §4.7 row 1):
-                //
-                //   absent or empty     -> 400 invalid_request       (a malformed hello)
-                //   non-empty, disjoint -> 400 incompatible_protocol (we compared)
-                //
-                // "a caller that named no version cannot be told the comparison
-                // failed" — the remedies differ (send the field vs change the version)
-                // and §4.7 exists so the code selects the remedy. The vocabulary is
-                // §8.4's protocol version identifiers, today the single
-                // entity-core/1.0 — NOT this document's section numbering, which §4.5
-                // names as the plausible wrong value.
-                //
-                // ORDERED LAST AMONG THE NEGOTIATED FIELDS, DELIBERATELY. §4.5 states
-                // no precedence between the three, so a hello disjoint in more than
-                // one dimension may be refused on any of them — but the choice is
-                // OBSERVABLE, and the reference peer refuses key_types first. Checking
-                // protocols first is equally spec-legal and makes AGILITY-UNKNOWN-1
-                // answer incompatible_protocol, because that probe's own hello carries
-                // protocols ["entity-core/v7"] — a spec-line name, not a §8.4
-                // identifier. Matching the reference's precedence is the interoperable
-                // choice; the probe's identifier is routed as F56.
-                let protos = p.arrayAt("protocols")?.compactMap({ $0.textValue })
-                guard let protos, !protos.isEmpty else {
-                    return (try? errorResponse(requestID: requestID, status: 400, code: "invalid_request")) ?? fallbackError()
-                }
-                if !protos.contains("entity-core/1.0") {
-                    return (try? errorResponse(requestID: requestID, status: 400, code: "incompatible_protocol")) ?? fallbackError()
-                }
-            } else {
-                // No params at all is also a hello with no `protocols` field.
-                return (try? errorResponse(requestID: requestID, status: 400, code: "invalid_request")) ?? fallbackError()
-            }
-            // §4.2 ordering: hello establishes the connection's claimed identity.
-            session.helloReceived = true
-            // Issue a fresh ≥32-byte nonce (§4.6 hardening) — single-use per conn.
-            var nonce = [UInt8](repeating: 0, count: 32)
-            for i in 0..<32 { nonce[i] = UInt8.random(in: 0...255) }
-            session.issuedNonce = nonce
-            session.remotePeerID = params(root)?.textAt("peer_id")
-            // §4.4/§4.5 hello response: carry our hello data + the negotiation
-            // accept-sets (hash_formats / key_types MUST be non-empty — the
-            // NEGOTIATE-*-1 a advertisement gate).
-            let hello = (try? Model.make(type: "system/protocol/connect/hello", fields: [
-                ("peer_id", .text(localPeerID)),
-                ("nonce", .bytes(nonce)),
-                ("protocols", .array([.text("entity-core/1.0")])),
-                ("hash_formats", .array([.text("ecfv1-sha256")])),
-                ("key_types", .array([.text("ed25519")])),
-                ("timestamp", .uint(nowMillis())),
-            ]))
-            guard let hello else { return fallbackError() }
-            return (try? okResponse(requestID: requestID, result: hello)) ?? fallbackError()
-
+            return connectHello(root: root, requestID: requestID, session: session)
         case "authenticate":
-            guard session.helloReceived else {
-                // FM-1 (§4.2, §4.7 row 6, 0.8.2.1): a pre-hello authenticate is a
-                // captured authenticate replayed onto a fresh connection — an
-                // authentication failure, not a malformed request.
-                return (try? errorResponse(requestID: requestID, status: 401, code: "invalid_nonce")) ?? fallbackError()
-            }
-            guard let p = params(root) else {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "authentication_failed")) ?? fallbackError()
-            }
-            // Reconstruct the authenticate entity from params; compute its hash.
-            guard let peerIDClaim = p.textAt("peer_id"), let pubkey = p.bytesAt("public_key"),
-                  let keyType = p.textAt("key_type"), let nonce = p.bytesAt("nonce") else {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "authentication_failed")) ?? fallbackError()
-            }
-            // §4.4 / v7.66 surface-6 / AGILITY-UNKNOWN-1: reject an unsupported
-            // key_type at authenticate with 400 unsupported_key_type (the core floor
-            // is ed25519 only; Ed448 is the deferred agility higher bar, A-SW-001).
-            // The unsupported code can ride in THREE places: the key_type field, a
-            // non-32-byte public_key, OR the claimed peer_id's leading key_type byte
-            // (the 0xfd case — the field still reads "ed25519"). Reject all three —
-            // BEFORE the 401 identity-mismatch path.
-            let peerIDKeyType = (try? PeerID.parse(peerIDClaim).keyType)
-            if keyType != "ed25519" || pubkey.count != 32 || (peerIDKeyType != nil && peerIDKeyType != 0x01) {
-                return (try? errorResponse(requestID: requestID, status: 400, code: "unsupported_key_type")) ?? fallbackError()
-            }
-            // Step 1: nonce-echo.
-            guard let issued = session.issuedNonce, issued.elementsEqual(nonce) else {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "invalid_nonce")) ?? fallbackError()
-            }
-            // Recompute authenticate entity hash (§4.6 hardening — don't trust wire hash).
-            guard let authEntity = try? Model.make(type: "system/protocol/connect/authenticate", fields: [
-                ("peer_id", .text(peerIDClaim)), ("public_key", .bytes(pubkey)),
-                ("key_type", .text(keyType)), ("nonce", .bytes(nonce)),
-            ]) else { return fallbackError() }
-            // Step 2: proof-of-possession — find signature over the authenticate hash.
-            guard let sig = Wire.findSignature(target: authEntity.hash, in: env.included) else {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "authentication_failed")) ?? fallbackError()
-            }
-            guard let sigBytes = sig.data.bytesAt("signature"),
-                  Signing.verify(publicKey: pubkey, message: authEntity.hash, signature: sigBytes) else {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "authentication_failed")) ?? fallbackError()
-            }
-            // Step 3: identity binding — the BINDING, not the FORM (§4.6, 0.8.2.29 — R-i).
-            // The derivation runs in the hash_type the presented peer_id DECLARES, so a
-            // well-formed SHA-256-form id for this key binds; `canonical` is what every
-            // later comparison, lookup and stored id uses ("canonicalize on acceptance").
-            // An unparseable id or different key material stays identity_mismatch.
-            guard let canonical = Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "identity_mismatch")) ?? fallbackError()
-            }
-            // Step 3, SECOND HALF: the authenticate's peer_id must also be the one
-            // the hello claimed. §4.7 row 8 names both inputs on one row —
-            // "`peer_id` not derived from `public_key`, OR `hello`/`authenticate`
-            // peer_id mismatch (§4.6 step 3)" -> 401 `identity_mismatch` — and only
-            // the first half was implemented. The check above proves the identity is
-            // SELF-CONSISTENT; it says nothing about whether it is the identity this
-            // connection has been negotiating with, so a caller could greet as one
-            // peer and authenticate as another, and every seed-policy lookup after it
-            // resolves against the second. `session.remotePeerID` is set by hello.
-            //
-            // COMPARED CANONICALLY (R-i): a hello in one well-formed spelling and an
-            // authenticate in another, for the same key, are one identity. The hello id is
-            // canonicalized by binding it to the SAME presented key — it binds iff it names
-            // this identity in some form.
-            if let greeted = session.remotePeerID,
-               Capability.bindsPeerID(greeted, publicKey: pubkey) != canonical {
-                return (try? errorResponse(requestID: requestID, status: 401, code: "identity_mismatch")) ?? fallbackError()
-            }
-            // Build the remote's system/peer entity; its hash is the identity hash.
-            guard let remotePeer = try? Model.make(type: "system/peer", fields: [
-                ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
-            ]) else { return fallbackError() }
-            // Canonicalize on acceptance (§1.5): the session's remote id, the tree path
-            // the remote's system/peer is bound at, and the seed-policy lookup all take
-            // the CANONICAL form, never the presented spelling.
-            session.remoteIdentityHash = remotePeer.hash
-            session.remotePeerID = canonical
-            session.remotePeerEntity = remotePeer.entity
-            session.established = true
-            await store.putEntity(remotePeer.entity)
-            await store.bind(path: "/" + canonical + "/system/peer/" + Hex.encode(remotePeer.hash), remotePeer.entity)
-
-            // §4.4 / §6.9a.2: mint the initial capability from the seed policy
-            // (UNION discovery floor + matched policy entry per v7.62 §8).
-            return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: canonical)
-
+            return await connectAuthenticate(root: root, env: env, requestID: requestID, session: session)
+        case "":
+            // §4.7 step 4: an operation name absent or not a text string (the
+            // dispatcher reads both as "") is STRUCTURE. It cannot be step 2 — there
+            // is no well-formed name to be unimplemented.
+            return connectRefusal(requestID, 400, "invalid_request")
         default:
-            // §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is
-            // 400 invalid_request, not the 501 every other handler answers. The table
-            // separates a STATE conflict from an UNKNOWN operation because they select
-            // different remedies — "an unknown connect operation is not out of order at
-            // all; it exists in no state", so connection_sequence_error would point the
-            // caller at its ORDERING when the defect is its OPERATION NAME. Row 10 is
-            // scoped "in any state", so this arm covers pre-handshake AND established;
-            // the genuine sequence cases are refused above, with 409.
-            //
-            // SCOPED TO THIS HANDLER DELIBERATELY. The generic registered-handler rule
-            // (§3.3's 501 row, §6.2 — unknown op on a registered handler -> 501
-            // unsupported_operation) is a different contract and is separately gated;
-            // moving the shared 501 would trade one green check for another.
-            return (try? errorResponse(requestID: requestID, status: 400, code: "invalid_request")) ?? fallbackError()
+            // §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation
+            // this peer does not implement is 501 unsupported_operation IN ANY STATE,
+            // before state is consulted. It exists in no state, so it is not out of
+            // order, and it is not malformed, so 400 named a remedy it does not have.
+            // That includes `ping`: this peer implements no keepalive, and a 501 to a
+            // ping is an answer, not a miss (NETWORK 1.14, register F90). (This arm
+            // answered 400 invalid_request under 0.8.2.4's row 10 until R-f′.)
+            return connectRefusal(requestID, 501, "unsupported_operation")
         }
+    }
+
+    private func connectRefusal(_ requestID: String, _ status: UInt64, _ code: String) -> BuiltEntity {
+        (try? errorResponse(requestID: requestID, status: status, code: code)) ?? fallbackError()
+    }
+
+    /// `params[key]` present AND an array of text — the declared type of every
+    /// negotiated hello list (§4.7 step 4: "not of its declared type" is structure).
+    /// Returns (present, typed).
+    private func textArrayField(_ p: CBORValue, _ key: String) -> (present: Bool, typed: Bool) {
+        guard let v = p.mapValue(key) else { return (false, true) }
+        guard let a = v.arrayValue else { return (true, false) }
+        return (true, a.allSatisfy { $0.textValue != nil })
+    }
+
+    private func connectHello(root: Entity, requestID: String, session: Session) -> BuiltEntity {
+        // (3) STATE. Parameters are not evaluated: no value of them makes a second
+        // hello runnable. Established → already_established; not established but a
+        // hello was already answered (half-open, or the nonce consumed by a refused
+        // authenticate) → sequence_error. Both 409. `helloReceived`, not the live
+        // nonce, is the half-open test: a consumed nonce must not reopen the hello.
+        if session.established {
+            return connectRefusal(requestID, 409, "connection_already_established")
+        }
+        if session.helloReceived {
+            return connectRefusal(requestID, 409, "connection_sequence_error")
+        }
+        // (4) STRUCTURE — 400 invalid_request. `params` absent; `protocols` absent,
+        // empty or not a text array; `hash_formats`/`key_types` present but not a text
+        // array; `peer_id` or `nonce` absent; a `peer_id` that does not decode as a
+        // peer-id. A peer_id that DECODES and names an unallocated key type is NOT
+        // structure: it is step 7. This peer authors and accepts only the floor
+        // format, so a supported non-floor hello cannot arise here (§4.5a).
+        guard let p = params(root) else { return connectRefusal(requestID, 400, "invalid_request") }
+        let protosField = textArrayField(p, "protocols")
+        let protos = p.arrayAt("protocols")?.compactMap({ $0.textValue }) ?? []
+        guard protosField.present, protosField.typed, !protos.isEmpty else {
+            return connectRefusal(requestID, 400, "invalid_request")
+        }
+        for k in ["hash_formats", "key_types"] where !textArrayField(p, k).typed {
+            return connectRefusal(requestID, 400, "invalid_request")
+        }
+        guard let claimed = p.textAt("peer_id"), p.bytesAt("nonce") != nil,
+              let parsed = try? PeerID.parse(claimed) else {
+            return connectRefusal(requestID, 400, "invalid_request")
+        }
+        // (5) `protocols` — §8.4's identifiers (today the single entity-core/1.0, NOT
+        // this document's section numbering). Every other hello field is defined by
+        // the protocol version, so it is evaluated only once a version is shared.
+        // (Before R-f′ this ran LAST among the negotiated fields to match the
+        // reference peer; §4.7 now fixes the order, so AGILITY-UNKNOWN-1's probe —
+        // protocols ["entity-core/v7"] — answers incompatible_protocol. F56.)
+        if !protos.contains("entity-core/1.0") {
+            return connectRefusal(requestID, 400, "incompatible_protocol")
+        }
+        // (6) `hash_formats` — absent defaults to the floor (§4.5).
+        if let fmts = p.arrayAt("hash_formats")?.compactMap({ $0.textValue }), !fmts.contains("ecfv1-sha256") {
+            return connectRefusal(requestID, 400, "incompatible_hash_format")
+        }
+        // (7) key types: the key type the hello's peer_id encodes (§4.5 mutual
+        // verifiability — the initiator's own key type rides in its peer_id, not in
+        // the accept-set), and the key_types accept-set (ours must be in it).
+        if parsed.keyType != 0x01 {
+            return connectRefusal(requestID, 400, "unsupported_key_type")
+        }
+        if let kts = p.arrayAt("key_types")?.compactMap({ $0.textValue }), !kts.contains("ed25519") {
+            return connectRefusal(requestID, 400, "unsupported_key_type")
+        }
+        // §4.2 ordering: hello establishes the connection's claimed identity.
+        session.helloReceived = true
+        // Issue a fresh ≥32-byte nonce (§4.6 hardening) — single-use per conn.
+        var nonce = [UInt8](repeating: 0, count: 32)
+        for i in 0..<32 { nonce[i] = UInt8.random(in: 0...255) }
+        session.issuedNonce = nonce
+        session.remotePeerID = claimed
+        // §4.4/§4.5 hello response: carry our hello data + the negotiation
+        // accept-sets (hash_formats / key_types MUST be non-empty — the
+        // NEGOTIATE-*-1 a advertisement gate). Authored at the floor (0x00).
+        let hello = (try? Model.make(type: "system/protocol/connect/hello", fields: [
+            ("peer_id", .text(localPeerID)),
+            ("nonce", .bytes(nonce)),
+            ("protocols", .array([.text("entity-core/1.0")])),
+            ("hash_formats", .array([.text("ecfv1-sha256")])),
+            ("key_types", .array([.text("ed25519")])),
+            ("timestamp", .uint(nowMillis())),
+        ]))
+        guard let hello else { return fallbackError() }
+        return (try? okResponse(requestID: requestID, result: hello)) ?? fallbackError()
+    }
+
+    /// §4.7 steps 3 and 4, then §4.6's proof-of-possession steps 0–3 in §4.6's order.
+    private func connectAuthenticate(root: Entity, env: Envelope, requestID: String, session: Session) async -> BuiltEntity {
+        // (3) STATE: authenticate's state is its nonce. Established (RT-6, a replay),
+        // pre-hello (FM-1, a captured authenticate replayed onto a fresh connection),
+        // or the nonce already consumed → 401 invalid_nonce, before §4.6 step 0,
+        // whatever the params carry.
+        guard !session.established, let issued = session.issuedNonce else {
+            return connectRefusal(requestID, 401, "invalid_nonce")
+        }
+        // Every admitted authenticate holding a live nonce CONSUMES it, accepted or
+        // refused at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt per
+        // issued challenge. A connection whose nonce is consumed without establishing
+        // is dead to the handshake.
+        session.issuedNonce = nil
+        // (4) STRUCTURE — every declared field of the authenticate entity present and
+        // of its type; a peer_id that does not decode. (Before R-f′ an absent field
+        // was 401 authentication_failed and an undecodable peer_id reached step 3.)
+        guard let p = params(root),
+              let peerIDClaim = p.textAt("peer_id"), let nonce = p.bytesAt("nonce"),
+              let pubkey = p.bytesAt("public_key"), let keyType = p.textAt("key_type"),
+              let parsed = try? PeerID.parse(peerIDClaim) else {
+            return connectRefusal(requestID, 400, "invalid_request")
+        }
+        // §4.6 step 0: key-type support, before identity binding. The unsupported
+        // code can ride in THREE places: the key_type field, a non-32-byte public_key
+        // (the Hardening block's one rejection path for a malformed key), or the
+        // claimed peer_id's leading key_type byte (the 0xfd case — the field still
+        // reads "ed25519").
+        if keyType != "ed25519" || pubkey.count != 32 || parsed.keyType != 0x01 {
+            return connectRefusal(requestID, 400, "unsupported_key_type")
+        }
+        // §4.6 step 1: nonce-echo (the mismatch arm; the no-live-nonce arm was state).
+        guard issued.elementsEqual(nonce) else {
+            return connectRefusal(requestID, 401, "invalid_nonce")
+        }
+        // Recompute authenticate entity hash (§4.6 hardening — don't trust wire hash).
+        guard let authEntity = try? Model.make(type: "system/protocol/connect/authenticate", fields: [
+            ("peer_id", .text(peerIDClaim)), ("public_key", .bytes(pubkey)),
+            ("key_type", .text(keyType)), ("nonce", .bytes(nonce)),
+        ]) else { return fallbackError() }
+        // §4.6 step 2: proof-of-possession — find signature over the authenticate hash.
+        guard let sig = Wire.findSignature(target: authEntity.hash, in: env.included),
+              let sigBytes = sig.data.bytesAt("signature"),
+              Signing.verify(publicKey: pubkey, message: authEntity.hash, signature: sigBytes) else {
+            return connectRefusal(requestID, 401, "authentication_failed")
+        }
+        // §4.6 step 3: identity binding — the BINDING, not the FORM (0.8.2.29 — R-i).
+        // The derivation runs in the hash_type the presented peer_id DECLARES, so a
+        // well-formed SHA-256-form id for this key binds; `canonical` is what every
+        // later comparison, lookup and stored id uses ("canonicalize on acceptance").
+        // Different key material stays identity_mismatch.
+        guard let canonical = Capability.bindsPeerID(peerIDClaim, publicKey: pubkey) else {
+            return connectRefusal(requestID, 401, "identity_mismatch")
+        }
+        // Step 3, SECOND HALF: the authenticate's peer_id must also be the one the
+        // hello claimed (§4.7's identity_mismatch row names both inputs), COMPARED
+        // CANONICALLY (R-i): the hello id is canonicalized by binding it to the SAME
+        // presented key — it binds iff it names this identity in some form.
+        if let greeted = session.remotePeerID,
+           Capability.bindsPeerID(greeted, publicKey: pubkey) != canonical {
+            return connectRefusal(requestID, 401, "identity_mismatch")
+        }
+        // Build the remote's system/peer entity; its hash is the identity hash.
+        guard let remotePeer = try? Model.make(type: "system/peer", fields: [
+            ("public_key", .bytes(pubkey)), ("key_type", .text(keyType)),
+        ]) else { return fallbackError() }
+        // Canonicalize on acceptance (§1.5): the session's remote id, the tree path
+        // the remote's system/peer is bound at, and the seed-policy lookup all take
+        // the CANONICAL form, never the presented spelling.
+        session.remoteIdentityHash = remotePeer.hash
+        session.remotePeerID = canonical
+        session.remotePeerEntity = remotePeer.entity
+        session.established = true
+        await store.putEntity(remotePeer.entity)
+        await store.bind(path: "/" + canonical + "/system/peer/" + Hex.encode(remotePeer.hash), remotePeer.entity)
+
+        // §4.4 / §6.9a.2: mint the initial capability from the seed policy
+        // (UNION discovery floor + matched policy entry per v7.62 §8).
+        return await mintAuthenticateGrant(requestID: requestID, remoteIdentityHash: remotePeer.hash, remotePeerID: canonical)
     }
 
     /// §4.4 authenticate response: a system/capability/grant whose token + granter

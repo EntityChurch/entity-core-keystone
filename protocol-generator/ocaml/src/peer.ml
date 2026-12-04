@@ -20,6 +20,7 @@ type conn = {
   mutable established : bool;
   mutable issued_nonce : string option;     (* nonce we issued in our hello response *)
   mutable hello_peer_id : string option;    (* initiator's claimed peer_id from hello *)
+  mutable hello_done : bool;   (* a hello was answered here (§4.7 step 3: a second one is out of order) *)
   (* §6.13(b) handler-facing outbound seam: send an EXECUTE envelope over this
      connection and await its correlated EXECUTE_RESPONSE (§6.11 reentry). Set by the
      transport; None when the request did not arrive over a reentrant connection. *)
@@ -34,7 +35,7 @@ type conn = {
 }
 
 let new_conn () =
-  { established = false; issued_nonce = None; hello_peer_id = None;
+  { established = false; issued_nonce = None; hello_peer_id = None; hello_done = false;
     outbound = None; outbound_within = None; out_counter = 0 }
 
 (* A handler outcome: status, result entity, and any protocol entities to bundle. *)
@@ -234,197 +235,199 @@ let outbound_dispatch (t : t) (conn : conn) ~(uri : string) ~(operation : string
 let entity_field (e : Model.entity) (key : string) : Model.entity option =
   Option.map Model.of_cbor (Model.field e key)
 
+(* A field of [params] read as §4.7 step 4 reads a negotiated hello list: absent, an
+   array of text (its declared type), or present but not of its declared type. *)
+let text_array (params : Model.entity) (key : string) =
+  match Model.field params key with
+  | None -> `Absent
+  | Some (Cbor.Array l) when List.for_all (function Cbor.Text _ -> true | _ -> false) l ->
+      `List (List.filter_map (function Cbor.Text s -> Some s | _ -> None) l)
+  | Some _ -> `Mistyped
+
+(* A peer_id DECODES when its Base58 body and both varints parse (§1.5). A decoded id
+   naming an unallocated key type is NOT a decode failure — that is step 7 / §4.6
+   step 0, a different row with a different code. *)
+let decode_peer_id (s : string) : Peer_id.components option =
+  try Some (Peer_id.parse s) with _ -> None
+
+let params_of (exec : Model.entity) : Model.entity option =
+  try entity_field exec "params" with _ -> None
+
+(* §4.7 "Refusal order across rows" (0.8.3.5, TOTAL at 0.8.3.14) — R-f′ of
+   SWEEP-RECIPE-0.8.3.13-to-0.8.3.19. Step 1 (pre-admission) is the frame layer's.
+   Here: 2 operation → 3 state → 4 structure → 5 protocols → 6 hash_formats → 7 key
+   types; an input failing several rows is answered by the FIRST. *)
 let connect_handler (t : t) (conn : conn) (exec : Model.entity) ~(included : (string * Model.entity) list) : outcome =
-  let op = Option.value ~default:"" (Model.text_field exec "operation") in
-  match op with
-  | "hello" ->
+  match Model.text_field exec "operation" with
+  | None | Some "" ->
+      (* §4.7 step 4: an operation name absent or not a text string is STRUCTURE. It
+         cannot be step 2 — there is no well-formed name to be unimplemented. *)
+      err 400 "invalid_request" ~message:"connect: operation absent or not text"
+  | Some "hello" ->
+      (* (3) STATE. Parameters are NOT evaluated: no value of them makes a second hello
+         runnable. Established → already_established; not established but a hello
+         was already answered (half-open, OR the nonce consumed by a refused
+         authenticate) → sequence_error. Both 409. *)
       if conn.established then err 409 "connection_already_established"
+      else if conn.hello_done then err 409 "connection_sequence_error"
       else begin
-        let params = entity_field exec "params" in
-        (* §4.5 negotiation: reject disjoint hash_formats / key_types up front. *)
-        let str_array key = match Option.bind params (fun p -> Model.field p key) with
-          | Some (Cbor.Array l) -> Some (List.filter_map (function Cbor.Text s -> Some s | _ -> None) l)
-          | _ -> None in
-        let hash_ok = match str_array "hash_formats" with
-          | Some fmts -> List.mem "ecfv1-sha256" fmts | None -> true in
-        let key_ok = match str_array "key_types" with
-          | Some kts -> List.mem "ed25519" kts | None -> true in
-        let initiator_peer = Option.bind params (fun p -> Model.text_field p "peer_id") in
-        (* §4.5 mutual verifiability, the direction that is NOT the array.
-           key_types is an ACCEPT-SET; the initiator's OWN key_type is not in it —
-           it rides in its peer_id — so a hello may advertise a perfectly good
-           accept-set and still name an identity we cannot verify. Checking only
-           the array leaves that MUST unenforced at hello, which is where §4.5
-           wants it (the "symmetric earliest-reject guarantee"); authenticate
-           catches it one leg later, which is conformant but non-canonical.
-
-           An UNPARSEABLE peer_id is deliberately left alone: that is a malformed
-           field, not a key_type we lack, and authenticate already refuses it.
-           Peer_id.parse raises on a bad Base58 body, so the failure is caught
-           and read as "not our question" rather than as a refusal. *)
-        let initiator_key_ok = match initiator_peer with
-          | None -> true
-          | Some pid -> (try (Peer_id.parse pid).key_type = 0x01 with _ -> true) in
-        (* §4.5 `protocols` — the one negotiated field Required with NO default,
-           so there is no floor to fall back to, and its two failure modes carry
-           different codes on purpose (§4.5 table row / §4.7 row 1):
-
-             absent or empty     -> 400 invalid_request       (a malformed hello)
-             non-empty, disjoint -> 400 incompatible_protocol (we compared)
-
-           "a caller that named no version cannot be told the comparison failed" —
-           the remedies differ (send the field vs change the version) and §4.7
-           exists so the code selects the remedy. The vocabulary is §8.4's
-           protocol version identifiers, today the single entity-core/1.0. *)
-        let protos = str_array "protocols" in
-        (* §4.7 out-of-order row + the 0.8.2.8 half-open note: a second hello on a
-           HALF-OPEN connection (hello done, authenticate not yet) is an operation
-           we implement arriving in a state that forbids it — the same class as
-           connection_already_established above, taking the same 409. A half-open
-           connection is NOT established, so the guard above cannot reach it; §4.7
-           names this gap explicitly because two adjacent rules each look like they
-           cover it and neither does. *)
-        if conn.issued_nonce <> None then err 409 "connection_sequence_error"
-        else if not hash_ok then err 400 "incompatible_hash_format"
-        else if not key_ok then err 400 "unsupported_key_type"
-        else if not initiator_key_ok then err 400 "unsupported_key_type"
-        (* ORDERED LAST AMONG THE NEGOTIATED FIELDS, DELIBERATELY. §4.5 states no
-           precedence between the three, so a hello disjoint in more than one
-           dimension may be refused on any of them — but the choice is OBSERVABLE,
-           and the reference peer refuses key_types first. Checking protocols first
-           is equally spec-legal and makes AGILITY-UNKNOWN-1 answer
-           incompatible_protocol, because that probe's own hello carries protocols
-           ["entity-core/v7"] — a spec-line name, not a §8.4 identifier. Matching
-           the reference's precedence is the interoperable choice; the probe's
-           identifier is routed as F56. *)
-        else if (match protos with None -> true | Some l -> l = []) then
-          err 400 "invalid_request" ~message:"hello: protocols absent or empty"
-        else if not (List.mem "entity-core/1.0" (Option.value ~default:[] protos)) then
-          err 400 "incompatible_protocol"
-        else begin
-        conn.hello_peer_id <- initiator_peer;
-        let nonce = random_bytes 32 in
-        conn.issued_nonce <- Some nonce;
-        let hello =
-          Model.make ~typ:"system/protocol/connect/hello"
-            (Cbor.Map
-               [ (Cbor.Text "peer_id", Cbor.Text t.local_peer);
-                 (Cbor.Text "nonce", Cbor.Bytes nonce);
-                 (Cbor.Text "protocols", Cbor.Array [ Cbor.Text "entity-core/1.0" ]);
-                 (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
-                 (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text "ecfv1-sha256" ]);
-                 (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]) ])
-        in
-        ok hello
-        end
+        match params_of exec with
+        | None -> err 400 "invalid_request" ~message:"hello: params absent"
+        | Some params ->
+            (* (4) STRUCTURE — 400 invalid_request: `protocols` absent, empty or not a
+               text array; hash_formats/key_types present but not a text array;
+               `peer_id` or `nonce` absent; a `peer_id` that does not decode. This
+               peer authors and accepts only the floor format (§4.5a). *)
+            let protos = text_array params "protocols" in
+            let hfs = text_array params "hash_formats" in
+            let kts = text_array params "key_types" in
+            let initiator_peer = Model.text_field params "peer_id" in
+            let structure =
+              match protos with
+              | `Absent | `Mistyped | `List [] -> Some "protocols absent, empty or not a text array"
+              | `List _ ->
+                  if hfs = `Mistyped then Some "hash_formats not a text array"
+                  else if kts = `Mistyped then Some "key_types not a text array"
+                  else if initiator_peer = None then Some "peer_id absent"
+                  else if Model.bytes_field params "nonce" = None then Some "nonce absent"
+                  else if Option.bind initiator_peer decode_peer_id = None then Some "peer_id does not decode"
+                  else None
+            in
+            match structure with
+            | Some why -> err 400 "invalid_request" ~message:("hello: " ^ why)
+            | None ->
+                let protos = match protos with `List l -> l | _ -> [] in
+                let parsed = Option.get (Option.bind initiator_peer decode_peer_id) in
+                (* (5) `protocols` — §8.4's identifiers; every other hello field is
+                   defined by the protocol version, so it is evaluated only once a
+                   version is shared. *)
+                if not (List.mem "entity-core/1.0" protos) then err 400 "incompatible_protocol"
+                (* (6) `hash_formats` — absent defaults to the floor (§4.5). *)
+                else if (match hfs with `List l -> not (List.mem "ecfv1-sha256" l) | _ -> false) then
+                  err 400 "incompatible_hash_format"
+                (* (7) key types: the key type the peer_id encodes (§4.5 mutual
+                   verifiability, the direction that is NOT the array), then the
+                   key_types accept-set (our own key type must be in it). *)
+                else if parsed.Peer_id.key_type <> 0x01 then err 400 "unsupported_key_type"
+                else if (match kts with `List l -> not (List.mem "ed25519" l) | _ -> false) then
+                  err 400 "unsupported_key_type"
+                else begin
+                  conn.hello_peer_id <- initiator_peer;
+                  let nonce = random_bytes 32 in
+                  conn.issued_nonce <- Some nonce;
+                  conn.hello_done <- true;
+                  let hello =
+                    Model.make ~typ:"system/protocol/connect/hello"
+                      (Cbor.Map
+                         [ (Cbor.Text "peer_id", Cbor.Text t.local_peer);
+                           (Cbor.Text "nonce", Cbor.Bytes nonce);
+                           (Cbor.Text "protocols", Cbor.Array [ Cbor.Text "entity-core/1.0" ]);
+                           (Cbor.Text "timestamp", Cbor.Uint (now_ms ()));
+                           (Cbor.Text "hash_formats", Cbor.Array [ Cbor.Text "ecfv1-sha256" ]);
+                           (Cbor.Text "key_types", Cbor.Array [ Cbor.Text "ed25519" ]) ])
+                  in
+                  ok hello
+                end
       end
-  | "authenticate" -> (
-      (* RT-6 (§4.6, 0.8.1): a replayed authenticate re-presents the consumed
-         single-use nonce — pinned to 401 invalid_nonce, not a 409 state-conflict
-         which under-signals the replay. *)
-      if conn.established then err 401 "invalid_nonce"
-      else
-        match conn.issued_nonce with
-        | None -> err 401 "invalid_nonce"     (* authenticate before hello (§4.6 step 1) *)
-        | Some issued -> (
-            match entity_field exec "params" with
-            | None -> err 401 "authentication_failed"
-            | Some auth when
-                (* §4.6 hardening / AGILITY-UNKNOWN-1: reject an unsupported key_type.
-                   The unsupported code can ride in the key_type field, in a non-32-byte
-                   public_key, or in the claimed peer_id's leading key_type byte (the
-                   0xfd case — the field still says "ed25519"). Reject all three. *)
-                (Model.text_field auth "key_type" <> None
-                 && Model.text_field auth "key_type" <> Some "ed25519")
-                || (match Model.bytes_field auth "public_key" with Some p -> String.length p <> 32 | None -> false)
-                || (match Model.text_field auth "peer_id" with
-                    | Some pid -> (try (Peer_id.parse pid).key_type <> 0x01 with _ -> false)
-                    | None -> false) ->
+  | Some "authenticate" -> (
+      (* (3) STATE: authenticate's state is its nonce. Established (a replay — RT-6),
+         pre-hello, or the nonce already consumed → 401 invalid_nonce, before §4.6
+         step 0, whatever the params carry. *)
+      match conn.issued_nonce with
+      | _ when conn.established -> err 401 "invalid_nonce"
+      | None -> err 401 "invalid_nonce"
+      | Some issued -> (
+          (* Every admitted authenticate holding a live nonce CONSUMES it, accepted or
+             refused at any later step (§4.6 Hardening, 0.8.3.14): one proof attempt
+             per issued challenge. A connection whose nonce is consumed without
+             establishing is dead to the handshake. *)
+          conn.issued_nonce <- None;
+          (* (4) STRUCTURE — every declared field present and of its type; a peer_id
+             that does not decode. *)
+          let structure =
+            match params_of exec with
+            | None -> Error "params absent"
+            | Some auth -> (
+                match Model.text_field auth "peer_id", Model.bytes_field auth "nonce",
+                      Model.bytes_field auth "public_key", Model.text_field auth "key_type" with
+                | None, _, _, _ -> Error "peer_id absent"
+                | _, None, _, _ -> Error "nonce absent"
+                | _, _, None, _ -> Error "public_key absent"
+                | _, _, _, None -> Error "key_type absent"
+                | Some pid, Some echoed, Some pub, Some kt -> (
+                    match decode_peer_id pid with
+                    | None -> Error "peer_id does not decode"
+                    | Some parsed -> Ok (auth, pid, parsed, echoed, pub, kt)))
+          in
+          match structure with
+          | Error why -> err 400 "invalid_request" ~message:("authenticate: " ^ why)
+          | Ok (auth, claimed_peer, parsed, echoed, public_key, kt) ->
+              (* §4.6 step 0: key-type support, before identity binding. The
+                 unsupported code can ride in key_type, in a non-32-byte public_key,
+                 or in the claimed peer_id's key_type (AGILITY-UNKNOWN-1). *)
+              if kt <> "ed25519" || String.length public_key <> 32 || parsed.Peer_id.key_type <> 0x01 then
                 err 400 "unsupported_key_type"
-            | Some auth ->
-                let pub = Model.bytes_field auth "public_key" in
-                let echoed = Model.bytes_field auth "nonce" in
-                let claimed_peer = Model.text_field auth "peer_id" in
-                (if Sys.getenv_opt "EC_DEBUG" <> None then
-                   match pub, claimed_peer with
-                   | Some p, Some c ->
-                       Printf.eprintf "AUTH dbg: pubkey=%s sha256(pub)=%s claimed_decoded=%s peer_entity_hash=%s\n%!"
-                         (Model.hex p) (Model.hex (Hash.sha256 p))
-                         (Model.hex (Base58.decode c))
-                         (Model.hex (Identity.peer_entity_of_pubkey p).Model.hash)
-                   | _ -> ());
-                (* step 1: nonce-echo *)
-                if echoed <> Some issued then err 401 "invalid_nonce"
-                else
-                  match pub with
-                  | None -> err 401 "authentication_failed"
-                  | Some public_key -> (
-                      (* step 2: proof of possession *)
-                      let sig_ok =
-                        match Capability.find_signature ~target:auth.hash included with
-                        | Some sgn -> (
-                            match Model.bytes_field sgn "signature" with
-                            | Some sb -> Sign.verify ~pub:public_key ~signature:sb ~msg:auth.hash
-                            | None -> false)
-                        | None -> false
-                      in
-                      (* step 3: identity binding -- the BINDING, not the FORM (§4.6,
-                         0.8.2.29; R-i). [canonical] is what every later comparison
-                         and lookup uses. *)
-                      let canonical = Option.bind claimed_peer (fun c -> Identity.binds_peer_id c public_key) in
-                      if not sig_ok then err 401 "authentication_failed"
-                      else if canonical = None then
-                        err 401 "identity_mismatch"
-                      (* hello vs authenticate, compared CANONICALLY: a hello in one
-                         well-formed spelling and an authenticate in another, for the
-                         same key, are one identity. *)
-                      else if (match conn.hello_peer_id with
-                               | Some h -> Identity.binds_peer_id h public_key <> canonical
-                               | None -> false) then
-                        err 401 "identity_mismatch"
-                      else begin
-                        (* Canonicalize on acceptance (§1.5): [hello_peer_id] is read
-                           later as the remote's identity (dispatch-outbound's PD-2
-                           target fallback), so from here on it is the canonical form. *)
-                        conn.hello_peer_id <- canonical;
-                        let claimed_peer = canonical in
-                        (* success: mint the initial capability for the remote (§4.4 /
-                           §6.9a). Scope derived from the declared seed policy read from
-                           the tree — NOT a hardcoded initialGrants/openGrants fork
-                           (§6.9a declares that non-conformant) — UNION'd with the §4.4
-                           discovery floor (v7.62 §8). *)
-                        let remote_peer = Identity.peer_entity_of_pubkey public_key in
-                        let grants =
-                          derive_seed_grants t ~remote_peer
-                            ~remote_peer_id:(Option.value ~default:"" claimed_peer)
-                        in
-                        let token, sgn =
-                          mint_token t ~grantee_hash:remote_peer.hash ~grants ()
-                        in
-                        conn.established <- true;
-                        let grant_result =
-                          Model.make ~typ:"system/capability/grant"
-                            (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.hash) ])
-                        in
-                        ok grant_result
-                          ~included:
-                            [ (token.hash, token);
-                              (t.identity.identity_hash, t.identity.peer_entity);
-                              (sgn.hash, sgn) ]
-                      end)))
-  (* §4.7 row 10 (0.8.2.4): on the CONNECT handler an unknown operation is
-     400 invalid_request, not the 501 every other handler answers. The table
-     separates a STATE conflict from an UNKNOWN operation because they select
-     different remedies — "an unknown connect operation is not out of order at
-     all; it exists in no state", so connection_sequence_error would point the
-     caller at its ORDERING when the defect is its OPERATION NAME. Row 10 is
-     scoped "in any state", so this arm covers pre-handshake AND established;
-     the genuine sequence cases are refused above, with 409.
-
-     SCOPED TO THIS HANDLER DELIBERATELY. The generic registered-handler rule
-     (§3.3's 501 row, §6.2) is a different contract and is separately gated;
-     moving the shared 501 would trade one green check for another. *)
-  | other -> err 400 "invalid_request" ~message:("connect: unknown operation " ^ other)
+              (* §4.6 step 1: nonce-echo (the mismatch arm; no-live-nonce was state). *)
+              else if not (String.equal echoed issued) then err 401 "invalid_nonce"
+              else begin
+                (* §4.6 step 2: proof of possession *)
+                let sig_ok =
+                  match Capability.find_signature ~target:auth.hash included with
+                  | Some sgn -> (
+                      match Model.bytes_field sgn "signature" with
+                      | Some sb -> Sign.verify ~pub:public_key ~signature:sb ~msg:auth.hash
+                      | None -> false)
+                  | None -> false
+                in
+                (* §4.6 step 3: identity binding -- the BINDING, not the FORM (§4.6,
+                   0.8.2.29; R-i). [canonical] is what every later comparison and
+                   lookup uses. *)
+                let canonical = Identity.binds_peer_id claimed_peer public_key in
+                if not sig_ok then err 401 "authentication_failed"
+                else if canonical = None then err 401 "identity_mismatch"
+                (* hello vs authenticate, compared CANONICALLY: a hello in one
+                   well-formed spelling and an authenticate in another, for the same
+                   key, are one identity. *)
+                else if (match conn.hello_peer_id with
+                         | Some h -> Identity.binds_peer_id h public_key <> canonical
+                         | None -> false) then
+                  err 401 "identity_mismatch"
+                else begin
+                  (* Canonicalize on acceptance (§1.5): [hello_peer_id] is read later
+                     as the remote's identity (dispatch-outbound's PD-2 target
+                     fallback), so from here on it is the canonical form. *)
+                  conn.hello_peer_id <- canonical;
+                  let claimed_peer = canonical in
+                  (* success: mint the initial capability for the remote (§4.4 /
+                     §6.9a). Scope derived from the declared seed policy read from the
+                     tree — NOT a hardcoded initialGrants/openGrants fork (§6.9a
+                     declares that non-conformant) — UNION'd with the §4.4 discovery
+                     floor (v7.62 §8). *)
+                  let remote_peer = Identity.peer_entity_of_pubkey public_key in
+                  let grants =
+                    derive_seed_grants t ~remote_peer
+                      ~remote_peer_id:(Option.value ~default:"" claimed_peer)
+                  in
+                  let token, sgn = mint_token t ~grantee_hash:remote_peer.hash ~grants () in
+                  conn.established <- true;
+                  let grant_result =
+                    Model.make ~typ:"system/capability/grant"
+                      (Cbor.Map [ (Cbor.Text "token", Cbor.Bytes token.hash) ])
+                  in
+                  ok grant_result
+                    ~included:
+                      [ (token.hash, token);
+                        (t.identity.identity_hash, t.identity.peer_entity);
+                        (sgn.hash, sgn) ]
+                end
+              end))
+  (* §4.7 step 2 (0.8.3.10, §3.3's 501 row): a well-formed connect operation this
+     peer does not implement is 501 unsupported_operation IN ANY STATE, before state
+     is consulted. It exists in no state, so it is not out of order, and it is not
+     malformed, so the 400 this arm answered until 0.8.3.14 named a remedy it does
+     not have. That includes `ping`: this peer implements no keepalive, and a 501 to
+     a ping is an answer, not a miss (NETWORK 1.14, register F90). *)
+  | Some other -> err 501 "unsupported_operation" ~message:("connect: " ^ other)
 
 (* ── tree handler (§6.3) ──────────────────────────────────────────────────── *)
 

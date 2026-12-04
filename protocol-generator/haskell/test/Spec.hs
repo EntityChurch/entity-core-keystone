@@ -5,6 +5,7 @@ import Test.Hspec
 import qualified AgilitySpec
 import qualified CallerPathSpec
 import qualified ConformanceSpec
+import qualified ConnectOrderSpec
 import qualified GrantDispatchSpec
 import qualified HashFormatSpec
 import qualified MultiSigSpec
@@ -39,3 +40,4 @@ main = hspec $ do
   BindingSpec.spec
   TagAndOrderSpec.spec
   LiveSpec.spec
+  ConnectOrderSpec.spec

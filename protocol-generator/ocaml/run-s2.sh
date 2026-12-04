@@ -57,7 +57,9 @@ AGILITY='sh /work/protocol-generator/ocaml/run-agility.sh'
 #   190 = + R-T 14 (2026-10-01, spec 0.8.3.20, register F91): the target peer is
 #         form-canonicalized before the `peers` match; 7 cases, each at check_permission
 #         AND the PD-2 gate. Raise it in the commit that adds checks.
-SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-190}"
+#   218 = + R-f′ 28 (2026-10-01, spec 0.8.3.14+): §4.7's total connect refusal order and
+#         §4.6 Hardening's nonce consumption (go's connect_order_test.go, 12 scenarios).
+SELFTEST_FLOOR="${OCAML_SELFTEST_FLOOR:-218}"
 
 core() {
   local out

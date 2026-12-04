@@ -52,9 +52,17 @@ public final class PeerClient: @unchecked Sendable {
     /// §4.1 legs 1–2: hello → authenticate.
     func handshake() async throws {
         // Leg 1: hello (EXECUTE on system/protocol/connect, no auth fields).
+        // Every declared hello field (§4.4/§4.5): a responder running §4.7's step 4
+        // (R-f′, 0.8.3.14) refuses a hello without `nonce` as 400 invalid_request.
+        var helloNonce = [UInt8](repeating: 0, count: 32)
+        for i in 0..<32 { helloNonce[i] = UInt8.random(in: 0...255) }
         let helloParams = try Model.make(type: "system/protocol/connect/hello", fields: [
             ("peer_id", .text(identity.peerID)),
+            ("nonce", .bytes(helloNonce)),
             ("protocols", .array([.text("entity-core/1.0")])),
+            ("timestamp", .uint(nowMillis())),
+            ("hash_formats", .array([.text("ecfv1-sha256")])),
+            ("key_types", .array([.text("ed25519")])),
         ])
         let helloReqID = nextRequestID()
         let helloExec = try Wire.buildExecute(

@@ -15,9 +15,11 @@
 #   125 = + R-c 7 · R-a 10 · R-d 15 · R-e 9 · R-b 8.
 #   170 = + R-g 14 · R-i 9 · R-k 3 · R-l 2 · R-h 12 · R-j 5.
 #   184 = + R-T 14 (0.8.3.20, F91: 6 cases + 1 antecedent, each at check_permission and PD-2).
+#   214 = + R-f′ 30 (§4.7 total refusal order, 0.8.3.14: 1 antecedent + 29; R-i's
+#         unparseable-peer_id row re-pinned 401 → 400, not counted).
 #
 #   usage: sh selftest-floor.sh <selftest command...>
-SELFTEST_FLOOR="${SELFTEST_FLOOR:-184}"
+SELFTEST_FLOOR="${SELFTEST_FLOOR:-214}"
 st_rc=0
 st_out=$("$@" 2>&1) || st_rc=$?
 printf '%s\n' "$st_out" | grep -E '^(FAIL|verdict-core selftest:)' || true

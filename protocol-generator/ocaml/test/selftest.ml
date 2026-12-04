@@ -634,7 +634,8 @@ let () =
   M1_rules.r_d ~check;
   M1_rules.r_e ~check;
   M1_rules.r_b ~check;
-  (* Second tranche: R-g, R-i, R-k, R-l, R-j, R-h (R-f is HELD and not applied). *)
+  (* Second tranche: R-g, R-i, R-k, R-l, R-j, R-h. R-f was HELD there; R-f′ (below,
+     SWEEP-RECIPE-0.8.3.13-to-0.8.3.19) is its successor and is applied. *)
   M1_rules.r_g ~check;
   M1_rules.r_i ~check;
   M1_rules.r_k ~check;
@@ -643,6 +644,7 @@ let () =
   M1_rules.r_h ~check;
   M1_rules.r_s1 ~check;
   M1_rules.r_t ~check;
+  M1_rules.r_f ~check;
 
   (* THE COUNT IS THE ONLY THING THAT SEPARATES "all green" FROM "nothing ran".
      `fails = 0` is the expected output of a passing suite AND of one whose checks
@@ -652,9 +654,10 @@ let () =
      175 = 80 (2026-10-01, before the sweep) + 95 SWEEP-RECIPE-0.8.2.31-to-0.8.3.13
      checks (test/m1_rules.ml: 57 for R-a..R-e, 38 for R-g/R-i/R-k/R-l/R-j/R-h).
      176 = + R-S1; 190 = + 14 R-T (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19: 7 cases, each at
-     check_permission AND the PD-2 gate).
+     check_permission AND the PD-2 gate); 218 = + 28 R-f′ (SWEEP-RECIPE-0.8.3.13-to-0.8.3.19:
+     §4.7's total connect refusal order + §4.6 Hardening's nonce consumption).
      MIRRORED in run-s2.sh (SELFTEST_FLOOR) -- raise both. *)
-  let floor = 190 in
+  let floor = 218 in
   if !ran < floor then begin
     Printf.printf "selftest: executed %d checks, below the floor of %d — checks were DROPPED\n" !ran floor;
     exit 1
